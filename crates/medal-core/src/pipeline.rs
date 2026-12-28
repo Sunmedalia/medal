@@ -7,7 +7,8 @@
 //!    注册 `oneshot`，再发射 [`AgentEvent::ApprovalRequested`]，避免 Actor 并发收回复时的竞态或死锁；
 //! 4. **沙箱与执行前事件**：发射 [`AgentEvent::ToolStarted`] 并注入工作区沙箱与进度上报通道；
 //! 5. **异步超时/取消安全执行**：通过 `tokio::select!` 并发监听工具运行、超时与 `CancellationToken`；
-//! 6. **输出截断落盘 & 后置 Hooks**：执行 [`truncate_tool_output`] 与 [`Hook::after_tool`] 脱敏，
+//! 6. **后置 Hooks & 输出截断落盘**：先执行 [`Hook::after_tool`]（可观测真实入参并脱敏密钥），
+//!    再执行 [`truncate_tool_output`] 截断落盘（保证落盘文件已脱敏且终值不越界），
 //!    发射 [`AgentEvent::ToolFinished`] 并返回 [`ToolCallOutcome`]。
 
 use std::collections::HashMap;
@@ -139,6 +140,23 @@ impl fmt::Debug for ToolPipeline {
 /// 在调用入口可能提前发现的参数预校验错误表（例如流式 JSON 拼接语法损坏）。
 pub(crate) type MalformedInputMap = HashMap<ToolCallId, String>;
 
+struct CallExecution {
+    outcome: ToolCallOutcome,
+    failure: Option<CoreError>,
+}
+
+fn interrupted_outcome(call_id: ToolCallId) -> ToolCallOutcome {
+    ToolCallOutcome {
+        result_block: ContentBlock::tool_result_text(
+            call_id.clone(),
+            "Tool call interrupted or skipped. Verify side effects before retrying.",
+            true,
+        ),
+        call_id,
+        approval_record: None,
+    }
+}
+
 impl ToolPipeline {
     /// 按 [`partition_tool_calls`] 划分的因果批次执行整组工具调用。
     pub(crate) async fn execute_batches(
@@ -160,39 +178,32 @@ impl ToolPipeline {
             let results = join_all(calls.into_iter().map(|call| {
                 let token = batch_cancel.clone();
                 async move {
-                    let id = call.id.clone();
-                    let result = if token.is_cancelled() {
-                        Err(CoreError::Cancelled)
-                    } else {
-                        let pre_err = malformed_inputs.get(&id).cloned();
-                        self.execute_call(turn_id, call, pre_err, token.clone())
-                            .await
-                    };
-                    if result.is_err() {
+                    if token.is_cancelled() {
+                        return CallExecution {
+                            outcome: interrupted_outcome(call.id),
+                            failure: Some(CoreError::Cancelled),
+                        };
+                    }
+                    let pre_err = malformed_inputs.get(&call.id).cloned();
+                    let exec = self
+                        .execute_call(turn_id, call, pre_err, token.clone())
+                        .await;
+                    if exec.failure.is_some() {
                         token.cancel();
                     }
-                    (id, result)
+                    exec
                 }
             }))
             .await;
 
-            for (id, result) in results {
-                match result {
-                    Ok(outcome) => outcomes.push(outcome),
-                    Err(err) => {
-                        // 兄弟任务的级联取消不能掩盖最初的执行错误。
-                        if matches!(failure, None | Some(CoreError::Cancelled)) {
-                            failure = Some(err);
-                        }
-                        outcomes.push(ToolCallOutcome {
-                            result_block: ContentBlock::tool_result_text(
-                                id.clone(), "Tool call interrupted or skipped. Verify side effects before retrying.", true,
-                            ),
-                            call_id: id,
-                            approval_record: None,
-                        });
-                    }
+            for exec in results {
+                if let Some(err) = exec.failure
+                    && matches!(failure, None | Some(CoreError::Cancelled))
+                {
+                    // 兄弟任务的级联取消不能掩盖最初的执行错误。
+                    failure = Some(err);
                 }
+                outcomes.push(exec.outcome);
             }
         }
         (outcomes, failure)
@@ -204,7 +215,7 @@ impl ToolPipeline {
         call: ToolCall,
         malformed_reason: Option<String>,
         cancel: CancellationToken,
-    ) -> Result<ToolCallOutcome, CoreError> {
+    ) -> CallExecution {
         let span = tracing::info_span!(
             "tool_call",
             session_id = %self.session_id,
@@ -217,83 +228,176 @@ impl ToolPipeline {
             if let Some(parse_err) = malformed_reason {
                 let err_out =
                     ToolOutput::error(format!("invalid tool JSON arguments: {parse_err}"));
-                return self
+                let outcome = self
                     .finish_outcome(turn_id, &call.id, &call.name, err_out, None)
                     .await;
+                return CallExecution {
+                    outcome,
+                    failure: None,
+                };
             }
 
             // 步骤 1：查找工具（未找到则以模型可自纠错错误返回）
             let Some(tool) = self.registry.get(&call.name) else {
                 let err_out = ToolOutput::error(format!("unknown tool '{}'", call.name));
-                return self
+                let outcome = self
                     .finish_outcome(turn_id, &call.id, &call.name, err_out, None)
                     .await;
+                return CallExecution {
+                    outcome,
+                    failure: None,
+                };
             };
             let spec = tool.spec();
 
-            // 步骤 2：PreToolUse 钩子（可改写参数或提前阻断）
+            // 步骤 2：PreToolUse 钩子（可改写参数或提前阻断，并响应取消信号）
             let mut input = call.input;
-            if let Some(blocked_out) = self
-                .run_pre_hooks(turn_id, &call.id, &spec, &mut input)
-                .await?
+            match self
+                .run_pre_hooks(turn_id, &call.id, &spec, &mut input, &cancel)
+                .await
             {
-                return self
-                    .finish_outcome(turn_id, &call.id, &spec.name, blocked_out, None)
-                    .await;
+                Ok(Some(blocked_out)) => {
+                    let outcome = self
+                        .finish_outcome(turn_id, &call.id, &spec.name, blocked_out, None)
+                        .await;
+                    return CallExecution {
+                        outcome,
+                        failure: None,
+                    };
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    return CallExecution {
+                        outcome: interrupted_outcome(call.id),
+                        failure: Some(err),
+                    };
+                }
             }
 
             // 步骤 3：PolicyEngine 策略评估与必要时的人工审批挂起
-            let (approval_record, policy_blocked) = self
+            let (approval_record, policy_blocked) = match self
                 .evaluate_policy_and_approve(turn_id, &call.id, &spec, &input, &cancel)
-                .await?;
-            if let Some(denied_out) = policy_blocked {
-                return self
-                    .finish_outcome(turn_id, &call.id, &spec.name, denied_out, approval_record)
-                    .await;
-            }
-
-            // 步骤 4 & 5：发射 ToolStarted 并在沙箱 + 超时 + 取消控制下执行工具
-            let _ = self
-                .event_tx
-                .send(AgentEvent::ToolStarted {
-                    turn_id,
-                    call_id: call.id.clone(),
-                    tool_name: spec.name.clone(),
-                })
-                .await;
-
-            let raw_output = match self
-                .invoke_tool_with_progress(turn_id, &call.id, tool.as_ref(), input, cancel.clone())
                 .await
             {
-                Ok(output) => output,
-                Err(CoreError::Cancelled) if cancel.is_cancelled() => {
-                    return self
-                        .finish_outcome(
-                            turn_id,
-                            &call.id,
-                            &spec.name,
-                            ToolOutput::error(
-                                "Tool call cancelled. Verify side effects before retrying.",
-                            ),
-                            approval_record,
-                        )
-                        .await;
+                Ok(res) => res,
+                Err(err) => {
+                    return CallExecution {
+                        outcome: interrupted_outcome(call.id),
+                        failure: Some(err),
+                    };
                 }
-                Err(err) => return Err(err),
             };
+            if let Some(denied_out) = policy_blocked {
+                let outcome = self
+                    .finish_outcome(turn_id, &call.id, &spec.name, denied_out, approval_record)
+                    .await;
+                return CallExecution {
+                    outcome,
+                    failure: None,
+                };
+            }
 
-            // 步骤 6：大输出截断落盘保护 + PostToolUse 钩子
-            let truncated = truncate_tool_output(raw_output, &call.id, &self.truncation).await;
-            let final_output = self
-                .run_post_hooks(turn_id, &call.id, &spec, truncated)
-                .await?;
-
-            self.finish_outcome(turn_id, &call.id, &spec.name, final_output, approval_record)
-                .await
+            // 步骤 4-6：发射 ToolStarted、受控执行、后置脱敏钩子与截断落盘
+            self.execute_approved_call(
+                turn_id,
+                call.id,
+                tool.as_ref(),
+                spec,
+                input,
+                approval_record,
+                cancel,
+            )
+            .await
         }
         .instrument(span)
         .await
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "internal step decomposition")]
+    async fn execute_approved_call(
+        &self,
+        turn_id: TurnId,
+        call_id: ToolCallId,
+        tool: &dyn Tool,
+        spec: ToolSpec,
+        input: Value,
+        approval_record: Option<ApprovalRecord>,
+        cancel: CancellationToken,
+    ) -> CallExecution {
+        // 自此处起无论执行成功、取消、内部出错还是后置钩子失败，均补齐 ToolFinished 并保留 approval_record。
+        let hook_input = input.clone();
+        let _ = self
+            .event_tx
+            .send(AgentEvent::ToolStarted {
+                turn_id,
+                call_id: call_id.clone(),
+                tool_name: spec.name.clone(),
+            })
+            .await;
+
+        let raw_output = match self
+            .invoke_tool_with_progress(turn_id, &call_id, tool, input, cancel.clone())
+            .await
+        {
+            Ok(output) => output,
+            Err(err) => {
+                let msg = if matches!(err, CoreError::Cancelled) {
+                    "Tool call cancelled. Verify side effects before retrying.".to_owned()
+                } else {
+                    err.to_string()
+                };
+                let outcome = self
+                    .finish_outcome(
+                        turn_id,
+                        &call_id,
+                        &spec.name,
+                        ToolOutput::error(msg),
+                        approval_record,
+                    )
+                    .await;
+                return CallExecution {
+                    outcome,
+                    failure: Some(err),
+                };
+            }
+        };
+
+        // 步骤 6：先执行 PostToolUse 脱敏与审计，再执行截断落盘保护，确保敏感密钥不落盘且终值受上限约束
+        let post_output = match self
+            .run_post_hooks(turn_id, &call_id, &spec, &hook_input, raw_output, &cancel)
+            .await
+        {
+            Ok(output) => output,
+            Err(err) => {
+                let msg = if matches!(err, CoreError::Cancelled) {
+                    "Tool call cancelled. Verify side effects before retrying.".to_owned()
+                } else {
+                    err.to_string()
+                };
+                let outcome = self
+                    .finish_outcome(
+                        turn_id,
+                        &call_id,
+                        &spec.name,
+                        ToolOutput::error(msg),
+                        approval_record,
+                    )
+                    .await;
+                return CallExecution {
+                    outcome,
+                    failure: Some(err),
+                };
+            }
+        };
+
+        let final_output = truncate_tool_output(post_output, &call_id, &self.truncation).await;
+        let outcome = self
+            .finish_outcome(turn_id, &call_id, &spec.name, final_output, approval_record)
+            .await;
+        CallExecution {
+            outcome,
+            failure: None,
+        }
     }
 
     async fn run_pre_hooks(
@@ -302,6 +406,7 @@ impl ToolPipeline {
         call_id: &ToolCallId,
         spec: &ToolSpec,
         input: &mut Value,
+        cancel: &CancellationToken,
     ) -> Result<Option<ToolOutput>, CoreError> {
         let mut hook_ctx = ToolHookContext {
             session_id: self.session_id,
@@ -312,7 +417,11 @@ impl ToolPipeline {
         };
 
         for hook in self.hooks.iter() {
-            match hook.before_tool(&hook_ctx).await? {
+            let action = tokio::select! {
+                () = cancel.cancelled() => return Err(CoreError::Cancelled),
+                res = hook.before_tool(&hook_ctx) => res?,
+            };
+            match action {
                 ToolHookAction::Continue => {}
                 ToolHookAction::ModifyInput(new_input) => {
                     *input = new_input.clone();
@@ -449,22 +558,21 @@ impl ToolPipeline {
             }
         });
 
+        let call_cancel = cancel.child_token();
         let tool_ctx = ToolContext {
             session_id: self.session_id,
             turn_id,
             call_id: call_id.clone(),
             workspace_root: self.workspace_root.clone(),
             sandbox: Arc::clone(&self.sandbox),
-            cancel: cancel.clone(),
+            cancel: call_cancel.clone(),
             progress: ProgressSender::new(prog_tx),
         };
 
         let timeout_dur = self.default_tool_timeout;
+        let mut timed_out_grace_ok = None;
         let exec_result = {
-            let mut exec_fut = std::pin::pin!(tokio::time::timeout(
-                timeout_dur,
-                tool.execute(tool_ctx, input)
-            ));
+            let mut exec_fut = std::pin::pin!(tool.execute(tool_ctx, input));
             tokio::select! {
                 () = cancel.cancelled() => {
                     // 给予遵守 CancellationToken 契约的工具短暂的优雅清理窗口（须略长于子代理 200ms 退出等待），
@@ -473,22 +581,38 @@ impl ToolPipeline {
                     progress_task.abort();
                     return Err(CoreError::Cancelled);
                 }
-                timed = &mut exec_fut => timed,
+                () = tokio::time::sleep(timeout_dur) => {
+                    // 超时先取消单次调用专属子令牌并等待优雅清理，防止沙箱子进程或子代理继续空转
+                    call_cancel.cancel();
+                    let grace = tokio::time::timeout(Duration::from_millis(350), &mut exec_fut).await;
+                    timed_out_grace_ok = Some(grace.is_ok());
+                    Ok(ToolOutput::error(
+                        ToolError::Timeout {
+                            duration: timeout_dur,
+                        }
+                        .to_string(),
+                    ))
+                }
+                res = &mut exec_fut => res,
             }
         };
 
-        // `exec_fut` 已离开作用域释放 `tool_ctx`，待已排队的进度消息刷出后再发射 `ToolFinished`
-        let _ = progress_task.await;
+        // `exec_fut` 已离开作用域释放 `tool_ctx`；若工具正常退出或超时优雅收尾则刷出进度消息
+        match timed_out_grace_ok {
+            Some(true) => {
+                let _ = tokio::time::timeout(Duration::from_millis(50), progress_task).await;
+            }
+            Some(false) => {
+                progress_task.abort();
+            }
+            None => {
+                let _ = progress_task.await;
+            }
+        }
 
         match exec_result {
-            Err(_elapsed) => Ok(ToolOutput::error(
-                ToolError::Timeout {
-                    duration: timeout_dur,
-                }
-                .to_string(),
-            )),
-            Ok(Ok(out)) => Ok(out),
-            Ok(Err(tool_err)) => {
+            Ok(out) => Ok(out),
+            Err(tool_err) => {
                 if tool_err.is_model_recoverable() {
                     Ok(ToolOutput::error(tool_err.to_string()))
                 } else if matches!(tool_err, ToolError::Cancelled) {
@@ -505,20 +629,24 @@ impl ToolPipeline {
         turn_id: TurnId,
         call_id: &ToolCallId,
         spec: &ToolSpec,
+        input: &Value,
         mut output: ToolOutput,
+        cancel: &CancellationToken,
     ) -> Result<ToolOutput, CoreError> {
         let hook_ctx = ToolHookContext {
             session_id: self.session_id,
             turn_id,
             call_id: call_id.clone(),
             spec: spec.clone(),
-            input: Value::Null,
+            input: input.clone(),
         };
 
         for hook in self.hooks.iter() {
-            if let PostToolHookAction::ModifyOutput(modified) =
-                hook.after_tool(&hook_ctx, &output).await?
-            {
+            let action = tokio::select! {
+                () = cancel.cancelled() => return Err(CoreError::Cancelled),
+                res = hook.after_tool(&hook_ctx, &output) => res?,
+            };
+            if let PostToolHookAction::ModifyOutput(modified) = action {
                 output = modified;
             }
         }
@@ -532,7 +660,7 @@ impl ToolPipeline {
         tool_name: &str,
         output: ToolOutput,
         approval_record: Option<ApprovalRecord>,
-    ) -> Result<ToolCallOutcome, CoreError> {
+    ) -> ToolCallOutcome {
         let preview = output.preview(200);
         let _ = self
             .event_tx
@@ -545,7 +673,7 @@ impl ToolPipeline {
             })
             .await;
 
-        Ok(ToolCallOutcome {
+        ToolCallOutcome {
             call_id: call_id.clone(),
             result_block: ContentBlock::ToolResult {
                 tool_use_id: call_id.clone(),
@@ -553,6 +681,6 @@ impl ToolPipeline {
                 is_error: output.is_error,
             },
             approval_record,
-        })
+        }
     }
 }

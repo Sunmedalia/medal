@@ -224,6 +224,9 @@ pub enum StateError {
     /// 试图重复写入已存在的 [`EntryId`]。
     #[error("duplicate session entry '{0}'")]
     DuplicateEntry(EntryId),
+    /// 非空会话中再次尝试写入 `parent_id: None` 的第二根节点，破坏单根 DAG 不变量。
+    #[error("session already has a root entry; entry '{0}' must specify parent_id")]
+    MultipleRoots(EntryId),
     /// 新节点的 `parent_id` 指向当前会话中不存在的节点，破坏 DAG 连通性。
     #[error("entry '{entry_id}' references unknown parent '{parent_id}'")]
     UnknownParent {

@@ -6,12 +6,17 @@
 //!   中附带文件路径，模型如有需要可用只读工具分段检索细节。
 
 use std::fmt::Write as _;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use medal_protocol::{ToolCallId, ToolOutputBlock};
 use tokio::fs;
+use tokio::io::AsyncWriteExt;
 
 use crate::ports::ToolOutput;
+
+const MAX_SPILL_ID_BYTES: usize = 120;
+const MAX_COLLISION_ATTEMPTS: usize = 1_000;
 
 /// 控制工具输出内联上限与落盘目录的配置。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,15 +65,23 @@ pub async fn truncate_tool_output(
         None => None,
     };
 
+    let non_text_blocks: Vec<ToolOutputBlock> = output
+        .content
+        .into_iter()
+        .filter(|block| !matches!(block, ToolOutputBlock::Text { .. }))
+        .collect();
+
+    let mut content = Vec::with_capacity(2 + non_text_blocks.len());
+    content.push(ToolOutputBlock::Text { text: kept_text });
+    content.push(ToolOutputBlock::TruncatedNotice {
+        original_bytes,
+        kept_bytes,
+        spill_path,
+    });
+    content.extend(non_text_blocks);
+
     ToolOutput {
-        content: vec![
-            ToolOutputBlock::Text { text: kept_text },
-            ToolOutputBlock::TruncatedNotice {
-                original_bytes,
-                kept_bytes,
-                spill_path,
-            },
-        ],
+        content,
         is_error: output.is_error,
     }
 }
@@ -132,8 +145,11 @@ async fn write_spill_file(dir: &Path, call_id: &ToolCallId, content: &str) -> Op
         return None;
     }
 
-    let mut safe_id = String::with_capacity(call_id.as_str().len());
+    let mut safe_id = String::with_capacity(call_id.as_str().len().min(MAX_SPILL_ID_BYTES));
     for ch in call_id.as_str().chars() {
+        if safe_id.len() >= MAX_SPILL_ID_BYTES {
+            break;
+        }
         if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
             safe_id.push(ch);
         } else {
@@ -144,13 +160,40 @@ async fn write_spill_file(dir: &Path, call_id: &ToolCallId, content: &str) -> Op
         let _ = write!(safe_id, "tool_output");
     }
 
-    let path = dir.join(format!("{safe_id}.txt"));
-    if let Err(err) = fs::write(&path, content.as_bytes()).await {
-        tracing::warn!(path = %path.display(), error = %err, "failed to spill oversized tool output");
-        return None;
+    for attempt in 0..=MAX_COLLISION_ATTEMPTS {
+        let file_name = if attempt == 0 {
+            format!("{safe_id}.txt")
+        } else {
+            format!("{safe_id}-{attempt}.txt")
+        };
+        let path = dir.join(file_name);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .await
+        {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(content.as_bytes()).await {
+                    tracing::warn!(path = %path.display(), error = %err, "failed to spill oversized tool output");
+                    let _ = fs::remove_file(&path).await;
+                    return None;
+                }
+                if let Err(err) = file.flush().await {
+                    tracing::warn!(path = %path.display(), error = %err, "failed to flush spilled tool output");
+                }
+                return Some(path.display().to_string());
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                tracing::warn!(path = %path.display(), error = %err, "failed to create spill file");
+                return None;
+            }
+        }
     }
 
-    Some(path.display().to_string())
+    tracing::warn!(dir = %dir.display(), id = %safe_id, "exhausted spill filename collision suffixes");
+    None
 }
 
 #[cfg(test)]
@@ -204,5 +247,75 @@ mod tests {
             }
             _ => panic!("expected TruncatedNotice block"),
         }
+    }
+
+    #[tokio::test]
+    async fn spill_avoids_overwriting_colliding_ids_caps_long_ids_and_keeps_non_text_blocks() {
+        let dir = tempdir().unwrap();
+        let config = TruncationConfig {
+            max_inline_bytes: 120,
+            spill_dir: Some(dir.path().to_path_buf()),
+        };
+
+        let id1 = ToolCallId::new("call/1").unwrap();
+        let id2 = ToolCallId::new("call:1").unwrap();
+        let out1 = ToolOutput {
+            content: vec![
+                ToolOutputBlock::text("A".repeat(300)),
+                ToolOutputBlock::TruncatedNotice {
+                    original_bytes: 999,
+                    kept_bytes: 300,
+                    spill_path: Some("upstream.txt".to_owned()),
+                },
+            ],
+            is_error: false,
+        };
+        let out2 = ToolOutput::text("B".repeat(300));
+
+        let res1 = truncate_tool_output(out1, &id1, &config).await;
+        let res2 = truncate_tool_output(out2, &id2, &config).await;
+
+        assert_eq!(res1.content.len(), 3);
+        let path1 = match &res1.content[1] {
+            ToolOutputBlock::TruncatedNotice { spill_path, .. } => {
+                spill_path.as_ref().unwrap().clone()
+            }
+            _ => panic!("expected TruncatedNotice"),
+        };
+        let path2 = match &res2.content[1] {
+            ToolOutputBlock::TruncatedNotice { spill_path, .. } => {
+                spill_path.as_ref().unwrap().clone()
+            }
+            _ => panic!("expected TruncatedNotice"),
+        };
+        assert_ne!(path1, path2);
+        assert_eq!(
+            tokio::fs::read_to_string(&path1).await.unwrap(),
+            "A".repeat(300)
+        );
+        assert_eq!(
+            tokio::fs::read_to_string(&path2).await.unwrap(),
+            "B".repeat(300)
+        );
+
+        let long_id = ToolCallId::new("x".repeat(300)).unwrap();
+        let res_long =
+            truncate_tool_output(ToolOutput::text("C".repeat(300)), &long_id, &config).await;
+        let long_path = match &res_long.content[1] {
+            ToolOutputBlock::TruncatedNotice { spill_path, .. } => {
+                spill_path.as_ref().unwrap().clone()
+            }
+            _ => panic!("expected TruncatedNotice"),
+        };
+        let file_name = std::path::Path::new(&long_path)
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(file_name.len() <= 130);
+        assert_eq!(
+            tokio::fs::read_to_string(&long_path).await.unwrap(),
+            "C".repeat(300)
+        );
     }
 }

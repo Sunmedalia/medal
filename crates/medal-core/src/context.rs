@@ -7,8 +7,10 @@
 //! - 搭配固定的 `system_prompt` 与字典序稳定的 `tools`，保证多轮请求的前缀字节完全一致，
 //!   从而最大化命中 Anthropic / OpenAI 的 Prompt Cache。
 
+use std::collections::HashMap;
+
 use medal_protocol::{
-    ContentBlock, EntryId, EntryPayload, Message, Role, ToolOutputBlock, ToolSpec,
+    ContentBlock, EntryId, EntryPayload, Message, Role, ToolCallId, ToolOutputBlock, ToolSpec,
 };
 
 use crate::error::{CoreError, StateError};
@@ -60,7 +62,8 @@ impl ContextBudget {
 
     /// 判断估算输入 Token 是否已达到主动压缩阈值。
     pub fn should_compact(&self, estimated_tokens: u64) -> bool {
-        estimated_tokens >= self.compaction_trigger_tokens()
+        let trigger = self.compaction_trigger_tokens();
+        trigger > 0 && estimated_tokens >= trigger
     }
 }
 
@@ -119,11 +122,51 @@ impl TokenEstimator for HeuristicTokenEstimator {
 }
 
 impl HeuristicTokenEstimator {
+    fn estimate_json_value(self, value: &serde_json::Value) -> u64 {
+        match value {
+            serde_json::Value::Null | serde_json::Value::Bool(_) => 1,
+            serde_json::Value::Number(num) => {
+                if let Some(u) = num.as_u64() {
+                    let digits = u.checked_ilog10().map_or(1, |d| u64::from(d) + 1);
+                    digits.saturating_add(3) / 4
+                } else if let Some(i) = num.as_i64() {
+                    let digits = i
+                        .unsigned_abs()
+                        .checked_ilog10()
+                        .map_or(1, |d| u64::from(d) + 1)
+                        .saturating_add(u64::from(i < 0));
+                    digits.saturating_add(3) / 4
+                } else {
+                    2
+                }
+            }
+            serde_json::Value::String(s) => self.estimate_text(s).saturating_add(1),
+            serde_json::Value::Array(arr) => {
+                let mut sum: u64 = 1;
+                for item in arr {
+                    sum = sum
+                        .saturating_add(self.estimate_json_value(item))
+                        .saturating_add(1);
+                }
+                sum
+            }
+            serde_json::Value::Object(map) => {
+                let mut sum: u64 = 1;
+                for (k, v) in map {
+                    sum = sum
+                        .saturating_add(self.estimate_text(k))
+                        .saturating_add(self.estimate_json_value(v))
+                        .saturating_add(2);
+                }
+                sum
+            }
+        }
+    }
+
     fn estimate_tool_spec(self, spec: &ToolSpec) -> u64 {
-        let schema_str = spec.input_schema.to_string();
         self.estimate_text(&spec.name)
             .saturating_add(self.estimate_text(&spec.description))
-            .saturating_add(self.estimate_text(&schema_str))
+            .saturating_add(self.estimate_json_value(&spec.input_schema))
             .saturating_add(16)
     }
 
@@ -133,7 +176,7 @@ impl HeuristicTokenEstimator {
             ContentBlock::Thinking { text, .. } => self.estimate_text(text).saturating_add(8),
             ContentBlock::ToolUse { name, input, .. } => self
                 .estimate_text(name)
-                .saturating_add(self.estimate_text(&input.to_string()))
+                .saturating_add(self.estimate_json_value(input))
                 .saturating_add(12),
             ContentBlock::ToolResult { content, .. } => {
                 let mut sum: u64 = 8;
@@ -330,23 +373,50 @@ impl ContextProjector {
     }
 }
 
-// 旧版取消、进程意外退出或恰好在 ToolUse 处分叉时可能缺失结果。
-// 仅在投影视图中补齐，不能重放工具或将未知的副作用报告成成功。
-fn append_tool_results(messages: &mut Vec<Message>, mut results: Vec<ContentBlock>) {
-    if let Some(previous) = messages.last().filter(|msg| msg.role == Role::Assistant) {
-        for block in &previous.content {
-            if let ContentBlock::ToolUse { id, .. } = block
-                && !results.iter().any(|res| matches!(res, ContentBlock::ToolResult {tool_use_id, ..} if tool_use_id == id))
-            {
-                results.push(ContentBlock::tool_result_text(
-                    id.clone(), "Tool result missing after interruption. Verify side effects before retrying.", true,
-                ));
-            }
+// 旧版取消、进程意外退出或恰好在 ToolUse 处分叉时可能缺失或孤立结果。
+// 仅在投影视图中按紧邻 Assistant 的 ToolUse 顺序补齐/过滤，绝不重放工具或发送无主 Role::Tool。
+fn append_tool_results(messages: &mut Vec<Message>, results: Vec<ContentBlock>) {
+    let Some(previous) = messages.last().filter(|msg| msg.role == Role::Assistant) else {
+        return;
+    };
+
+    let expected_ids: Vec<&ToolCallId> = previous
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::ToolUse { id, .. } => Some(id),
+            _ => None,
+        })
+        .collect();
+
+    if expected_ids.is_empty() {
+        return;
+    }
+
+    let mut by_id: HashMap<ToolCallId, ContentBlock> = HashMap::with_capacity(results.len());
+    for block in results {
+        if let ContentBlock::ToolResult {
+            ref tool_use_id, ..
+        } = block
+        {
+            by_id.entry(tool_use_id.clone()).or_insert(block);
         }
     }
-    if !results.is_empty() {
-        messages.push(Message::tool_results(results));
+
+    let mut ordered_results = Vec::with_capacity(expected_ids.len());
+    for id in expected_ids {
+        if let Some(matched) = by_id.remove(id) {
+            ordered_results.push(matched);
+        } else {
+            ordered_results.push(ContentBlock::tool_result_text(
+                id.clone(),
+                "Tool result missing after interruption. Verify side effects before retrying.",
+                true,
+            ));
+        }
     }
+
+    messages.push(Message::tool_results(ordered_results));
 }
 
 #[cfg(test)]
@@ -554,5 +624,114 @@ mod tests {
             projected.request.cache_key.as_deref(),
             Some(format!("medal-session-{sid}").as_str())
         );
+    }
+
+    #[test]
+    fn projection_drops_orphan_tool_results_and_aligns_partial_results() {
+        let mut state = SessionState::new(SessionId::new());
+        let id_a = medal_protocol::ToolCallId::new("t_a").unwrap();
+        let id_b = medal_protocol::ToolCallId::new("t_b").unwrap();
+        let orphan_id = medal_protocol::ToolCallId::new("orphan").unwrap();
+
+        let root = SessionEntry::new(
+            None,
+            10,
+            EntryPayload::SessionCreated {
+                model: "mock".into(),
+                system_prompt: String::new(),
+            },
+        );
+        let u1 = SessionEntry::new(
+            Some(root.id),
+            20,
+            EntryPayload::UserMessage {
+                content: vec![ContentBlock::text("old")],
+            },
+        );
+        let cp = SessionEntry::new(
+            Some(u1.id),
+            30,
+            EntryPayload::CompactionCheckpoint {
+                summary: "sum".into(),
+                covers_up_to: u1.id,
+                original_entry_count: 1,
+                estimated_tokens: 4,
+            },
+        );
+        // 检查点之后的孤立 ToolResults（前序为合成 User 摘要而非 ToolUse）应被过滤
+        let orphan_tr = SessionEntry::new(
+            Some(cp.id),
+            40,
+            EntryPayload::ToolResults {
+                turn_id: TurnId::new(),
+                results: vec![ContentBlock::tool_result_text(orphan_id, "stale", false)],
+            },
+        );
+        let a1 = SessionEntry::new(
+            Some(orphan_tr.id),
+            50,
+            EntryPayload::AssistantMessage {
+                turn_id: TurnId::new(),
+                content: vec![
+                    ContentBlock::ToolUse {
+                        id: id_a.clone(),
+                        name: "read".into(),
+                        input: serde_json::json!({ "n": 42, "arr": [true, null] }),
+                    },
+                    ContentBlock::ToolUse {
+                        id: id_b.clone(),
+                        name: "read".into(),
+                        input: serde_json::json!({}),
+                    },
+                ],
+                usage: TokenUsage::default(),
+                stop_reason: StopReason::ToolUse,
+            },
+        );
+        // 仅包含乱序/重复的 t_b 结果，缺失 t_a
+        let partial_tr = SessionEntry::new(
+            Some(a1.id),
+            60,
+            EntryPayload::ToolResults {
+                turn_id: TurnId::new(),
+                results: vec![
+                    ContentBlock::tool_result_text(id_b.clone(), "ok_b", false),
+                    ContentBlock::tool_result_text(id_b.clone(), "dup_b", false),
+                ],
+            },
+        );
+
+        for e in [root, u1, cp, orphan_tr, a1, partial_tr] {
+            state.apply(e).unwrap();
+        }
+
+        let projected = ContextProjector::project(
+            &state,
+            &ToolRegistry::new(),
+            &ContextBudget {
+                context_window: 100,
+                reserve_output_tokens: 100,
+                compaction_threshold_percent: 80,
+                max_compaction_trigger_tokens: None,
+            },
+            &HeuristicTokenEstimator,
+            &ProjectionConfig::default(),
+        )
+        .unwrap();
+
+        // 零有效上限下不应误触发压缩
+        assert!(!projected.needs_compaction);
+        // 仅保留 Summary + Assistant + 对齐后的 ToolResults（孤立项被丢弃）
+        assert_eq!(projected.request.messages.len(), 3);
+        assert_eq!(projected.request.messages[2].role, Role::Tool);
+        assert_eq!(projected.request.messages[2].content.len(), 2);
+        assert!(matches!(
+            &projected.request.messages[2].content[0],
+            ContentBlock::ToolResult { tool_use_id, is_error: true, .. } if *tool_use_id == id_a
+        ));
+        assert!(matches!(
+            &projected.request.messages[2].content[1],
+            ContentBlock::ToolResult { tool_use_id, is_error: false, .. } if *tool_use_id == id_b
+        ));
     }
 }

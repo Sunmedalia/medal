@@ -13,7 +13,8 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::path::{Component, Path};
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use medal_protocol::{CapabilityKind, PolicyDecision, PolicyMode, SessionId, ToolSpec};
@@ -306,25 +307,34 @@ impl Policy for RulePolicy {
     }
 }
 
-/// 敏感文件与密钥路径保护策略：检查文件操作入参，防止篡改 `.env`、私钥与 Git 核心配置。
+/// 敏感文件与密钥路径保护策略：检查文件操作入参，防止篡改 `.env`、私钥与 `.git` 目录。
 #[derive(Debug, Clone)]
 pub struct ProtectedPathPolicy {
     patterns: Vec<String>,
     protect_reads: bool,
     hard_deny: bool,
+    case_insensitive: bool,
 }
 
 impl ProtectedPathPolicy {
-    /// 自定义路径保护模式列表。
+    /// 自定义路径保护模式列表（默认开启大小写不敏感匹配以兼容 macOS/Windows 文件系统）。
     pub const fn new(patterns: Vec<String>, protect_reads: bool, hard_deny: bool) -> Self {
         Self {
             patterns,
             protect_reads,
             hard_deny,
+            case_insensitive: true,
         }
     }
 
-    /// 生产默认写入保护：以不可绕过的 [`PolicyVerdict::HardDeny`] 保护 `.env`、证书私钥与 `.git` 元数据。
+    /// 配置是否执行大小写不敏感路径匹配。
+    #[must_use]
+    pub const fn with_case_insensitive(mut self, case_insensitive: bool) -> Self {
+        self.case_insensitive = case_insensitive;
+        self
+    }
+
+    /// 生产默认写入保护：以不可绕过的 [`PolicyVerdict::HardDeny`] 保护 `.env`、证书私钥与完整 `.git` 目录（含 `.git/hooks/*`）。
     pub fn default_write_protection() -> Self {
         Self {
             patterns: vec![
@@ -332,13 +342,16 @@ impl ProtectedPathPolicy {
                 ".env.*".to_owned(),
                 "*.pem".to_owned(),
                 "*.key".to_owned(),
-                ".git/config".to_owned(),
-                ".git/HEAD".to_owned(),
+                ".git".to_owned(),
+                ".git/*".to_owned(),
+                "*/.git".to_owned(),
+                "*/.git/*".to_owned(),
                 "id_rsa".to_owned(),
                 "id_ed25519".to_owned(),
             ],
             protect_reads: false,
             hard_deny: true,
+            case_insensitive: true,
         }
     }
 }
@@ -359,24 +372,44 @@ impl Policy for ProtectedPathPolicy {
         }
 
         for raw_path in extract_candidate_paths(ctx.input) {
-            let (rel_path, file_name) = normalize_path_variants(raw_path, ctx.workspace_root);
-            for pattern in &self.patterns {
-                if glob_match(pattern, &rel_path)
-                    || (!file_name.is_empty() && glob_match(pattern, &file_name))
-                {
-                    let reason = format!(
-                        "access to protected path '{raw_path}' (matched '{pattern}') is blocked"
-                    );
-                    return if self.hard_deny {
-                        PolicyVerdict::HardDeny { reason }
-                    } else {
-                        PolicyVerdict::Deny { reason }
-                    };
+            let variants = normalize_path_variants(raw_path, ctx.workspace_root);
+            for (rel_path, file_name) in &variants {
+                for pattern in &self.patterns {
+                    if self.matches_pattern(pattern, rel_path, file_name) {
+                        let reason = format!(
+                            "access to protected path '{raw_path}' (matched '{pattern}') is blocked"
+                        );
+                        return if self.hard_deny {
+                            PolicyVerdict::HardDeny { reason }
+                        } else {
+                            PolicyVerdict::Deny { reason }
+                        };
+                    }
                 }
             }
         }
 
         PolicyVerdict::Abstain
+    }
+}
+
+impl ProtectedPathPolicy {
+    fn matches_pattern(&self, pattern: &str, rel_path: &str, file_name: &str) -> bool {
+        if self.case_insensitive {
+            let pat_lower = pattern.to_lowercase();
+            let rel_lower = rel_path.to_lowercase();
+            if glob_match(&pat_lower, &rel_lower) {
+                return true;
+            }
+            if !file_name.is_empty() {
+                let file_lower = file_name.to_lowercase();
+                return glob_match(&pat_lower, &file_lower);
+            }
+            false
+        } else {
+            glob_match(pattern, rel_path)
+                || (!file_name.is_empty() && glob_match(pattern, file_name))
+        }
     }
 }
 
@@ -407,7 +440,13 @@ impl ShellPrefixPolicy {
         Self {
             hard_deny_patterns: vec![
                 "*rm -rf /*".to_owned(),
+                "*rm -fr /*".to_owned(),
+                "*rm -r -f /*".to_owned(),
+                "*rm -f -r /*".to_owned(),
                 "*rm -rf ~*".to_owned(),
+                "*rm -fr ~*".to_owned(),
+                "*rm -r -f ~*".to_owned(),
+                "*rm -f -r ~*".to_owned(),
                 "*mkfs.*".to_owned(),
             ],
             deny_patterns: Vec::new(),
@@ -436,9 +475,10 @@ impl Policy for ShellPrefixPolicy {
             return PolicyVerdict::Abstain;
         };
         let cmd = raw_cmd.trim();
+        let normalized_cmd = collapse_whitespace(cmd);
 
         for pattern in &self.hard_deny_patterns {
-            if glob_match(pattern, cmd) {
+            if glob_match(pattern, &normalized_cmd) {
                 return PolicyVerdict::HardDeny {
                     reason: format!("command matches hard-deny pattern '{pattern}'"),
                 };
@@ -446,17 +486,23 @@ impl Policy for ShellPrefixPolicy {
         }
 
         for pattern in &self.deny_patterns {
-            if glob_match(pattern, cmd) {
+            if glob_match(pattern, &normalized_cmd) {
                 return PolicyVerdict::Deny {
                     reason: format!("command matches deny pattern '{pattern}'"),
                 };
             }
         }
 
-        // 设计意图：仅当命令不含管道/链式拼接符时才按前缀放行，防止 `cargo test && rm -rf ...` 绕过前缀白名单。
-        if !contains_shell_chaining(cmd) {
+        // 显式请求联网执行时绝不因安全命令前缀而跳过网络审批
+        if ctx.input.get("allow_network").and_then(Value::as_bool) == Some(true) {
+            return PolicyVerdict::Abstain;
+        }
+
+        // 设计意图：仅当命令不含任何管道/后台/重定向/命令替换等元字符及危险写标志时才按前缀放行，
+        // 防止 `cargo test & evil`、`git status > .env` 或 `git diff --output=.env` 绕过审批。
+        if !contains_shell_metacharacters(cmd) && !contains_dangerous_git_args(&normalized_cmd) {
             for prefix in &self.allow_prefixes {
-                if matches_command_prefix(cmd, prefix) {
+                if matches_command_prefix(&normalized_cmd, prefix) {
                     return PolicyVerdict::Allow;
                 }
             }
@@ -770,16 +816,41 @@ fn extract_candidate_paths(input: &Value) -> Vec<&str> {
     paths
 }
 
-fn normalize_path_variants(raw_path: &str, workspace_root: &Path) -> (String, String) {
+fn normalize_path_variants(raw_path: &str, workspace_root: &Path) -> Vec<(String, String)> {
+    let mut variants = Vec::with_capacity(2);
     let path = Path::new(raw_path);
-    let stripped = if path.is_absolute() {
+    let lexical_stripped = if path.is_absolute() {
         path.strip_prefix(workspace_root).unwrap_or(path)
     } else {
         path
     };
+    let lexical = extract_rel_and_name(lexical_stripped);
+    variants.push(lexical);
 
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        workspace_root.join(path)
+    };
+    if let Some(resolved_phys) = canonicalize_existing_or_ancestor(&candidate) {
+        let canon_root = std::fs::canonicalize(workspace_root).ok();
+        let phys_stripped = canon_root
+            .as_deref()
+            .and_then(|root| resolved_phys.strip_prefix(root).ok())
+            .or_else(|| resolved_phys.strip_prefix(workspace_root).ok())
+            .unwrap_or(resolved_phys.as_path());
+        let phys_pair = extract_rel_and_name(phys_stripped);
+        if !variants.contains(&phys_pair) {
+            variants.push(phys_pair);
+        }
+    }
+
+    variants
+}
+
+fn extract_rel_and_name(path: &Path) -> (String, String) {
     let mut parts: Vec<String> = Vec::new();
-    for comp in stripped.components() {
+    for comp in path.components() {
         match comp {
             Component::ParentDir => {
                 let _ = parts.pop();
@@ -790,20 +861,90 @@ fn normalize_path_variants(raw_path: &str, workspace_root: &Path) -> (String, St
             Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
         }
     }
-
     let rel = parts.join("/");
     let file_name = parts.last().cloned().unwrap_or_default();
     (rel, file_name)
 }
 
-fn contains_shell_chaining(cmd: &str) -> bool {
-    cmd.contains("&&")
-        || cmd.contains("||")
-        || cmd.contains(';')
-        || cmd.contains('|')
-        || cmd.contains('`')
-        || cmd.contains("$(")
-        || cmd.contains('\n')
+fn canonicalize_existing_or_ancestor(candidate: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = std::fs::canonicalize(candidate) {
+        return Some(canon);
+    }
+
+    let mut cursor = candidate.to_path_buf();
+    let mut trailing = Vec::new();
+    loop {
+        match std::fs::canonicalize(&cursor) {
+            Ok(mut canon_ancestor) => {
+                for seg in trailing.into_iter().rev() {
+                    canon_ancestor.push(seg);
+                }
+                return Some(canon_ancestor);
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                let last = cursor.components().next_back()?;
+                match last {
+                    Component::Normal(seg) => trailing.push(seg.to_os_string()),
+                    Component::CurDir => {}
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                        return None;
+                    }
+                }
+                if !cursor.pop() {
+                    return None;
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+fn collapse_whitespace(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut prev_ws = false;
+    for ch in input.chars() {
+        if ch.is_whitespace() {
+            if !prev_ws && !out.is_empty() {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(ch);
+            prev_ws = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn contains_shell_metacharacters(cmd: &str) -> bool {
+    cmd.contains(['&', '|', ';', '>', '<', '`', '\n', '\r']) || cmd.contains("$(")
+}
+
+fn contains_dangerous_git_args(cmd: &str) -> bool {
+    let mut tokens = cmd.split_whitespace();
+    let Some(first) = tokens.next() else {
+        return false;
+    };
+    if first != "git" && !first.ends_with("/git") {
+        return false;
+    }
+    tokens.any(|tok| {
+        tok == "--output"
+            || tok.starts_with("--output=")
+            || tok == "--ext-diff"
+            || tok.starts_with("--ext-diff=")
+            || tok == "--exec-path"
+            || tok.starts_with("--exec-path=")
+            || tok == "--upload-pack"
+            || tok.starts_with("--upload-pack=")
+            || tok == "--receive-pack"
+            || tok.starts_with("--receive-pack=")
+            || tok == "-c"
+            || tok.starts_with("-c=")
+    })
 }
 
 fn matches_command_prefix(cmd: &str, prefix: &str) -> bool {
@@ -816,11 +957,49 @@ fn matches_command_prefix(cmd: &str, prefix: &str) -> bool {
 
 /// 零依赖、线性时间复杂度（`O(N + M)`）的通配符匹配器，支持 `*`（任意长度）与 `?`（单字符）。
 ///
-/// 设计意图：采用经典双指针贪心回溯算法而非正则引擎，既避免在 `medal-core` 引入重型
-/// `regex` 依赖，也从根本上免疫恶意通配符导致的指数回溯（ReDoS）。
+/// 设计意图：纯 ASCII 路径直接在 `&[u8]` 上零分配匹配；包含非 ASCII 字符时使用线性双指针算法
+/// （基于 `Vec<char>`），从根本上免疫恶意通配符导致的指数回溯（ReDoS）。
 pub fn glob_match(pattern: &str, text: &str) -> bool {
+    if pattern.is_ascii() && text.is_ascii() {
+        return glob_match_bytes(pattern.as_bytes(), text.as_bytes());
+    }
     let pattern_chars: Vec<char> = pattern.chars().collect();
     let text_chars: Vec<char> = text.chars().collect();
+    glob_match_slice(&pattern_chars, &text_chars)
+}
+
+fn glob_match_bytes(pattern: &[u8], text: &[u8]) -> bool {
+    let (mut pat_idx, mut txt_idx) = (0, 0);
+    let mut wildcard_pat_idx: Option<usize> = None;
+    let mut wildcard_txt_idx = 0;
+
+    while txt_idx < text.len() {
+        if pat_idx < pattern.len()
+            && (pattern[pat_idx] == b'?' || pattern[pat_idx] == text[txt_idx])
+        {
+            pat_idx += 1;
+            txt_idx += 1;
+        } else if pat_idx < pattern.len() && pattern[pat_idx] == b'*' {
+            wildcard_pat_idx = Some(pat_idx);
+            pat_idx += 1;
+            wildcard_txt_idx = txt_idx;
+        } else if let Some(saved_pat) = wildcard_pat_idx {
+            pat_idx = saved_pat + 1;
+            wildcard_txt_idx += 1;
+            txt_idx = wildcard_txt_idx;
+        } else {
+            return false;
+        }
+    }
+
+    while pat_idx < pattern.len() && pattern[pat_idx] == b'*' {
+        pat_idx += 1;
+    }
+
+    pat_idx == pattern.len()
+}
+
+fn glob_match_slice(pattern_chars: &[char], text_chars: &[char]) -> bool {
     let (mut pat_idx, mut txt_idx) = (0, 0);
     let mut wildcard_pat_idx: Option<usize> = None;
     let mut wildcard_txt_idx = 0;
@@ -887,6 +1066,114 @@ mod tests {
         assert!(!glob_match("read_?ile", "read_files"));
         assert!(glob_match("a*b*c", "axxxbyyyc"));
         assert!(!glob_match("a*b*c", "axxxbyyyd"));
+        assert!(glob_match("测试_*_文件.rs", "测试_核心_文件.rs"));
+        assert!(!glob_match("测试_?_文件.rs", "测试_核心_文件.rs"));
+    }
+
+    #[test]
+    fn protected_paths_blocks_git_hooks_case_variants_and_symlinks() {
+        let mut engine = PolicyEngine::safe_defaults().with_mode(PolicyMode::DangerouslyBypassAll);
+        let write_spec = spec("write_file", CapabilityKind::FsWrite);
+
+        for raw in [
+            ".git/hooks/pre-commit",
+            "sub/.git/hooks/post-checkout",
+            ".ENV",
+            ".Env.local",
+            ".GIT/config",
+            "ID_RSA",
+            "certs/SERVER.KEY",
+        ] {
+            let eval = engine.evaluate(&ctx(&write_spec, &json!({ "path": raw }), false));
+            assert_eq!(eval.matched_policy, "protected-paths", "failed on {raw}");
+            assert!(
+                matches!(eval.decision, PolicyDecision::Deny { .. }),
+                "expected deny on {raw}"
+            );
+            assert!(!eval.bypassed);
+        }
+
+        // 关闭大小写不敏感选项时应仅按精确大小写匹配
+        let mut sensitive_engine = PolicyEngine::new(PolicyConfig::allow_all());
+        sensitive_engine.prepend_policy(Arc::new(
+            ProtectedPathPolicy::default_write_protection().with_case_insensitive(false),
+        ));
+        assert_eq!(
+            sensitive_engine
+                .evaluate(&ctx(&write_spec, &json!({ "path": ".ENV" }), false))
+                .decision,
+            PolicyDecision::Allow
+        );
+
+        // 真实临时目录中的软链接绕过：safe_link -> .env 与 hooks_link -> .git/hooks
+        #[cfg(unix)]
+        {
+            let ws = tempfile::tempdir().unwrap();
+            std::fs::write(ws.path().join(".env"), "SECRET=1").unwrap();
+            std::fs::create_dir_all(ws.path().join(".git/hooks")).unwrap();
+            std::os::unix::fs::symlink(ws.path().join(".env"), ws.path().join("safe_link.txt"))
+                .unwrap();
+            std::os::unix::fs::symlink(ws.path().join(".git/hooks"), ws.path().join("hooks_link"))
+                .unwrap();
+
+            for path in ["safe_link.txt", "hooks_link/pre-commit"] {
+                let pctx = PolicyContext {
+                    session_id: SessionId::new(),
+                    workspace_root: ws.path(),
+                    spec: &write_spec,
+                    input: &json!({ "path": path }),
+                    is_subagent: false,
+                    sandbox_enabled: true,
+                };
+                let eval = engine.evaluate(&pctx);
+                assert_eq!(eval.matched_policy, "protected-paths", "failed on {path}");
+                assert!(matches!(eval.decision, PolicyDecision::Deny { .. }));
+            }
+        }
+        let _ = &mut engine;
+    }
+
+    #[test]
+    fn shell_prefix_blocks_metacharacters_network_git_flags_and_whitespace_rm() {
+        let mut engine = PolicyEngine::safe_defaults();
+        engine.prepend_policy(Arc::new(ShellPrefixPolicy::safe_dev_defaults()));
+        let shell_spec = spec("shell_exec", CapabilityKind::ProcessExec);
+
+        for bypass_cmd in [
+            json!({ "command": "cargo test & echo pwn" }),
+            json!({ "command": "git status > .env" }),
+            json!({ "command": "git diff < /etc/passwd" }),
+            json!({ "command": "git diff --output=.env" }),
+            json!({ "command": "git diff --ext-diff" }),
+            json!({ "command": "cargo test", "allow_network": true }),
+        ] {
+            let eval = engine.evaluate(&ctx(&shell_spec, &bypass_cmd, false));
+            assert!(
+                matches!(eval.decision, PolicyDecision::Ask { .. }),
+                "expected Ask for {bypass_cmd}"
+            );
+        }
+
+        for destructive in ["rm  -fr /", "rm\t-r -f /", "rm -f -r ~"] {
+            let eval =
+                engine.evaluate(&ctx(&shell_spec, &json!({ "command": destructive }), false));
+            assert_eq!(eval.matched_policy, "shell-prefix");
+            assert!(
+                matches!(eval.decision, PolicyDecision::Deny { .. }),
+                "expected HardDeny for {destructive}"
+            );
+        }
+
+        assert_eq!(
+            engine
+                .evaluate(&ctx(
+                    &shell_spec,
+                    &json!({ "command": "git status -s" }),
+                    false
+                ))
+                .decision,
+            PolicyDecision::Allow
+        );
     }
 
     #[test]

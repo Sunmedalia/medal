@@ -116,6 +116,10 @@ impl SessionState {
             return Err(StateError::DuplicateEntry(entry.id));
         }
 
+        if entry.parent_id.is_none() && !self.entries.is_empty() {
+            return Err(StateError::MultipleRoots(entry.id));
+        }
+
         // Rust 2024 let-chains：仅在携带 parent_id 且其不存在时报错
         if let Some(parent_id) = entry.parent_id
             && !self.entries.contains_key(&parent_id)
@@ -314,5 +318,21 @@ mod tests {
             state.apply(orphan),
             Err(StateError::UnknownParent { .. })
         ));
+
+        let second_root = mk_entry(
+            None,
+            300,
+            EntryPayload::SystemNote {
+                note: "second root".to_owned(),
+            },
+        );
+        let head_before = state.head();
+        let len_before = state.len();
+        assert!(matches!(
+            state.apply(second_root),
+            Err(StateError::MultipleRoots(_))
+        ));
+        assert_eq!(state.head(), head_before);
+        assert_eq!(state.len(), len_before);
     }
 }
