@@ -12,21 +12,33 @@
 //! - [`context`]：纯同步 [`ContextProjector`] 与 [`ContextBudget`]，从最新检查点稳定投影；
 //! - [`policy`]：可组合 [`Policy`] 策略链、分级 Bypass [`medal_protocol::PolicyMode`] 与
 //!   Fail-Closed [`PolicyEngine`]；
-//! - [`scheduler`]：基于因果写屏障的工具并发拆批算法 [`partition_tool_calls`]。
+//! - [`scheduler`]：基于因果写屏障的工具并发拆批算法 [`partition_tool_calls`]；
+//! - [`truncation`]：安全 UTF-8 字符边界的大输出截断与落盘保护；
+//! - [`compaction`]：确定性无网摘要器与基于模型的智能摘要器；
+//! - [`pipeline`]：统一 6 步工具拦截管线与无死锁 [`ApprovalBroker`]；
+//! - [`runtime`]：顶层 `select!` 无死锁 [`AgentRuntime`] Actor、[`SessionHandle`] 与 Turn 推理循环；
+//! - [`subagent`]：权限收紧、工具裁剪与级联取消的隔离子代理原语 [`SubagentSpawner`]。
 
+pub mod compaction;
 pub mod context;
 pub mod error;
+pub mod pipeline;
 pub mod policy;
 pub mod ports;
+pub mod runtime;
 pub mod scheduler;
 pub mod state;
+pub mod subagent;
 pub mod tool;
+pub mod truncation;
 
+pub use compaction::{DeterministicCompactor, ModelCompactor};
 pub use context::{
     ContextBudget, ContextProjector, HeuristicTokenEstimator, ProjectedContext, ProjectionConfig,
     TokenEstimator,
 };
 pub use error::{CoreError, ProviderError, SandboxError, StateError, StoreError, ToolError};
+pub use pipeline::{ApprovalBroker, ApprovalRecord, ToolCallOutcome};
 pub use policy::{
     DenyNestedSubagentPolicy, Policy, PolicyAction, PolicyConfig, PolicyContext, PolicyEngine,
     PolicyEvaluation, PolicyRule, PolicyVerdict, ProtectedPathPolicy, RulePolicy,
@@ -38,6 +50,9 @@ pub use ports::{
     PostToolHookAction, ProgressSender, ProviderCapabilities, SessionStore, ThinkingConfig, Tool,
     ToolContext, ToolHookAction, ToolHookContext, ToolOutput, ToolProvider, TurnHookAction,
 };
+pub use runtime::{AgentRuntime, RuntimeConfig, RuntimeDeps, SessionHandle};
 pub use scheduler::{ExecutionBatch, partition_tool_calls};
 pub use state::SessionState;
+pub use subagent::{SubagentResult, SubagentSpawner, SubagentSpec};
 pub use tool::{ToolRegistry, TypedTool, TypedToolAdapter};
+pub use truncation::{TruncationConfig, truncate_tool_output};

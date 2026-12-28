@@ -64,7 +64,7 @@ Layer 0（纯协议层）   : medal-protocol（仅 serde/uuid/thiserror，零 to
   - `PolicyEngine::evaluate`（可组合 `Policy` 策略链 + 分级 `PolicyMode` Bypass）
   - `partition_tool_calls`（工具读写并发拆批）
   - **收益**：全部逻辑 100% 确定性，单测毫秒级跑完，零竞态、零 flaky。
-- **Imperative Shell（M2 实现）**：
+- **Imperative Shell（M2 已实现）**：
   - `AgentRuntime` Actor、`ToolPipeline`（6 步统一工具管线）、`ApprovalBroker`、`truncation`、`compaction`、`SubagentSpawner`——只负责胶水编排、流式转发、取消信号与重试，不包含复杂业务规则。
 
 ### 决策 5：工具系统的三大巧思（`TypedTool` + `BTreeMap` + 因果屏障并发）
@@ -106,9 +106,9 @@ Layer 0（纯协议层）   : medal-protocol（仅 serde/uuid/thiserror，零 to
 
 ---
 
-## 四、M1 代码推荐阅读路线
+## 四、代码推荐阅读路线（M1 + M2）
 
-如果你打算逐个文件精读代码，建议按**由底向上、由纯数据到纯逻辑**的顺序阅读：
+如果你打算逐个文件精读代码，建议按**由底向上、由纯数据到异步编排**的顺序阅读：
 
 ### 第一站：`crates/medal-protocol`（纯数据与协议，约 5 分钟读完）
 1. [id.rs](../crates/medal-protocol/src/id.rs)  
@@ -136,6 +136,18 @@ Layer 0（纯协议层）   : medal-protocol（仅 serde/uuid/thiserror，零 to
 11. [scheduler.rs](../crates/medal-core/src/scheduler.rs)  
     - **看点**：仅 60 行实现带因果写屏障的最大连续只读并行拆批算法。
 
+### 第三站：M2 异步内核、存储与确定性回放测试（约 20 分钟读完）
+12. [truncation.rs](../crates/medal-core/src/truncation.rs) & [compaction.rs](../crates/medal-core/src/compaction.rs)  
+    - **看点**：安全多字节 UTF-8 字符边界头尾截断落盘保护，以及确定性无网摘要器 / 模型驱动摘要器。
+13. [pipeline.rs](../crates/medal-core/src/pipeline.rs)  
+    - **看点**：6 步统一工具拦截管线、`ApprovalBroker` 先注册 `oneshot` 再发事件的无竞态/无死锁设计，以及只读并发 `try_join_all` 下的异常级联取消。
+14. [runtime.rs](../crates/medal-core/src/runtime.rs) & [subagent.rs](../crates/medal-core/src/subagent.rs)  
+    - **看点**：顶层 `tokio::select!` 并发监听指令与 Turn 任务、`SessionJournal` 先持久化再更新内存 DAG 的单写者事务性、`ContextOverflow` 自动压缩重试，以及 `SubagentSpawner` 级联取消。
+15. `crates/medal-store/src/`（[memory.rs](../crates/medal-store/src/memory.rs) & [jsonl.rs](../crates/medal-store/src/jsonl.rs)）  
+    - **看点**：按会话粒度异步加锁、崩溃掉电尾部残缺行恢复与中间行损坏强报错。
+16. 集成回放测试：[replay_tests.rs](../crates/medal-core/tests/replay_tests.rs) & [resume_integration.rs](../crates/medal-store/tests/resume_integration.rs)  
+    - **看点**：如何用 `Barrier` 证明真并发、如何无网络验证审批/Bypass/取消/插话/溢出压缩/Hooks/子代理/跨进程断点恢复与分叉。
+
 ---
 
 ## 五、本地生成中文 API 文档浏览器视图
@@ -148,9 +160,9 @@ cargo doc --workspace --no-deps --open
 
 ---
 
-## 六、后续里程碑预告（M2 → M4）
+## 六、里程碑进度与后续规划（M1 → M4）
 
-- **M1（已完成）**：Workspace 骨架 + `medal-protocol` + `medal-core` Port Traits、Functional Core 与可组合 `Policy` + 分级 `PolicyMode` Bypass。
-- **M2（下一步：异步运行内核 + 存储 + 确定性回放测试）**：`AgentRuntime` Actor、`ToolPipeline`（6 步管线）、`SubagentSpawner`、`medal-store`（JSONL 崩溃安全存储 + 内存存储）以及全套零网络 Mock 回放测试。
+- **M1（已完成）**：Workspace 骨架 + `medal-protocol` + `medal-core` Port Traits 与 Functional Core。
+- **M2（已完成）**：可组合 `Policy` + `PolicyMode` 重构、`AgentRuntime` Actor、`ToolPipeline`（6 步管线）、`SubagentSpawner`、`medal-store`（JSONL 崩溃安全存储 + 内存存储）以及全套零网络确定性回放与恢复分叉测试。
 - **M3（下一步：多模型适配 + OS 沙箱 + Coding 工具包）**：`AnthropicProvider` + `OpenAiProvider`、`medal-sandbox`（路径防逃逸 + macOS Seatbelt）、`medal-tools`（`read_file`/`write_file`/`edit_file`/`glob`/`grep`/`shell_exec`/`spawn_subagent`）。
 - **M4（CLI/REPL 组合根与端到端闭环）**：`medal-cli` 配置加载、彩色流式终端渲染、交互式审批、Ctrl-C 优雅打断与会话恢复/分叉。

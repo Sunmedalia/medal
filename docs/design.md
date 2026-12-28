@@ -45,7 +45,7 @@
 
 ## 5. Implementation Milestones
 
-- **M1** *(Done)*: Workspace scaffold + `medal-protocol` + `medal-core` Port Traits, Functional Core, and Composable `Policy` + graded `PolicyMode` bypass architecture.
-- **M2** *(Next)*: `medal-core` async `AgentRuntime`, 6-step tool pipeline, `SubagentSpawner`, `medal-store`, deterministic replay tests.
+- **M1** *(Done)*: Workspace scaffold + `medal-protocol` + `medal-core` Port Traits & Functional Core.
+- **M2** *(Done)*: Composable `Policy` + graded `PolicyMode` bypass refactor, `medal-core` async `AgentRuntime`, 6-step tool pipeline, `truncation`, `compaction`, `SubagentSpawner`, `medal-store` (`JsonlSessionStore` / `MemorySessionStore`), deterministic replay & resume/fork integration tests.
 - **M3**: `medal-provider` (Anthropic + OpenAI/Compat), `medal-sandbox` (Seatbelt + path confinement), `medal-tools`.
 - **M4**: `medal-cli` composition root, streaming REPL, interactive approvals, one-shot mode, E2E tests & README.

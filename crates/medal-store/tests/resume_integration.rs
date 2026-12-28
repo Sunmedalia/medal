@@ -1,0 +1,218 @@
+//! 跨进程/跨生命周期端到端恢复与分叉测试（`AgentRuntime` + `JsonlSessionStore`）。
+//!
+//! 放在 `medal-store` 集成测试中，以严格保持 Workspace Crate 依赖图的无环有向性
+//!（`medal-core` 不反向依赖 `medal-store`）。
+
+use std::collections::VecDeque;
+use std::error::Error;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use futures::stream;
+use medal_core::{
+    AgentRuntime, BoxStream, CommandOutput, CommandSpec, DeterministicCompactor, ExecutionSandbox,
+    HeuristicTokenEstimator, ModelProvider, ModelRequest, ModelStreamEvent, PathAccess,
+    PolicyEngine, ProviderCapabilities, ProviderError, RuntimeConfig, RuntimeDeps, SandboxError,
+    SessionState, SessionStore, ToolRegistry,
+};
+use medal_protocol::{AgentEvent, EntryPayload, StopReason, TokenUsage};
+use medal_store::JsonlSessionStore;
+use tempfile::tempdir;
+use tokio::sync::{Mutex, mpsc};
+use tokio_util::sync::CancellationToken;
+
+type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+struct NoopSandbox;
+
+#[async_trait]
+impl ExecutionSandbox for NoopSandbox {
+    fn validate_path(&self, path: &Path, _access: PathAccess) -> Result<PathBuf, SandboxError> {
+        Ok(path.to_path_buf())
+    }
+
+    async fn exec(
+        &self,
+        _spec: CommandSpec,
+        _cancel: CancellationToken,
+    ) -> Result<CommandOutput, SandboxError> {
+        Ok(CommandOutput {
+            exit_code: Some(0),
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: false,
+        })
+    }
+}
+
+struct MockChatProvider {
+    replies: Mutex<VecDeque<String>>,
+    requests: Mutex<Vec<ModelRequest>>,
+}
+
+impl MockChatProvider {
+    fn new(replies: Vec<&str>) -> Self {
+        Self {
+            replies: Mutex::new(replies.into_iter().map(str::to_owned).collect()),
+            requests: Mutex::new(Vec::new()),
+        }
+    }
+
+    async fn recorded(&self) -> Vec<ModelRequest> {
+        self.requests.lock().await.clone()
+    }
+}
+
+#[async_trait]
+impl ModelProvider for MockChatProvider {
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities::default()
+    }
+
+    async fn stream(
+        &self,
+        request: ModelRequest,
+    ) -> Result<BoxStream<'static, Result<ModelStreamEvent, ProviderError>>, ProviderError> {
+        self.requests.lock().await.push(request);
+        let text = self
+            .replies
+            .lock()
+            .await
+            .pop_front()
+            .unwrap_or_else(|| "default reply".to_owned());
+
+        Ok(Box::pin(stream::iter(vec![
+            Ok(ModelStreamEvent::TextDelta(text)),
+            Ok(ModelStreamEvent::Usage(TokenUsage {
+                input_tokens: 10,
+                output_tokens: 5,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+            })),
+            Ok(ModelStreamEvent::Done {
+                stop_reason: StopReason::EndTurn,
+            }),
+        ])))
+    }
+}
+
+async fn next_event(rx: &mut mpsc::Receiver<AgentEvent>) -> TestResult<AgentEvent> {
+    let evt = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await?
+        .ok_or("event channel closed unexpectedly")?;
+    Ok(evt)
+}
+
+async fn wait_turn_done(rx: &mut mpsc::Receiver<AgentEvent>) -> TestResult {
+    loop {
+        if matches!(next_event(rx).await?, AgentEvent::TurnCompleted { .. }) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn jsonl_store_persists_resumes_and_forks_branches_across_runtimes() -> TestResult {
+    let dir = tempdir()?;
+    let store = Arc::new(JsonlSessionStore::new(dir.path()));
+
+    let make_deps = |provider: Arc<dyn ModelProvider>| RuntimeDeps {
+        provider,
+        store: Arc::clone(&store) as Arc<dyn SessionStore>,
+        sandbox: Arc::new(NoopSandbox),
+        registry: Arc::new(ToolRegistry::new()),
+        policy: PolicyEngine::safe_defaults(),
+        hooks: Vec::new(),
+        compactor: Arc::new(DeterministicCompactor),
+        estimator: Arc::new(HeuristicTokenEstimator),
+    };
+
+    // 1. 首次运行：完成 Turn 1 后优雅关闭
+    let provider1 = Arc::new(MockChatProvider::new(vec!["reply A1"]));
+    let (handle1, mut rx1) = AgentRuntime::spawn_new(
+        RuntimeConfig::new("claude-sonnet-4", "system", dir.path()),
+        make_deps(provider1),
+    )
+    .await?;
+    let session_id = handle1.session_id();
+
+    let first_ready = next_event(&mut rx1).await?;
+    assert!(matches!(first_ready, AgentEvent::SessionReady { .. }));
+
+    handle1.prompt("hello branch A").await?;
+    wait_turn_done(&mut rx1).await?;
+    handle1.shutdown().await?;
+    drop(rx1);
+
+    let entries_after_t1 = store.load_entries(&session_id).await?;
+    assert_eq!(entries_after_t1.len(), 3);
+    let branch_point_id = entries_after_t1[2].id;
+
+    // 2. 从磁盘恢复会话，先沿分支 A 追加一轮，再 Fork 回 branch_point_id 开启分支 B
+    let provider2 = Arc::new(MockChatProvider::new(vec!["reply A2", "reply B1"]));
+    let (handle2, mut rx2) = AgentRuntime::resume(
+        session_id,
+        RuntimeConfig::new("claude-sonnet-4", "system", dir.path()),
+        make_deps(Arc::clone(&provider2) as Arc<dyn ModelProvider>),
+    )
+    .await?;
+
+    let resumed_ready = next_event(&mut rx2).await?;
+    assert!(matches!(
+        resumed_ready,
+        AgentEvent::SessionReady {
+            session_id: sid,
+            head_entry_id: Some(head),
+        } if sid == session_id && head == branch_point_id
+    ));
+
+    handle2.prompt("follow up A").await?;
+    wait_turn_done(&mut rx2).await?;
+
+    handle2.fork(branch_point_id).await?;
+    let fork_evt = next_event(&mut rx2).await?;
+    assert!(matches!(
+        fork_evt,
+        AgentEvent::SessionForked {
+            from_entry_id,
+            new_head_id
+        } if from_entry_id == branch_point_id && new_head_id == branch_point_id
+    ));
+
+    handle2.prompt("explore branch B").await?;
+    wait_turn_done(&mut rx2).await?;
+    handle2.shutdown().await?;
+
+    // 3. 验证分支 B 请求不包含分支 A 的 follow up A
+    let reqs2 = provider2.recorded().await;
+    assert_eq!(reqs2.len(), 2);
+    let branch_b_msgs = format!("{:?}", reqs2[1].messages);
+    assert!(branch_b_msgs.contains("hello branch A"));
+    assert!(branch_b_msgs.contains("explore branch B"));
+    assert!(!branch_b_msgs.contains("follow up A"));
+
+    // 4. 校验磁盘日志同时完整保留分支 A 和分支 B，且重构后的 active_branch 指向分支 B
+    let all_disk_entries = store.load_entries(&session_id).await?;
+    assert_eq!(all_disk_entries.len(), 7);
+    let rebuilt = SessionState::from_entries(session_id, all_disk_entries)?;
+    let active_branch_dump = format!("{:?}", rebuilt.active_branch()?);
+    assert!(active_branch_dump.contains("explore branch B"));
+    assert!(!active_branch_dump.contains("follow up A"));
+
+    let metas = store.list_sessions().await?;
+    assert_eq!(metas.len(), 1);
+    assert_eq!(metas[0].title.as_deref(), Some("hello branch A"));
+    assert_eq!(metas[0].entry_count, 7);
+
+    assert!(
+        rebuilt
+            .all_entries()
+            .iter()
+            .any(|e| matches!(e.payload, EntryPayload::AssistantMessage { .. }))
+    );
+
+    Ok(())
+}
