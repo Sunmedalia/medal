@@ -15,6 +15,7 @@
 
 pub mod anthropic;
 pub mod catalog;
+pub mod gateway;
 pub mod http;
 pub mod openai;
 pub mod openai_responses;

@@ -85,7 +85,7 @@ pub struct Cli {
     #[arg(long, global = true, env = "MEDAL_MODEL")]
     pub model: Option<String>,
 
-    /// 覆盖厂商 API Base URL（可用于自建网关、OpenRouter 或本地 Ollama / vLLM）。
+    /// 覆盖 API 地址。OpenAI 兼容网关的裸地址自动补 /v1，显式路径保持不变。
     #[arg(long, global = true, env = "MEDAL_BASE_URL")]
     pub base_url: Option<String>,
 

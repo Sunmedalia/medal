@@ -12,6 +12,7 @@ use std::io::{self, IsTerminal};
 
 use medal_core::{SessionState, SessionStore};
 use medal_protocol::{EntryId, EntryPayload, SessionId, StopReason};
+use medal_provider::{ModelCatalog, WireProtocol, gateway::discover_gateway_model};
 use medal_store::JsonlSessionStore;
 
 use crate::catalog_cache::{
@@ -69,21 +70,15 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
         };
         cli.model = Some(model.clone());
     }
-    let cache_path = default_catalog_cache_path();
-    let catalog = if cache_path.is_absolute() {
-        load_merged_catalog(&cache_path)
-    } else {
-        medal_provider::ModelCatalog::builtin()
-    };
-    let resolved = resolve_config(&cli, global_cfg, project_cfg, &catalog, use_color, |name| {
-        std::env::var(name).ok()
-    })?;
+    let (resolved, catalog) =
+        resolve_with_gateway(&cli, global_cfg, project_cfg, use_color).await?;
 
     match cli.command {
         Some(CliCommand::Models { action }) => {
             handle_models_command(
                 action.unwrap_or(ModelsAction::List { provider: None }),
                 &resolved,
+                &catalog,
             )
             .await
         }
@@ -122,9 +117,69 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
     }
 }
 
+async fn resolve_with_gateway(
+    cli: &Cli,
+    global: Option<config::FileConfig>,
+    project: Option<config::FileConfig>,
+    use_color: bool,
+) -> Result<(config::ResolvedConfig, ModelCatalog), CliError> {
+    let cache_path = default_catalog_cache_path();
+    let mut catalog = if cache_path.is_absolute() {
+        load_merged_catalog(&cache_path)
+    } else {
+        ModelCatalog::builtin()
+    };
+    let resolve = |catalog: &ModelCatalog| {
+        resolve_config(
+            cli,
+            global.clone(),
+            project.clone(),
+            catalog,
+            use_color,
+            |name| std::env::var(name).ok(),
+        )
+    };
+    let mut cfg = resolve(&catalog)?;
+    let entry = &cfg.catalog_entry;
+    let needs_model = match cli.command {
+        Some(
+            CliCommand::Sessions { .. }
+            | CliCommand::Models {
+                action: Some(ModelsAction::Sync),
+            },
+        ) => false,
+        Some(CliCommand::Models { .. }) => cli.model.is_some(),
+        _ => true,
+    };
+    if needs_model
+        && cfg.base_url.is_some()
+        && entry.protocol != WireProtocol::AnthropicMessages
+        && catalog
+            .lookup(Some(&entry.provider_id), &entry.model_id)
+            .is_none()
+    {
+        // 仅在本次调用中补全未知模型，再应用用户显式设置的能力和单步生成限制。
+        match discover_gateway_model(entry, cfg.api_key.as_deref()).await {
+            Ok(Some(found)) => {
+                catalog.insert(found);
+                cfg = resolve(&catalog)?;
+                catalog.insert(cfg.catalog_entry.clone());
+            }
+            Ok(None) => {
+                tracing::debug!("gateway did not list this model, using configured defaults");
+            }
+            Err(_) => {
+                tracing::debug!("gateway model discovery unavailable, using configured defaults");
+            }
+        }
+    }
+    Ok((cfg, catalog))
+}
+
 async fn handle_models_command(
     action: ModelsAction,
     cfg: &config::ResolvedConfig,
+    catalog: &ModelCatalog,
 ) -> Result<(), CliError> {
     match action {
         ModelsAction::Sync => {
@@ -136,7 +191,6 @@ async fn handle_models_command(
             Ok(())
         }
         ModelsAction::List { provider } => {
-            let catalog = load_merged_catalog(&cfg.cache_path);
             let entries = catalog.list_entries(provider.as_deref());
             println!(
                 "{:<14} {:<34} {:<20} {:<10} {:<8} PRICE(IN/OUT $/1M)",

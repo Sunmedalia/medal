@@ -68,6 +68,19 @@ export DEEPSEEK_API_KEY="sk-..."
 cargo run -p medal-cli -- --model deepseek-flash run "Run cargo test and analyze failures"
 ```
 
+#### OpenAI 兼容网关
+
+可以直接传入网关根地址。Chat Completions 和 Responses 会自动补上 `/v1`，已填写的 `/v1`、自定义路径前缀和 DeepSeek 官方根路径保持不变。
+
+```bash
+medal --base-url http://127.0.0.1:3425 --model workbuddy-ai/deepseek-v4.1-flash models list
+medal --base-url http://127.0.0.1:3425 --model workbuddy-ai/deepseek-v4.1-flash run "Summarize this project"
+```
+
+指定网关且模型未收录时，CLI 在会话启动前尝试查询一次同一网关的 `/models`，按完整模型 ID 匹配上下文长度、输出上限和价格。查询最多等待 3 秒，失败时使用本地默认值。结果只在当前进程生效，显式模型配置优先。目录价格按每百万 Token 显示，来自网关的每 Token 报价仅用于估算。
+
+`max_output_tokens` 是模型能力上限。每次请求默认最多生成 16,384 Token，并受模型上限约束。需要更长回复时，在受信任配置中设置 `max_tokens`。
+
 ### 3. 会话恢复、分叉与控制命令
 
 ```bash

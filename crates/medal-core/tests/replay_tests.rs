@@ -45,6 +45,7 @@ type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 #[derive(Default)]
 struct InMemoryStore {
+    fail_next_append: AtomicBool,
     data: Mutex<BTreeMap<SessionId, Vec<SessionEntry>>>,
 }
 
@@ -62,6 +63,11 @@ impl InMemoryStore {
 #[async_trait]
 impl SessionStore for InMemoryStore {
     async fn append(&self, session_id: &SessionId, entry: &SessionEntry) -> Result<(), StoreError> {
+        if self.fail_next_append.swap(false, Ordering::SeqCst) {
+            return Err(StoreError::Io {
+                message: "simulated write failure".to_owned(),
+            });
+        }
         self.data
             .lock()
             .await
@@ -1287,6 +1293,73 @@ async fn resume_uses_current_model_and_policy_instead_of_historical_mode() -> Te
     let requests = provider.recorded_requests().await;
     assert_eq!(requests.len(), 2);
     assert!(requests.iter().all(|req| req.model == "new"));
+    handle.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_mode_change_preserves_approval_and_failed_turn_remains_recoverable() -> TestResult {
+    let store = Arc::new(InMemoryStore::default());
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        tool_call_events(vec![("write", "mut_tool", json!({}))])?,
+        text_reply("finished"),
+    ]));
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(MutTool))?;
+    let (handle, mut rx) = AgentRuntime::spawn_new(
+        RuntimeConfig::new("mock", "sys", "/tmp"),
+        base_deps(provider, store.clone(), reg, PolicyEngine::safe_defaults()),
+    )
+    .await?;
+    assert!(matches!(
+        next_event(&mut rx).await?,
+        AgentEvent::SessionReady { .. }
+    ));
+    store.fail_next_append.store(true, Ordering::SeqCst);
+    handle.set_policy_mode(PolicyMode::AutoEdit).await?;
+    assert!(matches!(
+        next_event(&mut rx).await?,
+        AgentEvent::Error {
+            code: medal_protocol::ErrorCode::Store,
+            ..
+        }
+    ));
+    assert_eq!(store.entries(&handle.session_id()).await.len(), 1);
+
+    store.fail_next_append.store(true, Ordering::SeqCst);
+    handle.prompt("failed append").await?;
+    let events = drain_until_turn_done(&mut rx).await?;
+    assert!(matches!(
+        events.last(),
+        Some(AgentEvent::TurnCompleted {
+            stop_reason: StopReason::Failed,
+            ..
+        })
+    ));
+
+    handle.prompt("verify standard mode").await?;
+    loop {
+        match next_event(&mut rx).await? {
+            AgentEvent::ApprovalRequested { call_id, .. } => {
+                handle
+                    .approve_tool(call_id, ApprovalDecision::Deny { reason: None })
+                    .await?;
+                break;
+            }
+            AgentEvent::ToolStarted { .. } | AgentEvent::TurnCompleted { .. } => {
+                return Err("unpersisted mode took effect".into());
+            }
+            _ => {}
+        }
+    }
+    let events = drain_until_turn_done(&mut rx).await?;
+    assert!(matches!(
+        events.last(),
+        Some(AgentEvent::TurnCompleted {
+            stop_reason: StopReason::EndTurn,
+            ..
+        })
+    ));
     handle.shutdown().await?;
     Ok(())
 }

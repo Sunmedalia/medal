@@ -155,13 +155,12 @@ impl ModelProvider for OpenAiResponsesProvider {
         &self,
         request: ModelRequest,
     ) -> Result<BoxStream<'static, Result<ModelStreamEvent, ProviderError>>, ProviderError> {
-        let base = self.config.base_url.trim_end_matches('/');
-        let url = format!("{base}/responses");
+        let url = crate::gateway::endpoint(&self.config.base_url, "responses")?;
         let body = build_request_body(&request, &self.config);
 
         let mut req_builder = self
             .client
-            .post(&url)
+            .post(url)
             .header("content-type", "application/json");
 
         if let Some(key) = &self.config.api_key

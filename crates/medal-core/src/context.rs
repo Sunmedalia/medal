@@ -279,18 +279,21 @@ impl ContextProjector {
         for entry in branch.iter().skip(start_idx) {
             match &entry.payload {
                 EntryPayload::UserMessage { content } => {
+                    append_tool_results(&mut messages, Vec::new());
                     messages.push(Message::new(Role::User, content.clone()));
                 }
                 EntryPayload::AssistantMessage { content, .. } => {
+                    append_tool_results(&mut messages, Vec::new());
                     messages.push(Message::new(Role::Assistant, content.clone()));
                 }
                 EntryPayload::ToolResults { results, .. } => {
-                    messages.push(Message::new(Role::Tool, results.clone()));
+                    append_tool_results(&mut messages, results.clone());
                 }
                 _ => {}
             }
         }
 
+        append_tool_results(&mut messages, Vec::new());
         let message_count = messages.len();
         let cache_key = if config.enable_prompt_cache {
             config
@@ -327,11 +330,76 @@ impl ContextProjector {
     }
 }
 
+// 旧版取消、进程意外退出或恰好在 ToolUse 处分叉时可能缺失结果。
+// 仅在投影视图中补齐，不能重放工具或将未知的副作用报告成成功。
+fn append_tool_results(messages: &mut Vec<Message>, mut results: Vec<ContentBlock>) {
+    if let Some(previous) = messages.last().filter(|msg| msg.role == Role::Assistant) {
+        for block in &previous.content {
+            if let ContentBlock::ToolUse { id, .. } = block
+                && !results.iter().any(|res| matches!(res, ContentBlock::ToolResult {tool_use_id, ..} if tool_use_id == id))
+            {
+                results.push(ContentBlock::tool_result_text(
+                    id.clone(), "Tool result missing after interruption. Verify side effects before retrying.", true,
+                ));
+            }
+        }
+    }
+    if !results.is_empty() {
+        messages.push(Message::tool_results(results));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use medal_protocol::{SessionEntry, SessionId, StopReason, TokenUsage, TurnId};
 
     use super::*;
+
+    #[test]
+    fn projection_repairs_interrupted_history_without_replaying_or_rewriting() {
+        let mut state = SessionState::new(SessionId::new());
+        let id = medal_protocol::ToolCallId::new("lost").unwrap();
+        for payload in [
+            EntryPayload::SessionCreated {
+                model: "mock".into(),
+                system_prompt: String::new(),
+            },
+            EntryPayload::UserMessage {
+                content: vec![ContentBlock::text("first")],
+            },
+            EntryPayload::AssistantMessage {
+                turn_id: TurnId::new(),
+                content: vec![ContentBlock::ToolUse {
+                    id: id.clone(),
+                    name: "write_file".into(),
+                    input: serde_json::json!({}),
+                }],
+                usage: TokenUsage::default(),
+                stop_reason: StopReason::ToolUse,
+            },
+            EntryPayload::UserMessage {
+                content: vec![ContentBlock::text("next")],
+            },
+        ] {
+            state
+                .apply(SessionEntry::new(state.head(), 0, payload))
+                .unwrap();
+        }
+        let projected = ContextProjector::project(
+            &state,
+            &ToolRegistry::new(),
+            &ContextBudget::default(),
+            &HeuristicTokenEstimator,
+            &ProjectionConfig::default(),
+        )
+        .unwrap();
+        let messages = projected.request.messages;
+        assert_eq!(messages[2].role, Role::Tool);
+        assert!(matches!(&messages[2].content[..],
+            [ContentBlock::ToolResult {tool_use_id, is_error: true, ..}] if *tool_use_id == id));
+        assert_eq!(messages[3], Message::user_text("next"));
+        assert_eq!(state.len(), 4);
+    }
 
     #[test]
     fn projection_starts_from_latest_compaction_checkpoint_with_stable_prefix() {

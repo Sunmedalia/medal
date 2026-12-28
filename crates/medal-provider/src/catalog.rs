@@ -443,23 +443,20 @@ pub fn build_provider_from_catalog_entry(
                     ),
                 });
             }
-            let mut cfg = if let Some(key) = cleaned_key {
-                if entry.provider_id == "deepseek" && !has_custom_base {
-                    OpenAiConfig::deepseek(key)
-                } else {
-                    OpenAiConfig::new(key)
-                }
-            } else {
-                OpenAiConfig::local(&base_url)
+            // 代理地址和鉴权方式不应改变 DeepSeek 的线协议方言。
+            let mut cfg = match cleaned_key {
+                Some(key) if entry.provider_id == "deepseek" => OpenAiConfig::deepseek(key),
+                Some(key) => OpenAiConfig::new(key),
+                None => OpenAiConfig::local(&base_url),
             }
             .with_base_url(base_url);
 
-            cfg.reasoning_style = if entry.provider_id == "deepseek" {
-                ChatReasoningStyle::DeepSeekThinking
-            } else if entry.capabilities.supports_thinking {
-                ChatReasoningStyle::ReasoningEffort
-            } else {
+            cfg.reasoning_style = if !entry.capabilities.supports_thinking {
                 ChatReasoningStyle::None
+            } else if entry.provider_id == "deepseek" {
+                ChatReasoningStyle::DeepSeekThinking
+            } else {
+                ChatReasoningStyle::ReasoningEffort
             };
             cfg.reasoning_history = if entry.preserve_reasoning_content {
                 ReasoningHistoryPolicy::PreserveReasoningContent

@@ -1,8 +1,8 @@
 //! CLI 信任边界、审批优先级和真实进程退出码回归测试。
 use std::error::Error;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
-use std::process::Command;
+use std::net::{TcpListener, TcpStream};
+use std::process::{Child, Command};
 use std::time::Duration;
 
 use clap::Parser;
@@ -152,12 +152,88 @@ fn explicit_rules_precede_defaults_but_cannot_override_protected_paths() -> Test
     Ok(())
 }
 
+fn request(
+    server: &TcpListener,
+    child: &mut Child,
+) -> Result<(TcpStream, String, Vec<u8>), Box<dyn Error>> {
+    server.set_nonblocking(true)?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let stream = loop {
+        match server.accept() {
+            Ok((stream, _)) => break stream,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                if child.try_wait()?.is_some() || std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("no gateway request".into());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    };
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut reader = BufReader::new(&stream);
+    let mut first = String::new();
+    reader.read_line(&mut first)?;
+    let mut len = 0;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 || line.trim().is_empty() {
+            break;
+        }
+        if let Some(size) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            len = size.trim().parse()?;
+        }
+    }
+    let mut body = vec![0; len];
+    reader.read_exact(&mut body)?;
+    Ok((stream, first, body))
+}
+
+fn respond(mut stream: TcpStream, status: &str, body: &str) -> TestResult {
+    let mime = if body.starts_with("data:") {
+        "text/event-stream"
+    } else {
+        "application/json"
+    };
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )?;
+    Ok(())
+}
+
+fn isolated_cli(ws: &std::path::Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_medal"));
+    cmd.env_clear()
+        .env("HOME", ws)
+        .env("NO_PROXY", "*")
+        .current_dir(ws)
+        .arg("--no-sandbox")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    cmd
+}
+
 #[test]
-fn run_fails_on_unauthorized_and_truncated_responses() -> TestResult {
+fn run_fails_on_provider_errors_and_truncated_responses() -> TestResult {
     let ws = tempdir()?;
     std::fs::write(ws.path().join(".medal.toml"), "invalid toml")?;
     for (status, body, expected) in [
         ("401 Unauthorized", "unauthorized", "authentication failed"),
+        (
+            "400 Bad Request",
+            "Direct IP access is not allowed",
+            "Direct IP access is not allowed",
+        ),
+        (
+            "500 Internal Server Error",
+            "unavailable",
+            "transient provider error",
+        ),
         (
             "200 OK",
             "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
@@ -167,7 +243,7 @@ fn run_fails_on_unauthorized_and_truncated_responses() -> TestResult {
     ] {
         let server = TcpListener::bind("127.0.0.1:0")?;
         let url = format!("http://{}/v1", server.local_addr()?);
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_medal"));
+        let mut cmd = isolated_cli(ws.path());
         if status.starts_with("401") {
             cmd.args(["--model", "deepseek-flash"]);
         } else {
@@ -181,64 +257,76 @@ fn run_fails_on_unauthorized_and_truncated_responses() -> TestResult {
                 cmd.args(["--model", "gpt-4"]);
             }
         }
-        let mut child = cmd
-            .env_clear()
-            .env("HOME", ws.path())
-            .env("NO_PROXY", "*")
-            .current_dir(ws.path())
-            .args(["--no-sandbox", "--base-url", &url, "run", "hello"])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()?;
-        server.set_nonblocking(true)?;
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        let (mut stream, _) = loop {
-            match server.accept() {
-                Ok(pair) => break pair,
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                    if child.try_wait()?.is_some() || std::time::Instant::now() >= deadline {
-                        let _ = child.kill();
-                        return Err(format!("no request: {:?}", child.wait_with_output()?).into());
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(err) => return Err(err.into()),
-            }
-        };
-        stream.set_nonblocking(false)?;
-        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-        let mut reader = BufReader::new(&stream);
-        let mut len = 0;
-        loop {
-            let mut line = String::new();
-            if reader.read_line(&mut line)? == 0 || line.trim().is_empty() {
-                break;
-            }
-            if let Some(size) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                len = size.trim().parse()?;
-            }
+        let mut child = cmd.args(["--base-url", &url, "run", "hello"]).spawn()?;
+        if expected == "EndTurn" {
+            let (stream, line, _) = request(&server, &mut child)?;
+            assert!(line.starts_with("GET /v1/models "));
+            respond(stream, "404 Not Found", "{}")?;
         }
-        let mut request = vec![0; len];
-        reader.read_exact(&mut request)?;
-        let parsed: serde_json::Value = serde_json::from_slice(&request)?;
-        assert_eq!(
-            parsed["model"],
-            if expected == "EndTurn" {
-                "gpt-4"
-            } else {
-                "deepseek-flash"
-            }
-        );
-        write!(
-            stream,
-            "HTTP/1.1 {status}\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        )?;
-        drop(stream);
+        for _ in 0..if status.starts_with("500") { 4 } else { 1 } {
+            let (stream, line, bytes) = request(&server, &mut child)?;
+            assert!(line.starts_with("POST /v1/chat/completions "));
+            let parsed: serde_json::Value = serde_json::from_slice(&bytes)?;
+            assert_eq!(
+                parsed["model"],
+                if expected == "EndTurn" {
+                    "gpt-4"
+                } else {
+                    "deepseek-flash"
+                }
+            );
+            respond(stream, status, body)?;
+        }
         let output = child.wait_with_output()?;
         let transcript = String::from_utf8(output.stdout)?;
         assert!(transcript.contains(expected), "{transcript}");
         assert_eq!(output.status.success(), expected == "EndTurn");
+        if !output.status.success() {
+            assert!(transcript.contains("[done: Failed"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn gateway_discovers_limits_and_prices_without_mixing_dialects() -> TestResult {
+    let ws = tempdir()?;
+    let model = "workbuddy-ai/deepseek-v4.1-flash";
+    let metadata = json!({"data": [
+        {"id":"other","max_output_tokens":128},
+        {"id":model,"context_window":1_000_000,"max_output_tokens":393_216,
+         "pricing":{"prompt":"0.00000015","completion":0.000_000_6,"input_cache_read":"0.000000003"}}
+    ]})
+    .to_string();
+    for with_key in [true, false] {
+        let server = TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}", server.local_addr()?);
+        let mut cmd = isolated_cli(ws.path());
+        if with_key {
+            cmd.env("MEDAL_API_KEY", "dummy");
+        }
+        let mut child = cmd
+            .args(["--model", model, "--base-url", &url, "run", "test"])
+            .spawn()?;
+        let (stream, line, _) = request(&server, &mut child)?;
+        assert!(line.starts_with("GET /v1/models "));
+        respond(stream, "200 OK", &metadata)?;
+        let (stream, line, bytes) = request(&server, &mut child)?;
+        assert!(line.starts_with("POST /v1/chat/completions "));
+        let payload: serde_json::Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(payload["model"], model);
+        assert_eq!(payload["max_tokens"], 16_384);
+        assert_eq!(payload["thinking"]["type"], "enabled");
+        assert!(payload.get("prompt_cache_key").is_none());
+        assert!(payload.get("reasoning_effort").is_none());
+        respond(
+            stream,
+            "200 OK",
+            "data: {\"usage\":{\"prompt_tokens\":100000,\"completion_tokens\":10000}}\n\ndata: [DONE]\n\n",
+        )?;
+        let result = child.wait_with_output()?;
+        assert!(result.status.success());
+        assert!(String::from_utf8(result.stdout)?.contains("$0.0210"));
     }
     Ok(())
 }
