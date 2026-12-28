@@ -1,0 +1,27 @@
+[package]
+name = "medal-tools"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Standard Coding Agent TypedTool toolpack (FS, Edit, Glob, Grep, Shell, Subagent) for medal."
+
+[dependencies]
+async-trait.workspace = true
+ignore.workspace = true
+medal-core.workspace = true
+medal-protocol.workspace = true
+regex.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+similar.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

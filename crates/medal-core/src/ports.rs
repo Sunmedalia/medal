@@ -1,0 +1,690 @@
+//! 依赖倒置核心端口（Port Traits），定义 `medal-core` 与全部外部世界的边界契约。
+//!
+//! # 设计要点
+//! - 所有外设 crate（`medal-provider`、`medal-store`、`medal-sandbox`、`medal-tools`、
+//!   未来的 `medal-mcp`）只向内依赖本模块的 Trait，彼此之间**零横向依赖**；
+//! - Rust 1.95 中原生 `async fn` in Trait 仍不满足 `dyn` 对象安全，而插件化 Harness 需要在
+//!   集合中存放异构 `Arc<dyn Tool>` / `Arc<dyn Hook>` / `Arc<dyn ModelProvider>`。因此这里采用
+//!   `#[async_trait]` 与 [`BoxStream`]——在网络/磁盘/子进程等 I/O 边界，单次 Future 装箱开销
+//!   可忽略不计，却换来极清爽的插件扩展体验。
+
+use std::collections::BTreeMap;
+use std::fmt::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use futures::Stream;
+use medal_protocol::{
+    Message, SessionEntry, SessionId, SessionMeta, StopReason, TokenUsage, ToolCallId,
+    ToolOutputBlock, ToolSpec, TurnId,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::error::{CoreError, ProviderError, SandboxError, StoreError, ToolError};
+
+/// 跨异步 Port Trait 使用的 dyn-compatible 堆装箱流类型别名。
+pub type BoxStream<'a, T> = Pin<Box<dyn Stream<Item = T> + Send + 'a>>;
+
+// =============================================================================
+// 1. 模型接入端口（ModelProvider）
+// =============================================================================
+
+/// [`ModelProvider`] 声明的静态能力画像，用于上下文预算与请求特性协商。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderCapabilities {
+    /// 模型最大上下文窗口（Token）。
+    pub context_window: u64,
+    /// 单步最大输出 Token 上限。
+    pub max_output_tokens: u64,
+    /// 是否原生支持扩展推理 / Thinking 内容块。
+    pub supports_thinking: bool,
+    /// 是否支持显式或自动 Prompt Caching。
+    pub supports_prompt_cache: bool,
+    /// 是否支持结构化工具调用（Function / Tool Calling）。
+    pub supports_tool_use: bool,
+}
+
+impl Default for ProviderCapabilities {
+    fn default() -> Self {
+        Self {
+            context_window: 200_000,
+            max_output_tokens: 8_192,
+            supports_thinking: true,
+            supports_prompt_cache: true,
+            supports_tool_use: true,
+        }
+    }
+}
+
+impl ProviderCapabilities {
+    /// Anthropic Claude 5.6（`claude-opus-5-6` / `claude-sonnet-5-6`）能力预设：1M 上下文、128K 输出。
+    pub const fn claude_5_6() -> Self {
+        Self {
+            context_window: 1_000_000,
+            max_output_tokens: 128_000,
+            supports_thinking: true,
+            supports_prompt_cache: true,
+            supports_tool_use: true,
+        }
+    }
+
+    /// OpenAI GPT-6.3 Astra（`gpt-6.3-astra`）能力预设：1.05M 上下文、128K 输出。
+    pub const fn gpt_6_3_astra() -> Self {
+        Self {
+            context_window: 1_050_000,
+            max_output_tokens: 128_000,
+            supports_thinking: true,
+            supports_prompt_cache: true,
+            supports_tool_use: true,
+        }
+    }
+
+    /// DeepSeek V4.1 Flash（`deepseek-flash` / `DeepSeek-V4.1-Flash-1214`）能力预设：1M 上下文、64K 输出。
+    pub const fn deepseek_v4_1_flash() -> Self {
+        Self {
+            context_window: 1_000_000,
+            max_output_tokens: 65_536,
+            supports_thinking: true,
+            supports_prompt_cache: true,
+            supports_tool_use: true,
+        }
+    }
+}
+
+/// 跨厂商统一对齐的五档推理深度档位（Claude 5.6 与 GPT-6.3 Astra 共同使用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningEffort {
+    /// 低强度：优先响应延迟，简单问题可跳过或极少思考。
+    Low,
+    /// 中等强度：当前主力旗舰模型的默认平衡档。
+    Medium,
+    /// 高强度：适合多步编码规划与复杂系统诊断。
+    High,
+    /// 超高强度：深度架构推演与疑难排障。
+    #[serde(rename = "xhigh")]
+    XHigh,
+    /// 无上限全力推理（部分旗舰模型专属）。
+    Max,
+}
+
+impl ReasoningEffort {
+    /// 返回发送给各厂商线协议的标准小写字符串标识。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+}
+
+/// 流式响应中推理摘要文本的展示策略（影响是否回吐思考过程给调用方展示）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThinkingDisplay {
+    /// 服务端静默思考（仍保留签名/加密状态并计费），不回吐思考正文以降低首字延迟。
+    Omitted,
+    /// 返回人类可读或浓缩后的思考摘要，便于 CLI/UI 流式展示。
+    #[default]
+    Summarized,
+}
+
+impl ThinkingDisplay {
+    /// 返回线协议使用的字符串值。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Omitted => "omitted",
+            Self::Summarized => "summarized",
+        }
+    }
+}
+
+/// Prompt Caching 缓存条目期望保留窗口（按厂商能力映射到对应档位）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheTtl {
+    /// 标准短窗口（Anthropic `5m` / OpenAI `30m`）。
+    #[default]
+    Standard,
+    /// 扩展长窗口（Anthropic `1h` / OpenAI `12h`），适合长耗时构建、测试或人工审批等待。
+    Extended,
+}
+
+/// 模型扩展思考的工作模式。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum ThinkingMode {
+    /// 关闭显式扩展思考（对思考常开的新旗舰如 Claude 5.6 将省略 `thinking` 字段而非发送 `disabled`）。
+    #[default]
+    Disabled,
+    /// 自适应思考：由模型结合 `effort` 动态决定每步推理深度（Claude 5.6 / GPT-6.3 Astra 主推）。
+    Adaptive {
+        /// 思考过程展示模式。
+        #[serde(default)]
+        display: ThinkingDisplay,
+    },
+    /// 传统显式预算思考：为兼容旧版模型显式指定 `budget_tokens`。
+    Budget {
+        /// 思考阶段 Token 预算上限。
+        budget_tokens: u32,
+    },
+}
+
+/// 附着在 [`ModelRequest`] 上的思考/推理模式配置。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThinkingConfig {
+    /// 思考模式（关闭 / 自适应 / 固定预算）。
+    pub mode: ThinkingMode,
+    /// 可选推理深度档位。
+    pub effort: Option<ReasoningEffort>,
+}
+
+impl ThinkingConfig {
+    /// 关闭扩展思考的默认配置。
+    pub const fn disabled() -> Self {
+        Self {
+            mode: ThinkingMode::Disabled,
+            effort: None,
+        }
+    }
+
+    /// 构造默认带思考摘要展示的自适应推理配置。
+    pub const fn adaptive(effort: ReasoningEffort) -> Self {
+        Self::adaptive_with_display(effort, ThinkingDisplay::Summarized)
+    }
+
+    /// 构造指定展示模式与推理强度的自适应配置。
+    pub const fn adaptive_with_display(effort: ReasoningEffort, display: ThinkingDisplay) -> Self {
+        Self {
+            mode: ThinkingMode::Adaptive { display },
+            effort: Some(effort),
+        }
+    }
+
+    /// 构造固定 Token 预算配置（适用于传统 Claude 4.x 等仅支持 `budget_tokens` 的模型）。
+    pub const fn budget(budget_tokens: u32) -> Self {
+        Self {
+            mode: ThinkingMode::Budget { budget_tokens },
+            effort: None,
+        }
+    }
+
+    /// 判断当前配置是否实际启用了任何形式的推理思考。
+    pub const fn is_enabled(&self) -> bool {
+        !matches!(self.mode, ThinkingMode::Disabled) || self.effort.is_some()
+    }
+}
+
+/// 传给 [`ModelProvider::stream`] 的标准化推理请求（由 `ContextProjector` 生成）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelRequest {
+    /// 目标模型名称（例如 `claude-sonnet-5-6`、`gpt-6.3-astra`、`deepseek-flash`）。
+    pub model: String,
+    /// 保持字节级稳定的系统提示词，用于最大化命中 Prompt Cache。
+    pub system_prompt: String,
+    /// 从最新压缩检查点向后投影出的标准对话消息列表。
+    pub messages: Vec<Message>,
+    /// 按确定性字典序排列的工具规格列表（来自 `BTreeMap` 注册表）。
+    pub tools: Vec<ToolSpec>,
+    /// 本推理步允许生成的最大输出 Token 数。
+    pub max_tokens: u32,
+    /// 可选采样温度（注意：现代推理模型与 Anthropic `2026-10-21` 协议可能要求省略）。
+    pub temperature: Option<f32>,
+    /// 思考/推理配置。
+    pub thinking: ThinkingConfig,
+    /// 是否在支持的厂商协议中注入 Prompt Cache 断点标记或路由 hints。
+    pub enable_prompt_cache: bool,
+    /// 期望的 Prompt Cache 保留时长档位。
+    pub cache_ttl: CacheTtl,
+    /// 可选缓存路由键（例如基于 `session_id` 派生，用于提升 OpenAI Responses / Chat 命中率）。
+    pub cache_key: Option<String>,
+}
+
+/// [`ModelProvider::stream`] 发射的标准化流式增量事件。
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelStreamEvent {
+    /// 助手正文增量文本片段。
+    TextDelta(String),
+    /// 推理思考增量文本片段。
+    ThinkingDelta(String),
+    /// 厂商下发的思考加密签名（如 Anthropic `signature_delta`）。
+    ThinkingSignature(String),
+    /// 厂商返回了脱敏隐藏的思考块。
+    RedactedThinking,
+    /// 模型开始输出一个新的工具调用。
+    ToolCallStart {
+        /// 厂商分配的工具调用 ID。
+        id: ToolCallId,
+        /// 目标工具名。
+        name: String,
+    },
+    /// 进行中工具调用的增量 JSON 参数片段。
+    ToolCallArgsDelta {
+        /// 工具调用 ID。
+        id: ToolCallId,
+        /// 原始 JSON 增量碎片。
+        delta: String,
+    },
+    /// 进行中工具调用参数流传输结束。
+    ToolCallEnd {
+        /// 工具调用 ID。
+        id: ToolCallId,
+    },
+    /// 厂商上报的 Token 消耗统计（可能分片到达并在运行时累加）。
+    Usage(TokenUsage),
+    /// 模型本步生成完毕并携带归一化停止原因。
+    Done {
+        /// 停止原因。
+        stop_reason: StopReason,
+    },
+}
+
+/// 屏蔽不同 LLM 厂商 HTTP/SSE 差异的统一模型接入端口。
+#[async_trait]
+pub trait ModelProvider: Send + Sync {
+    /// 返回当前 Provider / 模型的静态能力描述。
+    fn capabilities(&self) -> ProviderCapabilities;
+
+    /// 发起一次流式模型推理请求。
+    ///
+    /// # 取消安全契约
+    /// 当调用方 `Drop` 返回的流时，具体适配器必须同步取消底层在途 HTTP 连接。
+    async fn stream(
+        &self,
+        request: ModelRequest,
+    ) -> Result<BoxStream<'static, Result<ModelStreamEvent, ProviderError>>, ProviderError>;
+}
+
+// =============================================================================
+// 2. 工具与动态工具源端口（Tool & ToolProvider）
+// =============================================================================
+
+/// 注入到 [`ToolContext`] 中的非阻塞进度回报句柄。
+///
+/// 设计意图：底层使用**有界通道 + `try_send`**，即使工具高频刷日志或前端暂时消费慢，
+/// 也绝不会反向阻塞工具主逻辑或引发死锁。
+#[derive(Clone, Default)]
+pub struct ProgressSender {
+    tx: Option<mpsc::Sender<String>>,
+}
+
+impl ProgressSender {
+    /// 创建空操作进度发送器（适用于单测或无需进度展示的场景）。
+    pub const fn noop() -> Self {
+        Self { tx: None }
+    }
+
+    /// 包装一个有界 Tokio `mpsc::Sender`。
+    pub const fn new(tx: mpsc::Sender<String>) -> Self {
+        Self { tx: Some(tx) }
+    }
+
+    /// 尽力发送一条进度提示，通道满时静默丢弃而非阻塞等待。
+    pub fn emit(&self, message: impl Into<String>) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.try_send(message.into());
+        }
+    }
+}
+
+impl fmt::Debug for ProgressSender {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProgressSender")
+            .field("connected", &self.tx.is_some())
+            .finish()
+    }
+}
+
+/// 每次调用 [`Tool::execute`] 时显式注入的执行上下文。
+///
+/// 设计意图：**零全局变量 / 零隐式单例**。工作区路径、沙箱实现、取消令牌、进度通道全部
+/// 通过参数显式传递，使每一个工具都天然并发安全、可隔离、易单测。
+#[derive(Clone)]
+pub struct ToolContext {
+    /// 所属会话 ID。
+    pub session_id: SessionId,
+    /// 所属 Turn ID。
+    pub turn_id: TurnId,
+    /// 当前工具调用关联 ID。
+    pub call_id: ToolCallId,
+    /// 约束文件与命令执行的规范化 Workspace 根目录。
+    pub workspace_root: PathBuf,
+    /// 从组合根注入的 OS/路径沙箱实现。
+    pub sandbox: Arc<dyn ExecutionSandbox>,
+    /// 与当前 Turn 绑定的树形取消令牌（触发时级联终止工具与子代理）。
+    pub cancel: CancellationToken,
+    /// 面向长耗时工具的非阻塞进度上报通道。
+    pub progress: ProgressSender,
+}
+
+impl fmt::Debug for ToolContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ToolContext")
+            .field("session_id", &self.session_id)
+            .field("turn_id", &self.turn_id)
+            .field("call_id", &self.call_id)
+            .field("workspace_root", &self.workspace_root)
+            .field("cancelled", &self.cancel.is_cancelled())
+            .finish_non_exhaustive()
+    }
+}
+
+/// [`Tool::execute`] 返回的结构化执行结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolOutput {
+    /// 有序输出内容块列表。
+    pub content: Vec<ToolOutputBlock>,
+    /// 标记结果是否为模型可感知的错误。
+    pub is_error: bool,
+}
+
+impl ToolOutput {
+    /// 构造成功的纯文本工具输出。
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            content: vec![ToolOutputBlock::text(text)],
+            is_error: false,
+        }
+    }
+
+    /// 构造模型可自纠错的错误输出。
+    pub fn error(message: impl Into<String>) -> Self {
+        Self {
+            content: vec![ToolOutputBlock::text(message)],
+            is_error: true,
+        }
+    }
+
+    /// 生成压缩为单行、且按 Unicode 字符数截断至 `max_chars` 的简洁预览（用于 `ToolFinished` 事件）。
+    pub fn preview(&self, max_chars: usize) -> String {
+        let mut combined = String::new();
+        for block in &self.content {
+            match block {
+                ToolOutputBlock::Text { text } => {
+                    if !combined.is_empty() {
+                        combined.push(' ');
+                    }
+                    combined.push_str(text);
+                }
+                ToolOutputBlock::TruncatedNotice {
+                    original_bytes,
+                    kept_bytes,
+                    ..
+                } => {
+                    if !combined.is_empty() {
+                        combined.push(' ');
+                    }
+                    // 使用 write! 直接写入缓冲区，避免 format! 产生多余堆分配
+                    let _ = write!(
+                        combined,
+                        "[truncated: kept {kept_bytes} of {original_bytes} bytes]"
+                    );
+                }
+                _ => {}
+            }
+        }
+        let normalized: String = combined.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut chars = normalized.chars();
+        let preview: String = chars.by_ref().take(max_chars).collect();
+        if chars.next().is_some() {
+            format!("{preview}...")
+        } else {
+            preview
+        }
+    }
+}
+
+/// 统一工具端口：内置 Coding 工具、MCP 远端工具、Subagent 委派工具全部实现此 Trait。
+///
+/// 编写原生 Rust 工具时推荐优先实现 [`crate::TypedTool`]，它会自动包装为本 Trait 并生成 JSON Schema。
+#[async_trait]
+pub trait Tool: Send + Sync {
+    /// 返回工具静态规格（名称、描述、JSON Schema、并发安全属性、安全能力类）。
+    fn spec(&self) -> ToolSpec;
+
+    /// 在注入的 [`ToolContext`] 中使用解析后的 JSON 参数执行工具。
+    async fn execute(&self, ctx: ToolContext, input: Value) -> Result<ToolOutput, ToolError>;
+}
+
+/// 动态工具发现端口（用于工具包批量加载及 Phase 2 的 MCP 协议接入）。
+///
+/// MCP 客户端实现本 Trait 后，远端工具会被自动包装成 `Arc<dyn Tool>` 注册进 `ToolRegistry`，
+/// 从而免费获得完整的审批、Hooks、沙箱、超时取消与 Tracing 能力。
+#[async_trait]
+pub trait ToolProvider: Send + Sync {
+    /// 工具提供方标识名（用于日志与诊断）。
+    fn name(&self) -> &str;
+
+    /// 发现并返回该提供方暴露的全部工具实例。
+    async fn list_tools(&self) -> Result<Vec<Arc<dyn Tool>>, CoreError>;
+}
+
+// =============================================================================
+// 3. 会话持久化端口（SessionStore）
+// =============================================================================
+
+/// 只追加事件溯源会话存储端口（如 `JsonlSessionStore` / `MemorySessionStore`）。
+#[async_trait]
+pub trait SessionStore: Send + Sync {
+    /// 以持久化方式向目标会话日志尾部追加一条不可变事件节点。
+    async fn append(&self, session_id: &SessionId, entry: &SessionEntry) -> Result<(), StoreError>;
+
+    /// 按日志顺序加载指定会话的全部历史事件节点，供 [`crate::SessionState::from_entries`] 重建。
+    async fn load_entries(&self, session_id: &SessionId) -> Result<Vec<SessionEntry>, StoreError>;
+
+    /// 列举存储中全部已知会话的摘要信息。
+    async fn list_sessions(&self) -> Result<Vec<SessionMeta>, StoreError>;
+}
+
+// =============================================================================
+// 4. 安全沙箱端口（ExecutionSandbox）
+// =============================================================================
+
+/// 路径边界检查时的访问模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PathAccess {
+    /// 只读访问。
+    Read,
+    /// 创建、修改或删除。
+    Write,
+}
+
+/// 交给 [`ExecutionSandbox::exec`] 在受限环境中启动子进程的声明式规格。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandSpec {
+    /// 待执行程序或 Shell 路径。
+    pub program: String,
+    /// 显式参数列表（避免不必要的二次 Shell 拼接注入）。
+    pub args: Vec<String>,
+    /// 工作目录（须位于 Workspace 边界内）。
+    pub cwd: PathBuf,
+    /// 注入子进程的额外环境变量（使用 `BTreeMap` 保持确定性）。
+    pub env: BTreeMap<String, String>,
+    /// 最大运行墙钟时间，超时后强杀整个进程组。
+    pub timeout: Duration,
+    /// 当 OS 沙箱支持网络隔离时，是否允许出站网络访问。
+    pub allow_network: bool,
+}
+
+/// 沙箱内子进程执行完毕后捕获的输出结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandOutput {
+    /// 进程退出码（若被信号终止则为 `None`）。
+    pub exit_code: Option<i32>,
+    /// 捕获的标准输出（按 UTF-8 宽容解码）。
+    pub stdout: String,
+    /// 捕获的标准错误（按 UTF-8 宽容解码）。
+    pub stderr: String,
+    /// 是否因超时而被强制终止。
+    pub timed_out: bool,
+}
+
+/// 抽象工作区路径防逃逸与 OS 级进程沙箱（如 macOS Seatbelt / Linux Landlock）的核心端口。
+#[async_trait]
+pub trait ExecutionSandbox: Send + Sync {
+    /// 规范化解析 `path` 并校验其未通过 `..` 或符号链接逃逸出 Workspace 边界。
+    fn validate_path(&self, path: &Path, access: PathAccess) -> Result<PathBuf, SandboxError>;
+
+    /// 在沙箱边界内执行子进程，并在 `cancel` 触发或超时时清理整个子进程树（杜绝僵尸进程）。
+    async fn exec(
+        &self,
+        spec: CommandSpec,
+        cancel: CancellationToken,
+    ) -> Result<CommandOutput, SandboxError>;
+}
+
+// =============================================================================
+// 5. 生命周期钩子端口（Hook）
+// =============================================================================
+
+/// Turn 级或模型调用级钩子返回的拦截动作。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnHookAction {
+    /// 正常放行。
+    Continue,
+    /// 阻断当前操作并附带原因。
+    Block {
+        /// 写入事件流与日志的阻断说明。
+        reason: String,
+    },
+}
+
+/// [`Hook::before_tool`] 返回的前置工具拦截动作。
+#[derive(Debug, Clone, PartialEq)]
+pub enum ToolHookAction {
+    /// 保持原参数继续执行。
+    Continue,
+    /// 在执行前改写工具 JSON 入参（例如注入默认选项或脱敏）。
+    ModifyInput(Value),
+    /// 提前拦截工具调用，并将 `reason` 作为可恢复错误反馈给模型。
+    Block {
+        /// 返回给模型的拦截说明。
+        reason: String,
+    },
+}
+
+/// [`Hook::after_tool`] 返回的后置工具拦截动作。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PostToolHookAction {
+    /// 保持原始工具输出不变。
+    Continue,
+    /// 在写入会话日志前改写或脱敏 [`ToolOutput`]（例如擦除密钥/Token 泄露）。
+    ModifyOutput(ToolOutput),
+}
+
+/// 传递给工具前置/后置钩子的只读调用上下文。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolHookContext {
+    /// 所属会话 ID。
+    pub session_id: SessionId,
+    /// 所属 Turn ID。
+    pub turn_id: TurnId,
+    /// 工具调用 ID。
+    pub call_id: ToolCallId,
+    /// 目标工具规格。
+    pub spec: ToolSpec,
+    /// 当前工具 JSON 参数。
+    pub input: Value,
+}
+
+/// 可扩展生命周期切面端口，用于审计日志、指标埋点、敏感信息脱敏与自定义护栏。
+///
+/// 所有钩子方法均提供默认空操作实现，调用方只需覆盖自己关心的切面。
+#[async_trait]
+pub trait Hook: Send + Sync {
+    /// 钩子唯一标识名（用于报错定位与 Tracing Span 标注）。
+    fn name(&self) -> &str;
+
+    /// Turn 启动前触发。
+    async fn before_turn(
+        &self,
+        _session_id: SessionId,
+        _turn_id: TurnId,
+    ) -> Result<TurnHookAction, CoreError> {
+        Ok(TurnHookAction::Continue)
+    }
+
+    /// 每次向 [`ModelProvider`] 发送投影后的 [`ModelRequest`] 前触发。
+    async fn before_model(
+        &self,
+        _session_id: SessionId,
+        _turn_id: TurnId,
+        _request: &ModelRequest,
+    ) -> Result<TurnHookAction, CoreError> {
+        Ok(TurnHookAction::Continue)
+    }
+
+    /// 工具进入策略审批与执行前触发，可审计、改写参数或直接阻断。
+    async fn before_tool(&self, _ctx: &ToolHookContext) -> Result<ToolHookAction, CoreError> {
+        Ok(ToolHookAction::Continue)
+    }
+
+    /// 工具执行与截断保护后触发，可审计或对输出做敏感信息脱敏。
+    async fn after_tool(
+        &self,
+        _ctx: &ToolHookContext,
+        _output: &ToolOutput,
+    ) -> Result<PostToolHookAction, CoreError> {
+        Ok(PostToolHookAction::Continue)
+    }
+
+    /// Turn 结束时触发（无论正常结束、取消或出错）。
+    async fn after_turn(
+        &self,
+        _session_id: SessionId,
+        _turn_id: TurnId,
+        _usage: TokenUsage,
+        _stop_reason: StopReason,
+    ) -> Result<(), CoreError> {
+        Ok(())
+    }
+}
+
+// =============================================================================
+// 6. 上下文压缩策略端口（CompactionStrategy）
+// =============================================================================
+
+/// 传递给 [`CompactionStrategy::compact`] 的压缩请求上下文。
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompactionRequest {
+    /// 所属会话 ID。
+    pub session_id: SessionId,
+    /// 当前会话使用的模型标识。
+    pub model: String,
+    /// 活跃分支上需要浓缩的历史事件条目（按时间正序）。
+    pub entries: Vec<SessionEntry>,
+    /// 可选的用户压缩偏好指令。
+    pub instructions: Option<String>,
+    /// 期望压缩后摘要控制的目标 Token 上限。
+    pub target_max_tokens: u64,
+}
+
+/// [`CompactionStrategy::compact`] 生成的压缩产物。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompactionResult {
+    /// 将被写入只追加 `CompactionCheckpoint` 的浓缩摘要文本。
+    pub summary: String,
+    /// 摘要自身的估算 Token 数。
+    pub estimated_tokens: u64,
+}
+
+/// 可插拔上下文压缩策略端口（例如调用 LLM 生成结构化摘要，或测试用的确定性规则摘要）。
+#[async_trait]
+pub trait CompactionStrategy: Send + Sync {
+    /// 将指定历史条目浓缩为一段结构化摘要文本。
+    async fn compact(
+        &self,
+        request: CompactionRequest,
+        cancel: CancellationToken,
+    ) -> Result<CompactionResult, CoreError>;
+}

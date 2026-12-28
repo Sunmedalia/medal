@@ -1,0 +1,181 @@
+//! 事件溯源会话 DAG 节点模型与会话列表摘要元数据。
+//!
+//! # 设计要点
+//! 会话历史被建模为**只追加（Append-Only）的有向无环树（DAG）**：
+//! - 每条 [`SessionEntry`] 一经写入永不修改；
+//! - 上下文压缩不是删除历史，而是追加一条 [`EntryPayload::CompactionCheckpoint`]；
+//! - 会话分叉（Fork）只需把后续节点的 `parent_id` 指向任意历史 [`EntryId`]。
+
+use serde::{Deserialize, Serialize};
+
+use crate::PROTOCOL_SCHEMA_VERSION;
+use crate::id::{EntryId, SessionId, ToolCallId, TurnId};
+use crate::message::{ContentBlock, StopReason, TokenUsage};
+use crate::policy::{ApprovalDecision, PolicyMode};
+
+/// 只追加会话 DAG 中的单个不可变事件节点。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionEntry {
+    /// 持久化格式版本号，便于未来向前兼容升级。
+    pub schema_version: u16,
+    /// 该事件节点的全局唯一时间有序 ID。
+    pub id: EntryId,
+    /// 在 DAG 中的父节点 ID（`SessionCreated` 根节点为 `None`；指向历史节点即产生分支）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<EntryId>,
+    /// 创建时间戳（UTC Unix 毫秒）。
+    pub timestamp_ms: i64,
+    /// 事件载荷。
+    pub payload: EntryPayload,
+}
+
+impl SessionEntry {
+    /// 构造一条带有当前 [`PROTOCOL_SCHEMA_VERSION`] 的新事件节点。
+    pub fn new(parent_id: Option<EntryId>, timestamp_ms: i64, payload: EntryPayload) -> Self {
+        Self {
+            schema_version: PROTOCOL_SCHEMA_VERSION,
+            id: EntryId::new(),
+            parent_id,
+            timestamp_ms,
+            payload,
+        }
+    }
+}
+
+/// 持久化到会话日志中的全部事件载荷枚举。
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EntryPayload {
+    /// 会话初始化根节点，固化默认模型与基础系统提示词。
+    SessionCreated {
+        /// 会话默认模型标识。
+        model: String,
+        /// 定义智能体行为的基础 System Prompt。
+        system_prompt: String,
+    },
+    /// 用户输入的提示词或运行中注入的 `Steer` 纠偏内容。
+    UserMessage {
+        /// 有序用户内容块。
+        content: Vec<ContentBlock>,
+    },
+    /// 单轮 Turn 中一次模型推理步的完整输出。
+    AssistantMessage {
+        /// 所属 Turn ID。
+        turn_id: TurnId,
+        /// 助手输出内容块（文本、思考、工具调用）。
+        content: Vec<ContentBlock>,
+        /// 该推理步厂商上报的 Token 消耗。
+        usage: TokenUsage,
+        /// 该推理步停止原因。
+        stop_reason: StopReason,
+    },
+    /// 与紧邻前序助手工具调用对应的批量执行结果。
+    ToolResults {
+        /// 所属 Turn ID。
+        turn_id: TurnId,
+        /// 按调用顺序排列的 [`ContentBlock::ToolResult`] 列表。
+        results: Vec<ContentBlock>,
+    },
+    /// 审计事件：记录人工审批决议，确保每一次高危放行/拒绝都有据可查。
+    ApprovalRecorded {
+        /// 所属 Turn ID。
+        turn_id: TurnId,
+        /// 需审批的工具调用 ID。
+        call_id: ToolCallId,
+        /// 工具名称。
+        tool_name: String,
+        /// 最终审批决议。
+        decision: ApprovalDecision,
+    },
+    /// 只追加压缩检查点：将活跃分支上截至 `covers_up_to` 的历史浓缩为摘要。
+    ///
+    /// 上下文投影器会自动从活跃分支上最新的检查点出发向后拼装消息，既保住完整历史
+    /// 供回放/分叉，又让后续多轮请求保持稳定前缀以命中 Prompt Cache。
+    CompactionCheckpoint {
+        /// 作为后续投影起点的压缩摘要文本。
+        summary: String,
+        /// 本摘要覆盖到的最新历史节点 ID（支持全量压缩或保留尾部若干轮的滑动压缩）。
+        covers_up_to: EntryId,
+        /// 被本检查点浓缩的原始条目数量。
+        original_entry_count: usize,
+        /// 摘要本身的估算 Token 数。
+        estimated_tokens: u64,
+    },
+    /// 审计事件：记录策略模式（如切换为 `BypassApprovals` / `DangerouslyBypassAll`）的变更。
+    PolicyModeChanged {
+        /// 变更前的策略模式。
+        previous: PolicyMode,
+        /// 变更后的当前策略模式。
+        current: PolicyMode,
+    },
+    /// 审计/调试用系统备注（默认不投影进模型上下文）。
+    SystemNote {
+        /// 备注文本。
+        note: String,
+    },
+}
+
+/// 列出历史会话时返回的轻量摘要元数据。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMeta {
+    /// 会话唯一 ID。
+    pub id: SessionId,
+    /// 可选的人类可读标题（例如从首条用户消息提炼）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// 会话配置的模型名。
+    pub model: String,
+    /// 会话创建时间（UTC Unix 毫秒）。
+    pub created_at_ms: i64,
+    /// 最近活跃时间（UTC Unix 毫秒）。
+    pub updated_at_ms: i64,
+    /// 全部分支累计持久化事件总数。
+    pub entry_count: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_entry_compaction_round_trip() {
+        let root = SessionEntry::new(
+            None,
+            1_700_000_000_000,
+            EntryPayload::SessionCreated {
+                model: "claude-sonnet-4".to_owned(),
+                system_prompt: "You are a helpful coding agent.".to_owned(),
+            },
+        );
+        let checkpoint = SessionEntry::new(
+            Some(root.id),
+            1_700_000_001_000,
+            EntryPayload::CompactionCheckpoint {
+                summary: "Prior work summarized.".to_owned(),
+                covers_up_to: root.id,
+                original_entry_count: 1,
+                estimated_tokens: 12,
+            },
+        );
+
+        let line = serde_json::to_string(&checkpoint).unwrap();
+        assert!(line.contains(r#""kind":"compaction_checkpoint""#));
+        let decoded: SessionEntry = serde_json::from_str(&line).unwrap();
+        assert_eq!(checkpoint, decoded);
+        assert_eq!(decoded.schema_version, PROTOCOL_SCHEMA_VERSION);
+
+        let mode_entry = SessionEntry::new(
+            Some(checkpoint.id),
+            1_700_000_002_000,
+            EntryPayload::PolicyModeChanged {
+                previous: PolicyMode::Standard,
+                current: PolicyMode::DangerouslyBypassAll,
+            },
+        );
+        let mode_line = serde_json::to_string(&mode_entry).unwrap();
+        assert!(mode_line.contains(r#""kind":"policy_mode_changed""#));
+        let decoded_mode: SessionEntry = serde_json::from_str(&mode_line).unwrap();
+        assert_eq!(mode_entry, decoded_mode);
+    }
+}

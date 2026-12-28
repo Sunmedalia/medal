@@ -1,0 +1,79 @@
+//! 权限策略判定结果、分级 Bypass 模式与人工审批（Human-in-the-Loop）决策模型。
+
+use serde::{Deserialize, Serialize};
+
+/// 会话级策略评估模式（支持分级 Bypass，兼顾便利性与硬安全红线）。
+///
+/// 采用 `#[non_exhaustive]` 预留未来扩展模式，外部匹配需保留兜底分支。
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyMode {
+    /// 标准模式（默认）：严格按策略链评估（`HardDeny` > `Deny` > 会话放行 > 首条匹配 > 兜底 `Ask`）。
+    #[default]
+    Standard,
+    /// 自动编辑模式：自动放行工作区内的文件读写（`FsRead` / `FsWrite`），
+    /// 仍受 `Deny` / `HardDeny` 约束，Shell、网络与 MCP 等高危能力继续走审批链。
+    AutoEdit,
+    /// 软 Bypass 模式：跳过所有 `Ask` 人工确认弹窗（适合在 OS 沙箱保护下无人值守执行），
+    /// 但策略链产出的 `Deny` 与 `HardDeny` 规则依然严格拦截。
+    BypassApprovals,
+    /// 全量 Bypass 模式（对应 `--dangerously-skip-permissions`）：跳过所有 `Ask` 与普通 `Deny`，
+    /// 仅保留不可绕过的 `HardDeny` 硬红线约束，并在会话日志审计留痕。
+    DangerouslyBypassAll,
+}
+
+/// 策略引擎在工具执行前给出的判定结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum PolicyDecision {
+    /// 直接放行，无需打扰用户。
+    Allow,
+    /// 挂起当前工具调用，向外发射 `ApprovalRequested` 事件等待人类确认。
+    Ask {
+        /// 展示给用户的审批提示原因。
+        reason: String,
+    },
+    /// 明确拒绝，并将拒绝原因以可恢复工具错误反馈给模型，帮助模型调整方案。
+    Deny {
+        /// 返回给模型并写入审计日志的拒绝说明。
+        reason: String,
+    },
+}
+
+/// 操作员（或上层自动化审批器）在收到 `ApprovalRequested` 后给出的审批决议。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum ApprovalDecision {
+    /// 仅放行本次调用。
+    ApproveOnce,
+    /// 放行本次调用，并在当前会话内后续自动放行同名工具（仍受显式 `Deny` / `HardDeny` 约束）。
+    ApproveForSession,
+    /// 拒绝本次调用，并可附带原因引导模型修正下一步行为。
+    Deny {
+        /// 可选的补充说明，会作为错误上下文反馈给模型。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn policy_mode_defaults_to_standard_and_round_trips() {
+        assert_eq!(PolicyMode::default(), PolicyMode::Standard);
+
+        for mode in [
+            PolicyMode::Standard,
+            PolicyMode::AutoEdit,
+            PolicyMode::BypassApprovals,
+            PolicyMode::DangerouslyBypassAll,
+        ] {
+            let encoded = serde_json::to_string(&mode).unwrap();
+            let decoded: PolicyMode = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(mode, decoded);
+        }
+    }
+}

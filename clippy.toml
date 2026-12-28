@@ -1,0 +1,4 @@
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+doc-valid-idents = ["..", "OpenAI", "DeepSeek", "OpenRouter", "GitHub", "Seatbelt", "Landlock", "Bubblewrap", "WebSocket", "Fireworks", "Cloudflare", "macOS", "UUIDv7"]
