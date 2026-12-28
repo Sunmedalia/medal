@@ -1,0 +1,427 @@
+//! Prompt-Cache 友好的上下文视图投影与 Token 预算控制（`Functional Core`）。
+//!
+//! # 设计要点
+//! 将“不可变事件事实层（[`SessionState`]）”与“发送给模型的请求视图（[`ModelRequest`]）”彻底解耦：
+//! - 投影总是定位当前活跃分支上最新的一条 [`EntryPayload::CompactionCheckpoint`]；
+//! - 把检查点摘要作为确定性的首条合成消息，然后仅拼接 `covers_up_to` 之后的增量消息；
+//! - 搭配固定的 `system_prompt` 与字典序稳定的 `tools`，保证多轮请求的前缀字节完全一致，
+//!   从而最大化命中 Anthropic / OpenAI 的 Prompt Cache。
+
+use medal_protocol::{
+    ContentBlock, EntryId, EntryPayload, Message, Role, ToolOutputBlock, ToolSpec,
+};
+
+use crate::error::{CoreError, StateError};
+use crate::ports::{ModelRequest, ThinkingConfig};
+use crate::state::SessionState;
+use crate::tool::ToolRegistry;
+
+/// 控制上下文容量与自动压缩触发时机的 Token 预算配置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextBudget {
+    /// 模型总上下文窗口大小（Token）。
+    pub context_window: u64,
+    /// 为模型本步回复预留的输出 Token 空间。
+    pub reserve_output_tokens: u64,
+    /// 主动触发压缩的阈值百分比（`1..=99`，默认 `80`）。
+    ///
+    /// 设计意图：使用 `u8` 整数百分比而非 `f32`，彻底避免浮点舍入不确定性并天然实现 `Eq`。
+    pub compaction_threshold_percent: u8,
+}
+
+impl Default for ContextBudget {
+    fn default() -> Self {
+        Self {
+            context_window: 200_000,
+            reserve_output_tokens: 8_192,
+            compaction_threshold_percent: 80,
+        }
+    }
+}
+
+impl ContextBudget {
+    /// 扣除预留输出空间后，输入 Prompt 可用的最大有效 Token 上限。
+    pub const fn effective_input_limit(&self) -> u64 {
+        self.context_window
+            .saturating_sub(self.reserve_output_tokens)
+    }
+
+    /// 建议触发主动上下文压缩的 Token 警戒线。
+    pub fn compaction_trigger_tokens(&self) -> u64 {
+        let pct = u64::from(self.compaction_threshold_percent.clamp(1, 99));
+        self.effective_input_limit().saturating_mul(pct) / 100
+    }
+
+    /// 判断估算输入 Token 是否已达到主动压缩阈值。
+    pub fn should_compact(&self, estimated_tokens: u64) -> bool {
+        estimated_tokens >= self.compaction_trigger_tokens()
+    }
+}
+
+/// 可插拔的 Token 估算端口（默认提供轻量启发式估算，未来可替换为精确 BPE Tokenizer）。
+pub trait TokenEstimator: Send + Sync {
+    /// 估算整份 [`ModelRequest`]（含系统提示词、工具定义与全部消息）的输入 Token 数。
+    fn estimate_request(&self, request: &ModelRequest) -> u64;
+
+    /// 估算任意 UTF-8 字符串的 Token 数。
+    fn estimate_text(&self, text: &str) -> u64;
+}
+
+/// 零依赖、保守倾向的快速启发式 Token 估算器，同时兼顾英文 ASCII 与中文等 CJK 文本。
+///
+/// 采用偏保守系数（约 `4 ASCII 字符 / token`、`1.5 非 ASCII 字符 / token`），确保在触及
+/// 上游硬上限之前提前安全触发压缩，同时不引入庞大词表依赖。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HeuristicTokenEstimator;
+
+impl TokenEstimator for HeuristicTokenEstimator {
+    fn estimate_text(&self, text: &str) -> u64 {
+        let mut ascii_chars: u64 = 0;
+        let mut non_ascii_chars: u64 = 0;
+        for ch in text.chars() {
+            if ch.is_ascii() {
+                ascii_chars = ascii_chars.saturating_add(1);
+            } else {
+                non_ascii_chars = non_ascii_chars.saturating_add(1);
+            }
+        }
+        // 向上取整估算：ceil(ascii / 4) + ceil(non_ascii * 2 / 3)
+        let ascii_tokens = ascii_chars.saturating_add(3) / 4;
+        let non_ascii_tokens = non_ascii_chars.saturating_mul(2).saturating_add(2) / 3;
+        ascii_tokens.saturating_add(non_ascii_tokens)
+    }
+
+    fn estimate_request(&self, request: &ModelRequest) -> u64 {
+        let mut total = self
+            .estimate_text(&request.system_prompt)
+            .saturating_add(16);
+
+        for tool in &request.tools {
+            total = total.saturating_add(self.estimate_tool_spec(tool));
+        }
+
+        for msg in &request.messages {
+            // 每条消息角色/结构包装的固定 Token 开销
+            total = total.saturating_add(6);
+            for block in &msg.content {
+                total = total.saturating_add(self.estimate_block(block));
+            }
+        }
+
+        total
+    }
+}
+
+impl HeuristicTokenEstimator {
+    fn estimate_tool_spec(self, spec: &ToolSpec) -> u64 {
+        let schema_str = spec.input_schema.to_string();
+        self.estimate_text(&spec.name)
+            .saturating_add(self.estimate_text(&spec.description))
+            .saturating_add(self.estimate_text(&schema_str))
+            .saturating_add(16)
+    }
+
+    fn estimate_block(self, block: &ContentBlock) -> u64 {
+        match block {
+            ContentBlock::Text { text } => self.estimate_text(text),
+            ContentBlock::Thinking { text, .. } => self.estimate_text(text).saturating_add(8),
+            ContentBlock::ToolUse { name, input, .. } => self
+                .estimate_text(name)
+                .saturating_add(self.estimate_text(&input.to_string()))
+                .saturating_add(12),
+            ContentBlock::ToolResult { content, .. } => {
+                let mut sum: u64 = 8;
+                for item in content {
+                    match item {
+                        ToolOutputBlock::Text { text } => {
+                            sum = sum.saturating_add(self.estimate_text(text));
+                        }
+                        ToolOutputBlock::TruncatedNotice { spill_path, .. } => {
+                            let path_tokens =
+                                spill_path.as_deref().map_or(0, |p| self.estimate_text(p));
+                            sum = sum.saturating_add(20).saturating_add(path_tokens);
+                        }
+                        _ => {}
+                    }
+                }
+                sum
+            }
+            _ => 0,
+        }
+    }
+}
+
+/// 投影阶段附加的模型生成参数与可选覆盖项。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectionConfig {
+    /// 可选模型覆盖（为 `None` 时回退到 `SessionState::model()`）。
+    pub model_override: Option<String>,
+    /// 可选系统提示词覆盖（为 `None` 时回退到 `SessionState::system_prompt()`）。
+    pub system_prompt_override: Option<String>,
+    /// 单步最大生成 Token 数。
+    pub max_tokens: u32,
+    /// 可选采样温度。
+    pub temperature: Option<f32>,
+    /// 思考/推理配置。
+    pub thinking: ThinkingConfig,
+    /// 是否向支持的厂商发出 Prompt Cache 标记提示。
+    pub enable_prompt_cache: bool,
+}
+
+impl Default for ProjectionConfig {
+    fn default() -> Self {
+        Self {
+            model_override: None,
+            system_prompt_override: None,
+            max_tokens: 8_192,
+            temperature: None,
+            thinking: ThinkingConfig::default(),
+            enable_prompt_cache: true,
+        }
+    }
+}
+
+/// 上下文投影产物：包含可直接发往模型的 [`ModelRequest`] 与预算诊断信息。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectedContext {
+    /// Prompt-Cache 稳定的标准模型请求。
+    pub request: ModelRequest,
+    /// 本请求估算的输入 Token 总量。
+    pub estimated_tokens: u64,
+    /// 若已触及 [`ContextBudget::compaction_trigger_tokens`] 则为 `true`，提示运行时提前压缩。
+    pub needs_compaction: bool,
+    /// 本次投影锚定的最新压缩检查点 ID（若尚未压缩过则为 `None`）。
+    pub checkpoint_id: Option<EntryId>,
+    /// 投影后的对话消息条数（不含 `system_prompt`）。
+    pub message_count: usize,
+}
+
+/// 纯函数无状态上下文投影器：将 [`SessionState`] + [`ToolRegistry`] 映射为 [`ProjectedContext`]。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ContextProjector;
+
+impl ContextProjector {
+    /// 将 `state` 的当前活跃分支确定性地投影为 [`ProjectedContext`]。
+    ///
+    /// # 投影规则（兼顾全量压缩与滑动尾部压缩）
+    /// 1. 在活跃分支上倒序查找最新的一条 [`EntryPayload::CompactionCheckpoint`]；
+    /// 2. 若找到，则将摘要作为首条确定性合成消息，并跳过 `covers_up_to` 及之前的全部旧条目，
+    ///    仅把 `covers_up_to` 之后的消息型条目顺序拼装；
+    /// 3. 审计类事件（如 `ApprovalRecorded`、`SystemNote`）自动过滤，不污染模型上下文。
+    pub fn project(
+        state: &SessionState,
+        tools: &ToolRegistry,
+        budget: &ContextBudget,
+        estimator: &dyn TokenEstimator,
+        config: &ProjectionConfig,
+    ) -> Result<ProjectedContext, CoreError> {
+        let branch = state.active_branch()?;
+        if branch.is_empty() {
+            return Err(CoreError::State(StateError::EmptySession));
+        }
+
+        let model = config
+            .model_override
+            .clone()
+            .or_else(|| state.model().map(str::to_owned))
+            .ok_or_else(|| CoreError::Config {
+                message: "session has no configured model".to_owned(),
+            })?;
+
+        let system_prompt = config
+            .system_prompt_override
+            .clone()
+            .or_else(|| state.system_prompt().map(str::to_owned))
+            .unwrap_or_default();
+
+        // 在活跃分支上定位最新的压缩检查点
+        let latest_cp = branch.iter().enumerate().rev().find_map(|(idx, entry)| {
+            if let EntryPayload::CompactionCheckpoint {
+                summary,
+                covers_up_to,
+                ..
+            } = &entry.payload
+            {
+                Some((idx, entry.id, summary.as_str(), *covers_up_to))
+            } else {
+                None
+            }
+        });
+
+        let mut messages = Vec::new();
+        let (start_idx, checkpoint_id) = match latest_cp {
+            Some((cp_idx, cp_id, summary, covers_up_to)) => {
+                messages.push(Message::user_text(format!(
+                    "[Conversation Summary — prior context compacted]\n{summary}"
+                )));
+                // 设计意图：从 covers_up_to 的下一条开始投影，同时兼容“全量压缩”与“保留近期若干轮原样”两种策略。
+                let after_covered = branch
+                    .iter()
+                    .position(|e| e.id == covers_up_to)
+                    .map_or(cp_idx + 1, |pos| pos + 1);
+                (after_covered, Some(cp_id))
+            }
+            None => (0, None),
+        };
+
+        for entry in branch.iter().skip(start_idx) {
+            match &entry.payload {
+                EntryPayload::UserMessage { content } => {
+                    messages.push(Message::new(Role::User, content.clone()));
+                }
+                EntryPayload::AssistantMessage { content, .. } => {
+                    messages.push(Message::new(Role::Assistant, content.clone()));
+                }
+                EntryPayload::ToolResults { results, .. } => {
+                    messages.push(Message::new(Role::Tool, results.clone()));
+                }
+                _ => {}
+            }
+        }
+
+        let message_count = messages.len();
+        let request = ModelRequest {
+            model,
+            system_prompt,
+            messages,
+            tools: tools.specs(),
+            max_tokens: config.max_tokens,
+            temperature: config.temperature,
+            thinking: config.thinking.clone(),
+            enable_prompt_cache: config.enable_prompt_cache,
+        };
+
+        let estimated_tokens = estimator.estimate_request(&request);
+        let needs_compaction = budget.should_compact(estimated_tokens);
+
+        Ok(ProjectedContext {
+            request,
+            estimated_tokens,
+            needs_compaction,
+            checkpoint_id,
+            message_count,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use medal_protocol::{SessionEntry, SessionId, StopReason, TokenUsage, TurnId};
+
+    use super::*;
+
+    #[test]
+    fn projection_starts_from_latest_compaction_checkpoint_with_stable_prefix() {
+        let mut state = SessionState::new(SessionId::new());
+        let e1 = SessionEntry::new(
+            None,
+            100,
+            EntryPayload::SessionCreated {
+                model: "claude-sonnet-4".to_owned(),
+                system_prompt: "You are medal.".to_owned(),
+            },
+        );
+        let e2 = SessionEntry::new(
+            Some(e1.id),
+            200,
+            EntryPayload::UserMessage {
+                content: vec![ContentBlock::text("old question")],
+            },
+        );
+        let e3 = SessionEntry::new(
+            Some(e2.id),
+            300,
+            EntryPayload::AssistantMessage {
+                turn_id: TurnId::new(),
+                content: vec![ContentBlock::text("old answer")],
+                usage: TokenUsage::default(),
+                stop_reason: StopReason::EndTurn,
+            },
+        );
+        let e4 = SessionEntry::new(
+            Some(e3.id),
+            400,
+            EntryPayload::CompactionCheckpoint {
+                summary: "User asked old question and got old answer.".to_owned(),
+                covers_up_to: e3.id,
+                original_entry_count: 2,
+                estimated_tokens: 15,
+            },
+        );
+        let e5 = SessionEntry::new(
+            Some(e4.id),
+            500,
+            EntryPayload::UserMessage {
+                content: vec![ContentBlock::text("follow-up")],
+            },
+        );
+
+        for entry in [&e1, &e2, &e3, &e4, &e5] {
+            state.apply(entry.clone()).unwrap();
+        }
+
+        let tools = ToolRegistry::new();
+        let budget = ContextBudget::default();
+        let projected = ContextProjector::project(
+            &state,
+            &tools,
+            &budget,
+            &HeuristicTokenEstimator,
+            &ProjectionConfig::default(),
+        )
+        .unwrap();
+
+        assert_eq!(projected.checkpoint_id, Some(e4.id));
+        assert_eq!(projected.message_count, 2);
+        assert_eq!(projected.request.messages[0].role, Role::User);
+        assert!(matches!(
+            &projected.request.messages[0].content[0],
+            ContentBlock::Text { text } if text.contains("old question")
+        ));
+        assert_eq!(
+            projected.request.messages[1],
+            Message::user_text("follow-up")
+        );
+        assert!(!projected.needs_compaction);
+    }
+
+    #[test]
+    fn budget_triggers_compaction_when_threshold_exceeded() {
+        let mut state = SessionState::new(SessionId::new());
+        let e1 = SessionEntry::new(
+            None,
+            100,
+            EntryPayload::SessionCreated {
+                model: "test-model".to_owned(),
+                system_prompt: "sys".to_owned(),
+            },
+        );
+        let e2 = SessionEntry::new(
+            Some(e1.id),
+            200,
+            EntryPayload::UserMessage {
+                content: vec![ContentBlock::text("a".repeat(2_000))],
+            },
+        );
+        state.apply(e1).unwrap();
+        state.apply(e2).unwrap();
+
+        let tight_budget = ContextBudget {
+            context_window: 500,
+            reserve_output_tokens: 100,
+            compaction_threshold_percent: 80, // 有效上限 400 的 80% = 320 Token 触发
+        };
+
+        let projected = ContextProjector::project(
+            &state,
+            &ToolRegistry::new(),
+            &tight_budget,
+            &HeuristicTokenEstimator,
+            &ProjectionConfig::default(),
+        )
+        .unwrap();
+
+        assert!(projected.estimated_tokens > 320);
+        assert!(projected.needs_compaction);
+    }
+}

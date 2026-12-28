@@ -1,0 +1,51 @@
+# medal Architecture & Engineering Design
+
+> Visual diagram: [architecture.excalidraw](architecture.excalidraw)
+
+## 1. Positioning
+
+`medal` is a production-grade, extensible **AI Agent Harness** written in Rust (Edition 2024), delivered as a domain-agnostic embeddable core library (`medal-core`) paired with pluggable adapters, a standard Coding Agent toolpack (`medal-tools`), and a streaming CLI/REPL (`medal-cli`).
+
+## 2. Core Architectural Principles
+
+1. **Separation of Truth and View (Event-Sourced DAG vs Context Projection)**
+   - Session history is an append-only DAG (`SessionEntry` with `id` and `parent_id`), never mutated in place.
+   - Compaction appends a `CompactionCheckpoint` entry; `ContextProjector` projects from the latest checkpoint to `HEAD`, preserving byte-stable prefixes for Prompt Caching while keeping full auditability, replay, and arbitrary branch forking.
+2. **Protocol-Driven Control Plane (`Command` / `AgentEvent`)**
+   - `medal-core` has zero terminal/UI coupling. Callers hold a `SessionHandle` to send `Command`s (`Prompt`, `Steer`, `Cancel`, `ApproveTool`, `Compact`, `Fork`, `Shutdown`) and consume a lossless `AgentEvent` stream.
+   - Subagents reuse the exact same `SessionRuntime` with a scoped `ToolRegistry`, stricter `PolicyEngine`, and child `CancellationToken`.
+3. **Dependency Inversion & Unified Tool Pipeline**
+   - External capabilities (`ModelProvider`, `Tool`, `ToolProvider`, `SessionStore`, `ExecutionSandbox`, `Hook`, `CompactionStrategy`) are defined as Port Traits in `medal-core`.
+   - All tools (built-in, MCP remote, subagent) pass through one deterministic pipeline:
+     `Schema Validation -> PreToolUse Hooks & Tracing -> PolicyEngine (Composable Policy Chain + PolicyMode Bypass) -> ExecutionSandbox -> Tool::execute -> Output Truncation/Spill -> PostToolUse Hooks`.
+   - `PolicyEngine` merges pluggable `Policy` implementations (`RulePolicy`, `ProtectedPathPolicy`, `ShellPrefixPolicy`, `DenyNestedSubagentPolicy`, or custom user policies) with `Abstain` / `HardDeny` semantics and graded `PolicyMode`s (`Standard`, `AutoEdit`, `BypassApprovals`, `DangerouslyBypassAll`) where `HardDeny` cannot be bypassed and `Command::SetPolicyMode` changes are audited in the session log.
+   - `ToolScheduler` partitions tool calls into maximal contiguous runs of `ReadOnlyParallel` (concurrent `join_all`) separated by `MutatingSerial` barriers to preserve causal ordering.
+
+## 3. Workspace Layering (Acyclic DAG)
+
+| Layer | Crate | Responsibility |
+| --- | --- | --- |
+| 0 | `medal-protocol` | Pure wire-agnostic types, Strong IDs, Canonical IR, DAG schema (`serde`-only) |
+| 1 | `medal-core` | Port Traits, Functional Core (DAG state, projector, policy, scheduler), Imperative Shell (`AgentRuntime`, subagent spawner) |
+| 2 | `medal-store` | `JsonlSessionStore` (crash-safe append-only log) & `MemorySessionStore` |
+| 2 | `medal-provider` | Native Anthropic & OpenAI/OpenAI-compatible streaming providers |
+| 2 | `medal-sandbox` | Workspace path confinement, macOS Seatbelt, `NoopSandbox` |
+| 2 | `medal-mcp` *(Phase 2)* | MCP stdio / Streamable HTTP `ToolProvider` |
+| 3 | `medal-tools` | Coding toolpack (`read_file`, `write_file`, `edit_file`, `glob`, `grep`, `shell_exec`, `spawn_subagent`) via `TypedTool` |
+| 4 | `medal-cli` | Composition root: config loading, DI wiring, streaming REPL & one-shot CLI |
+
+## 4. Rust Engineering Standards
+
+- **Edition**: Rust 2024 (`resolver = "3"`).
+- **Safety & Panics**: `unsafe_code = "forbid"`; `clippy::unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`, `dbg_macro` denied in all non-test library code.
+- **Typed Errors**: `thiserror` in every library crate; explicit distinction between retryable/overflow `ProviderError` and model-recoverable vs control-flow `ToolError`.
+- **Prompt Cache Determinism**: `ToolRegistry` uses `BTreeMap` so serialized tool schemas are always sorted identically.
+- **Typed Tools**: `TypedTool` + `schemars` derive JSON Schema directly from deserialization structs so runtime schemas and argument parsing cannot drift.
+- **Cancellation & Deadlock Safety**: Actor top-level `tokio::select!` polls `Command` concurrently with active Turn execution, resolving human-in-the-loop approvals via `oneshot` channels and cascading cancellation via hierarchical `CancellationToken`s.
+
+## 5. Implementation Milestones
+
+- **M1** *(Done)*: Workspace scaffold + `medal-protocol` + `medal-core` Port Traits, Functional Core, and Composable `Policy` + graded `PolicyMode` bypass architecture.
+- **M2** *(Next)*: `medal-core` async `AgentRuntime`, 6-step tool pipeline, `SubagentSpawner`, `medal-store`, deterministic replay tests.
+- **M3**: `medal-provider` (Anthropic + OpenAI/Compat), `medal-sandbox` (Seatbelt + path confinement), `medal-tools`.
+- **M4**: `medal-cli` composition root, streaming REPL, interactive approvals, one-shot mode, E2E tests & README.

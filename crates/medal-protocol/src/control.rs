@@ -1,0 +1,263 @@
+//! 双向控制面协议：上行 [`Command`] 指令与下行 [`AgentEvent`] 事件流。
+//!
+//! # 设计要点
+//! 内核不直接操作终端、标准输入输出或网络套接字，而是通过这套纯数据协议与外部交互。
+//! 无论上层是 CLI、TUI、HTTP/WebSocket 服务，还是父 Agent 驱动的子代理，都完全复用此协议。
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::id::{EntryId, SessionId, ToolCallId, TurnId};
+use crate::message::{ContentBlock, StopReason, TokenUsage};
+use crate::policy::{ApprovalDecision, PolicyMode};
+use crate::tool::CapabilityKind;
+
+/// 调用方（CLI、TUI、Daemon 或父 Agent）发送给会话运行时的上行控制指令。
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case")]
+pub enum Command {
+    /// 发起新一轮用户对话 Turn。
+    Prompt {
+        /// 用户输入内容块。
+        content: Vec<ContentBlock>,
+    },
+    /// 在 Turn 运行中途注入插话/纠偏指令，无需粗暴重启整个会话。
+    Steer {
+        /// 排队等待当前 Turn 消费的纠偏内容块。
+        content: Vec<ContentBlock>,
+    },
+    /// 优雅中断当前正在执行的 Turn（级联取消模型流、工具子进程与派生子代理）。
+    Cancel,
+    /// 回复一个挂起中的人工审批请求，唤醒对应工具调用。
+    ApproveTool {
+        /// 与 [`AgentEvent::ApprovalRequested`] 匹配的调用 ID。
+        call_id: ToolCallId,
+        /// 操作员的审批决议。
+        decision: ApprovalDecision,
+    },
+    /// 运行中动态切换策略引擎的评估模式（例如切入或退出 Bypass 模式），并在会话日志留痕。
+    SetPolicyMode {
+        /// 目标策略模式。
+        mode: PolicyMode,
+    },
+    /// 主动触发当前活跃分支的上下文压缩。
+    Compact {
+        /// 可选的压缩聚焦提示（例如“重点保留接口定义与报错信息”）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instructions: Option<String>,
+    },
+    /// 将活跃分支指针 `HEAD` 无损切换至任意历史节点，开启新分支。
+    Fork {
+        /// 作为分叉起点的历史节点 ID。
+        from_entry_id: EntryId,
+    },
+    /// 优雅关闭会话运行时 Actor。
+    Shutdown,
+}
+
+/// [`AgentEvent::Error`] 中携带的机器可读错误分类码。
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    /// 上游 LLM 厂商网络、鉴权或 API 错误。
+    Provider,
+    /// 即使经过自动压缩重试后依然超出模型上下文窗口。
+    ContextOverflow,
+    /// 会话持久化层读写失败。
+    Store,
+    /// 沙箱越界拦截或沙箱初始化失败。
+    Sandbox,
+    /// 策略评估异常。
+    Policy,
+    /// 不可恢复的工具基础设施异常。
+    Tool,
+    /// 会话状态或指令时序非法（例如 Fork 目标节点不存在）。
+    InvalidState,
+    /// 操作被取消。
+    Cancelled,
+    /// 未预期的运行时内部错误。
+    Internal,
+}
+
+/// 会话运行时向外发射的强类型事件流。
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum AgentEvent {
+    /// 运行时初始化或从存储恢复会话完成。
+    SessionReady {
+        /// 当前会话 ID。
+        session_id: SessionId,
+        /// 活跃分支当前 `HEAD` 节点（空会话为 `None`）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        head_entry_id: Option<EntryId>,
+    },
+    /// 新一轮 Turn 开始执行。
+    TurnStarted {
+        /// 本轮 Turn 唯一 ID。
+        turn_id: TurnId,
+    },
+    /// 模型流式输出的增量正文片段。
+    ModelTextDelta {
+        /// 所属 Turn ID。
+        turn_id: TurnId,
+        /// 增量 UTF-8 文本。
+        delta: String,
+    },
+    /// 模型流式输出的增量思考/推理片段。
+    ModelThinkingDelta {
+        /// 所属 Turn ID。
+        turn_id: TurnId,
+        /// 增量推理文本。
+        delta: String,
+    },
+    /// 模型流式输出的工具调用参数增量片段。
+    ModelToolCallDelta {
+        /// 所属 Turn ID。
+        turn_id: TurnId,
+        /// 工具调用 ID。
+        call_id: ToolCallId,
+        /// 工具名称（通常在该调用的首个增量事件中携带）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        /// 增量 JSON 参数文本片段。
+        args_delta: String,
+    },
+    /// 策略引擎判定为 [`crate::PolicyDecision::Ask`] 时发射，通知上层暂停并征询人工确认。
+    ApprovalRequested {
+        /// 所属 Turn ID。
+        turn_id: TurnId,
+        /// 待审批的工具调用 ID。
+        call_id: ToolCallId,
+        /// 目标工具名。
+        tool_name: String,
+        /// 模型提议的已解析 JSON 参数，供用户审查。
+        input: Value,
+        /// 工具安全能力类别。
+        capability: CapabilityKind,
+        /// 需要人工确认的原因说明。
+        reason: String,
+    },
+    /// 工具即将进入实际执行前发射。
+    ToolStarted {
+        /// 所属 Turn ID。
+        turn_id: TurnId,
+        /// 工具调用 ID。
+        call_id: ToolCallId,
+        /// 工具名称。
+        tool_name: String,
+    },
+    /// 长耗时工具或子代理发出的可选进度通知。
+    ToolProgress {
+        /// 所属 Turn ID。
+        turn_id: TurnId,
+        /// 工具调用 ID。
+        call_id: ToolCallId,
+        /// 面向用户的进度消息。
+        message: String,
+    },
+    /// 工具执行完成（含失败或被拒绝）后发射。
+    ToolFinished {
+        /// 所属 Turn ID。
+        turn_id: TurnId,
+        /// 工具调用 ID。
+        call_id: ToolCallId,
+        /// 工具名称。
+        tool_name: String,
+        /// 是否属于模型可恢复错误。
+        is_error: bool,
+        /// 供终端简洁展示的单行结果预览。
+        output_preview: String,
+    },
+    /// 新的压缩检查点已持久化写入会话 DAG。
+    ContextCompacted {
+        /// 新写入检查点的节点 ID。
+        checkpoint_id: EntryId,
+        /// 该检查点覆盖到的最新历史节点 ID。
+        covers_up_to: EntryId,
+        /// 摘要的估算 Token 数。
+        estimated_tokens: u64,
+    },
+    /// 会话活跃分支已切换至历史分叉点。
+    SessionForked {
+        /// 请求的分叉源节点 ID。
+        from_entry_id: EntryId,
+        /// 切换后的活跃 `HEAD` 节点 ID。
+        new_head_id: EntryId,
+    },
+    /// 运行时策略模式发生变更（含切换至/退出 Bypass 模式）。
+    PolicyModeChanged {
+        /// 变更前的策略模式。
+        previous: PolicyMode,
+        /// 变更后的当前策略模式。
+        current: PolicyMode,
+    },
+    /// 一轮 Turn 结束（正常完成、达上限或被取消）。
+    TurnCompleted {
+        /// 本轮 Turn ID。
+        turn_id: TurnId,
+        /// 本轮内所有推理步累计的 Token 消耗。
+        usage: TokenUsage,
+        /// 最终停止原因。
+        stop_reason: StopReason,
+    },
+    /// 执行 Turn 或处理指令过程中发生错误。
+    Error {
+        /// 若错误发生在某个 Turn 内部，附带其 Turn ID。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<TurnId>,
+        /// 机器可读错误分类码。
+        code: ErrorCode,
+        /// 人类可读诊断信息。
+        message: String,
+        /// 会话是否仍保持健康，可继续接收下一条指令。
+        recoverable: bool,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn command_and_event_serialize_cleanly() {
+        let cmd = Command::ApproveTool {
+            call_id: ToolCallId::new("call_1").unwrap(),
+            decision: ApprovalDecision::ApproveForSession,
+        };
+        let cmd_json = serde_json::to_string(&cmd).unwrap();
+        let decoded_cmd: Command = serde_json::from_str(&cmd_json).unwrap();
+        assert_eq!(cmd, decoded_cmd);
+
+        let evt = AgentEvent::ApprovalRequested {
+            turn_id: TurnId::new(),
+            call_id: ToolCallId::new("call_1").unwrap(),
+            tool_name: "shell_exec".to_owned(),
+            input: json!({ "command": "cargo test" }),
+            capability: CapabilityKind::ProcessExec,
+            reason: "Process execution requires approval".to_owned(),
+        };
+        let evt_json = serde_json::to_string(&evt).unwrap();
+        let decoded_evt: AgentEvent = serde_json::from_str(&evt_json).unwrap();
+        assert_eq!(evt, decoded_evt);
+
+        let mode_cmd = Command::SetPolicyMode {
+            mode: PolicyMode::BypassApprovals,
+        };
+        let decoded_mode_cmd: Command =
+            serde_json::from_str(&serde_json::to_string(&mode_cmd).unwrap()).unwrap();
+        assert_eq!(mode_cmd, decoded_mode_cmd);
+
+        let mode_evt = AgentEvent::PolicyModeChanged {
+            previous: PolicyMode::Standard,
+            current: PolicyMode::BypassApprovals,
+        };
+        let decoded_mode_evt: AgentEvent =
+            serde_json::from_str(&serde_json::to_string(&mode_evt).unwrap()).unwrap();
+        assert_eq!(mode_evt, decoded_mode_evt);
+    }
+}

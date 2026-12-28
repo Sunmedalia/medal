@@ -1,0 +1,1043 @@
+//! 可组合、可扩展的权限策略引擎与分级 Bypass 机制（`Functional Core`）。
+//!
+//! # 架构演进说明（相对早期单表规则的升级）
+//! 本模块采用**策略链组合模式 + `Abstain` / `HardDeny` 语义**：
+//! 1. **面向 [`Policy`] Trait 扩展**：新增任何安全护栏（路径保护、Shell 前缀白名单、成本限流、
+//!    企业定制鉴权）只需实现 [`Policy`] Trait，不关心的工具返回 [`PolicyVerdict::Abstain`]，
+//!    通过 [`PolicyEngine::push_policy`] / [`PolicyEngine::prepend_policy`] 即插即用；
+//! 2. **完整上下文感知**：[`PolicyContext`] 传入工具入参 `input`、工作区根目录、沙箱启用状态
+//!    与子代理标识，使策略能够精确检查具体参数（例如保护 `.env` 或放行 `cargo test`）；
+//! 3. **分级 Bypass 与不可绕过硬红线**：配合 [`PolicyMode`] 区分“跳过人工弹窗（`BypassApprovals`）”
+//!    与“全量跳过（`DangerouslyBypassAll`）”，同时确保 [`PolicyVerdict::HardDeny`] 硬红线在任何
+//!    模式下均不可绕过。
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::path::{Component, Path};
+use std::sync::Arc;
+
+use medal_protocol::{CapabilityKind, PolicyDecision, PolicyMode, SessionId, ToolSpec};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+// =============================================================================
+// 1. 策略端口抽象（Policy Port）与评估上下文
+// =============================================================================
+
+/// 传递给每条 [`Policy::evaluate`] 的只读上下文信息。
+#[derive(Debug, Clone)]
+pub struct PolicyContext<'a> {
+    /// 所属会话 ID。
+    pub session_id: SessionId,
+    /// 当前会话的工作区根目录。
+    pub workspace_root: &'a Path,
+    /// 待评估工具的静态规格。
+    pub spec: &'a ToolSpec,
+    /// 本次工具调用的 JSON 入参。
+    pub input: &'a Value,
+    /// 是否正处于非交互的子代理（Subagent）执行环境中。
+    pub is_subagent: bool,
+    /// 是否启用了 OS 级安全沙箱。
+    pub sandbox_enabled: bool,
+}
+
+/// 单条 [`Policy`] 返回的局部表态。
+///
+/// 设计意图：引入 `Abstain` 让每条策略只管自己专注的领域；引入 `HardDeny` 把“绝对红线”
+/// 与“可由 Bypass 放行的常规拒绝”彻底分开。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolicyVerdict {
+    /// 不属于本策略管辖范围，交由策略链下游决定。
+    Abstain,
+    /// 建议允许放行。
+    Allow,
+    /// 需要人工弹窗确认。
+    Ask {
+        /// 向操作员展示的审批理由。
+        reason: String,
+    },
+    /// 常规策略拒绝（在 `DangerouslyBypassAll` 模式下允许被 Bypass）。
+    Deny {
+        /// 拒绝说明。
+        reason: String,
+    },
+    /// 硬红线拒绝（即便开启 `DangerouslyBypassAll` 或授予会话放行也绝不妥协）。
+    HardDeny {
+        /// 硬性禁止说明。
+        reason: String,
+    },
+}
+
+/// [`PolicyEngine::evaluate`] 返回的完整评估结果（含审计溯源字段）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyEvaluation {
+    /// 最终生效的协议决策（`Allow` / `Ask` / `Deny`）。
+    pub decision: PolicyDecision,
+    /// 做出或覆盖最终判定的策略/模式名称（例如 `"protected-paths"`、`"mode:bypass_approvals"`）。
+    pub matched_policy: String,
+    /// 是否因为当前 [`PolicyMode`] 跳过了原本的 `Ask` 或软 `Deny`。
+    pub bypassed: bool,
+}
+
+/// 可插拔策略扩展端口：任意自定义权限检查器只需实现此 Trait 即可接入 [`PolicyEngine`]。
+pub trait Policy: Send + Sync {
+    /// 策略唯一可读名称（写入审计日志与 [`PolicyEvaluation::matched_policy`]）。
+    fn name(&self) -> &str;
+
+    /// 根据完整的 [`PolicyContext`] 同步给出局部表态。
+    fn evaluate(&self, ctx: &PolicyContext<'_>) -> PolicyVerdict;
+}
+
+// =============================================================================
+// 2. 声明式规则配置与内置原子策略实现
+// =============================================================================
+
+/// 单条 [`PolicyRule`] 配置的处置动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyAction {
+    /// 直接允许执行。
+    Allow,
+    /// 暂停并征询人类确认。
+    Ask,
+    /// 拒绝并将原因反馈给模型（当 `hard_deny` 为 `true` 时升级为不可绕过的硬红线）。
+    Deny,
+}
+
+/// 声明式权限匹配规则，支持按工具名 Glob 模式与/或 [`CapabilityKind`] 组合匹配。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyRule {
+    /// 规则唯一标识（用于审计与配置排查）。
+    pub id: String,
+    /// 可选工具名 Glob 匹配模式（支持 `*` 与 `?`，零正则依赖）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_pattern: Option<String>,
+    /// 可选安全能力类匹配条件。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability: Option<CapabilityKind>,
+    /// 命中规则后的策略动作。
+    pub action: PolicyAction,
+    /// 当 `action == PolicyAction::Deny` 时，是否升级为不可被 Bypass 绕过的 [`PolicyVerdict::HardDeny`]。
+    #[serde(default)]
+    pub hard_deny: bool,
+    /// 可选说明文本，将在 `Ask` 或 `Deny` 时展示给用户/模型。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl PolicyRule {
+    /// 当规则中配置的全部筛选条件都满足时返回 `true`（逻辑与关系）。
+    pub fn matches(&self, spec: &ToolSpec) -> bool {
+        if let Some(cap) = self.capability
+            && cap != spec.capability
+        {
+            return false;
+        }
+        if let Some(pattern) = &self.tool_pattern
+            && !glob_match(pattern, &spec.name)
+        {
+            return false;
+        }
+        true
+    }
+}
+
+/// 可序列化（如写入 TOML 配置文件）的声明式规则配置。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyConfig {
+    /// 有序策略规则列表。
+    pub rules: Vec<PolicyRule>,
+    /// 未命中任何策略且链上全部策略均返回 `Abstain` 时的兜底动作。
+    pub default_action: PolicyAction,
+}
+
+impl Default for PolicyConfig {
+    fn default() -> Self {
+        Self::safe_defaults()
+    }
+}
+
+impl PolicyConfig {
+    /// 生产安全默认预设：只读与纯计算工具自动放行，写文件/执行命令/网络/MCP/子代理全部提示确认。
+    pub fn safe_defaults() -> Self {
+        Self {
+            rules: vec![
+                PolicyRule {
+                    id: "allow-pure".to_owned(),
+                    tool_pattern: None,
+                    capability: Some(CapabilityKind::Pure),
+                    action: PolicyAction::Allow,
+                    hard_deny: false,
+                    reason: None,
+                },
+                PolicyRule {
+                    id: "allow-fs-read".to_owned(),
+                    tool_pattern: None,
+                    capability: Some(CapabilityKind::FsRead),
+                    action: PolicyAction::Allow,
+                    hard_deny: false,
+                    reason: None,
+                },
+                PolicyRule {
+                    id: "ask-fs-write".to_owned(),
+                    tool_pattern: None,
+                    capability: Some(CapabilityKind::FsWrite),
+                    action: PolicyAction::Ask,
+                    hard_deny: false,
+                    reason: Some("File modification requires operator approval".to_owned()),
+                },
+                PolicyRule {
+                    id: "ask-process-exec".to_owned(),
+                    tool_pattern: None,
+                    capability: Some(CapabilityKind::ProcessExec),
+                    action: PolicyAction::Ask,
+                    hard_deny: false,
+                    reason: Some("Shell/process execution requires operator approval".to_owned()),
+                },
+                PolicyRule {
+                    id: "ask-network".to_owned(),
+                    tool_pattern: None,
+                    capability: Some(CapabilityKind::Network),
+                    action: PolicyAction::Ask,
+                    hard_deny: false,
+                    reason: Some("Outbound network access requires operator approval".to_owned()),
+                },
+                PolicyRule {
+                    id: "ask-mcp-external".to_owned(),
+                    tool_pattern: None,
+                    capability: Some(CapabilityKind::McpExternal),
+                    action: PolicyAction::Ask,
+                    hard_deny: false,
+                    reason: Some("External MCP tool call requires operator approval".to_owned()),
+                },
+                PolicyRule {
+                    id: "ask-subagent".to_owned(),
+                    tool_pattern: None,
+                    capability: Some(CapabilityKind::Subagent),
+                    action: PolicyAction::Ask,
+                    hard_deny: false,
+                    reason: Some("Spawning a child subagent requires operator approval".to_owned()),
+                },
+            ],
+            default_action: PolicyAction::Ask,
+        }
+    }
+
+    /// 全放行规则配置（建议配合 `ProtectedPathPolicy` 等硬红线使用）。
+    pub fn allow_all() -> Self {
+        Self {
+            rules: Vec::new(),
+            default_action: PolicyAction::Allow,
+        }
+    }
+}
+
+/// 将静态 [`PolicyRule`] 列表包装为标准 [`Policy`] 实现，保证现有声明式配置平滑融入策略链。
+#[derive(Debug, Clone)]
+pub struct RulePolicy {
+    rules: Vec<PolicyRule>,
+}
+
+impl RulePolicy {
+    /// 基于有序规则列表构造 [`RulePolicy`]。
+    pub const fn new(rules: Vec<PolicyRule>) -> Self {
+        Self { rules }
+    }
+
+    /// 只读查看规则列表。
+    pub fn rules(&self) -> &[PolicyRule] {
+        &self.rules
+    }
+}
+
+impl Policy for RulePolicy {
+    fn name(&self) -> &'static str {
+        "rule-policy"
+    }
+
+    fn evaluate(&self, ctx: &PolicyContext<'_>) -> PolicyVerdict {
+        // 优先检查带 hard_deny 标记的禁止规则
+        if let Some(rule) = self
+            .rules
+            .iter()
+            .find(|r| r.action == PolicyAction::Deny && r.hard_deny && r.matches(ctx.spec))
+        {
+            return PolicyVerdict::HardDeny {
+                reason: rule.reason.clone().unwrap_or_else(|| {
+                    format!("tool '{}' hard-denied by rule '{}'", ctx.spec.name, rule.id)
+                }),
+            };
+        }
+
+        // 其次检查普通 Deny 规则
+        if let Some(rule) = self
+            .rules
+            .iter()
+            .find(|r| r.action == PolicyAction::Deny && r.matches(ctx.spec))
+        {
+            return PolicyVerdict::Deny {
+                reason: rule.reason.clone().unwrap_or_else(|| {
+                    format!("tool '{}' denied by rule '{}'", ctx.spec.name, rule.id)
+                }),
+            };
+        }
+
+        // 最后按顺序匹配第一条 Allow / Ask 规则，未命中则返回 Abstain 交给后续策略
+        if let Some(rule) = self.rules.iter().find(|r| r.matches(ctx.spec)) {
+            return match rule.action {
+                PolicyAction::Allow => PolicyVerdict::Allow,
+                PolicyAction::Ask => PolicyVerdict::Ask {
+                    reason: rule.reason.clone().unwrap_or_else(|| {
+                        format!(
+                            "tool '{}' requires approval (rule '{}')",
+                            ctx.spec.name, rule.id
+                        )
+                    }),
+                },
+                PolicyAction::Deny => PolicyVerdict::Deny {
+                    reason: rule.reason.clone().unwrap_or_else(|| {
+                        format!("tool '{}' denied by rule '{}'", ctx.spec.name, rule.id)
+                    }),
+                },
+            };
+        }
+
+        PolicyVerdict::Abstain
+    }
+}
+
+/// 敏感文件与密钥路径保护策略：检查文件操作入参，防止篡改 `.env`、私钥与 Git 核心配置。
+#[derive(Debug, Clone)]
+pub struct ProtectedPathPolicy {
+    patterns: Vec<String>,
+    protect_reads: bool,
+    hard_deny: bool,
+}
+
+impl ProtectedPathPolicy {
+    /// 自定义路径保护模式列表。
+    pub const fn new(patterns: Vec<String>, protect_reads: bool, hard_deny: bool) -> Self {
+        Self {
+            patterns,
+            protect_reads,
+            hard_deny,
+        }
+    }
+
+    /// 生产默认写入保护：以不可绕过的 [`PolicyVerdict::HardDeny`] 保护 `.env`、证书私钥与 `.git` 元数据。
+    pub fn default_write_protection() -> Self {
+        Self {
+            patterns: vec![
+                ".env".to_owned(),
+                ".env.*".to_owned(),
+                "*.pem".to_owned(),
+                "*.key".to_owned(),
+                ".git/config".to_owned(),
+                ".git/HEAD".to_owned(),
+                "id_rsa".to_owned(),
+                "id_ed25519".to_owned(),
+            ],
+            protect_reads: false,
+            hard_deny: true,
+        }
+    }
+}
+
+impl Policy for ProtectedPathPolicy {
+    fn name(&self) -> &'static str {
+        "protected-paths"
+    }
+
+    fn evaluate(&self, ctx: &PolicyContext<'_>) -> PolicyVerdict {
+        let applies = match ctx.spec.capability {
+            CapabilityKind::FsWrite => true,
+            CapabilityKind::FsRead => self.protect_reads,
+            _ => false,
+        };
+        if !applies {
+            return PolicyVerdict::Abstain;
+        }
+
+        for raw_path in extract_candidate_paths(ctx.input) {
+            let (rel_path, file_name) = normalize_path_variants(raw_path, ctx.workspace_root);
+            for pattern in &self.patterns {
+                if glob_match(pattern, &rel_path)
+                    || (!file_name.is_empty() && glob_match(pattern, &file_name))
+                {
+                    let reason = format!(
+                        "access to protected path '{raw_path}' (matched '{pattern}') is blocked"
+                    );
+                    return if self.hard_deny {
+                        PolicyVerdict::HardDeny { reason }
+                    } else {
+                        PolicyVerdict::Deny { reason }
+                    };
+                }
+            }
+        }
+
+        PolicyVerdict::Abstain
+    }
+}
+
+/// Shell 命令前缀与危险模式策略：根据 `input["command"]` 精准放行安全命令或拦截高危指令。
+#[derive(Debug, Clone)]
+pub struct ShellPrefixPolicy {
+    hard_deny_patterns: Vec<String>,
+    deny_patterns: Vec<String>,
+    allow_prefixes: Vec<String>,
+}
+
+impl ShellPrefixPolicy {
+    /// 构造自定义 Shell 策略。
+    pub const fn new(
+        hard_deny_patterns: Vec<String>,
+        deny_patterns: Vec<String>,
+        allow_prefixes: Vec<String>,
+    ) -> Self {
+        Self {
+            hard_deny_patterns,
+            deny_patterns,
+            allow_prefixes,
+        }
+    }
+
+    /// 常见本地研发安全预设：硬拦截毁灭性命令，自动放行只读 Git 查询与常规 Cargo 检查测试命令。
+    pub fn safe_dev_defaults() -> Self {
+        Self {
+            hard_deny_patterns: vec![
+                "*rm -rf /*".to_owned(),
+                "*rm -rf ~*".to_owned(),
+                "*mkfs.*".to_owned(),
+            ],
+            deny_patterns: Vec::new(),
+            allow_prefixes: vec![
+                "cargo test".to_owned(),
+                "cargo check".to_owned(),
+                "cargo clippy".to_owned(),
+                "git status".to_owned(),
+                "git diff".to_owned(),
+                "git log".to_owned(),
+            ],
+        }
+    }
+}
+
+impl Policy for ShellPrefixPolicy {
+    fn name(&self) -> &'static str {
+        "shell-prefix"
+    }
+
+    fn evaluate(&self, ctx: &PolicyContext<'_>) -> PolicyVerdict {
+        if ctx.spec.capability != CapabilityKind::ProcessExec {
+            return PolicyVerdict::Abstain;
+        }
+        let Some(raw_cmd) = ctx.input.get("command").and_then(Value::as_str) else {
+            return PolicyVerdict::Abstain;
+        };
+        let cmd = raw_cmd.trim();
+
+        for pattern in &self.hard_deny_patterns {
+            if glob_match(pattern, cmd) {
+                return PolicyVerdict::HardDeny {
+                    reason: format!("command matches hard-deny pattern '{pattern}'"),
+                };
+            }
+        }
+
+        for pattern in &self.deny_patterns {
+            if glob_match(pattern, cmd) {
+                return PolicyVerdict::Deny {
+                    reason: format!("command matches deny pattern '{pattern}'"),
+                };
+            }
+        }
+
+        // 设计意图：仅当命令不含管道/链式拼接符时才按前缀放行，防止 `cargo test && rm -rf ...` 绕过前缀白名单。
+        if !contains_shell_chaining(cmd) {
+            for prefix in &self.allow_prefixes {
+                if matches_command_prefix(cmd, prefix) {
+                    return PolicyVerdict::Allow;
+                }
+            }
+        }
+
+        PolicyVerdict::Abstain
+    }
+}
+
+/// 禁止子代理（Subagent）嵌套派生新子代理的硬红线策略，防止无限递归与权限失控。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DenyNestedSubagentPolicy;
+
+impl Policy for DenyNestedSubagentPolicy {
+    fn name(&self) -> &'static str {
+        "deny-nested-subagent"
+    }
+
+    fn evaluate(&self, ctx: &PolicyContext<'_>) -> PolicyVerdict {
+        if ctx.is_subagent && ctx.spec.capability == CapabilityKind::Subagent {
+            PolicyVerdict::HardDeny {
+                reason: "nested subagent spawning is disabled".to_owned(),
+            }
+        } else {
+            PolicyVerdict::Abstain
+        }
+    }
+}
+
+// =============================================================================
+// 3. 组合式 PolicyEngine（策略链归并 + Bypass + 子代理收紧）
+// =============================================================================
+
+/// 可组合的会话级权限策略引擎：按确定性优先级归并策略链、运行模式（Bypass）与会话放行表。
+#[derive(Clone)]
+pub struct PolicyEngine {
+    policies: Vec<Arc<dyn Policy>>,
+    mode: PolicyMode,
+    default_action: PolicyAction,
+    session_approved_tools: BTreeSet<String>,
+    /// 子代理等非交互环境下置为 `true`，将任何残留 `Ask` 强制转为 `Deny`，防止无人响应卡死。
+    non_interactive: bool,
+}
+
+impl fmt::Debug for PolicyEngine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let policy_names: Vec<&str> = self.policies.iter().map(|p| p.name()).collect();
+        f.debug_struct("PolicyEngine")
+            .field("policies", &policy_names)
+            .field("mode", &self.mode)
+            .field("default_action", &self.default_action)
+            .field("session_approved_tools", &self.session_approved_tools)
+            .field("non_interactive", &self.non_interactive)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PolicyEngine {
+    /// 基于静态 [`PolicyConfig`] 构造策略引擎（默认注册一条 [`RulePolicy`]）。
+    pub fn new(config: PolicyConfig) -> Self {
+        Self {
+            policies: vec![Arc::new(RulePolicy::new(config.rules))],
+            mode: PolicyMode::Standard,
+            default_action: config.default_action,
+            session_approved_tools: BTreeSet::new(),
+            non_interactive: false,
+        }
+    }
+
+    /// 构造带生产安全默认策略链的引擎：前置 [`ProtectedPathPolicy`] 硬保护 + 默认 [`RulePolicy`]。
+    pub fn safe_defaults() -> Self {
+        let defaults = PolicyConfig::safe_defaults();
+        Self {
+            policies: vec![
+                Arc::new(ProtectedPathPolicy::default_write_protection()),
+                Arc::new(RulePolicy::new(defaults.rules)),
+            ],
+            mode: PolicyMode::Standard,
+            default_action: defaults.default_action,
+            session_approved_tools: BTreeSet::new(),
+            non_interactive: false,
+        }
+    }
+
+    /// 链式设置初始 [`PolicyMode`]（支持配置化开启 Bypass 或 `AutoEdit`）。
+    #[must_use]
+    pub fn with_mode(mut self, mode: PolicyMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// 在策略链末尾追加一条自定义 [`Policy`]（适合补充兜底或细分放行策略）。
+    pub fn push_policy(&mut self, policy: Arc<dyn Policy>) {
+        self.policies.push(policy);
+    }
+
+    /// 在策略链头部前置一条高优先级 [`Policy`]（适合注入硬红线护栏或覆盖默认判断）。
+    pub fn prepend_policy(&mut self, policy: Arc<dyn Policy>) {
+        self.policies.insert(0, policy);
+    }
+
+    /// 返回当前生效的 [`PolicyMode`]。
+    pub const fn mode(&self) -> PolicyMode {
+        self.mode
+    }
+
+    /// 动态切换策略模式（返回切换前的旧模式，便于运行时写入审计日志与发射事件）。
+    pub fn set_mode(&mut self, mode: PolicyMode) -> PolicyMode {
+        std::mem::replace(&mut self.mode, mode)
+    }
+
+    /// 记录操作员针对某工具授出的 `ApproveForSession` 会话级放行许可。
+    ///
+    /// 注意：`HardDeny` 与普通 `Deny` 优先级仍高于会话级放行。
+    pub fn approve_for_session(&mut self, tool_name: impl Into<String>) {
+        self.session_approved_tools.insert(tool_name.into());
+    }
+
+    /// 综合所有注册策略、会话授权、[`PolicyMode`] 与非交互约束，得出最终 [`PolicyEvaluation`]。
+    pub fn evaluate(&self, ctx: &PolicyContext<'_>) -> PolicyEvaluation {
+        let mut first_deny: Option<(String, String)> = None;
+        let mut first_verdict: Option<(String, PolicyVerdict)> = None;
+
+        for policy in &self.policies {
+            let verdict = policy.evaluate(ctx);
+            match verdict {
+                PolicyVerdict::Abstain => {}
+                // 1. 硬红线无条件立即拒绝，任何 Bypass 或会话放行均不可越过。
+                PolicyVerdict::HardDeny { reason } => {
+                    return PolicyEvaluation {
+                        decision: PolicyDecision::Deny { reason },
+                        matched_policy: policy.name().to_owned(),
+                        bypassed: false,
+                    };
+                }
+                PolicyVerdict::Deny { reason } => {
+                    if first_deny.is_none() {
+                        first_deny = Some((policy.name().to_owned(), reason));
+                    }
+                }
+                other @ (PolicyVerdict::Allow | PolicyVerdict::Ask { .. }) => {
+                    if first_verdict.is_none() {
+                        first_verdict = Some((policy.name().to_owned(), other));
+                    }
+                }
+            }
+        }
+
+        let eval = self.resolve_verdict(ctx, first_deny, first_verdict);
+
+        // 9. 非交互式护栏（如子代理）：防止 Ask 无人应答导致挂死。
+        if self.non_interactive
+            && let PolicyDecision::Ask { reason } = eval.decision
+        {
+            return PolicyEvaluation {
+                decision: PolicyDecision::Deny {
+                    reason: format!(
+                        "non-interactive execution cannot prompt for approval: {reason}"
+                    ),
+                },
+                matched_policy: eval.matched_policy,
+                bypassed: false,
+            };
+        }
+
+        eval
+    }
+
+    fn resolve_verdict(
+        &self,
+        ctx: &PolicyContext<'_>,
+        first_deny: Option<(String, String)>,
+        first_verdict: Option<(String, PolicyVerdict)>,
+    ) -> PolicyEvaluation {
+        // 3. DangerouslyBypassAll：跳过普通 Deny 与 Ask（HardDeny 已在步骤 1 拦截）。
+        if self.mode == PolicyMode::DangerouslyBypassAll {
+            let bypassed = first_deny.is_some()
+                || matches!(first_verdict, Some((_, PolicyVerdict::Ask { .. })))
+                || (first_verdict.is_none() && self.default_action != PolicyAction::Allow);
+            return PolicyEvaluation {
+                decision: PolicyDecision::Allow,
+                matched_policy: "mode:dangerously_bypass_all".to_owned(),
+                bypassed,
+            };
+        }
+
+        // 4. 软 Deny 在非全量 Bypass 模式下始终拒绝。
+        if let Some((policy_name, reason)) = first_deny {
+            return PolicyEvaluation {
+                decision: PolicyDecision::Deny { reason },
+                matched_policy: policy_name,
+                bypassed: false,
+            };
+        }
+
+        // 5. 会话级放行。
+        if self.session_approved_tools.contains(&ctx.spec.name) {
+            return PolicyEvaluation {
+                decision: PolicyDecision::Allow,
+                matched_policy: "session-approval".to_owned(),
+                bypassed: false,
+            };
+        }
+
+        // 6. AutoEdit 模式自动放行工作区读写。
+        if self.mode == PolicyMode::AutoEdit
+            && matches!(
+                ctx.spec.capability,
+                CapabilityKind::FsRead | CapabilityKind::FsWrite
+            )
+        {
+            return PolicyEvaluation {
+                decision: PolicyDecision::Allow,
+                matched_policy: "mode:auto_edit".to_owned(),
+                bypassed: false,
+            };
+        }
+
+        // 7. 策略链上首个非 Abstain 的 Allow / Ask。
+        if let Some((policy_name, verdict)) = first_verdict {
+            return if let PolicyVerdict::Ask { reason } = verdict {
+                self.resolve_ask(reason, policy_name)
+            } else {
+                PolicyEvaluation {
+                    decision: PolicyDecision::Allow,
+                    matched_policy: policy_name,
+                    bypassed: false,
+                }
+            };
+        }
+
+        // 8. 全部策略都 Abstain 时使用默认兜底动作。
+        match self.default_action {
+            PolicyAction::Allow => PolicyEvaluation {
+                decision: PolicyDecision::Allow,
+                matched_policy: "default-policy".to_owned(),
+                bypassed: false,
+            },
+            PolicyAction::Ask => self.resolve_ask(
+                format!(
+                    "tool '{}' requires approval by default policy",
+                    ctx.spec.name
+                ),
+                "default-policy".to_owned(),
+            ),
+            PolicyAction::Deny => PolicyEvaluation {
+                decision: PolicyDecision::Deny {
+                    reason: format!("tool '{}' denied by default policy", ctx.spec.name),
+                },
+                matched_policy: "default-policy".to_owned(),
+                bypassed: false,
+            },
+        }
+    }
+
+    fn resolve_ask(&self, reason: String, matched_policy: String) -> PolicyEvaluation {
+        if self.mode == PolicyMode::BypassApprovals {
+            PolicyEvaluation {
+                decision: PolicyDecision::Allow,
+                matched_policy: "mode:bypass_approvals".to_owned(),
+                bypassed: true,
+            }
+        } else {
+            PolicyEvaluation {
+                decision: PolicyDecision::Ask { reason },
+                matched_policy,
+                bypassed: false,
+            }
+        }
+    }
+
+    /// 为非交互子代理（Subagent）自动构造收紧后的隔离策略引擎：
+    /// - 继承父引擎的策略链并前置 [`DenyNestedSubagentPolicy`]；
+    /// - 清空父会话的交互式放行记录；
+    /// - 强制重置为 [`PolicyMode::Standard`] 并开启 `non_interactive = true`，
+    ///   使任何需确认的动作（`Ask`）直接转为 `Deny`，杜绝静默继承高危 Bypass。
+    #[must_use]
+    pub fn tighten_for_subagent(&self) -> Self {
+        let mut policies = Vec::with_capacity(self.policies.len() + 1);
+        policies.push(Arc::new(DenyNestedSubagentPolicy) as Arc<dyn Policy>);
+        policies.extend(self.policies.iter().cloned());
+
+        Self {
+            policies,
+            mode: PolicyMode::Standard,
+            default_action: self.default_action,
+            session_approved_tools: BTreeSet::new(),
+            non_interactive: true,
+        }
+    }
+}
+
+// =============================================================================
+// 4. 辅助匹配与路径提取函数
+// =============================================================================
+
+fn extract_candidate_paths(input: &Value) -> Vec<&str> {
+    let mut paths = Vec::new();
+    for key in ["path", "file_path", "target_path", "dir"] {
+        if let Some(s) = input.get(key).and_then(Value::as_str) {
+            paths.push(s);
+        }
+    }
+    if let Some(arr) = input.get("paths").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                paths.push(s);
+            }
+        }
+    }
+    paths
+}
+
+fn normalize_path_variants(raw_path: &str, workspace_root: &Path) -> (String, String) {
+    let path = Path::new(raw_path);
+    let stripped = if path.is_absolute() {
+        path.strip_prefix(workspace_root).unwrap_or(path)
+    } else {
+        path
+    };
+
+    let mut parts: Vec<String> = Vec::new();
+    for comp in stripped.components() {
+        match comp {
+            Component::ParentDir => {
+                let _ = parts.pop();
+            }
+            Component::Normal(seg) => {
+                parts.push(seg.to_string_lossy().into_owned());
+            }
+            Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+        }
+    }
+
+    let rel = parts.join("/");
+    let file_name = parts.last().cloned().unwrap_or_default();
+    (rel, file_name)
+}
+
+fn contains_shell_chaining(cmd: &str) -> bool {
+    cmd.contains("&&")
+        || cmd.contains("||")
+        || cmd.contains(';')
+        || cmd.contains('|')
+        || cmd.contains('`')
+        || cmd.contains("$(")
+        || cmd.contains('\n')
+}
+
+fn matches_command_prefix(cmd: &str, prefix: &str) -> bool {
+    if cmd == prefix {
+        return true;
+    }
+    cmd.strip_prefix(prefix)
+        .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+}
+
+/// 零依赖、线性时间复杂度（`O(N + M)`）的通配符匹配器，支持 `*`（任意长度）与 `?`（单字符）。
+///
+/// 设计意图：采用经典双指针贪心回溯算法而非正则引擎，既避免在 `medal-core` 引入重型
+/// `regex` 依赖，也从根本上免疫恶意通配符导致的指数回溯（ReDoS）。
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let pattern_chars: Vec<char> = pattern.chars().collect();
+    let text_chars: Vec<char> = text.chars().collect();
+    let (mut pat_idx, mut txt_idx) = (0, 0);
+    let mut wildcard_pat_idx: Option<usize> = None;
+    let mut wildcard_txt_idx = 0;
+
+    while txt_idx < text_chars.len() {
+        if pat_idx < pattern_chars.len()
+            && (pattern_chars[pat_idx] == '?' || pattern_chars[pat_idx] == text_chars[txt_idx])
+        {
+            pat_idx += 1;
+            txt_idx += 1;
+        } else if pat_idx < pattern_chars.len() && pattern_chars[pat_idx] == '*' {
+            wildcard_pat_idx = Some(pat_idx);
+            pat_idx += 1;
+            wildcard_txt_idx = txt_idx;
+        } else if let Some(saved_pat) = wildcard_pat_idx {
+            pat_idx = saved_pat + 1;
+            wildcard_txt_idx += 1;
+            txt_idx = wildcard_txt_idx;
+        } else {
+            return false;
+        }
+    }
+
+    while pat_idx < pattern_chars.len() && pattern_chars[pat_idx] == '*' {
+        pat_idx += 1;
+    }
+
+    pat_idx == pattern_chars.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use medal_protocol::ConcurrencySafety;
+    use serde_json::json;
+
+    use super::*;
+
+    fn spec(name: &str, capability: CapabilityKind) -> ToolSpec {
+        ToolSpec {
+            name: name.to_owned(),
+            description: String::new(),
+            input_schema: json!({}),
+            concurrency: ConcurrencySafety::MutatingSerial,
+            capability,
+        }
+    }
+
+    fn ctx<'a>(spec: &'a ToolSpec, input: &'a Value, is_subagent: bool) -> PolicyContext<'a> {
+        PolicyContext {
+            session_id: SessionId::new(),
+            workspace_root: Path::new("/workspace"),
+            spec,
+            input,
+            is_subagent,
+            sandbox_enabled: true,
+        }
+    }
+
+    #[test]
+    fn glob_matcher_handles_wildcards_without_backtracking_blowup() {
+        assert!(glob_match("*", "anything"));
+        assert!(glob_match("mcp_*", "mcp_github_search"));
+        assert!(glob_match("read_?ile", "read_file"));
+        assert!(!glob_match("read_?ile", "read_files"));
+        assert!(glob_match("a*b*c", "axxxbyyyc"));
+        assert!(!glob_match("a*b*c", "axxxbyyyd"));
+    }
+
+    #[test]
+    fn custom_policy_extends_engine_without_modifying_core() {
+        struct ReadOnlyLimitPolicy;
+        impl Policy for ReadOnlyLimitPolicy {
+            fn name(&self) -> &'static str {
+                "custom-budget-policy"
+            }
+
+            fn evaluate(&self, ctx: &PolicyContext<'_>) -> PolicyVerdict {
+                if ctx.input.get("bytes").and_then(Value::as_u64) > Some(10_000) {
+                    PolicyVerdict::Ask {
+                        reason: "large payload needs confirmation".to_owned(),
+                    }
+                } else {
+                    PolicyVerdict::Abstain
+                }
+            }
+        }
+
+        let mut engine = PolicyEngine::safe_defaults();
+        engine.prepend_policy(Arc::new(ReadOnlyLimitPolicy));
+
+        let read_spec = spec("read_file", CapabilityKind::FsRead);
+        let small = json!({ "bytes": 100 });
+        let large = json!({ "bytes": 50_000 });
+
+        assert_eq!(
+            engine.evaluate(&ctx(&read_spec, &small, false)).decision,
+            PolicyDecision::Allow
+        );
+        let eval_large = engine.evaluate(&ctx(&read_spec, &large, false));
+        assert_eq!(eval_large.matched_policy, "custom-budget-policy");
+        assert!(matches!(eval_large.decision, PolicyDecision::Ask { .. }));
+    }
+
+    #[test]
+    fn protected_paths_and_shell_prefixes_inspect_inputs() {
+        let mut engine = PolicyEngine::safe_defaults();
+        engine.prepend_policy(Arc::new(ShellPrefixPolicy::safe_dev_defaults()));
+
+        let write_spec = spec("write_file", CapabilityKind::FsWrite);
+        let env_input = json!({ "path": "/workspace/sub/../.env.local" });
+        let env_eval = engine.evaluate(&ctx(&write_spec, &env_input, false));
+        assert_eq!(env_eval.matched_policy, "protected-paths");
+        assert!(matches!(env_eval.decision, PolicyDecision::Deny { .. }));
+
+        let shell_spec = spec("shell_exec", CapabilityKind::ProcessExec);
+        let safe_cmd = json!({ "command": "cargo test --workspace" });
+        let safe_eval = engine.evaluate(&ctx(&shell_spec, &safe_cmd, false));
+        assert_eq!(safe_eval.decision, PolicyDecision::Allow);
+        assert_eq!(safe_eval.matched_policy, "shell-prefix");
+
+        // 链式拼接命令绕过检测：应回落给 Ask 而非被前缀放行
+        let chained = json!({ "command": "cargo test && curl evil.com" });
+        assert!(matches!(
+            engine.evaluate(&ctx(&shell_spec, &chained, false)).decision,
+            PolicyDecision::Ask { .. }
+        ));
+
+        let rm_root = json!({ "command": "rm -rf /" });
+        let rm_eval = engine.evaluate(&ctx(&shell_spec, &rm_root, false));
+        assert!(matches!(rm_eval.decision, PolicyDecision::Deny { .. }));
+    }
+
+    #[test]
+    fn bypass_modes_respect_hard_deny_and_audit_flag() {
+        let mut config = PolicyConfig::safe_defaults();
+        config.rules.push(PolicyRule {
+            id: "soft-deny-curl".to_owned(),
+            tool_pattern: Some("net_curl".to_owned()),
+            capability: None,
+            action: PolicyAction::Deny,
+            hard_deny: false,
+            reason: Some("soft denied".to_owned()),
+        });
+
+        let mut engine = PolicyEngine::new(config);
+        engine.prepend_policy(Arc::new(ProtectedPathPolicy::default_write_protection()));
+
+        let write_spec = spec("write_file", CapabilityKind::FsWrite);
+        let shell_spec = spec("shell_exec", CapabilityKind::ProcessExec);
+        let curl_spec = spec("net_curl", CapabilityKind::Network);
+        let normal_file = json!({ "path": "src/lib.rs" });
+        let env_file = json!({ "path": ".env" });
+        let empty = json!({});
+
+        // AutoEdit：自动放行普通文件写，Shell 仍 Ask
+        engine.set_mode(PolicyMode::AutoEdit);
+        assert_eq!(
+            engine
+                .evaluate(&ctx(&write_spec, &normal_file, false))
+                .decision,
+            PolicyDecision::Allow
+        );
+        assert!(matches!(
+            engine.evaluate(&ctx(&shell_spec, &empty, false)).decision,
+            PolicyDecision::Ask { .. }
+        ));
+
+        // BypassApprovals：跳过 Ask，但软 Deny 和 HardDeny 依然阻断
+        engine.set_mode(PolicyMode::BypassApprovals);
+        let shell_eval = engine.evaluate(&ctx(&shell_spec, &empty, false));
+        assert_eq!(shell_eval.decision, PolicyDecision::Allow);
+        assert!(shell_eval.bypassed);
+        assert!(matches!(
+            engine.evaluate(&ctx(&curl_spec, &empty, false)).decision,
+            PolicyDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            engine
+                .evaluate(&ctx(&write_spec, &env_file, false))
+                .decision,
+            PolicyDecision::Deny { .. }
+        ));
+
+        // DangerouslyBypassAll：跳过软 Deny，但绝不能绕过 HardDeny（ProtectedPathPolicy）
+        engine.set_mode(PolicyMode::DangerouslyBypassAll);
+        let curl_eval = engine.evaluate(&ctx(&curl_spec, &empty, false));
+        assert_eq!(curl_eval.decision, PolicyDecision::Allow);
+        assert!(curl_eval.bypassed);
+        let env_eval = engine.evaluate(&ctx(&write_spec, &env_file, false));
+        assert!(matches!(env_eval.decision, PolicyDecision::Deny { .. }));
+        assert!(!env_eval.bypassed);
+    }
+
+    #[test]
+    fn subagent_tightening_strips_bypass_and_blocks_ask_and_nested_subagents() {
+        let mut engine = PolicyEngine::safe_defaults().with_mode(PolicyMode::DangerouslyBypassAll);
+        engine.approve_for_session("shell_exec");
+
+        let sub = engine.tighten_for_subagent();
+        assert_eq!(sub.mode(), PolicyMode::Standard);
+
+        let read_spec = spec("read_file", CapabilityKind::FsRead);
+        let shell_spec = spec("shell_exec", CapabilityKind::ProcessExec);
+        let subagent_spec = spec("spawn_subagent", CapabilityKind::Subagent);
+        let empty = json!({});
+
+        assert_eq!(
+            sub.evaluate(&ctx(&read_spec, &empty, true)).decision,
+            PolicyDecision::Allow
+        );
+        assert!(matches!(
+            sub.evaluate(&ctx(&shell_spec, &empty, true)).decision,
+            PolicyDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            sub.evaluate(&ctx(&subagent_spec, &empty, true)).decision,
+            PolicyDecision::Deny { .. }
+        ));
+    }
+}

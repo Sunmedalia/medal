@@ -1,0 +1,156 @@
+# medal 架构设计与 Rust 工程研读指南（中文详版）
+
+> 可视化架构图：[architecture.excalidraw](architecture.excalidraw)  
+> 英文精简规格：[design.md](design.md)
+
+本文档面向希望深入理解 **生产级 Rust AI Agent Harness** 架构与代码设计的开发者，系统阐述 `medal` 的分层思想、核心权衡（Trade-offs）、Rust 工程惯用法，以及 M1 阶段代码的推荐阅读路线。
+
+---
+
+## 一、项目定位与核心目标
+
+`medal` 是一个采用 **Rust Edition 2024** 构建的生产级、可扩展 **AI Agent Harness（智能体运行时内核）**：
+
+- **形态**：`Core Library + CLI`。内核（`medal-core`）保持领域无关、可嵌入任意 Rust 应用；外层通过可插拔工具包（`medal-tools`）与组合根（`medal-cli`）开箱即用地提供 Coding Agent 能力。
+- **核心特质**：高内聚低耦合、严格无环分层、编译期类型安全、确定性可回放测试、天然承载五大高阶能力（权限审批与 OS 沙箱、上下文自动压缩与 Prompt Cache 优化、Hooks 与可观测性、MCP 工具生态、Subagent 子代理委派）。
+
+---
+
+## 二、为什么这样设计？—— 六大关键架构决策剖析
+
+大多数 Agent 项目做到中后期代码失控，通常不是因为功能复杂，而是早期选错了核心原语。`medal` 在设计之初就用 **6 个关键决策** 提前规避了常见架构陷阱：
+
+### 决策 1：事实与视图分离（Event-Sourced DAG ≠ Prompt Context）
+
+- **常见反模式**：在内存里维护一个 `Vec<Message>`，上下文超长时直接 `messages.drain(..)` 删掉旧消息或原地替换成摘要。
+  - **恶果**：丢失原始审计记录；无法重放历史；无法从某个中间节点“分叉（Fork）”探索另一种方案；每次滑动裁剪头部都会破坏 LLM 的 Prompt Cache 前缀。
+- **`medal` 的解法**：
+  - **事实层（[`SessionState`](../crates/medal-core/src/state.rs)）**：采用只追加（Append-Only）的树形事件日志 DAG。每条 `SessionEntry` 携带 `id` 和 `parent_id`，**永不原地修改**。切换分支只需把 `head` 指针拨回任意历史节点（`fork_to`）。
+  - **视图层（[`ContextProjector`](../crates/medal-core/src/context.rs)）**：每次调用模型前，从当前活跃分支（`active_branch`）投影出 `ModelRequest`。触发压缩时，**不是删改旧节点**，而是追加一条 `CompactionCheckpoint { summary, covers_up_to }`。投影从最新检查点开始向后拼接——既保留全部历史可供回放和分叉，又保证 System Prompt + 工具定义 + 压缩前缀在多轮对话中**字节级稳定**，最大化命中 Anthropic / OpenAI 的 Prompt Cache。
+
+### 决策 2：协议驱动控制面（`Command` / `AgentEvent` 双向解耦）
+
+- **常见反模式**：在 Agent 主循环里直接 `println!` 打字、用 `stdin` 阻塞等用户输入 `y/n`。
+  - **恶果**：内核与终端死死耦合，永远无法作为库嵌入，无法改成 TUI / Web 服务，也无法编写毫秒级自动化测试。
+- **`medal` 的解法**：
+  - 核心引擎只通过 `Command`（上行指令：`Prompt` / `Steer` / `Cancel` / `ApproveTool` / `Compact` / `Fork` / `Shutdown`）与 `AgentEvent`（下行无损事件流）与外界通信。
+  - **架构红利**：CLI、未来 TUI、HTTP/WS Daemon、确定性测试框架、乃至 **Subagent 子代理** 都是同一套控制协议的消费者。派生子代理时直接复用同一个 `SessionRuntime`，零特殊引擎代码。
+
+### 决策 3：严格依赖倒置（DIP）+ 无环 Workspace DAG
+
+```text
+Layer 4（组合根）     : medal-cli  ──► 装配所有具体实现，驱动 SessionHandle
+                           │
+Layer 2 & 3（外设层） : medal-provider | medal-store | medal-sandbox | medal-tools | medal-mcp
+                           │  （彼此零依赖，全部向内实现 Port Traits，支持并行编译与随时替换）
+                           ▼
+Layer 1（执行内核）   : medal-core（左：Imperative Shell 异步编排 ｜ 右：Functional Core 纯函数）
+                           │
+Layer 0（纯协议层）   : medal-protocol（仅 serde/uuid/thiserror，零 tokio/HTTP/文件系统）
+```
+
+- **为什么 `medal-tools` 不直接依赖 `medal-sandbox`？**  
+  因为 `medal-core` 定义了 `ExecutionSandbox` Port Trait，`medal-tools`（如 `shell_exec`、`read_file`）只通过 `ToolContext.sandbox` 面向接口编程，具体的 macOS Seatbelt / Linux Landlock / 测试用 `NoopSandbox` 在最外层 `medal-cli` 装配注入。这样任意工具在单测中都可以零成本替换沙箱。
+- **为什么 `medal-protocol` 独立成最底层 Crate？**  
+  它不引入 `tokio`、`reqwest` 等重型运行时依赖，未来无论是写轻量 SDK、WASM 前端，还是跨进程 RPC 网关，都可以直接复用协议数据结构。
+
+### 决策 4：Functional Core, Imperative Shell（纯函数内核 + 薄异步外壳）
+
+在 `medal-core` 内部严格划清“无 I/O 纯逻辑”与“有副作用异步编排”的边界：
+
+- **Functional Core（纯同步、零 I/O、零锁）**：
+  - `SessionState::apply` / `active_branch` / `fork_to`（DAG 演进与分支遍历）
+  - `ContextProjector::project`（检查点投影与 Token 预算评估）
+  - `PolicyEngine::evaluate`（可组合 `Policy` 策略链 + 分级 `PolicyMode` Bypass）
+  - `partition_tool_calls`（工具读写并发拆批）
+  - **收益**：全部逻辑 100% 确定性，单测毫秒级跑完，零竞态、零 flaky。
+- **Imperative Shell（M2 实现）**：
+  - `AgentRuntime` Actor、`ToolPipeline`（6 步统一工具管线）、`ApprovalBroker`、`truncation`、`compaction`、`SubagentSpawner`——只负责胶水编排、流式转发、取消信号与重试，不包含复杂业务规则。
+
+### 决策 5：工具系统的三大巧思（`TypedTool` + `BTreeMap` + 因果屏障并发）
+
+1. **编译期防 Schema 漂移（`TypedTool` + `schemars`）**：  
+   所有 Rust 工具只需定义强类型 `struct Args` 并 `#[derive(Deserialize, JsonSchema)]`。JSON Schema 生成与运行时反序列化共享同一个结构体，彻底杜绝“文档 Schema 和代码解析对不上”的经典 Bug。
+2. **`BTreeMap` 替代 `HashMap` 保障 Prompt Cache 命中率**：  
+   Rust 的 `HashMap` 默认使用随机种子（RandomState），每次进程启动遍历顺序不同。如果直接序列化 `HashMap` 里的工具列表发给 LLM，会导致 Prompt 前缀每次哈希变化、Prompt Cache 频繁失效。`ToolRegistry` 使用 `BTreeMap` 保证工具定义永远按字典序**字节级确定性输出**。
+3. **因果屏障并发拆批（`partition_tool_calls`）**：  
+   若模型一轮发出 `[read A, read B, edit C, read D, read E]`：
+   - 朴素做法把所有 read 提到 edit 前面并行，会导致 `read D` 读到 `edit C` 修改前的**脏数据**！
+   - `medal` 按**最大连续只读区间**拆分为：`Parallel([A, B]) → Serial(C) → Parallel([D, E])`。既吃满只读并发红利，又严格守住写操作的因果顺序屏障；遇到未注册的未知工具默认降级为 `Serial`（Fail-Safe）。
+
+### 决策 6：分层错误模型与 Fail-Closed 权限安全
+
+- **库层零 `anyhow`**：所有库 crate 使用 `thiserror` 精确建模错误语义：
+  - `ProviderError` 显式区分**可重试**（`RateLimited` / `Transient`）、**触发自动压缩**（`ContextOverflow`）与**致命错误**（`Authentication` / `InvalidRequest`）。
+  - `ToolError` 显式区分**模型可自纠错错误**（参数错、文件不存在、策略拒绝、超时 → 封装为 `ToolResult { is_error: true }` 喂回模型）与**控制流/系统故障**（`Cancelled`、`Internal` → 上抛中断）。
+- **可组合 `Policy` 策略链与分级 Bypass（开闭原则 + Fail-Closed 红线）**：
+  - **面向 `Policy` Trait 扩展**：任何新策略（如敏感路径 `ProtectedPathPolicy`、Shell 白名单/黑名单 `ShellPrefixPolicy`、成本限流或第三方企业鉴权）只需实现 `Policy`，不关心的工具返回 `PolicyVerdict::Abstain`，通过 `push_policy` / `prepend_policy` 即插即用。
+  - **上下文感知 + 硬红线分层**：`PolicyContext` 传入完整工具入参 `input`、工作区与子代理标识；`PolicyVerdict::HardDeny` 将绝对安全红线（如 `.env` / 私钥写保护、`rm -rf /`、子代理套娃）与普通软 `Deny` 分开。
+  - **分级 `PolicyMode` 与审计留痕**：支持 `Standard`、`AutoEdit`（自动放行文件读写）、`BypassApprovals`（跳过 `Ask` 但保留软 `Deny` 与 `HardDeny`）、`DangerouslyBypassAll`（跳过 `Ask` 与软 `Deny`，但 `HardDeny` 仍不可绕过），并可通过 `Command::SetPolicyMode` 动态切换，写入 `EntryPayload::PolicyModeChanged` 审计日志。
+  - **Subagent 自动收紧（`tighten_for_subagent`）**：子代理继承策略链的同时重置 `PolicyMode::Standard`、清空会话级放行、前置 `DenyNestedSubagentPolicy`，并开启 `non_interactive` 把残留 `Ask` 全部转为 `Deny`。
+
+---
+
+## 三、Rust 工程质量门禁说明
+
+根 [Cargo.toml](../Cargo.toml) 与 [clippy.toml](../clippy.toml) 启用了严格的生产级静态检查：
+
+| 规则 | 含义与用意 |
+| --- | --- |
+| `edition = "2024"`, `resolver = "3"` | 使用最新 Rust 2024 特性（如 `let-chains`）与新版依赖解析器 |
+| `unsafe_code = "forbid"` | 全工作空间禁止不安全代码，保证内存安全 |
+| `unwrap_used` / `expect_used` / `panic` = `"deny"` | 生产库代码**零隐式 panic**，所有失败路径必须显式返回 `Result`（测试代码通过 `clippy.toml` 放行） |
+| `clippy::pedantic = "warn"` + `-D warnings` | 强制代码符合高标准 Rust 惯用法（如 `#[must_use]`、零多余分配 `write!`、精确文档反引号等） |
+| `missing_debug_implementations = "warn"` | 所有公开类型强制可 `Debug` 打印，便于日志与排查 |
+| `#[non_exhaustive]` | 所有公共协议枚举预留未来扩展空间，不破坏外部调用方 `match` 兼容性 |
+
+---
+
+## 四、M1 代码推荐阅读路线
+
+如果你打算逐个文件精读代码，建议按**由底向上、由纯数据到纯逻辑**的顺序阅读：
+
+### 第一站：`crates/medal-protocol`（纯数据与协议，约 5 分钟读完）
+1. [id.rs](../crates/medal-protocol/src/id.rs)  
+   - **看点**：如何用声明式宏 `define_uuid_id!` 零样板生成 `SessionId` / `EntryId` / `TurnId`（底层时间有序 `UUIDv7`），同时为什么 `ToolCallId` 必须包装 `String` 而非 `Uuid`。
+2. [message.rs](../crates/medal-protocol/src/message.rs)  
+   - **看点**：`#[serde(tag = "type", rename_all = "snake_case")]` 内部标签枚举如何优雅统一文本、带加密签名的 `Thinking`、`ToolUse` 与 `ToolResult`；`TokenUsage` 如何用 `saturating_add` 防止整数溢出。
+3. [tool.rs](../crates/medal-protocol/src/tool.rs) & [policy.rs](../crates/medal-protocol/src/policy.rs)  
+   - **看点**：工具声明的 `ConcurrencySafety` 与 `CapabilityKind` 元数据，以及 `PolicyDecision`（引擎判定）与 `ApprovalDecision`（人类审批）的职责区分。
+4. [session.rs](../crates/medal-protocol/src/session.rs) & [control.rs](../crates/medal-protocol/src/control.rs)  
+   - **看点**：事件溯源节点 `SessionEntry`（带 `schema_version` 与 `parent_id`）以及完整的 `Command` / `AgentEvent` 双向控制面定义。
+
+### 第二站：`crates/medal-core`（端口抽象与纯函数内核，约 15 分钟读完）
+5. [error.rs](../crates/medal-core/src/error.rs)  
+   - **看点**：如何用 `thiserror` 构建分层错误树，并通过 `is_retryable()`、`is_context_overflow()`、`is_model_recoverable()` 把业务恢复语义编码进类型方法里。
+6. [ports.rs](../crates/medal-core/src/ports.rs)  
+   - **看点**：6 大 dyn-compatible 异步 Port Trait 的完整签名；重点留意 `BoxStream`、`ProgressSender`（有界 `try_send` 永不阻塞工具）与 `ToolContext` 的显式依赖注入。
+7. [tool.rs](../crates/medal-core/src/tool.rs)  
+   - **看点**：`TypedTool` 到 `dyn Tool` 的适配器模式（`TypedToolAdapter<T>` 在注册时一次性生成并缓存 JSON Schema），以及 `ToolRegistry` 的 `BTreeMap` 排序和 `scoped()` 子代理权限裁剪。
+8. [state.rs](../crates/medal-core/src/state.rs)  
+   - **看点**：纯函数事件溯源 DAG 的不变量校验、防环检测（`HashSet`）与 `fork_to()` 非破坏式分叉。
+9. [context.rs](../crates/medal-core/src/context.rs)  
+   - **看点**：`ContextProjector::project` 如何从最新 `CompactionCheckpoint` 向后投影，以及为何用 `compaction_threshold_percent: u8` 整数百分比替代浮点阈值。
+10. [policy.rs](../crates/medal-core/src/policy.rs)  
+    - **看点**：可组合 `Policy` Trait（`Abstain` / `HardDeny`）、`ProtectedPathPolicy`、`ShellPrefixPolicy`、分级 `PolicyMode` Bypass 归并顺序，以及零依赖线性时间 `glob_match` 算法。
+11. [scheduler.rs](../crates/medal-core/src/scheduler.rs)  
+    - **看点**：仅 60 行实现带因果写屏障的最大连续只读并行拆批算法。
+
+---
+
+## 五、本地生成中文 API 文档浏览器视图
+
+你可以随时在项目根目录执行以下命令，用浏览器交互式浏览所有 Trait、类型与中文设计注释：
+
+```bash
+cargo doc --workspace --no-deps --open
+```
+
+---
+
+## 六、后续里程碑预告（M2 → M4）
+
+- **M1（已完成）**：Workspace 骨架 + `medal-protocol` + `medal-core` Port Traits、Functional Core 与可组合 `Policy` + 分级 `PolicyMode` Bypass。
+- **M2（下一步：异步运行内核 + 存储 + 确定性回放测试）**：`AgentRuntime` Actor、`ToolPipeline`（6 步管线）、`SubagentSpawner`、`medal-store`（JSONL 崩溃安全存储 + 内存存储）以及全套零网络 Mock 回放测试。
+- **M3（下一步：多模型适配 + OS 沙箱 + Coding 工具包）**：`AnthropicProvider` + `OpenAiProvider`、`medal-sandbox`（路径防逃逸 + macOS Seatbelt）、`medal-tools`（`read_file`/`write_file`/`edit_file`/`glob`/`grep`/`shell_exec`/`spawn_subagent`）。
+- **M4（CLI/REPL 组合根与端到端闭环）**：`medal-cli` 配置加载、彩色流式终端渲染、交互式审批、Ctrl-C 优雅打断与会话恢复/分叉。
