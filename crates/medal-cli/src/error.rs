@@ -30,6 +30,9 @@ pub enum CliError {
     /// 运行时已输出具体错误，本轮未成功完成。
     #[error("turn failed")]
     TurnFailed,
+    /// 单次运行耗尽推理步数，任务未完成。
+    #[error("turn reached max_turn_steps before completion")]
+    MaxSteps,
     /// 当前操作被用户主动中断。
     #[error("interrupted by user")]
     Interrupted,

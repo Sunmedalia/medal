@@ -478,7 +478,7 @@ impl Policy for ShellPrefixPolicy {
         let normalized_cmd = collapse_whitespace(cmd);
 
         for pattern in &self.hard_deny_patterns {
-            if glob_match(pattern, &normalized_cmd) {
+            if glob_match(pattern, cmd) || glob_match(pattern, &normalized_cmd) {
                 return PolicyVerdict::HardDeny {
                     reason: format!("command matches hard-deny pattern '{pattern}'"),
                 };
@@ -486,7 +486,7 @@ impl Policy for ShellPrefixPolicy {
         }
 
         for pattern in &self.deny_patterns {
-            if glob_match(pattern, &normalized_cmd) {
+            if glob_match(pattern, cmd) || glob_match(pattern, &normalized_cmd) {
                 return PolicyVerdict::Deny {
                     reason: format!("command matches deny pattern '{pattern}'"),
                 };
@@ -498,14 +498,17 @@ impl Policy for ShellPrefixPolicy {
             return PolicyVerdict::Abstain;
         }
 
-        // 设计意图：仅当命令不含任何管道/后台/重定向/命令替换等元字符及危险写标志时才按前缀放行，
-        // 防止 `cargo test & evil`、`git status > .env` 或 `git diff --output=.env` 绕过审批。
-        if !contains_shell_metacharacters(cmd) && !contains_dangerous_git_args(&normalized_cmd) {
-            for prefix in &self.allow_prefixes {
-                if matches_command_prefix(&normalized_cmd, prefix) {
-                    return PolicyVerdict::Allow;
-                }
-            }
+        // 仅接受 /bin/sh 不会重新解释的字面量词。不要把 Unicode 空白或引号
+        // 折叠成参数分隔符；遇到不支持的语法交给后续策略审批。
+        if raw_cmd.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b' ' | b'\t' | b'_' | b'-' | b'.' | b'/')
+        }) && self
+            .allow_prefixes
+            .iter()
+            .any(|prefix| matches_command_prefix(&normalized_cmd, prefix))
+            && allowed_dev_arguments(&normalized_cmd)
+        {
+            return PolicyVerdict::Allow;
         }
 
         PolicyVerdict::Abstain
@@ -919,32 +922,73 @@ fn collapse_whitespace(input: &str) -> String {
     out
 }
 
-fn contains_shell_metacharacters(cmd: &str) -> bool {
-    cmd.contains(['&', '|', ';', '>', '<', '`', '\n', '\r']) || cmd.contains("$(")
-}
-
-fn contains_dangerous_git_args(cmd: &str) -> bool {
-    let mut tokens = cmd.split_whitespace();
-    let Some(first) = tokens.next() else {
-        return false;
-    };
-    if first != "git" && !first.ends_with("/git") {
-        return false;
+fn allowed_dev_arguments(cmd: &str) -> bool {
+    let mut args = cmd.split_ascii_whitespace();
+    let program = args.next().and_then(|word| word.rsplit('/').next());
+    let subcommand = args.next();
+    match (program, subcommand) {
+        (Some("git"), Some("status")) => args.all(|arg| {
+            matches!(
+                arg,
+                "-s" | "--short" | "-b" | "--branch" | "--porcelain" | "-sb" | "--ignored"
+            )
+        }),
+        (Some("git"), Some("diff")) => args.all(|arg| {
+            matches!(
+                arg,
+                "--cached"
+                    | "--staged"
+                    | "--stat"
+                    | "--name-only"
+                    | "--name-status"
+                    | "--check"
+                    | "--no-color"
+                    | "--no-ext-diff"
+                    | "HEAD"
+            )
+        }),
+        (Some("git"), Some("log")) => args.all(|arg| {
+            matches!(
+                arg,
+                "--oneline" | "--decorate" | "--graph" | "--all" | "--stat" | "--no-color"
+            ) || arg
+                .strip_prefix('-')
+                .is_some_and(|n| n.parse::<u32>().is_ok())
+        }),
+        (Some("cargo"), Some("test" | "check" | "clippy")) => {
+            while let Some(arg) = args.next() {
+                match arg {
+                    "--workspace"
+                    | "--all"
+                    | "--all-targets"
+                    | "--all-features"
+                    | "--no-default-features"
+                    | "--lib"
+                    | "--tests"
+                    | "--release"
+                    | "--locked"
+                    | "--offline"
+                    | "--frozen"
+                    | "--quiet"
+                    | "-q" => {}
+                    "-p" | "--package" | "--test" | "--bin" => {
+                        if !args.next().is_some_and(|name| {
+                            !name.starts_with('-')
+                                && name
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                        }) {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            true
+        }
+        // 其他命令只有调用方显式配置的自定义前缀才能到达此处。
+        _ => true,
     }
-    tokens.any(|tok| {
-        tok == "--output"
-            || tok.starts_with("--output=")
-            || tok == "--ext-diff"
-            || tok.starts_with("--ext-diff=")
-            || tok == "--exec-path"
-            || tok.starts_with("--exec-path=")
-            || tok == "--upload-pack"
-            || tok.starts_with("--upload-pack=")
-            || tok == "--receive-pack"
-            || tok.starts_with("--receive-pack=")
-            || tok == "-c"
-            || tok.starts_with("-c=")
-    })
 }
 
 fn matches_command_prefix(cmd: &str, prefix: &str) -> bool {
@@ -1146,12 +1190,29 @@ mod tests {
             json!({ "command": "git diff --output=.env" }),
             json!({ "command": "git diff --ext-diff" }),
             json!({ "command": "cargo test", "allow_network": true }),
+            json!({ "command": "git diff '--stat'" }),
+            json!({ "command": "git log $OPTS" }),
+            json!({ "command": "git diff --unknown" }),
+            json!({ "command": "git status\u{a0}-s" }),
+            json!({ "command": "git status\n" }),
+            json!({ "command": "cargo test --config local.toml" }),
+            json!({ "command": "cargo test -p --locked" }),
         ] {
             let eval = engine.evaluate(&ctx(&shell_spec, &bypass_cmd, false));
             assert!(
                 matches!(eval.decision, PolicyDecision::Ask { .. }),
                 "expected Ask for {bypass_cmd}"
             );
+        }
+
+        for cmd in [
+            "git log --oneline -5",
+            "git diff --stat",
+            "cargo test -p medal-core --locked",
+            "git\tstatus -s",
+        ] {
+            let verdict = engine.evaluate(&ctx(&shell_spec, &json!({"command": cmd}), false));
+            assert_eq!(verdict.decision, PolicyDecision::Allow, "{cmd}");
         }
 
         for destructive in ["rm  -fr /", "rm\t-r -f /", "rm -f -r ~"] {

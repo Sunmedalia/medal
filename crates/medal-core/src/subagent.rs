@@ -174,8 +174,9 @@ impl SubagentSpawner {
                         }
                         Some(AgentEvent::Error { turn_id: Some(_), message, .. } | AgentEvent::Error { recoverable: false, message, .. }) => {
                             let _ = handle.shutdown().await;
+                            tracing::warn!(%child_session_id, %message, "subagent failed");
                             return Err(CoreError::Tool(ToolError::ExecutionFailed {
-                                message: format!("subagent fatal error: {message}"),
+                                message: "subagent failed before completing the task".to_owned(),
                             }));
                         }
                         Some(_) => {}

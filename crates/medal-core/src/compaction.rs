@@ -54,7 +54,6 @@ impl CompactionStrategy for DeterministicCompactor {
             request.entries.len()
         );
 
-        let mut used_tokens = estimator.estimate_text(&header);
         let mut prior_line: Option<String> = None;
         let mut tail_lines: Vec<String> = Vec::new();
 
@@ -71,48 +70,20 @@ impl CompactionStrategy for DeterministicCompactor {
             }
         }
 
-        let mut summary = header;
-        if let Some(prior) = prior_line {
-            let prior_tokens = estimator.estimate_text(&prior).saturating_add(1);
-            if used_tokens.saturating_add(prior_tokens) <= max_tokens {
-                summary.push_str(&prior);
-                summary.push('\n');
-                used_tokens = used_tokens.saturating_add(prior_tokens);
-            }
+        if let Some(prior) = prior_line
+            && let Some(bounded) = fit_transcript_line(prior, max_tokens / 3, &estimator)
+        {
+            header.push_str(&bounded);
+            header.push('\n');
         }
-
-        let omission_marker = "- ... [older details omitted to fit budget]";
-        let omission_tokens = estimator.estimate_text(omission_marker).saturating_add(1);
-
-        // 从最新向最旧保留，在预算内最大化保留近期上下文，最后恢复正序输出。
-        let mut kept_rev = Vec::new();
-        let mut omitted = false;
-        for (idx, line) in tail_lines.into_iter().enumerate().rev() {
-            if cancel.is_cancelled() {
-                return Err(CoreError::Cancelled);
-            }
-            let line_tokens = estimator.estimate_text(&line).saturating_add(1);
-            let reserve = if idx > 0 { omission_tokens } else { 0 };
-            if used_tokens
-                .saturating_add(line_tokens)
-                .saturating_add(reserve)
-                > max_tokens
-            {
-                omitted = true;
-                break;
-            }
-            used_tokens = used_tokens.saturating_add(line_tokens);
-            kept_rev.push(line);
-        }
-
-        if omitted {
-            summary.push_str(omission_marker);
-            summary.push('\n');
-        }
-        for line in kept_rev.into_iter().rev() {
-            summary.push_str(&line);
-            summary.push('\n');
-        }
+        let summary = append_recent_lines(
+            header,
+            tail_lines,
+            "- ... [older details omitted to fit budget]",
+            max_tokens,
+            &estimator,
+            &cancel,
+        )?;
 
         let estimated_tokens = estimator.estimate_text(&summary);
         Ok(CompactionResult {
@@ -157,32 +128,30 @@ impl CompactionStrategy for ModelCompactor {
         }
 
         let caps = self.provider.capabilities();
-        let cap_max_out = u32::try_from(caps.max_output_tokens)
-            .unwrap_or(8_192)
-            .max(256);
+        let cap_max_out = u32::try_from(caps.max_output_tokens).unwrap_or(8_192);
         let max_output = u32::try_from(request.target_max_tokens)
             .unwrap_or(4_096)
             .clamp(256, 8_192)
             .min(cap_max_out);
 
-        let input_budget = caps
-            .context_window
-            .saturating_sub(u64::from(max_output))
-            .saturating_sub(1_024)
-            .max(1_024);
-        let max_transcript_tokens = (input_budget.saturating_mul(3) / 4).max(512);
-
-        let transcript = format_entries_for_model(
-            &request.entries,
-            max_transcript_tokens,
-            self.estimator.as_ref(),
-        );
         let focus = request
             .instructions
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .map_or_else(String::new, |s| format!("\nFocus instructions: {s}\n"));
 
+        // 为系统提示词、压缩指令和消息包装预留空间，避免小窗口反而被固定下限撑爆。
+        let input_budget = caps.context_window.saturating_sub(u64::from(max_output));
+        let overhead = self.estimator.estimate_text(&focus).saturating_add(256);
+        let max_transcript_tokens = input_budget
+            .saturating_sub(overhead)
+            .min((input_budget.saturating_sub(1_024).saturating_mul(3) / 4).max(512));
+        let transcript = format_entries_for_model(
+            &request.entries,
+            max_transcript_tokens,
+            self.estimator.as_ref(),
+            &cancel,
+        )?;
         let prompt = format!(
             "Summarize the following conversation transcript concisely so the agent can continue \
              seamlessly without losing critical file paths, symbol names, decisions, errors, or \
@@ -328,63 +297,94 @@ fn format_entries_for_model(
     entries: &[SessionEntry],
     max_tokens: u64,
     estimator: &dyn TokenEstimator,
-) -> String {
-    let mut prior_summary: Option<String> = None;
+    cancel: &CancellationToken,
+) -> Result<String, CoreError> {
+    let mut prior_summary = None;
     let mut rendered_entries = Vec::new();
 
-    for (idx, entry) in entries.iter().enumerate() {
-        let line = match &entry.payload {
-            EntryPayload::UserMessage { content } => format!("USER: {}", render_blocks(content)),
-            EntryPayload::AssistantMessage { content, .. } => {
-                format!("ASSISTANT: {}", render_blocks(content))
-            }
-            EntryPayload::ToolResults { results, .. } => {
-                format!("TOOLS: {}", render_blocks(results))
-            }
+    for entry in entries {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        let (role, blocks) = match &entry.payload {
+            EntryPayload::UserMessage { content } => ("USER", content),
+            EntryPayload::AssistantMessage { content, .. } => ("ASSISTANT", content),
+            EntryPayload::ToolResults { results, .. } => ("TOOLS", results),
             EntryPayload::CompactionCheckpoint { summary, .. } => {
-                format!("PRIOR_SUMMARY: {summary}")
+                prior_summary = Some(format!("PRIOR_SUMMARY: {summary}"));
+                continue;
             }
             _ => continue,
         };
-        if idx == 0 && matches!(entry.payload, EntryPayload::CompactionCheckpoint { .. }) {
-            prior_summary = Some(line);
-        } else {
-            rendered_entries.push(line);
+        let body = render_blocks(blocks);
+        if !body.trim().is_empty() {
+            rendered_entries.push(format!("{role}: {body}"));
         }
     }
 
-    let mut used_tokens = 0u64;
     let mut header = String::new();
     if let Some(prior) = prior_summary {
-        let max_prior_bytes = usize::try_from((max_tokens / 3).saturating_mul(3))
-            .unwrap_or(8_000)
-            .clamp(512, 16_000);
-        let bounded_prior = truncate_utf8_head_tail(&prior, max_prior_bytes);
-        used_tokens = used_tokens.saturating_add(estimator.estimate_text(&bounded_prior));
-        header.push_str(&bounded_prior);
-        header.push('\n');
+        let prior = truncate_utf8_head_tail(&prior, 16_000);
+        if let Some(bounded) = fit_transcript_line(prior, max_tokens / 3, estimator) {
+            header.push_str(&bounded);
+            header.push('\n');
+        }
     }
 
-    let omission_notice = "... [older transcript entries omitted to fit compaction window] ...";
+    append_recent_lines(
+        header,
+        rendered_entries,
+        "... [older transcript entries omitted to fit compaction window] ...",
+        max_tokens,
+        estimator,
+        cancel,
+    )
+}
+
+fn append_recent_lines(
+    header: String,
+    lines: Vec<String>,
+    omission_notice: &str,
+    max_tokens: u64,
+    estimator: &dyn TokenEstimator,
+    cancel: &CancellationToken,
+) -> Result<String, CoreError> {
+    let no_content = || CoreError::Config {
+        message: "no conversation content fits the compaction budget".to_owned(),
+    };
+    let mut used_tokens = estimator.estimate_text(&header);
     let omission_tokens = estimator.estimate_text(omission_notice).saturating_add(1);
 
     let mut kept_rev = Vec::new();
     let mut omitted = false;
-    for (idx, item) in rendered_entries.into_iter().enumerate().rev() {
-        let item_tokens = estimator.estimate_text(&item).saturating_add(1);
+    for (idx, item) in lines.into_iter().enumerate().rev() {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
         let reserve = if idx > 0 { omission_tokens } else { 0 };
-        if used_tokens
-            .saturating_add(item_tokens)
-            .saturating_add(reserve)
-            > max_tokens
-        {
-            omitted = true;
+        let remaining = max_tokens
+            .saturating_sub(used_tokens)
+            .saturating_sub(reserve)
+            .saturating_sub(1);
+        let item_tokens = estimator.estimate_text(&item);
+        if item_tokens > remaining {
+            // 单个最新条目超过预算时仍保留首尾，不能只把省略提示发给摘要模型。
+            if kept_rev.is_empty() {
+                kept_rev
+                    .push(fit_transcript_line(item, remaining, estimator).ok_or_else(no_content)?);
+                omitted = idx > 0;
+            } else {
+                omitted = true;
+            }
             break;
         }
-        used_tokens = used_tokens.saturating_add(item_tokens);
+        used_tokens = used_tokens.saturating_add(item_tokens).saturating_add(1);
         kept_rev.push(item);
     }
 
+    if kept_rev.is_empty() {
+        return Err(no_content());
+    }
     let mut out = header;
     if omitted {
         out.push_str(omission_notice);
@@ -394,7 +394,32 @@ fn format_entries_for_model(
         out.push_str(&item);
         out.push('\n');
     }
-    out
+    Ok(out)
+}
+
+// 同时受 UTF-8 边界和实际估算器约束。过短的截断可能仅剩角色名和省略标记。
+fn fit_transcript_line(
+    line: String,
+    budget: u64,
+    estimator: &dyn TokenEstimator,
+) -> Option<String> {
+    if estimator.estimate_text(&line) <= budget {
+        return Some(line);
+    }
+    let mut low = 64;
+    let mut high = line.len();
+    let mut best = None;
+    while low < high {
+        let mid = low + (high - low) / 2;
+        let candidate = truncate_utf8_head_tail(&line, mid);
+        if estimator.estimate_text(&candidate) <= budget {
+            best = Some(candidate);
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    best
 }
 
 fn render_blocks(blocks: &[ContentBlock]) -> String {
@@ -666,8 +691,8 @@ mod tests {
                 idx,
                 EntryPayload::UserMessage {
                     content: vec![ContentBlock::text(format!(
-                        "msg_{idx} {}",
-                        "x".repeat(4_000)
+                        "msg_{idx} {} end_{idx}",
+                        "文".repeat(2_000)
                     ))],
                 },
             );
@@ -694,10 +719,62 @@ mod tests {
         let captured = provider.captured_requests.lock().unwrap();
         assert_eq!(captured.len(), 2);
         assert_eq!(captured[0].max_tokens, 512);
+        let prompt = format!("{:?}", captured[0].messages);
+        assert!(prompt.contains("msg_9") && prompt.contains("end_9"));
+        assert!(!prompt.contains("msg_8"));
         let req_tokens = HeuristicTokenEstimator.estimate_request(&captured[0]);
         assert!(
             req_tokens < 2_600,
             "expected bounded prompt tokens, got {req_tokens}"
+        );
+    }
+
+    #[tokio::test]
+    async fn deterministic_compactor_keeps_oversized_newest_line() {
+        let entry = SessionEntry::new(
+            None,
+            0,
+            EntryPayload::UserMessage {
+                content: vec![ContentBlock::text(format!(
+                    "begin {} end",
+                    "文".repeat(100)
+                ))],
+            },
+        );
+        let result = DeterministicCompactor
+            .compact(
+                CompactionRequest {
+                    session_id: SessionId::new(),
+                    model: "mock".to_owned(),
+                    entries: vec![entry],
+                    instructions: None,
+                    target_max_tokens: 64,
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(result.summary.contains("begin") && result.summary.contains("end"));
+        assert!(result.estimated_tokens <= 64);
+    }
+
+    #[test]
+    fn empty_conversation_cannot_produce_a_checkpoint() {
+        let entry = SessionEntry::new(
+            None,
+            0,
+            EntryPayload::UserMessage {
+                content: vec![ContentBlock::text("  ")],
+            },
+        );
+        assert!(
+            format_entries_for_model(
+                &[entry],
+                1024,
+                &HeuristicTokenEstimator,
+                &CancellationToken::new()
+            )
+            .is_err()
         );
     }
 }

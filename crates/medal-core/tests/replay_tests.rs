@@ -427,6 +427,11 @@ impl Hook for GuardHook {
         ctx: &ToolHookContext,
         output: &ToolOutput,
     ) -> Result<PostToolHookAction, CoreError> {
+        if ctx.input["mode"] == "fail" {
+            return Err(CoreError::Config {
+                message: "private hook diagnostics".into(),
+            });
+        }
         self.observed_after_inputs
             .lock()
             .await
@@ -1424,7 +1429,7 @@ async fn approval_record_and_tool_finished_preserved_on_fatal_tool_error() -> Te
     let (handle, mut rx) = AgentRuntime::spawn_new(
         RuntimeConfig::new("mock", "sys", "/tmp"),
         base_deps(
-            provider,
+            provider.clone(),
             Arc::clone(&store) as Arc<dyn SessionStore>,
             reg,
             PolicyEngine::safe_defaults(),
@@ -1443,7 +1448,14 @@ async fn approval_record_and_tool_finished_preserved_on_fatal_tool_error() -> Te
                     .await?;
             }
             AgentEvent::ToolStarted { .. } => saw_started = true,
-            AgentEvent::ToolFinished { is_error, .. } => saw_finished_err = is_error,
+            AgentEvent::ToolFinished {
+                is_error,
+                output_preview,
+                ..
+            } => {
+                assert!(!output_preview.contains("disk hardware fault"));
+                saw_finished_err = is_error;
+            }
             AgentEvent::TurnCompleted { stop_reason, .. } => break stop_reason,
             _ => {}
         }
@@ -1464,6 +1476,12 @@ async fn approval_record_and_tool_finished_preserved_on_fatal_tool_error() -> Te
         EntryPayload::ToolResults { results, .. } if !results.is_empty()
     )));
 
+    handle.prompt("follow up").await?;
+    drain_until_turn_done(&mut rx).await?;
+    let reqs = provider.recorded_requests().await;
+    let follow_up = format!("{:?}", reqs[1].messages);
+    assert!(!follow_up.contains("disk hardware fault"));
+    assert!(follow_up.contains("Verify side effects"));
     handle.shutdown().await?;
     Ok(())
 }
@@ -1933,6 +1951,162 @@ async fn resume_rejects_empty_session_and_subagent_inherits_projection_config() 
     assert_ne!(child_req.cache_key.as_deref(), Some("parent-cache-key"));
     assert_eq!(child_req.system_prompt, "child");
 
+    handle.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn post_hook_failure_keeps_raw_output_and_diagnostics_out_of_history() -> TestResult {
+    let mut registry = ToolRegistry::new();
+    registry.register(Arc::new(VerboseTool))?;
+    let provider = Arc::new(ScriptedProvider::new(vec![tool_call_events(vec![(
+        "private",
+        "verbose_tool",
+        json!({"mode":"fail"}),
+    )])?]));
+    let store = Arc::new(InMemoryStore::default());
+    let mut deps = base_deps(
+        provider.clone(),
+        store.clone(),
+        registry,
+        PolicyEngine::safe_defaults(),
+    );
+    deps.hooks.push(Arc::new(GuardHook {
+        observed_after_inputs: Arc::default(),
+    }));
+    let spill = tempdir()?;
+    let mut cfg = RuntimeConfig::new("mock", "sys", "/tmp");
+    cfg.truncation = TruncationConfig {
+        max_inline_bytes: 48,
+        spill_dir: Some(spill.path().to_owned()),
+    };
+    let (handle, mut rx) = AgentRuntime::spawn_new(cfg, deps).await?;
+    handle.prompt("run hook").await?;
+    let events = drain_until_turn_done(&mut rx).await?;
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::Error { message, .. } if message.contains("private hook diagnostics"))));
+    assert!(matches!(
+        events.last(),
+        Some(AgentEvent::TurnCompleted {
+            stop_reason: StopReason::Failed,
+            ..
+        })
+    ));
+    handle.prompt("continue").await?;
+    drain_until_turn_done(&mut rx).await?;
+    let reqs = provider.recorded_requests().await;
+    let entries = store.entries(&handle.session_id()).await;
+    let visible = format!(
+        "{:?} {:?} {entries:?}",
+        extract_tool_finished(&events),
+        reqs[1].messages
+    );
+    let spilled = std::fs::read_to_string(spill.path().join("private.txt"))?;
+    for secret in ["SECRET_TOKEN_123", "private hook diagnostics"] {
+        assert!(!visible.contains(secret));
+        assert!(!spilled.contains(secret));
+    }
+    handle.shutdown().await?;
+    Ok(())
+}
+
+struct PauseAfterTurn {
+    entered: Notify,
+    release: Notify,
+}
+
+#[async_trait]
+impl Hook for PauseAfterTurn {
+    fn name(&self) -> &'static str {
+        "pause-after-turn"
+    }
+    async fn after_turn(
+        &self,
+        _: SessionId,
+        _: medal_protocol::TurnId,
+        _: TokenUsage,
+        _: StopReason,
+    ) -> Result<(), CoreError> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn cancel_during_after_turn_suppresses_queued_steer() -> TestResult {
+    let hook = Arc::new(PauseAfterTurn {
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    let provider = Arc::new(ScriptedProvider::new(vec![text_reply("ok")]));
+    let mut deps = base_deps(
+        provider.clone(),
+        Arc::new(InMemoryStore::default()),
+        ToolRegistry::new(),
+        PolicyEngine::safe_defaults(),
+    );
+    deps.hooks.push(hook.clone());
+    let (handle, mut rx) =
+        AgentRuntime::spawn_new(RuntimeConfig::new("mock", "sys", "/tmp"), deps).await?;
+    handle.prompt("first").await?;
+    tokio::time::timeout(Duration::from_secs(2), hook.entered.notified()).await?;
+    handle.steer("queued followup").await?;
+    handle.cancel().await?;
+    // 使用同一指令队列上的确认事件作为屏障，确保 Cancel 已被处理。
+    handle.set_policy_mode(PolicyMode::AutoEdit).await?;
+    while !matches!(
+        next_event(&mut rx).await?,
+        AgentEvent::PolicyModeChanged { .. }
+    ) {}
+    hook.release.notify_one();
+    let events = drain_until_turn_done(&mut rx).await?;
+    assert!(matches!(
+        events.last(),
+        Some(AgentEvent::TurnCompleted {
+            stop_reason: StopReason::Cancelled,
+            ..
+        })
+    ));
+    handle.shutdown().await?;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await?
+            .is_none()
+    );
+    assert_eq!(provider.recorded_requests().await.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn proactive_compaction_never_consumes_the_only_turn_or_its_tool_steps() -> TestResult {
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(VerboseTool))?;
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        tool_call_events(vec![("read", "verbose_tool", json!({}))])?,
+        text_reply("done"),
+    ]));
+    let deps = base_deps(
+        provider.clone(),
+        Arc::new(InMemoryStore::default()),
+        reg,
+        PolicyEngine::safe_defaults(),
+    );
+    let mut cfg = RuntimeConfig::new("mock", "sys", "/tmp");
+    cfg.budget.max_compaction_trigger_tokens = Some(100);
+    let (handle, mut rx) = AgentRuntime::spawn_new(cfg, deps).await?;
+    let prompt = format!("{} CURRENT_TASK", "word ".repeat(100));
+    handle.prompt(prompt.clone()).await?;
+    let events = drain_until_turn_done(&mut rx).await?;
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ContextCompacted { .. }))
+    );
+    let reqs = provider.recorded_requests().await;
+    assert_eq!(reqs.len(), 2);
+    for req in reqs {
+        assert_eq!(req.messages[0].content, vec![ContentBlock::text(&prompt)]);
+    }
     handle.shutdown().await?;
     Ok(())
 }

@@ -335,69 +335,32 @@ impl ToolPipeline {
             })
             .await;
 
-        let raw_output = match self
-            .invoke_tool_with_progress(turn_id, &call_id, tool, input, cancel.clone())
-            .await
-        {
-            Ok(output) => output,
-            Err(err) => {
-                let msg = if matches!(err, CoreError::Cancelled) {
-                    "Tool call cancelled. Verify side effects before retrying.".to_owned()
-                } else {
-                    err.to_string()
-                };
-                let outcome = self
-                    .finish_outcome(
-                        turn_id,
-                        &call_id,
-                        &spec.name,
-                        ToolOutput::error(msg),
-                        approval_record,
-                    )
-                    .await;
-                return CallExecution {
-                    outcome,
-                    failure: Some(err),
-                };
-            }
-        };
-
-        // 步骤 6：先执行 PostToolUse 脱敏与审计，再执行截断落盘保护，确保敏感密钥不落盘且终值受上限约束
-        let post_output = match self
-            .run_post_hooks(turn_id, &call_id, &spec, &hook_input, raw_output, &cancel)
-            .await
-        {
-            Ok(output) => output,
-            Err(err) => {
-                let msg = if matches!(err, CoreError::Cancelled) {
-                    "Tool call cancelled. Verify side effects before retrying.".to_owned()
-                } else {
-                    err.to_string()
-                };
-                let outcome = self
-                    .finish_outcome(
-                        turn_id,
-                        &call_id,
-                        &spec.name,
-                        ToolOutput::error(msg),
-                        approval_record,
-                    )
-                    .await;
-                return CallExecution {
-                    outcome,
-                    failure: Some(err),
-                };
-            }
-        };
-
-        let final_output = truncate_tool_output(post_output, &call_id, &self.truncation).await;
-        let outcome = self
-            .finish_outcome(turn_id, &call_id, &spec.name, final_output, approval_record)
-            .await;
-        CallExecution {
-            outcome,
-            failure: None,
+        let result = async {
+            let raw = self
+                .invoke_tool_with_progress(turn_id, &call_id, tool, input, cancel.clone())
+                .await?;
+            self.run_post_hooks(turn_id, &call_id, &spec, &hook_input, raw, &cancel)
+                .await
         }
+        .await;
+
+        // 内部诊断只随 failure 上报给调用方，不能写入模型可见的预览、日志或落盘文件。
+        let (output, failure) = match result {
+            Ok(output) => (output, None),
+            Err(err) => {
+                let message = if matches!(err, CoreError::Cancelled) {
+                    "Tool call cancelled. Verify side effects before retrying."
+                } else {
+                    "Internal tool failure. Verify side effects before retrying."
+                };
+                (ToolOutput::error(message), Some(err))
+            }
+        };
+        let output = truncate_tool_output(output, &call_id, &self.truncation).await;
+        let outcome = self
+            .finish_outcome(turn_id, &call_id, &spec.name, output, approval_record)
+            .await;
+        CallExecution { outcome, failure }
     }
 
     async fn run_pre_hooks(

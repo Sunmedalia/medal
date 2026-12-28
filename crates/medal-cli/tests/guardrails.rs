@@ -330,3 +330,70 @@ fn gateway_discovers_limits_and_prices_without_mixing_dialects() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn run_reports_step_exhaustion_as_failure() -> TestResult {
+    let ws = tempdir()?;
+    std::fs::write(ws.path().join("test.toml"), "max_turn_steps = 1\n")?;
+    std::fs::write(ws.path().join("sample.txt"), "read ok")?;
+    let server = TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}/v1", server.local_addr()?);
+    let mut child = isolated_cli(ws.path())
+        .args([
+            "--config",
+            "test.toml",
+            "--model",
+            "deepseek-flash",
+            "--base-url",
+            &url,
+            "run",
+            "summarize sample.txt",
+        ])
+        .spawn()?;
+    let (stream, _, _) = request(&server, &mut child)?;
+    let event = json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+        "index":0, "id":"read1", "type":"function",
+        "function":{"name":"read_file","arguments":json!({"path":"sample.txt"}).to_string()}
+    }]},"finish_reason":"tool_calls"}]});
+    respond(
+        stream,
+        "200 OK",
+        &format!("data: {event}\n\ndata: [DONE]\n\n"),
+    )?;
+    let output = child.wait_with_output()?;
+    let text = String::from_utf8(output.stdout)?;
+    assert!(
+        text.contains("[ok] read_file") && text.contains("[done: MaxSteps"),
+        "{text}"
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8(output.stderr)?.contains("max_turn_steps"));
+    Ok(())
+}
+
+#[test]
+fn empty_compaction_returns_to_the_repl() -> TestResult {
+    let ws = tempdir()?;
+    let mut child = isolated_cli(ws.path())
+        .args([
+            "--model",
+            "deepseek-flash",
+            "--base-url",
+            "http://127.0.0.1:1/v1",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .ok_or("missing stdin")?
+        .write_all(b"/compact\n/status\n/exit\n")?;
+    let output = child.wait_with_output()?;
+    let text = String::from_utf8(output.stdout)?;
+    assert!(output.status.success(), "{text}");
+    assert!(
+        text.contains("nothing to compact") && text.contains("total_tokens="),
+        "{text}"
+    );
+    Ok(())
+}

@@ -414,7 +414,16 @@ impl SessionActor {
     async fn wait_active_task(active_task: Option<&mut ActiveTask>) -> CompletedTask {
         match active_task {
             Some(ActiveTask::Turn(turn)) => {
-                CompletedTask::Turn(turn.turn_id, (&mut turn.handle).await)
+                let result = (&mut turn.handle).await;
+                // Cancel 也可能落在 run_loop 返回与 after_turn 完成之间。
+                let result = result.map(|(usage, reason)| {
+                    if turn.token.is_cancelled() && reason != StopReason::Failed {
+                        (usage, StopReason::Cancelled)
+                    } else {
+                        (usage, reason)
+                    }
+                });
+                CompletedTask::Turn(turn.turn_id, result)
             }
             Some(ActiveTask::Compaction(comp)) => {
                 CompletedTask::Compaction((&mut comp.handle).await)
@@ -564,6 +573,7 @@ impl SessionActor {
             Command::Cancel => match &self.active_task {
                 Some(ActiveTask::Turn(turn)) => {
                     turn.token.cancel();
+                    self.steer_queue.lock().await.clear();
                     self.approvals.cancel_all().await;
                 }
                 Some(ActiveTask::Compaction(comp)) => {
@@ -864,24 +874,27 @@ impl TurnRunner {
             return (total_usage, StopReason::Failed);
         }
 
-        if let Err(err) = self
+        let turn_start = match self
             .journal
             .append_payload(EntryPayload::UserMessage {
                 content: initial_prompt,
             })
             .await
         {
-            self.emit_turn_error(turn_id, ErrorCode::Store, err.to_string())
-                .await;
-            return (total_usage, StopReason::Failed);
-        }
+            Ok(entry) => entry.id,
+            Err(err) => {
+                self.emit_turn_error(turn_id, ErrorCode::Store, err.to_string())
+                    .await;
+                return (total_usage, StopReason::Failed);
+            }
+        };
 
         for _step in 0..self.config.max_turn_steps.max(1) {
             if self.cancel.is_cancelled() {
                 return (total_usage, StopReason::Cancelled);
             }
 
-            let outcome = match self.run_single_step(turn_id).await {
+            let outcome = match self.run_single_step(turn_id, turn_start).await {
                 Ok(res) => res,
                 Err(CoreError::Cancelled | CoreError::Provider(ProviderError::Cancelled)) => {
                     return (total_usage, StopReason::Cancelled);
@@ -990,13 +1003,17 @@ impl TurnRunner {
         true
     }
 
-    async fn run_single_step(&self, turn_id: TurnId) -> Result<ModelStepOutcome, CoreError> {
+    async fn run_single_step(
+        &self,
+        turn_id: TurnId,
+        turn_start: EntryId,
+    ) -> Result<ModelStepOutcome, CoreError> {
         let mut projected = self.project_current().await?;
 
         // 若投影检测到上下文即将触及预算警戒线，主动先做一次保留尾部安全后缀的 Compaction
         if projected.needs_compaction
             && let Some(cp) = self
-                .compact_active_branch(None, CompactionMode::ProactiveKeepTail)
+                .compact_active_branch(None, CompactionMode::ProactiveKeepTail(turn_start))
                 .await?
         {
             self.emit_compacted_event(&cp).await;
@@ -1205,6 +1222,9 @@ impl TurnRunner {
             )
             .await?;
 
+        if self.cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
         let entry = self
             .journal
             .append_payload(EntryPayload::CompactionCheckpoint {
@@ -1294,7 +1314,7 @@ struct PendingToolCall {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CompactionMode {
-    ProactiveKeepTail,
+    ProactiveKeepTail(EntryId),
     Full,
 }
 
@@ -1314,28 +1334,21 @@ const fn is_conversational(payload: &EntryPayload) -> bool {
     )
 }
 
-fn find_safe_proactive_cut(active_tail: &[&SessionEntry]) -> Option<usize> {
-    for cut in (1..active_tail.len()).rev() {
-        if !matches!(
-            active_tail[cut].payload,
-            EntryPayload::UserMessage { .. } | EntryPayload::AssistantMessage { .. }
-        ) {
-            continue;
-        }
-        let prefix = &active_tail[..cut];
-        let Some(last_conv) = prefix.iter().rev().find(|e| is_conversational(&e.payload)) else {
-            continue;
-        };
-        let splits_tool_use = matches!(
-            &last_conv.payload,
-            EntryPayload::AssistantMessage { content, .. }
-                if content.iter().any(|b| matches!(b, ContentBlock::ToolUse { .. }))
-        );
-        if !splits_tool_use {
-            return Some(cut);
-        }
+fn find_safe_proactive_cut(active_tail: &[&SessionEntry], turn_start: EntryId) -> Option<usize> {
+    // Steer 同样写入 UserMessage，必须用本轮初始请求的 ID 界定完整尾部。
+    let cut = active_tail.iter().position(|e| e.id == turn_start)?;
+    let previous = active_tail[..cut]
+        .iter()
+        .rev()
+        .find(|e| is_conversational(&e.payload))?;
+    if let EntryPayload::AssistantMessage { content, .. } = &previous.payload
+        && content
+            .iter()
+            .any(|b| matches!(b, ContentBlock::ToolUse { .. }))
+    {
+        return None;
     }
-    None
+    Some(cut)
 }
 
 fn plan_compaction(
@@ -1389,8 +1402,11 @@ fn plan_compaction(
 
     let prefix_len = match mode {
         CompactionMode::Full => active_tail.len(),
-        CompactionMode::ProactiveKeepTail => {
-            find_safe_proactive_cut(&active_tail).unwrap_or(active_tail.len())
+        CompactionMode::ProactiveKeepTail(turn_start) => {
+            let Some(cut) = find_safe_proactive_cut(&active_tail, turn_start) else {
+                return Ok(None);
+            };
+            cut
         }
     };
 
