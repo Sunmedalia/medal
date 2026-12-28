@@ -1,0 +1,229 @@
+//! `medal` CLI 组合根（Layer 4）：串联配置加载、`models.dev` 目录、运行时装配与终端交互。
+
+pub mod catalog_cache;
+pub mod cli;
+pub mod config;
+pub mod error;
+pub mod render;
+pub mod repl;
+pub mod wiring;
+
+use std::io::{self, IsTerminal};
+
+use medal_core::{SessionState, SessionStore};
+use medal_protocol::{EntryId, EntryPayload, SessionId, StopReason};
+use medal_store::JsonlSessionStore;
+
+use crate::catalog_cache::{
+    default_catalog_cache_path, load_merged_catalog, sync_models_dev_cache,
+};
+use crate::cli::{Cli, CliCommand, ModelsAction, SessionsAction};
+use crate::config::{default_global_config_path, load_toml_file, resolve_config};
+use crate::error::CliError;
+use crate::render::{TerminalRenderer, Theme};
+use crate::repl::{ApprovalHandler, run_oneshot, run_repl};
+use crate::wiring::{build_provider, spawn_wired_session};
+
+/// CLI 应用统一主入口，供二进制 `main.rs` 与集成测试调用。
+pub async fn run_cli(cli: Cli) -> Result<(), CliError> {
+    let use_color =
+        !cli.no_color && std::env::var_os("NO_COLOR").is_none() && io::stdout().is_terminal();
+
+    let (global_cfg, project_cfg) = if let Some(explicit_path) = &cli.config {
+        let loaded = load_toml_file(explicit_path)?.ok_or_else(|| {
+            CliError::Config(format!(
+                "config file '{}' not found",
+                explicit_path.display()
+            ))
+        })?;
+        (None, Some(loaded))
+    } else {
+        let glob = load_toml_file(&default_global_config_path())?;
+        let proj = load_toml_file(&cli.workspace.join(".medal.toml"))?;
+        (glob, proj)
+    };
+
+    let cache_path = default_catalog_cache_path();
+    let catalog = load_merged_catalog(&cache_path);
+    let resolved = resolve_config(&cli, global_cfg, project_cfg, &catalog, use_color, |name| {
+        std::env::var(name).ok()
+    })?;
+
+    match cli.command {
+        Some(CliCommand::Models { action }) => {
+            handle_models_command(
+                action.unwrap_or(ModelsAction::List { provider: None }),
+                &resolved,
+            )
+            .await
+        }
+        Some(CliCommand::Sessions { action }) => {
+            handle_sessions_command(action.unwrap_or(SessionsAction::List), &resolved).await
+        }
+        Some(CliCommand::Run {
+            prompt,
+            auto_approve,
+        }) => {
+            let resume_id = parse_optional_id::<SessionId>(cli.resume.as_deref(), "session_id")?;
+            let fork_id = parse_optional_id::<EntryId>(cli.fork.as_deref(), "entry_id")?;
+            let provider = build_provider(&resolved)?;
+            let wired = spawn_wired_session(&resolved, provider, resume_id, fork_id).await?;
+            let mut renderer = TerminalRenderer::new(
+                io::stdout(),
+                Theme::new(resolved.use_color),
+                resolved.catalog_entry.pricing,
+            );
+            let approval = if auto_approve {
+                ApprovalHandler::AutoApprove
+            } else {
+                ApprovalHandler::Interactive
+            };
+            let stop = run_oneshot(prompt.join(" "), wired, &mut renderer, approval).await?;
+            if stop == StopReason::Cancelled {
+                return Err(CliError::Interrupted);
+            }
+            Ok(())
+        }
+        None => {
+            let resume_id = parse_optional_id::<SessionId>(cli.resume.as_deref(), "session_id")?;
+            let fork_id = parse_optional_id::<EntryId>(cli.fork.as_deref(), "entry_id")?;
+            let provider = build_provider(&resolved)?;
+            let wired = spawn_wired_session(&resolved, provider, resume_id, fork_id).await?;
+            run_repl(&resolved, wired).await
+        }
+    }
+}
+
+async fn handle_models_command(
+    action: ModelsAction,
+    cfg: &config::ResolvedConfig,
+) -> Result<(), CliError> {
+    match action {
+        ModelsAction::Sync => {
+            let count = sync_models_dev_cache(&cfg.cache_path).await?;
+            println!(
+                "Synced {count} model entries from models.dev into {}",
+                cfg.cache_path.display()
+            );
+            Ok(())
+        }
+        ModelsAction::List { provider } => {
+            let catalog = load_merged_catalog(&cfg.cache_path);
+            let entries = catalog.list_entries(provider.as_deref());
+            println!(
+                "{:<14} {:<34} {:<20} {:<10} {:<8} PRICE(IN/OUT $/1M)",
+                "PROVIDER", "MODEL", "PROTOCOL", "CONTEXT", "OUTPUT"
+            );
+            for entry in entries {
+                let price = entry.pricing.map_or_else(
+                    || "-".to_owned(),
+                    |p| format!("${:.2} / ${:.2}", p.input_per_mtok, p.output_per_mtok),
+                );
+                println!(
+                    "{:<14} {:<34} {:<20} {:<10} {:<8} {}",
+                    entry.provider_id,
+                    entry.model_id,
+                    format!("{:?}", entry.protocol),
+                    entry.capabilities.context_window,
+                    entry.capabilities.max_output_tokens,
+                    price
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn handle_sessions_command(
+    action: SessionsAction,
+    cfg: &config::ResolvedConfig,
+) -> Result<(), CliError> {
+    let store = JsonlSessionStore::new(&cfg.session_dir);
+    match action {
+        SessionsAction::List => {
+            let sessions = store.list_sessions().await?;
+            if sessions.is_empty() {
+                println!("No sessions found in {}", cfg.session_dir.display());
+                return Ok(());
+            }
+            println!(
+                "{:<38} {:<22} {:<8} TITLE",
+                "SESSION_ID", "MODEL", "ENTRIES"
+            );
+            for meta in sessions {
+                let title = meta.title.as_deref().unwrap_or("(untitled)");
+                println!(
+                    "{:<38} {:<22} {:<8} {}",
+                    meta.id, meta.model, meta.entry_count, title
+                );
+            }
+            Ok(())
+        }
+        SessionsAction::Show { session_id } => {
+            let sid: SessionId = session_id.parse().map_err(|err| {
+                CliError::Parse(format!("invalid session_id '{session_id}': {err}"))
+            })?;
+            let entries = store.load_entries(&sid).await?;
+            let state = SessionState::from_entries(sid, entries)?;
+            let branch = state.active_branch()?;
+            println!(
+                "Session: {sid} | model={} | head={:?} | active_entries={}",
+                state.model().unwrap_or("-"),
+                state.head(),
+                branch.len()
+            );
+            for (idx, entry) in branch.iter().enumerate() {
+                println!(
+                    "  [{idx:>3}] {}  {}",
+                    entry.id,
+                    summarize_entry(&entry.payload)
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+fn parse_optional_id<T>(raw: Option<&str>, label: &str) -> Result<Option<T>, CliError>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    match raw {
+        Some(s) => s
+            .trim()
+            .parse::<T>()
+            .map(Some)
+            .map_err(|err| CliError::Parse(format!("invalid {label} '{s}': {err}"))),
+        None => Ok(None),
+    }
+}
+
+fn summarize_entry(payload: &EntryPayload) -> String {
+    match payload {
+        EntryPayload::SessionCreated { model, .. } => format!("SessionCreated({model})"),
+        EntryPayload::UserMessage { .. } => "UserMessage".to_owned(),
+        EntryPayload::AssistantMessage {
+            stop_reason, usage, ..
+        } => format!(
+            "AssistantMessage({stop_reason:?}, in={}, out={})",
+            usage.total_input_tokens(),
+            usage.output_tokens
+        ),
+        EntryPayload::ToolResults { results, .. } => {
+            format!("ToolResults({} result(s))", results.len())
+        }
+        EntryPayload::CompactionCheckpoint {
+            estimated_tokens, ..
+        } => format!("CompactionCheckpoint(~{estimated_tokens} tokens)"),
+        EntryPayload::PolicyModeChanged { previous, current } => {
+            format!("PolicyModeChanged({previous:?} -> {current:?})")
+        }
+        EntryPayload::ApprovalRecorded {
+            tool_name,
+            decision,
+            ..
+        } => format!("ApprovalRecorded({tool_name}: {decision:?})"),
+        _ => "OtherEntry".to_owned(),
+    }
+}

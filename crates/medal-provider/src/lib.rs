@@ -14,12 +14,17 @@
 //!   等开箱即用预设与预算建议。
 
 pub mod anthropic;
+pub mod catalog;
 pub mod http;
 pub mod openai;
 pub mod openai_responses;
 pub mod preset;
 
 pub use anthropic::{AnthropicAuth, AnthropicConfig, AnthropicProvider};
+pub use catalog::{
+    CatalogModelEntry, MODELS_DEV_API_URL, ModelCatalog, ModelPricing,
+    build_provider_from_catalog_entry, fetch_models_dev_json,
+};
 pub use openai::{
     ChatReasoningStyle, MaxTokensField, OpenAiConfig, OpenAiProvider, ReasoningHistoryPolicy,
     SystemRole, TemperaturePolicy,

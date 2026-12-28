@@ -13,13 +13,15 @@ use std::sync::Arc;
 use medal_core::{
     ContextBudget, CoreError, ModelProvider, ProviderCapabilities, ReasoningEffort, ThinkingConfig,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::anthropic::{AnthropicConfig, AnthropicProvider};
 use crate::openai::{OpenAiConfig, OpenAiProvider};
 use crate::openai_responses::{OpenAiResponsesConfig, OpenAiResponsesProvider};
 
 /// 底层承载模型的 LLM 线协议分类。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum WireProtocol {
     /// Anthropic Messages API（`/v1/messages`）。
     AnthropicMessages,

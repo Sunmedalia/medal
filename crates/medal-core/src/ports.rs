@@ -36,7 +36,7 @@ pub type BoxStream<'a, T> = Pin<Box<dyn Stream<Item = T> + Send + 'a>>;
 // =============================================================================
 
 /// [`ModelProvider`] 声明的静态能力画像，用于上下文预算与请求特性协商。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderCapabilities {
     /// 模型最大上下文窗口（Token）。
     pub context_window: u64,

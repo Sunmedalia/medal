@@ -177,4 +177,6 @@ cargo doc --workspace --no-deps --open
 - **M1（已完成）**：Workspace 骨架 + `medal-protocol` + `medal-core` Port Traits 与 Functional Core。
 - **M2（已完成）**：可组合 `Policy` + `PolicyMode` 重构、`AgentRuntime` Actor、`ToolPipeline`（6 步管线）、`SubagentSpawner`、`medal-store`（JSONL 崩溃安全存储 + 内存存储）以及全套零网络确定性回放与恢复分叉测试。
 - **M3 / M3.5（已完成）**：`medal-provider`（3 协议 + 方言开关 + 2026 模型预设：Anthropic `2026-10-21` / Claude 5.6、OpenAI Responses / `gpt-6.3-astra`、OpenAI Chat / `deepseek-flash`）、`medal-sandbox`（工作区防逃逸 + macOS Seatbelt & Linux Bubblewrap `.git` 只读保护 + `NoopSandbox`）、`medal-tools`（7 个强类型 Coding 工具与 `CodingToolpack`）。
-- **M4（下一步：CLI/REPL 组合根与端到端闭环）**：`medal-cli` 配置加载、彩色流式终端渲染、交互式审批、Ctrl-C 优雅打断与会话恢复/分叉。
+- **M4（已完成：CLI/REPL 组合根与端到端闭环）**：
+  - `medal-provider::catalog`：纯解析 `models.dev/api.json`、USD 成本估算器（`ModelPricing`）、协议方言推断与显式目录拉取；
+  - `medal-cli`：四级优先级配置（CLI > `.medal.toml` > `~/.medal/config.toml` > `models.dev` 本地缓存/内置预设）、`models list/sync`、`sessions list/show`、流式终端渲染（含思考分节、审批提示与单轮费用统计）、Ctrl-C 取消当前 Turn 而不退出 REPL、斜杠命令以及全链路 E2E 集成测试。

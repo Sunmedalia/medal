@@ -28,7 +28,7 @@
 | 0 | `medal-protocol` | Pure wire-agnostic types, Strong IDs, Canonical IR, DAG schema (`serde`-only) |
 | 1 | `medal-core` | Port Traits, Functional Core (DAG state, projector, policy, scheduler), Imperative Shell (`AgentRuntime`, subagent spawner) |
 | 2 | `medal-store` | `JsonlSessionStore` (crash-safe append-only log) & `MemorySessionStore` |
-| 2 | `medal-provider` | 3 wire protocols (`Anthropic` 2026-10-21, `OpenAI Responses`, `OpenAI Chat`/DeepSeek) + declarative dialect switches & 2026 model presets |
+| 2 | `medal-provider` | 3 wire protocols (`Anthropic` 2026-10-21, `OpenAI Responses`, `OpenAI Chat`/DeepSeek) + declarative dialect switches + `models.dev` catalog & pricing |
 | 2 | `medal-sandbox` | Workspace path confinement, macOS Seatbelt & Linux Bubblewrap (`bwrap`) with `.git` RO protection, `NoopSandbox` |
 | 2 | `medal-mcp` *(Phase 2)* | MCP stdio / Streamable HTTP `ToolProvider` |
 | 3 | `medal-tools` | Coding toolpack (`read_file`, `write_file`, `edit_file`, `glob`, `grep`, `shell_exec`, `spawn_subagent`) via `TypedTool` |
@@ -48,4 +48,4 @@
 - **M1** *(Done)*: Workspace scaffold + `medal-protocol` + `medal-core` Port Traits & Functional Core.
 - **M2** *(Done)*: Composable `Policy` + graded `PolicyMode` bypass refactor, `medal-core` async `AgentRuntime`, 6-step tool pipeline, `truncation`, `compaction`, `SubagentSpawner`, `medal-store` (`JsonlSessionStore` / `MemorySessionStore`), deterministic replay & resume/fork integration tests.
 - **M3** *(Done)*: `medal-provider` (3-protocol adapters: Anthropic 2026-10-21 / Claude 5.6, OpenAI Responses / GPT-6.3 Astra with stateless `reasoning.encrypted_content`, OpenAI Chat / DeepSeek V4.1 Flash `reasoning_content` preservation, and `ModelPreset`), `medal-sandbox` (canonical workspace path guard + macOS Seatbelt & Linux Bubblewrap `bwrap` with `.git` read-only protection + `NoopSandbox`), `medal-tools` (7 `TypedTool` coding tools + `CodingToolpack`).
-- **M4** *(Next)*: `medal-cli` composition root, streaming REPL, interactive approvals, one-shot mode, E2E tests & README.
+- **M4** *(Done)*: `medal-provider::catalog` (`models.dev/api.json` parser, dialect inference, USD pricing estimator), `medal-cli` composition root (4-tier config precedence, `~/.medal/cache/models.dev.json` cache & `models sync`, streaming REPL with slash commands & Ctrl-C turn interrupt, interactive approvals, one-shot `run`, `sessions list/show`), E2E tests, and updated README.
