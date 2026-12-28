@@ -16,7 +16,7 @@ pub mod path_guard;
 pub mod process;
 pub mod seatbelt;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use medal_core::{ExecutionSandbox, SandboxError};
@@ -29,30 +29,61 @@ pub use seatbelt::{SeatbeltConfig, SeatbeltSandbox, build_seatbelt_profile};
 /// 根据当前宿主平台自动选择最合适的默认 [`ExecutionSandbox`] 实现：
 /// - macOS 且 `/usr/bin/sandbox-exec` 可用时启用 [`SeatbeltSandbox`]；
 /// - Linux 且探测到 `bwrap` 可执行文件时启用 [`BubblewrapSandbox`]；
-/// - 其他环境回退至带严格路径校验的 [`NoopSandbox`]。
+/// - 缺少系统沙箱时返回错误，调用方必须显式选择 [`NoopSandbox`]。
 pub fn default_sandbox_for_platform(
     workspace_root: &Path,
 ) -> Result<Arc<dyn ExecutionSandbox>, SandboxError> {
     #[cfg(target_os = "macos")]
-    {
-        if Path::new("/usr/bin/sandbox-exec").exists() {
-            let sb = SeatbeltSandbox::new(workspace_root, SeatbeltConfig::default())?;
-            return Ok(Arc::new(sb));
-        }
-    }
-
+    let binary = Some(PathBuf::from("/usr/bin/sandbox-exec")).filter(|p| p.is_file());
     #[cfg(target_os = "linux")]
-    {
-        if let Some(bwrap_path) = find_bwrap_binary() {
-            let cfg = BubblewrapConfig {
-                bwrap_path,
-                ..BubblewrapConfig::default()
-            };
-            let sb = BubblewrapSandbox::new(workspace_root, cfg)?;
-            return Ok(Arc::new(sb));
-        }
-    }
+    let binary = find_bwrap_binary();
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let binary = None;
 
-    let noop = NoopSandbox::new(workspace_root)?;
-    Ok(Arc::new(noop))
+    build_platform_sandbox(workspace_root, binary)
+}
+
+fn build_platform_sandbox(
+    workspace_root: &Path,
+    binary: Option<PathBuf>,
+) -> Result<Arc<dyn ExecutionSandbox>, SandboxError> {
+    let unavailable = || SandboxError::Unsupported {
+        message: format!(
+            "OS sandbox unavailable for '{}' on {}. Install bubblewrap on Linux or use sandbox-exec on macOS. Only use --no-sandbox for a trusted workspace.",
+            workspace_root.display(),
+            std::env::consts::OS
+        ),
+    };
+    let Some(path) = binary else {
+        return Err(unavailable());
+    };
+    match std::env::consts::OS {
+        "macos" => Ok(Arc::new(SeatbeltSandbox::new(
+            workspace_root,
+            SeatbeltConfig::default(),
+        )?)),
+        "linux" => Ok(Arc::new(BubblewrapSandbox::new(
+            workspace_root,
+            BubblewrapConfig {
+                bwrap_path: path,
+                ..BubblewrapConfig::default()
+            },
+        )?)),
+        _ => Err(unavailable()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_os_backend_never_falls_back_to_noop() {
+        let ws = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            build_platform_sandbox(ws.path(), None),
+            Err(SandboxError::Unsupported { .. })
+        ));
+        assert!(NoopSandbox::new(ws.path()).is_ok());
+    }
 }

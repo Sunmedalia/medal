@@ -160,7 +160,7 @@ impl SubagentSpawner {
                                 stop_reason,
                             });
                         }
-                        Some(AgentEvent::Error { recoverable: false, message, .. }) => {
+                        Some(AgentEvent::Error { turn_id: Some(_), message, .. } | AgentEvent::Error { recoverable: false, message, .. }) => {
                             let _ = handle.shutdown().await;
                             return Err(CoreError::Config {
                                 message: format!("subagent fatal error: {message}"),

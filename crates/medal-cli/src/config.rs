@@ -163,6 +163,18 @@ pub fn parse_effort(raw: &str) -> Result<ReasoningEffort, CliError> {
     }
 }
 
+pub(crate) fn resolve_session_dir(
+    cli: &Cli,
+    global: Option<&FileConfig>,
+    project: Option<&FileConfig>,
+) -> PathBuf {
+    cli.session_dir
+        .clone()
+        .or_else(|| project.and_then(|cfg| cfg.session_dir.clone()))
+        .or_else(|| global.and_then(|cfg| cfg.session_dir.clone()))
+        .unwrap_or_else(default_session_dir)
+}
+
 /// 按 `CLI > 项目 .medal.toml > 全局 config.toml > 模型目录/内置默认` 合并全部运行配置。
 ///
 /// 设计意图：通过注入 `env_lookup` 闭包读取环境变量，彻底规避单元测试中修改全局环境变量的
@@ -176,16 +188,14 @@ pub fn resolve_config(
     env_lookup: impl Fn(&str) -> Option<String>,
 ) -> Result<ResolvedConfig, CliError> {
     let glob = global_cfg.unwrap_or_default();
-    let proj = project_cfg.unwrap_or_default();
+    // 库调用者与二进制入口使用同一信任边界，显式 --config 也属于用户主动选择。
+    let proj = project_cfg
+        .filter(|_| cli.trust_project_config || cli.config.is_some())
+        .unwrap_or_default();
 
     let workspace_root =
         std::fs::canonicalize(&cli.workspace).unwrap_or_else(|_| cli.workspace.clone());
-    let session_dir = cli
-        .session_dir
-        .clone()
-        .or_else(|| proj.session_dir.clone())
-        .or_else(|| glob.session_dir.clone())
-        .unwrap_or_else(default_session_dir);
+    let session_dir = resolve_session_dir(cli, Some(&glob), Some(&proj));
     let cache_path = default_catalog_cache_path();
 
     let provider_hint = cli
@@ -334,7 +344,7 @@ fn build_effective_catalog_entry(
             display_name: model_id.to_owned(),
             protocol,
             base_url: None,
-            env_vars: default_env_vars_for_protocol(protocol, &inferred_provider),
+            env_vars: Vec::new(),
             capabilities: ProviderCapabilities::default(),
             preserve_reasoning_content: inferred_provider == "deepseek",
             supports_temperature: protocol == WireProtocol::OpenAiChat,
@@ -386,40 +396,54 @@ fn infer_provider_from_model(model_id: &str) -> String {
     }
 }
 
-fn default_env_vars_for_protocol(protocol: WireProtocol, provider_id: &str) -> Vec<String> {
-    if provider_id == "deepseek" {
-        return vec!["DEEPSEEK_API_KEY".to_owned(), "OPENAI_API_KEY".to_owned()];
-    }
-    match protocol {
-        WireProtocol::AnthropicMessages => vec!["ANTHROPIC_API_KEY".to_owned()],
-        WireProtocol::OpenAiResponses => vec!["OPENAI_API_KEY".to_owned()],
-        WireProtocol::OpenAiChat => {
-            vec!["OPENAI_API_KEY".to_owned(), "DEEPSEEK_API_KEY".to_owned()]
-        }
-    }
-}
-
 fn resolve_api_key(
     configured_env: Option<&str>,
     entry: &CatalogModelEntry,
     env_lookup: &impl Fn(&str) -> Option<String>,
 ) -> Option<String> {
-    if let Some(env_name) = configured_env
-        && let Some(val) = env_lookup(env_name).filter(|v| !v.trim().is_empty())
-    {
-        return Some(val);
+    let lookup = |name: &str| env_lookup(name).filter(|v| !v.trim().is_empty());
+    if let Some(name) = configured_env {
+        return lookup(name);
     }
-    for env_name in &entry.env_vars {
-        if let Some(val) = env_lookup(env_name).filter(|v| !v.trim().is_empty()) {
-            return Some(val);
+
+    // 协议兼容不代表共享凭据。官方密钥只用于对应提供商的官方地址。
+    let endpoint = entry
+        .base_url
+        .as_deref()
+        .map(|url| url.trim_end_matches('/'));
+    let key = match entry.provider_id.as_str() {
+        "openai" if matches!(endpoint, None | Some("https://api.openai.com/v1")) => {
+            lookup("OPENAI_API_KEY")
         }
-    }
-    for fallback_env in default_env_vars_for_protocol(entry.protocol, &entry.provider_id) {
-        if let Some(val) = env_lookup(&fallback_env).filter(|v| !v.trim().is_empty()) {
-            return Some(val);
+        "anthropic" if matches!(endpoint, None | Some("https://api.anthropic.com")) => {
+            lookup("ANTHROPIC_API_KEY")
         }
-    }
-    env_lookup("MEDAL_API_KEY").filter(|v| !v.trim().is_empty())
+        "deepseek"
+            if matches!(
+                endpoint,
+                None | Some(
+                    "https://api.deepseek.com"
+                        | "https://api.deepseek.com/v1"
+                        | "https://api.deepseek.com/anthropic"
+                )
+            ) =>
+        {
+            lookup("DEEPSEEK_API_KEY")
+        }
+        "openai" | "anthropic" | "deepseek" => None,
+        _ => {
+            let name = format!(
+                "{}_API_KEY",
+                entry.provider_id.replace('-', "_").to_ascii_uppercase()
+            );
+            if entry.env_vars.contains(&name) {
+                lookup(&name)
+            } else {
+                None
+            }
+        }
+    };
+    key.or_else(|| lookup("MEDAL_API_KEY"))
 }
 
 fn resolve_thinking_config(
@@ -469,6 +493,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let cli = Cli::parse_from([
             "medal",
+            "--trust-project-config",
             "--workspace",
             dir.path().to_str().unwrap(),
             "--model",
@@ -552,7 +577,7 @@ mod tests {
             preserve_reasoning_content = true
         "#;
         let parsed: FileConfig = toml::from_str(toml_raw).unwrap();
-        let cli = Cli::parse_from(["medal"]);
+        let cli = Cli::parse_from(["medal", "--trust-project-config"]);
         let resolved = resolve_config(
             &cli,
             None,

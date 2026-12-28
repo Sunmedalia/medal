@@ -380,12 +380,19 @@ pub fn build_provider_from_catalog_entry(
     api_key: Option<String>,
     base_url_override: Option<String>,
 ) -> Result<Arc<dyn ModelProvider>, CoreError> {
-    let has_custom_base = base_url_override.is_some();
+    // CLI 也会传入目录中的默认地址，只有实际改用网关时才允许无密钥运行。
+    let has_custom_base = base_url_override.as_deref().is_some_and(|url| {
+        default_base_url_for_provider(&entry.provider_id) != Some(url.trim_end_matches('/'))
+    });
     let base_url = base_url_override
         .or_else(|| entry.base_url.clone())
-        .unwrap_or_else(|| {
-            default_base_url_for_protocol(&entry.provider_id, entry.protocol).to_owned()
-        });
+        .or_else(|| default_base_url_for_provider(&entry.provider_id).map(str::to_owned))
+        .ok_or_else(|| CoreError::Config {
+            message: format!(
+                "provider '{}' requires an explicit base_url",
+                entry.provider_id
+            ),
+        })?;
     let cleaned_key = api_key.filter(|k| !k.trim().is_empty());
 
     match entry.protocol {
@@ -593,20 +600,6 @@ fn default_base_url_for_provider(provider_id: &str) -> Option<&'static str> {
     }
 }
 
-const fn default_base_url_for_protocol(provider_id: &str, protocol: WireProtocol) -> &'static str {
-    match protocol {
-        WireProtocol::AnthropicMessages => "https://api.anthropic.com",
-        WireProtocol::OpenAiResponses => "https://api.openai.com/v1",
-        WireProtocol::OpenAiChat => {
-            if matches!(provider_id.as_bytes(), b"deepseek") {
-                "https://api.deepseek.com"
-            } else {
-                "https://api.openai.com/v1"
-            }
-        }
-    }
-}
-
 fn is_local_base_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
     lower.contains("://localhost") || lower.contains("://127.0.0.1") || lower.contains("://[::1]")
@@ -731,6 +724,14 @@ mod tests {
         let astra = catalog.lookup(Some("openai"), "gpt-6.3-astra").unwrap();
         assert_eq!(astra.max_compaction_trigger_tokens, Some(240_000));
         assert!(catalog.list_entries(Some("deepseek")).len() >= 2);
+    }
+
+    #[test]
+    fn unknown_provider_without_endpoint_does_not_default_to_openai() {
+        let catalog =
+            ModelCatalog::from_models_dev_json(r#"{"gateway":{"models":{"model":{}}}}"#).unwrap();
+        let entry = catalog.lookup(Some("gateway"), "model").unwrap();
+        assert!(build_provider_from_catalog_entry(entry, Some("test".to_owned()), None).is_err());
     }
 
     #[test]

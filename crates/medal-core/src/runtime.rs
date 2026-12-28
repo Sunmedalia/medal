@@ -255,24 +255,20 @@ impl AgentRuntime {
         Self::spawn_actor(state, config, deps).await
     }
 
-    /// 从持久化 [`SessionStore`] 恢复已有会话（重建 DAG 状态与最近策略模式）并启动后台 Actor。
+    /// 从持久化 [`SessionStore`] 恢复已有会话（重建 DAG，权限取自当前调用方）并启动后台 Actor。
     pub async fn resume(
         session_id: SessionId,
-        config: RuntimeConfig,
-        mut deps: RuntimeDeps,
+        mut config: RuntimeConfig,
+        deps: RuntimeDeps,
     ) -> Result<(SessionHandle, mpsc::Receiver<AgentEvent>), CoreError> {
         let entries = deps.store.load_entries(&session_id).await?;
         let state = SessionState::from_entries(session_id, entries)?;
 
-        // 恢复活跃分支最近一次审计记录的 PolicyMode，确保断点恢复行为一致。
-        if let Ok(branch) = state.active_branch()
-            && let Some(last_mode) = branch.iter().rev().find_map(|entry| match entry.payload {
-                EntryPayload::PolicyModeChanged { current, .. } => Some(current),
-                _ => None,
-            })
-        {
-            deps.policy.set_mode(last_mode);
-        }
+        // 历史 PolicyModeChanged 只用于审计。投影和压缩必须使用本次 Provider 绑定的模型。
+        config
+            .projection
+            .model_override
+            .get_or_insert_with(|| config.model.clone());
 
         Self::spawn_actor(state, config, deps).await
     }
@@ -346,7 +342,8 @@ impl SessionJournal {
 
 struct ActiveTurn {
     token: CancellationToken,
-    handle: JoinHandle<()>,
+    turn_id: TurnId,
+    handle: JoinHandle<(TokenUsage, StopReason)>,
 }
 
 struct SessionActor {
@@ -409,18 +406,41 @@ impl SessionActor {
                         None => std::future::pending().await,
                     }
                 }, if self.active_turn.is_some() => {
-                    self.active_turn = None;
-                    if let Err(join_err) = res {
-                        self.emit_error(
-                            None,
-                            ErrorCode::Internal,
-                            format!("turn task panicked or aborted: {join_err}"),
-                            true,
-                        ).await;
+                    // 先转为空闲再发布完成事件，订阅方此时即可提交下一轮。
+                    if let Some(turn) = self.active_turn.take() {
+                        self.finish_turn(turn.turn_id, res).await;
                     }
                 }
             }
         }
+    }
+
+    async fn finish_turn(
+        &self,
+        turn_id: TurnId,
+        result: Result<(TokenUsage, StopReason), tokio::task::JoinError>,
+    ) {
+        let (usage, stop_reason) = match result {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                self.emit_error(
+                    Some(turn_id),
+                    ErrorCode::Internal,
+                    format!("turn task panicked or aborted: {err}"),
+                    true,
+                )
+                .await;
+                (TokenUsage::default(), StopReason::Failed)
+            }
+        };
+        let _ = self
+            .event_tx
+            .send(AgentEvent::TurnCompleted {
+                turn_id,
+                usage,
+                stop_reason,
+            })
+            .await;
     }
 
     async fn handle_command(&mut self, cmd: Command) {
@@ -507,7 +527,7 @@ impl SessionActor {
     }
 
     async fn handle_set_policy_mode(&self, mode: PolicyMode) {
-        let previous = self.policy.write().await.set_mode(mode);
+        let previous = self.policy.read().await.mode();
         if let Err(err) = self
             .journal
             .append_payload(EntryPayload::PolicyModeChanged {
@@ -525,6 +545,7 @@ impl SessionActor {
             .await;
             return;
         }
+        self.policy.write().await.set_mode(mode);
         let _ = self
             .event_tx
             .send(AgentEvent::PolicyModeChanged {
@@ -588,11 +609,10 @@ impl SessionActor {
         let runner = TurnRunner::from_actor(self, turn_token.clone());
         let turn_id = TurnId::new();
 
-        let handle = tokio::spawn(async move {
-            runner.execute(turn_id, initial_prompt).await;
-        });
+        let handle = tokio::spawn(runner.execute(turn_id, initial_prompt));
 
         self.active_turn = Some(ActiveTurn {
+            turn_id,
             token: turn_token,
             handle,
         });
@@ -603,7 +623,7 @@ impl SessionActor {
         self.approvals.cancel_all().await;
         if let Some(turn) = self.active_turn.take() {
             turn.token.cancel();
-            let _ = turn.handle.await;
+            self.finish_turn(turn.turn_id, turn.handle.await).await;
         }
     }
 
@@ -674,7 +694,11 @@ impl TurnRunner {
         }
     }
 
-    async fn execute(self, turn_id: TurnId, initial_prompt: Vec<ContentBlock>) {
+    async fn execute(
+        self,
+        turn_id: TurnId,
+        initial_prompt: Vec<ContentBlock>,
+    ) -> (TokenUsage, StopReason) {
         let session_id = self.journal.session_id;
         let span = tracing::info_span!("turn", session_id = %session_id, turn_id = %turn_id);
 
@@ -695,17 +719,10 @@ impl TurnRunner {
                 }
             }
 
-            let _ = self
-                .event_tx
-                .send(AgentEvent::TurnCompleted {
-                    turn_id,
-                    usage: total_usage,
-                    stop_reason,
-                })
-                .await;
+            (total_usage, stop_reason)
         }
         .instrument(span)
-        .await;
+        .await
     }
 
     async fn run_loop(
@@ -715,7 +732,7 @@ impl TurnRunner {
     ) -> (TokenUsage, StopReason) {
         let mut total_usage = TokenUsage::default();
         if !self.run_before_turn_hooks(turn_id).await {
-            return (total_usage, StopReason::EndTurn);
+            return (total_usage, StopReason::Failed);
         }
 
         if let Err(err) = self
@@ -727,7 +744,7 @@ impl TurnRunner {
         {
             self.emit_turn_error(turn_id, ErrorCode::Store, err.to_string())
                 .await;
-            return (total_usage, StopReason::EndTurn);
+            return (total_usage, StopReason::Failed);
         }
 
         for _step in 0..self.config.max_turn_steps.max(1) {
@@ -743,7 +760,7 @@ impl TurnRunner {
                 Err(err) => {
                     let code = map_error_code(&err);
                     self.emit_turn_error(turn_id, code, err.to_string()).await;
-                    return (total_usage, StopReason::EndTurn);
+                    return (total_usage, StopReason::Failed);
                 }
             };
 
@@ -756,13 +773,13 @@ impl TurnRunner {
                     return (total_usage, outcome.stop_reason);
                 }
                 if !self.append_steered_messages(turn_id, steered).await {
-                    return (total_usage, StopReason::EndTurn);
+                    return (total_usage, StopReason::Failed);
                 }
                 continue;
             }
 
             // 执行工具批次（并发只读 + 串行写屏障）
-            let outcomes = match self
+            let (outcomes, failure) = self
                 .pipeline
                 .execute_batches(
                     turn_id,
@@ -770,28 +787,31 @@ impl TurnRunner {
                     &outcome.malformed_inputs,
                     self.cancel.clone(),
                 )
-                .await
-            {
-                Ok(items) => items,
-                Err(CoreError::Cancelled) => return (total_usage, StopReason::Cancelled),
-                Err(err) => {
-                    let code = map_error_code(&err);
-                    self.emit_turn_error(turn_id, code, err.to_string()).await;
-                    return (total_usage, StopReason::EndTurn);
-                }
-            };
+                .await;
 
             // 单写者按确定性顺序持久化审批审计记录与 ToolResults
             if let Err(err) = self.persist_tool_outcomes(turn_id, outcomes).await {
                 self.emit_turn_error(turn_id, ErrorCode::Store, err.to_string())
                     .await;
-                return (total_usage, StopReason::EndTurn);
+                return (total_usage, StopReason::Failed);
+            }
+
+            if let Some(err) = failure {
+                if matches!(err, CoreError::Cancelled) {
+                    return (total_usage, StopReason::Cancelled);
+                }
+                self.emit_turn_error(turn_id, map_error_code(&err), err.to_string())
+                    .await;
+                return (total_usage, StopReason::Failed);
+            }
+            if self.cancel.is_cancelled() {
+                return (total_usage, StopReason::Cancelled);
             }
 
             // 工具结果写完后再追加运行中队列的 Steer 消息，维持合法的 ToolUse -> ToolResult 邻接约束
             let steered = self.drain_steer_messages().await;
             if !self.append_steered_messages(turn_id, steered).await {
-                return (total_usage, StopReason::EndTurn);
+                return (total_usage, StopReason::Failed);
             }
         }
 
@@ -979,8 +999,19 @@ impl TurnRunner {
                 () = self.cancel.cancelled() => return Err((CoreError::Cancelled, acc.emitted_any_delta)),
                 maybe_item = stream.next() => {
                     match maybe_item {
-                        None => break,
+                        None => return Err((CoreError::Provider(ProviderError::StreamCorrupted {
+                            message: "stream ended before Done".to_owned(),
+                        }), acc.emitted_any_delta)),
                         Some(Err(err)) => return Err((CoreError::Provider(err), acc.emitted_any_delta)),
+                        Some(Ok(ModelStreamEvent::Done {stop_reason})) => {
+                            if acc.tool_map.values().any(|call| !call.ended)
+                                || (!acc.tool_map.is_empty() && stop_reason != StopReason::ToolUse) {
+                                return Err((CoreError::Provider(ProviderError::StreamCorrupted {
+                                    message: "stream ended with incomplete tool calls".to_owned(),
+                                }), acc.emitted_any_delta));
+                            }
+                            return Ok(acc.finalize(stop_reason));
+                        }
                         Some(Ok(evt)) => {
                             acc.apply_event(turn_id, evt, &self.event_tx).await;
                         }
@@ -988,8 +1019,6 @@ impl TurnRunner {
                 }
             }
         }
-
-        Ok(acc.finalize())
     }
 
     async fn compact_active_branch(
@@ -1129,6 +1158,7 @@ struct PendingToolCall {
     id: ToolCallId,
     name: String,
     args_buf: String,
+    ended: bool,
 }
 
 #[derive(Default)]
@@ -1140,7 +1170,6 @@ struct StreamAccumulator {
     tool_order: Vec<ToolCallId>,
     tool_map: BTreeMap<ToolCallId, PendingToolCall>,
     usage: TokenUsage,
-    stop_reason: Option<StopReason>,
     emitted_any_delta: bool,
 }
 
@@ -1195,6 +1224,7 @@ impl StreamAccumulator {
                         id: id.clone(),
                         name: name.clone(),
                         args_buf: String::new(),
+                        ended: false,
                     },
                 );
                 let _ = event_tx
@@ -1220,17 +1250,19 @@ impl StreamAccumulator {
                     })
                     .await;
             }
-            ModelStreamEvent::ToolCallEnd { .. } => {}
+            ModelStreamEvent::ToolCallEnd { id } => {
+                if let Some(pending) = self.tool_map.get_mut(&id) {
+                    pending.ended = true;
+                }
+            }
             ModelStreamEvent::Usage(u) => {
                 self.usage.accumulate(&u);
             }
-            ModelStreamEvent::Done { stop_reason } => {
-                self.stop_reason = Some(stop_reason);
-            }
+            ModelStreamEvent::Done { .. } => {} // 由 consume_model_stream 处理
         }
     }
 
-    fn finalize(mut self) -> ModelStepOutcome {
+    fn finalize(mut self, stop_reason: StopReason) -> ModelStepOutcome {
         let mut assistant_blocks = Vec::new();
         if !self.thinking_buf.is_empty() || self.thinking_sig.is_some() || self.redacted_thinking {
             assistant_blocks.push(ContentBlock::Thinking {
@@ -1275,18 +1307,12 @@ impl StreamAccumulator {
             }
         }
 
-        let default_stop = if tool_calls.is_empty() {
-            StopReason::EndTurn
-        } else {
-            StopReason::ToolUse
-        };
-
         ModelStepOutcome {
             assistant_blocks,
             tool_calls,
             malformed_inputs,
             usage: self.usage,
-            stop_reason: self.stop_reason.unwrap_or(default_stop),
+            stop_reason,
         }
     }
 }

@@ -372,7 +372,10 @@ mod tests {
         let outside = tempdir().unwrap();
         std::fs::create_dir_all(ws.path().join(".git")).unwrap();
 
-        let mut cfg = BubblewrapConfig::default();
+        let mut cfg = BubblewrapConfig {
+            extra_writable_paths: vec![],
+            ..BubblewrapConfig::default()
+        };
         if let Some(bin) = find_bwrap_binary() {
             cfg.bwrap_path = bin;
         }
@@ -384,11 +387,10 @@ mod tests {
                     program: "/bin/sh".to_owned(),
                     args: vec![
                         "-c".to_owned(),
-                        format!(
-                            "touch {}/blocked.txt || touch {}/.git/hook",
-                            outside.path().display(),
-                            ws.path().display()
-                        ),
+                        "touch inside.txt && (touch \"$1/blocked.txt\" || touch .git/hook)"
+                            .to_owned(),
+                        "sh".to_owned(),
+                        outside.path().display().to_string(),
                     ],
                     cwd: ws.path().to_path_buf(),
                     env: BTreeMap::new(),
@@ -399,6 +401,9 @@ mod tests {
             )
             .await
             .unwrap();
+        assert!(ws.path().join("inside.txt").exists(), "{}", out.stderr);
+        assert!(!outside.path().join("blocked.txt").exists());
+        assert!(!ws.path().join(".git/hook").exists());
         assert_ne!(out.exit_code, Some(0));
     }
 }

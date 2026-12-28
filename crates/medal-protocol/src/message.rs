@@ -209,6 +209,8 @@ pub enum StopReason {
     Refusal,
     /// 服务端内部多步工具循环触及单轮迭代上限而暂停，需回传上下文由模型续跑（例如 Anthropic `pause_turn`）。
     PauseTurn,
+    /// 本轮因运行时错误而失败，具体错误见对应的 `AgentEvent::Error`。
+    Failed,
     /// 被调用方主动取消或超时中断。
     Cancelled,
 }

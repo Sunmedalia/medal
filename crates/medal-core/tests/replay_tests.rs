@@ -28,9 +28,9 @@ use medal_core::{
     ToolOutput, ToolRegistry, TruncationConfig,
 };
 use medal_protocol::{
-    AgentEvent, ApprovalDecision, CapabilityKind, ConcurrencySafety, EntryPayload, PolicyMode,
-    SessionEntry, SessionId, SessionMeta, StopReason, TokenUsage, ToolCallId, ToolOutputBlock,
-    ToolSpec,
+    AgentEvent, ApprovalDecision, CapabilityKind, ConcurrencySafety, ContentBlock, EntryPayload,
+    PolicyMode, SessionEntry, SessionId, SessionMeta, StopReason, TokenUsage, ToolCallId,
+    ToolOutputBlock, ToolSpec,
 };
 use serde_json::{Value, json};
 use tempfile::tempdir;
@@ -791,16 +791,23 @@ async fn mid_turn_cancellation_aborts_blocked_tool() -> TestResult {
         was_cancelled: Arc::clone(&was_cancelled),
     }))?;
 
-    let provider = Arc::new(ScriptedProvider::new(vec![tool_call_events(vec![(
-        "blk1",
-        "blocking_tool",
-        json!({}),
-    )])?]));
+    reg.register(Arc::new(EchoNamedTool {
+        name: "echo".to_owned(),
+        capability: CapabilityKind::Pure,
+    }))?;
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        tool_call_events(vec![
+            ("before", "echo", json!({})),
+            ("blk1", "blocking_tool", json!({})),
+            ("after", "echo", json!({})),
+        ])?,
+        text_reply("continued"),
+    ]));
 
     let (handle, mut rx) = AgentRuntime::spawn_new(
         RuntimeConfig::new("mock", "sys", "/tmp"),
         base_deps(
-            provider,
+            provider.clone(),
             Arc::new(InMemoryStore::default()),
             reg,
             PolicyEngine::safe_defaults(),
@@ -811,7 +818,8 @@ async fn mid_turn_cancellation_aborts_blocked_tool() -> TestResult {
     handle.prompt("start blocking").await?;
     loop {
         let evt = next_event(&mut rx).await?;
-        if matches!(evt, AgentEvent::ToolStarted { .. }) {
+        if matches!(&evt, AgentEvent::ToolStarted { tool_name, .. } if tool_name == "blocking_tool")
+        {
             handle.cancel().await?;
         }
         if let AgentEvent::TurnCompleted { stop_reason, .. } = evt {
@@ -820,6 +828,26 @@ async fn mid_turn_cancellation_aborts_blocked_tool() -> TestResult {
         }
     }
     assert!(was_cancelled.load(Ordering::SeqCst));
+    handle.prompt("next question").await?;
+    drain_until_turn_done(&mut rx).await?;
+    let requests = provider.recorded_requests().await;
+    let results: Vec<_> = requests[1]
+        .messages
+        .iter()
+        .flat_map(|msg| &msg.content)
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult {
+                tool_use_id,
+                is_error,
+                ..
+            } => Some((tool_use_id.as_str(), *is_error)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        results,
+        [("before", false), ("blk1", true), ("after", true)]
+    );
     handle.shutdown().await?;
     Ok(())
 }
@@ -1146,6 +1174,119 @@ async fn subagent_cascades_parent_cancellation() -> TestResult {
     }
 
     assert!(cascade_cancelled.load(Ordering::SeqCst));
+    handle.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn incomplete_stream_never_commits_partial_messages_or_dispatches_tools() -> TestResult {
+    let start = ModelStreamEvent::ToolCallStart {
+        id: ToolCallId::new("pending")?,
+        name: "mut_tool".to_owned(),
+    };
+    for events in [
+        vec![Ok(ModelStreamEvent::TextDelta("partial".to_owned()))],
+        vec![Ok(start.clone())],
+        vec![
+            Ok(start),
+            Ok(ModelStreamEvent::Done {
+                stop_reason: StopReason::ToolUse,
+            }),
+        ],
+    ] {
+        let provider = Arc::new(ScriptedProvider::new(vec![ScriptedResponse::Events(
+            events,
+        )]));
+        let store = Arc::new(InMemoryStore::default());
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(MutTool))?;
+        let (handle, mut rx) = AgentRuntime::spawn_new(
+            RuntimeConfig::new("mock", "sys", "/tmp"),
+            base_deps(
+                provider,
+                store.clone(),
+                reg,
+                PolicyEngine::new(PolicyConfig::allow_all()),
+            ),
+        )
+        .await?;
+        handle.prompt("start").await?;
+        let seen = drain_until_turn_done(&mut rx).await?;
+        assert!(matches!(
+            seen.last(),
+            Some(AgentEvent::TurnCompleted {
+                stop_reason: StopReason::Failed,
+                ..
+            })
+        ));
+        assert!(
+            !seen
+                .iter()
+                .any(|evt| matches!(evt, AgentEvent::ToolStarted { .. }))
+        );
+        assert_eq!(store.entries(&handle.session_id()).await.len(), 2);
+        handle.shutdown().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn resume_uses_current_model_and_policy_instead_of_historical_mode() -> TestResult {
+    let store = Arc::new(InMemoryStore::default());
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        tool_call_events(vec![("write", "mut_tool", json!({}))])?,
+        text_reply("finished"),
+    ]));
+    let deps = |registry| {
+        base_deps(
+            provider.clone(),
+            store.clone(),
+            registry,
+            PolicyEngine::safe_defaults(),
+        )
+    };
+    let (first, mut rx) = AgentRuntime::spawn_new(
+        RuntimeConfig::new("old", "sys", "/tmp"),
+        deps(ToolRegistry::new()),
+    )
+    .await?;
+    first.set_policy_mode(PolicyMode::AutoEdit).await?;
+    assert!(matches!(
+        next_event(&mut rx).await?,
+        AgentEvent::SessionReady { .. }
+    ));
+    assert!(matches!(
+        next_event(&mut rx).await?,
+        AgentEvent::PolicyModeChanged { .. }
+    ));
+    first.shutdown().await?;
+
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(MutTool))?;
+    let (handle, mut rx) = AgentRuntime::resume(
+        first.session_id(),
+        RuntimeConfig::new("new", "sys", "/tmp"),
+        deps(reg),
+    )
+    .await?;
+    handle.prompt("write").await?;
+    let mut asked = false;
+    loop {
+        match next_event(&mut rx).await? {
+            AgentEvent::ApprovalRequested { call_id, .. } => {
+                asked = true;
+                handle
+                    .approve_tool(call_id, ApprovalDecision::Deny { reason: None })
+                    .await?;
+            }
+            AgentEvent::TurnCompleted { .. } => break,
+            _ => {}
+        }
+    }
+    assert!(asked);
+    let requests = provider.recorded_requests().await;
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|req| req.model == "new"));
     handle.shutdown().await?;
     Ok(())
 }

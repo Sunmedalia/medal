@@ -179,4 +179,4 @@ cargo doc --workspace --no-deps --open
 - **M3 / M3.5（已完成）**：`medal-provider`（3 协议 + 方言开关 + 2026 模型预设：Anthropic `2026-10-21` / Claude 5.6、OpenAI Responses / `gpt-6.3-astra`、OpenAI Chat / `deepseek-flash`）、`medal-sandbox`（工作区防逃逸 + macOS Seatbelt & Linux Bubblewrap `.git` 只读保护 + `NoopSandbox`）、`medal-tools`（7 个强类型 Coding 工具与 `CodingToolpack`）。
 - **M4（已完成：CLI/REPL 组合根与端到端闭环）**：
   - `medal-provider::catalog`：纯解析 `models.dev/api.json`、USD 成本估算器（`ModelPricing`）、协议方言推断与显式目录拉取；
-  - `medal-cli`：四级优先级配置（CLI > `.medal.toml` > `~/.medal/config.toml` > `models.dev` 本地缓存/内置预设）、`models list/sync`、`sessions list/show`、流式终端渲染（含思考分节、审批提示与单轮费用统计）、Ctrl-C 取消当前 Turn 而不退出 REPL、斜杠命令以及全链路 E2E 集成测试。
+  - `medal-cli`：四级优先级配置（CLI > 通过 `--trust-project-config` 启用的 `.medal.toml` > `~/.medal/config.toml` > `models.dev` 本地缓存/内置预设）、`models list/sync`、`sessions list/show`、流式终端渲染（含思考分节、审批提示与单轮费用统计）、Ctrl-C 取消当前 Turn 而不退出 REPL、斜杠命令以及全链路 E2E 集成测试。

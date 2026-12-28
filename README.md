@@ -48,6 +48,12 @@ cargo run -p medal-cli -- models sync
 
 ### 2. 配置密钥并运行 Coding Agent
 
+默认启用 OS 沙箱。Linux 需要安装 Bubblewrap（`bwrap`），macOS 需要 `/usr/bin/sandbox-exec`。缺少后端时会话启动失败。仅在信任工作区并接受进程不受 OS 沙箱约束时使用 `--no-sandbox`。
+
+各厂商的 API Key 只会自动用于对应的官方地址。自建网关可以在受信任配置中设置 `api_key_env`，指定使用哪个环境变量。指定后不会回退到其他密钥。未指定时，`MEDAL_API_KEY` 是通用备用密钥，请仅在目标地址可信时设置。
+
+`medal run` 在鉴权失败、模型流提前结束或其他运行时错误时返回非零退出码。REPL 会报告本轮错误并继续等待输入。Shell 的标准输出和标准错误各保留最多 1 MiB 原始数据，超限保留首尾并标注省略字节数。
+
 ```bash
 # Anthropic Claude 5.6（默认模型 claude-sonnet-5-6）
 export ANTHROPIC_API_KEY="sk-ant-..."
@@ -75,11 +81,15 @@ cargo run -p medal-cli -- sessions show <SESSION_ID>
 cargo run -p medal-cli -- --resume <SESSION_ID> --fork <ENTRY_ID>
 ```
 
+恢复时默认使用会话创建时的模型，可通过 `--model` 切换。权限由本次启动的配置决定，历史 `/mode` 变更仅供审计。取消工具后，未完成的调用会记录为错误结果，重试前应检查已产生的副作用。
+
 交互式 REPL 内支持的斜杠命令：`/help`、`/status`、`/mode <name>`、`/compact [focus]`、`/fork <entry_id>`、`/sessions`、`/exit`。
 
 ### 4. 可选配置文件（`~/.medal/config.toml` 或 `<workspace>/.medal.toml`）
 
-优先级顺序：**CLI 参数 > 项目 `.medal.toml` > 全局 `~/.medal/config.toml` > `models.dev` 缓存 > 内置预设**。
+默认忽略工作区 `.medal.toml`。检查文件后可用 `medal --trust-project-config` 为本次运行启用项目配置。该文件能指定模型服务地址、凭据来源、审批规则和沙箱开关。也可以使用 `--config <path>` 单独加载指定配置文件。
+
+优先级顺序：**CLI 参数 > 已信任的项目 `.medal.toml` > 全局 `~/.medal/config.toml` > `models.dev` 缓存 > 内置预设**。
 
 ```toml
 model = "claude-sonnet-5-6"

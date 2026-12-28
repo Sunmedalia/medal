@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use medal_core::{
     AgentRuntime, CompactionStrategy, ExecutionSandbox, HeuristicTokenEstimator, ModelCompactor,
-    ModelProvider, PolicyConfig, PolicyEngine, ProjectionConfig, ProtectedPathPolicy,
+    ModelProvider, PolicyConfig, PolicyEngine, ProjectionConfig, ProtectedPathPolicy, RulePolicy,
     RuntimeConfig, RuntimeDeps, SessionHandle, SessionStore, ShellPrefixPolicy, SubagentSpawner,
     TokenEstimator, ToolRegistry, TruncationConfig,
 };
@@ -61,12 +61,11 @@ pub fn build_sandbox(cfg: &ResolvedConfig) -> Result<Arc<dyn ExecutionSandbox>, 
 
 /// 组装默认权限策略引擎：安全基线 + `.env`/私钥硬写保护 + 常见开发只读命令白名单 + 用户规则。
 pub fn build_policy_engine(cfg: &ResolvedConfig) -> PolicyEngine {
-    let mut policy_cfg = PolicyConfig::safe_defaults();
-    policy_cfg.rules.extend(cfg.policy_rules.clone());
-
-    let mut engine = PolicyEngine::new(policy_cfg).with_mode(cfg.policy_mode);
+    let mut engine = PolicyEngine::new(PolicyConfig::safe_defaults()).with_mode(cfg.policy_mode);
     engine.prepend_policy(Arc::new(ProtectedPathPolicy::default_write_protection()));
     engine.prepend_policy(Arc::new(ShellPrefixPolicy::safe_dev_defaults()));
+    // 显式 Ask / Allow 优先于内置白名单和能力默认值，Deny / HardDeny 仍全链路优先。
+    engine.prepend_policy(Arc::new(RulePolicy::new(cfg.policy_rules.clone())));
     engine
 }
 
@@ -138,7 +137,7 @@ async fn build_runtime_bundle(
     let default_tool_timeout = Duration::from_secs(120);
 
     let spawner = SubagentSpawner {
-        base_model: cfg.model_id.clone(),
+        base_model: cfg.catalog_entry.model_id.clone(),
         workspace_root: cfg.workspace_root.clone(),
         provider: Arc::clone(&provider),
         store: subagent_store,
@@ -163,6 +162,7 @@ async fn build_runtime_bundle(
         workspace_root: cfg.workspace_root.clone(),
         budget: cfg.budget,
         projection: ProjectionConfig {
+            model_override: Some(cfg.catalog_entry.model_id.clone()),
             max_tokens: cfg.max_tokens,
             thinking: cfg.thinking.clone(),
             cache_ttl: cfg.cache_ttl,

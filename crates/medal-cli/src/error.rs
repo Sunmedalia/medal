@@ -27,6 +27,9 @@ pub enum CliError {
     /// TOML 配置、`SessionId` / `EntryId` 或命令行子参数解析失败。
     #[error("parse error: {0}")]
     Parse(String),
+    /// 运行时已输出具体错误，本轮未成功完成。
+    #[error("turn failed")]
+    TurnFailed,
     /// 当前操作被用户主动中断。
     #[error("interrupted by user")]
     Interrupted,

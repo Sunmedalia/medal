@@ -85,6 +85,9 @@ pub async fn run_oneshot<W: Write>(
     wired.handle.prompt(prompt).await?;
     let stop_reason = drive_turn(&wired.handle, &mut wired.events, renderer, approval).await?;
     let _ = wired.handle.shutdown().await;
+    if stop_reason == StopReason::Failed {
+        return Err(CliError::TurnFailed);
+    }
     Ok(stop_reason)
 }
 

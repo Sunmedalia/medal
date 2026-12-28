@@ -25,7 +25,7 @@ use crate::repl::{ApprovalHandler, run_oneshot, run_repl};
 use crate::wiring::{build_provider, spawn_wired_session};
 
 /// CLI 应用统一主入口，供二进制 `main.rs` 与集成测试调用。
-pub async fn run_cli(cli: Cli) -> Result<(), CliError> {
+pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
     let use_color =
         !cli.no_color && std::env::var_os("NO_COLOR").is_none() && io::stdout().is_terminal();
 
@@ -38,13 +38,43 @@ pub async fn run_cli(cli: Cli) -> Result<(), CliError> {
         })?;
         (None, Some(loaded))
     } else {
-        let glob = load_toml_file(&default_global_config_path())?;
-        let proj = load_toml_file(&cli.workspace.join(".medal.toml"))?;
+        // HOME 缺失时默认目录会落到当前工作区，不能将其中的文件当成全局配置。
+        let global_path = default_global_config_path();
+        let glob = if global_path.is_absolute() {
+            load_toml_file(&global_path)?
+        } else {
+            None
+        };
+        let proj = if cli.trust_project_config {
+            load_toml_file(&cli.workspace.join(".medal.toml"))?
+        } else {
+            None
+        };
         (glob, proj)
     };
 
+    // 先确定恢复所用模型，再一次性解析 Provider、密钥、价格和预算。
+    let resume_id = parse_optional_id::<SessionId>(cli.resume.as_deref(), "session_id")?;
+    if let Some(sid) = resume_id
+        && cli.model.is_none()
+        && matches!(cli.command, None | Some(CliCommand::Run { .. }))
+    {
+        let dir = config::resolve_session_dir(&cli, global_cfg.as_ref(), project_cfg.as_ref());
+        let entries = JsonlSessionStore::new(dir).load_entries(&sid).await?;
+        let Some(EntryPayload::SessionCreated { model, .. }) = entries.first().map(|e| &e.payload)
+        else {
+            return Err(CliError::Config(format!(
+                "missing session root for '{sid}'"
+            )));
+        };
+        cli.model = Some(model.clone());
+    }
     let cache_path = default_catalog_cache_path();
-    let catalog = load_merged_catalog(&cache_path);
+    let catalog = if cache_path.is_absolute() {
+        load_merged_catalog(&cache_path)
+    } else {
+        medal_provider::ModelCatalog::builtin()
+    };
     let resolved = resolve_config(&cli, global_cfg, project_cfg, &catalog, use_color, |name| {
         std::env::var(name).ok()
     })?;
@@ -64,7 +94,6 @@ pub async fn run_cli(cli: Cli) -> Result<(), CliError> {
             prompt,
             auto_approve,
         }) => {
-            let resume_id = parse_optional_id::<SessionId>(cli.resume.as_deref(), "session_id")?;
             let fork_id = parse_optional_id::<EntryId>(cli.fork.as_deref(), "entry_id")?;
             let provider = build_provider(&resolved)?;
             let wired = spawn_wired_session(&resolved, provider, resume_id, fork_id).await?;
@@ -85,7 +114,6 @@ pub async fn run_cli(cli: Cli) -> Result<(), CliError> {
             Ok(())
         }
         None => {
-            let resume_id = parse_optional_id::<SessionId>(cli.resume.as_deref(), "session_id")?;
             let fork_id = parse_optional_id::<EntryId>(cli.fork.as_deref(), "entry_id")?;
             let provider = build_provider(&resolved)?;
             let wired = spawn_wired_session(&resolved, provider, resume_id, fork_id).await?;

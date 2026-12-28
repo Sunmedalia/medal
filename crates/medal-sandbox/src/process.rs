@@ -1,5 +1,6 @@
 //! 跨平台子进程托管运行器：并发排空 `stdout`/`stderr` 防管道死锁，并支持超时与取消强杀。
 
+use std::collections::VecDeque;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -70,6 +71,9 @@ pub(crate) async fn run_command(
     }
 }
 
+// 每条管道分别限制原始字节数，超过上限仍持续排空，避免子进程阻塞。
+const PIPE_LIMIT: usize = 1024 * 1024;
+
 fn spawn_pipe_reader<R>(maybe_pipe: Option<R>) -> JoinHandle<String>
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -78,12 +82,28 @@ where
         let Some(mut pipe) = maybe_pipe else {
             return String::new();
         };
-        let mut buf = Vec::new();
-        if pipe.read_to_end(&mut buf).await.is_ok() {
-            String::from_utf8_lossy(&buf).into_owned()
-        } else {
-            String::new()
+        let mut head = Vec::new();
+        let mut tail = VecDeque::<u8>::new();
+        let mut chunk = [0_u8; 8192];
+        let mut dropped = 0_usize;
+        while let Ok(n) = pipe.read(&mut chunk).await {
+            if n == 0 {
+                break;
+            }
+            let take = n.min(PIPE_LIMIT / 2 - head.len());
+            head.extend_from_slice(&chunk[..take]);
+            let excess = (tail.len() + n - take).saturating_sub(PIPE_LIMIT / 2);
+            tail.drain(..excess);
+            dropped = dropped.saturating_add(excess);
+            tail.extend(&chunk[take..n]);
         }
+        if dropped > 0 {
+            head.extend_from_slice(
+                format!("\n[pipe truncated: {dropped} bytes omitted]\n").as_bytes(),
+            );
+        }
+        head.extend(tail);
+        String::from_utf8_lossy(&head).into_owned()
     })
 }
 
@@ -98,5 +118,23 @@ async fn collect_reader_bounded(mut task: JoinHandle<String>) -> String {
     } else {
         task.abort();
         String::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn drains_large_pipe_and_keeps_both_ends() {
+        let mut input = vec![b'x'; 3 * PIPE_LIMIT];
+        input[0] = b'A';
+        input[3 * PIPE_LIMIT - 1] = b'Z';
+        let output = spawn_pipe_reader(Some(std::io::Cursor::new(input)))
+            .await
+            .unwrap();
+        assert!(output.starts_with('A') && output.ends_with('Z'));
+        assert!(output.contains("[pipe truncated: 2097152 bytes omitted]"));
+        assert!(output.len() < PIPE_LIMIT + 100);
     }
 }

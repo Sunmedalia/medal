@@ -9,7 +9,7 @@ use medal_protocol::{ContentBlock, EntryPayload, Message, SessionEntry, ToolOutp
 use tokio_util::sync::CancellationToken;
 
 use crate::context::{HeuristicTokenEstimator, TokenEstimator};
-use crate::error::CoreError;
+use crate::error::{CoreError, ProviderError};
 use crate::ports::{
     CacheTtl, CompactionRequest, CompactionResult, CompactionStrategy, ModelProvider, ModelRequest,
     ModelStreamEvent, ThinkingConfig,
@@ -143,7 +143,10 @@ impl CompactionStrategy for ModelCompactor {
                 maybe_item = stream.next() => {
                     match maybe_item {
                         Some(Ok(ModelStreamEvent::TextDelta(delta))) => summary.push_str(&delta),
-                        Some(Ok(ModelStreamEvent::Done { .. })) | None => break,
+                        Some(Ok(ModelStreamEvent::Done { .. })) => break,
+                        None => return Err(CoreError::Provider(ProviderError::StreamCorrupted {
+                            message: "compaction stream ended before Done".to_owned(),
+                        })),
                         Some(Ok(_)) => {}
                         Some(Err(err)) => return Err(CoreError::Provider(err)),
                     }
@@ -152,6 +155,11 @@ impl CompactionStrategy for ModelCompactor {
         }
 
         let trimmed = summary.trim().to_owned();
+        if trimmed.is_empty() {
+            return Err(CoreError::Provider(ProviderError::StreamCorrupted {
+                message: "empty compaction summary".to_owned(),
+            }));
+        }
         let estimated_tokens = self.estimator.estimate_text(&trimmed);
         Ok(CompactionResult {
             summary: trimmed,

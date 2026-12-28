@@ -8,7 +8,7 @@
 //!    [`StoreError::CorruptedLog`]，绝不静默丢弃历史数据。
 
 use std::collections::HashMap;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, SeekFrom};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use medal_core::{SessionStore, StoreError};
 use medal_protocol::{SessionEntry, SessionId, SessionMeta};
 use tokio::fs::{self, OpenOptions};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 
 use crate::{build_session_meta, sort_sessions_desc};
@@ -63,47 +63,68 @@ impl JsonlSessionStore {
         )
     }
 
+    // 返回可恢复的记录及完整前缀字节数。按字节分行，允许断电发生在 UTF-8 字符内部。
     fn parse_jsonl(
         &self,
         session_id: &SessionId,
-        raw: &str,
-    ) -> Result<Vec<SessionEntry>, StoreError> {
-        // 保留原始 1-indexed 行号，便于 CorruptedLog 精准报错定位
-        let non_empty: Vec<(usize, &str)> = raw
-            .lines()
-            .enumerate()
-            .filter_map(|(idx, line)| {
-                let trimmed = line.trim();
-                (!trimmed.is_empty()).then_some((idx + 1, trimmed))
-            })
-            .collect();
-
-        let total = non_empty.len();
-        let mut entries = Vec::with_capacity(total);
-
-        for (pos, (line_no, line)) in non_empty.into_iter().enumerate() {
-            match serde_json::from_str::<SessionEntry>(line) {
-                Ok(entry) => entries.push(entry),
-                Err(err) => {
-                    let is_last = pos + 1 == total;
-                    if is_last && self.recover_truncated_tail {
-                        tracing::warn!(
-                            session_id = %session_id,
-                            line = line_no,
-                            error = %err,
-                            "ignoring truncated trailing JSONL record during session recovery"
-                        );
+        raw: &[u8],
+    ) -> Result<(Vec<SessionEntry>, usize), StoreError> {
+        let mut entries = Vec::new();
+        let mut offset = 0;
+        for (idx, line) in raw.split_inclusive(|b| *b == b'\n').enumerate() {
+            if !line.iter().all(u8::is_ascii_whitespace) {
+                match serde_json::from_slice::<SessionEntry>(line) {
+                    Ok(entry) => entries.push(entry),
+                    Err(err)
+                        if self.recover_truncated_tail
+                            && !line.ends_with(b"\n")
+                            && err.is_eof() =>
+                    {
+                        tracing::warn!(%session_id, line = idx + 1, error = %err,
+                            "ignoring truncated trailing JSONL record during session recovery");
                         break;
                     }
-                    return Err(StoreError::CorruptedLog {
-                        line: line_no,
-                        message: err.to_string(),
-                    });
+                    Err(err) => {
+                        return Err(StoreError::CorruptedLog {
+                            line: idx + 1,
+                            message: err.to_string(),
+                        });
+                    }
                 }
             }
+            offset += line.len();
+        }
+        Ok((entries, offset))
+    }
+
+    // 在同一会话写锁下修复尾部。正常路径只检查最后一个字节，纯读取永不修改日志。
+    async fn prepare_append(
+        &self,
+        file: &mut fs::File,
+        session_id: &SessionId,
+    ) -> Result<(), StoreError> {
+        let io_error = |err: std::io::Error| StoreError::Io {
+            message: format!("failed to prepare session '{session_id}' for append: {err}"),
+        };
+        if file.metadata().await.map_err(io_error)?.len() == 0 {
+            return Ok(());
+        }
+        file.seek(SeekFrom::End(-1)).await.map_err(io_error)?;
+        if file.read_u8().await.map_err(io_error)? == b'\n' {
+            return Ok(());
         }
 
-        Ok(entries)
+        file.rewind().await.map_err(io_error)?;
+        let mut raw = Vec::new();
+        file.read_to_end(&mut raw).await.map_err(io_error)?;
+        let (_, valid_len) = self.parse_jsonl(session_id, &raw)?;
+        if valid_len < raw.len() {
+            file.set_len(valid_len as u64).await.map_err(io_error)?;
+        } else {
+            // 最后一条 JSON 已完整写入，只缺换行符。
+            file.write_all(b"\n").await.map_err(io_error)?;
+        }
+        Ok(())
     }
 }
 
@@ -131,6 +152,7 @@ impl SessionStore for JsonlSessionStore {
         let path = self.session_file_path(session_id);
         let mut file = OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .open(&path)
             .await
@@ -138,6 +160,7 @@ impl SessionStore for JsonlSessionStore {
                 message: format!("failed to open '{}': {err}", path.display()),
             })?;
 
+        self.prepare_append(&mut file, session_id).await?;
         file.write_all(serialized.as_bytes())
             .await
             .map_err(|err| StoreError::Io {
@@ -158,7 +181,7 @@ impl SessionStore for JsonlSessionStore {
         let _guard = session_lock.lock().await;
 
         let path = self.session_file_path(session_id);
-        let raw = match fs::read_to_string(&path).await {
+        let raw = match fs::read(&path).await {
             Ok(content) => content,
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 return Err(StoreError::SessionNotFound(*session_id));
@@ -171,6 +194,7 @@ impl SessionStore for JsonlSessionStore {
         };
 
         self.parse_jsonl(session_id, &raw)
+            .map(|(entries, _)| entries)
     }
 
     async fn list_sessions(&self) -> Result<Vec<SessionMeta>, StoreError> {
@@ -302,6 +326,26 @@ mod tests {
             strict_store.load_entries(&sid).await,
             Err(StoreError::CorruptedLog { line: 2, .. })
         ));
+
+        assert!(strict_store.append(&sid, &e2).await.is_err());
+        store.append(&sid, &e2).await.unwrap();
+        assert_eq!(
+            strict_store.load_entries(&sid).await.unwrap(),
+            vec![e1.clone(), e2.clone()]
+        );
+
+        let valid = serde_json::to_vec(&e1).unwrap();
+        let mut broken = valid.clone();
+        broken.extend_from_slice(b"\n{\"schema_version\":1,\"id\":\"\xe4\xb8");
+        for input in [valid, broken] {
+            fs::write(&path, input).await.unwrap();
+            assert_eq!(store.load_entries(&sid).await.unwrap(), vec![e1.clone()]);
+            store.append(&sid, &e2).await.unwrap();
+            assert_eq!(
+                strict_store.load_entries(&sid).await.unwrap(),
+                vec![e1.clone(), e2.clone()]
+            );
+        }
 
         // 中间行损坏即使开启尾部恢复也必须报错
         let mut with_middle_corruption = serde_json::to_string(&e1).unwrap();

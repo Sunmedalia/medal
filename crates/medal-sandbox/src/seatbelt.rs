@@ -179,6 +179,7 @@ impl ExecutionSandbox for SeatbeltSandbox {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "macos")]
     use tempfile::tempdir;
 
     use super::*;
@@ -210,12 +211,21 @@ mod tests {
         assert!(!with_net.contains("(deny network-bind)"));
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "macOS Seatbelt cannot nest inside an outer sandbox"]
     fn live_seatbelt_blocks_writes_outside_workspace() {
         let ws = tempdir().unwrap();
         let outside = tempdir().unwrap();
-        let sb = SeatbeltSandbox::new(ws.path(), SeatbeltConfig::default()).unwrap();
+        // 测试的工作区和外部目录都位于系统临时目录，不能额外放行其共同父目录。
+        let sb = SeatbeltSandbox::new(
+            ws.path(),
+            SeatbeltConfig {
+                extra_writable_paths: vec![],
+                ..SeatbeltConfig::default()
+            },
+        )
+        .unwrap();
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -227,7 +237,9 @@ mod tests {
                     program: "/bin/sh".to_owned(),
                     args: vec![
                         "-c".to_owned(),
-                        format!("touch {}/blocked.txt", outside.path().display()),
+                        "touch inside.txt && touch \"$1/blocked.txt\"".to_owned(),
+                        "sh".to_owned(),
+                        outside.path().display().to_string(),
                     ],
                     cwd: ws.path().to_path_buf(),
                     env: std::collections::BTreeMap::new(),
@@ -237,6 +249,8 @@ mod tests {
                 CancellationToken::new(),
             ))
             .unwrap();
+        assert!(ws.path().join("inside.txt").exists(), "{}", out.stderr);
+        assert!(!outside.path().join("blocked.txt").exists());
         assert_ne!(out.exit_code, Some(0));
     }
 }

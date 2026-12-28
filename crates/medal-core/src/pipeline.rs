@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures::future::try_join_all;
+use futures::future::join_all;
 use medal_protocol::{
     AgentEvent, ApprovalDecision, ContentBlock, PolicyDecision, SessionId, ToolCall, ToolCallId,
     ToolSpec, TurnId,
@@ -147,41 +147,55 @@ impl ToolPipeline {
         calls: Vec<ToolCall>,
         malformed_inputs: &MalformedInputMap,
         cancel: CancellationToken,
-    ) -> Result<Vec<ToolCallOutcome>, CoreError> {
-        let batches = partition_tool_calls(calls, &self.registry);
-        let mut outcomes = Vec::new();
-
-        for batch in batches {
-            if cancel.is_cancelled() {
-                return Err(CoreError::Cancelled);
-            }
-            match batch {
-                ExecutionBatch::Serial(call) => {
-                    let pre_err = malformed_inputs.get(&call.id).cloned();
-                    let outcome = self
-                        .execute_call(turn_id, call, pre_err, cancel.clone())
-                        .await?;
-                    outcomes.push(outcome);
+    ) -> (Vec<ToolCallOutcome>, Option<CoreError>) {
+        // AssistantMessage 已提交，每个调用都必须有配对结果，包括取消时尚未开始的批次。
+        let mut outcomes = Vec::with_capacity(calls.len());
+        let mut failure = None;
+        let batch_cancel = cancel.child_token();
+        for batch in partition_tool_calls(calls, &self.registry) {
+            let calls = match batch {
+                ExecutionBatch::Serial(call) => vec![call],
+                ExecutionBatch::Parallel(calls) => calls,
+            };
+            let results = join_all(calls.into_iter().map(|call| {
+                let token = batch_cancel.clone();
+                async move {
+                    let id = call.id.clone();
+                    let result = if token.is_cancelled() {
+                        Err(CoreError::Cancelled)
+                    } else {
+                        let pre_err = malformed_inputs.get(&id).cloned();
+                        self.execute_call(turn_id, call, pre_err, token.clone())
+                            .await
+                    };
+                    if result.is_err() {
+                        token.cancel();
+                    }
+                    (id, result)
                 }
-                ExecutionBatch::Parallel(batch_calls) => {
-                    let batch_cancel = cancel.child_token();
-                    let futs = batch_calls.into_iter().map(|call| {
-                        let pre_err = malformed_inputs.get(&call.id).cloned();
-                        self.execute_call(turn_id, call, pre_err, batch_cancel.clone())
-                    });
-                    match try_join_all(futs).await {
-                        Ok(batch_outcomes) => outcomes.extend(batch_outcomes),
-                        Err(err) => {
-                            // 任一并行分支发生不可恢复错误或取消时，立即级联取消同批兄弟任务。
-                            batch_cancel.cancel();
-                            return Err(err);
+            }))
+            .await;
+
+            for (id, result) in results {
+                match result {
+                    Ok(outcome) => outcomes.push(outcome),
+                    Err(err) => {
+                        // 兄弟任务的级联取消不能掩盖最初的执行错误。
+                        if matches!(failure, None | Some(CoreError::Cancelled)) {
+                            failure = Some(err);
                         }
+                        outcomes.push(ToolCallOutcome {
+                            result_block: ContentBlock::tool_result_text(
+                                id.clone(), "Tool call interrupted or skipped. Verify side effects before retrying.", true,
+                            ),
+                            call_id: id,
+                            approval_record: None,
+                        });
                     }
                 }
             }
         }
-
-        Ok(outcomes)
+        (outcomes, failure)
     }
 
     async fn execute_call(
@@ -248,9 +262,26 @@ impl ToolPipeline {
                 })
                 .await;
 
-            let raw_output = self
-                .invoke_tool_with_progress(turn_id, &call.id, tool.as_ref(), input, cancel)
-                .await?;
+            let raw_output = match self
+                .invoke_tool_with_progress(turn_id, &call.id, tool.as_ref(), input, cancel.clone())
+                .await
+            {
+                Ok(output) => output,
+                Err(CoreError::Cancelled) if cancel.is_cancelled() => {
+                    return self
+                        .finish_outcome(
+                            turn_id,
+                            &call.id,
+                            &spec.name,
+                            ToolOutput::error(
+                                "Tool call cancelled. Verify side effects before retrying.",
+                            ),
+                            approval_record,
+                        )
+                        .await;
+                }
+                Err(err) => return Err(err),
+            };
 
             // 步骤 6：大输出截断落盘保护 + PostToolUse 钩子
             let truncated = truncate_tool_output(raw_output, &call.id, &self.truncation).await;

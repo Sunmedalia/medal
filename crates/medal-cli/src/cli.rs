@@ -73,6 +73,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub config: Option<PathBuf>,
 
+    /// 本次运行信任工作区 .medal.toml（可更改服务地址、凭据来源与执行权限）。
+    #[arg(long, global = true, conflicts_with = "config")]
+    pub trust_project_config: bool,
+
     /// 模型提供商标识（例如 `anthropic`、`openai`、`deepseek`、`openrouter`）。
     #[arg(long, global = true, env = "MEDAL_PROVIDER")]
     pub provider: Option<String>,
