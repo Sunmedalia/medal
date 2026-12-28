@@ -45,10 +45,11 @@ pub use policy::{
     ShellPrefixPolicy, glob_match,
 };
 pub use ports::{
-    BoxStream, CommandOutput, CommandSpec, CompactionRequest, CompactionResult, CompactionStrategy,
-    ExecutionSandbox, Hook, ModelProvider, ModelRequest, ModelStreamEvent, PathAccess,
-    PostToolHookAction, ProgressSender, ProviderCapabilities, SessionStore, ThinkingConfig, Tool,
-    ToolContext, ToolHookAction, ToolHookContext, ToolOutput, ToolProvider, TurnHookAction,
+    BoxStream, CacheTtl, CommandOutput, CommandSpec, CompactionRequest, CompactionResult,
+    CompactionStrategy, ExecutionSandbox, Hook, ModelProvider, ModelRequest, ModelStreamEvent,
+    PathAccess, PostToolHookAction, ProgressSender, ProviderCapabilities, ReasoningEffort,
+    SessionStore, ThinkingConfig, ThinkingDisplay, ThinkingMode, Tool, ToolContext, ToolHookAction,
+    ToolHookContext, ToolOutput, ToolProvider, TurnHookAction,
 };
 pub use runtime::{AgentRuntime, RuntimeConfig, RuntimeDeps, SessionHandle};
 pub use scheduler::{ExecutionBatch, partition_tool_calls};

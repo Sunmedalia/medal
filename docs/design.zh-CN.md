@@ -50,7 +50,7 @@ Layer 0（纯协议层）   : medal-protocol（仅 serde/uuid/thiserror，零 to
 ```
 
 - **为什么 `medal-tools` 不直接依赖 `medal-sandbox`？**  
-  因为 `medal-core` 定义了 `ExecutionSandbox` Port Trait，`medal-tools`（如 `shell_exec`、`read_file`）只通过 `ToolContext.sandbox` 面向接口编程，具体的 macOS Seatbelt / Linux Landlock / 测试用 `NoopSandbox` 在最外层 `medal-cli` 装配注入。这样任意工具在单测中都可以零成本替换沙箱。
+  因为 `medal-core` 定义了 `ExecutionSandbox` Port Trait，`medal-tools`（如 `shell_exec`、`read_file`）只通过 `ToolContext.sandbox` 面向接口编程，具体的 macOS Seatbelt / Linux Bubblewrap（`bwrap`）/ 测试用 `NoopSandbox` 在最外层 `medal-cli` 装配注入。这样任意工具在单测中都可以零成本替换沙箱。
 - **为什么 `medal-protocol` 独立成最底层 Crate？**  
   它不引入 `tokio`、`reqwest` 等重型运行时依赖，未来无论是写轻量 SDK、WASM 前端，还是跨进程 RPC 网关，都可以直接复用协议数据结构。
 
@@ -148,6 +148,18 @@ Layer 0（纯协议层）   : medal-protocol（仅 serde/uuid/thiserror，零 to
 16. 集成回放测试：[replay_tests.rs](../crates/medal-core/tests/replay_tests.rs) & [resume_integration.rs](../crates/medal-store/tests/resume_integration.rs)  
     - **看点**：如何用 `Barrier` 证明真并发、如何无网络验证审批/Bypass/取消/插话/溢出压缩/Hooks/子代理/跨进程断点恢复与分叉。
 
+### 第四站：M3 / M3.5 多模型适配、双平台 OS 沙箱与 Coding 工具包（约 25 分钟读完）
+17. `crates/medal-provider/src/`（[http.rs](../crates/medal-provider/src/http.rs)、[anthropic.rs](../crates/medal-provider/src/anthropic.rs)、[openai_responses.rs](../crates/medal-provider/src/openai_responses.rs)、[openai.rs](../crates/medal-provider/src/openai.rs)、[preset.rs](../crates/medal-provider/src/preset.rs)）  
+    - **看点**：以 **3 条核心线协议 + 声明式方言 + 2026 模型预设** 架构覆盖全主流生态：
+      - `AnthropicProvider`：默认升级 `2026-10-21` + Claude 5.6（`Bearer` 鉴权、`thinking: adaptive`、`output_config.effort`、禁传 `temperature`、`1h` Cache TTL、`refusal`/`pause_turn`/`model_context_window_exceeded` 溢出触发压缩重试），并保留 `2023-06-01` 与 DeepSeek Anthropic 兼容无签名思考块模式；
+      - `OpenAiResponsesProvider`：面向 `gpt-6.3-astra` 的原生 `/v1/responses` 实现，支持 `store: false` + `reasoning.encrypted_content` 无损加密推理往返与 `prompt_cache_key`/`12h`；
+      - `OpenAiProvider`：通过 `SystemRole`/`MaxTokensField`/`ChatReasoningStyle`/`ReasoningHistoryPolicy` 等方言枚举服务 DeepSeek V4.1 Flash（`deepseek-flash`，回传 `reasoning_content` 防 400）、OpenRouter、Ollama 与 vLLM；
+      - `ModelPreset`：绑定 `claude-opus-5-6`、`claude-sonnet-5-6`、`gpt-6.3-astra`（自动在 240K 触发压缩避开 272K 翻倍阶梯价）、`deepseek-flash` 的预算与默认配置。
+18. `crates/medal-sandbox/src/`（[path_guard.rs](../crates/medal-sandbox/src/path_guard.rs)、[process.rs](../crates/medal-sandbox/src/process.rs)、[seatbelt.rs](../crates/medal-sandbox/src/seatbelt.rs)、[bwrap.rs](../crates/medal-sandbox/src/bwrap.rs)）  
+    - **看点**：规范化祖先回溯防软链接逃逸、并发排空管道防死锁 + 超时/取消强杀；在 `#![forbid(unsafe_code)]` 下分别实现 macOS Seatbelt SBPL（含 `.git` 只读 carve-out 与完整网络阻断）和 Linux Bubblewrap（`bwrap` 整根只读 + 工作区可写 + `.git` 只读叠加挂载 + `--unshare-net`/`--unshare-pid`/`--die-with-parent`）。
+19. `crates/medal-tools/src/`（[lib.rs](../crates/medal-tools/src/lib.rs) 与 7 个工具模块 + [coding_tools_tests.rs](../crates/medal-tools/tests/coding_tools_tests.rs)）  
+    - **看点**：零依赖 `medal-sandbox` 实现全部 7 个强类型工具（`read_file`/`write_file`/`edit_file`/`glob`/`grep`/`shell_exec`/`spawn_subagent`），返回 Unified Diff 并遵循 `.gitignore`。
+
 ---
 
 ## 五、本地生成中文 API 文档浏览器视图
@@ -164,5 +176,5 @@ cargo doc --workspace --no-deps --open
 
 - **M1（已完成）**：Workspace 骨架 + `medal-protocol` + `medal-core` Port Traits 与 Functional Core。
 - **M2（已完成）**：可组合 `Policy` + `PolicyMode` 重构、`AgentRuntime` Actor、`ToolPipeline`（6 步管线）、`SubagentSpawner`、`medal-store`（JSONL 崩溃安全存储 + 内存存储）以及全套零网络确定性回放与恢复分叉测试。
-- **M3（下一步：多模型适配 + OS 沙箱 + Coding 工具包）**：`AnthropicProvider` + `OpenAiProvider`、`medal-sandbox`（路径防逃逸 + macOS Seatbelt）、`medal-tools`（`read_file`/`write_file`/`edit_file`/`glob`/`grep`/`shell_exec`/`spawn_subagent`）。
-- **M4（CLI/REPL 组合根与端到端闭环）**：`medal-cli` 配置加载、彩色流式终端渲染、交互式审批、Ctrl-C 优雅打断与会话恢复/分叉。
+- **M3 / M3.5（已完成）**：`medal-provider`（3 协议 + 方言开关 + 2026 模型预设：Anthropic `2026-10-21` / Claude 5.6、OpenAI Responses / `gpt-6.3-astra`、OpenAI Chat / `deepseek-flash`）、`medal-sandbox`（工作区防逃逸 + macOS Seatbelt & Linux Bubblewrap `.git` 只读保护 + `NoopSandbox`）、`medal-tools`（7 个强类型 Coding 工具与 `CodingToolpack`）。
+- **M4（下一步：CLI/REPL 组合根与端到端闭环）**：`medal-cli` 配置加载、彩色流式终端渲染、交互式审批、Ctrl-C 优雅打断与会话恢复/分叉。

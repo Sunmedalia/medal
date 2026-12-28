@@ -78,7 +78,7 @@ pub struct RuntimeConfig {
 impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
-            model: "claude-sonnet-4-20250514".to_owned(),
+            model: "claude-sonnet-5-6".to_owned(),
             system_prompt: "You are a helpful AI assistant.".to_owned(),
             workspace_root: PathBuf::from("."),
             budget: ContextBudget::default(),
@@ -1175,7 +1175,11 @@ impl StreamAccumulator {
                     .await;
             }
             ModelStreamEvent::ThinkingSignature(sig) => {
-                self.thinking_sig = Some(sig);
+                // 设计意图：Anthropic SSE 可能把单个 thinking 块的 signature 拆成多帧 signature_delta 下发，
+                // 必须拼接而非覆盖。
+                self.thinking_sig
+                    .get_or_insert_with(String::new)
+                    .push_str(&sig);
             }
             ModelStreamEvent::RedactedThinking => {
                 self.redacted_thinking = true;

@@ -12,7 +12,7 @@ use medal_protocol::{
 };
 
 use crate::error::{CoreError, StateError};
-use crate::ports::{ModelRequest, ThinkingConfig};
+use crate::ports::{CacheTtl, ModelRequest, ThinkingConfig};
 use crate::state::SessionState;
 use crate::tool::ToolRegistry;
 
@@ -27,6 +27,9 @@ pub struct ContextBudget {
     ///
     /// 设计意图：使用 `u8` 整数百分比而非 `f32`，彻底避免浮点舍入不确定性并天然实现 `Eq`。
     pub compaction_threshold_percent: u8,
+    /// 可选绝对 Token 触发上限，优先级低于窗口剩余空间保护，用于把主动压缩控制在阶梯计费拐点之前
+    /// （例如 GPT-6.3 Astra 的 `272K` 长上下文翻倍计费阈值前）。
+    pub max_compaction_trigger_tokens: Option<u64>,
 }
 
 impl Default for ContextBudget {
@@ -35,6 +38,7 @@ impl Default for ContextBudget {
             context_window: 200_000,
             reserve_output_tokens: 8_192,
             compaction_threshold_percent: 80,
+            max_compaction_trigger_tokens: None,
         }
     }
 }
@@ -49,7 +53,9 @@ impl ContextBudget {
     /// 建议触发主动上下文压缩的 Token 警戒线。
     pub fn compaction_trigger_tokens(&self) -> u64 {
         let pct = u64::from(self.compaction_threshold_percent.clamp(1, 99));
-        self.effective_input_limit().saturating_mul(pct) / 100
+        let pct_trigger = self.effective_input_limit().saturating_mul(pct) / 100;
+        self.max_compaction_trigger_tokens
+            .map_or(pct_trigger, |cap| pct_trigger.min(cap))
     }
 
     /// 判断估算输入 Token 是否已达到主动压缩阈值。
@@ -166,6 +172,10 @@ pub struct ProjectionConfig {
     pub thinking: ThinkingConfig,
     /// 是否向支持的厂商发出 Prompt Cache 标记提示。
     pub enable_prompt_cache: bool,
+    /// 期望的 Prompt Cache 保留窗口。
+    pub cache_ttl: CacheTtl,
+    /// 可选显式缓存路由键（若为 `None` 且开启缓存，则由会话 ID 确定性派生）。
+    pub cache_key: Option<String>,
 }
 
 impl Default for ProjectionConfig {
@@ -177,6 +187,8 @@ impl Default for ProjectionConfig {
             temperature: None,
             thinking: ThinkingConfig::default(),
             enable_prompt_cache: true,
+            cache_ttl: CacheTtl::Standard,
+            cache_key: None,
         }
     }
 }
@@ -280,6 +292,15 @@ impl ContextProjector {
         }
 
         let message_count = messages.len();
+        let cache_key = if config.enable_prompt_cache {
+            config
+                .cache_key
+                .clone()
+                .or_else(|| Some(format!("medal-session-{}", state.session_id())))
+        } else {
+            None
+        };
+
         let request = ModelRequest {
             model,
             system_prompt,
@@ -289,6 +310,8 @@ impl ContextProjector {
             temperature: config.temperature,
             thinking: config.thinking.clone(),
             enable_prompt_cache: config.enable_prompt_cache,
+            cache_ttl: config.cache_ttl,
+            cache_key,
         };
 
         let estimated_tokens = estimator.estimate_request(&request);
@@ -410,6 +433,7 @@ mod tests {
             context_window: 500,
             reserve_output_tokens: 100,
             compaction_threshold_percent: 80, // 有效上限 400 的 80% = 320 Token 触发
+            max_compaction_trigger_tokens: None,
         };
 
         let projected = ContextProjector::project(
@@ -423,5 +447,44 @@ mod tests {
 
         assert!(projected.estimated_tokens > 320);
         assert!(projected.needs_compaction);
+    }
+
+    #[test]
+    fn budget_cap_and_projection_cache_key_defaults() {
+        let budget = ContextBudget {
+            context_window: 1_050_000,
+            reserve_output_tokens: 32_000,
+            compaction_threshold_percent: 80,
+            max_compaction_trigger_tokens: Some(240_000),
+        };
+        assert_eq!(budget.compaction_trigger_tokens(), 240_000);
+        assert!(budget.should_compact(240_000));
+        assert!(!budget.should_compact(239_999));
+
+        let sid = SessionId::new();
+        let mut state = SessionState::new(sid);
+        state
+            .apply(SessionEntry::new(
+                None,
+                100,
+                EntryPayload::SessionCreated {
+                    model: "gpt-6.3-astra".to_owned(),
+                    system_prompt: "sys".to_owned(),
+                },
+            ))
+            .unwrap();
+
+        let projected = ContextProjector::project(
+            &state,
+            &ToolRegistry::new(),
+            &budget,
+            &HeuristicTokenEstimator,
+            &ProjectionConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            projected.request.cache_key.as_deref(),
+            Some(format!("medal-session-{sid}").as_str())
+        );
     }
 }

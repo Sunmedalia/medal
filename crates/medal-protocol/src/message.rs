@@ -205,6 +205,10 @@ pub enum StopReason {
     MaxTokens,
     /// 命中预设停止序列。
     StopSequence,
+    /// 模型因安全或内容合规边界拒绝继续作答（例如 Anthropic `refusal`、OpenAI `content_filter`）。
+    Refusal,
+    /// 服务端内部多步工具循环触及单轮迭代上限而暂停，需回传上下文由模型续跑（例如 Anthropic `pause_turn`）。
+    PauseTurn,
     /// 被调用方主动取消或超时中断。
     Cancelled,
 }
@@ -263,5 +267,22 @@ mod tests {
         });
         assert_eq!(total.input_tokens, u64::MAX);
         assert_eq!(total.output_tokens, 60);
+    }
+
+    #[test]
+    fn stop_reason_refusal_and_pause_turn_round_trip() {
+        let refusal = serde_json::to_string(&StopReason::Refusal).unwrap();
+        assert_eq!(refusal, r#""refusal""#);
+        assert_eq!(
+            serde_json::from_str::<StopReason>(&refusal).unwrap(),
+            StopReason::Refusal
+        );
+
+        let pause = serde_json::to_string(&StopReason::PauseTurn).unwrap();
+        assert_eq!(pause, r#""pause_turn""#);
+        assert_eq!(
+            serde_json::from_str::<StopReason>(&pause).unwrap(),
+            StopReason::PauseTurn
+        );
     }
 }

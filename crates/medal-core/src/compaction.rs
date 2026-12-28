@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 use crate::context::{HeuristicTokenEstimator, TokenEstimator};
 use crate::error::CoreError;
 use crate::ports::{
-    CompactionRequest, CompactionResult, CompactionStrategy, ModelProvider, ModelRequest,
+    CacheTtl, CompactionRequest, CompactionResult, CompactionStrategy, ModelProvider, ModelRequest,
     ModelStreamEvent, ThinkingConfig,
 };
 
@@ -124,9 +124,11 @@ impl CompactionStrategy for ModelCompactor {
             messages: vec![Message::user_text(prompt)],
             tools: Vec::new(),
             max_tokens: max_output,
-            temperature: Some(0.0),
-            thinking: ThinkingConfig::default(),
+            temperature: None,
+            thinking: ThinkingConfig::disabled(),
             enable_prompt_cache: false,
+            cache_ttl: CacheTtl::Standard,
+            cache_key: None,
         };
 
         let mut stream = tokio::select! {

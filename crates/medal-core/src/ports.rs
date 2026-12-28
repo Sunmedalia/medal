@@ -21,6 +21,7 @@ use medal_protocol::{
     Message, SessionEntry, SessionId, SessionMeta, StopReason, TokenUsage, ToolCallId,
     ToolOutputBlock, ToolSpec, TurnId,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -61,19 +62,172 @@ impl Default for ProviderCapabilities {
     }
 }
 
+impl ProviderCapabilities {
+    /// Anthropic Claude 5.6（`claude-opus-5-6` / `claude-sonnet-5-6`）能力预设：1M 上下文、128K 输出。
+    pub const fn claude_5_6() -> Self {
+        Self {
+            context_window: 1_000_000,
+            max_output_tokens: 128_000,
+            supports_thinking: true,
+            supports_prompt_cache: true,
+            supports_tool_use: true,
+        }
+    }
+
+    /// OpenAI GPT-6.3 Astra（`gpt-6.3-astra`）能力预设：1.05M 上下文、128K 输出。
+    pub const fn gpt_6_3_astra() -> Self {
+        Self {
+            context_window: 1_050_000,
+            max_output_tokens: 128_000,
+            supports_thinking: true,
+            supports_prompt_cache: true,
+            supports_tool_use: true,
+        }
+    }
+
+    /// DeepSeek V4.1 Flash（`deepseek-flash` / `DeepSeek-V4.1-Flash-1214`）能力预设：1M 上下文、64K 输出。
+    pub const fn deepseek_v4_1_flash() -> Self {
+        Self {
+            context_window: 1_000_000,
+            max_output_tokens: 65_536,
+            supports_thinking: true,
+            supports_prompt_cache: true,
+            supports_tool_use: true,
+        }
+    }
+}
+
+/// 跨厂商统一对齐的五档推理深度档位（Claude 5.6 与 GPT-6.3 Astra 共同使用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningEffort {
+    /// 低强度：优先响应延迟，简单问题可跳过或极少思考。
+    Low,
+    /// 中等强度：当前主力旗舰模型的默认平衡档。
+    Medium,
+    /// 高强度：适合多步编码规划与复杂系统诊断。
+    High,
+    /// 超高强度：深度架构推演与疑难排障。
+    #[serde(rename = "xhigh")]
+    XHigh,
+    /// 无上限全力推理（部分旗舰模型专属）。
+    Max,
+}
+
+impl ReasoningEffort {
+    /// 返回发送给各厂商线协议的标准小写字符串标识。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+}
+
+/// 流式响应中推理摘要文本的展示策略（影响是否回吐思考过程给调用方展示）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThinkingDisplay {
+    /// 服务端静默思考（仍保留签名/加密状态并计费），不回吐思考正文以降低首字延迟。
+    Omitted,
+    /// 返回人类可读或浓缩后的思考摘要，便于 CLI/UI 流式展示。
+    #[default]
+    Summarized,
+}
+
+impl ThinkingDisplay {
+    /// 返回线协议使用的字符串值。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Omitted => "omitted",
+            Self::Summarized => "summarized",
+        }
+    }
+}
+
+/// Prompt Caching 缓存条目期望保留窗口（按厂商能力映射到对应档位）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheTtl {
+    /// 标准短窗口（Anthropic `5m` / OpenAI `30m`）。
+    #[default]
+    Standard,
+    /// 扩展长窗口（Anthropic `1h` / OpenAI `12h`），适合长耗时构建、测试或人工审批等待。
+    Extended,
+}
+
+/// 模型扩展思考的工作模式。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum ThinkingMode {
+    /// 关闭显式扩展思考（对思考常开的新旗舰如 Claude 5.6 将省略 `thinking` 字段而非发送 `disabled`）。
+    #[default]
+    Disabled,
+    /// 自适应思考：由模型结合 `effort` 动态决定每步推理深度（Claude 5.6 / GPT-6.3 Astra 主推）。
+    Adaptive {
+        /// 思考过程展示模式。
+        #[serde(default)]
+        display: ThinkingDisplay,
+    },
+    /// 传统显式预算思考：为兼容旧版模型显式指定 `budget_tokens`。
+    Budget {
+        /// 思考阶段 Token 预算上限。
+        budget_tokens: u32,
+    },
+}
+
 /// 附着在 [`ModelRequest`] 上的思考/推理模式配置。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThinkingConfig {
-    /// 是否开启扩展思考模式。
-    pub enabled: bool,
-    /// 当厂商支持时，指定思考预算 Token 数。
-    pub budget_tokens: Option<u32>,
+    /// 思考模式（关闭 / 自适应 / 固定预算）。
+    pub mode: ThinkingMode,
+    /// 可选推理深度档位。
+    pub effort: Option<ReasoningEffort>,
+}
+
+impl ThinkingConfig {
+    /// 关闭扩展思考的默认配置。
+    pub const fn disabled() -> Self {
+        Self {
+            mode: ThinkingMode::Disabled,
+            effort: None,
+        }
+    }
+
+    /// 构造默认带思考摘要展示的自适应推理配置。
+    pub const fn adaptive(effort: ReasoningEffort) -> Self {
+        Self::adaptive_with_display(effort, ThinkingDisplay::Summarized)
+    }
+
+    /// 构造指定展示模式与推理强度的自适应配置。
+    pub const fn adaptive_with_display(effort: ReasoningEffort, display: ThinkingDisplay) -> Self {
+        Self {
+            mode: ThinkingMode::Adaptive { display },
+            effort: Some(effort),
+        }
+    }
+
+    /// 构造固定 Token 预算配置（适用于传统 Claude 4.x 等仅支持 `budget_tokens` 的模型）。
+    pub const fn budget(budget_tokens: u32) -> Self {
+        Self {
+            mode: ThinkingMode::Budget { budget_tokens },
+            effort: None,
+        }
+    }
+
+    /// 判断当前配置是否实际启用了任何形式的推理思考。
+    pub const fn is_enabled(&self) -> bool {
+        !matches!(self.mode, ThinkingMode::Disabled) || self.effort.is_some()
+    }
 }
 
 /// 传给 [`ModelProvider::stream`] 的标准化推理请求（由 `ContextProjector` 生成）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelRequest {
-    /// 目标模型名称（例如 `claude-sonnet-4-20250514`、`gpt-4.1`）。
+    /// 目标模型名称（例如 `claude-sonnet-5-6`、`gpt-6.3-astra`、`deepseek-flash`）。
     pub model: String,
     /// 保持字节级稳定的系统提示词，用于最大化命中 Prompt Cache。
     pub system_prompt: String,
@@ -83,12 +237,16 @@ pub struct ModelRequest {
     pub tools: Vec<ToolSpec>,
     /// 本推理步允许生成的最大输出 Token 数。
     pub max_tokens: u32,
-    /// 可选采样温度。
+    /// 可选采样温度（注意：现代推理模型与 Anthropic `2026-10-21` 协议可能要求省略）。
     pub temperature: Option<f32>,
     /// 思考/推理配置。
     pub thinking: ThinkingConfig,
-    /// 是否在支持的厂商协议中注入 Prompt Cache 断点标记。
+    /// 是否在支持的厂商协议中注入 Prompt Cache 断点标记或路由 hints。
     pub enable_prompt_cache: bool,
+    /// 期望的 Prompt Cache 保留时长档位。
+    pub cache_ttl: CacheTtl,
+    /// 可选缓存路由键（例如基于 `session_id` 派生，用于提升 OpenAI Responses / Chat 命中率）。
+    pub cache_key: Option<String>,
 }
 
 /// [`ModelProvider::stream`] 发射的标准化流式增量事件。

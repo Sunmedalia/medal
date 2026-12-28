@@ -1,0 +1,119 @@
+//! 轻量无 OS 约束沙箱（[`NoopSandbox`]）：严格检查工作区路径边界，直接执行子进程。
+
+use std::path::{Path, PathBuf};
+
+use async_trait::async_trait;
+use medal_core::{CommandOutput, CommandSpec, ExecutionSandbox, PathAccess, SandboxError};
+use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
+
+use crate::path_guard::WorkspacePathGuard;
+use crate::process::run_command;
+
+/// 保留 [`WorkspacePathGuard`] 路径防逃逸检查与子进程超时的轻量级沙箱（不调用 OS 级隔离）。
+#[derive(Debug, Clone)]
+pub struct NoopSandbox {
+    guard: WorkspacePathGuard,
+}
+
+impl NoopSandbox {
+    /// 构造绑定到指定工作区根目录的 [`NoopSandbox`]。
+    pub fn new(workspace_root: impl AsRef<Path>) -> Result<Self, SandboxError> {
+        Ok(Self {
+            guard: WorkspacePathGuard::new(workspace_root)?,
+        })
+    }
+}
+
+#[async_trait]
+impl ExecutionSandbox for NoopSandbox {
+    fn validate_path(&self, path: &Path, access: PathAccess) -> Result<PathBuf, SandboxError> {
+        self.guard.validate(path, access)
+    }
+
+    async fn exec(
+        &self,
+        spec: CommandSpec,
+        cancel: CancellationToken,
+    ) -> Result<CommandOutput, SandboxError> {
+        let safe_cwd = self.guard.validate(&spec.cwd, PathAccess::Read)?;
+        let mut cmd = Command::new(&spec.program);
+        cmd.args(&spec.args).current_dir(safe_cwd).envs(&spec.env);
+        run_command(cmd, spec.timeout, cancel).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn executes_captures_output_and_enforces_timeout_and_cancel() {
+        let dir = tempdir().unwrap();
+        let sb = NoopSandbox::new(dir.path()).unwrap();
+
+        let ok = sb
+            .exec(
+                CommandSpec {
+                    program: "/bin/sh".to_owned(),
+                    args: vec!["-c".to_owned(), "printf 'out'; printf 'err' >&2".to_owned()],
+                    cwd: dir.path().to_path_buf(),
+                    env: BTreeMap::new(),
+                    timeout: Duration::from_secs(5),
+                    allow_network: false,
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.exit_code, Some(0));
+        assert_eq!(ok.stdout, "out");
+        assert_eq!(ok.stderr, "err");
+        assert!(!ok.timed_out);
+
+        // 超时强杀慢进程
+        let timed = sb
+            .exec(
+                CommandSpec {
+                    program: "/bin/sh".to_owned(),
+                    args: vec!["-c".to_owned(), "sleep 5".to_owned()],
+                    cwd: dir.path().to_path_buf(),
+                    env: BTreeMap::new(),
+                    timeout: Duration::from_millis(80),
+                    allow_network: false,
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(timed.timed_out);
+        assert_eq!(timed.exit_code, None);
+
+        // 外部取消信号强杀慢进程
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            cancel_clone.cancel();
+        });
+        let cancelled = sb
+            .exec(
+                CommandSpec {
+                    program: "/bin/sh".to_owned(),
+                    args: vec!["-c".to_owned(), "sleep 5".to_owned()],
+                    cwd: dir.path().to_path_buf(),
+                    env: BTreeMap::new(),
+                    timeout: Duration::from_secs(5),
+                    allow_network: false,
+                },
+                cancel,
+            )
+            .await;
+        assert!(matches!(cancelled, Err(SandboxError::Cancelled)));
+    }
+}
