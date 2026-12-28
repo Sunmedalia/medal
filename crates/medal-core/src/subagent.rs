@@ -18,7 +18,7 @@ use medal_protocol::{AgentEvent, SessionId, StopReason, TokenUsage};
 use tokio_util::sync::CancellationToken;
 
 use crate::context::{ContextBudget, ProjectionConfig, TokenEstimator};
-use crate::error::CoreError;
+use crate::error::{CoreError, ToolError};
 use crate::policy::PolicyEngine;
 use crate::ports::{
     CompactionStrategy, ExecutionSandbox, Hook, ModelProvider, ProgressSender, SessionStore,
@@ -80,6 +80,8 @@ pub struct SubagentSpawner {
     pub estimator: Arc<dyn TokenEstimator>,
     /// 上下文预算。
     pub budget: ContextBudget,
+    /// 从父代理继承的投影参数（`model_override` / `system_prompt_override` / `cache_key` 会在派生时清理）。
+    pub projection: ProjectionConfig,
     /// 单次工具默认超时。
     pub default_tool_timeout: Duration,
     /// 截断配置。
@@ -116,6 +118,7 @@ impl SubagentSpawner {
 
         let mut all_text = String::new();
         let mut step_text = String::new();
+        let mut need_step_separator = false;
 
         loop {
             tokio::select! {
@@ -132,11 +135,20 @@ impl SubagentSpawner {
                 maybe_evt = event_rx.recv() => {
                     match maybe_evt {
                         Some(AgentEvent::ModelTextDelta { delta, .. }) => {
+                            if need_step_separator {
+                                if !all_text.is_empty() && !all_text.ends_with('\n') && !delta.starts_with('\n') {
+                                    all_text.push('\n');
+                                }
+                                need_step_separator = false;
+                            }
                             step_text.push_str(&delta);
                             all_text.push_str(&delta);
                         }
                         Some(AgentEvent::ToolStarted { tool_name, .. }) => {
                             step_text.clear();
+                            if !all_text.is_empty() {
+                                need_step_separator = true;
+                            }
                             progress.emit(format!("[subagent] running {tool_name}"));
                         }
                         Some(AgentEvent::ToolFinished { tool_name, is_error, .. }) => {
@@ -162,18 +174,19 @@ impl SubagentSpawner {
                         }
                         Some(AgentEvent::Error { turn_id: Some(_), message, .. } | AgentEvent::Error { recoverable: false, message, .. }) => {
                             let _ = handle.shutdown().await;
-                            return Err(CoreError::Config {
-                                message: format!("subagent fatal error: {message}"),
-                            });
+                            tracing::warn!(%child_session_id, %message, "subagent failed");
+                            return Err(CoreError::Tool(ToolError::ExecutionFailed {
+                                message: "subagent failed before completing the task".to_owned(),
+                            }));
                         }
                         Some(_) => {}
                         None => {
                             return Err(if child_cancel.is_cancelled() {
                                 CoreError::Cancelled
                             } else {
-                                CoreError::Config {
+                                CoreError::Tool(ToolError::ExecutionFailed {
                                     message: "subagent event stream closed unexpectedly".to_owned(),
-                                }
+                                })
                             });
                         }
                     }
@@ -192,12 +205,17 @@ impl SubagentSpawner {
             .model_override
             .unwrap_or_else(|| self.base_model.clone());
 
+        let mut child_projection = self.projection.clone();
+        child_projection.model_override = None;
+        child_projection.system_prompt_override = None;
+        child_projection.cache_key = None;
+
         let child_config = RuntimeConfig {
             model,
             system_prompt: spec.system_prompt,
             workspace_root: self.workspace_root.clone(),
             budget: self.budget,
-            projection: ProjectionConfig::default(),
+            projection: child_projection,
             truncation: self.truncation.clone(),
             default_tool_timeout: self.default_tool_timeout,
             max_turn_steps: spec.max_steps.max(1),

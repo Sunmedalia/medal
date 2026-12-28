@@ -124,6 +124,11 @@ impl ToolRegistry {
     /// 注册一个 dyn [`Tool`]；若已存在同名工具则返回 [`CoreError::DuplicateTool`] 防止静默覆盖。
     pub fn register(&mut self, tool: Arc<dyn Tool>) -> Result<(), CoreError> {
         let name = tool.spec().name;
+        if name.trim().is_empty() {
+            return Err(CoreError::Config {
+                message: "tool name must not be empty".to_owned(),
+            });
+        }
         if self.tools.contains_key(&name) {
             return Err(CoreError::DuplicateTool { name });
         }
@@ -143,15 +148,31 @@ impl ToolRegistry {
         self.register(Arc::new(adapter))
     }
 
-    /// 从动态 [`ToolProvider`]（如工具包或 MCP Server）拉取并批量注册工具，返回新增数量。
+    /// 从动态 [`ToolProvider`]（如工具包或 MCP Server）拉取并原子性批量注册工具，返回新增数量。
     pub async fn register_provider(
         &mut self,
         provider: &dyn ToolProvider,
     ) -> Result<usize, CoreError> {
         let tools = provider.list_tools().await?;
-        let count = tools.len();
+        let mut seen = BTreeSet::new();
+        let mut named = Vec::with_capacity(tools.len());
+
         for tool in tools {
-            self.register(tool)?;
+            let name = tool.spec().name;
+            if name.trim().is_empty() {
+                return Err(CoreError::Config {
+                    message: "tool name must not be empty".to_owned(),
+                });
+            }
+            if self.tools.contains_key(&name) || !seen.insert(name.clone()) {
+                return Err(CoreError::DuplicateTool { name });
+            }
+            named.push((name, tool));
+        }
+
+        let count = named.len();
+        for (name, tool) in named {
+            self.tools.insert(name, tool);
         }
         Ok(count)
     }
@@ -359,5 +380,64 @@ mod tests {
         assert_eq!(child.len(), 1);
         assert!(child.contains("read"));
         assert!(!child.contains("write"));
+    }
+
+    struct BatchProvider {
+        names: Vec<&'static str>,
+    }
+
+    #[async_trait]
+    impl ToolProvider for BatchProvider {
+        fn name(&self) -> &'static str {
+            "batch-provider"
+        }
+
+        async fn list_tools(&self) -> Result<Vec<Arc<dyn Tool>>, CoreError> {
+            let mut out: Vec<Arc<dyn Tool>> = Vec::with_capacity(self.names.len());
+            for name in &self.names {
+                let adapter = TypedToolAdapter::new(EchoTool {
+                    tool_name: (*name).to_owned(),
+                })?;
+                out.push(Arc::new(adapter));
+            }
+            Ok(out)
+        }
+    }
+
+    #[tokio::test]
+    async fn register_provider_is_atomic_on_conflict_and_rejects_empty_names() {
+        let mut registry = ToolRegistry::new();
+        assert!(matches!(
+            registry.register_typed(EchoTool {
+                tool_name: "   ".to_owned(),
+            }),
+            Err(CoreError::Config { .. })
+        ));
+
+        registry
+            .register_typed(EchoTool {
+                tool_name: "existing".to_owned(),
+            })
+            .unwrap();
+
+        let conflict_existing = BatchProvider {
+            names: vec!["fresh_a", "existing"],
+        };
+        assert!(matches!(
+            registry.register_provider(&conflict_existing).await,
+            Err(CoreError::DuplicateTool { name }) if name == "existing"
+        ));
+        assert!(!registry.contains("fresh_a"));
+        assert_eq!(registry.len(), 1);
+
+        let conflict_internal = BatchProvider {
+            names: vec!["fresh_b", "fresh_b"],
+        };
+        assert!(matches!(
+            registry.register_provider(&conflict_internal).await,
+            Err(CoreError::DuplicateTool { name }) if name == "fresh_b"
+        ));
+        assert!(!registry.contains("fresh_b"));
+        assert_eq!(registry.len(), 1);
     }
 }

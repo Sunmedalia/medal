@@ -85,10 +85,11 @@ pub async fn run_oneshot<W: Write>(
     wired.handle.prompt(prompt).await?;
     let stop_reason = drive_turn(&wired.handle, &mut wired.events, renderer, approval).await?;
     let _ = wired.handle.shutdown().await;
-    if stop_reason == StopReason::Failed {
-        return Err(CliError::TurnFailed);
+    match stop_reason {
+        StopReason::Failed => Err(CliError::TurnFailed),
+        StopReason::MaxSteps => Err(CliError::MaxSteps),
+        _ => Ok(stop_reason),
     }
-    Ok(stop_reason)
 }
 
 struct ReplState {
@@ -251,21 +252,34 @@ async fn handle_slash_command(
             };
             let target_mode = parse_policy_mode(mode_arg)?;
             state.handle.set_policy_mode(target_mode).await?;
-            drain_control_ack(&mut state.events, renderer, |evt| match evt {
+            if let Some(mode) = drain_local_ack(&mut state.events, renderer, |evt| match evt {
                 AgentEvent::PolicyModeChanged { current, .. } => Some(*current),
                 _ => None,
             })
-            .await
-            .map(|new_mode| state.policy_mode = new_mode)?;
+            .await?
+            {
+                state.policy_mode = mode;
+            }
         }
         "/compact" => {
             state.handle.compact(arg.map(str::to_owned)).await?;
-            drain_control_ack(&mut state.events, renderer, |evt| match evt {
+            let ack = drain_control_ack(&mut state.events, renderer, |evt| match evt {
                 AgentEvent::ContextCompacted { checkpoint_id, .. } => Some(*checkpoint_id),
                 _ => None,
-            })
-            .await
-            .map(|cp| state.head_entry_id = Some(cp))?;
+            });
+            // 压缩可能需要多次模型调用。取消后仍须消费本次响应，避免污染下一次命令。
+            tokio::pin!(ack);
+            let result = tokio::select! {
+                res = &mut ack => res?,
+                ctrl = tokio::signal::ctrl_c() => {
+                    ctrl?;
+                    state.handle.cancel().await?;
+                    ack.await?
+                }
+            };
+            if let Some(checkpoint) = result {
+                state.head_entry_id = Some(checkpoint);
+            }
         }
         "/fork" => {
             let Some(entry_raw) = arg else {
@@ -276,12 +290,14 @@ async fn handle_slash_command(
                 .parse()
                 .map_err(|err| CliError::Parse(format!("invalid entry id '{entry_raw}': {err}")))?;
             state.handle.fork(target_entry).await?;
-            drain_control_ack(&mut state.events, renderer, |evt| match evt {
+            if let Some(head) = drain_local_ack(&mut state.events, renderer, |evt| match evt {
                 AgentEvent::SessionForked { new_head_id, .. } => Some(*new_head_id),
                 _ => None,
             })
-            .await
-            .map(|head| state.head_entry_id = Some(head))?;
+            .await?
+            {
+                state.head_entry_id = Some(head);
+            }
         }
         "/sessions" => {
             let store = JsonlSessionStore::new(&cfg.session_dir);
@@ -331,30 +347,47 @@ async fn drain_control_ack<T, F, W: Write>(
     events: &mut mpsc::Receiver<AgentEvent>,
     renderer: &mut TerminalRenderer<W>,
     mut match_fn: F,
-) -> Result<T, CliError>
+) -> Result<Option<T>, CliError>
 where
     F: FnMut(&AgentEvent) -> Option<T>,
 {
-    let ack = tokio::time::timeout(Duration::from_secs(10), async {
-        while let Some(evt) = events.recv().await {
-            renderer.render_event(&evt)?;
-            if let Some(val) = match_fn(&evt) {
-                return Ok(val);
-            }
-            if let AgentEvent::Error { message, .. } = evt {
-                return Err(CliError::Config(message));
-            }
+    while let Some(evt) = events.recv().await {
+        renderer.render_event(&evt)?;
+        if let Some(val) = match_fn(&evt) {
+            return Ok(Some(val));
         }
-        Err(CliError::Config(
-            "session closed before control command acknowledged".to_owned(),
-        ))
-    })
-    .await;
-
-    match ack {
-        Ok(res) => res,
-        Err(_) => Err(CliError::Config(
-            "timed out waiting for runtime control command response".to_owned(),
-        )),
+        if let AgentEvent::Error {
+            message,
+            recoverable,
+            ..
+        } = evt
+        {
+            return if recoverable {
+                Ok(None)
+            } else {
+                Err(CliError::Config(message))
+            };
+        }
     }
+    Err(CliError::Config(
+        "session closed before control command acknowledged".to_owned(),
+    ))
+}
+
+async fn drain_local_ack<T, F, W: Write>(
+    events: &mut mpsc::Receiver<AgentEvent>,
+    renderer: &mut TerminalRenderer<W>,
+    match_fn: F,
+) -> Result<Option<T>, CliError>
+where
+    F: FnMut(&AgentEvent) -> Option<T>,
+{
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        drain_control_ack(events, renderer, match_fn),
+    )
+    .await
+    .map_err(|_| {
+        CliError::Config("timed out waiting for runtime control command response".to_owned())
+    })?
 }

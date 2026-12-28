@@ -209,6 +209,8 @@ pub enum StopReason {
     Refusal,
     /// 服务端内部多步工具循环触及单轮迭代上限而暂停，需回传上下文由模型续跑（例如 Anthropic `pause_turn`）。
     PauseTurn,
+    /// 单轮 Turn 触及配置的最大推理迭代步数上限（`max_turn_steps`）。
+    MaxSteps,
     /// 本轮因运行时错误而失败，具体错误见对应的 `AgentEvent::Error`。
     Failed,
     /// 被调用方主动取消或超时中断。
@@ -285,6 +287,13 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<StopReason>(&pause).unwrap(),
             StopReason::PauseTurn
+        );
+
+        let max_steps = serde_json::to_string(&StopReason::MaxSteps).unwrap();
+        assert_eq!(max_steps, r#""max_steps""#);
+        assert_eq!(
+            serde_json::from_str::<StopReason>(&max_steps).unwrap(),
+            StopReason::MaxSteps
         );
     }
 }

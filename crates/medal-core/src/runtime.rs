@@ -27,7 +27,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 use crate::context::{ContextBudget, ContextProjector, ProjectionConfig, TokenEstimator};
-use crate::error::{CoreError, ProviderError};
+use crate::error::{CoreError, ProviderError, StateError};
 use crate::pipeline::{ApprovalBroker, MalformedInputMap, ToolPipeline};
 use crate::policy::PolicyEngine;
 use crate::ports::{
@@ -65,6 +65,8 @@ pub struct RuntimeConfig {
     pub max_provider_retries: usize,
     /// 指数退避重试的基础间隔。
     pub retry_base_delay: Duration,
+    /// 退避重试与服务端 `Retry-After` 的最大等待上限。
+    pub max_retry_delay: Duration,
     /// 上行控制指令有界通道容量。
     pub command_channel_capacity: usize,
     /// 下行事件流有界通道容量（无损传递，慢消费会施加背压而非丢事件）。
@@ -88,6 +90,7 @@ impl Default for RuntimeConfig {
             max_turn_steps: 32,
             max_provider_retries: 3,
             retry_base_delay: Duration::from_millis(250),
+            max_retry_delay: Duration::from_secs(30),
             command_channel_capacity: 64,
             event_channel_capacity: 256,
             is_subagent: false,
@@ -263,6 +266,9 @@ impl AgentRuntime {
     ) -> Result<(SessionHandle, mpsc::Receiver<AgentEvent>), CoreError> {
         let entries = deps.store.load_entries(&session_id).await?;
         let state = SessionState::from_entries(session_id, entries)?;
+        if state.is_empty() {
+            return Err(CoreError::State(StateError::EmptySession));
+        }
 
         // 历史 PolicyModeChanged 只用于审计。投影和压缩必须使用本次 Provider 绑定的模型。
         config
@@ -335,15 +341,34 @@ impl SessionJournal {
         Ok(target_entry_id)
     }
 
-    async fn snapshot(&self) -> SessionState {
-        self.state.read().await.clone()
+    async fn with_state<R>(&self, f: impl FnOnce(&SessionState) -> R) -> R {
+        let guard = self.state.read().await;
+        f(&guard)
     }
+}
+
+enum ActiveTask {
+    Turn(ActiveTurn),
+    Compaction(ActiveCompaction),
+}
+
+enum CompletedTask {
+    Turn(
+        TurnId,
+        Result<(TokenUsage, StopReason), tokio::task::JoinError>,
+    ),
+    Compaction(Result<Result<Option<SessionEntry>, CoreError>, tokio::task::JoinError>),
 }
 
 struct ActiveTurn {
     token: CancellationToken,
     turn_id: TurnId,
     handle: JoinHandle<(TokenUsage, StopReason)>,
+}
+
+struct ActiveCompaction {
+    token: CancellationToken,
+    handle: JoinHandle<Result<Option<SessionEntry>, CoreError>>,
 }
 
 struct SessionActor {
@@ -357,7 +382,7 @@ struct SessionActor {
     session_token: CancellationToken,
     cmd_rx: mpsc::Receiver<Command>,
     event_tx: mpsc::Sender<AgentEvent>,
-    active_turn: Option<ActiveTurn>,
+    active_task: Option<ActiveTask>,
 }
 
 impl SessionActor {
@@ -382,7 +407,28 @@ impl SessionActor {
             session_token: CancellationToken::new(),
             cmd_rx,
             event_tx,
-            active_turn: None,
+            active_task: None,
+        }
+    }
+
+    async fn wait_active_task(active_task: Option<&mut ActiveTask>) -> CompletedTask {
+        match active_task {
+            Some(ActiveTask::Turn(turn)) => {
+                let result = (&mut turn.handle).await;
+                // Cancel 也可能落在 run_loop 返回与 after_turn 完成之间。
+                let result = result.map(|(usage, reason)| {
+                    if turn.token.is_cancelled() && reason != StopReason::Failed {
+                        (usage, StopReason::Cancelled)
+                    } else {
+                        (usage, reason)
+                    }
+                });
+                CompletedTask::Turn(turn.turn_id, result)
+            }
+            Some(ActiveTask::Compaction(comp)) => {
+                CompletedTask::Compaction((&mut comp.handle).await)
+            }
+            None => std::future::pending().await,
         }
     }
 
@@ -392,7 +438,7 @@ impl SessionActor {
                 maybe_cmd = self.cmd_rx.recv() => {
                     match maybe_cmd {
                         Some(Command::Shutdown) | None => {
-                            self.shutdown_active_turn().await;
+                            self.shutdown_active_task().await;
                             break;
                         }
                         Some(cmd) => {
@@ -400,15 +446,12 @@ impl SessionActor {
                         }
                     }
                 }
-                res = async {
-                    match self.active_turn.as_mut() {
-                        Some(turn) => (&mut turn.handle).await,
-                        None => std::future::pending().await,
-                    }
-                }, if self.active_turn.is_some() => {
+                completed = Self::wait_active_task(self.active_task.as_mut()), if self.active_task.is_some() => {
                     // 先转为空闲再发布完成事件，订阅方此时即可提交下一轮。
-                    if let Some(turn) = self.active_turn.take() {
-                        self.finish_turn(turn.turn_id, res).await;
+                    self.active_task = None;
+                    match completed {
+                        CompletedTask::Turn(turn_id, res) => self.finish_turn(turn_id, res).await,
+                        CompletedTask::Compaction(res) => self.finish_compaction(res).await,
                     }
                 }
             }
@@ -416,7 +459,7 @@ impl SessionActor {
     }
 
     async fn finish_turn(
-        &self,
+        &mut self,
         turn_id: TurnId,
         result: Result<(TokenUsage, StopReason), tokio::task::JoinError>,
     ) {
@@ -441,6 +484,76 @@ impl SessionActor {
                 stop_reason,
             })
             .await;
+
+        if matches!(stop_reason, StopReason::Cancelled | StopReason::Failed) {
+            self.steer_queue.lock().await.clear();
+            return;
+        }
+
+        // 若 Turn 临近结束窗口内刚好到达新的 Steer 指令，立即接续启动下一轮，避免静默丢失
+        let pending_steers: Vec<ContentBlock> = {
+            let mut queue = self.steer_queue.lock().await;
+            queue.drain(..).flatten().collect()
+        };
+        if !pending_steers.is_empty() {
+            self.start_turn(pending_steers).await;
+        }
+    }
+
+    async fn finish_compaction(
+        &self,
+        result: Result<Result<Option<SessionEntry>, CoreError>, tokio::task::JoinError>,
+    ) {
+        match result {
+            Ok(Ok(Some(cp))) => {
+                if let EntryPayload::CompactionCheckpoint {
+                    covers_up_to,
+                    estimated_tokens,
+                    ..
+                } = cp.payload
+                {
+                    let _ = self
+                        .event_tx
+                        .send(AgentEvent::ContextCompacted {
+                            checkpoint_id: cp.id,
+                            covers_up_to,
+                            estimated_tokens,
+                        })
+                        .await;
+                }
+            }
+            Ok(Ok(None)) => {
+                self.emit_error(
+                    None,
+                    ErrorCode::InvalidState,
+                    "nothing to compact in active branch".to_owned(),
+                    true,
+                )
+                .await;
+            }
+            Ok(Err(CoreError::Cancelled)) => {
+                self.emit_error(
+                    None,
+                    ErrorCode::Cancelled,
+                    "compaction cancelled".to_owned(),
+                    true,
+                )
+                .await;
+            }
+            Ok(Err(err)) => {
+                self.emit_error(None, map_error_code(&err), err.to_string(), true)
+                    .await;
+            }
+            Err(err) => {
+                self.emit_error(
+                    None,
+                    ErrorCode::Internal,
+                    format!("compaction task panicked or aborted: {err}"),
+                    true,
+                )
+                .await;
+            }
+        }
     }
 
     async fn handle_command(&mut self, cmd: Command) {
@@ -457,55 +570,71 @@ impl SessionActor {
                     .await;
                 }
             }
-            Command::Cancel => {
-                if let Some(turn) = &self.active_turn {
+            Command::Cancel => match &self.active_task {
+                Some(ActiveTask::Turn(turn)) => {
                     turn.token.cancel();
+                    self.steer_queue.lock().await.clear();
                     self.approvals.cancel_all().await;
                 }
-            }
-            Command::Steer { content } => {
-                if self.active_turn.is_some() {
+                Some(ActiveTask::Compaction(comp)) => {
+                    comp.token.cancel();
+                }
+                None => {}
+            },
+            Command::Steer { content } => match &self.active_task {
+                Some(ActiveTask::Turn(_)) => {
                     self.steer_queue.lock().await.push_back(content);
-                } else {
+                }
+                Some(ActiveTask::Compaction(_)) => {
+                    self.emit_error(
+                        None,
+                        ErrorCode::InvalidState,
+                        "cannot steer while compaction is active".to_owned(),
+                        true,
+                    )
+                    .await;
+                }
+                None => {
                     self.start_turn(content).await;
                 }
-            }
+            },
             Command::SetPolicyMode { mode } => {
                 self.handle_set_policy_mode(mode).await;
             }
             Command::Prompt { content } => {
-                if self.active_turn.is_some() {
+                if self.active_task.is_some() {
                     self.emit_error(
                         None,
                         ErrorCode::InvalidState,
-                        "cannot start a new prompt while a turn is active; use Steer or Cancel"
+                        "cannot start a new prompt while a task is active; use Steer or Cancel"
                             .to_owned(),
                         true,
                     )
                     .await;
                 } else {
+                    self.steer_queue.lock().await.clear();
                     self.start_turn(content).await;
                 }
             }
             Command::Compact { instructions } => {
-                if self.active_turn.is_some() {
+                if self.active_task.is_some() {
                     self.emit_error(
                         None,
                         ErrorCode::InvalidState,
-                        "cannot compact session while a turn is active".to_owned(),
+                        "cannot compact session while a task is active".to_owned(),
                         true,
                     )
                     .await;
                 } else {
-                    self.handle_manual_compact(instructions).await;
+                    self.start_manual_compact(instructions);
                 }
             }
             Command::Fork { from_entry_id } => {
-                if self.active_turn.is_some() {
+                if self.active_task.is_some() {
                     self.emit_error(
                         None,
                         ErrorCode::InvalidState,
-                        "cannot fork session while a turn is active".to_owned(),
+                        "cannot fork session while a task is active".to_owned(),
                         true,
                     )
                     .await;
@@ -555,32 +684,15 @@ impl SessionActor {
             .await;
     }
 
-    async fn handle_manual_compact(&self, instructions: Option<String>) {
-        let ctx = TurnRunner::from_actor(self, self.session_token.child_token());
-        match ctx.compact_active_branch(instructions).await {
-            Ok(Some(cp)) => {
-                if let EntryPayload::CompactionCheckpoint {
-                    covers_up_to,
-                    estimated_tokens,
-                    ..
-                } = cp.payload
-                {
-                    let _ = self
-                        .event_tx
-                        .send(AgentEvent::ContextCompacted {
-                            checkpoint_id: cp.id,
-                            covers_up_to,
-                            estimated_tokens,
-                        })
-                        .await;
-                }
-            }
-            Ok(None) => {}
-            Err(err) => {
-                self.emit_error(None, ErrorCode::Internal, err.to_string(), true)
-                    .await;
-            }
-        }
+    fn start_manual_compact(&mut self, instructions: Option<String>) {
+        let token = self.session_token.child_token();
+        let runner = TurnRunner::from_actor(self, token.clone());
+        let handle = tokio::spawn(async move {
+            runner
+                .compact_active_branch(instructions, CompactionMode::Full)
+                .await
+        });
+        self.active_task = Some(ActiveTask::Compaction(ActiveCompaction { token, handle }));
     }
 
     async fn handle_fork(&self, from_entry_id: EntryId) {
@@ -602,7 +714,6 @@ impl SessionActor {
     }
 
     async fn start_turn(&mut self, initial_prompt: Vec<ContentBlock>) {
-        // 清理残留的未消费 Steer 队列
         self.steer_queue.lock().await.clear();
 
         let turn_token = self.session_token.child_token();
@@ -611,19 +722,47 @@ impl SessionActor {
 
         let handle = tokio::spawn(runner.execute(turn_id, initial_prompt));
 
-        self.active_turn = Some(ActiveTurn {
+        self.active_task = Some(ActiveTask::Turn(ActiveTurn {
             turn_id,
             token: turn_token,
             handle,
-        });
+        }));
     }
 
-    async fn shutdown_active_turn(&mut self) {
+    async fn shutdown_active_task(&mut self) {
         self.session_token.cancel();
         self.approvals.cancel_all().await;
-        if let Some(turn) = self.active_turn.take() {
-            turn.token.cancel();
-            self.finish_turn(turn.turn_id, turn.handle.await).await;
+        if let Some(task) = self.active_task.take() {
+            match task {
+                ActiveTask::Turn(turn) => {
+                    turn.token.cancel();
+                    let (usage, stop_reason) = match turn.handle.await {
+                        Ok(outcome) => outcome,
+                        Err(err) => {
+                            self.emit_error(
+                                Some(turn.turn_id),
+                                ErrorCode::Internal,
+                                format!("turn task panicked or aborted: {err}"),
+                                true,
+                            )
+                            .await;
+                            (TokenUsage::default(), StopReason::Failed)
+                        }
+                    };
+                    let _ = self
+                        .event_tx
+                        .send(AgentEvent::TurnCompleted {
+                            turn_id: turn.turn_id,
+                            usage,
+                            stop_reason,
+                        })
+                        .await;
+                }
+                ActiveTask::Compaction(comp) => {
+                    comp.token.cancel();
+                    let _ = comp.handle.await;
+                }
+            }
         }
     }
 
@@ -735,24 +874,27 @@ impl TurnRunner {
             return (total_usage, StopReason::Failed);
         }
 
-        if let Err(err) = self
+        let turn_start = match self
             .journal
             .append_payload(EntryPayload::UserMessage {
                 content: initial_prompt,
             })
             .await
         {
-            self.emit_turn_error(turn_id, ErrorCode::Store, err.to_string())
-                .await;
-            return (total_usage, StopReason::Failed);
-        }
+            Ok(entry) => entry.id,
+            Err(err) => {
+                self.emit_turn_error(turn_id, ErrorCode::Store, err.to_string())
+                    .await;
+                return (total_usage, StopReason::Failed);
+            }
+        };
 
         for _step in 0..self.config.max_turn_steps.max(1) {
             if self.cancel.is_cancelled() {
                 return (total_usage, StopReason::Cancelled);
             }
 
-            let outcome = match self.run_single_step(turn_id).await {
+            let outcome = match self.run_single_step(turn_id, turn_start).await {
                 Ok(res) => res,
                 Err(CoreError::Cancelled | CoreError::Provider(ProviderError::Cancelled)) => {
                     return (total_usage, StopReason::Cancelled);
@@ -769,13 +911,17 @@ impl TurnRunner {
             if outcome.tool_calls.is_empty() {
                 // 模型未再发起工具调用，但若用户在运行中插入了 Steer 纠偏，则继续下一轮响应
                 let steered = self.drain_steer_messages().await;
-                if steered.is_empty() {
-                    return (total_usage, outcome.stop_reason);
+                if !steered.is_empty() {
+                    if !self.append_steered_messages(turn_id, steered).await {
+                        return (total_usage, StopReason::Failed);
+                    }
+                    continue;
                 }
-                if !self.append_steered_messages(turn_id, steered).await {
-                    return (total_usage, StopReason::Failed);
+                // 服务端多步暂停（如 Anthropic pause_turn）时自动续跑，受 max_turn_steps 与 cancel 约束
+                if outcome.stop_reason == StopReason::PauseTurn {
+                    continue;
                 }
-                continue;
+                return (total_usage, outcome.stop_reason);
             }
 
             // 执行工具批次（并发只读 + 串行写屏障）
@@ -815,7 +961,7 @@ impl TurnRunner {
             }
         }
 
-        (total_usage, StopReason::MaxTokens)
+        (total_usage, StopReason::MaxSteps)
     }
 
     async fn run_before_turn_hooks(&self, turn_id: TurnId) -> bool {
@@ -857,12 +1003,18 @@ impl TurnRunner {
         true
     }
 
-    async fn run_single_step(&self, turn_id: TurnId) -> Result<ModelStepOutcome, CoreError> {
+    async fn run_single_step(
+        &self,
+        turn_id: TurnId,
+        turn_start: EntryId,
+    ) -> Result<ModelStepOutcome, CoreError> {
         let mut projected = self.project_current().await?;
 
-        // 若投影检测到上下文即将触及预算警戒线，主动先做一次 Compaction
+        // 若投影检测到上下文即将触及预算警戒线，主动先做一次保留尾部安全后缀的 Compaction
         if projected.needs_compaction
-            && let Some(cp) = self.compact_active_branch(None).await?
+            && let Some(cp) = self
+                .compact_active_branch(None, CompactionMode::ProactiveKeepTail(turn_start))
+                .await?
         {
             self.emit_compacted_event(&cp).await;
             projected = self.project_current().await?;
@@ -877,8 +1029,11 @@ impl TurnRunner {
         {
             Ok(out) => out,
             Err(CoreError::Provider(ProviderError::ContextOverflow { .. })) => {
-                // 上游仍然报溢出时：强制执行一次紧急压缩并重投影重试一次
-                if let Some(cp) = self.compact_active_branch(None).await? {
+                // 上游仍然报溢出时：强制执行一次全量紧急压缩并重投影重试一次
+                if let Some(cp) = self
+                    .compact_active_branch(None, CompactionMode::Full)
+                    .await?
+                {
                     self.emit_compacted_event(&cp).await;
                 }
                 let retry_projected = self.project_current().await?;
@@ -903,14 +1058,17 @@ impl TurnRunner {
     }
 
     async fn project_current(&self) -> Result<crate::context::ProjectedContext, CoreError> {
-        let snapshot = self.journal.snapshot().await;
-        ContextProjector::project(
-            &snapshot,
-            &self.pipeline.registry,
-            &self.config.budget,
-            self.estimator.as_ref(),
-            &self.config.projection,
-        )
+        self.journal
+            .with_state(|state| {
+                ContextProjector::project(
+                    state,
+                    &self.pipeline.registry,
+                    &self.config.budget,
+                    self.estimator.as_ref(),
+                    &self.config.projection,
+                )
+            })
+            .await
     }
 
     async fn run_before_model_hooks(
@@ -976,11 +1134,20 @@ impl TurnRunner {
         attempt: usize,
         retry_after: Option<Duration>,
     ) -> Result<(), CoreError> {
-        let factor = 1_u32
-            .checked_shl(u32::try_from(attempt).unwrap_or(10))
-            .unwrap_or(1024);
-        let delay =
-            retry_after.unwrap_or_else(|| self.config.retry_base_delay.saturating_mul(factor));
+        let max_delay = self.config.max_retry_delay;
+        let delay = if let Some(explicit) = retry_after {
+            explicit.min(max_delay)
+        } else {
+            let factor = 1_u32
+                .checked_shl(u32::try_from(attempt).unwrap_or(10))
+                .unwrap_or(1024);
+            let capped = self
+                .config
+                .retry_base_delay
+                .saturating_mul(factor)
+                .min(max_delay);
+            apply_equal_jitter(capped, attempt)
+        };
         tokio::select! {
             () = self.cancel.cancelled() => Err(CoreError::Cancelled),
             () = tokio::time::sleep(delay) => Ok(()),
@@ -1024,49 +1191,30 @@ impl TurnRunner {
     async fn compact_active_branch(
         &self,
         instructions: Option<String>,
+        mode: CompactionMode,
     ) -> Result<Option<SessionEntry>, CoreError> {
-        let snapshot = self.journal.snapshot().await;
-        let branch = snapshot.active_branch()?;
-        if branch.is_empty() {
+        let Some(plan) = self
+            .journal
+            .with_state(|state| {
+                plan_compaction(
+                    state,
+                    mode,
+                    &self.config.model,
+                    self.config.projection.model_override.as_deref(),
+                )
+            })
+            .await?
+        else {
             return Ok(None);
-        }
-
-        let start_idx = branch
-            .iter()
-            .rposition(|e| matches!(e.payload, EntryPayload::CompactionCheckpoint { .. }))
-            .unwrap_or(0);
-
-        let entries_to_compact: Vec<SessionEntry> = branch
-            .iter()
-            .skip(start_idx)
-            .filter(|e| !matches!(e.payload, EntryPayload::SessionCreated { .. }))
-            .map(|e| (*e).clone())
-            .collect();
-
-        if entries_to_compact.is_empty() {
-            return Ok(None);
-        }
-
-        let covers_up_to = entries_to_compact
-            .last()
-            .map(|e| e.id)
-            .ok_or(CoreError::State(crate::error::StateError::EmptySession))?;
-        let original_entry_count = entries_to_compact.len();
-        let model = self
-            .config
-            .projection
-            .model_override
-            .clone()
-            .or_else(|| snapshot.model().map(str::to_owned))
-            .unwrap_or_else(|| self.config.model.clone());
+        };
 
         let result = self
             .compactor
             .compact(
                 CompactionRequest {
                     session_id: self.journal.session_id,
-                    model,
-                    entries: entries_to_compact,
+                    model: plan.model,
+                    entries: plan.entries_to_compact,
                     instructions,
                     target_max_tokens: self.config.budget.effective_input_limit() / 4,
                 },
@@ -1074,12 +1222,15 @@ impl TurnRunner {
             )
             .await?;
 
+        if self.cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
         let entry = self
             .journal
             .append_payload(EntryPayload::CompactionCheckpoint {
                 summary: result.summary,
-                covers_up_to,
-                original_entry_count,
+                covers_up_to: plan.covers_up_to,
+                original_entry_count: plan.original_entry_count,
                 estimated_tokens: result.estimated_tokens,
             })
             .await?;
@@ -1161,11 +1312,138 @@ struct PendingToolCall {
     ended: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompactionMode {
+    ProactiveKeepTail(EntryId),
+    Full,
+}
+
+struct CompactionPlan {
+    model: String,
+    entries_to_compact: Vec<SessionEntry>,
+    covers_up_to: EntryId,
+    original_entry_count: usize,
+}
+
+const fn is_conversational(payload: &EntryPayload) -> bool {
+    matches!(
+        payload,
+        EntryPayload::UserMessage { .. }
+            | EntryPayload::AssistantMessage { .. }
+            | EntryPayload::ToolResults { .. }
+    )
+}
+
+fn find_safe_proactive_cut(active_tail: &[&SessionEntry], turn_start: EntryId) -> Option<usize> {
+    // Steer 同样写入 UserMessage，必须用本轮初始请求的 ID 界定完整尾部。
+    let cut = active_tail.iter().position(|e| e.id == turn_start)?;
+    let previous = active_tail[..cut]
+        .iter()
+        .rev()
+        .find(|e| is_conversational(&e.payload))?;
+    if let EntryPayload::AssistantMessage { content, .. } = &previous.payload
+        && content
+            .iter()
+            .any(|b| matches!(b, ContentBlock::ToolUse { .. }))
+    {
+        return None;
+    }
+    Some(cut)
+}
+
+fn plan_compaction(
+    state: &SessionState,
+    mode: CompactionMode,
+    fallback_model: &str,
+    model_override: Option<&str>,
+) -> Result<Option<CompactionPlan>, CoreError> {
+    let branch = state.active_branch()?;
+    if branch.is_empty() {
+        return Ok(None);
+    }
+
+    let latest_cp = branch
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(idx, e)| match &e.payload {
+            EntryPayload::CompactionCheckpoint { covers_up_to, .. } => {
+                Some((idx, *e, *covers_up_to))
+            }
+            _ => None,
+        });
+
+    let (after_covered, prior_cp) = match latest_cp {
+        Some((cp_idx, cp_entry, covers_up_to)) => {
+            let pos = branch
+                .iter()
+                .position(|e| e.id == covers_up_to)
+                .map_or(cp_idx + 1, |p| p + 1);
+            (pos, Some(cp_entry.clone()))
+        }
+        None => (0, None),
+    };
+
+    let active_tail: Vec<&SessionEntry> = branch
+        .iter()
+        .skip(after_covered)
+        .copied()
+        .filter(|e| {
+            !matches!(
+                e.payload,
+                EntryPayload::SessionCreated { .. } | EntryPayload::CompactionCheckpoint { .. }
+            )
+        })
+        .collect();
+
+    if !active_tail.iter().any(|e| is_conversational(&e.payload)) {
+        return Ok(None);
+    }
+
+    let prefix_len = match mode {
+        CompactionMode::Full => active_tail.len(),
+        CompactionMode::ProactiveKeepTail(turn_start) => {
+            let Some(cut) = find_safe_proactive_cut(&active_tail, turn_start) else {
+                return Ok(None);
+            };
+            cut
+        }
+    };
+
+    let covers_up_to = active_tail
+        .get(prefix_len.saturating_sub(1))
+        .map(|e| e.id)
+        .ok_or(CoreError::State(StateError::EmptySession))?;
+
+    let mut entries_to_compact = Vec::with_capacity(usize::from(prior_cp.is_some()) + prefix_len);
+    if let Some(cp) = prior_cp {
+        entries_to_compact.push(cp);
+    }
+    for entry in active_tail.into_iter().take(prefix_len) {
+        entries_to_compact.push(entry.clone());
+    }
+
+    let original_entry_count = entries_to_compact.len();
+    let model = model_override
+        .map(str::to_owned)
+        .or_else(|| state.model().map(str::to_owned))
+        .unwrap_or_else(|| fallback_model.to_owned());
+
+    Ok(Some(CompactionPlan {
+        model,
+        entries_to_compact,
+        covers_up_to,
+        original_entry_count,
+    }))
+}
+
 #[derive(Default)]
 struct StreamAccumulator {
+    completed_thinking: Vec<ContentBlock>,
     thinking_buf: String,
     thinking_sig: Option<String>,
     redacted_thinking: bool,
+    thinking_active: bool,
     text_buf: String,
     tool_order: Vec<ToolCallId>,
     tool_map: BTreeMap<ToolCallId, PendingToolCall>,
@@ -1182,6 +1460,22 @@ struct ModelStepOutcome {
 }
 
 impl StreamAccumulator {
+    fn flush_current_thinking(&mut self) {
+        if self.thinking_active
+            || !self.thinking_buf.is_empty()
+            || self.thinking_sig.is_some()
+            || self.redacted_thinking
+        {
+            self.completed_thinking.push(ContentBlock::Thinking {
+                text: std::mem::take(&mut self.thinking_buf),
+                signature: self.thinking_sig.take(),
+                redacted: self.redacted_thinking,
+            });
+            self.redacted_thinking = false;
+            self.thinking_active = false;
+        }
+    }
+
     async fn apply_event(
         &mut self,
         turn_id: TurnId,
@@ -1197,6 +1491,11 @@ impl StreamAccumulator {
                     .await;
             }
             ModelStreamEvent::ThinkingDelta(delta) => {
+                // 若前一个思考块已收到加密签名或处于脱敏态，先落块再开启新块，防止签名串块
+                if self.redacted_thinking || self.thinking_sig.is_some() {
+                    self.flush_current_thinking();
+                }
+                self.thinking_active = true;
                 self.emitted_any_delta = true;
                 self.thinking_buf.push_str(&delta);
                 let _ = event_tx
@@ -1204,6 +1503,7 @@ impl StreamAccumulator {
                     .await;
             }
             ModelStreamEvent::ThinkingSignature(sig) => {
+                self.thinking_active = true;
                 // 设计意图：Anthropic SSE 可能把单个 thinking 块的 signature 拆成多帧 signature_delta 下发，
                 // 必须拼接而非覆盖。
                 self.thinking_sig
@@ -1211,13 +1511,19 @@ impl StreamAccumulator {
                     .push_str(&sig);
             }
             ModelStreamEvent::RedactedThinking => {
+                self.flush_current_thinking();
+                self.thinking_active = true;
                 self.redacted_thinking = true;
             }
             ModelStreamEvent::ToolCallStart { id, name } => {
                 self.emitted_any_delta = true;
-                if !self.tool_map.contains_key(&id) {
-                    self.tool_order.push(id.clone());
+                if let Some(existing) = self.tool_map.get_mut(&id) {
+                    if existing.name.is_empty() && !name.is_empty() {
+                        existing.name.clone_from(&name);
+                    }
+                    return;
                 }
+                self.tool_order.push(id.clone());
                 self.tool_map.insert(
                     id.clone(),
                     PendingToolCall {
@@ -1237,18 +1543,18 @@ impl StreamAccumulator {
                     .await;
             }
             ModelStreamEvent::ToolCallArgsDelta { id, delta } => {
-                self.emitted_any_delta = true;
                 if let Some(pending) = self.tool_map.get_mut(&id) {
+                    self.emitted_any_delta = true;
                     pending.args_buf.push_str(&delta);
+                    let _ = event_tx
+                        .send(AgentEvent::ModelToolCallDelta {
+                            turn_id,
+                            call_id: id,
+                            name: None,
+                            args_delta: delta,
+                        })
+                        .await;
                 }
-                let _ = event_tx
-                    .send(AgentEvent::ModelToolCallDelta {
-                        turn_id,
-                        call_id: id,
-                        name: None,
-                        args_delta: delta,
-                    })
-                    .await;
             }
             ModelStreamEvent::ToolCallEnd { id } => {
                 if let Some(pending) = self.tool_map.get_mut(&id) {
@@ -1263,14 +1569,8 @@ impl StreamAccumulator {
     }
 
     fn finalize(mut self, stop_reason: StopReason) -> ModelStepOutcome {
-        let mut assistant_blocks = Vec::new();
-        if !self.thinking_buf.is_empty() || self.thinking_sig.is_some() || self.redacted_thinking {
-            assistant_blocks.push(ContentBlock::Thinking {
-                text: self.thinking_buf,
-                signature: self.thinking_sig,
-                redacted: self.redacted_thinking,
-            });
-        }
+        self.flush_current_thinking();
+        let mut assistant_blocks = self.completed_thinking;
         if !self.text_buf.is_empty() {
             assistant_blocks.push(ContentBlock::Text {
                 text: self.text_buf,
@@ -1315,6 +1615,24 @@ impl StreamAccumulator {
             stop_reason,
         }
     }
+}
+
+fn apply_equal_jitter(capped: Duration, attempt: usize) -> Duration {
+    let millis = u64::try_from(capped.as_millis()).unwrap_or(u64::MAX);
+    if millis <= 1 {
+        return capped;
+    }
+    let half = millis / 2;
+    let span = millis - half;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+    let attempt_u64 = u64::try_from(attempt).unwrap_or(u64::MAX);
+    let mut z = nanos ^ attempt_u64.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    Duration::from_millis(half.saturating_add(z % (span + 1)))
 }
 
 fn now_ms() -> i64 {

@@ -407,40 +407,67 @@ impl ToolOutput {
 
     /// 生成压缩为单行、且按 Unicode 字符数截断至 `max_chars` 的简洁预览（用于 `ToolFinished` 事件）。
     pub fn preview(&self, max_chars: usize) -> String {
-        let mut combined = String::new();
+        let mut out = String::new();
+        let mut count = 0usize;
+        let mut need_space = false;
+        let mut truncated = false;
+
+        let mut push_segment = |segment: &str| {
+            for ch in segment.chars() {
+                if ch.is_whitespace() {
+                    if !out.is_empty() {
+                        need_space = true;
+                    }
+                    continue;
+                }
+                if need_space {
+                    if count >= max_chars {
+                        truncated = true;
+                        return false;
+                    }
+                    out.push(' ');
+                    count += 1;
+                    need_space = false;
+                }
+                if count >= max_chars {
+                    truncated = true;
+                    return false;
+                }
+                out.push(ch);
+                count += 1;
+            }
+            if !out.is_empty() {
+                need_space = true;
+            }
+            true
+        };
+
         for block in &self.content {
             match block {
-                ToolOutputBlock::Text { text } => {
-                    if !combined.is_empty() {
-                        combined.push(' ');
-                    }
-                    combined.push_str(text);
-                }
+                ToolOutputBlock::Text { text } if !push_segment(text) => break,
                 ToolOutputBlock::TruncatedNotice {
                     original_bytes,
                     kept_bytes,
                     ..
                 } => {
-                    if !combined.is_empty() {
-                        combined.push(' ');
-                    }
-                    // 使用 write! 直接写入缓冲区，避免 format! 产生多余堆分配
+                    // 使用 write! 构造紧凑摘要片段，达到 max_chars 后即停止继续扫描其余块
+                    let mut notice = String::new();
                     let _ = write!(
-                        combined,
+                        notice,
                         "[truncated: kept {kept_bytes} of {original_bytes} bytes]"
                     );
+                    if !push_segment(&notice) {
+                        break;
+                    }
                 }
                 _ => {}
             }
         }
-        let normalized: String = combined.split_whitespace().collect::<Vec<_>>().join(" ");
-        let mut chars = normalized.chars();
-        let preview: String = chars.by_ref().take(max_chars).collect();
-        if chars.next().is_some() {
-            format!("{preview}...")
-        } else {
-            preview
+
+        if truncated {
+            out.push_str("...");
         }
+        out
     }
 }
 
@@ -629,7 +656,7 @@ pub trait Hook: Send + Sync {
         Ok(ToolHookAction::Continue)
     }
 
-    /// 工具执行与截断保护后触发，可审计或对输出做敏感信息脱敏。
+    /// 工具执行后、输出截断落盘前触发，可审计或对输出做敏感信息脱敏。
     async fn after_tool(
         &self,
         _ctx: &ToolHookContext,
@@ -687,4 +714,35 @@ pub trait CompactionStrategy: Send + Sync {
         request: CompactionRequest,
         cancel: CancellationToken,
     ) -> Result<CompactionResult, CoreError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_output_preview_normalizes_whitespace_and_truncates_utf8_cleanly() {
+        let empty = ToolOutput::text("   \n\t  ");
+        assert_eq!(empty.preview(10), "");
+        assert_eq!(empty.preview(0), "");
+
+        let spaced = ToolOutput {
+            content: vec![
+                ToolOutputBlock::text("  hello \n  world "),
+                ToolOutputBlock::TruncatedNotice {
+                    original_bytes: 100,
+                    kept_bytes: 20,
+                    spill_path: None,
+                },
+            ],
+            is_error: false,
+        };
+        assert_eq!(spaced.preview(11), "hello world...");
+        assert_eq!(spaced.preview(5), "hello...");
+
+        let exact = ToolOutput::text("  你好世界  ");
+        assert_eq!(exact.preview(4), "你好世界");
+        assert_eq!(exact.preview(3), "你好世...");
+        assert_eq!(exact.preview(0), "...");
+    }
 }

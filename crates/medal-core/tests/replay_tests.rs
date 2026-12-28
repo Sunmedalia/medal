@@ -19,18 +19,19 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::stream;
 use medal_core::{
-    AgentRuntime, BoxStream, CommandOutput, CommandSpec, ContextBudget, CoreError,
-    DeterministicCompactor, ExecutionSandbox, HeuristicTokenEstimator, Hook, ModelProvider,
-    ModelRequest, ModelStreamEvent, PathAccess, PolicyAction, PolicyConfig, PolicyEngine,
-    PolicyRule, PostToolHookAction, ProtectedPathPolicy, ProviderCapabilities, ProviderError,
-    RuntimeConfig, RuntimeDeps, SandboxError, SessionStore, ShellPrefixPolicy, StoreError,
-    SubagentSpawner, SubagentSpec, Tool, ToolContext, ToolError, ToolHookAction, ToolHookContext,
-    ToolOutput, ToolRegistry, TruncationConfig,
+    AgentRuntime, BoxStream, CommandOutput, CommandSpec, CompactionRequest, CompactionResult,
+    CompactionStrategy, ContextBudget, CoreError, DeterministicCompactor, ExecutionSandbox,
+    HeuristicTokenEstimator, Hook, ModelProvider, ModelRequest, ModelStreamEvent, PathAccess,
+    PolicyAction, PolicyConfig, PolicyEngine, PolicyRule, PostToolHookAction, ProjectionConfig,
+    ProtectedPathPolicy, ProviderCapabilities, ProviderError, ReasoningEffort, RuntimeConfig,
+    RuntimeDeps, SandboxError, SessionStore, ShellPrefixPolicy, StateError, StoreError,
+    SubagentSpawner, SubagentSpec, ThinkingConfig, Tool, ToolContext, ToolError, ToolHookAction,
+    ToolHookContext, ToolOutput, ToolRegistry, TruncationConfig,
 };
 use medal_protocol::{
     AgentEvent, ApprovalDecision, CapabilityKind, ConcurrencySafety, ContentBlock, EntryPayload,
-    PolicyMode, SessionEntry, SessionId, SessionMeta, StopReason, TokenUsage, ToolCallId,
-    ToolOutputBlock, ToolSpec,
+    ErrorCode, PolicyMode, SessionEntry, SessionId, SessionMeta, StopReason, TokenUsage,
+    ToolCallId, ToolOutputBlock, ToolSpec,
 };
 use serde_json::{Value, json};
 use tempfile::tempdir;
@@ -399,7 +400,9 @@ impl Tool for GateTool {
     }
 }
 
-struct GuardHook;
+struct GuardHook {
+    observed_after_inputs: Arc<Mutex<Vec<Value>>>,
+}
 
 #[async_trait]
 impl Hook for GuardHook {
@@ -421,9 +424,18 @@ impl Hook for GuardHook {
 
     async fn after_tool(
         &self,
-        _ctx: &ToolHookContext,
+        ctx: &ToolHookContext,
         output: &ToolOutput,
     ) -> Result<PostToolHookAction, CoreError> {
+        if ctx.input["mode"] == "fail" {
+            return Err(CoreError::Config {
+                message: "private hook diagnostics".into(),
+            });
+        }
+        self.observed_after_inputs
+            .lock()
+            .await
+            .push(ctx.input.clone());
         let mut changed = false;
         let blocks = output
             .content
@@ -985,13 +997,16 @@ async fn hooks_modify_block_redact_and_output_truncation() -> TestResult {
         max_inline_bytes: 220,
         spill_dir: Some(spill_dir.path().to_path_buf()),
     };
+    let observed_after_inputs = Arc::new(Mutex::new(Vec::new()));
     let mut deps = base_deps(
         provider,
         Arc::clone(&store) as Arc<dyn SessionStore>,
         reg,
         PolicyEngine::safe_defaults(),
     );
-    deps.hooks.push(Arc::new(GuardHook));
+    deps.hooks.push(Arc::new(GuardHook {
+        observed_after_inputs: Arc::clone(&observed_after_inputs),
+    }));
 
     let (handle, mut rx) = AgentRuntime::spawn_new(cfg, deps).await?;
     handle.prompt("test hooks").await?;
@@ -1006,6 +1021,10 @@ async fn hooks_modify_block_redact_and_output_truncation() -> TestResult {
     assert!(finished[1].2.contains("mode=rewritten"));
     assert!(!finished[1].2.contains("SECRET_TOKEN_123"));
     assert!(finished[1].2.contains("[REDACTED]"));
+    assert_eq!(
+        observed_after_inputs.lock().await.as_slice(),
+        &[json!({"mode": "rewritten"})]
+    );
 
     let entries = store.entries(&handle.session_id()).await;
     let tool_results_json = entries
@@ -1018,6 +1037,11 @@ async fn hooks_modify_block_redact_and_output_truncation() -> TestResult {
     assert!(tool_results_json.contains("TruncatedNotice"));
     assert!(tool_results_json.contains("h2.txt"));
     assert!(!tool_results_json.contains("SECRET_TOKEN_123"));
+
+    // 验证先脱敏后落盘：磁盘 spill 文件内不得残留未脱敏密钥
+    let spilled_disk = tokio::fs::read_to_string(spill_dir.path().join("h2.txt")).await?;
+    assert!(spilled_disk.contains("[REDACTED]"));
+    assert!(!spilled_disk.contains("SECRET_TOKEN_123"));
 
     handle.shutdown().await?;
     Ok(())
@@ -1045,6 +1069,7 @@ fn build_spawner(
         compactor: Arc::new(DeterministicCompactor),
         estimator: Arc::new(HeuristicTokenEstimator),
         budget: ContextBudget::default(),
+        projection: ProjectionConfig::default(),
         default_tool_timeout: Duration::from_secs(5),
         truncation: TruncationConfig::default(),
         sandbox_enabled: false,
@@ -1360,6 +1385,728 @@ async fn failed_mode_change_preserves_approval_and_failed_turn_remains_recoverab
             ..
         })
     ));
+    handle.shutdown().await?;
+    Ok(())
+}
+
+// =============================================================================
+// 测试 8：审批后致命工具错误仍留痕、超时级联取消、PauseTurn / MaxSteps、多思考块与平滑压缩
+// =============================================================================
+
+struct FatalAfterApprovalTool;
+
+#[async_trait]
+impl Tool for FatalAfterApprovalTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "fatal_mut".to_owned(),
+            description: "fails internally".to_owned(),
+            input_schema: json!({}),
+            concurrency: ConcurrencySafety::MutatingSerial,
+            capability: CapabilityKind::FsWrite,
+        }
+    }
+
+    async fn execute(&self, _ctx: ToolContext, _input: Value) -> Result<ToolOutput, ToolError> {
+        Err(ToolError::Internal {
+            message: "disk hardware fault".to_owned(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn approval_record_and_tool_finished_preserved_on_fatal_tool_error() -> TestResult {
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(FatalAfterApprovalTool))?;
+
+    let provider = Arc::new(ScriptedProvider::new(vec![tool_call_events(vec![(
+        "f1",
+        "fatal_mut",
+        json!({}),
+    )])?]));
+    let store = Arc::new(InMemoryStore::default());
+
+    let (handle, mut rx) = AgentRuntime::spawn_new(
+        RuntimeConfig::new("mock", "sys", "/tmp"),
+        base_deps(
+            provider.clone(),
+            Arc::clone(&store) as Arc<dyn SessionStore>,
+            reg,
+            PolicyEngine::safe_defaults(),
+        ),
+    )
+    .await?;
+
+    handle.prompt("run fatal").await?;
+    let mut saw_started = false;
+    let mut saw_finished_err = false;
+    let final_stop = loop {
+        match next_event(&mut rx).await? {
+            AgentEvent::ApprovalRequested { call_id, .. } => {
+                handle
+                    .approve_tool(call_id, ApprovalDecision::ApproveOnce)
+                    .await?;
+            }
+            AgentEvent::ToolStarted { .. } => saw_started = true,
+            AgentEvent::ToolFinished {
+                is_error,
+                output_preview,
+                ..
+            } => {
+                assert!(!output_preview.contains("disk hardware fault"));
+                saw_finished_err = is_error;
+            }
+            AgentEvent::TurnCompleted { stop_reason, .. } => break stop_reason,
+            _ => {}
+        }
+    };
+
+    assert!(saw_started);
+    assert!(saw_finished_err);
+    assert_eq!(final_stop, StopReason::Failed);
+
+    let entries = store.entries(&handle.session_id()).await;
+    assert!(entries.iter().any(|e| matches!(
+        &e.payload,
+        EntryPayload::ApprovalRecorded { tool_name, decision: ApprovalDecision::ApproveOnce, .. }
+            if tool_name == "fatal_mut"
+    )));
+    assert!(entries.iter().any(|e| matches!(
+        &e.payload,
+        EntryPayload::ToolResults { results, .. } if !results.is_empty()
+    )));
+
+    handle.prompt("follow up").await?;
+    drain_until_turn_done(&mut rx).await?;
+    let reqs = provider.recorded_requests().await;
+    let follow_up = format!("{:?}", reqs[1].messages);
+    assert!(!follow_up.contains("disk hardware fault"));
+    assert!(follow_up.contains("Verify side effects"));
+    handle.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn tool_timeout_cancels_child_token_cleanly() -> TestResult {
+    let saw_cancel = Arc::new(AtomicBool::new(false));
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(BlockingTool {
+        was_cancelled: Arc::clone(&saw_cancel),
+    }))?;
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        tool_call_events(vec![("t1", "blocking_tool", json!({}))])?,
+        text_reply("recovered after timeout"),
+    ]));
+    let mut cfg = RuntimeConfig::new("mock", "sys", "/tmp");
+    cfg.default_tool_timeout = Duration::from_millis(40);
+
+    let (handle, mut rx) = AgentRuntime::spawn_new(
+        cfg,
+        base_deps(
+            provider,
+            Arc::new(InMemoryStore::default()),
+            reg,
+            PolicyEngine::new(PolicyConfig::allow_all()),
+        ),
+    )
+    .await?;
+
+    handle.prompt("timeout test").await?;
+    let events = drain_until_turn_done(&mut rx).await?;
+
+    assert!(saw_cancel.load(Ordering::SeqCst));
+    let finished = extract_tool_finished(&events);
+    assert_eq!(finished.len(), 1);
+    assert!(finished[0].1);
+    assert!(finished[0].2.contains("timed out"));
+    assert!(matches!(
+        events.last(),
+        Some(AgentEvent::TurnCompleted {
+            stop_reason: StopReason::EndTurn,
+            ..
+        })
+    ));
+
+    handle.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn pause_turn_continues_automatically_and_max_steps_stops_with_max_steps() -> TestResult {
+    // 1) PauseTurn 自动续跑直到 EndTurn
+    let provider_pause = Arc::new(ScriptedProvider::new(vec![
+        ScriptedResponse::Events(vec![
+            Ok(ModelStreamEvent::TextDelta("part 1 ".to_owned())),
+            Ok(ModelStreamEvent::Done {
+                stop_reason: StopReason::PauseTurn,
+            }),
+        ]),
+        text_reply("part 2"),
+    ]));
+    let (handle, mut rx) = AgentRuntime::spawn_new(
+        RuntimeConfig::new("mock", "sys", "/tmp"),
+        base_deps(
+            Arc::clone(&provider_pause) as Arc<dyn ModelProvider>,
+            Arc::new(InMemoryStore::default()),
+            ToolRegistry::new(),
+            PolicyEngine::safe_defaults(),
+        ),
+    )
+    .await?;
+    handle.prompt("pause turn").await?;
+    let events = drain_until_turn_done(&mut rx).await?;
+    assert!(matches!(
+        events.last(),
+        Some(AgentEvent::TurnCompleted {
+            stop_reason: StopReason::EndTurn,
+            ..
+        })
+    ));
+    assert_eq!(provider_pause.recorded_requests().await.len(), 2);
+    handle.shutdown().await?;
+
+    // 2) 触及 max_turn_steps 应精确返回 StopReason::MaxSteps
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(EchoNamedTool {
+        name: "echo".to_owned(),
+        capability: CapabilityKind::Pure,
+    }))?;
+    let provider_steps = Arc::new(ScriptedProvider::new(vec![
+        tool_call_events(vec![("s1", "echo", json!({}))])?,
+        tool_call_events(vec![("s2", "echo", json!({}))])?,
+        tool_call_events(vec![("s3", "echo", json!({}))])?,
+    ]));
+    let mut cfg = RuntimeConfig::new("mock", "sys", "/tmp");
+    cfg.max_turn_steps = 2;
+    let (handle, mut rx) = AgentRuntime::spawn_new(
+        cfg,
+        base_deps(
+            Arc::clone(&provider_steps) as Arc<dyn ModelProvider>,
+            Arc::new(InMemoryStore::default()),
+            reg,
+            PolicyEngine::safe_defaults(),
+        ),
+    )
+    .await?;
+    handle.prompt("loop steps").await?;
+    let events = drain_until_turn_done(&mut rx).await?;
+    assert!(matches!(
+        events.last(),
+        Some(AgentEvent::TurnCompleted {
+            stop_reason: StopReason::MaxSteps,
+            ..
+        })
+    ));
+    assert_eq!(provider_steps.recorded_requests().await.len(), 2);
+    handle.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn stream_accumulator_preserves_multiple_and_redacted_thinking_blocks() -> TestResult {
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(EchoNamedTool {
+        name: "echo".to_owned(),
+        capability: CapabilityKind::Pure,
+    }))?;
+    let call_id = ToolCallId::new("mt1")?;
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        ScriptedResponse::Events(vec![
+            Ok(ModelStreamEvent::ThinkingDelta("t1".to_owned())),
+            Ok(ModelStreamEvent::ThinkingSignature("sig1".to_owned())),
+            Ok(ModelStreamEvent::RedactedThinking),
+            Ok(ModelStreamEvent::ThinkingSignature("sig2".to_owned())),
+            Ok(ModelStreamEvent::ThinkingDelta("t3".to_owned())),
+            Ok(ModelStreamEvent::ThinkingSignature("sig3".to_owned())),
+            Ok(ModelStreamEvent::ToolCallStart {
+                id: call_id.clone(),
+                name: "echo".to_owned(),
+            }),
+            Ok(ModelStreamEvent::ToolCallArgsDelta {
+                id: call_id.clone(),
+                delta: "{}".to_owned(),
+            }),
+            Ok(ModelStreamEvent::ToolCallEnd { id: call_id }),
+            Ok(ModelStreamEvent::Done {
+                stop_reason: StopReason::ToolUse,
+            }),
+        ]),
+        text_reply("final"),
+    ]));
+
+    let (handle, mut rx) = AgentRuntime::spawn_new(
+        RuntimeConfig::new("mock", "sys", "/tmp"),
+        base_deps(
+            Arc::clone(&provider) as Arc<dyn ModelProvider>,
+            Arc::new(InMemoryStore::default()),
+            reg,
+            PolicyEngine::safe_defaults(),
+        ),
+    )
+    .await?;
+
+    handle.prompt("multi thinking").await?;
+    let events = drain_until_turn_done(&mut rx).await?;
+    assert!(matches!(
+        events.last(),
+        Some(AgentEvent::TurnCompleted {
+            stop_reason: StopReason::EndTurn,
+            ..
+        })
+    ));
+
+    let reqs = provider.recorded_requests().await;
+    let assistant_blocks = &reqs[1].messages[1].content;
+    let thinking_blocks: Vec<(&str, Option<&str>, bool)> = assistant_blocks
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::Thinking {
+                text,
+                signature,
+                redacted,
+            } => Some((text.as_str(), signature.as_deref(), *redacted)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        thinking_blocks,
+        vec![
+            ("t1", Some("sig1"), false),
+            ("", Some("sig2"), true),
+            ("t3", Some("sig3"), false),
+        ]
+    );
+
+    handle.shutdown().await?;
+    Ok(())
+}
+
+struct SlowCancelCompactor {
+    started: Arc<Notify>,
+    saw_cancel: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl CompactionStrategy for SlowCancelCompactor {
+    async fn compact(
+        &self,
+        _request: CompactionRequest,
+        cancel: CancellationToken,
+    ) -> Result<CompactionResult, CoreError> {
+        self.started.notify_one();
+        cancel.cancelled().await;
+        self.saw_cancel.store(true, Ordering::SeqCst);
+        Err(CoreError::Cancelled)
+    }
+}
+
+#[tokio::test]
+async fn manual_compact_empty_branch_emits_error_and_in_flight_compact_is_cancellable() -> TestResult
+{
+    let started = Arc::new(Notify::new());
+    let saw_cancel = Arc::new(AtomicBool::new(false));
+    let mut deps = base_deps(
+        Arc::new(ScriptedProvider::new(vec![text_reply("ok")])),
+        Arc::new(InMemoryStore::default()),
+        ToolRegistry::new(),
+        PolicyEngine::safe_defaults(),
+    );
+    deps.compactor = Arc::new(SlowCancelCompactor {
+        started: Arc::clone(&started),
+        saw_cancel: Arc::clone(&saw_cancel),
+    });
+
+    let (handle, mut rx) =
+        AgentRuntime::spawn_new(RuntimeConfig::new("mock", "sys", "/tmp"), deps).await?;
+    assert!(matches!(
+        next_event(&mut rx).await?,
+        AgentEvent::SessionReady { .. }
+    ));
+
+    // 空分支手动 /compact 立即返回 InvalidState 错误，不挂起超时
+    handle.compact(None).await?;
+    assert!(matches!(
+        next_event(&mut rx).await?,
+        AgentEvent::Error {
+            code: ErrorCode::InvalidState,
+            ..
+        }
+    ));
+
+    // 有消息后启动异步压缩并在运行中 Cancel
+    handle.prompt("hello").await?;
+    drain_until_turn_done(&mut rx).await?;
+
+    handle.compact(Some("focus".to_owned())).await?;
+    tokio::time::timeout(Duration::from_secs(2), started.notified()).await?;
+    handle.cancel().await?;
+
+    assert!(matches!(
+        next_event(&mut rx).await?,
+        AgentEvent::Error {
+            code: ErrorCode::Cancelled,
+            ..
+        }
+    ));
+    assert!(saw_cancel.load(Ordering::SeqCst));
+
+    handle.shutdown().await?;
+    Ok(())
+}
+
+struct RecordingCompactor {
+    calls: Mutex<Vec<Vec<SessionEntry>>>,
+}
+
+#[async_trait]
+impl CompactionStrategy for RecordingCompactor {
+    async fn compact(
+        &self,
+        request: CompactionRequest,
+        cancel: CancellationToken,
+    ) -> Result<CompactionResult, CoreError> {
+        self.calls.lock().await.push(request.entries.clone());
+        DeterministicCompactor.compact(request, cancel).await
+    }
+}
+
+#[tokio::test]
+async fn proactive_compaction_preserves_latest_turn_and_second_compaction_keeps_sliding_tail()
+-> TestResult {
+    let recorder = Arc::new(RecordingCompactor {
+        calls: Mutex::new(Vec::new()),
+    });
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        text_reply("answer_one"),
+        text_reply("answer_two"),
+        text_reply("answer_three"),
+        text_reply("answer_four"),
+    ]));
+    let store = Arc::new(InMemoryStore::default());
+
+    let mut cfg = RuntimeConfig::new("mock", "sys", "/tmp");
+    cfg.budget = ContextBudget {
+        context_window: 240,
+        reserve_output_tokens: 40,
+        compaction_threshold_percent: 40, // trigger = 80 tokens
+        max_compaction_trigger_tokens: None,
+    };
+
+    let mut deps = base_deps(
+        Arc::clone(&provider) as Arc<dyn ModelProvider>,
+        Arc::clone(&store) as Arc<dyn SessionStore>,
+        ToolRegistry::new(),
+        PolicyEngine::safe_defaults(),
+    );
+    deps.compactor = Arc::clone(&recorder) as Arc<dyn CompactionStrategy>;
+
+    let (handle, mut rx) = AgentRuntime::spawn_new(cfg, deps).await?;
+
+    let short_pad = "word ".repeat(6);
+    handle.prompt(format!("turn1 {short_pad}")).await?;
+    drain_until_turn_done(&mut rx).await?;
+
+    handle.prompt(format!("turn2 {short_pad}")).await?;
+    drain_until_turn_done(&mut rx).await?;
+
+    let medium_pad = "word ".repeat(12);
+    handle
+        .prompt(format!("turn3_latest_question {medium_pad}"))
+        .await?;
+    drain_until_turn_done(&mut rx).await?;
+
+    let large_pad = "extra ".repeat(35);
+    handle.prompt(format!("turn4_followup {large_pad}")).await?;
+    drain_until_turn_done(&mut rx).await?;
+
+    let reqs = provider.recorded_requests().await;
+    // 第 3 轮请求前触发第 1 次主动压缩，但保留最新一轮提问不被压没
+    let req3_msgs = format!("{:?}", reqs[2].messages);
+    assert!(req3_msgs.contains("Conversation Summary"));
+    assert!(req3_msgs.contains("turn3_latest_question"));
+
+    // 第 4 轮触发第 2 次主动压缩，必须把上次检查点 + 上次保留的尾部一起传入 compactor
+    let recorded_calls = recorder.calls.lock().await;
+    assert_eq!(recorded_calls.len(), 2);
+    let second_call_dump = format!("{:?}", recorded_calls[1]);
+    assert!(second_call_dump.contains("CompactionCheckpoint"));
+    assert!(second_call_dump.contains("turn3_latest_question"));
+
+    handle.shutdown().await?;
+    Ok(())
+}
+
+struct EmptySessionStore;
+
+#[async_trait]
+impl SessionStore for EmptySessionStore {
+    async fn append(
+        &self,
+        _session_id: &SessionId,
+        _entry: &SessionEntry,
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    async fn load_entries(&self, _session_id: &SessionId) -> Result<Vec<SessionEntry>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    async fn list_sessions(&self) -> Result<Vec<SessionMeta>, StoreError> {
+        Ok(Vec::new())
+    }
+}
+
+#[tokio::test]
+async fn resume_rejects_empty_session_and_subagent_inherits_projection_config() -> TestResult {
+    let empty_err = AgentRuntime::resume(
+        SessionId::new(),
+        RuntimeConfig::new("mock", "sys", "/tmp"),
+        base_deps(
+            Arc::new(ScriptedProvider::new(Vec::new())),
+            Arc::new(EmptySessionStore),
+            ToolRegistry::new(),
+            PolicyEngine::safe_defaults(),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        empty_err,
+        CoreError::State(StateError::EmptySession)
+    ));
+
+    let dummy_flag = Arc::new(AtomicBool::new(false));
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(ProbeTool {
+        name: "read_only_probe".to_owned(),
+        concurrency: ConcurrencySafety::ReadOnlyParallel,
+        capability: CapabilityKind::FsRead,
+        block_on_cancel: false,
+        child_cancelled: dummy_flag,
+    }))?;
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        tool_call_events(vec![(
+            "p_cfg",
+            "spawn_subagent",
+            json!({"prompt": "check"}),
+        )])?,
+        text_reply("child ok"),
+        text_reply("parent ok"),
+    ]));
+    let store = Arc::new(InMemoryStore::default());
+    let policy = PolicyEngine::safe_defaults();
+    let mut spawner = build_spawner(
+        Arc::clone(&provider) as Arc<dyn ModelProvider>,
+        Arc::clone(&store) as Arc<dyn SessionStore>,
+        &reg,
+        &policy,
+    );
+    spawner.projection = ProjectionConfig {
+        model_override: Some("parent-override".to_owned()),
+        system_prompt_override: Some("parent-sys".to_owned()),
+        max_tokens: 2_048,
+        thinking: ThinkingConfig::adaptive(ReasoningEffort::High),
+        cache_key: Some("parent-cache-key".to_owned()),
+        ..ProjectionConfig::default()
+    };
+    reg.register(Arc::new(SpawnTool { spawner }))?;
+
+    let mut cfg = RuntimeConfig::new("mock", "sys", "/tmp");
+    cfg.projection.cache_key = Some("parent-cache-key".to_owned());
+    let (handle, mut rx) = AgentRuntime::spawn_new(
+        cfg,
+        base_deps(
+            Arc::clone(&provider) as Arc<dyn ModelProvider>,
+            store,
+            reg,
+            policy,
+        ),
+    )
+    .await?;
+
+    handle.prompt("delegate").await?;
+    loop {
+        match next_event(&mut rx).await? {
+            AgentEvent::ApprovalRequested { call_id, .. } => {
+                handle
+                    .approve_tool(call_id, ApprovalDecision::ApproveOnce)
+                    .await?;
+            }
+            AgentEvent::TurnCompleted { .. } => break,
+            _ => {}
+        }
+    }
+
+    let reqs = provider.recorded_requests().await;
+    assert_eq!(reqs.len(), 3);
+    let child_req = &reqs[1];
+    assert_eq!(child_req.max_tokens, 2_048);
+    assert_eq!(
+        child_req.thinking,
+        ThinkingConfig::adaptive(ReasoningEffort::High)
+    );
+    assert_ne!(child_req.cache_key.as_deref(), Some("parent-cache-key"));
+    assert_eq!(child_req.system_prompt, "child");
+
+    handle.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn post_hook_failure_keeps_raw_output_and_diagnostics_out_of_history() -> TestResult {
+    let mut registry = ToolRegistry::new();
+    registry.register(Arc::new(VerboseTool))?;
+    let provider = Arc::new(ScriptedProvider::new(vec![tool_call_events(vec![(
+        "private",
+        "verbose_tool",
+        json!({"mode":"fail"}),
+    )])?]));
+    let store = Arc::new(InMemoryStore::default());
+    let mut deps = base_deps(
+        provider.clone(),
+        store.clone(),
+        registry,
+        PolicyEngine::safe_defaults(),
+    );
+    deps.hooks.push(Arc::new(GuardHook {
+        observed_after_inputs: Arc::default(),
+    }));
+    let spill = tempdir()?;
+    let mut cfg = RuntimeConfig::new("mock", "sys", "/tmp");
+    cfg.truncation = TruncationConfig {
+        max_inline_bytes: 48,
+        spill_dir: Some(spill.path().to_owned()),
+    };
+    let (handle, mut rx) = AgentRuntime::spawn_new(cfg, deps).await?;
+    handle.prompt("run hook").await?;
+    let events = drain_until_turn_done(&mut rx).await?;
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::Error { message, .. } if message.contains("private hook diagnostics"))));
+    assert!(matches!(
+        events.last(),
+        Some(AgentEvent::TurnCompleted {
+            stop_reason: StopReason::Failed,
+            ..
+        })
+    ));
+    handle.prompt("continue").await?;
+    drain_until_turn_done(&mut rx).await?;
+    let reqs = provider.recorded_requests().await;
+    let entries = store.entries(&handle.session_id()).await;
+    let visible = format!(
+        "{:?} {:?} {entries:?}",
+        extract_tool_finished(&events),
+        reqs[1].messages
+    );
+    let spilled = std::fs::read_to_string(spill.path().join("private.txt"))?;
+    for secret in ["SECRET_TOKEN_123", "private hook diagnostics"] {
+        assert!(!visible.contains(secret));
+        assert!(!spilled.contains(secret));
+    }
+    handle.shutdown().await?;
+    Ok(())
+}
+
+struct PauseAfterTurn {
+    entered: Notify,
+    release: Notify,
+}
+
+#[async_trait]
+impl Hook for PauseAfterTurn {
+    fn name(&self) -> &'static str {
+        "pause-after-turn"
+    }
+    async fn after_turn(
+        &self,
+        _: SessionId,
+        _: medal_protocol::TurnId,
+        _: TokenUsage,
+        _: StopReason,
+    ) -> Result<(), CoreError> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn cancel_during_after_turn_suppresses_queued_steer() -> TestResult {
+    let hook = Arc::new(PauseAfterTurn {
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    let provider = Arc::new(ScriptedProvider::new(vec![text_reply("ok")]));
+    let mut deps = base_deps(
+        provider.clone(),
+        Arc::new(InMemoryStore::default()),
+        ToolRegistry::new(),
+        PolicyEngine::safe_defaults(),
+    );
+    deps.hooks.push(hook.clone());
+    let (handle, mut rx) =
+        AgentRuntime::spawn_new(RuntimeConfig::new("mock", "sys", "/tmp"), deps).await?;
+    handle.prompt("first").await?;
+    tokio::time::timeout(Duration::from_secs(2), hook.entered.notified()).await?;
+    handle.steer("queued followup").await?;
+    handle.cancel().await?;
+    // 使用同一指令队列上的确认事件作为屏障，确保 Cancel 已被处理。
+    handle.set_policy_mode(PolicyMode::AutoEdit).await?;
+    while !matches!(
+        next_event(&mut rx).await?,
+        AgentEvent::PolicyModeChanged { .. }
+    ) {}
+    hook.release.notify_one();
+    let events = drain_until_turn_done(&mut rx).await?;
+    assert!(matches!(
+        events.last(),
+        Some(AgentEvent::TurnCompleted {
+            stop_reason: StopReason::Cancelled,
+            ..
+        })
+    ));
+    handle.shutdown().await?;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await?
+            .is_none()
+    );
+    assert_eq!(provider.recorded_requests().await.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn proactive_compaction_never_consumes_the_only_turn_or_its_tool_steps() -> TestResult {
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(VerboseTool))?;
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        tool_call_events(vec![("read", "verbose_tool", json!({}))])?,
+        text_reply("done"),
+    ]));
+    let deps = base_deps(
+        provider.clone(),
+        Arc::new(InMemoryStore::default()),
+        reg,
+        PolicyEngine::safe_defaults(),
+    );
+    let mut cfg = RuntimeConfig::new("mock", "sys", "/tmp");
+    cfg.budget.max_compaction_trigger_tokens = Some(100);
+    let (handle, mut rx) = AgentRuntime::spawn_new(cfg, deps).await?;
+    let prompt = format!("{} CURRENT_TASK", "word ".repeat(100));
+    handle.prompt(prompt.clone()).await?;
+    let events = drain_until_turn_done(&mut rx).await?;
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ContextCompacted { .. }))
+    );
+    let reqs = provider.recorded_requests().await;
+    assert_eq!(reqs.len(), 2);
+    for req in reqs {
+        assert_eq!(req.messages[0].content, vec![ContentBlock::text(&prompt)]);
+    }
     handle.shutdown().await?;
     Ok(())
 }

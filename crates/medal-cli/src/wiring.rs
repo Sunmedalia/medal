@@ -135,6 +135,13 @@ async fn build_runtime_bundle(
     let subagent_store: Arc<dyn SessionStore> = Arc::new(MemorySessionStore::new());
     let truncation = TruncationConfig::default();
     let default_tool_timeout = Duration::from_secs(120);
+    let projection = ProjectionConfig {
+        model_override: Some(cfg.catalog_entry.model_id.clone()),
+        max_tokens: cfg.max_tokens,
+        thinking: cfg.thinking.clone(),
+        cache_ttl: cfg.cache_ttl,
+        ..ProjectionConfig::default()
+    };
 
     let spawner = SubagentSpawner {
         base_model: cfg.catalog_entry.model_id.clone(),
@@ -148,6 +155,7 @@ async fn build_runtime_bundle(
         compactor: Arc::clone(&compactor),
         estimator: Arc::clone(&estimator),
         budget: cfg.budget,
+        projection: projection.clone(),
         default_tool_timeout,
         truncation: truncation.clone(),
         sandbox_enabled: cfg.sandbox_enabled,
@@ -161,13 +169,7 @@ async fn build_runtime_bundle(
         system_prompt: cfg.system_prompt.clone(),
         workspace_root: cfg.workspace_root.clone(),
         budget: cfg.budget,
-        projection: ProjectionConfig {
-            model_override: Some(cfg.catalog_entry.model_id.clone()),
-            max_tokens: cfg.max_tokens,
-            thinking: cfg.thinking.clone(),
-            cache_ttl: cfg.cache_ttl,
-            ..ProjectionConfig::default()
-        },
+        projection,
         truncation,
         default_tool_timeout,
         max_turn_steps: cfg.max_turn_steps,
