@@ -788,6 +788,7 @@ dependencies = [
  "async-trait",
  "clap",
  "futures",
+ "ignore",
  "medal-core",
  "medal-protocol",
  "medal-provider",

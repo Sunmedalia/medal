@@ -34,8 +34,8 @@ pub mod truncation;
 
 pub use compaction::{DeterministicCompactor, ModelCompactor};
 pub use context::{
-    ContextBudget, ContextProjector, HeuristicTokenEstimator, ProjectedContext, ProjectionConfig,
-    TokenEstimator,
+    ContextBreakdown, ContextBudget, ContextProjector, HeuristicTokenEstimator, ProjectedContext,
+    ProjectionConfig, TokenEstimator,
 };
 pub use error::{CoreError, ProviderError, SandboxError, StateError, StoreError, ToolError};
 pub use pipeline::{ApprovalBroker, ApprovalRecord, ToolCallOutcome};
@@ -51,9 +51,11 @@ pub use ports::{
     SessionStore, ThinkingConfig, ThinkingDisplay, ThinkingMode, Tool, ToolContext, ToolHookAction,
     ToolHookContext, ToolOutput, ToolProvider, TurnHookAction,
 };
-pub use runtime::{AgentRuntime, RuntimeConfig, RuntimeDeps, SessionHandle};
+pub use runtime::{
+    AgentRuntime, ModelSwitchSpec, RuntimeConfig, RuntimeDeps, SessionHandle, SessionSnapshot,
+};
 pub use scheduler::{ExecutionBatch, partition_tool_calls};
-pub use state::SessionState;
+pub use state::{RewindPoint, SessionState};
 pub use subagent::{SubagentResult, SubagentSpawner, SubagentSpec};
 pub use tool::{ToolRegistry, TypedTool, TypedToolAdapter};
 pub use truncation::{TruncationConfig, truncate_tool_output};

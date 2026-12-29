@@ -1907,6 +1907,7 @@ async fn resume_rejects_empty_session_and_subagent_inherits_projection_config() 
     spawner.projection = ProjectionConfig {
         model_override: Some("parent-override".to_owned()),
         system_prompt_override: Some("parent-sys".to_owned()),
+        system_prompt_suffix: Some("parent-only".to_owned()),
         max_tokens: 2_048,
         thinking: ThinkingConfig::adaptive(ReasoningEffort::High),
         cache_key: Some("parent-cache-key".to_owned()),
@@ -2107,6 +2108,140 @@ async fn proactive_compaction_never_consumes_the_only_turn_or_its_tool_steps() -
     for req in reqs {
         assert_eq!(req.messages[0].content, vec![ContentBlock::text(&prompt)]);
     }
+    handle.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn runtime_controls_model_switch_thinking_rename_plan_and_snapshot() -> TestResult {
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(EchoNamedTool {
+        name: "read_probe".to_owned(),
+        capability: CapabilityKind::FsRead,
+    }))?;
+    reg.register(Arc::new(EchoNamedTool {
+        name: "write_probe".to_owned(),
+        capability: CapabilityKind::FsWrite,
+    }))?;
+
+    let initial_provider = Arc::new(ScriptedProvider::new(vec![
+        tool_call_events(vec![
+            ("c1", "write_probe", json!({})),
+            ("c2", "read_probe", json!({})),
+        ])?,
+        text_reply("plan step finished"),
+    ]));
+    let next_provider = Arc::new(ScriptedProvider::new(vec![text_reply(
+        "switched model reply",
+    )]));
+    let store = Arc::new(InMemoryStore::default());
+
+    let deps = base_deps(
+        initial_provider.clone(),
+        store.clone(),
+        reg,
+        PolicyEngine::safe_defaults(),
+    );
+    let (handle, mut rx) =
+        AgentRuntime::spawn_new(RuntimeConfig::new("claude-sonnet-5-6", "sys", "/ws"), deps)
+            .await?;
+
+    let _ready = next_event(&mut rx).await?;
+
+    // 1. 切入 Plan 模式并重命名会话、更新思考强度
+    handle.set_policy_mode(PolicyMode::Plan).await?;
+    assert!(matches!(
+        next_event(&mut rx).await?,
+        AgentEvent::PolicyModeChanged {
+            current: PolicyMode::Plan,
+            ..
+        }
+    ));
+
+    handle.rename_session("design cli architecture").await?;
+    assert!(matches!(
+        next_event(&mut rx).await?,
+        AgentEvent::SessionRenamed { ref title } if title == "design cli architecture"
+    ));
+
+    handle
+        .set_thinking(ThinkingConfig::adaptive(ReasoningEffort::XHigh))
+        .await?;
+    assert!(matches!(
+        next_event(&mut rx).await?,
+        AgentEvent::ThinkingChanged { .. }
+    ));
+
+    // 2. Plan 模式下写操作应被拦截（不弹 Approve），读操作自动放行
+    handle.prompt("inspect and try write").await?;
+    let events = drain_until_turn_done(&mut rx).await?;
+    let finished = extract_tool_finished(&events);
+    assert_eq!(finished.len(), 2);
+    assert_eq!(finished[0].0, "write_probe");
+    assert!(finished[0].1);
+    assert_eq!(finished[1].0, "read_probe");
+    assert!(!finished[1].1);
+
+    // 3. 热切换模型并校验新 Provider 收到请求且携带最新 ThinkingConfig
+    handle
+        .switch_model(medal_core::ModelSwitchSpec {
+            model_id: "gpt-6.3-astra".to_owned(),
+            provider: next_provider.clone(),
+            compactor: Arc::new(DeterministicCompactor),
+            budget: ContextBudget {
+                context_window: 1_050_000,
+                reserve_output_tokens: 32_000,
+                compaction_threshold_percent: 80,
+                max_compaction_trigger_tokens: Some(240_000),
+            },
+            max_tokens: 16_384,
+            thinking: ThinkingConfig::adaptive(ReasoningEffort::High),
+            cache_ttl: medal_protocol::CacheTtl::Extended,
+            registry: None,
+        })
+        .await?;
+    assert!(matches!(
+        next_event(&mut rx).await?,
+        AgentEvent::ModelChanged {
+            ref previous,
+            ref current
+        } if previous == "claude-sonnet-5-6" && current == "gpt-6.3-astra"
+    ));
+
+    handle.prompt("after switch").await?;
+    let _ = drain_until_turn_done(&mut rx).await?;
+
+    let switched_reqs = next_provider.recorded_requests().await;
+    assert_eq!(switched_reqs.len(), 1);
+    assert_eq!(switched_reqs[0].model, "gpt-6.3-astra");
+    assert_eq!(
+        switched_reqs[0].thinking.effort,
+        Some(ReasoningEffort::High)
+    );
+
+    // 4. 快照查询应准确反映当前模型、标题、模式、上下文拆解与 2 个可回退轮次
+    let snap = handle.snapshot().await?;
+    assert_eq!(snap.model, "gpt-6.3-astra");
+    assert_eq!(snap.title.as_deref(), Some("design cli architecture"));
+    assert_eq!(snap.workspace_root.as_deref(), Some("/ws"));
+    assert_eq!(snap.policy_mode, PolicyMode::Plan);
+    assert_eq!(snap.rewind_points.len(), 2);
+    assert_eq!(
+        snap.context.system_prompt_tokens
+            + snap.context.tools_tokens
+            + snap.context.compaction_summary_tokens
+            + snap.context.messages_tokens,
+        snap.context.total_estimated_tokens
+    );
+
+    // 5. ClearSessionApprovals 事件确认
+    handle.clear_session_approvals().await?;
+    assert!(matches!(
+        next_event(&mut rx).await?,
+        AgentEvent::SessionApprovalsCleared { cleared_count: 0 }
+    ));
+
     handle.shutdown().await?;
     Ok(())
 }

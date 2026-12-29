@@ -70,6 +70,7 @@ mod tests {
             EntryPayload::SessionCreated {
                 model: "m1".to_owned(),
                 system_prompt: "sys".to_owned(),
+                workspace_root: None,
             },
         );
         let e1_msg = SessionEntry::new(
@@ -85,6 +86,7 @@ mod tests {
             EntryPayload::SessionCreated {
                 model: "m2".to_owned(),
                 system_prompt: "sys".to_owned(),
+                workspace_root: None,
             },
         );
 

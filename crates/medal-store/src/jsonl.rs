@@ -256,6 +256,7 @@ mod tests {
             EntryPayload::SessionCreated {
                 model: "claude-sonnet-4".to_owned(),
                 system_prompt: "sys".to_owned(),
+                workspace_root: Some("/tmp/repo-a".to_owned()),
             },
         );
         let e2 = SessionEntry::new(
@@ -271,6 +272,7 @@ mod tests {
             EntryPayload::SessionCreated {
                 model: "gpt-4.1".to_owned(),
                 system_prompt: "sys".to_owned(),
+                workspace_root: None,
             },
         );
 
@@ -300,6 +302,7 @@ mod tests {
             EntryPayload::SessionCreated {
                 model: "m".to_owned(),
                 system_prompt: "s".to_owned(),
+                workspace_root: None,
             },
         );
         let e2 = SessionEntry::new(
@@ -371,5 +374,53 @@ mod tests {
             store.load_entries(&SessionId::new()).await,
             Err(StoreError::SessionNotFound(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn session_meta_tracks_latest_model_rename_and_workspace_root() {
+        let dir = tempdir().unwrap();
+        let store = JsonlSessionStore::new(dir.path());
+        let sid = SessionId::new();
+
+        let e1 = SessionEntry::new(
+            None,
+            100,
+            EntryPayload::SessionCreated {
+                model: "claude-sonnet-5-6".to_owned(),
+                system_prompt: "sys".to_owned(),
+                workspace_root: Some("/work/medal".to_owned()),
+            },
+        );
+        let e2 = SessionEntry::new(
+            Some(e1.id),
+            200,
+            EntryPayload::UserMessage {
+                content: vec![ContentBlock::text("initial prompt")],
+            },
+        );
+        let e3 = SessionEntry::new(
+            Some(e2.id),
+            300,
+            EntryPayload::ModelChanged {
+                previous: "claude-sonnet-5-6".to_owned(),
+                current: "gpt-6.3-astra".to_owned(),
+            },
+        );
+        let e4 = SessionEntry::new(
+            Some(e3.id),
+            400,
+            EntryPayload::SessionRenamed {
+                title: "custom session title".to_owned(),
+            },
+        );
+        for e in [&e1, &e2, &e3, &e4] {
+            store.append(&sid, e).await.unwrap();
+        }
+
+        let metas = store.list_sessions().await.unwrap();
+        assert_eq!(metas.len(), 1);
+        assert_eq!(metas[0].model, "gpt-6.3-astra");
+        assert_eq!(metas[0].title.as_deref(), Some("custom session title"));
+        assert_eq!(metas[0].workspace_root.as_deref(), Some("/work/medal"));
     }
 }

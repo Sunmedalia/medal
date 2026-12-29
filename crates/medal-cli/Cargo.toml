@@ -18,6 +18,7 @@ path = "src/main.rs"
 async-trait.workspace = true
 clap.workspace = true
 futures.workspace = true
+ignore.workspace = true
 medal-core.workspace = true
 medal-protocol.workspace = true
 medal-provider.workspace = true

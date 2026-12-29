@@ -617,6 +617,18 @@ impl PolicyEngine {
         std::mem::replace(&mut self.mode, mode)
     }
 
+    /// 只读查看当前会话通过 `ApproveForSession` 授予的放行工具集合。
+    pub const fn session_approved_tools(&self) -> &BTreeSet<String> {
+        &self.session_approved_tools
+    }
+
+    /// 清空全部会话级放行授权并返回清理的工具条目数。
+    pub fn clear_session_approvals(&mut self) -> usize {
+        let count = self.session_approved_tools.len();
+        self.session_approved_tools.clear();
+        count
+    }
+
     /// 记录操作员针对某工具授出的 `ApproveForSession` 会话级放行许可。
     ///
     /// 注意：`HardDeny` 与普通 `Deny` 优先级仍高于会话级放行。
@@ -697,6 +709,22 @@ impl PolicyEngine {
             return PolicyEvaluation {
                 decision: PolicyDecision::Deny { reason },
                 matched_policy: policy_name,
+                bypassed: false,
+            };
+        }
+
+        // 4.5. 只读规划模式：位于会话放行之前，即使此前授权过写工具也严格限制为只读/纯计算。
+        if self.mode == PolicyMode::Plan
+            && !matches!(
+                ctx.spec.capability,
+                CapabilityKind::Pure | CapabilityKind::FsRead
+            )
+        {
+            return PolicyEvaluation {
+                decision: PolicyDecision::Deny {
+                    reason: "plan mode is read-only; switch mode (e.g. /mode standard or /mode auto-edit) to modify files or run commands".to_owned(),
+                },
+                matched_policy: "mode:plan".to_owned(),
                 bypassed: false,
             };
         }
@@ -1386,6 +1414,56 @@ mod tests {
         assert!(matches!(
             sub.evaluate(&ctx(&subagent_spec, &empty, true)).decision,
             PolicyDecision::Deny { .. }
+        ));
+    }
+
+    #[test]
+    fn plan_mode_enforces_strict_readonly_even_with_session_approvals() {
+        let mut engine = PolicyEngine::safe_defaults();
+        engine.approve_for_session("write_file");
+        engine.approve_for_session("shell_exec");
+        engine.set_mode(PolicyMode::Plan);
+
+        let read_spec = spec("read_file", CapabilityKind::FsRead);
+        let write_spec = spec("write_file", CapabilityKind::FsWrite);
+        let shell_spec = spec("shell_exec", CapabilityKind::ProcessExec);
+        let net_spec = spec("web_fetch", CapabilityKind::Network);
+        let sub_spec = spec("spawn_subagent", CapabilityKind::Subagent);
+        let empty = json!({});
+
+        assert_eq!(
+            engine.evaluate(&ctx(&read_spec, &empty, false)).decision,
+            PolicyDecision::Allow
+        );
+        for blocked in [&write_spec, &shell_spec, &net_spec, &sub_spec] {
+            let eval = engine.evaluate(&ctx(blocked, &empty, false));
+            assert!(matches!(eval.decision, PolicyDecision::Deny { .. }));
+            assert_eq!(eval.matched_policy, "mode:plan");
+        }
+
+        engine.prepend_policy(Arc::new(RulePolicy::new(vec![PolicyRule {
+            id: "ask-read".to_owned(),
+            tool_pattern: Some("read_file".to_owned()),
+            capability: None,
+            action: PolicyAction::Ask,
+            hard_deny: false,
+            reason: None,
+        }])));
+        assert!(matches!(
+            engine.evaluate(&ctx(&read_spec, &empty, false)).decision,
+            PolicyDecision::Ask { .. }
+        ));
+
+        // 清空会话放行并恢复标准模式后，写操作应回到 Ask 而非自动放行。
+        assert_eq!(engine.session_approved_tools().len(), 2);
+        assert_eq!(engine.clear_session_approvals(), 2);
+        assert!(engine.session_approved_tools().is_empty());
+        engine.set_mode(PolicyMode::Standard);
+        assert!(matches!(
+            engine
+                .evaluate(&ctx(&write_spec, &json!({"path": "a.rs"}), false))
+                .decision,
+            PolicyDecision::Ask { .. }
         ));
     }
 }

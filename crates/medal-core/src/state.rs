@@ -9,9 +9,24 @@
 
 use std::collections::{HashMap, HashSet};
 
-use medal_protocol::{EntryId, EntryPayload, SessionEntry, SessionId, TokenUsage};
+use medal_protocol::{ContentBlock, EntryId, EntryPayload, SessionEntry, SessionId, TokenUsage};
 
 use crate::error::StateError;
+
+/// 活跃分支上的单个可回退用户轮次锚点（供 `/rewind` 展示与无损分叉）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RewindPoint {
+    /// 活跃分支上的用户轮次序号（从 1 开始）。
+    pub turn_index: usize,
+    /// 该轮 [`EntryPayload::UserMessage`] 自身节点 ID。
+    pub user_entry_id: EntryId,
+    /// 紧邻该轮之前的父节点 ID（回退撤销该轮即分叉至此节点）。
+    pub parent_entry_id: Option<EntryId>,
+    /// 单行人类可读预览摘要。
+    pub preview: String,
+    /// 该轮记录的时间戳（UTC Unix 毫秒）。
+    pub timestamp_ms: i64,
+}
 
 /// 只追加会话事件 DAG 的内存状态视图。
 #[derive(Debug, Clone)]
@@ -23,10 +38,14 @@ pub struct SessionState {
     order: Vec<EntryId>,
     /// 当前活跃分支的尖端指针（`HEAD`）。
     head: Option<EntryId>,
-    /// 从 `SessionCreated` 根节点提取的会话默认模型名。
+    /// 从 `SessionCreated` 根节点或最新 `ModelChanged` 节点提取的当前模型名。
     model: Option<String>,
     /// 从 `SessionCreated` 根节点提取的基础系统提示词。
     system_prompt: Option<String>,
+    /// 创建该会话时绑定的工作区根目录。
+    workspace_root: Option<String>,
+    /// 通过 `SessionRenamed` 显式设置的会话标题。
+    title: Option<String>,
     /// 本会话全部分支累计消耗的 Token 统计。
     cumulative_usage: TokenUsage,
 }
@@ -41,6 +60,8 @@ impl SessionState {
             head: None,
             model: None,
             system_prompt: None,
+            workspace_root: None,
+            title: None,
             cumulative_usage: TokenUsage::default(),
         }
     }
@@ -75,6 +96,16 @@ impl SessionState {
     /// 返回会话根节点配置的基础系统提示词（若已初始化）。
     pub fn system_prompt(&self) -> Option<&str> {
         self.system_prompt.as_deref()
+    }
+
+    /// 返回创建会话时绑定的工作区路径（如有）。
+    pub fn workspace_root(&self) -> Option<&str> {
+        self.workspace_root.as_deref()
+    }
+
+    /// 返回最近一次通过 `SessionRenamed` 设置的会话标题（如有）。
+    pub fn title(&self) -> Option<&str> {
+        self.title.as_deref()
     }
 
     /// 返回会话累计 Token 消耗。
@@ -134,9 +165,17 @@ impl SessionState {
             EntryPayload::SessionCreated {
                 model,
                 system_prompt,
+                workspace_root,
             } => {
                 self.model = Some(model.clone());
                 self.system_prompt = Some(system_prompt.clone());
+                self.workspace_root.clone_from(workspace_root);
+            }
+            EntryPayload::ModelChanged { current, .. } => {
+                self.model = Some(current.clone());
+            }
+            EntryPayload::SessionRenamed { title } => {
+                self.title = Some(title.clone());
             }
             EntryPayload::AssistantMessage { usage, .. } => {
                 self.cumulative_usage.accumulate(usage);
@@ -210,6 +249,47 @@ impl SessionState {
             .filter(|entry| entry.parent_id == Some(parent_id))
             .collect()
     }
+
+    /// 列出当前活跃分支上的全部用户消息轮次，供 `/rewind` 按轮次无损回退。
+    pub fn rewind_points(&self) -> Result<Vec<RewindPoint>, StateError> {
+        let branch = self.active_branch()?;
+        let mut points = Vec::new();
+        let mut turn_index = 0usize;
+
+        for entry in branch {
+            if let EntryPayload::UserMessage { content } = &entry.payload {
+                turn_index += 1;
+                points.push(RewindPoint {
+                    turn_index,
+                    user_entry_id: entry.id,
+                    parent_entry_id: entry.parent_id,
+                    preview: summarize_user_blocks(content, 80),
+                    timestamp_ms: entry.timestamp_ms,
+                });
+            }
+        }
+
+        Ok(points)
+    }
+}
+
+fn summarize_user_blocks(blocks: &[ContentBlock], max_chars: usize) -> String {
+    for block in blocks {
+        if let ContentBlock::Text { text } = block {
+            let normalized: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            if normalized.is_empty() {
+                continue;
+            }
+            let mut chars = normalized.chars();
+            let prefix: String = chars.by_ref().take(max_chars).collect();
+            return if chars.next().is_some() {
+                format!("{prefix}...")
+            } else {
+                prefix
+            };
+        }
+    }
+    "(non-text message)".to_owned()
 }
 
 #[cfg(test)]
@@ -233,6 +313,7 @@ mod tests {
             EntryPayload::SessionCreated {
                 model: "claude-sonnet-4".to_owned(),
                 system_prompt: "sys".to_owned(),
+                workspace_root: Some("/tmp/repo".to_owned()),
             },
         );
         let e2 = mk_entry(
@@ -298,6 +379,7 @@ mod tests {
             EntryPayload::SessionCreated {
                 model: "m".to_owned(),
                 system_prompt: "s".to_owned(),
+                workspace_root: None,
             },
         );
         state.apply(root.clone()).unwrap();
@@ -334,5 +416,65 @@ mod tests {
         ));
         assert_eq!(state.head(), head_before);
         assert_eq!(state.len(), len_before);
+    }
+
+    #[test]
+    fn tracks_title_workspace_model_changes_and_rewind_points() {
+        let mut state = SessionState::new(SessionId::new());
+        let root = mk_entry(
+            None,
+            100,
+            EntryPayload::SessionCreated {
+                model: "claude-sonnet-5-6".to_owned(),
+                system_prompt: "sys".to_owned(),
+                workspace_root: Some("/tmp/ws".to_owned()),
+            },
+        );
+        let u1 = mk_entry(
+            Some(root.id),
+            200,
+            EntryPayload::UserMessage {
+                content: vec![ContentBlock::text("first prompt")],
+            },
+        );
+        let renamed = mk_entry(
+            Some(u1.id),
+            250,
+            EntryPayload::SessionRenamed {
+                title: "fix cli".to_owned(),
+            },
+        );
+        let model_changed = mk_entry(
+            Some(renamed.id),
+            260,
+            EntryPayload::ModelChanged {
+                previous: "claude-sonnet-5-6".to_owned(),
+                current: "gpt-6.3-astra".to_owned(),
+            },
+        );
+        let u2 = mk_entry(
+            Some(model_changed.id),
+            300,
+            EntryPayload::UserMessage {
+                content: vec![ContentBlock::text("second prompt")],
+            },
+        );
+
+        for entry in [&root, &u1, &renamed, &model_changed, &u2] {
+            state.apply(entry.clone()).unwrap();
+        }
+
+        assert_eq!(state.workspace_root(), Some("/tmp/ws"));
+        assert_eq!(state.title(), Some("fix cli"));
+        assert_eq!(state.model(), Some("gpt-6.3-astra"));
+
+        let points = state.rewind_points().unwrap();
+        assert_eq!(points.len(), 2);
+        assert_eq!(points[0].turn_index, 1);
+        assert_eq!(points[0].user_entry_id, u1.id);
+        assert_eq!(points[0].parent_entry_id, Some(root.id));
+        assert_eq!(points[0].preview, "first prompt");
+        assert_eq!(points[1].turn_index, 2);
+        assert_eq!(points[1].parent_entry_id, Some(model_changed.id));
     }
 }

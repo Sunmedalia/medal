@@ -207,6 +207,8 @@ pub struct ProjectionConfig {
     pub model_override: Option<String>,
     /// 可选系统提示词覆盖（为 `None` 时回退到 `SessionState::system_prompt()`）。
     pub system_prompt_override: Option<String>,
+    /// 仅追加到本次投影的系统指令，不改写会话根节点。
+    pub system_prompt_suffix: Option<String>,
     /// 单步最大生成 Token 数。
     pub max_tokens: u32,
     /// 可选采样温度。
@@ -226,6 +228,7 @@ impl Default for ProjectionConfig {
         Self {
             model_override: None,
             system_prompt_override: None,
+            system_prompt_suffix: None,
             max_tokens: 8_192,
             temperature: None,
             thinking: ThinkingConfig::default(),
@@ -249,6 +252,39 @@ pub struct ProjectedContext {
     pub checkpoint_id: Option<EntryId>,
     /// 投影后的对话消息条数（不含 `system_prompt`）。
     pub message_count: usize,
+}
+
+/// 面向 `/context` 诊断视图的上下文预算分项明细（各项之和恒等于 `total_estimated_tokens`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextBreakdown {
+    /// 系统提示词（含基础消息框架开销）估算 Token 数。
+    pub system_prompt_tokens: u64,
+    /// 注册表全部工具规格（名称、描述、JSON Schema）估算 Token 数。
+    pub tools_tokens: u64,
+    /// 最新压缩检查点合成摘要估算 Token 数（未压缩过则为 0）。
+    pub compaction_summary_tokens: u64,
+    /// 活跃对话消息增量估算 Token 数。
+    pub messages_tokens: u64,
+    /// 本轮模型请求的总估算输入 Token 数。
+    pub total_estimated_tokens: u64,
+    /// 当前模型总上下文窗口上限。
+    pub context_window: u64,
+    /// 扣除输出预留后的有效输入上限。
+    pub effective_input_limit: u64,
+    /// 主动压缩触发阈值 Token 数。
+    pub compaction_trigger_tokens: u64,
+    /// 当前总输入占整个上下文窗口的百分比（`0..=100`）。
+    pub utilization_percent: u8,
+    /// 是否已达到主动压缩触发线。
+    pub needs_compaction: bool,
+    /// 本次投影锚定的最新压缩检查点 ID。
+    pub checkpoint_id: Option<EntryId>,
+    /// 投影后发往模型的消息条数。
+    pub active_message_count: usize,
+    /// 活跃分支在会话 DAG 中的条目总数。
+    pub active_entry_count: usize,
+    /// 整个会话 DAG（含历史分叉分支）累计条目总数。
+    pub total_dag_entries: usize,
 }
 
 /// 纯函数无状态上下文投影器：将 [`SessionState`] + [`ToolRegistry`] 映射为 [`ProjectedContext`]。
@@ -283,11 +319,23 @@ impl ContextProjector {
                 message: "session has no configured model".to_owned(),
             })?;
 
-        let system_prompt = config
+        let mut system_prompt = config
             .system_prompt_override
             .clone()
             .or_else(|| state.system_prompt().map(str::to_owned))
             .unwrap_or_default();
+
+        if let Some(extra) = config
+            .system_prompt_suffix
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !system_prompt.is_empty() {
+                system_prompt.push_str("\n\n");
+            }
+            system_prompt.push_str(extra);
+        }
 
         // 在活跃分支上定位最新的压缩检查点
         let latest_cp = branch.iter().enumerate().rev().find_map(|(idx, entry)| {
@@ -371,6 +419,79 @@ impl ContextProjector {
             message_count,
         })
     }
+
+    /// 测量并拆解当前活跃分支上下文各组成部分的 Token 占比（用于 `/context` 与运行快照）。
+    pub fn inspect(
+        state: &SessionState,
+        tools: &ToolRegistry,
+        budget: &ContextBudget,
+        estimator: &dyn TokenEstimator,
+        config: &ProjectionConfig,
+    ) -> Result<ContextBreakdown, CoreError> {
+        let projected = Self::project(state, tools, budget, estimator, config)?;
+        let active_entry_count = state.active_branch()?.len();
+
+        let empty_req = ModelRequest {
+            tools: Vec::new(),
+            messages: Vec::new(),
+            ..projected.request.clone()
+        };
+        let system_prompt_tokens = estimator.estimate_request(&empty_req);
+
+        let with_tools_req = ModelRequest {
+            messages: Vec::new(),
+            ..projected.request.clone()
+        };
+        let tools_tokens = estimator
+            .estimate_request(&with_tools_req)
+            .saturating_sub(system_prompt_tokens);
+
+        let compaction_summary_tokens =
+            if projected.checkpoint_id.is_some() && !projected.request.messages.is_empty() {
+                let with_summary_req = ModelRequest {
+                    messages: projected.request.messages[..1].to_vec(),
+                    ..projected.request.clone()
+                };
+                estimator
+                    .estimate_request(&with_summary_req)
+                    .saturating_sub(system_prompt_tokens.saturating_add(tools_tokens))
+            } else {
+                0
+            };
+
+        let messages_tokens = projected.estimated_tokens.saturating_sub(
+            system_prompt_tokens
+                .saturating_add(tools_tokens)
+                .saturating_add(compaction_summary_tokens),
+        );
+
+        let utilization_percent = u8::try_from(
+            projected
+                .estimated_tokens
+                .saturating_mul(100)
+                .checked_div(budget.context_window)
+                .unwrap_or(0)
+                .min(100),
+        )
+        .unwrap_or(100);
+
+        Ok(ContextBreakdown {
+            system_prompt_tokens,
+            tools_tokens,
+            compaction_summary_tokens,
+            messages_tokens,
+            total_estimated_tokens: projected.estimated_tokens,
+            context_window: budget.context_window,
+            effective_input_limit: budget.effective_input_limit(),
+            compaction_trigger_tokens: budget.compaction_trigger_tokens(),
+            utilization_percent,
+            needs_compaction: projected.needs_compaction,
+            checkpoint_id: projected.checkpoint_id,
+            active_message_count: projected.message_count,
+            active_entry_count,
+            total_dag_entries: state.len(),
+        })
+    }
 }
 
 // 旧版取消、进程意外退出或恰好在 ToolUse 处分叉时可能缺失或孤立结果。
@@ -433,6 +554,7 @@ mod tests {
             EntryPayload::SessionCreated {
                 model: "mock".into(),
                 system_prompt: String::new(),
+                workspace_root: None,
             },
             EntryPayload::UserMessage {
                 content: vec![ContentBlock::text("first")],
@@ -480,6 +602,7 @@ mod tests {
             EntryPayload::SessionCreated {
                 model: "claude-sonnet-4".to_owned(),
                 system_prompt: "You are medal.".to_owned(),
+                workspace_root: None,
             },
         );
         let e2 = SessionEntry::new(
@@ -555,6 +678,7 @@ mod tests {
             EntryPayload::SessionCreated {
                 model: "test-model".to_owned(),
                 system_prompt: "sys".to_owned(),
+                workspace_root: None,
             },
         );
         let e2 = SessionEntry::new(
@@ -608,6 +732,7 @@ mod tests {
                 EntryPayload::SessionCreated {
                     model: "gpt-6.3-astra".to_owned(),
                     system_prompt: "sys".to_owned(),
+                    workspace_root: None,
                 },
             ))
             .unwrap();
@@ -639,6 +764,7 @@ mod tests {
             EntryPayload::SessionCreated {
                 model: "mock".into(),
                 system_prompt: String::new(),
+                workspace_root: None,
             },
         );
         let u1 = SessionEntry::new(
@@ -733,5 +859,68 @@ mod tests {
             &projected.request.messages[2].content[1],
             ContentBlock::ToolResult { tool_use_id, is_error: false, .. } if *tool_use_id == id_b
         ));
+    }
+
+    #[test]
+    fn context_inspect_breakdown_sums_to_total_estimated_tokens() {
+        let mut state = SessionState::new(SessionId::new());
+        let root = SessionEntry::new(
+            None,
+            100,
+            EntryPayload::SessionCreated {
+                model: "claude-sonnet-5-6".to_owned(),
+                system_prompt: "You are medal.".to_owned(),
+                workspace_root: Some("/tmp/repo".to_owned()),
+            },
+        );
+        let u1 = SessionEntry::new(
+            Some(root.id),
+            200,
+            EntryPayload::UserMessage {
+                content: vec![ContentBlock::text("first turn")],
+            },
+        );
+        let cp = SessionEntry::new(
+            Some(u1.id),
+            300,
+            EntryPayload::CompactionCheckpoint {
+                summary: "Compacted first turn.".to_owned(),
+                covers_up_to: u1.id,
+                original_entry_count: 1,
+                estimated_tokens: 10,
+            },
+        );
+        let u2 = SessionEntry::new(
+            Some(cp.id),
+            400,
+            EntryPayload::UserMessage {
+                content: vec![ContentBlock::text("follow up prompt")],
+            },
+        );
+        for e in [root, u1, cp, u2] {
+            state.apply(e).unwrap();
+        }
+
+        let breakdown = ContextProjector::inspect(
+            &state,
+            &ToolRegistry::new(),
+            &ContextBudget::default(),
+            &HeuristicTokenEstimator,
+            &ProjectionConfig::default(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            breakdown.system_prompt_tokens
+                + breakdown.tools_tokens
+                + breakdown.compaction_summary_tokens
+                + breakdown.messages_tokens,
+            breakdown.total_estimated_tokens
+        );
+        assert!(breakdown.compaction_summary_tokens > 0);
+        assert!(breakdown.messages_tokens > 0);
+        assert_eq!(breakdown.active_message_count, 2);
+        assert_eq!(breakdown.active_entry_count, 4);
+        assert_eq!(breakdown.total_dag_entries, 4);
     }
 }

@@ -12,6 +12,8 @@ pub enum PolicyMode {
     /// 标准模式（默认）：严格按策略链评估（`HardDeny` > `Deny` > 会话放行 > 首条匹配 > 兜底 `Ask`）。
     #[default]
     Standard,
+    /// 只读规划模式：仅允许 `Pure` 与 `FsRead`（读取/搜索代码），拦截一切写文件、Shell、网络、MCP 与子代理。
+    Plan,
     /// 自动编辑模式：自动放行工作区内的文件读写（`FsRead` / `FsWrite`），
     /// 仍受 `Deny` / `HardDeny` 约束，Shell、网络与 MCP 等高危能力继续走审批链。
     AutoEdit,
@@ -67,6 +69,7 @@ mod tests {
 
         for mode in [
             PolicyMode::Standard,
+            PolicyMode::Plan,
             PolicyMode::AutoEdit,
             PolicyMode::BypassApprovals,
             PolicyMode::DangerouslyBypassAll,

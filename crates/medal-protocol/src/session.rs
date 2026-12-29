@@ -47,12 +47,15 @@ impl SessionEntry {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EntryPayload {
-    /// 会话初始化根节点，固化默认模型与基础系统提示词。
+    /// 会话初始化根节点，固化默认模型、基础系统提示词与可选工作区路径。
     SessionCreated {
         /// 会话默认模型标识。
         model: String,
         /// 定义智能体行为的基础 System Prompt。
         system_prompt: String,
+        /// 创建该会话时绑定的工作区根目录（便于 `-c/--continue` 按项目恢复）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_root: Option<String>,
     },
     /// 用户输入的提示词或运行中注入的 `Steer` 纠偏内容。
     UserMessage {
@@ -109,6 +112,18 @@ pub enum EntryPayload {
         /// 变更后的当前策略模式。
         current: PolicyMode,
     },
+    /// 会话重命名记录（由 `/rename` 或 `sessions rename` 触发）。
+    SessionRenamed {
+        /// 新的会话人类可读标题。
+        title: String,
+    },
+    /// 会话运行中热切换模型的审计记录（由 `/model` 触发）。
+    ModelChanged {
+        /// 变更前的模型标识。
+        previous: String,
+        /// 变更后的模型标识。
+        current: String,
+    },
     /// 审计/调试用系统备注（默认不投影进模型上下文）。
     SystemNote {
         /// 备注文本。
@@ -126,6 +141,9 @@ pub struct SessionMeta {
     pub title: Option<String>,
     /// 会话配置的模型名。
     pub model: String,
+    /// 创建该会话时的工作区根目录（历史旧日志可能为空）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_root: Option<String>,
     /// 会话创建时间（UTC Unix 毫秒）。
     pub created_at_ms: i64,
     /// 最近活跃时间（UTC Unix 毫秒）。
@@ -146,6 +164,7 @@ mod tests {
             EntryPayload::SessionCreated {
                 model: "claude-sonnet-4".to_owned(),
                 system_prompt: "You are a helpful coding agent.".to_owned(),
+                workspace_root: Some("/tmp/ws".to_owned()),
             },
         );
         let checkpoint = SessionEntry::new(
@@ -177,5 +196,42 @@ mod tests {
         assert!(mode_line.contains(r#""kind":"policy_mode_changed""#));
         let decoded_mode: SessionEntry = serde_json::from_str(&mode_line).unwrap();
         assert_eq!(mode_entry, decoded_mode);
+
+        let renamed = SessionEntry::new(
+            Some(mode_entry.id),
+            1_700_000_003_000,
+            EntryPayload::SessionRenamed {
+                title: "refactor cli".to_owned(),
+            },
+        );
+        let decoded_renamed: SessionEntry =
+            serde_json::from_str(&serde_json::to_string(&renamed).unwrap()).unwrap();
+        assert_eq!(renamed, decoded_renamed);
+
+        let model_changed = SessionEntry::new(
+            Some(renamed.id),
+            1_700_000_004_000,
+            EntryPayload::ModelChanged {
+                previous: "claude-sonnet-4".to_owned(),
+                current: "gpt-6.3-astra".to_owned(),
+            },
+        );
+        let decoded_model_changed: SessionEntry =
+            serde_json::from_str(&serde_json::to_string(&model_changed).unwrap()).unwrap();
+        assert_eq!(model_changed, decoded_model_changed);
+
+        // 向后兼容：旧版缺少 workspace_root 的 SessionCreated JSON 应顺利反序列化。
+        let legacy_json = format!(
+            r#"{{"schema_version":1,"id":"{}","timestamp_ms":100,"payload":{{"kind":"session_created","model":"claude-sonnet-5-6","system_prompt":"sys"}}}}"#,
+            root.id
+        );
+        let decoded_legacy: SessionEntry = serde_json::from_str(&legacy_json).unwrap();
+        assert!(matches!(
+            decoded_legacy.payload,
+            EntryPayload::SessionCreated {
+                workspace_root: None,
+                ..
+            }
+        ));
     }
 }
