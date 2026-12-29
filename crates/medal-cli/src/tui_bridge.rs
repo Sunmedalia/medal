@@ -168,6 +168,7 @@ pub(crate) struct BridgeCtx {
     pub(crate) bg_tx: mpsc::Sender<BackgroundResult>,
     pub(crate) probe_id: u64,
     pub(crate) catalog_syncing: bool,
+    pub(crate) sandbox_installing: bool,
     pub(crate) gateway_refresh_pending: bool,
 }
 
@@ -238,6 +239,7 @@ pub async fn run_tui_session(
         bg_tx,
         probe_id: 0,
         catalog_syncing: false,
+        sandbox_installing: false,
         gateway_refresh_pending: false,
     });
 

@@ -98,6 +98,8 @@ pub enum RepairActionKind {
     TrustProjectConfig,
     /// 重新扫描项目记忆与自定义命令。
     ReloadMemory,
+    /// 在 Linux `x86_64` 上下载并安装仓库托管的静态 `medal-bwrap` 沙箱。
+    InstallLinuxSandbox,
 }
 
 impl RepairActionKind {
@@ -117,6 +119,7 @@ impl RepairActionKind {
             Self::QuarantineCorruptedSessions { .. } => "quarantine_corrupted_sessions".to_owned(),
             Self::TrustProjectConfig => "trust_project_config".to_owned(),
             Self::ReloadMemory => "reload_memory".to_owned(),
+            Self::InstallLinuxSandbox => "install_linux_sandbox".to_owned(),
         }
     }
 
@@ -136,6 +139,7 @@ impl RepairActionKind {
             }
             Self::TrustProjectConfig => "Trust for session".to_owned(),
             Self::ReloadMemory => "Reload memory".to_owned(),
+            Self::InstallLinuxSandbox => "Install medal-bwrap".to_owned(),
         }
     }
 }
@@ -272,77 +276,187 @@ pub fn collect_diagnostics(
     checks
 }
 
-fn check_sandbox_diagnostic(enabled: bool) -> DiagnosticCheck {
-    if !enabled {
-        return DiagnosticCheck {
-            id: "os_sandbox".to_owned(),
-            title: "os sandbox".to_owned(),
-            severity: DiagnosticSeverity::Warn,
-            summary: "disabled (--no-sandbox / config)".to_owned(),
-            detail: "OS process isolation is turned off; WorkspacePathGuard remains active. Enable sandbox in /settings.".to_owned(),
-            repair: None,
-            safe_auto_fix: false,
-        };
+fn sandbox_check(
+    severity: DiagnosticSeverity,
+    summary: String,
+    detail: String,
+    repair: Option<RepairActionKind>,
+) -> DiagnosticCheck {
+    DiagnosticCheck {
+        id: "os_sandbox".to_owned(),
+        title: "os sandbox".to_owned(),
+        severity,
+        summary,
+        detail,
+        repair,
+        safe_auto_fix: false,
     }
+}
+
+fn check_sandbox_diagnostic(enabled: bool) -> DiagnosticCheck {
     match std::env::consts::OS {
-        "macos" => {
-            if Path::new("/usr/bin/sandbox-exec").is_file() {
-                DiagnosticCheck {
-                    id: "os_sandbox".to_owned(),
-                    title: "os sandbox".to_owned(),
-                    severity: DiagnosticSeverity::Ok,
-                    summary: "macOS Seatbelt (/usr/bin/sandbox-exec)".to_owned(),
-                    detail: "macOS Seatbelt process sandbox backend is available.".to_owned(),
-                    repair: None,
-                    safe_auto_fix: false,
-                }
+        "macos" => check_macos_sandbox_diagnostic(enabled),
+        "linux" => check_linux_sandbox_diagnostic(enabled),
+        other => sandbox_check(
+            if enabled {
+                DiagnosticSeverity::Error
             } else {
-                DiagnosticCheck {
-                    id: "os_sandbox".to_owned(),
-                    title: "os sandbox".to_owned(),
-                    severity: DiagnosticSeverity::Error,
-                    summary: "/usr/bin/sandbox-exec missing".to_owned(),
-                    detail:
-                        "Seatbelt binary missing; pass --no-sandbox only if workspace is trusted."
-                            .to_owned(),
-                    repair: None,
-                    safe_auto_fix: false,
-                }
-            }
-        }
-        "linux" => {
-            if medal_sandbox::find_bwrap_binary().is_some() {
-                DiagnosticCheck {
-                    id: "os_sandbox".to_owned(),
-                    title: "os sandbox".to_owned(),
-                    severity: DiagnosticSeverity::Ok,
-                    summary: "Linux Bubblewrap (bwrap)".to_owned(),
-                    detail: "Bubblewrap sandbox binary detected on PATH.".to_owned(),
-                    repair: None,
-                    safe_auto_fix: false,
-                }
+                DiagnosticSeverity::Warn
+            },
+            if enabled {
+                format!("unsupported platform '{other}'")
             } else {
-                DiagnosticCheck {
-                    id: "os_sandbox".to_owned(),
-                    title: "os sandbox".to_owned(),
-                    severity: DiagnosticSeverity::Error,
-                    summary: "bwrap binary not found on PATH".to_owned(),
-                    detail: "Install bubblewrap (bwrap) or explicitly run with --no-sandbox."
-                        .to_owned(),
-                    repair: None,
-                    safe_auto_fix: false,
-                }
-            }
+                "disabled (--no-sandbox / config)".to_owned()
+            },
+            "No OS sandbox backend for this platform.".to_owned(),
+            None,
+        ),
+    }
+}
+
+fn check_macos_sandbox_diagnostic(enabled: bool) -> DiagnosticCheck {
+    if !Path::new("/usr/bin/sandbox-exec").is_file() {
+        return sandbox_check(
+            if enabled {
+                DiagnosticSeverity::Error
+            } else {
+                DiagnosticSeverity::Warn
+            },
+            "/usr/bin/sandbox-exec missing".to_owned(),
+            "Seatbelt binary missing; pass --no-sandbox only if workspace is trusted.".to_owned(),
+            None,
+        );
+    }
+    if enabled {
+        sandbox_check(
+            DiagnosticSeverity::Ok,
+            "macOS Seatbelt (/usr/bin/sandbox-exec, built-in)".to_owned(),
+            "Built-in macOS Seatbelt process sandbox is available; no extra download required."
+                .to_owned(),
+            None,
+        )
+    } else {
+        sandbox_check(
+            DiagnosticSeverity::Warn,
+            "disabled (--no-sandbox / config); built-in Seatbelt available".to_owned(),
+            "OS process isolation is turned off; WorkspacePathGuard remains active. Built-in /usr/bin/sandbox-exec needs no download; enable sandbox in /settings.".to_owned(),
+            None,
+        )
+    }
+}
+
+fn check_linux_sandbox_diagnostic(enabled: bool) -> DiagnosticCheck {
+    let can_install_hosted = std::env::consts::ARCH == "x86_64";
+    let install_repair = can_install_hosted.then_some(RepairActionKind::InstallLinuxSandbox);
+    let failure_sev = if enabled {
+        DiagnosticSeverity::Error
+    } else {
+        DiagnosticSeverity::Warn
+    };
+
+    match medal_sandbox::resolve_bwrap_binary() {
+        Ok(Some(resolved)) => linux_sandbox_health_diagnostic(&resolved, enabled, install_repair),
+        Ok(None) => sandbox_check(
+            failure_sev,
+            if enabled {
+                "bwrap / medal-bwrap not found".to_owned()
+            } else {
+                "disabled (--no-sandbox / config); bwrap not installed".to_owned()
+            },
+            if can_install_hosted {
+                format!(
+                    "Run 'medal sandbox install' (no apt/sudo required), install system bubblewrap, set {}, or pass --no-sandbox only for trusted workspaces.",
+                    medal_sandbox::BWRAP_PATH_ENV
+                )
+            } else {
+                format!(
+                    "Install system bubblewrap (bwrap), set {}, or pass --no-sandbox only for trusted workspaces.",
+                    medal_sandbox::BWRAP_PATH_ENV
+                )
+            },
+            install_repair,
+        ),
+        Err(err) => sandbox_check(
+            failure_sev,
+            format!("invalid {} ({err})", medal_sandbox::BWRAP_PATH_ENV),
+            format!(
+                "Fix or unset {}, or run 'medal sandbox install'.",
+                medal_sandbox::BWRAP_PATH_ENV
+            ),
+            install_repair,
+        ),
+    }
+}
+
+fn linux_sandbox_health_diagnostic(
+    resolved: &medal_sandbox::ResolvedBwrap,
+    enabled: bool,
+    install_repair: Option<RepairActionKind>,
+) -> DiagnosticCheck {
+    let failure_sev = if enabled {
+        DiagnosticSeverity::Error
+    } else {
+        DiagnosticSeverity::Warn
+    };
+    match medal_sandbox::probe_bwrap_health(resolved) {
+        medal_sandbox::BwrapHealth::Ready { version, .. } if enabled => sandbox_check(
+            DiagnosticSeverity::Ok,
+            format!(
+                "Linux Bubblewrap ({} · {})",
+                resolved.path.display(),
+                resolved.source.label()
+            ),
+            version.map_or_else(
+                || "Bubblewrap sandbox verified ready.".to_owned(),
+                |ver| format!("{ver} verified ready."),
+            ),
+            None,
+        ),
+        medal_sandbox::BwrapHealth::Ready { .. } => sandbox_check(
+            DiagnosticSeverity::Warn,
+            format!(
+                "disabled (--no-sandbox / config); {} ready at {}",
+                resolved.source.label(),
+                resolved.path.display()
+            ),
+            "OS process isolation is turned off; WorkspacePathGuard remains active. Enable sandbox in /settings.".to_owned(),
+            None,
+        ),
+        medal_sandbox::BwrapHealth::UsernsRestricted {
+            stderr,
+            apparmor_restricted,
+            ..
+        } => {
+            let hint = if apparmor_restricted
+                && resolved.source != medal_sandbox::BwrapSource::System
+            {
+                "Ubuntu AppArmor restricts unprivileged user namespaces for binaries outside /usr/bin/bwrap; install distro bubblewrap or add an AppArmor profile for medal-bwrap."
+            } else {
+                "Kernel restricts unprivileged user namespaces; allow userns or pass --no-sandbox only for trusted workspaces."
+            };
+            sandbox_check(
+                failure_sev,
+                format!(
+                    "userns restricted for {} ({})",
+                    resolved.path.display(),
+                    resolved.source.label()
+                ),
+                format!("{stderr}. {hint}"),
+                None,
+            )
         }
-        other => DiagnosticCheck {
-            id: "os_sandbox".to_owned(),
-            title: "os sandbox".to_owned(),
-            severity: DiagnosticSeverity::Error,
-            summary: format!("unsupported platform '{other}'"),
-            detail: "No OS sandbox backend for this platform.".to_owned(),
-            repair: None,
-            safe_auto_fix: false,
-        },
+        medal_sandbox::BwrapHealth::ExecutionFailed { detail, .. } => sandbox_check(
+            failure_sev,
+            format!(
+                "{} probe failed ({})",
+                resolved.path.display(),
+                resolved.source.label()
+            ),
+            format!(
+                "{detail}. Run 'medal sandbox install --force' or pass --no-sandbox only for trusted workspaces."
+            ),
+            install_repair,
+        ),
     }
 }
 
@@ -855,7 +969,8 @@ pub fn execute_local_repair(
         RepairActionKind::ConfigureCredentials { .. }
         | RepairActionKind::SyncCatalogCache
         | RepairActionKind::TrustProjectConfig
-        | RepairActionKind::ReloadMemory => Err(CliError::Config(format!(
+        | RepairActionKind::ReloadMemory
+        | RepairActionKind::InstallLinuxSandbox => Err(CliError::Config(format!(
             "repair action '{}' requires interactive or async controller handling",
             action.stable_id()
         ))),
@@ -1078,5 +1193,27 @@ mod tests {
         )
         .unwrap();
         assert_eq!(check_auth_permissions(&auth_path), AuthPermStatus::Secure);
+    }
+
+    #[test]
+    fn sandbox_diagnostic_reports_status_and_install_repair_metadata() {
+        assert_eq!(
+            RepairActionKind::InstallLinuxSandbox.stable_id(),
+            "install_linux_sandbox"
+        );
+        assert_eq!(
+            RepairActionKind::InstallLinuxSandbox.button_label(),
+            "Install medal-bwrap"
+        );
+
+        let disabled = check_sandbox_diagnostic(false);
+        assert_eq!(disabled.id, "os_sandbox");
+        assert!(matches!(
+            disabled.severity,
+            DiagnosticSeverity::Warn | DiagnosticSeverity::Error
+        ));
+
+        let enabled = check_sandbox_diagnostic(true);
+        assert_eq!(enabled.id, "os_sandbox");
     }
 }

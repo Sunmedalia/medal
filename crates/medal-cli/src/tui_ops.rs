@@ -59,6 +59,8 @@ pub(crate) enum BackgroundResult {
     },
     /// `models.dev` 目录缓存同步完成（`Ok(数量)` 或错误文本）。
     ModelsSync(Result<medal_provider::ModelCatalog, String>, bool),
+    /// 后台安装托管 Linux `medal-bwrap` 沙箱完成。
+    SandboxInstall(Result<String, String>),
 }
 
 /// 返回当前生效凭据来源的脱敏单行状态描述。
@@ -690,6 +692,10 @@ pub(crate) async fn handle_doctor_repair(ctx: &mut BridgeCtx, repair_id: &str) {
         );
         return;
     }
+    if repair_id == "install_linux_sandbox" {
+        handle_install_linux_sandbox(ctx);
+        return;
+    }
     if repair_id == "trust_project_config" {
         let outcome = ctx
             .ctrl
@@ -825,6 +831,76 @@ pub(crate) fn handle_sync_models_catalog(ctx: &mut BridgeCtx) {
     sync_catalog(ctx, false);
 }
 
+fn handle_install_linux_sandbox(ctx: &mut BridgeCtx) {
+    let width = current_terminal_width(&ctx.terminal);
+    if ctx.sandbox_installing {
+        ctx.state.apply_tui_event(
+            TuiEvent::DoctorUpdated {
+                checks: build_doctor_items(&ctx.ctrl),
+                status_msg: Some((
+                    "Linux sandbox install already in progress".to_owned(),
+                    false,
+                )),
+            },
+            width,
+        );
+        return;
+    }
+    if !ctx.ctrl.cfg.medal_home.is_absolute() {
+        ctx.state.apply_tui_event(
+            TuiEvent::DoctorUpdated {
+                checks: build_doctor_items(&ctx.ctrl),
+                status_msg: Some((
+                    "Set HOME to an absolute directory before installing medal-bwrap".to_owned(),
+                    true,
+                )),
+            },
+            width,
+        );
+        return;
+    }
+
+    ctx.sandbox_installing = true;
+    ctx.state.apply_tui_event(
+        TuiEvent::BackgroundActivity(Some("Installing medal-bwrap…".to_owned())),
+        width,
+    );
+    ctx.state.apply_tui_event(
+        TuiEvent::DoctorUpdated {
+            checks: build_doctor_items(&ctx.ctrl),
+            status_msg: Some(("Downloading medal-bwrap in background…".to_owned(), false)),
+        },
+        width,
+    );
+
+    let install_dir = ctx.ctrl.cfg.medal_home.join("bin");
+    let repo = std::env::var("MEDAL_REPO")
+        .ok()
+        .filter(|r| !r.trim().is_empty())
+        .unwrap_or_else(|| crate::sandbox_install::DEFAULT_RELEASE_REPO.to_owned());
+    let tx = ctx.bg_tx.clone();
+    tokio::spawn(async move {
+        let res = crate::sandbox_install::install_hosted_bwrap(
+            &crate::sandbox_install::SandboxInstallOptions {
+                repo,
+                version: "latest".to_owned(),
+                install_dir,
+                force: true,
+            },
+        )
+        .await
+        .map(|outcome| {
+            format!(
+                "Installed {} to {}",
+                outcome.asset_name,
+                outcome.installed_path.display()
+            )
+        })
+        .map_err(|err| err.to_string());
+        let _ = tx.send(BackgroundResult::SandboxInstall(res)).await;
+    });
+}
+
 fn sync_catalog(ctx: &mut BridgeCtx, quiet: bool) {
     if ctx.catalog_syncing || !ctx.ctrl.cfg.cache_path.is_absolute() {
         return;
@@ -944,6 +1020,30 @@ pub(crate) async fn handle_background_result(res: BackgroundResult, ctx: &mut Br
                 ctx.state
                     .apply_tui_event(TuiEvent::Notice { text, is_error }, width);
             }
+        }
+        BackgroundResult::SandboxInstall(install_res) => {
+            ctx.sandbox_installing = false;
+            ctx.state
+                .apply_tui_event(TuiEvent::BackgroundActivity(None), width);
+            let (text, is_error) = match install_res {
+                Ok(summary) => {
+                    let _ = ctx.ctrl.reload_from_disk(None).await;
+                    (summary, false)
+                }
+                Err(err) => (format!("medal-bwrap install failed: {err}"), true),
+            };
+            refresh_all_ui_snapshots(ctx, None).await;
+            if matches!(&ctx.state.overlay, Some(ActiveOverlay::Doctor(_))) {
+                ctx.state.apply_tui_event(
+                    TuiEvent::DoctorUpdated {
+                        checks: build_doctor_items(&ctx.ctrl),
+                        status_msg: Some((text.clone(), is_error)),
+                    },
+                    width,
+                );
+            }
+            ctx.state
+                .apply_tui_event(TuiEvent::Notice { text, is_error }, width);
         }
     }
 }

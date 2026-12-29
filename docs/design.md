@@ -29,7 +29,7 @@
 | 1 | `medal-core` | Port Traits, Functional Core (DAG state, projector, policy, scheduler), Imperative Shell (`AgentRuntime`, subagent spawner) |
 | 2 | `medal-store` | `JsonlSessionStore` (crash-safe append-only log) & `MemorySessionStore` |
 | 2 | `medal-provider` | 3 wire protocols (`Anthropic` 2026-10-21, `OpenAI Responses`, `OpenAI Chat`/DeepSeek) + declarative dialect switches + `models.dev` catalog & pricing |
-| 2 | `medal-sandbox` | Workspace path confinement, macOS Seatbelt & Linux Bubblewrap (`bwrap`) with `.git` RO protection, `NoopSandbox` |
+| 2 | `medal-sandbox` | Workspace path confinement, macOS built-in Seatbelt & Linux Bubblewrap (`bwrap` / hosted static `medal-bwrap`) discovery, health probing & `.git` RO protection, `NoopSandbox` |
 | 2 | `medal-mcp` *(Phase 2)* | MCP stdio / Streamable HTTP `ToolProvider` |
 | 3 | `medal-tools` | Coding toolpack (`read_file`, `write_file`, `edit_file`, `glob`, `grep`, `shell_exec`, `spawn_subagent`) via `TypedTool` |
 | 4 | `medal-cli` | Composition root: config loading, DI wiring, streaming REPL & one-shot CLI |

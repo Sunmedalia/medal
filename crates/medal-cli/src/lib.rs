@@ -14,6 +14,7 @@ pub mod memory;
 pub mod output;
 pub mod render;
 pub mod repl;
+pub mod sandbox_install;
 pub mod tui_bridge;
 pub mod tui_ops;
 pub mod wiring;
@@ -29,7 +30,9 @@ use crate::auth::{AuthStore, default_auth_path, load_auth_store_lenient};
 use crate::catalog_cache::{
     default_catalog_cache_path, default_medal_home, load_merged_catalog, sync_models_dev_cache,
 };
-use crate::cli::{Cli, CliCommand, ConfigAction, ModelsAction, OutputFormatArg, SessionsAction};
+use crate::cli::{
+    Cli, CliCommand, ConfigAction, ModelsAction, OutputFormatArg, SandboxAction, SessionsAction,
+};
 use crate::commands::builtin::{
     format_config_report, prepare_review_prompt, render_export_content,
 };
@@ -64,7 +67,11 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
             "--ephemeral cannot resume a saved session".into(),
         ));
     }
-    let lenient = will_launch_tui(&cli) || matches!(cli.command, Some(CliCommand::Doctor));
+    let lenient = will_launch_tui(&cli)
+        || matches!(
+            cli.command,
+            Some(CliCommand::Doctor | CliCommand::Sandbox { .. })
+        );
     let LoadedConfigLayers {
         global_cfg,
         project_cfg,
@@ -135,6 +142,9 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
             );
             println!("{}", format_diagnostics_report(&checks));
             Ok(())
+        }
+        Some(CliCommand::Sandbox { action }) => {
+            handle_sandbox_command(action.unwrap_or(SandboxAction::Status), &resolved).await
         }
         Some(CliCommand::Run {
             prompt,
@@ -612,6 +622,7 @@ async fn resolve_with_gateway(
             CliCommand::Sessions { .. }
             | CliCommand::Config { .. }
             | CliCommand::Doctor
+            | CliCommand::Sandbox { .. }
             | CliCommand::Models {
                 action: Some(ModelsAction::Sync | ModelsAction::Show { .. }),
             },
@@ -842,6 +853,185 @@ fn handle_config_command(action: ConfigAction, cfg: &config::ResolvedConfig) {
             );
             println!("session_dir:    {}", cfg.session_dir.display());
             println!("catalog_cache:  {}", cfg.cache_path.display());
+            if cfg!(target_os = "linux") {
+                println!(
+                    "managed_sandbox: {}",
+                    medal_sandbox::managed_bwrap_path(&cfg.medal_home).display()
+                );
+            }
+        }
+    }
+}
+
+async fn handle_sandbox_command(
+    action: SandboxAction,
+    cfg: &config::ResolvedConfig,
+) -> Result<(), CliError> {
+    match action {
+        SandboxAction::Status => {
+            print_sandbox_status(cfg);
+            Ok(())
+        }
+        SandboxAction::Install {
+            version,
+            dir,
+            repo,
+            force,
+        } => {
+            if std::env::consts::OS == "macos" {
+                if std::path::Path::new("/usr/bin/sandbox-exec").is_file() {
+                    println!(
+                        "macOS uses built-in Seatbelt (/usr/bin/sandbox-exec); no extra sandbox download is required."
+                    );
+                } else {
+                    println!(
+                        "warning: /usr/bin/sandbox-exec was not found on this macOS host; no extra download is available."
+                    );
+                }
+                return Ok(());
+            }
+            if std::env::consts::OS != "linux" {
+                return Err(CliError::Config(format!(
+                    "hosted sandbox installation is only supported on Linux (current OS: {})",
+                    std::env::consts::OS
+                )));
+            }
+
+            let install_dir = match dir {
+                Some(raw) if raw.is_absolute() => raw,
+                Some(rel) => std::env::current_dir()?.join(rel),
+                None => {
+                    if !cfg.medal_home.is_absolute() {
+                        return Err(CliError::Config(
+                            "HOME must be set to an absolute directory when --dir is omitted"
+                                .to_owned(),
+                        ));
+                    }
+                    cfg.medal_home.join("bin")
+                }
+            };
+
+            let outcome =
+                sandbox_install::install_hosted_bwrap(&sandbox_install::SandboxInstallOptions {
+                    repo,
+                    version,
+                    install_dir,
+                    force,
+                })
+                .await?;
+
+            if outcome.reused_existing {
+                println!(
+                    "Linux sandbox already installed at {} (sha256={}; pass --force to reinstall)",
+                    outcome.installed_path.display(),
+                    outcome.sha256
+                );
+            } else {
+                println!(
+                    "Installed {} ({}) to {} (sha256={})",
+                    outcome.asset_name,
+                    outcome.tag,
+                    outcome.installed_path.display(),
+                    outcome.sha256
+                );
+            }
+
+            let resolved = medal_sandbox::ResolvedBwrap {
+                path: outcome.installed_path,
+                source: medal_sandbox::BwrapSource::ManagedHome,
+            };
+            print_bwrap_health(&resolved);
+            Ok(())
+        }
+    }
+}
+
+fn print_sandbox_status(cfg: &config::ResolvedConfig) {
+    println!(
+        "platform:         {} ({})",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    println!(
+        "os_sandbox:       {}",
+        if cfg.sandbox_enabled {
+            "enabled"
+        } else {
+            "disabled (--no-sandbox / config)"
+        }
+    );
+    match std::env::consts::OS {
+        "macos" => {
+            let exists = std::path::Path::new("/usr/bin/sandbox-exec").is_file();
+            println!(
+                "backend:          macOS Seatbelt (/usr/bin/sandbox-exec, built-in, available={exists})"
+            );
+            println!("note:             no extra download required on macOS");
+        }
+        "linux" => {
+            match medal_sandbox::resolve_bwrap_binary() {
+                Ok(Some(resolved)) => {
+                    println!(
+                        "backend:          {} ({})",
+                        resolved.path.display(),
+                        resolved.source.label()
+                    );
+                    print_bwrap_health(&resolved);
+                }
+                Ok(None) => {
+                    println!("backend:          not found");
+                    if std::env::consts::ARCH == "x86_64" {
+                        println!(
+                            "hint:             run 'medal sandbox install' (no apt/sudo required) or install system bubblewrap (bwrap)"
+                        );
+                    } else {
+                        println!(
+                            "hint:             install system bubblewrap (bwrap) or set {}",
+                            medal_sandbox::BWRAP_PATH_ENV
+                        );
+                    }
+                }
+                Err(err) => {
+                    println!("backend:          error ({err})");
+                }
+            }
+            if cfg.medal_home.is_absolute() {
+                let managed = medal_sandbox::managed_bwrap_path(&cfg.medal_home);
+                println!(
+                    "managed_path:     {} (exists={})",
+                    managed.display(),
+                    managed.is_file()
+                );
+            }
+        }
+        other => {
+            println!("backend:          unsupported platform '{other}'");
+        }
+    }
+}
+
+fn print_bwrap_health(resolved: &medal_sandbox::ResolvedBwrap) {
+    match medal_sandbox::probe_bwrap_health(resolved) {
+        medal_sandbox::BwrapHealth::Ready { version, .. } => {
+            println!(
+                "health:           ready ({})",
+                version.as_deref().unwrap_or("unknown")
+            );
+        }
+        medal_sandbox::BwrapHealth::UsernsRestricted {
+            stderr,
+            apparmor_restricted,
+            ..
+        } => {
+            println!("health:           userns restricted ({stderr})");
+            if apparmor_restricted && resolved.source != medal_sandbox::BwrapSource::System {
+                println!(
+                    "hint:             Ubuntu AppArmor restricts unprivileged user namespaces outside /usr/bin/bwrap; install distro bubblewrap or add an AppArmor profile for medal-bwrap"
+                );
+            }
+        }
+        medal_sandbox::BwrapHealth::ExecutionFailed { detail, .. } => {
+            println!("health:           failed ({detail})");
         }
     }
 }

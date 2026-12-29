@@ -57,13 +57,32 @@ jobs:
       - run: cargo check --workspace --all-targets --locked
 
   shell:
-    name: Installer Lint
+    name: Installer & Script Lint
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - run: |
           sh -n install.sh
-          shellcheck --shell=sh install.sh
+          sh -n scripts/build-bwrap.sh
+          shellcheck --shell=sh install.sh scripts/build-bwrap.sh
+
+  bwrap:
+    name: Static bwrap (x86_64-musl)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build static bwrap inside Alpine musl container
+        run: |
+          mkdir -p dist
+          docker run --rm \
+            -e "OUTPUT_UID=$(id -u)" \
+            -e "OUTPUT_GID=$(id -g)" \
+            -v "${{ github.workspace }}:/work" \
+            -w /work \
+            alpine:3.21 \
+            /bin/sh scripts/build-bwrap.sh --in-container --output dist/medal-bwrap-x86_64-unknown-linux-musl
+          file dist/medal-bwrap-x86_64-unknown-linux-musl
+          ./dist/medal-bwrap-x86_64-unknown-linux-musl --version
 
   test:
     name: Test (ubuntu-latest)

@@ -55,31 +55,37 @@
 curl -fsSL https://raw.githubusercontent.com/Sunmedalia/medal/main/install.sh | sh
 ```
 
-脚本会自动识别系统架构、下载对应预编译二进制并校验 `SHA256SUMS.txt` 后原子安装至 `~/.local/bin/medal`。支持指定版本与自定义安装目录：
+脚本会自动识别系统架构、下载对应预编译二进制并校验 `SHA256SUMS.txt` 后原子安装至 `~/.local/bin/medal`：
+- **Linux x64**：无需 `apt` / `sudo`，同步自动安装仓库托管的零依赖静态沙箱 `medal-bwrap`（至同目录 `~/.local/bin/medal-bwrap`）；可用 `--sandbox-only` 仅安装沙箱或 `--no-sandbox` 跳过。
+- **macOS**：直接复用系统内建 Seatbelt（`/usr/bin/sandbox-exec`），**无需额外下载任何沙箱依赖**。
+
+支持指定版本与自定义安装目录：
 
 ```bash
-# 安装指定版本或自定义目录
+# 安装指定版本、自定义目录或仅补充安装 Linux 沙箱
 curl -fsSL https://raw.githubusercontent.com/Sunmedalia/medal/main/install.sh | MEDAL_VERSION=v0.0.2 sh
 curl -fsSL https://raw.githubusercontent.com/Sunmedalia/medal/main/install.sh | sh -s -- --dir /usr/local/bin
+curl -fsSL https://raw.githubusercontent.com/Sunmedalia/medal/main/install.sh | sh -s -- --sandbox-only
 ```
 
 <details>
 <summary>支持的目标平台矩阵（随 GitHub Release 自动发布）</summary>
 
-| 平台 | 架构 | Target Triple | 发布产物 |
-| :--- | :--- | :--- | :--- |
-| **macOS** | Apple Silicon (`arm64`) | `aarch64-apple-darwin` | `medal-<tag>-aarch64-apple-darwin` |
-| **Linux** | `x86_64` / `amd64` | `x86_64-unknown-linux-gnu` | `medal-<tag>-x86_64-unknown-linux-gnu` |
+| 平台 | 架构 | Target Triple | 发布产物 | 沙箱后端 |
+| :--- | :--- | :--- | :--- | :--- |
+| **macOS** | Apple Silicon (`arm64`) | `aarch64-apple-darwin` | `medal-<tag>-aarch64-apple-darwin` | 系统内建 Seatbelt（`/usr/bin/sandbox-exec`，免下载） |
+| **Linux** | `x86_64` / `amd64` | `x86_64-unknown-linux-gnu` / `musl` | `medal-<tag>-x86_64-unknown-linux-gnu`<br/>`medal-bwrap-<tag>-x86_64-unknown-linux-musl`（附 `bubblewrap-0.11.0.tar.xz`） | 仓库托管静态 `medal-bwrap`（或系统 `bwrap`） |
 
-所有发布产物均附带 `SHA256SUMS.txt`，可在下载目录执行 `sha256sum -c SHA256SUMS.txt`（macOS 使用 `shasum -a 256 -c SHA256SUMS.txt`）手工核验。
+所有发布产物均附带 `SHA256SUMS.txt`，可在下载目录执行 `sha256sum -c SHA256SUMS.txt`（macOS 使用 `shasum -a 256 -c SHA256SUMS.txt`）手工核验；许可说明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 </details>
 
 ### 通过 Cargo 安装 / 本地源码编译
 
 ```bash
-# 从仓库直接安装 CLI
+# 从仓库直接安装 CLI（Linux 若无 apt/bwrap，可再执行一条命令安装托管静态沙箱）
 cargo install --git https://github.com/Sunmedalia/medal medal-cli
+medal sandbox install
 
 # 或本地克隆编译完整工作空间
 cargo build --workspace
@@ -171,8 +177,10 @@ medal -m gpt-6.3-astra --effort high --full-auto exec -o summary.txt "Run tests"
 medal review --uncommitted
 medal review --base main
 
-# 环境诊断与有效配置查看
+# 环境诊断、沙箱检查/安装与有效配置查看
 medal doctor
+medal sandbox status
+medal sandbox install
 medal config show
 ```
 
@@ -240,7 +248,10 @@ medal --resume <SESSION_ID_OR_PREFIX> --fork <ENTRY_ID_OR_PREFIX>
 ## 安全模型与配置参考
 
 > [!IMPORTANT]
-> **默认启用 OS 级安全沙箱**：Linux 需安装 Bubblewrap（`bwrap`），macOS 依赖 `/usr/bin/sandbox-exec`（Seatbelt）。若缺少 OS 沙箱后端，会话将拒绝启动；仅当你完全信任工作区且明确接受不受 OS 约束时，才应显式使用 `--no-sandbox` 或 `--sandbox danger-full-access`。
+> **默认启用 OS 级安全沙箱**：
+> - **macOS**：直接使用系统内建的 `/usr/bin/sandbox-exec`（Seatbelt），无需额外下载安装。
+> - **Linux**：使用 Bubblewrap（`bwrap` / 仓库托管静态 `medal-bwrap`）。`install.sh` 会在 Linux x64 自动安装 `medal-bwrap`；通过 `cargo install` 安装或缺少系统 `bwrap` 且无法使用 `apt` 时，可执行 `medal sandbox install`（或在 TUI `/doctor` 一键安装）将静态 `medal-bwrap` 落盘至 `~/.medal/bin/medal-bwrap`。
+> - **探测优先级与 Ubuntu 24.04+ AppArmor 兼容**：按 `MEDAL_BWRAP_PATH` → 系统 `/usr/bin/bwrap` / `/bin/bwrap` → `PATH` 中的 `bwrap` → 与 `medal` 同目录的 `medal-bwrap` → `~/.medal/bin/medal-bwrap` → `PATH` 中的 `medal-bwrap` 顺序解析；优先选用系统 `/usr/bin/bwrap` 以兼容默认开启 `apparmor_restrict_unprivileged_userns=1` 的 Ubuntu 24.04+。若仍缺少可用的 OS 沙箱后端，会话将拒绝启动；仅当你完全信任工作区且明确接受不受 OS 约束时，才应显式使用 `--no-sandbox` 或 `--sandbox danger-full-access`。
 
 > [!NOTE]
 > **凭据隔离与只读保护**：各厂商 API Key 只会自动发送至对应官方端点；自建网关需在受信任配置中显式指定 `api_key_env`，且指定后不会回退到其他密钥（`MEDAL_API_KEY` 仅作未指定时的通用备用密钥，请仅用于可信端点）。指定 `--sandbox read-only` 后即使同时传入 `--full-auto` 也会严格锁定为只读，且会话中无法通过 `/mode`、`/plan off` 或 `!` 本地命令解除。

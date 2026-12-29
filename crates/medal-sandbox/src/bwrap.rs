@@ -19,6 +19,82 @@ use tokio_util::sync::CancellationToken;
 
 use crate::path_guard::WorkspacePathGuard;
 
+/// 显式覆盖 Linux `bwrap` / `medal-bwrap` 二进制路径的环境变量名。
+pub const BWRAP_PATH_ENV: &str = "MEDAL_BWRAP_PATH";
+
+/// 由 `medal` 安装脚本或 `medal sandbox install` 托管的静态 Bubblewrap 文件名。
+pub const MANAGED_BWRAP_FILENAME: &str = "medal-bwrap";
+
+/// 解析到的 Linux Bubblewrap 可执行文件来源。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BwrapSource {
+    /// 通过 `MEDAL_BWRAP_PATH` 环境变量显式指定。
+    EnvOverride,
+    /// 系统标准路径（`/usr/bin/bwrap` 或 `/bin/bwrap`）。
+    System,
+    /// 在 `PATH` 中发现的绝对目录二进制。
+    Path,
+    /// 与当前 `medal` 可执行文件同目录的托管静态二进制（`medal-bwrap` / `bwrap`）。
+    BundledSibling,
+    /// 用户状态目录 `<medal_home>/bin/medal-bwrap` 下的托管二进制。
+    ManagedHome,
+}
+
+impl BwrapSource {
+    /// 返回简短的人类可读来源标识。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::EnvOverride => "env:MEDAL_BWRAP_PATH",
+            Self::System => "system",
+            Self::Path => "PATH",
+            Self::BundledSibling => "bundled sibling",
+            Self::ManagedHome => "managed ~/.medal/bin",
+        }
+    }
+}
+
+/// 探测到的 Bubblewrap 可执行文件位置及其来源分类。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedBwrap {
+    /// 可执行文件完整路径。
+    pub path: PathBuf,
+    /// 解析命中的来源位置。
+    pub source: BwrapSource,
+}
+
+/// 对已解析 Bubblewrap 二进制执行运行态自检后的健康状态。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BwrapHealth {
+    /// 沙箱后端可正常创建挂载/PID/网络命名空间。
+    Ready {
+        /// 被检测的二进制信息。
+        resolved: ResolvedBwrap,
+        /// `bwrap --version` 输出（若可用）。
+        version: Option<String>,
+    },
+    /// 二进制可执行，但内核限制了非特权 user namespace（例如 Ubuntu `AppArmor` 限制）。
+    UsernsRestricted {
+        /// 被检测的二进制信息。
+        resolved: ResolvedBwrap,
+        /// 沙箱探测子进程返回的错误输出。
+        stderr: String,
+        /// 内核 `apparmor_restrict_unprivileged_userns` 是否开启（为 `1`）。
+        apparmor_restricted: bool,
+    },
+    /// 沙箱二进制执行失败或不支持当前平台。
+    ExecutionFailed {
+        /// 被检测的二进制信息。
+        resolved: ResolvedBwrap,
+        /// 失败原因详情。
+        detail: String,
+    },
+}
+
+/// 返回指定 `medal_home` 下托管静态 `medal-bwrap` 的默认安装路径。
+pub fn managed_bwrap_path(medal_home: &Path) -> PathBuf {
+    medal_home.join("bin").join(MANAGED_BWRAP_FILENAME)
+}
+
 /// [`BubblewrapSandbox`] 的策略配置。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BubblewrapConfig {
@@ -101,21 +177,269 @@ impl BubblewrapSandbox {
     }
 }
 
-/// 在常见系统路径与 `PATH` 环境变量中探测 `bwrap` 可执行文件。
-pub fn find_bwrap_binary() -> Option<PathBuf> {
-    for candidate in [Path::new("/usr/bin/bwrap"), Path::new("/bin/bwrap")] {
-        if candidate.is_file() {
-            return Some(candidate.to_path_buf());
+/// 按固定优先级解析 Linux `bwrap` / `medal-bwrap` 可执行文件及来源。
+///
+/// 优先级顺序：
+/// 1. `MEDAL_BWRAP_PATH`（若已设置且非空，必须指向可执行文件，否则立即报错不回退）；
+/// 2. 系统路径 `/usr/bin/bwrap`、`/bin/bwrap`（在 Ubuntu 24.04+ `AppArmor` 下优先命中系统受信任白名单）；
+/// 3. `PATH` 中绝对目录内的 `bwrap`；
+/// 4. 与当前 `medal` 可执行文件同目录下的 `medal-bwrap` / `bwrap`；
+/// 5. `~/.medal/bin/` 下的 `medal-bwrap` / `bwrap`；
+/// 6. `PATH` 中绝对目录内的 `medal-bwrap`。
+pub fn resolve_bwrap_binary() -> Result<Option<ResolvedBwrap>, SandboxError> {
+    let env_override = std::env::var_os(BWRAP_PATH_ENV)
+        .filter(|val| !val.is_empty())
+        .map(PathBuf::from);
+    let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|raw| std::env::split_paths(&raw).collect())
+        .unwrap_or_default();
+
+    let mut sibling_dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent().filter(|p| p.is_absolute()) {
+            sibling_dirs.push(dir.to_path_buf());
+        }
+        if let Ok(canon) = std::fs::canonicalize(&exe)
+            && let Some(dir) = canon.parent().filter(|p| p.is_absolute())
+            && !sibling_dirs.iter().any(|existing| existing == dir)
+        {
+            sibling_dirs.push(dir.to_path_buf());
         }
     }
-    let path_env = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_env) {
-        let full = dir.join("bwrap");
-        if full.is_file() {
-            return Some(full);
+
+    let managed_home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+        .filter(|h| h.is_absolute())
+        .map(|h| h.join(".medal"));
+
+    resolve_bwrap_binary_from(
+        env_override.as_deref(),
+        &[Path::new("/usr/bin/bwrap"), Path::new("/bin/bwrap")],
+        &path_dirs,
+        &sibling_dirs,
+        managed_home.as_deref(),
+    )
+}
+
+/// 在常见系统路径、`PATH`、同级目录与 `~/.medal/bin` 中探测 `bwrap` / `medal-bwrap` 可执行文件。
+pub fn find_bwrap_binary() -> Option<PathBuf> {
+    resolve_bwrap_binary()
+        .ok()
+        .flatten()
+        .map(|resolved| resolved.path)
+}
+
+fn resolve_bwrap_binary_from(
+    env_override: Option<&Path>,
+    system_candidates: &[&Path],
+    path_dirs: &[PathBuf],
+    sibling_dirs: &[PathBuf],
+    managed_home: Option<&Path>,
+) -> Result<Option<ResolvedBwrap>, SandboxError> {
+    if let Some(override_path) = env_override
+        && !override_path.as_os_str().is_empty()
+    {
+        if is_executable_file(override_path) {
+            return Ok(Some(ResolvedBwrap {
+                path: override_path.to_path_buf(),
+                source: BwrapSource::EnvOverride,
+            }));
+        }
+        return Err(SandboxError::Unsupported {
+            message: format!(
+                "{BWRAP_PATH_ENV}='{}' does not point to an executable file",
+                override_path.display()
+            ),
+        });
+    }
+
+    for candidate in system_candidates {
+        if candidate.is_absolute() && is_executable_file(candidate) {
+            return Ok(Some(ResolvedBwrap {
+                path: candidate.to_path_buf(),
+                source: BwrapSource::System,
+            }));
+        }
+    }
+
+    if let Some(found) = search_dirs_for_names(path_dirs, &["bwrap"]) {
+        return Ok(Some(ResolvedBwrap {
+            path: found,
+            source: BwrapSource::Path,
+        }));
+    }
+
+    if let Some(found) = search_dirs_for_names(sibling_dirs, &[MANAGED_BWRAP_FILENAME, "bwrap"]) {
+        return Ok(Some(ResolvedBwrap {
+            path: found,
+            source: BwrapSource::BundledSibling,
+        }));
+    }
+
+    if let Some(home) = managed_home.filter(|h| h.is_absolute()) {
+        let managed_dir = [home.join("bin")];
+        if let Some(found) = search_dirs_for_names(&managed_dir, &[MANAGED_BWRAP_FILENAME, "bwrap"])
+        {
+            return Ok(Some(ResolvedBwrap {
+                path: found,
+                source: BwrapSource::ManagedHome,
+            }));
+        }
+    }
+
+    if let Some(found) = search_dirs_for_names(path_dirs, &[MANAGED_BWRAP_FILENAME]) {
+        return Ok(Some(ResolvedBwrap {
+            path: found,
+            source: BwrapSource::Path,
+        }));
+    }
+
+    Ok(None)
+}
+
+fn search_dirs_for_names(dirs: &[PathBuf], names: &[&str]) -> Option<PathBuf> {
+    for name in names {
+        for dir in dirs {
+            if !dir.is_absolute() {
+                continue;
+            }
+            let full = dir.join(name);
+            if is_executable_file(&full) {
+                return Some(full);
+            }
         }
     }
     None
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
+/// 探测已解析的 Bubblewrap 二进制版本与命名空间运行健康状态。
+pub fn probe_bwrap_health(resolved: &ResolvedBwrap) -> BwrapHealth {
+    #[cfg(target_os = "linux")]
+    {
+        let version = std::process::Command::new(&resolved.path)
+            .arg("--version")
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| {
+                let txt = String::from_utf8_lossy(&out.stdout);
+                txt.lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+                    .map(str::to_owned)
+            });
+
+        let apparmor_restricted =
+            std::fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+                .ok()
+                .is_some_and(|raw| raw.trim() == "1");
+
+        let mut cmd = std::process::Command::new(&resolved.path);
+        cmd.args([
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--unshare-pid",
+            "--proc",
+            "/proc",
+            "--die-with-parent",
+            "--new-session",
+            "--",
+            "/bin/sh",
+            "-c",
+            "true",
+        ]);
+        match cmd.output() {
+            Ok(out) => classify_bwrap_probe_output(
+                resolved,
+                version,
+                out.status.success(),
+                &String::from_utf8_lossy(&out.stderr),
+                apparmor_restricted,
+            ),
+            Err(err) => BwrapHealth::ExecutionFailed {
+                resolved: resolved.clone(),
+                detail: format!("failed to invoke '{}': {err}", resolved.path.display()),
+            },
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        BwrapHealth::ExecutionFailed {
+            resolved: resolved.clone(),
+            detail: format!(
+                "Bubblewrap is only supported on Linux (current OS: {})",
+                std::env::consts::OS
+            ),
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn classify_bwrap_probe_output(
+    resolved: &ResolvedBwrap,
+    version: Option<String>,
+    success: bool,
+    stderr: &str,
+    apparmor_restricted: bool,
+) -> BwrapHealth {
+    if success {
+        return BwrapHealth::Ready {
+            resolved: resolved.clone(),
+            version,
+        };
+    }
+
+    let trimmed = stderr.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let looks_like_userns = lower.contains("user namespace")
+        || lower.contains("userns")
+        || lower.contains("namespace")
+        || lower.contains("uid map")
+        || lower.contains("setgroups")
+        || lower.contains("operation not permitted")
+        || lower.contains("permission denied")
+        || lower.contains("eperm")
+        || lower.contains("eacces")
+        || (apparmor_restricted && trimmed.is_empty());
+
+    if looks_like_userns {
+        return BwrapHealth::UsernsRestricted {
+            resolved: resolved.clone(),
+            stderr: if trimmed.is_empty() {
+                "failed to create unprivileged user namespace".to_owned()
+            } else {
+                trimmed.to_owned()
+            },
+            apparmor_restricted,
+        };
+    }
+
+    BwrapHealth::ExecutionFailed {
+        resolved: resolved.clone(),
+        detail: if trimmed.is_empty() {
+            "sandbox probe exited with non-zero status".to_owned()
+        } else {
+            trimmed.to_owned()
+        },
+    }
 }
 
 /// 纯函数：按安全分层顺序构造传给 `bwrap` 的 CLI 参数列表。
@@ -341,6 +665,239 @@ mod tests {
             sb.validate_path(Path::new("escape/secret.txt"), PathAccess::Read),
             Err(SandboxError::PathOutsideWorkspace { .. })
         ));
+    }
+
+    #[test]
+    fn resolves_bwrap_env_override_and_ignores_relative_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempdir().unwrap();
+        let sys_dir = root.path().join("sys");
+        let path_dir = root.path().join("path");
+        let override_bin = root.path().join("custom-bwrap");
+        std::fs::create_dir_all(&sys_dir).unwrap();
+        std::fs::create_dir_all(&path_dir).unwrap();
+
+        let make_exec = |p: &Path| {
+            std::fs::write(p, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        let sys_bwrap = sys_dir.join("bwrap");
+        let path_bwrap = path_dir.join("bwrap");
+        make_exec(&sys_bwrap);
+        make_exec(&path_bwrap);
+        make_exec(&override_bin);
+
+        // 1. Env override beats everything.
+        let env_hit = resolve_bwrap_binary_from(
+            Some(&override_bin),
+            &[&sys_bwrap],
+            std::slice::from_ref(&path_dir),
+            &[],
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(env_hit.source, BwrapSource::EnvOverride);
+        assert_eq!(env_hit.path, override_bin);
+
+        // 2. Invalid env override fails closed without falling back.
+        let missing = root.path().join("missing-bwrap");
+        assert!(matches!(
+            resolve_bwrap_binary_from(
+                Some(&missing),
+                &[&sys_bwrap],
+                std::slice::from_ref(&path_dir),
+                &[],
+                None,
+            ),
+            Err(SandboxError::Unsupported { .. })
+        ));
+
+        // 3. Non-executable file is skipped/rejected.
+        let non_exec = root.path().join("non-exec-bwrap");
+        std::fs::write(&non_exec, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            resolve_bwrap_binary_from(Some(&non_exec), &[&sys_bwrap], &[], &[], None),
+            Err(SandboxError::Unsupported { .. })
+        ));
+        let skip_non_exec = resolve_bwrap_binary_from(
+            None,
+            &[&non_exec],
+            std::slice::from_ref(&path_dir),
+            &[],
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(skip_non_exec.source, BwrapSource::Path);
+        assert_eq!(skip_non_exec.path, path_bwrap);
+
+        // 4. Relative PATH, sibling, and medal_home entries are ignored.
+        let rel = resolve_bwrap_binary_from(
+            None,
+            &[],
+            &[PathBuf::from("relative/path")],
+            &[PathBuf::from("relative/sibling")],
+            Some(Path::new("relative/home")),
+        )
+        .unwrap();
+        assert!(rel.is_none());
+    }
+
+    #[test]
+    fn resolves_bwrap_fallback_precedence_chain() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempdir().unwrap();
+        let sys_dir = root.path().join("sys");
+        let path_dir = root.path().join("path");
+        let sibling_dir = root.path().join("sibling");
+        let home_dir = root.path().join("home");
+        let managed_bin = home_dir.join("bin");
+        for d in [&sys_dir, &path_dir, &sibling_dir, &managed_bin] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        let make_exec = |p: &Path| {
+            std::fs::write(p, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        let sys_bwrap = sys_dir.join("bwrap");
+        let path_bwrap = path_dir.join("bwrap");
+        let path_managed = path_dir.join(MANAGED_BWRAP_FILENAME);
+        let sibling_bwrap = sibling_dir.join("bwrap");
+        let sibling_managed = sibling_dir.join(MANAGED_BWRAP_FILENAME);
+        let home_managed = managed_bin.join(MANAGED_BWRAP_FILENAME);
+
+        for bin in [
+            &path_managed,
+            &home_managed,
+            &sibling_bwrap,
+            &sibling_managed,
+            &path_bwrap,
+            &sys_bwrap,
+        ] {
+            make_exec(bin);
+        }
+
+        let hit_sys = resolve_bwrap_binary_from(
+            None,
+            &[&sys_bwrap],
+            std::slice::from_ref(&path_dir),
+            std::slice::from_ref(&sibling_dir),
+            Some(&home_dir),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(hit_sys.source, BwrapSource::System);
+
+        let hit_path_bwrap = resolve_bwrap_binary_from(
+            None,
+            &[],
+            std::slice::from_ref(&path_dir),
+            std::slice::from_ref(&sibling_dir),
+            Some(&home_dir),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(hit_path_bwrap.source, BwrapSource::Path);
+        assert_eq!(hit_path_bwrap.path, path_bwrap);
+
+        std::fs::remove_file(&path_bwrap).unwrap();
+        let hit_sibling = resolve_bwrap_binary_from(
+            None,
+            &[],
+            std::slice::from_ref(&path_dir),
+            std::slice::from_ref(&sibling_dir),
+            Some(&home_dir),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(hit_sibling.source, BwrapSource::BundledSibling);
+        assert_eq!(hit_sibling.path, sibling_managed);
+
+        let hit_home = resolve_bwrap_binary_from(
+            None,
+            &[],
+            std::slice::from_ref(&path_dir),
+            &[],
+            Some(&home_dir),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(hit_home.source, BwrapSource::ManagedHome);
+        assert_eq!(hit_home.path, home_managed);
+
+        let hit_path_managed =
+            resolve_bwrap_binary_from(None, &[], std::slice::from_ref(&path_dir), &[], None)
+                .unwrap()
+                .unwrap();
+        assert_eq!(hit_path_managed.source, BwrapSource::Path);
+        assert_eq!(hit_path_managed.path, path_managed);
+    }
+
+    #[test]
+    fn classifies_bwrap_health_probe_outcomes() {
+        let resolved = ResolvedBwrap {
+            path: PathBuf::from("/home/user/.medal/bin/medal-bwrap"),
+            source: BwrapSource::ManagedHome,
+        };
+
+        assert_eq!(
+            classify_bwrap_probe_output(
+                &resolved,
+                Some("bubblewrap 0.11.0".to_owned()),
+                true,
+                "",
+                false,
+            ),
+            BwrapHealth::Ready {
+                resolved: resolved.clone(),
+                version: Some("bubblewrap 0.11.0".to_owned()),
+            }
+        );
+
+        assert_eq!(
+            classify_bwrap_probe_output(
+                &resolved,
+                Some("bubblewrap 0.11.0".to_owned()),
+                false,
+                "bwrap: setting up uid map: Permission denied\n",
+                true,
+            ),
+            BwrapHealth::UsernsRestricted {
+                resolved: resolved.clone(),
+                stderr: "bwrap: setting up uid map: Permission denied".to_owned(),
+                apparmor_restricted: true,
+            }
+        );
+
+        assert_eq!(
+            classify_bwrap_probe_output(
+                &resolved,
+                Some("bubblewrap 0.11.0".to_owned()),
+                false,
+                "bwrap: Creating new namespace failed: Operation not permitted",
+                false,
+            ),
+            BwrapHealth::UsernsRestricted {
+                resolved: resolved.clone(),
+                stderr: "bwrap: Creating new namespace failed: Operation not permitted".to_owned(),
+                apparmor_restricted: false,
+            }
+        );
+
+        assert_eq!(
+            classify_bwrap_probe_output(&resolved, None, false, "Exec format error", true),
+            BwrapHealth::ExecutionFailed {
+                resolved,
+                detail: "Exec format error".to_owned(),
+            }
+        );
     }
 
     #[cfg(not(target_os = "linux"))]

@@ -311,6 +311,34 @@ pub enum CliCommand {
     },
     /// 检查当前运行环境、OS 沙箱、凭据、目录缓存与 Git 仓库健康状态。
     Doctor,
+    /// 检查当前平台的 OS 沙箱后端状态，或在 Linux 上免 `apt` 安装托管静态 `medal-bwrap`。
+    Sandbox {
+        /// 沙箱管理子动作（省略时默认执行 `status`）。
+        #[command(subcommand)]
+        action: Option<SandboxAction>,
+    },
+}
+
+/// `medal sandbox` 支持的子动作。
+#[derive(Debug, Clone, Subcommand)]
+pub enum SandboxAction {
+    /// 查看当前平台的 OS 沙箱后端、路径来源与运行健康状态。
+    Status,
+    /// 在 Linux 上下载并校验 GitHub Release 托管的静态 `medal-bwrap`（macOS 无需下载）。
+    Install {
+        /// 目标 Release 标签（默认 `latest`，例如 `v0.0.3`）。
+        #[arg(long, env = "MEDAL_VERSION", default_value = "latest")]
+        version: String,
+        /// 目标安装目录（默认 `~/.medal/bin`）。
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// GitHub 仓库（格式 `<owner>/<repo>`，默认 `Sunmedalia/medal`）。
+        #[arg(long, env = "MEDAL_REPO", default_value = "Sunmedalia/medal")]
+        repo: String,
+        /// 即使目标位置已存在可执行文件也重新下载覆盖。
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 /// `medal sessions` 支持的子动作。
@@ -485,5 +513,38 @@ mod tests {
 
         assert!(Cli::try_parse_from(["medal", "-c", "-r", "abc"]).is_err());
         assert!(Cli::try_parse_from(["medal", "--no-sandbox", "--sandbox", "read-only"]).is_err());
+    }
+
+    #[test]
+    fn parses_sandbox_subcommands_cleanly() {
+        let sbx_default = Cli::try_parse_from(["medal", "sandbox"]).unwrap();
+        assert!(!sbx_default.will_use_tui());
+        assert!(matches!(
+            sbx_default.command,
+            Some(CliCommand::Sandbox { action: None })
+        ));
+
+        let sbx_install = Cli::try_parse_from([
+            "medal",
+            "sandbox",
+            "install",
+            "--version",
+            "v0.0.3",
+            "--dir",
+            "/tmp/bin",
+            "--force",
+        ])
+        .unwrap();
+        assert!(matches!(
+            sbx_install.command,
+            Some(CliCommand::Sandbox {
+                action: Some(SandboxAction::Install {
+                    ref version,
+                    dir: Some(ref dir),
+                    force: true,
+                    ..
+                })
+            }) if version == "v0.0.3" && dir == PathBuf::from("/tmp/bin").as_path()
+        ));
     }
 }
