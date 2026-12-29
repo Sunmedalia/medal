@@ -125,6 +125,7 @@ medal --resume <SESSION_ID_OR_PREFIX> --fork <ENTRY_ID_OR_PREFIX>
 - **TUI 核心快捷键**：
   - `Enter` / `Alt+Enter`：空闲提交消息或执行命令；Turn 运行中按 `Enter` 发送 **Steer** 运行中纠偏，按 `Alt+Enter` 加入 **Follow-up** 排队队列。
   - `Shift+Enter` / `Ctrl+J` / 行尾 `\`：多行换行输入；大段粘贴自动折叠为 `[Pasted #N · M lines]` 胶囊并在提交时无损展开。
+  - `PgUp` / `PgDn` 在审批卡片中翻页查看完整 Shell 命令/权限、Diff 预览或工具参数。
   - `Shift+Tab`：循环切换策略模式（`standard` → `auto-edit` → `plan`）；`--sandbox read-only` 下锁定只读。
   - `Ctrl+P` / `/model`：模糊搜索切换模型；`Ctrl+T`：切换 Thinking 实时预览；`Ctrl+O`：进入/退出全屏历史与详情查看器（支持逐项展开思考与工具完整输出、`/` 增量搜索）。
   - `Esc` / `Esc ×2`：关闭浮窗或优雅取消运行中 Turn/压缩；空闲时双击 `Esc` 打开 DAG 回退（`/rewind`）选择器。

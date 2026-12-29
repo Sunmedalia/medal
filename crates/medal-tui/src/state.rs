@@ -1115,6 +1115,10 @@ impl TuiState {
                     }];
                 }
             }
+            KeyCode::PageUp | KeyCode::PageDown => {
+                app.page_preview(key.code == KeyCode::PageDown);
+                self.overlay = Some(ActiveOverlay::Approval(app));
+            }
             KeyCode::Backspace => {
                 app.reason_input.pop();
                 self.overlay = Some(ActiveOverlay::Approval(app));
@@ -1146,6 +1150,11 @@ impl TuiState {
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         let choice = match key.code {
+            KeyCode::PageUp | KeyCode::PageDown => {
+                app.page_preview(key.code == KeyCode::PageDown);
+                self.overlay = Some(ActiveOverlay::Approval(app));
+                return Vec::new();
+            }
             KeyCode::Char('y' | 'Y') if no_ctrl_alt => Some(0usize),
             KeyCode::Char('s' | 'S') if no_ctrl_alt => Some(1usize),
             KeyCode::Char('e' | 'E') if no_ctrl_alt => Some(2usize),
@@ -1819,6 +1828,195 @@ mod tests {
             &state.transcript.entries()[1],
             TranscriptEntry::Notice { text, .. } if text == "synced"
         ));
+    }
+
+    #[test]
+    fn shell_approval_pages_show_command_tail_and_reset_for_next_request() {
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+
+        let mut state = test_state();
+        let tid = TurnId::new();
+        for (id, input) in [
+            (
+                "first",
+                json!({"command": format!("echo {}\necho LAST", "界".repeat(40)),
+                "allow_network": true, "cwd": "src"}),
+            ),
+            ("second", json!({"command": "echo ok"})),
+        ] {
+            state.apply_agent_event(
+                AgentEvent::ApprovalRequested {
+                    turn_id: tid,
+                    call_id: ToolCallId::new(id).unwrap(),
+                    tool_name: "shell_exec".to_owned(),
+                    input,
+                    capability: CapabilityKind::ProcessExec,
+                    reason: "confirm".to_owned(),
+                },
+                32,
+            );
+        }
+        let render = |state: &TuiState| {
+            let Some(ActiveOverlay::Approval(app)) = &state.overlay else {
+                panic!("expected pending approval");
+            };
+            let area = Rect::new(0, 0, 32, 9);
+            let mut buf = Buffer::empty(area);
+            app.render(area, &mut buf, &state.theme, false);
+            buf.content()
+                .iter()
+                .map(ratatui::buffer::Cell::symbol)
+                .collect::<String>()
+        };
+        let first = render(&state);
+        assert!(first.contains("allow_network: true"));
+        assert!(first.contains("cwd: \"src\""));
+        assert!(first.contains("PgUp/PgDn"));
+        assert!(!first.contains("LAST"));
+        assert!(state.handle_key(key(KeyCode::PageDown), 32, 20).is_empty());
+        assert!(render(&state).contains("| echo LAST"));
+        assert!(state.handle_key(key(KeyCode::PageUp), 32, 20).is_empty());
+        assert_eq!(render(&state), first);
+        state.handle_key(key(KeyCode::PageDown), 32, 20);
+        state.handle_key(key(KeyCode::Char('n')), 32, 20);
+        let second = render(&state);
+        assert!(second.contains("allow_network: false"));
+        assert!(second.contains("$ echo ok"));
+    }
+
+    #[test]
+    fn edit_and_reason_paging_and_zero_preview_height_work() {
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+
+        let mut state = test_state();
+        let tid = TurnId::new();
+        let old = "line1\nline2\nline3\nline4\nline5\nline6\n";
+        let new = "line1\nline2\nchanged3\nline4\nline5\nline6\n+tail_diff_line\n";
+        state.apply_agent_event(
+            AgentEvent::ApprovalRequested {
+                turn_id: tid,
+                call_id: ToolCallId::new("c_edit_page").unwrap(),
+                tool_name: "edit_file".to_owned(),
+                input: json!({
+                    "path": "src/lib.rs",
+                    "old_text": old,
+                    "new_text": new,
+                }),
+                capability: CapabilityKind::FsWrite,
+                reason: "write".to_owned(),
+            },
+            44,
+        );
+        let render = |state: &TuiState, h: u16| {
+            let Some(ActiveOverlay::Approval(app)) = &state.overlay else {
+                panic!("expected pending approval");
+            };
+            let area = Rect::new(0, 0, 44, h);
+            let mut buf = Buffer::empty(area);
+            app.render(area, &mut buf, &state.theme, false);
+            buf.content()
+                .iter()
+                .map(ratatui::buffer::Cell::symbol)
+                .collect::<String>()
+        };
+
+        let first = render(&state, 8);
+        assert!(first.contains("PgUp/PgDn"));
+        assert!(!first.contains("Ctrl+O to expand"));
+        let mut saw_tail = false;
+        for _ in 0..5 {
+            state.handle_key(key(KeyCode::PageDown), 44, 20);
+            let page = render(&state, 8);
+            assert!(!page.contains("Ctrl+O to expand"));
+            if page.contains("+tail_diff_line") {
+                saw_tail = true;
+                break;
+            }
+        }
+        assert!(saw_tail, "PgDn did not reach edit diff tail");
+
+        // 进入拒绝理由编辑后仍可按 PgUp 翻回前页；若高度仅够显示头/原因且 0 行预览则不显示分页提示
+        state.handle_key(key(KeyCode::Char('r')), 44, 20);
+        let before_reason_pgup = render(&state, 8);
+        state.handle_key(key(KeyCode::PageUp), 44, 20);
+        assert_ne!(render(&state, 8), before_reason_pgup);
+        let zero_preview = render(&state, 6);
+        assert!(!zero_preview.contains("PgUp/PgDn"));
+    }
+
+    #[test]
+    fn bidi_shell_escape_and_fallback_tool_paging_work() {
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+
+        let mut state = test_state();
+        let tid = TurnId::new();
+        let render = |state: &TuiState, w: u16, h: u16| {
+            let Some(ActiveOverlay::Approval(app)) = &state.overlay else {
+                panic!("expected pending approval");
+            };
+            let area = Rect::new(0, 0, w, h);
+            let mut buf = Buffer::empty(area);
+            app.render(area, &mut buf, &state.theme, false);
+            buf.content()
+                .iter()
+                .map(ratatui::buffer::Cell::symbol)
+                .collect::<String>()
+        };
+
+        // 含 BiDi RLO 字符的 shell_exec 在预览中被转义，不会原样透传视觉欺骗符
+        state.apply_agent_event(
+            AgentEvent::ApprovalRequested {
+                turn_id: tid,
+                call_id: ToolCallId::new("c_bidi").unwrap(),
+                tool_name: "shell_exec".to_owned(),
+                input: json!({
+                    "command": "echo \u{202e}evil",
+                    "cwd": "dir\u{202e}sub",
+                }),
+                capability: CapabilityKind::ProcessExec,
+                reason: "confirm".to_owned(),
+            },
+            60,
+        );
+        let bidi_rendered = render(&state, 60, 10);
+        assert!(bidi_rendered.contains("\\u{202e}"));
+        assert!(!bidi_rendered.contains('\u{202e}'));
+
+        // 非 shell / 非 edit 的通用工具大入参也支持 PgDn 翻页
+        state.handle_key(key(KeyCode::Char('n')), 60, 20);
+        state.apply_agent_event(
+            AgentEvent::ApprovalRequested {
+                turn_id: tid,
+                call_id: ToolCallId::new("c_write").unwrap(),
+                tool_name: "write_file".to_owned(),
+                input: json!({
+                    "path": "a.txt",
+                    "a": 1,
+                    "b": 2,
+                    "c": 3,
+                    "d": 4,
+                    "e": 5,
+                    "tail_key": "tail_value",
+                }),
+                capability: CapabilityKind::FsWrite,
+                reason: "write".to_owned(),
+            },
+            44,
+        );
+        let first_write = render(&state, 44, 8);
+        assert!(first_write.contains("PgUp/PgDn"));
+        let mut saw_write_tail = false;
+        for _ in 0..5 {
+            state.handle_key(key(KeyCode::PageDown), 44, 20);
+            if render(&state, 44, 8).contains("tail_value") {
+                saw_write_tail = true;
+                break;
+            }
+        }
+        assert!(saw_write_tail, "PgDn did not reach write_file JSON tail");
     }
 
     #[test]

@@ -235,7 +235,9 @@ impl<W: Write> TerminalSurface for CrosstermSurface<W> {
                 apply_style_diff(&mut self.out, self.last_style, cell_style)?;
                 self.last_style = cell_style;
             }
-            queue!(self.out, Print(cell.symbol()))?;
+            if !write_terminal_text(&mut self.out, cell.symbol())? {
+                queue!(self.out, Print(' '))?;
+            }
         }
         if self.last_style != Style::default() {
             queue!(self.out, ResetColor)?;
@@ -799,6 +801,16 @@ impl<S: TerminalSurface> InlineTerminal<S> {
     }
 }
 
+// 换行和制表符已经由布局层处理。仅允许渲染器自身生成终端控制序列。
+fn write_terminal_text(out: &mut impl Write, text: &str) -> io::Result<bool> {
+    let mut wrote = false;
+    for part in text.split(char::is_control).filter(|part| !part.is_empty()) {
+        queue!(out, Print(part))?;
+        wrote = true;
+    }
+    Ok(wrote)
+}
+
 fn write_styled_line<W: Write>(out: &mut W, line: &Line<'static>) -> io::Result<()> {
     let mut active = Style::default();
     for span in &line.spans {
@@ -807,7 +819,7 @@ fn write_styled_line<W: Write>(out: &mut W, line: &Line<'static>) -> io::Result<
             apply_style_diff(out, active, target)?;
             active = target;
         }
-        queue!(out, Print(span.content.as_ref()))?;
+        let _ = write_terminal_text(out, span.content.as_ref())?;
     }
     Ok(())
 }
@@ -906,6 +918,40 @@ mod tests {
     use ratatui::widgets::{Paragraph, Widget};
 
     use super::*;
+
+    #[test]
+    fn scrollback_and_cells_filter_untrusted_controls() {
+        let raw = "汉字\x1b[2J\r\x07\u{009b}ok";
+        let mut output = Vec::new();
+        write_styled_line(&mut output, &Line::raw(raw)).unwrap();
+        assert_eq!(output, "汉字[2Jok".as_bytes());
+        let mut surface = CrosstermSurface::new(Vec::new());
+        let mut cell = Cell::default();
+        cell.set_symbol(raw);
+        surface.draw_cells(std::iter::once((0, 0, &cell))).unwrap();
+        let mut expected = CrosstermSurface::new(Vec::new());
+        cell.set_symbol("汉字[2Jok");
+        expected.draw_cells(std::iter::once((0, 0, &cell))).unwrap();
+        assert_eq!(surface.out, expected.out);
+
+        // 纯控制字符单元格必须补写空格，防止后续连续单元格光标左偏错位
+        let mut ctrl_surface = CrosstermSurface::new(Vec::new());
+        let mut ctrl_cell = Cell::default();
+        ctrl_cell.set_symbol("\x1b\x07\r");
+        let mut next_cell = Cell::default();
+        next_cell.set_symbol("X");
+        ctrl_surface
+            .draw_cells([(0, 0, &ctrl_cell), (1, 0, &next_cell)].into_iter())
+            .unwrap();
+
+        let mut space_surface = CrosstermSurface::new(Vec::new());
+        let mut space_cell = Cell::default();
+        space_cell.set_symbol(" ");
+        space_surface
+            .draw_cells([(0, 0, &space_cell), (1, 0, &next_cell)].into_iter())
+            .unwrap();
+        assert_eq!(ctrl_surface.out, space_surface.out);
+    }
 
     #[test]
     fn inline_terminal_grows_shrinks_and_pushes_scrollback_cleanly() {

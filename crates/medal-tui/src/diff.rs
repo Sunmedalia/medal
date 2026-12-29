@@ -50,7 +50,12 @@ pub fn render_unified_diff(
         } else {
             theme.diff_ctx
         };
-        out.push(Line::from(Span::styled(format!("  {raw}"), style)));
+        let expanded = if raw.contains('\t') {
+            raw.replace('\t', "    ")
+        } else {
+            (*raw).to_owned()
+        };
+        out.push(Line::from(Span::styled(format!("  {expanded}"), style)));
     }
 
     if total > shown {
@@ -68,7 +73,7 @@ pub fn build_edit_preview_diff(
     path: &str,
     old_text: &str,
     new_text: &str,
-    max_lines: usize,
+    max_lines: Option<usize>,
     theme: &ThemePalette,
 ) -> Vec<Line<'static>> {
     let diff = TextDiff::from_lines(old_text, new_text)
@@ -76,7 +81,7 @@ pub fn build_edit_preview_diff(
         .context_radius(2)
         .header(path, path)
         .to_string();
-    render_unified_diff(&diff, Some(max_lines), theme)
+    render_unified_diff(&diff, max_lines, theme)
 }
 
 #[cfg(test)]
@@ -90,7 +95,7 @@ mod tests {
             "src/lib.rs",
             "let a = 1;\nlet b = 2;\n",
             "let a = 1;\nlet b = 42;\nlet c = 3;\n",
-            4,
+            Some(4),
             &theme,
         );
         assert_eq!(lines.len(), 5);
@@ -106,6 +111,12 @@ mod tests {
             .join("\n");
         assert!(joined.contains("--- src/lib.rs"));
         assert!(joined.contains("Ctrl+O to expand"));
+
+        let tabbed = render_unified_diff("+\tindented_call();", None, &theme);
+        assert_eq!(
+            tabbed[0].spans[0].content.as_ref(),
+            "  +    indented_call();"
+        );
         assert!(looks_like_unified_diff(
             "applied 1 edit(s) to 'src/lib.rs':\n--- src/lib.rs\n+++ src/lib.rs\n@@ -1,2 +1,2 @@\n-a\n+b\n"
         ));

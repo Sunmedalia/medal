@@ -1,6 +1,6 @@
 //! 富终端 TUI 组合根桥接层：连接 [`medal_tui`] 纯状态机与 [`SessionController`] 运行时。
 
-use std::io::{self, Stdout};
+use std::io::{self, Stdout, Write};
 use std::path::Path;
 use std::time::Duration;
 
@@ -229,8 +229,10 @@ pub async fn run_tui_session(
             current_terminal_width(&ctx.terminal),
         )
         .await;
-    if !ctx.ctrl.cfg.ephemeral {
-        save_history_lines(&ctx.history_path, ctx.state.composer.history());
+    if !ctx.ctrl.cfg.ephemeral
+        && let Err(err) = save_history_lines(&ctx.history_path, ctx.state.composer.history())
+    {
+        tracing::warn!(%err, "failed to save TUI history");
     }
     let _ = ctx.ctrl.wired.handle.shutdown().await;
     let finish_res = ctx.terminal.finish_inline().map_err(map_tui_err);
@@ -1049,16 +1051,24 @@ fn load_history_lines(path: &Path) -> Vec<String> {
         .collect()
 }
 
-fn save_history_lines(path: &Path, items: &[String]) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let mut content = String::from("#V2\n");
+fn history_parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+pub(crate) fn save_history_lines(path: &Path, items: &[String]) -> io::Result<()> {
+    let parent = history_parent_dir(path);
+    std::fs::create_dir_all(parent)?;
+    // 同目录临时文件在 Unix 上默认以 0600 创建，写入成功后原子替换旧历史。
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    writeln!(tmp, "#V2")?;
     for item in items {
-        content.push_str(&escape_history_line(item));
-        content.push('\n');
+        writeln!(tmp, "{}", escape_history_line(item))?;
     }
-    let _ = std::fs::write(path, content);
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|err| err.error)?;
+    Ok(())
 }
 
 fn escape_history_line(entry: &str) -> String {
@@ -1159,9 +1169,36 @@ mod tests {
             r#"printf("hi\n"); C:\Users\test\new"#.to_owned(),
             "trailing\\".to_owned(),
         ];
-        save_history_lines(&path, &entries);
+        save_history_lines(&path, &entries).unwrap();
         let loaded = load_history_lines(&path);
         assert_eq!(loaded, entries);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn history_replaces_existing_file_privately() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("history.txt");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let old = dir.path().join("old");
+        std::fs::hard_link(&path, &old).unwrap();
+        save_history_lines(&path, &["private".to_owned()]).unwrap();
+        assert_eq!(std::fs::read_to_string(old).unwrap(), "old");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(load_history_lines(&path), ["private"]);
+        assert_eq!(
+            history_parent_dir(Path::new("bare_history.txt")),
+            Path::new(".")
+        );
+        assert_eq!(
+            history_parent_dir(Path::new("sub/bare_history.txt")),
+            Path::new("sub")
+        );
     }
 
     #[test]

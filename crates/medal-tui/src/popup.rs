@@ -803,6 +803,13 @@ pub struct PendingApproval {
     pub reason: String,
 }
 
+#[derive(Debug, Clone)]
+struct ApprovalPreviewCache {
+    call_id: ToolCallId,
+    width: u16,
+    lines: Vec<Line<'static>>,
+}
+
 /// 审批内联覆盖层状态（支持并发工具多请求 FIFO 排队与拒绝理由输入）。
 #[derive(Debug, Clone, Default)]
 pub struct ApprovalOverlayState {
@@ -814,6 +821,9 @@ pub struct ApprovalOverlayState {
     pub editing_reason: bool,
     /// 用户输入的拒绝理由草稿。
     pub reason_input: String,
+    // 当前页和末页由实际渲染尺寸决定（均从零开始）。
+    preview_pages: std::cell::Cell<(usize, usize)>,
+    preview_cache: std::cell::RefCell<Option<ApprovalPreviewCache>>,
 }
 
 impl ApprovalOverlayState {
@@ -828,7 +838,64 @@ impl ApprovalOverlayState {
         self.selected = 0;
         self.editing_reason = false;
         self.reason_input.clear();
+        self.preview_pages.set((0, 0));
+        *self.preview_cache.borrow_mut() = None;
         item
+    }
+
+    pub(crate) fn page_preview(&self, forward: bool) {
+        let (page, last) = self.preview_pages.get();
+        let next = if forward {
+            page.saturating_add(1).min(last)
+        } else {
+            page.saturating_sub(1)
+        };
+        self.preview_pages.set((next, last));
+    }
+
+    fn ensure_preview_cache(&self, req: &PendingApproval, width: u16, theme: &ThemePalette) {
+        let hit = self
+            .preview_cache
+            .borrow()
+            .as_ref()
+            .is_some_and(|c| c.call_id == req.call_id && c.width == width);
+        if hit {
+            return;
+        }
+        let lines = build_approval_preview_lines(req, width, theme);
+        *self.preview_cache.borrow_mut() = Some(ApprovalPreviewCache {
+            call_id: req.call_id.clone(),
+            width,
+            lines,
+        });
+    }
+
+    fn append_cached_preview(
+        &self,
+        req: &PendingApproval,
+        width: u16,
+        theme: &ThemePalette,
+        avail_preview: usize,
+        body: &mut Vec<Line<'static>>,
+    ) -> (usize, usize) {
+        if avail_preview == 0 {
+            self.preview_pages.set((0, 0));
+            return (0, 0);
+        }
+        self.ensure_preview_cache(req, width, theme);
+        let cache = self.preview_cache.borrow();
+        let preview = cache.as_ref().map_or(&[][..], |c| c.lines.as_slice());
+        let last = preview.len().saturating_sub(1) / avail_preview;
+        let page = self.preview_pages.get().0.min(last);
+        self.preview_pages.set((page, last));
+        body.extend(
+            preview
+                .iter()
+                .skip(page * avail_preview)
+                .take(avail_preview)
+                .cloned(),
+        );
+        (page, last)
     }
 
     /// 返回队首待审请求只读引用。
@@ -841,7 +908,13 @@ impl ApprovalOverlayState {
         let Some(req) = self.front() else {
             return 0;
         };
-        let preview_lines = build_approval_preview_lines(req, width, 6, theme).len();
+        self.ensure_preview_cache(req, width, theme);
+        let preview_lines = self
+            .preview_cache
+            .borrow()
+            .as_ref()
+            .map_or(0, |c| c.lines.len())
+            .min(6);
         let extra_reason = usize::from(self.editing_reason);
         // 上边框 + 标题 + 原因 + 预览 + 选项栏 + 下边框 = 5 + preview + reason
         let total = 5usize
@@ -887,25 +960,23 @@ impl ApprovalOverlayState {
         .render(Rect::new(area.x, area.y, area.width, 1), buf);
 
         let mut body: Vec<Line<'static>> = Vec::new();
-        let header = format_tool_header(&req.tool_name, Some(&req.input));
+        let header = escape_untrusted_text(&format_tool_header(&req.tool_name, Some(&req.input)));
         body.push(Line::from(vec![
             Span::styled(header, theme.bold),
             Span::styled(format!("  [{:?}]", req.capability), theme.dim),
         ]));
-        body.push(Line::from(Span::styled(req.reason.clone(), theme.dim)));
-
-        let max_preview = usize::from(area.height.saturating_sub(6)).max(1);
-        body.extend(build_approval_preview_lines(
-            req,
-            area.width,
-            max_preview,
-            theme,
-        ));
+        body.push(Line::from(Span::styled(
+            escape_untrusted_text(&req.reason),
+            theme.dim,
+        )));
 
         let visible_body = usize::from(
             area.height
                 .saturating_sub(3 + u16::from(self.editing_reason)),
         );
+        let avail_preview = visible_body.saturating_sub(body.len());
+        let (page, last) =
+            self.append_cached_preview(req, area.width, theme, avail_preview, &mut body);
         for row in 0..visible_body {
             let y = area
                 .y
@@ -955,11 +1026,17 @@ impl ApprovalOverlayState {
         );
 
         let bottom_y = area.y.saturating_add(area.height.saturating_sub(1));
-        Line::from(Span::styled(
-            format!("╰{}╯", "─".repeat(box_w.saturating_sub(2))),
-            theme.warn,
-        ))
-        .render(Rect::new(area.x, bottom_y, area.width, 1), buf);
+        let hint = if last > 0 {
+            truncate_str_to_width(
+                &format!(" {}/{} PgUp/PgDn ", page + 1, last + 1),
+                box_w.saturating_sub(2),
+            )
+        } else {
+            String::new()
+        };
+        let fill = "─".repeat(box_w.saturating_sub(2).saturating_sub(display_width(&hint)));
+        Line::from(Span::styled(format!("╰{hint}{fill}╯"), theme.warn))
+            .render(Rect::new(area.x, bottom_y, area.width, 1), buf);
 
         cursor_pos
     }
@@ -1059,12 +1136,32 @@ fn render_approval_options_row(
     Line::from(opt_spans).render(row_rect, buf);
 }
 
+fn is_untrusted_terminal_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
+fn escape_untrusted_text(line: &str) -> String {
+    let mut text = String::with_capacity(line.len());
+    for ch in line.chars() {
+        if is_untrusted_terminal_char(ch) {
+            text.extend(ch.escape_debug());
+        } else {
+            text.push(ch);
+        }
+    }
+    text
+}
+
 fn build_approval_preview_lines(
     req: &PendingApproval,
-    _width: u16,
-    max_lines: usize,
+    width: u16,
     theme: &ThemePalette,
 ) -> Vec<Line<'static>> {
+    let cols = width.saturating_sub(4).max(1);
     if req.tool_name == "edit_file"
         && let (Some(path), Some(old), Some(new)) = (
             req.input.get("path").and_then(Value::as_str),
@@ -1072,28 +1169,66 @@ fn build_approval_preview_lines(
             req.input.get("new_text").and_then(Value::as_str),
         )
     {
-        return build_edit_preview_diff(path, old, new, max_lines, theme);
+        let mut out = Vec::new();
+        for mut line in build_edit_preview_diff(path, old, new, None, theme) {
+            for span in &mut line.spans {
+                if span.content.chars().any(is_untrusted_terminal_char) {
+                    span.content = escape_untrusted_text(span.content.as_ref()).into();
+                }
+            }
+            out.extend(wrap_line(&line, cols, None, None));
+        }
+        return out;
     }
 
     if req.tool_name == "shell_exec"
         && let Some(cmd) = req.input.get("command").and_then(Value::as_str)
     {
-        let mut out = vec![Line::from(Span::styled(
-            format!("  $ {cmd}"),
-            theme.shell_accent,
-        ))];
+        let network = req
+            .input
+            .get("allow_network")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut out = wrap_line(
+            &Line::styled(format!("allow_network: {network}"), theme.warn),
+            cols,
+            None,
+            None,
+        );
         if let Some(cwd) = req.input.get("cwd").and_then(Value::as_str) {
-            out.push(Line::from(Span::styled(format!("  cwd: {cwd}"), theme.dim)));
+            let safe_cwd = escape_untrusted_text(&format!("{cwd:?}"));
+            out.extend(wrap_line(
+                &Line::styled(format!("cwd: {safe_cwd}"), theme.dim),
+                cols,
+                None,
+                None,
+            ));
+        }
+        for (idx, line) in cmd.split('\n').enumerate() {
+            let prefix = if idx == 0 { "$ " } else { "| " };
+            let text = format!("{prefix}{}", escape_untrusted_text(line));
+            out.extend(wrap_line(
+                &Line::styled(text, theme.shell_accent),
+                cols,
+                None,
+                None,
+            ));
         }
         return out;
     }
 
     let pretty = serde_json::to_string_pretty(&req.input).unwrap_or_else(|_| req.input.to_string());
-    pretty
-        .lines()
-        .take(max_lines)
-        .map(|l| Line::from(Span::styled(format!("  {l}"), theme.normal)))
-        .collect()
+    let mut out = Vec::new();
+    for line in pretty.lines() {
+        let safe = escape_untrusted_text(line);
+        out.extend(wrap_line(
+            &Line::from(Span::styled(format!("  {safe}"), theme.normal)),
+            cols,
+            None,
+            None,
+        ));
+    }
+    out
 }
 
 /// 通用模糊搜索选择器状态（驱动 Model Picker / Session Picker / Rewind Picker）。

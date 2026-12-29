@@ -306,10 +306,10 @@ pub async fn run_repl(
     if !cfg.ephemeral
         && let Some(ed) = editor.as_mut()
     {
-        if let Some(parent) = history_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        let items: Vec<String> = ed.history().iter().cloned().collect();
+        if let Err(err) = crate::tui_bridge::save_history_lines(&history_path, &items) {
+            tracing::warn!(%err, "failed to save REPL history");
         }
-        let _ = ed.save_history(&history_path);
     }
     let _ = ctrl.wired.handle.shutdown().await;
     Ok(())

@@ -114,6 +114,9 @@ pub fn wrap_lines(lines: &[Line<'static>], max_width: u16) -> Vec<Line<'static>>
 /// 将单行文本按显示列宽安全截断并在超出时附带省略号。
 pub fn truncate_str_to_width(text: &str, max_width: usize) -> String {
     if display_width(text) <= max_width {
+        if text.contains('\t') {
+            return text.replace('\t', "    ");
+        }
         return text.to_owned();
     }
     if max_width == 0 {
@@ -131,7 +134,11 @@ pub fn truncate_str_to_width(text: &str, max_width: usize) -> String {
         if width.saturating_add(w) > budget {
             break;
         }
-        out.push(ch);
+        if ch == '\t' {
+            out.push_str("    ");
+        } else {
+            out.push(ch);
+        }
         width = width.saturating_add(w);
     }
     out.push('…');
@@ -217,6 +224,8 @@ mod tests {
 
         assert_eq!(truncate_str_to_width("你好世界", 5), "你好…");
         assert_eq!(truncate_str_to_width("abc", 3), "abc");
+        assert_eq!(truncate_str_to_width("\tab", 6), "    ab");
+        assert_eq!(truncate_str_to_width("a\tbcdef", 8), "a    bc…");
         let tline = truncate_line_to_width(&Line::from("abcdef"), 4);
         let text: String = tline.spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(text, "abc…");
