@@ -393,10 +393,10 @@ impl AutocompletePopup {
             .saturating_sub(2)
             .saturating_sub(display_width(&title));
         Line::from(vec![
-            Span::styled("╭", theme.border_focus),
+            Span::styled(" ", theme.border_focus),
             Span::styled(title, theme.info),
-            Span::styled("─".repeat(fill), theme.border_focus),
-            Span::styled("╮", theme.border_focus),
+            Span::styled(" ".repeat(fill), theme.border_focus),
+            Span::styled(" ", theme.border_focus),
         ])
         .render(Rect::new(area.x, area.y, area.width, 1), buf);
 
@@ -431,7 +431,7 @@ impl AutocompletePopup {
                 .map(|s| display_width(s.content.as_ref()))
                 .sum();
 
-            let mut spans = vec![Span::styled("│ ", theme.border_focus)];
+            let mut spans = vec![Span::styled("  ", theme.border_focus)];
             spans.append(&mut left_spans);
 
             let right_budget = inner_w.saturating_sub(left_w).saturating_sub(2);
@@ -450,7 +450,7 @@ impl AutocompletePopup {
                     spans.push(Span::styled(" ".repeat(pad), base_style));
                 }
             }
-            spans.push(Span::styled(" │", theme.border_focus));
+            spans.push(Span::styled("  ", theme.border_focus));
             let row_y = area
                 .y
                 .saturating_add(1)
@@ -459,11 +459,8 @@ impl AutocompletePopup {
         }
 
         let bottom_y = area.y.saturating_add(area.height.saturating_sub(1));
-        Line::from(Span::styled(
-            format!("╰{}╯", "─".repeat(box_w.saturating_sub(2))),
-            theme.border_focus,
-        ))
-        .render(Rect::new(area.x, bottom_y, area.width, 1), buf);
+        Line::from(Span::styled(" ".repeat(box_w), theme.border_focus))
+            .render(Rect::new(area.x, bottom_y, area.width, 1), buf);
     }
 }
 
@@ -1412,6 +1409,8 @@ pub struct ModelPickerState {
     pub picker: PickerState<ModelOption>,
     /// 是否仅展示已具备可用凭据的模型（`Tab` 切换）。
     pub ready_only: bool,
+    /// 保存网关后仅展示本次探测返回的模型，保留同名模型的提供商身份。
+    pub discovered: Option<(String, std::collections::BTreeSet<String>)>,
 }
 
 impl ModelPickerState {
@@ -1420,6 +1419,22 @@ impl ModelPickerState {
         Self {
             picker: PickerState::new("Switch Model", models, false),
             ready_only: false,
+            discovered: None,
+        }
+    }
+
+    /// 后台刷新元数据时保留选中项，避免用户按 Enter 时切到另一模型。
+    pub(crate) fn refresh_models(&mut self, models: Vec<ModelOption>) {
+        let current = self.picker.selected_item().cloned();
+        self.picker.items = models;
+        self.refilter();
+        if let Some(selected) = current
+            && let Some(pos) = self.picker.filtered.iter().position(|(index, _)| {
+                let m = &self.picker.items[*index];
+                m.provider_id == selected.provider_id && m.model_id == selected.model_id
+            })
+        {
+            self.picker.selected = pos;
         }
     }
 
@@ -1427,6 +1442,11 @@ impl ModelPickerState {
     pub fn refilter(&mut self) {
         let ready_only = self.ready_only;
         self.picker.refilter(|m| {
+            if let Some((provider, ids)) = &self.discovered
+                && (m.provider_id != *provider || !ids.contains(&m.model_id))
+            {
+                return None;
+            }
             if ready_only && !m.auth_ready {
                 return None;
             }
@@ -1559,10 +1579,10 @@ pub fn render_picker_box<T>(
         let msg = truncate_str_to_width("(no matching items)", inner_w);
         let pad = inner_w.saturating_sub(display_width(&msg));
         Line::from(vec![
-            Span::styled("│ ", theme.border_focus),
+            Span::styled("  ", theme.border_focus),
             Span::styled(msg, theme.dim),
             Span::raw(" ".repeat(pad)),
-            Span::styled(" │", theme.border_focus),
+            Span::styled("  ", theme.border_focus),
         ])
         .render(
             Rect::new(area.x, area.y.saturating_add(2), area.width, 1),
@@ -1579,9 +1599,9 @@ pub fn render_picker_box<T>(
         let Some((orig_idx, _)) = picker.filtered.get(effective_scroll + row) else {
             if !(picker.filtered.is_empty() && row == 0) {
                 Line::from(vec![
-                    Span::styled("│ ", theme.border_focus),
+                    Span::styled("  ", theme.border_focus),
                     Span::raw(" ".repeat(inner_w)),
-                    Span::styled(" │", theme.border_focus),
+                    Span::styled("  ", theme.border_focus),
                 ])
                 .render(Rect::new(area.x, y, area.width, 1), buf);
             }
@@ -1626,10 +1646,10 @@ fn render_picker_chrome<T>(
         .saturating_sub(2)
         .saturating_sub(display_width(&title));
     Line::from(vec![
-        Span::styled("╭", theme.border_focus),
+        Span::styled(" ", theme.border_focus),
         Span::styled(title, theme.brand),
-        Span::styled("─".repeat(fill), theme.border_focus),
-        Span::styled("╮", theme.border_focus),
+        Span::styled(" ".repeat(fill), theme.border_focus),
+        Span::styled(" ", theme.border_focus),
     ])
     .render(Rect::new(area.x, area.y, area.width, 1), buf);
 
@@ -1641,11 +1661,11 @@ fn render_picker_chrome<T>(
         .saturating_sub(filter_prefix.len())
         .saturating_sub(display_width(&filter_text));
     Line::from(vec![
-        Span::styled("│ ", theme.border_focus),
+        Span::styled("  ", theme.border_focus),
         Span::styled(filter_prefix, theme.dim),
         Span::styled(filter_text.clone(), theme.normal),
         Span::raw(" ".repeat(f_pad)),
-        Span::styled(" │", theme.border_focus),
+        Span::styled("  ", theme.border_focus),
     ])
     .render(Rect::new(area.x, filter_y, area.width, 1), buf);
 
@@ -1655,10 +1675,10 @@ fn render_picker_chrome<T>(
         .saturating_sub(2)
         .saturating_sub(display_width(&clipped_hint));
     Line::from(vec![
-        Span::styled("╰", theme.border_focus),
+        Span::styled(" ", theme.border_focus),
         Span::styled(clipped_hint, theme.dim),
-        Span::styled("─".repeat(b_fill), theme.border_focus),
-        Span::styled("╯", theme.border_focus),
+        Span::styled(" ".repeat(b_fill), theme.border_focus),
+        Span::styled(" ", theme.border_focus),
     ])
     .render(Rect::new(area.x, bottom_y, area.width, 1), buf);
 
@@ -1696,7 +1716,7 @@ fn render_picker_item_row(
 
     let left_budget = (inner_w / 2).max(16).min(inner_w);
     let mut spans = vec![
-        Span::styled("│ ", theme.border_focus),
+        Span::styled("  ", theme.border_focus),
         Span::styled(
             marker,
             if is_active && !is_sel {
@@ -1735,7 +1755,7 @@ fn render_picker_item_row(
             spans.push(Span::styled(" ".repeat(pad), base_style));
         }
     }
-    spans.push(Span::styled(" │", theme.border_focus));
+    spans.push(Span::styled("  ", theme.border_focus));
     Line::from(spans).render(row_rect, buf);
 }
 
@@ -1799,7 +1819,7 @@ pub fn render_help_overlay(
         let clipped = truncate_str_to_width(text, inner_w);
         let pad = inner_w.saturating_sub(display_width(&clipped));
         Line::from(vec![
-            Span::styled("│ ", theme.border_focus),
+            Span::styled("  ", theme.border_focus),
             Span::styled(
                 clipped,
                 if start + row < 3 {
@@ -1809,7 +1829,7 @@ pub fn render_help_overlay(
                 },
             ),
             Span::raw(" ".repeat(pad)),
-            Span::styled(" │", theme.border_focus),
+            Span::styled("  ", theme.border_focus),
         ])
         .render(Rect::new(area.x, y, area.width, 1), buf);
     }
@@ -2290,8 +2310,8 @@ mod tests {
             |m| (m.model_id.clone(), m.provider_id.clone(), false),
             " hint ",
         );
-        // 选中行（row 2）不应因为复合 key 的前缀偏移把 highlight 错标，且紧接着就是底边框（row 3）
-        assert_eq!(buf.cell((0, 3)).unwrap().symbol(), "╰");
+        // 选中行（row 2）不应因为复合 key 的前缀偏移把 highlight 错标，且紧接着就是快捷键提示（row 3）
+        assert_eq!(buf.cell((2, 3)).unwrap().symbol(), "h");
 
         // 矮终端下即使 selected > visible_rows，选中项仍能滚动进入可见窗口
         let mut full_picker = PickerState::new("Switch Model", picker.items.clone(), false);
@@ -2508,7 +2528,7 @@ mod tests {
         let area = Rect::new(0, 0, 40, 5);
         let mut buf = Buffer::empty(area);
         popup.render(area, &mut buf, &theme);
-        assert_eq!(buf.cell((39, 0)).unwrap().symbol(), "╮");
+        assert_eq!(buf.cell((39, 0)).unwrap().symbol(), " ");
         let rows: String = (1..4)
             .map(|y| {
                 (0..40)

@@ -5,7 +5,7 @@ use medal_core::{ProviderCapabilities, ProviderError};
 use reqwest::Url;
 use serde_json::Value;
 
-use crate::{CatalogModelEntry, ModelPricing, WireProtocol};
+use crate::{CatalogModelEntry, ModelCatalog, ModelPricing, WireProtocol};
 
 const MAX_DISCOVERY_BYTES: usize = 4 * 1024 * 1024;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -21,6 +21,84 @@ pub struct ProbeResult {
     pub message: String,
     /// 从远端 `/models` 端点发现并标准化后的模型目录条目。
     pub discovered_models: Vec<CatalogModelEntry>,
+    // 保留网关显式声明的字段，稍后 models.dev 刷新时仍能正确区分默认值。
+    overrides: std::collections::BTreeMap<String, GatewayOverrides>,
+}
+
+#[derive(Debug, Clone)]
+struct GatewayOverrides {
+    context: Option<u64>,
+    output: Option<u64>,
+    reasoning: Option<bool>,
+    tools: Option<bool>,
+    pricing: Option<ModelPricing>,
+}
+
+impl GatewayOverrides {
+    fn read(model: &Value) -> Self {
+        let limit = |field: &str| model[field].as_u64().filter(|v| *v > 0);
+        Self {
+            context: ["context_window", "context_length", "max_input_tokens"]
+                .into_iter()
+                .find_map(limit),
+            output: limit("max_output_tokens"),
+            reasoning: model["reasoning"].as_bool(),
+            tools: model["tool_call"].as_bool(),
+            pricing: parse_token_prices(&model["pricing"]),
+        }
+    }
+
+    fn apply(&self, entry: &mut CatalogModelEntry) {
+        let caps = &mut entry.capabilities;
+        if let Some(n) = self.context {
+            caps.context_window = n;
+        }
+        if let Some(n) = self.output {
+            caps.max_output_tokens = n;
+        }
+        if let Some(value) = self.reasoning {
+            caps.supports_thinking = value;
+        }
+        if let Some(value) = self.tools {
+            caps.supports_tool_use = value;
+        }
+        entry.pricing = self.pricing.or(entry.pricing);
+    }
+}
+
+impl ProbeResult {
+    /// 从目录补齐能力和价格。仅在同一提供商和地址下保留模型专属协议。
+    pub fn models_with_defaults(&self, catalog: &ModelCatalog) -> Vec<CatalogModelEntry> {
+        self.discovered_models
+            .iter()
+            .cloned()
+            .map(|mut entry| {
+                let id = &entry.model_id;
+                if let Some(template) = catalog
+                    .lookup(Some(&entry.provider_id), id)
+                    .or_else(|| catalog.lookup(None, id))
+                {
+                    if template.provider_id == entry.provider_id
+                        && template.base_url == entry.base_url
+                    {
+                        entry.protocol = template.protocol;
+                    }
+                    entry.capabilities.clone_from(&template.capabilities);
+                    entry.pricing = template.pricing;
+                    entry.max_compaction_trigger_tokens = template.max_compaction_trigger_tokens;
+                    entry.supports_temperature = template.supports_temperature;
+                    entry.preserve_reasoning_content = template.preserve_reasoning_content;
+                    if entry.display_name == *id {
+                        entry.display_name.clone_from(&template.display_name);
+                    }
+                    if let Some(overrides) = self.overrides.get(id) {
+                        overrides.apply(&mut entry);
+                    }
+                }
+                entry
+            })
+            .collect()
+    }
 }
 
 /// 裸网关地址默认使用 /v1。保留显式版本、代理前缀和 DeepSeek 原生根路径。
@@ -90,26 +168,7 @@ fn merge_model(entry: &CatalogModelEntry, data: &Value) -> Option<CatalogModelEn
 
 fn apply_gateway_model_fields(seed: &CatalogModelEntry, model: &Value) -> CatalogModelEntry {
     let mut merged = seed.clone();
-    let caps = &mut merged.capabilities;
-    let limit = |field: &str| model[field].as_u64().filter(|v| *v > 0);
-    if let Some(n) = ["context_window", "context_length", "max_input_tokens"]
-        .into_iter()
-        .find_map(limit)
-    {
-        caps.context_window = n;
-    }
-    if let Some(n) = limit("max_output_tokens") {
-        caps.max_output_tokens = n;
-    }
-    if let Some(value) = model["reasoning"].as_bool() {
-        caps.supports_thinking = value;
-    }
-    if let Some(value) = model["tool_call"].as_bool() {
-        caps.supports_tool_use = value;
-    }
-    if let Some(pricing) = parse_token_prices(&model["pricing"]) {
-        merged.pricing = Some(pricing);
-    }
+    GatewayOverrides::read(model).apply(&mut merged);
     merged
 }
 
@@ -203,7 +262,7 @@ fn parse_anthropic_discovered_models(
                 .filter(|s| !s.is_empty())
                 .unwrap_or(id)
                 .to_owned();
-            Some(CatalogModelEntry {
+            let mut entry = CatalogModelEntry {
                 provider_id: norm_provider.clone(),
                 model_id: id.to_owned(),
                 display_name,
@@ -215,7 +274,9 @@ fn parse_anthropic_discovered_models(
                 supports_temperature: false,
                 pricing: None,
                 max_compaction_trigger_tokens: None,
-            })
+            };
+            GatewayOverrides::read(item).apply(&mut entry);
+            Some(entry)
         })
         .collect()
 }
@@ -279,7 +340,12 @@ pub async fn probe_provider_connection(
 
     let resp = match req.send().await {
         Ok(r) => r,
-        Err(err) => return probe_fail(elapsed_ms(), format!("connection failed: {err}")),
+        Err(err) => {
+            return probe_fail(
+                elapsed_ms(),
+                format!("connection failed: {}", err.without_url()),
+            );
+        }
     };
     handle_probe_response(protocol, provider_id, base_url, resp, elapsed_ms()).await
 }
@@ -290,6 +356,7 @@ fn probe_fail(latency_ms: u64, message: String) -> ProbeResult {
         latency_ms,
         message,
         discovered_models: Vec::new(),
+        overrides: std::collections::BTreeMap::new(),
     }
 }
 
@@ -318,6 +385,17 @@ async fn handle_probe_response(
                     latency_ms: latency,
                     message: format!("Connected ({latency}ms) · {count} model(s) discovered"),
                     discovered_models: discovered,
+                    overrides: data["data"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|m| {
+                            Some((
+                                m["id"].as_str()?.trim().to_owned(),
+                                GatewayOverrides::read(m),
+                            ))
+                        })
+                        .collect(),
                 }
             }
             Err(msg) => ProbeResult {
@@ -325,6 +403,7 @@ async fn handle_probe_response(
                 latency_ms: latency,
                 message: format!("Connected ({latency}ms) · model list unreadable ({msg})"),
                 discovered_models: Vec::new(),
+                overrides: std::collections::BTreeMap::new(),
             },
         },
         401 | 403 => probe_fail(
@@ -342,19 +421,10 @@ async fn handle_probe_response(
                 latency_ms: latency,
                 message: format!("{msg} ({latency}ms)"),
                 discovered_models: Vec::new(),
+                overrides: std::collections::BTreeMap::new(),
             }
         }
-        other => {
-            let body = resp.text().await.unwrap_or_default();
-            let detail = body.trim();
-            let suffix = if detail.is_empty() {
-                String::new()
-            } else {
-                let short: String = detail.chars().take(120).collect();
-                format!(": {short}")
-            };
-            probe_fail(latency, format!("Endpoint returned HTTP {other}{suffix}"))
-        }
+        other => probe_fail(latency, format!("HTTP {other}")),
     }
 }
 
@@ -409,6 +479,74 @@ mod tests {
         assert!((pricing.cache_read_per_mtok.unwrap() - 0.003).abs() < 1e-10);
         assert!((pricing.input_per_mtok - 0.15).abs() < 1e-10);
         assert!((pricing.output_per_mtok - 0.60).abs() < 1e-10);
+    }
+
+    #[test]
+    fn discovery_preserves_model_protocol_only_on_the_matching_endpoint() {
+        let catalog = ModelCatalog::builtin();
+        let mut result = ProbeResult {
+            ok: true,
+            latency_ms: 1,
+            message: String::new(),
+            discovered_models: parse_openai_discovered_models(
+                "openai",
+                WireProtocol::OpenAiChat,
+                "https://api.openai.com/v1",
+                &json!({"data":[{"id":"gpt-6.3-astra"}]}),
+            ),
+            overrides: std::collections::BTreeMap::new(),
+        };
+        assert_eq!(
+            result.models_with_defaults(&catalog)[0].protocol,
+            WireProtocol::OpenAiResponses
+        );
+        result.discovered_models[0].base_url = Some("https://gateway.invalid/v1".to_owned());
+        assert_eq!(
+            result.models_with_defaults(&catalog)[0].protocol,
+            WireProtocol::OpenAiChat
+        );
+    }
+
+    #[test]
+    fn model_defaults_fill_gaps_without_moving_credentials_or_overwriting_explicit_limits() {
+        let catalog = ModelCatalog::from_models_dev_json(
+            r#"{
+            "origin": {"api":"https://origin.invalid","env":["ORIGIN_API_KEY"],
+            "models":{"coder":{"name":"Coder","limit":{"context":32000,"output":4096},
+                "cost":{"input":1,"output":3},"reasoning":true,"tool_call":true}}}
+        }"#,
+        )
+        .unwrap();
+        let data = json!({"data":[{"id":"origin/coder","context_window":64000,"reasoning":false}]});
+        let url = "https://gateway.invalid/v1";
+        let result = ProbeResult {
+            ok: true,
+            latency_ms: 1,
+            message: String::new(),
+            discovered_models: parse_openai_discovered_models(
+                "custom",
+                WireProtocol::OpenAiChat,
+                url,
+                &data,
+            ),
+            overrides: [(
+                "origin/coder".to_owned(),
+                GatewayOverrides::read(&data["data"][0]),
+            )]
+            .into(),
+        };
+        let models = result.models_with_defaults(&catalog);
+        let entry = &models[0];
+        assert_eq!(entry.provider_id, "custom");
+        assert_eq!(entry.model_id, "origin/coder");
+        assert_eq!(entry.protocol, WireProtocol::OpenAiChat);
+        assert_eq!(entry.base_url.as_deref(), Some(url));
+        assert!(entry.env_vars.is_empty());
+        assert_eq!(entry.capabilities.context_window, 64000);
+        assert_eq!(entry.capabilities.max_output_tokens, 4096);
+        assert!(!entry.capabilities.supports_thinking);
+        assert!(entry.capabilities.supports_tool_use);
+        assert!((entry.pricing.unwrap().input_per_mtok - 1.0).abs() < f64::EPSILON);
     }
 
     #[tokio::test]

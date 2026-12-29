@@ -1,4 +1,4 @@
-//! 浮窗与状态栏共用的精致圆角边框、键帽提示与宽字符安全对齐原语。
+//! 浮窗与状态栏共用的无边框布局、键帽提示与宽字符安全对齐原语。
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -9,7 +9,7 @@ use ratatui::widgets::Widget;
 use crate::theme::ThemePalette;
 use crate::wrap::{display_width, truncate_line_to_width, truncate_str_to_width};
 
-/// 绘制带标题和可选右侧徽标的圆角顶部边框 (`╭ title ─── badge ╮`)。
+/// 绘制带标题和可选右侧徽标的标题行。
 pub fn render_box_top(
     area: Rect,
     buf: &mut Buffer,
@@ -23,7 +23,7 @@ pub fn render_box_top(
     }
     let box_w = usize::from(area.width);
     let avail = box_w.saturating_sub(2);
-    let mut spans = vec![Span::styled("╭", border_style)];
+    let mut spans = vec![Span::styled(" ", border_style)];
 
     let mut badge_text = String::new();
     let mut badge_w = 0usize;
@@ -41,19 +41,19 @@ pub fn render_box_top(
 
     let fill = avail.saturating_sub(title_w).saturating_sub(badge_w);
     if fill > 0 {
-        spans.push(Span::styled("─".repeat(fill), border_style));
+        spans.push(Span::styled(" ".repeat(fill), border_style));
     }
     if let Some((_, b_style)) = right_badge
         && badge_w > 0
     {
         spans.push(Span::styled(badge_text, b_style));
     }
-    spans.push(Span::styled("╮", border_style));
+    spans.push(Span::styled(" ", border_style));
 
     Line::from(spans).render(Rect::new(area.x, area.y, area.width, 1), buf);
 }
 
-/// 绘制带键帽高亮提示的圆角底部边框 (`╰ Enter save · Esc close ───╯`)。
+/// 绘制底部快捷键提示。
 pub fn render_box_bottom_hints(
     area: Rect,
     buf: &mut Buffer,
@@ -74,16 +74,16 @@ pub fn render_box_bottom_hints(
         .sum();
     let fill = avail.saturating_sub(used);
 
-    let mut spans = vec![Span::styled("╰", border_style)];
+    let mut spans = vec![Span::styled(" ", border_style)];
     spans.extend(hint_spans);
     if fill > 0 {
-        spans.push(Span::styled("─".repeat(fill), border_style));
+        spans.push(Span::styled(" ".repeat(fill), border_style));
     }
-    spans.push(Span::styled("╯", border_style));
+    spans.push(Span::styled(" ", border_style));
     Line::from(spans).render(Rect::new(area.x, y, area.width, 1), buf);
 }
 
-/// 在圆角框内绘制单行内容，严格保证左右边框对齐及宽字符不越界。
+/// 绘制单行内容，保留两侧留白。
 pub fn render_box_row(
     row_rect: Rect,
     buf: &mut Buffer,
@@ -105,16 +105,16 @@ pub fn render_box_row(
         .sum();
     let pad = inner_w.saturating_sub(used);
 
-    let mut spans = vec![Span::styled("│ ", border_style)];
+    let mut spans = vec![Span::styled("  ", border_style)];
     spans.extend(clipped.spans);
     if pad > 0 {
         spans.push(Span::raw(" ".repeat(pad)));
     }
-    spans.push(Span::styled(" │", border_style));
+    spans.push(Span::styled("  ", border_style));
     Line::from(spans).render(row_rect, buf);
 }
 
-/// 绘制一行仅带边框的空行。
+/// 绘制留白行。
 pub fn render_box_blank_row(row_rect: Rect, buf: &mut Buffer, border_style: Style) {
     render_box_row(row_rect, buf, border_style, Vec::new());
 }

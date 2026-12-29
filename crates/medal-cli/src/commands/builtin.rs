@@ -113,8 +113,8 @@ pub fn builtin_command_metas() -> Vec<CommandMeta> {
             &["auth", "key", "keys"],
             CommandCategory::ModelAndMode,
             Some("[provider]"),
-            "Configure API keys & custom gateways (pi-style auth.json)",
-            "Usage: /login [provider]\nOpens interactive credential manager to add/test/update keys in ~/.medal/auth.json.",
+            "Connect a provider or custom gateway",
+            "Usage: /login [provider|custom]\nFor a custom gateway, enter URL and API key. Save to fetch models, or specify a model ID if listing is unavailable.",
             ArgCompleterKind::ProviderId,
         ),
         meta(

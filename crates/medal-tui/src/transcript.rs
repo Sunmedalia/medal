@@ -53,8 +53,6 @@ pub struct BannerInfo {
     pub builtin_command_count: usize,
     /// 已发现自定义命令数。
     pub custom_command_count: usize,
-    /// 启动期诊断问题数量。
-    pub doctor_issue_count: usize,
 }
 
 /// 附着的工作区文件/目录胶囊摘要。
@@ -273,150 +271,35 @@ pub fn format_tool_header(tool_name: &str, input: Option<&Value>) -> String {
     }
 }
 
-/// 渲染启动欢迎横幅卡片。
+/// 两行终端勋章，使用单列字符，避免 emoji 在不同终端的宽度差异。
 pub fn render_banner(
     info: &BannerInfo,
     width: u16,
     theme: &ThemePalette,
 ) -> Vec<ratatui::text::Line<'static>> {
     use ratatui::text::{Line, Span};
-
-    let box_w = usize::from(width.clamp(16, 86));
-    let inner_w = box_w.saturating_sub(4);
-    let border_style = if info.provider_ready {
-        theme.border_focus
-    } else {
-        theme.warn
-    };
-
-    let mut lines = vec![render_banner_top_line(info, box_w, border_style, theme)];
-    for (label, value, style) in build_banner_rows(info, theme) {
-        let label_col = format!("{label:<10} ");
-        let val_budget = inner_w.saturating_sub(label_col.len());
-        let clipped = truncate_str_to_width(&value, val_budget);
-        let pad = inner_w
-            .saturating_sub(label_col.len())
-            .saturating_sub(crate::wrap::display_width(&clipped));
-        lines.push(Line::from(vec![
-            Span::styled("│ ", border_style),
-            Span::styled(label_col, theme.dim),
-            Span::styled(clipped, style),
-            Span::styled(" ".repeat(pad), theme.normal),
-            Span::styled(" │", border_style),
-        ]));
-    }
-
-    lines.push(Line::from(Span::styled(
-        format!("╰{}╯", "─".repeat(box_w.saturating_sub(2))),
-        border_style,
-    )));
-    lines.push(Line::default());
-    lines
-}
-
-fn render_banner_top_line(
-    info: &BannerInfo,
-    box_w: usize,
-    border_style: ratatui::style::Style,
-    theme: &ThemePalette,
-) -> ratatui::text::Line<'static> {
-    use ratatui::text::{Line, Span};
-
-    let avail = box_w.saturating_sub(2);
-    let (pill_text, pill_style) = if info.provider_ready {
-        (" ● ready ", theme.badge_ok)
-    } else {
-        (" ⚠ setup needed ", theme.badge_warn)
-    };
-    let pill_w = crate::wrap::display_width(pill_text);
-    let show_pill = avail > pill_w + 10;
-    let title_budget = if show_pill {
-        avail.saturating_sub(pill_w)
-    } else {
-        avail
-    };
-    let title = truncate_str_to_width(&format!("─ medal v{} ", info.version), title_budget);
-    let title_w = crate::wrap::display_width(&title);
-    let top_fill = avail
-        .saturating_sub(title_w)
-        .saturating_sub(if show_pill { pill_w } else { 0 });
-
-    let mut top_spans = vec![
-        Span::styled("╭", border_style),
-        Span::styled(title, theme.brand),
-        Span::styled("─".repeat(top_fill), border_style),
-    ];
-    if show_pill {
-        top_spans.push(Span::styled(pill_text, pill_style));
-    }
-    top_spans.push(Span::styled("╮", border_style));
-    Line::from(top_spans)
-}
-
-fn build_banner_rows(
-    info: &BannerInfo,
-    theme: &ThemePalette,
-) -> [(&'static str, String, ratatui::style::Style); 5] {
-    let thinking_desc = match info.thinking {
-        ThinkingMode::Disabled => "off".to_owned(),
-        ThinkingMode::Adaptive { .. } => info.effort.as_deref().unwrap_or("adaptive").to_owned(),
-        ThinkingMode::Budget { budget_tokens } => format!("budget:{budget_tokens}"),
-    };
-    let git_part = info
+    let workspace = std::path::Path::new(&info.workspace)
+        .file_name()
+        .and_then(|v| v.to_str())
+        .unwrap_or(&info.workspace);
+    let branch = info
         .git_branch
         .as_deref()
-        .map_or_else(String::new, |b| format!(" (git:{b})"));
-    let sid = info.session_id.to_string();
-    let short_sid = &sid[..sid.len().min(8)];
-    let (mode_label, _) = theme.policy_badge(info.policy_mode);
-    let sandbox = if info.sandbox_enabled { "on" } else { "off" };
-    let auth_line = format!("{} · {}", info.provider_id, info.api_key_status);
-    let auth_style = if info.provider_ready {
-        theme.success
-    } else {
-        theme.warn
-    };
-    let doctor_tag = if info.doctor_issue_count > 0 {
-        format!(" · doctor:{}", info.doctor_issue_count)
-    } else {
-        String::new()
-    };
-
-    [
-        (
-            "model",
-            format!(
-                "{} ({:?} · thinking:{})",
-                info.model_id, info.protocol, thinking_desc
-            ),
-            theme.accent,
-        ),
-        ("auth", auth_line, auth_style),
-        (
-            "workspace",
-            format!("{}{git_part}", info.workspace),
-            theme.normal,
-        ),
-        (
-            "session",
-            format!(
-                "{short_sid} · mode:{mode_label} · sandbox:{sandbox} · mem:{} · cmds:{}+{}+{}",
-                info.memory_count,
-                info.builtin_command_count,
-                info.custom_command_count,
-                doctor_tag
-            )
-            .replace("++", "+")
-            .trim_end_matches('+')
-            .to_owned(),
-            theme.dim,
-        ),
-        (
-            "quick",
-            "/login · /settings · /doctor · Ctrl+P model · Shift+Tab mode · /help".to_owned(),
-            theme.dim,
-        ),
-    ]
+        .map_or_else(String::new, |b| format!("  ·  {b}"));
+    let rows = [
+        Line::from(vec![
+            Span::styled("  ╲ ╱  ", theme.accent),
+            Span::styled("medal", theme.bold),
+            Span::styled(format!("  v{}", info.version), theme.dim),
+        ]),
+        Line::from(vec![
+            Span::styled("   ◉   ", theme.warn),
+            Span::styled(format!("{workspace}{branch}"), theme.dim),
+        ]),
+    ];
+    rows.iter()
+        .map(|line| crate::wrap::truncate_line_to_width(line, width))
+        .collect()
 }
 
 /// 以紧凑模式将单条 [`TranscriptEntry`] 渲染为可刷入原生 Scrollback 的行序列。
@@ -821,47 +704,17 @@ fn render_setup_card(
 ) {
     use ratatui::text::{Line, Span};
 
-    let box_w = usize::from(width.clamp(20, 86));
-    let inner_w = box_w.saturating_sub(4);
-    let clipped_title = truncate_str_to_width(&format!(" {title} "), box_w.saturating_sub(2));
-    let top_fill = box_w
-        .saturating_sub(2)
-        .saturating_sub(crate::wrap::display_width(&clipped_title));
-    out.push(Line::from(vec![
-        Span::styled("╭", theme.warn),
-        Span::styled(clipped_title, theme.badge_warn),
-        Span::styled("─".repeat(top_fill), theme.warn),
-        Span::styled("╮", theme.warn),
-    ]));
-    for (label, text) in items {
-        let lbl = format!("{label:<10} ");
-        let budget = inner_w.saturating_sub(lbl.len());
-        let msg = truncate_str_to_width(text, budget);
-        let pad = inner_w
-            .saturating_sub(lbl.len())
-            .saturating_sub(crate::wrap::display_width(&msg));
-        out.push(Line::from(vec![
-            Span::styled("│ ", theme.warn),
-            Span::styled(lbl, theme.accent),
-            Span::styled(msg, theme.normal),
-            Span::raw(" ".repeat(pad)),
-            Span::styled(" │", theme.warn),
-        ]));
+    let mut spans = vec![Span::styled(format!("  {title}"), theme.warn)];
+    for (_, text) in items {
+        spans.push(Span::styled(format!("  {text}"), theme.dim));
     }
     if !hint.is_empty() {
-        let msg = truncate_str_to_width(hint, inner_w);
-        let pad = inner_w.saturating_sub(crate::wrap::display_width(&msg));
-        out.push(Line::from(vec![
-            Span::styled("│ ", theme.warn),
-            Span::styled(msg, theme.dim),
-            Span::raw(" ".repeat(pad)),
-            Span::styled(" │", theme.warn),
-        ]));
+        spans.push(Span::styled(format!("  {hint}"), theme.dim));
     }
-    out.push(Line::from(Span::styled(
-        format!("╰{}╯", "─".repeat(box_w.saturating_sub(2))),
-        theme.warn,
-    )));
+    out.push(crate::wrap::truncate_line_to_width(
+        &Line::from(spans),
+        width,
+    ));
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -1183,11 +1036,14 @@ mod tests {
             memory_count: 1,
             builtin_command_count: 29,
             custom_command_count: 2,
-            doctor_issue_count: 1,
         };
         let rendered = render_banner(&banner, 30, &theme);
-        for line in rendered.iter().filter(|l| !l.spans.is_empty()) {
-            assert_eq!(line.width(), 30);
+        assert_eq!(rendered.len(), 2);
+        assert!(rendered[0].to_string().contains("medal"));
+        assert!(rendered[1].to_string().contains('◉'));
+        for line in &rendered {
+            assert!(line.width() <= 30);
+            assert!(!line.to_string().contains(['╭', '│', '╰']));
         }
 
         let failed_entry = TranscriptEntry::ToolExecution {

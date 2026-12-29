@@ -172,7 +172,7 @@ impl DoctorOverlayState {
         render_box_top(
             area,
             buf,
-            " Doctor Diagnostics & Repair ",
+            " Diagnostics ",
             Some((&badge.0, badge.1)),
             theme.border_focus,
             theme.brand,
@@ -304,12 +304,7 @@ impl DoctorOverlayState {
                 .iter()
                 .filter(|c| c.safe_auto_fix && c.repair_id.is_some())
                 .count();
-            Span::styled(
-                format!(
-                    "{auto_count} safe auto-fixable issue(s) · trust requires explicit Enter/f"
-                ),
-                theme.dim,
-            )
+            Span::styled(format!("Safe fixes: {auto_count}"), theme.dim)
         };
         render_box_row(
             Rect::new(area.x, status_y, area.width, 1),

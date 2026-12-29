@@ -443,7 +443,7 @@ pub fn resolve_config_with_auth(
         resolve_model_entry(cli, &proj, &glob, catalog);
 
     let (base_url, api_key, api_key_source) = resolve_endpoint_and_key(
-        cli,
+        cli.base_url.as_deref(),
         &proj,
         &glob,
         custom_model.as_ref(),
@@ -561,7 +561,7 @@ fn resolve_model_entry(
 }
 
 fn resolve_endpoint_and_key(
-    cli: &Cli,
+    cli_base_url: Option<&str>,
     proj: &FileConfig,
     glob: &FileConfig,
     custom_model: Option<&CustomModelConfig>,
@@ -587,9 +587,8 @@ fn resolve_endpoint_and_key(
     let saved_base = saved_cred
         .and_then(crate::auth::StoredCredential::base_url)
         .map(str::to_owned);
-    let base_url = cli
-        .base_url
-        .clone()
+    let base_url = cli_base_url
+        .map(str::to_owned)
         .or_else(|| proj.base_url.clone())
         .or_else(|| glob.base_url.clone())
         .or_else(|| custom_model.and_then(|c| c.base_url.clone()))
@@ -737,51 +736,20 @@ pub(crate) fn resolve_live_target(
         .or_else(|| proj.models.get(lookup_id))
         .or_else(|| glob.models.get(trimmed))
         .or_else(|| glob.models.get(lookup_id))
+        .filter(|model| match (provider, model.provider.as_deref()) {
+            (Some(selected), Some(configured)) => selected.eq_ignore_ascii_case(configured.trim()),
+            _ => true,
+        })
         .cloned();
     let mut entry =
         build_effective_catalog_entry(catalog, provider_hint, lookup_id, custom_model.as_ref());
-    let saved_cred = auth.get(&entry.provider_id);
-    if custom_model.as_ref().and_then(|c| c.protocol).is_none()
-        && let Some(saved_proto) = saved_cred.and_then(crate::auth::StoredCredential::protocol)
-        && (saved_cred
-            .and_then(crate::auth::StoredCredential::base_url)
-            .is_some()
-            || !matches!(
-                entry.provider_id.as_str(),
-                "anthropic" | "openai" | "deepseek"
-            ))
-    {
-        entry.protocol = saved_proto;
-    }
     let model_id = entry.model_id.clone();
-
-    // 若未全局/项目硬覆盖 base_url，切换到新模型时允许采用 auth.json 绑定地址或新模型官方地址。
-    let catalog_default_base = entry.base_url.clone();
-    let saved_base = saved_cred
-        .and_then(crate::auth::StoredCredential::base_url)
-        .map(str::to_owned);
-    let global_url_override = proj
-        .base_url
-        .clone()
-        .or_else(|| glob.base_url.clone())
-        .or_else(|| custom_model.as_ref().and_then(|c| c.base_url.clone()));
-    let base_url = current
-        .cli_base_url
-        .clone()
-        .or(global_url_override)
-        .or(saved_base)
-        .or(catalog_default_base.clone());
-    entry.base_url.clone_from(&base_url);
-
-    let configured_api_env = proj
-        .api_key_env
-        .clone()
-        .or_else(|| glob.api_key_env.clone())
-        .or_else(|| custom_model.as_ref().and_then(|c| c.api_key_env.clone()));
-    let (api_key, api_key_source) = resolve_api_key_with_source(
-        configured_api_env.as_deref(),
-        &entry,
-        catalog_default_base.as_deref(),
+    let (base_url, api_key, api_key_source) = resolve_endpoint_and_key(
+        current.cli_base_url.as_deref(),
+        &proj,
+        &glob,
+        custom_model.as_ref(),
+        &mut entry,
         auth,
         &env_lookup,
     );

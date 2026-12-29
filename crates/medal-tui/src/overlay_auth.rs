@@ -111,23 +111,27 @@ impl ProviderFormState {
         if item.is_custom_entry {
             Self {
                 is_custom: true,
-                provider_id: "my-gateway".to_owned(),
+                provider_id: String::new(),
                 display_name: "Custom Gateway".to_owned(),
                 default_env_var: "MEDAL_API_KEY".to_owned(),
                 api_key: String::new(),
                 reveal_key: false,
-                base_url: "http://127.0.0.1:11434/v1".to_owned(),
+                base_url: String::new(),
                 placeholder_base_url: "https://api.example.com/v1".to_owned(),
                 protocol: WireProtocol::OpenAiChat,
                 default_model: String::new(),
                 has_existing_saved_key: false,
-                focus: FormField::ProviderId,
+                focus: FormField::BaseUrl,
                 action_idx: 0,
                 form_error: None,
             }
         } else {
             Self {
-                is_custom: false,
+                is_custom: item.saved_base_url.is_some()
+                    && !matches!(
+                        item.provider_id.as_str(),
+                        "anthropic" | "openai" | "deepseek"
+                    ),
                 provider_id: item.provider_id.clone(),
                 display_name: item.display_name.clone(),
                 default_env_var: item.default_env_var.clone(),
@@ -151,10 +155,10 @@ impl ProviderFormState {
     fn fields_order(&self) -> &'static [FormField] {
         if self.is_custom {
             &[
-                FormField::ProviderId,
                 FormField::BaseUrl,
-                FormField::Protocol,
                 FormField::ApiKey,
+                FormField::ProviderId,
+                FormField::Protocol,
                 FormField::DefaultModel,
                 FormField::ActionBar,
             ]
@@ -176,11 +180,7 @@ impl ProviderFormState {
     }
 
     fn action_count(&self) -> usize {
-        if self.has_existing_saved_key && !self.is_custom {
-            4
-        } else {
-            3
-        }
+        if self.has_existing_saved_key { 4 } else { 3 }
     }
 
     fn cycle_protocol(&mut self, forward: bool) {
@@ -265,7 +265,10 @@ impl AuthOverlayState {
         };
         st.refilter();
         if let Some(target) = focus_provider {
-            let needle = target.trim().to_ascii_lowercase();
+            let mut needle = target.trim().to_ascii_lowercase();
+            if needle == "custom" && !st.items.iter().any(|p| p.provider_id == needle) {
+                needle = "__custom__".into();
+            }
             if let Some(pos) = st
                 .filtered
                 .iter()
@@ -285,8 +288,18 @@ impl AuthOverlayState {
         items: Vec<ProviderAuthItem>,
         probe_status: Option<AuthProbeStatus>,
     ) {
+        let selected_id = self.selected_item().map(|p| p.provider_id.clone());
         self.items = items;
         self.refilter();
+        if let Some(id) = selected_id
+            && let Some(pos) = self
+                .filtered
+                .iter()
+                .position(|(idx, _)| self.items[*idx].provider_id == id)
+        {
+            self.selected = pos;
+            self.sync_scroll();
+        }
         if let Some(ps) = probe_status {
             self.probe_status = ps;
         }
@@ -318,10 +331,9 @@ impl AuthOverlayState {
                 rows.saturating_add(3 + extra).min(max_height.max(6))
             }
             AuthViewMode::Configure(form) => {
-                let body_rows: u16 = if form.is_custom { 8 } else { 5 };
+                let body_rows = u16::try_from(form.fields_order().len()).unwrap_or(6);
                 let err_rows = u16::from(form.form_error.is_some());
-                let probe_rows =
-                    u16::from(form.is_custom || self.probe_status != AuthProbeStatus::Idle);
+                let probe_rows = u16::from(self.probe_status != AuthProbeStatus::Idle);
                 body_rows
                     .saturating_add(2 + err_rows + probe_rows)
                     .min(max_height.max(7))
@@ -375,7 +387,13 @@ impl AuthOverlayState {
             }
             AuthViewMode::Configure(form) => {
                 form.form_error = None;
+                let editing_url = form.focus == FormField::BaseUrl;
                 if let Some(buf) = form.active_text_mut() {
+                    if editing_url
+                        && (trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+                    {
+                        buf.clear();
+                    }
                     buf.push_str(trimmed);
                 }
             }
@@ -416,7 +434,7 @@ impl AuthOverlayState {
             }
             KeyCode::Char('x') if ctrl => {
                 if let Some(item) = self.selected_item().cloned()
-                    && item.has_saved_key
+                    && (item.has_saved_key || item.saved_base_url.is_some())
                     && !item.is_custom_entry
                 {
                     return (
@@ -487,8 +505,16 @@ impl AuthOverlayState {
             return (true, Vec::new());
         }
 
+        if ctrl && key.code == KeyCode::Char('s') {
+            return self.submit_save();
+        }
+        if ctrl && key.code == KeyCode::Char('t') {
+            return self.submit_probe();
+        }
+
         if form.focus == FormField::Protocol {
             match key.code {
+                KeyCode::Enter => form.next_field(),
                 KeyCode::Left => form.cycle_protocol(false),
                 KeyCode::Right | KeyCode::Char(' ') => form.cycle_protocol(true),
                 _ => {}
@@ -512,7 +538,9 @@ impl AuthOverlayState {
         }
 
         if key.code == KeyCode::Enter {
-            if form.focus == FormField::ApiKey && !form.is_custom {
+            if form.focus == FormField::ApiKey
+                || (!form.is_custom && form.focus == FormField::BaseUrl)
+            {
                 return self.submit_save();
             }
             form.next_field();
@@ -526,13 +554,6 @@ impl AuthOverlayState {
             }
             return (true, Vec::new());
         }
-        if ctrl && key.code == KeyCode::Char('s') {
-            return self.submit_save();
-        }
-        if ctrl && key.code == KeyCode::Char('t') {
-            return self.submit_probe();
-        }
-
         match key.code {
             KeyCode::Backspace => {
                 form.form_error = None;
@@ -579,13 +600,27 @@ impl AuthOverlayState {
         }
     }
 
+    fn suggested_id(&self) -> String {
+        let mut id = "my-gateway".to_owned();
+        let mut n = 1;
+        while self.items.iter().any(|p| p.provider_id == id) {
+            n += 1;
+            id = format!("my-gateway-{n}");
+        }
+        id
+    }
+
     fn submit_save(&mut self) -> (bool, Vec<TuiAction>) {
+        let suggested = self.suggested_id();
         let AuthViewMode::Configure(ref mut form) = self.view else {
             return (true, Vec::new());
         };
-        let pid = form.provider_id.trim().to_ascii_lowercase();
-        if pid.is_empty() {
-            form.form_error = Some("Provider ID must not be empty".to_owned());
+        let mut pid = form.provider_id.trim().to_ascii_lowercase();
+        if form.is_custom && pid.is_empty() {
+            pid = suggested;
+        }
+        if pid.is_empty() || pid == "__custom__" || pid.contains(['/', ' ']) {
+            form.form_error = Some("Choose a provider ID without spaces or /".to_owned());
             return (true, Vec::new());
         }
         let url_clean = form.base_url.trim().to_owned();
@@ -615,11 +650,11 @@ impl AuthOverlayState {
                 .then(|| form.default_model.trim().to_owned()),
             is_custom: form.is_custom,
         };
-        self.view = AuthViewMode::ProviderList;
         (true, vec![action])
     }
 
     fn submit_probe(&mut self) -> (bool, Vec<TuiAction>) {
+        let suggested = self.suggested_id();
         let AuthViewMode::Configure(ref mut form) = self.view else {
             return (true, Vec::new());
         };
@@ -629,7 +664,11 @@ impl AuthOverlayState {
         };
         let key = (!form.api_key.trim().is_empty()).then(|| form.api_key.trim().to_owned());
         let action = TuiAction::TestProviderConnection {
-            provider_id: form.provider_id.clone(),
+            provider_id: if form.provider_id.trim().is_empty() {
+                suggested
+            } else {
+                form.provider_id.clone()
+            },
             api_key: key,
             base_url: url,
             protocol: form.protocol,
@@ -654,7 +693,7 @@ impl AuthOverlayState {
         theme: &ThemePalette,
         tick_count: u64,
     ) -> Option<(u16, u16)> {
-        if area.width < 18 || area.height < 6 {
+        if area.width < 18 || area.height < 4 {
             return None;
         }
         match &self.view {
@@ -670,15 +709,8 @@ impl AuthOverlayState {
         theme: &ThemePalette,
         tick_count: u64,
     ) -> (u16, u16) {
-        let title = format!(" API Keys & Gateways ({}) ", self.filtered.len());
-        render_box_top(
-            area,
-            buf,
-            &title,
-            Some((" ~/.medal/auth.json ", theme.dim)),
-            theme.border_focus,
-            theme.brand,
-        );
+        let title = " Connections ";
+        render_box_top(area, buf, title, None, theme.border_focus, theme.brand);
 
         let inner_w = usize::from(area.width).saturating_sub(4);
         let filter_y = area.y.saturating_add(1);
@@ -781,7 +813,11 @@ impl AuthOverlayState {
             ("○ ", theme.dim)
         };
         let active_tag = if item.is_active { " (active)" } else { "" };
-        let left = format!("{}{}", item.provider_id, active_tag);
+        let left = if item.is_custom_entry {
+            "Custom gateway".to_owned()
+        } else {
+            format!("{}{}", item.provider_id, active_tag)
+        };
         let left_budget = (inner_w / 2).max(16).min(inner_w);
         let left_clipped = truncate_str_to_width(&left, left_budget.saturating_sub(2));
         let left_w = 2 + display_width(&left_clipped);
@@ -800,13 +836,7 @@ impl AuthOverlayState {
             spans.push(Span::styled(" ".repeat(pad_mid), row_style));
             spans.push(Span::styled(
                 status,
-                if is_sel {
-                    theme.selection
-                } else if item.has_saved_key || item.has_env_key {
-                    theme.dim
-                } else {
-                    theme.warn
-                },
+                if is_sel { theme.selection } else { theme.dim },
             ));
         }
         render_box_row(row_rect, buf, theme.border_focus, spans);
@@ -821,66 +851,121 @@ impl AuthOverlayState {
         tick_count: u64,
     ) -> Option<(u16, u16)> {
         let title = if form.is_custom {
-            " Custom Gateway Configuration ".to_owned()
+            " Custom Gateway ".to_owned()
         } else {
-            format!(" Configure {} ({}) ", form.display_name, form.provider_id)
+            format!(" {} ", form.display_name)
         };
         render_box_top(area, buf, &title, None, theme.border_focus, theme.brand);
-
-        let inner_w = usize::from(area.width).saturating_sub(4);
-        let mut y = area.y.saturating_add(1);
-        let max_y = area.y.saturating_add(area.height.saturating_sub(1));
-
-        let mut cursor_pos = if form.is_custom {
-            render_custom_gateway_fields(form, area, &mut y, max_y, buf, theme, inner_w)
-        } else {
-            None
-        };
-        cursor_pos = cursor_pos.or_else(|| {
-            render_standard_form_fields(form, area, &mut y, max_y, buf, theme, inner_w)
-        });
-
-        if let Some(ref err) = form.form_error
-            && y < max_y
-        {
+        let fields = form.fields_order();
+        let status = form.form_error.is_some() || self.probe_status != AuthProbeStatus::Idle;
+        let rows = area.height.saturating_sub(2 + u16::from(status)).max(1);
+        let focus = fields.iter().position(|f| *f == form.focus).unwrap_or(0);
+        let skip = (focus + 1).saturating_sub(usize::from(rows));
+        let mut cursor = None;
+        let mut y = area.y + 1;
+        for &field in fields.iter().skip(skip).take(usize::from(rows)) {
+            let row = Rect::new(area.x, y, area.width, 1);
+            let pos = self.render_field(form, field, row, buf, theme);
+            if pos.is_some() {
+                cursor = pos;
+            }
+            y += 1;
+        }
+        let row = Rect::new(area.x, y, area.width, 1);
+        if let Some(err) = &form.form_error {
             render_box_row(
-                Rect::new(area.x, y, area.width, 1),
+                row,
                 buf,
                 theme.border_focus,
-                vec![Span::styled(format!("✗ {err}"), theme.error)],
+                vec![Span::styled(err.clone(), theme.error)],
             );
-            y = y.saturating_add(1);
+        } else if status {
+            self.render_status_line(row, buf, theme, tick_count);
         }
-
-        if self.probe_status != AuthProbeStatus::Idle && y < max_y {
-            self.render_status_line(Rect::new(area.x, y, area.width, 1), buf, theme, tick_count);
-            y = y.saturating_add(1);
-        }
-
-        if y < max_y {
-            render_form_action_bar(form, Rect::new(area.x, y, area.width, 1), buf, theme);
-            y = y.saturating_add(1);
-        }
-
-        while y < max_y {
-            render_box_blank_row(Rect::new(area.x, y, area.width, 1), buf, theme.border_focus);
-            y = y.saturating_add(1);
-        }
-
         render_box_bottom_hints(
             area,
             buf,
-            &[
-                ("Enter", "save"),
-                ("Tab", "field"),
-                ("Ctrl+T", "test"),
-                ("Ctrl+U", "clear"),
-                ("Esc", "back"),
-            ],
+            &[("Tab", "next"), ("Ctrl+S", "save"), ("Esc", "back")],
             theme.border_focus,
             theme,
         );
-        cursor_pos
+        cursor
+    }
+
+    fn render_field(
+        &self,
+        form: &ProviderFormState,
+        field: FormField,
+        row: Rect,
+        buf: &mut Buffer,
+        theme: &ThemePalette,
+    ) -> Option<(u16, u16)> {
+        let focused = form.focus == field;
+        let suggested = self.suggested_id();
+        let masked;
+        let (label, value, placeholder) = match field {
+            FormField::ProviderId => ("Name      ", form.provider_id.as_str(), suggested.as_str()),
+            FormField::BaseUrl => (
+                "Base URL  ",
+                form.base_url.as_str(),
+                form.placeholder_base_url.as_str(),
+            ),
+            FormField::ApiKey => {
+                masked = if form.reveal_key {
+                    form.api_key.clone()
+                } else {
+                    mask_live_input(&form.api_key)
+                };
+                let hint = if form.has_existing_saved_key {
+                    "Saved · type to replace"
+                } else if form.is_custom {
+                    "Optional for local models"
+                } else {
+                    "Paste key"
+                };
+                ("API key   ", masked.as_str(), hint)
+            }
+            FormField::DefaultModel => ("Model     ", form.default_model.as_str(), "Auto-discover"),
+            FormField::Protocol => {
+                let name = match form.protocol {
+                    WireProtocol::OpenAiChat => "OpenAI Chat",
+                    WireProtocol::OpenAiResponses => "OpenAI Responses",
+                    WireProtocol::AnthropicMessages => "Anthropic",
+                };
+                render_box_row(
+                    row,
+                    buf,
+                    theme.border_focus,
+                    vec![
+                        Span::styled("Protocol  ", theme.dim),
+                        Span::styled(
+                            format!("‹ {name} ›"),
+                            if focused {
+                                theme.selection
+                            } else {
+                                theme.normal
+                            },
+                        ),
+                    ],
+                );
+                return None;
+            }
+            FormField::ActionBar => {
+                render_form_action_bar(form, row, buf, theme);
+                return None;
+            }
+        };
+        render_form_input_row(
+            row,
+            buf,
+            theme,
+            label,
+            value,
+            placeholder,
+            focused,
+            field == FormField::ApiKey,
+            usize::from(row.width.saturating_sub(4)),
+        )
     }
 
     fn render_status_line(
@@ -894,10 +979,7 @@ impl AuthOverlayState {
             AuthProbeStatus::Probing => {
                 const FRAMES: [&str; 6] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴"];
                 let sp = FRAMES[usize::try_from(tick_count).unwrap_or(0) % FRAMES.len()];
-                Span::styled(
-                    format!("{sp} Testing endpoint & discovering models..."),
-                    theme.info,
-                )
+                Span::styled(format!("{sp} Fetching models…"), theme.info)
             }
             AuthProbeStatus::Ok(msg) => Span::styled(format!("✓ {msg}"), theme.success),
             AuthProbeStatus::Err(msg) => Span::styled(format!("✗ {msg}"), theme.error),
@@ -913,173 +995,6 @@ impl AuthOverlayState {
     }
 }
 
-fn render_custom_gateway_fields(
-    form: &ProviderFormState,
-    area: Rect,
-    y: &mut u16,
-    max_y: u16,
-    buf: &mut Buffer,
-    theme: &ThemePalette,
-    inner_w: usize,
-) -> Option<(u16, u16)> {
-    let mut cursor_pos = None;
-    if *y < max_y {
-        cursor_pos = cursor_pos.or_else(|| {
-            render_form_input_row(
-                Rect::new(area.x, *y, area.width, 1),
-                buf,
-                theme,
-                "Provider ID: ",
-                &form.provider_id,
-                "e.g. ollama",
-                form.focus == FormField::ProviderId,
-                false,
-                inner_w,
-            )
-        });
-        *y = y.saturating_add(1);
-    }
-    if *y < max_y {
-        cursor_pos = cursor_pos.or_else(|| {
-            render_form_input_row(
-                Rect::new(area.x, *y, area.width, 1),
-                buf,
-                theme,
-                "Base URL:    ",
-                &form.base_url,
-                &form.placeholder_base_url,
-                form.focus == FormField::BaseUrl,
-                false,
-                inner_w,
-            )
-        });
-        *y = y.saturating_add(1);
-    }
-    if *y < max_y {
-        let proto_label = match form.protocol {
-            WireProtocol::OpenAiChat => "OpenAI Chat (/v1/chat/completions)",
-            WireProtocol::OpenAiResponses => "OpenAI Responses (/v1/responses)",
-            WireProtocol::AnthropicMessages => "Anthropic Messages (/v1/messages)",
-        };
-        let focused = form.focus == FormField::Protocol;
-        render_box_row(
-            Rect::new(area.x, *y, area.width, 1),
-            buf,
-            theme.border_focus,
-            vec![
-                Span::styled(
-                    "Protocol:    ",
-                    if focused {
-                        theme.input_focus
-                    } else {
-                        theme.dim
-                    },
-                ),
-                Span::styled(
-                    format!("◀ {proto_label} ▶"),
-                    if focused {
-                        theme.selection
-                    } else {
-                        theme.normal
-                    },
-                ),
-            ],
-        );
-        *y = y.saturating_add(1);
-    }
-    cursor_pos
-}
-
-fn render_standard_form_fields(
-    form: &ProviderFormState,
-    area: Rect,
-    y: &mut u16,
-    max_y: u16,
-    buf: &mut Buffer,
-    theme: &ThemePalette,
-    inner_w: usize,
-) -> Option<(u16, u16)> {
-    let mut cursor_pos = None;
-    if *y < max_y {
-        let placeholder = if form.has_existing_saved_key {
-            "(saved in auth.json · type to replace or leave blank)"
-        } else if form.is_custom {
-            "(optional for local gateway)"
-        } else {
-            "paste API key here (or set env)"
-        };
-        let masked_display = if form.reveal_key {
-            form.api_key.clone()
-        } else {
-            mask_live_input(&form.api_key)
-        };
-        cursor_pos = cursor_pos.or_else(|| {
-            render_form_input_row(
-                Rect::new(area.x, *y, area.width, 1),
-                buf,
-                theme,
-                "API Key:     ",
-                &masked_display,
-                placeholder,
-                form.focus == FormField::ApiKey,
-                true,
-                inner_w,
-            )
-        });
-        *y = y.saturating_add(1);
-    }
-
-    if form.is_custom && *y < max_y {
-        cursor_pos = cursor_pos.or_else(|| {
-            render_form_input_row(
-                Rect::new(area.x, *y, area.width, 1),
-                buf,
-                theme,
-                "Model ID:    ",
-                &form.default_model,
-                "(optional, e.g. qwen3-coder)",
-                form.focus == FormField::DefaultModel,
-                false,
-                inner_w,
-            )
-        });
-        *y = y.saturating_add(1);
-    } else if !form.is_custom && *y < max_y {
-        let ph = format!("(default: {})", form.placeholder_base_url);
-        cursor_pos = cursor_pos.or_else(|| {
-            render_form_input_row(
-                Rect::new(area.x, *y, area.width, 1),
-                buf,
-                theme,
-                "Base URL:    ",
-                &form.base_url,
-                &ph,
-                form.focus == FormField::BaseUrl,
-                false,
-                inner_w,
-            )
-        });
-        *y = y.saturating_add(1);
-    }
-
-    if !form.is_custom && *y < max_y {
-        render_box_row(
-            Rect::new(area.x, *y, area.width, 1),
-            buf,
-            theme.border_focus,
-            vec![Span::styled(
-                format!(
-                    "Env fallback: {} (auth.json overrides env)",
-                    form.default_env_var
-                ),
-                theme.dim,
-            )],
-        );
-        *y = y.saturating_add(1);
-    }
-    cursor_pos
-}
-
 fn render_form_action_bar(
     form: &ProviderFormState,
     row_rect: Rect,
@@ -1088,14 +1003,14 @@ fn render_form_action_bar(
 ) {
     let mut btns: Vec<Span<'static>> = Vec::new();
     let labels = [
-        "[Save & Apply]",
-        "[Test & Discover]",
+        "Save",
+        "Test",
         if form.reveal_key {
-            "[Hide Key]"
+            "Hide key"
         } else {
-            "[Show Key]"
+            "Show key"
         },
-        "[Remove]",
+        "Remove",
     ];
     let count = form.action_count();
     for (idx, lbl) in labels.iter().take(count).enumerate() {

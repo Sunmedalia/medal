@@ -56,18 +56,25 @@ pub fn load_merged_catalog(cache_path: &Path) -> ModelCatalog {
 
 /// 显式从 `https://models.dev/api.json` 拉取最新目录，校验合法后通过临时文件原子落盘。
 pub async fn sync_models_dev_cache(cache_path: &Path) -> Result<usize, CliError> {
+    Ok(fetch_and_cache_catalog(cache_path).await?.len())
+}
+
+/// 后台同步完成后直接使用已校验的目录，避免在 TUI 主线程重新解析大文件。
+pub(crate) async fn fetch_and_cache_catalog(cache_path: &Path) -> Result<ModelCatalog, CliError> {
     let raw = fetch_models_dev_json(Duration::from_secs(20)).await?;
     let parsed = ModelCatalog::from_models_dev_json(&raw)?;
-    let count = parsed.len();
-
-    if let Some(parent) = cache_path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
+    if parsed.is_empty() {
+        return Err(CliError::Config(
+            "models.dev returned an empty catalog".into(),
+        ));
     }
-
-    let tmp_path = cache_path.with_extension("json.tmp");
-    tokio::fs::write(&tmp_path, raw.as_bytes()).await?;
-    tokio::fs::rename(&tmp_path, cache_path).await?;
-    Ok(count)
+    let parent = cache_path.parent().unwrap_or_else(|| Path::new("."));
+    tokio::fs::create_dir_all(parent).await?;
+    let tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tokio::fs::write(tmp.path(), raw.as_bytes()).await?;
+    tmp.persist(cache_path)
+        .map_err(|err| CliError::Io(err.error))?;
+    Ok(parsed)
 }
 
 #[cfg(test)]

@@ -51,6 +51,8 @@ pub struct SessionController {
     pub project_cfg: Option<FileConfig>,
     /// 合并后的模型目录。
     pub catalog: ModelCatalog,
+    /// 当前会话的网关目录。刷新 models.dev 后按原始字段重新应用。
+    discoveries: std::collections::BTreeMap<String, medal_provider::ProbeResult>,
     /// 统一切入并调度所有内建与自定义斜杠命令的注册表。
     pub registry: SlashCommandRegistry,
     /// 当前运行期实时策略模式。
@@ -139,6 +141,7 @@ impl SessionController {
             global_cfg,
             project_cfg,
             catalog,
+            discoveries: std::collections::BTreeMap::new(),
             registry,
             policy_mode,
             previous_non_plan_mode,
@@ -361,7 +364,24 @@ impl SessionController {
         model_spec: &str,
         renderer: &mut S,
     ) -> Result<bool, CliError> {
-        let next_cfg = self.resolve_live_model(model_spec).await?;
+        // 选择器返回 provider/id。其它聚合商可能也把这整个字符串当作模型 ID。
+        let next_cfg = if let Some((provider, id)) = model_spec.split_once('/')
+            && self.catalog.lookup(Some(provider), id).is_some()
+        {
+            resolve_live_target(
+                &self.cfg,
+                self.global_cfg.as_ref(),
+                self.project_cfg.as_ref(),
+                &self.catalog,
+                Some(provider),
+                id,
+                None,
+                &self.auth_store,
+                |name| std::env::var(name).ok(),
+            )?
+        } else {
+            self.resolve_live_model(model_spec).await?
+        };
         self.install_model_interactive(next_cfg, renderer).await
     }
 
@@ -498,6 +518,9 @@ impl SessionController {
         let final_key =
             auth.key_for_update(&pid, api_key.as_deref(), cleaned_url.as_deref(), is_custom)?;
 
+        let changed_endpoint =
+            auth.get(&pid).and_then(StoredCredential::base_url) != cleaned_url.as_deref();
+        let protocol = protocol.or_else(|| auth.get(&pid).and_then(StoredCredential::protocol));
         auth.insert(
             &pid,
             StoredCredential::ApiKey {
@@ -508,6 +531,9 @@ impl SessionController {
         );
         save_auth_store(&self.auth_path, &auth)?;
         self.auth_store = auth;
+        if changed_endpoint && self.discoveries.remove(&pid).is_some() {
+            self.reload_catalog_from_cache();
+        }
         self.startup_issues
             .retain(|i| !matches!(i, StartupIssue::InvalidAuthFile { .. }));
 
@@ -612,11 +638,11 @@ impl SessionController {
                 protocol: Some(proto),
                 base_url: base_url.map(str::to_owned),
                 preserve_reasoning_content: (provider_id == "deepseek").then_some(true),
-                supports_thinking: Some(true),
                 ..CustomModelConfig::default()
             },
         );
         self.save_setting("models", Some(model_id), &glob)?;
+        let template = self.catalog.lookup(None, model_id);
         self.catalog.insert(CatalogModelEntry {
             provider_id: provider_id.to_owned(),
             model_id: model_id.to_owned(),
@@ -624,11 +650,14 @@ impl SessionController {
             protocol: proto,
             base_url: base_url.map(str::to_owned),
             env_vars: Vec::new(),
-            capabilities: medal_core::ProviderCapabilities::default(),
-            preserve_reasoning_content: provider_id == "deepseek",
-            supports_temperature: proto == WireProtocol::OpenAiChat,
-            pricing: None,
-            max_compaction_trigger_tokens: None,
+            capabilities: template.map(|e| e.capabilities.clone()).unwrap_or_default(),
+            preserve_reasoning_content: provider_id == "deepseek"
+                || template.is_some_and(|e| e.preserve_reasoning_content),
+            supports_temperature: template.map_or(proto == WireProtocol::OpenAiChat, |e| {
+                e.supports_temperature
+            }),
+            pricing: template.and_then(|e| e.pricing),
+            max_compaction_trigger_tokens: template.and_then(|e| e.max_compaction_trigger_tokens),
         });
         Ok(())
     }
@@ -643,6 +672,9 @@ impl SessionController {
         }
         save_auth_store(&self.auth_path, &auth)?;
         self.auth_store = auth;
+        if self.discoveries.remove(&pid).is_some() {
+            self.reload_catalog_from_cache();
+        }
 
         let preserved_effort = self.cfg.thinking.effort;
         let mut next_cfg = resolve_live_target(
@@ -934,27 +966,95 @@ impl SessionController {
         ))
     }
 
-    /// 将联网探测发现的网关模型写入运行期目录并刷新补全快照。
-    pub fn merge_discovered_models(&mut self, models: Vec<CatalogModelEntry>) -> usize {
-        let count = models.len();
-        for entry in models {
-            self.catalog.insert(entry);
+    /// 仅保存已绑定网关的发现结果。模型列表更新时替换同一网关上次返回的条目。
+    pub(crate) fn record_discovery(
+        &mut self,
+        provider: String,
+        result: medal_provider::ProbeResult,
+    ) {
+        if self.discoveries.contains_key(&provider) {
+            self.discoveries.insert(provider, result);
+            self.reload_catalog_from_cache();
+        } else {
+            for entry in result.models_with_defaults(&self.catalog) {
+                self.catalog.insert(entry);
+            }
+            self.discoveries.insert(provider, result);
+            self.refresh_completion_snapshot();
         }
-        self.refresh_completion_snapshot();
-        count
     }
 
     /// 在 `/models sync` 完成后从磁盘缓存重新加载模型目录。
     pub fn reload_catalog_from_cache(&mut self) -> usize {
-        self.catalog = if self.cfg.cache_path.is_absolute() {
+        let catalog = if self.cfg.cache_path.is_absolute() {
             load_merged_catalog(&self.cfg.cache_path)
         } else {
             ModelCatalog::builtin()
         };
+        self.replace_catalog(catalog)
+    }
+
+    pub(crate) fn replace_catalog(&mut self, catalog: ModelCatalog) -> usize {
+        self.catalog = catalog;
+        let models: Vec<_> = self
+            .discoveries
+            .values()
+            .flat_map(|result| result.models_with_defaults(&self.catalog))
+            .collect();
+        for entry in models {
+            self.catalog.insert(entry);
+        }
         self.startup_issues
             .retain(|i| !matches!(i, StartupIssue::CorruptedCatalogCache { .. }));
         self.refresh_completion_snapshot();
         self.catalog.len()
+    }
+
+    /// 若先选了网关模型、后收到目录更新，只刷新模型能力，不变更已选路由或密钥。
+    pub(crate) async fn refresh_gateway_defaults(&mut self) -> Result<(), CliError> {
+        let active = &self.cfg.catalog_entry;
+        if !self
+            .discoveries
+            .get(&active.provider_id)
+            .is_some_and(|result| {
+                result
+                    .discovered_models
+                    .iter()
+                    .any(|m| m.model_id == active.model_id)
+            })
+        {
+            return Ok(());
+        }
+        let updated = resolve_live_target(
+            &self.cfg,
+            self.global_cfg.as_ref(),
+            self.project_cfg.as_ref(),
+            &self.catalog,
+            Some(&active.provider_id),
+            &active.model_id,
+            None,
+            &self.auth_store,
+            |k| std::env::var(k).ok(),
+        )?;
+        if updated.catalog_entry.capabilities == active.capabilities
+            && updated.catalog_entry.pricing == active.pricing
+        {
+            return Ok(());
+        }
+        let mut next = self.cfg.clone();
+        next.catalog_entry.capabilities = updated.catalog_entry.capabilities;
+        next.catalog_entry.pricing = updated.catalog_entry.pricing;
+        next.catalog_entry.supports_temperature = updated.catalog_entry.supports_temperature;
+        next.catalog_entry.preserve_reasoning_content =
+            updated.catalog_entry.preserve_reasoning_content;
+        next.catalog_entry.max_compaction_trigger_tokens =
+            updated.catalog_entry.max_compaction_trigger_tokens;
+        next.budget = updated.budget;
+        next.max_tokens = updated.max_tokens;
+        if !next.catalog_entry.capabilities.supports_thinking {
+            next.thinking = ThinkingConfig::disabled();
+        }
+        self.reconfigure_live(next).await
     }
 
     /// 删除指定持久化历史会话（禁止删除当前活跃会话）。

@@ -95,8 +95,6 @@ pub struct TuiSessionInfo {
     pub pricing: Option<ModelPricing>,
     /// 当前 Git 分支名。
     pub git_branch: Option<String>,
-    /// 当前诊断告警/错误总数。
-    pub doctor_issue_count: usize,
 }
 
 /// 运行中正在执行的单次工具状态。
@@ -472,7 +470,6 @@ impl TuiState {
             memory_count: config.memory_count,
             builtin_command_count: config.builtin_command_count,
             custom_command_count: config.custom_command_count,
-            doctor_issue_count: session.doctor_issue_count,
         };
         state.push_transcript_and_scrollback(TranscriptEntry::Banner(banner), initial_width);
         state
@@ -1059,8 +1056,7 @@ impl TuiState {
                 self.models = models;
                 self.refresh_autocomplete();
                 if let Some(ActiveOverlay::ModelPicker(mp)) = &mut self.overlay {
-                    mp.picker.items = self.models.clone();
-                    mp.refilter();
+                    mp.refresh_models(self.models.clone());
                 }
             }
             TuiEvent::ProviderListUpdated(providers) => {
@@ -1457,7 +1453,11 @@ impl TuiState {
         match key.code {
             KeyCode::Esc => return Vec::new(),
             KeyCode::Tab => {
-                mp.ready_only = !mp.ready_only;
+                if mp.discovered.take().is_some() {
+                    "Switch Model".clone_into(&mut mp.picker.title);
+                } else {
+                    mp.ready_only = !mp.ready_only;
+                }
                 mp.refilter();
             }
             KeyCode::Char('k') if ctrl => {
@@ -1474,7 +1474,12 @@ impl TuiState {
                 return mp
                     .picker
                     .selected_item()
-                    .map(|m| vec![TuiAction::SwitchModel(m.model_id.clone())])
+                    .map(|m| {
+                        vec![TuiAction::SwitchModel(format!(
+                            "{}/{}",
+                            m.provider_id, m.model_id
+                        ))]
+                    })
                     .unwrap_or_default();
             }
             KeyCode::Backspace => {
@@ -1670,6 +1675,9 @@ impl TuiState {
         let submitted = self.composer.take_submission();
         self.autocomplete.clear();
         if submitted.is_empty() {
+            if !self.session.provider_ready && !self.is_busy() && !self.compacting {
+                return vec![TuiAction::OpenAuthForProvider(None)];
+            }
             return Vec::new();
         }
         self.composer.push_history(&submitted);
@@ -1822,7 +1830,6 @@ mod tests {
             estimated_cost_usd: None,
             pricing: None,
             git_branch: Some("main".to_owned()),
-            doctor_issue_count: 0,
         };
         let cmds = vec![
             SlashCommandItem {
@@ -1978,12 +1985,31 @@ mod tests {
     }
 
     #[test]
-    fn idle_viewport_renders_two_row_footer_and_double_ctrl_c_prompt() {
+    fn idle_viewport_shows_only_help_until_slash_and_confirms_quit() {
         let mut state = test_state();
         let _ = state.take_pending_scrollback();
         let mut term = InlineTerminal::new(TestSurface::new(100, 30)).unwrap();
         let desired = desired_viewport_height(&state, 100, 30);
-        assert_eq!(desired, 5);
+        assert_eq!(desired, 3);
+        term.sync_inline_frame(&[], desired, |area, buf| {
+            render_inline_viewport(&state, area, 30, buf)
+        })
+        .unwrap();
+        let idle = (0..desired)
+            .map(|y| term.surface().row_text(y))
+            .collect::<String>();
+        assert!(idle.contains("/help"));
+        assert_eq!(idle.matches('/').count(), 1);
+        state.handle_key(key(KeyCode::Char('/')), 100, 30);
+        assert!(state.autocomplete.visible);
+        assert!(
+            state
+                .autocomplete
+                .items
+                .iter()
+                .any(|item| item.replacement == "/model")
+        );
+        state.handle_key(key(KeyCode::Backspace), 100, 30);
 
         state.handle_key(
             KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
@@ -1998,10 +2024,10 @@ mod tests {
         .unwrap();
         assert!(
             term.surface()
-                .row_text(4)
-                .contains("Press Ctrl+C again to exit"),
-            "missing footer row 2 prompt: {:?}",
-            term.surface().row_text(4)
+                .row_text(desired - 1)
+                .contains("Ctrl+C again to exit"),
+            "missing footer prompt: {:?}",
+            term.surface().row_text(desired - 1)
         );
     }
 
@@ -2400,7 +2426,6 @@ mod tests {
         let mut state = test_state();
         state.session.provider_ready = false;
         state.session.api_key_status = "missing".to_owned();
-        state.session.doctor_issue_count = 2;
 
         // 1. 无密钥状态下渲染底部视口与 SetupCard 不溢出，包含明确引导徽标
         state.apply_tui_event(
@@ -2430,13 +2455,23 @@ mod tests {
             render_inline_viewport(&state, area, 20, buf)
         })
         .unwrap();
-        let composer_top = term.surface().row_text(0);
-        let footer_r1 = term.surface().row_text(desired - 2);
-        assert!(composer_top.contains("setup needed"), "{composer_top}");
-        assert!(footer_r1.contains("no key"), "{footer_r1}");
-        assert!(footer_r1.contains("doctor:2"), "{footer_r1}");
+        let composer = term.surface().row_text(desired - 2);
+        let footer = term.surface().row_text(desired - 1);
+        assert!(composer.contains("Press Enter to connect"), "{composer}");
+        assert!(
+            footer.contains("No API key") && footer.contains("/help"),
+            "{footer}"
+        );
+        assert!(!footer.contains("/login") && !footer.contains("/doctor"));
+        assert_eq!(
+            state.handle_key(key(KeyCode::Enter), 96, 20),
+            vec![TuiAction::OpenAuthForProvider(None)]
+        );
+    }
 
-        // 2. AuthOverlay：过滤提供商、进入表单、粘贴密钥、回车保存、自定义网关、50列窄屏不越界
+    #[test]
+    fn auth_form_keeps_all_fields_visible_and_accepts_custom_url_and_key() {
+        let mut state = test_state();
         let providers = vec![
             ProviderAuthItem {
                 provider_id: "anthropic".to_owned(),
@@ -2486,6 +2521,7 @@ mod tests {
             }] if provider_id == "anthropic" && k == "sk-ant-api03-test-paste-1234"
         ));
 
+        state.handle_key(key(KeyCode::Esc), 50, 24);
         state.handle_key(key(KeyCode::Down), 50, 24);
         state.handle_key(key(KeyCode::Enter), 50, 24);
         let auth_h = desired_viewport_height(&state, 50, 24);
@@ -2497,6 +2533,28 @@ mod tests {
             .unwrap();
         assert_eq!(narrow_term.surface().buffer.area.width, 50);
         assert!(narrow_term.surface().row_text(0).contains("Custom Gateway"));
+        assert!(narrow_term.surface().row_text(1).contains("Base URL"));
+        assert!(narrow_term.surface().row_text(2).contains("API key"));
+        state.handle_paste("https://gateway.invalid/v1\n");
+        state.handle_key(key(KeyCode::Tab), 50, 24);
+        state.handle_paste("test-secret-value");
+        narrow_term
+            .sync_inline_frame(&[], auth_h, |area, buf| {
+                render_inline_viewport(&state, area, 24, buf)
+            })
+            .unwrap();
+        assert!(
+            narrow_term
+                .surface()
+                .row_text(1)
+                .contains("gateway.invalid")
+        );
+        assert!(narrow_term.surface().row_text(2).contains('•'));
+        assert!(!narrow_term.surface().row_text(2).contains("secret"));
+        let save = state.handle_key(key(KeyCode::Enter), 50, 24);
+        assert!(matches!(save.as_slice(),[TuiAction::SaveProviderAuth {
+            base_url:Some(url),api_key:Some(k),is_custom:true,provider_id,..
+        }] if url=="https://gateway.invalid/v1" && k=="test-secret-value" && provider_id=="my-gateway"));
         state.handle_key(key(KeyCode::Esc), 50, 24);
         state.handle_key(key(KeyCode::Esc), 50, 24);
         assert!(state.overlay.is_none());
@@ -2567,6 +2625,26 @@ mod tests {
         );
         state.handle_key(key(KeyCode::Esc), 80, 24);
         assert!(state.overlay.is_none());
+    }
+
+    #[test]
+    fn gateway_picker_keeps_provider_for_duplicate_ids_after_refresh() {
+        let mut state = test_state();
+        let mut gateway = state.models[0].clone();
+        gateway.provider_id = "my-gateway".to_owned();
+        let expected = format!("my-gateway/{}", gateway.model_id);
+        state.models.push(gateway.clone());
+        let mut mp = ModelPickerState::new(state.models.clone());
+        mp.discovered = Some((gateway.provider_id, [gateway.model_id].into()));
+        mp.refilter();
+        state.models.reverse();
+        mp.refresh_models(state.models.clone());
+        assert_eq!(mp.picker.filtered.len(), 1);
+        state.overlay = Some(ActiveOverlay::ModelPicker(mp));
+        assert_eq!(
+            state.handle_key(key(KeyCode::Enter), 80, 24),
+            vec![TuiAction::SwitchModel(expected)]
+        );
     }
 
     #[test]

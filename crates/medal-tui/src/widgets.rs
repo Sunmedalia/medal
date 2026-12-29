@@ -5,11 +5,10 @@ use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 
-use crate::chrome::render_key_hint_spans;
 use crate::composer::ComposerRenderCtx;
 use crate::popup::{ActiveOverlay, render_help_overlay, render_picker_box};
 use crate::state::TuiState;
-use crate::wrap::{display_width, truncate_line_to_width, truncate_str_to_width};
+use crate::wrap::{truncate_line_to_width, truncate_str_to_width};
 
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -18,7 +17,7 @@ pub fn desired_viewport_height(state: &TuiState, screen_width: u16, screen_heigh
     if screen_height <= 4 {
         return screen_height.max(1);
     }
-    let footer_h = footer_height(screen_height);
+    let footer_h = footer_height(state);
     let max_body_h = screen_height.saturating_sub(footer_h).max(2);
 
     let active_h = if let Some(overlay) = &state.overlay {
@@ -65,7 +64,7 @@ pub fn render_inline_viewport(
         return None;
     }
 
-    let footer_h = footer_height(screen_height).min(area.height);
+    let footer_h = footer_height(state).min(area.height);
     let mut remaining_h = area.height.saturating_sub(footer_h);
     let mut y = area.y;
 
@@ -131,8 +130,8 @@ pub fn render_inline_viewport(
     cursor
 }
 
-fn footer_height(screen_height: u16) -> u16 {
-    if screen_height >= 12 { 2 } else { 1 }
+fn footer_height(state: &TuiState) -> u16 {
+    u16::from(state.overlay.is_none())
 }
 
 fn build_streaming_tail_lines(state: &TuiState, width: u16) -> Vec<Line<'static>> {
@@ -304,27 +303,22 @@ fn render_overlay_area(
     match overlay {
         ActiveOverlay::Approval(app) => app.render(area, buf, theme, state.config.read_only),
         ActiveOverlay::ModelPicker(mp) => {
-            let scope = if mp.ready_only { "ready-only" } else { "all" };
-            let hint =
-                format!(" Tab filter:{scope} · Ctrl+K key · F5 sync · Enter switch · Esc close ");
+            let scope = if mp.ready_only || mp.discovered.is_some() {
+                "all"
+            } else {
+                "ready-only"
+            };
+            let hint = format!(" Enter select · Tab {scope} · Ctrl+K key · F5 sync ");
             render_picker_box(
                 &mp.picker,
                 area,
                 buf,
                 theme,
                 |m| {
-                    let price = match (m.input_per_mtok, m.output_per_mtok) {
-                        (Some(i), Some(o)) => format!("${i:.2}/${o:.2}"),
-                        _ => "-".to_owned(),
-                    };
                     let ready = if m.auth_ready { "●" } else { "○" };
-                    let auth = m.auth_tag.as_deref().unwrap_or("no key");
-                    let meta = format!(
-                        "{ready} {} · {}k · {price} · {auth}",
-                        m.provider_id,
-                        m.context_window / 1000
-                    );
-                    let active = m.model_id == state.session.model_id;
+                    let meta = format!("{ready} {}  {}k", m.provider_id, m.context_window / 1000);
+                    let active = m.model_id == state.session.model_id
+                        && m.provider_id == state.session.provider_id;
                     (m.model_id.clone(), meta, active)
                 },
                 &hint,
@@ -392,181 +386,57 @@ fn render_overlay_area(
 
 fn render_footer(state: &TuiState, area: Rect, buf: &mut Buffer) {
     let theme = &state.theme;
-    let w = usize::from(area.width);
-    let (mode_label, mode_style) = theme.policy_badge(state.session.policy_mode);
-    let ws_name = state.config.workspace_name.as_str();
-    let git_part = state
-        .session
-        .git_branch
-        .as_deref()
-        .map_or_else(String::new, |b| format!(" (git:{b})"));
-    let sandbox_str = if state.config.sandbox_enabled {
-        "sandbox:on"
-    } else {
-        "sandbox:off"
-    };
-
-    let mut left_spans = vec![Span::styled(mode_label, mode_style)];
-    if !state.session.provider_ready {
-        left_spans.push(Span::styled(" · ⚠ no key", theme.badge_warn));
+    if state.ctrl_c_armed() || state.esc_armed() {
+        let msg = if state.ctrl_c_armed() {
+            "  Ctrl+C again to exit"
+        } else {
+            "  Esc again to rewind"
+        };
+        Line::from(Span::styled(msg, theme.warn)).render(area, buf);
+        return;
     }
-    if state.session.doctor_issue_count > 0 {
-        left_spans.push(Span::styled(
-            format!(" · ⚠ doctor:{}", state.session.doctor_issue_count),
-            theme.warn,
+    let (mode, style) = theme.policy_badge(state.session.policy_mode);
+    let mut left = vec![Span::raw("  "), Span::styled(mode, style)];
+    if !state.config.sandbox_enabled {
+        left.push(Span::styled("  sandbox off", theme.warn));
+    }
+    if state.session.provider_ready {
+        left.push(Span::styled(
+            format!("  {}", state.session.model_id),
+            theme.dim,
+        ));
+        if let Some(effort) = &state.session.effort {
+            left.push(Span::styled(format!(" · {effort}"), theme.dim));
+        }
+    } else {
+        left.push(Span::styled("  No API key", theme.dim));
+    }
+    let pct = state.session.context_utilization_percent;
+    let mut right = vec![];
+    if pct > 0 && area.width >= 48 {
+        right.push(Span::styled(
+            format!("{pct}% ctx  "),
+            if pct >= 85 {
+                theme.ctx_danger
+            } else {
+                theme.dim
+            },
         ));
     }
-    left_spans.push(Span::styled(
-        format!(" · {ws_name}{git_part} · {sandbox_str}"),
-        theme.dim,
-    ));
-
-    let effort_str = state
-        .session
-        .effort
-        .as_deref()
-        .map_or_else(String::new, |e| format!(" [{e}]"));
-    let pct = state.session.context_utilization_percent;
-    let ctx_style = if pct >= 85 {
-        theme.ctx_danger
-    } else if pct >= 70 {
-        theme.ctx_warn
-    } else {
-        theme.ctx_ok
-    };
-    let bar_w = 8usize;
-    let filled = usize::from(pct).min(100) * bar_w / 100;
-    let bar = format!("{}{}", "█".repeat(filled), "░".repeat(bar_w - filled));
-    let cost_part = state
-        .session
-        .estimated_cost_usd
-        .map_or_else(String::new, |c| format!(" · ${c:.3}"));
-
-    let right_spans = vec![
-        Span::styled(
-            format!("{}{effort_str} · ctx {pct}% ", state.session.model_id),
-            theme.dim,
-        ),
-        Span::styled(format!("[{bar}]"), ctx_style),
-        Span::styled(cost_part, theme.dim),
-    ];
-
-    let left_w: usize = left_spans
-        .iter()
-        .map(|s| display_width(s.content.as_ref()))
-        .sum();
-    let right_w: usize = right_spans
-        .iter()
-        .map(|s| display_width(s.content.as_ref()))
-        .sum();
-
-    let mut row1 = Vec::new();
-    if left_w + right_w + 2 <= w {
-        row1.extend(left_spans);
-        row1.push(Span::raw(" ".repeat(w - left_w - right_w)));
-        row1.extend(right_spans);
-    } else if right_w + 12 <= w {
-        let left_line = truncate_line_to_width(
-            &Line::from(left_spans),
-            u16::try_from(w - right_w - 1).unwrap_or(10),
-        );
-        let lw: usize = left_line
-            .spans
-            .iter()
-            .map(|s| display_width(s.content.as_ref()))
-            .sum();
-        row1.extend(left_line.spans);
-        row1.push(Span::raw(" ".repeat(w.saturating_sub(lw + right_w))));
-        row1.extend(right_spans);
-    } else {
-        row1.extend(right_spans);
+    if let Some(cost) = state.session.estimated_cost_usd.filter(|v| *v > 0.0)
+        && area.width >= 64
+    {
+        right.push(Span::styled(format!("${cost:.3}  "), theme.dim));
     }
-
-    truncate_line_to_width(&Line::from(row1), area.width)
-        .render(Rect::new(area.x, area.y, area.width, 1), buf);
-
-    if area.height >= 2 {
-        render_footer_hints(
-            state,
-            Rect::new(area.x, area.y.saturating_add(1), area.width, 1),
-            buf,
-        );
-    }
-}
-
-fn render_footer_hints(state: &TuiState, row_rect: Rect, buf: &mut Buffer) {
-    let theme = &state.theme;
-    let w = usize::from(row_rect.width);
-    if state.ctrl_c_armed() {
-        let msg = truncate_str_to_width("Press Ctrl+C again to exit", w);
-        Line::from(Span::styled(msg, theme.warn)).render(row_rect, buf);
-        return;
-    }
-    if state.esc_armed() {
-        let msg = truncate_str_to_width("Press Esc again to rewind conversation", w);
-        Line::from(Span::styled(msg, theme.warn)).render(row_rect, buf);
-        return;
-    }
-
-    let spans = if state.overlay.is_some() {
-        render_key_hint_spans(
-            &[("↑/↓", "navigate"), ("Enter", "confirm"), ("Esc", "close")],
-            theme,
-            w,
-        )
-    } else if state.is_busy() {
-        render_key_hint_spans(
-            &[
-                ("Enter", "steer"),
-                ("Alt+Enter", "queue"),
-                ("Esc", "interrupt"),
-                ("Shift+Tab", "mode"),
-                ("Ctrl+T", "thinking"),
-                ("Ctrl+O", "details"),
-            ],
-            theme,
-            w,
-        )
-    } else if !state.session.provider_ready {
-        render_key_hint_spans(
-            &[
-                ("/login", "set key"),
-                ("/doctor", "repair"),
-                ("/settings", "prefs"),
-                ("Ctrl+P", "model"),
-                ("/help", "commands"),
-            ],
-            theme,
-            w,
-        )
-    } else if w < 84 {
-        render_key_hint_spans(
-            &[
-                ("Shift+Tab", "mode"),
-                ("Ctrl+P", "model"),
-                ("Ctrl+O", "details"),
-                ("/login", "keys"),
-                ("/help", ""),
-            ],
-            theme,
-            w,
-        )
-    } else {
-        render_key_hint_spans(
-            &[
-                ("Shift+Enter", "newline"),
-                ("Shift+Tab", "mode"),
-                ("Ctrl+P", "model"),
-                ("Ctrl+T", "thinking"),
-                ("Ctrl+O", "details"),
-                ("Esc×2", "rewind"),
-                ("/settings", "prefs"),
-            ],
-            theme,
-            w,
-        )
-    };
-    truncate_line_to_width(&Line::from(spans), row_rect.width).render(row_rect, buf);
+    right.push(Span::styled("/help  ", theme.dim));
+    let right = Line::from(right);
+    let w = usize::from(area.width);
+    let budget = w.saturating_sub(right.width() + 1);
+    let mut line = truncate_line_to_width(&Line::from(left), u16::try_from(budget).unwrap_or(0));
+    let pad = w.saturating_sub(line.width() + right.width());
+    line.spans.push(Span::raw(" ".repeat(pad)));
+    line.spans.extend(right.spans);
+    line.render(area, buf);
 }
 
 fn format_duration_tenths(duration_ms: u64) -> String {

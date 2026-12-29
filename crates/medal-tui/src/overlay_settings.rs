@@ -417,7 +417,7 @@ impl SettingsOverlayState {
                 row_rect,
                 buf,
                 theme.border_focus,
-                vec![Span::styled(format!("── {title} "), theme.card_title)],
+                vec![Span::styled(title.to_owned(), theme.card_title)],
             );
             return None;
         }
@@ -476,10 +476,7 @@ impl SettingsOverlayState {
         let status_y = area.y.saturating_add(area.height.saturating_sub(2));
         let status_rect = Rect::new(area.x, status_y, area.width, 1);
         let status_span = if self.editing.is_some() {
-            Span::styled(
-                "Editing value (leave blank to clear URL) · Enter save · Esc cancel",
-                theme.info,
-            )
+            Span::styled("Editing", theme.info)
         } else if let Some((ref msg, is_err)) = self.status_msg {
             Span::styled(
                 if is_err {
@@ -490,10 +487,7 @@ impl SettingsOverlayState {
                 if is_err { theme.error } else { theme.success },
             )
         } else {
-            Span::styled(
-                format!("Active config: {}", self.snapshot.config_path),
-                theme.dim,
-            )
+            Span::raw("")
         };
         render_box_row(status_rect, buf, theme.border_focus, vec![status_span]);
 
@@ -501,9 +495,8 @@ impl SettingsOverlayState {
             &[("Enter", "save"), ("Ctrl+U", "clear"), ("Esc", "cancel")]
         } else {
             &[
-                ("↑/↓", "move"),
-                ("Space/←/→", "cycle"),
-                ("Enter", "edit/open"),
+                ("←/→", "cycle"),
+                ("Enter", "edit"),
                 ("r", "reload"),
                 ("Esc", "close"),
             ]
@@ -613,9 +606,7 @@ impl SettingsOverlayState {
             SettingItemKind::SyncCatalog => {
                 ("Sync models.dev Catalog", "Run sync ▸".to_owned(), false)
             }
-            SettingItemKind::OpenDoctor => {
-                ("Diagnostics & Repair", "Open /doctor ▸".to_owned(), false)
-            }
+            SettingItemKind::OpenDoctor => ("Diagnostics & Repair", "Open ▸".to_owned(), false),
         }
     }
 }

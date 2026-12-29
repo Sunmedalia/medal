@@ -29,7 +29,7 @@ use crate::input::{expand_at_mentions, run_local_shell};
 use crate::render::CommandSink;
 use crate::tui_ops::{
     self, BackgroundResult, collect_model_options_with_auth, collect_provider_ids,
-    count_doctor_issues, format_api_key_status,
+    format_api_key_status,
 };
 use crate::wiring::WiredSession;
 
@@ -166,6 +166,8 @@ pub(crate) struct BridgeCtx {
     restore_guard: TurnRestoreGuard,
     history_path: std::path::PathBuf,
     pub(crate) bg_tx: mpsc::Sender<BackgroundResult>,
+    pub(crate) probe_id: u64,
+    pub(crate) catalog_syncing: bool,
 }
 
 /// 启动富终端 Inline TUI 交互会话，统一驱动按键流、智能体事件流、异步索引与审批面板。
@@ -233,6 +235,8 @@ pub async fn run_tui_session(
         restore_guard: TurnRestoreGuard::default(),
         history_path,
         bg_tx,
+        probe_id: 0,
+        catalog_syncing: false,
     });
 
     let loop_res: Result<(), CliError> = async {
@@ -842,15 +846,6 @@ async fn submit_user_prompt(
     let width = current_terminal_width(&ctx.terminal);
     if !ctx.ctrl.provider_ready && temporary_model.is_none() {
         let pid = ctx.ctrl.cfg.catalog_entry.provider_id.clone();
-        ctx.state.apply_tui_event(
-            TuiEvent::Notice {
-                text: format!(
-                    "No API key configured for '{pid}'. Configure credentials in /login to start chatting."
-                ),
-                is_error: true,
-            },
-            width,
-        );
         tui_ops::open_auth_overlay(ctx, Some(pid));
         return Ok(());
     }
@@ -975,8 +970,8 @@ async fn switch_model_live(spec: &str, ctx: &mut BridgeCtx) -> Result<(), CliErr
         Ok(ready) => {
             if !ready {
                 let _ = sink.write_notice(&format!(
-                    "switched to '{}' without API key; run /login {} to configure credentials",
-                    ctx.ctrl.cfg.model_id, ctx.ctrl.cfg.catalog_entry.provider_id
+                    "{} · API key required",
+                    ctx.ctrl.cfg.catalog_entry.provider_id
                 ));
             }
         }
@@ -1051,7 +1046,6 @@ pub(crate) async fn sync_after_session_reset(ctx: &mut BridgeCtx) -> Result<(), 
         memory_count: ctx.ctrl.cfg.memory_files.len(),
         builtin_command_count: ctx.ctrl.registry.builtin_command_count(),
         custom_command_count: ctx.ctrl.registry.custom_command_count(),
-        doctor_issue_count: info.doctor_issue_count,
     };
     let entries = ctx.ctrl.wired.handle.active_branch().await?;
     let history = hydrate_from_entries(&entries, ctx.ctrl.cfg.catalog_entry.pricing);
@@ -1159,8 +1153,7 @@ pub(crate) fn build_session_info(
 ) -> TuiSessionInfo {
     let pricing = ctrl.cfg.catalog_entry.pricing;
     let estimated_cost_usd = pricing.map(|p| p.estimate_cost_usd(snap.cumulative_usage));
-    let (api_key_status, doctor_issue_count) =
-        (format_api_key_status(&ctrl.cfg), count_doctor_issues(ctrl));
+    let api_key_status = format_api_key_status(&ctrl.cfg);
     TuiSessionInfo {
         session_id: snap.session_id,
         model_id: snap.model.clone(),
@@ -1176,7 +1169,6 @@ pub(crate) fn build_session_info(
         estimated_cost_usd,
         pricing,
         git_branch: current_git_branch(&ctrl.cfg.workspace_root),
-        doctor_issue_count,
     }
 }
 
@@ -1217,41 +1209,24 @@ const fn map_completer(kind: ArgCompleterKind) -> SlashCompleterKind {
 }
 
 fn emit_initial_setup_card(ctrl: &SessionController, state: &mut TuiState, width: u16) {
-    if ctrl.provider_ready && ctrl.startup_issues.is_empty() {
+    if ctrl.startup_issues.is_empty() {
         return;
     }
-    let mut items = Vec::new();
-    if !ctrl.provider_ready {
-        items.push((
-            "auth".to_owned(),
-            format!(
-                "No API key for '{}' ({}) — configure with /login",
-                ctrl.cfg.catalog_entry.provider_id, ctrl.cfg.model_id
-            ),
-        ));
-    }
-    for issue in ctrl.startup_issues.iter().take(3) {
-        match issue {
-            StartupIssue::InvalidGlobalConfig { path, .. } => items.push((
-                "config".to_owned(),
-                format!("Invalid {} — inspect or fix in /doctor", path.display()),
-            )),
-            StartupIssue::InvalidAuthFile { path, .. } => items.push((
-                "auth.json".to_owned(),
-                format!("Corrupted {} — rebuild in /doctor", path.display()),
-            )),
-            StartupIssue::CorruptedCatalogCache { .. } => items.push((
-                "cache".to_owned(),
-                "Corrupted models.dev cache — remove or sync in /doctor".to_owned(),
-            )),
-        }
-    }
+    let issues = ctrl
+        .startup_issues
+        .iter()
+        .map(|issue| match issue {
+            StartupIssue::InvalidGlobalConfig { .. } => "config.toml",
+            StartupIssue::InvalidAuthFile { .. } => "auth.json",
+            StartupIssue::CorruptedCatalogCache { .. } => "models.dev cache",
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
     state.apply_tui_event(
         TuiEvent::ShowSetupCard {
-            title: "Setup & Diagnostics".to_owned(),
-            items,
-            hint: "Run /login to save API keys, /settings to edit config, or /doctor to repair."
-                .to_owned(),
+            title: "Check configuration".into(),
+            items: vec![(String::new(), issues)],
+            hint: String::new(),
         },
         width,
     );

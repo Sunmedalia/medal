@@ -103,7 +103,11 @@ cargo run -p medal-cli -- models list
 cargo run -p medal-cli -- models show claude-sonnet-5-6
 ```
 
-可选从 `models.dev` 同步最新社区模型目录与单价到本地缓存（`~/.medal/cache/models.dev.json`）：
+在 TUI 中输入 `/login custom`，或在未配置时按 Enter，选择 **Custom gateway**。输入 Base URL，按 Tab 粘贴 API Key，再按 Enter 保存。Medal 随即从该网关请求模型列表，选中模型后按 Enter 使用。默认协议为 OpenAI Chat。需要切换协议或手填模型 ID 时，用 Tab 移动焦点、左右键选择协议，最后按 Ctrl+S 保存。
+
+打开登录面板时，若本地模型目录缺失、损坏或已超过 24 小时，Medal 会在后台从 [models.dev](https://models.dev/) 下载公开目录。API Key 只用于对应提供商，目录请求不携带密钥。模型的上下文长度、输出限制、能力和价格优先使用显式配置及网关返回值，缺失项由目录补齐。离线时仍可使用缓存和内置配置。
+
+也可手动刷新 `~/.medal/cache/models.dev.json`：
 
 ```bash
 cargo run -p medal-cli -- models sync

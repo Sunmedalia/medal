@@ -13,7 +13,7 @@ use medal_tui::{
 use crate::auth::{
     env_var_for_provider, mask_api_key, normalize_provider_id, provider_endpoint_matches_official,
 };
-use crate::catalog_cache::sync_models_dev_cache;
+use crate::catalog_cache::fetch_and_cache_catalog;
 use crate::config::{ApiKeySource, ResolvedConfig, resolve_api_key_with_source};
 use crate::controller::SessionController;
 use crate::doctor::{
@@ -52,34 +52,18 @@ pub(crate) enum BackgroundResult {
     /// 远端 `/models` 连通性与模型发现探测完成。
     AuthProbe {
         provider_id: String,
+        probe_id: u64,
+        open_picker: bool,
+        base_url: String,
         result: ProbeResult,
     },
     /// `models.dev` 目录缓存同步完成（`Ok(数量)` 或错误文本）。
-    ModelsSync(Result<usize, String>),
+    ModelsSync(Result<medal_provider::ModelCatalog, String>, bool),
 }
 
 /// 返回当前生效凭据来源的脱敏单行状态描述。
 pub(crate) fn format_api_key_status(cfg: &ResolvedConfig) -> String {
     cfg.api_key_source.summary()
-}
-
-/// 统计当前诊断检查中的告警与错误总数。
-pub(crate) fn count_doctor_issues(ctrl: &SessionController) -> usize {
-    collect_diagnostics(
-        &ctrl.cfg,
-        &ctrl.auth_path,
-        &ctrl.global_config_path,
-        ctrl.registry.custom_command_count(),
-        &ctrl.startup_issues,
-    )
-    .into_iter()
-    .filter(|c| {
-        matches!(
-            c.severity,
-            DiagnosticSeverity::Warn | DiagnosticSeverity::Error
-        )
-    })
-    .count()
 }
 
 /// 收集供自动补全 `/login` / `/logout` 与筛选用的规范化提供商 ID 列表。
@@ -148,19 +132,22 @@ pub(crate) fn build_provider_auth_items(ctrl: &SessionController) -> Vec<Provide
 
     rows.sort_by(|a, b| (a.0, a.1, a.2, &a.3.provider_id).cmp(&(b.0, b.1, b.2, &b.3.provider_id)));
     let mut out: Vec<ProviderAuthItem> = rows.into_iter().map(|r| r.3).collect();
-    out.push(ProviderAuthItem {
-        provider_id: "__custom__".to_owned(),
-        display_name: "+ Custom OpenAI/Anthropic Gateway".to_owned(),
-        default_env_var: "MEDAL_API_KEY".to_owned(),
-        default_base_url: None,
-        protocol: WireProtocol::OpenAiChat,
-        is_active: false,
-        status_label: "custom endpoint".to_owned(),
-        has_saved_key: false,
-        has_env_key: false,
-        saved_base_url: None,
-        is_custom_entry: true,
-    });
+    out.insert(
+        0,
+        ProviderAuthItem {
+            provider_id: "__custom__".to_owned(),
+            display_name: "Custom gateway".to_owned(),
+            default_env_var: "MEDAL_API_KEY".to_owned(),
+            default_base_url: None,
+            protocol: WireProtocol::OpenAiChat,
+            is_active: false,
+            status_label: "URL + API key".to_owned(),
+            has_saved_key: false,
+            has_env_key: false,
+            saved_base_url: None,
+            is_custom_entry: true,
+        },
+    );
     out
 }
 
@@ -183,16 +170,16 @@ fn build_provider_auth_row(
     let status_label = if let Some(cred) = saved {
         let masked = mask_api_key(cred.key());
         if masked.is_empty() && cred.base_url().is_some() {
-            "auth.json (keyless gateway)".to_owned()
+            "keyless".to_owned()
         } else {
-            format!("auth.json ({masked})")
+            masked
         }
     } else if has_env_key {
         format!("env:{default_env_var}")
     } else if saved_base_url.is_some() {
         "saved gateway (no key)".to_owned()
     } else {
-        "not configured".to_owned()
+        String::new()
     };
 
     let item = ProviderAuthItem {
@@ -361,6 +348,22 @@ fn model_option_from_entry(
 
 pub(crate) fn open_auth_overlay(ctx: &mut BridgeCtx, focus_provider: Option<String>) {
     let width = current_terminal_width(&ctx.terminal);
+    let cache = &ctx.ctrl.cfg.cache_path;
+    if cache.is_absolute()
+        && (ctx.ctrl.startup_issues.iter().any(|issue| {
+            matches!(
+                issue,
+                crate::doctor::StartupIssue::CorruptedCatalogCache { .. }
+            )
+        }) || cache
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_none_or(|elapsed| elapsed.as_secs() >= 86400))
+    {
+        sync_catalog(ctx, true);
+    }
     let providers = build_provider_auth_items(&ctx.ctrl);
     ctx.state.apply_tui_event(
         TuiEvent::OpenAuthOverlay {
@@ -395,7 +398,21 @@ pub(crate) async fn handle_save_provider_auth(
     is_custom: bool,
 ) {
     let width = current_terminal_width(&ctx.terminal);
-    let was_ready = ctx.ctrl.provider_ready;
+    let pid = normalize_provider_id(&provider_id);
+    // 第三方目录的默认地址在保存时绑定，后续目录更新不能迁移密钥。
+    let base_url = base_url.or_else(|| {
+        if matches!(pid.as_str(), "openai" | "anthropic" | "deepseek") {
+            return None;
+        }
+        let Some(ActiveOverlay::Auth(auth)) = &ctx.state.overlay else {
+            return None;
+        };
+        let medal_tui::AuthViewMode::Configure(form) = &auth.view else {
+            return None;
+        };
+        (!form.is_custom && form.placeholder_base_url.starts_with("http"))
+            .then(|| form.placeholder_base_url.clone())
+    });
     match ctx
         .ctrl
         .save_provider_auth(
@@ -408,26 +425,19 @@ pub(crate) async fn handle_save_provider_auth(
         )
         .await
     {
-        Ok(msg) => {
-            refresh_all_ui_snapshots(ctx, Some(msg.clone())).await;
-            ctx.state.apply_tui_event(
-                TuiEvent::Notice {
-                    text: msg,
-                    is_error: false,
-                },
-                width,
-            );
-            if !was_ready && ctx.ctrl.provider_ready {
-                ctx.state.apply_tui_event(
-                    TuiEvent::Notice {
-                        text: format!(
-                            "Provider '{}' is ready — you can start chatting now",
-                            ctx.ctrl.cfg.catalog_entry.provider_id
-                        ),
-                        is_error: false,
-                    },
-                    width,
-                );
+        Ok(_) => {
+            if let Some(ActiveOverlay::Auth(auth)) = &mut ctx.state.overlay {
+                auth.view = medal_tui::AuthViewMode::ProviderList;
+                auth.probe_status = AuthProbeStatus::Idle;
+                auth.filter.clear();
+            }
+            refresh_all_ui_snapshots(ctx, Some(format!("Saved {pid}"))).await;
+            if let Some(item) = build_provider_auth_items(&ctx.ctrl)
+                .into_iter()
+                .find(|p| p.provider_id == pid)
+                && let Some(url) = item.saved_base_url.or(item.default_base_url)
+            {
+                start_probe(ctx, &pid, None, url, item.protocol, true);
             }
         }
         Err(err) => {
@@ -452,6 +462,10 @@ pub(crate) async fn handle_save_provider_auth(
 }
 
 pub(crate) async fn handle_remove_provider_auth(ctx: &mut BridgeCtx, provider_id: &str) {
+    ctx.probe_id = ctx.probe_id.wrapping_add(1);
+    if let Some(ActiveOverlay::Auth(auth)) = &mut ctx.state.overlay {
+        auth.probe_status = AuthProbeStatus::Idle;
+    }
     let width = current_terminal_width(&ctx.terminal);
     match ctx.ctrl.remove_provider_auth(provider_id).await {
         Ok(true) => {
@@ -496,12 +510,28 @@ pub(crate) async fn handle_remove_provider_auth(ctx: &mut BridgeCtx, provider_id
 }
 
 pub(crate) fn handle_test_provider_connection(
-    ctx: &BridgeCtx,
+    ctx: &mut BridgeCtx,
     provider_id: &str,
     api_key: Option<String>,
     base_url: String,
     protocol: WireProtocol,
 ) {
+    start_probe(ctx, provider_id, api_key, base_url, protocol, false);
+}
+
+fn start_probe(
+    ctx: &mut BridgeCtx,
+    provider_id: &str,
+    api_key: Option<String>,
+    base_url: String,
+    protocol: WireProtocol,
+    open_picker: bool,
+) {
+    ctx.probe_id = ctx.probe_id.wrapping_add(1);
+    let probe_id = ctx.probe_id;
+    if let Some(ActiveOverlay::Auth(auth)) = &mut ctx.state.overlay {
+        auth.probe_status = AuthProbeStatus::Probing;
+    }
     let norm = normalize_provider_id(provider_id);
     let endpoint_trimmed = base_url.trim().trim_end_matches('/');
     let resolved_key = api_key
@@ -537,6 +567,9 @@ pub(crate) fn handle_test_provider_connection(
         let _ = tx
             .send(BackgroundResult::AuthProbe {
                 provider_id: norm,
+                probe_id,
+                open_picker,
+                base_url,
                 result,
             })
             .await;
@@ -790,19 +823,90 @@ async fn apply_doctor_result(ctx: &mut BridgeCtx, res: Result<String, CliError>)
 }
 
 pub(crate) fn handle_sync_models_catalog(ctx: &mut BridgeCtx) {
+    sync_catalog(ctx, false);
+}
+
+fn sync_catalog(ctx: &mut BridgeCtx, quiet: bool) {
+    if ctx.catalog_syncing || !ctx.ctrl.cfg.cache_path.is_absolute() {
+        return;
+    }
+    ctx.catalog_syncing = true;
     let width = current_terminal_width(&ctx.terminal);
-    ctx.state.apply_tui_event(
-        TuiEvent::BackgroundActivity(Some("Syncing models.dev...".to_owned())),
-        width,
-    );
+    if !quiet {
+        ctx.state.apply_tui_event(
+            TuiEvent::BackgroundActivity(Some("Syncing models.dev…".to_owned())),
+            width,
+        );
+    }
     let cache_path = ctx.ctrl.cfg.cache_path.clone();
     let tx = ctx.bg_tx.clone();
     tokio::spawn(async move {
-        let res = sync_models_dev_cache(&cache_path)
+        let res = fetch_and_cache_catalog(&cache_path)
             .await
             .map_err(|err| err.to_string());
-        let _ = tx.send(BackgroundResult::ModelsSync(res)).await;
+        let _ = tx.send(BackgroundResult::ModelsSync(res, quiet)).await;
     });
+}
+
+async fn finish_probe(
+    ctx: &mut BridgeCtx,
+    provider: String,
+    base_url: &str,
+    result: ProbeResult,
+    open_picker: bool,
+) {
+    let ids: std::collections::BTreeSet<_> = result
+        .discovered_models
+        .iter()
+        .map(|m| m.model_id.clone())
+        .collect();
+    let status = if !result.ok {
+        AuthProbeStatus::Err(result.message.clone())
+    } else if ids.is_empty() {
+        AuthProbeStatus::Ok("No models listed · enter a model ID manually".to_owned())
+    } else {
+        AuthProbeStatus::Ok(format!("{} models", ids.len()))
+    };
+    // 仅合并已保存的端点，避免将未保存的测试地址变成正式路由。
+    let saved = ctx.ctrl.auth_store.get(&provider);
+    let bound = saved.is_some_and(|cred| {
+        cred.base_url().map_or_else(
+            || provider_endpoint_matches_official(&provider, Some(base_url)),
+            |url| url == base_url,
+        )
+    });
+    if bound && !ids.is_empty() {
+        ctx.ctrl.record_discovery(provider.clone(), result);
+        refresh_catalog_ui(ctx).await;
+    }
+    if let Some(ActiveOverlay::Auth(auth)) = &mut ctx.state.overlay {
+        let show = bound
+            && open_picker
+            && !ids.is_empty()
+            && auth.is_probing()
+            && matches!(auth.view, medal_tui::AuthViewMode::ProviderList)
+            && auth.filter.is_empty();
+        if auth.is_probing() {
+            auth.probe_status = status;
+        }
+        if show {
+            let mut picker = medal_tui::ModelPickerState::new(ctx.state.models.clone());
+            picker.picker.title = format!("{provider} · Models");
+            picker.discovered = Some((provider, ids));
+            picker.refilter();
+            ctx.state.overlay = Some(ActiveOverlay::ModelPicker(picker));
+        }
+    }
+}
+
+async fn refresh_catalog_ui(ctx: &mut BridgeCtx) {
+    if !ctx.state.is_busy()
+        && !ctx.state.compacting
+        && let Err(err) = ctx.ctrl.refresh_gateway_defaults().await
+    {
+        tracing::warn!(%err, "could not refresh gateway metadata");
+    }
+    refresh_all_ui_snapshots(ctx, None).await;
 }
 
 pub(crate) async fn handle_background_result(res: BackgroundResult, ctx: &mut BridgeCtx) {
@@ -810,61 +914,36 @@ pub(crate) async fn handle_background_result(res: BackgroundResult, ctx: &mut Br
     match res {
         BackgroundResult::AuthProbe {
             provider_id,
+            probe_id,
+            open_picker,
+            base_url,
             result,
         } => {
-            if result.ok {
-                let merged = ctx.ctrl.merge_discovered_models(result.discovered_models);
-                let msg = format!(
-                    "{} ({}ms, {merged} model(s) discovered)",
-                    result.message, result.latency_ms
-                );
-                refresh_all_ui_snapshots(ctx, None).await;
-                ctx.state.apply_tui_event(
-                    TuiEvent::AuthOverlayUpdated {
-                        providers: build_provider_auth_items(&ctx.ctrl),
-                        probe_status: Some(AuthProbeStatus::Ok(msg)),
-                        notice: None,
-                    },
-                    width,
-                );
-            } else {
-                let err_msg = format!("{provider_id}: {}", result.message);
-                ctx.state.apply_tui_event(
-                    TuiEvent::AuthOverlayUpdated {
-                        providers: build_provider_auth_items(&ctx.ctrl),
-                        probe_status: Some(AuthProbeStatus::Err(err_msg)),
-                        notice: None,
-                    },
-                    width,
-                );
+            if probe_id != ctx.probe_id {
+                return;
             }
+            finish_probe(ctx, provider_id, &base_url, result, open_picker).await;
         }
-        BackgroundResult::ModelsSync(sync_res) => {
-            ctx.state
-                .apply_tui_event(TuiEvent::BackgroundActivity(None), width);
-            match sync_res {
-                Ok(synced) => {
-                    let total = ctx.ctrl.reload_catalog_from_cache();
-                    refresh_all_ui_snapshots(ctx, None).await;
-                    ctx.state.apply_tui_event(
-                        TuiEvent::Notice {
-                            text: format!(
-                                "synced {synced} model entries from models.dev ({total} total in catalog)"
-                            ),
-                            is_error: false,
-                        },
-                        width,
-                    );
+        BackgroundResult::ModelsSync(sync_res, quiet) => {
+            ctx.catalog_syncing = false;
+            if !quiet {
+                ctx.state
+                    .apply_tui_event(TuiEvent::BackgroundActivity(None), width);
+            }
+            let (text, is_error) = match sync_res {
+                Ok(overlay) => {
+                    let count = overlay.len();
+                    let mut catalog = medal_provider::ModelCatalog::builtin();
+                    catalog.merge_overlay(overlay);
+                    ctx.ctrl.replace_catalog(catalog);
+                    refresh_catalog_ui(ctx).await;
+                    (format!("models.dev · {count} models"), false)
                 }
-                Err(err) => {
-                    ctx.state.apply_tui_event(
-                        TuiEvent::Notice {
-                            text: format!("models.dev sync failed: {err}"),
-                            is_error: true,
-                        },
-                        width,
-                    );
-                }
+                Err(err) => (format!("models.dev sync failed: {err}"), true),
+            };
+            if !quiet {
+                ctx.state
+                    .apply_tui_event(TuiEvent::Notice { text, is_error }, width);
             }
         }
     }
@@ -926,6 +1005,7 @@ async fn refresh_session_picker_with_status(ctx: &mut BridgeCtx, feedback: (Stri
 
 pub(crate) async fn refresh_all_ui_snapshots(ctx: &mut BridgeCtx, auth_notice: Option<String>) {
     let width = current_terminal_width(&ctx.terminal);
+    ctx.state.config.sandbox_enabled = ctx.ctrl.cfg.sandbox_enabled;
     ctx.state.commands = collect_slash_items(&ctx.ctrl.registry);
     ctx.state.config.memory_count = ctx.ctrl.cfg.memory_files.len();
     ctx.state.config.builtin_command_count = ctx.ctrl.registry.builtin_command_count();
