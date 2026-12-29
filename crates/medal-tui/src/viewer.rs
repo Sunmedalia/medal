@@ -1678,7 +1678,7 @@ mod tests {
             false,
         );
         assert!(!viewer.searching);
-        assert!(viewer.search_query.is_empty());
-        assert!(viewer.search_matches.is_empty());
+        assert_eq!(viewer.search_query, "");
+        assert_eq!(viewer.search_matches, [] as [usize; 0]);
     }
 }

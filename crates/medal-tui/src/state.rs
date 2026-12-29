@@ -4718,7 +4718,7 @@ mod tests {
             24,
         );
         assert!(!inline_changed);
-        assert!(inline_acts.is_empty());
+        assert_eq!(inline_acts, [] as [TuiAction; 0]);
         assert!(st.overlay.is_some());
 
         // Fullscreen + mouse_scroll_enabled 下点击选项正常触发审批决策

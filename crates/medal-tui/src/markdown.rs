@@ -2575,8 +2575,8 @@ See [medal docs](https://example.com/docs) and:\n\
             cur.push(ch);
             cache.sync(&cur, 60, &theme, opts);
         }
-        assert!(!cache.committed_lines().is_empty());
-        assert!(!cache.tail_lines().is_empty());
+        assert_ne!(cache.committed_lines(), []);
+        assert_ne!(cache.tail_lines(), []);
         let joined: String = cache
             .committed_lines()
             .iter()
