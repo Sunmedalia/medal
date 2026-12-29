@@ -192,55 +192,7 @@ pub fn render_fullscreen_workspace(
     let dock_h = status_h.saturating_add(active_h).saturating_add(sb_h);
     let pane_h = area.height.saturating_sub(1).saturating_sub(dock_h);
 
-    let has_sb = area.width > 12;
-    let body_w = if has_sb {
-        area.width.saturating_sub(1)
-    } else {
-        area.width
-    };
-
-    let entries = state.transcript.entries();
-    let show_live = state.show_live_thinking;
-    let line_nums = state.markdown_line_numbers;
-    let mut all_lines: Vec<Line<'static>> = state
-        .fullscreen
-        .cached_finalized_lines(entries, body_w, show_live, line_nums, &state.theme)
-        .to_vec();
-
-    let tail = build_streaming_tail_lines(state, body_w);
-    for t in tail {
-        all_lines.extend(wrap_line(&t, body_w, None, None));
-    }
-
-    let pane_rows = usize::from(pane_h);
-    let total_rows = all_lines.len();
-    let max_scroll = total_rows.saturating_sub(pane_rows);
-    state.fullscreen.last_total_lines = total_rows;
-    state.fullscreen.last_pane_height = pane_rows;
-    if state.fullscreen.follow_tail || state.fullscreen.scroll >= max_scroll {
-        state.fullscreen.scroll = max_scroll;
-        state.fullscreen.follow_tail = true;
-    }
-
-    render_top_header_bar(
-        state,
-        Rect::new(area.x, area.y, area.width, 1),
-        max_scroll,
-        buf,
-    );
-
-    if pane_h > 0 {
-        let pane_rect = Rect::new(area.x, area.y.saturating_add(1), area.width, pane_h);
-        render_transcript_pane(
-            &all_lines,
-            state.fullscreen.scroll,
-            body_w,
-            pane_rect,
-            has_sb,
-            &state.theme,
-            buf,
-        );
-    }
+    render_history_and_header(state, area, pane_h, buf);
 
     let mut dock_y = area.y.saturating_add(1).saturating_add(pane_h);
     if status_h > 0 {
@@ -263,6 +215,63 @@ pub fn render_fullscreen_workspace(
     }
 
     cursor
+}
+
+fn render_history_and_header(state: &mut TuiState, area: Rect, pane_h: u16, buf: &mut Buffer) {
+    let has_sb = area.width > 12;
+    let body_w = if has_sb {
+        area.width.saturating_sub(1)
+    } else {
+        area.width
+    };
+
+    let entries = state.transcript.entries();
+    let show_live = state.show_live_thinking;
+    let line_nums = state.markdown_line_numbers;
+    let mut tail = Vec::new();
+    for line in build_streaming_tail_lines(state, body_w) {
+        tail.extend(wrap_line(&line, body_w, None, None));
+    }
+
+    let pane_rows = usize::from(pane_h);
+    let follow_tail = state.fullscreen.follow_tail;
+    let requested = state.fullscreen.scroll;
+    let history = state.fullscreen.cached_finalized_lines(
+        entries,
+        body_w,
+        show_live,
+        line_nums,
+        &state.theme,
+    );
+    let total_rows = history.len() + tail.len();
+    let max_scroll = total_rows.saturating_sub(pane_rows);
+    let scroll = if follow_tail {
+        max_scroll
+    } else {
+        requested.min(max_scroll)
+    };
+    if pane_h > 0 {
+        let pane_rect = Rect::new(area.x, area.y.saturating_add(1), area.width, pane_h);
+        render_transcript_pane(
+            (history, &tail),
+            scroll,
+            body_w,
+            pane_rect,
+            has_sb,
+            &state.theme,
+            buf,
+        );
+    }
+    state.fullscreen.last_total_lines = total_rows;
+    state.fullscreen.last_pane_height = pane_rows;
+    state.fullscreen.scroll = scroll;
+    state.fullscreen.follow_tail = scroll == max_scroll;
+    render_top_header_bar(
+        state,
+        Rect::new(area.x, area.y, area.width, 1),
+        max_scroll,
+        buf,
+    );
 }
 
 pub(crate) fn status_bar_view_from_state(state: &TuiState) -> StatusBarView<'_> {
@@ -341,7 +350,7 @@ fn render_top_header_bar(state: &TuiState, area: Rect, max_scroll: usize, buf: &
 }
 
 fn render_transcript_pane(
-    all_lines: &[Line<'static>],
+    (history, tail): (&[Line<'static>], &[Line<'static>]),
     scroll: usize,
     body_w: u16,
     pane_rect: Rect,
@@ -350,20 +359,23 @@ fn render_transcript_pane(
     buf: &mut Buffer,
 ) {
     let pane_rows = usize::from(pane_rect.height);
-    let max_scroll = all_lines.len().saturating_sub(pane_rows);
-    for row in 0..pane_rows {
+    let total_rows = history.len() + tail.len();
+    let max_scroll = total_rows.saturating_sub(pane_rows);
+    let visible = history
+        .iter()
+        .skip(scroll)
+        .chain(tail.iter().skip(scroll.saturating_sub(history.len())))
+        .take(pane_rows);
+    for (row, line) in visible.enumerate() {
         let y = pane_rect.y.saturating_add(u16::try_from(row).unwrap_or(0));
-        if let Some(line) = all_lines.get(scroll + row) {
-            truncate_line_to_width(line, body_w).render(Rect::new(pane_rect.x, y, body_w, 1), buf);
-        }
+        truncate_line_to_width(line, body_w).render(Rect::new(pane_rect.x, y, body_w, 1), buf);
     }
 
-    if has_scrollbar && pane_rows > 0 && all_lines.len() > pane_rows {
+    if has_scrollbar && pane_rows > 0 && total_rows > pane_rows {
         let sb_x = pane_rect
             .x
             .saturating_add(pane_rect.width.saturating_sub(1));
-        let thumb_h =
-            (pane_rows.saturating_mul(pane_rows) / all_lines.len().max(1)).clamp(1, pane_rows);
+        let thumb_h = (pane_rows.saturating_mul(pane_rows) / total_rows.max(1)).clamp(1, pane_rows);
         let track_avail = pane_rows.saturating_sub(thumb_h);
         let thumb_top = scroll
             .min(max_scroll)
@@ -443,6 +455,27 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn viewport_can_start_in_history_or_inside_the_streaming_tail() {
+        let st = fullscreen_test_state(false);
+        let history = [Line::from("old"), Line::from("last")];
+        let tail = [Line::from("a"), Line::from("b"), Line::from("c")];
+        let area = Rect::new(0, 0, 4, 2);
+        for (scroll, expected) in [(1, "last\na   "), (3, "b   \nc   ")] {
+            let mut buf = Buffer::empty(area);
+            render_transcript_pane(
+                (&history, &tail),
+                scroll,
+                4,
+                area,
+                false,
+                &st.theme,
+                &mut buf,
+            );
+            assert_eq!(buf_text(&buf, area), expected);
+        }
     }
 
     #[test]

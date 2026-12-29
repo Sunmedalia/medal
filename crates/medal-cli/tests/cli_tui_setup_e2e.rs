@@ -563,6 +563,19 @@ async fn login_persists_provider_and_model_for_cold_restart_reuse() -> TestResul
         Some("https://gateway.invalid/v1")
     );
     assert_eq!(cold_2.api_key.as_deref(), Some("sk-gw-reused"));
+
+    ctrl.execute_slash("model", "deepseek-flash", &mut sink)
+        .await?;
+    let selected = reload_cold_from_disk(ws_str, &ctrl)?;
+    assert_eq!(selected.catalog_entry.provider_id, "deepseek");
+    assert_eq!(selected.model_id, "deepseek-flash");
+
+    ctrl.switch_model("qwen3-coder", &mut sink).await?;
+    assert_eq!(ctrl.cfg.model_id, "qwen3-coder");
+    assert_eq!(
+        reload_cold_from_disk(ws_str, &ctrl)?.model_id,
+        "deepseek-flash"
+    );
     let _ = ctrl.wired.handle.shutdown().await;
     Ok(())
 }

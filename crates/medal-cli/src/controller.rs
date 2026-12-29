@@ -186,6 +186,7 @@ impl SessionController {
         match action {
             CommandAction::SwitchModel { model_spec } => {
                 self.switch_model(&model_spec, renderer).await?;
+                self.persist_selected_model();
                 Ok(CommandAction::Continue)
             }
             CommandAction::SwitchSession {
@@ -385,25 +386,30 @@ impl SessionController {
         };
         let ready = self.install_model_interactive(next_cfg, renderer).await?;
         if ready {
-            if !self.cfg.ephemeral {
-                let pid = self.cfg.catalog_entry.provider_id.clone();
-                let mid = self.cfg.model_id.clone();
-                let saved = self
-                    .auth_store
-                    .get(&pid)
-                    .filter(|cred| {
-                        cred.base_url().is_some()
-                            || !matches!(pid.as_str(), "anthropic" | "openai" | "deepseek")
-                    })
-                    .map(|cred| (cred.base_url().map(str::to_owned), cred.protocol()));
-                if let Some((saved_url, saved_proto)) = saved {
-                    let _ =
-                        self.register_custom_model(&pid, &mid, saved_url.as_deref(), saved_proto);
-                }
-            }
-            self.persist_active_default_model_best_effort();
+            self.persist_selected_model();
         }
         Ok(ready)
+    }
+
+    // Only explicit selections change the default. Workflow overrides use switch_model directly.
+    fn persist_selected_model(&mut self) {
+        if self.cfg.ephemeral {
+            return;
+        }
+        let pid = self.cfg.catalog_entry.provider_id.clone();
+        let mid = self.cfg.model_id.clone();
+        let saved = self
+            .auth_store
+            .get(&pid)
+            .filter(|cred| {
+                cred.base_url().is_some()
+                    || !matches!(pid.as_str(), "anthropic" | "openai" | "deepseek")
+            })
+            .map(|cred| (cred.base_url().map(str::to_owned), cred.protocol()));
+        if let Some((saved_url, saved_proto)) = saved {
+            let _ = self.register_custom_model(&pid, &mid, saved_url.as_deref(), saved_proto);
+        }
+        self.persist_active_default_model_best_effort();
     }
 
     pub(crate) async fn install_model_interactive<S: CommandSink>(

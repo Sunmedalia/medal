@@ -210,6 +210,7 @@ async fn slash_commands_plan_rewind_rename_custom_cmds_and_at_mentions_work_e2e(
     .await?;
     let mut ctrl =
         SessionController::new(wired, resolved, Some(glob), None, ModelCatalog::builtin());
+    ctrl.global_config_path = root.path().join("config.toml");
     let mut out_buf = Vec::new();
     let mut renderer = TerminalRenderer::new(
         &mut out_buf,

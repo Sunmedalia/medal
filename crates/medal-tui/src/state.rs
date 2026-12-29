@@ -745,7 +745,25 @@ impl TuiState {
             return global;
         }
         if self.overlay.is_some() {
-            return self.handle_overlay_key(key, terminal_width);
+            let actions = self.handle_overlay_key(key, terminal_width);
+            if (self.is_busy() || self.compacting) && actions.iter().any(requires_idle_runtime) {
+                let msg = "Wait for the current task to finish before applying changes";
+                match &mut self.overlay {
+                    Some(ActiveOverlay::Auth(auth)) => {
+                        auth.status_notice = Some(msg.to_owned());
+                        auth.probe_status = AuthProbeStatus::Err(msg.to_owned());
+                    }
+                    Some(ActiveOverlay::Settings(settings)) => {
+                        settings.status_msg = Some((msg.to_owned(), true));
+                    }
+                    Some(ActiveOverlay::Doctor(doctor)) => {
+                        doctor.status_msg = Some((msg.to_owned(), true));
+                    }
+                    _ => self.push_notice(msg, true, terminal_width),
+                }
+                return Vec::new();
+            }
+            return actions;
         }
         if self.composer.is_reverse_searching() {
             self.composer.handle_reverse_search_key(key);
@@ -912,6 +930,23 @@ impl TuiState {
                 }
             }
             AutocompleteKind::SlashArg => {
+                if !self.autocomplete.navigated {
+                    let (start, end) = self.autocomplete.replace_range;
+                    let text = self.composer.text();
+                    let typed = &text[start..end];
+                    // Never infer a credential deletion target from a fuzzy match.
+                    if text[..start].trim().eq_ignore_ascii_case("/logout") {
+                        return Some(self.submit_composer_input(width));
+                    }
+                    if let Some(index) = self
+                        .autocomplete
+                        .items
+                        .iter()
+                        .position(|item| item.replacement.eq_ignore_ascii_case(typed))
+                    {
+                        self.autocomplete.selected = index;
+                    }
+                }
                 let item = self.autocomplete.current().cloned()?;
                 self.accept_autocomplete();
                 if item.continues_input {
@@ -2159,6 +2194,29 @@ impl TuiState {
     }
 }
 
+// Block writes before dispatch: runtime reconfiguration rejects active turns and compaction.
+fn requires_idle_runtime(action: &TuiAction) -> bool {
+    match action {
+        TuiAction::SaveProviderAuth { .. }
+        | TuiAction::RemoveProviderAuth { .. }
+        | TuiAction::ReloadConfigFromDisk
+        | TuiAction::RunDoctorRepairAll
+        | TuiAction::RefreshDoctor => true,
+        TuiAction::RunDoctorRepair { repair_id } => {
+            !repair_id.starts_with("configure_credentials:")
+        }
+        TuiAction::UpdateSetting { key, .. } => !matches!(
+            key.as_str(),
+            "show_live_thinking"
+                | "fullscreen"
+                | "markdown_line_numbers"
+                | "mouse_scroll"
+                | "load_project_memory"
+        ),
+        _ => false,
+    }
+}
+
 fn handle_overlay_paste(overlay: &mut ActiveOverlay, raw: &str, _ws: &str) {
     let cleaned = raw.trim();
     match overlay {
@@ -2917,6 +2975,12 @@ mod tests {
         assert!(matches!(state.overlay, Some(ActiveOverlay::Auth(_))));
         state.handle_key(key(KeyCode::Enter), 50, 24);
         state.handle_paste("sk-ant-api03-test-paste-1234\n");
+        state.turn.turn_id = Some(TurnId::new());
+        assert!(state.handle_key(key(KeyCode::Enter), 50, 24).is_empty());
+        state.turn.turn_id = None;
+        state.compacting = true;
+        assert!(state.handle_key(key(KeyCode::Enter), 50, 24).is_empty());
+        state.compacting = false;
         let save_acts = state.handle_key(key(KeyCode::Enter), 50, 24);
         assert!(matches!(
             save_acts.as_slice(),
@@ -3138,6 +3202,61 @@ mod tests {
         );
         let del_act = state.handle_key(key(KeyCode::Char('y')), 80, 24);
         assert_eq!(del_act, vec![TuiAction::DeleteSession(s2)]);
+    }
+
+    #[test]
+    fn provider_enter_preserves_exact_matches_and_never_guesses_logout_target() {
+        let mut state = test_state();
+        for name in ["login", "logout"] {
+            state.commands.push(SlashCommandItem {
+                name: name.to_owned(),
+                aliases: Vec::new(),
+                category: "Model".to_owned(),
+                arg_hint: Some("[provider]".to_owned()),
+                summary: String::new(),
+                completer: SlashCompleterKind::ProviderId,
+            });
+        }
+        state.providers = vec!["myopenai".to_owned(), "openai".to_owned()];
+        for (name, args) in [
+            ("login", "openai"),
+            ("logout", "openai"),
+            ("logout", "open"),
+            ("logout", ""),
+        ] {
+            state.handle_paste(&format!("/{name} {args}"));
+            assert_eq!(
+                state.autocomplete.current().unwrap().replacement,
+                "myopenai"
+            );
+            assert_eq!(
+                state.handle_key(key(KeyCode::Enter), 80, 24),
+                vec![TuiAction::ExecuteSlash {
+                    name: name.to_owned(),
+                    args: args.to_owned()
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn runtime_writes_require_idle_but_display_changes_do_not() {
+        assert!(requires_idle_runtime(&TuiAction::RemoveProviderAuth {
+            provider_id: "openai".into()
+        }));
+        for (key, blocked) in [
+            ("cache_ttl", true),
+            ("base_url", true),
+            ("fullscreen", false),
+        ] {
+            assert_eq!(
+                requires_idle_runtime(&TuiAction::UpdateSetting {
+                    key: key.into(),
+                    value: String::new()
+                }),
+                blocked
+            );
+        }
     }
 
     #[test]

@@ -785,6 +785,14 @@ async fn try_handle_tui_overlay_slash(
             return Ok(SlashIntercept::Handled);
         }
         "doctor" if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("fix") => {
+            if !trimmed.is_empty() && (ctx.state.is_busy() || ctx.state.compacting) {
+                emit_slash_notice(
+                    ctx,
+                    "wait for the current task to finish before running /doctor fix",
+                    true,
+                );
+                return Ok(SlashIntercept::Handled);
+            }
             tui_ops::open_doctor_overlay(ctx);
             if trimmed.eq_ignore_ascii_case("fix") {
                 tui_ops::handle_doctor_repair_all(ctx).await;
