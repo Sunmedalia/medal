@@ -17,7 +17,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::anthropic::{AnthropicConfig, AnthropicProvider};
-use crate::http::build_http_client;
 use crate::openai::{
     ChatReasoningStyle, OpenAiConfig, OpenAiProvider, ReasoningHistoryPolicy, TemperaturePolicy,
 };
@@ -351,7 +350,14 @@ impl ModelCatalog {
 
 /// 显式发起 HTTP GET 从 `https://models.dev/api.json` 拉取最新模型目录原文。
 pub async fn fetch_models_dev_json(timeout: Duration) -> Result<String, CoreError> {
-    let client = build_http_client(timeout)?;
+    let client = reqwest::Client::builder()
+        .connect_timeout(timeout)
+        .timeout(timeout)
+        .user_agent(concat!("medal/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|err| CoreError::Config {
+            message: format!("failed to build HTTP client: {err}"),
+        })?;
     let resp = client
         .get(MODELS_DEV_API_URL)
         .send()
@@ -380,6 +386,17 @@ pub fn build_provider_from_catalog_entry(
     api_key: Option<String>,
     base_url_override: Option<String>,
 ) -> Result<Arc<dyn ModelProvider>, CoreError> {
+    build_provider_from_catalog_entry_with_keyless(entry, api_key, base_url_override, false)
+}
+
+/// 同 [`build_provider_from_catalog_entry`]，允许调用方传入已校验的 `allow_keyless` 标志
+/// （用于非回环内网自定义网关，避免上游覆写 `entry.base_url` 后误拒合法无密钥网关）。
+pub fn build_provider_from_catalog_entry_with_keyless(
+    entry: &CatalogModelEntry,
+    api_key: Option<String>,
+    base_url_override: Option<String>,
+    allow_keyless: bool,
+) -> Result<Arc<dyn ModelProvider>, CoreError> {
     // CLI 也会传入目录中的默认地址，只有实际覆写为与目录/内置不同的网关时才允许无密钥运行。
     let expected_base = entry
         .base_url
@@ -398,6 +415,8 @@ pub fn build_provider_from_catalog_entry(
             ),
         })?;
     let cleaned_key = api_key.filter(|k| !k.trim().is_empty());
+    let keyless_ok =
+        allow_keyless || has_custom_base || crate::http::is_loopback_base_url(&base_url);
 
     match entry.protocol {
         WireProtocol::AnthropicMessages => {
@@ -407,7 +426,9 @@ pub fn build_provider_from_catalog_entry(
                     entry.provider_id, entry.model_id
                 ),
             })?;
-            let mut cfg = if entry.provider_id == "deepseek" {
+            let mut cfg = if entry.provider_id == "deepseek"
+                || crate::http::is_deepseek_base_url(&base_url)
+            {
                 AnthropicConfig::deepseek_anthropic(key)
             } else {
                 AnthropicConfig::new(key)
@@ -417,7 +438,7 @@ pub fn build_provider_from_catalog_entry(
             Ok(Arc::new(AnthropicProvider::new(cfg)?))
         }
         WireProtocol::OpenAiResponses => {
-            if !has_custom_base && !is_local_base_url(&base_url) && cleaned_key.is_none() {
+            if !keyless_ok && cleaned_key.is_none() {
                 return Err(CoreError::Config {
                     message: format!(
                         "model '{}/{}' requires an OpenAI API key",
@@ -439,7 +460,7 @@ pub fn build_provider_from_catalog_entry(
             Ok(Arc::new(OpenAiResponsesProvider::new(cfg)?))
         }
         WireProtocol::OpenAiChat => {
-            if !has_custom_base && !is_local_base_url(&base_url) && cleaned_key.is_none() {
+            if !keyless_ok && cleaned_key.is_none() {
                 return Err(CoreError::Config {
                     message: format!(
                         "model '{}/{}' requires an API key",
@@ -599,11 +620,6 @@ fn default_base_url_for_provider(provider_id: &str) -> Option<&'static str> {
         "deepseek" => Some("https://api.deepseek.com"),
         _ => None,
     }
-}
-
-fn is_local_base_url(url: &str) -> bool {
-    let lower = url.to_ascii_lowercase();
-    lower.contains("://localhost") || lower.contains("://127.0.0.1") || lower.contains("://[::1]")
 }
 
 #[cfg(test)]

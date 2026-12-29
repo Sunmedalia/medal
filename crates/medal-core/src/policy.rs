@@ -334,7 +334,7 @@ impl ProtectedPathPolicy {
         self
     }
 
-    /// 生产默认写入保护：以不可绕过的 [`PolicyVerdict::HardDeny`] 保护 `.env`、证书私钥与完整 `.git` 目录（含 `.git/hooks/*`）。
+    /// 生产默认写入保护：以不可绕过的 [`PolicyVerdict::HardDeny`] 保护 `.env`、证书私钥、`.cargo/config*` 与完整 `.git` 目录（含 `.git/hooks/*`）。
     pub fn default_write_protection() -> Self {
         Self {
             patterns: vec![
@@ -346,6 +346,10 @@ impl ProtectedPathPolicy {
                 ".git/*".to_owned(),
                 "*/.git".to_owned(),
                 "*/.git/*".to_owned(),
+                ".cargo/config".to_owned(),
+                ".cargo/config.toml".to_owned(),
+                "*/.cargo/config".to_owned(),
+                "*/.cargo/config.toml".to_owned(),
                 "id_rsa".to_owned(),
                 "id_ed25519".to_owned(),
             ],
@@ -356,7 +360,8 @@ impl ProtectedPathPolicy {
     }
 
     /// 允许常规 `.git` 操作（如 `git commit` / `git checkout`）时的写入保护：
-    /// 保留 `.env`、私钥与 `.git/hooks`、`.git/config` 为不可绕过的 [`PolicyVerdict::HardDeny`]。
+    /// 保留 `.env`、私钥、`.cargo/config*`、`.git` 自身以及 `.git/hooks`、`.git/config`、
+    /// `.git/config.worktree`、`.git/info/attributes` 与子模块/工作树配置/钩子为不可绕过的 [`PolicyVerdict::HardDeny`]。
     pub fn default_write_protection_allowing_git() -> Self {
         Self {
             patterns: vec![
@@ -364,12 +369,34 @@ impl ProtectedPathPolicy {
                 ".env.*".to_owned(),
                 "*.pem".to_owned(),
                 "*.key".to_owned(),
+                ".git".to_owned(),
+                "*/.git".to_owned(),
                 ".git/hooks".to_owned(),
                 ".git/hooks/*".to_owned(),
                 "*/.git/hooks".to_owned(),
                 "*/.git/hooks/*".to_owned(),
                 ".git/config".to_owned(),
                 "*/.git/config".to_owned(),
+                ".git/config.worktree".to_owned(),
+                "*/.git/config.worktree".to_owned(),
+                ".git/info/attributes".to_owned(),
+                "*/.git/info/attributes".to_owned(),
+                ".git/modules/*/hooks".to_owned(),
+                ".git/modules/*/hooks/*".to_owned(),
+                "*/.git/modules/*/hooks".to_owned(),
+                "*/.git/modules/*/hooks/*".to_owned(),
+                ".git/modules/*/config".to_owned(),
+                "*/.git/modules/*/config".to_owned(),
+                ".git/worktrees/*/hooks".to_owned(),
+                ".git/worktrees/*/hooks/*".to_owned(),
+                "*/.git/worktrees/*/hooks".to_owned(),
+                "*/.git/worktrees/*/hooks/*".to_owned(),
+                ".git/worktrees/*/config.worktree".to_owned(),
+                "*/.git/worktrees/*/config.worktree".to_owned(),
+                ".cargo/config".to_owned(),
+                ".cargo/config.toml".to_owned(),
+                "*/.cargo/config".to_owned(),
+                "*/.cargo/config.toml".to_owned(),
                 "id_rsa".to_owned(),
                 "id_ed25519".to_owned(),
             ],
@@ -528,7 +555,7 @@ impl Policy for ShellPrefixPolicy {
             return PolicyVerdict::Abstain;
         }
 
-        // 仅接受单一简单命令且不含引号、元字符、重定向、变量展开或非 ASCII 空白的字面量词。
+        // 仅接受单一简单命令且不含引号、元字符、重定向、变量展开、注释、通配符或非 ASCII 空白的字面量词。
         if parsed.is_simple_unquoted_literal()
             && self
                 .allow_prefixes
@@ -536,6 +563,16 @@ impl Policy for ShellPrefixPolicy {
                 .any(|prefix| matches_command_prefix(&normalized_cmd, prefix))
             && allowed_dev_arguments(&parsed.segments[0].words)
         {
+            // cargo 命令会执行项目内 build.rs / proc-macro / 测试二进制，
+            // 未启用 OS 沙箱时绝不自动放行，必须交由人工确认。
+            let is_cargo = parsed.segments[0]
+                .words
+                .first()
+                .and_then(|w| w.rsplit('/').next())
+                == Some("cargo");
+            if is_cargo && !ctx.sandbox_enabled {
+                return PolicyVerdict::Abstain;
+            }
             return PolicyVerdict::Allow;
         }
 
@@ -1014,7 +1051,9 @@ fn canonicalize_existing_or_ancestor(candidate: &Path) -> Option<PathBuf> {
         return Some(canon);
     }
 
-    let mut cursor = candidate.to_path_buf();
+    // 通过 components().collect() 规范化尾部 `/` 与 `/.`，
+    // 防止攻击者借 `dangling_link/` 或 `dangling_link/.` 绕过 `symlink_metadata`。
+    let mut cursor: PathBuf = candidate.components().collect();
     let mut trailing = Vec::new();
     let mut symlink_hops = 0usize;
     loop {
@@ -1046,7 +1085,7 @@ fn canonicalize_existing_or_ancestor(candidate: &Path) -> Option<PathBuf> {
                     for seg in trailing.drain(..).rev() {
                         next.push(seg);
                     }
-                    cursor = next;
+                    cursor = next.components().collect();
                     continue;
                 }
 
@@ -1087,13 +1126,17 @@ fn collapse_whitespace(input: &str) -> String {
     out
 }
 
+const MAX_SHELL_EVAL_DEPTH: u8 = 4;
+
 /// 为需要人工确认的 Shell 类工具建议一个安全的会话级作用域前缀（如 `"cargo test *"`）。
 ///
-/// 安全契约：
+/// 安全契约（默认拒绝 + 显式安全工具白名单）：
 /// - 仅处理 `shell_exec` 与 `shell_bg_start`；
 /// - 含联网请求（`allow_network: true`）、管道/链式操作符（`&&`/`||`/`;`/`|`/`&`/换行）、
-///   重定向、变量/命令替换、未闭合引号、前置环境变量赋值或通用解释器/提权命令（`sh`/`bash`/`sudo`/`python`/`node`/`rm`/`curl` 等）时，
-///   一律返回 `None`，避免用户一键放行过宽权限。
+///   重定向、变量/命令替换、注释、通配符/波浪号展开、未闭合引号、前置环境变量赋值或路径前缀（`./`、`/`）时，
+///   一律返回 `None`；
+/// - 仅对显式安全开发/测试/格式化命令白名单及其安全子命令、安全参数生成作用域，
+///   杜绝 `git config`/`git push`/`cargo --config`/`timeout`/`make`/`tar`/`python`/`bash` 等被一键放行。
 pub fn suggest_session_approval_scope(tool_name: &str, input: &Value) -> Option<String> {
     if !matches!(tool_name, "shell_exec" | "shell_bg_start") {
         return None;
@@ -1110,12 +1153,9 @@ pub fn suggest_session_approval_scope(tool_name: &str, input: &Value) -> Option<
         return None;
     }
     let words = &parsed.segments[0].words;
-    let first = words.first()?;
-    if first.contains('=') {
-        return None;
-    }
-    let prog = first.rsplit('/').next().unwrap_or(first.as_str());
-    if !is_safe_scope_word(prog) || is_unscopeable_shell_program(prog) {
+    let prog = words.first()?.as_str();
+    // 绝不接受含路径分隔符（如 `./pytest`、`/tmp/evil/pytest`）或 `=` 赋值的首词
+    if prog.contains('/') || prog.contains('=') || !is_safe_scope_word(prog) {
         return None;
     }
 
@@ -1123,84 +1163,107 @@ pub fn suggest_session_approval_scope(tool_name: &str, input: &Value) -> Option<
     if matches!(prog, "npm" | "pnpm" | "yarn" | "bun")
         && words.get(1).map(String::as_str) == Some("run")
     {
-        let script = words.get(2)?;
-        if !is_safe_scope_word(script) {
+        let script = words.get(2)?.as_str();
+        if !is_safe_scope_word(script) || !scoped_arguments_safe(prog, Some("run"), &words[3..]) {
             return None;
         }
         return Some(format!("{prog} run {script} *"));
     }
 
-    // 常见多词子命令研发工具：按 `<prog> <subcmd> *` 精确收敛
-    if matches!(
-        prog,
-        "cargo"
-            | "git"
-            | "npm"
-            | "pnpm"
-            | "yarn"
-            | "bun"
-            | "go"
-            | "rustup"
-            | "uv"
-            | "poetry"
-            | "gh"
-    ) {
-        let sub = words.get(1)?;
-        if !is_safe_scope_word(sub) {
+    // 显式允许的二词子命令工具
+    if let Some(sub) = words.get(1).map(String::as_str)
+        && is_allowed_two_word_scope(prog, sub)
+    {
+        if !scoped_arguments_safe(prog, Some(sub), &words[2..]) {
             return None;
         }
         return Some(format!("{prog} {sub} *"));
     }
 
-    Some(format!("{prog} *"))
+    // 显式允许的单词研发测试/检查/格式化工具
+    if is_allowed_single_word_scope_program(prog) && scoped_arguments_safe(prog, None, &words[1..])
+    {
+        return Some(format!("{prog} *"));
+    }
+
+    None
 }
 
 fn is_safe_scope_word(word: &str) -> bool {
     !word.is_empty()
         && !word.starts_with('-')
+        && !word.contains('/')
         && word
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
 }
 
-fn is_unscopeable_shell_program(prog: &str) -> bool {
+fn is_allowed_two_word_scope(prog: &str, sub: &str) -> bool {
+    if !is_safe_scope_word(sub) {
+        return false;
+    }
+    match prog {
+        "cargo" => matches!(
+            sub,
+            "test" | "check" | "clippy" | "fmt" | "build" | "doc" | "bench" | "metadata" | "tree"
+        ),
+        "git" => matches!(
+            sub,
+            "status"
+                | "diff"
+                | "log"
+                | "show"
+                | "branch"
+                | "rev-parse"
+                | "ls-files"
+                | "blame"
+                | "grep"
+                | "add"
+                | "commit"
+                | "stash"
+                | "fetch"
+                | "pull"
+                | "switch"
+                | "tag"
+        ),
+        "npm" | "pnpm" | "yarn" | "bun" => matches!(
+            sub,
+            "test" | "lint" | "fmt" | "format" | "typecheck" | "build" | "check"
+        ),
+        "go" => matches!(
+            sub,
+            "test" | "vet" | "build" | "fmt" | "doc" | "list" | "mod"
+        ),
+        "rustup" => matches!(sub, "show" | "which" | "component" | "target"),
+        _ => false,
+    }
+}
+
+fn is_allowed_single_word_scope_program(prog: &str) -> bool {
     matches!(
         prog,
-        "sh" | "bash"
-            | "zsh"
-            | "fish"
-            | "dash"
-            | "ksh"
-            | "csh"
-            | "tcsh"
-            | "env"
-            | "sudo"
-            | "doas"
-            | "su"
-            | "eval"
-            | "exec"
-            | "command"
-            | "nohup"
-            | "xargs"
-            | "find"
-            | "awk"
-            | "sed"
-            | "perl"
-            | "python"
-            | "python3"
-            | "ruby"
-            | "node"
-            | "deno"
-            | "rm"
-            | "dd"
-            | "mkfs"
-            | "chmod"
-            | "chown"
-            | "curl"
-            | "wget"
-            | "ssh"
-            | "scp"
-            | "rsync"
+        "pytest"
+            | "vitest"
+            | "jest"
+            | "mocha"
+            | "ava"
+            | "rspec"
+            | "phpunit"
+            | "ruff"
+            | "eslint"
+            | "prettier"
+            | "biome"
+            | "tsc"
+            | "mypy"
+            | "pyright"
+            | "flake8"
+            | "black"
+            | "isort"
+            | "rustfmt"
+            | "gofmt"
+            | "golangci-lint"
+            | "shellcheck"
+            | "hadolint"
     )
 }
 
@@ -1209,15 +1272,140 @@ fn is_valid_session_approval_pattern(pattern: &str) -> bool {
         return false;
     }
     let prefix = pattern.strip_suffix(" *").unwrap_or(pattern).trim();
-    if prefix.is_empty() || prefix.contains('*') || prefix.contains('?') {
+    if prefix.is_empty() || prefix.contains('*') || prefix.contains('?') || prefix.contains('/') {
         return false;
     }
-    let mut words = prefix.split_ascii_whitespace();
-    let Some(first) = words.next() else {
-        return false;
-    };
-    let prog = first.rsplit('/').next().unwrap_or(first);
-    is_safe_scope_word(prog) && !is_unscopeable_shell_program(prog) && words.all(is_safe_scope_word)
+    let words: Vec<&str> = prefix.split_ascii_whitespace().collect();
+    match words.as_slice() {
+        [prog] => is_allowed_single_word_scope_program(prog),
+        [prog, sub] => is_allowed_two_word_scope(prog, sub),
+        [prog, "run", script]
+            if matches!(*prog, "npm" | "pnpm" | "yarn" | "bun") && is_safe_scope_word(script) =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
+fn scoped_arguments_safe(prog: &str, _subcmd: Option<&str>, rest: &[String]) -> bool {
+    for arg in rest {
+        // 统一拒绝波浪号展开、绝对路径与父目录穿越参数
+        if arg.starts_with('~')
+            || arg.starts_with('/')
+            || arg.contains("=~/")
+            || arg.contains("=/")
+            || contains_parent_path_traversal(arg)
+        {
+            return false;
+        }
+        if is_dangerous_scoped_arg(prog, arg) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_dangerous_scoped_arg(prog: &str, arg: &str) -> bool {
+    match prog {
+        "cargo" => matches_any_flag(
+            arg,
+            &[
+                "--config",
+                "-Z",
+                "--manifest-path",
+                "--target-dir",
+                "--config-path",
+            ],
+            &["-Z"],
+        ),
+        "git" => is_dangerous_git_scoped_arg(arg),
+        "go" => matches_any_flag(
+            arg,
+            &["-exec", "-toolexec", "-o", "-modfile", "-overlay"],
+            &[],
+        ),
+        "npm" | "pnpm" | "yarn" | "bun" => matches_any_flag(
+            arg,
+            &[
+                "--script-shell",
+                "--userconfig",
+                "--globalconfig",
+                "--registry",
+                "--prefix",
+                "-C",
+                "--dir",
+                "--cwd",
+            ],
+            &[],
+        ),
+        "pytest" => matches_any_flag(
+            arg,
+            &[
+                "-c",
+                "--config-file",
+                "--rootdir",
+                "--confcutdir",
+                "--basetemp",
+                "-o",
+                "--override-ini",
+                "-p",
+            ],
+            &[],
+        ),
+        "eslint" | "prettier" | "ruff" | "mypy" | "pyright" | "tsc" | "biome" => matches_any_flag(
+            arg,
+            &[
+                "-c",
+                "--config",
+                "--config-file",
+                "--plugin",
+                "--rulesdir",
+                "--resolve-plugins-relative-to",
+            ],
+            &[],
+        ),
+        _ => false,
+    }
+}
+
+fn matches_any_flag(arg: &str, flags: &[&str], short_prefixes: &[&str]) -> bool {
+    flags.iter().any(|f| {
+        arg == *f
+            || arg
+                .strip_prefix(f)
+                .is_some_and(|rest| rest.starts_with('='))
+    }) || short_prefixes.iter().any(|p| arg.starts_with(p))
+}
+
+fn is_dangerous_git_scoped_arg(arg: &str) -> bool {
+    matches_any_flag(
+        arg,
+        &[
+            "-c",
+            "--config-env",
+            "--output",
+            "--ext-diff",
+            "--exec",
+            "-x",
+            "--git-dir",
+            "--work-tree",
+            "--upload-pack",
+            "--no-verify",
+            "-D",
+            "-d",
+            "--delete",
+            "--force",
+            "-f",
+            "--force-with-lease",
+            "--no-index",
+            "--textconv",
+            "--exec-path",
+            "--namespace",
+        ],
+        &["-c", "-x"],
+    ) || arg.contains(":/")
+        || arg.contains(":..")
 }
 
 fn matches_session_approval_pattern(ctx: &PolicyContext<'_>, pattern: &str) -> bool {
@@ -1225,6 +1413,9 @@ fn matches_session_approval_pattern(ctx: &PolicyContext<'_>, pattern: &str) -> b
         return false;
     }
     if ctx.input.get("allow_network").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
+    if !is_valid_session_approval_pattern(pattern) {
         return false;
     }
     let Some(raw_cmd) = ctx.input.get("command").and_then(Value::as_str) else {
@@ -1238,26 +1429,32 @@ fn matches_session_approval_pattern(ctx: &PolicyContext<'_>, pattern: &str) -> b
     let Some(first) = words.first() else {
         return false;
     };
-    if first.contains('=') {
+    if first.contains('/') || first.contains('=') {
         return false;
     }
-    let mut normalized_words = Vec::with_capacity(words.len());
-    let prog = if pattern.contains('/') {
-        first.as_str()
-    } else {
-        first.rsplit('/').next().unwrap_or(first.as_str())
-    };
-    normalized_words.push(prog);
-    for w in &words[1..] {
-        normalized_words.push(w.as_str());
-    }
-    let canonical = normalized_words.join(" ");
 
-    if let Some(prefix) = pattern.strip_suffix(" *") {
-        matches_command_prefix(&canonical, prefix)
-    } else {
-        canonical == pattern
+    // 严格按词法 token 切片比较，绝不拼接空格字符串（防止带空格参数导致词边界伪造）
+    let (prefix_str, allow_extra) = match pattern.strip_suffix(" *") {
+        Some(prefix) => (prefix, true),
+        None => (pattern, false),
+    };
+    let prefix_words: Vec<&str> = prefix_str.split_ascii_whitespace().collect();
+    if prefix_words.is_empty() || words.len() < prefix_words.len() {
+        return false;
     }
+    if !allow_extra && words.len() != prefix_words.len() {
+        return false;
+    }
+    if !prefix_words
+        .iter()
+        .zip(words.iter())
+        .all(|(p, w)| w.as_str() == *p)
+    {
+        return false;
+    }
+
+    let subcmd = prefix_words.get(1).copied();
+    scoped_arguments_safe(first.as_str(), subcmd, &words[prefix_words.len()..])
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1275,6 +1472,8 @@ struct ParsedShellCommand {
     has_quotes: bool,
     has_unclosed_quote: bool,
     has_non_ascii_ws: bool,
+    has_comment: bool,
+    has_glob_or_tilde: bool,
 }
 
 impl ParsedShellCommand {
@@ -1286,6 +1485,8 @@ impl ParsedShellCommand {
             && !self.has_expansion_or_subshell
             && !self.has_unclosed_quote
             && !self.has_non_ascii_ws
+            && !self.has_comment
+            && !self.has_glob_or_tilde
     }
 
     fn is_simple_unquoted_literal(&self) -> bool {
@@ -1293,9 +1494,14 @@ impl ParsedShellCommand {
     }
 }
 
-/// 零依赖轻量 POSIX Shell 词法切分器：识别单双引号、转义、复合命令分隔符、重定向与展开语法。
-#[allow(clippy::too_many_lines)]
+/// 零依赖轻量 POSIX Shell 词法切分器：识别单双引号、转义与行续接、注释、复合命令/子壳边界、
+/// 重定向（跳过目标词并剔除 fd 数字）、通配符/波浪号与展开语法。
 fn tokenize_shell_command(raw: &str) -> ParsedShellCommand {
+    tokenize_shell_command_depth(raw, 0)
+}
+
+#[allow(clippy::too_many_lines)]
+fn tokenize_shell_command_depth(raw: &str, depth: u8) -> ParsedShellCommand {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum QuoteState {
         None,
@@ -1307,13 +1513,25 @@ fn tokenize_shell_command(raw: &str) -> ParsedShellCommand {
     let mut current_words: Vec<String> = Vec::new();
     let mut current_word = String::new();
     let mut in_word = false;
+    let mut word_quoted = false;
+    let mut skip_next_word = false;
     let mut quote = QuoteState::None;
     let mut chars = raw.chars().peekable();
 
-    let flush_word = |words: &mut Vec<String>, word: &mut String, flag: &mut bool| {
+    let flush_word = |words: &mut Vec<String>,
+                      word: &mut String,
+                      flag: &mut bool,
+                      quoted: &mut bool,
+                      skip: &mut bool| {
         if *flag {
-            words.push(std::mem::take(word));
+            let taken = std::mem::take(word);
+            if *skip {
+                *skip = false;
+            } else {
+                words.push(taken);
+            }
             *flag = false;
+            *quoted = false;
         }
     };
     let flush_segment = |segments: &mut Vec<ShellTokenSegment>, words: &mut Vec<String>| {
@@ -1336,65 +1554,235 @@ fn tokenize_shell_command(raw: &str) -> ParsedShellCommand {
             QuoteState::Double => match ch {
                 '"' => quote = QuoteState::None,
                 '\\' => {
-                    if let Some(next) = chars.next() {
-                        current_word.push(next);
+                    if chars.peek() == Some(&'\n') {
+                        let _ = chars.next();
+                    } else if chars.peek() == Some(&'\r') {
+                        let _ = chars.next();
+                        if chars.peek() == Some(&'\n') {
+                            let _ = chars.next();
+                        }
+                    } else if let Some(next) = chars.next() {
+                        if matches!(next, '$' | '`' | '"' | '\\') {
+                            current_word.push(next);
+                        } else {
+                            current_word.push('\\');
+                            current_word.push(next);
+                        }
                     }
                 }
-                '$' | '`' => {
+                '$' => {
                     out.has_expansion_or_subshell = true;
-                    current_word.push(ch);
+                    if chars.peek() == Some(&'(') {
+                        let _ = chars.next();
+                        let inner = consume_balanced_parens(&mut chars);
+                        current_word.push_str("$(");
+                        current_word.push_str(&inner);
+                        current_word.push(')');
+                        if depth < MAX_SHELL_EVAL_DEPTH && !inner.trim().is_empty() {
+                            out.segments
+                                .extend(tokenize_shell_command_depth(&inner, depth + 1).segments);
+                        }
+                    } else {
+                        current_word.push('$');
+                    }
+                }
+                '`' => {
+                    out.has_expansion_or_subshell = true;
+                    let inner = consume_backtick_inner(&mut chars);
+                    current_word.push('`');
+                    current_word.push_str(&inner);
+                    current_word.push('`');
+                    if depth < MAX_SHELL_EVAL_DEPTH && !inner.trim().is_empty() {
+                        out.segments
+                            .extend(tokenize_shell_command_depth(&inner, depth + 1).segments);
+                    }
                 }
                 _ => current_word.push(ch),
             },
             QuoteState::None => match ch {
+                '#' if !in_word => {
+                    out.has_comment = true;
+                    skip_next_word = false;
+                    for c in chars.by_ref() {
+                        if c == '\n' {
+                            flush_segment(&mut out.segments, &mut current_words);
+                            out.has_control_operators = true;
+                            break;
+                        }
+                    }
+                }
                 '\'' => {
                     out.has_quotes = true;
+                    word_quoted = true;
                     in_word = true;
                     quote = QuoteState::Single;
                 }
                 '"' => {
                     out.has_quotes = true;
+                    word_quoted = true;
                     in_word = true;
                     quote = QuoteState::Double;
                 }
                 '\\' => {
                     out.has_quotes = true;
-                    in_word = true;
-                    if let Some(next) = chars.next() {
-                        current_word.push(next);
+                    if chars.peek() == Some(&'\n') {
+                        let _ = chars.next();
+                    } else if chars.peek() == Some(&'\r') {
+                        let _ = chars.next();
+                        if chars.peek() == Some(&'\n') {
+                            let _ = chars.next();
+                        }
+                    } else {
+                        word_quoted = true;
+                        in_word = true;
+                        if let Some(next) = chars.next() {
+                            current_word.push(next);
+                        }
                     }
                 }
                 ' ' | '\t' => {
-                    flush_word(&mut current_words, &mut current_word, &mut in_word);
+                    flush_word(
+                        &mut current_words,
+                        &mut current_word,
+                        &mut in_word,
+                        &mut word_quoted,
+                        &mut skip_next_word,
+                    );
                 }
                 '\n' | '\r' | ';' => {
-                    flush_word(&mut current_words, &mut current_word, &mut in_word);
+                    flush_word(
+                        &mut current_words,
+                        &mut current_word,
+                        &mut in_word,
+                        &mut word_quoted,
+                        &mut skip_next_word,
+                    );
                     flush_segment(&mut out.segments, &mut current_words);
+                    skip_next_word = false;
                     out.has_control_operators = true;
                 }
                 '|' | '&' => {
-                    flush_word(&mut current_words, &mut current_word, &mut in_word);
+                    flush_word(
+                        &mut current_words,
+                        &mut current_word,
+                        &mut in_word,
+                        &mut word_quoted,
+                        &mut skip_next_word,
+                    );
                     flush_segment(&mut out.segments, &mut current_words);
+                    skip_next_word = false;
                     out.has_control_operators = true;
                     if chars.peek() == Some(&ch) {
                         let _ = chars.next();
                     }
                 }
                 '>' | '<' => {
-                    flush_word(&mut current_words, &mut current_word, &mut in_word);
-                    out.has_redirection = true;
-                    if chars.peek() == Some(&ch) || chars.peek() == Some(&'&') {
+                    if chars.peek() == Some(&'(') {
                         let _ = chars.next();
+                        flush_word(
+                            &mut current_words,
+                            &mut current_word,
+                            &mut in_word,
+                            &mut word_quoted,
+                            &mut skip_next_word,
+                        );
+                        flush_segment(&mut out.segments, &mut current_words);
+                        skip_next_word = false;
+                        out.has_redirection = true;
+                        out.has_expansion_or_subshell = true;
+                    } else {
+                        // 丢弃紧贴重定向符前的数字文件描述符（如 `2>/dev/null` 中的 `2`）
+                        if in_word
+                            && !word_quoted
+                            && !current_word.is_empty()
+                            && current_word.bytes().all(|b| b.is_ascii_digit())
+                        {
+                            current_word.clear();
+                            in_word = false;
+                        } else {
+                            flush_word(
+                                &mut current_words,
+                                &mut current_word,
+                                &mut in_word,
+                                &mut word_quoted,
+                                &mut skip_next_word,
+                            );
+                        }
+                        out.has_redirection = true;
+                        if ch == '<' && chars.peek() == Some(&'<') {
+                            let _ = chars.next();
+                            if matches!(chars.peek(), Some(&'<' | &'-')) {
+                                let _ = chars.next();
+                            }
+                        } else if matches!(chars.peek(), Some(&'&' | &'|' | &'>'))
+                            || chars.peek() == Some(&ch)
+                        {
+                            let _ = chars.next();
+                        }
+                        skip_next_word = true;
                     }
                 }
-                '$' | '`' | '(' | ')' | '{' | '}' => {
+                '(' | ')' | '{' | '}' | '`' => {
+                    flush_word(
+                        &mut current_words,
+                        &mut current_word,
+                        &mut in_word,
+                        &mut word_quoted,
+                        &mut skip_next_word,
+                    );
+                    flush_segment(&mut out.segments, &mut current_words);
+                    skip_next_word = false;
                     out.has_expansion_or_subshell = true;
+                }
+                '$' => {
+                    out.has_expansion_or_subshell = true;
+                    if chars.peek() == Some(&'(') {
+                        let _ = chars.next();
+                        flush_word(
+                            &mut current_words,
+                            &mut current_word,
+                            &mut in_word,
+                            &mut word_quoted,
+                            &mut skip_next_word,
+                        );
+                        flush_segment(&mut out.segments, &mut current_words);
+                        skip_next_word = false;
+                    } else if chars.peek() == Some(&'{') {
+                        let _ = chars.next();
+                        in_word = true;
+                        current_word.push_str("${");
+                        for inner_ch in chars.by_ref() {
+                            current_word.push(inner_ch);
+                            if inner_ch == '}' {
+                                break;
+                            }
+                        }
+                    } else {
+                        in_word = true;
+                        current_word.push('$');
+                    }
+                }
+                '*' | '?' | '[' | ']' => {
+                    out.has_glob_or_tilde = true;
                     in_word = true;
                     current_word.push(ch);
                 }
+                '~' => {
+                    if !in_word || current_word.ends_with('=') {
+                        out.has_glob_or_tilde = true;
+                    }
+                    in_word = true;
+                    current_word.push('~');
+                }
                 c if c.is_whitespace() => {
                     out.has_non_ascii_ws = true;
-                    flush_word(&mut current_words, &mut current_word, &mut in_word);
+                    flush_word(
+                        &mut current_words,
+                        &mut current_word,
+                        &mut in_word,
+                        &mut word_quoted,
+                        &mut skip_next_word,
+                    );
                 }
                 c => {
                     in_word = true;
@@ -1407,23 +1795,81 @@ fn tokenize_shell_command(raw: &str) -> ParsedShellCommand {
     if quote != QuoteState::None {
         out.has_unclosed_quote = true;
     }
-    flush_word(&mut current_words, &mut current_word, &mut in_word);
+    flush_word(
+        &mut current_words,
+        &mut current_word,
+        &mut in_word,
+        &mut word_quoted,
+        &mut skip_next_word,
+    );
     flush_segment(&mut out.segments, &mut current_words);
     out
 }
 
+fn consume_balanced_parens(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
+    let mut inner = String::new();
+    let mut depth = 1usize;
+    for c in chars.by_ref() {
+        match c {
+            '(' => {
+                depth += 1;
+                inner.push(c);
+            }
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+                inner.push(c);
+            }
+            _ => inner.push(c),
+        }
+    }
+    inner
+}
+
+fn consume_backtick_inner(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
+    let mut inner = String::new();
+    while let Some(c) = chars.next() {
+        if c == '`' {
+            break;
+        }
+        if c == '\\'
+            && let Some(next) = chars.next()
+        {
+            if matches!(next, '$' | '`' | '\\') {
+                inner.push(next);
+            } else {
+                inner.push('\\');
+                inner.push(next);
+            }
+            continue;
+        }
+        inner.push(c);
+    }
+    inner
+}
+
 fn detect_destructive_shell_command(parsed: &ParsedShellCommand) -> Option<String> {
+    detect_destructive_shell_command_depth(parsed, 0)
+}
+
+fn detect_destructive_shell_command_depth(
+    parsed: &ParsedShellCommand,
+    depth: u8,
+) -> Option<String> {
     for segment in &parsed.segments {
-        if let Some(reason) = detect_destructive_segment(&segment.words) {
+        if let Some(reason) = detect_destructive_segment(&segment.words, depth) {
             return Some(reason);
         }
     }
     None
 }
 
-fn detect_destructive_segment(words: &[String]) -> Option<String> {
+#[allow(clippy::too_many_lines)]
+fn detect_destructive_segment(words: &[String], depth: u8) -> Option<String> {
     let mut idx = 0usize;
-    // 剥离前置 `KEY=VALUE` 环境变量赋值与常见执行包装器（`env`、`sudo`、`command`、`nohup`）
+    // 剥离前置 `KEY=VALUE` 环境变量赋值、Shell 控制关键字与常见执行包装器
     while idx < words.len() {
         let w = words[idx].as_str();
         if is_env_assignment(w) {
@@ -1431,17 +1877,199 @@ fn detect_destructive_segment(words: &[String]) -> Option<String> {
             continue;
         }
         let base = w.rsplit('/').next().unwrap_or(w);
-        if matches!(base, "env" | "command" | "nohup" | "sudo" | "doas") {
+        if matches!(
+            base,
+            "if" | "then"
+                | "elif"
+                | "else"
+                | "do"
+                | "while"
+                | "until"
+                | "!"
+                | "builtin"
+                | "nohup"
+                | "setsid"
+        ) {
+            idx += 1;
+            continue;
+        }
+        if base == "time" {
+            idx += 1;
+            while idx < words.len() && words[idx] == "-p" {
+                idx += 1;
+            }
+            continue;
+        }
+        if base == "command" {
             idx += 1;
             while idx < words.len() && words[idx].starts_with('-') {
+                let is_end = words[idx] == "--";
+                idx += 1;
+                if is_end {
+                    break;
+                }
+            }
+            continue;
+        }
+        if base == "exec" {
+            idx += 1;
+            while idx < words.len() && words[idx].starts_with('-') {
+                let flag = words[idx].as_str();
+                idx += 1;
+                if flag == "--" {
+                    break;
+                }
+                if flag == "-a" && idx < words.len() {
+                    idx += 1;
+                }
+            }
+            continue;
+        }
+        if base == "env" {
+            idx += 1;
+            while idx < words.len() {
+                let arg = words[idx].as_str();
+                if arg == "--" {
+                    idx += 1;
+                    break;
+                }
+                if matches!(arg, "-S" | "--split-string") {
+                    idx += 1;
+                    if let Some(script) = words.get(idx) {
+                        if depth < MAX_SHELL_EVAL_DEPTH {
+                            let sub = tokenize_shell_command_depth(script, depth + 1);
+                            if let Some(reason) =
+                                detect_destructive_shell_command_depth(&sub, depth + 1)
+                            {
+                                return Some(reason);
+                            }
+                        }
+                        idx += 1;
+                    }
+                    continue;
+                }
+                if matches!(arg, "-u" | "--unset" | "-C" | "--chdir" | "-P" | "-a") {
+                    idx = (idx + 2).min(words.len());
+                    continue;
+                }
+                if arg.starts_with('-') || is_env_assignment(arg) {
+                    idx += 1;
+                    continue;
+                }
+                break;
+            }
+            continue;
+        }
+        if matches!(base, "sudo" | "doas") {
+            idx += 1;
+            while idx < words.len() {
+                let arg = words[idx].as_str();
+                if arg == "--" {
+                    idx += 1;
+                    break;
+                }
+                if matches!(
+                    arg,
+                    "-u" | "--user"
+                        | "-g"
+                        | "--group"
+                        | "-C"
+                        | "--close-from"
+                        | "-D"
+                        | "--chdir"
+                        | "-h"
+                        | "--host"
+                        | "-p"
+                        | "--prompt"
+                        | "-R"
+                        | "--chroot"
+                        | "-T"
+                        | "--command-timeout"
+                        | "-r"
+                        | "--role"
+                        | "-t"
+                        | "--type"
+                        | "-a"
+                        | "-c"
+                ) {
+                    idx = (idx + 2).min(words.len());
+                    continue;
+                }
+                if arg.starts_with('-') || is_env_assignment(arg) {
+                    idx += 1;
+                    continue;
+                }
+                break;
+            }
+            continue;
+        }
+        if matches!(base, "nice" | "ionice" | "stdbuf") {
+            idx += 1;
+            while idx < words.len() && words[idx].starts_with('-') {
+                let arg = words[idx].as_str();
+                idx += 1;
+                if arg == "--" {
+                    break;
+                }
+                let takes_val = match base {
+                    "nice" => matches!(arg, "-n" | "--adjustment"),
+                    "ionice" => matches!(
+                        arg,
+                        "-c" | "--class" | "-n" | "--classdata" | "-p" | "-P" | "-u"
+                    ),
+                    "stdbuf" => {
+                        matches!(arg, "-i" | "--input" | "-o" | "--output" | "-e" | "--error")
+                    }
+                    _ => false,
+                };
+                if takes_val && idx < words.len() {
+                    idx += 1;
+                }
+            }
+            continue;
+        }
+        if base == "timeout" {
+            idx += 1;
+            while idx < words.len() && words[idx].starts_with('-') {
+                let arg = words[idx].as_str();
+                idx += 1;
+                if arg == "--" {
+                    break;
+                }
+                if matches!(arg, "-k" | "--kill-after" | "-s" | "--signal") && idx < words.len() {
+                    idx += 1;
+                }
+            }
+            // 跳过 timeout 的时长位置参数
+            if idx < words.len() {
                 idx += 1;
             }
             continue;
         }
         break;
     }
+
     let cmd = words.get(idx)?.as_str();
     let base = cmd.rsplit('/').next().unwrap_or(cmd);
+
+    // 递归检查 `eval <args>` 与 `sh`/`bash`/`zsh`/`dash`/`ksh -c <script>` 内部载荷
+    if depth < MAX_SHELL_EVAL_DEPTH {
+        if base == "eval" && idx + 1 < words.len() {
+            let joined = words[idx + 1..].join(" ");
+            let sub = tokenize_shell_command_depth(&joined, depth + 1);
+            if let Some(reason) = detect_destructive_shell_command_depth(&sub, depth + 1) {
+                return Some(reason);
+            }
+        } else if matches!(base, "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash")
+            && let Some(script) = extract_shell_c_script(&words[idx + 1..])
+        {
+            let sub = tokenize_shell_command_depth(script, depth + 1);
+            if let Some(reason) = detect_destructive_shell_command_depth(&sub, depth + 1) {
+                return Some(reason);
+            }
+        }
+    }
+
     if base == "mkfs" || base.starts_with("mkfs.") {
         return Some(format!(
             "destructive filesystem command '{base}' is blocked"
@@ -1463,7 +2091,9 @@ fn detect_destructive_segment(words: &[String]) -> Option<String> {
         if !end_of_flags && arg.starts_with("--") {
             match arg.as_str() {
                 "--recursive" => recursive = true,
-                "--force" => force = true,
+                "--force" | "--interactive=never" | "--interactive=no" | "--interactive=none" => {
+                    force = true;
+                }
                 _ => {}
             }
             continue;
@@ -1494,6 +2124,31 @@ fn detect_destructive_segment(words: &[String]) -> Option<String> {
     None
 }
 
+fn extract_shell_c_script(args: &[String]) -> Option<&str> {
+    let mut saw_c = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            i += 1;
+            break;
+        }
+        if arg == "-o" || arg == "+o" {
+            i = (i + 2).min(args.len());
+            continue;
+        }
+        if arg.starts_with('-') && arg.len() > 1 {
+            if arg == "-c" || (!arg.starts_with("--") && arg[1..].contains('c')) {
+                saw_c = true;
+            }
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    saw_c.then(|| args.get(i).map(String::as_str)).flatten()
+}
+
 fn is_env_assignment(word: &str) -> bool {
     let Some((key, _)) = word.split_once('=') else {
         return false;
@@ -1508,19 +2163,66 @@ fn is_root_or_home_rm_target(raw: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    if trimmed.bytes().all(|b| b == b'/') {
-        return true;
+
+    for home_prefix in ["~", "$HOME", "${HOME}"] {
+        if trimmed == home_prefix {
+            return true;
+        }
+        if let Some(rest) = trimmed.strip_prefix(home_prefix)
+            && rest.starts_with('/')
+        {
+            let mut stack: Vec<&str> = Vec::new();
+            let mut escaped_above = false;
+            for seg in rest.split('/') {
+                match seg {
+                    "" | "." => {}
+                    ".." => {
+                        if stack.pop().is_none() {
+                            escaped_above = true;
+                        }
+                    }
+                    other => stack.push(other),
+                }
+            }
+            return escaped_above || stack.is_empty() || stack.as_slice() == ["*"];
+        }
     }
-    let normalized = trimmed.trim_end_matches('/');
-    matches!(
-        normalized,
-        "" | "/*" | "/." | "~" | "~/*" | "$HOME" | "${HOME}" | "$HOME/*" | "${HOME}/*"
-    )
+
+    if trimmed.starts_with('/') {
+        let mut stack: Vec<&str> = Vec::new();
+        for seg in trimmed.split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    let _ = stack.pop();
+                }
+                other => stack.push(other),
+            }
+        }
+        return stack.is_empty() || stack.as_slice() == ["*"];
+    }
+
+    false
+}
+
+fn contains_parent_path_traversal(arg: &str) -> bool {
+    arg == ".."
+        || arg.starts_with("../")
+        || arg.ends_with("/..")
+        || arg.contains("/../")
+        || arg.starts_with("..\\")
+        || arg.ends_with("\\..")
+        || arg.contains("\\..\\")
 }
 
 fn is_safe_git_ref_or_path(arg: &str) -> bool {
     !arg.is_empty()
         && !arg.starts_with('-')
+        && !arg.starts_with('/')
+        && !arg.starts_with('~')
+        && !contains_parent_path_traversal(arg)
+        && !arg.contains(":/")
+        && !arg.contains(":..")
         && arg.bytes().all(|b| {
             b.is_ascii_alphanumeric()
                 || matches!(
@@ -1533,6 +2235,8 @@ fn is_safe_git_ref_or_path(arg: &str) -> bool {
 fn is_safe_cargo_filter(arg: &str) -> bool {
     !arg.is_empty()
         && !arg.starts_with('-')
+        && !arg.starts_with('/')
+        && !contains_parent_path_traversal(arg)
         && arg
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':' | b'/'))
@@ -2344,6 +3048,171 @@ mod tests {
                 matches!(eval.decision, PolicyDecision::Ask { .. }),
                 "expected Ask for {still_ask}"
             );
+        }
+    }
+
+    #[test]
+    fn adversarial_shell_lexer_and_scoped_approval_hardening() {
+        let mut engine = PolicyEngine::safe_defaults();
+        engine.prepend_policy(Arc::new(ShellPrefixPolicy::safe_dev_defaults()));
+        let shell_spec = spec("shell_exec", CapabilityKind::ProcessExec);
+
+        // 1. 各类绕过型毁灭性命令必须全部 HardDeny
+        for destructive in [
+            "echo # 'comment\nrm -rf /",
+            "r\\\nm -rf /",
+            "sudo -u root rm -rf /",
+            "env -u FOO -C / rm -rf /",
+            "nice -n 5 rm -rf /",
+            "timeout 10 rm -rf /",
+            "(rm -rfv /)",
+            "{ rm -rfv /; }",
+            "echo $(rm -rfv /)",
+            "echo \"$(rm -rfv /)\"",
+            "cat <(rm -rfv /)",
+            ">/dev/null rm -rf /",
+            "2>/dev/null rm -rf /",
+            "bash -c 'rm -rf /'",
+            "sh -ec 'rm -rf ~'",
+            "eval rm -rf /",
+            "rm --interactive=never -r /",
+            "rm -rf /tmp/..",
+            "rm -rf /./.",
+            "rm -rf //*",
+            "rm -rf ~/.",
+            "rm -rf ~/..",
+            "rm -rf $HOME/.",
+            "rm -rf ${HOME}/foo/..",
+        ] {
+            let eval = engine.evaluate(&ctx(&shell_spec, &json!({"command": destructive}), false));
+            assert_eq!(eval.matched_policy, "shell-prefix", "on {destructive}");
+            assert!(
+                matches!(eval.decision, PolicyDecision::Deny { .. }),
+                "expected HardDeny for {destructive:?}, got {eval:?}"
+            );
+        }
+
+        // 2. `--no-sandbox` 时 cargo 命令绝不自动放行（build.rs 风险）
+        let no_sandbox_ctx = PolicyContext {
+            session_id: SessionId::new(),
+            workspace_root: Path::new("/workspace"),
+            spec: &shell_spec,
+            input: &json!({"command": "cargo test --workspace"}),
+            is_subagent: false,
+            sandbox_enabled: false,
+        };
+        assert!(matches!(
+            engine.evaluate(&no_sandbox_ctx).decision,
+            PolicyDecision::Ask { .. }
+        ));
+
+        // 3. `git diff` 绝对路径与父目录穿越参数不得自动放行，但保留 `main..HEAD` 范围语法
+        for unsafe_git in [
+            "git diff /etc/hosts /dev/null",
+            "git diff ~/.ssh/id_rsa",
+            "git diff ../secret.txt",
+            "git status # comment",
+            "git diff src/*.rs",
+        ] {
+            let eval = engine.evaluate(&ctx(&shell_spec, &json!({"command": unsafe_git}), false));
+            assert!(
+                matches!(eval.decision, PolicyDecision::Ask { .. }),
+                "expected Ask for {unsafe_git}"
+            );
+        }
+        assert_eq!(
+            engine
+                .evaluate(&ctx(
+                    &shell_spec,
+                    &json!({"command": "git diff main..HEAD"}),
+                    false
+                ))
+                .decision,
+            PolicyDecision::Allow
+        );
+
+        // 4. 细粒度作用域审批：显式白名单、拒绝路径前缀/词边界拼接与危险参数
+        for unscopeable in [
+            "./pytest tests/",
+            "/tmp/evil/pytest tests/",
+            "git config core.sshCommand evil",
+            "git push origin main",
+            "git reset --hard HEAD~1",
+            "timeout 10 pytest",
+            "make test",
+            "tar xf archive.tar",
+            "cargo test --config evil.toml",
+            "git diff --output=.env",
+            "git diff /etc/hosts /dev/null",
+            "pytest tests/*.py",
+            "pytest ~/secret",
+            "cargo test # comment",
+        ] {
+            assert_eq!(
+                suggest_session_approval_scope("shell_exec", &json!({"command": unscopeable})),
+                None,
+                "expected None scope for {unscopeable}"
+            );
+        }
+
+        assert!(!engine.approve_pattern_for_session("shell_exec", "timeout *"));
+        assert!(!engine.approve_pattern_for_session("shell_exec", "git config *"));
+        assert!(!engine.approve_pattern_for_session("shell_exec", "./pytest *"));
+        assert!(engine.approve_pattern_for_session("shell_exec", "cargo test *"));
+        assert!(engine.approve_pattern_for_session("shell_exec", "git diff *"));
+        assert!(engine.approve_pattern_for_session("shell_exec", "pytest *"));
+
+        for blocked_by_scope in [
+            "./pytest tests/",
+            "cargo test --config evil.toml",
+            "cargo test --manifest-path ../Cargo.toml",
+            "git diff --output=.env",
+            "git diff /etc/hosts /dev/null",
+            "git diff -c core.pager=sh",
+            "pytest -c evil.ini",
+            "pytest ../outside.py",
+        ] {
+            let eval = engine.evaluate(&ctx(
+                &shell_spec,
+                &json!({"command": blocked_by_scope}),
+                false,
+            ));
+            assert!(
+                matches!(eval.decision, PolicyDecision::Ask { .. }),
+                "expected Ask for {blocked_by_scope}, got {eval:?}"
+            );
+        }
+
+        // 5. `.cargo/config.toml` 硬保护与悬空软链接尾部 `/` / `/.` 防绕过
+        let write_spec = spec("write_file", CapabilityKind::FsWrite);
+        for protected in [
+            ".cargo/config",
+            ".cargo/config.toml",
+            "sub/.cargo/config.toml",
+        ] {
+            let eval = engine.evaluate(&ctx(&write_spec, &json!({"path": protected}), false));
+            assert_eq!(eval.matched_policy, "protected-paths", "{protected}");
+            assert!(matches!(eval.decision, PolicyDecision::Deny { .. }));
+        }
+
+        #[cfg(unix)]
+        {
+            let ws = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(ws.path().join(".env"), ws.path().join("dangling_env"))
+                .unwrap();
+            for path in ["dangling_env/", "dangling_env/."] {
+                let pctx = PolicyContext {
+                    session_id: SessionId::new(),
+                    workspace_root: ws.path(),
+                    spec: &write_spec,
+                    input: &json!({ "path": path }),
+                    is_subagent: false,
+                    sandbox_enabled: true,
+                };
+                let eval = engine.evaluate(&pctx);
+                assert_eq!(eval.matched_policy, "protected-paths", "failed on {path}");
+                assert!(matches!(eval.decision, PolicyDecision::Deny { .. }));
+            }
         }
     }
 }

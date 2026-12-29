@@ -125,9 +125,13 @@ pub async fn discover_gateway_model(
         return Ok(None);
     };
     let url = endpoint(base, "models")?;
-    let client = reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(3))
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(reqwest::redirect::Policy::none());
+    if crate::http::is_loopback_url(&url) {
+        builder = builder.no_proxy();
+    }
+    let client = builder
         .build()
         .map_err(|err| crate::http::map_reqwest_error(&err))?;
     let mut req = client.get(url);
@@ -281,13 +285,6 @@ fn parse_anthropic_discovered_models(
         .collect()
 }
 
-fn is_loopback_url(url: &Url) -> bool {
-    matches!(
-        url.host_str().map(str::to_ascii_lowercase).as_deref(),
-        Some("localhost" | "127.0.0.1" | "::1" | "[::1]")
-    )
-}
-
 /// 探测指定提供商或自定义网关的连通性与鉴权状态，并在支持时解析远端 `/models` 目录。
 pub async fn probe_provider_connection(
     protocol: WireProtocol,
@@ -310,7 +307,7 @@ pub async fn probe_provider_connection(
     let mut builder = reqwest::Client::builder()
         .timeout(PROBE_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none());
-    if is_loopback_url(&url) {
+    if crate::http::is_loopback_url(&url) {
         builder = builder.no_proxy();
     }
     let client = match builder.build() {
@@ -319,12 +316,19 @@ pub async fn probe_provider_connection(
     };
 
     let cleaned_key = api_key.map(str::trim).filter(|k| !k.is_empty());
+    // 与 config.rs / catalog.rs 保持一致：Anthropic 协议不支持无密钥运行
+    if protocol == WireProtocol::AnthropicMessages && cleaned_key.is_none() {
+        return probe_fail(
+            elapsed_ms(),
+            "Anthropic protocol requires an API key".to_owned(),
+        );
+    }
+    let is_deepseek =
+        provider_id.eq_ignore_ascii_case("deepseek") || crate::http::is_deepseek_base_url(base_url);
     let send_probe = |anthropic_legacy: bool| {
         let mut req = client.get(url.clone());
         req = match protocol {
             WireProtocol::AnthropicMessages => {
-                let is_deepseek = provider_id.eq_ignore_ascii_case("deepseek")
-                    || base_url.to_ascii_lowercase().contains("deepseek.com");
                 if is_deepseek {
                     let b = req.header("anthropic-version", "2023-06-01");
                     if let Some(key) = cleaned_key {
@@ -368,14 +372,14 @@ pub async fn probe_provider_connection(
             );
         }
     };
-    // 兼容传统 2023-06-01 + x-api-key 的 Anthropic 端点或网关：当新版头返回 400/401/403 时自动降级重试一次。
+    // 兼容传统 2023-06-01 + x-api-key 的 Anthropic 端点：仅当降级响应为 2xx 时才替换，
+    // 绝不允许将 401/403 无效密钥响应替换为 404（后者会被视为可达）。
     if protocol == WireProtocol::AnthropicMessages
         && cleaned_key.is_some()
-        && !provider_id.eq_ignore_ascii_case("deepseek")
-        && !base_url.to_ascii_lowercase().contains("deepseek.com")
+        && !is_deepseek
         && matches!(resp.status().as_u16(), 400 | 401 | 403)
         && let Ok(fallback) = send_probe(true).await
-        && (fallback.status().is_success() || fallback.status().as_u16() == 404)
+        && fallback.status().is_success()
     {
         resp = fallback;
     }
@@ -731,5 +735,47 @@ mod tests {
             legacy_res.discovered_models[0].model_id,
             "claude-3-7-sonnet"
         );
+
+        // 401 -> legacy 404 不得误报为 ok=true（仍保留原始 401 拒绝结果）
+        let reject_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let reject_addr = reject_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for idx in 0..2 {
+                let (mut stream, _) = reject_listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await.unwrap();
+                let (status, body) = if idx == 0 {
+                    ("401 Unauthorized", r#"{"error":"invalid api key"}"#)
+                } else {
+                    ("404 Not Found", r#"{"error":"not found"}"#)
+                };
+                let raw = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(raw.as_bytes()).await.unwrap();
+                stream.shutdown().await.unwrap();
+            }
+        });
+        let reject_res = probe_provider_connection(
+            WireProtocol::AnthropicMessages,
+            "anthropic",
+            &format!("http://{reject_addr}"),
+            Some("sk-bad"),
+        )
+        .await;
+        assert!(!reject_res.ok, "401 must not turn into ok via 404 fallback");
+        assert!(reject_res.message.contains("401"), "{}", reject_res.message);
+
+        // 无密钥 Anthropic 探测直接失败（与 config.rs / catalog.rs 一致）
+        let keyless_ant = probe_provider_connection(
+            WireProtocol::AnthropicMessages,
+            "anthropic",
+            &format!("http://{reject_addr}"),
+            None,
+        )
+        .await;
+        assert!(!keyless_ant.ok);
+        assert!(keyless_ant.message.contains("requires an API key"));
     }
 }

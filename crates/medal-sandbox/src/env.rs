@@ -44,6 +44,9 @@ pub const DEFAULT_SCRUBBED_ENV_VARS: &[&str] = &[
 /// 按后缀保守识别的敏感密钥变量尾缀（不误伤常规构建变量）。
 const DEFAULT_SCRUBBED_ENV_SUFFIXES: &[&str] = &["_API_KEY", "_SECRET_KEY", "_SECRET_ACCESS_KEY"];
 
+/// 当 `allow_network == false` 时需要剥离的代理环境变量（防通过本机 Loopback 代理逃逸联网）。
+const PROXY_ENV_VARS: &[&str] = &["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"];
+
 /// 默认拒绝沙箱子进程读取的宿主机 `$HOME` 相对敏感路径（目录或单文件）。
 const DEFAULT_HOME_DENIED_READ_RELPATHS: &[&str] = &[
     ".ssh",
@@ -99,19 +102,41 @@ pub fn should_scrub_env_var(
     policy: &SandboxEnvPolicy,
     explicit_env: &BTreeMap<String, String>,
 ) -> bool {
-    if !policy.scrub_secrets || explicit_env.contains_key(key) {
+    should_scrub_env_var_for_network(key, policy, explicit_env, true)
+}
+
+/// 同 [`should_scrub_env_var`]，并在 `allow_network == false` 时额外移除代理环境变量，
+/// 防止本机 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` 结合 Loopback 放行绕过无网沙箱。
+pub fn should_scrub_env_var_for_network(
+    key: &str,
+    policy: &SandboxEnvPolicy,
+    explicit_env: &BTreeMap<String, String>,
+    allow_network: bool,
+) -> bool {
+    if explicit_env.contains_key(key) {
         return false;
     }
     if policy.pass_through.iter().any(|allowed| allowed == key) {
         return false;
     }
-    if policy.extra_scrub.iter().any(|extra| extra == key) {
-        return true;
-    }
-    if DEFAULT_SCRUBBED_ENV_VARS.contains(&key) {
-        return true;
-    }
     let upper = key.to_ascii_uppercase();
+    if !allow_network && PROXY_ENV_VARS.contains(&upper.as_str()) {
+        return true;
+    }
+    // 即使关闭 `scrub_secrets`，仍严格尊重用户/会话显式传入的 `extra_scrub`（如当前活跃的 `api_key_env`）
+    if policy
+        .extra_scrub
+        .iter()
+        .any(|extra| extra == key || extra.eq_ignore_ascii_case(key))
+    {
+        return true;
+    }
+    if !policy.scrub_secrets {
+        return false;
+    }
+    if DEFAULT_SCRUBBED_ENV_VARS.contains(&upper.as_str()) {
+        return true;
+    }
     DEFAULT_SCRUBBED_ENV_SUFFIXES
         .iter()
         .any(|suffix| upper.ends_with(suffix))
@@ -123,9 +148,19 @@ pub fn collect_scrubbed_env_keys_from_iter<'a>(
     policy: &SandboxEnvPolicy,
     explicit_env: &BTreeMap<String, String>,
 ) -> Vec<String> {
+    collect_scrubbed_env_keys_from_iter_for_network(keys, policy, explicit_env, true)
+}
+
+/// 同 [`collect_scrubbed_env_keys_from_iter`]，并结合 `allow_network` 决定是否移除代理变量。
+pub fn collect_scrubbed_env_keys_from_iter_for_network<'a>(
+    keys: impl IntoIterator<Item = &'a str>,
+    policy: &SandboxEnvPolicy,
+    explicit_env: &BTreeMap<String, String>,
+    allow_network: bool,
+) -> Vec<String> {
     let mut removed = BTreeSet::new();
     for key in keys {
-        if should_scrub_env_var(key, policy, explicit_env) {
+        if should_scrub_env_var_for_network(key, policy, explicit_env, allow_network) {
             removed.insert(key.to_owned());
         }
     }
@@ -137,25 +172,48 @@ pub fn collect_current_scrubbed_env_keys(
     policy: &SandboxEnvPolicy,
     explicit_env: &BTreeMap<String, String>,
 ) -> Vec<String> {
-    if !policy.scrub_secrets {
-        return Vec::new();
-    }
+    collect_current_scrubbed_env_keys_for_network(policy, explicit_env, true)
+}
+
+/// 同 [`collect_current_scrubbed_env_keys`]，并在 `allow_network == false` 时附加代理环境变量。
+pub fn collect_current_scrubbed_env_keys_for_network(
+    policy: &SandboxEnvPolicy,
+    explicit_env: &BTreeMap<String, String>,
+    allow_network: bool,
+) -> Vec<String> {
     let current_keys: Vec<String> = std::env::vars_os()
         .filter_map(|(k, _)| k.into_string().ok())
         .collect();
     let key_refs: Vec<&str> = current_keys.iter().map(String::as_str).collect();
-    let mut removed: BTreeSet<String> =
-        collect_scrubbed_env_keys_from_iter(key_refs, policy, explicit_env)
-            .into_iter()
-            .collect();
-    // 即使当前进程未设置某静态/额外脱敏变量，也在 Command 上防御性移除。
-    for &static_key in DEFAULT_SCRUBBED_ENV_VARS {
-        if should_scrub_env_var(static_key, policy, explicit_env) {
-            removed.insert(static_key.to_owned());
+    let mut removed: BTreeSet<String> = collect_scrubbed_env_keys_from_iter_for_network(
+        key_refs,
+        policy,
+        explicit_env,
+        allow_network,
+    )
+    .into_iter()
+    .collect();
+    // 即使当前进程未设置某静态/额外/代理变量，也在 Command 上防御性移除。
+    if policy.scrub_secrets {
+        for &static_key in DEFAULT_SCRUBBED_ENV_VARS {
+            if should_scrub_env_var_for_network(static_key, policy, explicit_env, allow_network) {
+                removed.insert(static_key.to_owned());
+            }
+        }
+    }
+    if !allow_network {
+        for &proxy_key in PROXY_ENV_VARS {
+            if should_scrub_env_var_for_network(proxy_key, policy, explicit_env, false) {
+                removed.insert(proxy_key.to_owned());
+            }
+            let lower = proxy_key.to_ascii_lowercase();
+            if should_scrub_env_var_for_network(&lower, policy, explicit_env, false) {
+                removed.insert(lower);
+            }
         }
     }
     for extra in &policy.extra_scrub {
-        if should_scrub_env_var(extra, policy, explicit_env) {
+        if should_scrub_env_var_for_network(extra, policy, explicit_env, allow_network) {
             removed.insert(extra.clone());
         }
     }
@@ -169,7 +227,17 @@ pub fn apply_env_policy(
     policy: &SandboxEnvPolicy,
     explicit_env: &BTreeMap<String, String>,
 ) {
-    for key in collect_current_scrubbed_env_keys(policy, explicit_env) {
+    apply_env_policy_for_network(cmd, policy, explicit_env, true);
+}
+
+/// 同 [`apply_env_policy`]，在 `allow_network == false` 时一并剥离代理环境变量。
+pub fn apply_env_policy_for_network(
+    cmd: &mut tokio::process::Command,
+    policy: &SandboxEnvPolicy,
+    explicit_env: &BTreeMap<String, String>,
+    allow_network: bool,
+) {
+    for key in collect_current_scrubbed_env_keys_for_network(policy, explicit_env, allow_network) {
         cmd.env_remove(key);
     }
     cmd.envs(explicit_env);
@@ -178,21 +246,69 @@ pub fn apply_env_policy(
 /// 根据 `allow_git_write` 返回工作区内需要保持只读保护的 Git 子路径集合。
 ///
 /// - `false`（默认）：保护整个 `.git` 目录；
-/// - `true`：允许写入 `.git` 元数据以支持 `git commit`/`checkout`，但强制保留 `.git/hooks` 与 `.git/config` 只读。
+/// - `true`：允许写入 `.git` 元数据以支持 `git commit`/`checkout`，但强制保留
+///   `.git/hooks`、`.git/config`、`.git/config.worktree` 与 `.git/info/attributes` 只读。
 pub fn protected_git_subpaths(allow_git_write: bool) -> Vec<PathBuf> {
     if allow_git_write {
-        vec![PathBuf::from(".git/hooks"), PathBuf::from(".git/config")]
+        vec![
+            PathBuf::from(".git/hooks"),
+            PathBuf::from(".git/config"),
+            PathBuf::from(".git/config.worktree"),
+            PathBuf::from(".git/info/attributes"),
+        ]
     } else {
         vec![PathBuf::from(".git")]
     }
 }
 
-/// 收集默认应拒绝沙箱子进程读取的宿主机敏感凭据路径，并自动排除与工作区重叠的条目。
+/// 收集默认应拒绝沙箱子进程读取的宿主机敏感凭据路径（含环境变量重定向的凭据位置），
+/// 并自动排除与工作区重叠的条目。
 pub fn default_denied_read_paths(workspace_root: &Path) -> Vec<PathBuf> {
-    let Some(home) = current_absolute_home() else {
-        return Vec::new();
-    };
-    default_denied_read_paths_for_home(&home, workspace_root)
+    let canon_ws =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let mut out = current_absolute_home()
+        .map(|home| default_denied_read_paths_for_home(&home, workspace_root))
+        .unwrap_or_default();
+
+    let mut env_candidates = Vec::new();
+    if let Some(cargo_home) = env_abs_path("CARGO_HOME") {
+        env_candidates.push(cargo_home.join("credentials"));
+        env_candidates.push(cargo_home.join("credentials.toml"));
+    }
+    if let Some(xdg_cfg) = env_abs_path("XDG_CONFIG_HOME") {
+        env_candidates.push(xdg_cfg.join("gh").join("hosts.yml"));
+    }
+    for single_var in [
+        "AWS_SHARED_CREDENTIALS_FILE",
+        "AWS_CONFIG_FILE",
+        "GNUPGHOME",
+        "NPM_CONFIG_USERCONFIG",
+    ] {
+        if let Some(p) = env_abs_path(single_var) {
+            env_candidates.push(p);
+        }
+    }
+    if let Some(docker_cfg) = env_abs_path("DOCKER_CONFIG") {
+        env_candidates.push(docker_cfg.join("config.json"));
+    }
+    if let Some(kubeconfig) = std::env::var_os("KUBECONFIG") {
+        for p in std::env::split_paths(&kubeconfig) {
+            if p.is_absolute() {
+                env_candidates.push(p);
+            }
+        }
+    }
+
+    for candidate in env_candidates {
+        let resolved = canonicalize_or_parent(&candidate);
+        if overlaps_workspace(&resolved, &canon_ws) || overlaps_workspace(&candidate, &canon_ws) {
+            continue;
+        }
+        if !out.contains(&resolved) {
+            out.push(resolved);
+        }
+    }
+    out
 }
 
 /// 纯逻辑版本：基于指定 `home` 与 `workspace_root` 生成拒绝读取路径清单（便于离线单测）。
@@ -218,9 +334,10 @@ pub fn default_denied_read_paths_for_home(home: &Path, workspace_root: &Path) ->
     out
 }
 
-/// 探测宿主机上真实存在的常见开发工具链缓存目录（用于按需开放写入，避免沙箱卡死 `cargo`/`go`/`npm`）。
+/// 探测宿主机上真实存在的常见开发工具链缓存子目录（用于按需开放写入，避免沙箱卡死 `cargo`/`go`/`npm`）。
 ///
-/// 安全约束：绝不返回根目录 `/` 或 `$HOME` 本身，且对 Cargo 仅开放 `registry`/`git` 子目录（绝不放开 `~/.cargo` 根目录）。
+/// 安全约束：绝不返回根目录 `/`、`$HOME`、整个 `~/.cache` 或整个 `~/Library/Caches`，
+/// 仅精确开放特定研发工具链缓存子目录（如 `~/.cargo/{registry,git}`、`go-build`、`pip`、`uv`、`sccache`、`pnpm`、`yarn`、`~/.npm`）。
 pub fn default_dev_cache_paths() -> Vec<PathBuf> {
     let home = current_absolute_home();
     let mut candidates = Vec::new();
@@ -243,15 +360,22 @@ pub fn default_dev_cache_paths() -> Vec<PathBuf> {
         candidates.push(gopath.join("pkg").join("mod"));
     }
 
-    // XDG / macOS / npm / pip / uv 缓存
-    if let Some(xdg_cache) =
-        env_abs_path("XDG_CACHE_HOME").or_else(|| home.as_ref().map(|h| h.join(".cache")))
-    {
-        candidates.push(xdg_cache);
+    // 仅放开特定工具链缓存子目录，避免把整个 `~/.cache` 或 `~/Library/Caches` 暴露给子进程
+    let xdg_base =
+        env_abs_path("XDG_CACHE_HOME").or_else(|| home.as_ref().map(|h| h.join(".cache")));
+    if let Some(ref cache_root) = xdg_base {
+        for sub in ["go-build", "pip", "uv", "sccache", "pnpm", "yarn"] {
+            candidates.push(cache_root.join(sub));
+        }
     }
     #[cfg(target_os = "macos")]
     if let Some(ref h) = home {
-        candidates.push(h.join("Library").join("Caches"));
+        let mac_caches = h.join("Library").join("Caches");
+        for sub in [
+            "go-build", "pip", "uv", "sccache", "pnpm", "Yarn", "Homebrew",
+        ] {
+            candidates.push(mac_caches.join(sub));
+        }
     }
     if let Some(npm_cache) =
         env_abs_path("NPM_CONFIG_CACHE").or_else(|| home.as_ref().map(|h| h.join(".npm")))
@@ -273,11 +397,9 @@ pub fn default_dev_cache_paths() -> Vec<PathBuf> {
         }
         let canon = std::fs::canonicalize(&path).unwrap_or(path);
         if canon.parent().is_none() {
-            // 绝不放开文件系统根 `/`
             continue;
         }
         if canon_home.as_deref() == Some(canon.as_path()) {
-            // 绝不因错误环境变量（如 GOCACHE=$HOME）把整个家目录设为可写
             continue;
         }
         if !out.contains(&canon) {
@@ -285,6 +407,36 @@ pub fn default_dev_cache_paths() -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// 规范化用户配置的额外可写目录：展开 `~/`、相对路径基于 `workspace_root` 解析，
+/// 并拒绝文件系统根 `/` 或 `$HOME` 本身。
+pub fn normalize_extra_writable_path(raw: &Path, workspace_root: &Path) -> Option<PathBuf> {
+    let home = current_absolute_home();
+    let expanded = if let Some(raw_str) = raw.to_str() {
+        if raw_str == "~" {
+            return None;
+        } else if let Some(rest) = raw_str.strip_prefix("~/") {
+            home.as_ref()?.join(rest)
+        } else if raw.is_absolute() {
+            raw.to_path_buf()
+        } else {
+            workspace_root.join(raw)
+        }
+    } else if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        workspace_root.join(raw)
+    };
+
+    let resolved = canonicalize_or_parent(&expanded);
+    resolved.parent()?;
+    if let Some(h) = home.as_deref().map(canonicalize_or_parent)
+        && resolved == h
+    {
+        return None;
+    }
+    Some(resolved)
 }
 
 fn current_absolute_home() -> Option<PathBuf> {
@@ -401,7 +553,86 @@ mod tests {
         assert_eq!(protected_git_subpaths(false), vec![PathBuf::from(".git")]);
         assert_eq!(
             protected_git_subpaths(true),
-            vec![PathBuf::from(".git/hooks"), PathBuf::from(".git/config")]
+            vec![
+                PathBuf::from(".git/hooks"),
+                PathBuf::from(".git/config"),
+                PathBuf::from(".git/config.worktree"),
+                PathBuf::from(".git/info/attributes"),
+            ]
         );
+    }
+
+    #[test]
+    fn env_policy_handles_lowercase_secrets_extra_scrub_and_proxy_stripping() {
+        // 大小写不敏感匹配内置密钥变量
+        let removed = collect_scrubbed_env_keys_from_iter(
+            ["anthropic_api_key", "OpenAI_Api_Key", "PATH"],
+            &SandboxEnvPolicy::default(),
+            &BTreeMap::new(),
+        );
+        assert_eq!(
+            removed,
+            vec!["OpenAI_Api_Key".to_owned(), "anthropic_api_key".to_owned()]
+        );
+
+        // scrub_secrets = false 时仍尊重显式 extra_scrub
+        let custom = SandboxEnvPolicy {
+            scrub_secrets: false,
+            pass_through: Vec::new(),
+            extra_scrub: vec!["MY_PROVIDER_TOKEN".to_owned()],
+        };
+        let extra_only = collect_scrubbed_env_keys_from_iter(
+            [
+                "ANTHROPIC_API_KEY",
+                "MY_PROVIDER_TOKEN",
+                "my_provider_token",
+            ],
+            &custom,
+            &BTreeMap::new(),
+        );
+        assert_eq!(
+            extra_only,
+            vec![
+                "MY_PROVIDER_TOKEN".to_owned(),
+                "my_provider_token".to_owned(),
+            ]
+        );
+
+        // allow_network = false 时自动剥离代理环境变量，allow_network = true 时保留
+        let stripped_no_net = collect_scrubbed_env_keys_from_iter_for_network(
+            ["HTTP_PROXY", "https_proxy", "ALL_PROXY", "NO_PROXY", "PATH"],
+            &SandboxEnvPolicy::default(),
+            &BTreeMap::new(),
+            false,
+        );
+        assert_eq!(
+            stripped_no_net,
+            vec![
+                "ALL_PROXY".to_owned(),
+                "HTTP_PROXY".to_owned(),
+                "NO_PROXY".to_owned(),
+                "https_proxy".to_owned(),
+            ]
+        );
+        let kept_with_net = collect_scrubbed_env_keys_from_iter_for_network(
+            ["HTTP_PROXY", "https_proxy", "PATH"],
+            &SandboxEnvPolicy::default(),
+            &BTreeMap::new(),
+            true,
+        );
+        assert_eq!(kept_with_net, [] as [String; 0]);
+
+        // normalize_extra_writable_path 拒绝 `/` 和 `~` 并解析相对路径
+        let ws = tempfile::tempdir().unwrap();
+        assert_eq!(
+            normalize_extra_writable_path(Path::new("/"), ws.path()),
+            None
+        );
+        assert_eq!(
+            normalize_extra_writable_path(Path::new("~"), ws.path()),
+            None
+        );
+        let rel = normalize_extra_writable_path(Path::new("build/cache"), ws.path()).unwrap();
+        assert!(rel.ends_with("build/cache"));
     }
 }

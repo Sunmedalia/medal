@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
-use medal_core::{ModelSwitchSpec, RuntimeReconfigSpec, SessionState, SessionStore};
+use medal_core::{RuntimeReconfigSpec, SessionState, SessionStore};
 use medal_protocol::{AgentEvent, EntryId, PolicyMode, SessionId, ThinkingConfig};
 use medal_provider::{
     CatalogModelEntry, ModelCatalog, WireProtocol, gateway::discover_gateway_model,
@@ -411,9 +411,10 @@ impl SessionController {
         )
         .await?;
 
+        let model_changed = next_cfg.catalog_entry.model_id != self.cfg.model_id;
         self.wired
             .handle
-            .switch_model(ModelSwitchSpec {
+            .reconfigure(RuntimeReconfigSpec {
                 model_id: next_cfg.catalog_entry.model_id.clone(),
                 provider,
                 compactor,
@@ -421,16 +422,21 @@ impl SessionController {
                 max_tokens: next_cfg.max_tokens,
                 thinking: next_cfg.thinking.clone(),
                 cache_ttl: next_cfg.cache_ttl,
+                max_turn_steps: next_cfg.max_turn_steps,
                 registry: Some(registry),
+                sandbox: Some((sandbox, next_cfg.sandbox_enabled)),
+                policy: Some(policy),
             })
             .await?;
 
-        drain_local_ack(&mut self.wired.events, renderer, |evt| match evt {
-            AgentEvent::ModelChanged { .. } => Some(()),
-            _ => None,
-        })
-        .await?
-        .ok_or_else(|| CliError::Config("model was not changed".into()))?;
+        if model_changed {
+            drain_local_ack(&mut self.wired.events, renderer, |evt| match evt {
+                AgentEvent::ModelChanged { .. } => Some(()),
+                _ => None,
+            })
+            .await?
+            .ok_or_else(|| CliError::Config("model was not changed".into()))?;
+        }
 
         renderer.set_pricing(next_cfg.catalog_entry.pricing);
         self.cfg = next_cfg;
@@ -510,7 +516,7 @@ impl SessionController {
                 cache_ttl: next_cfg.cache_ttl,
                 max_turn_steps: next_cfg.max_turn_steps,
                 registry: Some(registry),
-                sandbox: None,
+                sandbox: Some((sandbox, next_cfg.sandbox_enabled)),
                 policy: Some(policy),
             })
             .await?;

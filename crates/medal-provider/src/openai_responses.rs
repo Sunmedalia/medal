@@ -23,7 +23,8 @@ use serde_json::{Value, json};
 
 use crate::http::{
     build_http_client_for_url, classify_http_error, drive_sse_stream, join_text_blocks,
-    looks_like_context_overflow, map_reqwest_error, render_tool_output_text,
+    looks_like_context_overflow, map_reqwest_error, normalize_tool_use_input,
+    render_tool_output_text,
 };
 
 /// [`OpenAiResponsesProvider`] 连接与协议配置（自定义 `Debug` 自动脱敏密钥）。
@@ -347,7 +348,7 @@ fn append_assistant_items(msg: &Message, items: &mut Vec<Value>) {
                     "type": "function_call",
                     "call_id": id.as_str(),
                     "name": name,
-                    "arguments": input.to_string()
+                    "arguments": normalize_tool_use_input(input).to_string()
                 }));
             }
             _ => {}
@@ -832,6 +833,42 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.is_context_overflow());
+    }
+
+    #[test]
+    fn malformed_non_object_tool_use_input_is_wrapped_as_json_object() {
+        // 畸形非对象 ToolUse::input 回传时应包裹为合法 JSON 对象字符串
+        let cfg = OpenAiResponsesConfig::new("sk-resp-test");
+        let bad_req = ModelRequest {
+            model: "gpt-6.3-astra".to_owned(),
+            system_prompt: String::new(),
+            messages: vec![
+                Message::user_text("hi"),
+                Message {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::ToolUse {
+                        id: ToolCallId::new("call_resp_bad").unwrap(),
+                        name: "edit_file".to_owned(),
+                        input: Value::String("{broken".to_owned()),
+                    }],
+                },
+            ],
+            tools: Vec::new(),
+            max_tokens: 128,
+            temperature: None,
+            thinking: ThinkingConfig::disabled(),
+            enable_prompt_cache: false,
+            cache_ttl: CacheTtl::Standard,
+            cache_key: None,
+        };
+        let body = build_request_body(&bad_req, &cfg);
+        let raw_args = body["input"][1]["arguments"].as_str().unwrap();
+        let parsed_args: Value = serde_json::from_str(raw_args).unwrap();
+        assert!(
+            parsed_args.is_object(),
+            "expected JSON object, got {raw_args}"
+        );
+        assert_eq!(parsed_args["_invalid_input"], "{broken");
     }
 
     struct StubSpecTool;

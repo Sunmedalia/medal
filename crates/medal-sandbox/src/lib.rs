@@ -29,12 +29,13 @@ pub use bwrap::{
 };
 pub use env::{
     DEFAULT_SCRUBBED_ENV_VARS, SandboxEnvPolicy, default_denied_read_paths,
-    default_dev_cache_paths, protected_git_subpaths,
+    default_dev_cache_paths, normalize_extra_writable_path, protected_git_subpaths,
 };
 pub use noop::NoopSandbox;
 pub use path_guard::WorkspacePathGuard;
 pub use seatbelt::{
-    SeatbeltConfig, SeatbeltSandbox, build_seatbelt_profile, build_seatbelt_profile_with_options,
+    SeatbeltConfig, SeatbeltSandbox, build_seatbelt_profile, build_seatbelt_profile_full,
+    build_seatbelt_profile_with_options,
 };
 
 /// 跨平台 OS 沙箱装配参数（统一控制只读白名单、可写缓存、Git 写保护、Loopback 与环境变量脱敏）。
@@ -127,17 +128,27 @@ fn build_platform_sandbox(
     } else {
         Vec::new()
     };
+    let normalized_extra: Vec<PathBuf> = options
+        .extra_writable_paths
+        .iter()
+        .filter_map(|p| normalize_extra_writable_path(p, workspace_root))
+        .collect();
 
     match std::env::consts::OS {
         "macos" => {
             let mut cfg = SeatbeltConfig {
                 extra_read_only_paths: options.read_only_roots,
                 protected_read_only_subpaths: protected_subpaths,
+                protected_no_unlink_paths: if options.allow_git_write {
+                    vec![PathBuf::from(".git")]
+                } else {
+                    Vec::new()
+                },
                 allow_loopback: options.allow_loopback,
                 env_policy: options.env_policy,
                 ..SeatbeltConfig::default()
             };
-            for dir in dev_caches.into_iter().chain(options.extra_writable_paths) {
+            for dir in dev_caches.into_iter().chain(normalized_extra) {
                 if !cfg.extra_writable_paths.contains(&dir) {
                     cfg.extra_writable_paths.push(dir);
                 }
@@ -152,7 +163,7 @@ fn build_platform_sandbox(
                 env_policy: options.env_policy,
                 ..BubblewrapConfig::default()
             };
-            for dir in dev_caches.into_iter().chain(options.extra_writable_paths) {
+            for dir in dev_caches.into_iter().chain(normalized_extra) {
                 if !cfg.extra_writable_paths.contains(&dir) {
                     cfg.extra_writable_paths.push(dir);
                 }

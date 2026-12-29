@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use crate::http::{
     DEFAULT_SSE_IDLE_TIMEOUT, build_http_client_for_url, classify_http_error,
     drive_sse_stream_with_options, join_text_blocks, join_thinking_blocks, map_reqwest_error,
-    render_tool_output_text,
+    normalize_tool_use_input, render_tool_output_text,
 };
 
 /// 发送系统提示词时使用的角色名。
@@ -453,7 +453,7 @@ fn append_wire_message(
                         "type": "function",
                         "function": {
                             "name": name,
-                            "arguments": input.to_string()
+                            "arguments": normalize_tool_use_input(input).to_string()
                         }
                     })),
                     _ => None,
@@ -618,7 +618,11 @@ impl OpenAiSseParser {
             }
         }
 
-        if let Some(reason) = choice["finish_reason"].as_str() {
+        if let Some(reason) = choice["finish_reason"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             self.finish_reason = Some(map_finish_reason(reason));
         }
 
@@ -866,6 +870,48 @@ mod tests {
             .feed(r#"{"choices":[{"index":0,"delta":{"content":"partial"}}]}"#)
             .unwrap();
         assert_eq!(truncated.finish_on_eof(), [] as [ModelStreamEvent; 0]);
+
+        // 4. 空字符串 finish_reason="" 不得视为有效结束原因（防早断流伪成功）
+        let mut empty_finish = OpenAiSseParser::default();
+        let _ = empty_finish
+            .feed(r#"{"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":""}]}"#)
+            .unwrap();
+        assert_eq!(empty_finish.finish_on_eof(), [] as [ModelStreamEvent; 0]);
+
+        // 5. 畸形非对象 ToolUse::input 回传时应包裹为合法 JSON 对象字符串而非裸字符串
+        let cfg = OpenAiConfig::new("sk-test");
+        let bad_req = ModelRequest {
+            model: "gpt-4o".to_owned(),
+            system_prompt: String::new(),
+            messages: vec![
+                Message::user_text("hi"),
+                Message {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::ToolUse {
+                        id: ToolCallId::new("call_bad").unwrap(),
+                        name: "edit_file".to_owned(),
+                        input: Value::String("{broken".to_owned()),
+                    }],
+                },
+            ],
+            tools: Vec::new(),
+            max_tokens: 128,
+            temperature: None,
+            thinking: ThinkingConfig::disabled(),
+            enable_prompt_cache: false,
+            cache_ttl: CacheTtl::Standard,
+            cache_key: None,
+        };
+        let body = build_request_body(&bad_req, &cfg);
+        let raw_args = body["messages"][1]["tool_calls"][0]["function"]["arguments"]
+            .as_str()
+            .unwrap();
+        let parsed_args: Value = serde_json::from_str(raw_args).unwrap();
+        assert!(
+            parsed_args.is_object(),
+            "expected JSON object, got {raw_args}"
+        );
+        assert_eq!(parsed_args["_invalid_input"], "{broken");
     }
 
     struct StubSpecTool;

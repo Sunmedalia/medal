@@ -42,6 +42,12 @@ enum InteractiveChoice {
     SwitchToAutoEditAndApprove,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ParsedApprovalReply {
+    Choice(InteractiveChoice),
+    RetrySessionUnavailable,
+}
+
 /// 驱动单个 Turn 的完整事件循环，支持 `Ctrl-C` 中断当前 Turn 而不退出整个 REPL。
 pub async fn drive_turn<W: Write>(
     handle: &SessionHandle,
@@ -531,18 +537,37 @@ async fn prompt_approval_stdin(session_decision: Option<ApprovalDecision>) -> In
                 "  Approve tool? [y] once / [s] session ({pattern}) / [e] auto-edit / [N] deny (or 'n: reason'): "
             ),
             Some(_) => "  Approve tool? [y] once / [s] session / [e] auto-edit / [N] deny (or 'n: reason'): ".to_owned(),
-            None => "  Approve tool? [y] once / [e] auto-edit / [N] deny (or 'n: reason'; [s] unavailable for compound/network shell): ".to_owned(),
+            None => "  Approve tool? [y] once / [e] auto-edit / [N] deny (or 'n: reason'; [s] unavailable for this shell command): ".to_owned(),
         };
-        let _ = write!(stderr, "{prompt}");
-        let _ = stderr.flush();
 
-        let mut input = String::new();
-        if io::stdin().read_line(&mut input).is_err() {
-            return InteractiveChoice::Decision(ApprovalDecision::Deny {
-                reason: Some("failed to read approval from stdin".to_owned()),
-            });
+        loop {
+            let _ = write!(stderr, "{prompt}");
+            let _ = stderr.flush();
+
+            let mut input = String::new();
+            match io::stdin().read_line(&mut input) {
+                Ok(0) => {
+                    return InteractiveChoice::Decision(ApprovalDecision::Deny {
+                        reason: Some("stdin closed before approval".to_owned()),
+                    });
+                }
+                Err(_) => {
+                    return InteractiveChoice::Decision(ApprovalDecision::Deny {
+                        reason: Some("failed to read approval from stdin".to_owned()),
+                    });
+                }
+                Ok(_) => {}
+            }
+            match parse_approval_reply(&input, session_decision.as_ref()) {
+                ParsedApprovalReply::Choice(choice) => return choice,
+                ParsedApprovalReply::RetrySessionUnavailable => {
+                    let _ = writeln!(
+                        stderr,
+                        "  [s] session approval is unavailable for this shell command (compound, network, or unrestricted program); enter [y] once, [e] auto-edit, or [N] deny."
+                    );
+                }
+            }
         }
-        parse_approval_reply(&input, session_decision)
     })
     .await
     .unwrap_or_else(|_| {
@@ -554,17 +579,23 @@ async fn prompt_approval_stdin(session_decision: Option<ApprovalDecision>) -> In
 
 fn parse_approval_reply(
     raw: &str,
-    session_decision: Option<ApprovalDecision>,
-) -> InteractiveChoice {
+    session_decision: Option<&ApprovalDecision>,
+) -> ParsedApprovalReply {
     let trimmed = raw.trim();
     let lower = trimmed.to_ascii_lowercase();
     match lower.as_str() {
-        "y" | "yes" => InteractiveChoice::Decision(ApprovalDecision::ApproveOnce),
+        "y" | "yes" => {
+            ParsedApprovalReply::Choice(InteractiveChoice::Decision(ApprovalDecision::ApproveOnce))
+        }
         "s" | "session" | "a" => match session_decision {
-            Some(decision) => InteractiveChoice::Decision(decision),
-            None => InteractiveChoice::Decision(ApprovalDecision::ApproveOnce),
+            Some(decision) => {
+                ParsedApprovalReply::Choice(InteractiveChoice::Decision(decision.clone()))
+            }
+            None => ParsedApprovalReply::RetrySessionUnavailable,
         },
-        "e" | "edit" | "auto-edit" => InteractiveChoice::SwitchToAutoEditAndApprove,
+        "e" | "edit" | "auto-edit" => {
+            ParsedApprovalReply::Choice(InteractiveChoice::SwitchToAutoEditAndApprove)
+        }
         _ => {
             let reason = trimmed
                 .strip_prefix("n:")
@@ -572,9 +603,9 @@ fn parse_approval_reply(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map_or_else(|| "denied by user in CLI prompt".to_owned(), str::to_owned);
-            InteractiveChoice::Decision(ApprovalDecision::Deny {
+            ParsedApprovalReply::Choice(InteractiveChoice::Decision(ApprovalDecision::Deny {
                 reason: Some(reason),
-            })
+            }))
         }
     }
 }
@@ -739,14 +770,18 @@ mod tests {
         let scoped = ApprovalDecision::ApprovePatternForSession {
             pattern: "pytest *".to_owned(),
         };
-        assert!(matches!(
-            parse_approval_reply("s\n", Some(scoped.clone())),
-            InteractiveChoice::Decision(dec) if dec == scoped
-        ));
-        // 复合/联网 Shell 禁用会话放行时，`s` 降级为 ApproveOnce 而非全量放行
-        assert!(matches!(
+        assert_eq!(
+            parse_approval_reply("s\n", Some(&scoped)),
+            ParsedApprovalReply::Choice(InteractiveChoice::Decision(scoped))
+        );
+        // 禁用会话放行时，`s` 绝不静默批准，而是要求用户重新确认 y/n
+        assert_eq!(
             parse_approval_reply("s\n", None),
-            InteractiveChoice::Decision(ApprovalDecision::ApproveOnce)
-        ));
+            ParsedApprovalReply::RetrySessionUnavailable
+        );
+        assert_eq!(
+            parse_approval_reply("y\n", None),
+            ParsedApprovalReply::Choice(InteractiveChoice::Decision(ApprovalDecision::ApproveOnce))
+        );
     }
 }

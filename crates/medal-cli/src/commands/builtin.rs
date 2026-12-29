@@ -1435,11 +1435,6 @@ async fn handle_tools_cmd<S: CommandSink>(
     for approved in &snap.session_approved_tools {
         engine.approve_for_session(approved);
     }
-    for (tool, patterns) in &snap.session_approved_patterns {
-        for pat in patterns {
-            let _ = engine.approve_pattern_for_session(tool, pat);
-        }
-    }
 
     let mut out = format!(
         "Registered tools ({} total, mode={}):\n",
@@ -1461,9 +1456,18 @@ async fn handle_tools_cmd<S: CommandSink>(
             PolicyDecision::Ask { .. } => "ask",
             PolicyDecision::Deny { .. } => "deny",
         };
+        let scoped_suffix = snap
+            .session_approved_patterns
+            .get(&spec.name)
+            .filter(|pats| !pats.is_empty())
+            .map(|pats| {
+                let joined: Vec<&str> = pats.iter().map(String::as_str).collect();
+                format!(" [session patterns: {}]", joined.join(", "))
+            })
+            .unwrap_or_default();
         let _ = writeln!(
             out,
-            "  - {:<16} {:<12} {:<18} policy={} ({})",
+            "  - {:<16} {:<12} {:<18} policy={} ({}){scoped_suffix}",
             spec.name,
             format!("{:?}", spec.capability),
             format!("{:?}", spec.concurrency),
@@ -1774,6 +1778,29 @@ pub fn format_config_report(cfg: &ResolvedConfig) -> String {
         cfg.sandbox_prefs.include_dev_caches,
         cfg.sandbox_prefs.scrub_secrets
     );
+    if !cfg.sandbox_prefs.extra_writable_paths.is_empty() {
+        let paths: Vec<String> = cfg
+            .sandbox_prefs
+            .extra_writable_paths
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        let _ = writeln!(out, "  sandbox_writable:   {}", paths.join(", "));
+    }
+    if !cfg.sandbox_prefs.pass_env.is_empty() {
+        let _ = writeln!(
+            out,
+            "  sandbox_pass_env:   {}",
+            cfg.sandbox_prefs.pass_env.join(", ")
+        );
+    }
+    if !cfg.sandbox_prefs.extra_scrub_env.is_empty() {
+        let _ = writeln!(
+            out,
+            "  sandbox_scrub_env:  {}",
+            cfg.sandbox_prefs.extra_scrub_env.join(", ")
+        );
+    }
     let _ = writeln!(
         out,
         "  thinking:           {:?} (effort={:?})",

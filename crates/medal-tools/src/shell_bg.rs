@@ -522,9 +522,10 @@ impl TypedTool for ShellBgStartTool {
         }
 
         let cwd_input = args.cwd.as_deref().unwrap_or(".");
+        // 使用 PathAccess::Write 强制后台 Shell 的 cwd 必须位于工作区根内（绝不允许切到 spill_dir）
         let safe_cwd = ctx
             .sandbox
-            .validate_path(Path::new(cwd_input), PathAccess::Read)
+            .validate_path(Path::new(cwd_input), PathAccess::Write)
             .map_err(|err| map_sandbox_err(&err))?;
 
         let timeout_secs = args

@@ -13,7 +13,9 @@ use medal_core::{
     TokenEstimator, ToolRegistry, TruncationConfig, subagent::DEFAULT_SUBAGENT_MAX_CONCURRENCY,
 };
 use medal_protocol::{AgentEvent, EntryId, SessionEntry, SessionId, SessionMeta};
-use medal_provider::{ModelCatalog, UnconfiguredProvider, build_provider_from_catalog_entry};
+use medal_provider::{
+    ModelCatalog, UnconfiguredProvider, build_provider_from_catalog_entry_with_keyless,
+};
 use medal_sandbox::{
     NoopSandbox, SandboxEnvPolicy, SandboxOptions, default_sandbox_for_platform_with_options,
 };
@@ -95,10 +97,12 @@ impl fmt::Debug for WiredSession {
 
 /// 根据 [`ResolvedConfig`] 与 `models.dev` / 内置目录条目构建具体的 [`ModelProvider`]。
 pub fn build_provider(cfg: &ResolvedConfig) -> Result<Arc<dyn ModelProvider>, CliError> {
-    Ok(build_provider_from_catalog_entry(
+    let allow_keyless = matches!(cfg.api_key_source, ApiKeySource::KeylessLocalGateway);
+    Ok(build_provider_from_catalog_entry_with_keyless(
         &cfg.catalog_entry,
         cfg.api_key.clone(),
         cfg.base_url.clone(),
+        allow_keyless,
     )?)
 }
 
