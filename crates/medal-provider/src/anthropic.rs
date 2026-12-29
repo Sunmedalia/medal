@@ -23,8 +23,8 @@ use medal_protocol::{ContentBlock, Role, StopReason, TokenUsage, ToolCallId};
 use serde_json::{Value, json};
 
 use crate::http::{
-    build_http_client, classify_http_error, drive_sse_stream, looks_like_context_overflow,
-    map_reqwest_error, render_tool_output_text,
+    build_http_client_for_url, classify_http_error, drive_sse_stream, looks_like_context_overflow,
+    map_reqwest_error, normalize_tool_use_input, render_tool_output_text,
 };
 
 /// Anthropic 请求鉴权头传输方式。
@@ -199,7 +199,7 @@ impl AnthropicProvider {
                 message: "anthropic base_url must not be empty".to_owned(),
             });
         }
-        let client = build_http_client(config.connect_timeout)?;
+        let client = build_http_client_for_url(config.connect_timeout, &config.base_url)?;
         Ok(Self { config, client })
     }
 }
@@ -215,32 +215,53 @@ impl ModelProvider for AnthropicProvider {
         request: ModelRequest,
     ) -> Result<BoxStream<'static, Result<ModelStreamEvent, ProviderError>>, ProviderError> {
         let base = self.config.base_url.trim_end_matches('/');
-        let url = format!("{base}/v1/messages");
+        // 与 gateway::anthropic_models_url 对齐：避免已含 `/v1` 后缀的代理地址拼出 `/v1/v1/messages`
+        let url = if base.ends_with("/v1") {
+            format!("{base}/messages")
+        } else {
+            format!("{base}/v1/messages")
+        };
         let body = build_request_body(&request, &self.config);
 
-        let mut req_builder = self
-            .client
-            .post(&url)
-            .header("anthropic-version", &self.config.api_version)
-            .header("content-type", "application/json");
-
-        req_builder = match self.config.auth {
-            AnthropicAuth::Bearer => req_builder.bearer_auth(&self.config.api_key),
-            AnthropicAuth::ApiKeyHeader => req_builder.header("x-api-key", &self.config.api_key),
+        let send_request = |version: &str, auth: AnthropicAuth| {
+            let mut req_builder = self
+                .client
+                .post(&url)
+                .header("anthropic-version", version)
+                .header("content-type", "application/json");
+            req_builder = match auth {
+                AnthropicAuth::Bearer => req_builder.bearer_auth(&self.config.api_key),
+                AnthropicAuth::ApiKeyHeader => {
+                    req_builder.header("x-api-key", &self.config.api_key)
+                }
+            };
+            if !self.config.beta_headers.is_empty() {
+                req_builder =
+                    req_builder.header("anthropic-beta", self.config.beta_headers.join(","));
+            }
+            for (k, v) in &self.config.extra_headers {
+                req_builder = req_builder.header(k.as_str(), v.as_str());
+            }
+            req_builder.json(&body).send()
         };
 
-        if !self.config.beta_headers.is_empty() {
-            req_builder = req_builder.header("anthropic-beta", self.config.beta_headers.join(","));
-        }
-        for (k, v) in &self.config.extra_headers {
-            req_builder = req_builder.header(k.as_str(), v.as_str());
-        }
-
-        let response = req_builder
-            .json(&body)
-            .send()
+        let mut response = send_request(&self.config.api_version, self.config.auth)
             .await
             .map_err(|err| map_reqwest_error(&err))?;
+
+        // 与 gateway::probe_provider_connection 保持一致：若默认现代头（2026-10-21 + Bearer）
+        // 在传统 Anthropic/兼容代理上遭遇 400/401/403，自动降级重试一次 2023-06-01 + x-api-key；
+        // 仅当降级返回 2xx 时替换响应，绝不吞掉真实的密钥错误。
+        if !response.status().is_success()
+            && matches!(response.status().as_u16(), 400 | 401 | 403)
+            && self.config.api_version == "2026-10-21"
+            && self.config.auth == AnthropicAuth::Bearer
+            && !self.config.api_key.trim().is_empty()
+            && let Ok(fallback) = send_request("2023-06-01", AnthropicAuth::ApiKeyHeader).await
+            && fallback.status().is_success()
+        {
+            response = fallback;
+        }
 
         let status = response.status();
         if !status.is_success() {
@@ -427,11 +448,13 @@ fn convert_message(
                 }
             }
             ContentBlock::ToolUse { id, name, input } => {
+                // Anthropic 严格要求 tool_use.input 必须为 JSON object；共享辅助函数包装非法值防 400 死锁。
+                let wire_input = normalize_tool_use_input(input);
                 blocks.push(json!({
                     "type": "tool_use",
                     "id": id.as_str(),
                     "name": name,
-                    "input": input
+                    "input": wire_input.as_ref()
                 }));
             }
             ContentBlock::ToolResult {
@@ -946,6 +969,111 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.is_context_overflow());
+    }
+
+    #[test]
+    fn malformed_non_object_tool_use_input_is_wrapped_as_json_object() {
+        let cfg = AnthropicConfig::new("sk-ant-test");
+        let req = ModelRequest {
+            model: "claude-sonnet-5-6".to_owned(),
+            system_prompt: String::new(),
+            messages: vec![
+                Message::user_text("fix it"),
+                Message {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::ToolUse {
+                        id: ToolCallId::new("call_bad").unwrap(),
+                        name: "edit_file".to_owned(),
+                        input: Value::String("{broken json".to_owned()),
+                    }],
+                },
+                Message {
+                    role: Role::Tool,
+                    content: vec![ContentBlock::tool_result_text(
+                        ToolCallId::new("call_bad").unwrap(),
+                        "invalid tool JSON arguments",
+                        true,
+                    )],
+                },
+            ],
+            tools: Vec::new(),
+            max_tokens: 1024,
+            temperature: None,
+            thinking: medal_core::ThinkingConfig::disabled(),
+            enable_prompt_cache: false,
+            cache_ttl: CacheTtl::Standard,
+            cache_key: None,
+        };
+        let body = build_request_body(&req, &cfg);
+        let tool_input = &body["messages"][1]["content"][0]["input"];
+        assert!(tool_input.is_object(), "expected object, got {tool_input}");
+        assert_eq!(tool_input["_invalid_input"], "{broken json");
+    }
+
+    #[tokio::test]
+    async fn anthropic_dedups_v1_path_and_falls_back_to_legacy_auth_headers() {
+        use futures::StreamExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                // base_url 末尾已有 /v1 时不得拼出 /v1/v1/messages
+                assert!(req.starts_with("post /v1/messages "), "{req}");
+                if idx == 0 {
+                    assert!(req.contains("anthropic-version: 2026-10-21"), "{req}");
+                    assert!(req.contains("authorization: bearer sk-legacy"), "{req}");
+                    let body =
+                        r#"{"error":{"type":"authentication_error","message":"use x-api-key"}}"#;
+                    let raw = format!(
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(raw.as_bytes()).await.unwrap();
+                } else {
+                    assert!(req.contains("anthropic-version: 2023-06-01"), "{req}");
+                    assert!(req.contains("x-api-key: sk-legacy"), "{req}");
+                    let body = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+                    let raw = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(raw.as_bytes()).await.unwrap();
+                }
+                stream.shutdown().await.unwrap();
+            }
+        });
+
+        let provider = AnthropicProvider::new(
+            AnthropicConfig::new("sk-legacy").with_base_url(format!("http://{addr}/v1")),
+        )
+        .unwrap();
+        let req = ModelRequest {
+            model: "claude-sonnet-5-6".to_owned(),
+            system_prompt: String::new(),
+            messages: vec![Message::user_text("hi")],
+            tools: Vec::new(),
+            max_tokens: 128,
+            temperature: None,
+            thinking: medal_core::ThinkingConfig::disabled(),
+            enable_prompt_cache: false,
+            cache_ttl: CacheTtl::Standard,
+            cache_key: None,
+        };
+        let mut stream = provider.stream(req).await.unwrap();
+        let mut saw_done = false;
+        while let Some(evt) = stream.next().await {
+            if matches!(evt.unwrap(), ModelStreamEvent::Done { .. }) {
+                saw_done = true;
+            }
+        }
+        assert!(saw_done);
     }
 
     struct StubSpecTool;

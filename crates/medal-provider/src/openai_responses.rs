@@ -22,8 +22,9 @@ use medal_protocol::{ContentBlock, Message, Role, StopReason, TokenUsage, ToolCa
 use serde_json::{Value, json};
 
 use crate::http::{
-    build_http_client, classify_http_error, drive_sse_stream, join_text_blocks,
-    looks_like_context_overflow, map_reqwest_error, render_tool_output_text,
+    build_http_client_for_url, classify_http_error, drive_sse_stream, join_text_blocks,
+    looks_like_context_overflow, map_reqwest_error, normalize_tool_use_input,
+    render_tool_output_text,
 };
 
 /// [`OpenAiResponsesProvider`] 连接与协议配置（自定义 `Debug` 自动脱敏密钥）。
@@ -45,6 +46,8 @@ pub struct OpenAiResponsesConfig {
     pub omit_temperature: bool,
     /// 可选基础设施服务档位（例如 `Some("fast".to_owned())`；注意 GPT-6.3 Astra 不再支持 `ultrafast`）。
     pub service_tier: Option<String>,
+    /// 当请求开启 `CacheTtl::Extended` 时发送的 `prompt_cache_retention` 值（默认 `"12h"`，可覆盖为 `"24h"`）。
+    pub extended_cache_retention: String,
     /// HTTP 建立连接超时。
     pub connect_timeout: Duration,
     /// 声明给运行时的模型能力画像。
@@ -63,6 +66,7 @@ impl OpenAiResponsesConfig {
             include_encrypted_reasoning: true,
             omit_temperature: true,
             service_tier: None,
+            extended_cache_retention: "12h".to_owned(),
             connect_timeout: Duration::from_secs(15),
             capabilities: ProviderCapabilities::gpt_6_3_astra(),
         }
@@ -89,6 +93,13 @@ impl OpenAiResponsesConfig {
         self
     }
 
+    /// 链式覆写 `CacheTtl::Extended` 对应的 `prompt_cache_retention` 值（如 `"24h"` 或 `"in_memory"`）。
+    #[must_use]
+    pub fn with_extended_cache_retention(mut self, retention: impl Into<String>) -> Self {
+        self.extended_cache_retention = retention.into();
+        self
+    }
+
     /// 设置是否省略 `temperature`。
     #[must_use]
     pub const fn with_omit_temperature(mut self, omit: bool) -> Self {
@@ -111,6 +122,7 @@ impl fmt::Debug for OpenAiResponsesConfig {
             )
             .field("omit_temperature", &self.omit_temperature)
             .field("service_tier", &self.service_tier)
+            .field("extended_cache_retention", &self.extended_cache_retention)
             .field("connect_timeout", &self.connect_timeout)
             .field("capabilities", &self.capabilities)
             .finish()
@@ -140,7 +152,7 @@ impl OpenAiResponsesProvider {
                 message: "openai responses base_url must not be empty".to_owned(),
             });
         }
-        let client = build_http_client(config.connect_timeout)?;
+        let client = build_http_client_for_url(config.connect_timeout, &config.base_url)?;
         Ok(Self { config, client })
     }
 }
@@ -245,8 +257,11 @@ pub(crate) fn build_request_body(request: &ModelRequest, config: &OpenAiResponse
         if let Some(key) = &request.cache_key {
             root.insert("prompt_cache_key".to_owned(), json!(key));
         }
-        if request.cache_ttl == CacheTtl::Extended {
-            root.insert("prompt_cache_retention".to_owned(), json!("12h"));
+        if request.cache_ttl == CacheTtl::Extended && !config.extended_cache_retention.is_empty() {
+            root.insert(
+                "prompt_cache_retention".to_owned(),
+                json!(config.extended_cache_retention),
+            );
         }
     }
 
@@ -333,7 +348,7 @@ fn append_assistant_items(msg: &Message, items: &mut Vec<Value>) {
                     "type": "function_call",
                     "call_id": id.as_str(),
                     "name": name,
-                    "arguments": input.to_string()
+                    "arguments": normalize_tool_use_input(input).to_string()
                 }));
             }
             _ => {}
@@ -818,6 +833,42 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.is_context_overflow());
+    }
+
+    #[test]
+    fn malformed_non_object_tool_use_input_is_wrapped_as_json_object() {
+        // 畸形非对象 ToolUse::input 回传时应包裹为合法 JSON 对象字符串
+        let cfg = OpenAiResponsesConfig::new("sk-resp-test");
+        let bad_req = ModelRequest {
+            model: "gpt-6.3-astra".to_owned(),
+            system_prompt: String::new(),
+            messages: vec![
+                Message::user_text("hi"),
+                Message {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::ToolUse {
+                        id: ToolCallId::new("call_resp_bad").unwrap(),
+                        name: "edit_file".to_owned(),
+                        input: Value::String("{broken".to_owned()),
+                    }],
+                },
+            ],
+            tools: Vec::new(),
+            max_tokens: 128,
+            temperature: None,
+            thinking: ThinkingConfig::disabled(),
+            enable_prompt_cache: false,
+            cache_ttl: CacheTtl::Standard,
+            cache_key: None,
+        };
+        let body = build_request_body(&bad_req, &cfg);
+        let raw_args = body["input"][1]["arguments"].as_str().unwrap();
+        let parsed_args: Value = serde_json::from_str(raw_args).unwrap();
+        assert!(
+            parsed_args.is_object(),
+            "expected JSON object, got {raw_args}"
+        );
+        assert_eq!(parsed_args["_invalid_input"], "{broken");
     }
 
     struct StubSpecTool;

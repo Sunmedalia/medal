@@ -170,7 +170,7 @@ impl BubblewrapSandbox {
         config.extra_writable_paths = config
             .extra_writable_paths
             .into_iter()
-            .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+            .map(|p| canonicalize_or_parent(&p))
             .collect();
         config.protected_read_only_subpaths = config
             .protected_read_only_subpaths
@@ -181,7 +181,7 @@ impl BubblewrapSandbox {
                 } else {
                     guard.canonical_root().join(p)
                 };
-                std::fs::canonicalize(&joined).unwrap_or(joined)
+                canonicalize_or_parent(&joined)
             })
             .collect();
         // 额外只读根目录（如位于 `/tmp` 下的 spill_dir）同步叠加 `--ro-bind`，
@@ -678,13 +678,27 @@ impl BubblewrapSandbox {
             .filter(|p| p.exists())
             .cloned()
             .collect();
-        let existing_protected: Vec<PathBuf> = self
+        let mut existing_protected: Vec<PathBuf> = self
             .config
             .protected_read_only_subpaths
             .iter()
             .filter(|p| p.exists())
             .cloned()
             .collect();
+        // Fail-Closed：若配置了 `.git/hooks` 或 `.git/config` 保护（allow_git_write=true），但宿主机 `.git`
+        // 目录中缺少对应挂载点（或为悬空软链接），回退保护整个 `.git` 防止绕过。
+        let git_dir = self.guard.canonical_root().join(".git");
+        if git_dir.is_dir() {
+            let missing_git_guard = self
+                .config
+                .protected_read_only_subpaths
+                .iter()
+                .filter(|p| p.starts_with(&git_dir) && *p != &git_dir)
+                .any(|p| !p.exists());
+            if missing_git_guard && !existing_protected.contains(&git_dir) {
+                existing_protected.push(git_dir);
+            }
+        }
         let mut denied_dirs = Vec::new();
         let mut denied_files = Vec::new();
         for path in &self.config.denied_read_paths {
@@ -696,8 +710,11 @@ impl BubblewrapSandbox {
                 }
             }
         }
-        let unset_env_keys =
-            crate::env::collect_current_scrubbed_env_keys(&self.config.env_policy, &spec.env);
+        let unset_env_keys = crate::env::collect_current_scrubbed_env_keys_for_network(
+            &self.config.env_policy,
+            &spec.env,
+            allow_network,
+        );
 
         let args = build_bwrap_args_with_hardening(
             self.guard.canonical_root(),

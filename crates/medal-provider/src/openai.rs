@@ -21,8 +21,9 @@ use medal_protocol::{ContentBlock, Role, StopReason, TokenUsage, ToolCallId};
 use serde_json::{Value, json};
 
 use crate::http::{
-    build_http_client, classify_http_error, drive_sse_stream, join_text_blocks,
-    join_thinking_blocks, map_reqwest_error, render_tool_output_text,
+    DEFAULT_SSE_IDLE_TIMEOUT, build_http_client_for_url, classify_http_error,
+    drive_sse_stream_with_options, join_text_blocks, join_thinking_blocks, map_reqwest_error,
+    normalize_tool_use_input, render_tool_output_text,
 };
 
 /// 发送系统提示词时使用的角色名。
@@ -269,7 +270,7 @@ impl OpenAiProvider {
                 message: "openai base_url must not be empty".to_owned(),
             });
         }
-        let client = build_http_client(config.connect_timeout)?;
+        let client = build_http_client_for_url(config.connect_timeout, &config.base_url)?;
         Ok(Self { config, client })
     }
 }
@@ -317,10 +318,12 @@ impl ModelProvider for OpenAiProvider {
             return Err(classify_http_error(status, &headers, &err_body));
         }
 
-        Ok(drive_sse_stream(
+        Ok(drive_sse_stream_with_options(
             response,
             OpenAiSseParser::default(),
+            DEFAULT_SSE_IDLE_TIMEOUT,
             |parser, _evt, data| parser.feed(data),
+            OpenAiSseParser::finish_on_eof,
         ))
     }
 }
@@ -450,7 +453,7 @@ fn append_wire_message(
                         "type": "function",
                         "function": {
                             "name": name,
-                            "arguments": input.to_string()
+                            "arguments": normalize_tool_use_input(input).to_string()
                         }
                     })),
                     _ => None,
@@ -615,11 +618,24 @@ impl OpenAiSseParser {
             }
         }
 
-        if let Some(reason) = choice["finish_reason"].as_str() {
+        if let Some(reason) = choice["finish_reason"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             self.finish_reason = Some(map_finish_reason(reason));
         }
 
         Ok(())
+    }
+
+    /// 流正常 EOF 时：仅当服务端已明确回报 `finish_reason` 却省略 `data: [DONE]` 才补发收尾事件；
+    /// 若中途断流（`finish_reason` 为 `None`），则不补发 `Done`，使上层按异常截断报错。
+    pub(crate) fn finish_on_eof(&mut self) -> Vec<ModelStreamEvent> {
+        if self.done_emitted || self.finish_reason.is_none() {
+            return Vec::new();
+        }
+        self.flush_done()
     }
 
     fn flush_done(&mut self) -> Vec<ModelStreamEvent> {
@@ -627,13 +643,18 @@ impl OpenAiSseParser {
             return Vec::new();
         }
         self.done_emitted = true;
+        let had_tool_calls = !self.open_calls.is_empty();
         let mut out: Vec<ModelStreamEvent> = std::mem::take(&mut self.open_calls)
             .into_values()
             .map(|id| ModelStreamEvent::ToolCallEnd { id })
             .collect();
-        out.push(ModelStreamEvent::Done {
-            stop_reason: self.finish_reason.unwrap_or(StopReason::EndTurn),
-        });
+        // 部分 OpenAI 兼容网关在流式返回 tool_calls 时误报 finish_reason="stop"，自动修正为 ToolUse。
+        let stop_reason = match (self.finish_reason, had_tool_calls) {
+            (None | Some(StopReason::EndTurn), true) => StopReason::ToolUse,
+            (Some(reason), _) => reason,
+            (None, false) => StopReason::EndTurn,
+        };
+        out.push(ModelStreamEvent::Done { stop_reason });
         out
     }
 }
@@ -811,6 +832,86 @@ mod tests {
                 stop_reason: StopReason::ToolUse
             })
         );
+    }
+
+    #[test]
+    fn sse_parser_handles_eof_without_done_and_promotes_stop_with_tool_calls() {
+        // 1. 收到明确 finish_reason 但网关漏发 [DONE]：EOF 正常补发 Done
+        let mut clean_eof = OpenAiSseParser::default();
+        let _ = clean_eof
+            .feed(r#"{"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]}"#)
+            .unwrap();
+        assert_eq!(
+            clean_eof.finish_on_eof(),
+            vec![ModelStreamEvent::Done {
+                stop_reason: StopReason::EndTurn
+            }]
+        );
+
+        // 2. 流式返回 tool_calls 但兼容网关误报 finish_reason="stop"：升级为 ToolUse
+        let mut misreported = OpenAiSseParser::default();
+        let _ = misreported
+            .feed(r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_x","type":"function","function":{"name":"read_file","arguments":"{}"}}]}}]}"#)
+            .unwrap();
+        let _ = misreported
+            .feed(r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#)
+            .unwrap();
+        let done_events = misreported.finish_on_eof();
+        assert_eq!(
+            done_events.last(),
+            Some(&ModelStreamEvent::Done {
+                stop_reason: StopReason::ToolUse
+            })
+        );
+
+        // 3. 中途断流（无 finish_reason 且无 [DONE]）：绝不补发 Done
+        let mut truncated = OpenAiSseParser::default();
+        let _ = truncated
+            .feed(r#"{"choices":[{"index":0,"delta":{"content":"partial"}}]}"#)
+            .unwrap();
+        assert_eq!(truncated.finish_on_eof(), [] as [ModelStreamEvent; 0]);
+
+        // 4. 空字符串 finish_reason="" 不得视为有效结束原因（防早断流伪成功）
+        let mut empty_finish = OpenAiSseParser::default();
+        let _ = empty_finish
+            .feed(r#"{"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":""}]}"#)
+            .unwrap();
+        assert_eq!(empty_finish.finish_on_eof(), [] as [ModelStreamEvent; 0]);
+
+        // 5. 畸形非对象 ToolUse::input 回传时应包裹为合法 JSON 对象字符串而非裸字符串
+        let cfg = OpenAiConfig::new("sk-test");
+        let bad_req = ModelRequest {
+            model: "gpt-4o".to_owned(),
+            system_prompt: String::new(),
+            messages: vec![
+                Message::user_text("hi"),
+                Message {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::ToolUse {
+                        id: ToolCallId::new("call_bad").unwrap(),
+                        name: "edit_file".to_owned(),
+                        input: Value::String("{broken".to_owned()),
+                    }],
+                },
+            ],
+            tools: Vec::new(),
+            max_tokens: 128,
+            temperature: None,
+            thinking: ThinkingConfig::disabled(),
+            enable_prompt_cache: false,
+            cache_ttl: CacheTtl::Standard,
+            cache_key: None,
+        };
+        let body = build_request_body(&bad_req, &cfg);
+        let raw_args = body["messages"][1]["tool_calls"][0]["function"]["arguments"]
+            .as_str()
+            .unwrap();
+        let parsed_args: Value = serde_json::from_str(raw_args).unwrap();
+        assert!(
+            parsed_args.is_object(),
+            "expected JSON object, got {raw_args}"
+        );
+        assert_eq!(parsed_args["_invalid_input"], "{broken");
     }
 
     struct StubSpecTool;

@@ -1023,10 +1023,22 @@ async fn handle_permissions_cmd<S: CommandSink>(
     } else {
         approved.join(", ")
     };
+    let mut pattern_entries = Vec::new();
+    for (tool, patterns) in &snap.session_approved_patterns {
+        for pat in patterns {
+            pattern_entries.push(format!("{tool}:{pat}"));
+        }
+    }
+    let patterns_str = if pattern_entries.is_empty() {
+        "(none)".to_owned()
+    } else {
+        pattern_entries.join(", ")
+    };
     let mut out = String::new();
     let _ = writeln!(out, "Policy mode: {}", format_policy_mode(snap.policy_mode));
     let _ = writeln!(out, "OS sandbox:  {}", ctx.cfg.sandbox_enabled);
     let _ = writeln!(out, "Session approved tools: {approved_str}");
+    let _ = writeln!(out, "Session approved patterns: {patterns_str}");
     let _ = writeln!(
         out,
         "Configured custom rules: {}",
@@ -1444,9 +1456,18 @@ async fn handle_tools_cmd<S: CommandSink>(
             PolicyDecision::Ask { .. } => "ask",
             PolicyDecision::Deny { .. } => "deny",
         };
+        let scoped_suffix = snap
+            .session_approved_patterns
+            .get(&spec.name)
+            .filter(|pats| !pats.is_empty())
+            .map(|pats| {
+                let joined: Vec<&str> = pats.iter().map(String::as_str).collect();
+                format!(" [session patterns: {}]", joined.join(", "))
+            })
+            .unwrap_or_default();
         let _ = writeln!(
             out,
-            "  - {:<16} {:<12} {:<18} policy={} ({})",
+            "  - {:<16} {:<12} {:<18} policy={} ({}){scoped_suffix}",
             spec.name,
             format!("{:?}", spec.capability),
             format!("{:?}", spec.concurrency),
@@ -1757,6 +1778,29 @@ pub fn format_config_report(cfg: &ResolvedConfig) -> String {
         cfg.sandbox_prefs.include_dev_caches,
         cfg.sandbox_prefs.scrub_secrets
     );
+    if !cfg.sandbox_prefs.extra_writable_paths.is_empty() {
+        let paths: Vec<String> = cfg
+            .sandbox_prefs
+            .extra_writable_paths
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        let _ = writeln!(out, "  sandbox_writable:   {}", paths.join(", "));
+    }
+    if !cfg.sandbox_prefs.pass_env.is_empty() {
+        let _ = writeln!(
+            out,
+            "  sandbox_pass_env:   {}",
+            cfg.sandbox_prefs.pass_env.join(", ")
+        );
+    }
+    if !cfg.sandbox_prefs.extra_scrub_env.is_empty() {
+        let _ = writeln!(
+            out,
+            "  sandbox_scrub_env:  {}",
+            cfg.sandbox_prefs.extra_scrub_env.join(", ")
+        );
+    }
     let _ = writeln!(
         out,
         "  thinking:           {:?} (effort={:?})",

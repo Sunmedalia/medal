@@ -42,6 +42,12 @@ enum InteractiveChoice {
     SwitchToAutoEditAndApprove,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ParsedApprovalReply {
+    Choice(InteractiveChoice),
+    RetrySessionUnavailable,
+}
+
 /// 驱动单个 Turn 的完整事件循环，支持 `Ctrl-C` 中断当前 Turn 而不退出整个 REPL。
 pub async fn drive_turn<W: Write>(
     handle: &SessionHandle,
@@ -90,8 +96,13 @@ async fn drive_turn_inner<W: Write>(
 
                 sink.on_event(&evt)?;
                 match evt {
-                    AgentEvent::ApprovalRequested { call_id, .. } => {
-                        match resolve_approval(approval).await {
+                    AgentEvent::ApprovalRequested {
+                        call_id,
+                        tool_name,
+                        input,
+                        ..
+                    } => {
+                        match resolve_approval(approval, &tool_name, &input).await {
                             InteractiveChoice::Decision(decision) => {
                                 handle.approve_tool(call_id, decision).await?;
                             }
@@ -159,8 +170,13 @@ pub async fn drive_turn_rendered<W: Write>(
 
                 renderer.render_event(&evt)?;
                 match evt {
-                    AgentEvent::ApprovalRequested { call_id, .. } => {
-                        match resolve_approval(approval).await {
+                    AgentEvent::ApprovalRequested {
+                        call_id,
+                        tool_name,
+                        input,
+                        ..
+                    } => {
+                        match resolve_approval(approval, &tool_name, &input).await {
                             InteractiveChoice::Decision(decision) => {
                                 handle.approve_tool(call_id, decision).await?;
                             }
@@ -490,32 +506,68 @@ async fn submit_prompt_input(
     Ok(())
 }
 
-async fn resolve_approval(handler: ApprovalHandler) -> InteractiveChoice {
+async fn resolve_approval(
+    handler: ApprovalHandler,
+    tool_name: &str,
+    input: &serde_json::Value,
+) -> InteractiveChoice {
     match handler {
         ApprovalHandler::AutoApprove => InteractiveChoice::Decision(ApprovalDecision::ApproveOnce),
         ApprovalHandler::DenyAll => InteractiveChoice::Decision(ApprovalDecision::Deny {
             reason: Some("denied by non-interactive policy".to_owned()),
         }),
-        ApprovalHandler::Interactive => prompt_approval_stdin().await,
+        ApprovalHandler::Interactive => {
+            let is_shell = matches!(tool_name, "shell_exec" | "shell_bg_start");
+            let session_decision = if is_shell {
+                medal_core::suggest_session_approval_scope(tool_name, input)
+                    .map(|pattern| ApprovalDecision::ApprovePatternForSession { pattern })
+            } else {
+                Some(ApprovalDecision::ApproveForSession)
+            };
+            prompt_approval_stdin(session_decision).await
+        }
     }
 }
 
-async fn prompt_approval_stdin() -> InteractiveChoice {
-    tokio::task::spawn_blocking(|| {
+async fn prompt_approval_stdin(session_decision: Option<ApprovalDecision>) -> InteractiveChoice {
+    tokio::task::spawn_blocking(move || {
         let mut stderr = io::stderr();
-        let _ = write!(
-            stderr,
-            "  Approve tool? [y] once / [s] session / [e] auto-edit / [N] deny (or 'n: reason'): "
-        );
-        let _ = stderr.flush();
+        let prompt = match &session_decision {
+            Some(ApprovalDecision::ApprovePatternForSession { pattern }) => format!(
+                "  Approve tool? [y] once / [s] session ({pattern}) / [e] auto-edit / [N] deny (or 'n: reason'): "
+            ),
+            Some(_) => "  Approve tool? [y] once / [s] session / [e] auto-edit / [N] deny (or 'n: reason'): ".to_owned(),
+            None => "  Approve tool? [y] once / [e] auto-edit / [N] deny (or 'n: reason'; [s] unavailable for this shell command): ".to_owned(),
+        };
 
-        let mut input = String::new();
-        if io::stdin().read_line(&mut input).is_err() {
-            return InteractiveChoice::Decision(ApprovalDecision::Deny {
-                reason: Some("failed to read approval from stdin".to_owned()),
-            });
+        loop {
+            let _ = write!(stderr, "{prompt}");
+            let _ = stderr.flush();
+
+            let mut input = String::new();
+            match io::stdin().read_line(&mut input) {
+                Ok(0) => {
+                    return InteractiveChoice::Decision(ApprovalDecision::Deny {
+                        reason: Some("stdin closed before approval".to_owned()),
+                    });
+                }
+                Err(_) => {
+                    return InteractiveChoice::Decision(ApprovalDecision::Deny {
+                        reason: Some("failed to read approval from stdin".to_owned()),
+                    });
+                }
+                Ok(_) => {}
+            }
+            match parse_approval_reply(&input, session_decision.as_ref()) {
+                ParsedApprovalReply::Choice(choice) => return choice,
+                ParsedApprovalReply::RetrySessionUnavailable => {
+                    let _ = writeln!(
+                        stderr,
+                        "  [s] session approval is unavailable for this shell command (compound, network, or unrestricted program); enter [y] once, [e] auto-edit, or [N] deny."
+                    );
+                }
+            }
         }
-        parse_approval_reply(&input)
     })
     .await
     .unwrap_or_else(|_| {
@@ -525,13 +577,25 @@ async fn prompt_approval_stdin() -> InteractiveChoice {
     })
 }
 
-fn parse_approval_reply(raw: &str) -> InteractiveChoice {
+fn parse_approval_reply(
+    raw: &str,
+    session_decision: Option<&ApprovalDecision>,
+) -> ParsedApprovalReply {
     let trimmed = raw.trim();
     let lower = trimmed.to_ascii_lowercase();
     match lower.as_str() {
-        "y" | "yes" => InteractiveChoice::Decision(ApprovalDecision::ApproveOnce),
-        "s" | "session" | "a" => InteractiveChoice::Decision(ApprovalDecision::ApproveForSession),
-        "e" | "edit" | "auto-edit" => InteractiveChoice::SwitchToAutoEditAndApprove,
+        "y" | "yes" => {
+            ParsedApprovalReply::Choice(InteractiveChoice::Decision(ApprovalDecision::ApproveOnce))
+        }
+        "s" | "session" | "a" => match session_decision {
+            Some(decision) => {
+                ParsedApprovalReply::Choice(InteractiveChoice::Decision(decision.clone()))
+            }
+            None => ParsedApprovalReply::RetrySessionUnavailable,
+        },
+        "e" | "edit" | "auto-edit" => {
+            ParsedApprovalReply::Choice(InteractiveChoice::SwitchToAutoEditAndApprove)
+        }
         _ => {
             let reason = trimmed
                 .strip_prefix("n:")
@@ -539,9 +603,9 @@ fn parse_approval_reply(raw: &str) -> InteractiveChoice {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map_or_else(|| "denied by user in CLI prompt".to_owned(), str::to_owned);
-            InteractiveChoice::Decision(ApprovalDecision::Deny {
+            ParsedApprovalReply::Choice(InteractiveChoice::Decision(ApprovalDecision::Deny {
                 reason: Some(reason),
-            })
+            }))
         }
     }
 }
@@ -699,5 +763,25 @@ mod tests {
         assert!(invalid.cancelled);
         assert!(invalid.freeform_text.is_none());
         assert_eq!(invalid.selected_options, [] as [String; 0]);
+    }
+
+    #[test]
+    fn parse_approval_reply_respects_scoped_shell_decision() {
+        let scoped = ApprovalDecision::ApprovePatternForSession {
+            pattern: "pytest *".to_owned(),
+        };
+        assert_eq!(
+            parse_approval_reply("s\n", Some(&scoped)),
+            ParsedApprovalReply::Choice(InteractiveChoice::Decision(scoped))
+        );
+        // 禁用会话放行时，`s` 绝不静默批准，而是要求用户重新确认 y/n
+        assert_eq!(
+            parse_approval_reply("s\n", None),
+            ParsedApprovalReply::RetrySessionUnavailable
+        );
+        assert_eq!(
+            parse_approval_reply("y\n", None),
+            ParsedApprovalReply::Choice(InteractiveChoice::Decision(ApprovalDecision::ApproveOnce))
+        );
     }
 }

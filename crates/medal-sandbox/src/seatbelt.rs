@@ -25,6 +25,8 @@ pub struct SeatbeltConfig {
     pub extra_read_only_paths: Vec<PathBuf>,
     /// 工作区内部强制保持只读的子路径（默认保护 `.git` 目录防止子进程篡改 Git 元数据或 hooks）。
     pub protected_read_only_subpaths: Vec<PathBuf>,
+    /// 禁止重命名/删除/重建的字面量路径（例如开启 `allow_git_write` 时锁定 `.git` 防止 `mv .git` 替换）。
+    pub protected_no_unlink_paths: Vec<PathBuf>,
     /// 拒绝子进程读取与写入的宿主机敏感路径（如 `~/.ssh`、`~/.aws`、`~/.medal/auth.json`）。
     pub denied_read_paths: Vec<PathBuf>,
     /// 是否自动附加默认敏感凭据目录拒读清单（默认 `true`）。
@@ -52,6 +54,7 @@ impl Default for SeatbeltConfig {
             extra_writable_paths: paths,
             extra_read_only_paths: Vec::new(),
             protected_read_only_subpaths: vec![PathBuf::from(".git")],
+            protected_no_unlink_paths: Vec::new(),
             denied_read_paths: Vec::new(),
             deny_default_secret_reads: true,
             allow_loopback: true,
@@ -76,13 +79,13 @@ impl SeatbeltSandbox {
     ) -> Result<Self, SandboxError> {
         let guard = WorkspacePathGuard::new(workspace_root)?
             .with_read_only_roots(config.extra_read_only_paths.clone());
-        // 尽量规范化额外可写目录，避免 `/tmp` -> `/private/tmp` 软链接导致 Seatbelt subpath 不命中
+        // 尽量规范化额外可写目录（含尚不存在但父目录带软链接如 /var -> /private/var 的路径）
         config.extra_writable_paths = config
             .extra_writable_paths
             .into_iter()
-            .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+            .map(|p| canonicalize_or_parent(&p))
             .collect();
-        // 对相对子路径解析到工作区根下；若尚不存在也保留完整目标路径以封堵新建篡改
+        // 对相对子路径解析到工作区根下，并通过 canonicalize_or_parent 穿透已存在的软链接父目录（如 .git -> real_git）
         config.protected_read_only_subpaths = config
             .protected_read_only_subpaths
             .into_iter()
@@ -92,7 +95,19 @@ impl SeatbeltSandbox {
                 } else {
                     guard.canonical_root().join(p)
                 };
-                std::fs::canonicalize(&joined).unwrap_or(joined)
+                canonicalize_or_parent(&joined)
+            })
+            .collect();
+        config.protected_no_unlink_paths = config
+            .protected_no_unlink_paths
+            .into_iter()
+            .map(|p| {
+                let joined = if p.is_absolute() {
+                    p
+                } else {
+                    guard.canonical_root().join(p)
+                };
+                canonicalize_or_parent(&joined)
             })
             .collect();
         // 额外只读根目录（如位于系统临时目录下的 spill_dir）同步加入 OS 级只读保护，
@@ -156,6 +171,28 @@ pub fn build_seatbelt_profile_with_options(
     allow_network: bool,
     allow_loopback: bool,
 ) -> String {
+    build_seatbelt_profile_full(
+        workspace_root,
+        extra_writable,
+        protected_read_only,
+        &[],
+        denied_read_paths,
+        allow_network,
+        allow_loopback,
+    )
+}
+
+/// 纯函数：构造完整 macOS SBPL 策略字符串（额外支持 `protected_no_unlink` 防 `.git` 重命名替换）。
+#[allow(clippy::too_many_arguments)]
+pub fn build_seatbelt_profile_full(
+    workspace_root: &Path,
+    extra_writable: &[PathBuf],
+    protected_read_only: &[PathBuf],
+    protected_no_unlink: &[PathBuf],
+    denied_read_paths: &[PathBuf],
+    allow_network: bool,
+    allow_loopback: bool,
+) -> String {
     let mut profile = String::from("(version 1)\n(allow default)\n(deny file-write*)\n");
     profile.push_str("(allow file-write*\n");
     profile.push_str("    (literal \"/dev/null\")\n");
@@ -180,6 +217,27 @@ pub fn build_seatbelt_profile_with_options(
             let _ = writeln!(
                 profile,
                 "    (subpath \"{}\")",
+                escape_sbpl(&path.to_string_lossy())
+            );
+        }
+        profile.push_str(")\n");
+    }
+    if !protected_no_unlink.is_empty() {
+        // 封堵 `allow_git_write = true` 下通过 `mv .git .git_orig && ln -s .evil .git` 替换目录绕过钩子保护
+        profile.push_str("(deny file-write-unlink\n");
+        for path in protected_no_unlink {
+            let _ = writeln!(
+                profile,
+                "    (literal \"{}\")",
+                escape_sbpl(&path.to_string_lossy())
+            );
+        }
+        profile.push_str(")\n");
+        profile.push_str("(deny file-write-create\n");
+        for path in protected_no_unlink {
+            let _ = writeln!(
+                profile,
+                "    (literal \"{}\")",
                 escape_sbpl(&path.to_string_lossy())
             );
         }
@@ -276,10 +334,11 @@ impl SeatbeltSandbox {
             .config
             .allow_network_override
             .unwrap_or(spec.allow_network);
-        let profile = build_seatbelt_profile_with_options(
+        let profile = build_seatbelt_profile_full(
             self.guard.canonical_root(),
             &self.config.extra_writable_paths,
             &self.config.protected_read_only_subpaths,
+            &self.config.protected_no_unlink_paths,
             &self.config.denied_read_paths,
             allow_network,
             self.config.allow_loopback,
@@ -292,7 +351,12 @@ impl SeatbeltSandbox {
             .arg(&spec.program)
             .args(&spec.args)
             .current_dir(safe_cwd);
-        crate::env::apply_env_policy(&mut cmd, &self.config.env_policy, &spec.env);
+        crate::env::apply_env_policy_for_network(
+            &mut cmd,
+            &self.config.env_policy,
+            &spec.env,
+            allow_network,
+        );
         Ok(cmd)
     }
 }
@@ -412,6 +476,19 @@ mod tests {
             false,
         );
         assert!(!strict.contains("localhost:*"));
+
+        let no_unlink = build_seatbelt_profile_full(
+            ws,
+            &extra,
+            &protected,
+            &[PathBuf::from("/tmp/ws/.git")],
+            &denied_reads,
+            false,
+            true,
+        );
+        assert!(no_unlink.contains("(deny file-write-unlink"));
+        assert!(no_unlink.contains("(deny file-write-create"));
+        assert!(no_unlink.contains(r#"(literal "/tmp/ws/.git")"#));
     }
 
     #[cfg(target_os = "macos")]

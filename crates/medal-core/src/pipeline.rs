@@ -478,7 +478,7 @@ impl ToolPipeline {
                     }
                 };
 
-                let record = ApprovalRecord {
+                let mut record = ApprovalRecord {
                     turn_id,
                     call_id: call_id.clone(),
                     tool_name: spec.name.clone(),
@@ -489,6 +489,22 @@ impl ToolPipeline {
                     ApprovalDecision::ApproveOnce => Ok((Some(record), None)),
                     ApprovalDecision::ApproveForSession => {
                         self.policy.write().await.approve_for_session(&spec.name);
+                        Ok((Some(record), None))
+                    }
+                    ApprovalDecision::ApprovePatternForSession { pattern } => {
+                        let accepted = self
+                            .policy
+                            .write()
+                            .await
+                            .approve_pattern_for_session(&spec.name, &pattern);
+                        if !accepted {
+                            tracing::warn!(
+                                tool = %spec.name,
+                                pattern = %pattern,
+                                "rejected unsafe session approval pattern; recording as ApproveOnce"
+                            );
+                            record.decision = ApprovalDecision::ApproveOnce;
+                        }
                         Ok((Some(record), None))
                     }
                     ApprovalDecision::Deny { reason } => {

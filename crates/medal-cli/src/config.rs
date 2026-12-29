@@ -1447,10 +1447,7 @@ pub(crate) fn resolve_api_key_with_source(
     // 4. 非 Anthropic 协议且命中自定义/本地网关时允许无密钥运行。
     let is_keyless_gateway = entry.protocol != WireProtocol::AnthropicMessages
         && endpoint.is_some_and(|ep| {
-            let lower = ep.to_ascii_lowercase();
-            let is_local = lower.contains("://localhost")
-                || lower.contains("://127.0.0.1")
-                || lower.contains("://[::1]");
+            let is_local = medal_provider::is_loopback_base_url(ep);
             let is_custom = !provider_endpoint_matches_official(&norm_provider, Some(ep))
                 && catalog_default_base.map(|d| d.trim_end_matches('/')) != Some(ep);
             is_local || is_custom
@@ -2023,5 +2020,62 @@ mod tests {
         assert!(raw.contains("# keep sibling tui comment"));
         assert!(raw.contains("mouse_scroll = true"));
         assert!(raw.contains("fullscreen = true"));
+    }
+
+    #[test]
+    fn keyless_lan_gateway_builds_provider_while_keyless_openrouter_default_is_rejected() {
+        let catalog = ModelCatalog::builtin();
+        let cli_lan = Cli::parse_from([
+            "medal",
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-6.3-astra",
+            "--base-url",
+            "http://192.168.1.50:11434/v1",
+        ]);
+        let resolved_lan = resolve_config_with_auth(
+            &cli_lan,
+            None,
+            None,
+            &catalog,
+            false,
+            &AuthStore::default(),
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(
+            resolved_lan.api_key_source,
+            ApiKeySource::KeylessLocalGateway
+        );
+        assert!(
+            crate::wiring::build_provider(&resolved_lan).is_ok(),
+            "keyless custom LAN gateway must build provider"
+        );
+
+        let cli_spoofed = Cli::parse_from([
+            "medal",
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-6.3-astra",
+            "--base-url",
+            "https://api.openai.com/v1",
+        ]);
+        let resolved_official = resolve_config_with_auth(
+            &cli_spoofed,
+            None,
+            None,
+            &catalog,
+            false,
+            &AuthStore::default(),
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(resolved_official.api_key_source, ApiKeySource::Missing);
+        assert!(
+            crate::wiring::build_provider(&resolved_official).is_err(),
+            "official endpoint without API key must fail to build provider"
+        );
     }
 }
