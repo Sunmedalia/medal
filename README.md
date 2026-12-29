@@ -38,27 +38,11 @@
 ---
 
 ```text
-╭─ medal v0.0.1 ──────────────────────────────────────────────────────────────────────╮
-│ model      claude-sonnet-5-6 (AnthropicMessages · thinking:medium)                  │
-│ workspace  /repo/medal (git:main)                                                   │
-│ session    0195c8a2 · mode:standard · sandbox:on · mem:2 · cmds:25+0                │
-╰─────────────────────────────────────────────────────────────────────────────────────╯
+  ╲ ╱  medal  v0.0.2
+   ◉   medal · main
 
-● Read(crates/medal-core/src/pipeline.rs L655-760)  [0.01s]
-  ⎿  fn summarize_tool_input(input: &Value) -> Value {
-
-╭ Approval Required ──────────────────────────────────────────────────────────────────╮
-│ Edit(src/lib.rs)  [FsWrite]                                                         │
-│ write requires user confirmation under standard policy                              │
-│ --- src/lib.rs                                                                      │
-│ +++ src/lib.rs                                                                      │
-│ @@ -1,2 +1,2 @@                                                                     │
-│ -let budget = 32_768;                                                               │
-│ +let budget = MAX_TOOL_INPUT_TOTAL_BYTES;                                           │
-│ [y] Once  [s] Session  [e] Auto-Edit  [n] Deny  [r] Reason          1/2 PgUp/PgDn   │
-╰─────────────────────────────────────────────────────────────────────────────────────╯
-  ❯ Inspect @crates/medal-core/src/pipeline.rs and add a regression test
-  standard │ main │ claude-sonnet-5-6 │ 12% ctx │ $0.0042 · Shift+Tab mode · Ctrl+O details
+  ❯ Message medal…
+  standard  claude-sonnet-5-6                             12% ctx  /help
 ```
 
 ---
@@ -75,7 +59,7 @@ curl -fsSL https://raw.githubusercontent.com/Sunmedalia/medal/main/install.sh | 
 
 ```bash
 # 安装指定版本或自定义目录
-curl -fsSL https://raw.githubusercontent.com/Sunmedalia/medal/main/install.sh | MEDAL_VERSION=v0.0.1 sh
+curl -fsSL https://raw.githubusercontent.com/Sunmedalia/medal/main/install.sh | MEDAL_VERSION=v0.0.2 sh
 curl -fsSL https://raw.githubusercontent.com/Sunmedalia/medal/main/install.sh | sh -s -- --dir /usr/local/bin
 ```
 
