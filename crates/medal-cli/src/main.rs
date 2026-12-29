@@ -99,7 +99,7 @@ async fn main() -> ExitCode {
         .with_ansi(!cli.will_use_tui())
         .try_init();
 
-    match medal_cli::run_cli(cli).await {
+    match Box::pin(medal_cli::run_cli(cli)).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("medal error: {err}");

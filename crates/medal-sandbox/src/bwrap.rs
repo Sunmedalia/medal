@@ -12,6 +12,7 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use medal_core::{CommandOutput, CommandSpec, ExecutionSandbox, PathAccess, SandboxError};
@@ -216,6 +217,51 @@ impl ExecutionSandbox for BubblewrapSandbox {
         spec: CommandSpec,
         cancel: CancellationToken,
     ) -> Result<CommandOutput, SandboxError> {
+        let cmd = self.build_bwrap_command(&spec)?;
+        crate::process::run_command(cmd, spec.timeout, cancel).await
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn exec_streaming(
+        &self,
+        spec: CommandSpec,
+        cancel: CancellationToken,
+        on_chunk: Arc<dyn Fn(bool, &str) + Send + Sync>,
+    ) -> Result<CommandOutput, SandboxError> {
+        let cmd = self.build_bwrap_command(&spec)?;
+        crate::process::run_command_streaming(cmd, spec.timeout, cancel, Some(on_chunk)).await
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    async fn exec(
+        &self,
+        _spec: CommandSpec,
+        _cancel: CancellationToken,
+    ) -> Result<CommandOutput, SandboxError> {
+        Err(SandboxError::Unsupported {
+            message: "BubblewrapSandbox is only supported on Linux".to_owned(),
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    async fn exec_streaming(
+        &self,
+        _spec: CommandSpec,
+        _cancel: CancellationToken,
+        _on_chunk: Arc<dyn Fn(bool, &str) + Send + Sync>,
+    ) -> Result<CommandOutput, SandboxError> {
+        Err(SandboxError::Unsupported {
+            message: "BubblewrapSandbox is only supported on Linux".to_owned(),
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl BubblewrapSandbox {
+    fn build_bwrap_command(
+        &self,
+        spec: &CommandSpec,
+    ) -> Result<tokio::process::Command, SandboxError> {
         let safe_cwd = self.guard.validate(&spec.cwd, PathAccess::Read)?;
         let allow_network = self
             .config
@@ -244,24 +290,13 @@ impl ExecutionSandbox for BubblewrapSandbox {
             &existing_extra,
             &existing_protected,
             &self.config,
-            &spec,
+            spec,
             allow_network,
         );
 
         let mut cmd = tokio::process::Command::new(&self.config.bwrap_path);
         cmd.args(&args);
-        crate::process::run_command(cmd, spec.timeout, cancel).await
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    async fn exec(
-        &self,
-        _spec: CommandSpec,
-        _cancel: CancellationToken,
-    ) -> Result<CommandOutput, SandboxError> {
-        Err(SandboxError::Unsupported {
-            message: "BubblewrapSandbox is only supported on Linux".to_owned(),
-        })
+        Ok(cmd)
     }
 }
 

@@ -9,18 +9,35 @@ use medal_core::{
     AgentRuntime, CompactionStrategy, CoreError, ExecutionSandbox, HeuristicTokenEstimator,
     ModelCompactor, ModelProvider, PolicyConfig, PolicyEngine, ProjectionConfig,
     ProtectedPathPolicy, RulePolicy, RuntimeConfig, RuntimeDeps, SessionHandle, SessionStore,
-    ShellPrefixPolicy, SubagentSpawner, TokenEstimator, ToolRegistry, TruncationConfig,
+    ShellPrefixPolicy, SubagentModelResolver, SubagentResolvedModel, SubagentSpawner,
+    TokenEstimator, ToolRegistry, TruncationConfig, subagent::DEFAULT_SUBAGENT_MAX_CONCURRENCY,
 };
 use medal_protocol::{AgentEvent, EntryId, SessionEntry, SessionId, SessionMeta};
-use medal_provider::{UnconfiguredProvider, build_provider_from_catalog_entry};
+use medal_provider::{ModelCatalog, UnconfiguredProvider, build_provider_from_catalog_entry};
 use medal_sandbox::{NoopSandbox, default_sandbox_for_platform_with_read_only_roots};
 use medal_store::{JsonlSessionStore, MemorySessionStore};
-use medal_tools::register_coding_tools;
+use medal_tools::{BackgroundShellManager, CodingToolpack};
 use tempfile::TempDir;
 use tokio::sync::mpsc;
 
-use crate::config::{ResolvedConfig, ResumePrompt};
+use crate::auth::AuthStore;
+use crate::config::{FileConfig, ResolvedConfig, ResumePrompt, resolve_model_override_with_auth};
 use crate::error::CliError;
+
+/// 控制会话工具装配与交互能力的扩展选项（默认按非交互模式装配，保持无头调用安全）。
+#[derive(Debug, Clone, Default)]
+pub struct SessionWiringOptions {
+    /// 是否为交互式 TUI / REPL 会话（开启时注册 `ask_user` 并允许向用户提问）。
+    pub interactive: bool,
+    /// 可选模型目录，用于子代理按 `model` 参数路由至轻快模型。
+    pub catalog: Option<ModelCatalog>,
+    /// 可选已保存凭据存储，用于子代理跨提供商安全解析密钥。
+    pub auth_store: Option<AuthStore>,
+    /// 可选全局配置层快照。
+    pub global_cfg: Option<FileConfig>,
+    /// 可选项目配置层快照。
+    pub project_cfg: Option<FileConfig>,
+}
 
 /// 装配完毕、随时可接收交互指令的运行时会话句柄打包结构体。
 pub struct WiredSession {
@@ -34,12 +51,32 @@ pub struct WiredSession {
     pub head_entry_id: Option<EntryId>,
     /// 会话专属截断输出落盘临时目录（随会话释放自动清理，不污染工作区）。
     spill_dir: Option<Arc<TempDir>>,
+    /// 会话级后台沙箱 Shell 管理器（退出或切换会话时统一清理进程组）。
+    bg_shells: Arc<BackgroundShellManager>,
+    /// 当前会话是否处于交互模式（用于 `/model`、`/new`、`/resume` 重装时保持一致）。
+    interactive: bool,
 }
 
 impl WiredSession {
     /// 返回当前会话的工具截断落盘目录路径（如已创建）。
     pub fn spill_dir_path(&self) -> Option<&Path> {
         self.spill_dir.as_deref().map(TempDir::path)
+    }
+
+    /// 返回当前会话共享的后台 Shell 管理器句柄。
+    pub fn bg_shells(&self) -> Arc<BackgroundShellManager> {
+        Arc::clone(&self.bg_shells)
+    }
+
+    /// 当前会话是否启用了交互式能力（如 `ask_user`）。
+    pub const fn is_interactive(&self) -> bool {
+        self.interactive
+    }
+
+    /// 优雅终止所有后台沙箱进程组并关闭运行时 Actor。
+    pub async fn shutdown(&self) {
+        self.bg_shells.stop_all().await;
+        let _ = self.handle.shutdown().await;
     }
 }
 
@@ -142,6 +179,51 @@ pub fn build_policy_engine(cfg: &ResolvedConfig) -> PolicyEngine {
     engine
 }
 
+struct CatalogSubagentModelResolver {
+    base_cfg: ResolvedConfig,
+    base_provider: Arc<dyn ModelProvider>,
+    catalog: ModelCatalog,
+    auth_store: AuthStore,
+    global_cfg: Option<FileConfig>,
+    project_cfg: Option<FileConfig>,
+}
+
+impl SubagentModelResolver for CatalogSubagentModelResolver {
+    fn resolve(&self, model_spec: &str) -> Result<Option<SubagentResolvedModel>, CoreError> {
+        let Ok(target_cfg) = resolve_model_override_with_auth(
+            &self.base_cfg,
+            self.global_cfg.as_ref(),
+            self.project_cfg.as_ref(),
+            &self.catalog,
+            model_spec,
+            None,
+            &self.auth_store,
+            |k| std::env::var(k).ok(),
+        ) else {
+            return Ok(None);
+        };
+
+        let same_endpoint = target_cfg.catalog_entry.provider_id
+            == self.base_cfg.catalog_entry.provider_id
+            && target_cfg.base_url == self.base_cfg.base_url
+            && target_cfg.api_key == self.base_cfg.api_key;
+        let provider = if same_endpoint {
+            Arc::clone(&self.base_provider)
+        } else {
+            build_provider(&target_cfg).map_err(|err| CoreError::Config {
+                message: err.to_string(),
+            })?
+        };
+
+        Ok(Some(SubagentResolvedModel {
+            model_id: target_cfg.catalog_entry.model_id,
+            provider,
+            budget: target_cfg.budget,
+            max_tokens: target_cfg.max_tokens,
+        }))
+    }
+}
+
 /// 为指定模型配置构造对应的 `CodingToolpack` 工具注册表与 `CompactionStrategy`（供启动与热切换共用）。
 pub async fn build_coding_registry_and_compactor(
     cfg: &ResolvedConfig,
@@ -160,15 +242,41 @@ pub async fn build_coding_registry_and_compactor_with_spill(
     policy: &PolicyEngine,
     spill_dir: Option<&Path>,
 ) -> Result<(Arc<ToolRegistry>, Arc<dyn CompactionStrategy>), CliError> {
+    let bg_shells = Arc::new(BackgroundShellManager::new());
+    build_coding_registry_and_compactor_with_options(
+        cfg,
+        provider,
+        sandbox,
+        policy,
+        spill_dir,
+        bg_shells,
+        &SessionWiringOptions::default(),
+    )
+    .await
+}
+
+/// 完整参数化构造工具注册表与压缩策略：支持子代理模型路由、后台 Shell 复用与交互式 `ask_user` 开关。
+#[allow(clippy::too_many_arguments)]
+pub async fn build_coding_registry_and_compactor_with_options(
+    cfg: &ResolvedConfig,
+    provider: &Arc<dyn ModelProvider>,
+    sandbox: &Arc<dyn ExecutionSandbox>,
+    policy: &PolicyEngine,
+    spill_dir: Option<&Path>,
+    bg_shells: Arc<BackgroundShellManager>,
+    opts: &SessionWiringOptions,
+) -> Result<(Arc<ToolRegistry>, Arc<dyn CompactionStrategy>), CliError> {
     let estimator: Arc<dyn TokenEstimator> = Arc::new(HeuristicTokenEstimator);
     let compactor: Arc<dyn CompactionStrategy> = Arc::new(ModelCompactor::new(
         Arc::clone(provider),
         Arc::clone(&estimator),
     ));
 
-    // 子代理使用基础文件/搜索/Shell 工具并接入独立内存存储，杜绝子代理历史污染用户会话与套娃派生。
+    // 子代理仅使用基础 8 工具并接入独立内存存储，杜绝历史污染、套娃派生、后台进程泄漏与交互挂起。
     let mut base_registry = ToolRegistry::new();
-    register_coding_tools(&mut base_registry, None).await?;
+    base_registry
+        .register_provider(&CodingToolpack::new())
+        .await?;
     let subagent_store: Arc<dyn SessionStore> = Arc::new(MemorySessionStore::new());
     let truncation = TruncationConfig {
         spill_dir: spill_dir.map(Path::to_path_buf),
@@ -182,6 +290,17 @@ pub async fn build_coding_registry_and_compactor_with_spill(
         cache_ttl: cfg.cache_ttl,
         ..ProjectionConfig::default()
     };
+
+    let model_resolver = opts.catalog.as_ref().map(|catalog| {
+        Arc::new(CatalogSubagentModelResolver {
+            base_cfg: cfg.clone(),
+            base_provider: Arc::clone(provider),
+            catalog: catalog.clone(),
+            auth_store: opts.auth_store.clone().unwrap_or_default(),
+            global_cfg: opts.global_cfg.clone(),
+            project_cfg: opts.project_cfg.clone(),
+        }) as Arc<dyn SubagentModelResolver>
+    });
 
     let spawner = SubagentSpawner {
         base_model: cfg.catalog_entry.model_id.clone(),
@@ -199,19 +318,46 @@ pub async fn build_coding_registry_and_compactor_with_spill(
         default_tool_timeout,
         truncation,
         sandbox_enabled: cfg.sandbox_enabled,
-    };
+        model_resolver,
+        concurrency_limit: None,
+    }
+    .with_concurrency_limit(DEFAULT_SUBAGENT_MAX_CONCURRENCY);
+
+    let parent_pack = CodingToolpack::new()
+        .with_subagent_spawner(spawner)
+        .with_todo_write(true)
+        .with_ask_user(opts.interactive)
+        .with_background_shell(bg_shells);
 
     let mut parent_registry = ToolRegistry::new();
-    register_coding_tools(&mut parent_registry, Some(spawner)).await?;
+    parent_registry.register_provider(&parent_pack).await?;
     Ok((Arc::new(parent_registry), compactor))
 }
 
-/// 注入外部 [`ModelProvider`] 并装配完整的 [`AgentRuntime`]，支持新建、恢复与分叉会话。
+/// 注入外部 [`ModelProvider`] 并装配完整的 [`AgentRuntime`]，支持新建、恢复与分叉会话（默认非交互模式）。
 pub async fn spawn_wired_session(
     cfg: &ResolvedConfig,
     provider: Arc<dyn ModelProvider>,
     resume: Option<SessionId>,
     fork: Option<EntryId>,
+) -> Result<WiredSession, CliError> {
+    spawn_wired_session_with_options(
+        cfg,
+        provider,
+        resume,
+        fork,
+        &SessionWiringOptions::default(),
+    )
+    .await
+}
+
+/// 同 [`spawn_wired_session`]，额外接收 [`SessionWiringOptions`]（交互模式与子代理模型目录路由）。
+pub async fn spawn_wired_session_with_options(
+    cfg: &ResolvedConfig,
+    provider: Arc<dyn ModelProvider>,
+    resume: Option<SessionId>,
+    fork: Option<EntryId>,
+    opts: &SessionWiringOptions,
 ) -> Result<WiredSession, CliError> {
     if fork.is_some() && resume.is_none() {
         return Err(CliError::Config(
@@ -219,7 +365,8 @@ pub async fn spawn_wired_session(
         ));
     }
 
-    let (mut runtime_cfg, deps, spill_dir) = build_runtime_bundle(cfg, provider).await?;
+    let (mut runtime_cfg, deps, spill_dir, bg_shells) =
+        build_runtime_bundle(cfg, provider, opts).await?;
     if resume.is_some() {
         match cfg.resume_prompt {
             ResumePrompt::Saved => {}
@@ -244,6 +391,7 @@ pub async fn spawn_wired_session(
     let mut head_entry_id = match events.recv().await {
         Some(AgentEvent::SessionReady { head_entry_id, .. }) => head_entry_id,
         other => {
+            bg_shells.stop_all().await;
             let _ = handle.shutdown().await;
             return Err(CliError::Config(format!(
                 "expected SessionReady event on startup, got {other:?}"
@@ -261,6 +409,8 @@ pub async fn spawn_wired_session(
         session_id,
         head_entry_id,
         spill_dir,
+        bg_shells,
+        interactive: opts.interactive,
     })
 }
 
@@ -277,7 +427,16 @@ fn create_session_spill_dir() -> Option<Arc<TempDir>> {
 async fn build_runtime_bundle(
     cfg: &ResolvedConfig,
     provider: Arc<dyn ModelProvider>,
-) -> Result<(RuntimeConfig, RuntimeDeps, Option<Arc<TempDir>>), CliError> {
+    opts: &SessionWiringOptions,
+) -> Result<
+    (
+        RuntimeConfig,
+        RuntimeDeps,
+        Option<Arc<TempDir>>,
+        Arc<BackgroundShellManager>,
+    ),
+    CliError,
+> {
     let store: Arc<dyn SessionStore> = if cfg.ephemeral {
         Arc::new(MemorySessionStore::new())
     } else {
@@ -288,8 +447,15 @@ async fn build_runtime_bundle(
     let sandbox = build_sandbox_with_spill(cfg, spill_path)?;
     let policy = build_policy_engine(cfg);
     let estimator: Arc<dyn TokenEstimator> = Arc::new(HeuristicTokenEstimator);
-    let (registry, compactor) = build_coding_registry_and_compactor_with_spill(
-        cfg, &provider, &sandbox, &policy, spill_path,
+    let bg_shells = Arc::new(BackgroundShellManager::new());
+    let (registry, compactor) = build_coding_registry_and_compactor_with_options(
+        cfg,
+        &provider,
+        &sandbox,
+        &policy,
+        spill_path,
+        Arc::clone(&bg_shells),
+        opts,
     )
     .await?;
 
@@ -315,6 +481,7 @@ async fn build_runtime_bundle(
         truncation,
         default_tool_timeout,
         max_turn_steps: cfg.max_turn_steps,
+        allow_user_questions: opts.interactive,
         sandbox_enabled: cfg.sandbox_enabled,
         ..RuntimeConfig::default()
     };
@@ -330,7 +497,7 @@ async fn build_runtime_bundle(
         estimator,
     };
 
-    Ok((runtime_cfg, deps, spill_dir))
+    Ok((runtime_cfg, deps, spill_dir, bg_shells))
 }
 
 async fn apply_initial_fork(

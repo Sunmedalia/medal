@@ -21,6 +21,7 @@ use crate::diff::build_edit_preview_diff;
 use crate::markdown::MarkdownRenderOptions;
 use crate::overlay_auth::AuthOverlayState;
 use crate::overlay_doctor::DoctorOverlayState;
+use crate::overlay_question::UserQuestionOverlayState;
 use crate::overlay_settings::SettingsOverlayState;
 use crate::overlay_statusbar::StatusBarOverlayState;
 use crate::theme::ThemePalette;
@@ -1499,40 +1500,16 @@ fn build_approval_preview_lines(
         return preview;
     }
 
-    if req.tool_name == "shell_exec"
-        && let Some(cmd) = req.input.get("command").and_then(Value::as_str)
+    if matches!(req.tool_name.as_str(), "shell_exec" | "shell_bg_start")
+        && let Some(preview) = build_shell_preview_lines(req, cols, theme)
     {
-        let network = req
-            .input
-            .get("allow_network")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let mut out = wrap_line(
-            &Line::styled(format!("allow_network: {network}"), theme.warn),
-            cols,
-            None,
-            None,
-        );
-        if let Some(cwd) = req.input.get("cwd").and_then(Value::as_str) {
-            let safe_cwd = escape_untrusted_text(&format!("{cwd:?}"));
-            out.extend(wrap_line(
-                &Line::styled(format!("cwd: {safe_cwd}"), theme.dim),
-                cols,
-                None,
-                None,
-            ));
-        }
-        for (idx, line) in cmd.split('\n').enumerate() {
-            let prefix = if idx == 0 { "$ " } else { "| " };
-            let text = format!("{prefix}{}", escape_untrusted_text(line));
-            out.extend(wrap_line(
-                &Line::styled(text, theme.shell_accent),
-                cols,
-                None,
-                None,
-            ));
-        }
-        return out;
+        return preview;
+    }
+
+    if req.tool_name == "spawn_subagent"
+        && let Some(preview) = build_subagent_preview_lines(&req.input, cols, theme)
+    {
+        return preview;
     }
 
     let pretty = serde_json::to_string_pretty(&req.input).unwrap_or_else(|_| req.input.to_string());
@@ -1547,6 +1524,93 @@ fn build_approval_preview_lines(
         ));
     }
     out
+}
+
+fn build_shell_preview_lines(
+    req: &PendingApproval,
+    cols: u16,
+    theme: &ThemePalette,
+) -> Option<Vec<Line<'static>>> {
+    let cmd = req.input.get("command").and_then(Value::as_str)?;
+    let network = req
+        .input
+        .get("allow_network")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let bg_tag = if req.tool_name == "shell_bg_start" {
+        " (background)"
+    } else {
+        ""
+    };
+    let mut out = wrap_line(
+        &Line::styled(format!("allow_network: {network}{bg_tag}"), theme.warn),
+        cols,
+        None,
+        None,
+    );
+    if let Some(cwd) = req.input.get("cwd").and_then(Value::as_str) {
+        let safe_cwd = escape_untrusted_text(&format!("{cwd:?}"));
+        out.extend(wrap_line(
+            &Line::styled(format!("cwd: {safe_cwd}"), theme.dim),
+            cols,
+            None,
+            None,
+        ));
+    }
+    for (idx, line) in cmd.split('\n').enumerate() {
+        let prefix = if idx == 0 { "$ " } else { "| " };
+        let text = format!("{prefix}{}", escape_untrusted_text(line));
+        out.extend(wrap_line(
+            &Line::styled(text, theme.shell_accent),
+            cols,
+            None,
+            None,
+        ));
+    }
+    Some(out)
+}
+
+fn build_subagent_preview_lines(
+    input: &Value,
+    cols: u16,
+    theme: &ThemePalette,
+) -> Option<Vec<Line<'static>>> {
+    let prompt = input.get("prompt").and_then(Value::as_str)?;
+    let read_only = input
+        .get("read_only")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let model = input
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("inherit");
+    let effort = input
+        .get("effort")
+        .and_then(Value::as_str)
+        .unwrap_or("inherit");
+    let mode_label = if read_only {
+        "read-only (parallel)"
+    } else {
+        "standard (serial)"
+    };
+    let mut out = wrap_line(
+        &Line::styled(
+            format!("mode: {mode_label} · model: {model} · effort: {effort}"),
+            theme.info,
+        ),
+        cols,
+        None,
+        None,
+    );
+    for line in prompt.lines().take(20) {
+        out.extend(wrap_line(
+            &Line::styled(escape_untrusted_text(line), theme.normal),
+            cols,
+            None,
+            None,
+        ));
+    }
+    Some(out)
 }
 
 fn build_multi_edit_preview_lines(
@@ -1941,6 +2005,8 @@ impl QuickSelectOverlayState {
 pub enum ActiveOverlay {
     /// 工具人工审批面板（含排队与拒绝理由输入）。
     Approval(ApprovalOverlayState),
+    /// `ask_user` 交互式澄清提问面板（支持单选、多选与自由文本）。
+    UserQuestion(UserQuestionOverlayState),
     /// 模型交互模糊选择器（`Ctrl+P` / `/model`）。
     ModelPicker(ModelPickerState),
     /// 会话恢复与管理选择器（`/resume`）。
@@ -1969,6 +2035,7 @@ impl ActiveOverlay {
     pub fn desired_height(&self, width: u16, max_height: u16, theme: &ThemePalette) -> u16 {
         match self {
             Self::Approval(app) => app.desired_height(width, max_height, theme),
+            Self::UserQuestion(q) => q.desired_height(width, max_height),
             Self::ModelPicker(m) => picker_height(m.picker.filtered.len(), max_height),
             Self::SessionPicker(s) => picker_height(s.picker.filtered.len(), max_height),
             Self::RewindPicker(p) => picker_height(p.filtered.len(), max_height),

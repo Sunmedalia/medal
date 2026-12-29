@@ -274,9 +274,11 @@ impl<W: Write> TerminalRenderer<W> {
             AgentEvent::ToolStarted { .. }
             | AgentEvent::ToolProgress { .. }
             | AgentEvent::ToolFinished { .. }
-            | AgentEvent::ApprovalRequested { .. } => self.render_tool_event(event)?,
+            | AgentEvent::ApprovalRequested { .. }
+            | AgentEvent::UserQuestionRequested { .. } => self.render_tool_event(event)?,
             AgentEvent::ContextCompacted { .. }
             | AgentEvent::ContextPruned { .. }
+            | AgentEvent::TodoListUpdated { .. }
             | AgentEvent::PolicyModeChanged { .. }
             | AgentEvent::ThinkingChanged { .. }
             | AgentEvent::ModelChanged { .. }
@@ -322,6 +324,18 @@ impl<W: Write> TerminalRenderer<W> {
                 "[pruned {pruned_count} stale tool output(s), ~{} KB freed]",
                 saved_bytes / 1024
             ),
+            AgentEvent::TodoListUpdated { items } => {
+                let done = items
+                    .iter()
+                    .filter(|t| t.status == medal_protocol::TodoStatus::Completed)
+                    .count();
+                let active = items
+                    .iter()
+                    .find(|t| t.status == medal_protocol::TodoStatus::InProgress)
+                    .map(|t| format!(" · active: {}", t.content))
+                    .unwrap_or_default();
+                format!("[todos: {done}/{} done{active}]", items.len())
+            }
             AgentEvent::PolicyModeChanged { previous, current } => format!(
                 "[policy mode: {} -> {}]",
                 format_policy_mode(*previous),
@@ -425,6 +439,29 @@ impl<W: Write> TerminalRenderer<W> {
                     reason
                 )?;
                 writeln!(self.out, "  {}", self.theme.dim(&format!("args: {args}")))?;
+                self.out.flush()?;
+            }
+            AgentEvent::UserQuestionRequested { request, .. } => {
+                self.end_stream_section()?;
+                writeln!(
+                    self.out,
+                    "{} {}",
+                    self.theme.cyan("[question]"),
+                    self.theme.bold(&request.question)
+                )?;
+                for (idx, opt) in request.options.iter().enumerate() {
+                    let desc = opt
+                        .description
+                        .as_deref()
+                        .map_or_else(String::new, |d| format!(" — {d}"));
+                    writeln!(
+                        self.out,
+                        "  {}. {}{}",
+                        idx + 1,
+                        opt.label,
+                        self.theme.dim(&desc)
+                    )?;
+                }
                 self.out.flush()?;
             }
             _ => {}

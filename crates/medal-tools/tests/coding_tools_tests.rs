@@ -63,6 +63,17 @@ impl ExecutionSandbox for TestSandbox {
         spec: CommandSpec,
         cancel: CancellationToken,
     ) -> Result<CommandOutput, SandboxError> {
+        self.exec_streaming(spec, cancel, Arc::new(|_, _| {})).await
+    }
+
+    async fn exec_streaming(
+        &self,
+        spec: CommandSpec,
+        cancel: CancellationToken,
+        on_chunk: Arc<dyn Fn(bool, &str) + Send + Sync>,
+    ) -> Result<CommandOutput, SandboxError> {
+        use tokio::io::AsyncReadExt;
+
         let safe_cwd = self.validate_path(&spec.cwd, PathAccess::Read)?;
         if cancel.is_cancelled() {
             return Err(SandboxError::Cancelled);
@@ -71,23 +82,68 @@ impl ExecutionSandbox for TestSandbox {
         cmd.args(&spec.args)
             .current_dir(safe_cwd)
             .envs(&spec.env)
+            .kill_on_drop(true)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let out = cmd
-            .output()
-            .await
-            .map_err(|err| SandboxError::ExecutionFailed {
-                message: err.to_string(),
-            })?;
+        let mut child = cmd.spawn().map_err(|err| SandboxError::ExecutionFailed {
+            message: err.to_string(),
+        })?;
+        let mut stdout_pipe = child.stdout.take();
+        let mut stderr_pipe = child.stderr.take();
+        let cb_out = Arc::clone(&on_chunk);
+        let out_task = tokio::spawn(async move {
+            let mut full = String::new();
+            let mut buf = [0_u8; 1024];
+            if let Some(pipe) = stdout_pipe.as_mut() {
+                while let Ok(n) = pipe.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let s = String::from_utf8_lossy(&buf[..n]);
+                    cb_out(false, &s);
+                    full.push_str(&s);
+                }
+            }
+            full
+        });
+        let err_task = tokio::spawn(async move {
+            let mut full = String::new();
+            let mut buf = [0_u8; 1024];
+            if let Some(pipe) = stderr_pipe.as_mut() {
+                while let Ok(n) = pipe.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let s = String::from_utf8_lossy(&buf[..n]);
+                    on_chunk(true, &s);
+                    full.push_str(&s);
+                }
+            }
+            full
+        });
 
-        Ok(CommandOutput {
-            exit_code: out.status.code(),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-            timed_out: false,
-        })
+        tokio::select! {
+            () = cancel.cancelled() => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                out_task.abort();
+                err_task.abort();
+                Err(SandboxError::Cancelled)
+            }
+            status_res = child.wait() => {
+                let status = status_res.map_err(|err| SandboxError::ExecutionFailed {
+                    message: err.to_string(),
+                })?;
+                Ok(CommandOutput {
+                    exit_code: status.code(),
+                    stdout: out_task.await.unwrap_or_default(),
+                    stderr: err_task.await.unwrap_or_default(),
+                    timed_out: false,
+                })
+            }
+        }
     }
 }
 
@@ -100,6 +156,7 @@ fn make_ctx(root: &Path, sandbox: Arc<dyn ExecutionSandbox>) -> ToolContext {
         sandbox,
         cancel: CancellationToken::new(),
         progress: ProgressSender::noop(),
+        user_question: None,
     }
 }
 
@@ -727,5 +784,184 @@ async fn read_file_and_grep_enhanced_modes_work() -> TestResult {
     let capped_txt = first_text(&capped);
     assert!(capped_txt.contains("stopped at max_matches=3"));
     assert!(!capped_txt.contains("per-file cap"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn todo_write_validates_and_emits_todo_update() -> TestResult {
+    let dir = tempdir()?;
+    let root = std::fs::canonicalize(dir.path())?;
+    let sb: Arc<dyn ExecutionSandbox> = Arc::new(TestSandbox::new(&root)?);
+
+    let mut reg = ToolRegistry::new();
+    let pack = CodingToolpack::new().with_todo_write(true);
+    reg.register_provider(&pack).await?;
+    let tool = reg.get("todo_write").ok_or("missing todo_write")?;
+
+    let out = tool
+        .execute(
+            make_ctx(&root, Arc::clone(&sb)),
+            json!({
+                "items": [
+                    {"id": "1", "content": "Read files", "status": "completed"},
+                    {"id": "2", "content": "Patch bug", "status": "in_progress"}
+                ]
+            }),
+        )
+        .await?;
+    assert!(!out.is_error);
+    assert!(first_text(&out).contains("1 completed, 1 in_progress"));
+    assert_eq!(out.todo_update.as_ref().map(Vec::len), Some(2));
+
+    let dup_err = tool
+        .execute(
+            make_ctx(&root, sb),
+            json!({
+                "items": [
+                    {"id": "1", "content": "A", "status": "pending"},
+                    {"id": "1", "content": "B", "status": "pending"}
+                ]
+            }),
+        )
+        .await;
+    assert!(matches!(dup_err, Err(ToolError::InvalidInput { .. })));
+    Ok(())
+}
+
+#[tokio::test]
+async fn ask_user_handles_interactive_reply_and_headless_fallback() -> TestResult {
+    let dir = tempdir()?;
+    let root = std::fs::canonicalize(dir.path())?;
+    let sb: Arc<dyn ExecutionSandbox> = Arc::new(TestSandbox::new(&root)?);
+
+    let mut reg = ToolRegistry::new();
+    let pack = CodingToolpack::new().with_ask_user(true);
+    reg.register_provider(&pack).await?;
+    let tool = reg.get("ask_user").ok_or("missing ask_user")?;
+
+    // 1. 无头回退
+    let headless = tool
+        .execute(
+            make_ctx(&root, Arc::clone(&sb)),
+            json!({"question": "Which style?"}),
+        )
+        .await?;
+    assert!(headless.is_error);
+    assert!(first_text(&headless).contains("headless"));
+
+    // 2. 交互式问答往返
+    let broker = medal_core::UserQuestionBroker::new();
+    let (evt_tx, mut evt_rx) = tokio::sync::mpsc::channel(4);
+    let mut ctx = make_ctx(&root, sb);
+    ctx.user_question = Some(medal_core::UserQuestionHandle::new(
+        broker.clone(),
+        evt_tx,
+        ctx.turn_id,
+        ctx.call_id.clone(),
+    ));
+
+    let ask_task = tokio::spawn({
+        let tool = Arc::clone(&tool);
+        async move {
+            tool.execute(
+                ctx,
+                json!({
+                    "question": "Pick target",
+                    "options": [{"label": "Rust"}, {"label": "Go"}],
+                    "multi_select": false
+                }),
+            )
+            .await
+        }
+    });
+
+    let evt = evt_rx.recv().await.ok_or("missing UserQuestionRequested")?;
+    let call_id = match evt {
+        medal_protocol::AgentEvent::UserQuestionRequested {
+            call_id, request, ..
+        } => {
+            assert_eq!(request.question, "Pick target");
+            assert_eq!(request.options.len(), 2);
+            call_id
+        }
+        other => return Err(format!("unexpected event: {other:?}").into()),
+    };
+    assert!(
+        broker
+            .resolve(
+                &call_id,
+                medal_protocol::UserQuestionResponse {
+                    selected_options: vec!["Rust".to_owned()],
+                    freeform_text: None,
+                    cancelled: false,
+                }
+            )
+            .await
+    );
+
+    let out = ask_task.await??;
+    assert!(!out.is_error);
+    assert!(first_text(&out).contains("Selected: Rust"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn background_shell_starts_polls_incrementally_and_stops_cleanly() -> TestResult {
+    let dir = tempdir()?;
+    let root = std::fs::canonicalize(dir.path())?;
+    let sb: Arc<dyn ExecutionSandbox> = Arc::new(TestSandbox::new(&root)?);
+
+    let bg = Arc::new(medal_tools::BackgroundShellManager::new());
+    let mut reg = ToolRegistry::new();
+    let pack = CodingToolpack::new().with_background_shell(Arc::clone(&bg));
+    reg.register_provider(&pack).await?;
+
+    let start_tool = reg.get("shell_bg_start").ok_or("missing shell_bg_start")?;
+    let poll_tool = reg.get("shell_bg_poll").ok_or("missing shell_bg_poll")?;
+    let stop_tool = reg.get("shell_bg_stop").ok_or("missing shell_bg_stop")?;
+
+    let start_out = start_tool
+        .execute(
+            make_ctx(&root, Arc::clone(&sb)),
+            json!({
+                "command": "printf 'ready-line\\n'; sleep 30"
+            }),
+        )
+        .await?;
+    assert!(!start_out.is_error);
+    assert!(first_text(&start_out).contains("bg_1"));
+
+    // 等待增量输出到达
+    let poll1 = poll_tool
+        .execute(
+            make_ctx(&root, Arc::clone(&sb)),
+            json!({"job_id": "bg_1", "wait_secs": 3}),
+        )
+        .await?;
+    let p1_text = first_text(&poll1);
+    assert!(p1_text.contains("status: running"), "got: {p1_text}");
+    assert!(p1_text.contains("ready-line"), "got: {p1_text}");
+
+    // 第二次立即 poll 不重复返回已读内容
+    let poll2 = poll_tool
+        .execute(
+            make_ctx(&root, Arc::clone(&sb)),
+            json!({"job_id": "bg_1", "wait_secs": 0}),
+        )
+        .await?;
+    assert!(first_text(&poll2).contains("(no new output)"));
+
+    // 省略 job_id 列出全部后台任务
+    let list_out = poll_tool
+        .execute(make_ctx(&root, Arc::clone(&sb)), json!({}))
+        .await?;
+    assert!(first_text(&list_out).contains("bg_1 [running]"));
+
+    // 优雅终止后台任务并确认无残留活跃任务
+    let stop_out = stop_tool
+        .execute(make_ctx(&root, sb), json!({"job_id": "bg_1"}))
+        .await?;
+    assert!(first_text(&stop_out).contains("status: stopped"));
+    assert_eq!(bg.active_count().await, 0);
     Ok(())
 }

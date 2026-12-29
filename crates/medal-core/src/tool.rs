@@ -47,6 +47,11 @@ pub trait TypedTool: Send + Sync {
         None
     }
 
+    /// 按单次调用原始入参动态判定并发安全属性（默认沿用 [`TypedTool::concurrency`]）。
+    fn concurrency_for(&self, _input: &Value) -> ConcurrencySafety {
+        self.concurrency()
+    }
+
     /// 接收已完成校验和反序列化的强类型参数并执行业务逻辑。
     async fn execute_typed(
         &self,
@@ -111,6 +116,10 @@ impl<T: TypedTool> Tool for TypedToolAdapter<T> {
 
     fn max_timeout(&self) -> Option<Duration> {
         self.inner.max_timeout()
+    }
+
+    fn concurrency_for(&self, input: &Value) -> ConcurrencySafety {
+        self.inner.concurrency_for(input)
     }
 }
 
@@ -327,6 +336,7 @@ mod tests {
             sandbox: Arc::new(DummySandbox),
             cancel: CancellationToken::new(),
             progress: ProgressSender::noop(),
+            user_question: None,
         }
     }
 

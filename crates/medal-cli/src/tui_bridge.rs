@@ -211,6 +211,9 @@ pub async fn run_tui_session(
         TuiEvent::ProviderListUpdated(collect_provider_ids(&ctrl)),
         init_w,
     );
+    if !snap.todos.is_empty() {
+        state.apply_tui_event(TuiEvent::TodosUpdated(snap.todos.clone()), init_w);
+    }
     emit_initial_setup_card(&ctrl, &mut state, init_w);
 
     let history_path = ctrl.cfg.medal_home.join("history.txt");
@@ -273,7 +276,7 @@ pub async fn run_tui_session(
     {
         tracing::warn!(%err, "failed to save TUI history");
     }
-    let _ = ctx.ctrl.wired.handle.shutdown().await;
+    ctx.ctrl.wired.shutdown().await;
     let finish_res = ctx.terminal.finish_inline().map_err(map_tui_err);
     term_guard.restore();
     finish_res?;
@@ -423,6 +426,8 @@ async fn handle_agent_event(event: AgentEvent, ctx: &mut BridgeCtx) -> Result<bo
         if !(ctx.state.is_busy() || ctx.state.compacting)
             && let Ok(snap) = ctx.ctrl.wired.handle.snapshot().await
         {
+            ctx.state
+                .apply_tui_event(TuiEvent::TodosUpdated(snap.todos.clone()), width);
             ctx.state.apply_tui_event(
                 TuiEvent::SessionUpdated(build_session_info(&ctx.ctrl, &snap)),
                 width,
@@ -518,6 +523,13 @@ async fn dispatch_actions(actions: Vec<TuiAction>, ctx: &mut BridgeCtx) -> Resul
                 decision,
                 switch_to_auto_edit,
             } => handle_approval_response(call_id, decision, switch_to_auto_edit, ctx).await?,
+            TuiAction::AnswerUserQuestion { call_id, response } => {
+                ctx.ctrl
+                    .wired
+                    .handle
+                    .answer_user_question(call_id, response)
+                    .await?;
+            }
             TuiAction::SetPolicyMode(target) => request_policy_mode_async(target, ctx).await?,
             TuiAction::SwitchModel(spec) => switch_model_live(&spec, ctx).await?,
             TuiAction::SwitchSession(sid) => switch_session_live(sid, None, ctx).await?,
@@ -1137,7 +1149,7 @@ async fn handle_plan_toggle_slash(trimmed: &str, ctx: &mut BridgeCtx) -> Result<
 fn is_read_only_busy_safe_slash(canon: &str, trimmed: &str) -> bool {
     let sub = trimmed.split_whitespace().next().unwrap_or("");
     match canon {
-        "status" | "context" | "cost" | "tools" | "diff" | "help" => true,
+        "status" | "context" | "cost" | "tools" | "todos" | "diff" | "help" => true,
         "rename" => trimmed.is_empty(),
         "doctor" => sub.eq_ignore_ascii_case("report"),
         "config" => {

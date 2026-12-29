@@ -17,9 +17,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::StreamExt;
 use medal_protocol::{
-    AgentEvent, CacheTtl, Command, ContentBlock, EntryId, EntryPayload, ErrorCode, PolicyMode,
-    SessionEntry, SessionId, StopReason, ThinkingConfig, TokenUsage, ToolCall, ToolCallId,
-    ToolSpec, TurnId,
+    AgentEvent, CacheTtl, Command, ContentBlock, EntryId, EntryPayload, ErrorCode, Message,
+    PolicyMode, Role, SessionEntry, SessionId, StopReason, ThinkingConfig, TodoItem, TokenUsage,
+    ToolCall, ToolCallId, ToolSpec, TurnId, UserQuestionResponse,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
@@ -38,6 +38,7 @@ use crate::policy::PolicyEngine;
 use crate::ports::{
     CompactionCachePrefix, CompactionRequest, CompactionStrategy, ExecutionSandbox, Hook,
     ModelProvider, ModelRequest, ModelStreamEvent, SessionStore, TurnHookAction,
+    UserQuestionBroker,
 };
 use crate::state::{RewindPoint, SessionState};
 use crate::tool::ToolRegistry;
@@ -49,6 +50,7 @@ use crate::truncation::TruncationConfig;
 
 /// 会话运行时的可调运行参数配置。
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct RuntimeConfig {
     /// 默认模型标识（创建新会话时写入 `SessionCreated` 根节点）。
     pub model: String,
@@ -78,6 +80,10 @@ pub struct RuntimeConfig {
     pub event_channel_capacity: usize,
     /// 是否以非交互子代理模式运行。
     pub is_subagent: bool,
+    /// 是否允许工具通过 `ask_user` 向人类用户发起交互式提问（无头模式与子代理应为 `false`）。
+    pub allow_user_questions: bool,
+    /// 达到 `max_turn_steps` 后是否自动执行一次总结推理步（子代理默认开启，主运行时默认关闭）。
+    pub synthesize_on_max_steps: bool,
     /// 是否向策略上下文声明已启用 OS 沙箱。
     pub sandbox_enabled: bool,
 }
@@ -99,6 +105,8 @@ impl Default for RuntimeConfig {
             command_channel_capacity: 64,
             event_channel_capacity: 256,
             is_subagent: false,
+            allow_user_questions: false,
+            synthesize_on_max_steps: false,
             sandbox_enabled: false,
         }
     }
@@ -266,6 +274,8 @@ pub struct SessionSnapshot {
     pub context: ContextBreakdown,
     /// 活跃分支上的全部可回退轮次节点。
     pub rewind_points: Vec<RewindPoint>,
+    /// 活跃分支上的最新结构化任务清单。
+    pub todos: Vec<TodoItem>,
 }
 
 enum ActorMessage {
@@ -344,6 +354,16 @@ impl SessionHandle {
         decision: medal_protocol::ApprovalDecision,
     ) -> Result<(), CoreError> {
         self.send(Command::ApproveTool { call_id, decision }).await
+    }
+
+    /// 回复挂起的 `ask_user` 用户提问请求。
+    pub async fn answer_user_question(
+        &self,
+        call_id: ToolCallId,
+        response: UserQuestionResponse,
+    ) -> Result<(), CoreError> {
+        self.send(Command::AnswerUserQuestion { call_id, response })
+            .await
     }
 
     /// 运行中动态切换 [`PolicyMode`]（支持切入/退出 Bypass 或 `Plan` 模式并在会话日志审计留痕）。
@@ -627,6 +647,7 @@ struct SessionActor {
     thinking: Arc<RwLock<ThinkingConfig>>,
     hooks: Arc<Vec<Arc<dyn Hook>>>,
     approvals: ApprovalBroker,
+    questions: UserQuestionBroker,
     steer_queue: Arc<Mutex<VecDeque<Vec<ContentBlock>>>>,
     session_token: CancellationToken,
     cmd_rx: mpsc::Receiver<ActorMessage>,
@@ -654,6 +675,7 @@ impl SessionActor {
             thinking,
             hooks,
             approvals: ApprovalBroker::new(),
+            questions: UserQuestionBroker::new(),
             steer_queue: Arc::new(Mutex::new(VecDeque::new())),
             session_token: CancellationToken::new(),
             cmd_rx,
@@ -851,6 +873,17 @@ impl SessionActor {
                     .await;
                 }
             }
+            Command::AnswerUserQuestion { call_id, response } => {
+                if !self.questions.resolve(&call_id, response).await {
+                    self.emit_error(
+                        None,
+                        ErrorCode::InvalidState,
+                        format!("no pending user question found for tool call '{call_id}'"),
+                        true,
+                    )
+                    .await;
+                }
+            }
             Command::Cancel => self.cancel_active_task().await,
             Command::Steer { content } => self.handle_steer(content).await,
             Command::SetPolicyMode { mode } => self.handle_set_policy_mode(mode).await,
@@ -904,6 +937,7 @@ impl SessionActor {
                 turn.token.cancel();
                 self.steer_queue.lock().await.clear();
                 self.approvals.cancel_all().await;
+                self.questions.cancel_all().await;
             }
             Some(ActiveTask::Compaction(comp)) => comp.token.cancel(),
             None => {}
@@ -1183,6 +1217,7 @@ impl SessionActor {
                     tools,
                     context,
                     rewind_points,
+                    todos: state.todos().to_vec(),
                 })
             })
             .await?;
@@ -1237,6 +1272,7 @@ impl SessionActor {
     async fn shutdown_active_task(&mut self) {
         self.session_token.cancel();
         self.approvals.cancel_all().await;
+        self.questions.cancel_all().await;
         if let Some(task) = self.active_task.take() {
             match task {
                 ActiveTask::Turn(turn) => {
@@ -1314,6 +1350,7 @@ impl TurnRunner {
             session_id: actor.journal.session_id,
             workspace_root: actor.config.workspace_root.clone(),
             is_subagent: actor.config.is_subagent,
+            allow_user_questions: actor.config.allow_user_questions,
             sandbox_enabled: actor.config.sandbox_enabled,
             default_tool_timeout: actor.config.default_tool_timeout,
             truncation: actor.config.truncation.clone(),
@@ -1322,6 +1359,7 @@ impl TurnRunner {
             policy: Arc::clone(&actor.policy),
             hooks: Arc::clone(&actor.hooks),
             approvals: actor.approvals.clone(),
+            questions: actor.questions.clone(),
             event_tx: actor.event_tx.clone(),
         };
 
@@ -1444,12 +1482,16 @@ impl TurnRunner {
                 )
                 .await;
 
-            // 单写者按确定性顺序持久化审批审计记录与 ToolResults
-            if let Err(err) = self.persist_tool_outcomes(turn_id, outcomes).await {
-                self.emit_turn_error(turn_id, ErrorCode::Store, err.to_string())
-                    .await;
-                return (total_usage, StopReason::Failed);
-            }
+            // 单写者按确定性顺序持久化审批审计记录、ToolResults（含子代理用量汇总）与 TodoListUpdated
+            let delegated_usage = match self.persist_tool_outcomes(turn_id, outcomes).await {
+                Ok(usage) => usage,
+                Err(err) => {
+                    self.emit_turn_error(turn_id, ErrorCode::Store, err.to_string())
+                        .await;
+                    return (total_usage, StopReason::Failed);
+                }
+            };
+            total_usage.accumulate(&delegated_usage);
 
             if let Some(err) = failure {
                 if matches!(err, CoreError::Cancelled) {
@@ -1470,7 +1512,71 @@ impl TurnRunner {
             }
         }
 
+        if self.config.synthesize_on_max_steps && !self.cancel.is_cancelled() {
+            let synth_usage = self.run_max_steps_synthesis(turn_id).await;
+            total_usage.accumulate(&synth_usage);
+        }
+
         (total_usage, StopReason::MaxSteps)
+    }
+
+    async fn run_max_steps_synthesis(&self, turn_id: TurnId) -> TokenUsage {
+        const SYNTHESIS_PROMPT: &str = "[System notice: Step budget exhausted. Do not call any tools. Synthesize everything you observed into a concise, concrete final report citing file paths, findings, and any remaining gaps.]";
+
+        let Ok(mut projected) = self.project_current().await else {
+            return TokenUsage::default();
+        };
+        // 保留既有 tools 规格以维持 Prompt Cache 前缀稳定并兼容 Anthropic 对历史 tool_use 的校验；
+        // 若末尾已是 User 消息（如 ToolResults）则合并为同一条 User 消息避免连续 User 角色冲突。
+        match projected.request.messages.last_mut() {
+            Some(last) if last.role == Role::User => {
+                last.content.push(ContentBlock::text(SYNTHESIS_PROMPT));
+            }
+            _ => {
+                projected
+                    .request
+                    .messages
+                    .push(Message::user_text(SYNTHESIS_PROMPT));
+            }
+        }
+
+        if self
+            .run_before_model_hooks(turn_id, &projected.request)
+            .await
+            .is_err()
+        {
+            return TokenUsage::default();
+        }
+
+        match self
+            .invoke_model_with_retry(turn_id, projected.request)
+            .await
+        {
+            Ok(outcome) => {
+                // 总结步不执行任何后续工具调用：过滤潜在的 ToolUse 块以防 DAG 出现悬空调用。
+                let safe_blocks: Vec<ContentBlock> = outcome
+                    .assistant_blocks
+                    .into_iter()
+                    .filter(|b| !matches!(b, ContentBlock::ToolUse { .. }))
+                    .collect();
+                if !safe_blocks.is_empty() {
+                    let _ = self
+                        .journal
+                        .append_payload(EntryPayload::AssistantMessage {
+                            turn_id,
+                            content: safe_blocks,
+                            usage: outcome.usage,
+                            stop_reason: StopReason::MaxSteps,
+                        })
+                        .await;
+                }
+                outcome.usage
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "max-steps synthesis step failed; returning partial findings");
+                TokenUsage::default()
+            }
+        }
     }
 
     async fn run_before_turn_hooks(&self, turn_id: TurnId) -> bool {
@@ -1899,8 +2005,10 @@ impl TurnRunner {
         &self,
         turn_id: TurnId,
         outcomes: Vec<crate::pipeline::ToolCallOutcome>,
-    ) -> Result<(), CoreError> {
+    ) -> Result<TokenUsage, CoreError> {
         let mut results = Vec::with_capacity(outcomes.len());
+        let mut delegated_usage = TokenUsage::default();
+        let mut todo_updates = Vec::new();
         for outcome in outcomes {
             if let Some(rec) = outcome.approval_record {
                 self.journal
@@ -1912,14 +2020,34 @@ impl TurnRunner {
                     })
                     .await?;
             }
+            delegated_usage.accumulate(&outcome.delegated_usage);
+            if let Some(items) = outcome.todo_update {
+                todo_updates.push(items);
+            }
             results.push(outcome.result_block);
         }
 
         self.journal
-            .append_payload(EntryPayload::ToolResults { turn_id, results })
+            .append_payload(EntryPayload::ToolResults {
+                turn_id,
+                results,
+                delegated_usage,
+            })
             .await?;
 
-        Ok(())
+        for items in todo_updates {
+            self.journal
+                .append_payload(EntryPayload::TodoListUpdated {
+                    items: items.clone(),
+                })
+                .await?;
+            let _ = self
+                .event_tx
+                .send(AgentEvent::TodoListUpdated { items })
+                .await;
+        }
+
+        Ok(delegated_usage)
     }
 
     async fn drain_steer_messages(&self) -> Vec<Vec<ContentBlock>> {

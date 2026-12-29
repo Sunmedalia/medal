@@ -4,7 +4,10 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use medal_core::SessionHandle;
-use medal_protocol::{AgentEvent, ApprovalDecision, PolicyMode, StopReason, ThinkingConfig};
+use medal_protocol::{
+    AgentEvent, ApprovalDecision, PolicyMode, StopReason, ThinkingConfig, UserQuestionRequest,
+    UserQuestionResponse,
+};
 use rustyline::config::CompletionType;
 use rustyline::error::ReadlineError;
 use rustyline::history::DefaultHistory;
@@ -100,6 +103,12 @@ async fn drive_turn_inner<W: Write>(
                             }
                         }
                     }
+                    AgentEvent::UserQuestionRequested {
+                        call_id, request, ..
+                    } => {
+                        let response = resolve_user_question(approval, request).await;
+                        handle.answer_user_question(call_id, response).await?;
+                    }
                     AgentEvent::PolicyModeChanged { current, .. } => {
                         if let Some(mode_ref) = on_auto_edit.as_deref_mut() {
                             *mode_ref = current;
@@ -163,6 +172,12 @@ pub async fn drive_turn_rendered<W: Write>(
                             }
                         }
                     }
+                    AgentEvent::UserQuestionRequested {
+                        call_id, request, ..
+                    } => {
+                        let response = resolve_user_question(approval, request).await;
+                        handle.answer_user_question(call_id, response).await?;
+                    }
                     AgentEvent::PolicyModeChanged { current, .. } => {
                         if let Some(mode_ref) = on_auto_edit.as_deref_mut() {
                             *mode_ref = current;
@@ -195,7 +210,7 @@ pub async fn run_oneshot<W: Write>(
     wired.handle.prompt(prompt).await?;
     let stop_reason =
         drive_turn_rendered(&wired.handle, &mut wired.events, renderer, approval, None).await?;
-    let _ = wired.handle.shutdown().await;
+    wired.shutdown().await;
     match stop_reason {
         StopReason::Failed => Err(CliError::TurnFailed),
         StopReason::MaxSteps => Err(CliError::MaxSteps),
@@ -213,7 +228,7 @@ pub async fn run_oneshot_with_sink<W: Write>(
     wired.handle.prompt(prompt).await?;
     let stop_reason =
         drive_turn_with_sink(&wired.handle, &mut wired.events, sink, approval, None).await?;
-    let _ = wired.handle.shutdown().await;
+    wired.shutdown().await;
     Ok(stop_reason)
 }
 
@@ -311,7 +326,7 @@ pub async fn run_repl(
             tracing::warn!(%err, "failed to save REPL history");
         }
     }
-    let _ = ctrl.wired.handle.shutdown().await;
+    ctrl.wired.shutdown().await;
     Ok(())
 }
 
@@ -522,5 +537,90 @@ fn parse_approval_reply(raw: &str) -> InteractiveChoice {
                 reason: Some(reason),
             })
         }
+    }
+}
+
+async fn resolve_user_question(
+    handler: ApprovalHandler,
+    request: UserQuestionRequest,
+) -> UserQuestionResponse {
+    if handler != ApprovalHandler::Interactive {
+        return UserQuestionResponse {
+            selected_options: Vec::new(),
+            freeform_text: None,
+            cancelled: true,
+        };
+    }
+    tokio::task::spawn_blocking(move || {
+        let mut stderr = io::stderr();
+        let hint = if request.options.is_empty() {
+            "  Answer (blank to skip): "
+        } else if request.multi_select {
+            "  Select option number(s) (comma-separated) or type custom answer (blank to skip): "
+        } else {
+            "  Select option number or type custom answer (blank to skip): "
+        };
+        let _ = write!(stderr, "{hint}");
+        let _ = stderr.flush();
+        let mut input = String::new();
+        if io::stdin().read_line(&mut input).is_err() {
+            return UserQuestionResponse {
+                selected_options: Vec::new(),
+                freeform_text: None,
+                cancelled: true,
+            };
+        }
+        parse_user_question_reply(&input, &request)
+    })
+    .await
+    .unwrap_or_else(|_| UserQuestionResponse {
+        selected_options: Vec::new(),
+        freeform_text: None,
+        cancelled: true,
+    })
+}
+
+fn parse_user_question_reply(raw: &str, request: &UserQuestionRequest) -> UserQuestionResponse {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return UserQuestionResponse {
+            selected_options: Vec::new(),
+            freeform_text: None,
+            cancelled: true,
+        };
+    }
+    if !request.options.is_empty() {
+        let mut selected = Vec::new();
+        let parts: Vec<&str> = if request.multi_select {
+            trimmed.split(',').map(str::trim).collect()
+        } else {
+            vec![trimmed]
+        };
+        if parts
+            .iter()
+            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+        {
+            for p in parts {
+                if let Ok(n) = p.parse::<usize>()
+                    && n >= 1
+                    && let Some(opt) = request.options.get(n - 1)
+                    && !selected.contains(&opt.label)
+                {
+                    selected.push(opt.label.clone());
+                }
+            }
+            if !selected.is_empty() {
+                return UserQuestionResponse {
+                    selected_options: selected,
+                    freeform_text: None,
+                    cancelled: false,
+                };
+            }
+        }
+    }
+    UserQuestionResponse {
+        selected_options: Vec::new(),
+        freeform_text: Some(trimmed.to_owned()),
+        cancelled: false,
     }
 }
