@@ -1,14 +1,17 @@
 //! 底部动态视口布局编排器：流式尾部、多工具并发进度、状态条、覆盖层、编辑器与自适应状态栏。
 
+use medal_protocol::TodoStatus;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 
 use crate::composer::ComposerRenderCtx;
-use crate::popup::{ActiveOverlay, render_help_overlay, render_picker_box};
+use crate::fullscreen::status_bar_view_from_state;
+use crate::popup::{ActiveOverlay, escape_untrusted_text, render_help_overlay, render_picker_box};
 use crate::state::TuiState;
-use crate::wrap::{truncate_line_to_width, truncate_str_to_width};
+use crate::status_bar::{desired_status_bar_height, render_status_bar};
+use crate::wrap::{compact_model_display, truncate_line_to_width, truncate_str_to_width};
 
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -36,10 +39,12 @@ pub fn desired_viewport_height(state: &TuiState, screen_width: u16, screen_heigh
             || !state.follow_up_queue.is_empty()
             || state.bg_activity.is_some(),
     );
+    let todo_h = u16::from(has_active_todos(state));
     let tail_budget = screen_height
         .saturating_sub(footer_h)
         .saturating_sub(active_h)
         .saturating_sub(status_h)
+        .saturating_sub(todo_h)
         .min((screen_height / 3).max(2));
     let tail_lines = build_streaming_tail_lines(state, screen_width);
     let tail_h = u16::try_from(tail_lines.len())
@@ -47,6 +52,7 @@ pub fn desired_viewport_height(state: &TuiState, screen_width: u16, screen_heigh
         .min(tail_budget);
 
     tail_h
+        .saturating_add(todo_h)
         .saturating_add(status_h)
         .saturating_add(active_h)
         .saturating_add(footer_h)
@@ -75,16 +81,20 @@ pub fn render_inline_viewport(
                 || !state.follow_up_queue.is_empty()
                 || state.bg_activity.is_some()),
     );
+    let todo_h = u16::from(remaining_h > status_h && has_active_todos(state));
 
     let max_body_h = screen_height.saturating_sub(footer_h).max(2);
     let (active_h, comp_max) = if let Some(overlay) = &state.overlay {
-        let cap = remaining_h.saturating_sub(status_h).max(1);
+        let cap = remaining_h
+            .saturating_sub(status_h)
+            .saturating_sub(todo_h)
+            .max(1);
         let h = overlay
             .desired_height(area.width, cap, &state.theme)
             .min(cap);
         (h, 0)
     } else {
-        let cap = remaining_h.saturating_sub(status_h);
+        let cap = remaining_h.saturating_sub(status_h).saturating_sub(todo_h);
         let cmax = (max_body_h / 2).clamp(3, 8).min(cap);
         let comp_h = state.composer.desired_height(area.width, cmax);
         let pop_max = cap.saturating_sub(comp_h);
@@ -93,6 +103,7 @@ pub fn render_inline_viewport(
     };
 
     let tail_h = remaining_h
+        .saturating_sub(todo_h)
         .saturating_sub(status_h)
         .saturating_sub(active_h);
 
@@ -106,6 +117,12 @@ pub fn render_inline_viewport(
         }
         y = y.saturating_add(tail_h);
         remaining_h = remaining_h.saturating_sub(tail_h);
+    }
+
+    if todo_h > 0 && remaining_h > 0 {
+        render_todo_strip(state, Rect::new(area.x, y, area.width, 1), buf);
+        y = y.saturating_add(1);
+        remaining_h = remaining_h.saturating_sub(1);
     }
 
     if status_h > 0 && remaining_h > 0 {
@@ -131,13 +148,16 @@ pub fn render_inline_viewport(
 }
 
 fn footer_height(state: &TuiState) -> u16 {
-    u16::from(state.overlay.is_none())
+    desired_status_bar_height(
+        &state.status_bar,
+        state.overlay.is_some(),
+        state.ctrl_c_armed(),
+        state.esc_armed(),
+    )
 }
 
-fn build_streaming_tail_lines(state: &TuiState, width: u16) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
+pub(crate) fn push_streaming_thinking_lines(state: &TuiState, lines: &mut Vec<Line<'static>>) {
     let theme = &state.theme;
-
     if !state.turn.thinking_buf.is_empty() {
         let line_count = state.turn.thinking_buf.lines().count().max(1);
         if state.show_live_thinking {
@@ -160,10 +180,10 @@ fn build_streaming_tail_lines(state: &TuiState, width: u16) -> Vec<Line<'static>
             )));
         }
     }
+}
 
-    let md_tail = state.turn.markdown.active_tail_lines(width, theme);
-    lines.extend(md_tail);
-
+pub(crate) fn push_streaming_tools_lines(state: &TuiState, lines: &mut Vec<Line<'static>>) {
+    let theme = &state.theme;
     let spinner =
         SPINNER_FRAMES[usize::try_from(state.tick_count).unwrap_or(0) % SPINNER_FRAMES.len()];
     if state.turn.active_tools.len() > 1 {
@@ -193,11 +213,67 @@ fn build_streaming_tail_lines(state: &TuiState, width: u16) -> Vec<Line<'static>
             ]));
         }
     }
+}
+
+pub(crate) fn build_streaming_tail_lines(state: &TuiState, width: u16) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let theme = &state.theme;
+
+    push_streaming_thinking_lines(state, &mut lines);
+
+    let md_tail = state
+        .turn
+        .markdown
+        .active_tail_lines_with_opts(width, theme, state.md_opts());
+    lines.extend(md_tail);
+
+    push_streaming_tools_lines(state, &mut lines);
 
     lines
 }
 
-fn render_status_strip(state: &TuiState, area: Rect, buf: &mut Buffer) {
+/// 当会话存在未完成的任务（`Pending` 或 `InProgress`）时返回 `true`。
+pub(crate) fn has_active_todos(state: &TuiState) -> bool {
+    state
+        .todos
+        .iter()
+        .any(|t| matches!(t.status, TodoStatus::Pending | TodoStatus::InProgress))
+}
+
+/// 在状态条上方渲染紧凑的单行实时任务进度条（全部完成后自动隐藏）。
+pub(crate) fn render_todo_strip(state: &TuiState, area: Rect, buf: &mut Buffer) {
+    let theme = &state.theme;
+    let total = state.todos.len();
+    let done = state
+        .todos
+        .iter()
+        .filter(|t| t.status == TodoStatus::Completed)
+        .count();
+    let active = state
+        .todos
+        .iter()
+        .find(|t| t.status == TodoStatus::InProgress)
+        .or_else(|| state.todos.iter().find(|t| t.status == TodoStatus::Pending));
+    let mut spans = vec![
+        Span::styled("☑ ", theme.accent),
+        Span::styled(format!("Tasks {done}/{total}"), theme.bold),
+    ];
+    if let Some(item) = active {
+        let icon = if item.status == TodoStatus::InProgress {
+            "▸"
+        } else {
+            "○"
+        };
+        let safe_content = escape_untrusted_text(&item.content);
+        let label =
+            truncate_str_to_width(&safe_content, usize::from(area.width).saturating_sub(26));
+        spans.push(Span::styled(format!("  {icon} {label}"), theme.info));
+    }
+    spans.push(Span::styled("  (/todos)", theme.dim));
+    truncate_line_to_width(&Line::from(spans), area.width).render(area, buf);
+}
+
+pub(crate) fn render_status_strip(state: &TuiState, area: Rect, buf: &mut Buffer) {
     let theme = &state.theme;
     let spinner =
         SPINNER_FRAMES[usize::try_from(state.tick_count).unwrap_or(0) % SPINNER_FRAMES.len()];
@@ -252,7 +328,7 @@ fn render_status_strip(state: &TuiState, area: Rect, buf: &mut Buffer) {
     truncate_line_to_width(&Line::from(spans), area.width).render(area, buf);
 }
 
-fn render_active_area(
+pub(crate) fn render_active_area(
     state: &TuiState,
     area: Rect,
     comp_max: u16,
@@ -302,6 +378,7 @@ fn render_overlay_area(
     let theme = &state.theme;
     match overlay {
         ActiveOverlay::Approval(app) => app.render(area, buf, theme, state.config.read_only),
+        ActiveOverlay::UserQuestion(q) => q.render(area, buf, theme),
         ActiveOverlay::ModelPicker(mp) => {
             let scope = if mp.ready_only || mp.discovered.is_some() {
                 "all"
@@ -309,6 +386,8 @@ fn render_overlay_area(
                 "ready-only"
             };
             let hint = format!(" Enter select · Tab {scope} · Ctrl+K key · F5 sync ");
+            let inner_w = usize::from(area.width).saturating_sub(4);
+            let label_budget = (inner_w / 2).max(16).min(inner_w).saturating_sub(2);
             render_picker_box(
                 &mp.picker,
                 area,
@@ -319,7 +398,11 @@ fn render_overlay_area(
                     let meta = format!("{ready} {}  {}k", m.provider_id, m.context_window / 1000);
                     let active = m.model_id == state.session.model_id
                         && m.provider_id == state.session.provider_id;
-                    (m.model_id.clone(), meta, active)
+                    (
+                        compact_model_display(&m.model_id, label_budget),
+                        meta,
+                        active,
+                    )
                 },
                 &hint,
             )
@@ -351,11 +434,12 @@ fn render_overlay_area(
                 |s| {
                     let sid = s.id.to_string();
                     let short = &sid[..sid.len().min(8)];
+                    let model_display = compact_model_display(&s.model, 24);
                     let label = s
                         .title
                         .clone()
-                        .unwrap_or_else(|| format!("{short} ({})", s.model));
-                    let meta = format!("{short} · {} · {} entries", s.model, s.entry_count);
+                        .unwrap_or_else(|| format!("{short} ({model_display})"));
+                    let meta = format!("{short} · {model_display} · {} entries", s.entry_count);
                     (label, meta, s.is_current)
                 },
                 &hint,
@@ -376,7 +460,12 @@ fn render_overlay_area(
         ),
         ActiveOverlay::Auth(auth) => auth.render(area, buf, theme, state.tick_count),
         ActiveOverlay::Settings(settings) => settings.render(area, buf, theme),
+        ActiveOverlay::StatusBar(sb) => {
+            let view = status_bar_view_from_state(state);
+            sb.render(&view, area, buf, theme)
+        }
         ActiveOverlay::Doctor(doctor) => doctor.render(area, buf, theme),
+        ActiveOverlay::QuickSelect(q) => q.render(area, buf, theme),
         ActiveOverlay::Help { scroll } => {
             render_help_overlay(*scroll, &state.commands, area, buf, theme);
             None
@@ -385,58 +474,8 @@ fn render_overlay_area(
 }
 
 fn render_footer(state: &TuiState, area: Rect, buf: &mut Buffer) {
-    let theme = &state.theme;
-    if state.ctrl_c_armed() || state.esc_armed() {
-        let msg = if state.ctrl_c_armed() {
-            "  Ctrl+C again to exit"
-        } else {
-            "  Esc again to rewind"
-        };
-        Line::from(Span::styled(msg, theme.warn)).render(area, buf);
-        return;
-    }
-    let (mode, style) = theme.policy_badge(state.session.policy_mode);
-    let mut left = vec![Span::raw("  "), Span::styled(mode, style)];
-    if !state.config.sandbox_enabled {
-        left.push(Span::styled("  sandbox off", theme.warn));
-    }
-    if state.session.provider_ready {
-        left.push(Span::styled(
-            format!("  {}", state.session.model_id),
-            theme.dim,
-        ));
-        if let Some(effort) = &state.session.effort {
-            left.push(Span::styled(format!(" · {effort}"), theme.dim));
-        }
-    } else {
-        left.push(Span::styled("  No API key", theme.dim));
-    }
-    let pct = state.session.context_utilization_percent;
-    let mut right = vec![];
-    if pct > 0 && area.width >= 48 {
-        right.push(Span::styled(
-            format!("{pct}% ctx  "),
-            if pct >= 85 {
-                theme.ctx_danger
-            } else {
-                theme.dim
-            },
-        ));
-    }
-    if let Some(cost) = state.session.estimated_cost_usd.filter(|v| *v > 0.0)
-        && area.width >= 64
-    {
-        right.push(Span::styled(format!("${cost:.3}  "), theme.dim));
-    }
-    right.push(Span::styled("/help  ", theme.dim));
-    let right = Line::from(right);
-    let w = usize::from(area.width);
-    let budget = w.saturating_sub(right.width() + 1);
-    let mut line = truncate_line_to_width(&Line::from(left), u16::try_from(budget).unwrap_or(0));
-    let pad = w.saturating_sub(line.width() + right.width());
-    line.spans.push(Span::raw(" ".repeat(pad)));
-    line.spans.extend(right.spans);
-    line.render(area, buf);
+    let view = status_bar_view_from_state(state);
+    render_status_bar(&state.status_bar, &view, area, buf, &state.theme);
 }
 
 fn format_duration_tenths(duration_ms: u64) -> String {

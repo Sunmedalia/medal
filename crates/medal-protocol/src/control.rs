@@ -10,8 +10,53 @@ use serde_json::Value;
 use crate::id::{EntryId, SessionId, ToolCallId, TurnId};
 use crate::message::{ContentBlock, StopReason, TokenUsage};
 use crate::policy::{ApprovalDecision, PolicyMode};
+use crate::session::TodoItem;
 use crate::thinking::ThinkingConfig;
 use crate::tool::CapabilityKind;
+
+const fn default_true() -> bool {
+    true
+}
+
+/// 供 `ask_user` 工具展示给用户的结构化候选项。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserQuestionOption {
+    /// 选项简短标签（将在回复中回传给模型）。
+    pub label: String,
+    /// 可选补充说明文本。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// 由 `ask_user` 工具向前端发起的交互式澄清问题请求。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserQuestionRequest {
+    /// 向用户提出的核心问题。
+    pub question: String,
+    /// 可选预设选项列表（为空时直接引导自由文本输入）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<UserQuestionOption>,
+    /// 是否允许用户勾选多个预设选项。
+    #[serde(default)]
+    pub multi_select: bool,
+    /// 是否允许用户填写自定义自由文本答复（默认允许）。
+    #[serde(default = "default_true")]
+    pub allow_freeform: bool,
+}
+
+/// 用户针对 [`UserQuestionRequest`] 返回的澄清答复。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserQuestionResponse {
+    /// 用户选中的预设选项标签列表。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected_options: Vec<String>,
+    /// 可选自定义自由文本答复或补充说明。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freeform_text: Option<String>,
+    /// 用户是否主动跳过/取消了本次提问。
+    #[serde(default)]
+    pub cancelled: bool,
+}
 
 /// 调用方（CLI、TUI、Daemon 或父 Agent）发送给会话运行时的上行控制指令。
 #[non_exhaustive]
@@ -36,6 +81,13 @@ pub enum Command {
         call_id: ToolCallId,
         /// 操作员的审批决议。
         decision: ApprovalDecision,
+    },
+    /// 回复一个挂起中的 `ask_user` 用户提问请求，唤醒对应工具调用。
+    AnswerUserQuestion {
+        /// 与 [`AgentEvent::UserQuestionRequested`] 匹配的调用 ID。
+        call_id: ToolCallId,
+        /// 用户的选择或自定义文本答复。
+        response: UserQuestionResponse,
     },
     /// 运行中动态切换策略引擎的评估模式（例如切入或退出 Bypass 模式），并在会话日志留痕。
     SetPolicyMode {
@@ -153,6 +205,20 @@ pub enum AgentEvent {
         /// 需要人工确认的原因说明。
         reason: String,
     },
+    /// `ask_user` 工具向人类用户发起澄清提问，等待上层通过 [`Command::AnswerUserQuestion`] 回复。
+    UserQuestionRequested {
+        /// 所属 Turn ID。
+        turn_id: TurnId,
+        /// 关联工具调用 ID。
+        call_id: ToolCallId,
+        /// 结构化提问载荷。
+        request: UserQuestionRequest,
+    },
+    /// 会话活跃分支上的结构化任务清单已更新（由 `todo_write` 触发）。
+    TodoListUpdated {
+        /// 最新任务项列表。
+        items: Vec<TodoItem>,
+    },
     /// 工具即将进入实际执行前发射。
     ToolStarted {
         /// 所属 Turn ID。
@@ -198,6 +264,15 @@ pub enum AgentEvent {
         covers_up_to: EntryId,
         /// 摘要的估算 Token 数。
         estimated_tokens: u64,
+    },
+    /// 运行时通过粘性微压缩折叠了陈旧大型工具输出（零额外 LLM 调用）。
+    ContextPruned {
+        /// 折叠覆盖到的最新历史节点 ID。
+        covers_up_to: EntryId,
+        /// 被折叠的大型工具输出块数量。
+        pruned_count: usize,
+        /// 估算节省的原始输出字节数。
+        saved_bytes: usize,
     },
     /// 会话活跃分支已切换至历史分叉点。
     SessionForked {
@@ -365,5 +440,55 @@ mod tests {
             legacy_finished,
             AgentEvent::ToolFinished { output: None, .. }
         ));
+    }
+
+    #[test]
+    fn user_question_and_todo_events_round_trip() {
+        let req = UserQuestionRequest {
+            question: "Which backend should we target?".to_owned(),
+            options: vec![
+                UserQuestionOption {
+                    label: "SQLite".to_owned(),
+                    description: Some("Local embedded".to_owned()),
+                },
+                UserQuestionOption {
+                    label: "Postgres".to_owned(),
+                    description: None,
+                },
+            ],
+            multi_select: false,
+            allow_freeform: true,
+        };
+        let evt = AgentEvent::UserQuestionRequested {
+            turn_id: TurnId::new(),
+            call_id: ToolCallId::new("ask_1").unwrap(),
+            request: req,
+        };
+        let decoded_evt: AgentEvent =
+            serde_json::from_str(&serde_json::to_string(&evt).unwrap()).unwrap();
+        assert_eq!(evt, decoded_evt);
+
+        let cmd = Command::AnswerUserQuestion {
+            call_id: ToolCallId::new("ask_1").unwrap(),
+            response: UserQuestionResponse {
+                selected_options: vec!["SQLite".to_owned()],
+                freeform_text: Some("with WAL mode".to_owned()),
+                cancelled: false,
+            },
+        };
+        let decoded_cmd: Command =
+            serde_json::from_str(&serde_json::to_string(&cmd).unwrap()).unwrap();
+        assert_eq!(cmd, decoded_cmd);
+
+        let todo_evt = AgentEvent::TodoListUpdated {
+            items: vec![TodoItem {
+                id: "t1".to_owned(),
+                content: "Write tests".to_owned(),
+                status: crate::TodoStatus::Pending,
+            }],
+        };
+        let decoded_todo: AgentEvent =
+            serde_json::from_str(&serde_json::to_string(&todo_evt).unwrap()).unwrap();
+        assert_eq!(todo_evt, decoded_todo);
     }
 }

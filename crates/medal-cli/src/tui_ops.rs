@@ -207,6 +207,7 @@ fn build_provider_auth_row(
 pub(crate) fn build_settings_snapshot(
     ctrl: &SessionController,
     show_live_thinking: bool,
+    is_fullscreen: bool,
 ) -> SettingsSnapshot {
     let effort = match ctrl.cfg.thinking.mode {
         ThinkingMode::Disabled => "off".to_owned(),
@@ -237,6 +238,9 @@ pub(crate) fn build_settings_snapshot(
         has_project_config: ctrl.cfg.explicit_config_path.is_none()
             && ctrl.cfg.workspace_root.join(".medal.toml").is_file(),
         trust_project_config: ctrl.cfg.trust_project_config,
+        fullscreen: is_fullscreen,
+        mouse_scroll: ctrl.cfg.tui.mouse_scroll,
+        markdown_line_numbers: ctrl.cfg.tui.markdown_line_numbers,
         config_path: ctrl.settings_path().display().to_string(),
         api_key_summary: format_api_key_status(&ctrl.cfg),
     }
@@ -377,7 +381,11 @@ pub(crate) fn open_auth_overlay(ctx: &mut BridgeCtx, focus_provider: Option<Stri
 
 pub(crate) fn open_settings_overlay(ctx: &mut BridgeCtx) {
     let width = current_terminal_width(&ctx.terminal);
-    let snapshot = build_settings_snapshot(&ctx.ctrl, ctx.state.show_live_thinking);
+    let snapshot = build_settings_snapshot(
+        &ctx.ctrl,
+        ctx.state.show_live_thinking,
+        ctx.state.is_fullscreen(),
+    );
     ctx.state
         .apply_tui_event(TuiEvent::OpenSettingsOverlay(snapshot), width);
 }
@@ -399,6 +407,18 @@ pub(crate) async fn handle_save_provider_auth(
     is_custom: bool,
 ) {
     let width = current_terminal_width(&ctx.terminal);
+    if ctx.state.is_busy() || ctx.state.compacting {
+        let msg = "Wait for the current task to finish before saving credentials".to_owned();
+        ctx.state.apply_tui_event(
+            TuiEvent::AuthOverlayUpdated {
+                providers: build_provider_auth_items(&ctx.ctrl),
+                probe_status: Some(AuthProbeStatus::Err(msg.clone())),
+                notice: Some(msg),
+            },
+            width,
+        );
+        return;
+    }
     let pid = normalize_provider_id(&provider_id);
     // 第三方目录的默认地址在保存时绑定，后续目录更新不能迁移密钥。
     let base_url = base_url.or_else(|| {
@@ -433,6 +453,26 @@ pub(crate) async fn handle_save_provider_auth(
                 auth.filter.clear();
             }
             refresh_all_ui_snapshots(ctx, Some(format!("Saved {pid}"))).await;
+            let notice = if ctx.ctrl.provider_ready {
+                format!(
+                    "saved credentials to {} (active: {}/{})",
+                    ctx.ctrl.auth_path.display(),
+                    ctx.ctrl.cfg.catalog_entry.provider_id,
+                    ctx.ctrl.cfg.model_id
+                )
+            } else {
+                format!(
+                    "saved credentials for '{pid}' to {} (fetching models…)",
+                    ctx.ctrl.auth_path.display()
+                )
+            };
+            ctx.state.apply_tui_event(
+                TuiEvent::Notice {
+                    text: notice,
+                    is_error: false,
+                },
+                width,
+            );
             if let Some(item) = build_provider_auth_items(&ctx.ctrl)
                 .into_iter()
                 .find(|p| p.provider_id == pid)
@@ -463,11 +503,30 @@ pub(crate) async fn handle_save_provider_auth(
 }
 
 pub(crate) async fn handle_remove_provider_auth(ctx: &mut BridgeCtx, provider_id: &str) {
+    let width = current_terminal_width(&ctx.terminal);
+    if ctx.state.is_busy() || ctx.state.compacting {
+        let msg = "Wait for the current task to finish before removing credentials".to_owned();
+        ctx.state.apply_tui_event(
+            TuiEvent::AuthOverlayUpdated {
+                providers: build_provider_auth_items(&ctx.ctrl),
+                probe_status: Some(AuthProbeStatus::Err(msg.clone())),
+                notice: Some(msg.clone()),
+            },
+            width,
+        );
+        ctx.state.apply_tui_event(
+            TuiEvent::Notice {
+                text: msg,
+                is_error: true,
+            },
+            width,
+        );
+        return;
+    }
     ctx.probe_id = ctx.probe_id.wrapping_add(1);
     if let Some(ActiveOverlay::Auth(auth)) = &mut ctx.state.overlay {
         auth.probe_status = AuthProbeStatus::Idle;
     }
-    let width = current_terminal_width(&ctx.terminal);
     match ctx.ctrl.remove_provider_auth(provider_id).await {
         Ok(true) => {
             let msg = format!(
@@ -593,8 +652,35 @@ pub(crate) async fn handle_update_setting(
         };
         ctx.state.apply_tui_event(
             TuiEvent::SettingsUpdated {
-                snapshot: build_settings_snapshot(&ctx.ctrl, ctx.state.show_live_thinking),
+                snapshot: build_settings_snapshot(
+                    &ctx.ctrl,
+                    ctx.state.show_live_thinking,
+                    ctx.state.is_fullscreen(),
+                ),
                 status_msg: Some((msg, false)),
+            },
+            width,
+        );
+        return Ok(());
+    }
+
+    if (ctx.state.is_busy() || ctx.state.compacting)
+        && !matches!(
+            key.as_str(),
+            "fullscreen" | "mouse_scroll" | "markdown_line_numbers" | "load_project_memory"
+        )
+    {
+        ctx.state.apply_tui_event(
+            TuiEvent::SettingsUpdated {
+                snapshot: build_settings_snapshot(
+                    &ctx.ctrl,
+                    ctx.state.show_live_thinking,
+                    ctx.state.is_fullscreen(),
+                ),
+                status_msg: Some((
+                    "Wait for the current task to finish before applying changes".to_owned(),
+                    true,
+                )),
             },
             width,
         );
@@ -610,10 +696,15 @@ pub(crate) async fn handle_update_setting(
 
     match res {
         Ok(msg) => {
+            sync_tui_setting_live(ctx, &key, width)?;
             refresh_all_ui_snapshots(ctx, None).await;
             ctx.state.apply_tui_event(
                 TuiEvent::SettingsUpdated {
-                    snapshot: build_settings_snapshot(&ctx.ctrl, ctx.state.show_live_thinking),
+                    snapshot: build_settings_snapshot(
+                        &ctx.ctrl,
+                        ctx.state.show_live_thinking,
+                        ctx.state.is_fullscreen(),
+                    ),
                     status_msg: Some((msg, false)),
                 },
                 width,
@@ -622,7 +713,11 @@ pub(crate) async fn handle_update_setting(
         Err(err) => {
             ctx.state.apply_tui_event(
                 TuiEvent::SettingsUpdated {
-                    snapshot: build_settings_snapshot(&ctx.ctrl, ctx.state.show_live_thinking),
+                    snapshot: build_settings_snapshot(
+                        &ctx.ctrl,
+                        ctx.state.show_live_thinking,
+                        ctx.state.is_fullscreen(),
+                    ),
                     status_msg: Some((err.to_string(), true)),
                 },
                 width,
@@ -632,14 +727,129 @@ pub(crate) async fn handle_update_setting(
     Ok(())
 }
 
+fn sync_tui_setting_live(ctx: &mut BridgeCtx, key: &str, width: u16) -> Result<(), CliError> {
+    match key {
+        "fullscreen" => {
+            let acts = if ctx.ctrl.cfg.tui.fullscreen {
+                ctx.state.enter_fullscreen()
+            } else {
+                ctx.state.leave_fullscreen(width)
+            };
+            crate::tui_bridge::apply_screen_actions(acts, ctx)?;
+        }
+        "mouse_scroll" => {
+            let enabled = ctx.ctrl.cfg.tui.mouse_scroll;
+            ctx.state
+                .apply_tui_event(TuiEvent::MouseScrollUpdated(enabled), width);
+            if ctx.state.is_fullscreen() {
+                ctx.terminal
+                    .set_mouse_capture(enabled)
+                    .map_err(crate::tui_bridge::map_tui_err)?;
+            }
+        }
+        "markdown_line_numbers" => {
+            ctx.state.apply_tui_event(
+                TuiEvent::MarkdownLineNumbersUpdated(ctx.ctrl.cfg.tui.markdown_line_numbers),
+                width,
+            );
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn sync_tui_prefs_from_ctrl(ctx: &mut BridgeCtx, width: u16) {
+    if ctx.state.status_bar != ctx.ctrl.cfg.tui.status_bar {
+        ctx.state.apply_tui_event(
+            TuiEvent::StatusBarConfigUpdated(Box::new(ctx.ctrl.cfg.tui.status_bar.clone())),
+            width,
+        );
+    }
+    if ctx.state.markdown_line_numbers != ctx.ctrl.cfg.tui.markdown_line_numbers {
+        ctx.state.apply_tui_event(
+            TuiEvent::MarkdownLineNumbersUpdated(ctx.ctrl.cfg.tui.markdown_line_numbers),
+            width,
+        );
+    }
+    if ctx.state.mouse_scroll_enabled != ctx.ctrl.cfg.tui.mouse_scroll {
+        ctx.state.apply_tui_event(
+            TuiEvent::MouseScrollUpdated(ctx.ctrl.cfg.tui.mouse_scroll),
+            width,
+        );
+        if ctx.state.is_fullscreen() {
+            let _ = ctx
+                .terminal
+                .set_mouse_capture(ctx.ctrl.cfg.tui.mouse_scroll);
+        }
+    }
+}
+
+pub(crate) fn handle_save_status_bar_config(
+    ctx: &mut BridgeCtx,
+    cfg: medal_tui::StatusBarConfig,
+) -> bool {
+    let width = current_terminal_width(&ctx.terminal);
+    match ctx.ctrl.save_status_bar_config(cfg.clone()) {
+        Ok(()) => {
+            ctx.state.apply_tui_event(
+                TuiEvent::StatusBarUpdated {
+                    config: Box::new(cfg),
+                    status_msg: Some(("Saved status bar to [tui.status_bar]".to_owned(), false)),
+                },
+                width,
+            );
+            true
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            ctx.state.apply_tui_event(
+                TuiEvent::StatusBarUpdated {
+                    config: Box::new(ctx.ctrl.cfg.tui.status_bar.clone()),
+                    status_msg: Some((msg.clone(), true)),
+                },
+                width,
+            );
+            ctx.state.apply_tui_event(
+                TuiEvent::Notice {
+                    text: msg,
+                    is_error: true,
+                },
+                width,
+            );
+            false
+        }
+    }
+}
+
 pub(crate) async fn handle_reload_config_from_disk(ctx: &mut BridgeCtx) {
     let width = current_terminal_width(&ctx.terminal);
+    if ctx.state.is_busy() || ctx.state.compacting {
+        ctx.state.apply_tui_event(
+            TuiEvent::SettingsUpdated {
+                snapshot: build_settings_snapshot(
+                    &ctx.ctrl,
+                    ctx.state.show_live_thinking,
+                    ctx.state.is_fullscreen(),
+                ),
+                status_msg: Some((
+                    "Wait for the current task to finish before reloading config".to_owned(),
+                    true,
+                )),
+            },
+            width,
+        );
+        return;
+    }
     match ctx.ctrl.reload_from_disk(None).await {
         Ok(msg) => {
             refresh_all_ui_snapshots(ctx, None).await;
             ctx.state.apply_tui_event(
                 TuiEvent::SettingsUpdated {
-                    snapshot: build_settings_snapshot(&ctx.ctrl, ctx.state.show_live_thinking),
+                    snapshot: build_settings_snapshot(
+                        &ctx.ctrl,
+                        ctx.state.show_live_thinking,
+                        ctx.state.is_fullscreen(),
+                    ),
                     status_msg: Some((msg.clone(), false)),
                 },
                 width,
@@ -656,7 +866,11 @@ pub(crate) async fn handle_reload_config_from_disk(ctx: &mut BridgeCtx) {
             let text = format!("reload failed: {err}");
             ctx.state.apply_tui_event(
                 TuiEvent::SettingsUpdated {
-                    snapshot: build_settings_snapshot(&ctx.ctrl, ctx.state.show_live_thinking),
+                    snapshot: build_settings_snapshot(
+                        &ctx.ctrl,
+                        ctx.state.show_live_thinking,
+                        ctx.state.is_fullscreen(),
+                    ),
                     status_msg: Some((text.clone(), true)),
                 },
                 width,
@@ -696,6 +910,19 @@ pub(crate) async fn handle_doctor_repair(ctx: &mut BridgeCtx, repair_id: &str) {
         handle_install_linux_sandbox(ctx);
         return;
     }
+    if ctx.state.is_busy() || ctx.state.compacting {
+        ctx.state.apply_tui_event(
+            TuiEvent::DoctorUpdated {
+                checks: build_doctor_items(&ctx.ctrl),
+                status_msg: Some((
+                    "Wait for the current task to finish before repairing".to_owned(),
+                    true,
+                )),
+            },
+            width,
+        );
+        return;
+    }
     if repair_id == "trust_project_config" {
         let outcome = ctx
             .ctrl
@@ -706,12 +933,17 @@ pub(crate) async fn handle_doctor_repair(ctx: &mut BridgeCtx, repair_id: &str) {
         return;
     }
     if repair_id == "reload_memory" {
-        let count = ctx.ctrl.reload_memory();
+        let (count, applied_live) = ctx.ctrl.reload_memory().await;
         refresh_all_ui_snapshots(ctx, None).await;
+        let msg = if applied_live {
+            format!("Reloaded {count} memory file(s) (applied live)")
+        } else {
+            format!("Reloaded {count} memory file(s)")
+        };
         ctx.state.apply_tui_event(
             TuiEvent::DoctorUpdated {
                 checks: build_doctor_items(&ctx.ctrl),
-                status_msg: Some((format!("Reloaded {count} memory file(s)"), false)),
+                status_msg: Some((msg, false)),
             },
             width,
         );
@@ -747,6 +979,20 @@ pub(crate) async fn handle_doctor_repair(ctx: &mut BridgeCtx, repair_id: &str) {
 }
 
 pub(crate) async fn handle_doctor_repair_all(ctx: &mut BridgeCtx) {
+    let width = current_terminal_width(&ctx.terminal);
+    if ctx.state.is_busy() || ctx.state.compacting {
+        ctx.state.apply_tui_event(
+            TuiEvent::DoctorUpdated {
+                checks: build_doctor_items(&ctx.ctrl),
+                status_msg: Some((
+                    "Wait for the current task to finish before running repairs".to_owned(),
+                    true,
+                )),
+            },
+            width,
+        );
+        return;
+    }
     let checks = collect_diagnostics(
         &ctx.ctrl.cfg,
         &ctx.ctrl.auth_path,
@@ -782,9 +1028,22 @@ pub(crate) async fn handle_doctor_repair_all(ctx: &mut BridgeCtx) {
 }
 
 pub(crate) async fn handle_refresh_doctor(ctx: &mut BridgeCtx) {
+    let width = current_terminal_width(&ctx.terminal);
+    if ctx.state.is_busy() || ctx.state.compacting {
+        ctx.state.apply_tui_event(
+            TuiEvent::DoctorUpdated {
+                checks: build_doctor_items(&ctx.ctrl),
+                status_msg: Some((
+                    "Wait for the current task to finish before refreshing".to_owned(),
+                    true,
+                )),
+            },
+            width,
+        );
+        return;
+    }
     let _ = ctx.ctrl.reload_from_disk(None).await;
     refresh_all_ui_snapshots(ctx, None).await;
-    let width = current_terminal_width(&ctx.terminal);
     ctx.state.apply_tui_event(
         TuiEvent::DoctorUpdated {
             checks: build_doctor_items(&ctx.ctrl),
@@ -1027,7 +1286,9 @@ pub(crate) async fn handle_background_result(res: BackgroundResult, ctx: &mut Br
                 .apply_tui_event(TuiEvent::BackgroundActivity(None), width);
             let (text, is_error) = match install_res {
                 Ok(summary) => {
-                    let _ = ctx.ctrl.reload_from_disk(None).await;
+                    if !ctx.state.is_busy() && !ctx.state.compacting {
+                        let _ = ctx.ctrl.reload_from_disk(None).await;
+                    }
                     (summary, false)
                 }
                 Err(err) => (format!("medal-bwrap install failed: {err}"), true),
@@ -1104,6 +1365,7 @@ async fn refresh_session_picker_with_status(ctx: &mut BridgeCtx, feedback: (Stri
 
 pub(crate) async fn refresh_all_ui_snapshots(ctx: &mut BridgeCtx, auth_notice: Option<String>) {
     let width = current_terminal_width(&ctx.terminal);
+    sync_tui_prefs_from_ctrl(ctx, width);
     ctx.state.config.sandbox_enabled = ctx.ctrl.cfg.sandbox_enabled;
     ctx.state.commands = collect_slash_items(&ctx.ctrl.registry);
     ctx.state.config.memory_count = ctx.ctrl.cfg.memory_files.len();
@@ -1117,7 +1379,9 @@ pub(crate) async fn refresh_all_ui_snapshots(ctx: &mut BridgeCtx, auth_notice: O
         TuiEvent::ModelCatalogUpdated(collect_model_options_with_auth(&ctx.ctrl)),
         width,
     );
-    if let Ok(snap) = ctx.ctrl.wired.handle.snapshot().await {
+    if !(ctx.state.is_busy() || ctx.state.compacting)
+        && let Ok(snap) = ctx.ctrl.wired.handle.snapshot().await
+    {
         ctx.state.apply_tui_event(
             TuiEvent::SessionUpdated(build_session_info(&ctx.ctrl, &snap)),
             width,
@@ -1137,7 +1401,11 @@ pub(crate) async fn refresh_all_ui_snapshots(ctx: &mut BridgeCtx, auth_notice: O
         Some(ActiveOverlay::Settings(_)) => {
             ctx.state.apply_tui_event(
                 TuiEvent::SettingsUpdated {
-                    snapshot: build_settings_snapshot(&ctx.ctrl, ctx.state.show_live_thinking),
+                    snapshot: build_settings_snapshot(
+                        &ctx.ctrl,
+                        ctx.state.show_live_thinking,
+                        ctx.state.is_fullscreen(),
+                    ),
                     status_msg: auth_notice.map(|m| (m, false)),
                 },
                 width,

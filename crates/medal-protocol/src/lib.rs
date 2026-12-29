@@ -18,10 +18,12 @@ pub mod tool;
 /// 写入持久化 [`SessionEntry`] 的当前协议版本号，用于未来日志格式平滑演进与迁移。
 pub const PROTOCOL_SCHEMA_VERSION: u16 = 1;
 
-pub use control::{AgentEvent, Command, ErrorCode};
+pub use control::{
+    AgentEvent, Command, ErrorCode, UserQuestionOption, UserQuestionRequest, UserQuestionResponse,
+};
 pub use id::{EntryId, IdParseError, SessionId, ToolCallId, TurnId};
 pub use message::{ContentBlock, Message, Role, StopReason, TokenUsage, ToolOutputBlock};
 pub use policy::{ApprovalDecision, PolicyDecision, PolicyMode};
-pub use session::{EntryPayload, SessionEntry, SessionMeta};
+pub use session::{EntryPayload, SessionEntry, SessionMeta, TodoItem, TodoStatus};
 pub use thinking::{CacheTtl, ReasoningEffort, ThinkingConfig, ThinkingDisplay, ThinkingMode};
 pub use tool::{CapabilityKind, ConcurrencySafety, ToolCall, ToolSpec};

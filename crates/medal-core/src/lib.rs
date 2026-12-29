@@ -35,21 +35,22 @@ pub mod truncation;
 pub use compaction::{DeterministicCompactor, ModelCompactor};
 pub use context::{
     ContextBreakdown, ContextBudget, ContextProjector, HeuristicTokenEstimator, ProjectedContext,
-    ProjectionConfig, TokenEstimator,
+    ProjectionConfig, TokenEstimateSource, TokenEstimator,
 };
 pub use error::{CoreError, ProviderError, SandboxError, StateError, StoreError, ToolError};
 pub use pipeline::{ApprovalBroker, ApprovalRecord, ToolCallOutcome};
 pub use policy::{
     DenyNestedSubagentPolicy, Policy, PolicyAction, PolicyConfig, PolicyContext, PolicyEngine,
-    PolicyEvaluation, PolicyRule, PolicyVerdict, ProtectedPathPolicy, RulePolicy,
-    ShellPrefixPolicy, glob_match,
+    PolicyEvaluation, PolicyRule, PolicyVerdict, ProtectedPathPolicy, ReadOnlySubagentPolicy,
+    RulePolicy, ShellPrefixPolicy, glob_match,
 };
 pub use ports::{
-    BoxStream, CacheTtl, CommandOutput, CommandSpec, CompactionRequest, CompactionResult,
-    CompactionStrategy, ExecutionSandbox, Hook, ModelProvider, ModelRequest, ModelStreamEvent,
-    PathAccess, PostToolHookAction, ProgressSender, ProviderCapabilities, ReasoningEffort,
-    SessionStore, ThinkingConfig, ThinkingDisplay, ThinkingMode, Tool, ToolContext, ToolHookAction,
-    ToolHookContext, ToolOutput, ToolProvider, TurnHookAction,
+    BoxStream, CacheTtl, CommandOutput, CommandSpec, CompactionCachePrefix, CompactionRequest,
+    CompactionResult, CompactionStrategy, ExecutionSandbox, Hook, ModelProvider, ModelRequest,
+    ModelStreamEvent, PathAccess, PostToolHookAction, ProgressSender, ProviderCapabilities,
+    ReasoningEffort, SessionStore, ThinkingConfig, ThinkingDisplay, ThinkingMode, Tool,
+    ToolContext, ToolHookAction, ToolHookContext, ToolOutput, ToolProvider, TurnHookAction,
+    UserQuestionBroker, UserQuestionHandle,
 };
 pub use runtime::{
     AgentRuntime, ModelSwitchSpec, RuntimeConfig, RuntimeDeps, RuntimeReconfigSpec, SessionHandle,
@@ -57,6 +58,8 @@ pub use runtime::{
 };
 pub use scheduler::{ExecutionBatch, partition_tool_calls};
 pub use state::{RewindPoint, SessionState};
-pub use subagent::{SubagentResult, SubagentSpawner, SubagentSpec};
+pub use subagent::{
+    SubagentModelResolver, SubagentResolvedModel, SubagentResult, SubagentSpawner, SubagentSpec,
+};
 pub use tool::{ToolRegistry, TypedTool, TypedToolAdapter};
 pub use truncation::{TruncationConfig, truncate_tool_output};

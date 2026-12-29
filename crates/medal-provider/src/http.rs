@@ -117,7 +117,7 @@ pub(crate) fn render_tool_output_text(blocks: &[ToolOutputBlock]) -> String {
                 if let Some(path) = spill_path {
                     let _ = write!(
                         out,
-                        "[output truncated: kept {kept_bytes} of {original_bytes} bytes; full output saved at {path}]"
+                        "[output truncated: kept {kept_bytes} of {original_bytes} bytes; full output saved at {path} — use read_file or grep on this path to inspect omitted sections]"
                     );
                 } else {
                     let _ = write!(

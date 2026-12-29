@@ -1,6 +1,7 @@
 //! `shell_exec` 工具：通过注入的 [`medal_core::ExecutionSandbox`] 受控执行 Shell 命令。
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Duration;
 
@@ -14,19 +15,20 @@ use crate::util::map_sandbox_err;
 
 const DEFAULT_TIMEOUT_SECS: u64 = 60;
 const MAX_TIMEOUT_SECS: u64 = 600;
+const PIPELINE_TIMEOUT_GRACE_SECS: u64 = 5;
 
-/// `shell_exec` 工具的强类型入参。
+/// Strongly-typed arguments for `shell_exec`.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ShellExecArgs {
-    /// 交给 `/bin/sh -c` 执行的命令文本。
+    /// Shell command string executed via `bash -c` (or `/bin/sh -c` fallback) inside the sandbox.
     pub command: String,
-    /// 可选工作目录（位于工作区内，默认 `"."`）。
+    /// Optional working directory inside the workspace (default: ".").
     #[serde(default)]
     pub cwd: Option<String>,
-    /// 超时秒数（默认 60 秒，最大 600 秒）。
+    /// Execution timeout in seconds (default: 60, max: 600).
     #[serde(default)]
     pub timeout_secs: Option<u64>,
-    /// 是否允许出站网络访问（默认 `false`，最终受沙箱配置约束）。
+    /// Allow outbound network access when supported by sandbox policy (default: false).
     #[serde(default)]
     pub allow_network: Option<bool>,
 }
@@ -38,6 +40,15 @@ pub struct ShellExecArgs {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ShellExecTool;
 
+/// 返回当前平台优先使用的 Shell 路径（Unix 优先 `/bin/bash`，缺失时回退 `/bin/sh`）。
+pub fn preferred_shell() -> &'static str {
+    if Path::new("/bin/bash").is_file() {
+        "/bin/bash"
+    } else {
+        "/bin/sh"
+    }
+}
+
 #[async_trait]
 impl TypedTool for ShellExecTool {
     type Args = ShellExecArgs;
@@ -47,7 +58,7 @@ impl TypedTool for ShellExecTool {
     }
 
     fn description(&self) -> &'static str {
-        "Execute a shell command inside the workspace sandbox with timeout and output capture."
+        "Execute a shell command inside the workspace sandbox with timeout and output capture. Prefer list_dir, glob, grep, read_file, edit_file, and multi_edit for file inspection and editing."
     }
 
     fn concurrency(&self) -> ConcurrencySafety {
@@ -56,6 +67,13 @@ impl TypedTool for ShellExecTool {
 
     fn capability(&self) -> CapabilityKind {
         CapabilityKind::ProcessExec
+    }
+
+    fn max_timeout(&self) -> Option<Duration> {
+        // 允许单次命令最高运行至 MAX_TIMEOUT_SECS（600s），避免被运行时默认 120s 管线看门狗提前掐断
+        Some(Duration::from_secs(
+            MAX_TIMEOUT_SECS + PIPELINE_TIMEOUT_GRACE_SECS,
+        ))
     }
 
     async fn execute_typed(
@@ -85,7 +103,7 @@ impl TypedTool for ShellExecTool {
             .sandbox
             .exec(
                 CommandSpec {
-                    program: "/bin/sh".to_owned(),
+                    program: preferred_shell().to_owned(),
                     args: vec!["-c".to_owned(), args.command],
                     cwd: safe_cwd,
                     env: BTreeMap::new(),
@@ -98,7 +116,12 @@ impl TypedTool for ShellExecTool {
             .map_err(|err| map_sandbox_err(&err))?;
 
         if output.timed_out {
-            return Err(ToolError::Timeout { duration: timeout });
+            // 超时后保留已捕获的部分 stdout/stderr 反馈给模型，帮助定位卡死点
+            return Ok(ToolOutput::error(format_timeout_output(
+                timeout,
+                &output.stdout,
+                &output.stderr,
+            )));
         }
 
         let formatted = format_command_output(output.exit_code, &output.stdout, &output.stderr);
@@ -111,8 +134,18 @@ impl TypedTool for ShellExecTool {
     }
 }
 
+fn format_timeout_output(timeout: Duration, stdout: &str, stderr: &str) -> String {
+    let mut out = format!("command timed out after {}s\n", timeout.as_secs());
+    if !stdout.is_empty() {
+        let _ = writeln!(out, "--- stdout (partial) ---\n{}", stdout.trim_end());
+    }
+    if !stderr.is_empty() {
+        let _ = writeln!(out, "--- stderr (partial) ---\n{}", stderr.trim_end());
+    }
+    out.trim_end().to_owned()
+}
+
 fn format_command_output(exit_code: Option<i32>, stdout: &str, stderr: &str) -> String {
-    use std::fmt::Write as _;
     let mut out = String::new();
     match exit_code {
         Some(code) => {

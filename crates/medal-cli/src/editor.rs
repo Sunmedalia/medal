@@ -251,6 +251,10 @@ fn complete_command_arg(snap: &CompletionSnapshot, cmd_raw: &str, arg_prefix: &s
         ArgCompleterKind::ConfigAction => &["show", "path", "edit", "reload"],
         ArgCompleterKind::DoctorAction => &["report", "fix"],
         ArgCompleterKind::SessionsAction => &["all", "show", "delete"],
+        ArgCompleterKind::FullscreenArg => &["toggle", "on", "off"],
+        ArgCompleterKind::StatusBarArg => {
+            &["edit", "balanced", "rich", "minimal", "compact", "reset"]
+        }
         ArgCompleterKind::CommandName => {
             return snap
                 .all_names

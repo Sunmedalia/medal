@@ -203,6 +203,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub no_color: bool,
 
+    /// 默认以 `/fullscreen` 交互式全屏工作区启动 TUI。
+    #[arg(long, global = true, conflicts_with = "no_tui")]
+    pub fullscreen: bool,
+
     /// 禁用富终端 TUI，回退到经典流式 `rustyline` REPL。
     #[arg(long, global = true)]
     pub no_tui: bool,

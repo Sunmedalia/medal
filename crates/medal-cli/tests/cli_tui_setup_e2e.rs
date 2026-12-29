@@ -190,6 +190,90 @@ async fn controller_live_auth_save_remove_and_settings_persist_without_restart()
     Ok(())
 }
 
+#[tokio::test]
+async fn controller_persists_tui_preferences_and_statusbar_without_restart() -> TestResult {
+    let root = tempdir()?;
+    let ws = root.path().join("workspace");
+    let home = root.path().join("home");
+    let sess_dir = home.join("sessions");
+    std::fs::create_dir_all(&ws)?;
+    std::fs::create_dir_all(&home)?;
+
+    let cli = Cli::parse_from([
+        "medal",
+        "--no-sandbox",
+        "-C",
+        ws.to_str().ok_or("non-utf8 workspace")?,
+        "--session-dir",
+        sess_dir.to_str().ok_or("non-utf8 session dir")?,
+    ]);
+    let mut cfg = resolve_config_with_auth(
+        &cli,
+        None,
+        None,
+        &ModelCatalog::builtin(),
+        false,
+        &AuthStore::default(),
+        |_| None,
+    )?;
+    cfg.medal_home = home.clone();
+    cfg.cache_path = home.join("cache").join("models.dev.json");
+
+    let (provider, ready) = build_provider_for_interactive(&cfg)?;
+    let wired = spawn_wired_session(&cfg, provider, None, None).await?;
+    let mut ctrl = SessionController::with_auth_and_issues(
+        wired,
+        cfg,
+        None,
+        None,
+        ModelCatalog::builtin(),
+        AuthStore::default(),
+        ready,
+        Vec::new(),
+    );
+    ctrl.auth_path = home.join("auth.json");
+    ctrl.global_config_path = home.join("config.toml");
+
+    let mut buf = Vec::new();
+    let mut sink = TerminalRenderer::new(&mut buf, Theme::new(false), None);
+    assert!(
+        ctrl.apply_and_save_setting("fullscreen", "true", &mut sink)
+            .await?
+            .contains("fullscreen")
+    );
+    assert!(
+        ctrl.apply_and_save_setting("mouse_scroll", "false", &mut sink)
+            .await?
+            .contains("mouse_scroll")
+    );
+    assert!(
+        ctrl.apply_and_save_setting("markdown_line_numbers", "false", &mut sink)
+            .await?
+            .contains("markdown_line_numbers")
+    );
+    assert!(ctrl.cfg.tui.fullscreen);
+    assert!(!ctrl.cfg.tui.mouse_scroll);
+    assert!(!ctrl.cfg.tui.markdown_line_numbers);
+
+    let mut sb_cfg = medal_tui::StatusBarConfig::from_preset(medal_tui::StatusBarPreset::Rich);
+    sb_cfg.context_style = medal_tui::ContextChartStyle::Ring;
+    ctrl.save_status_bar_config(sb_cfg.clone())?;
+    assert_eq!(ctrl.cfg.tui.status_bar, sb_cfg);
+
+    let (reloaded_tui_cfg, tui_err) = load_toml_file_lenient(&ctrl.global_config_path);
+    assert!(tui_err.is_none());
+    let tui_file = reloaded_tui_cfg
+        .and_then(|c| c.tui)
+        .ok_or("missing [tui] section in saved config.toml")?;
+    assert_eq!(tui_file.fullscreen, Some(true));
+    assert_eq!(tui_file.mouse_scroll, Some(false));
+    assert_eq!(tui_file.markdown_line_numbers, Some(false));
+    assert_eq!(tui_file.status_bar.as_ref(), Some(&sb_cfg));
+
+    let _ = ctrl.wired.handle.shutdown().await;
+    Ok(())
+}
+
 #[test]
 fn doctor_repairs_broken_files_and_never_auto_trusts_project_config() -> TestResult {
     let root = tempdir()?;
@@ -373,5 +457,187 @@ fn binary_clean_env_allows_doctor_config_and_rejects_keyless_headless_run() -> T
     assert!(cfg_show.status.success());
     let cfg_stdout = String::from_utf8(cfg_show.stdout)?;
     assert!(!cfg_stdout.contains("sk-ant-secret-token-4321"));
+    Ok(())
+}
+
+fn reload_cold_from_disk(
+    ws_str: &str,
+    ctrl: &SessionController,
+) -> TestResult<medal_cli::config::ResolvedConfig> {
+    let (glob, g_err) = load_toml_file_lenient(&ctrl.global_config_path);
+    let (auth, a_err) = load_auth_store_lenient(&ctrl.auth_path);
+    assert!(g_err.is_none() && a_err.is_none());
+    Ok(resolve_config_with_auth(
+        &Cli::parse_from(["medal", "-C", ws_str]),
+        glob,
+        None,
+        &ModelCatalog::builtin(),
+        false,
+        &auth,
+        |_| None,
+    )?)
+}
+
+#[tokio::test]
+async fn login_persists_provider_and_model_for_cold_restart_reuse() -> TestResult {
+    let root = tempdir()?;
+    let ws = root.path().join("workspace");
+    let home = root.path().join("home");
+    std::fs::create_dir_all(&ws)?;
+    std::fs::create_dir_all(&home)?;
+    let ws_str = ws.to_str().ok_or("non-utf8 workspace")?;
+    let sess_dir = home.join("sessions");
+    let sess_str = sess_dir.to_str().ok_or("non-utf8 session dir")?;
+    let cli = Cli::parse_from([
+        "medal",
+        "--no-sandbox",
+        "-C",
+        ws_str,
+        "--session-dir",
+        sess_str,
+    ]);
+    let mut cfg = resolve_config_with_auth(
+        &cli,
+        None,
+        None,
+        &ModelCatalog::builtin(),
+        false,
+        &AuthStore::default(),
+        |_| None,
+    )?;
+    cfg.medal_home = home.clone();
+    cfg.cache_path = home.join("cache").join("models.dev.json");
+    let (provider, ready) = build_provider_for_interactive(&cfg)?;
+    let wired = spawn_wired_session(&cfg, provider, None, None).await?;
+    let mut ctrl = SessionController::with_auth_and_issues(
+        wired,
+        cfg,
+        None,
+        None,
+        ModelCatalog::builtin(),
+        AuthStore::default(),
+        ready,
+        Vec::new(),
+    );
+    ctrl.auth_path = home.join("auth.json");
+    ctrl.global_config_path = home.join("config.toml");
+
+    ctrl.save_provider_auth(
+        "deepseek".to_owned(),
+        Some("sk-deepseek-reused".to_owned()),
+        None,
+        None,
+        None,
+        false,
+    )
+    .await?;
+    assert!(ctrl.provider_ready);
+    assert_eq!(ctrl.cfg.model_id, "deepseek-flash");
+
+    let cold_1 = reload_cold_from_disk(ws_str, &ctrl)?;
+    assert_eq!(cold_1.catalog_entry.provider_id, "deepseek");
+    assert_eq!(cold_1.model_id, "deepseek-flash");
+    assert_eq!(cold_1.api_key.as_deref(), Some("sk-deepseek-reused"));
+
+    let mut buf = Vec::new();
+    let mut sink = TerminalRenderer::new(&mut buf, Theme::new(false), None);
+    ctrl.save_provider_auth(
+        "my-gateway".to_owned(),
+        Some("sk-gw-reused".to_owned()),
+        Some("https://gateway.invalid/v1".to_owned()),
+        Some(medal_provider::WireProtocol::OpenAiChat),
+        None,
+        true,
+    )
+    .await?;
+    assert!(
+        ctrl.switch_model_interactive("my-gateway/qwen3-coder", &mut sink)
+            .await?
+    );
+
+    let cold_2 = reload_cold_from_disk(ws_str, &ctrl)?;
+    assert_eq!(cold_2.catalog_entry.provider_id, "my-gateway");
+    assert_eq!(cold_2.model_id, "qwen3-coder");
+    assert_eq!(
+        cold_2.base_url.as_deref(),
+        Some("https://gateway.invalid/v1")
+    );
+    assert_eq!(cold_2.api_key.as_deref(), Some("sk-gw-reused"));
+
+    ctrl.execute_slash("model", "deepseek-flash", &mut sink)
+        .await?;
+    let selected = reload_cold_from_disk(ws_str, &ctrl)?;
+    assert_eq!(selected.catalog_entry.provider_id, "deepseek");
+    assert_eq!(selected.model_id, "deepseek-flash");
+
+    ctrl.switch_model("qwen3-coder", &mut sink).await?;
+    assert_eq!(ctrl.cfg.model_id, "qwen3-coder");
+    assert_eq!(
+        reload_cold_from_disk(ws_str, &ctrl)?.model_id,
+        "deepseek-flash"
+    );
+
+    verify_gateway_isolation_logout_parse_and_ephemeral(ws_str, &mut ctrl, &mut sink).await?;
+    let _ = ctrl.wired.handle.shutdown().await;
+    Ok(())
+}
+
+async fn verify_gateway_isolation_logout_parse_and_ephemeral<S: medal_cli::render::CommandSink>(
+    ws_str: &str,
+    ctrl: &mut SessionController,
+    sink: &mut S,
+) -> TestResult {
+    // Passing <provider>/<model> to `/model` works and never hijacks builtin bare `deepseek-flash`
+    ctrl.execute_slash("model", "my-gateway/qwen3-coder", sink)
+        .await?;
+    assert_eq!(ctrl.cfg.catalog_entry.provider_id, "my-gateway");
+    assert_eq!(ctrl.cfg.model_id, "qwen3-coder");
+    ctrl.execute_slash("model", "my-gateway/deepseek-flash", sink)
+        .await?;
+    assert_eq!(ctrl.cfg.catalog_entry.provider_id, "my-gateway");
+    let after_gw_ds = reload_cold_from_disk(ws_str, ctrl)?;
+    assert_eq!(after_gw_ds.catalog_entry.provider_id, "my-gateway");
+    assert!(
+        after_gw_ds
+            .catalog_entry
+            .base_url
+            .as_deref()
+            .is_some_and(|u| u.contains("gateway.invalid"))
+    );
+
+    // Switching bare builtin `deepseek-flash` still routes to builtin `deepseek`
+    ctrl.execute_slash("model", "deepseek-flash", sink).await?;
+    assert_eq!(ctrl.cfg.catalog_entry.provider_id, "deepseek");
+
+    // `/logout` clears persisted default when logging out active provider
+    assert!(ctrl.remove_provider_auth("deepseek").await?);
+    let after_logout = reload_cold_from_disk(ws_str, ctrl)?;
+    assert_ne!(after_logout.catalog_entry.provider_id, "deepseek");
+
+    // Invalid `/statusbar` subcommand returns Parse error
+    let sb_err = ctrl.execute_slash("statusbar", "bogus", sink).await;
+    assert!(matches!(sb_err, Err(medal_cli::error::CliError::Parse(_))));
+
+    // `--fullscreen` conflicts with `--no-tui`
+    assert!(Cli::try_parse_from(["medal", "--fullscreen", "--no-tui"]).is_err());
+
+    // `--ephemeral` must not persist default model changes to global config.toml
+    save_toml_file(
+        &ctrl.global_config_path,
+        &FileConfig {
+            provider: Some("my-gateway".to_owned()),
+            model: Some("qwen3-coder".to_owned()),
+            ..FileConfig::default()
+        },
+    )?;
+    ctrl.cfg.ephemeral = true;
+    ctrl.execute_slash("model", "my-gateway/deepseek-flash", sink)
+        .await?;
+    assert_eq!(ctrl.cfg.model_id, "deepseek-flash");
+    let (saved_after_eph, _) = load_toml_file_lenient(&ctrl.global_config_path);
+    assert_eq!(
+        saved_after_eph.and_then(|c| c.model).as_deref(),
+        Some("qwen3-coder")
+    );
     Ok(())
 }

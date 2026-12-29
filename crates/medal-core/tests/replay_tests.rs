@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -452,6 +452,8 @@ impl Hook for GuardHook {
             Ok(PostToolHookAction::ModifyOutput(ToolOutput {
                 content: blocks,
                 is_error: output.is_error,
+                delegated_usage: output.delegated_usage,
+                todo_update: output.todo_update.clone(),
             }))
         } else {
             Ok(PostToolHookAction::Continue)
@@ -537,6 +539,8 @@ impl Tool for SpawnTool {
                     prompt,
                     system_prompt: "child".to_owned(),
                     model_override: None,
+                    thinking_override: None,
+                    read_only: false,
                     allowed_tools: Some(BTreeSet::from([
                         "read_only_probe".to_owned(),
                         "write_probe".to_owned(),
@@ -555,7 +559,7 @@ impl Tool for SpawnTool {
                 },
             })?;
 
-        Ok(ToolOutput::text(res.final_text))
+        Ok(ToolOutput::text(res.final_text).with_delegated_usage(res.usage))
     }
 }
 
@@ -1073,6 +1077,8 @@ fn build_spawner(
         default_tool_timeout: Duration::from_secs(5),
         truncation: TruncationConfig::default(),
         sandbox_enabled: false,
+        model_resolver: None,
+        concurrency_limit: None,
     }
 }
 
@@ -2262,5 +2268,881 @@ async fn runtime_controls_model_switch_thinking_rename_plan_and_snapshot() -> Te
     ));
 
     handle.shutdown().await?;
+    Ok(())
+}
+
+struct SizedPayloadTool {
+    name: &'static str,
+    bytes: usize,
+}
+
+#[async_trait]
+impl Tool for SizedPayloadTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: self.name.to_owned(),
+            description: "returns predictable sized output".to_owned(),
+            input_schema: json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+            concurrency: ConcurrencySafety::ReadOnlyParallel,
+            capability: CapabilityKind::FsRead,
+        }
+    }
+
+    async fn execute(&self, _ctx: ToolContext, input: Value) -> Result<ToolOutput, ToolError> {
+        let tag = input
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let unit = format!("[{tag}:payload] ");
+        let repeats = (self.bytes / unit.len()).max(1);
+        Ok(ToolOutput::text(unit.repeat(repeats)))
+    }
+}
+
+struct CountingCompactor {
+    calls: Arc<AtomicUsize>,
+    saw_cache_prefix: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl CompactionStrategy for CountingCompactor {
+    async fn compact(
+        &self,
+        request: CompactionRequest,
+        cancel: CancellationToken,
+    ) -> Result<CompactionResult, CoreError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if request.cached_prefix.is_some() {
+            self.saw_cache_prefix.store(true, Ordering::SeqCst);
+        }
+        let mut res = DeterministicCompactor.compact(request, cancel).await?;
+        res.usage = TokenUsage {
+            input_tokens: 30,
+            output_tokens: 12,
+            cache_read_tokens: 100,
+            cache_write_tokens: 0,
+        };
+        Ok(res)
+    }
+}
+
+#[tokio::test]
+async fn micro_compaction_prunes_stale_tool_results_and_avoids_llm_compaction() -> TestResult {
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(SizedPayloadTool {
+        name: "read_large",
+        bytes: 6_000, // ~1500 tokens each
+    }))?;
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        tool_call_events(vec![("c1", "read_large", json!({"path": "step1.rs"}))])?,
+        tool_call_events(vec![("c2", "read_large", json!({"path": "step2.rs"}))])?,
+        tool_call_events(vec![("c3", "read_large", json!({"path": "step3.rs"}))])?,
+        text_reply("all inspected"),
+    ]));
+    let compact_calls = Arc::new(AtomicUsize::new(0));
+    let saw_prefix = Arc::new(AtomicBool::new(false));
+    let mut deps = base_deps(
+        provider.clone(),
+        Arc::new(InMemoryStore::default()),
+        reg,
+        PolicyEngine::safe_defaults(),
+    );
+    deps.compactor = Arc::new(CountingCompactor {
+        calls: Arc::clone(&compact_calls),
+        saw_cache_prefix: Arc::clone(&saw_prefix),
+    });
+
+    let mut cfg = RuntimeConfig::new("mock", "sys", "/tmp");
+    // 3 * ~1500 = ~4500 tokens 越过 4000 触发线；折叠 step1 后降至 ~3100 < 4000，无需 LLM 压缩
+    cfg.budget = ContextBudget {
+        context_window: 20_000,
+        reserve_output_tokens: 1_000,
+        compaction_threshold_percent: 80,
+        max_compaction_trigger_tokens: Some(4_000),
+    };
+
+    let (handle, mut rx) = AgentRuntime::spawn_new(cfg, deps).await?;
+    handle.prompt("inspect 3 big files").await?;
+    let events = drain_until_turn_done(&mut rx).await?;
+
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            AgentEvent::ContextPruned {
+                pruned_count: 1,
+                ..
+            }
+        )),
+        "expected ContextPruned event, got: {events:?}"
+    );
+    assert_eq!(compact_calls.load(Ordering::SeqCst), 0);
+
+    let reqs = provider.recorded_requests().await;
+    assert_eq!(reqs.len(), 4);
+    let final_req_dump = format!("{:?}", reqs[3].messages);
+    assert!(final_req_dump.contains("Tool result cleared to save context: read_large(step1.rs)"));
+    assert!(final_req_dump.contains("[step2.rs:payload]"));
+    assert!(final_req_dump.contains("[step3.rs:payload]"));
+
+    handle.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn long_single_turn_triggers_intra_turn_proactive_compaction_preserving_recent_two_steps()
+-> TestResult {
+    let mut reg = ToolRegistry::new();
+    // 每个输出 900B (< 2048B 微压缩门槛)，迫使第 4 步走长单轮主动压缩路径
+    reg.register(Arc::new(SizedPayloadTool {
+        name: "read_medium",
+        bytes: 900,
+    }))?;
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        tool_call_events(vec![("m1", "read_medium", json!({"path": "s1.rs"}))])?,
+        tool_call_events(vec![("m2", "read_medium", json!({"path": "s2.rs"}))])?,
+        tool_call_events(vec![("m3", "read_medium", json!({"path": "s3.rs"}))])?,
+        text_reply("finished long single turn"),
+    ]));
+    let compact_calls = Arc::new(AtomicUsize::new(0));
+    let saw_prefix = Arc::new(AtomicBool::new(false));
+    let mut deps = base_deps(
+        provider.clone(),
+        Arc::new(InMemoryStore::default()),
+        reg,
+        PolicyEngine::safe_defaults(),
+    );
+    deps.compactor = Arc::new(CountingCompactor {
+        calls: Arc::clone(&compact_calls),
+        saw_cache_prefix: Arc::clone(&saw_prefix),
+    });
+
+    let mut cfg = RuntimeConfig::new("mock", "sys", "/tmp");
+    cfg.budget = ContextBudget {
+        context_window: 10_000,
+        reserve_output_tokens: 1_000,
+        compaction_threshold_percent: 80,
+        max_compaction_trigger_tokens: Some(600),
+    };
+
+    let (handle, mut rx) = AgentRuntime::spawn_new(cfg, deps).await?;
+    handle.prompt("long turn 1 task").await?;
+    let events = drain_until_turn_done(&mut rx).await?;
+
+    assert_eq!(compact_calls.load(Ordering::SeqCst), 1);
+    assert!(saw_prefix.load(Ordering::SeqCst));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ContextCompacted { .. }))
+    );
+    // 验证压缩消耗的 usage 已累加到 TurnCompleted 与 SessionState.cumulative_usage
+    let turn_usage = events
+        .iter()
+        .find_map(|e| match e {
+            AgentEvent::TurnCompleted { usage, .. } => Some(*usage),
+            _ => None,
+        })
+        .ok_or("missing TurnCompleted")?;
+    assert!(turn_usage.cache_read_tokens >= 100);
+    let snap = handle.snapshot().await?;
+    assert!(snap.cumulative_usage.cache_read_tokens >= 100);
+
+    let reqs = provider.recorded_requests().await;
+    assert_eq!(reqs.len(), 4);
+    let step4_dump = format!("{:?}", reqs[3].messages);
+    assert!(step4_dump.contains("Conversation Summary"));
+    assert!(step4_dump.contains("[s2.rs:payload]"));
+    assert!(step4_dump.contains("[s3.rs:payload]"));
+
+    handle.shutdown().await?;
+    Ok(())
+}
+
+struct FailingCompactor;
+
+#[async_trait]
+impl CompactionStrategy for FailingCompactor {
+    async fn compact(
+        &self,
+        _request: CompactionRequest,
+        _cancel: CancellationToken,
+    ) -> Result<CompactionResult, CoreError> {
+        Err(CoreError::Provider(ProviderError::ContextOverflow {
+            prompt_tokens: None,
+            limit: None,
+            message: "summarizer also overflowed".to_owned(),
+        }))
+    }
+}
+
+#[tokio::test]
+async fn emergency_overflow_falls_back_to_deterministic_compactor_on_compactor_failure()
+-> TestResult {
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        ScriptedResponse::Fail(ProviderError::ContextOverflow {
+            prompt_tokens: None,
+            limit: None,
+            message: "context exceeded".to_owned(),
+        }),
+        text_reply("recovered cleanly"),
+    ]));
+    let mut deps = base_deps(
+        provider.clone(),
+        Arc::new(InMemoryStore::default()),
+        ToolRegistry::new(),
+        PolicyEngine::safe_defaults(),
+    );
+    deps.compactor = Arc::new(FailingCompactor);
+
+    let (handle, mut rx) =
+        AgentRuntime::spawn_new(RuntimeConfig::new("mock", "sys", "/tmp"), deps).await?;
+    handle.prompt("huge prompt").await?;
+    let events = drain_until_turn_done(&mut rx).await?;
+
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ContextCompacted { .. }))
+    );
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AgentEvent::TurnCompleted {
+            stop_reason: StopReason::EndTurn,
+            ..
+        }
+    )));
+
+    handle.shutdown().await?;
+    Ok(())
+}
+
+struct ThinkingGateTool {
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+#[async_trait]
+impl Tool for ThinkingGateTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "gate_tool".to_owned(),
+            description: "blocks until notified".to_owned(),
+            input_schema: json!({"type": "object"}),
+            concurrency: ConcurrencySafety::ReadOnlyParallel,
+            capability: CapabilityKind::FsRead,
+        }
+    }
+
+    async fn execute(&self, _ctx: ToolContext, _input: Value) -> Result<ToolOutput, ToolError> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        Ok(ToolOutput::text("released"))
+    }
+}
+
+#[tokio::test]
+async fn set_thinking_persists_to_dag_and_applies_to_next_step_mid_turn() -> TestResult {
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(ThinkingGateTool {
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    }))?;
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        tool_call_events(vec![("g1", "gate_tool", json!({}))])?,
+        text_reply("step 2 saw max effort"),
+    ]));
+    let store = Arc::new(InMemoryStore::default());
+    let deps = base_deps(
+        provider.clone(),
+        store.clone(),
+        reg,
+        PolicyEngine::safe_defaults(),
+    );
+
+    let (handle, mut rx) =
+        AgentRuntime::spawn_new(RuntimeConfig::new("mock", "sys", "/tmp"), deps).await?;
+    let sid = handle.session_id();
+    let _ = next_event(&mut rx).await?;
+
+    handle.prompt("start gated turn").await?;
+    tokio::time::timeout(Duration::from_secs(2), entered.notified()).await?;
+
+    // 在 Turn 进行到工具执行阶段时动态切换 Thinking，并验证下一推理步即时生效且已持久化
+    handle
+        .set_thinking(ThinkingConfig::adaptive(ReasoningEffort::Max))
+        .await?;
+    release.notify_one();
+    let _ = drain_until_turn_done(&mut rx).await?;
+
+    let reqs = provider.recorded_requests().await;
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[1].thinking.effort, Some(ReasoningEffort::Max));
+
+    let persisted = store.load_entries(&sid).await?;
+    assert!(persisted.iter().any(|e| matches!(
+        &e.payload,
+        EntryPayload::ThinkingChanged { thinking } if thinking.effort == Some(ReasoningEffort::Max)
+    )));
+
+    let root_id = persisted.first().ok_or("missing root")?.id;
+    // 分叉回 ThinkingChanged 之前，运行时应同步恢复为初始配置且不破坏 Fork 单事件契约
+    handle.fork(root_id).await?;
+    let fork_evt = next_event(&mut rx).await?;
+    assert!(matches!(fork_evt, AgentEvent::SessionForked { .. }));
+    let snap_after_fork = handle.snapshot().await?;
+    assert!(!snap_after_fork.thinking.is_enabled());
+
+    // 重新设置为 High 后关机再 resume，验证未显式指定思考配置时自动延续持久化的 ThinkingChanged
+    handle
+        .set_thinking(ThinkingConfig::adaptive(ReasoningEffort::High))
+        .await?;
+    let _ = next_event(&mut rx).await?;
+    handle.shutdown().await?;
+
+    let resume_provider = Arc::new(ScriptedProvider::new(vec![text_reply("resumed ok")]));
+    let resume_deps = base_deps(
+        resume_provider.clone(),
+        store.clone(),
+        ToolRegistry::new(),
+        PolicyEngine::safe_defaults(),
+    );
+    let (resumed, mut rx2) =
+        AgentRuntime::resume(sid, RuntimeConfig::new("mock", "sys", "/tmp"), resume_deps).await?;
+    let _ = next_event(&mut rx2).await?;
+    resumed.prompt("check resumed thinking").await?;
+    let _ = drain_until_turn_done(&mut rx2).await?;
+
+    let resumed_reqs = resume_provider.recorded_requests().await;
+    assert_eq!(resumed_reqs.len(), 1);
+    assert_eq!(resumed_reqs[0].thinking.effort, Some(ReasoningEffort::High));
+    resumed.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn long_single_turn_supports_repeated_intra_turn_proactive_compactions() -> TestResult {
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(SizedPayloadTool {
+        name: "read_medium",
+        bytes: 900,
+    }))?;
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        tool_call_events(vec![("m1", "read_medium", json!({"path": "s1.rs"}))])?,
+        tool_call_events(vec![("m2", "read_medium", json!({"path": "s2.rs"}))])?,
+        tool_call_events(vec![("m3", "read_medium", json!({"path": "s3.rs"}))])?,
+        tool_call_events(vec![("m4", "read_medium", json!({"path": "s4.rs"}))])?,
+        text_reply("completed after 2 intra-turn compactions"),
+    ]));
+    let compact_calls = Arc::new(AtomicUsize::new(0));
+    let saw_prefix = Arc::new(AtomicBool::new(false));
+    let mut deps = base_deps(
+        provider.clone(),
+        Arc::new(InMemoryStore::default()),
+        reg,
+        PolicyEngine::safe_defaults(),
+    );
+    deps.compactor = Arc::new(CountingCompactor {
+        calls: Arc::clone(&compact_calls),
+        saw_cache_prefix: Arc::clone(&saw_prefix),
+    });
+
+    let mut cfg = RuntimeConfig::new("mock", "sys", "/tmp");
+    cfg.budget = ContextBudget {
+        context_window: 10_000,
+        reserve_output_tokens: 1_000,
+        compaction_threshold_percent: 80,
+        max_compaction_trigger_tokens: Some(600),
+    };
+
+    let (handle, mut rx) = AgentRuntime::spawn_new(cfg, deps).await?;
+    handle.prompt("very long turn").await?;
+    let events = drain_until_turn_done(&mut rx).await?;
+
+    // 第 4 步压缩 m1（覆盖 turn_start），第 5 步在 turn_start 已被覆盖的情况下仍需能继续压缩 m2
+    assert!(
+        compact_calls.load(Ordering::SeqCst) >= 2,
+        "expected >= 2 intra-turn proactive compactions, got {}",
+        compact_calls.load(Ordering::SeqCst)
+    );
+    let compacted_events = events
+        .iter()
+        .filter(|e| matches!(e, AgentEvent::ContextCompacted { .. }))
+        .count();
+    assert!(compacted_events >= 2);
+    handle.shutdown().await?;
+    Ok(())
+}
+
+// =============================================================================
+// Phase 3 回归测试：并行只读子代理/路由/汇总/MaxSteps 收口、Todo DAG、AskUser
+// =============================================================================
+
+struct StaticModelResolver {
+    target_id: String,
+    provider: Arc<dyn ModelProvider>,
+}
+
+impl medal_core::SubagentModelResolver for StaticModelResolver {
+    fn resolve(
+        &self,
+        model_spec: &str,
+    ) -> Result<Option<medal_core::SubagentResolvedModel>, CoreError> {
+        if model_spec == "fast" {
+            Ok(Some(medal_core::SubagentResolvedModel {
+                model_id: self.target_id.clone(),
+                provider: Arc::clone(&self.provider),
+                budget: ContextBudget::default(),
+                max_tokens: 2_048,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+struct Phase3SpawnTool {
+    spawner: SubagentSpawner,
+}
+
+#[async_trait]
+impl Tool for Phase3SpawnTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "spawn_subagent".to_owned(),
+            description: "phase3 subagent".to_owned(),
+            input_schema: json!({}),
+            concurrency: ConcurrencySafety::ReadOnlyParallel,
+            capability: CapabilityKind::Subagent,
+        }
+    }
+
+    fn concurrency_for(&self, input: &Value) -> ConcurrencySafety {
+        if input.get("read_only").and_then(Value::as_bool) == Some(false) {
+            ConcurrencySafety::MutatingSerial
+        } else {
+            ConcurrencySafety::ReadOnlyParallel
+        }
+    }
+
+    async fn execute(&self, ctx: ToolContext, input: Value) -> Result<ToolOutput, ToolError> {
+        let prompt = input["prompt"].as_str().unwrap_or("work").to_owned();
+        let model_override = input["model"].as_str().map(str::to_owned);
+        let read_only = input
+            .get("read_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let max_steps = input
+            .get("max_steps")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(4);
+        let thinking_override = input
+            .get("effort")
+            .and_then(Value::as_str)
+            .and_then(|s| match s {
+                "low" => Some(ThinkingConfig::adaptive(ReasoningEffort::Low)),
+                "off" => Some(ThinkingConfig::disabled()),
+                _ => None,
+            });
+        let res = self
+            .spawner
+            .run(
+                SubagentSpec {
+                    prompt,
+                    system_prompt: "child".to_owned(),
+                    model_override,
+                    thinking_override,
+                    read_only,
+                    allowed_tools: None,
+                    max_steps,
+                },
+                ctx.cancel,
+                &ctx.progress,
+            )
+            .await
+            .map_err(|err| match err {
+                CoreError::Cancelled => ToolError::Cancelled,
+                other => ToolError::ExecutionFailed {
+                    message: other.to_string(),
+                },
+            })?;
+        Ok(
+            ToolOutput::text(format!("[stop={:?}] {}", res.stop_reason, res.final_text))
+                .with_delegated_usage(res.usage),
+        )
+    }
+}
+
+#[tokio::test]
+async fn subagent_routes_model_effort_rolls_up_usage_and_propagates_errors() -> TestResult {
+    let child_provider = Arc::new(ScriptedProvider::new(vec![
+        text_reply("fast research findings"),
+        ScriptedResponse::Fail(ProviderError::InvalidRequest {
+            message: "unsupported filter param".to_owned(),
+        }),
+    ]));
+    let parent_provider = Arc::new(ScriptedProvider::new(vec![
+        tool_call_events(vec![
+            (
+                "s1",
+                "spawn_subagent",
+                json!({"prompt": "scan A", "model": "fast", "effort": "low"}),
+            ),
+            (
+                "s2",
+                "spawn_subagent",
+                json!({"prompt": "scan B", "model": "fast"}),
+            ),
+        ])?,
+        text_reply("parent synthesized"),
+    ]));
+
+    let store = Arc::new(InMemoryStore::default());
+    let policy = PolicyEngine::safe_defaults().with_mode(PolicyMode::BypassApprovals);
+    let spawner = build_spawner(
+        Arc::clone(&parent_provider) as Arc<dyn ModelProvider>,
+        Arc::clone(&store) as Arc<dyn SessionStore>,
+        &ToolRegistry::new(),
+        &policy,
+    )
+    .with_concurrency_limit(2)
+    .with_model_resolver(Arc::new(StaticModelResolver {
+        target_id: "fast-model-v2".to_owned(),
+        provider: Arc::clone(&child_provider) as Arc<dyn ModelProvider>,
+    }));
+
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(Phase3SpawnTool { spawner }))?;
+
+    let (handle, mut rx) = AgentRuntime::spawn_new(
+        RuntimeConfig::new("parent-model", "sys", "/tmp"),
+        base_deps(
+            Arc::clone(&parent_provider) as Arc<dyn ModelProvider>,
+            store,
+            reg,
+            policy,
+        ),
+    )
+    .await?;
+
+    handle.prompt("run research").await?;
+    let events = drain_until_turn_done(&mut rx).await?;
+
+    let child_reqs = child_provider.recorded_requests().await;
+    assert_eq!(child_reqs.len(), 2);
+    assert!(child_reqs.iter().all(|r| r.model == "fast-model-v2"));
+    assert!(
+        child_reqs
+            .iter()
+            .any(|r| r.thinking.effort == Some(ReasoningEffort::Low))
+    );
+
+    let finished = extract_tool_finished(&events);
+    assert!(
+        finished
+            .iter()
+            .any(|(_, is_err, out)| !is_err && out.contains("fast research findings"))
+    );
+    assert!(
+        finished
+            .iter()
+            .any(|(_, is_err, out)| *is_err && out.contains("unsupported filter param")),
+        "expected real subagent error propagation, got: {finished:?}"
+    );
+
+    let turn_usage = events
+        .iter()
+        .find_map(|e| match e {
+            AgentEvent::TurnCompleted { usage, .. } => Some(*usage),
+            _ => None,
+        })
+        .ok_or("missing TurnCompleted")?;
+    assert_eq!(turn_usage.input_tokens, 50);
+    let snap = handle.snapshot().await?;
+    assert_eq!(snap.cumulative_usage.input_tokens, 50);
+
+    handle.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn subagent_synthesizes_final_report_when_hitting_max_steps() -> TestResult {
+    let mut child_reg = ToolRegistry::new();
+    child_reg.register(Arc::new(ProbeTool {
+        name: "read_only_probe".to_owned(),
+        concurrency: ConcurrencySafety::ReadOnlyParallel,
+        capability: CapabilityKind::FsRead,
+        block_on_cancel: false,
+        child_cancelled: Arc::new(AtomicBool::new(false)),
+    }))?;
+
+    let child_provider = Arc::new(ScriptedProvider::new(vec![
+        tool_call_events(vec![("c1", "read_only_probe", json!({}))])?,
+        text_reply("Synthesized report from read_only_probe."),
+    ]));
+    let parent_provider = Arc::new(ScriptedProvider::new(vec![
+        tool_call_events(vec![(
+            "p1",
+            "spawn_subagent",
+            json!({"prompt": "inspect with 1 step", "max_steps": 1}),
+        )])?,
+        text_reply("parent done"),
+    ]));
+
+    let store = Arc::new(InMemoryStore::default());
+    let policy = PolicyEngine::safe_defaults().with_mode(PolicyMode::BypassApprovals);
+    let spawner = build_spawner(
+        Arc::clone(&child_provider) as Arc<dyn ModelProvider>,
+        Arc::clone(&store) as Arc<dyn SessionStore>,
+        &child_reg,
+        &policy,
+    );
+    let mut parent_reg = ToolRegistry::new();
+    parent_reg.register(Arc::new(Phase3SpawnTool { spawner }))?;
+
+    let (handle, mut rx) = AgentRuntime::spawn_new(
+        RuntimeConfig::new("mock", "sys", "/tmp"),
+        base_deps(parent_provider, store, parent_reg, policy),
+    )
+    .await?;
+
+    handle.prompt("delegate").await?;
+    let events = drain_until_turn_done(&mut rx).await?;
+
+    let spawn_finish = extract_tool_finished(&events)
+        .into_iter()
+        .find(|(name, _, _)| name == "spawn_subagent")
+        .ok_or("missing spawn_subagent result")?;
+    assert!(!spawn_finish.1);
+    assert!(spawn_finish.2.contains("stop=MaxSteps"));
+    assert!(
+        spawn_finish
+            .2
+            .contains("Synthesized report from read_only_probe.")
+    );
+
+    let child_reqs = child_provider.recorded_requests().await;
+    assert_eq!(child_reqs.len(), 2);
+    assert!(format!("{:?}", child_reqs[1].messages).contains("Step budget exhausted"));
+
+    handle.shutdown().await?;
+    Ok(())
+}
+
+struct MockTodoTool;
+
+#[async_trait]
+impl Tool for MockTodoTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "todo_write".to_owned(),
+            description: "update todo list".to_owned(),
+            input_schema: json!({}),
+            concurrency: ConcurrencySafety::MutatingSerial,
+            capability: CapabilityKind::Pure,
+        }
+    }
+
+    async fn execute(&self, _ctx: ToolContext, input: Value) -> Result<ToolOutput, ToolError> {
+        let items: Vec<medal_protocol::TodoItem> = serde_json::from_value(input["items"].clone())
+            .map_err(|e| ToolError::InvalidInput {
+            message: e.to_string(),
+        })?;
+        Ok(ToolOutput::text(format!("updated {} todos", items.len())).with_todo_update(items))
+    }
+}
+
+#[tokio::test]
+async fn todo_updates_persist_to_dag_and_rewind_across_fork() -> TestResult {
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(MockTodoTool))?;
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        tool_call_events(vec![(
+            "t1",
+            "todo_write",
+            json!({"items": [{"id": "1", "content": "Phase A", "status": "in_progress"}]}),
+        )])?,
+        text_reply("turn 1 done"),
+        tool_call_events(vec![(
+            "t2",
+            "todo_write",
+            json!({"items": [
+                {"id": "1", "content": "Phase A", "status": "completed"},
+                {"id": "2", "content": "Phase B", "status": "pending"}
+            ]}),
+        )])?,
+        text_reply("turn 2 done"),
+    ]));
+
+    let (handle, mut rx) = AgentRuntime::spawn_new(
+        RuntimeConfig::new("mock", "sys", "/tmp"),
+        base_deps(
+            provider,
+            Arc::new(InMemoryStore::default()),
+            reg,
+            PolicyEngine::safe_defaults(),
+        ),
+    )
+    .await?;
+    let _ = next_event(&mut rx).await?;
+
+    handle.prompt("start").await?;
+    let evts1 = drain_until_turn_done(&mut rx).await?;
+    assert!(evts1.iter().any(|e| matches!(
+        e,
+        AgentEvent::TodoListUpdated { items } if items.len() == 1 && items[0].id == "1"
+    )));
+    let snap1 = handle.snapshot().await?;
+    assert_eq!(snap1.todos.len(), 1);
+    let turn1_head = snap1.head_entry_id.ok_or("missing head after turn 1")?;
+
+    handle.prompt("continue").await?;
+    let _ = drain_until_turn_done(&mut rx).await?;
+    assert_eq!(handle.snapshot().await?.todos.len(), 2);
+
+    handle.fork(turn1_head).await?;
+    let _ = next_event(&mut rx).await?;
+    let snap_rewound = handle.snapshot().await?;
+    assert_eq!(snap_rewound.todos.len(), 1);
+    assert_eq!(
+        snap_rewound.todos[0].status,
+        medal_protocol::TodoStatus::InProgress
+    );
+
+    handle.shutdown().await?;
+    Ok(())
+}
+
+struct MockAskUserTool;
+
+#[async_trait]
+impl Tool for MockAskUserTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "ask_user".to_owned(),
+            description: "ask user".to_owned(),
+            input_schema: json!({}),
+            concurrency: ConcurrencySafety::MutatingSerial,
+            capability: CapabilityKind::Pure,
+        }
+    }
+
+    async fn execute(&self, ctx: ToolContext, input: Value) -> Result<ToolOutput, ToolError> {
+        let Some(handle) = ctx.user_question else {
+            return Ok(ToolOutput::error("ask_user unavailable in headless mode"));
+        };
+        let question = input["question"].as_str().unwrap_or("?").to_owned();
+        let resp = handle
+            .ask(
+                medal_protocol::UserQuestionRequest {
+                    question,
+                    options: vec![medal_protocol::UserQuestionOption {
+                        label: "Option A".to_owned(),
+                        description: None,
+                    }],
+                    multi_select: false,
+                    allow_freeform: true,
+                },
+                &ctx.cancel,
+            )
+            .await?;
+        Ok(ToolOutput::text(format!(
+            "selected={:?} freeform={:?}",
+            resp.selected_options, resp.freeform_text
+        )))
+    }
+}
+
+#[tokio::test]
+async fn ask_user_suspends_receives_reply_and_guards_headless_mode() -> TestResult {
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(MockAskUserTool))?;
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        tool_call_events(vec![("q1", "ask_user", json!({"question": "Pick one"}))])?,
+        text_reply("used Option A"),
+    ]));
+    let mut cfg = RuntimeConfig::new("mock", "sys", "/tmp");
+    cfg.allow_user_questions = true;
+    let (handle, mut rx) = AgentRuntime::spawn_new(
+        cfg,
+        base_deps(
+            provider,
+            Arc::new(InMemoryStore::default()),
+            reg,
+            PolicyEngine::safe_defaults(),
+        ),
+    )
+    .await?;
+    let _ = next_event(&mut rx).await?;
+
+    handle.prompt("help me decide").await?;
+    let mut got_answer = false;
+    loop {
+        match next_event(&mut rx).await? {
+            AgentEvent::UserQuestionRequested {
+                call_id, request, ..
+            } => {
+                assert_eq!(request.question, "Pick one");
+                handle
+                    .answer_user_question(
+                        call_id,
+                        medal_protocol::UserQuestionResponse {
+                            selected_options: vec!["Option A".to_owned()],
+                            freeform_text: Some("fast path".to_owned()),
+                            cancelled: false,
+                        },
+                    )
+                    .await?;
+            }
+            AgentEvent::ToolFinished {
+                tool_name,
+                is_error,
+                output_preview,
+                ..
+            } if tool_name == "ask_user" => {
+                assert!(!is_error && output_preview.contains("Option A"));
+                got_answer = true;
+            }
+            AgentEvent::TurnCompleted { stop_reason, .. } => {
+                assert_eq!(stop_reason, StopReason::EndTurn);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(got_answer);
+    handle.shutdown().await?;
+
+    let mut headless_reg = ToolRegistry::new();
+    headless_reg.register(Arc::new(MockAskUserTool))?;
+    let headless_provider = Arc::new(ScriptedProvider::new(vec![
+        tool_call_events(vec![("q2", "ask_user", json!({"question": "Blocked?"}))])?,
+        text_reply("proceeded with default"),
+    ]));
+    let (h2, mut rx2) = AgentRuntime::spawn_new(
+        RuntimeConfig::new("mock", "sys", "/tmp"),
+        base_deps(
+            headless_provider,
+            Arc::new(InMemoryStore::default()),
+            headless_reg,
+            PolicyEngine::safe_defaults(),
+        ),
+    )
+    .await?;
+    h2.prompt("run headless").await?;
+    let evts2 = drain_until_turn_done(&mut rx2).await?;
+    assert!(
+        evts2
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ToolFinished { is_error: true, output_preview, .. } if output_preview.contains("headless")))
+    );
+    h2.shutdown().await?;
     Ok(())
 }

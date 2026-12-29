@@ -37,6 +37,14 @@ pub use seatbelt::{SeatbeltConfig, SeatbeltSandbox, build_seatbelt_profile};
 pub fn default_sandbox_for_platform(
     workspace_root: &Path,
 ) -> Result<Arc<dyn ExecutionSandbox>, SandboxError> {
+    default_sandbox_for_platform_with_read_only_roots(workspace_root, Vec::new())
+}
+
+/// 同 [`default_sandbox_for_platform`]，同时注册只允许 `PathAccess::Read` 的受控根目录（如会话 `spill_dir`）。
+pub fn default_sandbox_for_platform_with_read_only_roots(
+    workspace_root: &Path,
+    read_only_roots: Vec<PathBuf>,
+) -> Result<Arc<dyn ExecutionSandbox>, SandboxError> {
     #[cfg(target_os = "macos")]
     let binary = Some(PathBuf::from("/usr/bin/sandbox-exec")).filter(|p| p.is_file());
     #[cfg(target_os = "linux")]
@@ -44,12 +52,13 @@ pub fn default_sandbox_for_platform(
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let binary = None;
 
-    build_platform_sandbox(workspace_root, binary)
+    build_platform_sandbox(workspace_root, binary, read_only_roots)
 }
 
 fn build_platform_sandbox(
     workspace_root: &Path,
     binary: Option<PathBuf>,
+    read_only_roots: Vec<PathBuf>,
 ) -> Result<Arc<dyn ExecutionSandbox>, SandboxError> {
     let unavailable = || SandboxError::Unsupported {
         message: format!(
@@ -64,12 +73,16 @@ fn build_platform_sandbox(
     match std::env::consts::OS {
         "macos" => Ok(Arc::new(SeatbeltSandbox::new(
             workspace_root,
-            SeatbeltConfig::default(),
+            SeatbeltConfig {
+                extra_read_only_paths: read_only_roots,
+                ..SeatbeltConfig::default()
+            },
         )?)),
         "linux" => Ok(Arc::new(BubblewrapSandbox::new(
             workspace_root,
             BubblewrapConfig {
                 bwrap_path: path,
+                extra_read_only_paths: read_only_roots,
                 ..BubblewrapConfig::default()
             },
         )?)),
@@ -85,7 +98,7 @@ mod tests {
     fn missing_os_backend_never_falls_back_to_noop() {
         let ws = tempfile::tempdir().unwrap();
         assert!(matches!(
-            build_platform_sandbox(ws.path(), None),
+            build_platform_sandbox(ws.path(), None, Vec::new()),
             Err(SandboxError::Unsupported { .. })
         ));
         assert!(NoopSandbox::new(ws.path()).is_ok());

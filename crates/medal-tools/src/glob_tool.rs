@@ -1,6 +1,8 @@
-//! `glob` 工具：遵循 `.gitignore` 规则遍历工作区并按路径 Glob 模式检索文件。
+//! `glob` 工具：遵循 `.gitignore` 规则遍历工作区并按路径 Glob 模式检索文件（按修改时间优先排序）。
 
+use std::fmt::Write as _;
 use std::path::Path;
+use std::time::SystemTime;
 
 use async_trait::async_trait;
 use ignore::WalkBuilder;
@@ -12,16 +14,17 @@ use serde::Deserialize;
 use crate::util::{map_sandbox_err, normalize_rel_path, path_glob_match};
 
 const DEFAULT_MAX_RESULTS: usize = 200;
+const MAX_COLLECTED_CANDIDATES: usize = 10_000;
 
-/// `glob` 工具的强类型入参。
+/// Strongly-typed arguments for `glob`.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GlobArgs {
-    /// 路径匹配模式（支持 `**` 跨目录通配、`*` 与 `?`，例如 `"crates/**/*.rs"` 或 `"*.toml"`）。
+    /// Glob pattern relative to `base_dir` (supports `**`, `*`, `?`, and `{a,b}` brace expansion, e.g. `"crates/**/*.{rs,toml}"`).
     pub pattern: String,
-    /// 可选搜索基准目录（相对工作区，默认 `"."`）。
+    /// Optional search directory inside the workspace (default: "."). Returned paths are always relative to workspace root.
     #[serde(default)]
     pub base_dir: Option<String>,
-    /// 最多返回匹配文件数（默认 200）。
+    /// Maximum number of matching files returned, sorted by most recently modified first (default: 200).
     #[serde(default)]
     pub max_results: Option<usize>,
 }
@@ -39,7 +42,7 @@ impl TypedTool for GlobTool {
     }
 
     fn description(&self) -> &'static str {
-        "Find workspace files matching a glob pattern (supports **, *, ?; respects .gitignore)."
+        "Find workspace files matching a glob pattern (supports **, *, ?, {a,b}; respects .gitignore), sorted by most recently modified first."
     }
 
     fn concurrency(&self) -> ConcurrencySafety {
@@ -67,18 +70,22 @@ impl TypedTool for GlobTool {
             .validate_path(Path::new(base_input), PathAccess::Read)
             .map_err(|err| map_sandbox_err(&err))?;
 
+        let workspace_root = std::fs::canonicalize(&ctx.workspace_root)
+            .unwrap_or_else(|_| ctx.workspace_root.clone());
         let limit = args.max_results.unwrap_or(DEFAULT_MAX_RESULTS).max(1);
         let pattern = args.pattern;
         let cancel = ctx.cancel;
 
-        let (matches, total_found) = tokio::task::spawn_blocking(move || {
-            let mut results = Vec::new();
+        let (matches, total_found, hit_scan_cap) = tokio::task::spawn_blocking(move || {
+            let mut candidates: Vec<(Option<SystemTime>, String)> = Vec::new();
             let mut total = 0usize;
+            let mut scan_capped = false;
 
             let walker = WalkBuilder::new(&safe_base)
                 .hidden(false)
                 .git_ignore(true)
                 .git_global(false)
+                .require_git(false)
                 .filter_entry(|entry| entry.file_name() != ".git")
                 .build();
 
@@ -89,16 +96,24 @@ impl TypedTool for GlobTool {
                 if !entry.file_type().is_some_and(|ft| ft.is_file()) {
                     continue;
                 }
-                let rel = normalize_rel_path(entry.path(), &safe_base);
-                if path_glob_match(&pattern, &rel) {
+                let match_rel = normalize_rel_path(entry.path(), &safe_base);
+                if path_glob_match(&pattern, &match_rel) {
                     total += 1;
-                    results.push(rel);
+                    if candidates.len() < MAX_COLLECTED_CANDIDATES {
+                        let mtime = entry.metadata().ok().and_then(|m| m.modified().ok());
+                        let workspace_rel = normalize_rel_path(entry.path(), &workspace_root);
+                        candidates.push((mtime, workspace_rel));
+                    } else {
+                        scan_capped = true;
+                    }
                 }
             }
 
-            results.sort();
-            results.truncate(limit);
-            Ok((results, total))
+            // 按 mtime 降序优先展示最近活跃源码，同时间按路径字典序稳定打破平局
+            candidates.sort_by(|(t_a, p_a), (t_b, p_b)| t_b.cmp(t_a).then_with(|| p_a.cmp(p_b)));
+            candidates.truncate(limit);
+            let paths: Vec<String> = candidates.into_iter().map(|(_, p)| p).collect();
+            Ok((paths, total, scan_capped))
         })
         .await
         .map_err(|err| ToolError::Internal {
@@ -111,10 +126,10 @@ impl TypedTool for GlobTool {
 
         let mut out = matches.join("\n");
         if total_found > limit {
-            use std::fmt::Write as _;
+            let suffix = if hit_scan_cap { "+" } else { "" };
             let _ = write!(
                 out,
-                "\n... (showing {limit} of {total_found} matches; refine your pattern)"
+                "\n... (showing {limit} of {total_found}{suffix} matches; refine your pattern)"
             );
         }
 

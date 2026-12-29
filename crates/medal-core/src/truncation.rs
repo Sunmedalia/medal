@@ -83,6 +83,8 @@ pub async fn truncate_tool_output(
     ToolOutput {
         content,
         is_error: output.is_error,
+        delegated_usage: output.delegated_usage,
+        todo_update: output.todo_update,
     }
 }
 
@@ -94,26 +96,93 @@ fn slice_head_and_tail(text: &str, max_bytes: usize) -> String {
         return text.to_owned();
     }
 
-    let marker = "\n... [output truncated] ...\n";
-    let content_budget = max_bytes.saturating_sub(marker.len());
-    if content_budget < 16 {
+    let short_marker = "\n... [output truncated] ...\n";
+    let base_budget = max_bytes.saturating_sub(short_marker.len());
+    if base_budget < 16 {
         let end = floor_char_boundary(text, max_bytes);
         return text[..end].to_owned();
     }
+
+    // 预留空间给带省略行/字节统计的标记（仅在预算充裕时展示详细信息）
+    let detailed_reserve = if max_bytes >= 256 {
+        96
+    } else {
+        short_marker.len()
+    };
+    let content_budget = max_bytes.saturating_sub(detailed_reserve);
 
     // 设计意图：保留前 70% 定位报错/开头摘要，保留后 30% 保留最终退出结果与栈尾。
     let head_target = (content_budget * 7) / 10;
     let tail_target = content_budget.saturating_sub(head_target);
 
-    let head_end = floor_char_boundary(text, head_target);
+    let head_end = snap_head_to_line_boundary(text, floor_char_boundary(text, head_target));
     let raw_tail_start = text.len().saturating_sub(tail_target);
-    let tail_start = ceil_char_boundary(text, raw_tail_start).max(head_end);
+    let tail_start =
+        snap_tail_to_line_boundary(text, ceil_char_boundary(text, raw_tail_start)).max(head_end);
 
-    let mut result = String::with_capacity(max_bytes);
-    result.push_str(&text[..head_end]);
+    let omitted = &text[head_end..tail_start];
+    // `snap_head_to_line_boundary` 停在行尾 `\n` 之前，统计被省略内容时跳过该行分隔符避免多算 1 行/1 字节
+    let omitted_body = omitted.strip_prefix('\n').unwrap_or(omitted);
+    let omitted_bytes = omitted_body.len();
+    let omitted_lines = omitted_body.bytes().filter(|&b| b == b'\n').count()
+        + usize::from(!omitted_body.is_empty() && !omitted_body.ends_with('\n'));
+
+    let detailed_marker = format!(
+        "\n... [output truncated] (omitted {omitted_lines} lines, {omitted_bytes} bytes) ...\n"
+    );
+    let marker = if head_end + detailed_marker.len() + (text.len() - tail_start) <= max_bytes {
+        detailed_marker.as_str()
+    } else {
+        short_marker
+    };
+
+    // 极端窄预算下兜底保证绝不超过 max_bytes
+    let mut final_head_end = head_end;
+    let mut final_tail_start = tail_start;
+    if final_head_end + marker.len() + (text.len() - final_tail_start) > max_bytes {
+        let avail = max_bytes.saturating_sub(marker.len());
+        let h = (avail * 7) / 10;
+        let t = avail.saturating_sub(h);
+        final_head_end = floor_char_boundary(text, h);
+        final_tail_start =
+            ceil_char_boundary(text, text.len().saturating_sub(t)).max(final_head_end);
+    }
+
+    let mut result =
+        String::with_capacity(final_head_end + marker.len() + (text.len() - final_tail_start));
+    result.push_str(&text[..final_head_end]);
     result.push_str(marker);
-    result.push_str(&text[tail_start..]);
+    result.push_str(&text[final_tail_start..]);
     result
+}
+
+const LINE_SNAP_WINDOW_BYTES: usize = 256;
+
+/// 优先在 `pos` 之前最多 256 字节内对齐到行尾 `\n`，避免代码行或 Diff 被拦腰截断。
+fn snap_head_to_line_boundary(text: &str, pos: usize) -> usize {
+    if pos == 0 || pos >= text.len() {
+        return pos;
+    }
+    let window_start = floor_char_boundary(text, pos.saturating_sub(LINE_SNAP_WINDOW_BYTES));
+    match text[window_start..pos].rfind('\n') {
+        Some(rel_nl) if window_start + rel_nl > 0 => window_start + rel_nl,
+        _ => pos,
+    }
+}
+
+/// 优先在 `pos` 之后最多 256 字节内对齐到下一行起始，避免截断后半段出现残缺首行。
+fn snap_tail_to_line_boundary(text: &str, pos: usize) -> usize {
+    if pos == 0 || pos >= text.len() {
+        return pos;
+    }
+    let window_end = ceil_char_boundary(
+        text,
+        pos.saturating_add(LINE_SNAP_WINDOW_BYTES).min(text.len()),
+    );
+    match text[pos..window_end].find('\n') {
+        Some(rel_nl) if pos + rel_nl + 1 < text.len() => pos + rel_nl + 1,
+        _ => pos,
+    }
 }
 
 // 自研 UTF-8 字符边界定位函数，兼顾 Rust 1.88 MSRV（不依赖高版本标准库专属方法）。
@@ -269,6 +338,8 @@ mod tests {
                 },
             ],
             is_error: false,
+            delegated_usage: medal_protocol::TokenUsage::default(),
+            todo_update: None,
         };
         let out2 = ToolOutput::text("B".repeat(300));
 
@@ -316,6 +387,43 @@ mod tests {
         assert_eq!(
             tokio::fs::read_to_string(&long_path).await.unwrap(),
             "C".repeat(300)
+        );
+    }
+
+    #[tokio::test]
+    async fn truncation_snaps_to_line_boundaries_and_reports_omitted_lines() {
+        let call_id = ToolCallId::new("call_lines").unwrap();
+        let raw = (1..=60)
+            .map(|i| format!("line-{i:03}: payload-text-for-line-boundary-check"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let config = TruncationConfig {
+            max_inline_bytes: 512,
+            spill_dir: None,
+        };
+        let out = truncate_tool_output(ToolOutput::text(raw), &call_id, &config).await;
+        let ToolOutputBlock::Text { text } = &out.content[0] else {
+            panic!("expected truncated text block");
+        };
+        assert!(text.len() <= 512);
+        assert!(text.contains("[output truncated]"));
+        assert!(text.contains("omitted "));
+        assert!(text.contains("lines,"));
+        // 截断后每一保留行应以完整 line- 开头（不被拦腰切碎），且省略行数与实际一致（无 off-by-one）
+        let mut kept_lines = 0usize;
+        for line in text.lines() {
+            if !line.starts_with("... [output truncated]") {
+                assert!(
+                    line.starts_with("line-"),
+                    "expected snapped complete line, got: {line:?}"
+                );
+                kept_lines += 1;
+            }
+        }
+        let expected_omitted = 60 - kept_lines;
+        assert!(
+            text.contains(&format!("omitted {expected_omitted} lines,")),
+            "expected exact omitted line count {expected_omitted} in: {text}"
         );
     }
 }

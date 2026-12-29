@@ -535,6 +535,31 @@ impl Policy for DenyNestedSubagentPolicy {
     }
 }
 
+/// 将只读调研子代理硬性限制在 `Pure | FsRead` 能力边界内，保证并行子代理零文件写竞争。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReadOnlySubagentPolicy;
+
+impl Policy for ReadOnlySubagentPolicy {
+    fn name(&self) -> &'static str {
+        "read-only-subagent"
+    }
+
+    fn evaluate(&self, ctx: &PolicyContext<'_>) -> PolicyVerdict {
+        if ctx.is_subagent
+            && !matches!(
+                ctx.spec.capability,
+                CapabilityKind::Pure | CapabilityKind::FsRead
+            )
+        {
+            PolicyVerdict::HardDeny {
+                reason: "read-only subagent can only use read-only or pure tools".to_owned(),
+            }
+        } else {
+            PolicyVerdict::Abstain
+        }
+    }
+}
+
 // =============================================================================
 // 3. 组合式 PolicyEngine（策略链归并 + Bypass + 子代理收紧）
 // =============================================================================
@@ -823,6 +848,17 @@ impl PolicyEngine {
             session_approved_tools: BTreeSet::new(),
             non_interactive: true,
         }
+    }
+
+    /// 在 [`PolicyEngine::tighten_for_subagent`] 基础上叠加 [`ReadOnlySubagentPolicy`]，
+    /// 硬性禁止任何写入、进程执行或外网调用，使并行调研子代理从构造上满足零副作用。
+    #[must_use]
+    pub fn tighten_for_subagent_read_only(&self) -> Self {
+        let mut tightened = self.tighten_for_subagent();
+        tightened
+            .policies
+            .insert(1, Arc::new(ReadOnlySubagentPolicy) as Arc<dyn Policy>);
+        tightened
     }
 }
 

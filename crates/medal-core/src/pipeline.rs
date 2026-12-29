@@ -19,8 +19,8 @@ use std::time::Duration;
 
 use futures::future::join_all;
 use medal_protocol::{
-    AgentEvent, ApprovalDecision, ContentBlock, PolicyDecision, SessionId, ToolCall, ToolCallId,
-    ToolSpec, TurnId,
+    AgentEvent, ApprovalDecision, ContentBlock, PolicyDecision, SessionId, TodoItem, TokenUsage,
+    ToolCall, ToolCallId, ToolSpec, TurnId,
 };
 use serde_json::Value;
 use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
@@ -31,7 +31,7 @@ use crate::error::{CoreError, ToolError};
 use crate::policy::{PolicyContext, PolicyEngine};
 use crate::ports::{
     ExecutionSandbox, Hook, PostToolHookAction, ProgressSender, Tool, ToolContext, ToolHookAction,
-    ToolHookContext, ToolOutput,
+    ToolHookContext, ToolOutput, UserQuestionBroker, UserQuestionHandle,
 };
 use crate::scheduler::{ExecutionBatch, partition_tool_calls};
 use crate::tool::ToolRegistry;
@@ -108,6 +108,10 @@ pub struct ToolCallOutcome {
     pub result_block: ContentBlock,
     /// 若本次调用经过了人工审批，附带其审计记录。
     pub approval_record: Option<ApprovalRecord>,
+    /// 本次工具内部委派子代理产生的额外 Token 消耗。
+    pub delegated_usage: TokenUsage,
+    /// 本次工具产生的会话任务清单快照更新（如 `todo_write`）。
+    pub todo_update: Option<Vec<TodoItem>>,
 }
 
 /// 统一执行并发/串行批次与 6 步拦截管线的工具执行器。
@@ -116,6 +120,7 @@ pub(crate) struct ToolPipeline {
     pub(crate) session_id: SessionId,
     pub(crate) workspace_root: PathBuf,
     pub(crate) is_subagent: bool,
+    pub(crate) allow_user_questions: bool,
     pub(crate) sandbox_enabled: bool,
     pub(crate) default_tool_timeout: Duration,
     pub(crate) truncation: TruncationConfig,
@@ -124,6 +129,7 @@ pub(crate) struct ToolPipeline {
     pub(crate) policy: Arc<RwLock<PolicyEngine>>,
     pub(crate) hooks: Arc<Vec<Arc<dyn Hook>>>,
     pub(crate) approvals: ApprovalBroker,
+    pub(crate) questions: UserQuestionBroker,
     pub(crate) event_tx: mpsc::Sender<AgentEvent>,
 }
 
@@ -154,6 +160,8 @@ fn interrupted_outcome(call_id: ToolCallId) -> ToolCallOutcome {
         ),
         call_id,
         approval_record: None,
+        delegated_usage: TokenUsage::default(),
+        todo_update: None,
     }
 }
 
@@ -524,6 +532,14 @@ impl ToolPipeline {
         });
 
         let call_cancel = cancel.child_token();
+        let user_question = (self.allow_user_questions && !self.is_subagent).then(|| {
+            UserQuestionHandle::new(
+                self.questions.clone(),
+                self.event_tx.clone(),
+                turn_id,
+                call_id.clone(),
+            )
+        });
         let tool_ctx = ToolContext {
             session_id: self.session_id,
             turn_id,
@@ -532,9 +548,10 @@ impl ToolPipeline {
             sandbox: Arc::clone(&self.sandbox),
             cancel: call_cancel.clone(),
             progress: ProgressSender::new(prog_tx),
+            user_question,
         };
 
-        let timeout_dur = self.default_tool_timeout;
+        let timeout_dur = tool.max_timeout().unwrap_or(self.default_tool_timeout);
         let mut timed_out_grace_ok = None;
         let exec_result = {
             let mut exec_fut = std::pin::pin!(tool.execute(tool_ctx, input));
@@ -648,6 +665,8 @@ impl ToolPipeline {
                 is_error: output.is_error,
             },
             approval_record,
+            delegated_usage: output.delegated_usage,
+            todo_update: output.todo_update,
         }
     }
 }

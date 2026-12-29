@@ -8,12 +8,16 @@ pub mod chrome;
 pub mod composer;
 pub mod diff;
 pub mod error;
+pub mod fullscreen;
 pub mod markdown;
 pub mod overlay_auth;
 pub mod overlay_doctor;
+pub mod overlay_question;
 pub mod overlay_settings;
+pub mod overlay_statusbar;
 pub mod popup;
 pub mod state;
+pub mod status_bar;
 pub mod terminal;
 pub mod theme;
 pub mod transcript;
@@ -22,14 +26,23 @@ pub mod wrap;
 
 pub use composer::ComposerState;
 pub use error::TuiError;
+pub use fullscreen::{FullscreenState, render_fullscreen_workspace};
+pub use markdown::{MarkdownRenderOptions, render_markdown, render_markdown_with_options};
 pub use overlay_auth::{AuthOverlayState, AuthProbeStatus, AuthViewMode, ProviderAuthItem};
 pub use overlay_doctor::{DoctorCheckItem, DoctorOverlayState, DoctorSeverity};
+pub use overlay_question::{PendingUserQuestion, UserQuestionOverlayState};
 pub use overlay_settings::{SettingsOverlayState, SettingsSnapshot};
+pub use overlay_statusbar::StatusBarOverlayState;
 pub use popup::{
-    ActiveOverlay, ModelOption, ModelPickerState, SessionOption, SessionPickerState,
-    SlashCommandItem, SlashCompleterKind, spawn_workspace_indexer,
+    ActiveOverlay, AutocompleteKind, ModelOption, ModelPickerState, QuickSelectItem,
+    QuickSelectOverlayState, SessionOption, SessionPickerState, SlashCommandItem,
+    SlashCompleterKind, spawn_workspace_indexer,
 };
 pub use state::{ScreenMode, TuiAction, TuiConfig, TuiEvent, TuiSessionInfo, TuiState};
+pub use status_bar::{
+    ContextChartStyle, EffortChartStyle, StatusBarConfig, StatusBarLayout, StatusBarPreset,
+    StatusItemKind, TokenChartStyle,
+};
 pub use terminal::{CrosstermSurface, InlineTerminal, TerminalGuard, TerminalSurface, TestSurface};
 pub use theme::ThemePalette;
 pub use transcript::{AttachmentSummary, BannerInfo, TranscriptEntry, hydrate_from_entries};

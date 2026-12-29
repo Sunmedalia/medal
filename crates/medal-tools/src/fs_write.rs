@@ -1,28 +1,46 @@
-//! `write_file` 工具：创建或覆写工作区内的文本文件。
+//! `write_file` 工具：原子创建或覆写工作区内的文本文件，覆写时返回 Unified Diff 摘要。
+
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use medal_core::{PathAccess, ToolContext, ToolError, ToolOutput, TypedTool};
 use medal_protocol::{CapabilityKind, ConcurrencySafety};
 use schemars::JsonSchema;
 use serde::Deserialize;
+use similar::TextDiff;
 
-use crate::util::map_sandbox_err;
+use crate::file_tracker::FileReadTracker;
+use crate::util::{atomic_write_file, is_likely_binary, map_sandbox_err};
 
-/// `write_file` 工具的强类型入参。
+const MAX_DIFF_PREVIEW_BYTES: u64 = 1024 * 1024;
+
+/// Strongly-typed arguments for `write_file`.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct WriteFileArgs {
-    /// 目标文件路径（位于工作区内）。
+    /// Target file path inside the workspace.
     pub path: String,
-    /// 要写入的完整 UTF-8 文本内容。
+    /// Full UTF-8 text content to write.
     pub content: String,
-    /// 当父目录不存在时是否自动创建（默认 `true`）。
+    /// Automatically create missing parent directories (default: true).
     #[serde(default)]
     pub create_dirs: Option<bool>,
 }
 
 /// 串行文件写入工具（`write_file`）。
-#[derive(Debug, Clone, Copy, Default)]
-pub struct WriteFileTool;
+#[derive(Debug, Clone, Default)]
+pub struct WriteFileTool {
+    tracker: Option<Arc<FileReadTracker>>,
+}
+
+impl WriteFileTool {
+    /// 注入会话级 [`FileReadTracker`] 以启用覆写前陈旧文件检测与写后快照刷新。
+    #[must_use]
+    pub fn with_tracker(tracker: Arc<FileReadTracker>) -> Self {
+        Self {
+            tracker: Some(tracker),
+        }
+    }
+}
 
 #[async_trait]
 impl TypedTool for WriteFileTool {
@@ -33,7 +51,7 @@ impl TypedTool for WriteFileTool {
     }
 
     fn description(&self) -> &'static str {
-        "Create or overwrite a UTF-8 text file inside the workspace."
+        "Create a new UTF-8 text file or overwrite an existing workspace file atomically. Prefer edit_file or multi_edit when modifying existing files."
     }
 
     fn concurrency(&self) -> ConcurrencySafety {
@@ -54,6 +72,26 @@ impl TypedTool for WriteFileTool {
             .validate_path(std::path::Path::new(&args.path), PathAccess::Write)
             .map_err(|err| map_sandbox_err(&err))?;
 
+        let existing_meta = tokio::fs::metadata(&safe_path).await.ok();
+        let mut previous_text: Option<String> = None;
+
+        if let Some(meta) = &existing_meta {
+            if meta.is_dir() {
+                return Err(ToolError::ExecutionFailed {
+                    message: format!("cannot write '{}': target is a directory", args.path),
+                });
+            }
+            if let Some(tracker) = &self.tracker {
+                tracker.check_editable(&safe_path, &args.path, meta)?;
+            }
+            if meta.len() <= MAX_DIFF_PREVIEW_BYTES
+                && let Ok(bytes) = tokio::fs::read(&safe_path).await
+                && !is_likely_binary(&bytes)
+            {
+                previous_text = String::from_utf8(bytes).ok();
+            }
+        }
+
         if args.create_dirs.unwrap_or(true)
             && let Some(parent) = safe_path.parent()
         {
@@ -69,11 +107,30 @@ impl TypedTool for WriteFileTool {
 
         let byte_len = args.content.len();
         let line_count = args.content.lines().count();
-        tokio::fs::write(&safe_path, args.content.as_bytes())
-            .await
-            .map_err(|err| ToolError::ExecutionFailed {
-                message: format!("failed to write '{}': {err}", args.path),
-            })?;
+        atomic_write_file(&safe_path, args.content.as_bytes(), &args.path).await?;
+        if let Some(tracker) = &self.tracker
+            && let Ok(new_meta) = tokio::fs::metadata(&safe_path).await
+        {
+            tracker.record(&safe_path, &new_meta);
+        }
+
+        if let Some(old_text) = previous_text {
+            if old_text == args.content {
+                return Ok(ToolOutput::text(format!(
+                    "wrote {byte_len} bytes ({line_count} lines) to '{}' (content unchanged)",
+                    args.path
+                )));
+            }
+            let diff = TextDiff::from_lines(&old_text, &args.content)
+                .unified_diff()
+                .context_radius(3)
+                .header(&args.path, &args.path)
+                .to_string();
+            return Ok(ToolOutput::text(format!(
+                "overwrote '{}' ({byte_len} bytes, {line_count} lines):\n{diff}",
+                args.path
+            )));
+        }
 
         Ok(ToolOutput::text(format!(
             "wrote {byte_len} bytes ({line_count} lines) to '{}'",

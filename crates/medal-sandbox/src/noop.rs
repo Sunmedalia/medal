@@ -1,6 +1,7 @@
 //! 轻量无 OS 约束沙箱（[`NoopSandbox`]）：严格检查工作区路径边界，直接执行子进程。
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use medal_core::{CommandOutput, CommandSpec, ExecutionSandbox, PathAccess, SandboxError};
@@ -8,7 +9,7 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use crate::path_guard::WorkspacePathGuard;
-use crate::process::run_command;
+use crate::process::{run_command, run_command_streaming};
 
 /// 保留 [`WorkspacePathGuard`] 路径防逃逸检查与子进程超时的轻量级沙箱（不调用 OS 级隔离）。
 #[derive(Debug, Clone)]
@@ -21,6 +22,16 @@ impl NoopSandbox {
     pub fn new(workspace_root: impl AsRef<Path>) -> Result<Self, SandboxError> {
         Ok(Self {
             guard: WorkspacePathGuard::new(workspace_root)?,
+        })
+    }
+
+    /// 构造附带额外只读白名单根目录（如 `spill_dir`）的 [`NoopSandbox`]。
+    pub fn with_read_only_roots(
+        workspace_root: impl AsRef<Path>,
+        roots: impl IntoIterator<Item = PathBuf>,
+    ) -> Result<Self, SandboxError> {
+        Ok(Self {
+            guard: WorkspacePathGuard::new(workspace_root)?.with_read_only_roots(roots),
         })
     }
 }
@@ -40,6 +51,18 @@ impl ExecutionSandbox for NoopSandbox {
         let mut cmd = Command::new(&spec.program);
         cmd.args(&spec.args).current_dir(safe_cwd).envs(&spec.env);
         run_command(cmd, spec.timeout, cancel).await
+    }
+
+    async fn exec_streaming(
+        &self,
+        spec: CommandSpec,
+        cancel: CancellationToken,
+        on_chunk: Arc<dyn Fn(bool, &str) + Send + Sync>,
+    ) -> Result<CommandOutput, SandboxError> {
+        let safe_cwd = self.guard.validate(&spec.cwd, PathAccess::Read)?;
+        let mut cmd = Command::new(&spec.program);
+        cmd.args(&spec.args).current_dir(safe_cwd).envs(&spec.env);
+        run_command_streaming(cmd, spec.timeout, cancel, Some(on_chunk)).await
     }
 }
 

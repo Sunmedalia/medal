@@ -29,9 +29,9 @@ pub fn partition_tool_calls(calls: Vec<ToolCall>, registry: &ToolRegistry) -> Ve
     let mut read_buffer: Vec<ToolCall> = Vec::new();
 
     for call in calls {
-        let is_read_only = registry
-            .get(&call.name)
-            .is_some_and(|tool| tool.spec().concurrency == ConcurrencySafety::ReadOnlyParallel);
+        let is_read_only = registry.get(&call.name).is_some_and(|tool| {
+            tool.concurrency_for(&call.input) == ConcurrencySafety::ReadOnlyParallel
+        });
 
         if is_read_only {
             read_buffer.push(call);
@@ -135,5 +135,61 @@ mod tests {
         assert!(matches!(&batches[2], ExecutionBatch::Serial(c) if c.id.as_str() == "4"));
         assert!(matches!(&batches[3], ExecutionBatch::Serial(c) if c.id.as_str() == "5"));
         assert!(matches!(&batches[4], ExecutionBatch::Parallel(v) if v.len() == 2));
+    }
+
+    struct DynamicTool;
+
+    #[async_trait]
+    impl Tool for DynamicTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "dyn_subagent".to_owned(),
+                description: String::new(),
+                input_schema: json!({}),
+                concurrency: ConcurrencySafety::MutatingSerial,
+                capability: CapabilityKind::Subagent,
+            }
+        }
+
+        fn concurrency_for(&self, input: &Value) -> ConcurrencySafety {
+            if input.get("read_only").and_then(Value::as_bool) == Some(false) {
+                ConcurrencySafety::MutatingSerial
+            } else {
+                ConcurrencySafety::ReadOnlyParallel
+            }
+        }
+
+        async fn execute(&self, _ctx: ToolContext, _input: Value) -> Result<ToolOutput, ToolError> {
+            Ok(ToolOutput::text("ok"))
+        }
+    }
+
+    #[test]
+    fn partitions_dynamic_per_call_concurrency() {
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(DynamicTool)).unwrap();
+
+        let calls = vec![
+            ToolCall {
+                id: ToolCallId::new("a").unwrap(),
+                name: "dyn_subagent".to_owned(),
+                input: json!({"prompt": "one"}),
+            },
+            ToolCall {
+                id: ToolCallId::new("b").unwrap(),
+                name: "dyn_subagent".to_owned(),
+                input: json!({"prompt": "two", "read_only": true}),
+            },
+            ToolCall {
+                id: ToolCallId::new("c").unwrap(),
+                name: "dyn_subagent".to_owned(),
+                input: json!({"prompt": "three", "read_only": false}),
+            },
+        ];
+
+        let batches = partition_tool_calls(calls, &reg);
+        assert_eq!(batches.len(), 2);
+        assert!(matches!(&batches[0], ExecutionBatch::Parallel(v) if v.len() == 2));
+        assert!(matches!(&batches[1], ExecutionBatch::Serial(c) if c.id.as_str() == "c"));
     }
 }

@@ -24,19 +24,21 @@ use crate::commands::{
     CommandAction, CommandExecContext, SlashCommandRegistry, discover_custom_commands,
 };
 use crate::config::{
-    ApiKeySource, CustomModelConfig, FileConfig, ResolvedConfig, edit_config_field, load_toml_file,
-    load_toml_file_lenient, parse_policy_mode, parse_thinking_spec, resolve_live_target,
-    resolve_model_override_with_auth,
+    ApiKeySource, CustomModelConfig, FileConfig, ResolvedConfig, TuiPreferences, edit_config_field,
+    edit_config_fields, load_toml_file, load_toml_file_lenient, parse_policy_mode,
+    parse_thinking_spec, resolve_live_target, resolve_model_override_with_auth,
 };
 use crate::doctor::{StartupIssue, collect_diagnostics, execute_local_repair};
 use crate::editor::{CompletionSnapshot, SharedCompletionState};
 use crate::error::CliError;
 use crate::memory::{compose_system_prompt, discover_memory_files};
 use crate::output::write_last_message_file;
+use crate::prompt::compose_default_base_prompt;
 use crate::render::CommandSink;
 use crate::wiring::{
-    WiredSession, build_coding_registry_and_compactor, build_policy_engine, build_provider,
-    build_provider_for_interactive, build_sandbox, spawn_wired_session,
+    SessionWiringOptions, WiredSession, build_coding_registry_and_compactor_with_options,
+    build_policy_engine, build_provider, build_provider_for_interactive, build_sandbox_with_spill,
+    spawn_wired_session_with_options,
 };
 
 /// 交互会话的统一前端无关控制器。
@@ -186,6 +188,7 @@ impl SessionController {
         match action {
             CommandAction::SwitchModel { model_spec } => {
                 self.switch_model(&model_spec, renderer).await?;
+                self.persist_selected_model();
                 Ok(CommandAction::Continue)
             }
             CommandAction::SwitchSession {
@@ -202,9 +205,14 @@ impl SessionController {
                 Ok(CommandAction::Continue)
             }
             CommandAction::ReloadMemory => {
-                let count = self.reload_memory();
+                let (count, applied_live) = self.reload_memory().await;
+                let suffix = if applied_live {
+                    "applied to current session"
+                } else {
+                    "will apply to new sessions; /new to start one"
+                };
                 renderer.write_notice(&format!(
-                    "reloaded {count} memory file(s) and {} custom command(s) (applies to new sessions; /new to start one)",
+                    "reloaded {count} memory file(s) and {} custom command(s) ({suffix})",
                     self.registry.custom_command_count()
                 ))?;
                 Ok(CommandAction::Continue)
@@ -246,24 +254,39 @@ impl SessionController {
                 renderer.write_plain(&report)?;
                 Ok(CommandAction::Continue)
             }
-            CommandAction::OpenAuth { .. } => {
-                renderer.write_notice(
-                    "interactive /login overlay is available in TUI mode (launch medal without --no-tui)",
-                )?;
-                Ok(CommandAction::Continue)
-            }
-            CommandAction::OpenSettings => {
-                renderer.write_notice(
-                    "interactive /settings overlay is available in TUI mode (launch medal without --no-tui); use /config to inspect",
-                )?;
-                Ok(CommandAction::Continue)
-            }
-            CommandAction::OpenDoctor { auto_fix: false } => {
-                let report = collect_doctor_report(&self.cfg, self.registry.custom_command_count());
-                renderer.write_plain(&report)?;
+            CommandAction::OpenAuth { .. }
+            | CommandAction::OpenSettings
+            | CommandAction::SetFullscreen(_)
+            | CommandAction::OpenStatusBar
+            | CommandAction::OpenDoctor { auto_fix: false } => {
+                self.report_tui_only_or_doctor(&action, renderer)?;
                 Ok(CommandAction::Continue)
             }
             other => Ok(other),
+        }
+    }
+
+    fn report_tui_only_or_doctor<S: CommandSink>(
+        &self,
+        action: &CommandAction,
+        renderer: &mut S,
+    ) -> Result<(), CliError> {
+        match action {
+            CommandAction::OpenAuth { .. } => renderer.write_notice(
+                "interactive /login overlay is available in TUI mode (launch medal without --no-tui)",
+            ),
+            CommandAction::OpenSettings => renderer.write_notice(
+                "interactive /settings overlay is available in TUI mode (launch medal without --no-tui); use /config to inspect",
+            ),
+            CommandAction::SetFullscreen(_) | CommandAction::OpenStatusBar => renderer.write_notice(
+                "this command is only available in rich interactive TUI mode (without --no-tui)",
+            ),
+            CommandAction::OpenDoctor { auto_fix: false } => {
+                let report =
+                    collect_doctor_report(&self.cfg, self.registry.custom_command_count());
+                renderer.write_plain(&report)
+            }
+            _ => Ok(()),
         }
     }
 
@@ -278,16 +301,45 @@ impl SessionController {
     }
 
     async fn resolve_live_model(&mut self, model_spec: &str) -> Result<ResolvedConfig, CliError> {
-        let mut next_cfg = resolve_model_override_with_auth(
-            &self.cfg,
-            self.global_cfg.as_ref(),
-            self.project_cfg.as_ref(),
-            &self.catalog,
-            model_spec,
-            None,
-            &self.auth_store,
-            |k| std::env::var(k).ok(),
-        )?;
+        let trimmed = model_spec.trim();
+        let explicit_split = if self.catalog.lookup(None, trimmed).is_none()
+            && let Some((provider, id)) = trimmed.split_once('/')
+        {
+            let norm = normalize_provider_id(provider.trim());
+            let clean_id = id.trim();
+            (!norm.is_empty()
+                && !clean_id.is_empty()
+                && (self.catalog.lookup(Some(&norm), clean_id).is_some()
+                    || self.auth_store.get(&norm).is_some()))
+            .then_some((norm, clean_id.to_owned()))
+        } else {
+            None
+        };
+
+        let mut next_cfg = if let Some((ref pid, ref id)) = explicit_split {
+            resolve_live_target(
+                &self.cfg,
+                self.global_cfg.as_ref(),
+                self.project_cfg.as_ref(),
+                &self.catalog,
+                Some(pid),
+                id,
+                None,
+                &self.auth_store,
+                |k| std::env::var(k).ok(),
+            )?
+        } else {
+            resolve_model_override_with_auth(
+                &self.cfg,
+                self.global_cfg.as_ref(),
+                self.project_cfg.as_ref(),
+                &self.catalog,
+                trimmed,
+                None,
+                &self.auth_store,
+                |k| std::env::var(k).ok(),
+            )?
+        };
 
         if next_cfg.base_url.is_some()
             && next_cfg.catalog_entry.protocol != WireProtocol::AnthropicMessages
@@ -302,20 +354,44 @@ impl SessionController {
                 discover_gateway_model(&next_cfg.catalog_entry, next_cfg.api_key.as_deref()).await
         {
             self.catalog.insert(found);
-            next_cfg = resolve_model_override_with_auth(
-                &self.cfg,
-                self.global_cfg.as_ref(),
-                self.project_cfg.as_ref(),
-                &self.catalog,
-                model_spec,
-                None,
-                &self.auth_store,
-                |k| std::env::var(k).ok(),
-            )?;
+            next_cfg = if let Some((ref pid, ref id)) = explicit_split {
+                resolve_live_target(
+                    &self.cfg,
+                    self.global_cfg.as_ref(),
+                    self.project_cfg.as_ref(),
+                    &self.catalog,
+                    Some(pid),
+                    id,
+                    None,
+                    &self.auth_store,
+                    |k| std::env::var(k).ok(),
+                )?
+            } else {
+                resolve_model_override_with_auth(
+                    &self.cfg,
+                    self.global_cfg.as_ref(),
+                    self.project_cfg.as_ref(),
+                    &self.catalog,
+                    trimmed,
+                    None,
+                    &self.auth_store,
+                    |k| std::env::var(k).ok(),
+                )?
+            };
             self.catalog.insert(next_cfg.catalog_entry.clone());
         }
 
         Ok(next_cfg)
+    }
+
+    fn wiring_options(&self) -> SessionWiringOptions {
+        SessionWiringOptions {
+            interactive: self.wired.is_interactive(),
+            catalog: Some(self.catalog.clone()),
+            auth_store: Some(self.auth_store.clone()),
+            global_cfg: self.global_cfg.clone(),
+            project_cfg: self.project_cfg.clone(),
+        }
     }
 
     pub(crate) async fn install_model<S: CommandSink>(
@@ -324,11 +400,16 @@ impl SessionController {
         renderer: &mut S,
     ) -> Result<(), CliError> {
         next_cfg.policy_mode = self.policy_mode;
+        let spill_path = self.wired.spill_dir_path();
+        let bg_shells = self.wired.bg_shells();
+        let opts = self.wiring_options();
         let provider = build_provider(&next_cfg)?;
-        let sandbox = build_sandbox(&next_cfg)?;
+        let sandbox = build_sandbox_with_spill(&next_cfg, spill_path)?;
         let policy = build_policy_engine(&next_cfg);
-        let (registry, compactor) =
-            build_coding_registry_and_compactor(&next_cfg, &provider, &sandbox, &policy).await?;
+        let (registry, compactor) = build_coding_registry_and_compactor_with_options(
+            &next_cfg, &provider, &sandbox, &policy, spill_path, bg_shells, &opts,
+        )
+        .await?;
 
         self.wired
             .handle
@@ -364,25 +445,39 @@ impl SessionController {
         model_spec: &str,
         renderer: &mut S,
     ) -> Result<bool, CliError> {
-        // 选择器返回 provider/id。其它聚合商可能也把这整个字符串当作模型 ID。
-        let next_cfg = if let Some((provider, id)) = model_spec.split_once('/')
-            && self.catalog.lookup(Some(provider), id).is_some()
+        let next_cfg = self.resolve_live_model(model_spec).await?;
+        let ready = self.install_model_interactive(next_cfg, renderer).await?;
+        if ready {
+            self.persist_selected_model();
+        }
+        Ok(ready)
+    }
+
+    // Only explicit selections change the default. Workflow overrides use switch_model directly.
+    fn persist_selected_model(&mut self) {
+        if self.cfg.ephemeral || self.cfg.explicit_config_path.is_some() {
+            return;
+        }
+        let pid = self.cfg.catalog_entry.provider_id.clone();
+        let mid = self.cfg.model_id.clone();
+        let builtin_owns_other = ModelCatalog::builtin().lookup(None, &mid).is_some();
+        let catalog_owns_other = self
+            .catalog
+            .lookup(None, &mid)
+            .is_some_and(|e| e.provider_id != pid);
+        let is_core = matches!(pid.as_str(), "anthropic" | "openai" | "deepseek");
+        let saved = self
+            .auth_store
+            .get(&pid)
+            .filter(|_| !is_core && !builtin_owns_other && !catalog_owns_other)
+            .map(|cred| (cred.base_url().map(str::to_owned), cred.protocol()));
+        if let Some((saved_url, saved_proto)) = saved
+            && let Err(err) =
+                self.register_custom_model(&pid, &mid, saved_url.as_deref(), saved_proto)
         {
-            resolve_live_target(
-                &self.cfg,
-                self.global_cfg.as_ref(),
-                self.project_cfg.as_ref(),
-                &self.catalog,
-                Some(provider),
-                id,
-                None,
-                &self.auth_store,
-                |name| std::env::var(name).ok(),
-            )?
-        } else {
-            self.resolve_live_model(model_spec).await?
-        };
-        self.install_model_interactive(next_cfg, renderer).await
+            tracing::warn!(%err, provider = %pid, model = %mid, "failed to persist custom model");
+        }
+        self.persist_active_default_model_best_effort();
     }
 
     pub(crate) async fn install_model_interactive<S: CommandSink>(
@@ -391,11 +486,16 @@ impl SessionController {
         renderer: &mut S,
     ) -> Result<bool, CliError> {
         next_cfg.policy_mode = self.policy_mode;
+        let spill_path = self.wired.spill_dir_path();
+        let bg_shells = self.wired.bg_shells();
+        let opts = self.wiring_options();
         let (provider, ready) = build_provider_for_interactive(&next_cfg)?;
-        let sandbox = build_sandbox(&next_cfg)?;
+        let sandbox = build_sandbox_with_spill(&next_cfg, spill_path)?;
         let policy = build_policy_engine(&next_cfg);
-        let (registry, compactor) =
-            build_coding_registry_and_compactor(&next_cfg, &provider, &sandbox, &policy).await?;
+        let (registry, compactor) = build_coding_registry_and_compactor_with_options(
+            &next_cfg, &provider, &sandbox, &policy, spill_path, bg_shells, &opts,
+        )
+        .await?;
 
         let model_changed = next_cfg.catalog_entry.model_id != self.cfg.model_id;
         self.wired
@@ -440,11 +540,16 @@ impl SessionController {
         {
             return Err(CliError::Config("sandbox is locked by CLI options".into()));
         }
+        let spill_path = self.wired.spill_dir_path();
+        let bg_shells = self.wired.bg_shells();
+        let opts = self.wiring_options();
         let (provider, ready) = build_provider_for_interactive(&next_cfg)?;
-        let sandbox = build_sandbox(&next_cfg)?;
+        let sandbox = build_sandbox_with_spill(&next_cfg, spill_path)?;
         let policy = build_policy_engine(&next_cfg);
-        let (registry, compactor) =
-            build_coding_registry_and_compactor(&next_cfg, &provider, &sandbox, &policy).await?;
+        let (registry, compactor) = build_coding_registry_and_compactor_with_options(
+            &next_cfg, &provider, &sandbox, &policy, spill_path, bg_shells, &opts,
+        )
+        .await?;
 
         self.wired
             .handle
@@ -576,12 +681,32 @@ impl SessionController {
         if self.cfg.thinking.mode == medal_core::ThinkingMode::Disabled && target_model.is_none() {
             next_cfg.thinking = ThinkingConfig::disabled();
         }
+        let was_ready = self.provider_ready;
         self.reconfigure_live(next_cfg).await?;
+        if self.provider_ready
+            && (!was_ready || target_model.is_some() || self.cfg.catalog_entry.provider_id == pid)
+        {
+            self.persist_active_default_model_best_effort();
+        }
 
         Ok(format!(
             "saved credentials for '{}' (active model: {})",
             pid, self.cfg.model_id
         ))
+    }
+
+    fn persist_active_default_model_best_effort(&mut self) {
+        if self.cfg.ephemeral || self.cfg.explicit_config_path.is_some() {
+            return;
+        }
+        let Ok(mut cfg) = self.writable_global_config() else {
+            return;
+        };
+        cfg.provider = Some(self.cfg.catalog_entry.provider_id.clone());
+        cfg.model = Some(self.cfg.model_id.clone());
+        if let Err(err) = self.save_settings(&[("provider", None), ("model", None)], &cfg) {
+            tracing::warn!(%err, "failed to persist active provider/model defaults");
+        }
     }
 
     pub(crate) fn settings_path(&self) -> &Path {
@@ -610,10 +735,24 @@ impl SessionController {
     fn save_setting(
         &mut self,
         key: &str,
-        model_id: Option<&str>,
+        subkey: Option<&str>,
         cfg: &FileConfig,
     ) -> Result<(), CliError> {
-        let saved = edit_config_field(self.settings_path(), key, model_id, cfg)?;
+        let saved = edit_config_field(self.settings_path(), key, subkey, cfg)?;
+        if self.cfg.explicit_config_path.is_some() {
+            self.project_cfg = Some(saved);
+        } else {
+            self.global_cfg = Some(saved);
+        }
+        Ok(())
+    }
+
+    fn save_settings(
+        &mut self,
+        edits: &[(&str, Option<&str>)],
+        cfg: &FileConfig,
+    ) -> Result<(), CliError> {
+        let saved = edit_config_fields(self.settings_path(), edits, cfg)?;
         if self.cfg.explicit_config_path.is_some() {
             self.project_cfg = Some(saved);
         } else {
@@ -631,9 +770,21 @@ impl SessionController {
     ) -> Result<(), CliError> {
         let mut glob = self.config_for_edit()?;
         let proto = protocol.unwrap_or(WireProtocol::OpenAiChat);
-        // URL 和协议跟随 auth.json。重复写入模型配置会让旧地址覆盖之后的登录修改。
-        // 保留已有模型的显式参数（包括非本程序写入的 TOML 字段）。
-        if !glob.models.contains_key(model_id) {
+        // URL 和协议跟随 auth.json。仅当模型条目不存在或只有自动写入的 provider 字段时才更新，
+        // 保留用户显式声明的能力参数与注释。
+        let should_write = match glob.models.get(model_id) {
+            None => true,
+            Some(existing) => {
+                existing.provider.as_deref() != Some(provider_id)
+                    && existing.protocol.is_none()
+                    && existing.base_url.is_none()
+                    && existing.context_window.is_none()
+                    && existing.max_output_tokens.is_none()
+                    && existing.supports_thinking.is_none()
+                    && existing.preserve_reasoning_content.is_none()
+            }
+        };
+        if should_write {
             glob.models.insert(
                 model_id.to_owned(),
                 CustomModelConfig {
@@ -643,23 +794,26 @@ impl SessionController {
             );
             self.save_setting("models", Some(model_id), &glob)?;
         }
-        let template = self.catalog.lookup(None, model_id);
-        self.catalog.insert(CatalogModelEntry {
-            provider_id: provider_id.to_owned(),
-            model_id: model_id.to_owned(),
-            display_name: model_id.to_owned(),
-            protocol: proto,
-            base_url: base_url.map(str::to_owned),
-            env_vars: Vec::new(),
-            capabilities: template.map(|e| e.capabilities.clone()).unwrap_or_default(),
-            preserve_reasoning_content: provider_id == "deepseek"
-                || template.is_some_and(|e| e.preserve_reasoning_content),
-            supports_temperature: template.map_or(proto == WireProtocol::OpenAiChat, |e| {
-                e.supports_temperature
-            }),
-            pricing: template.and_then(|e| e.pricing),
-            max_compaction_trigger_tokens: template.and_then(|e| e.max_compaction_trigger_tokens),
-        });
+        if self.catalog.lookup(Some(provider_id), model_id).is_none() {
+            let template = self.catalog.lookup(None, model_id);
+            self.catalog.insert(CatalogModelEntry {
+                provider_id: provider_id.to_owned(),
+                model_id: model_id.to_owned(),
+                display_name: model_id.to_owned(),
+                protocol: proto,
+                base_url: base_url.map(str::to_owned),
+                env_vars: Vec::new(),
+                capabilities: template.map(|e| e.capabilities.clone()).unwrap_or_default(),
+                preserve_reasoning_content: provider_id == "deepseek"
+                    || template.is_some_and(|e| e.preserve_reasoning_content),
+                supports_temperature: template.map_or(proto == WireProtocol::OpenAiChat, |e| {
+                    e.supports_temperature
+                }),
+                pricing: template.and_then(|e| e.pricing),
+                max_compaction_trigger_tokens: template
+                    .and_then(|e| e.max_compaction_trigger_tokens),
+            });
+        }
         Ok(())
     }
 
@@ -693,7 +847,52 @@ impl SessionController {
             next_cfg.thinking = ThinkingConfig::disabled();
         }
         self.reconfigure_live(next_cfg).await?;
+        if !self.cfg.ephemeral
+            && self.cfg.explicit_config_path.is_none()
+            && !self.provider_ready
+            && self
+                .global_cfg
+                .as_ref()
+                .and_then(|g| g.provider.as_deref())
+                .map(normalize_provider_id)
+                .as_deref()
+                == Some(pid.as_str())
+            && let Ok(mut cfg) = self.writable_global_config()
+        {
+            cfg.provider = None;
+            cfg.model = None;
+            if let Err(err) = self.save_settings(&[("provider", None), ("model", None)], &cfg) {
+                tracing::warn!(%err, provider = %pid, "failed to clear logged-out default provider");
+            }
+        }
         Ok(true)
+    }
+
+    fn writable_global_config(&self) -> Result<FileConfig, CliError> {
+        if let Some(StartupIssue::InvalidGlobalConfig { path, .. }) = self
+            .startup_issues
+            .iter()
+            .find(|i| matches!(i, StartupIssue::InvalidGlobalConfig { .. }))
+        {
+            return Err(CliError::Config(format!(
+                "cannot save settings while {} has syntax errors; run /doctor fix first",
+                path.display()
+            )));
+        }
+        self.config_for_edit()
+    }
+
+    /// 持久化底部状态栏配置到 `[tui.status_bar]` 并同步更新运行期配置。
+    pub fn save_status_bar_config(
+        &mut self,
+        sb: medal_tui::StatusBarConfig,
+    ) -> Result<(), CliError> {
+        let mut glob = self.writable_global_config()?;
+        let tui_entry = glob.tui.get_or_insert_with(Default::default);
+        tui_entry.status_bar = Some(sb.clone());
+        self.save_setting("tui", Some("status_bar"), &glob)?;
+        self.cfg.tui.status_bar = sb;
+        Ok(())
     }
 
     /// 修改单条设置项并持久化到 `--config` 指定文件或全局配置，同时实时同步到运行时。
@@ -708,18 +907,7 @@ impl SessionController {
             return self.reload_from_disk(Some(trust)).await;
         }
 
-        if let Some(StartupIssue::InvalidGlobalConfig { path, .. }) = self
-            .startup_issues
-            .iter()
-            .find(|i| matches!(i, StartupIssue::InvalidGlobalConfig { .. }))
-        {
-            return Err(CliError::Config(format!(
-                "cannot save settings while {} has syntax errors; run /doctor fix first",
-                path.display()
-            )));
-        }
-
-        let mut glob = self.config_for_edit()?;
+        let mut glob = self.writable_global_config()?;
         let trimmed = value.trim();
         let msg = match key {
             "effort" => {
@@ -772,6 +960,7 @@ impl SessionController {
                 self.reconfigure_live(next).await?;
                 glob.sandbox = Some(enabled);
                 self.save_setting(key, None, &glob)?;
+                self.refresh_default_prompt_live().await;
                 format!("Saved sandbox = {enabled}")
             }
             "load_project_memory" => {
@@ -779,8 +968,11 @@ impl SessionController {
                 glob.load_project_memory = Some(enabled);
                 self.save_setting(key, None, &glob)?;
                 self.cfg.load_project_memory = enabled;
-                let count = self.reload_memory();
+                let (count, _) = self.reload_memory().await;
                 format!("Saved load_project_memory = {enabled} ({count} file(s))")
+            }
+            "fullscreen" | "mouse_scroll" | "markdown_line_numbers" => {
+                return self.apply_tui_setting(key, trimmed, &mut glob);
             }
             other => {
                 return self
@@ -789,6 +981,30 @@ impl SessionController {
             }
         };
         Ok(msg)
+    }
+
+    fn apply_tui_setting(
+        &mut self,
+        key: &str,
+        trimmed: &str,
+        glob: &mut FileConfig,
+    ) -> Result<String, CliError> {
+        let enabled = parse_bool_setting(trimmed)?;
+        let tui_entry = glob.tui.get_or_insert_with(Default::default);
+        match key {
+            "fullscreen" => tui_entry.fullscreen = Some(enabled),
+            "mouse_scroll" => tui_entry.mouse_scroll = Some(enabled),
+            "markdown_line_numbers" => tui_entry.markdown_line_numbers = Some(enabled),
+            other => return Err(CliError::Parse(format!("unknown setting '{other}'"))),
+        }
+        self.save_setting("tui", Some(key), glob)?;
+        match key {
+            "fullscreen" => self.cfg.tui.fullscreen = enabled,
+            "mouse_scroll" => self.cfg.tui.mouse_scroll = enabled,
+            "markdown_line_numbers" => self.cfg.tui.markdown_line_numbers = enabled,
+            _ => {}
+        }
+        Ok(format!("Saved tui.{key} = {enabled}"))
     }
 
     async fn apply_numeric_or_endpoint_setting(
@@ -953,6 +1169,8 @@ impl SessionController {
         if let Some(steps) = p.max_turn_steps.or(g.max_turn_steps) {
             next_cfg.max_turn_steps = steps.max(1);
         }
+        next_cfg.tui =
+            TuiPreferences::merge(current.security.fullscreen, p.tui.as_ref(), g.tui.as_ref());
         self.reconfigure_live(next_cfg).await?;
         if trust_changed {
             self.previous_non_plan_mode = (mode != PolicyMode::Plan).then_some(mode);
@@ -961,7 +1179,7 @@ impl SessionController {
         self.project_cfg = next_proj;
         self.auth_store = auth;
         self.startup_issues = issues;
-        let mem_count = self.reload_memory();
+        let (mem_count, _) = self.reload_memory().await;
         Ok(format!(
             "reloaded config, auth, and {mem_count} memory file(s) (trust_project={next_trust})"
         ))
@@ -1213,9 +1431,10 @@ impl SessionController {
         };
         next_cfg.policy_mode = self.policy_mode;
         let (provider, ready) = build_provider_for_interactive(&next_cfg)?;
+        let opts = self.wiring_options();
 
-        let next = spawn_wired_session(&next_cfg, provider, None, None).await?;
-        let _ = self.wired.handle.shutdown().await;
+        let next = spawn_wired_session_with_options(&next_cfg, provider, None, None, &opts).await?;
+        self.wired.shutdown().await;
         self.wired = next;
         self.session_generation = self.session_generation.saturating_add(1);
         self.cfg = next_cfg;
@@ -1250,9 +1469,17 @@ impl SessionController {
         }
         next_cfg.policy_mode = self.policy_mode;
         let (provider, ready) = build_provider_for_interactive(&next_cfg)?;
+        let opts = self.wiring_options();
 
-        let next = spawn_wired_session(&next_cfg, provider, Some(session_id), fork_entry).await?;
-        let _ = self.wired.handle.shutdown().await;
+        let next = spawn_wired_session_with_options(
+            &next_cfg,
+            provider,
+            Some(session_id),
+            fork_entry,
+            &opts,
+        )
+        .await?;
+        self.wired.shutdown().await;
         self.wired = next;
         self.session_generation = self.session_generation.saturating_add(1);
         self.cfg = next_cfg;
@@ -1266,23 +1493,54 @@ impl SessionController {
         Ok(())
     }
 
-    /// 从磁盘重新加载记忆文件与自定义 Markdown 命令，并返回最新加载的文件数量。
-    pub fn reload_memory(&mut self) -> usize {
+    /// 从磁盘重新加载记忆文件与自定义 Markdown 命令，并在会话空闲时立即热更新系统提示词。
+    ///
+    /// 返回 `(加载的记忆文件数, 是否已实时应用到当前会话)`。
+    pub async fn reload_memory(&mut self) -> (usize, bool) {
         if self.cfg.load_project_memory {
             self.cfg.memory_files =
                 discover_memory_files(&self.cfg.medal_home, &self.cfg.workspace_root);
         } else {
             self.cfg.memory_files.clear();
         }
+        if self.cfg.using_default_system_prompt {
+            self.cfg.base_system_prompt =
+                compose_default_base_prompt(&self.cfg.workspace_root, self.cfg.sandbox_enabled);
+        }
         self.cfg.system_prompt = compose_system_prompt(
             &self.cfg.base_system_prompt,
             self.cfg.append_system_prompt.as_deref(),
             &self.cfg.memory_files,
         );
+        let applied_live = self
+            .wired
+            .handle
+            .update_system_prompt(self.cfg.system_prompt.clone())
+            .await
+            .is_ok();
         let custom_cmds = discover_custom_commands(&self.cfg.medal_home, &self.cfg.workspace_root);
         self.registry = SlashCommandRegistry::build(custom_cmds);
         self.refresh_completion_snapshot();
-        self.cfg.memory_files.len()
+        (self.cfg.memory_files.len(), applied_live)
+    }
+
+    /// 沙箱开关等环境元信息变更后，若仍在使用内置默认提示词则实时同步 `<workspace_context>`。
+    async fn refresh_default_prompt_live(&mut self) {
+        if !self.cfg.using_default_system_prompt {
+            return;
+        }
+        self.cfg.base_system_prompt =
+            compose_default_base_prompt(&self.cfg.workspace_root, self.cfg.sandbox_enabled);
+        self.cfg.system_prompt = compose_system_prompt(
+            &self.cfg.base_system_prompt,
+            self.cfg.append_system_prompt.as_deref(),
+            &self.cfg.memory_files,
+        );
+        let _ = self
+            .wired
+            .handle
+            .update_system_prompt(self.cfg.system_prompt.clone())
+            .await;
     }
 
     fn refresh_completion_snapshot(&self) {
