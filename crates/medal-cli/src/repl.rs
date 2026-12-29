@@ -698,6 +698,6 @@ mod tests {
         let invalid = parse_user_question_reply("DuckDB\n", &req);
         assert!(invalid.cancelled);
         assert!(invalid.freeform_text.is_none());
-        assert!(invalid.selected_options.is_empty());
+        assert_eq!(invalid.selected_options, [] as [String; 0]);
     }
 }

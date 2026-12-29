@@ -286,7 +286,7 @@ mod tests {
                 sink.lock().unwrap().push_str(text);
             });
         }
-        assert!(pending.is_empty());
+        assert_eq!(pending, [] as [u8; 0]);
         assert_eq!(collected.lock().unwrap().as_str(), "你好世界-stream");
     }
 
