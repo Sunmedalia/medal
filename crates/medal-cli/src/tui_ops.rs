@@ -160,9 +160,7 @@ fn build_provider_auth_row(
     let saved = ctrl.auth_store.get(&pid);
     let default_env_var = env_var_for_provider(&pid);
     let has_saved_key = saved.is_some_and(|c| !c.key().trim().is_empty());
-    let has_env_key = std::env::var(&default_env_var)
-        .ok()
-        .is_some_and(|v| !v.trim().is_empty());
+    let has_env_key = std::env::var(&default_env_var).is_ok_and(|v| !v.trim().is_empty());
     let saved_base_url = saved.and_then(|c| c.base_url().map(str::to_owned));
     let protocol = saved
         .and_then(crate::auth::StoredCredential::protocol)
@@ -296,7 +294,8 @@ fn model_option_from_entry(
         let catalog_default_base = entry.base_url.clone();
         let custom = proj
             .and_then(|p| p.models.get(&entry.model_id))
-            .or_else(|| glob.and_then(|g| g.models.get(&entry.model_id)));
+            .or_else(|| glob.and_then(|g| g.models.get(&entry.model_id)))
+            .filter(|model| model.matches_provider(Some(&entry.provider_id)));
         let saved_base = ctrl
             .auth_store
             .get(&entry.provider_id)
@@ -899,9 +898,9 @@ async fn finish_probe(
     }
 }
 
-async fn refresh_catalog_ui(ctx: &mut BridgeCtx) {
-    if !ctx.state.is_busy()
-        && !ctx.state.compacting
+pub(crate) async fn refresh_catalog_ui(ctx: &mut BridgeCtx) {
+    ctx.gateway_refresh_pending = ctx.state.is_busy() || ctx.state.compacting;
+    if !ctx.gateway_refresh_pending
         && let Err(err) = ctx.ctrl.refresh_gateway_defaults().await
     {
         tracing::warn!(%err, "could not refresh gateway metadata");

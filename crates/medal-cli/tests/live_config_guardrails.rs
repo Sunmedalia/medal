@@ -121,7 +121,10 @@ async fn failed_auth_load_blocks_edits_until_repair() -> TestResult {
     let mut ctrl = controller(root.path(), &["--no-sandbox"]).await?;
     fs::write(&ctrl.auth_path, "{broken")?;
     ctrl.reload_from_disk(None).await?;
-    assert!(!ctrl.startup_issues.is_empty());
+    assert!(ctrl.startup_issues.iter().any(|issue| matches!(
+        issue,
+        medal_cli::doctor::StartupIssue::InvalidAuthFile { .. }
+    )));
     let result = ctrl
         .save_provider_auth(
             "anthropic".into(),
@@ -133,7 +136,7 @@ async fn failed_auth_load_blocks_edits_until_repair() -> TestResult {
         )
         .await;
     assert!(result.is_err());
-    assert!(ctrl.auth_store.providers.is_empty());
+    assert_eq!(ctrl.auth_store, AuthStore::default());
     assert_eq!(fs::read_to_string(&ctrl.auth_path)?, "{broken");
     Ok(())
 }
@@ -205,6 +208,51 @@ async fn explicit_config_edits_and_reload_are_isolated() -> TestResult {
     let saved = fs::read_to_string(&explicit)?;
     assert!(saved.contains("# keep me") && saved.contains("future_setting = true"));
     assert!(saved.contains("custom-model"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn manual_model_follows_gateway_edits_without_shadowing_explicit_provider() -> TestResult {
+    let root = tempdir()?;
+    let mut ctrl = controller(root.path(), &["--no-sandbox"]).await?;
+    let model = "gpt-6.3-astra";
+    for (url, protocol, default_model) in [
+        (
+            "https://old.invalid/v1",
+            WireProtocol::OpenAiChat,
+            Some(model.to_owned()),
+        ),
+        (
+            "https://new.invalid/v1",
+            WireProtocol::OpenAiResponses,
+            None,
+        ),
+    ] {
+        ctrl.save_provider_auth(
+            "gateway".into(),
+            Some("dummy".into()),
+            Some(url.into()),
+            Some(protocol),
+            default_model,
+            true,
+        )
+        .await?;
+        ctrl.reload_from_disk(None).await?;
+        assert_eq!(ctrl.cfg.catalog_entry.provider_id, "gateway");
+        assert_eq!(ctrl.cfg.base_url.as_deref(), Some(url));
+        assert_eq!(ctrl.cfg.catalog_entry.protocol, protocol);
+        assert_eq!(ctrl.cfg.api_key.as_deref(), Some("dummy"));
+    }
+    let direct = controller(
+        root.path(),
+        &["--no-sandbox", "--provider", "openai", "--model", model],
+    )
+    .await?;
+    assert_eq!(direct.cfg.catalog_entry.provider_id, "openai");
+    assert_eq!(
+        direct.cfg.base_url.as_deref(),
+        Some("https://api.openai.com/v1")
+    );
     Ok(())
 }
 
@@ -289,7 +337,7 @@ async fn revoking_trust_drops_project_policy_in_controller_and_runtime() -> Test
     assert!(!ctrl.cfg.sandbox_enabled);
     ctrl.reload_from_disk(Some(false)).await?;
     assert!(!ctrl.cfg.trust_project_config);
-    assert!(ctrl.cfg.policy_rules.is_empty());
+    assert_eq!(ctrl.cfg.policy_rules, Vec::<medal_core::PolicyRule>::new());
     assert_eq!(ctrl.cfg.sandbox_enabled, backend);
     assert_eq!(ctrl.policy_mode, PolicyMode::Standard);
     assert_eq!(ctrl.previous_non_plan_mode, Some(PolicyMode::Standard));

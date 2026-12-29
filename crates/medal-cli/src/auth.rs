@@ -370,7 +370,7 @@ mod tests {
         // 宽松加载损坏 JSON 返回空与错误信息
         std::fs::write(&path, "{broken json").unwrap();
         let (fallback, load_err) = load_auth_store_lenient(&path);
-        assert!(fallback.providers.is_empty());
+        assert_eq!(fallback, AuthStore::default());
         assert!(load_err.is_some());
     }
 

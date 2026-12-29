@@ -4,9 +4,7 @@ use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use medal_core::{
-    CacheTtl, ContextBudget, PolicyRule, ProviderCapabilities, ReasoningEffort, ThinkingConfig,
-};
+use medal_core::{CacheTtl, ContextBudget, PolicyRule, ReasoningEffort, ThinkingConfig};
 use medal_protocol::PolicyMode;
 use medal_provider::{CatalogModelEntry, ModelCatalog, WireProtocol};
 use serde::{Deserialize, Serialize};
@@ -113,6 +111,15 @@ pub struct CustomModelConfig {
     /// 可选主动上下文压缩 Token 上限。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_compaction_trigger_tokens: Option<u64>,
+}
+
+impl CustomModelConfig {
+    pub(crate) fn matches_provider(&self, selected: Option<&str>) -> bool {
+        match (selected, self.provider.as_deref()) {
+            (Some(selected), Some(configured)) => selected.eq_ignore_ascii_case(configured.trim()),
+            _ => true,
+        }
+    }
 }
 
 /// 当前模型生效凭据的来源说明（用于横幅、`/config` 与 `/doctor` 脱敏展示）。
@@ -548,8 +555,9 @@ fn resolve_model_entry(
     let custom_model = proj
         .models
         .get(&model_id)
-        .cloned()
-        .or_else(|| glob.models.get(&model_id).cloned());
+        .or_else(|| glob.models.get(&model_id))
+        .filter(|model| model.matches_provider(provider_hint.as_deref()))
+        .cloned();
 
     let entry = build_effective_catalog_entry(
         catalog,
@@ -736,10 +744,7 @@ pub(crate) fn resolve_live_target(
         .or_else(|| proj.models.get(lookup_id))
         .or_else(|| glob.models.get(trimmed))
         .or_else(|| glob.models.get(lookup_id))
-        .filter(|model| match (provider, model.provider.as_deref()) {
-            (Some(selected), Some(configured)) => selected.eq_ignore_ascii_case(configured.trim()),
-            _ => true,
-        })
+        .filter(|model| model.matches_provider(provider))
         .cloned();
     let mut entry =
         build_effective_catalog_entry(catalog, provider_hint, lookup_id, custom_model.as_ref());
@@ -852,6 +857,7 @@ fn build_effective_catalog_entry(
     model_id: &str,
     custom: Option<&CustomModelConfig>,
 ) -> CatalogModelEntry {
+    let provider_hint = custom.and_then(|c| c.provider.as_deref()).or(provider_hint);
     let mut entry = if let Some(found) = catalog.lookup(provider_hint, model_id) {
         found.clone()
     } else {
@@ -874,6 +880,7 @@ fn build_effective_catalog_entry(
             }
             _ => WireProtocol::OpenAiChat,
         };
+        let template = provider_hint.and_then(|_| catalog.lookup(None, model_id));
         CatalogModelEntry {
             provider_id: inferred_provider.clone(),
             model_id: model_id.to_owned(),
@@ -881,11 +888,14 @@ fn build_effective_catalog_entry(
             protocol,
             base_url: None,
             env_vars: Vec::new(),
-            capabilities: ProviderCapabilities::default(),
-            preserve_reasoning_content: inferred_provider == "deepseek",
-            supports_temperature: protocol == WireProtocol::OpenAiChat,
-            pricing: None,
-            max_compaction_trigger_tokens: None,
+            capabilities: template.map(|e| e.capabilities.clone()).unwrap_or_default(),
+            preserve_reasoning_content: inferred_provider == "deepseek"
+                || template.is_some_and(|e| e.preserve_reasoning_content),
+            supports_temperature: template.map_or(protocol == WireProtocol::OpenAiChat, |e| {
+                e.supports_temperature
+            }),
+            pricing: template.and_then(|e| e.pricing),
+            max_compaction_trigger_tokens: template.and_then(|e| e.max_compaction_trigger_tokens),
         }
     };
 
@@ -939,18 +949,16 @@ pub(crate) fn resolve_api_key_with_source(
     auth: &AuthStore,
     env_lookup: &impl Fn(&str) -> Option<String>,
 ) -> (Option<String>, ApiKeySource) {
-    let lookup = |name: &str| env_lookup(name).filter(|v| !v.trim().is_empty());
-    if let Some(name) = configured_env {
-        return match lookup(name) {
-            Some(val) => (
-                Some(val.clone()),
-                ApiKeySource::EnvVar {
-                    var_name: name.to_owned(),
-                    masked: mask_api_key(&val),
-                },
-            ),
-            None => (None, ApiKeySource::Missing),
+    let lookup = |name: &str| {
+        let value = env_lookup(name).filter(|v| !v.trim().is_empty())?;
+        let source = ApiKeySource::EnvVar {
+            var_name: name.to_owned(),
+            masked: mask_api_key(&value),
         };
+        Some((Some(value), source))
+    };
+    if let Some(name) = configured_env {
+        return lookup(name).unwrap_or((None, ApiKeySource::Missing));
     }
 
     let endpoint = entry
@@ -974,6 +982,17 @@ pub(crate) fn resolve_api_key_with_source(
                 }
             },
         };
+        // 已明确保存无密钥的网关，不应再附加通用环境变量中的密钥。
+        if endpoint_allowed && key_trimmed.is_empty() && cred.base_url().is_some() {
+            return (
+                None,
+                if entry.protocol == WireProtocol::AnthropicMessages {
+                    ApiKeySource::Missing
+                } else {
+                    ApiKeySource::KeylessLocalGateway
+                },
+            );
+        }
         if endpoint_allowed && !key_trimmed.is_empty() {
             return (
                 Some(key_trimmed.to_owned()),
@@ -999,30 +1018,18 @@ pub(crate) fn resolve_api_key_with_source(
         "openai" | "anthropic" | "deepseek" => None,
         _ => {
             let name = crate::auth::env_var_for_provider(&norm_provider);
-            entry.env_vars.contains(&name).then_some(name)
+            let original = catalog_default_base.map(|url| url.trim_end_matches('/'));
+            (endpoint.is_some() && endpoint == original && entry.env_vars.contains(&name))
+                .then_some(name)
         }
     };
-    if let Some(var_name) = official_var
-        && let Some(val) = lookup(&var_name)
-    {
-        return (
-            Some(val.clone()),
-            ApiKeySource::EnvVar {
-                var_name,
-                masked: mask_api_key(&val),
-            },
-        );
-    }
-
     // 3. 通用回退环境变量。
-    if let Some(val) = lookup("MEDAL_API_KEY") {
-        return (
-            Some(val.clone()),
-            ApiKeySource::EnvVar {
-                var_name: "MEDAL_API_KEY".to_owned(),
-                masked: mask_api_key(&val),
-            },
-        );
+    if let Some(found) = official_var
+        .as_deref()
+        .and_then(lookup)
+        .or_else(|| lookup("MEDAL_API_KEY"))
+    {
+        return found;
     }
 
     // 4. 非 Anthropic 协议且命中自定义/本地网关时允许无密钥运行。
@@ -1250,6 +1257,39 @@ mod tests {
         assert_eq!(switched.api_key.as_deref(), Some("sk-openai"));
         assert_eq!(switched.thinking.effort, Some(ReasoningEffort::XHigh));
         assert_eq!(switched.budget.compaction_trigger_tokens(), 240_000);
+    }
+
+    #[test]
+    fn saved_keyless_gateway_and_changed_endpoints_do_not_inherit_secrets() {
+        let mut auth = AuthStore::new();
+        let url = "https://gateway.invalid/v1";
+        auth.insert(
+            "gateway",
+            crate::auth::StoredCredential::ApiKey {
+                key: String::new(),
+                base_url: Some(url.to_owned()),
+                protocol: Some(WireProtocol::OpenAiChat),
+            },
+        );
+        let mut entry = ModelCatalog::builtin()
+            .lookup(Some("openai"), "gpt-6.3-astra")
+            .unwrap()
+            .clone();
+        entry.provider_id = "gateway".into();
+        entry.base_url = Some(url.into());
+        entry.env_vars = vec!["GATEWAY_API_KEY".into()];
+        let lookup = |name: &str| {
+            matches!(name, "GATEWAY_API_KEY" | "MEDAL_API_KEY").then(|| "secret".to_owned())
+        };
+        assert_eq!(
+            resolve_api_key_with_source(None, &entry, Some(url), &auth, &lookup),
+            (None, ApiKeySource::KeylessLocalGateway)
+        );
+        entry.base_url = Some("https://other.invalid/v1".into());
+        let (key, _) = resolve_api_key_with_source(None, &entry, Some(url), &auth, &|name| {
+            (name == "GATEWAY_API_KEY").then(|| "secret".to_owned())
+        });
+        assert_eq!(key, None);
     }
 
     #[test]

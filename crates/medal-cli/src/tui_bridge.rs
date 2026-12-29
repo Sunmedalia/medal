@@ -168,6 +168,7 @@ pub(crate) struct BridgeCtx {
     pub(crate) bg_tx: mpsc::Sender<BackgroundResult>,
     pub(crate) probe_id: u64,
     pub(crate) catalog_syncing: bool,
+    pub(crate) gateway_refresh_pending: bool,
 }
 
 /// 启动富终端 Inline TUI 交互会话，统一驱动按键流、智能体事件流、异步索引与审批面板。
@@ -237,6 +238,7 @@ pub async fn run_tui_session(
         bg_tx,
         probe_id: 0,
         catalog_syncing: false,
+        gateway_refresh_pending: false,
     });
 
     let loop_res: Result<(), CliError> = async {
@@ -398,6 +400,11 @@ async fn handle_agent_event(event: AgentEvent, ctx: &mut BridgeCtx) -> Result<bo
 
     if is_forked {
         sync_transcript_from_branch(ctx).await?;
+    }
+
+    // 在下一条排队消息开始之前应用本轮期间收到的模型元数据。
+    if ctx.gateway_refresh_pending && !ctx.state.is_busy() && !ctx.state.compacting {
+        tui_ops::refresh_catalog_ui(ctx).await;
     }
 
     if should_refresh_snap {

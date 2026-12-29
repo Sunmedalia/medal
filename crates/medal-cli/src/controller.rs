@@ -631,17 +631,18 @@ impl SessionController {
     ) -> Result<(), CliError> {
         let mut glob = self.config_for_edit()?;
         let proto = protocol.unwrap_or(WireProtocol::OpenAiChat);
-        glob.models.insert(
-            model_id.to_owned(),
-            CustomModelConfig {
-                provider: Some(provider_id.to_owned()),
-                protocol: Some(proto),
-                base_url: base_url.map(str::to_owned),
-                preserve_reasoning_content: (provider_id == "deepseek").then_some(true),
-                ..CustomModelConfig::default()
-            },
-        );
-        self.save_setting("models", Some(model_id), &glob)?;
+        // URL 和协议跟随 auth.json。重复写入模型配置会让旧地址覆盖之后的登录修改。
+        // 保留已有模型的显式参数（包括非本程序写入的 TOML 字段）。
+        if !glob.models.contains_key(model_id) {
+            glob.models.insert(
+                model_id.to_owned(),
+                CustomModelConfig {
+                    provider: Some(provider_id.to_owned()),
+                    ..CustomModelConfig::default()
+                },
+            );
+            self.save_setting("models", Some(model_id), &glob)?;
+        }
         let template = self.catalog.lookup(None, model_id);
         self.catalog.insert(CatalogModelEntry {
             provider_id: provider_id.to_owned(),
@@ -1036,11 +1037,6 @@ impl SessionController {
             &self.auth_store,
             |k| std::env::var(k).ok(),
         )?;
-        if updated.catalog_entry.capabilities == active.capabilities
-            && updated.catalog_entry.pricing == active.pricing
-        {
-            return Ok(());
-        }
         let mut next = self.cfg.clone();
         next.catalog_entry.capabilities = updated.catalog_entry.capabilities;
         next.catalog_entry.pricing = updated.catalog_entry.pricing;
@@ -1049,6 +1045,9 @@ impl SessionController {
             updated.catalog_entry.preserve_reasoning_content;
         next.catalog_entry.max_compaction_trigger_tokens =
             updated.catalog_entry.max_compaction_trigger_tokens;
+        if next.catalog_entry == *active {
+            return Ok(());
+        }
         next.budget = updated.budget;
         next.max_tokens = updated.max_tokens;
         if !next.catalog_entry.capabilities.supports_thinking {

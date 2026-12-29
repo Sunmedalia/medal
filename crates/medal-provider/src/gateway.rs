@@ -541,7 +541,7 @@ mod tests {
         assert_eq!(entry.model_id, "origin/coder");
         assert_eq!(entry.protocol, WireProtocol::OpenAiChat);
         assert_eq!(entry.base_url.as_deref(), Some(url));
-        assert!(entry.env_vars.is_empty());
+        assert_eq!(entry.env_vars, Vec::<String>::new());
         assert_eq!(entry.capabilities.context_window, 64000);
         assert_eq!(entry.capabilities.max_output_tokens, 4096);
         assert!(!entry.capabilities.supports_thinking);
@@ -650,6 +650,6 @@ mod tests {
             probe_provider_connection(WireProtocol::OpenAiChat, "ollama", &not_found_url, None)
                 .await;
         assert!(res.ok, "{}", res.message);
-        assert!(res.discovered_models.is_empty());
+        assert_eq!(res.discovered_models, Vec::<CatalogModelEntry>::new());
     }
 }
