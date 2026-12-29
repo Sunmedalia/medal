@@ -48,6 +48,9 @@ pub struct FileConfig {
     /// 是否默认启用 OS 进程沙箱。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<bool>,
+    /// OS 进程沙箱细粒度安全与开发体验偏好（`[sandbox_policy]`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox_policy: Option<SandboxPolicyConfig>,
     /// 覆盖会话日志目录。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_dir: Option<PathBuf>,
@@ -75,6 +78,135 @@ pub struct FileConfig {
     /// 自定义模型覆盖映射（键为模型 ID，例如 `[models."my-local-qwen"]`）。
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub models: BTreeMap<String, CustomModelConfig>,
+}
+
+/// TOML `[sandbox_policy]` 配置节（控制 Git 写入、Loopback、开发缓存与环境变量脱敏）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct SandboxPolicyConfig {
+    /// 是否允许写入 `.git` 目录（默认 `false`；即使为 `true` 仍硬保护 `.git/hooks` 与 `.git/config`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_git_write: Option<bool>,
+    /// 阻断外网时是否放行本地回环 `127.0.0.1` / `::1`（macOS Seatbelt 生效，默认 `true`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_loopback: Option<bool>,
+    /// 是否自动开放宿主机已存在的构建缓存目录可写（Cargo/Go/npm/XDG，默认 `true`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_dev_caches: Option<bool>,
+    /// 是否自动清洗子进程继承的常见敏感密钥环境变量（默认 `true`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scrub_secrets: Option<bool>,
+    /// 除工作区与系统临时目录外额外允许写入的宿主机目录。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub extra_writable_paths: Vec<PathBuf>,
+    /// 显式保留透传给沙箱子进程的环境变量名白名单。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pass_env: Vec<String>,
+    /// 额外要求在沙箱子进程中脱敏移除的环境变量名。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub extra_scrub_env: Vec<String>,
+}
+
+/// 合并四级来源并受 `--sandbox read-only` 约束后的生效沙箱加固偏好。
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct SandboxPreferences {
+    /// 是否允许写入 `.git`（仍强制保护 `.git/hooks` 与 `.git/config`）。
+    pub allow_git_write: bool,
+    /// 阻断外网时是否允许访问本机回环（macOS Seatbelt 生效）。
+    pub allow_loopback: bool,
+    /// 是否将宿主机已存在的常见构建缓存目录加入可写白名单。
+    pub include_dev_caches: bool,
+    /// 是否自动脱敏常见敏感密钥环境变量。
+    pub scrub_secrets: bool,
+    /// 额外开放可写的宿主机目录。
+    pub extra_writable_paths: Vec<PathBuf>,
+    /// 允许透传给子进程的环境变量白名单。
+    pub pass_env: Vec<String>,
+    /// 额外要求脱敏移除的环境变量名。
+    pub extra_scrub_env: Vec<String>,
+}
+
+impl Default for SandboxPreferences {
+    fn default() -> Self {
+        Self {
+            allow_git_write: false,
+            allow_loopback: true,
+            include_dev_caches: true,
+            scrub_secrets: true,
+            extra_writable_paths: Vec::new(),
+            pass_env: Vec::new(),
+            extra_scrub_env: Vec::new(),
+        }
+    }
+}
+
+impl SandboxPreferences {
+    /// 按 `CLI read-only > 已信任项目 .medal.toml > 全局 config.toml > 默认值` 合并 `[sandbox_policy]`。
+    pub(crate) fn merge(
+        read_only: bool,
+        proj: Option<&SandboxPolicyConfig>,
+        glob: Option<&SandboxPolicyConfig>,
+    ) -> Self {
+        let def = Self::default();
+        let mut extra_writable_paths = Vec::new();
+        if !read_only {
+            for p in glob
+                .into_iter()
+                .flat_map(|g| g.extra_writable_paths.iter())
+                .chain(proj.into_iter().flat_map(|p| p.extra_writable_paths.iter()))
+            {
+                if !extra_writable_paths.contains(p) {
+                    extra_writable_paths.push(p.clone());
+                }
+            }
+        }
+        let mut pass_env = Vec::new();
+        for name in glob
+            .into_iter()
+            .flat_map(|g| g.pass_env.iter())
+            .chain(proj.into_iter().flat_map(|p| p.pass_env.iter()))
+        {
+            if !pass_env.contains(name) {
+                pass_env.push(name.clone());
+            }
+        }
+        let mut extra_scrub_env = Vec::new();
+        for name in glob
+            .into_iter()
+            .flat_map(|g| g.extra_scrub_env.iter())
+            .chain(proj.into_iter().flat_map(|p| p.extra_scrub_env.iter()))
+        {
+            if !extra_scrub_env.contains(name) {
+                extra_scrub_env.push(name.clone());
+            }
+        }
+
+        Self {
+            allow_git_write: !read_only
+                && proj
+                    .and_then(|s| s.allow_git_write)
+                    .or_else(|| glob.and_then(|s| s.allow_git_write))
+                    .unwrap_or(def.allow_git_write),
+            allow_loopback: proj
+                .and_then(|s| s.allow_loopback)
+                .or_else(|| glob.and_then(|s| s.allow_loopback))
+                .unwrap_or(def.allow_loopback),
+            include_dev_caches: !read_only
+                && proj
+                    .and_then(|s| s.include_dev_caches)
+                    .or_else(|| glob.and_then(|s| s.include_dev_caches))
+                    .unwrap_or(def.include_dev_caches),
+            scrub_secrets: proj
+                .and_then(|s| s.scrub_secrets)
+                .or_else(|| glob.and_then(|s| s.scrub_secrets))
+                .unwrap_or(def.scrub_secrets),
+            extra_writable_paths,
+            pass_env,
+            extra_scrub_env,
+        }
+    }
 }
 
 /// TOML `[tui]` 配置节（全屏启动、鼠标滚轮滚动、代码块行号与底部状态栏）。
@@ -304,6 +436,8 @@ pub struct ResolvedConfig {
     pub max_turn_steps: usize,
     /// 是否启用 OS 级沙箱。
     pub sandbox_enabled: bool,
+    /// 合并后的 OS 沙箱细粒度加固与实用化偏好设置。
+    pub sandbox_prefs: SandboxPreferences,
     /// 是否输出 ANSI 彩色样式。
     pub use_color: bool,
     /// 合并后的 TUI 全屏、滚动、行号与状态栏偏好设置。
@@ -584,6 +718,12 @@ pub fn resolve_config_with_auth(
         .or(glob.max_turn_steps)
         .unwrap_or(32)
         .max(1);
+    let read_only = matches!(cli.sandbox, Some(SandboxModeArg::ReadOnly));
+    let sandbox_prefs = SandboxPreferences::merge(
+        read_only,
+        proj.sandbox_policy.as_ref(),
+        glob.sandbox_policy.as_ref(),
+    );
     let tui = TuiPreferences::merge(cli.fullscreen, proj.tui.as_ref(), glob.tui.as_ref());
 
     Ok(ResolvedConfig {
@@ -601,7 +741,7 @@ pub fn resolve_config_with_auth(
         },
         trust_project_config: cli.trust_project_config,
         cli_base_url: cli.base_url.clone(),
-        read_only: matches!(cli.sandbox, Some(SandboxModeArg::ReadOnly)),
+        read_only,
         security,
         ephemeral: cli.ephemeral,
         load_project_memory: prompt_mem.load_project_memory,
@@ -623,6 +763,7 @@ pub fn resolve_config_with_auth(
         max_tokens,
         max_turn_steps,
         sandbox_enabled,
+        sandbox_prefs,
         use_color,
         tui,
     })

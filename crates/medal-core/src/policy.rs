@@ -354,6 +354,30 @@ impl ProtectedPathPolicy {
             case_insensitive: true,
         }
     }
+
+    /// 允许常规 `.git` 操作（如 `git commit` / `git checkout`）时的写入保护：
+    /// 保留 `.env`、私钥与 `.git/hooks`、`.git/config` 为不可绕过的 [`PolicyVerdict::HardDeny`]。
+    pub fn default_write_protection_allowing_git() -> Self {
+        Self {
+            patterns: vec![
+                ".env".to_owned(),
+                ".env.*".to_owned(),
+                "*.pem".to_owned(),
+                "*.key".to_owned(),
+                ".git/hooks".to_owned(),
+                ".git/hooks/*".to_owned(),
+                "*/.git/hooks".to_owned(),
+                "*/.git/hooks/*".to_owned(),
+                ".git/config".to_owned(),
+                "*/.git/config".to_owned(),
+                "id_rsa".to_owned(),
+                "id_ed25519".to_owned(),
+            ],
+            protect_reads: false,
+            hard_deny: true,
+            case_insensitive: true,
+        }
+    }
 }
 
 impl Policy for ProtectedPathPolicy {
@@ -934,12 +958,15 @@ fn extract_rel_and_name(path: &Path) -> (String, String) {
 }
 
 fn canonicalize_existing_or_ancestor(candidate: &Path) -> Option<PathBuf> {
+    const MAX_SYMLINK_HOPS: usize = 32;
+
     if let Ok(canon) = std::fs::canonicalize(candidate) {
         return Some(canon);
     }
 
     let mut cursor = candidate.to_path_buf();
     let mut trailing = Vec::new();
+    let mut symlink_hops = 0usize;
     loop {
         match std::fs::canonicalize(&cursor) {
             Ok(mut canon_ancestor) => {
@@ -949,6 +976,30 @@ fn canonicalize_existing_or_ancestor(candidate: &Path) -> Option<PathBuf> {
                 return Some(canon_ancestor);
             }
             Err(err) if err.kind() == ErrorKind::NotFound => {
+                // 悬空软链接会导致 `canonicalize` 返回 `NotFound`，必须用 `symlink_metadata`
+                // 识别并继续追踪其目标，封堵“工作区内悬空软链接指向 `.env`/`.git/hooks`”绕过。
+                if let Ok(meta) = std::fs::symlink_metadata(&cursor)
+                    && meta.file_type().is_symlink()
+                {
+                    symlink_hops += 1;
+                    if symlink_hops > MAX_SYMLINK_HOPS {
+                        return None;
+                    }
+                    let target = std::fs::read_link(&cursor).ok()?;
+                    let mut next = if target.is_absolute() {
+                        target
+                    } else {
+                        cursor
+                            .parent()
+                            .map_or_else(|| target.clone(), |parent| parent.join(&target))
+                    };
+                    for seg in trailing.drain(..).rev() {
+                        next.push(seg);
+                    }
+                    cursor = next;
+                    continue;
+                }
+
                 let last = cursor.components().next_back()?;
                 match last {
                     Component::Normal(seg) => trailing.push(seg.to_os_string()),
@@ -1239,6 +1290,94 @@ mod tests {
             }
         }
         let _ = &mut engine;
+    }
+
+    #[test]
+    fn protected_paths_blocks_dangling_symlinks_and_supports_git_write_variant() {
+        let engine = PolicyEngine::safe_defaults().with_mode(PolicyMode::DangerouslyBypassAll);
+        let write_spec = spec("write_file", CapabilityKind::FsWrite);
+
+        #[cfg(unix)]
+        {
+            // 悬空软链接绕过（目标文件尚未创建）与软链接环路防死循环
+            let ws_dangling = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(
+                ws_dangling.path().join(".env"),
+                ws_dangling.path().join("dangling_env.txt"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(
+                ws_dangling.path().join(".git/hooks/pre-commit"),
+                ws_dangling.path().join("dangling_hook"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(
+                ws_dangling.path().join("loop_b"),
+                ws_dangling.path().join("loop_a"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(
+                ws_dangling.path().join("loop_a"),
+                ws_dangling.path().join("loop_b"),
+            )
+            .unwrap();
+
+            for path in ["dangling_env.txt", "dangling_hook"] {
+                let pctx = PolicyContext {
+                    session_id: SessionId::new(),
+                    workspace_root: ws_dangling.path(),
+                    spec: &write_spec,
+                    input: &json!({ "path": path }),
+                    is_subagent: false,
+                    sandbox_enabled: true,
+                };
+                let eval = engine.evaluate(&pctx);
+                assert_eq!(eval.matched_policy, "protected-paths", "failed on {path}");
+                assert!(matches!(eval.decision, PolicyDecision::Deny { .. }));
+            }
+            // 自环不能死循环
+            let loop_ctx = PolicyContext {
+                session_id: SessionId::new(),
+                workspace_root: ws_dangling.path(),
+                spec: &write_spec,
+                input: &json!({ "path": "loop_a" }),
+                is_subagent: false,
+                sandbox_enabled: true,
+            };
+            let _ = engine.evaluate(&loop_ctx);
+        }
+
+        // 允许普通 .git 写入变体：放行 .git/COMMIT_EDITMSG，但仍硬拦截 .git/hooks 与 .git/config
+        let mut git_write_engine = PolicyEngine::new(PolicyConfig::allow_all())
+            .with_mode(PolicyMode::DangerouslyBypassAll);
+        git_write_engine.prepend_policy(Arc::new(
+            ProtectedPathPolicy::default_write_protection_allowing_git(),
+        ));
+        assert_eq!(
+            git_write_engine
+                .evaluate(&ctx(
+                    &write_spec,
+                    &json!({ "path": ".git/COMMIT_EDITMSG" }),
+                    false
+                ))
+                .decision,
+            PolicyDecision::Allow
+        );
+        for blocked in [
+            ".git/hooks/pre-commit",
+            "sub/.git/hooks/post-merge",
+            ".git/config",
+            ".env",
+        ] {
+            let eval =
+                git_write_engine.evaluate(&ctx(&write_spec, &json!({ "path": blocked }), false));
+            assert_eq!(
+                eval.matched_policy, "protected-paths",
+                "failed on {blocked}"
+            );
+            assert!(matches!(eval.decision, PolicyDecision::Deny { .. }));
+            assert!(!eval.bypassed);
+        }
     }
 
     #[test]

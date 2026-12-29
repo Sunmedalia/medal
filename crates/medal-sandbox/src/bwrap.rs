@@ -18,6 +18,7 @@ use async_trait::async_trait;
 use medal_core::{CommandOutput, CommandSpec, ExecutionSandbox, PathAccess, SandboxError};
 use tokio_util::sync::CancellationToken;
 
+use crate::env::{SandboxEnvPolicy, canonicalize_or_parent, default_denied_read_paths};
 use crate::path_guard::WorkspacePathGuard;
 
 /// 显式覆盖 Linux `bwrap` / `medal-bwrap` 二进制路径的环境变量名。
@@ -98,6 +99,7 @@ pub fn managed_bwrap_path(medal_home: &Path) -> PathBuf {
 
 /// [`BubblewrapSandbox`] 的策略配置。
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct BubblewrapConfig {
     /// `bwrap` 可执行文件路径（默认 `"bwrap"`，由 `PATH` 解析或手动指定绝对路径）。
     pub bwrap_path: PathBuf,
@@ -107,6 +109,12 @@ pub struct BubblewrapConfig {
     pub extra_read_only_paths: Vec<PathBuf>,
     /// 工作区内部重新以只读覆盖的敏感子路径（默认保护 `.git`）。
     pub protected_read_only_subpaths: Vec<PathBuf>,
+    /// 拒绝子进程读取的宿主机敏感路径（目录通过 `--tmpfs` 遮蔽，文件通过 `--ro-bind /dev/null` 遮蔽）。
+    pub denied_read_paths: Vec<PathBuf>,
+    /// 是否自动附加默认敏感凭据目录遮蔽清单（默认 `true`）。
+    pub deny_default_secret_reads: bool,
+    /// 子进程环境变量脱敏策略（默认移除常见 API Key 与凭据环境变量）。
+    pub env_policy: SandboxEnvPolicy,
     /// 是否隔离 PID 命名空间并挂载独立 `/proc`。
     pub unshare_pid: bool,
     /// 是否随父进程退出自动销毁沙箱子进程树。
@@ -133,6 +141,9 @@ impl Default for BubblewrapConfig {
             extra_writable_paths: paths,
             extra_read_only_paths: Vec::new(),
             protected_read_only_subpaths: vec![PathBuf::from(".git")],
+            denied_read_paths: Vec::new(),
+            deny_default_secret_reads: true,
+            env_policy: SandboxEnvPolicy::default(),
             unshare_pid: true,
             die_with_parent: true,
             new_session: true,
@@ -180,6 +191,24 @@ impl BubblewrapSandbox {
                 config.protected_read_only_subpaths.push(ro_root.clone());
             }
         }
+        let canon_ws = guard.canonical_root();
+        let mut denied_reads = Vec::new();
+        let extra_denied = std::mem::take(&mut config.denied_read_paths);
+        let default_denied = if config.deny_default_secret_reads {
+            default_denied_read_paths(canon_ws)
+        } else {
+            Vec::new()
+        };
+        for raw in default_denied.into_iter().chain(extra_denied) {
+            let resolved = canonicalize_or_parent(&raw);
+            if resolved.starts_with(canon_ws) || canon_ws.starts_with(&resolved) {
+                continue;
+            }
+            if !denied_reads.contains(&resolved) {
+                denied_reads.push(resolved);
+            }
+        }
+        config.denied_read_paths = denied_reads;
         Ok(Self { guard, config })
     }
 
@@ -466,7 +495,41 @@ pub fn build_bwrap_args(
     spec: &CommandSpec,
     allow_network: bool,
 ) -> Vec<OsString> {
-    let mut args = Vec::with_capacity(32 + spec.args.len() + spec.env.len() * 3);
+    build_bwrap_args_with_hardening(
+        workspace_root,
+        cwd,
+        extra_writable,
+        protected_read_only,
+        &[],
+        &[],
+        &[],
+        config,
+        spec,
+        allow_network,
+    )
+}
+
+/// 纯函数：在 [`build_bwrap_args`] 基础上叠加敏感目录 `--tmpfs` 遮蔽、敏感文件 `/dev/null` 遮蔽与 `--unsetenv` 脱敏。
+#[allow(clippy::too_many_arguments)]
+pub fn build_bwrap_args_with_hardening(
+    workspace_root: &Path,
+    cwd: &Path,
+    extra_writable: &[PathBuf],
+    protected_read_only: &[PathBuf],
+    denied_read_dirs: &[PathBuf],
+    denied_read_files: &[PathBuf],
+    unset_env_keys: &[String],
+    config: &BubblewrapConfig,
+    spec: &CommandSpec,
+    allow_network: bool,
+) -> Vec<OsString> {
+    let mut args = Vec::with_capacity(
+        32 + spec.args.len()
+            + spec.env.len() * 3
+            + denied_read_dirs.len() * 2
+            + denied_read_files.len() * 3
+            + unset_env_keys.len() * 2,
+    );
 
     args.extend([
         OsString::from("--ro-bind"),
@@ -509,7 +572,23 @@ pub fn build_bwrap_args(
         args.extend([OsString::from("--ro-bind"), os.clone(), os]);
     }
 
+    // 敏感凭据遮蔽放在所有读写/只读挂载之后，确保即便紧邻缓存目录也绝对不可读。
+    for dir in denied_read_dirs {
+        args.extend([OsString::from("--tmpfs"), dir.as_os_str().to_os_string()]);
+    }
+    for file in denied_read_files {
+        args.extend([
+            OsString::from("--ro-bind"),
+            OsString::from("/dev/null"),
+            file.as_os_str().to_os_string(),
+        ]);
+    }
+
     args.extend([OsString::from("--chdir"), cwd.as_os_str().to_os_string()]);
+
+    for key in unset_env_keys {
+        args.extend([OsString::from("--unsetenv"), OsString::from(key)]);
+    }
 
     for (k, v) in &spec.env {
         args.extend([
@@ -606,12 +685,28 @@ impl BubblewrapSandbox {
             .filter(|p| p.exists())
             .cloned()
             .collect();
+        let mut denied_dirs = Vec::new();
+        let mut denied_files = Vec::new();
+        for path in &self.config.denied_read_paths {
+            if let Ok(meta) = std::fs::metadata(path) {
+                if meta.is_dir() {
+                    denied_dirs.push(path.clone());
+                } else if meta.is_file() {
+                    denied_files.push(path.clone());
+                }
+            }
+        }
+        let unset_env_keys =
+            crate::env::collect_current_scrubbed_env_keys(&self.config.env_policy, &spec.env);
 
-        let args = build_bwrap_args(
+        let args = build_bwrap_args_with_hardening(
             self.guard.canonical_root(),
             &safe_cwd,
             &existing_extra,
             &existing_protected,
+            &denied_dirs,
+            &denied_files,
+            &unset_env_keys,
             &self.config,
             spec,
             allow_network,
@@ -619,6 +714,9 @@ impl BubblewrapSandbox {
 
         let mut cmd = tokio::process::Command::new(&self.config.bwrap_path);
         cmd.args(&args);
+        for key in &unset_env_keys {
+            cmd.env_remove(key);
+        }
         Ok(cmd)
     }
 }
@@ -996,6 +1094,84 @@ mod tests {
                 detail: "Exec format error".to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn bwrap_hardening_masks_secret_dirs_files_and_unsets_env_after_rw_mounts() {
+        let ws = Path::new("/workspace/repo");
+        let extra = vec![
+            PathBuf::from("/tmp"),
+            PathBuf::from("/home/u/.cargo/registry"),
+        ];
+        let protected = vec![
+            PathBuf::from("/workspace/repo/.git/hooks"),
+            PathBuf::from("/workspace/repo/.git/config"),
+        ];
+        let denied_dirs = vec![PathBuf::from("/home/u/.ssh"), PathBuf::from("/home/u/.aws")];
+        let denied_files = vec![
+            PathBuf::from("/home/u/.medal/auth.json"),
+            PathBuf::from("/home/u/.cargo/credentials.toml"),
+        ];
+        let unset_env = vec![
+            "ANTHROPIC_API_KEY".to_owned(),
+            "AWS_SECRET_ACCESS_KEY".to_owned(),
+        ];
+        let mut env = BTreeMap::new();
+        env.insert("SAFE_VAR".to_owned(), "1".to_owned());
+        let spec = CommandSpec {
+            program: "/bin/sh".to_owned(),
+            args: vec!["-c".to_owned(), "true".to_owned()],
+            cwd: ws.to_path_buf(),
+            env,
+            timeout: Duration::from_secs(5),
+            allow_network: false,
+        };
+        let cfg = BubblewrapConfig::default();
+
+        let args: Vec<String> = build_bwrap_args_with_hardening(
+            ws,
+            ws,
+            &extra,
+            &protected,
+            &denied_dirs,
+            &denied_files,
+            &unset_env,
+            &cfg,
+            &spec,
+            false,
+        )
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+
+        assert!(args.contains(&"--unshare-net".to_owned()));
+        let rw_pos = find_subsequence(
+            &args,
+            &[
+                "--bind",
+                "/home/u/.cargo/registry",
+                "/home/u/.cargo/registry",
+            ],
+        )
+        .unwrap();
+        let ssh_pos = find_subsequence(&args, &["--tmpfs", "/home/u/.ssh"]).unwrap();
+        let auth_pos = find_subsequence(
+            &args,
+            &["--ro-bind", "/dev/null", "/home/u/.medal/auth.json"],
+        )
+        .unwrap();
+        let cargo_cred_pos = find_subsequence(
+            &args,
+            &["--ro-bind", "/dev/null", "/home/u/.cargo/credentials.toml"],
+        )
+        .unwrap();
+        assert!(ssh_pos > rw_pos);
+        assert!(auth_pos > rw_pos);
+        assert!(cargo_cred_pos > rw_pos);
+
+        let unset_pos = find_subsequence(&args, &["--unsetenv", "ANTHROPIC_API_KEY"]).unwrap();
+        let set_pos = find_subsequence(&args, &["--setenv", "SAFE_VAR", "1"]).unwrap();
+        assert!(unset_pos < set_pos);
     }
 
     #[cfg(not(target_os = "linux"))]
