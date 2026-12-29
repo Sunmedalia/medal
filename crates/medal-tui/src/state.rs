@@ -1570,6 +1570,10 @@ impl TuiState {
         width: u16,
         actions: &mut Vec<TuiAction>,
     ) {
+        self.flush_pending_thinking(width);
+        self.flush_pending_markdown(width);
+        let cid = call_id.to_string();
+        self.turn.streaming_tool_calls.retain(|c| c.call_id != cid);
         let req = PendingApproval {
             turn_id,
             call_id,
@@ -1647,7 +1651,11 @@ impl TuiState {
         output: Option<String>,
         width: u16,
     ) {
+        // 拒绝/拦截/非法入参/未知工具可能跳过 ToolStarted 直达 ToolFinished：此处兜底落盘并清掉流式准备态
+        self.flush_pending_thinking(width);
+        self.flush_pending_markdown(width);
         let cid = call_id.to_string();
+        self.turn.streaming_tool_calls.retain(|c| c.call_id != cid);
         let removed = self
             .turn
             .active_tools
@@ -4782,5 +4790,85 @@ mod tests {
         );
         assert_eq!(acts, vec![TuiAction::SetMouseCapture(false)]);
         assert!(st.is_fullscreen());
+    }
+
+    #[test]
+    fn denied_or_blocked_tool_clears_streaming_call_and_preserves_markdown_order() {
+        let mut st = test_state();
+        let tid = TurnId::new();
+        let cid = ToolCallId::new("call_denied").unwrap();
+        st.apply_agent_event(AgentEvent::TurnStarted { turn_id: tid }, 80);
+        st.apply_agent_event(
+            AgentEvent::ModelTextDelta {
+                turn_id: tid,
+                delta: "Before tool.".to_owned(),
+            },
+            80,
+        );
+        st.apply_agent_event(
+            AgentEvent::ModelToolCallDelta {
+                turn_id: tid,
+                call_id: cid.clone(),
+                name: Some("shell_exec".to_owned()),
+                args_delta: r#"{"command":"rm -rf tmp"}"#.to_owned(),
+            },
+            80,
+        );
+        assert_eq!(st.turn.phase(st.turn_pending), TurnPhase::PreparingTool);
+
+        // 审批弹窗弹出即应落盘前文并清理流式 Preparing 状态
+        st.apply_agent_event(
+            AgentEvent::ApprovalRequested {
+                turn_id: tid,
+                call_id: cid.clone(),
+                tool_name: "shell_exec".to_owned(),
+                input: json!({"command": "rm -rf tmp"}),
+                capability: CapabilityKind::ProcessExec,
+                reason: "confirm".to_owned(),
+            },
+            80,
+        );
+        assert!(st.turn.streaming_tool_calls.is_empty());
+
+        // 未经 ToolStarted 直接 ToolFinished（如策略拒绝或非法 JSON）也必须保持干净且顺序正确
+        let cid2 = ToolCallId::new("call_blocked").unwrap();
+        st.apply_agent_event(
+            AgentEvent::ModelTextDelta {
+                turn_id: tid,
+                delta: "Second step text.".to_owned(),
+            },
+            80,
+        );
+        st.apply_agent_event(
+            AgentEvent::ModelToolCallDelta {
+                turn_id: tid,
+                call_id: cid2.clone(),
+                name: Some("unknown_tool".to_owned()),
+                args_delta: "{bad".to_owned(),
+            },
+            80,
+        );
+        st.apply_agent_event(
+            AgentEvent::ToolFinished {
+                turn_id: tid,
+                call_id: cid2,
+                tool_name: "unknown_tool".to_owned(),
+                is_error: true,
+                output_preview: "unknown tool".to_owned(),
+                output: Some("unknown tool".to_owned()),
+            },
+            80,
+        );
+        assert!(st.turn.streaming_tool_calls.is_empty());
+        assert_eq!(st.turn.phase(st.turn_pending), TurnPhase::Connecting);
+        // 后续步骤文本不得拼接到工具之前的 Markdown 中
+        st.apply_agent_event(
+            AgentEvent::ModelTextDelta {
+                turn_id: tid,
+                delta: "After block.".to_owned(),
+            },
+            80,
+        );
+        assert_eq!(st.turn.markdown.full_markdown(), "After block.");
     }
 }

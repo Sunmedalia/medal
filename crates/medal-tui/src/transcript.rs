@@ -19,6 +19,8 @@ use crate::wrap::{truncate_str_to_width, wrap_line};
 const MAX_INLINE_DIFF_LINES: usize = 24;
 const MAX_INLINE_TOOL_OUTPUT_LINES: usize = 6;
 const MAX_EXPANDED_INPUT_LINES: usize = 120;
+const MAX_EXPANDED_INPUT_LINE_BYTES: usize = 2048;
+const MAX_PRETTY_JSON_BYTES: usize = 24 * 1024;
 
 /// `Ctrl+O` 全屏详情查看器的条目分类过滤模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -755,12 +757,59 @@ pub(crate) fn render_tool_input_details(
         "write_file" => render_write_input_details(out, input, has_output, width, theme),
         _ => {
             if input.as_object().is_none_or(|m| !m.is_empty()) {
-                let pretty =
-                    serde_json::to_string_pretty(input).unwrap_or_else(|_| input.to_string());
+                let (pretty, json_truncated) = format_bounded_pretty_json(input);
                 push_capped_input_lines(out, &pretty, 60, "JSON", theme.tool_meta, width, theme);
+                if json_truncated {
+                    push_input_line(
+                        out,
+                        "… (large JSON input truncated)",
+                        theme.dim,
+                        width,
+                        theme,
+                    );
+                }
             }
         }
     }
+}
+
+struct BoundedJsonWriter {
+    buf: Vec<u8>,
+    limit: usize,
+    truncated: bool,
+}
+
+impl std::io::Write for BoundedJsonWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let rem = self.limit.saturating_sub(self.buf.len());
+        if rem == 0 {
+            self.truncated = true;
+            return Err(std::io::Error::other("bounded json limit reached"));
+        }
+        let take = data.len().min(rem);
+        self.buf.extend_from_slice(&data[..take]);
+        if take < data.len() {
+            self.truncated = true;
+            return Err(std::io::Error::other("bounded json limit reached"));
+        }
+        Ok(take)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn format_bounded_pretty_json(input: &Value) -> (String, bool) {
+    let mut writer = BoundedJsonWriter {
+        buf: Vec::with_capacity(1024),
+        limit: MAX_PRETTY_JSON_BYTES,
+        truncated: false,
+    };
+    let _ = serde_json::to_writer_pretty(&mut writer, input);
+    let truncated = writer.truncated;
+    let text = String::from_utf8_lossy(&writer.buf).into_owned();
+    (text, truncated)
 }
 
 fn push_input_line(
@@ -772,7 +821,16 @@ fn push_input_line(
 ) {
     use ratatui::text::{Line, Span};
     let rail = Span::styled("  │ ", theme.dim);
-    let safe = escape_untrusted_text(text);
+    let capped = if text.len() > MAX_EXPANDED_INPUT_LINE_BYTES {
+        let mut end = MAX_EXPANDED_INPUT_LINE_BYTES;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}…", &text[..end])
+    } else {
+        text.to_owned()
+    };
+    let safe = escape_untrusted_text(&capped);
     out.extend(wrap_line(
         &Line::from(Span::styled(safe, style)),
         width,
@@ -790,14 +848,20 @@ fn push_capped_input_lines(
     width: u16,
     theme: &ThemePalette,
 ) {
-    let lines: Vec<&str> = text.lines().collect();
-    for line in lines.iter().take(max_lines) {
-        push_input_line(out, line, style, width, theme);
+    let mut shown = 0usize;
+    let mut extra = 0usize;
+    for line in text.lines() {
+        if shown < max_lines {
+            push_input_line(out, line, style, width, theme);
+            shown += 1;
+        } else {
+            extra += 1;
+        }
     }
-    if lines.len() > max_lines {
+    if extra > 0 {
         push_input_line(
             out,
-            &format!("… +{} more {kind_label} line(s)", lines.len() - max_lines),
+            &format!("… +{extra} more {kind_label} line(s)"),
             theme.dim,
             width,
             theme,

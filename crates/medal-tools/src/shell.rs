@@ -114,8 +114,8 @@ impl TypedTool for ShellExecTool {
             let forwarder = Arc::clone(&forwarder);
             Arc::new(move |is_stderr, chunk| forwarder.push_chunk(is_stderr, chunk))
         };
-        // 尾沿刷新看门狗：避免短时间内被节流的最新一行在后续长时间静默阶段滞留不发
-        let flusher = {
+        // 尾沿刷新看门狗：使用 RAII AbortOnDrop 守护，即使外层 Future 被取消 drop 也必定终止任务并释放通道
+        let _flusher = AbortOnDrop({
             let forwarder = Arc::clone(&forwarder);
             tokio::spawn(async move {
                 let mut interval = tokio::time::interval(PROGRESS_EMIT_INTERVAL);
@@ -125,9 +125,9 @@ impl TypedTool for ShellExecTool {
                     forwarder.flush_if_due();
                 }
             })
-        };
+        });
 
-        let exec_res = ctx
+        let output = ctx
             .sandbox
             .exec_streaming(
                 CommandSpec {
@@ -141,9 +141,8 @@ impl TypedTool for ShellExecTool {
                 ctx.cancel,
                 on_chunk,
             )
-            .await;
-        flusher.abort();
-        let output = exec_res.map_err(|err| map_sandbox_err(&err))?;
+            .await
+            .map_err(|err| map_sandbox_err(&err))?;
 
         if output.timed_out {
             // 超时后保留已捕获的部分 stdout/stderr 反馈给模型，帮助定位卡死点
@@ -192,6 +191,14 @@ fn format_command_output(exit_code: Option<i32>, stdout: &str, stderr: &str) -> 
         let _ = writeln!(out, "--- stderr ---\n{}", stderr.trim_end());
     }
     out.trim_end().to_owned()
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 #[derive(Debug, Default)]

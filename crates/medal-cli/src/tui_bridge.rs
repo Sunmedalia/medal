@@ -322,7 +322,11 @@ impl FramePacer {
         if delta_ms == 0 {
             return false;
         }
-        self.last_clock = now;
+        // 仅按已消费的整毫秒推进基准时间，保留亚毫秒余数，避免高频流式事件造成墙钟漂移与跳帧
+        self.last_clock = self
+            .last_clock
+            .checked_add(Duration::from_millis(delta_ms))
+            .unwrap_or(now);
         state.advance_clock(delta_ms)
     }
 

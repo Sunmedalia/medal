@@ -1255,12 +1255,27 @@ fn append_live_tools(
             let rail = Span::styled("  │ ", theme.dim);
             let mut visual_budget = 24usize;
             let mut truncated = false;
+            let col_budget = usize::from(body_w.max(8));
             for line in call.args_buf.lines() {
                 if visual_budget == 0 {
                     truncated = true;
                     break;
                 }
-                let safe = escape_untrusted_text(line);
+                // 预裁剪超长单行压缩 JSON，避免每帧对 64KB 单行做全量转义与折行
+                let byte_cap = visual_budget
+                    .saturating_add(1)
+                    .saturating_mul(col_budget)
+                    .saturating_mul(2);
+                let (slice, was_clipped) = if line.len() > byte_cap {
+                    let mut end = byte_cap;
+                    while end > 0 && !line.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    (&line[..end], true)
+                } else {
+                    (line, false)
+                };
+                let safe = escape_untrusted_text(slice);
                 let wrapped = wrap_line(
                     &Line::from(Span::styled(safe, theme.tool_meta)),
                     body_w,
@@ -1274,6 +1289,10 @@ fn append_live_tools(
                 }
                 visual_budget -= wrapped.len();
                 out.extend(wrapped);
+                if was_clipped {
+                    truncated = true;
+                    break;
+                }
             }
             if truncated {
                 out.push(Line::from(vec![
