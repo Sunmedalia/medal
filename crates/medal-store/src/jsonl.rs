@@ -369,7 +369,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let store = JsonlSessionStore::new(dir.path().join("nonexistent"));
 
-        assert!(store.list_sessions().await.unwrap().is_empty());
+        assert_eq!(store.list_sessions().await.unwrap(), Vec::new());
         assert!(matches!(
             store.load_entries(&SessionId::new()).await,
             Err(StoreError::SessionNotFound(_))

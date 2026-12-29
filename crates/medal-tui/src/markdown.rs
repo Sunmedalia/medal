@@ -1056,8 +1056,8 @@ mod tests {
 
         stream.push_delta("# Title\n\nFirst paragraph");
         let lines1 = stream.take_committed_lines(60, &theme);
-        assert!(!lines1.is_empty());
-        assert!(!stream.active_tail_lines(60, &theme).is_empty());
+        assert_ne!(lines1, Vec::new());
+        assert_ne!(stream.active_tail_lines(60, &theme), Vec::new());
 
         stream.push_delta(" continued.\n\n```rust\nlet x = 42;\n```\n\n");
         let lines2 = stream.take_committed_lines(60, &theme);
@@ -1065,7 +1065,7 @@ mod tests {
 
         let (full, rest) = stream.finish(60, &theme);
         assert!(full.contains("let x = 42;"));
-        assert!(rest.is_empty());
+        assert_eq!(rest, Vec::new());
     }
 
     #[test]

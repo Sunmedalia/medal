@@ -1572,7 +1572,7 @@ mod tests {
     #[test]
     fn keybindings_steer_followup_approval_and_fullscreen_viewer_work_end_to_end() {
         let mut state = test_state();
-        assert!(!state.take_pending_scrollback().is_empty());
+        assert_ne!(state.take_pending_scrollback(), Vec::new());
 
         // 1. Shift+Tab 循环切换模式
         let actions = state.handle_key(
@@ -1601,7 +1601,7 @@ mod tests {
             state.handle_key(key(KeyCode::Char(c)), 100, 30);
         }
         let queue_act = state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT), 100, 30);
-        assert!(queue_act.is_empty());
+        assert_eq!(queue_act, Vec::new());
         assert_eq!(state.follow_up_queue.len(), 1);
 
         // 3. 审批请求队列与 edit_file Diff 预览渲染
@@ -1680,8 +1680,8 @@ mod tests {
         let mut state = test_state();
         state.config.read_only = true;
         let acts = state.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT), 80, 24);
-        assert!(acts.is_empty());
-        assert!(!state.take_pending_scrollback().is_empty());
+        assert_eq!(acts, Vec::new());
+        assert_ne!(state.take_pending_scrollback(), Vec::new());
     }
 
     #[test]
@@ -1761,9 +1761,9 @@ mod tests {
             },
             100,
         );
-        assert!(follow.is_empty());
+        assert_eq!(follow, Vec::new());
         assert!(state.overlay.is_none());
-        assert!(state.follow_up_queue.is_empty());
+        assert_eq!(state.follow_up_queue, VecDeque::new());
 
         // Ctrl+C 也应关闭 ModelPicker 浮窗
         state.apply_tui_event(TuiEvent::OpenModelPicker, 100);
@@ -1773,7 +1773,7 @@ mod tests {
             100,
             30,
         );
-        assert!(close_acts.is_empty());
+        assert_eq!(close_acts, Vec::new());
         assert!(state.overlay.is_none());
     }
 
@@ -1786,7 +1786,7 @@ mod tests {
         for c in "line1\\".chars() {
             state.handle_key(key(KeyCode::Char(c)), 100, 30);
         }
-        assert!(state.handle_key(key(KeyCode::Enter), 100, 30).is_empty());
+        assert_eq!(state.handle_key(key(KeyCode::Enter), 100, 30), Vec::new());
         for c in "line2".chars() {
             state.handle_key(key(KeyCode::Char(c)), 100, 30);
         }
@@ -1818,7 +1818,7 @@ mod tests {
             }]),
             100,
         );
-        assert!(state.take_pending_scrollback().is_empty());
+        assert_eq!(state.take_pending_scrollback(), Vec::new());
         assert_eq!(state.transcript.entries().len(), 2);
         assert!(matches!(
             state.transcript.entries()[0],
@@ -1874,9 +1874,9 @@ mod tests {
         assert!(first.contains("cwd: \"src\""));
         assert!(first.contains("PgUp/PgDn"));
         assert!(!first.contains("LAST"));
-        assert!(state.handle_key(key(KeyCode::PageDown), 32, 20).is_empty());
+        assert_eq!(state.handle_key(key(KeyCode::PageDown), 32, 20), Vec::new());
         assert!(render(&state).contains("| echo LAST"));
-        assert!(state.handle_key(key(KeyCode::PageUp), 32, 20).is_empty());
+        assert_eq!(state.handle_key(key(KeyCode::PageUp), 32, 20), Vec::new());
         assert_eq!(render(&state), first);
         state.handle_key(key(KeyCode::PageDown), 32, 20);
         state.handle_key(key(KeyCode::Char('n')), 32, 20);
@@ -2050,23 +2050,21 @@ mod tests {
         assert!(matches!(state.overlay, Some(ActiveOverlay::Approval(_))));
 
         // Ctrl/Alt 修饰单字母不得误触审批决策
-        assert!(
-            state
-                .handle_key(
-                    KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
-                    100,
-                    30
-                )
-                .is_empty()
+        assert_eq!(
+            state.handle_key(
+                KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+                100,
+                30
+            ),
+            Vec::new(),
         );
-        assert!(
-            state
-                .handle_key(
-                    KeyEvent::new(KeyCode::Char('n'), KeyModifiers::ALT),
-                    100,
-                    30
-                )
-                .is_empty()
+        assert_eq!(
+            state.handle_key(
+                KeyEvent::new(KeyCode::Char('n'), KeyModifiers::ALT),
+                100,
+                30
+            ),
+            Vec::new(),
         );
         assert!(matches!(state.overlay, Some(ActiveOverlay::Approval(_))));
 

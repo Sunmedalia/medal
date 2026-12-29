@@ -394,7 +394,7 @@ mod tests {
 
         let bare = Cli::try_parse_from(["medal"]).unwrap();
         assert!(bare.command.is_none());
-        assert!(bare.prompt.is_empty());
+        assert_eq!(bare.prompt, Vec::<String>::new());
 
         let pos = Cli::try_parse_from(["medal", "fix", "failing", "tests"]).unwrap();
         assert!(pos.command.is_none());
