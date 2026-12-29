@@ -23,6 +23,16 @@ impl NoopSandbox {
             guard: WorkspacePathGuard::new(workspace_root)?,
         })
     }
+
+    /// 构造附带额外只读白名单根目录（如 `spill_dir`）的 [`NoopSandbox`]。
+    pub fn with_read_only_roots(
+        workspace_root: impl AsRef<Path>,
+        roots: impl IntoIterator<Item = PathBuf>,
+    ) -> Result<Self, SandboxError> {
+        Ok(Self {
+            guard: WorkspacePathGuard::new(workspace_root)?.with_read_only_roots(roots),
+        })
+    }
 }
 
 #[async_trait]

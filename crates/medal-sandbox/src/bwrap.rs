@@ -26,6 +26,8 @@ pub struct BubblewrapConfig {
     pub bwrap_path: PathBuf,
     /// 除工作区外额外开放挂载为可写的宿主机目录（默认包含 `/tmp` 等系统临时目录）。
     pub extra_writable_paths: Vec<PathBuf>,
+    /// 工作区外允许工具只读访问的额外根目录（如会话工具截断输出落盘目录 `spill_dir`）。
+    pub extra_read_only_paths: Vec<PathBuf>,
     /// 工作区内部重新以只读覆盖的敏感子路径（默认保护 `.git`）。
     pub protected_read_only_subpaths: Vec<PathBuf>,
     /// 是否隔离 PID 命名空间并挂载独立 `/proc`。
@@ -52,6 +54,7 @@ impl Default for BubblewrapConfig {
         Self {
             bwrap_path: PathBuf::from("bwrap"),
             extra_writable_paths: paths,
+            extra_read_only_paths: Vec::new(),
             protected_read_only_subpaths: vec![PathBuf::from(".git")],
             unshare_pid: true,
             die_with_parent: true,
@@ -74,7 +77,8 @@ impl BubblewrapSandbox {
         workspace_root: impl AsRef<Path>,
         mut config: BubblewrapConfig,
     ) -> Result<Self, SandboxError> {
-        let guard = WorkspacePathGuard::new(workspace_root)?;
+        let guard = WorkspacePathGuard::new(workspace_root)?
+            .with_read_only_roots(config.extra_read_only_paths.clone());
         config.extra_writable_paths = config
             .extra_writable_paths
             .into_iter()

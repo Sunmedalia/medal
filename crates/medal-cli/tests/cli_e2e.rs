@@ -11,7 +11,7 @@ use futures::stream;
 use medal_cli::cli::Cli;
 use medal_cli::config::resolve_config;
 use medal_cli::render::{TerminalRenderer, Theme};
-use medal_cli::repl::{ApprovalHandler, run_oneshot};
+use medal_cli::repl::{ApprovalHandler, drive_turn_rendered, run_oneshot};
 use medal_cli::wiring::spawn_wired_session;
 use medal_core::{
     BoxStream, ModelProvider, ModelRequest, ModelStreamEvent, ProviderCapabilities, ProviderError,
@@ -437,6 +437,8 @@ async fn oneshot_wiring_exercises_all_seven_tools_and_policy_guardrails() -> Tes
             "edit_file",
             "glob",
             "grep",
+            "list_dir",
+            "multi_edit",
             "read_file",
             "shell_exec",
             "spawn_subagent",
@@ -479,5 +481,276 @@ async fn oneshot_wiring_exercises_all_seven_tools_and_policy_guardrails() -> Tes
     assert!(approval_calls.contains(&"c11_sub"));
     assert!(!approval_calls.contains(&"c9_git"));
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn default_workspace_context_and_live_memory_reload_apply_without_new_session() -> TestResult
+{
+    let ws = tempdir()?;
+    let sess_dir = tempdir()?;
+    let medal_home = tempdir()?;
+    std::fs::create_dir_all(ws.path().join(".git"))?;
+    std::fs::write(ws.path().join(".git/HEAD"), "ref: refs/heads/phase1-test\n")?;
+    std::fs::write(ws.path().join("MEDAL.md"), "Rule V1: keep tests green.")?;
+
+    let cli = Cli::try_parse_from([
+        "medal",
+        "-C",
+        ws.path().to_str().ok_or("non-utf8 ws")?,
+        "--session-dir",
+        sess_dir.path().to_str().ok_or("non-utf8 sess")?,
+        "--model",
+        "claude-sonnet-5-6",
+        "--no-sandbox",
+    ])?;
+    let mut cfg = resolve_config(&cli, None, None, &ModelCatalog::builtin(), false, |k| {
+        (k == "ANTHROPIC_API_KEY").then(|| "sk-test".to_owned())
+    })?;
+    cfg.medal_home = medal_home.path().to_path_buf();
+
+    let provider = Arc::new(ScriptedCliProvider::new(vec![
+        text_step("turn 1 ok"),
+        text_step("turn 2 ok"),
+    ]));
+    let wired = spawn_wired_session(&cfg, provider.clone(), None, None).await?;
+    let mut ctrl = medal_cli::controller::SessionController::new(
+        wired,
+        cfg.clone(),
+        None,
+        None,
+        ModelCatalog::builtin(),
+    );
+
+    let mut out_buf = Vec::new();
+    let mut renderer =
+        TerminalRenderer::new(&mut out_buf, Theme::new(false), cfg.catalog_entry.pricing);
+    ctrl.wired.handle.prompt("first turn").await?;
+    let _ = drive_turn_rendered(
+        &ctrl.wired.handle,
+        &mut ctrl.wired.events,
+        &mut renderer,
+        ApprovalHandler::AutoApprove,
+        None,
+    )
+    .await?;
+
+    // 原地修改 MEDAL.md 并执行 /memory reload，不新建会话直接发下一轮
+    std::fs::write(ws.path().join("MEDAL.md"), "Rule V2: updated live!")?;
+    let _ = ctrl
+        .execute_slash("memory", "reload", &mut renderer)
+        .await?;
+
+    ctrl.wired.handle.prompt("second turn").await?;
+    let _ = drive_turn_rendered(
+        &ctrl.wired.handle,
+        &mut ctrl.wired.events,
+        &mut renderer,
+        ApprovalHandler::AutoApprove,
+        None,
+    )
+    .await?;
+
+    let notice = String::from_utf8_lossy(&out_buf).into_owned();
+    assert!(
+        notice.contains("applied to current session"),
+        "expected live apply notice, got: {notice}"
+    );
+
+    let reqs = provider.recorded_requests().await;
+    assert_eq!(reqs.len(), 2);
+    assert!(reqs[0].system_prompt.contains("<workspace_context>"));
+    assert!(reqs[0].system_prompt.contains("git_branch: phase1-test"));
+    assert!(reqs[0].system_prompt.contains("Rule V1: keep tests green."));
+    assert!(reqs[1].system_prompt.contains("Rule V2: updated live!"));
+    assert!(!reqs[1].system_prompt.contains("Rule V1: keep tests green."));
+    let _ = ctrl.wired.handle.shutdown().await;
+    Ok(())
+}
+
+struct SpillReadbackProvider {
+    requests: Mutex<Vec<ModelRequest>>,
+}
+
+#[async_trait]
+impl ModelProvider for SpillReadbackProvider {
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities::claude_5_6()
+    }
+
+    async fn stream(
+        &self,
+        request: ModelRequest,
+    ) -> Result<BoxStream<'static, Result<ModelStreamEvent, ProviderError>>, ProviderError> {
+        let step_idx = {
+            let mut guard = self.requests.lock().await;
+            guard.push(request.clone());
+            guard.len() - 1
+        };
+
+        let events = match step_idx {
+            0 => {
+                // Step 0: 触发超大输出（>32 KiB），应截断并落盘到 spill_dir
+                let id =
+                    ToolCallId::new("c_big_read").map_err(|e| ProviderError::InvalidRequest {
+                        message: e.to_string(),
+                    })?;
+                vec![
+                    Ok(ModelStreamEvent::ToolCallStart {
+                        id: id.clone(),
+                        name: "read_file".to_owned(),
+                    }),
+                    Ok(ModelStreamEvent::ToolCallArgsDelta {
+                        id: id.clone(),
+                        delta: json!({"path": "big_log.txt", "start_line": 1, "end_line": 1500})
+                            .to_string(),
+                    }),
+                    Ok(ModelStreamEvent::ToolCallEnd { id }),
+                    Ok(ModelStreamEvent::Done {
+                        stop_reason: StopReason::ToolUse,
+                    }),
+                ]
+            }
+            1 => {
+                // Step 1: 从上一步 ToolResult 中解析出 spill_path，验证 grep 只读成功且 write_file 写被拒
+                let spill_path = request
+                    .messages
+                    .iter()
+                    .flat_map(|m| m.content.iter())
+                    .find_map(|b| match b {
+                        medal_protocol::ContentBlock::ToolResult { content, .. } => {
+                            content.iter().find_map(|tb| match tb {
+                                medal_protocol::ToolOutputBlock::TruncatedNotice {
+                                    spill_path,
+                                    ..
+                                } => spill_path.clone(),
+                                _ => None,
+                            })
+                        }
+                        _ => None,
+                    })
+                    .ok_or_else(|| ProviderError::InvalidRequest {
+                        message: "expected TruncatedNotice with spill_path".to_owned(),
+                    })?;
+
+                let id_grep =
+                    ToolCallId::new("c_spill_grep").map_err(|e| ProviderError::InvalidRequest {
+                        message: e.to_string(),
+                    })?;
+                let id_write = ToolCallId::new("c_spill_write").map_err(|e| {
+                    ProviderError::InvalidRequest {
+                        message: e.to_string(),
+                    }
+                })?;
+                vec![
+                    Ok(ModelStreamEvent::ToolCallStart {
+                        id: id_grep.clone(),
+                        name: "grep".to_owned(),
+                    }),
+                    Ok(ModelStreamEvent::ToolCallArgsDelta {
+                        id: id_grep.clone(),
+                        delta: json!({"path": spill_path, "pattern": "SECRET_MIDDLE_NEEDLE_42"})
+                            .to_string(),
+                    }),
+                    Ok(ModelStreamEvent::ToolCallEnd { id: id_grep }),
+                    Ok(ModelStreamEvent::ToolCallStart {
+                        id: id_write.clone(),
+                        name: "write_file".to_owned(),
+                    }),
+                    Ok(ModelStreamEvent::ToolCallArgsDelta {
+                        id: id_write.clone(),
+                        delta: json!({"path": spill_path, "content": "overwrite attempt"})
+                            .to_string(),
+                    }),
+                    Ok(ModelStreamEvent::ToolCallEnd { id: id_write }),
+                    Ok(ModelStreamEvent::Done {
+                        stop_reason: StopReason::ToolUse,
+                    }),
+                ]
+            }
+            _ => vec![
+                Ok(ModelStreamEvent::TextDelta("spill verified".to_owned())),
+                Ok(ModelStreamEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                }),
+            ],
+        };
+        Ok(Box::pin(stream::iter(events)))
+    }
+}
+
+#[tokio::test]
+async fn spilled_tool_output_can_be_read_back_and_rejects_writes() -> TestResult {
+    let ws = tempdir()?;
+    let sess_dir = tempdir()?;
+    let mut big = String::new();
+    for i in 1..=900 {
+        use std::fmt::Write as _;
+        if i == 500 {
+            big.push_str("row-500: SECRET_MIDDLE_NEEDLE_42\n");
+        } else {
+            let _ = writeln!(
+                big,
+                "row-{i:04}: filler-payload-line-to-exceed-32kib-inline-limit-abcdef0123456789"
+            );
+        }
+    }
+    std::fs::write(ws.path().join("big_log.txt"), &big)?;
+
+    let cli = Cli::try_parse_from([
+        "medal",
+        "-C",
+        ws.path().to_str().ok_or("non-utf8 ws")?,
+        "--session-dir",
+        sess_dir.path().to_str().ok_or("non-utf8 sess")?,
+        "--model",
+        "claude-sonnet-5-6",
+        "--no-sandbox",
+    ])?;
+    let cfg = resolve_config(&cli, None, None, &ModelCatalog::builtin(), false, |k| {
+        (k == "ANTHROPIC_API_KEY").then(|| "sk-test".to_owned())
+    })?;
+
+    let provider = Arc::new(SpillReadbackProvider {
+        requests: Mutex::new(Vec::new()),
+    });
+    let mut wired = spawn_wired_session(&cfg, provider.clone(), None, None).await?;
+    let spill_dir_path = wired
+        .spill_dir_path()
+        .ok_or("expected spill_dir")?
+        .to_path_buf();
+    assert!(spill_dir_path.is_dir());
+
+    let mut out_buf = Vec::new();
+    let mut renderer =
+        TerminalRenderer::new(&mut out_buf, Theme::new(false), cfg.catalog_entry.pricing);
+    wired.handle.prompt("inspect big log").await?;
+    let _ = drive_turn_rendered(
+        &wired.handle,
+        &mut wired.events,
+        &mut renderer,
+        ApprovalHandler::AutoApprove,
+        None,
+    )
+    .await?;
+
+    let reqs = provider.requests.lock().await.clone();
+    assert_eq!(reqs.len(), 3);
+    let step2_msgs = format!("{:?}", reqs[2].messages);
+    assert!(
+        step2_msgs.contains("SECRET_MIDDLE_NEEDLE_42"),
+        "expected grep to find spilled needle, got: {step2_msgs}"
+    );
+    assert!(
+        step2_msgs.contains("escapes workspace root"),
+        "expected write_file to spill_path to be rejected, got: {step2_msgs}"
+    );
+
+    let _ = wired.handle.shutdown().await;
+    drop(wired);
+    assert!(
+        !spill_dir_path.exists(),
+        "expected temporary spill_dir to be cleaned up on session drop"
+    );
     Ok(())
 }

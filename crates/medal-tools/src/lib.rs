@@ -5,13 +5,17 @@
 //! 文件与进程隔离全部通过 `ToolContext.sandbox`（`Arc<dyn ExecutionSandbox>`）注入，
 //! 保持适配器之间彻底解耦并易于独立测试。
 //!
-//! 内置 7 个强类型工具（全部基于 `TypedTool` + `schemars` 自动生成 Schema）：
-//! - 只读并发类（`ReadOnlyParallel`）：[`ReadFileTool`]（`read_file`）、[`GlobTool`]（`glob`）、
-//!   [`GrepTool`]（`grep`）；
+//! 内置 9 个强类型工具（全部基于 `TypedTool` + `schemars` 自动生成 Schema）：
+//! - 只读并发类（`ReadOnlyParallel`）：[`ReadFileTool`]（`read_file`）、[`ListDirTool`]（`list_dir`）、
+//!   [`GlobTool`]（`glob`）、[`GrepTool`]（`grep`）；
 //! - 变更串行屏障类（`MutatingSerial`）：[`WriteFileTool`]（`write_file`）、[`EditFileTool`]
-//!   （`edit_file`）、[`ShellExecTool`]（`shell_exec`）、[`SpawnSubagentTool`]（`spawn_subagent`）。
+//!   （`edit_file`）、[`MultiEditTool`]（`multi_edit`）、[`ShellExecTool`]（`shell_exec`）、
+//!   [`SpawnSubagentTool`]（`spawn_subagent`）。
 
+pub mod file_tracker;
 pub mod fs_edit;
+pub mod fs_list;
+pub mod fs_multi_edit;
 pub mod fs_read;
 pub mod fs_write;
 pub mod glob_tool;
@@ -25,24 +29,44 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use medal_core::{CoreError, SubagentSpawner, Tool, ToolProvider, ToolRegistry, TypedToolAdapter};
 
+pub use file_tracker::FileReadTracker;
 pub use fs_edit::{EditFileArgs, EditFileTool};
+pub use fs_list::{ListDirArgs, ListDirTool};
+pub use fs_multi_edit::{MultiEditArgs, MultiEditTool, SingleEdit};
 pub use fs_read::{ReadFileArgs, ReadFileTool};
 pub use fs_write::{WriteFileArgs, WriteFileTool};
 pub use glob_tool::{GlobArgs, GlobTool};
-pub use grep_tool::{GrepArgs, GrepTool};
-pub use shell::{ShellExecArgs, ShellExecTool};
+pub use grep_tool::{GrepArgs, GrepOutputMode, GrepTool};
+pub use shell::{ShellExecArgs, ShellExecTool, preferred_shell};
 pub use subagent_tool::{SpawnSubagentArgs, SpawnSubagentTool};
 
 /// 实现 [`ToolProvider`] 的标准 Coding 工具包组合器。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct CodingToolpack {
     spawner: Option<SubagentSpawner>,
+    tracker: Arc<FileReadTracker>,
+}
+
+impl Default for CodingToolpack {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl CodingToolpack {
-    /// 构造标准文件/搜索/Shell 工具包（不含子代理委派）。
-    pub const fn new() -> Self {
-        Self { spawner: None }
+    /// 构造标准文件/目录/搜索/Shell 工具包（不含子代理委派），共享同一会话文件快照追踪器。
+    pub fn new() -> Self {
+        Self {
+            spawner: None,
+            tracker: Arc::new(FileReadTracker::new()),
+        }
+    }
+
+    /// 注入自定义 [`FileReadTracker`]（如开启严格 read-before-edit 模式）。
+    #[must_use]
+    pub fn with_file_tracker(mut self, tracker: Arc<FileReadTracker>) -> Self {
+        self.tracker = tracker;
+        self
     }
 
     /// 注入 [`SubagentSpawner`] 以同时暴露 `spawn_subagent` 工具。
@@ -61,9 +85,19 @@ impl ToolProvider for CodingToolpack {
 
     async fn list_tools(&self) -> Result<Vec<Arc<dyn Tool>>, CoreError> {
         let mut tools: Vec<Arc<dyn Tool>> = vec![
-            Arc::new(TypedToolAdapter::new(ReadFileTool)?),
-            Arc::new(TypedToolAdapter::new(WriteFileTool)?),
-            Arc::new(TypedToolAdapter::new(EditFileTool)?),
+            Arc::new(TypedToolAdapter::new(ReadFileTool::with_tracker(
+                Arc::clone(&self.tracker),
+            ))?),
+            Arc::new(TypedToolAdapter::new(ListDirTool)?),
+            Arc::new(TypedToolAdapter::new(WriteFileTool::with_tracker(
+                Arc::clone(&self.tracker),
+            ))?),
+            Arc::new(TypedToolAdapter::new(EditFileTool::with_tracker(
+                Arc::clone(&self.tracker),
+            ))?),
+            Arc::new(TypedToolAdapter::new(MultiEditTool::with_tracker(
+                Arc::clone(&self.tracker),
+            ))?),
             Arc::new(TypedToolAdapter::new(GlobTool)?),
             Arc::new(TypedToolAdapter::new(GrepTool)?),
             Arc::new(TypedToolAdapter::new(ShellExecTool)?),

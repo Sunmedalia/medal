@@ -19,6 +19,8 @@ use crate::path_guard::WorkspacePathGuard;
 pub struct SeatbeltConfig {
     /// 除工作区与 `/dev/null` 外允许写入的额外目录（默认包含 `/tmp` 等系统临时目录）。
     pub extra_writable_paths: Vec<PathBuf>,
+    /// 工作区外允许工具只读访问的额外根目录（如会话工具截断输出落盘目录 `spill_dir`）。
+    pub extra_read_only_paths: Vec<PathBuf>,
     /// 工作区内部强制保持只读的子路径（默认保护 `.git` 目录防止子进程篡改 Git 元数据或 hooks）。
     pub protected_read_only_subpaths: Vec<PathBuf>,
     /// 若设置为 `Some(bool)`，将强制覆盖单次命令请求的网络开关。
@@ -38,6 +40,7 @@ impl Default for SeatbeltConfig {
         }
         Self {
             extra_writable_paths: paths,
+            extra_read_only_paths: Vec::new(),
             protected_read_only_subpaths: vec![PathBuf::from(".git")],
             allow_network_override: None,
         }
@@ -57,7 +60,8 @@ impl SeatbeltSandbox {
         workspace_root: impl AsRef<Path>,
         mut config: SeatbeltConfig,
     ) -> Result<Self, SandboxError> {
-        let guard = WorkspacePathGuard::new(workspace_root)?;
+        let guard = WorkspacePathGuard::new(workspace_root)?
+            .with_read_only_roots(config.extra_read_only_paths.clone());
         // 尽量规范化额外可写目录，避免 `/tmp` -> `/private/tmp` 软链接导致 Seatbelt subpath 不命中
         config.extra_writable_paths = config
             .extra_writable_paths

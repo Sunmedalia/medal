@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use medal_protocol::{CapabilityKind, ConcurrencySafety, ToolSpec};
@@ -40,6 +41,11 @@ pub trait TypedTool: Send + Sync {
 
     /// 安全能力分类（供 [`crate::PolicyEngine`] 匹配权限规则）。
     fn capability(&self) -> CapabilityKind;
+
+    /// 可选工具级最大超时看门狗上限；返回 `None` 时沿用运行时默认超时。
+    fn max_timeout(&self) -> Option<Duration> {
+        None
+    }
 
     /// 接收已完成校验和反序列化的强类型参数并执行业务逻辑。
     async fn execute_typed(
@@ -101,6 +107,10 @@ impl<T: TypedTool> Tool for TypedToolAdapter<T> {
                 message: format!("failed to parse arguments for '{}': {err}", self.spec.name),
             })?;
         self.inner.execute_typed(ctx, args).await
+    }
+
+    fn max_timeout(&self) -> Option<Duration> {
+        self.inner.max_timeout()
     }
 }
 

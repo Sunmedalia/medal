@@ -1,6 +1,7 @@
 //! 组合根依赖装配：将 6 个 Port Trait 的生产实现接入 [`AgentRuntime`]。
 
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,9 +13,10 @@ use medal_core::{
 };
 use medal_protocol::{AgentEvent, EntryId, SessionEntry, SessionId, SessionMeta};
 use medal_provider::{UnconfiguredProvider, build_provider_from_catalog_entry};
-use medal_sandbox::{NoopSandbox, default_sandbox_for_platform};
+use medal_sandbox::{NoopSandbox, default_sandbox_for_platform_with_read_only_roots};
 use medal_store::{JsonlSessionStore, MemorySessionStore};
 use medal_tools::register_coding_tools;
+use tempfile::TempDir;
 use tokio::sync::mpsc;
 
 use crate::config::{ResolvedConfig, ResumePrompt};
@@ -30,6 +32,15 @@ pub struct WiredSession {
     pub session_id: SessionId,
     /// 当前活跃分支头节点 ID（用于状态展示与 `--fork` 参考）。
     pub head_entry_id: Option<EntryId>,
+    /// 会话专属截断输出落盘临时目录（随会话释放自动清理，不污染工作区）。
+    spill_dir: Option<Arc<TempDir>>,
+}
+
+impl WiredSession {
+    /// 返回当前会话的工具截断落盘目录路径（如已创建）。
+    pub fn spill_dir_path(&self) -> Option<&Path> {
+        self.spill_dir.as_deref().map(TempDir::path)
+    }
 }
 
 impl fmt::Debug for WiredSession {
@@ -78,10 +89,25 @@ pub fn build_provider_for_interactive(
 
 /// 根据沙箱开关选择当前平台最优 [`ExecutionSandbox`]（macOS Seatbelt / Linux `bwrap` / `NoopSandbox`）。
 pub fn build_sandbox(cfg: &ResolvedConfig) -> Result<Arc<dyn ExecutionSandbox>, CliError> {
+    build_sandbox_with_spill(cfg, None)
+}
+
+/// 同 [`build_sandbox`]，可选将截断落盘目录注册为仅限只读的路径白名单。
+pub fn build_sandbox_with_spill(
+    cfg: &ResolvedConfig,
+    spill_dir: Option<&Path>,
+) -> Result<Arc<dyn ExecutionSandbox>, CliError> {
+    let read_only_roots: Vec<PathBuf> = spill_dir.into_iter().map(Path::to_path_buf).collect();
     if cfg.sandbox_enabled {
-        Ok(default_sandbox_for_platform(&cfg.workspace_root)?)
+        Ok(default_sandbox_for_platform_with_read_only_roots(
+            &cfg.workspace_root,
+            read_only_roots,
+        )?)
     } else {
-        Ok(Arc::new(NoopSandbox::new(&cfg.workspace_root)?))
+        Ok(Arc::new(NoopSandbox::with_read_only_roots(
+            &cfg.workspace_root,
+            read_only_roots,
+        )?))
     }
 }
 
@@ -123,17 +149,31 @@ pub async fn build_coding_registry_and_compactor(
     sandbox: &Arc<dyn ExecutionSandbox>,
     policy: &PolicyEngine,
 ) -> Result<(Arc<ToolRegistry>, Arc<dyn CompactionStrategy>), CliError> {
+    build_coding_registry_and_compactor_with_spill(cfg, provider, sandbox, policy, None).await
+}
+
+/// 同 [`build_coding_registry_and_compactor`]，同时为子代理配置截断落盘目录。
+pub async fn build_coding_registry_and_compactor_with_spill(
+    cfg: &ResolvedConfig,
+    provider: &Arc<dyn ModelProvider>,
+    sandbox: &Arc<dyn ExecutionSandbox>,
+    policy: &PolicyEngine,
+    spill_dir: Option<&Path>,
+) -> Result<(Arc<ToolRegistry>, Arc<dyn CompactionStrategy>), CliError> {
     let estimator: Arc<dyn TokenEstimator> = Arc::new(HeuristicTokenEstimator);
     let compactor: Arc<dyn CompactionStrategy> = Arc::new(ModelCompactor::new(
         Arc::clone(provider),
         Arc::clone(&estimator),
     ));
 
-    // 子代理使用基础 6 个文件/搜索/Shell 工具并接入独立内存存储，杜绝子代理历史污染用户会话与套娃派生。
+    // 子代理使用基础文件/搜索/Shell 工具并接入独立内存存储，杜绝子代理历史污染用户会话与套娃派生。
     let mut base_registry = ToolRegistry::new();
     register_coding_tools(&mut base_registry, None).await?;
     let subagent_store: Arc<dyn SessionStore> = Arc::new(MemorySessionStore::new());
-    let truncation = TruncationConfig::default();
+    let truncation = TruncationConfig {
+        spill_dir: spill_dir.map(Path::to_path_buf),
+        ..TruncationConfig::default()
+    };
     let default_tool_timeout = Duration::from_secs(120);
     let projection = ProjectionConfig {
         model_override: Some(cfg.catalog_entry.model_id.clone()),
@@ -179,7 +219,7 @@ pub async fn spawn_wired_session(
         ));
     }
 
-    let (mut runtime_cfg, deps) = build_runtime_bundle(cfg, provider).await?;
+    let (mut runtime_cfg, deps, spill_dir) = build_runtime_bundle(cfg, provider).await?;
     if resume.is_some() {
         match cfg.resume_prompt {
             ResumePrompt::Saved => {}
@@ -220,25 +260,43 @@ pub async fn spawn_wired_session(
         events,
         session_id,
         head_entry_id,
+        spill_dir,
     })
+}
+
+fn create_session_spill_dir() -> Option<Arc<TempDir>> {
+    match tempfile::Builder::new().prefix("medal-spill-").tempdir() {
+        Ok(dir) => Some(Arc::new(dir)),
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to create session tool spill directory");
+            None
+        }
+    }
 }
 
 async fn build_runtime_bundle(
     cfg: &ResolvedConfig,
     provider: Arc<dyn ModelProvider>,
-) -> Result<(RuntimeConfig, RuntimeDeps), CliError> {
+) -> Result<(RuntimeConfig, RuntimeDeps, Option<Arc<TempDir>>), CliError> {
     let store: Arc<dyn SessionStore> = if cfg.ephemeral {
         Arc::new(MemorySessionStore::new())
     } else {
         Arc::new(JsonlSessionStore::new(&cfg.session_dir))
     };
-    let sandbox = build_sandbox(cfg)?;
+    let spill_dir = create_session_spill_dir();
+    let spill_path = spill_dir.as_deref().map(TempDir::path);
+    let sandbox = build_sandbox_with_spill(cfg, spill_path)?;
     let policy = build_policy_engine(cfg);
     let estimator: Arc<dyn TokenEstimator> = Arc::new(HeuristicTokenEstimator);
-    let (registry, compactor) =
-        build_coding_registry_and_compactor(cfg, &provider, &sandbox, &policy).await?;
+    let (registry, compactor) = build_coding_registry_and_compactor_with_spill(
+        cfg, &provider, &sandbox, &policy, spill_path,
+    )
+    .await?;
 
-    let truncation = TruncationConfig::default();
+    let truncation = TruncationConfig {
+        spill_dir: spill_path.map(Path::to_path_buf),
+        ..TruncationConfig::default()
+    };
     let default_tool_timeout = Duration::from_secs(120);
     let projection = ProjectionConfig {
         model_override: Some(cfg.catalog_entry.model_id.clone()),
@@ -272,7 +330,7 @@ async fn build_runtime_bundle(
         estimator,
     };
 
-    Ok((runtime_cfg, deps))
+    Ok((runtime_cfg, deps, spill_dir))
 }
 
 async fn apply_initial_fork(

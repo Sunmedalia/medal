@@ -534,7 +534,7 @@ impl ToolPipeline {
             progress: ProgressSender::new(prog_tx),
         };
 
-        let timeout_dur = self.default_tool_timeout;
+        let timeout_dur = tool.max_timeout().unwrap_or(self.default_tool_timeout);
         let mut timed_out_grace_ok = None;
         let exec_result = {
             let mut exec_fut = std::pin::pin!(tool.execute(tool_ctx, input));

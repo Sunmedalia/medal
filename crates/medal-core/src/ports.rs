@@ -420,6 +420,11 @@ pub trait Tool: Send + Sync {
 
     /// 在注入的 [`ToolContext`] 中使用解析后的 JSON 参数执行工具。
     async fn execute(&self, ctx: ToolContext, input: Value) -> Result<ToolOutput, ToolError>;
+
+    /// 可选工具级最大超时看门狗上限；返回 `None` 时沿用运行时默认超时。
+    fn max_timeout(&self) -> Option<Duration> {
+        None
+    }
 }
 
 /// 动态工具发现端口（用于工具包批量加载及 Phase 2 的 MCP 协议接入）。
