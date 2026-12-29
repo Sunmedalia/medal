@@ -80,7 +80,7 @@ pub struct SubagentSpawner {
     pub estimator: Arc<dyn TokenEstimator>,
     /// 上下文预算。
     pub budget: ContextBudget,
-    /// 从父代理继承的投影参数（`model_override` / `system_prompt_override` / `cache_key` 会在派生时清理）。
+    /// 从父代理继承的投影参数（`model_override` / `system_prompt_override` / `system_prompt_suffix` / `cache_key` 会在派生时清理）。
     pub projection: ProjectionConfig,
     /// 单次工具默认超时。
     pub default_tool_timeout: Duration,
@@ -208,6 +208,7 @@ impl SubagentSpawner {
         let mut child_projection = self.projection.clone();
         child_projection.model_override = None;
         child_projection.system_prompt_override = None;
+        child_projection.system_prompt_suffix = None;
         child_projection.cache_key = None;
 
         let child_config = RuntimeConfig {

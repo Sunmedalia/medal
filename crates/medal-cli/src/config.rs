@@ -85,6 +85,17 @@ pub struct CustomModelConfig {
     pub max_compaction_trigger_tokens: Option<u64>,
 }
 
+/// 恢复会话时本次调用对已保存系统提示词的处理方式。
+#[derive(Debug, Clone, Copy)]
+pub enum ResumePrompt {
+    /// 沿用会话根节点的提示词。
+    Saved,
+    /// 使用本次配置合成的完整提示词。
+    Replace,
+    /// 保留原提示词，仅追加本次显式传入的指令。
+    Append,
+}
+
 /// 经四级优先级合并后的最终运行时确定性配置。
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)]
@@ -109,6 +120,8 @@ pub struct ResolvedConfig {
     pub memory_files: Vec<MemoryFile>,
     /// 拼接记忆文件之前的基础系统提示词（便于 `/memory reload` 重装）。
     pub base_system_prompt: String,
+    /// 仅恢复已有会话时生效，不改写原会话。
+    pub resume_prompt: ResumePrompt,
     /// 附加系统提示词（如有）。
     pub append_system_prompt: Option<String>,
     /// 最终选用的模型 ID。
@@ -295,6 +308,13 @@ pub fn resolve_config(
         session_dir,
         cache_path,
         explicit_config_path: cli.config.clone(),
+        resume_prompt: if cli.system_prompt.is_some() || !load_project_memory {
+            ResumePrompt::Replace
+        } else if cli.append_system_prompt.is_some() {
+            ResumePrompt::Append
+        } else {
+            ResumePrompt::Saved
+        },
         trust_project_config: cli.trust_project_config,
         cli_base_url: cli.base_url.clone(),
         read_only: matches!(cli.sandbox, Some(SandboxModeArg::ReadOnly)),

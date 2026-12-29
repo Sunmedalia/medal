@@ -17,7 +17,7 @@ use medal_store::{JsonlSessionStore, MemorySessionStore};
 use medal_tools::register_coding_tools;
 use tokio::sync::mpsc;
 
-use crate::config::ResolvedConfig;
+use crate::config::{ResolvedConfig, ResumePrompt};
 use crate::error::CliError;
 
 /// 装配完毕、随时可接收交互指令的运行时会话句柄打包结构体。
@@ -154,9 +154,19 @@ pub async fn spawn_wired_session(
     }
 
     let (mut runtime_cfg, deps) = build_runtime_bundle(cfg, provider).await?;
-    if resume.is_some() && !cfg.load_project_memory {
-        // --no-memory 恢复时不能把历史根节点内拼接的指令重新注入。
-        runtime_cfg.projection.system_prompt_override = Some(cfg.system_prompt.clone());
+    if resume.is_some() {
+        match cfg.resume_prompt {
+            ResumePrompt::Saved => {}
+            ResumePrompt::Replace => {
+                runtime_cfg.projection.system_prompt_override = Some(cfg.system_prompt.clone());
+            }
+            ResumePrompt::Append => {
+                runtime_cfg
+                    .projection
+                    .system_prompt_suffix
+                    .clone_from(&cfg.append_system_prompt);
+            }
+        }
     }
 
     let (handle, mut events) = match resume {

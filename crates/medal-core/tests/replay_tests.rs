@@ -1907,6 +1907,7 @@ async fn resume_rejects_empty_session_and_subagent_inherits_projection_config() 
     spawner.projection = ProjectionConfig {
         model_override: Some("parent-override".to_owned()),
         system_prompt_override: Some("parent-sys".to_owned()),
+        system_prompt_suffix: Some("parent-only".to_owned()),
         max_tokens: 2_048,
         thinking: ThinkingConfig::adaptive(ReasoningEffort::High),
         cache_key: Some("parent-cache-key".to_owned()),

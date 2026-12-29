@@ -207,6 +207,8 @@ pub struct ProjectionConfig {
     pub model_override: Option<String>,
     /// 可选系统提示词覆盖（为 `None` 时回退到 `SessionState::system_prompt()`）。
     pub system_prompt_override: Option<String>,
+    /// 仅追加到本次投影的系统指令，不改写会话根节点。
+    pub system_prompt_suffix: Option<String>,
     /// 单步最大生成 Token 数。
     pub max_tokens: u32,
     /// 可选采样温度。
@@ -226,6 +228,7 @@ impl Default for ProjectionConfig {
         Self {
             model_override: None,
             system_prompt_override: None,
+            system_prompt_suffix: None,
             max_tokens: 8_192,
             temperature: None,
             thinking: ThinkingConfig::default(),
@@ -316,11 +319,23 @@ impl ContextProjector {
                 message: "session has no configured model".to_owned(),
             })?;
 
-        let system_prompt = config
+        let mut system_prompt = config
             .system_prompt_override
             .clone()
             .or_else(|| state.system_prompt().map(str::to_owned))
             .unwrap_or_default();
+
+        if let Some(extra) = config
+            .system_prompt_suffix
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !system_prompt.is_empty() {
+                system_prompt.push_str("\n\n");
+            }
+            system_prompt.push_str(extra);
+        }
 
         // 在活跃分支上定位最新的压缩检查点
         let latest_cp = branch.iter().enumerate().rev().find_map(|(idx, entry)| {

@@ -600,3 +600,49 @@ fn resume_last_fails_without_saved_sessions() -> TestResult {
     assert!(String::from_utf8(missing.stderr)?.contains("no saved sessions"));
     Ok(())
 }
+
+#[test]
+fn resume_applies_system_prompt_flags_for_this_invocation_only() -> TestResult {
+    let ws = tempdir()?;
+    let server = TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}/v1", server.local_addr()?);
+    for (args, expected) in [
+        (vec!["--system-prompt", "original"], "original"),
+        (
+            vec!["--continue", "--system-prompt", "replacement"],
+            "replacement",
+        ),
+        (
+            vec!["--continue", "--append-system-prompt", "extra"],
+            "original\n\nextra",
+        ),
+        (
+            vec![
+                "--continue",
+                "--system-prompt",
+                "replacement",
+                "--append-system-prompt",
+                "extra",
+            ],
+            "replacement\n\nextra",
+        ),
+        (vec!["--continue"], "original"),
+    ] {
+        let mut child = isolated_cli(ws.path())
+            .args(["--base-url", &url, "-m", "deepseek-flash"])
+            .args(args)
+            .args(["run", "test"])
+            .spawn()?;
+        let (stream, _, bytes) = request(&server, &mut child)?;
+        respond(stream, "200 OK", OK_REPLY)?;
+        let output = child.wait_with_output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let req: serde_json::Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(req["messages"][0]["content"], expected);
+    }
+    Ok(())
+}
