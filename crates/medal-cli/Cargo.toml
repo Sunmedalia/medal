@@ -4,7 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Composition root and streaming Coding Agent CLI/REPL for medal."
+repository.workspace = true
+description = "Composition root, inline Ratatui TUI, and streaming Coding Agent CLI/REPL for medal."
 
 [lib]
 name = "medal_cli"

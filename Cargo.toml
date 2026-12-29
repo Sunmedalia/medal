@@ -12,11 +12,12 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.0.1"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
-repository = "https://github.com/medal/medal"
+repository = "https://github.com/Sunmedalia/medal"
+homepage = "https://github.com/Sunmedalia/medal"
 
 [workspace.dependencies]
 medal-protocol = { path = "crates/medal-protocol" }
@@ -71,3 +72,8 @@ module_name_repetitions = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 must_use_candidate = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

@@ -1022,7 +1022,7 @@ mod tests {
     fn narrow_banner_expanded_error_tool_and_truncated_notice_work() {
         let theme = ThemePalette::adaptive(true);
         let banner = BannerInfo {
-            version: "0.1.0".to_owned(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
             model_id: "claude-sonnet-5-6".to_owned(),
             protocol: WireProtocol::AnthropicMessages,
             thinking: ThinkingMode::Disabled,

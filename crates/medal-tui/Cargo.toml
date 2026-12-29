@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Inline-viewport Ratatui TUI engine, streaming Markdown/Diff renderer, composer, and modal overlays for medal."
 
 [dependencies]

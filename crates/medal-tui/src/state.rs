@@ -1509,7 +1509,7 @@ mod tests {
 
     fn test_state() -> TuiState {
         let cfg = TuiConfig {
-            version: "0.1.0".to_owned(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
             workspace_name: "medal".to_owned(),
             workspace_path: "/tmp/medal".to_owned(),
             sandbox_enabled: true,
