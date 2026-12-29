@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use medal_core::{CommandOutput, SandboxError};
@@ -10,14 +11,27 @@ use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+/// 实时流式输出块回调签名：`(is_stderr, utf8_chunk)`。
+pub(crate) type OutputChunkCallback = Arc<dyn Fn(bool, &str) + Send + Sync>;
+
 /// 执行预配置好的 [`Command`]，保证：
 /// 1. 在 Unix 上创建独立进程组（`process_group(0)`，零 `unsafe`）并开启 `kill_on_drop(true)`；
 /// 2. 并发读取 `stdout` 与 `stderr` 避免大输出塞满 OS 管道缓冲区引发死锁；
 /// 3. 在超时或 `cancel` 触发时强杀整个进程组并尽量保留超时前已采集的输出。
 pub(crate) async fn run_command(
+    cmd: Command,
+    timeout: Duration,
+    cancel: CancellationToken,
+) -> Result<CommandOutput, SandboxError> {
+    run_command_streaming(cmd, timeout, cancel, None).await
+}
+
+/// 同 [`run_command`]，额外支持通过 `on_chunk` 在子进程运行期间实时流式回传 `stdout`/`stderr`。
+pub(crate) async fn run_command_streaming(
     mut cmd: Command,
     timeout: Duration,
     cancel: CancellationToken,
+    on_chunk: Option<OutputChunkCallback>,
 ) -> Result<CommandOutput, SandboxError> {
     if cancel.is_cancelled() {
         return Err(SandboxError::Cancelled);
@@ -35,14 +49,21 @@ pub(crate) async fn run_command(
         message: format!("failed to spawn subprocess: {err}"),
     })?;
 
-    let stdout_task = spawn_pipe_reader(child.stdout.take());
-    let stderr_task = spawn_pipe_reader(child.stderr.take());
+    let is_streaming = on_chunk.is_some();
+    let stdout_task = spawn_pipe_reader(child.stdout.take(), false, on_chunk.clone());
+    let stderr_task = spawn_pipe_reader(child.stderr.take(), true, on_chunk);
 
     tokio::select! {
         () = cancel.cancelled() => {
             terminate_child_tree(&mut child).await;
-            stdout_task.abort();
-            stderr_task.abort();
+            if is_streaming {
+                // 流式后台任务在 SIGTERM 退出前可能刷出最后一批日志，短暂排空后回传
+                let _ = collect_reader_bounded(stdout_task).await;
+                let _ = collect_reader_bounded(stderr_task).await;
+            } else {
+                stdout_task.abort();
+                stderr_task.abort();
+            }
             Err(SandboxError::Cancelled)
         }
         () = tokio::time::sleep(timeout) => {
@@ -112,7 +133,11 @@ async fn terminate_child_tree(child: &mut Child) {
 // 每条管道分别限制原始字节数，超过上限仍持续排空，避免子进程阻塞。
 const PIPE_LIMIT: usize = 1024 * 1024;
 
-fn spawn_pipe_reader<R>(maybe_pipe: Option<R>) -> JoinHandle<String>
+fn spawn_pipe_reader<R>(
+    maybe_pipe: Option<R>,
+    is_stderr: bool,
+    on_chunk: Option<OutputChunkCallback>,
+) -> JoinHandle<String>
 where
     R: AsyncRead + Unpin + Send + 'static,
 {
@@ -123,10 +148,14 @@ where
         let mut head = Vec::new();
         let mut tail = VecDeque::<u8>::new();
         let mut chunk = [0_u8; 8192];
+        let mut pending_utf8 = Vec::new();
         let mut dropped = 0_usize;
         while let Ok(n) = pipe.read(&mut chunk).await {
             if n == 0 {
                 break;
+            }
+            if let Some(cb) = &on_chunk {
+                emit_utf8_stream_chunk(&mut pending_utf8, &chunk[..n], is_stderr, cb.as_ref());
             }
             let take = n.min(PIPE_LIMIT / 2 - head.len());
             head.extend_from_slice(&chunk[..take]);
@@ -134,6 +163,12 @@ where
             tail.drain(..excess);
             dropped = dropped.saturating_add(excess);
             tail.extend(&chunk[take..n]);
+        }
+        if let Some(cb) = &on_chunk
+            && !pending_utf8.is_empty()
+        {
+            let flushed = String::from_utf8_lossy(&pending_utf8);
+            cb(is_stderr, &flushed);
         }
         if dropped > 0 {
             trim_incomplete_utf8_suffix(&mut head);
@@ -147,6 +182,46 @@ where
         head.extend(tail);
         String::from_utf8_lossy(&head).into_owned()
     })
+}
+
+/// 将新读取字节增量解码并回调，缓存末尾不完整的 UTF-8 多字节尾缀避免跨块乱码。
+fn emit_utf8_stream_chunk(
+    pending: &mut Vec<u8>,
+    incoming: &[u8],
+    is_stderr: bool,
+    cb: &dyn Fn(bool, &str),
+) {
+    pending.extend_from_slice(incoming);
+    let mut offset = 0;
+    while offset < pending.len() {
+        match std::str::from_utf8(&pending[offset..]) {
+            Ok(valid) => {
+                if !valid.is_empty() {
+                    cb(is_stderr, valid);
+                }
+                offset = pending.len();
+            }
+            Err(err) => {
+                let valid_len = err.valid_up_to();
+                if valid_len > 0
+                    && let Ok(valid) = std::str::from_utf8(&pending[offset..offset + valid_len])
+                {
+                    cb(is_stderr, valid);
+                }
+                offset += valid_len;
+                if let Some(bad_len) = err.error_len() {
+                    cb(is_stderr, "\u{FFFD}");
+                    offset += bad_len;
+                } else {
+                    // 剩余字节为不完整的 UTF-8 多字节序列前缀，留待下一块拼接
+                    break;
+                }
+            }
+        }
+    }
+    if offset > 0 {
+        pending.drain(..offset);
+    }
 }
 
 /// 裁掉 `buf` 末尾不完整的 UTF-8 多字节序列前缀，避免截断拼接处引入 `\u{FFFD}`。
@@ -190,12 +265,29 @@ mod tests {
         let mut input = vec![b'x'; 3 * PIPE_LIMIT];
         input[0] = b'A';
         input[3 * PIPE_LIMIT - 1] = b'Z';
-        let output = spawn_pipe_reader(Some(std::io::Cursor::new(input)))
+        let output = spawn_pipe_reader(Some(std::io::Cursor::new(input)), false, None)
             .await
             .unwrap();
         assert!(output.starts_with('A') && output.ends_with('Z'));
         assert!(output.contains("[pipe truncated: 2097152 bytes omitted]"));
         assert!(output.len() < PIPE_LIMIT + 100);
+    }
+
+    #[tokio::test]
+    async fn streaming_reader_preserves_split_multibyte_utf8() {
+        let collected = Arc::new(std::sync::Mutex::new(String::new()));
+        let sink = Arc::clone(&collected);
+        let mut pending = Vec::new();
+        let bytes = "你好世界-stream".as_bytes();
+        // 按 2 字节拆分（切在 3 字节中文字符中间），校验拼接无 U+FFFD
+        for piece in bytes.chunks(2) {
+            emit_utf8_stream_chunk(&mut pending, piece, false, &|is_err, text| {
+                assert!(!is_err);
+                sink.lock().unwrap().push_str(text);
+            });
+        }
+        assert_eq!(pending, [] as [u8; 0]);
+        assert_eq!(collected.lock().unwrap().as_str(), "你好世界-stream");
     }
 
     #[cfg(unix)]

@@ -36,8 +36,9 @@ use crate::output::write_last_message_file;
 use crate::prompt::compose_default_base_prompt;
 use crate::render::CommandSink;
 use crate::wiring::{
-    WiredSession, build_coding_registry_and_compactor_with_spill, build_policy_engine,
-    build_provider, build_provider_for_interactive, build_sandbox_with_spill, spawn_wired_session,
+    SessionWiringOptions, WiredSession, build_coding_registry_and_compactor_with_options,
+    build_policy_engine, build_provider, build_provider_for_interactive, build_sandbox_with_spill,
+    spawn_wired_session_with_options,
 };
 
 /// 交互会话的统一前端无关控制器。
@@ -383,6 +384,16 @@ impl SessionController {
         Ok(next_cfg)
     }
 
+    fn wiring_options(&self) -> SessionWiringOptions {
+        SessionWiringOptions {
+            interactive: self.wired.is_interactive(),
+            catalog: Some(self.catalog.clone()),
+            auth_store: Some(self.auth_store.clone()),
+            global_cfg: self.global_cfg.clone(),
+            project_cfg: self.project_cfg.clone(),
+        }
+    }
+
     pub(crate) async fn install_model<S: CommandSink>(
         &mut self,
         mut next_cfg: ResolvedConfig,
@@ -390,11 +401,13 @@ impl SessionController {
     ) -> Result<(), CliError> {
         next_cfg.policy_mode = self.policy_mode;
         let spill_path = self.wired.spill_dir_path();
+        let bg_shells = self.wired.bg_shells();
+        let opts = self.wiring_options();
         let provider = build_provider(&next_cfg)?;
         let sandbox = build_sandbox_with_spill(&next_cfg, spill_path)?;
         let policy = build_policy_engine(&next_cfg);
-        let (registry, compactor) = build_coding_registry_and_compactor_with_spill(
-            &next_cfg, &provider, &sandbox, &policy, spill_path,
+        let (registry, compactor) = build_coding_registry_and_compactor_with_options(
+            &next_cfg, &provider, &sandbox, &policy, spill_path, bg_shells, &opts,
         )
         .await?;
 
@@ -474,11 +487,13 @@ impl SessionController {
     ) -> Result<bool, CliError> {
         next_cfg.policy_mode = self.policy_mode;
         let spill_path = self.wired.spill_dir_path();
+        let bg_shells = self.wired.bg_shells();
+        let opts = self.wiring_options();
         let (provider, ready) = build_provider_for_interactive(&next_cfg)?;
         let sandbox = build_sandbox_with_spill(&next_cfg, spill_path)?;
         let policy = build_policy_engine(&next_cfg);
-        let (registry, compactor) = build_coding_registry_and_compactor_with_spill(
-            &next_cfg, &provider, &sandbox, &policy, spill_path,
+        let (registry, compactor) = build_coding_registry_and_compactor_with_options(
+            &next_cfg, &provider, &sandbox, &policy, spill_path, bg_shells, &opts,
         )
         .await?;
 
@@ -526,11 +541,13 @@ impl SessionController {
             return Err(CliError::Config("sandbox is locked by CLI options".into()));
         }
         let spill_path = self.wired.spill_dir_path();
+        let bg_shells = self.wired.bg_shells();
+        let opts = self.wiring_options();
         let (provider, ready) = build_provider_for_interactive(&next_cfg)?;
         let sandbox = build_sandbox_with_spill(&next_cfg, spill_path)?;
         let policy = build_policy_engine(&next_cfg);
-        let (registry, compactor) = build_coding_registry_and_compactor_with_spill(
-            &next_cfg, &provider, &sandbox, &policy, spill_path,
+        let (registry, compactor) = build_coding_registry_and_compactor_with_options(
+            &next_cfg, &provider, &sandbox, &policy, spill_path, bg_shells, &opts,
         )
         .await?;
 
@@ -1414,9 +1431,10 @@ impl SessionController {
         };
         next_cfg.policy_mode = self.policy_mode;
         let (provider, ready) = build_provider_for_interactive(&next_cfg)?;
+        let opts = self.wiring_options();
 
-        let next = spawn_wired_session(&next_cfg, provider, None, None).await?;
-        let _ = self.wired.handle.shutdown().await;
+        let next = spawn_wired_session_with_options(&next_cfg, provider, None, None, &opts).await?;
+        self.wired.shutdown().await;
         self.wired = next;
         self.session_generation = self.session_generation.saturating_add(1);
         self.cfg = next_cfg;
@@ -1451,9 +1469,17 @@ impl SessionController {
         }
         next_cfg.policy_mode = self.policy_mode;
         let (provider, ready) = build_provider_for_interactive(&next_cfg)?;
+        let opts = self.wiring_options();
 
-        let next = spawn_wired_session(&next_cfg, provider, Some(session_id), fork_entry).await?;
-        let _ = self.wired.handle.shutdown().await;
+        let next = spawn_wired_session_with_options(
+            &next_cfg,
+            provider,
+            Some(session_id),
+            fork_entry,
+            &opts,
+        )
+        .await?;
+        self.wired.shutdown().await;
         self.wired = next;
         self.session_generation = self.session_generation.saturating_add(1);
         self.cfg = next_cfg;

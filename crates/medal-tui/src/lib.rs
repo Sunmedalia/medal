@@ -12,6 +12,7 @@ pub mod fullscreen;
 pub mod markdown;
 pub mod overlay_auth;
 pub mod overlay_doctor;
+pub mod overlay_question;
 pub mod overlay_settings;
 pub mod overlay_statusbar;
 pub mod popup;
@@ -29,6 +30,7 @@ pub use fullscreen::{FullscreenState, render_fullscreen_workspace};
 pub use markdown::{MarkdownRenderOptions, render_markdown, render_markdown_with_options};
 pub use overlay_auth::{AuthOverlayState, AuthProbeStatus, AuthViewMode, ProviderAuthItem};
 pub use overlay_doctor::{DoctorCheckItem, DoctorOverlayState, DoctorSeverity};
+pub use overlay_question::{PendingUserQuestion, UserQuestionOverlayState};
 pub use overlay_settings::{SettingsOverlayState, SettingsSnapshot};
 pub use overlay_statusbar::StatusBarOverlayState;
 pub use popup::{

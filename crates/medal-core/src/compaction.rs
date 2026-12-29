@@ -1103,6 +1103,7 @@ mod tests {
                     ],
                     is_error: false,
                 }],
+                delegated_usage: TokenUsage::default(),
             },
         );
         let fallback_compactor =

@@ -14,6 +14,31 @@ use crate::message::{ContentBlock, StopReason, TokenUsage};
 use crate::policy::{ApprovalDecision, PolicyMode};
 use crate::thinking::ThinkingConfig;
 
+/// 结构化任务项的执行状态（用于 `todo_write` 与会话进度跟踪）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TodoStatus {
+    /// 待开始。
+    Pending,
+    /// 进行中。
+    InProgress,
+    /// 已完成。
+    Completed,
+    /// 已取消或不再需要。
+    Cancelled,
+}
+
+/// 会话级结构化任务清单中的单条任务记录。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TodoItem {
+    /// 任务唯一标识（如 `"1"`、`"step-a"`）。
+    pub id: String,
+    /// 简洁清晰的任务内容描述。
+    pub content: String,
+    /// 当前任务状态。
+    pub status: TodoStatus,
+}
+
 /// 只追加会话 DAG 中的单个不可变事件节点。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionEntry {
@@ -80,6 +105,14 @@ pub enum EntryPayload {
         turn_id: TurnId,
         /// 按调用顺序排列的 [`ContentBlock::ToolResult`] 列表。
         results: Vec<ContentBlock>,
+        /// 本批工具执行期间委派给子代理消耗的累计 Token（无子代理调用或旧版日志默认全零）。
+        #[serde(default, skip_serializing_if = "TokenUsage::is_empty")]
+        delegated_usage: TokenUsage,
+    },
+    /// 会话活跃分支上的结构化任务清单快照（由 `todo_write` 写入，支持分叉与回退）。
+    TodoListUpdated {
+        /// 最新的有序任务项列表。
+        items: Vec<TodoItem>,
     },
     /// 审计事件：记录人工审批决议，确保每一次高危放行/拒绝都有据可查。
     ApprovalRecorded {
@@ -323,6 +356,75 @@ mod tests {
         assert!(matches!(
             decoded_legacy_cp.payload,
             EntryPayload::CompactionCheckpoint { usage, .. } if usage.is_empty()
+        ));
+    }
+
+    #[test]
+    fn phase3_todo_and_delegated_usage_round_trip() {
+        let root = SessionEntry::new(
+            None,
+            1_700_000_000_000,
+            EntryPayload::SessionCreated {
+                model: "claude-sonnet-5-6".to_owned(),
+                system_prompt: "sys".to_owned(),
+                workspace_root: None,
+            },
+        );
+        let todo_entry = SessionEntry::new(
+            Some(root.id),
+            1_700_000_001_000,
+            EntryPayload::TodoListUpdated {
+                items: vec![
+                    TodoItem {
+                        id: "1".to_owned(),
+                        content: "Inspect architecture".to_owned(),
+                        status: TodoStatus::Completed,
+                    },
+                    TodoItem {
+                        id: "2".to_owned(),
+                        content: "Implement feature".to_owned(),
+                        status: TodoStatus::InProgress,
+                    },
+                ],
+            },
+        );
+        let decoded_todo: SessionEntry =
+            serde_json::from_str(&serde_json::to_string(&todo_entry).unwrap()).unwrap();
+        assert_eq!(todo_entry, decoded_todo);
+
+        let tr_entry = SessionEntry::new(
+            Some(todo_entry.id),
+            1_700_000_002_000,
+            EntryPayload::ToolResults {
+                turn_id: TurnId::new(),
+                results: vec![ContentBlock::tool_result_text(
+                    ToolCallId::new("c1").unwrap(),
+                    "ok",
+                    false,
+                )],
+                delegated_usage: TokenUsage {
+                    input_tokens: 1_200,
+                    output_tokens: 300,
+                    cache_read_tokens: 400,
+                    cache_write_tokens: 0,
+                },
+            },
+        );
+        let decoded_tr: SessionEntry =
+            serde_json::from_str(&serde_json::to_string(&tr_entry).unwrap()).unwrap();
+        assert_eq!(tr_entry, decoded_tr);
+
+        // 向后兼容：旧版缺少 delegated_usage 的 ToolResults JSON 应顺利反序列化。
+        let legacy_tr_json = format!(
+            r#"{{"schema_version":1,"id":"{}","parent_id":"{}","timestamp_ms":300,"payload":{{"kind":"tool_results","turn_id":"{}","results":[]}}}}"#,
+            EntryId::new(),
+            root.id,
+            TurnId::new()
+        );
+        let decoded_legacy_tr: SessionEntry = serde_json::from_str(&legacy_tr_json).unwrap();
+        assert!(matches!(
+            decoded_legacy_tr.payload,
+            EntryPayload::ToolResults { delegated_usage, .. } if delegated_usage.is_empty()
         ));
     }
 }

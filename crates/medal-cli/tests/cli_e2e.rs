@@ -440,8 +440,12 @@ async fn oneshot_wiring_exercises_all_seven_tools_and_policy_guardrails() -> Tes
             "list_dir",
             "multi_edit",
             "read_file",
+            "shell_bg_poll",
+            "shell_bg_start",
+            "shell_bg_stop",
             "shell_exec",
             "spawn_subagent",
+            "todo_write",
             "write_file",
         ]
     );
@@ -752,5 +756,112 @@ async fn spilled_tool_output_can_be_read_back_and_rejects_writes() -> TestResult
         !spill_dir_path.exists(),
         "expected temporary spill_dir to be cleaned up on session drop"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn phase3_wiring_exposes_tools_runs_todos_and_cleans_up_bg_shells() -> TestResult {
+    let (ws, sess_dir) = (tempdir()?, tempdir()?);
+    let cli = Cli::try_parse_from([
+        "medal",
+        "-C",
+        ws.path().to_str().ok_or("non-utf8 ws")?,
+        "--session-dir",
+        sess_dir.path().to_str().ok_or("non-utf8 sess")?,
+        "--model",
+        "claude-sonnet-5-6",
+        "--no-sandbox",
+    ])?;
+    let cfg = resolve_config(&cli, None, None, &ModelCatalog::builtin(), false, |k| {
+        (k == "ANTHROPIC_API_KEY").then(|| "sk-test".to_owned())
+    })?;
+
+    let headless =
+        spawn_wired_session(&cfg, Arc::new(ScriptedCliProvider::new(vec![])), None, None).await?;
+    let headless_tools: Vec<String> = headless
+        .handle
+        .snapshot()
+        .await?
+        .tools
+        .into_iter()
+        .map(|t| t.name)
+        .collect();
+    assert!(!headless_tools.contains(&"ask_user".to_owned()));
+    assert!(headless_tools.contains(&"todo_write".to_owned()));
+    assert!(headless_tools.contains(&"shell_bg_start".to_owned()));
+    headless.shutdown().await;
+
+    let provider = Arc::new(ScriptedCliProvider::new(vec![
+        multi_tool_step(&[
+            (
+                "t1",
+                "todo_write",
+                json!({"items": [
+                    {"id": "1", "content": "Boot server", "status": "completed"},
+                    {"id": "2", "content": "Verify endpoint", "status": "in_progress"}
+                ]}),
+            ),
+            (
+                "b1",
+                "shell_bg_start",
+                json!({"command": "printf 'srv-up\\n'; sleep 30"}),
+            ),
+        ])?,
+        text_step("todo and background server started"),
+    ]));
+    let opts = medal_cli::wiring::SessionWiringOptions {
+        interactive: true,
+        catalog: Some(ModelCatalog::builtin()),
+        ..medal_cli::wiring::SessionWiringOptions::default()
+    };
+    let wired =
+        medal_cli::wiring::spawn_wired_session_with_options(&cfg, provider, None, None, &opts)
+            .await?;
+    let bg_handle = wired.bg_shells();
+    assert!(
+        wired
+            .handle
+            .snapshot()
+            .await?
+            .tools
+            .iter()
+            .any(|t| t.name == "ask_user")
+    );
+
+    let mut ctrl = medal_cli::controller::SessionController::new(
+        wired,
+        cfg.clone(),
+        None,
+        None,
+        ModelCatalog::builtin(),
+    );
+    let mut out_buf = Vec::new();
+    let mut renderer =
+        TerminalRenderer::new(&mut out_buf, Theme::new(false), cfg.catalog_entry.pricing);
+    ctrl.wired.handle.prompt("start tasks and bg job").await?;
+    let _ = drive_turn_rendered(
+        &ctrl.wired.handle,
+        &mut ctrl.wired.events,
+        &mut renderer,
+        ApprovalHandler::AutoApprove,
+        None,
+    )
+    .await?;
+
+    let _ = ctrl.execute_slash("todos", "", &mut renderer).await?;
+    let output_text = String::from_utf8_lossy(&out_buf).into_owned();
+    assert!(
+        output_text.contains("Active tasks (1/2 completed)"),
+        "{output_text}"
+    );
+    assert!(output_text.contains("[x] (1) Boot server"), "{output_text}");
+    assert!(
+        output_text.contains("[>] (2) Verify endpoint"),
+        "{output_text}"
+    );
+    assert_eq!(bg_handle.active_count().await, 1);
+
+    ctrl.wired.shutdown().await;
+    assert_eq!(bg_handle.active_count().await, 0);
     Ok(())
 }

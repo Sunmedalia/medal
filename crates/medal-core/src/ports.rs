@@ -17,16 +17,17 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::Stream;
+use medal_protocol::{
+    AgentEvent, ConcurrencySafety, Message, SessionEntry, SessionId, SessionMeta, StopReason,
+    TodoItem, TokenUsage, ToolCallId, ToolOutputBlock, ToolSpec, TurnId, UserQuestionRequest,
+    UserQuestionResponse,
+};
 pub use medal_protocol::{
     CacheTtl, ReasoningEffort, ThinkingConfig, ThinkingDisplay, ThinkingMode,
 };
-use medal_protocol::{
-    Message, SessionEntry, SessionId, SessionMeta, StopReason, TokenUsage, ToolCallId,
-    ToolOutputBlock, ToolSpec, TurnId,
-};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{CoreError, ProviderError, SandboxError, StoreError, ToolError};
@@ -221,6 +222,117 @@ impl fmt::Debug for ProgressSender {
     }
 }
 
+/// 无死锁交互式用户提问协调器：关联等待人类回答的 `ask_user` 调用 ID 与唤醒用 `oneshot`。
+#[derive(Clone, Default)]
+pub struct UserQuestionBroker {
+    pending:
+        Arc<Mutex<std::collections::HashMap<ToolCallId, oneshot::Sender<UserQuestionResponse>>>>,
+}
+
+impl fmt::Debug for UserQuestionBroker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UserQuestionBroker").finish_non_exhaustive()
+    }
+}
+
+impl UserQuestionBroker {
+    /// 创建一个空的提问协调器。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 为指定 `call_id` 注册回复通道并返回接收端（必须在发射 `UserQuestionRequested` 前调用）。
+    pub async fn register(&self, call_id: ToolCallId) -> oneshot::Receiver<UserQuestionResponse> {
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().await.insert(call_id, tx);
+        rx
+    }
+
+    /// 投递用户的提问答复；若对应工具仍在等待且投递成功返回 `true`。
+    pub async fn resolve(&self, call_id: &ToolCallId, response: UserQuestionResponse) -> bool {
+        let sender = self.pending.lock().await.remove(call_id);
+        match sender {
+            Some(tx) => tx.send(response).is_ok(),
+            None => false,
+        }
+    }
+
+    /// 移除指定等待条目（用于取消或发送失败后的资源清理）。
+    pub async fn remove(&self, call_id: &ToolCallId) {
+        self.pending.lock().await.remove(call_id);
+    }
+
+    /// 取消全部等待中的用户提问请求，使挂起中的 `ask_user` 工具立即感知中断。
+    pub async fn cancel_all(&self) {
+        self.pending.lock().await.clear();
+    }
+}
+
+/// 注入到 [`ToolContext`] 中的单次调用用户提问句柄（仅交互式主会话启用，无头与子代理为 `None`）。
+#[derive(Clone)]
+pub struct UserQuestionHandle {
+    broker: UserQuestionBroker,
+    event_tx: mpsc::Sender<AgentEvent>,
+    turn_id: TurnId,
+    call_id: ToolCallId,
+}
+
+impl fmt::Debug for UserQuestionHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UserQuestionHandle")
+            .field("turn_id", &self.turn_id)
+            .field("call_id", &self.call_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl UserQuestionHandle {
+    /// 构造绑定到指定调用上下文的提问句柄。
+    pub const fn new(
+        broker: UserQuestionBroker,
+        event_tx: mpsc::Sender<AgentEvent>,
+        turn_id: TurnId,
+        call_id: ToolCallId,
+    ) -> Self {
+        Self {
+            broker,
+            event_tx,
+            turn_id,
+            call_id,
+        }
+    }
+
+    /// 发射 [`AgentEvent::UserQuestionRequested`] 并挂起等待用户答复，严格响应 `cancel`。
+    pub async fn ask(
+        &self,
+        request: UserQuestionRequest,
+        cancel: &CancellationToken,
+    ) -> Result<UserQuestionResponse, ToolError> {
+        let rx = self.broker.register(self.call_id.clone()).await;
+        if self
+            .event_tx
+            .send(AgentEvent::UserQuestionRequested {
+                turn_id: self.turn_id,
+                call_id: self.call_id.clone(),
+                request,
+            })
+            .await
+            .is_err()
+        {
+            self.broker.remove(&self.call_id).await;
+            return Err(ToolError::Cancelled);
+        }
+
+        tokio::select! {
+            () = cancel.cancelled() => {
+                self.broker.remove(&self.call_id).await;
+                Err(ToolError::Cancelled)
+            }
+            res = rx => res.map_err(|_| ToolError::Cancelled),
+        }
+    }
+}
+
 /// 每次调用 [`Tool::execute`] 时显式注入的执行上下文。
 ///
 /// 设计意图：**零全局变量 / 零隐式单例**。工作区路径、沙箱实现、取消令牌、进度通道全部
@@ -241,6 +353,8 @@ pub struct ToolContext {
     pub cancel: CancellationToken,
     /// 面向长耗时工具的非阻塞进度上报通道。
     pub progress: ProgressSender,
+    /// 面向交互式澄清工具（`ask_user`）的提问句柄（无头模式与子代理为 `None`）。
+    pub user_question: Option<UserQuestionHandle>,
 }
 
 impl fmt::Debug for ToolContext {
@@ -262,6 +376,10 @@ pub struct ToolOutput {
     pub content: Vec<ToolOutputBlock>,
     /// 标记结果是否为模型可感知的错误。
     pub is_error: bool,
+    /// 本次工具内部委派模型/子代理产生的额外 Token 消耗（由运行时汇总进父 Turn 与会话累计）。
+    pub delegated_usage: TokenUsage,
+    /// 可选会话级结构化任务清单更新（由运行时单写者落盘 `TodoListUpdated` 并广播事件）。
+    pub todo_update: Option<Vec<TodoItem>>,
 }
 
 impl ToolOutput {
@@ -270,6 +388,8 @@ impl ToolOutput {
         Self {
             content: vec![ToolOutputBlock::text(text)],
             is_error: false,
+            delegated_usage: TokenUsage::default(),
+            todo_update: None,
         }
     }
 
@@ -278,7 +398,23 @@ impl ToolOutput {
         Self {
             content: vec![ToolOutputBlock::text(message)],
             is_error: true,
+            delegated_usage: TokenUsage::default(),
+            todo_update: None,
         }
+    }
+
+    /// 附加子代理或委托模型消耗的 Token 统计。
+    #[must_use]
+    pub const fn with_delegated_usage(mut self, usage: TokenUsage) -> Self {
+        self.delegated_usage = usage;
+        self
+    }
+
+    /// 附加结构化任务清单快照更新（由运行时单写者落盘并广播）。
+    #[must_use]
+    pub fn with_todo_update(mut self, items: Vec<TodoItem>) -> Self {
+        self.todo_update = Some(items);
+        self
     }
 
     /// 生成压缩为单行、且按 Unicode 字符数截断至 `max_chars` 的简洁预览（用于 `ToolFinished` 事件）。
@@ -425,6 +561,13 @@ pub trait Tool: Send + Sync {
     fn max_timeout(&self) -> Option<Duration> {
         None
     }
+
+    /// 按单次调用入参动态判定并发安全属性（默认沿用 [`ToolSpec::concurrency`]）。
+    ///
+    /// 允许如 `spawn_subagent` 这类工具在只读模式下并行执行、而在非只读模式下自动回退为串行屏障。
+    fn concurrency_for(&self, _input: &Value) -> ConcurrencySafety {
+        self.spec().concurrency
+    }
 }
 
 /// 动态工具发现端口（用于工具包批量加载及 Phase 2 的 MCP 协议接入）。
@@ -512,6 +655,25 @@ pub trait ExecutionSandbox: Send + Sync {
         spec: CommandSpec,
         cancel: CancellationToken,
     ) -> Result<CommandOutput, SandboxError>;
+
+    /// 在沙箱边界内以实时增量流式捕获模式执行子进程（供后台任务管理器持续读取输出）。
+    ///
+    /// `on_chunk(is_stderr, text)` 会在收到新字节片段时触发；默认实现回退至 [`ExecutionSandbox::exec`]。
+    async fn exec_streaming(
+        &self,
+        spec: CommandSpec,
+        cancel: CancellationToken,
+        on_chunk: Arc<dyn Fn(bool, &str) + Send + Sync>,
+    ) -> Result<CommandOutput, SandboxError> {
+        let out = self.exec(spec, cancel).await?;
+        if !out.stdout.is_empty() {
+            on_chunk(false, &out.stdout);
+        }
+        if !out.stderr.is_empty() {
+            on_chunk(true, &out.stderr);
+        }
+        Ok(out)
+    }
 }
 
 // =============================================================================
@@ -699,6 +861,8 @@ mod tests {
                 },
             ],
             is_error: false,
+            delegated_usage: TokenUsage::default(),
+            todo_update: None,
         };
         assert_eq!(spaced.preview(11), "hello world...");
         assert_eq!(spaced.preview(5), "hello...");
@@ -724,6 +888,8 @@ mod tests {
                 },
             ],
             is_error: false,
+            delegated_usage: TokenUsage::default(),
+            todo_update: None,
         };
         let full = multi.display_text(1024).unwrap();
         assert!(full.contains("line 1\nline 2"));

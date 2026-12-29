@@ -281,17 +281,68 @@ pub fn format_tool_header(tool_name: &str, input: Option<&Value>) -> String {
             let single = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
             format!("Bash({})", truncate_str_to_width(&single, 56))
         }
-        "spawn_subagent" => {
-            let task = str_field("task")
-                .or_else(|| str_field("prompt"))
-                .unwrap_or("subtask");
-            let single = task.split_whitespace().collect::<Vec<_>>().join(" ");
-            format!("Subagent({})", truncate_str_to_width(&single, 48))
+        "shell_bg_start" => {
+            let cmd = str_field("command").unwrap_or("?");
+            let single = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
+            format!("BgStart({})", truncate_str_to_width(&single, 52))
         }
+        "shell_bg_poll" => match str_field("job_id") {
+            Some(id) => format!("BgPoll({id})"),
+            None => "BgPoll(list)".to_owned(),
+        },
+        "shell_bg_stop" => format!("BgStop({})", str_field("job_id").unwrap_or("?")),
+        "todo_write" => format_todo_header(val),
+        "ask_user" => {
+            let q = str_field("question").unwrap_or("?");
+            let single = q.split_whitespace().collect::<Vec<_>>().join(" ");
+            format!("Ask(\"{}\")", truncate_str_to_width(&single, 48))
+        }
+        "spawn_subagent" => format_subagent_header(val),
         _ => {
             let compact = truncate_str_to_width(&val.to_string(), 48);
             format!("{tool_name}({compact})")
         }
+    }
+}
+
+fn format_todo_header(val: &Value) -> String {
+    if let Some(arr) = val.get("items").and_then(Value::as_array) {
+        let done = arr
+            .iter()
+            .filter(|it| it.get("status").and_then(Value::as_str) == Some("completed"))
+            .count();
+        format!("Todo({done}/{} done)", arr.len())
+    } else {
+        "Todo(update)".to_owned()
+    }
+}
+
+fn format_subagent_header(val: &Value) -> String {
+    let str_field = |key: &str| {
+        val.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let task = str_field("task")
+        .or_else(|| str_field("prompt"))
+        .unwrap_or("subtask");
+    let single = task.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut tags = Vec::new();
+    if let Some(m) = str_field("model") {
+        tags.push(m.to_owned());
+    }
+    if let Some(e) = str_field("effort") {
+        tags.push(format!("effort={e}"));
+    }
+    if val.get("read_only").and_then(Value::as_bool) == Some(false) {
+        tags.push("rw".to_owned());
+    }
+    let summary = truncate_str_to_width(&single, 44);
+    if tags.is_empty() {
+        format!("Subagent({summary})")
+    } else {
+        format!("Subagent[{}]({summary})", tags.join(","))
     }
 }
 
@@ -1245,6 +1296,7 @@ mod tests {
             EntryPayload::ToolResults {
                 turn_id: tid,
                 results: vec![ContentBlock::tool_result_text(cid, "fn main() {}", false)],
+                delegated_usage: TokenUsage::default(),
             },
         );
         let hydrated = hydrate_from_entries(&[e1, e2, e3], None);
@@ -1332,6 +1384,7 @@ mod tests {
                     ],
                     is_error: false,
                 }],
+                delegated_usage: TokenUsage::default(),
             },
         );
         let hydrated = hydrate_from_entries(&[e1, e2], None);
@@ -1342,5 +1395,42 @@ mod tests {
                 if full.contains("head line")
                     && full.contains("[truncated: kept 512 of 10000 bytes; full output saved to /tmp/spill.log]")
         ));
+    }
+
+    #[test]
+    fn formats_phase3_tool_headers() {
+        assert_eq!(
+            format_tool_header(
+                "todo_write",
+                Some(&json!({"items": [
+                    {"id": "1", "content": "A", "status": "completed"},
+                    {"id": "2", "content": "B", "status": "in_progress"}
+                ]}))
+            ),
+            "Todo(1/2 done)"
+        );
+        assert_eq!(
+            format_tool_header("ask_user", Some(&json!({"question": "Which DB?"}))),
+            "Ask(\"Which DB?\")"
+        );
+        assert_eq!(
+            format_tool_header("shell_bg_start", Some(&json!({"command": "npm run dev"}))),
+            "BgStart(npm run dev)"
+        );
+        assert_eq!(
+            format_tool_header("shell_bg_poll", Some(&json!({"job_id": "bg_1"}))),
+            "BgPoll(bg_1)"
+        );
+        assert_eq!(
+            format_tool_header("shell_bg_stop", Some(&json!({"job_id": "bg_1"}))),
+            "BgStop(bg_1)"
+        );
+        assert_eq!(
+            format_tool_header(
+                "spawn_subagent",
+                Some(&json!({"prompt": "scan crate", "model": "fast", "effort": "low"}))
+            ),
+            "Subagent[fast,effort=low](scan crate)"
+        );
     }
 }

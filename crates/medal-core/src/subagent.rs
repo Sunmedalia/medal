@@ -14,18 +14,53 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use medal_protocol::{AgentEvent, SessionId, StopReason, TokenUsage};
+use medal_protocol::{AgentEvent, SessionId, StopReason, ThinkingConfig, TokenUsage};
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
+use crate::compaction::ModelCompactor;
 use crate::context::{ContextBudget, ProjectionConfig, TokenEstimator};
 use crate::error::{CoreError, ToolError};
 use crate::policy::PolicyEngine;
 use crate::ports::{
     CompactionStrategy, ExecutionSandbox, Hook, ModelProvider, ProgressSender, SessionStore,
 };
-use crate::runtime::{AgentRuntime, RuntimeConfig, RuntimeDeps};
+use crate::runtime::{AgentRuntime, RuntimeConfig, RuntimeDeps, SessionHandle};
 use crate::tool::ToolRegistry;
 use crate::truncation::TruncationConfig;
+
+/// 子代理默认最大并发数量（防止多只读调研子代理瞬间并发打爆上游限流）。
+pub const DEFAULT_SUBAGENT_MAX_CONCURRENCY: usize = 4;
+
+const MAX_PROPAGATED_ERROR_CHARS: usize = 512;
+
+/// 经 [`SubagentModelResolver`] 解析后的子代理目标模型与 Provider 依赖包。
+pub struct SubagentResolvedModel {
+    /// 目标模型线协议 ID。
+    pub model_id: String,
+    /// 对应目标模型的流式推理 Provider。
+    pub provider: Arc<dyn ModelProvider>,
+    /// 对应目标模型的上下文预算。
+    pub budget: ContextBudget,
+    /// 目标模型单步最大输出 Token 上限。
+    pub max_tokens: u32,
+}
+
+impl fmt::Debug for SubagentResolvedModel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SubagentResolvedModel")
+            .field("model_id", &self.model_id)
+            .field("budget", &self.budget)
+            .field("max_tokens", &self.max_tokens)
+            .finish_non_exhaustive()
+    }
+}
+
+/// 可选的子代理模型路由解析器（由外层组合根注入，支持跨模型/跨提供商路由轻快模型）。
+pub trait SubagentModelResolver: Send + Sync {
+    /// 根据 `model_spec` 解析目标模型与 Provider；返回 `Ok(None)` 时由派生器回退复用父 Provider。
+    fn resolve(&self, model_spec: &str) -> Result<Option<SubagentResolvedModel>, CoreError>;
+}
 
 /// 派生子代理时的声明式任务规格。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +71,10 @@ pub struct SubagentSpec {
     pub system_prompt: String,
     /// 可选模型覆盖（例如让轻量/快速模型跑只读代码搜索）。
     pub model_override: Option<String>,
+    /// 可选推理/思考配置覆盖（例如调研任务降档为 `low` 或 `disabled` 降本提速）。
+    pub thinking_override: Option<ThinkingConfig>,
+    /// 是否强制限制为严格只读模式（仅允许 `Pure | FsRead` 工具，保障多子代理安全并行）。
+    pub read_only: bool,
     /// 允许子代理使用的工具白名单（为 `None` 时继承父注册表，仍受收紧后策略制约）。
     pub allowed_tools: Option<BTreeSet<String>>,
     /// 子代理允许执行的最大推理迭代步数，防止失控消耗。
@@ -88,6 +127,10 @@ pub struct SubagentSpawner {
     pub truncation: TruncationConfig,
     /// 是否启用了 OS 沙箱。
     pub sandbox_enabled: bool,
+    /// 可选跨模型/跨提供商路由解析器。
+    pub model_resolver: Option<Arc<dyn SubagentModelResolver>>,
+    /// 可选并发限流信号量（推荐多个并行子代理共享同一实例以防止打爆限流）。
+    pub concurrency_limit: Option<Arc<Semaphore>>,
 }
 
 impl fmt::Debug for SubagentSpawner {
@@ -96,11 +139,27 @@ impl fmt::Debug for SubagentSpawner {
             .field("base_model", &self.base_model)
             .field("workspace_root", &self.workspace_root)
             .field("registry", &self.registry)
+            .field("has_model_resolver", &self.model_resolver.is_some())
+            .field("has_concurrency_limit", &self.concurrency_limit.is_some())
             .finish_non_exhaustive()
     }
 }
 
 impl SubagentSpawner {
+    /// 为当前派生器配置共享并发上限信号量。
+    #[must_use]
+    pub fn with_concurrency_limit(mut self, max_concurrent: usize) -> Self {
+        self.concurrency_limit = Some(Arc::new(Semaphore::new(max_concurrent.max(1))));
+        self
+    }
+
+    /// 注入可选跨模型路由解析器。
+    #[must_use]
+    pub fn with_model_resolver(mut self, resolver: Arc<dyn SubagentModelResolver>) -> Self {
+        self.model_resolver = Some(resolver);
+        self
+    }
+
     /// 启动一个隔离的子代理会话并等待其完成，过程中把进度透传给父工具的 `progress` 通道。
     pub async fn run(
         &self,
@@ -109,133 +168,228 @@ impl SubagentSpawner {
         progress: &ProgressSender,
     ) -> Result<SubagentResult, CoreError> {
         let child_cancel = parent_cancel.child_token();
+        let _permit = if let Some(sem) = &self.concurrency_limit {
+            tokio::select! {
+                () = child_cancel.cancelled() => return Err(CoreError::Cancelled),
+                res = Arc::clone(sem).acquire_owned() => match res {
+                    Ok(permit) => Some(permit),
+                    Err(_) => return Err(CoreError::Cancelled),
+                }
+            }
+        } else {
+            None
+        };
+
         let prompt = spec.prompt.clone();
-        let (child_config, child_deps) = self.build_child_runtime(spec);
+        let (child_config, child_deps) = self.build_child_runtime(spec)?;
 
         let (handle, mut event_rx) = AgentRuntime::spawn_new(child_config, child_deps).await?;
         let child_session_id = handle.session_id();
         handle.prompt(prompt).await?;
 
-        let mut all_text = String::new();
-        let mut step_text = String::new();
-        let mut need_step_separator = false;
-
-        loop {
-            tokio::select! {
-                () = child_cancel.cancelled() => {
-                    let _ = handle.cancel().await;
-                    let _ = handle.shutdown().await;
-                    // 等待子 Actor 退出（event_tx 释放），确保子工具/子进程完成优雅清理，消除异步竞态
-                    let _ = tokio::time::timeout(Duration::from_millis(200), async {
-                        while event_rx.recv().await.is_some() {}
-                    })
-                    .await;
-                    return Err(CoreError::Cancelled);
-                }
-                maybe_evt = event_rx.recv() => {
-                    match maybe_evt {
-                        Some(AgentEvent::ModelTextDelta { delta, .. }) => {
-                            if need_step_separator {
-                                if !all_text.is_empty() && !all_text.ends_with('\n') && !delta.starts_with('\n') {
-                                    all_text.push('\n');
-                                }
-                                need_step_separator = false;
-                            }
-                            step_text.push_str(&delta);
-                            all_text.push_str(&delta);
-                        }
-                        Some(AgentEvent::ToolStarted { tool_name, .. }) => {
-                            step_text.clear();
-                            if !all_text.is_empty() {
-                                need_step_separator = true;
-                            }
-                            progress.emit(format!("[subagent] running {tool_name}"));
-                        }
-                        Some(AgentEvent::ToolFinished { tool_name, is_error, .. }) => {
-                            let status = if is_error { "failed" } else { "done" };
-                            progress.emit(format!("[subagent] {tool_name} {status}"));
-                        }
-                        Some(AgentEvent::TurnCompleted { usage, stop_reason, .. }) => {
-                            let _ = handle.shutdown().await;
-                            if stop_reason == StopReason::Cancelled {
-                                return Err(CoreError::Cancelled);
-                            }
-                            let final_text = if step_text.trim().is_empty() {
-                                all_text.trim().to_owned()
-                            } else {
-                                step_text.trim().to_owned()
-                            };
-                            return Ok(SubagentResult {
-                                session_id: child_session_id,
-                                final_text,
-                                usage,
-                                stop_reason,
-                            });
-                        }
-                        Some(AgentEvent::Error { turn_id: Some(_), message, .. } | AgentEvent::Error { recoverable: false, message, .. }) => {
-                            let _ = handle.shutdown().await;
-                            tracing::warn!(%child_session_id, %message, "subagent failed");
-                            return Err(CoreError::Tool(ToolError::ExecutionFailed {
-                                message: "subagent failed before completing the task".to_owned(),
-                            }));
-                        }
-                        Some(_) => {}
-                        None => {
-                            return Err(if child_cancel.is_cancelled() {
-                                CoreError::Cancelled
-                            } else {
-                                CoreError::Tool(ToolError::ExecutionFailed {
-                                    message: "subagent event stream closed unexpectedly".to_owned(),
-                                })
-                            });
-                        }
-                    }
-                }
-            }
-        }
+        drive_child_events(
+            &handle,
+            &mut event_rx,
+            child_session_id,
+            &child_cancel,
+            progress,
+        )
+        .await
     }
 
-    fn build_child_runtime(&self, spec: SubagentSpec) -> (RuntimeConfig, RuntimeDeps) {
+    fn build_child_runtime(
+        &self,
+        spec: SubagentSpec,
+    ) -> Result<(RuntimeConfig, RuntimeDeps), CoreError> {
         let child_registry = match &spec.allowed_tools {
             Some(allowed) => Arc::new(self.registry.scoped(allowed)),
             None => Arc::clone(&self.registry),
         };
-        let child_policy = self.policy.tighten_for_subagent();
-        let model = spec
-            .model_override
-            .unwrap_or_else(|| self.base_model.clone());
+        let child_policy = if spec.read_only {
+            self.policy.tighten_for_subagent_read_only()
+        } else {
+            self.policy.tighten_for_subagent()
+        };
 
+        let mut child_provider = Arc::clone(&self.provider);
+        let mut child_compactor = Arc::clone(&self.compactor);
+        let mut child_budget = self.budget;
         let mut child_projection = self.projection.clone();
+        let model = if let Some(requested) = spec
+            .model_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(resolver) = &self.model_resolver
+                && let Some(resolved) = resolver.resolve(requested)?
+            {
+                child_provider = resolved.provider;
+                // 跨模型路由切换 Provider 时同步重建子压缩器，防止将目标模型 ID 发往父 Provider 端点
+                child_compactor = Arc::new(ModelCompactor::new(
+                    Arc::clone(&child_provider),
+                    Arc::clone(&self.estimator),
+                ));
+                child_budget = resolved.budget;
+                child_projection.max_tokens = resolved.max_tokens;
+                resolved.model_id
+            } else {
+                requested.to_owned()
+            }
+        } else {
+            self.base_model.clone()
+        };
+
         child_projection.model_override = None;
         child_projection.system_prompt_override = None;
         child_projection.system_prompt_suffix = None;
         child_projection.cache_key = None;
+        if let Some(thinking) = spec.thinking_override {
+            child_projection.thinking = thinking;
+        }
 
         let child_config = RuntimeConfig {
             model,
             system_prompt: spec.system_prompt,
             workspace_root: self.workspace_root.clone(),
-            budget: self.budget,
+            budget: child_budget,
             projection: child_projection,
             truncation: self.truncation.clone(),
             default_tool_timeout: self.default_tool_timeout,
             max_turn_steps: spec.max_steps.max(1),
             is_subagent: true,
+            allow_user_questions: false,
+            synthesize_on_max_steps: true,
             sandbox_enabled: self.sandbox_enabled,
             ..RuntimeConfig::default()
         };
 
         let child_deps = RuntimeDeps {
-            provider: Arc::clone(&self.provider),
+            provider: child_provider,
             store: Arc::clone(&self.store),
             sandbox: Arc::clone(&self.sandbox),
             registry: child_registry,
             policy: child_policy,
             hooks: self.hooks.clone(),
-            compactor: Arc::clone(&self.compactor),
+            compactor: child_compactor,
             estimator: Arc::clone(&self.estimator),
         };
 
-        (child_config, child_deps)
+        Ok((child_config, child_deps))
+    }
+}
+
+async fn drive_child_events(
+    handle: &SessionHandle,
+    event_rx: &mut tokio::sync::mpsc::Receiver<AgentEvent>,
+    child_session_id: SessionId,
+    child_cancel: &CancellationToken,
+    progress: &ProgressSender,
+) -> Result<SubagentResult, CoreError> {
+    let mut all_text = String::new();
+    let mut step_text = String::new();
+    let mut need_step_separator = false;
+    let mut last_error: Option<String> = None;
+
+    loop {
+        tokio::select! {
+            () = child_cancel.cancelled() => {
+                let _ = handle.cancel().await;
+                let _ = handle.shutdown().await;
+                // 等待子 Actor 退出（event_tx 释放），确保子工具/子进程完成优雅清理，消除异步竞态
+                let _ = tokio::time::timeout(Duration::from_millis(200), async {
+                    while event_rx.recv().await.is_some() {}
+                })
+                .await;
+                return Err(CoreError::Cancelled);
+            }
+            maybe_evt = event_rx.recv() => {
+                match maybe_evt {
+                    Some(AgentEvent::ModelTextDelta { delta, .. }) => {
+                        if need_step_separator {
+                            if !all_text.is_empty() && !all_text.ends_with('\n') && !delta.starts_with('\n') {
+                                all_text.push('\n');
+                            }
+                            need_step_separator = false;
+                        }
+                        step_text.push_str(&delta);
+                        all_text.push_str(&delta);
+                    }
+                    Some(AgentEvent::ToolStarted { tool_name, .. }) => {
+                        step_text.clear();
+                        if !all_text.is_empty() {
+                            need_step_separator = true;
+                        }
+                        progress.emit(format!("[subagent] running {tool_name}"));
+                    }
+                    Some(AgentEvent::ToolFinished { tool_name, is_error, .. }) => {
+                        let status = if is_error { "failed" } else { "done" };
+                        progress.emit(format!("[subagent] {tool_name} {status}"));
+                    }
+                    Some(AgentEvent::TurnCompleted { usage, stop_reason, .. }) => {
+                        let _ = handle.shutdown().await;
+                        if stop_reason == StopReason::Cancelled {
+                            return Err(CoreError::Cancelled);
+                        }
+                        if stop_reason == StopReason::Failed {
+                            let detail = last_error.unwrap_or_else(|| {
+                                "subagent turn ended with Failed status".to_owned()
+                            });
+                            return Err(CoreError::Tool(ToolError::ExecutionFailed {
+                                message: detail,
+                            }));
+                        }
+                        let final_text = if step_text.trim().is_empty() {
+                            all_text.trim().to_owned()
+                        } else {
+                            step_text.trim().to_owned()
+                        };
+                        return Ok(SubagentResult {
+                            session_id: child_session_id,
+                            final_text,
+                            usage,
+                            stop_reason,
+                        });
+                    }
+                    Some(AgentEvent::Error { code, message, turn_id, recoverable }) => {
+                        let sanitized = sanitize_subagent_error(&message);
+                        let formatted = format!("subagent error ({code:?}): {sanitized}");
+                        tracing::warn!(%child_session_id, ?code, %sanitized, "subagent error");
+                        last_error = Some(formatted.clone());
+                        if turn_id.is_some() || !recoverable {
+                            let _ = handle.shutdown().await;
+                            return Err(CoreError::Tool(ToolError::ExecutionFailed {
+                                message: formatted,
+                            }));
+                        }
+                    }
+                    Some(_) => {}
+                    None => {
+                        return Err(if child_cancel.is_cancelled() {
+                            CoreError::Cancelled
+                        } else {
+                            CoreError::Tool(ToolError::ExecutionFailed {
+                                message: last_error.unwrap_or_else(|| {
+                                    "subagent event stream closed unexpectedly".to_owned()
+                                }),
+                            })
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn sanitize_subagent_error(raw: &str) -> String {
+    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = collapsed.chars();
+    let head: String = chars.by_ref().take(MAX_PROPAGATED_ERROR_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{head}...")
+    } else if head.is_empty() {
+        "unknown failure".to_owned()
+    } else {
+        head
     }
 }

@@ -1203,6 +1203,7 @@ mod tests {
             EntryPayload::ToolResults {
                 turn_id: TurnId::new(),
                 results: vec![ContentBlock::tool_result_text(orphan_id, "stale", false)],
+                delegated_usage: TokenUsage::default(),
             },
         );
         let a1 = SessionEntry::new(
@@ -1236,6 +1237,7 @@ mod tests {
                     ContentBlock::tool_result_text(id_b.clone(), "ok_b", false),
                     ContentBlock::tool_result_text(id_b.clone(), "dup_b", false),
                 ],
+                delegated_usage: TokenUsage::default(),
             },
         );
 
@@ -1249,8 +1251,7 @@ mod tests {
             &ContextBudget {
                 context_window: 100,
                 reserve_output_tokens: 100,
-                compaction_threshold_percent: 80,
-                max_compaction_trigger_tokens: None,
+                ..ContextBudget::default()
             },
             &HeuristicTokenEstimator,
             &ProjectionConfig::default(),
@@ -1497,6 +1498,7 @@ mod tests {
                         ],
                         is_error: false,
                     }],
+                    delegated_usage: TokenUsage::default(),
                 },
             );
             tr_ids.push(tr.id);
@@ -1586,6 +1588,7 @@ mod tests {
                     "DATA_0_".repeat(600),
                     false,
                 )],
+                delegated_usage: TokenUsage::default(),
             },
         );
         let a1 = SessionEntry::new(
@@ -1612,6 +1615,7 @@ mod tests {
                     "DATA_1_".repeat(600),
                     false,
                 )],
+                delegated_usage: TokenUsage::default(),
             },
         );
 

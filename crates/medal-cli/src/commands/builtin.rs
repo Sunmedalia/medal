@@ -8,6 +8,7 @@ use std::time::Duration;
 use medal_core::{PolicyContext, SessionState, SessionStore};
 use medal_protocol::{
     AgentEvent, ContentBlock, EntryId, EntryPayload, PolicyDecision, PolicyMode, SessionEntry,
+    TodoStatus,
 };
 use medal_store::JsonlSessionStore;
 use tokio::sync::mpsc;
@@ -196,6 +197,15 @@ pub fn builtin_command_metas() -> Vec<CommandMeta> {
             None,
             "Show session, model, mode, git branch, and token summary",
             "Usage: /status\nDisplays a compact status summary of the active runtime session.",
+            ArgCompleterKind::None,
+        ),
+        meta(
+            "todos",
+            &["todo"],
+            CommandCategory::Workflow,
+            None,
+            "Show active branch structured task checklist",
+            "Usage: /todos\nDisplays the structured task checklist maintained by todo_write on the active branch.",
             ArgCompleterKind::None,
         ),
         meta(
@@ -401,6 +411,10 @@ pub async fn execute_builtin<S: CommandSink>(
         }
         "status" => {
             handle_status_cmd(ctx).await?;
+            Ok(CommandAction::Continue)
+        }
+        "todos" => {
+            handle_todos_cmd(ctx).await?;
             Ok(CommandAction::Continue)
         }
         "diff" => {
@@ -1115,8 +1129,18 @@ async fn handle_status_cmd<S: CommandSink>(
         .title
         .as_deref()
         .map_or_else(String::new, |t| format!(" | title=\"{t}\""));
+    let todo_part = if snap.todos.is_empty() {
+        String::new()
+    } else {
+        let done = snap
+            .todos
+            .iter()
+            .filter(|t| t.status == TodoStatus::Completed)
+            .count();
+        format!(" | todos={done}/{}", snap.todos.len())
+    };
     ctx.renderer.write_notice(&format!(
-        "session={} | head={:?} | model={} ({:?}) | mode={} | sandbox={} | ctx={}% | total_tokens={}{cost_str}{branch_part}{title_part}",
+        "session={} | head={:?} | model={} ({:?}) | mode={} | sandbox={} | ctx={}% | total_tokens={}{cost_str}{todo_part}{branch_part}{title_part}",
         ctx.session_id,
         snap.head_entry_id,
         snap.model,
@@ -1126,6 +1150,33 @@ async fn handle_status_cmd<S: CommandSink>(
         snap.context.utilization_percent,
         usage.total_tokens()
     ))
+}
+
+async fn handle_todos_cmd<S: CommandSink>(
+    ctx: &mut CommandExecContext<'_, S>,
+) -> Result<(), CliError> {
+    let snap = ctx.handle.snapshot().await?;
+    if snap.todos.is_empty() {
+        ctx.renderer
+            .write_notice("no tasks in active branch checklist")?;
+        return Ok(());
+    }
+    let done = snap
+        .todos
+        .iter()
+        .filter(|t| t.status == TodoStatus::Completed)
+        .count();
+    let mut out = format!("Active tasks ({done}/{} completed):\n", snap.todos.len());
+    for item in &snap.todos {
+        let icon = match item.status {
+            TodoStatus::Completed => "[x]",
+            TodoStatus::InProgress => "[>]",
+            TodoStatus::Pending => "[ ]",
+            TodoStatus::Cancelled => "[-]",
+        };
+        let _ = writeln!(out, "  {icon} ({}) {}", item.id, item.content);
+    }
+    ctx.renderer.write_plain(out.trim_end())
 }
 
 fn handle_diff_cmd<S: CommandSink>(

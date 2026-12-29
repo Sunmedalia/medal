@@ -11,8 +11,8 @@ use crate::status_bar::{StatusBarView, desired_status_bar_height, render_status_
 use crate::theme::ThemePalette;
 use crate::transcript::{TranscriptLog, render_entry_compact_with_opts};
 use crate::widgets::{
-    push_streaming_thinking_lines, push_streaming_tools_lines, render_active_area,
-    render_status_strip,
+    has_active_todos, push_streaming_thinking_lines, push_streaming_tools_lines,
+    render_active_area, render_status_strip, render_todo_strip,
 };
 use crate::wrap::{truncate_line_to_width, truncate_str_to_width, wrap_line};
 
@@ -252,6 +252,7 @@ pub fn render_fullscreen_workspace(
             || !state.follow_up_queue.is_empty()
             || state.bg_activity.is_some(),
     );
+    let todo_h = u16::from(has_active_todos(state));
 
     let max_dock_h = if state.overlay.is_some() {
         area.height.max(1)
@@ -261,6 +262,7 @@ pub fn render_fullscreen_workspace(
     let max_active_h = max_dock_h
         .saturating_sub(sb_h)
         .saturating_sub(status_h)
+        .saturating_sub(todo_h)
         .max(1);
     let (active_h, comp_max) = if let Some(overlay) = &state.overlay {
         (
@@ -278,12 +280,19 @@ pub fn render_fullscreen_workspace(
         (comp_h.saturating_add(pop_h).min(max_active_h), cmax)
     };
 
-    let dock_h = status_h.saturating_add(active_h).saturating_add(sb_h);
+    let dock_h = todo_h
+        .saturating_add(status_h)
+        .saturating_add(active_h)
+        .saturating_add(sb_h);
     let pane_h = area.height.saturating_sub(dock_h);
 
     render_history_pane(state, area, pane_h, buf);
 
     let mut dock_y = area.y.saturating_add(pane_h);
+    if todo_h > 0 {
+        render_todo_strip(state, Rect::new(area.x, dock_y, area.width, 1), buf);
+        dock_y = dock_y.saturating_add(1);
+    }
     if status_h > 0 {
         render_status_strip(state, Rect::new(area.x, dock_y, area.width, 1), buf);
         dock_y = dock_y.saturating_add(1);

@@ -1,5 +1,6 @@
 //! 底部动态视口布局编排器：流式尾部、多工具并发进度、状态条、覆盖层、编辑器与自适应状态栏。
 
+use medal_protocol::TodoStatus;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
@@ -7,7 +8,7 @@ use ratatui::widgets::Widget;
 
 use crate::composer::ComposerRenderCtx;
 use crate::fullscreen::status_bar_view_from_state;
-use crate::popup::{ActiveOverlay, render_help_overlay, render_picker_box};
+use crate::popup::{ActiveOverlay, escape_untrusted_text, render_help_overlay, render_picker_box};
 use crate::state::TuiState;
 use crate::status_bar::{desired_status_bar_height, render_status_bar};
 use crate::wrap::{compact_model_display, truncate_line_to_width, truncate_str_to_width};
@@ -38,10 +39,12 @@ pub fn desired_viewport_height(state: &TuiState, screen_width: u16, screen_heigh
             || !state.follow_up_queue.is_empty()
             || state.bg_activity.is_some(),
     );
+    let todo_h = u16::from(has_active_todos(state));
     let tail_budget = screen_height
         .saturating_sub(footer_h)
         .saturating_sub(active_h)
         .saturating_sub(status_h)
+        .saturating_sub(todo_h)
         .min((screen_height / 3).max(2));
     let tail_lines = build_streaming_tail_lines(state, screen_width);
     let tail_h = u16::try_from(tail_lines.len())
@@ -49,6 +52,7 @@ pub fn desired_viewport_height(state: &TuiState, screen_width: u16, screen_heigh
         .min(tail_budget);
 
     tail_h
+        .saturating_add(todo_h)
         .saturating_add(status_h)
         .saturating_add(active_h)
         .saturating_add(footer_h)
@@ -77,16 +81,20 @@ pub fn render_inline_viewport(
                 || !state.follow_up_queue.is_empty()
                 || state.bg_activity.is_some()),
     );
+    let todo_h = u16::from(remaining_h > status_h && has_active_todos(state));
 
     let max_body_h = screen_height.saturating_sub(footer_h).max(2);
     let (active_h, comp_max) = if let Some(overlay) = &state.overlay {
-        let cap = remaining_h.saturating_sub(status_h).max(1);
+        let cap = remaining_h
+            .saturating_sub(status_h)
+            .saturating_sub(todo_h)
+            .max(1);
         let h = overlay
             .desired_height(area.width, cap, &state.theme)
             .min(cap);
         (h, 0)
     } else {
-        let cap = remaining_h.saturating_sub(status_h);
+        let cap = remaining_h.saturating_sub(status_h).saturating_sub(todo_h);
         let cmax = (max_body_h / 2).clamp(3, 8).min(cap);
         let comp_h = state.composer.desired_height(area.width, cmax);
         let pop_max = cap.saturating_sub(comp_h);
@@ -95,6 +103,7 @@ pub fn render_inline_viewport(
     };
 
     let tail_h = remaining_h
+        .saturating_sub(todo_h)
         .saturating_sub(status_h)
         .saturating_sub(active_h);
 
@@ -108,6 +117,12 @@ pub fn render_inline_viewport(
         }
         y = y.saturating_add(tail_h);
         remaining_h = remaining_h.saturating_sub(tail_h);
+    }
+
+    if todo_h > 0 && remaining_h > 0 {
+        render_todo_strip(state, Rect::new(area.x, y, area.width, 1), buf);
+        y = y.saturating_add(1);
+        remaining_h = remaining_h.saturating_sub(1);
     }
 
     if status_h > 0 && remaining_h > 0 {
@@ -217,6 +232,47 @@ pub(crate) fn build_streaming_tail_lines(state: &TuiState, width: u16) -> Vec<Li
     lines
 }
 
+/// 当会话存在未完成的任务（`Pending` 或 `InProgress`）时返回 `true`。
+pub(crate) fn has_active_todos(state: &TuiState) -> bool {
+    state
+        .todos
+        .iter()
+        .any(|t| matches!(t.status, TodoStatus::Pending | TodoStatus::InProgress))
+}
+
+/// 在状态条上方渲染紧凑的单行实时任务进度条（全部完成后自动隐藏）。
+pub(crate) fn render_todo_strip(state: &TuiState, area: Rect, buf: &mut Buffer) {
+    let theme = &state.theme;
+    let total = state.todos.len();
+    let done = state
+        .todos
+        .iter()
+        .filter(|t| t.status == TodoStatus::Completed)
+        .count();
+    let active = state
+        .todos
+        .iter()
+        .find(|t| t.status == TodoStatus::InProgress)
+        .or_else(|| state.todos.iter().find(|t| t.status == TodoStatus::Pending));
+    let mut spans = vec![
+        Span::styled("☑ ", theme.accent),
+        Span::styled(format!("Tasks {done}/{total}"), theme.bold),
+    ];
+    if let Some(item) = active {
+        let icon = if item.status == TodoStatus::InProgress {
+            "▸"
+        } else {
+            "○"
+        };
+        let safe_content = escape_untrusted_text(&item.content);
+        let label =
+            truncate_str_to_width(&safe_content, usize::from(area.width).saturating_sub(26));
+        spans.push(Span::styled(format!("  {icon} {label}"), theme.info));
+    }
+    spans.push(Span::styled("  (/todos)", theme.dim));
+    truncate_line_to_width(&Line::from(spans), area.width).render(area, buf);
+}
+
 pub(crate) fn render_status_strip(state: &TuiState, area: Rect, buf: &mut Buffer) {
     let theme = &state.theme;
     let spinner =
@@ -322,6 +378,7 @@ fn render_overlay_area(
     let theme = &state.theme;
     match overlay {
         ActiveOverlay::Approval(app) => app.render(area, buf, theme, state.config.read_only),
+        ActiveOverlay::UserQuestion(q) => q.render(area, buf, theme),
         ActiveOverlay::ModelPicker(mp) => {
             let scope = if mp.ready_only || mp.discovered.is_some() {
                 "all"

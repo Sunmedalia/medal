@@ -10,7 +10,8 @@
 use std::collections::{HashMap, HashSet};
 
 use medal_protocol::{
-    ContentBlock, EntryId, EntryPayload, SessionEntry, SessionId, ThinkingConfig, TokenUsage,
+    ContentBlock, EntryId, EntryPayload, SessionEntry, SessionId, ThinkingConfig, TodoItem,
+    TokenUsage,
 };
 
 use crate::error::StateError;
@@ -50,7 +51,9 @@ pub struct SessionState {
     title: Option<String>,
     /// 最近一次通过 `ThinkingChanged` 设置的思考配置（由当前活跃分支推导）。
     thinking: Option<ThinkingConfig>,
-    /// 本会话全部分支累计消耗的 Token 统计（包含压缩开销）。
+    /// 当前活跃分支上的最新结构化任务清单（由 `TodoListUpdated` 维护，随分叉隔离）。
+    todos: Vec<TodoItem>,
+    /// 本会话全部分支累计消耗的 Token 统计（包含压缩开销与委派子代理消耗）。
     cumulative_usage: TokenUsage,
 }
 
@@ -67,6 +70,7 @@ impl SessionState {
             workspace_root: None,
             title: None,
             thinking: None,
+            todos: Vec::new(),
             cumulative_usage: TokenUsage::default(),
         }
     }
@@ -118,7 +122,12 @@ impl SessionState {
         self.thinking.as_ref()
     }
 
-    /// 返回会话累计 Token 消耗（含全部分支及上下文压缩消耗）。
+    /// 返回当前活跃分支上的结构化任务清单快照。
+    pub fn todos(&self) -> &[TodoItem] {
+        &self.todos
+    }
+
+    /// 返回会话累计 Token 消耗（含全部分支、上下文压缩与子代理委派消耗）。
     pub const fn cumulative_usage(&self) -> TokenUsage {
         self.cumulative_usage
     }
@@ -201,9 +210,17 @@ impl SessionState {
             EntryPayload::ThinkingChanged { thinking } => {
                 self.thinking = Some(thinking.clone());
             }
+            EntryPayload::TodoListUpdated { items } => {
+                self.todos.clone_from(items);
+            }
             EntryPayload::AssistantMessage { usage, .. }
             | EntryPayload::CompactionCheckpoint { usage, .. } => {
                 self.cumulative_usage.accumulate(usage);
+            }
+            EntryPayload::ToolResults {
+                delegated_usage, ..
+            } => {
+                self.cumulative_usage.accumulate(delegated_usage);
             }
             _ => {}
         }
@@ -238,7 +255,7 @@ impl SessionState {
         Ok(())
     }
 
-    /// 沿当前活跃分支重算 `model` / `title` / `thinking`，避免废弃分叉分支污染活跃元数据。
+    /// 沿当前活跃分支重算 `model` / `title` / `thinking` / `todos`，避免废弃分叉分支污染活跃元数据。
     fn recompute_active_branch_metadata(&mut self) {
         let Ok(branch) = self.active_branch() else {
             return;
@@ -246,6 +263,7 @@ impl SessionState {
         let mut model = None;
         let mut title = None;
         let mut thinking = None;
+        let mut todos = Vec::new();
         for entry in branch {
             match &entry.payload {
                 EntryPayload::SessionCreated {
@@ -264,12 +282,16 @@ impl SessionState {
                 } => {
                     thinking = Some(next_thinking.clone());
                 }
+                EntryPayload::TodoListUpdated { items } => {
+                    todos.clone_from(items);
+                }
                 _ => {}
             }
         }
         self.model = model;
         self.title = title;
         self.thinking = thinking;
+        self.todos = todos;
     }
 
     /// 沿 `head -> parent_id -> root` 回溯并反序，返回当前活跃分支从根到 `HEAD` 的正序路径。

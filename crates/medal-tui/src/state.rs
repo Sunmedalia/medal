@@ -5,8 +5,8 @@ use std::collections::VecDeque;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
 use medal_core::{ContextBreakdown, RewindPoint, ThinkingMode};
 use medal_protocol::{
-    AgentEvent, ApprovalDecision, EntryId, PolicyMode, SessionId, StopReason, TokenUsage,
-    ToolCallId, TurnId,
+    AgentEvent, ApprovalDecision, EntryId, PolicyMode, SessionId, StopReason, TodoItem, TokenUsage,
+    ToolCallId, TurnId, UserQuestionRequest, UserQuestionResponse,
 };
 use medal_provider::{ModelPricing, WireProtocol};
 use serde_json::Value;
@@ -16,6 +16,7 @@ use crate::fullscreen::FullscreenState;
 use crate::markdown::{MarkdownRenderOptions, MarkdownStreamCollector};
 use crate::overlay_auth::{AuthOverlayState, AuthProbeStatus, ProviderAuthItem};
 use crate::overlay_doctor::{DoctorCheckItem, DoctorOverlayState};
+use crate::overlay_question::{PendingUserQuestion, UserQuestionOverlayState};
 use crate::overlay_settings::{SettingsOverlayState, SettingsSnapshot};
 use crate::overlay_statusbar::StatusBarOverlayState;
 use crate::popup::{
@@ -283,6 +284,8 @@ pub enum TuiEvent {
     MarkdownLineNumbersUpdated(bool),
     /// 更新全屏鼠标滚轮滚动开关。
     MouseScrollUpdated(bool),
+    /// 同步会话活跃分支的任务清单（用于恢复或分叉回退后对齐视图）。
+    TodosUpdated(Vec<TodoItem>),
 }
 
 /// [`TuiState`] 归约后交由桥接层执行的副作用动作。
@@ -311,6 +314,13 @@ pub enum TuiAction {
         decision: ApprovalDecision,
         /// 是否同步切换为 `AutoEdit` 模式。
         switch_to_auto_edit: bool,
+    },
+    /// 回复挂起的 `ask_user` 用户提问请求。
+    AnswerUserQuestion {
+        /// 匹配的调用 ID。
+        call_id: ToolCallId,
+        /// 用户的选择或自定义文本答复。
+        response: UserQuestionResponse,
     },
     /// 运行中切换权限策略模式。
     SetPolicyMode(PolicyMode),
@@ -465,6 +475,8 @@ pub struct TuiState {
     pub compacting_started_tick: u64,
     /// 后台非阻塞操作提示（如 `Syncing models.dev catalog...`）。
     pub bg_activity: Option<String>,
+    /// 当前活跃分支上的结构化任务清单（由 `todo_write` 维护，驱动实时任务条）。
+    pub todos: Vec<TodoItem>,
     /// 本轮已发出的运行中 Steer 次数。
     pub steer_sent_count: usize,
     /// `Alt+Enter` 排队的 Follow-up 提示词队列。
@@ -521,6 +533,7 @@ impl TuiState {
             compacting: false,
             compacting_started_tick: 0,
             bg_activity: None,
+            todos: Vec::new(),
             steer_sent_count: 0,
             follow_up_queue: VecDeque::new(),
             show_live_thinking: false,
@@ -1172,6 +1185,14 @@ impl TuiState {
                 width,
                 &mut actions,
             ),
+            AgentEvent::UserQuestionRequested {
+                turn_id,
+                call_id,
+                request,
+            } => self.on_user_question_requested(turn_id, call_id, request, &mut actions),
+            AgentEvent::TodoListUpdated { items } => {
+                self.todos = items;
+            }
             AgentEvent::TurnCompleted {
                 usage, stop_reason, ..
             } => self.on_turn_completed(usage, stop_reason, width, &mut actions),
@@ -1221,6 +1242,36 @@ impl TuiState {
                     width,
                 );
             }
+        }
+        if self.is_fullscreen_transcript() {
+            let target = self.return_screen_mode;
+            self.screen_mode = target;
+            if target == ScreenMode::Inline {
+                actions.push(TuiAction::LeaveAltScreen);
+            } else if self.mouse_scroll_enabled {
+                actions.push(TuiAction::SetMouseCapture(true));
+            }
+        }
+    }
+
+    fn on_user_question_requested(
+        &mut self,
+        turn_id: TurnId,
+        call_id: ToolCallId,
+        request: UserQuestionRequest,
+        actions: &mut Vec<TuiAction>,
+    ) {
+        let pending = PendingUserQuestion {
+            turn_id,
+            call_id,
+            request,
+        };
+        if let Some(ActiveOverlay::UserQuestion(q)) = &mut self.overlay {
+            q.push(pending);
+        } else {
+            let mut q = UserQuestionOverlayState::default();
+            q.push(pending);
+            self.overlay = Some(ActiveOverlay::UserQuestion(q));
         }
         if self.is_fullscreen_transcript() {
             let target = self.return_screen_mode;
@@ -1291,7 +1342,10 @@ impl TuiState {
         self.turn.turn_id = None;
         self.turn.active_tools.clear();
         self.steer_sent_count = 0;
-        if matches!(self.overlay, Some(ActiveOverlay::Approval(_))) {
+        if matches!(
+            self.overlay,
+            Some(ActiveOverlay::Approval(_) | ActiveOverlay::UserQuestion(_))
+        ) {
             self.overlay = None;
         }
 
@@ -1567,6 +1621,9 @@ impl TuiState {
             TuiEvent::MouseScrollUpdated(enabled) => {
                 self.mouse_scroll_enabled = enabled;
             }
+            TuiEvent::TodosUpdated(items) => {
+                self.todos = items;
+            }
             _ => {}
         }
     }
@@ -1585,6 +1642,7 @@ impl TuiState {
         self.compacting = false;
         self.steer_sent_count = 0;
         self.follow_up_queue.clear();
+        self.todos.clear();
         self.overlay = None;
         self.viewer = TranscriptViewerState::default();
         self.fullscreen.invalidate_cache();
@@ -1630,6 +1688,23 @@ impl TuiState {
         }
     }
 
+    fn handle_user_question_overlay_key(
+        &mut self,
+        mut q: UserQuestionOverlayState,
+        key: KeyEvent,
+    ) -> Vec<TuiAction> {
+        let maybe_reply = q.handle_key(key);
+        if !q.is_empty() {
+            self.overlay = Some(ActiveOverlay::UserQuestion(q));
+        }
+        match maybe_reply {
+            Some((call_id, response)) => {
+                vec![TuiAction::AnswerUserQuestion { call_id, response }]
+            }
+            None => Vec::new(),
+        }
+    }
+
     fn open_model_picker(&mut self) {
         let picker = ModelPickerState::new(self.models.clone());
         self.overlay = Some(ActiveOverlay::ModelPicker(picker));
@@ -1672,12 +1747,15 @@ impl TuiState {
         };
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return match overlay {
-                ActiveOverlay::Approval(_) => vec![TuiAction::Cancel],
+                ActiveOverlay::Approval(_) | ActiveOverlay::UserQuestion(_) => {
+                    vec![TuiAction::Cancel]
+                }
                 _ => Vec::new(),
             };
         }
         match overlay {
             ActiveOverlay::Approval(app) => self.handle_approval_overlay_key(app, key, width),
+            ActiveOverlay::UserQuestion(q) => self.handle_user_question_overlay_key(q, key),
             ActiveOverlay::ModelPicker(mp) => self.handle_model_picker_key(mp, key),
             ActiveOverlay::SessionPicker(sp) => self.handle_session_picker_key(sp, key),
             ActiveOverlay::RewindPicker(picker) => {
@@ -2317,6 +2395,11 @@ fn handle_overlay_paste(overlay: &mut ActiveOverlay, raw: &str, _ws: &str) {
         ActiveOverlay::Approval(app) => {
             if app.editing_reason {
                 app.reason_input.push_str(cleaned);
+            }
+        }
+        ActiveOverlay::UserQuestion(q) => {
+            if q.editing_freeform {
+                q.freeform_input.push_str(cleaned);
             }
         }
         ActiveOverlay::ModelPicker(mp) => {
@@ -3919,5 +4002,67 @@ mod tests {
             .join("\n");
         assert!(s_rendered.contains("deepseek-v4.1-flash ▸"), "{s_rendered}");
         assert!(!s_rendered.contains("workbuddy-ai/"), "{s_rendered}");
+    }
+
+    #[test]
+    fn user_question_overlay_and_todo_strip_render_and_dispatch() {
+        let mut st = test_state();
+        let tid = TurnId::new();
+        let cid = ToolCallId::new("ask_1").unwrap();
+
+        st.apply_agent_event(
+            AgentEvent::TodoListUpdated {
+                items: vec![
+                    TodoItem {
+                        id: "1".to_owned(),
+                        content: "Inspect files".to_owned(),
+                        status: medal_protocol::TodoStatus::Completed,
+                    },
+                    TodoItem {
+                        id: "2".to_owned(),
+                        content: "Implement feature".to_owned(),
+                        status: medal_protocol::TodoStatus::InProgress,
+                    },
+                ],
+            },
+            80,
+        );
+        let h_active = desired_viewport_height(&st, 80, 24);
+        let area = ratatui::layout::Rect::new(0, 0, 80, h_active);
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        let _ = render_inline_viewport(&st, area, 24, &mut buf);
+        let rendered: String = buf
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(rendered.contains("Tasks 1/2"), "{rendered}");
+        assert!(rendered.contains("Implement feature"), "{rendered}");
+
+        st.apply_agent_event(
+            AgentEvent::UserQuestionRequested {
+                turn_id: tid,
+                call_id: cid.clone(),
+                request: UserQuestionRequest {
+                    question: "Use SQLite?".to_owned(),
+                    options: vec![medal_protocol::UserQuestionOption {
+                        label: "Yes".to_owned(),
+                        description: None,
+                    }],
+                    multi_select: false,
+                    allow_freeform: true,
+                },
+            },
+            80,
+        );
+        assert!(matches!(st.overlay, Some(ActiveOverlay::UserQuestion(_))));
+        let acts = st.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 80, 24);
+        assert_eq!(acts.len(), 1);
+        assert!(matches!(
+            &acts[0],
+            TuiAction::AnswerUserQuestion { call_id, response }
+                if call_id == &cid && response.selected_options == vec!["Yes"]
+        ));
+        assert!(st.overlay.is_none());
     }
 }
