@@ -79,6 +79,11 @@ impl SeatbeltSandbox {
             .collect();
         Ok(Self { guard, config })
     }
+
+    /// 返回绑定到当前沙箱的配置只读引用。
+    pub const fn config(&self) -> &SeatbeltConfig {
+        &self.config
+    }
 }
 
 /// 纯函数：构造 macOS `sandbox-exec` 使用的 SBPL 策略字符串。

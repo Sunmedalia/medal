@@ -17,7 +17,6 @@ edition = "2024"
 rust-version = "1.88"
 license = "MIT"
 repository = "https://github.com/Sunmedalia/medal"
-homepage = "https://github.com/Sunmedalia/medal"
 
 [workspace.dependencies]
 medal-protocol = { path = "crates/medal-protocol" }
