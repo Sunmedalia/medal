@@ -16,7 +16,11 @@ use ratatui::widgets::Widget;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
+use crate::chrome::{render_box_bottom_hints, render_box_top};
 use crate::diff::build_edit_preview_diff;
+use crate::overlay_auth::AuthOverlayState;
+use crate::overlay_doctor::DoctorOverlayState;
+use crate::overlay_settings::SettingsOverlayState;
 use crate::theme::ThemePalette;
 use crate::transcript::{
     TranscriptEntry, TranscriptLog, format_tool_header, render_entry_inspector,
@@ -24,7 +28,7 @@ use crate::transcript::{
 use crate::wrap::{display_width, truncate_line_to_width, truncate_str_to_width, wrap_line};
 
 const MAX_INDEXED_FILES: usize = 4_000;
-const MAX_POPUP_ROWS: usize = 8;
+pub(crate) const MAX_POPUP_ROWS: usize = 8;
 
 /// 斜杠命令参数补全种类（与 `medal-cli` 注册表一一对应）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +55,16 @@ pub enum SlashCompleterKind {
     ReviewFlag,
     /// 补全工作区相对路径。
     FilePath,
+    /// 补全提供商 ID（用于 `/login` 与 `/logout`）。
+    ProviderId,
+    /// 补全 `/models` 子动作。
+    ModelsAction,
+    /// 补全 `/config` 子动作。
+    ConfigAction,
+    /// 补全 `/doctor` 子动作。
+    DoctorAction,
+    /// 补全 `/sessions` 子动作。
+    SessionsAction,
 }
 
 /// 斜杠命令元信息快照（供实时补全与 `/help` 展示）。
@@ -91,6 +105,10 @@ pub struct ModelOption {
     pub input_per_mtok: Option<f64>,
     /// 输出单价（$/1M tokens）。
     pub output_per_mtok: Option<f64>,
+    /// 当前是否已有可用凭据（或免密本地网关）。
+    pub auth_ready: bool,
+    /// 凭据来源标签（如 `"auth.json"` / `"env"` / `"no key"`）。
+    pub auth_tag: Option<String>,
 }
 
 /// 会话候选项（供 `/resume` 交互选择器使用）。
@@ -276,6 +294,7 @@ impl AutocompletePopup {
     }
 
     /// 根据当前编辑文本与光标重算 `/` 命令、命令参数与 `@path` 补全候选。
+    #[expect(clippy::too_many_arguments, reason = "pure autocomplete reducer")]
     pub fn recompute(
         &mut self,
         text: &str,
@@ -283,6 +302,7 @@ impl AutocompletePopup {
         commands: &[SlashCommandItem],
         models: &[ModelOption],
         sessions: &[SessionOption],
+        providers: &[String],
         files: &FileIndex,
     ) {
         let mut safe_cursor = cursor.min(text.len());
@@ -315,8 +335,9 @@ impl AutocompletePopup {
             {
                 let arg_part = rest.trim_start_matches(char::is_whitespace);
                 let arg_start = prefix.len() - arg_part.len();
-                let candidates =
-                    compute_arg_candidates(cmd_raw, arg_part, commands, models, sessions, files);
+                let candidates = compute_arg_candidates(
+                    cmd_raw, arg_part, commands, models, sessions, providers, files,
+                );
                 self.set_candidates(candidates, arg_start, prefix.len());
                 return;
             }
@@ -543,6 +564,7 @@ fn compute_arg_candidates(
     commands: &[SlashCommandItem],
     models: &[ModelOption],
     sessions: &[SessionOption],
+    providers: &[String],
     files: &FileIndex,
 ) -> Vec<CompletionItem> {
     let key = cmd_raw.to_ascii_lowercase();
@@ -597,6 +619,39 @@ fn compute_arg_candidates(
             ],
             &needle,
         ),
+        SlashCompleterKind::ModelsAction => filter_static_choices(
+            &[
+                ("list", "List catalog models"),
+                ("show", "Inspect details of a model"),
+                ("sync", "Sync models.dev catalog online"),
+            ],
+            &needle,
+        ),
+        SlashCompleterKind::ConfigAction => filter_static_choices(
+            &[
+                ("show", "Show effective redacted configuration"),
+                ("path", "Show config, auth, and session paths"),
+                ("edit", "Open interactive /settings editor"),
+                ("reload", "Reload config.toml & auth.json from disk"),
+            ],
+            &needle,
+        ),
+        SlashCompleterKind::DoctorAction => filter_static_choices(
+            &[
+                ("report", "Print diagnostics report to transcript"),
+                ("fix", "Run safe automatic repairs"),
+            ],
+            &needle,
+        ),
+        SlashCompleterKind::SessionsAction => filter_static_choices(
+            &[
+                ("all", "List sessions across all workspaces"),
+                ("show", "Inspect entries in a saved session"),
+                ("delete", "Delete a saved session"),
+            ],
+            &needle,
+        ),
+        SlashCompleterKind::ProviderId => complete_provider_ids(providers, &needle),
         SlashCompleterKind::CommandName => complete_command_names(commands, &needle),
         SlashCompleterKind::ModelId => complete_model_ids(models, &needle),
         SlashCompleterKind::SessionId => complete_session_ids(sessions, &needle),
@@ -611,6 +666,29 @@ fn compute_arg_candidates(
         SlashCompleterKind::FilePath => complete_file_items(files, &needle),
         SlashCompleterKind::None => Vec::new(),
     }
+}
+
+fn complete_provider_ids(providers: &[String], needle: &str) -> Vec<CompletionItem> {
+    let mut source: Vec<&str> = if providers.is_empty() {
+        vec!["anthropic", "openai", "deepseek", "openrouter"]
+    } else {
+        providers.iter().map(String::as_str).collect()
+    };
+    source.sort_unstable();
+    source.dedup();
+    source
+        .into_iter()
+        .filter_map(|p| {
+            let (_, idxs) = fuzzy_score(p, needle)?;
+            Some(CompletionItem {
+                display: p.to_owned(),
+                replacement: p.to_owned(),
+                description: "provider".to_owned(),
+                match_indices: idxs,
+                append_space: false,
+            })
+        })
+        .collect()
 }
 
 fn filter_static_choices(choices: &[(&str, &str)], needle: &str) -> Vec<CompletionItem> {
@@ -1327,17 +1405,101 @@ impl<T> PickerState<T> {
     }
 }
 
+/// 模型交互选择器状态（支持过滤、仅显示已配置密钥模型、`Ctrl+K` 配置密钥与 `F5` 同步目录）。
+#[derive(Debug, Clone)]
+pub struct ModelPickerState {
+    /// 通用模糊选择器内部状态。
+    pub picker: PickerState<ModelOption>,
+    /// 是否仅展示已具备可用凭据的模型（`Tab` 切换）。
+    pub ready_only: bool,
+}
+
+impl ModelPickerState {
+    /// 构造模型选择器状态。
+    pub fn new(models: Vec<ModelOption>) -> Self {
+        Self {
+            picker: PickerState::new("Switch Model", models, false),
+            ready_only: false,
+        }
+    }
+
+    /// 根据过滤词与 `ready_only` 开关重新过滤候选模型。
+    pub fn refilter(&mut self) {
+        let ready_only = self.ready_only;
+        self.picker.refilter(|m| {
+            if ready_only && !m.auth_ready {
+                return None;
+            }
+            Some(format!("{} {}", m.provider_id, m.model_id))
+        });
+    }
+}
+
+/// 会话恢复与管理选择器状态（支持工作区范围切换、内联重命名、导出与二次确认删除）。
+#[derive(Debug, Clone)]
+pub struct SessionPickerState {
+    /// 通用模糊选择器内部状态。
+    pub picker: PickerState<SessionOption>,
+    /// 当前会话绑定的工作区根目录。
+    pub workspace_path: String,
+    /// 内联重命名草稿 `(session_id, draft_title)`。
+    pub renaming: Option<(SessionId, String)>,
+    /// 等待删除二次确认的目标会话 ID。
+    pub confirm_delete: Option<SessionId>,
+    /// 底部提示消息。
+    pub status_msg: Option<(String, bool)>,
+}
+
+impl SessionPickerState {
+    /// 构造会话选择器并默认过滤当前工作区会话。
+    pub fn new(sessions: Vec<SessionOption>, workspace_path: String) -> Self {
+        let mut st = Self {
+            picker: PickerState::new("Resume & Manage Sessions", sessions, false),
+            workspace_path,
+            renaming: None,
+            confirm_delete: None,
+            status_msg: None,
+        };
+        st.refilter();
+        st
+    }
+
+    /// 按过滤词与工作区作用域开关重新过滤会话列表。
+    pub fn refilter(&mut self) {
+        let show_all = self.picker.show_all;
+        let ws = self.workspace_path.as_str();
+        self.picker.refilter(|s| {
+            if !show_all && s.workspace_root.as_deref().is_some_and(|w| w != ws) {
+                None
+            } else {
+                Some(format!(
+                    "{} {} {}",
+                    s.id,
+                    s.model,
+                    s.title.as_deref().unwrap_or("")
+                ))
+            }
+        });
+    }
+}
+
 /// 当前正在底部占位的交互式模态覆盖层。
 #[derive(Debug, Clone)]
 pub enum ActiveOverlay {
     /// 工具人工审批面板（含排队与拒绝理由输入）。
     Approval(ApprovalOverlayState),
     /// 模型交互模糊选择器（`Ctrl+P` / `/model`）。
-    ModelPicker(PickerState<ModelOption>),
-    /// 会话恢复模糊选择器（`/resume`）。
-    SessionPicker(PickerState<SessionOption>),
+    ModelPicker(ModelPickerState),
+    /// 会话恢复与管理选择器（`/resume`）。
+    SessionPicker(SessionPickerState),
     /// 非破坏式 DAG 回退选择器（`Esc Esc` / `/rewind`）。
     RewindPicker(PickerState<RewindPoint>),
+    /// API Key 与自定义网关交互配置浮窗（`/login`）。
+    Auth(AuthOverlayState),
+    /// 交互式配置编辑器浮窗（`/settings`）。
+    Settings(SettingsOverlayState),
+    /// 环境健康诊断与一键修复浮窗（`/doctor`）。
+    Doctor(DoctorOverlayState),
     /// 快捷键与斜杠命令速查卡（`/help`）。
     Help {
         /// 当前滚动行偏移。
@@ -1350,10 +1512,13 @@ impl ActiveOverlay {
     pub fn desired_height(&self, width: u16, max_height: u16, theme: &ThemePalette) -> u16 {
         match self {
             Self::Approval(app) => app.desired_height(width, max_height, theme),
-            Self::ModelPicker(p) => picker_height(p.filtered.len(), max_height),
-            Self::SessionPicker(p) => picker_height(p.filtered.len(), max_height),
+            Self::ModelPicker(m) => picker_height(m.picker.filtered.len(), max_height),
+            Self::SessionPicker(s) => picker_height(s.picker.filtered.len(), max_height),
             Self::RewindPicker(p) => picker_height(p.filtered.len(), max_height),
-            Self::Help { .. } => max_height.clamp(8, 16),
+            Self::Auth(a) => a.desired_height(max_height),
+            Self::Settings(s) => s.desired_height(max_height),
+            Self::Doctor(d) => d.desired_height(max_height),
+            Self::Help { .. } => max_height.clamp(8, 18),
         }
     }
 }
@@ -1587,24 +1752,12 @@ pub fn render_help_overlay(
     }
     let box_w = usize::from(area.width);
     let inner_w = box_w.saturating_sub(4);
-    let title = truncate_str_to_width(" Keyboard Shortcuts & Commands ", box_w.saturating_sub(2));
-    let fill = box_w
-        .saturating_sub(2)
-        .saturating_sub(display_width(&title));
-    Line::from(vec![
-        Span::styled("╭", theme.border_focus),
-        Span::styled(title, theme.brand),
-        Span::styled("─".repeat(fill), theme.border_focus),
-        Span::styled("╮", theme.border_focus),
-    ])
-    .render(Rect::new(area.x, area.y, area.width, 1), buf);
 
     let mut rows = vec![
-        "Enter submit / mid-turn steer  |  Alt+Enter queue / newline  |  Shift+Enter newline"
+        "Enter submit / steer  |  Alt+Enter queue / newline  |  Shift+Enter newline".to_owned(),
+        "Shift+Tab mode  |  Ctrl+P models  |  Ctrl+T thinking  |  Ctrl+O full transcript"
             .to_owned(),
-        "Shift+Tab cycle mode  |  Ctrl+P models  |  Ctrl+T thinking  |  Ctrl+O full transcript"
-            .to_owned(),
-        "Esc cancel/close  |  Esc Esc rewind  |  Ctrl+R history search  |  !cmd local shell"
+        "Esc cancel/close  |  Esc Esc rewind  |  /login keys  |  /settings prefs  |  /doctor fix"
             .to_owned(),
         String::new(),
     ];
@@ -1623,6 +1776,19 @@ pub fn render_help_overlay(
     let visible = usize::from(area.height.saturating_sub(2));
     let max_scroll = rows.len().saturating_sub(visible);
     let start = scroll.min(max_scroll);
+    let badge = if rows.len() > visible {
+        format!(" {}/{} ", start + 1, rows.len())
+    } else {
+        format!(" {} cmds ", commands.len())
+    };
+    render_box_top(
+        area,
+        buf,
+        " Keyboard Shortcuts & Commands ",
+        Some((&badge, theme.dim)),
+        theme.border_focus,
+        theme.brand,
+    );
 
     for row in 0..visible {
         let y = area
@@ -1648,16 +1814,13 @@ pub fn render_help_overlay(
         .render(Rect::new(area.x, y, area.width, 1), buf);
     }
 
-    let bottom_y = area.y.saturating_add(area.height.saturating_sub(1));
-    let hint = truncate_str_to_width(" ↑/↓ scroll · Esc close ", box_w.saturating_sub(2));
-    let b_fill = box_w.saturating_sub(2).saturating_sub(display_width(&hint));
-    Line::from(vec![
-        Span::styled("╰", theme.border_focus),
-        Span::styled(hint, theme.dim),
-        Span::styled("─".repeat(b_fill), theme.border_focus),
-        Span::styled("╯", theme.border_focus),
-    ])
-    .render(Rect::new(area.x, bottom_y, area.width, 1), buf);
+    render_box_bottom_hints(
+        area,
+        buf,
+        &[("↑/↓", "scroll"), ("Esc", "close")],
+        theme.border_focus,
+        theme,
+    );
 }
 
 /// `Ctrl+O` 全屏 Alternate Screen 详情与历史浏览器状态。
@@ -2036,6 +2199,8 @@ mod tests {
             supports_thinking: true,
             input_per_mtok: Some(3.0),
             output_per_mtok: Some(15.0),
+            auth_ready: true,
+            auth_tag: Some("env".to_owned()),
         }];
         let files = FileIndex {
             files: vec!["src/main.rs".to_owned(), "Cargo.toml".to_owned()],
@@ -2043,15 +2208,15 @@ mod tests {
         };
 
         let mut pop = AutocompletePopup::default();
-        pop.recompute("/mo", 3, &cmds, &models, &[], &files);
+        pop.recompute("/mo", 3, &cmds, &models, &[], &[], &files);
         assert!(pop.visible);
         assert!(pop.items.iter().any(|it| it.replacement == "/model"));
 
-        pop.recompute("/model son", 10, &cmds, &models, &[], &files);
+        pop.recompute("/model son", 10, &cmds, &models, &[], &[], &files);
         assert!(pop.visible);
         assert_eq!(pop.items[0].replacement, "claude-sonnet-5-6");
 
-        pop.recompute("read @src/ma", 12, &cmds, &models, &[], &files);
+        pop.recompute("read @src/ma", 12, &cmds, &models, &[], &[], &files);
         assert!(pop.visible);
         assert_eq!(pop.items[0].replacement, "@src/main.rs");
     }
@@ -2079,6 +2244,8 @@ mod tests {
                 supports_thinking: true,
                 input_per_mtok: None,
                 output_per_mtok: None,
+                auth_ready: true,
+                auth_tag: None,
             },
             ModelOption {
                 provider_id: "openai".to_owned(),
@@ -2090,6 +2257,8 @@ mod tests {
                 supports_thinking: true,
                 input_per_mtok: None,
                 output_per_mtok: None,
+                auth_ready: false,
+                auth_tag: None,
             },
             ModelOption {
                 provider_id: "deepseek".to_owned(),
@@ -2101,6 +2270,8 @@ mod tests {
                 supports_thinking: true,
                 input_per_mtok: None,
                 output_per_mtok: None,
+                auth_ready: true,
+                auth_tag: None,
             },
         ];
 
@@ -2314,23 +2485,23 @@ mod tests {
 
         let mut popup = AutocompletePopup::default();
         // 别名匹配：/und -> /rewind
-        popup.recompute("/und", 4, &cmds, &[], &[], &files);
+        popup.recompute("/und", 4, &cmds, &[], &[], &[], &files);
         let first = popup.current().expect("alias candidate");
         assert_eq!(first.replacement, "/rewind");
         assert!(first.description.contains("/undo"));
 
         // 带空格路径用 @"..." 包裹
-        popup.recompute("@spec", 5, &cmds, &[], &[], &files);
+        popup.recompute("@spec", 5, &cmds, &[], &[], &[], &files);
         let file_hit = popup.current().expect("file candidate");
         assert_eq!(file_hit.display, "@docs/my spec.md");
         assert_eq!(file_hit.replacement, "@\"docs/my spec.md\"");
 
         // 落在 UTF-8 多字节字符中间的 cursor 不 panic
-        popup.recompute("中文测试", 2, &cmds, &[], &[], &files);
+        popup.recompute("中文测试", 2, &cmds, &[], &[], &[], &files);
         assert!(!popup.visible);
 
         // 矮终端下滚动渲染（visible_rows = 3, selected = 5）
-        popup.recompute("/", 1, &cmds, &[], &[], &files);
+        popup.recompute("/", 1, &cmds, &[], &[], &[], &files);
         for _ in 0..5 {
             popup.select_next();
         }

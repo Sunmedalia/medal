@@ -75,6 +75,16 @@ pub enum ArgCompleterKind {
     ReviewFlag,
     /// 补全文件/目录相对路径（用于 `/diff` / `/export`）。
     FilePath,
+    /// 补全模型提供商 ID（用于 `/login <provider>` 与 `/logout <provider>`）。
+    ProviderId,
+    /// 补全 `/models` 子动作（`list` / `show` / `sync`）。
+    ModelsAction,
+    /// 补全 `/config` 子动作（`show` / `path` / `edit` / `reload`）。
+    ConfigAction,
+    /// 补全 `/doctor` 子动作（`report` / `fix`）。
+    DoctorAction,
+    /// 补全 `/sessions` 子动作（`all` / `show` / `delete`）。
+    SessionsAction,
 }
 
 /// 单条斜杠命令的静态说明与补全元数据。
@@ -133,6 +143,27 @@ pub enum CommandAction {
     },
     /// 重新扫描项目记忆文件与自定义 Markdown 命令。
     ReloadMemory,
+    /// 打开凭据/网关交互配置面板（`/login`）。
+    OpenAuth {
+        /// 可选预先聚焦的提供商标识。
+        provider_id: Option<String>,
+    },
+    /// 移除已保存的提供商密钥（`/logout`）。
+    LogoutProvider {
+        /// 可选指定提供商（为空时交互选择或注销当前提供商）。
+        provider_id: Option<String>,
+    },
+    /// 打开交互式配置面板（`/settings` / `/config edit`）。
+    OpenSettings,
+    /// 打开交互式健康诊断与一键修复面板（`/doctor`）。
+    OpenDoctor {
+        /// 是否直接触发安全自动修复。
+        auto_fix: bool,
+    },
+    /// 从 `models.dev` 同步模型目录缓存（`/models sync`）。
+    SyncModelsCatalog,
+    /// 从磁盘重新加载全局/项目配置与凭据并热更新运行时（`/config reload`）。
+    ReloadConfig,
     /// 退出交互会话。
     Exit,
 }
@@ -271,6 +302,14 @@ impl SlashCommandRegistry {
                 self.insert_primary(meta_for(cmd.name.clone()), RegisteredTarget::Custom(cmd));
             }
         }
+    }
+
+    /// 返回已注册的内建斜杠命令总数。
+    pub fn builtin_command_count(&self) -> usize {
+        self.primary
+            .values()
+            .filter(|e| matches!(e.target, RegisteredTarget::Builtin))
+            .count()
     }
 
     /// 返回已注册的自定义 Markdown 命令总数。

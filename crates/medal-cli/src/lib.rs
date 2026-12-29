@@ -1,10 +1,12 @@
 //! `medal` CLI 组合根（Layer 4）：串联配置加载、`models.dev` 目录、项目记忆、运行时装配与终端交互。
 
+pub mod auth;
 pub mod catalog_cache;
 pub mod cli;
 pub mod commands;
 pub mod config;
 pub mod controller;
+pub mod doctor;
 pub mod editor;
 pub mod error;
 pub mod input;
@@ -13,6 +15,7 @@ pub mod output;
 pub mod render;
 pub mod repl;
 pub mod tui_bridge;
+pub mod tui_ops;
 pub mod wiring;
 
 use std::io::{self, IsTerminal, Read};
@@ -22,15 +25,19 @@ use medal_protocol::{EntryId, EntryPayload, PolicyMode, SessionId, SessionMeta, 
 use medal_provider::{ModelCatalog, WireProtocol, gateway::discover_gateway_model};
 use medal_store::JsonlSessionStore;
 
+use crate::auth::{AuthStore, default_auth_path, load_auth_store_lenient};
 use crate::catalog_cache::{
-    default_catalog_cache_path, load_merged_catalog, sync_models_dev_cache,
+    default_catalog_cache_path, default_medal_home, load_merged_catalog, sync_models_dev_cache,
 };
 use crate::cli::{Cli, CliCommand, ConfigAction, ModelsAction, OutputFormatArg, SessionsAction};
 use crate::commands::builtin::{
-    collect_doctor_report, format_config_report, prepare_review_prompt, render_export_content,
+    format_config_report, prepare_review_prompt, render_export_content,
 };
 use crate::commands::discover_custom_commands;
-use crate::config::{default_global_config_path, load_toml_file, resolve_config};
+use crate::config::{
+    default_global_config_path, load_toml_file, load_toml_file_lenient, resolve_config_with_auth,
+};
+use crate::doctor::{StartupIssue, collect_diagnostics, format_diagnostics_report};
 use crate::error::CliError;
 use crate::input::expand_at_mentions;
 use crate::output::{HeadlessSink, write_last_message_file};
@@ -38,7 +45,8 @@ use crate::render::{TerminalRenderer, Theme};
 use crate::repl::{ApprovalHandler, run_oneshot, run_oneshot_with_sink, run_repl};
 use crate::tui_bridge::run_tui_session;
 use crate::wiring::{
-    build_provider, resolve_entry_id_prefix, resolve_session_id_prefix, spawn_wired_session,
+    build_provider, build_provider_for_interactive, resolve_entry_id_prefix,
+    resolve_session_id_prefix, spawn_wired_session,
 };
 
 /// CLI 应用统一主入口，供二进制 `main.rs` 与集成测试调用。
@@ -56,7 +64,13 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
             "--ephemeral cannot resume a saved session".into(),
         ));
     }
-    let (global_cfg, project_cfg) = load_config_layers(&cli)?;
+    let lenient = will_launch_tui(&cli) || matches!(cli.command, Some(CliCommand::Doctor));
+    let LoadedConfigLayers {
+        global_cfg,
+        project_cfg,
+        auth_store,
+        startup_issues,
+    } = load_config_layers_with_issues(&cli, lenient)?;
     let session_dir = config::resolve_session_dir(&cli, global_cfg.as_ref(), project_cfg.as_ref());
 
     let resume_id = resolve_initial_resume_id(&cli, &session_dir).await?;
@@ -77,8 +91,14 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
         }
     }
 
-    let (mut resolved, catalog) =
-        resolve_with_gateway(&cli, global_cfg.clone(), project_cfg.clone(), use_color).await?;
+    let (mut resolved, catalog) = resolve_with_gateway(
+        &cli,
+        global_cfg.clone(),
+        project_cfg.clone(),
+        &auth_store,
+        use_color,
+    )
+    .await?;
 
     match cli.command.take() {
         Some(CliCommand::Models { action }) => {
@@ -106,7 +126,14 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
         Some(CliCommand::Doctor) => {
             let custom_cmds =
                 discover_custom_commands(&resolved.medal_home, &resolved.workspace_root);
-            println!("{}", collect_doctor_report(&resolved, custom_cmds.len()));
+            let checks = collect_diagnostics(
+                &resolved,
+                &default_auth_path(&resolved.medal_home),
+                &default_global_config_path(),
+                custom_cmds.len(),
+                &startup_issues,
+            );
+            println!("{}", format_diagnostics_report(&checks));
             Ok(())
         }
         Some(CliCommand::Run {
@@ -180,6 +207,8 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
                 &resolved,
                 global_cfg.as_ref(),
                 project_cfg.as_ref(),
+                &auth_store,
+                startup_issues,
                 session.as_deref(),
                 last,
                 all,
@@ -196,20 +225,27 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
             } else {
                 let fork_id =
                     resolve_initial_fork(&resolved, resume_id, cli.fork.as_deref()).await?;
-                let provider = build_provider(&resolved)?;
-                let wired = spawn_wired_session(&resolved, provider, resume_id, fork_id).await?;
                 let initial = (!cli.prompt.is_empty()).then(|| cli.prompt.join(" "));
                 if !cli.no_tui && io::stdin().is_terminal() && io::stdout().is_terminal() {
+                    let (provider, provider_ready) = build_provider_for_interactive(&resolved)?;
+                    let wired =
+                        spawn_wired_session(&resolved, provider, resume_id, fork_id).await?;
                     Box::pin(run_tui_session(
                         &resolved,
                         global_cfg,
                         project_cfg,
                         catalog,
                         wired,
+                        auth_store,
+                        provider_ready,
+                        startup_issues,
                         initial,
                     ))
                     .await
                 } else {
+                    let provider = build_provider(&resolved)?;
+                    let wired =
+                        spawn_wired_session(&resolved, provider, resume_id, fork_id).await?;
                     run_repl(&resolved, global_cfg, project_cfg, catalog, wired, initial).await
                 }
             }
@@ -217,9 +253,50 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
     }
 }
 
-fn load_config_layers(
+fn will_launch_tui(cli: &Cli) -> bool {
+    !cli.print
+        && !cli.no_tui
+        && io::stdin().is_terminal()
+        && io::stdout().is_terminal()
+        && matches!(cli.command, None | Some(CliCommand::Resume { .. }))
+}
+
+struct LoadedConfigLayers {
+    global_cfg: Option<config::FileConfig>,
+    project_cfg: Option<config::FileConfig>,
+    auth_store: AuthStore,
+    startup_issues: Vec<StartupIssue>,
+}
+
+fn load_config_layers_with_issues(
     cli: &Cli,
-) -> Result<(Option<config::FileConfig>, Option<config::FileConfig>), CliError> {
+    lenient: bool,
+) -> Result<LoadedConfigLayers, CliError> {
+    let mut issues = Vec::new();
+    let medal_home = default_medal_home();
+    let auth_path = default_auth_path(&medal_home);
+    let (auth_store, auth_err) = load_auth_store_lenient(&auth_path);
+    if let Some(err) = auth_err {
+        issues.push(StartupIssue::InvalidAuthFile {
+            path: auth_path,
+            error: err,
+        });
+    }
+
+    let cache_path = default_catalog_cache_path();
+    if cache_path.is_absolute()
+        && cache_path.is_file()
+        && std::fs::read_to_string(&cache_path)
+            .ok()
+            .and_then(|raw| ModelCatalog::from_models_dev_json(&raw).ok())
+            .is_none()
+    {
+        issues.push(StartupIssue::CorruptedCatalogCache {
+            path: cache_path,
+            error: "invalid models.dev cache JSON".to_owned(),
+        });
+    }
+
     if let Some(explicit_path) = &cli.config {
         let loaded = load_toml_file(explicit_path)?.ok_or_else(|| {
             CliError::Config(format!(
@@ -227,20 +304,43 @@ fn load_config_layers(
                 explicit_path.display()
             ))
         })?;
-        return Ok((None, Some(loaded)));
+        return Ok(LoadedConfigLayers {
+            global_cfg: None,
+            project_cfg: Some(loaded),
+            auth_store,
+            startup_issues: issues,
+        });
     }
+
     let global_path = default_global_config_path();
     let glob = if global_path.is_absolute() {
-        load_toml_file(&global_path)?
+        if lenient {
+            let (cfg, err) = load_toml_file_lenient(&global_path);
+            if let Some(detail) = err {
+                issues.push(StartupIssue::InvalidGlobalConfig {
+                    path: global_path,
+                    error: detail,
+                });
+            }
+            cfg
+        } else {
+            load_toml_file(&global_path)?
+        }
     } else {
         None
     };
+
     let proj = if cli.trust_project_config {
         load_toml_file(&cli.workspace.join(".medal.toml"))?
     } else {
         None
     };
-    Ok((glob, proj))
+    Ok(LoadedConfigLayers {
+        global_cfg: glob,
+        project_cfg: proj,
+        auth_store,
+        startup_issues: issues,
+    })
 }
 
 const fn is_session_execution_command(cli: &Cli) -> bool {
@@ -364,6 +464,8 @@ async fn handle_resume_subcommand(
     resolved: &config::ResolvedConfig,
     global_cfg: Option<&config::FileConfig>,
     project_cfg: Option<&config::FileConfig>,
+    auth_store: &AuthStore,
+    startup_issues: Vec<StartupIssue>,
     session_query: Option<&str>,
     last: bool,
     all: bool,
@@ -411,6 +513,7 @@ async fn handle_resume_subcommand(
         &resume_cli,
         global_cfg.cloned(),
         project_cfg.cloned(),
+        auth_store,
         resolved.use_color,
     )
     .await?;
@@ -423,19 +526,24 @@ async fn handle_resume_subcommand(
             .await;
     }
 
-    let provider = build_provider(&resumed_cfg)?;
-    let wired = spawn_wired_session(&resumed_cfg, provider, Some(target_id), fork_id).await?;
     if !cli.no_tui && io::stdin().is_terminal() && io::stdout().is_terminal() {
+        let (provider, provider_ready) = build_provider_for_interactive(&resumed_cfg)?;
+        let wired = spawn_wired_session(&resumed_cfg, provider, Some(target_id), fork_id).await?;
         Box::pin(run_tui_session(
             &resumed_cfg,
             global_cfg.cloned(),
             project_cfg.cloned(),
             resumed_catalog,
             wired,
+            auth_store.clone(),
+            provider_ready,
+            startup_issues,
             initial_prompt,
         ))
         .await
     } else {
+        let provider = build_provider(&resumed_cfg)?;
+        let wired = spawn_wired_session(&resumed_cfg, provider, Some(target_id), fork_id).await?;
         run_repl(
             &resumed_cfg,
             global_cfg.cloned(),
@@ -477,6 +585,7 @@ async fn resolve_with_gateway(
     cli: &Cli,
     global: Option<config::FileConfig>,
     project: Option<config::FileConfig>,
+    auth_store: &AuthStore,
     use_color: bool,
 ) -> Result<(config::ResolvedConfig, ModelCatalog), CliError> {
     let cache_path = default_catalog_cache_path();
@@ -486,12 +595,13 @@ async fn resolve_with_gateway(
         ModelCatalog::builtin()
     };
     let resolve = |catalog: &ModelCatalog| {
-        resolve_config(
+        resolve_config_with_auth(
             cli,
             global.clone(),
             project.clone(),
             catalog,
             use_color,
+            auth_store,
             |name| std::env::var(name).ok(),
         )
     };
@@ -711,12 +821,18 @@ fn handle_config_command(action: ConfigAction, cfg: &config::ResolvedConfig) {
         }
         ConfigAction::Path => {
             let global_cfg = default_global_config_path();
+            let auth_file = default_auth_path(&cfg.medal_home);
             let proj_cfg = cfg.workspace_root.join(".medal.toml");
             println!("medal_home:     {}", cfg.medal_home.display());
             println!(
                 "global_config:  {} (exists={})",
                 global_cfg.display(),
                 global_cfg.is_file()
+            );
+            println!(
+                "auth_file:      {} (exists={})",
+                auth_file.display(),
+                auth_file.is_file()
             );
             println!(
                 "project_config: {} (exists={}, trusted={})",
@@ -755,7 +871,7 @@ fn print_session_table(metas: &[SessionMeta], ws_str: &str, all: bool, limit: us
     }
 }
 
-fn summarize_entry(payload: &EntryPayload) -> String {
+pub(crate) fn summarize_entry(payload: &EntryPayload) -> String {
     match payload {
         EntryPayload::SessionCreated { model, .. } => format!("SessionCreated({model})"),
         EntryPayload::UserMessage { .. } => "UserMessage".to_owned(),

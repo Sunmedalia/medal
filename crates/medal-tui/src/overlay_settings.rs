@@ -1,0 +1,630 @@
+//! 交互式配置编辑器浮窗 (`/settings` / `/config edit`)：实时切换并保存至 `~/.medal/config.toml`。
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use medal_core::CacheTtl;
+use medal_protocol::PolicyMode;
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::text::Span;
+
+use crate::chrome::{
+    render_box_blank_row, render_box_bottom_hints, render_box_row, render_box_top,
+};
+use crate::state::TuiAction;
+use crate::theme::ThemePalette;
+use crate::wrap::{display_width, truncate_str_to_width};
+
+const MAX_SETTINGS_ROWS: usize = 10;
+
+/// 交互式配置面板展示所需的当前生效设置快照。
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct SettingsSnapshot {
+    /// 当前模型 ID。
+    pub model_id: String,
+    /// 当前推理深度（`"off"` / `"low"` / `"medium"` / `"high"` / `"xhigh"` / `"max"`）。
+    pub effort: String,
+    /// 当前策略模式。
+    pub policy_mode: PolicyMode,
+    /// Prompt Cache 保留窗口。
+    pub cache_ttl: CacheTtl,
+    /// 是否启用 OS 沙箱。
+    pub sandbox_enabled: bool,
+    /// 是否处于 `--sandbox read-only` 锁定状态。
+    pub read_only: bool,
+    /// 是否自动发现项目记忆文件。
+    pub load_project_memory: bool,
+    /// 是否实时展开 Thinking 预览。
+    pub show_live_thinking: bool,
+    /// 单步最大生成 Token 数。
+    pub max_tokens: u32,
+    /// 单轮 Turn 最大推理步数。
+    pub max_turn_steps: usize,
+    /// 全局 API Base URL（如有）。
+    pub base_url: Option<String>,
+    /// 工作区是否存在 `.medal.toml`。
+    pub has_project_config: bool,
+    /// 当前会话是否已信任 `.medal.toml`。
+    pub trust_project_config: bool,
+    /// 全局配置文件路径展示。
+    pub config_path: String,
+    /// 当前模型凭据来源摘要。
+    pub api_key_summary: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingItemKind {
+    Section(&'static str),
+    ModelPicker,
+    Effort,
+    PolicyMode,
+    CacheTtl,
+    Sandbox,
+    ProjectMemory,
+    LiveThinking,
+    MaxTokens,
+    MaxTurnSteps,
+    BaseUrl,
+    TrustProjectConfig,
+    OpenAuth,
+    SyncCatalog,
+    OpenDoctor,
+}
+
+/// `/settings` 交互浮窗状态机。
+#[derive(Debug, Clone)]
+pub struct SettingsOverlayState {
+    /// 当前设置快照。
+    pub snapshot: SettingsSnapshot,
+    /// 当前高亮逻辑行索引（仅停在可交互条目上）。
+    pub selected: usize,
+    /// 滚动偏移。
+    pub scroll: usize,
+    /// 若正在内联编辑文本/数字项，保存编辑中的 `(kind, draft)`。
+    pub editing: Option<(usize, String)>,
+    /// 最近一次保存或操作提示信息。
+    pub status_msg: Option<(String, bool)>,
+}
+
+impl SettingsOverlayState {
+    /// 构造设置面板状态。
+    pub fn new(snapshot: SettingsSnapshot) -> Self {
+        Self {
+            snapshot,
+            selected: 1,
+            scroll: 0,
+            editing: None,
+            status_msg: None,
+        }
+    }
+
+    /// 更新设置快照并展示操作回执。
+    pub fn update_snapshot(&mut self, snapshot: SettingsSnapshot, msg: Option<(String, bool)>) {
+        self.snapshot = snapshot;
+        if msg.is_some() {
+            self.status_msg = msg;
+        }
+    }
+
+    fn rows(&self) -> Vec<SettingItemKind> {
+        let mut out = vec![
+            SettingItemKind::Section("Model & Inference"),
+            SettingItemKind::ModelPicker,
+            SettingItemKind::Effort,
+            SettingItemKind::MaxTokens,
+            SettingItemKind::CacheTtl,
+            SettingItemKind::BaseUrl,
+            SettingItemKind::LiveThinking,
+            SettingItemKind::Section("Safety & Runtime"),
+            SettingItemKind::PolicyMode,
+            SettingItemKind::Sandbox,
+            SettingItemKind::MaxTurnSteps,
+            SettingItemKind::ProjectMemory,
+        ];
+        if self.snapshot.has_project_config {
+            out.push(SettingItemKind::TrustProjectConfig);
+        }
+        out.extend([
+            SettingItemKind::Section("Credentials & Maintenance"),
+            SettingItemKind::OpenAuth,
+            SettingItemKind::SyncCatalog,
+            SettingItemKind::OpenDoctor,
+        ]);
+        out
+    }
+
+    /// 浮窗所需渲染高度。
+    pub fn desired_height(&self, max_height: u16) -> u16 {
+        let count = u16::try_from(self.rows().len().min(MAX_SETTINGS_ROWS)).unwrap_or(10);
+        // 顶边 + 列表 + 状态行 + 底边
+        count.saturating_add(3).min(max_height.max(6))
+    }
+
+    /// 处理终端粘贴（仅内联编辑态有效）。
+    pub fn handle_paste(&mut self, raw: &str) {
+        if let Some((_, ref mut draft)) = self.editing {
+            let cleaned: String = raw
+                .chars()
+                .filter(|c| !matches!(c, '\r' | '\n' | '\t'))
+                .collect();
+            draft.push_str(cleaned.trim());
+        }
+    }
+
+    /// 处理按键事件；返回 `(keep_open, actions)`。
+    pub fn handle_key(&mut self, key: KeyEvent) -> (bool, Vec<TuiAction>) {
+        if let Some((idx, ref mut draft)) = self.editing {
+            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+            let alt = key.modifiers.contains(KeyModifiers::ALT);
+            match key.code {
+                KeyCode::Esc => {
+                    self.editing = None;
+                }
+                KeyCode::Enter => {
+                    let val = draft.trim().to_owned();
+                    let kind = self.rows().get(idx).copied();
+                    self.editing = None;
+                    if let Some(k) = kind {
+                        return (true, Self::commit_inline_value(k, val));
+                    }
+                }
+                KeyCode::Char('u') if ctrl => draft.clear(),
+                KeyCode::Backspace => {
+                    draft.pop();
+                }
+                KeyCode::Char(c) if !ctrl && !alt => draft.push(c),
+                _ => {}
+            }
+            return (true, Vec::new());
+        }
+
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let rows = self.rows();
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') if key.code == KeyCode::Esc || !ctrl => {
+                return (false, Vec::new());
+            }
+            KeyCode::Up | KeyCode::Char('k') if key.code == KeyCode::Up || !ctrl => {
+                self.move_selection(&rows, false);
+            }
+            KeyCode::Down | KeyCode::Char('j') if key.code == KeyCode::Down || !ctrl => {
+                self.move_selection(&rows, true);
+            }
+            KeyCode::Left => {
+                if let Some(&kind) = rows.get(self.selected) {
+                    return self.activate_row(kind, false);
+                }
+            }
+            KeyCode::Right | KeyCode::Enter | KeyCode::Char(' ') => {
+                if let Some(&kind) = rows.get(self.selected) {
+                    return self.activate_row(kind, true);
+                }
+            }
+            KeyCode::Char('r') if !ctrl => {
+                return (true, vec![TuiAction::ReloadConfigFromDisk]);
+            }
+            _ => {}
+        }
+        (true, Vec::new())
+    }
+
+    fn move_selection(&mut self, rows: &[SettingItemKind], forward: bool) {
+        if rows.is_empty() {
+            return;
+        }
+        let mut idx = self.selected.min(rows.len() - 1);
+        for _ in 0..rows.len() {
+            idx = if forward {
+                (idx + 1) % rows.len()
+            } else {
+                idx.checked_sub(1).unwrap_or(rows.len() - 1)
+            };
+            if !matches!(rows[idx], SettingItemKind::Section(_)) {
+                self.selected = idx;
+                self.sync_scroll();
+                return;
+            }
+        }
+    }
+
+    fn sync_scroll(&mut self) {
+        if self.selected < self.scroll {
+            self.scroll = self.selected;
+        } else if self.selected >= self.scroll + MAX_SETTINGS_ROWS {
+            self.scroll = self.selected + 1 - MAX_SETTINGS_ROWS;
+        }
+    }
+
+    fn activate_row(&mut self, kind: SettingItemKind, forward: bool) -> (bool, Vec<TuiAction>) {
+        match kind {
+            SettingItemKind::Section(_) => (true, Vec::new()),
+            SettingItemKind::ModelPicker => (
+                true,
+                vec![TuiAction::ExecuteSlash {
+                    name: "model".to_owned(),
+                    args: String::new(),
+                }],
+            ),
+            SettingItemKind::OpenAuth => (true, vec![TuiAction::OpenAuthForProvider(None)]),
+            SettingItemKind::SyncCatalog => (true, vec![TuiAction::SyncModelsCatalog]),
+            SettingItemKind::OpenDoctor => (true, vec![TuiAction::OpenDoctor]),
+            SettingItemKind::MaxTokens => {
+                self.editing = Some((self.selected, self.snapshot.max_tokens.to_string()));
+                (true, Vec::new())
+            }
+            SettingItemKind::MaxTurnSteps => {
+                self.editing = Some((self.selected, self.snapshot.max_turn_steps.to_string()));
+                (true, Vec::new())
+            }
+            SettingItemKind::BaseUrl => {
+                self.editing = Some((
+                    self.selected,
+                    self.snapshot.base_url.clone().unwrap_or_default(),
+                ));
+                (true, Vec::new())
+            }
+            other => self.activate_cycle_or_toggle(other, forward),
+        }
+    }
+
+    fn activate_cycle_or_toggle(
+        &mut self,
+        kind: SettingItemKind,
+        forward: bool,
+    ) -> (bool, Vec<TuiAction>) {
+        let update = |key: &str, value: String| {
+            (
+                true,
+                vec![TuiAction::UpdateSetting {
+                    key: key.to_owned(),
+                    value,
+                }],
+            )
+        };
+        match kind {
+            SettingItemKind::Effort => {
+                let choices = ["off", "low", "medium", "high", "xhigh", "max"];
+                update(
+                    "effort",
+                    cycle_choice(&choices, &self.snapshot.effort, forward).to_owned(),
+                )
+            }
+            SettingItemKind::PolicyMode => {
+                if self.snapshot.read_only {
+                    self.status_msg = Some(("locked by --sandbox read-only".to_owned(), true));
+                    return (true, Vec::new());
+                }
+                let current = match self.snapshot.policy_mode {
+                    PolicyMode::Standard => "standard",
+                    PolicyMode::AutoEdit => "auto-edit",
+                    PolicyMode::Plan => "plan",
+                    PolicyMode::BypassApprovals | PolicyMode::DangerouslyBypassAll | _ => {
+                        "bypass-approvals"
+                    }
+                };
+                let choices = ["standard", "auto-edit", "plan", "bypass-approvals"];
+                update(
+                    "policy_mode",
+                    cycle_choice(&choices, current, forward).to_owned(),
+                )
+            }
+            SettingItemKind::CacheTtl => {
+                let next = match self.snapshot.cache_ttl {
+                    CacheTtl::Standard => "extended",
+                    CacheTtl::Extended => "standard",
+                };
+                update("cache_ttl", next.to_owned())
+            }
+            SettingItemKind::Sandbox => {
+                if self.snapshot.read_only {
+                    self.status_msg = Some(("locked by --sandbox read-only".to_owned(), true));
+                    return (true, Vec::new());
+                }
+                update("sandbox", (!self.snapshot.sandbox_enabled).to_string())
+            }
+            SettingItemKind::ProjectMemory => update(
+                "load_project_memory",
+                (!self.snapshot.load_project_memory).to_string(),
+            ),
+            SettingItemKind::LiveThinking => {
+                let next = !self.snapshot.show_live_thinking;
+                self.snapshot.show_live_thinking = next;
+                update("show_live_thinking", next.to_string())
+            }
+            SettingItemKind::TrustProjectConfig => update(
+                "trust_project_config",
+                (!self.snapshot.trust_project_config).to_string(),
+            ),
+            _ => (true, Vec::new()),
+        }
+    }
+
+    fn commit_inline_value(kind: SettingItemKind, value: String) -> Vec<TuiAction> {
+        let key = match kind {
+            SettingItemKind::MaxTokens => "max_tokens",
+            SettingItemKind::MaxTurnSteps => "max_turn_steps",
+            SettingItemKind::BaseUrl => "base_url",
+            _ => return Vec::new(),
+        };
+        vec![TuiAction::UpdateSetting {
+            key: key.to_owned(),
+            value,
+        }]
+    }
+
+    /// 渲染 `/settings` 浮窗并在编辑数字/文本项时返回硬件光标坐标。
+    pub fn render(&self, area: Rect, buf: &mut Buffer, theme: &ThemePalette) -> Option<(u16, u16)> {
+        if area.width < 20 || area.height < 6 {
+            return None;
+        }
+        render_box_top(
+            area,
+            buf,
+            " Settings ",
+            Some((" ~/.medal/config.toml ", theme.dim)),
+            theme.border_focus,
+            theme.brand,
+        );
+
+        let rows = self.rows();
+        let inner_w = usize::from(area.width).saturating_sub(4);
+        let visible_rows = usize::from(area.height.saturating_sub(3));
+        let mut eff_scroll = self.scroll;
+        if visible_rows > 0 {
+            if self.selected < eff_scroll {
+                eff_scroll = self.selected;
+            } else if self.selected >= eff_scroll + visible_rows {
+                eff_scroll = self.selected + 1 - visible_rows;
+            }
+        }
+
+        let mut cursor_pos = None;
+        for row in 0..visible_rows {
+            let idx = eff_scroll + row;
+            let y = area
+                .y
+                .saturating_add(1)
+                .saturating_add(u16::try_from(row).unwrap_or(0));
+            let row_rect = Rect::new(area.x, y, area.width, 1);
+            if let Some(pos) =
+                self.render_setting_row(rows.get(idx).copied(), idx, row_rect, inner_w, buf, theme)
+            {
+                cursor_pos = Some(pos);
+            }
+        }
+
+        self.render_settings_footer(area, buf, theme);
+        cursor_pos
+    }
+
+    fn render_setting_row(
+        &self,
+        maybe_kind: Option<SettingItemKind>,
+        idx: usize,
+        row_rect: Rect,
+        inner_w: usize,
+        buf: &mut Buffer,
+        theme: &ThemePalette,
+    ) -> Option<(u16, u16)> {
+        let Some(kind) = maybe_kind else {
+            render_box_blank_row(row_rect, buf, theme.border_focus);
+            return None;
+        };
+        if let SettingItemKind::Section(title) = kind {
+            render_box_row(
+                row_rect,
+                buf,
+                theme.border_focus,
+                vec![Span::styled(format!("── {title} "), theme.card_title)],
+            );
+            return None;
+        }
+
+        let is_sel = idx == self.selected;
+        let (label, value_display, locked) = self.row_label_and_value(kind, idx);
+        let row_style = if is_sel {
+            theme.selection
+        } else {
+            theme.normal
+        };
+        let val_style = if is_sel {
+            theme.selection
+        } else if locked {
+            theme.dim
+        } else {
+            theme.accent
+        };
+
+        let left_budget = (inner_w / 2).max(16).min(inner_w);
+        let left_txt = truncate_str_to_width(&format!("  {label}"), left_budget);
+        let left_w = display_width(&left_txt);
+        let right_budget = inner_w.saturating_sub(left_w).saturating_sub(2);
+        let right_txt = truncate_str_to_width(&value_display, right_budget);
+        let pad_mid = inner_w
+            .saturating_sub(left_w)
+            .saturating_sub(display_width(&right_txt));
+
+        render_box_row(
+            row_rect,
+            buf,
+            theme.border_focus,
+            vec![
+                Span::styled(left_txt, row_style),
+                Span::styled(" ".repeat(pad_mid), row_style),
+                Span::styled(right_txt.clone(), val_style),
+            ],
+        );
+
+        if let Some((edit_idx, _)) = &self.editing
+            && *edit_idx == idx
+        {
+            let cx = row_rect
+                .x
+                .saturating_add(2)
+                .saturating_add(
+                    u16::try_from(left_w + pad_mid + display_width(&right_txt)).unwrap_or(0),
+                )
+                .min(row_rect.x.saturating_add(row_rect.width.saturating_sub(3)));
+            return Some((cx, row_rect.y));
+        }
+        None
+    }
+
+    fn render_settings_footer(&self, area: Rect, buf: &mut Buffer, theme: &ThemePalette) {
+        let status_y = area.y.saturating_add(area.height.saturating_sub(2));
+        let status_rect = Rect::new(area.x, status_y, area.width, 1);
+        let status_span = if self.editing.is_some() {
+            Span::styled(
+                "Editing value (leave blank to clear URL) · Enter save · Esc cancel",
+                theme.info,
+            )
+        } else if let Some((ref msg, is_err)) = self.status_msg {
+            Span::styled(
+                if is_err {
+                    format!("✗ {msg}")
+                } else {
+                    format!("✓ {msg}")
+                },
+                if is_err { theme.error } else { theme.success },
+            )
+        } else {
+            Span::styled(
+                format!("Active config: {}", self.snapshot.config_path),
+                theme.dim,
+            )
+        };
+        render_box_row(status_rect, buf, theme.border_focus, vec![status_span]);
+
+        let hints: &[(&str, &str)] = if self.editing.is_some() {
+            &[("Enter", "save"), ("Ctrl+U", "clear"), ("Esc", "cancel")]
+        } else {
+            &[
+                ("↑/↓", "move"),
+                ("Space/←/→", "cycle"),
+                ("Enter", "edit/open"),
+                ("r", "reload"),
+                ("Esc", "close"),
+            ]
+        };
+        render_box_bottom_hints(area, buf, hints, theme.border_focus, theme);
+    }
+
+    fn row_label_and_value(
+        &self,
+        kind: SettingItemKind,
+        row_idx: usize,
+    ) -> (&'static str, String, bool) {
+        if let Some((edit_idx, ref draft)) = self.editing
+            && edit_idx == row_idx
+        {
+            let lbl = match kind {
+                SettingItemKind::MaxTokens => "Max Output Tokens",
+                SettingItemKind::MaxTurnSteps => "Max Turn Steps",
+                SettingItemKind::BaseUrl => "Global Base URL",
+                _ => "Value",
+            };
+            return (lbl, format!("[{draft}]"), false);
+        }
+
+        let on_off = |flag: bool| {
+            if flag {
+                "on".to_owned()
+            } else {
+                "off".to_owned()
+            }
+        };
+        match kind {
+            SettingItemKind::Section(_) => ("", String::new(), false),
+            SettingItemKind::ModelPicker => (
+                "Default Model",
+                format!("{} ▸", self.snapshot.model_id),
+                false,
+            ),
+            SettingItemKind::Effort => ("Thinking Effort", self.snapshot.effort.clone(), false),
+            SettingItemKind::PolicyMode => {
+                let text = if self.snapshot.read_only {
+                    "plan (read-only locked)".to_owned()
+                } else {
+                    format!("{:?}", self.snapshot.policy_mode)
+                };
+                ("Policy Mode", text, self.snapshot.read_only)
+            }
+            SettingItemKind::CacheTtl => (
+                "Prompt Cache TTL",
+                format!("{:?}", self.snapshot.cache_ttl),
+                false,
+            ),
+            SettingItemKind::Sandbox => {
+                let text = if self.snapshot.read_only {
+                    "on (read-only locked)".to_owned()
+                } else {
+                    on_off(self.snapshot.sandbox_enabled)
+                };
+                ("OS Process Sandbox", text, self.snapshot.read_only)
+            }
+            SettingItemKind::ProjectMemory => (
+                "Auto Project Memory",
+                on_off(self.snapshot.load_project_memory),
+                false,
+            ),
+            SettingItemKind::LiveThinking => (
+                "Live Thinking Preview",
+                if self.snapshot.show_live_thinking {
+                    "expanded".to_owned()
+                } else {
+                    "collapsed".to_owned()
+                },
+                false,
+            ),
+            SettingItemKind::MaxTokens => (
+                "Max Output Tokens",
+                self.snapshot.max_tokens.to_string(),
+                false,
+            ),
+            SettingItemKind::MaxTurnSteps => (
+                "Max Turn Steps",
+                self.snapshot.max_turn_steps.to_string(),
+                false,
+            ),
+            SettingItemKind::BaseUrl => (
+                "Global Base URL",
+                self.snapshot
+                    .base_url
+                    .clone()
+                    .unwrap_or_else(|| "(provider default)".to_owned()),
+                false,
+            ),
+            SettingItemKind::TrustProjectConfig => (
+                "Trust .medal.toml",
+                if self.snapshot.trust_project_config {
+                    "trusted (session)".to_owned()
+                } else {
+                    "ignored".to_owned()
+                },
+                false,
+            ),
+            SettingItemKind::OpenAuth => (
+                "API Keys & Gateways",
+                format!("{} ▸", self.snapshot.api_key_summary),
+                false,
+            ),
+            SettingItemKind::SyncCatalog => {
+                ("Sync models.dev Catalog", "Run sync ▸".to_owned(), false)
+            }
+            SettingItemKind::OpenDoctor => {
+                ("Diagnostics & Repair", "Open /doctor ▸".to_owned(), false)
+            }
+        }
+    }
+}
+
+fn cycle_choice<'a>(choices: &[&'a str], current: &str, forward: bool) -> &'a str {
+    let cur = current.trim().to_ascii_lowercase();
+    let pos = choices.iter().position(|c| *c == cur).unwrap_or(0);
+    let next = if forward {
+        (pos + 1) % choices.len()
+    } else {
+        pos.checked_sub(1).unwrap_or(choices.len() - 1)
+    };
+    choices[next]
+}

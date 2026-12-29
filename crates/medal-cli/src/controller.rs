@@ -4,25 +4,39 @@
 //! Phase 1 的 `rustyline` REPL 与 Phase 2 规划的 `ratatui` 富终端 TUI 均只负责采集输入与渲染输出，
 //! 所有会话状态演进、模型重装与命令分派全部收口在本模块，保持交互界面可无痛演进。
 
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
-use medal_core::{ModelSwitchSpec, SessionState, SessionStore};
+use medal_core::{ModelSwitchSpec, RuntimeReconfigSpec, SessionState, SessionStore};
 use medal_protocol::{AgentEvent, EntryId, PolicyMode, SessionId, ThinkingConfig};
-use medal_provider::{ModelCatalog, WireProtocol, gateway::discover_gateway_model};
+use medal_provider::{
+    CatalogModelEntry, ModelCatalog, WireProtocol, gateway::discover_gateway_model,
+};
 use medal_store::JsonlSessionStore;
 
-use crate::commands::builtin::drain_local_ack;
+use crate::auth::{
+    AuthStore, StoredCredential, default_auth_path, load_auth_store_lenient, normalize_provider_id,
+    save_auth_store,
+};
+use crate::catalog_cache::{load_merged_catalog, sync_models_dev_cache};
+use crate::commands::builtin::{collect_doctor_report, drain_local_ack, render_export_content};
 use crate::commands::{
     CommandAction, CommandExecContext, SlashCommandRegistry, discover_custom_commands,
 };
-use crate::config::{FileConfig, ResolvedConfig, resolve_model_override};
+use crate::config::{
+    ApiKeySource, CustomModelConfig, FileConfig, ResolvedConfig, default_global_config_path,
+    load_toml_file_lenient, parse_policy_mode, parse_thinking_spec,
+    resolve_model_override_with_auth, save_toml_file,
+};
+use crate::doctor::{StartupIssue, collect_diagnostics, execute_local_repair};
 use crate::editor::{CompletionSnapshot, SharedCompletionState};
 use crate::error::CliError;
 use crate::memory::{compose_system_prompt, discover_memory_files};
+use crate::output::write_last_message_file;
 use crate::render::CommandSink;
 use crate::wiring::{
     WiredSession, build_coding_registry_and_compactor, build_policy_engine, build_provider,
-    build_sandbox, spawn_wired_session,
+    build_provider_for_interactive, build_sandbox, spawn_wired_session,
 };
 
 /// 交互会话的统一前端无关控制器。
@@ -47,6 +61,16 @@ pub struct SessionController {
     pub completion: SharedCompletionState,
     /// 每次 `/new` 或 `/resume` 切换底层会话实例时递增的代际号（供 TUI 精确识别同 ID 重载）。
     pub session_generation: u64,
+    /// `~/.medal/auth.json` 持久化凭据存储快照。
+    pub auth_store: AuthStore,
+    /// `auth.json` 磁盘路径。
+    pub auth_path: PathBuf,
+    /// 全局 `config.toml` 磁盘路径。
+    pub global_config_path: PathBuf,
+    /// 当前活跃模型的 Provider 凭据与端点是否已就绪（无密钥启动 TUI 时为 `false`）。
+    pub provider_ready: bool,
+    /// 启动期检测到的配置文件/缓存异常列表（供 `/doctor` 展示与一键修复）。
+    pub startup_issues: Vec<StartupIssue>,
 }
 
 impl std::fmt::Debug for SessionController {
@@ -68,6 +92,34 @@ impl SessionController {
         project_cfg: Option<FileConfig>,
         catalog: ModelCatalog,
     ) -> Self {
+        let auth_path = default_auth_path(&cfg.medal_home);
+        let (auth_store, _) = load_auth_store_lenient(&auth_path);
+        let provider_ready = cfg.api_key.is_some()
+            || matches!(cfg.api_key_source, ApiKeySource::KeylessLocalGateway);
+        Self::with_auth_and_issues(
+            wired,
+            cfg,
+            global_cfg,
+            project_cfg,
+            catalog,
+            auth_store,
+            provider_ready,
+            Vec::new(),
+        )
+    }
+
+    /// 携带 `~/.medal/auth.json`、凭据就绪标记与启动诊断问题构建交互控制器（供 TUI 使用）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_auth_and_issues(
+        wired: WiredSession,
+        cfg: ResolvedConfig,
+        global_cfg: Option<FileConfig>,
+        project_cfg: Option<FileConfig>,
+        catalog: ModelCatalog,
+        auth_store: AuthStore,
+        provider_ready: bool,
+        startup_issues: Vec<StartupIssue>,
+    ) -> Self {
         let custom_commands = discover_custom_commands(&cfg.medal_home, &cfg.workspace_root);
         let registry = SlashCommandRegistry::build(custom_commands);
         let model_ids = collect_model_ids(&catalog);
@@ -78,6 +130,8 @@ impl SessionController {
         )));
         let policy_mode = cfg.policy_mode;
         let previous_non_plan_mode = (policy_mode != PolicyMode::Plan).then_some(policy_mode);
+        let auth_path = default_auth_path(&cfg.medal_home);
+        let global_config_path = default_global_config_path();
 
         Self {
             wired,
@@ -90,6 +144,11 @@ impl SessionController {
             previous_non_plan_mode,
             completion,
             session_generation: 0,
+            auth_store,
+            auth_path,
+            global_config_path,
+            provider_ready,
+            startup_issues,
         }
     }
 
@@ -147,6 +206,60 @@ impl SessionController {
                 ))?;
                 Ok(CommandAction::Continue)
             }
+            CommandAction::LogoutProvider { provider_id } => {
+                let target =
+                    provider_id.unwrap_or_else(|| self.cfg.catalog_entry.provider_id.clone());
+                let removed = self.remove_provider_auth(&target).await?;
+                if removed {
+                    renderer.write_notice(&format!(
+                        "removed saved credentials for '{target}' from {}",
+                        self.auth_path.display()
+                    ))?;
+                } else {
+                    renderer.write_notice(&format!(
+                        "no saved credentials for '{target}' in {}",
+                        self.auth_path.display()
+                    ))?;
+                }
+                Ok(CommandAction::Continue)
+            }
+            CommandAction::SyncModelsCatalog => {
+                let count = sync_models_dev_cache(&self.cfg.cache_path).await?;
+                let total = self.reload_catalog_from_cache();
+                renderer.write_notice(&format!(
+                    "synced {count} model entries from models.dev ({total} total in catalog)"
+                ))?;
+                Ok(CommandAction::Continue)
+            }
+            CommandAction::ReloadConfig => {
+                let summary = self.reload_from_disk(None).await?;
+                renderer.write_notice(&summary)?;
+                Ok(CommandAction::Continue)
+            }
+            CommandAction::OpenDoctor { auto_fix: true } => {
+                let summary = self.run_safe_repairs_cli().await?;
+                renderer.write_notice(&summary)?;
+                let report = collect_doctor_report(&self.cfg, self.registry.custom_command_count());
+                renderer.write_plain(&report)?;
+                Ok(CommandAction::Continue)
+            }
+            CommandAction::OpenAuth { .. } => {
+                renderer.write_notice(
+                    "interactive /login overlay is available in TUI mode (launch medal without --no-tui)",
+                )?;
+                Ok(CommandAction::Continue)
+            }
+            CommandAction::OpenSettings => {
+                renderer.write_notice(
+                    "interactive /settings overlay is available in TUI mode (launch medal without --no-tui); use /config to inspect",
+                )?;
+                Ok(CommandAction::Continue)
+            }
+            CommandAction::OpenDoctor { auto_fix: false } => {
+                let report = collect_doctor_report(&self.cfg, self.registry.custom_command_count());
+                renderer.write_plain(&report)?;
+                Ok(CommandAction::Continue)
+            }
             other => Ok(other),
         }
     }
@@ -162,13 +275,14 @@ impl SessionController {
     }
 
     async fn resolve_live_model(&mut self, model_spec: &str) -> Result<ResolvedConfig, CliError> {
-        let mut next_cfg = resolve_model_override(
+        let mut next_cfg = resolve_model_override_with_auth(
             &self.cfg,
             self.global_cfg.as_ref(),
             self.project_cfg.as_ref(),
             &self.catalog,
             model_spec,
             None,
+            &self.auth_store,
             |k| std::env::var(k).ok(),
         )?;
 
@@ -185,13 +299,14 @@ impl SessionController {
                 discover_gateway_model(&next_cfg.catalog_entry, next_cfg.api_key.as_deref()).await
         {
             self.catalog.insert(found);
-            next_cfg = resolve_model_override(
+            next_cfg = resolve_model_override_with_auth(
                 &self.cfg,
                 self.global_cfg.as_ref(),
                 self.project_cfg.as_ref(),
                 &self.catalog,
                 model_spec,
                 None,
+                &self.auth_store,
                 |k| std::env::var(k).ok(),
             )?;
             self.catalog.insert(next_cfg.catalog_entry.clone());
@@ -236,8 +351,652 @@ impl SessionController {
 
         renderer.set_pricing(next_cfg.catalog_entry.pricing);
         self.cfg = next_cfg;
+        self.provider_ready = true;
         self.refresh_completion_snapshot();
         Ok(())
+    }
+
+    /// 交互式 TUI 专用模型切换：即使目标模型尚未配置密钥，也降级为占位 Provider 并提示去 `/login`。
+    pub async fn switch_model_interactive<S: CommandSink>(
+        &mut self,
+        model_spec: &str,
+        renderer: &mut S,
+    ) -> Result<bool, CliError> {
+        let next_cfg = self.resolve_live_model(model_spec).await?;
+        self.install_model_interactive(next_cfg, renderer).await
+    }
+
+    pub(crate) async fn install_model_interactive<S: CommandSink>(
+        &mut self,
+        mut next_cfg: ResolvedConfig,
+        renderer: &mut S,
+    ) -> Result<bool, CliError> {
+        next_cfg.policy_mode = self.policy_mode;
+        let (provider, ready) = build_provider_for_interactive(&next_cfg)?;
+        let sandbox = build_sandbox(&next_cfg)?;
+        let mut policy = build_policy_engine(&next_cfg);
+        policy.set_mode(self.policy_mode);
+        let (registry, compactor) =
+            build_coding_registry_and_compactor(&next_cfg, &provider, &sandbox, &policy).await?;
+
+        let model_changed = next_cfg.catalog_entry.model_id != self.cfg.model_id;
+        self.wired
+            .handle
+            .reconfigure(RuntimeReconfigSpec {
+                model_id: next_cfg.catalog_entry.model_id.clone(),
+                provider,
+                compactor,
+                budget: next_cfg.budget,
+                max_tokens: next_cfg.max_tokens,
+                thinking: next_cfg.thinking.clone(),
+                cache_ttl: next_cfg.cache_ttl,
+                max_turn_steps: next_cfg.max_turn_steps,
+                registry: Some(registry),
+                sandbox: None,
+                policy: Some(policy),
+            })
+            .await?;
+
+        if model_changed {
+            let _ = drain_local_ack(&mut self.wired.events, renderer, |evt| match evt {
+                AgentEvent::ModelChanged { .. } => Some(()),
+                _ => None,
+            })
+            .await?;
+        }
+
+        renderer.set_pricing(next_cfg.catalog_entry.pricing);
+        self.cfg = next_cfg;
+        self.provider_ready = ready;
+        self.refresh_completion_snapshot();
+        Ok(ready)
+    }
+
+    /// 无感热重载底层运行时（凭据、自定义网关、沙箱、Token 上限、步数等）；若模型未变则不污染 DAG。
+    pub async fn reconfigure_live(&mut self, mut next_cfg: ResolvedConfig) -> Result<(), CliError> {
+        next_cfg.policy_mode = self.policy_mode;
+        let (provider, ready) = build_provider_for_interactive(&next_cfg)?;
+        let sandbox = build_sandbox(&next_cfg)?;
+        let mut policy = build_policy_engine(&next_cfg);
+        policy.set_mode(self.policy_mode);
+        let (registry, compactor) =
+            build_coding_registry_and_compactor(&next_cfg, &provider, &sandbox, &policy).await?;
+
+        self.wired
+            .handle
+            .reconfigure(RuntimeReconfigSpec {
+                model_id: next_cfg.catalog_entry.model_id.clone(),
+                provider,
+                compactor,
+                budget: next_cfg.budget,
+                max_tokens: next_cfg.max_tokens,
+                thinking: next_cfg.thinking.clone(),
+                cache_ttl: next_cfg.cache_ttl,
+                max_turn_steps: next_cfg.max_turn_steps,
+                registry: Some(registry),
+                sandbox: Some((sandbox, next_cfg.sandbox_enabled)),
+                policy: Some(policy),
+            })
+            .await?;
+
+        self.cfg = next_cfg;
+        self.provider_ready = ready;
+        self.refresh_completion_snapshot();
+        Ok(())
+    }
+
+    /// 保存提供商密钥或自定义网关至 `~/.medal/auth.json`（`0600`）并热重载当前会话运行时。
+    pub async fn save_provider_auth(
+        &mut self,
+        provider_id: String,
+        api_key: Option<String>,
+        base_url: Option<String>,
+        protocol: Option<WireProtocol>,
+        default_model: Option<String>,
+        is_custom: bool,
+    ) -> Result<String, CliError> {
+        let pid = normalize_provider_id(&provider_id);
+        if pid.is_empty() {
+            return Err(CliError::Parse("provider id must not be empty".to_owned()));
+        }
+
+        let cleaned_url = base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if let Some(ref url) = cleaned_url
+            && !url.starts_with("http://")
+            && !url.starts_with("https://")
+        {
+            return Err(CliError::Parse(
+                "base_url must start with http:// or https://".to_owned(),
+            ));
+        }
+
+        let cleaned_key = api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let final_key = match cleaned_key {
+            Some(k) => k,
+            None => {
+                if let Some(existing) = self.auth_store.get(&pid) {
+                    existing.key().to_owned()
+                } else if is_custom && cleaned_url.is_some() {
+                    String::new()
+                } else {
+                    return Err(CliError::Parse("API key must not be empty".to_owned()));
+                }
+            }
+        };
+
+        self.auth_store.insert(
+            &pid,
+            StoredCredential::ApiKey {
+                key: final_key,
+                base_url: cleaned_url.clone(),
+                protocol,
+            },
+        );
+        save_auth_store(&self.auth_path, &self.auth_store)?;
+        self.startup_issues
+            .retain(|i| !matches!(i, StartupIssue::InvalidAuthFile { .. }));
+
+        let custom_model_id = default_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        if is_custom && let Some(ref mid) = custom_model_id {
+            self.register_custom_model(&pid, mid, cleaned_url.as_deref(), protocol)?;
+        }
+
+        let target_model = custom_model_id.or_else(|| {
+            if !self.provider_ready && self.cfg.catalog_entry.provider_id != pid {
+                pick_default_model_for_provider(&self.catalog, &pid)
+            } else {
+                None
+            }
+        });
+        let spec = target_model.as_deref().unwrap_or(&self.cfg.model_id);
+        let preserved_effort = self.cfg.thinking.effort;
+        let mut next_cfg = resolve_model_override_with_auth(
+            &self.cfg,
+            self.global_cfg.as_ref(),
+            self.project_cfg.as_ref(),
+            &self.catalog,
+            spec,
+            preserved_effort,
+            &self.auth_store,
+            |k| std::env::var(k).ok(),
+        )?;
+        if self.cfg.thinking.mode == medal_core::ThinkingMode::Disabled && target_model.is_none() {
+            next_cfg.thinking = ThinkingConfig::disabled();
+        }
+        self.reconfigure_live(next_cfg).await?;
+
+        Ok(format!(
+            "saved credentials for '{}' (active model: {})",
+            pid, self.cfg.model_id
+        ))
+    }
+
+    fn register_custom_model(
+        &mut self,
+        provider_id: &str,
+        model_id: &str,
+        base_url: Option<&str>,
+        protocol: Option<WireProtocol>,
+    ) -> Result<(), CliError> {
+        let mut glob = self.global_cfg.clone().unwrap_or_default();
+        let proto = protocol.unwrap_or(WireProtocol::OpenAiChat);
+        glob.models.insert(
+            model_id.to_owned(),
+            CustomModelConfig {
+                provider: Some(provider_id.to_owned()),
+                protocol: Some(proto),
+                base_url: base_url.map(str::to_owned),
+                preserve_reasoning_content: (provider_id == "deepseek").then_some(true),
+                supports_thinking: Some(true),
+                ..CustomModelConfig::default()
+            },
+        );
+        if self.global_config_path.is_file() {
+            let (_, err) = load_toml_file_lenient(&self.global_config_path);
+            if err.is_none() {
+                save_toml_file(&self.global_config_path, &glob)?;
+            }
+        } else {
+            save_toml_file(&self.global_config_path, &glob)?;
+        }
+        self.global_cfg = Some(glob);
+        self.catalog.insert(CatalogModelEntry {
+            provider_id: provider_id.to_owned(),
+            model_id: model_id.to_owned(),
+            display_name: model_id.to_owned(),
+            protocol: proto,
+            base_url: base_url.map(str::to_owned),
+            env_vars: Vec::new(),
+            capabilities: medal_core::ProviderCapabilities::default(),
+            preserve_reasoning_content: provider_id == "deepseek",
+            supports_temperature: proto == WireProtocol::OpenAiChat,
+            pricing: None,
+            max_compaction_trigger_tokens: None,
+        });
+        Ok(())
+    }
+
+    /// 移除指定提供商在 `~/.medal/auth.json` 中的凭据并热更新运行时。
+    pub async fn remove_provider_auth(&mut self, provider_id: &str) -> Result<bool, CliError> {
+        let pid = normalize_provider_id(provider_id);
+        let removed = self.auth_store.remove(&pid);
+        if !removed {
+            return Ok(false);
+        }
+        save_auth_store(&self.auth_path, &self.auth_store)?;
+
+        let preserved_effort = self.cfg.thinking.effort;
+        let mut next_cfg = resolve_model_override_with_auth(
+            &self.cfg,
+            self.global_cfg.as_ref(),
+            self.project_cfg.as_ref(),
+            &self.catalog,
+            &self.cfg.model_id,
+            preserved_effort,
+            &self.auth_store,
+            |k| std::env::var(k).ok(),
+        )?;
+        if self.cfg.thinking.mode == medal_core::ThinkingMode::Disabled {
+            next_cfg.thinking = ThinkingConfig::disabled();
+        }
+        self.reconfigure_live(next_cfg).await?;
+        Ok(true)
+    }
+
+    /// 修改单条设置项并持久化到 `~/.medal/config.toml`，同时实时同步到运行时。
+    pub async fn apply_and_save_setting<S: CommandSink>(
+        &mut self,
+        key: &str,
+        value: &str,
+        sink: &mut S,
+    ) -> Result<String, CliError> {
+        if key == "trust_project_config" {
+            let trust = parse_bool_setting(value)?;
+            return self.reload_from_disk(Some(trust)).await;
+        }
+
+        if let Some(StartupIssue::InvalidGlobalConfig { path, .. }) = self
+            .startup_issues
+            .iter()
+            .find(|i| matches!(i, StartupIssue::InvalidGlobalConfig { .. }))
+        {
+            return Err(CliError::Config(format!(
+                "cannot save settings while {} has syntax errors; run /doctor fix first",
+                path.display()
+            )));
+        }
+
+        let mut glob = self.global_cfg.clone().unwrap_or_default();
+        let trimmed = value.trim();
+        let msg = match key {
+            "effort" => {
+                let thinking = parse_thinking_spec(trimmed)?;
+                self.set_thinking_live(thinking, sink).await?;
+                let normalized = trimmed.to_ascii_lowercase();
+                glob.effort = Some(normalized.clone());
+                save_toml_file(&self.global_config_path, &glob)?;
+                self.global_cfg = Some(glob);
+                format!("Saved effort = {normalized}")
+            }
+            "policy_mode" => {
+                if self.cfg.read_only {
+                    return Err(CliError::Config(
+                        "cannot change policy_mode under --sandbox read-only".to_owned(),
+                    ));
+                }
+                let mode = parse_policy_mode(trimmed)?;
+                self.set_policy_mode_live(mode, sink).await?;
+                let normalized = trimmed.to_ascii_lowercase().replace('_', "-");
+                glob.policy_mode = Some(normalized.clone());
+                save_toml_file(&self.global_config_path, &glob)?;
+                self.global_cfg = Some(glob);
+                format!("Saved policy_mode = {normalized}")
+            }
+            "cache_ttl" => {
+                let ttl = match trimmed.to_ascii_lowercase().as_str() {
+                    "standard" => medal_core::CacheTtl::Standard,
+                    "extended" => medal_core::CacheTtl::Extended,
+                    other => {
+                        return Err(CliError::Parse(format!(
+                            "unknown cache_ttl '{other}'; expected standard or extended"
+                        )));
+                    }
+                };
+                glob.cache_ttl = Some(ttl);
+                save_toml_file(&self.global_config_path, &glob)?;
+                self.global_cfg = Some(glob);
+                let mut next = self.cfg.clone();
+                next.cache_ttl = ttl;
+                self.reconfigure_live(next).await?;
+                format!("Saved cache_ttl = {ttl:?}")
+            }
+            "sandbox" => {
+                if self.cfg.read_only {
+                    return Err(CliError::Config(
+                        "cannot modify sandbox under --sandbox read-only".to_owned(),
+                    ));
+                }
+                let enabled = parse_bool_setting(trimmed)?;
+                let mut next = self.cfg.clone();
+                next.sandbox_enabled = enabled;
+                self.reconfigure_live(next).await?;
+                glob.sandbox = Some(enabled);
+                save_toml_file(&self.global_config_path, &glob)?;
+                self.global_cfg = Some(glob);
+                format!("Saved sandbox = {enabled}")
+            }
+            "load_project_memory" => {
+                let enabled = parse_bool_setting(trimmed)?;
+                glob.load_project_memory = Some(enabled);
+                save_toml_file(&self.global_config_path, &glob)?;
+                self.global_cfg = Some(glob);
+                self.cfg.load_project_memory = enabled;
+                let count = self.reload_memory();
+                format!("Saved load_project_memory = {enabled} ({count} file(s))")
+            }
+            other => {
+                return self
+                    .apply_numeric_or_endpoint_setting(other, trimmed, &mut glob)
+                    .await;
+            }
+        };
+        Ok(msg)
+    }
+
+    async fn apply_numeric_or_endpoint_setting(
+        &mut self,
+        key: &str,
+        trimmed: &str,
+        glob: &mut FileConfig,
+    ) -> Result<String, CliError> {
+        let msg = match key {
+            "max_tokens" => {
+                let raw_val = trimmed.parse::<u32>().map_err(|_| {
+                    CliError::Parse("max_tokens must be a positive integer".to_owned())
+                })?;
+                let cap_max_out = u32::try_from(
+                    self.cfg
+                        .catalog_entry
+                        .capabilities
+                        .max_output_tokens
+                        .min(u64::from(u32::MAX)),
+                )
+                .unwrap_or(16_384);
+                let clamped = raw_val.clamp(128, cap_max_out.max(128));
+                glob.max_tokens = Some(clamped);
+                save_toml_file(&self.global_config_path, glob)?;
+                self.global_cfg = Some(glob.clone());
+                let mut next = self.cfg.clone();
+                next.max_tokens = clamped;
+                self.reconfigure_live(next).await?;
+                format!("Saved max_tokens = {clamped}")
+            }
+            "max_turn_steps" => {
+                let raw_val = trimmed.parse::<usize>().map_err(|_| {
+                    CliError::Parse("max_turn_steps must be a positive integer".to_owned())
+                })?;
+                let clamped = raw_val.clamp(1, 256);
+                glob.max_turn_steps = Some(clamped);
+                save_toml_file(&self.global_config_path, glob)?;
+                self.global_cfg = Some(glob.clone());
+                let mut next = self.cfg.clone();
+                next.max_turn_steps = clamped;
+                self.reconfigure_live(next).await?;
+                format!("Saved max_turn_steps = {clamped}")
+            }
+            "base_url" => {
+                let new_url = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                if let Some(ref u) = new_url
+                    && !u.starts_with("http://")
+                    && !u.starts_with("https://")
+                {
+                    return Err(CliError::Parse(
+                        "base_url must start with http:// or https://".to_owned(),
+                    ));
+                }
+                glob.base_url.clone_from(&new_url);
+                save_toml_file(&self.global_config_path, glob)?;
+                self.global_cfg = Some(glob.clone());
+                let preserved_effort = self.cfg.thinking.effort;
+                let mut next = resolve_model_override_with_auth(
+                    &self.cfg,
+                    self.global_cfg.as_ref(),
+                    self.project_cfg.as_ref(),
+                    &self.catalog,
+                    &self.cfg.model_id,
+                    preserved_effort,
+                    &self.auth_store,
+                    |k| std::env::var(k).ok(),
+                )?;
+                if self.cfg.thinking.mode == medal_core::ThinkingMode::Disabled {
+                    next.thinking = ThinkingConfig::disabled();
+                }
+                self.reconfigure_live(next).await?;
+                format!(
+                    "Saved base_url = {}",
+                    new_url.as_deref().unwrap_or("(default)")
+                )
+            }
+            other => return Err(CliError::Parse(format!("unknown setting '{other}'"))),
+        };
+        Ok(msg)
+    }
+
+    /// 从磁盘重新加载全局配置、`auth.json`、（可选）信任的 `.medal.toml`、记忆与自定义命令。
+    pub async fn reload_from_disk(
+        &mut self,
+        trust_project: Option<bool>,
+    ) -> Result<String, CliError> {
+        let mut issues = Vec::new();
+        let (glob, glob_err) = load_toml_file_lenient(&self.global_config_path);
+        if let Some(err) = glob_err {
+            issues.push(StartupIssue::InvalidGlobalConfig {
+                path: self.global_config_path.clone(),
+                error: err,
+            });
+        }
+        let (auth, auth_err) = load_auth_store_lenient(&self.auth_path);
+        if let Some(err) = auth_err {
+            issues.push(StartupIssue::InvalidAuthFile {
+                path: self.auth_path.clone(),
+                error: err,
+            });
+        }
+        if self.cfg.cache_path.is_file()
+            && std::fs::read_to_string(&self.cfg.cache_path)
+                .ok()
+                .and_then(|raw| ModelCatalog::from_models_dev_json(&raw).ok())
+                .is_none()
+        {
+            issues.push(StartupIssue::CorruptedCatalogCache {
+                path: self.cfg.cache_path.clone(),
+                error: "invalid models.dev cache JSON".to_owned(),
+            });
+        }
+
+        let next_trust = trust_project.unwrap_or(self.cfg.trust_project_config);
+        let proj_path = self.cfg.workspace_root.join(".medal.toml");
+        let next_proj = if next_trust {
+            let (p, p_err) = load_toml_file_lenient(&proj_path);
+            if let Some(err) = p_err {
+                return Err(CliError::Parse(err));
+            }
+            p
+        } else {
+            None
+        };
+
+        self.global_cfg = glob;
+        self.project_cfg = next_proj;
+        self.auth_store = auth;
+        self.startup_issues = issues;
+        self.cfg.trust_project_config = next_trust;
+
+        let preserved_effort = self.cfg.thinking.effort;
+        let was_disabled = self.cfg.thinking.mode == medal_core::ThinkingMode::Disabled;
+        let mut next_cfg = resolve_model_override_with_auth(
+            &self.cfg,
+            self.global_cfg.as_ref(),
+            self.project_cfg.as_ref(),
+            &self.catalog,
+            &self.cfg.model_id,
+            preserved_effort,
+            &self.auth_store,
+            |k| std::env::var(k).ok(),
+        )?;
+        if was_disabled {
+            next_cfg.thinking = ThinkingConfig::disabled();
+        }
+        if let Some(ref g) = self.global_cfg {
+            if let Some(sb) = g.sandbox
+                && !self.cfg.read_only
+            {
+                next_cfg.sandbox_enabled = sb;
+            }
+            if let Some(ttl) = g.cache_ttl {
+                next_cfg.cache_ttl = ttl;
+            }
+            if let Some(steps) = g.max_turn_steps {
+                next_cfg.max_turn_steps = steps.max(1);
+            }
+        }
+
+        self.reconfigure_live(next_cfg).await?;
+        let mem_count = self.reload_memory();
+        Ok(format!(
+            "reloaded config, auth, and {mem_count} memory file(s) (trust_project={next_trust})"
+        ))
+    }
+
+    /// 将联网探测发现的网关模型写入运行期目录并刷新补全快照。
+    pub fn merge_discovered_models(&mut self, models: Vec<CatalogModelEntry>) -> usize {
+        let count = models.len();
+        for entry in models {
+            self.catalog.insert(entry);
+        }
+        self.refresh_completion_snapshot();
+        count
+    }
+
+    /// 在 `/models sync` 完成后从磁盘缓存重新加载模型目录。
+    pub fn reload_catalog_from_cache(&mut self) -> usize {
+        self.catalog = if self.cfg.cache_path.is_absolute() || self.cfg.cache_path.exists() {
+            load_merged_catalog(&self.cfg.cache_path)
+        } else {
+            ModelCatalog::builtin()
+        };
+        self.startup_issues
+            .retain(|i| !matches!(i, StartupIssue::CorruptedCatalogCache { .. }));
+        self.refresh_completion_snapshot();
+        self.catalog.len()
+    }
+
+    /// 删除指定持久化历史会话（禁止删除当前活跃会话）。
+    pub fn delete_saved_session(&self, sid: SessionId) -> Result<(), CliError> {
+        if self.cfg.ephemeral {
+            return Err(CliError::Config(
+                "cannot delete sessions in --ephemeral mode".to_owned(),
+            ));
+        }
+        if sid == self.wired.session_id {
+            return Err(CliError::Config(
+                "cannot delete the active session; switch to another session first".to_owned(),
+            ));
+        }
+        let path = self.cfg.session_dir.join(format!("{sid}.jsonl"));
+        std::fs::remove_file(&path)?;
+        Ok(())
+    }
+
+    /// 重命名任意持久化历史会话（当前活跃会话同步更新运行时标题）。
+    pub async fn rename_any_session(&self, sid: SessionId, title: &str) -> Result<(), CliError> {
+        let clean = title.trim();
+        if clean.is_empty() {
+            return Err(CliError::Parse(
+                "session title must not be empty".to_owned(),
+            ));
+        }
+        if sid == self.wired.session_id {
+            self.wired.handle.rename_session(clean).await?;
+            return Ok(());
+        }
+        if self.cfg.ephemeral {
+            return Err(CliError::Config(
+                "cannot rename non-active sessions in --ephemeral mode".to_owned(),
+            ));
+        }
+        let store = JsonlSessionStore::new(&self.cfg.session_dir);
+        let entries = store.load_entries(&sid).await?;
+        let state = SessionState::from_entries(sid, entries)?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+        let entry = medal_protocol::SessionEntry::new(
+            state.head(),
+            now,
+            medal_protocol::EntryPayload::SessionRenamed {
+                title: clean.to_owned(),
+            },
+        );
+        store.append(&sid, &entry).await?;
+        Ok(())
+    }
+
+    /// 将任意持久化会话导出为工作区根目录下的 Markdown 文件并返回文件路径。
+    pub async fn export_any_session(&self, sid: SessionId) -> Result<PathBuf, CliError> {
+        if self.cfg.ephemeral {
+            return Err(CliError::Config(
+                "cannot export in --ephemeral mode".to_owned(),
+            ));
+        }
+        let entries = JsonlSessionStore::new(&self.cfg.session_dir)
+            .load_entries(&sid)
+            .await?;
+        let state = SessionState::from_entries(sid, entries)?;
+        let branch = state.active_branch()?;
+        let rendered = render_export_content(&state, &branch, false)?;
+        let full = sid.to_string();
+        let short = &full[..full.len().min(8)];
+        let out_path = self
+            .cfg
+            .workspace_root
+            .join(format!("medal-export-{short}.md"));
+        write_last_message_file(&out_path, &rendered)?;
+        Ok(out_path)
+    }
+
+    async fn run_safe_repairs_cli(&mut self) -> Result<String, CliError> {
+        let checks = collect_diagnostics(
+            &self.cfg,
+            &self.auth_path,
+            &self.global_config_path,
+            self.registry.custom_command_count(),
+            &self.startup_issues,
+        );
+        let mut repaired = 0usize;
+        for c in &checks {
+            if c.safe_auto_fix
+                && let Some(action) = &c.repair
+            {
+                execute_local_repair(action, &self.cfg, &self.global_config_path, &self.auth_path)?;
+                repaired += 1;
+            }
+        }
+        let _ = self.reload_from_disk(None).await;
+        Ok(format!("ran {repaired} safe diagnostic repair(s)"))
     }
 
     /// 运行期动态切换策略模式（供工具审批快捷键 `[e] auto-edit` 与临时模式恢复复用）。
@@ -301,13 +1060,14 @@ impl SessionController {
             self.cfg.clone()
         };
         next_cfg.policy_mode = self.policy_mode;
-        let provider = build_provider(&next_cfg)?;
+        let (provider, ready) = build_provider_for_interactive(&next_cfg)?;
 
         let next = spawn_wired_session(&next_cfg, provider, None, None).await?;
         let _ = self.wired.handle.shutdown().await;
         self.wired = next;
         self.session_generation = self.session_generation.saturating_add(1);
         self.cfg = next_cfg;
+        self.provider_ready = ready;
         renderer.set_pricing(self.cfg.catalog_entry.pricing);
         self.refresh_completion_snapshot();
         renderer.write_notice(&format!(
@@ -337,13 +1097,14 @@ impl SessionController {
             }
         }
         next_cfg.policy_mode = self.policy_mode;
-        let provider = build_provider(&next_cfg)?;
+        let (provider, ready) = build_provider_for_interactive(&next_cfg)?;
 
         let next = spawn_wired_session(&next_cfg, provider, Some(session_id), fork_entry).await?;
         let _ = self.wired.handle.shutdown().await;
         self.wired = next;
         self.session_generation = self.session_generation.saturating_add(1);
         self.cfg = next_cfg;
+        self.provider_ready = ready;
         renderer.set_pricing(self.cfg.catalog_entry.pricing);
         self.refresh_completion_snapshot();
         renderer.write_notice(&format!(
@@ -391,4 +1152,27 @@ fn collect_model_ids(catalog: &ModelCatalog) -> Vec<String> {
     ids.sort();
     ids.dedup();
     ids
+}
+
+fn pick_default_model_for_provider(catalog: &ModelCatalog, provider_id: &str) -> Option<String> {
+    match provider_id {
+        "anthropic" => Some("claude-sonnet-5-6".to_owned()),
+        "openai" => Some("gpt-6.3-astra".to_owned()),
+        "deepseek" => Some("deepseek-flash".to_owned()),
+        other => catalog
+            .list_entries(Some(other))
+            .into_iter()
+            .next()
+            .map(|e| e.model_id.clone()),
+    }
+}
+
+fn parse_bool_setting(raw: &str) -> Result<bool, CliError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "on" | "1" | "yes" => Ok(true),
+        "false" | "off" | "0" | "no" => Ok(false),
+        other => Err(CliError::Parse(format!(
+            "invalid boolean '{other}'; expected true/on or false/off"
+        ))),
+    }
 }

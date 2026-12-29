@@ -13,9 +13,13 @@ use serde_json::Value;
 
 use crate::composer::ComposerState;
 use crate::markdown::MarkdownStreamCollector;
+use crate::overlay_auth::{AuthOverlayState, AuthProbeStatus, ProviderAuthItem};
+use crate::overlay_doctor::{DoctorCheckItem, DoctorOverlayState};
+use crate::overlay_settings::{SettingsOverlayState, SettingsSnapshot};
 use crate::popup::{
     ActiveOverlay, ApprovalOverlayState, AutocompletePopup, FileIndex, ModelOption,
-    PendingApproval, PickerState, SessionOption, SlashCommandItem, TranscriptViewerState,
+    ModelPickerState, PendingApproval, PickerState, SessionOption, SessionPickerState,
+    SlashCommandItem, TranscriptViewerState,
 };
 use crate::theme::ThemePalette;
 use crate::transcript::{
@@ -54,6 +58,8 @@ pub struct TuiConfig {
     pub use_color: bool,
     /// 已加载记忆文件数。
     pub memory_count: usize,
+    /// 内建斜杠命令数。
+    pub builtin_command_count: usize,
     /// 自定义 Markdown 命令数。
     pub custom_command_count: usize,
 }
@@ -65,6 +71,12 @@ pub struct TuiSessionInfo {
     pub session_id: SessionId,
     /// 当前模型 ID。
     pub model_id: String,
+    /// 当前提供商标识。
+    pub provider_id: String,
+    /// 当前凭据或网关是否已就绪。
+    pub provider_ready: bool,
+    /// 当前凭据脱敏状态描述（如 `auth.json (sk-ant…)` 或 `missing`）。
+    pub api_key_status: String,
     /// 线协议类型。
     pub protocol: WireProtocol,
     /// 思考模式。
@@ -83,6 +95,8 @@ pub struct TuiSessionInfo {
     pub pricing: Option<ModelPricing>,
     /// 当前 Git 分支名。
     pub git_branch: Option<String>,
+    /// 当前诊断告警/错误总数。
+    pub doctor_issue_count: usize,
 }
 
 /// 运行中正在执行的单次工具状态。
@@ -145,9 +159,9 @@ pub enum TuiEvent {
     /// `/new` 或 `/resume` 切换会话后重置本地 Transcript 并重放新会话历史。
     ResetSession {
         /// 新会话摘要信息。
-        session: TuiSessionInfo,
+        session: Box<TuiSessionInfo>,
         /// 新会话欢迎横幅。
-        banner: BannerInfo,
+        banner: Box<BannerInfo>,
         /// 若恢复历史会话则附带重放条目。
         history: Vec<TranscriptEntry>,
     },
@@ -189,6 +203,53 @@ pub enum TuiEvent {
     GitBranchUpdated(Option<String>),
     /// 定价元数据更新。
     PricingUpdated(Option<ModelPricing>),
+    /// 更新可用提供商 ID 补全列表。
+    ProviderListUpdated(Vec<String>),
+    /// 在 Transcript 中展示引导卡片（如缺少 API Key 或启动配置异常）。
+    ShowSetupCard {
+        /// 引导标题。
+        title: String,
+        /// `(标签, 说明)` 列表。
+        items: Vec<(String, String)>,
+        /// 底部提示语。
+        hint: String,
+    },
+    /// 打开 `/login` 凭据配置浮窗。
+    OpenAuthOverlay {
+        /// 提供商凭据状态列表。
+        providers: Vec<ProviderAuthItem>,
+        /// 可选预先展开的提供商 ID。
+        focus_provider: Option<String>,
+    },
+    /// 刷新已打开的 `/login` 浮窗内容与连通性探测状态。
+    AuthOverlayUpdated {
+        /// 最新提供商列表。
+        providers: Vec<ProviderAuthItem>,
+        /// 最新探测结果。
+        probe_status: Option<AuthProbeStatus>,
+        /// 底部反馈消息。
+        notice: Option<String>,
+    },
+    /// 打开 `/settings` 配置编辑器浮窗。
+    OpenSettingsOverlay(SettingsSnapshot),
+    /// 刷新已打开的 `/settings` 浮窗内容。
+    SettingsUpdated {
+        /// 最新设置快照。
+        snapshot: SettingsSnapshot,
+        /// 保存回执 `(消息, 是否错误)`。
+        status_msg: Option<(String, bool)>,
+    },
+    /// 打开 `/doctor` 诊断与修复浮窗。
+    OpenDoctorOverlay(Vec<DoctorCheckItem>),
+    /// 刷新已打开的 `/doctor` 浮窗内容。
+    DoctorUpdated {
+        /// 最新诊断列表。
+        checks: Vec<DoctorCheckItem>,
+        /// 修复结果提示 `(消息, 是否错误)`。
+        status_msg: Option<(String, bool)>,
+    },
+    /// 设置或清除后台异步任务指示器（如 `Syncing models.dev...`）。
+    BackgroundActivity(Option<String>),
 }
 
 /// [`TuiState`] 归约后交由桥接层执行的副作用动作。
@@ -232,6 +293,74 @@ pub enum TuiAction {
     LeaveAltScreen,
     /// 清屏重绘。
     RedrawScreen,
+    /// 保存提供商 API Key 或自定义网关到 `~/.medal/auth.json` 并热重载。
+    SaveProviderAuth {
+        /// 提供商标识。
+        provider_id: String,
+        /// API Key（修改网关或本地免密时可为 `None`）。
+        api_key: Option<String>,
+        /// 可选 Base URL 覆盖。
+        base_url: Option<String>,
+        /// 可选线协议（自定义网关）。
+        protocol: Option<WireProtocol>,
+        /// 可选默认模型 ID。
+        default_model: Option<String>,
+        /// 是否为新增自定义兼容网关。
+        is_custom: bool,
+    },
+    /// 移除已保存的提供商凭据。
+    RemoveProviderAuth {
+        /// 目标提供商标识。
+        provider_id: String,
+    },
+    /// 发起远端端点连通性与 `/models` 发现探测。
+    TestProviderConnection {
+        /// 提供商标识。
+        provider_id: String,
+        /// 可选表单内尚未保存的临时 API Key。
+        api_key: Option<String>,
+        /// 目标 Base URL。
+        base_url: String,
+        /// 线协议。
+        protocol: WireProtocol,
+    },
+    /// 修改单条设置项并持久化到 `~/.medal/config.toml`。
+    UpdateSetting {
+        /// 设置键名。
+        key: String,
+        /// 序列化后的设置值。
+        value: String,
+    },
+    /// 从磁盘重新加载全局配置、凭据、记忆与自定义命令。
+    ReloadConfigFromDisk,
+    /// 执行 `/doctor` 中单条关联修复动作。
+    RunDoctorRepair {
+        /// 稳定修复动作 ID。
+        repair_id: String,
+    },
+    /// 一键执行 `/doctor` 中全部安全自动修复动作。
+    RunDoctorRepairAll,
+    /// 重新扫描环境诊断状态。
+    RefreshDoctor,
+    /// 后台异步同步 `models.dev` 目录缓存。
+    SyncModelsCatalog,
+    /// 从模型选择器或配置跳转至 `/login`。
+    OpenAuthForProvider(Option<String>),
+    /// 打开 `/settings` 面板。
+    OpenSettings,
+    /// 打开 `/doctor` 面板。
+    OpenDoctor,
+    /// 删除选中的持久化历史会话。
+    DeleteSession(SessionId),
+    /// 重命名指定历史会话。
+    RenameSession {
+        /// 目标会话 ID。
+        session_id: SessionId,
+        /// 新标题。
+        title: String,
+    },
+    /// 将指定历史会话导出为 Markdown。
+    ExportSession(SessionId),
     /// 优雅退出交互会话。
     Quit,
 }
@@ -249,6 +378,8 @@ pub struct TuiState {
     pub commands: Vec<SlashCommandItem>,
     /// 可用模型目录列表。
     pub models: Vec<ModelOption>,
+    /// 可用提供商 ID 列表（供 `/login` 与 `/logout` 补全）。
+    pub providers: Vec<String>,
     /// 已知会话列表缓存（供 `/resume` 补全）。
     pub sessions: Vec<SessionOption>,
     /// 工作区 `@file` 模糊索引。
@@ -273,6 +404,8 @@ pub struct TuiState {
     pub compacting: bool,
     /// 压缩开始时刻 Tick。
     pub compacting_started_tick: u64,
+    /// 后台非阻塞操作提示（如 `Syncing models.dev catalog...`）。
+    pub bg_activity: Option<String>,
     /// 本轮已发出的运行中 Steer 次数。
     pub steer_sent_count: usize,
     /// `Alt+Enter` 排队的 Follow-up 提示词队列。
@@ -301,6 +434,7 @@ impl TuiState {
             theme,
             commands,
             models,
+            providers: Vec::new(),
             sessions: Vec::new(),
             files: FileIndex::default(),
             transcript: TranscriptLog::new(),
@@ -313,6 +447,7 @@ impl TuiState {
             turn: TurnRuntimeState::default(),
             compacting: false,
             compacting_started_tick: 0,
+            bg_activity: None,
             steer_sent_count: 0,
             follow_up_queue: VecDeque::new(),
             show_live_thinking: false,
@@ -323,6 +458,9 @@ impl TuiState {
         let banner = BannerInfo {
             version: config.version,
             model_id: session.model_id,
+            provider_id: session.provider_id,
+            api_key_status: session.api_key_status,
+            provider_ready: session.provider_ready,
             protocol: session.protocol,
             thinking: session.thinking,
             effort: session.effort,
@@ -332,7 +470,9 @@ impl TuiState {
             git_branch: session.git_branch,
             session_id: session.session_id,
             memory_count: config.memory_count,
+            builtin_command_count: config.builtin_command_count,
             custom_command_count: config.custom_command_count,
+            doctor_issue_count: session.doctor_issue_count,
         };
         state.push_transcript_and_scrollback(TranscriptEntry::Banner(banner), initial_width);
         state
@@ -352,6 +492,8 @@ impl TuiState {
     pub const fn needs_animation_tick(&self) -> bool {
         self.is_busy()
             || self.compacting
+            || self.bg_activity.is_some()
+            || matches!(&self.overlay, Some(ActiveOverlay::Auth(a)) if a.is_probing())
             || self.ctrl_c_arm_until_tick.is_some()
             || self.esc_arm_until_tick.is_some()
     }
@@ -902,7 +1044,7 @@ impl TuiState {
                 session,
                 banner,
                 history,
-            } => self.reset_for_session(session, banner, history, width),
+            } => self.reset_for_session(*session, *banner, history, width),
             TuiEvent::HydrateHistory(entries) => self.hydrate_entries(entries, width),
             TuiEvent::SyncTranscript(entries) => {
                 self.transcript.replace_after_banner(entries);
@@ -916,11 +1058,15 @@ impl TuiState {
             TuiEvent::ModelCatalogUpdated(models) => {
                 self.models = models;
                 self.refresh_autocomplete();
+                if let Some(ActiveOverlay::ModelPicker(mp)) = &mut self.overlay {
+                    mp.picker.items = self.models.clone();
+                    mp.refilter();
+                }
             }
-            TuiEvent::OpenModelPicker => self.open_model_picker(),
-            TuiEvent::OpenSessionPicker(sessions) => self.open_session_picker(sessions),
-            TuiEvent::OpenRewindPicker(points) => self.open_rewind_picker(points, width),
-            TuiEvent::OpenHelp => self.overlay = Some(ActiveOverlay::Help { scroll: 0 }),
+            TuiEvent::ProviderListUpdated(providers) => {
+                self.providers = providers;
+                self.refresh_autocomplete();
+            }
             TuiEvent::CompactionStarted => {
                 self.compacting = true;
                 self.compacting_started_tick = self.tick_count;
@@ -947,6 +1093,62 @@ impl TuiState {
                 self.session.estimated_cost_usd =
                     pricing.map(|p| p.estimate_cost_usd(self.session.cumulative_usage));
             }
+            other => self.apply_overlay_or_meta_event(other, width),
+        }
+    }
+
+    fn apply_overlay_or_meta_event(&mut self, event: TuiEvent, width: u16) {
+        match event {
+            TuiEvent::OpenModelPicker => self.open_model_picker(),
+            TuiEvent::OpenSessionPicker(sessions) => self.open_session_picker(sessions),
+            TuiEvent::OpenRewindPicker(points) => self.open_rewind_picker(points, width),
+            TuiEvent::OpenHelp => self.overlay = Some(ActiveOverlay::Help { scroll: 0 }),
+            TuiEvent::ShowSetupCard { title, items, hint } => self.push_transcript_and_scrollback(
+                TranscriptEntry::SetupCard { title, items, hint },
+                width,
+            ),
+            TuiEvent::OpenAuthOverlay {
+                providers,
+                focus_provider,
+            } => {
+                self.overlay = Some(ActiveOverlay::Auth(AuthOverlayState::new(
+                    providers,
+                    focus_provider.as_deref(),
+                )));
+            }
+            TuiEvent::AuthOverlayUpdated {
+                providers,
+                probe_status,
+                notice,
+            } => {
+                if let Some(ActiveOverlay::Auth(auth)) = &mut self.overlay {
+                    if let Some(msg) = notice {
+                        auth.status_notice = Some(msg);
+                    }
+                    auth.update_items(providers, probe_status);
+                }
+            }
+            TuiEvent::OpenSettingsOverlay(snapshot) => {
+                self.overlay = Some(ActiveOverlay::Settings(SettingsOverlayState::new(snapshot)));
+            }
+            TuiEvent::SettingsUpdated {
+                snapshot,
+                status_msg,
+            } => {
+                if let Some(ActiveOverlay::Settings(st)) = &mut self.overlay {
+                    st.update_snapshot(snapshot, status_msg);
+                }
+            }
+            TuiEvent::OpenDoctorOverlay(checks) => {
+                self.overlay = Some(ActiveOverlay::Doctor(DoctorOverlayState::new(checks)));
+            }
+            TuiEvent::DoctorUpdated { checks, status_msg } => {
+                if let Some(ActiveOverlay::Doctor(doc)) = &mut self.overlay {
+                    doc.update_checks(checks, status_msg);
+                }
+            }
+            TuiEvent::BackgroundActivity(activity) => self.bg_activity = activity,
+            _ => {}
         }
     }
 
@@ -997,26 +1199,13 @@ impl TuiState {
     }
 
     fn open_model_picker(&mut self) {
-        let picker = PickerState::new("Switch Model", self.models.clone(), false);
+        let picker = ModelPickerState::new(self.models.clone());
         self.overlay = Some(ActiveOverlay::ModelPicker(picker));
     }
 
     fn open_session_picker(&mut self, sessions: Vec<SessionOption>) {
         self.sessions.clone_from(&sessions);
-        let mut picker = PickerState::new("Resume Session", sessions, false);
-        let ws = self.config.workspace_path.as_str();
-        picker.refilter(|s| {
-            if s.workspace_root.as_deref().is_some_and(|w| w != ws) {
-                None
-            } else {
-                Some(format!(
-                    "{} {} {}",
-                    s.id,
-                    s.model,
-                    s.title.as_deref().unwrap_or("")
-                ))
-            }
-        });
+        let picker = SessionPickerState::new(sessions, self.config.workspace_path.clone());
         self.overlay = Some(ActiveOverlay::SessionPicker(picker));
     }
 
@@ -1057,10 +1246,53 @@ impl TuiState {
         }
         match overlay {
             ActiveOverlay::Approval(app) => self.handle_approval_overlay_key(app, key, width),
-            ActiveOverlay::ModelPicker(picker) => self.handle_model_picker_key(picker, key),
-            ActiveOverlay::SessionPicker(picker) => self.handle_session_picker_key(picker, key),
+            ActiveOverlay::ModelPicker(mp) => self.handle_model_picker_key(mp, key),
+            ActiveOverlay::SessionPicker(sp) => self.handle_session_picker_key(sp, key),
             ActiveOverlay::RewindPicker(picker) => {
                 self.handle_rewind_picker_key(picker, key, width)
+            }
+            ActiveOverlay::Auth(mut auth) => {
+                let (keep, acts) = auth.handle_key(key);
+                if keep {
+                    self.overlay = Some(ActiveOverlay::Auth(auth));
+                }
+                acts
+            }
+            ActiveOverlay::Settings(mut settings) => {
+                let (keep, acts) = settings.handle_key(key);
+                for act in &acts {
+                    if let TuiAction::UpdateSetting { key: k, value: v } = act
+                        && k == "show_live_thinking"
+                    {
+                        self.show_live_thinking = v == "true";
+                    }
+                }
+                let leaves_settings = acts.iter().any(|a| {
+                    matches!(
+                        a,
+                        TuiAction::OpenAuthForProvider(_)
+                            | TuiAction::OpenDoctor
+                            | TuiAction::ExecuteSlash { .. }
+                    )
+                });
+                if keep && !leaves_settings {
+                    self.overlay = Some(ActiveOverlay::Settings(settings));
+                }
+                acts
+            }
+            ActiveOverlay::Doctor(mut doctor) => {
+                let (keep, acts) = doctor.handle_key(key);
+                let leaves_doctor = acts.iter().any(|a| {
+                    matches!(
+                        a,
+                        TuiAction::RunDoctorRepair { repair_id }
+                            if repair_id.starts_with("configure_credentials:")
+                    )
+                });
+                if keep && !leaves_doctor {
+                    self.overlay = Some(ActiveOverlay::Doctor(doctor));
+                }
+                acts
             }
             ActiveOverlay::Help { mut scroll } => {
                 let no_ctrl_alt = !key
@@ -1218,87 +1450,146 @@ impl TuiState {
 
     fn handle_model_picker_key(
         &mut self,
-        mut picker: PickerState<ModelOption>,
+        mut mp: ModelPickerState,
         key: KeyEvent,
     ) -> Vec<TuiAction> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Esc => return Vec::new(),
-            KeyCode::Up => picker.select_prev(),
-            KeyCode::Down => picker.select_next(),
+            KeyCode::Tab => {
+                mp.ready_only = !mp.ready_only;
+                mp.refilter();
+            }
+            KeyCode::Char('k') if ctrl => {
+                let pid = mp.picker.selected_item().map(|m| m.provider_id.clone());
+                return vec![TuiAction::OpenAuthForProvider(pid)];
+            }
+            KeyCode::F(5) => {
+                self.overlay = Some(ActiveOverlay::ModelPicker(mp));
+                return vec![TuiAction::SyncModelsCatalog];
+            }
+            KeyCode::Up => mp.picker.select_prev(),
+            KeyCode::Down => mp.picker.select_next(),
             KeyCode::Enter => {
-                return picker
+                return mp
+                    .picker
                     .selected_item()
                     .map(|m| vec![TuiAction::SwitchModel(m.model_id.clone())])
                     .unwrap_or_default();
             }
             KeyCode::Backspace => {
-                picker.filter.pop();
-                picker.refilter(|m| Some(format!("{} {}", m.provider_id, m.model_id)));
+                mp.picker.filter.pop();
+                mp.refilter();
             }
             KeyCode::Char(c)
                 if !key
                     .modifiers
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
-                picker.filter.push(c);
-                picker.refilter(|m| Some(format!("{} {}", m.provider_id, m.model_id)));
+                mp.picker.filter.push(c);
+                mp.refilter();
             }
             _ => {}
         }
-        self.overlay = Some(ActiveOverlay::ModelPicker(picker));
+        self.overlay = Some(ActiveOverlay::ModelPicker(mp));
         Vec::new()
     }
 
     fn handle_session_picker_key(
         &mut self,
-        mut picker: PickerState<SessionOption>,
+        mut sp: SessionPickerState,
         key: KeyEvent,
     ) -> Vec<TuiAction> {
-        let ws = self.config.workspace_path.as_str();
-        let refilter = |p: &mut PickerState<SessionOption>| {
-            let show_all = p.show_all;
-            p.refilter(|s| {
-                if !show_all && s.workspace_root.as_deref().is_some_and(|w| w != ws) {
-                    None
-                } else {
-                    Some(format!(
-                        "{} {} {}",
-                        s.id,
-                        s.model,
-                        s.title.as_deref().unwrap_or("")
-                    ))
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+
+        if let Some((sid, mut draft)) = sp.renaming.take() {
+            match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Enter => {
+                    let title = draft.trim().to_owned();
+                    self.overlay = Some(ActiveOverlay::SessionPicker(sp));
+                    if !title.is_empty() {
+                        return vec![TuiAction::RenameSession {
+                            session_id: sid,
+                            title,
+                        }];
+                    }
+                    return Vec::new();
                 }
-            });
-        };
+                KeyCode::Backspace => {
+                    draft.pop();
+                    sp.renaming = Some((sid, draft));
+                }
+                KeyCode::Char(c) if !ctrl && !alt => {
+                    draft.push(c);
+                    sp.renaming = Some((sid, draft));
+                }
+                _ => {
+                    sp.renaming = Some((sid, draft));
+                }
+            }
+            self.overlay = Some(ActiveOverlay::SessionPicker(sp));
+            return Vec::new();
+        }
+
+        if let Some(target_sid) = sp.confirm_delete.take() {
+            if matches!(key.code, KeyCode::Char('y' | 'Y')) && !ctrl && !alt {
+                self.overlay = Some(ActiveOverlay::SessionPicker(sp));
+                return vec![TuiAction::DeleteSession(target_sid)];
+            }
+            self.overlay = Some(ActiveOverlay::SessionPicker(sp));
+            return Vec::new();
+        }
+
         match key.code {
             KeyCode::Esc => return Vec::new(),
             KeyCode::Tab => {
-                picker.show_all = !picker.show_all;
-                refilter(&mut picker);
+                sp.picker.show_all = !sp.picker.show_all;
+                sp.refilter();
             }
-            KeyCode::Up => picker.select_prev(),
-            KeyCode::Down => picker.select_next(),
+            KeyCode::Char('r') if ctrl => {
+                if let Some(s) = sp.picker.selected_item() {
+                    sp.renaming = Some((s.id, s.title.clone().unwrap_or_default()));
+                    sp.status_msg = None;
+                }
+            }
+            KeyCode::Char('e') if ctrl => {
+                if let Some(s) = sp.picker.selected_item() {
+                    let sid = s.id;
+                    self.overlay = Some(ActiveOverlay::SessionPicker(sp));
+                    return vec![TuiAction::ExportSession(sid)];
+                }
+            }
+            KeyCode::Char('x') if ctrl => {
+                if let Some(s) = sp.picker.selected_item() {
+                    if s.is_current {
+                        sp.status_msg = Some(("Cannot delete active session".to_owned(), true));
+                    } else {
+                        sp.confirm_delete = Some(s.id);
+                    }
+                }
+            }
+            KeyCode::Up => sp.picker.select_prev(),
+            KeyCode::Down => sp.picker.select_next(),
             KeyCode::Enter => {
-                return picker
+                return sp
+                    .picker
                     .selected_item()
                     .map(|s| vec![TuiAction::SwitchSession(s.id)])
                     .unwrap_or_default();
             }
             KeyCode::Backspace => {
-                picker.filter.pop();
-                refilter(&mut picker);
+                sp.picker.filter.pop();
+                sp.refilter();
             }
-            KeyCode::Char(c)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                picker.filter.push(c);
-                refilter(&mut picker);
+            KeyCode::Char(c) if !ctrl && !alt => {
+                sp.picker.filter.push(c);
+                sp.refilter();
             }
             _ => {}
         }
-        self.overlay = Some(ActiveOverlay::SessionPicker(picker));
+        self.overlay = Some(ActiveOverlay::SessionPicker(sp));
         Vec::new()
     }
 
@@ -1370,6 +1661,7 @@ impl TuiState {
             &self.commands,
             &self.models,
             &self.sessions,
+            &self.providers,
             &self.files,
         );
     }
@@ -1461,7 +1753,7 @@ impl TuiState {
     }
 }
 
-fn handle_overlay_paste(overlay: &mut ActiveOverlay, raw: &str, ws: &str) {
+fn handle_overlay_paste(overlay: &mut ActiveOverlay, raw: &str, _ws: &str) {
     let cleaned = raw.trim();
     match overlay {
         ActiveOverlay::Approval(app) => {
@@ -1469,31 +1761,25 @@ fn handle_overlay_paste(overlay: &mut ActiveOverlay, raw: &str, ws: &str) {
                 app.reason_input.push_str(cleaned);
             }
         }
-        ActiveOverlay::ModelPicker(p) => {
-            p.filter.push_str(cleaned);
-            p.refilter(|m| Some(format!("{} {}", m.provider_id, m.model_id)));
+        ActiveOverlay::ModelPicker(mp) => {
+            mp.picker.filter.push_str(cleaned);
+            mp.refilter();
         }
-        ActiveOverlay::SessionPicker(p) => {
-            p.filter.push_str(cleaned);
-            let show_all = p.show_all;
-            p.refilter(|s| {
-                if !show_all && s.workspace_root.as_deref().is_some_and(|w| w != ws) {
-                    None
-                } else {
-                    Some(format!(
-                        "{} {} {}",
-                        s.id,
-                        s.model,
-                        s.title.as_deref().unwrap_or("")
-                    ))
-                }
-            });
+        ActiveOverlay::SessionPicker(sp) => {
+            if let Some((_, ref mut draft)) = sp.renaming {
+                draft.push_str(cleaned);
+            } else {
+                sp.picker.filter.push_str(cleaned);
+                sp.refilter();
+            }
         }
         ActiveOverlay::RewindPicker(p) => {
             p.filter.push_str(cleaned);
             p.refilter(|r| Some(format!("{} {}", r.turn_index, r.preview)));
         }
-        ActiveOverlay::Help { .. } => {}
+        ActiveOverlay::Auth(auth) => auth.handle_paste(raw),
+        ActiveOverlay::Settings(settings) => settings.handle_paste(raw),
+        ActiveOverlay::Doctor(_) | ActiveOverlay::Help { .. } => {}
     }
 }
 
@@ -1516,11 +1802,15 @@ mod tests {
             read_only: false,
             use_color: true,
             memory_count: 1,
+            builtin_command_count: 29,
             custom_command_count: 0,
         };
         let sess = TuiSessionInfo {
             session_id: SessionId::new(),
             model_id: "claude-sonnet-5-6".to_owned(),
+            provider_id: "anthropic".to_owned(),
+            provider_ready: true,
+            api_key_status: "env:ANTHROPIC_API_KEY".to_owned(),
             protocol: WireProtocol::AnthropicMessages,
             thinking: ThinkingMode::Adaptive {
                 display: medal_core::ThinkingDisplay::Summarized,
@@ -1532,6 +1822,7 @@ mod tests {
             estimated_cost_usd: None,
             pricing: None,
             git_branch: Some("main".to_owned()),
+            doctor_issue_count: 0,
         };
         let cmds = vec![
             SlashCommandItem {
@@ -1561,6 +1852,8 @@ mod tests {
             supports_thinking: true,
             input_per_mtok: Some(3.0),
             output_per_mtok: Some(15.0),
+            auth_ready: true,
+            auth_tag: Some("env".to_owned()),
         }];
         TuiState::new(cfg, sess, cmds, models, 100)
     }
@@ -2100,5 +2393,261 @@ mod tests {
         ));
         state.handle_key(key(KeyCode::Char('q')), 100, 30);
         assert!(state.overlay.is_none());
+    }
+
+    #[test]
+    fn keyless_onboarding_setup_card_and_auth_overlay_work() {
+        let mut state = test_state();
+        state.session.provider_ready = false;
+        state.session.api_key_status = "missing".to_owned();
+        state.session.doctor_issue_count = 2;
+
+        // 1. 无密钥状态下渲染底部视口与 SetupCard 不溢出，包含明确引导徽标
+        state.apply_tui_event(
+            TuiEvent::ShowSetupCard {
+                title: "Setup Required".to_owned(),
+                items: vec![("auth".to_owned(), "Run /login to configure key".to_owned())],
+                hint: "Tip: type /login".to_owned(),
+            },
+            60,
+        );
+        let scrollback_text: String = state
+            .take_pending_scrollback()
+            .into_iter()
+            .map(|l| {
+                l.spans
+                    .into_iter()
+                    .map(|s| s.content.into_owned())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(scrollback_text.contains("Setup Required"));
+
+        let mut term = InlineTerminal::new(TestSurface::new(96, 20)).unwrap();
+        let desired = desired_viewport_height(&state, 96, 20);
+        term.sync_inline_frame(&[], desired, |area, buf| {
+            render_inline_viewport(&state, area, 20, buf)
+        })
+        .unwrap();
+        let composer_top = term.surface().row_text(0);
+        let footer_r1 = term.surface().row_text(desired - 2);
+        assert!(composer_top.contains("setup needed"), "{composer_top}");
+        assert!(footer_r1.contains("no key"), "{footer_r1}");
+        assert!(footer_r1.contains("doctor:2"), "{footer_r1}");
+
+        // 2. AuthOverlay：过滤提供商、进入表单、粘贴密钥、回车保存、自定义网关、50列窄屏不越界
+        let providers = vec![
+            ProviderAuthItem {
+                provider_id: "anthropic".to_owned(),
+                display_name: "Anthropic".to_owned(),
+                default_env_var: "ANTHROPIC_API_KEY".to_owned(),
+                default_base_url: Some("https://api.anthropic.com".to_owned()),
+                protocol: WireProtocol::AnthropicMessages,
+                is_active: true,
+                status_label: "not configured".to_owned(),
+                has_saved_key: false,
+                has_env_key: false,
+                saved_base_url: None,
+                is_custom_entry: false,
+            },
+            ProviderAuthItem {
+                provider_id: "__custom__".to_owned(),
+                display_name: "+ Custom OpenAI/Anthropic Gateway".to_owned(),
+                default_env_var: "MEDAL_API_KEY".to_owned(),
+                default_base_url: None,
+                protocol: WireProtocol::OpenAiChat,
+                is_active: false,
+                status_label: "custom endpoint".to_owned(),
+                has_saved_key: false,
+                has_env_key: false,
+                saved_base_url: None,
+                is_custom_entry: true,
+            },
+        ];
+        state.apply_tui_event(
+            TuiEvent::OpenAuthOverlay {
+                providers,
+                focus_provider: None,
+            },
+            50,
+        );
+        assert!(matches!(state.overlay, Some(ActiveOverlay::Auth(_))));
+        state.handle_key(key(KeyCode::Enter), 50, 24);
+        state.handle_paste("sk-ant-api03-test-paste-1234\n");
+        let save_acts = state.handle_key(key(KeyCode::Enter), 50, 24);
+        assert!(matches!(
+            save_acts.as_slice(),
+            [TuiAction::SaveProviderAuth {
+                provider_id,
+                api_key: Some(k),
+                is_custom: false,
+                ..
+            }] if provider_id == "anthropic" && k == "sk-ant-api03-test-paste-1234"
+        ));
+
+        state.handle_key(key(KeyCode::Down), 50, 24);
+        state.handle_key(key(KeyCode::Enter), 50, 24);
+        let auth_h = desired_viewport_height(&state, 50, 24);
+        let mut narrow_term = InlineTerminal::new(TestSurface::new(50, 24)).unwrap();
+        narrow_term
+            .sync_inline_frame(&[], auth_h, |area, buf| {
+                render_inline_viewport(&state, area, 24, buf)
+            })
+            .unwrap();
+        assert_eq!(narrow_term.surface().buffer.area.width, 50);
+        assert!(narrow_term.surface().row_text(0).contains("Custom Gateway"));
+        state.handle_key(key(KeyCode::Esc), 50, 24);
+        state.handle_key(key(KeyCode::Esc), 50, 24);
+        assert!(state.overlay.is_none());
+    }
+
+    #[test]
+    fn settings_and_doctor_overlays_work() {
+        use crate::overlay_doctor::DoctorSeverity;
+        use medal_core::CacheTtl;
+
+        let mut state = test_state();
+        state.config.read_only = true;
+        state.apply_tui_event(
+            TuiEvent::OpenSettingsOverlay(SettingsSnapshot {
+                model_id: "claude-sonnet-5-6".to_owned(),
+                effort: "medium".to_owned(),
+                policy_mode: PolicyMode::Plan,
+                cache_ttl: CacheTtl::Standard,
+                sandbox_enabled: true,
+                read_only: true,
+                load_project_memory: true,
+                show_live_thinking: false,
+                max_tokens: 16384,
+                max_turn_steps: 32,
+                base_url: None,
+                has_project_config: false,
+                trust_project_config: false,
+                config_path: "~/.medal/config.toml".to_owned(),
+                api_key_summary: "missing".to_owned(),
+            }),
+            80,
+        );
+        state.handle_key(key(KeyCode::Down), 80, 24);
+        let effort_act = state.handle_key(key(KeyCode::Char(' ')), 80, 24);
+        assert_eq!(
+            effort_act,
+            vec![TuiAction::UpdateSetting {
+                key: "effort".to_owned(),
+                value: "high".to_owned(),
+            }]
+        );
+        state.handle_key(key(KeyCode::Esc), 80, 24);
+        assert!(state.overlay.is_none());
+
+        state.apply_tui_event(
+            TuiEvent::OpenDoctorOverlay(vec![DoctorCheckItem {
+                id: "auth_file".to_owned(),
+                title: "auth store".to_owned(),
+                severity: DoctorSeverity::Warn,
+                summary: "permissive 0644".to_owned(),
+                detail: "fix to 0600".to_owned(),
+                repair_id: Some("fix_auth_permissions".to_owned()),
+                repair_label: Some("Chmod 0600".to_owned()),
+                safe_auto_fix: true,
+            }]),
+            80,
+        );
+        assert_eq!(
+            state.handle_key(key(KeyCode::Char('f')), 80, 24),
+            vec![TuiAction::RunDoctorRepair {
+                repair_id: "fix_auth_permissions".to_owned(),
+            }]
+        );
+        assert_eq!(
+            state.handle_key(key(KeyCode::Char('a')), 80, 24),
+            vec![TuiAction::RunDoctorRepairAll]
+        );
+        state.handle_key(key(KeyCode::Esc), 80, 24);
+        assert!(state.overlay.is_none());
+    }
+
+    #[test]
+    fn upgraded_model_and_session_pickers_work() {
+        let mut state = test_state();
+        state.models.push(ModelOption {
+            provider_id: "openai".to_owned(),
+            model_id: "gpt-6.3-astra".to_owned(),
+            display_name: "GPT-6.3 Astra".to_owned(),
+            protocol: WireProtocol::OpenAiResponses,
+            context_window: 1_050_000,
+            max_output_tokens: 128_000,
+            supports_thinking: true,
+            input_per_mtok: Some(8.0),
+            output_per_mtok: Some(40.0),
+            auth_ready: false,
+            auth_tag: Some("no key".to_owned()),
+        });
+
+        state.apply_tui_event(TuiEvent::OpenModelPicker, 80);
+        state.handle_key(key(KeyCode::Tab), 80, 24);
+        let Some(ActiveOverlay::ModelPicker(ref mp)) = state.overlay else {
+            panic!("expected model picker");
+        };
+        assert!(mp.ready_only);
+        assert_eq!(mp.picker.filtered.len(), 1);
+        let k_act = state.handle_key(
+            KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+            80,
+            24,
+        );
+        assert_eq!(
+            k_act,
+            vec![TuiAction::OpenAuthForProvider(Some("anthropic".to_owned()))]
+        );
+
+        let s1 = SessionId::new();
+        let s2 = SessionId::new();
+        state.apply_tui_event(
+            TuiEvent::OpenSessionPicker(vec![
+                SessionOption {
+                    id: s1,
+                    model: "claude-sonnet-5-6".to_owned(),
+                    title: Some("active".to_owned()),
+                    workspace_root: Some("/tmp/medal".to_owned()),
+                    entry_count: 2,
+                    updated_at_ms: 20,
+                    is_current: true,
+                },
+                SessionOption {
+                    id: s2,
+                    model: "gpt-6.3-astra".to_owned(),
+                    title: Some("old".to_owned()),
+                    workspace_root: Some("/tmp/medal".to_owned()),
+                    entry_count: 4,
+                    updated_at_ms: 10,
+                    is_current: false,
+                },
+            ]),
+            80,
+        );
+        state.handle_key(key(KeyCode::Down), 80, 24);
+        state.handle_key(
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+            80,
+            24,
+        );
+        state.handle_key(key(KeyCode::Char('2')), 80, 24);
+        let ren_act = state.handle_key(key(KeyCode::Enter), 80, 24);
+        assert_eq!(
+            ren_act,
+            vec![TuiAction::RenameSession {
+                session_id: s2,
+                title: "old2".to_owned(),
+            }]
+        );
+        state.handle_key(
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+            80,
+            24,
+        );
+        let del_act = state.handle_key(key(KeyCode::Char('y')), 80, 24);
+        assert_eq!(del_act, vec![TuiAction::DeleteSession(s2)]);
     }
 }

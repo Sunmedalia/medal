@@ -1,0 +1,976 @@
+//! TUI 交互桥接操作集：驱动 `/login`、`/settings`、`/doctor`、异步探测/同步与会话 CRUD。
+
+use std::collections::BTreeMap;
+
+use medal_core::ThinkingMode;
+use medal_protocol::SessionId;
+use medal_provider::{CatalogModelEntry, ProbeResult, WireProtocol, probe_provider_connection};
+use medal_tui::{
+    ActiveOverlay, AuthProbeStatus, DoctorCheckItem, DoctorSeverity, ModelOption, ProviderAuthItem,
+    SettingsSnapshot, TuiEvent,
+};
+
+use crate::auth::{
+    env_var_for_provider, mask_api_key, normalize_provider_id, provider_endpoint_matches_official,
+};
+use crate::catalog_cache::sync_models_dev_cache;
+use crate::config::{ApiKeySource, ResolvedConfig, resolve_api_key_with_source};
+use crate::controller::SessionController;
+use crate::doctor::{
+    DiagnosticSeverity, RepairActionKind, collect_diagnostics, execute_local_repair,
+};
+use crate::error::CliError;
+use crate::tui_bridge::{
+    BridgeCtx, TuiCommandSink, build_session_info, collect_slash_items, current_terminal_width,
+    flush_sink_to_state, open_session_picker,
+};
+
+const CORE_PROVIDERS: [(&str, &str, &str, WireProtocol); 3] = [
+    (
+        "anthropic",
+        "Anthropic",
+        "https://api.anthropic.com",
+        WireProtocol::AnthropicMessages,
+    ),
+    (
+        "openai",
+        "OpenAI",
+        "https://api.openai.com/v1",
+        WireProtocol::OpenAiResponses,
+    ),
+    (
+        "deepseek",
+        "DeepSeek",
+        "https://api.deepseek.com/v1",
+        WireProtocol::OpenAiChat,
+    ),
+];
+
+/// 后台异步任务回传主事件循环的结果消息。
+#[derive(Debug)]
+pub(crate) enum BackgroundResult {
+    /// 远端 `/models` 连通性与模型发现探测完成。
+    AuthProbe {
+        provider_id: String,
+        result: ProbeResult,
+    },
+    /// `models.dev` 目录缓存同步完成（`Ok(数量)` 或错误文本）。
+    ModelsSync(Result<usize, String>),
+}
+
+/// 返回当前生效凭据来源的脱敏单行状态描述。
+pub(crate) fn format_api_key_status(cfg: &ResolvedConfig) -> String {
+    cfg.api_key_source.summary()
+}
+
+/// 统计当前诊断检查中的告警与错误总数。
+pub(crate) fn count_doctor_issues(ctrl: &SessionController) -> usize {
+    collect_diagnostics(
+        &ctrl.cfg,
+        &ctrl.auth_path,
+        &ctrl.global_config_path,
+        ctrl.registry.custom_command_count(),
+        &ctrl.startup_issues,
+    )
+    .into_iter()
+    .filter(|c| {
+        matches!(
+            c.severity,
+            DiagnosticSeverity::Warn | DiagnosticSeverity::Error
+        )
+    })
+    .count()
+}
+
+/// 收集供自动补全 `/login` / `/logout` 与筛选用的规范化提供商 ID 列表。
+pub(crate) fn collect_provider_ids(ctrl: &SessionController) -> Vec<String> {
+    let mut ids: Vec<String> = CORE_PROVIDERS
+        .iter()
+        .map(|(id, _, _, _)| (*id).to_owned())
+        .collect();
+    for entry in ctrl.catalog.list_entries(None) {
+        ids.push(normalize_provider_id(&entry.provider_id));
+    }
+    for pid in ctrl.auth_store.providers.keys() {
+        ids.push(normalize_provider_id(pid));
+    }
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+#[derive(Clone)]
+struct ProviderSeed {
+    display_name: String,
+    default_base: Option<String>,
+    protocol: WireProtocol,
+    is_core: bool,
+}
+
+/// 为 `/login` 浮窗组装全部已知提供商凭据概览及“新建自定义网关”入口。
+pub(crate) fn build_provider_auth_items(ctrl: &SessionController) -> Vec<ProviderAuthItem> {
+    let mut map: BTreeMap<String, ProviderSeed> = BTreeMap::new();
+    for (id, display, base, proto) in CORE_PROVIDERS {
+        map.insert(
+            id.to_owned(),
+            ProviderSeed {
+                display_name: display.to_owned(),
+                default_base: Some(base.to_owned()),
+                protocol: proto,
+                is_core: true,
+            },
+        );
+    }
+    for entry in ctrl.catalog.list_entries(None) {
+        let pid = normalize_provider_id(&entry.provider_id);
+        map.entry(pid.clone()).or_insert(ProviderSeed {
+            display_name: pid,
+            default_base: entry.base_url.clone(),
+            protocol: entry.protocol,
+            is_core: false,
+        });
+    }
+    for pid in ctrl.auth_store.providers.keys() {
+        let norm = normalize_provider_id(pid);
+        map.entry(norm.clone()).or_insert(ProviderSeed {
+            display_name: norm,
+            default_base: None,
+            protocol: WireProtocol::OpenAiChat,
+            is_core: false,
+        });
+    }
+
+    let active_pid = normalize_provider_id(&ctrl.cfg.catalog_entry.provider_id);
+    let mut rows: Vec<(bool, bool, bool, ProviderAuthItem)> = map
+        .into_iter()
+        .map(|(pid, seed)| build_provider_auth_row(ctrl, &active_pid, pid, seed))
+        .collect();
+
+    rows.sort_by(|a, b| (a.0, a.1, a.2, &a.3.provider_id).cmp(&(b.0, b.1, b.2, &b.3.provider_id)));
+    let mut out: Vec<ProviderAuthItem> = rows.into_iter().map(|r| r.3).collect();
+    out.push(ProviderAuthItem {
+        provider_id: "__custom__".to_owned(),
+        display_name: "+ Custom OpenAI/Anthropic Gateway".to_owned(),
+        default_env_var: "MEDAL_API_KEY".to_owned(),
+        default_base_url: None,
+        protocol: WireProtocol::OpenAiChat,
+        is_active: false,
+        status_label: "custom endpoint".to_owned(),
+        has_saved_key: false,
+        has_env_key: false,
+        saved_base_url: None,
+        is_custom_entry: true,
+    });
+    out
+}
+
+fn build_provider_auth_row(
+    ctrl: &SessionController,
+    active_pid: &str,
+    pid: String,
+    seed: ProviderSeed,
+) -> (bool, bool, bool, ProviderAuthItem) {
+    let saved = ctrl.auth_store.get(&pid);
+    let default_env_var = env_var_for_provider(&pid);
+    let has_saved_key = saved.is_some_and(|c| !c.key().trim().is_empty());
+    let has_env_key = std::env::var(&default_env_var)
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+    let saved_base_url = saved.and_then(|c| c.base_url().map(str::to_owned));
+    let protocol = saved
+        .and_then(crate::auth::StoredCredential::protocol)
+        .unwrap_or(seed.protocol);
+    let status_label = if let Some(cred) = saved {
+        let masked = mask_api_key(cred.key());
+        if masked.is_empty() && cred.base_url().is_some() {
+            "auth.json (keyless gateway)".to_owned()
+        } else {
+            format!("auth.json ({masked})")
+        }
+    } else if has_env_key {
+        format!("env:{default_env_var}")
+    } else if saved_base_url.is_some() {
+        "saved gateway (no key)".to_owned()
+    } else {
+        "not configured".to_owned()
+    };
+
+    let item = ProviderAuthItem {
+        is_active: pid == active_pid,
+        provider_id: pid,
+        display_name: seed.display_name,
+        default_env_var,
+        default_base_url: seed.default_base,
+        protocol,
+        status_label,
+        has_saved_key,
+        has_env_key,
+        saved_base_url,
+        is_custom_entry: false,
+    };
+    (
+        !item.is_active,
+        !(has_saved_key || has_env_key),
+        !seed.is_core,
+        item,
+    )
+}
+
+/// 从当前会话控制器构造 `/settings` 编辑器快照。
+pub(crate) fn build_settings_snapshot(
+    ctrl: &SessionController,
+    show_live_thinking: bool,
+) -> SettingsSnapshot {
+    let effort = match ctrl.cfg.thinking.mode {
+        ThinkingMode::Disabled => "off".to_owned(),
+        ThinkingMode::Adaptive { .. } => ctrl
+            .cfg
+            .thinking
+            .effort
+            .map_or_else(|| "medium".to_owned(), |e| e.as_str().to_owned()),
+        ThinkingMode::Budget { .. } => "high".to_owned(),
+    };
+    SettingsSnapshot {
+        model_id: ctrl.cfg.model_id.clone(),
+        effort,
+        policy_mode: ctrl.policy_mode,
+        cache_ttl: ctrl.cfg.cache_ttl,
+        sandbox_enabled: ctrl.cfg.sandbox_enabled,
+        read_only: ctrl.cfg.read_only,
+        load_project_memory: ctrl.cfg.load_project_memory,
+        show_live_thinking,
+        max_tokens: ctrl.cfg.max_tokens,
+        max_turn_steps: ctrl.cfg.max_turn_steps,
+        base_url: ctrl
+            .global_cfg
+            .as_ref()
+            .and_then(|g| g.base_url.clone())
+            .or_else(|| ctrl.cfg.base_url.clone()),
+        has_project_config: ctrl.cfg.workspace_root.join(".medal.toml").is_file(),
+        trust_project_config: ctrl.cfg.trust_project_config,
+        config_path: ctrl.global_config_path.display().to_string(),
+        api_key_summary: format_api_key_status(&ctrl.cfg),
+    }
+}
+
+/// 将诊断引擎结果转换为 `/doctor` 浮窗渲染条目。
+pub(crate) fn build_doctor_items(ctrl: &SessionController) -> Vec<DoctorCheckItem> {
+    collect_diagnostics(
+        &ctrl.cfg,
+        &ctrl.auth_path,
+        &ctrl.global_config_path,
+        ctrl.registry.custom_command_count(),
+        &ctrl.startup_issues,
+    )
+    .into_iter()
+    .map(|c| DoctorCheckItem {
+        id: c.id,
+        title: c.title,
+        severity: match c.severity {
+            DiagnosticSeverity::Ok => DoctorSeverity::Ok,
+            DiagnosticSeverity::Info => DoctorSeverity::Info,
+            DiagnosticSeverity::Warn => DoctorSeverity::Warn,
+            DiagnosticSeverity::Error => DoctorSeverity::Error,
+        },
+        summary: c.summary,
+        detail: c.detail,
+        repair_id: c.repair.as_ref().map(RepairActionKind::stable_id),
+        repair_label: c.repair.as_ref().map(RepairActionKind::button_label),
+        safe_auto_fix: c.safe_auto_fix,
+    })
+    .collect()
+}
+
+/// 收集带凭据就绪徽章与来源标签的模型目录选项（复用 `resolve_api_key_with_source` 端点隔离逻辑）。
+pub(crate) fn collect_model_options_with_auth(ctrl: &SessionController) -> Vec<ModelOption> {
+    let proj = ctrl.project_cfg.as_ref();
+    let glob = ctrl.global_cfg.as_ref();
+    ctrl.catalog
+        .list_entries(None)
+        .into_iter()
+        .map(|entry| model_option_from_entry(entry, ctrl, glob, proj))
+        .collect()
+}
+
+fn model_option_from_entry(
+    entry: &CatalogModelEntry,
+    ctrl: &SessionController,
+    glob: Option<&crate::config::FileConfig>,
+    proj: Option<&crate::config::FileConfig>,
+) -> ModelOption {
+    let source = if entry.model_id == ctrl.cfg.catalog_entry.model_id
+        && entry.provider_id == ctrl.cfg.catalog_entry.provider_id
+    {
+        ctrl.cfg.api_key_source.clone()
+    } else {
+        let mut effective = entry.clone();
+        let catalog_default_base = entry.base_url.clone();
+        let custom = proj
+            .and_then(|p| p.models.get(&entry.model_id))
+            .or_else(|| glob.and_then(|g| g.models.get(&entry.model_id)));
+        let saved_base = ctrl
+            .auth_store
+            .get(&entry.provider_id)
+            .and_then(|c| c.base_url().map(str::to_owned));
+        effective.base_url = ctrl
+            .cfg
+            .cli_base_url
+            .clone()
+            .or_else(|| proj.and_then(|p| p.base_url.clone()))
+            .or_else(|| glob.and_then(|g| g.base_url.clone()))
+            .or_else(|| custom.and_then(|c| c.base_url.clone()))
+            .or(saved_base)
+            .or_else(|| catalog_default_base.clone());
+        let env_name = proj
+            .and_then(|p| p.api_key_env.clone())
+            .or_else(|| glob.and_then(|g| g.api_key_env.clone()))
+            .or_else(|| custom.and_then(|c| c.api_key_env.clone()));
+        let (_, src) = resolve_api_key_with_source(
+            env_name.as_deref(),
+            &effective,
+            catalog_default_base.as_deref(),
+            &ctrl.auth_store,
+            &|k| std::env::var(k).ok(),
+        );
+        src
+    };
+
+    let (auth_ready, auth_tag) = match source {
+        ApiKeySource::AuthFile { .. } => (true, Some("auth.json".to_owned())),
+        ApiKeySource::EnvVar { var_name, .. } => (true, Some(format!("env:{var_name}"))),
+        ApiKeySource::KeylessLocalGateway => (true, Some("local gateway".to_owned())),
+        ApiKeySource::Missing => (false, Some("no key".to_owned())),
+    };
+
+    ModelOption {
+        provider_id: entry.provider_id.clone(),
+        model_id: entry.model_id.clone(),
+        display_name: entry.display_name.clone(),
+        protocol: entry.protocol,
+        context_window: entry.capabilities.context_window,
+        max_output_tokens: entry.capabilities.max_output_tokens,
+        supports_thinking: entry.capabilities.supports_thinking,
+        input_per_mtok: entry.pricing.map(|p| p.input_per_mtok),
+        output_per_mtok: entry.pricing.map(|p| p.output_per_mtok),
+        auth_ready,
+        auth_tag,
+    }
+}
+
+pub(crate) fn open_auth_overlay(ctx: &mut BridgeCtx, focus_provider: Option<String>) {
+    let width = current_terminal_width(&ctx.terminal);
+    let providers = build_provider_auth_items(&ctx.ctrl);
+    ctx.state.apply_tui_event(
+        TuiEvent::OpenAuthOverlay {
+            providers,
+            focus_provider,
+        },
+        width,
+    );
+}
+
+pub(crate) fn open_settings_overlay(ctx: &mut BridgeCtx) {
+    let width = current_terminal_width(&ctx.terminal);
+    let snapshot = build_settings_snapshot(&ctx.ctrl, ctx.state.show_live_thinking);
+    ctx.state
+        .apply_tui_event(TuiEvent::OpenSettingsOverlay(snapshot), width);
+}
+
+pub(crate) fn open_doctor_overlay(ctx: &mut BridgeCtx) {
+    let width = current_terminal_width(&ctx.terminal);
+    let checks = build_doctor_items(&ctx.ctrl);
+    ctx.state
+        .apply_tui_event(TuiEvent::OpenDoctorOverlay(checks), width);
+}
+
+pub(crate) async fn handle_save_provider_auth(
+    ctx: &mut BridgeCtx,
+    provider_id: String,
+    api_key: Option<String>,
+    base_url: Option<String>,
+    protocol: Option<WireProtocol>,
+    default_model: Option<String>,
+    is_custom: bool,
+) {
+    let width = current_terminal_width(&ctx.terminal);
+    let was_ready = ctx.ctrl.provider_ready;
+    match ctx
+        .ctrl
+        .save_provider_auth(
+            provider_id,
+            api_key,
+            base_url,
+            protocol,
+            default_model,
+            is_custom,
+        )
+        .await
+    {
+        Ok(msg) => {
+            refresh_all_ui_snapshots(ctx, Some(msg.clone())).await;
+            ctx.state.apply_tui_event(
+                TuiEvent::Notice {
+                    text: msg,
+                    is_error: false,
+                },
+                width,
+            );
+            if !was_ready && ctx.ctrl.provider_ready {
+                ctx.state.apply_tui_event(
+                    TuiEvent::Notice {
+                        text: format!(
+                            "Provider '{}' is ready — you can start chatting now",
+                            ctx.ctrl.cfg.catalog_entry.provider_id
+                        ),
+                        is_error: false,
+                    },
+                    width,
+                );
+            }
+        }
+        Err(err) => {
+            let err_msg = format!("failed to save credentials: {err}");
+            ctx.state.apply_tui_event(
+                TuiEvent::AuthOverlayUpdated {
+                    providers: build_provider_auth_items(&ctx.ctrl),
+                    probe_status: Some(AuthProbeStatus::Err(err_msg.clone())),
+                    notice: Some(err_msg.clone()),
+                },
+                width,
+            );
+            ctx.state.apply_tui_event(
+                TuiEvent::Notice {
+                    text: err_msg,
+                    is_error: true,
+                },
+                width,
+            );
+        }
+    }
+}
+
+pub(crate) async fn handle_remove_provider_auth(ctx: &mut BridgeCtx, provider_id: &str) {
+    let width = current_terminal_width(&ctx.terminal);
+    match ctx.ctrl.remove_provider_auth(provider_id).await {
+        Ok(true) => {
+            let msg = format!(
+                "removed saved credentials for '{}' from {}",
+                normalize_provider_id(provider_id),
+                ctx.ctrl.auth_path.display()
+            );
+            refresh_all_ui_snapshots(ctx, Some(msg.clone())).await;
+            ctx.state.apply_tui_event(
+                TuiEvent::Notice {
+                    text: msg,
+                    is_error: false,
+                },
+                width,
+            );
+        }
+        Ok(false) => {
+            let msg = format!(
+                "no saved credentials for '{}' in {}",
+                normalize_provider_id(provider_id),
+                ctx.ctrl.auth_path.display()
+            );
+            ctx.state.apply_tui_event(
+                TuiEvent::Notice {
+                    text: msg,
+                    is_error: false,
+                },
+                width,
+            );
+        }
+        Err(err) => {
+            ctx.state.apply_tui_event(
+                TuiEvent::Notice {
+                    text: format!("failed to remove credentials: {err}"),
+                    is_error: true,
+                },
+                width,
+            );
+        }
+    }
+}
+
+pub(crate) fn handle_test_provider_connection(
+    ctx: &BridgeCtx,
+    provider_id: &str,
+    api_key: Option<String>,
+    base_url: String,
+    protocol: WireProtocol,
+) {
+    let norm = normalize_provider_id(provider_id);
+    let endpoint_trimmed = base_url.trim().trim_end_matches('/');
+    let resolved_key = api_key
+        .map(|k| k.trim().to_owned())
+        .filter(|k| !k.is_empty())
+        .or_else(|| {
+            // 仅在 saved base_url 匹配或官方直连端点匹配时使用已保存凭据。
+            ctx.ctrl.auth_store.get(&norm).and_then(|cred| {
+                let k = cred.key().trim();
+                if k.is_empty() {
+                    return None;
+                }
+                let allowed = match cred.base_url() {
+                    Some(u) => u.trim_end_matches('/') == endpoint_trimmed,
+                    None => provider_endpoint_matches_official(&norm, Some(endpoint_trimmed)),
+                };
+                allowed.then(|| k.to_owned())
+            })
+        })
+        .or_else(|| {
+            // 官方环境变量同样受官方端点隔离保护，禁止外泄给第三方 Test URL。
+            provider_endpoint_matches_official(&norm, Some(endpoint_trimmed))
+                .then(|| env_var_for_provider(&norm))
+                .and_then(|var| std::env::var(var).ok())
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        });
+
+    let tx = ctx.bg_tx.clone();
+    tokio::spawn(async move {
+        let result =
+            probe_provider_connection(protocol, &norm, &base_url, resolved_key.as_deref()).await;
+        let _ = tx
+            .send(BackgroundResult::AuthProbe {
+                provider_id: norm,
+                result,
+            })
+            .await;
+    });
+}
+
+pub(crate) async fn handle_update_setting(
+    ctx: &mut BridgeCtx,
+    key: String,
+    value: String,
+) -> Result<(), CliError> {
+    let width = current_terminal_width(&ctx.terminal);
+    if key == "show_live_thinking" {
+        let expanded = value.trim().eq_ignore_ascii_case("true");
+        ctx.state.show_live_thinking = expanded;
+        let msg = if expanded {
+            "Live thinking preview set to expanded".to_owned()
+        } else {
+            "Live thinking preview set to collapsed".to_owned()
+        };
+        ctx.state.apply_tui_event(
+            TuiEvent::SettingsUpdated {
+                snapshot: build_settings_snapshot(&ctx.ctrl, ctx.state.show_live_thinking),
+                status_msg: Some((msg, false)),
+            },
+            width,
+        );
+        return Ok(());
+    }
+
+    let mut sink = TuiCommandSink::new(ctx.ctrl.cfg.catalog_entry.pricing, "settings", false);
+    let res = ctx
+        .ctrl
+        .apply_and_save_setting(&key, &value, &mut sink)
+        .await;
+    let _ = flush_sink_to_state(&mut sink, &mut ctx.state, &mut ctx.ctrl, width);
+
+    match res {
+        Ok(msg) => {
+            refresh_all_ui_snapshots(ctx, None).await;
+            ctx.state.apply_tui_event(
+                TuiEvent::SettingsUpdated {
+                    snapshot: build_settings_snapshot(&ctx.ctrl, ctx.state.show_live_thinking),
+                    status_msg: Some((msg, false)),
+                },
+                width,
+            );
+        }
+        Err(err) => {
+            ctx.state.apply_tui_event(
+                TuiEvent::SettingsUpdated {
+                    snapshot: build_settings_snapshot(&ctx.ctrl, ctx.state.show_live_thinking),
+                    status_msg: Some((err.to_string(), true)),
+                },
+                width,
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn handle_reload_config_from_disk(ctx: &mut BridgeCtx) {
+    let width = current_terminal_width(&ctx.terminal);
+    match ctx.ctrl.reload_from_disk(None).await {
+        Ok(msg) => {
+            refresh_all_ui_snapshots(ctx, None).await;
+            ctx.state.apply_tui_event(
+                TuiEvent::SettingsUpdated {
+                    snapshot: build_settings_snapshot(&ctx.ctrl, ctx.state.show_live_thinking),
+                    status_msg: Some((msg.clone(), false)),
+                },
+                width,
+            );
+            ctx.state.apply_tui_event(
+                TuiEvent::Notice {
+                    text: msg,
+                    is_error: false,
+                },
+                width,
+            );
+        }
+        Err(err) => {
+            let text = format!("reload failed: {err}");
+            ctx.state.apply_tui_event(
+                TuiEvent::SettingsUpdated {
+                    snapshot: build_settings_snapshot(&ctx.ctrl, ctx.state.show_live_thinking),
+                    status_msg: Some((text.clone(), true)),
+                },
+                width,
+            );
+            ctx.state.apply_tui_event(
+                TuiEvent::Notice {
+                    text,
+                    is_error: true,
+                },
+                width,
+            );
+        }
+    }
+}
+
+pub(crate) async fn handle_doctor_repair(ctx: &mut BridgeCtx, repair_id: &str) {
+    let width = current_terminal_width(&ctx.terminal);
+    if let Some(pid) = repair_id.strip_prefix("configure_credentials:") {
+        open_auth_overlay(ctx, Some(pid.to_owned()));
+        return;
+    }
+    if repair_id == "sync_catalog_cache" {
+        handle_sync_models_catalog(ctx);
+        ctx.state.apply_tui_event(
+            TuiEvent::DoctorUpdated {
+                checks: build_doctor_items(&ctx.ctrl),
+                status_msg: Some((
+                    "Started models.dev catalog sync in background".to_owned(),
+                    false,
+                )),
+            },
+            width,
+        );
+        return;
+    }
+    if repair_id == "trust_project_config" {
+        let outcome = ctx
+            .ctrl
+            .reload_from_disk(Some(true))
+            .await
+            .map(|_| "Trusted workspace .medal.toml for this session".to_owned());
+        apply_doctor_result(ctx, outcome).await;
+        return;
+    }
+    if repair_id == "reload_memory" {
+        let count = ctx.ctrl.reload_memory();
+        refresh_all_ui_snapshots(ctx, None).await;
+        ctx.state.apply_tui_event(
+            TuiEvent::DoctorUpdated {
+                checks: build_doctor_items(&ctx.ctrl),
+                status_msg: Some((format!("Reloaded {count} memory file(s)"), false)),
+            },
+            width,
+        );
+        return;
+    }
+
+    let checks = collect_diagnostics(
+        &ctx.ctrl.cfg,
+        &ctx.ctrl.auth_path,
+        &ctx.ctrl.global_config_path,
+        ctx.ctrl.registry.custom_command_count(),
+        &ctx.ctrl.startup_issues,
+    );
+    let Some(repair) = checks
+        .into_iter()
+        .find_map(|c| c.repair.filter(|r| r.stable_id() == repair_id))
+    else {
+        ctx.state.apply_tui_event(
+            TuiEvent::DoctorUpdated {
+                checks: build_doctor_items(&ctx.ctrl),
+                status_msg: Some((
+                    format!("repair '{repair_id}' is no longer applicable"),
+                    true,
+                )),
+            },
+            width,
+        );
+        return;
+    };
+
+    let outcome = run_local_repair_and_reload(ctx, &repair).await;
+    apply_doctor_result(ctx, outcome).await;
+}
+
+pub(crate) async fn handle_doctor_repair_all(ctx: &mut BridgeCtx) {
+    let checks = collect_diagnostics(
+        &ctx.ctrl.cfg,
+        &ctx.ctrl.auth_path,
+        &ctx.ctrl.global_config_path,
+        ctx.ctrl.registry.custom_command_count(),
+        &ctx.ctrl.startup_issues,
+    );
+    let mut repaired = 0usize;
+    let mut first_err: Option<CliError> = None;
+    for c in checks {
+        if c.safe_auto_fix
+            && let Some(action) = c.repair
+        {
+            match execute_local_repair(
+                &action,
+                &ctx.ctrl.cfg,
+                &ctx.ctrl.global_config_path,
+                &ctx.ctrl.auth_path,
+            ) {
+                Ok(_) => repaired += 1,
+                Err(err) if first_err.is_none() => first_err = Some(err),
+                Err(_) => {}
+            }
+        }
+    }
+    let _ = ctx.ctrl.reload_catalog_from_cache();
+    let reload_res = ctx.ctrl.reload_from_disk(None).await;
+    let summary = match (first_err, reload_res) {
+        (Some(err), _) | (None, Err(err)) => Err(err),
+        (None, Ok(_)) => Ok(format!("Applied {repaired} safe diagnostic repair(s)")),
+    };
+    apply_doctor_result(ctx, summary).await;
+}
+
+pub(crate) async fn handle_refresh_doctor(ctx: &mut BridgeCtx) {
+    let _ = ctx.ctrl.reload_from_disk(None).await;
+    refresh_all_ui_snapshots(ctx, None).await;
+    let width = current_terminal_width(&ctx.terminal);
+    ctx.state.apply_tui_event(
+        TuiEvent::DoctorUpdated {
+            checks: build_doctor_items(&ctx.ctrl),
+            status_msg: Some(("Rechecked environment diagnostics".to_owned(), false)),
+        },
+        width,
+    );
+}
+
+async fn run_local_repair_and_reload(
+    ctx: &mut BridgeCtx,
+    repair: &RepairActionKind,
+) -> Result<String, CliError> {
+    let summary = execute_local_repair(
+        repair,
+        &ctx.ctrl.cfg,
+        &ctx.ctrl.global_config_path,
+        &ctx.ctrl.auth_path,
+    )?;
+    if matches!(repair, RepairActionKind::RemoveCorruptedCache) {
+        let _ = ctx.ctrl.reload_catalog_from_cache();
+    }
+    ctx.ctrl.reload_from_disk(None).await?;
+    Ok(summary)
+}
+
+async fn apply_doctor_result(ctx: &mut BridgeCtx, res: Result<String, CliError>) {
+    let width = current_terminal_width(&ctx.terminal);
+    refresh_all_ui_snapshots(ctx, None).await;
+    let status_msg = match res {
+        Ok(msg) => Some((msg, false)),
+        Err(err) => Some((err.to_string(), true)),
+    };
+    ctx.state.apply_tui_event(
+        TuiEvent::DoctorUpdated {
+            checks: build_doctor_items(&ctx.ctrl),
+            status_msg,
+        },
+        width,
+    );
+}
+
+pub(crate) fn handle_sync_models_catalog(ctx: &mut BridgeCtx) {
+    let width = current_terminal_width(&ctx.terminal);
+    ctx.state.apply_tui_event(
+        TuiEvent::BackgroundActivity(Some("Syncing models.dev...".to_owned())),
+        width,
+    );
+    let cache_path = ctx.ctrl.cfg.cache_path.clone();
+    let tx = ctx.bg_tx.clone();
+    tokio::spawn(async move {
+        let res = sync_models_dev_cache(&cache_path)
+            .await
+            .map_err(|err| err.to_string());
+        let _ = tx.send(BackgroundResult::ModelsSync(res)).await;
+    });
+}
+
+pub(crate) async fn handle_background_result(res: BackgroundResult, ctx: &mut BridgeCtx) {
+    let width = current_terminal_width(&ctx.terminal);
+    match res {
+        BackgroundResult::AuthProbe {
+            provider_id,
+            result,
+        } => {
+            if result.ok {
+                let merged = ctx.ctrl.merge_discovered_models(result.discovered_models);
+                let msg = format!(
+                    "{} ({}ms, {merged} model(s) discovered)",
+                    result.message, result.latency_ms
+                );
+                refresh_all_ui_snapshots(ctx, None).await;
+                ctx.state.apply_tui_event(
+                    TuiEvent::AuthOverlayUpdated {
+                        providers: build_provider_auth_items(&ctx.ctrl),
+                        probe_status: Some(AuthProbeStatus::Ok(msg)),
+                        notice: None,
+                    },
+                    width,
+                );
+            } else {
+                let err_msg = format!("{provider_id}: {}", result.message);
+                ctx.state.apply_tui_event(
+                    TuiEvent::AuthOverlayUpdated {
+                        providers: build_provider_auth_items(&ctx.ctrl),
+                        probe_status: Some(AuthProbeStatus::Err(err_msg)),
+                        notice: None,
+                    },
+                    width,
+                );
+            }
+        }
+        BackgroundResult::ModelsSync(sync_res) => {
+            ctx.state
+                .apply_tui_event(TuiEvent::BackgroundActivity(None), width);
+            match sync_res {
+                Ok(synced) => {
+                    let total = ctx.ctrl.reload_catalog_from_cache();
+                    refresh_all_ui_snapshots(ctx, None).await;
+                    ctx.state.apply_tui_event(
+                        TuiEvent::Notice {
+                            text: format!(
+                                "synced {synced} model entries from models.dev ({total} total in catalog)"
+                            ),
+                            is_error: false,
+                        },
+                        width,
+                    );
+                }
+                Err(err) => {
+                    ctx.state.apply_tui_event(
+                        TuiEvent::Notice {
+                            text: format!("models.dev sync failed: {err}"),
+                            is_error: true,
+                        },
+                        width,
+                    );
+                }
+            }
+        }
+    }
+}
+
+pub(crate) async fn handle_delete_session(ctx: &mut BridgeCtx, sid: SessionId) {
+    let feedback = match ctx.ctrl.delete_saved_session(sid) {
+        Ok(()) => {
+            let full = sid.to_string();
+            (
+                format!("Deleted session {}", &full[..full.len().min(8)]),
+                false,
+            )
+        }
+        Err(err) => (err.to_string(), true),
+    };
+    refresh_session_picker_with_status(ctx, feedback).await;
+}
+
+pub(crate) async fn handle_rename_session(ctx: &mut BridgeCtx, sid: SessionId, title: &str) {
+    let feedback = match ctx.ctrl.rename_any_session(sid, title).await {
+        Ok(()) => {
+            if sid == ctx.ctrl.wired.session_id
+                && let Ok(snap) = ctx.ctrl.wired.handle.snapshot().await
+            {
+                let width = current_terminal_width(&ctx.terminal);
+                ctx.state.apply_tui_event(
+                    TuiEvent::SessionUpdated(build_session_info(&ctx.ctrl, &snap)),
+                    width,
+                );
+            }
+            (format!("Renamed session to '{title}'"), false)
+        }
+        Err(err) => (err.to_string(), true),
+    };
+    refresh_session_picker_with_status(ctx, feedback).await;
+}
+
+pub(crate) async fn handle_export_session(ctx: &mut BridgeCtx, sid: SessionId) {
+    let feedback = match ctx.ctrl.export_any_session(sid).await {
+        Ok(path) => (format!("Exported to {}", path.display()), false),
+        Err(err) => (err.to_string(), true),
+    };
+    refresh_session_picker_with_status(ctx, feedback).await;
+}
+
+async fn refresh_session_picker_with_status(ctx: &mut BridgeCtx, feedback: (String, bool)) {
+    let show_all = matches!(
+        &ctx.state.overlay,
+        Some(ActiveOverlay::SessionPicker(sp)) if sp.picker.show_all
+    );
+    let _ = open_session_picker(ctx).await;
+    if let Some(ActiveOverlay::SessionPicker(sp)) = &mut ctx.state.overlay {
+        sp.picker.show_all = show_all;
+        sp.refilter();
+        sp.status_msg = Some(feedback);
+    }
+}
+
+pub(crate) async fn refresh_all_ui_snapshots(ctx: &mut BridgeCtx, auth_notice: Option<String>) {
+    let width = current_terminal_width(&ctx.terminal);
+    ctx.state.commands = collect_slash_items(&ctx.ctrl.registry);
+    ctx.state.config.memory_count = ctx.ctrl.cfg.memory_files.len();
+    ctx.state.config.builtin_command_count = ctx.ctrl.registry.builtin_command_count();
+    ctx.state.config.custom_command_count = ctx.ctrl.registry.custom_command_count();
+    ctx.state.apply_tui_event(
+        TuiEvent::ProviderListUpdated(collect_provider_ids(&ctx.ctrl)),
+        width,
+    );
+    ctx.state.apply_tui_event(
+        TuiEvent::ModelCatalogUpdated(collect_model_options_with_auth(&ctx.ctrl)),
+        width,
+    );
+    if let Ok(snap) = ctx.ctrl.wired.handle.snapshot().await {
+        ctx.state.apply_tui_event(
+            TuiEvent::SessionUpdated(build_session_info(&ctx.ctrl, &snap)),
+            width,
+        );
+    }
+    match &ctx.state.overlay {
+        Some(ActiveOverlay::Auth(_)) => {
+            ctx.state.apply_tui_event(
+                TuiEvent::AuthOverlayUpdated {
+                    providers: build_provider_auth_items(&ctx.ctrl),
+                    probe_status: None,
+                    notice: auth_notice,
+                },
+                width,
+            );
+        }
+        Some(ActiveOverlay::Settings(_)) => {
+            ctx.state.apply_tui_event(
+                TuiEvent::SettingsUpdated {
+                    snapshot: build_settings_snapshot(&ctx.ctrl, ctx.state.show_live_thinking),
+                    status_msg: auth_notice.map(|m| (m, false)),
+                },
+                width,
+            );
+        }
+        Some(ActiveOverlay::Doctor(_)) => {
+            ctx.state.apply_tui_event(
+                TuiEvent::DoctorUpdated {
+                    checks: build_doctor_items(&ctx.ctrl),
+                    status_msg: auth_notice.map(|m| (m, false)),
+                },
+                width,
+            );
+        }
+        _ => {}
+    }
+}

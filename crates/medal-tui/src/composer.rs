@@ -40,6 +40,8 @@ pub struct ReverseSearchState {
 pub struct ComposerRenderCtx<'a> {
     /// 当前是否处于 Turn / 压缩运行中（提示语转为 `↳ steer`）。
     pub busy: bool,
+    /// 当前模型的 Provider 凭据是否已配置就绪。
+    pub provider_ready: bool,
     /// 当前斜杠命令内联参数提示（灰字占位，如 `"[focus]"`）。
     pub inline_hint: Option<&'a str>,
 }
@@ -647,6 +649,8 @@ impl ComposerState {
         let shell_mode = self.is_shell_mode();
         let border_style = if shell_mode {
             theme.shell_accent
+        } else if !ctx.provider_ready && !ctx.busy {
+            theme.warn
         } else if ctx.busy {
             theme.border_focus
         } else {
@@ -657,7 +661,17 @@ impl ComposerState {
         let inner_w = area.width.saturating_sub(6).max(1);
         let layout = compute_visual_layout(&self.text, self.cursor, inner_w);
 
-        render_composer_top_border(area, buf, box_w, shell_mode, ctx.busy, border_style);
+        render_composer_top_border(
+            area,
+            buf,
+            box_w,
+            shell_mode,
+            ctx.busy,
+            ctx.provider_ready,
+            layout.rows.len(),
+            border_style,
+            theme,
+        );
 
         let search_rows = u16::from(self.reverse_search.is_some());
         let visible_rows = usize::from(area.height.saturating_sub(2).saturating_sub(search_rows));
@@ -779,6 +793,8 @@ impl ComposerState {
             } else if visual_idx == 0 && self.text.is_empty() {
                 let placeholder = if ctx.busy {
                     "Type guidance to steer mid-turn..."
+                } else if !ctx.provider_ready {
+                    "No API key — type /login to configure, /doctor to fix, or /help"
                 } else {
                     "Message medal, /command, @file, or !shell"
                 };
@@ -863,31 +879,55 @@ impl ComposerState {
     }
 }
 
+#[expect(clippy::too_many_arguments, reason = "internal top border helper")]
 fn render_composer_top_border(
     area: Rect,
     buf: &mut Buffer,
     box_w: usize,
     shell_mode: bool,
     busy: bool,
+    provider_ready: bool,
+    visual_line_count: usize,
     border_style: ratatui::style::Style,
+    theme: &ThemePalette,
 ) {
     let top_title = if shell_mode {
         " local shell (!) "
     } else if busy {
         " steer (Enter) / queue (Alt+Enter) "
+    } else if !provider_ready {
+        " setup needed · /login to configure "
     } else {
         ""
     };
-    let clipped_title = crate::wrap::truncate_str_to_width(top_title, box_w.saturating_sub(2));
+    let right_tag = if visual_line_count > 1 {
+        format!(" {visual_line_count} lines ")
+    } else {
+        String::new()
+    };
+    let avail = box_w.saturating_sub(2);
+    let right_w = display_width(&right_tag);
+    let show_right = !right_tag.is_empty() && avail > right_w + 10;
+    let left_budget = if show_right {
+        avail.saturating_sub(right_w)
+    } else {
+        avail
+    };
+    let clipped_title = crate::wrap::truncate_str_to_width(top_title, left_budget);
     let title_cols = display_width(&clipped_title);
-    let top_fill = box_w.saturating_sub(2).saturating_sub(title_cols);
-    Line::from(vec![
+    let top_fill = avail
+        .saturating_sub(title_cols)
+        .saturating_sub(if show_right { right_w } else { 0 });
+    let mut spans = vec![
         Span::styled("╭", border_style),
         Span::styled(clipped_title, border_style),
         Span::styled("─".repeat(top_fill), border_style),
-        Span::styled("╮", border_style),
-    ])
-    .render(Rect::new(area.x, area.y, area.width, 1), buf);
+    ];
+    if show_right {
+        spans.push(Span::styled(right_tag, theme.dim));
+    }
+    spans.push(Span::styled("╮", border_style));
+    Line::from(spans).render(Rect::new(area.x, area.y, area.width, 1), buf);
 }
 
 fn recompute_search_matches(history: &[String], rs: &mut ReverseSearchState) {
@@ -1165,6 +1205,7 @@ mod tests {
             &theme,
             ComposerRenderCtx {
                 busy: false,
+                provider_ready: true,
                 inline_hint: None,
             },
         );
@@ -1186,6 +1227,7 @@ mod tests {
             &theme,
             ComposerRenderCtx {
                 busy: false,
+                provider_ready: true,
                 inline_hint: None,
             },
         );
