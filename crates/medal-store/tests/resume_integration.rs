@@ -194,9 +194,9 @@ async fn jsonl_store_persists_resumes_and_forks_branches_across_runtimes() -> Te
     assert!(branch_b_msgs.contains("explore branch B"));
     assert!(!branch_b_msgs.contains("follow up A"));
 
-    // 4. 校验磁盘日志同时完整保留分支 A 和分支 B，且重构后的 active_branch 指向分支 B
+    // 4. 校验磁盘日志同时完整保留分支 A、分支 B 与持久化 BranchSwitched 节点，且重构后的 active_branch 指向分支 B
     let all_disk_entries = store.load_entries(&session_id).await?;
-    assert_eq!(all_disk_entries.len(), 7);
+    assert_eq!(all_disk_entries.len(), 8);
     let rebuilt = SessionState::from_entries(session_id, all_disk_entries)?;
     let active_branch_dump = format!("{:?}", rebuilt.active_branch()?);
     assert!(active_branch_dump.contains("explore branch B"));
@@ -205,7 +205,7 @@ async fn jsonl_store_persists_resumes_and_forks_branches_across_runtimes() -> Te
     let metas = store.list_sessions().await?;
     assert_eq!(metas.len(), 1);
     assert_eq!(metas[0].title.as_deref(), Some("hello branch A"));
-    assert_eq!(metas[0].entry_count, 7);
+    assert_eq!(metas[0].entry_count, 8);
 
     assert!(
         rebuilt
@@ -213,6 +213,66 @@ async fn jsonl_store_persists_resumes_and_forks_branches_across_runtimes() -> Te
             .iter()
             .any(|e| matches!(e.payload, EntryPayload::AssistantMessage { .. }))
     );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn fork_persists_head_across_restart_without_new_turn() -> TestResult {
+    let dir = tempdir()?;
+    let store = Arc::new(JsonlSessionStore::new(dir.path()));
+
+    let make_deps = |provider: Arc<dyn ModelProvider>| RuntimeDeps {
+        provider,
+        store: Arc::clone(&store) as Arc<dyn SessionStore>,
+        sandbox: Arc::new(NoopSandbox),
+        registry: Arc::new(ToolRegistry::new()),
+        policy: PolicyEngine::safe_defaults(),
+        hooks: Vec::new(),
+        compactor: Arc::new(DeterministicCompactor),
+        estimator: Arc::new(HeuristicTokenEstimator),
+    };
+
+    // 1. 跑完两轮，拿到 Turn 1 末尾作为分叉点
+    let (handle1, mut rx1) = AgentRuntime::spawn_new(
+        RuntimeConfig::new("claude-sonnet-4", "system", dir.path()),
+        make_deps(Arc::new(MockChatProvider::new(vec!["reply 1", "reply 2"]))),
+    )
+    .await?;
+    let session_id = handle1.session_id();
+    let _ = next_event(&mut rx1).await?;
+
+    handle1.prompt("turn 1").await?;
+    wait_turn_done(&mut rx1).await?;
+    let entries_t1 = store.load_entries(&session_id).await?;
+    let branch_point_id = entries_t1.last().ok_or("missing turn 1 entry")?.id;
+
+    handle1.prompt("turn 2").await?;
+    wait_turn_done(&mut rx1).await?;
+
+    // 2. 仅执行 fork 后不发任何新消息直接关机
+    handle1.fork(branch_point_id).await?;
+    let _ = next_event(&mut rx1).await?;
+    handle1.shutdown().await?;
+
+    // 3. 跨重启恢复后，活跃分支应精准停留在分叉点
+    let (handle2, mut rx2) = AgentRuntime::resume(
+        session_id,
+        RuntimeConfig::new("claude-sonnet-4", "system", dir.path()),
+        make_deps(Arc::new(MockChatProvider::new(vec![]))),
+    )
+    .await?;
+    let ready2 = next_event(&mut rx2).await?;
+    assert!(matches!(
+        ready2,
+        AgentEvent::SessionReady {
+            head_entry_id: Some(head),
+            ..
+        } if head == branch_point_id
+    ));
+    let active2 = handle2.active_branch().await?;
+    assert_eq!(active2.last().map(|e| e.id), Some(branch_point_id));
+    handle2.shutdown().await?;
 
     Ok(())
 }

@@ -179,6 +179,11 @@ impl TokenUsage {
         self.total_input_tokens().saturating_add(self.output_tokens)
     }
 
+    /// 若所有 Token 计数均为 0 则返回 `true`。
+    pub const fn is_empty(&self) -> bool {
+        self.total_tokens() == 0
+    }
+
     /// 以饱和加法累加另一份 [`TokenUsage`]，防止极端长会话发生整数溢出。
     pub fn accumulate(&mut self, other: &Self) {
         self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);

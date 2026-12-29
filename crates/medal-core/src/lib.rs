@@ -35,7 +35,7 @@ pub mod truncation;
 pub use compaction::{DeterministicCompactor, ModelCompactor};
 pub use context::{
     ContextBreakdown, ContextBudget, ContextProjector, HeuristicTokenEstimator, ProjectedContext,
-    ProjectionConfig, TokenEstimator,
+    ProjectionConfig, TokenEstimateSource, TokenEstimator,
 };
 pub use error::{CoreError, ProviderError, SandboxError, StateError, StoreError, ToolError};
 pub use pipeline::{ApprovalBroker, ApprovalRecord, ToolCallOutcome};
@@ -45,11 +45,11 @@ pub use policy::{
     ShellPrefixPolicy, glob_match,
 };
 pub use ports::{
-    BoxStream, CacheTtl, CommandOutput, CommandSpec, CompactionRequest, CompactionResult,
-    CompactionStrategy, ExecutionSandbox, Hook, ModelProvider, ModelRequest, ModelStreamEvent,
-    PathAccess, PostToolHookAction, ProgressSender, ProviderCapabilities, ReasoningEffort,
-    SessionStore, ThinkingConfig, ThinkingDisplay, ThinkingMode, Tool, ToolContext, ToolHookAction,
-    ToolHookContext, ToolOutput, ToolProvider, TurnHookAction,
+    BoxStream, CacheTtl, CommandOutput, CommandSpec, CompactionCachePrefix, CompactionRequest,
+    CompactionResult, CompactionStrategy, ExecutionSandbox, Hook, ModelProvider, ModelRequest,
+    ModelStreamEvent, PathAccess, PostToolHookAction, ProgressSender, ProviderCapabilities,
+    ReasoningEffort, SessionStore, ThinkingConfig, ThinkingDisplay, ThinkingMode, Tool,
+    ToolContext, ToolHookAction, ToolHookContext, ToolOutput, ToolProvider, TurnHookAction,
 };
 pub use runtime::{
     AgentRuntime, ModelSwitchSpec, RuntimeConfig, RuntimeDeps, RuntimeReconfigSpec, SessionHandle,

@@ -1,4 +1,4 @@
-//! 上下文压缩策略内置实现：确定性无网摘要器与基于 [`ModelProvider`] 的智能摘要器。
+//! 上下文压缩策略内置实现：确定性无网摘要器与支持 Cache-Warm Fork 压缩的 [`ModelCompactor`]。
 
 use std::fmt::{self, Write as _};
 use std::sync::Arc;
@@ -6,14 +6,16 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::StreamExt;
-use medal_protocol::{ContentBlock, EntryPayload, Message, SessionEntry, ToolOutputBlock};
+use medal_protocol::{
+    ContentBlock, EntryPayload, Message, SessionEntry, StopReason, TokenUsage, ToolOutputBlock,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::context::{HeuristicTokenEstimator, TokenEstimator};
 use crate::error::{CoreError, ProviderError};
 use crate::ports::{
-    CacheTtl, CompactionRequest, CompactionResult, CompactionStrategy, ModelProvider, ModelRequest,
-    ModelStreamEvent, ThinkingConfig,
+    CacheTtl, CompactionCachePrefix, CompactionRequest, CompactionResult, CompactionStrategy,
+    ModelProvider, ModelRequest, ModelStreamEvent, ThinkingConfig,
 };
 
 const MAX_COMPACTION_RETRIES: usize = 2;
@@ -21,7 +23,26 @@ const COMPACTION_RETRY_BASE_DELAY: Duration = Duration::from_millis(250);
 const COMPACTION_MAX_RETRY_DELAY: Duration = Duration::from_secs(10);
 const MAX_TRANSCRIPT_TEXT_BYTES: usize = 8_000;
 const MAX_TRANSCRIPT_INPUT_BYTES: usize = 2_000;
-const MAX_TRANSCRIPT_RESULT_CHARS: usize = 600;
+const MAX_TRANSCRIPT_RESULT_BYTES: usize = 4_000;
+
+const STRUCTURED_COMPACTION_GUIDANCE: &str = "\
+Summarize the conversation so the engineering agent can resume seamlessly without losing critical facts.
+Do NOT call any tools. Output ONLY a concise structured summary using these sections (omit empty bullets):
+
+## Goal & Constraints
+- User objective, explicit requirements, and constraints
+
+## Completed Work & Verified Facts
+- Confirmed code changes, findings, and directly observed test/command results
+
+## Key Files & Artifacts
+- Exact file paths, key symbols, and any spilled tool-output paths (`spill_path`)
+
+## Errors, Blockers & Decisions
+- Unresolved errors, rejected approaches, and key design decisions
+
+## Pending Work & Next Steps
+- Remaining work in priority order";
 
 /// 零网络、确定性上下文压缩器：按预算提炼各轮核心事实，适用于离线环境与回放单测。
 #[derive(Debug, Clone, Copy, Default)]
@@ -89,11 +110,16 @@ impl CompactionStrategy for DeterministicCompactor {
         Ok(CompactionResult {
             summary: summary.trim().to_owned(),
             estimated_tokens,
+            usage: TokenUsage::default(),
         })
     }
 }
 
-/// 基于 [`ModelProvider`] 生成高质量自然语言压缩摘要的生产级压缩策略。
+/// 基于 [`ModelProvider`] 生成高质量结构化压缩摘要的生产级压缩策略。
+///
+/// 当 [`CompactionRequest::cached_prefix`] 可用且预算充足时，优先沿用主对话已热的
+/// `system_prompt + tools + messages + cache_key` 前缀发起 **Cache-Warm Fork 压缩**（省 5–10×
+/// 输入费用并保留完整细节）；若触发溢出、截断或工具调用则透明降级为 Transcript-Mode 压缩。
 #[derive(Clone)]
 pub struct ModelCompactor {
     provider: Arc<dyn ModelProvider>,
@@ -113,6 +139,130 @@ impl ModelCompactor {
             provider,
             estimator,
         }
+    }
+
+    async fn try_cache_warm_compaction(
+        &self,
+        model: &str,
+        prefix: CompactionCachePrefix,
+        focus: &str,
+        max_output: u32,
+        context_window: u64,
+        cancel: &CancellationToken,
+    ) -> Result<Option<(String, TokenUsage)>, (CoreError, TokenUsage)> {
+        let mut messages = prefix.messages;
+        messages.push(Message::user_text(format!(
+            "{STRUCTURED_COMPACTION_GUIDANCE}{focus}"
+        )));
+
+        let warm_req = ModelRequest {
+            model: model.to_owned(),
+            system_prompt: prefix.system_prompt,
+            messages,
+            tools: prefix.tools,
+            max_tokens: max_output,
+            temperature: None,
+            thinking: ThinkingConfig::disabled(),
+            enable_prompt_cache: true,
+            cache_ttl: prefix.cache_ttl,
+            cache_key: prefix.cache_key,
+        };
+
+        let est_input = self.estimator.estimate_request(&warm_req);
+        if est_input.saturating_add(u64::from(max_output)) > context_window {
+            return Ok(None);
+        }
+
+        match invoke_compaction_with_retry(self.provider.as_ref(), warm_req, cancel).await {
+            Ok(outcome) => {
+                let acceptable_stop = matches!(
+                    outcome.stop_reason,
+                    StopReason::EndTurn | StopReason::StopSequence
+                );
+                if acceptable_stop && !outcome.summary.is_empty() {
+                    return Ok(Some((outcome.summary, outcome.usage)));
+                }
+                tracing::warn!(
+                    stop_reason = ?outcome.stop_reason,
+                    empty = outcome.summary.is_empty(),
+                    "cache-warm compaction returned unusable stop reason; falling back to transcript mode"
+                );
+                Err((
+                    CoreError::Provider(ProviderError::StreamCorrupted {
+                        message: format!(
+                            "cache-warm compaction stopped with {:?}",
+                            outcome.stop_reason
+                        ),
+                    }),
+                    outcome.usage,
+                ))
+            }
+            Err(err) => Err((err, TokenUsage::default())),
+        }
+    }
+
+    async fn run_transcript_compaction(
+        &self,
+        model: String,
+        entries: &[SessionEntry],
+        focus: &str,
+        max_output: u32,
+        context_window: u64,
+        cancel: &CancellationToken,
+    ) -> Result<(String, TokenUsage), CoreError> {
+        let input_budget = context_window.saturating_sub(u64::from(max_output));
+        let overhead = self
+            .estimator
+            .estimate_text(STRUCTURED_COMPACTION_GUIDANCE)
+            .saturating_add(self.estimator.estimate_text(focus))
+            .saturating_add(256);
+        let max_transcript_tokens = input_budget
+            .saturating_sub(overhead)
+            .min((input_budget.saturating_sub(1_024).saturating_mul(3) / 4).max(512));
+        let transcript = format_entries_for_model(
+            entries,
+            max_transcript_tokens,
+            self.estimator.as_ref(),
+            cancel,
+        )?;
+        let prompt =
+            format!("{STRUCTURED_COMPACTION_GUIDANCE}{focus}\n\nTranscript:\n{transcript}");
+
+        let model_req = ModelRequest {
+            model,
+            system_prompt: "You are a precise context compaction summarizer. Preserve concrete facts, file paths, identifiers, spill paths, and unresolved work.".to_owned(),
+            messages: vec![Message::user_text(prompt)],
+            tools: Vec::new(),
+            max_tokens: max_output,
+            temperature: None,
+            thinking: ThinkingConfig::disabled(),
+            enable_prompt_cache: false,
+            cache_ttl: CacheTtl::Standard,
+            cache_key: None,
+        };
+
+        let outcome =
+            invoke_compaction_with_retry(self.provider.as_ref(), model_req, cancel).await?;
+        if matches!(
+            outcome.stop_reason,
+            StopReason::Refusal | StopReason::ToolUse
+        ) {
+            return Err(CoreError::Provider(ProviderError::StreamCorrupted {
+                message: format!(
+                    "compaction summarizer stopped unexpectedly with {:?}",
+                    outcome.stop_reason
+                ),
+            }));
+        }
+        if outcome.stop_reason == StopReason::MaxTokens {
+            tracing::warn!("transcript compaction hit max_tokens; accepting non-empty summary");
+        }
+        if outcome.summary.is_empty() {
+            return Err(CoreError::Provider(ProviderError::StreamCorrupted {
+                message: "empty compaction summary".to_owned(),
+            }));
+        }
+        Ok((outcome.summary, outcome.usage))
     }
 }
 
@@ -138,97 +288,130 @@ impl CompactionStrategy for ModelCompactor {
             .instructions
             .as_deref()
             .filter(|s| !s.trim().is_empty())
-            .map_or_else(String::new, |s| format!("\nFocus instructions: {s}\n"));
+            .map_or_else(String::new, |s| format!("\n\nFocus instructions: {s}"));
 
-        // 为系统提示词、压缩指令和消息包装预留空间，避免小窗口反而被固定下限撑爆。
-        let input_budget = caps.context_window.saturating_sub(u64::from(max_output));
-        let overhead = self.estimator.estimate_text(&focus).saturating_add(256);
-        let max_transcript_tokens = input_budget
-            .saturating_sub(overhead)
-            .min((input_budget.saturating_sub(1_024).saturating_mul(3) / 4).max(512));
-        let transcript = format_entries_for_model(
-            &request.entries,
-            max_transcript_tokens,
-            self.estimator.as_ref(),
-            &cancel,
-        )?;
-        let prompt = format!(
-            "Summarize the following conversation transcript concisely so the agent can continue \
-             seamlessly without losing critical file paths, symbol names, decisions, errors, or \
-             pending tasks.{focus}\n\nTranscript:\n{transcript}"
-        );
+        let mut total_usage = TokenUsage::default();
 
-        let model_req = ModelRequest {
-            model: request.model,
-            system_prompt: "You are a precise context compaction summarizer. Preserve concrete facts, file paths, identifiers, and unresolved work.".to_owned(),
-            messages: vec![Message::user_text(prompt)],
-            tools: Vec::new(),
-            max_tokens: max_output,
-            temperature: None,
-            thinking: ThinkingConfig::disabled(),
-            enable_prompt_cache: false,
-            cache_ttl: CacheTtl::Standard,
-            cache_key: None,
-        };
-
-        let mut attempt = 0usize;
-        let trimmed = loop {
-            if cancel.is_cancelled() {
-                return Err(CoreError::Cancelled);
-            }
-
-            let stream_res = tokio::select! {
-                () = cancel.cancelled() => return Err(CoreError::Cancelled),
-                res = self.provider.stream(model_req.clone()) => res,
-            };
-
-            let stream = match stream_res {
-                Ok(s) => s,
-                Err(err) if err.is_retryable() && attempt < MAX_COMPACTION_RETRIES => {
-                    sleep_compaction_backoff(&cancel, attempt, err.retry_after()).await?;
-                    attempt += 1;
-                    continue;
+        // 1. 优先尝试 Cache-Warm Fork 压缩（复用热缓存前缀，省费且无预截断信息损耗）
+        if let Some(prefix) = request.cached_prefix {
+            match self
+                .try_cache_warm_compaction(
+                    &request.model,
+                    prefix,
+                    &focus,
+                    max_output,
+                    caps.context_window,
+                    &cancel,
+                )
+                .await
+            {
+                Ok(Some((summary, usage))) => {
+                    total_usage.accumulate(&usage);
+                    let estimated_tokens = self.estimator.estimate_text(&summary);
+                    return Ok(CompactionResult {
+                        summary,
+                        estimated_tokens,
+                        usage: total_usage,
+                    });
                 }
-                Err(err) => return Err(CoreError::Provider(err)),
-            };
-
-            match consume_compaction_stream(stream, &cancel).await {
-                Ok(text) => break text,
-                Err(CoreError::Provider(err))
-                    if err.is_retryable() && attempt < MAX_COMPACTION_RETRIES =>
-                {
-                    sleep_compaction_backoff(&cancel, attempt, err.retry_after()).await?;
-                    attempt += 1;
+                Ok(None) => {}
+                Err((CoreError::Cancelled, _)) => return Err(CoreError::Cancelled),
+                Err((CoreError::Provider(ProviderError::Authentication { message }), _)) => {
+                    return Err(CoreError::Provider(ProviderError::Authentication {
+                        message,
+                    }));
                 }
-                Err(err) => return Err(err),
+                Err((err, usage)) => {
+                    total_usage.accumulate(&usage);
+                    tracing::warn!(
+                        error = %err,
+                        "cache-warm compaction failed; falling back to transcript mode"
+                    );
+                }
             }
-        };
-
-        if trimmed.is_empty() {
-            return Err(CoreError::Provider(ProviderError::StreamCorrupted {
-                message: "empty compaction summary".to_owned(),
-            }));
         }
-        let estimated_tokens = self.estimator.estimate_text(&trimmed);
+
+        // 2. Transcript-Mode 压缩（用于应急溢出、大窗口截断或 Cache-Warm 降级兜底）
+        let (summary, usage) = self
+            .run_transcript_compaction(
+                request.model,
+                &request.entries,
+                &focus,
+                max_output,
+                caps.context_window,
+                &cancel,
+            )
+            .await?;
+        total_usage.accumulate(&usage);
+
+        let estimated_tokens = self.estimator.estimate_text(&summary);
         Ok(CompactionResult {
-            summary: trimmed,
+            summary,
             estimated_tokens,
+            usage: total_usage,
         })
+    }
+}
+
+struct CompactionStreamOutcome {
+    summary: String,
+    usage: TokenUsage,
+    stop_reason: StopReason,
+}
+
+async fn invoke_compaction_with_retry(
+    provider: &dyn ModelProvider,
+    model_req: ModelRequest,
+    cancel: &CancellationToken,
+) -> Result<CompactionStreamOutcome, CoreError> {
+    let mut attempt = 0usize;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+
+        let stream_res = tokio::select! {
+            () = cancel.cancelled() => return Err(CoreError::Cancelled),
+            res = provider.stream(model_req.clone()) => res,
+        };
+
+        let stream = match stream_res {
+            Ok(s) => s,
+            Err(err) if err.is_retryable() && attempt < MAX_COMPACTION_RETRIES => {
+                sleep_compaction_backoff(cancel, attempt, err.retry_after()).await?;
+                attempt += 1;
+                continue;
+            }
+            Err(err) => return Err(CoreError::Provider(err)),
+        };
+
+        match consume_compaction_stream(stream, cancel).await {
+            Ok(outcome) => return Ok(outcome),
+            Err(CoreError::Provider(err))
+                if err.is_retryable() && attempt < MAX_COMPACTION_RETRIES =>
+            {
+                sleep_compaction_backoff(cancel, attempt, err.retry_after()).await?;
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
     }
 }
 
 async fn consume_compaction_stream(
     mut stream: crate::ports::BoxStream<'static, Result<ModelStreamEvent, ProviderError>>,
     cancel: &CancellationToken,
-) -> Result<String, CoreError> {
+) -> Result<CompactionStreamOutcome, CoreError> {
     let mut summary = String::new();
-    loop {
+    let mut usage = TokenUsage::default();
+    let stop_reason = loop {
         tokio::select! {
             () = cancel.cancelled() => return Err(CoreError::Cancelled),
             maybe_item = stream.next() => {
                 match maybe_item {
                     Some(Ok(ModelStreamEvent::TextDelta(delta))) => summary.push_str(&delta),
-                    Some(Ok(ModelStreamEvent::Done { .. })) => break,
+                    Some(Ok(ModelStreamEvent::Usage(u))) => usage.accumulate(&u),
+                    Some(Ok(ModelStreamEvent::Done { stop_reason })) => break stop_reason,
                     None => return Err(CoreError::Provider(ProviderError::StreamCorrupted {
                         message: "compaction stream ended before Done".to_owned(),
                     })),
@@ -237,8 +420,12 @@ async fn consume_compaction_stream(
                 }
             }
         }
-    }
-    Ok(summary.trim().to_owned())
+    };
+    Ok(CompactionStreamOutcome {
+        summary: summary.trim().to_owned(),
+        usage,
+        stop_reason,
+    })
 }
 
 async fn sleep_compaction_backoff(
@@ -283,7 +470,28 @@ fn summarize_entry_line(entry: &SessionEntry) -> Option<String> {
             }
         }
         EntryPayload::ToolResults { results, .. } => {
-            Some(format!("- ToolResults: {} result(s)", results.len()))
+            let spill_paths: Vec<&str> = results
+                .iter()
+                .filter_map(|b| match b {
+                    ContentBlock::ToolResult { content, .. } => content.iter().find_map(|tb| {
+                        if let ToolOutputBlock::TruncatedNotice { spill_path, .. } = tb {
+                            spill_path.as_deref()
+                        } else {
+                            None
+                        }
+                    }),
+                    _ => None,
+                })
+                .collect();
+            if spill_paths.is_empty() {
+                Some(format!("- ToolResults: {} result(s)", results.len()))
+            } else {
+                Some(format!(
+                    "- ToolResults: {} result(s) [spills: {}]",
+                    results.len(),
+                    spill_paths.join(", ")
+                ))
+            }
         }
         EntryPayload::CompactionCheckpoint { summary, .. } => {
             let excerpt = truncate_chars(summary, 160);
@@ -437,24 +645,38 @@ fn render_blocks(blocks: &[ContentBlock]) -> String {
                 content, is_error, ..
             } => {
                 let mut body = String::new();
+                let mut spill_note = String::new();
                 for c in content {
-                    if let ToolOutputBlock::Text { text } = c {
-                        if !body.is_empty() {
-                            body.push('\n');
+                    match c {
+                        ToolOutputBlock::Text { text } => {
+                            if !body.is_empty() {
+                                body.push('\n');
+                            }
+                            body.push_str(text);
                         }
-                        body.push_str(text);
+                        ToolOutputBlock::TruncatedNotice {
+                            original_bytes,
+                            kept_bytes,
+                            spill_path,
+                        } => {
+                            let _ =
+                                write!(spill_note, " [truncated {kept_bytes}/{original_bytes}B");
+                            if let Some(path) = spill_path {
+                                let _ = write!(spill_note, "; spill_path={path}");
+                            }
+                            spill_note.push(']');
+                        }
+                        _ => {}
                     }
                 }
                 let flag = if *is_error { "ERROR" } else { "OK" };
-                parts.push(format!(
-                    "[tool_result {flag}: {}]",
-                    truncate_chars(&body, MAX_TRANSCRIPT_RESULT_CHARS)
-                ));
+                let preserved = truncate_utf8_head_tail(&body, MAX_TRANSCRIPT_RESULT_BYTES);
+                parts.push(format!("[tool_result {flag}: {preserved}{spill_note}]"));
             }
             _ => {}
         }
     }
-    parts.join(" ")
+    parts.join("\n")
 }
 
 fn truncate_utf8_head_tail(text: &str, max_bytes: usize) -> String {
@@ -477,7 +699,6 @@ fn truncate_utf8_head_tail(text: &str, max_bytes: usize) -> String {
     while head_end > 0 && !text.is_char_boundary(head_end) {
         head_end -= 1;
     }
-
     let mut tail_start = text.len().saturating_sub(tail_target);
     while tail_start < text.len() && !text.is_char_boundary(tail_start) {
         tail_start += 1;
@@ -541,7 +762,7 @@ mod tests {
     use std::sync::Mutex;
 
     use futures::stream;
-    use medal_protocol::{SessionId, StopReason, TokenUsage, TurnId};
+    use medal_protocol::{SessionId, StopReason, TokenUsage, ToolCallId, TurnId};
 
     use super::*;
     use crate::ports::ProviderCapabilities;
@@ -606,6 +827,7 @@ mod tests {
                     entries: vec![e1, e2],
                     instructions: Some("Keep Cargo.toml details".to_owned()),
                     target_max_tokens: 512,
+                    cached_prefix: None,
                 },
                 CancellationToken::new(),
             )
@@ -615,6 +837,7 @@ mod tests {
         assert!(res.summary.contains("Keep Cargo.toml details"));
         assert!(res.summary.contains("Cargo.toml"));
         assert!(res.estimated_tokens > 0);
+        assert!(res.usage.is_empty());
     }
 
     #[tokio::test]
@@ -643,6 +866,7 @@ mod tests {
                     entries,
                     instructions: None,
                     target_max_tokens: 64,
+                    cached_prefix: None,
                 },
                 CancellationToken::new(),
             )
@@ -675,6 +899,12 @@ mod tests {
                 }),
                 Ok(vec![
                     Ok(ModelStreamEvent::TextDelta("compacted summary".to_owned())),
+                    Ok(ModelStreamEvent::Usage(TokenUsage {
+                        input_tokens: 400,
+                        output_tokens: 60,
+                        cache_read_tokens: 0,
+                        cache_write_tokens: 0,
+                    })),
                     Ok(ModelStreamEvent::Done {
                         stop_reason: StopReason::EndTurn,
                     }),
@@ -709,6 +939,7 @@ mod tests {
                     entries,
                     instructions: None,
                     target_max_tokens: 1_000,
+                    cached_prefix: None,
                 },
                 CancellationToken::new(),
             )
@@ -716,6 +947,8 @@ mod tests {
             .unwrap();
 
         assert_eq!(res.summary, "compacted summary");
+        assert_eq!(res.usage.input_tokens, 400);
+        assert_eq!(res.usage.output_tokens, 60);
         let captured = provider.captured_requests.lock().unwrap();
         assert_eq!(captured.len(), 2);
         assert_eq!(captured[0].max_tokens, 512);
@@ -727,6 +960,177 @@ mod tests {
             req_tokens < 2_600,
             "expected bounded prompt tokens, got {req_tokens}"
         );
+    }
+
+    #[tokio::test]
+    async fn cache_warm_compaction_reuses_hot_prefix() {
+        let warm_provider = Arc::new(StubCompactionProvider {
+            caps: ProviderCapabilities {
+                context_window: 50_000,
+                max_output_tokens: 4_096,
+                ..ProviderCapabilities::default()
+            },
+            responses: Mutex::new(VecDeque::from([Ok(vec![
+                Ok(ModelStreamEvent::TextDelta(
+                    "## Goal & Constraints\n- Ship phase 2".to_owned(),
+                )),
+                Ok(ModelStreamEvent::Usage(TokenUsage {
+                    input_tokens: 120,
+                    output_tokens: 55,
+                    cache_read_tokens: 9_800,
+                    cache_write_tokens: 0,
+                })),
+                Ok(ModelStreamEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                }),
+            ])])),
+            captured_requests: Mutex::new(Vec::new()),
+        });
+
+        let entry = SessionEntry::new(
+            None,
+            1,
+            EntryPayload::UserMessage {
+                content: vec![ContentBlock::text("ship phase 2")],
+            },
+        );
+        let prefix = CompactionCachePrefix {
+            system_prompt: "MAIN_SYSTEM_PROMPT".to_owned(),
+            tools: Vec::new(),
+            messages: vec![Message::user_text("ship phase 2")],
+            cache_ttl: CacheTtl::Extended,
+            cache_key: Some("medal-session-test".to_owned()),
+        };
+
+        let compactor =
+            ModelCompactor::new(warm_provider.clone(), Arc::new(HeuristicTokenEstimator));
+        let res = compactor
+            .compact(
+                CompactionRequest {
+                    session_id: SessionId::new(),
+                    model: "claude-sonnet-5-6".to_owned(),
+                    entries: vec![entry],
+                    instructions: None,
+                    target_max_tokens: 2_048,
+                    cached_prefix: Some(prefix),
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert!(res.summary.contains("Ship phase 2"));
+        assert_eq!(res.usage.cache_read_tokens, 9_800);
+        let warm_reqs = warm_provider.captured_requests.lock().unwrap();
+        assert_eq!(warm_reqs.len(), 1);
+        assert_eq!(warm_reqs[0].system_prompt, "MAIN_SYSTEM_PROMPT");
+        assert!(warm_reqs[0].enable_prompt_cache);
+        assert_eq!(warm_reqs[0].cache_ttl, CacheTtl::Extended);
+        assert_eq!(
+            warm_reqs[0].cache_key.as_deref(),
+            Some("medal-session-test")
+        );
+        assert_eq!(warm_reqs[0].messages.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn cache_warm_max_tokens_falls_back_to_transcript_and_preserves_spill_path() {
+        let entry = SessionEntry::new(
+            None,
+            1,
+            EntryPayload::UserMessage {
+                content: vec![ContentBlock::text("ship phase 2")],
+            },
+        );
+        let prefix = CompactionCachePrefix {
+            system_prompt: "MAIN_SYSTEM_PROMPT".to_owned(),
+            tools: Vec::new(),
+            messages: vec![Message::user_text("ship phase 2")],
+            cache_ttl: CacheTtl::Extended,
+            cache_key: Some("medal-session-test".to_owned()),
+        };
+        let fallback_provider = Arc::new(StubCompactionProvider {
+            caps: ProviderCapabilities {
+                context_window: 50_000,
+                max_output_tokens: 4_096,
+                ..ProviderCapabilities::default()
+            },
+            responses: Mutex::new(VecDeque::from([
+                Ok(vec![
+                    Ok(ModelStreamEvent::TextDelta("cut off...".to_owned())),
+                    Ok(ModelStreamEvent::Usage(TokenUsage {
+                        input_tokens: 50,
+                        output_tokens: 200,
+                        cache_read_tokens: 4_000,
+                        cache_write_tokens: 0,
+                    })),
+                    Ok(ModelStreamEvent::Done {
+                        stop_reason: StopReason::MaxTokens,
+                    }),
+                ]),
+                Ok(vec![
+                    Ok(ModelStreamEvent::TextDelta(
+                        "## Goal & Constraints\n- Fallback complete".to_owned(),
+                    )),
+                    Ok(ModelStreamEvent::Usage(TokenUsage {
+                        input_tokens: 300,
+                        output_tokens: 90,
+                        cache_read_tokens: 0,
+                        cache_write_tokens: 0,
+                    })),
+                    Ok(ModelStreamEvent::Done {
+                        stop_reason: StopReason::EndTurn,
+                    }),
+                ]),
+            ])),
+            captured_requests: Mutex::new(Vec::new()),
+        });
+
+        let tr_entry = SessionEntry::new(
+            Some(entry.id),
+            2,
+            EntryPayload::ToolResults {
+                turn_id: TurnId::new(),
+                results: vec![ContentBlock::ToolResult {
+                    tool_use_id: ToolCallId::new("c1").unwrap(),
+                    content: vec![
+                        ToolOutputBlock::text("line1\nline2\n".repeat(120)),
+                        ToolOutputBlock::TruncatedNotice {
+                            original_bytes: 50_000,
+                            kept_bytes: 32_000,
+                            spill_path: Some("/tmp/medal-spill/c1.txt".to_owned()),
+                        },
+                    ],
+                    is_error: false,
+                }],
+            },
+        );
+        let fallback_compactor =
+            ModelCompactor::new(fallback_provider.clone(), Arc::new(HeuristicTokenEstimator));
+        let outcome = fallback_compactor
+            .compact(
+                CompactionRequest {
+                    session_id: SessionId::new(),
+                    model: "claude-sonnet-5-6".to_owned(),
+                    entries: vec![entry, tr_entry],
+                    instructions: None,
+                    target_max_tokens: 2_048,
+                    cached_prefix: Some(prefix),
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert!(outcome.summary.contains("Fallback complete"));
+        assert_eq!(outcome.usage.input_tokens, 350);
+        assert_eq!(outcome.usage.cache_read_tokens, 4_000);
+        assert_eq!(outcome.usage.output_tokens, 290);
+        let captured_reqs = fallback_provider.captured_requests.lock().unwrap();
+        assert_eq!(captured_reqs.len(), 2);
+        assert!(!captured_reqs[1].enable_prompt_cache);
+        let transcript_dump = format!("{:?}", captured_reqs[1].messages);
+        assert!(transcript_dump.contains("spill_path=/tmp/medal-spill/c1.txt"));
     }
 
     #[tokio::test]
@@ -749,6 +1153,7 @@ mod tests {
                     entries: vec![entry],
                     instructions: None,
                     target_max_tokens: 64,
+                    cached_prefix: None,
                 },
                 CancellationToken::new(),
             )

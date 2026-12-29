@@ -384,6 +384,7 @@ async fn handle_agent_event(event: AgentEvent, ctx: &mut BridgeCtx) -> Result<bo
         event,
         AgentEvent::TurnCompleted { .. }
             | AgentEvent::ContextCompacted { .. }
+            | AgentEvent::ContextPruned { .. }
             | AgentEvent::SessionForked { .. }
             | AgentEvent::PolicyModeChanged { .. }
             | AgentEvent::ThinkingChanged { .. }
@@ -1857,6 +1858,7 @@ mod tests {
             compaction_summary_tokens: 0,
             messages_tokens: 2_000,
             total_estimated_tokens: 3_500,
+            estimate_source: medal_core::TokenEstimateSource::Heuristic,
             utilization_percent: 2,
             active_entry_count: 4,
             active_message_count: 2,

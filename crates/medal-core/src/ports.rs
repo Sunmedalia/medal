@@ -625,6 +625,21 @@ pub trait Hook: Send + Sync {
 // 6. 上下文压缩策略端口（CompactionStrategy）
 // =============================================================================
 
+/// 供 Cache-Warm 压缩复用的热缓存前缀快照（与主对话请求共享 `system_prompt`、`tools` 与缓存键）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompactionCachePrefix {
+    /// 与主请求完全一致的系统提示词。
+    pub system_prompt: String,
+    /// 与主请求完全一致的工具规格列表（维持字典序字节稳定以命中前缀缓存）。
+    pub tools: Vec<ToolSpec>,
+    /// 截至本次压缩覆盖边界、已在前序步骤写入厂商 Prompt Cache 的投影消息前缀。
+    pub messages: Vec<Message>,
+    /// 期望复用的 Prompt Cache TTL。
+    pub cache_ttl: CacheTtl,
+    /// 期望复用的 Prompt Cache 路由键。
+    pub cache_key: Option<String>,
+}
+
 /// 传递给 [`CompactionStrategy::compact`] 的压缩请求上下文。
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompactionRequest {
@@ -638,6 +653,8 @@ pub struct CompactionRequest {
     pub instructions: Option<String>,
     /// 期望压缩后摘要控制的目标 Token 上限。
     pub target_max_tokens: u64,
+    /// 可选热缓存前缀；提供后 `ModelCompactor` 将优先复用 Prompt Cache 发起 Fork 压缩。
+    pub cached_prefix: Option<CompactionCachePrefix>,
 }
 
 /// [`CompactionStrategy::compact`] 生成的压缩产物。
@@ -647,6 +664,8 @@ pub struct CompactionResult {
     pub summary: String,
     /// 摘要自身的估算 Token 数。
     pub estimated_tokens: u64,
+    /// 生成本次压缩摘要消耗的真实模型 Token 用量（确定性压缩为全零）。
+    pub usage: TokenUsage,
 }
 
 /// 可插拔上下文压缩策略端口（例如调用 LLM 生成结构化摘要，或测试用的确定性规则摘要）。

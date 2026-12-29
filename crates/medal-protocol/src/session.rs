@@ -12,6 +12,7 @@ use crate::PROTOCOL_SCHEMA_VERSION;
 use crate::id::{EntryId, SessionId, ToolCallId, TurnId};
 use crate::message::{ContentBlock, StopReason, TokenUsage};
 use crate::policy::{ApprovalDecision, PolicyMode};
+use crate::thinking::ThinkingConfig;
 
 /// 只追加会话 DAG 中的单个不可变事件节点。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -104,6 +105,30 @@ pub enum EntryPayload {
         original_entry_count: usize,
         /// 摘要本身的估算 Token 数。
         estimated_tokens: u64,
+        /// 生成本次压缩摘要消耗的真实模型 Token 用量（旧版日志与确定性压缩默认全零）。
+        #[serde(default, skip_serializing_if = "TokenUsage::is_empty")]
+        usage: TokenUsage,
+    },
+    /// 只追加粘性微压缩水位：投影时将截至 `covers_up_to` 的大型旧工具输出折叠为轻量占位符。
+    ///
+    /// 原始 `ToolResults` 节点在 DAG 中完整保留，不影响 `/rewind`、`Ctrl+O` 展开或审计回放。
+    ToolResultsPruned {
+        /// 折叠覆盖到的最新历史节点 ID。
+        covers_up_to: EntryId,
+        /// 本次被折叠的大型工具输出块数量。
+        pruned_count: usize,
+        /// 估算节省的原始输出字节数。
+        saved_bytes: usize,
+    },
+    /// 推理/思考配置变更记录（由 `/effort` 或 `Command::SetThinking` 触发，重启恢复可延续）。
+    ThinkingChanged {
+        /// 变更后的思考配置。
+        thinking: ThinkingConfig,
+    },
+    /// 分支切换审计记录（由 `/fork` 或 `/rewind` 触发，保证重启后仍准确停留在目标分叉点）。
+    BranchSwitched {
+        /// 切换到的目标历史节点 ID。
+        target_entry_id: EntryId,
     },
     /// 审计事件：记录策略模式（如切换为 `BypassApprovals` / `DangerouslyBypassAll`）的变更。
     PolicyModeChanged {
@@ -175,6 +200,12 @@ mod tests {
                 covers_up_to: root.id,
                 original_entry_count: 1,
                 estimated_tokens: 12,
+                usage: TokenUsage {
+                    input_tokens: 500,
+                    output_tokens: 80,
+                    cache_read_tokens: 2_000,
+                    cache_write_tokens: 0,
+                },
             },
         );
 
@@ -232,6 +263,66 @@ mod tests {
                 workspace_root: None,
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn phase2_entry_payloads_and_legacy_checkpoint_round_trip() {
+        let root = SessionEntry::new(
+            None,
+            1_700_000_000_000,
+            EntryPayload::SessionCreated {
+                model: "claude-sonnet-5-6".to_owned(),
+                system_prompt: "sys".to_owned(),
+                workspace_root: None,
+            },
+        );
+        // 新载荷往返与旧版无 usage 字段的 CompactionCheckpoint 兼容
+        let pruned = SessionEntry::new(
+            Some(root.id),
+            1_700_000_005_000,
+            EntryPayload::ToolResultsPruned {
+                covers_up_to: root.id,
+                pruned_count: 3,
+                saved_bytes: 18_432,
+            },
+        );
+        let decoded_pruned: SessionEntry =
+            serde_json::from_str(&serde_json::to_string(&pruned).unwrap()).unwrap();
+        assert_eq!(pruned, decoded_pruned);
+
+        let thinking_entry = SessionEntry::new(
+            Some(root.id),
+            1_700_000_006_000,
+            EntryPayload::ThinkingChanged {
+                thinking: ThinkingConfig::adaptive(crate::ReasoningEffort::High),
+            },
+        );
+        let decoded_thinking: SessionEntry =
+            serde_json::from_str(&serde_json::to_string(&thinking_entry).unwrap()).unwrap();
+        assert_eq!(thinking_entry, decoded_thinking);
+
+        let switched = SessionEntry::new(
+            Some(root.id),
+            1_700_000_007_000,
+            EntryPayload::BranchSwitched {
+                target_entry_id: root.id,
+            },
+        );
+        let decoded_switched: SessionEntry =
+            serde_json::from_str(&serde_json::to_string(&switched).unwrap()).unwrap();
+        assert_eq!(switched, decoded_switched);
+
+        let legacy_cp_json = format!(
+            r#"{{"schema_version":1,"id":"{}","parent_id":"{}","timestamp_ms":200,"payload":{{"kind":"compaction_checkpoint","summary":"old","covers_up_to":"{}","original_entry_count":2,"estimated_tokens":10}}}}"#,
+            EntryId::new(),
+            root.id,
+            root.id
+        );
+        let decoded_legacy_cp: SessionEntry = serde_json::from_str(&legacy_cp_json).unwrap();
+        assert!(matches!(
+            decoded_legacy_cp.payload,
+            EntryPayload::CompactionCheckpoint { usage, .. } if usage.is_empty()
         ));
     }
 }

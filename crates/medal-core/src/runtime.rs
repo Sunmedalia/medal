@@ -27,15 +27,17 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
+use crate::compaction::DeterministicCompactor;
 use crate::context::{
     ContextBreakdown, ContextBudget, ContextProjector, ProjectionConfig, TokenEstimator,
+    plan_micro_compaction, project_messages_slice,
 };
 use crate::error::{CoreError, ProviderError, StateError};
 use crate::pipeline::{ApprovalBroker, MalformedInputMap, ToolPipeline};
 use crate::policy::PolicyEngine;
 use crate::ports::{
-    CompactionRequest, CompactionStrategy, ExecutionSandbox, Hook, ModelProvider, ModelRequest,
-    ModelStreamEvent, SessionStore, TurnHookAction,
+    CompactionCachePrefix, CompactionRequest, CompactionStrategy, ExecutionSandbox, Hook,
+    ModelProvider, ModelRequest, ModelStreamEvent, SessionStore, TurnHookAction,
 };
 use crate::state::{RewindPoint, SessionState};
 use crate::tool::ToolRegistry;
@@ -573,7 +575,17 @@ impl SessionJournal {
 
     async fn fork_to(&self, target_entry_id: EntryId) -> Result<EntryId, CoreError> {
         let _guard = self.write_lock.lock().await;
-        self.state.write().await.fork_to(target_entry_id)?;
+        if self.state.read().await.get(target_entry_id).is_none() {
+            return Err(CoreError::State(StateError::UnknownEntry(target_entry_id)));
+        }
+        let entry = SessionEntry::new(
+            Some(target_entry_id),
+            now_ms(),
+            EntryPayload::BranchSwitched { target_entry_id },
+        );
+        // 先落盘 BranchSwitched 审计节点，保证未发新消息前重启依然精准停留在目标分叉点
+        self.store.append(&self.session_id, &entry).await?;
+        self.state.write().await.apply(entry)?;
         Ok(target_entry_id)
     }
 
@@ -612,6 +624,7 @@ struct SessionActor {
     deps: RuntimeDeps,
     journal: SessionJournal,
     policy: Arc<RwLock<PolicyEngine>>,
+    thinking: Arc<RwLock<ThinkingConfig>>,
     hooks: Arc<Vec<Arc<dyn Hook>>>,
     approvals: ApprovalBroker,
     steer_queue: Arc<Mutex<VecDeque<Vec<ContentBlock>>>>,
@@ -631,12 +644,14 @@ impl SessionActor {
     ) -> Self {
         let journal = SessionJournal::new(state, Arc::clone(&deps.store));
         let policy = Arc::new(RwLock::new(deps.policy.clone()));
+        let thinking = Arc::new(RwLock::new(config.projection.thinking.clone()));
         let hooks = Arc::new(deps.hooks.clone());
         Self {
             config,
             deps,
             journal,
             policy,
+            thinking,
             hooks,
             approvals: ApprovalBroker::new(),
             steer_queue: Arc::new(Mutex::new(VecDeque::new())),
@@ -839,13 +854,7 @@ impl SessionActor {
             Command::Cancel => self.cancel_active_task().await,
             Command::Steer { content } => self.handle_steer(content).await,
             Command::SetPolicyMode { mode } => self.handle_set_policy_mode(mode).await,
-            Command::SetThinking { thinking } => {
-                self.config.projection.thinking = thinking.clone();
-                let _ = self
-                    .event_tx
-                    .send(AgentEvent::ThinkingChanged { thinking })
-                    .await;
-            }
+            Command::SetThinking { thinking } => self.handle_set_thinking(thinking).await,
             Command::RenameSession { title } => self.handle_rename_session(title).await,
             Command::ClearSessionApprovals => {
                 let cleared_count = self.policy.write().await.clear_session_approvals();
@@ -953,6 +962,31 @@ impl SessionActor {
             .await;
     }
 
+    async fn handle_set_thinking(&mut self, thinking: ThinkingConfig) {
+        if let Err(err) = self
+            .journal
+            .append_payload(EntryPayload::ThinkingChanged {
+                thinking: thinking.clone(),
+            })
+            .await
+        {
+            self.emit_error(
+                None,
+                ErrorCode::Store,
+                format!("failed to persist thinking config change: {err}"),
+                true,
+            )
+            .await;
+            return;
+        }
+        self.config.projection.thinking = thinking.clone();
+        *self.thinking.write().await = thinking.clone();
+        let _ = self
+            .event_tx
+            .send(AgentEvent::ThinkingChanged { thinking })
+            .await;
+    }
+
     async fn handle_rename_session(&self, title: String) {
         let trimmed = title.trim().to_owned();
         if trimmed.is_empty() {
@@ -1007,7 +1041,8 @@ impl SessionActor {
         self.config.budget = spec.budget;
         self.config.projection.model_override = Some(spec.model_id);
         self.config.projection.max_tokens = spec.max_tokens;
-        self.config.projection.thinking = spec.thinking;
+        self.config.projection.thinking = spec.thinking.clone();
+        *self.thinking.write().await = spec.thinking;
         self.config.projection.cache_ttl = spec.cache_ttl;
         self.deps.provider = spec.provider;
         self.deps.compactor = spec.compactor;
@@ -1067,7 +1102,8 @@ impl SessionActor {
         self.config.budget = spec.budget;
         self.config.projection.model_override = Some(spec.model_id);
         self.config.projection.max_tokens = spec.max_tokens;
-        self.config.projection.thinking = spec.thinking;
+        self.config.projection.thinking = spec.thinking.clone();
+        *self.thinking.write().await = spec.thinking;
         self.config.projection.cache_ttl = spec.cache_ttl;
         self.config.max_turn_steps = spec.max_turn_steps.max(1);
         self.deps.provider = spec.provider;
@@ -1117,9 +1153,11 @@ impl SessionActor {
             let guard = self.policy.read().await;
             (guard.mode(), guard.session_approved_tools().clone())
         };
+        let live_thinking = self.thinking.read().await.clone();
         let tools = self.deps.registry.specs();
-        let effective_projection =
-            effective_projection_for_mode(&self.config.projection, policy_mode);
+        let mut base_proj = self.config.projection.clone();
+        base_proj.thinking = live_thinking.clone();
+        let effective_projection = effective_projection_for_mode(&base_proj, policy_mode);
         let snapshot = self
             .journal
             .with_state(|state| -> Result<SessionSnapshot, CoreError> {
@@ -1138,7 +1176,7 @@ impl SessionActor {
                     model: self.config.model.clone(),
                     head_entry_id: state.head(),
                     policy_mode,
-                    thinking: self.config.projection.thinking.clone(),
+                    thinking: live_thinking,
                     budget: self.config.budget,
                     cumulative_usage: state.cumulative_usage(),
                     session_approved_tools,
@@ -1156,7 +1194,7 @@ impl SessionActor {
         let runner = TurnRunner::from_actor(self, token.clone());
         let handle = tokio::spawn(async move {
             runner
-                .compact_active_branch(instructions, CompactionMode::Full)
+                .compact_active_branch(instructions, CompactionMode::Full, true, false)
                 .await
         });
         self.active_task = Some(ActiveTask::Compaction(ActiveCompaction { token, handle }));
@@ -1263,6 +1301,7 @@ struct TurnRunner {
     estimator: Arc<dyn TokenEstimator>,
     journal: SessionJournal,
     pipeline: ToolPipeline,
+    thinking: Arc<RwLock<ThinkingConfig>>,
     hooks: Arc<Vec<Arc<dyn Hook>>>,
     steer_queue: Arc<Mutex<VecDeque<Vec<ContentBlock>>>>,
     event_tx: mpsc::Sender<AgentEvent>,
@@ -1293,6 +1332,7 @@ impl TurnRunner {
             estimator: Arc::clone(&actor.deps.estimator),
             journal: actor.journal.clone(),
             pipeline,
+            thinking: Arc::clone(&actor.thinking),
             hooks: Arc::clone(&actor.hooks),
             steer_queue: Arc::clone(&actor.steer_queue),
             event_tx: actor.event_tx.clone(),
@@ -1361,7 +1401,8 @@ impl TurnRunner {
                 return (total_usage, StopReason::Cancelled);
             }
 
-            let outcome = match self.run_single_step(turn_id, turn_start).await {
+            let (outcome, compaction_usage) = match self.run_single_step(turn_id, turn_start).await
+            {
                 Ok(res) => res,
                 Err(CoreError::Cancelled | CoreError::Provider(ProviderError::Cancelled)) => {
                     return (total_usage, StopReason::Cancelled);
@@ -1373,6 +1414,7 @@ impl TurnRunner {
                 }
             };
 
+            total_usage.accumulate(&compaction_usage);
             total_usage.accumulate(&outcome.usage);
 
             if outcome.tool_calls.is_empty() {
@@ -1474,17 +1516,30 @@ impl TurnRunner {
         &self,
         turn_id: TurnId,
         turn_start: EntryId,
-    ) -> Result<ModelStepOutcome, CoreError> {
+    ) -> Result<(ModelStepOutcome, TokenUsage), CoreError> {
+        let mut compaction_usage = TokenUsage::default();
         let mut projected = self.project_current().await?;
 
-        // 若投影检测到上下文即将触及预算警戒线，主动先做一次保留尾部安全后缀的 Compaction
-        if projected.needs_compaction
-            && let Some(cp) = self
-                .compact_active_branch(None, CompactionMode::ProactiveKeepTail(turn_start))
-                .await?
-        {
-            self.emit_compacted_event(&cp).await;
-            projected = self.project_current().await?;
+        // 两级主动上下文管理：先尝试零 LLM 费用的粘性微压缩，仍超阈值时再触发 Cache-Warm 结构化摘要压缩
+        if projected.needs_compaction {
+            if let Some(pruned_entry) = self.try_micro_compact().await? {
+                self.emit_pruned_event(&pruned_entry).await;
+                projected = self.project_current().await?;
+            }
+            if projected.needs_compaction
+                && let Some(cp) = self
+                    .compact_active_branch(
+                        None,
+                        CompactionMode::ProactiveKeepTail(turn_start),
+                        true,
+                        false,
+                    )
+                    .await?
+            {
+                compaction_usage.accumulate(&checkpoint_usage(&cp));
+                self.emit_compacted_event(&cp).await;
+                projected = self.project_current().await?;
+            }
         }
 
         self.run_before_model_hooks(turn_id, &projected.request)
@@ -1496,11 +1551,12 @@ impl TurnRunner {
         {
             Ok(out) => out,
             Err(CoreError::Provider(ProviderError::ContextOverflow { .. })) => {
-                // 上游仍然报溢出时：强制执行一次全量紧急压缩并重投影重试一次
+                // 上游仍然报溢出时：强制执行一次全量紧急压缩（禁用热前缀并启用确定性兜底）后重试一次
                 if let Some(cp) = self
-                    .compact_active_branch(None, CompactionMode::Full)
+                    .compact_active_branch(None, CompactionMode::Full, false, true)
                     .await?
                 {
+                    compaction_usage.accumulate(&checkpoint_usage(&cp));
                     self.emit_compacted_event(&cp).await;
                 }
                 let retry_projected = self.project_current().await?;
@@ -1521,12 +1577,15 @@ impl TurnRunner {
             })
             .await?;
 
-        Ok(outcome)
+        Ok((outcome, compaction_usage))
     }
 
     async fn project_current(&self) -> Result<crate::context::ProjectedContext, CoreError> {
         let mode = self.pipeline.policy.read().await.mode();
-        let projection = effective_projection_for_mode(&self.config.projection, mode);
+        let live_thinking = self.thinking.read().await.clone();
+        let mut base_proj = self.config.projection.clone();
+        base_proj.thinking = live_thinking;
+        let projection = effective_projection_for_mode(&base_proj, mode);
         self.journal
             .with_state(|state| {
                 ContextProjector::project(
@@ -1657,10 +1716,50 @@ impl TurnRunner {
         }
     }
 
+    async fn try_micro_compact(&self) -> Result<Option<SessionEntry>, CoreError> {
+        let Some(plan) = self
+            .journal
+            .with_state(|state| plan_micro_compaction(state, MIN_KEEP_RECENT_TOOL_STEPS))
+            .await?
+        else {
+            return Ok(None);
+        };
+
+        let entry = self
+            .journal
+            .append_payload(EntryPayload::ToolResultsPruned {
+                covers_up_to: plan.covers_up_to,
+                pruned_count: plan.pruned_count,
+                saved_bytes: plan.saved_bytes,
+            })
+            .await?;
+        Ok(Some(entry))
+    }
+
+    async fn emit_pruned_event(&self, entry: &SessionEntry) {
+        if let EntryPayload::ToolResultsPruned {
+            covers_up_to,
+            pruned_count,
+            saved_bytes,
+        } = entry.payload
+        {
+            let _ = self
+                .event_tx
+                .send(AgentEvent::ContextPruned {
+                    covers_up_to,
+                    pruned_count,
+                    saved_bytes,
+                })
+                .await;
+        }
+    }
+
     async fn compact_active_branch(
         &self,
         instructions: Option<String>,
         mode: CompactionMode,
+        allow_cache_warm: bool,
+        emergency_deterministic_fallback: bool,
     ) -> Result<Option<SessionEntry>, CoreError> {
         let Some(plan) = self
             .journal
@@ -1677,19 +1776,47 @@ impl TurnRunner {
             return Ok(None);
         };
 
-        let result = self
+        let cached_prefix = if allow_cache_warm && self.config.projection.enable_prompt_cache {
+            self.build_compaction_cache_prefix(&plan.entries_to_compact)
+                .await
+        } else {
+            None
+        };
+
+        let target_max_tokens = (self.config.budget.effective_input_limit() / 4).clamp(256, 8_192);
+        let compaction_req = CompactionRequest {
+            session_id: self.journal.session_id,
+            model: plan.model,
+            entries: plan.entries_to_compact,
+            instructions,
+            target_max_tokens,
+            cached_prefix,
+        };
+
+        let result = match self
             .compactor
-            .compact(
-                CompactionRequest {
-                    session_id: self.journal.session_id,
-                    model: plan.model,
-                    entries: plan.entries_to_compact,
-                    instructions,
-                    target_max_tokens: self.config.budget.effective_input_limit() / 4,
-                },
-                self.cancel.clone(),
-            )
-            .await?;
+            .compact(compaction_req.clone(), self.cancel.clone())
+            .await
+        {
+            Ok(res) => res,
+            Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
+            Err(err) if emergency_deterministic_fallback => {
+                tracing::warn!(
+                    error = %err,
+                    "emergency model compaction failed; falling back to DeterministicCompactor"
+                );
+                DeterministicCompactor
+                    .compact(
+                        CompactionRequest {
+                            cached_prefix: None,
+                            ..compaction_req
+                        },
+                        self.cancel.clone(),
+                    )
+                    .await?
+            }
+            Err(err) => return Err(err),
+        };
 
         if self.cancel.is_cancelled() {
             return Err(CoreError::Cancelled);
@@ -1701,10 +1828,53 @@ impl TurnRunner {
                 covers_up_to: plan.covers_up_to,
                 original_entry_count: plan.original_entry_count,
                 estimated_tokens: result.estimated_tokens,
+                usage: result.usage,
             })
             .await?;
 
         Ok(Some(entry))
+    }
+
+    async fn build_compaction_cache_prefix(
+        &self,
+        entries: &[SessionEntry],
+    ) -> Option<CompactionCachePrefix> {
+        let messages = project_messages_slice(entries);
+        if messages.is_empty() {
+            return None;
+        }
+        let mode = self.pipeline.policy.read().await.mode();
+        let proj = effective_projection_for_mode(&self.config.projection, mode);
+        let mut system_prompt = proj
+            .system_prompt_override
+            .clone()
+            .or(self
+                .journal
+                .with_state(|s| s.system_prompt().map(str::to_owned))
+                .await)
+            .unwrap_or_default();
+        if let Some(extra) = proj
+            .system_prompt_suffix
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !system_prompt.is_empty() {
+                system_prompt.push_str("\n\n");
+            }
+            system_prompt.push_str(extra);
+        }
+        let cache_key = proj
+            .cache_key
+            .or_else(|| Some(format!("medal-session-{}", self.journal.session_id)));
+
+        Some(CompactionCachePrefix {
+            system_prompt,
+            tools: self.pipeline.registry.specs(),
+            messages,
+            cache_ttl: proj.cache_ttl,
+            cache_key,
+        })
     }
 
     async fn emit_compacted_event(&self, entry: &SessionEntry) {
@@ -1816,6 +1986,20 @@ fn effective_projection_for_mode(base: &ProjectionConfig, mode: PolicyMode) -> P
     cfg
 }
 
+const MIN_KEEP_RECENT_TOOL_STEPS: usize = 2;
+
+const fn checkpoint_usage(entry: &SessionEntry) -> TokenUsage {
+    match entry.payload {
+        EntryPayload::CompactionCheckpoint { usage, .. } => usage,
+        _ => TokenUsage {
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+        },
+    }
+}
+
 const fn is_conversational(payload: &EntryPayload) -> bool {
     matches!(
         payload,
@@ -1826,20 +2010,38 @@ const fn is_conversational(payload: &EntryPayload) -> bool {
 }
 
 fn find_safe_proactive_cut(active_tail: &[&SessionEntry], turn_start: EntryId) -> Option<usize> {
-    // Steer 同样写入 UserMessage，必须用本轮初始请求的 ID 界定完整尾部。
+    // 1. 优先跨轮切割：Steer 同样写入 UserMessage，必须用本轮初始请求 ID 界定完整尾部。
     let cut = active_tail.iter().position(|e| e.id == turn_start)?;
-    let previous = active_tail[..cut]
+    if let Some(previous) = active_tail[..cut]
         .iter()
         .rev()
-        .find(|e| is_conversational(&e.payload))?;
-    if let EntryPayload::AssistantMessage { content, .. } = &previous.payload
-        && content
-            .iter()
-            .any(|b| matches!(b, ContentBlock::ToolUse { .. }))
+        .find(|e| is_conversational(&e.payload))
     {
-        return None;
+        if let EntryPayload::AssistantMessage { content, .. } = &previous.payload
+            && content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::ToolUse { .. }))
+        {
+            return None;
+        }
+        return Some(cut);
     }
-    Some(cut)
+
+    // 2. 长单轮步边界切割（Turn 1 或紧接上次压缩后的长多步工具循环）：
+    //    至少累积 3 批完整 ToolResults 时，保留最近 2 批工作记忆，将更早步骤压入检查点。
+    let tool_result_positions: Vec<usize> = active_tail
+        .iter()
+        .enumerate()
+        .skip(cut)
+        .filter_map(|(idx, e)| matches!(e.payload, EntryPayload::ToolResults { .. }).then_some(idx))
+        .collect();
+    if tool_result_positions.len() > MIN_KEEP_RECENT_TOOL_STEPS {
+        let cutoff_idx =
+            tool_result_positions[tool_result_positions.len() - MIN_KEEP_RECENT_TOOL_STEPS - 1];
+        return Some(cutoff_idx + 1);
+    }
+
+    None
 }
 
 fn plan_compaction(
