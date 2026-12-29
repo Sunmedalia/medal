@@ -97,11 +97,11 @@ resolve_latest_tag() {
 verify_sha256() {
   file_path="$1"
   checksum_file="$2"
-  archive_name="$3"
+  asset_name="$3"
 
-  expected="$(awk -v name="$archive_name" '$2 == name || $2 == ("*" name) { print $1; exit }' "$checksum_file")"
+  expected="$(awk -v name="$asset_name" '$2 == name || $2 == ("*" name) { print $1; exit }' "$checksum_file")"
   if [ -z "$expected" ]; then
-    printf 'error: checksum entry not found for %s\n' "$archive_name" >&2
+    printf 'error: checksum entry not found for %s\n' "$asset_name" >&2
     exit 1
   fi
 
@@ -117,13 +117,12 @@ verify_sha256() {
   fi
 
   if [ "$actual" != "$expected" ]; then
-    printf 'error: SHA-256 mismatch for %s\n  expected: %s\n  actual:   %s\n' "$archive_name" "$expected" "$actual" >&2
+    printf 'error: SHA-256 mismatch for %s\n  expected: %s\n  actual:   %s\n' "$asset_name" "$expected" "$actual" >&2
     exit 1
   fi
 }
 
 need_cmd uname
-need_cmd tar
 need_cmd mktemp
 need_cmd awk
 
@@ -133,17 +132,11 @@ case "${OS}:${ARCH}" in
   Darwin:arm64|Darwin:aarch64)
     TARGET="aarch64-apple-darwin"
     ;;
-  Darwin:x86_64)
-    TARGET="x86_64-apple-darwin"
-    ;;
   Linux:x86_64|Linux:amd64)
     TARGET="x86_64-unknown-linux-gnu"
     ;;
-  Linux:aarch64|Linux:arm64)
-    TARGET="aarch64-unknown-linux-gnu"
-    ;;
   *)
-    printf 'error: unsupported platform %s/%s\n' "$OS" "$ARCH" >&2
+    printf 'error: unsupported platform %s/%s (prebuilt binaries target Linux x86_64 and macOS ARM64)\n' "$OS" "$ARCH" >&2
     printf 'You can build from source instead:\n  cargo install --git https://github.com/%s medal-cli\n' "$REPO" >&2
     exit 1
     ;;
@@ -158,29 +151,18 @@ else
   esac
 fi
 
-ARCHIVE="medal-${TAG}-${TARGET}.tar.gz"
+ASSET="medal-${TAG}-${TARGET}"
 BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
 TMP_DIR="$(mktemp -d)"
 
 printf '==> Installing medal %s (%s)\n' "$TAG" "$TARGET"
-download_file "${BASE_URL}/${ARCHIVE}" "${TMP_DIR}/${ARCHIVE}"
+download_file "${BASE_URL}/${ASSET}" "${TMP_DIR}/${ASSET}"
 download_file "${BASE_URL}/SHA256SUMS.txt" "${TMP_DIR}/SHA256SUMS.txt"
-verify_sha256 "${TMP_DIR}/${ARCHIVE}" "${TMP_DIR}/SHA256SUMS.txt" "$ARCHIVE"
-
-tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${TMP_DIR}"
-
-if [ -f "${TMP_DIR}/medal" ]; then
-  BIN_SRC="${TMP_DIR}/medal"
-elif [ -f "${TMP_DIR}/medal-${TAG}-${TARGET}/medal" ]; then
-  BIN_SRC="${TMP_DIR}/medal-${TAG}-${TARGET}/medal"
-else
-  printf 'error: extracted archive did not contain medal binary\n' >&2
-  exit 1
-fi
+verify_sha256 "${TMP_DIR}/${ASSET}" "${TMP_DIR}/SHA256SUMS.txt" "$ASSET"
 
 mkdir -p "$INSTALL_DIR"
 TMP_DST="${INSTALL_DIR}/.medal.tmp.$$"
-cp "$BIN_SRC" "$TMP_DST"
+cp "${TMP_DIR}/${ASSET}" "$TMP_DST"
 chmod 755 "$TMP_DST"
 mv -f "$TMP_DST" "${INSTALL_DIR}/medal"
 

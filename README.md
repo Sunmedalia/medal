@@ -65,13 +65,13 @@
 
 ## 一键安装与构建
 
-### 预编译二进制一键安装（macOS & Linux）
+### 预编译二进制一键安装（Linux x64 & macOS ARM64）
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Sunmedalia/medal/main/install.sh | sh
 ```
 
-脚本会自动识别系统架构、下载对应 Release 压缩包，并校验 `SHA256SUMS.txt` 后原子安装至 `~/.local/bin/medal`。支持指定版本与自定义安装目录：
+脚本会自动识别系统架构、下载对应预编译二进制并校验 `SHA256SUMS.txt` 后原子安装至 `~/.local/bin/medal`。支持指定版本与自定义安装目录：
 
 ```bash
 # 安装指定版本或自定义目录
@@ -82,14 +82,12 @@ curl -fsSL https://raw.githubusercontent.com/Sunmedalia/medal/main/install.sh | 
 <details>
 <summary>支持的目标平台矩阵（随 GitHub Release 自动发布）</summary>
 
-| 平台 | 架构 | Target Triple | 压缩包产物 |
+| 平台 | 架构 | Target Triple | 发布产物 |
 | :--- | :--- | :--- | :--- |
-| **macOS** | Apple Silicon (`arm64`) | `aarch64-apple-darwin` | `medal-<tag>-aarch64-apple-darwin.tar.gz` |
-| **macOS** | Intel (`x86_64`) | `x86_64-apple-darwin` | `medal-<tag>-x86_64-apple-darwin.tar.gz` |
-| **Linux** | `x86_64` / `amd64` | `x86_64-unknown-linux-gnu` | `medal-<tag>-x86_64-unknown-linux-gnu.tar.gz` |
-| **Linux** | ARM64 (`aarch64`) | `aarch64-unknown-linux-gnu` | `medal-<tag>-aarch64-unknown-linux-gnu.tar.gz` |
+| **macOS** | Apple Silicon (`arm64`) | `aarch64-apple-darwin` | `medal-<tag>-aarch64-apple-darwin` |
+| **Linux** | `x86_64` / `amd64` | `x86_64-unknown-linux-gnu` | `medal-<tag>-x86_64-unknown-linux-gnu` |
 
-所有构建产物均附带 `SHA256SUMS.txt`，可在下载目录执行 `sha256sum -c SHA256SUMS.txt`（macOS 使用 `shasum -a 256 -c SHA256SUMS.txt`）手工核验。
+所有发布产物均附带 `SHA256SUMS.txt`，可在下载目录执行 `sha256sum -c SHA256SUMS.txt`（macOS 使用 `shasum -a 256 -c SHA256SUMS.txt`）手工核验。
 
 </details>
 
