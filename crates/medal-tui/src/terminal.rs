@@ -45,14 +45,18 @@ fn install_panic_restore_hook() {
 
 fn restore_terminal_best_effort() {
     let mut stdout = io::stdout();
+    let mut needs_flush = false;
     if MOUSE_CAPTURE_ACTIVE.swap(false, Ordering::SeqCst) {
         let _ = queue!(stdout, DisableMouseCapture);
+        needs_flush = true;
     }
     if KEYBOARD_ENHANCED.swap(false, Ordering::SeqCst) {
         let _ = queue!(stdout, PopKeyboardEnhancementFlags);
+        needs_flush = true;
     }
     if ALT_SCREEN_ACTIVE.swap(false, Ordering::SeqCst) {
         let _ = queue!(stdout, LeaveAlternateScreen);
+        needs_flush = true;
     }
     if RAW_MODE_ACTIVE.swap(false, Ordering::SeqCst) {
         let _ = queue!(
@@ -64,6 +68,8 @@ fn restore_terminal_best_effort() {
         );
         let _ = stdout.flush();
         let _ = disable_raw_mode();
+    } else if needs_flush {
+        let _ = stdout.flush();
     }
 }
 
@@ -268,11 +274,15 @@ impl<W: Write> TerminalSurface for CrosstermSurface<W> {
     }
 
     fn leave_alt_screen(&mut self) -> Result<(), TuiError> {
-        if MOUSE_CAPTURE_ACTIVE.swap(false, Ordering::SeqCst) {
+        let had_mouse = MOUSE_CAPTURE_ACTIVE.load(Ordering::SeqCst);
+        if had_mouse {
             queue!(self.out, DisableMouseCapture)?;
         }
         queue!(self.out, LeaveAlternateScreen)?;
         self.out.flush()?;
+        if had_mouse {
+            MOUSE_CAPTURE_ACTIVE.store(false, Ordering::SeqCst);
+        }
         ALT_SCREEN_ACTIVE.store(false, Ordering::SeqCst);
         Ok(())
     }
@@ -755,6 +765,7 @@ impl<S: TerminalSurface> InlineTerminal<S> {
         self.surface.begin_sync()?;
         let res = (|| -> Result<(), TuiError> {
             let size = self.surface.size()?;
+            self.screen_size = size;
             let area = Rect::new(0, 0, size.width, size.height);
             let mut next = Buffer::empty(area);
             let cursor = render_fn(area, &mut next);
@@ -797,6 +808,9 @@ impl<S: TerminalSurface> InlineTerminal<S> {
     pub fn finish_inline(&mut self) -> Result<(), TuiError> {
         if self.alt_screen {
             self.leave_alt_screen()?;
+        }
+        if let Ok(size) = self.surface.size() {
+            self.screen_size = size;
         }
         self.surface.begin_sync()?;
         let end_y = self

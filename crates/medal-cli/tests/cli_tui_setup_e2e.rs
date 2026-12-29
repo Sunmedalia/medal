@@ -576,6 +576,68 @@ async fn login_persists_provider_and_model_for_cold_restart_reuse() -> TestResul
         reload_cold_from_disk(ws_str, &ctrl)?.model_id,
         "deepseek-flash"
     );
+
+    verify_gateway_isolation_logout_parse_and_ephemeral(ws_str, &mut ctrl, &mut sink).await?;
     let _ = ctrl.wired.handle.shutdown().await;
+    Ok(())
+}
+
+async fn verify_gateway_isolation_logout_parse_and_ephemeral<S: medal_cli::render::CommandSink>(
+    ws_str: &str,
+    ctrl: &mut SessionController,
+    sink: &mut S,
+) -> TestResult {
+    // Passing <provider>/<model> to `/model` works and never hijacks builtin bare `deepseek-flash`
+    ctrl.execute_slash("model", "my-gateway/qwen3-coder", sink)
+        .await?;
+    assert_eq!(ctrl.cfg.catalog_entry.provider_id, "my-gateway");
+    assert_eq!(ctrl.cfg.model_id, "qwen3-coder");
+    ctrl.execute_slash("model", "my-gateway/deepseek-flash", sink)
+        .await?;
+    assert_eq!(ctrl.cfg.catalog_entry.provider_id, "my-gateway");
+    let after_gw_ds = reload_cold_from_disk(ws_str, ctrl)?;
+    assert_eq!(after_gw_ds.catalog_entry.provider_id, "my-gateway");
+    assert!(
+        after_gw_ds
+            .catalog_entry
+            .base_url
+            .as_deref()
+            .is_some_and(|u| u.contains("gateway.invalid"))
+    );
+
+    // Switching bare builtin `deepseek-flash` still routes to builtin `deepseek`
+    ctrl.execute_slash("model", "deepseek-flash", sink).await?;
+    assert_eq!(ctrl.cfg.catalog_entry.provider_id, "deepseek");
+
+    // `/logout` clears persisted default when logging out active provider
+    assert!(ctrl.remove_provider_auth("deepseek").await?);
+    let after_logout = reload_cold_from_disk(ws_str, ctrl)?;
+    assert_ne!(after_logout.catalog_entry.provider_id, "deepseek");
+
+    // Invalid `/statusbar` subcommand returns Parse error
+    let sb_err = ctrl.execute_slash("statusbar", "bogus", sink).await;
+    assert!(matches!(sb_err, Err(medal_cli::error::CliError::Parse(_))));
+
+    // `--fullscreen` conflicts with `--no-tui`
+    assert!(Cli::try_parse_from(["medal", "--fullscreen", "--no-tui"]).is_err());
+
+    // `--ephemeral` must not persist default model changes to global config.toml
+    save_toml_file(
+        &ctrl.global_config_path,
+        &FileConfig {
+            provider: Some("my-gateway".to_owned()),
+            model: Some("qwen3-coder".to_owned()),
+            ..FileConfig::default()
+        },
+    )?;
+    ctrl.cfg.ephemeral = true;
+    ctrl.execute_slash("model", "my-gateway/deepseek-flash", sink)
+        .await?;
+    assert_eq!(ctrl.cfg.model_id, "deepseek-flash");
+    let (saved_after_eph, _) = load_toml_file_lenient(&ctrl.global_config_path);
+    assert_eq!(
+        saved_after_eph.and_then(|c| c.model).as_deref(),
+        Some("qwen3-coder")
+    );
     Ok(())
 }

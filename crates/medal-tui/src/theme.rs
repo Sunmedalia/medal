@@ -258,7 +258,7 @@ impl ThemePalette {
             code_number: fg(Color::Yellow),
             code_type: fg(Color::Cyan),
             code_gutter: dim,
-            code_fn: fg(Color::Blue),
+            code_fn: fg_bold(Color::Blue),
             code_attr: fg(Color::Yellow),
             quote: fg(Color::Gray).add_modifier(Modifier::ITALIC),
             callout_note: cyan_bold,

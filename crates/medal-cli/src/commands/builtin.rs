@@ -1643,12 +1643,20 @@ fn handle_statusbar_cmd<S: CommandSink>(
 ) -> Result<CommandAction, CliError> {
     match arg.map(str::to_ascii_lowercase).as_deref() {
         None | Some("edit") => Ok(CommandAction::OpenStatusBar),
-        Some(other) => {
+        Some("reset") => {
+            ctx.renderer
+                .write_notice("/statusbar reset is available interactively inside the rich TUI.")?;
+            Ok(CommandAction::Continue)
+        }
+        Some(other) if medal_tui::StatusBarPreset::parse(other).is_some() => {
             ctx.renderer.write_notice(&format!(
                 "/statusbar preset '{other}' can be applied and customized interactively inside the rich TUI."
             ))?;
             Ok(CommandAction::Continue)
         }
+        Some(other) => Err(CliError::Parse(format!(
+            "unknown /statusbar option '{other}'; expected edit, balanced, rich, minimal, compact, or reset"
+        ))),
     }
 }
 
@@ -1705,11 +1713,19 @@ pub fn format_config_report(cfg: &ResolvedConfig) -> String {
         cfg.max_tokens
     );
     let _ = writeln!(out, "  max_turn_steps:     {}", cfg.max_turn_steps);
-    let _ = write!(
+    let _ = writeln!(
         out,
         "  memory_files:       {} loaded (enabled={})",
         cfg.memory_files.len(),
         cfg.load_project_memory
+    );
+    let _ = write!(
+        out,
+        "  tui:                fullscreen={}, mouse_scroll={}, line_numbers={}, status_bar={:?}",
+        cfg.tui.fullscreen,
+        cfg.tui.mouse_scroll,
+        cfg.tui.markdown_line_numbers,
+        cfg.tui.status_bar.layout
     );
     out
 }

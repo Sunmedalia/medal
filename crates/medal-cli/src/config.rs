@@ -355,7 +355,16 @@ pub fn save_toml_file(path: &Path, cfg: &FileConfig) -> Result<(), CliError> {
 pub(crate) fn edit_config_field(
     path: &Path,
     key: &str,
-    model_id: Option<&str>,
+    subkey: Option<&str>,
+    cfg: &FileConfig,
+) -> Result<FileConfig, CliError> {
+    edit_config_fields(path, &[(key, subkey)], cfg)
+}
+
+/// 在单个原子写盘周期内批量更新或移除多个配置字段，避免拆写产生半截状态。
+pub(crate) fn edit_config_fields(
+    path: &Path,
+    edits: &[(&str, Option<&str>)],
     cfg: &FileConfig,
 ) -> Result<FileConfig, CliError> {
     use toml_edit::DocumentMut;
@@ -371,18 +380,34 @@ pub(crate) fn edit_config_field(
         .map_err(|e| CliError::Parse(e.to_string()))?
         .parse::<DocumentMut>()
         .map_err(|e| CliError::Parse(e.to_string()))?;
-    if let Some(id) = model_id {
-        if !doc.contains_key(key) {
-            doc[key] = toml_edit::Item::Table(toml_edit::Table::new());
+    for &(key, subkey) in edits {
+        if let Some(sub) = subkey {
+            let next_val = updated
+                .get(key)
+                .and_then(|item| item.as_table_like())
+                .and_then(|t| t.get(sub))
+                .cloned();
+            match next_val {
+                Some(val) => {
+                    if !doc.contains_key(key) {
+                        doc[key] = toml_edit::Item::Table(toml_edit::Table::new());
+                    }
+                    let table = doc[key].as_table_like_mut().ok_or_else(|| {
+                        CliError::Parse(format!("expected a '{key}' table in {}", path.display()))
+                    })?;
+                    table.insert(sub, val);
+                }
+                None => {
+                    if let Some(table) = doc.get_mut(key).and_then(|i| i.as_table_like_mut()) {
+                        table.remove(sub);
+                    }
+                }
+            }
+        } else if let Some(value) = updated.get(key) {
+            doc[key] = value.clone();
+        } else {
+            doc.remove(key);
         }
-        let table = doc[key]
-            .as_table_like_mut()
-            .ok_or_else(|| CliError::Parse("expected a models table".into()))?;
-        table.insert(id, updated[key][id].clone());
-    } else if let Some(value) = updated.get(key) {
-        doc[key] = value.clone();
-    } else {
-        doc.remove(key);
     }
     let body = doc.to_string();
     let parsed = toml::from_str(&body).map_err(|e| CliError::Parse(e.to_string()))?;
@@ -621,18 +646,77 @@ fn resolve_model_entry(
     auth: &AuthStore,
     env_lookup: &impl Fn(&str) -> Option<String>,
 ) -> (String, CatalogModelEntry, Option<CustomModelConfig>) {
-    let (provider_hint, explicit_model) = if cli.model.is_some() || cli.provider.is_some() {
-        (cli.provider.clone(), cli.model.clone())
-    } else if proj.model.is_some() || proj.provider.is_some() {
-        (proj.provider.clone(), proj.model.clone())
-    } else if glob.model.is_some() || glob.provider.is_some() {
-        (glob.provider.clone(), glob.model.clone())
-    } else if has_anthropic_default_credential(auth, env_lookup) {
-        (None, None)
-    } else if let Some((p, m)) = pick_configured_auth_default(auth, catalog, proj, glob) {
-        (Some(p), Some(m))
+    let model_layer = if let Some(ref m) = cli.model {
+        Some((0u8, m.clone()))
+    } else if let Some(ref m) = proj.model {
+        Some((1u8, m.clone()))
     } else {
-        (None, None)
+        glob.model.as_ref().map(|m| (2u8, m.clone()))
+    };
+    let provider_layer = if let Some(ref p) = cli.provider {
+        Some((0u8, p.clone()))
+    } else if let Some(ref p) = proj.provider {
+        Some((1u8, p.clone()))
+    } else {
+        glob.provider.as_ref().map(|p| (2u8, p.clone()))
+    };
+
+    let (provider_hint, explicit_model) = match (model_layer, provider_layer) {
+        (None, None) => {
+            if has_anthropic_default_credential(auth, env_lookup) {
+                (None, None)
+            } else if let Some((p, m)) = pick_configured_auth_default(auth, catalog, proj, glob) {
+                (Some(p), Some(m))
+            } else {
+                (None, None)
+            }
+        }
+        (None, Some((_, p))) => (Some(p), None),
+        (Some((_, m)), None) => (None, Some(m)),
+        (Some((ml, m)), Some((pl, p))) => match ml.cmp(&pl) {
+            std::cmp::Ordering::Equal => (Some(p), Some(m)),
+            std::cmp::Ordering::Greater => {
+                let pid = normalize_provider_id(&p);
+                let lower_provider = if ml == 1 {
+                    proj.provider.as_deref()
+                } else {
+                    glob.provider.as_deref()
+                };
+                let same_layer_provider =
+                    lower_provider.map(normalize_provider_id).as_deref() == Some(pid.as_str());
+                let custom_matches = proj
+                    .models
+                    .get(&m)
+                    .or_else(|| glob.models.get(&m))
+                    .is_some_and(|c| c.matches_provider(Some(&pid)));
+                let keep_lower_model = same_layer_provider
+                    || custom_matches
+                    || catalog.lookup(Some(&pid), &m).is_some();
+                (Some(p), keep_lower_model.then_some(m))
+            }
+            std::cmp::Ordering::Less => {
+                // 模型在更高层级指定（如 `medal -c` / `--model`）：仅当模型明显属于其他知名提供商时才剥离低层 provider。
+                let pid = normalize_provider_id(&p);
+                let custom_maps_to_p = proj
+                    .models
+                    .get(&m)
+                    .or_else(|| glob.models.get(&m))
+                    .is_some_and(|c| c.provider.is_some() && c.matches_provider(Some(&pid)));
+                let lower_same_model = (ml < 1 && proj.model.as_deref() == Some(m.as_str()))
+                    || glob.model.as_deref() == Some(m.as_str());
+                let belongs_elsewhere = !custom_maps_to_p
+                    && !lower_same_model
+                    && (catalog
+                        .lookup(None, &m)
+                        .is_some_and(|e| normalize_provider_id(&e.provider_id) != pid)
+                        || matches!(
+                            infer_provider_from_model(&m).as_str(),
+                            "anthropic" | "openai" | "deepseek"
+                        ) && infer_provider_from_model(&m) != pid);
+                let hint = (!belongs_elsewhere).then_some(p);
+                (hint, Some(m))
+            }
+        },
     };
 
     let model_id = explicit_model.unwrap_or_else(|| {
@@ -714,7 +798,12 @@ fn pick_configured_auth_default(
         }
     }
     for (pid, cred) in &auth.providers {
-        if cred.key().trim().is_empty() && cred.base_url().is_none() {
+        let key_empty = cred.key().trim().is_empty();
+        if key_empty
+            && (cred.base_url().is_none()
+                || pid == "anthropic"
+                || cred.protocol() == Some(WireProtocol::AnthropicMessages))
+        {
             continue;
         }
         if let Some(model) = default_model_for_provider(pid, catalog, proj, glob) {
@@ -1667,5 +1756,99 @@ mod tests {
         .unwrap();
         assert_eq!(switched.catalog_entry.provider_id, "openai");
         assert_eq!(switched.api_key.as_deref(), Some("sk-openai-env"));
+    }
+
+    #[test]
+    fn resolves_cli_model_env_provider_auth_skip_and_preserves_tui_comments() {
+        let mut auth = AuthStore::new();
+        auth.insert(
+            "anthropic",
+            crate::auth::StoredCredential::ApiKey {
+                key: "   ".to_owned(),
+                base_url: Some("https://proxy.example/anthropic".to_owned()),
+                protocol: Some(WireProtocol::AnthropicMessages),
+            },
+        );
+        let catalog = ModelCatalog::builtin();
+        assert_eq!(
+            pick_configured_auth_default(
+                &auth,
+                &catalog,
+                &FileConfig::default(),
+                &FileConfig::default()
+            ),
+            None
+        );
+
+        let mut custom_glob = FileConfig {
+            provider: Some("my-gw".to_owned()),
+            model: Some("custom-chat".to_owned()),
+            ..FileConfig::default()
+        };
+        custom_glob.models.insert(
+            "custom-chat".to_owned(),
+            CustomModelConfig {
+                provider: Some("my-gw".to_owned()),
+                protocol: Some(WireProtocol::OpenAiChat),
+                base_url: Some("https://gw.example/v1".to_owned()),
+                ..CustomModelConfig::default()
+            },
+        );
+        let cli_model = Cli::parse_from(["medal", "--model", "custom-chat"]);
+        let resolved_custom = resolve_config_with_auth(
+            &cli_model,
+            Some(custom_glob),
+            None,
+            &catalog,
+            false,
+            &auth,
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(resolved_custom.catalog_entry.provider_id, "my-gw");
+        assert_eq!(resolved_custom.model_id, "custom-chat");
+
+        let glob_ds = FileConfig {
+            provider: Some("deepseek".to_owned()),
+            model: Some("deepseek-reasoner".to_owned()),
+            ..FileConfig::default()
+        };
+        let env_map = HashMap::from([
+            ("MEDAL_PROVIDER", "deepseek"),
+            ("DEEPSEEK_API_KEY", "sk-ds-env"),
+        ]);
+        let bare_cli = Cli::parse_from(["medal"]);
+        let env_ds = resolve_config_with_auth(
+            &bare_cli,
+            Some(glob_ds),
+            None,
+            &catalog,
+            false,
+            &AuthStore::default(),
+            |k| env_map.get(k).map(|v| (*v).to_owned()),
+        )
+        .unwrap();
+        assert_eq!(env_ds.catalog_entry.provider_id, "deepseek");
+        assert_eq!(env_ds.model_id, "deepseek-reasoner");
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[tui]\n# keep sibling tui comment\nmouse_scroll = true\n",
+        )
+        .unwrap();
+        let next = FileConfig {
+            tui: Some(TuiFileConfig {
+                fullscreen: Some(true),
+                ..TuiFileConfig::default()
+            }),
+            ..FileConfig::default()
+        };
+        edit_config_field(&path, "tui", Some("fullscreen"), &next).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("# keep sibling tui comment"));
+        assert!(raw.contains("mouse_scroll = true"));
+        assert!(raw.contains("fullscreen = true"));
     }
 }

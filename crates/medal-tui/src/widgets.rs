@@ -141,10 +141,8 @@ fn footer_height(state: &TuiState) -> u16 {
     )
 }
 
-pub(crate) fn build_streaming_tail_lines(state: &TuiState, width: u16) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
+pub(crate) fn push_streaming_thinking_lines(state: &TuiState, lines: &mut Vec<Line<'static>>) {
     let theme = &state.theme;
-
     if !state.turn.thinking_buf.is_empty() {
         let line_count = state.turn.thinking_buf.lines().count().max(1);
         if state.show_live_thinking {
@@ -167,13 +165,10 @@ pub(crate) fn build_streaming_tail_lines(state: &TuiState, width: u16) -> Vec<Li
             )));
         }
     }
+}
 
-    let md_tail = state
-        .turn
-        .markdown
-        .active_tail_lines_with_opts(width, theme, state.md_opts());
-    lines.extend(md_tail);
-
+pub(crate) fn push_streaming_tools_lines(state: &TuiState, lines: &mut Vec<Line<'static>>) {
+    let theme = &state.theme;
     let spinner =
         SPINNER_FRAMES[usize::try_from(state.tick_count).unwrap_or(0) % SPINNER_FRAMES.len()];
     if state.turn.active_tools.len() > 1 {
@@ -203,6 +198,21 @@ pub(crate) fn build_streaming_tail_lines(state: &TuiState, width: u16) -> Vec<Li
             ]));
         }
     }
+}
+
+pub(crate) fn build_streaming_tail_lines(state: &TuiState, width: u16) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let theme = &state.theme;
+
+    push_streaming_thinking_lines(state, &mut lines);
+
+    let md_tail = state
+        .turn
+        .markdown
+        .active_tail_lines_with_opts(width, theme, state.md_opts());
+    lines.extend(md_tail);
+
+    push_streaming_tools_lines(state, &mut lines);
 
     lines
 }

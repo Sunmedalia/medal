@@ -9,6 +9,7 @@ use ratatui::widgets::Widget;
 use serde::{Deserialize, Serialize};
 
 use crate::theme::ThemePalette;
+use crate::transcript::allocate_stacked_cells;
 use crate::wrap::{display_width, truncate_line_to_width, truncate_str_to_width};
 
 /// 状态栏行数布局模式。
@@ -227,7 +228,7 @@ impl StatusBarConfig {
                     StatusItemKind::Git,
                     StatusItemKind::Session,
                 ],
-                second_right: vec![StatusItemKind::ScreenMode, StatusItemKind::Help],
+                second_right: vec![StatusItemKind::ScreenMode],
                 context_style: ContextChartStyle::Bar,
                 context_bar_width: 8,
                 context_show_tokens: false,
@@ -253,7 +254,7 @@ impl StatusBarConfig {
                     StatusItemKind::Git,
                     StatusItemKind::Session,
                 ],
-                second_right: vec![StatusItemKind::ScreenMode, StatusItemKind::Help],
+                second_right: vec![StatusItemKind::ScreenMode],
                 context_style: ContextChartStyle::Bar,
                 context_bar_width: 10,
                 context_show_tokens: true,
@@ -362,11 +363,14 @@ pub fn desired_status_bar_height(
     ctrl_c_armed: bool,
     esc_armed: bool,
 ) -> u16 {
-    if has_overlay || !cfg.enabled {
+    if has_overlay {
         return 0;
     }
     if ctrl_c_armed || esc_armed {
         return 1;
+    }
+    if !cfg.enabled {
+        return 0;
     }
     match cfg.layout {
         StatusBarLayout::SingleLine => 1,
@@ -382,7 +386,7 @@ pub fn render_status_bar(
     buf: &mut Buffer,
     theme: &ThemePalette,
 ) {
-    if area.width == 0 || area.height == 0 || !cfg.enabled {
+    if area.width == 0 || area.height == 0 {
         return;
     }
     if view.ctrl_c_armed || view.esc_armed {
@@ -393,6 +397,9 @@ pub fn render_status_bar(
         };
         truncate_line_to_width(&Line::from(Span::styled(msg, theme.warn)), area.width)
             .render(Rect::new(area.x, area.y, area.width, 1), buf);
+        return;
+    }
+    if !cfg.enabled {
         return;
     }
 
@@ -432,6 +439,12 @@ pub fn render_status_bar_preview(
     if area.width == 0 || area.height == 0 {
         return;
     }
+    if !cfg.enabled {
+        let msg = "  Status bar hidden (toggle Enabled below to show)";
+        truncate_line_to_width(&Line::from(Span::styled(msg, theme.dim)), area.width)
+            .render(Rect::new(area.x, area.y, area.width, 1), buf);
+        return;
+    }
     let sample_usage = if live_view.cumulative_usage.total_input_tokens() == 0
         && live_view.cumulative_usage.output_tokens == 0
     {
@@ -444,26 +457,29 @@ pub fn render_status_bar_preview(
     } else {
         live_view.cumulative_usage
     };
+    let preview_window = if live_view.context_window == 0 {
+        200_000
+    } else {
+        live_view.context_window
+    };
+    let preview_pct = if live_view.context_utilization_percent == 0 {
+        42
+    } else {
+        live_view.context_utilization_percent
+    };
+    let preview_est = if live_view.context_estimated_tokens == 0 {
+        preview_window.saturating_mul(u64::from(preview_pct)) / 100
+    } else {
+        live_view.context_estimated_tokens
+    };
     let preview = StatusBarView {
-        context_utilization_percent: if live_view.context_utilization_percent == 0 {
-            42
-        } else {
-            live_view.context_utilization_percent
-        },
-        context_estimated_tokens: if live_view.context_estimated_tokens == 0 {
-            84_000
-        } else {
-            live_view.context_estimated_tokens
-        },
-        context_window: if live_view.context_window == 0 {
-            200_000
-        } else {
-            live_view.context_window
-        },
+        context_utilization_percent: preview_pct,
+        context_estimated_tokens: preview_est,
+        context_window: preview_window,
         cumulative_usage: sample_usage,
         estimated_cost_usd: live_view
             .estimated_cost_usd
-            .filter(|c| *c > 0.0)
+            .filter(|c| c.is_finite() && *c > 0.0)
             .or(Some(0.042)),
         ctrl_c_armed: false,
         esc_armed: false,
@@ -506,13 +522,15 @@ fn render_status_row(
     is_preview: bool,
 ) {
     let w = usize::from(row_rect.width);
-    let mut left_spans = vec![Span::raw("  ")];
+    let mut left_spans = Vec::new();
     for (idx, kind) in left_kinds
         .iter()
         .filter_map(|&k| format_status_item(k, cfg, view, theme, is_preview))
         .enumerate()
     {
-        if idx > 0 {
+        if idx == 0 {
+            left_spans.push(Span::raw("  "));
+        } else {
             left_spans.push(Span::styled("  ", theme.dim));
         }
         left_spans.extend(kind);
@@ -523,10 +541,10 @@ fn render_status_row(
         .filter_map(|&k| format_status_item(k, cfg, view, theme, is_preview))
         .collect();
 
-    // 窄终端按左侧靠前的次要右项优先退让，保证布局紧凑不挤压核心左侧字段。
+    // 窄终端从右侧低优先级尾项开始退让，保证布局紧凑不挤压核心左侧字段。
     let max_right_budget = w.saturating_sub(14);
-    while right_blocks.len() > 1 && blocks_display_width(&right_blocks) > max_right_budget {
-        right_blocks.remove(0);
+    while !right_blocks.is_empty() && blocks_display_width(&right_blocks) > max_right_budget {
+        right_blocks.pop();
     }
 
     let mut right_spans = Vec::new();
@@ -541,18 +559,25 @@ fn render_status_row(
     }
 
     let right_line = Line::from(right_spans);
-    let right_w = right_line.width();
+    let right_w = line_display_width(&right_line);
     let left_budget = w.saturating_sub(right_w.saturating_add(1));
     let mut line = truncate_line_to_width(
         &Line::from(left_spans),
         u16::try_from(left_budget).unwrap_or(0),
     );
-    let pad = w.saturating_sub(line.width().saturating_add(right_w));
+    let pad = w.saturating_sub(line_display_width(&line).saturating_add(right_w));
     if pad > 0 {
         line.spans.push(Span::raw(" ".repeat(pad)));
     }
     line.spans.extend(right_line.spans);
     truncate_line_to_width(&line, row_rect.width).render(row_rect, buf);
+}
+
+fn line_display_width(line: &Line<'_>) -> usize {
+    line.spans
+        .iter()
+        .map(|s| display_width(s.content.as_ref()))
+        .sum()
 }
 
 fn blocks_display_width(blocks: &[Vec<Span<'static>>]) -> usize {
@@ -626,7 +651,7 @@ fn format_status_item(
         }
         StatusItemKind::Cost => view
             .estimated_cost_usd
-            .filter(|c| *c > 0.0)
+            .filter(|c| c.is_finite() && *c > 0.0)
             .map(|cost| vec![Span::styled(format!("${cost:.3}"), theme.dim)]),
         StatusItemKind::Workspace => Some(vec![Span::styled(
             format!("⌂ {}", truncate_str_to_width(view.workspace_name, 18)),
@@ -704,7 +729,8 @@ pub fn render_context_widget(
         }
         ContextChartStyle::Gauge => {
             let filled = usize::from(clamped) * bar_w / 100;
-            let has_tip = clamped > 0 && filled < bar_w;
+            let rem = (usize::from(clamped) * bar_w) % 100;
+            let has_tip = clamped > 0 && filled < bar_w && (filled == 0 || rem >= 50);
             let empty = bar_w
                 .saturating_sub(filled)
                 .saturating_sub(usize::from(has_tip));
@@ -898,26 +924,7 @@ fn render_token_stacked_bar(
     let cached = usage.cache_read_tokens;
     let uncached_in = usage.input_tokens.saturating_add(usage.cache_write_tokens);
     let out = usage.output_tokens;
-    let sum = cached
-        .saturating_add(uncached_in)
-        .saturating_add(out)
-        .max(1);
-
-    let seg = |val: u64, remain: usize| -> usize {
-        if val == 0 || remain == 0 {
-            return 0;
-        }
-        let w_u64 = u64::try_from(width).unwrap_or(6);
-        let n = val.saturating_mul(w_u64).div_ceil(sum);
-        usize::try_from(n).unwrap_or(remain).clamp(1, remain)
-    };
-    let c_len = seg(cached, width);
-    let i_len = seg(uncached_in, width.saturating_sub(c_len));
-    let mut o_len = seg(out, width.saturating_sub(c_len + i_len));
-    let used = c_len + i_len + o_len;
-    if used < width && out > 0 {
-        o_len += width - used;
-    }
+    let [c_len, i_len, o_len] = allocate_stacked_cells(&[cached, uncached_in, out], width);
 
     let mut spans = Vec::new();
     if c_len > 0 {
@@ -1048,5 +1055,89 @@ mod tests {
             let decoded: StatusBarConfig = serde_json::from_str(&json).unwrap();
             assert_eq!(decoded, cfg);
         }
+    }
+
+    #[test]
+    fn disabled_status_bar_still_shows_double_tap_prompts_and_preview_notice() {
+        let cfg = StatusBarConfig {
+            enabled: false,
+            ..StatusBarConfig::default()
+        };
+        assert_eq!(desired_status_bar_height(&cfg, false, false, false), 0);
+        assert_eq!(desired_status_bar_height(&cfg, false, true, false), 1);
+        assert_eq!(desired_status_bar_height(&cfg, false, false, true), 1);
+
+        let mut view = test_view();
+        view.ctrl_c_armed = true;
+        let ctrl_c = render_row_text(&cfg, &view, 60, 1, false);
+        assert!(ctrl_c[0].contains("Ctrl+C again"), "{ctrl_c:?}");
+
+        view.ctrl_c_armed = false;
+        view.esc_armed = true;
+        let esc = render_row_text(&cfg, &view, 60, 1, false);
+        assert!(esc[0].contains("Esc again"), "{esc:?}");
+
+        let area = Rect::new(0, 0, 72, 1);
+        let mut buf = Buffer::empty(area);
+        render_status_bar_preview(
+            &cfg,
+            &test_view(),
+            area,
+            &mut buf,
+            &ThemePalette::adaptive(false),
+        );
+        let preview: String = (0..area.width)
+            .filter_map(|x| buf.cell((x, 0)).map(ratatui::buffer::Cell::symbol))
+            .collect();
+        assert!(preview.contains("Status bar hidden"), "{preview}");
+    }
+
+    #[test]
+    fn narrow_width_prunes_right_before_left_and_ignores_non_finite_cost() {
+        let cfg = StatusBarConfig {
+            left: vec![StatusItemKind::Workspace],
+            right: vec![
+                StatusItemKind::Context,
+                StatusItemKind::Cost,
+                StatusItemKind::Help,
+            ],
+            ..StatusBarConfig::default()
+        };
+        let mut view = test_view();
+        view.estimated_cost_usd = Some(f64::INFINITY);
+        let row = &render_row_text(&cfg, &view, 32, 1, false)[0];
+        assert!(row.contains("medal"), "{row}");
+        assert!(row.contains("42%"), "{row}");
+        assert!(!row.contains("? help"), "{row}");
+        assert!(!row.contains("inf"), "{row}");
+    }
+
+    #[test]
+    fn high_cache_hit_token_bar_preserves_nonzero_uncached_and_balanced_has_single_help() {
+        let balanced = StatusBarConfig::from_preset(StatusBarPreset::Balanced);
+        let help_count = balanced
+            .left
+            .iter()
+            .chain(balanced.right.iter())
+            .chain(balanced.second_left.iter())
+            .chain(balanced.second_right.iter())
+            .filter(|&&k| k == StatusItemKind::Help)
+            .count();
+        assert_eq!(help_count, 1);
+
+        let bar = render_token_stacked_bar(
+            TokenUsage {
+                input_tokens: 1_000,
+                cache_read_tokens: 95_000,
+                cache_write_tokens: 0,
+                output_tokens: 1_000,
+            },
+            5,
+            &ThemePalette::adaptive(false),
+        );
+        let glyphs: String = bar.iter().map(|s| s.content.as_ref()).collect();
+        assert!(glyphs.contains('▓'), "{glyphs}");
+        assert!(glyphs.contains('█'), "{glyphs}");
+        assert!(glyphs.contains('▒'), "{glyphs}");
     }
 }

@@ -26,7 +26,7 @@ use crate::config::{FileConfig, ResolvedConfig, parse_policy_mode, parse_thinkin
 use crate::controller::SessionController;
 use crate::doctor::StartupIssue;
 use crate::error::CliError;
-use crate::input::{expand_at_mentions, run_local_shell};
+use crate::input::{expand_at_mentions, run_local_shell, run_local_shell_captured};
 use crate::render::{CommandSink, format_policy_mode};
 use crate::tui_ops::{
     self, BackgroundResult, collect_model_options_with_auth, collect_provider_ids,
@@ -419,7 +419,9 @@ async fn handle_agent_event(event: AgentEvent, ctx: &mut BridgeCtx) -> Result<bo
     }
 
     if should_refresh_snap {
-        if let Ok(snap) = ctx.ctrl.wired.handle.snapshot().await {
+        if !(ctx.state.is_busy() || ctx.state.compacting)
+            && let Ok(snap) = ctx.ctrl.wired.handle.snapshot().await
+        {
             ctx.state.apply_tui_event(
                 TuiEvent::SessionUpdated(build_session_info(&ctx.ctrl, &snap)),
                 width,
@@ -596,7 +598,7 @@ async fn dispatch_overlay_or_session_action(
                 .apply_tui_event(TuiEvent::OpenStatusBarOverlay, width);
         }
         TuiAction::SaveStatusBarConfig(cfg) => {
-            tui_ops::handle_save_status_bar_config(ctx, *cfg);
+            let _ = tui_ops::handle_save_status_bar_config(ctx, *cfg);
         }
         TuiAction::OpenDoctor => {
             tui_ops::open_doctor_overlay(ctx);
@@ -658,25 +660,45 @@ async fn handle_local_shell(command: &str, ctx: &mut BridgeCtx) -> Result<(), Cl
     }
     let ws = ctx.ctrl.cfg.workspace_root.clone();
     let cmd_owned = command.to_owned();
-    let exec_res = ctx
-        .terminal
-        .suspend_for_external(|| async move { run_local_shell(&cmd_owned, &ws).await })
-        .await
-        .map_err(map_tui_err)?;
-
-    let (exit_code, notice) = match exec_res {
-        Ok(code) => (Some(code), None),
-        Err(CliError::Interrupted) => (None, Some("local shell interrupted".to_owned())),
-        Err(err) => (None, Some(err.to_string())),
+    let in_fullscreen = ctx.state.is_fullscreen();
+    let (exit_code, notice, captured_body) = if in_fullscreen {
+        match run_local_shell_captured(&cmd_owned, &ws).await {
+            Ok((code, body)) => (Some(code), None, (!body.trim().is_empty()).then_some(body)),
+            Err(CliError::Interrupted) => (None, Some("local shell interrupted".to_owned()), None),
+            Err(err) => (None, Some(err.to_string()), None),
+        }
+    } else {
+        let exec_res = ctx
+            .terminal
+            .suspend_for_external(|| async move { run_local_shell(&cmd_owned, &ws).await })
+            .await
+            .map_err(map_tui_err)?;
+        match exec_res {
+            Ok(code) => (Some(code), None, None),
+            Err(CliError::Interrupted) => (None, Some("local shell interrupted".to_owned()), None),
+            Err(err) => (None, Some(err.to_string()), None),
+        }
     };
+
+    let w = current_terminal_width(&ctx.terminal);
     ctx.state.apply_tui_event(
         TuiEvent::LocalShellFinished {
             command: command.to_owned(),
             exit_code,
             notice,
         },
-        current_terminal_width(&ctx.terminal),
+        w,
     );
+    if let Some(body) = captured_body {
+        ctx.state.apply_tui_event(
+            TuiEvent::CommandReport {
+                title: format!("!{}", command.trim()),
+                body,
+                is_diff: false,
+            },
+            w,
+        );
+    }
     let branch = current_git_branch(&ctx.ctrl.cfg.workspace_root);
     ctx.state.apply_tui_event(
         TuiEvent::GitBranchUpdated(branch),
@@ -785,18 +807,7 @@ async fn try_handle_tui_overlay_slash(
             return Ok(SlashIntercept::Handled);
         }
         "doctor" if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("fix") => {
-            if !trimmed.is_empty() && (ctx.state.is_busy() || ctx.state.compacting) {
-                emit_slash_notice(
-                    ctx,
-                    "wait for the current task to finish before running /doctor fix",
-                    true,
-                );
-                return Ok(SlashIntercept::Handled);
-            }
-            tui_ops::open_doctor_overlay(ctx);
-            if trimmed.eq_ignore_ascii_case("fix") {
-                tui_ops::handle_doctor_repair_all(ctx).await;
-            }
+            handle_doctor_slash(trimmed, ctx).await;
             return Ok(SlashIntercept::Handled);
         }
         "models" if trimmed.eq_ignore_ascii_case("sync") => {
@@ -804,7 +815,15 @@ async fn try_handle_tui_overlay_slash(
             return Ok(SlashIntercept::Handled);
         }
         "model" if trimmed.is_empty() => {
-            ctx.state.apply_tui_event(TuiEvent::OpenModelPicker, width);
+            if ctx.state.is_busy() || ctx.state.compacting {
+                emit_slash_notice(
+                    ctx,
+                    "cannot switch model while a turn is running — wait or press Esc",
+                    true,
+                );
+            } else {
+                ctx.state.apply_tui_event(TuiEvent::OpenModelPicker, width);
+            }
             return Ok(SlashIntercept::Handled);
         }
         "help" if trimmed.is_empty() => {
@@ -819,6 +838,21 @@ async fn try_handle_tui_overlay_slash(
         _ => {}
     }
     Ok(SlashIntercept::NotHandled)
+}
+
+async fn handle_doctor_slash(trimmed: &str, ctx: &mut BridgeCtx) {
+    if !trimmed.is_empty() && (ctx.state.is_busy() || ctx.state.compacting) {
+        emit_slash_notice(
+            ctx,
+            "wait for the current task to finish before running /doctor fix",
+            true,
+        );
+        return;
+    }
+    tui_ops::open_doctor_overlay(ctx);
+    if trimmed.eq_ignore_ascii_case("fix") {
+        tui_ops::handle_doctor_repair_all(ctx).await;
+    }
 }
 
 async fn handle_idle_only_overlay_slash(
@@ -882,6 +916,18 @@ fn handle_fullscreen_slash(trimmed: &str, ctx: &mut BridgeCtx) -> Result<(), Cli
             return Ok(());
         }
     };
+    if target == ctx.state.is_fullscreen() {
+        emit_slash_notice(
+            ctx,
+            if target {
+                "already in fullscreen workspace (/fs off to return inline)"
+            } else {
+                "already in inline scrollback mode"
+            },
+            false,
+        );
+        return Ok(());
+    }
     let acts = if target {
         ctx.state.enter_fullscreen()
     } else {
@@ -909,18 +955,20 @@ fn handle_statusbar_slash(trimmed: &str, ctx: &mut BridgeCtx) {
         }
         "reset" => {
             let cfg = StatusBarConfig::default();
-            tui_ops::handle_save_status_bar_config(ctx, cfg);
-            emit_slash_notice(ctx, "reset status bar to Balanced defaults", false);
+            if tui_ops::handle_save_status_bar_config(ctx, cfg) {
+                emit_slash_notice(ctx, "reset status bar to Balanced defaults", false);
+            }
         }
         other => {
             if let Some(preset) = StatusBarPreset::parse(other) {
                 let cfg = StatusBarConfig::from_preset(preset);
-                tui_ops::handle_save_status_bar_config(ctx, cfg);
-                emit_slash_notice(
-                    ctx,
-                    format!("applied {} status bar preset", preset.label()),
-                    false,
-                );
+                if tui_ops::handle_save_status_bar_config(ctx, cfg) {
+                    emit_slash_notice(
+                        ctx,
+                        format!("applied {} status bar preset", preset.label()),
+                        false,
+                    );
+                }
             } else {
                 emit_slash_notice(
                     ctx,
@@ -994,6 +1042,7 @@ async fn handle_mode_slash(trimmed: &str, ctx: &mut BridgeCtx) -> Result<(), Cli
                     false,
                 );
             } else {
+                ctx.restore_guard.old_mode = None;
                 request_policy_mode_async(target, ctx).await?;
             }
         }
@@ -1045,14 +1094,11 @@ async fn handle_effort_slash(trimmed: &str, ctx: &mut BridgeCtx) -> Result<(), C
 
     match parse_thinking_spec(trimmed) {
         Ok(thinking) => {
+            ctx.restore_guard.old_thinking = None;
             ctx.ctrl.wired.handle.set_thinking(thinking.clone()).await?;
-            ctx.ctrl.cfg.thinking = thinking;
-            if let Ok(snap) = ctx.ctrl.wired.handle.snapshot().await {
-                ctx.state.apply_tui_event(
-                    TuiEvent::SessionUpdated(build_session_info(&ctx.ctrl, &snap)),
-                    width,
-                );
-            }
+            ctx.ctrl.cfg.thinking = thinking.clone();
+            ctx.state.session.thinking = thinking.mode;
+            ctx.state.session.effort = thinking.effort.map(|e| e.as_str().to_owned());
         }
         Err(err) => emit_slash_notice(ctx, err.to_string(), true),
     }
@@ -1060,9 +1106,14 @@ async fn handle_effort_slash(trimmed: &str, ctx: &mut BridgeCtx) -> Result<(), C
 }
 
 async fn handle_plan_toggle_slash(trimmed: &str, ctx: &mut BridgeCtx) -> Result<(), CliError> {
+    ctx.restore_guard.old_mode = None;
     if trimmed.is_empty() {
         if ctx.ctrl.policy_mode == PolicyMode::Plan {
-            emit_slash_notice(ctx, "already in plan mode (/plan off to exit)", false);
+            let restore = ctx
+                .ctrl
+                .previous_non_plan_mode
+                .unwrap_or(PolicyMode::Standard);
+            request_policy_mode_async(restore, ctx).await?;
         } else {
             ctx.ctrl.previous_non_plan_mode = Some(ctx.ctrl.policy_mode);
             request_policy_mode_async(PolicyMode::Plan, ctx).await?;
@@ -1086,6 +1137,7 @@ fn is_read_only_busy_safe_slash(canon: &str, trimmed: &str) -> bool {
     let sub = trimmed.split_whitespace().next().unwrap_or("");
     match canon {
         "status" | "context" | "cost" | "tools" | "diff" | "help" => true,
+        "rename" => trimmed.is_empty(),
         "doctor" => sub.eq_ignore_ascii_case("report"),
         "config" => {
             sub.is_empty() || sub.eq_ignore_ascii_case("show") || sub.eq_ignore_ascii_case("path")
@@ -1214,7 +1266,9 @@ async fn sync_state_after_slash_continue(
                 width,
             );
         }
-        if let Ok(snap) = ctx.ctrl.wired.handle.snapshot().await {
+        if !(ctx.state.is_busy() || ctx.state.compacting)
+            && let Ok(snap) = ctx.ctrl.wired.handle.snapshot().await
+        {
             ctx.state.apply_tui_event(
                 TuiEvent::SessionUpdated(build_session_info(&ctx.ctrl, &snap)),
                 width,
@@ -1321,7 +1375,11 @@ async fn submit_user_prompt(
         return Ok(());
     }
 
-    ctx.ctrl.wired.handle.prompt(prompt).await?;
+    ctx.state.turn_pending = true;
+    if let Err(err) = ctx.ctrl.wired.handle.prompt(prompt).await {
+        ctx.state.turn_pending = false;
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -1532,10 +1590,13 @@ fn render_current_frame(
         }
         ScreenMode::FullscreenTranscript => {
             let theme = state.theme.clone();
+            let md_opts = state.md_opts();
             let transcript = &state.transcript;
             let viewer = &mut state.viewer;
             terminal
-                .draw_fullscreen(|area, buf| viewer.render(area, buf, transcript, &theme))
+                .draw_fullscreen(|area, buf| {
+                    viewer.render_with_opts(area, buf, transcript, &theme, md_opts)
+                })
                 .map_err(map_tui_err)?;
             return Ok(());
         }

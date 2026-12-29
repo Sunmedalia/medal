@@ -18,13 +18,14 @@ use tokio::sync::mpsc;
 
 use crate::chrome::{render_box_bottom_hints, render_box_top};
 use crate::diff::build_edit_preview_diff;
+use crate::markdown::MarkdownRenderOptions;
 use crate::overlay_auth::AuthOverlayState;
 use crate::overlay_doctor::DoctorOverlayState;
 use crate::overlay_settings::SettingsOverlayState;
 use crate::overlay_statusbar::StatusBarOverlayState;
 use crate::theme::ThemePalette;
 use crate::transcript::{
-    TranscriptEntry, TranscriptLog, format_tool_header, render_entry_inspector,
+    TranscriptEntry, TranscriptLog, format_tool_header, render_entry_inspector_with_opts,
 };
 use crate::wrap::{display_width, truncate_line_to_width, truncate_str_to_width, wrap_line};
 
@@ -355,21 +356,21 @@ impl AutocompletePopup {
                 return;
             }
 
-            if let Some((cmd_raw, rest)) = after_slash.split_once(char::is_whitespace)
-                && !rest.contains(char::is_whitespace)
-            {
+            if let Some((cmd_raw, rest)) = after_slash.split_once(char::is_whitespace) {
                 let arg_part = rest.trim_start_matches(char::is_whitespace);
-                let arg_start = prefix.len() - arg_part.len();
-                let candidates = compute_arg_candidates(
-                    cmd_raw, arg_part, commands, models, sessions, providers, files,
-                );
-                self.set_candidates(
-                    candidates,
-                    arg_start,
-                    prefix.len(),
-                    AutocompleteKind::SlashArg,
-                );
-                return;
+                if !arg_part.contains(char::is_whitespace) {
+                    let arg_start = prefix.len() - arg_part.len();
+                    let candidates = compute_arg_candidates(
+                        cmd_raw, arg_part, commands, models, sessions, providers, files,
+                    );
+                    self.set_candidates(
+                        candidates,
+                        arg_start,
+                        prefix.len(),
+                        AutocompleteKind::SlashArg,
+                    );
+                    return;
+                }
             }
         }
 
@@ -756,54 +757,81 @@ fn complete_provider_ids(providers: &[String], needle: &str) -> Vec<CompletionIt
     };
     source.sort_unstable();
     source.dedup();
-    source
+    let mut scored: Vec<(i32, usize, CompletionItem)> = source
         .into_iter()
-        .filter_map(|p| {
-            let (_, idxs) = fuzzy_score(p, needle)?;
-            Some(CompletionItem {
-                display: p.to_owned(),
-                replacement: p.to_owned(),
-                description: "provider".to_owned(),
-                match_indices: idxs,
-                append_space: false,
-                continues_input: false,
-            })
+        .enumerate()
+        .filter_map(|(idx, p)| {
+            let (score, idxs) = fuzzy_score(p, needle)?;
+            Some((
+                score,
+                idx,
+                CompletionItem {
+                    display: p.to_owned(),
+                    replacement: p.to_owned(),
+                    description: "provider".to_owned(),
+                    match_indices: idxs,
+                    append_space: false,
+                    continues_input: false,
+                },
+            ))
         })
-        .collect()
+        .collect();
+    if !needle.is_empty() {
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    }
+    scored.into_iter().map(|(_, _, it)| it).collect()
 }
 
 fn filter_static_choices(choices: &[(&str, &str)], needle: &str) -> Vec<CompletionItem> {
-    choices
+    let mut scored: Vec<(i32, usize, CompletionItem)> = choices
         .iter()
-        .filter_map(|(choice, desc)| {
-            let (_, idxs) = fuzzy_score(choice, needle)?;
-            Some(CompletionItem {
-                display: (*choice).to_owned(),
-                replacement: (*choice).to_owned(),
-                description: (*desc).to_owned(),
-                match_indices: idxs,
-                append_space: false,
-                continues_input: false,
-            })
+        .enumerate()
+        .filter_map(|(idx, (choice, desc))| {
+            let (score, idxs) = fuzzy_score(choice, needle)?;
+            Some((
+                score,
+                idx,
+                CompletionItem {
+                    display: (*choice).to_owned(),
+                    replacement: (*choice).to_owned(),
+                    description: (*desc).to_owned(),
+                    match_indices: idxs,
+                    append_space: false,
+                    continues_input: false,
+                },
+            ))
         })
-        .collect()
+        .collect();
+    if !needle.is_empty() {
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    }
+    scored.into_iter().map(|(_, _, it)| it).collect()
 }
 
 fn filter_choices_with_cont(choices: &[(&str, &str, bool)], needle: &str) -> Vec<CompletionItem> {
-    choices
+    let mut scored: Vec<(i32, usize, CompletionItem)> = choices
         .iter()
-        .filter_map(|(choice, desc, cont)| {
-            let (_, idxs) = fuzzy_score(choice, needle)?;
-            Some(CompletionItem {
-                display: (*choice).to_owned(),
-                replacement: (*choice).to_owned(),
-                description: (*desc).to_owned(),
-                match_indices: idxs,
-                append_space: *cont,
-                continues_input: *cont,
-            })
+        .enumerate()
+        .filter_map(|(idx, (choice, desc, cont))| {
+            let (score, idxs) = fuzzy_score(choice, needle)?;
+            Some((
+                score,
+                idx,
+                CompletionItem {
+                    display: (*choice).to_owned(),
+                    replacement: (*choice).to_owned(),
+                    description: (*desc).to_owned(),
+                    match_indices: idxs,
+                    append_space: *cont,
+                    continues_input: *cont,
+                },
+            ))
         })
-        .collect()
+        .collect();
+    if !needle.is_empty() {
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    }
+    scored.into_iter().map(|(_, _, it)| it).collect()
 }
 
 fn complete_command_names(commands: &[SlashCommandItem], needle: &str) -> Vec<CompletionItem> {
@@ -851,39 +879,51 @@ fn complete_model_ids(models: &[ModelOption], needle: &str) -> Vec<CompletionIte
 }
 
 fn complete_session_ids(sessions: &[SessionOption], needle: &str) -> Vec<CompletionItem> {
-    let mut out: Vec<CompletionItem> = sessions
+    let mut scored: Vec<(i32, usize, CompletionItem)> = sessions
         .iter()
-        .filter_map(|s| {
+        .enumerate()
+        .filter_map(|(idx, s)| {
             let sid = s.id.to_string();
             let short = &sid[..sid.len().min(8)];
-            let (_, idxs) = fuzzy_score(&sid, needle)?;
-            Some(CompletionItem {
-                display: short.to_owned(),
-                replacement: short.to_owned(),
-                description: s
-                    .title
-                    .clone()
-                    .unwrap_or_else(|| format!("{} ({} entries)", s.model, s.entry_count)),
-                match_indices: idxs,
-                append_space: false,
-                continues_input: false,
-            })
+            let (score, idxs) = fuzzy_score(&sid, needle)?;
+            Some((
+                score,
+                idx + 1,
+                CompletionItem {
+                    display: short.to_owned(),
+                    replacement: short.to_owned(),
+                    description: s
+                        .title
+                        .clone()
+                        .unwrap_or_else(|| format!("{} ({} entries)", s.model, s.entry_count)),
+                    match_indices: idxs,
+                    append_space: false,
+                    continues_input: false,
+                },
+            ))
         })
         .collect();
-    if "last".starts_with(needle) {
-        out.insert(
+    if let Some((score, idxs)) = fuzzy_score("last", needle) {
+        scored.insert(
             0,
-            CompletionItem {
-                display: "last".to_owned(),
-                replacement: "last".to_owned(),
-                description: "Latest session in workspace".to_owned(),
-                match_indices: Vec::new(),
-                append_space: false,
-                continues_input: false,
-            },
+            (
+                score,
+                0,
+                CompletionItem {
+                    display: "last".to_owned(),
+                    replacement: "last".to_owned(),
+                    description: "Latest session in workspace".to_owned(),
+                    match_indices: idxs,
+                    append_space: false,
+                    continues_input: false,
+                },
+            ),
         );
     }
-    out
+    if !needle.is_empty() {
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    }
+    scored.into_iter().map(|(_, _, it)| it).collect()
 }
 
 fn complete_file_items(files: &FileIndex, needle: &str) -> Vec<CompletionItem> {
@@ -1004,6 +1044,8 @@ pub struct ApprovalOverlayState {
     pub editing_reason: bool,
     /// 用户输入的拒绝理由草稿。
     pub reason_input: String,
+    /// 在覆盖其他浮窗弹出审批时，防止正在输入中的快捷键瞬间误确认的解锁 tick 阈值。
+    pub hotkeys_armed_after_tick: u64,
     // 当前页和末页由实际渲染尺寸决定（均从零开始）。
     preview_pages: std::cell::Cell<(usize, usize)>,
     preview_cache: std::cell::RefCell<Option<ApprovalPreviewCache>>,
@@ -1021,6 +1063,7 @@ impl ApprovalOverlayState {
         self.selected = 0;
         self.editing_reason = false;
         self.reason_input.clear();
+        self.hotkeys_armed_after_tick = 0;
         self.preview_pages.set((0, 0));
         *self.preview_cache.borrow_mut() = None;
         item
@@ -1117,7 +1160,11 @@ impl ApprovalOverlayState {
         read_only: bool,
     ) -> Option<(u16, u16)> {
         let req = self.front()?;
-        if area.width < 16 || area.height < 6 {
+        if area.width < 16 || area.height < 3 {
+            return None;
+        }
+        if area.height < 6 {
+            render_compact_approval(req, area, buf, theme, read_only);
             return None;
         }
         let box_w = usize::from(area.width);
@@ -1160,32 +1207,7 @@ impl ApprovalOverlayState {
         let avail_preview = visible_body.saturating_sub(body.len());
         let (page, last) =
             self.append_cached_preview(req, area.width, theme, avail_preview, &mut body);
-        for row in 0..visible_body {
-            let y = area
-                .y
-                .saturating_add(1)
-                .saturating_add(u16::try_from(row).unwrap_or(0));
-            let mut spans = vec![Span::styled("│ ", theme.warn)];
-            let mut line_w = 0usize;
-            if let Some(line) = body.get(row) {
-                let clipped = crate::wrap::truncate_line_to_width(
-                    line,
-                    u16::try_from(inner_w).unwrap_or(u16::MAX),
-                );
-                line_w = clipped
-                    .spans
-                    .iter()
-                    .map(|s| display_width(s.content.as_ref()))
-                    .sum();
-                spans.extend(clipped.spans);
-            }
-            let pad = inner_w.saturating_sub(line_w);
-            if pad > 0 {
-                spans.push(Span::raw(" ".repeat(pad)));
-            }
-            spans.push(Span::styled(" │", theme.warn));
-            Line::from(spans).render(Rect::new(area.x, y, area.width, 1), buf);
-        }
+        render_approval_body(&body, visible_body, area, inner_w, buf, theme);
 
         let cursor_pos = self.editing_reason.then(|| {
             let ry = area.y.saturating_add(area.height.saturating_sub(3));
@@ -1223,6 +1245,65 @@ impl ApprovalOverlayState {
 
         cursor_pos
     }
+}
+
+fn render_approval_body(
+    body: &[Line<'static>],
+    visible_body: usize,
+    area: Rect,
+    inner_w: usize,
+    buf: &mut Buffer,
+    theme: &ThemePalette,
+) {
+    for row in 0..visible_body {
+        let y = area
+            .y
+            .saturating_add(1)
+            .saturating_add(u16::try_from(row).unwrap_or(0));
+        let mut spans = vec![Span::styled("│ ", theme.warn)];
+        let mut line_w = 0usize;
+        if let Some(line) = body.get(row) {
+            let clipped = crate::wrap::truncate_line_to_width(
+                line,
+                u16::try_from(inner_w).unwrap_or(u16::MAX),
+            );
+            line_w = clipped
+                .spans
+                .iter()
+                .map(|s| display_width(s.content.as_ref()))
+                .sum();
+            spans.extend(clipped.spans);
+        }
+        let pad = inner_w.saturating_sub(line_w);
+        if pad > 0 {
+            spans.push(Span::raw(" ".repeat(pad)));
+        }
+        spans.push(Span::styled(" │", theme.warn));
+        Line::from(spans).render(Rect::new(area.x, y, area.width, 1), buf);
+    }
+}
+
+fn render_compact_approval(
+    req: &PendingApproval,
+    area: Rect,
+    buf: &mut Buffer,
+    theme: &ThemePalette,
+    read_only: bool,
+) {
+    let w = usize::from(area.width);
+    let header = escape_untrusted_text(&format_tool_header(&req.tool_name, Some(&req.input)));
+    let row0 = truncate_str_to_width(&format!(" Approval Required: {header}"), w);
+    Line::from(Span::styled(row0, theme.warn))
+        .render(Rect::new(area.x, area.y, area.width, 1), buf);
+    let actions = if read_only {
+        " [y] once  [s] session  [n] deny "
+    } else {
+        " [y] once  [s] sess  [e] auto  [n] deny "
+    };
+    Line::from(Span::styled(truncate_str_to_width(actions, w), theme.bold)).render(
+        Rect::new(area.x, area.y.saturating_add(1), area.width, 1),
+        buf,
+    );
 }
 
 fn render_deny_reason_row(
@@ -1637,6 +1718,8 @@ pub struct QuickSelectOverlayState {
     pub items: Vec<QuickSelectItem>,
     /// 当前高亮下标。
     pub selected: usize,
+    /// 列表滚动偏移。
+    pub scroll: usize,
 }
 
 impl QuickSelectOverlayState {
@@ -1652,6 +1735,7 @@ impl QuickSelectOverlayState {
             command_name: command_name.into(),
             items,
             selected,
+            scroll: 0,
         }
     }
 
@@ -1670,12 +1754,21 @@ impl QuickSelectOverlayState {
         );
         let inner_w = usize::from(area.width).saturating_sub(4);
         let visible = usize::from(area.height.saturating_sub(2));
+        let mut eff_scroll = self.scroll;
+        if visible > 0 {
+            if self.selected < eff_scroll {
+                eff_scroll = self.selected;
+            } else if self.selected >= eff_scroll + visible {
+                eff_scroll = self.selected + 1 - visible;
+            }
+        }
         for row in 0..visible {
+            let idx = eff_scroll + row;
             let y = area
                 .y
                 .saturating_add(1)
                 .saturating_add(u16::try_from(row).unwrap_or(0));
-            let Some(item) = self.items.get(row) else {
+            let Some(item) = self.items.get(idx) else {
                 Line::from(vec![
                     Span::styled("  ", theme.border_focus),
                     Span::raw(" ".repeat(inner_w)),
@@ -1684,7 +1777,7 @@ impl QuickSelectOverlayState {
                 .render(Rect::new(area.x, y, area.width, 1), buf);
                 continue;
             };
-            let is_sel = row == self.selected;
+            let is_sel = idx == self.selected;
             let row_st = if is_sel {
                 theme.selection
             } else {
@@ -2238,6 +2331,24 @@ impl TranscriptViewerState {
         transcript: &TranscriptLog,
         theme: &ThemePalette,
     ) -> Option<(u16, u16)> {
+        self.render_with_opts(
+            area,
+            buf,
+            transcript,
+            theme,
+            MarkdownRenderOptions::default(),
+        )
+    }
+
+    /// 按指定 Markdown 选项渲染全屏 Transcript 与展开详情视图。
+    pub fn render_with_opts(
+        &mut self,
+        area: Rect,
+        buf: &mut Buffer,
+        transcript: &TranscriptLog,
+        theme: &ThemePalette,
+        md_opts: MarkdownRenderOptions,
+    ) -> Option<(u16, u16)> {
         if area.width < 12 || area.height < 4 {
             return None;
         }
@@ -2249,7 +2360,7 @@ impl TranscriptViewerState {
         for (idx, entry) in entries.iter().enumerate() {
             self.entry_start_lines.push(rendered_lines.len());
             let is_exp = self.expand_all || self.expanded.contains(&idx);
-            for line in render_entry_inspector(entry, body_w, theme, is_exp) {
+            for line in render_entry_inspector_with_opts(entry, body_w, theme, is_exp, md_opts) {
                 for wrapped in wrap_line(&line, body_w, None, None) {
                     rendered_lines.push((idx, wrapped));
                 }

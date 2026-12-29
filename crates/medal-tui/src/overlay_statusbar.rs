@@ -28,6 +28,7 @@ enum SbRowKind {
     ContextShowTokens,
     EffortChart,
     TokensChart,
+    Enabled,
     Module(StatusItemKind),
 }
 
@@ -59,8 +60,8 @@ pub struct StatusBarOverlayState {
     pub selected: usize,
     /// 列表滚动偏移。
     pub scroll: usize,
-    /// 操作回执。
-    pub status_msg: Option<String>,
+    /// 操作回执 `(文本, 是否错误)`。
+    pub status_msg: Option<(String, bool)>,
 }
 
 impl StatusBarOverlayState {
@@ -74,6 +75,14 @@ impl StatusBarOverlayState {
         }
     }
 
+    /// 持久化完成或失败后同步配置与反馈状态。
+    pub fn update_saved(&mut self, config: StatusBarConfig, status_msg: Option<(String, bool)>) {
+        self.config = config;
+        if let Some(msg) = status_msg {
+            self.status_msg = Some(msg);
+        }
+    }
+
     fn rows() -> Vec<SbRowKind> {
         let mut out = vec![
             SbRowKind::Section("Layout & Graphical Charts"),
@@ -84,6 +93,7 @@ impl StatusBarOverlayState {
             SbRowKind::ContextShowTokens,
             SbRowKind::EffortChart,
             SbRowKind::TokensChart,
+            SbRowKind::Enabled,
             SbRowKind::Section("Visible Modules & Slots (Space toggle · Tab slot · [/] order)"),
         ];
         for kind in StatusItemKind::ALL {
@@ -106,28 +116,30 @@ impl StatusBarOverlayState {
     /// 处理按键事件；返回 `(keep_open, actions)`。
     pub fn handle_key(&mut self, key: KeyEvent) -> (bool, Vec<TuiAction>) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let no_mod = !ctrl && !alt;
         let rows = Self::rows();
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q') if key.code == KeyCode::Esc || !ctrl => {
+            KeyCode::Esc | KeyCode::Char('q') if key.code == KeyCode::Esc || no_mod => {
                 return (false, Vec::new());
             }
-            KeyCode::Up | KeyCode::Char('k') if key.code == KeyCode::Up || !ctrl => {
+            KeyCode::Up | KeyCode::Char('k') if key.code == KeyCode::Up || no_mod => {
                 self.move_selection(&rows, false);
             }
-            KeyCode::Down | KeyCode::Char('j') if key.code == KeyCode::Down || !ctrl => {
+            KeyCode::Down | KeyCode::Char('j') if key.code == KeyCode::Down || no_mod => {
                 self.move_selection(&rows, true);
             }
-            KeyCode::Left => return self.mutate_selected(&rows, false),
-            KeyCode::Right | KeyCode::Enter | KeyCode::Char(' ') => {
+            KeyCode::Left if no_mod => return self.mutate_selected(&rows, false),
+            KeyCode::Right | KeyCode::Enter | KeyCode::Char(' ') if no_mod => {
                 return self.mutate_selected(&rows, true);
             }
-            KeyCode::Tab => return self.cycle_module_slot(&rows),
-            KeyCode::Char('[') => return self.reorder_module(&rows, false),
-            KeyCode::Char(']') => return self.reorder_module(&rows, true),
-            KeyCode::Char('p') if !ctrl => return self.cycle_preset(true),
-            KeyCode::Char('R') => {
+            KeyCode::Tab if no_mod => return self.cycle_module_slot(&rows),
+            KeyCode::Char('[') if no_mod => return self.reorder_module(&rows, false),
+            KeyCode::Char(']') if no_mod => return self.reorder_module(&rows, true),
+            KeyCode::Char('p') if no_mod => return self.cycle_preset(true),
+            KeyCode::Char('R') if no_mod => {
                 self.config = StatusBarConfig::default();
-                self.status_msg = Some("Reset to Balanced defaults".to_owned());
+                self.status_msg = Some(("Resetting to Balanced defaults…".to_owned(), false));
                 return (
                     true,
                     vec![TuiAction::SaveStatusBarConfig(Box::new(
@@ -153,7 +165,9 @@ impl StatusBarOverlayState {
             };
             if !matches!(rows[idx], SbRowKind::Section(_)) {
                 self.selected = idx;
-                if self.selected < self.scroll {
+                if self.selected <= 1 {
+                    self.scroll = 0;
+                } else if self.selected < self.scroll {
                     self.scroll = self.selected;
                 } else if self.selected >= self.scroll + MAX_STATUSBAR_ROWS {
                     self.scroll = self.selected + 1 - MAX_STATUSBAR_ROWS;
@@ -172,7 +186,22 @@ impl StatusBarOverlayState {
             SbRowKind::Preset => return self.cycle_preset(forward),
             SbRowKind::Layout => {
                 self.config.layout = match self.config.layout {
-                    StatusBarLayout::SingleLine => StatusBarLayout::TwoLine,
+                    StatusBarLayout::SingleLine => {
+                        let top_row_items: Vec<StatusItemKind> = self
+                            .config
+                            .left
+                            .iter()
+                            .chain(self.config.right.iter())
+                            .copied()
+                            .collect();
+                        self.config
+                            .second_left
+                            .retain(|x| !top_row_items.contains(x));
+                        self.config
+                            .second_right
+                            .retain(|x| !top_row_items.contains(x));
+                        StatusBarLayout::TwoLine
+                    }
                     StatusBarLayout::TwoLine => StatusBarLayout::SingleLine,
                 };
             }
@@ -194,11 +223,11 @@ impl StatusBarOverlayState {
             SbRowKind::ContextBarWidth => {
                 let w = self.config.context_bar_width.clamp(4, 16);
                 self.config.context_bar_width = if forward {
-                    if w >= 16 { 4 } else { w + 2 }
+                    if w >= 16 { 4 } else { (w + 2).min(16) }
                 } else if w <= 4 {
                     16
                 } else {
-                    w - 2
+                    w.saturating_sub(2).max(4)
                 };
             }
             SbRowKind::ContextShowTokens => {
@@ -229,15 +258,19 @@ impl StatusBarOverlayState {
                     .unwrap_or(0);
                 self.config.tokens_style = styles[next_idx(cur, styles.len(), forward)];
             }
+            SbRowKind::Enabled => {
+                self.config.enabled = !self.config.enabled;
+            }
             SbRowKind::Module(item) => {
-                if self.find_item_slot(item).is_some() {
+                if self.find_visible_item_slot(item).is_some() {
                     self.remove_item_from_all_slots(item);
                 } else {
+                    self.remove_item_from_all_slots(item);
                     self.push_item_to_default_slot(item);
                 }
             }
         }
-        self.status_msg = Some("Updated & saved status bar".to_owned());
+        self.status_msg = Some(("Saving status bar…".to_owned(), false));
         (
             true,
             vec![TuiAction::SaveStatusBarConfig(Box::new(
@@ -260,7 +293,7 @@ impl StatusBarOverlayState {
             .unwrap_or(presets.len() - 1);
         let next = presets[next_idx(cur, presets.len(), forward)];
         self.config = StatusBarConfig::from_preset(next);
-        self.status_msg = Some(format!("Applied preset: {}", next.label()));
+        self.status_msg = Some((format!("Applying preset: {}…", next.label()), false));
         (
             true,
             vec![TuiAction::SaveStatusBarConfig(Box::new(
@@ -273,21 +306,25 @@ impl StatusBarOverlayState {
         let Some(&SbRowKind::Module(item)) = rows.get(self.selected) else {
             return (true, Vec::new());
         };
-        let next_slot = match self.find_item_slot(item) {
-            None | Some(SlotPos::Right2) => SlotPos::Left1,
-            Some(SlotPos::Left1) => SlotPos::Right1,
-            Some(SlotPos::Right1) => {
-                if self.config.layout == StatusBarLayout::TwoLine {
-                    SlotPos::Left2
-                } else {
-                    SlotPos::Left1
-                }
+        let next_slot = if self.config.layout == StatusBarLayout::SingleLine {
+            match self.find_visible_item_slot(item) {
+                Some(SlotPos::Left1) => SlotPos::Right1,
+                None | Some(_) => SlotPos::Left1,
             }
-            Some(SlotPos::Left2) => SlotPos::Right2,
+        } else {
+            match self.find_visible_item_slot(item) {
+                None | Some(SlotPos::Right2) => SlotPos::Left1,
+                Some(SlotPos::Left1) => SlotPos::Right1,
+                Some(SlotPos::Right1) => SlotPos::Left2,
+                Some(SlotPos::Left2) => SlotPos::Right2,
+            }
         };
         self.remove_item_from_all_slots(item);
         self.slot_mut(next_slot).push(item);
-        self.status_msg = Some(format!("Moved {} -> {}", item.label(), next_slot.badge()));
+        self.status_msg = Some((
+            format!("Moved {} -> {}", item.label(), next_slot.badge()),
+            false,
+        ));
         (
             true,
             vec![TuiAction::SaveStatusBarConfig(Box::new(
@@ -300,7 +337,7 @@ impl StatusBarOverlayState {
         let Some(&SbRowKind::Module(item)) = rows.get(self.selected) else {
             return (true, Vec::new());
         };
-        let Some(slot) = self.find_item_slot(item) else {
+        let Some(slot) = self.find_visible_item_slot(item) else {
             return (true, Vec::new());
         };
         let vec = self.slot_mut(slot);
@@ -314,13 +351,34 @@ impl StatusBarOverlayState {
         } else {
             return (true, Vec::new());
         }
-        self.status_msg = Some(format!("Reordered {} in {}", item.label(), slot.badge()));
+        self.status_msg = Some((
+            format!("Reordered {} in {}", item.label(), slot.badge()),
+            false,
+        ));
         (
             true,
             vec![TuiAction::SaveStatusBarConfig(Box::new(
                 self.config.clone(),
             ))],
         )
+    }
+
+    fn find_visible_item_slot(&self, item: StatusItemKind) -> Option<SlotPos> {
+        if self.config.left.contains(&item) {
+            Some(SlotPos::Left1)
+        } else if self.config.right.contains(&item) {
+            Some(SlotPos::Right1)
+        } else if self.config.layout == StatusBarLayout::TwoLine {
+            if self.config.second_left.contains(&item) {
+                Some(SlotPos::Left2)
+            } else if self.config.second_right.contains(&item) {
+                Some(SlotPos::Right2)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
     }
 
     fn find_item_slot(&self, item: StatusItemKind) -> Option<SlotPos> {
@@ -433,17 +491,21 @@ impl StatusBarOverlayState {
             self.render_row(rows.get(idx).copied(), idx, row_rect, inner_w, buf, theme);
         }
 
-        let status_txt = self
-            .status_msg
-            .as_deref()
-            .unwrap_or("Saved automatically to [tui.status_bar] in config.toml");
+        let (status_txt, status_style) = match &self.status_msg {
+            Some((msg, true)) => (msg.as_str(), theme.error),
+            Some((msg, false)) => (msg.as_str(), theme.dim),
+            None => (
+                "Saved automatically to [tui.status_bar] in config.toml",
+                theme.dim,
+            ),
+        };
         render_box_row(
             Rect::new(area.x, footer_y, area.width, 1),
             buf,
             theme.border_focus,
             vec![Span::styled(
                 truncate_str_to_width(status_txt, inner_w),
-                theme.dim,
+                status_style,
             )],
         );
 
@@ -502,7 +564,8 @@ impl StatusBarOverlayState {
             theme.dim
         };
 
-        let left_txt = truncate_str_to_width(&format!("  {label}"), (inner_w * 2 / 3).max(16));
+        let left_budget = (inner_w * 3 / 5).min(inner_w.saturating_sub(8)).max(8);
+        let left_txt = truncate_str_to_width(&format!("  {label}"), left_budget);
         let left_w = display_width(&left_txt);
         let right_budget = inner_w.saturating_sub(left_w).saturating_sub(2);
         let right_txt = truncate_str_to_width(&value, right_budget);
@@ -584,12 +647,27 @@ impl StatusBarOverlayState {
                 },
                 true,
             ),
+            SbRowKind::Enabled => (
+                "Status Bar Enabled".to_owned(),
+                if self.config.enabled {
+                    "on".to_owned()
+                } else {
+                    "off".to_owned()
+                },
+                self.config.enabled,
+            ),
             SbRowKind::Module(item) => {
-                if let Some(slot) = self.find_item_slot(item) {
+                if let Some(slot) = self.find_visible_item_slot(item) {
                     (
                         format!("[✓] {}", item.label()),
                         format!("[{}]", slot.badge()),
                         true,
+                    )
+                } else if let Some(hidden_slot) = self.find_item_slot(item) {
+                    (
+                        format!("[ ] {}", item.label()),
+                        format!("row2 ({})", hidden_slot.badge()),
+                        false,
                     )
                 } else {
                     (format!("[ ] {}", item.label()), "hidden".to_owned(), false)
@@ -670,7 +748,7 @@ mod tests {
         assert_eq!(st.config.context_style, ContextChartStyle::Dots);
 
         // Navigate down to first module (Mode) and toggle / move slot / reorder
-        for _ in 0..5 {
+        for _ in 0..6 {
             st.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         }
         let (_, tab_acts) = st.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
@@ -716,5 +794,49 @@ mod tests {
 
         let (keep_esc, _) = st.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(!keep_esc);
+    }
+
+    #[test]
+    fn single_line_mode_handles_row2_modules_and_enabled_toggle_and_error_rollback() {
+        let mut cfg = StatusBarConfig::from_preset(StatusBarPreset::Balanced);
+        cfg.layout = StatusBarLayout::SingleLine;
+        cfg.second_left = vec![StatusItemKind::Tokens];
+        cfg.left.retain(|k| *k != StatusItemKind::Tokens);
+        cfg.right.retain(|k| *k != StatusItemKind::Tokens);
+        let mut st = StatusBarOverlayState::new(cfg.clone());
+
+        let rows = StatusBarOverlayState::rows();
+        let enabled_idx = rows
+            .iter()
+            .position(|r| matches!(r, SbRowKind::Enabled))
+            .unwrap();
+        st.selected = enabled_idx;
+        let (keep, acts) = st.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert!(keep);
+        assert!(!st.config.enabled);
+        assert!(matches!(
+            acts.as_slice(),
+            [TuiAction::SaveStatusBarConfig(_)]
+        ));
+
+        let tokens_idx = rows
+            .iter()
+            .position(|r| matches!(r, SbRowKind::Module(StatusItemKind::Tokens)))
+            .unwrap();
+        st.selected = tokens_idx;
+        let (_, enable_acts) = st.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert!(matches!(
+            enable_acts.as_slice(),
+            [TuiAction::SaveStatusBarConfig(_)]
+        ));
+        assert!(
+            st.config.left.contains(&StatusItemKind::Tokens)
+                || st.config.right.contains(&StatusItemKind::Tokens)
+        );
+        assert!(!st.config.second_left.contains(&StatusItemKind::Tokens));
+
+        st.update_saved(cfg.clone(), Some(("save failed".to_owned(), true)));
+        assert_eq!(st.config, cfg);
+        assert_eq!(st.status_msg, Some(("save failed".to_owned(), true)));
     }
 }

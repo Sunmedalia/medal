@@ -8,9 +8,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use clap::Parser;
 use futures::stream;
+use medal_cli::auth::AuthStore;
 use medal_cli::cli::{Cli, OutputFormatArg};
 use medal_cli::commands::CommandAction;
-use medal_cli::config::{FileConfig, resolve_config};
+use medal_cli::config::{FileConfig, resolve_config, save_toml_file};
 use medal_cli::controller::SessionController;
 use medal_cli::input::expand_at_mentions;
 use medal_cli::output::HeadlessSink;
@@ -167,7 +168,7 @@ async fn slash_commands_plan_rewind_rename_custom_cmds_and_at_mentions_work_e2e(
             ..Default::default()
         },
     );
-    let resolved = resolve_config(
+    let mut resolved = resolve_config(
         &cli,
         Some(glob.clone()),
         None,
@@ -175,6 +176,9 @@ async fn slash_commands_plan_rewind_rename_custom_cmds_and_at_mentions_work_e2e(
         false,
         |_| None,
     )?;
+    resolved.medal_home = root.path().join("medal_home");
+    resolved.cache_path = resolved.medal_home.join("cache").join("models.dev.json");
+    save_toml_file(&resolved.medal_home.join("config.toml"), &glob)?;
     assert!(
         resolved
             .memory_files
@@ -208,9 +212,16 @@ async fn slash_commands_plan_rewind_rename_custom_cmds_and_at_mentions_work_e2e(
         None,
     )
     .await?;
-    let mut ctrl =
-        SessionController::new(wired, resolved, Some(glob), None, ModelCatalog::builtin());
-    ctrl.global_config_path = root.path().join("config.toml");
+    let mut ctrl = SessionController::with_auth_and_issues(
+        wired,
+        resolved,
+        Some(glob),
+        None,
+        ModelCatalog::builtin(),
+        AuthStore::default(),
+        true,
+        Vec::new(),
+    );
     let mut out_buf = Vec::new();
     let mut renderer = TerminalRenderer::new(
         &mut out_buf,
