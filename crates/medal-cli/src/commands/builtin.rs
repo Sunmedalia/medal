@@ -1751,6 +1751,14 @@ pub fn format_config_report(cfg: &ResolvedConfig) -> String {
     let _ = writeln!(out, "  sandbox_enabled:    {}", cfg.sandbox_enabled);
     let _ = writeln!(
         out,
+        "  sandbox_policy:     git_write={}, loopback={}, dev_caches={}, scrub_secrets={}",
+        cfg.sandbox_prefs.allow_git_write,
+        cfg.sandbox_prefs.allow_loopback,
+        cfg.sandbox_prefs.include_dev_caches,
+        cfg.sandbox_prefs.scrub_secrets
+    );
+    let _ = writeln!(
+        out,
         "  thinking:           {:?} (effort={:?})",
         cfg.thinking.mode,
         cfg.thinking.effort.map(medal_core::ReasoningEffort::as_str)

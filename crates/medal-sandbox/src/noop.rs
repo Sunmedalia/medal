@@ -8,6 +8,7 @@ use medal_core::{CommandOutput, CommandSpec, ExecutionSandbox, PathAccess, Sandb
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
+use crate::env::{SandboxEnvPolicy, apply_env_policy};
 use crate::path_guard::WorkspacePathGuard;
 use crate::process::{run_command, run_command_streaming};
 
@@ -15,6 +16,7 @@ use crate::process::{run_command, run_command_streaming};
 #[derive(Debug, Clone)]
 pub struct NoopSandbox {
     guard: WorkspacePathGuard,
+    env_policy: SandboxEnvPolicy,
 }
 
 impl NoopSandbox {
@@ -22,6 +24,7 @@ impl NoopSandbox {
     pub fn new(workspace_root: impl AsRef<Path>) -> Result<Self, SandboxError> {
         Ok(Self {
             guard: WorkspacePathGuard::new(workspace_root)?,
+            env_policy: SandboxEnvPolicy::default(),
         })
     }
 
@@ -32,7 +35,15 @@ impl NoopSandbox {
     ) -> Result<Self, SandboxError> {
         Ok(Self {
             guard: WorkspacePathGuard::new(workspace_root)?.with_read_only_roots(roots),
+            env_policy: SandboxEnvPolicy::default(),
         })
+    }
+
+    /// 配置子进程环境变量脱敏策略。
+    #[must_use]
+    pub fn with_env_policy(mut self, env_policy: SandboxEnvPolicy) -> Self {
+        self.env_policy = env_policy;
+        self
     }
 }
 
@@ -49,7 +60,8 @@ impl ExecutionSandbox for NoopSandbox {
     ) -> Result<CommandOutput, SandboxError> {
         let safe_cwd = self.guard.validate(&spec.cwd, PathAccess::Read)?;
         let mut cmd = Command::new(&spec.program);
-        cmd.args(&spec.args).current_dir(safe_cwd).envs(&spec.env);
+        cmd.args(&spec.args).current_dir(safe_cwd);
+        apply_env_policy(&mut cmd, &self.env_policy, &spec.env);
         run_command(cmd, spec.timeout, cancel).await
     }
 
@@ -61,7 +73,8 @@ impl ExecutionSandbox for NoopSandbox {
     ) -> Result<CommandOutput, SandboxError> {
         let safe_cwd = self.guard.validate(&spec.cwd, PathAccess::Read)?;
         let mut cmd = Command::new(&spec.program);
-        cmd.args(&spec.args).current_dir(safe_cwd).envs(&spec.env);
+        cmd.args(&spec.args).current_dir(safe_cwd);
+        apply_env_policy(&mut cmd, &self.env_policy, &spec.env);
         run_command_streaming(cmd, spec.timeout, cancel, Some(on_chunk)).await
     }
 }
@@ -138,5 +151,33 @@ mod tests {
             )
             .await;
         assert!(matches!(cancelled, Err(SandboxError::Cancelled)));
+    }
+
+    #[tokio::test]
+    async fn apply_env_policy_scrubs_preexisting_command_secrets_in_real_subprocess() {
+        let dir = tempdir().unwrap();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "printf '%s|%s|%s' \"${ANTHROPIC_API_KEY:-}\" \"${GITHUB_TOKEN:-}\" \"${EXPLICIT_KEY:-}\"",
+        ])
+        .current_dir(dir.path())
+        .env("ANTHROPIC_API_KEY", "leaked-secret")
+        .env("GITHUB_TOKEN", "kept-by-pass-through");
+
+        let policy = SandboxEnvPolicy {
+            scrub_secrets: true,
+            pass_through: vec!["GITHUB_TOKEN".to_owned()],
+            extra_scrub: Vec::new(),
+        };
+        let mut explicit = BTreeMap::new();
+        explicit.insert("EXPLICIT_KEY".to_owned(), "allowed-explicit".to_owned());
+        apply_env_policy(&mut cmd, &policy, &explicit);
+
+        let out = run_command(cmd, Duration::from_secs(5), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(out.exit_code, Some(0));
+        assert_eq!(out.stdout, "|kept-by-pass-through|allowed-explicit");
     }
 }

@@ -646,3 +646,97 @@ fn resume_applies_system_prompt_flags_for_this_invocation_only() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn untrusted_project_sandbox_policy_is_ignored_and_read_only_locks_git_write() -> TestResult {
+    let project = toml::from_str::<FileConfig>(
+        r#"
+        [sandbox_policy]
+        allow_git_write = true
+        allow_loopback = false
+        include_dev_caches = false
+        scrub_secrets = false
+        extra_writable_paths = ["/etc"]
+        pass_env = ["ANTHROPIC_API_KEY"]
+    "#,
+    )?;
+    let mut cli = Cli::parse_from(["medal", "--model", "deepseek-flash"]);
+    let untrusted = resolve_config(
+        &cli,
+        None,
+        Some(project.clone()),
+        &ModelCatalog::builtin(),
+        false,
+        |_| None,
+    )?;
+    assert!(!untrusted.sandbox_prefs.allow_git_write);
+    assert!(untrusted.sandbox_prefs.allow_loopback);
+    assert!(untrusted.sandbox_prefs.include_dev_caches);
+    assert!(untrusted.sandbox_prefs.scrub_secrets);
+    assert_eq!(
+        untrusted.sandbox_prefs.extra_writable_paths,
+        [] as [std::path::PathBuf; 0]
+    );
+    assert_eq!(untrusted.sandbox_prefs.pass_env, [] as [String; 0]);
+
+    // 显式信任后生效，但若使用 --sandbox read-only 仍强制禁用写权限扩张
+    cli.trust_project_config = true;
+    let trusted = resolve_config(
+        &cli,
+        None,
+        Some(project.clone()),
+        &ModelCatalog::builtin(),
+        false,
+        |_| None,
+    )?;
+    assert!(trusted.sandbox_prefs.allow_git_write);
+    assert!(!trusted.sandbox_prefs.scrub_secrets);
+
+    let ro_cli =
+        Cli::try_parse_from(["medal", "--trust-project-config", "--sandbox", "read-only"])?;
+    let ro = resolve_config(
+        &ro_cli,
+        None,
+        Some(project),
+        &ModelCatalog::builtin(),
+        false,
+        |_| None,
+    )?;
+    assert!(!ro.sandbox_prefs.allow_git_write);
+    assert!(!ro.sandbox_prefs.include_dev_caches);
+    assert_eq!(
+        ro.sandbox_prefs.extra_writable_paths,
+        [] as [std::path::PathBuf; 0]
+    );
+
+    // 启用 allow_git_write 时：.git/COMMIT_EDITMSG 不被 protected-paths 拒绝，但 .git/hooks 仍被硬拦截
+    let engine = build_policy_engine(&trusted);
+    let write_spec = ToolSpec {
+        name: "write_file".to_owned(),
+        description: String::new(),
+        input_schema: json!({}),
+        concurrency: ConcurrencySafety::MutatingSerial,
+        capability: CapabilityKind::FsWrite,
+    };
+    let hook_eval = engine.evaluate(&PolicyContext {
+        session_id: SessionId::new(),
+        workspace_root: &trusted.workspace_root,
+        spec: &write_spec,
+        input: &json!({ "path": ".git/hooks/pre-commit" }),
+        is_subagent: false,
+        sandbox_enabled: true,
+    });
+    assert!(matches!(hook_eval.decision, PolicyDecision::Deny { .. }));
+    assert_eq!(hook_eval.matched_policy, "protected-paths");
+
+    let msg_eval = engine.evaluate(&PolicyContext {
+        session_id: SessionId::new(),
+        workspace_root: &trusted.workspace_root,
+        spec: &write_spec,
+        input: &json!({ "path": ".git/COMMIT_EDITMSG" }),
+        is_subagent: false,
+        sandbox_enabled: true,
+    });
+    assert!(matches!(msg_eval.decision, PolicyDecision::Ask { .. }));
+    Ok(())
+}

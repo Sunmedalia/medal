@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use medal_core::{CommandOutput, CommandSpec, ExecutionSandbox, PathAccess, SandboxError};
 use tokio_util::sync::CancellationToken;
 
+use crate::env::{SandboxEnvPolicy, canonicalize_or_parent, default_denied_read_paths};
 use crate::path_guard::WorkspacePathGuard;
 
 /// [`SeatbeltSandbox`] 的可定制策略参数。
@@ -24,6 +25,14 @@ pub struct SeatbeltConfig {
     pub extra_read_only_paths: Vec<PathBuf>,
     /// 工作区内部强制保持只读的子路径（默认保护 `.git` 目录防止子进程篡改 Git 元数据或 hooks）。
     pub protected_read_only_subpaths: Vec<PathBuf>,
+    /// 拒绝子进程读取与写入的宿主机敏感路径（如 `~/.ssh`、`~/.aws`、`~/.medal/auth.json`）。
+    pub denied_read_paths: Vec<PathBuf>,
+    /// 是否自动附加默认敏感凭据目录拒读清单（默认 `true`）。
+    pub deny_default_secret_reads: bool,
+    /// 在阻断外网（`allow_network == false`）时是否允许访问本地回环地址 `localhost:*`（默认 `true`）。
+    pub allow_loopback: bool,
+    /// 子进程环境变量脱敏策略（默认移除常见 API Key 与凭据环境变量）。
+    pub env_policy: SandboxEnvPolicy,
     /// 若设置为 `Some(bool)`，将强制覆盖单次命令请求的网络开关。
     pub allow_network_override: Option<bool>,
 }
@@ -43,6 +52,10 @@ impl Default for SeatbeltConfig {
             extra_writable_paths: paths,
             extra_read_only_paths: Vec::new(),
             protected_read_only_subpaths: vec![PathBuf::from(".git")],
+            denied_read_paths: Vec::new(),
+            deny_default_secret_reads: true,
+            allow_loopback: true,
+            env_policy: SandboxEnvPolicy::default(),
             allow_network_override: None,
         }
     }
@@ -89,6 +102,25 @@ impl SeatbeltSandbox {
                 config.protected_read_only_subpaths.push(ro_root.clone());
             }
         }
+        // 合并默认与自定义的敏感凭据拒读路径，并排除与工作区重叠的条目避免自锁。
+        let canon_ws = guard.canonical_root();
+        let mut denied_reads = Vec::new();
+        let extra_denied = std::mem::take(&mut config.denied_read_paths);
+        let default_denied = if config.deny_default_secret_reads {
+            default_denied_read_paths(canon_ws)
+        } else {
+            Vec::new()
+        };
+        for raw in default_denied.into_iter().chain(extra_denied) {
+            let resolved = canonicalize_or_parent(&raw);
+            if resolved.starts_with(canon_ws) || canon_ws.starts_with(&resolved) {
+                continue;
+            }
+            if !denied_reads.contains(&resolved) {
+                denied_reads.push(resolved);
+            }
+        }
+        config.denied_read_paths = denied_reads;
         Ok(Self { guard, config })
     }
 
@@ -104,6 +136,25 @@ pub fn build_seatbelt_profile(
     extra_writable: &[PathBuf],
     protected_read_only: &[PathBuf],
     allow_network: bool,
+) -> String {
+    build_seatbelt_profile_with_options(
+        workspace_root,
+        extra_writable,
+        protected_read_only,
+        &[],
+        allow_network,
+        false,
+    )
+}
+
+/// 纯函数：构造含敏感凭据拒读与本地 Loopback 精细控制的 macOS SBPL 策略字符串。
+pub fn build_seatbelt_profile_with_options(
+    workspace_root: &Path,
+    extra_writable: &[PathBuf],
+    protected_read_only: &[PathBuf],
+    denied_read_paths: &[PathBuf],
+    allow_network: bool,
+    allow_loopback: bool,
 ) -> String {
     let mut profile = String::from("(version 1)\n(allow default)\n(deny file-write*)\n");
     profile.push_str("(allow file-write*\n");
@@ -123,9 +174,20 @@ pub fn build_seatbelt_profile(
     profile.push_str(")\n");
     // 设计意图：SBPL 中后出现的 rule 优先级高于前序规则，因此在工作区放行之后叠加 deny
     // 即可实现“可写工作区内部对 `.git` 等敏感子目录只读 carve-out”。
-    if !protected_read_only.is_empty() {
+    if !protected_read_only.is_empty() || !denied_read_paths.is_empty() {
         profile.push_str("(deny file-write*\n");
-        for path in protected_read_only {
+        for path in protected_read_only.iter().chain(denied_read_paths.iter()) {
+            let _ = writeln!(
+                profile,
+                "    (subpath \"{}\")",
+                escape_sbpl(&path.to_string_lossy())
+            );
+        }
+        profile.push_str(")\n");
+    }
+    if !denied_read_paths.is_empty() {
+        profile.push_str("(deny file-read*\n");
+        for path in denied_read_paths {
             let _ = writeln!(
                 profile,
                 "    (subpath \"{}\")",
@@ -138,6 +200,12 @@ pub fn build_seatbelt_profile(
         profile.push_str("(deny network-outbound)\n");
         profile.push_str("(deny network-inbound)\n");
         profile.push_str("(deny network-bind)\n");
+        if allow_loopback {
+            // 仅放行本机回环（127.0.0.1 / ::1），外网出站/入站仍保持完全阻断。
+            profile.push_str("(allow network-bind (local ip \"localhost:*\"))\n");
+            profile.push_str("(allow network-inbound (local ip \"localhost:*\"))\n");
+            profile.push_str("(allow network-outbound (remote ip \"localhost:*\"))\n");
+        }
     }
     profile
 }
@@ -208,11 +276,13 @@ impl SeatbeltSandbox {
             .config
             .allow_network_override
             .unwrap_or(spec.allow_network);
-        let profile = build_seatbelt_profile(
+        let profile = build_seatbelt_profile_with_options(
             self.guard.canonical_root(),
             &self.config.extra_writable_paths,
             &self.config.protected_read_only_subpaths,
+            &self.config.denied_read_paths,
             allow_network,
+            self.config.allow_loopback,
         );
 
         let mut cmd = tokio::process::Command::new("/usr/bin/sandbox-exec");
@@ -221,8 +291,8 @@ impl SeatbeltSandbox {
             .arg("--")
             .arg(&spec.program)
             .args(&spec.args)
-            .current_dir(safe_cwd)
-            .envs(&spec.env);
+            .current_dir(safe_cwd);
+        crate::env::apply_env_policy(&mut cmd, &self.config.env_policy, &spec.env);
         Ok(cmd)
     }
 }
@@ -296,6 +366,52 @@ mod tests {
         let spill_pos = profile.rfind(&spill_rule).unwrap();
         assert!(deny_pos > allow_pos);
         assert!(spill_pos > deny_pos);
+    }
+
+    #[test]
+    fn seatbelt_hardening_denies_secret_reads_and_allows_loopback_without_external_net() {
+        let ws = Path::new("/tmp/ws");
+        let extra = vec![PathBuf::from("/private/tmp")];
+        let protected = vec![
+            PathBuf::from("/tmp/ws/.git/hooks"),
+            PathBuf::from("/tmp/ws/.git/config"),
+        ];
+        let denied_reads = vec![
+            PathBuf::from("/Users/alice/.ssh"),
+            PathBuf::from("/Users/alice/.medal/auth.json"),
+        ];
+
+        let profile =
+            build_seatbelt_profile_with_options(ws, &extra, &protected, &denied_reads, false, true);
+        assert!(profile.contains("(deny file-read*\n"));
+        assert!(profile.contains(r#"(subpath "/Users/alice/.ssh")"#));
+        assert!(profile.contains(r#"(subpath "/Users/alice/.medal/auth.json")"#));
+        assert!(profile.contains(r#"(subpath "/tmp/ws/.git/hooks")"#));
+        assert!(profile.contains(r#"(subpath "/tmp/ws/.git/config")"#));
+
+        let deny_net_pos = profile.find("(deny network-outbound)").unwrap();
+        let allow_bind_pos = profile
+            .find("(allow network-bind (local ip \"localhost:*\"))")
+            .unwrap();
+        let allow_in_pos = profile
+            .find("(allow network-inbound (local ip \"localhost:*\"))")
+            .unwrap();
+        let allow_out_pos = profile
+            .find("(allow network-outbound (remote ip \"localhost:*\"))")
+            .unwrap();
+        assert!(allow_bind_pos > deny_net_pos);
+        assert!(allow_in_pos > deny_net_pos);
+        assert!(allow_out_pos > deny_net_pos);
+
+        let strict = build_seatbelt_profile_with_options(
+            ws,
+            &extra,
+            &protected,
+            &denied_reads,
+            false,
+            false,
+        );
+        assert!(!strict.contains("localhost:*"));
     }
 
     #[cfg(target_os = "macos")]

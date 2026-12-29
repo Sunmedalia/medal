@@ -14,14 +14,18 @@ use medal_core::{
 };
 use medal_protocol::{AgentEvent, EntryId, SessionEntry, SessionId, SessionMeta};
 use medal_provider::{ModelCatalog, UnconfiguredProvider, build_provider_from_catalog_entry};
-use medal_sandbox::{NoopSandbox, default_sandbox_for_platform_with_read_only_roots};
+use medal_sandbox::{
+    NoopSandbox, SandboxEnvPolicy, SandboxOptions, default_sandbox_for_platform_with_options,
+};
 use medal_store::{JsonlSessionStore, MemorySessionStore};
 use medal_tools::{BackgroundShellManager, CodingToolpack};
 use tempfile::TempDir;
 use tokio::sync::mpsc;
 
 use crate::auth::AuthStore;
-use crate::config::{FileConfig, ResolvedConfig, ResumePrompt, resolve_model_override_with_auth};
+use crate::config::{
+    ApiKeySource, FileConfig, ResolvedConfig, ResumePrompt, resolve_model_override_with_auth,
+};
 use crate::error::CliError;
 
 /// 控制会话工具装配与交互能力的扩展选项（默认按非交互模式装配，保持无头调用安全）。
@@ -135,16 +139,40 @@ pub fn build_sandbox_with_spill(
     spill_dir: Option<&Path>,
 ) -> Result<Arc<dyn ExecutionSandbox>, CliError> {
     let read_only_roots: Vec<PathBuf> = spill_dir.into_iter().map(Path::to_path_buf).collect();
+    let mut extra_scrub = cfg.sandbox_prefs.extra_scrub_env.clone();
+    if let ApiKeySource::EnvVar { var_name, .. } = &cfg.api_key_source
+        && !extra_scrub.contains(var_name)
+    {
+        extra_scrub.push(var_name.clone());
+    }
+    let env_policy = SandboxEnvPolicy {
+        scrub_secrets: cfg.sandbox_prefs.scrub_secrets,
+        pass_through: cfg.sandbox_prefs.pass_env.clone(),
+        extra_scrub,
+    };
+
     if cfg.sandbox_enabled {
-        Ok(default_sandbox_for_platform_with_read_only_roots(
-            &cfg.workspace_root,
+        let options = SandboxOptions {
             read_only_roots,
+            extra_writable_paths: if cfg.read_only {
+                Vec::new()
+            } else {
+                cfg.sandbox_prefs.extra_writable_paths.clone()
+            },
+            allow_git_write: cfg.sandbox_prefs.allow_git_write && !cfg.read_only,
+            allow_loopback: cfg.sandbox_prefs.allow_loopback,
+            include_dev_caches: cfg.sandbox_prefs.include_dev_caches && !cfg.read_only,
+            env_policy,
+        };
+        Ok(default_sandbox_for_platform_with_options(
+            &cfg.workspace_root,
+            options,
         )?)
     } else {
-        Ok(Arc::new(NoopSandbox::with_read_only_roots(
-            &cfg.workspace_root,
-            read_only_roots,
-        )?))
+        Ok(Arc::new(
+            NoopSandbox::with_read_only_roots(&cfg.workspace_root, read_only_roots)?
+                .with_env_policy(env_policy),
+        ))
     }
 }
 
@@ -169,7 +197,12 @@ impl medal_core::Policy for ReadOnlySandboxPolicy {
 /// 组装默认权限策略引擎：安全基线 + `.env`/私钥硬写保护 + 常见开发只读命令白名单 + 用户规则。
 pub fn build_policy_engine(cfg: &ResolvedConfig) -> PolicyEngine {
     let mut engine = PolicyEngine::new(PolicyConfig::safe_defaults()).with_mode(cfg.policy_mode);
-    engine.prepend_policy(Arc::new(ProtectedPathPolicy::default_write_protection()));
+    let protected_paths = if cfg.sandbox_prefs.allow_git_write && !cfg.read_only {
+        ProtectedPathPolicy::default_write_protection_allowing_git()
+    } else {
+        ProtectedPathPolicy::default_write_protection()
+    };
+    engine.prepend_policy(Arc::new(protected_paths));
     engine.prepend_policy(Arc::new(ShellPrefixPolicy::safe_dev_defaults()));
     // 显式 Ask / Allow 优先于内置白名单和能力默认值，Deny / HardDeny 仍全链路优先。
     engine.prepend_policy(Arc::new(RulePolicy::new(cfg.policy_rules.clone())));

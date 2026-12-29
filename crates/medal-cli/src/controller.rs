@@ -24,9 +24,9 @@ use crate::commands::{
     CommandAction, CommandExecContext, SlashCommandRegistry, discover_custom_commands,
 };
 use crate::config::{
-    ApiKeySource, CustomModelConfig, FileConfig, ResolvedConfig, TuiPreferences, edit_config_field,
-    edit_config_fields, load_toml_file, load_toml_file_lenient, parse_policy_mode,
-    parse_thinking_spec, resolve_live_target, resolve_model_override_with_auth,
+    ApiKeySource, CustomModelConfig, FileConfig, ResolvedConfig, SandboxPreferences,
+    TuiPreferences, edit_config_field, edit_config_fields, load_toml_file, load_toml_file_lenient,
+    parse_policy_mode, parse_thinking_spec, resolve_live_target, resolve_model_override_with_auth,
 };
 use crate::doctor::{StartupIssue, collect_diagnostics, execute_local_repair};
 use crate::editor::{CompletionSnapshot, SharedCompletionState};
@@ -1169,6 +1169,11 @@ impl SessionController {
         if let Some(steps) = p.max_turn_steps.or(g.max_turn_steps) {
             next_cfg.max_turn_steps = steps.max(1);
         }
+        next_cfg.sandbox_prefs = SandboxPreferences::merge(
+            current.read_only,
+            p.sandbox_policy.as_ref(),
+            g.sandbox_policy.as_ref(),
+        );
         next_cfg.tui =
             TuiPreferences::merge(current.security.fullscreen, p.tui.as_ref(), g.tui.as_ref());
         self.reconfigure_live(next_cfg).await?;
