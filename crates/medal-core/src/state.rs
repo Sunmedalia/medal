@@ -208,6 +208,7 @@ impl SessionState {
             _ => {}
         }
 
+        let jumped_branch = self.head.is_some() && entry.parent_id != self.head;
         let id = entry.id;
         self.entries.insert(id, entry);
         self.order.push(id);
@@ -216,6 +217,10 @@ impl SessionState {
             self.recompute_active_branch_metadata();
         } else {
             self.head = Some(id);
+            if jumped_branch {
+                // 兼容旧版无 BranchSwitched 节点的分叉日志：头指针跳转分支时同步重算活跃分支元数据
+                self.recompute_active_branch_metadata();
+            }
         }
         Ok(())
     }
@@ -601,5 +606,57 @@ mod tests {
             .map(|e| e.id)
             .collect();
         assert_eq!(active_ids, vec![root.id]);
+    }
+
+    #[test]
+    fn legacy_fork_without_branch_switched_recomputes_active_branch_metadata() {
+        let root = mk_entry(
+            None,
+            100,
+            EntryPayload::SessionCreated {
+                model: "claude-sonnet-5-6".to_owned(),
+                system_prompt: "sys".to_owned(),
+                workspace_root: None,
+            },
+        );
+        let rename_a = mk_entry(
+            Some(root.id),
+            200,
+            EntryPayload::SessionRenamed {
+                title: "abandoned branch A".to_owned(),
+            },
+        );
+        let model_a = mk_entry(
+            Some(rename_a.id),
+            210,
+            EntryPayload::ModelChanged {
+                previous: "claude-sonnet-5-6".to_owned(),
+                current: "gpt-6.3-astra".to_owned(),
+            },
+        );
+        let thinking_a = mk_entry(
+            Some(model_a.id),
+            220,
+            EntryPayload::ThinkingChanged {
+                thinking: ThinkingConfig::adaptive(medal_protocol::ReasoningEffort::Max),
+            },
+        );
+        // 旧版分叉日志：无 BranchSwitched 节点，分支 B 直接把 parent_id 指回 root
+        let user_b = mk_entry(
+            Some(root.id),
+            300,
+            EntryPayload::UserMessage {
+                content: vec![ContentBlock::text("branch B")],
+            },
+        );
+
+        let rebuilt = SessionState::from_entries(
+            SessionId::new(),
+            vec![root, rename_a, model_a, thinking_a, user_b],
+        )
+        .unwrap();
+        assert_eq!(rebuilt.model(), Some("claude-sonnet-5-6"));
+        assert_eq!(rebuilt.title(), None);
+        assert_eq!(rebuilt.thinking(), None);
     }
 }
