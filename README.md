@@ -38,7 +38,7 @@
 ---
 
 ```text
-  ╲ ╱  medal  v0.0.2
+  ╲ ╱  medal  v0.0.3
    ◉   medal · main
 
   ❯ Message medal…
@@ -63,7 +63,7 @@ curl -fsSL https://raw.githubusercontent.com/Sunmedalia/medal/main/install.sh | 
 
 ```bash
 # 安装指定版本、自定义目录或仅补充安装 Linux 沙箱
-curl -fsSL https://raw.githubusercontent.com/Sunmedalia/medal/main/install.sh | MEDAL_VERSION=v0.0.2 sh
+curl -fsSL https://raw.githubusercontent.com/Sunmedalia/medal/main/install.sh | MEDAL_VERSION=v0.0.3 sh
 curl -fsSL https://raw.githubusercontent.com/Sunmedalia/medal/main/install.sh | sh -s -- --dir /usr/local/bin
 curl -fsSL https://raw.githubusercontent.com/Sunmedalia/medal/main/install.sh | sh -s -- --sandbox-only
 ```

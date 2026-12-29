@@ -13,14 +13,14 @@ usage() {
 Usage: install.sh [--version <tag>] [--dir <install_dir>] [--no-sandbox | --sandbox-only]
 
 Options:
-  -v, --version <tag>   Release tag to install (default: latest, e.g. v0.0.2)
+  -v, --version <tag>   Release tag to install (default: latest, e.g. v0.0.3)
   -d, --dir <dir>       Destination directory (default: ~/.local/bin)
       --no-sandbox      Skip installing the Linux medal-bwrap sandbox helper
       --sandbox-only    Install only the Linux medal-bwrap sandbox helper
   -h, --help            Show this help message
 
 Environment variables:
-  MEDAL_VERSION          Release tag to install (default: latest, e.g. v0.0.2)
+  MEDAL_VERSION          Release tag to install (default: latest, e.g. v0.0.3)
   MEDAL_INSTALL_DIR      Destination directory (default: ~/.local/bin)
   MEDAL_REPO             GitHub repository (default: Sunmedalia/medal)
   MEDAL_INSTALL_SANDBOX  Set to 0 to skip Linux medal-bwrap installation (default: 1)
