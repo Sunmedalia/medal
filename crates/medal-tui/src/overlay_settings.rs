@@ -12,7 +12,7 @@ use crate::chrome::{
 };
 use crate::state::TuiAction;
 use crate::theme::ThemePalette;
-use crate::wrap::{display_width, truncate_str_to_width};
+use crate::wrap::{compact_model_display, display_width, truncate_str_to_width};
 
 const MAX_SETTINGS_ROWS: usize = 10;
 
@@ -472,7 +472,14 @@ impl SettingsOverlayState {
         let left_txt = truncate_str_to_width(&format!("  {label}"), left_budget);
         let left_w = display_width(&left_txt);
         let right_budget = inner_w.saturating_sub(left_w).saturating_sub(2);
-        let right_txt = truncate_str_to_width(&value_display, right_budget);
+        let right_txt = if kind == SettingItemKind::ModelPicker && right_budget >= 2 {
+            format!(
+                "{} ▸",
+                compact_model_display(&self.snapshot.model_id, right_budget.saturating_sub(2))
+            )
+        } else {
+            truncate_str_to_width(&value_display, right_budget)
+        };
         let pad_mid = inner_w
             .saturating_sub(left_w)
             .saturating_sub(display_width(&right_txt));

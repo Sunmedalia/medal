@@ -10,7 +10,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::theme::ThemePalette;
 use crate::transcript::allocate_stacked_cells;
-use crate::wrap::{display_width, truncate_line_to_width, truncate_str_to_width};
+use crate::wrap::{
+    compact_model_display, display_width, truncate_line_to_width, truncate_str_to_width,
+};
+
+const DEFAULT_MODEL_MAX_WIDTH: usize = 26;
 
 /// 状态栏行数布局模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -522,45 +526,26 @@ fn render_status_row(
     is_preview: bool,
 ) {
     let w = usize::from(row_rect.width);
-    let mut left_spans = Vec::new();
-    for (idx, kind) in left_kinds
-        .iter()
-        .filter_map(|&k| format_status_item(k, cfg, view, theme, is_preview))
-        .enumerate()
-    {
-        if idx == 0 {
-            left_spans.push(Span::raw("  "));
-        } else {
-            left_spans.push(Span::styled("  ", theme.dim));
-        }
-        left_spans.extend(kind);
-    }
-
+    let max_right_budget = w.saturating_sub(14);
+    let right_model_budget = DEFAULT_MODEL_MAX_WIDTH.min(max_right_budget.max(12));
     let mut right_blocks: Vec<Vec<Span<'static>>> = right_kinds
         .iter()
-        .filter_map(|&k| format_status_item(k, cfg, view, theme, is_preview))
+        .filter_map(|&k| format_status_item(k, cfg, view, theme, is_preview, right_model_budget))
         .collect();
 
     // 窄终端从右侧低优先级尾项开始退让，保证布局紧凑不挤压核心左侧字段。
-    let max_right_budget = w.saturating_sub(14);
     while !right_blocks.is_empty() && blocks_display_width(&right_blocks) > max_right_budget {
         right_blocks.pop();
     }
 
-    let mut right_spans = Vec::new();
-    for (idx, block) in right_blocks.into_iter().enumerate() {
-        if idx > 0 {
-            right_spans.push(Span::styled("  ", theme.dim));
-        }
-        right_spans.extend(block);
-    }
-    if !right_spans.is_empty() {
-        right_spans.push(Span::raw("  "));
-    }
-
-    let right_line = Line::from(right_spans);
+    let right_line = build_right_status_line(right_blocks, theme);
     let right_w = line_display_width(&right_line);
     let left_budget = w.saturating_sub(right_w.saturating_add(1));
+    let left_model_budget =
+        compute_left_model_budget(left_kinds, cfg, view, theme, is_preview, left_budget);
+    let left_spans =
+        format_left_status_spans(left_kinds, cfg, view, theme, is_preview, left_model_budget);
+
     let mut line = truncate_line_to_width(
         &Line::from(left_spans),
         u16::try_from(left_budget).unwrap_or(0),
@@ -571,6 +556,97 @@ fn render_status_row(
     }
     line.spans.extend(right_line.spans);
     truncate_line_to_width(&line, row_rect.width).render(row_rect, buf);
+}
+
+fn build_right_status_line(
+    right_blocks: Vec<Vec<Span<'static>>>,
+    theme: &ThemePalette,
+) -> Line<'static> {
+    let mut right_spans = Vec::new();
+    for (idx, block) in right_blocks.into_iter().enumerate() {
+        if idx > 0 {
+            right_spans.push(Span::styled("  ", theme.dim));
+        }
+        right_spans.extend(block);
+    }
+    if !right_spans.is_empty() {
+        right_spans.push(Span::raw("  "));
+    }
+    Line::from(right_spans)
+}
+
+fn compute_left_model_budget(
+    left_kinds: &[StatusItemKind],
+    cfg: &StatusBarConfig,
+    view: &StatusBarView<'_>,
+    theme: &ThemePalette,
+    is_preview: bool,
+    left_budget: usize,
+) -> usize {
+    if !left_kinds.contains(&StatusItemKind::Model) {
+        return DEFAULT_MODEL_MAX_WIDTH;
+    }
+    let mut other_left_w = 0usize;
+    let mut before_model_w = 0usize;
+    let mut seen_model = false;
+    let mut visible_count = 0usize;
+    let mut seen_before = 0usize;
+    for &k in left_kinds {
+        if k == StatusItemKind::Model {
+            visible_count += 1;
+            if !seen_model {
+                seen_model = true;
+            }
+            continue;
+        }
+        if let Some(spans) =
+            format_status_item(k, cfg, view, theme, is_preview, DEFAULT_MODEL_MAX_WIDTH)
+        {
+            visible_count += 1;
+            let block_w: usize = spans
+                .iter()
+                .map(|s| display_width(s.content.as_ref()))
+                .sum();
+            other_left_w = other_left_w.saturating_add(block_w);
+            if !seen_model {
+                before_model_w = before_model_w.saturating_add(block_w);
+                seen_before += 1;
+            }
+        }
+    }
+    other_left_w = other_left_w.saturating_add(visible_count.saturating_mul(2));
+    before_model_w = before_model_w.saturating_add(seen_before.saturating_add(1).saturating_mul(2));
+    let avail_all = left_budget.saturating_sub(other_left_w);
+    let avail_before = left_budget.saturating_sub(before_model_w);
+    if avail_all >= 8 {
+        DEFAULT_MODEL_MAX_WIDTH.min(avail_all)
+    } else {
+        DEFAULT_MODEL_MAX_WIDTH.min(avail_before.max(8))
+    }
+}
+
+fn format_left_status_spans(
+    left_kinds: &[StatusItemKind],
+    cfg: &StatusBarConfig,
+    view: &StatusBarView<'_>,
+    theme: &ThemePalette,
+    is_preview: bool,
+    model_max_width: usize,
+) -> Vec<Span<'static>> {
+    let mut left_spans = Vec::new();
+    for (idx, kind) in left_kinds
+        .iter()
+        .filter_map(|&k| format_status_item(k, cfg, view, theme, is_preview, model_max_width))
+        .enumerate()
+    {
+        if idx == 0 {
+            left_spans.push(Span::raw("  "));
+        } else {
+            left_spans.push(Span::styled("  ", theme.dim));
+        }
+        left_spans.extend(kind);
+    }
+    left_spans
 }
 
 fn line_display_width(line: &Line<'_>) -> usize {
@@ -599,6 +675,7 @@ fn format_status_item(
     view: &StatusBarView<'_>,
     theme: &ThemePalette,
     is_preview: bool,
+    model_max_width: usize,
 ) -> Option<Vec<Span<'static>>> {
     match kind {
         StatusItemKind::Mode => {
@@ -615,7 +692,7 @@ fn format_status_item(
         StatusItemKind::Model => {
             if view.provider_ready {
                 Some(vec![Span::styled(
-                    truncate_str_to_width(view.model_id, 26),
+                    compact_model_display(view.model_id, model_max_width),
                     theme.dim,
                 )])
             } else {
@@ -1139,5 +1216,41 @@ mod tests {
         assert!(glyphs.contains('▓'), "{glyphs}");
         assert!(glyphs.contains('█'), "{glyphs}");
         assert!(glyphs.contains('▒'), "{glyphs}");
+    }
+
+    #[test]
+    fn long_vendor_prefixed_model_strips_vendor_to_preserve_model_and_effort() {
+        let cfg = StatusBarConfig::default();
+        let mut view = test_view();
+        view.model_id = "workbuddy-ai/deepseek-v4.1-flash";
+        let wide_row = &render_row_text(&cfg, &view, 100, 1, false)[0];
+        assert!(wide_row.contains("deepseek-v4.1-flash"), "{wide_row}");
+        assert!(!wide_row.contains("workbuddy-ai/"), "{wide_row}");
+
+        view.model_id = "openai/gpt-6.3-astra";
+        view.cumulative_usage = TokenUsage::default();
+        view.estimated_cost_usd = None;
+        let mid_row = &render_row_text(&cfg, &view, 64, 1, false)[0];
+        assert!(mid_row.contains("gpt-6.3-astra"), "{mid_row}");
+        assert!(!mid_row.contains("openai/"), "{mid_row}");
+        assert!(mid_row.contains("high"), "{mid_row}");
+
+        let tight_view = test_view();
+        let narrow_row = &render_row_text(
+            &cfg,
+            &StatusBarView {
+                model_id: "openai/gpt-6.3-astra",
+                ..tight_view
+            },
+            56,
+            1,
+            false,
+        )[0];
+        assert!(narrow_row.contains("gp"), "{narrow_row}");
+        assert!(!narrow_row.contains("openai/"), "{narrow_row}");
+
+        view.model_id = "openai/gpt-5";
+        let short_row = &render_row_text(&cfg, &view, 100, 1, false)[0];
+        assert!(short_row.contains("openai/gpt-5"), "{short_row}");
     }
 }

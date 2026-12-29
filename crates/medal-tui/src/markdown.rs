@@ -1023,16 +1023,19 @@ impl<'a> MarkdownRenderer<'a> {
 
     fn on_code(&mut self, code: &str) {
         if let Some(img) = self.image_stack.last_mut() {
-            img.label.push('`');
             img.label.push_str(code);
-            img.label.push('`');
             return;
         }
         if let Some(top) = self.link_stack.last_mut() {
             top.label.push_str(code);
         }
+        let rendered = if self.theme.use_color {
+            code.to_owned()
+        } else {
+            format!("`{code}`")
+        };
         if let Some(tb) = &mut self.table_state {
-            tb.push_span(Span::styled(format!("`{code}`"), self.theme.code_inline));
+            tb.push_span(Span::styled(rendered, self.theme.code_inline));
             return;
         }
         if self.need_list_prefix {
@@ -1041,12 +1044,10 @@ impl<'a> MarkdownRenderer<'a> {
         }
         self.ensure_heading_prefix();
         if self.active_heading.is_some() {
-            self.heading_chars = self
-                .heading_chars
-                .saturating_add(display_width(code).saturating_add(2));
+            self.heading_chars = self.heading_chars.saturating_add(display_width(&rendered));
         }
         self.cur_spans
-            .push(Span::styled(format!("`{code}`"), self.theme.code_inline));
+            .push(Span::styled(rendered, self.theme.code_inline));
     }
 
     fn finish(mut self) -> Vec<Line<'static>> {
@@ -2066,7 +2067,10 @@ See [medal docs](https://example.com/docs) and:\n\
 
         let lines = render_markdown(md, 54, &theme);
         let joined = lines_to_text(&lines).join("\n");
-        assert!(joined.contains("▌ `Core` Heading"), "{joined}");
+        assert!(joined.contains("▌ Core Heading"), "{joined}");
+        assert!(!joined.contains("`Core`"), "{joined}");
+        assert!(joined.contains("fn"), "{joined}");
+        assert!(!joined.contains("`fn`"), "{joined}");
         assert!(joined.contains("───"), "{joined}");
         assert!(joined.contains("◆ Sub Section"), "{joined}");
         assert!(joined.contains("╭─"), "{joined}");
@@ -2213,5 +2217,42 @@ See [medal docs](https://example.com/docs) and:\n\
         let img = render_markdown("![arch diagram](https://example.com/a.png)", 60, &theme);
         let img_txt = lines_to_text(&img).join("\n");
         assert!(img_txt.contains("[img: arch diagram] (https://example.com/a.png)"));
+    }
+
+    #[test]
+    fn inline_code_strips_backticks_in_color_and_handles_cjk_separators() {
+        let md = "运行 `cargo check`、`cargo test` 或 `cargo clippy`";
+        let colored = ThemePalette::adaptive(true);
+        let c_lines = render_markdown(md, 80, &colored);
+        let c_text = lines_to_text(&c_lines).join("\n");
+        assert_eq!(c_text, "运行 cargo check、cargo test 或 cargo clippy");
+        assert!(!c_text.contains('`'));
+
+        let spans: Vec<_> = c_lines.iter().flat_map(|l| l.spans.iter()).collect();
+        for cmd in ["cargo check", "cargo test", "cargo clippy"] {
+            assert!(
+                spans
+                    .iter()
+                    .any(|s| s.content == cmd && s.style == colored.code_inline),
+                "expected styled inline code span for {cmd}: {spans:?}"
+            );
+        }
+        for sep in ["、", " 或 "] {
+            assert!(
+                spans
+                    .iter()
+                    .any(|s| s.content == sep && s.style == colored.normal),
+                "expected plain separator span for {sep:?}: {spans:?}"
+            );
+        }
+
+        let mono = ThemePalette::adaptive(false);
+        let m_lines = render_markdown(md, 80, &mono);
+        assert!(
+            m_lines
+                .iter()
+                .flat_map(|l| l.spans.iter())
+                .any(|s| s.content == "`cargo check`" && s.style == mono.code_inline)
+        );
     }
 }

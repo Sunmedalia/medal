@@ -14,7 +14,10 @@ use crate::widgets::{
     push_streaming_thinking_lines, push_streaming_tools_lines, render_active_area,
     render_status_strip,
 };
-use crate::wrap::{display_width, truncate_line_to_width, truncate_str_to_width, wrap_line};
+use crate::wrap::{
+    compact_model_display_with_threshold, display_width, truncate_line_to_width,
+    truncate_str_to_width, wrap_line,
+};
 
 #[derive(Debug, Clone)]
 struct TranscriptLineCache {
@@ -423,8 +426,9 @@ fn render_top_header_bar(state: &TuiState, area: Rect, max_scroll: usize, buf: &
         format!(" ↑ {pct}% · Alt+End follow · /fs exit ")
     };
     let right_w = display_width(&right_text);
+    let left_budget = w.saturating_sub(right_w.saturating_add(1));
 
-    let left_spans = vec![
+    let mut left_spans = vec![
         Span::styled(" ◆ medal ", theme.brand),
         Span::styled(format!("v{}", state.config.version), theme.dim),
         Span::styled(
@@ -432,9 +436,18 @@ fn render_top_header_bar(state: &TuiState, area: Rect, max_scroll: usize, buf: &
             theme.dim,
         ),
         Span::styled(ready_dot.0, ready_dot.1),
-        Span::styled(format!(" {}", state.session.model_id), theme.normal),
     ];
-    let left_budget = w.saturating_sub(right_w.saturating_add(1));
+    let prefix_w: usize = left_spans
+        .iter()
+        .map(|s| display_width(s.content.as_ref()))
+        .sum();
+    let model_budget = left_budget.saturating_sub(prefix_w.saturating_add(1));
+    let model_label =
+        compact_model_display_with_threshold(&state.session.model_id, 28, model_budget);
+    if !model_label.is_empty() {
+        left_spans.push(Span::styled(format!(" {model_label}"), theme.normal));
+    }
+
     let mut line = truncate_line_to_width(
         &Line::from(left_spans),
         u16::try_from(left_budget).unwrap_or(0),
@@ -734,5 +747,17 @@ mod tests {
             .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref()))
             .collect();
         assert!(flushed.contains("post-rewind-branch"));
+    }
+
+    #[test]
+    fn header_bar_strips_vendor_prefix_when_model_name_is_long() {
+        let mut st = fullscreen_test_state(false);
+        st.session.model_id = "workbuddy-ai/deepseek-v4.1-flash".to_owned();
+        let area = Rect::new(0, 0, 80, 12);
+        let mut buf = Buffer::empty(area);
+        render_fullscreen_workspace(&mut st, area, &mut buf);
+        let header = buf_text(&buf, Rect::new(0, 0, 80, 1));
+        assert!(header.contains("deepseek-v4.1-flash"), "{header}");
+        assert!(!header.contains("workbuddy-ai/"), "{header}");
     }
 }

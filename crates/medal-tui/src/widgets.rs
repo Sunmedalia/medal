@@ -10,7 +10,7 @@ use crate::fullscreen::status_bar_view_from_state;
 use crate::popup::{ActiveOverlay, render_help_overlay, render_picker_box};
 use crate::state::TuiState;
 use crate::status_bar::{desired_status_bar_height, render_status_bar};
-use crate::wrap::{truncate_line_to_width, truncate_str_to_width};
+use crate::wrap::{compact_model_display, truncate_line_to_width, truncate_str_to_width};
 
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -329,6 +329,8 @@ fn render_overlay_area(
                 "ready-only"
             };
             let hint = format!(" Enter select · Tab {scope} · Ctrl+K key · F5 sync ");
+            let inner_w = usize::from(area.width).saturating_sub(4);
+            let label_budget = (inner_w / 2).max(16).min(inner_w).saturating_sub(2);
             render_picker_box(
                 &mp.picker,
                 area,
@@ -339,7 +341,11 @@ fn render_overlay_area(
                     let meta = format!("{ready} {}  {}k", m.provider_id, m.context_window / 1000);
                     let active = m.model_id == state.session.model_id
                         && m.provider_id == state.session.provider_id;
-                    (m.model_id.clone(), meta, active)
+                    (
+                        compact_model_display(&m.model_id, label_budget),
+                        meta,
+                        active,
+                    )
                 },
                 &hint,
             )
@@ -371,11 +377,12 @@ fn render_overlay_area(
                 |s| {
                     let sid = s.id.to_string();
                     let short = &sid[..sid.len().min(8)];
+                    let model_display = compact_model_display(&s.model, 24);
                     let label = s
                         .title
                         .clone()
-                        .unwrap_or_else(|| format!("{short} ({})", s.model));
-                    let meta = format!("{short} · {} · {} entries", s.model, s.entry_count);
+                        .unwrap_or_else(|| format!("{short} ({model_display})"));
+                    let meta = format!("{short} · {model_display} · {} entries", s.entry_count);
                     (label, meta, s.is_current)
                 },
                 &hint,

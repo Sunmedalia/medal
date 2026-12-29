@@ -3826,4 +3826,88 @@ mod tests {
             }]
         );
     }
+
+    #[test]
+    fn model_picker_and_settings_strip_long_vendor_prefix_but_preserve_switch_action() {
+        use medal_core::CacheTtl;
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+
+        let mut state = test_state();
+        state.models = vec![ModelOption {
+            provider_id: "openrouter".to_owned(),
+            model_id: "workbuddy-ai/deepseek-v4.1-flash".to_owned(),
+            display_name: "DeepSeek V4.1 Flash".to_owned(),
+            protocol: WireProtocol::OpenAiChat,
+            context_window: 128_000,
+            max_output_tokens: 8_192,
+            supports_thinking: true,
+            input_per_mtok: None,
+            output_per_mtok: None,
+            auth_ready: true,
+            auth_tag: None,
+        }];
+        state.apply_tui_event(TuiEvent::OpenModelPicker, 46);
+        let h = desired_viewport_height(&state, 46, 20);
+        let area = Rect::new(0, 0, 46, h);
+        let mut buf = Buffer::empty(area);
+        render_inline_viewport(&state, area, 20, &mut buf);
+        let rendered: String = (0..h)
+            .map(|y| {
+                (0..46)
+                    .filter_map(|x| buf.cell((x, y)).map(ratatui::buffer::Cell::symbol))
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("deepseek-v4.1-flash"), "{rendered}");
+        assert!(!rendered.contains("workbuddy-ai/"), "{rendered}");
+
+        let switch_act = state.handle_key(key(KeyCode::Enter), 46, 20);
+        assert_eq!(
+            switch_act,
+            vec![TuiAction::SwitchModel(
+                "openrouter/workbuddy-ai/deepseek-v4.1-flash".to_owned()
+            )]
+        );
+
+        state.apply_tui_event(
+            TuiEvent::OpenSettingsOverlay(SettingsSnapshot {
+                model_id: "workbuddy-ai/deepseek-v4.1-flash".to_owned(),
+                effort: "medium".to_owned(),
+                policy_mode: PolicyMode::Standard,
+                cache_ttl: CacheTtl::Standard,
+                sandbox_enabled: true,
+                sandbox_locked: false,
+                read_only: false,
+                load_project_memory: true,
+                show_live_thinking: false,
+                max_tokens: 16384,
+                max_turn_steps: 32,
+                base_url: None,
+                has_project_config: false,
+                trust_project_config: false,
+                fullscreen: false,
+                mouse_scroll: true,
+                markdown_line_numbers: true,
+                config_path: "~/.medal/config.toml".to_owned(),
+                api_key_summary: "configured".to_owned(),
+            }),
+            50,
+        );
+        let sh = desired_viewport_height(&state, 50, 20);
+        let s_area = Rect::new(0, 0, 50, sh);
+        let mut s_buf = Buffer::empty(s_area);
+        render_inline_viewport(&state, s_area, 20, &mut s_buf);
+        let s_rendered: String = (0..sh)
+            .map(|y| {
+                (0..50)
+                    .filter_map(|x| s_buf.cell((x, y)).map(ratatui::buffer::Cell::symbol))
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(s_rendered.contains("deepseek-v4.1-flash ▸"), "{s_rendered}");
+        assert!(!s_rendered.contains("workbuddy-ai/"), "{s_rendered}");
+    }
 }

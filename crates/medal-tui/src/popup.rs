@@ -27,7 +27,9 @@ use crate::theme::ThemePalette;
 use crate::transcript::{
     TranscriptEntry, TranscriptLog, format_tool_header, render_entry_inspector_with_opts,
 };
-use crate::wrap::{display_width, truncate_line_to_width, truncate_str_to_width, wrap_line};
+use crate::wrap::{
+    display_width, strip_model_vendor, truncate_line_to_width, truncate_str_to_width, wrap_line,
+};
 
 const MAX_INDEXED_FILES: usize = 4_000;
 pub(crate) const MAX_POPUP_ROWS: usize = 8;
@@ -268,6 +270,8 @@ pub struct AutocompletePopup {
     pub navigated: bool,
     /// 当前候选集合所属的语法上下文。
     pub kind: AutocompleteKind,
+    /// 当前是否显示精简后的模型名称（超宽时优先隐藏厂商前缀）。
+    compact_model_display: bool,
 }
 
 impl AutocompletePopup {
@@ -279,6 +283,7 @@ impl AutocompletePopup {
         self.visible = false;
         self.navigated = false;
         self.kind = AutocompleteKind::None;
+        self.compact_model_display = false;
     }
 
     /// 上移选中项。
@@ -352,6 +357,7 @@ impl AutocompletePopup {
                     trimmed_start,
                     prefix.len(),
                     AutocompleteKind::SlashCommand,
+                    false,
                 );
                 return;
             }
@@ -360,7 +366,7 @@ impl AutocompletePopup {
                 let arg_part = rest.trim_start_matches(char::is_whitespace);
                 if !arg_part.contains(char::is_whitespace) {
                     let arg_start = prefix.len() - arg_part.len();
-                    let candidates = compute_arg_candidates(
+                    let (candidates, compact_models) = compute_arg_candidates(
                         cmd_raw, arg_part, commands, models, sessions, providers, files,
                     );
                     self.set_candidates(
@@ -368,6 +374,7 @@ impl AutocompletePopup {
                         arg_start,
                         prefix.len(),
                         AutocompleteKind::SlashArg,
+                        compact_models,
                     );
                     return;
                 }
@@ -380,6 +387,7 @@ impl AutocompletePopup {
                 at_start,
                 prefix.len(),
                 AutocompleteKind::AtFile,
+                false,
             );
             return;
         }
@@ -393,6 +401,7 @@ impl AutocompletePopup {
         start: usize,
         end: usize,
         kind: AutocompleteKind,
+        compact_model_display: bool,
     ) {
         self.items = items;
         self.replace_range = (start, end);
@@ -405,6 +414,7 @@ impl AutocompletePopup {
         } else {
             AutocompleteKind::None
         };
+        self.compact_model_display = self.visible && compact_model_display;
     }
 
     /// 浮窗当前所需显示行数（包含上下边框）。
@@ -452,57 +462,18 @@ impl AutocompletePopup {
             let Some(item) = self.items.get(idx) else {
                 break;
             };
-            let is_sel = idx == self.selected;
-            let base_style = if is_sel {
-                theme.selection
-            } else {
-                theme.normal
-            };
-            let hl_style = if is_sel {
-                theme.selection
-            } else {
-                theme.match_highlight
-            };
-            let desc_style = if is_sel { theme.selection } else { theme.dim };
-
-            let left_budget = (inner_w / 2).max(16).min(inner_w);
-            let mut left_spans = highlight_matched_str(
-                &item.display,
-                &item.match_indices,
-                base_style,
-                hl_style,
-                left_budget,
-            );
-            let left_w: usize = left_spans
-                .iter()
-                .map(|s| display_width(s.content.as_ref()))
-                .sum();
-
-            let mut spans = vec![Span::styled("  ", theme.border_focus)];
-            spans.append(&mut left_spans);
-
-            let right_budget = inner_w.saturating_sub(left_w).saturating_sub(2);
-            if right_budget > 4 && !item.description.is_empty() {
-                spans.push(Span::styled("  ", base_style));
-                let desc = truncate_str_to_width(&item.description, right_budget);
-                let used = left_w + 2 + display_width(&desc);
-                spans.push(Span::styled(desc, desc_style));
-                let pad = inner_w.saturating_sub(used);
-                if pad > 0 {
-                    spans.push(Span::styled(" ".repeat(pad), base_style));
-                }
-            } else {
-                let pad = inner_w.saturating_sub(left_w);
-                if pad > 0 {
-                    spans.push(Span::styled(" ".repeat(pad), base_style));
-                }
-            }
-            spans.push(Span::styled("  ", theme.border_focus));
             let row_y = area
                 .y
                 .saturating_add(1)
                 .saturating_add(u16::try_from(row).unwrap_or(0));
-            Line::from(spans).render(Rect::new(area.x, row_y, area.width, 1), buf);
+            self.render_item_row(
+                item,
+                idx == self.selected,
+                inner_w,
+                Rect::new(area.x, row_y, area.width, 1),
+                buf,
+                theme,
+            );
         }
 
         let bottom_y = area.y.saturating_add(area.height.saturating_sub(1));
@@ -516,6 +487,77 @@ impl AutocompletePopup {
             Span::styled(" ".repeat(fill_bot), theme.border_focus),
         ])
         .render(Rect::new(area.x, bottom_y, area.width, 1), buf);
+    }
+
+    fn render_item_row(
+        &self,
+        item: &CompletionItem,
+        is_sel: bool,
+        inner_w: usize,
+        row_rect: Rect,
+        buf: &mut Buffer,
+        theme: &ThemePalette,
+    ) {
+        let base_style = if is_sel {
+            theme.selection
+        } else {
+            theme.normal
+        };
+        let hl_style = if is_sel {
+            theme.selection
+        } else {
+            theme.match_highlight
+        };
+        let desc_style = if is_sel { theme.selection } else { theme.dim };
+
+        let left_budget = (inner_w / 2).max(16).min(inner_w);
+        let mut shifted_indices: Option<Vec<usize>> = None;
+        let mut display_text = item.display.as_str();
+        if self.compact_model_display
+            && display_width(display_text) > left_budget
+            && let Some((prefix_chars, short_model)) = strip_model_vendor(display_text)
+        {
+            display_text = short_model;
+            shifted_indices = Some(
+                item.match_indices
+                    .iter()
+                    .filter_map(|&i| i.checked_sub(prefix_chars))
+                    .collect(),
+            );
+        }
+        let mut left_spans = highlight_matched_str(
+            display_text,
+            shifted_indices.as_deref().unwrap_or(&item.match_indices),
+            base_style,
+            hl_style,
+            left_budget,
+        );
+        let left_w: usize = left_spans
+            .iter()
+            .map(|s| display_width(s.content.as_ref()))
+            .sum();
+
+        let mut spans = vec![Span::styled("  ", theme.border_focus)];
+        spans.append(&mut left_spans);
+
+        let right_budget = inner_w.saturating_sub(left_w).saturating_sub(2);
+        if right_budget > 4 && !item.description.is_empty() {
+            spans.push(Span::styled("  ", base_style));
+            let desc = truncate_str_to_width(&item.description, right_budget);
+            let used = left_w + 2 + display_width(&desc);
+            spans.push(Span::styled(desc, desc_style));
+            let pad = inner_w.saturating_sub(used);
+            if pad > 0 {
+                spans.push(Span::styled(" ".repeat(pad), base_style));
+            }
+        } else {
+            let pad = inner_w.saturating_sub(left_w);
+            if pad > 0 {
+                spans.push(Span::styled(" ".repeat(pad), base_style));
+            }
+        }
+        spans.push(Span::styled("  ", theme.border_focus));
+        Line::from(spans).render(row_rect, buf);
     }
 }
 
@@ -621,31 +663,31 @@ fn compute_arg_candidates(
     sessions: &[SessionOption],
     providers: &[String],
     files: &FileIndex,
-) -> Vec<CompletionItem> {
+) -> (Vec<CompletionItem>, bool) {
     let key = cmd_raw.to_ascii_lowercase();
     let Some(cmd) = commands
         .iter()
         .find(|c| c.name == key || c.aliases.iter().any(|a| a == &key))
     else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let needle = arg_prefix.to_ascii_lowercase();
     match cmd.completer {
-        SlashCompleterKind::ProviderId => complete_provider_ids(providers, &needle),
-        SlashCompleterKind::CommandName => complete_command_names(commands, &needle),
-        SlashCompleterKind::ModelId => complete_model_ids(models, &needle),
-        SlashCompleterKind::SessionId => complete_session_ids(sessions, &needle),
+        SlashCompleterKind::ProviderId => (complete_provider_ids(providers, &needle), false),
+        SlashCompleterKind::CommandName => (complete_command_names(commands, &needle), false),
+        SlashCompleterKind::ModelId => (complete_model_ids(models, &needle), true),
+        SlashCompleterKind::SessionId => (complete_session_ids(sessions, &needle), false),
         SlashCompleterKind::PlanArg => {
             let mut out = filter_static_choices(
                 &[("off", "Exit Plan mode"), ("exit", "Exit Plan mode")],
                 &needle,
             );
             out.extend(complete_file_items(files, &needle));
-            out
+            (out, false)
         }
-        SlashCompleterKind::FilePath => complete_file_items(files, &needle),
-        SlashCompleterKind::None => Vec::new(),
-        other => static_arg_candidates(other, &needle),
+        SlashCompleterKind::FilePath => (complete_file_items(files, &needle), false),
+        SlashCompleterKind::None => (Vec::new(), false),
+        other => (static_arg_candidates(other, &needle), false),
     }
 }
 
@@ -2898,5 +2940,47 @@ mod tests {
         for y in 1..8 {
             assert_eq!(app_buf.cell((49, y)).unwrap().symbol(), "│");
         }
+    }
+
+    #[test]
+    fn autocomplete_strips_vendor_prefix_on_narrow_width() {
+        let cmds = vec![SlashCommandItem {
+            name: "model".to_owned(),
+            aliases: Vec::new(),
+            category: "Model".to_owned(),
+            arg_hint: Some("[model_id]".to_owned()),
+            summary: "Switch model".to_owned(),
+            completer: SlashCompleterKind::ModelId,
+        }];
+        let files = FileIndex::default();
+        let theme = ThemePalette::adaptive(true);
+        let mut model_popup = AutocompletePopup::default();
+        let long_model = ModelOption {
+            provider_id: "workbuddy-ai".to_owned(),
+            model_id: "workbuddy-ai/deepseek-v4.1-flash".to_owned(),
+            display_name: "DeepSeek V4.1 Flash".to_owned(),
+            protocol: WireProtocol::OpenAiChat,
+            context_window: 128_000,
+            max_output_tokens: 8_192,
+            supports_thinking: true,
+            input_per_mtok: None,
+            output_per_mtok: None,
+            auth_ready: true,
+            auth_tag: None,
+        };
+        let input = "/model deep";
+        model_popup.recompute(input, input.len(), &cmds, &[long_model], &[], &[], &files);
+        assert_eq!(
+            model_popup.current().unwrap().replacement,
+            "workbuddy-ai/deepseek-v4.1-flash"
+        );
+        let narrow_area = Rect::new(0, 0, 44, 4);
+        let mut narrow_buf = Buffer::empty(narrow_area);
+        model_popup.render(narrow_area, &mut narrow_buf, &theme);
+        let line_text: String = (0..44)
+            .map(|x| narrow_buf.cell((x, 1)).unwrap().symbol())
+            .collect();
+        assert!(line_text.contains("deepseek-v4.1-flash"), "{line_text}");
+        assert!(!line_text.contains("workbuddy-ai/"), "{line_text}");
     }
 }
