@@ -30,7 +30,8 @@ use tracing::Instrument;
 use crate::compaction::DeterministicCompactor;
 use crate::context::{
     ContextBreakdown, ContextBudget, ContextProjector, ProjectionConfig, TokenEstimator,
-    plan_micro_compaction, project_messages_slice,
+    find_active_prune_watermark, plan_micro_compaction, project_messages_slice,
+    resolve_effective_system_prompt,
 };
 use crate::error::{CoreError, ProviderError, StateError};
 use crate::pipeline::{ApprovalBroker, MalformedInputMap, ToolPipeline};
@@ -533,6 +534,12 @@ impl AgentRuntime {
             .projection
             .model_override
             .get_or_insert_with(|| config.model.clone());
+        // 若调用方未在启动配置中显式启用思考模式，则延续活跃分支上持久化的 ThinkingChanged。
+        if !config.projection.thinking.is_enabled()
+            && let Some(saved_thinking) = state.thinking().cloned()
+        {
+            config.projection.thinking = saved_thinking;
+        }
 
         Self::spawn_actor(state, config, deps).await
     }
@@ -645,6 +652,7 @@ struct SessionActor {
     journal: SessionJournal,
     policy: Arc<RwLock<PolicyEngine>>,
     thinking: Arc<RwLock<ThinkingConfig>>,
+    initial_thinking: ThinkingConfig,
     hooks: Arc<Vec<Arc<dyn Hook>>>,
     approvals: ApprovalBroker,
     questions: UserQuestionBroker,
@@ -665,7 +673,8 @@ impl SessionActor {
     ) -> Self {
         let journal = SessionJournal::new(state, Arc::clone(&deps.store));
         let policy = Arc::new(RwLock::new(deps.policy.clone()));
-        let thinking = Arc::new(RwLock::new(config.projection.thinking.clone()));
+        let initial_thinking = config.projection.thinking.clone();
+        let thinking = Arc::new(RwLock::new(initial_thinking.clone()));
         let hooks = Arc::new(deps.hooks.clone());
         Self {
             config,
@@ -673,6 +682,7 @@ impl SessionActor {
             journal,
             policy,
             thinking,
+            initial_thinking,
             hooks,
             approvals: ApprovalBroker::new(),
             questions: UserQuestionBroker::new(),
@@ -1076,6 +1086,7 @@ impl SessionActor {
         self.config.projection.model_override = Some(spec.model_id);
         self.config.projection.max_tokens = spec.max_tokens;
         self.config.projection.thinking = spec.thinking.clone();
+        self.initial_thinking = spec.thinking.clone();
         *self.thinking.write().await = spec.thinking;
         self.config.projection.cache_ttl = spec.cache_ttl;
         self.deps.provider = spec.provider;
@@ -1137,6 +1148,7 @@ impl SessionActor {
         self.config.projection.model_override = Some(spec.model_id);
         self.config.projection.max_tokens = spec.max_tokens;
         self.config.projection.thinking = spec.thinking.clone();
+        self.initial_thinking = spec.thinking.clone();
         *self.thinking.write().await = spec.thinking;
         self.config.projection.cache_ttl = spec.cache_ttl;
         self.config.max_turn_steps = spec.max_turn_steps.max(1);
@@ -1235,9 +1247,17 @@ impl SessionActor {
         self.active_task = Some(ActiveTask::Compaction(ActiveCompaction { token, handle }));
     }
 
-    async fn handle_fork(&self, from_entry_id: EntryId) {
+    async fn handle_fork(&mut self, from_entry_id: EntryId) {
         match self.journal.fork_to(from_entry_id).await {
             Ok(new_head_id) => {
+                // 同步活跃分支的持久化思考配置到内存态，但不额外发射 ThinkingChanged 以保持 Fork 单事件契约
+                let next_thinking = self
+                    .journal
+                    .with_state(|s| s.thinking().cloned())
+                    .await
+                    .unwrap_or_else(|| self.initial_thinking.clone());
+                *self.thinking.write().await = next_thinking.clone();
+                self.config.projection.thinking = next_thinking;
                 let _ = self
                     .event_tx
                     .send(AgentEvent::SessionForked {
@@ -1883,7 +1903,7 @@ impl TurnRunner {
         };
 
         let cached_prefix = if allow_cache_warm && self.config.projection.enable_prompt_cache {
-            self.build_compaction_cache_prefix(&plan.entries_to_compact)
+            self.build_compaction_cache_prefix(&plan.entries_to_compact, plan.prune_up_to)
                 .await
         } else {
             None
@@ -1944,32 +1964,18 @@ impl TurnRunner {
     async fn build_compaction_cache_prefix(
         &self,
         entries: &[SessionEntry],
+        prune_up_to: Option<EntryId>,
     ) -> Option<CompactionCachePrefix> {
-        let messages = project_messages_slice(entries);
+        let messages = project_messages_slice(entries, prune_up_to);
         if messages.is_empty() {
             return None;
         }
         let mode = self.pipeline.policy.read().await.mode();
         let proj = effective_projection_for_mode(&self.config.projection, mode);
-        let mut system_prompt = proj
-            .system_prompt_override
-            .clone()
-            .or(self
-                .journal
-                .with_state(|s| s.system_prompt().map(str::to_owned))
-                .await)
-            .unwrap_or_default();
-        if let Some(extra) = proj
-            .system_prompt_suffix
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if !system_prompt.is_empty() {
-                system_prompt.push_str("\n\n");
-            }
-            system_prompt.push_str(extra);
-        }
+        let system_prompt = self
+            .journal
+            .with_state(|s| resolve_effective_system_prompt(s, &proj))
+            .await;
         let cache_key = proj
             .cache_key
             .or_else(|| Some(format!("medal-session-{}", self.journal.session_id)));
@@ -2090,6 +2096,7 @@ struct CompactionPlan {
     entries_to_compact: Vec<SessionEntry>,
     covers_up_to: EntryId,
     original_entry_count: usize,
+    prune_up_to: Option<EntryId>,
 }
 
 const PLAN_MODE_SYSTEM_GUIDANCE: &str = "\
@@ -2138,29 +2145,34 @@ const fn is_conversational(payload: &EntryPayload) -> bool {
 }
 
 fn find_safe_proactive_cut(active_tail: &[&SessionEntry], turn_start: EntryId) -> Option<usize> {
-    // 1. 优先跨轮切割：Steer 同样写入 UserMessage，必须用本轮初始请求 ID 界定完整尾部。
-    let cut = active_tail.iter().position(|e| e.id == turn_start)?;
-    if let Some(previous) = active_tail[..cut]
-        .iter()
-        .rev()
-        .find(|e| is_conversational(&e.payload))
-    {
-        if let EntryPayload::AssistantMessage { content, .. } = &previous.payload
-            && content
-                .iter()
-                .any(|b| matches!(b, ContentBlock::ToolUse { .. }))
+    // 1. 若 turn_start 仍在活跃尾部中，优先跨轮切割；
+    //    若 turn_start 已被同轮先前的主动检查点覆盖，则整个 active_tail 均属于本轮，从 0 开始做步边界切割。
+    let intra_turn_start = if let Some(cut) = active_tail.iter().position(|e| e.id == turn_start) {
+        if let Some(previous) = active_tail[..cut]
+            .iter()
+            .rev()
+            .find(|e| is_conversational(&e.payload))
         {
-            return None;
+            if let EntryPayload::AssistantMessage { content, .. } = &previous.payload
+                && content
+                    .iter()
+                    .any(|b| matches!(b, ContentBlock::ToolUse { .. }))
+            {
+                return None;
+            }
+            return Some(cut);
         }
-        return Some(cut);
-    }
+        cut
+    } else {
+        0
+    };
 
     // 2. 长单轮步边界切割（Turn 1 或紧接上次压缩后的长多步工具循环）：
     //    至少累积 3 批完整 ToolResults 时，保留最近 2 批工作记忆，将更早步骤压入检查点。
     let tool_result_positions: Vec<usize> = active_tail
         .iter()
         .enumerate()
-        .skip(cut)
+        .skip(intra_turn_start)
         .filter_map(|(idx, e)| matches!(e.payload, EntryPayload::ToolResults { .. }).then_some(idx))
         .collect();
     if tool_result_positions.len() > MIN_KEEP_RECENT_TOOL_STEPS {
@@ -2236,6 +2248,14 @@ fn plan_compaction(
         .map(|e| e.id)
         .ok_or(CoreError::State(StateError::EmptySession))?;
 
+    // 计算当前活跃分支上位于待压缩区间内的有效微压缩水位（供 Cache-Warm 热前缀保持字节一致）
+    let prune_up_to = find_active_prune_watermark(&branch, after_covered)
+        .0
+        .and_then(|prune_pos| {
+            let compact_end_pos = branch.iter().position(|e| e.id == covers_up_to)?;
+            Some(branch[prune_pos.min(compact_end_pos)].id)
+        });
+
     let mut entries_to_compact = Vec::with_capacity(usize::from(prior_cp.is_some()) + prefix_len);
     if let Some(cp) = prior_cp {
         entries_to_compact.push(cp);
@@ -2255,6 +2275,7 @@ fn plan_compaction(
         entries_to_compact,
         covers_up_to,
         original_entry_count,
+        prune_up_to,
     }))
 }
 

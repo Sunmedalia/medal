@@ -2589,6 +2589,92 @@ async fn set_thinking_persists_to_dag_and_applies_to_next_step_mid_turn() -> Tes
         EntryPayload::ThinkingChanged { thinking } if thinking.effort == Some(ReasoningEffort::Max)
     )));
 
+    let root_id = persisted.first().ok_or("missing root")?.id;
+    // 分叉回 ThinkingChanged 之前，运行时应同步恢复为初始配置且不破坏 Fork 单事件契约
+    handle.fork(root_id).await?;
+    let fork_evt = next_event(&mut rx).await?;
+    assert!(matches!(fork_evt, AgentEvent::SessionForked { .. }));
+    let snap_after_fork = handle.snapshot().await?;
+    assert!(!snap_after_fork.thinking.is_enabled());
+
+    // 重新设置为 High 后关机再 resume，验证未显式指定思考配置时自动延续持久化的 ThinkingChanged
+    handle
+        .set_thinking(ThinkingConfig::adaptive(ReasoningEffort::High))
+        .await?;
+    let _ = next_event(&mut rx).await?;
+    handle.shutdown().await?;
+
+    let resume_provider = Arc::new(ScriptedProvider::new(vec![text_reply("resumed ok")]));
+    let resume_deps = base_deps(
+        resume_provider.clone(),
+        store.clone(),
+        ToolRegistry::new(),
+        PolicyEngine::safe_defaults(),
+    );
+    let (resumed, mut rx2) =
+        AgentRuntime::resume(sid, RuntimeConfig::new("mock", "sys", "/tmp"), resume_deps).await?;
+    let _ = next_event(&mut rx2).await?;
+    resumed.prompt("check resumed thinking").await?;
+    let _ = drain_until_turn_done(&mut rx2).await?;
+
+    let resumed_reqs = resume_provider.recorded_requests().await;
+    assert_eq!(resumed_reqs.len(), 1);
+    assert_eq!(resumed_reqs[0].thinking.effort, Some(ReasoningEffort::High));
+    resumed.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn long_single_turn_supports_repeated_intra_turn_proactive_compactions() -> TestResult {
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(SizedPayloadTool {
+        name: "read_medium",
+        bytes: 900,
+    }))?;
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        tool_call_events(vec![("m1", "read_medium", json!({"path": "s1.rs"}))])?,
+        tool_call_events(vec![("m2", "read_medium", json!({"path": "s2.rs"}))])?,
+        tool_call_events(vec![("m3", "read_medium", json!({"path": "s3.rs"}))])?,
+        tool_call_events(vec![("m4", "read_medium", json!({"path": "s4.rs"}))])?,
+        text_reply("completed after 2 intra-turn compactions"),
+    ]));
+    let compact_calls = Arc::new(AtomicUsize::new(0));
+    let saw_prefix = Arc::new(AtomicBool::new(false));
+    let mut deps = base_deps(
+        provider.clone(),
+        Arc::new(InMemoryStore::default()),
+        reg,
+        PolicyEngine::safe_defaults(),
+    );
+    deps.compactor = Arc::new(CountingCompactor {
+        calls: Arc::clone(&compact_calls),
+        saw_cache_prefix: Arc::clone(&saw_prefix),
+    });
+
+    let mut cfg = RuntimeConfig::new("mock", "sys", "/tmp");
+    cfg.budget = ContextBudget {
+        context_window: 10_000,
+        reserve_output_tokens: 1_000,
+        compaction_threshold_percent: 80,
+        max_compaction_trigger_tokens: Some(600),
+    };
+
+    let (handle, mut rx) = AgentRuntime::spawn_new(cfg, deps).await?;
+    handle.prompt("very long turn").await?;
+    let events = drain_until_turn_done(&mut rx).await?;
+
+    // 第 4 步压缩 m1（覆盖 turn_start），第 5 步在 turn_start 已被覆盖的情况下仍需能继续压缩 m2
+    assert!(
+        compact_calls.load(Ordering::SeqCst) >= 2,
+        "expected >= 2 intra-turn proactive compactions, got {}",
+        compact_calls.load(Ordering::SeqCst)
+    );
+    let compacted_events = events
+        .iter()
+        .filter(|e| matches!(e, AgentEvent::ContextCompacted { .. }))
+        .count();
+    assert!(compacted_events >= 2);
     handle.shutdown().await?;
     Ok(())
 }

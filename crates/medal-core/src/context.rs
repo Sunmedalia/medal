@@ -410,8 +410,10 @@ impl ContextProjector {
                     };
                     append_tool_results(&mut messages, effective_results);
                 }
-                EntryPayload::ModelChanged { .. } | EntryPayload::ToolResultsPruned { .. } => {
-                    // 模型切换或新微压缩水位会改变输入编码/前缀，丢弃更早的用量锚点
+                EntryPayload::ModelChanged { .. }
+                | EntryPayload::ToolResultsPruned { .. }
+                | EntryPayload::CompactionCheckpoint { .. } => {
+                    // 模型切换、微压缩水位推进或检查点落盘均会改变上下文前缀，丢弃更早的用量锚点
                     usage_anchor = None;
                 }
                 _ => {}
@@ -600,10 +602,25 @@ pub(crate) fn plan_micro_compaction(
 }
 
 /// 将指定有序条目列表投影为与主请求字节一致的消息列表（供 Cache-Warm 压缩构建热缓存前缀）。
-pub(crate) fn project_messages_slice(entries: &[SessionEntry]) -> Vec<Message> {
+///
+/// 当活跃分支的 `ToolResultsPruned` 节点位于待压缩切片之后时，调用方可通过 `external_prune_up_to`
+/// 传入对应裁剪截止节点，确保热前缀与主请求保持完全一致的折叠状态而不击穿 Prompt Cache。
+pub(crate) fn project_messages_slice(
+    entries: &[SessionEntry],
+    external_prune_up_to: Option<EntryId>,
+) -> Vec<Message> {
     let refs: Vec<&SessionEntry> = entries.iter().collect();
     let (start_idx, _, summary_text) = find_active_checkpoint_start(&refs);
-    let (prune_end_idx, _) = find_active_prune_watermark(&refs, start_idx);
+    let (mut prune_end_idx, _) = find_active_prune_watermark(&refs, start_idx);
+    if let Some(target_id) = external_prune_up_to
+        && let Some(ext_pos) = refs
+            .iter()
+            .enumerate()
+            .skip(start_idx)
+            .find_map(|(idx, entry)| (entry.id == target_id).then_some(idx))
+    {
+        prune_end_idx = Some(prune_end_idx.map_or(ext_pos, |cur| cur.max(ext_pos)));
+    }
 
     let mut messages = Vec::new();
     if let Some(summary) = summary_text {
@@ -640,7 +657,10 @@ pub(crate) fn project_messages_slice(entries: &[SessionEntry]) -> Vec<Message> {
     messages
 }
 
-fn resolve_effective_system_prompt(state: &SessionState, config: &ProjectionConfig) -> String {
+pub(crate) fn resolve_effective_system_prompt(
+    state: &SessionState,
+    config: &ProjectionConfig,
+) -> String {
     let mut system_prompt = config
         .system_prompt_override
         .clone()
@@ -689,7 +709,7 @@ fn find_active_checkpoint_start<'a>(
     }
 }
 
-fn find_active_prune_watermark(
+pub(crate) fn find_active_prune_watermark(
     branch: &[&SessionEntry],
     start_idx: usize,
 ) -> (Option<usize>, Option<EntryId>) {
@@ -823,26 +843,29 @@ fn estimate_request_with_anchor(
         return (heuristic_total, TokenEstimateSource::Heuristic);
     }
 
-    // 估算锚点之前发给模型的前缀规模，用于计算锚点之后的增量并过滤异常网关返回的伪小值
-    let prefix_req = ModelRequest {
-        model: request.model.clone(),
-        system_prompt: request.system_prompt.clone(),
-        messages: request.messages[..anchor_msg_idx].to_vec(),
-        tools: request.tools.clone(),
+    // 仅克隆锚点之后的尾部消息（通常仅 1-2 条）来测算增量，避免深拷贝海量历史前缀、系统提示词和工具列表
+    let empty_shell = |messages: Vec<Message>| ModelRequest {
+        model: String::new(),
+        system_prompt: String::new(),
+        messages,
+        tools: Vec::new(),
         max_tokens: request.max_tokens,
-        temperature: request.temperature,
-        thinking: request.thinking.clone(),
-        enable_prompt_cache: request.enable_prompt_cache,
-        cache_ttl: request.cache_ttl,
-        cache_key: request.cache_key.clone(),
+        temperature: None,
+        thinking: ThinkingConfig::disabled(),
+        enable_prompt_cache: false,
+        cache_ttl: CacheTtl::Standard,
+        cache_key: None,
     };
-    let heuristic_prefix = estimator.estimate_request(&prefix_req);
+    let base_overhead = estimator.estimate_request(&empty_shell(Vec::new()));
+    let suffix_est =
+        estimator.estimate_request(&empty_shell(request.messages[anchor_msg_idx..].to_vec()));
+    let delta_after_anchor = suffix_est.saturating_sub(base_overhead);
+    let heuristic_prefix = heuristic_total.saturating_sub(delta_after_anchor);
     // 防御异常兼容网关或测试桩返回缺失 cached_tokens 的极小数值（低于启发式一半时安全回退启发式）
     if actual_anchor_input < heuristic_prefix / 2 {
         return (heuristic_total, TokenEstimateSource::Heuristic);
     }
 
-    let delta_after_anchor = heuristic_total.saturating_sub(heuristic_prefix);
     let calibrated = actual_anchor_input.saturating_add(delta_after_anchor);
     (calibrated, TokenEstimateSource::AnchoredUsage)
 }
@@ -1518,5 +1541,178 @@ mod tests {
         // 最近两批保持原样
         assert!(dump.contains("DATA_1_"));
         assert!(dump.contains("DATA_2_"));
+    }
+
+    #[test]
+    fn project_messages_slice_respects_external_prune_watermark() {
+        let root = SessionEntry::new(
+            None,
+            10,
+            EntryPayload::SessionCreated {
+                model: "claude-sonnet-5-6".to_owned(),
+                system_prompt: "sys".to_owned(),
+                workspace_root: None,
+            },
+        );
+        let u1 = SessionEntry::new(
+            Some(root.id),
+            20,
+            EntryPayload::UserMessage {
+                content: vec![ContentBlock::text("inspect")],
+            },
+        );
+        let c0 = ToolCallId::new("call_0").unwrap();
+        let c1 = ToolCallId::new("call_1").unwrap();
+        let t = TurnId::new();
+        let a0 = SessionEntry::new(
+            Some(u1.id),
+            30,
+            EntryPayload::AssistantMessage {
+                turn_id: t,
+                content: vec![ContentBlock::ToolUse {
+                    id: c0.clone(),
+                    name: "read_file".to_owned(),
+                    input: serde_json::json!({"path": "src/file_0.rs"}),
+                }],
+                usage: TokenUsage::default(),
+                stop_reason: StopReason::ToolUse,
+            },
+        );
+        let tr0 = SessionEntry::new(
+            Some(a0.id),
+            31,
+            EntryPayload::ToolResults {
+                turn_id: t,
+                results: vec![ContentBlock::tool_result_text(
+                    c0,
+                    "DATA_0_".repeat(600),
+                    false,
+                )],
+            },
+        );
+        let a1 = SessionEntry::new(
+            Some(tr0.id),
+            32,
+            EntryPayload::AssistantMessage {
+                turn_id: t,
+                content: vec![ContentBlock::ToolUse {
+                    id: c1.clone(),
+                    name: "read_file".to_owned(),
+                    input: serde_json::json!({"path": "src/file_1.rs"}),
+                }],
+                usage: TokenUsage::default(),
+                stop_reason: StopReason::ToolUse,
+            },
+        );
+        let tr1 = SessionEntry::new(
+            Some(a1.id),
+            33,
+            EntryPayload::ToolResults {
+                turn_id: t,
+                results: vec![ContentBlock::tool_result_text(
+                    c1,
+                    "DATA_1_".repeat(600),
+                    false,
+                )],
+            },
+        );
+
+        let tr0_id = tr0.id;
+        let warm_msgs = project_messages_slice(&[root, u1, a0, tr0, a1, tr1], Some(tr0_id));
+        let warm_dump = format!("{warm_msgs:?}");
+        assert!(
+            warm_dump.contains("Tool result cleared to save context: read_file(src/file_0.rs)")
+        );
+        assert!(!warm_dump.contains("DATA_0_DATA_0_"));
+        assert!(warm_dump.contains("DATA_1_"));
+    }
+
+    #[test]
+    fn compaction_checkpoint_invalidates_pre_compaction_usage_anchor_on_retained_tail() {
+        let mut state = SessionState::new(SessionId::new());
+        let root = SessionEntry::new(
+            None,
+            10,
+            EntryPayload::SessionCreated {
+                model: "claude-sonnet-5-6".to_owned(),
+                system_prompt: "sys".to_owned(),
+                workspace_root: None,
+            },
+        );
+        let u1 = SessionEntry::new(
+            Some(root.id),
+            20,
+            EntryPayload::UserMessage {
+                content: vec![ContentBlock::text("huge old turn ".repeat(2_000))],
+            },
+        );
+        let a1 = SessionEntry::new(
+            Some(u1.id),
+            30,
+            EntryPayload::AssistantMessage {
+                turn_id: TurnId::new(),
+                content: vec![ContentBlock::text("old reply")],
+                usage: TokenUsage {
+                    input_tokens: 9_000,
+                    output_tokens: 50,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                },
+                stop_reason: StopReason::EndTurn,
+            },
+        );
+        let u2 = SessionEntry::new(
+            Some(a1.id),
+            40,
+            EntryPayload::UserMessage {
+                content: vec![ContentBlock::text("recent retained step")],
+            },
+        );
+        // 保留尾部中的 AssistantMessage 携带压缩前的高额 usage（12_000）
+        let a2 = SessionEntry::new(
+            Some(u2.id),
+            50,
+            EntryPayload::AssistantMessage {
+                turn_id: TurnId::new(),
+                content: vec![ContentBlock::text("short recent reply")],
+                usage: TokenUsage {
+                    input_tokens: 12_000,
+                    output_tokens: 20,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                },
+                stop_reason: StopReason::EndTurn,
+            },
+        );
+        // 检查点覆盖 u1..a1，保留 u2..a2
+        let cp = SessionEntry::new(
+            Some(a2.id),
+            60,
+            EntryPayload::CompactionCheckpoint {
+                summary: "compact summary".to_owned(),
+                covers_up_to: a1.id,
+                original_entry_count: 2,
+                estimated_tokens: 12,
+                usage: TokenUsage::default(),
+            },
+        );
+        for e in [root, u1, a1, u2, a2, cp] {
+            state.apply(e).unwrap();
+        }
+
+        let projected = ContextProjector::project(
+            &state,
+            &ToolRegistry::new(),
+            &ContextBudget::default(),
+            &HeuristicTokenEstimator,
+            &ProjectionConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(projected.estimate_source, TokenEstimateSource::Heuristic);
+        assert!(
+            projected.estimated_tokens < 1_000,
+            "stale pre-compaction usage must not inflate post-compaction estimate, got {}",
+            projected.estimated_tokens
+        );
     }
 }
