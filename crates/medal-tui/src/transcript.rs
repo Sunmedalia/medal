@@ -25,6 +25,12 @@ pub struct BannerInfo {
     pub version: String,
     /// 当前模型 ID。
     pub model_id: String,
+    /// 当前提供商标识。
+    pub provider_id: String,
+    /// 当前凭据来源脱敏状态（如 `auth.json (sk-ant…9f2a)` 或 `missing`）。
+    pub api_key_status: String,
+    /// 当前模型的 Provider 是否已完成凭据/端点就绪校验。
+    pub provider_ready: bool,
     /// 线协议类型。
     pub protocol: WireProtocol,
     /// 当前思考配置描述。
@@ -43,6 +49,8 @@ pub struct BannerInfo {
     pub session_id: SessionId,
     /// 已加载记忆文件数。
     pub memory_count: usize,
+    /// 内建斜杠命令数。
+    pub builtin_command_count: usize,
     /// 已发现自定义命令数。
     pub custom_command_count: usize,
 }
@@ -129,6 +137,15 @@ pub enum TranscriptEntry {
         text: String,
         /// 是否为错误提示。
         is_error: bool,
+    },
+    /// 无密钥或启动配置异常时的开箱引导卡片。
+    SetupCard {
+        /// 引导标题。
+        title: String,
+        /// `(标签, 说明)` 行列表。
+        items: Vec<(String, String)>,
+        /// 底部下一步操作提示。
+        hint: String,
     },
     /// 单轮 Turn 结束统计分隔线。
     TurnSummary {
@@ -254,96 +271,35 @@ pub fn format_tool_header(tool_name: &str, input: Option<&Value>) -> String {
     }
 }
 
-/// 渲染启动欢迎横幅卡片。
+/// 两行终端勋章，使用单列字符，避免 emoji 在不同终端的宽度差异。
 pub fn render_banner(
     info: &BannerInfo,
     width: u16,
     theme: &ThemePalette,
 ) -> Vec<ratatui::text::Line<'static>> {
     use ratatui::text::{Line, Span};
-
-    let box_w = usize::from(width.clamp(16, 86));
-    let inner_w = box_w.saturating_sub(4);
-    let title = truncate_str_to_width(
-        &format!("─ medal v{} ", info.version),
-        box_w.saturating_sub(2),
-    );
-    let top_fill = box_w
-        .saturating_sub(2)
-        .saturating_sub(crate::wrap::display_width(&title));
-    let mut lines = Vec::new();
-    lines.push(Line::from(vec![
-        Span::styled("╭", theme.border_focus),
-        Span::styled(title, theme.brand),
-        Span::styled("─".repeat(top_fill), theme.border_focus),
-        Span::styled("╮", theme.border_focus),
-    ]));
-
-    let thinking_desc = match info.thinking {
-        ThinkingMode::Disabled => "off".to_owned(),
-        ThinkingMode::Adaptive { .. } => info.effort.as_deref().unwrap_or("adaptive").to_owned(),
-        ThinkingMode::Budget { budget_tokens } => format!("budget:{budget_tokens}"),
-    };
-    let git_part = info
+    let workspace = std::path::Path::new(&info.workspace)
+        .file_name()
+        .and_then(|v| v.to_str())
+        .unwrap_or(&info.workspace);
+    let branch = info
         .git_branch
         .as_deref()
-        .map_or_else(String::new, |b| format!(" (git:{b})"));
-    let sid = info.session_id.to_string();
-    let short_sid = &sid[..sid.len().min(8)];
-    let (mode_label, _) = theme.policy_badge(info.policy_mode);
-    let sandbox = if info.sandbox_enabled { "on" } else { "off" };
-
+        .map_or_else(String::new, |b| format!("  ·  {b}"));
     let rows = [
-        (
-            "model",
-            format!(
-                "{} ({:?} · thinking:{})",
-                info.model_id, info.protocol, thinking_desc
-            ),
-            theme.accent,
-        ),
-        (
-            "workspace",
-            format!("{}{git_part}", info.workspace),
-            theme.normal,
-        ),
-        (
-            "session",
-            format!(
-                "{short_sid} · mode:{mode_label} · sandbox:{sandbox} · mem:{} · cmds:25+{}",
-                info.memory_count, info.custom_command_count
-            ),
-            theme.dim,
-        ),
-        (
-            "shortcuts",
-            "/help · @file · !shell · Shift+Tab mode · Ctrl+P model · Ctrl+O details".to_owned(),
-            theme.dim,
-        ),
+        Line::from(vec![
+            Span::styled("  ╲ ╱  ", theme.accent),
+            Span::styled("medal", theme.bold),
+            Span::styled(format!("  v{}", info.version), theme.dim),
+        ]),
+        Line::from(vec![
+            Span::styled("   ◉   ", theme.warn),
+            Span::styled(format!("{workspace}{branch}"), theme.dim),
+        ]),
     ];
-
-    for (label, value, style) in rows {
-        let label_col = format!("{label:<10} ");
-        let val_budget = inner_w.saturating_sub(label_col.len());
-        let clipped = truncate_str_to_width(&value, val_budget);
-        let pad = inner_w
-            .saturating_sub(label_col.len())
-            .saturating_sub(crate::wrap::display_width(&clipped));
-        lines.push(Line::from(vec![
-            Span::styled("│ ", theme.border_focus),
-            Span::styled(label_col, theme.dim),
-            Span::styled(clipped, style),
-            Span::styled(" ".repeat(pad), theme.normal),
-            Span::styled(" │", theme.border_focus),
-        ]));
-    }
-
-    lines.push(Line::from(Span::styled(
-        format!("╰{}╯", "─".repeat(box_w.saturating_sub(2))),
-        theme.border_focus,
-    )));
-    lines.push(Line::default());
-    lines
+    rows.iter()
+        .map(|line| crate::wrap::truncate_line_to_width(line, width))
+        .collect()
 }
 
 /// 以紧凑模式将单条 [`TranscriptEntry`] 渲染为可刷入原生 Scrollback 的行序列。
@@ -433,6 +389,9 @@ fn render_entry_with_mode(
         TranscriptEntry::ContextReport(bd) => render_context_report(&mut out, bd, theme),
         TranscriptEntry::Notice { text, is_error } => {
             render_notice(&mut out, text, *is_error, w, theme);
+        }
+        TranscriptEntry::SetupCard { title, items, hint } => {
+            render_setup_card(&mut out, title, items, hint, w, theme);
         }
         TranscriptEntry::TurnSummary {
             stop_reason,
@@ -544,11 +503,15 @@ fn render_tool_execution(
     } else {
         String::new()
     };
-    out.push(Line::from(vec![
-        Span::styled(dot, dot_style),
-        Span::styled(header_summary.to_owned(), theme.bold),
-        Span::styled(timing, theme.tool_meta),
-    ]));
+    let mut header_spans = vec![Span::styled(dot, dot_style)];
+    if let Some((verb, rest)) = header_summary.split_once('(') {
+        header_spans.push(Span::styled(verb.to_owned(), theme.accent));
+        header_spans.push(Span::styled(format!("({rest}"), theme.bold));
+    } else {
+        header_spans.push(Span::styled(header_summary.to_owned(), theme.bold));
+    }
+    header_spans.push(Span::styled(timing, theme.tool_meta));
+    out.push(Line::from(header_spans));
 
     let cont = Span::styled("    ", theme.dim);
     let err_or_dim = if is_error { theme.error } else { theme.dim };
@@ -731,6 +694,40 @@ fn render_notice(
     }
 }
 
+fn render_setup_card(
+    out: &mut Vec<ratatui::text::Line<'static>>,
+    title: &str,
+    items: &[(String, String)],
+    hint: &str,
+    width: u16,
+    theme: &ThemePalette,
+) {
+    use ratatui::text::{Line, Span};
+
+    let mut spans = vec![Span::styled(format!("  {title}"), theme.warn)];
+    for (_, text) in items {
+        spans.push(Span::styled(format!("  {text}"), theme.dim));
+    }
+    if !hint.is_empty() {
+        spans.push(Span::styled(format!("  {hint}"), theme.dim));
+    }
+    out.push(crate::wrap::truncate_line_to_width(
+        &Line::from(spans),
+        width,
+    ));
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn format_compact_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", (n as f64) / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", (n as f64) / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
 fn render_turn_summary(
     out: &mut Vec<ratatui::text::Line<'static>>,
     stop_reason: StopReason,
@@ -748,8 +745,9 @@ fn render_turn_summary(
         .unwrap_or(0);
     let dur = format_duration_tenths(duration_ms);
     let mut summary = format!(
-        "── {stop_reason:?} · {dur} · in {total_in} ({hit_pct}% cached) · out {}",
-        usage.output_tokens
+        "── {stop_reason:?} · {dur} · in {} ({hit_pct}% cached) · out {}",
+        format_compact_tokens(total_in),
+        format_compact_tokens(usage.output_tokens)
     );
     if let Some(usd) = estimated_cost_usd {
         let _ = write!(summary, " · ~${usd:.4}");
@@ -1024,6 +1022,9 @@ mod tests {
         let banner = BannerInfo {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             model_id: "claude-sonnet-5-6".to_owned(),
+            provider_id: "anthropic".to_owned(),
+            api_key_status: "missing".to_owned(),
+            provider_ready: false,
             protocol: WireProtocol::AnthropicMessages,
             thinking: ThinkingMode::Disabled,
             effort: None,
@@ -1033,11 +1034,16 @@ mod tests {
             git_branch: Some("feat/rich-tui".to_owned()),
             session_id: SessionId::new(),
             memory_count: 1,
+            builtin_command_count: 29,
             custom_command_count: 2,
         };
         let rendered = render_banner(&banner, 30, &theme);
-        for line in rendered.iter().filter(|l| !l.spans.is_empty()) {
-            assert_eq!(line.width(), 30);
+        assert_eq!(rendered.len(), 2);
+        assert!(rendered[0].to_string().contains("medal"));
+        assert!(rendered[1].to_string().contains('◉'));
+        for line in &rendered {
+            assert!(line.width() <= 30);
+            assert!(!line.to_string().contains(['╭', '│', '╰']));
         }
 
         let failed_entry = TranscriptEntry::ToolExecution {

@@ -246,6 +246,11 @@ fn complete_command_arg(snap: &CompletionSnapshot, cmd_raw: &str, arg_prefix: &s
         ArgCompleterKind::PermissionsAction => &["list", "reset"],
         ArgCompleterKind::MemoryAction => &["list", "reload"],
         ArgCompleterKind::ReviewFlag => &["--uncommitted", "--base", "--commit"],
+        ArgCompleterKind::ProviderId => &["anthropic", "openai", "deepseek", "openrouter"],
+        ArgCompleterKind::ModelsAction => &["list", "show", "sync"],
+        ArgCompleterKind::ConfigAction => &["show", "path", "edit", "reload"],
+        ArgCompleterKind::DoctorAction => &["report", "fix"],
+        ArgCompleterKind::SessionsAction => &["all", "show", "delete"],
         ArgCompleterKind::CommandName => {
             return snap
                 .all_names

@@ -4,10 +4,14 @@
 //! - 严禁反向依赖 `medal-cli`、`rustyline`、`clap` 或外设适配器 crate；
 //! - 所有 UI 状态演进与渲染均可经由 [`TestSurface`] 零真实 TTY 确定性验证。
 
+pub mod chrome;
 pub mod composer;
 pub mod diff;
 pub mod error;
 pub mod markdown;
+pub mod overlay_auth;
+pub mod overlay_doctor;
+pub mod overlay_settings;
 pub mod popup;
 pub mod state;
 pub mod terminal;
@@ -18,9 +22,12 @@ pub mod wrap;
 
 pub use composer::ComposerState;
 pub use error::TuiError;
+pub use overlay_auth::{AuthOverlayState, AuthProbeStatus, AuthViewMode, ProviderAuthItem};
+pub use overlay_doctor::{DoctorCheckItem, DoctorOverlayState, DoctorSeverity};
+pub use overlay_settings::{SettingsOverlayState, SettingsSnapshot};
 pub use popup::{
-    ActiveOverlay, ModelOption, SessionOption, SlashCommandItem, SlashCompleterKind,
-    spawn_workspace_indexer,
+    ActiveOverlay, ModelOption, ModelPickerState, SessionOption, SessionPickerState,
+    SlashCommandItem, SlashCompleterKind, spawn_workspace_indexer,
 };
 pub use state::{ScreenMode, TuiAction, TuiConfig, TuiEvent, TuiSessionInfo, TuiState};
 pub use terminal::{CrosstermSurface, InlineTerminal, TerminalGuard, TerminalSurface, TestSurface};

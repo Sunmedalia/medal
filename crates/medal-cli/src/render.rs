@@ -180,10 +180,11 @@ impl<W: Write> TerminalRenderer<W> {
             self.out,
             "{}",
             self.theme.dim(&format!(
-                "workspace={} | session={} | memory={} | commands=25+{} | /help for commands",
+                "workspace={} | session={} | memory={} | commands={}+{} | /help for commands",
                 cfg.workspace_root.display(),
                 session_id,
                 cfg.memory_files.len(),
+                crate::commands::builtin::builtin_command_metas().len(),
                 custom_command_count
             ))
         )?;

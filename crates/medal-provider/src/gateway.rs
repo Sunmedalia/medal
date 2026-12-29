@@ -1,11 +1,105 @@
-//! OpenAI 兼容网关的端点拼接与单模型元数据发现。
-use std::time::Duration;
+//! OpenAI 与 Anthropic 兼容端点的模型元数据发现与连通性探测。
+use std::time::{Duration, Instant};
 
-use medal_core::ProviderError;
+use medal_core::{ProviderCapabilities, ProviderError};
 use reqwest::Url;
 use serde_json::Value;
 
-use crate::{CatalogModelEntry, ModelPricing};
+use crate::{CatalogModelEntry, ModelCatalog, ModelPricing, WireProtocol};
+
+const MAX_DISCOVERY_BYTES: usize = 4 * 1024 * 1024;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// 连通性探测与在线模型发现结果。
+#[derive(Debug, Clone)]
+pub struct ProbeResult {
+    /// 端点是否连通且鉴权有效（含 HTTP 404 不支持 `/models` 发现时的可达降级）。
+    pub ok: bool,
+    /// 请求往返耗时（毫秒）。
+    pub latency_ms: u64,
+    /// 面向人类展示的探测诊断结论。
+    pub message: String,
+    /// 从远端 `/models` 端点发现并标准化后的模型目录条目。
+    pub discovered_models: Vec<CatalogModelEntry>,
+    // 保留网关显式声明的字段，稍后 models.dev 刷新时仍能正确区分默认值。
+    overrides: std::collections::BTreeMap<String, GatewayOverrides>,
+}
+
+#[derive(Debug, Clone)]
+struct GatewayOverrides {
+    context: Option<u64>,
+    output: Option<u64>,
+    reasoning: Option<bool>,
+    tools: Option<bool>,
+    pricing: Option<ModelPricing>,
+}
+
+impl GatewayOverrides {
+    fn read(model: &Value) -> Self {
+        let limit = |field: &str| model[field].as_u64().filter(|v| *v > 0);
+        Self {
+            context: ["context_window", "context_length", "max_input_tokens"]
+                .into_iter()
+                .find_map(limit),
+            output: limit("max_output_tokens"),
+            reasoning: model["reasoning"].as_bool(),
+            tools: model["tool_call"].as_bool(),
+            pricing: parse_token_prices(&model["pricing"]),
+        }
+    }
+
+    fn apply(&self, entry: &mut CatalogModelEntry) {
+        let caps = &mut entry.capabilities;
+        if let Some(n) = self.context {
+            caps.context_window = n;
+        }
+        if let Some(n) = self.output {
+            caps.max_output_tokens = n;
+        }
+        if let Some(value) = self.reasoning {
+            caps.supports_thinking = value;
+        }
+        if let Some(value) = self.tools {
+            caps.supports_tool_use = value;
+        }
+        entry.pricing = self.pricing.or(entry.pricing);
+    }
+}
+
+impl ProbeResult {
+    /// 从目录补齐能力和价格。仅在同一提供商和地址下保留模型专属协议。
+    pub fn models_with_defaults(&self, catalog: &ModelCatalog) -> Vec<CatalogModelEntry> {
+        self.discovered_models
+            .iter()
+            .cloned()
+            .map(|mut entry| {
+                let id = &entry.model_id;
+                if let Some(template) = catalog
+                    .lookup(Some(&entry.provider_id), id)
+                    .or_else(|| catalog.lookup(None, id))
+                {
+                    if template.provider_id == entry.provider_id
+                        && template.base_url == entry.base_url
+                    {
+                        entry.protocol = template.protocol;
+                    }
+                    entry.capabilities.clone_from(&template.capabilities);
+                    entry.pricing = template.pricing;
+                    entry.max_compaction_trigger_tokens = template.max_compaction_trigger_tokens;
+                    entry.supports_temperature = template.supports_temperature;
+                    entry.preserve_reasoning_content = template.preserve_reasoning_content;
+                    if entry.display_name == *id {
+                        entry.display_name.clone_from(&template.display_name);
+                    }
+                    if let Some(overrides) = self.overrides.get(id) {
+                        overrides.apply(&mut entry);
+                    }
+                }
+                entry
+            })
+            .collect()
+    }
+}
 
 /// 裸网关地址默认使用 /v1。保留显式版本、代理前缀和 DeepSeek 原生根路径。
 pub(crate) fn endpoint(base: &str, resource: &str) -> Result<Url, ProviderError> {
@@ -69,28 +163,269 @@ fn merge_model(entry: &CatalogModelEntry, data: &Value) -> Option<CatalogModelEn
         .as_array()?
         .iter()
         .find(|m| m["id"].as_str() == Some(&entry.model_id))?;
-    let mut merged = entry.clone();
-    let caps = &mut merged.capabilities;
-    let limit = |field: &str| model[field].as_u64().filter(|v| *v > 0);
-    if let Some(n) = ["context_window", "context_length", "max_input_tokens"]
-        .into_iter()
-        .find_map(limit)
-    {
-        caps.context_window = n;
+    Some(apply_gateway_model_fields(entry, model))
+}
+
+fn apply_gateway_model_fields(seed: &CatalogModelEntry, model: &Value) -> CatalogModelEntry {
+    let mut merged = seed.clone();
+    GatewayOverrides::read(model).apply(&mut merged);
+    merged
+}
+
+fn anthropic_models_url(base: &str) -> Result<Url, ProviderError> {
+    let mut url = Url::parse(base).map_err(|err| ProviderError::InvalidRequest {
+        message: format!("invalid Anthropic base URL: {err}"),
+    })?;
+    let path = url.path().trim_end_matches('/');
+    let full_path = if path.ends_with("/v1") {
+        format!("{path}/models")
+    } else {
+        format!("{path}/v1/models")
+    };
+    url.set_path(&full_path);
+    Ok(url)
+}
+
+async fn read_bounded_json(mut resp: reqwest::Response) -> Result<Value, String> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|err| err.to_string())? {
+        if bytes.len() + chunk.len() > MAX_DISCOVERY_BYTES {
+            return Err("gateway model list exceeds 4 MiB".to_owned());
+        }
+        bytes.extend_from_slice(&chunk);
     }
-    if let Some(n) = limit("max_output_tokens") {
-        caps.max_output_tokens = n;
+    serde_json::from_slice(&bytes).map_err(|err| format!("invalid model list JSON: {err}"))
+}
+
+fn parse_openai_discovered_models(
+    provider_id: &str,
+    protocol: WireProtocol,
+    base_url: &str,
+    data: &Value,
+) -> Vec<CatalogModelEntry> {
+    let Some(items) = data["data"].as_array() else {
+        return Vec::new();
+    };
+    let norm_provider = provider_id.trim().to_ascii_lowercase();
+    let preserve_reasoning = norm_provider == "deepseek";
+    items
+        .iter()
+        .filter_map(|item| {
+            let id = item["id"].as_str()?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let display_name = item["name"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(id)
+                .to_owned();
+            let seed = CatalogModelEntry {
+                provider_id: norm_provider.clone(),
+                model_id: id.to_owned(),
+                display_name,
+                protocol,
+                base_url: Some(base_url.to_owned()),
+                env_vars: Vec::new(),
+                capabilities: ProviderCapabilities::default(),
+                preserve_reasoning_content: preserve_reasoning,
+                supports_temperature: protocol == WireProtocol::OpenAiChat,
+                pricing: None,
+                max_compaction_trigger_tokens: None,
+            };
+            Some(apply_gateway_model_fields(&seed, item))
+        })
+        .collect()
+}
+
+fn parse_anthropic_discovered_models(
+    provider_id: &str,
+    base_url: &str,
+    data: &Value,
+) -> Vec<CatalogModelEntry> {
+    let Some(items) = data["data"].as_array() else {
+        return Vec::new();
+    };
+    let norm_provider = provider_id.trim().to_ascii_lowercase();
+    items
+        .iter()
+        .filter_map(|item| {
+            let id = item["id"].as_str()?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let display_name = item["display_name"]
+                .as_str()
+                .or_else(|| item["name"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(id)
+                .to_owned();
+            let mut entry = CatalogModelEntry {
+                provider_id: norm_provider.clone(),
+                model_id: id.to_owned(),
+                display_name,
+                protocol: WireProtocol::AnthropicMessages,
+                base_url: Some(base_url.to_owned()),
+                env_vars: Vec::new(),
+                capabilities: ProviderCapabilities::claude_5_6(),
+                preserve_reasoning_content: false,
+                supports_temperature: false,
+                pricing: None,
+                max_compaction_trigger_tokens: None,
+            };
+            GatewayOverrides::read(item).apply(&mut entry);
+            Some(entry)
+        })
+        .collect()
+}
+
+fn is_loopback_url(url: &Url) -> bool {
+    matches!(
+        url.host_str().map(str::to_ascii_lowercase).as_deref(),
+        Some("localhost" | "127.0.0.1" | "::1" | "[::1]")
+    )
+}
+
+/// 探测指定提供商或自定义网关的连通性与鉴权状态，并在支持时解析远端 `/models` 目录。
+pub async fn probe_provider_connection(
+    protocol: WireProtocol,
+    provider_id: &str,
+    base_url: &str,
+    api_key: Option<&str>,
+) -> ProbeResult {
+    let started = Instant::now();
+    let elapsed_ms = || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+    let url = match protocol {
+        WireProtocol::AnthropicMessages => anthropic_models_url(base_url),
+        WireProtocol::OpenAiChat | WireProtocol::OpenAiResponses => endpoint(base_url, "models"),
+    };
+    let url = match url {
+        Ok(u) => u,
+        Err(err) => return probe_fail(elapsed_ms(), err.to_string()),
+    };
+
+    let mut builder = reqwest::Client::builder()
+        .timeout(PROBE_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none());
+    if is_loopback_url(&url) {
+        builder = builder.no_proxy();
     }
-    if let Some(value) = model["reasoning"].as_bool() {
-        caps.supports_thinking = value;
+    let client = match builder.build() {
+        Ok(c) => c,
+        Err(err) => return probe_fail(elapsed_ms(), format!("failed to build HTTP client: {err}")),
+    };
+
+    let cleaned_key = api_key.map(str::trim).filter(|k| !k.is_empty());
+    let mut req = client.get(url);
+    req = match protocol {
+        WireProtocol::AnthropicMessages => {
+            let b = req.header("anthropic-version", "2023-06-01");
+            if let Some(key) = cleaned_key {
+                b.header("x-api-key", key)
+            } else {
+                b
+            }
+        }
+        WireProtocol::OpenAiChat | WireProtocol::OpenAiResponses => {
+            if let Some(key) = cleaned_key {
+                req.bearer_auth(key)
+            } else {
+                req
+            }
+        }
+    };
+
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(err) => {
+            return probe_fail(
+                elapsed_ms(),
+                format!("connection failed: {}", err.without_url()),
+            );
+        }
+    };
+    handle_probe_response(protocol, provider_id, base_url, resp, elapsed_ms()).await
+}
+
+fn probe_fail(latency_ms: u64, message: String) -> ProbeResult {
+    ProbeResult {
+        ok: false,
+        latency_ms,
+        message,
+        discovered_models: Vec::new(),
+        overrides: std::collections::BTreeMap::new(),
     }
-    if let Some(value) = model["tool_call"].as_bool() {
-        caps.supports_tool_use = value;
+}
+
+async fn handle_probe_response(
+    protocol: WireProtocol,
+    provider_id: &str,
+    base_url: &str,
+    resp: reqwest::Response,
+    latency: u64,
+) -> ProbeResult {
+    let status = resp.status();
+    match status.as_u16() {
+        200..=299 => match read_bounded_json(resp).await {
+            Ok(data) => {
+                let discovered = match protocol {
+                    WireProtocol::AnthropicMessages => {
+                        parse_anthropic_discovered_models(provider_id, base_url, &data)
+                    }
+                    WireProtocol::OpenAiChat | WireProtocol::OpenAiResponses => {
+                        parse_openai_discovered_models(provider_id, protocol, base_url, &data)
+                    }
+                };
+                let count = discovered.len();
+                ProbeResult {
+                    ok: true,
+                    latency_ms: latency,
+                    message: format!("Connected ({latency}ms) · {count} model(s) discovered"),
+                    discovered_models: discovered,
+                    overrides: data["data"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|m| {
+                            Some((
+                                m["id"].as_str()?.trim().to_owned(),
+                                GatewayOverrides::read(m),
+                            ))
+                        })
+                        .collect(),
+                }
+            }
+            Err(msg) => ProbeResult {
+                ok: true,
+                latency_ms: latency,
+                message: format!("Connected ({latency}ms) · model list unreadable ({msg})"),
+                discovered_models: Vec::new(),
+                overrides: std::collections::BTreeMap::new(),
+            },
+        },
+        401 | 403 => probe_fail(
+            latency,
+            format!("Authentication rejected (HTTP {})", status.as_u16()),
+        ),
+        404 => {
+            let msg = if protocol == WireProtocol::AnthropicMessages {
+                "Endpoint reachable (HTTP 404 on /v1/models; listing unsupported)"
+            } else {
+                "Endpoint reachable (HTTP 404 on /models; model discovery unsupported)"
+            };
+            ProbeResult {
+                ok: true,
+                latency_ms: latency,
+                message: format!("{msg} ({latency}ms)"),
+                discovered_models: Vec::new(),
+                overrides: std::collections::BTreeMap::new(),
+            }
+        }
+        other => probe_fail(latency, format!("HTTP {other}")),
     }
-    if let Some(pricing) = parse_token_prices(&model["pricing"]) {
-        merged.pricing = Some(pricing);
-    }
-    Some(merged)
 }
 
 // 网关的 prompt/completion 单位为美元/token，目录和账单使用美元/百万 token。
@@ -144,5 +479,177 @@ mod tests {
         assert!((pricing.cache_read_per_mtok.unwrap() - 0.003).abs() < 1e-10);
         assert!((pricing.input_per_mtok - 0.15).abs() < 1e-10);
         assert!((pricing.output_per_mtok - 0.60).abs() < 1e-10);
+    }
+
+    #[test]
+    fn discovery_preserves_model_protocol_only_on_the_matching_endpoint() {
+        let catalog = ModelCatalog::builtin();
+        let mut result = ProbeResult {
+            ok: true,
+            latency_ms: 1,
+            message: String::new(),
+            discovered_models: parse_openai_discovered_models(
+                "openai",
+                WireProtocol::OpenAiChat,
+                "https://api.openai.com/v1",
+                &json!({"data":[{"id":"gpt-6.3-astra"}]}),
+            ),
+            overrides: std::collections::BTreeMap::new(),
+        };
+        assert_eq!(
+            result.models_with_defaults(&catalog)[0].protocol,
+            WireProtocol::OpenAiResponses
+        );
+        result.discovered_models[0].base_url = Some("https://gateway.invalid/v1".to_owned());
+        assert_eq!(
+            result.models_with_defaults(&catalog)[0].protocol,
+            WireProtocol::OpenAiChat
+        );
+    }
+
+    #[test]
+    fn model_defaults_fill_gaps_without_moving_credentials_or_overwriting_explicit_limits() {
+        let catalog = ModelCatalog::from_models_dev_json(
+            r#"{
+            "origin": {"api":"https://origin.invalid","env":["ORIGIN_API_KEY"],
+            "models":{"coder":{"name":"Coder","limit":{"context":32000,"output":4096},
+                "cost":{"input":1,"output":3},"reasoning":true,"tool_call":true}}}
+        }"#,
+        )
+        .unwrap();
+        let data = json!({"data":[{"id":"origin/coder","context_window":64000,"reasoning":false}]});
+        let url = "https://gateway.invalid/v1";
+        let result = ProbeResult {
+            ok: true,
+            latency_ms: 1,
+            message: String::new(),
+            discovered_models: parse_openai_discovered_models(
+                "custom",
+                WireProtocol::OpenAiChat,
+                url,
+                &data,
+            ),
+            overrides: [(
+                "origin/coder".to_owned(),
+                GatewayOverrides::read(&data["data"][0]),
+            )]
+            .into(),
+        };
+        let models = result.models_with_defaults(&catalog);
+        let entry = &models[0];
+        assert_eq!(entry.provider_id, "custom");
+        assert_eq!(entry.model_id, "origin/coder");
+        assert_eq!(entry.protocol, WireProtocol::OpenAiChat);
+        assert_eq!(entry.base_url.as_deref(), Some(url));
+        assert_eq!(entry.env_vars, Vec::<String>::new());
+        assert_eq!(entry.capabilities.context_window, 64000);
+        assert_eq!(entry.capabilities.max_output_tokens, 4096);
+        assert!(!entry.capabilities.supports_thinking);
+        assert!(entry.capabilities.supports_tool_use);
+        assert!((entry.pricing.unwrap().input_per_mtok - 1.0).abs() < f64::EPSILON);
+    }
+
+    #[tokio::test]
+    async fn probe_provider_connection_discovers_models_and_classifies_statuses() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn spawn_once_server(
+            expected_path: &'static str,
+            expected_header: &'static str,
+            status: &'static str,
+            body: &'static str,
+        ) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(req.contains(expected_path), "unexpected request: {req}");
+                assert!(
+                    req.to_ascii_lowercase()
+                        .contains(&expected_header.to_ascii_lowercase()),
+                    "missing expected header {expected_header} in: {req}"
+                );
+                let raw = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(raw.as_bytes()).await.unwrap();
+                stream.shutdown().await.unwrap();
+            });
+            format!("http://{addr}")
+        }
+
+        // 1. OpenAI 200 discovery
+        let openai_url = spawn_once_server(
+            "GET /v1/models ",
+            "authorization: bearer sk-test",
+            "200 OK",
+            r#"{"data":[{"id":"custom-coder","context_window":128000,"max_output_tokens":16384,"reasoning":true}]}"#,
+        )
+        .await;
+        let res = probe_provider_connection(
+            WireProtocol::OpenAiChat,
+            "custom-gw",
+            &openai_url,
+            Some("sk-test"),
+        )
+        .await;
+        assert!(res.ok, "{}", res.message);
+        assert_eq!(res.discovered_models.len(), 1);
+        assert_eq!(res.discovered_models[0].model_id, "custom-coder");
+        assert_eq!(
+            res.discovered_models[0].capabilities.context_window,
+            128_000
+        );
+
+        // 2. Anthropic 200 discovery
+        let ant_url = spawn_once_server(
+            "GET /v1/models ",
+            "x-api-key: sk-ant-test",
+            "200 OK",
+            r#"{"data":[{"id":"claude-sonnet-5-6","display_name":"Claude Sonnet 5.6"}]}"#,
+        )
+        .await;
+        let res = probe_provider_connection(
+            WireProtocol::AnthropicMessages,
+            "anthropic",
+            &ant_url,
+            Some("sk-ant-test"),
+        )
+        .await;
+        assert!(res.ok, "{}", res.message);
+        assert_eq!(res.discovered_models.len(), 1);
+        assert_eq!(res.discovered_models[0].display_name, "Claude Sonnet 5.6");
+
+        // 3. 401 auth rejection
+        let err_url = spawn_once_server(
+            "GET /v1/models ",
+            "authorization: bearer bad",
+            "401 Unauthorized",
+            r#"{"error":"invalid key"}"#,
+        )
+        .await;
+        let res = probe_provider_connection(
+            WireProtocol::OpenAiResponses,
+            "openai",
+            &err_url,
+            Some("bad"),
+        )
+        .await;
+        assert!(!res.ok);
+        assert!(res.message.contains("401"));
+
+        // 4. 404 fallback reachable
+        let not_found_url =
+            spawn_once_server("GET /v1/models ", "host:", "404 Not Found", "{}").await;
+        let res =
+            probe_provider_connection(WireProtocol::OpenAiChat, "ollama", &not_found_url, None)
+                .await;
+        assert!(res.ok, "{}", res.message);
+        assert_eq!(res.discovered_models, Vec::<CatalogModelEntry>::new());
     }
 }

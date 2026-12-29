@@ -52,7 +52,8 @@ pub use ports::{
     ToolHookContext, ToolOutput, ToolProvider, TurnHookAction,
 };
 pub use runtime::{
-    AgentRuntime, ModelSwitchSpec, RuntimeConfig, RuntimeDeps, SessionHandle, SessionSnapshot,
+    AgentRuntime, ModelSwitchSpec, RuntimeConfig, RuntimeDeps, RuntimeReconfigSpec, SessionHandle,
+    SessionSnapshot,
 };
 pub use scheduler::{ExecutionBatch, partition_tool_calls};
 pub use state::{RewindPoint, SessionState};

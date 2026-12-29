@@ -11,7 +11,7 @@ usage() {
 Usage: install.sh [--version <tag>] [--dir <install_dir>]
 
 Environment variables:
-  MEDAL_VERSION      Release tag to install (default: latest, e.g. v0.0.1)
+  MEDAL_VERSION      Release tag to install (default: latest, e.g. v0.0.2)
   MEDAL_INSTALL_DIR  Destination directory (default: ~/.local/bin)
   MEDAL_REPO         GitHub repository (default: Sunmedalia/medal)
 EOF

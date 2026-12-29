@@ -4,13 +4,15 @@ use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use medal_core::{
-    CacheTtl, ContextBudget, PolicyRule, ProviderCapabilities, ReasoningEffort, ThinkingConfig,
-};
+use medal_core::{CacheTtl, ContextBudget, PolicyRule, ReasoningEffort, ThinkingConfig};
 use medal_protocol::PolicyMode;
 use medal_provider::{CatalogModelEntry, ModelCatalog, WireProtocol};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use tempfile::NamedTempFile;
 
+use crate::auth::{
+    AuthStore, mask_api_key, normalize_provider_id, provider_endpoint_matches_official,
+};
 use crate::catalog_cache::{default_catalog_cache_path, default_medal_home, default_session_dir};
 use crate::cli::{Cli, SandboxModeArg};
 use crate::error::CliError;
@@ -22,67 +24,137 @@ You are medal, a meticulous software engineering agent working inside a sandboxe
 Inspect relevant files before modifying code, make focused edits, verify changes with tests or checks when applicable, and report only directly observed file paths, symbols, and command results.";
 
 /// 全局（`~/.medal/config.toml`）与工作区级（`<workspace>/.medal.toml`）共享的 TOML 配置文件结构。
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FileConfig {
     /// 默认提供商标识（例如 `"anthropic"`、`"openai"`、`"deepseek"`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
     /// 默认模型 ID（例如 `"claude-sonnet-5-6"`、`"gpt-6.3-astra"`、`"deepseek-flash"`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// 覆盖上游 API Base URL。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
     /// 自定义读取 API Key 的环境变量名。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
     /// 默认策略模式（支持 `"standard"` / `"plan"` / `"auto-edit"` / `"bypass-approvals"` / `"dangerously-bypass-all"`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub policy_mode: Option<String>,
     /// 默认推理思考深度（`"low"` / `"medium"` / `"high"` / `"xhigh"` / `"max"` / `"off"`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
     /// Prompt Cache 保留时长（`"standard"` 或 `"extended"`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_ttl: Option<CacheTtl>,
     /// 是否默认启用 OS 进程沙箱。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<bool>,
     /// 覆盖会话日志目录。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub session_dir: Option<PathBuf>,
     /// 覆盖系统提示词。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<String>,
     /// 在系统提示词末尾追加附加指令文本。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub append_system_prompt: Option<String>,
     /// 是否自动发现 `MEDAL.md` / `AGENTS.md` / `CLAUDE.md`（默认 `true`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub load_project_memory: Option<bool>,
     /// 单步最大生成 Token 数。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
     /// 单轮 Turn 最大推理-工具循环步数。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_turn_steps: Option<usize>,
     /// 附加的声明式权限策略规则（全局规则在先，项目规则追加在后）。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub policy_rules: Vec<PolicyRule>,
     /// 自定义模型覆盖映射（键为模型 ID，例如 `[models."my-local-qwen"]`）。
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub models: BTreeMap<String, CustomModelConfig>,
 }
 
 /// 用户在 TOML 中声明或覆写的自定义模型能力与线协议参数。
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CustomModelConfig {
     /// 可选提供商标识覆盖。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
     /// 线协议选择（`anthropic_messages` / `open_ai_responses` / `open_ai_chat`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub protocol: Option<WireProtocol>,
     /// 可选专属 API Base URL。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
     /// 可选读取密钥的环境变量名。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
     /// 自定义上下文窗口上限。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
     /// 自定义单步输出上限。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u64>,
     /// 是否启用思考能力。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_thinking: Option<bool>,
     /// 是否允许传递 `temperature`。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_temperature: Option<bool>,
     /// 是否在多轮工具历史中回传 `reasoning_content`（适配 DeepSeek 兼容模型）。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub preserve_reasoning_content: Option<bool>,
     /// 可选主动上下文压缩 Token 上限。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_compaction_trigger_tokens: Option<u64>,
+}
+
+impl CustomModelConfig {
+    pub(crate) fn matches_provider(&self, selected: Option<&str>) -> bool {
+        match (selected, self.provider.as_deref()) {
+            (Some(selected), Some(configured)) => selected.eq_ignore_ascii_case(configured.trim()),
+            _ => true,
+        }
+    }
+}
+
+/// 当前模型生效凭据的来源说明（用于横幅、`/config` 与 `/doctor` 脱敏展示）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApiKeySource {
+    /// 未找到有效 API Key。
+    Missing,
+    /// 从 `~/.medal/auth.json` 加载。
+    AuthFile {
+        /// 提供商标识。
+        provider_id: String,
+        /// 脱敏后的密钥预览。
+        masked: String,
+    },
+    /// 从环境变量加载。
+    EnvVar {
+        /// 环境变量名称。
+        var_name: String,
+        /// 脱敏后的密钥预览。
+        masked: String,
+    },
+    /// 本地或无密钥自定义 OpenAI 兼容网关。
+    KeylessLocalGateway,
+}
+
+impl ApiKeySource {
+    /// 返回适合状态栏与横幅展示的人类可读脱敏描述。
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Missing => "missing".to_owned(),
+            Self::AuthFile { masked, .. } => format!("auth.json ({masked})"),
+            Self::EnvVar { var_name, masked } => format!("env:{var_name} ({masked})"),
+            Self::KeylessLocalGateway => "keyless gateway".to_owned(),
+        }
+    }
 }
 
 /// 恢复会话时本次调用对已保存系统提示词的处理方式。
@@ -132,10 +204,14 @@ pub struct ResolvedConfig {
     pub cli_base_url: Option<String>,
     /// 是否强制整个进程的代理只读。
     pub read_only: bool,
+    /// 热重载必须继续遵守本次启动的 CLI 安全选项。
+    pub(crate) security: SecurityOverrides,
     /// 最终覆盖或继承的 API Base URL。
     pub base_url: Option<String>,
-    /// 从环境变量加载的 API Key（推理执行前校验；只读子命令可为空）。
+    /// 从 `auth.json` 或环境变量加载的 API Key（推理执行前校验；只读子命令可为空）。
     pub api_key: Option<String>,
+    /// 生效 API Key 的来源说明（用于脱敏展示与诊断）。
+    pub api_key_source: ApiKeySource,
     /// 上下文窗口与压缩预算。
     pub budget: ContextBudget,
     /// 思考/推理配置。
@@ -168,6 +244,99 @@ pub fn load_toml_file(path: &Path) -> Result<Option<FileConfig>, CliError> {
     let parsed: FileConfig = toml::from_str(&raw)
         .map_err(|err| CliError::Parse(format!("failed to parse '{}': {err}", path.display())))?;
     Ok(Some(parsed))
+}
+
+/// 宽松读取并解析 TOML 配置文件（供交互式 TUI 启动时收集坏配置供 `/doctor` 修复）。
+pub fn load_toml_file_lenient(path: &Path) -> (Option<FileConfig>, Option<String>) {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == ErrorKind::NotFound => return (None, None),
+        Err(err) => {
+            return (
+                None,
+                Some(format!("failed to read '{}': {err}", path.display())),
+            );
+        }
+    };
+    match toml::from_str::<FileConfig>(&raw) {
+        Ok(parsed) => (Some(parsed), None),
+        Err(err) => (
+            None,
+            Some(format!("failed to parse '{}': {err}", path.display())),
+        ),
+    }
+}
+
+/// 以原子临时文件方式将 [`FileConfig`] 序列化并持久化为 TOML 配置文件。
+pub fn save_toml_file(path: &Path, cfg: &FileConfig) -> Result<(), CliError> {
+    let body = toml::to_string_pretty(cfg)
+        .map_err(|err| CliError::Parse(format!("failed to serialize config TOML: {err}")))?;
+    write_toml(path, &body)
+}
+
+/// 仅替换被编辑的字段，保留用户注释、未知字段及其它模型。
+pub(crate) fn edit_config_field(
+    path: &Path,
+    key: &str,
+    model_id: Option<&str>,
+    cfg: &FileConfig,
+) -> Result<FileConfig, CliError> {
+    use toml_edit::DocumentMut;
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let mut doc = raw
+        .parse::<DocumentMut>()
+        .map_err(|e| CliError::Parse(e.to_string()))?;
+    let updated = toml::to_string(cfg)
+        .map_err(|e| CliError::Parse(e.to_string()))?
+        .parse::<DocumentMut>()
+        .map_err(|e| CliError::Parse(e.to_string()))?;
+    if let Some(id) = model_id {
+        if !doc.contains_key(key) {
+            doc[key] = toml_edit::Item::Table(toml_edit::Table::new());
+        }
+        let table = doc[key]
+            .as_table_like_mut()
+            .ok_or_else(|| CliError::Parse("expected a models table".into()))?;
+        table.insert(id, updated[key][id].clone());
+    } else if let Some(value) = updated.get(key) {
+        doc[key] = value.clone();
+    } else {
+        doc.remove(key);
+    }
+    let body = doc.to_string();
+    let parsed = toml::from_str(&body).map_err(|e| CliError::Parse(e.to_string()))?;
+    write_toml(path, &body)?;
+    Ok(parsed)
+}
+
+fn write_toml(path: &Path, body: &str) -> Result<(), CliError> {
+    use std::io::Write as _;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut tmp = NamedTempFile::new_in(parent)?;
+    tmp.write_all(body.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|err| CliError::Io(err.error))?;
+    Ok(())
+}
+
+/// 生成供 `/doctor` 初始化或修复时使用的默认 `~/.medal/config.toml` 配置模板。
+pub fn default_starter_config() -> FileConfig {
+    FileConfig {
+        model: Some("claude-sonnet-5-6".to_owned()),
+        policy_mode: Some("standard".to_owned()),
+        effort: Some("medium".to_owned()),
+        cache_ttl: Some(CacheTtl::Standard),
+        sandbox: Some(true),
+        ..FileConfig::default()
+    }
 }
 
 /// 返回默认全局配置文件路径（`~/.medal/config.toml`）。
@@ -235,6 +404,27 @@ pub fn resolve_config(
     use_color: bool,
     env_lookup: impl Fn(&str) -> Option<String>,
 ) -> Result<ResolvedConfig, CliError> {
+    resolve_config_with_auth(
+        cli,
+        global_cfg,
+        project_cfg,
+        catalog,
+        use_color,
+        &AuthStore::default(),
+        env_lookup,
+    )
+}
+
+/// 在 [`resolve_config`] 基础上注入 `~/.medal/auth.json` 凭据存储进行联合配置解析。
+pub fn resolve_config_with_auth(
+    cli: &Cli,
+    global_cfg: Option<FileConfig>,
+    project_cfg: Option<FileConfig>,
+    catalog: &ModelCatalog,
+    use_color: bool,
+    auth: &AuthStore,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Result<ResolvedConfig, CliError> {
     if cli.full_auto
         && (cli.no_sandbox || matches!(cli.sandbox, Some(SandboxModeArg::DangerFullAccess)))
     {
@@ -259,19 +449,21 @@ pub fn resolve_config(
     let (model_id, mut catalog_entry, custom_model) =
         resolve_model_entry(cli, &proj, &glob, catalog);
 
-    let (base_url, api_key) = resolve_endpoint_and_key(
-        cli,
+    let (base_url, api_key, api_key_source) = resolve_endpoint_and_key(
+        cli.base_url.as_deref(),
         &proj,
         &glob,
         custom_model.as_ref(),
         &mut catalog_entry,
+        auth,
         &env_lookup,
     );
 
     let budget = catalog_entry.recommended_budget();
     let thinking = resolve_thinking_config(cli, &proj, &glob, &catalog_entry)?;
     let cache_ttl = proj.cache_ttl.or(glob.cache_ttl).unwrap_or_default();
-    let (policy_mode, policy_rules) = resolve_policy_mode_and_rules(cli, &proj, &glob)?;
+    let security = SecurityOverrides::from_cli(cli);
+    let (policy_mode, policy_rules) = security.policy(&proj, &glob)?;
 
     let (
         load_project_memory,
@@ -300,7 +492,7 @@ pub fn resolve_config(
         .or(glob.max_turn_steps)
         .unwrap_or(32)
         .max(1);
-    let sandbox_enabled = resolve_sandbox_enabled(cli, &proj, &glob);
+    let sandbox_enabled = security.sandbox_enabled(&proj, &glob);
 
     Ok(ResolvedConfig {
         workspace_root,
@@ -318,6 +510,7 @@ pub fn resolve_config(
         trust_project_config: cli.trust_project_config,
         cli_base_url: cli.base_url.clone(),
         read_only: matches!(cli.sandbox, Some(SandboxModeArg::ReadOnly)),
+        security,
         ephemeral: cli.ephemeral,
         load_project_memory,
         memory_files,
@@ -327,6 +520,7 @@ pub fn resolve_config(
         catalog_entry,
         base_url,
         api_key,
+        api_key_source,
         budget,
         thinking,
         cache_ttl,
@@ -361,8 +555,9 @@ fn resolve_model_entry(
     let custom_model = proj
         .models
         .get(&model_id)
-        .cloned()
-        .or_else(|| glob.models.get(&model_id).cloned());
+        .or_else(|| glob.models.get(&model_id))
+        .filter(|model| model.matches_provider(provider_hint.as_deref()))
+        .cloned();
 
     let entry = build_effective_catalog_entry(
         catalog,
@@ -374,20 +569,39 @@ fn resolve_model_entry(
 }
 
 fn resolve_endpoint_and_key(
-    cli: &Cli,
+    cli_base_url: Option<&str>,
     proj: &FileConfig,
     glob: &FileConfig,
     custom_model: Option<&CustomModelConfig>,
     catalog_entry: &mut CatalogModelEntry,
+    auth: &AuthStore,
     env_lookup: &impl Fn(&str) -> Option<String>,
-) -> (Option<String>, Option<String>) {
-    let base_url = cli
-        .base_url
-        .clone()
+) -> (Option<String>, Option<String>, ApiKeySource) {
+    let saved_cred = auth.get(&catalog_entry.provider_id);
+    if custom_model.and_then(|c| c.protocol).is_none()
+        && let Some(saved_proto) = saved_cred.and_then(crate::auth::StoredCredential::protocol)
+        && (saved_cred
+            .and_then(crate::auth::StoredCredential::base_url)
+            .is_some()
+            || !matches!(
+                catalog_entry.provider_id.as_str(),
+                "anthropic" | "openai" | "deepseek"
+            ))
+    {
+        catalog_entry.protocol = saved_proto;
+    }
+
+    let catalog_default_base = catalog_entry.base_url.clone();
+    let saved_base = saved_cred
+        .and_then(crate::auth::StoredCredential::base_url)
+        .map(str::to_owned);
+    let base_url = cli_base_url
+        .map(str::to_owned)
         .or_else(|| proj.base_url.clone())
         .or_else(|| glob.base_url.clone())
         .or_else(|| custom_model.and_then(|c| c.base_url.clone()))
-        .or_else(|| catalog_entry.base_url.clone());
+        .or(saved_base)
+        .or(catalog_default_base.clone());
     catalog_entry.base_url.clone_from(&base_url);
 
     let configured_api_env = proj
@@ -395,8 +609,14 @@ fn resolve_endpoint_and_key(
         .clone()
         .or_else(|| glob.api_key_env.clone())
         .or_else(|| custom_model.and_then(|c| c.api_key_env.clone()));
-    let api_key = resolve_api_key(configured_api_env.as_deref(), catalog_entry, env_lookup);
-    (base_url, api_key)
+    let (api_key, source) = resolve_api_key_with_source(
+        configured_api_env.as_deref(),
+        catalog_entry,
+        catalog_default_base.as_deref(),
+        auth,
+        env_lookup,
+    );
+    (base_url, api_key, source)
 }
 
 fn resolve_system_prompt_and_memory(
@@ -451,6 +671,56 @@ pub fn resolve_model_override(
     explicit_effort: Option<ReasoningEffort>,
     env_lookup: impl Fn(&str) -> Option<String>,
 ) -> Result<ResolvedConfig, CliError> {
+    resolve_model_override_with_auth(
+        current,
+        global_cfg,
+        project_cfg,
+        catalog,
+        target_spec,
+        explicit_effort,
+        &AuthStore::default(),
+        env_lookup,
+    )
+}
+
+/// 在运行时基于现有会话配置与 `~/.medal/auth.json` 解析 `/model` 切换目标。
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_model_override_with_auth(
+    current: &ResolvedConfig,
+    global_cfg: Option<&FileConfig>,
+    project_cfg: Option<&FileConfig>,
+    catalog: &ModelCatalog,
+    target_spec: &str,
+    explicit_effort: Option<ReasoningEffort>,
+    auth: &AuthStore,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Result<ResolvedConfig, CliError> {
+    resolve_live_target(
+        current,
+        global_cfg,
+        project_cfg,
+        catalog,
+        None,
+        target_spec,
+        explicit_effort,
+        auth,
+        env_lookup,
+    )
+}
+
+/// 切换模型时可由目录推断提供商。只更新凭据或设置时必须精确匹配当前提供商。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_live_target(
+    current: &ResolvedConfig,
+    global_cfg: Option<&FileConfig>,
+    project_cfg: Option<&FileConfig>,
+    catalog: &ModelCatalog,
+    provider: Option<&str>,
+    target_spec: &str,
+    explicit_effort: Option<ReasoningEffort>,
+    auth: &AuthStore,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Result<ResolvedConfig, CliError> {
     let trimmed = target_spec.trim();
     if trimmed.is_empty() {
         return Err(CliError::Parse("model id must not be empty".to_owned()));
@@ -464,9 +734,9 @@ pub fn resolve_model_override(
 
     // 优先查合并目录与自定义模型表；`ModelCatalog::lookup` 本身已支持 `<provider>/<model>`，
     // 未收录的带斜杠模型名（如 `workbuddy-ai/deepseek-v4.1-flash`）会原样保留到 `entry.model_id`。
-    let resolved_from_catalog = catalog.lookup(None, trimmed);
+    let resolved_from_catalog = catalog.lookup(provider, trimmed);
     let lookup_id = resolved_from_catalog.map_or(trimmed, |e| e.model_id.as_str());
-    let provider_hint = resolved_from_catalog.map(|e| e.provider_id.as_str());
+    let provider_hint = provider.or_else(|| resolved_from_catalog.map(|e| e.provider_id.as_str()));
 
     let custom_model = proj
         .models
@@ -474,30 +744,20 @@ pub fn resolve_model_override(
         .or_else(|| proj.models.get(lookup_id))
         .or_else(|| glob.models.get(trimmed))
         .or_else(|| glob.models.get(lookup_id))
+        .filter(|model| model.matches_provider(provider))
         .cloned();
     let mut entry =
         build_effective_catalog_entry(catalog, provider_hint, lookup_id, custom_model.as_ref());
     let model_id = entry.model_id.clone();
-
-    // 若未全局/项目硬覆盖 base_url，切换到新模型时允许采用新模型自己的官方地址。
-    let global_url_override = proj
-        .base_url
-        .clone()
-        .or_else(|| glob.base_url.clone())
-        .or_else(|| custom_model.as_ref().and_then(|c| c.base_url.clone()));
-    let base_url = current
-        .cli_base_url
-        .clone()
-        .or(global_url_override)
-        .or_else(|| entry.base_url.clone());
-    entry.base_url.clone_from(&base_url);
-
-    let configured_api_env = proj
-        .api_key_env
-        .clone()
-        .or_else(|| glob.api_key_env.clone())
-        .or_else(|| custom_model.as_ref().and_then(|c| c.api_key_env.clone()));
-    let api_key = resolve_api_key(configured_api_env.as_deref(), &entry, &env_lookup);
+    let (base_url, api_key, api_key_source) = resolve_endpoint_and_key(
+        current.cli_base_url.as_deref(),
+        &proj,
+        &glob,
+        custom_model.as_ref(),
+        &mut entry,
+        auth,
+        &env_lookup,
+    );
 
     let budget = entry.recommended_budget();
     let thinking = if let Some(effort) = explicit_effort {
@@ -531,51 +791,64 @@ pub fn resolve_model_override(
     next.catalog_entry = entry;
     next.base_url = base_url;
     next.api_key = api_key;
+    next.api_key_source = api_key_source;
     next.budget = budget;
     next.thinking = thinking;
     next.max_tokens = max_tokens;
     Ok(next)
 }
 
-fn resolve_sandbox_enabled(cli: &Cli, proj: &FileConfig, glob: &FileConfig) -> bool {
-    if cli.no_sandbox || matches!(cli.sandbox, Some(SandboxModeArg::DangerFullAccess)) {
-        return false;
-    }
-    if cli.full_auto
-        || matches!(
-            cli.sandbox,
-            Some(SandboxModeArg::WorkspaceWrite | SandboxModeArg::ReadOnly)
-        )
-    {
-        return true;
-    }
-    proj.sandbox.or(glob.sandbox).unwrap_or(true)
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SecurityOverrides {
+    pub(crate) sandbox: Option<bool>,
+    mode: Option<PolicyMode>,
 }
 
-fn resolve_policy_mode_and_rules(
-    cli: &Cli,
-    proj: &FileConfig,
-    glob: &FileConfig,
-) -> Result<(PolicyMode, Vec<PolicyRule>), CliError> {
-    let policy_mode = if matches!(cli.sandbox, Some(SandboxModeArg::ReadOnly)) {
-        PolicyMode::Plan
-    } else if cli.dangerously_skip_permissions {
-        PolicyMode::DangerouslyBypassAll
-    } else if let Some(cli_mode) = cli.mode {
-        cli_mode.into()
-    } else if cli.full_auto {
-        PolicyMode::BypassApprovals
-    } else if let Some(raw) = proj.policy_mode.as_deref() {
-        parse_policy_mode(raw)?
-    } else if let Some(raw) = glob.policy_mode.as_deref() {
-        parse_policy_mode(raw)?
-    } else {
-        PolicyMode::Standard
-    };
+impl SecurityOverrides {
+    fn from_cli(cli: &Cli) -> Self {
+        let sandbox =
+            if cli.no_sandbox || matches!(cli.sandbox, Some(SandboxModeArg::DangerFullAccess)) {
+                Some(false)
+            } else if cli.full_auto || cli.sandbox.is_some() {
+                Some(true)
+            } else {
+                None
+            };
+        let mode = if matches!(cli.sandbox, Some(SandboxModeArg::ReadOnly)) {
+            Some(PolicyMode::Plan)
+        } else if cli.dangerously_skip_permissions {
+            Some(PolicyMode::DangerouslyBypassAll)
+        } else {
+            cli.mode
+                .map(Into::into)
+                .or_else(|| cli.full_auto.then_some(PolicyMode::BypassApprovals))
+        };
+        Self { sandbox, mode }
+    }
 
-    let mut rules = glob.policy_rules.clone();
-    rules.extend(proj.policy_rules.iter().cloned());
-    Ok((policy_mode, rules))
+    pub(crate) fn sandbox_enabled(self, proj: &FileConfig, glob: &FileConfig) -> bool {
+        self.sandbox
+            .or(proj.sandbox)
+            .or(glob.sandbox)
+            .unwrap_or(true)
+    }
+
+    pub(crate) fn policy(
+        self,
+        proj: &FileConfig,
+        glob: &FileConfig,
+    ) -> Result<(PolicyMode, Vec<PolicyRule>), CliError> {
+        let mode = if let Some(mode) = self.mode {
+            mode
+        } else if let Some(raw) = proj.policy_mode.as_deref().or(glob.policy_mode.as_deref()) {
+            parse_policy_mode(raw)?
+        } else {
+            PolicyMode::Standard
+        };
+        let mut rules = glob.policy_rules.clone();
+        rules.extend(proj.policy_rules.iter().cloned());
+        Ok((mode, rules))
+    }
 }
 
 fn build_effective_catalog_entry(
@@ -584,6 +857,7 @@ fn build_effective_catalog_entry(
     model_id: &str,
     custom: Option<&CustomModelConfig>,
 ) -> CatalogModelEntry {
+    let provider_hint = custom.and_then(|c| c.provider.as_deref()).or(provider_hint);
     let mut entry = if let Some(found) = catalog.lookup(provider_hint, model_id) {
         found.clone()
     } else {
@@ -606,6 +880,7 @@ fn build_effective_catalog_entry(
             }
             _ => WireProtocol::OpenAiChat,
         };
+        let template = provider_hint.and_then(|_| catalog.lookup(None, model_id));
         CatalogModelEntry {
             provider_id: inferred_provider.clone(),
             model_id: model_id.to_owned(),
@@ -613,11 +888,14 @@ fn build_effective_catalog_entry(
             protocol,
             base_url: None,
             env_vars: Vec::new(),
-            capabilities: ProviderCapabilities::default(),
-            preserve_reasoning_content: inferred_provider == "deepseek",
-            supports_temperature: protocol == WireProtocol::OpenAiChat,
-            pricing: None,
-            max_compaction_trigger_tokens: None,
+            capabilities: template.map(|e| e.capabilities.clone()).unwrap_or_default(),
+            preserve_reasoning_content: inferred_provider == "deepseek"
+                || template.is_some_and(|e| e.preserve_reasoning_content),
+            supports_temperature: template.map_or(protocol == WireProtocol::OpenAiChat, |e| {
+                e.supports_temperature
+            }),
+            pricing: template.and_then(|e| e.pricing),
+            max_compaction_trigger_tokens: template.and_then(|e| e.max_compaction_trigger_tokens),
         }
     };
 
@@ -664,54 +942,113 @@ fn infer_provider_from_model(model_id: &str) -> String {
     }
 }
 
-fn resolve_api_key(
+pub(crate) fn resolve_api_key_with_source(
     configured_env: Option<&str>,
     entry: &CatalogModelEntry,
+    catalog_default_base: Option<&str>,
+    auth: &AuthStore,
     env_lookup: &impl Fn(&str) -> Option<String>,
-) -> Option<String> {
-    let lookup = |name: &str| env_lookup(name).filter(|v| !v.trim().is_empty());
+) -> (Option<String>, ApiKeySource) {
+    let lookup = |name: &str| {
+        let value = env_lookup(name).filter(|v| !v.trim().is_empty())?;
+        let source = ApiKeySource::EnvVar {
+            var_name: name.to_owned(),
+            masked: mask_api_key(&value),
+        };
+        Some((Some(value), source))
+    };
     if let Some(name) = configured_env {
-        return lookup(name);
+        return lookup(name).unwrap_or((None, ApiKeySource::Missing));
     }
 
-    // 协议兼容不代表共享凭据。官方密钥只用于对应提供商的官方地址。
     let endpoint = entry
         .base_url
         .as_deref()
         .map(|url| url.trim_end_matches('/'));
-    let key = match entry.provider_id.as_str() {
-        "openai" if matches!(endpoint, None | Some("https://api.openai.com/v1")) => {
-            lookup("OPENAI_API_KEY")
+    let norm_provider = normalize_provider_id(&entry.provider_id);
+
+    // 1. 优先读取 ~/.medal/auth.json（方便在 TUI 中直接覆盖过期环境变量），并严格做端点隔离。
+    if let Some(cred) = auth.get(&norm_provider) {
+        let key_trimmed = cred.key().trim();
+        let endpoint_allowed = match cred.base_url() {
+            Some(saved_url) => endpoint == Some(saved_url.trim_end_matches('/')),
+            None => match norm_provider.as_str() {
+                "openai" | "anthropic" | "deepseek" => {
+                    provider_endpoint_matches_official(&norm_provider, endpoint)
+                }
+                _ => {
+                    let default_trimmed = catalog_default_base.map(|url| url.trim_end_matches('/'));
+                    endpoint.is_none() || endpoint == default_trimmed
+                }
+            },
+        };
+        // 已明确保存无密钥的网关，不应再附加通用环境变量中的密钥。
+        if endpoint_allowed && key_trimmed.is_empty() && cred.base_url().is_some() {
+            return (
+                None,
+                if entry.protocol == WireProtocol::AnthropicMessages {
+                    ApiKeySource::Missing
+                } else {
+                    ApiKeySource::KeylessLocalGateway
+                },
+            );
         }
-        "anthropic" if matches!(endpoint, None | Some("https://api.anthropic.com")) => {
-            lookup("ANTHROPIC_API_KEY")
+        if endpoint_allowed && !key_trimmed.is_empty() {
+            return (
+                Some(key_trimmed.to_owned()),
+                ApiKeySource::AuthFile {
+                    provider_id: norm_provider,
+                    masked: mask_api_key(key_trimmed),
+                },
+            );
         }
-        "deepseek"
-            if matches!(
-                endpoint,
-                None | Some(
-                    "https://api.deepseek.com"
-                        | "https://api.deepseek.com/v1"
-                        | "https://api.deepseek.com/anthropic"
-                )
-            ) =>
-        {
-            lookup("DEEPSEEK_API_KEY")
+    }
+
+    // 2. 官方密钥只用于对应提供商的官方地址，防止凭据泄露给第三方网关。
+    let official_var = match norm_provider.as_str() {
+        "openai" if provider_endpoint_matches_official("openai", endpoint) => {
+            Some("OPENAI_API_KEY".to_owned())
+        }
+        "anthropic" if provider_endpoint_matches_official("anthropic", endpoint) => {
+            Some("ANTHROPIC_API_KEY".to_owned())
+        }
+        "deepseek" if provider_endpoint_matches_official("deepseek", endpoint) => {
+            Some("DEEPSEEK_API_KEY".to_owned())
         }
         "openai" | "anthropic" | "deepseek" => None,
         _ => {
-            let name = format!(
-                "{}_API_KEY",
-                entry.provider_id.replace('-', "_").to_ascii_uppercase()
-            );
-            if entry.env_vars.contains(&name) {
-                lookup(&name)
-            } else {
-                None
-            }
+            let name = crate::auth::env_var_for_provider(&norm_provider);
+            let original = catalog_default_base.map(|url| url.trim_end_matches('/'));
+            (endpoint.is_some() && endpoint == original && entry.env_vars.contains(&name))
+                .then_some(name)
         }
     };
-    key.or_else(|| lookup("MEDAL_API_KEY"))
+    // 3. 通用回退环境变量。
+    if let Some(found) = official_var
+        .as_deref()
+        .and_then(lookup)
+        .or_else(|| lookup("MEDAL_API_KEY"))
+    {
+        return found;
+    }
+
+    // 4. 非 Anthropic 协议且命中自定义/本地网关时允许无密钥运行。
+    let is_keyless_gateway = entry.protocol != WireProtocol::AnthropicMessages
+        && endpoint.is_some_and(|ep| {
+            let lower = ep.to_ascii_lowercase();
+            let is_local = lower.contains("://localhost")
+                || lower.contains("://127.0.0.1")
+                || lower.contains("://[::1]");
+            let is_custom = !provider_endpoint_matches_official(&norm_provider, Some(ep))
+                && catalog_default_base.map(|d| d.trim_end_matches('/')) != Some(ep);
+            is_local || is_custom
+        });
+    let source = if is_keyless_gateway {
+        ApiKeySource::KeylessLocalGateway
+    } else {
+        ApiKeySource::Missing
+    };
+    (None, source)
 }
 
 fn resolve_thinking_config(
@@ -890,6 +1227,11 @@ mod tests {
         .unwrap();
         assert!(resolved.sandbox_enabled);
         assert_eq!(resolved.policy_mode, PolicyMode::BypassApprovals);
+        let disable = FileConfig {
+            sandbox: Some(false),
+            ..FileConfig::default()
+        };
+        assert!(resolved.security.sandbox_enabled(&disable, &disable));
 
         let ro_cli = Cli::parse_from(["medal", "--sandbox", "read-only"]);
         let ro_resolved =
@@ -915,5 +1257,133 @@ mod tests {
         assert_eq!(switched.api_key.as_deref(), Some("sk-openai"));
         assert_eq!(switched.thinking.effort, Some(ReasoningEffort::XHigh));
         assert_eq!(switched.budget.compaction_trigger_tokens(), 240_000);
+    }
+
+    #[test]
+    fn saved_keyless_gateway_and_changed_endpoints_do_not_inherit_secrets() {
+        let mut auth = AuthStore::new();
+        let url = "https://gateway.invalid/v1";
+        auth.insert(
+            "gateway",
+            crate::auth::StoredCredential::ApiKey {
+                key: String::new(),
+                base_url: Some(url.to_owned()),
+                protocol: Some(WireProtocol::OpenAiChat),
+            },
+        );
+        let mut entry = ModelCatalog::builtin()
+            .lookup(Some("openai"), "gpt-6.3-astra")
+            .unwrap()
+            .clone();
+        entry.provider_id = "gateway".into();
+        entry.base_url = Some(url.into());
+        entry.env_vars = vec!["GATEWAY_API_KEY".into()];
+        let lookup = |name: &str| {
+            matches!(name, "GATEWAY_API_KEY" | "MEDAL_API_KEY").then(|| "secret".to_owned())
+        };
+        assert_eq!(
+            resolve_api_key_with_source(None, &entry, Some(url), &auth, &lookup),
+            (None, ApiKeySource::KeylessLocalGateway)
+        );
+        entry.base_url = Some("https://other.invalid/v1".into());
+        let (key, _) = resolve_api_key_with_source(None, &entry, Some(url), &auth, &|name| {
+            (name == "GATEWAY_API_KEY").then(|| "secret".to_owned())
+        });
+        assert_eq!(key, None);
+    }
+
+    #[test]
+    fn auth_store_precedence_scoping_explicit_env_and_toml_roundtrip() {
+        let mut auth = AuthStore::new();
+        auth.insert(
+            "anthropic",
+            crate::auth::StoredCredential::ApiKey {
+                key: "sk-ant-from-auth-1234".to_owned(),
+                base_url: None,
+                protocol: None,
+            },
+        );
+        auth.insert(
+            "local-ollama",
+            crate::auth::StoredCredential::ApiKey {
+                key: "ollama-token-9999".to_owned(),
+                base_url: Some("http://127.0.0.1:11434/v1".to_owned()),
+                protocol: Some(WireProtocol::OpenAiChat),
+            },
+        );
+
+        let catalog = ModelCatalog::builtin();
+        let env_map = HashMap::from([
+            ("ANTHROPIC_API_KEY", "sk-ant-from-env-old"),
+            ("ALT_KEY", "sk-explicit-env"),
+        ]);
+        let lookup = |k: &str| env_map.get(k).map(|v| (*v).to_owned());
+
+        // 1. auth.json 优先于环境变量
+        let cli = Cli::parse_from(["medal", "--model", "claude-sonnet-5-6"]);
+        let resolved =
+            resolve_config_with_auth(&cli, None, None, &catalog, false, &auth, lookup).unwrap();
+        assert_eq!(resolved.api_key.as_deref(), Some("sk-ant-from-auth-1234"));
+        assert!(matches!(
+            resolved.api_key_source,
+            ApiKeySource::AuthFile { .. }
+        ));
+
+        // 2. 官方 auth.json 密钥绝不泄露给第三方 --base-url
+        let foreign_cli = Cli::parse_from([
+            "medal",
+            "--model",
+            "claude-sonnet-5-6",
+            "--base-url",
+            "https://untrusted.example/v1",
+        ]);
+        let foreign =
+            resolve_config_with_auth(&foreign_cli, None, None, &catalog, false, &auth, lookup)
+                .unwrap();
+        assert!(foreign.api_key.is_none());
+        assert_eq!(foreign.api_key_source, ApiKeySource::Missing);
+
+        // 3. 显式 api_key_env 严格只查该环境变量，不回退到 auth.json
+        let explicit_glob = FileConfig {
+            api_key_env: Some("MISSING_CUSTOM_ENV".to_owned()),
+            ..FileConfig::default()
+        };
+        let explicit = resolve_config_with_auth(
+            &cli,
+            Some(explicit_glob),
+            None,
+            &catalog,
+            false,
+            &auth,
+            lookup,
+        )
+        .unwrap();
+        assert!(explicit.api_key.is_none());
+
+        // 4. auth.json 中的自定义网关提供 base_url + protocol + key
+        let gw_cli = Cli::parse_from([
+            "medal",
+            "--provider",
+            "local-ollama",
+            "--model",
+            "qwen3-coder",
+        ]);
+        let gw =
+            resolve_config_with_auth(&gw_cli, None, None, &catalog, false, &auth, lookup).unwrap();
+        assert_eq!(gw.base_url.as_deref(), Some("http://127.0.0.1:11434/v1"));
+        assert_eq!(gw.catalog_entry.protocol, WireProtocol::OpenAiChat);
+        assert_eq!(gw.api_key.as_deref(), Some("ollama-token-9999"));
+
+        // 5. FileConfig TOML 原子保存与重读往返
+        let dir = tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let starter = default_starter_config();
+        save_toml_file(&cfg_path, &starter).unwrap();
+        let (reloaded, err) = load_toml_file_lenient(&cfg_path);
+        assert!(err.is_none());
+        assert_eq!(
+            reloaded.unwrap().model.as_deref(),
+            Some("claude-sonnet-5-6")
+        );
     }
 }

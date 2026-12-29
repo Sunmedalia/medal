@@ -5,13 +5,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use medal_core::{
-    AgentRuntime, CompactionStrategy, ExecutionSandbox, HeuristicTokenEstimator, ModelCompactor,
-    ModelProvider, PolicyConfig, PolicyEngine, ProjectionConfig, ProtectedPathPolicy, RulePolicy,
-    RuntimeConfig, RuntimeDeps, SessionHandle, SessionStore, ShellPrefixPolicy, SubagentSpawner,
-    TokenEstimator, ToolRegistry, TruncationConfig,
+    AgentRuntime, CompactionStrategy, CoreError, ExecutionSandbox, HeuristicTokenEstimator,
+    ModelCompactor, ModelProvider, PolicyConfig, PolicyEngine, ProjectionConfig,
+    ProtectedPathPolicy, RulePolicy, RuntimeConfig, RuntimeDeps, SessionHandle, SessionStore,
+    ShellPrefixPolicy, SubagentSpawner, TokenEstimator, ToolRegistry, TruncationConfig,
 };
 use medal_protocol::{AgentEvent, EntryId, SessionEntry, SessionId, SessionMeta};
-use medal_provider::build_provider_from_catalog_entry;
+use medal_provider::{UnconfiguredProvider, build_provider_from_catalog_entry};
 use medal_sandbox::{NoopSandbox, default_sandbox_for_platform};
 use medal_store::{JsonlSessionStore, MemorySessionStore};
 use medal_tools::register_coding_tools;
@@ -48,6 +48,32 @@ pub fn build_provider(cfg: &ResolvedConfig) -> Result<Arc<dyn ModelProvider>, Cl
         cfg.api_key.clone(),
         cfg.base_url.clone(),
     )?)
+}
+
+/// 为交互式 TUI 构造 [`ModelProvider`]：缺密钥或未知提供商缺端点时返回占位实现并标记 `ready = false`。
+pub fn build_provider_for_interactive(
+    cfg: &ResolvedConfig,
+) -> Result<(Arc<dyn ModelProvider>, bool), CliError> {
+    match build_provider(cfg) {
+        Ok(provider) => Ok((provider, true)),
+        Err(CliError::Core(CoreError::Config { message }))
+            if cfg.api_key.is_none()
+                || message.contains("requires an API key")
+                || message.contains("requires an OpenAI API key")
+                || message.contains("requires an explicit base_url") =>
+        {
+            Ok((
+                Arc::new(UnconfiguredProvider::new(
+                    &cfg.catalog_entry.provider_id,
+                    &cfg.model_id,
+                    cfg.catalog_entry.capabilities.clone(),
+                    message,
+                )),
+                false,
+            ))
+        }
+        Err(other) => Err(other),
+    }
 }
 
 /// 根据沙箱开关选择当前平台最优 [`ExecutionSandbox`]（macOS Seatbelt / Linux `bwrap` / `NoopSandbox`）。

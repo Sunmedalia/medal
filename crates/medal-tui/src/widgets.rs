@@ -8,7 +8,7 @@ use ratatui::widgets::Widget;
 use crate::composer::ComposerRenderCtx;
 use crate::popup::{ActiveOverlay, render_help_overlay, render_picker_box};
 use crate::state::TuiState;
-use crate::wrap::{display_width, truncate_line_to_width, truncate_str_to_width};
+use crate::wrap::{truncate_line_to_width, truncate_str_to_width};
 
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -17,7 +17,7 @@ pub fn desired_viewport_height(state: &TuiState, screen_width: u16, screen_heigh
     if screen_height <= 4 {
         return screen_height.max(1);
     }
-    let footer_h = footer_height(screen_height);
+    let footer_h = footer_height(state);
     let max_body_h = screen_height.saturating_sub(footer_h).max(2);
 
     let active_h = if let Some(overlay) = &state.overlay {
@@ -30,8 +30,12 @@ pub fn desired_viewport_height(state: &TuiState, screen_width: u16, screen_heigh
         comp_h.saturating_add(pop_h)
     };
 
-    let status_h =
-        u16::from(state.is_busy() || state.compacting || !state.follow_up_queue.is_empty());
+    let status_h = u16::from(
+        state.is_busy()
+            || state.compacting
+            || !state.follow_up_queue.is_empty()
+            || state.bg_activity.is_some(),
+    );
     let tail_budget = screen_height
         .saturating_sub(footer_h)
         .saturating_sub(active_h)
@@ -60,13 +64,16 @@ pub fn render_inline_viewport(
         return None;
     }
 
-    let footer_h = footer_height(screen_height).min(area.height);
+    let footer_h = footer_height(state).min(area.height);
     let mut remaining_h = area.height.saturating_sub(footer_h);
     let mut y = area.y;
 
     let status_h = u16::from(
         remaining_h > 0
-            && (state.is_busy() || state.compacting || !state.follow_up_queue.is_empty()),
+            && (state.is_busy()
+                || state.compacting
+                || !state.follow_up_queue.is_empty()
+                || state.bg_activity.is_some()),
     );
 
     let max_body_h = screen_height.saturating_sub(footer_h).max(2);
@@ -123,8 +130,8 @@ pub fn render_inline_viewport(
     cursor
 }
 
-fn footer_height(screen_height: u16) -> u16 {
-    if screen_height >= 12 { 2 } else { 1 }
+fn footer_height(state: &TuiState) -> u16 {
+    u16::from(state.overlay.is_none())
 }
 
 fn build_streaming_tail_lines(state: &TuiState, width: u16) -> Vec<Line<'static>> {
@@ -159,6 +166,15 @@ fn build_streaming_tail_lines(state: &TuiState, width: u16) -> Vec<Line<'static>
 
     let spinner =
         SPINNER_FRAMES[usize::try_from(state.tick_count).unwrap_or(0) % SPINNER_FRAMES.len()];
+    if state.turn.active_tools.len() > 1 {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "{spinner} Running {} tools in parallel…",
+                state.turn.active_tools.len()
+            ),
+            theme.info,
+        )));
+    }
     for tool in &state.turn.active_tools {
         let elapsed_ms = state
             .tick_count
@@ -207,6 +223,8 @@ fn render_status_strip(state: &TuiState, area: Rect, buf: &mut Buffer) {
             format!("{spinner} Working ({dur} · Esc interrupt)"),
             theme.info,
         ));
+    } else if let Some(ref bg) = state.bg_activity {
+        spans.push(Span::styled(format!("{spinner} {bg}"), theme.info));
     }
 
     if state.steer_sent_count > 0 {
@@ -242,68 +260,7 @@ fn render_active_area(
 ) -> Option<(u16, u16)> {
     let theme = &state.theme;
     if let Some(overlay) = &state.overlay {
-        return match overlay {
-            ActiveOverlay::Approval(app) => app.render(area, buf, theme, state.config.read_only),
-            ActiveOverlay::ModelPicker(picker) => render_picker_box(
-                picker,
-                area,
-                buf,
-                theme,
-                |m| {
-                    let price = match (m.input_per_mtok, m.output_per_mtok) {
-                        (Some(i), Some(o)) => format!("${i:.2}/${o:.2}"),
-                        _ => "-".to_owned(),
-                    };
-                    let think = if m.supports_thinking { "think" } else { "std" };
-                    let meta = format!(
-                        "{} · {}k · {think} · {price}",
-                        m.provider_id,
-                        m.context_window / 1000
-                    );
-                    let active = m.model_id == state.session.model_id;
-                    (m.model_id.clone(), meta, active)
-                },
-                " ↑/↓ select · Enter switch · Esc close ",
-            ),
-            ActiveOverlay::SessionPicker(picker) => {
-                let scope = if picker.show_all { "all" } else { "workspace" };
-                let hint = format!(" Tab scope:{scope} · ↑/↓ select · Enter resume · Esc close ");
-                render_picker_box(
-                    picker,
-                    area,
-                    buf,
-                    theme,
-                    |s| {
-                        let sid = s.id.to_string();
-                        let short = &sid[..sid.len().min(8)];
-                        let label = s
-                            .title
-                            .clone()
-                            .unwrap_or_else(|| format!("{short} ({})", s.model));
-                        let meta = format!("{short} · {} · {} entries", s.model, s.entry_count);
-                        (label, meta, s.is_current)
-                    },
-                    &hint,
-                )
-            }
-            ActiveOverlay::RewindPicker(picker) => render_picker_box(
-                picker,
-                area,
-                buf,
-                theme,
-                |rp| {
-                    let eid = rp.user_entry_id.to_string();
-                    let short = &eid[..eid.len().min(8)];
-                    let label = format!("Turn {:>2}: {}", rp.turn_index, rp.preview);
-                    (label, short.to_owned(), false)
-                },
-                " ↑/↓ select · Enter rewind before turn · Esc close ",
-            ),
-            ActiveOverlay::Help { scroll } => {
-                render_help_overlay(*scroll, &state.commands, area, buf, theme);
-                None
-            }
-        };
+        return render_overlay_area(state, overlay, area, buf);
     }
 
     let comp_h = state
@@ -330,128 +287,156 @@ fn render_active_area(
         theme,
         ComposerRenderCtx {
             busy: state.is_busy() || state.compacting,
+            provider_ready: state.session.provider_ready,
             inline_hint: hint.as_deref(),
         },
     )
 }
 
-fn render_footer(state: &TuiState, area: Rect, buf: &mut Buffer) {
+fn render_overlay_area(
+    state: &TuiState,
+    overlay: &ActiveOverlay,
+    area: Rect,
+    buf: &mut Buffer,
+) -> Option<(u16, u16)> {
     let theme = &state.theme;
-    let w = usize::from(area.width);
-    let (mode_label, mode_style) = theme.policy_badge(state.session.policy_mode);
-    let ws_name = state.config.workspace_name.as_str();
-    let git_part = state
-        .session
-        .git_branch
-        .as_deref()
-        .map_or_else(String::new, |b| format!(" (git:{b})"));
-    let sandbox_str = if state.config.sandbox_enabled {
-        "sandbox:on"
-    } else {
-        "sandbox:off"
-    };
-
-    let left_spans = vec![
-        Span::styled(mode_label, mode_style),
-        Span::styled(format!(" · {ws_name}{git_part} · {sandbox_str}"), theme.dim),
-    ];
-
-    let effort_str = state
-        .session
-        .effort
-        .as_deref()
-        .map_or_else(String::new, |e| format!(" [{e}]"));
-    let pct = state.session.context_utilization_percent;
-    let ctx_style = if pct >= 85 {
-        theme.ctx_danger
-    } else if pct >= 70 {
-        theme.ctx_warn
-    } else {
-        theme.ctx_ok
-    };
-    let bar_w = 8usize;
-    let filled = usize::from(pct).min(100) * bar_w / 100;
-    let bar = format!("{}{}", "█".repeat(filled), "░".repeat(bar_w - filled));
-    let cost_part = state
-        .session
-        .estimated_cost_usd
-        .map_or_else(String::new, |c| format!(" · ${c:.3}"));
-
-    let right_spans = vec![
-        Span::styled(
-            format!("{}{effort_str} · ctx {pct}% ", state.session.model_id),
-            theme.dim,
-        ),
-        Span::styled(format!("[{bar}]"), ctx_style),
-        Span::styled(cost_part, theme.dim),
-    ];
-
-    let left_w: usize = left_spans
-        .iter()
-        .map(|s| display_width(s.content.as_ref()))
-        .sum();
-    let right_w: usize = right_spans
-        .iter()
-        .map(|s| display_width(s.content.as_ref()))
-        .sum();
-
-    let mut row1 = Vec::new();
-    if left_w + right_w + 2 <= w {
-        row1.extend(left_spans);
-        row1.push(Span::raw(" ".repeat(w - left_w - right_w)));
-        row1.extend(right_spans);
-    } else if right_w + 12 <= w {
-        let left_line = truncate_line_to_width(
-            &Line::from(left_spans),
-            u16::try_from(w - right_w - 1).unwrap_or(10),
-        );
-        let lw: usize = left_line
-            .spans
-            .iter()
-            .map(|s| display_width(s.content.as_ref()))
-            .sum();
-        row1.extend(left_line.spans);
-        row1.push(Span::raw(" ".repeat(w.saturating_sub(lw + right_w))));
-        row1.extend(right_spans);
-    } else {
-        row1.extend(right_spans);
-    }
-
-    truncate_line_to_width(&Line::from(row1), area.width)
-        .render(Rect::new(area.x, area.y, area.width, 1), buf);
-
-    if area.height >= 2 {
-        render_footer_hints(
-            state,
-            Rect::new(area.x, area.y.saturating_add(1), area.width, 1),
+    match overlay {
+        ActiveOverlay::Approval(app) => app.render(area, buf, theme, state.config.read_only),
+        ActiveOverlay::ModelPicker(mp) => {
+            let scope = if mp.ready_only || mp.discovered.is_some() {
+                "all"
+            } else {
+                "ready-only"
+            };
+            let hint = format!(" Enter select · Tab {scope} · Ctrl+K key · F5 sync ");
+            render_picker_box(
+                &mp.picker,
+                area,
+                buf,
+                theme,
+                |m| {
+                    let ready = if m.auth_ready { "●" } else { "○" };
+                    let meta = format!("{ready} {}  {}k", m.provider_id, m.context_window / 1000);
+                    let active = m.model_id == state.session.model_id
+                        && m.provider_id == state.session.provider_id;
+                    (m.model_id.clone(), meta, active)
+                },
+                &hint,
+            )
+        }
+        ActiveOverlay::SessionPicker(sp) => {
+            let scope = if sp.picker.show_all {
+                "all"
+            } else {
+                "workspace"
+            };
+            let hint = if let Some((_, ref draft)) = sp.renaming {
+                format!(" Rename: {draft}_ · Enter save · Esc cancel ")
+            } else if let Some(sid) = sp.confirm_delete {
+                let s = sid.to_string();
+                format!(
+                    " Delete {}? [y] confirm / [any] cancel ",
+                    &s[..s.len().min(8)]
+                )
+            } else if let Some((ref msg, _)) = sp.status_msg {
+                format!(" {msg} · Tab:{scope} · Esc close ")
+            } else {
+                format!(" Tab:{scope} · Ctrl+R rename · Ctrl+E export · Ctrl+X delete · Esc close ")
+            };
+            render_picker_box(
+                &sp.picker,
+                area,
+                buf,
+                theme,
+                |s| {
+                    let sid = s.id.to_string();
+                    let short = &sid[..sid.len().min(8)];
+                    let label = s
+                        .title
+                        .clone()
+                        .unwrap_or_else(|| format!("{short} ({})", s.model));
+                    let meta = format!("{short} · {} · {} entries", s.model, s.entry_count);
+                    (label, meta, s.is_current)
+                },
+                &hint,
+            )
+        }
+        ActiveOverlay::RewindPicker(picker) => render_picker_box(
+            picker,
+            area,
             buf,
-        );
+            theme,
+            |rp| {
+                let eid = rp.user_entry_id.to_string();
+                let short = &eid[..eid.len().min(8)];
+                let label = format!("Turn {:>2}: {}", rp.turn_index, rp.preview);
+                (label, short.to_owned(), false)
+            },
+            " ↑/↓ select · Enter rewind before turn · Esc close ",
+        ),
+        ActiveOverlay::Auth(auth) => auth.render(area, buf, theme, state.tick_count),
+        ActiveOverlay::Settings(settings) => settings.render(area, buf, theme),
+        ActiveOverlay::Doctor(doctor) => doctor.render(area, buf, theme),
+        ActiveOverlay::Help { scroll } => {
+            render_help_overlay(*scroll, &state.commands, area, buf, theme);
+            None
+        }
     }
 }
 
-fn render_footer_hints(state: &TuiState, row_rect: Rect, buf: &mut Buffer) {
+fn render_footer(state: &TuiState, area: Rect, buf: &mut Buffer) {
     let theme = &state.theme;
-    let w = usize::from(row_rect.width);
-    let hint_text = if state.ctrl_c_armed() {
-        "Press Ctrl+C again to exit"
-    } else if state.esc_armed() {
-        "Press Esc again to rewind conversation"
-    } else if state.overlay.is_some() {
-        "Navigate popup · Enter confirm · Esc close"
-    } else if state.is_busy() {
-        "Enter steer · Alt+Enter queue · Esc interrupt · Shift+Tab mode · Ctrl+T thinking · Ctrl+O details"
-    } else if w < 80 {
-        "Shift+Tab mode · Ctrl+P model · Ctrl+O details · /help"
+    if state.ctrl_c_armed() || state.esc_armed() {
+        let msg = if state.ctrl_c_armed() {
+            "  Ctrl+C again to exit"
+        } else {
+            "  Esc again to rewind"
+        };
+        Line::from(Span::styled(msg, theme.warn)).render(area, buf);
+        return;
+    }
+    let (mode, style) = theme.policy_badge(state.session.policy_mode);
+    let mut left = vec![Span::raw("  "), Span::styled(mode, style)];
+    if !state.config.sandbox_enabled {
+        left.push(Span::styled("  sandbox off", theme.warn));
+    }
+    if state.session.provider_ready {
+        left.push(Span::styled(
+            format!("  {}", state.session.model_id),
+            theme.dim,
+        ));
+        if let Some(effort) = &state.session.effort {
+            left.push(Span::styled(format!(" · {effort}"), theme.dim));
+        }
     } else {
-        "Shift+Enter newline · Shift+Tab mode · Ctrl+P model · Ctrl+T thinking · Ctrl+O details · Esc×2 rewind"
-    };
-    let hint_style = if state.ctrl_c_armed() || state.esc_armed() {
-        theme.warn
-    } else {
-        theme.dim
-    };
-    let clipped = truncate_str_to_width(hint_text, w);
-    Line::from(Span::styled(clipped, hint_style)).render(row_rect, buf);
+        left.push(Span::styled("  No API key", theme.dim));
+    }
+    let pct = state.session.context_utilization_percent;
+    let mut right = vec![];
+    if pct > 0 && area.width >= 48 {
+        right.push(Span::styled(
+            format!("{pct}% ctx  "),
+            if pct >= 85 {
+                theme.ctx_danger
+            } else {
+                theme.dim
+            },
+        ));
+    }
+    if let Some(cost) = state.session.estimated_cost_usd.filter(|v| *v > 0.0)
+        && area.width >= 64
+    {
+        right.push(Span::styled(format!("${cost:.3}  "), theme.dim));
+    }
+    right.push(Span::styled("/help  ", theme.dim));
+    let right = Line::from(right);
+    let w = usize::from(area.width);
+    let budget = w.saturating_sub(right.width() + 1);
+    let mut line = truncate_line_to_width(&Line::from(left), u16::try_from(budget).unwrap_or(0));
+    let pad = w.saturating_sub(line.width() + right.width());
+    line.spans.push(Span::raw(" ".repeat(pad)));
+    line.spans.extend(right.spans);
+    line.render(area, buf);
 }
 
 fn format_duration_tenths(duration_ms: u64) -> String {

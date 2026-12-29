@@ -190,6 +190,51 @@ impl fmt::Debug for ModelSwitchSpec {
     }
 }
 
+/// 运行中热重载凭据、网关、沙箱、缓存窗口或步数上限时提供的运行时重配置规格。
+///
+/// 与 [`ModelSwitchSpec`] 的区别在于：当 `model_id` 未发生变更时，不会向会话 DAG 追加冗余的
+/// `ModelChanged` 审计节点，适用于 TUI 内通过 `/login` 或 `/settings` 原地修复配置。
+pub struct RuntimeReconfigSpec {
+    /// 目标模型标识。
+    pub model_id: String,
+    /// 新构造的 `ModelProvider` 实例。
+    pub provider: Arc<dyn ModelProvider>,
+    /// 绑定新 Provider 的压缩策略实现。
+    pub compactor: Arc<dyn CompactionStrategy>,
+    /// 目标模型的上下文预算。
+    pub budget: ContextBudget,
+    /// 单步最大生成 Token 数。
+    pub max_tokens: u32,
+    /// 思考/推理配置。
+    pub thinking: ThinkingConfig,
+    /// Prompt Cache 保留时长。
+    pub cache_ttl: CacheTtl,
+    /// 单轮 Turn 最大推理-工具循环步数。
+    pub max_turn_steps: usize,
+    /// 可选替换工具注册表（用于同步更新子代理派生器）。
+    pub registry: Option<Arc<ToolRegistry>>,
+    /// 可选替换执行沙箱与沙箱开关状态。
+    pub sandbox: Option<(Arc<dyn ExecutionSandbox>, bool)>,
+    /// 可选替换权限策略引擎（保留既有会话级工具放行集合）。
+    pub policy: Option<PolicyEngine>,
+}
+
+impl fmt::Debug for RuntimeReconfigSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RuntimeReconfigSpec")
+            .field("model_id", &self.model_id)
+            .field("budget", &self.budget)
+            .field("max_tokens", &self.max_tokens)
+            .field("thinking", &self.thinking)
+            .field("cache_ttl", &self.cache_ttl)
+            .field("max_turn_steps", &self.max_turn_steps)
+            .field("has_registry_override", &self.registry.is_some())
+            .field("has_sandbox_override", &self.sandbox.is_some())
+            .field("has_policy_override", &self.policy.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 /// 会话运行时的只读全量状态快照（供 `/status`、`/context`、`/tools`、`/rewind` 与 `/permissions` 使用）。
 #[derive(Debug, Clone)]
 pub struct SessionSnapshot {
@@ -225,6 +270,10 @@ enum ActorMessage {
     Command(Command),
     SwitchModel {
         spec: Box<ModelSwitchSpec>,
+        reply: oneshot::Sender<Result<(), CoreError>>,
+    },
+    Reconfigure {
+        spec: Box<RuntimeReconfigSpec>,
         reply: oneshot::Sender<Result<(), CoreError>>,
     },
     Snapshot {
@@ -328,6 +377,23 @@ impl SessionHandle {
             })?;
         rx.await.map_err(|_| CoreError::Config {
             message: "session runtime terminated before acknowledging model switch".to_owned(),
+        })?
+    }
+
+    /// 在空闲时热重载运行时 Provider、沙箱、策略与预算配置；仅在模型 ID 变更时记录 `ModelChanged`。
+    pub async fn reconfigure(&self, spec: RuntimeReconfigSpec) -> Result<(), CoreError> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ActorMessage::Reconfigure {
+                spec: Box::new(spec),
+                reply: tx,
+            })
+            .await
+            .map_err(|_| CoreError::Config {
+                message: "session runtime channel is closed".to_owned(),
+            })?;
+        rx.await.map_err(|_| CoreError::Config {
+            message: "session runtime terminated before acknowledging reconfiguration".to_owned(),
         })?
     }
 
@@ -594,6 +660,10 @@ impl SessionActor {
                         }
                         Some(ActorMessage::SwitchModel { spec, reply }) => {
                             let res = self.handle_switch_model(*spec).await;
+                            let _ = reply.send(res);
+                        }
+                        Some(ActorMessage::Reconfigure { spec, reply }) => {
+                            let res = self.handle_reconfigure(*spec).await;
                             let _ = reply.send(res);
                         }
                         Some(ActorMessage::Snapshot { reply }) => {
@@ -920,6 +990,82 @@ impl SessionActor {
             .event_tx
             .send(AgentEvent::ModelChanged { previous, current })
             .await;
+        Ok(())
+    }
+
+    async fn handle_reconfigure(&mut self, spec: RuntimeReconfigSpec) -> Result<(), CoreError> {
+        if self.active_task.is_some() {
+            return Err(CoreError::Config {
+                message: "cannot reconfigure runtime while a task is active".to_owned(),
+            });
+        }
+
+        let previous_model = self.config.model.clone();
+        let current_model = spec.model_id.clone();
+        let model_changed = previous_model != current_model;
+        if model_changed {
+            self.journal
+                .append_payload(EntryPayload::ModelChanged {
+                    previous: previous_model.clone(),
+                    current: current_model.clone(),
+                })
+                .await?;
+        }
+
+        let mut policy_mode_change: Option<(PolicyMode, PolicyMode)> = None;
+        if let Some(mut next_policy) = spec.policy {
+            let (prev_mode, approved) = {
+                let guard = self.policy.read().await;
+                (guard.mode(), guard.session_approved_tools().clone())
+            };
+            let next_mode = next_policy.mode();
+            for tool_name in approved {
+                next_policy.approve_for_session(tool_name);
+            }
+            if next_mode != prev_mode {
+                self.journal
+                    .append_payload(EntryPayload::PolicyModeChanged {
+                        previous: prev_mode,
+                        current: next_mode,
+                    })
+                    .await?;
+                policy_mode_change = Some((prev_mode, next_mode));
+            }
+            *self.policy.write().await = next_policy;
+        }
+
+        self.config.model.clone_from(&spec.model_id);
+        self.config.budget = spec.budget;
+        self.config.projection.model_override = Some(spec.model_id);
+        self.config.projection.max_tokens = spec.max_tokens;
+        self.config.projection.thinking = spec.thinking;
+        self.config.projection.cache_ttl = spec.cache_ttl;
+        self.config.max_turn_steps = spec.max_turn_steps.max(1);
+        self.deps.provider = spec.provider;
+        self.deps.compactor = spec.compactor;
+        if let Some(registry) = spec.registry {
+            self.deps.registry = registry;
+        }
+        if let Some((sandbox, sandbox_enabled)) = spec.sandbox {
+            self.deps.sandbox = sandbox;
+            self.config.sandbox_enabled = sandbox_enabled;
+        }
+
+        if model_changed {
+            let _ = self
+                .event_tx
+                .send(AgentEvent::ModelChanged {
+                    previous: previous_model,
+                    current: current_model,
+                })
+                .await;
+        }
+        if let Some((previous, current)) = policy_mode_change {
+            let _ = self
+                .event_tx
+                .send(AgentEvent::PolicyModeChanged { previous, current })
+                .await;
+        }
         Ok(())
     }
 
@@ -1930,5 +2076,196 @@ const fn map_error_code(err: &CoreError) -> ErrorCode {
         }
         CoreError::Cancelled => ErrorCode::Cancelled,
         CoreError::SchemaGeneration { .. } => ErrorCode::Internal,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use async_trait::async_trait;
+    use futures::stream;
+    use medal_protocol::SessionMeta;
+
+    use super::*;
+    use crate::compaction::DeterministicCompactor;
+    use crate::context::HeuristicTokenEstimator;
+    use crate::error::{SandboxError, StoreError};
+    use crate::ports::{CommandOutput, CommandSpec, PathAccess, ProviderCapabilities};
+
+    struct MemStore(Mutex<BTreeMap<SessionId, Vec<SessionEntry>>>);
+
+    #[async_trait]
+    impl SessionStore for MemStore {
+        async fn append(
+            &self,
+            session_id: &SessionId,
+            entry: &SessionEntry,
+        ) -> Result<(), StoreError> {
+            self.0
+                .lock()
+                .await
+                .entry(*session_id)
+                .or_default()
+                .push(entry.clone());
+            Ok(())
+        }
+
+        async fn load_entries(
+            &self,
+            session_id: &SessionId,
+        ) -> Result<Vec<SessionEntry>, StoreError> {
+            self.0
+                .lock()
+                .await
+                .get(session_id)
+                .cloned()
+                .ok_or(StoreError::SessionNotFound(*session_id))
+        }
+
+        async fn list_sessions(&self) -> Result<Vec<SessionMeta>, StoreError> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct StubSandbox;
+
+    #[async_trait]
+    impl ExecutionSandbox for StubSandbox {
+        fn validate_path(&self, path: &Path, _access: PathAccess) -> Result<PathBuf, SandboxError> {
+            Ok(path.to_path_buf())
+        }
+
+        async fn exec(
+            &self,
+            _spec: CommandSpec,
+            _cancel: CancellationToken,
+        ) -> Result<CommandOutput, SandboxError> {
+            Ok(CommandOutput {
+                exit_code: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+                timed_out: false,
+            })
+        }
+    }
+
+    struct FixedProvider(&'static str);
+
+    #[async_trait]
+    impl ModelProvider for FixedProvider {
+        fn capabilities(&self) -> ProviderCapabilities {
+            ProviderCapabilities::default()
+        }
+
+        async fn stream(
+            &self,
+            _request: ModelRequest,
+        ) -> Result<
+            crate::ports::BoxStream<'static, Result<ModelStreamEvent, ProviderError>>,
+            ProviderError,
+        > {
+            Ok(Box::pin(stream::iter(vec![
+                Ok(ModelStreamEvent::TextDelta(self.0.to_owned())),
+                Ok(ModelStreamEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                }),
+            ])))
+        }
+    }
+
+    #[tokio::test]
+    async fn reconfigure_swaps_same_model_without_model_changed_and_records_when_model_changes() {
+        let store = Arc::new(MemStore(Mutex::new(BTreeMap::new())));
+        let deps = RuntimeDeps {
+            provider: Arc::new(FixedProvider("initial")),
+            store: Arc::clone(&store) as Arc<dyn SessionStore>,
+            sandbox: Arc::new(StubSandbox),
+            registry: Arc::new(ToolRegistry::new()),
+            policy: PolicyEngine::safe_defaults(),
+            hooks: Vec::new(),
+            compactor: Arc::new(DeterministicCompactor),
+            estimator: Arc::new(HeuristicTokenEstimator),
+        };
+        let cfg = RuntimeConfig::new("model-a", "sys", ".");
+        let (handle, mut events) = AgentRuntime::spawn_new(cfg, deps).await.unwrap();
+        let sid = handle.session_id();
+        assert!(matches!(
+            events.recv().await,
+            Some(AgentEvent::SessionReady { .. })
+        ));
+
+        // 1. 同模型热重载不应向日志追加 ModelChanged
+        handle
+            .reconfigure(RuntimeReconfigSpec {
+                model_id: "model-a".to_owned(),
+                provider: Arc::new(FixedProvider("reloaded")),
+                compactor: Arc::new(DeterministicCompactor),
+                budget: ContextBudget {
+                    context_window: 500_000,
+                    ..ContextBudget::default()
+                },
+                max_tokens: 4096,
+                thinking: ThinkingConfig::disabled(),
+                cache_ttl: CacheTtl::Extended,
+                max_turn_steps: 12,
+                registry: None,
+                sandbox: Some((Arc::new(StubSandbox), true)),
+                policy: None,
+            })
+            .await
+            .unwrap();
+
+        let entries_after_same = store.load_entries(&sid).await.unwrap();
+        assert_eq!(entries_after_same.len(), 1);
+        assert!(matches!(
+            entries_after_same[0].payload,
+            EntryPayload::SessionCreated { .. }
+        ));
+        let snap = handle.snapshot().await.unwrap();
+        assert_eq!(snap.budget.context_window, 500_000);
+
+        // 验证新 Provider 已被使用
+        handle.prompt("hi").await.unwrap();
+        let mut got_text = String::new();
+        while let Some(evt) = events.recv().await {
+            match evt {
+                AgentEvent::ModelTextDelta { delta, .. } => got_text.push_str(&delta),
+                AgentEvent::TurnCompleted { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(got_text, "reloaded");
+
+        // 2. 切换不同模型时写入 ModelChanged 并发射事件
+        handle
+            .reconfigure(RuntimeReconfigSpec {
+                model_id: "model-b".to_owned(),
+                provider: Arc::new(FixedProvider("b-reply")),
+                compactor: Arc::new(DeterministicCompactor),
+                budget: ContextBudget::default(),
+                max_tokens: 8192,
+                thinking: ThinkingConfig::disabled(),
+                cache_ttl: CacheTtl::Standard,
+                max_turn_steps: 20,
+                registry: None,
+                sandbox: None,
+                policy: None,
+            })
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            events.recv().await,
+            Some(AgentEvent::ModelChanged { ref previous, ref current })
+                if previous == "model-a" && current == "model-b"
+        ));
+        let entries_after_diff = store.load_entries(&sid).await.unwrap();
+        assert!(
+            entries_after_diff
+                .iter()
+                .any(|e| matches!(e.payload, EntryPayload::ModelChanged { .. }))
+        );
+        let _ = handle.shutdown().await;
     }
 }

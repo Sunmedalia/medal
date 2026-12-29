@@ -92,6 +92,20 @@ pub struct ThemePalette {
     pub ctx_warn: Style,
     /// 上下文预算危险阈值（>= 85%）。
     pub ctx_danger: Style,
+    /// 快捷键键帽高亮样式（如 `Enter` / `Tab` / `Esc`）。
+    pub key_hint: Style,
+    /// 细分隔线样式。
+    pub divider: Style,
+    /// 就绪状态徽标样式。
+    pub badge_ok: Style,
+    /// 告警状态徽标样式。
+    pub badge_warn: Style,
+    /// 错误状态徽标样式。
+    pub badge_err: Style,
+    /// 表单激活输入框样式。
+    pub input_focus: Style,
+    /// 卡片/浮窗分组标题样式。
+    pub card_title: Style,
 }
 
 impl ThemePalette {
@@ -157,6 +171,13 @@ impl ThemePalette {
             ctx_ok: Style::default(),
             ctx_warn: bold,
             ctx_danger: bold.patch(reversed),
+            key_hint: bold,
+            divider: dim,
+            badge_ok: bold,
+            badge_warn: bold.patch(underline),
+            badge_err: bold.patch(reversed),
+            input_focus: bold.patch(underline),
+            card_title: bold,
         }
     }
 
@@ -237,6 +258,23 @@ impl ThemePalette {
             ctx_ok: Style::default().fg(Color::Green),
             ctx_warn: Style::default().fg(Color::Yellow),
             ctx_danger: Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            key_hint: Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+            divider: dim,
+            badge_ok: Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+            badge_warn: Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+            badge_err: Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            input_focus: Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+            card_title: Style::default()
+                .fg(Color::Blue)
+                .add_modifier(Modifier::BOLD),
         }
     }
 

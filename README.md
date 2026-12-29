@@ -38,27 +38,11 @@
 ---
 
 ```text
-╭─ medal v0.0.1 ──────────────────────────────────────────────────────────────────────╮
-│ model      claude-sonnet-5-6 (AnthropicMessages · thinking:medium)                  │
-│ workspace  /repo/medal (git:main)                                                   │
-│ session    0195c8a2 · mode:standard · sandbox:on · mem:2 · cmds:25+0                │
-╰─────────────────────────────────────────────────────────────────────────────────────╯
+  ╲ ╱  medal  v0.0.2
+   ◉   medal · main
 
-● Read(crates/medal-core/src/pipeline.rs L655-760)  [0.01s]
-  ⎿  fn summarize_tool_input(input: &Value) -> Value {
-
-╭ Approval Required ──────────────────────────────────────────────────────────────────╮
-│ Edit(src/lib.rs)  [FsWrite]                                                         │
-│ write requires user confirmation under standard policy                              │
-│ --- src/lib.rs                                                                      │
-│ +++ src/lib.rs                                                                      │
-│ @@ -1,2 +1,2 @@                                                                     │
-│ -let budget = 32_768;                                                               │
-│ +let budget = MAX_TOOL_INPUT_TOTAL_BYTES;                                           │
-│ [y] Once  [s] Session  [e] Auto-Edit  [n] Deny  [r] Reason          1/2 PgUp/PgDn   │
-╰─────────────────────────────────────────────────────────────────────────────────────╯
-  ❯ Inspect @crates/medal-core/src/pipeline.rs and add a regression test
-  standard │ main │ claude-sonnet-5-6 │ 12% ctx │ $0.0042 · Shift+Tab mode · Ctrl+O details
+  ❯ Message medal…
+  standard  claude-sonnet-5-6                             12% ctx  /help
 ```
 
 ---
@@ -75,7 +59,7 @@ curl -fsSL https://raw.githubusercontent.com/Sunmedalia/medal/main/install.sh | 
 
 ```bash
 # 安装指定版本或自定义目录
-curl -fsSL https://raw.githubusercontent.com/Sunmedalia/medal/main/install.sh | MEDAL_VERSION=v0.0.1 sh
+curl -fsSL https://raw.githubusercontent.com/Sunmedalia/medal/main/install.sh | MEDAL_VERSION=v0.0.2 sh
 curl -fsSL https://raw.githubusercontent.com/Sunmedalia/medal/main/install.sh | sh -s -- --dir /usr/local/bin
 ```
 
@@ -103,7 +87,11 @@ cargo run -p medal-cli -- models list
 cargo run -p medal-cli -- models show claude-sonnet-5-6
 ```
 
-可选从 `models.dev` 同步最新社区模型目录与单价到本地缓存（`~/.medal/cache/models.dev.json`）：
+在 TUI 中输入 `/login custom`，或在未配置时按 Enter，选择 **Custom gateway**。输入 Base URL，按 Tab 粘贴 API Key，再按 Enter 保存。Medal 随即从该网关请求模型列表，选中模型后按 Enter 使用。默认协议为 OpenAI Chat。需要切换协议或手填模型 ID 时，用 Tab 移动焦点、左右键选择协议，最后按 Ctrl+S 保存。
+
+打开登录面板时，若本地模型目录缺失、损坏或已超过 24 小时，Medal 会在后台从 [models.dev](https://models.dev/) 下载公开目录。API Key 只用于对应提供商，目录请求不携带密钥。模型的上下文长度、输出限制、能力和价格优先使用显式配置及网关返回值，缺失项由目录补齐。离线时仍可使用缓存和内置配置。
+
+也可手动刷新 `~/.medal/cache/models.dev.json`：
 
 ```bash
 cargo run -p medal-cli -- models sync
@@ -271,6 +259,10 @@ medal --resume <SESSION_ID_OR_PREFIX> --fork <ENTRY_ID_OR_PREFIX>
 ### 配置文件（`~/.medal/config.toml` 或 `<workspace>/.medal.toml`）
 
 默认忽略工作区 `.medal.toml`；在确认内容可信后，通过 `medal --trust-project-config` 在本次运行启用项目配置与项目级自定义命令覆盖能力（`--config <path>` 仅加载显式指定的配置文件）。
+
+在 TUI 中使用 `/settings` 修改设置时，默认写入 `~/.medal/config.toml`。若启动时指定了 `--config <path>`，设置和自定义模型只写入该文件。通过 `--full-auto`、`--sandbox` 或 `--no-sandbox` 指定的沙箱状态在本次会话中锁定。
+
+`/login` 将密钥保存到 `~/.medal/auth.json`，需要将 `HOME` 设为绝对路径。更换网关地址时请重新输入密钥，或先通过 `/logout <provider>` 移除旧凭据。若凭据文件损坏，先用 `/doctor` 备份并修复。
 
 配置优先级：**CLI 参数 > 已信任项目 `.medal.toml` > 全局 `~/.medal/config.toml` > `models.dev` 缓存 > 内置预设**
 

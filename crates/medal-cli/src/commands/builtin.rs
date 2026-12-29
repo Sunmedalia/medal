@@ -49,10 +49,10 @@ pub fn builtin_command_metas() -> Vec<CommandMeta> {
             "sessions",
             &["history"],
             CommandCategory::Session,
-            Some("[all | limit]"),
-            "List saved historical sessions",
-            "Usage: /sessions [all | <limit>]\nLists recent sessions for this workspace (or all workspaces).",
-            ArgCompleterKind::None,
+            Some("[all | show <id> | delete <id>]"),
+            "List, inspect, or delete saved sessions",
+            "Usage: /sessions [all | <limit> | show <id|prefix> | delete <id|prefix>]\nLists recent sessions or inspects/deletes a persisted session.",
+            ArgCompleterKind::SessionsAction,
         ),
         meta(
             "fork",
@@ -98,6 +98,33 @@ pub fn builtin_command_metas() -> Vec<CommandMeta> {
             "Inspect or hot-swap the active LLM model",
             "Usage: /model [model_id | provider/model]\nShows current model or switches model live when idle.",
             ArgCompleterKind::ModelId,
+        ),
+        meta(
+            "models",
+            &[],
+            CommandCategory::ModelAndMode,
+            Some("[list [provider] | show <id> | sync]"),
+            "List, inspect, or sync models.dev catalog",
+            "Usage: /models [list [provider] | show <model_id> | sync]\nLists available models, shows details, or syncs models.dev into local cache.",
+            ArgCompleterKind::ModelsAction,
+        ),
+        meta(
+            "login",
+            &["auth", "key", "keys"],
+            CommandCategory::ModelAndMode,
+            Some("[provider]"),
+            "Connect a provider or custom gateway",
+            "Usage: /login [provider|custom]\nFor a custom gateway, enter URL and API key. Save to fetch models, or specify a model ID if listing is unavailable.",
+            ArgCompleterKind::ProviderId,
+        ),
+        meta(
+            "logout",
+            &[],
+            CommandCategory::ModelAndMode,
+            Some("[provider]"),
+            "Remove saved credentials from ~/.medal/auth.json",
+            "Usage: /logout [provider]\nRemoves a saved API key from ~/.medal/auth.json and reloads provider.",
+            ArgCompleterKind::ProviderId,
         ),
         meta(
             "effort",
@@ -217,22 +244,31 @@ pub fn builtin_command_metas() -> Vec<CommandMeta> {
             ArgCompleterKind::None,
         ),
         meta(
+            "settings",
+            &["prefs"],
+            CommandCategory::Diagnostics,
+            None,
+            "Open interactive settings editor and save to config.toml",
+            "Usage: /settings\nOpens the interactive configuration panel for model, effort, policy, sandbox, and defaults.",
+            ArgCompleterKind::None,
+        ),
+        meta(
             "config",
             &[],
             CommandCategory::Diagnostics,
-            None,
-            "Show redacted effective configuration and trust state",
-            "Usage: /config\nDisplays merged configuration sources, model settings, and redacted credentials.",
-            ArgCompleterKind::None,
+            Some("[show | path | edit | reload]"),
+            "Inspect, edit, or reload configuration and paths",
+            "Usage: /config [show | path | edit | reload]\nShows effective config, file paths, opens /settings, or reloads config/auth from disk.",
+            ArgCompleterKind::ConfigAction,
         ),
         meta(
             "doctor",
             &[],
             CommandCategory::Diagnostics,
-            None,
-            "Diagnose environment, OS sandbox, credentials, and cache",
-            "Usage: /doctor\nRuns local health diagnostics on sandbox, keys, catalog cache, store, and git.",
-            ArgCompleterKind::None,
+            Some("[report | fix]"),
+            "Diagnose & repair config, keys, cache, sandbox, and logs",
+            "Usage: /doctor [report | fix]\nOpens interactive diagnostics & one-key repair panel in TUI, or prints/repairs in CLI.",
+            ArgCompleterKind::DoctorAction,
         ),
         meta(
             "help",
@@ -310,6 +346,14 @@ pub async fn execute_builtin<S: CommandSink>(
             Ok(CommandAction::Continue)
         }
         "model" => handle_model_cmd(trimmed_opt.as_deref(), ctx).await,
+        "models" => handle_models_slash_cmd(trimmed_opt.as_deref(), ctx),
+        "login" => Ok(CommandAction::OpenAuth {
+            provider_id: trimmed_opt,
+        }),
+        "logout" => Ok(CommandAction::LogoutProvider {
+            provider_id: trimmed_opt,
+        }),
+        "settings" => Ok(CommandAction::OpenSettings),
         "effort" => {
             handle_effort_cmd(trimmed_opt.as_deref(), ctx).await?;
             Ok(CommandAction::Continue)
@@ -350,16 +394,8 @@ pub async fn execute_builtin<S: CommandSink>(
             handle_tools_cmd(ctx).await?;
             Ok(CommandAction::Continue)
         }
-        "config" => {
-            let report = format_config_report(ctx.cfg);
-            ctx.renderer.write_plain(&report)?;
-            Ok(CommandAction::Continue)
-        }
-        "doctor" => {
-            let report = collect_doctor_report(ctx.cfg, ctx.registry.custom_command_count());
-            ctx.renderer.write_plain(&report)?;
-            Ok(CommandAction::Continue)
-        }
+        "config" => handle_config_slash_cmd(trimmed_opt.as_deref(), ctx),
+        "doctor" => handle_doctor_slash_cmd(trimmed_opt.as_deref(), ctx),
         "help" => {
             handle_help_cmd(trimmed_opt.as_deref(), ctx)?;
             Ok(CommandAction::Continue)
@@ -423,6 +459,63 @@ async fn handle_sessions_cmd<S: CommandSink>(
 ) -> Result<(), CliError> {
     let store = JsonlSessionStore::new(&ctx.cfg.session_dir);
     let metas = store.list_sessions().await?;
+
+    if let Some(raw) = arg {
+        let mut parts = raw.splitn(2, char::is_whitespace);
+        let sub = parts.next().unwrap_or("");
+        let rest = parts.next().map(str::trim).filter(|s| !s.is_empty());
+        if sub.eq_ignore_ascii_case("show") {
+            let query = rest.ok_or_else(|| {
+                CliError::Parse("usage: /sessions show <session_id|prefix>".to_owned())
+            })?;
+            let sid = resolve_session_id_prefix(&metas, query)?;
+            let entries = store.load_entries(&sid).await?;
+            let state = SessionState::from_entries(sid, entries)?;
+            let branch = state.active_branch()?;
+            let mut out = format!(
+                "Session: {sid} | model={} | title={:?} | active_entries={}\n",
+                state.model().unwrap_or("-"),
+                state.title().unwrap_or("(untitled)"),
+                branch.len()
+            );
+            for (idx, entry) in branch.iter().take(40).enumerate() {
+                let _ = writeln!(
+                    out,
+                    "  [{idx:>3}] {}  {}",
+                    entry.id,
+                    crate::summarize_entry(&entry.payload)
+                );
+            }
+            if branch.len() > 40 {
+                let _ = writeln!(out, "  ... ({} total entries)", branch.len());
+            }
+            ctx.renderer.write_plain(out.trim_end())?;
+            return Ok(());
+        }
+        if sub.eq_ignore_ascii_case("delete") {
+            if ctx.cfg.ephemeral {
+                return Err(CliError::Config(
+                    "cannot delete disk sessions in --ephemeral mode".to_owned(),
+                ));
+            }
+            let query = rest.ok_or_else(|| {
+                CliError::Parse("usage: /sessions delete <session_id|prefix>".to_owned())
+            })?;
+            let sid = resolve_session_id_prefix(&metas, query)?;
+            if sid == ctx.session_id {
+                return Err(CliError::Config(
+                    "cannot delete the active session; switch with /new or /resume first"
+                        .to_owned(),
+                ));
+            }
+            let path = ctx.cfg.session_dir.join(format!("{sid}.jsonl"));
+            std::fs::remove_file(&path)?;
+            ctx.renderer
+                .write_notice(&format!("deleted session {sid}"))?;
+            return Ok(());
+        }
+    }
+
     if metas.is_empty() {
         ctx.renderer.write_notice("no saved sessions found")?;
         return Ok(());
@@ -1346,6 +1439,173 @@ fn handle_help_cmd<S: CommandSink>(
     ctx.renderer.write_plain(out.trim_end())
 }
 
+fn handle_models_slash_cmd<S: CommandSink>(
+    arg: Option<&str>,
+    ctx: &mut CommandExecContext<'_, S>,
+) -> Result<CommandAction, CliError> {
+    let tokens: Vec<&str> = arg.unwrap_or("").split_whitespace().collect();
+    match tokens.as_slice() {
+        [] | ["list"] => render_models_list(None, ctx).map(|()| CommandAction::Continue),
+        ["list", provider] => {
+            render_models_list(Some(provider), ctx).map(|()| CommandAction::Continue)
+        }
+        ["show", model_id] => render_model_details(model_id, ctx).map(|()| CommandAction::Continue),
+        ["sync"] => Ok(CommandAction::SyncModelsCatalog),
+        [other] if !other.eq_ignore_ascii_case("show") => {
+            render_models_list(Some(other), ctx).map(|()| CommandAction::Continue)
+        }
+        _ => Err(CliError::Parse(
+            "usage: /models [list [provider] | show <model_id> | sync]".to_owned(),
+        )),
+    }
+}
+
+fn render_models_list<S: CommandSink>(
+    provider: Option<&str>,
+    ctx: &mut CommandExecContext<'_, S>,
+) -> Result<(), CliError> {
+    let entries = ctx.catalog.list_entries(provider);
+    if entries.is_empty() {
+        ctx.renderer.write_notice("no matching models in catalog")?;
+        return Ok(());
+    }
+    let mut out = format!(
+        "{:<14} {:<32} {:<18} {:<9} {:<8} PRICE($/1M)\n",
+        "PROVIDER", "MODEL", "PROTOCOL", "CONTEXT", "OUTPUT"
+    );
+    for entry in entries.iter().take(60) {
+        let price = entry.pricing.map_or_else(
+            || "-".to_owned(),
+            |p| format!("${:.2}/${:.2}", p.input_per_mtok, p.output_per_mtok),
+        );
+        let _ = writeln!(
+            out,
+            "{:<14} {:<32} {:<18} {:<9} {:<8} {}",
+            entry.provider_id,
+            entry.model_id,
+            format!("{:?}", entry.protocol),
+            entry.capabilities.context_window,
+            entry.capabilities.max_output_tokens,
+            price
+        );
+    }
+    if entries.len() > 60 {
+        let _ = writeln!(
+            out,
+            "... ({} total; filter with '/models list <provider>')",
+            entries.len()
+        );
+    }
+    ctx.renderer.write_plain(out.trim_end())
+}
+
+fn render_model_details<S: CommandSink>(
+    model_id: &str,
+    ctx: &mut CommandExecContext<'_, S>,
+) -> Result<(), CliError> {
+    let entry = ctx
+        .catalog
+        .lookup(None, model_id)
+        .or_else(|| {
+            model_id
+                .split_once('/')
+                .and_then(|(p, m)| ctx.catalog.lookup(Some(p), m))
+        })
+        .ok_or_else(|| CliError::Config(format!("model '{model_id}' not found in catalog")))?;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Model:        {} ({})",
+        entry.model_id, entry.display_name
+    );
+    let _ = writeln!(out, "Provider:     {}", entry.provider_id);
+    let _ = writeln!(out, "Protocol:     {:?}", entry.protocol);
+    let _ = writeln!(
+        out,
+        "Base URL:     {}",
+        entry.base_url.as_deref().unwrap_or("(default)")
+    );
+    let _ = writeln!(out, "Context:      {}", entry.capabilities.context_window);
+    let _ = writeln!(
+        out,
+        "Max output:   {}",
+        entry.capabilities.max_output_tokens
+    );
+    let _ = writeln!(
+        out,
+        "Thinking:     {}",
+        entry.capabilities.supports_thinking
+    );
+    let _ = writeln!(
+        out,
+        "Compaction:   {} tokens",
+        entry.recommended_budget().compaction_trigger_tokens()
+    );
+    if let Some(p) = entry.pricing {
+        let _ = writeln!(
+            out,
+            "Pricing:      ${:.2}/1M in, ${:.2}/1M out",
+            p.input_per_mtok, p.output_per_mtok
+        );
+    }
+    ctx.renderer.write_plain(out.trim_end())
+}
+
+fn handle_config_slash_cmd<S: CommandSink>(
+    arg: Option<&str>,
+    ctx: &mut CommandExecContext<'_, S>,
+) -> Result<CommandAction, CliError> {
+    match arg.map(str::to_ascii_lowercase).as_deref() {
+        None | Some("show") => {
+            let report = format_config_report(ctx.cfg);
+            ctx.renderer.write_plain(&report)?;
+            Ok(CommandAction::Continue)
+        }
+        Some("path") => {
+            let global_cfg = crate::config::default_global_config_path();
+            let auth_file = crate::auth::default_auth_path(&ctx.cfg.medal_home);
+            let proj_cfg = ctx.cfg.workspace_root.join(".medal.toml");
+            let report = format!(
+                "medal_home:     {}\nglobal_config:  {} (exists={})\nauth_file:      {} (exists={})\nproject_config: {} (exists={}, trusted={})\nsession_dir:    {}\ncatalog_cache:  {}",
+                ctx.cfg.medal_home.display(),
+                global_cfg.display(),
+                global_cfg.is_file(),
+                auth_file.display(),
+                auth_file.is_file(),
+                proj_cfg.display(),
+                proj_cfg.is_file(),
+                ctx.cfg.trust_project_config,
+                ctx.cfg.session_dir.display(),
+                ctx.cfg.cache_path.display(),
+            );
+            ctx.renderer.write_plain(&report)?;
+            Ok(CommandAction::Continue)
+        }
+        Some("edit") => Ok(CommandAction::OpenSettings),
+        Some("reload") => Ok(CommandAction::ReloadConfig),
+        Some(other) => Err(CliError::Parse(format!(
+            "unknown /config subcommand '{other}'; expected show, path, edit, or reload"
+        ))),
+    }
+}
+
+fn handle_doctor_slash_cmd<S: CommandSink>(
+    arg: Option<&str>,
+    ctx: &mut CommandExecContext<'_, S>,
+) -> Result<CommandAction, CliError> {
+    match arg.map(str::to_ascii_lowercase).as_deref() {
+        Some("fix") => Ok(CommandAction::OpenDoctor { auto_fix: true }),
+        None | Some("report") => {
+            let report = collect_doctor_report(ctx.cfg, ctx.registry.custom_command_count());
+            ctx.renderer.write_plain(&report)?;
+            Ok(CommandAction::Continue)
+        }
+        Some(other) => Err(CliError::Parse(format!(
+            "unknown /doctor subcommand '{other}'; expected report or fix"
+        ))),
+    }
+}
+
 /// 格式化脱敏后的生效配置总览（供 `/config` 与 `medal config show` 共用）。
 pub fn format_config_report(cfg: &ResolvedConfig) -> String {
     let mut out = String::from("Effective medal configuration:\n");
@@ -1373,9 +1633,9 @@ pub fn format_config_report(cfg: &ResolvedConfig) -> String {
         out,
         "  api_key:            {}",
         if cfg.api_key.is_some() {
-            "[configured]"
+            format!("[configured · {}]", cfg.api_key_source.summary())
         } else {
-            "[missing]"
+            format!("[{}]", cfg.api_key_source.summary())
         }
     );
     let _ = writeln!(
@@ -1410,117 +1670,16 @@ pub fn format_config_report(cfg: &ResolvedConfig) -> String {
 
 /// 生成本地环境与配置健康诊断报告（供 `/doctor` 与 `medal doctor` 共用）。
 pub fn collect_doctor_report(cfg: &ResolvedConfig, custom_command_count: usize) -> String {
-    let mut out = String::from("medal doctor diagnostics:\n");
-    let _ = writeln!(
-        out,
-        "  [ok] platform:       {} ({})",
-        std::env::consts::OS,
-        std::env::consts::ARCH
+    let auth_path = crate::auth::default_auth_path(&cfg.medal_home);
+    let global_cfg_path = crate::config::default_global_config_path();
+    let checks = crate::doctor::collect_diagnostics(
+        cfg,
+        &auth_path,
+        &global_cfg_path,
+        custom_command_count,
+        &[],
     );
-
-    let sandbox_status = check_sandbox_status(cfg.sandbox_enabled);
-    let _ = writeln!(out, "  {sandbox_status}");
-
-    let key_status = if cfg.api_key.is_some() {
-        format!(
-            "[ok] credentials:    API key loaded for {} ({:?})",
-            cfg.catalog_entry.provider_id, cfg.catalog_entry.protocol
-        )
-    } else if cfg.base_url.is_some() {
-        format!(
-            "[warn] credentials:  no API key configured (ok for keyless local gateway at {})",
-            cfg.base_url.as_deref().unwrap_or("")
-        )
-    } else {
-        format!(
-            "[warn] credentials:  missing API key for provider '{}'",
-            cfg.catalog_entry.provider_id
-        )
-    };
-    let _ = writeln!(out, "  {key_status}");
-
-    if cfg.cache_path.is_file() {
-        let _ = writeln!(out, "  [ok] catalog cache:  {}", cfg.cache_path.display());
-    } else {
-        let _ = writeln!(
-            out,
-            "  [info] catalog cache: not cached locally (run 'medal models sync' to update {})",
-            cfg.cache_path.display()
-        );
-    }
-
-    let store_status = if cfg.ephemeral {
-        "[ok] session store:  ephemeral in-memory mode".to_owned()
-    } else if cfg.session_dir.exists() {
-        format!(
-            "[ok] session store:  {} (writable={})",
-            cfg.session_dir.display(),
-            check_dir_writable(&cfg.session_dir)
-        )
-    } else {
-        format!(
-            "[info] session store: {} (will be created on first session)",
-            cfg.session_dir.display()
-        )
-    };
-    let _ = writeln!(out, "  {store_status}");
-
-    let git_status = match current_git_branch(&cfg.workspace_root) {
-        Some(branch) => format!("[ok] git workspace:  branch '{branch}'"),
-        None => "[info] git workspace: not inside a git repository or git unavailable".to_owned(),
-    };
-    let _ = writeln!(out, "  {git_status}");
-
-    let proj_toml = cfg.workspace_root.join(".medal.toml");
-    let proj_toml_state = if proj_toml.is_file() {
-        if cfg.trust_project_config {
-            "present and TRUSTED"
-        } else {
-            "present (ignored unless --trust-project-config)"
-        }
-    } else {
-        "absent"
-    };
-    let _ = writeln!(out, "  [info] project .medal.toml: {proj_toml_state}");
-    let _ = writeln!(
-        out,
-        "  [info] memory files: {} | custom commands: {custom_command_count}",
-        cfg.memory_files.len()
-    );
-    out.trim_end().to_owned()
-}
-
-fn check_sandbox_status(enabled: bool) -> String {
-    if !enabled {
-        return "[warn] os sandbox:   disabled (--no-sandbox / config)".to_owned();
-    }
-    match std::env::consts::OS {
-        "macos" => {
-            if Path::new("/usr/bin/sandbox-exec").is_file() {
-                "[ok] os sandbox:     macOS Seatbelt (/usr/bin/sandbox-exec)".to_owned()
-            } else {
-                "[err] os sandbox:    /usr/bin/sandbox-exec missing".to_owned()
-            }
-        }
-        "linux" => {
-            if medal_sandbox::find_bwrap_binary().is_some() {
-                "[ok] os sandbox:     Linux Bubblewrap (bwrap)".to_owned()
-            } else {
-                "[err] os sandbox:    bwrap binary not found on PATH".to_owned()
-            }
-        }
-        other => format!("[err] os sandbox:    unsupported platform '{other}'"),
-    }
-}
-
-fn check_dir_writable(dir: &Path) -> bool {
-    let probe = dir.join(format!(".medal-write-probe-{}", std::process::id()));
-    if std::fs::File::create_new(&probe).is_ok() {
-        let _ = std::fs::remove_file(&probe);
-        true
-    } else {
-        false
-    }
+    crate::doctor::format_diagnostics_report(&checks)
 }
 
 pub(crate) fn current_git_branch(workspace_root: &Path) -> Option<String> {

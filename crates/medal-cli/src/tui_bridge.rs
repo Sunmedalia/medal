@@ -11,21 +11,26 @@ use medal_protocol::{AgentEvent, ApprovalDecision, EntryId, PolicyMode, SessionI
 use medal_provider::{ModelCatalog, ModelPricing};
 use medal_store::JsonlSessionStore;
 use medal_tui::{
-    BannerInfo, CrosstermSurface, InlineTerminal, ModelOption, SessionOption, SlashCommandItem,
+    BannerInfo, CrosstermSurface, InlineTerminal, SessionOption, SlashCommandItem,
     SlashCompleterKind, TerminalGuard, TerminalSurface, TuiAction, TuiConfig, TuiEvent,
     TuiSessionInfo, TuiState, desired_viewport_height, hydrate_from_entries,
     render_inline_viewport, spawn_workspace_indexer,
 };
 use tokio::sync::mpsc;
 
-use crate::catalog_cache::default_medal_home;
+use crate::auth::AuthStore;
 use crate::commands::builtin::current_git_branch;
 use crate::commands::{ArgCompleterKind, CommandAction, SlashCommandRegistry};
 use crate::config::{FileConfig, ResolvedConfig};
 use crate::controller::SessionController;
+use crate::doctor::StartupIssue;
 use crate::error::CliError;
 use crate::input::{expand_at_mentions, run_local_shell};
 use crate::render::CommandSink;
+use crate::tui_ops::{
+    self, BackgroundResult, collect_model_options_with_auth, collect_provider_ids,
+    format_api_key_status,
+};
 use crate::wiring::WiredSession;
 
 /// 将斜杠命令与本地确认事件的文本/报表输出捕获为 [`TuiEvent`] 的前端无关适配器。
@@ -154,26 +159,43 @@ impl TurnRestoreGuard {
     }
 }
 
-struct BridgeCtx {
-    ctrl: SessionController,
-    terminal: InlineTerminal<CrosstermSurface<Stdout>>,
-    state: TuiState,
+pub(crate) struct BridgeCtx {
+    pub(crate) ctrl: SessionController,
+    pub(crate) terminal: InlineTerminal<CrosstermSurface<Stdout>>,
+    pub(crate) state: TuiState,
     restore_guard: TurnRestoreGuard,
     history_path: std::path::PathBuf,
+    pub(crate) bg_tx: mpsc::Sender<BackgroundResult>,
+    pub(crate) probe_id: u64,
+    pub(crate) catalog_syncing: bool,
+    pub(crate) gateway_refresh_pending: bool,
 }
 
 /// 启动富终端 Inline TUI 交互会话，统一驱动按键流、智能体事件流、异步索引与审批面板。
+#[allow(clippy::too_many_arguments)]
 pub async fn run_tui_session(
     cfg: &ResolvedConfig,
     global_cfg: Option<FileConfig>,
     project_cfg: Option<FileConfig>,
     catalog: ModelCatalog,
     wired: WiredSession,
+    auth_store: AuthStore,
+    provider_ready: bool,
+    startup_issues: Vec<StartupIssue>,
     initial_prompt: Option<String>,
 ) -> Result<(), CliError> {
     let mut term_guard = TerminalGuard::enter().map_err(map_tui_err)?;
     let terminal = InlineTerminal::new(CrosstermSurface::new(io::stdout())).map_err(map_tui_err)?;
-    let ctrl = SessionController::new(wired, cfg.clone(), global_cfg, project_cfg, catalog);
+    let ctrl = SessionController::with_auth_and_issues(
+        wired,
+        cfg.clone(),
+        global_cfg,
+        project_cfg,
+        catalog,
+        auth_store,
+        provider_ready,
+        startup_issues,
+    );
     let snap = ctrl.wired.handle.snapshot().await?;
     let init_w = current_terminal_width(&terminal);
 
@@ -181,11 +203,16 @@ pub async fn run_tui_session(
         build_tui_config(&ctrl),
         build_session_info(&ctrl, &snap),
         collect_slash_items(&ctrl.registry),
-        collect_model_options(&ctrl.catalog),
+        collect_model_options_with_auth(&ctrl),
         init_w,
     );
+    state.apply_tui_event(
+        TuiEvent::ProviderListUpdated(collect_provider_ids(&ctrl)),
+        init_w,
+    );
+    emit_initial_setup_card(&ctrl, &mut state, init_w);
 
-    let history_path = default_medal_home().join("history.txt");
+    let history_path = ctrl.cfg.medal_home.join("history.txt");
     if !cfg.ephemeral {
         state
             .composer
@@ -200,6 +227,7 @@ pub async fn run_tui_session(
 
     let (file_tx, mut file_rx) = mpsc::channel(4);
     spawn_workspace_indexer(ctrl.cfg.workspace_root.clone(), file_tx);
+    let (bg_tx, mut bg_rx) = mpsc::channel(8);
 
     let mut ctx = Box::new(BridgeCtx {
         ctrl,
@@ -207,6 +235,10 @@ pub async fn run_tui_session(
         state,
         restore_guard: TurnRestoreGuard::default(),
         history_path,
+        bg_tx,
+        probe_id: 0,
+        catalog_syncing: false,
+        gateway_refresh_pending: false,
     });
 
     let loop_res: Result<(), CliError> = async {
@@ -217,7 +249,7 @@ pub async fn run_tui_session(
         }
 
         render_current_frame(&mut ctx.terminal, &mut ctx.state)?;
-        run_event_loop(&mut ctx, &mut file_rx).await
+        run_event_loop(&mut ctx, &mut file_rx, &mut bg_rx).await
     }
     .await;
 
@@ -251,11 +283,13 @@ pub async fn run_tui_session(
 async fn run_event_loop(
     ctx: &mut BridgeCtx,
     file_rx: &mut mpsc::Receiver<Vec<String>>,
+    bg_rx: &mut mpsc::Receiver<BackgroundResult>,
 ) -> Result<(), CliError> {
     let mut event_stream = EventStream::new();
     let mut ticker = tokio::time::interval(Duration::from_millis(80));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut file_rx_open = true;
+    let mut bg_rx_open = true;
 
     loop {
         let animate = ctx.state.needs_animation_tick();
@@ -289,6 +323,14 @@ async fn run_event_loop(
                     ctx.state.apply_tui_event(TuiEvent::FileIndexReady(files), w);
                 } else {
                     file_rx_open = false;
+                    continue;
+                }
+            }
+            maybe_bg = bg_rx.recv(), if bg_rx_open => {
+                if let Some(res) = maybe_bg {
+                    tui_ops::handle_background_result(res, ctx).await;
+                } else {
+                    bg_rx_open = false;
                     continue;
                 }
             }
@@ -358,6 +400,11 @@ async fn handle_agent_event(event: AgentEvent, ctx: &mut BridgeCtx) -> Result<bo
 
     if is_forked {
         sync_transcript_from_branch(ctx).await?;
+    }
+
+    // 在下一条排队消息开始之前应用本轮期间收到的模型元数据。
+    if ctx.gateway_refresh_pending && !ctx.state.is_busy() && !ctx.state.compacting {
+        tui_ops::refresh_catalog_ui(ctx).await;
     }
 
     if should_refresh_snap {
@@ -433,9 +480,92 @@ async fn dispatch_actions(actions: Vec<TuiAction>, ctx: &mut BridgeCtx) -> Resul
             TuiAction::SwitchModel(spec) => switch_model_live(&spec, ctx).await?,
             TuiAction::SwitchSession(sid) => switch_session_live(sid, None, ctx).await?,
             TuiAction::ForkToEntry(entry_id) => fork_to_entry_live(entry_id, ctx).await?,
+            other => dispatch_overlay_or_session_action(other, ctx).await?,
         }
     }
     Ok(false)
+}
+
+async fn dispatch_overlay_or_session_action(
+    action: TuiAction,
+    ctx: &mut BridgeCtx,
+) -> Result<(), CliError> {
+    match action {
+        TuiAction::SaveProviderAuth {
+            provider_id,
+            api_key,
+            base_url,
+            protocol,
+            default_model,
+            is_custom,
+        } => {
+            tui_ops::handle_save_provider_auth(
+                ctx,
+                provider_id,
+                api_key,
+                base_url,
+                protocol,
+                default_model,
+                is_custom,
+            )
+            .await;
+        }
+        TuiAction::RemoveProviderAuth { provider_id } => {
+            tui_ops::handle_remove_provider_auth(ctx, &provider_id).await;
+        }
+        TuiAction::TestProviderConnection {
+            provider_id,
+            api_key,
+            base_url,
+            protocol,
+        } => {
+            tui_ops::handle_test_provider_connection(
+                ctx,
+                &provider_id,
+                api_key,
+                base_url,
+                protocol,
+            );
+        }
+        TuiAction::UpdateSetting { key, value } => {
+            tui_ops::handle_update_setting(ctx, key, value).await?;
+        }
+        TuiAction::ReloadConfigFromDisk => {
+            tui_ops::handle_reload_config_from_disk(ctx).await;
+        }
+        TuiAction::RunDoctorRepair { repair_id } => {
+            tui_ops::handle_doctor_repair(ctx, &repair_id).await;
+        }
+        TuiAction::RunDoctorRepairAll => {
+            tui_ops::handle_doctor_repair_all(ctx).await;
+        }
+        TuiAction::RefreshDoctor => {
+            tui_ops::handle_refresh_doctor(ctx).await;
+        }
+        TuiAction::SyncModelsCatalog => {
+            tui_ops::handle_sync_models_catalog(ctx);
+        }
+        TuiAction::OpenAuthForProvider(focus) => {
+            tui_ops::open_auth_overlay(ctx, focus);
+        }
+        TuiAction::OpenSettings => {
+            tui_ops::open_settings_overlay(ctx);
+        }
+        TuiAction::OpenDoctor => {
+            tui_ops::open_doctor_overlay(ctx);
+        }
+        TuiAction::DeleteSession(sid) => {
+            tui_ops::handle_delete_session(ctx, sid).await;
+        }
+        TuiAction::RenameSession { session_id, title } => {
+            tui_ops::handle_rename_session(ctx, session_id, &title).await;
+        }
+        TuiAction::ExportSession(sid) => {
+            tui_ops::handle_export_session(ctx, sid).await;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 async fn request_policy_mode_async(
@@ -525,6 +655,78 @@ async fn handle_approval_response(
     Ok(())
 }
 
+async fn try_handle_tui_overlay_slash(
+    name: &str,
+    trimmed: &str,
+    ctx: &mut BridgeCtx,
+) -> Result<bool, CliError> {
+    let width = current_terminal_width(&ctx.terminal);
+    if matches!(name, "login" | "auth" | "key" | "keys") {
+        let focus = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        tui_ops::open_auth_overlay(ctx, focus);
+        return Ok(true);
+    }
+    if name == "logout" {
+        if trimmed.is_empty() {
+            tui_ops::open_auth_overlay(ctx, None);
+        } else {
+            tui_ops::handle_remove_provider_auth(ctx, trimmed).await;
+        }
+        return Ok(true);
+    }
+    if matches!(name, "settings" | "prefs")
+        || (name == "config" && trimmed.eq_ignore_ascii_case("edit"))
+    {
+        tui_ops::open_settings_overlay(ctx);
+        return Ok(true);
+    }
+    if name == "doctor" {
+        if trimmed.is_empty() {
+            tui_ops::open_doctor_overlay(ctx);
+            return Ok(true);
+        }
+        if trimmed.eq_ignore_ascii_case("fix") {
+            tui_ops::open_doctor_overlay(ctx);
+            tui_ops::handle_doctor_repair_all(ctx).await;
+            return Ok(true);
+        }
+    }
+    if name == "models" && trimmed.eq_ignore_ascii_case("sync") {
+        tui_ops::handle_sync_models_catalog(ctx);
+        return Ok(true);
+    }
+    if name == "sessions" && trimmed.is_empty() {
+        open_session_picker(ctx).await?;
+        return Ok(true);
+    }
+    if matches!(name, "model" | "m") && trimmed.is_empty() {
+        ctx.state.apply_tui_event(TuiEvent::OpenModelPicker, width);
+        return Ok(true);
+    }
+    if matches!(name, "resume" | "r") && trimmed.is_empty() {
+        open_session_picker(ctx).await?;
+        return Ok(true);
+    }
+    if matches!(name, "rewind" | "undo") && trimmed.is_empty() {
+        let snap = ctx.ctrl.wired.handle.snapshot().await?;
+        ctx.state
+            .apply_tui_event(TuiEvent::OpenRewindPicker(snap.rewind_points), width);
+        return Ok(true);
+    }
+    if matches!(name, "help" | "?") && trimmed.is_empty() {
+        ctx.state.apply_tui_event(TuiEvent::OpenHelp, width);
+        return Ok(true);
+    }
+    if name == "compact" {
+        let focus = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        ctx.ctrl.wired.handle.compact(focus).await?;
+        ctx.state
+            .apply_tui_event(TuiEvent::CompactionStarted, width);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 async fn handle_slash_command(
     name: &str,
     args: &str,
@@ -532,30 +734,7 @@ async fn handle_slash_command(
 ) -> Result<bool, CliError> {
     let width = current_terminal_width(&ctx.terminal);
     let trimmed = args.trim();
-
-    if matches!(name, "model" | "m") && trimmed.is_empty() {
-        ctx.state.apply_tui_event(TuiEvent::OpenModelPicker, width);
-        return Ok(false);
-    }
-    if matches!(name, "resume" | "r") && trimmed.is_empty() {
-        open_session_picker(ctx).await?;
-        return Ok(false);
-    }
-    if matches!(name, "rewind" | "undo") && trimmed.is_empty() {
-        let snap = ctx.ctrl.wired.handle.snapshot().await?;
-        ctx.state
-            .apply_tui_event(TuiEvent::OpenRewindPicker(snap.rewind_points), width);
-        return Ok(false);
-    }
-    if matches!(name, "help" | "?") && trimmed.is_empty() {
-        ctx.state.apply_tui_event(TuiEvent::OpenHelp, width);
-        return Ok(false);
-    }
-    if name == "compact" {
-        let focus = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-        ctx.ctrl.wired.handle.compact(focus).await?;
-        ctx.state
-            .apply_tui_event(TuiEvent::CompactionStarted, width);
+    if try_handle_tui_overlay_slash(name, trimmed, ctx).await? {
         return Ok(false);
     }
 
@@ -638,10 +817,13 @@ async fn sync_state_after_slash_continue(
         if name == "memory" && trimmed.eq_ignore_ascii_case("reload") {
             ctx.state.commands = collect_slash_items(&ctx.ctrl.registry);
             ctx.state.config.memory_count = ctx.ctrl.cfg.memory_files.len();
+            ctx.state.config.builtin_command_count = ctx.ctrl.registry.builtin_command_count();
             ctx.state.config.custom_command_count = ctx.ctrl.registry.custom_command_count();
-        } else if matches!(name, "model" | "m") {
+        } else if matches!(name, "model" | "m" | "models" | "config" | "logout") {
+            tui_ops::refresh_all_ui_snapshots(ctx, None).await;
+        } else if matches!(name, "doctor") {
             ctx.state.apply_tui_event(
-                TuiEvent::ModelCatalogUpdated(collect_model_options(&ctx.ctrl.catalog)),
+                TuiEvent::ModelCatalogUpdated(collect_model_options_with_auth(&ctx.ctrl)),
                 width,
             );
         }
@@ -669,6 +851,11 @@ async fn submit_user_prompt(
     ctx: &mut BridgeCtx,
 ) -> Result<(), CliError> {
     let width = current_terminal_width(&ctx.terminal);
+    if !ctx.ctrl.provider_ready && temporary_model.is_none() {
+        let pid = ctx.ctrl.cfg.catalog_entry.provider_id.clone();
+        tui_ops::open_auth_overlay(ctx, Some(pid));
+        return Ok(());
+    }
     let prompt = if let Some(lbl) = label {
         ctx.state.apply_tui_event(
             TuiEvent::Notice {
@@ -751,7 +938,7 @@ async fn submit_user_prompt(
     Ok(())
 }
 
-async fn open_session_picker(ctx: &mut BridgeCtx) -> Result<(), CliError> {
+pub(crate) async fn open_session_picker(ctx: &mut BridgeCtx) -> Result<(), CliError> {
     let width = current_terminal_width(&ctx.terminal);
     if ctx.ctrl.cfg.ephemeral {
         ctx.state.apply_tui_event(
@@ -786,20 +973,21 @@ async fn open_session_picker(ctx: &mut BridgeCtx) -> Result<(), CliError> {
 async fn switch_model_live(spec: &str, ctx: &mut BridgeCtx) -> Result<(), CliError> {
     let width = current_terminal_width(&ctx.terminal);
     let mut sink = TuiCommandSink::new(ctx.ctrl.cfg.catalog_entry.pricing, "model", false);
-    if let Err(err) = ctx.ctrl.switch_model(spec, &mut sink).await {
-        let _ = sink.write_notice(&err.to_string());
+    match ctx.ctrl.switch_model_interactive(spec, &mut sink).await {
+        Ok(ready) => {
+            if !ready {
+                let _ = sink.write_notice(&format!(
+                    "{} · API key required",
+                    ctx.ctrl.cfg.catalog_entry.provider_id
+                ));
+            }
+        }
+        Err(err) => {
+            let _ = sink.write_notice(&err.to_string());
+        }
     }
     let sink_actions = flush_sink_to_state(&mut sink, &mut ctx.state, &mut ctx.ctrl, width);
-    ctx.state.apply_tui_event(
-        TuiEvent::ModelCatalogUpdated(collect_model_options(&ctx.ctrl.catalog)),
-        width,
-    );
-    if let Ok(snap) = ctx.ctrl.wired.handle.snapshot().await {
-        ctx.state.apply_tui_event(
-            TuiEvent::SessionUpdated(build_session_info(&ctx.ctrl, &snap)),
-            width,
-        );
-    }
+    tui_ops::refresh_all_ui_snapshots(ctx, None).await;
     let _ = Box::pin(dispatch_actions(sink_actions, ctx)).await?;
     Ok(())
 }
@@ -844,13 +1032,16 @@ async fn sync_transcript_from_branch(ctx: &mut BridgeCtx) -> Result<(), CliError
     Ok(())
 }
 
-async fn sync_after_session_reset(ctx: &mut BridgeCtx) -> Result<(), CliError> {
+pub(crate) async fn sync_after_session_reset(ctx: &mut BridgeCtx) -> Result<(), CliError> {
     let width = current_terminal_width(&ctx.terminal);
     let snap = ctx.ctrl.wired.handle.snapshot().await?;
     let info = build_session_info(&ctx.ctrl, &snap);
     let banner = BannerInfo {
         version: env!("CARGO_PKG_VERSION").to_owned(),
         model_id: info.model_id.clone(),
+        provider_id: info.provider_id.clone(),
+        provider_ready: info.provider_ready,
+        api_key_status: info.api_key_status.clone(),
         protocol: info.protocol,
         thinking: info.thinking,
         effort: info.effort.clone(),
@@ -860,14 +1051,15 @@ async fn sync_after_session_reset(ctx: &mut BridgeCtx) -> Result<(), CliError> {
         git_branch: info.git_branch.clone(),
         session_id: info.session_id,
         memory_count: ctx.ctrl.cfg.memory_files.len(),
+        builtin_command_count: ctx.ctrl.registry.builtin_command_count(),
         custom_command_count: ctx.ctrl.registry.custom_command_count(),
     };
     let entries = ctx.ctrl.wired.handle.active_branch().await?;
     let history = hydrate_from_entries(&entries, ctx.ctrl.cfg.catalog_entry.pricing);
     ctx.state.apply_tui_event(
         TuiEvent::ResetSession {
-            session: info,
-            banner,
+            session: Box::new(info),
+            banner: Box::new(banner),
             history,
         },
         width,
@@ -889,7 +1081,7 @@ fn sync_ctrl_from_agent_event(ctrl: &mut SessionController, event: &AgentEvent) 
     }
 }
 
-fn flush_sink_to_state(
+pub(crate) fn flush_sink_to_state(
     sink: &mut TuiCommandSink,
     state: &mut TuiState,
     ctrl: &mut SessionController,
@@ -907,7 +1099,7 @@ fn flush_sink_to_state(
     actions
 }
 
-fn current_terminal_width(terminal: &InlineTerminal<CrosstermSurface<Stdout>>) -> u16 {
+pub(crate) fn current_terminal_width(terminal: &InlineTerminal<CrosstermSurface<Stdout>>) -> u16 {
     terminal
         .surface()
         .size()
@@ -957,16 +1149,24 @@ fn build_tui_config(ctrl: &SessionController) -> TuiConfig {
         read_only: ctrl.cfg.read_only,
         use_color: ctrl.cfg.use_color,
         memory_count: ctrl.cfg.memory_files.len(),
+        builtin_command_count: ctrl.registry.builtin_command_count(),
         custom_command_count: ctrl.registry.custom_command_count(),
     }
 }
 
-fn build_session_info(ctrl: &SessionController, snap: &SessionSnapshot) -> TuiSessionInfo {
+pub(crate) fn build_session_info(
+    ctrl: &SessionController,
+    snap: &SessionSnapshot,
+) -> TuiSessionInfo {
     let pricing = ctrl.cfg.catalog_entry.pricing;
     let estimated_cost_usd = pricing.map(|p| p.estimate_cost_usd(snap.cumulative_usage));
+    let api_key_status = format_api_key_status(&ctrl.cfg);
     TuiSessionInfo {
         session_id: snap.session_id,
         model_id: snap.model.clone(),
+        provider_id: ctrl.cfg.catalog_entry.provider_id.clone(),
+        provider_ready: ctrl.provider_ready,
+        api_key_status,
         protocol: ctrl.cfg.catalog_entry.protocol,
         thinking: snap.thinking.mode,
         effort: snap.thinking.effort.map(|e| e.as_str().to_owned()),
@@ -979,7 +1179,7 @@ fn build_session_info(ctrl: &SessionController, snap: &SessionSnapshot) -> TuiSe
     }
 }
 
-fn collect_slash_items(registry: &SlashCommandRegistry) -> Vec<SlashCommandItem> {
+pub(crate) fn collect_slash_items(registry: &SlashCommandRegistry) -> Vec<SlashCommandItem> {
     registry
         .all_commands()
         .into_iter()
@@ -1007,14 +1207,44 @@ const fn map_completer(kind: ArgCompleterKind) -> SlashCompleterKind {
         ArgCompleterKind::MemoryAction => SlashCompleterKind::MemoryAction,
         ArgCompleterKind::ReviewFlag => SlashCompleterKind::ReviewFlag,
         ArgCompleterKind::FilePath => SlashCompleterKind::FilePath,
+        ArgCompleterKind::ProviderId => SlashCompleterKind::ProviderId,
+        ArgCompleterKind::ModelsAction => SlashCompleterKind::ModelsAction,
+        ArgCompleterKind::ConfigAction => SlashCompleterKind::ConfigAction,
+        ArgCompleterKind::DoctorAction => SlashCompleterKind::DoctorAction,
+        ArgCompleterKind::SessionsAction => SlashCompleterKind::SessionsAction,
     }
 }
 
-fn collect_model_options(catalog: &ModelCatalog) -> Vec<ModelOption> {
+fn emit_initial_setup_card(ctrl: &SessionController, state: &mut TuiState, width: u16) {
+    if ctrl.startup_issues.is_empty() {
+        return;
+    }
+    let issues = ctrl
+        .startup_issues
+        .iter()
+        .map(|issue| match issue {
+            StartupIssue::InvalidGlobalConfig { .. } => "config.toml",
+            StartupIssue::InvalidAuthFile { .. } => "auth.json",
+            StartupIssue::CorruptedCatalogCache { .. } => "models.dev cache",
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    state.apply_tui_event(
+        TuiEvent::ShowSetupCard {
+            title: "Check configuration".into(),
+            items: vec![(String::new(), issues)],
+            hint: String::new(),
+        },
+        width,
+    );
+}
+
+#[cfg(test)]
+fn collect_model_options(catalog: &ModelCatalog) -> Vec<medal_tui::ModelOption> {
     catalog
         .list_entries(None)
         .into_iter()
-        .map(|e| ModelOption {
+        .map(|e| medal_tui::ModelOption {
             provider_id: e.provider_id.clone(),
             model_id: e.model_id.clone(),
             display_name: e.display_name.clone(),
@@ -1024,6 +1254,8 @@ fn collect_model_options(catalog: &ModelCatalog) -> Vec<ModelOption> {
             supports_thinking: e.capabilities.supports_thinking,
             input_per_mtok: e.pricing.map(|p| p.input_per_mtok),
             output_per_mtok: e.pricing.map(|p| p.output_per_mtok),
+            auth_ready: false,
+            auth_tag: None,
         })
         .collect()
 }
