@@ -501,6 +501,7 @@ async fn binary_subcommands_models_config_doctor_and_sessions_crud() -> TestResu
         "review",
         "config",
         "doctor",
+        "sandbox",
         "--full-auto",
         "--continue",
     ] {
@@ -516,6 +517,10 @@ async fn binary_subcommands_models_config_doctor_and_sessions_crud() -> TestResu
 
     let doctor = run_bin(&["doctor"])?;
     assert!(doctor.contains("medal doctor diagnostics"));
+
+    let sandbox_status = run_bin(&["sandbox", "status"])?;
+    assert!(sandbox_status.contains("platform:"));
+    assert!(sandbox_status.contains("os_sandbox:"));
 
     let renamed = run_bin(&["sessions", "rename", &short_prefix, "renamed", "task"])?;
     assert!(renamed.contains("renamed task"));

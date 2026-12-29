@@ -21,14 +21,18 @@ use std::sync::Arc;
 
 use medal_core::{ExecutionSandbox, SandboxError};
 
-pub use bwrap::{BubblewrapConfig, BubblewrapSandbox, build_bwrap_args, find_bwrap_binary};
+pub use bwrap::{
+    BWRAP_PATH_ENV, BubblewrapConfig, BubblewrapSandbox, BwrapHealth, BwrapSource,
+    MANAGED_BWRAP_FILENAME, ResolvedBwrap, build_bwrap_args, find_bwrap_binary, managed_bwrap_path,
+    probe_bwrap_health, resolve_bwrap_binary,
+};
 pub use noop::NoopSandbox;
 pub use path_guard::WorkspacePathGuard;
 pub use seatbelt::{SeatbeltConfig, SeatbeltSandbox, build_seatbelt_profile};
 
 /// 根据当前宿主平台自动选择最合适的默认 [`ExecutionSandbox`] 实现：
 /// - macOS 且 `/usr/bin/sandbox-exec` 可用时启用 [`SeatbeltSandbox`]；
-/// - Linux 且探测到 `bwrap` 可执行文件时启用 [`BubblewrapSandbox`]；
+/// - Linux 且探测到 `bwrap` / `medal-bwrap` 可执行文件时启用 [`BubblewrapSandbox`]；
 /// - 缺少系统沙箱时返回错误，调用方必须显式选择 [`NoopSandbox`]。
 pub fn default_sandbox_for_platform(
     workspace_root: &Path,
@@ -44,7 +48,7 @@ pub fn default_sandbox_for_platform_with_read_only_roots(
     #[cfg(target_os = "macos")]
     let binary = Some(PathBuf::from("/usr/bin/sandbox-exec")).filter(|p| p.is_file());
     #[cfg(target_os = "linux")]
-    let binary = find_bwrap_binary();
+    let binary = resolve_bwrap_binary()?.map(|resolved| resolved.path);
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let binary = None;
 
@@ -58,7 +62,7 @@ fn build_platform_sandbox(
 ) -> Result<Arc<dyn ExecutionSandbox>, SandboxError> {
     let unavailable = || SandboxError::Unsupported {
         message: format!(
-            "OS sandbox unavailable for '{}' on {}. Install bubblewrap on Linux or use sandbox-exec on macOS. Only use --no-sandbox for a trusted workspace.",
+            "OS sandbox unavailable for '{}' on {}. On Linux run 'medal sandbox install', install system bubblewrap (bwrap), or set {BWRAP_PATH_ENV}; on macOS use built-in /usr/bin/sandbox-exec. Only use --no-sandbox for a trusted workspace.",
             workspace_root.display(),
             std::env::consts::OS
         ),

@@ -156,7 +156,7 @@ Layer 0（纯协议层）   : medal-protocol（仅 serde/uuid/thiserror，零 to
       - `OpenAiProvider`：通过 `SystemRole`/`MaxTokensField`/`ChatReasoningStyle`/`ReasoningHistoryPolicy` 等方言枚举服务 DeepSeek V4.1 Flash（`deepseek-flash`，回传 `reasoning_content` 防 400）、OpenRouter、Ollama 与 vLLM；
       - `ModelPreset`：绑定 `claude-opus-5-6`、`claude-sonnet-5-6`、`gpt-6.3-astra`（自动在 240K 触发压缩避开 272K 翻倍阶梯价）、`deepseek-flash` 的预算与默认配置。
 18. `crates/medal-sandbox/src/`（[path_guard.rs](../crates/medal-sandbox/src/path_guard.rs)、[process.rs](../crates/medal-sandbox/src/process.rs)、[seatbelt.rs](../crates/medal-sandbox/src/seatbelt.rs)、[bwrap.rs](../crates/medal-sandbox/src/bwrap.rs)）  
-    - **看点**：规范化祖先回溯防软链接逃逸、并发排空管道防死锁 + 超时/取消强杀；在 `#![forbid(unsafe_code)]` 下分别实现 macOS Seatbelt SBPL（含 `.git` 只读 carve-out 与完整网络阻断）和 Linux Bubblewrap（`bwrap` 整根只读 + 工作区可写 + `.git` 只读叠加挂载 + `--unshare-net`/`--unshare-pid`/`--die-with-parent`）。
+    - **看点**：规范化祖先回溯防软链接逃逸、并发排空管道防死锁 + 超时/取消强杀；在 `#![forbid(unsafe_code)]` 下分别实现 macOS 内建 Seatbelt SBPL（含 `.git` 只读 carve-out 与完整网络阻断）和 Linux Bubblewrap（支持 `MEDAL_BWRAP_PATH`、系统 `bwrap`、同级/托管静态 `medal-bwrap` 自动发现与 userns/AppArmor 健康探测，整根只读 + 工作区可写 + `.git` 只读叠加挂载 + `--unshare-net`/`--unshare-pid`/`--die-with-parent`）。
 19. `crates/medal-tools/src/`（[lib.rs](../crates/medal-tools/src/lib.rs) 与 7 个工具模块 + [coding_tools_tests.rs](../crates/medal-tools/tests/coding_tools_tests.rs)）  
     - **看点**：零依赖 `medal-sandbox` 实现全部 7 个强类型工具（`read_file`/`write_file`/`edit_file`/`glob`/`grep`/`shell_exec`/`spawn_subagent`），返回 Unified Diff 并遵循 `.gitignore`。
 

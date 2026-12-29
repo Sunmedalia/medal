@@ -41,7 +41,8 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
       - run: |
           sh -n install.sh
-          shellcheck --shell=sh install.sh
+          sh -n scripts/build-bwrap.sh
+          shellcheck --shell=sh install.sh scripts/build-bwrap.sh
 
   build:
     name: Build (x86_64-unknown-linux-gnu)
@@ -67,9 +68,40 @@ jobs:
           path: dist/medal-${{ needs.verify.outputs.tag }}-x86_64-unknown-linux-gnu
           if-no-files-found: error
 
+  build-bwrap:
+    name: Build static bwrap (x86_64-unknown-linux-musl)
+    needs: verify
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build static bwrap and stage source tarball
+        env:
+          TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          mkdir -p dist
+          docker run --rm \
+            -e "OUTPUT_UID=$(id -u)" \
+            -e "OUTPUT_GID=$(id -g)" \
+            -v "${{ github.workspace }}:/work" \
+            -w /work \
+            alpine:3.21 \
+            /bin/sh scripts/build-bwrap.sh \
+              --in-container \
+              --output "dist/medal-bwrap-${TAG}-x86_64-unknown-linux-musl" \
+              --source-out "dist/bubblewrap-0.11.0.tar.xz"
+          file "dist/medal-bwrap-${TAG}-x86_64-unknown-linux-musl"
+          "./dist/medal-bwrap-${TAG}-x86_64-unknown-linux-musl" --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: medal-bwrap-x86_64-unknown-linux-musl
+          path: |
+            dist/medal-bwrap-${{ needs.verify.outputs.tag }}-x86_64-unknown-linux-musl
+            dist/bubblewrap-0.11.0.tar.xz
+          if-no-files-found: error
+
   publish:
     name: Publish GitHub Release
-    needs: [verify, build]
+    needs: [verify, build, build-bwrap]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -81,7 +113,7 @@ jobs:
         env:
           TAG: ${{ needs.verify.outputs.tag }}
         run: |
-          (cd dist && sha256sum medal-* > SHA256SUMS.txt)
+          (cd dist && sha256sum medal-* bubblewrap-* > SHA256SUMS.txt)
           cat <<'EOF' | sed "s|__TAG__|${TAG}|g" > release_notes.md
           ## medal __TAG__
 
@@ -91,9 +123,13 @@ jobs:
           curl -fsSL https://raw.githubusercontent.com/Sunmedalia/medal/main/install.sh | MEDAL_VERSION=__TAG__ sh
           ```
 
+          Linux x64 会自动安装零依赖静态沙箱 `medal-bwrap`（无需 `apt`）；macOS 直接使用系统内建 Seatbelt（`/usr/bin/sandbox-exec`），无需额外下载。
+
           ### 发布产物与校验
 
           - `medal-__TAG__-x86_64-unknown-linux-gnu` (Linux x86_64)
+          - `medal-bwrap-__TAG__-x86_64-unknown-linux-musl` (Linux x86_64 静态 Bubblewrap 沙箱，LGPL-2.0-or-later)
+          - `bubblewrap-0.11.0.tar.xz` (`medal-bwrap` 对应上游源码归档)
           - `medal-__TAG__-aarch64-apple-darwin` (macOS Apple Silicon)
           - `SHA256SUMS.txt`（`sha256sum -c SHA256SUMS.txt`）
 
@@ -102,7 +138,7 @@ jobs:
           - **严格六边形分层内核**（Rust Edition 2024，全工作空间 `#![forbid(unsafe_code)]`）
           - **Event-Sourced DAG 会话树**，支持崩溃恢复、任意节点 `/fork` 与 `/rewind`、自动上下文压缩投影
           - **三大 LLM 线协议**（Anthropic 2026-10-21 / OpenAI Responses / OpenAI Chat & DeepSeek）+ `models.dev` 同步
-          - **双平台 OS 沙箱**（macOS Seatbelt / Linux Bubblewrap）+ 分级安全策略链
+          - **双平台 OS 沙箱**（macOS 内建 Seatbelt / Linux 托管静态 Bubblewrap）+ 分级安全策略链
           - **原生滚动 Inline-TUI**，支持流式 Markdown/Diff、审批分页预览、`Ctrl+O` 全屏详情、`@path` / `!shell` 与 25 个斜杠命令
           EOF
       - name: Create or update GitHub Release
