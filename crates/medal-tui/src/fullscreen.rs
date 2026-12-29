@@ -1,4 +1,4 @@
-//! 交互式全屏工作区（`/fullscreen`）：顶栏 + 缓存可滚动对话区 + 垂直滚动条 + 统一底部停靠区。
+//! 交互式全屏工作区（`/fullscreen`）：缓存可滚动对话区 + 垂直滚动条 + 统一底部停靠区。
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -14,10 +14,7 @@ use crate::widgets::{
     push_streaming_thinking_lines, push_streaming_tools_lines, render_active_area,
     render_status_strip,
 };
-use crate::wrap::{
-    compact_model_display_with_threshold, display_width, truncate_line_to_width,
-    truncate_str_to_width, wrap_line,
-};
+use crate::wrap::{truncate_line_to_width, truncate_str_to_width, wrap_line};
 
 #[derive(Debug, Clone)]
 struct TranscriptLineCache {
@@ -44,7 +41,7 @@ struct StreamingMarkdownCache {
 pub struct FullscreenState {
     /// 当前对话区顶部滚动偏移（Visual Line 下标）。
     pub scroll: usize,
-    /// 是否自动贴底跟随最新输出（`LIVE` 模式）。
+    /// 是否自动贴底跟随最新输出。
     pub follow_tail: bool,
     /// 上一次渲染的总视觉行数。
     pub last_total_lines: usize,
@@ -82,7 +79,7 @@ impl FullscreenState {
         self.follow_tail = false;
     }
 
-    /// 向下滚动指定行数；抵达末尾时自动恢复 `LIVE` 贴底。
+    /// 向下滚动指定行数；抵达末尾时自动恢复贴底跟随。
     pub fn scroll_down(&mut self, lines: usize) {
         let max_s = self.last_total_lines.saturating_sub(self.last_pane_height);
         self.scroll = self.scroll.saturating_add(lines).min(max_s);
@@ -257,9 +254,9 @@ pub fn render_fullscreen_workspace(
     );
 
     let max_dock_h = if state.overlay.is_some() {
-        area.height.saturating_sub(1).max(1)
+        area.height.max(1)
     } else {
-        area.height.saturating_sub(3).max(2)
+        area.height.saturating_sub(2).max(2)
     };
     let max_active_h = max_dock_h
         .saturating_sub(sb_h)
@@ -282,11 +279,11 @@ pub fn render_fullscreen_workspace(
     };
 
     let dock_h = status_h.saturating_add(active_h).saturating_add(sb_h);
-    let pane_h = area.height.saturating_sub(1).saturating_sub(dock_h);
+    let pane_h = area.height.saturating_sub(dock_h);
 
-    render_history_and_header(state, area, pane_h, buf);
+    render_history_pane(state, area, pane_h, buf);
 
-    let mut dock_y = area.y.saturating_add(1).saturating_add(pane_h);
+    let mut dock_y = area.y.saturating_add(pane_h);
     if status_h > 0 {
         render_status_strip(state, Rect::new(area.x, dock_y, area.width, 1), buf);
         dock_y = dock_y.saturating_add(1);
@@ -309,7 +306,7 @@ pub fn render_fullscreen_workspace(
     cursor
 }
 
-fn render_history_and_header(state: &mut TuiState, area: Rect, pane_h: u16, buf: &mut Buffer) {
+fn render_history_pane(state: &mut TuiState, area: Rect, pane_h: u16, buf: &mut Buffer) {
     let has_sb = area.width > 12;
     let body_w = if has_sb {
         area.width.saturating_sub(1)
@@ -360,7 +357,7 @@ fn render_history_and_header(state: &mut TuiState, area: Rect, pane_h: u16, buf:
         requested.min(max_scroll)
     };
     if pane_h > 0 {
-        let pane_rect = Rect::new(area.x, area.y.saturating_add(1), area.width, pane_h);
+        let pane_rect = Rect::new(area.x, area.y, area.width, pane_h);
         render_transcript_pane(
             (history, &tail),
             scroll,
@@ -375,12 +372,6 @@ fn render_history_and_header(state: &mut TuiState, area: Rect, pane_h: u16, buf:
     state.fullscreen.last_pane_height = pane_rows;
     state.fullscreen.scroll = scroll;
     state.fullscreen.follow_tail = scroll == max_scroll;
-    render_top_header_bar(
-        state,
-        Rect::new(area.x, area.y, area.width, 1),
-        max_scroll,
-        buf,
-    );
 }
 
 pub(crate) fn status_bar_view_from_state(state: &TuiState) -> StatusBarView<'_> {
@@ -403,69 +394,6 @@ pub(crate) fn status_bar_view_from_state(state: &TuiState) -> StatusBarView<'_> 
         ctrl_c_armed: state.ctrl_c_armed(),
         esc_armed: state.esc_armed(),
     }
-}
-
-fn render_top_header_bar(state: &TuiState, area: Rect, max_scroll: usize, buf: &mut Buffer) {
-    let theme = &state.theme;
-    let w = usize::from(area.width);
-    let git_tag = state
-        .session
-        .git_branch
-        .as_deref()
-        .map_or_else(String::new, |b| format!(" ({b})"));
-    let ready_dot = if state.session.provider_ready {
-        ("●", theme.badge_ok)
-    } else {
-        ("○", theme.badge_warn)
-    };
-
-    let right_text = if state.fullscreen.follow_tail || max_scroll == 0 {
-        " LIVE · /fs exit ".to_owned()
-    } else {
-        let pct = state.fullscreen.scroll.saturating_mul(100) / max_scroll.max(1);
-        format!(" ↑ {pct}% · Alt+End follow · /fs exit ")
-    };
-    let right_w = display_width(&right_text);
-    let left_budget = w.saturating_sub(right_w.saturating_add(1));
-
-    let mut left_spans = vec![
-        Span::styled(" ◆ medal ", theme.brand),
-        Span::styled(format!("v{}", state.config.version), theme.dim),
-        Span::styled(
-            format!(" · {}{git_tag} · ", state.config.workspace_name),
-            theme.dim,
-        ),
-        Span::styled(ready_dot.0, ready_dot.1),
-    ];
-    let prefix_w: usize = left_spans
-        .iter()
-        .map(|s| display_width(s.content.as_ref()))
-        .sum();
-    let model_budget = left_budget.saturating_sub(prefix_w.saturating_add(1));
-    let model_label =
-        compact_model_display_with_threshold(&state.session.model_id, 28, model_budget);
-    if !model_label.is_empty() {
-        left_spans.push(Span::styled(format!(" {model_label}"), theme.normal));
-    }
-
-    let mut line = truncate_line_to_width(
-        &Line::from(left_spans),
-        u16::try_from(left_budget).unwrap_or(0),
-    );
-    let pad = w.saturating_sub(line.width().saturating_add(right_w));
-    if pad > 0 {
-        line.spans.push(Span::styled(" ".repeat(pad), theme.dim));
-    }
-    let right_style = if state.fullscreen.follow_tail {
-        theme.badge_ok
-    } else {
-        theme.warn
-    };
-    line.spans.push(Span::styled(
-        truncate_str_to_width(&right_text, w),
-        right_style,
-    ));
-    truncate_line_to_width(&line, area.width).render(area, buf);
 }
 
 fn render_transcript_pane(
@@ -526,7 +454,7 @@ mod tests {
     use medal_protocol::{AgentEvent, PolicyMode, SessionId, TokenUsage, TurnId};
     use medal_provider::WireProtocol;
 
-    fn fullscreen_test_state(use_color: bool) -> TuiState {
+    fn fullscreen_test_state_with(use_color: bool, git_branch: Option<&str>) -> TuiState {
         let cfg = TuiConfig {
             version: "0.0.2".to_owned(),
             workspace_name: "medal".to_owned(),
@@ -560,15 +488,19 @@ mod tests {
             cumulative_usage: TokenUsage::default(),
             estimated_cost_usd: None,
             pricing: None,
-            git_branch: Some("main".to_owned()),
+            git_branch: git_branch.map(str::to_owned),
         };
         TuiState::new(cfg, sess, Vec::new(), Vec::new(), 80)
     }
 
+    fn fullscreen_test_state(use_color: bool) -> TuiState {
+        fullscreen_test_state_with(use_color, Some("main"))
+    }
+
     fn buf_text(buf: &Buffer, area: Rect) -> String {
-        (0..area.height)
+        (area.y..area.y.saturating_add(area.height))
             .map(|y| {
-                (0..area.width)
+                (area.x..area.x.saturating_add(area.width))
                     .filter_map(|x| buf.cell((x, y)).map(ratatui::buffer::Cell::symbol))
                     .collect::<String>()
             })
@@ -598,11 +530,24 @@ mod tests {
     }
 
     #[test]
-    fn fullscreen_workspace_renders_header_scrollbar_live_tail_and_scrolls() {
+    fn fullscreen_workspace_renders_banner_scrollbar_live_tail_and_scrolls() {
         for color in [true, false] {
             let mut st = fullscreen_test_state(color);
             assert!(st.is_fullscreen());
             assert_eq!(st.take_pending_scrollback(), Vec::new());
+
+            let area = Rect::new(0, 0, 80, 20);
+            let mut idle_buf = Buffer::empty(area);
+            render_fullscreen_workspace(&mut st, area, &mut idle_buf);
+            let top_two = buf_text(&idle_buf, Rect::new(0, 0, 80, 2));
+            assert!(top_two.contains("╲ ╱"), "{top_two}");
+            assert!(top_two.contains("medal"), "{top_two}");
+            assert!(top_two.contains('◉'), "{top_two}");
+            assert!(top_two.contains("main"), "{top_two}");
+            assert!(!top_two.contains("◆ medal"), "{top_two}");
+            assert!(!top_two.contains("LIVE"), "{top_two}");
+            assert!(!top_two.contains("/fs exit"), "{top_two}");
+            assert!(!top_two.contains("claude-sonnet-5-6"), "{top_two}");
 
             for idx in 0..24 {
                 st.transcript.push(TranscriptEntry::AssistantMarkdown {
@@ -623,7 +568,6 @@ mod tests {
                 80,
             );
 
-            let area = Rect::new(0, 0, 80, 20);
             let mut buf = Buffer::empty(area);
             let cursor = render_fullscreen_workspace(&mut st, area, &mut buf);
             assert!(cursor.is_some());
@@ -631,22 +575,34 @@ mod tests {
             assert!(st.fullscreen.last_total_lines > st.fullscreen.last_pane_height);
 
             let bottom_view = buf_text(&buf, area);
-            assert!(bottom_view.contains("medal"));
-            assert!(bottom_view.contains("LIVE"));
             assert!(bottom_view.contains("Streaming live answer..."));
             assert!(bottom_view.contains('┃'));
+            assert!(!bottom_view.contains("LIVE"));
+            assert!(!bottom_view.contains("/fs exit"));
 
-            // Scroll up disables LIVE auto-follow and reveals percentage indicator
+            // Scroll up pauses auto-follow and reveals earlier sections
+            let max_scroll = st
+                .fullscreen
+                .last_total_lines
+                .saturating_sub(st.fullscreen.last_pane_height);
             st.fullscreen.scroll_up(15);
             assert!(!st.fullscreen.follow_tail);
+            assert!(st.fullscreen.scroll < max_scroll);
             let mut scrolled_buf = Buffer::empty(area);
             render_fullscreen_workspace(&mut st, area, &mut scrolled_buf);
             let scrolled_view = buf_text(&scrolled_buf, area);
-            assert!(scrolled_view.contains('%'));
+            assert!(scrolled_view.contains("Section"), "{scrolled_view}");
+            assert!(!scrolled_view.contains("Streaming live answer..."));
 
-            // Jump to top then back to bottom restores LIVE
+            // Jump to top shows 2-line banner at row 0; jump to bottom restores follow_tail
             st.fullscreen.jump_top();
             assert_eq!(st.fullscreen.scroll, 0);
+            let mut top_buf = Buffer::empty(area);
+            render_fullscreen_workspace(&mut st, area, &mut top_buf);
+            let jumped_top = buf_text(&top_buf, Rect::new(0, 0, 80, 2));
+            assert!(jumped_top.contains("╲ ╱"), "{jumped_top}");
+            assert!(jumped_top.contains('◉'), "{jumped_top}");
+
             st.fullscreen.jump_bottom();
             assert!(st.fullscreen.follow_tail);
         }
@@ -750,14 +706,31 @@ mod tests {
     }
 
     #[test]
-    fn header_bar_strips_vendor_prefix_when_model_name_is_long() {
-        let mut st = fullscreen_test_state(false);
+    fn fullscreen_omits_top_header_bar_and_keeps_compacted_model_in_status_bar() {
+        let mut st =
+            fullscreen_test_state_with(false, Some("feat/tui-fullscreen-statusbar-slash-ux"));
         st.session.model_id = "workbuddy-ai/deepseek-v4.1-flash".to_owned();
-        let area = Rect::new(0, 0, 80, 12);
+        let area = Rect::new(0, 0, 100, 12);
         let mut buf = Buffer::empty(area);
         render_fullscreen_workspace(&mut st, area, &mut buf);
-        let header = buf_text(&buf, Rect::new(0, 0, 80, 1));
-        assert!(header.contains("deepseek-v4.1-flash"), "{header}");
-        assert!(!header.contains("workbuddy-ai/"), "{header}");
+
+        let top_two = buf_text(&buf, Rect::new(0, 0, 100, 2));
+        assert!(top_two.contains("╲ ╱"), "{top_two}");
+        assert!(top_two.contains("medal"), "{top_two}");
+        assert!(top_two.contains('◉'), "{top_two}");
+        assert!(
+            top_two.contains("feat/tui-fullscreen-statusbar-slash-ux"),
+            "{top_two}"
+        );
+        assert!(!top_two.contains("◆ medal"), "{top_two}");
+        assert!(!top_two.contains("LIVE"), "{top_two}");
+        assert!(!top_two.contains("/fs exit"), "{top_two}");
+        assert!(!top_two.contains("deepseek-v4.1-flash"), "{top_two}");
+        assert!(!top_two.contains("workbuddy-ai/"), "{top_two}");
+
+        let bottom_row = buf_text(&buf, Rect::new(0, 11, 100, 1));
+        assert!(bottom_row.contains("deepseek-v4.1-flash"), "{bottom_row}");
+        assert!(!bottom_row.contains("workbuddy-ai/"), "{bottom_row}");
+        assert!(!bottom_row.contains("/help"), "{bottom_row}");
     }
 }

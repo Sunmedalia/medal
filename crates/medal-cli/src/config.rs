@@ -1689,6 +1689,17 @@ mod tests {
         assert_eq!(p_sb.context_style, ContextChartStyle::Dots);
         assert!(p_sb.enabled);
 
+        // Legacy [tui.status_bar] containing "help" deserializes cleanly and strips Help
+        let legacy_path = dir.path().join("legacy_help.toml");
+        std::fs::write(
+            &legacy_path,
+            "[tui.status_bar]\nright = [\"context\", \"tokens\", \"cost\", \"help\"]\n",
+        )
+        .unwrap();
+        let legacy = load_toml_file(&legacy_path).unwrap().unwrap();
+        let legacy_sb = legacy.tui.as_ref().unwrap().status_bar.as_ref().unwrap();
+        assert_eq!(legacy_sb.matching_preset(), Some(StatusBarPreset::Balanced));
+
         // CLI `--fullscreen` overrides global `fullscreen = false`
         let auth = AuthStore::new();
         let catalog = ModelCatalog::builtin();

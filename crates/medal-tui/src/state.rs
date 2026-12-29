@@ -2532,7 +2532,7 @@ mod tests {
     }
 
     #[test]
-    fn idle_viewport_shows_only_help_until_slash_and_confirms_quit() {
+    fn idle_viewport_hides_slash_hints_until_slash_and_confirms_quit() {
         let mut state = test_state();
         let _ = state.take_pending_scrollback();
         let mut term = InlineTerminal::new(TestSurface::new(100, 30)).unwrap();
@@ -2545,8 +2545,8 @@ mod tests {
         let idle = (0..desired)
             .map(|y| term.surface().row_text(y))
             .collect::<String>();
-        assert!(idle.contains("/help"));
-        assert_eq!(idle.matches('/').count(), 1);
+        assert!(!idle.contains("/help"));
+        assert_eq!(idle.matches('/').count(), 0);
         state.handle_key(key(KeyCode::Char('/')), 100, 30);
         assert!(state.autocomplete.visible);
         assert!(
@@ -3005,10 +3005,8 @@ mod tests {
         let composer = term.surface().row_text(desired - 2);
         let footer = term.surface().row_text(desired - 1);
         assert!(composer.contains("Press Enter to connect"), "{composer}");
-        assert!(
-            footer.contains("No API key") && footer.contains("/help"),
-            "{footer}"
-        );
+        assert!(footer.contains("No API key"), "{footer}");
+        assert!(!footer.contains("/help"), "{footer}");
         assert!(!footer.contains("/login") && !footer.contains("/doctor"));
         assert_eq!(
             state.handle_key(key(KeyCode::Enter), 96, 20),

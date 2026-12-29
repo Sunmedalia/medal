@@ -404,10 +404,9 @@ impl StatusBarOverlayState {
 
     fn push_item_to_default_slot(&mut self, item: StatusItemKind) {
         let target = match item {
-            StatusItemKind::Context
-            | StatusItemKind::Tokens
-            | StatusItemKind::Cost
-            | StatusItemKind::Help => SlotPos::Right1,
+            StatusItemKind::Context | StatusItemKind::Tokens | StatusItemKind::Cost => {
+                SlotPos::Right1
+            }
             StatusItemKind::Workspace | StatusItemKind::Git | StatusItemKind::Session
                 if self.config.layout == StatusBarLayout::TwoLine =>
             {
@@ -780,6 +779,7 @@ mod tests {
                 .join("\n");
             assert!(text.contains("Customize Status Bar"));
             assert!(text.contains("45%"));
+            assert!(!text.contains("Help Shortcut"));
         }
 
         // 'R' resets to defaults; Esc closes

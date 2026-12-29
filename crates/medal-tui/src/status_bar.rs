@@ -98,13 +98,13 @@ pub enum StatusItemKind {
     Session,
     /// 当前画面模式徽标（`INLINE` / `FULL`）。
     ScreenMode,
-    /// `/help` 快捷键提示。
+    /// 已弃用的 `/help` 快捷键提示（仅保留反序列化兼容，不再渲染或展示于配置界面）。
     Help,
 }
 
 impl StatusItemKind {
     /// 全部可配置状态栏模块的稳定清单（供 `/statusbar` 界面枚举与排序）。
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 11] = [
         Self::Mode,
         Self::Sandbox,
         Self::Model,
@@ -116,7 +116,6 @@ impl StatusItemKind {
         Self::Git,
         Self::Session,
         Self::ScreenMode,
-        Self::Help,
     ];
 
     /// 返回面向配置界面的可读名称。
@@ -174,6 +173,15 @@ impl StatusBarPreset {
     }
 }
 
+fn deserialize_status_items<'de, D>(deserializer: D) -> Result<Vec<StatusItemKind>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut items = Vec::<StatusItemKind>::deserialize(deserializer)?;
+    items.retain(|&k| k != StatusItemKind::Help);
+    Ok(items)
+}
+
 /// 底部状态栏完整用户配置（可序列化至 `~/.medal/config.toml` `[tui.status_bar]`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -183,12 +191,16 @@ pub struct StatusBarConfig {
     /// 单行或双行布局。
     pub layout: StatusBarLayout,
     /// 第一行左侧模块列表（按渲染顺序）。
+    #[serde(deserialize_with = "deserialize_status_items")]
     pub left: Vec<StatusItemKind>,
     /// 第一行右侧模块列表（按渲染顺序）。
+    #[serde(deserialize_with = "deserialize_status_items")]
     pub right: Vec<StatusItemKind>,
     /// 第二行左侧模块列表（仅 `TwoLine` 生效）。
+    #[serde(deserialize_with = "deserialize_status_items")]
     pub second_left: Vec<StatusItemKind>,
     /// 第二行右侧模块列表（仅 `TwoLine` 生效）。
+    #[serde(deserialize_with = "deserialize_status_items")]
     pub second_right: Vec<StatusItemKind>,
     /// 上下文窗口占用指示图样式。
     pub context_style: ContextChartStyle,
@@ -225,7 +237,6 @@ impl StatusBarConfig {
                     StatusItemKind::Context,
                     StatusItemKind::Tokens,
                     StatusItemKind::Cost,
-                    StatusItemKind::Help,
                 ],
                 second_left: vec![
                     StatusItemKind::Workspace,
@@ -269,7 +280,7 @@ impl StatusBarConfig {
                 enabled: true,
                 layout: StatusBarLayout::SingleLine,
                 left: vec![StatusItemKind::Mode, StatusItemKind::Model],
-                right: vec![StatusItemKind::Context, StatusItemKind::Help],
+                right: vec![StatusItemKind::Context],
                 second_left: vec![StatusItemKind::Workspace, StatusItemKind::Git],
                 second_right: vec![StatusItemKind::ScreenMode],
                 context_style: ContextChartStyle::Ring,
@@ -290,7 +301,6 @@ impl StatusBarConfig {
                     StatusItemKind::Context,
                     StatusItemKind::Tokens,
                     StatusItemKind::Cost,
-                    StatusItemKind::Help,
                 ],
                 second_left: vec![
                     StatusItemKind::Workspace,
@@ -734,12 +744,10 @@ fn format_status_item(
             format!("⌂ {}", truncate_str_to_width(view.workspace_name, 18)),
             theme.dim,
         )]),
-        StatusItemKind::Git => view.git_branch.filter(|b| !b.is_empty()).map(|b| {
-            vec![Span::styled(
-                format!("⎇ {}", truncate_str_to_width(b, 18)),
-                theme.dim,
-            )]
-        }),
+        StatusItemKind::Git => view
+            .git_branch
+            .filter(|b| !b.is_empty())
+            .map(|b| vec![Span::styled(format!("⎇ {b}"), theme.dim)]),
         StatusItemKind::Session => {
             let s = view.session_id.to_string();
             Some(vec![Span::styled(
@@ -755,7 +763,7 @@ fn format_status_item(
             };
             Some(vec![Span::styled(lbl, st)])
         }
-        StatusItemKind::Help => Some(vec![Span::styled("/help", theme.dim)]),
+        StatusItemKind::Help => None,
     }
 }
 
@@ -1176,7 +1184,7 @@ mod tests {
             right: vec![
                 StatusItemKind::Context,
                 StatusItemKind::Cost,
-                StatusItemKind::Help,
+                StatusItemKind::ScreenMode,
             ],
             ..StatusBarConfig::default()
         };
@@ -1185,22 +1193,45 @@ mod tests {
         let row = &render_row_text(&cfg, &view, 32, 1, false)[0];
         assert!(row.contains("medal"), "{row}");
         assert!(row.contains("42%"), "{row}");
-        assert!(!row.contains("? help"), "{row}");
+        assert!(!row.contains("INLINE"), "{row}");
         assert!(!row.contains("inf"), "{row}");
     }
 
     #[test]
-    fn high_cache_hit_token_bar_preserves_nonzero_uncached_and_balanced_has_single_help() {
-        let balanced = StatusBarConfig::from_preset(StatusBarPreset::Balanced);
-        let help_count = balanced
-            .left
-            .iter()
-            .chain(balanced.right.iter())
-            .chain(balanced.second_left.iter())
-            .chain(balanced.second_right.iter())
-            .filter(|&&k| k == StatusItemKind::Help)
-            .count();
-        assert_eq!(help_count, 1);
+    fn high_cache_hit_token_bar_preserves_nonzero_uncached_and_help_is_omitted() {
+        assert!(!StatusItemKind::ALL.contains(&StatusItemKind::Help));
+        for preset in [
+            StatusBarPreset::Balanced,
+            StatusBarPreset::Rich,
+            StatusBarPreset::Minimal,
+            StatusBarPreset::Compact,
+        ] {
+            let cfg = StatusBarConfig::from_preset(preset);
+            assert!(
+                !cfg.left
+                    .iter()
+                    .chain(cfg.right.iter())
+                    .chain(cfg.second_left.iter())
+                    .chain(cfg.second_right.iter())
+                    .any(|&k| k == StatusItemKind::Help)
+            );
+        }
+
+        let legacy_json = r#"{
+            "right": ["context", "tokens", "cost", "help"]
+        }"#;
+        let parsed: StatusBarConfig = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.matching_preset(), Some(StatusBarPreset::Balanced));
+        let view = test_view();
+        let parsed_row = &render_row_text(&parsed, &view, 100, 1, false)[0];
+        assert!(!parsed_row.contains("/help"), "{parsed_row}");
+
+        let explicit_help = StatusBarConfig {
+            right: vec![StatusItemKind::Help],
+            ..StatusBarConfig::default()
+        };
+        let explicit_row = &render_row_text(&explicit_help, &view, 100, 1, false)[0];
+        assert!(!explicit_row.contains("/help"), "{explicit_row}");
 
         let bar = render_token_stacked_bar(
             TokenUsage {
@@ -1219,6 +1250,42 @@ mod tests {
     }
 
     #[test]
+    fn git_branch_renders_in_full_without_18_char_truncation() {
+        let mut view = test_view();
+        let branch = "feat/tui-fullscreen-statusbar-slash-ux";
+        view.git_branch = Some(branch);
+
+        let single_cfg = StatusBarConfig {
+            left: vec![
+                StatusItemKind::Mode,
+                StatusItemKind::Model,
+                StatusItemKind::Effort,
+                StatusItemKind::Git,
+                StatusItemKind::Workspace,
+            ],
+            right: vec![StatusItemKind::Context],
+            effort_style: EffortChartStyle::Bars,
+            ..StatusBarConfig::default()
+        };
+        let single_row = &render_row_text(&single_cfg, &view, 140, 1, false)[0];
+        assert!(single_row.contains(&format!("⎇ {branch}")), "{single_row}");
+        assert!(single_row.contains("⌂ medal"), "{single_row}");
+        assert!(!single_row.contains("/help"), "{single_row}");
+
+        let rich_cfg = StatusBarConfig::from_preset(StatusBarPreset::Rich);
+        let rich_rows = render_row_text(&rich_cfg, &view, 100, 2, false);
+        assert!(
+            rich_rows[1].contains(&format!("⎇ {branch}")),
+            "{rich_rows:?}"
+        );
+        assert!(rich_rows[1].contains("⌂ medal"), "{rich_rows:?}");
+        assert!(!rich_rows.join("\n").contains("/help"), "{rich_rows:?}");
+
+        let narrow_row = &render_row_text(&single_cfg, &view, 40, 1, false)[0];
+        assert!(display_width(narrow_row) <= 40, "{narrow_row}");
+    }
+
+    #[test]
     fn long_vendor_prefixed_model_strips_vendor_to_preserve_model_and_effort() {
         let cfg = StatusBarConfig::default();
         let mut view = test_view();
@@ -1230,7 +1297,7 @@ mod tests {
         view.model_id = "openai/gpt-6.3-astra";
         view.cumulative_usage = TokenUsage::default();
         view.estimated_cost_usd = None;
-        let mid_row = &render_row_text(&cfg, &view, 64, 1, false)[0];
+        let mid_row = &render_row_text(&cfg, &view, 58, 1, false)[0];
         assert!(mid_row.contains("gpt-6.3-astra"), "{mid_row}");
         assert!(!mid_row.contains("openai/"), "{mid_row}");
         assert!(mid_row.contains("high"), "{mid_row}");
