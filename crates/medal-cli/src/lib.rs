@@ -12,6 +12,7 @@ pub mod error;
 pub mod input;
 pub mod memory;
 pub mod output;
+pub mod prompt;
 pub mod render;
 pub mod repl;
 pub mod tui_bridge;

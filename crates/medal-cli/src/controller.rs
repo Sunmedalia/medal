@@ -33,10 +33,11 @@ use crate::editor::{CompletionSnapshot, SharedCompletionState};
 use crate::error::CliError;
 use crate::memory::{compose_system_prompt, discover_memory_files};
 use crate::output::write_last_message_file;
+use crate::prompt::compose_default_base_prompt;
 use crate::render::CommandSink;
 use crate::wiring::{
-    WiredSession, build_coding_registry_and_compactor, build_policy_engine, build_provider,
-    build_provider_for_interactive, build_sandbox, spawn_wired_session,
+    WiredSession, build_coding_registry_and_compactor_with_spill, build_policy_engine,
+    build_provider, build_provider_for_interactive, build_sandbox_with_spill, spawn_wired_session,
 };
 
 /// 交互会话的统一前端无关控制器。
@@ -203,9 +204,14 @@ impl SessionController {
                 Ok(CommandAction::Continue)
             }
             CommandAction::ReloadMemory => {
-                let count = self.reload_memory();
+                let (count, applied_live) = self.reload_memory().await;
+                let suffix = if applied_live {
+                    "applied to current session"
+                } else {
+                    "will apply to new sessions; /new to start one"
+                };
                 renderer.write_notice(&format!(
-                    "reloaded {count} memory file(s) and {} custom command(s) (applies to new sessions; /new to start one)",
+                    "reloaded {count} memory file(s) and {} custom command(s) ({suffix})",
                     self.registry.custom_command_count()
                 ))?;
                 Ok(CommandAction::Continue)
@@ -383,11 +389,14 @@ impl SessionController {
         renderer: &mut S,
     ) -> Result<(), CliError> {
         next_cfg.policy_mode = self.policy_mode;
+        let spill_path = self.wired.spill_dir_path();
         let provider = build_provider(&next_cfg)?;
-        let sandbox = build_sandbox(&next_cfg)?;
+        let sandbox = build_sandbox_with_spill(&next_cfg, spill_path)?;
         let policy = build_policy_engine(&next_cfg);
-        let (registry, compactor) =
-            build_coding_registry_and_compactor(&next_cfg, &provider, &sandbox, &policy).await?;
+        let (registry, compactor) = build_coding_registry_and_compactor_with_spill(
+            &next_cfg, &provider, &sandbox, &policy, spill_path,
+        )
+        .await?;
 
         self.wired
             .handle
@@ -464,11 +473,14 @@ impl SessionController {
         renderer: &mut S,
     ) -> Result<bool, CliError> {
         next_cfg.policy_mode = self.policy_mode;
+        let spill_path = self.wired.spill_dir_path();
         let (provider, ready) = build_provider_for_interactive(&next_cfg)?;
-        let sandbox = build_sandbox(&next_cfg)?;
+        let sandbox = build_sandbox_with_spill(&next_cfg, spill_path)?;
         let policy = build_policy_engine(&next_cfg);
-        let (registry, compactor) =
-            build_coding_registry_and_compactor(&next_cfg, &provider, &sandbox, &policy).await?;
+        let (registry, compactor) = build_coding_registry_and_compactor_with_spill(
+            &next_cfg, &provider, &sandbox, &policy, spill_path,
+        )
+        .await?;
 
         let model_changed = next_cfg.catalog_entry.model_id != self.cfg.model_id;
         self.wired
@@ -513,11 +525,14 @@ impl SessionController {
         {
             return Err(CliError::Config("sandbox is locked by CLI options".into()));
         }
+        let spill_path = self.wired.spill_dir_path();
         let (provider, ready) = build_provider_for_interactive(&next_cfg)?;
-        let sandbox = build_sandbox(&next_cfg)?;
+        let sandbox = build_sandbox_with_spill(&next_cfg, spill_path)?;
         let policy = build_policy_engine(&next_cfg);
-        let (registry, compactor) =
-            build_coding_registry_and_compactor(&next_cfg, &provider, &sandbox, &policy).await?;
+        let (registry, compactor) = build_coding_registry_and_compactor_with_spill(
+            &next_cfg, &provider, &sandbox, &policy, spill_path,
+        )
+        .await?;
 
         self.wired
             .handle
@@ -928,6 +943,7 @@ impl SessionController {
                 self.reconfigure_live(next).await?;
                 glob.sandbox = Some(enabled);
                 self.save_setting(key, None, &glob)?;
+                self.refresh_default_prompt_live().await;
                 format!("Saved sandbox = {enabled}")
             }
             "load_project_memory" => {
@@ -935,7 +951,7 @@ impl SessionController {
                 glob.load_project_memory = Some(enabled);
                 self.save_setting(key, None, &glob)?;
                 self.cfg.load_project_memory = enabled;
-                let count = self.reload_memory();
+                let (count, _) = self.reload_memory().await;
                 format!("Saved load_project_memory = {enabled} ({count} file(s))")
             }
             "fullscreen" | "mouse_scroll" | "markdown_line_numbers" => {
@@ -1146,7 +1162,7 @@ impl SessionController {
         self.project_cfg = next_proj;
         self.auth_store = auth;
         self.startup_issues = issues;
-        let mem_count = self.reload_memory();
+        let (mem_count, _) = self.reload_memory().await;
         Ok(format!(
             "reloaded config, auth, and {mem_count} memory file(s) (trust_project={next_trust})"
         ))
@@ -1451,23 +1467,54 @@ impl SessionController {
         Ok(())
     }
 
-    /// 从磁盘重新加载记忆文件与自定义 Markdown 命令，并返回最新加载的文件数量。
-    pub fn reload_memory(&mut self) -> usize {
+    /// 从磁盘重新加载记忆文件与自定义 Markdown 命令，并在会话空闲时立即热更新系统提示词。
+    ///
+    /// 返回 `(加载的记忆文件数, 是否已实时应用到当前会话)`。
+    pub async fn reload_memory(&mut self) -> (usize, bool) {
         if self.cfg.load_project_memory {
             self.cfg.memory_files =
                 discover_memory_files(&self.cfg.medal_home, &self.cfg.workspace_root);
         } else {
             self.cfg.memory_files.clear();
         }
+        if self.cfg.using_default_system_prompt {
+            self.cfg.base_system_prompt =
+                compose_default_base_prompt(&self.cfg.workspace_root, self.cfg.sandbox_enabled);
+        }
         self.cfg.system_prompt = compose_system_prompt(
             &self.cfg.base_system_prompt,
             self.cfg.append_system_prompt.as_deref(),
             &self.cfg.memory_files,
         );
+        let applied_live = self
+            .wired
+            .handle
+            .update_system_prompt(self.cfg.system_prompt.clone())
+            .await
+            .is_ok();
         let custom_cmds = discover_custom_commands(&self.cfg.medal_home, &self.cfg.workspace_root);
         self.registry = SlashCommandRegistry::build(custom_cmds);
         self.refresh_completion_snapshot();
-        self.cfg.memory_files.len()
+        (self.cfg.memory_files.len(), applied_live)
+    }
+
+    /// 沙箱开关等环境元信息变更后，若仍在使用内置默认提示词则实时同步 `<workspace_context>`。
+    async fn refresh_default_prompt_live(&mut self) {
+        if !self.cfg.using_default_system_prompt {
+            return;
+        }
+        self.cfg.base_system_prompt =
+            compose_default_base_prompt(&self.cfg.workspace_root, self.cfg.sandbox_enabled);
+        self.cfg.system_prompt = compose_system_prompt(
+            &self.cfg.base_system_prompt,
+            self.cfg.append_system_prompt.as_deref(),
+            &self.cfg.memory_files,
+        );
+        let _ = self
+            .wired
+            .handle
+            .update_system_prompt(self.cfg.system_prompt.clone())
+            .await;
     }
 
     fn refresh_completion_snapshot(&self) {

@@ -1487,6 +1487,18 @@ fn build_approval_preview_lines(
         return out;
     }
 
+    if req.tool_name == "multi_edit"
+        && let Some(preview) = build_multi_edit_preview_lines(&req.input, cols, theme)
+    {
+        return preview;
+    }
+
+    if req.tool_name == "write_file"
+        && let Some(preview) = build_write_file_preview_lines(&req.input, cols, theme)
+    {
+        return preview;
+    }
+
     if req.tool_name == "shell_exec"
         && let Some(cmd) = req.input.get("command").and_then(Value::as_str)
     {
@@ -1535,6 +1547,70 @@ fn build_approval_preview_lines(
         ));
     }
     out
+}
+
+fn build_multi_edit_preview_lines(
+    input: &Value,
+    cols: u16,
+    theme: &ThemePalette,
+) -> Option<Vec<Line<'static>>> {
+    let path = input.get("path").and_then(Value::as_str)?;
+    let edits = input.get("edits").and_then(Value::as_array)?;
+    let mut out = Vec::new();
+    for (idx, edit) in edits.iter().enumerate() {
+        let (Some(old), Some(new)) = (
+            edit.get("old_text").and_then(Value::as_str),
+            edit.get("new_text").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        let label = format!("{path} [edit #{}/{}]", idx + 1, edits.len());
+        for mut line in build_edit_preview_diff(&label, old, new, None, theme) {
+            for span in &mut line.spans {
+                if span.content.chars().any(is_untrusted_terminal_char) {
+                    span.content = escape_untrusted_text(span.content.as_ref()).into();
+                }
+            }
+            out.extend(wrap_line(&line, cols, None, None));
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn build_write_file_preview_lines(
+    input: &Value,
+    cols: u16,
+    theme: &ThemePalette,
+) -> Option<Vec<Line<'static>>> {
+    let path = input.get("path").and_then(Value::as_str)?;
+    let content = input.get("content").and_then(Value::as_str)?;
+    let total_lines = content.lines().count();
+    let mut out = wrap_line(
+        &Line::styled(
+            format!(
+                "+++ {} ({} bytes, {} lines)",
+                escape_untrusted_text(path),
+                content.len(),
+                total_lines
+            ),
+            theme.diff_header,
+        ),
+        cols,
+        None,
+        None,
+    );
+    for (idx, raw) in content.lines().take(80).enumerate() {
+        let safe = escape_untrusted_text(raw);
+        let line = Line::styled(format!("  +{:>3} | {safe}", idx + 1), theme.diff_add);
+        out.extend(wrap_line(&line, cols, None, None));
+    }
+    if total_lines > 80 {
+        out.push(Line::styled(
+            format!("  … +{} more line(s)", total_lines - 80),
+            theme.dim,
+        ));
+    }
+    Some(out)
 }
 
 /// 通用模糊搜索选择器状态（驱动 Model Picker / Session Picker / Rewind Picker）。

@@ -244,11 +244,27 @@ pub fn format_tool_header(tool_name: &str, input: Option<&Value>) -> String {
                 _ => format!("Read({path})"),
             }
         }
+        "list_dir" => {
+            let path = str_field("path").unwrap_or(".");
+            format!("List({path})")
+        }
         "edit_file" => format!("Edit({})", str_field("path").unwrap_or("?")),
+        "multi_edit" => {
+            let path = str_field("path").unwrap_or("?");
+            let count = val
+                .get("edits")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            if count > 0 {
+                format!("MultiEdit({path} · {count} edits)")
+            } else {
+                format!("MultiEdit({path})")
+            }
+        }
         "write_file" => format!("Write({})", str_field("path").unwrap_or("?")),
         "glob" => {
             let pat = str_field("pattern").unwrap_or("*");
-            match str_field("path") {
+            match str_field("base_dir").or_else(|| str_field("path")) {
                 Some(p) if p != "." => format!("Glob({pat} in {p})"),
                 _ => format!("Glob({pat})"),
             }
@@ -560,7 +576,7 @@ fn render_tool_execution(
     let err_or_dim = if is_error { theme.error } else { theme.dim };
 
     if let Some(full) = full_output {
-        if tool_name == "edit_file" || looks_like_unified_diff(full) {
+        if matches!(tool_name, "edit_file" | "multi_edit") || looks_like_unified_diff(full) {
             let limit = (!expand_details).then_some(MAX_INLINE_DIFF_LINES);
             out.extend(render_unified_diff(full, limit, theme));
             return;

@@ -927,12 +927,17 @@ pub(crate) async fn handle_doctor_repair(ctx: &mut BridgeCtx, repair_id: &str) {
         return;
     }
     if repair_id == "reload_memory" {
-        let count = ctx.ctrl.reload_memory();
+        let (count, applied_live) = ctx.ctrl.reload_memory().await;
         refresh_all_ui_snapshots(ctx, None).await;
+        let msg = if applied_live {
+            format!("Reloaded {count} memory file(s) (applied live)")
+        } else {
+            format!("Reloaded {count} memory file(s)")
+        };
         ctx.state.apply_tui_event(
             TuiEvent::DoctorUpdated {
                 checks: build_doctor_items(&ctx.ctrl),
-                status_msg: Some((format!("Reloaded {count} memory file(s)"), false)),
+                status_msg: Some((msg, false)),
             },
             width,
         );

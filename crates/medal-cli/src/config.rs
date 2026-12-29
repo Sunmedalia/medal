@@ -17,11 +17,8 @@ use crate::catalog_cache::{default_catalog_cache_path, default_medal_home, defau
 use crate::cli::{Cli, SandboxModeArg};
 use crate::error::CliError;
 use crate::memory::{MemoryFile, compose_system_prompt, discover_memory_files};
-
-/// Default Coding Agent 系统提示词（刻意保持短小且字节级稳定，以最大化命中 Prompt Cache）。
-pub const DEFAULT_SYSTEM_PROMPT: &str = "\
-You are medal, a meticulous software engineering agent working inside a sandboxed repository workspace.
-Inspect relevant files before modifying code, make focused edits, verify changes with tests or checks when applicable, and report only directly observed file paths, symbols, and command results.";
+pub use crate::prompt::DEFAULT_SYSTEM_PROMPT;
+use crate::prompt::compose_default_base_prompt;
 
 /// 全局（`~/.medal/config.toml`）与工作区级（`<workspace>/.medal.toml`）共享的 TOML 配置文件结构。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -267,6 +264,8 @@ pub struct ResolvedConfig {
     pub memory_files: Vec<MemoryFile>,
     /// 拼接记忆文件之前的基础系统提示词（便于 `/memory reload` 重装）。
     pub base_system_prompt: String,
+    /// 当前是否使用内置默认系统提示词（未显式覆盖 `--system-prompt` 或配置文件 `system_prompt`）。
+    pub using_default_system_prompt: bool,
     /// 仅恢复已有会话时生效，不改写原会话。
     pub resume_prompt: ResumePrompt,
     /// 附加系统提示词（如有）。
@@ -567,26 +566,17 @@ pub fn resolve_config_with_auth(
     let security = SecurityOverrides::from_cli(cli);
     let (policy_mode, policy_rules) = security.policy(&proj, &glob)?;
 
-    let (
-        load_project_memory,
-        memory_files,
-        base_system_prompt,
-        append_system_prompt,
-        system_prompt,
-    ) = resolve_system_prompt_and_memory(cli, &proj, &glob, &medal_home, &workspace_root);
+    let sandbox_enabled = security.sandbox_enabled(&proj, &glob);
+    let prompt_mem = resolve_system_prompt_and_memory(
+        cli,
+        &proj,
+        &glob,
+        &medal_home,
+        &workspace_root,
+        sandbox_enabled,
+    );
 
-    let cap_max_out = u32::try_from(
-        catalog_entry
-            .capabilities
-            .max_output_tokens
-            .min(u64::from(u32::MAX)),
-    )
-    .unwrap_or(16_384);
-    let max_tokens = proj
-        .max_tokens
-        .or(glob.max_tokens)
-        .unwrap_or_else(|| cap_max_out.min(16_384))
-        .clamp(128, cap_max_out.max(128));
+    let max_tokens = resolve_max_tokens(&catalog_entry, &proj, &glob);
 
     let max_turn_steps = cli
         .max_turns
@@ -594,7 +584,6 @@ pub fn resolve_config_with_auth(
         .or(glob.max_turn_steps)
         .unwrap_or(32)
         .max(1);
-    let sandbox_enabled = security.sandbox_enabled(&proj, &glob);
     let tui = TuiPreferences::merge(cli.fullscreen, proj.tui.as_ref(), glob.tui.as_ref());
 
     Ok(ResolvedConfig {
@@ -603,7 +592,7 @@ pub fn resolve_config_with_auth(
         session_dir,
         cache_path,
         explicit_config_path: cli.config.clone(),
-        resume_prompt: if cli.system_prompt.is_some() || !load_project_memory {
+        resume_prompt: if cli.system_prompt.is_some() || !prompt_mem.load_project_memory {
             ResumePrompt::Replace
         } else if cli.append_system_prompt.is_some() {
             ResumePrompt::Append
@@ -615,10 +604,11 @@ pub fn resolve_config_with_auth(
         read_only: matches!(cli.sandbox, Some(SandboxModeArg::ReadOnly)),
         security,
         ephemeral: cli.ephemeral,
-        load_project_memory,
-        memory_files,
-        base_system_prompt,
-        append_system_prompt,
+        load_project_memory: prompt_mem.load_project_memory,
+        memory_files: prompt_mem.memory_files,
+        base_system_prompt: prompt_mem.base_system_prompt,
+        using_default_system_prompt: prompt_mem.using_default_system_prompt,
+        append_system_prompt: prompt_mem.append_system_prompt,
         model_id,
         catalog_entry,
         base_url,
@@ -629,13 +619,31 @@ pub fn resolve_config_with_auth(
         cache_ttl,
         policy_mode,
         policy_rules,
-        system_prompt,
+        system_prompt: prompt_mem.system_prompt,
         max_tokens,
         max_turn_steps,
         sandbox_enabled,
         use_color,
         tui,
     })
+}
+
+fn resolve_max_tokens(
+    catalog_entry: &CatalogModelEntry,
+    proj: &FileConfig,
+    glob: &FileConfig,
+) -> u32 {
+    let cap_max_out = u32::try_from(
+        catalog_entry
+            .capabilities
+            .max_output_tokens
+            .min(u64::from(u32::MAX)),
+    )
+    .unwrap_or(16_384);
+    proj.max_tokens
+        .or(glob.max_tokens)
+        .unwrap_or_else(|| cap_max_out.min(16_384))
+        .clamp(128, cap_max_out.max(128))
 }
 
 fn resolve_model_entry(
@@ -864,19 +872,31 @@ fn resolve_endpoint_and_key(
     (base_url, api_key, source)
 }
 
+struct ResolvedPromptMemory {
+    load_project_memory: bool,
+    memory_files: Vec<MemoryFile>,
+    base_system_prompt: String,
+    using_default_system_prompt: bool,
+    append_system_prompt: Option<String>,
+    system_prompt: String,
+}
+
 fn resolve_system_prompt_and_memory(
     cli: &Cli,
     proj: &FileConfig,
     glob: &FileConfig,
     medal_home: &Path,
     workspace_root: &Path,
-) -> (bool, Vec<MemoryFile>, String, Option<String>, String) {
-    let base_system_prompt = cli
+    sandbox_enabled: bool,
+) -> ResolvedPromptMemory {
+    let custom_system_prompt = cli
         .system_prompt
         .clone()
         .or_else(|| proj.system_prompt.clone())
-        .or_else(|| glob.system_prompt.clone())
-        .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.to_owned());
+        .or_else(|| glob.system_prompt.clone());
+    let using_default_system_prompt = custom_system_prompt.is_none();
+    let base_system_prompt = custom_system_prompt
+        .unwrap_or_else(|| compose_default_base_prompt(workspace_root, sandbox_enabled));
     let append_system_prompt = cli
         .append_system_prompt
         .clone()
@@ -897,13 +917,14 @@ fn resolve_system_prompt_and_memory(
         append_system_prompt.as_deref(),
         &memory_files,
     );
-    (
+    ResolvedPromptMemory {
         load_project_memory,
         memory_files,
         base_system_prompt,
+        using_default_system_prompt,
         append_system_prompt,
         system_prompt,
-    )
+    }
 }
 
 /// 在运行时基于现有会话配置解析 `/model` 切换目标（支持 `<model>` 与 `<provider>/<model>`）。

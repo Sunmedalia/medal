@@ -276,6 +276,10 @@ enum ActorMessage {
         spec: Box<RuntimeReconfigSpec>,
         reply: oneshot::Sender<Result<(), CoreError>>,
     },
+    UpdateSystemPrompt {
+        system_prompt: String,
+        reply: oneshot::Sender<Result<(), CoreError>>,
+    },
     Snapshot {
         reply: oneshot::Sender<Result<SessionSnapshot, CoreError>>,
     },
@@ -394,6 +398,24 @@ impl SessionHandle {
             })?;
         rx.await.map_err(|_| CoreError::Config {
             message: "session runtime terminated before acknowledging reconfiguration".to_owned(),
+        })?
+    }
+
+    /// 在空闲时热更新当前会话的系统提示词（用于 `/memory reload` 或 `/settings load_project_memory` 立即生效）。
+    pub async fn update_system_prompt(&self, system_prompt: String) -> Result<(), CoreError> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ActorMessage::UpdateSystemPrompt {
+                system_prompt,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| CoreError::Config {
+                message: "session runtime channel is closed".to_owned(),
+            })?;
+        rx.await.map_err(|_| CoreError::Config {
+            message: "session runtime terminated before acknowledging system prompt update"
+                .to_owned(),
         })?
     }
 
@@ -664,6 +686,13 @@ impl SessionActor {
                         }
                         Some(ActorMessage::Reconfigure { spec, reply }) => {
                             let res = self.handle_reconfigure(*spec).await;
+                            let _ = reply.send(res);
+                        }
+                        Some(ActorMessage::UpdateSystemPrompt {
+                            system_prompt,
+                            reply,
+                        }) => {
+                            let res = self.handle_update_system_prompt(system_prompt);
                             let _ = reply.send(res);
                         }
                         Some(ActorMessage::Snapshot { reply }) => {
@@ -1069,12 +1098,28 @@ impl SessionActor {
         Ok(())
     }
 
+    fn handle_update_system_prompt(&mut self, system_prompt: String) -> Result<(), CoreError> {
+        if self.active_task.is_some() {
+            return Err(CoreError::Config {
+                message: "cannot update system prompt while a task is active".to_owned(),
+            });
+        }
+        self.config.system_prompt.clone_from(&system_prompt);
+        self.config.projection.system_prompt_override = Some(system_prompt);
+        // 调用方已传入完整组合后的系统提示词（含 append_system_prompt 与 memory），
+        // 清空残留 suffix 避免恢复会话（ResumePrompt::Append）重载记忆时重复拼接。
+        self.config.projection.system_prompt_suffix = None;
+        Ok(())
+    }
+
     async fn build_snapshot(&self) -> Result<SessionSnapshot, CoreError> {
         let (policy_mode, session_approved_tools) = {
             let guard = self.policy.read().await;
             (guard.mode(), guard.session_approved_tools().clone())
         };
         let tools = self.deps.registry.specs();
+        let effective_projection =
+            effective_projection_for_mode(&self.config.projection, policy_mode);
         let snapshot = self
             .journal
             .with_state(|state| -> Result<SessionSnapshot, CoreError> {
@@ -1083,7 +1128,7 @@ impl SessionActor {
                     &self.deps.registry,
                     &self.config.budget,
                     self.deps.estimator.as_ref(),
-                    &self.config.projection,
+                    &effective_projection,
                 )?;
                 let rewind_points = state.rewind_points()?;
                 Ok(SessionSnapshot {
@@ -1480,6 +1525,8 @@ impl TurnRunner {
     }
 
     async fn project_current(&self) -> Result<crate::context::ProjectedContext, CoreError> {
+        let mode = self.pipeline.policy.read().await.mode();
+        let projection = effective_projection_for_mode(&self.config.projection, mode);
         self.journal
             .with_state(|state| {
                 ContextProjector::project(
@@ -1487,7 +1534,7 @@ impl TurnRunner {
                     &self.pipeline.registry,
                     &self.config.budget,
                     self.estimator.as_ref(),
-                    &self.config.projection,
+                    &projection,
                 )
             })
             .await
@@ -1745,6 +1792,28 @@ struct CompactionPlan {
     entries_to_compact: Vec<SessionEntry>,
     covers_up_to: EntryId,
     original_entry_count: usize,
+}
+
+const PLAN_MODE_SYSTEM_GUIDANCE: &str = "\
+You are currently in read-only Plan mode. Inspect the codebase using read-only tools and present a clear, actionable implementation plan. Do not attempt to modify files or run mutating commands until Plan mode is exited.";
+
+fn effective_projection_for_mode(base: &ProjectionConfig, mode: PolicyMode) -> ProjectionConfig {
+    if mode != PolicyMode::Plan {
+        return base.clone();
+    }
+    let mut cfg = base.clone();
+    let suffix = match cfg
+        .system_prompt_suffix
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(existing) if existing.contains("read-only Plan mode") => existing.to_owned(),
+        Some(existing) => format!("{existing}\n\n{PLAN_MODE_SYSTEM_GUIDANCE}"),
+        None => PLAN_MODE_SYSTEM_GUIDANCE.to_owned(),
+    };
+    cfg.system_prompt_suffix = Some(suffix);
+    cfg
 }
 
 const fn is_conversational(payload: &EntryPayload) -> bool {
@@ -2266,6 +2335,211 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e.payload, EntryPayload::ModelChanged { .. }))
         );
+        let _ = handle.shutdown().await;
+    }
+
+    struct CapturePromptProvider {
+        captured: Arc<Mutex<Vec<String>>>,
+        reply: &'static str,
+    }
+
+    #[async_trait]
+    impl ModelProvider for CapturePromptProvider {
+        fn capabilities(&self) -> ProviderCapabilities {
+            ProviderCapabilities::default()
+        }
+
+        async fn stream(
+            &self,
+            request: ModelRequest,
+        ) -> Result<crate::BoxStream<'static, Result<ModelStreamEvent, ProviderError>>, ProviderError>
+        {
+            self.captured.lock().await.push(request.system_prompt);
+            Ok(Box::pin(futures::stream::iter(vec![
+                Ok(ModelStreamEvent::TextDelta(self.reply.to_owned())),
+                Ok(ModelStreamEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                }),
+            ])))
+        }
+    }
+
+    struct SlowTool {
+        sleep: Duration,
+        override_timeout: Option<Duration>,
+    }
+
+    #[async_trait]
+    impl crate::ports::Tool for SlowTool {
+        fn spec(&self) -> medal_protocol::ToolSpec {
+            medal_protocol::ToolSpec {
+                name: "slow_tool".to_owned(),
+                description: "test slow tool".to_owned(),
+                input_schema: serde_json::json!({"type": "object"}),
+                concurrency: medal_protocol::ConcurrencySafety::ReadOnlyParallel,
+                capability: medal_protocol::CapabilityKind::FsRead,
+            }
+        }
+
+        async fn execute(
+            &self,
+            _ctx: crate::ports::ToolContext,
+            _input: serde_json::Value,
+        ) -> Result<crate::ports::ToolOutput, crate::error::ToolError> {
+            tokio::time::sleep(self.sleep).await;
+            Ok(crate::ports::ToolOutput::text("completed"))
+        }
+
+        fn max_timeout(&self) -> Option<Duration> {
+            self.override_timeout
+        }
+    }
+
+    struct SingleToolCallProvider {
+        called: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl ModelProvider for SingleToolCallProvider {
+        fn capabilities(&self) -> ProviderCapabilities {
+            ProviderCapabilities::default()
+        }
+
+        async fn stream(
+            &self,
+            _request: ModelRequest,
+        ) -> Result<crate::BoxStream<'static, Result<ModelStreamEvent, ProviderError>>, ProviderError>
+        {
+            if self.called.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                Ok(Box::pin(futures::stream::iter(vec![
+                    Ok(ModelStreamEvent::TextDelta("done".to_owned())),
+                    Ok(ModelStreamEvent::Done {
+                        stop_reason: StopReason::EndTurn,
+                    }),
+                ])))
+            } else {
+                Ok(Box::pin(futures::stream::iter(vec![
+                    Ok(ModelStreamEvent::ToolCallStart {
+                        id: ToolCallId::new("call_slow").unwrap(),
+                        name: "slow_tool".to_owned(),
+                    }),
+                    Ok(ModelStreamEvent::ToolCallArgsDelta {
+                        id: ToolCallId::new("call_slow").unwrap(),
+                        delta: "{}".to_owned(),
+                    }),
+                    Ok(ModelStreamEvent::ToolCallEnd {
+                        id: ToolCallId::new("call_slow").unwrap(),
+                    }),
+                    Ok(ModelStreamEvent::Done {
+                        stop_reason: StopReason::ToolUse,
+                    }),
+                ])))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn update_system_prompt_applies_live_and_plan_mode_appends_guidance() {
+        let store = Arc::new(MemStore(Mutex::new(BTreeMap::new())));
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let deps = RuntimeDeps {
+            provider: Arc::new(CapturePromptProvider {
+                captured: Arc::clone(&captured),
+                reply: "ok",
+            }),
+            store: Arc::clone(&store) as Arc<dyn SessionStore>,
+            sandbox: Arc::new(StubSandbox),
+            registry: Arc::new(ToolRegistry::new()),
+            policy: PolicyEngine::safe_defaults(),
+            hooks: Vec::new(),
+            compactor: Arc::new(DeterministicCompactor),
+            estimator: Arc::new(HeuristicTokenEstimator),
+        };
+        let mut cfg = RuntimeConfig::new("model-a", "initial-sys", ".");
+        // 模拟 ResumePrompt::Append 场景，验证 update_system_prompt 不会重复保留旧 suffix
+        cfg.projection.system_prompt_suffix = Some("appended-once".to_owned());
+        let (handle, mut events) = AgentRuntime::spawn_new(cfg, deps).await.unwrap();
+        let _ = events.recv().await;
+
+        handle
+            .update_system_prompt("reloaded-sys\n\nappended-once".to_owned())
+            .await
+            .unwrap();
+        handle.set_policy_mode(PolicyMode::Plan).await.unwrap();
+        let _ = events.recv().await; // PolicyModeChanged
+
+        handle.prompt("plan this").await.unwrap();
+        while let Some(evt) = events.recv().await {
+            if matches!(evt, AgentEvent::TurnCompleted { .. }) {
+                break;
+            }
+        }
+
+        let prompts = captured.lock().await;
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].starts_with("reloaded-sys\n\nappended-once"));
+        assert_eq!(prompts[0].matches("appended-once").count(), 1);
+        assert!(prompts[0].contains("read-only Plan mode"));
+
+        drop(prompts);
+        handle.set_policy_mode(PolicyMode::Standard).await.unwrap();
+        let _ = events.recv().await;
+        handle.prompt("now act").await.unwrap();
+        while let Some(evt) = events.recv().await {
+            if matches!(evt, AgentEvent::TurnCompleted { .. }) {
+                break;
+            }
+        }
+        let prompts = captured.lock().await;
+        assert_eq!(prompts[1], "reloaded-sys\n\nappended-once");
+        let _ = handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn tool_max_timeout_overrides_default_pipeline_timeout() {
+        let store = Arc::new(MemStore(Mutex::new(BTreeMap::new())));
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(SlowTool {
+            sleep: Duration::from_millis(120),
+            override_timeout: Some(Duration::from_secs(2)),
+        }))
+        .unwrap();
+        let deps = RuntimeDeps {
+            provider: Arc::new(SingleToolCallProvider {
+                called: std::sync::atomic::AtomicBool::new(false),
+            }),
+            store,
+            sandbox: Arc::new(StubSandbox),
+            registry: Arc::new(reg),
+            policy: PolicyEngine::safe_defaults(),
+            hooks: Vec::new(),
+            compactor: Arc::new(DeterministicCompactor),
+            estimator: Arc::new(HeuristicTokenEstimator),
+        };
+        let mut cfg = RuntimeConfig::new("model-a", "sys", ".");
+        // 默认超时设为极短 40ms，验证工具声明的 2s 上限可避免被管线提前杀死
+        cfg.default_tool_timeout = Duration::from_millis(40);
+        let (handle, mut events) = AgentRuntime::spawn_new(cfg, deps).await.unwrap();
+        let _ = events.recv().await;
+
+        handle.prompt("run slow").await.unwrap();
+        let mut tool_ok = false;
+        while let Some(evt) = events.recv().await {
+            match evt {
+                AgentEvent::ToolFinished {
+                    is_error,
+                    output_preview,
+                    ..
+                } => {
+                    assert!(!is_error, "expected success, got: {output_preview}");
+                    assert!(output_preview.contains("completed"));
+                    tool_ok = true;
+                }
+                AgentEvent::TurnCompleted { .. } => break,
+                _ => {}
+            }
+        }
+        assert!(tool_ok);
         let _ = handle.shutdown().await;
     }
 }

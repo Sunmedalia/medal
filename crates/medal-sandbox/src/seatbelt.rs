@@ -19,6 +19,8 @@ use crate::path_guard::WorkspacePathGuard;
 pub struct SeatbeltConfig {
     /// 除工作区与 `/dev/null` 外允许写入的额外目录（默认包含 `/tmp` 等系统临时目录）。
     pub extra_writable_paths: Vec<PathBuf>,
+    /// 工作区外允许工具只读访问的额外根目录（如会话工具截断输出落盘目录 `spill_dir`）。
+    pub extra_read_only_paths: Vec<PathBuf>,
     /// 工作区内部强制保持只读的子路径（默认保护 `.git` 目录防止子进程篡改 Git 元数据或 hooks）。
     pub protected_read_only_subpaths: Vec<PathBuf>,
     /// 若设置为 `Some(bool)`，将强制覆盖单次命令请求的网络开关。
@@ -38,6 +40,7 @@ impl Default for SeatbeltConfig {
         }
         Self {
             extra_writable_paths: paths,
+            extra_read_only_paths: Vec::new(),
             protected_read_only_subpaths: vec![PathBuf::from(".git")],
             allow_network_override: None,
         }
@@ -57,7 +60,8 @@ impl SeatbeltSandbox {
         workspace_root: impl AsRef<Path>,
         mut config: SeatbeltConfig,
     ) -> Result<Self, SandboxError> {
-        let guard = WorkspacePathGuard::new(workspace_root)?;
+        let guard = WorkspacePathGuard::new(workspace_root)?
+            .with_read_only_roots(config.extra_read_only_paths.clone());
         // 尽量规范化额外可写目录，避免 `/tmp` -> `/private/tmp` 软链接导致 Seatbelt subpath 不命中
         config.extra_writable_paths = config
             .extra_writable_paths
@@ -77,6 +81,13 @@ impl SeatbeltSandbox {
                 std::fs::canonicalize(&joined).unwrap_or(joined)
             })
             .collect();
+        // 额外只读根目录（如位于系统临时目录下的 spill_dir）同步加入 OS 级只读保护，
+        // 覆盖 extra_writable_paths 中的父级临时目录写权限。
+        for ro_root in guard.extra_read_only_roots() {
+            if !config.protected_read_only_subpaths.contains(ro_root) {
+                config.protected_read_only_subpaths.push(ro_root.clone());
+            }
+        }
         Ok(Self { guard, config })
     }
 
@@ -214,6 +225,43 @@ mod tests {
         assert!(!with_net.contains("(deny network-outbound)"));
         assert!(!with_net.contains("(deny network-inbound)"));
         assert!(!with_net.contains("(deny network-bind)"));
+    }
+
+    #[test]
+    fn extra_read_only_paths_are_carved_out_in_seatbelt_profile() {
+        let ws = tempfile::tempdir().unwrap();
+        let spill = tempfile::tempdir().unwrap();
+        let canon_spill = std::fs::canonicalize(spill.path()).unwrap();
+
+        let sb = SeatbeltSandbox::new(
+            ws.path(),
+            SeatbeltConfig {
+                extra_read_only_paths: vec![spill.path().to_path_buf()],
+                ..SeatbeltConfig::default()
+            },
+        )
+        .unwrap();
+
+        assert!(
+            sb.config()
+                .protected_read_only_subpaths
+                .contains(&canon_spill)
+        );
+        let profile = build_seatbelt_profile(
+            sb.guard.canonical_root(),
+            &sb.config().extra_writable_paths,
+            &sb.config().protected_read_only_subpaths,
+            false,
+        );
+        let allow_pos = profile.find("(allow file-write*").unwrap();
+        let deny_pos = profile.rfind("(deny file-write*").unwrap();
+        let spill_rule = format!(
+            "(subpath \"{}\")",
+            escape_sbpl(&canon_spill.to_string_lossy())
+        );
+        let spill_pos = profile.rfind(&spill_rule).unwrap();
+        assert!(deny_pos > allow_pos);
+        assert!(spill_pos > deny_pos);
     }
 
     #[cfg(target_os = "macos")]
