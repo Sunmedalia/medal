@@ -111,6 +111,37 @@ pub fn wrap_lines(lines: &[Line<'static>], max_width: u16) -> Vec<Line<'static>>
     out
 }
 
+/// 从 `"<vendor>/<model>"` 标识中剥离厂商前缀（仅保留末段 `/` 后的模型名）。
+///
+/// 返回 `(前缀包含斜杠的字符数, 纯模型名)`；无 `/` 或 `/` 后为空白时返回 `None`。
+pub fn strip_model_vendor(model_id: &str) -> Option<(usize, &str)> {
+    let (prefix, model) = model_id.rsplit_once('/')?;
+    if model.trim().is_empty() {
+        return None;
+    }
+    Some((prefix.chars().count().saturating_add(1), model))
+}
+
+/// 当模型全名（含厂商前缀）超过触发阈值或展示预算时，优先去掉厂商前缀再按最大宽度截断。
+pub fn compact_model_display_with_threshold(
+    model_id: &str,
+    strip_threshold: usize,
+    max_width: usize,
+) -> String {
+    let limit = strip_threshold.min(max_width);
+    let candidate = if display_width(model_id) > limit {
+        strip_model_vendor(model_id).map_or(model_id, |(_, model)| model)
+    } else {
+        model_id
+    };
+    truncate_str_to_width(candidate, max_width)
+}
+
+/// 当模型名称超过 `max_width` 时优先去掉厂商前缀，再按最大宽度截断。
+pub fn compact_model_display(model_id: &str, max_width: usize) -> String {
+    compact_model_display_with_threshold(model_id, max_width, max_width)
+}
+
 /// 将单行文本按显示列宽安全截断并在超出时附带省略号。
 pub fn truncate_str_to_width(text: &str, max_width: usize) -> String {
     if display_width(text) <= max_width {
@@ -238,5 +269,28 @@ mod tests {
         let clip_text: String = tab_clip.spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(clip_text, "a    bc…");
         assert!(display_width(&clip_text) <= 8);
+    }
+
+    #[test]
+    fn compacts_long_vendor_prefixed_model_names_cleanly() {
+        assert_eq!(compact_model_display("openai/gpt-5", 26), "openai/gpt-5");
+        assert_eq!(
+            compact_model_display("workbuddy-ai/deepseek-v4.1-flash", 26),
+            "deepseek-v4.1-flash"
+        );
+        assert_eq!(
+            compact_model_display("openrouter/anthropic/claude-opus-4-6", 26),
+            "claude-opus-4-6"
+        );
+        assert_eq!(
+            compact_model_display("anthropic/claude-sonnet-4-5-20250929-thinking", 26),
+            "claude-sonnet-4-5-2025092…"
+        );
+        assert_eq!(compact_model_display("vendor/", 6), "vendo…");
+        assert_eq!(compact_model_display("vendor/   ", 8), "vendor/…");
+        assert_eq!(
+            compact_model_display_with_threshold("claude-sonnet-4-5-20250929-thinking", 28, 60),
+            "claude-sonnet-4-5-20250929-thinking"
+        );
     }
 }

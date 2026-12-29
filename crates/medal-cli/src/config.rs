@@ -72,9 +72,84 @@ pub struct FileConfig {
     /// 附加的声明式权限策略规则（全局规则在先，项目规则追加在后）。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub policy_rules: Vec<PolicyRule>,
+    /// 交互式 TUI 界面、全屏模式与底部状态栏设置（`[tui]` / `[tui.status_bar]`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tui: Option<TuiFileConfig>,
     /// 自定义模型覆盖映射（键为模型 ID，例如 `[models."my-local-qwen"]`）。
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub models: BTreeMap<String, CustomModelConfig>,
+}
+
+/// TOML `[tui]` 配置节（全屏启动、鼠标滚轮滚动、代码块行号与底部状态栏）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TuiFileConfig {
+    /// 是否默认以 `/fullscreen` 交互式全屏工作区启动 TUI。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fullscreen: Option<bool>,
+    /// 全屏模式下是否启用鼠标滚轮滚动（默认 `true`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mouse_scroll: Option<bool>,
+    /// 是否在 Markdown 代码围栏左侧显示行号（默认 `true`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub markdown_line_numbers: Option<bool>,
+    /// 自定义底部状态栏布局与图形图表配置（`[tui.status_bar]`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_bar: Option<medal_tui::StatusBarConfig>,
+}
+
+/// 合并四级来源后的生效 TUI 界面与状态栏偏好设置。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TuiPreferences {
+    /// 是否默认进入 `/fullscreen` 交互式全屏工作区。
+    pub fullscreen: bool,
+    /// 全屏模式下是否启用鼠标滚轮滚动。
+    pub mouse_scroll: bool,
+    /// 是否在代码块左侧显示行号。
+    pub markdown_line_numbers: bool,
+    /// 当前生效的底部状态栏配置。
+    pub status_bar: medal_tui::StatusBarConfig,
+}
+
+impl Default for TuiPreferences {
+    fn default() -> Self {
+        Self {
+            fullscreen: false,
+            mouse_scroll: true,
+            markdown_line_numbers: true,
+            status_bar: medal_tui::StatusBarConfig::default(),
+        }
+    }
+}
+
+impl TuiPreferences {
+    /// 按 `CLI > 项目 .medal.toml > 全局 config.toml > 默认值` 合并 `[tui]` 偏好。
+    pub(crate) fn merge(
+        cli_fullscreen: bool,
+        proj: Option<&TuiFileConfig>,
+        glob: Option<&TuiFileConfig>,
+    ) -> Self {
+        let def = Self::default();
+        Self {
+            fullscreen: cli_fullscreen
+                || proj
+                    .and_then(|t| t.fullscreen)
+                    .or_else(|| glob.and_then(|t| t.fullscreen))
+                    .unwrap_or(def.fullscreen),
+            mouse_scroll: proj
+                .and_then(|t| t.mouse_scroll)
+                .or_else(|| glob.and_then(|t| t.mouse_scroll))
+                .unwrap_or(def.mouse_scroll),
+            markdown_line_numbers: proj
+                .and_then(|t| t.markdown_line_numbers)
+                .or_else(|| glob.and_then(|t| t.markdown_line_numbers))
+                .unwrap_or(def.markdown_line_numbers),
+            status_bar: proj
+                .and_then(|t| t.status_bar.clone())
+                .or_else(|| glob.and_then(|t| t.status_bar.clone()))
+                .unwrap_or(def.status_bar),
+        }
+    }
 }
 
 /// 用户在 TOML 中声明或覆写的自定义模型能力与线协议参数。
@@ -232,6 +307,8 @@ pub struct ResolvedConfig {
     pub sandbox_enabled: bool,
     /// 是否输出 ANSI 彩色样式。
     pub use_color: bool,
+    /// 合并后的 TUI 全屏、滚动、行号与状态栏偏好设置。
+    pub tui: TuiPreferences,
 }
 
 /// 从磁盘读取并解析 TOML 配置文件；当文件不存在时返回 `Ok(None)`。
@@ -278,7 +355,16 @@ pub fn save_toml_file(path: &Path, cfg: &FileConfig) -> Result<(), CliError> {
 pub(crate) fn edit_config_field(
     path: &Path,
     key: &str,
-    model_id: Option<&str>,
+    subkey: Option<&str>,
+    cfg: &FileConfig,
+) -> Result<FileConfig, CliError> {
+    edit_config_fields(path, &[(key, subkey)], cfg)
+}
+
+/// 在单个原子写盘周期内批量更新或移除多个配置字段，避免拆写产生半截状态。
+pub(crate) fn edit_config_fields(
+    path: &Path,
+    edits: &[(&str, Option<&str>)],
     cfg: &FileConfig,
 ) -> Result<FileConfig, CliError> {
     use toml_edit::DocumentMut;
@@ -294,18 +380,34 @@ pub(crate) fn edit_config_field(
         .map_err(|e| CliError::Parse(e.to_string()))?
         .parse::<DocumentMut>()
         .map_err(|e| CliError::Parse(e.to_string()))?;
-    if let Some(id) = model_id {
-        if !doc.contains_key(key) {
-            doc[key] = toml_edit::Item::Table(toml_edit::Table::new());
+    for &(key, subkey) in edits {
+        if let Some(sub) = subkey {
+            let next_val = updated
+                .get(key)
+                .and_then(|item| item.as_table_like())
+                .and_then(|t| t.get(sub))
+                .cloned();
+            match next_val {
+                Some(val) => {
+                    if !doc.contains_key(key) {
+                        doc[key] = toml_edit::Item::Table(toml_edit::Table::new());
+                    }
+                    let table = doc[key].as_table_like_mut().ok_or_else(|| {
+                        CliError::Parse(format!("expected a '{key}' table in {}", path.display()))
+                    })?;
+                    table.insert(sub, val);
+                }
+                None => {
+                    if let Some(table) = doc.get_mut(key).and_then(|i| i.as_table_like_mut()) {
+                        table.remove(sub);
+                    }
+                }
+            }
+        } else if let Some(value) = updated.get(key) {
+            doc[key] = value.clone();
+        } else {
+            doc.remove(key);
         }
-        let table = doc[key]
-            .as_table_like_mut()
-            .ok_or_else(|| CliError::Parse("expected a models table".into()))?;
-        table.insert(id, updated[key][id].clone());
-    } else if let Some(value) = updated.get(key) {
-        doc[key] = value.clone();
-    } else {
-        doc.remove(key);
     }
     let body = doc.to_string();
     let parsed = toml::from_str(&body).map_err(|e| CliError::Parse(e.to_string()))?;
@@ -447,7 +549,7 @@ pub fn resolve_config_with_auth(
     let cache_path = default_catalog_cache_path();
 
     let (model_id, mut catalog_entry, custom_model) =
-        resolve_model_entry(cli, &proj, &glob, catalog);
+        resolve_model_entry(cli, &proj, &glob, catalog, auth, &env_lookup);
 
     let (base_url, api_key, api_key_source) = resolve_endpoint_and_key(
         cli.base_url.as_deref(),
@@ -493,6 +595,7 @@ pub fn resolve_config_with_auth(
         .unwrap_or(32)
         .max(1);
     let sandbox_enabled = security.sandbox_enabled(&proj, &glob);
+    let tui = TuiPreferences::merge(cli.fullscreen, proj.tui.as_ref(), glob.tui.as_ref());
 
     Ok(ResolvedConfig {
         workspace_root,
@@ -531,6 +634,7 @@ pub fn resolve_config_with_auth(
         max_turn_steps,
         sandbox_enabled,
         use_color,
+        tui,
     })
 }
 
@@ -539,18 +643,88 @@ fn resolve_model_entry(
     proj: &FileConfig,
     glob: &FileConfig,
     catalog: &ModelCatalog,
+    auth: &AuthStore,
+    env_lookup: &impl Fn(&str) -> Option<String>,
 ) -> (String, CatalogModelEntry, Option<CustomModelConfig>) {
-    let provider_hint = cli
-        .provider
-        .clone()
-        .or_else(|| proj.provider.clone())
-        .or_else(|| glob.provider.clone());
-    let model_id = cli
-        .model
-        .clone()
-        .or_else(|| proj.model.clone())
-        .or_else(|| glob.model.clone())
-        .unwrap_or_else(|| "claude-sonnet-5-6".to_owned());
+    let model_layer = if let Some(ref m) = cli.model {
+        Some((0u8, m.clone()))
+    } else if let Some(ref m) = proj.model {
+        Some((1u8, m.clone()))
+    } else {
+        glob.model.as_ref().map(|m| (2u8, m.clone()))
+    };
+    let provider_layer = if let Some(ref p) = cli.provider {
+        Some((0u8, p.clone()))
+    } else if let Some(ref p) = proj.provider {
+        Some((1u8, p.clone()))
+    } else {
+        glob.provider.as_ref().map(|p| (2u8, p.clone()))
+    };
+
+    let (provider_hint, explicit_model) = match (model_layer, provider_layer) {
+        (None, None) => {
+            if has_anthropic_default_credential(auth, env_lookup) {
+                (None, None)
+            } else if let Some((p, m)) = pick_configured_auth_default(auth, catalog, proj, glob) {
+                (Some(p), Some(m))
+            } else {
+                (None, None)
+            }
+        }
+        (None, Some((_, p))) => (Some(p), None),
+        (Some((_, m)), None) => (None, Some(m)),
+        (Some((ml, m)), Some((pl, p))) => match ml.cmp(&pl) {
+            std::cmp::Ordering::Equal => (Some(p), Some(m)),
+            std::cmp::Ordering::Greater => {
+                let pid = normalize_provider_id(&p);
+                let lower_provider = if ml == 1 {
+                    proj.provider.as_deref()
+                } else {
+                    glob.provider.as_deref()
+                };
+                let same_layer_provider =
+                    lower_provider.map(normalize_provider_id).as_deref() == Some(pid.as_str());
+                let custom_matches = proj
+                    .models
+                    .get(&m)
+                    .or_else(|| glob.models.get(&m))
+                    .is_some_and(|c| c.matches_provider(Some(&pid)));
+                let keep_lower_model = same_layer_provider
+                    || custom_matches
+                    || catalog.lookup(Some(&pid), &m).is_some();
+                (Some(p), keep_lower_model.then_some(m))
+            }
+            std::cmp::Ordering::Less => {
+                // 模型在更高层级指定（如 `medal -c` / `--model`）：仅当模型明显属于其他知名提供商时才剥离低层 provider。
+                let pid = normalize_provider_id(&p);
+                let custom_maps_to_p = proj
+                    .models
+                    .get(&m)
+                    .or_else(|| glob.models.get(&m))
+                    .is_some_and(|c| c.provider.is_some() && c.matches_provider(Some(&pid)));
+                let lower_same_model = (ml < 1 && proj.model.as_deref() == Some(m.as_str()))
+                    || glob.model.as_deref() == Some(m.as_str());
+                let belongs_elsewhere = !custom_maps_to_p
+                    && !lower_same_model
+                    && (catalog
+                        .lookup(None, &m)
+                        .is_some_and(|e| normalize_provider_id(&e.provider_id) != pid)
+                        || matches!(
+                            infer_provider_from_model(&m).as_str(),
+                            "anthropic" | "openai" | "deepseek"
+                        ) && infer_provider_from_model(&m) != pid);
+                let hint = (!belongs_elsewhere).then_some(p);
+                (hint, Some(m))
+            }
+        },
+    };
+
+    let model_id = explicit_model.unwrap_or_else(|| {
+        provider_hint
+            .as_deref()
+            .and_then(|p| default_model_for_provider(p, catalog, proj, glob))
+            .unwrap_or_else(|| "claude-sonnet-5-6".to_owned())
+    });
 
     let custom_model = proj
         .models
@@ -566,6 +740,77 @@ fn resolve_model_entry(
         custom_model.as_ref(),
     );
     (model_id, entry, custom_model)
+}
+
+fn has_anthropic_default_credential(
+    auth: &AuthStore,
+    env_lookup: &impl Fn(&str) -> Option<String>,
+) -> bool {
+    if auth
+        .get("anthropic")
+        .is_some_and(|c| !c.key().trim().is_empty())
+    {
+        return true;
+    }
+    ["ANTHROPIC_API_KEY", "MEDAL_API_KEY"]
+        .into_iter()
+        .any(|name| env_lookup(name).is_some_and(|v| !v.trim().is_empty()))
+}
+
+fn default_model_for_provider(
+    provider_raw: &str,
+    catalog: &ModelCatalog,
+    proj: &FileConfig,
+    glob: &FileConfig,
+) -> Option<String> {
+    let pid = normalize_provider_id(provider_raw);
+    match pid.as_str() {
+        "anthropic" => return Some("claude-sonnet-5-6".to_owned()),
+        "openai" => return Some("gpt-6.3-astra".to_owned()),
+        "deepseek" => return Some("deepseek-flash".to_owned()),
+        _ => {}
+    }
+    proj.models
+        .iter()
+        .chain(glob.models.iter())
+        .find(|(_, cfg)| cfg.matches_provider(Some(&pid)) && cfg.provider.is_some())
+        .map(|(id, _)| id.clone())
+        .or_else(|| {
+            catalog
+                .list_entries(Some(&pid))
+                .into_iter()
+                .next()
+                .map(|e| e.model_id.clone())
+        })
+}
+
+fn pick_configured_auth_default(
+    auth: &AuthStore,
+    catalog: &ModelCatalog,
+    proj: &FileConfig,
+    glob: &FileConfig,
+) -> Option<(String, String)> {
+    for core in ["openai", "deepseek"] {
+        if auth.get(core).is_some_and(|c| !c.key().trim().is_empty())
+            && let Some(model) = default_model_for_provider(core, catalog, proj, glob)
+        {
+            return Some((core.to_owned(), model));
+        }
+    }
+    for (pid, cred) in &auth.providers {
+        let key_empty = cred.key().trim().is_empty();
+        if key_empty
+            && (cred.base_url().is_none()
+                || pid == "anthropic"
+                || cred.protocol() == Some(WireProtocol::AnthropicMessages))
+        {
+            continue;
+        }
+        if let Some(model) = default_model_for_provider(pid, catalog, proj, glob) {
+            return Some((pid.clone(), model));
+        }
+    }
+    None
 }
 
 fn resolve_endpoint_and_key(
@@ -802,6 +1047,7 @@ pub(crate) fn resolve_live_target(
 pub(crate) struct SecurityOverrides {
     pub(crate) sandbox: Option<bool>,
     mode: Option<PolicyMode>,
+    pub(crate) fullscreen: bool,
 }
 
 impl SecurityOverrides {
@@ -823,7 +1069,11 @@ impl SecurityOverrides {
                 .map(Into::into)
                 .or_else(|| cli.full_auto.then_some(PolicyMode::BypassApprovals))
         };
-        Self { sandbox, mode }
+        Self {
+            sandbox,
+            mode,
+            fullscreen: cli.fullscreen,
+        }
     }
 
     pub(crate) fn sandbox_enabled(self, proj: &FileConfig, glob: &FileConfig) -> bool {
@@ -1385,5 +1635,231 @@ mod tests {
             reloaded.unwrap().model.as_deref(),
             Some("claude-sonnet-5-6")
         );
+    }
+
+    #[test]
+    fn tui_and_statusbar_toml_roundtrip_comment_preservation_and_cli_precedence() {
+        use medal_tui::{
+            ContextChartStyle, EffortChartStyle, StatusBarConfig, StatusBarLayout, StatusBarPreset,
+            TokenChartStyle,
+        };
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "# keep my header comment\nmodel = \"claude-sonnet-5-6\"\n",
+        )
+        .unwrap();
+
+        let mut sb = StatusBarConfig::from_preset(StatusBarPreset::Rich);
+        sb.context_style = ContextChartStyle::Ring;
+        sb.effort_style = EffortChartStyle::Bars;
+        sb.tokens_style = TokenChartStyle::Bar;
+
+        let next = FileConfig {
+            model: Some("claude-sonnet-5-6".to_owned()),
+            tui: Some(TuiFileConfig {
+                fullscreen: Some(true),
+                mouse_scroll: Some(false),
+                markdown_line_numbers: Some(false),
+                status_bar: Some(sb.clone()),
+            }),
+            ..FileConfig::default()
+        };
+        let saved = edit_config_field(&path, "tui", None, &next).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("# keep my header comment"));
+        let tui = saved.tui.as_ref().unwrap();
+        assert_eq!(tui.fullscreen, Some(true));
+        assert_eq!(tui.mouse_scroll, Some(false));
+        assert_eq!(tui.markdown_line_numbers, Some(false));
+        assert_eq!(tui.status_bar.as_ref(), Some(&sb));
+
+        // Partial [tui.status_bar] loads cleanly using serde defaults
+        let partial_path = dir.path().join("partial.toml");
+        std::fs::write(
+            &partial_path,
+            "[tui.status_bar]\nlayout = \"two_line\"\ncontext_style = \"dots\"\n",
+        )
+        .unwrap();
+        let partial = load_toml_file(&partial_path).unwrap().unwrap();
+        let p_sb = partial.tui.as_ref().unwrap().status_bar.as_ref().unwrap();
+        assert_eq!(p_sb.layout, StatusBarLayout::TwoLine);
+        assert_eq!(p_sb.context_style, ContextChartStyle::Dots);
+        assert!(p_sb.enabled);
+
+        // Legacy [tui.status_bar] containing "help" deserializes cleanly and strips Help
+        let legacy_path = dir.path().join("legacy_help.toml");
+        std::fs::write(
+            &legacy_path,
+            "[tui.status_bar]\nright = [\"context\", \"tokens\", \"cost\", \"help\"]\n",
+        )
+        .unwrap();
+        let legacy = load_toml_file(&legacy_path).unwrap().unwrap();
+        let legacy_sb = legacy.tui.as_ref().unwrap().status_bar.as_ref().unwrap();
+        assert_eq!(legacy_sb.matching_preset(), Some(StatusBarPreset::Balanced));
+
+        // CLI `--fullscreen` overrides global `fullscreen = false`
+        let auth = AuthStore::new();
+        let catalog = ModelCatalog::builtin();
+        let glob_off = FileConfig {
+            tui: Some(TuiFileConfig {
+                fullscreen: Some(false),
+                ..TuiFileConfig::default()
+            }),
+            ..FileConfig::default()
+        };
+        let cli_fs = Cli::parse_from(["medal", "--fullscreen"]);
+        let resolved = resolve_config_with_auth(
+            &cli_fs,
+            Some(glob_off),
+            None,
+            &catalog,
+            false,
+            &auth,
+            |_| None,
+        )
+        .unwrap();
+        assert!(resolved.tui.fullscreen);
+    }
+
+    #[test]
+    fn resolves_saved_auth_provider_on_cold_start_and_isolates_cli_model_provider() {
+        let mut auth = AuthStore::new();
+        auth.insert(
+            "deepseek",
+            crate::auth::StoredCredential::ApiKey {
+                key: "sk-deepseek-saved".to_owned(),
+                base_url: None,
+                protocol: None,
+            },
+        );
+        let catalog = ModelCatalog::builtin();
+
+        // Empty config + saved deepseek key reuses deepseek automatically on cold startup
+        let bare_cli = Cli::parse_from(["medal"]);
+        let cold =
+            resolve_config_with_auth(&bare_cli, None, None, &catalog, false, &auth, |_| None)
+                .unwrap();
+        assert_eq!(cold.catalog_entry.provider_id, "deepseek");
+        assert_eq!(cold.model_id, "deepseek-flash");
+        assert_eq!(cold.api_key.as_deref(), Some("sk-deepseek-saved"));
+        assert!(matches!(cold.api_key_source, ApiKeySource::AuthFile { .. }));
+
+        // CLI `--model` without `--provider` must not inherit a stale `glob.provider`
+        let glob_ds = FileConfig {
+            provider: Some("deepseek".to_owned()),
+            model: Some("deepseek-flash".to_owned()),
+            ..FileConfig::default()
+        };
+        let cli_openai = Cli::parse_from(["medal", "--model", "gpt-6.3-astra"]);
+        let env_map = HashMap::from([("OPENAI_API_KEY", "sk-openai-env")]);
+        let switched = resolve_config_with_auth(
+            &cli_openai,
+            Some(glob_ds),
+            None,
+            &catalog,
+            false,
+            &auth,
+            |k| env_map.get(k).map(|v| (*v).to_owned()),
+        )
+        .unwrap();
+        assert_eq!(switched.catalog_entry.provider_id, "openai");
+        assert_eq!(switched.api_key.as_deref(), Some("sk-openai-env"));
+    }
+
+    #[test]
+    fn resolves_cli_model_env_provider_auth_skip_and_preserves_tui_comments() {
+        let mut auth = AuthStore::new();
+        auth.insert(
+            "anthropic",
+            crate::auth::StoredCredential::ApiKey {
+                key: "   ".to_owned(),
+                base_url: Some("https://proxy.example/anthropic".to_owned()),
+                protocol: Some(WireProtocol::AnthropicMessages),
+            },
+        );
+        let catalog = ModelCatalog::builtin();
+        assert_eq!(
+            pick_configured_auth_default(
+                &auth,
+                &catalog,
+                &FileConfig::default(),
+                &FileConfig::default()
+            ),
+            None
+        );
+
+        let mut custom_glob = FileConfig {
+            provider: Some("my-gw".to_owned()),
+            model: Some("custom-chat".to_owned()),
+            ..FileConfig::default()
+        };
+        custom_glob.models.insert(
+            "custom-chat".to_owned(),
+            CustomModelConfig {
+                provider: Some("my-gw".to_owned()),
+                protocol: Some(WireProtocol::OpenAiChat),
+                base_url: Some("https://gw.example/v1".to_owned()),
+                ..CustomModelConfig::default()
+            },
+        );
+        let cli_model = Cli::parse_from(["medal", "--model", "custom-chat"]);
+        let resolved_custom = resolve_config_with_auth(
+            &cli_model,
+            Some(custom_glob),
+            None,
+            &catalog,
+            false,
+            &auth,
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(resolved_custom.catalog_entry.provider_id, "my-gw");
+        assert_eq!(resolved_custom.model_id, "custom-chat");
+
+        let glob_ds = FileConfig {
+            provider: Some("deepseek".to_owned()),
+            model: Some("deepseek-reasoner".to_owned()),
+            ..FileConfig::default()
+        };
+        let env_map = HashMap::from([
+            ("MEDAL_PROVIDER", "deepseek"),
+            ("DEEPSEEK_API_KEY", "sk-ds-env"),
+        ]);
+        let bare_cli = Cli::parse_from(["medal"]);
+        let env_ds = resolve_config_with_auth(
+            &bare_cli,
+            Some(glob_ds),
+            None,
+            &catalog,
+            false,
+            &AuthStore::default(),
+            |k| env_map.get(k).map(|v| (*v).to_owned()),
+        )
+        .unwrap();
+        assert_eq!(env_ds.catalog_entry.provider_id, "deepseek");
+        assert_eq!(env_ds.model_id, "deepseek-reasoner");
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[tui]\n# keep sibling tui comment\nmouse_scroll = true\n",
+        )
+        .unwrap();
+        let next = FileConfig {
+            tui: Some(TuiFileConfig {
+                fullscreen: Some(true),
+                ..TuiFileConfig::default()
+            }),
+            ..FileConfig::default()
+        };
+        edit_config_field(&path, "tui", Some("fullscreen"), &next).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("# keep sibling tui comment"));
+        assert!(raw.contains("mouse_scroll = true"));
+        assert!(raw.contains("fullscreen = true"));
     }
 }

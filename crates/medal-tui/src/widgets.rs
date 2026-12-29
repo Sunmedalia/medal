@@ -6,9 +6,11 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 
 use crate::composer::ComposerRenderCtx;
+use crate::fullscreen::status_bar_view_from_state;
 use crate::popup::{ActiveOverlay, render_help_overlay, render_picker_box};
 use crate::state::TuiState;
-use crate::wrap::{truncate_line_to_width, truncate_str_to_width};
+use crate::status_bar::{desired_status_bar_height, render_status_bar};
+use crate::wrap::{compact_model_display, truncate_line_to_width, truncate_str_to_width};
 
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -131,13 +133,16 @@ pub fn render_inline_viewport(
 }
 
 fn footer_height(state: &TuiState) -> u16 {
-    u16::from(state.overlay.is_none())
+    desired_status_bar_height(
+        &state.status_bar,
+        state.overlay.is_some(),
+        state.ctrl_c_armed(),
+        state.esc_armed(),
+    )
 }
 
-fn build_streaming_tail_lines(state: &TuiState, width: u16) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
+pub(crate) fn push_streaming_thinking_lines(state: &TuiState, lines: &mut Vec<Line<'static>>) {
     let theme = &state.theme;
-
     if !state.turn.thinking_buf.is_empty() {
         let line_count = state.turn.thinking_buf.lines().count().max(1);
         if state.show_live_thinking {
@@ -160,10 +165,10 @@ fn build_streaming_tail_lines(state: &TuiState, width: u16) -> Vec<Line<'static>
             )));
         }
     }
+}
 
-    let md_tail = state.turn.markdown.active_tail_lines(width, theme);
-    lines.extend(md_tail);
-
+pub(crate) fn push_streaming_tools_lines(state: &TuiState, lines: &mut Vec<Line<'static>>) {
+    let theme = &state.theme;
     let spinner =
         SPINNER_FRAMES[usize::try_from(state.tick_count).unwrap_or(0) % SPINNER_FRAMES.len()];
     if state.turn.active_tools.len() > 1 {
@@ -193,11 +198,26 @@ fn build_streaming_tail_lines(state: &TuiState, width: u16) -> Vec<Line<'static>
             ]));
         }
     }
+}
+
+pub(crate) fn build_streaming_tail_lines(state: &TuiState, width: u16) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let theme = &state.theme;
+
+    push_streaming_thinking_lines(state, &mut lines);
+
+    let md_tail = state
+        .turn
+        .markdown
+        .active_tail_lines_with_opts(width, theme, state.md_opts());
+    lines.extend(md_tail);
+
+    push_streaming_tools_lines(state, &mut lines);
 
     lines
 }
 
-fn render_status_strip(state: &TuiState, area: Rect, buf: &mut Buffer) {
+pub(crate) fn render_status_strip(state: &TuiState, area: Rect, buf: &mut Buffer) {
     let theme = &state.theme;
     let spinner =
         SPINNER_FRAMES[usize::try_from(state.tick_count).unwrap_or(0) % SPINNER_FRAMES.len()];
@@ -252,7 +272,7 @@ fn render_status_strip(state: &TuiState, area: Rect, buf: &mut Buffer) {
     truncate_line_to_width(&Line::from(spans), area.width).render(area, buf);
 }
 
-fn render_active_area(
+pub(crate) fn render_active_area(
     state: &TuiState,
     area: Rect,
     comp_max: u16,
@@ -309,6 +329,8 @@ fn render_overlay_area(
                 "ready-only"
             };
             let hint = format!(" Enter select · Tab {scope} · Ctrl+K key · F5 sync ");
+            let inner_w = usize::from(area.width).saturating_sub(4);
+            let label_budget = (inner_w / 2).max(16).min(inner_w).saturating_sub(2);
             render_picker_box(
                 &mp.picker,
                 area,
@@ -319,7 +341,11 @@ fn render_overlay_area(
                     let meta = format!("{ready} {}  {}k", m.provider_id, m.context_window / 1000);
                     let active = m.model_id == state.session.model_id
                         && m.provider_id == state.session.provider_id;
-                    (m.model_id.clone(), meta, active)
+                    (
+                        compact_model_display(&m.model_id, label_budget),
+                        meta,
+                        active,
+                    )
                 },
                 &hint,
             )
@@ -351,11 +377,12 @@ fn render_overlay_area(
                 |s| {
                     let sid = s.id.to_string();
                     let short = &sid[..sid.len().min(8)];
+                    let model_display = compact_model_display(&s.model, 24);
                     let label = s
                         .title
                         .clone()
-                        .unwrap_or_else(|| format!("{short} ({})", s.model));
-                    let meta = format!("{short} · {} · {} entries", s.model, s.entry_count);
+                        .unwrap_or_else(|| format!("{short} ({model_display})"));
+                    let meta = format!("{short} · {model_display} · {} entries", s.entry_count);
                     (label, meta, s.is_current)
                 },
                 &hint,
@@ -376,7 +403,12 @@ fn render_overlay_area(
         ),
         ActiveOverlay::Auth(auth) => auth.render(area, buf, theme, state.tick_count),
         ActiveOverlay::Settings(settings) => settings.render(area, buf, theme),
+        ActiveOverlay::StatusBar(sb) => {
+            let view = status_bar_view_from_state(state);
+            sb.render(&view, area, buf, theme)
+        }
         ActiveOverlay::Doctor(doctor) => doctor.render(area, buf, theme),
+        ActiveOverlay::QuickSelect(q) => q.render(area, buf, theme),
         ActiveOverlay::Help { scroll } => {
             render_help_overlay(*scroll, &state.commands, area, buf, theme);
             None
@@ -385,58 +417,8 @@ fn render_overlay_area(
 }
 
 fn render_footer(state: &TuiState, area: Rect, buf: &mut Buffer) {
-    let theme = &state.theme;
-    if state.ctrl_c_armed() || state.esc_armed() {
-        let msg = if state.ctrl_c_armed() {
-            "  Ctrl+C again to exit"
-        } else {
-            "  Esc again to rewind"
-        };
-        Line::from(Span::styled(msg, theme.warn)).render(area, buf);
-        return;
-    }
-    let (mode, style) = theme.policy_badge(state.session.policy_mode);
-    let mut left = vec![Span::raw("  "), Span::styled(mode, style)];
-    if !state.config.sandbox_enabled {
-        left.push(Span::styled("  sandbox off", theme.warn));
-    }
-    if state.session.provider_ready {
-        left.push(Span::styled(
-            format!("  {}", state.session.model_id),
-            theme.dim,
-        ));
-        if let Some(effort) = &state.session.effort {
-            left.push(Span::styled(format!(" · {effort}"), theme.dim));
-        }
-    } else {
-        left.push(Span::styled("  No API key", theme.dim));
-    }
-    let pct = state.session.context_utilization_percent;
-    let mut right = vec![];
-    if pct > 0 && area.width >= 48 {
-        right.push(Span::styled(
-            format!("{pct}% ctx  "),
-            if pct >= 85 {
-                theme.ctx_danger
-            } else {
-                theme.dim
-            },
-        ));
-    }
-    if let Some(cost) = state.session.estimated_cost_usd.filter(|v| *v > 0.0)
-        && area.width >= 64
-    {
-        right.push(Span::styled(format!("${cost:.3}  "), theme.dim));
-    }
-    right.push(Span::styled("/help  ", theme.dim));
-    let right = Line::from(right);
-    let w = usize::from(area.width);
-    let budget = w.saturating_sub(right.width() + 1);
-    let mut line = truncate_line_to_width(&Line::from(left), u16::try_from(budget).unwrap_or(0));
-    let pad = w.saturating_sub(line.width() + right.width());
-    line.spans.push(Span::raw(" ".repeat(pad)));
-    line.spans.extend(right.spans);
-    line.render(area, buf);
+    let view = status_bar_view_from_state(state);
+    render_status_bar(&state.status_bar, &view, area, buf, &state.theme);
 }
 
 fn format_duration_tenths(duration_ms: u64) -> String {

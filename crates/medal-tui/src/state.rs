@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
 use medal_core::{ContextBreakdown, RewindPoint, ThinkingMode};
 use medal_protocol::{
     AgentEvent, ApprovalDecision, EntryId, PolicyMode, SessionId, StopReason, TokenUsage,
@@ -12,19 +12,22 @@ use medal_provider::{ModelPricing, WireProtocol};
 use serde_json::Value;
 
 use crate::composer::ComposerState;
-use crate::markdown::MarkdownStreamCollector;
+use crate::fullscreen::FullscreenState;
+use crate::markdown::{MarkdownRenderOptions, MarkdownStreamCollector};
 use crate::overlay_auth::{AuthOverlayState, AuthProbeStatus, ProviderAuthItem};
 use crate::overlay_doctor::{DoctorCheckItem, DoctorOverlayState};
 use crate::overlay_settings::{SettingsOverlayState, SettingsSnapshot};
+use crate::overlay_statusbar::StatusBarOverlayState;
 use crate::popup::{
-    ActiveOverlay, ApprovalOverlayState, AutocompletePopup, FileIndex, ModelOption,
-    ModelPickerState, PendingApproval, PickerState, SessionOption, SessionPickerState,
-    SlashCommandItem, TranscriptViewerState,
+    ActiveOverlay, ApprovalOverlayState, AutocompleteKind, AutocompletePopup, FileIndex,
+    ModelOption, ModelPickerState, PendingApproval, PickerState, QuickSelectOverlayState,
+    SessionOption, SessionPickerState, SlashCommandItem, TranscriptViewerState,
 };
+use crate::status_bar::StatusBarConfig;
 use crate::theme::ThemePalette;
 use crate::transcript::{
     AttachmentSummary, BannerInfo, TranscriptEntry, TranscriptLog, format_tool_header,
-    render_entry_compact,
+    render_entry_compact_with_opts,
 };
 
 const DOUBLE_CTRL_C_TICKS: u64 = 19; // ~1.5s (19 * 80ms)
@@ -37,12 +40,15 @@ pub enum ScreenMode {
     /// 主屏幕 Inline 原生滚动视口模式。
     #[default]
     Inline,
+    /// `/fullscreen` 交互式全屏工作区模式（Alternate Screen + 可滚动对话区 + 底部停靠输入与状态栏）。
+    Fullscreen,
     /// `Ctrl+O` 全屏 Alternate Screen 历史与详情查看模式。
     FullscreenTranscript,
 }
 
 /// 初始化 TUI 所需的静态环境配置。
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct TuiConfig {
     /// 版本号。
     pub version: String,
@@ -56,6 +62,14 @@ pub struct TuiConfig {
     pub read_only: bool,
     /// 是否允许 ANSI 彩色输出。
     pub use_color: bool,
+    /// 是否启动即进入 `/fullscreen` 交互式全屏工作区。
+    pub initial_fullscreen: bool,
+    /// 全屏模式下是否启用鼠标滚轮滚动。
+    pub mouse_scroll: bool,
+    /// 是否在代码块左侧展示行号。
+    pub markdown_line_numbers: bool,
+    /// 底部自定义状态栏配置。
+    pub status_bar: StatusBarConfig,
     /// 已加载记忆文件数。
     pub memory_count: usize,
     /// 内建斜杠命令数。
@@ -87,6 +101,10 @@ pub struct TuiSessionInfo {
     pub policy_mode: PolicyMode,
     /// 上下文窗口占比 (`0..=100`)。
     pub context_utilization_percent: u8,
+    /// 估算当前上下文已占用 Token 数。
+    pub context_estimated_tokens: u64,
+    /// 当前模型上下文窗口总容量。
+    pub context_window: u64,
     /// 累计会话 Token 统计。
     pub cumulative_usage: TokenUsage,
     /// 按当前模型单价估算的累计美元费用。
@@ -248,6 +266,23 @@ pub enum TuiEvent {
     },
     /// 设置或清除后台异步任务指示器（如 `Syncing models.dev...`）。
     BackgroundActivity(Option<String>),
+    /// 打开 `/statusbar` 交互式状态栏自定义浮窗。
+    OpenStatusBarOverlay,
+    /// 打开通用快速单选浮窗（如 `/mode`、`/effort` 无参数模式）。
+    OpenQuickSelect(QuickSelectOverlayState),
+    /// 应用并同步更新底部状态栏配置。
+    StatusBarConfigUpdated(Box<StatusBarConfig>),
+    /// 持久化底部状态栏配置回执（成功同步或失败回滚与错误提示）。
+    StatusBarUpdated {
+        /// 最新生效的底部状态栏配置。
+        config: Box<StatusBarConfig>,
+        /// 底部反馈消息 `(消息, 是否错误)`。
+        status_msg: Option<(String, bool)>,
+    },
+    /// 更新 Markdown 代码块行号开关。
+    MarkdownLineNumbersUpdated(bool),
+    /// 更新全屏鼠标滚轮滚动开关。
+    MouseScrollUpdated(bool),
 }
 
 /// [`TuiState`] 归约后交由桥接层执行的副作用动作。
@@ -289,6 +324,15 @@ pub enum TuiAction {
     EnterAltScreen,
     /// 离开全屏 Alternate Screen 详情视图。
     LeaveAltScreen,
+    /// 切换进入 `/fullscreen` 交互式全屏工作区。
+    EnterFullscreen {
+        /// 是否同步启用鼠标滚轮捕获。
+        mouse_capture: bool,
+    },
+    /// 退出 `/fullscreen` 返回 Inline 滚动视口。
+    LeaveFullscreen,
+    /// 动态切换终端鼠标捕获开关。
+    SetMouseCapture(bool),
     /// 清屏重绘。
     RedrawScreen,
     /// 保存提供商 API Key 或自定义网关到 `~/.medal/auth.json` 并热重载。
@@ -346,6 +390,10 @@ pub enum TuiAction {
     OpenAuthForProvider(Option<String>),
     /// 打开 `/settings` 面板。
     OpenSettings,
+    /// 打开 `/statusbar` 状态栏定制面板。
+    OpenStatusBar,
+    /// 持久化并同步底部状态栏配置。
+    SaveStatusBarConfig(Box<StatusBarConfig>),
     /// 打开 `/doctor` 面板。
     OpenDoctor,
     /// 删除选中的持久化历史会话。
@@ -365,6 +413,7 @@ pub enum TuiAction {
 
 /// `medal-tui` 核心纯函数状态机。
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct TuiState {
     /// 静态环境配置。
     pub config: TuiConfig,
@@ -392,12 +441,24 @@ pub struct TuiState {
     pub overlay: Option<ActiveOverlay>,
     /// `Ctrl+O` 全屏详情查看器状态。
     pub viewer: TranscriptViewerState,
-    /// 当前画面模式（Inline 或全屏详情查看）。
+    /// `/fullscreen` 交互式全屏工作区状态。
+    pub fullscreen: FullscreenState,
+    /// 当前画面模式（Inline、全屏工作区或全屏详情查看）。
     pub screen_mode: ScreenMode,
+    /// 进入 `Ctrl+O` 详情查看器前所处的画面模式（关闭后恢复至此）。
+    return_screen_mode: ScreenMode,
+    /// 自定义底部状态栏配置。
+    pub status_bar: StatusBarConfig,
+    /// 是否在代码块左侧展示行号。
+    pub markdown_line_numbers: bool,
+    /// 全屏模式下是否启用鼠标滚轮滚动。
+    pub mouse_scroll_enabled: bool,
     /// 等待刷入原生 Scrollback 的渲染行队列。
     pending_scrollback: Vec<ratatui::text::Line<'static>>,
     /// 活跃 Turn 运行状态。
     pub turn: TurnRuntimeState,
+    /// 已提交至运行时但尚未收到 `TurnStarted` 的并发占位标记。
+    pub turn_pending: bool,
     /// 是否正在执行手动上下文压缩。
     pub compacting: bool,
     /// 压缩开始时刻 Tick。
@@ -426,6 +487,14 @@ impl TuiState {
         initial_width: u16,
     ) -> Self {
         let theme = ThemePalette::adaptive(config.use_color);
+        let screen_mode = if config.initial_fullscreen {
+            ScreenMode::Fullscreen
+        } else {
+            ScreenMode::Inline
+        };
+        let status_bar = config.status_bar.clone();
+        let markdown_line_numbers = config.markdown_line_numbers;
+        let mouse_scroll_enabled = config.mouse_scroll;
         let mut state = Self {
             config: config.clone(),
             session: session.clone(),
@@ -440,9 +509,15 @@ impl TuiState {
             autocomplete: AutocompletePopup::default(),
             overlay: None,
             viewer: TranscriptViewerState::default(),
-            screen_mode: ScreenMode::Inline,
+            fullscreen: FullscreenState::default(),
+            screen_mode,
+            return_screen_mode: ScreenMode::Inline,
+            status_bar,
+            markdown_line_numbers,
+            mouse_scroll_enabled,
             pending_scrollback: Vec::new(),
             turn: TurnRuntimeState::default(),
+            turn_pending: false,
             compacting: false,
             compacting_started_tick: 0,
             bg_activity: None,
@@ -475,14 +550,128 @@ impl TuiState {
         state
     }
 
-    /// 是否有活跃 Turn 正在运行。
+    /// 是否有活跃 Turn 正在运行或已提交等待启动。
     pub const fn is_busy(&self) -> bool {
-        self.turn.turn_id.is_some()
+        self.turn.turn_id.is_some() || self.turn_pending
     }
 
-    /// 是否处于全屏详情查看器模式。
-    pub const fn is_alt_screen(&self) -> bool {
+    /// 返回当前 Markdown 渲染开关配置。
+    pub const fn md_opts(&self) -> MarkdownRenderOptions {
+        MarkdownRenderOptions {
+            show_line_numbers: self.markdown_line_numbers,
+        }
+    }
+
+    pub(crate) const fn emits_inline_scrollback(&self) -> bool {
+        matches!(self.screen_mode, ScreenMode::Inline)
+            || (matches!(self.screen_mode, ScreenMode::FullscreenTranscript)
+                && matches!(self.return_screen_mode, ScreenMode::Inline))
+    }
+
+    /// 是否处于 `/fullscreen` 交互式全屏工作区模式。
+    pub const fn is_fullscreen(&self) -> bool {
+        matches!(self.screen_mode, ScreenMode::Fullscreen)
+    }
+
+    /// 是否处于 `Ctrl+O` 全屏历史与详情查看器模式。
+    pub const fn is_fullscreen_transcript(&self) -> bool {
         matches!(self.screen_mode, ScreenMode::FullscreenTranscript)
+    }
+
+    /// 是否处于任一全屏 Alternate Screen 模式。
+    pub const fn is_alt_screen(&self) -> bool {
+        matches!(
+            self.screen_mode,
+            ScreenMode::Fullscreen | ScreenMode::FullscreenTranscript
+        )
+    }
+
+    /// 从 Inline 切换进入 `/fullscreen` 交互式全屏工作区。
+    pub fn enter_fullscreen(&mut self) -> Vec<TuiAction> {
+        if self.is_fullscreen() {
+            return Vec::new();
+        }
+        if self.pending_scrollback.is_empty() {
+            self.fullscreen.inline_synced_entries = self.transcript.entries().len();
+        } else {
+            self.fullscreen.inline_synced_entries = self
+                .fullscreen
+                .inline_synced_entries
+                .min(self.transcript.entries().len());
+            self.pending_scrollback.clear();
+        }
+        self.screen_mode = ScreenMode::Fullscreen;
+        self.fullscreen.follow_tail = true;
+        vec![TuiAction::EnterFullscreen {
+            mouse_capture: self.mouse_scroll_enabled,
+        }]
+    }
+
+    /// 从 `/fullscreen` 退回 Inline 滚动模式，并增量补刷未写入终端 Scrollback 的历史条目。
+    pub fn leave_fullscreen(&mut self, width: u16) -> Vec<TuiAction> {
+        if !self.is_fullscreen() {
+            return Vec::new();
+        }
+        let md_opts = self.md_opts();
+        let entries = self.transcript.entries();
+        let synced = self.fullscreen.inline_synced_entries.min(entries.len());
+        let unsynced = &entries[synced..];
+        let skip = unsynced
+            .len()
+            .saturating_sub(MAX_HYDRATE_SCROLLBACK_ENTRIES);
+        if skip > 0 {
+            self.pending_scrollback
+                .extend(render_entry_compact_with_opts(
+                    &TranscriptEntry::Notice {
+                        text: format!(
+                            "exited fullscreen ({skip} earlier entries omitted; press Ctrl+O to inspect)"
+                        ),
+                        is_error: false,
+                    },
+                    width,
+                    &self.theme,
+                    false,
+                    md_opts,
+                ));
+        }
+        for entry in unsynced.iter().skip(skip) {
+            self.pending_scrollback
+                .extend(render_entry_compact_with_opts(
+                    entry,
+                    width,
+                    &self.theme,
+                    self.show_live_thinking,
+                    md_opts,
+                ));
+        }
+        if !self.turn.markdown.full_markdown().is_empty() {
+            let committed =
+                self.turn
+                    .markdown
+                    .take_committed_lines_with_opts(width, &self.theme, md_opts);
+            self.pending_scrollback.extend(committed);
+        }
+        self.fullscreen.inline_synced_entries = entries.len();
+        self.screen_mode = ScreenMode::Inline;
+        vec![TuiAction::LeaveFullscreen]
+    }
+
+    /// 处理全屏工作区下的鼠标滚轮事件，触发重绘时返回 `true`。
+    pub fn handle_mouse(&mut self, mouse: MouseEvent, _width: u16, _height: u16) -> bool {
+        if !self.is_fullscreen() || self.overlay.is_some() || !self.mouse_scroll_enabled {
+            return false;
+        }
+        match mouse.kind {
+            MouseEventKind::ScrollUp => {
+                self.fullscreen.scroll_up(3);
+                true
+            }
+            MouseEventKind::ScrollDown => {
+                self.fullscreen.scroll_down(3);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// 是否需要后台 80ms 动画时钟（空闲时返回 `false`，保证零 CPU 占用）。
@@ -526,6 +715,9 @@ impl TuiState {
 
     /// 取出全部待写入原生 Scrollback 的渲染行。
     pub fn take_pending_scrollback(&mut self) -> Vec<ratatui::text::Line<'static>> {
+        if self.emits_inline_scrollback() {
+            self.fullscreen.inline_synced_entries = self.transcript.entries().len();
+        }
         std::mem::take(&mut self.pending_scrollback)
     }
 
@@ -561,7 +753,7 @@ impl TuiState {
 
     /// 处理 Bracketed Paste 事件。
     pub fn handle_paste(&mut self, raw: &str) {
-        if self.is_alt_screen() {
+        if self.is_fullscreen_transcript() {
             return;
         }
         if let Some(overlay) = &mut self.overlay {
@@ -582,13 +774,22 @@ impl TuiState {
         if key.kind == KeyEventKind::Release {
             return Vec::new();
         }
-        if self.is_alt_screen() {
+        if self.is_fullscreen_transcript() {
             if !self
                 .viewer
                 .handle_key(key, &self.transcript, terminal_height)
             {
-                self.screen_mode = ScreenMode::Inline;
-                return vec![TuiAction::LeaveAltScreen];
+                let target = self.return_screen_mode;
+                self.screen_mode = target;
+                return if target == ScreenMode::Fullscreen {
+                    if self.mouse_scroll_enabled {
+                        vec![TuiAction::SetMouseCapture(true)]
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    vec![TuiAction::LeaveAltScreen]
+                };
             }
             return Vec::new();
         }
@@ -597,7 +798,25 @@ impl TuiState {
             return global;
         }
         if self.overlay.is_some() {
-            return self.handle_overlay_key(key, terminal_width);
+            let actions = self.handle_overlay_key(key, terminal_width);
+            if (self.is_busy() || self.compacting) && actions.iter().any(requires_idle_runtime) {
+                let msg = "Wait for the current task to finish before applying changes";
+                match &mut self.overlay {
+                    Some(ActiveOverlay::Auth(auth)) => {
+                        auth.status_notice = Some(msg.to_owned());
+                        auth.probe_status = AuthProbeStatus::Err(msg.to_owned());
+                    }
+                    Some(ActiveOverlay::Settings(settings)) => {
+                        settings.status_msg = Some((msg.to_owned(), true));
+                    }
+                    Some(ActiveOverlay::Doctor(doctor)) => {
+                        doctor.status_msg = Some((msg.to_owned(), true));
+                    }
+                    _ => self.push_notice(msg, true, terminal_width),
+                }
+                return Vec::new();
+            }
+            return actions;
         }
         if self.composer.is_reverse_searching() {
             self.composer.handle_reverse_search_key(key);
@@ -611,9 +830,21 @@ impl TuiState {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         if ctrl && key.code == KeyCode::Char('o') {
+            let return_mode = if self.is_fullscreen() {
+                ScreenMode::Fullscreen
+            } else {
+                ScreenMode::Inline
+            };
+            self.return_screen_mode = return_mode;
             self.screen_mode = ScreenMode::FullscreenTranscript;
             self.viewer.open(self.transcript.entries());
-            return Some(vec![TuiAction::EnterAltScreen]);
+            return Some(if return_mode == ScreenMode::Inline {
+                vec![TuiAction::EnterAltScreen]
+            } else if self.mouse_scroll_enabled {
+                vec![TuiAction::SetMouseCapture(false)]
+            } else {
+                Vec::new()
+            });
         }
         if ctrl && key.code == KeyCode::Char('t') {
             self.show_live_thinking = !self.show_live_thinking;
@@ -677,8 +908,38 @@ impl TuiState {
                     self.accept_autocomplete();
                     return Vec::new();
                 }
-                KeyCode::Enter if self.autocomplete.navigated && !shift && !alt => {
-                    self.accept_autocomplete();
+                KeyCode::Enter if !shift && !alt => {
+                    if let Some(acts) = self.handle_autocomplete_enter(width) {
+                        return acts;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self.is_fullscreen() {
+            match key.code {
+                KeyCode::PageUp => {
+                    self.fullscreen.page_up();
+                    return Vec::new();
+                }
+                KeyCode::PageDown => {
+                    self.fullscreen.page_down();
+                    return Vec::new();
+                }
+                KeyCode::Up if alt && !ctrl => {
+                    self.fullscreen.scroll_up(1);
+                    return Vec::new();
+                }
+                KeyCode::Down if alt && !ctrl => {
+                    self.fullscreen.scroll_down(1);
+                    return Vec::new();
+                }
+                KeyCode::Home if alt && !ctrl => {
+                    self.fullscreen.jump_top();
+                    return Vec::new();
+                }
+                KeyCode::End if alt && !ctrl => {
+                    self.fullscreen.jump_bottom();
                     return Vec::new();
                 }
                 _ => {}
@@ -694,6 +955,64 @@ impl TuiState {
             self.refresh_autocomplete();
         }
         Vec::new()
+    }
+
+    fn handle_autocomplete_enter(&mut self, width: u16) -> Option<Vec<TuiAction>> {
+        let (start, end) = self.autocomplete.replace_range;
+        let text = self.composer.text();
+        match self.autocomplete.kind {
+            AutocompleteKind::SlashCommand => {
+                if !self.autocomplete.navigated {
+                    if end < text.len() {
+                        return Some(self.submit_composer_input(width));
+                    }
+                    let trimmed = text.trim();
+                    if let Some(after) = trimmed.strip_prefix('/')
+                        && !after.contains(char::is_whitespace)
+                    {
+                        let needle = after.to_ascii_lowercase();
+                        let exact = self
+                            .commands
+                            .iter()
+                            .any(|c| c.name == needle || c.aliases.iter().any(|a| a == &needle));
+                        if exact {
+                            return Some(self.submit_composer_input(width));
+                        }
+                    }
+                }
+                let item = self.autocomplete.current().cloned()?;
+                self.accept_autocomplete();
+                if item.append_space {
+                    Some(Vec::new())
+                } else {
+                    Some(self.submit_composer_input(width))
+                }
+            }
+            AutocompleteKind::SlashArg => {
+                if !self.autocomplete.navigated
+                    || text.get(start..end).is_none()
+                    || end < text.len()
+                {
+                    return Some(self.submit_composer_input(width));
+                }
+                let item = self.autocomplete.current().cloned()?;
+                self.accept_autocomplete();
+                if item.continues_input {
+                    Some(Vec::new())
+                } else {
+                    Some(self.submit_composer_input(width))
+                }
+            }
+            AutocompleteKind::AtFile => {
+                if self.autocomplete.navigated {
+                    self.accept_autocomplete();
+                    Some(Vec::new())
+                } else {
+                    None
+                }
+            }
+            AutocompleteKind::None => None,
+        }
     }
 
     fn handle_ctrl_c(&mut self) -> Vec<TuiAction> {
@@ -738,6 +1057,20 @@ impl TuiState {
     }
 
     fn handle_enter_key(&mut self, alt: bool, shift: bool, width: u16) -> Vec<TuiAction> {
+        if self.composer.has_odd_trailing_backslashes_at_cursor() && !shift && !alt {
+            self.composer.backspace();
+            self.composer.insert_newline();
+            self.refresh_autocomplete();
+            return Vec::new();
+        }
+        if self.composer.text().trim_start().starts_with('/') {
+            if shift || (alt && !self.is_busy()) {
+                self.composer.insert_newline();
+                self.refresh_autocomplete();
+                return Vec::new();
+            }
+            return self.submit_composer_input(width);
+        }
         if alt && self.is_busy() {
             let queued = self.composer.take_submission();
             self.autocomplete.clear();
@@ -752,12 +1085,6 @@ impl TuiState {
             self.refresh_autocomplete();
             return Vec::new();
         }
-        if self.composer.has_odd_trailing_backslashes_at_cursor() {
-            self.composer.backspace();
-            self.composer.insert_newline();
-            self.refresh_autocomplete();
-            return Vec::new();
-        }
         self.submit_composer_input(width)
     }
 
@@ -766,6 +1093,8 @@ impl TuiState {
         let mut actions = Vec::new();
         match event {
             AgentEvent::TurnStarted { turn_id } => {
+                self.turn_pending = false;
+                self.fullscreen.invalidate_streaming_cache();
                 self.turn = TurnRuntimeState {
                     turn_id: Some(turn_id),
                     started_tick: self.tick_count,
@@ -781,8 +1110,14 @@ impl TuiState {
             AgentEvent::ModelTextDelta { delta, .. } => {
                 self.flush_pending_thinking(width);
                 self.turn.markdown.push_delta(&delta);
-                let committed = self.turn.markdown.take_committed_lines(width, &self.theme);
-                self.pending_scrollback.extend(committed);
+                if self.emits_inline_scrollback() {
+                    let opts = self.md_opts();
+                    let committed =
+                        self.turn
+                            .markdown
+                            .take_committed_lines_with_opts(width, &self.theme, opts);
+                    self.pending_scrollback.extend(committed);
+                }
             }
             AgentEvent::ToolStarted {
                 call_id,
@@ -827,33 +1162,75 @@ impl TuiState {
                 input,
                 capability,
                 reason,
-            } => {
-                let req = PendingApproval {
-                    turn_id,
-                    call_id,
-                    tool_name,
-                    input,
-                    capability,
-                    reason,
-                };
-                if let Some(ActiveOverlay::Approval(app)) = &mut self.overlay {
-                    app.push(req);
-                } else {
-                    let mut app = ApprovalOverlayState::default();
-                    app.push(req);
-                    self.overlay = Some(ActiveOverlay::Approval(app));
-                }
-                if self.is_alt_screen() {
-                    self.screen_mode = ScreenMode::Inline;
-                    actions.push(TuiAction::LeaveAltScreen);
-                }
-            }
+            } => self.on_approval_requested(
+                turn_id,
+                call_id,
+                tool_name,
+                input,
+                capability,
+                reason,
+                width,
+                &mut actions,
+            ),
             AgentEvent::TurnCompleted {
                 usage, stop_reason, ..
             } => self.on_turn_completed(usage, stop_reason, width, &mut actions),
             other => self.apply_control_or_error_event(other, width),
         }
         actions
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "dispatches queued tool approval request"
+    )]
+    fn on_approval_requested(
+        &mut self,
+        turn_id: TurnId,
+        call_id: ToolCallId,
+        tool_name: String,
+        input: Value,
+        capability: medal_protocol::CapabilityKind,
+        reason: String,
+        width: u16,
+        actions: &mut Vec<TuiAction>,
+    ) {
+        let req = PendingApproval {
+            turn_id,
+            call_id,
+            tool_name,
+            input,
+            capability,
+            reason,
+        };
+        if let Some(ActiveOverlay::Approval(app)) = &mut self.overlay {
+            app.push(req);
+        } else {
+            let interrupted_overlay = self.overlay.is_some();
+            let mut app = ApprovalOverlayState::default();
+            if interrupted_overlay {
+                app.selected = 3;
+                app.hotkeys_armed_after_tick = self.tick_count.saturating_add(4);
+            }
+            app.push(req);
+            self.overlay = Some(ActiveOverlay::Approval(app));
+            if interrupted_overlay {
+                self.push_notice(
+                    "approval requested (interrupted active overlay; press Esc/n or wait briefly to confirm)",
+                    false,
+                    width,
+                );
+            }
+        }
+        if self.is_fullscreen_transcript() {
+            let target = self.return_screen_mode;
+            self.screen_mode = target;
+            if target == ScreenMode::Inline {
+                actions.push(TuiAction::LeaveAltScreen);
+            } else if self.mouse_scroll_enabled {
+                actions.push(TuiAction::SetMouseCapture(true));
+            }
+        }
     }
 
     fn on_tool_finished(
@@ -910,6 +1287,7 @@ impl TuiState {
             .tick_count
             .saturating_sub(self.turn.started_tick)
             .saturating_mul(80);
+        self.turn_pending = false;
         self.turn.turn_id = None;
         self.turn.active_tools.clear();
         self.steer_sent_count = 0;
@@ -1003,6 +1381,7 @@ impl TuiState {
             } => {
                 self.compacting = false;
                 if !recoverable {
+                    self.turn_pending = false;
                     self.turn.turn_id = None;
                     self.turn.active_tools.clear();
                     self.follow_up_queue.clear();
@@ -1034,6 +1413,8 @@ impl TuiState {
             ),
             TuiEvent::ContextBreakdown(bd) => {
                 self.session.context_utilization_percent = bd.utilization_percent;
+                self.session.context_estimated_tokens = bd.total_estimated_tokens;
+                self.session.context_window = bd.context_window;
                 self.push_transcript_and_scrollback(TranscriptEntry::ContextReport(bd), width);
             }
             TuiEvent::SessionUpdated(info) => self.session = info,
@@ -1046,6 +1427,12 @@ impl TuiState {
             TuiEvent::SyncTranscript(entries) => {
                 self.transcript.replace_after_banner(entries);
                 self.viewer = TranscriptViewerState::default();
+                self.fullscreen.invalidate_cache();
+                self.fullscreen.follow_tail = true;
+                self.fullscreen.inline_synced_entries = self
+                    .fullscreen
+                    .inline_synced_entries
+                    .min(self.transcript.entries().len());
             }
             TuiEvent::FileIndexReady(files) => {
                 self.files.files = files;
@@ -1144,6 +1531,30 @@ impl TuiState {
                 }
             }
             TuiEvent::BackgroundActivity(activity) => self.bg_activity = activity,
+            TuiEvent::OpenStatusBarOverlay => {
+                self.overlay = Some(ActiveOverlay::StatusBar(Box::new(
+                    StatusBarOverlayState::new(self.status_bar.clone()),
+                )));
+            }
+            TuiEvent::OpenQuickSelect(q) => {
+                self.overlay = Some(ActiveOverlay::QuickSelect(q));
+            }
+            TuiEvent::StatusBarConfigUpdated(cfg) => {
+                self.status_bar = *cfg;
+            }
+            TuiEvent::StatusBarUpdated { config, status_msg } => {
+                self.status_bar = (*config).clone();
+                if let Some(ActiveOverlay::StatusBar(sb)) = &mut self.overlay {
+                    sb.update_saved(*config, status_msg);
+                }
+            }
+            TuiEvent::MarkdownLineNumbersUpdated(enabled) => {
+                self.markdown_line_numbers = enabled;
+                self.fullscreen.invalidate_cache();
+            }
+            TuiEvent::MouseScrollUpdated(enabled) => {
+                self.mouse_scroll_enabled = enabled;
+            }
             _ => {}
         }
     }
@@ -1158,37 +1569,50 @@ impl TuiState {
         self.session = session;
         self.transcript.clear();
         self.turn = TurnRuntimeState::default();
+        self.turn_pending = false;
         self.compacting = false;
         self.steer_sent_count = 0;
         self.follow_up_queue.clear();
         self.overlay = None;
         self.viewer = TranscriptViewerState::default();
+        self.fullscreen.invalidate_cache();
+        self.fullscreen.follow_tail = true;
+        if self.screen_mode == ScreenMode::Fullscreen {
+            self.fullscreen.inline_synced_entries = 0;
+        }
         self.push_transcript_and_scrollback(TranscriptEntry::Banner(banner), width);
         self.hydrate_entries(history, width);
     }
 
     fn hydrate_entries(&mut self, entries: Vec<TranscriptEntry>, width: u16) {
+        let opts = self.md_opts();
         let total = entries.len();
         let skip = total.saturating_sub(MAX_HYDRATE_SCROLLBACK_ENTRIES);
-        if skip > 0 {
-            self.pending_scrollback.extend(render_entry_compact(
-                &TranscriptEntry::Notice {
-                    text: format!("resumed session ({skip} earlier entries viewable via Ctrl+O)"),
-                    is_error: false,
-                },
-                width,
-                &self.theme,
-                false,
-            ));
-        }
-        for (idx, entry) in entries.into_iter().enumerate() {
-            if idx >= skip {
-                self.pending_scrollback.extend(render_entry_compact(
-                    &entry,
+        if skip > 0 && self.emits_inline_scrollback() {
+            self.pending_scrollback
+                .extend(render_entry_compact_with_opts(
+                    &TranscriptEntry::Notice {
+                        text: format!(
+                            "resumed session ({skip} earlier entries viewable via Ctrl+O)"
+                        ),
+                        is_error: false,
+                    },
                     width,
                     &self.theme,
                     false,
+                    opts,
                 ));
+        }
+        for (idx, entry) in entries.into_iter().enumerate() {
+            if idx >= skip && self.emits_inline_scrollback() {
+                self.pending_scrollback
+                    .extend(render_entry_compact_with_opts(
+                        &entry,
+                        width,
+                        &self.theme,
+                        false,
+                        opts,
+                    ));
             }
             self.transcript.push(entry);
         }
@@ -1267,12 +1691,21 @@ impl TuiState {
                     matches!(
                         a,
                         TuiAction::OpenAuthForProvider(_)
+                            | TuiAction::OpenStatusBar
                             | TuiAction::OpenDoctor
                             | TuiAction::ExecuteSlash { .. }
                     )
                 });
                 if keep && !leaves_settings {
                     self.overlay = Some(ActiveOverlay::Settings(settings));
+                }
+                acts
+            }
+            ActiveOverlay::StatusBar(mut sb) => {
+                let (keep, acts) = sb.handle_key(key);
+                self.status_bar = sb.config.clone();
+                if keep {
+                    self.overlay = Some(ActiveOverlay::StatusBar(sb));
                 }
                 acts
             }
@@ -1290,6 +1723,7 @@ impl TuiState {
                 }
                 acts
             }
+            ActiveOverlay::QuickSelect(q) => self.handle_quick_select_key(q, key, width),
             ActiveOverlay::Help { mut scroll } => {
                 let no_ctrl_alt = !key
                     .modifiers
@@ -1311,6 +1745,58 @@ impl TuiState {
                     _ => {}
                 }
                 self.overlay = Some(ActiveOverlay::Help { scroll });
+                Vec::new()
+            }
+        }
+    }
+
+    fn handle_quick_select_key(
+        &mut self,
+        mut q: QuickSelectOverlayState,
+        key: KeyEvent,
+        width: u16,
+    ) -> Vec<TuiAction> {
+        let no_ctrl_alt = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') if key.code == KeyCode::Esc || no_ctrl_alt => {
+                Vec::new()
+            }
+            KeyCode::Up | KeyCode::Char('k') if key.code == KeyCode::Up || no_ctrl_alt => {
+                if !q.items.is_empty() {
+                    q.selected = q.selected.checked_sub(1).unwrap_or(q.items.len() - 1);
+                }
+                self.overlay = Some(ActiveOverlay::QuickSelect(q));
+                Vec::new()
+            }
+            KeyCode::Down | KeyCode::Char('j') if key.code == KeyCode::Down || no_ctrl_alt => {
+                if !q.items.is_empty() {
+                    q.selected = (q.selected + 1) % q.items.len();
+                }
+                self.overlay = Some(ActiveOverlay::QuickSelect(q));
+                Vec::new()
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                let Some(item) = q.items.get(q.selected).cloned() else {
+                    return Vec::new();
+                };
+                if item.locked {
+                    self.push_notice(
+                        format!("{} is locked: {}", item.label, item.description),
+                        true,
+                        width,
+                    );
+                    self.overlay = Some(ActiveOverlay::QuickSelect(q));
+                    return Vec::new();
+                }
+                vec![TuiAction::ExecuteSlash {
+                    name: q.command_name,
+                    args: item.value,
+                }]
+            }
+            _ => {
+                self.overlay = Some(ActiveOverlay::QuickSelect(q));
                 Vec::new()
             }
         }
@@ -1377,15 +1863,16 @@ impl TuiState {
         let no_ctrl_alt = !key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let hotkeys_locked = self.tick_count < app.hotkeys_armed_after_tick;
         let choice = match key.code {
             KeyCode::PageUp | KeyCode::PageDown => {
                 app.page_preview(key.code == KeyCode::PageDown);
                 self.overlay = Some(ActiveOverlay::Approval(app));
                 return Vec::new();
             }
-            KeyCode::Char('y' | 'Y') if no_ctrl_alt => Some(0usize),
-            KeyCode::Char('s' | 'S') if no_ctrl_alt => Some(1usize),
-            KeyCode::Char('e' | 'E') if no_ctrl_alt => Some(2usize),
+            KeyCode::Char('y' | 'Y') if no_ctrl_alt && !hotkeys_locked => Some(0usize),
+            KeyCode::Char('s' | 'S') if no_ctrl_alt && !hotkeys_locked => Some(1usize),
+            KeyCode::Char('e' | 'E') if no_ctrl_alt && !hotkeys_locked => Some(2usize),
             KeyCode::Char('n' | 'N') | KeyCode::Esc if key.code == KeyCode::Esc || no_ctrl_alt => {
                 Some(3usize)
             }
@@ -1404,7 +1891,7 @@ impl TuiState {
                 self.overlay = Some(ActiveOverlay::Approval(app));
                 return Vec::new();
             }
-            KeyCode::Enter => Some(app.selected),
+            KeyCode::Enter if !hotkeys_locked => Some(app.selected),
             _ => {
                 self.overlay = Some(ActiveOverlay::Approval(app));
                 return Vec::new();
@@ -1682,6 +2169,15 @@ impl TuiState {
         }
         self.composer.push_history(&submitted);
 
+        if let Some(after_slash) = submitted.strip_prefix('/') {
+            let mut parts = after_slash.splitn(2, char::is_whitespace);
+            let name = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+            let args = parts
+                .next()
+                .map_or_else(String::new, |s| s.trim().to_owned());
+            return vec![TuiAction::ExecuteSlash { name, args }];
+        }
+
         if self.compacting {
             self.push_notice(
                 "wait for compaction to finish or press Esc to cancel",
@@ -1694,15 +2190,6 @@ impl TuiState {
         if self.is_busy() {
             self.steer_sent_count = self.steer_sent_count.saturating_add(1);
             return vec![TuiAction::Steer(submitted)];
-        }
-
-        if let Some(after_slash) = submitted.strip_prefix('/') {
-            let mut parts = after_slash.splitn(2, char::is_whitespace);
-            let name = parts.next().unwrap_or("").trim().to_ascii_lowercase();
-            let args = parts
-                .next()
-                .map_or_else(String::new, |s| s.trim().to_owned());
-            return vec![TuiAction::ExecuteSlash { name, args }];
         }
 
         if let Some(cmd) = submitted.strip_prefix('!') {
@@ -1729,18 +2216,34 @@ impl TuiState {
             duration_ms,
             line_count,
         };
-        let rendered = render_entry_compact(&entry, width, &self.theme, self.show_live_thinking);
+        let opts = self.md_opts();
+        let rendered = render_entry_compact_with_opts(
+            &entry,
+            width,
+            &self.theme,
+            self.show_live_thinking,
+            opts,
+        );
         self.transcript.push(entry);
-        self.pending_scrollback.extend(rendered);
+        if self.emits_inline_scrollback() {
+            self.pending_scrollback.extend(rendered);
+        }
     }
 
     fn flush_pending_markdown(&mut self, width: u16) {
-        let (full, tail) = self.turn.markdown.finish(width, &self.theme);
+        self.fullscreen.invalidate_streaming_cache();
+        let opts = self.md_opts();
+        let (full, tail) = self
+            .turn
+            .markdown
+            .finish_with_opts(width, &self.theme, opts);
         if !full.is_empty() {
             self.transcript
                 .push(TranscriptEntry::AssistantMarkdown { markdown: full });
-            self.pending_scrollback.extend(tail);
-            self.pending_scrollback.push(ratatui::text::Line::default());
+            if self.emits_inline_scrollback() {
+                self.pending_scrollback.extend(tail);
+                self.pending_scrollback.push(ratatui::text::Line::default());
+            }
         }
     }
 
@@ -1755,9 +2258,44 @@ impl TuiState {
     }
 
     fn push_transcript_and_scrollback(&mut self, entry: TranscriptEntry, width: u16) {
-        let lines = render_entry_compact(&entry, width, &self.theme, self.show_live_thinking);
+        let opts = self.md_opts();
+        let lines = render_entry_compact_with_opts(
+            &entry,
+            width,
+            &self.theme,
+            self.show_live_thinking,
+            opts,
+        );
         self.transcript.push(entry);
-        self.pending_scrollback.extend(lines);
+        if self.emits_inline_scrollback() {
+            self.pending_scrollback.extend(lines);
+        }
+    }
+}
+
+// Block writes before dispatch: runtime reconfiguration rejects active turns and compaction.
+fn requires_idle_runtime(action: &TuiAction) -> bool {
+    match action {
+        TuiAction::SaveProviderAuth { .. }
+        | TuiAction::RemoveProviderAuth { .. }
+        | TuiAction::ReloadConfigFromDisk
+        | TuiAction::RunDoctorRepairAll
+        | TuiAction::RefreshDoctor
+        | TuiAction::SwitchModel(_)
+        | TuiAction::SwitchSession(_)
+        | TuiAction::ForkToEntry(_) => true,
+        TuiAction::RunDoctorRepair { repair_id } => {
+            !repair_id.starts_with("configure_credentials:") && repair_id != "sync_catalog_cache"
+        }
+        TuiAction::UpdateSetting { key, .. } => !matches!(
+            key.as_str(),
+            "show_live_thinking"
+                | "fullscreen"
+                | "markdown_line_numbers"
+                | "mouse_scroll"
+                | "load_project_memory"
+        ),
+        _ => false,
     }
 }
 
@@ -1787,7 +2325,10 @@ fn handle_overlay_paste(overlay: &mut ActiveOverlay, raw: &str, _ws: &str) {
         }
         ActiveOverlay::Auth(auth) => auth.handle_paste(raw),
         ActiveOverlay::Settings(settings) => settings.handle_paste(raw),
-        ActiveOverlay::Doctor(_) | ActiveOverlay::Help { .. } => {}
+        ActiveOverlay::StatusBar(_)
+        | ActiveOverlay::Doctor(_)
+        | ActiveOverlay::QuickSelect(_)
+        | ActiveOverlay::Help { .. } => {}
     }
 }
 
@@ -1809,6 +2350,10 @@ mod tests {
             sandbox_enabled: true,
             read_only: false,
             use_color: true,
+            initial_fullscreen: false,
+            mouse_scroll: true,
+            markdown_line_numbers: true,
+            status_bar: StatusBarConfig::default(),
             memory_count: 1,
             builtin_command_count: 29,
             custom_command_count: 0,
@@ -1826,6 +2371,8 @@ mod tests {
             effort: Some("medium".to_owned()),
             policy_mode: PolicyMode::Standard,
             context_utilization_percent: 12,
+            context_estimated_tokens: 120_000,
+            context_window: 1_000_000,
             cumulative_usage: TokenUsage::default(),
             estimated_cost_usd: None,
             pricing: None,
@@ -1985,7 +2532,7 @@ mod tests {
     }
 
     #[test]
-    fn idle_viewport_shows_only_help_until_slash_and_confirms_quit() {
+    fn idle_viewport_hides_slash_hints_until_slash_and_confirms_quit() {
         let mut state = test_state();
         let _ = state.take_pending_scrollback();
         let mut term = InlineTerminal::new(TestSurface::new(100, 30)).unwrap();
@@ -1998,8 +2545,8 @@ mod tests {
         let idle = (0..desired)
             .map(|y| term.surface().row_text(y))
             .collect::<String>();
-        assert!(idle.contains("/help"));
-        assert_eq!(idle.matches('/').count(), 1);
+        assert!(!idle.contains("/help"));
+        assert_eq!(idle.matches('/').count(), 0);
         state.handle_key(key(KeyCode::Char('/')), 100, 30);
         assert!(state.autocomplete.visible);
         assert!(
@@ -2458,10 +3005,8 @@ mod tests {
         let composer = term.surface().row_text(desired - 2);
         let footer = term.surface().row_text(desired - 1);
         assert!(composer.contains("Press Enter to connect"), "{composer}");
-        assert!(
-            footer.contains("No API key") && footer.contains("/help"),
-            "{footer}"
-        );
+        assert!(footer.contains("No API key"), "{footer}");
+        assert!(!footer.contains("/help"), "{footer}");
         assert!(!footer.contains("/login") && !footer.contains("/doctor"));
         assert_eq!(
             state.handle_key(key(KeyCode::Enter), 96, 20),
@@ -2510,6 +3055,12 @@ mod tests {
         assert!(matches!(state.overlay, Some(ActiveOverlay::Auth(_))));
         state.handle_key(key(KeyCode::Enter), 50, 24);
         state.handle_paste("sk-ant-api03-test-paste-1234\n");
+        state.turn.turn_id = Some(TurnId::new());
+        assert_eq!(state.handle_key(key(KeyCode::Enter), 50, 24), Vec::new());
+        state.turn.turn_id = None;
+        state.compacting = true;
+        assert_eq!(state.handle_key(key(KeyCode::Enter), 50, 24), Vec::new());
+        state.compacting = false;
         let save_acts = state.handle_key(key(KeyCode::Enter), 50, 24);
         assert!(matches!(
             save_acts.as_slice(),
@@ -2583,6 +3134,9 @@ mod tests {
                 base_url: None,
                 has_project_config: false,
                 trust_project_config: false,
+                fullscreen: false,
+                mouse_scroll: true,
+                markdown_line_numbers: true,
                 config_path: "~/.medal/config.toml".to_owned(),
                 api_key_summary: "missing".to_owned(),
             }),
@@ -2728,5 +3282,630 @@ mod tests {
         );
         let del_act = state.handle_key(key(KeyCode::Char('y')), 80, 24);
         assert_eq!(del_act, vec![TuiAction::DeleteSession(s2)]);
+    }
+
+    #[test]
+    fn provider_enter_preserves_exact_matches_and_never_guesses_logout_target() {
+        let mut state = test_state();
+        for name in ["login", "logout"] {
+            state.commands.push(SlashCommandItem {
+                name: name.to_owned(),
+                aliases: Vec::new(),
+                category: "Model".to_owned(),
+                arg_hint: Some("[provider]".to_owned()),
+                summary: String::new(),
+                completer: SlashCompleterKind::ProviderId,
+            });
+        }
+        state.providers = vec!["myopenai".to_owned(), "openai".to_owned()];
+        for (name, args, expected_top) in [
+            ("login", "openai", "openai"),
+            ("logout", "openai", "openai"),
+            ("logout", "open", "openai"),
+            ("logout", "my", "myopenai"),
+            ("logout", "", "myopenai"),
+        ] {
+            state.handle_paste(&format!("/{name} {args}"));
+            assert_eq!(
+                state.autocomplete.current().unwrap().replacement,
+                expected_top
+            );
+            assert_eq!(
+                state.handle_key(key(KeyCode::Enter), 80, 24),
+                vec![TuiAction::ExecuteSlash {
+                    name: name.to_owned(),
+                    args: args.to_owned()
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn runtime_writes_require_idle_but_display_changes_do_not() {
+        assert!(requires_idle_runtime(&TuiAction::RemoveProviderAuth {
+            provider_id: "openai".into()
+        }));
+        for (key, blocked) in [
+            ("cache_ttl", true),
+            ("base_url", true),
+            ("fullscreen", false),
+        ] {
+            assert_eq!(
+                requires_idle_runtime(&TuiAction::UpdateSetting {
+                    key: key.into(),
+                    value: String::new()
+                }),
+                blocked
+            );
+        }
+    }
+
+    #[test]
+    fn non_tab_enter_completion_works_across_commands_and_args() {
+        let mut state = test_state();
+        state.commands.extend([
+            SlashCommandItem {
+                name: "mode".to_owned(),
+                aliases: Vec::new(),
+                category: "Mode".to_owned(),
+                arg_hint: Some("[mode]".to_owned()),
+                summary: "Switch policy mode".to_owned(),
+                completer: SlashCompleterKind::PolicyMode,
+            },
+            SlashCommandItem {
+                name: "exit".to_owned(),
+                aliases: vec!["q".to_owned()],
+                category: "General".to_owned(),
+                arg_hint: None,
+                summary: "Exit".to_owned(),
+                completer: SlashCompleterKind::None,
+            },
+            SlashCommandItem {
+                name: "review".to_owned(),
+                aliases: Vec::new(),
+                category: "Workflow".to_owned(),
+                arg_hint: Some("[flag]".to_owned()),
+                summary: "Code review".to_owned(),
+                completer: SlashCompleterKind::ReviewFlag,
+            },
+        ]);
+        state.files = FileIndex {
+            files: vec!["src/lib.rs".to_owned()],
+            ready: true,
+        };
+
+        // 1. Typing /mo + Enter completes `/mode ` and opens arg candidates without submitting
+        for c in "/mo".chars() {
+            state.handle_key(key(KeyCode::Char(c)), 80, 24);
+        }
+        assert!(state.autocomplete.visible);
+        let step1 = state.handle_key(key(KeyCode::Enter), 80, 24);
+        assert_eq!(step1, Vec::new());
+        assert_eq!(state.composer.text(), "/mode ");
+        assert!(state.autocomplete.visible);
+        assert_eq!(state.autocomplete.kind, AutocompleteKind::SlashArg);
+
+        // Moving with Down + Enter directly submits `/mode plan`
+        state.handle_key(key(KeyCode::Down), 80, 24);
+        let step2 = state.handle_key(key(KeyCode::Enter), 80, 24);
+        assert_eq!(
+            step2,
+            vec![TuiAction::ExecuteSlash {
+                name: "mode".to_owned(),
+                args: "plan".to_owned(),
+            }]
+        );
+        assert_eq!(state.composer.text(), "");
+
+        // 2. Typing exact command `/mode` + Enter (without navigating) submits `/mode`
+        for c in "/mode".chars() {
+            state.handle_key(key(KeyCode::Char(c)), 80, 24);
+        }
+        let exact = state.handle_key(key(KeyCode::Enter), 80, 24);
+        assert_eq!(
+            exact,
+            vec![TuiAction::ExecuteSlash {
+                name: "mode".to_owned(),
+                args: String::new(),
+            }]
+        );
+
+        // 3. Typing `/ex` + Enter completes & submits zero-arg `/exit` immediately
+        for c in "/ex".chars() {
+            state.handle_key(key(KeyCode::Char(c)), 80, 24);
+        }
+        let zero_arg = state.handle_key(key(KeyCode::Enter), 80, 24);
+        assert_eq!(
+            zero_arg,
+            vec![TuiAction::ExecuteSlash {
+                name: "exit".to_owned(),
+                args: String::new(),
+            }]
+        );
+
+        // 4. Multi-step `continues_input` arg (`--base`) inserts `--base ` without submitting
+        for c in "/review ".chars() {
+            state.handle_key(key(KeyCode::Char(c)), 80, 24);
+        }
+        state.handle_key(key(KeyCode::Down), 80, 24);
+        let cont = state.handle_key(key(KeyCode::Enter), 80, 24);
+        assert_eq!(cont, Vec::new());
+        assert_eq!(state.composer.text(), "/review --base ");
+    }
+
+    #[test]
+    fn busy_slash_commands_never_queue_for_steer_or_followup() {
+        let mut state = test_state();
+        state.commands.push(SlashCommandItem {
+            name: "mode".to_owned(),
+            aliases: Vec::new(),
+            category: "Mode".to_owned(),
+            arg_hint: Some("[mode]".to_owned()),
+            summary: "Switch policy mode".to_owned(),
+            completer: SlashCompleterKind::PolicyMode,
+        });
+        state.apply_agent_event(
+            AgentEvent::TurnStarted {
+                turn_id: TurnId::new(),
+            },
+            80,
+        );
+        for c in "/mode plan".chars() {
+            state.handle_key(key(KeyCode::Char(c)), 80, 24);
+        }
+        let busy_alt = state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT), 80, 24);
+        assert_eq!(
+            busy_alt,
+            vec![TuiAction::ExecuteSlash {
+                name: "mode".to_owned(),
+                args: "plan".to_owned(),
+            }]
+        );
+        assert_eq!(state.follow_up_queue.len(), 0);
+        assert_eq!(state.steer_sent_count, 0);
+
+        for c in "/mode".chars() {
+            state.handle_key(key(KeyCode::Char(c)), 80, 24);
+        }
+        let busy_enter = state.handle_key(key(KeyCode::Enter), 80, 24);
+        assert_eq!(
+            busy_enter,
+            vec![TuiAction::ExecuteSlash {
+                name: "mode".to_owned(),
+                args: String::new(),
+            }]
+        );
+        assert_eq!(state.steer_sent_count, 0);
+
+        // Normal prompt while busy STILL goes to Steer / follow_up_queue
+        for c in "adjust".chars() {
+            state.handle_key(key(KeyCode::Char(c)), 80, 24);
+        }
+        let steer = state.handle_key(key(KeyCode::Enter), 80, 24);
+        assert_eq!(steer, vec![TuiAction::Steer("adjust".to_owned())]);
+    }
+
+    #[test]
+    fn quick_select_fullscreen_mouse_ctrl_o_and_approval_preserve_mode() {
+        use crate::popup::QuickSelectItem;
+        use crossterm::event::{MouseEvent, MouseEventKind};
+
+        let mut state = test_state();
+        let _ = state.take_pending_scrollback();
+
+        // 1. QuickSelect applies unlocked item and blocks locked item
+        state.apply_tui_event(
+            TuiEvent::OpenQuickSelect(QuickSelectOverlayState::new(
+                "Policy Mode",
+                "mode",
+                vec![
+                    QuickSelectItem {
+                        value: "standard".to_owned(),
+                        label: "standard".to_owned(),
+                        description: "locked demo".to_owned(),
+                        is_active: false,
+                        locked: true,
+                    },
+                    QuickSelectItem {
+                        value: "plan".to_owned(),
+                        label: "plan".to_owned(),
+                        description: "allowed".to_owned(),
+                        is_active: true,
+                        locked: false,
+                    },
+                ],
+            )),
+            80,
+        );
+        state.handle_key(key(KeyCode::Up), 80, 24);
+        let locked_acts = state.handle_key(key(KeyCode::Enter), 80, 24);
+        assert_eq!(locked_acts, Vec::new());
+        assert!(matches!(state.overlay, Some(ActiveOverlay::QuickSelect(_))));
+        assert_ne!(state.take_pending_scrollback(), Vec::new());
+        state.handle_key(key(KeyCode::Esc), 80, 24);
+        assert!(state.overlay.is_none());
+
+        // 2. Fullscreen entry, mouse scroll, Ctrl+O roundtrip back to Fullscreen, approval stays in Fullscreen
+        let enter_fs = state.enter_fullscreen();
+        assert_eq!(
+            enter_fs,
+            vec![TuiAction::EnterFullscreen {
+                mouse_capture: true
+            }]
+        );
+        assert!(state.is_fullscreen());
+        state.fullscreen.last_total_lines = 40;
+        state.fullscreen.last_pane_height = 10;
+        assert!(state.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 10,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            },
+            80,
+            24,
+        ));
+        assert!(!state.fullscreen.follow_tail);
+
+        // Ctrl+O from Fullscreen temporarily disables mouse capture without leaving alt-screen
+        let ctrl_o = state.handle_key(
+            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+            80,
+            24,
+        );
+        assert_eq!(ctrl_o, vec![TuiAction::SetMouseCapture(false)]);
+        assert!(state.is_fullscreen_transcript());
+
+        let exit_o = state.handle_key(key(KeyCode::Esc), 80, 24);
+        assert_eq!(exit_o, vec![TuiAction::SetMouseCapture(true)]);
+        assert!(state.is_fullscreen());
+
+        // ApprovalRequested keeps ScreenMode::Fullscreen intact
+        let app_acts = state.apply_agent_event(
+            AgentEvent::ApprovalRequested {
+                turn_id: TurnId::new(),
+                call_id: ToolCallId::new("c_fs").unwrap(),
+                tool_name: "shell_exec".to_owned(),
+                input: json!({"command": "ls"}),
+                capability: CapabilityKind::ProcessExec,
+                reason: "confirm".to_owned(),
+            },
+            80,
+        );
+        assert!(state.is_fullscreen());
+        assert_eq!(app_acts, Vec::new());
+        assert!(matches!(state.overlay, Some(ActiveOverlay::Approval(_))));
+
+        // Incremental entry added in Fullscreen flushes to Inline scrollback ONLY upon leave_fullscreen
+        state.transcript.push(TranscriptEntry::Notice {
+            text: "added while fullscreen".to_owned(),
+            is_error: false,
+        });
+        let leave_fs = state.leave_fullscreen(80);
+        assert_eq!(leave_fs, vec![TuiAction::LeaveFullscreen]);
+        assert!(!state.is_fullscreen());
+        let flushed = state.take_pending_scrollback();
+        let text: String = flushed
+            .iter()
+            .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref()))
+            .collect();
+        assert!(text.contains("added while fullscreen"));
+    }
+
+    #[test]
+    fn non_navigated_trailing_space_slash_submits_empty_or_exact_args() {
+        let mut state = test_state();
+        state.commands.extend([
+            SlashCommandItem {
+                name: "export".to_owned(),
+                aliases: Vec::new(),
+                category: "Session".to_owned(),
+                arg_hint: Some("[path]".to_owned()),
+                summary: "Export session".to_owned(),
+                completer: SlashCompleterKind::FilePath,
+            },
+            SlashCommandItem {
+                name: "mode".to_owned(),
+                aliases: Vec::new(),
+                category: "Mode".to_owned(),
+                arg_hint: Some("[mode]".to_owned()),
+                summary: "Switch policy mode".to_owned(),
+                completer: SlashCompleterKind::PolicyMode,
+            },
+            SlashCommandItem {
+                name: "diff".to_owned(),
+                aliases: Vec::new(),
+                category: "Git".to_owned(),
+                arg_hint: Some("[target]".to_owned()),
+                summary: "Show git diff".to_owned(),
+                completer: SlashCompleterKind::None,
+            },
+        ]);
+        state.files = FileIndex {
+            files: vec!["Cargo.toml".to_owned()],
+            ready: true,
+        };
+
+        for (typed, expected_cmd, expected_args) in [
+            ("/export ", "export", ""),
+            ("/mode ", "mode", ""),
+            ("/diff main", "diff", "main"),
+        ] {
+            for c in typed.chars() {
+                state.handle_key(key(KeyCode::Char(c)), 80, 24);
+            }
+            let acts = state.handle_key(key(KeyCode::Enter), 80, 24);
+            assert_eq!(
+                acts,
+                vec![TuiAction::ExecuteSlash {
+                    name: expected_cmd.to_owned(),
+                    args: expected_args.to_owned(),
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn ctrl_o_from_inline_keeps_concurrent_scrollback_events() {
+        let mut state = test_state();
+        let _ = state.take_pending_scrollback();
+        assert_eq!(
+            state.handle_key(
+                KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+                80,
+                24
+            ),
+            vec![TuiAction::EnterAltScreen]
+        );
+        assert!(state.is_fullscreen_transcript());
+        assert!(state.emits_inline_scrollback());
+
+        let tid = TurnId::new();
+        state.apply_agent_event(AgentEvent::TurnStarted { turn_id: tid }, 80);
+        state.apply_agent_event(
+            AgentEvent::ModelTextDelta {
+                turn_id: tid,
+                delta: "First block.\n\nSecond part".to_owned(),
+            },
+            80,
+        );
+        state.apply_tui_event(
+            TuiEvent::Notice {
+                text: "concurrent notice".to_owned(),
+                is_error: false,
+            },
+            80,
+        );
+        let text: String = state
+            .take_pending_scrollback()
+            .iter()
+            .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref()))
+            .collect();
+        assert!(text.contains("First block."));
+        assert!(text.contains("concurrent notice"));
+    }
+
+    #[test]
+    fn quick_select_scrolls_selected_item_into_view_on_short_height() {
+        use crate::popup::QuickSelectItem;
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+
+        let items: Vec<QuickSelectItem> = (0..12)
+            .map(|i| QuickSelectItem {
+                value: format!("item-{i}"),
+                label: format!("option-{i:02}"),
+                description: format!("desc {i}"),
+                is_active: i == 0,
+                locked: false,
+            })
+            .collect();
+        let mut state = test_state();
+        state.apply_tui_event(
+            TuiEvent::OpenQuickSelect(QuickSelectOverlayState::new("Items", "mode", items)),
+            60,
+        );
+        for _ in 0..9 {
+            state.handle_key(key(KeyCode::Down), 60, 12);
+        }
+        let Some(ActiveOverlay::QuickSelect(ref qs)) = state.overlay else {
+            panic!("expected QuickSelect overlay");
+        };
+        assert_eq!(qs.selected, 9);
+        let area = Rect::new(0, 0, 50, 6);
+        let mut buf = Buffer::empty(area);
+        qs.render(area, &mut buf, &state.theme);
+        let rendered: String = (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .filter_map(|x| buf.cell((x, y)).map(ratatui::buffer::Cell::symbol))
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("option-09"), "{rendered}");
+    }
+
+    #[test]
+    fn approval_interrupting_overlay_arms_hotkeys_after_grace_ticks() {
+        use crate::ProviderAuthItem;
+
+        let mut state = test_state();
+        state.apply_tui_event(
+            TuiEvent::OpenAuthOverlay {
+                providers: vec![ProviderAuthItem {
+                    provider_id: "anthropic".to_owned(),
+                    display_name: "Anthropic".to_owned(),
+                    default_env_var: "ANTHROPIC_API_KEY".to_owned(),
+                    default_base_url: None,
+                    protocol: WireProtocol::AnthropicMessages,
+                    is_active: true,
+                    status_label: "not configured".to_owned(),
+                    has_saved_key: false,
+                    has_env_key: false,
+                    saved_base_url: None,
+                    is_custom_entry: false,
+                }],
+                focus_provider: None,
+            },
+            80,
+        );
+        let cid = ToolCallId::new("c_guard").unwrap();
+        state.apply_agent_event(
+            AgentEvent::ApprovalRequested {
+                turn_id: TurnId::new(),
+                call_id: cid.clone(),
+                tool_name: "shell_exec".to_owned(),
+                input: json!({"command": "echo hi"}),
+                capability: CapabilityKind::ProcessExec,
+                reason: "confirm".to_owned(),
+            },
+            80,
+        );
+        let Some(ActiveOverlay::Approval(ref app)) = state.overlay else {
+            panic!("expected Approval overlay");
+        };
+        assert_eq!(app.selected, 3);
+        let armed_after = app.hotkeys_armed_after_tick;
+        assert!(armed_after > state.tick_count);
+
+        for code in [
+            KeyCode::Char('y'),
+            KeyCode::Char('s'),
+            KeyCode::Char('e'),
+            KeyCode::Enter,
+        ] {
+            assert_eq!(state.handle_key(key(code), 80, 24), Vec::new());
+            assert!(matches!(state.overlay, Some(ActiveOverlay::Approval(_))));
+        }
+
+        while state.tick_count < armed_after {
+            state.tick();
+        }
+        let approved = state.handle_key(key(KeyCode::Char('y')), 80, 24);
+        assert_eq!(
+            approved,
+            vec![TuiAction::ApprovalResponse {
+                call_id: cid,
+                decision: ApprovalDecision::ApproveOnce,
+                switch_to_auto_edit: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn backslash_and_idle_alt_enter_support_multiline_slash_input() {
+        let mut state = test_state();
+        for c in "/echo foo\\".chars() {
+            state.handle_key(key(KeyCode::Char(c)), 80, 24);
+        }
+        assert_eq!(state.handle_key(key(KeyCode::Enter), 80, 24), Vec::new());
+        for c in "bar".chars() {
+            state.handle_key(key(KeyCode::Char(c)), 80, 24);
+        }
+        assert_eq!(state.composer.text(), "/echo foo\nbar");
+
+        assert_eq!(
+            state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT), 80, 24),
+            Vec::new()
+        );
+        for c in "baz".chars() {
+            state.handle_key(key(KeyCode::Char(c)), 80, 24);
+        }
+        assert_eq!(state.composer.text(), "/echo foo\nbar\nbaz");
+
+        let submitted = state.handle_key(key(KeyCode::Enter), 80, 24);
+        assert_eq!(
+            submitted,
+            vec![TuiAction::ExecuteSlash {
+                name: "echo".to_owned(),
+                args: "foo\nbar\nbaz".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn model_picker_and_settings_strip_long_vendor_prefix_but_preserve_switch_action() {
+        use medal_core::CacheTtl;
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+
+        let mut state = test_state();
+        state.models = vec![ModelOption {
+            provider_id: "openrouter".to_owned(),
+            model_id: "workbuddy-ai/deepseek-v4.1-flash".to_owned(),
+            display_name: "DeepSeek V4.1 Flash".to_owned(),
+            protocol: WireProtocol::OpenAiChat,
+            context_window: 128_000,
+            max_output_tokens: 8_192,
+            supports_thinking: true,
+            input_per_mtok: None,
+            output_per_mtok: None,
+            auth_ready: true,
+            auth_tag: None,
+        }];
+        state.apply_tui_event(TuiEvent::OpenModelPicker, 46);
+        let h = desired_viewport_height(&state, 46, 20);
+        let area = Rect::new(0, 0, 46, h);
+        let mut buf = Buffer::empty(area);
+        render_inline_viewport(&state, area, 20, &mut buf);
+        let rendered: String = (0..h)
+            .map(|y| {
+                (0..46)
+                    .filter_map(|x| buf.cell((x, y)).map(ratatui::buffer::Cell::symbol))
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("deepseek-v4.1-flash"), "{rendered}");
+        assert!(!rendered.contains("workbuddy-ai/"), "{rendered}");
+
+        let switch_act = state.handle_key(key(KeyCode::Enter), 46, 20);
+        assert_eq!(
+            switch_act,
+            vec![TuiAction::SwitchModel(
+                "openrouter/workbuddy-ai/deepseek-v4.1-flash".to_owned()
+            )]
+        );
+
+        state.apply_tui_event(
+            TuiEvent::OpenSettingsOverlay(SettingsSnapshot {
+                model_id: "workbuddy-ai/deepseek-v4.1-flash".to_owned(),
+                effort: "medium".to_owned(),
+                policy_mode: PolicyMode::Standard,
+                cache_ttl: CacheTtl::Standard,
+                sandbox_enabled: true,
+                sandbox_locked: false,
+                read_only: false,
+                load_project_memory: true,
+                show_live_thinking: false,
+                max_tokens: 16384,
+                max_turn_steps: 32,
+                base_url: None,
+                has_project_config: false,
+                trust_project_config: false,
+                fullscreen: false,
+                mouse_scroll: true,
+                markdown_line_numbers: true,
+                config_path: "~/.medal/config.toml".to_owned(),
+                api_key_summary: "configured".to_owned(),
+            }),
+            50,
+        );
+        let sh = desired_viewport_height(&state, 50, 20);
+        let s_area = Rect::new(0, 0, 50, sh);
+        let mut s_buf = Buffer::empty(s_area);
+        render_inline_viewport(&state, s_area, 20, &mut s_buf);
+        let s_rendered: String = (0..sh)
+            .map(|y| {
+                (0..50)
+                    .filter_map(|x| s_buf.cell((x, y)).map(ratatui::buffer::Cell::symbol))
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(s_rendered.contains("deepseek-v4.1-flash ▸"), "{s_rendered}");
+        assert!(!s_rendered.contains("workbuddy-ai/"), "{s_rendered}");
     }
 }

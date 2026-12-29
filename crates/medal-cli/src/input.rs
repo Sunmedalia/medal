@@ -394,6 +394,8 @@ fn truncate_utf8_prefix(text: &str, max_bytes: usize) -> (String, bool) {
     (text[..end].to_owned(), true)
 }
 
+const MAX_CAPTURED_SHELL_BYTES: usize = 64 * 1024;
+
 /// 在工作区中直接执行本地 `!command` Shell 逃逸命令，不进入智能体上下文且零 Token 消耗。
 pub async fn run_local_shell(command: &str, workspace_root: &Path) -> Result<i32, CliError> {
     let trimmed = command.trim();
@@ -432,6 +434,67 @@ pub async fn run_local_shell(command: &str, workspace_root: &Path) -> Result<i32
             let _ = ctrl;
             let _ = child.kill().await;
             let _ = child.wait().await;
+            Err(CliError::Interrupted)
+        }
+    }
+}
+
+/// 在工作区中执行本地 `!command` 并捕获输出，用于 `/fullscreen` 模式下免切屏回显。
+pub async fn run_local_shell_captured(
+    command: &str,
+    workspace_root: &Path,
+) -> Result<(i32, String), CliError> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::Parse(
+            "usage: !<shell command> (for example !git status)".to_owned(),
+        ));
+    }
+
+    #[cfg(unix)]
+    let mut cmd = {
+        let mut c = tokio::process::Command::new("sh");
+        c.arg("-c").arg(trimmed);
+        c
+    };
+    #[cfg(not(unix))]
+    let mut cmd = {
+        let mut c = tokio::process::Command::new("cmd");
+        c.arg("/C").arg(trimmed);
+        c
+    };
+
+    cmd.current_dir(workspace_root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let child = cmd.spawn()?;
+    tokio::select! {
+        out_res = child.wait_with_output() => {
+            let output = out_res?;
+            let code = output.status.code().unwrap_or(1);
+            let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
+            let err_txt = String::from_utf8_lossy(&output.stderr);
+            if !err_txt.is_empty() {
+                if !combined.is_empty() && !combined.ends_with('\n') {
+                    combined.push('\n');
+                }
+                combined.push_str(&err_txt);
+            }
+            if combined.len() > MAX_CAPTURED_SHELL_BYTES {
+                let mut end = MAX_CAPTURED_SHELL_BYTES;
+                while !combined.is_char_boundary(end) {
+                    end = end.saturating_sub(1);
+                }
+                combined.truncate(end);
+                combined.push_str("\n… [output truncated]");
+            }
+            Ok((code, combined))
+        }
+        ctrl = tokio::signal::ctrl_c() => {
+            let _ = ctrl;
             Err(CliError::Interrupted)
         }
     }

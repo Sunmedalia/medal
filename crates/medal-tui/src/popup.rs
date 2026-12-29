@@ -18,14 +18,18 @@ use tokio::sync::mpsc;
 
 use crate::chrome::{render_box_bottom_hints, render_box_top};
 use crate::diff::build_edit_preview_diff;
+use crate::markdown::MarkdownRenderOptions;
 use crate::overlay_auth::AuthOverlayState;
 use crate::overlay_doctor::DoctorOverlayState;
 use crate::overlay_settings::SettingsOverlayState;
+use crate::overlay_statusbar::StatusBarOverlayState;
 use crate::theme::ThemePalette;
 use crate::transcript::{
-    TranscriptEntry, TranscriptLog, format_tool_header, render_entry_inspector,
+    TranscriptEntry, TranscriptLog, format_tool_header, render_entry_inspector_with_opts,
 };
-use crate::wrap::{display_width, truncate_line_to_width, truncate_str_to_width, wrap_line};
+use crate::wrap::{
+    display_width, strip_model_vendor, truncate_line_to_width, truncate_str_to_width, wrap_line,
+};
 
 const MAX_INDEXED_FILES: usize = 4_000;
 pub(crate) const MAX_POPUP_ROWS: usize = 8;
@@ -65,6 +69,10 @@ pub enum SlashCompleterKind {
     DoctorAction,
     /// 补全 `/sessions` 子动作。
     SessionsAction,
+    /// 补全 `/fullscreen` 子动作。
+    FullscreenArg,
+    /// 补全 `/statusbar` 预设与动作。
+    StatusBarArg,
 }
 
 /// 斜杠命令元信息快照（供实时补全与 `/help` 展示）。
@@ -227,6 +235,22 @@ pub struct CompletionItem {
     pub match_indices: Vec<usize>,
     /// 接受命令后是否自动补尾随空格。
     pub append_space: bool,
+    /// 若为 `true`，说明选中后仍需继续输入或补全后续片段（如目录或前置 Flag），按 `Enter` 不直接提交。
+    pub continues_input: bool,
+}
+
+/// 当前自动补全弹窗触发的上下文类别。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AutocompleteKind {
+    /// 无补全。
+    #[default]
+    None,
+    /// 正在补全 `/<command>` 主命令。
+    SlashCommand,
+    /// 正在补全 `/<command> <arg>` 参数。
+    SlashArg,
+    /// 正在补全 `@<path>` 工作区文件。
+    AtFile,
 }
 
 /// 编辑区上方的自动补全浮动面板状态。
@@ -244,6 +268,10 @@ pub struct AutocompletePopup {
     pub visible: bool,
     /// 用户是否已用上下方向键在浮窗内移动选择。
     pub navigated: bool,
+    /// 当前候选集合所属的语法上下文。
+    pub kind: AutocompleteKind,
+    /// 当前是否显示精简后的模型名称（超宽时优先隐藏厂商前缀）。
+    compact_model_display: bool,
 }
 
 impl AutocompletePopup {
@@ -254,6 +282,8 @@ impl AutocompletePopup {
         self.scroll = 0;
         self.visible = false;
         self.navigated = false;
+        self.kind = AutocompleteKind::None;
+        self.compact_model_display = false;
     }
 
     /// 上移选中项。
@@ -326,38 +356,65 @@ impl AutocompletePopup {
                     complete_slash_commands(commands, &needle),
                     trimmed_start,
                     prefix.len(),
+                    AutocompleteKind::SlashCommand,
+                    false,
                 );
                 return;
             }
 
-            if let Some((cmd_raw, rest)) = after_slash.split_once(char::is_whitespace)
-                && !rest.contains(char::is_whitespace)
-            {
+            if let Some((cmd_raw, rest)) = after_slash.split_once(char::is_whitespace) {
                 let arg_part = rest.trim_start_matches(char::is_whitespace);
-                let arg_start = prefix.len() - arg_part.len();
-                let candidates = compute_arg_candidates(
-                    cmd_raw, arg_part, commands, models, sessions, providers, files,
-                );
-                self.set_candidates(candidates, arg_start, prefix.len());
-                return;
+                if !arg_part.contains(char::is_whitespace) {
+                    let arg_start = prefix.len() - arg_part.len();
+                    let (candidates, compact_models) = compute_arg_candidates(
+                        cmd_raw, arg_part, commands, models, sessions, providers, files,
+                    );
+                    self.set_candidates(
+                        candidates,
+                        arg_start,
+                        prefix.len(),
+                        AutocompleteKind::SlashArg,
+                        compact_models,
+                    );
+                    return;
+                }
             }
         }
 
         if let Some((at_start, needle)) = find_at_prefix(prefix) {
-            self.set_candidates(complete_at_files(files, needle), at_start, prefix.len());
+            self.set_candidates(
+                complete_at_files(files, needle),
+                at_start,
+                prefix.len(),
+                AutocompleteKind::AtFile,
+                false,
+            );
             return;
         }
 
         self.clear();
     }
 
-    fn set_candidates(&mut self, items: Vec<CompletionItem>, start: usize, end: usize) {
+    fn set_candidates(
+        &mut self,
+        items: Vec<CompletionItem>,
+        start: usize,
+        end: usize,
+        kind: AutocompleteKind,
+        compact_model_display: bool,
+    ) {
         self.items = items;
         self.replace_range = (start, end);
         self.selected = 0;
         self.scroll = 0;
         self.visible = !self.items.is_empty();
         self.navigated = false;
+        self.kind = if self.visible {
+            kind
+        } else {
+            AutocompleteKind::None
+        };
+        self.compact_model_display = self.visible && compact_model_display;
     }
 
     /// 浮窗当前所需显示行数（包含上下边框）。
@@ -405,62 +462,102 @@ impl AutocompletePopup {
             let Some(item) = self.items.get(idx) else {
                 break;
             };
-            let is_sel = idx == self.selected;
-            let base_style = if is_sel {
-                theme.selection
-            } else {
-                theme.normal
-            };
-            let hl_style = if is_sel {
-                theme.selection
-            } else {
-                theme.match_highlight
-            };
-            let desc_style = if is_sel { theme.selection } else { theme.dim };
-
-            let left_budget = (inner_w / 2).max(16).min(inner_w);
-            let mut left_spans = highlight_matched_str(
-                &item.display,
-                &item.match_indices,
-                base_style,
-                hl_style,
-                left_budget,
-            );
-            let left_w: usize = left_spans
-                .iter()
-                .map(|s| display_width(s.content.as_ref()))
-                .sum();
-
-            let mut spans = vec![Span::styled("  ", theme.border_focus)];
-            spans.append(&mut left_spans);
-
-            let right_budget = inner_w.saturating_sub(left_w).saturating_sub(2);
-            if right_budget > 4 && !item.description.is_empty() {
-                spans.push(Span::styled("  ", base_style));
-                let desc = truncate_str_to_width(&item.description, right_budget);
-                let used = left_w + 2 + display_width(&desc);
-                spans.push(Span::styled(desc, desc_style));
-                let pad = inner_w.saturating_sub(used);
-                if pad > 0 {
-                    spans.push(Span::styled(" ".repeat(pad), base_style));
-                }
-            } else {
-                let pad = inner_w.saturating_sub(left_w);
-                if pad > 0 {
-                    spans.push(Span::styled(" ".repeat(pad), base_style));
-                }
-            }
-            spans.push(Span::styled("  ", theme.border_focus));
             let row_y = area
                 .y
                 .saturating_add(1)
                 .saturating_add(u16::try_from(row).unwrap_or(0));
-            Line::from(spans).render(Rect::new(area.x, row_y, area.width, 1), buf);
+            self.render_item_row(
+                item,
+                idx == self.selected,
+                inner_w,
+                Rect::new(area.x, row_y, area.width, 1),
+                buf,
+                theme,
+            );
         }
 
         let bottom_y = area.y.saturating_add(area.height.saturating_sub(1));
-        Line::from(Span::styled(" ".repeat(box_w), theme.border_focus))
-            .render(Rect::new(area.x, bottom_y, area.width, 1), buf);
+        let hint = truncate_str_to_width(
+            " ↑/↓ move · Enter select · Tab complete · Esc dismiss ",
+            box_w,
+        );
+        let fill_bot = box_w.saturating_sub(display_width(&hint));
+        Line::from(vec![
+            Span::styled(hint, theme.dim),
+            Span::styled(" ".repeat(fill_bot), theme.border_focus),
+        ])
+        .render(Rect::new(area.x, bottom_y, area.width, 1), buf);
+    }
+
+    fn render_item_row(
+        &self,
+        item: &CompletionItem,
+        is_sel: bool,
+        inner_w: usize,
+        row_rect: Rect,
+        buf: &mut Buffer,
+        theme: &ThemePalette,
+    ) {
+        let base_style = if is_sel {
+            theme.selection
+        } else {
+            theme.normal
+        };
+        let hl_style = if is_sel {
+            theme.selection
+        } else {
+            theme.match_highlight
+        };
+        let desc_style = if is_sel { theme.selection } else { theme.dim };
+
+        let left_budget = (inner_w / 2).max(16).min(inner_w);
+        let mut shifted_indices: Option<Vec<usize>> = None;
+        let mut display_text = item.display.as_str();
+        if self.compact_model_display
+            && display_width(display_text) > left_budget
+            && let Some((prefix_chars, short_model)) = strip_model_vendor(display_text)
+        {
+            display_text = short_model;
+            shifted_indices = Some(
+                item.match_indices
+                    .iter()
+                    .filter_map(|&i| i.checked_sub(prefix_chars))
+                    .collect(),
+            );
+        }
+        let mut left_spans = highlight_matched_str(
+            display_text,
+            shifted_indices.as_deref().unwrap_or(&item.match_indices),
+            base_style,
+            hl_style,
+            left_budget,
+        );
+        let left_w: usize = left_spans
+            .iter()
+            .map(|s| display_width(s.content.as_ref()))
+            .sum();
+
+        let mut spans = vec![Span::styled("  ", theme.border_focus)];
+        spans.append(&mut left_spans);
+
+        let right_budget = inner_w.saturating_sub(left_w).saturating_sub(2);
+        if right_budget > 4 && !item.description.is_empty() {
+            spans.push(Span::styled("  ", base_style));
+            let desc = truncate_str_to_width(&item.description, right_budget);
+            let used = left_w + 2 + display_width(&desc);
+            spans.push(Span::styled(desc, desc_style));
+            let pad = inner_w.saturating_sub(used);
+            if pad > 0 {
+                spans.push(Span::styled(" ".repeat(pad), base_style));
+            }
+        } else {
+            let pad = inner_w.saturating_sub(left_w);
+            if pad > 0 {
+                spans.push(Span::styled(" ".repeat(pad), base_style));
+            }
+        }
+        spans.push(Span::styled("  ", theme.border_focus));
+        Line::from(spans).render(row_rect, buf);
     }
 }
 
@@ -484,6 +581,7 @@ fn complete_slash_commands(commands: &[SlashCommandItem], needle: &str) -> Vec<C
                         description: base_desc,
                         match_indices: shifted,
                         append_space: cmd.arg_hint.is_some(),
+                        continues_input: false,
                     },
                 ));
             }
@@ -504,6 +602,7 @@ fn complete_slash_commands(commands: &[SlashCommandItem], needle: &str) -> Vec<C
                     },
                     match_indices: Vec::new(),
                     append_space: cmd.arg_hint.is_some(),
+                    continues_input: false,
                 },
             ))
         })
@@ -532,6 +631,7 @@ fn complete_at_files(files: &FileIndex, needle: &str) -> Vec<CompletionItem> {
                     description: if path.ends_with('/') { "dir" } else { "file" }.to_owned(),
                     match_indices: shifted,
                     append_space: !path.ends_with('/'),
+                    continues_input: true,
                 },
             ))
         })
@@ -563,16 +663,36 @@ fn compute_arg_candidates(
     sessions: &[SessionOption],
     providers: &[String],
     files: &FileIndex,
-) -> Vec<CompletionItem> {
+) -> (Vec<CompletionItem>, bool) {
     let key = cmd_raw.to_ascii_lowercase();
     let Some(cmd) = commands
         .iter()
         .find(|c| c.name == key || c.aliases.iter().any(|a| a == &key))
     else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let needle = arg_prefix.to_ascii_lowercase();
     match cmd.completer {
+        SlashCompleterKind::ProviderId => (complete_provider_ids(providers, &needle), false),
+        SlashCompleterKind::CommandName => (complete_command_names(commands, &needle), false),
+        SlashCompleterKind::ModelId => (complete_model_ids(models, &needle), true),
+        SlashCompleterKind::SessionId => (complete_session_ids(sessions, &needle), false),
+        SlashCompleterKind::PlanArg => {
+            let mut out = filter_static_choices(
+                &[("off", "Exit Plan mode"), ("exit", "Exit Plan mode")],
+                &needle,
+            );
+            out.extend(complete_file_items(files, &needle));
+            (out, false)
+        }
+        SlashCompleterKind::FilePath => (complete_file_items(files, &needle), false),
+        SlashCompleterKind::None => (Vec::new(), false),
+        other => (static_arg_candidates(other, &needle), false),
+    }
+}
+
+fn static_arg_candidates(completer: SlashCompleterKind, needle: &str) -> Vec<CompletionItem> {
+    match completer {
         SlashCompleterKind::PolicyMode => filter_static_choices(
             &[
                 ("standard", "Ask on write & shell"),
@@ -581,7 +701,7 @@ fn compute_arg_candidates(
                 ("bypass-approvals", "Skip Ask prompts (keep Deny)"),
                 ("dangerously-bypass-all", "Skip soft Deny (keep HardDeny)"),
             ],
-            &needle,
+            needle,
         ),
         SlashCompleterKind::Effort => filter_static_choices(
             &[
@@ -592,37 +712,37 @@ fn compute_arg_candidates(
                 ("max", "Maximum reasoning depth"),
                 ("off", "Disable thinking"),
             ],
-            &needle,
+            needle,
         ),
         SlashCompleterKind::PermissionsAction => filter_static_choices(
             &[
                 ("list", "Inspect rules & session approvals"),
                 ("reset", "Clear session tool approvals"),
             ],
-            &needle,
+            needle,
         ),
         SlashCompleterKind::MemoryAction => filter_static_choices(
             &[
                 ("list", "List discovered instruction files"),
                 ("reload", "Rescan memory & custom commands"),
             ],
-            &needle,
+            needle,
         ),
-        SlashCompleterKind::ReviewFlag => filter_static_choices(
+        SlashCompleterKind::ReviewFlag => filter_choices_with_cont(
             &[
-                ("--uncommitted", "Review staged & unstaged changes"),
-                ("--base", "Review diff against base branch"),
-                ("--commit", "Review a specific commit SHA"),
+                ("--uncommitted", "Review staged & unstaged changes", false),
+                ("--base", "Review diff against base branch", true),
+                ("--commit", "Review a specific commit SHA", true),
             ],
-            &needle,
+            needle,
         ),
-        SlashCompleterKind::ModelsAction => filter_static_choices(
+        SlashCompleterKind::ModelsAction => filter_choices_with_cont(
             &[
-                ("list", "List catalog models"),
-                ("show", "Inspect details of a model"),
-                ("sync", "Sync models.dev catalog online"),
+                ("list", "List catalog models", false),
+                ("show", "Inspect details of a model", true),
+                ("sync", "Sync models.dev catalog online", false),
             ],
-            &needle,
+            needle,
         ),
         SlashCompleterKind::ConfigAction => filter_static_choices(
             &[
@@ -631,37 +751,43 @@ fn compute_arg_candidates(
                 ("edit", "Open interactive /settings editor"),
                 ("reload", "Reload config.toml & auth.json from disk"),
             ],
-            &needle,
+            needle,
         ),
         SlashCompleterKind::DoctorAction => filter_static_choices(
             &[
                 ("report", "Print diagnostics report to transcript"),
                 ("fix", "Run safe automatic repairs"),
             ],
-            &needle,
+            needle,
         ),
-        SlashCompleterKind::SessionsAction => filter_static_choices(
+        SlashCompleterKind::SessionsAction => filter_choices_with_cont(
             &[
-                ("all", "List sessions across all workspaces"),
-                ("show", "Inspect entries in a saved session"),
-                ("delete", "Delete a saved session"),
+                ("all", "List sessions across all workspaces", false),
+                ("show", "Inspect entries in a saved session", true),
+                ("delete", "Delete a saved session", true),
             ],
-            &needle,
+            needle,
         ),
-        SlashCompleterKind::ProviderId => complete_provider_ids(providers, &needle),
-        SlashCompleterKind::CommandName => complete_command_names(commands, &needle),
-        SlashCompleterKind::ModelId => complete_model_ids(models, &needle),
-        SlashCompleterKind::SessionId => complete_session_ids(sessions, &needle),
-        SlashCompleterKind::PlanArg => {
-            let mut out = filter_static_choices(
-                &[("off", "Exit Plan mode"), ("exit", "Exit Plan mode")],
-                &needle,
-            );
-            out.extend(complete_file_items(files, &needle));
-            out
-        }
-        SlashCompleterKind::FilePath => complete_file_items(files, &needle),
-        SlashCompleterKind::None => Vec::new(),
+        SlashCompleterKind::FullscreenArg => filter_static_choices(
+            &[
+                ("toggle", "Switch between Inline and Fullscreen"),
+                ("on", "Enter interactive Fullscreen workspace"),
+                ("off", "Return to Inline scrollback mode"),
+            ],
+            needle,
+        ),
+        SlashCompleterKind::StatusBarArg => filter_static_choices(
+            &[
+                ("edit", "Open interactive status bar customizer"),
+                ("balanced", "Balanced 1-row bar + Effort dots"),
+                ("rich", "Rich 2-row workspace, Git & token bar"),
+                ("minimal", "Minimal 1-row ring chart"),
+                ("compact", "Compact dots + stacked token bar"),
+                ("reset", "Restore default Balanced layout"),
+            ],
+            needle,
+        ),
+        _ => Vec::new(),
     }
 }
 
@@ -673,35 +799,81 @@ fn complete_provider_ids(providers: &[String], needle: &str) -> Vec<CompletionIt
     };
     source.sort_unstable();
     source.dedup();
-    source
+    let mut scored: Vec<(i32, usize, CompletionItem)> = source
         .into_iter()
-        .filter_map(|p| {
-            let (_, idxs) = fuzzy_score(p, needle)?;
-            Some(CompletionItem {
-                display: p.to_owned(),
-                replacement: p.to_owned(),
-                description: "provider".to_owned(),
-                match_indices: idxs,
-                append_space: false,
-            })
+        .enumerate()
+        .filter_map(|(idx, p)| {
+            let (score, idxs) = fuzzy_score(p, needle)?;
+            Some((
+                score,
+                idx,
+                CompletionItem {
+                    display: p.to_owned(),
+                    replacement: p.to_owned(),
+                    description: "provider".to_owned(),
+                    match_indices: idxs,
+                    append_space: false,
+                    continues_input: false,
+                },
+            ))
         })
-        .collect()
+        .collect();
+    if !needle.is_empty() {
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    }
+    scored.into_iter().map(|(_, _, it)| it).collect()
 }
 
 fn filter_static_choices(choices: &[(&str, &str)], needle: &str) -> Vec<CompletionItem> {
-    choices
+    let mut scored: Vec<(i32, usize, CompletionItem)> = choices
         .iter()
-        .filter_map(|(choice, desc)| {
-            let (_, idxs) = fuzzy_score(choice, needle)?;
-            Some(CompletionItem {
-                display: (*choice).to_owned(),
-                replacement: (*choice).to_owned(),
-                description: (*desc).to_owned(),
-                match_indices: idxs,
-                append_space: false,
-            })
+        .enumerate()
+        .filter_map(|(idx, (choice, desc))| {
+            let (score, idxs) = fuzzy_score(choice, needle)?;
+            Some((
+                score,
+                idx,
+                CompletionItem {
+                    display: (*choice).to_owned(),
+                    replacement: (*choice).to_owned(),
+                    description: (*desc).to_owned(),
+                    match_indices: idxs,
+                    append_space: false,
+                    continues_input: false,
+                },
+            ))
         })
-        .collect()
+        .collect();
+    if !needle.is_empty() {
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    }
+    scored.into_iter().map(|(_, _, it)| it).collect()
+}
+
+fn filter_choices_with_cont(choices: &[(&str, &str, bool)], needle: &str) -> Vec<CompletionItem> {
+    let mut scored: Vec<(i32, usize, CompletionItem)> = choices
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, (choice, desc, cont))| {
+            let (score, idxs) = fuzzy_score(choice, needle)?;
+            Some((
+                score,
+                idx,
+                CompletionItem {
+                    display: (*choice).to_owned(),
+                    replacement: (*choice).to_owned(),
+                    description: (*desc).to_owned(),
+                    match_indices: idxs,
+                    append_space: *cont,
+                    continues_input: *cont,
+                },
+            ))
+        })
+        .collect();
+    if !needle.is_empty() {
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    }
+    scored.into_iter().map(|(_, _, it)| it).collect()
 }
 
 fn complete_command_names(commands: &[SlashCommandItem], needle: &str) -> Vec<CompletionItem> {
@@ -717,6 +889,7 @@ fn complete_command_names(commands: &[SlashCommandItem], needle: &str) -> Vec<Co
                     description: c.summary.clone(),
                     match_indices: idxs,
                     append_space: false,
+                    continues_input: false,
                 },
             ))
         })
@@ -738,6 +911,7 @@ fn complete_model_ids(models: &[ModelOption], needle: &str) -> Vec<CompletionIte
                     description: format!("{} · {}k ctx", m.provider_id, m.context_window / 1000),
                     match_indices: idxs,
                     append_space: false,
+                    continues_input: false,
                 },
             ))
         })
@@ -747,37 +921,51 @@ fn complete_model_ids(models: &[ModelOption], needle: &str) -> Vec<CompletionIte
 }
 
 fn complete_session_ids(sessions: &[SessionOption], needle: &str) -> Vec<CompletionItem> {
-    let mut out: Vec<CompletionItem> = sessions
+    let mut scored: Vec<(i32, usize, CompletionItem)> = sessions
         .iter()
-        .filter_map(|s| {
+        .enumerate()
+        .filter_map(|(idx, s)| {
             let sid = s.id.to_string();
             let short = &sid[..sid.len().min(8)];
-            let (_, idxs) = fuzzy_score(&sid, needle)?;
-            Some(CompletionItem {
-                display: short.to_owned(),
-                replacement: short.to_owned(),
-                description: s
-                    .title
-                    .clone()
-                    .unwrap_or_else(|| format!("{} ({} entries)", s.model, s.entry_count)),
-                match_indices: idxs,
-                append_space: false,
-            })
+            let (score, idxs) = fuzzy_score(&sid, needle)?;
+            Some((
+                score,
+                idx + 1,
+                CompletionItem {
+                    display: short.to_owned(),
+                    replacement: short.to_owned(),
+                    description: s
+                        .title
+                        .clone()
+                        .unwrap_or_else(|| format!("{} ({} entries)", s.model, s.entry_count)),
+                    match_indices: idxs,
+                    append_space: false,
+                    continues_input: false,
+                },
+            ))
         })
         .collect();
-    if "last".starts_with(needle) {
-        out.insert(
+    if let Some((score, idxs)) = fuzzy_score("last", needle) {
+        scored.insert(
             0,
-            CompletionItem {
-                display: "last".to_owned(),
-                replacement: "last".to_owned(),
-                description: "Latest session in workspace".to_owned(),
-                match_indices: Vec::new(),
-                append_space: false,
-            },
+            (
+                score,
+                0,
+                CompletionItem {
+                    display: "last".to_owned(),
+                    replacement: "last".to_owned(),
+                    description: "Latest session in workspace".to_owned(),
+                    match_indices: idxs,
+                    append_space: false,
+                    continues_input: false,
+                },
+            ),
         );
     }
-    out
+    if !needle.is_empty() {
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    }
+    scored.into_iter().map(|(_, _, it)| it).collect()
 }
 
 fn complete_file_items(files: &FileIndex, needle: &str) -> Vec<CompletionItem> {
@@ -786,14 +974,16 @@ fn complete_file_items(files: &FileIndex, needle: &str) -> Vec<CompletionItem> {
         .iter()
         .filter_map(|path| {
             let (score, idxs) = fuzzy_score(path, needle)?;
+            let is_dir = path.ends_with('/');
             Some((
                 score,
                 CompletionItem {
                     display: path.clone(),
                     replacement: path.clone(),
-                    description: if path.ends_with('/') { "dir" } else { "file" }.to_owned(),
+                    description: if is_dir { "dir" } else { "file" }.to_owned(),
                     match_indices: idxs,
                     append_space: false,
+                    continues_input: is_dir,
                 },
             ))
         })
@@ -896,6 +1086,8 @@ pub struct ApprovalOverlayState {
     pub editing_reason: bool,
     /// 用户输入的拒绝理由草稿。
     pub reason_input: String,
+    /// 在覆盖其他浮窗弹出审批时，防止正在输入中的快捷键瞬间误确认的解锁 tick 阈值。
+    pub hotkeys_armed_after_tick: u64,
     // 当前页和末页由实际渲染尺寸决定（均从零开始）。
     preview_pages: std::cell::Cell<(usize, usize)>,
     preview_cache: std::cell::RefCell<Option<ApprovalPreviewCache>>,
@@ -913,6 +1105,7 @@ impl ApprovalOverlayState {
         self.selected = 0;
         self.editing_reason = false;
         self.reason_input.clear();
+        self.hotkeys_armed_after_tick = 0;
         self.preview_pages.set((0, 0));
         *self.preview_cache.borrow_mut() = None;
         item
@@ -1009,7 +1202,11 @@ impl ApprovalOverlayState {
         read_only: bool,
     ) -> Option<(u16, u16)> {
         let req = self.front()?;
-        if area.width < 16 || area.height < 6 {
+        if area.width < 16 || area.height < 3 {
+            return None;
+        }
+        if area.height < 6 {
+            render_compact_approval(req, area, buf, theme, read_only);
             return None;
         }
         let box_w = usize::from(area.width);
@@ -1052,32 +1249,7 @@ impl ApprovalOverlayState {
         let avail_preview = visible_body.saturating_sub(body.len());
         let (page, last) =
             self.append_cached_preview(req, area.width, theme, avail_preview, &mut body);
-        for row in 0..visible_body {
-            let y = area
-                .y
-                .saturating_add(1)
-                .saturating_add(u16::try_from(row).unwrap_or(0));
-            let mut spans = vec![Span::styled("│ ", theme.warn)];
-            let mut line_w = 0usize;
-            if let Some(line) = body.get(row) {
-                let clipped = crate::wrap::truncate_line_to_width(
-                    line,
-                    u16::try_from(inner_w).unwrap_or(u16::MAX),
-                );
-                line_w = clipped
-                    .spans
-                    .iter()
-                    .map(|s| display_width(s.content.as_ref()))
-                    .sum();
-                spans.extend(clipped.spans);
-            }
-            let pad = inner_w.saturating_sub(line_w);
-            if pad > 0 {
-                spans.push(Span::raw(" ".repeat(pad)));
-            }
-            spans.push(Span::styled(" │", theme.warn));
-            Line::from(spans).render(Rect::new(area.x, y, area.width, 1), buf);
-        }
+        render_approval_body(&body, visible_body, area, inner_w, buf, theme);
 
         let cursor_pos = self.editing_reason.then(|| {
             let ry = area.y.saturating_add(area.height.saturating_sub(3));
@@ -1115,6 +1287,65 @@ impl ApprovalOverlayState {
 
         cursor_pos
     }
+}
+
+fn render_approval_body(
+    body: &[Line<'static>],
+    visible_body: usize,
+    area: Rect,
+    inner_w: usize,
+    buf: &mut Buffer,
+    theme: &ThemePalette,
+) {
+    for row in 0..visible_body {
+        let y = area
+            .y
+            .saturating_add(1)
+            .saturating_add(u16::try_from(row).unwrap_or(0));
+        let mut spans = vec![Span::styled("│ ", theme.warn)];
+        let mut line_w = 0usize;
+        if let Some(line) = body.get(row) {
+            let clipped = crate::wrap::truncate_line_to_width(
+                line,
+                u16::try_from(inner_w).unwrap_or(u16::MAX),
+            );
+            line_w = clipped
+                .spans
+                .iter()
+                .map(|s| display_width(s.content.as_ref()))
+                .sum();
+            spans.extend(clipped.spans);
+        }
+        let pad = inner_w.saturating_sub(line_w);
+        if pad > 0 {
+            spans.push(Span::raw(" ".repeat(pad)));
+        }
+        spans.push(Span::styled(" │", theme.warn));
+        Line::from(spans).render(Rect::new(area.x, y, area.width, 1), buf);
+    }
+}
+
+fn render_compact_approval(
+    req: &PendingApproval,
+    area: Rect,
+    buf: &mut Buffer,
+    theme: &ThemePalette,
+    read_only: bool,
+) {
+    let w = usize::from(area.width);
+    let header = escape_untrusted_text(&format_tool_header(&req.tool_name, Some(&req.input)));
+    let row0 = truncate_str_to_width(&format!(" Approval Required: {header}"), w);
+    Line::from(Span::styled(row0, theme.warn))
+        .render(Rect::new(area.x, area.y, area.width, 1), buf);
+    let actions = if read_only {
+        " [y] once  [s] session  [n] deny "
+    } else {
+        " [y] once  [s] sess  [e] auto  [n] deny "
+    };
+    Line::from(Span::styled(truncate_str_to_width(actions, w), theme.bold)).render(
+        Rect::new(area.x, area.y.saturating_add(1), area.width, 1),
+        buf,
+    );
 }
 
 fn render_deny_reason_row(
@@ -1503,6 +1734,132 @@ impl SessionPickerState {
     }
 }
 
+/// `/mode` 或 `/effort` 无参触发的轻量快速单选浮窗（支持 Turn 运行中直达展示）。
+#[derive(Debug, Clone)]
+pub struct QuickSelectItem {
+    /// 提交给斜杠命令的参数值。
+    pub value: String,
+    /// 显示名。
+    pub label: String,
+    /// 右侧说明。
+    pub description: String,
+    /// 当前是否处于激活态。
+    pub is_active: bool,
+    /// 是否被当前安全策略锁定。
+    pub locked: bool,
+}
+
+/// 通用单选快速面板状态。
+#[derive(Debug, Clone)]
+pub struct QuickSelectOverlayState {
+    /// 面板标题。
+    pub title: String,
+    /// 选中后派发的命令名（如 `"mode"` / `"effort"`）。
+    pub command_name: String,
+    /// 候选项列表。
+    pub items: Vec<QuickSelectItem>,
+    /// 当前高亮下标。
+    pub selected: usize,
+    /// 列表滚动偏移。
+    pub scroll: usize,
+}
+
+impl QuickSelectOverlayState {
+    /// 创建快速选择器，默认高亮当前激活项。
+    pub fn new(
+        title: impl Into<String>,
+        command_name: impl Into<String>,
+        items: Vec<QuickSelectItem>,
+    ) -> Self {
+        let selected = items.iter().position(|it| it.is_active).unwrap_or(0);
+        Self {
+            title: title.into(),
+            command_name: command_name.into(),
+            items,
+            selected,
+            scroll: 0,
+        }
+    }
+
+    /// 渲染快速选择器浮窗。
+    pub fn render(&self, area: Rect, buf: &mut Buffer, theme: &ThemePalette) -> Option<(u16, u16)> {
+        if area.width < 18 || area.height < 4 {
+            return None;
+        }
+        render_box_top(
+            area,
+            buf,
+            &format!(" {} ", self.title),
+            None,
+            theme.border_focus,
+            theme.brand,
+        );
+        let inner_w = usize::from(area.width).saturating_sub(4);
+        let visible = usize::from(area.height.saturating_sub(2));
+        let mut eff_scroll = self.scroll;
+        if visible > 0 {
+            if self.selected < eff_scroll {
+                eff_scroll = self.selected;
+            } else if self.selected >= eff_scroll + visible {
+                eff_scroll = self.selected + 1 - visible;
+            }
+        }
+        for row in 0..visible {
+            let idx = eff_scroll + row;
+            let y = area
+                .y
+                .saturating_add(1)
+                .saturating_add(u16::try_from(row).unwrap_or(0));
+            let Some(item) = self.items.get(idx) else {
+                Line::from(vec![
+                    Span::styled("  ", theme.border_focus),
+                    Span::raw(" ".repeat(inner_w)),
+                    Span::styled("  ", theme.border_focus),
+                ])
+                .render(Rect::new(area.x, y, area.width, 1), buf);
+                continue;
+            };
+            let is_sel = idx == self.selected;
+            let row_st = if is_sel {
+                theme.selection
+            } else {
+                theme.normal
+            };
+            let mark = if item.is_active { "● " } else { "  " };
+            let left =
+                truncate_str_to_width(&format!("{mark}{}", item.label), (inner_w / 2).max(12));
+            let left_w = display_width(&left);
+            let desc = truncate_str_to_width(&item.description, inner_w.saturating_sub(left_w + 2));
+            let pad = inner_w
+                .saturating_sub(left_w)
+                .saturating_sub(display_width(&desc));
+            let desc_st = if is_sel {
+                theme.selection
+            } else if item.locked {
+                theme.warn
+            } else {
+                theme.dim
+            };
+            Line::from(vec![
+                Span::styled("  ", theme.border_focus),
+                Span::styled(left, row_st),
+                Span::styled(" ".repeat(pad), row_st),
+                Span::styled(desc, desc_st),
+                Span::styled("  ", theme.border_focus),
+            ])
+            .render(Rect::new(area.x, y, area.width, 1), buf);
+        }
+        render_box_bottom_hints(
+            area,
+            buf,
+            &[("↑/↓", "move"), ("Enter", "apply"), ("Esc", "close")],
+            theme.border_focus,
+            theme,
+        );
+        None
+    }
+}
+
 /// 当前正在底部占位的交互式模态覆盖层。
 #[derive(Debug, Clone)]
 pub enum ActiveOverlay {
@@ -1518,6 +1875,10 @@ pub enum ActiveOverlay {
     Auth(AuthOverlayState),
     /// 交互式配置编辑器浮窗（`/settings`）。
     Settings(SettingsOverlayState),
+    /// 底部状态栏图形自定义浮窗（`/statusbar`）。
+    StatusBar(Box<StatusBarOverlayState>),
+    /// `/mode` 或 `/effort` 快速直选面板。
+    QuickSelect(QuickSelectOverlayState),
     /// 环境健康诊断与一键修复浮窗（`/doctor`）。
     Doctor(DoctorOverlayState),
     /// 快捷键与斜杠命令速查卡（`/help`）。
@@ -1537,6 +1898,11 @@ impl ActiveOverlay {
             Self::RewindPicker(p) => picker_height(p.filtered.len(), max_height),
             Self::Auth(a) => a.desired_height(max_height),
             Self::Settings(s) => s.desired_height(max_height),
+            Self::StatusBar(sb) => sb.desired_height(max_height),
+            Self::QuickSelect(q) => {
+                let rows = u16::try_from(q.items.len().clamp(1, MAX_POPUP_ROWS)).unwrap_or(6);
+                rows.saturating_add(2).min(max_height.max(4))
+            }
             Self::Doctor(d) => d.desired_height(max_height),
             Self::Help { .. } => max_height.clamp(8, 18),
         }
@@ -2007,6 +2373,24 @@ impl TranscriptViewerState {
         transcript: &TranscriptLog,
         theme: &ThemePalette,
     ) -> Option<(u16, u16)> {
+        self.render_with_opts(
+            area,
+            buf,
+            transcript,
+            theme,
+            MarkdownRenderOptions::default(),
+        )
+    }
+
+    /// 按指定 Markdown 选项渲染全屏 Transcript 与展开详情视图。
+    pub fn render_with_opts(
+        &mut self,
+        area: Rect,
+        buf: &mut Buffer,
+        transcript: &TranscriptLog,
+        theme: &ThemePalette,
+        md_opts: MarkdownRenderOptions,
+    ) -> Option<(u16, u16)> {
         if area.width < 12 || area.height < 4 {
             return None;
         }
@@ -2018,7 +2402,7 @@ impl TranscriptViewerState {
         for (idx, entry) in entries.iter().enumerate() {
             self.entry_start_lines.push(rendered_lines.len());
             let is_exp = self.expand_all || self.expanded.contains(&idx);
-            for line in render_entry_inspector(entry, body_w, theme, is_exp) {
+            for line in render_entry_inspector_with_opts(entry, body_w, theme, is_exp, md_opts) {
                 for wrapped in wrap_line(&line, body_w, None, None) {
                     rendered_lines.push((idx, wrapped));
                 }
@@ -2556,5 +2940,47 @@ mod tests {
         for y in 1..8 {
             assert_eq!(app_buf.cell((49, y)).unwrap().symbol(), "│");
         }
+    }
+
+    #[test]
+    fn autocomplete_strips_vendor_prefix_on_narrow_width() {
+        let cmds = vec![SlashCommandItem {
+            name: "model".to_owned(),
+            aliases: Vec::new(),
+            category: "Model".to_owned(),
+            arg_hint: Some("[model_id]".to_owned()),
+            summary: "Switch model".to_owned(),
+            completer: SlashCompleterKind::ModelId,
+        }];
+        let files = FileIndex::default();
+        let theme = ThemePalette::adaptive(true);
+        let mut model_popup = AutocompletePopup::default();
+        let long_model = ModelOption {
+            provider_id: "workbuddy-ai".to_owned(),
+            model_id: "workbuddy-ai/deepseek-v4.1-flash".to_owned(),
+            display_name: "DeepSeek V4.1 Flash".to_owned(),
+            protocol: WireProtocol::OpenAiChat,
+            context_window: 128_000,
+            max_output_tokens: 8_192,
+            supports_thinking: true,
+            input_per_mtok: None,
+            output_per_mtok: None,
+            auth_ready: true,
+            auth_tag: None,
+        };
+        let input = "/model deep";
+        model_popup.recompute(input, input.len(), &cmds, &[long_model], &[], &[], &files);
+        assert_eq!(
+            model_popup.current().unwrap().replacement,
+            "workbuddy-ai/deepseek-v4.1-flash"
+        );
+        let narrow_area = Rect::new(0, 0, 44, 4);
+        let mut narrow_buf = Buffer::empty(narrow_area);
+        model_popup.render(narrow_area, &mut narrow_buf, &theme);
+        let line_text: String = (0..44)
+            .map(|x| narrow_buf.cell((x, 1)).unwrap().symbol())
+            .collect();
+        assert!(line_text.contains("deepseek-v4.1-flash"), "{line_text}");
+        assert!(!line_text.contains("workbuddy-ai/"), "{line_text}");
     }
 }

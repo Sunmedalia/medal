@@ -253,6 +253,24 @@ pub fn builtin_command_metas() -> Vec<CommandMeta> {
             ArgCompleterKind::None,
         ),
         meta(
+            "fullscreen",
+            &["fs"],
+            CommandCategory::Diagnostics,
+            Some("[toggle | on | off]"),
+            "Toggle interactive full-screen workspace with scrollable transcript",
+            "Usage: /fullscreen [toggle | on | off]\nSwitches between Inline scrollback viewport and Alternate Screen workspace (aliases: /fs).",
+            ArgCompleterKind::FullscreenArg,
+        ),
+        meta(
+            "statusbar",
+            &["statusline", "footer"],
+            CommandCategory::Diagnostics,
+            Some("[edit | balanced | rich | minimal | compact | reset]"),
+            "Customize bottom status bar layout, modules, and graphical charts",
+            "Usage: /statusbar [edit | balanced | rich | minimal | compact | reset]\nOpens live-preview customizer or applies a named status bar preset with bar/ring/dot gauges.",
+            ArgCompleterKind::StatusBarArg,
+        ),
+        meta(
             "config",
             &[],
             CommandCategory::Diagnostics,
@@ -354,6 +372,8 @@ pub async fn execute_builtin<S: CommandSink>(
             provider_id: trimmed_opt,
         }),
         "settings" => Ok(CommandAction::OpenSettings),
+        "fullscreen" => handle_fullscreen_cmd(trimmed_opt.as_deref()),
+        "statusbar" => handle_statusbar_cmd(trimmed_opt.as_deref(), ctx),
         "effort" => {
             handle_effort_cmd(trimmed_opt.as_deref(), ctx).await?;
             Ok(CommandAction::Continue)
@@ -1606,6 +1626,40 @@ fn handle_doctor_slash_cmd<S: CommandSink>(
     }
 }
 
+fn handle_fullscreen_cmd(arg: Option<&str>) -> Result<CommandAction, CliError> {
+    match arg.map(str::to_ascii_lowercase).as_deref() {
+        None | Some("toggle") => Ok(CommandAction::SetFullscreen(None)),
+        Some("on" | "true" | "1") => Ok(CommandAction::SetFullscreen(Some(true))),
+        Some("off" | "false" | "0") => Ok(CommandAction::SetFullscreen(Some(false))),
+        Some(other) => Err(CliError::Parse(format!(
+            "unknown /fullscreen option '{other}'; expected on, off, or toggle"
+        ))),
+    }
+}
+
+fn handle_statusbar_cmd<S: CommandSink>(
+    arg: Option<&str>,
+    ctx: &mut CommandExecContext<'_, S>,
+) -> Result<CommandAction, CliError> {
+    match arg.map(str::to_ascii_lowercase).as_deref() {
+        None | Some("edit") => Ok(CommandAction::OpenStatusBar),
+        Some("reset") => {
+            ctx.renderer
+                .write_notice("/statusbar reset is available interactively inside the rich TUI.")?;
+            Ok(CommandAction::Continue)
+        }
+        Some(other) if medal_tui::StatusBarPreset::parse(other).is_some() => {
+            ctx.renderer.write_notice(&format!(
+                "/statusbar preset '{other}' can be applied and customized interactively inside the rich TUI."
+            ))?;
+            Ok(CommandAction::Continue)
+        }
+        Some(other) => Err(CliError::Parse(format!(
+            "unknown /statusbar option '{other}'; expected edit, balanced, rich, minimal, compact, or reset"
+        ))),
+    }
+}
+
 /// 格式化脱敏后的生效配置总览（供 `/config` 与 `medal config show` 共用）。
 pub fn format_config_report(cfg: &ResolvedConfig) -> String {
     let mut out = String::from("Effective medal configuration:\n");
@@ -1659,11 +1713,19 @@ pub fn format_config_report(cfg: &ResolvedConfig) -> String {
         cfg.max_tokens
     );
     let _ = writeln!(out, "  max_turn_steps:     {}", cfg.max_turn_steps);
-    let _ = write!(
+    let _ = writeln!(
         out,
         "  memory_files:       {} loaded (enabled={})",
         cfg.memory_files.len(),
         cfg.load_project_memory
+    );
+    let _ = write!(
+        out,
+        "  tui:                fullscreen={}, mouse_scroll={}, line_numbers={}, status_bar={:?}",
+        cfg.tui.fullscreen,
+        cfg.tui.mouse_scroll,
+        cfg.tui.markdown_line_numbers,
+        cfg.tui.status_bar.layout
     );
     out
 }

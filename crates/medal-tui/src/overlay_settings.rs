@@ -12,7 +12,7 @@ use crate::chrome::{
 };
 use crate::state::TuiAction;
 use crate::theme::ThemePalette;
-use crate::wrap::{display_width, truncate_str_to_width};
+use crate::wrap::{compact_model_display, display_width, truncate_str_to_width};
 
 const MAX_SETTINGS_ROWS: usize = 10;
 
@@ -46,8 +46,14 @@ pub struct SettingsSnapshot {
     pub base_url: Option<String>,
     /// 工作区是否存在 `.medal.toml`。
     pub has_project_config: bool,
-    /// 当前会话是否已信任 `.medal.toml`。
+    /// 是否已显式信任 `.medal.toml`。
     pub trust_project_config: bool,
+    /// 是否默认以全屏交互模式启动或处于全屏。
+    pub fullscreen: bool,
+    /// 全屏模式下是否启用鼠标滚轮滚动。
+    pub mouse_scroll: bool,
+    /// 是否在代码块左侧展示行号。
+    pub markdown_line_numbers: bool,
     /// 设置写入的配置文件路径。
     pub config_path: String,
     /// 当前模型凭据来源摘要。
@@ -64,6 +70,10 @@ enum SettingItemKind {
     Sandbox,
     ProjectMemory,
     LiveThinking,
+    FullscreenMode,
+    MouseScroll,
+    MarkdownLineNumbers,
+    CustomizeStatusBar,
     MaxTokens,
     MaxTurnSteps,
     BaseUrl,
@@ -117,6 +127,11 @@ impl SettingsOverlayState {
             SettingItemKind::CacheTtl,
             SettingItemKind::BaseUrl,
             SettingItemKind::LiveThinking,
+            SettingItemKind::Section("Interface & Appearance"),
+            SettingItemKind::FullscreenMode,
+            SettingItemKind::MouseScroll,
+            SettingItemKind::MarkdownLineNumbers,
+            SettingItemKind::CustomizeStatusBar,
             SettingItemKind::Section("Safety & Runtime"),
             SettingItemKind::PolicyMode,
             SettingItemKind::Sandbox,
@@ -250,6 +265,7 @@ impl SettingsOverlayState {
             SettingItemKind::OpenAuth => (true, vec![TuiAction::OpenAuthForProvider(None)]),
             SettingItemKind::SyncCatalog => (true, vec![TuiAction::SyncModelsCatalog]),
             SettingItemKind::OpenDoctor => (true, vec![TuiAction::OpenDoctor]),
+            SettingItemKind::CustomizeStatusBar => (true, vec![TuiAction::OpenStatusBar]),
             SettingItemKind::MaxTokens => {
                 self.editing = Some((self.selected, self.snapshot.max_tokens.to_string()));
                 (true, Vec::new())
@@ -332,6 +348,21 @@ impl SettingsOverlayState {
                 let next = !self.snapshot.show_live_thinking;
                 self.snapshot.show_live_thinking = next;
                 update("show_live_thinking", next.to_string())
+            }
+            SettingItemKind::FullscreenMode => {
+                let next = !self.snapshot.fullscreen;
+                self.snapshot.fullscreen = next;
+                update("fullscreen", next.to_string())
+            }
+            SettingItemKind::MouseScroll => {
+                let next = !self.snapshot.mouse_scroll;
+                self.snapshot.mouse_scroll = next;
+                update("mouse_scroll", next.to_string())
+            }
+            SettingItemKind::MarkdownLineNumbers => {
+                let next = !self.snapshot.markdown_line_numbers;
+                self.snapshot.markdown_line_numbers = next;
+                update("markdown_line_numbers", next.to_string())
             }
             SettingItemKind::TrustProjectConfig => update(
                 "trust_project_config",
@@ -441,7 +472,14 @@ impl SettingsOverlayState {
         let left_txt = truncate_str_to_width(&format!("  {label}"), left_budget);
         let left_w = display_width(&left_txt);
         let right_budget = inner_w.saturating_sub(left_w).saturating_sub(2);
-        let right_txt = truncate_str_to_width(&value_display, right_budget);
+        let right_txt = if kind == SettingItemKind::ModelPicker && right_budget >= 2 {
+            format!(
+                "{} ▸",
+                compact_model_display(&self.snapshot.model_id, right_budget.saturating_sub(2))
+            )
+        } else {
+            truncate_str_to_width(&value_display, right_budget)
+        };
         let pad_mid = inner_w
             .saturating_sub(left_w)
             .saturating_sub(display_width(&right_txt));
@@ -539,14 +577,15 @@ impl SettingsOverlayState {
                 false,
             ),
             SettingItemKind::Effort => ("Thinking Effort", self.snapshot.effort.clone(), false),
-            SettingItemKind::PolicyMode => {
-                let text = if self.snapshot.read_only {
+            SettingItemKind::PolicyMode => (
+                "Policy Mode",
+                if self.snapshot.read_only {
                     "plan (read-only locked)".to_owned()
                 } else {
                     format!("{:?}", self.snapshot.policy_mode)
-                };
-                ("Policy Mode", text, self.snapshot.read_only)
-            }
+                },
+                self.snapshot.read_only,
+            ),
             SettingItemKind::CacheTtl => (
                 "Prompt Cache TTL",
                 format!("{:?}", self.snapshot.cache_ttl),
@@ -569,6 +608,32 @@ impl SettingsOverlayState {
                 } else {
                     "collapsed".to_owned()
                 },
+                false,
+            ),
+            _ => self.secondary_row_label_and_value(kind),
+        }
+    }
+
+    fn secondary_row_label_and_value(&self, kind: SettingItemKind) -> (&'static str, String, bool) {
+        match kind {
+            SettingItemKind::FullscreenMode => (
+                "Fullscreen Mode (/fs)",
+                on_off(self.snapshot.fullscreen),
+                false,
+            ),
+            SettingItemKind::MouseScroll => (
+                "Fullscreen Mouse Scroll",
+                on_off(self.snapshot.mouse_scroll),
+                false,
+            ),
+            SettingItemKind::MarkdownLineNumbers => (
+                "Code Line Numbers",
+                on_off(self.snapshot.markdown_line_numbers),
+                false,
+            ),
+            SettingItemKind::CustomizeStatusBar => (
+                "Status Bar & Charts",
+                "Customize /statusbar ▸".to_owned(),
                 false,
             ),
             SettingItemKind::MaxTokens => (
@@ -607,6 +672,7 @@ impl SettingsOverlayState {
                 ("Sync models.dev Catalog", "Run sync ▸".to_owned(), false)
             }
             SettingItemKind::OpenDoctor => ("Diagnostics & Repair", "Open ▸".to_owned(), false),
+            _ => ("", String::new(), false),
         }
     }
 }

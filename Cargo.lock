@@ -1173,6 +1173,7 @@ dependencies = [
  "medal-provider",
  "pulldown-cmark",
  "ratatui",
+ "serde",
  "serde_json",
  "similar",
  "thiserror",

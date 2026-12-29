@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{
-    DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
-    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::queue;
 use crossterm::style::{
@@ -29,6 +29,7 @@ use crate::wrap::wrap_line;
 
 static RAW_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ALT_SCREEN_ACTIVE: AtomicBool = AtomicBool::new(false);
+static MOUSE_CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static KEYBOARD_ENHANCED: AtomicBool = AtomicBool::new(false);
 static PANIC_HOOK_ONCE: Once = Once::new();
 
@@ -44,11 +45,18 @@ fn install_panic_restore_hook() {
 
 fn restore_terminal_best_effort() {
     let mut stdout = io::stdout();
+    let mut needs_flush = false;
+    if MOUSE_CAPTURE_ACTIVE.swap(false, Ordering::SeqCst) {
+        let _ = queue!(stdout, DisableMouseCapture);
+        needs_flush = true;
+    }
     if KEYBOARD_ENHANCED.swap(false, Ordering::SeqCst) {
         let _ = queue!(stdout, PopKeyboardEnhancementFlags);
+        needs_flush = true;
     }
     if ALT_SCREEN_ACTIVE.swap(false, Ordering::SeqCst) {
         let _ = queue!(stdout, LeaveAlternateScreen);
+        needs_flush = true;
     }
     if RAW_MODE_ACTIVE.swap(false, Ordering::SeqCst) {
         let _ = queue!(
@@ -60,6 +68,8 @@ fn restore_terminal_best_effort() {
         );
         let _ = stdout.flush();
         let _ = disable_raw_mode();
+    } else if needs_flush {
+        let _ = stdout.flush();
     }
 }
 
@@ -134,10 +144,12 @@ pub trait TerminalSurface {
         I: Iterator<Item = (u16, u16, &'a Cell)>;
     /// 设置或隐藏硬件光标。
     fn set_cursor(&mut self, pos: Option<Position>) -> Result<(), TuiError>;
-    /// 切换到全屏 Alternate Screen（供 `Ctrl+O` 详情模态使用）。
+    /// 切换到全屏 Alternate Screen（供 `/fullscreen` 或 `Ctrl+O` 使用）。
     fn enter_alt_screen(&mut self) -> Result<(), TuiError>;
     /// 离开全屏 Alternate Screen 并回到主屏 Inline 视口。
     fn leave_alt_screen(&mut self) -> Result<(), TuiError>;
+    /// 启用或关闭终端鼠标滚轮事件捕获（`/fullscreen` 滚动用）。
+    fn set_mouse_capture(&mut self, enabled: bool) -> Result<(), TuiError>;
     /// 暂停 Raw Mode 与辅助键盘协议以便安全运行外部子进程（如 `!shell`）。
     fn suspend_raw(&mut self) -> Result<(), TuiError>;
     /// 从外部子进程恢复 Raw Mode 与辅助键盘协议。
@@ -262,13 +274,37 @@ impl<W: Write> TerminalSurface for CrosstermSurface<W> {
     }
 
     fn leave_alt_screen(&mut self) -> Result<(), TuiError> {
+        let had_mouse = MOUSE_CAPTURE_ACTIVE.load(Ordering::SeqCst);
+        if had_mouse {
+            queue!(self.out, DisableMouseCapture)?;
+        }
         queue!(self.out, LeaveAlternateScreen)?;
         self.out.flush()?;
+        if had_mouse {
+            MOUSE_CAPTURE_ACTIVE.store(false, Ordering::SeqCst);
+        }
         ALT_SCREEN_ACTIVE.store(false, Ordering::SeqCst);
         Ok(())
     }
 
+    fn set_mouse_capture(&mut self, enabled: bool) -> Result<(), TuiError> {
+        if enabled == MOUSE_CAPTURE_ACTIVE.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        if enabled {
+            queue!(self.out, EnableMouseCapture)?;
+        } else {
+            queue!(self.out, DisableMouseCapture)?;
+        }
+        self.out.flush()?;
+        MOUSE_CAPTURE_ACTIVE.store(enabled, Ordering::SeqCst);
+        Ok(())
+    }
+
     fn suspend_raw(&mut self) -> Result<(), TuiError> {
+        if MOUSE_CAPTURE_ACTIVE.swap(false, Ordering::SeqCst) {
+            let _ = queue!(self.out, DisableMouseCapture);
+        }
         if KEYBOARD_ENHANCED.swap(false, Ordering::SeqCst) {
             let _ = queue!(self.out, PopKeyboardEnhancementFlags);
         }
@@ -317,6 +353,8 @@ pub struct TestSurface {
     pub cursor_pos: Position,
     /// 是否处于全屏 Alt-Screen。
     pub in_alt_screen: bool,
+    /// 是否启用了终端鼠标捕获。
+    pub mouse_capture: bool,
     /// 同步帧计数（用于断言原子性）。
     pub sync_frames: usize,
 }
@@ -330,6 +368,7 @@ impl TestSurface {
             cursor_visible: false,
             cursor_pos: Position::new(0, 0),
             in_alt_screen: false,
+            mouse_capture: false,
             sync_frames: 0,
         }
     }
@@ -466,6 +505,12 @@ impl TerminalSurface for TestSurface {
 
     fn leave_alt_screen(&mut self) -> Result<(), TuiError> {
         self.in_alt_screen = false;
+        self.mouse_capture = false;
+        Ok(())
+    }
+
+    fn set_mouse_capture(&mut self, enabled: bool) -> Result<(), TuiError> {
+        self.mouse_capture = enabled;
         Ok(())
     }
 
@@ -487,6 +532,7 @@ pub struct InlineTerminal<S: TerminalSurface> {
     previous_buf: Buffer,
     dirty_all: bool,
     alt_screen: bool,
+    mouse_capture: bool,
     alt_previous_buf: Buffer,
 }
 
@@ -516,6 +562,7 @@ impl<S: TerminalSurface> InlineTerminal<S> {
             previous_buf: Buffer::empty(Rect::ZERO),
             dirty_all: true,
             alt_screen: false,
+            mouse_capture: false,
             alt_previous_buf: Buffer::empty(Rect::ZERO),
         })
     }
@@ -686,12 +733,23 @@ impl<S: TerminalSurface> InlineTerminal<S> {
         Ok(())
     }
 
-    /// 退出全屏 Alternate Screen 并恢复 Inline 视口整洁重绘。
+    /// 离开全屏 Alternate Screen 并恢复 Inline 视口整洁重绘。
     pub fn leave_alt_screen(&mut self) -> Result<(), TuiError> {
         if self.alt_screen {
+            self.surface.set_mouse_capture(false)?;
+            self.mouse_capture = false;
             self.surface.leave_alt_screen()?;
             self.alt_screen = false;
             self.dirty_all = true;
+        }
+        Ok(())
+    }
+
+    /// 控制全屏模式下的鼠标滚轮事件捕获状态。
+    pub fn set_mouse_capture(&mut self, enabled: bool) -> Result<(), TuiError> {
+        if self.mouse_capture != enabled {
+            self.surface.set_mouse_capture(enabled)?;
+            self.mouse_capture = enabled;
         }
         Ok(())
     }
@@ -707,6 +765,7 @@ impl<S: TerminalSurface> InlineTerminal<S> {
         self.surface.begin_sync()?;
         let res = (|| -> Result<(), TuiError> {
             let size = self.surface.size()?;
+            self.screen_size = size;
             let area = Rect::new(0, 0, size.width, size.height);
             let mut next = Buffer::empty(area);
             let cursor = render_fn(area, &mut next);
@@ -734,7 +793,9 @@ impl<S: TerminalSurface> InlineTerminal<S> {
 
     /// 清除当前底部 Inline 视口并执行 `Ctrl+L` 清屏重锚。
     pub fn reset_screen_for_redraw(&mut self) -> Result<(), TuiError> {
-        if !self.alt_screen {
+        if self.alt_screen {
+            self.alt_previous_buf = Buffer::empty(Rect::ZERO);
+        } else {
             self.surface.clear_from(0, 0)?;
             self.viewport_area.y = 0;
             self.viewport_area.height = 0;
@@ -747,6 +808,9 @@ impl<S: TerminalSurface> InlineTerminal<S> {
     pub fn finish_inline(&mut self) -> Result<(), TuiError> {
         if self.alt_screen {
             self.leave_alt_screen()?;
+        }
+        if let Ok(size) = self.surface.size() {
+            self.screen_size = size;
         }
         self.surface.begin_sync()?;
         let end_y = self
@@ -766,7 +830,9 @@ impl<S: TerminalSurface> InlineTerminal<S> {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = T>,
     {
-        if self.alt_screen {
+        let was_alt = self.alt_screen;
+        let was_mouse = self.mouse_capture;
+        if was_alt {
             self.leave_alt_screen()?;
         }
         self.surface.clear_from(0, self.viewport_area.y)?;
@@ -797,6 +863,10 @@ impl<S: TerminalSurface> InlineTerminal<S> {
         self.screen_size = size;
         self.viewport_area = Rect::new(0, start_y, size.width, 0);
         self.dirty_all = true;
+        if was_alt {
+            self.enter_alt_screen()?;
+            self.set_mouse_capture(was_mouse)?;
+        }
         Ok(out)
     }
 }
@@ -1012,5 +1082,29 @@ mod tests {
         for cleared in 3..10 {
             assert_eq!(term.surface().row_text(cleared), "");
         }
+    }
+
+    #[tokio::test]
+    async fn mouse_capture_resets_on_leave_and_restores_across_suspend() {
+        let mut term = InlineTerminal::new(TestSurface::new(40, 10)).unwrap();
+        assert!(!term.surface().in_alt_screen);
+        assert!(!term.surface().mouse_capture);
+
+        term.enter_alt_screen().unwrap();
+        term.set_mouse_capture(true).unwrap();
+        assert!(term.surface().in_alt_screen);
+        assert!(term.surface().mouse_capture);
+
+        let ran = term
+            .suspend_for_external(|| async { "shell_done" })
+            .await
+            .unwrap();
+        assert_eq!(ran, "shell_done");
+        assert!(term.surface().in_alt_screen);
+        assert!(term.surface().mouse_capture);
+
+        term.leave_alt_screen().unwrap();
+        assert!(!term.surface().in_alt_screen);
+        assert!(!term.surface().mouse_capture);
     }
 }
