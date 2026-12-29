@@ -491,6 +491,14 @@ impl ToolPipeline {
                         self.policy.write().await.approve_for_session(&spec.name);
                         Ok((Some(record), None))
                     }
+                    ApprovalDecision::ApprovePatternForSession { pattern } => {
+                        let _ = self
+                            .policy
+                            .write()
+                            .await
+                            .approve_pattern_for_session(&spec.name, pattern);
+                        Ok((Some(record), None))
+                    }
                     ApprovalDecision::Deny { reason } => {
                         let msg = reason.unwrap_or_else(|| "denied by operator".to_owned());
                         Ok((

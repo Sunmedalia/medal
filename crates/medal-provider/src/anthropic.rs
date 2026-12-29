@@ -23,7 +23,7 @@ use medal_protocol::{ContentBlock, Role, StopReason, TokenUsage, ToolCallId};
 use serde_json::{Value, json};
 
 use crate::http::{
-    build_http_client, classify_http_error, drive_sse_stream, looks_like_context_overflow,
+    build_http_client_for_url, classify_http_error, drive_sse_stream, looks_like_context_overflow,
     map_reqwest_error, render_tool_output_text,
 };
 
@@ -199,7 +199,7 @@ impl AnthropicProvider {
                 message: "anthropic base_url must not be empty".to_owned(),
             });
         }
-        let client = build_http_client(config.connect_timeout)?;
+        let client = build_http_client_for_url(config.connect_timeout, &config.base_url)?;
         Ok(Self { config, client })
     }
 }
@@ -427,11 +427,18 @@ fn convert_message(
                 }
             }
             ContentBlock::ToolUse { id, name, input } => {
+                // Anthropic 严格要求 tool_use.input 必须为 JSON object；当历史中保存了流式
+                // 畸形 JSON 字符串（用于让模型自纠错）时包装为对象，防止后续请求永久触发 HTTP 400。
+                let wire_input = if input.is_object() {
+                    input.clone()
+                } else {
+                    json!({ "_invalid_input": input })
+                };
                 blocks.push(json!({
                     "type": "tool_use",
                     "id": id.as_str(),
                     "name": name,
-                    "input": input
+                    "input": wire_input
                 }));
             }
             ContentBlock::ToolResult {
@@ -946,6 +953,45 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.is_context_overflow());
+    }
+
+    #[test]
+    fn malformed_non_object_tool_use_input_is_wrapped_as_json_object() {
+        let cfg = AnthropicConfig::new("sk-ant-test");
+        let req = ModelRequest {
+            model: "claude-sonnet-5-6".to_owned(),
+            system_prompt: String::new(),
+            messages: vec![
+                Message::user_text("fix it"),
+                Message {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::ToolUse {
+                        id: ToolCallId::new("call_bad").unwrap(),
+                        name: "edit_file".to_owned(),
+                        input: Value::String("{broken json".to_owned()),
+                    }],
+                },
+                Message {
+                    role: Role::Tool,
+                    content: vec![ContentBlock::tool_result_text(
+                        ToolCallId::new("call_bad").unwrap(),
+                        "invalid tool JSON arguments",
+                        true,
+                    )],
+                },
+            ],
+            tools: Vec::new(),
+            max_tokens: 1024,
+            temperature: None,
+            thinking: medal_core::ThinkingConfig::disabled(),
+            enable_prompt_cache: false,
+            cache_ttl: CacheTtl::Standard,
+            cache_key: None,
+        };
+        let body = build_request_body(&req, &cfg);
+        let tool_input = &body["messages"][1]["content"][0]["input"];
+        assert!(tool_input.is_object(), "expected object, got {tool_input}");
+        assert_eq!(tool_input["_invalid_input"], "{broken json");
     }
 
     struct StubSpecTool;

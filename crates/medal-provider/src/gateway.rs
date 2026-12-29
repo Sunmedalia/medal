@@ -319,26 +319,47 @@ pub async fn probe_provider_connection(
     };
 
     let cleaned_key = api_key.map(str::trim).filter(|k| !k.is_empty());
-    let mut req = client.get(url);
-    req = match protocol {
-        WireProtocol::AnthropicMessages => {
-            let b = req.header("anthropic-version", "2023-06-01");
-            if let Some(key) = cleaned_key {
-                b.header("x-api-key", key)
-            } else {
-                b
+    let send_probe = |anthropic_legacy: bool| {
+        let mut req = client.get(url.clone());
+        req = match protocol {
+            WireProtocol::AnthropicMessages => {
+                let is_deepseek = provider_id.eq_ignore_ascii_case("deepseek")
+                    || base_url.to_ascii_lowercase().contains("deepseek.com");
+                if is_deepseek {
+                    let b = req.header("anthropic-version", "2023-06-01");
+                    if let Some(key) = cleaned_key {
+                        b.bearer_auth(key)
+                    } else {
+                        b
+                    }
+                } else if anthropic_legacy {
+                    let b = req.header("anthropic-version", "2023-06-01");
+                    if let Some(key) = cleaned_key {
+                        b.header("x-api-key", key)
+                    } else {
+                        b
+                    }
+                } else {
+                    let b = req.header("anthropic-version", "2026-10-21");
+                    if let Some(key) = cleaned_key {
+                        b.bearer_auth(key)
+                    } else {
+                        b
+                    }
+                }
             }
-        }
-        WireProtocol::OpenAiChat | WireProtocol::OpenAiResponses => {
-            if let Some(key) = cleaned_key {
-                req.bearer_auth(key)
-            } else {
-                req
+            WireProtocol::OpenAiChat | WireProtocol::OpenAiResponses => {
+                if let Some(key) = cleaned_key {
+                    req.bearer_auth(key)
+                } else {
+                    req
+                }
             }
-        }
+        };
+        req.send()
     };
 
-    let resp = match req.send().await {
+    let mut resp = match send_probe(false).await {
         Ok(r) => r,
         Err(err) => {
             return probe_fail(
@@ -347,6 +368,17 @@ pub async fn probe_provider_connection(
             );
         }
     };
+    // 兼容传统 2023-06-01 + x-api-key 的 Anthropic 端点或网关：当新版头返回 400/401/403 时自动降级重试一次。
+    if protocol == WireProtocol::AnthropicMessages
+        && cleaned_key.is_some()
+        && !provider_id.eq_ignore_ascii_case("deepseek")
+        && !base_url.to_ascii_lowercase().contains("deepseek.com")
+        && matches!(resp.status().as_u16(), 400 | 401 | 403)
+        && let Ok(fallback) = send_probe(true).await
+        && (fallback.status().is_success() || fallback.status().as_u16() == 404)
+    {
+        resp = fallback;
+    }
     handle_probe_response(protocol, provider_id, base_url, resp, elapsed_ms()).await
 }
 
@@ -606,10 +638,10 @@ mod tests {
             128_000
         );
 
-        // 2. Anthropic 200 discovery
+        // 2. Anthropic 2026-10-21 Bearer 200 discovery
         let ant_url = spawn_once_server(
             "GET /v1/models ",
-            "x-api-key: sk-ant-test",
+            "authorization: bearer sk-ant-test",
             "200 OK",
             r#"{"data":[{"id":"claude-sonnet-5-6","display_name":"Claude Sonnet 5.6"}]}"#,
         )
@@ -651,5 +683,53 @@ mod tests {
                 .await;
         assert!(res.ok, "{}", res.message);
         assert_eq!(res.discovered_models, Vec::<CatalogModelEntry>::new());
+    }
+
+    #[tokio::test]
+    async fn probe_provider_connection_falls_back_to_legacy_anthropic_headers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let legacy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let legacy_addr = legacy_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for idx in 0..2 {
+                let (mut stream, _) = legacy_listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                let (status, body) = if idx == 0 {
+                    assert!(req.contains("anthropic-version: 2026-10-21"), "{req}");
+                    assert!(req.contains("authorization: bearer sk-legacy"), "{req}");
+                    ("401 Unauthorized", r#"{"error":"use x-api-key"}"#)
+                } else {
+                    assert!(req.contains("anthropic-version: 2023-06-01"), "{req}");
+                    assert!(req.contains("x-api-key: sk-legacy"), "{req}");
+                    (
+                        "200 OK",
+                        r#"{"data":[{"id":"claude-3-7-sonnet","display_name":"Claude 3.7"}]}"#,
+                    )
+                };
+                let raw = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(raw.as_bytes()).await.unwrap();
+                stream.shutdown().await.unwrap();
+            }
+        });
+        let legacy_res = probe_provider_connection(
+            WireProtocol::AnthropicMessages,
+            "anthropic",
+            &format!("http://{legacy_addr}"),
+            Some("sk-legacy"),
+        )
+        .await;
+        assert!(legacy_res.ok, "{}", legacy_res.message);
+        assert_eq!(legacy_res.discovered_models.len(), 1);
+        assert_eq!(
+            legacy_res.discovered_models[0].model_id,
+            "claude-3-7-sonnet"
+        );
     }
 }

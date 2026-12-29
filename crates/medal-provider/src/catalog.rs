@@ -380,9 +380,13 @@ pub fn build_provider_from_catalog_entry(
     api_key: Option<String>,
     base_url_override: Option<String>,
 ) -> Result<Arc<dyn ModelProvider>, CoreError> {
-    // CLI 也会传入目录中的默认地址，只有实际改用网关时才允许无密钥运行。
+    // CLI 也会传入目录中的默认地址，只有实际覆写为与目录/内置不同的网关时才允许无密钥运行。
+    let expected_base = entry
+        .base_url
+        .as_deref()
+        .or_else(|| default_base_url_for_provider(&entry.provider_id));
     let has_custom_base = base_url_override.as_deref().is_some_and(|url| {
-        default_base_url_for_provider(&entry.provider_id) != Some(url.trim_end_matches('/'))
+        expected_base.map(|b| b.trim_end_matches('/')) != Some(url.trim_end_matches('/'))
     });
     let base_url = base_url_override
         .or_else(|| entry.base_url.clone())
@@ -750,5 +754,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(local_provider.capabilities(), ds_entry.capabilities);
+
+        // 第三方目录提供商（如 openrouter）在默认端点上缺少 API Key 时不得静默跳过校验
+        let or_entry = catalog
+            .lookup(Some("openrouter"), "deepseek/deepseek-v4.1-flash-1214")
+            .unwrap();
+        assert!(
+            build_provider_from_catalog_entry(
+                or_entry,
+                None,
+                Some("https://openrouter.ai/api/v1".to_owned())
+            )
+            .is_err()
+        );
+        assert!(
+            build_provider_from_catalog_entry(
+                or_entry,
+                Some("or-key".to_owned()),
+                Some("https://openrouter.ai/api/v1".to_owned())
+            )
+            .is_ok()
+        );
     }
 }

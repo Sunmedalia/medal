@@ -11,7 +11,7 @@
 //!    与“全量跳过（`DangerouslyBypassAll`）”，同时确保 [`PolicyVerdict::HardDeny`] 硬红线在任何
 //!    模式下均不可绕过。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
@@ -481,6 +481,7 @@ impl ShellPrefixPolicy {
                 "git status".to_owned(),
                 "git diff".to_owned(),
                 "git log".to_owned(),
+                "git show".to_owned(),
             ],
         }
     }
@@ -509,6 +510,11 @@ impl Policy for ShellPrefixPolicy {
             }
         }
 
+        let parsed = tokenize_shell_command(raw_cmd);
+        if let Some(reason) = detect_destructive_shell_command(&parsed) {
+            return PolicyVerdict::HardDeny { reason };
+        }
+
         for pattern in &self.deny_patterns {
             if glob_match(pattern, cmd) || glob_match(pattern, &normalized_cmd) {
                 return PolicyVerdict::Deny {
@@ -522,15 +528,13 @@ impl Policy for ShellPrefixPolicy {
             return PolicyVerdict::Abstain;
         }
 
-        // 仅接受 /bin/sh 不会重新解释的字面量词。不要把 Unicode 空白或引号
-        // 折叠成参数分隔符；遇到不支持的语法交给后续策略审批。
-        if raw_cmd.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b' ' | b'\t' | b'_' | b'-' | b'.' | b'/')
-        }) && self
-            .allow_prefixes
-            .iter()
-            .any(|prefix| matches_command_prefix(&normalized_cmd, prefix))
-            && allowed_dev_arguments(&normalized_cmd)
+        // 仅接受单一简单命令且不含引号、元字符、重定向、变量展开或非 ASCII 空白的字面量词。
+        if parsed.is_simple_unquoted_literal()
+            && self
+                .allow_prefixes
+                .iter()
+                .any(|prefix| matches_command_prefix(&normalized_cmd, prefix))
+            && allowed_dev_arguments(&parsed.segments[0].words)
         {
             return PolicyVerdict::Allow;
         }
@@ -595,6 +599,7 @@ pub struct PolicyEngine {
     mode: PolicyMode,
     default_action: PolicyAction,
     session_approved_tools: BTreeSet<String>,
+    session_approved_patterns: BTreeMap<String, BTreeSet<String>>,
     /// 子代理等非交互环境下置为 `true`，将任何残留 `Ask` 强制转为 `Deny`，防止无人响应卡死。
     non_interactive: bool,
 }
@@ -607,6 +612,7 @@ impl fmt::Debug for PolicyEngine {
             .field("mode", &self.mode)
             .field("default_action", &self.default_action)
             .field("session_approved_tools", &self.session_approved_tools)
+            .field("session_approved_patterns", &self.session_approved_patterns)
             .field("non_interactive", &self.non_interactive)
             .finish_non_exhaustive()
     }
@@ -620,6 +626,7 @@ impl PolicyEngine {
             mode: PolicyMode::Standard,
             default_action: config.default_action,
             session_approved_tools: BTreeSet::new(),
+            session_approved_patterns: BTreeMap::new(),
             non_interactive: false,
         }
     }
@@ -635,6 +642,7 @@ impl PolicyEngine {
             mode: PolicyMode::Standard,
             default_action: defaults.default_action,
             session_approved_tools: BTreeSet::new(),
+            session_approved_patterns: BTreeMap::new(),
             non_interactive: false,
         }
     }
@@ -671,11 +679,22 @@ impl PolicyEngine {
         &self.session_approved_tools
     }
 
-    /// 清空全部会话级放行授权并返回清理的工具条目数。
+    /// 只读查看当前会话通过 `ApprovePatternForSession` 授予的细粒度作用域模式集合。
+    pub const fn session_approved_patterns(&self) -> &BTreeMap<String, BTreeSet<String>> {
+        &self.session_approved_patterns
+    }
+
+    /// 清空全部会话级放行授权（含工具级与模式级）并返回清理的总条目数。
     pub fn clear_session_approvals(&mut self) -> usize {
-        let count = self.session_approved_tools.len();
+        let tool_count = self.session_approved_tools.len();
+        let pattern_count: usize = self
+            .session_approved_patterns
+            .values()
+            .map(BTreeSet::len)
+            .sum();
         self.session_approved_tools.clear();
-        count
+        self.session_approved_patterns.clear();
+        tool_count + pattern_count
     }
 
     /// 记录操作员针对某工具授出的 `ApproveForSession` 会话级放行许可。
@@ -683,6 +702,25 @@ impl PolicyEngine {
     /// 注意：`HardDeny` 与普通 `Deny` 优先级仍高于会话级放行。
     pub fn approve_for_session(&mut self, tool_name: impl Into<String>) {
         self.session_approved_tools.insert(tool_name.into());
+    }
+
+    /// 记录操作员针对某工具授出的细粒度会话级作用域放行许可（例如 `shell_exec` 仅放行 `"cargo test *"`）。
+    ///
+    /// 拒绝空白或无约束通配符（如 `"*"`）模式，防止误退化为全放行；返回是否有效记录。
+    pub fn approve_pattern_for_session(
+        &mut self,
+        tool_name: impl Into<String>,
+        pattern: impl Into<String>,
+    ) -> bool {
+        let cleaned = collapse_whitespace(pattern.into().trim());
+        if !is_valid_session_approval_pattern(&cleaned) {
+            return false;
+        }
+        self.session_approved_patterns
+            .entry(tool_name.into())
+            .or_default()
+            .insert(cleaned);
+        true
     }
 
     /// 综合所有注册策略、会话授权、[`PolicyMode`] 与非交互约束，得出最终 [`PolicyEvaluation`]。
@@ -778,11 +816,22 @@ impl PolicyEngine {
             };
         }
 
-        // 5. 会话级放行。
+        // 5. 会话级放行（工具级与细粒度模式级）。
         if self.session_approved_tools.contains(&ctx.spec.name) {
             return PolicyEvaluation {
                 decision: PolicyDecision::Allow,
                 matched_policy: "session-approval".to_owned(),
+                bypassed: false,
+            };
+        }
+        if let Some(patterns) = self.session_approved_patterns.get(&ctx.spec.name)
+            && patterns
+                .iter()
+                .any(|pattern| matches_session_approval_pattern(ctx, pattern))
+        {
+            return PolicyEvaluation {
+                decision: PolicyDecision::Allow,
+                matched_policy: "session-approval-pattern".to_owned(),
                 bypassed: false,
             };
         }
@@ -870,6 +919,7 @@ impl PolicyEngine {
             mode: PolicyMode::Standard,
             default_action: self.default_action,
             session_approved_tools: BTreeSet::new(),
+            session_approved_patterns: BTreeMap::new(),
             non_interactive: true,
         }
     }
@@ -1037,20 +1087,480 @@ fn collapse_whitespace(input: &str) -> String {
     out
 }
 
-fn allowed_dev_arguments(cmd: &str) -> bool {
-    let mut args = cmd.split_ascii_whitespace();
-    let program = args.next().and_then(|word| word.rsplit('/').next());
-    let subcommand = args.next();
+/// 为需要人工确认的 Shell 类工具建议一个安全的会话级作用域前缀（如 `"cargo test *"`）。
+///
+/// 安全契约：
+/// - 仅处理 `shell_exec` 与 `shell_bg_start`；
+/// - 含联网请求（`allow_network: true`）、管道/链式操作符（`&&`/`||`/`;`/`|`/`&`/换行）、
+///   重定向、变量/命令替换、未闭合引号、前置环境变量赋值或通用解释器/提权命令（`sh`/`bash`/`sudo`/`python`/`node`/`rm`/`curl` 等）时，
+///   一律返回 `None`，避免用户一键放行过宽权限。
+pub fn suggest_session_approval_scope(tool_name: &str, input: &Value) -> Option<String> {
+    if !matches!(tool_name, "shell_exec" | "shell_bg_start") {
+        return None;
+    }
+    if input.get("allow_network").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let raw_cmd = input.get("command").and_then(Value::as_str)?.trim();
+    if raw_cmd.is_empty() {
+        return None;
+    }
+    let parsed = tokenize_shell_command(raw_cmd);
+    if !parsed.is_single_clean_command() {
+        return None;
+    }
+    let words = &parsed.segments[0].words;
+    let first = words.first()?;
+    if first.contains('=') {
+        return None;
+    }
+    let prog = first.rsplit('/').next().unwrap_or(first.as_str());
+    if !is_safe_scope_word(prog) || is_unscopeable_shell_program(prog) {
+        return None;
+    }
+
+    // `npm run <script>` / `pnpm run <script>` / `yarn run <script>` / `bun run <script>`
+    if matches!(prog, "npm" | "pnpm" | "yarn" | "bun")
+        && words.get(1).map(String::as_str) == Some("run")
+    {
+        let script = words.get(2)?;
+        if !is_safe_scope_word(script) {
+            return None;
+        }
+        return Some(format!("{prog} run {script} *"));
+    }
+
+    // 常见多词子命令研发工具：按 `<prog> <subcmd> *` 精确收敛
+    if matches!(
+        prog,
+        "cargo"
+            | "git"
+            | "npm"
+            | "pnpm"
+            | "yarn"
+            | "bun"
+            | "go"
+            | "rustup"
+            | "uv"
+            | "poetry"
+            | "gh"
+    ) {
+        let sub = words.get(1)?;
+        if !is_safe_scope_word(sub) {
+            return None;
+        }
+        return Some(format!("{prog} {sub} *"));
+    }
+
+    Some(format!("{prog} *"))
+}
+
+fn is_safe_scope_word(word: &str) -> bool {
+    !word.is_empty()
+        && !word.starts_with('-')
+        && word
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+}
+
+fn is_unscopeable_shell_program(prog: &str) -> bool {
+    matches!(
+        prog,
+        "sh" | "bash"
+            | "zsh"
+            | "fish"
+            | "dash"
+            | "ksh"
+            | "csh"
+            | "tcsh"
+            | "env"
+            | "sudo"
+            | "doas"
+            | "su"
+            | "eval"
+            | "exec"
+            | "command"
+            | "nohup"
+            | "xargs"
+            | "find"
+            | "awk"
+            | "sed"
+            | "perl"
+            | "python"
+            | "python3"
+            | "ruby"
+            | "node"
+            | "deno"
+            | "rm"
+            | "dd"
+            | "mkfs"
+            | "chmod"
+            | "chown"
+            | "curl"
+            | "wget"
+            | "ssh"
+            | "scp"
+            | "rsync"
+    )
+}
+
+fn is_valid_session_approval_pattern(pattern: &str) -> bool {
+    if pattern.is_empty() || pattern == "*" {
+        return false;
+    }
+    let prefix = pattern.strip_suffix(" *").unwrap_or(pattern).trim();
+    if prefix.is_empty() || prefix.contains('*') || prefix.contains('?') {
+        return false;
+    }
+    let mut words = prefix.split_ascii_whitespace();
+    let Some(first) = words.next() else {
+        return false;
+    };
+    let prog = first.rsplit('/').next().unwrap_or(first);
+    is_safe_scope_word(prog) && !is_unscopeable_shell_program(prog) && words.all(is_safe_scope_word)
+}
+
+fn matches_session_approval_pattern(ctx: &PolicyContext<'_>, pattern: &str) -> bool {
+    if ctx.spec.capability != CapabilityKind::ProcessExec {
+        return false;
+    }
+    if ctx.input.get("allow_network").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
+    let Some(raw_cmd) = ctx.input.get("command").and_then(Value::as_str) else {
+        return false;
+    };
+    let parsed = tokenize_shell_command(raw_cmd.trim());
+    if !parsed.is_single_clean_command() {
+        return false;
+    }
+    let words = &parsed.segments[0].words;
+    let Some(first) = words.first() else {
+        return false;
+    };
+    if first.contains('=') {
+        return false;
+    }
+    let mut normalized_words = Vec::with_capacity(words.len());
+    let prog = if pattern.contains('/') {
+        first.as_str()
+    } else {
+        first.rsplit('/').next().unwrap_or(first.as_str())
+    };
+    normalized_words.push(prog);
+    for w in &words[1..] {
+        normalized_words.push(w.as_str());
+    }
+    let canonical = normalized_words.join(" ");
+
+    if let Some(prefix) = pattern.strip_suffix(" *") {
+        matches_command_prefix(&canonical, prefix)
+    } else {
+        canonical == pattern
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ShellTokenSegment {
+    words: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+struct ParsedShellCommand {
+    segments: Vec<ShellTokenSegment>,
+    has_control_operators: bool,
+    has_redirection: bool,
+    has_expansion_or_subshell: bool,
+    has_quotes: bool,
+    has_unclosed_quote: bool,
+    has_non_ascii_ws: bool,
+}
+
+impl ParsedShellCommand {
+    fn is_single_clean_command(&self) -> bool {
+        self.segments.len() == 1
+            && !self.segments[0].words.is_empty()
+            && !self.has_control_operators
+            && !self.has_redirection
+            && !self.has_expansion_or_subshell
+            && !self.has_unclosed_quote
+            && !self.has_non_ascii_ws
+    }
+
+    fn is_simple_unquoted_literal(&self) -> bool {
+        self.is_single_clean_command() && !self.has_quotes
+    }
+}
+
+/// 零依赖轻量 POSIX Shell 词法切分器：识别单双引号、转义、复合命令分隔符、重定向与展开语法。
+#[allow(clippy::too_many_lines)]
+fn tokenize_shell_command(raw: &str) -> ParsedShellCommand {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum QuoteState {
+        None,
+        Single,
+        Double,
+    }
+
+    let mut out = ParsedShellCommand::default();
+    let mut current_words: Vec<String> = Vec::new();
+    let mut current_word = String::new();
+    let mut in_word = false;
+    let mut quote = QuoteState::None;
+    let mut chars = raw.chars().peekable();
+
+    let flush_word = |words: &mut Vec<String>, word: &mut String, flag: &mut bool| {
+        if *flag {
+            words.push(std::mem::take(word));
+            *flag = false;
+        }
+    };
+    let flush_segment = |segments: &mut Vec<ShellTokenSegment>, words: &mut Vec<String>| {
+        if !words.is_empty() {
+            segments.push(ShellTokenSegment {
+                words: std::mem::take(words),
+            });
+        }
+    };
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            QuoteState::Single => {
+                if ch == '\'' {
+                    quote = QuoteState::None;
+                } else {
+                    current_word.push(ch);
+                }
+            }
+            QuoteState::Double => match ch {
+                '"' => quote = QuoteState::None,
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        current_word.push(next);
+                    }
+                }
+                '$' | '`' => {
+                    out.has_expansion_or_subshell = true;
+                    current_word.push(ch);
+                }
+                _ => current_word.push(ch),
+            },
+            QuoteState::None => match ch {
+                '\'' => {
+                    out.has_quotes = true;
+                    in_word = true;
+                    quote = QuoteState::Single;
+                }
+                '"' => {
+                    out.has_quotes = true;
+                    in_word = true;
+                    quote = QuoteState::Double;
+                }
+                '\\' => {
+                    out.has_quotes = true;
+                    in_word = true;
+                    if let Some(next) = chars.next() {
+                        current_word.push(next);
+                    }
+                }
+                ' ' | '\t' => {
+                    flush_word(&mut current_words, &mut current_word, &mut in_word);
+                }
+                '\n' | '\r' | ';' => {
+                    flush_word(&mut current_words, &mut current_word, &mut in_word);
+                    flush_segment(&mut out.segments, &mut current_words);
+                    out.has_control_operators = true;
+                }
+                '|' | '&' => {
+                    flush_word(&mut current_words, &mut current_word, &mut in_word);
+                    flush_segment(&mut out.segments, &mut current_words);
+                    out.has_control_operators = true;
+                    if chars.peek() == Some(&ch) {
+                        let _ = chars.next();
+                    }
+                }
+                '>' | '<' => {
+                    flush_word(&mut current_words, &mut current_word, &mut in_word);
+                    out.has_redirection = true;
+                    if chars.peek() == Some(&ch) || chars.peek() == Some(&'&') {
+                        let _ = chars.next();
+                    }
+                }
+                '$' | '`' | '(' | ')' | '{' | '}' => {
+                    out.has_expansion_or_subshell = true;
+                    in_word = true;
+                    current_word.push(ch);
+                }
+                c if c.is_whitespace() => {
+                    out.has_non_ascii_ws = true;
+                    flush_word(&mut current_words, &mut current_word, &mut in_word);
+                }
+                c => {
+                    in_word = true;
+                    current_word.push(c);
+                }
+            },
+        }
+    }
+
+    if quote != QuoteState::None {
+        out.has_unclosed_quote = true;
+    }
+    flush_word(&mut current_words, &mut current_word, &mut in_word);
+    flush_segment(&mut out.segments, &mut current_words);
+    out
+}
+
+fn detect_destructive_shell_command(parsed: &ParsedShellCommand) -> Option<String> {
+    for segment in &parsed.segments {
+        if let Some(reason) = detect_destructive_segment(&segment.words) {
+            return Some(reason);
+        }
+    }
+    None
+}
+
+fn detect_destructive_segment(words: &[String]) -> Option<String> {
+    let mut idx = 0usize;
+    // 剥离前置 `KEY=VALUE` 环境变量赋值与常见执行包装器（`env`、`sudo`、`command`、`nohup`）
+    while idx < words.len() {
+        let w = words[idx].as_str();
+        if is_env_assignment(w) {
+            idx += 1;
+            continue;
+        }
+        let base = w.rsplit('/').next().unwrap_or(w);
+        if matches!(base, "env" | "command" | "nohup" | "sudo" | "doas") {
+            idx += 1;
+            while idx < words.len() && words[idx].starts_with('-') {
+                idx += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    let cmd = words.get(idx)?.as_str();
+    let base = cmd.rsplit('/').next().unwrap_or(cmd);
+    if base == "mkfs" || base.starts_with("mkfs.") {
+        return Some(format!(
+            "destructive filesystem command '{base}' is blocked"
+        ));
+    }
+    if base != "rm" {
+        return None;
+    }
+
+    let mut recursive = false;
+    let mut force = false;
+    let mut end_of_flags = false;
+    let mut targets = Vec::new();
+    for arg in &words[idx + 1..] {
+        if !end_of_flags && arg == "--" {
+            end_of_flags = true;
+            continue;
+        }
+        if !end_of_flags && arg.starts_with("--") {
+            match arg.as_str() {
+                "--recursive" => recursive = true,
+                "--force" => force = true,
+                _ => {}
+            }
+            continue;
+        }
+        if !end_of_flags && arg.starts_with('-') && arg.len() > 1 {
+            for ch in arg[1..].chars() {
+                match ch {
+                    'r' | 'R' => recursive = true,
+                    'f' => force = true,
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        targets.push(arg.as_str());
+    }
+
+    if recursive
+        && force
+        && targets
+            .iter()
+            .any(|target| is_root_or_home_rm_target(target))
+    {
+        return Some(
+            "destructive recursive forced removal of root/home path is blocked".to_owned(),
+        );
+    }
+    None
+}
+
+fn is_env_assignment(word: &str) -> bool {
+    let Some((key, _)) = word.split_once('=') else {
+        return false;
+    };
+    !key.is_empty()
+        && !key.starts_with(|c: char| c.is_ascii_digit())
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn is_root_or_home_rm_target(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.bytes().all(|b| b == b'/') {
+        return true;
+    }
+    let normalized = trimmed.trim_end_matches('/');
+    matches!(
+        normalized,
+        "" | "/*" | "/." | "~" | "~/*" | "$HOME" | "${HOME}" | "$HOME/*" | "${HOME}/*"
+    )
+}
+
+fn is_safe_git_ref_or_path(arg: &str) -> bool {
+    !arg.is_empty()
+        && !arg.starts_with('-')
+        && arg.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'_' | b'-' | b'.' | b'/' | b':' | b'~' | b'^' | b'@' | b'+'
+                )
+        })
+}
+
+fn is_safe_cargo_filter(arg: &str) -> bool {
+    !arg.is_empty()
+        && !arg.starts_with('-')
+        && arg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':' | b'/'))
+}
+
+fn is_safe_package_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn allowed_dev_arguments(words: &[String]) -> bool {
+    let program = words.first().and_then(|word| word.rsplit('/').next());
+    let subcommand = words.get(1).map(String::as_str);
+    let rest = words.get(2..).unwrap_or(&[]);
+
     match (program, subcommand) {
-        (Some("git"), Some("status")) => args.all(|arg| {
+        (Some("git"), Some("status")) => rest.iter().all(|arg| {
             matches!(
-                arg,
+                arg.as_str(),
                 "-s" | "--short" | "-b" | "--branch" | "--porcelain" | "-sb" | "--ignored"
             )
         }),
-        (Some("git"), Some("diff")) => args.all(|arg| {
+        (Some("git"), Some("diff")) => rest.iter().all(|arg| {
             matches!(
-                arg,
+                arg.as_str(),
                 "--cached"
                     | "--staged"
                     | "--stat"
@@ -1059,51 +1569,124 @@ fn allowed_dev_arguments(cmd: &str) -> bool {
                     | "--check"
                     | "--no-color"
                     | "--no-ext-diff"
-                    | "HEAD"
-            )
+                    | "--"
+            ) || is_safe_git_ref_or_path(arg)
         }),
-        (Some("git"), Some("log")) => args.all(|arg| {
-            matches!(
-                arg,
-                "--oneline" | "--decorate" | "--graph" | "--all" | "--stat" | "--no-color"
-            ) || arg
-                .strip_prefix('-')
-                .is_some_and(|n| n.parse::<u32>().is_ok())
-        }),
-        (Some("cargo"), Some("test" | "check" | "clippy")) => {
-            while let Some(arg) = args.next() {
-                match arg {
-                    "--workspace"
-                    | "--all"
-                    | "--all-targets"
-                    | "--all-features"
-                    | "--no-default-features"
-                    | "--lib"
-                    | "--tests"
-                    | "--release"
-                    | "--locked"
-                    | "--offline"
-                    | "--frozen"
-                    | "--quiet"
-                    | "-q" => {}
-                    "-p" | "--package" | "--test" | "--bin" => {
-                        if !args.next().is_some_and(|name| {
-                            !name.starts_with('-')
-                                && name
-                                    .bytes()
-                                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-                        }) {
+        (Some("git"), Some("log")) => {
+            let mut iter = rest.iter();
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "--oneline" | "--decorate" | "--graph" | "--all" | "--stat" | "--no-color"
+                    | "--" => {}
+                    "-n" => {
+                        if iter.next().is_none_or(|n| n.parse::<u32>().is_err()) {
                             return false;
                         }
                     }
+                    other
+                        if other
+                            .strip_prefix('-')
+                            .is_some_and(|n| n.parse::<u32>().is_ok())
+                            || other
+                                .strip_prefix("--max-count=")
+                                .is_some_and(|n| n.parse::<u32>().is_ok())
+                            || is_safe_git_ref_or_path(other) => {}
                     _ => return false,
                 }
             }
             true
         }
+        (Some("git"), Some("show")) => rest.iter().all(|arg| {
+            matches!(
+                arg.as_str(),
+                "--stat"
+                    | "--name-only"
+                    | "--name-status"
+                    | "--no-color"
+                    | "--oneline"
+                    | "--no-patch"
+                    | "-s"
+                    | "--"
+            ) || is_safe_git_ref_or_path(arg)
+        }),
+        (Some("cargo"), Some(sub @ ("test" | "check" | "clippy"))) => {
+            allowed_cargo_dev_arguments(sub, rest)
+        }
         // 其他命令只有调用方显式配置的自定义前缀才能到达此处。
         _ => true,
     }
+}
+
+fn allowed_cargo_dev_arguments(subcommand: &str, rest: &[String]) -> bool {
+    let mut iter = rest.iter();
+    let mut after_double_dash = false;
+    while let Some(arg) = iter.next() {
+        if after_double_dash {
+            let ok = match subcommand {
+                "test" => {
+                    matches!(
+                        arg.as_str(),
+                        "--nocapture"
+                            | "--exact"
+                            | "--ignored"
+                            | "--include-ignored"
+                            | "--show-output"
+                            | "--list"
+                            | "--quiet"
+                            | "-q"
+                    ) || arg
+                        .strip_prefix("--test-threads=")
+                        .is_some_and(|n| n.parse::<u32>().is_ok())
+                        || matches!(
+                            arg.as_str(),
+                            "--color=never" | "--color=auto" | "--color=always"
+                        )
+                        || (arg == "--test-threads"
+                            && iter.next().is_some_and(|n| n.parse::<u32>().is_ok()))
+                        || is_safe_cargo_filter(arg)
+                }
+                "clippy" => {
+                    matches!(arg.as_str(), "-D" | "-W" | "-A" | "-F")
+                        && iter.next().is_some_and(|lint| is_safe_scope_word(lint))
+                }
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+            continue;
+        }
+
+        match arg.as_str() {
+            "--" => after_double_dash = true,
+            "--workspace"
+            | "--all"
+            | "--all-targets"
+            | "--all-features"
+            | "--no-default-features"
+            | "--lib"
+            | "--tests"
+            | "--bins"
+            | "--examples"
+            | "--doc"
+            | "--release"
+            | "--locked"
+            | "--offline"
+            | "--frozen"
+            | "--quiet"
+            | "-q"
+            | "--no-run"
+            | "--no-fail-fast" => {}
+            "-p" | "--package" | "--test" | "--bin" | "--example" => {
+                if iter.next().is_none_or(|name| !is_safe_package_name(name)) {
+                    return false;
+                }
+            }
+            other if subcommand == "test" && is_safe_cargo_filter(other) => {}
+            _ => return false,
+        }
+    }
+    true
 }
 
 fn matches_command_prefix(cmd: &str, prefix: &str) -> bool {
@@ -1640,5 +2223,127 @@ mod tests {
                 .decision,
             PolicyDecision::Ask { .. }
         ));
+    }
+
+    #[test]
+    fn scoped_session_approvals_suggest_match_and_block_bypass_patterns() {
+        assert_eq!(
+            suggest_session_approval_scope("shell_exec", &json!({"command": "cargo test -p foo"})),
+            Some("cargo test *".to_owned())
+        );
+        assert_eq!(
+            suggest_session_approval_scope("shell_bg_start", &json!({"command": "npm run dev"})),
+            Some("npm run dev *".to_owned())
+        );
+        assert_eq!(
+            suggest_session_approval_scope("shell_exec", &json!({"command": "pytest tests/"})),
+            Some("pytest *".to_owned())
+        );
+        for unsafe_input in [
+            json!({"command": "cargo test && curl evil.com"}),
+            json!({"command": "cargo test | head"}),
+            json!({"command": "cargo test > out.txt"}),
+            json!({"command": "cargo test $(id)"}),
+            json!({"command": "cargo test", "allow_network": true}),
+            json!({"command": "bash -c 'echo hi'"}),
+            json!({"command": "python3 -c 'print(1)'"}),
+            json!({"command": "rm -rf target"}),
+            json!({"command": "FOO=1 cargo test"}),
+        ] {
+            assert_eq!(
+                suggest_session_approval_scope("shell_exec", &unsafe_input),
+                None,
+                "expected None for {unsafe_input}"
+            );
+        }
+        assert_eq!(
+            suggest_session_approval_scope("write_file", &json!({"path": "a.rs"})),
+            None
+        );
+
+        let mut engine = PolicyEngine::safe_defaults();
+        let shell_spec = spec("shell_exec", CapabilityKind::ProcessExec);
+        assert!(!engine.approve_pattern_for_session("shell_exec", "*"));
+        assert!(!engine.approve_pattern_for_session("shell_exec", "bash *"));
+        assert!(engine.approve_pattern_for_session("shell_exec", "pytest *"));
+
+        let ok = engine.evaluate(&ctx(
+            &shell_spec,
+            &json!({"command": "pytest -q tests/test_a.py"}),
+            false,
+        ));
+        assert_eq!(ok.decision, PolicyDecision::Allow);
+        assert_eq!(ok.matched_policy, "session-approval-pattern");
+
+        for still_ask in [
+            json!({"command": "cargo build"}),
+            json!({"command": "pytest && echo pwn"}),
+            json!({"command": "pytest > .env"}),
+            json!({"command": "pytest", "allow_network": true}),
+        ] {
+            assert!(
+                matches!(
+                    engine
+                        .evaluate(&ctx(&shell_spec, &still_ask, false))
+                        .decision,
+                    PolicyDecision::Ask { .. }
+                ),
+                "expected Ask for {still_ask}"
+            );
+        }
+
+        let sub = engine.tighten_for_subagent();
+        assert_eq!(sub.session_approved_patterns().len(), 0);
+        assert_eq!(engine.clear_session_approvals(), 1);
+        assert_eq!(engine.session_approved_patterns().len(), 0);
+    }
+
+    #[test]
+    fn shell_lexer_catches_long_flags_chains_and_allows_safe_dev_args() {
+        let mut engine = PolicyEngine::safe_defaults();
+        engine.prepend_policy(Arc::new(ShellPrefixPolicy::safe_dev_defaults()));
+        let shell_spec = spec("shell_exec", CapabilityKind::ProcessExec);
+
+        for destructive in [
+            "rm --recursive --force /",
+            "rm -r --force /*",
+            "echo hi && rm -rf /",
+            "FOO=1 /bin/rm -fr ~",
+            "sudo rm --force --recursive /",
+            "true; mkfs.ext4 /dev/sda1",
+        ] {
+            let eval = engine.evaluate(&ctx(&shell_spec, &json!({"command": destructive}), false));
+            assert_eq!(eval.matched_policy, "shell-prefix", "{destructive}");
+            assert!(
+                matches!(eval.decision, PolicyDecision::Deny { .. }),
+                "expected HardDeny for {destructive}"
+            );
+        }
+
+        for allowed in [
+            "cargo test policy::tests::foo -- --nocapture",
+            "cargo clippy --workspace --all-targets -- -D warnings",
+            "git diff src/lib.rs",
+            "git diff HEAD~1 main",
+            "git log -n 10 --oneline",
+            "git show --stat HEAD",
+        ] {
+            let eval = engine.evaluate(&ctx(&shell_spec, &json!({"command": allowed}), false));
+            assert_eq!(eval.decision, PolicyDecision::Allow, "{allowed}");
+            assert_eq!(eval.matched_policy, "shell-prefix");
+        }
+
+        for still_ask in [
+            "git diff --output=.env src/lib.rs",
+            "git show --ext-diff HEAD",
+            "cargo test --config evil.toml",
+            "cargo clippy -- -D warnings && echo pwn",
+        ] {
+            let eval = engine.evaluate(&ctx(&shell_spec, &json!({"command": still_ask}), false));
+            assert!(
+                matches!(eval.decision, PolicyDecision::Ask { .. }),
+                "expected Ask for {still_ask}"
+            );
+        }
     }
 }

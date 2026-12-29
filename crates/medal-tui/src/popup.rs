@@ -1069,6 +1069,33 @@ pub struct PendingApproval {
     pub reason: String,
 }
 
+impl PendingApproval {
+    /// 是否为受细粒度命令前缀约束的 Shell 执行类工具。
+    pub fn is_shell_tool(&self) -> bool {
+        matches!(self.tool_name.as_str(), "shell_exec" | "shell_bg_start")
+    }
+
+    /// 计算 `[s]` 会话级放行按钮对应的安全决议；复合/联网/解释器 Shell 命令返回 `None`（禁用）。
+    pub fn session_approval_decision(&self) -> Option<medal_protocol::ApprovalDecision> {
+        if self.is_shell_tool() {
+            medal_core::suggest_session_approval_scope(&self.tool_name, &self.input).map(
+                |pattern| medal_protocol::ApprovalDecision::ApprovePatternForSession { pattern },
+            )
+        } else {
+            Some(medal_protocol::ApprovalDecision::ApproveForSession)
+        }
+    }
+
+    /// 返回 Shell 工具对应的细粒度作用域标签（例如 `Some("cargo test *")`）。
+    pub fn session_scope_pattern(&self) -> Option<String> {
+        if self.is_shell_tool() {
+            medal_core::suggest_session_approval_scope(&self.tool_name, &self.input)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ApprovalPreviewCache {
     call_id: ToolCallId,
@@ -1264,9 +1291,13 @@ impl ApprovalOverlayState {
         });
 
         let opt_y = area.y.saturating_add(area.height.saturating_sub(2));
+        let session_enabled = req.session_approval_decision().is_some();
+        let session_scope = req.session_scope_pattern();
         render_approval_options_row(
             self.selected,
             read_only,
+            session_enabled,
+            session_scope.as_deref(),
             Rect::new(area.x, opt_y, area.width, 1),
             buf,
             theme,
@@ -1373,29 +1404,37 @@ fn render_deny_reason_row(
     (cx, row_rect.y)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_approval_options_row(
     selected: usize,
     read_only: bool,
+    session_enabled: bool,
+    session_scope: Option<&str>,
     row_rect: Rect,
     buf: &mut Buffer,
     theme: &ThemePalette,
     inner_w: usize,
 ) {
+    let scoped_session_label = session_scope.map(|scope| {
+        let short = truncate_str_to_width(scope, 24);
+        format!("[s] Session ({short})")
+    });
+    let full_session_label = scoped_session_label.as_deref().unwrap_or("[s] Session");
     let full_options = [
         ("[y] Once", true),
-        ("[s] Session", true),
+        (full_session_label, session_enabled),
         ("[e] Auto-Edit", !read_only),
         ("[n] Deny  [r] Reason", true),
     ];
     let compact_options = [
         ("[y]Once", true),
-        ("[s]Sess", true),
+        ("[s]Sess", session_enabled),
         ("[e]Auto", !read_only),
         ("[n]/[r]", true),
     ];
     let mini_options = [
         ("[y]", true),
-        ("[s]", true),
+        ("[s]", session_enabled),
         ("[e]", !read_only),
         ("[n]/[r]", true),
     ];

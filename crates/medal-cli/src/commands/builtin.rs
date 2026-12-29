@@ -1023,10 +1023,22 @@ async fn handle_permissions_cmd<S: CommandSink>(
     } else {
         approved.join(", ")
     };
+    let mut pattern_entries = Vec::new();
+    for (tool, patterns) in &snap.session_approved_patterns {
+        for pat in patterns {
+            pattern_entries.push(format!("{tool}:{pat}"));
+        }
+    }
+    let patterns_str = if pattern_entries.is_empty() {
+        "(none)".to_owned()
+    } else {
+        pattern_entries.join(", ")
+    };
     let mut out = String::new();
     let _ = writeln!(out, "Policy mode: {}", format_policy_mode(snap.policy_mode));
     let _ = writeln!(out, "OS sandbox:  {}", ctx.cfg.sandbox_enabled);
     let _ = writeln!(out, "Session approved tools: {approved_str}");
+    let _ = writeln!(out, "Session approved patterns: {patterns_str}");
     let _ = writeln!(
         out,
         "Configured custom rules: {}",
@@ -1422,6 +1434,11 @@ async fn handle_tools_cmd<S: CommandSink>(
     engine.set_mode(snap.policy_mode);
     for approved in &snap.session_approved_tools {
         engine.approve_for_session(approved);
+    }
+    for (tool, patterns) in &snap.session_approved_patterns {
+        for pat in patterns {
+            let _ = engine.approve_pattern_for_session(tool, pat);
+        }
     }
 
     let mut out = format!(

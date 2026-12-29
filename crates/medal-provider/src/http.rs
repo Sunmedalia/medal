@@ -13,15 +13,40 @@ use medal_protocol::{ContentBlock, ToolOutputBlock};
 use reqwest::StatusCode;
 use reqwest::header::HeaderMap;
 
+/// SSE 流式接收相邻事件之间的默认空闲超时（避免弱网或远端挂死永久阻塞）。
+pub(crate) const DEFAULT_SSE_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// 判断基础 URL 主机是否为本机回环地址（`localhost` / `127.0.0.1` / `::1`）。
+pub(crate) fn is_loopback_base_url(base_url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base_url.trim()) else {
+        return false;
+    };
+    matches!(
+        url.host_str().map(str::to_ascii_lowercase).as_deref(),
+        Some("localhost" | "127.0.0.1" | "::1" | "[::1]")
+    )
+}
+
 /// 构造带连接超时与 TLS（`rustls`）的共享 [`reqwest::Client`]。
+#[allow(dead_code)]
 pub(crate) fn build_http_client(connect_timeout: Duration) -> Result<reqwest::Client, CoreError> {
-    reqwest::Client::builder()
+    build_http_client_for_url(connect_timeout, "")
+}
+
+/// 同 [`build_http_client`]，对本机回环地址自动启用 `.no_proxy()` 防止被系统代理拦截。
+pub(crate) fn build_http_client_for_url(
+    connect_timeout: Duration,
+    base_url: &str,
+) -> Result<reqwest::Client, CoreError> {
+    let mut builder = reqwest::Client::builder()
         .connect_timeout(connect_timeout)
-        .user_agent(concat!("medal/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|err| CoreError::Config {
-            message: format!("failed to build HTTP client: {err}"),
-        })
+        .user_agent(concat!("medal/", env!("CARGO_PKG_VERSION")));
+    if is_loopback_base_url(base_url) {
+        builder = builder.no_proxy();
+    }
+    builder.build().map_err(|err| CoreError::Config {
+        message: format!("failed to build HTTP client: {err}"),
+    })
 }
 
 /// 解析 HTTP `Retry-After` 响应头（当前支持整数秒格式）。
@@ -169,7 +194,7 @@ pub(crate) fn join_thinking_blocks(blocks: &[ContentBlock]) -> String {
 /// 驱动任意 SSE 字节流，按事件调用 `parse_fn` 产出一一对应的 [`ModelStreamEvent`] 流。
 ///
 /// 设计意图：基于 `futures::stream::unfold` 实现零后台任务包装，调用方 `Drop` 返回流时
-/// 底层 TCP/HTTP 连接会立刻中止释放。
+/// 底层 TCP/HTTP 连接会立刻中止释放；默认启用 [`DEFAULT_SSE_IDLE_TIMEOUT`] 防止远端静默假死。
 pub(crate) fn drive_sse_stream<S, F>(
     response: reqwest::Response,
     state: S,
@@ -179,25 +204,60 @@ where
     S: Send + 'static,
     F: FnMut(&mut S, &str, &str) -> Result<Vec<ModelStreamEvent>, ProviderError> + Send + 'static,
 {
+    drive_sse_stream_with_options(response, state, DEFAULT_SSE_IDLE_TIMEOUT, parse_fn, |_st| {
+        Vec::new()
+    })
+}
+
+/// 同 [`drive_sse_stream`]，支持自定义空闲超时与正常 EOF 收尾回调（如兼容网关省略 `[DONE]`）。
+pub(crate) fn drive_sse_stream_with_options<S, F, E>(
+    response: reqwest::Response,
+    state: S,
+    idle_timeout: Duration,
+    parse_fn: F,
+    on_eof: E,
+) -> BoxStream<'static, Result<ModelStreamEvent, ProviderError>>
+where
+    S: Send + 'static,
+    F: FnMut(&mut S, &str, &str) -> Result<Vec<ModelStreamEvent>, ProviderError> + Send + 'static,
+    E: FnOnce(&mut S) -> Vec<ModelStreamEvent> + Send + 'static,
+{
+    let sse_stream = response.bytes_stream().eventsource();
+    drive_sse_event_stream(sse_stream, state, idle_timeout, parse_fn, on_eof)
+}
+
+pub(crate) fn drive_sse_event_stream<St, S, F, E>(
+    sse_stream: St,
+    state: S,
+    idle_timeout: Duration,
+    parse_fn: F,
+    on_eof: E,
+) -> BoxStream<'static, Result<ModelStreamEvent, ProviderError>>
+where
+    St: Stream<Item = Result<SseEvent, EventStreamError<reqwest::Error>>> + Send + 'static,
+    S: Send + 'static,
+    F: FnMut(&mut S, &str, &str) -> Result<Vec<ModelStreamEvent>, ProviderError> + Send + 'static,
+    E: FnOnce(&mut S) -> Vec<ModelStreamEvent> + Send + 'static,
+{
     type SseResult = Result<SseEvent, EventStreamError<reqwest::Error>>;
     type PinnedSse = Pin<Box<dyn Stream<Item = SseResult> + Send + 'static>>;
 
-    let sse_stream: PinnedSse = Box::pin(response.bytes_stream().eventsource());
+    let pinned: PinnedSse = Box::pin(sse_stream);
     let pending: VecDeque<Result<ModelStreamEvent, ProviderError>> = VecDeque::new();
 
     Box::pin(stream::unfold(
-        (sse_stream, state, parse_fn, pending, false),
-        move |(mut sse, mut st, mut parser_cb, mut queue, mut done)| async move {
+        (pinned, state, parse_fn, Some(on_eof), pending, false),
+        move |(mut sse, mut st, mut parser_cb, mut eof_cb, mut queue, mut done)| async move {
             loop {
                 if let Some(item) = queue.pop_front() {
-                    return Some((item, (sse, st, parser_cb, queue, done)));
+                    return Some((item, (sse, st, parser_cb, eof_cb, queue, done)));
                 }
                 if done {
                     return None;
                 }
 
-                match sse.next().await {
-                    Some(Ok(evt)) => match parser_cb(&mut st, &evt.event, &evt.data) {
+                match tokio::time::timeout(idle_timeout, sse.next()).await {
+                    Ok(Some(Ok(evt))) => match parser_cb(&mut st, &evt.event, &evt.data) {
                         Ok(events) => {
                             queue.extend(events.into_iter().map(Ok));
                         }
@@ -206,7 +266,7 @@ where
                             queue.push_back(Err(err));
                         }
                     },
-                    Some(Err(err)) => {
+                    Ok(Some(Err(err))) => {
                         done = true;
                         let mapped = match err {
                             EventStreamError::Transport(req_err) => map_reqwest_error(&req_err),
@@ -216,11 +276,24 @@ where
                         };
                         queue.push_back(Err(mapped));
                     }
-                    None => {
+                    Ok(None) => {
                         done = true;
+                        if let Some(cb) = eof_cb.take() {
+                            queue.extend(cb(&mut st).into_iter().map(Ok));
+                        }
                         if queue.is_empty() {
                             return None;
                         }
+                    }
+                    Err(_) => {
+                        done = true;
+                        queue.push_back(Err(ProviderError::Transient {
+                            status: None,
+                            message: format!(
+                                "SSE stream idle timeout after {}s without data",
+                                idle_timeout.as_secs()
+                            ),
+                        }));
                     }
                 }
             }
@@ -282,6 +355,29 @@ mod tests {
                 status: Some(503),
                 ..
             }
+        ));
+    }
+
+    #[tokio::test]
+    async fn loopback_detection_and_sse_idle_timeout_emit_transient_error() {
+        assert!(is_loopback_base_url("http://127.0.0.1:11434/v1"));
+        assert!(is_loopback_base_url("http://localhost:3425"));
+        assert!(is_loopback_base_url("http://[::1]:8080/v1"));
+        assert!(!is_loopback_base_url("https://api.anthropic.com"));
+
+        let stalled = stream::pending::<Result<SseEvent, EventStreamError<reqwest::Error>>>();
+        let mut out = drive_sse_event_stream(
+            stalled,
+            (),
+            Duration::from_millis(25),
+            |_st, _evt, _data| Ok(Vec::new()),
+            |_st| Vec::new(),
+        );
+        let first = out.next().await.expect("timeout event");
+        assert!(matches!(
+            first,
+            Err(ProviderError::Transient { status: None, message })
+                if message.contains("idle timeout")
         ));
     }
 }

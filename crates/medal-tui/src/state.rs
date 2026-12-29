@@ -1996,6 +1996,24 @@ impl TuiState {
             self.overlay = Some(ActiveOverlay::Approval(app));
             return Vec::new();
         }
+        let session_decision = if choice_idx == 1 {
+            let Some(dec) = app
+                .queue
+                .front()
+                .and_then(crate::popup::PendingApproval::session_approval_decision)
+            else {
+                self.push_notice(
+                    "session approval unavailable for compound/network shell command; use [y] Once",
+                    true,
+                    width,
+                );
+                self.overlay = Some(ActiveOverlay::Approval(app));
+                return Vec::new();
+            };
+            Some(dec)
+        } else {
+            None
+        };
         let req = app.pop_front();
         if !app.queue.is_empty() {
             self.overlay = Some(ActiveOverlay::Approval(app));
@@ -2005,7 +2023,10 @@ impl TuiState {
         };
         let (decision, switch_to_auto_edit) = match choice_idx {
             0 => (ApprovalDecision::ApproveOnce, false),
-            1 => (ApprovalDecision::ApproveForSession, false),
+            1 => (
+                session_decision.unwrap_or(ApprovalDecision::ApproveForSession),
+                false,
+            ),
             2 => (ApprovalDecision::ApproveOnce, true),
             _ => (
                 ApprovalDecision::Deny {
@@ -4064,5 +4085,58 @@ mod tests {
                 if call_id == &cid && response.selected_options == vec!["Yes"]
         ));
         assert!(st.overlay.is_none());
+    }
+
+    #[test]
+    fn shell_approval_uses_scoped_pattern_and_blocks_session_for_compound_commands() {
+        let mut st = test_state();
+        let tid = TurnId::new();
+        let simple_id = ToolCallId::new("call_simple_shell").unwrap();
+        st.apply_agent_event(
+            AgentEvent::ApprovalRequested {
+                turn_id: tid,
+                call_id: simple_id.clone(),
+                tool_name: "shell_exec".to_owned(),
+                input: json!({"command": "pytest -q tests/"}),
+                capability: CapabilityKind::ProcessExec,
+                reason: "run tests".to_owned(),
+            },
+            100,
+        );
+        let acts = st.handle_key(
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+            100,
+            24,
+        );
+        assert_eq!(
+            acts,
+            vec![TuiAction::ApprovalResponse {
+                call_id: simple_id,
+                decision: ApprovalDecision::ApprovePatternForSession {
+                    pattern: "pytest *".to_owned(),
+                },
+                switch_to_auto_edit: false,
+            }]
+        );
+
+        let compound_id = ToolCallId::new("call_compound_shell").unwrap();
+        st.apply_agent_event(
+            AgentEvent::ApprovalRequested {
+                turn_id: tid,
+                call_id: compound_id,
+                tool_name: "shell_exec".to_owned(),
+                input: json!({"command": "pytest && echo done"}),
+                capability: CapabilityKind::ProcessExec,
+                reason: "compound".to_owned(),
+            },
+            100,
+        );
+        let blocked = st.handle_key(
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+            100,
+            24,
+        );
+        assert_eq!(blocked, [] as [TuiAction; 0]);
+        assert!(matches!(st.overlay, Some(ActiveOverlay::Approval(_))));
     }
 }

@@ -42,7 +42,7 @@ pub use pipeline::{ApprovalBroker, ApprovalRecord, ToolCallOutcome};
 pub use policy::{
     DenyNestedSubagentPolicy, Policy, PolicyAction, PolicyConfig, PolicyContext, PolicyEngine,
     PolicyEvaluation, PolicyRule, PolicyVerdict, ProtectedPathPolicy, ReadOnlySubagentPolicy,
-    RulePolicy, ShellPrefixPolicy, glob_match,
+    RulePolicy, ShellPrefixPolicy, glob_match, suggest_session_approval_scope,
 };
 pub use ports::{
     BoxStream, CacheTtl, CommandOutput, CommandSpec, CompactionCachePrefix, CompactionRequest,

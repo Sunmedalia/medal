@@ -90,8 +90,13 @@ async fn drive_turn_inner<W: Write>(
 
                 sink.on_event(&evt)?;
                 match evt {
-                    AgentEvent::ApprovalRequested { call_id, .. } => {
-                        match resolve_approval(approval).await {
+                    AgentEvent::ApprovalRequested {
+                        call_id,
+                        tool_name,
+                        input,
+                        ..
+                    } => {
+                        match resolve_approval(approval, &tool_name, &input).await {
                             InteractiveChoice::Decision(decision) => {
                                 handle.approve_tool(call_id, decision).await?;
                             }
@@ -159,8 +164,13 @@ pub async fn drive_turn_rendered<W: Write>(
 
                 renderer.render_event(&evt)?;
                 match evt {
-                    AgentEvent::ApprovalRequested { call_id, .. } => {
-                        match resolve_approval(approval).await {
+                    AgentEvent::ApprovalRequested {
+                        call_id,
+                        tool_name,
+                        input,
+                        ..
+                    } => {
+                        match resolve_approval(approval, &tool_name, &input).await {
                             InteractiveChoice::Decision(decision) => {
                                 handle.approve_tool(call_id, decision).await?;
                             }
@@ -490,23 +500,40 @@ async fn submit_prompt_input(
     Ok(())
 }
 
-async fn resolve_approval(handler: ApprovalHandler) -> InteractiveChoice {
+async fn resolve_approval(
+    handler: ApprovalHandler,
+    tool_name: &str,
+    input: &serde_json::Value,
+) -> InteractiveChoice {
     match handler {
         ApprovalHandler::AutoApprove => InteractiveChoice::Decision(ApprovalDecision::ApproveOnce),
         ApprovalHandler::DenyAll => InteractiveChoice::Decision(ApprovalDecision::Deny {
             reason: Some("denied by non-interactive policy".to_owned()),
         }),
-        ApprovalHandler::Interactive => prompt_approval_stdin().await,
+        ApprovalHandler::Interactive => {
+            let is_shell = matches!(tool_name, "shell_exec" | "shell_bg_start");
+            let session_decision = if is_shell {
+                medal_core::suggest_session_approval_scope(tool_name, input)
+                    .map(|pattern| ApprovalDecision::ApprovePatternForSession { pattern })
+            } else {
+                Some(ApprovalDecision::ApproveForSession)
+            };
+            prompt_approval_stdin(session_decision).await
+        }
     }
 }
 
-async fn prompt_approval_stdin() -> InteractiveChoice {
-    tokio::task::spawn_blocking(|| {
+async fn prompt_approval_stdin(session_decision: Option<ApprovalDecision>) -> InteractiveChoice {
+    tokio::task::spawn_blocking(move || {
         let mut stderr = io::stderr();
-        let _ = write!(
-            stderr,
-            "  Approve tool? [y] once / [s] session / [e] auto-edit / [N] deny (or 'n: reason'): "
-        );
+        let prompt = match &session_decision {
+            Some(ApprovalDecision::ApprovePatternForSession { pattern }) => format!(
+                "  Approve tool? [y] once / [s] session ({pattern}) / [e] auto-edit / [N] deny (or 'n: reason'): "
+            ),
+            Some(_) => "  Approve tool? [y] once / [s] session / [e] auto-edit / [N] deny (or 'n: reason'): ".to_owned(),
+            None => "  Approve tool? [y] once / [e] auto-edit / [N] deny (or 'n: reason'; [s] unavailable for compound/network shell): ".to_owned(),
+        };
+        let _ = write!(stderr, "{prompt}");
         let _ = stderr.flush();
 
         let mut input = String::new();
@@ -515,7 +542,7 @@ async fn prompt_approval_stdin() -> InteractiveChoice {
                 reason: Some("failed to read approval from stdin".to_owned()),
             });
         }
-        parse_approval_reply(&input)
+        parse_approval_reply(&input, session_decision)
     })
     .await
     .unwrap_or_else(|_| {
@@ -525,12 +552,18 @@ async fn prompt_approval_stdin() -> InteractiveChoice {
     })
 }
 
-fn parse_approval_reply(raw: &str) -> InteractiveChoice {
+fn parse_approval_reply(
+    raw: &str,
+    session_decision: Option<ApprovalDecision>,
+) -> InteractiveChoice {
     let trimmed = raw.trim();
     let lower = trimmed.to_ascii_lowercase();
     match lower.as_str() {
         "y" | "yes" => InteractiveChoice::Decision(ApprovalDecision::ApproveOnce),
-        "s" | "session" | "a" => InteractiveChoice::Decision(ApprovalDecision::ApproveForSession),
+        "s" | "session" | "a" => match session_decision {
+            Some(decision) => InteractiveChoice::Decision(decision),
+            None => InteractiveChoice::Decision(ApprovalDecision::ApproveOnce),
+        },
         "e" | "edit" | "auto-edit" => InteractiveChoice::SwitchToAutoEditAndApprove,
         _ => {
             let reason = trimmed
@@ -699,5 +732,21 @@ mod tests {
         assert!(invalid.cancelled);
         assert!(invalid.freeform_text.is_none());
         assert_eq!(invalid.selected_options, [] as [String; 0]);
+    }
+
+    #[test]
+    fn parse_approval_reply_respects_scoped_shell_decision() {
+        let scoped = ApprovalDecision::ApprovePatternForSession {
+            pattern: "pytest *".to_owned(),
+        };
+        assert!(matches!(
+            parse_approval_reply("s\n", Some(scoped.clone())),
+            InteractiveChoice::Decision(dec) if dec == scoped
+        ));
+        // 复合/联网 Shell 禁用会话放行时，`s` 降级为 ApproveOnce 而非全量放行
+        assert!(matches!(
+            parse_approval_reply("s\n", None),
+            InteractiveChoice::Decision(ApprovalDecision::ApproveOnce)
+        ));
     }
 }

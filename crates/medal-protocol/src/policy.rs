@@ -51,6 +51,12 @@ pub enum ApprovalDecision {
     ApproveOnce,
     /// 放行本次调用，并在当前会话内后续自动放行同名工具（仍受显式 `Deny` / `HardDeny` 约束）。
     ApproveForSession,
+    /// 放行本次调用，并在当前会话内后续自动放行同一工具下匹配指定作用域模式的调用
+    /// （例如 `shell_exec` 仅放行 `"cargo test *"`，仍受 `Deny` / `HardDeny` 与无链式元字符约束）。
+    ApprovePatternForSession {
+        /// 会话级作用域模式（例如 `"cargo test *"`）。
+        pattern: String,
+    },
     /// 拒绝本次调用，并可附带原因引导模型修正下一步行为。
     Deny {
         /// 可选的补充说明，会作为错误上下文反馈给模型。
@@ -77,6 +83,24 @@ mod tests {
             let encoded = serde_json::to_string(&mode).unwrap();
             let decoded: PolicyMode = serde_json::from_str(&encoded).unwrap();
             assert_eq!(mode, decoded);
+        }
+    }
+
+    #[test]
+    fn approval_decision_pattern_variant_round_trips_cleanly() {
+        for decision in [
+            ApprovalDecision::ApproveOnce,
+            ApprovalDecision::ApproveForSession,
+            ApprovalDecision::ApprovePatternForSession {
+                pattern: "cargo test *".to_owned(),
+            },
+            ApprovalDecision::Deny {
+                reason: Some("nope".to_owned()),
+            },
+        ] {
+            let encoded = serde_json::to_string(&decision).unwrap();
+            let decoded: ApprovalDecision = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decision, decoded);
         }
     }
 }

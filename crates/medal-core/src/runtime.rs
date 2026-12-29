@@ -269,6 +269,8 @@ pub struct SessionSnapshot {
     pub cumulative_usage: TokenUsage,
     /// 当前会话已授予的 `ApproveForSession` 工具列表。
     pub session_approved_tools: BTreeSet<String>,
+    /// 当前会话已授予的 `ApprovePatternForSession` 细粒度作用域模式（按工具名分组）。
+    pub session_approved_patterns: std::collections::BTreeMap<String, BTreeSet<String>>,
     /// 当前注册表中的全部工具规格。
     pub tools: Vec<ToolSpec>,
     /// 上下文窗口拆解详情。
@@ -1123,13 +1125,22 @@ impl SessionActor {
 
         let mut policy_mode_change: Option<(PolicyMode, PolicyMode)> = None;
         if let Some(mut next_policy) = spec.policy {
-            let (prev_mode, approved) = {
+            let (prev_mode, approved_tools, approved_patterns) = {
                 let guard = self.policy.read().await;
-                (guard.mode(), guard.session_approved_tools().clone())
+                (
+                    guard.mode(),
+                    guard.session_approved_tools().clone(),
+                    guard.session_approved_patterns().clone(),
+                )
             };
             let next_mode = next_policy.mode();
-            for tool_name in approved {
+            for tool_name in approved_tools {
                 next_policy.approve_for_session(tool_name);
+            }
+            for (tool_name, patterns) in approved_patterns {
+                for pattern in patterns {
+                    let _ = next_policy.approve_pattern_for_session(tool_name.clone(), pattern);
+                }
             }
             if next_mode != prev_mode {
                 self.journal
@@ -1195,9 +1206,13 @@ impl SessionActor {
     }
 
     async fn build_snapshot(&self) -> Result<SessionSnapshot, CoreError> {
-        let (policy_mode, session_approved_tools) = {
+        let (policy_mode, session_approved_tools, session_approved_patterns) = {
             let guard = self.policy.read().await;
-            (guard.mode(), guard.session_approved_tools().clone())
+            (
+                guard.mode(),
+                guard.session_approved_tools().clone(),
+                guard.session_approved_patterns().clone(),
+            )
         };
         let live_thinking = self.thinking.read().await.clone();
         let tools = self.deps.registry.specs();
@@ -1226,6 +1241,7 @@ impl SessionActor {
                     budget: self.config.budget,
                     cumulative_usage: state.cumulative_usage(),
                     session_approved_tools,
+                    session_approved_patterns,
                     tools,
                     context,
                     rewind_points,
