@@ -59,6 +59,24 @@ pub fn build_sandbox(cfg: &ResolvedConfig) -> Result<Arc<dyn ExecutionSandbox>, 
     }
 }
 
+struct ReadOnlySandboxPolicy;
+
+impl medal_core::Policy for ReadOnlySandboxPolicy {
+    fn name(&self) -> &'static str {
+        "read-only-sandbox"
+    }
+
+    fn evaluate(&self, ctx: &medal_core::PolicyContext<'_>) -> medal_core::PolicyVerdict {
+        use medal_protocol::CapabilityKind;
+        match ctx.spec.capability {
+            CapabilityKind::Pure | CapabilityKind::FsRead => medal_core::PolicyVerdict::Abstain,
+            _ => medal_core::PolicyVerdict::HardDeny {
+                reason: "disabled by --sandbox read-only".to_owned(),
+            },
+        }
+    }
+}
+
 /// 组装默认权限策略引擎：安全基线 + `.env`/私钥硬写保护 + 常见开发只读命令白名单 + 用户规则。
 pub fn build_policy_engine(cfg: &ResolvedConfig) -> PolicyEngine {
     let mut engine = PolicyEngine::new(PolicyConfig::safe_defaults()).with_mode(cfg.policy_mode);
@@ -66,6 +84,9 @@ pub fn build_policy_engine(cfg: &ResolvedConfig) -> PolicyEngine {
     engine.prepend_policy(Arc::new(ShellPrefixPolicy::safe_dev_defaults()));
     // 显式 Ask / Allow 优先于内置白名单和能力默认值，Deny / HardDeny 仍全链路优先。
     engine.prepend_policy(Arc::new(RulePolicy::new(cfg.policy_rules.clone())));
+    if cfg.read_only {
+        engine.prepend_policy(Arc::new(ReadOnlySandboxPolicy));
+    }
     engine
 }
 
@@ -132,7 +153,11 @@ pub async fn spawn_wired_session(
         ));
     }
 
-    let (runtime_cfg, deps) = build_runtime_bundle(cfg, provider).await?;
+    let (mut runtime_cfg, deps) = build_runtime_bundle(cfg, provider).await?;
+    if resume.is_some() && !cfg.load_project_memory {
+        // --no-memory 恢复时不能把历史根节点内拼接的指令重新注入。
+        runtime_cfg.projection.system_prompt_override = Some(cfg.system_prompt.clone());
+    }
 
     let (handle, mut events) = match resume {
         Some(sid) => AgentRuntime::resume(sid, runtime_cfg, deps).await?,
@@ -246,6 +271,9 @@ pub fn resolve_session_id_prefix(
     query: &str,
 ) -> Result<SessionId, CliError> {
     let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::Parse("session id cannot be empty".into()));
+    }
     if let Ok(exact) = trimmed.parse::<SessionId>() {
         return Ok(exact);
     }
@@ -271,6 +299,9 @@ pub fn resolve_session_id_prefix(
 /// 按完整 UUID 或唯一字符串前缀解析当前活跃分支中的历史节点 [`EntryId`]。
 pub fn resolve_entry_id_prefix(branch: &[&SessionEntry], query: &str) -> Result<EntryId, CliError> {
     let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::Parse("entry id cannot be empty".into()));
+    }
     if let Ok(exact) = trimmed.parse::<EntryId>() {
         return Ok(exact);
     }

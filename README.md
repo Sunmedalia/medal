@@ -53,7 +53,9 @@ cargo run -p medal-cli -- models sync
 
 各厂商的 API Key 只会自动用于对应的官方地址。自建网关可以在受信任配置中设置 `api_key_env`，指定使用哪个环境变量。指定后不会回退到其他密钥。未指定时，`MEDAL_API_KEY` 是通用备用密钥，请仅在目标地址可信时设置。
 
-`medal run` / `medal exec` / `medal -p` 在鉴权失败、模型流提前结束、耗尽 `max_turn_steps` 或其他运行时错误时返回非零退出码。REPL 会报告本轮错误并继续等待输入。手动 `/compact` 支持 Ctrl-C 取消，空会话会提示无可压缩内容。
+`medal run` / `medal exec` / `medal -p` 在鉴权失败、模型流提前结束、耗尽 `max_turn_steps` 或其他运行时错误时返回非零退出码。指定 `-o` 时，仅在本轮成功后写入最后一条回复，失败时保留已有文件。REPL 会报告本轮错误并继续等待输入。手动 `/compact` 支持 Ctrl-C 取消，空会话会提示无可压缩内容。
+
+`--sandbox read-only` 将代理工具限制为读取文件和纯计算，即使同时指定 `--full-auto` 也会生效。会话中无法通过 `/mode` 或 `/plan off` 解除限制，本地 `!` 命令也会停用。
 
 默认策略只对带有已知参数的 Git 查询和常用 Cargo 测试、检查命令免审批。含引号、变量、重定向或未知参数的命令会回到常规审批流程。Shell 的标准输出和标准错误各保留最多 1 MiB 原始数据，超限保留首尾并标注省略字节数。
 
@@ -111,6 +113,8 @@ medal sessions delete <SESSION_ID_OR_PREFIX>
 medal --resume <SESSION_ID_OR_PREFIX> --fork <ENTRY_ID_OR_PREFIX>
 ```
 
+`/resume last` 选择当前工作区中最近的其他会话。`--ephemeral` 不保存会话日志，也不读写 REPL 历史文件，不能用于恢复磁盘会话。
+
 恢复时默认使用会话最近使用的模型（含运行中 `/model` 切换记录），可通过 `-m/--model` 切换。权限由本次启动的配置决定，历史 `/mode` 变更仅供审计。取消工具后，未完成的调用会记录为错误结果，重试前应检查已产生的副作用。
 
 ### 4. 交互式斜杠命令、快捷键与扩展
@@ -118,18 +122,18 @@ medal --resume <SESSION_ID_OR_PREFIX> --fork <ENTRY_ID_OR_PREFIX>
 交互式 REPL 支持 `Tab` 自动补全（命令名、参数与 `@path`）、弱化灰字内联参数提示、语法高亮与多行续行（行尾 `\` 或未闭合 ```` ``` ```` 代码块）：
 
 - **输入快捷语法**：
-  - `@<path>` / `@"path with spaces"`：经 `WorkspacePathGuard` 校验后安全附着工作区文件内容或目录清单（自动尊重 `.gitignore` 与体量上限）；
+  - `@<path>` / `@"path with spaces"`：经 `WorkspacePathGuard` 校验后安全附着工作区文件内容或目录清单（目录清单遵循 `.gitignore`，附件有大小限制）。管道输入和代码审查的 Git 差异中的 `@path` 按原文处理。
   - `!<command>`：在工作区本地直接执行 Shell 命令，零 Token 消耗、不污染对话上下文，支持 Ctrl-C 取消。
 - **内建斜杠命令（25 个）**：
   - **会话与分支**：`/new`（`/clear`）、`/resume`（`/r`）、`/sessions`（`/history`）、`/fork`、`/rewind`（`/undo`）、`/rename`、`/export`
   - **模型与权限**：`/model`（`/m`）、`/effort`（`/thinking`）、`/mode`、`/plan [off | <task>]`、`/permissions`（`/perms`）
-  - **上下文与账单**：`/compact [focus]`、`/context`（`/ctx`）、`/cost`（`/usage`）、`/status`
+  - **上下文与账单**：`/compact [focus]`、`/context`（`/ctx`）、`/cost`（`/usage`）、`/status`。费用按当前模型单价估算，切换模型后可能与实际账单不同。
   - **研发工作流**：`/diff`、`/review`、`/init`、`/memory [list | reload]`
   - **诊断与通用**：`/tools`、`/config`、`/doctor`、`/help [cmd]`（`/?`）、`/exit`（`/quit`、`/q`）
 - **项目指令自动发现（`--no-memory` 可关闭）**：
   - 自动按 `~/.medal/{MEDAL,AGENTS}.md` → Git 仓库根逐级向下至当前工作区的 `{MEDAL,AGENTS,AGENTS.override,CLAUDE}.md` 顺序发现并注入系统提示词（单文件 32 KiB、总量 64 KiB 上限）。
 - **自定义 Markdown 斜杠命令**：
-  - 扫描 `~/.medal/commands/**/*.md` 与 `<workspace>/.medal/commands/**/*.md`（子目录自动映射为 `/dir:name`，支持可选 Frontmatter 与 `$ARGUMENTS` / `$1`..`$9` / `${1:-default}` 模板展开）。项目命令中的 `mode` / `model` 覆盖仅在传入 `--trust-project-config` 时生效。
+  - 扫描 `~/.medal/commands/**/*.md` 与 `<workspace>/.medal/commands/**/*.md`（子目录自动映射为 `/dir:name`，支持可选 Frontmatter 与 `$ARGUMENTS` / `$1`..`$9` / `${1:-default}` 模板展开）。每个命令文件最大 256 KiB。仅在传入 `--trust-project-config` 时，项目命令才能临时覆盖 `mode` / `model` 或自动附加模板中指定的文件。`--config` 只加载指定的配置文件。
 
 ### 5. 可选配置文件（`~/.medal/config.toml` 或 `<workspace>/.medal.toml`）
 

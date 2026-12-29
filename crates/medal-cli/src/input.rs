@@ -214,22 +214,14 @@ fn append_file_attachment(
     warnings: &mut Vec<String>,
     total_bytes: &mut usize,
 ) {
-    let Ok(bytes) = std::fs::read(resolved) else {
-        warnings.push(format!("failed to read '@{display_path}'"));
-        return;
-    };
-    if bytes.contains(&0) {
-        warnings.push(format!("skipped binary file '@{display_path}'"));
-        return;
-    }
-    let Ok(text) = std::str::from_utf8(&bytes) else {
-        warnings.push(format!("skipped non-UTF-8 file '@{display_path}'"));
-        return;
-    };
-
     let remaining = MAX_AT_TOTAL_BYTES.saturating_sub(*total_bytes);
     let cap = MAX_AT_FILE_BYTES.min(remaining);
-    let (bounded, truncated) = truncate_utf8_prefix(text, cap);
+    let Ok((bounded, truncated)) = read_text_prefix(resolved, cap) else {
+        warnings.push(format!(
+            "skipped binary, non-UTF-8 or unreadable file '@{display_path}'"
+        ));
+        return;
+    };
     let kept = bounded.len();
     *total_bytes = total_bytes.saturating_add(kept);
 
@@ -239,11 +231,7 @@ fn append_file_attachment(
         appendix.push('\n');
     }
     if truncated {
-        let _ = writeln!(
-            appendix,
-            "... [truncated: attached {kept} of {} bytes]",
-            text.len()
-        );
+        let _ = writeln!(appendix, "... [truncated: attached {kept} bytes]");
     }
     appendix.push_str("</file>\n");
 
@@ -296,6 +284,9 @@ fn append_directory_attachment(
             "\n... [directory listing capped at {MAX_AT_DIR_ENTRIES} entries]"
         );
     }
+    let (body, clipped) =
+        truncate_utf8_prefix(&body, MAX_AT_TOTAL_BYTES.saturating_sub(*total_bytes));
+    truncated |= clipped;
     let kept = body.len();
     *total_bytes = total_bytes.saturating_add(kept);
 
@@ -366,6 +357,30 @@ pub fn extract_at_tokens(prompt: &str) -> Vec<String> {
     }
 
     out
+}
+
+// 读取时就限制内存，额外一个字节用于区分恰好达到上限与需要截断。
+pub(crate) fn read_text_prefix(path: &Path, cap: usize) -> std::io::Result<(String, bool)> {
+    use std::io::{Error, ErrorKind, Read};
+    let mut bytes = Vec::new();
+    let limit = u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1);
+    std::fs::File::open(path)?
+        .take(limit)
+        .read_to_end(&mut bytes)?;
+    let truncated = bytes.len() > cap;
+    bytes.truncate(cap);
+    if bytes.contains(&0) {
+        return Err(Error::new(ErrorKind::InvalidData, "binary file"));
+    }
+    let text = match std::str::from_utf8(&bytes) {
+        Ok(s) => s,
+        Err(e) if truncated && e.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..e.valid_up_to()])
+                .map_err(|err| Error::new(ErrorKind::InvalidData, err))?
+        }
+        Err(e) => return Err(Error::new(ErrorKind::InvalidData, e)),
+    };
+    Ok((text.to_owned(), truncated))
 }
 
 fn truncate_utf8_prefix(text: &str, max_bytes: usize) -> (String, bool) {

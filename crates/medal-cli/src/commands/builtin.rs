@@ -403,8 +403,9 @@ async fn handle_resume_cmd<W: Write>(
         let ws_str = ctx.cfg.workspace_root.display().to_string();
         metas
             .iter()
-            .find(|m| m.workspace_root.as_deref() == Some(ws_str.as_str()))
-            .or_else(|| metas.first())
+            .find(|m| {
+                m.id != ctx.session_id && m.workspace_root.as_deref() == Some(ws_str.as_str())
+            })
             .map(|m| m.id)
             .ok_or_else(|| CliError::Config("no saved sessions found to resume".to_owned()))?
     } else {
@@ -462,6 +463,21 @@ async fn handle_sessions_cmd<W: Write>(
     Ok(())
 }
 
+// /rewind 和 /fork 只移动运行时 HEAD，下一次写入前磁盘末条仍属于旧分支。
+async fn active_session_state<W: Write>(
+    ctx: &CommandExecContext<'_, W>,
+) -> Result<SessionState, CliError> {
+    let head = ctx.handle.snapshot().await?.head_entry_id;
+    let entries = JsonlSessionStore::new(&ctx.cfg.session_dir)
+        .load_entries(&ctx.session_id)
+        .await?;
+    let mut state = SessionState::from_entries(ctx.session_id, entries)?;
+    if let Some(id) = head {
+        state.fork_to(id)?;
+    }
+    Ok(state)
+}
+
 async fn handle_fork_cmd<W: Write>(
     arg: Option<&str>,
     ctx: &mut CommandExecContext<'_, W>,
@@ -482,9 +498,7 @@ async fn handle_fork_cmd<W: Write>(
     let target_entry: EntryId = if let Ok(exact) = query.parse::<EntryId>() {
         exact
     } else if !ctx.cfg.ephemeral {
-        let store = JsonlSessionStore::new(&ctx.cfg.session_dir);
-        let entries = store.load_entries(&ctx.session_id).await?;
-        let state = SessionState::from_entries(ctx.session_id, entries)?;
+        let state = active_session_state(ctx).await?;
         let branch = state.active_branch()?;
         resolve_entry_id_prefix(&branch, query)?
     } else {
@@ -620,9 +634,7 @@ async fn handle_export_cmd<W: Write>(
         }
     }
 
-    let store = JsonlSessionStore::new(&ctx.cfg.session_dir);
-    let entries = store.load_entries(&ctx.session_id).await?;
-    let state = SessionState::from_entries(ctx.session_id, entries)?;
+    let state = active_session_state(ctx).await?;
     let branch = state.active_branch()?;
     let content = render_export_content(&state, &branch, as_json)?;
 
@@ -768,11 +780,12 @@ async fn handle_effort_cmd<W: Write>(
     };
     let thinking = parse_thinking_spec(raw)?;
     ctx.handle.set_thinking(thinking).await?;
-    let _ = drain_local_ack(ctx.events, ctx.renderer, |evt| match evt {
-        AgentEvent::ThinkingChanged { .. } => Some(()),
+    ctx.cfg.thinking = drain_local_ack(ctx.events, ctx.renderer, |evt| match evt {
+        AgentEvent::ThinkingChanged { thinking } => Some(thinking.clone()),
         _ => None,
     })
-    .await?;
+    .await?
+    .ok_or_else(|| CliError::Config("thinking setting was not changed".into()))?;
     Ok(())
 }
 
@@ -801,10 +814,7 @@ async fn handle_plan_cmd<W: Write>(
                 ctx.renderer.write_notice("not currently in plan mode")?;
                 return Ok(CommandAction::Continue);
             }
-            let restore = ctx
-                .previous_non_plan_mode
-                .take()
-                .unwrap_or(PolicyMode::Standard);
+            let restore = (*ctx.previous_non_plan_mode).unwrap_or(PolicyMode::Standard);
             apply_policy_mode(restore, ctx).await?;
             Ok(CommandAction::Continue)
         }
@@ -813,6 +823,7 @@ async fn handle_plan_cmd<W: Write>(
                 *ctx.previous_non_plan_mode = Some(*ctx.policy_mode);
                 apply_policy_mode(PolicyMode::Plan, ctx).await?;
             }
+            let task = crate::input::expand_at_mentions(task, &ctx.cfg.workspace_root).final_prompt;
             Ok(CommandAction::SubmitPrompt {
                 prompt: format!(
                     "You are in read-only Plan mode. Inspect the relevant workspace files, analyze constraints and trade-offs, and produce a clear step-by-step plan without modifying files.\n\nTask:\n{task}"
@@ -820,14 +831,12 @@ async fn handle_plan_cmd<W: Write>(
                 label: Some("plan".to_owned()),
                 temporary_mode: None,
                 temporary_thinking: None,
+                temporary_model: None,
             })
         }
         None => {
             if *ctx.policy_mode == PolicyMode::Plan {
-                let restore = ctx
-                    .previous_non_plan_mode
-                    .take()
-                    .unwrap_or(PolicyMode::Standard);
+                let restore = (*ctx.previous_non_plan_mode).unwrap_or(PolicyMode::Standard);
                 apply_policy_mode(restore, ctx).await?;
             } else {
                 *ctx.previous_non_plan_mode = Some(*ctx.policy_mode);
@@ -842,6 +851,11 @@ async fn apply_policy_mode<W: Write>(
     target: PolicyMode,
     ctx: &mut CommandExecContext<'_, W>,
 ) -> Result<(), CliError> {
+    if ctx.cfg.read_only && target != PolicyMode::Plan {
+        return Err(CliError::Config(
+            "cannot change mode under --sandbox read-only".into(),
+        ));
+    }
     ctx.handle.set_policy_mode(target).await?;
     if let Some(mode) = drain_local_ack(ctx.events, ctx.renderer, |evt| match evt {
         AgentEvent::PolicyModeChanged { current, .. } => Some(*current),
@@ -853,6 +867,9 @@ async fn apply_policy_mode<W: Write>(
             *ctx.previous_non_plan_mode = Some(mode);
         }
         *ctx.policy_mode = mode;
+        ctx.cfg.policy_mode = mode;
+    } else {
+        return Err(CliError::Config("permission mode was not changed".into()));
     }
     Ok(())
 }
@@ -941,7 +958,12 @@ async fn handle_cost_cmd<W: Write>(ctx: &mut CommandExecContext<'_, W>) -> Resul
         .unwrap_or(0);
     let cost_line = ctx.renderer.pricing().map_or_else(
         || "estimated cost: (pricing unavailable for this model)".to_owned(),
-        |p| format!("estimated cost: ~${:.4}", p.estimate_cost_usd(u)),
+        |p| {
+            format!(
+                "estimated cost at current model rates: ~${:.4}",
+                p.estimate_cost_usd(u)
+            )
+        },
     );
     let mut out = String::new();
     let _ = writeln!(out, "Model: {} | {cost_line}", snap.model);
@@ -962,9 +984,12 @@ async fn handle_cost_cmd<W: Write>(ctx: &mut CommandExecContext<'_, W>) -> Resul
 
 async fn handle_status_cmd<W: Write>(ctx: &mut CommandExecContext<'_, W>) -> Result<(), CliError> {
     let snap = ctx.handle.snapshot().await?;
-    let usage = ctx.renderer.total_session_usage();
+    let usage = snap.cumulative_usage;
     let cost_str = ctx.renderer.pricing().map_or_else(String::new, |p| {
-        format!(" | ~${:.4}", p.estimate_cost_usd(usage))
+        format!(
+            " | ~${:.4} at current model rates",
+            p.estimate_cost_usd(usage)
+        )
     });
     let branch_part = current_git_branch(&ctx.cfg.workspace_root)
         .map_or_else(String::new, |b| format!(" | git={b}"));
@@ -975,7 +1000,7 @@ async fn handle_status_cmd<W: Write>(ctx: &mut CommandExecContext<'_, W>) -> Res
     ctx.renderer.write_notice(&format!(
         "session={} | head={:?} | model={} ({:?}) | mode={} | sandbox={} | ctx={}% | total_tokens={}{cost_str}{branch_part}{title_part}",
         ctx.session_id,
-        *ctx.head_entry_id,
+        snap.head_entry_id,
         snap.model,
         ctx.cfg.catalog_entry.protocol,
         format_policy_mode(snap.policy_mode),
@@ -993,6 +1018,9 @@ fn handle_diff_cmd<W: Write>(
     let status = run_git_capture(ws, &["status", "--short"])?;
     let diff_args: Vec<&str> = match arg {
         Some("--staged" | "--cached") => vec!["diff", "--cached"],
+        Some(other) if other.starts_with('-') => {
+            return Err(CliError::Parse("unsupported /diff option".into()));
+        }
         Some(other) => vec!["diff", other],
         None => vec!["diff"],
     };
@@ -1040,8 +1068,22 @@ fn handle_review_cmd<W: Write>(
     while let Some(tok) = tokens.next() {
         match tok {
             "--uncommitted" => uncommitted = true,
-            "--base" => base = tokens.next().map(str::to_owned),
-            "--commit" => commit = tokens.next().map(str::to_owned),
+            "--base" => {
+                base = Some(
+                    tokens
+                        .next()
+                        .ok_or_else(|| CliError::Parse("--base requires a ref".into()))?
+                        .to_owned(),
+                );
+            }
+            "--commit" => {
+                commit = Some(
+                    tokens
+                        .next()
+                        .ok_or_else(|| CliError::Parse("--commit requires a ref".into()))?
+                        .to_owned(),
+                );
+            }
             other => extra.push(other.to_owned()),
         }
     }
@@ -1060,6 +1102,7 @@ fn handle_review_cmd<W: Write>(
         label: Some("review".to_owned()),
         temporary_mode: temp_mode,
         temporary_thinking: None,
+        temporary_model: None,
     })
 }
 
@@ -1071,16 +1114,26 @@ pub fn prepare_review_prompt(
     commit: Option<&str>,
     extra_instructions: &str,
 ) -> Result<String, CliError> {
+    if usize::from(uncommitted) + usize::from(base.is_some()) + usize::from(commit.is_some()) > 1
+        || base
+            .into_iter()
+            .chain(commit)
+            .any(|r| r.is_empty() || r.starts_with('-'))
+    {
+        return Err(CliError::Parse(
+            "use one review scope and a valid Git ref".into(),
+        ));
+    }
     let (scope_label, diff_text) = if let Some(sha) = commit {
         (
             format!("commit {sha}"),
-            run_git_capture(workspace_root, &["show", "--stat", "--patch", sha])?,
+            run_git_capture(workspace_root, &["show", "--stat", "--patch", sha, "--"])?,
         )
     } else if let Some(base_ref) = base {
         let range = format!("{base_ref}...HEAD");
         (
             format!("changes against base '{base_ref}'"),
-            run_git_capture(workspace_root, &["diff", &range])?,
+            run_git_capture(workspace_root, &["diff", &range, "--"])?,
         )
     } else {
         let status = run_git_capture(workspace_root, &["status", "--short"])?;
@@ -1126,7 +1179,8 @@ pub fn prepare_review_prompt(
         "Perform a thorough, factual code review of {scope_label}.\nFocus on bugs, security/safety risks, edge cases, missing tests, and subtle regressions. Cite exact file paths and line numbers.\n"
     );
     if !extra_instructions.trim().is_empty() {
-        let _ = writeln!(prompt, "\nAdditional focus:\n{}", extra_instructions.trim());
+        let focus = crate::input::expand_at_mentions(extra_instructions.trim(), workspace_root);
+        let _ = writeln!(prompt, "\nAdditional focus:\n{}", focus.final_prompt);
     }
     let _ = write!(prompt, "\n```diff\n{bounded_diff}{truncated_note}\n```");
     Ok(prompt)
@@ -1151,6 +1205,7 @@ fn handle_init_cmd<W: Write>(arg: Option<&str>, ctx: &CommandExecContext<'_, W>)
         label: Some("init".to_owned()),
         temporary_mode: None,
         temporary_thinking: None,
+        temporary_model: None,
     }
 }
 
@@ -1450,7 +1505,7 @@ fn check_sandbox_status(enabled: bool) -> String {
 
 fn check_dir_writable(dir: &Path) -> bool {
     let probe = dir.join(format!(".medal-write-probe-{}", std::process::id()));
-    if std::fs::write(&probe, b"").is_ok() {
+    if std::fs::File::create_new(&probe).is_ok() {
         let _ = std::fs::remove_file(&probe);
         true
     } else {
@@ -1472,8 +1527,15 @@ fn current_git_branch(workspace_root: &Path) -> Option<String> {
 }
 
 fn run_git_capture(workspace_root: &Path, args: &[&str]) -> Result<String, CliError> {
-    let output = StdCommand::new("git")
-        .args(args)
+    let mut git = StdCommand::new("git");
+    git.arg("--no-optional-locks");
+    if let [sub @ ("show" | "diff"), rest @ ..] = args {
+        git.args([*sub, "--no-ext-diff", "--no-textconv"])
+            .args(rest);
+    } else {
+        git.args(args);
+    }
+    let output = git
         .current_dir(workspace_root)
         .output()
         .map_err(|err| CliError::Config(format!("failed to invoke git: {err}")))?;

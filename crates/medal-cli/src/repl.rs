@@ -94,13 +94,15 @@ async fn drive_turn_inner<W: Write>(
                             }
                             InteractiveChoice::SwitchToAutoEditAndApprove => {
                                 handle.set_policy_mode(PolicyMode::AutoEdit).await?;
-                                if let Some(mode_ref) = on_auto_edit.as_deref_mut() {
-                                    *mode_ref = PolicyMode::AutoEdit;
-                                }
                                 handle
                                     .approve_tool(call_id, ApprovalDecision::ApproveOnce)
                                     .await?;
                             }
+                        }
+                    }
+                    AgentEvent::PolicyModeChanged { current, .. } => {
+                        if let Some(mode_ref) = on_auto_edit.as_deref_mut() {
+                            *mode_ref = current;
                         }
                     }
                     AgentEvent::TurnCompleted { stop_reason, .. } => {
@@ -155,13 +157,15 @@ pub async fn drive_turn_rendered<W: Write>(
                             }
                             InteractiveChoice::SwitchToAutoEditAndApprove => {
                                 handle.set_policy_mode(PolicyMode::AutoEdit).await?;
-                                if let Some(mode_ref) = on_auto_edit.as_deref_mut() {
-                                    *mode_ref = PolicyMode::AutoEdit;
-                                }
                                 handle
                                     .approve_tool(call_id, ApprovalDecision::ApproveOnce)
                                     .await?;
                             }
+                        }
+                    }
+                    AgentEvent::PolicyModeChanged { current, .. } => {
+                        if let Some(mode_ref) = on_auto_edit.as_deref_mut() {
+                            *mode_ref = current;
                         }
                     }
                     AgentEvent::TurnCompleted { stop_reason, .. } => {
@@ -237,7 +241,16 @@ pub async fn run_repl(
     if let Some(first_prompt) = initial_prompt
         && !first_prompt.trim().is_empty()
     {
-        submit_prompt_input(&first_prompt, None, None, None, &mut ctrl, &mut renderer).await?;
+        submit_prompt_input(
+            &first_prompt,
+            None,
+            None,
+            None,
+            None,
+            &mut ctrl,
+            &mut renderer,
+        )
+        .await?;
     }
 
     let history_path = default_medal_home().join("history.txt");
@@ -250,7 +263,9 @@ pub async fn run_repl(
         ctrl.completion_state(),
         cfg.use_color,
     )));
-    let _ = ed.load_history(&history_path);
+    if !cfg.ephemeral {
+        let _ = ed.load_history(&history_path);
+    }
     let mut editor = Some(ed);
 
     loop {
@@ -288,7 +303,9 @@ pub async fn run_repl(
         }
     }
 
-    if let Some(ed) = editor.as_mut() {
+    if !cfg.ephemeral
+        && let Some(ed) = editor.as_mut()
+    {
         if let Some(parent) = history_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -312,19 +329,18 @@ async fn handle_repl_line(
                     label,
                     temporary_mode,
                     temporary_thinking,
+                    temporary_model,
                 }) => {
-                    if let Err(err) = submit_prompt_input(
+                    submit_prompt_input(
                         &prompt,
                         label.as_deref(),
                         temporary_mode,
                         temporary_thinking,
+                        temporary_model.as_deref(),
                         ctrl,
                         renderer,
                     )
-                    .await
-                    {
-                        renderer.write_notice(&format!("command turn error: {err}"))?;
-                    }
+                    .await?;
                 }
                 Ok(_) => {}
                 Err(err) => {
@@ -333,10 +349,14 @@ async fn handle_repl_line(
             }
         }
         ParsedInput::ShellEscape { command } => {
-            execute_shell_escape(&command, &ctrl.cfg.workspace_root, renderer).await?;
+            if ctrl.cfg.read_only {
+                renderer.write_notice("local shell disabled by --sandbox read-only")?;
+            } else {
+                execute_shell_escape(&command, &ctrl.cfg.workspace_root, renderer).await?;
+            }
         }
         ParsedInput::Prompt { raw } => {
-            submit_prompt_input(&raw, None, None, None, ctrl, renderer).await?;
+            submit_prompt_input(&raw, None, None, None, None, ctrl, renderer).await?;
         }
     }
     Ok(false)
@@ -361,72 +381,86 @@ async fn submit_prompt_input(
     label: Option<&str>,
     temporary_mode: Option<PolicyMode>,
     temporary_thinking: Option<ThinkingConfig>,
+    temporary_model: Option<&str>,
     ctrl: &mut SessionController,
     renderer: &mut TerminalRenderer<io::Stdout>,
 ) -> Result<(), CliError> {
-    let expanded = expand_at_mentions(raw, &ctrl.cfg.workspace_root);
-    for warn in &expanded.warnings {
-        renderer.write_notice(warn)?;
-    }
-    if !expanded.attachments.is_empty() {
-        let summary: Vec<String> = expanded
-            .attachments
-            .iter()
-            .map(|a| {
-                if a.is_dir {
-                    format!("{}/", a.display_path)
-                } else {
-                    format!("{} ({} B)", a.display_path, a.bytes)
-                }
-            })
-            .collect();
-        renderer.write_notice(&format!("attached: {}", summary.join(", ")))?;
-    }
+    // 工作流在构造提示词时已展开用户参数，不再解析 Git diff、模板或附件本身。
+    let prompt = if label.is_some() {
+        raw.to_owned()
+    } else {
+        let expanded = expand_at_mentions(raw, &ctrl.cfg.workspace_root);
+        for warn in &expanded.warnings {
+            renderer.write_notice(warn)?;
+        }
+        if !expanded.attachments.is_empty() {
+            let summary: Vec<String> = expanded
+                .attachments
+                .iter()
+                .map(|a| {
+                    if a.is_dir {
+                        format!("{}/", a.display_path)
+                    } else {
+                        format!("{} ({} B)", a.display_path, a.bytes)
+                    }
+                })
+                .collect();
+            renderer.write_notice(&format!("attached: {}", summary.join(", ")))?;
+        }
+        expanded.final_prompt
+    };
     if let Some(lbl) = label {
         renderer.write_notice(&format!("running workflow '{lbl}'"))?;
     }
 
-    let previous_mode_before_temp = if let Some(temp_mode) = temporary_mode {
-        let old = ctrl.policy_mode;
-        ctrl.set_policy_mode_live(temp_mode, renderer).await?;
-        Some(old)
-    } else {
-        None
-    };
-
-    let previous_thinking_before_temp = if let Some(temp_thinking) = temporary_thinking {
-        let old = ctrl.cfg.thinking.clone();
-        ctrl.set_thinking_live(temp_thinking, renderer).await?;
-        Some(old)
-    } else {
-        None
-    };
-
-    ctrl.wired.handle.prompt(expanded.final_prompt).await?;
-    let mut active_mode = ctrl.policy_mode;
-    let turn_res = drive_turn_rendered(
-        &ctrl.wired.handle,
-        &mut ctrl.wired.events,
-        renderer,
-        ApprovalHandler::Interactive,
-        Some(&mut active_mode),
-    )
+    let old_mode = ctrl.policy_mode;
+    let old_non_plan = ctrl.previous_non_plan_mode;
+    let old_thinking = ctrl.cfg.thinking.clone();
+    let old_cfg = temporary_model.map(|_| ctrl.cfg.clone());
+    let mut switched = false;
+    let turn_res: Result<(), CliError> = async {
+        if let Some(mode) = temporary_mode {
+            ctrl.set_policy_mode_live(mode, renderer).await?;
+        }
+        if let Some(model) = temporary_model {
+            ctrl.switch_model(model, renderer).await?;
+            switched = true;
+        }
+        if let Some(thinking) = temporary_thinking.clone() {
+            ctrl.set_thinking_live(thinking, renderer).await?;
+        }
+        ctrl.wired.handle.prompt(prompt).await?;
+        drive_turn_rendered(
+            &ctrl.wired.handle,
+            &mut ctrl.wired.events,
+            renderer,
+            ApprovalHandler::Interactive,
+            Some(&mut ctrl.policy_mode),
+        )
+        .await?;
+        ctrl.cfg.policy_mode = ctrl.policy_mode;
+        Ok(())
+    }
     .await;
-    ctrl.policy_mode = active_mode;
 
-    if let Some(restore_thinking) = previous_thinking_before_temp
-        && ctrl.cfg.thinking != restore_thinking
-    {
-        let _ = ctrl.set_thinking_live(restore_thinking, renderer).await;
+    // 包括部分设置成功后失败的路径。恢复失败时停止 REPL，防止沿用临时权限或服务端。
+    if temporary_mode.is_some() {
+        if ctrl.policy_mode != old_mode {
+            ctrl.set_policy_mode_live(old_mode, renderer).await?;
+        }
+        ctrl.previous_non_plan_mode = old_non_plan;
     }
-
-    if let Some(restore_mode) = previous_mode_before_temp
-        && ctrl.policy_mode != restore_mode
-    {
-        let _ = ctrl.set_policy_mode_live(restore_mode, renderer).await;
+    if switched && let Some(cfg) = old_cfg {
+        ctrl.install_model(cfg, renderer).await?;
+    } else if temporary_thinking.is_some() && ctrl.cfg.thinking != old_thinking {
+        ctrl.set_thinking_live(old_thinking, renderer).await?;
     }
-
-    let _ = turn_res?;
+    if let Err(err) = turn_res {
+        if label.is_none() {
+            return Err(err);
+        }
+        renderer.write_notice(&format!("command turn error: {err}"))?;
+    }
     Ok(())
 }
 

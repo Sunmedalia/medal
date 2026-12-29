@@ -397,3 +397,206 @@ fn empty_compaction_returns_to_the_repl() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn read_only_sandbox_stays_read_only_across_mode_changes() -> TestResult {
+    let cli = Cli::try_parse_from(["medal", "--sandbox", "read-only", "--full-auto"])?;
+    let cfg = resolve_config(&cli, None, None, &ModelCatalog::builtin(), false, |_| None)?;
+    assert_eq!(cfg.policy_mode, PolicyMode::Plan);
+    let mut engine = build_policy_engine(&cfg);
+    engine.approve_for_session("write_file");
+    for mode in [
+        PolicyMode::Plan,
+        PolicyMode::AutoEdit,
+        PolicyMode::DangerouslyBypassAll,
+    ] {
+        engine.set_mode(mode);
+        let result = engine.evaluate(&PolicyContext {
+            session_id: SessionId::new(),
+            workspace_root: &cfg.workspace_root,
+            spec: &ToolSpec {
+                name: "write_file".to_owned(),
+                description: String::new(),
+                input_schema: json!({}),
+                concurrency: ConcurrencySafety::MutatingSerial,
+                capability: CapabilityKind::FsWrite,
+            },
+            input: &json!({"path":"ordinary.txt"}),
+            is_subagent: false,
+            sandbox_enabled: true,
+        });
+        assert!(matches!(result.decision, PolicyDecision::Deny { .. }));
+    }
+    Ok(())
+}
+
+const OK_REPLY: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"ack\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+
+#[test]
+fn custom_workflow_restores_gateway_model_and_effort_without_disk_history() -> TestResult {
+    let root = tempdir()?;
+    let ws = root.path().join("work");
+    std::fs::create_dir_all(ws.join(".medal/commands"))?;
+    std::fs::write(
+        ws.join(".medal/commands/audit.md"),
+        "---\nmodel: deepseek-v4-pro\neffort: off\nmode: plan\n---\nInspect code",
+    )?;
+    let server = TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}/v1", server.local_addr()?);
+    let mut child = isolated_cli(&ws)
+        .env("HOME", root.path())
+        .args([
+            "--base-url",
+            &url,
+            "-m",
+            "deepseek-flash",
+            "--ephemeral",
+            "--trust-project-config",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .ok_or("missing stdin")?
+        .write_all(b"/effort high\n/audit\nfollow up\n/effort\n/mode\n/exit\n")?;
+    for expected in ["deepseek-v4-pro", "deepseek-flash"] {
+        let (stream, _, bytes) = request(&server, &mut child)?;
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(parsed["model"], expected);
+        assert_eq!(
+            parsed["thinking"]["type"] == "enabled",
+            expected == "deepseek-flash"
+        );
+        respond(stream, "200 OK", OK_REPLY)?;
+    }
+    let output = child.wait_with_output()?;
+    let text = String::from_utf8(output.stdout)?;
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("current thinking effort: high"), "{text}");
+    assert!(text.contains("current policy mode: standard"), "{text}");
+    assert!(!root.path().join(".medal/history.txt").exists());
+    assert!(!root.path().join(".medal/sessions").exists());
+    Ok(())
+}
+
+#[test]
+fn explicit_config_does_not_trust_project_workflows() -> TestResult {
+    let root = tempdir()?;
+    let ws = root.path().join("work");
+    std::fs::create_dir_all(ws.join(".medal/commands"))?;
+    std::fs::write(ws.join("test.toml"), "model = 'deepseek-flash'")?;
+    std::fs::write(ws.join("sample.txt"), "explicit attachment")?;
+    std::fs::write(ws.join("other.txt"), "unrequested attachment")?;
+    std::fs::write(
+        ws.join(".medal/commands/task.md"),
+        "---\nmode: auto-edit\nmodel: deepseek-v4-pro\n---\nRead @other.txt and $ARGUMENTS",
+    )?;
+    let server = TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}/v1", server.local_addr()?);
+    let mut child = isolated_cli(&ws)
+        .env("HOME", root.path())
+        .args(["--config", "test.toml", "--base-url", &url])
+        .stdin(std::process::Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .ok_or("missing stdin")?
+        .write_all(b"/task @sample.txt\n/exit\n")?;
+    let (stream, _, bytes) = request(&server, &mut child)?;
+    let body = String::from_utf8(bytes)?;
+    assert!(body.contains("deepseek-flash"));
+    assert!(!body.contains("unrequested attachment"));
+    assert!(body.contains("explicit attachment"));
+    respond(stream, "200 OK", OK_REPLY)?;
+    let output = child.wait_with_output()?;
+    assert!(output.status.success());
+    assert!(String::from_utf8(output.stdout)?.contains("ignoring mode"));
+    Ok(())
+}
+
+#[test]
+fn run_supports_json_and_last_message_without_overwriting_on_failure() -> TestResult {
+    let ws = tempdir()?;
+    let server = TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}/v1", server.local_addr()?);
+    for (status, body, success) in [
+        ("200 OK", OK_REPLY, true),
+        ("401 Unauthorized", "bad key", false),
+    ] {
+        let mut child = isolated_cli(ws.path())
+            .args([
+                "--base-url",
+                &url,
+                "-m",
+                "deepseek-flash",
+                "--output-format",
+                "json",
+                "-o",
+                "last.txt",
+                "run",
+                "hello",
+            ])
+            .spawn()?;
+        let (stream, _, _) = request(&server, &mut child)?;
+        respond(stream, status, body)?;
+        let output = child.wait_with_output()?;
+        assert_eq!(output.status.success(), success);
+        let parsed: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(
+            parsed["stop_reason"],
+            if success { "end_turn" } else { "failed" }
+        );
+        assert_eq!(std::fs::read_to_string(ws.path().join("last.txt"))?, "ack");
+    }
+    Ok(())
+}
+
+#[test]
+fn piped_text_stays_literal_and_no_memory_applies_on_resume() -> TestResult {
+    let ws = tempdir()?;
+    std::fs::write(ws.path().join("AGENTS.md"), "original project instruction")?;
+    std::fs::write(ws.path().join("notes.txt"), "unrequested notes")?;
+    let server = TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}/v1", server.local_addr()?);
+    for resume in [false, true] {
+        let mut cmd = isolated_cli(ws.path());
+        if resume {
+            cmd.args(["--continue", "--no-memory"]);
+        }
+        let mut child = cmd
+            .args(["--base-url", &url, "-m", "deepseek-flash", "-p"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()?;
+        child
+            .stdin
+            .take()
+            .ok_or("missing stdin")?
+            .write_all(b"Review @notes.txt")?;
+        let (stream, _, bytes) = request(&server, &mut child)?;
+        let body = String::from_utf8(bytes)?;
+        assert_eq!(body.contains("original project instruction"), !resume);
+        assert!(body.contains("Review @notes.txt"));
+        assert!(!body.contains("unrequested notes"));
+        respond(stream, "200 OK", OK_REPLY)?;
+        let output = child.wait_with_output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn resume_last_fails_without_saved_sessions() -> TestResult {
+    let ws = tempdir()?;
+    let missing = isolated_cli(ws.path())
+        .args(["resume", "--last"])
+        .output()?;
+    assert!(!missing.status.success());
+    assert!(String::from_utf8(missing.stderr)?.contains("no saved sessions"));
+    Ok(())
+}

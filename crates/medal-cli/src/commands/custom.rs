@@ -67,7 +67,10 @@ pub struct CustomCommand {
 /// 从用户目录与工作区目录扫描全部自定义 Markdown 斜杠命令。
 pub fn discover_custom_commands(medal_home: &Path, workspace_root: &Path) -> Vec<CustomCommand> {
     let mut commands = Vec::new();
-    if medal_home.is_absolute() || medal_home.exists() {
+    let project_dir = workspace_root.join(".medal");
+    if medal_home.is_absolute()
+        && std::fs::canonicalize(medal_home).ok() != std::fs::canonicalize(&project_dir).ok()
+    {
         scan_commands_dir(
             &medal_home.join("commands"),
             CustomCommandScope::User,
@@ -75,7 +78,7 @@ pub fn discover_custom_commands(medal_home: &Path, workspace_root: &Path) -> Vec
         );
     }
     scan_commands_dir(
-        &workspace_root.join(".medal").join("commands"),
+        &project_dir.join("commands"),
         CustomCommandScope::Project,
         &mut commands,
     );
@@ -83,7 +86,10 @@ pub fn discover_custom_commands(medal_home: &Path, workspace_root: &Path) -> Vec
 }
 
 fn scan_commands_dir(root: &Path, scope: CustomCommandScope, out: &mut Vec<CustomCommand>) {
-    if !root.is_dir() {
+    if !root.is_dir()
+        || root.is_symlink()
+        || (scope == CustomCommandScope::Project && root.parent().is_some_and(Path::is_symlink))
+    {
         return;
     }
 
@@ -98,7 +104,7 @@ fn scan_commands_dir(root: &Path, scope: CustomCommandScope, out: &mut Vec<Custo
         let Some(name) = command_name_from_rel_path(rel) else {
             continue;
         };
-        let Ok(raw) = std::fs::read_to_string(&file_path) else {
+        let Ok((raw, false)) = crate::input::read_text_prefix(&file_path, 256 * 1024) else {
             continue;
         };
         let (fm, body) = parse_markdown_command(&raw);
@@ -135,9 +141,12 @@ fn collect_markdown_files(dir: &Path, out: &mut Vec<PathBuf>) {
         if file_name.to_string_lossy().starts_with('.') {
             continue;
         }
-        if path.is_dir() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
             collect_markdown_files(&path, out);
-        } else if path.extension().and_then(|s| s.to_str()) == Some("md") {
+        } else if kind.is_file() && path.extension().and_then(|s| s.to_str()) == Some("md") {
             out.push(path);
         }
     }
@@ -239,59 +248,41 @@ fn first_nonempty_line(text: &str, max_chars: usize) -> String {
 /// 展开自定义命令正文中的 `$ARGUMENTS`、`$1`..`$9` 与 `${N:-default}` 占位符。
 pub fn expand_command_template(body: &str, raw_args: &str) -> String {
     let positional = split_shell_words(raw_args);
-    let mut expanded = body.to_owned();
-    let mut used_placeholder = false;
-
-    for idx in 1..=9usize {
-        let val = positional.get(idx - 1).map(String::as_str);
-        expanded = replace_default_placeholders(&expanded, idx, val, &mut used_placeholder);
-        let bare = format!("${idx}");
-        if expanded.contains(&bare) {
-            used_placeholder = true;
-            expanded = expanded.replace(&bare, val.unwrap_or(""));
-        }
-    }
-
-    if expanded.contains("$ARGUMENTS") {
-        used_placeholder = true;
-        expanded = expanded.replace("$ARGUMENTS", raw_args.trim());
-    }
-
-    let trimmed_args = raw_args.trim();
-    if !used_placeholder && !trimmed_args.is_empty() {
-        expanded.push_str("\n\nUser arguments:\n");
-        expanded.push_str(trimmed_args);
-    }
-
-    expanded
-}
-
-fn replace_default_placeholders(
-    input: &str,
-    idx: usize,
-    value: Option<&str>,
-    used: &mut bool,
-) -> String {
-    let prefix = format!("${{{idx}:-");
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-
-    while let Some(start) = rest.find(&prefix) {
-        out.push_str(&rest[..start]);
-        let after_prefix = &rest[start + prefix.len()..];
-        if let Some(close) = after_prefix.find('}') {
-            *used = true;
-            let default_val = &after_prefix[..close];
-            let replacement = value.filter(|v| !v.is_empty()).unwrap_or(default_val);
-            out.push_str(replacement);
-            rest = &after_prefix[close + 1..];
+    // 单次扫描模板，不将已经替换的用户输入再次当作模板解释。
+    let mut expanded = String::with_capacity(body.len());
+    let mut rest = body;
+    let mut used = false;
+    while let Some((before, after)) = rest.split_once('$') {
+        expanded.push_str(before);
+        rest = after;
+        if let Some(tail) = after.strip_prefix("ARGUMENTS") {
+            expanded.push_str(raw_args.trim());
+            rest = tail;
+        } else if let [index @ b'1'..=b'9', ..] = after.as_bytes() {
+            if let Some(value) = positional.get(usize::from(*index - b'1')) {
+                expanded.push_str(value);
+            }
+            rest = &after[1..];
+        } else if let [b'{', index @ b'1'..=b'9', b':', b'-', ..] = after.as_bytes()
+            && let Some((fallback, tail)) = after[4..].split_once('}')
+        {
+            let value = positional
+                .get(usize::from(*index - b'1'))
+                .filter(|v| !v.is_empty());
+            expanded.push_str(value.map_or(fallback, String::as_str));
+            rest = tail;
         } else {
-            out.push_str(&prefix);
-            rest = after_prefix;
+            expanded.push('$');
+            continue;
         }
+        used = true;
     }
-    out.push_str(rest);
-    out
+    expanded.push_str(rest);
+    if !used && !raw_args.trim().is_empty() {
+        expanded.push_str("\n\nUser arguments:\n");
+        expanded.push_str(raw_args.trim());
+    }
+    expanded
 }
 
 fn split_shell_words(raw: &str) -> Vec<String> {
@@ -380,6 +371,7 @@ mod tests {
 
         let expanded = expand_command_template(&cmds[0].body, "cli \"fix bug\"");
         assert_eq!(expanded, "Create commit for cli. Extra: cli \"fix bug\"");
+        assert_eq!(expand_command_template("$1 $2", "$2 literal"), "$2 literal");
         let fallback = expand_command_template(&cmds[0].body, "");
         assert_eq!(fallback, "Create commit for core. Extra: ");
 

@@ -115,6 +115,10 @@ pub struct ResolvedConfig {
     pub model_id: String,
     /// 解析后的模型目录条目（封装协议、能力画像、定价与方言标志）。
     pub catalog_entry: CatalogModelEntry,
+    /// 命令行或环境指定的网关，热切换时仍优先于文件配置。
+    pub cli_base_url: Option<String>,
+    /// 是否强制整个进程的代理只读。
+    pub read_only: bool,
     /// 最终覆盖或继承的 API Base URL。
     pub base_url: Option<String>,
     /// 从环境变量加载的 API Key（推理执行前校验；只读子命令可为空）。
@@ -291,7 +295,9 @@ pub fn resolve_config(
         session_dir,
         cache_path,
         explicit_config_path: cli.config.clone(),
-        trust_project_config,
+        trust_project_config: cli.trust_project_config,
+        cli_base_url: cli.base_url.clone(),
+        read_only: matches!(cli.sandbox, Some(SandboxModeArg::ReadOnly)),
         ephemeral: cli.ephemeral,
         load_project_memory,
         memory_files,
@@ -432,7 +438,7 @@ pub fn resolve_model_override(
 
     let glob = global_cfg.cloned().unwrap_or_default();
     let proj = project_cfg
-        .filter(|_| current.trust_project_config)
+        .filter(|_| current.trust_project_config || current.explicit_config_path.is_some())
         .cloned()
         .unwrap_or_default();
 
@@ -459,7 +465,11 @@ pub fn resolve_model_override(
         .clone()
         .or_else(|| glob.base_url.clone())
         .or_else(|| custom_model.as_ref().and_then(|c| c.base_url.clone()));
-    let base_url = global_url_override.or_else(|| entry.base_url.clone());
+    let base_url = current
+        .cli_base_url
+        .clone()
+        .or(global_url_override)
+        .or_else(|| entry.base_url.clone());
     entry.base_url.clone_from(&base_url);
 
     let configured_api_env = proj
@@ -527,14 +537,14 @@ fn resolve_policy_mode_and_rules(
     proj: &FileConfig,
     glob: &FileConfig,
 ) -> Result<(PolicyMode, Vec<PolicyRule>), CliError> {
-    let policy_mode = if cli.dangerously_skip_permissions {
+    let policy_mode = if matches!(cli.sandbox, Some(SandboxModeArg::ReadOnly)) {
+        PolicyMode::Plan
+    } else if cli.dangerously_skip_permissions {
         PolicyMode::DangerouslyBypassAll
     } else if let Some(cli_mode) = cli.mode {
         cli_mode.into()
     } else if cli.full_auto {
         PolicyMode::BypassApprovals
-    } else if matches!(cli.sandbox, Some(SandboxModeArg::ReadOnly)) {
-        PolicyMode::Plan
     } else if let Some(raw) = proj.policy_mode.as_deref() {
         parse_policy_mode(raw)?
     } else if let Some(raw) = glob.policy_mode.as_deref() {

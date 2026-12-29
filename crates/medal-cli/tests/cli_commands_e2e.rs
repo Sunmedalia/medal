@@ -262,6 +262,8 @@ async fn slash_commands_plan_rewind_rename_custom_cmds_and_at_mentions_work_e2e(
         );
     }
 
+    assert_eq!(ctrl.cfg.thinking.effort, Some(ReasoningEffort::High));
+
     // 4. 测试 /plan <task> 只读拦截 write_file，放行 read_file
     let plan_action = ctrl
         .execute_slash("plan", "audit src/main.rs", &mut renderer)
@@ -335,7 +337,9 @@ async fn slash_commands_plan_rewind_rename_custom_cmds_and_at_mentions_work_e2e(
             .await?,
         CommandAction::Continue
     );
-    assert!(ws.join("transcript.json").is_file());
+    let exported = std::fs::read_to_string(ws.join("transcript.json"))?;
+    assert!(exported.contains("plan read-only finished"));
+    assert!(!exported.contains("custom check finished"));
     let snap = ctrl.wired.handle.snapshot().await?;
     assert_eq!(snap.title.as_deref(), Some("cli-parity-session"));
     assert_eq!(snap.model, "local-switch-model");
@@ -347,7 +351,13 @@ async fn slash_commands_plan_rewind_rename_custom_cmds_and_at_mentions_work_e2e(
     assert!(reqs[0].system_prompt.contains("Always run cargo test"));
     assert_eq!(reqs[4].thinking.effort, Some(ReasoningEffort::High));
 
-    // 验证输出中包含诊断、上下文进度条、模型热切换、模式拦截提示与非信任告警
+    // /resume last 跳过刚创建的当前会话。
+    let previous_id = ctrl.wired.session_id;
+    ctrl.new_session(None, &mut renderer).await?;
+    assert_ne!(ctrl.wired.session_id, previous_id);
+    ctrl.execute_slash("resume", "last", &mut renderer).await?;
+    assert_eq!(ctrl.wired.session_id, previous_id);
+
     let out_text = String::from_utf8(out_buf)?;
     for expected in [
         "Context budget",
@@ -517,5 +527,28 @@ async fn binary_subcommands_models_config_doctor_and_sessions_crud() -> TestResu
     assert!(deleted.contains("Deleted session"));
     assert!(!sess_dir.join(format!("{s1}.jsonl")).exists());
 
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn project_discovery_skips_external_symlinks() -> TestResult {
+    use std::os::unix::fs::symlink;
+    let root = tempdir()?;
+    let home = root.path().join("home");
+    let ws = root.path().join("workspace");
+    let cmds = ws.join(".medal/commands");
+    std::fs::create_dir_all(&cmds)?;
+    let external = root.path().join("external");
+    std::fs::create_dir(&external)?;
+    let file = external.join("private.md");
+    std::fs::write(&file, "private content")?;
+    symlink(&file, ws.join("AGENTS.md"))?;
+    std::fs::write(ws.join(".env"), "private environment")?;
+    symlink(".env", ws.join("MEDAL.md"))?;
+    symlink(&file, cmds.join("check.md"))?;
+    symlink(&external, cmds.join("nested"))?;
+    assert!(medal_cli::memory::discover_memory_files(&home, &ws).is_empty());
+    assert!(medal_cli::commands::discover_custom_commands(&home, &ws).is_empty());
     Ok(())
 }

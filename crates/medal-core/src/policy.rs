@@ -714,24 +714,18 @@ impl PolicyEngine {
         }
 
         // 4.5. 只读规划模式：位于会话放行之前，即使此前授权过写工具也严格限制为只读/纯计算。
-        if self.mode == PolicyMode::Plan {
-            return if matches!(
+        if self.mode == PolicyMode::Plan
+            && !matches!(
                 ctx.spec.capability,
                 CapabilityKind::Pure | CapabilityKind::FsRead
-            ) {
-                PolicyEvaluation {
-                    decision: PolicyDecision::Allow,
-                    matched_policy: "mode:plan".to_owned(),
-                    bypassed: false,
-                }
-            } else {
-                PolicyEvaluation {
-                    decision: PolicyDecision::Deny {
-                        reason: "plan mode is read-only; switch mode (e.g. /mode standard or /mode auto-edit) to modify files or run commands".to_owned(),
-                    },
-                    matched_policy: "mode:plan".to_owned(),
-                    bypassed: false,
-                }
+            )
+        {
+            return PolicyEvaluation {
+                decision: PolicyDecision::Deny {
+                    reason: "plan mode is read-only; switch mode (e.g. /mode standard or /mode auto-edit) to modify files or run commands".to_owned(),
+                },
+                matched_policy: "mode:plan".to_owned(),
+                bypassed: false,
             };
         }
 
@@ -1446,6 +1440,19 @@ mod tests {
             assert!(matches!(eval.decision, PolicyDecision::Deny { .. }));
             assert_eq!(eval.matched_policy, "mode:plan");
         }
+
+        engine.prepend_policy(Arc::new(RulePolicy::new(vec![PolicyRule {
+            id: "ask-read".to_owned(),
+            tool_pattern: Some("read_file".to_owned()),
+            capability: None,
+            action: PolicyAction::Ask,
+            hard_deny: false,
+            reason: None,
+        }])));
+        assert!(matches!(
+            engine.evaluate(&ctx(&read_spec, &empty, false)).decision,
+            PolicyDecision::Ask { .. }
+        ));
 
         // 清空会话放行并恢复标准模式后，写操作应回到 Ask 而非自动放行。
         assert_eq!(engine.session_approved_tools().len(), 2);

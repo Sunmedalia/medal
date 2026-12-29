@@ -105,7 +105,7 @@ impl SessionController {
     ) -> Result<CommandAction, CliError> {
         let action = {
             let mut ctx = CommandExecContext {
-                cfg: &self.cfg,
+                cfg: &mut self.cfg,
                 catalog: &self.catalog,
                 registry: &self.registry,
                 handle: &self.wired.handle,
@@ -155,6 +155,11 @@ impl SessionController {
         model_spec: &str,
         renderer: &mut TerminalRenderer<W>,
     ) -> Result<(), CliError> {
+        let next_cfg = self.resolve_live_model(model_spec).await?;
+        self.install_model(next_cfg, renderer).await
+    }
+
+    async fn resolve_live_model(&mut self, model_spec: &str) -> Result<ResolvedConfig, CliError> {
         let mut next_cfg = resolve_model_override(
             &self.cfg,
             self.global_cfg.as_ref(),
@@ -190,6 +195,15 @@ impl SessionController {
             self.catalog.insert(next_cfg.catalog_entry.clone());
         }
 
+        Ok(next_cfg)
+    }
+
+    pub(crate) async fn install_model<W: Write>(
+        &mut self,
+        mut next_cfg: ResolvedConfig,
+        renderer: &mut TerminalRenderer<W>,
+    ) -> Result<(), CliError> {
+        next_cfg.policy_mode = self.policy_mode;
         let provider = build_provider(&next_cfg)?;
         let sandbox = build_sandbox(&next_cfg)?;
         let mut policy = build_policy_engine(&next_cfg);
@@ -200,7 +214,7 @@ impl SessionController {
         self.wired
             .handle
             .switch_model(ModelSwitchSpec {
-                model_id: next_cfg.model_id.clone(),
+                model_id: next_cfg.catalog_entry.model_id.clone(),
                 provider,
                 compactor,
                 budget: next_cfg.budget,
@@ -211,11 +225,12 @@ impl SessionController {
             })
             .await?;
 
-        let _ = drain_local_ack(&mut self.wired.events, renderer, |evt| match evt {
+        drain_local_ack(&mut self.wired.events, renderer, |evt| match evt {
             AgentEvent::ModelChanged { .. } => Some(()),
             _ => None,
         })
-        .await?;
+        .await?
+        .ok_or_else(|| CliError::Config("model was not changed".into()))?;
 
         renderer.set_pricing(next_cfg.catalog_entry.pricing);
         self.cfg = next_cfg;
@@ -229,6 +244,11 @@ impl SessionController {
         target: PolicyMode,
         renderer: &mut TerminalRenderer<W>,
     ) -> Result<(), CliError> {
+        if self.cfg.read_only && target != PolicyMode::Plan {
+            return Err(CliError::Config(
+                "cannot change mode under --sandbox read-only".into(),
+            ));
+        }
         self.wired.handle.set_policy_mode(target).await?;
         if let Some(mode) = drain_local_ack(&mut self.wired.events, renderer, |evt| match evt {
             AgentEvent::PolicyModeChanged { current, .. } => Some(*current),
@@ -241,6 +261,8 @@ impl SessionController {
             }
             self.policy_mode = mode;
             self.cfg.policy_mode = mode;
+        } else {
+            return Err(CliError::Config("permission mode was not changed".into()));
         }
         Ok(())
     }
@@ -259,6 +281,8 @@ impl SessionController {
         .await?
         {
             self.cfg.thinking = updated;
+        } else {
+            return Err(CliError::Config("thinking setting was not changed".into()));
         }
         Ok(())
     }
@@ -270,23 +294,16 @@ impl SessionController {
         renderer: &mut TerminalRenderer<W>,
     ) -> Result<(), CliError> {
         let mut next_cfg = if let Some(spec) = model_override {
-            resolve_model_override(
-                &self.cfg,
-                self.global_cfg.as_ref(),
-                self.project_cfg.as_ref(),
-                &self.catalog,
-                spec,
-                None,
-                |k| std::env::var(k).ok(),
-            )?
+            self.resolve_live_model(spec).await?
         } else {
             self.cfg.clone()
         };
         next_cfg.policy_mode = self.policy_mode;
         let provider = build_provider(&next_cfg)?;
 
+        let next = spawn_wired_session(&next_cfg, provider, None, None).await?;
         let _ = self.wired.handle.shutdown().await;
-        self.wired = spawn_wired_session(&next_cfg, provider, None, None).await?;
+        self.wired = next;
         self.cfg = next_cfg;
         renderer.set_pricing(self.cfg.catalog_entry.pricing);
         self.refresh_completion_snapshot();
@@ -313,22 +330,15 @@ impl SessionController {
             if let Some(session_model) = state.model()
                 && session_model != self.cfg.model_id
             {
-                next_cfg = resolve_model_override(
-                    &self.cfg,
-                    self.global_cfg.as_ref(),
-                    self.project_cfg.as_ref(),
-                    &self.catalog,
-                    session_model,
-                    None,
-                    |k| std::env::var(k).ok(),
-                )?;
+                next_cfg = self.resolve_live_model(session_model).await?;
             }
         }
         next_cfg.policy_mode = self.policy_mode;
         let provider = build_provider(&next_cfg)?;
 
+        let next = spawn_wired_session(&next_cfg, provider, Some(session_id), fork_entry).await?;
         let _ = self.wired.handle.shutdown().await;
-        self.wired = spawn_wired_session(&next_cfg, provider, Some(session_id), fork_entry).await?;
+        self.wired = next;
         self.cfg = next_cfg;
         renderer.set_pricing(self.cfg.catalog_entry.pricing);
         self.refresh_completion_snapshot();

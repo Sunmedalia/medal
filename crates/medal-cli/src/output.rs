@@ -133,11 +133,10 @@ impl<W: Write> HeadlessSink<W> {
             } => {
                 track_last_text(event, step_text, last_text);
                 match event {
-                    AgentEvent::ToolStarted { .. } => {
+                    AgentEvent::ToolFinished { is_error, .. } => {
+                        // 策略拒绝或工具未知时只有完成事件。
                         *tool_calls = tool_calls.saturating_add(1);
-                    }
-                    AgentEvent::ToolFinished { is_error: true, .. } => {
-                        *tool_errors = tool_errors.saturating_add(1);
+                        *tool_errors = tool_errors.saturating_add(usize::from(*is_error));
                     }
                     AgentEvent::TurnCompleted { usage: u, .. } => {
                         usage.accumulate(u);
@@ -244,13 +243,10 @@ fn track_last_text(event: &AgentEvent, step_text: &mut String, last_text: &mut S
     match event {
         AgentEvent::ModelTextDelta { delta, .. } => {
             step_text.push_str(delta);
-            if !step_text.trim().is_empty() {
-                last_text.clone_from(step_text);
-            }
         }
-        AgentEvent::ToolStarted { .. } => {
+        AgentEvent::ToolStarted { .. } | AgentEvent::ToolFinished { .. } => {
             if !step_text.trim().is_empty() {
-                last_text.clone_from(step_text);
+                *last_text = std::mem::take(step_text);
             }
             step_text.clear();
         }
@@ -283,6 +279,18 @@ mod tests {
                 tool_name: "read_file".to_owned(),
                 is_error: false,
                 output_preview: "ok".to_owned(),
+            },
+            AgentEvent::ModelTextDelta {
+                turn_id: tid,
+                delta: "attempting write".to_owned(),
+            },
+            // 拒绝的工具只有结束事件，也应计数并分隔两次助手响应。
+            AgentEvent::ToolFinished {
+                turn_id: tid,
+                call_id: ToolCallId::new("c2").unwrap(),
+                tool_name: "write_file".to_owned(),
+                is_error: true,
+                output_preview: "denied".to_owned(),
             },
             AgentEvent::ModelTextDelta {
                 turn_id: tid,
@@ -322,7 +330,8 @@ mod tests {
         assert_eq!(text, "final answer");
         let parsed: Value = serde_json::from_slice(&json_buf).unwrap();
         assert_eq!(parsed["text"], "final answer");
-        assert_eq!(parsed["tool_calls"], 1);
+        assert_eq!(parsed["tool_calls"], 2);
+        assert_eq!(parsed["tool_errors"], 1);
         assert_eq!(parsed["usage"]["output_tokens"], 20);
 
         let mut stream_buf = Vec::new();

@@ -112,6 +112,8 @@ pub enum CommandAction {
         temporary_mode: Option<PolicyMode>,
         /// 是否仅在本轮推理期间临时切换思考强度（结束后自动恢复）。
         temporary_thinking: Option<ThinkingConfig>,
+        /// 受信任命令的一次性模型覆盖。
+        temporary_model: Option<String>,
     },
     /// 请求热切换模型与 Provider（由 `SessionController` 负责重建连接与预算）。
     SwitchModel {
@@ -139,7 +141,7 @@ pub enum CommandAction {
 /// 传递给内建斜杠命令处理器的借用上下文。
 pub struct CommandExecContext<'a, W: Write> {
     /// 当前解析后的生效配置。
-    pub cfg: &'a ResolvedConfig,
+    pub cfg: &'a mut ResolvedConfig,
     /// 合并后的模型目录。
     pub catalog: &'a ModelCatalog,
     /// 命令注册表只读引用（供 `/help` 与 `/doctor` 检查）。
@@ -252,7 +254,10 @@ impl SlashCommandRegistry {
                 .and_then(|target| self.primary.get(target))
                 .is_some_and(|e| matches!(e.target, RegisteredTarget::Builtin));
 
-        if !is_builtin_collision {
+        if !is_builtin_collision
+            && !cmd.name.starts_with("user:")
+            && !cmd.name.starts_with("project:")
+        {
             let can_bind_bare = match self.primary.get(&cmd.name) {
                 None => true,
                 Some(existing) => match &existing.target {
@@ -352,7 +357,7 @@ fn execute_custom_command<W: Write>(
 
     if let Some(raw_effort) = &cmd.effort {
         let parsed = crate::config::parse_thinking_spec(raw_effort)?;
-        if parsed != ctx.cfg.thinking {
+        if parsed != ctx.cfg.thinking || (trusted && cmd.model.is_some()) {
             temp_thinking = Some(parsed);
         }
     }
@@ -366,12 +371,22 @@ fn execute_custom_command<W: Write>(
         ))?;
     }
 
-    let prompt = expand_command_template(&cmd.body, args);
+    let mut prompt = expand_command_template(&cmd.body, args);
+    let expanded = crate::input::expand_at_mentions(
+        if trusted { &prompt } else { args },
+        &ctx.cfg.workspace_root,
+    );
+    if trusted {
+        prompt = expanded.final_prompt;
+    } else if let Some(appendix) = expanded.final_prompt.strip_prefix(args.trim_end()) {
+        prompt.push_str(appendix);
+    }
     Ok(CommandAction::SubmitPrompt {
         prompt,
         label: Some(format!("/{}", cmd.name)),
         temporary_mode: temp_mode,
         temporary_thinking: temp_thinking,
+        temporary_model: cmd.model.clone().filter(|_| trusted),
     })
 }
 

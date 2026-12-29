@@ -45,6 +45,15 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
     let use_color =
         !cli.no_color && std::env::var_os("NO_COLOR").is_none() && io::stdout().is_terminal();
 
+    if cli.ephemeral
+        && (cli.resume.is_some()
+            || cli.continue_session
+            || matches!(cli.command, Some(CliCommand::Resume { .. })))
+    {
+        return Err(CliError::Config(
+            "--ephemeral cannot resume a saved session".into(),
+        ));
+    }
     let (global_cfg, project_cfg) = load_config_layers(&cli)?;
     let session_dir = config::resolve_session_dir(&cli, global_cfg.as_ref(), project_cfg.as_ref());
 
@@ -102,8 +111,18 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
             prompt,
             auto_approve,
         }) => {
-            // 保留 `medal run` 对 stdout 完整渲染的既有行为（兼容既有 E2E 与护栏测试）。
             let fork_id = resolve_initial_fork(&resolved, resume_id, cli.fork.as_deref()).await?;
+            if cli.output_format != OutputFormatArg::Text || cli.output_last_message.is_some() {
+                return execute_headless_turn(
+                    &cli,
+                    &resolved,
+                    resume_id,
+                    fork_id,
+                    &prompt.join(" "),
+                    auto_approve,
+                )
+                .await;
+            }
             let provider = build_provider(&resolved)?;
             let wired = spawn_wired_session(&resolved, provider, resume_id, fork_id).await?;
             let mut renderer = TerminalRenderer::new(
@@ -126,7 +145,7 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
             prompt,
             auto_approve,
         }) => {
-            let combined = resolve_headless_prompt(&prompt)?;
+            let combined = resolve_headless_prompt(&prompt, &resolved.workspace_root)?;
             let fork_id = resolve_initial_fork(&resolved, resume_id, cli.fork.as_deref()).await?;
             execute_headless_turn(&cli, &resolved, resume_id, fork_id, &combined, auto_approve)
                 .await
@@ -168,7 +187,7 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
         }
         None => {
             if cli.print {
-                let combined = resolve_headless_prompt(&cli.prompt)?;
+                let combined = resolve_headless_prompt(&cli.prompt, &resolved.workspace_root)?;
                 let fork_id =
                     resolve_initial_fork(&resolved, resume_id, cli.fork.as_deref()).await?;
                 execute_headless_turn(&cli, &resolved, resume_id, fork_id, &combined, false).await
@@ -285,7 +304,6 @@ async fn execute_headless_turn(
     raw_prompt: &str,
     auto_approve: bool,
 ) -> Result<(), CliError> {
-    let expanded = expand_at_mentions(raw_prompt, &resolved.workspace_root);
     let provider = build_provider(resolved)?;
     let wired = spawn_wired_session(resolved, provider, resume_id, fork_id).await?;
     let session_id = wired.session_id;
@@ -312,18 +330,18 @@ async fn execute_headless_turn(
     } else {
         ApprovalHandler::Interactive
     };
-    let stop = run_oneshot_with_sink(expanded.final_prompt, wired, &mut sink, approval).await?;
+    let stop = run_oneshot_with_sink(raw_prompt.to_owned(), wired, &mut sink, approval).await?;
     let last_text = sink.finish(session_id, &resolved.model_id, stop)?;
+    match stop {
+        StopReason::Failed => return Err(CliError::TurnFailed),
+        StopReason::MaxSteps => return Err(CliError::MaxSteps),
+        StopReason::Cancelled => return Err(CliError::Interrupted),
+        _ => {}
+    }
     if let Some(out_path) = &cli.output_last_message {
         write_last_message_file(out_path, &last_text)?;
     }
-
-    match stop {
-        StopReason::Failed => Err(CliError::TurnFailed),
-        StopReason::MaxSteps => Err(CliError::MaxSteps),
-        StopReason::Cancelled => Err(CliError::Interrupted),
-        _ => Ok(()),
-    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -340,6 +358,9 @@ async fn handle_resume_subcommand(
     let store = JsonlSessionStore::new(&resolved.session_dir);
     let metas = store.list_sessions().await?;
     if metas.is_empty() {
+        if last || session_query.is_some() {
+            return Err(CliError::Config("no saved sessions found to resume".into()));
+        }
         println!("No sessions found in {}", resolved.session_dir.display());
         return Ok(());
     }
@@ -351,7 +372,6 @@ async fn handle_resume_subcommand(
         metas
             .iter()
             .find(|m| all || m.workspace_root.as_deref() == Some(ws_str.as_str()))
-            .or_else(|| all.then(|| &metas[0]))
             .map(|m| m.id)
             .ok_or_else(|| {
                 CliError::Config(format!(
@@ -383,10 +403,8 @@ async fn handle_resume_subcommand(
     let fork_id = resolve_initial_fork(&resumed_cfg, Some(target_id), cli.fork.as_deref()).await?;
 
     if cli.print {
-        let prompt = initial_prompt
-            .as_deref()
-            .filter(|p| !p.trim().is_empty())
-            .map_or_else(|| resolve_headless_prompt(&[]), |p| Ok(p.to_owned()))?;
+        let prompt =
+            resolve_headless_prompt(initial_prompt.as_slice(), &resumed_cfg.workspace_root)?;
         return execute_headless_turn(cli, &resumed_cfg, Some(target_id), fork_id, &prompt, false)
             .await;
     }
@@ -404,8 +422,12 @@ async fn handle_resume_subcommand(
     .await
 }
 
-fn resolve_headless_prompt(args: &[String]) -> Result<String, CliError> {
-    let arg_prompt = args.join(" ");
+fn resolve_headless_prompt(
+    args: &[String],
+    workspace: &std::path::Path,
+) -> Result<String, CliError> {
+    // 只解析用户明确传入的 @path，管道、Git diff 和其他生成内容均按原文处理。
+    let arg_prompt = expand_at_mentions(&args.join(" "), workspace).final_prompt;
     let piped = if io::stdin().is_terminal() {
         None
     } else {

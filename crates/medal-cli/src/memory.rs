@@ -60,7 +60,10 @@ pub struct MemoryFile {
 pub fn discover_memory_files(medal_home: &Path, workspace_root: &Path) -> Vec<MemoryFile> {
     let mut candidates: Vec<(MemoryScope, PathBuf)> = Vec::new();
 
-    if medal_home.is_absolute() || medal_home.exists() {
+    if medal_home.is_absolute()
+        && std::fs::canonicalize(medal_home).ok()
+            != std::fs::canonicalize(workspace_root.join(".medal")).ok()
+    {
         for name in USER_CANDIDATES {
             candidates.push((MemoryScope::User, medal_home.join(name)));
         }
@@ -82,24 +85,21 @@ pub fn discover_memory_files(medal_home: &Path, workspace_root: &Path) -> Vec<Me
         if total_bytes >= MAX_TOTAL_MEMORY_BYTES {
             break;
         }
-        if !candidate.is_file() {
-            continue;
-        }
-        let canonical = std::fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
-        if !seen.insert(canonical.clone()) {
-            continue;
-        }
-        let Ok(raw) = std::fs::read_to_string(&canonical) else {
+        let Ok(canonical) = std::fs::canonicalize(&candidate) else {
             continue;
         };
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
+        if (scope == MemoryScope::Project && candidate.is_symlink())
+            || !canonical.is_file()
+            || !seen.insert(canonical.clone())
+        {
             continue;
         }
-
         let remaining = MAX_TOTAL_MEMORY_BYTES.saturating_sub(total_bytes);
         let cap = MAX_MEMORY_FILE_BYTES.min(remaining);
-        let (bounded, truncated) = truncate_utf8_bytes(trimmed, cap);
+        let Ok((raw, truncated)) = crate::input::read_text_prefix(&canonical, cap) else {
+            continue;
+        };
+        let bounded = raw.trim().to_owned();
         if bounded.is_empty() {
             continue;
         }
@@ -179,17 +179,6 @@ fn find_git_root(start: &Path) -> Option<PathBuf> {
         cursor = dir.parent();
     }
     None
-}
-
-fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> (String, bool) {
-    if text.len() <= max_bytes {
-        return (text.to_owned(), false);
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    (text[..end].trim_end().to_owned(), true)
 }
 
 #[cfg(test)]
