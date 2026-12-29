@@ -1,5 +1,7 @@
 //! 流式块级 Markdown 渲染器（基于 `pulldown-cmark`）、对齐换行表格、行号代码块、Callout 与多语言高亮。
 
+use std::cell::RefCell;
+
 use pulldown_cmark::{
     Alignment, BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd,
 };
@@ -37,6 +39,225 @@ struct StreamingFence {
     line_no: usize,
 }
 
+#[derive(Debug, Clone)]
+struct ActiveTailCache {
+    buffer_len: usize,
+    committed_bytes: usize,
+    tail_fp: u64,
+    width: u16,
+    opts: MarkdownRenderOptions,
+    use_color: bool,
+    lines: Vec<Line<'static>>,
+}
+
+fn tail_fingerprint(text: &str) -> u64 {
+    let bytes = text.as_bytes();
+    let tail = if bytes.len() > 64 {
+        &bytes[bytes.len() - 64..]
+    } else {
+        bytes
+    };
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64 ^ (bytes.len() as u64);
+    for &b in tail {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+/// 增量流式 Markdown 渲染缓存：仅在块边界提交稳定行，每次流式增量只重排当前未定型尾段，
+/// 彻底消除 `/fullscreen` 与 `Ctrl+O` 实时视图中 O(N²) 全量重解析。
+#[derive(Debug, Default, Clone)]
+pub struct IncrementalMarkdownCache {
+    width: u16,
+    opts: MarkdownRenderOptions,
+    use_color: bool,
+    source_committed_bytes: usize,
+    source_total_bytes: usize,
+    tail_fp: u64,
+    open_fence: Option<StreamingFence>,
+    has_emitted_block: bool,
+    committed_lines: Vec<Line<'static>>,
+    tail_lines: Vec<Line<'static>>,
+}
+
+impl IncrementalMarkdownCache {
+    /// 清空全部缓存状态（例如新 Turn 启动或流式段落盘时调用）。
+    pub fn clear(&mut self) {
+        self.source_committed_bytes = 0;
+        self.source_total_bytes = 0;
+        self.tail_fp = 0;
+        self.open_fence = None;
+        self.has_emitted_block = false;
+        self.committed_lines.clear();
+        self.tail_lines.clear();
+    }
+
+    /// 同步最新流式 Markdown 原文并按需增量推进已提交行与尾部预览行。
+    pub fn sync(
+        &mut self,
+        full_md: &str,
+        width: u16,
+        theme: &ThemePalette,
+        opts: MarkdownRenderOptions,
+    ) {
+        if full_md.is_empty() {
+            if self.source_total_bytes != 0 || !self.committed_lines.is_empty() {
+                self.clear();
+            }
+            return;
+        }
+        let max_width = width.max(8);
+        let fp = tail_fingerprint(full_md);
+        if self.width == max_width
+            && self.opts == opts
+            && self.use_color == theme.use_color
+            && self.source_total_bytes == full_md.len()
+            && self.tail_fp == fp
+        {
+            return;
+        }
+
+        let compatible = self.width == max_width
+            && self.opts == opts
+            && self.use_color == theme.use_color
+            && full_md.len() >= self.source_total_bytes
+            && full_md.is_char_boundary(self.source_committed_bytes);
+        if !compatible {
+            self.clear();
+            self.width = max_width;
+            self.opts = opts;
+            self.use_color = theme.use_color;
+        }
+
+        self.advance_committed_blocks(full_md, max_width, theme, opts);
+        self.rebuild_tail_lines(full_md, max_width, theme, opts);
+        self.source_total_bytes = full_md.len();
+        self.tail_fp = fp;
+    }
+
+    fn advance_committed_blocks(
+        &mut self,
+        full_md: &str,
+        max_width: u16,
+        theme: &ThemePalette,
+        opts: MarkdownRenderOptions,
+    ) {
+        let mut newly_committed = Vec::new();
+        loop {
+            let remaining = &full_md[self.source_committed_bytes..];
+            if remaining.is_empty() {
+                break;
+            }
+            if let Some(mut sf) = self.open_fence.take() {
+                let consumed = emit_open_fence_committed(
+                    remaining,
+                    &mut sf,
+                    max_width,
+                    theme,
+                    opts,
+                    &mut newly_committed,
+                );
+                if consumed == 0 {
+                    self.open_fence = Some(sf);
+                    break;
+                }
+                self.source_committed_bytes = self.source_committed_bytes.saturating_add(consumed);
+                if sf.line_no != usize::MAX {
+                    self.open_fence = Some(sf);
+                    break;
+                }
+                continue;
+            }
+
+            match scan_commit_step(remaining) {
+                CommitStep::CompleteBlock(rel_end) => {
+                    let rendered =
+                        render_markdown_with_options(&remaining[..rel_end], max_width, theme, opts);
+                    if !rendered.is_empty() {
+                        if self.has_emitted_block {
+                            newly_committed.push(Line::default());
+                        }
+                        newly_committed.extend(rendered);
+                        self.has_emitted_block = true;
+                    }
+                    self.source_committed_bytes =
+                        self.source_committed_bytes.saturating_add(rel_end);
+                }
+                CommitStep::StartFenceStream {
+                    fence_open_end,
+                    fence,
+                } => {
+                    if self.has_emitted_block {
+                        newly_committed.push(Line::default());
+                    }
+                    newly_committed.push(render_code_fence_header(
+                        &fence.lang,
+                        None,
+                        0,
+                        max_width,
+                        theme,
+                    ));
+                    self.has_emitted_block = true;
+                    self.source_committed_bytes =
+                        self.source_committed_bytes.saturating_add(fence_open_end);
+                    self.open_fence = Some(fence);
+                }
+                CommitStep::None => break,
+            }
+        }
+
+        for raw in newly_committed {
+            self.committed_lines
+                .extend(wrap_line(&raw, max_width, None, None));
+        }
+    }
+
+    fn rebuild_tail_lines(
+        &mut self,
+        full_md: &str,
+        max_width: u16,
+        theme: &ThemePalette,
+        opts: MarkdownRenderOptions,
+    ) {
+        self.tail_lines.clear();
+        let tail_src = &full_md[self.source_committed_bytes..];
+        if tail_src.is_empty() {
+            return;
+        }
+        let rendered_tail = if let Some(sf) = &self.open_fence {
+            render_open_fence_tail(tail_src, sf, max_width, theme, opts)
+        } else {
+            let mut rows = render_markdown_with_options(tail_src, max_width, theme, opts);
+            if self.has_emitted_block && !rows.is_empty() {
+                rows.insert(0, Line::default());
+            }
+            rows
+        };
+        for raw in rendered_tail {
+            self.tail_lines
+                .extend(wrap_line(&raw, max_width, None, None));
+        }
+    }
+
+    /// 返回已稳定定型的折行渲染结果切片。
+    pub fn committed_lines(&self) -> &[Line<'static>] {
+        &self.committed_lines
+    }
+
+    /// 返回当前活跃未定型尾段的折行渲染结果切片。
+    pub fn tail_lines(&self) -> &[Line<'static>] {
+        &self.tail_lines
+    }
+
+    /// 返回当前流式 Markdown 渲染后的总视觉行数。
+    pub fn total_lines(&self) -> usize {
+        self.committed_lines
+            .len()
+            .saturating_add(self.tail_lines.len())
+    }
+}
+
 /// 流式 Markdown 增量收集器：在安全块边界将已完成行刷入原生 Scrollback，尾行保留在底部视口。
 #[derive(Debug, Default)]
 pub struct MarkdownStreamCollector {
@@ -44,6 +265,7 @@ pub struct MarkdownStreamCollector {
     committed_bytes: usize,
     open_fence: Option<StreamingFence>,
     has_emitted_block: bool,
+    tail_cache: RefCell<Option<ActiveTailCache>>,
 }
 
 impl MarkdownStreamCollector {
@@ -58,6 +280,7 @@ impl MarkdownStreamCollector {
         self.committed_bytes = 0;
         self.open_fence = None;
         self.has_emitted_block = false;
+        self.tail_cache.borrow_mut().take();
     }
 
     /// 返回目前已收集的完整 Markdown 原文。
@@ -149,24 +372,69 @@ impl MarkdownStreamCollector {
         self.active_tail_lines_with_opts(width, theme, MarkdownRenderOptions::default())
     }
 
-    /// 按指定渲染选项渲染尾部预览行（用于底部视口与全屏流式区）。
+    /// 按指定渲染选项渲染尾部预览行（带内部缓存，供底部视口复用，避免单帧双倍解析）。
     pub fn active_tail_lines_with_opts(
         &self,
         width: u16,
         theme: &ThemePalette,
         opts: MarkdownRenderOptions,
     ) -> Vec<Line<'static>> {
+        self.ensure_tail_cache(width, theme, opts);
+        self.tail_cache
+            .borrow()
+            .as_ref()
+            .map_or_else(Vec::new, |c| c.lines.clone())
+    }
+
+    /// 按指定渲染选项返回尾部预览行数（复用或预热缓存，不克隆行向量）。
+    pub fn active_tail_line_count_with_opts(
+        &self,
+        width: u16,
+        theme: &ThemePalette,
+        opts: MarkdownRenderOptions,
+    ) -> usize {
+        self.ensure_tail_cache(width, theme, opts);
+        self.tail_cache
+            .borrow()
+            .as_ref()
+            .map_or(0, |c| c.lines.len())
+    }
+
+    fn ensure_tail_cache(&self, width: u16, theme: &ThemePalette, opts: MarkdownRenderOptions) {
         let remaining = &self.buffer[self.committed_bytes..];
         if remaining.is_empty() {
-            return Vec::new();
+            self.tail_cache.borrow_mut().take();
+            return;
         }
         let max_width = width.max(8);
-
-        if let Some(sf) = &self.open_fence {
-            return render_open_fence_tail(remaining, sf, max_width, theme, opts);
+        let fp = tail_fingerprint(remaining);
+        {
+            let borrowed = self.tail_cache.borrow();
+            if borrowed.as_ref().is_some_and(|c| {
+                c.buffer_len == self.buffer.len()
+                    && c.committed_bytes == self.committed_bytes
+                    && c.tail_fp == fp
+                    && c.width == max_width
+                    && c.opts == opts
+                    && c.use_color == theme.use_color
+            }) {
+                return;
+            }
         }
-
-        render_markdown_with_options(remaining, max_width, theme, opts)
+        let lines = if let Some(sf) = &self.open_fence {
+            render_open_fence_tail(remaining, sf, max_width, theme, opts)
+        } else {
+            render_markdown_with_options(remaining, max_width, theme, opts)
+        };
+        *self.tail_cache.borrow_mut() = Some(ActiveTailCache {
+            buffer_len: self.buffer.len(),
+            committed_bytes: self.committed_bytes,
+            tail_fp: fp,
+            width: max_width,
+            opts,
+            use_color: theme.use_color,
+            lines,
+        });
     }
 
     /// 刷新输出剩余所有未提交行并清空缓冲（默认启用行号）。
@@ -215,6 +483,7 @@ impl MarkdownStreamCollector {
 
         self.committed_bytes = 0;
         self.has_emitted_block = false;
+        self.tail_cache.borrow_mut().take();
         (std::mem::take(&mut self.buffer), tail)
     }
 }
@@ -2254,5 +2523,45 @@ See [medal docs](https://example.com/docs) and:\n\
                 .flat_map(|l| l.spans.iter())
                 .any(|s| s.content == "`cargo check`" && s.style == mono.code_inline)
         );
+    }
+
+    #[test]
+    fn incremental_markdown_cache_streams_blocks_fences_and_reuses_tail_cache() {
+        let theme = ThemePalette::adaptive(true);
+        let opts = MarkdownRenderOptions {
+            show_line_numbers: true,
+        };
+        let mut cache = IncrementalMarkdownCache::default();
+        let full = "First paragraph.\n\n```rust\nlet x = 1;\nlet y = 2;\n```\n\nStreaming tail...";
+        let mut cur = String::new();
+        for ch in full.chars() {
+            cur.push(ch);
+            cache.sync(&cur, 60, &theme, opts);
+        }
+        assert!(!cache.committed_lines().is_empty());
+        assert!(!cache.tail_lines().is_empty());
+        let joined: String = cache
+            .committed_lines()
+            .iter()
+            .chain(cache.tail_lines())
+            .map(std::string::ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("First paragraph."), "{joined}");
+        assert!(joined.contains("let x = 1;"), "{joined}");
+        assert!(joined.contains("Streaming tail..."), "{joined}");
+
+        // 相同长度重复同步走 O(1) 缓存命中，结果稳定
+        let before_total = cache.total_lines();
+        cache.sync(&cur, 60, &theme, opts);
+        assert_eq!(cache.total_lines(), before_total);
+
+        // Collector 内部尾行缓存与行数统计保持一致
+        let mut col = MarkdownStreamCollector::new();
+        col.push_delta("Live **bold** tail");
+        let cnt = col.active_tail_line_count_with_opts(60, &theme, opts);
+        let lines = col.active_tail_lines_with_opts(60, &theme, opts);
+        assert_eq!(cnt, lines.len());
+        assert!(cnt >= 1);
     }
 }

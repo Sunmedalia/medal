@@ -3,10 +3,13 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use medal_core::{CommandSpec, PathAccess, ToolContext, ToolError, ToolOutput, TypedTool};
+use medal_core::{
+    CommandSpec, PathAccess, ProgressSender, ToolContext, ToolError, ToolOutput, TypedTool,
+};
 use medal_protocol::{CapabilityKind, ConcurrencySafety};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -16,6 +19,9 @@ use crate::util::map_sandbox_err;
 const DEFAULT_TIMEOUT_SECS: u64 = 60;
 const MAX_TIMEOUT_SECS: u64 = 600;
 const PIPELINE_TIMEOUT_GRACE_SECS: u64 = 5;
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(100);
+const MAX_PROGRESS_LINE_BYTES: usize = 240;
+const MAX_PARTIAL_BUF_BYTES: usize = 4096;
 
 /// Strongly-typed arguments for `shell_exec`.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -100,9 +106,18 @@ impl TypedTool for ShellExecTool {
             .clamp(1, MAX_TIMEOUT_SECS);
         let timeout = Duration::from_secs(secs);
 
+        let forwarder = Arc::new(ShellProgressForwarder::new(
+            ctx.progress.clone(),
+            PROGRESS_EMIT_INTERVAL,
+        ));
+        let on_chunk: Arc<dyn Fn(bool, &str) + Send + Sync> = {
+            let forwarder = Arc::clone(&forwarder);
+            Arc::new(move |is_stderr, chunk| forwarder.push_chunk(is_stderr, chunk))
+        };
+
         let output = ctx
             .sandbox
-            .exec(
+            .exec_streaming(
                 CommandSpec {
                     program: preferred_shell().to_owned(),
                     args: vec!["-c".to_owned(), args.command],
@@ -112,6 +127,7 @@ impl TypedTool for ShellExecTool {
                     allow_network: args.allow_network.unwrap_or(false),
                 },
                 ctx.cancel,
+                on_chunk,
             )
             .await
             .map_err(|err| map_sandbox_err(&err))?;
@@ -163,4 +179,180 @@ fn format_command_output(exit_code: Option<i32>, stdout: &str, stderr: &str) -> 
         let _ = writeln!(out, "--- stderr ---\n{}", stderr.trim_end());
     }
     out.trim_end().to_owned()
+}
+
+#[derive(Debug, Default)]
+struct ShellProgressState {
+    stdout_buf: String,
+    stderr_buf: String,
+    pending_line: Option<String>,
+    last_emit: Option<Instant>,
+}
+
+/// 将 `shell_exec` 实时流式输出按行清洗并节流转发到 [`ProgressSender`]。
+struct ShellProgressForwarder {
+    progress: ProgressSender,
+    interval: Duration,
+    state: Mutex<ShellProgressState>,
+}
+
+impl ShellProgressForwarder {
+    fn new(progress: ProgressSender, interval: Duration) -> Self {
+        Self {
+            progress,
+            interval,
+            state: Mutex::new(ShellProgressState::default()),
+        }
+    }
+
+    fn push_chunk(&self, is_stderr: bool, chunk: &str) {
+        if chunk.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let to_emit = {
+            let Ok(mut st) = self.state.lock() else {
+                return;
+            };
+            let latest = {
+                let buf = if is_stderr {
+                    &mut st.stderr_buf
+                } else {
+                    &mut st.stdout_buf
+                };
+                extract_latest_progress_line(buf, chunk)
+            };
+            if let Some(line) = latest {
+                st.pending_line = Some(line);
+            }
+            let due = st
+                .last_emit
+                .is_none_or(|prev| now.saturating_duration_since(prev) >= self.interval);
+            if due {
+                let msg = st.pending_line.take();
+                if msg.is_some() {
+                    st.last_emit = Some(now);
+                }
+                msg
+            } else {
+                None
+            }
+        };
+        if let Some(line) = to_emit {
+            self.progress.emit(line);
+        }
+    }
+}
+
+fn extract_latest_progress_line(buf: &mut String, chunk: &str) -> Option<String> {
+    buf.push_str(chunk);
+    let mut latest = None;
+
+    while let Some(nl_pos) = buf.find('\n') {
+        let raw_line = &buf[..nl_pos];
+        if let Some(cleaned) = sanitize_progress_line(raw_line) {
+            latest = Some(cleaned);
+        }
+        buf.drain(..=nl_pos);
+    }
+
+    // 处理单行 `\r` 覆盖型进度条（如 cargo/curl 未换行刷新同一行）
+    if latest.is_none()
+        && let Some(cr_pos) = buf.rfind('\r')
+    {
+        if let Some(cleaned) = sanitize_progress_line(&buf[..cr_pos]) {
+            latest = Some(cleaned);
+        }
+        buf.drain(..=cr_pos);
+    }
+
+    if buf.len() > MAX_PARTIAL_BUF_BYTES {
+        let mut cut = buf.len().saturating_sub(MAX_PARTIAL_BUF_BYTES);
+        while cut < buf.len() && !buf.is_char_boundary(cut) {
+            cut += 1;
+        }
+        buf.drain(..cut);
+    }
+
+    latest
+}
+
+fn sanitize_progress_line(raw: &str) -> Option<String> {
+    // 取最后一个非空的 `\r` 覆写片段
+    let segment = raw
+        .rsplit('\r')
+        .map(str::trim)
+        .find(|part| !part.is_empty())?;
+    let mut cleaned = String::with_capacity(segment.len().min(MAX_PROGRESS_LINE_BYTES));
+    let mut chars = segment.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    let _ = chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    let _ = chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' || (c == '\x1b' && chars.peek() == Some(&'\\')) {
+                            if c == '\x1b' {
+                                let _ = chars.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if ch.is_control() {
+            if ch == '\t' {
+                cleaned.push(' ');
+            }
+            continue;
+        }
+        if cleaned.len() + ch.len_utf8() > MAX_PROGRESS_LINE_BYTES {
+            cleaned.push('…');
+            break;
+        }
+        cleaned.push(ch);
+    }
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::sync::mpsc;
+
+    use super::*;
+
+    #[test]
+    fn progress_forwarder_extracts_lines_handles_cr_and_throttles() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let forwarder =
+            ShellProgressForwarder::new(ProgressSender::new(tx), Duration::from_millis(200));
+
+        // 首条完整行立即可见
+        forwarder.push_chunk(false, "step 1\nstep 2\n");
+        assert_eq!(rx.try_recv().ok().as_deref(), Some("step 2"));
+
+        // 节流窗口内连续刷屏不会泛洪通道
+        for i in 0..50 {
+            forwarder.push_chunk(false, &format!("flood {i}\n"));
+        }
+        assert!(rx.try_recv().is_err());
+
+        // `\r` 进度条保留最后一段有效内容，同时剥离 ANSI 颜色转义序列
+        assert_eq!(
+            sanitize_progress_line("10%\r50%\r\x1b[32m100% done\x1b[0m"),
+            Some("100% done".to_owned())
+        );
+    }
 }

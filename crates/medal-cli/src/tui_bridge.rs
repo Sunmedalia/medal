@@ -1,23 +1,30 @@
 //! 富终端 TUI 组合根桥接层：连接 [`medal_tui`] 纯状态机与 [`SessionController`] 运行时。
 
-use std::io::{self, Stdout, Write};
+use std::io::{self, BufWriter, Stdout, Write};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crossterm::event::{Event as CrosstermEvent, EventStream, KeyEventKind};
-use futures::StreamExt;
+use crossterm::event::{Event as CrosstermEvent, EventStream, KeyEventKind, MouseEventKind};
+use futures::{FutureExt, StreamExt};
 use medal_core::{SessionSnapshot, SessionStore, ThinkingConfig, ThinkingMode};
 use medal_protocol::{AgentEvent, ApprovalDecision, EntryId, PolicyMode, SessionId};
 use medal_provider::{ModelCatalog, ModelPricing};
 use medal_store::JsonlSessionStore;
 use medal_tui::{
-    BannerInfo, CrosstermSurface, InlineTerminal, QuickSelectItem, QuickSelectOverlayState,
-    ScreenMode, SessionOption, SlashCommandItem, SlashCompleterKind, StatusBarConfig,
-    StatusBarPreset, TerminalGuard, TerminalSurface, TuiAction, TuiConfig, TuiEvent,
+    BannerInfo, CrosstermSurface, InlineTerminal, LiveTurnView, QuickSelectItem,
+    QuickSelectOverlayState, ScreenMode, SessionOption, SlashCommandItem, SlashCompleterKind,
+    StatusBarConfig, StatusBarPreset, TerminalGuard, TuiAction, TuiConfig, TuiEvent,
     TuiSessionInfo, TuiState, desired_viewport_height, hydrate_from_entries,
     render_fullscreen_workspace, render_inline_viewport, spawn_workspace_indexer,
 };
 use tokio::sync::mpsc;
+
+const STDOUT_BUF_CAPACITY: usize = 64 * 1024;
+const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+const MAX_AGENT_EVENT_BATCH: usize = 128;
+const MAX_MOUSE_COALESCE: usize = 64;
+
+pub(crate) type TuiTerminal = InlineTerminal<CrosstermSurface<BufWriter<Stdout>>>;
 
 use crate::auth::AuthStore;
 use crate::commands::builtin::current_git_branch;
@@ -162,7 +169,7 @@ impl TurnRestoreGuard {
 
 pub(crate) struct BridgeCtx {
     pub(crate) ctrl: SessionController,
-    pub(crate) terminal: InlineTerminal<CrosstermSurface<Stdout>>,
+    pub(crate) terminal: TuiTerminal,
     pub(crate) state: TuiState,
     restore_guard: TurnRestoreGuard,
     history_path: std::path::PathBuf,
@@ -187,7 +194,8 @@ pub async fn run_tui_session(
     initial_prompt: Option<String>,
 ) -> Result<(), CliError> {
     let mut term_guard = TerminalGuard::enter().map_err(map_tui_err)?;
-    let terminal = InlineTerminal::new(CrosstermSurface::new(io::stdout())).map_err(map_tui_err)?;
+    let stdout = BufWriter::with_capacity(STDOUT_BUF_CAPACITY, io::stdout());
+    let terminal = InlineTerminal::new(CrosstermSurface::new(stdout)).map_err(map_tui_err)?;
     let ctrl = SessionController::with_auth_and_issues(
         wired,
         cfg.clone(),
@@ -292,6 +300,115 @@ pub async fn run_tui_session(
     loop_res
 }
 
+#[derive(Debug)]
+struct FramePacer {
+    dirty: bool,
+    last_render: Instant,
+    last_clock: Instant,
+}
+
+impl FramePacer {
+    fn new(now: Instant) -> Self {
+        Self {
+            dirty: false,
+            last_render: now,
+            last_clock: now,
+        }
+    }
+
+    fn sync_clock(&mut self, state: &mut TuiState, now: Instant) -> bool {
+        let delta_ms = u64::try_from(now.saturating_duration_since(self.last_clock).as_millis())
+            .unwrap_or(u64::MAX);
+        if delta_ms == 0 {
+            return false;
+        }
+        self.last_clock = now;
+        state.advance_clock(delta_ms)
+    }
+
+    fn should_render_now(&self, immediate: bool, now: Instant) -> bool {
+        immediate || now.saturating_duration_since(self.last_render) >= FRAME_INTERVAL
+    }
+
+    fn mark_rendered(&mut self, now: Instant) {
+        self.dirty = false;
+        self.last_render = now;
+    }
+
+    fn next_deadline(&self) -> tokio::time::Instant {
+        tokio::time::Instant::from_std(self.last_render + FRAME_INTERVAL)
+    }
+}
+
+const fn is_streamable_agent_event(event: &AgentEvent) -> bool {
+    matches!(
+        event,
+        AgentEvent::ModelTextDelta { .. }
+            | AgentEvent::ModelThinkingDelta { .. }
+            | AgentEvent::ModelToolCallDelta { .. }
+            | AgentEvent::ToolProgress { .. }
+    )
+}
+
+async fn handle_crossterm_burst(
+    first: CrosstermEvent,
+    event_stream: &mut EventStream,
+    ctx: &mut BridgeCtx,
+) -> Result<(bool, bool), CliError> {
+    let is_wheel = matches!(
+        first,
+        CrosstermEvent::Mouse(m)
+            if matches!(m.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown)
+    );
+    let (should_quit, mut drew) = handle_crossterm_event(first, ctx).await?;
+    if should_quit || !is_wheel {
+        return Ok((should_quit, drew));
+    }
+    // 合并同一时刻堆积的滚轮惯性事件，彻底消除触控板快速滚动卡顿
+    for _ in 0..MAX_MOUSE_COALESCE {
+        let Some(Some(Ok(extra))) = event_stream.next().now_or_never() else {
+            break;
+        };
+        let still_wheel = matches!(
+            extra,
+            CrosstermEvent::Mouse(m)
+                if matches!(m.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown)
+        );
+        let (quit2, drew2) = handle_crossterm_event(extra, ctx).await?;
+        drew |= drew2;
+        if quit2 {
+            return Ok((true, drew));
+        }
+        if !still_wheel {
+            break;
+        }
+    }
+    Ok((false, drew))
+}
+
+async fn handle_agent_batch(
+    first: AgentEvent,
+    ctx: &mut BridgeCtx,
+) -> Result<(bool, bool), CliError> {
+    let mut immediate = !is_streamable_agent_event(&first);
+    if handle_agent_event(first, ctx).await? {
+        return Ok((true, true));
+    }
+    // 非阻塞合批排空已就绪的流式事件，把单帧重绘控制在 60fps 预算内
+    for _ in 1..MAX_AGENT_EVENT_BATCH {
+        let Ok(next_evt) = ctx.ctrl.wired.events.try_recv() else {
+            break;
+        };
+        if !is_streamable_agent_event(&next_evt) {
+            immediate = true;
+        }
+        if handle_agent_event(next_evt, ctx).await? {
+            return Ok((true, true));
+        }
+    }
+    Ok((false, immediate))
+}
+
 async fn run_event_loop(
     ctx: &mut BridgeCtx,
     file_rx: &mut mpsc::Receiver<Vec<String>>,
@@ -303,54 +420,89 @@ async fn run_event_loop(
     let mut file_rx_open = true;
     let mut bg_rx_open = true;
 
+    let mut pacer = FramePacer::new(Instant::now());
+    let mut frame_timer = Box::pin(tokio::time::sleep(FRAME_INTERVAL));
+
     loop {
         let animate = ctx.state.needs_animation_tick();
+        let has_pending_frame = pacer.dirty;
+        let mut needs_redraw = false;
+        let mut immediate_redraw = false;
+
         tokio::select! {
+            biased;
             maybe_ct = event_stream.next() => {
+                pacer.sync_clock(&mut ctx.state, Instant::now());
                 match maybe_ct {
                     Some(Ok(ct_evt)) => {
-                        let (should_quit, needs_redraw) = handle_crossterm_event(ct_evt, ctx).await?;
-                        if should_quit {
+                        let (quit, drew) = handle_crossterm_burst(ct_evt, &mut event_stream, ctx).await?;
+                        if quit {
                             break;
                         }
-                        if !needs_redraw {
-                            continue;
-                        }
+                        needs_redraw |= drew;
+                        immediate_redraw |= drew;
                     }
                     Some(Err(err)) => return Err(CliError::Io(err)),
                     None => break,
                 }
             }
             maybe_agent = ctx.ctrl.wired.events.recv() => {
-                let Some(evt) = maybe_agent else {
+                pacer.sync_clock(&mut ctx.state, Instant::now());
+                let Some(first_evt) = maybe_agent else {
                     break;
                 };
-                if handle_agent_event(evt, ctx).await? {
+                let (quit, immediate) = handle_agent_batch(first_evt, ctx).await?;
+                if quit {
                     break;
                 }
+                needs_redraw = true;
+                immediate_redraw |= immediate;
             }
             maybe_files = file_rx.recv(), if file_rx_open => {
+                pacer.sync_clock(&mut ctx.state, Instant::now());
                 if let Some(files) = maybe_files {
                     let w = current_terminal_width(&ctx.terminal);
                     ctx.state.apply_tui_event(TuiEvent::FileIndexReady(files), w);
+                    needs_redraw = true;
+                    immediate_redraw = true;
                 } else {
                     file_rx_open = false;
-                    continue;
                 }
             }
             maybe_bg = bg_rx.recv(), if bg_rx_open => {
+                pacer.sync_clock(&mut ctx.state, Instant::now());
                 if let Some(res) = maybe_bg {
                     tui_ops::handle_background_result(res, ctx).await;
+                    needs_redraw = true;
+                    immediate_redraw = true;
                 } else {
                     bg_rx_open = false;
-                    continue;
                 }
             }
+            () = &mut frame_timer, if has_pending_frame => {
+                pacer.sync_clock(&mut ctx.state, Instant::now());
+                needs_redraw = true;
+                immediate_redraw = true;
+            }
             _ = ticker.tick(), if animate => {
-                ctx.state.tick();
+                let stepped = pacer.sync_clock(&mut ctx.state, Instant::now());
+                if stepped || pacer.dirty {
+                    needs_redraw = true;
+                    immediate_redraw = true;
+                }
             }
         }
-        render_current_frame(&mut ctx.terminal, &mut ctx.state)?;
+
+        if needs_redraw {
+            let now = Instant::now();
+            if pacer.should_render_now(immediate_redraw, now) {
+                render_current_frame(&mut ctx.terminal, &mut ctx.state)?;
+                pacer.mark_rendered(now);
+            } else if !pacer.dirty {
+                pacer.dirty = true;
+                frame_timer.as_mut().reset(pacer.next_deadline());
+            }
+        }
     }
 
     Ok(())
@@ -360,17 +512,24 @@ async fn handle_crossterm_event(
     event: CrosstermEvent,
     ctx: &mut BridgeCtx,
 ) -> Result<(bool, bool), CliError> {
-    let size = ctx.terminal.surface().size().map_err(map_tui_err)?;
+    let size = if matches!(event, CrosstermEvent::Resize(_, _)) {
+        ctx.terminal.refresh_size().map_err(map_tui_err)?
+    } else {
+        ctx.terminal.screen_size()
+    };
     match event {
         CrosstermEvent::Key(key) if key.kind != KeyEventKind::Release => {
             let actions = ctx.state.handle_key(key, size.width, size.height);
             let quit = dispatch_actions(actions, ctx).await?;
             Ok((quit, true))
         }
-        CrosstermEvent::Mouse(mouse) => Ok((
-            false,
-            ctx.state.handle_mouse(mouse, size.width, size.height),
-        )),
+        CrosstermEvent::Mouse(mouse) => {
+            let (changed, actions) =
+                ctx.state
+                    .handle_mouse_with_actions(mouse, size.width, size.height);
+            let quit = dispatch_actions(actions, ctx).await?;
+            Ok((quit, changed))
+        }
         CrosstermEvent::Paste(text) => {
             ctx.state.handle_paste(&text);
             Ok((false, true))
@@ -1589,17 +1748,11 @@ pub(crate) fn flush_sink_to_state(
     actions
 }
 
-pub(crate) fn current_terminal_width(terminal: &InlineTerminal<CrosstermSurface<Stdout>>) -> u16 {
-    terminal
-        .surface()
-        .size()
-        .map_or(terminal.viewport_area().width, |s| s.width)
+pub(crate) fn current_terminal_width(terminal: &TuiTerminal) -> u16 {
+    terminal.screen_size().width.max(1)
 }
 
-fn render_current_frame(
-    terminal: &mut InlineTerminal<CrosstermSurface<Stdout>>,
-    state: &mut TuiState,
-) -> Result<(), CliError> {
+fn render_current_frame(terminal: &mut TuiTerminal, state: &mut TuiState) -> Result<(), CliError> {
     match state.screen_mode {
         ScreenMode::Fullscreen => {
             terminal
@@ -1608,13 +1761,22 @@ fn render_current_frame(
             return Ok(());
         }
         ScreenMode::FullscreenTranscript => {
-            let theme = state.theme.clone();
+            let is_busy = state.is_busy();
+            let elapsed_ms = state.elapsed_ms;
+            let tick_count = state.tick_count;
             let md_opts = state.md_opts();
+            let live = LiveTurnView {
+                is_busy,
+                elapsed_ms,
+                tick_count,
+                turn: &state.turn,
+            };
+            let theme = &state.theme;
             let transcript = &state.transcript;
             let viewer = &mut state.viewer;
             terminal
                 .draw_fullscreen(|area, buf| {
-                    viewer.render_with_opts(area, buf, transcript, &theme, md_opts)
+                    viewer.render_live(area, buf, transcript, Some(live), theme, md_opts)
                 })
                 .map_err(map_tui_err)?;
             return Ok(());
@@ -1623,7 +1785,7 @@ fn render_current_frame(
     }
 
     let scrollback = state.take_pending_scrollback();
-    let size = terminal.surface().size().map_err(map_tui_err)?;
+    let size = terminal.screen_size();
     let desired_h = desired_viewport_height(state, size.width, size.height);
     terminal
         .sync_inline_frame(&scrollback, desired_h, |area, buf| {
@@ -1954,5 +2116,28 @@ mod tests {
         let catalog = ModelCatalog::builtin();
         let models = collect_model_options(&catalog);
         assert!(models.iter().any(|m| m.model_id == "claude-sonnet-5-6"));
+    }
+
+    #[test]
+    fn frame_pacer_throttles_streaming_deltas_and_allows_immediate_frames() {
+        let t0 = Instant::now();
+        let mut pacer = FramePacer::new(t0);
+        // 16ms 窗口内纯流式事件延后合批，交互/状态边界事件立即渲染
+        assert!(!pacer.should_render_now(false, t0 + Duration::from_millis(4)));
+        assert!(pacer.should_render_now(true, t0 + Duration::from_millis(4)));
+        assert!(pacer.should_render_now(false, t0 + FRAME_INTERVAL));
+
+        pacer.dirty = true;
+        pacer.mark_rendered(t0 + FRAME_INTERVAL);
+        assert!(!pacer.dirty);
+
+        let tid = medal_protocol::TurnId::new();
+        assert!(is_streamable_agent_event(&AgentEvent::ModelTextDelta {
+            turn_id: tid,
+            delta: "hi".to_owned(),
+        }));
+        assert!(!is_streamable_agent_event(&AgentEvent::TurnStarted {
+            turn_id: tid,
+        }));
     }
 }

@@ -530,10 +530,12 @@ pub struct InlineTerminal<S: TerminalSurface> {
     viewport_area: Rect,
     screen_size: Size,
     previous_buf: Buffer,
+    current_buf: Buffer,
     dirty_all: bool,
     alt_screen: bool,
     mouse_capture: bool,
     alt_previous_buf: Buffer,
+    alt_current_buf: Buffer,
 }
 
 impl<S: TerminalSurface> InlineTerminal<S> {
@@ -560,16 +562,30 @@ impl<S: TerminalSurface> InlineTerminal<S> {
             viewport_area: Rect::new(0, start_y, size.width, 0),
             screen_size: size,
             previous_buf: Buffer::empty(Rect::ZERO),
+            current_buf: Buffer::empty(Rect::ZERO),
             dirty_all: true,
             alt_screen: false,
             mouse_capture: false,
             alt_previous_buf: Buffer::empty(Rect::ZERO),
+            alt_current_buf: Buffer::empty(Rect::ZERO),
         })
     }
 
     /// 返回底层终端表面引用（用于测试检查）。
     pub const fn surface(&self) -> &S {
         &self.surface
+    }
+
+    /// 返回最近一次观测到的终端几何尺寸。
+    pub const fn screen_size(&self) -> Size {
+        self.screen_size
+    }
+
+    /// 主动向终端查询并更新缓存的窗口尺寸。
+    pub fn refresh_size(&mut self) -> Result<Size, TuiError> {
+        let size = self.surface.size()?;
+        self.screen_size = size;
+        Ok(size)
     }
 
     /// 返回当前底部动态视口的屏幕几何区域。
@@ -646,8 +662,12 @@ impl<S: TerminalSurface> InlineTerminal<S> {
         self.ensure_viewport_height(target_h)?;
 
         let render_area = Rect::new(0, 0, self.screen_size.width, target_h);
-        let mut current_buf = Buffer::empty(render_area);
-        let relative_cursor = render_fn(render_area, &mut current_buf);
+        if self.current_buf.area == render_area {
+            self.current_buf.reset();
+        } else {
+            self.current_buf = Buffer::empty(render_area);
+        }
+        let relative_cursor = render_fn(render_area, &mut self.current_buf);
 
         if self.dirty_all || self.previous_buf.area != render_area {
             self.surface.clear_from(0, self.viewport_area.y)?;
@@ -656,10 +676,10 @@ impl<S: TerminalSurface> InlineTerminal<S> {
         }
 
         let offset_y = self.viewport_area.y;
-        let diff_cells = self.previous_buf.diff(&current_buf);
+        let diff_cells = self.previous_buf.diff(&self.current_buf);
         self.surface
             .draw_cells(diff_cells.into_iter().map(|(x, y, c)| (x, y + offset_y, c)))?;
-        self.previous_buf = current_buf;
+        std::mem::swap(&mut self.previous_buf, &mut self.current_buf);
 
         let abs_cursor = relative_cursor.map(|(cx, cy)| {
             Position::new(
@@ -767,16 +787,20 @@ impl<S: TerminalSurface> InlineTerminal<S> {
             let size = self.surface.size()?;
             self.screen_size = size;
             let area = Rect::new(0, 0, size.width, size.height);
-            let mut next = Buffer::empty(area);
-            let cursor = render_fn(area, &mut next);
+            if self.alt_current_buf.area == area {
+                self.alt_current_buf.reset();
+            } else {
+                self.alt_current_buf = Buffer::empty(area);
+            }
+            let cursor = render_fn(area, &mut self.alt_current_buf);
 
             if self.alt_previous_buf.area != area {
                 self.surface.clear_from(0, 0)?;
                 self.alt_previous_buf = Buffer::empty(area);
             }
-            let diff = self.alt_previous_buf.diff(&next);
+            let diff = self.alt_previous_buf.diff(&self.alt_current_buf);
             self.surface.draw_cells(diff.into_iter())?;
-            self.alt_previous_buf = next;
+            std::mem::swap(&mut self.alt_previous_buf, &mut self.alt_current_buf);
             let pos = cursor.map(|(x, y)| {
                 Position::new(
                     x.min(size.width.saturating_sub(1)),

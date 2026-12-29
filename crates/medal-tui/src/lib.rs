@@ -21,13 +21,16 @@ pub mod status_bar;
 pub mod terminal;
 pub mod theme;
 pub mod transcript;
+pub mod viewer;
 pub mod widgets;
 pub mod wrap;
 
 pub use composer::ComposerState;
 pub use error::TuiError;
 pub use fullscreen::{FullscreenState, render_fullscreen_workspace};
-pub use markdown::{MarkdownRenderOptions, render_markdown, render_markdown_with_options};
+pub use markdown::{
+    IncrementalMarkdownCache, MarkdownRenderOptions, render_markdown, render_markdown_with_options,
+};
 pub use overlay_auth::{AuthOverlayState, AuthProbeStatus, AuthViewMode, ProviderAuthItem};
 pub use overlay_doctor::{DoctorCheckItem, DoctorOverlayState, DoctorSeverity};
 pub use overlay_question::{PendingUserQuestion, UserQuestionOverlayState};
@@ -38,12 +41,18 @@ pub use popup::{
     QuickSelectOverlayState, SessionOption, SessionPickerState, SlashCommandItem,
     SlashCompleterKind, spawn_workspace_indexer,
 };
-pub use state::{ScreenMode, TuiAction, TuiConfig, TuiEvent, TuiSessionInfo, TuiState};
+pub use state::{
+    ActiveToolState, ScreenMode, StreamingToolCallState, TuiAction, TuiConfig, TuiEvent,
+    TuiSessionInfo, TuiState, TurnPhase,
+};
 pub use status_bar::{
     ContextChartStyle, EffortChartStyle, StatusBarConfig, StatusBarLayout, StatusBarPreset,
     StatusItemKind, TokenChartStyle,
 };
 pub use terminal::{CrosstermSurface, InlineTerminal, TerminalGuard, TerminalSurface, TestSurface};
 pub use theme::ThemePalette;
-pub use transcript::{AttachmentSummary, BannerInfo, TranscriptEntry, hydrate_from_entries};
+pub use transcript::{
+    AttachmentSummary, BannerInfo, TranscriptEntry, TranscriptFilter, hydrate_from_entries,
+};
+pub use viewer::{LiveTurnView, TranscriptViewerState, ViewerKeyOutcome};
 pub use widgets::{desired_viewport_height, render_inline_viewport};

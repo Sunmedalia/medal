@@ -2,7 +2,9 @@
 
 use std::collections::VecDeque;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use medal_core::{ContextBreakdown, RewindPoint, ThinkingMode};
 use medal_protocol::{
     AgentEvent, ApprovalDecision, EntryId, PolicyMode, SessionId, StopReason, TodoItem, TokenUsage,
@@ -21,8 +23,9 @@ use crate::overlay_settings::{SettingsOverlayState, SettingsSnapshot};
 use crate::overlay_statusbar::StatusBarOverlayState;
 use crate::popup::{
     ActiveOverlay, ApprovalOverlayState, AutocompleteKind, AutocompletePopup, FileIndex,
-    ModelOption, ModelPickerState, PendingApproval, PickerState, QuickSelectOverlayState,
-    SessionOption, SessionPickerState, SlashCommandItem, TranscriptViewerState,
+    LiveTurnView, ModelOption, ModelPickerState, PendingApproval, PickerState,
+    QuickSelectOverlayState, SessionOption, SessionPickerState, SlashCommandItem,
+    TranscriptViewerState, ViewerKeyOutcome,
 };
 use crate::status_bar::StatusBarConfig;
 use crate::theme::ThemePalette;
@@ -30,10 +33,13 @@ use crate::transcript::{
     AttachmentSummary, BannerInfo, TranscriptEntry, TranscriptLog, format_tool_header,
     render_entry_compact_with_opts,
 };
+use crate::wrap::truncate_str_to_width;
 
 const DOUBLE_CTRL_C_TICKS: u64 = 19; // ~1.5s (19 * 80ms)
 const DOUBLE_ESC_TICKS: u64 = 8; // ~640ms
 const MAX_HYDRATE_SCROLLBACK_ENTRIES: usize = 30;
+const MAX_TOOL_PROGRESS_LINES: usize = 200;
+const MAX_STREAMING_TOOL_ARGS_BYTES: usize = 64 * 1024;
 
 /// 当前交互画面模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -116,6 +122,88 @@ pub struct TuiSessionInfo {
     pub git_branch: Option<String>,
 }
 
+/// 模型正在流式生成参数的工具调用状态（由 `AgentEvent::ModelToolCallDelta` 驱动）。
+#[derive(Debug, Clone)]
+pub struct StreamingToolCallState {
+    /// 工具调用 ID。
+    pub call_id: String,
+    /// 工具名称。
+    pub tool_name: String,
+    /// 增量累积的原始 JSON 入参缓冲（受控上限 64KB，供 `Ctrl+O` 实时展开查看）。
+    pub args_buf: String,
+    /// 已接收的累计参数字节数。
+    pub args_bytes: usize,
+    /// 首个增量到达时刻的逻辑时钟毫秒数。
+    pub started_ms: u64,
+    /// 从半成品 JSON 中增量提取的关键字段摘要（如 `path` / `command` / `pattern`）。
+    pub preview_hint: Option<String>,
+}
+
+impl StreamingToolCallState {
+    /// 追加新的 JSON 入参片段并增量提取可读目标摘要。
+    pub fn append_args(&mut self, delta: &str) {
+        self.args_bytes = self.args_bytes.saturating_add(delta.len());
+        if self.args_buf.len() < MAX_STREAMING_TOOL_ARGS_BYTES {
+            let room = MAX_STREAMING_TOOL_ARGS_BYTES - self.args_buf.len();
+            if delta.len() <= room {
+                self.args_buf.push_str(delta);
+            } else {
+                let mut end = room;
+                while end > 0 && !delta.is_char_boundary(end) {
+                    end -= 1;
+                }
+                self.args_buf.push_str(&delta[..end]);
+            }
+        }
+        if self.preview_hint.is_none() {
+            self.preview_hint = extract_tool_call_preview_hint(&self.tool_name, &self.args_buf);
+        }
+    }
+
+    /// 格式化为人类可读的流式工具准备标题（如 `Edit(src/lib.rs)` 或 `Bash(cargo test…)`）。
+    pub fn display_header(&self) -> String {
+        let verb = match self.tool_name.as_str() {
+            "read_file" => "Read",
+            "list_dir" => "List",
+            "edit_file" => "Edit",
+            "multi_edit" => "MultiEdit",
+            "write_file" => "Write",
+            "glob" => "Glob",
+            "grep" => "Grep",
+            "shell_exec" => "Bash",
+            "shell_bg_start" => "BgStart",
+            "shell_bg_poll" => "BgPoll",
+            "shell_bg_stop" => "BgStop",
+            "todo_write" => "Todo",
+            "ask_user" => "Ask",
+            "spawn_subagent" => "Subagent",
+            other if !other.is_empty() => other,
+            _ => "tool",
+        };
+        match &self.preview_hint {
+            Some(hint) => format!("{verb}({})", truncate_str_to_width(hint, 48)),
+            None => verb.to_owned(),
+        }
+    }
+}
+
+/// 活跃 Turn 的细粒度实时阶段（用于状态条精准呈现当前瓶颈与进展）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnPhase {
+    /// 空闲态。
+    Idle,
+    /// 已发送请求，等待模型首个流式字节（TTFT）。
+    Connecting,
+    /// 正在接收模型推理/思考流。
+    Thinking,
+    /// 正在接收模型 Markdown 正文流。
+    Streaming,
+    /// 模型正在流式拼装工具调用 JSON 参数。
+    PreparingTool,
+    /// 正在执行一个或多个工具。
+    RunningTools,
+}
+
 /// 运行中正在执行的单次工具状态。
 #[derive(Debug, Clone)]
 pub struct ActiveToolState {
@@ -129,8 +217,14 @@ pub struct ActiveToolState {
     pub input: Option<Value>,
     /// 开始时刻的动画 Tick。
     pub started_tick: u64,
-    /// 最新一条进度消息。
+    /// 开始时刻的逻辑时钟毫秒数。
+    pub started_ms: u64,
+    /// 最新一条进度消息（向后兼容快速读取）。
     pub progress: Option<String>,
+    /// 实时进度多行环形缓冲（最多保留 200 行，供底部预览与 `Ctrl+O` 完整观测）。
+    pub progress_lines: VecDeque<String>,
+    /// 本工具累计收到的进度行数。
+    pub total_progress_lines: usize,
 }
 
 /// 单轮 Turn 进行中的流式收集状态。
@@ -140,14 +234,46 @@ pub struct TurnRuntimeState {
     pub turn_id: Option<TurnId>,
     /// 本轮启动时刻的动画 Tick。
     pub started_tick: u64,
+    /// 本轮启动时刻的逻辑时钟毫秒数。
+    pub started_ms: u64,
     /// 未提交的思考增量缓冲。
     pub thinking_buf: String,
     /// 思考开始时刻的 Tick。
     pub thinking_started_tick: Option<u64>,
+    /// 思考开始时刻的逻辑时钟毫秒数。
+    pub thinking_started_ms: Option<u64>,
     /// 增量 Markdown 收集器。
     pub markdown: MarkdownStreamCollector,
+    /// 本轮累计收到的文本增量字节数。
+    pub text_bytes: usize,
+    /// 本轮累计收到的思考增量字节数。
+    pub thinking_bytes: usize,
+    /// 正在流式生成参数的工具调用列表。
+    pub streaming_tool_calls: Vec<StreamingToolCallState>,
     /// 当前并发执行中的工具列表。
     pub active_tools: Vec<ActiveToolState>,
+}
+
+impl TurnRuntimeState {
+    /// 推导当前活跃 Turn 所处的细粒度运行阶段。
+    pub fn phase(&self, turn_pending: bool) -> TurnPhase {
+        if self.turn_id.is_none() && !turn_pending {
+            return TurnPhase::Idle;
+        }
+        if !self.active_tools.is_empty() {
+            return TurnPhase::RunningTools;
+        }
+        if !self.streaming_tool_calls.is_empty() {
+            return TurnPhase::PreparingTool;
+        }
+        if !self.markdown.full_markdown().is_empty() {
+            return TurnPhase::Streaming;
+        }
+        if !self.thinking_buf.is_empty() {
+            return TurnPhase::Thinking;
+        }
+        TurnPhase::Connecting
+    }
 }
 
 /// 由桥接层送入 [`TuiState`] 的应用级异步事件。
@@ -485,6 +611,9 @@ pub struct TuiState {
     pub show_live_thinking: bool,
     /// 全局 80ms 动画时钟计数。
     pub tick_count: u64,
+    /// 累计逻辑墙钟毫秒数（用于精确不漂移的实时耗时显示）。
+    pub elapsed_ms: u64,
+    clock_rem_ms: u64,
     ctrl_c_arm_until_tick: Option<u64>,
     esc_arm_until_tick: Option<u64>,
 }
@@ -538,6 +667,8 @@ impl TuiState {
             follow_up_queue: VecDeque::new(),
             show_live_thinking: false,
             tick_count: 0,
+            elapsed_ms: 0,
+            clock_rem_ms: 0,
             ctrl_c_arm_until_tick: None,
             esc_arm_until_tick: None,
         };
@@ -669,21 +800,95 @@ impl TuiState {
         vec![TuiAction::LeaveFullscreen]
     }
 
-    /// 处理全屏工作区下的鼠标滚轮事件，触发重绘时返回 `true`。
-    pub fn handle_mouse(&mut self, mouse: MouseEvent, _width: u16, _height: u16) -> bool {
-        if !self.is_fullscreen() || self.overlay.is_some() || !self.mouse_scroll_enabled {
-            return false;
+    /// 返回供 `Ctrl+O` 检查器渲染实时流式区使用的只读视图快照。
+    pub fn live_turn_view(&self) -> LiveTurnView<'_> {
+        LiveTurnView {
+            is_busy: self.is_busy(),
+            elapsed_ms: self.elapsed_ms,
+            tick_count: self.tick_count,
+            turn: &self.turn,
         }
+    }
+
+    /// 处理鼠标事件（滚轮与点击展开），触发重绘时返回 `true`。
+    pub fn handle_mouse(&mut self, mouse: MouseEvent, width: u16, height: u16) -> bool {
+        self.handle_mouse_with_actions(mouse, width, height).0
+    }
+
+    /// 处理鼠标事件并返回 `(是否需要重绘, 触发的 TuiAction 列表)`。
+    pub fn handle_mouse_with_actions(
+        &mut self,
+        mouse: MouseEvent,
+        width: u16,
+        _height: u16,
+    ) -> (bool, Vec<TuiAction>) {
+        // 1. `Ctrl+O` 全屏检查器：支持滚轮与左键点击任意条目展开/折叠
+        if self.is_fullscreen_transcript() {
+            let changed = self.viewer.handle_mouse(mouse, &self.transcript);
+            return (changed, Vec::new());
+        }
+
+        // 2. 权限审批浮窗：支持滚轮滚动预览与左键点击选项直接决策
+        if matches!(self.overlay, Some(ActiveOverlay::Approval(_))) {
+            return self.handle_approval_mouse(mouse, width);
+        }
+
+        if !self.is_fullscreen() || self.overlay.is_some() || !self.mouse_scroll_enabled {
+            return (false, Vec::new());
+        }
+
         match mouse.kind {
             MouseEventKind::ScrollUp => {
                 self.fullscreen.scroll_up(3);
-                true
+                (true, Vec::new())
             }
             MouseEventKind::ScrollDown => {
                 self.fullscreen.scroll_down(3);
-                true
+                (true, Vec::new())
             }
-            _ => false,
+            MouseEventKind::Down(MouseButton::Left) => {
+                let changed =
+                    self.fullscreen
+                        .handle_click(mouse.column, mouse.row, &self.transcript);
+                (changed, Vec::new())
+            }
+            _ => (false, Vec::new()),
+        }
+    }
+
+    fn handle_approval_mouse(&mut self, mouse: MouseEvent, width: u16) -> (bool, Vec<TuiAction>) {
+        let Some(ActiveOverlay::Approval(app)) = self.overlay.take() else {
+            return (false, Vec::new());
+        };
+        match mouse.kind {
+            MouseEventKind::ScrollUp => {
+                let changed = app.scroll_preview(-3);
+                self.overlay = Some(ActiveOverlay::Approval(app));
+                (changed, Vec::new())
+            }
+            MouseEventKind::ScrollDown => {
+                let changed = app.scroll_preview(3);
+                self.overlay = Some(ActiveOverlay::Approval(app));
+                (changed, Vec::new())
+            }
+            MouseEventKind::Down(MouseButton::Left) if !app.editing_reason => {
+                if let Some(choice_idx) = app.hit_test_option(mouse.column, mouse.row) {
+                    let hotkeys_locked = self.tick_count < app.hotkeys_armed_after_tick;
+                    if hotkeys_locked && choice_idx != 3 {
+                        self.overlay = Some(ActiveOverlay::Approval(app));
+                        return (false, Vec::new());
+                    }
+                    let acts = self.apply_approval_choice(app, choice_idx, width);
+                    return (true, acts);
+                }
+                let _ = app.contains_point(mouse.column, mouse.row);
+                self.overlay = Some(ActiveOverlay::Approval(app));
+                (false, Vec::new())
+            }
+            _ => {
+                self.overlay = Some(ActiveOverlay::Approval(app));
+                (false, Vec::new())
+            }
         }
     }
 
@@ -709,8 +914,29 @@ impl TuiState {
             .is_some_and(|until| self.tick_count <= until)
     }
 
-    /// 推进一帧动画时钟并清理过期双击提示状态。
+    /// 推进一帧确定性 80ms 动画时钟并清理过期双击提示状态。
     pub fn tick(&mut self) {
+        self.elapsed_ms = self.elapsed_ms.saturating_add(80);
+        self.advance_tick_frame();
+    }
+
+    /// 按真实墙钟差值（毫秒）推进时钟并按 80ms 周期步进动画帧；当跨过至少一个动画帧时返回 `true`。
+    pub fn advance_clock(&mut self, delta_ms: u64) -> bool {
+        if delta_ms == 0 {
+            return false;
+        }
+        self.elapsed_ms = self.elapsed_ms.saturating_add(delta_ms);
+        self.clock_rem_ms = self.clock_rem_ms.saturating_add(delta_ms);
+        let mut stepped = false;
+        while self.clock_rem_ms >= 80 {
+            self.clock_rem_ms -= 80;
+            self.advance_tick_frame();
+            stepped = true;
+        }
+        stepped
+    }
+
+    fn advance_tick_frame(&mut self) {
         self.tick_count = self.tick_count.saturating_add(1);
         if self
             .ctrl_c_arm_until_tick
@@ -788,23 +1014,30 @@ impl TuiState {
             return Vec::new();
         }
         if self.is_fullscreen_transcript() {
-            if !self
-                .viewer
-                .handle_key(key, &self.transcript, terminal_height)
-            {
-                let target = self.return_screen_mode;
-                self.screen_mode = target;
-                return if target == ScreenMode::Fullscreen {
-                    if self.mouse_scroll_enabled {
-                        vec![TuiAction::SetMouseCapture(true)]
+            match self.viewer.handle_key_event(
+                key,
+                &self.transcript,
+                terminal_height,
+                self.is_busy(),
+            ) {
+                ViewerKeyOutcome::Continue => return Vec::new(),
+                ViewerKeyOutcome::ToggleMouseCapture(enabled) => {
+                    return vec![TuiAction::SetMouseCapture(enabled)];
+                }
+                ViewerKeyOutcome::Close => {
+                    let target = self.return_screen_mode;
+                    self.screen_mode = target;
+                    return if target == ScreenMode::Fullscreen {
+                        if self.viewer.mouse_capture == self.mouse_scroll_enabled {
+                            Vec::new()
+                        } else {
+                            vec![TuiAction::SetMouseCapture(self.mouse_scroll_enabled)]
+                        }
                     } else {
-                        Vec::new()
-                    }
-                } else {
-                    vec![TuiAction::LeaveAltScreen]
-                };
+                        vec![TuiAction::LeaveAltScreen]
+                    };
+                }
             }
-            return Vec::new();
         }
 
         if let Some(global) = self.handle_global_shortcut(key, terminal_width) {
@@ -850,11 +1083,18 @@ impl TuiState {
             };
             self.return_screen_mode = return_mode;
             self.screen_mode = ScreenMode::FullscreenTranscript;
-            self.viewer.open(self.transcript.entries());
+            self.viewer.open_for_current(
+                self.transcript.entries(),
+                self.fullscreen.selected_entry,
+                self.is_busy(),
+                self.mouse_scroll_enabled,
+            );
             return Some(if return_mode == ScreenMode::Inline {
-                vec![TuiAction::EnterAltScreen]
-            } else if self.mouse_scroll_enabled {
-                vec![TuiAction::SetMouseCapture(false)]
+                if self.mouse_scroll_enabled {
+                    vec![TuiAction::EnterAltScreen, TuiAction::SetMouseCapture(true)]
+                } else {
+                    vec![TuiAction::EnterAltScreen]
+                }
             } else {
                 Vec::new()
             });
@@ -1111,17 +1351,21 @@ impl TuiState {
                 self.turn = TurnRuntimeState {
                     turn_id: Some(turn_id),
                     started_tick: self.tick_count,
+                    started_ms: self.elapsed_ms,
                     ..TurnRuntimeState::default()
                 };
             }
             AgentEvent::ModelThinkingDelta { delta, .. } => {
                 if self.turn.thinking_started_tick.is_none() {
                     self.turn.thinking_started_tick = Some(self.tick_count);
+                    self.turn.thinking_started_ms = Some(self.elapsed_ms);
                 }
+                self.turn.thinking_bytes = self.turn.thinking_bytes.saturating_add(delta.len());
                 self.turn.thinking_buf.push_str(&delta);
             }
             AgentEvent::ModelTextDelta { delta, .. } => {
                 self.flush_pending_thinking(width);
+                self.turn.text_bytes = self.turn.text_bytes.saturating_add(delta.len());
                 self.turn.markdown.push_delta(&delta);
                 if self.emits_inline_scrollback() {
                     let opts = self.md_opts();
@@ -1132,32 +1376,21 @@ impl TuiState {
                     self.pending_scrollback.extend(committed);
                 }
             }
+            AgentEvent::ModelToolCallDelta {
+                call_id,
+                name,
+                args_delta,
+                ..
+            } => self.on_model_tool_call_delta(&call_id, name, &args_delta, width),
             AgentEvent::ToolStarted {
                 call_id,
                 tool_name,
                 input,
                 ..
-            } => {
-                self.flush_pending_thinking(width);
-                self.flush_pending_markdown(width);
-                let header = format_tool_header(&tool_name, input.as_ref());
-                self.turn.active_tools.push(ActiveToolState {
-                    call_id: call_id.to_string(),
-                    tool_name,
-                    header,
-                    input,
-                    started_tick: self.tick_count,
-                    progress: None,
-                });
-            }
+            } => self.on_tool_started(&call_id, tool_name, input, width),
             AgentEvent::ToolProgress {
                 call_id, message, ..
-            } => {
-                let cid = call_id.to_string();
-                if let Some(tool) = self.turn.active_tools.iter_mut().find(|t| t.call_id == cid) {
-                    tool.progress = Some(message);
-                }
-            }
+            } => self.on_tool_progress(&call_id, &message),
             AgentEvent::ToolFinished {
                 call_id,
                 tool_name,
@@ -1199,6 +1432,93 @@ impl TuiState {
             other => self.apply_control_or_error_event(other, width),
         }
         actions
+    }
+
+    fn on_model_tool_call_delta(
+        &mut self,
+        call_id: &ToolCallId,
+        name: Option<String>,
+        args_delta: &str,
+        width: u16,
+    ) {
+        self.flush_pending_thinking(width);
+        let cid = call_id.to_string();
+        if let Some(existing) = self
+            .turn
+            .streaming_tool_calls
+            .iter_mut()
+            .find(|c| c.call_id == cid)
+        {
+            if existing.tool_name.is_empty()
+                && let Some(n) = name
+            {
+                existing.tool_name = n;
+            }
+            if !args_delta.is_empty() {
+                existing.append_args(args_delta);
+            }
+            return;
+        }
+        let mut st = StreamingToolCallState {
+            call_id: cid,
+            tool_name: name.unwrap_or_default(),
+            args_buf: String::new(),
+            args_bytes: 0,
+            started_ms: self.elapsed_ms,
+            preview_hint: None,
+        };
+        if !args_delta.is_empty() {
+            st.append_args(args_delta);
+        }
+        self.turn.streaming_tool_calls.push(st);
+    }
+
+    fn on_tool_started(
+        &mut self,
+        call_id: &ToolCallId,
+        tool_name: String,
+        input: Option<Value>,
+        width: u16,
+    ) {
+        self.flush_pending_thinking(width);
+        self.flush_pending_markdown(width);
+        let cid = call_id.to_string();
+        self.turn.streaming_tool_calls.retain(|c| c.call_id != cid);
+        let header = format_tool_header(&tool_name, input.as_ref());
+        self.turn.active_tools.push(ActiveToolState {
+            call_id: cid,
+            tool_name,
+            header,
+            input,
+            started_tick: self.tick_count,
+            started_ms: self.elapsed_ms,
+            progress: None,
+            progress_lines: VecDeque::new(),
+            total_progress_lines: 0,
+        });
+    }
+
+    fn on_tool_progress(&mut self, call_id: &ToolCallId, message: &str) {
+        let cid = call_id.to_string();
+        let Some(tool) = self.turn.active_tools.iter_mut().find(|t| t.call_id == cid) else {
+            return;
+        };
+        let mut latest = None;
+        for raw_line in message.lines() {
+            let trimmed = raw_line.trim_end();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if tool.progress_lines.len() >= MAX_TOOL_PROGRESS_LINES {
+                tool.progress_lines.pop_front();
+            }
+            tool.progress_lines.push_back(trimmed.to_owned());
+            tool.total_progress_lines = tool.total_progress_lines.saturating_add(1);
+            latest = Some(trimmed.to_owned());
+        }
+        if let Some(last) = latest {
+            tool.progress = Some(last);
+        }
     }
 
     #[expect(
@@ -1304,9 +1624,7 @@ impl TuiState {
             Some(t) => (
                 t.header,
                 t.input,
-                self.tick_count
-                    .saturating_sub(t.started_tick)
-                    .saturating_mul(80),
+                self.elapsed_ms.saturating_sub(t.started_ms),
             ),
             None => (format_tool_header(&tool_name, None), None, 0),
         };
@@ -1334,12 +1652,10 @@ impl TuiState {
     ) {
         self.flush_pending_thinking(width);
         self.flush_pending_markdown(width);
-        let duration_ms = self
-            .tick_count
-            .saturating_sub(self.turn.started_tick)
-            .saturating_mul(80);
+        let duration_ms = self.elapsed_ms.saturating_sub(self.turn.started_ms);
         self.turn_pending = false;
         self.turn.turn_id = None;
+        self.turn.streaming_tool_calls.clear();
         self.turn.active_tools.clear();
         self.steer_sent_count = 0;
         if matches!(
@@ -1449,6 +1765,7 @@ impl TuiState {
                 if !recoverable {
                     self.turn_pending = false;
                     self.turn.turn_id = None;
+                    self.turn.streaming_tool_calls.clear();
                     self.turn.active_tools.clear();
                     self.follow_up_queue.clear();
                     if matches!(self.overlay, Some(ActiveOverlay::Approval(_))) {
@@ -1991,6 +2308,15 @@ impl TuiState {
         let Some(choice_idx) = choice else {
             return Vec::new();
         };
+        self.apply_approval_choice(app, choice_idx, width)
+    }
+
+    fn apply_approval_choice(
+        &mut self,
+        mut app: ApprovalOverlayState,
+        choice_idx: usize,
+        width: u16,
+    ) -> Vec<TuiAction> {
         if choice_idx == 2 && self.config.read_only {
             self.push_notice("auto-edit disabled under --sandbox read-only", true, width);
             self.overlay = Some(ActiveOverlay::Approval(app));
@@ -2315,12 +2641,13 @@ impl TuiState {
             return;
         }
         let text = std::mem::take(&mut self.turn.thinking_buf);
-        let started = self
+        let started_ms = self
             .turn
-            .thinking_started_tick
+            .thinking_started_ms
             .take()
-            .unwrap_or(self.tick_count);
-        let duration_ms = self.tick_count.saturating_sub(started).saturating_mul(80);
+            .unwrap_or(self.elapsed_ms);
+        let _ = self.turn.thinking_started_tick.take();
+        let duration_ms = self.elapsed_ms.saturating_sub(started_ms);
         let line_count = text.lines().count().max(1);
         let entry = TranscriptEntry::Thinking {
             text,
@@ -2446,6 +2773,60 @@ fn handle_overlay_paste(overlay: &mut ActiveOverlay, raw: &str, _ws: &str) {
         | ActiveOverlay::QuickSelect(_)
         | ActiveOverlay::Help { .. } => {}
     }
+}
+
+fn extract_tool_call_preview_hint(tool_name: &str, raw_json: &str) -> Option<String> {
+    let keys: &[&str] = match tool_name {
+        "read_file" | "list_dir" | "edit_file" | "multi_edit" | "write_file" => &["path"],
+        "shell_exec" | "shell_bg_start" => &["command"],
+        "shell_bg_poll" | "shell_bg_stop" => &["job_id"],
+        "glob" | "grep" => &["pattern", "path"],
+        "ask_user" => &["question"],
+        "spawn_subagent" => &["task", "prompt"],
+        _ => &["path", "command", "pattern", "query", "url"],
+    };
+    for &key in keys {
+        if let Some(val) = extract_partial_json_string_field(raw_json, key) {
+            let single = val.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !single.is_empty() {
+                return Some(single);
+            }
+        }
+    }
+    None
+}
+
+fn extract_partial_json_string_field(raw: &str, key: &str) -> Option<String> {
+    let pattern = format!("\"{key}\"");
+    let pos = raw.find(&pattern)?;
+    let rest = raw.get(pos + pattern.len()..)?;
+    let colon = rest.find(':')?;
+    let after_colon = rest.get(colon + 1..)?.trim_start();
+    let body = after_colon.strip_prefix('"')?;
+
+    let mut out = String::new();
+    let mut chars = body.chars();
+    let mut closed = false;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                closed = true;
+                break;
+            }
+            '\\' => match chars.next() {
+                Some('n' | 't') => out.push(' '),
+                Some('r') => {}
+                Some(esc) => out.push(esc),
+                None => break,
+            },
+            other => out.push(other),
+        }
+        if out.len() >= 96 {
+            break;
+        }
+    }
+    // 只有在字段值已闭合或足够长时返回，避免仅收到 1 个字符时过早锁定半截路径
+    (closed || out.len() >= 16).then_some(out)
 }
 
 #[cfg(test)]
@@ -2621,14 +3002,14 @@ mod tests {
         );
         assert!(!state.needs_animation_tick());
 
-        // 6. Ctrl+O 进入和退出全屏 Alt-Screen 查看器
+        // 6. Ctrl+O 进入和退出全屏 Alt-Screen 查看器（默认启用鼠标滚动/点击展开）
         assert_eq!(
             state.handle_key(
                 KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
                 100,
                 30
             ),
-            vec![TuiAction::EnterAltScreen]
+            vec![TuiAction::EnterAltScreen, TuiAction::SetMouseCapture(true)]
         );
         assert!(state.is_alt_screen());
         assert_eq!(
@@ -3013,7 +3394,10 @@ mod tests {
             100,
             30,
         );
-        assert_eq!(enter_actions, vec![TuiAction::EnterAltScreen]);
+        assert_eq!(
+            enter_actions,
+            vec![TuiAction::EnterAltScreen, TuiAction::SetMouseCapture(true)]
+        );
         assert!(state.is_alt_screen());
 
         let app_actions = state.apply_agent_event(
@@ -3664,14 +4048,20 @@ mod tests {
         ));
         assert!(!state.fullscreen.follow_tail);
 
-        // Ctrl+O from Fullscreen temporarily disables mouse capture without leaving alt-screen
+        // Ctrl+O from Fullscreen stays in alt-screen and keeps mouse capture enabled; 'm' toggles it
         let ctrl_o = state.handle_key(
             KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
             80,
             24,
         );
-        assert_eq!(ctrl_o, vec![TuiAction::SetMouseCapture(false)]);
+        assert_eq!(ctrl_o, Vec::new());
         assert!(state.is_fullscreen_transcript());
+        assert!(state.viewer.mouse_capture);
+        assert_eq!(
+            state.handle_key(key(KeyCode::Char('m')), 80, 24),
+            vec![TuiAction::SetMouseCapture(false)]
+        );
+        assert!(!state.viewer.mouse_capture);
 
         let exit_o = state.handle_key(key(KeyCode::Esc), 80, 24);
         assert_eq!(exit_o, vec![TuiAction::SetMouseCapture(true)]);
@@ -3772,7 +4162,7 @@ mod tests {
                 80,
                 24
             ),
-            vec![TuiAction::EnterAltScreen]
+            vec![TuiAction::EnterAltScreen, TuiAction::SetMouseCapture(true)]
         );
         assert!(state.is_fullscreen_transcript());
         assert!(state.emits_inline_scrollback());
@@ -4138,5 +4528,136 @@ mod tests {
         );
         assert_eq!(blocked, [] as [TuiAction; 0]);
         assert!(matches!(st.overlay, Some(ActiveOverlay::Approval(_))));
+    }
+
+    #[test]
+    fn streaming_tool_call_delta_progress_ring_and_phase_status_strip_work() {
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+
+        let mut st = test_state();
+        let tid = TurnId::new();
+        let cid = ToolCallId::new("call_stream_1").unwrap();
+        st.apply_agent_event(AgentEvent::TurnStarted { turn_id: tid }, 80);
+        assert_eq!(st.turn.phase(st.turn_pending), TurnPhase::Connecting);
+
+        st.apply_agent_event(
+            AgentEvent::ModelThinkingDelta {
+                turn_id: tid,
+                delta: "planning step".to_owned(),
+            },
+            80,
+        );
+        assert_eq!(st.turn.phase(st.turn_pending), TurnPhase::Thinking);
+
+        st.apply_agent_event(
+            AgentEvent::ModelToolCallDelta {
+                turn_id: tid,
+                call_id: cid.clone(),
+                name: Some("edit_file".to_owned()),
+                args_delta: r#"{"path":"crates/medal-tui/src/state.rs","old_text":"a"}"#.to_owned(),
+            },
+            80,
+        );
+        assert_eq!(st.turn.phase(st.turn_pending), TurnPhase::PreparingTool);
+        assert_eq!(st.turn.streaming_tool_calls.len(), 1);
+        assert_eq!(
+            st.turn.streaming_tool_calls[0].display_header(),
+            "Edit(crates/medal-tui/src/state.rs)"
+        );
+
+        let area = Rect::new(0, 0, 80, 10);
+        let mut buf = Buffer::empty(area);
+        render_inline_viewport(&st, area, 24, &mut buf);
+        let preparing_text: String = buf
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(
+            preparing_text.contains("Preparing Edit(crates/medal-tui/src/state.rs)"),
+            "{preparing_text}"
+        );
+
+        // ToolStarted 接管并清理 streaming_tool_calls，ToolProgress 维护多行环形缓冲
+        st.apply_agent_event(
+            AgentEvent::ToolStarted {
+                turn_id: tid,
+                call_id: cid.clone(),
+                tool_name: "shell_exec".to_owned(),
+                input: Some(json!({"command": "cargo test"})),
+            },
+            80,
+        );
+        assert!(st.turn.streaming_tool_calls.is_empty());
+        assert_eq!(st.turn.phase(st.turn_pending), TurnPhase::RunningTools);
+
+        for i in 1..=5 {
+            st.apply_agent_event(
+                AgentEvent::ToolProgress {
+                    turn_id: tid,
+                    call_id: cid.clone(),
+                    message: format!("progress line {i}"),
+                },
+                80,
+            );
+        }
+        assert_eq!(st.turn.active_tools[0].progress_lines.len(), 5);
+        assert_eq!(st.turn.active_tools[0].total_progress_lines, 5);
+
+        let mut run_buf = Buffer::empty(area);
+        render_inline_viewport(&st, area, 24, &mut run_buf);
+        let run_text: String = run_buf
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(run_text.contains("progress line 5"), "{run_text}");
+        assert!(run_text.contains("+2 earlier line(s)"), "{run_text}");
+    }
+
+    #[test]
+    fn approval_mouse_click_and_scroll_dispatch_decision_cleanly() {
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+
+        let mut st = test_state();
+        let cid = ToolCallId::new("c_mouse_app").unwrap();
+        st.apply_agent_event(
+            AgentEvent::ApprovalRequested {
+                turn_id: TurnId::new(),
+                call_id: cid.clone(),
+                tool_name: "shell_exec".to_owned(),
+                input: json!({"command": "echo line1\necho line2\necho line3"}),
+                capability: CapabilityKind::ProcessExec,
+                reason: "confirm".to_owned(),
+            },
+            80,
+        );
+        if let Some(ActiveOverlay::Approval(app)) = &st.overlay {
+            let area = Rect::new(0, 0, 72, 13);
+            let mut buf = Buffer::empty(area);
+            app.render(area, &mut buf, &st.theme, false);
+        }
+        let (changed, acts) = st.handle_mouse_with_actions(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 6,
+                row: 8,
+                modifiers: KeyModifiers::NONE,
+            },
+            72,
+            24,
+        );
+        assert!(changed);
+        assert_eq!(
+            acts,
+            vec![TuiAction::ApprovalResponse {
+                call_id: cid,
+                decision: ApprovalDecision::ApproveOnce,
+                switch_to_auto_edit: false,
+            }]
+        );
+        assert!(st.overlay.is_none());
     }
 }
