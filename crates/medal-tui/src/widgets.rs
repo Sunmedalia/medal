@@ -9,11 +9,12 @@ use ratatui::widgets::Widget;
 use crate::composer::ComposerRenderCtx;
 use crate::fullscreen::status_bar_view_from_state;
 use crate::popup::{ActiveOverlay, escape_untrusted_text, render_help_overlay, render_picker_box};
-use crate::state::TuiState;
+use crate::state::{TuiState, TurnPhase};
 use crate::status_bar::{desired_status_bar_height, render_status_bar};
 use crate::wrap::{compact_model_display, truncate_line_to_width, truncate_str_to_width};
 
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const MAX_INLINE_TOOL_PROGRESS_LINES: usize = 3;
 
 /// 根据当前状态与终端尺寸计算底部动态视口所需总行数。
 pub fn desired_viewport_height(state: &TuiState, screen_width: u16, screen_height: u16) -> u16 {
@@ -46,8 +47,8 @@ pub fn desired_viewport_height(state: &TuiState, screen_width: u16, screen_heigh
         .saturating_sub(status_h)
         .saturating_sub(todo_h)
         .min((screen_height / 3).max(2));
-    let tail_lines = build_streaming_tail_lines(state, screen_width);
-    let tail_h = u16::try_from(tail_lines.len())
+    let tail_count = streaming_tail_line_count(state, screen_width);
+    let tail_h = u16::try_from(tail_count)
         .unwrap_or(u16::MAX)
         .min(tail_budget);
 
@@ -160,13 +161,18 @@ pub(crate) fn push_streaming_thinking_lines(state: &TuiState, lines: &mut Vec<Li
     let theme = &state.theme;
     if !state.turn.thinking_buf.is_empty() {
         let line_count = state.turn.thinking_buf.lines().count().max(1);
+        let dur_ms = state
+            .turn
+            .thinking_started_ms
+            .map_or(0, |s| state.elapsed_ms.saturating_sub(s));
+        let dur = format_duration_tenths(dur_ms);
         if state.show_live_thinking {
             lines.push(Line::from(Span::styled(
-                format!("▾ Thinking ({line_count} lines, Ctrl+T to collapse)"),
+                format!("▾ Thinking ({dur} · {line_count} lines · Ctrl+T collapse)"),
                 theme.thinking,
             )));
             let tail: Vec<&str> = state.turn.thinking_buf.lines().collect();
-            let skip = tail.len().saturating_sub(5);
+            let skip = tail.len().saturating_sub(8);
             for raw in tail.into_iter().skip(skip) {
                 lines.push(Line::from(vec![
                     Span::styled("  │ ", theme.dim),
@@ -175,10 +181,29 @@ pub(crate) fn push_streaming_thinking_lines(state: &TuiState, lines: &mut Vec<Li
             }
         } else {
             lines.push(Line::from(Span::styled(
-                format!("▸ Thinking ({line_count} lines · Ctrl+T to preview)"),
+                format!(
+                    "▸ Thinking ({dur} · {line_count} lines · Ctrl+T preview · Ctrl+O inspect)"
+                ),
                 theme.thinking,
             )));
         }
+    }
+}
+
+pub(crate) fn push_streaming_tool_call_lines(state: &TuiState, lines: &mut Vec<Line<'static>>) {
+    let theme = &state.theme;
+    let spinner =
+        SPINNER_FRAMES[usize::try_from(state.tick_count).unwrap_or(0) % SPINNER_FRAMES.len()];
+    for call in &state.turn.streaming_tool_calls {
+        let elapsed_ms = state.elapsed_ms.saturating_sub(call.started_ms);
+        let dur = format_duration_tenths(elapsed_ms);
+        let size_str = format_bytes_compact(call.args_bytes);
+        let safe_header = escape_untrusted_text(&call.display_header());
+        lines.push(Line::from(vec![
+            Span::styled(format!("{spinner} "), theme.info),
+            Span::styled(format!("Preparing {safe_header}"), theme.bold),
+            Span::styled(format!("  · {size_str} [{dur}]"), theme.tool_meta),
+        ]));
     }
 }
 
@@ -196,23 +221,54 @@ pub(crate) fn push_streaming_tools_lines(state: &TuiState, lines: &mut Vec<Line<
         )));
     }
     for tool in &state.turn.active_tools {
-        let elapsed_ms = state
-            .tick_count
-            .saturating_sub(tool.started_tick)
-            .saturating_mul(80);
+        let elapsed_ms = state.elapsed_ms.saturating_sub(tool.started_ms);
         let dur = format_duration_tenths(elapsed_ms);
         lines.push(Line::from(vec![
             Span::styled(format!("{spinner} "), theme.tool_running),
-            Span::styled(tool.header.clone(), theme.bold),
+            Span::styled(escape_untrusted_text(&tool.header), theme.bold),
             Span::styled(format!("  [{dur}]"), theme.tool_meta),
         ]));
-        if let Some(prog) = &tool.progress {
+        if !tool.progress_lines.is_empty() {
+            let shown_skip = tool
+                .progress_lines
+                .len()
+                .saturating_sub(MAX_INLINE_TOOL_PROGRESS_LINES);
+            if tool.total_progress_lines > MAX_INLINE_TOOL_PROGRESS_LINES {
+                let omitted = tool
+                    .total_progress_lines
+                    .saturating_sub(MAX_INLINE_TOOL_PROGRESS_LINES);
+                lines.push(Line::from(Span::styled(
+                    format!("    … +{omitted} earlier line(s) (Ctrl+O live)"),
+                    theme.dim,
+                )));
+            }
+            for (idx, prog) in tool.progress_lines.iter().skip(shown_skip).enumerate() {
+                let pfx = if idx == 0 { "  ⎿ " } else { "    " };
+                lines.push(Line::from(vec![
+                    Span::styled(pfx, theme.dim),
+                    Span::styled(escape_untrusted_text(prog), theme.dim),
+                ]));
+            }
+        } else if let Some(prog) = &tool.progress {
             lines.push(Line::from(vec![
                 Span::styled("  ⎿ ", theme.dim),
-                Span::styled(prog.clone(), theme.dim),
+                Span::styled(escape_untrusted_text(prog), theme.dim),
             ]));
         }
     }
+}
+
+fn streaming_tail_line_count(state: &TuiState, width: u16) -> usize {
+    let mut meta_lines = Vec::new();
+    push_streaming_thinking_lines(state, &mut meta_lines);
+    push_streaming_tool_call_lines(state, &mut meta_lines);
+    push_streaming_tools_lines(state, &mut meta_lines);
+    let md_count =
+        state
+            .turn
+            .markdown
+            .active_tail_line_count_with_opts(width, &state.theme, state.md_opts());
+    meta_lines.len().saturating_add(md_count)
 }
 
 pub(crate) fn build_streaming_tail_lines(state: &TuiState, width: u16) -> Vec<Line<'static>> {
@@ -227,6 +283,7 @@ pub(crate) fn build_streaming_tail_lines(state: &TuiState, width: u16) -> Vec<Li
         .active_tail_lines_with_opts(width, theme, state.md_opts());
     lines.extend(md_tail);
 
+    push_streaming_tool_call_lines(state, &mut lines);
     push_streaming_tools_lines(state, &mut lines);
 
     lines
@@ -289,16 +346,55 @@ pub(crate) fn render_status_strip(state: &TuiState, area: Rect, buf: &mut Buffer
             format!("{spinner} Compacting context ({dur} · Esc to cancel)"),
             theme.info,
         ));
-    } else if state.turn.turn_id.is_some() {
-        let elapsed_ms = state
-            .tick_count
-            .saturating_sub(state.turn.started_tick)
-            .saturating_mul(80);
+    } else if state.is_busy() {
+        let elapsed_ms = state.elapsed_ms.saturating_sub(state.turn.started_ms);
         let dur = format_duration_tenths(elapsed_ms);
-        spans.push(Span::styled(
-            format!("{spinner} Working ({dur} · Esc interrupt)"),
-            theme.info,
-        ));
+        let status_label = match state.turn.phase(state.turn_pending) {
+            TurnPhase::Connecting | TurnPhase::Idle => {
+                format!("{spinner} Waiting for model ({dur} · Esc interrupt)")
+            }
+            TurnPhase::Thinking => {
+                let lines = state.turn.thinking_buf.lines().count().max(1);
+                format!("{spinner} Thinking ({dur} · {lines} lines · Esc interrupt)")
+            }
+            TurnPhase::Streaming => {
+                let sz = format_bytes_compact(state.turn.text_bytes);
+                format!("{spinner} Streaming ({dur} · {sz} · Esc interrupt)")
+            }
+            TurnPhase::PreparingTool => {
+                let label =
+                    escape_untrusted_text(&state.turn.streaming_tool_calls.last().map_or_else(
+                        || "tool".to_owned(),
+                        crate::state::StreamingToolCallState::display_header,
+                    ));
+                let total_b: usize = state
+                    .turn
+                    .streaming_tool_calls
+                    .iter()
+                    .map(|c| c.args_bytes)
+                    .sum();
+                format!(
+                    "{spinner} Preparing {label} ({dur} · {} · Esc interrupt)",
+                    format_bytes_compact(total_b)
+                )
+            }
+            TurnPhase::RunningTools => {
+                let n = state.turn.active_tools.len();
+                if n == 1 {
+                    let h = escape_untrusted_text(
+                        state
+                            .turn
+                            .active_tools
+                            .first()
+                            .map_or("tool", |t| t.header.as_str()),
+                    );
+                    format!("{spinner} Running {h} ({dur} · Esc interrupt)")
+                } else {
+                    format!("{spinner} Running {n} tools ({dur} · Esc interrupt)")
+                }
+            }
+        };
+        spans.push(Span::styled(status_label, theme.info));
     } else if let Some(ref bg) = state.bg_activity {
         spans.push(Span::styled(format!("{spinner} {bg}"), theme.info));
     }
@@ -377,7 +473,10 @@ fn render_overlay_area(
 ) -> Option<(u16, u16)> {
     let theme = &state.theme;
     match overlay {
-        ActiveOverlay::Approval(app) => app.render(area, buf, theme, state.config.read_only),
+        ActiveOverlay::Approval(app) => {
+            let locked = state.tick_count < app.hotkeys_armed_after_tick;
+            app.render_with_lock(area, buf, theme, state.config.read_only, locked)
+        }
         ActiveOverlay::UserQuestion(q) => q.render(area, buf, theme),
         ActiveOverlay::ModelPicker(mp) => {
             let scope = if mp.ready_only || mp.discovered.is_some() {
@@ -407,44 +506,7 @@ fn render_overlay_area(
                 &hint,
             )
         }
-        ActiveOverlay::SessionPicker(sp) => {
-            let scope = if sp.picker.show_all {
-                "all"
-            } else {
-                "workspace"
-            };
-            let hint = if let Some((_, ref draft)) = sp.renaming {
-                format!(" Rename: {draft}_ · Enter save · Esc cancel ")
-            } else if let Some(sid) = sp.confirm_delete {
-                let s = sid.to_string();
-                format!(
-                    " Delete {}? [y] confirm / [any] cancel ",
-                    &s[..s.len().min(8)]
-                )
-            } else if let Some((ref msg, _)) = sp.status_msg {
-                format!(" {msg} · Tab:{scope} · Esc close ")
-            } else {
-                format!(" Tab:{scope} · Ctrl+R rename · Ctrl+E export · Ctrl+X delete · Esc close ")
-            };
-            render_picker_box(
-                &sp.picker,
-                area,
-                buf,
-                theme,
-                |s| {
-                    let sid = s.id.to_string();
-                    let short = &sid[..sid.len().min(8)];
-                    let model_display = compact_model_display(&s.model, 24);
-                    let label = s
-                        .title
-                        .clone()
-                        .unwrap_or_else(|| format!("{short} ({model_display})"));
-                    let meta = format!("{short} · {model_display} · {} entries", s.entry_count);
-                    (label, meta, s.is_current)
-                },
-                &hint,
-            )
-        }
+        ActiveOverlay::SessionPicker(sp) => render_session_picker_overlay(sp, area, buf, theme),
         ActiveOverlay::RewindPicker(picker) => render_picker_box(
             picker,
             area,
@@ -473,6 +535,50 @@ fn render_overlay_area(
     }
 }
 
+fn render_session_picker_overlay(
+    sp: &crate::popup::SessionPickerState,
+    area: Rect,
+    buf: &mut Buffer,
+    theme: &crate::theme::ThemePalette,
+) -> Option<(u16, u16)> {
+    let scope = if sp.picker.show_all {
+        "all"
+    } else {
+        "workspace"
+    };
+    let hint = if let Some((_, ref draft)) = sp.renaming {
+        format!(" Rename: {draft}_ · Enter save · Esc cancel ")
+    } else if let Some(sid) = sp.confirm_delete {
+        let s = sid.to_string();
+        format!(
+            " Delete {}? [y] confirm / [any] cancel ",
+            &s[..s.len().min(8)]
+        )
+    } else if let Some((ref msg, _)) = sp.status_msg {
+        format!(" {msg} · Tab:{scope} · Esc close ")
+    } else {
+        format!(" Tab:{scope} · Ctrl+R rename · Ctrl+E export · Ctrl+X delete · Esc close ")
+    };
+    render_picker_box(
+        &sp.picker,
+        area,
+        buf,
+        theme,
+        |s| {
+            let sid = s.id.to_string();
+            let short = &sid[..sid.len().min(8)];
+            let model_display = compact_model_display(&s.model, 24);
+            let label = s
+                .title
+                .clone()
+                .unwrap_or_else(|| format!("{short} ({model_display})"));
+            let meta = format!("{short} · {model_display} · {} entries", s.entry_count);
+            (label, meta, s.is_current)
+        },
+        &hint,
+    )
+}
+
 fn render_footer(state: &TuiState, area: Rect, buf: &mut Buffer) {
     let view = status_bar_view_from_state(state);
     render_status_bar(&state.status_bar, &view, area, buf, &state.theme);
@@ -481,4 +587,15 @@ fn render_footer(state: &TuiState, area: Rect, buf: &mut Buffer) {
 fn format_duration_tenths(duration_ms: u64) -> String {
     let tenths = duration_ms / 100;
     format!("{}.{}s", tenths / 10, tenths % 10)
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn format_bytes_compact(bytes: usize) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", (bytes as f64) / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", (bytes as f64) / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
 }

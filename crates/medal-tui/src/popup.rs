@@ -1,9 +1,8 @@
 //! 自动补全浮窗（`/` 命令、参数与异步 `@file` 模糊索引）、交互选择器、审批面板与 `Ctrl+O` 全屏查看器。
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ignore::WalkBuilder;
 use medal_core::RewindPoint;
 use medal_protocol::{CapabilityKind, SessionId, ToolCallId, TurnId};
@@ -16,18 +15,16 @@ use ratatui::widgets::Widget;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use crate::chrome::{render_box_bottom_hints, render_box_top};
+use crate::chrome::{render_box_bottom_hints, render_box_top, render_key_hint_spans};
 use crate::diff::build_edit_preview_diff;
-use crate::markdown::MarkdownRenderOptions;
 use crate::overlay_auth::AuthOverlayState;
 use crate::overlay_doctor::DoctorOverlayState;
 use crate::overlay_question::UserQuestionOverlayState;
 use crate::overlay_settings::SettingsOverlayState;
 use crate::overlay_statusbar::StatusBarOverlayState;
 use crate::theme::ThemePalette;
-use crate::transcript::{
-    TranscriptEntry, TranscriptLog, format_tool_header, render_entry_inspector_with_opts,
-};
+use crate::transcript::format_tool_header;
+pub use crate::viewer::{LiveTurnView, TranscriptViewerState, ViewerKeyOutcome};
 use crate::wrap::{
     display_width, strip_model_vendor, truncate_line_to_width, truncate_str_to_width, wrap_line,
 };
@@ -1103,7 +1100,7 @@ struct ApprovalPreviewCache {
     lines: Vec<Line<'static>>,
 }
 
-/// 审批内联覆盖层状态（支持并发工具多请求 FIFO 排队与拒绝理由输入）。
+/// 审批内联覆盖层状态（支持并发工具多请求 FIFO 排队、滚动预览、风险分级与鼠标交互）。
 #[derive(Debug, Clone, Default)]
 pub struct ApprovalOverlayState {
     /// 排队中的待审批请求。
@@ -1116,8 +1113,12 @@ pub struct ApprovalOverlayState {
     pub reason_input: String,
     /// 在覆盖其他浮窗弹出审批时，防止正在输入中的快捷键瞬间误确认的解锁 tick 阈值。
     pub hotkeys_armed_after_tick: u64,
-    // 当前页和末页由实际渲染尺寸决定（均从零开始）。
-    preview_pages: std::cell::Cell<(usize, usize)>,
+    /// 预览滚动顶行偏移（行数）。
+    preview_scroll: std::cell::Cell<usize>,
+    /// 最近一次渲染时的 `(总预览行数, 可视预览行数)`。
+    preview_meta: std::cell::Cell<(usize, usize)>,
+    /// 最近一次渲染的 4 个选项命中矩形（`0=once`, `1=session`, `2=auto-edit`, `3=deny`）。
+    last_option_rects: std::cell::Cell<[Rect; 4]>,
     preview_cache: std::cell::RefCell<Option<ApprovalPreviewCache>>,
 }
 
@@ -1134,19 +1135,55 @@ impl ApprovalOverlayState {
         self.editing_reason = false;
         self.reason_input.clear();
         self.hotkeys_armed_after_tick = 0;
-        self.preview_pages.set((0, 0));
+        self.preview_scroll.set(0);
+        self.preview_meta.set((0, 0));
+        self.last_option_rects.set([Rect::ZERO; 4]);
         *self.preview_cache.borrow_mut() = None;
         item
     }
 
     pub(crate) fn page_preview(&self, forward: bool) {
-        let (page, last) = self.preview_pages.get();
+        let (total, visible) = self.preview_meta.get();
+        let step = visible.max(1);
+        let max_s = total.saturating_sub(visible);
+        let cur = self.preview_scroll.get().min(max_s);
         let next = if forward {
-            page.saturating_add(1).min(last)
+            cur.saturating_add(step).min(max_s)
         } else {
-            page.saturating_sub(1)
+            cur.saturating_sub(step)
         };
-        self.preview_pages.set((next, last));
+        self.preview_scroll.set(next);
+    }
+
+    pub(crate) fn scroll_preview(&self, delta: isize) -> bool {
+        let (total, visible) = self.preview_meta.get();
+        if visible == 0 || total <= visible {
+            return false;
+        }
+        let max_s = total.saturating_sub(visible);
+        let cur = self.preview_scroll.get().min(max_s);
+        let next = if delta >= 0 {
+            cur.saturating_add(delta.unsigned_abs()).min(max_s)
+        } else {
+            cur.saturating_sub(delta.unsigned_abs())
+        };
+        if next == cur {
+            return false;
+        }
+        self.preview_scroll.set(next);
+        true
+    }
+
+    pub(crate) fn hit_test_option(&self, col: u16, row: u16) -> Option<usize> {
+        let rects = self.last_option_rects.get();
+        rects.iter().position(|r| {
+            r.width > 0
+                && r.height > 0
+                && col >= r.x
+                && col < r.x.saturating_add(r.width)
+                && row >= r.y
+                && row < r.y.saturating_add(r.height)
+        })
     }
 
     fn ensure_preview_cache(&self, req: &PendingApproval, width: u16, theme: &ThemePalette) {
@@ -1166,59 +1203,43 @@ impl ApprovalOverlayState {
         });
     }
 
-    fn append_cached_preview(
-        &self,
-        req: &PendingApproval,
-        width: u16,
-        theme: &ThemePalette,
-        avail_preview: usize,
-        body: &mut Vec<Line<'static>>,
-    ) -> (usize, usize) {
-        if avail_preview == 0 {
-            self.preview_pages.set((0, 0));
-            return (0, 0);
-        }
-        self.ensure_preview_cache(req, width, theme);
-        let cache = self.preview_cache.borrow();
-        let preview = cache.as_ref().map_or(&[][..], |c| c.lines.as_slice());
-        let last = preview.len().saturating_sub(1) / avail_preview;
-        let page = self.preview_pages.get().0.min(last);
-        self.preview_pages.set((page, last));
-        body.extend(
-            preview
-                .iter()
-                .skip(page * avail_preview)
-                .take(avail_preview)
-                .cloned(),
-        );
-        (page, last)
-    }
-
     /// 返回队首待审请求只读引用。
     pub fn front(&self) -> Option<&PendingApproval> {
         self.queue.front()
     }
 
-    /// 审批卡片所需渲染高度。
+    /// 审批卡片所需渲染高度（大屏优先展示纵向选项说明与充裕预览，矮终端优雅降级且严格不超 `max_height`）。
     pub fn desired_height(&self, width: u16, max_height: u16, theme: &ThemePalette) -> u16 {
         let Some(req) = self.front() else {
             return 0;
         };
+        if max_height == 0 {
+            return 0;
+        }
         self.ensure_preview_cache(req, width, theme);
-        let preview_lines = self
+        let raw_preview = self
             .preview_cache
             .borrow()
             .as_ref()
-            .map_or(0, |c| c.lines.len())
-            .min(6);
-        let extra_reason = usize::from(self.editing_reason);
-        // 上边框 + 标题 + 原因 + 预览 + 选项栏 + 下边框 = 5 + preview + reason
-        let total = 5usize
-            .saturating_add(preview_lines)
-            .saturating_add(extra_reason);
+            .map_or(0, |c| c.lines.len());
+        if !self.editing_reason && max_height >= 11 {
+            if raw_preview == 0 {
+                // 顶栏(1) + 摘要(1) + 4个纵向选项(4) + 底提示(1) = 7
+                return 7u16.min(max_height);
+            }
+            // 顶栏(1) + 摘要(1) + 预览顶线(1) + 预览(<=10) + 预览底线(1) + 4个纵向选项(4) + 底提示(1)
+            let total = 9usize.saturating_add(raw_preview.min(10));
+            return u16::try_from(total)
+                .unwrap_or(max_height)
+                .clamp(11, max_height);
+        }
+        let preview_lines = raw_preview.min(6);
+        let chrome = if self.editing_reason { 6usize } else { 4usize };
+        let total = chrome.saturating_add(preview_lines);
+        let min_h = 7u16.min(max_height);
         u16::try_from(total)
             .unwrap_or(max_height)
-            .clamp(7, max_height.max(7))
+            .clamp(min_h, max_height)
     }
 
     /// 渲染审批卡片并返回（当输入拒绝理由时）硬件光标相对坐标。
@@ -1229,132 +1250,401 @@ impl ApprovalOverlayState {
         theme: &ThemePalette,
         read_only: bool,
     ) -> Option<(u16, u16)> {
+        self.render_with_lock(area, buf, theme, read_only, false)
+    }
+
+    /// 渲染审批卡片并展示热键安全解锁保护提示。
+    pub fn render_with_lock(
+        &self,
+        area: Rect,
+        buf: &mut Buffer,
+        theme: &ThemePalette,
+        read_only: bool,
+        hotkeys_locked: bool,
+    ) -> Option<(u16, u16)> {
         let req = self.front()?;
+        self.last_option_rects.set([Rect::ZERO; 4]);
         if area.width < 16 || area.height < 3 {
             return None;
         }
         if area.height < 6 {
+            self.preview_meta.set((0, 0));
             render_compact_approval(req, area, buf, theme, read_only);
             return None;
         }
-        let box_w = usize::from(area.width);
-        let inner_w = box_w.saturating_sub(4);
-        let queue_badge = if self.queue.len() > 1 {
-            format!(" (1/{}) ", self.queue.len())
-        } else {
-            " ".to_owned()
-        };
-        let title = truncate_str_to_width(
-            &format!(" Approval Required{queue_badge}"),
-            box_w.saturating_sub(2),
-        );
-        let fill = box_w
-            .saturating_sub(2)
-            .saturating_sub(display_width(&title));
-        Line::from(vec![
-            Span::styled("╭", theme.warn),
-            Span::styled(title, theme.warn),
-            Span::styled("─".repeat(fill), theme.warn),
-            Span::styled("╮", theme.warn),
-        ])
-        .render(Rect::new(area.x, area.y, area.width, 1), buf);
 
-        let mut body: Vec<Line<'static>> = Vec::new();
-        let header = escape_untrusted_text(&format_tool_header(&req.tool_name, Some(&req.input)));
-        body.push(Line::from(vec![
-            Span::styled(header, theme.bold),
-            Span::styled(format!("  [{:?}]", req.capability), theme.dim),
-        ]));
-        body.push(Line::from(Span::styled(
-            escape_untrusted_text(&req.reason),
-            theme.dim,
-        )));
+        let risk_style = approval_risk_style(req, theme);
+        let rail = Span::styled("▎ ", risk_style);
+        let inner_w = usize::from(area.width).saturating_sub(2);
+        self.ensure_preview_cache(req, area.width, theme);
+        let preview_empty = self
+            .preview_cache
+            .borrow()
+            .as_ref()
+            .is_none_or(|c| c.lines.is_empty());
+        let vertical_opts =
+            !self.editing_reason && (area.height >= 11 || (preview_empty && area.height >= 7));
 
-        let visible_body = usize::from(
-            area.height
-                .saturating_sub(3 + u16::from(self.editing_reason)),
-        );
-        let avail_preview = visible_body.saturating_sub(body.len());
-        let (page, last) =
-            self.append_cached_preview(req, area.width, theme, avail_preview, &mut body);
-        render_approval_body(&body, visible_body, area, inner_w, buf, theme);
-
-        let cursor_pos = self.editing_reason.then(|| {
-            let ry = area.y.saturating_add(area.height.saturating_sub(3));
-            render_deny_reason_row(
-                &self.reason_input,
-                Rect::new(area.x, ry, area.width, 1),
-                buf,
-                theme,
-                inner_w,
-            )
-        });
-
-        let opt_y = area.y.saturating_add(area.height.saturating_sub(2));
-        let session_enabled = req.session_approval_decision().is_some();
-        let session_scope = req.session_scope_pattern();
-        render_approval_options_row(
-            self.selected,
-            read_only,
-            session_enabled,
-            session_scope.as_deref(),
-            Rect::new(area.x, opt_y, area.width, 1),
+        // 1. 顶栏：风险图标 + 队列进度 + 能力/联网徽标
+        render_approval_header_row(
+            req,
+            self.queue.len(),
+            hotkeys_locked,
+            Rect::new(area.x, area.y, area.width, 1),
+            inner_w,
+            &rail,
+            risk_style,
             buf,
             theme,
-            inner_w,
         );
 
-        let bottom_y = area.y.saturating_add(area.height.saturating_sub(1));
-        let hint = if last > 0 {
-            truncate_str_to_width(
-                &format!(" {}/{} PgUp/PgDn ", page + 1, last + 1),
-                box_w.saturating_sub(2),
-            )
+        // 2. 目标摘要与原因行
+        render_approval_target_row(
+            req,
+            Rect::new(area.x, area.y.saturating_add(1), area.width, 1),
+            inner_w,
+            &rail,
+            buf,
+            theme,
+        );
+
+        let (opts_rows, footer_rows, reason_rows) = if self.editing_reason {
+            (1u16, 1u16, 2u16)
+        } else if vertical_opts {
+            (4u16, 1u16, 0u16)
         } else {
-            String::new()
+            (1u16, 1u16, 0u16)
         };
-        let fill = "─".repeat(box_w.saturating_sub(2).saturating_sub(display_width(&hint)));
-        Line::from(Span::styled(format!("╰{hint}{fill}╯"), theme.warn))
-            .render(Rect::new(area.x, bottom_y, area.width, 1), buf);
+        let fixed_chrome = 2u16
+            .saturating_add(opts_rows)
+            .saturating_add(footer_rows)
+            .saturating_add(reason_rows);
+        let raw_middle = usize::from(area.height.saturating_sub(fixed_chrome));
+
+        // 大屏且有充裕中间区时绘制上下柔和细分隔线；矮终端不浪费行高
+        let use_hairlines = vertical_opts && raw_middle >= 3;
+        let avail_preview = if use_hairlines {
+            raw_middle.saturating_sub(2)
+        } else {
+            raw_middle
+        };
+
+        // 3. 预览滚动区
+        let (preview_total, preview_start, preview_end) = self.render_preview_section(
+            req,
+            area,
+            inner_w,
+            &rail,
+            use_hairlines,
+            avail_preview,
+            buf,
+            theme,
+        );
+
+        // 4. 可选拒绝理由输入行与操作选项区
+        let (cursor_pos, opt_rects) = self.render_action_section(
+            req,
+            area,
+            inner_w,
+            &rail,
+            vertical_opts,
+            opts_rows,
+            footer_rows,
+            reason_rows,
+            read_only,
+            buf,
+            theme,
+        );
+        self.last_option_rects.set(opt_rects);
+
+        // 5. 底部快捷键提示行（超屏预览时显式展示页/行位置与 PgUp/PgDn）
+        let bottom_y = area.y.saturating_add(area.height.saturating_sub(1));
+        render_approval_footer_row(
+            Rect::new(area.x, bottom_y, area.width, 1),
+            self.editing_reason,
+            preview_total,
+            preview_start,
+            preview_end,
+            buf,
+            theme,
+        );
 
         cursor_pos
     }
+
+    #[expect(clippy::too_many_arguments, reason = "internal approval action helper")]
+    fn render_action_section(
+        &self,
+        req: &PendingApproval,
+        area: Rect,
+        inner_w: usize,
+        rail: &Span<'static>,
+        vertical_opts: bool,
+        opts_rows: u16,
+        footer_rows: u16,
+        reason_rows: u16,
+        read_only: bool,
+        buf: &mut Buffer,
+        theme: &ThemePalette,
+    ) -> (Option<(u16, u16)>, [Rect; 4]) {
+        let session_enabled = req.session_approval_decision().is_some();
+        let session_scope = req.session_scope_pattern();
+        let mut cur_y = area
+            .y
+            .saturating_add(area.height)
+            .saturating_sub(footer_rows)
+            .saturating_sub(opts_rows)
+            .saturating_sub(reason_rows);
+        let cursor_pos = self.editing_reason.then(|| {
+            render_approval_hairline(
+                Rect::new(area.x, cur_y, area.width, 1),
+                inner_w,
+                rail,
+                "",
+                buf,
+                theme,
+            );
+            cur_y = cur_y.saturating_add(1);
+            let pos = render_deny_reason_row(
+                &self.reason_input,
+                Rect::new(area.x, cur_y, area.width, 1),
+                inner_w,
+                rail,
+                buf,
+                theme,
+            );
+            cur_y = cur_y.saturating_add(1);
+            pos
+        });
+        let opt_rects = if vertical_opts {
+            render_approval_options_vertical(
+                self.selected,
+                read_only,
+                session_enabled,
+                session_scope.as_deref(),
+                Rect::new(area.x, cur_y, area.width, opts_rows),
+                inner_w,
+                rail,
+                buf,
+                theme,
+            )
+        } else {
+            render_approval_options_row(
+                self.selected,
+                read_only,
+                session_enabled,
+                session_scope.as_deref(),
+                Rect::new(area.x, cur_y, area.width, 1),
+                inner_w,
+                rail,
+                buf,
+                theme,
+            )
+        };
+        (cursor_pos, opt_rects)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal approval preview helper"
+    )]
+    fn render_preview_section(
+        &self,
+        req: &PendingApproval,
+        area: Rect,
+        inner_w: usize,
+        rail: &Span<'static>,
+        use_hairlines: bool,
+        avail_preview: usize,
+        buf: &mut Buffer,
+        theme: &ThemePalette,
+    ) -> (usize, usize, usize) {
+        if avail_preview == 0 {
+            self.preview_meta.set((0, 0));
+            return (0, 0, 0);
+        }
+        self.ensure_preview_cache(req, area.width, theme);
+        let cache = self.preview_cache.borrow();
+        let preview = cache.as_ref().map_or(&[][..], |c| c.lines.as_slice());
+        let total = preview.len();
+        let max_s = total.saturating_sub(avail_preview);
+        let start = self.preview_scroll.get().min(max_s);
+        self.preview_scroll.set(start);
+        self.preview_meta.set((total, avail_preview));
+        let end = start.saturating_add(avail_preview).min(total);
+
+        let mut cur_y = area.y.saturating_add(2);
+        if use_hairlines {
+            let badge = if total > avail_preview {
+                format!(" {}-{}/{} ", start + 1, end, total)
+            } else {
+                String::new()
+            };
+            render_approval_hairline(
+                Rect::new(area.x, cur_y, area.width, 1),
+                inner_w,
+                rail,
+                &badge,
+                buf,
+                theme,
+            );
+            cur_y = cur_y.saturating_add(1);
+        }
+        for row in 0..avail_preview {
+            let y = cur_y.saturating_add(u16::try_from(row).unwrap_or(0));
+            render_approval_preview_row(
+                Rect::new(area.x, y, area.width, 1),
+                inner_w,
+                rail,
+                preview.get(start + row),
+                buf,
+                theme,
+            );
+        }
+        if use_hairlines {
+            let bot_sep_y = cur_y.saturating_add(u16::try_from(avail_preview).unwrap_or(0));
+            render_approval_hairline(
+                Rect::new(area.x, bot_sep_y, area.width, 1),
+                inner_w,
+                rail,
+                "",
+                buf,
+                theme,
+            );
+        }
+        (total, start, end)
+    }
 }
 
-fn render_approval_body(
-    body: &[Line<'static>],
-    visible_body: usize,
-    area: Rect,
+fn approval_risk_style(req: &PendingApproval, theme: &ThemePalette) -> Style {
+    let allow_net = req
+        .input
+        .get("allow_network")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if allow_net || matches!(req.capability, CapabilityKind::Network) {
+        theme.error
+    } else if matches!(req.capability, CapabilityKind::ProcessExec) {
+        theme.warn
+    } else {
+        theme.info
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "internal approval header helper")]
+fn render_approval_header_row(
+    req: &PendingApproval,
+    queue_len: usize,
+    hotkeys_locked: bool,
+    row_rect: Rect,
     inner_w: usize,
+    rail: &Span<'static>,
+    risk_style: Style,
     buf: &mut Buffer,
     theme: &ThemePalette,
 ) {
-    for row in 0..visible_body {
-        let y = area
-            .y
-            .saturating_add(1)
-            .saturating_add(u16::try_from(row).unwrap_or(0));
-        let mut spans = vec![Span::styled("│ ", theme.warn)];
-        let mut line_w = 0usize;
-        if let Some(line) = body.get(row) {
-            let clipped = crate::wrap::truncate_line_to_width(
-                line,
-                u16::try_from(inner_w).unwrap_or(u16::MAX),
-            );
-            line_w = clipped
-                .spans
-                .iter()
-                .map(|s| display_width(s.content.as_ref()))
-                .sum();
-            spans.extend(clipped.spans);
-        }
-        let pad = inner_w.saturating_sub(line_w);
-        if pad > 0 {
-            spans.push(Span::raw(" ".repeat(pad)));
-        }
-        spans.push(Span::styled(" │", theme.warn));
-        Line::from(spans).render(Rect::new(area.x, y, area.width, 1), buf);
+    let queue_badge = if queue_len > 1 {
+        format!(" (1/{queue_len})")
+    } else {
+        String::new()
+    };
+    let allow_net = req
+        .input
+        .get("allow_network")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let cap_label = if hotkeys_locked {
+        format!("{:?} · unlocking…", req.capability)
+    } else if allow_net {
+        format!("{:?} · NET", req.capability)
+    } else {
+        format!("{:?}", req.capability)
+    };
+    let cap_w = display_width(&cap_label);
+    let title = format!("⚠ Approval Required{queue_badge}");
+    let title_budget = inner_w.saturating_sub(cap_w.saturating_add(2)).max(12);
+    let clipped_title = truncate_str_to_width(&title, title_budget);
+    let used = display_width(&clipped_title);
+    let mut spans = vec![rail.clone(), Span::styled(clipped_title, risk_style)];
+    if used.saturating_add(cap_w).saturating_add(1) <= inner_w {
+        let gap = inner_w.saturating_sub(used).saturating_sub(cap_w);
+        spans.push(Span::raw(" ".repeat(gap)));
+        spans.push(Span::styled(
+            cap_label,
+            if allow_net { theme.error } else { theme.dim },
+        ));
     }
+    Line::from(spans).render(row_rect, buf);
+}
+
+fn render_approval_target_row(
+    req: &PendingApproval,
+    row_rect: Rect,
+    inner_w: usize,
+    rail: &Span<'static>,
+    buf: &mut Buffer,
+    theme: &ThemePalette,
+) {
+    let header = escape_untrusted_text(&format_tool_header(&req.tool_name, Some(&req.input)));
+    let reason = escape_untrusted_text(&req.reason);
+    let mut content_spans = Vec::new();
+    if let Some((verb, rest)) = header.split_once('(') {
+        content_spans.push(Span::styled(verb.to_owned(), theme.accent));
+        content_spans.push(Span::styled(format!("({rest}"), theme.bold));
+    } else {
+        content_spans.push(Span::styled(header, theme.bold));
+    }
+    if !reason.trim().is_empty() {
+        content_spans.push(Span::styled(format!("  {reason}"), theme.dim));
+    }
+    let clipped = truncate_line_to_width(
+        &Line::from(content_spans),
+        u16::try_from(inner_w).unwrap_or(u16::MAX),
+    );
+    let mut spans = vec![rail.clone()];
+    spans.extend(clipped.spans);
+    Line::from(spans).render(row_rect, buf);
+}
+
+fn render_approval_hairline(
+    row_rect: Rect,
+    inner_w: usize,
+    rail: &Span<'static>,
+    badge: &str,
+    buf: &mut Buffer,
+    theme: &ThemePalette,
+) {
+    let bw = display_width(badge);
+    let left_len = inner_w.saturating_sub(bw).saturating_sub(3);
+    let right_len = inner_w.saturating_sub(left_len).saturating_sub(bw);
+    let mut spans = vec![
+        rail.clone(),
+        Span::styled("─".repeat(left_len), theme.divider),
+    ];
+    if !badge.is_empty() {
+        spans.push(Span::styled(badge.to_owned(), theme.dim));
+    }
+    if right_len > 0 {
+        spans.push(Span::styled("─".repeat(right_len), theme.divider));
+    }
+    Line::from(spans).render(row_rect, buf);
+}
+
+fn render_approval_preview_row(
+    row_rect: Rect,
+    inner_w: usize,
+    rail: &Span<'static>,
+    line_opt: Option<&Line<'static>>,
+    buf: &mut Buffer,
+    theme: &ThemePalette,
+) {
+    let mut spans = vec![rail.clone(), Span::styled("│ ", theme.divider)];
+    let content_w = inner_w.saturating_sub(2);
+    if let Some(line) = line_opt {
+        let clipped = truncate_line_to_width(line, u16::try_from(content_w).unwrap_or(u16::MAX));
+        spans.extend(clipped.spans);
+    }
+    Line::from(spans).render(row_rect, buf);
 }
 
 fn render_compact_approval(
@@ -1366,13 +1656,13 @@ fn render_compact_approval(
 ) {
     let w = usize::from(area.width);
     let header = escape_untrusted_text(&format_tool_header(&req.tool_name, Some(&req.input)));
-    let row0 = truncate_str_to_width(&format!(" Approval Required: {header}"), w);
+    let row0 = truncate_str_to_width(&format!("▎ ⚠ Approval Required: {header}"), w);
     Line::from(Span::styled(row0, theme.warn))
         .render(Rect::new(area.x, area.y, area.width, 1), buf);
     let actions = if read_only {
-        " [y] once  [s] session  [n] deny "
+        "  [y] once  [s] session  [n] deny "
     } else {
-        " [y] once  [s] sess  [e] auto  [n] deny "
+        "  [y] once  [s] sess  [e] auto  [n] deny "
     };
     Line::from(Span::styled(truncate_str_to_width(actions, w), theme.bold)).render(
         Rect::new(area.x, area.y.saturating_add(1), area.width, 1),
@@ -1383,40 +1673,145 @@ fn render_compact_approval(
 fn render_deny_reason_row(
     reason: &str,
     row_rect: Rect,
+    inner_w: usize,
+    rail: &Span<'static>,
     buf: &mut Buffer,
     theme: &ThemePalette,
-    inner_w: usize,
 ) -> (u16, u16) {
-    let prompt = format!("Deny reason: {reason}");
-    let clipped = truncate_str_to_width(&prompt, inner_w);
-    let pad = inner_w.saturating_sub(display_width(&clipped));
+    let prefix = "Deny reason › ";
+    let clipped_val = truncate_str_to_width(reason, inner_w.saturating_sub(display_width(prefix)));
+    let pad = inner_w
+        .saturating_sub(display_width(prefix))
+        .saturating_sub(display_width(&clipped_val));
     Line::from(vec![
-        Span::styled("│ ", theme.warn),
-        Span::styled(clipped.clone(), theme.error),
+        rail.clone(),
+        Span::styled(prefix, theme.error),
+        Span::styled(clipped_val.clone(), theme.normal),
         Span::raw(" ".repeat(pad)),
-        Span::styled(" │", theme.warn),
     ])
     .render(row_rect, buf);
     let cx = row_rect
         .x
         .saturating_add(2)
-        .saturating_add(u16::try_from(display_width(&clipped)).unwrap_or(0));
+        .saturating_add(u16::try_from(display_width(prefix)).unwrap_or(0))
+        .saturating_add(u16::try_from(display_width(&clipped_val)).unwrap_or(0));
     (cx, row_rect.y)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal vertical options renderer"
+)]
+fn render_approval_options_vertical(
+    selected: usize,
+    read_only: bool,
+    session_enabled: bool,
+    session_scope: Option<&str>,
+    rect: Rect,
+    inner_w: usize,
+    rail: &Span<'static>,
+    buf: &mut Buffer,
+    theme: &ThemePalette,
+) -> [Rect; 4] {
+    let session_desc = if !session_enabled {
+        "Unavailable for compound/network shell".to_owned()
+    } else if let Some(scope) = session_scope {
+        format!(
+            "Approve \"{}\" in this session",
+            truncate_str_to_width(scope, 28)
+        )
+    } else {
+        "Approve this tool for the rest of the session".to_owned()
+    };
+    let auto_desc = if read_only {
+        "Locked by --sandbox read-only"
+    } else {
+        "Approve & auto-allow workspace file edits"
+    };
+    let rows_data: [(&str, &str, &str, bool); 4] = [
+        ("[y]", "Allow once", "Run this tool call once", true),
+        ("[s]", "Allow for session", &session_desc, session_enabled),
+        ("[e]", "Auto-Edit mode", auto_desc, !read_only),
+        ("[n]", "Deny", "Reject call (press r to add reason)", true),
+    ];
+
+    let mut rects = [Rect::ZERO; 4];
+    for (idx, (keycap, label, desc, enabled)) in rows_data.iter().enumerate() {
+        let y = rect.y.saturating_add(u16::try_from(idx).unwrap_or(0));
+        let row_r = Rect::new(rect.x, y, rect.width, 1);
+        rects[idx] = row_r;
+
+        let is_sel = idx == selected;
+        let marker = if is_sel { "▸ " } else { "  " };
+        let key_style = if !enabled {
+            theme.dim
+        } else if is_sel {
+            theme.selection
+        } else {
+            theme.key_hint
+        };
+        let label_style = if !enabled {
+            theme.dim
+        } else if is_sel {
+            theme.selection
+        } else {
+            theme.normal
+        };
+        let desc_style = if is_sel && *enabled {
+            theme.selection
+        } else {
+            theme.dim
+        };
+
+        let left_text = format!("{marker}{keycap} {label}");
+        let left_col_w = 24usize.min(inner_w / 2).max(display_width(&left_text));
+        let pad_mid = left_col_w
+            .saturating_sub(display_width(&left_text))
+            .saturating_add(2);
+        let desc_budget = inner_w
+            .saturating_sub(display_width(&left_text))
+            .saturating_sub(pad_mid);
+        let clipped_desc = truncate_str_to_width(desc, desc_budget);
+        let used = display_width(&left_text)
+            .saturating_add(pad_mid)
+            .saturating_add(display_width(&clipped_desc));
+        let pad_end = inner_w.saturating_sub(used);
+
+        let mut spans = vec![
+            rail.clone(),
+            Span::styled(marker, label_style),
+            Span::styled((*keycap).to_owned(), key_style),
+            Span::styled(format!(" {label}"), label_style),
+            Span::styled(" ".repeat(pad_mid), label_style),
+        ];
+        if desc_budget > 0 {
+            spans.push(Span::styled(clipped_desc, desc_style));
+        }
+        if pad_end > 0 {
+            spans.push(Span::styled(" ".repeat(pad_end), label_style));
+        }
+        truncate_line_to_width(&Line::from(spans), rect.width).render(row_r, buf);
+    }
+    rects
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal horizontal options renderer"
+)]
 fn render_approval_options_row(
     selected: usize,
     read_only: bool,
     session_enabled: bool,
     session_scope: Option<&str>,
     row_rect: Rect,
+    inner_w: usize,
+    rail: &Span<'static>,
     buf: &mut Buffer,
     theme: &ThemePalette,
-    inner_w: usize,
-) {
+) -> [Rect; 4] {
     let scoped_session_label = session_scope.map(|scope| {
-        let short = truncate_str_to_width(scope, 24);
+        let short = truncate_str_to_width(scope, 22);
         format!("[s] Session ({short})")
     });
     let full_session_label = scoped_session_label.as_deref().unwrap_or("[s] Session");
@@ -1449,11 +1844,22 @@ fn render_approval_options_row(
         (mini_options, " ")
     };
 
+    let mut rects = [Rect::ZERO; 4];
+    let max_x = row_rect.x.saturating_add(row_rect.width);
+    let mut cursor_x = row_rect.x.saturating_add(2);
+    let sep_w = u16::try_from(display_width(sep)).unwrap_or(1);
     let mut inner_spans = Vec::new();
     for (idx, (label, enabled)) in options.iter().enumerate() {
         if idx > 0 {
             inner_spans.push(Span::raw(sep));
+            cursor_x = cursor_x.saturating_add(sep_w);
         }
+        let w = u16::try_from(display_width(label)).unwrap_or(0);
+        if cursor_x < max_x {
+            let clipped_w = w.min(max_x.saturating_sub(cursor_x));
+            rects[idx] = Rect::new(cursor_x, row_rect.y, clipped_w, 1);
+        }
+        cursor_x = cursor_x.saturating_add(w);
         let style = if !enabled {
             theme.dim
         } else if idx == selected {
@@ -1467,19 +1873,35 @@ fn render_approval_options_row(
         &Line::from(inner_spans),
         u16::try_from(inner_w).unwrap_or(u16::MAX),
     );
-    let used: usize = inner_line
-        .spans
-        .iter()
-        .map(|s| display_width(s.content.as_ref()))
-        .sum();
-    let mut opt_spans = vec![Span::styled("│ ", theme.warn)];
+    let mut opt_spans = vec![rail.clone()];
     opt_spans.extend(inner_line.spans);
-    let pad = inner_w.saturating_sub(used);
-    if pad > 0 {
-        opt_spans.push(Span::raw(" ".repeat(pad)));
-    }
-    opt_spans.push(Span::styled(" │", theme.warn));
     Line::from(opt_spans).render(row_rect, buf);
+    rects
+}
+
+fn render_approval_footer_row(
+    row_rect: Rect,
+    editing_reason: bool,
+    preview_total: usize,
+    preview_start: usize,
+    preview_end: usize,
+    buf: &mut Buffer,
+    theme: &ThemePalette,
+) {
+    let has_more = preview_total > 0 && (preview_start > 0 || preview_end < preview_total);
+    let range_str;
+    let mut hints: Vec<(&str, &str)> = Vec::new();
+    if has_more {
+        range_str = format!("{}-{}/{preview_total}", preview_start + 1, preview_end);
+        hints.push(("PgUp/PgDn", range_str.as_str()));
+    }
+    if editing_reason {
+        hints.extend([("Enter", "deny"), ("Esc", "back")]);
+    } else {
+        hints.extend([("↑/↓", "move"), ("Enter", "confirm"), ("r", "reason")]);
+    }
+    let spans = render_key_hint_spans(&hints, theme, usize::from(row_rect.width));
+    Line::from(spans).render(row_rect, buf);
 }
 
 fn is_untrusted_terminal_char(ch: char) -> bool {
@@ -2325,7 +2747,7 @@ pub fn render_help_overlay(
 
     let mut rows = vec![
         "Enter submit / steer  |  Alt+Enter queue / newline  |  Shift+Enter newline".to_owned(),
-        "Shift+Tab mode  |  Ctrl+P models  |  Ctrl+T thinking  |  Ctrl+O full transcript"
+        "Shift+Tab mode  |  Ctrl+P models  |  Ctrl+T thinking  |  Ctrl+O inspect / click expand"
             .to_owned(),
         "Esc cancel/close  |  Esc Esc rewind  |  /login keys  |  /settings prefs  |  /doctor fix"
             .to_owned(),
@@ -2393,360 +2815,11 @@ pub fn render_help_overlay(
     );
 }
 
-/// `Ctrl+O` 全屏 Alternate Screen 详情与历史浏览器状态。
-#[derive(Debug, Clone, Default)]
-pub struct TranscriptViewerState {
-    /// 顶行滚动行号。
-    pub scroll: usize,
-    /// 当前焦点所在的条目索引（用于展开/折叠思考块与工具详细输出）。
-    pub focused_entry: usize,
-    /// 已展开查看完整内容的条目集合。
-    pub expanded: BTreeSet<usize>,
-    /// 全局默认展开开关 (`E`)。
-    pub expand_all: bool,
-    /// 是否激活 `/` 搜索输入框。
-    pub searching: bool,
-    /// 搜索关键字。
-    pub search_query: String,
-    /// 搜索命中的全局渲染行号列表。
-    pub search_matches: Vec<usize>,
-    /// 当前跳到的匹配下标。
-    pub current_match: usize,
-    /// 上次渲染时每个条目的起始行号（供 `Tab` / `BackTab` 精准跳转）。
-    entry_start_lines: Vec<usize>,
-    /// 搜索回车后等待在下次渲染时跳转到首个匹配行。
-    pending_jump_to_match: bool,
-}
-
-impl TranscriptViewerState {
-    /// 打开全屏查看器并定位到最新一条可展开条目。
-    pub fn open(&mut self, entries: &[TranscriptEntry]) {
-        self.focused_entry = entries
-            .iter()
-            .rposition(TranscriptEntry::is_expandable)
-            .unwrap_or_else(|| entries.len().saturating_sub(1));
-        self.scroll = usize::MAX / 2;
-        self.searching = false;
-        self.pending_jump_to_match = false;
-    }
-
-    fn toggle_focused_entry(&mut self) {
-        if !self.expanded.remove(&self.focused_entry) {
-            self.expanded.insert(self.focused_entry);
-        }
-    }
-
-    fn jump_expandable(&mut self, entries: &[TranscriptEntry], forward: bool) {
-        if entries.is_empty() {
-            return;
-        }
-        let target = if forward {
-            ((self.focused_entry + 1)..entries.len())
-                .find(|&idx| entries[idx].is_expandable())
-                .or_else(|| (0..entries.len()).find(|&idx| entries[idx].is_expandable()))
-        } else {
-            (0..self.focused_entry)
-                .rfind(|&idx| entries[idx].is_expandable())
-                .or_else(|| (0..entries.len()).rfind(|&idx| entries[idx].is_expandable()))
-        };
-        if let Some(idx) = target {
-            self.focused_entry = idx;
-            if let Some(&line_y) = self.entry_start_lines.get(idx) {
-                self.scroll = line_y;
-            }
-        }
-    }
-
-    /// 处理全屏查看器下的按键，返回 `false` 表示应退出 Alt-Screen 回到 Inline 视图。
-    pub fn handle_key(
-        &mut self,
-        key: KeyEvent,
-        transcript: &TranscriptLog,
-        screen_height: u16,
-    ) -> bool {
-        if self.searching {
-            return self.handle_search_key(key);
-        }
-
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let entries = transcript.entries();
-        let page = usize::from(screen_height.saturating_sub(4).max(4));
-
-        match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => return false,
-            KeyCode::Char('o') if ctrl => return false,
-            KeyCode::Char('/') => {
-                self.searching = true;
-                self.search_query.clear();
-                self.search_matches.clear();
-                self.current_match = 0;
-                self.pending_jump_to_match = false;
-            }
-            KeyCode::Char('e' | ' ') | KeyCode::Enter => self.toggle_focused_entry(),
-            KeyCode::Char('E') => {
-                self.expand_all = !self.expand_all;
-                if self.expand_all {
-                    for (idx, e) in entries.iter().enumerate() {
-                        if e.is_expandable() {
-                            self.expanded.insert(idx);
-                        }
-                    }
-                } else {
-                    self.expanded.clear();
-                }
-            }
-            KeyCode::Tab | KeyCode::Char(']') => self.jump_expandable(entries, true),
-            KeyCode::BackTab | KeyCode::Char('[') => self.jump_expandable(entries, false),
-            KeyCode::Down | KeyCode::Char('j') => self.scroll = self.scroll.saturating_add(1),
-            KeyCode::Up | KeyCode::Char('k') => self.scroll = self.scroll.saturating_sub(1),
-            KeyCode::PageDown => self.scroll = self.scroll.saturating_add(page),
-            KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(page),
-            KeyCode::Char('g') | KeyCode::Home => self.scroll = 0,
-            KeyCode::Char('G') | KeyCode::End => self.scroll = usize::MAX / 2,
-            KeyCode::Char('n') if !self.search_matches.is_empty() => {
-                let len = self.search_matches.len();
-                let cur = self.current_match.min(len - 1);
-                self.current_match = (cur + 1) % len;
-                if let Some(&line_y) = self.search_matches.get(self.current_match) {
-                    self.scroll = line_y;
-                }
-            }
-            KeyCode::Char('N') if !self.search_matches.is_empty() => {
-                let len = self.search_matches.len();
-                let cur = self.current_match.min(len);
-                self.current_match = cur.checked_sub(1).unwrap_or(len - 1);
-                if let Some(&line_y) = self.search_matches.get(self.current_match) {
-                    self.scroll = line_y;
-                }
-            }
-            _ => {}
-        }
-        true
-    }
-
-    fn handle_search_key(&mut self, key: KeyEvent) -> bool {
-        match key.code {
-            KeyCode::Esc => self.searching = false,
-            KeyCode::Enter => {
-                self.searching = false;
-                self.current_match = 0;
-                self.pending_jump_to_match = true;
-            }
-            KeyCode::Backspace => {
-                self.search_query.pop();
-                self.current_match = 0;
-            }
-            KeyCode::Char(c)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                self.search_query.push(c);
-                self.current_match = 0;
-            }
-            _ => {}
-        }
-        true
-    }
-
-    /// 渲染全屏 Transcript 与展开详情视图（并返回搜索框硬件光标坐标）。
-    pub fn render(
-        &mut self,
-        area: Rect,
-        buf: &mut Buffer,
-        transcript: &TranscriptLog,
-        theme: &ThemePalette,
-    ) -> Option<(u16, u16)> {
-        self.render_with_opts(
-            area,
-            buf,
-            transcript,
-            theme,
-            MarkdownRenderOptions::default(),
-        )
-    }
-
-    /// 按指定 Markdown 选项渲染全屏 Transcript 与展开详情视图。
-    pub fn render_with_opts(
-        &mut self,
-        area: Rect,
-        buf: &mut Buffer,
-        transcript: &TranscriptLog,
-        theme: &ThemePalette,
-        md_opts: MarkdownRenderOptions,
-    ) -> Option<(u16, u16)> {
-        if area.width < 12 || area.height < 4 {
-            return None;
-        }
-        let entries = transcript.entries();
-        let body_w = area.width.saturating_sub(2);
-        let mut rendered_lines: Vec<(usize, Line<'static>)> = Vec::new();
-        self.entry_start_lines.clear();
-
-        for (idx, entry) in entries.iter().enumerate() {
-            self.entry_start_lines.push(rendered_lines.len());
-            let is_exp = self.expand_all || self.expanded.contains(&idx);
-            for line in render_entry_inspector_with_opts(entry, body_w, theme, is_exp, md_opts) {
-                for wrapped in wrap_line(&line, body_w, None, None) {
-                    rendered_lines.push((idx, wrapped));
-                }
-            }
-        }
-
-        if self.search_query.is_empty() {
-            self.search_matches.clear();
-            self.current_match = 0;
-        } else {
-            let needle = self.search_query.to_ascii_lowercase();
-            self.search_matches = rendered_lines
-                .iter()
-                .enumerate()
-                .filter_map(|(line_idx, (_, line))| {
-                    let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-                    plain
-                        .to_ascii_lowercase()
-                        .contains(&needle)
-                        .then_some(line_idx)
-                })
-                .collect();
-            if self.current_match >= self.search_matches.len() {
-                self.current_match = 0;
-            }
-            if self.pending_jump_to_match {
-                self.pending_jump_to_match = false;
-                if let Some(&line_y) = self.search_matches.get(self.current_match) {
-                    self.scroll = line_y;
-                }
-            }
-        }
-
-        let content_h = usize::from(area.height.saturating_sub(2));
-        let max_scroll = rendered_lines.len().saturating_sub(content_h);
-        if self.scroll > max_scroll {
-            self.scroll = max_scroll;
-        }
-
-        self.render_header(area, buf, entries.len(), theme);
-        self.render_body(area, buf, content_h, &rendered_lines, entries, theme);
-        self.render_footer(area, buf, theme)
-    }
-
-    fn render_header(
-        &self,
-        area: Rect,
-        buf: &mut Buffer,
-        total_entries: usize,
-        theme: &ThemePalette,
-    ) {
-        let focus_display = if total_entries == 0 {
-            0
-        } else {
-            self.focused_entry.min(total_entries - 1) + 1
-        };
-        let header = format!(
-            " medal transcript inspector · {total_entries} entries · focus #{focus_display} "
-        );
-        let h_clipped = truncate_str_to_width(&header, usize::from(area.width));
-        let h_pad = usize::from(area.width).saturating_sub(display_width(&h_clipped));
-        Line::from(vec![
-            Span::styled(h_clipped, theme.selection),
-            Span::styled(" ".repeat(h_pad), theme.selection),
-        ])
-        .render(Rect::new(area.x, area.y, area.width, 1), buf);
-    }
-
-    fn render_body(
-        &self,
-        area: Rect,
-        buf: &mut Buffer,
-        content_h: usize,
-        rendered_lines: &[(usize, Line<'static>)],
-        entries: &[TranscriptEntry],
-        theme: &ThemePalette,
-    ) {
-        let needle_lower = self.search_query.to_ascii_lowercase();
-        for row in 0..content_h {
-            let y = area
-                .y
-                .saturating_add(1)
-                .saturating_add(u16::try_from(row).unwrap_or(0));
-            let Some((entry_idx, line)) = rendered_lines.get(self.scroll + row) else {
-                continue;
-            };
-            let is_focus = *entry_idx == self.focused_entry
-                && entries
-                    .get(*entry_idx)
-                    .is_some_and(TranscriptEntry::is_expandable);
-            let gutter = if is_focus {
-                Span::styled("▸ ", theme.accent)
-            } else {
-                Span::raw("  ")
-            };
-            let mut spans = vec![gutter];
-            if needle_lower.is_empty() {
-                spans.extend(line.spans.clone());
-            } else {
-                let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-                if plain.to_ascii_lowercase().contains(&needle_lower) {
-                    spans.push(Span::styled(plain, theme.match_highlight));
-                } else {
-                    spans.extend(line.spans.clone());
-                }
-            }
-            let wrapped = wrap_line(&Line::from(spans), area.width, None, None);
-            if let Some(first) = wrapped.into_iter().next() {
-                first.render(Rect::new(area.x, y, area.width, 1), buf);
-            }
-        }
-    }
-
-    fn render_footer(
-        &self,
-        area: Rect,
-        buf: &mut Buffer,
-        theme: &ThemePalette,
-    ) -> Option<(u16, u16)> {
-        let footer_y = area.y.saturating_add(area.height.saturating_sub(1));
-        if self.searching {
-            let bar = format!(
-                "/{}  (matches: {})",
-                self.search_query,
-                self.search_matches.len()
-            );
-            let clipped = truncate_str_to_width(&bar, usize::from(area.width));
-            let pad = usize::from(area.width).saturating_sub(display_width(&clipped));
-            Line::from(vec![
-                Span::styled(clipped, theme.info),
-                Span::raw(" ".repeat(pad)),
-            ])
-            .render(Rect::new(area.x, footer_y, area.width, 1), buf);
-            let max_cx = area.x.saturating_add(area.width.saturating_sub(1));
-            let cx = area
-                .x
-                .saturating_add(1)
-                .saturating_add(u16::try_from(display_width(&self.search_query)).unwrap_or(0))
-                .min(max_cx);
-            return Some((cx, footer_y));
-        }
-
-        let footer = format!(
-            " ↑/↓ scroll · Tab next item · e/Space toggle · E toggle all · / search ({} hits) · Esc/Ctrl+O back ",
-            self.search_matches.len()
-        );
-        let f_clipped = truncate_str_to_width(&footer, usize::from(area.width));
-        let f_pad = usize::from(area.width).saturating_sub(display_width(&f_clipped));
-        Line::from(vec![
-            Span::styled(f_clipped, theme.dim),
-            Span::raw(" ".repeat(f_pad)),
-        ])
-        .render(Rect::new(area.x, footer_y, area.width, 1), buf);
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transcript::{TranscriptEntry, TranscriptLog};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     #[test]
     fn fuzzy_matcher_ranks_prefix_and_segments_higher_and_tracks_indices() {
@@ -2999,14 +3072,14 @@ mod tests {
         );
         assert_eq!(viewer.current_match, 0);
 
-        // 长 LocalShell 命令折行后应完整出现在渲染结果中而非被丢弃
+        // 长 LocalShell 命令折行后应完整出现在正文列中（排除右侧 1 列滚动条）而非被丢弃
         viewer.scroll = 0;
         viewer.search_query.clear();
         let mut b = Buffer::empty(area);
         viewer.render(area, &mut b, &log, &theme);
         let mut unwrapped = String::new();
         for y in 1..9 {
-            let row: String = (2..40).map(|x| b.cell((x, y)).unwrap().symbol()).collect();
+            let row: String = (2..39).map(|x| b.cell((x, y)).unwrap().symbol()).collect();
             unwrapped.push_str(row.trim_end());
         }
         assert!(unwrapped.contains("beta_unique_hit"));
@@ -3105,8 +3178,12 @@ mod tests {
             })
             .collect();
         assert!(rows.contains("/rewind"));
+    }
 
-        // 50 列窄屏渲染审批弹窗右边框完整且不溢出
+    #[test]
+    fn approval_overlay_renders_narrow_and_tall_layouts_with_click_targets() {
+        let theme = ThemePalette::adaptive(false);
+        // 50 列窄屏渲染现代左侧竖条审批卡片，完整展示标题、命令与操作栏且不溢出
         let mut app = ApprovalOverlayState::default();
         app.push(PendingApproval {
             turn_id: TurnId::new(),
@@ -3119,11 +3196,32 @@ mod tests {
         let app_area = Rect::new(0, 0, 50, 9);
         let mut app_buf = Buffer::empty(app_area);
         app.render(app_area, &mut app_buf, &theme, false);
-        assert_eq!(app_buf.cell((49, 0)).unwrap().symbol(), "╮");
-        assert_eq!(app_buf.cell((49, 8)).unwrap().symbol(), "╯");
-        for y in 1..8 {
-            assert_eq!(app_buf.cell((49, y)).unwrap().symbol(), "│");
+        for y in 0..8 {
+            assert_eq!(app_buf.cell((0, y)).unwrap().symbol(), "▎");
         }
+        let app_text: String = app_buf
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(app_text.contains("Approval Required"), "{app_text}");
+        assert!(app_text.contains("$ echo ok"), "{app_text}");
+        assert!(app_text.contains("[y]"), "{app_text}");
+
+        // 高终端下渲染纵向带说明选项列表，并支持精确命中点击区域
+        let tall_area = Rect::new(0, 0, 72, 13);
+        let mut tall_buf = Buffer::empty(tall_area);
+        app.render(tall_area, &mut tall_buf, &theme, false);
+        let tall_text: String = tall_buf
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(tall_text.contains("Allow once"), "{tall_text}");
+        assert!(tall_text.contains("Allow for session"), "{tall_text}");
+        assert!(tall_text.contains("Auto-Edit mode"), "{tall_text}");
+        assert_eq!(app.hit_test_option(4, 8), Some(0));
+        assert_eq!(app.hit_test_option(4, 11), Some(3));
     }
 
     #[test]

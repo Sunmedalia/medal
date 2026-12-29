@@ -115,6 +115,13 @@ impl TerminalGuard {
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         self.restore();
+        // 若正处于 panic 展开阶段，上游 BufWriter<Stdout> 可能在 panic hook 之后 drop 并刷出
+        // 残留的 BeginSynchronizedUpdate / DisableLineWrap；此处再兜底闭合一次以保终端清洁。
+        if std::thread::panicking() {
+            let mut stdout = io::stdout();
+            let _ = queue!(stdout, EnableLineWrap, Show, EndSynchronizedUpdate);
+            let _ = stdout.flush();
+        }
     }
 }
 
@@ -530,10 +537,12 @@ pub struct InlineTerminal<S: TerminalSurface> {
     viewport_area: Rect,
     screen_size: Size,
     previous_buf: Buffer,
+    current_buf: Buffer,
     dirty_all: bool,
     alt_screen: bool,
     mouse_capture: bool,
     alt_previous_buf: Buffer,
+    alt_current_buf: Buffer,
 }
 
 impl<S: TerminalSurface> InlineTerminal<S> {
@@ -560,16 +569,38 @@ impl<S: TerminalSurface> InlineTerminal<S> {
             viewport_area: Rect::new(0, start_y, size.width, 0),
             screen_size: size,
             previous_buf: Buffer::empty(Rect::ZERO),
+            current_buf: Buffer::empty(Rect::ZERO),
             dirty_all: true,
             alt_screen: false,
             mouse_capture: false,
             alt_previous_buf: Buffer::empty(Rect::ZERO),
+            alt_current_buf: Buffer::empty(Rect::ZERO),
         })
     }
 
     /// 返回底层终端表面引用（用于测试检查）。
     pub const fn surface(&self) -> &S {
         &self.surface
+    }
+
+    /// 返回最近一次观测到的终端几何尺寸。
+    pub const fn screen_size(&self) -> Size {
+        self.screen_size
+    }
+
+    /// 主动向终端查询并更新缓存的窗口尺寸，并在尺寸变化时同步收敛 Inline 视口边界。
+    pub fn refresh_size(&mut self) -> Result<Size, TuiError> {
+        let size = self.surface.size()?;
+        if size != self.screen_size {
+            self.screen_size = size;
+            self.viewport_area.y = self
+                .viewport_area
+                .y
+                .min(self.screen_size.height.saturating_sub(1));
+            self.viewport_area.width = self.screen_size.width;
+            self.dirty_all = true;
+        }
+        Ok(size)
     }
 
     /// 返回当前底部动态视口的屏幕几何区域。
@@ -618,7 +649,20 @@ impl<S: TerminalSurface> InlineTerminal<S> {
         F: FnOnce(Rect, &mut Buffer) -> Option<(u16, u16)>,
     {
         let new_size = self.surface.size()?;
-        if new_size != self.screen_size {
+        if new_size == self.screen_size {
+            // 防御性收敛：即便尺寸已在 alt-screen 或 refresh_size 中提前更新，也确保起行不越界
+            let clamped_y = self
+                .viewport_area
+                .y
+                .min(self.screen_size.height.saturating_sub(1));
+            if clamped_y != self.viewport_area.y
+                || self.viewport_area.width != self.screen_size.width
+            {
+                self.viewport_area.y = clamped_y;
+                self.viewport_area.width = self.screen_size.width;
+                self.dirty_all = true;
+            }
+        } else {
             self.screen_size = new_size;
             self.viewport_area.y = self
                 .viewport_area
@@ -646,8 +690,12 @@ impl<S: TerminalSurface> InlineTerminal<S> {
         self.ensure_viewport_height(target_h)?;
 
         let render_area = Rect::new(0, 0, self.screen_size.width, target_h);
-        let mut current_buf = Buffer::empty(render_area);
-        let relative_cursor = render_fn(render_area, &mut current_buf);
+        if self.current_buf.area == render_area {
+            self.current_buf.reset();
+        } else {
+            self.current_buf = Buffer::empty(render_area);
+        }
+        let relative_cursor = render_fn(render_area, &mut self.current_buf);
 
         if self.dirty_all || self.previous_buf.area != render_area {
             self.surface.clear_from(0, self.viewport_area.y)?;
@@ -656,10 +704,10 @@ impl<S: TerminalSurface> InlineTerminal<S> {
         }
 
         let offset_y = self.viewport_area.y;
-        let diff_cells = self.previous_buf.diff(&current_buf);
+        let diff_cells = self.previous_buf.diff(&self.current_buf);
         self.surface
             .draw_cells(diff_cells.into_iter().map(|(x, y, c)| (x, y + offset_y, c)))?;
-        self.previous_buf = current_buf;
+        std::mem::swap(&mut self.previous_buf, &mut self.current_buf);
 
         let abs_cursor = relative_cursor.map(|(cx, cy)| {
             Position::new(
@@ -767,16 +815,20 @@ impl<S: TerminalSurface> InlineTerminal<S> {
             let size = self.surface.size()?;
             self.screen_size = size;
             let area = Rect::new(0, 0, size.width, size.height);
-            let mut next = Buffer::empty(area);
-            let cursor = render_fn(area, &mut next);
+            if self.alt_current_buf.area == area {
+                self.alt_current_buf.reset();
+            } else {
+                self.alt_current_buf = Buffer::empty(area);
+            }
+            let cursor = render_fn(area, &mut self.alt_current_buf);
 
             if self.alt_previous_buf.area != area {
                 self.surface.clear_from(0, 0)?;
                 self.alt_previous_buf = Buffer::empty(area);
             }
-            let diff = self.alt_previous_buf.diff(&next);
+            let diff = self.alt_previous_buf.diff(&self.alt_current_buf);
             self.surface.draw_cells(diff.into_iter())?;
-            self.alt_previous_buf = next;
+            std::mem::swap(&mut self.alt_previous_buf, &mut self.alt_current_buf);
             let pos = cursor.map(|(x, y)| {
                 Position::new(
                     x.min(size.width.saturating_sub(1)),
@@ -871,10 +923,25 @@ impl<S: TerminalSurface> InlineTerminal<S> {
     }
 }
 
-// 换行和制表符已经由布局层处理。仅允许渲染器自身生成终端控制序列。
+fn is_untrusted_terminal_control(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+// 换行和制表符已经由布局层处理。仅允许渲染器自身生成终端控制序列，并硬剥离 BiDi 欺骗符。
 fn write_terminal_text(out: &mut impl Write, text: &str) -> io::Result<bool> {
     let mut wrote = false;
-    for part in text.split(char::is_control).filter(|part| !part.is_empty()) {
+    for part in text
+        .split(is_untrusted_terminal_control)
+        .filter(|part| !part.is_empty())
+    {
         queue!(out, Print(part))?;
         wrote = true;
     }
@@ -991,7 +1058,7 @@ mod tests {
 
     #[test]
     fn scrollback_and_cells_filter_untrusted_controls() {
-        let raw = "汉字\x1b[2J\r\x07\u{009b}ok";
+        let raw = "汉字\x1b[2J\r\x07\u{009b}\u{202e}ok";
         let mut output = Vec::new();
         write_styled_line(&mut output, &Line::raw(raw)).unwrap();
         assert_eq!(output, "汉字[2Jok".as_bytes());
@@ -1106,5 +1173,24 @@ mod tests {
         term.leave_alt_screen().unwrap();
         assert!(!term.surface().in_alt_screen);
         assert!(!term.surface().mouse_capture);
+    }
+
+    #[test]
+    fn refresh_size_clamps_inline_viewport_on_shrink() {
+        let mut surface = TestSurface::new(80, 24);
+        surface.cursor_pos = Position::new(0, 20);
+        let mut term = InlineTerminal::new(surface).unwrap();
+        assert_eq!(term.viewport_area().y, 20);
+
+        term.surface.resize(80, 10);
+        let new_sz = term.refresh_size().unwrap();
+        assert_eq!(new_sz, Size::new(80, 10));
+        assert!(term.viewport_area().y < 10);
+        term.sync_inline_frame(&[], 4, |area, buf| {
+            Paragraph::new("ok").render(area, buf);
+            None
+        })
+        .unwrap();
+        assert!(term.viewport_area().y + term.viewport_area().height <= 10);
     }
 }

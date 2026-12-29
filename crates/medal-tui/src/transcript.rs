@@ -12,11 +12,41 @@ use serde_json::Value;
 
 use crate::diff::{looks_like_unified_diff, render_unified_diff};
 use crate::markdown::{MarkdownRenderOptions, render_markdown_with_options};
+use crate::popup::escape_untrusted_text;
 use crate::theme::ThemePalette;
 use crate::wrap::{truncate_str_to_width, wrap_line};
 
 const MAX_INLINE_DIFF_LINES: usize = 24;
 const MAX_INLINE_TOOL_OUTPUT_LINES: usize = 6;
+const MAX_EXPANDED_INPUT_LINES: usize = 120;
+const MAX_EXPANDED_INPUT_LINE_BYTES: usize = 2048;
+const MAX_PRETTY_JSON_BYTES: usize = 24 * 1024;
+
+/// `Ctrl+O` 全屏详情查看器的条目分类过滤模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TranscriptFilter {
+    /// 展示全部会话条目。
+    #[default]
+    All,
+    /// 仅展示工具执行与本地 `!shell` 记录。
+    Tools,
+    /// 仅展示模型思考过程块。
+    Thinking,
+    /// 仅展示错误通知、失败工具或非零退出命令。
+    Errors,
+}
+
+impl TranscriptFilter {
+    /// 返回用于顶部状态栏展示的简短标签。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Tools => "Tools",
+            Self::Thinking => "Thinking",
+            Self::Errors => "Errors",
+        }
+    }
+}
 
 /// 启动横幅元信息。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,12 +191,28 @@ pub enum TranscriptEntry {
 }
 
 impl TranscriptEntry {
-    /// 判断该条目是否具备“折叠/展开”切换意义（用于 `Ctrl+O` 详情查看器）。
+    /// 判断该条目是否具备“折叠/展开”切换意义（用于 `Ctrl+O` 与点击展开）。
     pub fn is_expandable(&self) -> bool {
         matches!(
             self,
             Self::Thinking { .. } | Self::ToolExecution { .. } | Self::CommandReport { .. }
         )
+    }
+
+    /// 判断该条目是否匹配 `Ctrl+O` 查看器的分类过滤条件。
+    pub fn matches_filter(&self, filter: TranscriptFilter) -> bool {
+        match filter {
+            TranscriptFilter::All => true,
+            TranscriptFilter::Tools => {
+                matches!(self, Self::ToolExecution { .. } | Self::LocalShell { .. })
+            }
+            TranscriptFilter::Thinking => matches!(self, Self::Thinking { .. }),
+            TranscriptFilter::Errors => match self {
+                Self::ToolExecution { is_error, .. } | Self::Notice { is_error, .. } => *is_error,
+                Self::LocalShell { exit_code, .. } => *exit_code != Some(0),
+                _ => false,
+            },
+        }
     }
 }
 
@@ -401,7 +447,7 @@ pub fn render_entry_compact_with_opts(
     show_thinking: bool,
     md_opts: MarkdownRenderOptions,
 ) -> Vec<ratatui::text::Line<'static>> {
-    render_entry_with_mode(entry, width, theme, show_thinking, false, md_opts)
+    render_entry_with_mode(entry, width, theme, show_thinking, false, false, md_opts)
 }
 
 /// 在 `Ctrl+O` 全屏查看器中渲染单条 [`TranscriptEntry`]（支持逐项展开）。
@@ -428,7 +474,7 @@ pub fn render_entry_inspector_with_opts(
     expanded: bool,
     md_opts: MarkdownRenderOptions,
 ) -> Vec<ratatui::text::Line<'static>> {
-    render_entry_with_mode(entry, width, theme, expanded, expanded, md_opts)
+    render_entry_with_mode(entry, width, theme, expanded, expanded, true, md_opts)
 }
 
 fn render_entry_with_mode(
@@ -437,6 +483,7 @@ fn render_entry_with_mode(
     theme: &ThemePalette,
     show_thinking: bool,
     expand_details: bool,
+    inspector_mode: bool,
     md_opts: MarkdownRenderOptions,
 ) -> Vec<ratatui::text::Line<'static>> {
     use ratatui::text::Line;
@@ -469,6 +516,7 @@ fn render_entry_with_mode(
         TranscriptEntry::ToolExecution {
             tool_name,
             header_summary,
+            input,
             output_preview,
             full_output,
             is_error,
@@ -478,6 +526,7 @@ fn render_entry_with_mode(
             &mut out,
             tool_name,
             header_summary,
+            input.as_ref(),
             output_preview,
             full_output.as_deref(),
             *is_error,
@@ -485,6 +534,7 @@ fn render_entry_with_mode(
             w,
             theme,
             expand_details,
+            inspector_mode,
         ),
         TranscriptEntry::LocalShell {
             command,
@@ -495,7 +545,16 @@ fn render_entry_with_mode(
             title,
             body,
             is_diff,
-        } => render_command_report(&mut out, title, body, *is_diff, w, theme, expand_details),
+        } => render_command_report(
+            &mut out,
+            title,
+            body,
+            *is_diff,
+            w,
+            theme,
+            expand_details,
+            inspector_mode,
+        ),
         TranscriptEntry::ContextReport(bd) => render_context_report(&mut out, bd, w, theme),
         TranscriptEntry::Notice { text, is_error } => {
             render_notice(&mut out, text, *is_error, w, theme);
@@ -594,6 +653,7 @@ fn render_tool_execution(
     out: &mut Vec<ratatui::text::Line<'static>>,
     tool_name: &str,
     header_summary: &str,
+    input: Option<&Value>,
     output_preview: &str,
     full_output: Option<&str>,
     is_error: bool,
@@ -601,6 +661,7 @@ fn render_tool_execution(
     width: u16,
     theme: &ThemePalette,
     expand_details: bool,
+    inspector_mode: bool,
 ) {
     use ratatui::text::{Line, Span};
     let (dot, dot_style) = if is_error {
@@ -613,7 +674,14 @@ fn render_tool_execution(
     } else {
         String::new()
     };
-    let mut header_spans = vec![Span::styled(dot, dot_style)];
+    let mut header_spans = Vec::new();
+    if inspector_mode {
+        header_spans.push(Span::styled(
+            if expand_details { "▾ " } else { "▸ " },
+            theme.dim,
+        ));
+    }
+    header_spans.push(Span::styled(dot, dot_style));
     if let Some((verb, rest)) = header_summary.split_once('(') {
         header_spans.push(Span::styled(verb.to_owned(), theme.accent));
         header_spans.push(Span::styled(format!("({rest}"), theme.bold));
@@ -622,6 +690,10 @@ fn render_tool_execution(
     }
     header_spans.push(Span::styled(timing, theme.tool_meta));
     out.push(Line::from(header_spans));
+
+    if expand_details && let Some(val) = input {
+        render_tool_input_details(out, tool_name, val, full_output.is_some(), width, theme);
+    }
 
     let cont = Span::styled("    ", theme.dim);
     let err_or_dim = if is_error { theme.error } else { theme.dim };
@@ -651,7 +723,7 @@ fn render_tool_execution(
         if lines.len() > shown {
             out.push(Line::from(Span::styled(
                 format!(
-                    "    … +{} more line(s) (Ctrl+O to expand)",
+                    "    … +{} more line(s) (click or Ctrl+O to expand)",
                     lines.len() - shown
                 ),
                 theme.dim,
@@ -664,6 +736,299 @@ fn render_tool_execution(
             Some(Span::styled("  ⎿ ", theme.dim)),
             Some(&cont),
         ));
+    }
+}
+
+/// 在展开态下将工具的完整结构化入参渲染为可读区块（供 `Ctrl+O` 与点击展开复用，带 `BiDi` 转义与行数上限保护）。
+pub(crate) fn render_tool_input_details(
+    out: &mut Vec<ratatui::text::Line<'static>>,
+    tool_name: &str,
+    input: &Value,
+    has_output: bool,
+    width: u16,
+    theme: &ThemePalette,
+) {
+    match tool_name {
+        "shell_exec" | "shell_bg_start" => render_shell_input_details(out, input, width, theme),
+        "spawn_subagent" => render_subagent_input_details(out, input, width, theme),
+        "edit_file" | "multi_edit" => {
+            render_edit_input_details(out, input, has_output, width, theme);
+        }
+        "write_file" => render_write_input_details(out, input, has_output, width, theme),
+        _ => {
+            if input.as_object().is_none_or(|m| !m.is_empty()) {
+                let (pretty, json_truncated) = format_bounded_pretty_json(input);
+                push_capped_input_lines(out, &pretty, 60, "JSON", theme.tool_meta, width, theme);
+                if json_truncated {
+                    push_input_line(
+                        out,
+                        "… (large JSON input truncated)",
+                        theme.dim,
+                        width,
+                        theme,
+                    );
+                }
+            }
+        }
+    }
+}
+
+struct BoundedJsonWriter {
+    buf: Vec<u8>,
+    limit: usize,
+    truncated: bool,
+}
+
+impl std::io::Write for BoundedJsonWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let rem = self.limit.saturating_sub(self.buf.len());
+        if rem == 0 {
+            self.truncated = true;
+            return Err(std::io::Error::other("bounded json limit reached"));
+        }
+        let take = data.len().min(rem);
+        self.buf.extend_from_slice(&data[..take]);
+        if take < data.len() {
+            self.truncated = true;
+            return Err(std::io::Error::other("bounded json limit reached"));
+        }
+        Ok(take)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn format_bounded_pretty_json(input: &Value) -> (String, bool) {
+    let mut writer = BoundedJsonWriter {
+        buf: Vec::with_capacity(1024),
+        limit: MAX_PRETTY_JSON_BYTES,
+        truncated: false,
+    };
+    let _ = serde_json::to_writer_pretty(&mut writer, input);
+    let truncated = writer.truncated;
+    let text = String::from_utf8_lossy(&writer.buf).into_owned();
+    (text, truncated)
+}
+
+fn push_input_line(
+    out: &mut Vec<ratatui::text::Line<'static>>,
+    text: &str,
+    style: ratatui::style::Style,
+    width: u16,
+    theme: &ThemePalette,
+) {
+    use ratatui::text::{Line, Span};
+    let rail = Span::styled("  │ ", theme.dim);
+    let capped = if text.len() > MAX_EXPANDED_INPUT_LINE_BYTES {
+        let mut end = MAX_EXPANDED_INPUT_LINE_BYTES;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}…", &text[..end])
+    } else {
+        text.to_owned()
+    };
+    let safe = escape_untrusted_text(&capped);
+    out.extend(wrap_line(
+        &Line::from(Span::styled(safe, style)),
+        width,
+        Some(rail.clone()),
+        Some(&rail),
+    ));
+}
+
+fn push_capped_input_lines(
+    out: &mut Vec<ratatui::text::Line<'static>>,
+    text: &str,
+    max_lines: usize,
+    kind_label: &str,
+    style: ratatui::style::Style,
+    width: u16,
+    theme: &ThemePalette,
+) {
+    let mut shown = 0usize;
+    let mut extra = 0usize;
+    for line in text.lines() {
+        if shown < max_lines {
+            push_input_line(out, line, style, width, theme);
+            shown += 1;
+        } else {
+            extra += 1;
+        }
+    }
+    if extra > 0 {
+        push_input_line(
+            out,
+            &format!("… +{extra} more {kind_label} line(s)"),
+            theme.dim,
+            width,
+            theme,
+        );
+    }
+}
+
+fn render_shell_input_details(
+    out: &mut Vec<ratatui::text::Line<'static>>,
+    input: &Value,
+    width: u16,
+    theme: &ThemePalette,
+) {
+    let Some(cmd) = input.get("command").and_then(Value::as_str) else {
+        return;
+    };
+    if let Some(cwd) = input.get("cwd").and_then(Value::as_str) {
+        push_input_line(out, &format!("cwd: {cwd}"), theme.dim, width, theme);
+    }
+    if input.get("allow_network").and_then(Value::as_bool) == Some(true) {
+        push_input_line(out, "allow_network: true", theme.warn, width, theme);
+    }
+    let lines: Vec<&str> = cmd.lines().collect();
+    for (idx, line) in lines.iter().take(MAX_EXPANDED_INPUT_LINES).enumerate() {
+        let pfx = if idx == 0 { "$ " } else { "| " };
+        push_input_line(
+            out,
+            &format!("{pfx}{line}"),
+            theme.shell_accent,
+            width,
+            theme,
+        );
+    }
+    if lines.len() > MAX_EXPANDED_INPUT_LINES {
+        push_input_line(
+            out,
+            &format!(
+                "… +{} more command line(s)",
+                lines.len() - MAX_EXPANDED_INPUT_LINES
+            ),
+            theme.dim,
+            width,
+            theme,
+        );
+    }
+}
+
+fn render_subagent_input_details(
+    out: &mut Vec<ratatui::text::Line<'static>>,
+    input: &Value,
+    width: u16,
+    theme: &ThemePalette,
+) {
+    let mode = if input.get("read_only").and_then(Value::as_bool) == Some(false) {
+        "standard (rw)"
+    } else {
+        "read-only"
+    };
+    let model = input
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("inherit");
+    let effort = input
+        .get("effort")
+        .and_then(Value::as_str)
+        .unwrap_or("inherit");
+    push_input_line(
+        out,
+        &format!("subagent · mode={mode} · model={model} · effort={effort}"),
+        theme.info,
+        width,
+        theme,
+    );
+    if let Some(prompt) = input
+        .get("prompt")
+        .or_else(|| input.get("task"))
+        .and_then(Value::as_str)
+    {
+        push_capped_input_lines(
+            out,
+            prompt,
+            MAX_EXPANDED_INPUT_LINES,
+            "prompt",
+            theme.normal,
+            width,
+            theme,
+        );
+    }
+}
+
+fn render_edit_input_details(
+    out: &mut Vec<ratatui::text::Line<'static>>,
+    input: &Value,
+    has_output: bool,
+    width: u16,
+    theme: &ThemePalette,
+) {
+    if let Some(path) = input.get("path").and_then(Value::as_str) {
+        let label = if let Some(edits) = input.get("edits").and_then(Value::as_array) {
+            format!("path: {path} ({} edit(s))", edits.len())
+        } else {
+            format!("path: {path}")
+        };
+        push_input_line(out, &label, theme.dim, width, theme);
+    }
+    if !has_output
+        && let (Some(old), Some(new)) = (
+            input.get("old_text").and_then(Value::as_str),
+            input.get("new_text").and_then(Value::as_str),
+        )
+    {
+        push_input_line(
+            out,
+            &format!(
+                "replace {} line(s) -> {} line(s)",
+                old.lines().count(),
+                new.lines().count()
+            ),
+            theme.tool_meta,
+            width,
+            theme,
+        );
+    }
+}
+
+fn render_write_input_details(
+    out: &mut Vec<ratatui::text::Line<'static>>,
+    input: &Value,
+    has_output: bool,
+    width: u16,
+    theme: &ThemePalette,
+) {
+    if let Some(path) = input.get("path").and_then(Value::as_str) {
+        let stats = input
+            .get("content")
+            .and_then(Value::as_str)
+            .map_or_else(String::new, |c| {
+                format!(" ({} bytes, {} lines)", c.len(), c.lines().count())
+            });
+        push_input_line(
+            out,
+            &format!("write: {path}{stats}"),
+            theme.info,
+            width,
+            theme,
+        );
+    }
+    if !has_output && let Some(content) = input.get("content").and_then(Value::as_str) {
+        let lines: Vec<&str> = content.lines().collect();
+        for (idx, line) in lines.iter().take(80).enumerate() {
+            push_input_line(
+                out,
+                &format!("{:>4} | {line}", idx + 1),
+                theme.diff_add,
+                width,
+                theme,
+            );
+        }
+        if lines.len() > 80 {
+            push_input_line(
+                out,
+                &format!("… +{} more content line(s)", lines.len() - 80),
+                theme.dim,
+                width,
+                theme,
+            );
+        }
     }
 }
 
@@ -690,6 +1055,7 @@ fn render_local_shell(
     }
 }
 
+#[expect(clippy::too_many_arguments, reason = "internal entry render helper")]
 fn render_command_report(
     out: &mut Vec<ratatui::text::Line<'static>>,
     title: &str,
@@ -698,10 +1064,16 @@ fn render_command_report(
     width: u16,
     theme: &ThemePalette,
     expand_details: bool,
+    inspector_mode: bool,
 ) {
     use ratatui::text::{Line, Span};
+    let marker = if inspector_mode {
+        if expand_details { "▾ " } else { "▸ " }
+    } else {
+        ""
+    };
     out.push(Line::from(Span::styled(
-        format!("── {title} ──"),
+        format!("{marker}── {title} ──"),
         theme.info,
     )));
     if is_diff {
@@ -1348,8 +1720,17 @@ mod tests {
             duration_ms: 120,
         };
         let expanded_lines = render_entry_inspector(&failed_entry, 80, &theme, true);
-        let first_body = &expanded_lines[1];
-        assert_eq!(first_body.spans[1].style.fg, theme.error.fg);
+        let joined: String = expanded_lines
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("$ false"), "{joined}");
+        let err_line = expanded_lines
+            .iter()
+            .find(|l| l.to_string().contains("fatal error line"))
+            .expect("error output line");
+        assert_eq!(err_line.spans[1].style.fg, theme.error.fg);
 
         let tid = TurnId::new();
         let cid = ToolCallId::new("c_trunc").unwrap();
