@@ -10,6 +10,7 @@ use serde_json::Value;
 use crate::id::{EntryId, SessionId, ToolCallId, TurnId};
 use crate::message::{ContentBlock, StopReason, TokenUsage};
 use crate::policy::{ApprovalDecision, PolicyMode};
+use crate::thinking::ThinkingConfig;
 use crate::tool::CapabilityKind;
 
 /// 调用方（CLI、TUI、Daemon 或父 Agent）发送给会话运行时的上行控制指令。
@@ -41,6 +42,18 @@ pub enum Command {
         /// 目标策略模式。
         mode: PolicyMode,
     },
+    /// 运行中动态切换推理思考配置（如 `/effort`）。
+    SetThinking {
+        /// 目标思考配置。
+        thinking: ThinkingConfig,
+    },
+    /// 重命名当前会话标题并写入持久化日志（如 `/rename`）。
+    RenameSession {
+        /// 新的会话标题。
+        title: String,
+    },
+    /// 清空当前会话内已授予的 `ApproveForSession` 工具放行记录（如 `/permissions reset`）。
+    ClearSessionApprovals,
     /// 主动触发当前活跃分支的上下文压缩。
     Compact {
         /// 可选的压缩聚焦提示（例如“重点保留接口定义与报错信息”）。
@@ -194,6 +207,28 @@ pub enum AgentEvent {
         /// 变更后的当前策略模式。
         current: PolicyMode,
     },
+    /// 推理思考配置发生变更。
+    ThinkingChanged {
+        /// 变更后的当前思考配置。
+        thinking: ThinkingConfig,
+    },
+    /// 会话模型热切换完成。
+    ModelChanged {
+        /// 变更前的模型标识。
+        previous: String,
+        /// 变更后的模型标识。
+        current: String,
+    },
+    /// 会话标题已更新并持久化。
+    SessionRenamed {
+        /// 新的会话标题。
+        title: String,
+    },
+    /// 当前会话的临时工具放行授权已清空。
+    SessionApprovalsCleared {
+        /// 本次清理的工具条目数量。
+        cleared_count: usize,
+    },
     /// 一轮 Turn 结束（正常完成、达上限或被取消）。
     TurnCompleted {
         /// 本轮 Turn ID。
@@ -259,5 +294,37 @@ mod tests {
         let decoded_mode_evt: AgentEvent =
             serde_json::from_str(&serde_json::to_string(&mode_evt).unwrap()).unwrap();
         assert_eq!(mode_evt, decoded_mode_evt);
+
+        for extra_cmd in [
+            Command::SetThinking {
+                thinking: ThinkingConfig::adaptive(crate::ReasoningEffort::High),
+            },
+            Command::RenameSession {
+                title: "demo".to_owned(),
+            },
+            Command::ClearSessionApprovals,
+        ] {
+            let decoded: Command =
+                serde_json::from_str(&serde_json::to_string(&extra_cmd).unwrap()).unwrap();
+            assert_eq!(extra_cmd, decoded);
+        }
+
+        for extra_evt in [
+            AgentEvent::ThinkingChanged {
+                thinking: ThinkingConfig::disabled(),
+            },
+            AgentEvent::ModelChanged {
+                previous: "a".to_owned(),
+                current: "b".to_owned(),
+            },
+            AgentEvent::SessionRenamed {
+                title: "new title".to_owned(),
+            },
+            AgentEvent::SessionApprovalsCleared { cleared_count: 2 },
+        ] {
+            let decoded: AgentEvent =
+                serde_json::from_str(&serde_json::to_string(&extra_evt).unwrap()).unwrap();
+            assert_eq!(extra_evt, decoded);
+        }
     }
 }

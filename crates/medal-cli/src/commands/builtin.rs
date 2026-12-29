@@ -1,0 +1,1540 @@
+//! 25 个对标 Claude Code & Codex CLI 的内建斜杠命令实现及共享诊断/审查助手。
+
+use std::fmt::Write as _;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command as StdCommand;
+use std::time::Duration;
+
+use medal_core::{PolicyContext, SessionState, SessionStore};
+use medal_protocol::{
+    AgentEvent, ContentBlock, EntryId, EntryPayload, PolicyDecision, PolicyMode, SessionEntry,
+};
+use medal_store::JsonlSessionStore;
+use tokio::sync::mpsc;
+
+use crate::commands::{
+    ArgCompleterKind, CommandAction, CommandCategory, CommandExecContext, CommandMeta,
+};
+use crate::config::{ResolvedConfig, parse_policy_mode, parse_thinking_spec};
+use crate::error::CliError;
+use crate::render::{TerminalRenderer, format_policy_mode};
+use crate::wiring::{build_policy_engine, resolve_entry_id_prefix, resolve_session_id_prefix};
+
+const MAX_DIFF_PREVIEW_LINES: usize = 200;
+const MAX_REVIEW_DIFF_CHARS: usize = 48_000;
+
+/// 返回全部内建斜杠命令元信息定义（顺序无影响，注册表按字典序存储）。
+#[allow(clippy::too_many_lines)]
+pub fn builtin_command_metas() -> Vec<CommandMeta> {
+    vec![
+        meta(
+            "new",
+            &["clear"],
+            CommandCategory::Session,
+            Some("[model]"),
+            "Start a fresh session (optionally switching model)",
+            "Usage: /new [model_id]\nStarts a brand-new session with an empty conversation history.",
+            ArgCompleterKind::ModelId,
+        ),
+        meta(
+            "resume",
+            &["r"],
+            CommandCategory::Session,
+            Some("<session_id|prefix|last>"),
+            "Switch to a saved historical session",
+            "Usage: /resume <session_id|prefix|last>\nResumes an existing persisted session from disk.",
+            ArgCompleterKind::SessionId,
+        ),
+        meta(
+            "sessions",
+            &["history"],
+            CommandCategory::Session,
+            Some("[all | limit]"),
+            "List saved historical sessions",
+            "Usage: /sessions [all | <limit>]\nLists recent sessions for this workspace (or all workspaces).",
+            ArgCompleterKind::None,
+        ),
+        meta(
+            "fork",
+            &[],
+            CommandCategory::Session,
+            Some("<entry_id|prefix>"),
+            "Fork active branch to a historical DAG entry",
+            "Usage: /fork [entry_id|prefix]\nMoves the active HEAD pointer to an earlier entry without losing history.",
+            ArgCompleterKind::None,
+        ),
+        meta(
+            "rewind",
+            &["undo"],
+            CommandCategory::Session,
+            Some("[turn_number | last]"),
+            "Rewind conversation back to before a user turn",
+            "Usage: /rewind [list | last | <turn_number>]\nLists user turns or non-destructively rewinds HEAD before a turn.",
+            ArgCompleterKind::None,
+        ),
+        meta(
+            "rename",
+            &[],
+            CommandCategory::Session,
+            Some("<title>"),
+            "Set or update the human-readable session title",
+            "Usage: /rename <title>\nPersists a SessionRenamed entry for easier identification in /sessions.",
+            ArgCompleterKind::None,
+        ),
+        meta(
+            "export",
+            &[],
+            CommandCategory::Session,
+            Some("[path] [--json]"),
+            "Export active session transcript to Markdown or JSON",
+            "Usage: /export [path] [--json]\nExports the active conversation branch to a Markdown or JSON file.",
+            ArgCompleterKind::FilePath,
+        ),
+        meta(
+            "model",
+            &["m"],
+            CommandCategory::ModelAndMode,
+            Some("[model_id | provider/model]"),
+            "Inspect or hot-swap the active LLM model",
+            "Usage: /model [model_id | provider/model]\nShows current model or switches model live when idle.",
+            ArgCompleterKind::ModelId,
+        ),
+        meta(
+            "effort",
+            &["thinking"],
+            CommandCategory::ModelAndMode,
+            Some("[low|med|high|xhigh|max|off]"),
+            "Inspect or update reasoning/thinking effort",
+            "Usage: /effort [low|medium|high|xhigh|max|off]\nDynamically adjusts thinking effort for subsequent model steps.",
+            ArgCompleterKind::Effort,
+        ),
+        meta(
+            "mode",
+            &[],
+            CommandCategory::ModelAndMode,
+            Some("[standard|plan|auto-edit|...]"),
+            "Inspect or switch the active permission policy mode",
+            "Usage: /mode [standard|plan|auto-edit|bypass-approvals|dangerously-bypass-all]",
+            ArgCompleterKind::PolicyMode,
+        ),
+        meta(
+            "plan",
+            &[],
+            CommandCategory::ModelAndMode,
+            Some("[off | <task>]"),
+            "Toggle read-only Plan mode or submit a planning task",
+            "Usage: /plan [off | <task>]\nToggles strict read-only Plan mode; optionally submits a planning prompt.",
+            ArgCompleterKind::PlanArg,
+        ),
+        meta(
+            "permissions",
+            &["perms"],
+            CommandCategory::ModelAndMode,
+            Some("[list | reset]"),
+            "Inspect active policy rules and reset session approvals",
+            "Usage: /permissions [list | reset]\nShows mode, configured rules, and session approvals; 'reset' clears session approvals.",
+            ArgCompleterKind::PermissionsAction,
+        ),
+        meta(
+            "compact",
+            &[],
+            CommandCategory::ContextAndCost,
+            Some("[focus instructions]"),
+            "Compact active branch into a cache-stable checkpoint",
+            "Usage: /compact [focus]\nSummarizes prior turns into a CompactionCheckpoint (supports Ctrl-C cancel).",
+            ArgCompleterKind::None,
+        ),
+        meta(
+            "context",
+            &["ctx"],
+            CommandCategory::ContextAndCost,
+            None,
+            "Inspect itemized context window usage breakdown",
+            "Usage: /context\nDisplays system prompt, tools, summary, and message token breakdown.",
+            ArgCompleterKind::None,
+        ),
+        meta(
+            "cost",
+            &["usage"],
+            CommandCategory::ContextAndCost,
+            None,
+            "Show session token breakdown and estimated USD cost",
+            "Usage: /cost\nDisplays input, cache read/write, output tokens, and estimated USD cost.",
+            ArgCompleterKind::None,
+        ),
+        meta(
+            "status",
+            &[],
+            CommandCategory::ContextAndCost,
+            None,
+            "Show session, model, mode, git branch, and token summary",
+            "Usage: /status\nDisplays a compact status summary of the active runtime session.",
+            ArgCompleterKind::None,
+        ),
+        meta(
+            "diff",
+            &[],
+            CommandCategory::Workflow,
+            Some("[--staged | <git-ref>]"),
+            "Preview git status and working tree diff (0 tokens)",
+            "Usage: /diff [--staged | <git-ref>]\nShows git status and diff locally without calling the model.",
+            ArgCompleterKind::FilePath,
+        ),
+        meta(
+            "review",
+            &[],
+            CommandCategory::Workflow,
+            Some("[--base <ref> | --commit <sha>]"),
+            "Run structured read-only code review over git changes",
+            "Usage: /review [--uncommitted | --base <ref> | --commit <sha>] [instructions]\nCollects git changes and submits a review prompt in Plan mode.",
+            ArgCompleterKind::ReviewFlag,
+        ),
+        meta(
+            "init",
+            &[],
+            CommandCategory::Workflow,
+            Some("[AGENTS.md | MEDAL.md]"),
+            "Generate project instruction file for the workspace",
+            "Usage: /init [AGENTS.md | MEDAL.md]\nAsks the agent to inspect the repository and write concise project instructions.",
+            ArgCompleterKind::None,
+        ),
+        meta(
+            "memory",
+            &[],
+            CommandCategory::Workflow,
+            Some("[list | reload]"),
+            "Inspect or reload discovered MEDAL/AGENTS/CLAUDE memory files",
+            "Usage: /memory [list | reload]\nLists discovered instruction files and token counts, or reloads from disk.",
+            ArgCompleterKind::MemoryAction,
+        ),
+        meta(
+            "tools",
+            &[],
+            CommandCategory::Diagnostics,
+            None,
+            "List registered tools and current policy decisions",
+            "Usage: /tools\nLists every registered tool, its capability/concurrency, and live policy verdict.",
+            ArgCompleterKind::None,
+        ),
+        meta(
+            "config",
+            &[],
+            CommandCategory::Diagnostics,
+            None,
+            "Show redacted effective configuration and trust state",
+            "Usage: /config\nDisplays merged configuration sources, model settings, and redacted credentials.",
+            ArgCompleterKind::None,
+        ),
+        meta(
+            "doctor",
+            &[],
+            CommandCategory::Diagnostics,
+            None,
+            "Diagnose environment, OS sandbox, credentials, and cache",
+            "Usage: /doctor\nRuns local health diagnostics on sandbox, keys, catalog cache, store, and git.",
+            ArgCompleterKind::None,
+        ),
+        meta(
+            "help",
+            &["?"],
+            CommandCategory::Diagnostics,
+            Some("[command]"),
+            "List slash commands or show detailed usage for one",
+            "Usage: /help [command]\nLists all built-in/custom commands, shortcuts (@file, !cmd), or details for one command.",
+            ArgCompleterKind::CommandName,
+        ),
+        meta(
+            "exit",
+            &["quit", "q"],
+            CommandCategory::Diagnostics,
+            None,
+            "Save history and exit the interactive REPL",
+            "Usage: /exit\nGracefully shuts down the session runtime and exits.",
+            ArgCompleterKind::None,
+        ),
+    ]
+}
+
+fn meta(
+    name: &str,
+    aliases: &[&str],
+    category: CommandCategory,
+    arg_hint: Option<&str>,
+    summary: &str,
+    usage: &str,
+    completer: ArgCompleterKind,
+) -> CommandMeta {
+    CommandMeta {
+        name: name.to_owned(),
+        aliases: aliases.iter().map(|s| (*s).to_owned()).collect(),
+        category,
+        arg_hint: arg_hint.map(str::to_owned),
+        summary: summary.to_owned(),
+        usage: usage.to_owned(),
+        completer,
+    }
+}
+
+/// 分派执行内建斜杠命令。
+pub async fn execute_builtin<W: Write>(
+    name: &str,
+    args: &str,
+    ctx: &mut CommandExecContext<'_, W>,
+) -> Result<CommandAction, CliError> {
+    let trimmed_opt = (!args.trim().is_empty()).then(|| args.trim().to_owned());
+
+    match name {
+        "exit" => Ok(CommandAction::Exit),
+        "new" => Ok(CommandAction::NewSession {
+            model_override: trimmed_opt,
+        }),
+        "resume" => handle_resume_cmd(trimmed_opt.as_deref(), ctx).await,
+        "sessions" => {
+            handle_sessions_cmd(trimmed_opt.as_deref(), ctx).await?;
+            Ok(CommandAction::Continue)
+        }
+        "fork" => {
+            handle_fork_cmd(trimmed_opt.as_deref(), ctx).await?;
+            Ok(CommandAction::Continue)
+        }
+        "rewind" => {
+            handle_rewind_cmd(trimmed_opt.as_deref(), ctx).await?;
+            Ok(CommandAction::Continue)
+        }
+        "rename" => {
+            handle_rename_cmd(trimmed_opt.as_deref(), ctx).await?;
+            Ok(CommandAction::Continue)
+        }
+        "export" => {
+            handle_export_cmd(trimmed_opt.as_deref(), ctx).await?;
+            Ok(CommandAction::Continue)
+        }
+        "model" => handle_model_cmd(trimmed_opt.as_deref(), ctx).await,
+        "effort" => {
+            handle_effort_cmd(trimmed_opt.as_deref(), ctx).await?;
+            Ok(CommandAction::Continue)
+        }
+        "mode" => {
+            handle_mode_cmd(trimmed_opt.as_deref(), ctx).await?;
+            Ok(CommandAction::Continue)
+        }
+        "plan" => handle_plan_cmd(trimmed_opt.as_deref(), ctx).await,
+        "permissions" => {
+            handle_permissions_cmd(trimmed_opt.as_deref(), ctx).await?;
+            Ok(CommandAction::Continue)
+        }
+        "compact" => {
+            handle_compact_cmd(trimmed_opt, ctx).await?;
+            Ok(CommandAction::Continue)
+        }
+        "context" => {
+            handle_context_cmd(ctx).await?;
+            Ok(CommandAction::Continue)
+        }
+        "cost" => {
+            handle_cost_cmd(ctx).await?;
+            Ok(CommandAction::Continue)
+        }
+        "status" => {
+            handle_status_cmd(ctx).await?;
+            Ok(CommandAction::Continue)
+        }
+        "diff" => {
+            handle_diff_cmd(trimmed_opt.as_deref(), ctx)?;
+            Ok(CommandAction::Continue)
+        }
+        "review" => handle_review_cmd(args, ctx),
+        "init" => Ok(handle_init_cmd(trimmed_opt.as_deref(), ctx)),
+        "memory" => handle_memory_cmd(trimmed_opt.as_deref(), ctx),
+        "tools" => {
+            handle_tools_cmd(ctx).await?;
+            Ok(CommandAction::Continue)
+        }
+        "config" => {
+            let report = format_config_report(ctx.cfg);
+            ctx.renderer.write_plain(&report)?;
+            Ok(CommandAction::Continue)
+        }
+        "doctor" => {
+            let report = collect_doctor_report(ctx.cfg, ctx.registry.custom_command_count());
+            ctx.renderer.write_plain(&report)?;
+            Ok(CommandAction::Continue)
+        }
+        "help" => {
+            handle_help_cmd(trimmed_opt.as_deref(), ctx)?;
+            Ok(CommandAction::Continue)
+        }
+        other => {
+            ctx.renderer
+                .write_notice(&format!("unhandled command '/{other}'"))?;
+            Ok(CommandAction::Continue)
+        }
+    }
+}
+
+async fn handle_resume_cmd<W: Write>(
+    arg: Option<&str>,
+    ctx: &mut CommandExecContext<'_, W>,
+) -> Result<CommandAction, CliError> {
+    if ctx.cfg.ephemeral {
+        ctx.renderer
+            .write_notice("cannot resume disk sessions in --ephemeral mode")?;
+        return Ok(CommandAction::Continue);
+    }
+    let store = JsonlSessionStore::new(&ctx.cfg.session_dir);
+    let metas = store.list_sessions().await?;
+    let Some(query) = arg else {
+        if metas.is_empty() {
+            ctx.renderer.write_notice("no saved sessions found")?;
+        } else {
+            ctx.renderer
+                .write_notice("usage: /resume <session_id|prefix|last> (recent sessions below):")?;
+            for m in metas.iter().take(8) {
+                let title = m.title.as_deref().unwrap_or("(untitled)");
+                ctx.renderer
+                    .write_plain(&format!("  {} | {} | {}", m.id, m.model, title))?;
+            }
+        }
+        return Ok(CommandAction::Continue);
+    };
+
+    let target = if query.eq_ignore_ascii_case("last") {
+        let ws_str = ctx.cfg.workspace_root.display().to_string();
+        metas
+            .iter()
+            .find(|m| m.workspace_root.as_deref() == Some(ws_str.as_str()))
+            .or_else(|| metas.first())
+            .map(|m| m.id)
+            .ok_or_else(|| CliError::Config("no saved sessions found to resume".to_owned()))?
+    } else {
+        resolve_session_id_prefix(&metas, query)?
+    };
+
+    Ok(CommandAction::SwitchSession {
+        session_id: target,
+        fork_entry: None,
+    })
+}
+
+async fn handle_sessions_cmd<W: Write>(
+    arg: Option<&str>,
+    ctx: &mut CommandExecContext<'_, W>,
+) -> Result<(), CliError> {
+    let store = JsonlSessionStore::new(&ctx.cfg.session_dir);
+    let metas = store.list_sessions().await?;
+    if metas.is_empty() {
+        ctx.renderer.write_notice("no saved sessions found")?;
+        return Ok(());
+    }
+
+    let (show_all, limit) = match arg {
+        Some(a) if a.eq_ignore_ascii_case("all") => (true, 25),
+        Some(a) => (true, a.parse::<usize>().unwrap_or(10).clamp(1, 100)),
+        None => (false, 10),
+    };
+
+    let ws_str = ctx.cfg.workspace_root.display().to_string();
+    let filtered: Vec<_> = metas
+        .into_iter()
+        .filter(|m| {
+            show_all
+                || m.workspace_root.is_none()
+                || m.workspace_root.as_deref() == Some(ws_str.as_str())
+        })
+        .take(limit)
+        .collect();
+
+    if filtered.is_empty() {
+        ctx.renderer
+            .write_notice("no sessions in this workspace (try /sessions all)")?;
+        return Ok(());
+    }
+
+    for m in filtered {
+        let marker = if m.id == ctx.session_id { "*" } else { " " };
+        let title = m.title.as_deref().unwrap_or("(untitled)");
+        ctx.renderer.write_notice(&format!(
+            "{marker}{} | {} | entries={} | {}",
+            m.id, m.model, m.entry_count, title
+        ))?;
+    }
+    Ok(())
+}
+
+async fn handle_fork_cmd<W: Write>(
+    arg: Option<&str>,
+    ctx: &mut CommandExecContext<'_, W>,
+) -> Result<(), CliError> {
+    let Some(query) = arg else {
+        let snap = ctx.handle.snapshot().await?;
+        ctx.renderer
+            .write_notice("usage: /fork <entry_id|prefix> (recent turn entries):")?;
+        for rp in snap.rewind_points.iter().rev().take(6) {
+            ctx.renderer.write_plain(&format!(
+                "  turn {:>2} | {} | {}",
+                rp.turn_index, rp.user_entry_id, rp.preview
+            ))?;
+        }
+        return Ok(());
+    };
+
+    let target_entry: EntryId = if let Ok(exact) = query.parse::<EntryId>() {
+        exact
+    } else if !ctx.cfg.ephemeral {
+        let store = JsonlSessionStore::new(&ctx.cfg.session_dir);
+        let entries = store.load_entries(&ctx.session_id).await?;
+        let state = SessionState::from_entries(ctx.session_id, entries)?;
+        let branch = state.active_branch()?;
+        resolve_entry_id_prefix(&branch, query)?
+    } else {
+        return Err(CliError::Parse(format!(
+            "invalid entry id '{query}' (full UUID required in --ephemeral mode)"
+        )));
+    };
+
+    ctx.handle.fork(target_entry).await?;
+    if let Some(head) = drain_local_ack(ctx.events, ctx.renderer, |evt| match evt {
+        AgentEvent::SessionForked { new_head_id, .. } => Some(*new_head_id),
+        _ => None,
+    })
+    .await?
+    {
+        *ctx.head_entry_id = Some(head);
+    }
+    Ok(())
+}
+
+async fn handle_rewind_cmd<W: Write>(
+    arg: Option<&str>,
+    ctx: &mut CommandExecContext<'_, W>,
+) -> Result<(), CliError> {
+    let snap = ctx.handle.snapshot().await?;
+    if snap.rewind_points.is_empty() {
+        ctx.renderer
+            .write_notice("no user turns in active branch to rewind")?;
+        return Ok(());
+    }
+
+    let Some(sub) = arg else {
+        ctx.renderer
+            .write_notice("Rewind points (use /rewind <turn> or /rewind last):")?;
+        for rp in &snap.rewind_points {
+            ctx.renderer.write_plain(&format!(
+                "  [{:>2}] {}  {}",
+                rp.turn_index, rp.user_entry_id, rp.preview
+            ))?;
+        }
+        return Ok(());
+    };
+
+    if sub.eq_ignore_ascii_case("list") {
+        for rp in &snap.rewind_points {
+            ctx.renderer.write_plain(&format!(
+                "  [{:>2}] {}  {}",
+                rp.turn_index, rp.user_entry_id, rp.preview
+            ))?;
+        }
+        return Ok(());
+    }
+
+    let chosen = if sub.eq_ignore_ascii_case("last") {
+        snap.rewind_points.last()
+    } else {
+        let turn_num = sub
+            .parse::<usize>()
+            .map_err(|_| CliError::Parse(format!("invalid rewind target '{sub}'")))?;
+        snap.rewind_points
+            .iter()
+            .find(|rp| rp.turn_index == turn_num)
+    };
+
+    let Some(point) = chosen else {
+        ctx.renderer
+            .write_notice(&format!("rewind target '{sub}' not found"))?;
+        return Ok(());
+    };
+
+    let Some(parent_id) = point.parent_entry_id else {
+        ctx.renderer
+            .write_notice("cannot rewind past session root; use /new to start fresh")?;
+        return Ok(());
+    };
+
+    ctx.handle.fork(parent_id).await?;
+    if let Some(new_head) = drain_local_ack(ctx.events, ctx.renderer, |evt| match evt {
+        AgentEvent::SessionForked { new_head_id, .. } => Some(*new_head_id),
+        _ => None,
+    })
+    .await?
+    {
+        *ctx.head_entry_id = Some(new_head);
+        ctx.renderer.write_notice(&format!(
+            "rewound before turn {} ('{}') -> head {new_head} (note: workspace files on disk are unchanged)",
+            point.turn_index, point.preview
+        ))?;
+    }
+    Ok(())
+}
+
+async fn handle_rename_cmd<W: Write>(
+    arg: Option<&str>,
+    ctx: &mut CommandExecContext<'_, W>,
+) -> Result<(), CliError> {
+    let Some(title) = arg else {
+        let snap = ctx.handle.snapshot().await?;
+        let current = snap.title.as_deref().unwrap_or("(untitled)");
+        ctx.renderer.write_notice(&format!(
+            "current title: {current} | usage: /rename <title>"
+        ))?;
+        return Ok(());
+    };
+    ctx.handle.rename_session(title).await?;
+    let _ = drain_local_ack(ctx.events, ctx.renderer, |evt| match evt {
+        AgentEvent::SessionRenamed { .. } => Some(()),
+        _ => None,
+    })
+    .await?;
+    Ok(())
+}
+
+async fn handle_export_cmd<W: Write>(
+    arg: Option<&str>,
+    ctx: &mut CommandExecContext<'_, W>,
+) -> Result<(), CliError> {
+    if ctx.cfg.ephemeral {
+        ctx.renderer
+            .write_notice("export from --ephemeral memory store is not persisted on disk")?;
+        return Ok(());
+    }
+
+    let mut as_json = false;
+    let mut target_path: Option<PathBuf> = None;
+    if let Some(raw) = arg {
+        for tok in raw.split_whitespace() {
+            if tok == "--json" {
+                as_json = true;
+            } else if target_path.is_none() {
+                target_path = Some(PathBuf::from(tok));
+            }
+        }
+    }
+
+    let store = JsonlSessionStore::new(&ctx.cfg.session_dir);
+    let entries = store.load_entries(&ctx.session_id).await?;
+    let state = SessionState::from_entries(ctx.session_id, entries)?;
+    let branch = state.active_branch()?;
+    let content = render_export_content(&state, &branch, as_json)?;
+
+    let short = ctx.session_id.to_string();
+    let short_prefix = &short[..short.len().min(8)];
+    let ext = if as_json { "json" } else { "md" };
+    let out_path = match target_path {
+        Some(p) if p.is_absolute() => p,
+        Some(p) => ctx.cfg.workspace_root.join(p),
+        None => ctx
+            .cfg
+            .workspace_root
+            .join(format!("medal-export-{short_prefix}.{ext}")),
+    };
+
+    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&out_path, content)?;
+    ctx.renderer.write_notice(&format!(
+        "exported {} entries to {}",
+        branch.len(),
+        out_path.display()
+    ))?;
+    Ok(())
+}
+
+/// 将活跃分支条目格式化为 Markdown 或 JSON 导出字符串（与 `medal sessions export` 共用）。
+pub fn render_export_content(
+    state: &SessionState,
+    branch: &[&SessionEntry],
+    as_json: bool,
+) -> Result<String, CliError> {
+    if as_json {
+        return serde_json::to_string_pretty(branch)
+            .map_err(|err| CliError::Parse(format!("failed to serialize session export: {err}")));
+    }
+
+    let mut md = String::new();
+    let title = state.title().unwrap_or("medal session");
+    let _ = writeln!(md, "# {title}\n");
+    let _ = writeln!(md, "- **Session ID**: `{}`", state.session_id());
+    let _ = writeln!(md, "- **Model**: `{}`", state.model().unwrap_or("unknown"));
+    if let Some(ws) = state.workspace_root() {
+        let _ = writeln!(md, "- **Workspace**: `{ws}`");
+    }
+    let _ = writeln!(md, "- **Active entries**: {}\n", branch.len());
+
+    for entry in branch {
+        match &entry.payload {
+            EntryPayload::UserMessage { content } => {
+                md.push_str("## User\n\n");
+                append_blocks_markdown(&mut md, content);
+            }
+            EntryPayload::AssistantMessage { content, .. } => {
+                md.push_str("## Assistant\n\n");
+                append_blocks_markdown(&mut md, content);
+            }
+            EntryPayload::CompactionCheckpoint { summary, .. } => {
+                md.push_str("## Compaction Checkpoint\n\n");
+                md.push_str(summary);
+                md.push_str("\n\n");
+            }
+            EntryPayload::ModelChanged { previous, current } => {
+                let _ = writeln!(md, "> Model changed: `{previous}` -> `{current}`\n");
+            }
+            EntryPayload::PolicyModeChanged { previous, current } => {
+                let _ = writeln!(md, "> Mode changed: `{previous:?}` -> `{current:?}`\n");
+            }
+            EntryPayload::SessionRenamed { title } => {
+                let _ = writeln!(md, "> Session renamed to: `{title}`\n");
+            }
+            _ => {}
+        }
+    }
+    Ok(md)
+}
+
+fn append_blocks_markdown(out: &mut String, blocks: &[ContentBlock]) {
+    for block in blocks {
+        match block {
+            ContentBlock::Text { text } => {
+                out.push_str(text);
+                out.push_str("\n\n");
+            }
+            ContentBlock::Thinking { text, .. } if !text.trim().is_empty() => {
+                out.push_str("<details><summary>Thinking</summary>\n\n");
+                out.push_str(text);
+                out.push_str("\n\n</details>\n\n");
+            }
+            ContentBlock::ToolUse { name, input, .. } => {
+                let _ = writeln!(out, "- Tool call `{name}`: `{input}`\n");
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn handle_model_cmd<W: Write>(
+    arg: Option<&str>,
+    ctx: &mut CommandExecContext<'_, W>,
+) -> Result<CommandAction, CliError> {
+    let Some(spec) = arg else {
+        let snap = ctx.handle.snapshot().await?;
+        let effort = snap
+            .thinking
+            .effort
+            .map_or_else(|| "off".to_owned(), |e| e.as_str().to_owned());
+        ctx.renderer.write_notice(&format!(
+            "active model: {} ({:?}, effort={effort})",
+            snap.model, ctx.cfg.catalog_entry.protocol
+        ))?;
+        let models = ctx.catalog.list_entries(None);
+        let preview: Vec<String> = models
+            .into_iter()
+            .take(12)
+            .map(|m| format!("{}/{}", m.provider_id, m.model_id))
+            .collect();
+        ctx.renderer
+            .write_plain(&format!("  available: {}", preview.join(", ")))?;
+        return Ok(CommandAction::Continue);
+    };
+
+    Ok(CommandAction::SwitchModel {
+        model_spec: spec.to_owned(),
+    })
+}
+
+async fn handle_effort_cmd<W: Write>(
+    arg: Option<&str>,
+    ctx: &mut CommandExecContext<'_, W>,
+) -> Result<(), CliError> {
+    let Some(raw) = arg else {
+        let snap = ctx.handle.snapshot().await?;
+        let desc = snap
+            .thinking
+            .effort
+            .map_or_else(|| "disabled".to_owned(), |e| e.as_str().to_owned());
+        ctx.renderer.write_notice(&format!(
+            "current thinking effort: {desc} (options: low | medium | high | xhigh | max | off)"
+        ))?;
+        return Ok(());
+    };
+    let thinking = parse_thinking_spec(raw)?;
+    ctx.handle.set_thinking(thinking).await?;
+    let _ = drain_local_ack(ctx.events, ctx.renderer, |evt| match evt {
+        AgentEvent::ThinkingChanged { .. } => Some(()),
+        _ => None,
+    })
+    .await?;
+    Ok(())
+}
+
+async fn handle_mode_cmd<W: Write>(
+    arg: Option<&str>,
+    ctx: &mut CommandExecContext<'_, W>,
+) -> Result<(), CliError> {
+    let Some(raw) = arg else {
+        ctx.renderer.write_notice(&format!(
+            "current policy mode: {} (options: standard | plan | auto-edit | bypass-approvals | dangerously-bypass-all)",
+            format_policy_mode(*ctx.policy_mode)
+        ))?;
+        return Ok(());
+    };
+    let target = parse_policy_mode(raw)?;
+    apply_policy_mode(target, ctx).await
+}
+
+async fn handle_plan_cmd<W: Write>(
+    arg: Option<&str>,
+    ctx: &mut CommandExecContext<'_, W>,
+) -> Result<CommandAction, CliError> {
+    match arg {
+        Some(a) if matches!(a.to_ascii_lowercase().as_str(), "off" | "exit" | "done") => {
+            if *ctx.policy_mode != PolicyMode::Plan {
+                ctx.renderer.write_notice("not currently in plan mode")?;
+                return Ok(CommandAction::Continue);
+            }
+            let restore = ctx
+                .previous_non_plan_mode
+                .take()
+                .unwrap_or(PolicyMode::Standard);
+            apply_policy_mode(restore, ctx).await?;
+            Ok(CommandAction::Continue)
+        }
+        Some(task) => {
+            if *ctx.policy_mode != PolicyMode::Plan {
+                *ctx.previous_non_plan_mode = Some(*ctx.policy_mode);
+                apply_policy_mode(PolicyMode::Plan, ctx).await?;
+            }
+            Ok(CommandAction::SubmitPrompt {
+                prompt: format!(
+                    "You are in read-only Plan mode. Inspect the relevant workspace files, analyze constraints and trade-offs, and produce a clear step-by-step plan without modifying files.\n\nTask:\n{task}"
+                ),
+                label: Some("plan".to_owned()),
+                temporary_mode: None,
+                temporary_thinking: None,
+            })
+        }
+        None => {
+            if *ctx.policy_mode == PolicyMode::Plan {
+                let restore = ctx
+                    .previous_non_plan_mode
+                    .take()
+                    .unwrap_or(PolicyMode::Standard);
+                apply_policy_mode(restore, ctx).await?;
+            } else {
+                *ctx.previous_non_plan_mode = Some(*ctx.policy_mode);
+                apply_policy_mode(PolicyMode::Plan, ctx).await?;
+            }
+            Ok(CommandAction::Continue)
+        }
+    }
+}
+
+async fn apply_policy_mode<W: Write>(
+    target: PolicyMode,
+    ctx: &mut CommandExecContext<'_, W>,
+) -> Result<(), CliError> {
+    ctx.handle.set_policy_mode(target).await?;
+    if let Some(mode) = drain_local_ack(ctx.events, ctx.renderer, |evt| match evt {
+        AgentEvent::PolicyModeChanged { current, .. } => Some(*current),
+        _ => None,
+    })
+    .await?
+    {
+        if mode != PolicyMode::Plan {
+            *ctx.previous_non_plan_mode = Some(mode);
+        }
+        *ctx.policy_mode = mode;
+    }
+    Ok(())
+}
+
+async fn handle_permissions_cmd<W: Write>(
+    arg: Option<&str>,
+    ctx: &mut CommandExecContext<'_, W>,
+) -> Result<(), CliError> {
+    if let Some(sub) = arg
+        && matches!(sub.to_ascii_lowercase().as_str(), "reset" | "clear")
+    {
+        ctx.handle.clear_session_approvals().await?;
+        let _ = drain_local_ack(ctx.events, ctx.renderer, |evt| match evt {
+            AgentEvent::SessionApprovalsCleared { .. } => Some(()),
+            _ => None,
+        })
+        .await?;
+        return Ok(());
+    }
+
+    let snap = ctx.handle.snapshot().await?;
+    let approved: Vec<String> = snap.session_approved_tools.into_iter().collect();
+    let approved_str = if approved.is_empty() {
+        "(none)".to_owned()
+    } else {
+        approved.join(", ")
+    };
+    let mut out = String::new();
+    let _ = writeln!(out, "Policy mode: {}", format_policy_mode(snap.policy_mode));
+    let _ = writeln!(out, "OS sandbox:  {}", ctx.cfg.sandbox_enabled);
+    let _ = writeln!(out, "Session approved tools: {approved_str}");
+    let _ = writeln!(
+        out,
+        "Configured custom rules: {}",
+        ctx.cfg.policy_rules.len()
+    );
+    for r in &ctx.cfg.policy_rules {
+        let _ = writeln!(
+            out,
+            "  - {} (tool={:?}, cap={:?}, action={:?}, hard_deny={})",
+            r.id, r.tool_pattern, r.capability, r.action, r.hard_deny
+        );
+    }
+    out.push_str("Tip: run '/permissions reset' to clear session approvals.");
+    ctx.renderer.write_plain(&out)?;
+    Ok(())
+}
+
+async fn handle_compact_cmd<W: Write>(
+    focus: Option<String>,
+    ctx: &mut CommandExecContext<'_, W>,
+) -> Result<(), CliError> {
+    ctx.handle.compact(focus).await?;
+    let ack = drain_control_ack(ctx.events, ctx.renderer, |evt| match evt {
+        AgentEvent::ContextCompacted { checkpoint_id, .. } => Some(*checkpoint_id),
+        _ => None,
+    });
+    tokio::pin!(ack);
+    let result = tokio::select! {
+        res = &mut ack => res?,
+        ctrl = tokio::signal::ctrl_c() => {
+            ctrl?;
+            ctx.handle.cancel().await?;
+            ack.await?
+        }
+    };
+    if let Some(checkpoint) = result {
+        *ctx.head_entry_id = Some(checkpoint);
+    }
+    Ok(())
+}
+
+async fn handle_context_cmd<W: Write>(ctx: &mut CommandExecContext<'_, W>) -> Result<(), CliError> {
+    let snap = ctx.handle.snapshot().await?;
+    ctx.renderer.render_context_breakdown(&snap.context)
+}
+
+async fn handle_cost_cmd<W: Write>(ctx: &mut CommandExecContext<'_, W>) -> Result<(), CliError> {
+    let snap = ctx.handle.snapshot().await?;
+    let u = snap.cumulative_usage;
+    let total_in = u.total_input_tokens();
+    let hit_pct = u
+        .cache_read_tokens
+        .saturating_mul(100)
+        .checked_div(total_in)
+        .unwrap_or(0);
+    let cost_line = ctx.renderer.pricing().map_or_else(
+        || "estimated cost: (pricing unavailable for this model)".to_owned(),
+        |p| format!("estimated cost: ~${:.4}", p.estimate_cost_usd(u)),
+    );
+    let mut out = String::new();
+    let _ = writeln!(out, "Model: {} | {cost_line}", snap.model);
+    let _ = writeln!(
+        out,
+        "Input: {} uncached + {} cache_read + {} cache_write = {} total ({hit_pct}% cache hit)",
+        u.input_tokens, u.cache_read_tokens, u.cache_write_tokens, total_in
+    );
+    let _ = write!(
+        out,
+        "Output: {} tokens | Session total: {} tokens",
+        u.output_tokens,
+        u.total_tokens()
+    );
+    ctx.renderer.write_plain(&out)?;
+    Ok(())
+}
+
+async fn handle_status_cmd<W: Write>(ctx: &mut CommandExecContext<'_, W>) -> Result<(), CliError> {
+    let snap = ctx.handle.snapshot().await?;
+    let usage = ctx.renderer.total_session_usage();
+    let cost_str = ctx.renderer.pricing().map_or_else(String::new, |p| {
+        format!(" | ~${:.4}", p.estimate_cost_usd(usage))
+    });
+    let branch_part = current_git_branch(&ctx.cfg.workspace_root)
+        .map_or_else(String::new, |b| format!(" | git={b}"));
+    let title_part = snap
+        .title
+        .as_deref()
+        .map_or_else(String::new, |t| format!(" | title=\"{t}\""));
+    ctx.renderer.write_notice(&format!(
+        "session={} | head={:?} | model={} ({:?}) | mode={} | sandbox={} | ctx={}% | total_tokens={}{cost_str}{branch_part}{title_part}",
+        ctx.session_id,
+        *ctx.head_entry_id,
+        snap.model,
+        ctx.cfg.catalog_entry.protocol,
+        format_policy_mode(snap.policy_mode),
+        ctx.cfg.sandbox_enabled,
+        snap.context.utilization_percent,
+        usage.total_tokens()
+    ))
+}
+
+fn handle_diff_cmd<W: Write>(
+    arg: Option<&str>,
+    ctx: &mut CommandExecContext<'_, W>,
+) -> Result<(), CliError> {
+    let ws = &ctx.cfg.workspace_root;
+    let status = run_git_capture(ws, &["status", "--short"])?;
+    let diff_args: Vec<&str> = match arg {
+        Some("--staged" | "--cached") => vec!["diff", "--cached"],
+        Some(other) => vec!["diff", other],
+        None => vec!["diff"],
+    };
+    let diff = run_git_capture(ws, &diff_args)?;
+
+    if status.trim().is_empty() && diff.trim().is_empty() {
+        ctx.renderer.write_notice("working tree clean")?;
+        return Ok(());
+    }
+
+    let mut out = String::new();
+    if !status.trim().is_empty() {
+        out.push_str("=== git status ===\n");
+        out.push_str(status.trim_end());
+        out.push('\n');
+    }
+    if !diff.trim().is_empty() {
+        out.push_str("=== git diff ===\n");
+        let lines: Vec<&str> = diff.lines().collect();
+        for line in lines.iter().take(MAX_DIFF_PREVIEW_LINES) {
+            out.push_str(line);
+            out.push('\n');
+        }
+        if lines.len() > MAX_DIFF_PREVIEW_LINES {
+            let _ = writeln!(
+                out,
+                "... [truncated: showing {MAX_DIFF_PREVIEW_LINES} of {} lines]",
+                lines.len()
+            );
+        }
+    }
+    ctx.renderer.write_plain(out.trim_end())
+}
+
+fn handle_review_cmd<W: Write>(
+    raw_args: &str,
+    ctx: &mut CommandExecContext<'_, W>,
+) -> Result<CommandAction, CliError> {
+    let mut uncommitted = false;
+    let mut base: Option<String> = None;
+    let mut commit: Option<String> = None;
+    let mut extra = Vec::new();
+
+    let mut tokens = raw_args.split_whitespace();
+    while let Some(tok) = tokens.next() {
+        match tok {
+            "--uncommitted" => uncommitted = true,
+            "--base" => base = tokens.next().map(str::to_owned),
+            "--commit" => commit = tokens.next().map(str::to_owned),
+            other => extra.push(other.to_owned()),
+        }
+    }
+
+    let prompt = prepare_review_prompt(
+        &ctx.cfg.workspace_root,
+        uncommitted,
+        base.as_deref(),
+        commit.as_deref(),
+        &extra.join(" "),
+    )?;
+
+    let temp_mode = (*ctx.policy_mode != PolicyMode::Plan).then_some(PolicyMode::Plan);
+    Ok(CommandAction::SubmitPrompt {
+        prompt,
+        label: Some("review".to_owned()),
+        temporary_mode: temp_mode,
+        temporary_thinking: None,
+    })
+}
+
+/// 收集 Git 变更并构造结构化代码审查提示词（供 `/review` 与 `medal review` 共用）。
+pub fn prepare_review_prompt(
+    workspace_root: &Path,
+    uncommitted: bool,
+    base: Option<&str>,
+    commit: Option<&str>,
+    extra_instructions: &str,
+) -> Result<String, CliError> {
+    let (scope_label, diff_text) = if let Some(sha) = commit {
+        (
+            format!("commit {sha}"),
+            run_git_capture(workspace_root, &["show", "--stat", "--patch", sha])?,
+        )
+    } else if let Some(base_ref) = base {
+        let range = format!("{base_ref}...HEAD");
+        (
+            format!("changes against base '{base_ref}'"),
+            run_git_capture(workspace_root, &["diff", &range])?,
+        )
+    } else {
+        let status = run_git_capture(workspace_root, &["status", "--short"])?;
+        let unstaged = run_git_capture(workspace_root, &["diff"])?;
+        let staged = run_git_capture(workspace_root, &["diff", "--cached"])?;
+        if status.trim().is_empty() && unstaged.trim().is_empty() && staged.trim().is_empty() {
+            if uncommitted {
+                return Err(CliError::Config(
+                    "no uncommitted changes found in workspace".to_owned(),
+                ));
+            }
+            (
+                "latest commit HEAD".to_owned(),
+                run_git_capture(workspace_root, &["show", "--stat", "--patch", "HEAD"])?,
+            )
+        } else {
+            let mut combined = String::new();
+            if !status.trim().is_empty() {
+                let _ = writeln!(combined, "Status:\n{}\n", status.trim_end());
+            }
+            if !staged.trim().is_empty() {
+                let _ = writeln!(combined, "Staged diff:\n{}\n", staged.trim_end());
+            }
+            if !unstaged.trim().is_empty() {
+                let _ = writeln!(combined, "Unstaged diff:\n{}\n", unstaged.trim_end());
+            }
+            ("uncommitted working tree changes".to_owned(), combined)
+        }
+    };
+
+    if diff_text.trim().is_empty() {
+        return Err(CliError::Config(format!("no diff found for {scope_label}")));
+    }
+
+    let bounded_diff: String = diff_text.chars().take(MAX_REVIEW_DIFF_CHARS).collect();
+    let truncated_note = if diff_text.chars().count() > MAX_REVIEW_DIFF_CHARS {
+        "\n... [diff truncated for review prompt; use read_file for full files]\n"
+    } else {
+        ""
+    };
+
+    let mut prompt = format!(
+        "Perform a thorough, factual code review of {scope_label}.\nFocus on bugs, security/safety risks, edge cases, missing tests, and subtle regressions. Cite exact file paths and line numbers.\n"
+    );
+    if !extra_instructions.trim().is_empty() {
+        let _ = writeln!(prompt, "\nAdditional focus:\n{}", extra_instructions.trim());
+    }
+    let _ = write!(prompt, "\n```diff\n{bounded_diff}{truncated_note}\n```");
+    Ok(prompt)
+}
+
+fn handle_init_cmd<W: Write>(arg: Option<&str>, ctx: &CommandExecContext<'_, W>) -> CommandAction {
+    let target_name = match arg {
+        Some(a) if a.eq_ignore_ascii_case("MEDAL.md") => "MEDAL.md",
+        _ => "AGENTS.md",
+    };
+    let exists = ctx.cfg.workspace_root.join(target_name).exists();
+    let action_verb = if exists {
+        "review and update"
+    } else {
+        "create"
+    };
+
+    CommandAction::SubmitPrompt {
+        prompt: format!(
+            "Inspect the repository structure, build/test configuration, coding conventions, and key crates/modules in this workspace, then {action_verb} a concise, practical `{target_name}` at the workspace root. Include exact build/lint/test commands, architecture overview, and important guardrails."
+        ),
+        label: Some("init".to_owned()),
+        temporary_mode: None,
+        temporary_thinking: None,
+    }
+}
+
+fn handle_memory_cmd<W: Write>(
+    arg: Option<&str>,
+    ctx: &mut CommandExecContext<'_, W>,
+) -> Result<CommandAction, CliError> {
+    if let Some(sub) = arg
+        && sub.eq_ignore_ascii_case("reload")
+    {
+        return Ok(CommandAction::ReloadMemory);
+    }
+
+    if ctx.cfg.memory_files.is_empty() {
+        ctx.renderer.write_notice(
+            "no memory files loaded (checked ~/.medal/{MEDAL,AGENTS}.md and repo {MEDAL,AGENTS,AGENTS.override,CLAUDE}.md)",
+        )?;
+        return Ok(CommandAction::Continue);
+    }
+
+    let mut out = String::from("Loaded instruction/memory files:\n");
+    for mem in &ctx.cfg.memory_files {
+        let trunc = if mem.truncated { " [truncated]" } else { "" };
+        let _ = writeln!(
+            out,
+            "  - [{}] {} ({} bytes, ~{} tokens){trunc}",
+            mem.scope.label(),
+            mem.path.display(),
+            mem.bytes,
+            mem.estimated_tokens
+        );
+    }
+    ctx.renderer.write_plain(out.trim_end())?;
+    Ok(CommandAction::Continue)
+}
+
+async fn handle_tools_cmd<W: Write>(ctx: &mut CommandExecContext<'_, W>) -> Result<(), CliError> {
+    let snap = ctx.handle.snapshot().await?;
+    let mut engine = build_policy_engine(ctx.cfg);
+    engine.set_mode(snap.policy_mode);
+    for approved in &snap.session_approved_tools {
+        engine.approve_for_session(approved);
+    }
+
+    let mut out = format!(
+        "Registered tools ({} total, mode={}):\n",
+        snap.tools.len(),
+        format_policy_mode(snap.policy_mode)
+    );
+    let empty_input = serde_json::json!({});
+    for spec in &snap.tools {
+        let eval = engine.evaluate(&PolicyContext {
+            session_id: snap.session_id,
+            workspace_root: &ctx.cfg.workspace_root,
+            spec,
+            input: &empty_input,
+            is_subagent: false,
+            sandbox_enabled: ctx.cfg.sandbox_enabled,
+        });
+        let verdict = match eval.decision {
+            PolicyDecision::Allow => "allow",
+            PolicyDecision::Ask { .. } => "ask",
+            PolicyDecision::Deny { .. } => "deny",
+        };
+        let _ = writeln!(
+            out,
+            "  - {:<16} {:<12} {:<18} policy={} ({})",
+            spec.name,
+            format!("{:?}", spec.capability),
+            format!("{:?}", spec.concurrency),
+            verdict,
+            eval.matched_policy
+        );
+    }
+    ctx.renderer.write_plain(out.trim_end())?;
+    Ok(())
+}
+
+fn handle_help_cmd<W: Write>(
+    arg: Option<&str>,
+    ctx: &mut CommandExecContext<'_, W>,
+) -> Result<(), CliError> {
+    if let Some(target) = arg {
+        if let Some(m) = ctx.registry.lookup(target) {
+            let alias_str = if m.aliases.is_empty() {
+                String::new()
+            } else {
+                format!(" (aliases: /{})", m.aliases.join(", /"))
+            };
+            let mut text = format!("/{}{alias_str}\n{}", m.name, m.usage);
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            return ctx.renderer.write_plain(text.trim_end());
+        }
+        return ctx.renderer.write_notice(&format!(
+            "unknown command '/{target}'; run /help to list all commands"
+        ));
+    }
+
+    let mut grouped: std::collections::BTreeMap<CommandCategory, Vec<&CommandMeta>> =
+        std::collections::BTreeMap::new();
+    for cmd in ctx.registry.all_commands() {
+        grouped.entry(cmd.category).or_default().push(cmd);
+    }
+
+    let mut out = String::from("Slash commands (type /help <command> for details):\n");
+    for (cat, list) in grouped {
+        let _ = writeln!(out, "\n  [{}]", cat.title());
+        for m in list {
+            let hint = m
+                .arg_hint
+                .as_deref()
+                .map_or_else(String::new, |h| format!(" {h}"));
+            let left = format!("/{}{hint}", m.name);
+            let _ = writeln!(out, "    {left:<34} {}", m.summary);
+        }
+    }
+    out.push_str("\n  Shortcuts:\n");
+    out.push_str("    @<path>                        Attach workspace file or directory listing\n");
+    out.push_str(
+        "    !<command>                     Run local shell command directly (0 tokens)\n",
+    );
+    out.push_str(
+        "    Tab                            Autocomplete /commands, arguments, and @paths\n",
+    );
+    out.push_str("    Trailing \\ or ```              Continue multiline input\n");
+    ctx.renderer.write_plain(out.trim_end())
+}
+
+/// 格式化脱敏后的生效配置总览（供 `/config` 与 `medal config show` 共用）。
+pub fn format_config_report(cfg: &ResolvedConfig) -> String {
+    let mut out = String::from("Effective medal configuration:\n");
+    let _ = writeln!(
+        out,
+        "  workspace:          {}",
+        cfg.workspace_root.display()
+    );
+    let _ = writeln!(out, "  medal_home:         {}", cfg.medal_home.display());
+    let _ = writeln!(out, "  session_dir:        {}", cfg.session_dir.display());
+    let _ = writeln!(out, "  catalog_cache:      {}", cfg.cache_path.display());
+    let _ = writeln!(out, "  trust_project_cfg:  {}", cfg.trust_project_config);
+    let _ = writeln!(out, "  ephemeral:          {}", cfg.ephemeral);
+    let _ = writeln!(
+        out,
+        "  model:              {} (provider={}, protocol={:?})",
+        cfg.model_id, cfg.catalog_entry.provider_id, cfg.catalog_entry.protocol
+    );
+    let _ = writeln!(
+        out,
+        "  base_url:           {}",
+        cfg.base_url.as_deref().unwrap_or("(default)")
+    );
+    let _ = writeln!(
+        out,
+        "  api_key:            {}",
+        if cfg.api_key.is_some() {
+            "[configured]"
+        } else {
+            "[missing]"
+        }
+    );
+    let _ = writeln!(
+        out,
+        "  policy_mode:        {}",
+        format_policy_mode(cfg.policy_mode)
+    );
+    let _ = writeln!(out, "  sandbox_enabled:    {}", cfg.sandbox_enabled);
+    let _ = writeln!(
+        out,
+        "  thinking:           {:?} (effort={:?})",
+        cfg.thinking.mode,
+        cfg.thinking.effort.map(medal_core::ReasoningEffort::as_str)
+    );
+    let _ = writeln!(out, "  cache_ttl:          {:?}", cfg.cache_ttl);
+    let _ = writeln!(
+        out,
+        "  context_window:     {} (compaction_trigger={}, max_output={})",
+        cfg.budget.context_window,
+        cfg.budget.compaction_trigger_tokens(),
+        cfg.max_tokens
+    );
+    let _ = writeln!(out, "  max_turn_steps:     {}", cfg.max_turn_steps);
+    let _ = write!(
+        out,
+        "  memory_files:       {} loaded (enabled={})",
+        cfg.memory_files.len(),
+        cfg.load_project_memory
+    );
+    out
+}
+
+/// 生成本地环境与配置健康诊断报告（供 `/doctor` 与 `medal doctor` 共用）。
+pub fn collect_doctor_report(cfg: &ResolvedConfig, custom_command_count: usize) -> String {
+    let mut out = String::from("medal doctor diagnostics:\n");
+    let _ = writeln!(
+        out,
+        "  [ok] platform:       {} ({})",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+
+    let sandbox_status = check_sandbox_status(cfg.sandbox_enabled);
+    let _ = writeln!(out, "  {sandbox_status}");
+
+    let key_status = if cfg.api_key.is_some() {
+        format!(
+            "[ok] credentials:    API key loaded for {} ({:?})",
+            cfg.catalog_entry.provider_id, cfg.catalog_entry.protocol
+        )
+    } else if cfg.base_url.is_some() {
+        format!(
+            "[warn] credentials:  no API key configured (ok for keyless local gateway at {})",
+            cfg.base_url.as_deref().unwrap_or("")
+        )
+    } else {
+        format!(
+            "[warn] credentials:  missing API key for provider '{}'",
+            cfg.catalog_entry.provider_id
+        )
+    };
+    let _ = writeln!(out, "  {key_status}");
+
+    if cfg.cache_path.is_file() {
+        let _ = writeln!(out, "  [ok] catalog cache:  {}", cfg.cache_path.display());
+    } else {
+        let _ = writeln!(
+            out,
+            "  [info] catalog cache: not cached locally (run 'medal models sync' to update {})",
+            cfg.cache_path.display()
+        );
+    }
+
+    let store_status = if cfg.ephemeral {
+        "[ok] session store:  ephemeral in-memory mode".to_owned()
+    } else if cfg.session_dir.exists() {
+        format!(
+            "[ok] session store:  {} (writable={})",
+            cfg.session_dir.display(),
+            check_dir_writable(&cfg.session_dir)
+        )
+    } else {
+        format!(
+            "[info] session store: {} (will be created on first session)",
+            cfg.session_dir.display()
+        )
+    };
+    let _ = writeln!(out, "  {store_status}");
+
+    let git_status = match current_git_branch(&cfg.workspace_root) {
+        Some(branch) => format!("[ok] git workspace:  branch '{branch}'"),
+        None => "[info] git workspace: not inside a git repository or git unavailable".to_owned(),
+    };
+    let _ = writeln!(out, "  {git_status}");
+
+    let proj_toml = cfg.workspace_root.join(".medal.toml");
+    let proj_toml_state = if proj_toml.is_file() {
+        if cfg.trust_project_config {
+            "present and TRUSTED"
+        } else {
+            "present (ignored unless --trust-project-config)"
+        }
+    } else {
+        "absent"
+    };
+    let _ = writeln!(out, "  [info] project .medal.toml: {proj_toml_state}");
+    let _ = writeln!(
+        out,
+        "  [info] memory files: {} | custom commands: {custom_command_count}",
+        cfg.memory_files.len()
+    );
+    out.trim_end().to_owned()
+}
+
+fn check_sandbox_status(enabled: bool) -> String {
+    if !enabled {
+        return "[warn] os sandbox:   disabled (--no-sandbox / config)".to_owned();
+    }
+    match std::env::consts::OS {
+        "macos" => {
+            if Path::new("/usr/bin/sandbox-exec").is_file() {
+                "[ok] os sandbox:     macOS Seatbelt (/usr/bin/sandbox-exec)".to_owned()
+            } else {
+                "[err] os sandbox:    /usr/bin/sandbox-exec missing".to_owned()
+            }
+        }
+        "linux" => {
+            if medal_sandbox::find_bwrap_binary().is_some() {
+                "[ok] os sandbox:     Linux Bubblewrap (bwrap)".to_owned()
+            } else {
+                "[err] os sandbox:    bwrap binary not found on PATH".to_owned()
+            }
+        }
+        other => format!("[err] os sandbox:    unsupported platform '{other}'"),
+    }
+}
+
+fn check_dir_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".medal-write-probe-{}", std::process::id()));
+    if std::fs::write(&probe, b"").is_ok() {
+        let _ = std::fs::remove_file(&probe);
+        true
+    } else {
+        false
+    }
+}
+
+fn current_git_branch(workspace_root: &Path) -> Option<String> {
+    let out = StdCommand::new("git")
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .current_dir(workspace_root)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let branch = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (!branch.is_empty()).then_some(branch)
+}
+
+fn run_git_capture(workspace_root: &Path, args: &[&str]) -> Result<String, CliError> {
+    let output = StdCommand::new("git")
+        .args(args)
+        .current_dir(workspace_root)
+        .output()
+        .map_err(|err| CliError::Config(format!("failed to invoke git: {err}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(CliError::Config(format!(
+            "git {} failed: {}",
+            args.join(" "),
+            stderr.trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// 消费单条快速控制面确认事件（例如 `PolicyModeChanged` / `SessionForked`）。
+pub async fn drain_local_ack<T, F, W: Write>(
+    events: &mut mpsc::Receiver<AgentEvent>,
+    renderer: &mut TerminalRenderer<W>,
+    match_fn: F,
+) -> Result<Option<T>, CliError>
+where
+    F: FnMut(&AgentEvent) -> Option<T>,
+{
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        drain_control_ack(events, renderer, match_fn),
+    )
+    .await
+    .map_err(|_| {
+        CliError::Config("timed out waiting for runtime control command response".to_owned())
+    })?
+}
+
+/// 等待可能触发异步推理的控制指令（例如 `/compact`）确认完成。
+pub async fn drain_control_ack<T, F, W: Write>(
+    events: &mut mpsc::Receiver<AgentEvent>,
+    renderer: &mut TerminalRenderer<W>,
+    mut match_fn: F,
+) -> Result<Option<T>, CliError>
+where
+    F: FnMut(&AgentEvent) -> Option<T>,
+{
+    while let Some(evt) = events.recv().await {
+        renderer.render_event(&evt)?;
+        if let Some(val) = match_fn(&evt) {
+            return Ok(Some(val));
+        }
+        if let AgentEvent::Error {
+            message,
+            recoverable,
+            ..
+        } = evt
+        {
+            return if recoverable {
+                Ok(None)
+            } else {
+                Err(CliError::Config(message))
+            };
+        }
+    }
+    Err(CliError::Config(
+        "session closed before control command acknowledged".to_owned(),
+    ))
+}

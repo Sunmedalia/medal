@@ -1,79 +1,75 @@
-//! `medal` CLI 组合根（Layer 4）：串联配置加载、`models.dev` 目录、运行时装配与终端交互。
+//! `medal` CLI 组合根（Layer 4）：串联配置加载、`models.dev` 目录、项目记忆、运行时装配与终端交互。
 
 pub mod catalog_cache;
 pub mod cli;
+pub mod commands;
 pub mod config;
+pub mod controller;
+pub mod editor;
 pub mod error;
+pub mod input;
+pub mod memory;
+pub mod output;
 pub mod render;
 pub mod repl;
 pub mod wiring;
 
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Read};
 
 use medal_core::{SessionState, SessionStore};
-use medal_protocol::{EntryId, EntryPayload, SessionId, StopReason};
+use medal_protocol::{EntryId, EntryPayload, PolicyMode, SessionId, SessionMeta, StopReason};
 use medal_provider::{ModelCatalog, WireProtocol, gateway::discover_gateway_model};
 use medal_store::JsonlSessionStore;
 
 use crate::catalog_cache::{
     default_catalog_cache_path, load_merged_catalog, sync_models_dev_cache,
 };
-use crate::cli::{Cli, CliCommand, ModelsAction, SessionsAction};
+use crate::cli::{Cli, CliCommand, ConfigAction, ModelsAction, OutputFormatArg, SessionsAction};
+use crate::commands::builtin::{
+    collect_doctor_report, format_config_report, prepare_review_prompt, render_export_content,
+};
+use crate::commands::discover_custom_commands;
 use crate::config::{default_global_config_path, load_toml_file, resolve_config};
 use crate::error::CliError;
+use crate::input::expand_at_mentions;
+use crate::output::{HeadlessSink, write_last_message_file};
 use crate::render::{TerminalRenderer, Theme};
-use crate::repl::{ApprovalHandler, run_oneshot, run_repl};
-use crate::wiring::{build_provider, spawn_wired_session};
+use crate::repl::{ApprovalHandler, run_oneshot, run_oneshot_with_sink, run_repl};
+use crate::wiring::{
+    build_provider, resolve_entry_id_prefix, resolve_session_id_prefix, spawn_wired_session,
+};
 
 /// CLI 应用统一主入口，供二进制 `main.rs` 与集成测试调用。
+#[allow(clippy::too_many_lines)]
 pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
     let use_color =
         !cli.no_color && std::env::var_os("NO_COLOR").is_none() && io::stdout().is_terminal();
 
-    let (global_cfg, project_cfg) = if let Some(explicit_path) = &cli.config {
-        let loaded = load_toml_file(explicit_path)?.ok_or_else(|| {
-            CliError::Config(format!(
-                "config file '{}' not found",
-                explicit_path.display()
-            ))
-        })?;
-        (None, Some(loaded))
-    } else {
-        // HOME 缺失时默认目录会落到当前工作区，不能将其中的文件当成全局配置。
-        let global_path = default_global_config_path();
-        let glob = if global_path.is_absolute() {
-            load_toml_file(&global_path)?
-        } else {
-            None
-        };
-        let proj = if cli.trust_project_config {
-            load_toml_file(&cli.workspace.join(".medal.toml"))?
-        } else {
-            None
-        };
-        (glob, proj)
-    };
+    let (global_cfg, project_cfg) = load_config_layers(&cli)?;
+    let session_dir = config::resolve_session_dir(&cli, global_cfg.as_ref(), project_cfg.as_ref());
 
-    // 先确定恢复所用模型，再一次性解析 Provider、密钥、价格和预算。
-    let resume_id = parse_optional_id::<SessionId>(cli.resume.as_deref(), "session_id")?;
+    let resume_id = resolve_initial_resume_id(&cli, &session_dir).await?;
     if let Some(sid) = resume_id
         && cli.model.is_none()
-        && matches!(cli.command, None | Some(CliCommand::Run { .. }))
+        && is_session_execution_command(&cli)
     {
-        let dir = config::resolve_session_dir(&cli, global_cfg.as_ref(), project_cfg.as_ref());
-        let entries = JsonlSessionStore::new(dir).load_entries(&sid).await?;
-        let Some(EntryPayload::SessionCreated { model, .. }) = entries.first().map(|e| &e.payload)
-        else {
+        let entries = JsonlSessionStore::new(&session_dir)
+            .load_entries(&sid)
+            .await?;
+        let state = SessionState::from_entries(sid, entries)?;
+        if let Some(model) = state.model() {
+            cli.model = Some(model.to_owned());
+        } else {
             return Err(CliError::Config(format!(
                 "missing session root for '{sid}'"
             )));
-        };
-        cli.model = Some(model.clone());
+        }
     }
-    let (resolved, catalog) =
-        resolve_with_gateway(&cli, global_cfg, project_cfg, use_color).await?;
 
-    match cli.command {
+    let (mut resolved, catalog) =
+        resolve_with_gateway(&cli, global_cfg.clone(), project_cfg.clone(), use_color).await?;
+
+    match cli.command.take() {
         Some(CliCommand::Models { action }) => {
             handle_models_command(
                 action.unwrap_or(ModelsAction::List { provider: None }),
@@ -83,13 +79,31 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
             .await
         }
         Some(CliCommand::Sessions { action }) => {
-            handle_sessions_command(action.unwrap_or(SessionsAction::List), &resolved).await
+            handle_sessions_command(
+                action.unwrap_or(SessionsAction::List {
+                    all: false,
+                    limit: 20,
+                }),
+                &resolved,
+            )
+            .await
+        }
+        Some(CliCommand::Config { action }) => {
+            handle_config_command(action.unwrap_or(ConfigAction::Show), &resolved);
+            Ok(())
+        }
+        Some(CliCommand::Doctor) => {
+            let custom_cmds =
+                discover_custom_commands(&resolved.medal_home, &resolved.workspace_root);
+            println!("{}", collect_doctor_report(&resolved, custom_cmds.len()));
+            Ok(())
         }
         Some(CliCommand::Run {
             prompt,
             auto_approve,
         }) => {
-            let fork_id = parse_optional_id::<EntryId>(cli.fork.as_deref(), "entry_id")?;
+            // 保留 `medal run` 对 stdout 完整渲染的既有行为（兼容既有 E2E 与护栏测试）。
+            let fork_id = resolve_initial_fork(&resolved, resume_id, cli.fork.as_deref()).await?;
             let provider = build_provider(&resolved)?;
             let wired = spawn_wired_session(&resolved, provider, resume_id, fork_id).await?;
             let mut renderer = TerminalRenderer::new(
@@ -108,12 +122,306 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
             }
             Ok(())
         }
-        None => {
-            let fork_id = parse_optional_id::<EntryId>(cli.fork.as_deref(), "entry_id")?;
-            let provider = build_provider(&resolved)?;
-            let wired = spawn_wired_session(&resolved, provider, resume_id, fork_id).await?;
-            run_repl(&resolved, wired).await
+        Some(CliCommand::Exec {
+            prompt,
+            auto_approve,
+        }) => {
+            let combined = resolve_headless_prompt(&prompt)?;
+            let fork_id = resolve_initial_fork(&resolved, resume_id, cli.fork.as_deref()).await?;
+            execute_headless_turn(&cli, &resolved, resume_id, fork_id, &combined, auto_approve)
+                .await
         }
+        Some(CliCommand::Review {
+            uncommitted,
+            base,
+            commit,
+            instructions,
+        }) => {
+            resolved.policy_mode = PolicyMode::Plan;
+            let review_prompt = prepare_review_prompt(
+                &resolved.workspace_root,
+                uncommitted,
+                base.as_deref(),
+                commit.as_deref(),
+                &instructions.join(" "),
+            )?;
+            let fork_id = resolve_initial_fork(&resolved, resume_id, cli.fork.as_deref()).await?;
+            execute_headless_turn(&cli, &resolved, resume_id, fork_id, &review_prompt, false).await
+        }
+        Some(CliCommand::Resume {
+            session,
+            last,
+            all,
+            initial_prompt,
+        }) => {
+            handle_resume_subcommand(
+                &cli,
+                &resolved,
+                global_cfg.as_ref(),
+                project_cfg.as_ref(),
+                session.as_deref(),
+                last,
+                all,
+                initial_prompt,
+            )
+            .await
+        }
+        None => {
+            if cli.print {
+                let combined = resolve_headless_prompt(&cli.prompt)?;
+                let fork_id =
+                    resolve_initial_fork(&resolved, resume_id, cli.fork.as_deref()).await?;
+                execute_headless_turn(&cli, &resolved, resume_id, fork_id, &combined, false).await
+            } else {
+                let fork_id =
+                    resolve_initial_fork(&resolved, resume_id, cli.fork.as_deref()).await?;
+                let provider = build_provider(&resolved)?;
+                let wired = spawn_wired_session(&resolved, provider, resume_id, fork_id).await?;
+                let initial = (!cli.prompt.is_empty()).then(|| cli.prompt.join(" "));
+                run_repl(&resolved, global_cfg, project_cfg, catalog, wired, initial).await
+            }
+        }
+    }
+}
+
+fn load_config_layers(
+    cli: &Cli,
+) -> Result<(Option<config::FileConfig>, Option<config::FileConfig>), CliError> {
+    if let Some(explicit_path) = &cli.config {
+        let loaded = load_toml_file(explicit_path)?.ok_or_else(|| {
+            CliError::Config(format!(
+                "config file '{}' not found",
+                explicit_path.display()
+            ))
+        })?;
+        return Ok((None, Some(loaded)));
+    }
+    let global_path = default_global_config_path();
+    let glob = if global_path.is_absolute() {
+        load_toml_file(&global_path)?
+    } else {
+        None
+    };
+    let proj = if cli.trust_project_config {
+        load_toml_file(&cli.workspace.join(".medal.toml"))?
+    } else {
+        None
+    };
+    Ok((glob, proj))
+}
+
+const fn is_session_execution_command(cli: &Cli) -> bool {
+    matches!(
+        cli.command,
+        None | Some(
+            CliCommand::Run { .. }
+                | CliCommand::Exec { .. }
+                | CliCommand::Review { .. }
+                | CliCommand::Resume { .. }
+        )
+    )
+}
+
+async fn resolve_initial_resume_id(
+    cli: &Cli,
+    session_dir: &std::path::Path,
+) -> Result<Option<SessionId>, CliError> {
+    if cli.continue_session {
+        let store = JsonlSessionStore::new(session_dir);
+        let metas = store.list_sessions().await?;
+        let ws = std::fs::canonicalize(&cli.workspace).unwrap_or_else(|_| cli.workspace.clone());
+        let ws_str = ws.display().to_string();
+        let found = metas
+            .iter()
+            .find(|m| m.workspace_root.as_deref() == Some(ws_str.as_str()))
+            .map(|m| m.id)
+            .ok_or_else(|| {
+                CliError::Config(format!(
+                    "no previous session found for workspace '{ws_str}' (use 'medal sessions list --all' or 'medal resume --last --all')"
+                ))
+            })?;
+        return Ok(Some(found));
+    }
+
+    let Some(raw) = cli.resume.as_deref() else {
+        return Ok(None);
+    };
+    if let Ok(exact) = raw.trim().parse::<SessionId>() {
+        return Ok(Some(exact));
+    }
+    let metas = JsonlSessionStore::new(session_dir).list_sessions().await?;
+    resolve_session_id_prefix(&metas, raw).map(Some)
+}
+
+async fn resolve_initial_fork(
+    cfg: &config::ResolvedConfig,
+    resume_id: Option<SessionId>,
+    raw_fork: Option<&str>,
+) -> Result<Option<EntryId>, CliError> {
+    let Some(query) = raw_fork else {
+        return Ok(None);
+    };
+    if let Ok(exact) = query.trim().parse::<EntryId>() {
+        return Ok(Some(exact));
+    }
+    let Some(sid) = resume_id else {
+        return Err(CliError::Config(
+            "--fork requires --resume <session_id> or -c/--continue".to_owned(),
+        ));
+    };
+    let entries = JsonlSessionStore::new(&cfg.session_dir)
+        .load_entries(&sid)
+        .await?;
+    let state = SessionState::from_entries(sid, entries)?;
+    let branch = state.active_branch()?;
+    resolve_entry_id_prefix(&branch, query).map(Some)
+}
+
+async fn execute_headless_turn(
+    cli: &Cli,
+    resolved: &config::ResolvedConfig,
+    resume_id: Option<SessionId>,
+    fork_id: Option<EntryId>,
+    raw_prompt: &str,
+    auto_approve: bool,
+) -> Result<(), CliError> {
+    let expanded = expand_at_mentions(raw_prompt, &resolved.workspace_root);
+    let provider = build_provider(resolved)?;
+    let wired = spawn_wired_session(resolved, provider, resume_id, fork_id).await?;
+    let session_id = wired.session_id;
+
+    let renderer = (cli.output_format == OutputFormatArg::Text).then(|| {
+        TerminalRenderer::new(
+            io::stdout(),
+            Theme::new(resolved.use_color),
+            resolved.catalog_entry.pricing,
+        )
+    });
+    let mut sink = HeadlessSink::new(
+        cli.output_format,
+        io::stdout(),
+        renderer,
+        resolved.catalog_entry.pricing,
+    )
+    .ok_or_else(|| CliError::Config("failed to initialize output sink".to_owned()))?;
+
+    let approval = if auto_approve {
+        ApprovalHandler::AutoApprove
+    } else if !io::stdin().is_terminal() || cli.output_format != OutputFormatArg::Text {
+        ApprovalHandler::DenyAll
+    } else {
+        ApprovalHandler::Interactive
+    };
+    let stop = run_oneshot_with_sink(expanded.final_prompt, wired, &mut sink, approval).await?;
+    let last_text = sink.finish(session_id, &resolved.model_id, stop)?;
+    if let Some(out_path) = &cli.output_last_message {
+        write_last_message_file(out_path, &last_text)?;
+    }
+
+    match stop {
+        StopReason::Failed => Err(CliError::TurnFailed),
+        StopReason::MaxSteps => Err(CliError::MaxSteps),
+        StopReason::Cancelled => Err(CliError::Interrupted),
+        _ => Ok(()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_resume_subcommand(
+    cli: &Cli,
+    resolved: &config::ResolvedConfig,
+    global_cfg: Option<&config::FileConfig>,
+    project_cfg: Option<&config::FileConfig>,
+    session_query: Option<&str>,
+    last: bool,
+    all: bool,
+    initial_prompt: Option<String>,
+) -> Result<(), CliError> {
+    let store = JsonlSessionStore::new(&resolved.session_dir);
+    let metas = store.list_sessions().await?;
+    if metas.is_empty() {
+        println!("No sessions found in {}", resolved.session_dir.display());
+        return Ok(());
+    }
+
+    let ws_str = resolved.workspace_root.display().to_string();
+    let target_id = if let Some(query) = session_query {
+        resolve_session_id_prefix(&metas, query)?
+    } else if last {
+        metas
+            .iter()
+            .find(|m| all || m.workspace_root.as_deref() == Some(ws_str.as_str()))
+            .or_else(|| all.then(|| &metas[0]))
+            .map(|m| m.id)
+            .ok_or_else(|| {
+                CliError::Config(format!(
+                    "no recent session found for workspace '{ws_str}' (pass --all to search globally)"
+                ))
+            })?
+    } else {
+        println!("Recent sessions (pass 'medal resume <id|prefix>' or 'medal resume --last'):");
+        print_session_table(&metas, &ws_str, all, 15);
+        return Ok(());
+    };
+
+    // 用恢复会话的最新模型重新解析 Config（仅当用户未通过 CLI 显式指定 `--model`）。
+    let mut resume_cli = cli.clone();
+    if resume_cli.model.is_none() {
+        let entries = store.load_entries(&target_id).await?;
+        let state = SessionState::from_entries(target_id, entries)?;
+        if let Some(m) = state.model() {
+            resume_cli.model = Some(m.to_owned());
+        }
+    }
+    let (resumed_cfg, resumed_catalog) = resolve_with_gateway(
+        &resume_cli,
+        global_cfg.cloned(),
+        project_cfg.cloned(),
+        resolved.use_color,
+    )
+    .await?;
+    let fork_id = resolve_initial_fork(&resumed_cfg, Some(target_id), cli.fork.as_deref()).await?;
+
+    if cli.print {
+        let prompt = initial_prompt
+            .as_deref()
+            .filter(|p| !p.trim().is_empty())
+            .map_or_else(|| resolve_headless_prompt(&[]), |p| Ok(p.to_owned()))?;
+        return execute_headless_turn(cli, &resumed_cfg, Some(target_id), fork_id, &prompt, false)
+            .await;
+    }
+
+    let provider = build_provider(&resumed_cfg)?;
+    let wired = spawn_wired_session(&resumed_cfg, provider, Some(target_id), fork_id).await?;
+    run_repl(
+        &resumed_cfg,
+        global_cfg.cloned(),
+        project_cfg.cloned(),
+        resumed_catalog,
+        wired,
+        initial_prompt,
+    )
+    .await
+}
+
+fn resolve_headless_prompt(args: &[String]) -> Result<String, CliError> {
+    let arg_prompt = args.join(" ");
+    let piped = if io::stdin().is_terminal() {
+        None
+    } else {
+        let mut buf = String::new();
+        io::stdin().read_to_string(&mut buf)?;
+        let trimmed = buf.trim().to_owned();
+        (!trimmed.is_empty()).then_some(trimmed)
+    };
+
+    match (piped, !arg_prompt.trim().is_empty()) {
+        (Some(stdin_text), true) => Ok(format!("{arg_prompt}\n\n{stdin_text}")),
+        (Some(stdin_text), false) => Ok(stdin_text),
+        (None, true) => Ok(arg_prompt),
+        (None, false) => Err(CliError::Parse(
+            "no prompt provided (pass prompt arguments or pipe stdin)".to_owned(),
+        )),
     }
 }
 
@@ -144,8 +452,10 @@ async fn resolve_with_gateway(
     let needs_model = match cli.command {
         Some(
             CliCommand::Sessions { .. }
+            | CliCommand::Config { .. }
+            | CliCommand::Doctor
             | CliCommand::Models {
-                action: Some(ModelsAction::Sync),
+                action: Some(ModelsAction::Sync | ModelsAction::Show { .. }),
             },
         ) => false,
         Some(CliCommand::Models { .. }) => cli.model.is_some(),
@@ -158,7 +468,6 @@ async fn resolve_with_gateway(
             .lookup(Some(&entry.provider_id), &entry.model_id)
             .is_none()
     {
-        // 仅在本次调用中补全未知模型，再应用用户显式设置的能力和单步生成限制。
         match discover_gateway_model(entry, cfg.api_key.as_deref()).await {
             Ok(Some(found)) => {
                 catalog.insert(found);
@@ -213,6 +522,43 @@ async fn handle_models_command(
             }
             Ok(())
         }
+        ModelsAction::Show { model_id } => {
+            let entry = catalog
+                .lookup(None, &model_id)
+                .or_else(|| {
+                    model_id
+                        .split_once('/')
+                        .and_then(|(p, m)| catalog.lookup(Some(p), m))
+                })
+                .ok_or_else(|| {
+                    CliError::Config(format!("model '{model_id}' not found in catalog"))
+                })?;
+            println!("Model:         {} ({})", entry.model_id, entry.display_name);
+            println!("Provider:      {}", entry.provider_id);
+            println!("Protocol:      {:?}", entry.protocol);
+            println!(
+                "Base URL:      {}",
+                entry.base_url.as_deref().unwrap_or("(default)")
+            );
+            println!("Context:       {}", entry.capabilities.context_window);
+            println!("Max output:    {}", entry.capabilities.max_output_tokens);
+            println!("Thinking:      {}", entry.capabilities.supports_thinking);
+            println!(
+                "Prompt cache:  {}",
+                entry.capabilities.supports_prompt_cache
+            );
+            println!(
+                "Compaction:    {} tokens",
+                entry.recommended_budget().compaction_trigger_tokens()
+            );
+            if let Some(p) = entry.pricing {
+                println!(
+                    "Pricing:       ${:.2}/1M in, ${:.2}/1M out",
+                    p.input_per_mtok, p.output_per_mtok
+                );
+            }
+            Ok(())
+        }
     }
 }
 
@@ -221,36 +567,28 @@ async fn handle_sessions_command(
     cfg: &config::ResolvedConfig,
 ) -> Result<(), CliError> {
     let store = JsonlSessionStore::new(&cfg.session_dir);
+    let ws_str = cfg.workspace_root.display().to_string();
+
     match action {
-        SessionsAction::List => {
+        SessionsAction::List { all, limit } => {
             let sessions = store.list_sessions().await?;
             if sessions.is_empty() {
                 println!("No sessions found in {}", cfg.session_dir.display());
                 return Ok(());
             }
-            println!(
-                "{:<38} {:<22} {:<8} TITLE",
-                "SESSION_ID", "MODEL", "ENTRIES"
-            );
-            for meta in sessions {
-                let title = meta.title.as_deref().unwrap_or("(untitled)");
-                println!(
-                    "{:<38} {:<22} {:<8} {}",
-                    meta.id, meta.model, meta.entry_count, title
-                );
-            }
+            print_session_table(&sessions, &ws_str, all, limit);
             Ok(())
         }
         SessionsAction::Show { session_id } => {
-            let sid: SessionId = session_id.parse().map_err(|err| {
-                CliError::Parse(format!("invalid session_id '{session_id}': {err}"))
-            })?;
+            let metas = store.list_sessions().await?;
+            let sid = resolve_session_id_prefix(&metas, &session_id)?;
             let entries = store.load_entries(&sid).await?;
             let state = SessionState::from_entries(sid, entries)?;
             let branch = state.active_branch()?;
             println!(
-                "Session: {sid} | model={} | head={:?} | active_entries={}",
+                "Session: {sid} | model={} | title={:?} | head={:?} | active_entries={}",
                 state.model().unwrap_or("-"),
+                state.title().unwrap_or("(untitled)"),
                 state.head(),
                 branch.len()
             );
@@ -263,21 +601,109 @@ async fn handle_sessions_command(
             }
             Ok(())
         }
+        SessionsAction::Rename { session_id, title } => {
+            let new_title = title.join(" ").trim().to_owned();
+            if new_title.is_empty() {
+                return Err(CliError::Parse(
+                    "session title must not be empty".to_owned(),
+                ));
+            }
+            let metas = store.list_sessions().await?;
+            let sid = resolve_session_id_prefix(&metas, &session_id)?;
+            let entries = store.load_entries(&sid).await?;
+            let state = SessionState::from_entries(sid, entries)?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+            let entry = medal_protocol::SessionEntry::new(
+                state.head(),
+                now,
+                EntryPayload::SessionRenamed {
+                    title: new_title.clone(),
+                },
+            );
+            store.append(&sid, &entry).await?;
+            println!("Renamed session {sid} -> '{new_title}'");
+            Ok(())
+        }
+        SessionsAction::Export {
+            session_id,
+            output,
+            json,
+        } => {
+            let metas = store.list_sessions().await?;
+            let sid = resolve_session_id_prefix(&metas, &session_id)?;
+            let entries = store.load_entries(&sid).await?;
+            let state = SessionState::from_entries(sid, entries)?;
+            let branch = state.active_branch()?;
+            let rendered = render_export_content(&state, &branch, json)?;
+            if let Some(path) = output {
+                write_last_message_file(&path, &rendered)?;
+                println!("Exported session {sid} to {}", path.display());
+            } else {
+                print!("{rendered}");
+            }
+            Ok(())
+        }
+        SessionsAction::Delete { session_id } => {
+            let metas = store.list_sessions().await?;
+            let sid = resolve_session_id_prefix(&metas, &session_id)?;
+            let path = cfg.session_dir.join(format!("{sid}.jsonl"));
+            std::fs::remove_file(&path)?;
+            println!("Deleted session {sid} ({})", path.display());
+            Ok(())
+        }
     }
 }
 
-fn parse_optional_id<T>(raw: Option<&str>, label: &str) -> Result<Option<T>, CliError>
-where
-    T: std::str::FromStr,
-    T::Err: std::fmt::Display,
-{
-    match raw {
-        Some(s) => s
-            .trim()
-            .parse::<T>()
-            .map(Some)
-            .map_err(|err| CliError::Parse(format!("invalid {label} '{s}': {err}"))),
-        None => Ok(None),
+fn handle_config_command(action: ConfigAction, cfg: &config::ResolvedConfig) {
+    match action {
+        ConfigAction::Show => {
+            println!("{}", format_config_report(cfg));
+        }
+        ConfigAction::Path => {
+            let global_cfg = default_global_config_path();
+            let proj_cfg = cfg.workspace_root.join(".medal.toml");
+            println!("medal_home:     {}", cfg.medal_home.display());
+            println!(
+                "global_config:  {} (exists={})",
+                global_cfg.display(),
+                global_cfg.is_file()
+            );
+            println!(
+                "project_config: {} (exists={}, trusted={})",
+                proj_cfg.display(),
+                proj_cfg.is_file(),
+                cfg.trust_project_config
+            );
+            println!("session_dir:    {}", cfg.session_dir.display());
+            println!("catalog_cache:  {}", cfg.cache_path.display());
+        }
+    }
+}
+
+fn print_session_table(metas: &[SessionMeta], ws_str: &str, all: bool, limit: usize) {
+    let filtered: Vec<&SessionMeta> = metas
+        .iter()
+        .filter(|m| {
+            all || m.workspace_root.is_none() || m.workspace_root.as_deref() == Some(ws_str)
+        })
+        .take(limit)
+        .collect();
+    if filtered.is_empty() {
+        println!("No matching sessions for workspace '{ws_str}' (pass --all to view all)");
+        return;
+    }
+    println!(
+        "{:<38} {:<22} {:<8} TITLE",
+        "SESSION_ID", "MODEL", "ENTRIES"
+    );
+    for meta in filtered {
+        let title = meta.title.as_deref().unwrap_or("(untitled)");
+        println!(
+            "{:<38} {:<22} {:<8} {}",
+            meta.id, meta.model, meta.entry_count, title
+        );
     }
 }
 
@@ -300,6 +726,12 @@ fn summarize_entry(payload: &EntryPayload) -> String {
         } => format!("CompactionCheckpoint(~{estimated_tokens} tokens)"),
         EntryPayload::PolicyModeChanged { previous, current } => {
             format!("PolicyModeChanged({previous:?} -> {current:?})")
+        }
+        EntryPayload::ModelChanged { previous, current } => {
+            format!("ModelChanged({previous} -> {current})")
+        }
+        EntryPayload::SessionRenamed { title } => {
+            format!("SessionRenamed({title})")
         }
         EntryPayload::ApprovalRecorded {
             tool_name,

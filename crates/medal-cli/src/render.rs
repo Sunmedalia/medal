@@ -1,8 +1,8 @@
-//! 终端流式输出渲染器：分节展示 Thinking、正文、工具执行进度、审批提示与单轮成本账单。
+//! 终端流式输出渲染器：分节展示 Thinking、正文、工具执行进度、审批提示、上下文占比与费用账单。
 
 use std::io::Write;
 
-use medal_core::ThinkingMode;
+use medal_core::{ContextBreakdown, ThinkingMode};
 use medal_protocol::{AgentEvent, PolicyMode, StopReason, TokenUsage};
 use medal_provider::ModelPricing;
 use serde_json::Value;
@@ -124,6 +124,11 @@ impl<W: Write> TerminalRenderer<W> {
         self.pricing
     }
 
+    /// 热切换模型后更新当前定价估算器。
+    pub const fn set_pricing(&mut self, pricing: Option<ModelPricing>) {
+        self.pricing = pricing;
+    }
+
     /// 返回底层主题。
     pub const fn theme(&self) -> Theme {
         self.theme
@@ -134,6 +139,7 @@ impl<W: Write> TerminalRenderer<W> {
         &mut self,
         cfg: &ResolvedConfig,
         session_id: medal_protocol::SessionId,
+        custom_command_count: usize,
     ) -> Result<(), CliError> {
         let thinking_desc = match cfg.thinking.mode {
             ThinkingMode::Disabled => "disabled".to_owned(),
@@ -158,19 +164,86 @@ impl<W: Write> TerminalRenderer<W> {
             self.out,
             "{}",
             self.theme.dim(&format!(
-                "workspace={} | session={} | type /help for commands",
+                "workspace={} | session={} | memory={} | commands=25+{} | /help for commands",
                 cfg.workspace_root.display(),
-                session_id
+                session_id,
+                cfg.memory_files.len(),
+                custom_command_count
             ))
         )?;
         self.out.flush()?;
         Ok(())
     }
 
-    /// 输出一条普通提示信息。
+    /// 输出一条普通提示信息（带 `[medal]` 前缀）。
     pub fn write_notice(&mut self, msg: &str) -> Result<(), CliError> {
         self.end_stream_section()?;
         writeln!(self.out, "{}", self.theme.cyan(&format!("[medal] {msg}")))?;
+        self.out.flush()?;
+        Ok(())
+    }
+
+    /// 输出多行纯文本报表（用于 `/help`、`/context`、`/diff`、`/tools`、`/doctor` 等）。
+    pub fn write_plain(&mut self, text: &str) -> Result<(), CliError> {
+        self.end_stream_section()?;
+        writeln!(self.out, "{text}")?;
+        self.out.flush()?;
+        Ok(())
+    }
+
+    /// 以可视化进度条与分项列表渲染当前上下文预算占用情况（供 `/context` 使用）。
+    pub fn render_context_breakdown(
+        &mut self,
+        breakdown: &ContextBreakdown,
+    ) -> Result<(), CliError> {
+        self.end_stream_section()?;
+        let bar_width = 24usize;
+        let filled = usize::from(breakdown.utilization_percent) * bar_width / 100;
+        let empty = bar_width.saturating_sub(filled);
+        let bar = format!("[{}{}]", "#".repeat(filled), "-".repeat(empty));
+
+        writeln!(
+            self.out,
+            "{} {} {}% ({} / {} window, compact_at={})",
+            self.theme.bold("Context budget"),
+            self.theme.cyan(&bar),
+            breakdown.utilization_percent,
+            breakdown.total_estimated_tokens,
+            breakdown.context_window,
+            breakdown.compaction_trigger_tokens
+        )?;
+        writeln!(
+            self.out,
+            "  system_prompt:     {:>8} tokens",
+            breakdown.system_prompt_tokens
+        )?;
+        writeln!(
+            self.out,
+            "  tools_schema:      {:>8} tokens",
+            breakdown.tools_tokens
+        )?;
+        writeln!(
+            self.out,
+            "  compaction_sum:    {:>8} tokens",
+            breakdown.compaction_summary_tokens
+        )?;
+        writeln!(
+            self.out,
+            "  active_messages:   {:>8} tokens ({} msgs / {} branch entries / {} dag total)",
+            breakdown.messages_tokens,
+            breakdown.active_message_count,
+            breakdown.active_entry_count,
+            breakdown.total_dag_entries
+        )?;
+        if breakdown.needs_compaction {
+            writeln!(
+                self.out,
+                "  {}",
+                self.theme.yellow(
+                    "note: context is at or above compaction trigger; /compact recommended"
+                )
+            )?;
+        }
         self.out.flush()?;
         Ok(())
     }
@@ -184,43 +257,13 @@ impl<W: Write> TerminalRenderer<W> {
             | AgentEvent::ToolProgress { .. }
             | AgentEvent::ToolFinished { .. }
             | AgentEvent::ApprovalRequested { .. } => self.render_tool_event(event)?,
-            AgentEvent::ContextCompacted {
-                checkpoint_id,
-                estimated_tokens,
-                ..
-            } => {
-                self.end_stream_section()?;
-                writeln!(
-                    self.out,
-                    "{}",
-                    self.theme.cyan(&format!(
-                        "[compacted checkpoint {checkpoint_id}, ~{estimated_tokens} tokens]"
-                    ))
-                )?;
-                self.out.flush()?;
-            }
-            AgentEvent::PolicyModeChanged { previous, current } => {
-                self.end_stream_section()?;
-                writeln!(
-                    self.out,
-                    "{}",
-                    self.theme.cyan(&format!(
-                        "[policy mode: {} -> {}]",
-                        format_policy_mode(*previous),
-                        format_policy_mode(*current)
-                    ))
-                )?;
-                self.out.flush()?;
-            }
-            AgentEvent::SessionForked { new_head_id, .. } => {
-                self.end_stream_section()?;
-                writeln!(
-                    self.out,
-                    "{}",
-                    self.theme.cyan(&format!("[forked head -> {new_head_id}]"))
-                )?;
-                self.out.flush()?;
-            }
+            AgentEvent::ContextCompacted { .. }
+            | AgentEvent::PolicyModeChanged { .. }
+            | AgentEvent::ThinkingChanged { .. }
+            | AgentEvent::ModelChanged { .. }
+            | AgentEvent::SessionRenamed { .. }
+            | AgentEvent::SessionApprovalsCleared { .. }
+            | AgentEvent::SessionForked { .. } => self.render_control_event(event)?,
             AgentEvent::Error { code, message, .. } => {
                 self.end_stream_section()?;
                 writeln!(
@@ -241,6 +284,44 @@ impl<W: Write> TerminalRenderer<W> {
             }
             _ => {}
         }
+        Ok(())
+    }
+
+    fn render_control_event(&mut self, event: &AgentEvent) -> Result<(), CliError> {
+        self.end_stream_section()?;
+        let line = match event {
+            AgentEvent::ContextCompacted {
+                checkpoint_id,
+                estimated_tokens,
+                ..
+            } => format!("[compacted checkpoint {checkpoint_id}, ~{estimated_tokens} tokens]"),
+            AgentEvent::PolicyModeChanged { previous, current } => format!(
+                "[policy mode: {} -> {}]",
+                format_policy_mode(*previous),
+                format_policy_mode(*current)
+            ),
+            AgentEvent::ThinkingChanged { thinking } => {
+                let desc = thinking
+                    .effort
+                    .map_or_else(|| "disabled".to_owned(), |e| e.as_str().to_owned());
+                format!("[thinking effort: {desc}]")
+            }
+            AgentEvent::ModelChanged { previous, current } => {
+                format!("[model: {previous} -> {current}]")
+            }
+            AgentEvent::SessionRenamed { title } => {
+                format!("[session title: {title}]")
+            }
+            AgentEvent::SessionApprovalsCleared { cleared_count } => {
+                format!("[cleared {cleared_count} session tool approval(s)]")
+            }
+            AgentEvent::SessionForked { new_head_id, .. } => {
+                format!("[forked head -> {new_head_id}]")
+            }
+            _ => return Ok(()),
+        };
+        writeln!(self.out, "{}", self.theme.cyan(&line))?;
+        self.out.flush()?;
         Ok(())
     }
 
@@ -337,6 +418,8 @@ impl<W: Write> TerminalRenderer<W> {
 pub fn format_policy_mode(mode: PolicyMode) -> &'static str {
     if mode == PolicyMode::Standard {
         "standard"
+    } else if mode == PolicyMode::Plan {
+        "plan"
     } else if mode == PolicyMode::AutoEdit {
         "auto-edit"
     } else if mode == PolicyMode::BypassApprovals {

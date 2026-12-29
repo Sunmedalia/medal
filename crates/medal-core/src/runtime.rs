@@ -9,7 +9,7 @@
 //! 3. **树形结构化取消**：`session_token -> turn_token -> batch_token / subagent_token`，任一层级
 //!    中断自动级联清理全部在途流与子任务。
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -17,16 +17,19 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::StreamExt;
 use medal_protocol::{
-    AgentEvent, Command, ContentBlock, EntryId, EntryPayload, ErrorCode, PolicyMode, SessionEntry,
-    SessionId, StopReason, TokenUsage, ToolCall, ToolCallId, TurnId,
+    AgentEvent, CacheTtl, Command, ContentBlock, EntryId, EntryPayload, ErrorCode, PolicyMode,
+    SessionEntry, SessionId, StopReason, ThinkingConfig, TokenUsage, ToolCall, ToolCallId,
+    ToolSpec, TurnId,
 };
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, RwLock, mpsc};
+use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
-use crate::context::{ContextBudget, ContextProjector, ProjectionConfig, TokenEstimator};
+use crate::context::{
+    ContextBreakdown, ContextBudget, ContextProjector, ProjectionConfig, TokenEstimator,
+};
 use crate::error::{CoreError, ProviderError, StateError};
 use crate::pipeline::{ApprovalBroker, MalformedInputMap, ToolPipeline};
 use crate::policy::PolicyEngine;
@@ -34,7 +37,7 @@ use crate::ports::{
     CompactionRequest, CompactionStrategy, ExecutionSandbox, Hook, ModelProvider, ModelRequest,
     ModelStreamEvent, SessionStore, TurnHookAction,
 };
-use crate::state::SessionState;
+use crate::state::{RewindPoint, SessionState};
 use crate::tool::ToolRegistry;
 use crate::truncation::TruncationConfig;
 
@@ -151,7 +154,82 @@ impl fmt::Debug for RuntimeDeps {
 #[derive(Clone)]
 pub struct SessionHandle {
     session_id: SessionId,
-    cmd_tx: mpsc::Sender<Command>,
+    cmd_tx: mpsc::Sender<ActorMessage>,
+}
+
+/// 运行中通过 `/model` 热切换模型时提供的完整模型配置与依赖包。
+pub struct ModelSwitchSpec {
+    /// 目标模型标识。
+    pub model_id: String,
+    /// 面向目标模型的新 `ModelProvider` 实例。
+    pub provider: Arc<dyn ModelProvider>,
+    /// 绑定的压缩策略实现（如绑定新 Provider 的 `ModelCompactor`）。
+    pub compactor: Arc<dyn CompactionStrategy>,
+    /// 目标模型的上下文预算。
+    pub budget: ContextBudget,
+    /// 目标模型的单步输出 Token 上限。
+    pub max_tokens: u32,
+    /// 目标模型推荐或用户指定的思考配置。
+    pub thinking: ThinkingConfig,
+    /// Prompt Cache 保留时长。
+    pub cache_ttl: CacheTtl,
+    /// 可选替换工具注册表（例如更新 `SubagentSpawner` 中绑定的模型与预算）。
+    pub registry: Option<Arc<ToolRegistry>>,
+}
+
+impl fmt::Debug for ModelSwitchSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ModelSwitchSpec")
+            .field("model_id", &self.model_id)
+            .field("budget", &self.budget)
+            .field("max_tokens", &self.max_tokens)
+            .field("thinking", &self.thinking)
+            .field("cache_ttl", &self.cache_ttl)
+            .field("has_registry_override", &self.registry.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// 会话运行时的只读全量状态快照（供 `/status`、`/context`、`/tools`、`/rewind` 与 `/permissions` 使用）。
+#[derive(Debug, Clone)]
+pub struct SessionSnapshot {
+    /// 当前会话 ID。
+    pub session_id: SessionId,
+    /// 会话标题（如已通过 `/rename` 设置）。
+    pub title: Option<String>,
+    /// 会话绑定的工作区根目录。
+    pub workspace_root: Option<String>,
+    /// 当前生效的模型标识。
+    pub model: String,
+    /// 当前活跃分支尖端节点 ID。
+    pub head_entry_id: Option<EntryId>,
+    /// 当前策略评估模式。
+    pub policy_mode: PolicyMode,
+    /// 当前思考/推理配置。
+    pub thinking: ThinkingConfig,
+    /// 当前上下文预算。
+    pub budget: ContextBudget,
+    /// 当前会话累计 Token 消耗。
+    pub cumulative_usage: TokenUsage,
+    /// 当前会话已授予的 `ApproveForSession` 工具列表。
+    pub session_approved_tools: BTreeSet<String>,
+    /// 当前注册表中的全部工具规格。
+    pub tools: Vec<ToolSpec>,
+    /// 上下文窗口拆解详情。
+    pub context: ContextBreakdown,
+    /// 活跃分支上的全部可回退轮次节点。
+    pub rewind_points: Vec<RewindPoint>,
+}
+
+enum ActorMessage {
+    Command(Command),
+    SwitchModel {
+        spec: Box<ModelSwitchSpec>,
+        reply: oneshot::Sender<Result<(), CoreError>>,
+    },
+    Snapshot {
+        reply: oneshot::Sender<Result<SessionSnapshot, CoreError>>,
+    },
 }
 
 impl fmt::Debug for SessionHandle {
@@ -170,9 +248,12 @@ impl SessionHandle {
 
     /// 发送任意协议 [`Command`] 到会话运行时。
     pub async fn send(&self, cmd: Command) -> Result<(), CoreError> {
-        self.cmd_tx.send(cmd).await.map_err(|_| CoreError::Config {
-            message: "session runtime channel is closed".to_owned(),
-        })
+        self.cmd_tx
+            .send(ActorMessage::Command(cmd))
+            .await
+            .map_err(|_| CoreError::Config {
+                message: "session runtime channel is closed".to_owned(),
+            })
     }
 
     /// 发起一轮纯文本对话 Turn。
@@ -207,9 +288,58 @@ impl SessionHandle {
         self.send(Command::ApproveTool { call_id, decision }).await
     }
 
-    /// 运行中动态切换 [`PolicyMode`]（支持切入/退出 Bypass 模式并在会话日志审计留痕）。
+    /// 运行中动态切换 [`PolicyMode`]（支持切入/退出 Bypass 或 `Plan` 模式并在会话日志审计留痕）。
     pub async fn set_policy_mode(&self, mode: PolicyMode) -> Result<(), CoreError> {
         self.send(Command::SetPolicyMode { mode }).await
+    }
+
+    /// 动态更新推理/思考配置（如 `/effort`）。
+    pub async fn set_thinking(&self, thinking: ThinkingConfig) -> Result<(), CoreError> {
+        self.send(Command::SetThinking { thinking }).await
+    }
+
+    /// 更新当前会话标题并写入事件日志（如 `/rename`）。
+    pub async fn rename_session(&self, title: impl Into<String>) -> Result<(), CoreError> {
+        self.send(Command::RenameSession {
+            title: title.into(),
+        })
+        .await
+    }
+
+    /// 清空当前会话已授予的工具级临时放行许可。
+    pub async fn clear_session_approvals(&self) -> Result<(), CoreError> {
+        self.send(Command::ClearSessionApprovals).await
+    }
+
+    /// 在空闲时热切换当前会话的底层模型与 Provider，并写入 `ModelChanged` 审计节点。
+    pub async fn switch_model(&self, spec: ModelSwitchSpec) -> Result<(), CoreError> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ActorMessage::SwitchModel {
+                spec: Box::new(spec),
+                reply: tx,
+            })
+            .await
+            .map_err(|_| CoreError::Config {
+                message: "session runtime channel is closed".to_owned(),
+            })?;
+        rx.await.map_err(|_| CoreError::Config {
+            message: "session runtime terminated before acknowledging model switch".to_owned(),
+        })?
+    }
+
+    /// 获取当前运行时的只读全量状态快照（上下文拆解、工具表、策略模式与回退点）。
+    pub async fn snapshot(&self) -> Result<SessionSnapshot, CoreError> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ActorMessage::Snapshot { reply: tx })
+            .await
+            .map_err(|_| CoreError::Config {
+                message: "session runtime channel is closed".to_owned(),
+            })?;
+        rx.await.map_err(|_| CoreError::Config {
+            message: "session runtime terminated before returning snapshot".to_owned(),
+        })?
     }
 
     /// 在空闲时主动触发上下文压缩。
@@ -250,6 +380,7 @@ impl AgentRuntime {
             EntryPayload::SessionCreated {
                 model: config.model.clone(),
                 system_prompt: config.system_prompt.clone(),
+                workspace_root: Some(config.workspace_root.display().to_string()),
             },
         );
         deps.store.append(&session_id, &root).await?;
@@ -380,7 +511,7 @@ struct SessionActor {
     approvals: ApprovalBroker,
     steer_queue: Arc<Mutex<VecDeque<Vec<ContentBlock>>>>,
     session_token: CancellationToken,
-    cmd_rx: mpsc::Receiver<Command>,
+    cmd_rx: mpsc::Receiver<ActorMessage>,
     event_tx: mpsc::Sender<AgentEvent>,
     active_task: Option<ActiveTask>,
 }
@@ -390,7 +521,7 @@ impl SessionActor {
         state: SessionState,
         config: RuntimeConfig,
         deps: RuntimeDeps,
-        cmd_rx: mpsc::Receiver<Command>,
+        cmd_rx: mpsc::Receiver<ActorMessage>,
         event_tx: mpsc::Sender<AgentEvent>,
     ) -> Self {
         let journal = SessionJournal::new(state, Arc::clone(&deps.store));
@@ -435,14 +566,22 @@ impl SessionActor {
     async fn run(mut self) {
         loop {
             tokio::select! {
-                maybe_cmd = self.cmd_rx.recv() => {
-                    match maybe_cmd {
-                        Some(Command::Shutdown) | None => {
+                maybe_msg = self.cmd_rx.recv() => {
+                    match maybe_msg {
+                        Some(ActorMessage::Command(Command::Shutdown)) | None => {
                             self.shutdown_active_task().await;
                             break;
                         }
-                        Some(cmd) => {
+                        Some(ActorMessage::Command(cmd)) => {
                             self.handle_command(cmd).await;
+                        }
+                        Some(ActorMessage::SwitchModel { spec, reply }) => {
+                            let res = self.handle_switch_model(*spec).await;
+                            let _ = reply.send(res);
+                        }
+                        Some(ActorMessage::Snapshot { reply }) => {
+                            let res = self.build_snapshot().await;
+                            let _ = reply.send(res);
                         }
                     }
                 }
@@ -559,8 +698,7 @@ impl SessionActor {
     async fn handle_command(&mut self, cmd: Command) {
         match cmd {
             Command::ApproveTool { call_id, decision } => {
-                let resolved = self.approvals.resolve(&call_id, decision).await;
-                if !resolved {
+                if !self.approvals.resolve(&call_id, decision).await {
                     self.emit_error(
                         None,
                         ErrorCode::InvalidState,
@@ -570,74 +708,37 @@ impl SessionActor {
                     .await;
                 }
             }
-            Command::Cancel => match &self.active_task {
-                Some(ActiveTask::Turn(turn)) => {
-                    turn.token.cancel();
-                    self.steer_queue.lock().await.clear();
-                    self.approvals.cancel_all().await;
-                }
-                Some(ActiveTask::Compaction(comp)) => {
-                    comp.token.cancel();
-                }
-                None => {}
-            },
-            Command::Steer { content } => match &self.active_task {
-                Some(ActiveTask::Turn(_)) => {
-                    self.steer_queue.lock().await.push_back(content);
-                }
-                Some(ActiveTask::Compaction(_)) => {
-                    self.emit_error(
-                        None,
-                        ErrorCode::InvalidState,
-                        "cannot steer while compaction is active".to_owned(),
-                        true,
-                    )
+            Command::Cancel => self.cancel_active_task().await,
+            Command::Steer { content } => self.handle_steer(content).await,
+            Command::SetPolicyMode { mode } => self.handle_set_policy_mode(mode).await,
+            Command::SetThinking { thinking } => {
+                self.config.projection.thinking = thinking.clone();
+                let _ = self
+                    .event_tx
+                    .send(AgentEvent::ThinkingChanged { thinking })
                     .await;
-                }
-                None => {
-                    self.start_turn(content).await;
-                }
-            },
-            Command::SetPolicyMode { mode } => {
-                self.handle_set_policy_mode(mode).await;
             }
-            Command::Prompt { content } => {
-                if self.active_task.is_some() {
-                    self.emit_error(
-                        None,
-                        ErrorCode::InvalidState,
-                        "cannot start a new prompt while a task is active; use Steer or Cancel"
-                            .to_owned(),
-                        true,
-                    )
+            Command::RenameSession { title } => self.handle_rename_session(title).await,
+            Command::ClearSessionApprovals => {
+                let cleared_count = self.policy.write().await.clear_session_approvals();
+                let _ = self
+                    .event_tx
+                    .send(AgentEvent::SessionApprovalsCleared { cleared_count })
                     .await;
-                } else {
-                    self.steer_queue.lock().await.clear();
-                    self.start_turn(content).await;
-                }
             }
+            Command::Prompt { content } => self.handle_prompt_command(content).await,
             Command::Compact { instructions } => {
                 if self.active_task.is_some() {
-                    self.emit_error(
-                        None,
-                        ErrorCode::InvalidState,
-                        "cannot compact session while a task is active".to_owned(),
-                        true,
-                    )
-                    .await;
+                    self.emit_busy_error("cannot compact session while a task is active")
+                        .await;
                 } else {
                     self.start_manual_compact(instructions);
                 }
             }
             Command::Fork { from_entry_id } => {
                 if self.active_task.is_some() {
-                    self.emit_error(
-                        None,
-                        ErrorCode::InvalidState,
-                        "cannot fork session while a task is active".to_owned(),
-                        true,
-                    )
-                    .await;
+                    self.emit_busy_error("cannot fork session while a task is active")
+                        .await;
                 } else {
                     self.handle_fork(from_entry_id).await;
                 }
@@ -652,6 +753,46 @@ impl SessionActor {
                 )
                 .await;
             }
+        }
+    }
+
+    async fn emit_busy_error(&self, message: &str) {
+        self.emit_error(None, ErrorCode::InvalidState, message.to_owned(), true)
+            .await;
+    }
+
+    async fn cancel_active_task(&self) {
+        match &self.active_task {
+            Some(ActiveTask::Turn(turn)) => {
+                turn.token.cancel();
+                self.steer_queue.lock().await.clear();
+                self.approvals.cancel_all().await;
+            }
+            Some(ActiveTask::Compaction(comp)) => comp.token.cancel(),
+            None => {}
+        }
+    }
+
+    async fn handle_steer(&mut self, content: Vec<ContentBlock>) {
+        match &self.active_task {
+            Some(ActiveTask::Turn(_)) => self.steer_queue.lock().await.push_back(content),
+            Some(ActiveTask::Compaction(_)) => {
+                self.emit_busy_error("cannot steer while compaction is active")
+                    .await;
+            }
+            None => self.start_turn(content).await,
+        }
+    }
+
+    async fn handle_prompt_command(&mut self, content: Vec<ContentBlock>) {
+        if self.active_task.is_some() {
+            self.emit_busy_error(
+                "cannot start a new prompt while a task is active; use Steer or Cancel",
+            )
+            .await;
+        } else {
+            self.steer_queue.lock().await.clear();
+            self.start_turn(content).await;
         }
     }
 
@@ -682,6 +823,112 @@ impl SessionActor {
                 current: mode,
             })
             .await;
+    }
+
+    async fn handle_rename_session(&self, title: String) {
+        let trimmed = title.trim().to_owned();
+        if trimmed.is_empty() {
+            self.emit_error(
+                None,
+                ErrorCode::InvalidState,
+                "session title must not be empty".to_owned(),
+                true,
+            )
+            .await;
+            return;
+        }
+        if let Err(err) = self
+            .journal
+            .append_payload(EntryPayload::SessionRenamed {
+                title: trimmed.clone(),
+            })
+            .await
+        {
+            self.emit_error(
+                None,
+                ErrorCode::Store,
+                format!("failed to persist session title: {err}"),
+                true,
+            )
+            .await;
+            return;
+        }
+        let _ = self
+            .event_tx
+            .send(AgentEvent::SessionRenamed { title: trimmed })
+            .await;
+    }
+
+    async fn handle_switch_model(&mut self, spec: ModelSwitchSpec) -> Result<(), CoreError> {
+        if self.active_task.is_some() {
+            return Err(CoreError::Config {
+                message: "cannot switch model while a task is active".to_owned(),
+            });
+        }
+        let previous = self.config.model.clone();
+        let current = spec.model_id.clone();
+
+        self.journal
+            .append_payload(EntryPayload::ModelChanged {
+                previous: previous.clone(),
+                current: current.clone(),
+            })
+            .await?;
+
+        self.config.model.clone_from(&spec.model_id);
+        self.config.budget = spec.budget;
+        self.config.projection.model_override = Some(spec.model_id);
+        self.config.projection.max_tokens = spec.max_tokens;
+        self.config.projection.thinking = spec.thinking;
+        self.config.projection.cache_ttl = spec.cache_ttl;
+        self.deps.provider = spec.provider;
+        self.deps.compactor = spec.compactor;
+        if let Some(registry) = spec.registry {
+            self.deps.registry = registry;
+        }
+
+        let _ = self
+            .event_tx
+            .send(AgentEvent::ModelChanged { previous, current })
+            .await;
+        Ok(())
+    }
+
+    async fn build_snapshot(&self) -> Result<SessionSnapshot, CoreError> {
+        let (policy_mode, session_approved_tools) = {
+            let guard = self.policy.read().await;
+            (guard.mode(), guard.session_approved_tools().clone())
+        };
+        let tools = self.deps.registry.specs();
+        let snapshot = self
+            .journal
+            .with_state(|state| -> Result<SessionSnapshot, CoreError> {
+                let context = ContextProjector::inspect(
+                    state,
+                    &self.deps.registry,
+                    &self.config.budget,
+                    self.deps.estimator.as_ref(),
+                    &self.config.projection,
+                )?;
+                let rewind_points = state.rewind_points()?;
+                Ok(SessionSnapshot {
+                    session_id: state.session_id(),
+                    title: state.title().map(str::to_owned),
+                    workspace_root: state.workspace_root().map(str::to_owned),
+                    model: self.config.model.clone(),
+                    head_entry_id: state.head(),
+                    policy_mode,
+                    thinking: self.config.projection.thinking.clone(),
+                    budget: self.config.budget,
+                    cumulative_usage: state.cumulative_usage(),
+                    session_approved_tools,
+                    tools,
+                    context,
+                    rewind_points,
+                })
+            })
+            .await?;
+        Ok(snapshot)
     }
 
     fn start_manual_compact(&mut self, instructions: Option<String>) {

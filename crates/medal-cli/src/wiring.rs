@@ -10,7 +10,7 @@ use medal_core::{
     RuntimeConfig, RuntimeDeps, SessionHandle, SessionStore, ShellPrefixPolicy, SubagentSpawner,
     TokenEstimator, ToolRegistry, TruncationConfig,
 };
-use medal_protocol::{AgentEvent, EntryId, SessionId};
+use medal_protocol::{AgentEvent, EntryId, SessionEntry, SessionId, SessionMeta};
 use medal_provider::build_provider_from_catalog_entry;
 use medal_sandbox::{NoopSandbox, default_sandbox_for_platform};
 use medal_store::{JsonlSessionStore, MemorySessionStore};
@@ -69,10 +69,57 @@ pub fn build_policy_engine(cfg: &ResolvedConfig) -> PolicyEngine {
     engine
 }
 
+/// 为指定模型配置构造对应的 `CodingToolpack` 工具注册表与 `CompactionStrategy`（供启动与热切换共用）。
+pub async fn build_coding_registry_and_compactor(
+    cfg: &ResolvedConfig,
+    provider: &Arc<dyn ModelProvider>,
+    sandbox: &Arc<dyn ExecutionSandbox>,
+    policy: &PolicyEngine,
+) -> Result<(Arc<ToolRegistry>, Arc<dyn CompactionStrategy>), CliError> {
+    let estimator: Arc<dyn TokenEstimator> = Arc::new(HeuristicTokenEstimator);
+    let compactor: Arc<dyn CompactionStrategy> = Arc::new(ModelCompactor::new(
+        Arc::clone(provider),
+        Arc::clone(&estimator),
+    ));
+
+    // 子代理使用基础 6 个文件/搜索/Shell 工具并接入独立内存存储，杜绝子代理历史污染用户会话与套娃派生。
+    let mut base_registry = ToolRegistry::new();
+    register_coding_tools(&mut base_registry, None).await?;
+    let subagent_store: Arc<dyn SessionStore> = Arc::new(MemorySessionStore::new());
+    let truncation = TruncationConfig::default();
+    let default_tool_timeout = Duration::from_secs(120);
+    let projection = ProjectionConfig {
+        model_override: Some(cfg.catalog_entry.model_id.clone()),
+        max_tokens: cfg.max_tokens,
+        thinking: cfg.thinking.clone(),
+        cache_ttl: cfg.cache_ttl,
+        ..ProjectionConfig::default()
+    };
+
+    let spawner = SubagentSpawner {
+        base_model: cfg.catalog_entry.model_id.clone(),
+        workspace_root: cfg.workspace_root.clone(),
+        provider: Arc::clone(provider),
+        store: subagent_store,
+        sandbox: Arc::clone(sandbox),
+        registry: Arc::new(base_registry),
+        policy: policy.clone(),
+        hooks: Vec::new(),
+        compactor: Arc::clone(&compactor),
+        estimator,
+        budget: cfg.budget,
+        projection,
+        default_tool_timeout,
+        truncation,
+        sandbox_enabled: cfg.sandbox_enabled,
+    };
+
+    let mut parent_registry = ToolRegistry::new();
+    register_coding_tools(&mut parent_registry, Some(spawner)).await?;
+    Ok((Arc::new(parent_registry), compactor))
+}
+
 /// 注入外部 [`ModelProvider`] 并装配完整的 [`AgentRuntime`]，支持新建、恢复与分叉会话。
-///
-/// 设计意图：允许调用方或 E2E 测试显式传入自定义 `provider`（如脚本化 Mock Provider），
-/// 同时走通真实的 `JsonlSessionStore`、沙箱、`PolicyEngine` 与 `CodingToolpack` 管线。
 pub async fn spawn_wired_session(
     cfg: &ResolvedConfig,
     provider: Arc<dyn ModelProvider>,
@@ -119,20 +166,17 @@ async fn build_runtime_bundle(
     cfg: &ResolvedConfig,
     provider: Arc<dyn ModelProvider>,
 ) -> Result<(RuntimeConfig, RuntimeDeps), CliError> {
-    let store: Arc<dyn SessionStore> = Arc::new(JsonlSessionStore::new(&cfg.session_dir));
+    let store: Arc<dyn SessionStore> = if cfg.ephemeral {
+        Arc::new(MemorySessionStore::new())
+    } else {
+        Arc::new(JsonlSessionStore::new(&cfg.session_dir))
+    };
     let sandbox = build_sandbox(cfg)?;
     let policy = build_policy_engine(cfg);
     let estimator: Arc<dyn TokenEstimator> = Arc::new(HeuristicTokenEstimator);
-    let compactor: Arc<dyn CompactionStrategy> = Arc::new(ModelCompactor::new(
-        Arc::clone(&provider),
-        Arc::clone(&estimator),
-    ));
+    let (registry, compactor) =
+        build_coding_registry_and_compactor(cfg, &provider, &sandbox, &policy).await?;
 
-    // 设计意图：子代理使用基础 6 个文件/搜索/Shell 工具并接入独立的内存会话存储，
-    // 既避免子代理历史混入用户的顶级会话列表，又杜绝子代理无限递归派发。
-    let mut base_registry = ToolRegistry::new();
-    register_coding_tools(&mut base_registry, None).await?;
-    let subagent_store: Arc<dyn SessionStore> = Arc::new(MemorySessionStore::new());
     let truncation = TruncationConfig::default();
     let default_tool_timeout = Duration::from_secs(120);
     let projection = ProjectionConfig {
@@ -142,27 +186,6 @@ async fn build_runtime_bundle(
         cache_ttl: cfg.cache_ttl,
         ..ProjectionConfig::default()
     };
-
-    let spawner = SubagentSpawner {
-        base_model: cfg.catalog_entry.model_id.clone(),
-        workspace_root: cfg.workspace_root.clone(),
-        provider: Arc::clone(&provider),
-        store: subagent_store,
-        sandbox: Arc::clone(&sandbox),
-        registry: Arc::new(base_registry),
-        policy: policy.clone(),
-        hooks: Vec::new(),
-        compactor: Arc::clone(&compactor),
-        estimator: Arc::clone(&estimator),
-        budget: cfg.budget,
-        projection: projection.clone(),
-        default_tool_timeout,
-        truncation: truncation.clone(),
-        sandbox_enabled: cfg.sandbox_enabled,
-    };
-
-    let mut parent_registry = ToolRegistry::new();
-    register_coding_tools(&mut parent_registry, Some(spawner)).await?;
 
     let runtime_cfg = RuntimeConfig {
         model: cfg.model_id.clone(),
@@ -181,7 +204,7 @@ async fn build_runtime_bundle(
         provider,
         store,
         sandbox,
-        registry: Arc::new(parent_registry),
+        registry,
         policy,
         hooks: Vec::new(),
         compactor,
@@ -214,5 +237,58 @@ async fn apply_initial_fork(
                 ));
             }
         }
+    }
+}
+
+/// 按完整 UUID 或唯一字符串前缀解析历史会话 ID。
+pub fn resolve_session_id_prefix(
+    metas: &[SessionMeta],
+    query: &str,
+) -> Result<SessionId, CliError> {
+    let trimmed = query.trim();
+    if let Ok(exact) = trimmed.parse::<SessionId>() {
+        return Ok(exact);
+    }
+    let needle = trimmed.to_ascii_lowercase();
+    let matches: Vec<SessionId> = metas
+        .iter()
+        .filter(|m| m.id.to_string().to_ascii_lowercase().starts_with(&needle))
+        .map(|m| m.id)
+        .collect();
+
+    match matches.as_slice() {
+        [only] => Ok(*only),
+        [] => Err(CliError::Parse(format!(
+            "no session found matching '{trimmed}'"
+        ))),
+        many => Err(CliError::Parse(format!(
+            "ambiguous session prefix '{trimmed}' matched {} sessions",
+            many.len()
+        ))),
+    }
+}
+
+/// 按完整 UUID 或唯一字符串前缀解析当前活跃分支中的历史节点 [`EntryId`]。
+pub fn resolve_entry_id_prefix(branch: &[&SessionEntry], query: &str) -> Result<EntryId, CliError> {
+    let trimmed = query.trim();
+    if let Ok(exact) = trimmed.parse::<EntryId>() {
+        return Ok(exact);
+    }
+    let needle = trimmed.to_ascii_lowercase();
+    let matches: Vec<EntryId> = branch
+        .iter()
+        .filter(|e| e.id.to_string().to_ascii_lowercase().starts_with(&needle))
+        .map(|e| e.id)
+        .collect();
+
+    match matches.as_slice() {
+        [only] => Ok(*only),
+        [] => Err(CliError::Parse(format!(
+            "no entry found matching '{trimmed}' in active branch"
+        ))),
+        many => Err(CliError::Parse(format!(
+            "ambiguous entry prefix '{trimmed}' matched {} entries",
+            many.len()
+        ))),
     }
 }

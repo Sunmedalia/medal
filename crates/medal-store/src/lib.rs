@@ -27,23 +27,40 @@ pub(crate) fn build_session_meta(
     let first = entries.first()?;
     let last = entries.last()?;
 
-    let model = entries
-        .iter()
-        .find_map(|entry| match &entry.payload {
-            EntryPayload::SessionCreated { model, .. } => Some(model.clone()),
-            _ => None,
-        })
-        .unwrap_or_default();
+    let mut initial_model = String::new();
+    let mut latest_model: Option<String> = None;
+    let mut workspace_root: Option<String> = None;
+    let mut explicit_title: Option<String> = None;
+    let mut first_user_title: Option<String> = None;
 
-    let title = entries.iter().find_map(|entry| match &entry.payload {
-        EntryPayload::UserMessage { content } => extract_title_from_blocks(content),
-        _ => None,
-    });
+    for entry in entries {
+        match &entry.payload {
+            EntryPayload::SessionCreated {
+                model,
+                workspace_root: ws,
+                ..
+            } => {
+                initial_model.clone_from(model);
+                workspace_root.clone_from(ws);
+            }
+            EntryPayload::ModelChanged { current, .. } => {
+                latest_model = Some(current.clone());
+            }
+            EntryPayload::SessionRenamed { title } => {
+                explicit_title = Some(title.clone());
+            }
+            EntryPayload::UserMessage { content } if first_user_title.is_none() => {
+                first_user_title = extract_title_from_blocks(content);
+            }
+            _ => {}
+        }
+    }
 
     Some(SessionMeta {
         id: session_id,
-        title,
-        model,
+        title: explicit_title.or(first_user_title),
+        model: latest_model.unwrap_or(initial_model),
+        workspace_root,
         created_at_ms: first.timestamp_ms,
         updated_at_ms: last.timestamp_ms,
         entry_count: entries.len(),
