@@ -116,37 +116,41 @@ struct TurnRestoreGuard {
 }
 
 impl TurnRestoreGuard {
-    async fn restore(&mut self, ctrl: &mut SessionController, state: &mut TuiState, width: u16) {
+    async fn restore(
+        &mut self,
+        ctrl: &mut SessionController,
+        state: &mut TuiState,
+        width: u16,
+    ) -> Result<(), CliError> {
         if !self.active {
-            return;
+            return Ok(());
         }
         self.active = false;
         let mut sink = TuiCommandSink::new(ctrl.cfg.catalog_entry.pricing, "restore", false);
+        let res: Result<(), CliError> = async {
+            if let Some(old_mode) = self.old_mode.take() {
+                if ctrl.policy_mode != old_mode {
+                    ctrl.set_policy_mode_live(old_mode, &mut sink).await?;
+                }
+                ctrl.previous_non_plan_mode = self.old_non_plan.take();
+            }
 
-        if let Some(old_mode) = self.old_mode.take() {
-            if ctrl.policy_mode != old_mode
-                && let Err(err) = ctrl.set_policy_mode_live(old_mode, &mut sink).await
+            if self.switched_model
+                && let Some(old_cfg) = self.old_cfg.take()
             {
-                let _ = sink.write_notice(&format!("failed to restore policy mode: {err}"));
+                self.switched_model = false;
+                ctrl.install_model(old_cfg, &mut sink).await?;
+            } else if let Some(old_thinking) = self.old_thinking.take()
+                && ctrl.cfg.thinking != old_thinking
+            {
+                ctrl.set_thinking_live(old_thinking, &mut sink).await?;
             }
-            ctrl.previous_non_plan_mode = self.old_non_plan.take();
+            Ok(())
         }
+        .await;
 
-        if self.switched_model
-            && let Some(old_cfg) = self.old_cfg.take()
-        {
-            self.switched_model = false;
-            if let Err(err) = ctrl.install_model(old_cfg, &mut sink).await {
-                let _ = sink.write_notice(&format!("failed to restore model: {err}"));
-            }
-        } else if let Some(old_thinking) = self.old_thinking.take()
-            && ctrl.cfg.thinking != old_thinking
-            && let Err(err) = ctrl.set_thinking_live(old_thinking, &mut sink).await
-        {
-            let _ = sink.write_notice(&format!("failed to restore thinking: {err}"));
-        }
-
-        flush_sink_to_state(&mut sink, state, width);
+        let _ = flush_sink_to_state(&mut sink, state, ctrl, width);
+        res
     }
 }
 
@@ -215,7 +219,8 @@ pub async fn run_tui_session(
 
     let loop_res = run_event_loop(&mut ctx, &mut file_rx).await;
 
-    ctx.restore_guard
+    let _ = ctx
+        .restore_guard
         .restore(
             &mut ctx.ctrl,
             &mut ctx.state,
@@ -318,19 +323,7 @@ async fn handle_agent_event(event: AgentEvent, ctx: &mut BridgeCtx) -> Result<bo
             | AgentEvent::ThinkingChanged { .. }
             | AgentEvent::ModelChanged { .. }
     );
-
-    if let AgentEvent::ContextCompacted { checkpoint_id, .. } = &event {
-        ctx.ctrl.wired.head_entry_id = Some(*checkpoint_id);
-    } else if let AgentEvent::SessionForked { new_head_id, .. } = &event {
-        ctx.ctrl.wired.head_entry_id = Some(*new_head_id);
-    } else if let AgentEvent::PolicyModeChanged { current, .. } = &event {
-        ctx.ctrl.policy_mode = *current;
-        ctx.ctrl.cfg.policy_mode = *current;
-        if *current != PolicyMode::Plan {
-            ctx.ctrl.previous_non_plan_mode = Some(*current);
-        }
-    }
-
+    let is_forked = matches!(event, AgentEvent::SessionForked { .. });
     let is_fatal_turn_end = matches!(
         event,
         AgentEvent::TurnCompleted { .. }
@@ -339,13 +332,20 @@ async fn handle_agent_event(event: AgentEvent, ctx: &mut BridgeCtx) -> Result<bo
                 ..
             }
     );
+
+    sync_ctrl_from_agent_event(&mut ctx.ctrl, &event);
+
+    let actions = ctx.state.apply_agent_event(event, width);
+
     if is_fatal_turn_end {
         ctx.restore_guard
             .restore(&mut ctx.ctrl, &mut ctx.state, width)
-            .await;
+            .await?;
     }
 
-    let actions = ctx.state.apply_agent_event(event, width);
+    if is_forked {
+        sync_transcript_from_branch(ctx).await?;
+    }
 
     if should_refresh_snap {
         if let Ok(snap) = ctx.ctrl.wired.handle.snapshot().await {
@@ -416,20 +416,32 @@ async fn dispatch_actions(actions: Vec<TuiAction>, ctx: &mut BridgeCtx) -> Resul
                 decision,
                 switch_to_auto_edit,
             } => handle_approval_response(call_id, decision, switch_to_auto_edit, ctx).await?,
-            TuiAction::SetPolicyMode(target) => {
-                let mut sink =
-                    TuiCommandSink::new(ctx.ctrl.cfg.catalog_entry.pricing, "mode", false);
-                if let Err(err) = ctx.ctrl.set_policy_mode_live(target, &mut sink).await {
-                    let _ = sink.write_notice(&err.to_string());
-                }
-                flush_sink_to_state(&mut sink, &mut ctx.state, width);
-            }
+            TuiAction::SetPolicyMode(target) => request_policy_mode_async(target, ctx).await?,
             TuiAction::SwitchModel(spec) => switch_model_live(&spec, ctx).await?,
             TuiAction::SwitchSession(sid) => switch_session_live(sid, None, ctx).await?,
             TuiAction::ForkToEntry(entry_id) => fork_to_entry_live(entry_id, ctx).await?,
         }
     }
     Ok(false)
+}
+
+async fn request_policy_mode_async(
+    target: PolicyMode,
+    ctx: &mut BridgeCtx,
+) -> Result<(), CliError> {
+    let width = ctx.terminal.viewport_area().width;
+    if ctx.ctrl.cfg.read_only && target != PolicyMode::Plan {
+        ctx.state.apply_tui_event(
+            TuiEvent::Notice {
+                text: "cannot change mode under --sandbox read-only".to_owned(),
+                is_error: true,
+            },
+            width,
+        );
+        return Ok(());
+    }
+    ctx.ctrl.wired.handle.set_policy_mode(target).await?;
+    Ok(())
 }
 
 async fn handle_local_shell(command: &str, ctx: &mut BridgeCtx) -> Result<(), CliError> {
@@ -479,17 +491,8 @@ async fn handle_approval_response(
     switch_to_auto_edit: bool,
     ctx: &mut BridgeCtx,
 ) -> Result<(), CliError> {
-    let width = ctx.terminal.viewport_area().width;
-    if switch_to_auto_edit && !ctx.ctrl.cfg.read_only {
-        let mut sink = TuiCommandSink::new(ctx.ctrl.cfg.catalog_entry.pricing, "mode", false);
-        if let Err(err) = ctx
-            .ctrl
-            .set_policy_mode_live(PolicyMode::AutoEdit, &mut sink)
-            .await
-        {
-            let _ = sink.write_notice(&err.to_string());
-        }
-        flush_sink_to_state(&mut sink, &mut ctx.state, width);
+    if switch_to_auto_edit {
+        request_policy_mode_async(PolicyMode::AutoEdit, ctx).await?;
     }
     ctx.ctrl
         .wired
@@ -515,7 +518,7 @@ async fn handle_slash_command(
         open_session_picker(ctx).await?;
         return Ok(false);
     }
-    if name == "rewind" && trimmed.is_empty() {
+    if matches!(name, "rewind" | "undo") && trimmed.is_empty() {
         let snap = ctx.ctrl.wired.handle.snapshot().await?;
         ctx.state
             .apply_tui_event(TuiEvent::OpenRewindPicker(snap.rewind_points), width);
@@ -533,7 +536,8 @@ async fn handle_slash_command(
         return Ok(false);
     }
 
-    let prev_sid = ctx.ctrl.wired.session_id;
+    let prev_gen = ctx.ctrl.session_generation;
+    let prev_head = ctx.ctrl.wired.head_entry_id;
     let is_diff = name == "diff";
     let mut sink = TuiCommandSink::new(
         ctx.ctrl.cfg.catalog_entry.pricing,
@@ -541,7 +545,7 @@ async fn handle_slash_command(
         is_diff,
     );
     let action_res = ctx.ctrl.execute_slash(name, args, &mut sink).await;
-    flush_sink_to_state(&mut sink, &mut ctx.state, width);
+    let sink_actions = flush_sink_to_state(&mut sink, &mut ctx.state, &mut ctx.ctrl, width);
 
     match action_res {
         Ok(CommandAction::Exit) => return Ok(true),
@@ -552,6 +556,9 @@ async fn handle_slash_command(
             temporary_thinking,
             temporary_model,
         }) => {
+            if !sink_actions.is_empty() && Box::pin(dispatch_actions(sink_actions, ctx)).await? {
+                return Ok(true);
+            }
             submit_user_prompt(
                 &prompt,
                 label.as_deref(),
@@ -563,15 +570,17 @@ async fn handle_slash_command(
             .await?;
         }
         Ok(_) => {
-            if ctx.ctrl.wired.session_id != prev_sid {
-                sync_after_session_reset(ctx).await?;
-            } else if name == "memory" && trimmed.eq_ignore_ascii_case("reload") {
-                ctx.state.commands = collect_slash_items(&ctx.ctrl.registry);
-            } else if let Ok(snap) = ctx.ctrl.wired.handle.snapshot().await {
-                ctx.state.apply_tui_event(
-                    TuiEvent::SessionUpdated(build_session_info(&ctx.ctrl, &snap)),
-                    width,
-                );
+            if sync_state_after_slash_continue(
+                name,
+                trimmed,
+                prev_gen,
+                prev_head,
+                sink_actions,
+                ctx,
+            )
+            .await?
+            {
+                return Ok(true);
             }
         }
         Err(err) => {
@@ -582,7 +591,48 @@ async fn handle_slash_command(
                 },
                 width,
             );
+            if !sink_actions.is_empty() && Box::pin(dispatch_actions(sink_actions, ctx)).await? {
+                return Ok(true);
+            }
         }
+    }
+    Ok(false)
+}
+
+async fn sync_state_after_slash_continue(
+    name: &str,
+    trimmed: &str,
+    prev_gen: u64,
+    prev_head: Option<EntryId>,
+    sink_actions: Vec<TuiAction>,
+    ctx: &mut BridgeCtx,
+) -> Result<bool, CliError> {
+    let width = ctx.terminal.viewport_area().width;
+    if ctx.ctrl.session_generation == prev_gen {
+        if ctx.ctrl.wired.head_entry_id != prev_head {
+            sync_transcript_from_branch(ctx).await?;
+        }
+        if name == "memory" && trimmed.eq_ignore_ascii_case("reload") {
+            ctx.state.commands = collect_slash_items(&ctx.ctrl.registry);
+            ctx.state.config.memory_count = ctx.ctrl.cfg.memory_files.len();
+            ctx.state.config.custom_command_count = ctx.ctrl.registry.custom_command_count();
+        } else if matches!(name, "model" | "m") {
+            ctx.state.apply_tui_event(
+                TuiEvent::ModelCatalogUpdated(collect_model_options(&ctx.ctrl.catalog)),
+                width,
+            );
+        }
+        if let Ok(snap) = ctx.ctrl.wired.handle.snapshot().await {
+            ctx.state.apply_tui_event(
+                TuiEvent::SessionUpdated(build_session_info(&ctx.ctrl, &snap)),
+                width,
+            );
+        }
+        if !sink_actions.is_empty() && Box::pin(dispatch_actions(sink_actions, ctx)).await? {
+            return Ok(true);
+        }
+    } else {
+        sync_after_session_reset(ctx).await?;
     }
     Ok(false)
 }
@@ -655,10 +705,12 @@ async fn submit_user_prompt(
         Ok(())
     }
     .await;
-    flush_sink_to_state(&mut sink, &mut ctx.state, width);
+    let prep_actions = flush_sink_to_state(&mut sink, &mut ctx.state, &mut ctx.ctrl, width);
+    let _ = prep_actions;
 
     if let Err(err) = prep {
-        ctx.restore_guard
+        let restore_res = ctx
+            .restore_guard
             .restore(&mut ctx.ctrl, &mut ctx.state, width)
             .await;
         ctx.state.apply_tui_event(
@@ -668,6 +720,7 @@ async fn submit_user_prompt(
             },
             width,
         );
+        restore_res?;
         return Ok(());
     }
 
@@ -713,7 +766,7 @@ async fn switch_model_live(spec: &str, ctx: &mut BridgeCtx) -> Result<(), CliErr
     if let Err(err) = ctx.ctrl.switch_model(spec, &mut sink).await {
         let _ = sink.write_notice(&err.to_string());
     }
-    flush_sink_to_state(&mut sink, &mut ctx.state, width);
+    let sink_actions = flush_sink_to_state(&mut sink, &mut ctx.state, &mut ctx.ctrl, width);
     ctx.state.apply_tui_event(
         TuiEvent::ModelCatalogUpdated(collect_model_options(&ctx.ctrl.catalog)),
         width,
@@ -724,6 +777,7 @@ async fn switch_model_live(spec: &str, ctx: &mut BridgeCtx) -> Result<(), CliErr
             width,
         );
     }
+    let _ = Box::pin(dispatch_actions(sink_actions, ctx)).await?;
     Ok(())
 }
 
@@ -739,7 +793,7 @@ async fn switch_session_live(
         .switch_session(session_id, fork_entry, &mut sink)
         .await
     {
-        flush_sink_to_state(&mut sink, &mut ctx.state, width);
+        let _ = flush_sink_to_state(&mut sink, &mut ctx.state, &mut ctx.ctrl, width);
         ctx.state.apply_tui_event(
             TuiEvent::Notice {
                 text: err.to_string(),
@@ -749,22 +803,21 @@ async fn switch_session_live(
         );
         return Ok(());
     }
-    flush_sink_to_state(&mut sink, &mut ctx.state, width);
+    let _ = flush_sink_to_state(&mut sink, &mut ctx.state, &mut ctx.ctrl, width);
     sync_after_session_reset(ctx).await
 }
 
 async fn fork_to_entry_live(entry_id: EntryId, ctx: &mut BridgeCtx) -> Result<(), CliError> {
-    let width = ctx.terminal.viewport_area().width;
     ctx.ctrl.wired.handle.fork(entry_id).await?;
-    ctx.state.apply_tui_event(
-        TuiEvent::Notice {
-            text: format!(
-                "rewound active branch to {entry_id} (workspace files on disk unchanged)"
-            ),
-            is_error: false,
-        },
-        width,
-    );
+    Ok(())
+}
+
+async fn sync_transcript_from_branch(ctx: &mut BridgeCtx) -> Result<(), CliError> {
+    let width = ctx.terminal.viewport_area().width;
+    let entries = ctx.ctrl.wired.handle.active_branch().await?;
+    let hydrated = hydrate_from_entries(&entries, ctx.ctrl.cfg.catalog_entry.pricing);
+    ctx.state
+        .apply_tui_event(TuiEvent::SyncTranscript(hydrated), width);
     Ok(())
 }
 
@@ -799,14 +852,36 @@ async fn sync_after_session_reset(ctx: &mut BridgeCtx) -> Result<(), CliError> {
     Ok(())
 }
 
-fn flush_sink_to_state(sink: &mut TuiCommandSink, state: &mut TuiState, width: u16) {
+fn sync_ctrl_from_agent_event(ctrl: &mut SessionController, event: &AgentEvent) {
+    if let AgentEvent::ContextCompacted { checkpoint_id, .. } = event {
+        ctrl.wired.head_entry_id = Some(*checkpoint_id);
+    } else if let AgentEvent::SessionForked { new_head_id, .. } = event {
+        ctrl.wired.head_entry_id = Some(*new_head_id);
+    } else if let AgentEvent::PolicyModeChanged { current, .. } = event {
+        ctrl.policy_mode = *current;
+        ctrl.cfg.policy_mode = *current;
+        if *current != PolicyMode::Plan {
+            ctrl.previous_non_plan_mode = Some(*current);
+        }
+    }
+}
+
+fn flush_sink_to_state(
+    sink: &mut TuiCommandSink,
+    state: &mut TuiState,
+    ctrl: &mut SessionController,
+    width: u16,
+) -> Vec<TuiAction> {
     let (tui_evts, agent_evts) = sink.drain();
+    let mut actions = Vec::new();
     for ae in agent_evts {
-        let _ = state.apply_agent_event(ae, width);
+        sync_ctrl_from_agent_event(ctrl, &ae);
+        actions.extend(state.apply_agent_event(ae, width));
     }
     for te in tui_evts {
         state.apply_tui_event(te, width);
     }
+    actions
 }
 
 fn render_current_frame(
@@ -828,7 +903,7 @@ fn render_current_frame(
     let desired_h = desired_viewport_height(state, size.width, size.height);
     terminal
         .sync_inline_frame(&scrollback, desired_h, |area, buf| {
-            render_inline_viewport(state, area, buf)
+            render_inline_viewport(state, area, size.height, buf)
         })
         .map_err(map_tui_err)?;
     Ok(())
@@ -942,7 +1017,7 @@ fn load_history_lines(path: &Path) -> Vec<String> {
     };
     raw.lines()
         .filter(|line| *line != "#V2" && !line.trim().is_empty())
-        .map(|line| line.replace("\\n", "\n"))
+        .map(unescape_history_line)
         .collect()
 }
 
@@ -952,11 +1027,43 @@ fn save_history_lines(path: &Path, items: &[String]) {
     }
     let mut content = String::from("#V2\n");
     for item in items {
-        let encoded = item.replace('\n', "\\n");
-        content.push_str(&encoded);
+        content.push_str(&escape_history_line(item));
         content.push('\n');
     }
     let _ = std::fs::write(path, content);
+}
+
+fn escape_history_line(entry: &str) -> String {
+    let mut out = String::with_capacity(entry.len());
+    for ch in entry.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn unescape_history_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('\\') | None => out.push('\\'),
+                Some('n') => out.push('\n'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn map_tui_err(err: medal_tui::TuiError) -> CliError {
@@ -1018,7 +1125,12 @@ mod tests {
     fn history_round_trip_supports_multiline_and_v2_header() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("history.txt");
-        let entries = vec!["first line".to_owned(), "line a\nline b".to_owned()];
+        let entries = vec![
+            "first line".to_owned(),
+            "line a\nline b".to_owned(),
+            r#"printf("hi\n"); C:\Users\test\new"#.to_owned(),
+            "trailing\\".to_owned(),
+        ];
         save_history_lines(&path, &entries);
         let loaded = load_history_lines(&path);
         assert_eq!(loaded, entries);

@@ -9,12 +9,20 @@ use crate::wrap::{display_width, truncate_str_to_width, wrap_line};
 
 const STREAM_CODE_FENCE_CHUNK_LINES: usize = 12;
 
+#[derive(Debug, Clone)]
+struct StreamingFence {
+    fence_char: char,
+    fence_len: usize,
+    lang: String,
+}
+
 /// 流式 Markdown 增量收集器：在安全块边界将已完成行刷入原生 Scrollback，尾行保留在底部视口。
 #[derive(Debug, Default)]
 pub struct MarkdownStreamCollector {
     buffer: String,
     committed_bytes: usize,
-    committed_lines: usize,
+    open_fence: Option<StreamingFence>,
+    has_emitted_block: bool,
 }
 
 impl MarkdownStreamCollector {
@@ -27,7 +35,8 @@ impl MarkdownStreamCollector {
     pub fn clear(&mut self) {
         self.buffer.clear();
         self.committed_bytes = 0;
-        self.committed_lines = 0;
+        self.open_fence = None;
+        self.has_emitted_block = false;
     }
 
     /// 返回目前已收集的完整 Markdown 原文。
@@ -42,86 +51,206 @@ impl MarkdownStreamCollector {
 
     /// 提取自上次提交以来已稳定定型的渲染行，准备刷入终端原生 Scrollback。
     pub fn take_committed_lines(&mut self, width: u16, theme: &ThemePalette) -> Vec<Line<'static>> {
-        let Some(safe_end) = find_safe_commit_boundary(&self.buffer, self.committed_bytes) else {
-            return Vec::new();
-        };
-        if safe_end <= self.committed_bytes {
-            return Vec::new();
-        }
-        let prefix = &self.buffer[..safe_end];
-        let rendered = render_markdown(prefix, width, theme);
-        self.committed_bytes = safe_end;
+        let mut out = Vec::new();
+        let max_width = width.max(8);
 
-        if rendered.len() <= self.committed_lines {
-            return Vec::new();
+        loop {
+            let remaining = &self.buffer[self.committed_bytes..];
+            if remaining.is_empty() {
+                break;
+            }
+
+            if let Some(sf) = self.open_fence.clone() {
+                let lang_lower = sf.lang.to_ascii_lowercase();
+                let mut consumed = 0usize;
+                let mut closed = false;
+                for raw_line in remaining.split_inclusive('\n') {
+                    if !raw_line.ends_with('\n') {
+                        break;
+                    }
+                    consumed = consumed.saturating_add(raw_line.len());
+                    let trimmed = raw_line.trim();
+                    if is_fence_closer(trimmed, sf.fence_char, sf.fence_len) {
+                        out.push(render_code_fence_footer(max_width, theme));
+                        self.open_fence = None;
+                        closed = true;
+                        break;
+                    }
+                    let line_text = raw_line.trim_end_matches(['\r', '\n']);
+                    out.extend(render_code_fence_body_line(
+                        line_text,
+                        &lang_lower,
+                        max_width,
+                        theme,
+                    ));
+                }
+                if consumed == 0 {
+                    break;
+                }
+                self.committed_bytes = self.committed_bytes.saturating_add(consumed);
+                if !closed {
+                    break;
+                }
+                continue;
+            }
+
+            match scan_commit_step(remaining) {
+                CommitStep::CompleteBlock(rel_end) => {
+                    let block = &remaining[..rel_end];
+                    let rendered = render_markdown(block, max_width, theme);
+                    if !rendered.is_empty() {
+                        if self.has_emitted_block {
+                            out.push(Line::default());
+                        }
+                        out.extend(rendered);
+                        self.has_emitted_block = true;
+                    }
+                    self.committed_bytes = self.committed_bytes.saturating_add(rel_end);
+                }
+                CommitStep::StartFenceStream {
+                    fence_open_end,
+                    fence,
+                } => {
+                    if self.has_emitted_block {
+                        out.push(Line::default());
+                    }
+                    out.push(render_code_fence_header(&fence.lang, max_width, theme));
+                    self.has_emitted_block = true;
+                    self.committed_bytes = self.committed_bytes.saturating_add(fence_open_end);
+                    self.open_fence = Some(fence);
+                }
+                CommitStep::None => break,
+            }
         }
-        let delta: Vec<Line<'static>> = rendered[self.committed_lines..].to_vec();
-        self.committed_lines = rendered.len();
-        delta
+
+        out
     }
 
     /// 渲染尚未提交到 Scrollback 的尾部预览行（用于底部动态视口）。
     pub fn active_tail_lines(&self, width: u16, theme: &ThemePalette) -> Vec<Line<'static>> {
-        if self.buffer.is_empty() {
+        let remaining = &self.buffer[self.committed_bytes..];
+        if remaining.is_empty() {
             return Vec::new();
         }
-        let rendered = render_markdown(&self.buffer, width, theme);
-        if rendered.len() <= self.committed_lines {
-            Vec::new()
-        } else {
-            rendered[self.committed_lines..].to_vec()
+        let max_width = width.max(8);
+
+        if let Some(sf) = &self.open_fence {
+            let lang_lower = sf.lang.to_ascii_lowercase();
+            let mut out = Vec::new();
+            let mut consumed = 0usize;
+            let mut closed = false;
+            for raw_line in remaining.split_inclusive('\n') {
+                consumed = consumed.saturating_add(raw_line.len());
+                let trimmed = raw_line.trim();
+                if raw_line.ends_with('\n') && is_fence_closer(trimmed, sf.fence_char, sf.fence_len)
+                {
+                    out.push(render_code_fence_footer(max_width, theme));
+                    closed = true;
+                    break;
+                }
+                let line_text = raw_line.trim_end_matches(['\r', '\n']);
+                out.extend(render_code_fence_body_line(
+                    line_text,
+                    &lang_lower,
+                    max_width,
+                    theme,
+                ));
+            }
+            if closed && consumed < remaining.len() {
+                let after = &remaining[consumed..];
+                let rest = render_markdown(after, max_width, theme);
+                if !rest.is_empty() {
+                    out.push(Line::default());
+                    out.extend(rest);
+                }
+            }
+            return out;
         }
+
+        render_markdown(remaining, max_width, theme)
     }
 
     /// 刷新输出剩余所有未提交行并清空缓冲，同时返回完整原始 Markdown。
     pub fn finish(&mut self, width: u16, theme: &ThemePalette) -> (String, Vec<Line<'static>>) {
-        let full = std::mem::take(&mut self.buffer);
-        let rendered = if full.is_empty() {
-            Vec::new()
-        } else {
-            render_markdown(&full, width, theme)
-        };
-        let tail = if rendered.len() > self.committed_lines {
-            rendered[self.committed_lines..].to_vec()
-        } else {
-            Vec::new()
-        };
+        let max_width = width.max(8);
+        let mut tail = self.take_committed_lines(max_width, theme);
+
+        let remaining = &self.buffer[self.committed_bytes..];
+        if let Some(sf) = self.open_fence.take() {
+            let lang_lower = sf.lang.to_ascii_lowercase();
+            let line_text = remaining.trim_end_matches(['\r', '\n']);
+            if !line_text.is_empty()
+                && !is_fence_closer(line_text.trim(), sf.fence_char, sf.fence_len)
+            {
+                tail.extend(render_code_fence_body_line(
+                    line_text,
+                    &lang_lower,
+                    max_width,
+                    theme,
+                ));
+            }
+            tail.push(render_code_fence_footer(max_width, theme));
+        } else if !remaining.trim().is_empty() {
+            let rest = render_markdown(remaining, max_width, theme);
+            if !rest.is_empty() {
+                if self.has_emitted_block {
+                    tail.push(Line::default());
+                }
+                tail.extend(rest);
+            }
+        }
+
         self.committed_bytes = 0;
-        self.committed_lines = 0;
-        (full, tail)
+        self.has_emitted_block = false;
+        (std::mem::take(&mut self.buffer), tail)
     }
 }
 
-fn find_safe_commit_boundary(buf: &str, prev_committed: usize) -> Option<usize> {
-    let mut in_fence = false;
-    let mut fence_lines = 0usize;
+enum CommitStep {
+    CompleteBlock(usize),
+    StartFenceStream {
+        fence_open_end: usize,
+        fence: StreamingFence,
+    },
+    None,
+}
+
+fn scan_commit_step(remaining: &str) -> CommitStep {
+    let mut active_fence: Option<(usize, usize, StreamingFence, usize)> = None;
     let mut in_table = false;
     let mut byte_pos = 0usize;
-    let mut best: Option<usize> = None;
+    let mut best_block_end: Option<usize> = None;
 
-    for raw_line in buf.split_inclusive('\n') {
+    for raw_line in remaining.split_inclusive('\n') {
+        let line_start = byte_pos;
         byte_pos = byte_pos.saturating_add(raw_line.len());
         if !raw_line.ends_with('\n') {
             break;
         }
         let trimmed = raw_line.trim();
 
-        if trimmed.starts_with("```") {
-            in_fence = !in_fence;
-            fence_lines = 0;
-            if !in_fence && byte_pos > prev_committed {
-                best = Some(byte_pos);
+        if let Some((_, _, ref sf, ref mut body_lines)) = active_fence {
+            if is_fence_closer(trimmed, sf.fence_char, sf.fence_len) {
+                active_fence = None;
+                best_block_end = Some(byte_pos);
+            } else {
+                *body_lines = body_lines.saturating_add(1);
             }
             continue;
         }
 
-        if in_fence {
-            fence_lines = fence_lines.saturating_add(1);
-            if fence_lines >= STREAM_CODE_FENCE_CHUNK_LINES && byte_pos > prev_committed {
-                // 超长流式代码块每隔若干行平滑刷入 scrollback，避免底部视口积压溢出
-                best = Some(byte_pos);
-                fence_lines = 0;
-            }
+        if let Some((fence_char, fence_len, lang)) = parse_fence_opener(raw_line) {
+            in_table = false;
+            active_fence = Some((
+                line_start,
+                byte_pos,
+                StreamingFence {
+                    fence_char,
+                    fence_len,
+                    lang,
+                },
+                0,
+            ));
             continue;
         }
 
@@ -130,20 +259,68 @@ fn find_safe_commit_boundary(buf: &str, prev_committed: usize) -> Option<usize> 
             continue;
         }
 
-        if in_table && trimmed.is_empty() {
-            in_table = false;
-            if byte_pos > prev_committed {
-                best = Some(byte_pos);
+        if in_table {
+            if trimmed.is_empty() {
+                in_table = false;
+                best_block_end = Some(byte_pos);
+            } else if !trimmed.contains('|') {
+                in_table = false;
             }
             continue;
         }
 
-        if trimmed.is_empty() && !in_table && byte_pos > prev_committed {
-            best = Some(byte_pos);
+        if trimmed.is_empty() {
+            best_block_end = Some(byte_pos);
         }
     }
 
-    best
+    if let Some(end) = best_block_end {
+        return CommitStep::CompleteBlock(end);
+    }
+
+    if let Some((fence_start, fence_open_end, fence, body_lines)) = active_fence
+        && body_lines >= STREAM_CODE_FENCE_CHUNK_LINES
+    {
+        if fence_start > 0 && !remaining[..fence_start].trim().is_empty() {
+            return CommitStep::CompleteBlock(fence_start);
+        }
+        return CommitStep::StartFenceStream {
+            fence_open_end,
+            fence,
+        };
+    }
+
+    CommitStep::None
+}
+
+fn parse_fence_opener(raw_line: &str) -> Option<(char, usize, String)> {
+    let leading_spaces = raw_line.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return None;
+    }
+    let trimmed = raw_line.trim();
+    let first = trimmed.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let len = trimmed.bytes().take_while(|&b| b == first as u8).count();
+    if len < 3 {
+        return None;
+    }
+    let info = trimmed[len..].trim();
+    if first == '`' && info.contains('`') {
+        return None;
+    }
+    let lang = info.split_whitespace().next().unwrap_or("").to_owned();
+    Some((first, len, lang))
+}
+
+fn is_fence_closer(trimmed: &str, fence_char: char, fence_len: usize) -> bool {
+    let count = trimmed
+        .bytes()
+        .take_while(|&b| b == fence_char as u8)
+        .count();
+    count >= fence_len && trimmed.len() == count
 }
 
 /// 将完整 Markdown 文本按指定列宽渲染为带样式的 [`Line`] 列表。
@@ -467,24 +644,52 @@ fn push_list_bullet(
     spans.push(Span::styled(label, theme.list_bullet));
 }
 
+fn render_code_fence_header(lang: &str, max_width: u16, theme: &ThemePalette) -> Line<'static> {
+    let max_w = max_width.max(8);
+    let header_label = if lang.is_empty() {
+        "┌─ code ".to_owned()
+    } else {
+        format!("┌─ {lang} ")
+    };
+    let fill_len = usize::from(max_w.min(72)).saturating_sub(display_width(&header_label));
+    Line::from(vec![
+        Span::styled(header_label, theme.code_lang),
+        Span::styled("─".repeat(fill_len), theme.code_fence),
+    ])
+}
+
+fn render_code_fence_body_line(
+    raw: &str,
+    lang_lower: &str,
+    max_width: u16,
+    theme: &ThemePalette,
+) -> Vec<Line<'static>> {
+    let inner_w = max_width.max(8).saturating_sub(2).max(4);
+    let highlighted = highlight_code_line(raw, lang_lower, theme);
+    wrap_line(
+        &highlighted,
+        inner_w,
+        Some(Span::styled("│ ", theme.code_fence)),
+        Some(&Span::styled("│ ", theme.code_fence)),
+    )
+}
+
+fn render_code_fence_footer(max_width: u16, theme: &ThemePalette) -> Line<'static> {
+    let bottom_w = usize::from(max_width.clamp(8, 72)).saturating_sub(1);
+    Line::from(Span::styled(
+        format!("└{}", "─".repeat(bottom_w)),
+        theme.code_fence,
+    ))
+}
+
 fn render_fenced_code_block(
     lang: &str,
     code: &str,
     max_width: u16,
     theme: &ThemePalette,
 ) -> Vec<Line<'static>> {
-    let inner_w = max_width.saturating_sub(2).max(4);
     let mut out = Vec::new();
-    let header_label = if lang.is_empty() {
-        "┌─ code ".to_owned()
-    } else {
-        format!("┌─ {lang} ")
-    };
-    let fill_len = usize::from(max_width.min(72)).saturating_sub(display_width(&header_label));
-    out.push(Line::from(vec![
-        Span::styled(header_label, theme.code_lang),
-        Span::styled("─".repeat(fill_len), theme.code_fence),
-    ]));
+    out.push(render_code_fence_header(lang, max_width, theme));
 
     let lang_lower = lang.to_ascii_lowercase();
     let raw_lines: Vec<&str> = code.trim_end_matches('\n').lines().collect();
@@ -494,21 +699,15 @@ fn render_fenced_code_block(
         raw_lines
     };
     for raw in body_lines {
-        let highlighted = highlight_code_line(raw, &lang_lower, theme);
-        let wrapped = wrap_line(
-            &highlighted,
-            inner_w,
-            Some(Span::styled("│ ", theme.code_fence)),
-            Some(&Span::styled("│ ", theme.code_fence)),
-        );
-        out.extend(wrapped);
+        out.extend(render_code_fence_body_line(
+            raw,
+            &lang_lower,
+            max_width,
+            theme,
+        ));
     }
 
-    let bottom_w = usize::from(max_width.min(72)).saturating_sub(1);
-    out.push(Line::from(Span::styled(
-        format!("└{}", "─".repeat(bottom_w)),
-        theme.code_fence,
-    )));
+    out.push(render_code_fence_footer(max_width, theme));
     out
 }
 
@@ -889,5 +1088,94 @@ mod tests {
         assert!(joined.contains("[✓] done"));
         assert!(joined.contains("ColA"));
         assert!(joined.contains("│ quoted line"));
+    }
+
+    fn lines_to_text(lines: &[Line<'static>]) -> Vec<String> {
+        lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn incremental_long_code_fence_preserves_every_line_and_single_frame() {
+        let theme = ThemePalette::adaptive(true);
+        let mut stream = MarkdownStreamCollector::new();
+        let mut emitted = Vec::new();
+
+        stream.push_delta("Intro line\n```rust\n");
+        emitted.extend(stream.take_committed_lines(60, &theme));
+
+        for chunk_start in (1..=30).step_by(3) {
+            for i in chunk_start..(chunk_start + 3).min(31) {
+                stream.push_delta(&format!("let v_{i} = {i}; // line {i}\n"));
+            }
+            emitted.extend(stream.take_committed_lines(60, &theme));
+        }
+
+        // 流式未闭合期间尾部预览不应重复标题，且行内容不丢失
+        let tail_during = lines_to_text(&stream.active_tail_lines(60, &theme));
+        assert!(tail_during.iter().all(|l| !l.contains("┌─ rust")));
+
+        stream.push_delta("```\n\nDone.\n");
+        emitted.extend(stream.take_committed_lines(60, &theme));
+        let (_, final_rest) = stream.finish(60, &theme);
+        emitted.extend(final_rest);
+
+        let all = lines_to_text(&emitted);
+        let headers = all.iter().filter(|l| l.contains("┌─ rust")).count();
+        let footers = all.iter().filter(|l| l.starts_with('└')).count();
+        assert_eq!(headers, 1, "expected exactly 1 header in {all:#?}");
+        assert_eq!(footers, 1, "expected exactly 1 footer in {all:#?}");
+        for i in 1..=30 {
+            let needle = format!("let v_{i} = {i};");
+            assert!(
+                all.iter().any(|l| l.contains(&needle)),
+                "missing {needle} in streamed output"
+            );
+        }
+        assert!(all.iter().any(|l| l.contains("Intro line")));
+        assert!(all.iter().any(|l| l.contains("Done.")));
+    }
+
+    #[test]
+    fn incremental_markdown_handles_resize_tilde_and_nested_fences() {
+        let theme = ThemePalette::adaptive(false);
+        let mut stream = MarkdownStreamCollector::new();
+        let mut emitted = Vec::new();
+
+        stream.push_delta("# Alpha\n\nFirst block wraps cleanly across narrow widths.\n\n");
+        emitted.extend(stream.take_committed_lines(80, &theme));
+
+        stream.push_delta("Second block wraps differently after resize.\n\n");
+        emitted.extend(stream.take_committed_lines(30, &theme));
+
+        // 4 反引号围栏包含内部 3 反引号，以及 ~~~ 围栏
+        stream.push_delta("````markdown\n");
+        for i in 1..=14 {
+            if i == 5 {
+                stream.push_delta("```rust\n");
+            } else if i == 7 {
+                stream.push_delta("```\n");
+            } else {
+                stream.push_delta(&format!("outer line {i}\n"));
+            }
+            emitted.extend(stream.take_committed_lines(60, &theme));
+        }
+        stream.push_delta("````\n\n~~~sh\necho hi\n~~~\n");
+        let (_, tail) = stream.finish(60, &theme);
+        emitted.extend(tail);
+
+        let all = lines_to_text(&emitted).join("\n");
+        assert_eq!(all.matches("First block").count(), 1);
+        assert_eq!(all.matches("Second block").count(), 1);
+        assert!(all.contains("outer line 1"));
+        assert!(all.contains("outer line 14"));
+        assert!(all.contains("echo hi"));
     }
 }

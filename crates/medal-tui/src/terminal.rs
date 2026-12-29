@@ -75,6 +75,7 @@ impl TerminalGuard {
         install_panic_restore_hook();
         enable_raw_mode()?;
         RAW_MODE_ACTIVE.store(true, Ordering::SeqCst);
+        let guard = Self { active: true };
 
         let mut stdout = io::stdout();
         queue!(stdout, EnableBracketedPaste)?;
@@ -89,7 +90,7 @@ impl TerminalGuard {
         }
         stdout.flush()?;
 
-        Ok(Self { active: true })
+        Ok(guard)
     }
 
     /// 显式恢复终端状态。

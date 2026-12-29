@@ -177,6 +177,20 @@ impl TranscriptLog {
         self.entries.clear();
     }
 
+    /// 保留可选首条欢迎横幅并整体替换为新的重放条目（用于 `/rewind` / `/fork` 分叉后同步详情查看器）。
+    pub fn replace_after_banner(&mut self, entries: Vec<TranscriptEntry>) {
+        let banner = self
+            .entries
+            .first()
+            .filter(|e| matches!(e, TranscriptEntry::Banner(_)))
+            .cloned();
+        self.entries.clear();
+        if let Some(b) = banner {
+            self.entries.push(b);
+        }
+        self.entries.extend(entries);
+    }
+
     /// 返回当前全部条目切片。
     pub fn entries(&self) -> &[TranscriptEntry] {
         &self.entries

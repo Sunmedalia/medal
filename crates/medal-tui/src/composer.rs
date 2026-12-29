@@ -207,21 +207,51 @@ impl ComposerState {
         self.sticky_col = None;
     }
 
+    /// 判断光标紧邻前方是否有奇数个连续反斜杠（用于 `Enter` 行尾续行）。
+    pub fn has_odd_trailing_backslashes_at_cursor(&self) -> bool {
+        let prefix = &self.text[..self.cursor.min(self.text.len())];
+        let bs = prefix.chars().rev().take_while(|&c| c == '\\').count();
+        bs % 2 == 1
+    }
+
     /// 取出并展开折叠胶囊后的完整提交文本，同时清空编辑器。
     pub fn take_submission(&mut self) -> String {
-        let mut raw = std::mem::take(&mut self.text);
+        let raw = std::mem::take(&mut self.text);
         let pastes = std::mem::take(&mut self.pastes);
-        for snippet in pastes {
-            if let Some(pos) = raw.find(&snippet.placeholder) {
-                raw.replace_range(pos..pos + snippet.placeholder.len(), &snippet.content);
+        let expanded = if pastes.is_empty() {
+            raw
+        } else {
+            let mut out = String::with_capacity(raw.len());
+            let mut pos = 0usize;
+            let mut used = vec![false; pastes.len()];
+            while pos < raw.len() {
+                let best = pastes
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, _)| !used[*idx])
+                    .filter_map(|(idx, p)| {
+                        raw[pos..]
+                            .find(&p.placeholder)
+                            .map(|rel| (pos + rel, idx, p))
+                    })
+                    .min_by_key(|(abs_start, idx, _)| (*abs_start, *idx));
+                let Some((start, idx, snippet)) = best else {
+                    out.push_str(&raw[pos..]);
+                    break;
+                };
+                out.push_str(&raw[pos..start]);
+                out.push_str(&snippet.content);
+                used[idx] = true;
+                pos = start + snippet.placeholder.len();
             }
-        }
+            out
+        };
         self.cursor = 0;
         self.sticky_col = None;
         self.history_idx = None;
         self.history_draft.clear();
         self.reverse_search = None;
-        raw.replace("\\\n", "\n").trim().to_owned()
+        expanded.trim().to_owned()
     }
 
     /// 删除光标前一个字符（若紧邻或位于粘贴胶囊内，则整颗删除胶囊）。
@@ -592,7 +622,7 @@ impl ComposerState {
 
     /// 计算多行输入框所需的动态高度（包含上下边框与可选搜索行）。
     pub fn desired_height(&self, total_width: u16, max_height: u16) -> u16 {
-        let inner_w = total_width.saturating_sub(5).max(8);
+        let inner_w = total_width.saturating_sub(6).max(8);
         let layout = compute_visual_layout(&self.text, self.cursor, inner_w);
         let extra = u16::from(self.reverse_search.is_some());
         let rows = u16::try_from(layout.rows.len()).unwrap_or(u16::MAX);
@@ -609,7 +639,7 @@ impl ComposerState {
         theme: &ThemePalette,
         ctx: ComposerRenderCtx<'_>,
     ) -> Option<(u16, u16)> {
-        if area.width < 6 || area.height < 3 {
+        if area.width < 7 || area.height < 3 {
             return None;
         }
         let shell_mode = self.is_shell_mode();
@@ -622,7 +652,7 @@ impl ComposerState {
         };
 
         let box_w = usize::from(area.width);
-        let inner_w = area.width.saturating_sub(5).max(1);
+        let inner_w = area.width.saturating_sub(6).max(1);
         let layout = compute_visual_layout(&self.text, self.cursor, inner_w);
 
         render_composer_top_border(area, buf, box_w, shell_mode, ctx.busy, border_style);
@@ -647,7 +677,7 @@ impl ComposerState {
             scroll_row,
         );
 
-        if let Some(rs) = &self.reverse_search {
+        let search_cursor = self.reverse_search.as_ref().map(|rs| {
             let search_y = area
                 .y
                 .saturating_add(1)
@@ -659,8 +689,8 @@ impl ComposerState {
                 theme,
                 border_style,
                 box_w,
-            );
-        }
+            )
+        });
 
         let bottom_y = area.y.saturating_add(area.height.saturating_sub(1));
         Line::from(Span::styled(
@@ -669,15 +699,21 @@ impl ComposerState {
         ))
         .render(Rect::new(area.x, bottom_y, area.width, 1), buf);
 
+        if let Some(pos) = search_cursor {
+            return Some(pos);
+        }
+
         let rel_row = layout.cursor_row.saturating_sub(scroll_row);
         let cursor_y = area
             .y
             .saturating_add(1)
             .saturating_add(u16::try_from(rel_row).unwrap_or(0));
+        let max_cx = area.x.saturating_add(area.width.saturating_sub(2));
         let cursor_x = area
             .x
             .saturating_add(4)
-            .saturating_add(u16::try_from(layout.cursor_col).unwrap_or(0));
+            .saturating_add(u16::try_from(layout.cursor_col).unwrap_or(0))
+            .min(max_cx);
         Some((cursor_x, cursor_y))
     }
 
@@ -766,7 +802,7 @@ impl ComposerState {
         theme: &ThemePalette,
         border_style: ratatui::style::Style,
         box_w: usize,
-    ) {
+    ) -> (u16, u16) {
         let preview = rs
             .matches
             .get(rs.selected)
@@ -785,6 +821,14 @@ impl ComposerState {
             Span::styled(" │", border_style),
         ])
         .render(row_rect, buf);
+
+        let query_prefix = format!("(reverse-i-search)`{}", rs.query);
+        let query_w = display_width(&query_prefix).min(inner_search_w);
+        let cx = row_rect
+            .x
+            .saturating_add(2)
+            .saturating_add(u16::try_from(query_w).unwrap_or(0));
+        (cx, row_rect.y)
     }
 
     fn exit_history_browse(&mut self) {
@@ -832,11 +876,12 @@ fn render_composer_top_border(
     } else {
         ""
     };
-    let title_cols = display_width(top_title);
+    let clipped_title = crate::wrap::truncate_str_to_width(top_title, box_w.saturating_sub(2));
+    let title_cols = display_width(&clipped_title);
     let top_fill = box_w.saturating_sub(2).saturating_sub(title_cols);
     Line::from(vec![
         Span::styled("╭", border_style),
-        Span::styled(top_title, border_style),
+        Span::styled(clipped_title, border_style),
         Span::styled("─".repeat(top_fill), border_style),
         Span::styled("╮", border_style),
     ])
@@ -853,6 +898,14 @@ fn recompute_search_matches(history: &[String], rs: &mut ReverseSearchState) {
         .map(|(idx, _)| idx)
         .collect();
     rs.selected = 0;
+}
+
+fn expand_tabs(text: &str) -> String {
+    if text.contains('\t') {
+        text.replace('\t', "    ")
+    } else {
+        text.to_owned()
+    }
 }
 
 fn style_composer_slice(
@@ -876,7 +929,7 @@ fn style_composer_slice(
                 .map_or(rest.len(), |i| i + 1);
             let mut spans = Vec::new();
             if trimmed_start > 0 {
-                spans.push(Span::raw(slice[..trimmed_start].to_owned()));
+                spans.push(Span::raw(expand_tabs(&slice[..trimmed_start])));
             }
             spans.push(Span::styled(rest[..tok_len].to_owned(), theme.accent));
             spans.extend(highlight_inline_tokens(&rest[tok_len..], pastes, theme));
@@ -885,10 +938,10 @@ fn style_composer_slice(
         if let Some(after_bang) = rest.strip_prefix('!') {
             let mut spans = Vec::new();
             if trimmed_start > 0 {
-                spans.push(Span::raw(slice[..trimmed_start].to_owned()));
+                spans.push(Span::raw(expand_tabs(&slice[..trimmed_start])));
             }
             spans.push(Span::styled("!", theme.shell_accent));
-            spans.push(Span::styled(after_bang.to_owned(), theme.bold));
+            spans.push(Span::styled(expand_tabs(after_bang), theme.bold));
             return spans;
         }
     }
@@ -914,7 +967,7 @@ fn highlight_inline_tokens(
         {
             if idx > plain_start {
                 spans.push(Span::styled(
-                    slice[plain_start..idx].to_owned(),
+                    expand_tabs(&slice[plain_start..idx]),
                     theme.normal,
                 ));
             }
@@ -944,7 +997,7 @@ fn highlight_inline_tokens(
                 if end > idx + 1 {
                     if idx > plain_start {
                         spans.push(Span::styled(
-                            slice[plain_start..idx].to_owned(),
+                            expand_tabs(&slice[plain_start..idx]),
                             theme.normal,
                         ));
                     }
@@ -960,7 +1013,10 @@ fn highlight_inline_tokens(
     }
 
     if plain_start < slice.len() {
-        spans.push(Span::styled(slice[plain_start..].to_owned(), theme.normal));
+        spans.push(Span::styled(
+            expand_tabs(&slice[plain_start..]),
+            theme.normal,
+        ));
     }
     spans
 }
@@ -1111,5 +1167,49 @@ mod tests {
             },
         );
         assert_eq!(cursor, Some((15, 1)));
+        assert_eq!(buf.cell((49, 1)).unwrap().symbol(), "│");
+    }
+
+    #[test]
+    fn preserves_right_border_with_tabs_and_pasted_backslashes() {
+        let theme = ThemePalette::adaptive(false);
+        let mut comp = ComposerState::new();
+        comp.set_text("a\tbcdefghijklmnop");
+        let h = comp.desired_height(20, 6);
+        let area = Rect::new(0, 0, 20, h);
+        let mut buf = Buffer::empty(area);
+        let cursor = comp.render(
+            area,
+            &mut buf,
+            &theme,
+            ComposerRenderCtx {
+                busy: false,
+                inline_hint: None,
+            },
+        );
+        assert!(cursor.is_some());
+        for y in 1..h.saturating_sub(1) {
+            assert_eq!(
+                buf.cell((19, y)).unwrap().symbol(),
+                "│",
+                "right border missing on row {y}"
+            );
+        }
+
+        // 粘贴代码中的行尾反斜杠必须原样保留
+        let script =
+            "RUN apt-get update \\\n  && apt-get install -y curl\nline3\nline4\nline5\nline6";
+        comp.clear();
+        comp.handle_paste(script);
+        assert_eq!(comp.take_submission(), script);
+
+        // 第一个粘贴包含第二个胶囊占位文本时不应发生二次碰撞
+        let fake_placeholder = "line1\nline2\nline3\nline4\nline5\n[Pasted #2 · 6 lines]\nline7";
+        let real_second = "second_a\nsecond_b\nsecond_c\nsecond_d\nsecond_e\nsecond_f";
+        comp.handle_paste(fake_placeholder);
+        comp.insert_char('\n');
+        comp.handle_paste(real_second);
+        let combined = comp.take_submission();
+        assert_eq!(combined, format!("{fake_placeholder}\n{real_second}"));
     }
 }

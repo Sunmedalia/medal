@@ -390,15 +390,22 @@ impl ToolOutput {
         }
 
         let suffix = "\n... [truncated for display]";
+        if max_bytes <= suffix.len() {
+            let mut end = max_bytes.min(combined.len());
+            while end > 0 && !combined.is_char_boundary(end) {
+                end -= 1;
+            }
+            let prefix = &combined[..end];
+            return (!prefix.is_empty()).then(|| prefix.to_owned());
+        }
+
         let budget = max_bytes.saturating_sub(suffix.len());
         let mut end = budget.min(combined.len());
         while end > 0 && !combined.is_char_boundary(end) {
             end -= 1;
         }
         let mut truncated = combined[..end].to_owned();
-        if budget > 0 {
-            truncated.push_str(suffix);
-        }
+        truncated.push_str(suffix);
         Some(truncated)
     }
 }
@@ -701,5 +708,16 @@ mod tests {
         let cjk = ToolOutput::text("你好世界和平".repeat(10));
         let capped = cjk.display_text(40).unwrap();
         assert!(capped.ends_with("... [truncated for display]"));
+
+        // 极小 max_bytes（<= suffix.len()）不应返回空字符串 Some("")，且严守字节上限
+        let ascii_long = ToolOutput::text("abcdefghijklmnopqrstuvwxyz0123456789");
+        let tiny_ascii = ascii_long.display_text(10).unwrap();
+        assert_eq!(tiny_ascii, "abcdefghij");
+        assert!(tiny_ascii.len() <= 10);
+
+        assert_eq!(ToolOutput::text("你好世界").display_text(2), None);
+        let tiny_cjk = cjk.display_text(5).unwrap();
+        assert_eq!(tiny_cjk, "你");
+        assert!(tiny_cjk.len() <= 5);
     }
 }

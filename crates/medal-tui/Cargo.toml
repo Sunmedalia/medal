@@ -8,14 +8,12 @@ description = "Inline-viewport Ratatui TUI engine, streaming Markdown/Diff rende
 
 [dependencies]
 crossterm.workspace = true
-futures.workspace = true
 ignore.workspace = true
 medal-core.workspace = true
 medal-protocol.workspace = true
 medal-provider.workspace = true
 pulldown-cmark.workspace = true
 ratatui.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 similar.workspace = true
 thiserror.workspace = true

@@ -45,6 +45,8 @@ pub struct SessionController {
     pub previous_non_plan_mode: Option<PolicyMode>,
     /// 与终端补全器共享的线程安全状态快照。
     pub completion: SharedCompletionState,
+    /// 每次 `/new` 或 `/resume` 切换底层会话实例时递增的代际号（供 TUI 精确识别同 ID 重载）。
+    pub session_generation: u64,
 }
 
 impl std::fmt::Debug for SessionController {
@@ -87,6 +89,7 @@ impl SessionController {
             policy_mode,
             previous_non_plan_mode,
             completion,
+            session_generation: 0,
         }
     }
 
@@ -303,6 +306,7 @@ impl SessionController {
         let next = spawn_wired_session(&next_cfg, provider, None, None).await?;
         let _ = self.wired.handle.shutdown().await;
         self.wired = next;
+        self.session_generation = self.session_generation.saturating_add(1);
         self.cfg = next_cfg;
         renderer.set_pricing(self.cfg.catalog_entry.pricing);
         self.refresh_completion_snapshot();
@@ -338,6 +342,7 @@ impl SessionController {
         let next = spawn_wired_session(&next_cfg, provider, Some(session_id), fork_entry).await?;
         let _ = self.wired.handle.shutdown().await;
         self.wired = next;
+        self.session_generation = self.session_generation.saturating_add(1);
         self.cfg = next_cfg;
         renderer.set_pricing(self.cfg.catalog_entry.pricing);
         self.refresh_completion_snapshot();

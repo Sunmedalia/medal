@@ -60,6 +60,8 @@ impl<'a> MakeWriter<'a> for LogTarget {
     }
 }
 
+const MAX_TUI_LOG_BYTES: u64 = 5 * 1024 * 1024;
+
 fn select_log_target(cli: &Cli) -> LogTarget {
     if !cli.will_use_tui() {
         return LogTarget::Stderr;
@@ -72,6 +74,11 @@ fn select_log_target(cli: &Cli) -> LogTarget {
         && std::fs::create_dir_all(parent).is_err()
     {
         return LogTarget::Sink;
+    }
+    if let Ok(meta) = std::fs::metadata(&log_path)
+        && meta.len() > MAX_TUI_LOG_BYTES
+    {
+        let _ = std::fs::rename(&log_path, log_path.with_extension("log.1"));
     }
     match OpenOptions::new().create(true).append(true).open(&log_path) {
         Ok(file) => LogTarget::File(Arc::new(Mutex::new(file))),

@@ -2,7 +2,7 @@
 
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthChar;
 
 /// 计算文本在终端中的显示列宽（制表符按 4 列计算）。
 pub fn display_width(text: &str) -> usize {
@@ -147,9 +147,18 @@ pub fn truncate_line_to_width(line: &Line<'static>, max_width: u16) -> Line<'sta
     let total_width: usize = line
         .spans
         .iter()
-        .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+        .map(|s| display_width(s.content.as_ref()))
         .sum();
     if total_width <= max_cols {
+        if line.spans.iter().any(|s| s.content.contains('\t')) {
+            let mut cloned = line.clone();
+            for s in &mut cloned.spans {
+                if s.content.contains('\t') {
+                    s.content = s.content.replace('\t', "    ").into();
+                }
+            }
+            return cloned;
+        }
         return line.clone();
     }
 
@@ -170,7 +179,11 @@ pub fn truncate_line_to_width(line: &Line<'static>, max_width: u16) -> Line<'sta
                 }
                 break 'outer;
             }
-            piece.push(ch);
+            if ch == '\t' {
+                piece.push_str("    ");
+            } else {
+                piece.push(ch);
+            }
             used = used.saturating_add(w);
         }
         if !piece.is_empty() {
@@ -207,5 +220,14 @@ mod tests {
         let tline = truncate_line_to_width(&Line::from("abcdef"), 4);
         let text: String = tline.spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(text, "abc…");
+
+        let tab_fit = truncate_line_to_width(&Line::from("\tab"), 6);
+        let fit_text: String = tab_fit.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(fit_text, "    ab");
+
+        let tab_clip = truncate_line_to_width(&Line::from("a\tbcdef"), 8);
+        let clip_text: String = tab_clip.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(clip_text, "a    bc…");
+        assert!(display_width(&clip_text) <= 8);
     }
 }

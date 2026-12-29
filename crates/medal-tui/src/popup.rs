@@ -691,22 +691,36 @@ fn highlight_matched_str(
     hl_style: Style,
     max_width: usize,
 ) -> Vec<Span<'static>> {
+    if max_width == 0 {
+        return Vec::new();
+    }
+    let fits = display_width(text) <= max_width;
+    if !fits && max_width == 1 {
+        return vec![Span::styled("…", base_style)];
+    }
+
+    let budget = if fits {
+        max_width
+    } else {
+        max_width.saturating_sub(1)
+    };
     let mut spans = Vec::new();
     let mut cur = String::new();
     let mut cur_hl = false;
     let mut width = 0usize;
-    let budget = max_width.saturating_sub(1);
 
     for (idx, ch) in text.chars().enumerate() {
         let cw = crate::wrap::char_display_width(ch);
-        if width.saturating_add(cw) > budget && idx + 1 < text.chars().count() {
+        if width.saturating_add(cw) > budget {
             if !cur.is_empty() {
                 spans.push(Span::styled(
                     std::mem::take(&mut cur),
                     if cur_hl { hl_style } else { base_style },
                 ));
             }
-            spans.push(Span::styled("…", base_style));
+            if !fits {
+                spans.push(Span::styled("…", base_style));
+            }
             return spans;
         }
         let is_hl = match_indices.contains(&idx);
@@ -1135,7 +1149,7 @@ impl ActiveOverlay {
 fn picker_height(row_count: usize, max_height: u16) -> u16 {
     let rows = u16::try_from(row_count.clamp(1, MAX_POPUP_ROWS)).unwrap_or(8);
     // 顶部边框 + 过滤栏 + 行列表 + 底部提示边框
-    rows.saturating_add(4).min(max_height.max(5))
+    rows.saturating_add(3).min(max_height.max(4))
 }
 
 /// 渲染通用模糊选择器浮窗并给出滤框硬件光标坐标。
@@ -1147,11 +1161,86 @@ pub fn render_picker_box<T>(
     mut format_row: impl FnMut(&T) -> (String, String, bool),
     footer_hint: &str,
 ) -> Option<(u16, u16)> {
-    if area.width < 16 || area.height < 5 {
+    if area.width < 16 || area.height < 4 {
         return None;
     }
     let box_w = usize::from(area.width);
     let inner_w = box_w.saturating_sub(4);
+    let cursor = render_picker_chrome(picker, area, buf, theme, box_w, inner_w, footer_hint);
+
+    let visible_rows = usize::from(area.height.saturating_sub(3));
+    let mut effective_scroll = picker.scroll;
+    if visible_rows > 0 {
+        if picker.selected < effective_scroll {
+            effective_scroll = picker.selected;
+        } else if picker.selected >= effective_scroll + visible_rows {
+            effective_scroll = picker.selected + 1 - visible_rows;
+        }
+    }
+
+    if picker.filtered.is_empty() {
+        let msg = truncate_str_to_width("(no matching items)", inner_w);
+        let pad = inner_w.saturating_sub(display_width(&msg));
+        Line::from(vec![
+            Span::styled("│ ", theme.border_focus),
+            Span::styled(msg, theme.dim),
+            Span::raw(" ".repeat(pad)),
+            Span::styled(" │", theme.border_focus),
+        ])
+        .render(
+            Rect::new(area.x, area.y.saturating_add(2), area.width, 1),
+            buf,
+        );
+    }
+
+    let needle = picker.filter.trim();
+    for row in 0..visible_rows {
+        let y = area
+            .y
+            .saturating_add(2)
+            .saturating_add(u16::try_from(row).unwrap_or(0));
+        let Some((orig_idx, _)) = picker.filtered.get(effective_scroll + row) else {
+            if !(picker.filtered.is_empty() && row == 0) {
+                Line::from(vec![
+                    Span::styled("│ ", theme.border_focus),
+                    Span::raw(" ".repeat(inner_w)),
+                    Span::styled(" │", theme.border_focus),
+                ])
+                .render(Rect::new(area.x, y, area.width, 1), buf);
+            }
+            continue;
+        };
+        let (left_label, right_meta, is_active) = format_row(&picker.items[*orig_idx]);
+        let label_idxs = if needle.is_empty() {
+            Vec::new()
+        } else {
+            fuzzy_score(&left_label, needle).map_or_else(Vec::new, |(_, pos)| pos)
+        };
+        render_picker_item_row(
+            Rect::new(area.x, y, area.width, 1),
+            buf,
+            theme,
+            inner_w,
+            effective_scroll + row == picker.selected,
+            &left_label,
+            &right_meta,
+            is_active,
+            &label_idxs,
+        );
+    }
+
+    Some(cursor)
+}
+
+fn render_picker_chrome<T>(
+    picker: &PickerState<T>,
+    area: Rect,
+    buf: &mut Buffer,
+    theme: &ThemePalette,
+    box_w: usize,
+    inner_w: usize,
+    footer_hint: &str,
+) -> (u16, u16) {
     let title = format!(" {} ({}) ", picker.title, picker.filtered.len());
     let fill = box_w
         .saturating_sub(2)
@@ -1180,52 +1269,6 @@ pub fn render_picker_box<T>(
     ])
     .render(Rect::new(area.x, filter_y, area.width, 1), buf);
 
-    let visible_rows = usize::from(area.height.saturating_sub(3));
-    if picker.filtered.is_empty() {
-        let msg = truncate_str_to_width("(no matching items)", inner_w);
-        let pad = inner_w.saturating_sub(display_width(&msg));
-        Line::from(vec![
-            Span::styled("│ ", theme.border_focus),
-            Span::styled(msg, theme.dim),
-            Span::raw(" ".repeat(pad)),
-            Span::styled(" │", theme.border_focus),
-        ])
-        .render(
-            Rect::new(area.x, area.y.saturating_add(2), area.width, 1),
-            buf,
-        );
-    }
-
-    for row in 0..visible_rows {
-        let y = area
-            .y
-            .saturating_add(2)
-            .saturating_add(u16::try_from(row).unwrap_or(0));
-        let Some((orig_idx, idxs)) = picker.filtered.get(picker.scroll + row) else {
-            if !(picker.filtered.is_empty() && row == 0) {
-                Line::from(vec![
-                    Span::styled("│ ", theme.border_focus),
-                    Span::raw(" ".repeat(inner_w)),
-                    Span::styled(" │", theme.border_focus),
-                ])
-                .render(Rect::new(area.x, y, area.width, 1), buf);
-            }
-            continue;
-        };
-        let (left_label, right_meta, is_active) = format_row(&picker.items[*orig_idx]);
-        render_picker_item_row(
-            Rect::new(area.x, y, area.width, 1),
-            buf,
-            theme,
-            inner_w,
-            picker.scroll + row == picker.selected,
-            &left_label,
-            &right_meta,
-            is_active,
-            idxs,
-        );
-    }
-
     let bottom_y = area.y.saturating_add(area.height.saturating_sub(1));
     let clipped_hint = truncate_str_to_width(footer_hint, box_w.saturating_sub(4));
     let b_fill = box_w
@@ -1243,7 +1286,7 @@ pub fn render_picker_box<T>(
         .x
         .saturating_add(2 + u16::try_from(filter_prefix.len()).unwrap_or(0))
         .saturating_add(u16::try_from(display_width(&filter_text)).unwrap_or(0));
-    Some((cx, filter_y))
+    (cx, filter_y)
 }
 
 #[expect(clippy::too_many_arguments, reason = "internal picker row helper")]
@@ -1374,7 +1417,14 @@ pub fn render_help_overlay(
         let pad = inner_w.saturating_sub(display_width(&clipped));
         Line::from(vec![
             Span::styled("│ ", theme.border_focus),
-            Span::styled(clipped, if row < 3 { theme.info } else { theme.normal }),
+            Span::styled(
+                clipped,
+                if start + row < 3 {
+                    theme.info
+                } else {
+                    theme.normal
+                },
+            ),
             Span::raw(" ".repeat(pad)),
             Span::styled(" │", theme.border_focus),
         ])
@@ -1414,6 +1464,8 @@ pub struct TranscriptViewerState {
     pub current_match: usize,
     /// 上次渲染时每个条目的起始行号（供 `Tab` / `BackTab` 精准跳转）。
     entry_start_lines: Vec<usize>,
+    /// 搜索回车后等待在下次渲染时跳转到首个匹配行。
+    pending_jump_to_match: bool,
 }
 
 impl TranscriptViewerState {
@@ -1425,6 +1477,7 @@ impl TranscriptViewerState {
             .unwrap_or_else(|| entries.len().saturating_sub(1));
         self.scroll = usize::MAX / 2;
         self.searching = false;
+        self.pending_jump_to_match = false;
     }
 
     fn toggle_focused_entry(&mut self) {
@@ -1475,6 +1528,9 @@ impl TranscriptViewerState {
             KeyCode::Char('/') => {
                 self.searching = true;
                 self.search_query.clear();
+                self.search_matches.clear();
+                self.current_match = 0;
+                self.pending_jump_to_match = false;
             }
             KeyCode::Char('e' | ' ') | KeyCode::Enter => self.toggle_focused_entry(),
             KeyCode::Char('E') => {
@@ -1498,15 +1554,20 @@ impl TranscriptViewerState {
             KeyCode::Char('g') | KeyCode::Home => self.scroll = 0,
             KeyCode::Char('G') | KeyCode::End => self.scroll = usize::MAX / 2,
             KeyCode::Char('n') if !self.search_matches.is_empty() => {
-                self.current_match = (self.current_match + 1) % self.search_matches.len();
-                self.scroll = self.search_matches[self.current_match];
+                let len = self.search_matches.len();
+                let cur = self.current_match.min(len - 1);
+                self.current_match = (cur + 1) % len;
+                if let Some(&line_y) = self.search_matches.get(self.current_match) {
+                    self.scroll = line_y;
+                }
             }
             KeyCode::Char('N') if !self.search_matches.is_empty() => {
-                self.current_match = self
-                    .current_match
-                    .checked_sub(1)
-                    .unwrap_or(self.search_matches.len() - 1);
-                self.scroll = self.search_matches[self.current_match];
+                let len = self.search_matches.len();
+                let cur = self.current_match.min(len);
+                self.current_match = cur.checked_sub(1).unwrap_or(len - 1);
+                if let Some(&line_y) = self.search_matches.get(self.current_match) {
+                    self.scroll = line_y;
+                }
             }
             _ => {}
         }
@@ -1515,9 +1576,15 @@ impl TranscriptViewerState {
 
     fn handle_search_key(&mut self, key: KeyEvent) -> bool {
         match key.code {
-            KeyCode::Esc | KeyCode::Enter => self.searching = false,
+            KeyCode::Esc => self.searching = false,
+            KeyCode::Enter => {
+                self.searching = false;
+                self.current_match = 0;
+                self.pending_jump_to_match = true;
+            }
             KeyCode::Backspace => {
                 self.search_query.pop();
+                self.current_match = 0;
             }
             KeyCode::Char(c)
                 if !key
@@ -1525,6 +1592,7 @@ impl TranscriptViewerState {
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
                 self.search_query.push(c);
+                self.current_match = 0;
             }
             _ => {}
         }
@@ -1551,12 +1619,15 @@ impl TranscriptViewerState {
             self.entry_start_lines.push(rendered_lines.len());
             let is_exp = self.expand_all || self.expanded.contains(&idx);
             for line in render_entry_inspector(entry, body_w, theme, is_exp) {
-                rendered_lines.push((idx, line));
+                for wrapped in wrap_line(&line, body_w, None, None) {
+                    rendered_lines.push((idx, wrapped));
+                }
             }
         }
 
         if self.search_query.is_empty() {
             self.search_matches.clear();
+            self.current_match = 0;
         } else {
             let needle = self.search_query.to_ascii_lowercase();
             self.search_matches = rendered_lines
@@ -1570,6 +1641,15 @@ impl TranscriptViewerState {
                         .then_some(line_idx)
                 })
                 .collect();
+            if self.current_match >= self.search_matches.len() {
+                self.current_match = 0;
+            }
+            if self.pending_jump_to_match {
+                self.pending_jump_to_match = false;
+                if let Some(&line_y) = self.search_matches.get(self.current_match) {
+                    self.scroll = line_y;
+                }
+            }
         }
 
         let content_h = usize::from(area.height.saturating_sub(2));
@@ -1590,9 +1670,13 @@ impl TranscriptViewerState {
         total_entries: usize,
         theme: &ThemePalette,
     ) {
+        let focus_display = if total_entries == 0 {
+            0
+        } else {
+            self.focused_entry.min(total_entries - 1) + 1
+        };
         let header = format!(
-            " medal transcript inspector · {total_entries} entries · focus #{} ",
-            self.focused_entry + 1
+            " medal transcript inspector · {total_entries} entries · focus #{focus_display} "
         );
         let h_clipped = truncate_str_to_width(&header, usize::from(area.width));
         let h_pad = usize::from(area.width).saturating_sub(display_width(&h_clipped));
@@ -1668,10 +1752,12 @@ impl TranscriptViewerState {
                 Span::raw(" ".repeat(pad)),
             ])
             .render(Rect::new(area.x, footer_y, area.width, 1), buf);
+            let max_cx = area.x.saturating_add(area.width.saturating_sub(1));
             let cx = area
                 .x
                 .saturating_add(1)
-                .saturating_add(u16::try_from(display_width(&self.search_query)).unwrap_or(0));
+                .saturating_add(u16::try_from(display_width(&self.search_query)).unwrap_or(0))
+                .min(max_cx);
             return Some((cx, footer_y));
         }
 
@@ -1751,5 +1837,203 @@ mod tests {
         pop.recompute("read @src/ma", 12, &cmds, &models, &[], &files);
         assert!(pop.visible);
         assert_eq!(pop.items[0].replacement, "@src/main.rs");
+    }
+
+    #[test]
+    fn highlight_matched_str_respects_max_width_for_trailing_cjk() {
+        let theme = ThemePalette::adaptive(true);
+        let spans = highlight_matched_str("ab你好", &[0], theme.normal, theme.match_highlight, 3);
+        let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(text, "ab…");
+        assert!(display_width(&text) <= 3);
+    }
+
+    #[test]
+    fn picker_box_sizes_exact_rows_scrolls_short_terminals_and_aligns_highlights() {
+        let theme = ThemePalette::adaptive(true);
+        let models = vec![
+            ModelOption {
+                provider_id: "anthropic".to_owned(),
+                model_id: "alpha-model".to_owned(),
+                display_name: "Alpha".to_owned(),
+                protocol: WireProtocol::AnthropicMessages,
+                context_window: 200_000,
+                max_output_tokens: 16_000,
+                supports_thinking: true,
+                input_per_mtok: None,
+                output_per_mtok: None,
+            },
+            ModelOption {
+                provider_id: "openai".to_owned(),
+                model_id: "beta-model".to_owned(),
+                display_name: "Beta".to_owned(),
+                protocol: WireProtocol::OpenAiResponses,
+                context_window: 200_000,
+                max_output_tokens: 16_000,
+                supports_thinking: true,
+                input_per_mtok: None,
+                output_per_mtok: None,
+            },
+            ModelOption {
+                provider_id: "deepseek".to_owned(),
+                model_id: "gamma-model".to_owned(),
+                display_name: "Gamma".to_owned(),
+                protocol: WireProtocol::OpenAiChat,
+                context_window: 128_000,
+                max_output_tokens: 8_000,
+                supports_thinking: true,
+                input_per_mtok: None,
+                output_per_mtok: None,
+            },
+        ];
+
+        let mut picker = PickerState::new("Switch Model", models, false);
+        assert_eq!(picker_height(picker.filtered.len(), 20), 6);
+
+        picker.filter = "gamma".to_owned();
+        picker.refilter(|m| Some(format!("{} {}", m.provider_id, m.model_id)));
+        let area = Rect::new(0, 0, 60, picker_height(picker.filtered.len(), 20));
+        let mut buf = Buffer::empty(area);
+        render_picker_box(
+            &picker,
+            area,
+            &mut buf,
+            &theme,
+            |m| (m.model_id.clone(), m.provider_id.clone(), false),
+            " hint ",
+        );
+        // 选中行（row 2）不应因为复合 key 的前缀偏移把 highlight 错标，且紧接着就是底边框（row 3）
+        assert_eq!(buf.cell((0, 3)).unwrap().symbol(), "╰");
+
+        // 矮终端下即使 selected > visible_rows，选中项仍能滚动进入可见窗口
+        let mut full_picker = PickerState::new("Switch Model", picker.items.clone(), false);
+        full_picker.select_next();
+        full_picker.select_next();
+        let short_area = Rect::new(0, 0, 60, 5); // visible_rows = 2
+        let mut short_buf = Buffer::empty(short_area);
+        render_picker_box(
+            &full_picker,
+            short_area,
+            &mut short_buf,
+            &theme,
+            |m| (m.model_id.clone(), m.provider_id.clone(), false),
+            " hint ",
+        );
+        let row3: String = (0..60)
+            .map(|x| short_buf.cell((x, 3)).unwrap().symbol())
+            .collect();
+        assert!(
+            row3.contains("gamma-model"),
+            "missing selected item in {row3:?}"
+        );
+    }
+
+    #[test]
+    fn help_overlay_only_styles_shortcut_header_rows_when_scrolled() {
+        let theme = ThemePalette::adaptive(true);
+        let cmds: Vec<SlashCommandItem> = (0..6)
+            .map(|i| SlashCommandItem {
+                name: format!("cmd{i}"),
+                aliases: Vec::new(),
+                category: "Cat".to_owned(),
+                arg_hint: None,
+                summary: format!("summary {i}"),
+                completer: SlashCompleterKind::None,
+            })
+            .collect();
+        let area = Rect::new(0, 0, 80, 6);
+        let mut un_scrolled = Buffer::empty(area);
+        render_help_overlay(0, &cmds, area, &mut un_scrolled, &theme);
+        assert_eq!(un_scrolled.cell((2, 1)).unwrap().style().fg, theme.info.fg);
+
+        let mut buf = Buffer::empty(area);
+        render_help_overlay(4, &cmds, area, &mut buf, &theme);
+        assert_ne!(buf.cell((2, 1)).unwrap().style().fg, theme.info.fg);
+        assert_eq!(
+            buf.cell((2, 1)).unwrap().style().fg,
+            Some(ratatui::style::Color::Reset)
+        );
+    }
+
+    #[test]
+    fn transcript_viewer_wraps_long_lines_and_handles_narrowing_search_reverse_without_panic() {
+        let theme = ThemePalette::adaptive(false);
+        let mut log = TranscriptLog::new();
+        log.push(TranscriptEntry::LocalShell {
+            command: format!("echo {}", "alpha_long_token_".repeat(5)),
+            exit_code: Some(0),
+            notice: Some("beta_unique_hit".to_owned()),
+        });
+        log.push(TranscriptEntry::Notice {
+            text: "alpha one\nalpha two\nalpha three\nalpha four\nalpha five\nalpha six".to_owned(),
+            is_error: false,
+        });
+
+        let mut viewer = TranscriptViewerState::default();
+        viewer.open(log.entries());
+
+        let area = Rect::new(0, 0, 40, 10);
+        let mut buf = Buffer::empty(area);
+        viewer.render(area, &mut buf, &log, &theme);
+
+        // 先搜多命中词 "alpha" 并按 'n' 把 current_match 推进到 > 1
+        viewer.handle_key(
+            KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE),
+            &log,
+            10,
+        );
+        for c in "alpha".chars() {
+            viewer.handle_key(
+                KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+                &log,
+                10,
+            );
+        }
+        viewer.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &log, 10);
+        viewer.render(area, &mut buf, &log, &theme);
+        for _ in 0..4 {
+            viewer.handle_key(
+                KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+                &log,
+                10,
+            );
+        }
+        assert!(viewer.current_match > 1);
+
+        // 改搜仅 1 次命中的 "beta_unique_hit"，未重新 render 前直接按 'N' 也不得越界 panic
+        viewer.handle_key(
+            KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE),
+            &log,
+            10,
+        );
+        for c in "beta_unique_hit".chars() {
+            viewer.handle_key(
+                KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+                &log,
+                10,
+            );
+        }
+        viewer.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &log, 10);
+        viewer.render(area, &mut buf, &log, &theme);
+        assert_eq!(viewer.search_matches.len(), 1);
+        viewer.handle_key(
+            KeyEvent::new(KeyCode::Char('N'), KeyModifiers::NONE),
+            &log,
+            10,
+        );
+        assert_eq!(viewer.current_match, 0);
+
+        // 长 LocalShell 命令折行后应完整出现在渲染结果中而非被丢弃
+        viewer.scroll = 0;
+        viewer.search_query.clear();
+        let mut b = Buffer::empty(area);
+        viewer.render(area, &mut b, &log, &theme);
+        let mut unwrapped = String::new();
+        for y in 1..9 {
+            let row: String = (2..40).map(|x| b.cell((x, y)).unwrap().symbol()).collect();
+            unwrapped.push_str(row.trim_end());
+        }
+        assert!(unwrapped.contains("beta_unique_hit"));
+        assert_eq!(unwrapped.matches("alpha_long_token_").count(), 5);
     }
 }

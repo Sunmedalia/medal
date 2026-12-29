@@ -117,8 +117,6 @@ pub struct TurnRuntimeState {
     pub markdown: MarkdownStreamCollector,
     /// 当前并发执行中的工具列表。
     pub active_tools: Vec<ActiveToolState>,
-    /// 本轮累计/最近上报的 Token 统计。
-    pub last_usage: TokenUsage,
 }
 
 /// 由桥接层送入 [`TuiState`] 的应用级异步事件。
@@ -155,6 +153,8 @@ pub enum TuiEvent {
     },
     /// 恢复/切换会话后批量重放历史条目。
     HydrateHistory(Vec<TranscriptEntry>),
+    /// 同步分叉或回退后的权威活跃分支历史（原地更新查看器，不重复刷入 Scrollback）。
+    SyncTranscript(Vec<TranscriptEntry>),
     /// 后台工作区 `@file` 索引就绪。
     FileIndexReady(Vec<String>),
     /// 模型列表刷新。
@@ -550,7 +550,7 @@ impl TuiState {
             return self.handle_enter_key(alt, shift, width);
         }
 
-        let inner_w = width.saturating_sub(5).max(8);
+        let inner_w = width.saturating_sub(6).max(8);
         if self.composer.handle_edit_key(key, inner_w) {
             self.refresh_autocomplete();
         }
@@ -608,7 +608,13 @@ impl TuiState {
             }
             return Vec::new();
         }
-        if shift || alt || has_odd_trailing_backslashes(self.composer.text()) {
+        if shift || alt {
+            self.composer.insert_newline();
+            self.refresh_autocomplete();
+            return Vec::new();
+        }
+        if self.composer.has_odd_trailing_backslashes_at_cursor() {
+            self.composer.backspace();
             self.composer.insert_newline();
             self.refresh_autocomplete();
             return Vec::new();
@@ -763,8 +769,10 @@ impl TuiState {
             .saturating_mul(80);
         self.turn.turn_id = None;
         self.turn.active_tools.clear();
-        self.turn.last_usage = TokenUsage::default();
         self.steer_sent_count = 0;
+        if matches!(self.overlay, Some(ActiveOverlay::Approval(_))) {
+            self.overlay = None;
+        }
 
         self.session.cumulative_usage.accumulate(&usage);
         let cost = self.session.pricing.map(|p| p.estimate_cost_usd(usage));
@@ -783,7 +791,10 @@ impl TuiState {
             width,
         );
 
-        if stop_reason == StopReason::Cancelled {
+        if matches!(
+            stop_reason,
+            StopReason::Cancelled | StopReason::Failed | StopReason::MaxSteps
+        ) {
             self.follow_up_queue.clear();
         } else if let Some(next_prompt) = self.follow_up_queue.pop_front() {
             actions.push(TuiAction::SubmitPrompt(next_prompt));
@@ -833,10 +844,29 @@ impl TuiState {
                 );
             }
             AgentEvent::SessionForked { new_head_id, .. } => {
-                self.push_notice(format!("forked head -> {new_head_id}"), false, width);
+                self.push_notice(
+                    format!(
+                        "rewound/forked head -> {new_head_id} (workspace files on disk unchanged)"
+                    ),
+                    false,
+                    width,
+                );
             }
-            AgentEvent::Error { code, message, .. } => {
+            AgentEvent::Error {
+                code,
+                message,
+                recoverable,
+                ..
+            } => {
                 self.compacting = false;
+                if !recoverable {
+                    self.turn.turn_id = None;
+                    self.turn.active_tools.clear();
+                    self.follow_up_queue.clear();
+                    if matches!(self.overlay, Some(ActiveOverlay::Approval(_))) {
+                        self.overlay = None;
+                    }
+                }
                 self.push_notice(format!("[error:{code:?}] {message}"), true, width);
             }
             _ => {}
@@ -870,6 +900,10 @@ impl TuiState {
                 history,
             } => self.reset_for_session(session, banner, history, width),
             TuiEvent::HydrateHistory(entries) => self.hydrate_entries(entries, width),
+            TuiEvent::SyncTranscript(entries) => {
+                self.transcript.replace_after_banner(entries);
+                self.viewer = TranscriptViewerState::default();
+            }
             TuiEvent::FileIndexReady(files) => {
                 self.files.files = files;
                 self.files.ready = true;
@@ -1011,6 +1045,12 @@ impl TuiState {
         let Some(overlay) = self.overlay.take() else {
             return Vec::new();
         };
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            return match overlay {
+                ActiveOverlay::Approval(_) => vec![TuiAction::Cancel],
+                _ => Vec::new(),
+            };
+        }
         match overlay {
             ActiveOverlay::Approval(app) => self.handle_approval_overlay_key(app, key, width),
             ActiveOverlay::ModelPicker(picker) => self.handle_model_picker_key(picker, key),
@@ -1418,12 +1458,6 @@ fn handle_overlay_paste(overlay: &mut ActiveOverlay, raw: &str, ws: &str) {
     }
 }
 
-fn has_odd_trailing_backslashes(text: &str) -> bool {
-    let trimmed = text.trim_end_matches(['\r', '\n']);
-    let bs = trimmed.chars().rev().take_while(|&c| c == '\\').count();
-    bs % 2 == 1
-}
-
 #[cfg(test)]
 mod tests {
     use medal_protocol::{CapabilityKind, ToolCallId};
@@ -1554,7 +1588,7 @@ mod tests {
             let mut term = InlineTerminal::new(TestSurface::new(w, h)).unwrap();
             let desired = desired_viewport_height(&state, w, h);
             term.sync_inline_frame(&[], desired, |area, buf| {
-                render_inline_viewport(&state, area, buf)
+                render_inline_viewport(&state, area, h, buf)
             })
             .unwrap();
         }
@@ -1609,5 +1643,151 @@ mod tests {
         let acts = state.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT), 80, 24);
         assert!(acts.is_empty());
         assert!(!state.take_pending_scrollback().is_empty());
+    }
+
+    #[test]
+    fn idle_viewport_renders_two_row_footer_and_double_ctrl_c_prompt() {
+        let mut state = test_state();
+        let _ = state.take_pending_scrollback();
+        let mut term = InlineTerminal::new(TestSurface::new(100, 30)).unwrap();
+        let desired = desired_viewport_height(&state, 100, 30);
+        assert_eq!(desired, 5);
+
+        state.handle_key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            100,
+            30,
+        );
+        assert!(state.ctrl_c_armed());
+
+        term.sync_inline_frame(&[], desired, |area, buf| {
+            render_inline_viewport(&state, area, 30, buf)
+        })
+        .unwrap();
+        assert!(
+            term.surface()
+                .row_text(4)
+                .contains("Press Ctrl+C again to exit"),
+            "missing footer row 2 prompt: {:?}",
+            term.surface().row_text(4)
+        );
+    }
+
+    #[test]
+    fn overlays_clear_on_ctrl_c_and_turn_completion_and_failure_clears_queue() {
+        let mut state = test_state();
+        let tid = TurnId::new();
+        let cid = ToolCallId::new("c1").unwrap();
+        state.apply_agent_event(AgentEvent::TurnStarted { turn_id: tid }, 100);
+        state.apply_agent_event(
+            AgentEvent::ApprovalRequested {
+                turn_id: tid,
+                call_id: cid,
+                tool_name: "shell_exec".to_owned(),
+                input: json!({"command": "ls"}),
+                capability: CapabilityKind::ProcessExec,
+                reason: "confirm".to_owned(),
+            },
+            100,
+        );
+        assert!(matches!(state.overlay, Some(ActiveOverlay::Approval(_))));
+
+        // Ctrl+C 在审批浮窗激活时应关闭浮窗并触发取消
+        let acts = state.handle_key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            100,
+            30,
+        );
+        assert_eq!(acts, vec![TuiAction::Cancel]);
+        assert!(state.overlay.is_none());
+
+        // TurnCompleted（含 Failed）应清理残留审批与 Follow-up 队列
+        state.follow_up_queue.push_back("queued".to_owned());
+        state.apply_agent_event(
+            AgentEvent::ApprovalRequested {
+                turn_id: tid,
+                call_id: ToolCallId::new("c2").unwrap(),
+                tool_name: "shell_exec".to_owned(),
+                input: json!({"command": "pwd"}),
+                capability: CapabilityKind::ProcessExec,
+                reason: "confirm".to_owned(),
+            },
+            100,
+        );
+        let follow = state.apply_agent_event(
+            AgentEvent::TurnCompleted {
+                turn_id: tid,
+                usage: TokenUsage::default(),
+                stop_reason: StopReason::Failed,
+            },
+            100,
+        );
+        assert!(follow.is_empty());
+        assert!(state.overlay.is_none());
+        assert!(state.follow_up_queue.is_empty());
+
+        // Ctrl+C 也应关闭 ModelPicker 浮窗
+        state.apply_tui_event(TuiEvent::OpenModelPicker, 100);
+        assert!(matches!(state.overlay, Some(ActiveOverlay::ModelPicker(_))));
+        let close_acts = state.handle_key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            100,
+            30,
+        );
+        assert!(close_acts.is_empty());
+        assert!(state.overlay.is_none());
+    }
+
+    #[test]
+    fn backslash_continuation_and_sync_transcript_work_cleanly() {
+        let mut state = test_state();
+        let _ = state.take_pending_scrollback();
+
+        // Enter 在奇数尾随反斜杠时删掉该反斜杠并换行
+        for c in "line1\\".chars() {
+            state.handle_key(key(KeyCode::Char(c)), 100, 30);
+        }
+        assert!(state.handle_key(key(KeyCode::Enter), 100, 30).is_empty());
+        for c in "line2".chars() {
+            state.handle_key(key(KeyCode::Char(c)), 100, 30);
+        }
+        let submit = state.handle_key(key(KeyCode::Enter), 100, 30);
+        assert_eq!(
+            submit,
+            vec![TuiAction::SubmitPrompt("line1\nline2".to_owned())]
+        );
+
+        // Shift+Enter 在双反斜杠后必须保留全部反斜杠
+        for c in "path\\\\".chars() {
+            state.handle_key(key(KeyCode::Char(c)), 100, 30);
+        }
+        state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT), 100, 30);
+        for c in "next".chars() {
+            state.handle_key(key(KeyCode::Char(c)), 100, 30);
+        }
+        let submit2 = state.handle_key(key(KeyCode::Enter), 100, 30);
+        assert_eq!(
+            submit2,
+            vec![TuiAction::SubmitPrompt("path\\\\\nnext".to_owned())]
+        );
+
+        // SyncTranscript 保留 Banner 并原地同步最新分支，不写重复 Scrollback
+        state.apply_tui_event(
+            TuiEvent::SyncTranscript(vec![TranscriptEntry::Notice {
+                text: "synced".to_owned(),
+                is_error: false,
+            }]),
+            100,
+        );
+        assert!(state.take_pending_scrollback().is_empty());
+        assert_eq!(state.transcript.entries().len(), 2);
+        assert!(matches!(
+            state.transcript.entries()[0],
+            TranscriptEntry::Banner(_)
+        ));
+        assert!(matches!(
+            &state.transcript.entries()[1],
+            TranscriptEntry::Notice { text, .. } if text == "synced"
+        ));
     }
 }

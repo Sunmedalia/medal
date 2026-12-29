@@ -653,26 +653,98 @@ impl ToolPipeline {
 }
 
 const MAX_TOOL_INPUT_LEAF_BYTES: usize = 16 * 1024;
+const MAX_TOOL_INPUT_TOTAL_BYTES: usize = 32 * 1024;
 
 fn summarize_tool_input(input: &Value) -> Value {
+    let mut remaining = MAX_TOOL_INPUT_TOTAL_BYTES;
+    summarize_tool_input_bounded(input, &mut remaining)
+}
+
+fn summarize_tool_input_bounded(input: &Value, remaining: &mut usize) -> Value {
     match input {
+        Value::Null => {
+            *remaining = remaining.saturating_sub(4);
+            Value::Null
+        }
+        Value::Bool(b) => {
+            *remaining = remaining.saturating_sub(if *b { 4 } else { 5 });
+            Value::Bool(*b)
+        }
+        Value::Number(n) => {
+            *remaining = remaining.saturating_sub(n.to_string().len());
+            Value::Number(n.clone())
+        }
         Value::String(s) => {
-            if s.len() <= MAX_TOOL_INPUT_LEAF_BYTES {
+            let cap = MAX_TOOL_INPUT_LEAF_BYTES.min(*remaining);
+            if s.len() <= cap {
+                *remaining = remaining.saturating_sub(s.len().saturating_add(2));
                 Value::String(s.clone())
             } else {
-                let mut end = MAX_TOOL_INPUT_LEAF_BYTES;
+                let mut end = cap.min(s.len());
                 while end > 0 && !s.is_char_boundary(end) {
                     end -= 1;
                 }
-                Value::String(format!("{}... [{} bytes]", &s[..end], s.len()))
+                let summarized = format!("{}... [{} bytes]", &s[..end], s.len());
+                *remaining = remaining.saturating_sub(summarized.len().saturating_add(2));
+                Value::String(summarized)
             }
         }
-        Value::Array(items) => Value::Array(items.iter().map(summarize_tool_input).collect()),
-        Value::Object(map) => Value::Object(
-            map.iter()
-                .map(|(k, v)| (k.clone(), summarize_tool_input(v)))
-                .collect(),
-        ),
-        other => other.clone(),
+        Value::Array(items) => {
+            *remaining = remaining.saturating_sub(2);
+            let mut out = Vec::new();
+            for (idx, item) in items.iter().enumerate() {
+                if *remaining == 0 {
+                    let omitted = items.len().saturating_sub(idx);
+                    out.push(Value::String(format!("... [{omitted} more items]")));
+                    break;
+                }
+                if idx > 0 {
+                    *remaining = remaining.saturating_sub(1);
+                }
+                out.push(summarize_tool_input_bounded(item, remaining));
+            }
+            Value::Array(out)
+        }
+        Value::Object(map) => {
+            *remaining = remaining.saturating_sub(2);
+            let mut out = serde_json::Map::new();
+            for (idx, (k, v)) in map.iter().enumerate() {
+                let key_cost = k.len().saturating_add(4);
+                if *remaining < key_cost {
+                    let omitted = map.len().saturating_sub(idx);
+                    out.insert(
+                        "_truncated".to_owned(),
+                        Value::String(format!("{omitted} more field(s)")),
+                    );
+                    break;
+                }
+                *remaining = remaining.saturating_sub(key_cost);
+                out.insert(k.clone(), summarize_tool_input_bounded(v, remaining));
+            }
+            Value::Object(out)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn summarize_tool_input_bounds_total_payload_across_large_arrays_and_objects() {
+        let big_items: Vec<Value> = (0..500)
+            .map(|i| Value::String(format!("entry-{i:04}-{}", "x".repeat(500))))
+            .collect();
+        let input = json!({ "items": big_items, "extra": "ignored-when-exhausted" });
+        let summarized = summarize_tool_input(&input);
+        let serialized = serde_json::to_string(&summarized).unwrap();
+        assert!(
+            serialized.len() <= MAX_TOOL_INPUT_TOTAL_BYTES + 2048,
+            "serialized size unexpectedly large: {}",
+            serialized.len()
+        );
+        assert!(serialized.contains("more items") || serialized.contains("_truncated"));
     }
 }

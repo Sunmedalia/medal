@@ -1059,7 +1059,6 @@ dependencies = [
  "medal-store",
  "medal-tools",
  "medal-tui",
- "ratatui",
  "rustyline",
  "serde",
  "serde_json",
@@ -1167,14 +1166,12 @@ name = "medal-tui"
 version = "0.1.0"
 dependencies = [
  "crossterm",
- "futures",
  "ignore",
  "medal-core",
  "medal-protocol",
  "medal-provider",
  "pulldown-cmark",
  "ratatui",
- "serde",
  "serde_json",
  "similar",
  "thiserror",

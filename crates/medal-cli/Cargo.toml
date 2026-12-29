@@ -27,7 +27,6 @@ medal-sandbox.workspace = true
 medal-store.workspace = true
 medal-tools.workspace = true
 medal-tui.workspace = true
-ratatui.workspace = true
 rustyline.workspace = true
 serde.workspace = true
 serde_json.workspace = true

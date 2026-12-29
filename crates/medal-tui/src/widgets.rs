@@ -1,7 +1,5 @@
 //! 底部动态视口布局编排器：流式尾部、多工具并发进度、状态条、覆盖层、编辑器与自适应状态栏。
 
-use std::fmt::Write as _;
-
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
@@ -55,13 +53,14 @@ pub fn desired_viewport_height(state: &TuiState, screen_width: u16, screen_heigh
 pub fn render_inline_viewport(
     state: &TuiState,
     area: Rect,
+    screen_height: u16,
     buf: &mut Buffer,
 ) -> Option<(u16, u16)> {
     if area.width == 0 || area.height == 0 {
         return None;
     }
 
-    let footer_h = footer_height(area.height).min(area.height);
+    let footer_h = footer_height(screen_height).min(area.height);
     let mut remaining_h = area.height.saturating_sub(footer_h);
     let mut y = area.y;
 
@@ -70,18 +69,20 @@ pub fn render_inline_viewport(
             && (state.is_busy() || state.compacting || !state.follow_up_queue.is_empty()),
     );
 
-    let active_h = if let Some(overlay) = &state.overlay {
+    let max_body_h = screen_height.saturating_sub(footer_h).max(2);
+    let (active_h, comp_max) = if let Some(overlay) = &state.overlay {
         let cap = remaining_h.saturating_sub(status_h).max(1);
-        overlay
+        let h = overlay
             .desired_height(area.width, cap, &state.theme)
-            .min(cap)
+            .min(cap);
+        (h, 0)
     } else {
         let cap = remaining_h.saturating_sub(status_h);
-        let comp_max = (cap / 2).clamp(3, 8).min(cap);
-        let comp_h = state.composer.desired_height(area.width, comp_max);
+        let cmax = (max_body_h / 2).clamp(3, 8).min(cap);
+        let comp_h = state.composer.desired_height(area.width, cmax);
         let pop_max = cap.saturating_sub(comp_h);
         let pop_h = state.autocomplete.desired_height().min(pop_max);
-        comp_h.saturating_add(pop_h)
+        (comp_h.saturating_add(pop_h), cmax)
     };
 
     let tail_h = remaining_h
@@ -110,7 +111,7 @@ pub fn render_inline_viewport(
     let draw_active_h = active_h.min(remaining_h);
     if draw_active_h > 0 {
         let active_rect = Rect::new(area.x, y, area.width, draw_active_h);
-        cursor = render_active_area(state, active_rect, buf);
+        cursor = render_active_area(state, active_rect, comp_max, buf);
         y = y.saturating_add(draw_active_h);
     }
 
@@ -202,15 +203,10 @@ fn render_status_strip(state: &TuiState, area: Rect, buf: &mut Buffer) {
             .saturating_sub(state.turn.started_tick)
             .saturating_mul(80);
         let dur = format_duration_tenths(elapsed_ms);
-        let u = state.turn.last_usage;
-        let in_tok = format_compact_tokens(u.total_input_tokens());
-        let out_tok = format_compact_tokens(u.output_tokens);
-        let mut msg = format!("{spinner} Working ({dur}");
-        if u.total_tokens() > 0 {
-            let _ = write!(msg, " · ↑ {in_tok} ↓ {out_tok}");
-        }
-        msg.push_str(" · Esc interrupt)");
-        spans.push(Span::styled(msg, theme.info));
+        spans.push(Span::styled(
+            format!("{spinner} Working ({dur} · Esc interrupt)"),
+            theme.info,
+        ));
     }
 
     if state.steer_sent_count > 0 {
@@ -238,7 +234,12 @@ fn render_status_strip(state: &TuiState, area: Rect, buf: &mut Buffer) {
     truncate_line_to_width(&Line::from(spans), area.width).render(area, buf);
 }
 
-fn render_active_area(state: &TuiState, area: Rect, buf: &mut Buffer) -> Option<(u16, u16)> {
+fn render_active_area(
+    state: &TuiState,
+    area: Rect,
+    comp_max: u16,
+    buf: &mut Buffer,
+) -> Option<(u16, u16)> {
     let theme = &state.theme;
     if let Some(overlay) = &state.overlay {
         return match overlay {
@@ -305,10 +306,13 @@ fn render_active_area(state: &TuiState, area: Rect, buf: &mut Buffer) -> Option<
         };
     }
 
+    let comp_h = state
+        .composer
+        .desired_height(area.width, comp_max.min(area.height));
     let pop_h = state
         .autocomplete
         .desired_height()
-        .min(area.height.saturating_sub(3));
+        .min(area.height.saturating_sub(comp_h));
     if pop_h >= 3 {
         let pop_rect = Rect::new(area.x, area.y, area.width, pop_h);
         state.autocomplete.render(pop_rect, buf, theme);
@@ -453,16 +457,4 @@ fn render_footer_hints(state: &TuiState, row_rect: Rect, buf: &mut Buffer) {
 fn format_duration_tenths(duration_ms: u64) -> String {
     let tenths = duration_ms / 100;
     format!("{}.{}s", tenths / 10, tenths % 10)
-}
-
-fn format_compact_tokens(tokens: u64) -> String {
-    if tokens >= 1_000_000 {
-        let tenths = tokens / 100_000;
-        format!("{}.{}M", tenths / 10, tenths % 10)
-    } else if tokens >= 1_000 {
-        let tenths = tokens / 100;
-        format!("{}.{}k", tenths / 10, tenths % 10)
-    } else {
-        tokens.to_string()
-    }
 }
