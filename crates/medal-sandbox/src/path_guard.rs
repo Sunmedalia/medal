@@ -122,7 +122,9 @@ impl WorkspacePathGuard {
         access: PathAccess,
         depth: usize,
     ) -> Result<PathBuf, SandboxError> {
-        let mut cursor = candidate.to_path_buf();
+        // 去除尾随 `/` 与中间/末尾 `.` 组件，确保 `symlink_metadata` 始终作用于符号链接本身，
+        // 防止 POSIX `lstat("dangling/")` 或 `lstat("dangling/.")` 强制解引用返回 NotFound 而绕过校验。
+        let mut cursor: PathBuf = candidate.components().collect();
         let mut trailing_segments: Vec<OsString> = Vec::new();
 
         loop {
@@ -286,7 +288,19 @@ mod tests {
             Err(SandboxError::PathOutsideWorkspace { .. })
         ));
         assert!(matches!(
+            guard.validate(Path::new("evil_leaf/"), PathAccess::Write),
+            Err(SandboxError::PathOutsideWorkspace { .. })
+        ));
+        assert!(matches!(
+            guard.validate(Path::new("evil_leaf/."), PathAccess::Write),
+            Err(SandboxError::PathOutsideWorkspace { .. })
+        ));
+        assert!(matches!(
             guard.validate(Path::new("evil_dir/deep/file.txt"), PathAccess::Write),
+            Err(SandboxError::PathOutsideWorkspace { .. })
+        ));
+        assert!(matches!(
+            guard.validate(Path::new("evil_dir/./file.txt"), PathAccess::Write),
             Err(SandboxError::PathOutsideWorkspace { .. })
         ));
         assert!(

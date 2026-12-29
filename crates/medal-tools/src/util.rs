@@ -66,6 +66,27 @@ pub(crate) fn truncate_line_chars(line: &str, max_chars: usize) -> Cow<'_, str> 
     ))
 }
 
+/// 异步任务中途取消/失败时自动清理临时文件，防止工作区残留 `.medal-tmp-*`。
+struct TempFileGuard(Option<PathBuf>);
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// 同目录临时文件原子写入：同文件系统 `rename` 避免半截文件损坏，并在 Unix 上保留原文件权限。
 pub(crate) async fn atomic_write_file(
     path: &Path,
@@ -110,6 +131,7 @@ pub(crate) async fn atomic_write_file(
             message: format!("failed to allocate unique temp file for '{display_path}'"),
         });
     };
+    let mut guard = TempFileGuard::new(tmp_path.clone());
 
     let write_res: Result<(), std::io::Error> = async {
         tmp_file.write_all(content).await?;
@@ -120,7 +142,6 @@ pub(crate) async fn atomic_write_file(
     drop(tmp_file);
 
     if let Err(err) = write_res {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
         return Err(ToolError::ExecutionFailed {
             message: format!("failed to write '{display_path}': {err}"),
         });
@@ -131,11 +152,11 @@ pub(crate) async fn atomic_write_file(
     }
 
     if let Err(err) = tokio::fs::rename(&tmp_path, path).await {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
         return Err(ToolError::ExecutionFailed {
             message: format!("failed to commit '{display_path}': {err}"),
         });
     }
+    guard.disarm();
 
     Ok(())
 }
@@ -173,12 +194,14 @@ pub(crate) fn expand_braces(pattern: &str) -> Vec<String> {
 }
 
 fn find_innermost_brace_group(pattern: &str) -> Option<(usize, usize)> {
-    let mut open_idx = None;
+    let mut opens = Vec::new();
     for (idx, ch) in pattern.char_indices() {
         match ch {
-            '{' => open_idx = Some(idx),
+            '{' => opens.push(idx),
             '}' => {
-                if let Some(start) = open_idx {
+                if let Some(start) = opens.pop()
+                    && pattern[start + 1..idx].contains(',')
+                {
                     return Some((start, idx));
                 }
             }
@@ -260,6 +283,15 @@ mod tests {
         assert!(!match_include_filter(
             "*.{ts,tsx}",
             "src/components/App.css"
+        ));
+        // 前置不含逗号的字面量花括号不应阻断后续多选项花括号展开
+        assert!(path_glob_match(
+            "dir/{literal}/*.{rs,toml}",
+            "dir/{literal}/a.toml"
+        ));
+        assert!(!path_glob_match(
+            "dir/{literal}/*.{rs,toml}",
+            "dir/{literal}/a.md"
         ));
 
         // 病理性重复 `**` 模式应在微秒内线性返回，不发生指数回溯

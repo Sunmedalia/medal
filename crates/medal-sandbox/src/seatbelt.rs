@@ -81,6 +81,13 @@ impl SeatbeltSandbox {
                 std::fs::canonicalize(&joined).unwrap_or(joined)
             })
             .collect();
+        // 额外只读根目录（如位于系统临时目录下的 spill_dir）同步加入 OS 级只读保护，
+        // 覆盖 extra_writable_paths 中的父级临时目录写权限。
+        for ro_root in guard.extra_read_only_roots() {
+            if !config.protected_read_only_subpaths.contains(ro_root) {
+                config.protected_read_only_subpaths.push(ro_root.clone());
+            }
+        }
         Ok(Self { guard, config })
     }
 
@@ -218,6 +225,43 @@ mod tests {
         assert!(!with_net.contains("(deny network-outbound)"));
         assert!(!with_net.contains("(deny network-inbound)"));
         assert!(!with_net.contains("(deny network-bind)"));
+    }
+
+    #[test]
+    fn extra_read_only_paths_are_carved_out_in_seatbelt_profile() {
+        let ws = tempfile::tempdir().unwrap();
+        let spill = tempfile::tempdir().unwrap();
+        let canon_spill = std::fs::canonicalize(spill.path()).unwrap();
+
+        let sb = SeatbeltSandbox::new(
+            ws.path(),
+            SeatbeltConfig {
+                extra_read_only_paths: vec![spill.path().to_path_buf()],
+                ..SeatbeltConfig::default()
+            },
+        )
+        .unwrap();
+
+        assert!(
+            sb.config()
+                .protected_read_only_subpaths
+                .contains(&canon_spill)
+        );
+        let profile = build_seatbelt_profile(
+            sb.guard.canonical_root(),
+            &sb.config().extra_writable_paths,
+            &sb.config().protected_read_only_subpaths,
+            false,
+        );
+        let allow_pos = profile.find("(allow file-write*").unwrap();
+        let deny_pos = profile.rfind("(deny file-write*").unwrap();
+        let spill_rule = format!(
+            "(subpath \"{}\")",
+            escape_sbpl(&canon_spill.to_string_lossy())
+        );
+        let spill_pos = profile.rfind(&spill_rule).unwrap();
+        assert!(deny_pos > allow_pos);
+        assert!(spill_pos > deny_pos);
     }
 
     #[cfg(target_os = "macos")]

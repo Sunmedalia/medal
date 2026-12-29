@@ -269,9 +269,19 @@ fn search_path(
             }
             GrepOutputMode::Content => {
                 let remaining = opts.limit.saturating_sub(total_count);
-                let file_cap = effective_per_file.map_or(remaining, |cap| cap.min(remaining));
-                let matched_in_file =
-                    collect_content_matches(&rel, &text, regex, opts, file_cap, &mut out_lines);
+                let (file_cap, capped_by_per_file) = match effective_per_file {
+                    Some(cap) if cap < remaining => (cap, true),
+                    _ => (remaining, false),
+                };
+                let matched_in_file = collect_content_matches(
+                    &rel,
+                    &text,
+                    regex,
+                    opts,
+                    file_cap,
+                    capped_by_per_file,
+                    &mut out_lines,
+                );
                 total_count += matched_in_file;
                 if total_count >= opts.limit {
                     truncated = true;
@@ -348,6 +358,7 @@ fn collect_content_matches(
     regex: &Regex,
     opts: &SearchOptions,
     file_cap: usize,
+    capped_by_per_file: bool,
     out: &mut Vec<String>,
 ) -> usize {
     if file_cap == 0 {
@@ -408,7 +419,7 @@ fn collect_content_matches(
         }
     }
 
-    if file_hit_truncated {
+    if file_hit_truncated && capped_by_per_file {
         out.push(format!(
             "... ({rel}: more matches omitted beyond per-file cap {file_cap})"
         ));

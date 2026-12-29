@@ -74,8 +74,13 @@ pub(crate) async fn run_command(
 
 #[cfg(unix)]
 async fn send_pgid_signal(pid: u32, signal: &str) {
+    let kill_bin = if std::path::Path::new("/bin/kill").is_file() {
+        "/bin/kill"
+    } else {
+        "kill"
+    };
     let group_arg = format!("-{pid}");
-    let _ = Command::new("/bin/kill")
+    let _ = Command::new(kill_bin)
         .args(["-s", signal, "--", &group_arg])
         .stdin(Stdio::null())
         .stdout(Stdio::null())

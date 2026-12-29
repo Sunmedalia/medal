@@ -119,8 +119,11 @@ fn slice_head_and_tail(text: &str, max_bytes: usize) -> String {
         snap_tail_to_line_boundary(text, ceil_char_boundary(text, raw_tail_start)).max(head_end);
 
     let omitted = &text[head_end..tail_start];
-    let omitted_bytes = omitted.len();
-    let omitted_lines = omitted.bytes().filter(|&b| b == b'\n').count();
+    // `snap_head_to_line_boundary` 停在行尾 `\n` 之前，统计被省略内容时跳过该行分隔符避免多算 1 行/1 字节
+    let omitted_body = omitted.strip_prefix('\n').unwrap_or(omitted);
+    let omitted_bytes = omitted_body.len();
+    let omitted_lines = omitted_body.bytes().filter(|&b| b == b'\n').count()
+        + usize::from(!omitted_body.is_empty() && !omitted_body.ends_with('\n'));
 
     let detailed_marker = format!(
         "\n... [output truncated] (omitted {omitted_lines} lines, {omitted_bytes} bytes) ...\n"
@@ -402,14 +405,21 @@ mod tests {
         assert!(text.contains("[output truncated]"));
         assert!(text.contains("omitted "));
         assert!(text.contains("lines,"));
-        // 截断后每一保留行应以完整 line- 开头（不被拦腰切碎）
+        // 截断后每一保留行应以完整 line- 开头（不被拦腰切碎），且省略行数与实际一致（无 off-by-one）
+        let mut kept_lines = 0usize;
         for line in text.lines() {
             if !line.starts_with("... [output truncated]") {
                 assert!(
                     line.starts_with("line-"),
                     "expected snapped complete line, got: {line:?}"
                 );
+                kept_lines += 1;
             }
         }
+        let expected_omitted = 60 - kept_lines;
+        assert!(
+            text.contains(&format!("omitted {expected_omitted} lines,")),
+            "expected exact omitted line count {expected_omitted} in: {text}"
+        );
     }
 }

@@ -182,30 +182,52 @@ pub(crate) fn apply_single_edit(
         });
     }
 
-    // Tier 2：CRLF/LF 行尾归一化匹配（自动保留原文件的 CRLF 换行风格）
+    // Tier 2：CRLF/LF 行尾归一化匹配（仅按匹配区间保留原换行风格，不全局改写混合行尾文件的未改动部分）
     let orig_uses_crlf = original.contains("\r\n");
     if orig_uses_crlf || old_text.contains("\r\n") {
-        let norm_orig = original.replace("\r\n", "\n");
+        let (norm_orig, byte_map) = normalize_crlf_with_map(original);
         let norm_old = old_text.replace("\r\n", "\n");
         let norm_new = new_text.replace("\r\n", "\n");
         let norm_offsets: Vec<usize> = norm_orig.match_indices(&norm_old).map(|(i, _)| i).collect();
         if !norm_offsets.is_empty() {
+            if norm_old == norm_new {
+                return Err(ToolError::InvalidInput {
+                    message: "old_text and new_text only differ in line endings; no edit needed"
+                        .to_owned(),
+                });
+            }
             if norm_offsets.len() > 1 && !replace_all {
                 return Err(ambiguity_error(&norm_orig, &norm_offsets, display_path));
             }
-            let norm_updated = if replace_all {
-                norm_orig.replace(&norm_old, &norm_new)
+            let targets = if replace_all {
+                norm_offsets.as_slice()
             } else {
-                norm_orig.replacen(&norm_old, &norm_new, 1)
+                &norm_offsets[..1]
             };
-            let updated = if orig_uses_crlf {
-                norm_updated.replace('\n', "\r\n")
-            } else {
-                norm_updated
-            };
+            let mut updated = String::with_capacity(original.len());
+            let mut prev_orig_end = 0usize;
+            for &norm_start in targets {
+                let norm_end = norm_start + norm_old.len();
+                let orig_start = byte_map[norm_start];
+                let orig_end = byte_map[norm_end];
+                updated.push_str(&original[prev_orig_end..orig_start]);
+                let matched_slice = &original[orig_start..orig_end];
+                if matched_slice.contains("\r\n") {
+                    updated.push_str(&norm_new.replace('\n', "\r\n"));
+                } else {
+                    updated.push_str(&norm_new);
+                }
+                prev_orig_end = orig_end;
+            }
+            updated.push_str(&original[prev_orig_end..]);
+            if updated == original {
+                return Err(ToolError::InvalidInput {
+                    message: "old_text and new_text produced no effective change".to_owned(),
+                });
+            }
             return Ok(AppliedEdit {
                 updated,
-                replacements: if replace_all { norm_offsets.len() } else { 1 },
+                replacements: targets.len(),
                 tier: MatchTier::LineEndingNormalized,
             });
         }
@@ -225,6 +247,30 @@ pub(crate) fn apply_single_edit(
     }
 
     Err(not_found_error(original, old_text, display_path))
+}
+
+/// 将 `\r\n` 归一化为 `\n`，同时构建从归一化字节偏移映射回原串字节偏移的索引表（含末尾哨兵）。
+fn normalize_crlf_with_map(text: &str) -> (String, Vec<usize>) {
+    let mut norm = String::with_capacity(text.len());
+    let mut map = Vec::with_capacity(text.len() + 1);
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+            map.push(i);
+            norm.push('\n');
+            i += 2;
+        } else {
+            let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
+            norm.push_str(&text[i..i + ch_len]);
+            for k in 0..ch_len {
+                map.push(i + k);
+            }
+            i += ch_len;
+        }
+    }
+    map.push(bytes.len());
+    (norm, map)
 }
 
 struct LineSpan<'a> {
@@ -305,7 +351,10 @@ fn try_trailing_whitespace_match(
             } else {
                 last.content_end
             };
-            let normalized_new = if orig_uses_crlf {
+            let matched_region = &original[first.start..last.full_end];
+            let region_uses_crlf = matched_region.contains("\r\n")
+                || (!matched_region.contains('\n') && orig_uses_crlf);
+            let normalized_new = if region_uses_crlf {
                 new_text.replace("\r\n", "\n").replace('\n', "\r\n")
             } else {
                 new_text.replace("\r\n", "\n")
@@ -316,6 +365,11 @@ fn try_trailing_whitespace_match(
             updated.push_str(&original[..first.start]);
             updated.push_str(&normalized_new);
             updated.push_str(&original[end_byte..]);
+            if updated == original {
+                return Err(ToolError::InvalidInput {
+                    message: "old_text and new_text produced no effective change".to_owned(),
+                });
+            }
             Ok(Some(AppliedEdit {
                 updated,
                 replacements: 1,

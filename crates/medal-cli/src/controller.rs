@@ -943,6 +943,7 @@ impl SessionController {
                 self.reconfigure_live(next).await?;
                 glob.sandbox = Some(enabled);
                 self.save_setting(key, None, &glob)?;
+                self.refresh_default_prompt_live().await;
                 format!("Saved sandbox = {enabled}")
             }
             "load_project_memory" => {
@@ -1495,6 +1496,25 @@ impl SessionController {
         self.registry = SlashCommandRegistry::build(custom_cmds);
         self.refresh_completion_snapshot();
         (self.cfg.memory_files.len(), applied_live)
+    }
+
+    /// 沙箱开关等环境元信息变更后，若仍在使用内置默认提示词则实时同步 `<workspace_context>`。
+    async fn refresh_default_prompt_live(&mut self) {
+        if !self.cfg.using_default_system_prompt {
+            return;
+        }
+        self.cfg.base_system_prompt =
+            compose_default_base_prompt(&self.cfg.workspace_root, self.cfg.sandbox_enabled);
+        self.cfg.system_prompt = compose_system_prompt(
+            &self.cfg.base_system_prompt,
+            self.cfg.append_system_prompt.as_deref(),
+            &self.cfg.memory_files,
+        );
+        let _ = self
+            .wired
+            .handle
+            .update_system_prompt(self.cfg.system_prompt.clone())
+            .await;
     }
 
     fn refresh_completion_snapshot(&self) {

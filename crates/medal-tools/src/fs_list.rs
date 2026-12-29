@@ -172,11 +172,22 @@ fn list_directory_tree(
         scanned += 1;
     }
 
+    let header_root = match display_root.trim_end_matches('/') {
+        "" if display_root.is_empty() => ".",
+        "" => "/",
+        other => other,
+    };
+    let header_prefix = if header_root == "/" {
+        "/".to_owned()
+    } else {
+        format!("{header_root}/")
+    };
+
     if root.children.is_empty() {
-        return Ok(format!("{display_root}/ (empty directory)"));
+        return Ok(format!("{header_prefix} (empty directory)"));
     }
 
-    let mut out = format!("{display_root}/\n");
+    let mut out = format!("{header_prefix}\n");
     let mut emitted = 0usize;
     let mut omitted = 0usize;
     render_children(&root, 0, max_entries, &mut emitted, &mut omitted, &mut out);

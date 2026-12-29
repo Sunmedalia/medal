@@ -419,6 +419,17 @@ async fn list_dir_respects_gitignore_depth_and_entry_cap() -> TestResult {
         .await?;
     assert!(first_text(&deep).contains("lib.rs"));
 
+    // 尾随斜杠不应渲染出双斜杠
+    let slash_out = list_dir
+        .execute(
+            make_ctx(&root, Arc::clone(&sb)),
+            json!({ "path": "crates/" }),
+        )
+        .await?;
+    let slash_txt = first_text(&slash_out);
+    assert!(slash_txt.starts_with("crates/\n"));
+    assert!(!slash_txt.starts_with("crates//"));
+
     // 传入文件路径时给出清晰指引
     let file_err = list_dir
         .execute(
@@ -466,6 +477,40 @@ async fn edit_and_multi_edit_support_crlf_trailing_ws_atomicity_and_staleness() 
     assert!(first_text(&e).contains("CRLF/LF"));
     let win_disk = std::fs::read_to_string(root.join("win.rs"))?;
     assert_eq!(win_disk, "fn a() { 1 }\r\nfn b() { 2 }\r\n");
+
+    // 1b. 混合行尾文件中编辑 CRLF 片段时，未改动的 LF 行必须保持 LF；纯行尾差异空编辑被拒绝
+    std::fs::write(
+        root.join("mixed.rs"),
+        "lf_header\nwin_a\r\nwin_b\r\nlf_footer\n",
+    )?;
+    let _ = edit_tool
+        .execute(
+            make_ctx(&root, Arc::clone(&sb)),
+            json!({
+                "path": "mixed.rs",
+                "old_text": "win_a\nwin_b",
+                "new_text": "win_A\nwin_B"
+            }),
+        )
+        .await?;
+    assert_eq!(
+        std::fs::read_to_string(root.join("mixed.rs"))?,
+        "lf_header\nwin_A\r\nwin_B\r\nlf_footer\n"
+    );
+
+    let eol_noop = edit_tool
+        .execute(
+            make_ctx(&root, Arc::clone(&sb)),
+            json!({
+                "path": "mixed.rs",
+                "old_text": "lf_header\r\nwin_A",
+                "new_text": "lf_header\nwin_A"
+            }),
+        )
+        .await
+        .err()
+        .ok_or("expected line-ending-only noop to fail")?;
+    assert!(matches!(eol_noop, ToolError::InvalidInput { .. }));
 
     // 2. 行尾空白保守回退匹配 + old_text == new_text 拦截
     std::fs::write(root.join("ws.rs"), "let x = 1;   \nlet y = 2;\n")?;
@@ -604,6 +649,19 @@ async fn read_file_and_grep_enhanced_modes_work() -> TestResult {
     assert!(r_txt.contains("500 | line-500"));
     assert!(r_txt.contains("[line truncated: 2500 chars]"));
 
+    // 1b. 无换行的超长单行（超过单行缓冲上限）必须有界截断且不 OOM
+    let huge_single_line = "m".repeat(20_000);
+    std::fs::write(root.join("minified.json"), &huge_single_line)?;
+    let mini = read_tool
+        .execute(
+            make_ctx(&root, Arc::clone(&sb)),
+            json!({ "path": "minified.json" }),
+        )
+        .await?;
+    let mini_txt = first_text(&mini);
+    assert!(mini_txt.contains("[line truncated: 20000 bytes]"));
+    assert!(mini_txt.len() < 4_000);
+
     // 2. grep：context_lines / fixed_strings / exclude / files_with_matches / count
     std::fs::write(root.join("a.rs"), "before\nlet v = a[0] + b;\nafter\n")?;
     std::fs::write(root.join("b.lock"), "let v = a[0] + b;\n")?;
@@ -649,5 +707,25 @@ async fn read_file_and_grep_enhanced_modes_work() -> TestResult {
         )
         .await?;
     assert_eq!(first_text(&count_out), "a.rs: 1");
+
+    // 3. 单文件命中全局 max_matches 时不应误报 per-file cap
+    let many_lines = (1..=10)
+        .map(|i| format!("needle-{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(root.join("many.txt"), many_lines)?;
+    let capped = grep_tool
+        .execute(
+            make_ctx(&root, Arc::clone(&sb)),
+            json!({
+                "path": "many.txt",
+                "pattern": "needle-",
+                "max_matches": 3
+            }),
+        )
+        .await?;
+    let capped_txt = first_text(&capped);
+    assert!(capped_txt.contains("stopped at max_matches=3"));
+    assert!(!capped_txt.contains("per-file cap"));
     Ok(())
 }

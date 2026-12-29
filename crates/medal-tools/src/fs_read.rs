@@ -17,6 +17,8 @@ const DEFAULT_MAX_LINES: usize = 1000;
 const MAX_EXPLICIT_LINES: usize = 2000;
 const MAX_READ_BYTES: usize = 16 * 1024 * 1024;
 const MAX_LINE_CHARS: usize = 2000;
+// 单行最大缓冲字节数：保证足以容纳至少 MAX_LINE_CHARS 个 4 字节 UTF-8 字符，同时杜绝无换行巨型单行 OOM。
+const MAX_LINE_BUFFER_BYTES: usize = MAX_LINE_CHARS * 4 + 16;
 
 /// Strongly-typed arguments for `read_file`.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -216,43 +218,42 @@ async fn stream_read_lines(
     let mut has_crlf = false;
     let mut hit_byte_cap = false;
 
-    loop {
-        if cancel.is_cancelled() {
-            return Err(ToolError::Cancelled);
-        }
-        raw_buf.clear();
-        let n = reader
-            .read_until(b'\n', &mut raw_buf)
-            .await
-            .map_err(|err| ToolError::ExecutionFailed {
-                message: format!("failed to read '{display_path}': {err}"),
-            })?;
-        if n == 0 {
-            break;
-        }
-        total_bytes = total_bytes.saturating_add(n);
-        if total_bytes <= 8 * 1024 && is_likely_binary(&raw_buf) {
-            return Err(ToolError::ExecutionFailed {
-                message: format!("'{display_path}' appears to be a binary file"),
-            });
-        }
-
+    while let Some(line_info) = read_bounded_line(
+        &mut reader,
+        &mut raw_buf,
+        &mut total_bytes,
+        display_path,
+        cancel,
+    )
+    .await?
+    {
         total_lines += 1;
-        if raw_buf.ends_with(b"\r\n") {
+        if line_info.has_crlf {
             has_crlf = true;
-            raw_buf.truncate(raw_buf.len() - 2);
-        } else if raw_buf.ends_with(b"\n") {
-            raw_buf.truncate(raw_buf.len() - 1);
         }
 
         if total_lines >= start && total_lines <= target_end {
-            let line = String::from_utf8_lossy(&raw_buf);
-            selected.push(truncate_line_chars(&line, MAX_LINE_CHARS).into_owned());
+            if line_info.byte_capped {
+                selected.push(format_byte_capped_line(&raw_buf, line_info.bytes_read));
+            } else {
+                let line = String::from_utf8_lossy(&raw_buf);
+                selected.push(truncate_line_chars(&line, MAX_LINE_CHARS).into_owned());
+            }
         }
 
-        // 超过字节上限且目标行区间已收集完毕时立即停止扫描，避免扫描数百 MB 大文件
+        // 超过字节上限且目标行区间已收集完毕时立即停止扫描，避免扫描数百 MB 大文件；
+        // 仅在确认尚未到达 EOF 时标记 hit_byte_cap，避免最后一行恰好触达上限时误报。
         if total_bytes >= MAX_READ_BYTES && total_lines >= target_end {
-            hit_byte_cap = true;
+            let remaining_buf =
+                reader
+                    .fill_buf()
+                    .await
+                    .map_err(|err| ToolError::ExecutionFailed {
+                        message: format!("failed to read '{display_path}': {err}"),
+                    })?;
+            if !remaining_buf.is_empty() {
+                hit_byte_cap = true;
+            }
             break;
         }
     }
@@ -263,4 +264,126 @@ async fn stream_read_lines(
         has_crlf,
         hit_byte_cap,
     })
+}
+
+struct BoundedLine {
+    bytes_read: usize,
+    has_crlf: bool,
+    byte_capped: bool,
+}
+
+async fn read_bounded_line(
+    reader: &mut BufReader<tokio::fs::File>,
+    raw_buf: &mut Vec<u8>,
+    total_bytes: &mut usize,
+    display_path: &str,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<Option<BoundedLine>, ToolError> {
+    raw_buf.clear();
+    let mut line_bytes = 0usize;
+    let mut byte_capped = false;
+    let mut prev_byte: Option<u8> = None;
+    let mut has_crlf = false;
+
+    loop {
+        if cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        let buf = reader
+            .fill_buf()
+            .await
+            .map_err(|err| ToolError::ExecutionFailed {
+                message: format!("failed to read '{display_path}': {err}"),
+            })?;
+        if buf.is_empty() {
+            if line_bytes == 0 {
+                return Ok(None);
+            }
+            break;
+        }
+
+        let nl_pos = buf.iter().position(|&b| b == b'\n');
+        let consume_len = nl_pos.map_or(buf.len(), |p| p + 1);
+        let chunk = &buf[..consume_len];
+
+        if *total_bytes < 8 * 1024 {
+            let sniff_len = (8 * 1024 - *total_bytes).min(chunk.len());
+            if chunk[..sniff_len].contains(&0) {
+                return Err(ToolError::ExecutionFailed {
+                    message: format!("'{display_path}' appears to be a binary file"),
+                });
+            }
+        }
+
+        let content_end = nl_pos.unwrap_or(consume_len);
+        if nl_pos.is_some() {
+            let before_nl = if content_end > 0 {
+                Some(chunk[content_end - 1])
+            } else {
+                prev_byte
+            };
+            has_crlf = before_nl == Some(b'\r');
+        }
+        if content_end > 0 {
+            prev_byte = Some(chunk[content_end - 1]);
+        }
+
+        let room = MAX_LINE_BUFFER_BYTES.saturating_sub(raw_buf.len());
+        let take = content_end.min(room);
+        if take > 0 {
+            raw_buf.extend_from_slice(&chunk[..take]);
+        }
+        if content_end > take {
+            byte_capped = true;
+        }
+
+        line_bytes = line_bytes.saturating_add(consume_len);
+        *total_bytes = total_bytes.saturating_add(consume_len);
+        reader.consume(consume_len);
+
+        if nl_pos.is_some() {
+            break;
+        }
+    }
+
+    if has_crlf && !byte_capped && raw_buf.ends_with(b"\r") {
+        raw_buf.pop();
+    }
+
+    Ok(Some(BoundedLine {
+        bytes_read: line_bytes,
+        has_crlf,
+        byte_capped,
+    }))
+}
+
+fn format_byte_capped_line(raw_buf: &[u8], total_line_bytes: usize) -> String {
+    let valid_end = trim_incomplete_utf8_len(raw_buf);
+    let text = String::from_utf8_lossy(&raw_buf[..valid_end]);
+    let byte_end = text
+        .char_indices()
+        .nth(MAX_LINE_CHARS)
+        .map_or(text.len(), |(idx, _)| idx);
+    format!(
+        "{}... [line truncated: {total_line_bytes} bytes]",
+        &text[..byte_end]
+    )
+}
+
+fn trim_incomplete_utf8_len(buf: &[u8]) -> usize {
+    if buf.is_empty() {
+        return 0;
+    }
+    let mut start = buf.len() - 1;
+    let mut cont = 0usize;
+    while cont < 3 && start > 0 && (buf[start] & 0xC0) == 0x80 {
+        start -= 1;
+        cont += 1;
+    }
+    if let Err(err) = std::str::from_utf8(&buf[start..])
+        && err.error_len().is_none()
+    {
+        return start;
+    }
+    buf.len()
 }

@@ -1106,6 +1106,9 @@ impl SessionActor {
         }
         self.config.system_prompt.clone_from(&system_prompt);
         self.config.projection.system_prompt_override = Some(system_prompt);
+        // 调用方已传入完整组合后的系统提示词（含 append_system_prompt 与 memory），
+        // 清空残留 suffix 避免恢复会话（ResumePrompt::Append）重载记忆时重复拼接。
+        self.config.projection.system_prompt_suffix = None;
         Ok(())
     }
 
@@ -2452,12 +2455,14 @@ mod tests {
             compactor: Arc::new(DeterministicCompactor),
             estimator: Arc::new(HeuristicTokenEstimator),
         };
-        let cfg = RuntimeConfig::new("model-a", "initial-sys", ".");
+        let mut cfg = RuntimeConfig::new("model-a", "initial-sys", ".");
+        // 模拟 ResumePrompt::Append 场景，验证 update_system_prompt 不会重复保留旧 suffix
+        cfg.projection.system_prompt_suffix = Some("appended-once".to_owned());
         let (handle, mut events) = AgentRuntime::spawn_new(cfg, deps).await.unwrap();
         let _ = events.recv().await;
 
         handle
-            .update_system_prompt("reloaded-sys".to_owned())
+            .update_system_prompt("reloaded-sys\n\nappended-once".to_owned())
             .await
             .unwrap();
         handle.set_policy_mode(PolicyMode::Plan).await.unwrap();
@@ -2472,7 +2477,8 @@ mod tests {
 
         let prompts = captured.lock().await;
         assert_eq!(prompts.len(), 1);
-        assert!(prompts[0].starts_with("reloaded-sys"));
+        assert!(prompts[0].starts_with("reloaded-sys\n\nappended-once"));
+        assert_eq!(prompts[0].matches("appended-once").count(), 1);
         assert!(prompts[0].contains("read-only Plan mode"));
 
         drop(prompts);
@@ -2485,7 +2491,7 @@ mod tests {
             }
         }
         let prompts = captured.lock().await;
-        assert_eq!(prompts[1], "reloaded-sys");
+        assert_eq!(prompts[1], "reloaded-sys\n\nappended-once");
         let _ = handle.shutdown().await;
     }
 

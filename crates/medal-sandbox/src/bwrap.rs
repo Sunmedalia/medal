@@ -96,6 +96,13 @@ impl BubblewrapSandbox {
                 std::fs::canonicalize(&joined).unwrap_or(joined)
             })
             .collect();
+        // 额外只读根目录（如位于 `/tmp` 下的 spill_dir）同步叠加 `--ro-bind`，
+        // 覆盖 `extra_writable_paths` 中的父级临时目录写权限。
+        for ro_root in guard.extra_read_only_roots() {
+            if !config.protected_read_only_subpaths.contains(ro_root) {
+                config.protected_read_only_subpaths.push(ro_root.clone());
+            }
+        }
         Ok(Self { guard, config })
     }
 
@@ -323,6 +330,59 @@ mod tests {
                 .map(|s| s.to_string_lossy().into_owned())
                 .collect();
         assert!(!with_net.contains(&"--unshare-net".to_owned()));
+    }
+
+    #[test]
+    fn extra_read_only_paths_are_mounted_ro_after_writable_tmp() {
+        let ws = tempdir().unwrap();
+        let spill = tempdir().unwrap();
+        let canon_spill = std::fs::canonicalize(spill.path()).unwrap();
+
+        let sb = BubblewrapSandbox::new(
+            ws.path(),
+            BubblewrapConfig {
+                extra_read_only_paths: vec![spill.path().to_path_buf()],
+                ..BubblewrapConfig::default()
+            },
+        )
+        .unwrap();
+
+        assert!(
+            sb.config()
+                .protected_read_only_subpaths
+                .contains(&canon_spill)
+        );
+        let spec = CommandSpec {
+            program: "/bin/sh".to_owned(),
+            args: vec!["-c".to_owned(), "true".to_owned()],
+            cwd: sb.guard.canonical_root().to_path_buf(),
+            env: BTreeMap::new(),
+            timeout: Duration::from_secs(5),
+            allow_network: false,
+        };
+        let args: Vec<String> = build_bwrap_args(
+            sb.guard.canonical_root(),
+            sb.guard.canonical_root(),
+            &sb.config().extra_writable_paths,
+            &sb.config().protected_read_only_subpaths,
+            sb.config(),
+            &spec,
+            false,
+        )
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+
+        let spill_str = canon_spill.to_string_lossy().into_owned();
+        let ro_spill_pos = find_subsequence(&args, &["--ro-bind", &spill_str, &spill_str]).unwrap();
+        let last_rw_bind_pos = args
+            .windows(2)
+            .enumerate()
+            .filter(|(_, w)| w[0] == "--bind")
+            .map(|(i, _)| i)
+            .max()
+            .unwrap();
+        assert!(ro_spill_pos > last_rw_bind_pos);
     }
 
     #[test]
