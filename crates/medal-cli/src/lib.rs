@@ -142,6 +142,13 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
             auto_approve,
         }) => {
             let fork_id = resolve_initial_fork(&resolved, resume_id, cli.fork.as_deref()).await?;
+            let wiring_opts = make_wiring_options(
+                false,
+                &catalog,
+                &auth_store,
+                global_cfg.as_ref(),
+                project_cfg.as_ref(),
+            );
             if cli.output_format != OutputFormatArg::Text || cli.output_last_message.is_some() {
                 return execute_headless_turn(
                     &cli,
@@ -150,17 +157,11 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
                     fork_id,
                     &prompt.join(" "),
                     auto_approve,
+                    &wiring_opts,
                 )
                 .await;
             }
             let provider = build_provider(&resolved)?;
-            let wiring_opts = make_wiring_options(
-                false,
-                &catalog,
-                &auth_store,
-                global_cfg.as_ref(),
-                project_cfg.as_ref(),
-            );
             let wired = spawn_wired_session_with_options(
                 &resolved,
                 provider,
@@ -191,8 +192,23 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
         }) => {
             let combined = resolve_headless_prompt(&prompt, &resolved.workspace_root)?;
             let fork_id = resolve_initial_fork(&resolved, resume_id, cli.fork.as_deref()).await?;
-            execute_headless_turn(&cli, &resolved, resume_id, fork_id, &combined, auto_approve)
-                .await
+            let wiring_opts = make_wiring_options(
+                false,
+                &catalog,
+                &auth_store,
+                global_cfg.as_ref(),
+                project_cfg.as_ref(),
+            );
+            execute_headless_turn(
+                &cli,
+                &resolved,
+                resume_id,
+                fork_id,
+                &combined,
+                auto_approve,
+                &wiring_opts,
+            )
+            .await
         }
         Some(CliCommand::Review {
             uncommitted,
@@ -209,7 +225,23 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
                 &instructions.join(" "),
             )?;
             let fork_id = resolve_initial_fork(&resolved, resume_id, cli.fork.as_deref()).await?;
-            execute_headless_turn(&cli, &resolved, resume_id, fork_id, &review_prompt, false).await
+            let wiring_opts = make_wiring_options(
+                false,
+                &catalog,
+                &auth_store,
+                global_cfg.as_ref(),
+                project_cfg.as_ref(),
+            );
+            execute_headless_turn(
+                &cli,
+                &resolved,
+                resume_id,
+                fork_id,
+                &review_prompt,
+                false,
+                &wiring_opts,
+            )
+            .await
         }
         Some(CliCommand::Resume {
             session,
@@ -236,7 +268,23 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
                 let combined = resolve_headless_prompt(&cli.prompt, &resolved.workspace_root)?;
                 let fork_id =
                     resolve_initial_fork(&resolved, resume_id, cli.fork.as_deref()).await?;
-                execute_headless_turn(&cli, &resolved, resume_id, fork_id, &combined, false).await
+                let wiring_opts = make_wiring_options(
+                    false,
+                    &catalog,
+                    &auth_store,
+                    global_cfg.as_ref(),
+                    project_cfg.as_ref(),
+                );
+                execute_headless_turn(
+                    &cli,
+                    &resolved,
+                    resume_id,
+                    fork_id,
+                    &combined,
+                    false,
+                    &wiring_opts,
+                )
+                .await
             } else {
                 let fork_id =
                     resolve_initial_fork(&resolved, resume_id, cli.fork.as_deref()).await?;
@@ -451,16 +499,12 @@ async fn execute_headless_turn(
     fork_id: Option<EntryId>,
     raw_prompt: &str,
     auto_approve: bool,
+    wiring_opts: &SessionWiringOptions,
 ) -> Result<(), CliError> {
     let provider = build_provider(resolved)?;
-    let wired = spawn_wired_session_with_options(
-        resolved,
-        provider,
-        resume_id,
-        fork_id,
-        &SessionWiringOptions::default(),
-    )
-    .await?;
+    let wired =
+        spawn_wired_session_with_options(resolved, provider, resume_id, fork_id, wiring_opts)
+            .await?;
     let session_id = wired.session_id;
 
     let renderer = (cli.output_format == OutputFormatArg::Text).then(|| {
@@ -560,27 +604,69 @@ async fn handle_resume_subcommand(
     .await?;
     let fork_id = resolve_initial_fork(&resumed_cfg, Some(target_id), cli.fork.as_deref()).await?;
 
+    let wiring_opts = make_wiring_options(
+        !cli.print,
+        &resumed_catalog,
+        auth_store,
+        global_cfg,
+        project_cfg,
+    );
     if cli.print {
         let prompt =
             resolve_headless_prompt(initial_prompt.as_slice(), &resumed_cfg.workspace_root)?;
-        return execute_headless_turn(cli, &resumed_cfg, Some(target_id), fork_id, &prompt, false)
-            .await;
-    }
-
-    let wiring_opts =
-        make_wiring_options(true, &resumed_catalog, auth_store, global_cfg, project_cfg);
-    if !cli.no_tui && io::stdin().is_terminal() && io::stdout().is_terminal() {
-        let (provider, provider_ready) = build_provider_for_interactive(&resumed_cfg)?;
-        let wired = spawn_wired_session_with_options(
+        return execute_headless_turn(
+            cli,
             &resumed_cfg,
+            Some(target_id),
+            fork_id,
+            &prompt,
+            false,
+            &wiring_opts,
+        )
+        .await;
+    }
+    launch_resumed_interactive(
+        cli,
+        &resumed_cfg,
+        global_cfg,
+        project_cfg,
+        resumed_catalog,
+        auth_store,
+        startup_issues,
+        target_id,
+        fork_id,
+        &wiring_opts,
+        initial_prompt,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn launch_resumed_interactive(
+    cli: &Cli,
+    resumed_cfg: &config::ResolvedConfig,
+    global_cfg: Option<&config::FileConfig>,
+    project_cfg: Option<&config::FileConfig>,
+    resumed_catalog: ModelCatalog,
+    auth_store: &AuthStore,
+    startup_issues: Vec<doctor::StartupIssue>,
+    target_id: SessionId,
+    fork_id: Option<EntryId>,
+    wiring_opts: &SessionWiringOptions,
+    initial_prompt: Option<String>,
+) -> Result<(), CliError> {
+    if !cli.no_tui && io::stdin().is_terminal() && io::stdout().is_terminal() {
+        let (provider, provider_ready) = build_provider_for_interactive(resumed_cfg)?;
+        let wired = spawn_wired_session_with_options(
+            resumed_cfg,
             provider,
             Some(target_id),
             fork_id,
-            &wiring_opts,
+            wiring_opts,
         )
         .await?;
         Box::pin(run_tui_session(
-            &resumed_cfg,
+            resumed_cfg,
             global_cfg.cloned(),
             project_cfg.cloned(),
             resumed_catalog,
@@ -592,17 +678,17 @@ async fn handle_resume_subcommand(
         ))
         .await
     } else {
-        let provider = build_provider(&resumed_cfg)?;
+        let provider = build_provider(resumed_cfg)?;
         let wired = spawn_wired_session_with_options(
-            &resumed_cfg,
+            resumed_cfg,
             provider,
             Some(target_id),
             fork_id,
-            &wiring_opts,
+            wiring_opts,
         )
         .await?;
         run_repl(
-            &resumed_cfg,
+            resumed_cfg,
             global_cfg.cloned(),
             project_cfg.cloned(),
             resumed_catalog,

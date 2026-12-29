@@ -49,14 +49,21 @@ pub(crate) async fn run_command_streaming(
         message: format!("failed to spawn subprocess: {err}"),
     })?;
 
+    let is_streaming = on_chunk.is_some();
     let stdout_task = spawn_pipe_reader(child.stdout.take(), false, on_chunk.clone());
     let stderr_task = spawn_pipe_reader(child.stderr.take(), true, on_chunk);
 
     tokio::select! {
         () = cancel.cancelled() => {
             terminate_child_tree(&mut child).await;
-            stdout_task.abort();
-            stderr_task.abort();
+            if is_streaming {
+                // 流式后台任务在 SIGTERM 退出前可能刷出最后一批日志，短暂排空后回传
+                let _ = collect_reader_bounded(stdout_task).await;
+                let _ = collect_reader_bounded(stderr_task).await;
+            } else {
+                stdout_task.abort();
+                stderr_task.abort();
+            }
             Err(SandboxError::Cancelled)
         }
         () = tokio::time::sleep(timeout) => {

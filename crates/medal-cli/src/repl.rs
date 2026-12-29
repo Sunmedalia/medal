@@ -207,10 +207,13 @@ pub async fn run_oneshot<W: Write>(
     renderer: &mut TerminalRenderer<W>,
     approval: ApprovalHandler,
 ) -> Result<StopReason, CliError> {
-    wired.handle.prompt(prompt).await?;
-    let stop_reason =
-        drive_turn_rendered(&wired.handle, &mut wired.events, renderer, approval, None).await?;
+    if let Err(err) = wired.handle.prompt(prompt).await {
+        wired.shutdown().await;
+        return Err(err.into());
+    }
+    let res = drive_turn_rendered(&wired.handle, &mut wired.events, renderer, approval, None).await;
     wired.shutdown().await;
+    let stop_reason = res?;
     match stop_reason {
         StopReason::Failed => Err(CliError::TurnFailed),
         StopReason::MaxSteps => Err(CliError::MaxSteps),
@@ -225,10 +228,13 @@ pub async fn run_oneshot_with_sink<W: Write>(
     sink: &mut HeadlessSink<W>,
     approval: ApprovalHandler,
 ) -> Result<StopReason, CliError> {
-    wired.handle.prompt(prompt).await?;
-    let stop_reason =
-        drive_turn_with_sink(&wired.handle, &mut wired.events, sink, approval, None).await?;
+    if let Err(err) = wired.handle.prompt(prompt).await {
+        wired.shutdown().await;
+        return Err(err.into());
+    }
+    let res = drive_turn_with_sink(&wired.handle, &mut wired.events, sink, approval, None).await;
     wired.shutdown().await;
+    let stop_reason = res?;
     Ok(stop_reason)
 }
 
@@ -556,9 +562,15 @@ async fn resolve_user_question(
         let hint = if request.options.is_empty() {
             "  Answer (blank to skip): "
         } else if request.multi_select {
-            "  Select option number(s) (comma-separated) or type custom answer (blank to skip): "
-        } else {
+            if request.allow_freeform {
+                "  Select option number(s) (comma-separated) or type custom answer (blank to skip): "
+            } else {
+                "  Select option number(s) (comma-separated, blank to skip): "
+            }
+        } else if request.allow_freeform {
             "  Select option number or type custom answer (blank to skip): "
+        } else {
+            "  Select option number (blank to skip): "
         };
         let _ = write!(stderr, "{hint}");
         let _ = stderr.flush();
@@ -600,7 +612,7 @@ fn parse_user_question_reply(raw: &str, request: &UserQuestionRequest) -> UserQu
             .iter()
             .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
         {
-            for p in parts {
+            for &p in &parts {
                 if let Ok(n) = p.parse::<usize>()
                     && n >= 1
                     && let Some(opt) = request.options.get(n - 1)
@@ -617,10 +629,75 @@ fn parse_user_question_reply(raw: &str, request: &UserQuestionRequest) -> UserQu
                 };
             }
         }
+        // 支持直接输入候选项标签（忽略大小写），同时严格尊重 allow_freeform = false
+        for p in parts {
+            if let Some(opt) = request
+                .options
+                .iter()
+                .find(|o| o.label.eq_ignore_ascii_case(p))
+                && !selected.contains(&opt.label)
+            {
+                selected.push(opt.label.clone());
+            }
+        }
+        if !selected.is_empty() {
+            return UserQuestionResponse {
+                selected_options: selected,
+                freeform_text: None,
+                cancelled: false,
+            };
+        }
+    }
+    if !request.allow_freeform {
+        return UserQuestionResponse {
+            selected_options: Vec::new(),
+            freeform_text: None,
+            cancelled: true,
+        };
     }
     UserQuestionResponse {
         selected_options: Vec::new(),
         freeform_text: Some(trimmed.to_owned()),
         cancelled: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use medal_protocol::UserQuestionOption;
+
+    use super::*;
+
+    #[test]
+    fn parse_user_question_reply_respects_allow_freeform_and_matches_labels() {
+        let req = UserQuestionRequest {
+            question: "Choose DB".to_owned(),
+            options: vec![
+                UserQuestionOption {
+                    label: "SQLite".to_owned(),
+                    description: None,
+                },
+                UserQuestionOption {
+                    label: "Postgres".to_owned(),
+                    description: None,
+                },
+            ],
+            multi_select: false,
+            allow_freeform: false,
+        };
+
+        let by_num = parse_user_question_reply("2\n", &req);
+        assert_eq!(by_num.selected_options, vec!["Postgres"]);
+        assert!(!by_num.cancelled);
+
+        let by_label = parse_user_question_reply("sqlite\n", &req);
+        assert_eq!(by_label.selected_options, vec!["SQLite"]);
+        assert!(!by_label.cancelled);
+
+        // allow_freeform=false 时非法自由文本不得落回 freeform_text
+        let invalid = parse_user_question_reply("DuckDB\n", &req);
+        assert!(invalid.cancelled);
+        assert!(invalid.freeform_text.is_none());
+        assert!(invalid.selected_options.is_empty());
     }
 }

@@ -1546,6 +1546,10 @@ pub(crate) async fn sync_after_session_reset(ctx: &mut BridgeCtx) -> Result<(), 
         },
         width,
     );
+    if !snap.todos.is_empty() {
+        ctx.state
+            .apply_tui_event(TuiEvent::TodosUpdated(snap.todos), width);
+    }
     Ok(())
 }
 

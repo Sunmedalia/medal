@@ -18,6 +18,7 @@ use medal_protocol::{AgentEvent, SessionId, StopReason, ThinkingConfig, TokenUsa
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
+use crate::compaction::ModelCompactor;
 use crate::context::{ContextBudget, ProjectionConfig, TokenEstimator};
 use crate::error::{CoreError, ToolError};
 use crate::policy::PolicyEngine;
@@ -211,6 +212,7 @@ impl SubagentSpawner {
         };
 
         let mut child_provider = Arc::clone(&self.provider);
+        let mut child_compactor = Arc::clone(&self.compactor);
         let mut child_budget = self.budget;
         let mut child_projection = self.projection.clone();
         let model = if let Some(requested) = spec
@@ -223,6 +225,11 @@ impl SubagentSpawner {
                 && let Some(resolved) = resolver.resolve(requested)?
             {
                 child_provider = resolved.provider;
+                // 跨模型路由切换 Provider 时同步重建子压缩器，防止将目标模型 ID 发往父 Provider 端点
+                child_compactor = Arc::new(ModelCompactor::new(
+                    Arc::clone(&child_provider),
+                    Arc::clone(&self.estimator),
+                ));
                 child_budget = resolved.budget;
                 child_projection.max_tokens = resolved.max_tokens;
                 resolved.model_id
@@ -264,7 +271,7 @@ impl SubagentSpawner {
             registry: child_registry,
             policy: child_policy,
             hooks: self.hooks.clone(),
-            compactor: Arc::clone(&self.compactor),
+            compactor: child_compactor,
             estimator: Arc::clone(&self.estimator),
         };
 

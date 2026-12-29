@@ -10,6 +10,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 
 use crate::chrome::{render_box_bottom_hints, render_box_top};
+use crate::popup::escape_untrusted_text;
 use crate::theme::ThemePalette;
 use crate::wrap::{display_width, truncate_line_to_width, truncate_str_to_width, wrap_line};
 
@@ -206,7 +207,10 @@ impl UserQuestionOverlayState {
             selected_options.push(opt.label.clone());
         }
 
-        let freeform_text = {
+        // 单选模式下选定了预设项时忽略先前放弃的自定义输入草稿，避免同时返回互相冲突的答案
+        let freeform_text = if !req.multi_select && !selected_options.is_empty() {
+            None
+        } else {
             let trimmed = self.freeform_input.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_owned())
         };
@@ -229,14 +233,10 @@ impl UserQuestionOverlayState {
             return 0;
         };
         let inner_w = width.saturating_sub(4).max(8);
-        let q_lines = wrap_line(
-            &Line::raw(front.request.question.clone()),
-            inner_w,
-            None,
-            None,
-        )
-        .len()
-        .clamp(1, 3);
+        let safe_q = escape_untrusted_text(&front.request.question);
+        let q_lines = wrap_line(&Line::raw(safe_q), inner_w, None, None)
+            .len()
+            .clamp(1, 3);
         let rows = Self::row_count(&front.request).clamp(1, 10);
         // 顶边框 + 问题行 + 空隔/提示 + 选项行 + 底边框
         let total = 2usize.saturating_add(q_lines).saturating_add(rows);
@@ -266,7 +266,7 @@ impl UserQuestionOverlayState {
         let mut row = 0usize;
 
         let q_wrapped = wrap_line(
-            &Line::styled(req.question.clone(), theme.bold),
+            &Line::styled(escape_untrusted_text(&req.question), theme.bold),
             u16::try_from(inner_w).unwrap_or(u16::MAX),
             None,
             None,
@@ -388,13 +388,18 @@ fn format_option_row(
         theme.normal
     };
     let desc_st = if is_sel { theme.selection } else { theme.dim };
-    let left = truncate_str_to_width(&format!("{prefix}{label}"), inner_w);
+    let safe_label = escape_untrusted_text(label);
+    let left = truncate_str_to_width(&format!("{prefix}{safe_label}"), inner_w);
     let mut spans = vec![Span::styled(left.clone(), row_st)];
     if let Some(desc) = description {
+        let safe_desc = escape_untrusted_text(desc);
         let rem = inner_w.saturating_sub(display_width(&left) + 3);
         if rem >= 4 {
             spans.push(Span::styled(" — ", desc_st));
-            spans.push(Span::styled(truncate_str_to_width(desc, rem), desc_st));
+            spans.push(Span::styled(
+                truncate_str_to_width(&safe_desc, rem),
+                desc_st,
+            ));
         }
     }
     Line::from(spans)
@@ -548,5 +553,47 @@ mod tests {
         let (id3, resp3) = st.handle_key(key(KeyCode::Esc)).unwrap();
         assert_eq!(id3.as_str(), "q3");
         assert!(resp3.cancelled);
+    }
+
+    #[test]
+    fn single_select_ignores_abandoned_freeform_and_escapes_untrusted_text() {
+        let mut st = UserQuestionOverlayState::default();
+        st.push(PendingUserQuestion {
+            turn_id: TurnId::new(),
+            call_id: ToolCallId::new("q_sec").unwrap(),
+            request: UserQuestionRequest {
+                question: "Pick \u{202e}engine".to_owned(),
+                options: vec![UserQuestionOption {
+                    label: "SQLite\u{202e}".to_owned(),
+                    description: Some("fast\u{001b}[31m".to_owned()),
+                }],
+                multi_select: false,
+                allow_freeform: true,
+            },
+        });
+
+        let theme = ThemePalette::adaptive(true);
+        let h = st.desired_height(60, 12);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 60, h));
+        let _ = st.render(Rect::new(0, 0, 60, h), &mut buf, &theme);
+        let rendered: String = buf
+            .content
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(rendered.contains("\\u{202e}"), "{rendered}");
+        assert!(!rendered.contains('\u{202e}'));
+
+        // 先去 Custom 输入草稿后按 Esc 退回并选中预设项，不应附带废弃的 freeform_text
+        assert!(st.handle_key(key(KeyCode::Down)).is_none());
+        assert!(st.handle_key(key(KeyCode::Enter)).is_none());
+        assert!(st.editing_freeform);
+        assert!(st.handle_key(key(KeyCode::Char('x'))).is_none());
+        assert!(st.handle_key(key(KeyCode::Esc)).is_none());
+        assert!(!st.editing_freeform);
+        assert!(st.handle_key(key(KeyCode::Up)).is_none());
+        let (_, resp) = st.handle_key(key(KeyCode::Enter)).unwrap();
+        assert_eq!(resp.selected_options, vec!["SQLite\u{202e}"]);
+        assert_eq!(resp.freeform_text, None);
     }
 }

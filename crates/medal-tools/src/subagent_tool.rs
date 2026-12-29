@@ -29,7 +29,7 @@ pub struct SpawnSubagentArgs {
     /// Optional model override (e.g. a faster/cheaper model for read-only codebase research).
     #[serde(default)]
     pub model: Option<String>,
-    /// Optional reasoning effort override: "off", "low", "medium", "high", or "max".
+    /// Optional reasoning effort override: "off", "low", "medium", "high", "xhigh", or "max".
     #[serde(default)]
     pub effort: Option<String>,
     /// Restrict child agent strictly to read-only tools so sibling subagents run safely in parallel (default: true).
@@ -173,11 +173,30 @@ fn parse_effort_override(raw: &str) -> Result<ThinkingConfig, ToolError> {
         "low" => Ok(ThinkingConfig::adaptive(ReasoningEffort::Low)),
         "medium" | "med" => Ok(ThinkingConfig::adaptive(ReasoningEffort::Medium)),
         "high" => Ok(ThinkingConfig::adaptive(ReasoningEffort::High)),
-        "max" | "xhigh" => Ok(ThinkingConfig::adaptive(ReasoningEffort::Max)),
+        "xhigh" => Ok(ThinkingConfig::adaptive(ReasoningEffort::XHigh)),
+        "max" => Ok(ThinkingConfig::adaptive(ReasoningEffort::Max)),
         other => Err(ToolError::InvalidInput {
             message: format!(
-                "invalid effort '{other}'; expected one of: off, low, medium, high, max"
+                "invalid effort '{other}'; expected one of: off, low, medium, high, xhigh, max"
             ),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_effort_override_distinguishes_xhigh_and_max() {
+        assert_eq!(
+            parse_effort_override("xhigh").unwrap().effort,
+            Some(ReasoningEffort::XHigh)
+        );
+        assert_eq!(
+            parse_effort_override("max").unwrap().effort,
+            Some(ReasoningEffort::Max)
+        );
+        assert!(!parse_effort_override("off").unwrap().is_enabled());
     }
 }

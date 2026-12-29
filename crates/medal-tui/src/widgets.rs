@@ -8,7 +8,7 @@ use ratatui::widgets::Widget;
 
 use crate::composer::ComposerRenderCtx;
 use crate::fullscreen::status_bar_view_from_state;
-use crate::popup::{ActiveOverlay, render_help_overlay, render_picker_box};
+use crate::popup::{ActiveOverlay, escape_untrusted_text, render_help_overlay, render_picker_box};
 use crate::state::TuiState;
 use crate::status_bar::{desired_status_bar_height, render_status_bar};
 use crate::wrap::{compact_model_display, truncate_line_to_width, truncate_str_to_width};
@@ -264,8 +264,9 @@ pub(crate) fn render_todo_strip(state: &TuiState, area: Rect, buf: &mut Buffer) 
         } else {
             "○"
         };
+        let safe_content = escape_untrusted_text(&item.content);
         let label =
-            truncate_str_to_width(&item.content, usize::from(area.width).saturating_sub(26));
+            truncate_str_to_width(&safe_content, usize::from(area.width).saturating_sub(26));
         spans.push(Span::styled(format!("  {icon} {label}"), theme.info));
     }
     spans.push(Span::styled("  (/todos)", theme.dim));

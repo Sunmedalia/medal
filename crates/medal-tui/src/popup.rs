@@ -1451,7 +1451,7 @@ fn is_untrusted_terminal_char(ch: char) -> bool {
         )
 }
 
-fn escape_untrusted_text(line: &str) -> String {
+pub(crate) fn escape_untrusted_text(line: &str) -> String {
     let mut text = String::with_capacity(line.len());
     for ch in line.chars() {
         if is_untrusted_terminal_char(ch) {
@@ -1593,9 +1593,11 @@ fn build_subagent_preview_lines(
     } else {
         "standard (serial)"
     };
+    let safe_model = escape_untrusted_text(model);
+    let safe_effort = escape_untrusted_text(effort);
     let mut out = wrap_line(
         &Line::styled(
-            format!("mode: {mode_label} · model: {model} · effort: {effort}"),
+            format!("mode: {mode_label} · model: {safe_model} · effort: {safe_effort}"),
             theme.info,
         ),
         cols,

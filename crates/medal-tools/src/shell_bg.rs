@@ -309,13 +309,16 @@ impl BackgroundShellManager {
             )
         };
 
-        // 若当前没有未读输出且任务仍在运行，则按 wait_secs 阻塞等待新块或退出（响应 cancel）
+        // 若当前没有未读输出且任务仍在运行，则按 wait_secs 阻塞等待新块或退出（响应 cancel）。
+        // 关键：必须在加锁检查条件之前先 enable() 注册 waiter，杜绝检查与等待窗口间的 lost-wakeup 竞态。
         if wait_secs > 0 {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let should_wait = buffer.lock().is_ok_and(|b| {
                 b.status.is_running() && !b.stdout.has_unread() && !b.stderr.has_unread()
             });
             if should_wait {
-                let notified = notify.notified();
                 let wait_dur = Duration::from_secs(wait_secs.min(MAX_POLL_WAIT_SECS));
                 tokio::select! {
                     () = cancel.cancelled() => return Err(ToolError::Cancelled),
