@@ -345,8 +345,7 @@ pub fn probe_bwrap_health(resolved: &ResolvedBwrap) -> BwrapHealth {
 
         let apparmor_restricted =
             std::fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
-                .ok()
-                .is_some_and(|raw| raw.trim() == "1");
+                .is_ok_and(|raw| raw.trim() == "1");
 
         let mut cmd = std::process::Command::new(&resolved.path);
         cmd.args([
