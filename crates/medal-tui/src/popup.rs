@@ -1117,8 +1117,6 @@ pub struct ApprovalOverlayState {
     preview_scroll: std::cell::Cell<usize>,
     /// 最近一次渲染时的 `(总预览行数, 可视预览行数)`。
     preview_meta: std::cell::Cell<(usize, usize)>,
-    /// 最近一次渲染的整个审批区域（用于鼠标滚轮命中）。
-    last_area: std::cell::Cell<Rect>,
     /// 最近一次渲染的 4 个选项命中矩形（`0=once`, `1=session`, `2=auto-edit`, `3=deny`）。
     last_option_rects: std::cell::Cell<[Rect; 4]>,
     preview_cache: std::cell::RefCell<Option<ApprovalPreviewCache>>,
@@ -1188,16 +1186,6 @@ impl ApprovalOverlayState {
         })
     }
 
-    pub(crate) fn contains_point(&self, col: u16, row: u16) -> bool {
-        let r = self.last_area.get();
-        r.width > 0
-            && r.height > 0
-            && col >= r.x
-            && col < r.x.saturating_add(r.width)
-            && row >= r.y
-            && row < r.y.saturating_add(r.height)
-    }
-
     fn ensure_preview_cache(&self, req: &PendingApproval, width: u16, theme: &ThemePalette) {
         let hit = self
             .preview_cache
@@ -1220,11 +1208,14 @@ impl ApprovalOverlayState {
         self.queue.front()
     }
 
-    /// 审批卡片所需渲染高度（大屏优先展示纵向选项说明与充裕预览，矮终端优雅降级）。
+    /// 审批卡片所需渲染高度（大屏优先展示纵向选项说明与充裕预览，矮终端优雅降级且严格不超 `max_height`）。
     pub fn desired_height(&self, width: u16, max_height: u16, theme: &ThemePalette) -> u16 {
         let Some(req) = self.front() else {
             return 0;
         };
+        if max_height == 0 {
+            return 0;
+        }
         self.ensure_preview_cache(req, width, theme);
         let raw_preview = self
             .preview_cache
@@ -1232,22 +1223,23 @@ impl ApprovalOverlayState {
             .as_ref()
             .map_or(0, |c| c.lines.len());
         if !self.editing_reason && max_height >= 11 {
-            // 顶栏(1) + 工具摘要(1) + 预览顶线(1) + 预览(<=10) + 预览底线(1) + 4个纵向选项(4) + 底提示(1)
-            let preview_cap = raw_preview.min(10);
-            let chrome = if preview_cap > 0 { 9usize } else { 7usize };
-            let total = chrome.saturating_add(preview_cap);
+            if raw_preview == 0 {
+                // 顶栏(1) + 摘要(1) + 4个纵向选项(4) + 底提示(1) = 7
+                return 7u16.min(max_height);
+            }
+            // 顶栏(1) + 摘要(1) + 预览顶线(1) + 预览(<=10) + 预览底线(1) + 4个纵向选项(4) + 底提示(1)
+            let total = 9usize.saturating_add(raw_preview.min(10));
             return u16::try_from(total)
                 .unwrap_or(max_height)
-                .clamp(7, max_height);
+                .clamp(11, max_height);
         }
         let preview_lines = raw_preview.min(6);
-        let extra_reason = usize::from(self.editing_reason);
-        let total = 4usize
-            .saturating_add(preview_lines)
-            .saturating_add(extra_reason);
+        let chrome = if self.editing_reason { 6usize } else { 4usize };
+        let total = chrome.saturating_add(preview_lines);
+        let min_h = 7u16.min(max_height);
         u16::try_from(total)
             .unwrap_or(max_height)
-            .clamp(7, max_height.max(7))
+            .clamp(min_h, max_height)
     }
 
     /// 渲染审批卡片并返回（当输入拒绝理由时）硬件光标相对坐标。
@@ -1271,7 +1263,6 @@ impl ApprovalOverlayState {
         hotkeys_locked: bool,
     ) -> Option<(u16, u16)> {
         let req = self.front()?;
-        self.last_area.set(area);
         self.last_option_rects.set([Rect::ZERO; 4]);
         if area.width < 16 || area.height < 3 {
             return None;
@@ -1285,7 +1276,14 @@ impl ApprovalOverlayState {
         let risk_style = approval_risk_style(req, theme);
         let rail = Span::styled("▎ ", risk_style);
         let inner_w = usize::from(area.width).saturating_sub(2);
-        let vertical_opts = !self.editing_reason && area.height >= 11;
+        self.ensure_preview_cache(req, area.width, theme);
+        let preview_empty = self
+            .preview_cache
+            .borrow()
+            .as_ref()
+            .is_none_or(|c| c.lines.is_empty());
+        let vertical_opts =
+            !self.editing_reason && (area.height >= 11 || (preview_empty && area.height >= 7));
 
         // 1. 顶栏：风险图标 + 队列进度 + 能力/联网徽标
         render_approval_header_row(
@@ -1847,6 +1845,7 @@ fn render_approval_options_row(
     };
 
     let mut rects = [Rect::ZERO; 4];
+    let max_x = row_rect.x.saturating_add(row_rect.width);
     let mut cursor_x = row_rect.x.saturating_add(2);
     let sep_w = u16::try_from(display_width(sep)).unwrap_or(1);
     let mut inner_spans = Vec::new();
@@ -1856,7 +1855,10 @@ fn render_approval_options_row(
             cursor_x = cursor_x.saturating_add(sep_w);
         }
         let w = u16::try_from(display_width(label)).unwrap_or(0);
-        rects[idx] = Rect::new(cursor_x, row_rect.y, w, 1);
+        if cursor_x < max_x {
+            let clipped_w = w.min(max_x.saturating_sub(cursor_x));
+            rects[idx] = Rect::new(cursor_x, row_rect.y, clipped_w, 1);
+        }
         cursor_x = cursor_x.saturating_add(w);
         let style = if !enabled {
             theme.dim

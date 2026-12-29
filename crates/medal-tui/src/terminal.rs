@@ -115,6 +115,13 @@ impl TerminalGuard {
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         self.restore();
+        // 若正处于 panic 展开阶段，上游 BufWriter<Stdout> 可能在 panic hook 之后 drop 并刷出
+        // 残留的 BeginSynchronizedUpdate / DisableLineWrap；此处再兜底闭合一次以保终端清洁。
+        if std::thread::panicking() {
+            let mut stdout = io::stdout();
+            let _ = queue!(stdout, EnableLineWrap, Show, EndSynchronizedUpdate);
+            let _ = stdout.flush();
+        }
     }
 }
 
@@ -581,10 +588,18 @@ impl<S: TerminalSurface> InlineTerminal<S> {
         self.screen_size
     }
 
-    /// 主动向终端查询并更新缓存的窗口尺寸。
+    /// 主动向终端查询并更新缓存的窗口尺寸，并在尺寸变化时同步收敛 Inline 视口边界。
     pub fn refresh_size(&mut self) -> Result<Size, TuiError> {
         let size = self.surface.size()?;
-        self.screen_size = size;
+        if size != self.screen_size {
+            self.screen_size = size;
+            self.viewport_area.y = self
+                .viewport_area
+                .y
+                .min(self.screen_size.height.saturating_sub(1));
+            self.viewport_area.width = self.screen_size.width;
+            self.dirty_all = true;
+        }
         Ok(size)
     }
 
@@ -634,7 +649,20 @@ impl<S: TerminalSurface> InlineTerminal<S> {
         F: FnOnce(Rect, &mut Buffer) -> Option<(u16, u16)>,
     {
         let new_size = self.surface.size()?;
-        if new_size != self.screen_size {
+        if new_size == self.screen_size {
+            // 防御性收敛：即便尺寸已在 alt-screen 或 refresh_size 中提前更新，也确保起行不越界
+            let clamped_y = self
+                .viewport_area
+                .y
+                .min(self.screen_size.height.saturating_sub(1));
+            if clamped_y != self.viewport_area.y
+                || self.viewport_area.width != self.screen_size.width
+            {
+                self.viewport_area.y = clamped_y;
+                self.viewport_area.width = self.screen_size.width;
+                self.dirty_all = true;
+            }
+        } else {
             self.screen_size = new_size;
             self.viewport_area.y = self
                 .viewport_area
@@ -895,10 +923,25 @@ impl<S: TerminalSurface> InlineTerminal<S> {
     }
 }
 
-// 换行和制表符已经由布局层处理。仅允许渲染器自身生成终端控制序列。
+fn is_untrusted_terminal_control(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+// 换行和制表符已经由布局层处理。仅允许渲染器自身生成终端控制序列，并硬剥离 BiDi 欺骗符。
 fn write_terminal_text(out: &mut impl Write, text: &str) -> io::Result<bool> {
     let mut wrote = false;
-    for part in text.split(char::is_control).filter(|part| !part.is_empty()) {
+    for part in text
+        .split(is_untrusted_terminal_control)
+        .filter(|part| !part.is_empty())
+    {
         queue!(out, Print(part))?;
         wrote = true;
     }
@@ -1015,7 +1058,7 @@ mod tests {
 
     #[test]
     fn scrollback_and_cells_filter_untrusted_controls() {
-        let raw = "汉字\x1b[2J\r\x07\u{009b}ok";
+        let raw = "汉字\x1b[2J\r\x07\u{009b}\u{202e}ok";
         let mut output = Vec::new();
         write_styled_line(&mut output, &Line::raw(raw)).unwrap();
         assert_eq!(output, "汉字[2Jok".as_bytes());
@@ -1130,5 +1173,24 @@ mod tests {
         term.leave_alt_screen().unwrap();
         assert!(!term.surface().in_alt_screen);
         assert!(!term.surface().mouse_capture);
+    }
+
+    #[test]
+    fn refresh_size_clamps_inline_viewport_on_shrink() {
+        let mut surface = TestSurface::new(80, 24);
+        surface.cursor_pos = Position::new(0, 20);
+        let mut term = InlineTerminal::new(surface).unwrap();
+        assert_eq!(term.viewport_area().y, 20);
+
+        term.surface.resize(80, 10);
+        let new_sz = term.refresh_size().unwrap();
+        assert_eq!(new_sz, Size::new(80, 10));
+        assert!(term.viewport_area().y < 10);
+        term.sync_inline_frame(&[], 4, |area, buf| {
+            Paragraph::new("ok").render(area, buf);
+            None
+        })
+        .unwrap();
+        assert!(term.viewport_area().y + term.viewport_area().height <= 10);
     }
 }

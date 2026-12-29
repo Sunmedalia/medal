@@ -12,11 +12,13 @@ use serde_json::Value;
 
 use crate::diff::{looks_like_unified_diff, render_unified_diff};
 use crate::markdown::{MarkdownRenderOptions, render_markdown_with_options};
+use crate::popup::escape_untrusted_text;
 use crate::theme::ThemePalette;
 use crate::wrap::{truncate_str_to_width, wrap_line};
 
 const MAX_INLINE_DIFF_LINES: usize = 24;
 const MAX_INLINE_TOOL_OUTPUT_LINES: usize = 6;
+const MAX_EXPANDED_INPUT_LINES: usize = 120;
 
 /// `Ctrl+O` 全屏详情查看器的条目分类过滤模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -735,7 +737,7 @@ fn render_tool_execution(
     }
 }
 
-/// 在展开态下将工具的完整结构化入参渲染为可读区块（供 `Ctrl+O` 与点击展开复用）。
+/// 在展开态下将工具的完整结构化入参渲染为可读区块（供 `Ctrl+O` 与点击展开复用，带 `BiDi` 转义与行数上限保护）。
 pub(crate) fn render_tool_input_details(
     out: &mut Vec<ratatui::text::Line<'static>>,
     tool_name: &str,
@@ -744,92 +746,224 @@ pub(crate) fn render_tool_input_details(
     width: u16,
     theme: &ThemePalette,
 ) {
-    use ratatui::text::{Line, Span};
-
-    let rail = Span::styled("  │ ", theme.dim);
-    let push_wrapped =
-        |out: &mut Vec<Line<'static>>, text: String, style: ratatui::style::Style| {
-            out.extend(wrap_line(
-                &Line::from(Span::styled(text, style)),
-                width,
-                Some(rail.clone()),
-                Some(&rail),
-            ));
-        };
-
     match tool_name {
-        "shell_exec" | "shell_bg_start" => {
-            if let Some(cmd) = input.get("command").and_then(Value::as_str) {
-                if let Some(cwd) = input.get("cwd").and_then(Value::as_str) {
-                    push_wrapped(out, format!("cwd: {cwd}"), theme.dim);
-                }
-                if input.get("allow_network").and_then(Value::as_bool) == Some(true) {
-                    push_wrapped(out, "allow_network: true".to_owned(), theme.warn);
-                }
-                for (idx, line) in cmd.lines().enumerate() {
-                    let pfx = if idx == 0 { "$ " } else { "| " };
-                    push_wrapped(out, format!("{pfx}{line}"), theme.shell_accent);
-                }
-            }
+        "shell_exec" | "shell_bg_start" => render_shell_input_details(out, input, width, theme),
+        "spawn_subagent" => render_subagent_input_details(out, input, width, theme),
+        "edit_file" | "multi_edit" => {
+            render_edit_input_details(out, input, has_output, width, theme);
         }
-        "spawn_subagent" => {
-            let mode = if input.get("read_only").and_then(Value::as_bool) == Some(false) {
-                "standard (rw)"
-            } else {
-                "read-only"
-            };
-            let model = input
-                .get("model")
-                .and_then(Value::as_str)
-                .unwrap_or("inherit");
-            let effort = input
-                .get("effort")
-                .and_then(Value::as_str)
-                .unwrap_or("inherit");
-            push_wrapped(
-                out,
-                format!("subagent · mode={mode} · model={model} · effort={effort}"),
-                theme.info,
-            );
-            if let Some(prompt) = input
-                .get("prompt")
-                .or_else(|| input.get("task"))
-                .and_then(Value::as_str)
-            {
-                for line in prompt.lines() {
-                    push_wrapped(out, line.to_owned(), theme.normal);
-                }
-            }
-        }
-        "edit_file" | "multi_edit" if has_output => {
-            if let Some(path) = input.get("path").and_then(Value::as_str) {
-                push_wrapped(out, format!("path: {path}"), theme.dim);
-            }
-        }
-        "write_file" => {
-            if let Some(path) = input.get("path").and_then(Value::as_str) {
-                let stats = input
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .map_or_else(String::new, |c| {
-                        format!(" ({} bytes, {} lines)", c.len(), c.lines().count())
-                    });
-                push_wrapped(out, format!("write: {path}{stats}"), theme.info);
-            }
-            if !has_output && let Some(content) = input.get("content").and_then(Value::as_str) {
-                for (idx, line) in content.lines().take(80).enumerate() {
-                    push_wrapped(out, format!("{:>4} | {line}", idx + 1), theme.diff_add);
-                }
-            }
-        }
+        "write_file" => render_write_input_details(out, input, has_output, width, theme),
         _ => {
             if input.as_object().is_none_or(|m| !m.is_empty()) {
                 let pretty =
                     serde_json::to_string_pretty(input).unwrap_or_else(|_| input.to_string());
-                for line in pretty.lines().take(60) {
-                    push_wrapped(out, line.to_owned(), theme.tool_meta);
-                }
+                push_capped_input_lines(out, &pretty, 60, "JSON", theme.tool_meta, width, theme);
             }
+        }
+    }
+}
+
+fn push_input_line(
+    out: &mut Vec<ratatui::text::Line<'static>>,
+    text: &str,
+    style: ratatui::style::Style,
+    width: u16,
+    theme: &ThemePalette,
+) {
+    use ratatui::text::{Line, Span};
+    let rail = Span::styled("  │ ", theme.dim);
+    let safe = escape_untrusted_text(text);
+    out.extend(wrap_line(
+        &Line::from(Span::styled(safe, style)),
+        width,
+        Some(rail.clone()),
+        Some(&rail),
+    ));
+}
+
+fn push_capped_input_lines(
+    out: &mut Vec<ratatui::text::Line<'static>>,
+    text: &str,
+    max_lines: usize,
+    kind_label: &str,
+    style: ratatui::style::Style,
+    width: u16,
+    theme: &ThemePalette,
+) {
+    let lines: Vec<&str> = text.lines().collect();
+    for line in lines.iter().take(max_lines) {
+        push_input_line(out, line, style, width, theme);
+    }
+    if lines.len() > max_lines {
+        push_input_line(
+            out,
+            &format!("… +{} more {kind_label} line(s)", lines.len() - max_lines),
+            theme.dim,
+            width,
+            theme,
+        );
+    }
+}
+
+fn render_shell_input_details(
+    out: &mut Vec<ratatui::text::Line<'static>>,
+    input: &Value,
+    width: u16,
+    theme: &ThemePalette,
+) {
+    let Some(cmd) = input.get("command").and_then(Value::as_str) else {
+        return;
+    };
+    if let Some(cwd) = input.get("cwd").and_then(Value::as_str) {
+        push_input_line(out, &format!("cwd: {cwd}"), theme.dim, width, theme);
+    }
+    if input.get("allow_network").and_then(Value::as_bool) == Some(true) {
+        push_input_line(out, "allow_network: true", theme.warn, width, theme);
+    }
+    let lines: Vec<&str> = cmd.lines().collect();
+    for (idx, line) in lines.iter().take(MAX_EXPANDED_INPUT_LINES).enumerate() {
+        let pfx = if idx == 0 { "$ " } else { "| " };
+        push_input_line(
+            out,
+            &format!("{pfx}{line}"),
+            theme.shell_accent,
+            width,
+            theme,
+        );
+    }
+    if lines.len() > MAX_EXPANDED_INPUT_LINES {
+        push_input_line(
+            out,
+            &format!(
+                "… +{} more command line(s)",
+                lines.len() - MAX_EXPANDED_INPUT_LINES
+            ),
+            theme.dim,
+            width,
+            theme,
+        );
+    }
+}
+
+fn render_subagent_input_details(
+    out: &mut Vec<ratatui::text::Line<'static>>,
+    input: &Value,
+    width: u16,
+    theme: &ThemePalette,
+) {
+    let mode = if input.get("read_only").and_then(Value::as_bool) == Some(false) {
+        "standard (rw)"
+    } else {
+        "read-only"
+    };
+    let model = input
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("inherit");
+    let effort = input
+        .get("effort")
+        .and_then(Value::as_str)
+        .unwrap_or("inherit");
+    push_input_line(
+        out,
+        &format!("subagent · mode={mode} · model={model} · effort={effort}"),
+        theme.info,
+        width,
+        theme,
+    );
+    if let Some(prompt) = input
+        .get("prompt")
+        .or_else(|| input.get("task"))
+        .and_then(Value::as_str)
+    {
+        push_capped_input_lines(
+            out,
+            prompt,
+            MAX_EXPANDED_INPUT_LINES,
+            "prompt",
+            theme.normal,
+            width,
+            theme,
+        );
+    }
+}
+
+fn render_edit_input_details(
+    out: &mut Vec<ratatui::text::Line<'static>>,
+    input: &Value,
+    has_output: bool,
+    width: u16,
+    theme: &ThemePalette,
+) {
+    if let Some(path) = input.get("path").and_then(Value::as_str) {
+        let label = if let Some(edits) = input.get("edits").and_then(Value::as_array) {
+            format!("path: {path} ({} edit(s))", edits.len())
+        } else {
+            format!("path: {path}")
+        };
+        push_input_line(out, &label, theme.dim, width, theme);
+    }
+    if !has_output
+        && let (Some(old), Some(new)) = (
+            input.get("old_text").and_then(Value::as_str),
+            input.get("new_text").and_then(Value::as_str),
+        )
+    {
+        push_input_line(
+            out,
+            &format!(
+                "replace {} line(s) -> {} line(s)",
+                old.lines().count(),
+                new.lines().count()
+            ),
+            theme.tool_meta,
+            width,
+            theme,
+        );
+    }
+}
+
+fn render_write_input_details(
+    out: &mut Vec<ratatui::text::Line<'static>>,
+    input: &Value,
+    has_output: bool,
+    width: u16,
+    theme: &ThemePalette,
+) {
+    if let Some(path) = input.get("path").and_then(Value::as_str) {
+        let stats = input
+            .get("content")
+            .and_then(Value::as_str)
+            .map_or_else(String::new, |c| {
+                format!(" ({} bytes, {} lines)", c.len(), c.lines().count())
+            });
+        push_input_line(
+            out,
+            &format!("write: {path}{stats}"),
+            theme.info,
+            width,
+            theme,
+        );
+    }
+    if !has_output && let Some(content) = input.get("content").and_then(Value::as_str) {
+        let lines: Vec<&str> = content.lines().collect();
+        for (idx, line) in lines.iter().take(80).enumerate() {
+            push_input_line(
+                out,
+                &format!("{:>4} | {line}", idx + 1),
+                theme.diff_add,
+                width,
+                theme,
+            );
+        }
+        if lines.len() > 80 {
+            push_input_line(
+                out,
+                &format!("… +{} more content line(s)", lines.len() - 80),
+                theme.dim,
+                width,
+                theme,
+            );
         }
     }
 }

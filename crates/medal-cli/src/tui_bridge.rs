@@ -366,8 +366,11 @@ async fn handle_crossterm_burst(
     }
     // 合并同一时刻堆积的滚轮惯性事件，彻底消除触控板快速滚动卡顿
     for _ in 0..MAX_MOUSE_COALESCE {
-        let Some(Some(Ok(extra))) = event_stream.next().now_or_never() else {
-            break;
+        let extra = match event_stream.next().now_or_never() {
+            Some(Some(Ok(evt))) => evt,
+            Some(Some(Err(err))) => return Err(CliError::Io(err)),
+            Some(None) => return Ok((true, drew)),
+            None => break,
         };
         let still_wheel = matches!(
             extra,
@@ -428,11 +431,12 @@ async fn run_event_loop(
         let has_pending_frame = pacer.dirty;
         let mut needs_redraw = false;
         let mut immediate_redraw = false;
+        let mut clock_stepped = false;
 
         tokio::select! {
             biased;
             maybe_ct = event_stream.next() => {
-                pacer.sync_clock(&mut ctx.state, Instant::now());
+                clock_stepped |= pacer.sync_clock(&mut ctx.state, Instant::now());
                 match maybe_ct {
                     Some(Ok(ct_evt)) => {
                         let (quit, drew) = handle_crossterm_burst(ct_evt, &mut event_stream, ctx).await?;
@@ -447,7 +451,7 @@ async fn run_event_loop(
                 }
             }
             maybe_agent = ctx.ctrl.wired.events.recv() => {
-                pacer.sync_clock(&mut ctx.state, Instant::now());
+                clock_stepped |= pacer.sync_clock(&mut ctx.state, Instant::now());
                 let Some(first_evt) = maybe_agent else {
                     break;
                 };
@@ -459,7 +463,7 @@ async fn run_event_loop(
                 immediate_redraw |= immediate;
             }
             maybe_files = file_rx.recv(), if file_rx_open => {
-                pacer.sync_clock(&mut ctx.state, Instant::now());
+                clock_stepped |= pacer.sync_clock(&mut ctx.state, Instant::now());
                 if let Some(files) = maybe_files {
                     let w = current_terminal_width(&ctx.terminal);
                     ctx.state.apply_tui_event(TuiEvent::FileIndexReady(files), w);
@@ -470,7 +474,7 @@ async fn run_event_loop(
                 }
             }
             maybe_bg = bg_rx.recv(), if bg_rx_open => {
-                pacer.sync_clock(&mut ctx.state, Instant::now());
+                clock_stepped |= pacer.sync_clock(&mut ctx.state, Instant::now());
                 if let Some(res) = maybe_bg {
                     tui_ops::handle_background_result(res, ctx).await;
                     needs_redraw = true;
@@ -480,24 +484,29 @@ async fn run_event_loop(
                 }
             }
             () = &mut frame_timer, if has_pending_frame => {
-                pacer.sync_clock(&mut ctx.state, Instant::now());
+                clock_stepped |= pacer.sync_clock(&mut ctx.state, Instant::now());
                 needs_redraw = true;
                 immediate_redraw = true;
             }
             _ = ticker.tick(), if animate => {
-                let stepped = pacer.sync_clock(&mut ctx.state, Instant::now());
-                if stepped || pacer.dirty {
+                clock_stepped |= pacer.sync_clock(&mut ctx.state, Instant::now());
+                if pacer.dirty {
                     needs_redraw = true;
                     immediate_redraw = true;
                 }
             }
         }
 
-        if needs_redraw {
+        if clock_stepped && (animate || ctx.state.needs_animation_tick()) {
+            needs_redraw = true;
+            immediate_redraw = true;
+        }
+
+        if needs_redraw || pacer.dirty {
             let now = Instant::now();
             if pacer.should_render_now(immediate_redraw, now) {
                 render_current_frame(&mut ctx.terminal, &mut ctx.state)?;
-                pacer.mark_rendered(now);
+                pacer.mark_rendered(Instant::now());
             } else if !pacer.dirty {
                 pacer.dirty = true;
                 frame_timer.as_mut().reset(pacer.next_deadline());
@@ -1549,7 +1558,7 @@ async fn submit_user_prompt(
         return Ok(());
     }
 
-    ctx.state.turn_pending = true;
+    ctx.state.mark_turn_pending();
     if let Err(err) = ctx.ctrl.wired.handle.prompt(prompt).await {
         ctx.state.turn_pending = false;
         return Err(err.into());

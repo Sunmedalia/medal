@@ -137,9 +137,24 @@ pub struct StreamingToolCallState {
     pub started_ms: u64,
     /// 从半成品 JSON 中增量提取的关键字段摘要（如 `path` / `command` / `pattern`）。
     pub preview_hint: Option<String>,
+    /// `preview_hint` 对应的 JSON 字符串值是否已见到闭合引号（未闭合前持续增量刷新）。
+    preview_finalized: bool,
 }
 
 impl StreamingToolCallState {
+    /// 构造新的流式工具调用参数收集状态。
+    pub fn new(call_id: String, tool_name: String, started_ms: u64) -> Self {
+        Self {
+            call_id,
+            tool_name,
+            args_buf: String::new(),
+            args_bytes: 0,
+            started_ms,
+            preview_hint: None,
+            preview_finalized: false,
+        }
+    }
+
     /// 追加新的 JSON 入参片段并增量提取可读目标摘要。
     pub fn append_args(&mut self, delta: &str) {
         self.args_bytes = self.args_bytes.saturating_add(delta.len());
@@ -155,8 +170,12 @@ impl StreamingToolCallState {
                 self.args_buf.push_str(&delta[..end]);
             }
         }
-        if self.preview_hint.is_none() {
-            self.preview_hint = extract_tool_call_preview_hint(&self.tool_name, &self.args_buf);
+        if !self.preview_finalized
+            && let Some((hint, closed)) =
+                extract_tool_call_preview_hint(&self.tool_name, &self.args_buf)
+        {
+            self.preview_hint = Some(hint);
+            self.preview_finalized = closed;
         }
     }
 
@@ -800,6 +819,12 @@ impl TuiState {
         vec![TuiAction::LeaveFullscreen]
     }
 
+    /// 标记新提示词已发出等待运行时启动 Turn，并锚定本轮起始墙钟防止闪现陈旧耗时。
+    pub fn mark_turn_pending(&mut self) {
+        self.turn_pending = true;
+        self.turn.started_ms = self.elapsed_ms;
+    }
+
     /// 返回供 `Ctrl+O` 检查器渲染实时流式区使用的只读视图快照。
     pub fn live_turn_view(&self) -> LiveTurnView<'_> {
         LiveTurnView {
@@ -828,9 +853,12 @@ impl TuiState {
             return (changed, Vec::new());
         }
 
-        // 2. 权限审批浮窗：支持滚轮滚动预览与左键点击选项直接决策
+        // 2. 权限审批浮窗：仅在 /fullscreen 且开启鼠标捕获时响应滚轮与点击（Inline 视口坐标为相对坐标）
         if matches!(self.overlay, Some(ActiveOverlay::Approval(_))) {
-            return self.handle_approval_mouse(mouse, width);
+            if self.is_fullscreen() && self.mouse_scroll_enabled {
+                return self.handle_approval_mouse(mouse, width);
+            }
+            return (false, Vec::new());
         }
 
         if !self.is_fullscreen() || self.overlay.is_some() || !self.mouse_scroll_enabled {
@@ -881,7 +909,6 @@ impl TuiState {
                     let acts = self.apply_approval_choice(app, choice_idx, width);
                     return (true, acts);
                 }
-                let _ = app.contains_point(mouse.column, mouse.row);
                 self.overlay = Some(ActiveOverlay::Approval(app));
                 (false, Vec::new())
             }
@@ -920,24 +947,29 @@ impl TuiState {
         self.advance_tick_frame();
     }
 
-    /// 按真实墙钟差值（毫秒）推进时钟并按 80ms 周期步进动画帧；当跨过至少一个动画帧时返回 `true`。
+    /// 按真实墙钟差值（毫秒）推进时钟并按 80ms 周期 O(1) 步进动画帧；跨过至少一帧时返回 `true`。
     pub fn advance_clock(&mut self, delta_ms: u64) -> bool {
         if delta_ms == 0 {
             return false;
         }
         self.elapsed_ms = self.elapsed_ms.saturating_add(delta_ms);
         self.clock_rem_ms = self.clock_rem_ms.saturating_add(delta_ms);
-        let mut stepped = false;
-        while self.clock_rem_ms >= 80 {
-            self.clock_rem_ms -= 80;
-            self.advance_tick_frame();
-            stepped = true;
+        let steps = self.clock_rem_ms / 80;
+        self.clock_rem_ms %= 80;
+        if steps == 0 {
+            return false;
         }
-        stepped
+        self.tick_count = self.tick_count.saturating_add(steps);
+        self.expire_armed_shortcuts();
+        true
     }
 
     fn advance_tick_frame(&mut self) {
         self.tick_count = self.tick_count.saturating_add(1);
+        self.expire_armed_shortcuts();
+    }
+
+    fn expire_armed_shortcuts(&mut self) {
         if self
             .ctrl_c_arm_until_tick
             .is_some_and(|until| self.tick_count > until)
@@ -1348,6 +1380,7 @@ impl TuiState {
             AgentEvent::TurnStarted { turn_id } => {
                 self.turn_pending = false;
                 self.fullscreen.invalidate_streaming_cache();
+                self.viewer.invalidate_streaming_cache();
                 self.turn = TurnRuntimeState {
                     turn_id: Some(turn_id),
                     started_tick: self.tick_count,
@@ -1466,6 +1499,7 @@ impl TuiState {
             args_bytes: 0,
             started_ms: self.elapsed_ms,
             preview_hint: None,
+            preview_finalized: false,
         };
         if !args_delta.is_empty() {
             st.append_args(args_delta);
@@ -1568,8 +1602,8 @@ impl TuiState {
             self.screen_mode = target;
             if target == ScreenMode::Inline {
                 actions.push(TuiAction::LeaveAltScreen);
-            } else if self.mouse_scroll_enabled {
-                actions.push(TuiAction::SetMouseCapture(true));
+            } else if self.viewer.mouse_capture != self.mouse_scroll_enabled {
+                actions.push(TuiAction::SetMouseCapture(self.mouse_scroll_enabled));
             }
         }
     }
@@ -1598,8 +1632,8 @@ impl TuiState {
             self.screen_mode = target;
             if target == ScreenMode::Inline {
                 actions.push(TuiAction::LeaveAltScreen);
-            } else if self.mouse_scroll_enabled {
-                actions.push(TuiAction::SetMouseCapture(true));
+            } else if self.viewer.mouse_capture != self.mouse_scroll_enabled {
+                actions.push(TuiAction::SetMouseCapture(self.mouse_scroll_enabled));
             }
         }
     }
@@ -1809,7 +1843,9 @@ impl TuiState {
             TuiEvent::HydrateHistory(entries) => self.hydrate_entries(entries, width),
             TuiEvent::SyncTranscript(entries) => {
                 self.transcript.replace_after_banner(entries);
+                let prev_mouse = self.viewer.mouse_capture;
                 self.viewer = TranscriptViewerState::default();
+                self.viewer.mouse_capture = prev_mouse;
                 self.fullscreen.invalidate_cache();
                 self.fullscreen.follow_tail = true;
                 self.fullscreen.inline_synced_entries = self
@@ -1961,7 +1997,9 @@ impl TuiState {
         self.follow_up_queue.clear();
         self.todos.clear();
         self.overlay = None;
+        let prev_mouse = self.viewer.mouse_capture;
         self.viewer = TranscriptViewerState::default();
+        self.viewer.mouse_capture = prev_mouse;
         self.fullscreen.invalidate_cache();
         self.fullscreen.follow_tail = true;
         if self.screen_mode == ScreenMode::Fullscreen {
@@ -2670,6 +2708,7 @@ impl TuiState {
 
     fn flush_pending_markdown(&mut self, width: u16) {
         self.fullscreen.invalidate_streaming_cache();
+        self.viewer.invalidate_streaming_cache();
         let opts = self.md_opts();
         let (full, tail) = self
             .turn
@@ -2775,7 +2814,7 @@ fn handle_overlay_paste(overlay: &mut ActiveOverlay, raw: &str, _ws: &str) {
     }
 }
 
-fn extract_tool_call_preview_hint(tool_name: &str, raw_json: &str) -> Option<String> {
+fn extract_tool_call_preview_hint(tool_name: &str, raw_json: &str) -> Option<(String, bool)> {
     let keys: &[&str] = match tool_name {
         "read_file" | "list_dir" | "edit_file" | "multi_edit" | "write_file" => &["path"],
         "shell_exec" | "shell_bg_start" => &["command"],
@@ -2786,47 +2825,67 @@ fn extract_tool_call_preview_hint(tool_name: &str, raw_json: &str) -> Option<Str
         _ => &["path", "command", "pattern", "query", "url"],
     };
     for &key in keys {
-        if let Some(val) = extract_partial_json_string_field(raw_json, key) {
+        if let Some((val, closed)) = extract_partial_json_string_field(raw_json, key) {
             let single = val.split_whitespace().collect::<Vec<_>>().join(" ");
             if !single.is_empty() {
-                return Some(single);
+                return Some((single, closed));
             }
         }
     }
     None
 }
 
-fn extract_partial_json_string_field(raw: &str, key: &str) -> Option<String> {
+fn extract_partial_json_string_field(raw: &str, key: &str) -> Option<(String, bool)> {
     let pattern = format!("\"{key}\"");
-    let pos = raw.find(&pattern)?;
-    let rest = raw.get(pos + pattern.len()..)?;
-    let colon = rest.find(':')?;
-    let after_colon = rest.get(colon + 1..)?.trim_start();
-    let body = after_colon.strip_prefix('"')?;
+    let mut offset = 0usize;
+    while let Some(rel) = raw.get(offset..)?.find(&pattern) {
+        let pos = offset + rel;
+        offset = pos + pattern.len();
+        // 跳过出现在先前字符串值内部被反斜杠转义的 `\"key\"`
+        let backslashes = raw[..pos].bytes().rev().take_while(|&b| b == b'\\').count();
+        if backslashes % 2 == 1 {
+            continue;
+        }
+        // 紧随键名之后（仅允许空白）必须直接是冒号 `:`，避免误跨到后续字段
+        let Some(after_colon) = raw
+            .get(pos + pattern.len()..)
+            .map(str::trim_start)
+            .and_then(|s| s.strip_prefix(':'))
+        else {
+            continue;
+        };
+        let Some(body) = after_colon.trim_start().strip_prefix('"') else {
+            continue;
+        };
 
-    let mut out = String::new();
-    let mut chars = body.chars();
-    let mut closed = false;
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' => {
-                closed = true;
+        let mut out = String::new();
+        let mut chars = body.chars();
+        let mut closed = false;
+        while let Some(ch) = chars.next() {
+            match ch {
+                '"' => {
+                    closed = true;
+                    break;
+                }
+                '\\' => match chars.next() {
+                    Some('n' | 't') => out.push(' '),
+                    Some('r') => {}
+                    Some(esc) => out.push(esc),
+                    None => break,
+                },
+                other => out.push(other),
+            }
+            if out.len() >= 96 {
                 break;
             }
-            '\\' => match chars.next() {
-                Some('n' | 't') => out.push(' '),
-                Some('r') => {}
-                Some(esc) => out.push(esc),
-                None => break,
-            },
-            other => out.push(other),
         }
-        if out.len() >= 96 {
-            break;
+        // 只有在字段值已闭合或足够长时返回；未闭合时允许调用方继续增量刷新
+        if closed || out.len() >= 16 {
+            return Some((out, closed));
         }
+        return None;
     }
-    // 只有在字段值已闭合或足够长时返回，避免仅收到 1 个字符时过早锁定半截路径
-    (closed || out.len() >= 16).then_some(out)
+    None
 }
 
 #[cfg(test)]
@@ -4639,6 +4698,23 @@ mod tests {
             let mut buf = Buffer::empty(area);
             app.render(area, &mut buf, &st.theme, false);
         }
+        // Inline 模式下忽略鼠标点击（避免相对坐标误点审批）
+        let (inline_changed, inline_acts) = st.handle_mouse_with_actions(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 6,
+                row: 8,
+                modifiers: KeyModifiers::NONE,
+            },
+            72,
+            24,
+        );
+        assert!(!inline_changed);
+        assert!(inline_acts.is_empty());
+        assert!(st.overlay.is_some());
+
+        // Fullscreen + mouse_scroll_enabled 下点击选项正常触发审批决策
+        st.screen_mode = ScreenMode::Fullscreen;
         let (changed, acts) = st.handle_mouse_with_actions(
             MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
@@ -4659,5 +4735,52 @@ mod tests {
             }]
         );
         assert!(st.overlay.is_none());
+    }
+
+    #[test]
+    fn round1_review_regressions_clock_json_hint_and_mouse_restore() {
+        // 1. advance_clock 在大跨度休眠 delta_ms 下 O(1) 完成且不挂死
+        let mut st = test_state();
+        assert!(st.advance_clock(86_400_000));
+        assert_eq!(st.tick_count, 1_080_000);
+        assert_eq!(st.elapsed_ms, 86_400_000);
+
+        // 2. partial JSON 跳过值内转义的 \"path\"，并在引号闭合后继续补全截断提示
+        let mut call = StreamingToolCallState::new("c1".to_owned(), "edit_file".to_owned(), 0);
+        call.append_args(
+            r#"{"old_text":"update \"path\" here","new_text":"not a path","path":"crates/medal-tui/src/"#,
+        );
+        assert_eq!(call.preview_hint.as_deref(), Some("crates/medal-tui/src/"));
+        call.append_args(r#"state.rs"}"#);
+        assert_eq!(
+            call.preview_hint.as_deref(),
+            Some("crates/medal-tui/src/state.rs")
+        );
+
+        // 3. mouse_scroll_enabled=false 时在 Ctrl+O 中按 m 开启鼠标，若被审批打断回 /fullscreen 必须发 SetMouseCapture(false)
+        st.mouse_scroll_enabled = false;
+        st.screen_mode = ScreenMode::Fullscreen;
+        st.handle_key(
+            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+            80,
+            24,
+        );
+        assert_eq!(
+            st.handle_key(key(KeyCode::Char('m')), 80, 24),
+            vec![TuiAction::SetMouseCapture(true)]
+        );
+        let acts = st.apply_agent_event(
+            AgentEvent::ApprovalRequested {
+                turn_id: TurnId::new(),
+                call_id: ToolCallId::new("c_m").unwrap(),
+                tool_name: "shell_exec".to_owned(),
+                input: json!({"command": "ls"}),
+                capability: CapabilityKind::ProcessExec,
+                reason: "confirm".to_owned(),
+            },
+            80,
+        );
+        assert_eq!(acts, vec![TuiAction::SetMouseCapture(false)]);
+        assert!(st.is_fullscreen());
     }
 }

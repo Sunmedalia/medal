@@ -194,6 +194,7 @@ impl FullscreenState {
                 .get(entry_idx)
                 .is_some_and(TranscriptEntry::is_expandable)
         {
+            self.follow_tail = false;
             self.selected_entry = Some(entry_idx);
             if !self.expanded_entries.remove(&entry_idx) {
                 self.expanded_entries.insert(entry_idx);
@@ -316,11 +317,19 @@ fn build_fs_entry(
     body_w: u16,
     theme: &ThemePalette,
     show_live_thinking: bool,
-    expanded: bool,
+    toggled: bool,
     md_opts: MarkdownRenderOptions,
     start_line: usize,
 ) -> CachedFsEntry {
-    let raw_lines = if expanded {
+    // Thinking 条目点击作为相对 show_live_thinking 的反相切换，保证在 show_live_thinking=true 时也能点收起
+    let raw_lines = if matches!(entry, TranscriptEntry::Thinking { .. }) {
+        let effective_show = show_live_thinking ^ toggled;
+        if toggled {
+            render_entry_inspector_with_opts(entry, body_w, theme, effective_show, md_opts)
+        } else {
+            render_entry_compact_with_opts(entry, body_w, theme, effective_show, md_opts)
+        }
+    } else if toggled {
         render_entry_inspector_with_opts(entry, body_w, theme, true, md_opts)
     } else {
         render_entry_compact_with_opts(entry, body_w, theme, show_live_thinking, md_opts)
@@ -333,7 +342,7 @@ fn build_fs_entry(
     CachedFsEntry {
         entry_idx,
         expandable: entry.is_expandable(),
-        expanded,
+        expanded: toggled,
         start_line,
         end_line,
         lines,
@@ -1003,5 +1012,41 @@ mod tests {
         assert!(st.is_fullscreen_transcript());
         assert_eq!(st.viewer.focused_entry, 1);
         assert!(st.viewer.expanded.contains(&1));
+
+        // 退出回 fullscreen，验证 show_live_thinking=true 时点击 Thinking 条目能原地收起且暂停 follow_tail
+        st.handle_key(key(KeyCode::Esc), 80, 20);
+        st.show_live_thinking = true;
+        st.fullscreen.follow_tail = true;
+        st.transcript.push(TranscriptEntry::Thinking {
+            text: "deep thought detail line".to_owned(),
+            duration_ms: 800,
+            line_count: 1,
+        });
+        let mut t_buf = Buffer::empty(area);
+        render_fullscreen_workspace(&mut st, area, &mut t_buf);
+        let before_t = buf_text(&t_buf, area);
+        assert!(before_t.contains("deep thought detail line"), "{before_t}");
+        let think_row = (0..15u16)
+            .find(|&y| buf_text(&t_buf, Rect::new(0, y, 80, 1)).contains("Thought for"))
+            .expect("thinking row");
+        assert!(st.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 6,
+                row: think_row,
+                modifiers: KeyModifiers::NONE,
+            },
+            80,
+            20,
+        ));
+        assert!(!st.fullscreen.follow_tail);
+        let mut t_collapsed = Buffer::empty(area);
+        render_fullscreen_workspace(&mut st, area, &mut t_collapsed);
+        let after_t = buf_text(&t_collapsed, area);
+        assert!(!after_t.contains("deep thought detail line"), "{after_t}");
+    }
+
+    fn key(code: crossterm::event::KeyCode) -> crossterm::event::KeyEvent {
+        crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE)
     }
 }

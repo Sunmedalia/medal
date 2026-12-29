@@ -17,6 +17,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 
 use crate::markdown::{IncrementalMarkdownCache, MarkdownRenderOptions};
+use crate::popup::escape_untrusted_text;
 use crate::state::TurnRuntimeState;
 use crate::theme::ThemePalette;
 use crate::transcript::{
@@ -205,6 +206,7 @@ impl TranscriptViewerState {
     ) {
         self.expand_all = false;
         self.expanded.clear();
+        self.live_md_cache.clear();
         self.filter = TranscriptFilter::All;
         self.searching = false;
         self.pending_jump_to_match = false;
@@ -245,6 +247,11 @@ impl TranscriptViewerState {
         self.last_live_range = None;
     }
 
+    /// 清空实时流式 Markdown 增量缓存（新 Turn 启动或流式段落盘时调用，防止跨步前缀复用）。
+    pub fn invalidate_streaming_cache(&mut self) {
+        self.live_md_cache.clear();
+    }
+
     fn is_entry_expanded(&self, idx: usize) -> bool {
         self.expand_all || self.expanded.contains(&idx)
     }
@@ -273,7 +280,7 @@ impl TranscriptViewerState {
         }
         if entries
             .get(self.focused_entry)
-            .is_some_and(TranscriptEntry::is_expandable)
+            .is_some_and(|e| e.matches_filter(self.filter) && e.is_expandable())
         {
             self.toggle_entry_expand(self.focused_entry, entries);
         }
@@ -288,7 +295,7 @@ impl TranscriptViewerState {
         }
         if entries
             .get(self.focused_entry)
-            .is_some_and(TranscriptEntry::is_expandable)
+            .is_some_and(|e| e.matches_filter(self.filter) && e.is_expandable())
         {
             self.expanded.insert(self.focused_entry);
             self.pending_scroll_to_focus = true;
@@ -461,6 +468,10 @@ impl TranscriptViewerState {
         if let Some(&last) = items.last() {
             self.focused_entry = last;
             self.pending_scroll_to_focus = true;
+        } else {
+            // 无匹配可展开项时置哨兵索引，避免后续 Enter/o 误操作被过滤隐藏的条目
+            self.focused_entry = entries.len();
+            self.pending_scroll_to_focus = false;
         }
     }
 
@@ -620,6 +631,7 @@ impl TranscriptViewerState {
             .map(|e| (e.entry_idx, e.expandable));
         if let Some((entry_idx, expandable)) = hit {
             self.focus_live = false;
+            self.follow_tail = false;
             self.focused_entry = entry_idx;
             if expandable {
                 self.toggle_entry_expand(entry_idx, transcript.entries());
@@ -631,7 +643,13 @@ impl TranscriptViewerState {
 
     fn handle_search_key(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Esc => self.searching = false,
+            KeyCode::Esc => {
+                self.searching = false;
+                self.search_query.clear();
+                self.search_matches.clear();
+                self.current_match = 0;
+                self.pending_jump_to_match = false;
+            }
             KeyCode::Enter => {
                 self.searching = false;
                 self.current_match = 0;
@@ -714,8 +732,11 @@ impl TranscriptViewerState {
             history_lines,
             history_lines.saturating_add(live_lines.len()),
         ));
-        if live_lines.is_empty() {
+        if live_lines.is_empty() && self.focus_live {
             self.focus_live = false;
+            if let Some(&latest) = self.visible_expandable_indices(transcript.entries()).last() {
+                self.focused_entry = latest;
+            }
         }
 
         let total_lines = history_lines.saturating_add(live_lines.len());
@@ -860,7 +881,11 @@ impl TranscriptViewerState {
 
         let spinner =
             SPINNER_FRAMES[usize::try_from(lv.tick_count).unwrap_or(0) % SPINNER_FRAMES.len()];
-        let elapsed_ms = lv.elapsed_ms.saturating_sub(lv.turn.started_ms);
+        let elapsed_ms = if lv.turn.turn_id.is_some() {
+            lv.elapsed_ms.saturating_sub(lv.turn.started_ms)
+        } else {
+            0
+        };
         let dur = format_duration_tenths(elapsed_ms);
         let marker = if self.live_expanded { "▾" } else { "▸" };
         let mut out = Vec::new();
@@ -933,6 +958,7 @@ impl TranscriptViewerState {
                     self.scroll = end.saturating_sub(content_h);
                 } else {
                     self.scroll = start;
+                    self.follow_tail = false;
                 }
             }
             return;
@@ -963,14 +989,10 @@ impl TranscriptViewerState {
     ) {
         let focus_badge = if self.focus_live {
             "LIVE".to_owned()
-        } else if total_entries == 0 {
-            "#0".to_owned()
+        } else if total_entries == 0 || self.focused_entry >= total_entries {
+            format!("#0/{total_entries}")
         } else {
-            format!(
-                "#{}/{}",
-                self.focused_entry.min(total_entries - 1) + 1,
-                total_entries
-            )
+            format!("#{}/{total_entries}", self.focused_entry + 1)
         };
         let state_badge = if live.is_some_and(|l| l.is_busy) {
             if self.follow_tail {
@@ -1220,7 +1242,7 @@ fn append_live_tools(
 ) {
     for call in &lv.turn.streaming_tool_calls {
         let c_dur = format_duration_tenths(lv.elapsed_ms.saturating_sub(call.started_ms));
-        let label = call.display_header();
+        let label = escape_untrusted_text(&call.display_header());
         out.push(Line::from(vec![
             Span::styled(format!("{spinner} "), theme.info),
             Span::styled(format!("Preparing {label}"), theme.bold),
@@ -1231,13 +1253,33 @@ fn append_live_tools(
         ]));
         if expanded && !call.args_buf.trim().is_empty() {
             let rail = Span::styled("  │ ", theme.dim);
-            for line in call.args_buf.lines().take(24) {
-                out.extend(wrap_line(
-                    &Line::from(Span::styled(line.to_owned(), theme.tool_meta)),
+            let mut visual_budget = 24usize;
+            let mut truncated = false;
+            for line in call.args_buf.lines() {
+                if visual_budget == 0 {
+                    truncated = true;
+                    break;
+                }
+                let safe = escape_untrusted_text(line);
+                let wrapped = wrap_line(
+                    &Line::from(Span::styled(safe, theme.tool_meta)),
                     body_w,
                     Some(rail.clone()),
                     Some(&rail),
-                ));
+                );
+                if wrapped.len() > visual_budget {
+                    out.extend(wrapped.into_iter().take(visual_budget));
+                    truncated = true;
+                    break;
+                }
+                visual_budget -= wrapped.len();
+                out.extend(wrapped);
+            }
+            if truncated {
+                out.push(Line::from(vec![
+                    rail,
+                    Span::styled("… (streaming args preview capped)", theme.dim),
+                ]));
             }
         }
     }
@@ -1246,7 +1288,7 @@ fn append_live_tools(
         let t_dur = format_duration_tenths(lv.elapsed_ms.saturating_sub(tool.started_ms));
         out.push(Line::from(vec![
             Span::styled(format!("{spinner} "), theme.tool_running),
-            Span::styled(tool.header.clone(), theme.bold),
+            Span::styled(escape_untrusted_text(&tool.header), theme.bold),
             Span::styled(format!("  [{t_dur}]"), theme.tool_meta),
         ]));
         if expanded {
@@ -1257,8 +1299,9 @@ fn append_live_tools(
             let cont = Span::styled("    ", theme.dim);
             for (idx, prog) in tool.progress_lines.iter().enumerate() {
                 let pfx = if idx == 0 { rail.clone() } else { cont.clone() };
+                let safe = escape_untrusted_text(prog);
                 out.extend(wrap_line(
-                    &Line::from(Span::styled(prog.clone(), theme.normal)),
+                    &Line::from(Span::styled(safe, theme.normal)),
                     body_w,
                     Some(pfx),
                     Some(&cont),
@@ -1266,8 +1309,9 @@ fn append_live_tools(
             }
         } else if let Some(last) = tool.progress_lines.back() {
             let cont = Span::styled("    ", theme.dim);
+            let safe = escape_untrusted_text(last);
             out.extend(wrap_line(
-                &Line::from(Span::styled(last.clone(), theme.dim)),
+                &Line::from(Span::styled(safe, theme.dim)),
                 body_w,
                 Some(Span::styled("  ⎿ ", theme.dim)),
                 Some(&cont),
@@ -1483,14 +1527,7 @@ mod tests {
         turn.thinking_buf.push_str("live thinking line");
         turn.thinking_started_ms = Some(100);
         turn.markdown.push_delta("Live streaming **answer**");
-        let mut call = StreamingToolCallState {
-            call_id: "sc1".to_owned(),
-            tool_name: "edit_file".to_owned(),
-            args_buf: String::new(),
-            args_bytes: 0,
-            started_ms: 200,
-            preview_hint: None,
-        };
+        let mut call = StreamingToolCallState::new("sc1".to_owned(), "edit_file".to_owned(), 200);
         call.append_args(r#"{"path":"src/main.rs","old_text":"a"}"#);
         turn.streaming_tool_calls.push(call);
         let mut prog = VecDeque::new();
@@ -1601,5 +1638,28 @@ mod tests {
         assert_eq!(hl[0].style, theme.diff_add);
         assert_eq!(hl[1].style, theme.selection);
         assert_eq!(hl[2].style, theme.diff_del);
+
+        // Esc 取消搜索会彻底清空关键字与高亮结果
+        viewer.handle_key_event(
+            KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE),
+            &log,
+            20,
+            false,
+        );
+        viewer.handle_key_event(
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+            &log,
+            20,
+            false,
+        );
+        viewer.handle_key_event(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &log,
+            20,
+            false,
+        );
+        assert!(!viewer.searching);
+        assert!(viewer.search_query.is_empty());
+        assert!(viewer.search_matches.is_empty());
     }
 }

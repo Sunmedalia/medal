@@ -198,9 +198,10 @@ pub(crate) fn push_streaming_tool_call_lines(state: &TuiState, lines: &mut Vec<L
         let elapsed_ms = state.elapsed_ms.saturating_sub(call.started_ms);
         let dur = format_duration_tenths(elapsed_ms);
         let size_str = format_bytes_compact(call.args_bytes);
+        let safe_header = escape_untrusted_text(&call.display_header());
         lines.push(Line::from(vec![
             Span::styled(format!("{spinner} "), theme.info),
-            Span::styled(format!("Preparing {}", call.display_header()), theme.bold),
+            Span::styled(format!("Preparing {safe_header}"), theme.bold),
             Span::styled(format!("  · {size_str} [{dur}]"), theme.tool_meta),
         ]));
     }
@@ -224,7 +225,7 @@ pub(crate) fn push_streaming_tools_lines(state: &TuiState, lines: &mut Vec<Line<
         let dur = format_duration_tenths(elapsed_ms);
         lines.push(Line::from(vec![
             Span::styled(format!("{spinner} "), theme.tool_running),
-            Span::styled(tool.header.clone(), theme.bold),
+            Span::styled(escape_untrusted_text(&tool.header), theme.bold),
             Span::styled(format!("  [{dur}]"), theme.tool_meta),
         ]));
         if !tool.progress_lines.is_empty() {
@@ -245,13 +246,13 @@ pub(crate) fn push_streaming_tools_lines(state: &TuiState, lines: &mut Vec<Line<
                 let pfx = if idx == 0 { "  ⎿ " } else { "    " };
                 lines.push(Line::from(vec![
                     Span::styled(pfx, theme.dim),
-                    Span::styled(prog.clone(), theme.dim),
+                    Span::styled(escape_untrusted_text(prog), theme.dim),
                 ]));
             }
         } else if let Some(prog) = &tool.progress {
             lines.push(Line::from(vec![
                 Span::styled("  ⎿ ", theme.dim),
-                Span::styled(prog.clone(), theme.dim),
+                Span::styled(escape_untrusted_text(prog), theme.dim),
             ]));
         }
     }
@@ -361,10 +362,11 @@ pub(crate) fn render_status_strip(state: &TuiState, area: Rect, buf: &mut Buffer
                 format!("{spinner} Streaming ({dur} · {sz} · Esc interrupt)")
             }
             TurnPhase::PreparingTool => {
-                let label = state.turn.streaming_tool_calls.last().map_or_else(
-                    || "tool".to_owned(),
-                    crate::state::StreamingToolCallState::display_header,
-                );
+                let label =
+                    escape_untrusted_text(&state.turn.streaming_tool_calls.last().map_or_else(
+                        || "tool".to_owned(),
+                        crate::state::StreamingToolCallState::display_header,
+                    ));
                 let total_b: usize = state
                     .turn
                     .streaming_tool_calls
@@ -379,11 +381,13 @@ pub(crate) fn render_status_strip(state: &TuiState, area: Rect, buf: &mut Buffer
             TurnPhase::RunningTools => {
                 let n = state.turn.active_tools.len();
                 if n == 1 {
-                    let h = state
-                        .turn
-                        .active_tools
-                        .first()
-                        .map_or("tool", |t| t.header.as_str());
+                    let h = escape_untrusted_text(
+                        state
+                            .turn
+                            .active_tools
+                            .first()
+                            .map_or("tool", |t| t.header.as_str()),
+                    );
                     format!("{spinner} Running {h} ({dur} · Esc interrupt)")
                 } else {
                     format!("{spinner} Running {n} tools ({dur} · Esc interrupt)")

@@ -50,19 +50,49 @@ struct ActiveTailCache {
     lines: Vec<Line<'static>>,
 }
 
+fn fnv_mix(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
 fn tail_fingerprint(text: &str) -> u64 {
     let bytes = text.as_bytes();
+    let head = if bytes.len() > 64 {
+        &bytes[..64]
+    } else {
+        bytes
+    };
     let tail = if bytes.len() > 64 {
         &bytes[bytes.len() - 64..]
     } else {
         bytes
     };
     let mut hash = 0xcbf2_9ce4_8422_2325_u64 ^ (bytes.len() as u64);
-    for &b in tail {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    hash
+    hash = fnv_mix(hash, head);
+    hash = fnv_mix(hash, &[0xff]);
+    fnv_mix(hash, tail)
+}
+
+/// 采样前缀 `[..prefix_len]` 的 O(1) 指纹（头 64B + 尾 64B + 长度），防止跨 Turn/跨步骤复用过期前缀。
+fn prefix_fingerprint(full_md: &str, prefix_len: usize) -> u64 {
+    let slice = &full_md.as_bytes()[..prefix_len.min(full_md.len())];
+    let head = if slice.len() > 64 {
+        &slice[..64]
+    } else {
+        slice
+    };
+    let tail = if slice.len() > 64 {
+        &slice[slice.len() - 64..]
+    } else {
+        slice
+    };
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64 ^ (slice.len() as u64);
+    hash = fnv_mix(hash, head);
+    hash = fnv_mix(hash, &[0xfe]);
+    fnv_mix(hash, tail)
 }
 
 /// 增量流式 Markdown 渲染缓存：仅在块边界提交稳定行，每次流式增量只重排当前未定型尾段，
@@ -74,6 +104,7 @@ pub struct IncrementalMarkdownCache {
     use_color: bool,
     source_committed_bytes: usize,
     source_total_bytes: usize,
+    committed_prefix_fp: u64,
     tail_fp: u64,
     open_fence: Option<StreamingFence>,
     has_emitted_block: bool,
@@ -86,6 +117,7 @@ impl IncrementalMarkdownCache {
     pub fn clear(&mut self) {
         self.source_committed_bytes = 0;
         self.source_total_bytes = 0;
+        self.committed_prefix_fp = 0;
         self.tail_fp = 0;
         self.open_fence = None;
         self.has_emitted_block = false;
@@ -108,8 +140,12 @@ impl IncrementalMarkdownCache {
             return;
         }
         let max_width = width.max(8);
+        let prefix_matches = full_md.len() >= self.source_committed_bytes
+            && full_md.is_char_boundary(self.source_committed_bytes)
+            && prefix_fingerprint(full_md, self.source_committed_bytes) == self.committed_prefix_fp;
         let fp = tail_fingerprint(full_md);
-        if self.width == max_width
+        if prefix_matches
+            && self.width == max_width
             && self.opts == opts
             && self.use_color == theme.use_color
             && self.source_total_bytes == full_md.len()
@@ -118,11 +154,11 @@ impl IncrementalMarkdownCache {
             return;
         }
 
-        let compatible = self.width == max_width
+        let compatible = prefix_matches
+            && self.width == max_width
             && self.opts == opts
             && self.use_color == theme.use_color
-            && full_md.len() >= self.source_total_bytes
-            && full_md.is_char_boundary(self.source_committed_bytes);
+            && full_md.len() >= self.source_total_bytes;
         if !compatible {
             self.clear();
             self.width = max_width;
@@ -133,6 +169,7 @@ impl IncrementalMarkdownCache {
         self.advance_committed_blocks(full_md, max_width, theme, opts);
         self.rebuild_tail_lines(full_md, max_width, theme, opts);
         self.source_total_bytes = full_md.len();
+        self.committed_prefix_fp = prefix_fingerprint(full_md, self.source_committed_bytes);
         self.tail_fp = fp;
     }
 
@@ -2555,6 +2592,22 @@ See [medal docs](https://example.com/docs) and:\n\
         let before_total = cache.total_lines();
         cache.sync(&cur, 60, &theme, opts);
         assert_eq!(cache.total_lines(), before_total);
+
+        // 跨轮替换为更长但前缀完全不同的新内容时，必须整块重建而非拼入旧轮前缀
+        let next_turn = "Completely different second turn answer with more content than the first paragraph and code block combined.";
+        cache.sync(next_turn, 60, &theme, opts);
+        let next_joined: String = cache
+            .committed_lines()
+            .iter()
+            .chain(cache.tail_lines())
+            .map(std::string::ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            next_joined.contains("Completely different second turn"),
+            "{next_joined}"
+        );
+        assert!(!next_joined.contains("First paragraph."), "{next_joined}");
 
         // Collector 内部尾行缓存与行数统计保持一致
         let mut col = MarkdownStreamCollector::new();
