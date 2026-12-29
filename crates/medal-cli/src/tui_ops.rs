@@ -236,6 +236,7 @@ pub(crate) fn build_settings_snapshot(
         policy_mode: ctrl.policy_mode,
         cache_ttl: ctrl.cfg.cache_ttl,
         sandbox_enabled: ctrl.cfg.sandbox_enabled,
+        sandbox_locked: ctrl.cfg.security.sandbox.is_some(),
         read_only: ctrl.cfg.read_only,
         load_project_memory: ctrl.cfg.load_project_memory,
         show_live_thinking,
@@ -246,9 +247,10 @@ pub(crate) fn build_settings_snapshot(
             .as_ref()
             .and_then(|g| g.base_url.clone())
             .or_else(|| ctrl.cfg.base_url.clone()),
-        has_project_config: ctrl.cfg.workspace_root.join(".medal.toml").is_file(),
+        has_project_config: ctrl.cfg.explicit_config_path.is_none()
+            && ctrl.cfg.workspace_root.join(".medal.toml").is_file(),
         trust_project_config: ctrl.cfg.trust_project_config,
-        config_path: ctrl.global_config_path.display().to_string(),
+        config_path: ctrl.settings_path().display().to_string(),
         api_key_summary: format_api_key_status(&ctrl.cfg),
     }
 }

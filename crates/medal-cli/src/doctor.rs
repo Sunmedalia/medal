@@ -184,14 +184,28 @@ pub fn collect_diagnostics(
     // 2. OS Sandbox
     checks.push(check_sandbox_diagnostic(cfg.sandbox_enabled));
 
-    // 3. Global config.toml
-    checks.push(check_global_config_diagnostic(
-        global_config_path,
-        startup_issues,
-    ));
+    // HOME 缺失时，不能将工作目录下的 .medal 当成用户级配置或自动修复它。
+    if global_config_path.is_absolute() && auth_path.is_absolute() {
+        // 3. Global config.toml
+        checks.push(check_global_config_diagnostic(
+            global_config_path,
+            startup_issues,
+        ));
 
-    // 4. Auth file (~/.medal/auth.json)
-    checks.push(check_auth_file_diagnostic(auth_path, startup_issues));
+        // 4. Auth file (~/.medal/auth.json)
+        checks.push(check_auth_file_diagnostic(auth_path, startup_issues));
+    } else {
+        checks.push(DiagnosticCheck {
+            id: "medal_home".to_owned(),
+            title: "user config and credentials".to_owned(),
+            severity: DiagnosticSeverity::Warn,
+            summary: "disabled because HOME is missing or relative".to_owned(),
+            detail: "Set HOME to an absolute directory to use global config and auth.json."
+                .to_owned(),
+            repair: None,
+            safe_auto_fix: false,
+        });
+    }
 
     // 5. Active model credentials
     checks.push(check_credentials_diagnostic(cfg));
@@ -672,6 +686,17 @@ fn check_corrupted_sessions_diagnostic(session_dir: &Path) -> Option<DiagnosticC
 
 fn check_project_config_diagnostic(cfg: &ResolvedConfig) -> DiagnosticCheck {
     let proj_toml = cfg.workspace_root.join(".medal.toml");
+    if cfg.explicit_config_path.is_some() {
+        return DiagnosticCheck {
+            id: "project_config".to_owned(),
+            title: "project .medal.toml".to_owned(),
+            severity: DiagnosticSeverity::Info,
+            summary: "ignored with --config".to_owned(),
+            detail: "Only the explicitly selected configuration file is active.".to_owned(),
+            repair: None,
+            safe_auto_fix: false,
+        };
+    }
     if !proj_toml.is_file() {
         return DiagnosticCheck {
             id: "project_config".to_owned(),

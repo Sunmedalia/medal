@@ -324,7 +324,7 @@ pub enum TuiAction {
         /// 线协议。
         protocol: WireProtocol,
     },
-    /// 修改单条设置项并持久化到 `~/.medal/config.toml`。
+    /// 修改单条设置项并持久化到当前配置文件。
     UpdateSetting {
         /// 设置键名。
         key: String,
@@ -2516,6 +2516,7 @@ mod tests {
                 policy_mode: PolicyMode::Plan,
                 cache_ttl: CacheTtl::Standard,
                 sandbox_enabled: true,
+                sandbox_locked: true,
                 read_only: true,
                 load_project_memory: true,
                 show_live_thinking: false,

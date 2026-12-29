@@ -272,6 +272,10 @@ medal --resume <SESSION_ID_OR_PREFIX> --fork <ENTRY_ID_OR_PREFIX>
 
 默认忽略工作区 `.medal.toml`；在确认内容可信后，通过 `medal --trust-project-config` 在本次运行启用项目配置与项目级自定义命令覆盖能力（`--config <path>` 仅加载显式指定的配置文件）。
 
+在 TUI 中使用 `/settings` 修改设置时，默认写入 `~/.medal/config.toml`。若启动时指定了 `--config <path>`，设置和自定义模型只写入该文件。通过 `--full-auto`、`--sandbox` 或 `--no-sandbox` 指定的沙箱状态在本次会话中锁定。
+
+`/login` 将密钥保存到 `~/.medal/auth.json`，需要将 `HOME` 设为绝对路径。更换网关地址时请重新输入密钥，或先通过 `/logout <provider>` 移除旧凭据。若凭据文件损坏，先用 `/doctor` 备份并修复。
+
 配置优先级：**CLI 参数 > 已信任项目 `.medal.toml` > 全局 `~/.medal/config.toml` > `models.dev` 缓存 > 内置预设**
 
 ```toml

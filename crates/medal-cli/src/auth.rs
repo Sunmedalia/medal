@@ -44,6 +44,38 @@ impl AuthStore {
         self.providers.get(&key)
     }
 
+    /// 空白输入仅能复用原端点的密钥，不能将其重新绑定到另一个地址。
+    pub(crate) fn key_for_update(
+        &self,
+        provider_id: &str,
+        key: Option<&str>,
+        base_url: Option<&str>,
+        is_custom: bool,
+    ) -> Result<String, CliError> {
+        fn normalize(url: &str) -> &str {
+            url.trim_end_matches('/')
+        }
+
+        if let Some(new_key) = key.map(str::trim).filter(|v| !v.is_empty()) {
+            return Ok(new_key.to_owned());
+        }
+        if let Some(existing) = self.get(provider_id) {
+            if !existing.key().trim().is_empty()
+                && existing.base_url().map(normalize) != base_url.map(normalize)
+            {
+                return Err(CliError::Config(
+                    "Base URL changed; enter a new API key or remove the old credential first"
+                        .into(),
+                ));
+            }
+            return Ok(existing.key().to_owned());
+        }
+        if is_custom && base_url.is_some() {
+            return Ok(String::new());
+        }
+        Err(CliError::Parse("API key must not be empty".to_owned()))
+    }
+
     /// 规范化提供商键名并写入或更新凭据。
     pub fn insert(&mut self, provider_id: &str, cred: StoredCredential) {
         let key = normalize_provider_id(provider_id);
@@ -159,6 +191,10 @@ pub fn mask_api_key(key: &str) -> String {
 
 /// 宽松加载 `auth.json`：不存在时返回空存储且无错，损坏或无法读取时返回空存储并附带诊断信息。
 pub fn load_auth_store_lenient(path: &Path) -> (AuthStore, Option<String>) {
+    // HOME 缺失或为相对路径时，.medal 位于不受信任的当前目录。
+    if !path.is_absolute() {
+        return (AuthStore::default(), None);
+    }
     let raw = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(err) if err.kind() == ErrorKind::NotFound => return (AuthStore::default(), None),
@@ -195,6 +231,11 @@ pub fn load_auth_store_lenient(path: &Path) -> (AuthStore, Option<String>) {
 
 /// 以原子临时文件与 Unix `0600` 权限将凭据存储写入磁盘。
 pub fn save_auth_store(path: &Path, store: &AuthStore) -> Result<(), CliError> {
+    if !path.is_absolute() {
+        return Err(CliError::Config(
+            "saving credentials requires an absolute HOME".into(),
+        ));
+    }
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())

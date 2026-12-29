@@ -1,4 +1,4 @@
-//! 交互式配置编辑器浮窗 (`/settings` / `/config edit`)：实时切换并保存至 `~/.medal/config.toml`。
+//! 交互式配置编辑器浮窗 (`/settings` / `/config edit`)：实时切换并保存至当前配置文件。
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use medal_core::CacheTtl;
@@ -30,6 +30,8 @@ pub struct SettingsSnapshot {
     pub cache_ttl: CacheTtl,
     /// 是否启用 OS 沙箱。
     pub sandbox_enabled: bool,
+    /// 启动选项是否锁定了沙箱开关。
+    pub sandbox_locked: bool,
     /// 是否处于 `--sandbox read-only` 锁定状态。
     pub read_only: bool,
     /// 是否自动发现项目记忆文件。
@@ -46,7 +48,7 @@ pub struct SettingsSnapshot {
     pub has_project_config: bool,
     /// 当前会话是否已信任 `.medal.toml`。
     pub trust_project_config: bool,
-    /// 全局配置文件路径展示。
+    /// 设置写入的配置文件路径。
     pub config_path: String,
     /// 当前模型凭据来源摘要。
     pub api_key_summary: String,
@@ -316,8 +318,8 @@ impl SettingsOverlayState {
                 update("cache_ttl", next.to_owned())
             }
             SettingItemKind::Sandbox => {
-                if self.snapshot.read_only {
-                    self.status_msg = Some(("locked by --sandbox read-only".to_owned(), true));
+                if self.snapshot.sandbox_locked {
+                    self.status_msg = Some(("sandbox locked by CLI options".to_owned(), true));
                     return (true, Vec::new());
                 }
                 update("sandbox", (!self.snapshot.sandbox_enabled).to_string())
@@ -361,7 +363,7 @@ impl SettingsOverlayState {
             area,
             buf,
             " Settings ",
-            Some((" ~/.medal/config.toml ", theme.dim)),
+            Some((&format!(" {} ", self.snapshot.config_path), theme.dim)),
             theme.border_focus,
             theme.brand,
         );
@@ -509,6 +511,16 @@ impl SettingsOverlayState {
         render_box_bottom_hints(area, buf, hints, theme.border_focus, theme);
     }
 
+    fn sandbox_label(&self) -> String {
+        if self.snapshot.read_only {
+            "on (read-only locked)".to_owned()
+        } else if self.snapshot.sandbox_locked {
+            format!("{} (CLI locked)", on_off(self.snapshot.sandbox_enabled))
+        } else {
+            on_off(self.snapshot.sandbox_enabled)
+        }
+    }
+
     fn row_label_and_value(
         &self,
         kind: SettingItemKind,
@@ -526,13 +538,6 @@ impl SettingsOverlayState {
             return (lbl, format!("[{draft}]"), false);
         }
 
-        let on_off = |flag: bool| {
-            if flag {
-                "on".to_owned()
-            } else {
-                "off".to_owned()
-            }
-        };
         match kind {
             SettingItemKind::Section(_) => ("", String::new(), false),
             SettingItemKind::ModelPicker => (
@@ -554,14 +559,11 @@ impl SettingsOverlayState {
                 format!("{:?}", self.snapshot.cache_ttl),
                 false,
             ),
-            SettingItemKind::Sandbox => {
-                let text = if self.snapshot.read_only {
-                    "on (read-only locked)".to_owned()
-                } else {
-                    on_off(self.snapshot.sandbox_enabled)
-                };
-                ("OS Process Sandbox", text, self.snapshot.read_only)
-            }
+            SettingItemKind::Sandbox => (
+                "OS Process Sandbox",
+                self.sandbox_label(),
+                self.snapshot.sandbox_locked,
+            ),
             SettingItemKind::ProjectMemory => (
                 "Auto Project Memory",
                 on_off(self.snapshot.load_project_memory),
@@ -616,6 +618,10 @@ impl SettingsOverlayState {
             }
         }
     }
+}
+
+fn on_off(flag: bool) -> String {
+    if flag { "on" } else { "off" }.to_owned()
 }
 
 fn cycle_choice<'a>(choices: &[&'a str], current: &str, forward: bool) -> &'a str {

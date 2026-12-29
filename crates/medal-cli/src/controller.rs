@@ -4,7 +4,7 @@
 //! Phase 1 的 `rustyline` REPL 与 Phase 2 规划的 `ratatui` 富终端 TUI 均只负责采集输入与渲染输出，
 //! 所有会话状态演进、模型重装与命令分派全部收口在本模块，保持交互界面可无痛演进。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use medal_core::{ModelSwitchSpec, RuntimeReconfigSpec, SessionState, SessionStore};
@@ -24,9 +24,9 @@ use crate::commands::{
     CommandAction, CommandExecContext, SlashCommandRegistry, discover_custom_commands,
 };
 use crate::config::{
-    ApiKeySource, CustomModelConfig, FileConfig, ResolvedConfig, default_global_config_path,
-    load_toml_file_lenient, parse_policy_mode, parse_thinking_spec,
-    resolve_model_override_with_auth, save_toml_file,
+    ApiKeySource, CustomModelConfig, FileConfig, ResolvedConfig, edit_config_field, load_toml_file,
+    load_toml_file_lenient, parse_policy_mode, parse_thinking_spec, resolve_live_target,
+    resolve_model_override_with_auth,
 };
 use crate::doctor::{StartupIssue, collect_diagnostics, execute_local_repair};
 use crate::editor::{CompletionSnapshot, SharedCompletionState};
@@ -131,7 +131,7 @@ impl SessionController {
         let policy_mode = cfg.policy_mode;
         let previous_non_plan_mode = (policy_mode != PolicyMode::Plan).then_some(policy_mode);
         let auth_path = default_auth_path(&cfg.medal_home);
-        let global_config_path = default_global_config_path();
+        let global_config_path = cfg.medal_home.join("config.toml");
 
         Self {
             wired,
@@ -323,8 +323,7 @@ impl SessionController {
         next_cfg.policy_mode = self.policy_mode;
         let provider = build_provider(&next_cfg)?;
         let sandbox = build_sandbox(&next_cfg)?;
-        let mut policy = build_policy_engine(&next_cfg);
-        policy.set_mode(self.policy_mode);
+        let policy = build_policy_engine(&next_cfg);
         let (registry, compactor) =
             build_coding_registry_and_compactor(&next_cfg, &provider, &sandbox, &policy).await?;
 
@@ -374,8 +373,7 @@ impl SessionController {
         next_cfg.policy_mode = self.policy_mode;
         let (provider, ready) = build_provider_for_interactive(&next_cfg)?;
         let sandbox = build_sandbox(&next_cfg)?;
-        let mut policy = build_policy_engine(&next_cfg);
-        policy.set_mode(self.policy_mode);
+        let policy = build_policy_engine(&next_cfg);
         let (registry, compactor) =
             build_coding_registry_and_compactor(&next_cfg, &provider, &sandbox, &policy).await?;
 
@@ -413,12 +411,18 @@ impl SessionController {
     }
 
     /// 无感热重载底层运行时（凭据、自定义网关、沙箱、Token 上限、步数等）；若模型未变则不污染 DAG。
-    pub async fn reconfigure_live(&mut self, mut next_cfg: ResolvedConfig) -> Result<(), CliError> {
-        next_cfg.policy_mode = self.policy_mode;
+    pub async fn reconfigure_live(&mut self, next_cfg: ResolvedConfig) -> Result<(), CliError> {
+        if self
+            .cfg
+            .security
+            .sandbox
+            .is_some_and(|locked| locked != next_cfg.sandbox_enabled)
+        {
+            return Err(CliError::Config("sandbox is locked by CLI options".into()));
+        }
         let (provider, ready) = build_provider_for_interactive(&next_cfg)?;
         let sandbox = build_sandbox(&next_cfg)?;
-        let mut policy = build_policy_engine(&next_cfg);
-        policy.set_mode(self.policy_mode);
+        let policy = build_policy_engine(&next_cfg);
         let (registry, compactor) =
             build_coding_registry_and_compactor(&next_cfg, &provider, &sandbox, &policy).await?;
 
@@ -439,10 +443,26 @@ impl SessionController {
             })
             .await?;
 
+        self.policy_mode = next_cfg.policy_mode;
         self.cfg = next_cfg;
         self.provider_ready = ready;
         self.refresh_completion_snapshot();
         Ok(())
+    }
+
+    fn auth_for_edit(&self) -> Result<AuthStore, CliError> {
+        if !self.auth_path.is_absolute() {
+            return Err(CliError::Config(
+                "editing credentials requires an absolute HOME".into(),
+            ));
+        }
+        let (store, error) = load_auth_store_lenient(&self.auth_path);
+        if let Some(error) = error {
+            return Err(CliError::Config(format!(
+                "cannot edit auth.json: {error}; run /doctor fix first"
+            )));
+        }
+        Ok(store)
     }
 
     /// 保存提供商密钥或自定义网关至 `~/.medal/auth.json`（`0600`）并热重载当前会话运行时。
@@ -474,25 +494,11 @@ impl SessionController {
             ));
         }
 
-        let cleaned_key = api_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let final_key = match cleaned_key {
-            Some(k) => k,
-            None => {
-                if let Some(existing) = self.auth_store.get(&pid) {
-                    existing.key().to_owned()
-                } else if is_custom && cleaned_url.is_some() {
-                    String::new()
-                } else {
-                    return Err(CliError::Parse("API key must not be empty".to_owned()));
-                }
-            }
-        };
+        let mut auth = self.auth_for_edit()?;
+        let final_key =
+            auth.key_for_update(&pid, api_key.as_deref(), cleaned_url.as_deref(), is_custom)?;
 
-        self.auth_store.insert(
+        auth.insert(
             &pid,
             StoredCredential::ApiKey {
                 key: final_key,
@@ -500,7 +506,8 @@ impl SessionController {
                 protocol,
             },
         );
-        save_auth_store(&self.auth_path, &self.auth_store)?;
+        save_auth_store(&self.auth_path, &auth)?;
+        self.auth_store = auth;
         self.startup_issues
             .retain(|i| !matches!(i, StartupIssue::InvalidAuthFile { .. }));
 
@@ -521,13 +528,20 @@ impl SessionController {
                 None
             }
         });
-        let spec = target_model.as_deref().unwrap_or(&self.cfg.model_id);
+        let (provider, spec) = target_model.as_deref().map_or(
+            (
+                self.cfg.catalog_entry.provider_id.as_str(),
+                self.cfg.catalog_entry.model_id.as_str(),
+            ),
+            |id| (pid.as_str(), id),
+        );
         let preserved_effort = self.cfg.thinking.effort;
-        let mut next_cfg = resolve_model_override_with_auth(
+        let mut next_cfg = resolve_live_target(
             &self.cfg,
             self.global_cfg.as_ref(),
             self.project_cfg.as_ref(),
             &self.catalog,
+            Some(provider),
             spec,
             preserved_effort,
             &self.auth_store,
@@ -544,6 +558,44 @@ impl SessionController {
         ))
     }
 
+    pub(crate) fn settings_path(&self) -> &Path {
+        self.cfg
+            .explicit_config_path
+            .as_deref()
+            .unwrap_or(&self.global_config_path)
+    }
+
+    fn config_for_edit(&self) -> Result<FileConfig, CliError> {
+        if self.cfg.explicit_config_path.is_none() && !self.global_config_path.is_absolute() {
+            return Err(CliError::Config(
+                "editing global settings requires an absolute HOME".into(),
+            ));
+        }
+        match load_toml_file(self.settings_path())? {
+            Some(config) => Ok(config),
+            None if self.cfg.explicit_config_path.is_some() => Err(CliError::Config(format!(
+                "explicit config '{}' is missing",
+                self.settings_path().display()
+            ))),
+            None => Ok(FileConfig::default()),
+        }
+    }
+
+    fn save_setting(
+        &mut self,
+        key: &str,
+        model_id: Option<&str>,
+        cfg: &FileConfig,
+    ) -> Result<(), CliError> {
+        let saved = edit_config_field(self.settings_path(), key, model_id, cfg)?;
+        if self.cfg.explicit_config_path.is_some() {
+            self.project_cfg = Some(saved);
+        } else {
+            self.global_cfg = Some(saved);
+        }
+        Ok(())
+    }
+
     fn register_custom_model(
         &mut self,
         provider_id: &str,
@@ -551,7 +603,7 @@ impl SessionController {
         base_url: Option<&str>,
         protocol: Option<WireProtocol>,
     ) -> Result<(), CliError> {
-        let mut glob = self.global_cfg.clone().unwrap_or_default();
+        let mut glob = self.config_for_edit()?;
         let proto = protocol.unwrap_or(WireProtocol::OpenAiChat);
         glob.models.insert(
             model_id.to_owned(),
@@ -564,15 +616,7 @@ impl SessionController {
                 ..CustomModelConfig::default()
             },
         );
-        if self.global_config_path.is_file() {
-            let (_, err) = load_toml_file_lenient(&self.global_config_path);
-            if err.is_none() {
-                save_toml_file(&self.global_config_path, &glob)?;
-            }
-        } else {
-            save_toml_file(&self.global_config_path, &glob)?;
-        }
-        self.global_cfg = Some(glob);
+        self.save_setting("models", Some(model_id), &glob)?;
         self.catalog.insert(CatalogModelEntry {
             provider_id: provider_id.to_owned(),
             model_id: model_id.to_owned(),
@@ -592,19 +636,22 @@ impl SessionController {
     /// 移除指定提供商在 `~/.medal/auth.json` 中的凭据并热更新运行时。
     pub async fn remove_provider_auth(&mut self, provider_id: &str) -> Result<bool, CliError> {
         let pid = normalize_provider_id(provider_id);
-        let removed = self.auth_store.remove(&pid);
+        let mut auth = self.auth_for_edit()?;
+        let removed = auth.remove(&pid);
         if !removed {
             return Ok(false);
         }
-        save_auth_store(&self.auth_path, &self.auth_store)?;
+        save_auth_store(&self.auth_path, &auth)?;
+        self.auth_store = auth;
 
         let preserved_effort = self.cfg.thinking.effort;
-        let mut next_cfg = resolve_model_override_with_auth(
+        let mut next_cfg = resolve_live_target(
             &self.cfg,
             self.global_cfg.as_ref(),
             self.project_cfg.as_ref(),
             &self.catalog,
-            &self.cfg.model_id,
+            Some(&self.cfg.catalog_entry.provider_id),
+            &self.cfg.catalog_entry.model_id,
             preserved_effort,
             &self.auth_store,
             |k| std::env::var(k).ok(),
@@ -616,7 +663,7 @@ impl SessionController {
         Ok(true)
     }
 
-    /// 修改单条设置项并持久化到 `~/.medal/config.toml`，同时实时同步到运行时。
+    /// 修改单条设置项并持久化到 `--config` 指定文件或全局配置，同时实时同步到运行时。
     pub async fn apply_and_save_setting<S: CommandSink>(
         &mut self,
         key: &str,
@@ -639,7 +686,7 @@ impl SessionController {
             )));
         }
 
-        let mut glob = self.global_cfg.clone().unwrap_or_default();
+        let mut glob = self.config_for_edit()?;
         let trimmed = value.trim();
         let msg = match key {
             "effort" => {
@@ -647,8 +694,7 @@ impl SessionController {
                 self.set_thinking_live(thinking, sink).await?;
                 let normalized = trimmed.to_ascii_lowercase();
                 glob.effort = Some(normalized.clone());
-                save_toml_file(&self.global_config_path, &glob)?;
-                self.global_cfg = Some(glob);
+                self.save_setting(key, None, &glob)?;
                 format!("Saved effort = {normalized}")
             }
             "policy_mode" => {
@@ -661,8 +707,7 @@ impl SessionController {
                 self.set_policy_mode_live(mode, sink).await?;
                 let normalized = trimmed.to_ascii_lowercase().replace('_', "-");
                 glob.policy_mode = Some(normalized.clone());
-                save_toml_file(&self.global_config_path, &glob)?;
-                self.global_cfg = Some(glob);
+                self.save_setting(key, None, &glob)?;
                 format!("Saved policy_mode = {normalized}")
             }
             "cache_ttl" => {
@@ -676,8 +721,7 @@ impl SessionController {
                     }
                 };
                 glob.cache_ttl = Some(ttl);
-                save_toml_file(&self.global_config_path, &glob)?;
-                self.global_cfg = Some(glob);
+                self.save_setting(key, None, &glob)?;
                 let mut next = self.cfg.clone();
                 next.cache_ttl = ttl;
                 self.reconfigure_live(next).await?;
@@ -694,15 +738,13 @@ impl SessionController {
                 next.sandbox_enabled = enabled;
                 self.reconfigure_live(next).await?;
                 glob.sandbox = Some(enabled);
-                save_toml_file(&self.global_config_path, &glob)?;
-                self.global_cfg = Some(glob);
+                self.save_setting(key, None, &glob)?;
                 format!("Saved sandbox = {enabled}")
             }
             "load_project_memory" => {
                 let enabled = parse_bool_setting(trimmed)?;
                 glob.load_project_memory = Some(enabled);
-                save_toml_file(&self.global_config_path, &glob)?;
-                self.global_cfg = Some(glob);
+                self.save_setting(key, None, &glob)?;
                 self.cfg.load_project_memory = enabled;
                 let count = self.reload_memory();
                 format!("Saved load_project_memory = {enabled} ({count} file(s))")
@@ -737,8 +779,7 @@ impl SessionController {
                 .unwrap_or(16_384);
                 let clamped = raw_val.clamp(128, cap_max_out.max(128));
                 glob.max_tokens = Some(clamped);
-                save_toml_file(&self.global_config_path, glob)?;
-                self.global_cfg = Some(glob.clone());
+                self.save_setting(key, None, glob)?;
                 let mut next = self.cfg.clone();
                 next.max_tokens = clamped;
                 self.reconfigure_live(next).await?;
@@ -750,8 +791,7 @@ impl SessionController {
                 })?;
                 let clamped = raw_val.clamp(1, 256);
                 glob.max_turn_steps = Some(clamped);
-                save_toml_file(&self.global_config_path, glob)?;
-                self.global_cfg = Some(glob.clone());
+                self.save_setting(key, None, glob)?;
                 let mut next = self.cfg.clone();
                 next.max_turn_steps = clamped;
                 self.reconfigure_live(next).await?;
@@ -768,15 +808,15 @@ impl SessionController {
                     ));
                 }
                 glob.base_url.clone_from(&new_url);
-                save_toml_file(&self.global_config_path, glob)?;
-                self.global_cfg = Some(glob.clone());
+                self.save_setting(key, None, glob)?;
                 let preserved_effort = self.cfg.thinking.effort;
-                let mut next = resolve_model_override_with_auth(
+                let mut next = resolve_live_target(
                     &self.cfg,
                     self.global_cfg.as_ref(),
                     self.project_cfg.as_ref(),
                     &self.catalog,
-                    &self.cfg.model_id,
+                    Some(&self.cfg.catalog_entry.provider_id),
+                    &self.cfg.catalog_entry.model_id,
                     preserved_effort,
                     &self.auth_store,
                     |k| std::env::var(k).ok(),
@@ -801,7 +841,12 @@ impl SessionController {
         trust_project: Option<bool>,
     ) -> Result<String, CliError> {
         let mut issues = Vec::new();
-        let (glob, glob_err) = load_toml_file_lenient(&self.global_config_path);
+        let (glob, glob_err) =
+            if self.cfg.explicit_config_path.is_none() && self.global_config_path.is_absolute() {
+                load_toml_file_lenient(&self.global_config_path)
+            } else {
+                (None, None)
+            };
         if let Some(err) = glob_err {
             issues.push(StartupIssue::InvalidGlobalConfig {
                 path: self.global_config_path.clone(),
@@ -815,7 +860,8 @@ impl SessionController {
                 error: err,
             });
         }
-        if self.cfg.cache_path.is_file()
+        if self.cfg.cache_path.is_absolute()
+            && self.cfg.cache_path.is_file()
             && std::fs::read_to_string(&self.cfg.cache_path)
                 .ok()
                 .and_then(|raw| ModelCatalog::from_models_dev_json(&raw).ok())
@@ -828,53 +874,60 @@ impl SessionController {
         }
 
         let next_trust = trust_project.unwrap_or(self.cfg.trust_project_config);
-        let proj_path = self.cfg.workspace_root.join(".medal.toml");
-        let next_proj = if next_trust {
-            let (p, p_err) = load_toml_file_lenient(&proj_path);
-            if let Some(err) = p_err {
-                return Err(CliError::Parse(err));
+        let next_proj = if self.cfg.explicit_config_path.is_some() {
+            if next_trust {
+                return Err(CliError::Config(
+                    "cannot trust workspace config with --config".into(),
+                ));
             }
-            p
+            Some(self.config_for_edit()?)
+        } else if next_trust {
+            load_toml_file(&self.cfg.workspace_root.join(".medal.toml"))?
         } else {
             None
         };
 
+        // 先构造并安装完整快照。若沙箱或配置校验失败，界面不能提前显示为已撤销信任。
+        let mut current = self.cfg.clone();
+        current.trust_project_config = next_trust;
+        let mut next_cfg = resolve_live_target(
+            &current,
+            glob.as_ref(),
+            next_proj.as_ref(),
+            &self.catalog,
+            Some(&current.catalog_entry.provider_id),
+            &current.catalog_entry.model_id,
+            current.thinking.effort,
+            &auth,
+            |k| std::env::var(k).ok(),
+        )?;
+        if current.thinking.mode == medal_core::ThinkingMode::Disabled {
+            next_cfg.thinking = ThinkingConfig::disabled();
+        }
+        let empty = FileConfig::default();
+        let g = glob.as_ref().unwrap_or(&empty);
+        let p = next_proj.as_ref().unwrap_or(&empty);
+        next_cfg.sandbox_enabled = current.security.sandbox_enabled(p, g);
+        let (mode, rules) = current.security.policy(p, g)?;
+        next_cfg.policy_rules = rules;
+        let trust_changed = next_trust != self.cfg.trust_project_config;
+        if trust_changed {
+            next_cfg.policy_mode = mode;
+        }
+        if let Some(ttl) = p.cache_ttl.or(g.cache_ttl) {
+            next_cfg.cache_ttl = ttl;
+        }
+        if let Some(steps) = p.max_turn_steps.or(g.max_turn_steps) {
+            next_cfg.max_turn_steps = steps.max(1);
+        }
+        self.reconfigure_live(next_cfg).await?;
+        if trust_changed {
+            self.previous_non_plan_mode = (mode != PolicyMode::Plan).then_some(mode);
+        }
         self.global_cfg = glob;
         self.project_cfg = next_proj;
         self.auth_store = auth;
         self.startup_issues = issues;
-        self.cfg.trust_project_config = next_trust;
-
-        let preserved_effort = self.cfg.thinking.effort;
-        let was_disabled = self.cfg.thinking.mode == medal_core::ThinkingMode::Disabled;
-        let mut next_cfg = resolve_model_override_with_auth(
-            &self.cfg,
-            self.global_cfg.as_ref(),
-            self.project_cfg.as_ref(),
-            &self.catalog,
-            &self.cfg.model_id,
-            preserved_effort,
-            &self.auth_store,
-            |k| std::env::var(k).ok(),
-        )?;
-        if was_disabled {
-            next_cfg.thinking = ThinkingConfig::disabled();
-        }
-        if let Some(ref g) = self.global_cfg {
-            if let Some(sb) = g.sandbox
-                && !self.cfg.read_only
-            {
-                next_cfg.sandbox_enabled = sb;
-            }
-            if let Some(ttl) = g.cache_ttl {
-                next_cfg.cache_ttl = ttl;
-            }
-            if let Some(steps) = g.max_turn_steps {
-                next_cfg.max_turn_steps = steps.max(1);
-            }
-        }
-
-        self.reconfigure_live(next_cfg).await?;
         let mem_count = self.reload_memory();
         Ok(format!(
             "reloaded config, auth, and {mem_count} memory file(s) (trust_project={next_trust})"
@@ -893,7 +946,7 @@ impl SessionController {
 
     /// 在 `/models sync` 完成后从磁盘缓存重新加载模型目录。
     pub fn reload_catalog_from_cache(&mut self) -> usize {
-        self.catalog = if self.cfg.cache_path.is_absolute() || self.cfg.cache_path.exists() {
+        self.catalog = if self.cfg.cache_path.is_absolute() {
             load_merged_catalog(&self.cfg.cache_path)
         } else {
             ModelCatalog::builtin()

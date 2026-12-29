@@ -197,6 +197,8 @@ pub struct ResolvedConfig {
     pub cli_base_url: Option<String>,
     /// 是否强制整个进程的代理只读。
     pub read_only: bool,
+    /// 热重载必须继续遵守本次启动的 CLI 安全选项。
+    pub(crate) security: SecurityOverrides,
     /// 最终覆盖或继承的 API Base URL。
     pub base_url: Option<String>,
     /// 从 `auth.json` 或环境变量加载的 API Key（推理执行前校验；只读子命令可为空）。
@@ -260,16 +262,57 @@ pub fn load_toml_file_lenient(path: &Path) -> (Option<FileConfig>, Option<String
 
 /// 以原子临时文件方式将 [`FileConfig`] 序列化并持久化为 TOML 配置文件。
 pub fn save_toml_file(path: &Path, cfg: &FileConfig) -> Result<(), CliError> {
-    use std::io::Write as _;
+    let body = toml::to_string_pretty(cfg)
+        .map_err(|err| CliError::Parse(format!("failed to serialize config TOML: {err}")))?;
+    write_toml(path, &body)
+}
 
+/// 仅替换被编辑的字段，保留用户注释、未知字段及其它模型。
+pub(crate) fn edit_config_field(
+    path: &Path,
+    key: &str,
+    model_id: Option<&str>,
+    cfg: &FileConfig,
+) -> Result<FileConfig, CliError> {
+    use toml_edit::DocumentMut;
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let mut doc = raw
+        .parse::<DocumentMut>()
+        .map_err(|e| CliError::Parse(e.to_string()))?;
+    let updated = toml::to_string(cfg)
+        .map_err(|e| CliError::Parse(e.to_string()))?
+        .parse::<DocumentMut>()
+        .map_err(|e| CliError::Parse(e.to_string()))?;
+    if let Some(id) = model_id {
+        if !doc.contains_key(key) {
+            doc[key] = toml_edit::Item::Table(toml_edit::Table::new());
+        }
+        let table = doc[key]
+            .as_table_like_mut()
+            .ok_or_else(|| CliError::Parse("expected a models table".into()))?;
+        table.insert(id, updated[key][id].clone());
+    } else if let Some(value) = updated.get(key) {
+        doc[key] = value.clone();
+    } else {
+        doc.remove(key);
+    }
+    let body = doc.to_string();
+    let parsed = toml::from_str(&body).map_err(|e| CliError::Parse(e.to_string()))?;
+    write_toml(path, &body)?;
+    Ok(parsed)
+}
+
+fn write_toml(path: &Path, body: &str) -> Result<(), CliError> {
+    use std::io::Write as _;
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
-
-    let body = toml::to_string_pretty(cfg)
-        .map_err(|err| CliError::Parse(format!("failed to serialize config TOML: {err}")))?;
     let mut tmp = NamedTempFile::new_in(parent)?;
     tmp.write_all(body.as_bytes())?;
     tmp.as_file().sync_all()?;
@@ -412,7 +455,8 @@ pub fn resolve_config_with_auth(
     let budget = catalog_entry.recommended_budget();
     let thinking = resolve_thinking_config(cli, &proj, &glob, &catalog_entry)?;
     let cache_ttl = proj.cache_ttl.or(glob.cache_ttl).unwrap_or_default();
-    let (policy_mode, policy_rules) = resolve_policy_mode_and_rules(cli, &proj, &glob)?;
+    let security = SecurityOverrides::from_cli(cli);
+    let (policy_mode, policy_rules) = security.policy(&proj, &glob)?;
 
     let (
         load_project_memory,
@@ -441,7 +485,7 @@ pub fn resolve_config_with_auth(
         .or(glob.max_turn_steps)
         .unwrap_or(32)
         .max(1);
-    let sandbox_enabled = resolve_sandbox_enabled(cli, &proj, &glob);
+    let sandbox_enabled = security.sandbox_enabled(&proj, &glob);
 
     Ok(ResolvedConfig {
         workspace_root,
@@ -459,6 +503,7 @@ pub fn resolve_config_with_auth(
         trust_project_config: cli.trust_project_config,
         cli_base_url: cli.base_url.clone(),
         read_only: matches!(cli.sandbox, Some(SandboxModeArg::ReadOnly)),
+        security,
         ephemeral: cli.ephemeral,
         load_project_memory,
         memory_files,
@@ -643,6 +688,32 @@ pub fn resolve_model_override_with_auth(
     auth: &AuthStore,
     env_lookup: impl Fn(&str) -> Option<String>,
 ) -> Result<ResolvedConfig, CliError> {
+    resolve_live_target(
+        current,
+        global_cfg,
+        project_cfg,
+        catalog,
+        None,
+        target_spec,
+        explicit_effort,
+        auth,
+        env_lookup,
+    )
+}
+
+/// 切换模型时可由目录推断提供商。只更新凭据或设置时必须精确匹配当前提供商。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_live_target(
+    current: &ResolvedConfig,
+    global_cfg: Option<&FileConfig>,
+    project_cfg: Option<&FileConfig>,
+    catalog: &ModelCatalog,
+    provider: Option<&str>,
+    target_spec: &str,
+    explicit_effort: Option<ReasoningEffort>,
+    auth: &AuthStore,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Result<ResolvedConfig, CliError> {
     let trimmed = target_spec.trim();
     if trimmed.is_empty() {
         return Err(CliError::Parse("model id must not be empty".to_owned()));
@@ -656,9 +727,9 @@ pub fn resolve_model_override_with_auth(
 
     // 优先查合并目录与自定义模型表；`ModelCatalog::lookup` 本身已支持 `<provider>/<model>`，
     // 未收录的带斜杠模型名（如 `workbuddy-ai/deepseek-v4.1-flash`）会原样保留到 `entry.model_id`。
-    let resolved_from_catalog = catalog.lookup(None, trimmed);
+    let resolved_from_catalog = catalog.lookup(provider, trimmed);
     let lookup_id = resolved_from_catalog.map_or(trimmed, |e| e.model_id.as_str());
-    let provider_hint = resolved_from_catalog.map(|e| e.provider_id.as_str());
+    let provider_hint = provider.or_else(|| resolved_from_catalog.map(|e| e.provider_id.as_str()));
 
     let custom_model = proj
         .models
@@ -754,45 +825,57 @@ pub fn resolve_model_override_with_auth(
     Ok(next)
 }
 
-fn resolve_sandbox_enabled(cli: &Cli, proj: &FileConfig, glob: &FileConfig) -> bool {
-    if cli.no_sandbox || matches!(cli.sandbox, Some(SandboxModeArg::DangerFullAccess)) {
-        return false;
-    }
-    if cli.full_auto
-        || matches!(
-            cli.sandbox,
-            Some(SandboxModeArg::WorkspaceWrite | SandboxModeArg::ReadOnly)
-        )
-    {
-        return true;
-    }
-    proj.sandbox.or(glob.sandbox).unwrap_or(true)
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SecurityOverrides {
+    pub(crate) sandbox: Option<bool>,
+    mode: Option<PolicyMode>,
 }
 
-fn resolve_policy_mode_and_rules(
-    cli: &Cli,
-    proj: &FileConfig,
-    glob: &FileConfig,
-) -> Result<(PolicyMode, Vec<PolicyRule>), CliError> {
-    let policy_mode = if matches!(cli.sandbox, Some(SandboxModeArg::ReadOnly)) {
-        PolicyMode::Plan
-    } else if cli.dangerously_skip_permissions {
-        PolicyMode::DangerouslyBypassAll
-    } else if let Some(cli_mode) = cli.mode {
-        cli_mode.into()
-    } else if cli.full_auto {
-        PolicyMode::BypassApprovals
-    } else if let Some(raw) = proj.policy_mode.as_deref() {
-        parse_policy_mode(raw)?
-    } else if let Some(raw) = glob.policy_mode.as_deref() {
-        parse_policy_mode(raw)?
-    } else {
-        PolicyMode::Standard
-    };
+impl SecurityOverrides {
+    fn from_cli(cli: &Cli) -> Self {
+        let sandbox =
+            if cli.no_sandbox || matches!(cli.sandbox, Some(SandboxModeArg::DangerFullAccess)) {
+                Some(false)
+            } else if cli.full_auto || cli.sandbox.is_some() {
+                Some(true)
+            } else {
+                None
+            };
+        let mode = if matches!(cli.sandbox, Some(SandboxModeArg::ReadOnly)) {
+            Some(PolicyMode::Plan)
+        } else if cli.dangerously_skip_permissions {
+            Some(PolicyMode::DangerouslyBypassAll)
+        } else {
+            cli.mode
+                .map(Into::into)
+                .or_else(|| cli.full_auto.then_some(PolicyMode::BypassApprovals))
+        };
+        Self { sandbox, mode }
+    }
 
-    let mut rules = glob.policy_rules.clone();
-    rules.extend(proj.policy_rules.iter().cloned());
-    Ok((policy_mode, rules))
+    pub(crate) fn sandbox_enabled(self, proj: &FileConfig, glob: &FileConfig) -> bool {
+        self.sandbox
+            .or(proj.sandbox)
+            .or(glob.sandbox)
+            .unwrap_or(true)
+    }
+
+    pub(crate) fn policy(
+        self,
+        proj: &FileConfig,
+        glob: &FileConfig,
+    ) -> Result<(PolicyMode, Vec<PolicyRule>), CliError> {
+        let mode = if let Some(mode) = self.mode {
+            mode
+        } else if let Some(raw) = proj.policy_mode.as_deref().or(glob.policy_mode.as_deref()) {
+            parse_policy_mode(raw)?
+        } else {
+            PolicyMode::Standard
+        };
+        let mut rules = glob.policy_rules.clone();
+        rules.extend(proj.policy_rules.iter().cloned());
+        Ok((mode, rules))
+    }
 }
 
 fn build_effective_catalog_entry(
@@ -1169,6 +1252,11 @@ mod tests {
         .unwrap();
         assert!(resolved.sandbox_enabled);
         assert_eq!(resolved.policy_mode, PolicyMode::BypassApprovals);
+        let disable = FileConfig {
+            sandbox: Some(false),
+            ..FileConfig::default()
+        };
+        assert!(resolved.security.sandbox_enabled(&disable, &disable));
 
         let ro_cli = Cli::parse_from(["medal", "--sandbox", "read-only"]);
         let ro_resolved =
