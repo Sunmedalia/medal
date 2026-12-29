@@ -230,6 +230,9 @@ enum ActorMessage {
     Snapshot {
         reply: oneshot::Sender<Result<SessionSnapshot, CoreError>>,
     },
+    ActiveBranch {
+        reply: oneshot::Sender<Result<Vec<SessionEntry>, CoreError>>,
+    },
 }
 
 impl fmt::Debug for SessionHandle {
@@ -339,6 +342,20 @@ impl SessionHandle {
             })?;
         rx.await.map_err(|_| CoreError::Config {
             message: "session runtime terminated before returning snapshot".to_owned(),
+        })?
+    }
+
+    /// 返回当前活跃分支从根节点到 `HEAD` 的正序持久化条目列表（用于 TUI 会话重放）。
+    pub async fn active_branch(&self) -> Result<Vec<SessionEntry>, CoreError> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ActorMessage::ActiveBranch { reply: tx })
+            .await
+            .map_err(|_| CoreError::Config {
+                message: "session runtime channel is closed".to_owned(),
+            })?;
+        rx.await.map_err(|_| CoreError::Config {
+            message: "session runtime terminated before returning active branch".to_owned(),
         })?
     }
 
@@ -581,6 +598,18 @@ impl SessionActor {
                         }
                         Some(ActorMessage::Snapshot { reply }) => {
                             let res = self.build_snapshot().await;
+                            let _ = reply.send(res);
+                        }
+                        Some(ActorMessage::ActiveBranch { reply }) => {
+                            let res = self
+                                .journal
+                                .with_state(|state| {
+                                    state
+                                        .active_branch()
+                                        .map(|branch| branch.into_iter().cloned().collect())
+                                        .map_err(CoreError::State)
+                                })
+                                .await;
                             let _ = reply.send(res);
                         }
                     }

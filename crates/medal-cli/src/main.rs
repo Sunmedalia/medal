@@ -1,11 +1,83 @@
 //! `medal` 二进制终端入口：初始化异步运行时、日志过滤器并委派 [`medal_cli::run_cli`]。
 
-use std::io;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
 
 use clap::Parser;
+use medal_cli::catalog_cache::default_medal_home;
 use medal_cli::cli::Cli;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::fmt::MakeWriter;
+
+#[derive(Clone)]
+enum LogTarget {
+    Stderr,
+    File(Arc<Mutex<File>>),
+    Sink,
+}
+
+enum LogGuard {
+    Stderr(io::Stderr),
+    File(Arc<Mutex<File>>),
+    Sink,
+}
+
+impl Write for LogGuard {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Stderr(err) => err.write(buf),
+            Self::File(file) => match file.lock() {
+                Ok(mut f) => f.write(buf),
+                Err(_) => Ok(buf.len()),
+            },
+            Self::Sink => Ok(buf.len()),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Stderr(err) => err.flush(),
+            Self::File(file) => match file.lock() {
+                Ok(mut f) => f.flush(),
+                Err(_) => Ok(()),
+            },
+            Self::Sink => Ok(()),
+        }
+    }
+}
+
+impl<'a> MakeWriter<'a> for LogTarget {
+    type Writer = LogGuard;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        match self {
+            Self::Stderr => LogGuard::Stderr(io::stderr()),
+            Self::File(f) => LogGuard::File(Arc::clone(f)),
+            Self::Sink => LogGuard::Sink,
+        }
+    }
+}
+
+fn select_log_target(cli: &Cli) -> LogTarget {
+    if !cli.will_use_tui() {
+        return LogTarget::Stderr;
+    }
+    if cli.ephemeral {
+        return LogTarget::Sink;
+    }
+    let log_path = default_medal_home().join("logs").join("tui.log");
+    if let Some(parent) = log_path.parent()
+        && std::fs::create_dir_all(parent).is_err()
+    {
+        return LogTarget::Sink;
+    }
+    match OpenOptions::new().create(true).append(true).open(&log_path) {
+        Ok(file) => LogTarget::File(Arc::new(Mutex::new(file))),
+        Err(_) => LogTarget::Sink,
+    }
+}
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -13,9 +85,11 @@ async fn main() -> ExitCode {
 
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new(cli.log_level.as_str()));
+    let target = select_log_target(&cli);
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
-        .with_writer(io::stderr)
+        .with_writer(target)
+        .with_ansi(!cli.will_use_tui())
         .try_init();
 
     match medal_cli::run_cli(cli).await {

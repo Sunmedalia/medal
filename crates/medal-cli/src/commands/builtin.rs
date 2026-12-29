@@ -1,7 +1,6 @@
 //! 25 个对标 Claude Code & Codex CLI 的内建斜杠命令实现及共享诊断/审查助手。
 
 use std::fmt::Write as _;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
 use std::time::Duration;
@@ -18,7 +17,7 @@ use crate::commands::{
 };
 use crate::config::{ResolvedConfig, parse_policy_mode, parse_thinking_spec};
 use crate::error::CliError;
-use crate::render::{TerminalRenderer, format_policy_mode};
+use crate::render::{CommandSink, format_policy_mode};
 use crate::wiring::{build_policy_engine, resolve_entry_id_prefix, resolve_session_id_prefix};
 
 const MAX_DIFF_PREVIEW_LINES: usize = 200;
@@ -277,10 +276,10 @@ fn meta(
 }
 
 /// 分派执行内建斜杠命令。
-pub async fn execute_builtin<W: Write>(
+pub async fn execute_builtin<S: CommandSink>(
     name: &str,
     args: &str,
-    ctx: &mut CommandExecContext<'_, W>,
+    ctx: &mut CommandExecContext<'_, S>,
 ) -> Result<CommandAction, CliError> {
     let trimmed_opt = (!args.trim().is_empty()).then(|| args.trim().to_owned());
 
@@ -373,9 +372,9 @@ pub async fn execute_builtin<W: Write>(
     }
 }
 
-async fn handle_resume_cmd<W: Write>(
+async fn handle_resume_cmd<S: CommandSink>(
     arg: Option<&str>,
-    ctx: &mut CommandExecContext<'_, W>,
+    ctx: &mut CommandExecContext<'_, S>,
 ) -> Result<CommandAction, CliError> {
     if ctx.cfg.ephemeral {
         ctx.renderer
@@ -418,9 +417,9 @@ async fn handle_resume_cmd<W: Write>(
     })
 }
 
-async fn handle_sessions_cmd<W: Write>(
+async fn handle_sessions_cmd<S: CommandSink>(
     arg: Option<&str>,
-    ctx: &mut CommandExecContext<'_, W>,
+    ctx: &mut CommandExecContext<'_, S>,
 ) -> Result<(), CliError> {
     let store = JsonlSessionStore::new(&ctx.cfg.session_dir);
     let metas = store.list_sessions().await?;
@@ -464,8 +463,8 @@ async fn handle_sessions_cmd<W: Write>(
 }
 
 // /rewind 和 /fork 只移动运行时 HEAD，下一次写入前磁盘末条仍属于旧分支。
-async fn active_session_state<W: Write>(
-    ctx: &CommandExecContext<'_, W>,
+async fn active_session_state<S: CommandSink>(
+    ctx: &CommandExecContext<'_, S>,
 ) -> Result<SessionState, CliError> {
     let head = ctx.handle.snapshot().await?.head_entry_id;
     let entries = JsonlSessionStore::new(&ctx.cfg.session_dir)
@@ -478,9 +477,9 @@ async fn active_session_state<W: Write>(
     Ok(state)
 }
 
-async fn handle_fork_cmd<W: Write>(
+async fn handle_fork_cmd<S: CommandSink>(
     arg: Option<&str>,
-    ctx: &mut CommandExecContext<'_, W>,
+    ctx: &mut CommandExecContext<'_, S>,
 ) -> Result<(), CliError> {
     let Some(query) = arg else {
         let snap = ctx.handle.snapshot().await?;
@@ -519,9 +518,9 @@ async fn handle_fork_cmd<W: Write>(
     Ok(())
 }
 
-async fn handle_rewind_cmd<W: Write>(
+async fn handle_rewind_cmd<S: CommandSink>(
     arg: Option<&str>,
-    ctx: &mut CommandExecContext<'_, W>,
+    ctx: &mut CommandExecContext<'_, S>,
 ) -> Result<(), CliError> {
     let snap = ctx.handle.snapshot().await?;
     if snap.rewind_points.is_empty() {
@@ -591,9 +590,9 @@ async fn handle_rewind_cmd<W: Write>(
     Ok(())
 }
 
-async fn handle_rename_cmd<W: Write>(
+async fn handle_rename_cmd<S: CommandSink>(
     arg: Option<&str>,
-    ctx: &mut CommandExecContext<'_, W>,
+    ctx: &mut CommandExecContext<'_, S>,
 ) -> Result<(), CliError> {
     let Some(title) = arg else {
         let snap = ctx.handle.snapshot().await?;
@@ -612,9 +611,9 @@ async fn handle_rename_cmd<W: Write>(
     Ok(())
 }
 
-async fn handle_export_cmd<W: Write>(
+async fn handle_export_cmd<S: CommandSink>(
     arg: Option<&str>,
-    ctx: &mut CommandExecContext<'_, W>,
+    ctx: &mut CommandExecContext<'_, S>,
 ) -> Result<(), CliError> {
     if ctx.cfg.ephemeral {
         ctx.renderer
@@ -733,9 +732,9 @@ fn append_blocks_markdown(out: &mut String, blocks: &[ContentBlock]) {
     }
 }
 
-async fn handle_model_cmd<W: Write>(
+async fn handle_model_cmd<S: CommandSink>(
     arg: Option<&str>,
-    ctx: &mut CommandExecContext<'_, W>,
+    ctx: &mut CommandExecContext<'_, S>,
 ) -> Result<CommandAction, CliError> {
     let Some(spec) = arg else {
         let snap = ctx.handle.snapshot().await?;
@@ -763,9 +762,9 @@ async fn handle_model_cmd<W: Write>(
     })
 }
 
-async fn handle_effort_cmd<W: Write>(
+async fn handle_effort_cmd<S: CommandSink>(
     arg: Option<&str>,
-    ctx: &mut CommandExecContext<'_, W>,
+    ctx: &mut CommandExecContext<'_, S>,
 ) -> Result<(), CliError> {
     let Some(raw) = arg else {
         let snap = ctx.handle.snapshot().await?;
@@ -789,9 +788,9 @@ async fn handle_effort_cmd<W: Write>(
     Ok(())
 }
 
-async fn handle_mode_cmd<W: Write>(
+async fn handle_mode_cmd<S: CommandSink>(
     arg: Option<&str>,
-    ctx: &mut CommandExecContext<'_, W>,
+    ctx: &mut CommandExecContext<'_, S>,
 ) -> Result<(), CliError> {
     let Some(raw) = arg else {
         ctx.renderer.write_notice(&format!(
@@ -804,9 +803,9 @@ async fn handle_mode_cmd<W: Write>(
     apply_policy_mode(target, ctx).await
 }
 
-async fn handle_plan_cmd<W: Write>(
+async fn handle_plan_cmd<S: CommandSink>(
     arg: Option<&str>,
-    ctx: &mut CommandExecContext<'_, W>,
+    ctx: &mut CommandExecContext<'_, S>,
 ) -> Result<CommandAction, CliError> {
     match arg {
         Some(a) if matches!(a.to_ascii_lowercase().as_str(), "off" | "exit" | "done") => {
@@ -847,9 +846,9 @@ async fn handle_plan_cmd<W: Write>(
     }
 }
 
-async fn apply_policy_mode<W: Write>(
+async fn apply_policy_mode<S: CommandSink>(
     target: PolicyMode,
-    ctx: &mut CommandExecContext<'_, W>,
+    ctx: &mut CommandExecContext<'_, S>,
 ) -> Result<(), CliError> {
     if ctx.cfg.read_only && target != PolicyMode::Plan {
         return Err(CliError::Config(
@@ -874,9 +873,9 @@ async fn apply_policy_mode<W: Write>(
     Ok(())
 }
 
-async fn handle_permissions_cmd<W: Write>(
+async fn handle_permissions_cmd<S: CommandSink>(
     arg: Option<&str>,
-    ctx: &mut CommandExecContext<'_, W>,
+    ctx: &mut CommandExecContext<'_, S>,
 ) -> Result<(), CliError> {
     if let Some(sub) = arg
         && matches!(sub.to_ascii_lowercase().as_str(), "reset" | "clear")
@@ -918,9 +917,9 @@ async fn handle_permissions_cmd<W: Write>(
     Ok(())
 }
 
-async fn handle_compact_cmd<W: Write>(
+async fn handle_compact_cmd<S: CommandSink>(
     focus: Option<String>,
-    ctx: &mut CommandExecContext<'_, W>,
+    ctx: &mut CommandExecContext<'_, S>,
 ) -> Result<(), CliError> {
     ctx.handle.compact(focus).await?;
     let ack = drain_control_ack(ctx.events, ctx.renderer, |evt| match evt {
@@ -942,12 +941,16 @@ async fn handle_compact_cmd<W: Write>(
     Ok(())
 }
 
-async fn handle_context_cmd<W: Write>(ctx: &mut CommandExecContext<'_, W>) -> Result<(), CliError> {
+async fn handle_context_cmd<S: CommandSink>(
+    ctx: &mut CommandExecContext<'_, S>,
+) -> Result<(), CliError> {
     let snap = ctx.handle.snapshot().await?;
     ctx.renderer.render_context_breakdown(&snap.context)
 }
 
-async fn handle_cost_cmd<W: Write>(ctx: &mut CommandExecContext<'_, W>) -> Result<(), CliError> {
+async fn handle_cost_cmd<S: CommandSink>(
+    ctx: &mut CommandExecContext<'_, S>,
+) -> Result<(), CliError> {
     let snap = ctx.handle.snapshot().await?;
     let u = snap.cumulative_usage;
     let total_in = u.total_input_tokens();
@@ -982,7 +985,9 @@ async fn handle_cost_cmd<W: Write>(ctx: &mut CommandExecContext<'_, W>) -> Resul
     Ok(())
 }
 
-async fn handle_status_cmd<W: Write>(ctx: &mut CommandExecContext<'_, W>) -> Result<(), CliError> {
+async fn handle_status_cmd<S: CommandSink>(
+    ctx: &mut CommandExecContext<'_, S>,
+) -> Result<(), CliError> {
     let snap = ctx.handle.snapshot().await?;
     let usage = snap.cumulative_usage;
     let cost_str = ctx.renderer.pricing().map_or_else(String::new, |p| {
@@ -1010,9 +1015,9 @@ async fn handle_status_cmd<W: Write>(ctx: &mut CommandExecContext<'_, W>) -> Res
     ))
 }
 
-fn handle_diff_cmd<W: Write>(
+fn handle_diff_cmd<S: CommandSink>(
     arg: Option<&str>,
-    ctx: &mut CommandExecContext<'_, W>,
+    ctx: &mut CommandExecContext<'_, S>,
 ) -> Result<(), CliError> {
     let ws = &ctx.cfg.workspace_root;
     let status = run_git_capture(ws, &["status", "--short"])?;
@@ -1055,9 +1060,9 @@ fn handle_diff_cmd<W: Write>(
     ctx.renderer.write_plain(out.trim_end())
 }
 
-fn handle_review_cmd<W: Write>(
+fn handle_review_cmd<S: CommandSink>(
     raw_args: &str,
-    ctx: &mut CommandExecContext<'_, W>,
+    ctx: &mut CommandExecContext<'_, S>,
 ) -> Result<CommandAction, CliError> {
     let mut uncommitted = false;
     let mut base: Option<String> = None;
@@ -1186,7 +1191,10 @@ pub fn prepare_review_prompt(
     Ok(prompt)
 }
 
-fn handle_init_cmd<W: Write>(arg: Option<&str>, ctx: &CommandExecContext<'_, W>) -> CommandAction {
+fn handle_init_cmd<S: CommandSink>(
+    arg: Option<&str>,
+    ctx: &CommandExecContext<'_, S>,
+) -> CommandAction {
     let target_name = match arg {
         Some(a) if a.eq_ignore_ascii_case("MEDAL.md") => "MEDAL.md",
         _ => "AGENTS.md",
@@ -1209,9 +1217,9 @@ fn handle_init_cmd<W: Write>(arg: Option<&str>, ctx: &CommandExecContext<'_, W>)
     }
 }
 
-fn handle_memory_cmd<W: Write>(
+fn handle_memory_cmd<S: CommandSink>(
     arg: Option<&str>,
-    ctx: &mut CommandExecContext<'_, W>,
+    ctx: &mut CommandExecContext<'_, S>,
 ) -> Result<CommandAction, CliError> {
     if let Some(sub) = arg
         && sub.eq_ignore_ascii_case("reload")
@@ -1242,7 +1250,9 @@ fn handle_memory_cmd<W: Write>(
     Ok(CommandAction::Continue)
 }
 
-async fn handle_tools_cmd<W: Write>(ctx: &mut CommandExecContext<'_, W>) -> Result<(), CliError> {
+async fn handle_tools_cmd<S: CommandSink>(
+    ctx: &mut CommandExecContext<'_, S>,
+) -> Result<(), CliError> {
     let snap = ctx.handle.snapshot().await?;
     let mut engine = build_policy_engine(ctx.cfg);
     engine.set_mode(snap.policy_mode);
@@ -1284,9 +1294,9 @@ async fn handle_tools_cmd<W: Write>(ctx: &mut CommandExecContext<'_, W>) -> Resu
     Ok(())
 }
 
-fn handle_help_cmd<W: Write>(
+fn handle_help_cmd<S: CommandSink>(
     arg: Option<&str>,
-    ctx: &mut CommandExecContext<'_, W>,
+    ctx: &mut CommandExecContext<'_, S>,
 ) -> Result<(), CliError> {
     if let Some(target) = arg {
         if let Some(m) = ctx.registry.lookup(target) {
@@ -1513,7 +1523,7 @@ fn check_dir_writable(dir: &Path) -> bool {
     }
 }
 
-fn current_git_branch(workspace_root: &Path) -> Option<String> {
+pub(crate) fn current_git_branch(workspace_root: &Path) -> Option<String> {
     let out = StdCommand::new("git")
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
         .current_dir(workspace_root)
@@ -1551,9 +1561,9 @@ fn run_git_capture(workspace_root: &Path, args: &[&str]) -> Result<String, CliEr
 }
 
 /// 消费单条快速控制面确认事件（例如 `PolicyModeChanged` / `SessionForked`）。
-pub async fn drain_local_ack<T, F, W: Write>(
+pub async fn drain_local_ack<T, F, S: CommandSink>(
     events: &mut mpsc::Receiver<AgentEvent>,
-    renderer: &mut TerminalRenderer<W>,
+    renderer: &mut S,
     match_fn: F,
 ) -> Result<Option<T>, CliError>
 where
@@ -1570,9 +1580,9 @@ where
 }
 
 /// 等待可能触发异步推理的控制指令（例如 `/compact`）确认完成。
-pub async fn drain_control_ack<T, F, W: Write>(
+pub async fn drain_control_ack<T, F, S: CommandSink>(
     events: &mut mpsc::Receiver<AgentEvent>,
-    renderer: &mut TerminalRenderer<W>,
+    renderer: &mut S,
     mut match_fn: F,
 ) -> Result<Option<T>, CliError>
 where

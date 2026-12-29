@@ -203,6 +203,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub no_color: bool,
 
+    /// 禁用富终端 TUI，回退到经典流式 `rustyline` REPL。
+    #[arg(long, global = true)]
+    pub no_tui: bool,
+
     /// 诊断日志级别（遵循 `tracing_subscriber::EnvFilter` 语法，默认 `warn`）。
     #[arg(long, global = true, env = "MEDAL_LOG", default_value = "warn")]
     pub log_level: String,
@@ -211,9 +215,32 @@ pub struct Cli {
     #[arg(value_name = "PROMPT")]
     pub prompt: Vec<String>,
 
-    /// 可选子命令；省略时默认启动交互式流式 REPL。
+    /// 可选子命令；省略时默认启动交互式富终端 TUI（或配合 `--no-tui` 启动流式 REPL）。
     #[command(subcommand)]
     pub command: Option<CliCommand>,
+}
+
+impl Cli {
+    /// 判断本次调用是否会启动交互式富终端 TUI（供入口路由与日志防污染重定向共用）。
+    pub fn will_use_tui(&self) -> bool {
+        use std::io::IsTerminal;
+        if self.no_tui
+            || self.print
+            || !std::io::stdin().is_terminal()
+            || !std::io::stdout().is_terminal()
+        {
+            return false;
+        }
+        matches!(
+            self.command,
+            None | Some(
+                CliCommand::Resume {
+                    session: Some(_),
+                    ..
+                } | CliCommand::Resume { last: true, .. }
+            )
+        )
+    }
 }
 
 /// `medal` 支持的子命令集合。
@@ -444,6 +471,17 @@ mod tests {
 
         let cont = Cli::try_parse_from(["medal", "-c"]).unwrap();
         assert!(cont.continue_session);
+        assert!(!cont.no_tui);
+
+        let no_tui = Cli::try_parse_from(["medal", "--no-tui", "hello"]).unwrap();
+        assert!(no_tui.no_tui);
+        assert!(!no_tui.will_use_tui());
+
+        let print_cli = Cli::try_parse_from(["medal", "-p", "hi"]).unwrap();
+        assert!(!print_cli.will_use_tui());
+
+        let doc_cli = Cli::try_parse_from(["medal", "doctor"]).unwrap();
+        assert!(!doc_cli.will_use_tui());
 
         assert!(Cli::try_parse_from(["medal", "-c", "-r", "abc"]).is_err());
         assert!(Cli::try_parse_from(["medal", "--no-sandbox", "--sandbox", "read-only"]).is_err());

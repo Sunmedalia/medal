@@ -14,7 +14,8 @@
    - `medal-protocol`（Layer 0）：零异步运行时、零 I/O 的纯领域 IR 与事件溯源协议；
    - `medal-core`（Layer 1）：领域无关执行内核（`Functional Core, Imperative Shell`），以 6 大 Port Trait 屏蔽外设差异；
    - `medal-store` / `medal-provider` / `medal-sandbox` / `medal-tools`（Layer 2 & 3）：彼此零横向依赖，可独立单测与替换；
-   - `medal-cli`（Layer 4）：组合根装配、项目记忆发现、可扩展斜杠命令注册表与流式 CLI/REPL。
+   - `medal-tui`（Layer 3.5）：Inline 原生滚动视口、流式 Markdown/Unified Diff 渲染、多行编辑器、模糊选择器与 `Ctrl+O` 全屏查看器；
+   - `medal-cli`（Layer 4）：组合根装配、项目记忆发现、可扩展斜杠命令注册表、TUI 桥接与 `--no-tui` REPL 回退。
 2. **Event-Sourced DAG 与 Prompt-Cache 优化**
    - 只追加（Append-Only）JSONL 会话日志，原生支持崩溃恢复、任意节点无损分叉（`Fork` / `/rewind`）、`CompactionCheckpoint` 投影与溢出错自动压缩重试。
 3. **3 大 LLM 线协议 + 方言开关 + `models.dev` 目录**
@@ -117,13 +118,22 @@ medal --resume <SESSION_ID_OR_PREFIX> --fork <ENTRY_ID_OR_PREFIX>
 
 恢复时默认使用会话最近使用的模型（含运行中 `/model` 切换记录），可通过 `-m/--model` 切换。默认沿用已保存的系统提示词。`--system-prompt` 可在本次运行中替换提示词，`--append-system-prompt` 可追加指令。`--no-memory` 会按本次配置重新生成提示词，排除历史记忆文件。权限由本次启动的配置决定，历史 `/mode` 变更仅供审计。取消工具后，未完成的调用会记录为错误结果，重试前应检查已产生的副作用。
 
-### 4. 交互式斜杠命令、快捷键与扩展
+### 4. 富终端 TUI、交互斜杠命令、快捷键与扩展
 
-交互式 REPL 支持 `Tab` 自动补全（命令名、参数与 `@path`）、弱化灰字内联参数提示、语法高亮与多行续行（行尾 `\` 或未闭合 ```` ``` ```` 代码块）：
+在交互式 TTY 终端中默认启动 **Inline 原生滚动 TUI**（支持 `--no-tui` 回退到经典 `rustyline` REPL）：已完成消息、代码块与彩色 Diff 刷入终端原生 scrollback 以便自由滚动复制；底部动态视口承载流式尾部、并发工具进度、审批卡片、多行输入区、模糊补全浮窗与自适应状态栏：
 
+- **TUI 核心快捷键**：
+  - `Enter` / `Alt+Enter`：空闲提交消息或执行命令；Turn 运行中按 `Enter` 发送 **Steer** 运行中纠偏，按 `Alt+Enter` 加入 **Follow-up** 排队队列。
+  - `Shift+Enter` / `Ctrl+J` / 行尾 `\`：多行换行输入；大段粘贴自动折叠为 `[Pasted #N · M lines]` 胶囊并在提交时无损展开。
+  - `Shift+Tab`：循环切换策略模式（`standard` → `auto-edit` → `plan`）；`--sandbox read-only` 下锁定只读。
+  - `Ctrl+P` / `/model`：模糊搜索切换模型；`Ctrl+T`：切换 Thinking 实时预览；`Ctrl+O`：进入/退出全屏历史与详情查看器（支持逐项展开思考与工具完整输出、`/` 增量搜索）。
+  - `Esc` / `Esc ×2`：关闭浮窗或优雅取消运行中 Turn/压缩；空闲时双击 `Esc` 打开 DAG 回退（`/rewind`）选择器。
+  - `Ctrl+R` / `Ctrl+L` / `Ctrl+C` ×2 / `Ctrl+D`：历史反向搜索 / 清屏重绘 / 双击退出 / 空输入退出。
+  - `Tab`：模糊补全 `/commands`、命令参数与 `@path` 工作区文件。
 - **输入快捷语法**：
   - `@<path>` / `@"path with spaces"`：经 `WorkspacePathGuard` 校验后安全附着工作区文件内容或目录清单（目录清单遵循 `.gitignore`，附件有大小限制）。管道输入和代码审查的 Git 差异中的 `@path` 按原文处理。
-  - `!<command>`：在工作区本地直接执行 Shell 命令，零 Token 消耗、不污染对话上下文，支持 Ctrl-C 取消。
+  - `!<command>`：挂起 TUI 并在工作区本地直接执行 Shell 命令，零 Token 消耗、不污染对话上下文，支持 Ctrl-C 取消。
+  - 经典 REPL（`--no-tui`）仍保留 `Tab` 自动补全、弱化灰字提示与多行续行。
 - **内建斜杠命令（25 个）**：
   - **会话与分支**：`/new`（`/clear`）、`/resume`（`/r`）、`/sessions`（`/history`）、`/fork`、`/rewind`（`/undo`）、`/rename`、`/export`
   - **模型与权限**：`/model`（`/m`）、`/effort`（`/thinking`）、`/mode`、`/plan [off | <task>]`、`/permissions`（`/perms`）

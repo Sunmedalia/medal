@@ -77,6 +77,22 @@ enum RenderSection {
     Text,
 }
 
+/// 前端无关的命令与事件输出抽象（由经典 [`TerminalRenderer`] 与富终端 TUI 共同实现）。
+pub trait CommandSink {
+    /// 渲染一条普通提示信息。
+    fn write_notice(&mut self, msg: &str) -> Result<(), CliError>;
+    /// 渲染一段多行纯文本报表。
+    fn write_plain(&mut self, text: &str) -> Result<(), CliError>;
+    /// 渲染当前上下文预算占用详情。
+    fn render_context_breakdown(&mut self, breakdown: &ContextBreakdown) -> Result<(), CliError>;
+    /// 渲染单条下行 [`AgentEvent`]。
+    fn render_event(&mut self, event: &AgentEvent) -> Result<(), CliError>;
+    /// 返回当前绑定的模型定价元数据。
+    fn pricing(&self) -> Option<ModelPricing>;
+    /// 在热切换模型后更新定价估算器。
+    fn set_pricing(&mut self, pricing: Option<ModelPricing>);
+}
+
 /// 将 [`AgentEvent`] 流渲染到任意实现 [`Write`] 的输出终端（便于 REPL、单次模式与测试复用）。
 pub struct TerminalRenderer<W: Write> {
     out: W,
@@ -414,6 +430,32 @@ impl<W: Write> TerminalRenderer<W> {
     }
 }
 
+impl<W: Write> CommandSink for TerminalRenderer<W> {
+    fn write_notice(&mut self, msg: &str) -> Result<(), CliError> {
+        Self::write_notice(self, msg)
+    }
+
+    fn write_plain(&mut self, text: &str) -> Result<(), CliError> {
+        Self::write_plain(self, text)
+    }
+
+    fn render_context_breakdown(&mut self, breakdown: &ContextBreakdown) -> Result<(), CliError> {
+        Self::render_context_breakdown(self, breakdown)
+    }
+
+    fn render_event(&mut self, event: &AgentEvent) -> Result<(), CliError> {
+        Self::render_event(self, event)
+    }
+
+    fn pricing(&self) -> Option<ModelPricing> {
+        Self::pricing(self)
+    }
+
+    fn set_pricing(&mut self, pricing: Option<ModelPricing>) {
+        Self::set_pricing(self, pricing);
+    }
+}
+
 /// 格式化策略模式为人类可读小写标签。
 pub fn format_policy_mode(mode: PolicyMode) -> &'static str {
     if mode == PolicyMode::Standard {
@@ -490,6 +532,7 @@ mod tests {
                 turn_id,
                 call_id: call_id.clone(),
                 tool_name: "read_file".to_owned(),
+                input: None,
             },
             AgentEvent::ToolFinished {
                 turn_id,
@@ -497,6 +540,7 @@ mod tests {
                 tool_name: "read_file".to_owned(),
                 is_error: false,
                 output_preview: "ok".to_owned(),
+                output: None,
             },
             AgentEvent::ModelTextDelta {
                 turn_id,

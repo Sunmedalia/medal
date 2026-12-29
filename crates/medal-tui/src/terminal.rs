@@ -1,0 +1,969 @@
+//! Inline 原生滚动终端抽象、同步帧双缓冲刷新、`Alt-Screen` 切换与异常安全 `TerminalGuard`。
+
+use std::io::{self, Write};
+use std::sync::Once;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crossterm::cursor::{Hide, MoveTo, Show};
+use crossterm::event::{
+    DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
+use crossterm::queue;
+use crossterm::style::{
+    Attribute, Attributes, Color as CtColor, Print, ResetColor, SetAttributes, SetBackgroundColor,
+    SetForegroundColor,
+};
+use crossterm::terminal::{
+    BeginSynchronizedUpdate, Clear, ClearType, DisableLineWrap, EnableLineWrap,
+    EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
+    enable_raw_mode, size as terminal_size, supports_keyboard_enhancement,
+};
+use ratatui::buffer::{Buffer, Cell, CellDiffOption};
+use ratatui::layout::{Position, Rect, Size};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::Line;
+
+use crate::error::TuiError;
+use crate::wrap::wrap_line;
+
+static RAW_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static ALT_SCREEN_ACTIVE: AtomicBool = AtomicBool::new(false);
+static KEYBOARD_ENHANCED: AtomicBool = AtomicBool::new(false);
+static PANIC_HOOK_ONCE: Once = Once::new();
+
+fn install_panic_restore_hook() {
+    PANIC_HOOK_ONCE.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            restore_terminal_best_effort();
+            prev(info);
+        }));
+    });
+}
+
+fn restore_terminal_best_effort() {
+    let mut stdout = io::stdout();
+    if KEYBOARD_ENHANCED.swap(false, Ordering::SeqCst) {
+        let _ = queue!(stdout, PopKeyboardEnhancementFlags);
+    }
+    if ALT_SCREEN_ACTIVE.swap(false, Ordering::SeqCst) {
+        let _ = queue!(stdout, LeaveAlternateScreen);
+    }
+    if RAW_MODE_ACTIVE.swap(false, Ordering::SeqCst) {
+        let _ = queue!(
+            stdout,
+            DisableBracketedPaste,
+            EnableLineWrap,
+            Show,
+            EndSynchronizedUpdate
+        );
+        let _ = stdout.flush();
+        let _ = disable_raw_mode();
+    }
+}
+
+/// RAII 终端保护器：启用 Raw Mode、Bracketed Paste 与可选 Kitty 键盘增强，并在退出或 Panic 时自动还原。
+#[derive(Debug)]
+pub struct TerminalGuard {
+    active: bool,
+}
+
+impl TerminalGuard {
+    /// 初始化交互终端状态（启用 Raw Mode、Bracketed Paste 与渐进式键盘增强）。
+    pub fn enter() -> Result<Self, TuiError> {
+        install_panic_restore_hook();
+        enable_raw_mode()?;
+        RAW_MODE_ACTIVE.store(true, Ordering::SeqCst);
+
+        let mut stdout = io::stdout();
+        queue!(stdout, EnableBracketedPaste)?;
+        if supports_keyboard_enhancement().unwrap_or(false)
+            && queue!(
+                stdout,
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )
+            .is_ok()
+        {
+            KEYBOARD_ENHANCED.store(true, Ordering::SeqCst);
+        }
+        stdout.flush()?;
+
+        Ok(Self { active: true })
+    }
+
+    /// 显式恢复终端状态。
+    pub fn restore(&mut self) {
+        if self.active {
+            self.active = false;
+            restore_terminal_best_effort();
+        }
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
+/// 抽象终端表面原语，使 [`InlineTerminal`] 同时支持真实 `stdout` 与无 TTY 的 `TestBackend` 单元测试。
+pub trait TerminalSurface {
+    /// 查询当前终端尺寸 `(width, height)`。
+    fn size(&self) -> Result<Size, TuiError>;
+    /// 查询当前光标位置 `(x, y)`。
+    fn cursor_position(&mut self) -> Result<Position, TuiError>;
+    /// 开始同步帧更新批次（`CSI ? 2026 h`）。
+    fn begin_sync(&mut self) -> Result<(), TuiError>;
+    /// 结束同步帧更新批次（`CSI ? 2026 l`）并刷新输出。
+    fn end_sync(&mut self) -> Result<(), TuiError>;
+    /// 移动光标并清除从光标位置到屏幕底部的所有内容。
+    fn clear_from(&mut self, x: u16, y: u16) -> Result<(), TuiError>;
+    /// 在指定起行逐行输出待写入原生 Scrollback 的已折行样式文本（在全屏滚动区自然换行）。
+    fn emit_scrollback_lines(
+        &mut self,
+        start_y: u16,
+        lines: &[Line<'static>],
+    ) -> Result<(), TuiError>;
+    /// 在末行发出 `count` 个换行符，将顶部历史推入原生 Scrollback。
+    fn scroll_up_at_bottom(&mut self, bottom_y: u16, count: u16) -> Result<(), TuiError>;
+    /// 绘制差量单元格到指定屏幕坐标。
+    fn draw_cells<'a, I>(&mut self, cells: I) -> Result<(), TuiError>
+    where
+        I: Iterator<Item = (u16, u16, &'a Cell)>;
+    /// 设置或隐藏硬件光标。
+    fn set_cursor(&mut self, pos: Option<Position>) -> Result<(), TuiError>;
+    /// 切换到全屏 Alternate Screen（供 `Ctrl+O` 详情模态使用）。
+    fn enter_alt_screen(&mut self) -> Result<(), TuiError>;
+    /// 离开全屏 Alternate Screen 并回到主屏 Inline 视口。
+    fn leave_alt_screen(&mut self) -> Result<(), TuiError>;
+    /// 暂停 Raw Mode 与辅助键盘协议以便安全运行外部子进程（如 `!shell`）。
+    fn suspend_raw(&mut self) -> Result<(), TuiError>;
+    /// 从外部子进程恢复 Raw Mode 与辅助键盘协议。
+    fn resume_raw(&mut self) -> Result<(), TuiError>;
+}
+
+/// 基于 `crossterm` 的真实标准输出终端表面。
+#[derive(Debug)]
+pub struct CrosstermSurface<W: Write> {
+    out: W,
+    last_style: Style,
+}
+
+impl<W: Write> CrosstermSurface<W> {
+    /// 包装底层写入端构造终端表面。
+    pub fn new(out: W) -> Self {
+        Self {
+            out,
+            last_style: Style::default(),
+        }
+    }
+}
+
+impl<W: Write> TerminalSurface for CrosstermSurface<W> {
+    fn size(&self) -> Result<Size, TuiError> {
+        let (w, h) = terminal_size()?;
+        Ok(Size::new(w.max(1), h.max(1)))
+    }
+
+    fn cursor_position(&mut self) -> Result<Position, TuiError> {
+        let (x, y) = crossterm::cursor::position()?;
+        Ok(Position::new(x, y))
+    }
+
+    fn begin_sync(&mut self) -> Result<(), TuiError> {
+        queue!(self.out, BeginSynchronizedUpdate, DisableLineWrap)?;
+        Ok(())
+    }
+
+    fn end_sync(&mut self) -> Result<(), TuiError> {
+        queue!(self.out, EnableLineWrap, EndSynchronizedUpdate)?;
+        self.out.flush()?;
+        Ok(())
+    }
+
+    fn clear_from(&mut self, x: u16, y: u16) -> Result<(), TuiError> {
+        queue!(self.out, MoveTo(x, y), Clear(ClearType::FromCursorDown))?;
+        Ok(())
+    }
+
+    fn emit_scrollback_lines(
+        &mut self,
+        start_y: u16,
+        lines: &[Line<'static>],
+    ) -> Result<(), TuiError> {
+        queue!(
+            self.out,
+            MoveTo(0, start_y),
+            Clear(ClearType::FromCursorDown)
+        )?;
+        for line in lines {
+            write_styled_line(&mut self.out, line)?;
+            queue!(self.out, ResetColor, Print("\r\n"))?;
+        }
+        self.last_style = Style::default();
+        Ok(())
+    }
+
+    fn scroll_up_at_bottom(&mut self, bottom_y: u16, count: u16) -> Result<(), TuiError> {
+        if count == 0 {
+            return Ok(());
+        }
+        queue!(self.out, MoveTo(0, bottom_y))?;
+        for _ in 0..count {
+            queue!(self.out, Print("\r\n"))?;
+        }
+        Ok(())
+    }
+
+    fn draw_cells<'a, I>(&mut self, cells: I) -> Result<(), TuiError>
+    where
+        I: Iterator<Item = (u16, u16, &'a Cell)>,
+    {
+        let mut prev_pos: Option<(u16, u16)> = None;
+        for (x, y, cell) in cells {
+            if matches!(cell.diff_option, CellDiffOption::Skip) {
+                continue;
+            }
+            if prev_pos != Some((x.saturating_sub(1), y)) || prev_pos.is_none() {
+                queue!(self.out, MoveTo(x, y))?;
+            }
+            prev_pos = Some((x, y));
+            let cell_style = cell.style();
+            if cell_style != self.last_style {
+                apply_style_diff(&mut self.out, self.last_style, cell_style)?;
+                self.last_style = cell_style;
+            }
+            queue!(self.out, Print(cell.symbol()))?;
+        }
+        if self.last_style != Style::default() {
+            queue!(self.out, ResetColor)?;
+            self.last_style = Style::default();
+        }
+        Ok(())
+    }
+
+    fn set_cursor(&mut self, pos: Option<Position>) -> Result<(), TuiError> {
+        match pos {
+            Some(p) => queue!(self.out, MoveTo(p.x, p.y), Show)?,
+            None => queue!(self.out, Hide)?,
+        }
+        Ok(())
+    }
+
+    fn enter_alt_screen(&mut self) -> Result<(), TuiError> {
+        queue!(self.out, EnterAlternateScreen, Hide)?;
+        self.out.flush()?;
+        ALT_SCREEN_ACTIVE.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn leave_alt_screen(&mut self) -> Result<(), TuiError> {
+        queue!(self.out, LeaveAlternateScreen)?;
+        self.out.flush()?;
+        ALT_SCREEN_ACTIVE.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn suspend_raw(&mut self) -> Result<(), TuiError> {
+        if KEYBOARD_ENHANCED.swap(false, Ordering::SeqCst) {
+            let _ = queue!(self.out, PopKeyboardEnhancementFlags);
+        }
+        queue!(
+            self.out,
+            DisableBracketedPaste,
+            EnableLineWrap,
+            Show,
+            EndSynchronizedUpdate
+        )?;
+        self.out.flush()?;
+        if RAW_MODE_ACTIVE.swap(false, Ordering::SeqCst) {
+            disable_raw_mode()?;
+        }
+        Ok(())
+    }
+
+    fn resume_raw(&mut self) -> Result<(), TuiError> {
+        enable_raw_mode()?;
+        RAW_MODE_ACTIVE.store(true, Ordering::SeqCst);
+        queue!(self.out, EnableBracketedPaste)?;
+        if supports_keyboard_enhancement().unwrap_or(false)
+            && queue!(
+                self.out,
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )
+            .is_ok()
+        {
+            KEYBOARD_ENHANCED.store(true, Ordering::SeqCst);
+        }
+        self.out.flush()?;
+        Ok(())
+    }
+}
+
+/// 基于内存 [`Buffer`] 的无头测试终端表面，捕获所有刷入 Scrollback 的历史文本。
+#[derive(Debug)]
+pub struct TestSurface {
+    /// 底层内存帧缓冲。
+    pub buffer: Buffer,
+    /// 通过 `emit_scrollback_lines` 刷入原生 Scrollback 的所有行文本。
+    pub scrollback: Vec<String>,
+    /// 光标可见状态。
+    pub cursor_visible: bool,
+    /// 光标当前位置。
+    pub cursor_pos: Position,
+    /// 是否处于全屏 Alt-Screen。
+    pub in_alt_screen: bool,
+    /// 同步帧计数（用于断言原子性）。
+    pub sync_frames: usize,
+}
+
+impl TestSurface {
+    /// 构造指定尺寸的测试终端表面。
+    pub fn new(width: u16, height: u16) -> Self {
+        Self {
+            buffer: Buffer::empty(Rect::new(0, 0, width.max(1), height.max(1))),
+            scrollback: Vec::new(),
+            cursor_visible: false,
+            cursor_pos: Position::new(0, 0),
+            in_alt_screen: false,
+            sync_frames: 0,
+        }
+    }
+
+    /// 模拟终端窗口尺寸变化。
+    pub fn resize(&mut self, width: u16, height: u16) {
+        self.buffer = Buffer::empty(Rect::new(0, 0, width.max(1), height.max(1)));
+    }
+
+    /// 返回测试缓冲区当前指定行的纯文本内容。
+    pub fn row_text(&self, y: u16) -> String {
+        let mut s = String::new();
+        if y >= self.buffer.area.height {
+            return s;
+        }
+        for x in 0..self.buffer.area.width {
+            if let Some(cell) = self.buffer.cell((x, y)) {
+                s.push_str(cell.symbol());
+            }
+        }
+        s.trim_end().to_owned()
+    }
+}
+
+impl TerminalSurface for TestSurface {
+    fn size(&self) -> Result<Size, TuiError> {
+        let area = self.buffer.area;
+        Ok(Size::new(area.width.max(1), area.height.max(1)))
+    }
+
+    fn cursor_position(&mut self) -> Result<Position, TuiError> {
+        Ok(self.cursor_pos)
+    }
+
+    fn begin_sync(&mut self) -> Result<(), TuiError> {
+        self.sync_frames = self.sync_frames.saturating_add(1);
+        Ok(())
+    }
+
+    fn end_sync(&mut self) -> Result<(), TuiError> {
+        Ok(())
+    }
+
+    fn clear_from(&mut self, _x: u16, y: u16) -> Result<(), TuiError> {
+        for row in y..self.buffer.area.height {
+            for col in 0..self.buffer.area.width {
+                if let Some(cell) = self.buffer.cell_mut((col, row)) {
+                    cell.reset();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_scrollback_lines(
+        &mut self,
+        start_y: u16,
+        lines: &[Line<'static>],
+    ) -> Result<(), TuiError> {
+        self.clear_from(0, start_y)?;
+        let height = self.buffer.area.height;
+        let mut y = start_y;
+        for line in lines {
+            let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+            self.scrollback.push(plain);
+            if y.saturating_add(1) >= height {
+                self.scroll_up_at_bottom(height.saturating_sub(1), 1)?;
+            } else {
+                y = y.saturating_add(1);
+            }
+        }
+        self.cursor_pos = Position::new(0, y);
+        Ok(())
+    }
+
+    fn scroll_up_at_bottom(&mut self, _bottom_y: u16, count: u16) -> Result<(), TuiError> {
+        let shift = count.min(self.buffer.area.height);
+        if shift == 0 {
+            return Ok(());
+        }
+        let h = self.buffer.area.height;
+        let w = self.buffer.area.width;
+        for row in 0..h.saturating_sub(shift) {
+            for col in 0..w {
+                if let Some(src) = self.buffer.cell((col, row + shift)).cloned()
+                    && let Some(dst) = self.buffer.cell_mut((col, row))
+                {
+                    *dst = src;
+                }
+            }
+        }
+        for row in h.saturating_sub(shift)..h {
+            for col in 0..w {
+                if let Some(dst) = self.buffer.cell_mut((col, row)) {
+                    dst.reset();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn draw_cells<'a, I>(&mut self, cells: I) -> Result<(), TuiError>
+    where
+        I: Iterator<Item = (u16, u16, &'a Cell)>,
+    {
+        for (x, y, cell) in cells {
+            if x < self.buffer.area.width
+                && y < self.buffer.area.height
+                && let Some(dst) = self.buffer.cell_mut((x, y))
+            {
+                *dst = cell.clone();
+            }
+        }
+        Ok(())
+    }
+
+    fn set_cursor(&mut self, pos: Option<Position>) -> Result<(), TuiError> {
+        match pos {
+            Some(p) => {
+                self.cursor_visible = true;
+                self.cursor_pos = p;
+            }
+            None => {
+                self.cursor_visible = false;
+            }
+        }
+        Ok(())
+    }
+
+    fn enter_alt_screen(&mut self) -> Result<(), TuiError> {
+        self.in_alt_screen = true;
+        Ok(())
+    }
+
+    fn leave_alt_screen(&mut self) -> Result<(), TuiError> {
+        self.in_alt_screen = false;
+        Ok(())
+    }
+
+    fn suspend_raw(&mut self) -> Result<(), TuiError> {
+        Ok(())
+    }
+
+    fn resume_raw(&mut self) -> Result<(), TuiError> {
+        Ok(())
+    }
+}
+
+/// 具备动态高度、零闪烁同步输出与原生 Scrollback 写入能力的 Inline 视口终端管理器。
+#[derive(Debug)]
+pub struct InlineTerminal<S: TerminalSurface> {
+    surface: S,
+    viewport_area: Rect,
+    screen_size: Size,
+    previous_buf: Buffer,
+    dirty_all: bool,
+    alt_screen: bool,
+    alt_previous_buf: Buffer,
+}
+
+impl<S: TerminalSurface> InlineTerminal<S> {
+    /// 构造 Inline 视口终端并查询初始光标起行。
+    pub fn new(mut surface: S) -> Result<Self, TuiError> {
+        let size = surface.size()?;
+        let cursor = surface
+            .cursor_position()
+            .unwrap_or_else(|_| Position::new(0, 0));
+        let start_y = if cursor.x > 0 {
+            let next = cursor.y.saturating_add(1);
+            if next >= size.height {
+                surface.scroll_up_at_bottom(size.height.saturating_sub(1), 1)?;
+                size.height.saturating_sub(1)
+            } else {
+                next
+            }
+        } else {
+            cursor.y.min(size.height.saturating_sub(1))
+        };
+
+        Ok(Self {
+            surface,
+            viewport_area: Rect::new(0, start_y, size.width, 0),
+            screen_size: size,
+            previous_buf: Buffer::empty(Rect::ZERO),
+            dirty_all: true,
+            alt_screen: false,
+            alt_previous_buf: Buffer::empty(Rect::ZERO),
+        })
+    }
+
+    /// 返回底层终端表面引用（用于测试检查）。
+    pub const fn surface(&self) -> &S {
+        &self.surface
+    }
+
+    /// 返回当前底部动态视口的屏幕几何区域。
+    pub const fn viewport_area(&self) -> Rect {
+        self.viewport_area
+    }
+
+    /// 返回当前是否处于全屏 Alt-Screen 模式。
+    pub const fn is_alt_screen(&self) -> bool {
+        self.alt_screen
+    }
+
+    /// 强迫下一帧全量重绘（例如执行 `Ctrl+L` 清屏之后）。
+    pub fn invalidate(&mut self) {
+        self.dirty_all = true;
+    }
+
+    /// 在单个同步更新批次中：将已完成行刷入原生 Scrollback，伸缩动态视口并绘制最新底部界面。
+    pub fn sync_inline_frame<F>(
+        &mut self,
+        scrollback_lines: &[Line<'static>],
+        desired_height: u16,
+        render_fn: F,
+    ) -> Result<(), TuiError>
+    where
+        F: FnOnce(Rect, &mut Buffer) -> Option<(u16, u16)>,
+    {
+        if self.alt_screen {
+            return Ok(());
+        }
+
+        self.surface.begin_sync()?;
+        let res = self.sync_inline_frame_inner(scrollback_lines, desired_height, render_fn);
+        let end_res = self.surface.end_sync();
+        res?;
+        end_res
+    }
+
+    fn sync_inline_frame_inner<F>(
+        &mut self,
+        scrollback_lines: &[Line<'static>],
+        desired_height: u16,
+        render_fn: F,
+    ) -> Result<(), TuiError>
+    where
+        F: FnOnce(Rect, &mut Buffer) -> Option<(u16, u16)>,
+    {
+        let new_size = self.surface.size()?;
+        if new_size != self.screen_size {
+            self.screen_size = new_size;
+            self.viewport_area.y = self
+                .viewport_area
+                .y
+                .min(self.screen_size.height.saturating_sub(1));
+            self.viewport_area.width = self.screen_size.width;
+            self.surface.clear_from(0, self.viewport_area.y)?;
+            self.dirty_all = true;
+        }
+
+        if !scrollback_lines.is_empty() {
+            let mut wrapped = Vec::new();
+            for line in scrollback_lines {
+                wrapped.extend(wrap_line(line, self.screen_size.width, None, None));
+            }
+            self.surface
+                .emit_scrollback_lines(self.viewport_area.y, &wrapped)?;
+            let pushed = u16::try_from(wrapped.len()).unwrap_or(u16::MAX);
+            let max_y = self.screen_size.height.saturating_sub(1);
+            self.viewport_area.y = self.viewport_area.y.saturating_add(pushed).min(max_y);
+            self.dirty_all = true;
+        }
+
+        let target_h = desired_height.clamp(1, self.screen_size.height.max(1));
+        self.ensure_viewport_height(target_h)?;
+
+        let render_area = Rect::new(0, 0, self.screen_size.width, target_h);
+        let mut current_buf = Buffer::empty(render_area);
+        let relative_cursor = render_fn(render_area, &mut current_buf);
+
+        if self.dirty_all || self.previous_buf.area != render_area {
+            self.surface.clear_from(0, self.viewport_area.y)?;
+            self.previous_buf = Buffer::empty(render_area);
+            self.dirty_all = false;
+        }
+
+        let offset_y = self.viewport_area.y;
+        let diff_cells = self.previous_buf.diff(&current_buf);
+        self.surface
+            .draw_cells(diff_cells.into_iter().map(|(x, y, c)| (x, y + offset_y, c)))?;
+        self.previous_buf = current_buf;
+
+        let abs_cursor = relative_cursor.map(|(cx, cy)| {
+            Position::new(
+                cx.min(self.screen_size.width.saturating_sub(1)),
+                offset_y.saturating_add(cy.min(target_h.saturating_sub(1))),
+            )
+        });
+        self.surface.set_cursor(abs_cursor)?;
+        Ok(())
+    }
+
+    fn ensure_viewport_height(&mut self, target_h: u16) -> Result<(), TuiError> {
+        let old_h = self.viewport_area.height;
+        let bottom_limit = self.screen_size.height;
+        let needed_bottom = self.viewport_area.y.saturating_add(target_h);
+
+        if needed_bottom > bottom_limit {
+            let overflow = needed_bottom.saturating_sub(bottom_limit);
+            let bottom_y = bottom_limit.saturating_sub(1);
+            self.surface.scroll_up_at_bottom(bottom_y, overflow)?;
+            self.viewport_area.y = self.viewport_area.y.saturating_sub(overflow);
+            self.dirty_all = true;
+        } else if target_h < old_h {
+            self.surface
+                .clear_from(0, self.viewport_area.y.saturating_add(target_h))?;
+            if !self.dirty_all && self.previous_buf.area.height > target_h {
+                // 裁剪 previous_buf 到较矮的新高度，保留重叠区域差量避免闪烁
+                let clipped_area = Rect::new(0, 0, self.screen_size.width, target_h);
+                let mut clipped = Buffer::empty(clipped_area);
+                for y in 0..target_h {
+                    for x in 0..self.screen_size.width {
+                        if let Some(src) = self.previous_buf.cell((x, y))
+                            && let Some(dst) = clipped.cell_mut((x, y))
+                        {
+                            *dst = src.clone();
+                        }
+                    }
+                }
+                self.previous_buf = clipped;
+            }
+        } else if target_h > old_h && !self.dirty_all {
+            // 扩张高度且无需滚动：扩展 previous_buf 并清理新增空行区域
+            self.surface
+                .clear_from(0, self.viewport_area.y.saturating_add(old_h))?;
+            let expanded_area = Rect::new(0, 0, self.screen_size.width, target_h);
+            let mut expanded = Buffer::empty(expanded_area);
+            for y in 0..old_h.min(self.previous_buf.area.height) {
+                for x in 0..self.screen_size.width.min(self.previous_buf.area.width) {
+                    if let Some(src) = self.previous_buf.cell((x, y))
+                        && let Some(dst) = expanded.cell_mut((x, y))
+                    {
+                        *dst = src.clone();
+                    }
+                }
+            }
+            self.previous_buf = expanded;
+        }
+
+        self.viewport_area.height = target_h;
+        self.viewport_area.width = self.screen_size.width;
+        Ok(())
+    }
+
+    /// 进入全屏 Alternate Screen 模式（用于 `Ctrl+O` 详情与搜索视图）。
+    pub fn enter_alt_screen(&mut self) -> Result<(), TuiError> {
+        if !self.alt_screen {
+            self.surface.enter_alt_screen()?;
+            self.alt_screen = true;
+            self.alt_previous_buf = Buffer::empty(Rect::ZERO);
+        }
+        Ok(())
+    }
+
+    /// 退出全屏 Alternate Screen 并恢复 Inline 视口整洁重绘。
+    pub fn leave_alt_screen(&mut self) -> Result<(), TuiError> {
+        if self.alt_screen {
+            self.surface.leave_alt_screen()?;
+            self.alt_screen = false;
+            self.dirty_all = true;
+        }
+        Ok(())
+    }
+
+    /// 在全屏 Alternate Screen 模式下同步绘制整屏界面。
+    pub fn draw_fullscreen<F>(&mut self, render_fn: F) -> Result<(), TuiError>
+    where
+        F: FnOnce(Rect, &mut Buffer) -> Option<(u16, u16)>,
+    {
+        if !self.alt_screen {
+            return Ok(());
+        }
+        self.surface.begin_sync()?;
+        let res = (|| -> Result<(), TuiError> {
+            let size = self.surface.size()?;
+            let area = Rect::new(0, 0, size.width, size.height);
+            let mut next = Buffer::empty(area);
+            let cursor = render_fn(area, &mut next);
+
+            if self.alt_previous_buf.area != area {
+                self.surface.clear_from(0, 0)?;
+                self.alt_previous_buf = Buffer::empty(area);
+            }
+            let diff = self.alt_previous_buf.diff(&next);
+            self.surface.draw_cells(diff.into_iter())?;
+            self.alt_previous_buf = next;
+            let pos = cursor.map(|(x, y)| {
+                Position::new(
+                    x.min(size.width.saturating_sub(1)),
+                    y.min(size.height.saturating_sub(1)),
+                )
+            });
+            self.surface.set_cursor(pos)?;
+            Ok(())
+        })();
+        let end = self.surface.end_sync();
+        res?;
+        end
+    }
+
+    /// 清除当前底部 Inline 视口并执行 `Ctrl+L` 清屏重锚。
+    pub fn reset_screen_for_redraw(&mut self) -> Result<(), TuiError> {
+        if !self.alt_screen {
+            self.surface.clear_from(0, 0)?;
+            self.viewport_area.y = 0;
+            self.viewport_area.height = 0;
+            self.dirty_all = true;
+        }
+        Ok(())
+    }
+
+    /// 优雅退出 Inline 视口时将光标移至视口末尾下方，避免后续终端提示符覆盖内容。
+    pub fn finish_inline(&mut self) -> Result<(), TuiError> {
+        if self.alt_screen {
+            self.leave_alt_screen()?;
+        }
+        self.surface.begin_sync()?;
+        let end_y = self
+            .viewport_area
+            .y
+            .saturating_add(self.viewport_area.height)
+            .min(self.screen_size.height.saturating_sub(1));
+        self.surface.set_cursor(Some(Position::new(0, end_y)))?;
+        self.surface.scroll_up_at_bottom(end_y, 1)?;
+        self.surface.end_sync()?;
+        Ok(())
+    }
+
+    /// 暂时挂起 TUI（恢复正常终端模式与光标）以运行本地 `!shell` 命令，结束后自动重锚恢复。
+    pub async fn suspend_for_external<F, Fut, T>(&mut self, f: F) -> Result<T, TuiError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = T>,
+    {
+        if self.alt_screen {
+            self.leave_alt_screen()?;
+        }
+        self.surface.clear_from(0, self.viewport_area.y)?;
+        self.surface
+            .set_cursor(Some(Position::new(0, self.viewport_area.y)))?;
+        self.surface.suspend_raw()?;
+
+        let out = f().await;
+
+        self.surface.resume_raw()?;
+        let size = self.surface.size()?;
+        let cursor = self
+            .surface
+            .cursor_position()
+            .unwrap_or_else(|_| Position::new(0, self.viewport_area.y));
+        let start_y = if cursor.x > 0 {
+            let next = cursor.y.saturating_add(1);
+            if next >= size.height {
+                self.surface
+                    .scroll_up_at_bottom(size.height.saturating_sub(1), 1)?;
+                size.height.saturating_sub(1)
+            } else {
+                next
+            }
+        } else {
+            cursor.y.min(size.height.saturating_sub(1))
+        };
+        self.screen_size = size;
+        self.viewport_area = Rect::new(0, start_y, size.width, 0);
+        self.dirty_all = true;
+        Ok(out)
+    }
+}
+
+fn write_styled_line<W: Write>(out: &mut W, line: &Line<'static>) -> io::Result<()> {
+    let mut active = Style::default();
+    for span in &line.spans {
+        let target = line.style.patch(span.style);
+        if target != active {
+            apply_style_diff(out, active, target)?;
+            active = target;
+        }
+        queue!(out, Print(span.content.as_ref()))?;
+    }
+    Ok(())
+}
+
+fn apply_style_diff<W: Write>(out: &mut W, from: Style, to: Style) -> io::Result<()> {
+    if to == Style::default() {
+        return queue!(out, ResetColor);
+    }
+    let from_mods = from.add_modifier;
+    let to_mods = to.add_modifier;
+    if !from_mods.difference(to_mods).is_empty()
+        || (from.fg.is_some() && to.fg.is_none())
+        || (from.bg.is_some() && to.bg.is_none())
+    {
+        queue!(out, ResetColor)?;
+        if let Some(fg) = to.fg {
+            queue!(out, SetForegroundColor(map_color(fg)))?;
+        }
+        if let Some(bg) = to.bg {
+            queue!(out, SetBackgroundColor(map_color(bg)))?;
+        }
+        let attrs = map_modifiers(to_mods);
+        if !attrs.is_empty() {
+            queue!(out, SetAttributes(attrs))?;
+        }
+        return Ok(());
+    }
+
+    if from.fg != to.fg
+        && let Some(fg) = to.fg
+    {
+        queue!(out, SetForegroundColor(map_color(fg)))?;
+    }
+    if from.bg != to.bg
+        && let Some(bg) = to.bg
+    {
+        queue!(out, SetBackgroundColor(map_color(bg)))?;
+    }
+    let added = to_mods.difference(from_mods);
+    if !added.is_empty() {
+        queue!(out, SetAttributes(map_modifiers(added)))?;
+    }
+    Ok(())
+}
+
+const fn map_color(color: Color) -> CtColor {
+    match color {
+        Color::Reset => CtColor::Reset,
+        Color::Black => CtColor::Black,
+        Color::Red => CtColor::DarkRed,
+        Color::Green => CtColor::DarkGreen,
+        Color::Yellow => CtColor::DarkYellow,
+        Color::Blue => CtColor::DarkBlue,
+        Color::Magenta => CtColor::DarkMagenta,
+        Color::Cyan => CtColor::DarkCyan,
+        Color::Gray => CtColor::Grey,
+        Color::DarkGray => CtColor::DarkGrey,
+        Color::LightRed => CtColor::Red,
+        Color::LightGreen => CtColor::Green,
+        Color::LightYellow => CtColor::Yellow,
+        Color::LightBlue => CtColor::Blue,
+        Color::LightMagenta => CtColor::Magenta,
+        Color::LightCyan => CtColor::Cyan,
+        Color::White => CtColor::White,
+        Color::Rgb(r, g, b) => CtColor::Rgb { r, g, b },
+        Color::Indexed(idx) => CtColor::AnsiValue(idx),
+    }
+}
+
+fn map_modifiers(m: Modifier) -> Attributes {
+    let mut attrs = Attributes::default();
+    if m.contains(Modifier::BOLD) {
+        attrs.set(Attribute::Bold);
+    }
+    if m.contains(Modifier::DIM) {
+        attrs.set(Attribute::Dim);
+    }
+    if m.contains(Modifier::ITALIC) {
+        attrs.set(Attribute::Italic);
+    }
+    if m.contains(Modifier::UNDERLINED) {
+        attrs.set(Attribute::Underlined);
+    }
+    if m.contains(Modifier::REVERSED) {
+        attrs.set(Attribute::Reverse);
+    }
+    if m.contains(Modifier::CROSSED_OUT) {
+        attrs.set(Attribute::CrossedOut);
+    }
+    attrs
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::text::Span;
+    use ratatui::widgets::{Paragraph, Widget};
+
+    use super::*;
+
+    #[test]
+    fn inline_terminal_grows_shrinks_and_pushes_scrollback_cleanly() {
+        let surface = TestSurface::new(40, 10);
+        let mut term = InlineTerminal::new(surface).unwrap();
+
+        // 1. 初始高度为 3 的视口，位于 y = 0
+        term.sync_inline_frame(&[], 3, |area, buf| {
+            Paragraph::new("line A\nline B\nstatus").render(area, buf);
+            Some((2, 0))
+        })
+        .unwrap();
+        assert_eq!(term.viewport_area(), Rect::new(0, 0, 40, 3));
+        assert_eq!(term.surface().row_text(0), "line A");
+        assert_eq!(term.surface().row_text(2), "status");
+        assert_eq!(term.surface().cursor_pos, Position::new(2, 0));
+
+        // 2. 注入 2 行历史到原生 scrollback，视口向下推移至 y = 2
+        term.sync_inline_frame(
+            &[Line::from("history 1"), Line::from("history 2")],
+            3,
+            |area, buf| {
+                Paragraph::new("prompt\nmid\nfooter").render(area, buf);
+                Some((1, 0))
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            term.surface().scrollback,
+            vec!["history 1".to_owned(), "history 2".to_owned()]
+        );
+        assert_eq!(term.viewport_area(), Rect::new(0, 2, 40, 3));
+        assert_eq!(term.surface().row_text(2), "prompt");
+
+        // 3. 视口扩展到 9 行（2 + 9 = 11 > 10），应向上滚动 1 行并完整绘制
+        term.sync_inline_frame(&[], 9, |area, buf| {
+            let mut rows = Vec::new();
+            for idx in 0..9 {
+                rows.push(Line::from(Span::raw(format!("row {idx}"))));
+            }
+            Paragraph::new(rows).render(area, buf);
+            None
+        })
+        .unwrap();
+        assert_eq!(term.viewport_area(), Rect::new(0, 1, 40, 9));
+        assert_eq!(term.surface().row_text(1), "row 0");
+        assert_eq!(term.surface().row_text(9), "row 8");
+
+        // 4. 收缩到 2 行时，原残留行应被彻底清空
+        term.sync_inline_frame(&[], 2, |area, buf| {
+            Paragraph::new("short 0\nshort 1").render(area, buf);
+            None
+        })
+        .unwrap();
+        assert_eq!(term.viewport_area(), Rect::new(0, 1, 40, 2));
+        assert_eq!(term.surface().row_text(1), "short 0");
+        assert_eq!(term.surface().row_text(2), "short 1");
+        for cleared in 3..10 {
+            assert_eq!(term.surface().row_text(cleared), "");
+        }
+    }
+}

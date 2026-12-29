@@ -326,12 +326,14 @@ impl ToolPipeline {
     ) -> CallExecution {
         // 自此处起无论执行成功、取消、内部出错还是后置钩子失败，均补齐 ToolFinished 并保留 approval_record。
         let hook_input = input.clone();
+        let event_input = summarize_tool_input(&hook_input);
         let _ = self
             .event_tx
             .send(AgentEvent::ToolStarted {
                 turn_id,
                 call_id: call_id.clone(),
                 tool_name: spec.name.clone(),
+                input: Some(event_input),
             })
             .await;
 
@@ -625,6 +627,7 @@ impl ToolPipeline {
         approval_record: Option<ApprovalRecord>,
     ) -> ToolCallOutcome {
         let preview = output.preview(200);
+        let display_output = output.display_text(64 * 1024);
         let _ = self
             .event_tx
             .send(AgentEvent::ToolFinished {
@@ -633,6 +636,7 @@ impl ToolPipeline {
                 tool_name: tool_name.to_owned(),
                 is_error: output.is_error,
                 output_preview: preview,
+                output: display_output,
             })
             .await;
 
@@ -645,5 +649,30 @@ impl ToolPipeline {
             },
             approval_record,
         }
+    }
+}
+
+const MAX_TOOL_INPUT_LEAF_BYTES: usize = 16 * 1024;
+
+fn summarize_tool_input(input: &Value) -> Value {
+    match input {
+        Value::String(s) => {
+            if s.len() <= MAX_TOOL_INPUT_LEAF_BYTES {
+                Value::String(s.clone())
+            } else {
+                let mut end = MAX_TOOL_INPUT_LEAF_BYTES;
+                while end > 0 && !s.is_char_boundary(end) {
+                    end -= 1;
+                }
+                Value::String(format!("{}... [{} bytes]", &s[..end], s.len()))
+            }
+        }
+        Value::Array(items) => Value::Array(items.iter().map(summarize_tool_input).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), summarize_tool_input(v)))
+                .collect(),
+        ),
+        other => other.clone(),
     }
 }

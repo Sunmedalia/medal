@@ -2235,6 +2235,25 @@ async fn runtime_controls_model_switch_thinking_rename_plan_and_snapshot() -> Te
         snap.context.total_estimated_tokens
     );
 
+    // 4.5 active_branch 应精确返回从 SessionCreated 到当前 HEAD 的正序节点，并在 fork 后隔离旧分支
+    let branch_before_fork = handle.active_branch().await?;
+    assert!(branch_before_fork.len() >= 4);
+    assert!(matches!(
+        branch_before_fork.first().map(|e| &e.payload),
+        Some(EntryPayload::SessionCreated { .. })
+    ));
+    let target_fork_id = snap.rewind_points[0]
+        .parent_entry_id
+        .ok_or("missing fork target")?;
+    handle.fork(target_fork_id).await?;
+    assert!(matches!(
+        next_event(&mut rx).await?,
+        AgentEvent::SessionForked { .. }
+    ));
+    let branch_after_fork = handle.active_branch().await?;
+    assert!(branch_after_fork.len() < branch_before_fork.len());
+    assert_eq!(branch_after_fork.last().map(|e| e.id), Some(target_fork_id));
+
     // 5. ClearSessionApprovals 事件确认
     handle.clear_session_approvals().await?;
     assert!(matches!(

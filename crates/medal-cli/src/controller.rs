@@ -4,7 +4,6 @@
 //! Phase 1 的 `rustyline` REPL 与 Phase 2 规划的 `ratatui` 富终端 TUI 均只负责采集输入与渲染输出，
 //! 所有会话状态演进、模型重装与命令分派全部收口在本模块，保持交互界面可无痛演进。
 
-use std::io::Write;
 use std::sync::{Arc, RwLock};
 
 use medal_core::{ModelSwitchSpec, SessionState, SessionStore};
@@ -20,7 +19,7 @@ use crate::config::{FileConfig, ResolvedConfig, resolve_model_override};
 use crate::editor::{CompletionSnapshot, SharedCompletionState};
 use crate::error::CliError;
 use crate::memory::{compose_system_prompt, discover_memory_files};
-use crate::render::TerminalRenderer;
+use crate::render::CommandSink;
 use crate::wiring::{
     WiredSession, build_coding_registry_and_compactor, build_policy_engine, build_provider,
     build_sandbox, spawn_wired_session,
@@ -97,11 +96,11 @@ impl SessionController {
     }
 
     /// 调度执行一条斜杠命令并在控制器内部处理 `SwitchModel` / `SwitchSession` / `NewSession` / `ReloadMemory`。
-    pub async fn execute_slash<W: Write>(
+    pub async fn execute_slash<S: CommandSink>(
         &mut self,
         name: &str,
         args: &str,
-        renderer: &mut TerminalRenderer<W>,
+        renderer: &mut S,
     ) -> Result<CommandAction, CliError> {
         let action = {
             let mut ctx = CommandExecContext {
@@ -150,10 +149,10 @@ impl SessionController {
     }
 
     /// 在运行期空闲时热切换模型与 `ModelProvider`，并同步更新价格、工具子代理与补全目录。
-    pub async fn switch_model<W: Write>(
+    pub async fn switch_model<S: CommandSink>(
         &mut self,
         model_spec: &str,
-        renderer: &mut TerminalRenderer<W>,
+        renderer: &mut S,
     ) -> Result<(), CliError> {
         let next_cfg = self.resolve_live_model(model_spec).await?;
         self.install_model(next_cfg, renderer).await
@@ -198,10 +197,10 @@ impl SessionController {
         Ok(next_cfg)
     }
 
-    pub(crate) async fn install_model<W: Write>(
+    pub(crate) async fn install_model<S: CommandSink>(
         &mut self,
         mut next_cfg: ResolvedConfig,
-        renderer: &mut TerminalRenderer<W>,
+        renderer: &mut S,
     ) -> Result<(), CliError> {
         next_cfg.policy_mode = self.policy_mode;
         let provider = build_provider(&next_cfg)?;
@@ -239,10 +238,10 @@ impl SessionController {
     }
 
     /// 运行期动态切换策略模式（供工具审批快捷键 `[e] auto-edit` 与临时模式恢复复用）。
-    pub async fn set_policy_mode_live<W: Write>(
+    pub async fn set_policy_mode_live<S: CommandSink>(
         &mut self,
         target: PolicyMode,
-        renderer: &mut TerminalRenderer<W>,
+        renderer: &mut S,
     ) -> Result<(), CliError> {
         if self.cfg.read_only && target != PolicyMode::Plan {
             return Err(CliError::Config(
@@ -268,10 +267,10 @@ impl SessionController {
     }
 
     /// 运行期动态切换推理思考深度（供自定义命令 `effort` 临时切换与恢复使用）。
-    pub async fn set_thinking_live<W: Write>(
+    pub async fn set_thinking_live<S: CommandSink>(
         &mut self,
         thinking: ThinkingConfig,
-        renderer: &mut TerminalRenderer<W>,
+        renderer: &mut S,
     ) -> Result<(), CliError> {
         self.wired.handle.set_thinking(thinking).await?;
         if let Some(updated) = drain_local_ack(&mut self.wired.events, renderer, |evt| match evt {
@@ -288,10 +287,10 @@ impl SessionController {
     }
 
     /// 开启一条全新空会话（`/new` / `/clear`）。
-    pub async fn new_session<W: Write>(
+    pub async fn new_session<S: CommandSink>(
         &mut self,
         model_override: Option<&str>,
-        renderer: &mut TerminalRenderer<W>,
+        renderer: &mut S,
     ) -> Result<(), CliError> {
         let mut next_cfg = if let Some(spec) = model_override {
             self.resolve_live_model(spec).await?
@@ -315,11 +314,11 @@ impl SessionController {
     }
 
     /// 切换并恢复另一条历史会话（`/resume <id>`），自动对齐目标会话的最近模型。
-    pub async fn switch_session<W: Write>(
+    pub async fn switch_session<S: CommandSink>(
         &mut self,
         session_id: SessionId,
         fork_entry: Option<EntryId>,
-        renderer: &mut TerminalRenderer<W>,
+        renderer: &mut S,
     ) -> Result<(), CliError> {
         let mut next_cfg = self.cfg.clone();
         if !self.cfg.ephemeral {

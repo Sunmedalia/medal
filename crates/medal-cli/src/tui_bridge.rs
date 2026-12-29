@@ -1,0 +1,1038 @@
+//! 富终端 TUI 组合根桥接层：连接 [`medal_tui`] 纯状态机与 [`SessionController`] 运行时。
+
+use std::io::{self, Stdout};
+use std::path::Path;
+use std::time::Duration;
+
+use crossterm::event::{Event as CrosstermEvent, EventStream};
+use futures::StreamExt;
+use medal_core::{SessionSnapshot, SessionStore, ThinkingConfig};
+use medal_protocol::{AgentEvent, ApprovalDecision, EntryId, PolicyMode, SessionId};
+use medal_provider::{ModelCatalog, ModelPricing};
+use medal_store::JsonlSessionStore;
+use medal_tui::{
+    BannerInfo, CrosstermSurface, InlineTerminal, ModelOption, SessionOption, SlashCommandItem,
+    SlashCompleterKind, TerminalGuard, TerminalSurface, TuiAction, TuiConfig, TuiEvent,
+    TuiSessionInfo, TuiState, desired_viewport_height, hydrate_from_entries,
+    render_inline_viewport, spawn_workspace_indexer,
+};
+use tokio::sync::mpsc;
+
+use crate::catalog_cache::default_medal_home;
+use crate::commands::builtin::current_git_branch;
+use crate::commands::{ArgCompleterKind, CommandAction, SlashCommandRegistry};
+use crate::config::{FileConfig, ResolvedConfig};
+use crate::controller::SessionController;
+use crate::error::CliError;
+use crate::input::{expand_at_mentions, run_local_shell};
+use crate::render::CommandSink;
+use crate::wiring::WiredSession;
+
+/// 将斜杠命令与本地确认事件的文本/报表输出捕获为 [`TuiEvent`] 的前端无关适配器。
+#[derive(Debug, Default)]
+pub struct TuiCommandSink {
+    events: Vec<TuiEvent>,
+    agent_events: Vec<AgentEvent>,
+    pricing: Option<ModelPricing>,
+    report_title: String,
+    diff_mode: bool,
+}
+
+impl TuiCommandSink {
+    /// 构造默认命令输出接收器。
+    pub fn new(
+        pricing: Option<ModelPricing>,
+        report_title: impl Into<String>,
+        diff_mode: bool,
+    ) -> Self {
+        Self {
+            events: Vec::new(),
+            agent_events: Vec::new(),
+            pricing,
+            report_title: report_title.into(),
+            diff_mode,
+        }
+    }
+
+    /// 取出已收集的 [`TuiEvent`] 与控制面 [`AgentEvent`]。
+    pub fn drain(&mut self) -> (Vec<TuiEvent>, Vec<AgentEvent>) {
+        (
+            std::mem::take(&mut self.events),
+            std::mem::take(&mut self.agent_events),
+        )
+    }
+}
+
+impl CommandSink for TuiCommandSink {
+    fn write_notice(&mut self, msg: &str) -> Result<(), CliError> {
+        self.events.push(TuiEvent::Notice {
+            text: msg.to_owned(),
+            is_error: false,
+        });
+        Ok(())
+    }
+
+    fn write_plain(&mut self, text: &str) -> Result<(), CliError> {
+        self.events.push(TuiEvent::CommandReport {
+            title: self.report_title.clone(),
+            body: text.to_owned(),
+            is_diff: self.diff_mode,
+        });
+        Ok(())
+    }
+
+    fn render_context_breakdown(
+        &mut self,
+        breakdown: &medal_core::ContextBreakdown,
+    ) -> Result<(), CliError> {
+        self.events
+            .push(TuiEvent::ContextBreakdown(breakdown.clone()));
+        Ok(())
+    }
+
+    fn render_event(&mut self, event: &AgentEvent) -> Result<(), CliError> {
+        self.agent_events.push(event.clone());
+        Ok(())
+    }
+
+    fn pricing(&self) -> Option<ModelPricing> {
+        self.pricing
+    }
+
+    fn set_pricing(&mut self, pricing: Option<ModelPricing>) {
+        self.pricing = pricing;
+        self.events.push(TuiEvent::PricingUpdated(pricing));
+    }
+}
+
+#[derive(Debug, Default)]
+struct TurnRestoreGuard {
+    active: bool,
+    old_mode: Option<PolicyMode>,
+    old_non_plan: Option<PolicyMode>,
+    old_thinking: Option<ThinkingConfig>,
+    old_cfg: Option<ResolvedConfig>,
+    switched_model: bool,
+}
+
+impl TurnRestoreGuard {
+    async fn restore(&mut self, ctrl: &mut SessionController, state: &mut TuiState, width: u16) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let mut sink = TuiCommandSink::new(ctrl.cfg.catalog_entry.pricing, "restore", false);
+
+        if let Some(old_mode) = self.old_mode.take() {
+            if ctrl.policy_mode != old_mode
+                && let Err(err) = ctrl.set_policy_mode_live(old_mode, &mut sink).await
+            {
+                let _ = sink.write_notice(&format!("failed to restore policy mode: {err}"));
+            }
+            ctrl.previous_non_plan_mode = self.old_non_plan.take();
+        }
+
+        if self.switched_model
+            && let Some(old_cfg) = self.old_cfg.take()
+        {
+            self.switched_model = false;
+            if let Err(err) = ctrl.install_model(old_cfg, &mut sink).await {
+                let _ = sink.write_notice(&format!("failed to restore model: {err}"));
+            }
+        } else if let Some(old_thinking) = self.old_thinking.take()
+            && ctrl.cfg.thinking != old_thinking
+            && let Err(err) = ctrl.set_thinking_live(old_thinking, &mut sink).await
+        {
+            let _ = sink.write_notice(&format!("failed to restore thinking: {err}"));
+        }
+
+        flush_sink_to_state(&mut sink, state, width);
+    }
+}
+
+struct BridgeCtx {
+    ctrl: SessionController,
+    terminal: InlineTerminal<CrosstermSurface<Stdout>>,
+    state: TuiState,
+    restore_guard: TurnRestoreGuard,
+    history_path: std::path::PathBuf,
+}
+
+/// 启动富终端 Inline TUI 交互会话，统一驱动按键流、智能体事件流、异步索引与审批面板。
+pub async fn run_tui_session(
+    cfg: &ResolvedConfig,
+    global_cfg: Option<FileConfig>,
+    project_cfg: Option<FileConfig>,
+    catalog: ModelCatalog,
+    wired: WiredSession,
+    initial_prompt: Option<String>,
+) -> Result<(), CliError> {
+    let mut term_guard = TerminalGuard::enter().map_err(map_tui_err)?;
+    let terminal = InlineTerminal::new(CrosstermSurface::new(io::stdout())).map_err(map_tui_err)?;
+    let ctrl = SessionController::new(wired, cfg.clone(), global_cfg, project_cfg, catalog);
+    let snap = ctrl.wired.handle.snapshot().await?;
+    let init_w = terminal.viewport_area().width;
+
+    let mut state = TuiState::new(
+        build_tui_config(&ctrl),
+        build_session_info(&ctrl, &snap),
+        collect_slash_items(&ctrl.registry),
+        collect_model_options(&ctrl.catalog),
+        init_w,
+    );
+
+    let history_path = default_medal_home().join("history.txt");
+    if !cfg.ephemeral {
+        state
+            .composer
+            .set_history(load_history_lines(&history_path));
+    }
+
+    if ctrl.wired.head_entry_id.is_some() {
+        let entries = ctrl.wired.handle.active_branch().await?;
+        let hydrated = hydrate_from_entries(&entries, ctrl.cfg.catalog_entry.pricing);
+        state.apply_tui_event(TuiEvent::HydrateHistory(hydrated), init_w);
+    }
+
+    let (file_tx, mut file_rx) = mpsc::channel(4);
+    spawn_workspace_indexer(ctrl.cfg.workspace_root.clone(), file_tx);
+
+    let mut ctx = Box::new(BridgeCtx {
+        ctrl,
+        terminal,
+        state,
+        restore_guard: TurnRestoreGuard::default(),
+        history_path,
+    });
+
+    if let Some(first) = initial_prompt
+        && !first.trim().is_empty()
+    {
+        dispatch_actions(vec![TuiAction::SubmitPrompt(first)], &mut ctx).await?;
+    }
+
+    render_current_frame(&mut ctx.terminal, &mut ctx.state)?;
+
+    let loop_res = run_event_loop(&mut ctx, &mut file_rx).await;
+
+    ctx.restore_guard
+        .restore(
+            &mut ctx.ctrl,
+            &mut ctx.state,
+            ctx.terminal.viewport_area().width,
+        )
+        .await;
+    if !ctx.ctrl.cfg.ephemeral {
+        save_history_lines(&ctx.history_path, ctx.state.composer.history());
+    }
+    let _ = ctx.ctrl.wired.handle.shutdown().await;
+    let finish_res = ctx.terminal.finish_inline().map_err(map_tui_err);
+    term_guard.restore();
+    finish_res?;
+
+    if !ctx.ctrl.cfg.ephemeral {
+        let sid = ctx.ctrl.wired.session_id.to_string();
+        let short = &sid[..sid.len().min(8)];
+        println!("Session {sid} ended. Resume with: medal -r {short}");
+    }
+
+    loop_res
+}
+
+async fn run_event_loop(
+    ctx: &mut BridgeCtx,
+    file_rx: &mut mpsc::Receiver<Vec<String>>,
+) -> Result<(), CliError> {
+    let mut event_stream = EventStream::new();
+    let mut ticker = tokio::time::interval(Duration::from_millis(80));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        let animate = ctx.state.needs_animation_tick();
+        tokio::select! {
+            maybe_ct = event_stream.next() => {
+                match maybe_ct {
+                    Some(Ok(ct_evt)) => {
+                        if handle_crossterm_event(ct_evt, ctx).await? {
+                            break;
+                        }
+                    }
+                    Some(Err(err)) => return Err(CliError::Io(err)),
+                    None => break,
+                }
+            }
+            maybe_agent = ctx.ctrl.wired.events.recv() => {
+                let Some(evt) = maybe_agent else {
+                    break;
+                };
+                if handle_agent_event(evt, ctx).await? {
+                    break;
+                }
+            }
+            maybe_files = file_rx.recv() => {
+                if let Some(files) = maybe_files {
+                    let w = ctx.terminal.viewport_area().width;
+                    ctx.state.apply_tui_event(TuiEvent::FileIndexReady(files), w);
+                }
+            }
+            _ = ticker.tick(), if animate => {
+                ctx.state.tick();
+            }
+        }
+        render_current_frame(&mut ctx.terminal, &mut ctx.state)?;
+    }
+
+    Ok(())
+}
+
+async fn handle_crossterm_event(
+    event: CrosstermEvent,
+    ctx: &mut BridgeCtx,
+) -> Result<bool, CliError> {
+    let size = ctx.terminal.surface().size().map_err(map_tui_err)?;
+    match event {
+        CrosstermEvent::Key(key) => {
+            let actions = ctx.state.handle_key(key, size.width, size.height);
+            dispatch_actions(actions, ctx).await
+        }
+        CrosstermEvent::Paste(text) => {
+            ctx.state.handle_paste(&text);
+            Ok(false)
+        }
+        CrosstermEvent::Resize(_, _) => {
+            ctx.terminal.invalidate();
+            Ok(false)
+        }
+        _ => Ok(false),
+    }
+}
+
+async fn handle_agent_event(event: AgentEvent, ctx: &mut BridgeCtx) -> Result<bool, CliError> {
+    let width = ctx.terminal.viewport_area().width;
+    let should_refresh_snap = matches!(
+        event,
+        AgentEvent::TurnCompleted { .. }
+            | AgentEvent::ContextCompacted { .. }
+            | AgentEvent::SessionForked { .. }
+            | AgentEvent::PolicyModeChanged { .. }
+            | AgentEvent::ThinkingChanged { .. }
+            | AgentEvent::ModelChanged { .. }
+    );
+
+    if let AgentEvent::ContextCompacted { checkpoint_id, .. } = &event {
+        ctx.ctrl.wired.head_entry_id = Some(*checkpoint_id);
+    } else if let AgentEvent::SessionForked { new_head_id, .. } = &event {
+        ctx.ctrl.wired.head_entry_id = Some(*new_head_id);
+    } else if let AgentEvent::PolicyModeChanged { current, .. } = &event {
+        ctx.ctrl.policy_mode = *current;
+        ctx.ctrl.cfg.policy_mode = *current;
+        if *current != PolicyMode::Plan {
+            ctx.ctrl.previous_non_plan_mode = Some(*current);
+        }
+    }
+
+    let is_fatal_turn_end = matches!(
+        event,
+        AgentEvent::TurnCompleted { .. }
+            | AgentEvent::Error {
+                recoverable: false,
+                ..
+            }
+    );
+    if is_fatal_turn_end {
+        ctx.restore_guard
+            .restore(&mut ctx.ctrl, &mut ctx.state, width)
+            .await;
+    }
+
+    let actions = ctx.state.apply_agent_event(event, width);
+
+    if should_refresh_snap {
+        if let Ok(snap) = ctx.ctrl.wired.handle.snapshot().await {
+            ctx.state.apply_tui_event(
+                TuiEvent::SessionUpdated(build_session_info(&ctx.ctrl, &snap)),
+                width,
+            );
+        }
+        let branch = current_git_branch(&ctx.ctrl.cfg.workspace_root);
+        ctx.state
+            .apply_tui_event(TuiEvent::GitBranchUpdated(branch), width);
+    }
+
+    dispatch_actions(actions, ctx).await
+}
+
+async fn dispatch_actions(actions: Vec<TuiAction>, ctx: &mut BridgeCtx) -> Result<bool, CliError> {
+    let width = ctx.terminal.viewport_area().width;
+    for action in actions {
+        match action {
+            TuiAction::Quit => return Ok(true),
+            TuiAction::EnterAltScreen => {
+                ctx.terminal.enter_alt_screen().map_err(map_tui_err)?;
+            }
+            TuiAction::LeaveAltScreen => {
+                ctx.terminal.leave_alt_screen().map_err(map_tui_err)?;
+            }
+            TuiAction::RedrawScreen => {
+                ctx.terminal
+                    .reset_screen_for_redraw()
+                    .map_err(map_tui_err)?;
+            }
+            TuiAction::Cancel => {
+                let _ = ctx.ctrl.wired.handle.cancel().await;
+            }
+            TuiAction::SubmitPrompt(raw) => {
+                submit_user_prompt(&raw, None, None, None, None, ctx).await?;
+            }
+            TuiAction::Steer(raw) => {
+                let expanded = expand_at_mentions(&raw, &ctx.ctrl.cfg.workspace_root);
+                for warn in expanded.warnings {
+                    ctx.state.apply_tui_event(
+                        TuiEvent::Notice {
+                            text: warn,
+                            is_error: true,
+                        },
+                        width,
+                    );
+                }
+                let attachments = to_attachment_summaries(&expanded.attachments);
+                ctx.state.apply_tui_event(
+                    TuiEvent::PromptPrepared {
+                        text: raw,
+                        attachments,
+                    },
+                    width,
+                );
+                ctx.ctrl.wired.handle.steer(expanded.final_prompt).await?;
+            }
+            TuiAction::RunLocalShell(command) => handle_local_shell(&command, ctx).await?,
+            TuiAction::ExecuteSlash { name, args } => {
+                if handle_slash_command(&name, &args, ctx).await? {
+                    return Ok(true);
+                }
+            }
+            TuiAction::ApprovalResponse {
+                call_id,
+                decision,
+                switch_to_auto_edit,
+            } => handle_approval_response(call_id, decision, switch_to_auto_edit, ctx).await?,
+            TuiAction::SetPolicyMode(target) => {
+                let mut sink =
+                    TuiCommandSink::new(ctx.ctrl.cfg.catalog_entry.pricing, "mode", false);
+                if let Err(err) = ctx.ctrl.set_policy_mode_live(target, &mut sink).await {
+                    let _ = sink.write_notice(&err.to_string());
+                }
+                flush_sink_to_state(&mut sink, &mut ctx.state, width);
+            }
+            TuiAction::SwitchModel(spec) => switch_model_live(&spec, ctx).await?,
+            TuiAction::SwitchSession(sid) => switch_session_live(sid, None, ctx).await?,
+            TuiAction::ForkToEntry(entry_id) => fork_to_entry_live(entry_id, ctx).await?,
+        }
+    }
+    Ok(false)
+}
+
+async fn handle_local_shell(command: &str, ctx: &mut BridgeCtx) -> Result<(), CliError> {
+    let width = ctx.terminal.viewport_area().width;
+    if ctx.ctrl.cfg.read_only {
+        ctx.state.apply_tui_event(
+            TuiEvent::Notice {
+                text: "local shell disabled by --sandbox read-only".to_owned(),
+                is_error: true,
+            },
+            width,
+        );
+        return Ok(());
+    }
+    let ws = ctx.ctrl.cfg.workspace_root.clone();
+    let cmd_owned = command.to_owned();
+    let exec_res = ctx
+        .terminal
+        .suspend_for_external(|| async move { run_local_shell(&cmd_owned, &ws).await })
+        .await
+        .map_err(map_tui_err)?;
+
+    let (exit_code, notice) = match exec_res {
+        Ok(code) => (Some(code), None),
+        Err(CliError::Interrupted) => (None, Some("local shell interrupted".to_owned())),
+        Err(err) => (None, Some(err.to_string())),
+    };
+    ctx.state.apply_tui_event(
+        TuiEvent::LocalShellFinished {
+            command: command.to_owned(),
+            exit_code,
+            notice,
+        },
+        ctx.terminal.viewport_area().width,
+    );
+    let branch = current_git_branch(&ctx.ctrl.cfg.workspace_root);
+    ctx.state.apply_tui_event(
+        TuiEvent::GitBranchUpdated(branch),
+        ctx.terminal.viewport_area().width,
+    );
+    Ok(())
+}
+
+async fn handle_approval_response(
+    call_id: medal_protocol::ToolCallId,
+    decision: ApprovalDecision,
+    switch_to_auto_edit: bool,
+    ctx: &mut BridgeCtx,
+) -> Result<(), CliError> {
+    let width = ctx.terminal.viewport_area().width;
+    if switch_to_auto_edit && !ctx.ctrl.cfg.read_only {
+        let mut sink = TuiCommandSink::new(ctx.ctrl.cfg.catalog_entry.pricing, "mode", false);
+        if let Err(err) = ctx
+            .ctrl
+            .set_policy_mode_live(PolicyMode::AutoEdit, &mut sink)
+            .await
+        {
+            let _ = sink.write_notice(&err.to_string());
+        }
+        flush_sink_to_state(&mut sink, &mut ctx.state, width);
+    }
+    ctx.ctrl
+        .wired
+        .handle
+        .approve_tool(call_id, decision)
+        .await?;
+    Ok(())
+}
+
+async fn handle_slash_command(
+    name: &str,
+    args: &str,
+    ctx: &mut BridgeCtx,
+) -> Result<bool, CliError> {
+    let width = ctx.terminal.viewport_area().width;
+    let trimmed = args.trim();
+
+    if matches!(name, "model" | "m") && trimmed.is_empty() {
+        ctx.state.apply_tui_event(TuiEvent::OpenModelPicker, width);
+        return Ok(false);
+    }
+    if matches!(name, "resume" | "r") && trimmed.is_empty() {
+        open_session_picker(ctx).await?;
+        return Ok(false);
+    }
+    if name == "rewind" && trimmed.is_empty() {
+        let snap = ctx.ctrl.wired.handle.snapshot().await?;
+        ctx.state
+            .apply_tui_event(TuiEvent::OpenRewindPicker(snap.rewind_points), width);
+        return Ok(false);
+    }
+    if matches!(name, "help" | "?") && trimmed.is_empty() {
+        ctx.state.apply_tui_event(TuiEvent::OpenHelp, width);
+        return Ok(false);
+    }
+    if name == "compact" {
+        let focus = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        ctx.ctrl.wired.handle.compact(focus).await?;
+        ctx.state
+            .apply_tui_event(TuiEvent::CompactionStarted, width);
+        return Ok(false);
+    }
+
+    let prev_sid = ctx.ctrl.wired.session_id;
+    let is_diff = name == "diff";
+    let mut sink = TuiCommandSink::new(
+        ctx.ctrl.cfg.catalog_entry.pricing,
+        format!("/{name}"),
+        is_diff,
+    );
+    let action_res = ctx.ctrl.execute_slash(name, args, &mut sink).await;
+    flush_sink_to_state(&mut sink, &mut ctx.state, width);
+
+    match action_res {
+        Ok(CommandAction::Exit) => return Ok(true),
+        Ok(CommandAction::SubmitPrompt {
+            prompt,
+            label,
+            temporary_mode,
+            temporary_thinking,
+            temporary_model,
+        }) => {
+            submit_user_prompt(
+                &prompt,
+                label.as_deref(),
+                temporary_mode,
+                temporary_thinking,
+                temporary_model.as_deref(),
+                ctx,
+            )
+            .await?;
+        }
+        Ok(_) => {
+            if ctx.ctrl.wired.session_id != prev_sid {
+                sync_after_session_reset(ctx).await?;
+            } else if name == "memory" && trimmed.eq_ignore_ascii_case("reload") {
+                ctx.state.commands = collect_slash_items(&ctx.ctrl.registry);
+            } else if let Ok(snap) = ctx.ctrl.wired.handle.snapshot().await {
+                ctx.state.apply_tui_event(
+                    TuiEvent::SessionUpdated(build_session_info(&ctx.ctrl, &snap)),
+                    width,
+                );
+            }
+        }
+        Err(err) => {
+            ctx.state.apply_tui_event(
+                TuiEvent::Notice {
+                    text: format!("command error: {err}"),
+                    is_error: true,
+                },
+                width,
+            );
+        }
+    }
+    Ok(false)
+}
+
+async fn submit_user_prompt(
+    raw: &str,
+    label: Option<&str>,
+    temporary_mode: Option<PolicyMode>,
+    temporary_thinking: Option<ThinkingConfig>,
+    temporary_model: Option<&str>,
+    ctx: &mut BridgeCtx,
+) -> Result<(), CliError> {
+    let width = ctx.terminal.viewport_area().width;
+    let prompt = if let Some(lbl) = label {
+        ctx.state.apply_tui_event(
+            TuiEvent::Notice {
+                text: format!("running workflow '{lbl}'"),
+                is_error: false,
+            },
+            width,
+        );
+        raw.to_owned()
+    } else {
+        let expanded = expand_at_mentions(raw, &ctx.ctrl.cfg.workspace_root);
+        for warn in expanded.warnings {
+            ctx.state.apply_tui_event(
+                TuiEvent::Notice {
+                    text: warn,
+                    is_error: true,
+                },
+                width,
+            );
+        }
+        let attachments = to_attachment_summaries(&expanded.attachments);
+        ctx.state.apply_tui_event(
+            TuiEvent::PromptPrepared {
+                text: raw.to_owned(),
+                attachments,
+            },
+            width,
+        );
+        expanded.final_prompt
+    };
+
+    ctx.restore_guard = TurnRestoreGuard {
+        active: temporary_mode.is_some()
+            || temporary_thinking.is_some()
+            || temporary_model.is_some(),
+        old_mode: temporary_mode.map(|_| ctx.ctrl.policy_mode),
+        old_non_plan: ctx.ctrl.previous_non_plan_mode,
+        old_thinking: temporary_thinking
+            .as_ref()
+            .map(|_| ctx.ctrl.cfg.thinking.clone()),
+        old_cfg: temporary_model.map(|_| ctx.ctrl.cfg.clone()),
+        switched_model: false,
+    };
+
+    let mut sink = TuiCommandSink::new(ctx.ctrl.cfg.catalog_entry.pricing, "turn", false);
+    let prep: Result<(), CliError> = async {
+        if let Some(mode) = temporary_mode {
+            ctx.ctrl.set_policy_mode_live(mode, &mut sink).await?;
+        }
+        if let Some(model) = temporary_model {
+            ctx.ctrl.switch_model(model, &mut sink).await?;
+            ctx.restore_guard.switched_model = true;
+        }
+        if let Some(thinking) = temporary_thinking {
+            ctx.ctrl.set_thinking_live(thinking, &mut sink).await?;
+        }
+        Ok(())
+    }
+    .await;
+    flush_sink_to_state(&mut sink, &mut ctx.state, width);
+
+    if let Err(err) = prep {
+        ctx.restore_guard
+            .restore(&mut ctx.ctrl, &mut ctx.state, width)
+            .await;
+        ctx.state.apply_tui_event(
+            TuiEvent::Notice {
+                text: format!("command error: {err}"),
+                is_error: true,
+            },
+            width,
+        );
+        return Ok(());
+    }
+
+    ctx.ctrl.wired.handle.prompt(prompt).await?;
+    Ok(())
+}
+
+async fn open_session_picker(ctx: &mut BridgeCtx) -> Result<(), CliError> {
+    let width = ctx.terminal.viewport_area().width;
+    if ctx.ctrl.cfg.ephemeral {
+        ctx.state.apply_tui_event(
+            TuiEvent::Notice {
+                text: "cannot resume disk sessions in --ephemeral mode".to_owned(),
+                is_error: true,
+            },
+            width,
+        );
+        return Ok(());
+    }
+    let metas = JsonlSessionStore::new(&ctx.ctrl.cfg.session_dir)
+        .list_sessions()
+        .await?;
+    let options: Vec<SessionOption> = metas
+        .into_iter()
+        .map(|m| SessionOption {
+            is_current: m.id == ctx.ctrl.wired.session_id,
+            id: m.id,
+            model: m.model,
+            title: m.title,
+            workspace_root: m.workspace_root,
+            entry_count: m.entry_count,
+            updated_at_ms: m.updated_at_ms,
+        })
+        .collect();
+    ctx.state
+        .apply_tui_event(TuiEvent::OpenSessionPicker(options), width);
+    Ok(())
+}
+
+async fn switch_model_live(spec: &str, ctx: &mut BridgeCtx) -> Result<(), CliError> {
+    let width = ctx.terminal.viewport_area().width;
+    let mut sink = TuiCommandSink::new(ctx.ctrl.cfg.catalog_entry.pricing, "model", false);
+    if let Err(err) = ctx.ctrl.switch_model(spec, &mut sink).await {
+        let _ = sink.write_notice(&err.to_string());
+    }
+    flush_sink_to_state(&mut sink, &mut ctx.state, width);
+    ctx.state.apply_tui_event(
+        TuiEvent::ModelCatalogUpdated(collect_model_options(&ctx.ctrl.catalog)),
+        width,
+    );
+    if let Ok(snap) = ctx.ctrl.wired.handle.snapshot().await {
+        ctx.state.apply_tui_event(
+            TuiEvent::SessionUpdated(build_session_info(&ctx.ctrl, &snap)),
+            width,
+        );
+    }
+    Ok(())
+}
+
+async fn switch_session_live(
+    session_id: SessionId,
+    fork_entry: Option<EntryId>,
+    ctx: &mut BridgeCtx,
+) -> Result<(), CliError> {
+    let width = ctx.terminal.viewport_area().width;
+    let mut sink = TuiCommandSink::new(ctx.ctrl.cfg.catalog_entry.pricing, "resume", false);
+    if let Err(err) = ctx
+        .ctrl
+        .switch_session(session_id, fork_entry, &mut sink)
+        .await
+    {
+        flush_sink_to_state(&mut sink, &mut ctx.state, width);
+        ctx.state.apply_tui_event(
+            TuiEvent::Notice {
+                text: err.to_string(),
+                is_error: true,
+            },
+            width,
+        );
+        return Ok(());
+    }
+    flush_sink_to_state(&mut sink, &mut ctx.state, width);
+    sync_after_session_reset(ctx).await
+}
+
+async fn fork_to_entry_live(entry_id: EntryId, ctx: &mut BridgeCtx) -> Result<(), CliError> {
+    let width = ctx.terminal.viewport_area().width;
+    ctx.ctrl.wired.handle.fork(entry_id).await?;
+    ctx.state.apply_tui_event(
+        TuiEvent::Notice {
+            text: format!(
+                "rewound active branch to {entry_id} (workspace files on disk unchanged)"
+            ),
+            is_error: false,
+        },
+        width,
+    );
+    Ok(())
+}
+
+async fn sync_after_session_reset(ctx: &mut BridgeCtx) -> Result<(), CliError> {
+    let width = ctx.terminal.viewport_area().width;
+    let snap = ctx.ctrl.wired.handle.snapshot().await?;
+    let info = build_session_info(&ctx.ctrl, &snap);
+    let banner = BannerInfo {
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        model_id: info.model_id.clone(),
+        protocol: info.protocol,
+        thinking: info.thinking,
+        effort: info.effort.clone(),
+        policy_mode: info.policy_mode,
+        sandbox_enabled: ctx.ctrl.cfg.sandbox_enabled,
+        workspace: ctx.ctrl.cfg.workspace_root.display().to_string(),
+        git_branch: info.git_branch.clone(),
+        session_id: info.session_id,
+        memory_count: ctx.ctrl.cfg.memory_files.len(),
+        custom_command_count: ctx.ctrl.registry.custom_command_count(),
+    };
+    let entries = ctx.ctrl.wired.handle.active_branch().await?;
+    let history = hydrate_from_entries(&entries, ctx.ctrl.cfg.catalog_entry.pricing);
+    ctx.state.apply_tui_event(
+        TuiEvent::ResetSession {
+            session: info,
+            banner,
+            history,
+        },
+        width,
+    );
+    Ok(())
+}
+
+fn flush_sink_to_state(sink: &mut TuiCommandSink, state: &mut TuiState, width: u16) {
+    let (tui_evts, agent_evts) = sink.drain();
+    for ae in agent_evts {
+        let _ = state.apply_agent_event(ae, width);
+    }
+    for te in tui_evts {
+        state.apply_tui_event(te, width);
+    }
+}
+
+fn render_current_frame(
+    terminal: &mut InlineTerminal<CrosstermSurface<Stdout>>,
+    state: &mut TuiState,
+) -> Result<(), CliError> {
+    if state.is_alt_screen() {
+        let theme = state.theme.clone();
+        let transcript = &state.transcript;
+        let viewer = &mut state.viewer;
+        terminal
+            .draw_fullscreen(|area, buf| viewer.render(area, buf, transcript, &theme))
+            .map_err(map_tui_err)?;
+        return Ok(());
+    }
+
+    let scrollback = state.take_pending_scrollback();
+    let size = terminal.surface().size().map_err(map_tui_err)?;
+    let desired_h = desired_viewport_height(state, size.width, size.height);
+    terminal
+        .sync_inline_frame(&scrollback, desired_h, |area, buf| {
+            render_inline_viewport(state, area, buf)
+        })
+        .map_err(map_tui_err)?;
+    Ok(())
+}
+
+fn build_tui_config(ctrl: &SessionController) -> TuiConfig {
+    let ws_name = ctrl
+        .cfg
+        .workspace_root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map_or_else(
+            || ctrl.cfg.workspace_root.display().to_string(),
+            str::to_owned,
+        );
+    TuiConfig {
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        workspace_name: ws_name,
+        workspace_path: ctrl.cfg.workspace_root.display().to_string(),
+        sandbox_enabled: ctrl.cfg.sandbox_enabled,
+        read_only: ctrl.cfg.read_only,
+        use_color: ctrl.cfg.use_color,
+        memory_count: ctrl.cfg.memory_files.len(),
+        custom_command_count: ctrl.registry.custom_command_count(),
+    }
+}
+
+fn build_session_info(ctrl: &SessionController, snap: &SessionSnapshot) -> TuiSessionInfo {
+    let pricing = ctrl.cfg.catalog_entry.pricing;
+    let estimated_cost_usd = pricing.map(|p| p.estimate_cost_usd(snap.cumulative_usage));
+    TuiSessionInfo {
+        session_id: snap.session_id,
+        model_id: snap.model.clone(),
+        protocol: ctrl.cfg.catalog_entry.protocol,
+        thinking: snap.thinking.mode,
+        effort: snap.thinking.effort.map(|e| e.as_str().to_owned()),
+        policy_mode: snap.policy_mode,
+        context_utilization_percent: snap.context.utilization_percent,
+        cumulative_usage: snap.cumulative_usage,
+        estimated_cost_usd,
+        pricing,
+        git_branch: current_git_branch(&ctrl.cfg.workspace_root),
+    }
+}
+
+fn collect_slash_items(registry: &SlashCommandRegistry) -> Vec<SlashCommandItem> {
+    registry
+        .all_commands()
+        .into_iter()
+        .map(|meta| SlashCommandItem {
+            name: meta.name.clone(),
+            aliases: meta.aliases.clone(),
+            category: meta.category.title().to_owned(),
+            arg_hint: meta.arg_hint.clone(),
+            summary: meta.summary.clone(),
+            completer: map_completer(meta.completer),
+        })
+        .collect()
+}
+
+const fn map_completer(kind: ArgCompleterKind) -> SlashCompleterKind {
+    match kind {
+        ArgCompleterKind::None => SlashCompleterKind::None,
+        ArgCompleterKind::CommandName => SlashCompleterKind::CommandName,
+        ArgCompleterKind::PolicyMode => SlashCompleterKind::PolicyMode,
+        ArgCompleterKind::Effort => SlashCompleterKind::Effort,
+        ArgCompleterKind::ModelId => SlashCompleterKind::ModelId,
+        ArgCompleterKind::SessionId => SlashCompleterKind::SessionId,
+        ArgCompleterKind::PlanArg => SlashCompleterKind::PlanArg,
+        ArgCompleterKind::PermissionsAction => SlashCompleterKind::PermissionsAction,
+        ArgCompleterKind::MemoryAction => SlashCompleterKind::MemoryAction,
+        ArgCompleterKind::ReviewFlag => SlashCompleterKind::ReviewFlag,
+        ArgCompleterKind::FilePath => SlashCompleterKind::FilePath,
+    }
+}
+
+fn collect_model_options(catalog: &ModelCatalog) -> Vec<ModelOption> {
+    catalog
+        .list_entries(None)
+        .into_iter()
+        .map(|e| ModelOption {
+            provider_id: e.provider_id.clone(),
+            model_id: e.model_id.clone(),
+            display_name: e.display_name.clone(),
+            protocol: e.protocol,
+            context_window: e.capabilities.context_window,
+            max_output_tokens: e.capabilities.max_output_tokens,
+            supports_thinking: e.capabilities.supports_thinking,
+            input_per_mtok: e.pricing.map(|p| p.input_per_mtok),
+            output_per_mtok: e.pricing.map(|p| p.output_per_mtok),
+        })
+        .collect()
+}
+
+fn to_attachment_summaries(
+    items: &[crate::input::AttachedItem],
+) -> Vec<medal_tui::AttachmentSummary> {
+    items
+        .iter()
+        .map(|a| medal_tui::AttachmentSummary {
+            display_path: a.display_path.clone(),
+            is_dir: a.is_dir,
+            bytes: a.bytes,
+        })
+        .collect()
+}
+
+fn load_history_lines(path: &Path) -> Vec<String> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .filter(|line| *line != "#V2" && !line.trim().is_empty())
+        .map(|line| line.replace("\\n", "\n"))
+        .collect()
+}
+
+fn save_history_lines(path: &Path, items: &[String]) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut content = String::from("#V2\n");
+    for item in items {
+        let encoded = item.replace('\n', "\\n");
+        content.push_str(&encoded);
+        content.push('\n');
+    }
+    let _ = std::fs::write(path, content);
+}
+
+fn map_tui_err(err: medal_tui::TuiError) -> CliError {
+    match err {
+        medal_tui::TuiError::Io(io_err) => CliError::Io(io_err),
+        medal_tui::TuiError::Terminal(msg) => CliError::Config(msg),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use medal_core::{ContextBreakdown, HeuristicTokenEstimator};
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[test]
+    fn tui_command_sink_collects_notices_diffs_and_context_breakdowns() {
+        let mut sink = TuiCommandSink::new(None, "/diff", true);
+        sink.write_notice("working tree clean").unwrap();
+        sink.write_plain("+++ a/src/lib.rs\n@@ -1 +1 @@\n+ok")
+            .unwrap();
+        sink.render_context_breakdown(&ContextBreakdown {
+            context_window: 200_000,
+            checkpoint_id: None,
+            effective_input_limit: 191_808,
+            compaction_trigger_tokens: 153_446,
+            system_prompt_tokens: 500,
+            tools_tokens: 1_000,
+            compaction_summary_tokens: 0,
+            messages_tokens: 2_000,
+            total_estimated_tokens: 3_500,
+            utilization_percent: 2,
+            active_entry_count: 4,
+            active_message_count: 2,
+            total_dag_entries: 4,
+            needs_compaction: false,
+        })
+        .unwrap();
+
+        let (evts, _) = sink.drain();
+        assert_eq!(evts.len(), 3);
+        assert!(matches!(
+            evts[0],
+            TuiEvent::Notice {
+                is_error: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            evts[1],
+            TuiEvent::CommandReport { is_diff: true, .. }
+        ));
+        assert!(matches!(evts[2], TuiEvent::ContextBreakdown(_)));
+        let _ = HeuristicTokenEstimator;
+    }
+
+    #[test]
+    fn history_round_trip_supports_multiline_and_v2_header() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("history.txt");
+        let entries = vec!["first line".to_owned(), "line a\nline b".to_owned()];
+        save_history_lines(&path, &entries);
+        let loaded = load_history_lines(&path);
+        assert_eq!(loaded, entries);
+    }
+
+    #[test]
+    fn registry_and_catalog_map_cleanly_for_tui_popups() {
+        let reg = SlashCommandRegistry::build(Vec::new());
+        let items = collect_slash_items(&reg);
+        assert!(items.iter().any(|c| c.name == "model"));
+        assert!(items.iter().any(|c| c.name == "rewind"));
+
+        let catalog = ModelCatalog::builtin();
+        let models = collect_model_options(&catalog);
+        assert!(models.iter().any(|m| m.model_id == "claude-sonnet-5-6"));
+    }
+}
