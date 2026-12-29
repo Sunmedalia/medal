@@ -12,6 +12,7 @@ pub mod memory;
 pub mod output;
 pub mod render;
 pub mod repl;
+pub mod tui_bridge;
 pub mod wiring;
 
 use std::io::{self, IsTerminal, Read};
@@ -35,6 +36,7 @@ use crate::input::expand_at_mentions;
 use crate::output::{HeadlessSink, write_last_message_file};
 use crate::render::{TerminalRenderer, Theme};
 use crate::repl::{ApprovalHandler, run_oneshot, run_oneshot_with_sink, run_repl};
+use crate::tui_bridge::run_tui_session;
 use crate::wiring::{
     build_provider, resolve_entry_id_prefix, resolve_session_id_prefix, spawn_wired_session,
 };
@@ -197,7 +199,19 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
                 let provider = build_provider(&resolved)?;
                 let wired = spawn_wired_session(&resolved, provider, resume_id, fork_id).await?;
                 let initial = (!cli.prompt.is_empty()).then(|| cli.prompt.join(" "));
-                run_repl(&resolved, global_cfg, project_cfg, catalog, wired, initial).await
+                if !cli.no_tui && io::stdin().is_terminal() && io::stdout().is_terminal() {
+                    Box::pin(run_tui_session(
+                        &resolved,
+                        global_cfg,
+                        project_cfg,
+                        catalog,
+                        wired,
+                        initial,
+                    ))
+                    .await
+                } else {
+                    run_repl(&resolved, global_cfg, project_cfg, catalog, wired, initial).await
+                }
             }
         }
     }
@@ -411,15 +425,27 @@ async fn handle_resume_subcommand(
 
     let provider = build_provider(&resumed_cfg)?;
     let wired = spawn_wired_session(&resumed_cfg, provider, Some(target_id), fork_id).await?;
-    run_repl(
-        &resumed_cfg,
-        global_cfg.cloned(),
-        project_cfg.cloned(),
-        resumed_catalog,
-        wired,
-        initial_prompt,
-    )
-    .await
+    if !cli.no_tui && io::stdin().is_terminal() && io::stdout().is_terminal() {
+        Box::pin(run_tui_session(
+            &resumed_cfg,
+            global_cfg.cloned(),
+            project_cfg.cloned(),
+            resumed_catalog,
+            wired,
+            initial_prompt,
+        ))
+        .await
+    } else {
+        run_repl(
+            &resumed_cfg,
+            global_cfg.cloned(),
+            project_cfg.cloned(),
+            resumed_catalog,
+            wired,
+            initial_prompt,
+        )
+        .await
+    }
 }
 
 fn resolve_headless_prompt(

@@ -548,7 +548,13 @@ fn project_discovery_skips_external_symlinks() -> TestResult {
     symlink(".env", ws.join("MEDAL.md"))?;
     symlink(&file, cmds.join("check.md"))?;
     symlink(&external, cmds.join("nested"))?;
-    assert!(medal_cli::memory::discover_memory_files(&home, &ws).is_empty());
-    assert!(medal_cli::commands::discover_custom_commands(&home, &ws).is_empty());
+    assert_eq!(
+        medal_cli::memory::discover_memory_files(&home, &ws),
+        Vec::new()
+    );
+    assert_eq!(
+        medal_cli::commands::discover_custom_commands(&home, &ws),
+        Vec::new()
+    );
     Ok(())
 }

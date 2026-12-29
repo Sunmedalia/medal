@@ -161,6 +161,9 @@ pub enum AgentEvent {
         call_id: ToolCallId,
         /// 工具名称。
         tool_name: String,
+        /// 可选精简工具入参摘要，供富终端 TUI 展示精确工具头（向后兼容旧版协议）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input: Option<Value>,
     },
     /// 长耗时工具或子代理发出的可选进度通知。
     ToolProgress {
@@ -183,6 +186,9 @@ pub enum AgentEvent {
         is_error: bool,
         /// 供终端简洁展示的单行结果预览。
         output_preview: String,
+        /// 可选多行完整输出文本（受控上限裁剪），供富终端 TUI 渲染 Diff 与详情展开。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
     },
     /// 新的压缩检查点已持久化写入会话 DAG。
     ContextCompacted {
@@ -321,10 +327,43 @@ mod tests {
                 title: "new title".to_owned(),
             },
             AgentEvent::SessionApprovalsCleared { cleared_count: 2 },
+            AgentEvent::ToolStarted {
+                turn_id: TurnId::new(),
+                call_id: ToolCallId::new("c_t").unwrap(),
+                tool_name: "read_file".to_owned(),
+                input: Some(json!({"path": "src/lib.rs"})),
+            },
+            AgentEvent::ToolFinished {
+                turn_id: TurnId::new(),
+                call_id: ToolCallId::new("c_t").unwrap(),
+                tool_name: "read_file".to_owned(),
+                is_error: false,
+                output_preview: "ok".to_owned(),
+                output: Some("line 1\nline 2".to_owned()),
+            },
         ] {
             let decoded: AgentEvent =
                 serde_json::from_str(&serde_json::to_string(&extra_evt).unwrap()).unwrap();
             assert_eq!(extra_evt, decoded);
         }
+
+        // 向后兼容：旧版不包含 input / output 字段的 JSON 应平滑反序列化为 None。
+        let legacy_started: AgentEvent = serde_json::from_str(
+            r#"{"event":"tool_started","turn_id":"01900000-0000-7000-8000-000000000001","call_id":"c1","tool_name":"read_file"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            legacy_started,
+            AgentEvent::ToolStarted { input: None, .. }
+        ));
+
+        let legacy_finished: AgentEvent = serde_json::from_str(
+            r#"{"event":"tool_finished","turn_id":"01900000-0000-7000-8000-000000000001","call_id":"c1","tool_name":"read_file","is_error":false,"output_preview":"ok"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            legacy_finished,
+            AgentEvent::ToolFinished { output: None, .. }
+        ));
     }
 }

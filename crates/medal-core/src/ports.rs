@@ -345,6 +345,69 @@ impl ToolOutput {
         }
         out
     }
+
+    /// 保留原始换行的多行展示文本（受限于 `max_bytes` UTF-8 字符边界），用于 TUI 渲染 Diff 与详情面板。
+    pub fn display_text(&self, max_bytes: usize) -> Option<String> {
+        if max_bytes == 0 {
+            return None;
+        }
+        let mut combined = String::new();
+        for block in &self.content {
+            match block {
+                ToolOutputBlock::Text { text } => {
+                    if !combined.is_empty() && !combined.ends_with('\n') {
+                        combined.push('\n');
+                    }
+                    combined.push_str(text);
+                }
+                ToolOutputBlock::TruncatedNotice {
+                    original_bytes,
+                    kept_bytes,
+                    spill_path,
+                } => {
+                    if !combined.is_empty() && !combined.ends_with('\n') {
+                        combined.push('\n');
+                    }
+                    let _ = write!(
+                        combined,
+                        "[truncated: kept {kept_bytes} of {original_bytes} bytes"
+                    );
+                    if let Some(path) = spill_path {
+                        let _ = write!(combined, ", spilled to {path}");
+                    }
+                    combined.push(']');
+                }
+                _ => {}
+            }
+        }
+
+        if combined.trim().is_empty() {
+            return None;
+        }
+
+        if combined.len() <= max_bytes {
+            return Some(combined);
+        }
+
+        let suffix = "\n... [truncated for display]";
+        if max_bytes <= suffix.len() {
+            let mut end = max_bytes.min(combined.len());
+            while end > 0 && !combined.is_char_boundary(end) {
+                end -= 1;
+            }
+            let prefix = &combined[..end];
+            return (!prefix.is_empty()).then(|| prefix.to_owned());
+        }
+
+        let budget = max_bytes.saturating_sub(suffix.len());
+        let mut end = budget.min(combined.len());
+        while end > 0 && !combined.is_char_boundary(end) {
+            end -= 1;
+        }
+        let mut truncated = combined[..end].to_owned();
+        truncated.push_str(suffix);
+        Some(truncated)
+    }
 }
 
 /// 统一工具端口：内置 Coding 工具、MCP 远端工具、Subagent 委派工具全部实现此 Trait。
@@ -620,5 +683,41 @@ mod tests {
         assert_eq!(exact.preview(4), "你好世界");
         assert_eq!(exact.preview(3), "你好世...");
         assert_eq!(exact.preview(0), "...");
+    }
+
+    #[test]
+    fn tool_output_display_text_preserves_lines_and_truncates_utf8_safely() {
+        assert_eq!(ToolOutput::text("  \n ").display_text(100), None);
+        assert_eq!(ToolOutput::text("hello").display_text(0), None);
+
+        let multi = ToolOutput {
+            content: vec![
+                ToolOutputBlock::text("line 1\nline 2"),
+                ToolOutputBlock::TruncatedNotice {
+                    original_bytes: 200,
+                    kept_bytes: 50,
+                    spill_path: Some("/tmp/spill.txt".to_owned()),
+                },
+            ],
+            is_error: false,
+        };
+        let full = multi.display_text(1024).unwrap();
+        assert!(full.contains("line 1\nline 2"));
+        assert!(full.contains("spilled to /tmp/spill.txt"));
+
+        let cjk = ToolOutput::text("你好世界和平".repeat(10));
+        let capped = cjk.display_text(40).unwrap();
+        assert!(capped.ends_with("... [truncated for display]"));
+
+        // 极小 max_bytes（<= suffix.len()）不应返回空字符串 Some("")，且严守字节上限
+        let ascii_long = ToolOutput::text("abcdefghijklmnopqrstuvwxyz0123456789");
+        let tiny_ascii = ascii_long.display_text(10).unwrap();
+        assert_eq!(tiny_ascii, "abcdefghij");
+        assert!(tiny_ascii.len() <= 10);
+
+        assert_eq!(ToolOutput::text("你好世界").display_text(2), None);
+        let tiny_cjk = cjk.display_text(5).unwrap();
+        assert_eq!(tiny_cjk, "你");
+        assert!(tiny_cjk.len() <= 5);
     }
 }

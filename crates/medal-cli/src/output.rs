@@ -272,6 +272,7 @@ mod tests {
                 turn_id: tid,
                 call_id: cid.clone(),
                 tool_name: "read_file".to_owned(),
+                input: None,
             },
             AgentEvent::ToolFinished {
                 turn_id: tid,
@@ -279,6 +280,7 @@ mod tests {
                 tool_name: "read_file".to_owned(),
                 is_error: false,
                 output_preview: "ok".to_owned(),
+                output: None,
             },
             AgentEvent::ModelTextDelta {
                 turn_id: tid,
@@ -291,6 +293,7 @@ mod tests {
                 tool_name: "write_file".to_owned(),
                 is_error: true,
                 output_preview: "denied".to_owned(),
+                output: None,
             },
             AgentEvent::ModelTextDelta {
                 turn_id: tid,

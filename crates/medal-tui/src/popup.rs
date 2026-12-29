@@ -1,0 +1,2369 @@
+//! 自动补全浮窗（`/` 命令、参数与异步 `@file` 模糊索引）、交互选择器、审批面板与 `Ctrl+O` 全屏查看器。
+
+use std::collections::{BTreeSet, VecDeque};
+use std::path::PathBuf;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ignore::WalkBuilder;
+use medal_core::RewindPoint;
+use medal_protocol::{CapabilityKind, SessionId, ToolCallId, TurnId};
+use medal_provider::WireProtocol;
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Widget;
+use serde_json::Value;
+use tokio::sync::mpsc;
+
+use crate::diff::build_edit_preview_diff;
+use crate::theme::ThemePalette;
+use crate::transcript::{
+    TranscriptEntry, TranscriptLog, format_tool_header, render_entry_inspector,
+};
+use crate::wrap::{display_width, truncate_line_to_width, truncate_str_to_width, wrap_line};
+
+const MAX_INDEXED_FILES: usize = 4_000;
+const MAX_POPUP_ROWS: usize = 8;
+
+/// 斜杠命令参数补全种类（与 `medal-cli` 注册表一一对应）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlashCompleterKind {
+    /// 无补全候选。
+    None,
+    /// 补全斜杠命令名（用于 `/help <cmd>`）。
+    CommandName,
+    /// 补全策略模式。
+    PolicyMode,
+    /// 补全推理思考深度。
+    Effort,
+    /// 补全模型 ID。
+    ModelId,
+    /// 补全会话 ID。
+    SessionId,
+    /// 补全 `/plan` 参数。
+    PlanArg,
+    /// 补全 `/permissions` 子动作。
+    PermissionsAction,
+    /// 补全 `/memory` 子动作。
+    MemoryAction,
+    /// 补全 `/review` 选项。
+    ReviewFlag,
+    /// 补全工作区相对路径。
+    FilePath,
+}
+
+/// 斜杠命令元信息快照（供实时补全与 `/help` 展示）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlashCommandItem {
+    /// 主命令名（不含 `/`）。
+    pub name: String,
+    /// 别名列表。
+    pub aliases: Vec<String>,
+    /// 所属分类标题。
+    pub category: String,
+    /// 参数签名提示。
+    pub arg_hint: Option<String>,
+    /// 单行描述。
+    pub summary: String,
+    /// 参数补全类型。
+    pub completer: SlashCompleterKind,
+}
+
+/// 模型目录候选项（供 `Ctrl+P` / `/model` 选择器使用）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelOption {
+    /// 提供商标识。
+    pub provider_id: String,
+    /// 模型 ID。
+    pub model_id: String,
+    /// 展示名。
+    pub display_name: String,
+    /// 线协议。
+    pub protocol: WireProtocol,
+    /// 上下文窗口长度。
+    pub context_window: u64,
+    /// 最大输出长度。
+    pub max_output_tokens: u64,
+    /// 是否支持思考。
+    pub supports_thinking: bool,
+    /// 输入单价（$/1M tokens）。
+    pub input_per_mtok: Option<f64>,
+    /// 输出单价（$/1M tokens）。
+    pub output_per_mtok: Option<f64>,
+}
+
+/// 会话候选项（供 `/resume` 交互选择器使用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionOption {
+    /// 会话 ID。
+    pub id: SessionId,
+    /// 最近使用的模型名。
+    pub model: String,
+    /// 人类可读标题。
+    pub title: Option<String>,
+    /// 绑定的工作区根目录。
+    pub workspace_root: Option<String>,
+    /// 事件条目数。
+    pub entry_count: usize,
+    /// 最近活跃时间戳（毫秒）。
+    pub updated_at_ms: i64,
+    /// 是否为当前正在运行的会话。
+    pub is_current: bool,
+}
+
+/// 工作区相对路径模糊搜索索引（由后台线程异步构建，永不阻塞渲染）。
+#[derive(Debug, Clone, Default)]
+pub struct FileIndex {
+    /// 相对工作区的有序路径清单（目录后缀 `/`）。
+    pub files: Vec<String>,
+    /// 后台初次扫描是否已完成。
+    pub ready: bool,
+}
+
+/// 在独立后台线程扫描工作区路径并发送给主 TUI 循环。
+pub fn spawn_workspace_indexer(workspace_root: PathBuf, tx: mpsc::Sender<Vec<String>>) {
+    std::thread::spawn(move || {
+        let walker = WalkBuilder::new(&workspace_root)
+            .max_depth(Some(6))
+            .hidden(false)
+            .filter_entry(|e| e.file_name() != ".git" && e.file_name() != "target")
+            .build();
+
+        let mut files = Vec::new();
+        for entry in walker.flatten() {
+            let path = entry.path();
+            if path == workspace_root {
+                continue;
+            }
+            let Ok(rel) = path.strip_prefix(&workspace_root) else {
+                continue;
+            };
+            let mut label = rel.display().to_string();
+            if path.is_dir() {
+                label.push('/');
+            }
+            files.push(label);
+            if files.len() >= MAX_INDEXED_FILES {
+                break;
+            }
+        }
+        files.sort();
+        let _ = tx.blocking_send(files);
+    });
+}
+
+/// 模糊子序列打分器：优先前缀匹配、路径边界与文件名匹配，并返回命中字符下标。
+pub fn fuzzy_score(haystack: &str, needle: &str) -> Option<(i32, Vec<usize>)> {
+    if needle.is_empty() {
+        return Some((0, Vec::new()));
+    }
+    let hay_chars: Vec<char> = haystack.chars().collect();
+    let needle_chars: Vec<char> = needle.to_ascii_lowercase().chars().collect();
+    let mut positions = Vec::with_capacity(needle_chars.len());
+    let mut score = 0i32;
+    let mut h_idx = 0usize;
+    let mut prev_match: Option<usize> = None;
+
+    for &nc in &needle_chars {
+        let mut found = None;
+        while h_idx < hay_chars.len() {
+            let hc = hay_chars[h_idx].to_ascii_lowercase();
+            if hc == nc {
+                found = Some(h_idx);
+                h_idx += 1;
+                break;
+            }
+            h_idx += 1;
+        }
+        let pos = found?;
+        positions.push(pos);
+        score += 10;
+        if pos == 0 {
+            score += 20;
+        }
+        if prev_match.is_some_and(|p| p + 1 == pos) {
+            score += 15;
+        }
+        if pos > 0 && matches!(hay_chars[pos - 1], '/' | '_' | '-' | ':' | '.') {
+            score += 12;
+        }
+        prev_match = Some(pos);
+    }
+
+    // 较短候选在相同命中分下排名更靠前
+    score -= i32::try_from(hay_chars.len().min(200)).unwrap_or(200);
+    Some((score, positions))
+}
+
+/// 单条自动补全候选。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletionItem {
+    /// 主展示字符串。
+    pub display: String,
+    /// 选中后替换进编辑器的文本。
+    pub replacement: String,
+    /// 右侧说明文本。
+    pub description: String,
+    /// `display` 中的模糊命中字符下标（用于高亮）。
+    pub match_indices: Vec<usize>,
+    /// 接受命令后是否自动补尾随空格。
+    pub append_space: bool,
+}
+
+/// 编辑区上方的自动补全浮动面板状态。
+#[derive(Debug, Clone, Default)]
+pub struct AutocompletePopup {
+    /// 当前匹配的候选清单。
+    pub items: Vec<CompletionItem>,
+    /// 当前高亮下标。
+    pub selected: usize,
+    /// 视口滚动起始下标。
+    pub scroll: usize,
+    /// 替换编辑器缓冲区的字节范围 `(start, end)`。
+    pub replace_range: (usize, usize),
+    /// 是否处于可见状态。
+    pub visible: bool,
+    /// 用户是否已用上下方向键在浮窗内移动选择。
+    pub navigated: bool,
+}
+
+impl AutocompletePopup {
+    /// 隐藏浮窗并清空候选。
+    pub fn clear(&mut self) {
+        self.items.clear();
+        self.selected = 0;
+        self.scroll = 0;
+        self.visible = false;
+        self.navigated = false;
+    }
+
+    /// 上移选中项。
+    pub fn select_prev(&mut self) {
+        if self.items.is_empty() {
+            return;
+        }
+        if self.selected == 0 {
+            self.selected = self.items.len() - 1;
+        } else {
+            self.selected -= 1;
+        }
+        self.sync_scroll();
+    }
+
+    /// 下移选中项。
+    pub fn select_next(&mut self) {
+        if self.items.is_empty() {
+            return;
+        }
+        self.selected = (self.selected + 1) % self.items.len();
+        self.sync_scroll();
+    }
+
+    /// 返回当前高亮候选项。
+    pub fn current(&self) -> Option<&CompletionItem> {
+        self.visible
+            .then(|| self.items.get(self.selected))
+            .flatten()
+    }
+
+    fn sync_scroll(&mut self) {
+        if self.selected < self.scroll {
+            self.scroll = self.selected;
+        } else if self.selected >= self.scroll + MAX_POPUP_ROWS {
+            self.scroll = self.selected + 1 - MAX_POPUP_ROWS;
+        }
+    }
+
+    /// 根据当前编辑文本与光标重算 `/` 命令、命令参数与 `@path` 补全候选。
+    pub fn recompute(
+        &mut self,
+        text: &str,
+        cursor: usize,
+        commands: &[SlashCommandItem],
+        models: &[ModelOption],
+        sessions: &[SessionOption],
+        files: &FileIndex,
+    ) {
+        let mut safe_cursor = cursor.min(text.len());
+        while safe_cursor > 0 && !text.is_char_boundary(safe_cursor) {
+            safe_cursor -= 1;
+        }
+        let prefix = &text[..safe_cursor];
+        if prefix.contains('\n') && find_at_prefix(prefix).is_none() {
+            self.clear();
+            return;
+        }
+
+        let trimmed_start = prefix.len() - prefix.trim_start().len();
+        let active_slice = &prefix[trimmed_start..];
+        if !prefix.contains('\n')
+            && let Some(after_slash) = active_slice.strip_prefix('/')
+        {
+            if !after_slash.contains(char::is_whitespace) {
+                let needle = after_slash.to_ascii_lowercase();
+                self.set_candidates(
+                    complete_slash_commands(commands, &needle),
+                    trimmed_start,
+                    prefix.len(),
+                );
+                return;
+            }
+
+            if let Some((cmd_raw, rest)) = after_slash.split_once(char::is_whitespace)
+                && !rest.contains(char::is_whitespace)
+            {
+                let arg_part = rest.trim_start_matches(char::is_whitespace);
+                let arg_start = prefix.len() - arg_part.len();
+                let candidates =
+                    compute_arg_candidates(cmd_raw, arg_part, commands, models, sessions, files);
+                self.set_candidates(candidates, arg_start, prefix.len());
+                return;
+            }
+        }
+
+        if let Some((at_start, needle)) = find_at_prefix(prefix) {
+            self.set_candidates(complete_at_files(files, needle), at_start, prefix.len());
+            return;
+        }
+
+        self.clear();
+    }
+
+    fn set_candidates(&mut self, items: Vec<CompletionItem>, start: usize, end: usize) {
+        self.items = items;
+        self.replace_range = (start, end);
+        self.selected = 0;
+        self.scroll = 0;
+        self.visible = !self.items.is_empty();
+        self.navigated = false;
+    }
+
+    /// 浮窗当前所需显示行数（包含上下边框）。
+    pub fn desired_height(&self) -> u16 {
+        if !self.visible || self.items.is_empty() {
+            return 0;
+        }
+        let rows = u16::try_from(self.items.len().min(MAX_POPUP_ROWS)).unwrap_or(8);
+        rows.saturating_add(2)
+    }
+
+    /// 渲染浮窗内容到指定区域。
+    pub fn render(&self, area: Rect, buf: &mut Buffer, theme: &ThemePalette) {
+        if !self.visible || self.items.is_empty() || area.height < 3 || area.width < 12 {
+            return;
+        }
+        let box_w = usize::from(area.width);
+        let inner_w = box_w.saturating_sub(4);
+        let visible_rows = usize::from(area.height.saturating_sub(2)).min(self.items.len());
+        let mut effective_scroll = self.scroll;
+        if visible_rows > 0 {
+            if self.selected < effective_scroll {
+                effective_scroll = self.selected;
+            } else if self.selected >= effective_scroll + visible_rows {
+                effective_scroll = self.selected + 1 - visible_rows;
+            }
+        }
+        let title = truncate_str_to_width(
+            &format!(" completions ({}/{}) ", self.selected + 1, self.items.len()),
+            box_w.saturating_sub(2),
+        );
+        let fill = box_w
+            .saturating_sub(2)
+            .saturating_sub(display_width(&title));
+        Line::from(vec![
+            Span::styled("╭", theme.border_focus),
+            Span::styled(title, theme.info),
+            Span::styled("─".repeat(fill), theme.border_focus),
+            Span::styled("╮", theme.border_focus),
+        ])
+        .render(Rect::new(area.x, area.y, area.width, 1), buf);
+
+        for row in 0..visible_rows {
+            let idx = effective_scroll + row;
+            let Some(item) = self.items.get(idx) else {
+                break;
+            };
+            let is_sel = idx == self.selected;
+            let base_style = if is_sel {
+                theme.selection
+            } else {
+                theme.normal
+            };
+            let hl_style = if is_sel {
+                theme.selection
+            } else {
+                theme.match_highlight
+            };
+            let desc_style = if is_sel { theme.selection } else { theme.dim };
+
+            let left_budget = (inner_w / 2).max(16).min(inner_w);
+            let mut left_spans = highlight_matched_str(
+                &item.display,
+                &item.match_indices,
+                base_style,
+                hl_style,
+                left_budget,
+            );
+            let left_w: usize = left_spans
+                .iter()
+                .map(|s| display_width(s.content.as_ref()))
+                .sum();
+
+            let mut spans = vec![Span::styled("│ ", theme.border_focus)];
+            spans.append(&mut left_spans);
+
+            let right_budget = inner_w.saturating_sub(left_w).saturating_sub(2);
+            if right_budget > 4 && !item.description.is_empty() {
+                spans.push(Span::styled("  ", base_style));
+                let desc = truncate_str_to_width(&item.description, right_budget);
+                let used = left_w + 2 + display_width(&desc);
+                spans.push(Span::styled(desc, desc_style));
+                let pad = inner_w.saturating_sub(used);
+                if pad > 0 {
+                    spans.push(Span::styled(" ".repeat(pad), base_style));
+                }
+            } else {
+                let pad = inner_w.saturating_sub(left_w);
+                if pad > 0 {
+                    spans.push(Span::styled(" ".repeat(pad), base_style));
+                }
+            }
+            spans.push(Span::styled(" │", theme.border_focus));
+            let row_y = area
+                .y
+                .saturating_add(1)
+                .saturating_add(u16::try_from(row).unwrap_or(0));
+            Line::from(spans).render(Rect::new(area.x, row_y, area.width, 1), buf);
+        }
+
+        let bottom_y = area.y.saturating_add(area.height.saturating_sub(1));
+        Line::from(Span::styled(
+            format!("╰{}╯", "─".repeat(box_w.saturating_sub(2))),
+            theme.border_focus,
+        ))
+        .render(Rect::new(area.x, bottom_y, area.width, 1), buf);
+    }
+}
+
+fn complete_slash_commands(commands: &[SlashCommandItem], needle: &str) -> Vec<CompletionItem> {
+    let mut scored: Vec<(i32, CompletionItem)> = commands
+        .iter()
+        .filter_map(|cmd| {
+            let hint = cmd
+                .arg_hint
+                .as_deref()
+                .map_or_else(String::new, |h| format!(" {h}"));
+            let base_desc = format!("{hint} {}", cmd.summary).trim().to_owned();
+            if let Some((score, idxs)) = fuzzy_score(&cmd.name, needle) {
+                // 偏移 +1 跳过前导 '/'
+                let shifted = idxs.into_iter().map(|i| i + 1).collect();
+                return Some((
+                    score,
+                    CompletionItem {
+                        display: format!("/{}", cmd.name),
+                        replacement: format!("/{}", cmd.name),
+                        description: base_desc,
+                        match_indices: shifted,
+                        append_space: cmd.arg_hint.is_some(),
+                    },
+                ));
+            }
+            let (best_alias, alias_score) = cmd
+                .aliases
+                .iter()
+                .filter_map(|alias| fuzzy_score(alias, needle).map(|(s, _)| (alias, s)))
+                .max_by_key(|(_, s)| *s)?;
+            Some((
+                alias_score.saturating_sub(1),
+                CompletionItem {
+                    display: format!("/{}", cmd.name),
+                    replacement: format!("/{}", cmd.name),
+                    description: if base_desc.is_empty() {
+                        format!("alias /{best_alias}")
+                    } else {
+                        format!("(/{best_alias}) {base_desc}")
+                    },
+                    match_indices: Vec::new(),
+                    append_space: cmd.arg_hint.is_some(),
+                },
+            ))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.display.cmp(&b.1.display)));
+    scored.into_iter().take(60).map(|(_, it)| it).collect()
+}
+
+fn complete_at_files(files: &FileIndex, needle: &str) -> Vec<CompletionItem> {
+    let mut scored: Vec<(i32, CompletionItem)> = files
+        .files
+        .iter()
+        .filter_map(|path| {
+            let (score, idxs) = fuzzy_score(path, needle)?;
+            let shifted = idxs.into_iter().map(|i| i + 1).collect();
+            let replacement = if path.chars().any(char::is_whitespace) {
+                format!("@\"{path}\"")
+            } else {
+                format!("@{path}")
+            };
+            Some((
+                score,
+                CompletionItem {
+                    display: format!("@{path}"),
+                    replacement,
+                    description: if path.ends_with('/') { "dir" } else { "file" }.to_owned(),
+                    match_indices: shifted,
+                    append_space: !path.ends_with('/'),
+                },
+            ))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.display.cmp(&b.1.display)));
+    scored.into_iter().take(60).map(|(_, it)| it).collect()
+}
+
+fn find_at_prefix(before_cursor: &str) -> Option<(usize, &str)> {
+    let at_idx = before_cursor.rfind('@')?;
+    if at_idx > 0 {
+        let prev = before_cursor[..at_idx].chars().next_back()?;
+        if !prev.is_whitespace() && !matches!(prev, '(' | '[' | '"') {
+            return None;
+        }
+    }
+    let after = &before_cursor[at_idx + 1..];
+    if after.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some((at_idx, after))
+}
+
+fn compute_arg_candidates(
+    cmd_raw: &str,
+    arg_prefix: &str,
+    commands: &[SlashCommandItem],
+    models: &[ModelOption],
+    sessions: &[SessionOption],
+    files: &FileIndex,
+) -> Vec<CompletionItem> {
+    let key = cmd_raw.to_ascii_lowercase();
+    let Some(cmd) = commands
+        .iter()
+        .find(|c| c.name == key || c.aliases.iter().any(|a| a == &key))
+    else {
+        return Vec::new();
+    };
+    let needle = arg_prefix.to_ascii_lowercase();
+    match cmd.completer {
+        SlashCompleterKind::PolicyMode => filter_static_choices(
+            &[
+                ("standard", "Ask on write & shell"),
+                ("plan", "Read-only planning mode"),
+                ("auto-edit", "Auto-approve workspace edits"),
+                ("bypass-approvals", "Skip Ask prompts (keep Deny)"),
+                ("dangerously-bypass-all", "Skip soft Deny (keep HardDeny)"),
+            ],
+            &needle,
+        ),
+        SlashCompleterKind::Effort => filter_static_choices(
+            &[
+                ("low", "Low thinking budget"),
+                ("medium", "Balanced thinking budget"),
+                ("high", "Deep reasoning budget"),
+                ("xhigh", "Extra-high reasoning"),
+                ("max", "Maximum reasoning depth"),
+                ("off", "Disable thinking"),
+            ],
+            &needle,
+        ),
+        SlashCompleterKind::PermissionsAction => filter_static_choices(
+            &[
+                ("list", "Inspect rules & session approvals"),
+                ("reset", "Clear session tool approvals"),
+            ],
+            &needle,
+        ),
+        SlashCompleterKind::MemoryAction => filter_static_choices(
+            &[
+                ("list", "List discovered instruction files"),
+                ("reload", "Rescan memory & custom commands"),
+            ],
+            &needle,
+        ),
+        SlashCompleterKind::ReviewFlag => filter_static_choices(
+            &[
+                ("--uncommitted", "Review staged & unstaged changes"),
+                ("--base", "Review diff against base branch"),
+                ("--commit", "Review a specific commit SHA"),
+            ],
+            &needle,
+        ),
+        SlashCompleterKind::CommandName => complete_command_names(commands, &needle),
+        SlashCompleterKind::ModelId => complete_model_ids(models, &needle),
+        SlashCompleterKind::SessionId => complete_session_ids(sessions, &needle),
+        SlashCompleterKind::PlanArg => {
+            let mut out = filter_static_choices(
+                &[("off", "Exit Plan mode"), ("exit", "Exit Plan mode")],
+                &needle,
+            );
+            out.extend(complete_file_items(files, &needle));
+            out
+        }
+        SlashCompleterKind::FilePath => complete_file_items(files, &needle),
+        SlashCompleterKind::None => Vec::new(),
+    }
+}
+
+fn filter_static_choices(choices: &[(&str, &str)], needle: &str) -> Vec<CompletionItem> {
+    choices
+        .iter()
+        .filter_map(|(choice, desc)| {
+            let (_, idxs) = fuzzy_score(choice, needle)?;
+            Some(CompletionItem {
+                display: (*choice).to_owned(),
+                replacement: (*choice).to_owned(),
+                description: (*desc).to_owned(),
+                match_indices: idxs,
+                append_space: false,
+            })
+        })
+        .collect()
+}
+
+fn complete_command_names(commands: &[SlashCommandItem], needle: &str) -> Vec<CompletionItem> {
+    let mut scored: Vec<(i32, CompletionItem)> = commands
+        .iter()
+        .filter_map(|c| {
+            let (score, idxs) = fuzzy_score(&c.name, needle)?;
+            Some((
+                score,
+                CompletionItem {
+                    display: c.name.clone(),
+                    replacement: c.name.clone(),
+                    description: c.summary.clone(),
+                    match_indices: idxs,
+                    append_space: false,
+                },
+            ))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.display.cmp(&b.1.display)));
+    scored.into_iter().take(40).map(|(_, it)| it).collect()
+}
+
+fn complete_model_ids(models: &[ModelOption], needle: &str) -> Vec<CompletionItem> {
+    let mut scored: Vec<(i32, CompletionItem)> = models
+        .iter()
+        .filter_map(|m| {
+            let (score, idxs) = fuzzy_score(&m.model_id, needle)?;
+            Some((
+                score,
+                CompletionItem {
+                    display: m.model_id.clone(),
+                    replacement: m.model_id.clone(),
+                    description: format!("{} · {}k ctx", m.provider_id, m.context_window / 1000),
+                    match_indices: idxs,
+                    append_space: false,
+                },
+            ))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.display.cmp(&b.1.display)));
+    scored.into_iter().take(40).map(|(_, it)| it).collect()
+}
+
+fn complete_session_ids(sessions: &[SessionOption], needle: &str) -> Vec<CompletionItem> {
+    let mut out: Vec<CompletionItem> = sessions
+        .iter()
+        .filter_map(|s| {
+            let sid = s.id.to_string();
+            let short = &sid[..sid.len().min(8)];
+            let (_, idxs) = fuzzy_score(&sid, needle)?;
+            Some(CompletionItem {
+                display: short.to_owned(),
+                replacement: short.to_owned(),
+                description: s
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| format!("{} ({} entries)", s.model, s.entry_count)),
+                match_indices: idxs,
+                append_space: false,
+            })
+        })
+        .collect();
+    if "last".starts_with(needle) {
+        out.insert(
+            0,
+            CompletionItem {
+                display: "last".to_owned(),
+                replacement: "last".to_owned(),
+                description: "Latest session in workspace".to_owned(),
+                match_indices: Vec::new(),
+                append_space: false,
+            },
+        );
+    }
+    out
+}
+
+fn complete_file_items(files: &FileIndex, needle: &str) -> Vec<CompletionItem> {
+    let mut scored: Vec<(i32, CompletionItem)> = files
+        .files
+        .iter()
+        .filter_map(|path| {
+            let (score, idxs) = fuzzy_score(path, needle)?;
+            Some((
+                score,
+                CompletionItem {
+                    display: path.clone(),
+                    replacement: path.clone(),
+                    description: if path.ends_with('/') { "dir" } else { "file" }.to_owned(),
+                    match_indices: idxs,
+                    append_space: false,
+                },
+            ))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.display.cmp(&b.1.display)));
+    scored.into_iter().take(40).map(|(_, it)| it).collect()
+}
+
+fn highlight_matched_str(
+    text: &str,
+    match_indices: &[usize],
+    base_style: Style,
+    hl_style: Style,
+    max_width: usize,
+) -> Vec<Span<'static>> {
+    if max_width == 0 {
+        return Vec::new();
+    }
+    let fits = display_width(text) <= max_width;
+    if !fits && max_width == 1 {
+        return vec![Span::styled("…", base_style)];
+    }
+
+    let budget = if fits {
+        max_width
+    } else {
+        max_width.saturating_sub(1)
+    };
+    let mut spans = Vec::new();
+    let mut cur = String::new();
+    let mut cur_hl = false;
+    let mut width = 0usize;
+
+    for (idx, ch) in text.chars().enumerate() {
+        let cw = crate::wrap::char_display_width(ch);
+        if width.saturating_add(cw) > budget {
+            if !cur.is_empty() {
+                spans.push(Span::styled(
+                    std::mem::take(&mut cur),
+                    if cur_hl { hl_style } else { base_style },
+                ));
+            }
+            if !fits {
+                spans.push(Span::styled("…", base_style));
+            }
+            return spans;
+        }
+        let is_hl = match_indices.contains(&idx);
+        if is_hl != cur_hl && !cur.is_empty() {
+            spans.push(Span::styled(
+                std::mem::take(&mut cur),
+                if cur_hl { hl_style } else { base_style },
+            ));
+        }
+        cur_hl = is_hl;
+        cur.push(ch);
+        width = width.saturating_add(cw);
+    }
+    if !cur.is_empty() {
+        spans.push(Span::styled(
+            cur,
+            if cur_hl { hl_style } else { base_style },
+        ));
+    }
+    spans
+}
+
+/// 挂起的工具人工审批请求条目。
+#[derive(Debug, Clone)]
+pub struct PendingApproval {
+    /// 所属 Turn ID。
+    pub turn_id: TurnId,
+    /// 调用 ID。
+    pub call_id: ToolCallId,
+    /// 工具名称。
+    pub tool_name: String,
+    /// 提议的入参 JSON。
+    pub input: Value,
+    /// 安全能力分类。
+    pub capability: CapabilityKind,
+    /// 触发确认的原因。
+    pub reason: String,
+}
+
+#[derive(Debug, Clone)]
+struct ApprovalPreviewCache {
+    call_id: ToolCallId,
+    width: u16,
+    lines: Vec<Line<'static>>,
+}
+
+/// 审批内联覆盖层状态（支持并发工具多请求 FIFO 排队与拒绝理由输入）。
+#[derive(Debug, Clone, Default)]
+pub struct ApprovalOverlayState {
+    /// 排队中的待审批请求。
+    pub queue: VecDeque<PendingApproval>,
+    /// 当前选中按钮 (`0=once`, `1=session`, `2=auto-edit`, `3=deny`)。
+    pub selected: usize,
+    /// 是否正在输入拒绝理由。
+    pub editing_reason: bool,
+    /// 用户输入的拒绝理由草稿。
+    pub reason_input: String,
+    // 当前页和末页由实际渲染尺寸决定（均从零开始）。
+    preview_pages: std::cell::Cell<(usize, usize)>,
+    preview_cache: std::cell::RefCell<Option<ApprovalPreviewCache>>,
+}
+
+impl ApprovalOverlayState {
+    /// 推入一条待审批请求。
+    pub fn push(&mut self, req: PendingApproval) {
+        self.queue.push_back(req);
+    }
+
+    /// 取出当前队首审批请求并复位本地光标态。
+    pub fn pop_front(&mut self) -> Option<PendingApproval> {
+        let item = self.queue.pop_front();
+        self.selected = 0;
+        self.editing_reason = false;
+        self.reason_input.clear();
+        self.preview_pages.set((0, 0));
+        *self.preview_cache.borrow_mut() = None;
+        item
+    }
+
+    pub(crate) fn page_preview(&self, forward: bool) {
+        let (page, last) = self.preview_pages.get();
+        let next = if forward {
+            page.saturating_add(1).min(last)
+        } else {
+            page.saturating_sub(1)
+        };
+        self.preview_pages.set((next, last));
+    }
+
+    fn ensure_preview_cache(&self, req: &PendingApproval, width: u16, theme: &ThemePalette) {
+        let hit = self
+            .preview_cache
+            .borrow()
+            .as_ref()
+            .is_some_and(|c| c.call_id == req.call_id && c.width == width);
+        if hit {
+            return;
+        }
+        let lines = build_approval_preview_lines(req, width, theme);
+        *self.preview_cache.borrow_mut() = Some(ApprovalPreviewCache {
+            call_id: req.call_id.clone(),
+            width,
+            lines,
+        });
+    }
+
+    fn append_cached_preview(
+        &self,
+        req: &PendingApproval,
+        width: u16,
+        theme: &ThemePalette,
+        avail_preview: usize,
+        body: &mut Vec<Line<'static>>,
+    ) -> (usize, usize) {
+        if avail_preview == 0 {
+            self.preview_pages.set((0, 0));
+            return (0, 0);
+        }
+        self.ensure_preview_cache(req, width, theme);
+        let cache = self.preview_cache.borrow();
+        let preview = cache.as_ref().map_or(&[][..], |c| c.lines.as_slice());
+        let last = preview.len().saturating_sub(1) / avail_preview;
+        let page = self.preview_pages.get().0.min(last);
+        self.preview_pages.set((page, last));
+        body.extend(
+            preview
+                .iter()
+                .skip(page * avail_preview)
+                .take(avail_preview)
+                .cloned(),
+        );
+        (page, last)
+    }
+
+    /// 返回队首待审请求只读引用。
+    pub fn front(&self) -> Option<&PendingApproval> {
+        self.queue.front()
+    }
+
+    /// 审批卡片所需渲染高度。
+    pub fn desired_height(&self, width: u16, max_height: u16, theme: &ThemePalette) -> u16 {
+        let Some(req) = self.front() else {
+            return 0;
+        };
+        self.ensure_preview_cache(req, width, theme);
+        let preview_lines = self
+            .preview_cache
+            .borrow()
+            .as_ref()
+            .map_or(0, |c| c.lines.len())
+            .min(6);
+        let extra_reason = usize::from(self.editing_reason);
+        // 上边框 + 标题 + 原因 + 预览 + 选项栏 + 下边框 = 5 + preview + reason
+        let total = 5usize
+            .saturating_add(preview_lines)
+            .saturating_add(extra_reason);
+        u16::try_from(total)
+            .unwrap_or(max_height)
+            .clamp(7, max_height.max(7))
+    }
+
+    /// 渲染审批卡片并返回（当输入拒绝理由时）硬件光标相对坐标。
+    pub fn render(
+        &self,
+        area: Rect,
+        buf: &mut Buffer,
+        theme: &ThemePalette,
+        read_only: bool,
+    ) -> Option<(u16, u16)> {
+        let req = self.front()?;
+        if area.width < 16 || area.height < 6 {
+            return None;
+        }
+        let box_w = usize::from(area.width);
+        let inner_w = box_w.saturating_sub(4);
+        let queue_badge = if self.queue.len() > 1 {
+            format!(" (1/{}) ", self.queue.len())
+        } else {
+            " ".to_owned()
+        };
+        let title = truncate_str_to_width(
+            &format!(" Approval Required{queue_badge}"),
+            box_w.saturating_sub(2),
+        );
+        let fill = box_w
+            .saturating_sub(2)
+            .saturating_sub(display_width(&title));
+        Line::from(vec![
+            Span::styled("╭", theme.warn),
+            Span::styled(title, theme.warn),
+            Span::styled("─".repeat(fill), theme.warn),
+            Span::styled("╮", theme.warn),
+        ])
+        .render(Rect::new(area.x, area.y, area.width, 1), buf);
+
+        let mut body: Vec<Line<'static>> = Vec::new();
+        let header = escape_untrusted_text(&format_tool_header(&req.tool_name, Some(&req.input)));
+        body.push(Line::from(vec![
+            Span::styled(header, theme.bold),
+            Span::styled(format!("  [{:?}]", req.capability), theme.dim),
+        ]));
+        body.push(Line::from(Span::styled(
+            escape_untrusted_text(&req.reason),
+            theme.dim,
+        )));
+
+        let visible_body = usize::from(
+            area.height
+                .saturating_sub(3 + u16::from(self.editing_reason)),
+        );
+        let avail_preview = visible_body.saturating_sub(body.len());
+        let (page, last) =
+            self.append_cached_preview(req, area.width, theme, avail_preview, &mut body);
+        for row in 0..visible_body {
+            let y = area
+                .y
+                .saturating_add(1)
+                .saturating_add(u16::try_from(row).unwrap_or(0));
+            let mut spans = vec![Span::styled("│ ", theme.warn)];
+            let mut line_w = 0usize;
+            if let Some(line) = body.get(row) {
+                let clipped = crate::wrap::truncate_line_to_width(
+                    line,
+                    u16::try_from(inner_w).unwrap_or(u16::MAX),
+                );
+                line_w = clipped
+                    .spans
+                    .iter()
+                    .map(|s| display_width(s.content.as_ref()))
+                    .sum();
+                spans.extend(clipped.spans);
+            }
+            let pad = inner_w.saturating_sub(line_w);
+            if pad > 0 {
+                spans.push(Span::raw(" ".repeat(pad)));
+            }
+            spans.push(Span::styled(" │", theme.warn));
+            Line::from(spans).render(Rect::new(area.x, y, area.width, 1), buf);
+        }
+
+        let cursor_pos = self.editing_reason.then(|| {
+            let ry = area.y.saturating_add(area.height.saturating_sub(3));
+            render_deny_reason_row(
+                &self.reason_input,
+                Rect::new(area.x, ry, area.width, 1),
+                buf,
+                theme,
+                inner_w,
+            )
+        });
+
+        let opt_y = area.y.saturating_add(area.height.saturating_sub(2));
+        render_approval_options_row(
+            self.selected,
+            read_only,
+            Rect::new(area.x, opt_y, area.width, 1),
+            buf,
+            theme,
+            inner_w,
+        );
+
+        let bottom_y = area.y.saturating_add(area.height.saturating_sub(1));
+        let hint = if last > 0 {
+            truncate_str_to_width(
+                &format!(" {}/{} PgUp/PgDn ", page + 1, last + 1),
+                box_w.saturating_sub(2),
+            )
+        } else {
+            String::new()
+        };
+        let fill = "─".repeat(box_w.saturating_sub(2).saturating_sub(display_width(&hint)));
+        Line::from(Span::styled(format!("╰{hint}{fill}╯"), theme.warn))
+            .render(Rect::new(area.x, bottom_y, area.width, 1), buf);
+
+        cursor_pos
+    }
+}
+
+fn render_deny_reason_row(
+    reason: &str,
+    row_rect: Rect,
+    buf: &mut Buffer,
+    theme: &ThemePalette,
+    inner_w: usize,
+) -> (u16, u16) {
+    let prompt = format!("Deny reason: {reason}");
+    let clipped = truncate_str_to_width(&prompt, inner_w);
+    let pad = inner_w.saturating_sub(display_width(&clipped));
+    Line::from(vec![
+        Span::styled("│ ", theme.warn),
+        Span::styled(clipped.clone(), theme.error),
+        Span::raw(" ".repeat(pad)),
+        Span::styled(" │", theme.warn),
+    ])
+    .render(row_rect, buf);
+    let cx = row_rect
+        .x
+        .saturating_add(2)
+        .saturating_add(u16::try_from(display_width(&clipped)).unwrap_or(0));
+    (cx, row_rect.y)
+}
+
+fn render_approval_options_row(
+    selected: usize,
+    read_only: bool,
+    row_rect: Rect,
+    buf: &mut Buffer,
+    theme: &ThemePalette,
+    inner_w: usize,
+) {
+    let full_options = [
+        ("[y] Once", true),
+        ("[s] Session", true),
+        ("[e] Auto-Edit", !read_only),
+        ("[n] Deny  [r] Reason", true),
+    ];
+    let compact_options = [
+        ("[y]Once", true),
+        ("[s]Sess", true),
+        ("[e]Auto", !read_only),
+        ("[n]/[r]", true),
+    ];
+    let mini_options = [
+        ("[y]", true),
+        ("[s]", true),
+        ("[e]", !read_only),
+        ("[n]/[r]", true),
+    ];
+    let options_width = |opts: &[(&str, bool); 4], sep_w: usize| -> usize {
+        opts.iter().map(|(l, _)| display_width(l)).sum::<usize>() + sep_w * 3
+    };
+    let (options, sep) = if options_width(&full_options, 2) <= inner_w {
+        (full_options, "  ")
+    } else if options_width(&compact_options, 1) <= inner_w {
+        (compact_options, " ")
+    } else {
+        (mini_options, " ")
+    };
+
+    let mut inner_spans = Vec::new();
+    for (idx, (label, enabled)) in options.iter().enumerate() {
+        if idx > 0 {
+            inner_spans.push(Span::raw(sep));
+        }
+        let style = if !enabled {
+            theme.dim
+        } else if idx == selected {
+            theme.selection
+        } else {
+            theme.normal
+        };
+        inner_spans.push(Span::styled((*label).to_owned(), style));
+    }
+    let inner_line = truncate_line_to_width(
+        &Line::from(inner_spans),
+        u16::try_from(inner_w).unwrap_or(u16::MAX),
+    );
+    let used: usize = inner_line
+        .spans
+        .iter()
+        .map(|s| display_width(s.content.as_ref()))
+        .sum();
+    let mut opt_spans = vec![Span::styled("│ ", theme.warn)];
+    opt_spans.extend(inner_line.spans);
+    let pad = inner_w.saturating_sub(used);
+    if pad > 0 {
+        opt_spans.push(Span::raw(" ".repeat(pad)));
+    }
+    opt_spans.push(Span::styled(" │", theme.warn));
+    Line::from(opt_spans).render(row_rect, buf);
+}
+
+fn is_untrusted_terminal_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
+fn escape_untrusted_text(line: &str) -> String {
+    let mut text = String::with_capacity(line.len());
+    for ch in line.chars() {
+        if is_untrusted_terminal_char(ch) {
+            text.extend(ch.escape_debug());
+        } else {
+            text.push(ch);
+        }
+    }
+    text
+}
+
+fn build_approval_preview_lines(
+    req: &PendingApproval,
+    width: u16,
+    theme: &ThemePalette,
+) -> Vec<Line<'static>> {
+    let cols = width.saturating_sub(4).max(1);
+    if req.tool_name == "edit_file"
+        && let (Some(path), Some(old), Some(new)) = (
+            req.input.get("path").and_then(Value::as_str),
+            req.input.get("old_text").and_then(Value::as_str),
+            req.input.get("new_text").and_then(Value::as_str),
+        )
+    {
+        let mut out = Vec::new();
+        for mut line in build_edit_preview_diff(path, old, new, None, theme) {
+            for span in &mut line.spans {
+                if span.content.chars().any(is_untrusted_terminal_char) {
+                    span.content = escape_untrusted_text(span.content.as_ref()).into();
+                }
+            }
+            out.extend(wrap_line(&line, cols, None, None));
+        }
+        return out;
+    }
+
+    if req.tool_name == "shell_exec"
+        && let Some(cmd) = req.input.get("command").and_then(Value::as_str)
+    {
+        let network = req
+            .input
+            .get("allow_network")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut out = wrap_line(
+            &Line::styled(format!("allow_network: {network}"), theme.warn),
+            cols,
+            None,
+            None,
+        );
+        if let Some(cwd) = req.input.get("cwd").and_then(Value::as_str) {
+            let safe_cwd = escape_untrusted_text(&format!("{cwd:?}"));
+            out.extend(wrap_line(
+                &Line::styled(format!("cwd: {safe_cwd}"), theme.dim),
+                cols,
+                None,
+                None,
+            ));
+        }
+        for (idx, line) in cmd.split('\n').enumerate() {
+            let prefix = if idx == 0 { "$ " } else { "| " };
+            let text = format!("{prefix}{}", escape_untrusted_text(line));
+            out.extend(wrap_line(
+                &Line::styled(text, theme.shell_accent),
+                cols,
+                None,
+                None,
+            ));
+        }
+        return out;
+    }
+
+    let pretty = serde_json::to_string_pretty(&req.input).unwrap_or_else(|_| req.input.to_string());
+    let mut out = Vec::new();
+    for line in pretty.lines() {
+        let safe = escape_untrusted_text(line);
+        out.extend(wrap_line(
+            &Line::from(Span::styled(format!("  {safe}"), theme.normal)),
+            cols,
+            None,
+            None,
+        ));
+    }
+    out
+}
+
+/// 通用模糊搜索选择器状态（驱动 Model Picker / Session Picker / Rewind Picker）。
+#[derive(Debug, Clone)]
+pub struct PickerState<T> {
+    /// 面板标题。
+    pub title: String,
+    /// 实时过滤输入框文本。
+    pub filter: String,
+    /// 原始候选项。
+    pub items: Vec<T>,
+    /// 过滤后的 `(原索引, 命中位置)` 列表。
+    pub filtered: Vec<(usize, Vec<usize>)>,
+    /// 当前高亮序号（在 `filtered` 中）。
+    pub selected: usize,
+    /// 滚动偏移。
+    pub scroll: usize,
+    /// 可选过滤开关（例如 Session Picker 的“全部工作区”切换）。
+    pub show_all: bool,
+}
+
+impl<T> PickerState<T> {
+    /// 构造选择器状态。
+    pub fn new(title: impl Into<String>, items: Vec<T>, show_all: bool) -> Self {
+        let filtered = (0..items.len()).map(|i| (i, Vec::new())).collect();
+        Self {
+            title: title.into(),
+            filter: String::new(),
+            items,
+            filtered,
+            selected: 0,
+            scroll: 0,
+            show_all,
+        }
+    }
+
+    /// 向上移动光标。
+    pub fn select_prev(&mut self) {
+        if self.filtered.is_empty() {
+            return;
+        }
+        if self.selected == 0 {
+            self.selected = self.filtered.len() - 1;
+        } else {
+            self.selected -= 1;
+        }
+        self.sync_scroll();
+    }
+
+    /// 向下移动光标。
+    pub fn select_next(&mut self) {
+        if self.filtered.is_empty() {
+            return;
+        }
+        self.selected = (self.selected + 1) % self.filtered.len();
+        self.sync_scroll();
+    }
+
+    /// 返回当前选中原始项。
+    pub fn selected_item(&self) -> Option<&T> {
+        self.filtered
+            .get(self.selected)
+            .and_then(|(idx, _)| self.items.get(*idx))
+    }
+
+    fn sync_scroll(&mut self) {
+        if self.selected < self.scroll {
+            self.scroll = self.selected;
+        } else if self.selected >= self.scroll + MAX_POPUP_ROWS {
+            self.scroll = self.selected + 1 - MAX_POPUP_ROWS;
+        }
+    }
+
+    /// 使用给定字符串提取器重算模糊过滤排序。
+    pub fn refilter(&mut self, mut key_fn: impl FnMut(&T) -> Option<String>) {
+        let needle = self.filter.trim();
+        let mut scored: Vec<(i32, usize, Vec<usize>)> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, item)| {
+                let text = key_fn(item)?;
+                let (score, idxs) = fuzzy_score(&text, needle)?;
+                Some((score, idx, idxs))
+            })
+            .collect();
+        if !needle.is_empty() {
+            scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        }
+        self.filtered = scored
+            .into_iter()
+            .map(|(_, idx, idxs)| (idx, idxs))
+            .collect();
+        self.selected = 0;
+        self.scroll = 0;
+    }
+}
+
+/// 当前正在底部占位的交互式模态覆盖层。
+#[derive(Debug, Clone)]
+pub enum ActiveOverlay {
+    /// 工具人工审批面板（含排队与拒绝理由输入）。
+    Approval(ApprovalOverlayState),
+    /// 模型交互模糊选择器（`Ctrl+P` / `/model`）。
+    ModelPicker(PickerState<ModelOption>),
+    /// 会话恢复模糊选择器（`/resume`）。
+    SessionPicker(PickerState<SessionOption>),
+    /// 非破坏式 DAG 回退选择器（`Esc Esc` / `/rewind`）。
+    RewindPicker(PickerState<RewindPoint>),
+    /// 快捷键与斜杠命令速查卡（`/help`）。
+    Help {
+        /// 当前滚动行偏移。
+        scroll: usize,
+    },
+}
+
+impl ActiveOverlay {
+    /// 返回覆盖层所需渲染高度。
+    pub fn desired_height(&self, width: u16, max_height: u16, theme: &ThemePalette) -> u16 {
+        match self {
+            Self::Approval(app) => app.desired_height(width, max_height, theme),
+            Self::ModelPicker(p) => picker_height(p.filtered.len(), max_height),
+            Self::SessionPicker(p) => picker_height(p.filtered.len(), max_height),
+            Self::RewindPicker(p) => picker_height(p.filtered.len(), max_height),
+            Self::Help { .. } => max_height.clamp(8, 16),
+        }
+    }
+}
+
+fn picker_height(row_count: usize, max_height: u16) -> u16 {
+    let rows = u16::try_from(row_count.clamp(1, MAX_POPUP_ROWS)).unwrap_or(8);
+    // 顶部边框 + 过滤栏 + 行列表 + 底部提示边框
+    rows.saturating_add(3).min(max_height.max(4))
+}
+
+/// 渲染通用模糊选择器浮窗并给出滤框硬件光标坐标。
+pub fn render_picker_box<T>(
+    picker: &PickerState<T>,
+    area: Rect,
+    buf: &mut Buffer,
+    theme: &ThemePalette,
+    mut format_row: impl FnMut(&T) -> (String, String, bool),
+    footer_hint: &str,
+) -> Option<(u16, u16)> {
+    if area.width < 16 || area.height < 4 {
+        return None;
+    }
+    let box_w = usize::from(area.width);
+    let inner_w = box_w.saturating_sub(4);
+    let cursor = render_picker_chrome(picker, area, buf, theme, box_w, inner_w, footer_hint);
+
+    let visible_rows = usize::from(area.height.saturating_sub(3));
+    let mut effective_scroll = picker.scroll;
+    if visible_rows > 0 {
+        if picker.selected < effective_scroll {
+            effective_scroll = picker.selected;
+        } else if picker.selected >= effective_scroll + visible_rows {
+            effective_scroll = picker.selected + 1 - visible_rows;
+        }
+    }
+
+    if picker.filtered.is_empty() {
+        let msg = truncate_str_to_width("(no matching items)", inner_w);
+        let pad = inner_w.saturating_sub(display_width(&msg));
+        Line::from(vec![
+            Span::styled("│ ", theme.border_focus),
+            Span::styled(msg, theme.dim),
+            Span::raw(" ".repeat(pad)),
+            Span::styled(" │", theme.border_focus),
+        ])
+        .render(
+            Rect::new(area.x, area.y.saturating_add(2), area.width, 1),
+            buf,
+        );
+    }
+
+    let needle = picker.filter.trim();
+    for row in 0..visible_rows {
+        let y = area
+            .y
+            .saturating_add(2)
+            .saturating_add(u16::try_from(row).unwrap_or(0));
+        let Some((orig_idx, _)) = picker.filtered.get(effective_scroll + row) else {
+            if !(picker.filtered.is_empty() && row == 0) {
+                Line::from(vec![
+                    Span::styled("│ ", theme.border_focus),
+                    Span::raw(" ".repeat(inner_w)),
+                    Span::styled(" │", theme.border_focus),
+                ])
+                .render(Rect::new(area.x, y, area.width, 1), buf);
+            }
+            continue;
+        };
+        let (left_label, right_meta, is_active) = format_row(&picker.items[*orig_idx]);
+        let label_idxs = if needle.is_empty() {
+            Vec::new()
+        } else {
+            fuzzy_score(&left_label, needle).map_or_else(Vec::new, |(_, pos)| pos)
+        };
+        render_picker_item_row(
+            Rect::new(area.x, y, area.width, 1),
+            buf,
+            theme,
+            inner_w,
+            effective_scroll + row == picker.selected,
+            &left_label,
+            &right_meta,
+            is_active,
+            &label_idxs,
+        );
+    }
+
+    Some(cursor)
+}
+
+fn render_picker_chrome<T>(
+    picker: &PickerState<T>,
+    area: Rect,
+    buf: &mut Buffer,
+    theme: &ThemePalette,
+    box_w: usize,
+    inner_w: usize,
+    footer_hint: &str,
+) -> (u16, u16) {
+    let title = truncate_str_to_width(
+        &format!(" {} ({}) ", picker.title, picker.filtered.len()),
+        box_w.saturating_sub(2),
+    );
+    let fill = box_w
+        .saturating_sub(2)
+        .saturating_sub(display_width(&title));
+    Line::from(vec![
+        Span::styled("╭", theme.border_focus),
+        Span::styled(title, theme.brand),
+        Span::styled("─".repeat(fill), theme.border_focus),
+        Span::styled("╮", theme.border_focus),
+    ])
+    .render(Rect::new(area.x, area.y, area.width, 1), buf);
+
+    let filter_y = area.y.saturating_add(1);
+    let filter_prefix = "Filter: ";
+    let filter_text =
+        truncate_str_to_width(&picker.filter, inner_w.saturating_sub(filter_prefix.len()));
+    let f_pad = inner_w
+        .saturating_sub(filter_prefix.len())
+        .saturating_sub(display_width(&filter_text));
+    Line::from(vec![
+        Span::styled("│ ", theme.border_focus),
+        Span::styled(filter_prefix, theme.dim),
+        Span::styled(filter_text.clone(), theme.normal),
+        Span::raw(" ".repeat(f_pad)),
+        Span::styled(" │", theme.border_focus),
+    ])
+    .render(Rect::new(area.x, filter_y, area.width, 1), buf);
+
+    let bottom_y = area.y.saturating_add(area.height.saturating_sub(1));
+    let clipped_hint = truncate_str_to_width(footer_hint, box_w.saturating_sub(4));
+    let b_fill = box_w
+        .saturating_sub(2)
+        .saturating_sub(display_width(&clipped_hint));
+    Line::from(vec![
+        Span::styled("╰", theme.border_focus),
+        Span::styled(clipped_hint, theme.dim),
+        Span::styled("─".repeat(b_fill), theme.border_focus),
+        Span::styled("╯", theme.border_focus),
+    ])
+    .render(Rect::new(area.x, bottom_y, area.width, 1), buf);
+
+    let cx = area
+        .x
+        .saturating_add(2 + u16::try_from(filter_prefix.len()).unwrap_or(0))
+        .saturating_add(u16::try_from(display_width(&filter_text)).unwrap_or(0));
+    (cx, filter_y)
+}
+
+#[expect(clippy::too_many_arguments, reason = "internal picker row helper")]
+fn render_picker_item_row(
+    row_rect: Rect,
+    buf: &mut Buffer,
+    theme: &ThemePalette,
+    inner_w: usize,
+    is_sel: bool,
+    left_label: &str,
+    right_meta: &str,
+    is_active: bool,
+    idxs: &[usize],
+) {
+    let marker = if is_active { "✓ " } else { "  " };
+    let base_style = if is_sel {
+        theme.selection
+    } else {
+        theme.normal
+    };
+    let hl_style = if is_sel {
+        theme.selection
+    } else {
+        theme.match_highlight
+    };
+    let meta_style = if is_sel { theme.selection } else { theme.dim };
+
+    let left_budget = (inner_w / 2).max(16).min(inner_w);
+    let mut spans = vec![
+        Span::styled("│ ", theme.border_focus),
+        Span::styled(
+            marker,
+            if is_active && !is_sel {
+                theme.success
+            } else {
+                base_style
+            },
+        ),
+    ];
+    let mut left_spans = highlight_matched_str(
+        left_label,
+        idxs,
+        base_style,
+        hl_style,
+        left_budget.saturating_sub(2),
+    );
+    let left_w: usize = 2 + left_spans
+        .iter()
+        .map(|s| display_width(s.content.as_ref()))
+        .sum::<usize>();
+    spans.append(&mut left_spans);
+
+    let right_budget = inner_w.saturating_sub(left_w).saturating_sub(2);
+    if right_budget > 4 && !right_meta.is_empty() {
+        spans.push(Span::styled("  ", base_style));
+        let meta = truncate_str_to_width(right_meta, right_budget);
+        let used = left_w + 2 + display_width(&meta);
+        spans.push(Span::styled(meta, meta_style));
+        let pad = inner_w.saturating_sub(used);
+        if pad > 0 {
+            spans.push(Span::styled(" ".repeat(pad), base_style));
+        }
+    } else {
+        let pad = inner_w.saturating_sub(left_w);
+        if pad > 0 {
+            spans.push(Span::styled(" ".repeat(pad), base_style));
+        }
+    }
+    spans.push(Span::styled(" │", theme.border_focus));
+    Line::from(spans).render(row_rect, buf);
+}
+
+/// 渲染分类快捷键与常用命令速查覆盖层。
+pub fn render_help_overlay(
+    scroll: usize,
+    commands: &[SlashCommandItem],
+    area: Rect,
+    buf: &mut Buffer,
+    theme: &ThemePalette,
+) {
+    if area.width < 16 || area.height < 5 {
+        return;
+    }
+    let box_w = usize::from(area.width);
+    let inner_w = box_w.saturating_sub(4);
+    let title = truncate_str_to_width(" Keyboard Shortcuts & Commands ", box_w.saturating_sub(2));
+    let fill = box_w
+        .saturating_sub(2)
+        .saturating_sub(display_width(&title));
+    Line::from(vec![
+        Span::styled("╭", theme.border_focus),
+        Span::styled(title, theme.brand),
+        Span::styled("─".repeat(fill), theme.border_focus),
+        Span::styled("╮", theme.border_focus),
+    ])
+    .render(Rect::new(area.x, area.y, area.width, 1), buf);
+
+    let mut rows = vec![
+        "Enter submit / mid-turn steer  |  Alt+Enter queue / newline  |  Shift+Enter newline"
+            .to_owned(),
+        "Shift+Tab cycle mode  |  Ctrl+P models  |  Ctrl+T thinking  |  Ctrl+O full transcript"
+            .to_owned(),
+        "Esc cancel/close  |  Esc Esc rewind  |  Ctrl+R history search  |  !cmd local shell"
+            .to_owned(),
+        String::new(),
+    ];
+    for cmd in commands {
+        let hint = cmd
+            .arg_hint
+            .as_deref()
+            .map_or_else(String::new, |h| format!(" {h}"));
+        rows.push(format!(
+            "/{:<26} {}",
+            format!("{}{hint}", cmd.name),
+            cmd.summary
+        ));
+    }
+
+    let visible = usize::from(area.height.saturating_sub(2));
+    let max_scroll = rows.len().saturating_sub(visible);
+    let start = scroll.min(max_scroll);
+
+    for row in 0..visible {
+        let y = area
+            .y
+            .saturating_add(1)
+            .saturating_add(u16::try_from(row).unwrap_or(0));
+        let text = rows.get(start + row).map_or("", String::as_str);
+        let clipped = truncate_str_to_width(text, inner_w);
+        let pad = inner_w.saturating_sub(display_width(&clipped));
+        Line::from(vec![
+            Span::styled("│ ", theme.border_focus),
+            Span::styled(
+                clipped,
+                if start + row < 3 {
+                    theme.info
+                } else {
+                    theme.normal
+                },
+            ),
+            Span::raw(" ".repeat(pad)),
+            Span::styled(" │", theme.border_focus),
+        ])
+        .render(Rect::new(area.x, y, area.width, 1), buf);
+    }
+
+    let bottom_y = area.y.saturating_add(area.height.saturating_sub(1));
+    let hint = truncate_str_to_width(" ↑/↓ scroll · Esc close ", box_w.saturating_sub(2));
+    let b_fill = box_w.saturating_sub(2).saturating_sub(display_width(&hint));
+    Line::from(vec![
+        Span::styled("╰", theme.border_focus),
+        Span::styled(hint, theme.dim),
+        Span::styled("─".repeat(b_fill), theme.border_focus),
+        Span::styled("╯", theme.border_focus),
+    ])
+    .render(Rect::new(area.x, bottom_y, area.width, 1), buf);
+}
+
+/// `Ctrl+O` 全屏 Alternate Screen 详情与历史浏览器状态。
+#[derive(Debug, Clone, Default)]
+pub struct TranscriptViewerState {
+    /// 顶行滚动行号。
+    pub scroll: usize,
+    /// 当前焦点所在的条目索引（用于展开/折叠思考块与工具详细输出）。
+    pub focused_entry: usize,
+    /// 已展开查看完整内容的条目集合。
+    pub expanded: BTreeSet<usize>,
+    /// 全局默认展开开关 (`E`)。
+    pub expand_all: bool,
+    /// 是否激活 `/` 搜索输入框。
+    pub searching: bool,
+    /// 搜索关键字。
+    pub search_query: String,
+    /// 搜索命中的全局渲染行号列表。
+    pub search_matches: Vec<usize>,
+    /// 当前跳到的匹配下标。
+    pub current_match: usize,
+    /// 上次渲染时每个条目的起始行号（供 `Tab` / `BackTab` 精准跳转）。
+    entry_start_lines: Vec<usize>,
+    /// 搜索回车后等待在下次渲染时跳转到首个匹配行。
+    pending_jump_to_match: bool,
+}
+
+impl TranscriptViewerState {
+    /// 打开全屏查看器并定位到最新一条可展开条目。
+    pub fn open(&mut self, entries: &[TranscriptEntry]) {
+        self.focused_entry = entries
+            .iter()
+            .rposition(TranscriptEntry::is_expandable)
+            .unwrap_or_else(|| entries.len().saturating_sub(1));
+        self.scroll = usize::MAX / 2;
+        self.searching = false;
+        self.pending_jump_to_match = false;
+    }
+
+    fn toggle_focused_entry(&mut self) {
+        if !self.expanded.remove(&self.focused_entry) {
+            self.expanded.insert(self.focused_entry);
+        }
+    }
+
+    fn jump_expandable(&mut self, entries: &[TranscriptEntry], forward: bool) {
+        if entries.is_empty() {
+            return;
+        }
+        let target = if forward {
+            ((self.focused_entry + 1)..entries.len())
+                .find(|&idx| entries[idx].is_expandable())
+                .or_else(|| (0..entries.len()).find(|&idx| entries[idx].is_expandable()))
+        } else {
+            (0..self.focused_entry)
+                .rfind(|&idx| entries[idx].is_expandable())
+                .or_else(|| (0..entries.len()).rfind(|&idx| entries[idx].is_expandable()))
+        };
+        if let Some(idx) = target {
+            self.focused_entry = idx;
+            if let Some(&line_y) = self.entry_start_lines.get(idx) {
+                self.scroll = line_y;
+            }
+        }
+    }
+
+    /// 处理全屏查看器下的按键，返回 `false` 表示应退出 Alt-Screen 回到 Inline 视图。
+    pub fn handle_key(
+        &mut self,
+        key: KeyEvent,
+        transcript: &TranscriptLog,
+        screen_height: u16,
+    ) -> bool {
+        if self.searching {
+            return self.handle_search_key(key);
+        }
+
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let entries = transcript.entries();
+        let page = usize::from(screen_height.saturating_sub(4).max(4));
+
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => return false,
+            KeyCode::Char('o') if ctrl => return false,
+            KeyCode::Char('/') => {
+                self.searching = true;
+                self.search_query.clear();
+                self.search_matches.clear();
+                self.current_match = 0;
+                self.pending_jump_to_match = false;
+            }
+            KeyCode::Char('e' | ' ') | KeyCode::Enter => self.toggle_focused_entry(),
+            KeyCode::Char('E') => {
+                self.expand_all = !self.expand_all;
+                if self.expand_all {
+                    for (idx, e) in entries.iter().enumerate() {
+                        if e.is_expandable() {
+                            self.expanded.insert(idx);
+                        }
+                    }
+                } else {
+                    self.expanded.clear();
+                }
+            }
+            KeyCode::Tab | KeyCode::Char(']') => self.jump_expandable(entries, true),
+            KeyCode::BackTab | KeyCode::Char('[') => self.jump_expandable(entries, false),
+            KeyCode::Down | KeyCode::Char('j') => self.scroll = self.scroll.saturating_add(1),
+            KeyCode::Up | KeyCode::Char('k') => self.scroll = self.scroll.saturating_sub(1),
+            KeyCode::PageDown => self.scroll = self.scroll.saturating_add(page),
+            KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(page),
+            KeyCode::Char('g') | KeyCode::Home => self.scroll = 0,
+            KeyCode::Char('G') | KeyCode::End => self.scroll = usize::MAX / 2,
+            KeyCode::Char('n') if !self.search_matches.is_empty() => {
+                let len = self.search_matches.len();
+                let cur = self.current_match.min(len - 1);
+                self.current_match = (cur + 1) % len;
+                if let Some(&line_y) = self.search_matches.get(self.current_match) {
+                    self.scroll = line_y;
+                }
+            }
+            KeyCode::Char('N') if !self.search_matches.is_empty() => {
+                let len = self.search_matches.len();
+                let cur = self.current_match.min(len);
+                self.current_match = cur.checked_sub(1).unwrap_or(len - 1);
+                if let Some(&line_y) = self.search_matches.get(self.current_match) {
+                    self.scroll = line_y;
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn handle_search_key(&mut self, key: KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Esc => self.searching = false,
+            KeyCode::Enter => {
+                self.searching = false;
+                self.current_match = 0;
+                self.pending_jump_to_match = true;
+            }
+            KeyCode::Backspace => {
+                self.search_query.pop();
+                self.current_match = 0;
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.search_query.push(c);
+                self.current_match = 0;
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// 渲染全屏 Transcript 与展开详情视图（并返回搜索框硬件光标坐标）。
+    pub fn render(
+        &mut self,
+        area: Rect,
+        buf: &mut Buffer,
+        transcript: &TranscriptLog,
+        theme: &ThemePalette,
+    ) -> Option<(u16, u16)> {
+        if area.width < 12 || area.height < 4 {
+            return None;
+        }
+        let entries = transcript.entries();
+        let body_w = area.width.saturating_sub(2);
+        let mut rendered_lines: Vec<(usize, Line<'static>)> = Vec::new();
+        self.entry_start_lines.clear();
+
+        for (idx, entry) in entries.iter().enumerate() {
+            self.entry_start_lines.push(rendered_lines.len());
+            let is_exp = self.expand_all || self.expanded.contains(&idx);
+            for line in render_entry_inspector(entry, body_w, theme, is_exp) {
+                for wrapped in wrap_line(&line, body_w, None, None) {
+                    rendered_lines.push((idx, wrapped));
+                }
+            }
+        }
+
+        if self.search_query.is_empty() {
+            self.search_matches.clear();
+            self.current_match = 0;
+        } else {
+            let needle = self.search_query.to_ascii_lowercase();
+            self.search_matches = rendered_lines
+                .iter()
+                .enumerate()
+                .filter_map(|(line_idx, (_, line))| {
+                    let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+                    plain
+                        .to_ascii_lowercase()
+                        .contains(&needle)
+                        .then_some(line_idx)
+                })
+                .collect();
+            if self.current_match >= self.search_matches.len() {
+                self.current_match = 0;
+            }
+            if self.pending_jump_to_match {
+                self.pending_jump_to_match = false;
+                if let Some(&line_y) = self.search_matches.get(self.current_match) {
+                    self.scroll = line_y;
+                }
+            }
+        }
+
+        let content_h = usize::from(area.height.saturating_sub(2));
+        let max_scroll = rendered_lines.len().saturating_sub(content_h);
+        if self.scroll > max_scroll {
+            self.scroll = max_scroll;
+        }
+
+        self.render_header(area, buf, entries.len(), theme);
+        self.render_body(area, buf, content_h, &rendered_lines, entries, theme);
+        self.render_footer(area, buf, theme)
+    }
+
+    fn render_header(
+        &self,
+        area: Rect,
+        buf: &mut Buffer,
+        total_entries: usize,
+        theme: &ThemePalette,
+    ) {
+        let focus_display = if total_entries == 0 {
+            0
+        } else {
+            self.focused_entry.min(total_entries - 1) + 1
+        };
+        let header = format!(
+            " medal transcript inspector · {total_entries} entries · focus #{focus_display} "
+        );
+        let h_clipped = truncate_str_to_width(&header, usize::from(area.width));
+        let h_pad = usize::from(area.width).saturating_sub(display_width(&h_clipped));
+        Line::from(vec![
+            Span::styled(h_clipped, theme.selection),
+            Span::styled(" ".repeat(h_pad), theme.selection),
+        ])
+        .render(Rect::new(area.x, area.y, area.width, 1), buf);
+    }
+
+    fn render_body(
+        &self,
+        area: Rect,
+        buf: &mut Buffer,
+        content_h: usize,
+        rendered_lines: &[(usize, Line<'static>)],
+        entries: &[TranscriptEntry],
+        theme: &ThemePalette,
+    ) {
+        let needle_lower = self.search_query.to_ascii_lowercase();
+        for row in 0..content_h {
+            let y = area
+                .y
+                .saturating_add(1)
+                .saturating_add(u16::try_from(row).unwrap_or(0));
+            let Some((entry_idx, line)) = rendered_lines.get(self.scroll + row) else {
+                continue;
+            };
+            let is_focus = *entry_idx == self.focused_entry
+                && entries
+                    .get(*entry_idx)
+                    .is_some_and(TranscriptEntry::is_expandable);
+            let gutter = if is_focus {
+                Span::styled("▸ ", theme.accent)
+            } else {
+                Span::raw("  ")
+            };
+            let mut spans = vec![gutter];
+            if needle_lower.is_empty() {
+                spans.extend(line.spans.clone());
+            } else {
+                let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+                if plain.to_ascii_lowercase().contains(&needle_lower) {
+                    spans.push(Span::styled(plain, theme.match_highlight));
+                } else {
+                    spans.extend(line.spans.clone());
+                }
+            }
+            let wrapped = wrap_line(&Line::from(spans), area.width, None, None);
+            if let Some(first) = wrapped.into_iter().next() {
+                first.render(Rect::new(area.x, y, area.width, 1), buf);
+            }
+        }
+    }
+
+    fn render_footer(
+        &self,
+        area: Rect,
+        buf: &mut Buffer,
+        theme: &ThemePalette,
+    ) -> Option<(u16, u16)> {
+        let footer_y = area.y.saturating_add(area.height.saturating_sub(1));
+        if self.searching {
+            let bar = format!(
+                "/{}  (matches: {})",
+                self.search_query,
+                self.search_matches.len()
+            );
+            let clipped = truncate_str_to_width(&bar, usize::from(area.width));
+            let pad = usize::from(area.width).saturating_sub(display_width(&clipped));
+            Line::from(vec![
+                Span::styled(clipped, theme.info),
+                Span::raw(" ".repeat(pad)),
+            ])
+            .render(Rect::new(area.x, footer_y, area.width, 1), buf);
+            let max_cx = area.x.saturating_add(area.width.saturating_sub(1));
+            let cx = area
+                .x
+                .saturating_add(1)
+                .saturating_add(u16::try_from(display_width(&self.search_query)).unwrap_or(0))
+                .min(max_cx);
+            return Some((cx, footer_y));
+        }
+
+        let footer = format!(
+            " ↑/↓ scroll · Tab next item · e/Space toggle · E toggle all · / search ({} hits) · Esc/Ctrl+O back ",
+            self.search_matches.len()
+        );
+        let f_clipped = truncate_str_to_width(&footer, usize::from(area.width));
+        let f_pad = usize::from(area.width).saturating_sub(display_width(&f_clipped));
+        Line::from(vec![
+            Span::styled(f_clipped, theme.dim),
+            Span::raw(" ".repeat(f_pad)),
+        ])
+        .render(Rect::new(area.x, footer_y, area.width, 1), buf);
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fuzzy_matcher_ranks_prefix_and_segments_higher_and_tracks_indices() {
+        let (s1, idx1) = fuzzy_score("crates/medal-tui/src/state.rs", "state").unwrap();
+        let (s2, _) =
+            fuzzy_score("crates/medal-store/src/lib.rs", "state").unwrap_or((i32::MIN, vec![]));
+        assert!(s1 > s2);
+        assert_eq!(idx1.len(), 5);
+    }
+
+    #[test]
+    fn autocomplete_matches_slash_commands_args_and_at_paths() {
+        let cmds = vec![
+            SlashCommandItem {
+                name: "model".to_owned(),
+                aliases: vec!["m".to_owned()],
+                category: "Model".to_owned(),
+                arg_hint: Some("[model_id]".to_owned()),
+                summary: "Switch model".to_owned(),
+                completer: SlashCompleterKind::ModelId,
+            },
+            SlashCommandItem {
+                name: "mode".to_owned(),
+                aliases: vec![],
+                category: "Model".to_owned(),
+                arg_hint: Some("[mode]".to_owned()),
+                summary: "Switch mode".to_owned(),
+                completer: SlashCompleterKind::PolicyMode,
+            },
+        ];
+        let models = vec![ModelOption {
+            provider_id: "anthropic".to_owned(),
+            model_id: "claude-sonnet-5-6".to_owned(),
+            display_name: "Sonnet 5.6".to_owned(),
+            protocol: WireProtocol::AnthropicMessages,
+            context_window: 1_000_000,
+            max_output_tokens: 128_000,
+            supports_thinking: true,
+            input_per_mtok: Some(3.0),
+            output_per_mtok: Some(15.0),
+        }];
+        let files = FileIndex {
+            files: vec!["src/main.rs".to_owned(), "Cargo.toml".to_owned()],
+            ready: true,
+        };
+
+        let mut pop = AutocompletePopup::default();
+        pop.recompute("/mo", 3, &cmds, &models, &[], &files);
+        assert!(pop.visible);
+        assert!(pop.items.iter().any(|it| it.replacement == "/model"));
+
+        pop.recompute("/model son", 10, &cmds, &models, &[], &files);
+        assert!(pop.visible);
+        assert_eq!(pop.items[0].replacement, "claude-sonnet-5-6");
+
+        pop.recompute("read @src/ma", 12, &cmds, &models, &[], &files);
+        assert!(pop.visible);
+        assert_eq!(pop.items[0].replacement, "@src/main.rs");
+    }
+
+    #[test]
+    fn highlight_matched_str_respects_max_width_for_trailing_cjk() {
+        let theme = ThemePalette::adaptive(true);
+        let spans = highlight_matched_str("ab你好", &[0], theme.normal, theme.match_highlight, 3);
+        let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(text, "ab…");
+        assert!(display_width(&text) <= 3);
+    }
+
+    #[test]
+    fn picker_box_sizes_exact_rows_scrolls_short_terminals_and_aligns_highlights() {
+        let theme = ThemePalette::adaptive(true);
+        let models = vec![
+            ModelOption {
+                provider_id: "anthropic".to_owned(),
+                model_id: "alpha-model".to_owned(),
+                display_name: "Alpha".to_owned(),
+                protocol: WireProtocol::AnthropicMessages,
+                context_window: 200_000,
+                max_output_tokens: 16_000,
+                supports_thinking: true,
+                input_per_mtok: None,
+                output_per_mtok: None,
+            },
+            ModelOption {
+                provider_id: "openai".to_owned(),
+                model_id: "beta-model".to_owned(),
+                display_name: "Beta".to_owned(),
+                protocol: WireProtocol::OpenAiResponses,
+                context_window: 200_000,
+                max_output_tokens: 16_000,
+                supports_thinking: true,
+                input_per_mtok: None,
+                output_per_mtok: None,
+            },
+            ModelOption {
+                provider_id: "deepseek".to_owned(),
+                model_id: "gamma-model".to_owned(),
+                display_name: "Gamma".to_owned(),
+                protocol: WireProtocol::OpenAiChat,
+                context_window: 128_000,
+                max_output_tokens: 8_000,
+                supports_thinking: true,
+                input_per_mtok: None,
+                output_per_mtok: None,
+            },
+        ];
+
+        let mut picker = PickerState::new("Switch Model", models, false);
+        assert_eq!(picker_height(picker.filtered.len(), 20), 6);
+
+        picker.filter = "gamma".to_owned();
+        picker.refilter(|m| Some(format!("{} {}", m.provider_id, m.model_id)));
+        let area = Rect::new(0, 0, 60, picker_height(picker.filtered.len(), 20));
+        let mut buf = Buffer::empty(area);
+        render_picker_box(
+            &picker,
+            area,
+            &mut buf,
+            &theme,
+            |m| (m.model_id.clone(), m.provider_id.clone(), false),
+            " hint ",
+        );
+        // 选中行（row 2）不应因为复合 key 的前缀偏移把 highlight 错标，且紧接着就是底边框（row 3）
+        assert_eq!(buf.cell((0, 3)).unwrap().symbol(), "╰");
+
+        // 矮终端下即使 selected > visible_rows，选中项仍能滚动进入可见窗口
+        let mut full_picker = PickerState::new("Switch Model", picker.items.clone(), false);
+        full_picker.select_next();
+        full_picker.select_next();
+        let short_area = Rect::new(0, 0, 60, 5); // visible_rows = 2
+        let mut short_buf = Buffer::empty(short_area);
+        render_picker_box(
+            &full_picker,
+            short_area,
+            &mut short_buf,
+            &theme,
+            |m| (m.model_id.clone(), m.provider_id.clone(), false),
+            " hint ",
+        );
+        let row3: String = (0..60)
+            .map(|x| short_buf.cell((x, 3)).unwrap().symbol())
+            .collect();
+        assert!(
+            row3.contains("gamma-model"),
+            "missing selected item in {row3:?}"
+        );
+    }
+
+    #[test]
+    fn help_overlay_only_styles_shortcut_header_rows_when_scrolled() {
+        let theme = ThemePalette::adaptive(true);
+        let cmds: Vec<SlashCommandItem> = (0..6)
+            .map(|i| SlashCommandItem {
+                name: format!("cmd{i}"),
+                aliases: Vec::new(),
+                category: "Cat".to_owned(),
+                arg_hint: None,
+                summary: format!("summary {i}"),
+                completer: SlashCompleterKind::None,
+            })
+            .collect();
+        let area = Rect::new(0, 0, 80, 6);
+        let mut un_scrolled = Buffer::empty(area);
+        render_help_overlay(0, &cmds, area, &mut un_scrolled, &theme);
+        assert_eq!(un_scrolled.cell((2, 1)).unwrap().style().fg, theme.info.fg);
+
+        let mut buf = Buffer::empty(area);
+        render_help_overlay(4, &cmds, area, &mut buf, &theme);
+        assert_ne!(buf.cell((2, 1)).unwrap().style().fg, theme.info.fg);
+        assert_eq!(
+            buf.cell((2, 1)).unwrap().style().fg,
+            Some(ratatui::style::Color::Reset)
+        );
+    }
+
+    #[test]
+    fn transcript_viewer_wraps_long_lines_and_handles_narrowing_search_reverse_without_panic() {
+        let theme = ThemePalette::adaptive(false);
+        let mut log = TranscriptLog::new();
+        log.push(TranscriptEntry::LocalShell {
+            command: format!("echo {}", "alpha_long_token_".repeat(5)),
+            exit_code: Some(0),
+            notice: Some("beta_unique_hit".to_owned()),
+        });
+        log.push(TranscriptEntry::Notice {
+            text: "alpha one\nalpha two\nalpha three\nalpha four\nalpha five\nalpha six".to_owned(),
+            is_error: false,
+        });
+
+        let mut viewer = TranscriptViewerState::default();
+        viewer.open(log.entries());
+
+        let area = Rect::new(0, 0, 40, 10);
+        let mut buf = Buffer::empty(area);
+        viewer.render(area, &mut buf, &log, &theme);
+
+        // 先搜多命中词 "alpha" 并按 'n' 把 current_match 推进到 > 1
+        viewer.handle_key(
+            KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE),
+            &log,
+            10,
+        );
+        for c in "alpha".chars() {
+            viewer.handle_key(
+                KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+                &log,
+                10,
+            );
+        }
+        viewer.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &log, 10);
+        viewer.render(area, &mut buf, &log, &theme);
+        for _ in 0..4 {
+            viewer.handle_key(
+                KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+                &log,
+                10,
+            );
+        }
+        assert!(viewer.current_match > 1);
+
+        // 改搜仅 1 次命中的 "beta_unique_hit"，未重新 render 前直接按 'N' 也不得越界 panic
+        viewer.handle_key(
+            KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE),
+            &log,
+            10,
+        );
+        for c in "beta_unique_hit".chars() {
+            viewer.handle_key(
+                KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+                &log,
+                10,
+            );
+        }
+        viewer.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &log, 10);
+        viewer.render(area, &mut buf, &log, &theme);
+        assert_eq!(viewer.search_matches.len(), 1);
+        viewer.handle_key(
+            KeyEvent::new(KeyCode::Char('N'), KeyModifiers::NONE),
+            &log,
+            10,
+        );
+        assert_eq!(viewer.current_match, 0);
+
+        // 长 LocalShell 命令折行后应完整出现在渲染结果中而非被丢弃
+        viewer.scroll = 0;
+        viewer.search_query.clear();
+        let mut b = Buffer::empty(area);
+        viewer.render(area, &mut b, &log, &theme);
+        let mut unwrapped = String::new();
+        for y in 1..9 {
+            let row: String = (2..40).map(|x| b.cell((x, y)).unwrap().symbol()).collect();
+            unwrapped.push_str(row.trim_end());
+        }
+        assert!(unwrapped.contains("beta_unique_hit"));
+        assert_eq!(unwrapped.matches("alpha_long_token_").count(), 5);
+    }
+
+    #[test]
+    fn autocomplete_matches_aliases_quotes_spaces_and_scrolls_short_terminal() {
+        let theme = ThemePalette::adaptive(false);
+        let cmds = vec![
+            SlashCommandItem {
+                name: "rewind".to_owned(),
+                aliases: vec!["undo".to_owned()],
+                category: "Session".to_owned(),
+                arg_hint: None,
+                summary: "Rewind to a checkpoint".to_owned(),
+                completer: SlashCompleterKind::None,
+            },
+            SlashCommandItem {
+                name: "cmd1".to_owned(),
+                aliases: Vec::new(),
+                category: "Cat".to_owned(),
+                arg_hint: None,
+                summary: "one".to_owned(),
+                completer: SlashCompleterKind::None,
+            },
+            SlashCommandItem {
+                name: "cmd2".to_owned(),
+                aliases: Vec::new(),
+                category: "Cat".to_owned(),
+                arg_hint: None,
+                summary: "two".to_owned(),
+                completer: SlashCompleterKind::None,
+            },
+            SlashCommandItem {
+                name: "cmd3".to_owned(),
+                aliases: Vec::new(),
+                category: "Cat".to_owned(),
+                arg_hint: None,
+                summary: "three".to_owned(),
+                completer: SlashCompleterKind::None,
+            },
+            SlashCommandItem {
+                name: "cmd4".to_owned(),
+                aliases: Vec::new(),
+                category: "Cat".to_owned(),
+                arg_hint: None,
+                summary: "four".to_owned(),
+                completer: SlashCompleterKind::None,
+            },
+            SlashCommandItem {
+                name: "cmd5".to_owned(),
+                aliases: Vec::new(),
+                category: "Cat".to_owned(),
+                arg_hint: None,
+                summary: "five".to_owned(),
+                completer: SlashCompleterKind::None,
+            },
+        ];
+        let files = FileIndex {
+            files: vec!["docs/my spec.md".to_owned()],
+            ready: true,
+        };
+
+        let mut popup = AutocompletePopup::default();
+        // 别名匹配：/und -> /rewind
+        popup.recompute("/und", 4, &cmds, &[], &[], &files);
+        let first = popup.current().expect("alias candidate");
+        assert_eq!(first.replacement, "/rewind");
+        assert!(first.description.contains("/undo"));
+
+        // 带空格路径用 @"..." 包裹
+        popup.recompute("@spec", 5, &cmds, &[], &[], &files);
+        let file_hit = popup.current().expect("file candidate");
+        assert_eq!(file_hit.display, "@docs/my spec.md");
+        assert_eq!(file_hit.replacement, "@\"docs/my spec.md\"");
+
+        // 落在 UTF-8 多字节字符中间的 cursor 不 panic
+        popup.recompute("中文测试", 2, &cmds, &[], &[], &files);
+        assert!(!popup.visible);
+
+        // 矮终端下滚动渲染（visible_rows = 3, selected = 5）
+        popup.recompute("/", 1, &cmds, &[], &[], &files);
+        for _ in 0..5 {
+            popup.select_next();
+        }
+        let area = Rect::new(0, 0, 40, 5);
+        let mut buf = Buffer::empty(area);
+        popup.render(area, &mut buf, &theme);
+        assert_eq!(buf.cell((39, 0)).unwrap().symbol(), "╮");
+        let rows: String = (1..4)
+            .map(|y| {
+                (0..40)
+                    .map(|x| buf.cell((x, y)).unwrap().symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        assert!(rows.contains("/rewind"));
+
+        // 50 列窄屏渲染审批弹窗右边框完整且不溢出
+        let mut app = ApprovalOverlayState::default();
+        app.push(PendingApproval {
+            turn_id: TurnId::new(),
+            call_id: ToolCallId::new("c_narrow").unwrap(),
+            tool_name: "shell_exec".to_owned(),
+            input: serde_json::json!({"command": "echo ok"}),
+            capability: CapabilityKind::ProcessExec,
+            reason: "allow shell".to_owned(),
+        });
+        let app_area = Rect::new(0, 0, 50, 9);
+        let mut app_buf = Buffer::empty(app_area);
+        app.render(app_area, &mut app_buf, &theme, false);
+        assert_eq!(app_buf.cell((49, 0)).unwrap().symbol(), "╮");
+        assert_eq!(app_buf.cell((49, 8)).unwrap().symbol(), "╯");
+        for y in 1..8 {
+            assert_eq!(app_buf.cell((49, y)).unwrap().symbol(), "│");
+        }
+    }
+}

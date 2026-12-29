@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Event-sourced SessionStore backends (crash-safe JSONL and in-memory) for medal."
 
 [dependencies]

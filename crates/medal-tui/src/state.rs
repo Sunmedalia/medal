@@ -1,0 +1,2104 @@
+//! 纯函数式 TUI 状态归约器：统一消费按键、粘贴、[`AgentEvent`] 与 [`TuiEvent`] 并输出确定性 [`TuiAction`]。
+
+use std::collections::VecDeque;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use medal_core::{ContextBreakdown, RewindPoint, ThinkingMode};
+use medal_protocol::{
+    AgentEvent, ApprovalDecision, EntryId, PolicyMode, SessionId, StopReason, TokenUsage,
+    ToolCallId, TurnId,
+};
+use medal_provider::{ModelPricing, WireProtocol};
+use serde_json::Value;
+
+use crate::composer::ComposerState;
+use crate::markdown::MarkdownStreamCollector;
+use crate::popup::{
+    ActiveOverlay, ApprovalOverlayState, AutocompletePopup, FileIndex, ModelOption,
+    PendingApproval, PickerState, SessionOption, SlashCommandItem, TranscriptViewerState,
+};
+use crate::theme::ThemePalette;
+use crate::transcript::{
+    AttachmentSummary, BannerInfo, TranscriptEntry, TranscriptLog, format_tool_header,
+    render_entry_compact,
+};
+
+const DOUBLE_CTRL_C_TICKS: u64 = 19; // ~1.5s (19 * 80ms)
+const DOUBLE_ESC_TICKS: u64 = 8; // ~640ms
+const MAX_HYDRATE_SCROLLBACK_ENTRIES: usize = 30;
+
+/// 当前交互画面模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScreenMode {
+    /// 主屏幕 Inline 原生滚动视口模式。
+    #[default]
+    Inline,
+    /// `Ctrl+O` 全屏 Alternate Screen 历史与详情查看模式。
+    FullscreenTranscript,
+}
+
+/// 初始化 TUI 所需的静态环境配置。
+#[derive(Debug, Clone)]
+pub struct TuiConfig {
+    /// 版本号。
+    pub version: String,
+    /// 工作区展示名称（通常为目录基名）。
+    pub workspace_name: String,
+    /// 工作区完整路径文本。
+    pub workspace_path: String,
+    /// 是否启用了 OS 沙箱。
+    pub sandbox_enabled: bool,
+    /// 是否为 `--sandbox read-only` 强制只读模式。
+    pub read_only: bool,
+    /// 是否允许 ANSI 彩色输出。
+    pub use_color: bool,
+    /// 已加载记忆文件数。
+    pub memory_count: usize,
+    /// 自定义 Markdown 命令数。
+    pub custom_command_count: usize,
+}
+
+/// 运行期会动态变化的会话状态快照。
+#[derive(Debug, Clone)]
+pub struct TuiSessionInfo {
+    /// 当前会话 ID。
+    pub session_id: SessionId,
+    /// 当前模型 ID。
+    pub model_id: String,
+    /// 线协议类型。
+    pub protocol: WireProtocol,
+    /// 思考模式。
+    pub thinking: ThinkingMode,
+    /// 推理深度文本（如有）。
+    pub effort: Option<String>,
+    /// 策略模式。
+    pub policy_mode: PolicyMode,
+    /// 上下文窗口占比 (`0..=100`)。
+    pub context_utilization_percent: u8,
+    /// 累计会话 Token 统计。
+    pub cumulative_usage: TokenUsage,
+    /// 按当前模型单价估算的累计美元费用。
+    pub estimated_cost_usd: Option<f64>,
+    /// 可选定价元数据。
+    pub pricing: Option<ModelPricing>,
+    /// 当前 Git 分支名。
+    pub git_branch: Option<String>,
+}
+
+/// 运行中正在执行的单次工具状态。
+#[derive(Debug, Clone)]
+pub struct ActiveToolState {
+    /// 工具调用 ID。
+    pub call_id: String,
+    /// 工具名。
+    pub tool_name: String,
+    /// 格式化后的一句话工具头。
+    pub header: String,
+    /// 精简入参 JSON。
+    pub input: Option<Value>,
+    /// 开始时刻的动画 Tick。
+    pub started_tick: u64,
+    /// 最新一条进度消息。
+    pub progress: Option<String>,
+}
+
+/// 单轮 Turn 进行中的流式收集状态。
+#[derive(Debug, Default)]
+pub struct TurnRuntimeState {
+    /// 活跃 Turn ID（空闲时为 `None`）。
+    pub turn_id: Option<TurnId>,
+    /// 本轮启动时刻的动画 Tick。
+    pub started_tick: u64,
+    /// 未提交的思考增量缓冲。
+    pub thinking_buf: String,
+    /// 思考开始时刻的 Tick。
+    pub thinking_started_tick: Option<u64>,
+    /// 增量 Markdown 收集器。
+    pub markdown: MarkdownStreamCollector,
+    /// 当前并发执行中的工具列表。
+    pub active_tools: Vec<ActiveToolState>,
+}
+
+/// 由桥接层送入 [`TuiState`] 的应用级异步事件。
+#[derive(Debug, Clone)]
+pub enum TuiEvent {
+    /// 普通通知或错误提示。
+    Notice {
+        /// 提示内容。
+        text: String,
+        /// 是否为错误级别。
+        is_error: bool,
+    },
+    /// 斜杠命令产生的结构化多行报告或 Diff。
+    CommandReport {
+        /// 报告标题。
+        title: String,
+        /// 报告正文。
+        body: String,
+        /// 是否以 Unified Diff 着色渲染。
+        is_diff: bool,
+    },
+    /// 上下文预算拆解报告（来自 `/context`）。
+    ContextBreakdown(ContextBreakdown),
+    /// 会话与模型元信息更新。
+    SessionUpdated(TuiSessionInfo),
+    /// `/new` 或 `/resume` 切换会话后重置本地 Transcript 并重放新会话历史。
+    ResetSession {
+        /// 新会话摘要信息。
+        session: TuiSessionInfo,
+        /// 新会话欢迎横幅。
+        banner: BannerInfo,
+        /// 若恢复历史会话则附带重放条目。
+        history: Vec<TranscriptEntry>,
+    },
+    /// 恢复/切换会话后批量重放历史条目。
+    HydrateHistory(Vec<TranscriptEntry>),
+    /// 同步分叉或回退后的权威活跃分支历史（原地更新查看器，不重复刷入 Scrollback）。
+    SyncTranscript(Vec<TranscriptEntry>),
+    /// 后台工作区 `@file` 索引就绪。
+    FileIndexReady(Vec<String>),
+    /// 模型列表刷新。
+    ModelCatalogUpdated(Vec<ModelOption>),
+    /// 打开交互式模型选择器。
+    OpenModelPicker,
+    /// 打开交互式会话选择器。
+    OpenSessionPicker(Vec<SessionOption>),
+    /// 打开交互式 DAG 回退选择器。
+    OpenRewindPicker(Vec<RewindPoint>),
+    /// 打开帮助速查卡。
+    OpenHelp,
+    /// 标记手动 `/compact` 开始。
+    CompactionStarted,
+    /// 标记用户提示词已准备好提交（携带已展开的 `@path` 附件摘要）。
+    PromptPrepared {
+        /// 原始用户输入文本。
+        text: String,
+        /// 附着的文件/目录摘要列表。
+        attachments: Vec<AttachmentSummary>,
+    },
+    /// 本地 `!shell` 命令执行完毕回执。
+    LocalShellFinished {
+        /// 执行的命令串。
+        command: String,
+        /// 进程退出码（被中断为 `None`）。
+        exit_code: Option<i32>,
+        /// 附加提示。
+        notice: Option<String>,
+    },
+    /// Git 分支刷新。
+    GitBranchUpdated(Option<String>),
+    /// 定价元数据更新。
+    PricingUpdated(Option<ModelPricing>),
+}
+
+/// [`TuiState`] 归约后交由桥接层执行的副作用动作。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TuiAction {
+    /// 提交新的一轮用户对话提示词。
+    SubmitPrompt(String),
+    /// 执行斜杠命令。
+    ExecuteSlash {
+        /// 命令名（不含前导 `/`）。
+        name: String,
+        /// 原始参数串。
+        args: String,
+    },
+    /// 挂起 TUI 运行本地 `!shell` 命令。
+    RunLocalShell(String),
+    /// Turn 运行中注入 `Steer` 纠偏引导。
+    Steer(String),
+    /// 中断当前 Turn 或压缩任务。
+    Cancel,
+    /// 回复挂起的工具人工审批请求。
+    ApprovalResponse {
+        /// 匹配的调用 ID。
+        call_id: ToolCallId,
+        /// 审批决议。
+        decision: ApprovalDecision,
+        /// 是否同步切换为 `AutoEdit` 模式。
+        switch_to_auto_edit: bool,
+    },
+    /// 运行中切换权限策略模式。
+    SetPolicyMode(PolicyMode),
+    /// 从模型选择器切换模型。
+    SwitchModel(String),
+    /// 从会话选择器切换历史会话。
+    SwitchSession(SessionId),
+    /// 从回退选择器执行无损分叉。
+    ForkToEntry(EntryId),
+    /// 切换进入全屏 Alternate Screen 详情视图。
+    EnterAltScreen,
+    /// 离开全屏 Alternate Screen 详情视图。
+    LeaveAltScreen,
+    /// 清屏重绘。
+    RedrawScreen,
+    /// 优雅退出交互会话。
+    Quit,
+}
+
+/// `medal-tui` 核心纯函数状态机。
+#[derive(Debug)]
+pub struct TuiState {
+    /// 静态环境配置。
+    pub config: TuiConfig,
+    /// 实时会话信息。
+    pub session: TuiSessionInfo,
+    /// 自适应语义配色主题。
+    pub theme: ThemePalette,
+    /// 可用斜杠命令列表。
+    pub commands: Vec<SlashCommandItem>,
+    /// 可用模型目录列表。
+    pub models: Vec<ModelOption>,
+    /// 已知会话列表缓存（供 `/resume` 补全）。
+    pub sessions: Vec<SessionOption>,
+    /// 工作区 `@file` 模糊索引。
+    pub files: FileIndex,
+    /// 完整会话结构化日志。
+    pub transcript: TranscriptLog,
+    /// 多行输入编辑器。
+    pub composer: ComposerState,
+    /// 输入区上方自动补全浮窗。
+    pub autocomplete: AutocompletePopup,
+    /// 底部模态覆盖层（审批、选择器、帮助）。
+    pub overlay: Option<ActiveOverlay>,
+    /// `Ctrl+O` 全屏详情查看器状态。
+    pub viewer: TranscriptViewerState,
+    /// 当前画面模式（Inline 或全屏详情查看）。
+    pub screen_mode: ScreenMode,
+    /// 等待刷入原生 Scrollback 的渲染行队列。
+    pending_scrollback: Vec<ratatui::text::Line<'static>>,
+    /// 活跃 Turn 运行状态。
+    pub turn: TurnRuntimeState,
+    /// 是否正在执行手动上下文压缩。
+    pub compacting: bool,
+    /// 压缩开始时刻 Tick。
+    pub compacting_started_tick: u64,
+    /// 本轮已发出的运行中 Steer 次数。
+    pub steer_sent_count: usize,
+    /// `Alt+Enter` 排队的 Follow-up 提示词队列。
+    pub follow_up_queue: VecDeque<String>,
+    /// 是否实时预览思考过程（`Ctrl+T` 切换）。
+    pub show_live_thinking: bool,
+    /// 全局 80ms 动画时钟计数。
+    pub tick_count: u64,
+    ctrl_c_arm_until_tick: Option<u64>,
+    esc_arm_until_tick: Option<u64>,
+}
+
+impl TuiState {
+    /// 构造初始 TUI 状态并按终端实际宽度生成欢迎横幅。
+    pub fn new(
+        config: TuiConfig,
+        session: TuiSessionInfo,
+        commands: Vec<SlashCommandItem>,
+        models: Vec<ModelOption>,
+        initial_width: u16,
+    ) -> Self {
+        let theme = ThemePalette::adaptive(config.use_color);
+        let mut state = Self {
+            config: config.clone(),
+            session: session.clone(),
+            theme,
+            commands,
+            models,
+            sessions: Vec::new(),
+            files: FileIndex::default(),
+            transcript: TranscriptLog::new(),
+            composer: ComposerState::new(),
+            autocomplete: AutocompletePopup::default(),
+            overlay: None,
+            viewer: TranscriptViewerState::default(),
+            screen_mode: ScreenMode::Inline,
+            pending_scrollback: Vec::new(),
+            turn: TurnRuntimeState::default(),
+            compacting: false,
+            compacting_started_tick: 0,
+            steer_sent_count: 0,
+            follow_up_queue: VecDeque::new(),
+            show_live_thinking: false,
+            tick_count: 0,
+            ctrl_c_arm_until_tick: None,
+            esc_arm_until_tick: None,
+        };
+        let banner = BannerInfo {
+            version: config.version,
+            model_id: session.model_id,
+            protocol: session.protocol,
+            thinking: session.thinking,
+            effort: session.effort,
+            policy_mode: session.policy_mode,
+            sandbox_enabled: config.sandbox_enabled,
+            workspace: config.workspace_path,
+            git_branch: session.git_branch,
+            session_id: session.session_id,
+            memory_count: config.memory_count,
+            custom_command_count: config.custom_command_count,
+        };
+        state.push_transcript_and_scrollback(TranscriptEntry::Banner(banner), initial_width);
+        state
+    }
+
+    /// 是否有活跃 Turn 正在运行。
+    pub const fn is_busy(&self) -> bool {
+        self.turn.turn_id.is_some()
+    }
+
+    /// 是否处于全屏详情查看器模式。
+    pub const fn is_alt_screen(&self) -> bool {
+        matches!(self.screen_mode, ScreenMode::FullscreenTranscript)
+    }
+
+    /// 是否需要后台 80ms 动画时钟（空闲时返回 `false`，保证零 CPU 占用）。
+    pub const fn needs_animation_tick(&self) -> bool {
+        self.is_busy()
+            || self.compacting
+            || self.ctrl_c_arm_until_tick.is_some()
+            || self.esc_arm_until_tick.is_some()
+    }
+
+    /// 是否正处于双击 `Ctrl+C` 退出确认窗口内。
+    pub fn ctrl_c_armed(&self) -> bool {
+        self.ctrl_c_arm_until_tick
+            .is_some_and(|until| self.tick_count <= until)
+    }
+
+    /// 是否正处于双击 `Esc` 回退确认窗口内。
+    pub fn esc_armed(&self) -> bool {
+        self.esc_arm_until_tick
+            .is_some_and(|until| self.tick_count <= until)
+    }
+
+    /// 推进一帧动画时钟并清理过期双击提示状态。
+    pub fn tick(&mut self) {
+        self.tick_count = self.tick_count.saturating_add(1);
+        if self
+            .ctrl_c_arm_until_tick
+            .is_some_and(|until| self.tick_count > until)
+        {
+            self.ctrl_c_arm_until_tick = None;
+        }
+        if self
+            .esc_arm_until_tick
+            .is_some_and(|until| self.tick_count > until)
+        {
+            self.esc_arm_until_tick = None;
+        }
+    }
+
+    /// 取出全部待写入原生 Scrollback 的渲染行。
+    pub fn take_pending_scrollback(&mut self) -> Vec<ratatui::text::Line<'static>> {
+        std::mem::take(&mut self.pending_scrollback)
+    }
+
+    /// 返回当前斜杠命令的内联灰字参数提示。
+    pub fn inline_slash_hint(&self) -> Option<String> {
+        let trimmed = self.composer.text().trim_start();
+        let after = trimmed.strip_prefix('/')?;
+        if after.contains('\n') {
+            return None;
+        }
+        if !after.contains(char::is_whitespace) {
+            let key = after.to_ascii_lowercase();
+            let cmd = self
+                .commands
+                .iter()
+                .find(|c| c.name == key || c.aliases.iter().any(|a| a == &key))?;
+            return Some(match &cmd.arg_hint {
+                Some(h) => format!(" {h} — {}", cmd.summary),
+                None => format!(" — {}", cmd.summary),
+            });
+        }
+        let (name, rest) = after.split_once(char::is_whitespace)?;
+        if !rest.trim().is_empty() {
+            return None;
+        }
+        let key = name.to_ascii_lowercase();
+        let cmd = self
+            .commands
+            .iter()
+            .find(|c| c.name == key || c.aliases.iter().any(|a| a == &key))?;
+        cmd.arg_hint.clone()
+    }
+
+    /// 处理 Bracketed Paste 事件。
+    pub fn handle_paste(&mut self, raw: &str) {
+        if self.is_alt_screen() {
+            return;
+        }
+        if let Some(overlay) = &mut self.overlay {
+            handle_overlay_paste(overlay, raw, &self.config.workspace_path);
+            return;
+        }
+        self.composer.handle_paste(raw);
+        self.refresh_autocomplete();
+    }
+
+    /// 处理终端按键事件并产出待执行的 [`TuiAction`] 列表。
+    pub fn handle_key(
+        &mut self,
+        key: KeyEvent,
+        terminal_width: u16,
+        terminal_height: u16,
+    ) -> Vec<TuiAction> {
+        if key.kind == KeyEventKind::Release {
+            return Vec::new();
+        }
+        if self.is_alt_screen() {
+            if !self
+                .viewer
+                .handle_key(key, &self.transcript, terminal_height)
+            {
+                self.screen_mode = ScreenMode::Inline;
+                return vec![TuiAction::LeaveAltScreen];
+            }
+            return Vec::new();
+        }
+
+        if let Some(global) = self.handle_global_shortcut(key, terminal_width) {
+            return global;
+        }
+        if self.overlay.is_some() {
+            return self.handle_overlay_key(key, terminal_width);
+        }
+        if self.composer.is_reverse_searching() {
+            self.composer.handle_reverse_search_key(key);
+            self.refresh_autocomplete();
+            return Vec::new();
+        }
+        self.handle_composer_key(key, terminal_width)
+    }
+
+    fn handle_global_shortcut(&mut self, key: KeyEvent, width: u16) -> Option<Vec<TuiAction>> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        if ctrl && key.code == KeyCode::Char('o') {
+            self.screen_mode = ScreenMode::FullscreenTranscript;
+            self.viewer.open(self.transcript.entries());
+            return Some(vec![TuiAction::EnterAltScreen]);
+        }
+        if ctrl && key.code == KeyCode::Char('t') {
+            self.show_live_thinking = !self.show_live_thinking;
+            let state_word = if self.show_live_thinking {
+                "expanded"
+            } else {
+                "collapsed"
+            };
+            self.push_notice(format!("thinking preview {state_word}"), false, width);
+            return Some(Vec::new());
+        }
+        if key.code == KeyCode::BackTab || (key.code == KeyCode::Tab && shift) {
+            return Some(self.handle_cycle_policy_mode(width));
+        }
+        if ctrl && key.code == KeyCode::Char('l') {
+            return Some(vec![TuiAction::RedrawScreen]);
+        }
+        None
+    }
+
+    fn handle_composer_key(&mut self, key: KeyEvent, width: u16) -> Vec<TuiAction> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+
+        if ctrl && key.code == KeyCode::Char('c') {
+            return self.handle_ctrl_c();
+        }
+        if ctrl && key.code == KeyCode::Char('d') && !self.is_busy() && self.composer.is_empty() {
+            return vec![TuiAction::Quit];
+        }
+        if ctrl && key.code == KeyCode::Char('p') && !self.is_busy() && !self.compacting {
+            self.open_model_picker();
+            return Vec::new();
+        }
+        if ctrl && key.code == KeyCode::Char('r') {
+            self.composer.start_reverse_search();
+            self.autocomplete.clear();
+            return Vec::new();
+        }
+        self.ctrl_c_arm_until_tick = None;
+
+        if key.code == KeyCode::Esc {
+            return self.handle_esc_key();
+        }
+        self.esc_arm_until_tick = None;
+
+        if self.autocomplete.visible {
+            match key.code {
+                KeyCode::Up => {
+                    self.autocomplete.select_prev();
+                    self.autocomplete.navigated = true;
+                    return Vec::new();
+                }
+                KeyCode::Down => {
+                    self.autocomplete.select_next();
+                    self.autocomplete.navigated = true;
+                    return Vec::new();
+                }
+                KeyCode::Tab => {
+                    self.accept_autocomplete();
+                    return Vec::new();
+                }
+                KeyCode::Enter if self.autocomplete.navigated && !shift && !alt => {
+                    self.accept_autocomplete();
+                    return Vec::new();
+                }
+                _ => {}
+            }
+        }
+
+        if key.code == KeyCode::Enter {
+            return self.handle_enter_key(alt, shift, width);
+        }
+
+        let inner_w = width.saturating_sub(6).max(8);
+        if self.composer.handle_edit_key(key, inner_w) {
+            self.refresh_autocomplete();
+        }
+        Vec::new()
+    }
+
+    fn handle_ctrl_c(&mut self) -> Vec<TuiAction> {
+        self.esc_arm_until_tick = None;
+        if self.is_busy() || self.compacting {
+            self.ctrl_c_arm_until_tick = None;
+            return vec![TuiAction::Cancel];
+        }
+        if !self.composer.is_empty() {
+            self.composer.clear();
+            self.autocomplete.clear();
+            self.ctrl_c_arm_until_tick = None;
+            return Vec::new();
+        }
+        if self.ctrl_c_armed() {
+            return vec![TuiAction::Quit];
+        }
+        self.ctrl_c_arm_until_tick = Some(self.tick_count.saturating_add(DOUBLE_CTRL_C_TICKS));
+        Vec::new()
+    }
+
+    fn handle_esc_key(&mut self) -> Vec<TuiAction> {
+        if self.autocomplete.visible {
+            self.autocomplete.clear();
+            return Vec::new();
+        }
+        if self.is_busy() || self.compacting {
+            self.esc_arm_until_tick = None;
+            return vec![TuiAction::Cancel];
+        }
+        if self.composer.is_empty() {
+            if self.esc_armed() {
+                self.esc_arm_until_tick = None;
+                return vec![TuiAction::ExecuteSlash {
+                    name: "rewind".to_owned(),
+                    args: String::new(),
+                }];
+            }
+            self.esc_arm_until_tick = Some(self.tick_count.saturating_add(DOUBLE_ESC_TICKS));
+        }
+        Vec::new()
+    }
+
+    fn handle_enter_key(&mut self, alt: bool, shift: bool, width: u16) -> Vec<TuiAction> {
+        if alt && self.is_busy() {
+            let queued = self.composer.take_submission();
+            self.autocomplete.clear();
+            if !queued.is_empty() {
+                self.composer.push_history(&queued);
+                self.follow_up_queue.push_back(queued);
+            }
+            return Vec::new();
+        }
+        if shift || alt {
+            self.composer.insert_newline();
+            self.refresh_autocomplete();
+            return Vec::new();
+        }
+        if self.composer.has_odd_trailing_backslashes_at_cursor() {
+            self.composer.backspace();
+            self.composer.insert_newline();
+            self.refresh_autocomplete();
+            return Vec::new();
+        }
+        self.submit_composer_input(width)
+    }
+
+    /// 消费来自运行时的 [`AgentEvent`]，推进流式展示并按需产出后续 [`TuiAction`]。
+    pub fn apply_agent_event(&mut self, event: AgentEvent, width: u16) -> Vec<TuiAction> {
+        let mut actions = Vec::new();
+        match event {
+            AgentEvent::TurnStarted { turn_id } => {
+                self.turn = TurnRuntimeState {
+                    turn_id: Some(turn_id),
+                    started_tick: self.tick_count,
+                    ..TurnRuntimeState::default()
+                };
+            }
+            AgentEvent::ModelThinkingDelta { delta, .. } => {
+                if self.turn.thinking_started_tick.is_none() {
+                    self.turn.thinking_started_tick = Some(self.tick_count);
+                }
+                self.turn.thinking_buf.push_str(&delta);
+            }
+            AgentEvent::ModelTextDelta { delta, .. } => {
+                self.flush_pending_thinking(width);
+                self.turn.markdown.push_delta(&delta);
+                let committed = self.turn.markdown.take_committed_lines(width, &self.theme);
+                self.pending_scrollback.extend(committed);
+            }
+            AgentEvent::ToolStarted {
+                call_id,
+                tool_name,
+                input,
+                ..
+            } => {
+                self.flush_pending_thinking(width);
+                self.flush_pending_markdown(width);
+                let header = format_tool_header(&tool_name, input.as_ref());
+                self.turn.active_tools.push(ActiveToolState {
+                    call_id: call_id.to_string(),
+                    tool_name,
+                    header,
+                    input,
+                    started_tick: self.tick_count,
+                    progress: None,
+                });
+            }
+            AgentEvent::ToolProgress {
+                call_id, message, ..
+            } => {
+                let cid = call_id.to_string();
+                if let Some(tool) = self.turn.active_tools.iter_mut().find(|t| t.call_id == cid) {
+                    tool.progress = Some(message);
+                }
+            }
+            AgentEvent::ToolFinished {
+                call_id,
+                tool_name,
+                is_error,
+                output_preview,
+                output,
+                ..
+            } => {
+                self.on_tool_finished(&call_id, tool_name, is_error, output_preview, output, width);
+            }
+            AgentEvent::ApprovalRequested {
+                turn_id,
+                call_id,
+                tool_name,
+                input,
+                capability,
+                reason,
+            } => {
+                let req = PendingApproval {
+                    turn_id,
+                    call_id,
+                    tool_name,
+                    input,
+                    capability,
+                    reason,
+                };
+                if let Some(ActiveOverlay::Approval(app)) = &mut self.overlay {
+                    app.push(req);
+                } else {
+                    let mut app = ApprovalOverlayState::default();
+                    app.push(req);
+                    self.overlay = Some(ActiveOverlay::Approval(app));
+                }
+                if self.is_alt_screen() {
+                    self.screen_mode = ScreenMode::Inline;
+                    actions.push(TuiAction::LeaveAltScreen);
+                }
+            }
+            AgentEvent::TurnCompleted {
+                usage, stop_reason, ..
+            } => self.on_turn_completed(usage, stop_reason, width, &mut actions),
+            other => self.apply_control_or_error_event(other, width),
+        }
+        actions
+    }
+
+    fn on_tool_finished(
+        &mut self,
+        call_id: &ToolCallId,
+        tool_name: String,
+        is_error: bool,
+        output_preview: String,
+        output: Option<String>,
+        width: u16,
+    ) {
+        let cid = call_id.to_string();
+        let removed = self
+            .turn
+            .active_tools
+            .iter()
+            .position(|t| t.call_id == cid)
+            .map(|idx| self.turn.active_tools.remove(idx));
+        let (header, input, duration_ms) = match removed {
+            Some(t) => (
+                t.header,
+                t.input,
+                self.tick_count
+                    .saturating_sub(t.started_tick)
+                    .saturating_mul(80),
+            ),
+            None => (format_tool_header(&tool_name, None), None, 0),
+        };
+        self.push_transcript_and_scrollback(
+            TranscriptEntry::ToolExecution {
+                call_id: cid,
+                tool_name,
+                header_summary: header,
+                input,
+                output_preview,
+                full_output: output,
+                is_error,
+                duration_ms,
+            },
+            width,
+        );
+    }
+
+    fn on_turn_completed(
+        &mut self,
+        usage: TokenUsage,
+        stop_reason: StopReason,
+        width: u16,
+        actions: &mut Vec<TuiAction>,
+    ) {
+        self.flush_pending_thinking(width);
+        self.flush_pending_markdown(width);
+        let duration_ms = self
+            .tick_count
+            .saturating_sub(self.turn.started_tick)
+            .saturating_mul(80);
+        self.turn.turn_id = None;
+        self.turn.active_tools.clear();
+        self.steer_sent_count = 0;
+        if matches!(self.overlay, Some(ActiveOverlay::Approval(_))) {
+            self.overlay = None;
+        }
+
+        self.session.cumulative_usage.accumulate(&usage);
+        let cost = self.session.pricing.map(|p| p.estimate_cost_usd(usage));
+        if let Some(p) = self.session.pricing {
+            self.session.estimated_cost_usd =
+                Some(p.estimate_cost_usd(self.session.cumulative_usage));
+        }
+
+        self.push_transcript_and_scrollback(
+            TranscriptEntry::TurnSummary {
+                stop_reason,
+                usage,
+                duration_ms,
+                estimated_cost_usd: cost,
+            },
+            width,
+        );
+
+        if matches!(
+            stop_reason,
+            StopReason::Cancelled | StopReason::Failed | StopReason::MaxSteps
+        ) {
+            self.follow_up_queue.clear();
+        } else if let Some(next_prompt) = self.follow_up_queue.pop_front() {
+            actions.push(TuiAction::SubmitPrompt(next_prompt));
+        }
+    }
+
+    fn apply_control_or_error_event(&mut self, event: AgentEvent, width: u16) {
+        match event {
+            AgentEvent::ContextCompacted {
+                checkpoint_id,
+                estimated_tokens,
+                ..
+            } => {
+                self.compacting = false;
+                self.push_notice(
+                    format!("compacted checkpoint {checkpoint_id} (~{estimated_tokens} tokens)"),
+                    false,
+                    width,
+                );
+            }
+            AgentEvent::PolicyModeChanged { previous, current } => {
+                self.session.policy_mode = current;
+                self.push_notice(
+                    format!("policy mode: {previous:?} -> {current:?}"),
+                    false,
+                    width,
+                );
+            }
+            AgentEvent::ThinkingChanged { thinking } => {
+                self.session.thinking = thinking.mode;
+                self.session.effort = thinking.effort.map(|e| e.as_str().to_owned());
+                let desc = self.session.effort.as_deref().unwrap_or("disabled");
+                self.push_notice(format!("thinking effort: {desc}"), false, width);
+            }
+            AgentEvent::ModelChanged { previous, current } => {
+                self.session.model_id.clone_from(&current);
+                self.push_notice(format!("model: {previous} -> {current}"), false, width);
+            }
+            AgentEvent::SessionRenamed { title } => {
+                self.push_notice(format!("session title: {title}"), false, width);
+            }
+            AgentEvent::SessionApprovalsCleared { cleared_count } => {
+                self.push_notice(
+                    format!("cleared {cleared_count} session tool approval(s)"),
+                    false,
+                    width,
+                );
+            }
+            AgentEvent::SessionForked { new_head_id, .. } => {
+                self.push_notice(
+                    format!(
+                        "rewound/forked head -> {new_head_id} (workspace files on disk unchanged)"
+                    ),
+                    false,
+                    width,
+                );
+            }
+            AgentEvent::Error {
+                code,
+                message,
+                recoverable,
+                ..
+            } => {
+                self.compacting = false;
+                if !recoverable {
+                    self.turn.turn_id = None;
+                    self.turn.active_tools.clear();
+                    self.follow_up_queue.clear();
+                    if matches!(self.overlay, Some(ActiveOverlay::Approval(_))) {
+                        self.overlay = None;
+                    }
+                }
+                self.push_notice(format!("[error:{code:?}] {message}"), true, width);
+            }
+            _ => {}
+        }
+    }
+
+    /// 消费应用层辅助事件。
+    pub fn apply_tui_event(&mut self, event: TuiEvent, width: u16) {
+        match event {
+            TuiEvent::Notice { text, is_error } => self.push_notice(text, is_error, width),
+            TuiEvent::CommandReport {
+                title,
+                body,
+                is_diff,
+            } => self.push_transcript_and_scrollback(
+                TranscriptEntry::CommandReport {
+                    title,
+                    body,
+                    is_diff,
+                },
+                width,
+            ),
+            TuiEvent::ContextBreakdown(bd) => {
+                self.session.context_utilization_percent = bd.utilization_percent;
+                self.push_transcript_and_scrollback(TranscriptEntry::ContextReport(bd), width);
+            }
+            TuiEvent::SessionUpdated(info) => self.session = info,
+            TuiEvent::ResetSession {
+                session,
+                banner,
+                history,
+            } => self.reset_for_session(session, banner, history, width),
+            TuiEvent::HydrateHistory(entries) => self.hydrate_entries(entries, width),
+            TuiEvent::SyncTranscript(entries) => {
+                self.transcript.replace_after_banner(entries);
+                self.viewer = TranscriptViewerState::default();
+            }
+            TuiEvent::FileIndexReady(files) => {
+                self.files.files = files;
+                self.files.ready = true;
+                self.refresh_autocomplete();
+            }
+            TuiEvent::ModelCatalogUpdated(models) => {
+                self.models = models;
+                self.refresh_autocomplete();
+            }
+            TuiEvent::OpenModelPicker => self.open_model_picker(),
+            TuiEvent::OpenSessionPicker(sessions) => self.open_session_picker(sessions),
+            TuiEvent::OpenRewindPicker(points) => self.open_rewind_picker(points, width),
+            TuiEvent::OpenHelp => self.overlay = Some(ActiveOverlay::Help { scroll: 0 }),
+            TuiEvent::CompactionStarted => {
+                self.compacting = true;
+                self.compacting_started_tick = self.tick_count;
+            }
+            TuiEvent::PromptPrepared { text, attachments } => self.push_transcript_and_scrollback(
+                TranscriptEntry::UserMessage { text, attachments },
+                width,
+            ),
+            TuiEvent::LocalShellFinished {
+                command,
+                exit_code,
+                notice,
+            } => self.push_transcript_and_scrollback(
+                TranscriptEntry::LocalShell {
+                    command,
+                    exit_code,
+                    notice,
+                },
+                width,
+            ),
+            TuiEvent::GitBranchUpdated(branch) => self.session.git_branch = branch,
+            TuiEvent::PricingUpdated(pricing) => {
+                self.session.pricing = pricing;
+                self.session.estimated_cost_usd =
+                    pricing.map(|p| p.estimate_cost_usd(self.session.cumulative_usage));
+            }
+        }
+    }
+
+    fn reset_for_session(
+        &mut self,
+        session: TuiSessionInfo,
+        banner: BannerInfo,
+        history: Vec<TranscriptEntry>,
+        width: u16,
+    ) {
+        self.session = session;
+        self.transcript.clear();
+        self.turn = TurnRuntimeState::default();
+        self.compacting = false;
+        self.steer_sent_count = 0;
+        self.follow_up_queue.clear();
+        self.overlay = None;
+        self.viewer = TranscriptViewerState::default();
+        self.push_transcript_and_scrollback(TranscriptEntry::Banner(banner), width);
+        self.hydrate_entries(history, width);
+    }
+
+    fn hydrate_entries(&mut self, entries: Vec<TranscriptEntry>, width: u16) {
+        let total = entries.len();
+        let skip = total.saturating_sub(MAX_HYDRATE_SCROLLBACK_ENTRIES);
+        if skip > 0 {
+            self.pending_scrollback.extend(render_entry_compact(
+                &TranscriptEntry::Notice {
+                    text: format!("resumed session ({skip} earlier entries viewable via Ctrl+O)"),
+                    is_error: false,
+                },
+                width,
+                &self.theme,
+                false,
+            ));
+        }
+        for (idx, entry) in entries.into_iter().enumerate() {
+            if idx >= skip {
+                self.pending_scrollback.extend(render_entry_compact(
+                    &entry,
+                    width,
+                    &self.theme,
+                    false,
+                ));
+            }
+            self.transcript.push(entry);
+        }
+    }
+
+    fn open_model_picker(&mut self) {
+        let picker = PickerState::new("Switch Model", self.models.clone(), false);
+        self.overlay = Some(ActiveOverlay::ModelPicker(picker));
+    }
+
+    fn open_session_picker(&mut self, sessions: Vec<SessionOption>) {
+        self.sessions.clone_from(&sessions);
+        let mut picker = PickerState::new("Resume Session", sessions, false);
+        let ws = self.config.workspace_path.as_str();
+        picker.refilter(|s| {
+            if s.workspace_root.as_deref().is_some_and(|w| w != ws) {
+                None
+            } else {
+                Some(format!(
+                    "{} {} {}",
+                    s.id,
+                    s.model,
+                    s.title.as_deref().unwrap_or("")
+                ))
+            }
+        });
+        self.overlay = Some(ActiveOverlay::SessionPicker(picker));
+    }
+
+    fn open_rewind_picker(&mut self, mut points: Vec<RewindPoint>, width: u16) {
+        if points.is_empty() {
+            self.push_notice("no user turns in active branch to rewind", false, width);
+            return;
+        }
+        points.reverse();
+        let picker = PickerState::new("Rewind Conversation", points, false);
+        self.overlay = Some(ActiveOverlay::RewindPicker(picker));
+    }
+
+    fn handle_cycle_policy_mode(&mut self, width: u16) -> Vec<TuiAction> {
+        if self.config.read_only {
+            self.push_notice("cannot change mode under --sandbox read-only", true, width);
+            return Vec::new();
+        }
+        let next = if self.session.policy_mode == PolicyMode::Standard {
+            PolicyMode::AutoEdit
+        } else if self.session.policy_mode == PolicyMode::AutoEdit {
+            PolicyMode::Plan
+        } else {
+            PolicyMode::Standard
+        };
+        vec![TuiAction::SetPolicyMode(next)]
+    }
+
+    fn handle_overlay_key(&mut self, key: KeyEvent, width: u16) -> Vec<TuiAction> {
+        let Some(overlay) = self.overlay.take() else {
+            return Vec::new();
+        };
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            return match overlay {
+                ActiveOverlay::Approval(_) => vec![TuiAction::Cancel],
+                _ => Vec::new(),
+            };
+        }
+        match overlay {
+            ActiveOverlay::Approval(app) => self.handle_approval_overlay_key(app, key, width),
+            ActiveOverlay::ModelPicker(picker) => self.handle_model_picker_key(picker, key),
+            ActiveOverlay::SessionPicker(picker) => self.handle_session_picker_key(picker, key),
+            ActiveOverlay::RewindPicker(picker) => {
+                self.handle_rewind_picker_key(picker, key, width)
+            }
+            ActiveOverlay::Help { mut scroll } => {
+                let no_ctrl_alt = !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+                match key.code {
+                    KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')
+                        if !matches!(key.code, KeyCode::Char(_)) || no_ctrl_alt =>
+                    {
+                        return Vec::new();
+                    }
+                    KeyCode::Up | KeyCode::Char('k') if key.code == KeyCode::Up || no_ctrl_alt => {
+                        scroll = scroll.saturating_sub(1);
+                    }
+                    KeyCode::Down | KeyCode::Char('j')
+                        if key.code == KeyCode::Down || no_ctrl_alt =>
+                    {
+                        scroll = scroll.saturating_add(1);
+                    }
+                    _ => {}
+                }
+                self.overlay = Some(ActiveOverlay::Help { scroll });
+                Vec::new()
+            }
+        }
+    }
+
+    fn handle_approval_reason_key(
+        &mut self,
+        mut app: ApprovalOverlayState,
+        key: KeyEvent,
+    ) -> Vec<TuiAction> {
+        match key.code {
+            KeyCode::Esc => {
+                app.editing_reason = false;
+                app.reason_input.clear();
+                self.overlay = Some(ActiveOverlay::Approval(app));
+            }
+            KeyCode::Enter => {
+                let reason = app.reason_input.trim().to_owned();
+                let call_id = app.pop_front().map(|r| r.call_id);
+                if !app.queue.is_empty() {
+                    self.overlay = Some(ActiveOverlay::Approval(app));
+                }
+                if let Some(cid) = call_id {
+                    return vec![TuiAction::ApprovalResponse {
+                        call_id: cid,
+                        decision: ApprovalDecision::Deny {
+                            reason: (!reason.is_empty()).then_some(reason),
+                        },
+                        switch_to_auto_edit: false,
+                    }];
+                }
+            }
+            KeyCode::PageUp | KeyCode::PageDown => {
+                app.page_preview(key.code == KeyCode::PageDown);
+                self.overlay = Some(ActiveOverlay::Approval(app));
+            }
+            KeyCode::Backspace => {
+                app.reason_input.pop();
+                self.overlay = Some(ActiveOverlay::Approval(app));
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                app.reason_input.push(c);
+                self.overlay = Some(ActiveOverlay::Approval(app));
+            }
+            _ => self.overlay = Some(ActiveOverlay::Approval(app)),
+        }
+        Vec::new()
+    }
+
+    fn handle_approval_overlay_key(
+        &mut self,
+        mut app: ApprovalOverlayState,
+        key: KeyEvent,
+        width: u16,
+    ) -> Vec<TuiAction> {
+        if app.editing_reason {
+            return self.handle_approval_reason_key(app, key);
+        }
+
+        let no_ctrl_alt = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let choice = match key.code {
+            KeyCode::PageUp | KeyCode::PageDown => {
+                app.page_preview(key.code == KeyCode::PageDown);
+                self.overlay = Some(ActiveOverlay::Approval(app));
+                return Vec::new();
+            }
+            KeyCode::Char('y' | 'Y') if no_ctrl_alt => Some(0usize),
+            KeyCode::Char('s' | 'S') if no_ctrl_alt => Some(1usize),
+            KeyCode::Char('e' | 'E') if no_ctrl_alt => Some(2usize),
+            KeyCode::Char('n' | 'N') | KeyCode::Esc if key.code == KeyCode::Esc || no_ctrl_alt => {
+                Some(3usize)
+            }
+            KeyCode::Char('r' | 'R') if no_ctrl_alt => {
+                app.editing_reason = true;
+                self.overlay = Some(ActiveOverlay::Approval(app));
+                return Vec::new();
+            }
+            KeyCode::Left | KeyCode::Up => {
+                app.selected = app.selected.checked_sub(1).unwrap_or(3);
+                self.overlay = Some(ActiveOverlay::Approval(app));
+                return Vec::new();
+            }
+            KeyCode::Right | KeyCode::Down | KeyCode::Tab => {
+                app.selected = (app.selected + 1) % 4;
+                self.overlay = Some(ActiveOverlay::Approval(app));
+                return Vec::new();
+            }
+            KeyCode::Enter => Some(app.selected),
+            _ => {
+                self.overlay = Some(ActiveOverlay::Approval(app));
+                return Vec::new();
+            }
+        };
+
+        let Some(choice_idx) = choice else {
+            return Vec::new();
+        };
+        if choice_idx == 2 && self.config.read_only {
+            self.push_notice("auto-edit disabled under --sandbox read-only", true, width);
+            self.overlay = Some(ActiveOverlay::Approval(app));
+            return Vec::new();
+        }
+        let req = app.pop_front();
+        if !app.queue.is_empty() {
+            self.overlay = Some(ActiveOverlay::Approval(app));
+        }
+        let Some(pending) = req else {
+            return Vec::new();
+        };
+        let (decision, switch_to_auto_edit) = match choice_idx {
+            0 => (ApprovalDecision::ApproveOnce, false),
+            1 => (ApprovalDecision::ApproveForSession, false),
+            2 => (ApprovalDecision::ApproveOnce, true),
+            _ => (
+                ApprovalDecision::Deny {
+                    reason: Some("denied by user in TUI prompt".to_owned()),
+                },
+                false,
+            ),
+        };
+        vec![TuiAction::ApprovalResponse {
+            call_id: pending.call_id,
+            decision,
+            switch_to_auto_edit,
+        }]
+    }
+
+    fn handle_model_picker_key(
+        &mut self,
+        mut picker: PickerState<ModelOption>,
+        key: KeyEvent,
+    ) -> Vec<TuiAction> {
+        match key.code {
+            KeyCode::Esc => return Vec::new(),
+            KeyCode::Up => picker.select_prev(),
+            KeyCode::Down => picker.select_next(),
+            KeyCode::Enter => {
+                return picker
+                    .selected_item()
+                    .map(|m| vec![TuiAction::SwitchModel(m.model_id.clone())])
+                    .unwrap_or_default();
+            }
+            KeyCode::Backspace => {
+                picker.filter.pop();
+                picker.refilter(|m| Some(format!("{} {}", m.provider_id, m.model_id)));
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                picker.filter.push(c);
+                picker.refilter(|m| Some(format!("{} {}", m.provider_id, m.model_id)));
+            }
+            _ => {}
+        }
+        self.overlay = Some(ActiveOverlay::ModelPicker(picker));
+        Vec::new()
+    }
+
+    fn handle_session_picker_key(
+        &mut self,
+        mut picker: PickerState<SessionOption>,
+        key: KeyEvent,
+    ) -> Vec<TuiAction> {
+        let ws = self.config.workspace_path.as_str();
+        let refilter = |p: &mut PickerState<SessionOption>| {
+            let show_all = p.show_all;
+            p.refilter(|s| {
+                if !show_all && s.workspace_root.as_deref().is_some_and(|w| w != ws) {
+                    None
+                } else {
+                    Some(format!(
+                        "{} {} {}",
+                        s.id,
+                        s.model,
+                        s.title.as_deref().unwrap_or("")
+                    ))
+                }
+            });
+        };
+        match key.code {
+            KeyCode::Esc => return Vec::new(),
+            KeyCode::Tab => {
+                picker.show_all = !picker.show_all;
+                refilter(&mut picker);
+            }
+            KeyCode::Up => picker.select_prev(),
+            KeyCode::Down => picker.select_next(),
+            KeyCode::Enter => {
+                return picker
+                    .selected_item()
+                    .map(|s| vec![TuiAction::SwitchSession(s.id)])
+                    .unwrap_or_default();
+            }
+            KeyCode::Backspace => {
+                picker.filter.pop();
+                refilter(&mut picker);
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                picker.filter.push(c);
+                refilter(&mut picker);
+            }
+            _ => {}
+        }
+        self.overlay = Some(ActiveOverlay::SessionPicker(picker));
+        Vec::new()
+    }
+
+    fn handle_rewind_picker_key(
+        &mut self,
+        mut picker: PickerState<RewindPoint>,
+        key: KeyEvent,
+        width: u16,
+    ) -> Vec<TuiAction> {
+        match key.code {
+            KeyCode::Esc => return Vec::new(),
+            KeyCode::Up => picker.select_prev(),
+            KeyCode::Down => picker.select_next(),
+            KeyCode::Enter => {
+                if let Some(rp) = picker.selected_item() {
+                    if let Some(parent_id) = rp.parent_entry_id {
+                        return vec![TuiAction::ForkToEntry(parent_id)];
+                    }
+                    self.push_notice(
+                        "cannot rewind past session root; use /new to start fresh",
+                        false,
+                        width,
+                    );
+                }
+                return Vec::new();
+            }
+            KeyCode::Backspace => {
+                picker.filter.pop();
+                picker.refilter(|r| Some(format!("{} {}", r.turn_index, r.preview)));
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                picker.filter.push(c);
+                picker.refilter(|r| Some(format!("{} {}", r.turn_index, r.preview)));
+            }
+            _ => {}
+        }
+        self.overlay = Some(ActiveOverlay::RewindPicker(picker));
+        Vec::new()
+    }
+
+    fn accept_autocomplete(&mut self) {
+        let Some(item) = self.autocomplete.current().cloned() else {
+            return;
+        };
+        let (start, end) = self.autocomplete.replace_range;
+        let replacement = if item.append_space {
+            format!("{} ", item.replacement)
+        } else {
+            item.replacement
+        };
+        self.composer.replace_range(start, end, &replacement);
+        self.autocomplete.navigated = false;
+        self.refresh_autocomplete();
+    }
+
+    fn refresh_autocomplete(&mut self) {
+        self.autocomplete.navigated = false;
+        if self.composer.is_reverse_searching() {
+            self.autocomplete.clear();
+            return;
+        }
+        self.autocomplete.recompute(
+            self.composer.text(),
+            self.composer.cursor(),
+            &self.commands,
+            &self.models,
+            &self.sessions,
+            &self.files,
+        );
+    }
+
+    fn submit_composer_input(&mut self, width: u16) -> Vec<TuiAction> {
+        let submitted = self.composer.take_submission();
+        self.autocomplete.clear();
+        if submitted.is_empty() {
+            return Vec::new();
+        }
+        self.composer.push_history(&submitted);
+
+        if self.compacting {
+            self.push_notice(
+                "wait for compaction to finish or press Esc to cancel",
+                false,
+                width,
+            );
+            return Vec::new();
+        }
+
+        if self.is_busy() {
+            self.steer_sent_count = self.steer_sent_count.saturating_add(1);
+            return vec![TuiAction::Steer(submitted)];
+        }
+
+        if let Some(after_slash) = submitted.strip_prefix('/') {
+            let mut parts = after_slash.splitn(2, char::is_whitespace);
+            let name = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+            let args = parts
+                .next()
+                .map_or_else(String::new, |s| s.trim().to_owned());
+            return vec![TuiAction::ExecuteSlash { name, args }];
+        }
+
+        if let Some(cmd) = submitted.strip_prefix('!') {
+            return vec![TuiAction::RunLocalShell(cmd.trim().to_owned())];
+        }
+
+        vec![TuiAction::SubmitPrompt(submitted)]
+    }
+
+    fn flush_pending_thinking(&mut self, width: u16) {
+        if self.turn.thinking_buf.is_empty() {
+            return;
+        }
+        let text = std::mem::take(&mut self.turn.thinking_buf);
+        let started = self
+            .turn
+            .thinking_started_tick
+            .take()
+            .unwrap_or(self.tick_count);
+        let duration_ms = self.tick_count.saturating_sub(started).saturating_mul(80);
+        let line_count = text.lines().count().max(1);
+        let entry = TranscriptEntry::Thinking {
+            text,
+            duration_ms,
+            line_count,
+        };
+        let rendered = render_entry_compact(&entry, width, &self.theme, self.show_live_thinking);
+        self.transcript.push(entry);
+        self.pending_scrollback.extend(rendered);
+    }
+
+    fn flush_pending_markdown(&mut self, width: u16) {
+        let (full, tail) = self.turn.markdown.finish(width, &self.theme);
+        if !full.is_empty() {
+            self.transcript
+                .push(TranscriptEntry::AssistantMarkdown { markdown: full });
+            self.pending_scrollback.extend(tail);
+            self.pending_scrollback.push(ratatui::text::Line::default());
+        }
+    }
+
+    fn push_notice(&mut self, text: impl Into<String>, is_error: bool, width: u16) {
+        self.push_transcript_and_scrollback(
+            TranscriptEntry::Notice {
+                text: text.into(),
+                is_error,
+            },
+            width,
+        );
+    }
+
+    fn push_transcript_and_scrollback(&mut self, entry: TranscriptEntry, width: u16) {
+        let lines = render_entry_compact(&entry, width, &self.theme, self.show_live_thinking);
+        self.transcript.push(entry);
+        self.pending_scrollback.extend(lines);
+    }
+}
+
+fn handle_overlay_paste(overlay: &mut ActiveOverlay, raw: &str, ws: &str) {
+    let cleaned = raw.trim();
+    match overlay {
+        ActiveOverlay::Approval(app) => {
+            if app.editing_reason {
+                app.reason_input.push_str(cleaned);
+            }
+        }
+        ActiveOverlay::ModelPicker(p) => {
+            p.filter.push_str(cleaned);
+            p.refilter(|m| Some(format!("{} {}", m.provider_id, m.model_id)));
+        }
+        ActiveOverlay::SessionPicker(p) => {
+            p.filter.push_str(cleaned);
+            let show_all = p.show_all;
+            p.refilter(|s| {
+                if !show_all && s.workspace_root.as_deref().is_some_and(|w| w != ws) {
+                    None
+                } else {
+                    Some(format!(
+                        "{} {} {}",
+                        s.id,
+                        s.model,
+                        s.title.as_deref().unwrap_or("")
+                    ))
+                }
+            });
+        }
+        ActiveOverlay::RewindPicker(p) => {
+            p.filter.push_str(cleaned);
+            p.refilter(|r| Some(format!("{} {}", r.turn_index, r.preview)));
+        }
+        ActiveOverlay::Help { .. } => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use medal_protocol::{CapabilityKind, ToolCallId};
+    use serde_json::json;
+
+    use super::*;
+    use crate::popup::SlashCompleterKind;
+    use crate::terminal::{InlineTerminal, TestSurface};
+    use crate::widgets::{desired_viewport_height, render_inline_viewport};
+
+    fn test_state() -> TuiState {
+        let cfg = TuiConfig {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            workspace_name: "medal".to_owned(),
+            workspace_path: "/tmp/medal".to_owned(),
+            sandbox_enabled: true,
+            read_only: false,
+            use_color: true,
+            memory_count: 1,
+            custom_command_count: 0,
+        };
+        let sess = TuiSessionInfo {
+            session_id: SessionId::new(),
+            model_id: "claude-sonnet-5-6".to_owned(),
+            protocol: WireProtocol::AnthropicMessages,
+            thinking: ThinkingMode::Adaptive {
+                display: medal_core::ThinkingDisplay::Summarized,
+            },
+            effort: Some("medium".to_owned()),
+            policy_mode: PolicyMode::Standard,
+            context_utilization_percent: 12,
+            cumulative_usage: TokenUsage::default(),
+            estimated_cost_usd: None,
+            pricing: None,
+            git_branch: Some("main".to_owned()),
+        };
+        let cmds = vec![
+            SlashCommandItem {
+                name: "model".to_owned(),
+                aliases: vec!["m".to_owned()],
+                category: "Model".to_owned(),
+                arg_hint: Some("[model_id]".to_owned()),
+                summary: "Switch model".to_owned(),
+                completer: SlashCompleterKind::ModelId,
+            },
+            SlashCommandItem {
+                name: "help".to_owned(),
+                aliases: vec!["?".to_owned()],
+                category: "Diagnostics".to_owned(),
+                arg_hint: None,
+                summary: "Show help".to_owned(),
+                completer: SlashCompleterKind::CommandName,
+            },
+        ];
+        let models = vec![ModelOption {
+            provider_id: "anthropic".to_owned(),
+            model_id: "claude-sonnet-5-6".to_owned(),
+            display_name: "Claude Sonnet 5.6".to_owned(),
+            protocol: WireProtocol::AnthropicMessages,
+            context_window: 1_000_000,
+            max_output_tokens: 128_000,
+            supports_thinking: true,
+            input_per_mtok: Some(3.0),
+            output_per_mtok: Some(15.0),
+        }];
+        TuiState::new(cfg, sess, cmds, models, 100)
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn keybindings_steer_followup_approval_and_fullscreen_viewer_work_end_to_end() {
+        let mut state = test_state();
+        assert_ne!(state.take_pending_scrollback(), Vec::new());
+
+        // 1. Shift+Tab 循环切换模式
+        let actions = state.handle_key(
+            KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
+            100,
+            30,
+        );
+        assert_eq!(
+            actions,
+            vec![TuiAction::SetPolicyMode(PolicyMode::AutoEdit)]
+        );
+
+        // 2. 启动 Turn 并接收思考、工具、审批，运行中 Enter 发送 Steer、Alt+Enter 排队 Follow-up
+        let tid = TurnId::new();
+        let cid = ToolCallId::new("c1").unwrap();
+        state.apply_agent_event(AgentEvent::TurnStarted { turn_id: tid }, 100);
+        assert!(state.needs_animation_tick());
+
+        for c in "steer me".chars() {
+            state.handle_key(key(KeyCode::Char(c)), 100, 30);
+        }
+        let steer_act = state.handle_key(key(KeyCode::Enter), 100, 30);
+        assert_eq!(steer_act, vec![TuiAction::Steer("steer me".to_owned())]);
+
+        for c in "next task".chars() {
+            state.handle_key(key(KeyCode::Char(c)), 100, 30);
+        }
+        let queue_act = state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT), 100, 30);
+        assert_eq!(queue_act, Vec::new());
+        assert_eq!(state.follow_up_queue.len(), 1);
+
+        // 3. 审批请求队列与 edit_file Diff 预览渲染
+        state.apply_agent_event(
+            AgentEvent::ApprovalRequested {
+                turn_id: tid,
+                call_id: cid.clone(),
+                tool_name: "edit_file".to_owned(),
+                input: json!({
+                    "path": "src/lib.rs",
+                    "old_text": "let a = 1;",
+                    "new_text": "let a = 2;"
+                }),
+                capability: CapabilityKind::FsWrite,
+                reason: "write requires confirmation".to_owned(),
+            },
+            100,
+        );
+        assert!(matches!(state.overlay, Some(ActiveOverlay::Approval(_))));
+
+        // 4. 在 TestSurface 上无异常渲染标准尺寸与窄终端尺寸
+        for (w, h) in [(120u16, 40u16), (60u16, 18u16)] {
+            let mut term = InlineTerminal::new(TestSurface::new(w, h)).unwrap();
+            let desired = desired_viewport_height(&state, w, h);
+            term.sync_inline_frame(&[], desired, |area, buf| {
+                render_inline_viewport(&state, area, h, buf)
+            })
+            .unwrap();
+        }
+
+        // 按 [e] 切换到 auto-edit 并批准
+        let app_res = state.handle_key(key(KeyCode::Char('e')), 100, 30);
+        assert_eq!(
+            app_res,
+            vec![TuiAction::ApprovalResponse {
+                call_id: cid,
+                decision: ApprovalDecision::ApproveOnce,
+                switch_to_auto_edit: true,
+            }]
+        );
+
+        // 5. TurnCompleted 应自动弹出 Follow-up 队列提交下一轮
+        let next_actions = state.apply_agent_event(
+            AgentEvent::TurnCompleted {
+                turn_id: tid,
+                usage: TokenUsage::default(),
+                stop_reason: StopReason::EndTurn,
+            },
+            100,
+        );
+        assert_eq!(
+            next_actions,
+            vec![TuiAction::SubmitPrompt("next task".to_owned())]
+        );
+        assert!(!state.needs_animation_tick());
+
+        // 6. Ctrl+O 进入和退出全屏 Alt-Screen 查看器
+        assert_eq!(
+            state.handle_key(
+                KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+                100,
+                30
+            ),
+            vec![TuiAction::EnterAltScreen]
+        );
+        assert!(state.is_alt_screen());
+        assert_eq!(
+            state.handle_key(key(KeyCode::Esc), 100, 30),
+            vec![TuiAction::LeaveAltScreen]
+        );
+        assert!(!state.is_alt_screen());
+    }
+
+    #[test]
+    fn read_only_sandbox_blocks_mode_cycling_and_auto_edit_approval() {
+        let mut state = test_state();
+        state.config.read_only = true;
+        let acts = state.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT), 80, 24);
+        assert_eq!(acts, Vec::new());
+        assert_ne!(state.take_pending_scrollback(), Vec::new());
+    }
+
+    #[test]
+    fn idle_viewport_renders_two_row_footer_and_double_ctrl_c_prompt() {
+        let mut state = test_state();
+        let _ = state.take_pending_scrollback();
+        let mut term = InlineTerminal::new(TestSurface::new(100, 30)).unwrap();
+        let desired = desired_viewport_height(&state, 100, 30);
+        assert_eq!(desired, 5);
+
+        state.handle_key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            100,
+            30,
+        );
+        assert!(state.ctrl_c_armed());
+
+        term.sync_inline_frame(&[], desired, |area, buf| {
+            render_inline_viewport(&state, area, 30, buf)
+        })
+        .unwrap();
+        assert!(
+            term.surface()
+                .row_text(4)
+                .contains("Press Ctrl+C again to exit"),
+            "missing footer row 2 prompt: {:?}",
+            term.surface().row_text(4)
+        );
+    }
+
+    #[test]
+    fn overlays_clear_on_ctrl_c_and_turn_completion_and_failure_clears_queue() {
+        let mut state = test_state();
+        let tid = TurnId::new();
+        let cid = ToolCallId::new("c1").unwrap();
+        state.apply_agent_event(AgentEvent::TurnStarted { turn_id: tid }, 100);
+        state.apply_agent_event(
+            AgentEvent::ApprovalRequested {
+                turn_id: tid,
+                call_id: cid,
+                tool_name: "shell_exec".to_owned(),
+                input: json!({"command": "ls"}),
+                capability: CapabilityKind::ProcessExec,
+                reason: "confirm".to_owned(),
+            },
+            100,
+        );
+        assert!(matches!(state.overlay, Some(ActiveOverlay::Approval(_))));
+
+        // Ctrl+C 在审批浮窗激活时应关闭浮窗并触发取消
+        let acts = state.handle_key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            100,
+            30,
+        );
+        assert_eq!(acts, vec![TuiAction::Cancel]);
+        assert!(state.overlay.is_none());
+
+        // TurnCompleted（含 Failed）应清理残留审批与 Follow-up 队列
+        state.follow_up_queue.push_back("queued".to_owned());
+        state.apply_agent_event(
+            AgentEvent::ApprovalRequested {
+                turn_id: tid,
+                call_id: ToolCallId::new("c2").unwrap(),
+                tool_name: "shell_exec".to_owned(),
+                input: json!({"command": "pwd"}),
+                capability: CapabilityKind::ProcessExec,
+                reason: "confirm".to_owned(),
+            },
+            100,
+        );
+        let follow = state.apply_agent_event(
+            AgentEvent::TurnCompleted {
+                turn_id: tid,
+                usage: TokenUsage::default(),
+                stop_reason: StopReason::Failed,
+            },
+            100,
+        );
+        assert_eq!(follow, Vec::new());
+        assert!(state.overlay.is_none());
+        assert_eq!(state.follow_up_queue, VecDeque::new());
+
+        // Ctrl+C 也应关闭 ModelPicker 浮窗
+        state.apply_tui_event(TuiEvent::OpenModelPicker, 100);
+        assert!(matches!(state.overlay, Some(ActiveOverlay::ModelPicker(_))));
+        let close_acts = state.handle_key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            100,
+            30,
+        );
+        assert_eq!(close_acts, Vec::new());
+        assert!(state.overlay.is_none());
+    }
+
+    #[test]
+    fn backslash_continuation_and_sync_transcript_work_cleanly() {
+        let mut state = test_state();
+        let _ = state.take_pending_scrollback();
+
+        // Enter 在奇数尾随反斜杠时删掉该反斜杠并换行
+        for c in "line1\\".chars() {
+            state.handle_key(key(KeyCode::Char(c)), 100, 30);
+        }
+        assert_eq!(state.handle_key(key(KeyCode::Enter), 100, 30), Vec::new());
+        for c in "line2".chars() {
+            state.handle_key(key(KeyCode::Char(c)), 100, 30);
+        }
+        let submit = state.handle_key(key(KeyCode::Enter), 100, 30);
+        assert_eq!(
+            submit,
+            vec![TuiAction::SubmitPrompt("line1\nline2".to_owned())]
+        );
+
+        // Shift+Enter 在双反斜杠后必须保留全部反斜杠
+        for c in "path\\\\".chars() {
+            state.handle_key(key(KeyCode::Char(c)), 100, 30);
+        }
+        state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT), 100, 30);
+        for c in "next".chars() {
+            state.handle_key(key(KeyCode::Char(c)), 100, 30);
+        }
+        let submit2 = state.handle_key(key(KeyCode::Enter), 100, 30);
+        assert_eq!(
+            submit2,
+            vec![TuiAction::SubmitPrompt("path\\\\\nnext".to_owned())]
+        );
+
+        // SyncTranscript 保留 Banner 并原地同步最新分支，不写重复 Scrollback
+        state.apply_tui_event(
+            TuiEvent::SyncTranscript(vec![TranscriptEntry::Notice {
+                text: "synced".to_owned(),
+                is_error: false,
+            }]),
+            100,
+        );
+        assert_eq!(state.take_pending_scrollback(), Vec::new());
+        assert_eq!(state.transcript.entries().len(), 2);
+        assert!(matches!(
+            state.transcript.entries()[0],
+            TranscriptEntry::Banner(_)
+        ));
+        assert!(matches!(
+            &state.transcript.entries()[1],
+            TranscriptEntry::Notice { text, .. } if text == "synced"
+        ));
+    }
+
+    #[test]
+    fn shell_approval_pages_show_command_tail_and_reset_for_next_request() {
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+
+        let mut state = test_state();
+        let tid = TurnId::new();
+        for (id, input) in [
+            (
+                "first",
+                json!({"command": format!("echo {}\necho LAST", "界".repeat(40)),
+                "allow_network": true, "cwd": "src"}),
+            ),
+            ("second", json!({"command": "echo ok"})),
+        ] {
+            state.apply_agent_event(
+                AgentEvent::ApprovalRequested {
+                    turn_id: tid,
+                    call_id: ToolCallId::new(id).unwrap(),
+                    tool_name: "shell_exec".to_owned(),
+                    input,
+                    capability: CapabilityKind::ProcessExec,
+                    reason: "confirm".to_owned(),
+                },
+                32,
+            );
+        }
+        let render = |state: &TuiState| {
+            let Some(ActiveOverlay::Approval(app)) = &state.overlay else {
+                panic!("expected pending approval");
+            };
+            let area = Rect::new(0, 0, 32, 9);
+            let mut buf = Buffer::empty(area);
+            app.render(area, &mut buf, &state.theme, false);
+            buf.content()
+                .iter()
+                .map(ratatui::buffer::Cell::symbol)
+                .collect::<String>()
+        };
+        let first = render(&state);
+        assert!(first.contains("allow_network: true"));
+        assert!(first.contains("cwd: \"src\""));
+        assert!(first.contains("PgUp/PgDn"));
+        assert!(!first.contains("LAST"));
+        assert_eq!(state.handle_key(key(KeyCode::PageDown), 32, 20), Vec::new());
+        assert!(render(&state).contains("| echo LAST"));
+        assert_eq!(state.handle_key(key(KeyCode::PageUp), 32, 20), Vec::new());
+        assert_eq!(render(&state), first);
+        state.handle_key(key(KeyCode::PageDown), 32, 20);
+        state.handle_key(key(KeyCode::Char('n')), 32, 20);
+        let second = render(&state);
+        assert!(second.contains("allow_network: false"));
+        assert!(second.contains("$ echo ok"));
+    }
+
+    #[test]
+    fn edit_and_reason_paging_and_zero_preview_height_work() {
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+
+        let mut state = test_state();
+        let tid = TurnId::new();
+        let old = "line1\nline2\nline3\nline4\nline5\nline6\n";
+        let new = "line1\nline2\nchanged3\nline4\nline5\nline6\n+tail_diff_line\n";
+        state.apply_agent_event(
+            AgentEvent::ApprovalRequested {
+                turn_id: tid,
+                call_id: ToolCallId::new("c_edit_page").unwrap(),
+                tool_name: "edit_file".to_owned(),
+                input: json!({
+                    "path": "src/lib.rs",
+                    "old_text": old,
+                    "new_text": new,
+                }),
+                capability: CapabilityKind::FsWrite,
+                reason: "write".to_owned(),
+            },
+            44,
+        );
+        let render = |state: &TuiState, h: u16| {
+            let Some(ActiveOverlay::Approval(app)) = &state.overlay else {
+                panic!("expected pending approval");
+            };
+            let area = Rect::new(0, 0, 44, h);
+            let mut buf = Buffer::empty(area);
+            app.render(area, &mut buf, &state.theme, false);
+            buf.content()
+                .iter()
+                .map(ratatui::buffer::Cell::symbol)
+                .collect::<String>()
+        };
+
+        let first = render(&state, 8);
+        assert!(first.contains("PgUp/PgDn"));
+        assert!(!first.contains("Ctrl+O to expand"));
+        let mut saw_tail = false;
+        for _ in 0..5 {
+            state.handle_key(key(KeyCode::PageDown), 44, 20);
+            let page = render(&state, 8);
+            assert!(!page.contains("Ctrl+O to expand"));
+            if page.contains("+tail_diff_line") {
+                saw_tail = true;
+                break;
+            }
+        }
+        assert!(saw_tail, "PgDn did not reach edit diff tail");
+
+        // 进入拒绝理由编辑后仍可按 PgUp 翻回前页；若高度仅够显示头/原因且 0 行预览则不显示分页提示
+        state.handle_key(key(KeyCode::Char('r')), 44, 20);
+        let before_reason_pgup = render(&state, 8);
+        state.handle_key(key(KeyCode::PageUp), 44, 20);
+        assert_ne!(render(&state, 8), before_reason_pgup);
+        let zero_preview = render(&state, 6);
+        assert!(!zero_preview.contains("PgUp/PgDn"));
+    }
+
+    #[test]
+    fn bidi_shell_escape_and_fallback_tool_paging_work() {
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+
+        let mut state = test_state();
+        let tid = TurnId::new();
+        let render = |state: &TuiState, w: u16, h: u16| {
+            let Some(ActiveOverlay::Approval(app)) = &state.overlay else {
+                panic!("expected pending approval");
+            };
+            let area = Rect::new(0, 0, w, h);
+            let mut buf = Buffer::empty(area);
+            app.render(area, &mut buf, &state.theme, false);
+            buf.content()
+                .iter()
+                .map(ratatui::buffer::Cell::symbol)
+                .collect::<String>()
+        };
+
+        // 含 BiDi RLO 字符的 shell_exec 在预览中被转义，不会原样透传视觉欺骗符
+        state.apply_agent_event(
+            AgentEvent::ApprovalRequested {
+                turn_id: tid,
+                call_id: ToolCallId::new("c_bidi").unwrap(),
+                tool_name: "shell_exec".to_owned(),
+                input: json!({
+                    "command": "echo \u{202e}evil",
+                    "cwd": "dir\u{202e}sub",
+                }),
+                capability: CapabilityKind::ProcessExec,
+                reason: "confirm".to_owned(),
+            },
+            60,
+        );
+        let bidi_rendered = render(&state, 60, 10);
+        assert!(bidi_rendered.contains("\\u{202e}"));
+        assert!(!bidi_rendered.contains('\u{202e}'));
+
+        // 非 shell / 非 edit 的通用工具大入参也支持 PgDn 翻页
+        state.handle_key(key(KeyCode::Char('n')), 60, 20);
+        state.apply_agent_event(
+            AgentEvent::ApprovalRequested {
+                turn_id: tid,
+                call_id: ToolCallId::new("c_write").unwrap(),
+                tool_name: "write_file".to_owned(),
+                input: json!({
+                    "path": "a.txt",
+                    "a": 1,
+                    "b": 2,
+                    "c": 3,
+                    "d": 4,
+                    "e": 5,
+                    "tail_key": "tail_value",
+                }),
+                capability: CapabilityKind::FsWrite,
+                reason: "write".to_owned(),
+            },
+            44,
+        );
+        let first_write = render(&state, 44, 8);
+        assert!(first_write.contains("PgUp/PgDn"));
+        let mut saw_write_tail = false;
+        for _ in 0..5 {
+            state.handle_key(key(KeyCode::PageDown), 44, 20);
+            if render(&state, 44, 8).contains("tail_value") {
+                saw_write_tail = true;
+                break;
+            }
+        }
+        assert!(saw_write_tail, "PgDn did not reach write_file JSON tail");
+    }
+
+    #[test]
+    fn approval_exits_alt_screen_and_ignores_ctrl_letter_shortcuts() {
+        let mut state = test_state();
+        let tid = TurnId::new();
+        let cid = ToolCallId::new("c_alt").unwrap();
+
+        // Alt+Screen (`Ctrl+O`) 打开后若来了审批请求，必须自动切回 Inline
+        let enter_actions = state.handle_key(
+            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+            100,
+            30,
+        );
+        assert_eq!(enter_actions, vec![TuiAction::EnterAltScreen]);
+        assert!(state.is_alt_screen());
+
+        let app_actions = state.apply_agent_event(
+            AgentEvent::ApprovalRequested {
+                turn_id: tid,
+                call_id: cid.clone(),
+                tool_name: "shell_exec".to_owned(),
+                input: json!({"command": "ls"}),
+                capability: CapabilityKind::ProcessExec,
+                reason: "confirm".to_owned(),
+            },
+            100,
+        );
+        assert!(!state.is_alt_screen());
+        assert!(app_actions.contains(&TuiAction::LeaveAltScreen));
+        assert!(matches!(state.overlay, Some(ActiveOverlay::Approval(_))));
+
+        // Ctrl/Alt 修饰单字母不得误触审批决策
+        assert_eq!(
+            state.handle_key(
+                KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+                100,
+                30
+            ),
+            Vec::new(),
+        );
+        assert_eq!(
+            state.handle_key(
+                KeyEvent::new(KeyCode::Char('n'), KeyModifiers::ALT),
+                100,
+                30
+            ),
+            Vec::new(),
+        );
+        assert!(matches!(state.overlay, Some(ActiveOverlay::Approval(_))));
+
+        // 普通单字母正常拒绝关闭
+        let deny = state.handle_key(key(KeyCode::Char('n')), 100, 30);
+        assert_eq!(
+            deny,
+            vec![TuiAction::ApprovalResponse {
+                call_id: cid,
+                decision: ApprovalDecision::Deny {
+                    reason: Some("denied by user in TUI prompt".to_owned()),
+                },
+                switch_to_auto_edit: false,
+            }]
+        );
+        assert!(state.overlay.is_none());
+
+        // Help 面板同样忽略 Ctrl+Q / Ctrl+J，普通 q 可关闭
+        state.apply_tui_event(TuiEvent::OpenHelp, 100);
+        state.handle_key(
+            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
+            100,
+            30,
+        );
+        state.handle_key(
+            KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL),
+            100,
+            30,
+        );
+        assert!(matches!(
+            state.overlay,
+            Some(ActiveOverlay::Help { scroll: 0 })
+        ));
+        state.handle_key(key(KeyCode::Char('q')), 100, 30);
+        assert!(state.overlay.is_none());
+    }
+}

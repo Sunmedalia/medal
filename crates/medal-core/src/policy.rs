@@ -1457,7 +1457,7 @@ mod tests {
         // 清空会话放行并恢复标准模式后，写操作应回到 Ask 而非自动放行。
         assert_eq!(engine.session_approved_tools().len(), 2);
         assert_eq!(engine.clear_session_approvals(), 2);
-        assert!(engine.session_approved_tools().is_empty());
+        assert_eq!(engine.session_approved_tools(), &BTreeSet::new());
         engine.set_mode(PolicyMode::Standard);
         assert!(matches!(
             engine

@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Multi-protocol LLM providers (Anthropic 2026-10-21, OpenAI Responses, OpenAI Chat/DeepSeek) and presets for medal."
 
 [dependencies]

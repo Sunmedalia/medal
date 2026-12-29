@@ -326,12 +326,14 @@ impl ToolPipeline {
     ) -> CallExecution {
         // 自此处起无论执行成功、取消、内部出错还是后置钩子失败，均补齐 ToolFinished 并保留 approval_record。
         let hook_input = input.clone();
+        let event_input = summarize_tool_input(&hook_input);
         let _ = self
             .event_tx
             .send(AgentEvent::ToolStarted {
                 turn_id,
                 call_id: call_id.clone(),
                 tool_name: spec.name.clone(),
+                input: Some(event_input),
             })
             .await;
 
@@ -625,6 +627,7 @@ impl ToolPipeline {
         approval_record: Option<ApprovalRecord>,
     ) -> ToolCallOutcome {
         let preview = output.preview(200);
+        let display_output = output.display_text(64 * 1024);
         let _ = self
             .event_tx
             .send(AgentEvent::ToolFinished {
@@ -633,6 +636,7 @@ impl ToolPipeline {
                 tool_name: tool_name.to_owned(),
                 is_error: output.is_error,
                 output_preview: preview,
+                output: display_output,
             })
             .await;
 
@@ -645,5 +649,179 @@ impl ToolPipeline {
             },
             approval_record,
         }
+    }
+}
+
+const MAX_TOOL_INPUT_LEAF_BYTES: usize = 16 * 1024;
+const MAX_TOOL_INPUT_TOTAL_BYTES: usize = 32 * 1024;
+
+fn summarize_tool_input(input: &Value) -> Value {
+    summarize_tool_input_bounded(input, MAX_TOOL_INPUT_TOTAL_BYTES).map_or_else(
+        || Value::String("[truncated]".to_owned()),
+        |(value, _)| value,
+    )
+}
+
+// 与紧凑 JSON 编码一致，包含引号、转义、分隔符及截断提示。只扫描预算内的前缀。
+fn json_prefix(text: &str, budget: usize) -> (&str, usize) {
+    let mut used = 0;
+    for (idx, ch) in text.char_indices() {
+        let bytes = match ch {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\x08' | '\x0c' => 2,
+            '\x00'..='\x1f' => 6,
+            _ => ch.len_utf8(),
+        };
+        if used + bytes > budget {
+            return (&text[..idx], used);
+        }
+        used += bytes;
+    }
+    (text, used)
+}
+
+fn unique_truncated_key(map: &serde_json::Map<String, Value>) -> String {
+    if !map.contains_key("_truncated") {
+        return "_truncated".to_owned();
+    }
+    for n in 1usize.. {
+        let candidate = format!("_truncated_{n}");
+        if !map.contains_key(&candidate) {
+            return candidate;
+        }
+    }
+    unreachable!("unbounded range cannot exhaust")
+}
+
+fn summarize_tool_input_bounded(input: &Value, budget: usize) -> Option<(Value, usize)> {
+    match input {
+        Value::Null | Value::Bool(_) | Value::Number(_) => {
+            let len = input.to_string().len();
+            (len <= budget).then(|| (input.clone(), len))
+        }
+        Value::String(s) => {
+            let cap = budget.checked_sub(2)?.min(MAX_TOOL_INPUT_LEAF_BYTES);
+            let (prefix, len) = json_prefix(s, cap);
+            if prefix.len() == s.len() {
+                return Some((input.clone(), len + 2));
+            }
+            let suffix = format!("... [{} bytes]", s.len());
+            let (prefix, len) = json_prefix(s, cap.checked_sub(suffix.len())?);
+            Some((
+                Value::String(format!("{prefix}{suffix}")),
+                len + suffix.len() + 2,
+            ))
+        }
+        Value::Array(items) => {
+            let mut left = budget.checked_sub(2)?;
+            let mut out = Vec::new();
+            for (idx, item) in items.iter().enumerate() {
+                left = left.checked_sub(usize::from(idx > 0))?;
+                let rem = items.len() - idx;
+                let unit = if rem == 1 { "item" } else { "items" };
+                let marker = format!("... [{rem} more {unit}]");
+                let reserve = if idx + 1 < items.len() {
+                    marker.len() + 3
+                } else {
+                    0
+                };
+                if let Some((value, size)) = left
+                    .checked_sub(reserve)
+                    .and_then(|cap| summarize_tool_input_bounded(item, cap))
+                {
+                    left -= size;
+                    out.push(value);
+                } else {
+                    left = left.checked_sub(marker.len() + 2)?;
+                    out.push(Value::String(marker));
+                    break;
+                }
+            }
+            Some((Value::Array(out), budget - left))
+        }
+        Value::Object(map) => {
+            let mut left = budget.checked_sub(2)?;
+            let mut out = serde_json::Map::new();
+            let trunc_key = unique_truncated_key(map);
+            for (idx, (key, val)) in map.iter().enumerate() {
+                left = left.checked_sub(usize::from(idx > 0))?;
+                let marker = format!("{} more field(s)", map.len() - idx);
+                let marker_size = trunc_key.len() + marker.len() + 5;
+                let reserve = if idx + 1 < map.len() {
+                    marker_size + 1
+                } else {
+                    0
+                };
+                let (prefix, len) = json_prefix(key, left);
+                let child = left
+                    .checked_sub(reserve + len + 3)
+                    .filter(|_| prefix.len() == key.len())
+                    .and_then(|cap| summarize_tool_input_bounded(val, cap));
+                if let Some((value, size)) = child {
+                    left -= len + 3 + size;
+                    out.insert(key.clone(), value);
+                } else {
+                    left = left.checked_sub(marker_size)?;
+                    out.insert(trunc_key, Value::String(marker));
+                    break;
+                }
+            }
+            Some((Value::Object(out), budget - left))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn serialized_budget_includes_escaped_keys_values_and_markers() {
+        let escaped = "\x00\x08\x0c\n\t\r\\\"汉";
+        let text = escaped.repeat(3000);
+        let small = json!({"str": escaped, "nested": [1, false, null]});
+        assert_eq!(summarize_tool_input(&small), small);
+        for input in [
+            json!([text, text, text]),
+            json!({(text.clone()): true}),
+            json!({"a": [text, text], "b": text}),
+        ] {
+            let (summary, size) =
+                summarize_tool_input_bounded(&input, MAX_TOOL_INPUT_TOTAL_BYTES).unwrap();
+            assert_eq!(serde_json::to_vec(&summary).unwrap().len(), size);
+            assert!(size <= MAX_TOOL_INPUT_TOTAL_BYTES);
+        }
+
+        // 输入自带 `_truncated` 键时不得覆盖原值，且精确字节统计仍需一致
+        let collision = json!({
+            "_truncated": "keep",
+            "a": text,
+            "b": text,
+            "c": text,
+            "d": text,
+        });
+        let (summary, size) =
+            summarize_tool_input_bounded(&collision, MAX_TOOL_INPUT_TOTAL_BYTES).unwrap();
+        assert_eq!(summary["_truncated"], "keep");
+        assert!(summary.get("_truncated_1").is_some());
+        assert_eq!(serde_json::to_vec(&summary).unwrap().len(), size);
+        assert!(size <= MAX_TOOL_INPUT_TOTAL_BYTES);
+    }
+
+    #[test]
+    fn summarize_tool_input_bounds_total_payload_across_large_arrays_and_objects() {
+        let big_items: Vec<Value> = (0..500)
+            .map(|i| Value::String(format!("entry-{i:04}-{}", "x".repeat(500))))
+            .collect();
+        let input = json!({ "items": big_items, "extra": "ignored-when-exhausted" });
+        let summarized = summarize_tool_input(&input);
+        let serialized = serde_json::to_string(&summarized).unwrap();
+        assert!(
+            serialized.len() <= MAX_TOOL_INPUT_TOTAL_BYTES,
+            "serialized size unexpectedly large: {}",
+            serialized.len()
+        );
+        assert!(serialized.contains("more items") || serialized.contains("_truncated"));
     }
 }

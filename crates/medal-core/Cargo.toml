@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Domain-agnostic AI Agent Harness kernel: Port Traits, Functional Core, and Async Runtime."
 
 [dependencies]

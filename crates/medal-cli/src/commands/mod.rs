@@ -4,7 +4,6 @@ pub mod builtin;
 pub mod custom;
 
 use std::collections::BTreeMap;
-use std::io::Write;
 
 use medal_core::SessionHandle;
 use medal_protocol::{AgentEvent, EntryId, PolicyMode, SessionId, ThinkingConfig};
@@ -13,7 +12,7 @@ use tokio::sync::mpsc;
 
 use crate::config::ResolvedConfig;
 use crate::error::CliError;
-use crate::render::TerminalRenderer;
+use crate::render::CommandSink;
 
 pub use custom::{
     CommandFrontmatter, CustomCommand, CustomCommandScope, discover_custom_commands,
@@ -139,7 +138,7 @@ pub enum CommandAction {
 }
 
 /// 传递给内建斜杠命令处理器的借用上下文。
-pub struct CommandExecContext<'a, W: Write> {
+pub struct CommandExecContext<'a, S: CommandSink> {
     /// 当前解析后的生效配置。
     pub cfg: &'a mut ResolvedConfig,
     /// 合并后的模型目录。
@@ -150,8 +149,8 @@ pub struct CommandExecContext<'a, W: Write> {
     pub handle: &'a SessionHandle,
     /// 下行事件流接收端（用于等待控制面确认事件）。
     pub events: &'a mut mpsc::Receiver<AgentEvent>,
-    /// 终端输出渲染器。
-    pub renderer: &'a mut TerminalRenderer<W>,
+    /// 前端无关的终端输出接收器。
+    pub renderer: &'a mut S,
     /// 当前会话 ID。
     pub session_id: SessionId,
     /// 当前活跃分支头节点。
@@ -162,7 +161,7 @@ pub struct CommandExecContext<'a, W: Write> {
     pub previous_non_plan_mode: &'a mut Option<PolicyMode>,
 }
 
-impl<W: Write> std::fmt::Debug for CommandExecContext<'_, W> {
+impl<S: CommandSink> std::fmt::Debug for CommandExecContext<'_, S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CommandExecContext")
             .field("session_id", &self.session_id)
@@ -307,11 +306,11 @@ impl SlashCommandRegistry {
     }
 
     /// 调度执行一条斜杠命令。
-    pub async fn execute<W: Write>(
+    pub async fn execute<S: CommandSink>(
         &self,
         name: &str,
         args: &str,
-        ctx: &mut CommandExecContext<'_, W>,
+        ctx: &mut CommandExecContext<'_, S>,
     ) -> Result<CommandAction, CliError> {
         let key = name.trim_start_matches('/').to_ascii_lowercase();
         let resolved_name = self.aliases.get(&key).map_or(key.as_str(), String::as_str);
@@ -332,10 +331,10 @@ impl SlashCommandRegistry {
     }
 }
 
-fn execute_custom_command<W: Write>(
+fn execute_custom_command<S: CommandSink>(
     cmd: &CustomCommand,
     args: &str,
-    ctx: &mut CommandExecContext<'_, W>,
+    ctx: &mut CommandExecContext<'_, S>,
 ) -> Result<CommandAction, CliError> {
     let mut temp_mode: Option<PolicyMode> = None;
     let mut temp_thinking: Option<ThinkingConfig> = None;
