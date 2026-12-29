@@ -24,9 +24,9 @@ use crate::commands::{
     CommandAction, CommandExecContext, SlashCommandRegistry, discover_custom_commands,
 };
 use crate::config::{
-    ApiKeySource, CustomModelConfig, FileConfig, ResolvedConfig, edit_config_field, load_toml_file,
-    load_toml_file_lenient, parse_policy_mode, parse_thinking_spec, resolve_live_target,
-    resolve_model_override_with_auth,
+    ApiKeySource, CustomModelConfig, FileConfig, ResolvedConfig, TuiPreferences, edit_config_field,
+    load_toml_file, load_toml_file_lenient, parse_policy_mode, parse_thinking_spec,
+    resolve_live_target, resolve_model_override_with_auth,
 };
 use crate::doctor::{StartupIssue, collect_diagnostics, execute_local_repair};
 use crate::editor::{CompletionSnapshot, SharedCompletionState};
@@ -366,7 +366,8 @@ impl SessionController {
     ) -> Result<bool, CliError> {
         // 选择器返回 provider/id。其它聚合商可能也把这整个字符串当作模型 ID。
         let next_cfg = if let Some((provider, id)) = model_spec.split_once('/')
-            && self.catalog.lookup(Some(provider), id).is_some()
+            && (self.catalog.lookup(Some(provider), id).is_some()
+                || self.auth_store.get(provider).is_some())
         {
             resolve_live_target(
                 &self.cfg,
@@ -382,7 +383,27 @@ impl SessionController {
         } else {
             self.resolve_live_model(model_spec).await?
         };
-        self.install_model_interactive(next_cfg, renderer).await
+        let ready = self.install_model_interactive(next_cfg, renderer).await?;
+        if ready {
+            if !self.cfg.ephemeral {
+                let pid = self.cfg.catalog_entry.provider_id.clone();
+                let mid = self.cfg.model_id.clone();
+                let saved = self
+                    .auth_store
+                    .get(&pid)
+                    .filter(|cred| {
+                        cred.base_url().is_some()
+                            || !matches!(pid.as_str(), "anthropic" | "openai" | "deepseek")
+                    })
+                    .map(|cred| (cred.base_url().map(str::to_owned), cred.protocol()));
+                if let Some((saved_url, saved_proto)) = saved {
+                    let _ =
+                        self.register_custom_model(&pid, &mid, saved_url.as_deref(), saved_proto);
+                }
+            }
+            self.persist_active_default_model_best_effort();
+        }
+        Ok(ready)
     }
 
     pub(crate) async fn install_model_interactive<S: CommandSink>(
@@ -577,11 +598,27 @@ impl SessionController {
             next_cfg.thinking = ThinkingConfig::disabled();
         }
         self.reconfigure_live(next_cfg).await?;
+        if self.provider_ready {
+            self.persist_active_default_model_best_effort();
+        }
 
         Ok(format!(
             "saved credentials for '{}' (active model: {})",
             pid, self.cfg.model_id
         ))
+    }
+
+    fn persist_active_default_model_best_effort(&mut self) {
+        if self.cfg.ephemeral {
+            return;
+        }
+        let Ok(mut cfg) = self.writable_global_config() else {
+            return;
+        };
+        cfg.provider = Some(self.cfg.catalog_entry.provider_id.clone());
+        cfg.model = Some(self.cfg.model_id.clone());
+        let _ = self.save_setting("provider", None, &cfg);
+        let _ = self.save_setting("model", None, &cfg);
     }
 
     pub(crate) fn settings_path(&self) -> &Path {
@@ -696,6 +733,33 @@ impl SessionController {
         Ok(true)
     }
 
+    fn writable_global_config(&self) -> Result<FileConfig, CliError> {
+        if let Some(StartupIssue::InvalidGlobalConfig { path, .. }) = self
+            .startup_issues
+            .iter()
+            .find(|i| matches!(i, StartupIssue::InvalidGlobalConfig { .. }))
+        {
+            return Err(CliError::Config(format!(
+                "cannot save settings while {} has syntax errors; run /doctor fix first",
+                path.display()
+            )));
+        }
+        self.config_for_edit()
+    }
+
+    /// 持久化底部状态栏配置到 `[tui.status_bar]` 并同步更新运行期配置。
+    pub fn save_status_bar_config(
+        &mut self,
+        sb: medal_tui::StatusBarConfig,
+    ) -> Result<(), CliError> {
+        let mut glob = self.writable_global_config()?;
+        let tui_entry = glob.tui.get_or_insert_with(Default::default);
+        tui_entry.status_bar = Some(sb.clone());
+        self.save_setting("tui", None, &glob)?;
+        self.cfg.tui.status_bar = sb;
+        Ok(())
+    }
+
     /// 修改单条设置项并持久化到 `--config` 指定文件或全局配置，同时实时同步到运行时。
     pub async fn apply_and_save_setting<S: CommandSink>(
         &mut self,
@@ -708,18 +772,7 @@ impl SessionController {
             return self.reload_from_disk(Some(trust)).await;
         }
 
-        if let Some(StartupIssue::InvalidGlobalConfig { path, .. }) = self
-            .startup_issues
-            .iter()
-            .find(|i| matches!(i, StartupIssue::InvalidGlobalConfig { .. }))
-        {
-            return Err(CliError::Config(format!(
-                "cannot save settings while {} has syntax errors; run /doctor fix first",
-                path.display()
-            )));
-        }
-
-        let mut glob = self.config_for_edit()?;
+        let mut glob = self.writable_global_config()?;
         let trimmed = value.trim();
         let msg = match key {
             "effort" => {
@@ -782,6 +835,9 @@ impl SessionController {
                 let count = self.reload_memory();
                 format!("Saved load_project_memory = {enabled} ({count} file(s))")
             }
+            "fullscreen" | "mouse_scroll" | "markdown_line_numbers" => {
+                return self.apply_tui_setting(key, trimmed, &mut glob);
+            }
             other => {
                 return self
                     .apply_numeric_or_endpoint_setting(other, trimmed, &mut glob)
@@ -789,6 +845,33 @@ impl SessionController {
             }
         };
         Ok(msg)
+    }
+
+    fn apply_tui_setting(
+        &mut self,
+        key: &str,
+        trimmed: &str,
+        glob: &mut FileConfig,
+    ) -> Result<String, CliError> {
+        let enabled = parse_bool_setting(trimmed)?;
+        let tui_entry = glob.tui.get_or_insert_with(Default::default);
+        match key {
+            "fullscreen" => {
+                tui_entry.fullscreen = Some(enabled);
+                self.cfg.tui.fullscreen = enabled;
+            }
+            "mouse_scroll" => {
+                tui_entry.mouse_scroll = Some(enabled);
+                self.cfg.tui.mouse_scroll = enabled;
+            }
+            "markdown_line_numbers" => {
+                tui_entry.markdown_line_numbers = Some(enabled);
+                self.cfg.tui.markdown_line_numbers = enabled;
+            }
+            other => return Err(CliError::Parse(format!("unknown setting '{other}'"))),
+        }
+        self.save_setting("tui", None, glob)?;
+        Ok(format!("Saved tui.{key} = {enabled}"))
     }
 
     async fn apply_numeric_or_endpoint_setting(
@@ -953,6 +1036,8 @@ impl SessionController {
         if let Some(steps) = p.max_turn_steps.or(g.max_turn_steps) {
             next_cfg.max_turn_steps = steps.max(1);
         }
+        next_cfg.tui =
+            TuiPreferences::merge(current.security.fullscreen, p.tui.as_ref(), g.tui.as_ref());
         self.reconfigure_live(next_cfg).await?;
         if trust_changed {
             self.previous_non_plan_mode = (mode != PolicyMode::Plan).then_some(mode);

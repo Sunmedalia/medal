@@ -11,7 +11,7 @@ use medal_provider::{ModelPricing, WireProtocol};
 use serde_json::Value;
 
 use crate::diff::{looks_like_unified_diff, render_unified_diff};
-use crate::markdown::render_markdown;
+use crate::markdown::{MarkdownRenderOptions, render_markdown_with_options};
 use crate::theme::ThemePalette;
 use crate::wrap::{truncate_str_to_width, wrap_line};
 
@@ -309,7 +309,24 @@ pub fn render_entry_compact(
     theme: &ThemePalette,
     show_thinking: bool,
 ) -> Vec<ratatui::text::Line<'static>> {
-    render_entry_with_mode(entry, width, theme, show_thinking, false)
+    render_entry_compact_with_opts(
+        entry,
+        width,
+        theme,
+        show_thinking,
+        MarkdownRenderOptions::default(),
+    )
+}
+
+/// 按自定义 [`MarkdownRenderOptions`] 渲染紧凑条目。
+pub fn render_entry_compact_with_opts(
+    entry: &TranscriptEntry,
+    width: u16,
+    theme: &ThemePalette,
+    show_thinking: bool,
+    md_opts: MarkdownRenderOptions,
+) -> Vec<ratatui::text::Line<'static>> {
+    render_entry_with_mode(entry, width, theme, show_thinking, false, md_opts)
 }
 
 /// 在 `Ctrl+O` 全屏查看器中渲染单条 [`TranscriptEntry`]（支持逐项展开）。
@@ -319,7 +336,24 @@ pub fn render_entry_inspector(
     theme: &ThemePalette,
     expanded: bool,
 ) -> Vec<ratatui::text::Line<'static>> {
-    render_entry_with_mode(entry, width, theme, expanded, expanded)
+    render_entry_inspector_with_opts(
+        entry,
+        width,
+        theme,
+        expanded,
+        MarkdownRenderOptions::default(),
+    )
+}
+
+/// 按自定义 [`MarkdownRenderOptions`] 在详情/全屏视图中渲染条目。
+pub fn render_entry_inspector_with_opts(
+    entry: &TranscriptEntry,
+    width: u16,
+    theme: &ThemePalette,
+    expanded: bool,
+    md_opts: MarkdownRenderOptions,
+) -> Vec<ratatui::text::Line<'static>> {
+    render_entry_with_mode(entry, width, theme, expanded, expanded, md_opts)
 }
 
 fn render_entry_with_mode(
@@ -328,6 +362,7 @@ fn render_entry_with_mode(
     theme: &ThemePalette,
     show_thinking: bool,
     expand_details: bool,
+    md_opts: MarkdownRenderOptions,
 ) -> Vec<ratatui::text::Line<'static>> {
     use ratatui::text::Line;
 
@@ -354,7 +389,7 @@ fn render_entry_with_mode(
             );
         }
         TranscriptEntry::AssistantMarkdown { markdown } => {
-            out.extend(render_markdown(markdown, w, theme));
+            out.extend(render_markdown_with_options(markdown, w, theme, md_opts));
         }
         TranscriptEntry::ToolExecution {
             tool_name,
@@ -621,50 +656,116 @@ fn render_command_report(
     }
 }
 
+fn context_ring_icon(pct: u8) -> &'static str {
+    match pct {
+        0 => "○",
+        1..=30 => "◔",
+        31..=60 => "◑",
+        61..=89 => "◕",
+        _ => "●",
+    }
+}
+
+fn push_bar_segment(
+    spans: &mut Vec<ratatui::text::Span<'static>>,
+    count: usize,
+    glyph: &str,
+    style: ratatui::style::Style,
+) {
+    if count > 0 {
+        spans.push(ratatui::text::Span::styled(glyph.repeat(count), style));
+    }
+}
+
 fn render_context_report(
     out: &mut Vec<ratatui::text::Line<'static>>,
     bd: &ContextBreakdown,
     theme: &ThemePalette,
 ) {
     use ratatui::text::{Line, Span};
-    let bar_w = 24usize;
-    let filled = usize::from(bd.utilization_percent).min(100) * bar_w / 100;
-    let empty = bar_w.saturating_sub(filled);
-    let bar = format!("[{}{}]", "█".repeat(filled), "░".repeat(empty));
-    let bar_style = if bd.utilization_percent >= 85 {
+
+    let ring_style = if bd.utilization_percent >= 85 {
         theme.ctx_danger
     } else if bd.utilization_percent >= 70 {
         theme.ctx_warn
     } else {
         theme.ctx_ok
     };
-    out.push(Line::from(vec![
+
+    let bar_w = 24usize;
+    let total_w = bd.context_window.max(1);
+    let cells = |tokens: u64| -> usize {
+        if tokens == 0 {
+            return 0;
+        }
+        let scaled = tokens.saturating_mul(bar_w as u64).div_ceil(total_w);
+        usize::try_from(scaled).unwrap_or(bar_w).clamp(1, bar_w)
+    };
+    let sys_c = cells(bd.system_prompt_tokens);
+    let tool_c = cells(bd.tools_tokens).min(bar_w.saturating_sub(sys_c));
+    let sum_c = cells(bd.compaction_summary_tokens).min(bar_w.saturating_sub(sys_c + tool_c));
+    let msg_c = cells(bd.messages_tokens).min(bar_w.saturating_sub(sys_c + tool_c + sum_c));
+    let free_c = bar_w.saturating_sub(sys_c + tool_c + sum_c + msg_c);
+
+    let mut header = vec![
         Span::styled("Context budget ", theme.bold),
-        Span::styled(bar, bar_style),
+        Span::styled(
+            format!("{} ", context_ring_icon(bd.utilization_percent)),
+            ring_style,
+        ),
+        Span::styled("[", theme.gauge_track),
+    ];
+    push_bar_segment(&mut header, sys_c, "█", theme.info);
+    push_bar_segment(&mut header, tool_c, "█", theme.accent);
+    push_bar_segment(&mut header, sum_c, "▓", theme.token_cache);
+    push_bar_segment(&mut header, msg_c, "█", theme.token_out);
+    push_bar_segment(&mut header, free_c, "░", theme.gauge_track);
+    header.push(Span::styled("]", theme.gauge_track));
+    header.push(Span::styled(
+        format!(
+            " {}% ({} / {} · compact_at={})",
+            bd.utilization_percent,
+            format_compact_tokens(bd.total_estimated_tokens),
+            format_compact_tokens(bd.context_window),
+            format_compact_tokens(bd.compaction_trigger_tokens),
+        ),
+        theme.normal,
+    ));
+    out.push(Line::from(header));
+    out.push(Line::from(vec![
+        Span::styled("  ● ", theme.info),
         Span::styled(
             format!(
-                " {}% ({} / {} · compact_at={})",
-                bd.utilization_percent,
-                bd.total_estimated_tokens,
-                bd.context_window,
-                bd.compaction_trigger_tokens
+                "system: {}  ",
+                format_compact_tokens(bd.system_prompt_tokens)
             ),
-            theme.normal,
+            theme.dim,
+        ),
+        Span::styled("● ", theme.accent),
+        Span::styled(
+            format!("tools: {}  ", format_compact_tokens(bd.tools_tokens)),
+            theme.dim,
+        ),
+        Span::styled("▓ ", theme.token_cache),
+        Span::styled(
+            format!(
+                "summary: {}  ",
+                format_compact_tokens(bd.compaction_summary_tokens)
+            ),
+            theme.dim,
+        ),
+        Span::styled("● ", theme.token_out),
+        Span::styled(
+            format!(
+                "messages: {} ({} msgs / {} branch / {} dag)",
+                format_compact_tokens(bd.messages_tokens),
+                bd.active_message_count,
+                bd.active_entry_count,
+                bd.total_dag_entries
+            ),
+            theme.dim,
         ),
     ]));
-    out.push(Line::from(Span::styled(
-        format!(
-            "  system: {}  tools: {}  summary: {}  messages: {} ({} msgs / {} branch / {} dag)",
-            bd.system_prompt_tokens,
-            bd.tools_tokens,
-            bd.compaction_summary_tokens,
-            bd.messages_tokens,
-            bd.active_message_count,
-            bd.active_entry_count,
-            bd.total_dag_entries
-        ),
-        theme.dim,
-    )));
     if bd.needs_compaction {
         out.push(Line::from(Span::styled(
             "  note: context at or above compaction trigger; /compact recommended",

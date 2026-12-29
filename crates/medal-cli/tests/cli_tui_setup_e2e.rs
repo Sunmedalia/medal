@@ -190,6 +190,90 @@ async fn controller_live_auth_save_remove_and_settings_persist_without_restart()
     Ok(())
 }
 
+#[tokio::test]
+async fn controller_persists_tui_preferences_and_statusbar_without_restart() -> TestResult {
+    let root = tempdir()?;
+    let ws = root.path().join("workspace");
+    let home = root.path().join("home");
+    let sess_dir = home.join("sessions");
+    std::fs::create_dir_all(&ws)?;
+    std::fs::create_dir_all(&home)?;
+
+    let cli = Cli::parse_from([
+        "medal",
+        "--no-sandbox",
+        "-C",
+        ws.to_str().ok_or("non-utf8 workspace")?,
+        "--session-dir",
+        sess_dir.to_str().ok_or("non-utf8 session dir")?,
+    ]);
+    let mut cfg = resolve_config_with_auth(
+        &cli,
+        None,
+        None,
+        &ModelCatalog::builtin(),
+        false,
+        &AuthStore::default(),
+        |_| None,
+    )?;
+    cfg.medal_home = home.clone();
+    cfg.cache_path = home.join("cache").join("models.dev.json");
+
+    let (provider, ready) = build_provider_for_interactive(&cfg)?;
+    let wired = spawn_wired_session(&cfg, provider, None, None).await?;
+    let mut ctrl = SessionController::with_auth_and_issues(
+        wired,
+        cfg,
+        None,
+        None,
+        ModelCatalog::builtin(),
+        AuthStore::default(),
+        ready,
+        Vec::new(),
+    );
+    ctrl.auth_path = home.join("auth.json");
+    ctrl.global_config_path = home.join("config.toml");
+
+    let mut buf = Vec::new();
+    let mut sink = TerminalRenderer::new(&mut buf, Theme::new(false), None);
+    assert!(
+        ctrl.apply_and_save_setting("fullscreen", "true", &mut sink)
+            .await?
+            .contains("fullscreen")
+    );
+    assert!(
+        ctrl.apply_and_save_setting("mouse_scroll", "false", &mut sink)
+            .await?
+            .contains("mouse_scroll")
+    );
+    assert!(
+        ctrl.apply_and_save_setting("markdown_line_numbers", "false", &mut sink)
+            .await?
+            .contains("markdown_line_numbers")
+    );
+    assert!(ctrl.cfg.tui.fullscreen);
+    assert!(!ctrl.cfg.tui.mouse_scroll);
+    assert!(!ctrl.cfg.tui.markdown_line_numbers);
+
+    let mut sb_cfg = medal_tui::StatusBarConfig::from_preset(medal_tui::StatusBarPreset::Rich);
+    sb_cfg.context_style = medal_tui::ContextChartStyle::Ring;
+    ctrl.save_status_bar_config(sb_cfg.clone())?;
+    assert_eq!(ctrl.cfg.tui.status_bar, sb_cfg);
+
+    let (reloaded_tui_cfg, tui_err) = load_toml_file_lenient(&ctrl.global_config_path);
+    assert!(tui_err.is_none());
+    let tui_file = reloaded_tui_cfg
+        .and_then(|c| c.tui)
+        .ok_or("missing [tui] section in saved config.toml")?;
+    assert_eq!(tui_file.fullscreen, Some(true));
+    assert_eq!(tui_file.mouse_scroll, Some(false));
+    assert_eq!(tui_file.markdown_line_numbers, Some(false));
+    assert_eq!(tui_file.status_bar.as_ref(), Some(&sb_cfg));
+
+    let _ = ctrl.wired.handle.shutdown().await;
+    Ok(())
+}
+
 #[test]
 fn doctor_repairs_broken_files_and_never_auto_trusts_project_config() -> TestResult {
     let root = tempdir()?;
@@ -373,5 +457,112 @@ fn binary_clean_env_allows_doctor_config_and_rejects_keyless_headless_run() -> T
     assert!(cfg_show.status.success());
     let cfg_stdout = String::from_utf8(cfg_show.stdout)?;
     assert!(!cfg_stdout.contains("sk-ant-secret-token-4321"));
+    Ok(())
+}
+
+fn reload_cold_from_disk(
+    ws_str: &str,
+    ctrl: &SessionController,
+) -> TestResult<medal_cli::config::ResolvedConfig> {
+    let (glob, g_err) = load_toml_file_lenient(&ctrl.global_config_path);
+    let (auth, a_err) = load_auth_store_lenient(&ctrl.auth_path);
+    assert!(g_err.is_none() && a_err.is_none());
+    Ok(resolve_config_with_auth(
+        &Cli::parse_from(["medal", "-C", ws_str]),
+        glob,
+        None,
+        &ModelCatalog::builtin(),
+        false,
+        &auth,
+        |_| None,
+    )?)
+}
+
+#[tokio::test]
+async fn login_persists_provider_and_model_for_cold_restart_reuse() -> TestResult {
+    let root = tempdir()?;
+    let ws = root.path().join("workspace");
+    let home = root.path().join("home");
+    std::fs::create_dir_all(&ws)?;
+    std::fs::create_dir_all(&home)?;
+    let ws_str = ws.to_str().ok_or("non-utf8 workspace")?;
+    let sess_dir = home.join("sessions");
+    let sess_str = sess_dir.to_str().ok_or("non-utf8 session dir")?;
+    let cli = Cli::parse_from([
+        "medal",
+        "--no-sandbox",
+        "-C",
+        ws_str,
+        "--session-dir",
+        sess_str,
+    ]);
+    let mut cfg = resolve_config_with_auth(
+        &cli,
+        None,
+        None,
+        &ModelCatalog::builtin(),
+        false,
+        &AuthStore::default(),
+        |_| None,
+    )?;
+    cfg.medal_home = home.clone();
+    cfg.cache_path = home.join("cache").join("models.dev.json");
+    let (provider, ready) = build_provider_for_interactive(&cfg)?;
+    let wired = spawn_wired_session(&cfg, provider, None, None).await?;
+    let mut ctrl = SessionController::with_auth_and_issues(
+        wired,
+        cfg,
+        None,
+        None,
+        ModelCatalog::builtin(),
+        AuthStore::default(),
+        ready,
+        Vec::new(),
+    );
+    ctrl.auth_path = home.join("auth.json");
+    ctrl.global_config_path = home.join("config.toml");
+
+    ctrl.save_provider_auth(
+        "deepseek".to_owned(),
+        Some("sk-deepseek-reused".to_owned()),
+        None,
+        None,
+        None,
+        false,
+    )
+    .await?;
+    assert!(ctrl.provider_ready);
+    assert_eq!(ctrl.cfg.model_id, "deepseek-flash");
+
+    let cold_1 = reload_cold_from_disk(ws_str, &ctrl)?;
+    assert_eq!(cold_1.catalog_entry.provider_id, "deepseek");
+    assert_eq!(cold_1.model_id, "deepseek-flash");
+    assert_eq!(cold_1.api_key.as_deref(), Some("sk-deepseek-reused"));
+
+    let mut buf = Vec::new();
+    let mut sink = TerminalRenderer::new(&mut buf, Theme::new(false), None);
+    ctrl.save_provider_auth(
+        "my-gateway".to_owned(),
+        Some("sk-gw-reused".to_owned()),
+        Some("https://gateway.invalid/v1".to_owned()),
+        Some(medal_provider::WireProtocol::OpenAiChat),
+        None,
+        true,
+    )
+    .await?;
+    assert!(
+        ctrl.switch_model_interactive("my-gateway/qwen3-coder", &mut sink)
+            .await?
+    );
+
+    let cold_2 = reload_cold_from_disk(ws_str, &ctrl)?;
+    assert_eq!(cold_2.catalog_entry.provider_id, "my-gateway");
+    assert_eq!(cold_2.model_id, "qwen3-coder");
+    assert_eq!(
+        cold_2.base_url.as_deref(),
+        Some("https://gateway.invalid/v1")
+    );
+    assert_eq!(cold_2.api_key.as_deref(), Some("sk-gw-reused"));
+    let _ = ctrl.wired.handle.shutdown().await;
     Ok(())
 }

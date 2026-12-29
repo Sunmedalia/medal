@@ -85,6 +85,10 @@ pub enum ArgCompleterKind {
     DoctorAction,
     /// 补全 `/sessions` 子动作（`all` / `show` / `delete`）。
     SessionsAction,
+    /// 补全 `/fullscreen` 子动作（`toggle` / `on` / `off`）。
+    FullscreenArg,
+    /// 补全 `/statusbar` 预设或编辑指令（`edit` / `balanced` / `rich` / `minimal` / `compact` / `reset`）。
+    StatusBarArg,
 }
 
 /// 单条斜杠命令的静态说明与补全元数据。
@@ -155,6 +159,10 @@ pub enum CommandAction {
     },
     /// 打开交互式配置面板（`/settings` / `/config edit`）。
     OpenSettings,
+    /// 切换或显式开关 `/fullscreen` 全屏工作区模式。
+    SetFullscreen(Option<bool>),
+    /// 打开 `/statusbar` 底部状态栏自定义面板。
+    OpenStatusBar,
     /// 打开交互式健康诊断与一键修复面板（`/doctor`）。
     OpenDoctor {
         /// 是否直接触发安全自动修复。

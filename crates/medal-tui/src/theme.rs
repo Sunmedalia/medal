@@ -54,8 +54,30 @@ pub struct ThemePalette {
     pub code_number: Style,
     /// 代码高亮：类型与宏。
     pub code_type: Style,
+    /// 代码块行号槽与边线。
+    pub code_gutter: Style,
+    /// 代码高亮：函数/方法调用。
+    pub code_fn: Style,
+    /// 代码高亮：属性与装饰器（如 `#[...]` / `@...`）。
+    pub code_attr: Style,
     /// 引用块竖条与正文样式。
     pub quote: Style,
+    /// `[!NOTE]` 提示框边框与标题样式。
+    pub callout_note: Style,
+    /// `[!TIP]` 提示框边框与标题样式。
+    pub callout_tip: Style,
+    /// `[!IMPORTANT]` 提示框边框与标题样式。
+    pub callout_important: Style,
+    /// `[!WARNING]` 提示框边框与标题样式。
+    pub callout_warn: Style,
+    /// `[!CAUTION]` 提示框边框与标题样式。
+    pub callout_caution: Style,
+    /// Markdown 表格边框与分隔线样式。
+    pub table_border: Style,
+    /// Markdown 表格表头单元格样式。
+    pub table_header: Style,
+    /// Markdown 链接目标 URL 展示样式。
+    pub link_url: Style,
     /// 列表项目符号样式。
     pub list_bullet: Style,
     /// Unified Diff 新增行 (`+`)。
@@ -106,6 +128,14 @@ pub struct ThemePalette {
     pub input_focus: Style,
     /// 卡片/浮窗分组标题样式。
     pub card_title: Style,
+    /// 进度条/圆点空轨道样式。
+    pub gauge_track: Style,
+    /// Token 指示：输入 Token 样式。
+    pub token_in: Style,
+    /// Token 指示：输出 Token 样式。
+    pub token_out: Style,
+    /// Token 指示：Prompt Cache 命中样式。
+    pub token_cache: Style,
 }
 
 impl ThemePalette {
@@ -152,7 +182,18 @@ impl ThemePalette {
             code_comment: dim,
             code_number: Style::default(),
             code_type: bold,
+            code_gutter: dim,
+            code_fn: Style::default(),
+            code_attr: dim,
             quote: dim.add_modifier(Modifier::ITALIC),
+            callout_note: bold,
+            callout_tip: bold,
+            callout_important: bold,
+            callout_warn: bold,
+            callout_caution: bold.patch(underline),
+            table_border: dim,
+            table_header: bold,
+            link_url: dim,
             list_bullet: bold,
             diff_add: bold,
             diff_del: dim,
@@ -178,103 +219,85 @@ impl ThemePalette {
             badge_err: bold.patch(reversed),
             input_focus: bold.patch(underline),
             card_title: bold,
+            gauge_track: dim,
+            token_in: Style::default(),
+            token_out: bold,
+            token_cache: dim,
         }
     }
 
     fn colored() -> Self {
-        let dim = Style::default().fg(Color::DarkGray);
+        let fg = |color: Color| Style::default().fg(color);
+        let fg_bold = |color: Color| Style::default().fg(color).add_modifier(Modifier::BOLD);
+        let dim = fg(Color::DarkGray);
         let bold = Style::default().add_modifier(Modifier::BOLD);
+        let cyan_bold = fg_bold(Color::Cyan);
         Self {
             use_color: true,
-            brand: Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-            accent: Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
+            brand: cyan_bold,
+            accent: cyan_bold,
             normal: Style::default(),
             dim,
             bold,
-            info: Style::default().fg(Color::Cyan),
-            success: Style::default().fg(Color::Green),
-            warn: Style::default().fg(Color::Yellow),
-            error: Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-            user_bar: Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-            user_text: Style::default().add_modifier(Modifier::BOLD),
-            thinking: Style::default()
-                .fg(Color::DarkGray)
-                .add_modifier(Modifier::ITALIC),
-            heading_1: Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-            heading_2: Style::default()
-                .fg(Color::Blue)
-                .add_modifier(Modifier::BOLD),
-            heading_3: Style::default()
-                .fg(Color::Magenta)
-                .add_modifier(Modifier::BOLD),
-            code_inline: Style::default().fg(Color::Cyan),
+            info: fg(Color::Cyan),
+            success: fg(Color::Green),
+            warn: fg(Color::Yellow),
+            error: fg_bold(Color::Red),
+            user_bar: cyan_bold,
+            user_text: bold,
+            thinking: dim.add_modifier(Modifier::ITALIC),
+            heading_1: cyan_bold.add_modifier(Modifier::UNDERLINED),
+            heading_2: fg_bold(Color::Blue),
+            heading_3: fg_bold(Color::Magenta),
+            code_inline: fg(Color::Cyan),
             code_fence: dim,
-            code_lang: Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-            code_keyword: Style::default()
-                .fg(Color::Magenta)
-                .add_modifier(Modifier::BOLD),
-            code_string: Style::default().fg(Color::Green),
-            code_comment: Style::default()
-                .fg(Color::DarkGray)
-                .add_modifier(Modifier::ITALIC),
-            code_number: Style::default().fg(Color::Yellow),
-            code_type: Style::default().fg(Color::Cyan),
-            quote: Style::default()
-                .fg(Color::Gray)
-                .add_modifier(Modifier::ITALIC),
-            list_bullet: Style::default().fg(Color::Cyan),
-            diff_add: Style::default().fg(Color::Green),
-            diff_del: Style::default().fg(Color::Red),
-            diff_hunk: Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-            diff_header: Style::default().add_modifier(Modifier::BOLD),
+            code_lang: fg_bold(Color::Yellow),
+            code_keyword: fg_bold(Color::Magenta),
+            code_string: fg(Color::Green),
+            code_comment: dim.add_modifier(Modifier::ITALIC),
+            code_number: fg(Color::Yellow),
+            code_type: fg(Color::Cyan),
+            code_gutter: dim,
+            code_fn: fg(Color::Blue),
+            code_attr: fg(Color::Yellow),
+            quote: fg(Color::Gray).add_modifier(Modifier::ITALIC),
+            callout_note: cyan_bold,
+            callout_tip: fg_bold(Color::Green),
+            callout_important: fg_bold(Color::Magenta),
+            callout_warn: fg_bold(Color::Yellow),
+            callout_caution: fg_bold(Color::Red),
+            table_border: dim,
+            table_header: cyan_bold,
+            link_url: dim,
+            list_bullet: fg(Color::Cyan),
+            diff_add: fg(Color::Green),
+            diff_del: fg(Color::Red),
+            diff_hunk: cyan_bold,
+            diff_header: bold,
             diff_ctx: dim,
-            tool_running: Style::default().fg(Color::Cyan),
-            tool_ok: Style::default().fg(Color::Green),
-            tool_err: Style::default().fg(Color::Red),
+            tool_running: fg(Color::Cyan),
+            tool_ok: fg(Color::Green),
+            tool_err: fg(Color::Red),
             tool_meta: dim,
             border: dim,
-            border_focus: Style::default().fg(Color::Cyan),
-            shell_accent: Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-            selection: Style::default()
-                .add_modifier(Modifier::REVERSED)
-                .add_modifier(Modifier::BOLD),
-            match_highlight: Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-            ctx_ok: Style::default().fg(Color::Green),
-            ctx_warn: Style::default().fg(Color::Yellow),
-            ctx_danger: Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-            key_hint: Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
+            border_focus: fg(Color::Cyan),
+            shell_accent: fg_bold(Color::Yellow),
+            selection: bold.add_modifier(Modifier::REVERSED),
+            match_highlight: fg_bold(Color::Yellow).add_modifier(Modifier::UNDERLINED),
+            ctx_ok: fg(Color::Green),
+            ctx_warn: fg(Color::Yellow),
+            ctx_danger: fg_bold(Color::Red),
+            key_hint: cyan_bold,
             divider: dim,
-            badge_ok: Style::default()
-                .fg(Color::Green)
-                .add_modifier(Modifier::BOLD),
-            badge_warn: Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-            badge_err: Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-            input_focus: Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-            card_title: Style::default()
-                .fg(Color::Blue)
-                .add_modifier(Modifier::BOLD),
+            badge_ok: fg_bold(Color::Green),
+            badge_warn: fg_bold(Color::Yellow),
+            badge_err: fg_bold(Color::Red),
+            input_focus: cyan_bold,
+            card_title: fg_bold(Color::Blue),
+            gauge_track: dim,
+            token_in: fg(Color::Cyan),
+            token_out: fg(Color::Green),
+            token_cache: fg(Color::Yellow),
         }
     }
 

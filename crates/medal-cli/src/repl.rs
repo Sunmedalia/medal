@@ -342,6 +342,11 @@ async fn handle_repl_line(
                     )
                     .await?;
                 }
+                Ok(CommandAction::SetFullscreen(_) | CommandAction::OpenStatusBar) => {
+                    renderer.write_notice(
+                        "this command is only available in rich interactive TUI mode (without --no-tui)",
+                    )?;
+                }
                 Ok(_) => {}
                 Err(err) => {
                     renderer.write_notice(&format!("command error: {err}"))?;

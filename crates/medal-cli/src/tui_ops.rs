@@ -235,6 +235,9 @@ pub(crate) fn build_settings_snapshot(
         has_project_config: ctrl.cfg.explicit_config_path.is_none()
             && ctrl.cfg.workspace_root.join(".medal.toml").is_file(),
         trust_project_config: ctrl.cfg.trust_project_config,
+        fullscreen: ctrl.cfg.tui.fullscreen,
+        mouse_scroll: ctrl.cfg.tui.mouse_scroll,
+        markdown_line_numbers: ctrl.cfg.tui.markdown_line_numbers,
         config_path: ctrl.settings_path().display().to_string(),
         api_key_summary: format_api_key_status(&ctrl.cfg),
     }
@@ -431,6 +434,26 @@ pub(crate) async fn handle_save_provider_auth(
                 auth.filter.clear();
             }
             refresh_all_ui_snapshots(ctx, Some(format!("Saved {pid}"))).await;
+            let notice = if ctx.ctrl.provider_ready {
+                format!(
+                    "saved credentials to {} (active: {}/{})",
+                    ctx.ctrl.auth_path.display(),
+                    ctx.ctrl.cfg.catalog_entry.provider_id,
+                    ctx.ctrl.cfg.model_id
+                )
+            } else {
+                format!(
+                    "saved credentials for '{pid}' to {} (fetching models…)",
+                    ctx.ctrl.auth_path.display()
+                )
+            };
+            ctx.state.apply_tui_event(
+                TuiEvent::Notice {
+                    text: notice,
+                    is_error: false,
+                },
+                width,
+            );
             if let Some(item) = build_provider_auth_items(&ctx.ctrl)
                 .into_iter()
                 .find(|p| p.provider_id == pid)
@@ -608,6 +631,7 @@ pub(crate) async fn handle_update_setting(
 
     match res {
         Ok(msg) => {
+            sync_tui_setting_live(ctx, &key, width)?;
             refresh_all_ui_snapshots(ctx, None).await;
             ctx.state.apply_tui_event(
                 TuiEvent::SettingsUpdated {
@@ -630,10 +654,77 @@ pub(crate) async fn handle_update_setting(
     Ok(())
 }
 
+fn sync_tui_setting_live(ctx: &mut BridgeCtx, key: &str, width: u16) -> Result<(), CliError> {
+    match key {
+        "fullscreen" => {
+            let acts = if ctx.ctrl.cfg.tui.fullscreen {
+                ctx.state.enter_fullscreen()
+            } else {
+                ctx.state.leave_fullscreen(width)
+            };
+            crate::tui_bridge::apply_screen_actions(acts, ctx)?;
+        }
+        "mouse_scroll" => {
+            let enabled = ctx.ctrl.cfg.tui.mouse_scroll;
+            ctx.state
+                .apply_tui_event(TuiEvent::MouseScrollUpdated(enabled), width);
+            if ctx.state.is_fullscreen() {
+                ctx.terminal
+                    .set_mouse_capture(enabled)
+                    .map_err(crate::tui_bridge::map_tui_err)?;
+            }
+        }
+        "markdown_line_numbers" => {
+            ctx.state.apply_tui_event(
+                TuiEvent::MarkdownLineNumbersUpdated(ctx.ctrl.cfg.tui.markdown_line_numbers),
+                width,
+            );
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+pub(crate) fn handle_save_status_bar_config(ctx: &mut BridgeCtx, cfg: medal_tui::StatusBarConfig) {
+    let width = current_terminal_width(&ctx.terminal);
+    match ctx.ctrl.save_status_bar_config(cfg.clone()) {
+        Ok(()) => {
+            ctx.state
+                .apply_tui_event(TuiEvent::StatusBarConfigUpdated(Box::new(cfg)), width);
+        }
+        Err(err) => {
+            ctx.state.apply_tui_event(
+                TuiEvent::Notice {
+                    text: err.to_string(),
+                    is_error: true,
+                },
+                width,
+            );
+        }
+    }
+}
+
 pub(crate) async fn handle_reload_config_from_disk(ctx: &mut BridgeCtx) {
     let width = current_terminal_width(&ctx.terminal);
     match ctx.ctrl.reload_from_disk(None).await {
         Ok(msg) => {
+            ctx.state.apply_tui_event(
+                TuiEvent::StatusBarConfigUpdated(Box::new(ctx.ctrl.cfg.tui.status_bar.clone())),
+                width,
+            );
+            ctx.state.apply_tui_event(
+                TuiEvent::MarkdownLineNumbersUpdated(ctx.ctrl.cfg.tui.markdown_line_numbers),
+                width,
+            );
+            ctx.state.apply_tui_event(
+                TuiEvent::MouseScrollUpdated(ctx.ctrl.cfg.tui.mouse_scroll),
+                width,
+            );
+            if ctx.state.is_fullscreen() {
+                let _ = ctx
+                    .terminal
+                    .set_mouse_capture(ctx.ctrl.cfg.tui.mouse_scroll);
+            }
             refresh_all_ui_snapshots(ctx, None).await;
             ctx.state.apply_tui_event(
                 TuiEvent::SettingsUpdated {

@@ -6,27 +6,28 @@ use std::time::Duration;
 
 use crossterm::event::{Event as CrosstermEvent, EventStream, KeyEventKind};
 use futures::StreamExt;
-use medal_core::{SessionSnapshot, SessionStore, ThinkingConfig};
+use medal_core::{SessionSnapshot, SessionStore, ThinkingConfig, ThinkingMode};
 use medal_protocol::{AgentEvent, ApprovalDecision, EntryId, PolicyMode, SessionId};
 use medal_provider::{ModelCatalog, ModelPricing};
 use medal_store::JsonlSessionStore;
 use medal_tui::{
-    BannerInfo, CrosstermSurface, InlineTerminal, SessionOption, SlashCommandItem,
-    SlashCompleterKind, TerminalGuard, TerminalSurface, TuiAction, TuiConfig, TuiEvent,
+    BannerInfo, CrosstermSurface, InlineTerminal, QuickSelectItem, QuickSelectOverlayState,
+    ScreenMode, SessionOption, SlashCommandItem, SlashCompleterKind, StatusBarConfig,
+    StatusBarPreset, TerminalGuard, TerminalSurface, TuiAction, TuiConfig, TuiEvent,
     TuiSessionInfo, TuiState, desired_viewport_height, hydrate_from_entries,
-    render_inline_viewport, spawn_workspace_indexer,
+    render_fullscreen_workspace, render_inline_viewport, spawn_workspace_indexer,
 };
 use tokio::sync::mpsc;
 
 use crate::auth::AuthStore;
 use crate::commands::builtin::current_git_branch;
 use crate::commands::{ArgCompleterKind, CommandAction, SlashCommandRegistry};
-use crate::config::{FileConfig, ResolvedConfig};
+use crate::config::{FileConfig, ResolvedConfig, parse_policy_mode, parse_thinking_spec};
 use crate::controller::SessionController;
 use crate::doctor::StartupIssue;
 use crate::error::CliError;
 use crate::input::{expand_at_mentions, run_local_shell};
-use crate::render::CommandSink;
+use crate::render::{CommandSink, format_policy_mode};
 use crate::tui_ops::{
     self, BackgroundResult, collect_model_options_with_auth, collect_provider_ids,
     format_api_key_status,
@@ -248,6 +249,12 @@ pub async fn run_tui_session(
             dispatch_actions(vec![TuiAction::SubmitPrompt(first)], &mut ctx).await?;
         }
 
+        if ctx.state.is_fullscreen() {
+            ctx.terminal.enter_alt_screen().map_err(map_tui_err)?;
+            if ctx.state.mouse_scroll_enabled {
+                ctx.terminal.set_mouse_capture(true).map_err(map_tui_err)?;
+            }
+        }
         render_current_frame(&mut ctx.terminal, &mut ctx.state)?;
         run_event_loop(&mut ctx, &mut file_rx, &mut bg_rx).await
     }
@@ -355,6 +362,10 @@ async fn handle_crossterm_event(
             let quit = dispatch_actions(actions, ctx).await?;
             Ok((quit, true))
         }
+        CrosstermEvent::Mouse(mouse) => Ok((
+            false,
+            ctx.state.handle_mouse(mouse, size.width, size.height),
+        )),
         CrosstermEvent::Paste(text) => {
             ctx.state.handle_paste(&text);
             Ok((false, true))
@@ -422,17 +433,45 @@ async fn handle_agent_event(event: AgentEvent, ctx: &mut BridgeCtx) -> Result<bo
     dispatch_actions(actions, ctx).await
 }
 
+pub(crate) fn apply_screen_actions(
+    actions: Vec<TuiAction>,
+    ctx: &mut BridgeCtx,
+) -> Result<(), CliError> {
+    for action in actions {
+        match action {
+            TuiAction::EnterAltScreen => {
+                ctx.terminal.enter_alt_screen().map_err(map_tui_err)?;
+            }
+            TuiAction::LeaveAltScreen | TuiAction::LeaveFullscreen => {
+                ctx.terminal.leave_alt_screen().map_err(map_tui_err)?;
+            }
+            TuiAction::EnterFullscreen { mouse_capture } => {
+                ctx.terminal.enter_alt_screen().map_err(map_tui_err)?;
+                ctx.terminal
+                    .set_mouse_capture(mouse_capture)
+                    .map_err(map_tui_err)?;
+            }
+            TuiAction::SetMouseCapture(enabled) => {
+                ctx.terminal
+                    .set_mouse_capture(enabled)
+                    .map_err(map_tui_err)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 async fn dispatch_actions(actions: Vec<TuiAction>, ctx: &mut BridgeCtx) -> Result<bool, CliError> {
     let width = current_terminal_width(&ctx.terminal);
     for action in actions {
         match action {
             TuiAction::Quit => return Ok(true),
-            TuiAction::EnterAltScreen => {
-                ctx.terminal.enter_alt_screen().map_err(map_tui_err)?;
-            }
-            TuiAction::LeaveAltScreen => {
-                ctx.terminal.leave_alt_screen().map_err(map_tui_err)?;
-            }
+            TuiAction::EnterAltScreen
+            | TuiAction::LeaveAltScreen
+            | TuiAction::EnterFullscreen { .. }
+            | TuiAction::LeaveFullscreen
+            | TuiAction::SetMouseCapture(_) => apply_screen_actions(vec![action], ctx)?,
             TuiAction::RedrawScreen => {
                 ctx.terminal
                     .reset_screen_for_redraw()
@@ -551,6 +590,14 @@ async fn dispatch_overlay_or_session_action(
         TuiAction::OpenSettings => {
             tui_ops::open_settings_overlay(ctx);
         }
+        TuiAction::OpenStatusBar => {
+            let width = current_terminal_width(&ctx.terminal);
+            ctx.state
+                .apply_tui_event(TuiEvent::OpenStatusBarOverlay, width);
+        }
+        TuiAction::SaveStatusBarConfig(cfg) => {
+            tui_ops::handle_save_status_bar_config(ctx, *cfg);
+        }
         TuiAction::OpenDoctor => {
             tui_ops::open_doctor_overlay(ctx);
         }
@@ -655,76 +702,390 @@ async fn handle_approval_response(
     Ok(())
 }
 
+enum SlashIntercept {
+    NotHandled,
+    Handled,
+    Exit,
+}
+
+fn emit_slash_notice(ctx: &mut BridgeCtx, text: impl Into<String>, is_error: bool) {
+    let width = current_terminal_width(&ctx.terminal);
+    ctx.state.apply_tui_event(
+        TuiEvent::Notice {
+            text: text.into(),
+            is_error,
+        },
+        width,
+    );
+}
+
 async fn try_handle_tui_overlay_slash(
     name: &str,
     trimmed: &str,
     ctx: &mut BridgeCtx,
+) -> Result<SlashIntercept, CliError> {
+    let width = current_terminal_width(&ctx.terminal);
+    let canon = ctx
+        .ctrl
+        .registry
+        .lookup(name)
+        .map_or_else(|| name.to_owned(), |m| m.name.clone());
+
+    match canon.as_str() {
+        "exit" => return Ok(SlashIntercept::Exit),
+        "fullscreen" => {
+            handle_fullscreen_slash(trimmed, ctx)?;
+            return Ok(SlashIntercept::Handled);
+        }
+        "statusbar" => {
+            handle_statusbar_slash(trimmed, ctx);
+            return Ok(SlashIntercept::Handled);
+        }
+        "mode" => {
+            handle_mode_slash(trimmed, ctx).await?;
+            return Ok(SlashIntercept::Handled);
+        }
+        "effort" => {
+            handle_effort_slash(trimmed, ctx).await?;
+            return Ok(SlashIntercept::Handled);
+        }
+        "plan"
+            if trimmed.is_empty()
+                || matches!(
+                    trimmed.to_ascii_lowercase().as_str(),
+                    "off" | "exit" | "done"
+                ) =>
+        {
+            handle_plan_toggle_slash(trimmed, ctx).await?;
+            return Ok(SlashIntercept::Handled);
+        }
+        "rename" if !trimmed.is_empty() => {
+            ctx.ctrl
+                .wired
+                .handle
+                .rename_session(trimmed.to_owned())
+                .await?;
+            return Ok(SlashIntercept::Handled);
+        }
+        "permissions" if matches!(trimmed.to_ascii_lowercase().as_str(), "reset" | "clear") => {
+            ctx.ctrl.wired.handle.clear_session_approvals().await?;
+            return Ok(SlashIntercept::Handled);
+        }
+        "login" => {
+            let focus = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+            tui_ops::open_auth_overlay(ctx, focus);
+            return Ok(SlashIntercept::Handled);
+        }
+        "settings" => {
+            tui_ops::open_settings_overlay(ctx);
+            return Ok(SlashIntercept::Handled);
+        }
+        "config" if trimmed.eq_ignore_ascii_case("edit") => {
+            tui_ops::open_settings_overlay(ctx);
+            return Ok(SlashIntercept::Handled);
+        }
+        "doctor" if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("fix") => {
+            tui_ops::open_doctor_overlay(ctx);
+            if trimmed.eq_ignore_ascii_case("fix") {
+                tui_ops::handle_doctor_repair_all(ctx).await;
+            }
+            return Ok(SlashIntercept::Handled);
+        }
+        "models" if trimmed.eq_ignore_ascii_case("sync") => {
+            tui_ops::handle_sync_models_catalog(ctx);
+            return Ok(SlashIntercept::Handled);
+        }
+        "model" if trimmed.is_empty() => {
+            ctx.state.apply_tui_event(TuiEvent::OpenModelPicker, width);
+            return Ok(SlashIntercept::Handled);
+        }
+        "help" if trimmed.is_empty() => {
+            ctx.state.apply_tui_event(TuiEvent::OpenHelp, width);
+            return Ok(SlashIntercept::Handled);
+        }
+        "logout" | "compact" | "sessions" | "resume" | "rewind"
+            if handle_idle_only_overlay_slash(name, canon.as_str(), trimmed, ctx).await? =>
+        {
+            return Ok(SlashIntercept::Handled);
+        }
+        _ => {}
+    }
+    Ok(SlashIntercept::NotHandled)
+}
+
+async fn handle_idle_only_overlay_slash(
+    name: &str,
+    canon: &str,
+    trimmed: &str,
+    ctx: &mut BridgeCtx,
 ) -> Result<bool, CliError> {
     let width = current_terminal_width(&ctx.terminal);
-    if matches!(name, "login" | "auth" | "key" | "keys") {
-        let focus = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-        tui_ops::open_auth_overlay(ctx, focus);
+    let busy = ctx.state.is_busy() || ctx.state.compacting;
+    let is_empty = trimmed.is_empty();
+    let handles_it = matches!(canon, "logout" | "compact")
+        || (matches!(canon, "sessions" | "resume" | "rewind") && is_empty);
+    if !handles_it {
+        return Ok(false);
+    }
+    if busy {
+        emit_slash_notice(
+            ctx,
+            format!("cannot run /{name} while a turn is running — wait or press Esc"),
+            true,
+        );
         return Ok(true);
     }
-    if name == "logout" {
-        if trimmed.is_empty() {
-            tui_ops::open_auth_overlay(ctx, None);
+    match canon {
+        "logout" => {
+            if is_empty {
+                tui_ops::open_auth_overlay(ctx, None);
+            } else {
+                tui_ops::handle_remove_provider_auth(ctx, trimmed).await;
+            }
+        }
+        "compact" => {
+            let focus = (!is_empty).then(|| trimmed.to_owned());
+            ctx.ctrl.wired.handle.compact(focus).await?;
+            ctx.state
+                .apply_tui_event(TuiEvent::CompactionStarted, width);
+        }
+        "rewind" => {
+            let snap = ctx.ctrl.wired.handle.snapshot().await?;
+            ctx.state
+                .apply_tui_event(TuiEvent::OpenRewindPicker(snap.rewind_points), width);
+        }
+        _ => open_session_picker(ctx).await?,
+    }
+    Ok(true)
+}
+
+fn handle_fullscreen_slash(trimmed: &str, ctx: &mut BridgeCtx) -> Result<(), CliError> {
+    let width = current_terminal_width(&ctx.terminal);
+    let target = match trimmed.to_ascii_lowercase().as_str() {
+        "" | "toggle" => !ctx.state.is_fullscreen(),
+        "on" | "true" | "1" => true,
+        "off" | "false" | "0" => false,
+        other => {
+            emit_slash_notice(
+                ctx,
+                format!("unknown /fullscreen option '{other}'; expected on, off, or toggle"),
+                true,
+            );
+            return Ok(());
+        }
+    };
+    let acts = if target {
+        ctx.state.enter_fullscreen()
+    } else {
+        ctx.state.leave_fullscreen(width)
+    };
+    apply_screen_actions(acts, ctx)?;
+    emit_slash_notice(
+        ctx,
+        if target {
+            "entered fullscreen workspace (/fs off to return inline)"
         } else {
-            tui_ops::handle_remove_provider_auth(ctx, trimmed).await;
+            "returned to inline scrollback mode"
+        },
+        false,
+    );
+    Ok(())
+}
+
+fn handle_statusbar_slash(trimmed: &str, ctx: &mut BridgeCtx) {
+    let width = current_terminal_width(&ctx.terminal);
+    match trimmed.to_ascii_lowercase().as_str() {
+        "" | "edit" => {
+            ctx.state
+                .apply_tui_event(TuiEvent::OpenStatusBarOverlay, width);
         }
-        return Ok(true);
-    }
-    if matches!(name, "settings" | "prefs")
-        || (name == "config" && trimmed.eq_ignore_ascii_case("edit"))
-    {
-        tui_ops::open_settings_overlay(ctx);
-        return Ok(true);
-    }
-    if name == "doctor" {
-        if trimmed.is_empty() {
-            tui_ops::open_doctor_overlay(ctx);
-            return Ok(true);
+        "reset" => {
+            let cfg = StatusBarConfig::default();
+            tui_ops::handle_save_status_bar_config(ctx, cfg);
+            emit_slash_notice(ctx, "reset status bar to Balanced defaults", false);
         }
-        if trimmed.eq_ignore_ascii_case("fix") {
-            tui_ops::open_doctor_overlay(ctx);
-            tui_ops::handle_doctor_repair_all(ctx).await;
-            return Ok(true);
+        other => {
+            if let Some(preset) = StatusBarPreset::parse(other) {
+                let cfg = StatusBarConfig::from_preset(preset);
+                tui_ops::handle_save_status_bar_config(ctx, cfg);
+                emit_slash_notice(
+                    ctx,
+                    format!("applied {} status bar preset", preset.label()),
+                    false,
+                );
+            } else {
+                emit_slash_notice(
+                    ctx,
+                    format!(
+                        "unknown /statusbar option '{other}'; expected edit, balanced, rich, minimal, compact, or reset"
+                    ),
+                    true,
+                );
+            }
         }
     }
-    if name == "models" && trimmed.eq_ignore_ascii_case("sync") {
-        tui_ops::handle_sync_models_catalog(ctx);
-        return Ok(true);
+}
+
+async fn handle_mode_slash(trimmed: &str, ctx: &mut BridgeCtx) -> Result<(), CliError> {
+    let width = current_terminal_width(&ctx.terminal);
+    if trimmed.is_empty() {
+        let ro = ctx.ctrl.cfg.read_only;
+        let items = [
+            (
+                PolicyMode::Standard,
+                "standard",
+                "Ask before workspace writes & shell",
+            ),
+            (
+                PolicyMode::Plan,
+                "plan",
+                "Strict read-only planning & research",
+            ),
+            (
+                PolicyMode::AutoEdit,
+                "auto-edit",
+                "Auto-approve workspace edits; ask shell",
+            ),
+            (
+                PolicyMode::BypassApprovals,
+                "bypass-approvals",
+                "Skip Ask prompts (keep Deny rules)",
+            ),
+            (
+                PolicyMode::DangerouslyBypassAll,
+                "dangerously-bypass-all",
+                "Skip soft Deny rules (keep HardDeny)",
+            ),
+        ]
+        .into_iter()
+        .map(|(mode, value, desc)| QuickSelectItem {
+            value: value.to_owned(),
+            label: value.to_owned(),
+            description: desc.to_owned(),
+            is_active: ctx.ctrl.policy_mode == mode,
+            locked: ro && mode != PolicyMode::Plan,
+        })
+        .collect();
+        ctx.state.apply_tui_event(
+            TuiEvent::OpenQuickSelect(QuickSelectOverlayState::new(
+                "Policy Mode (/mode)",
+                "mode",
+                items,
+            )),
+            width,
+        );
+        return Ok(());
     }
-    if name == "sessions" && trimmed.is_empty() {
-        open_session_picker(ctx).await?;
-        return Ok(true);
+
+    match parse_policy_mode(trimmed) {
+        Ok(target) => {
+            if target == ctx.ctrl.policy_mode {
+                emit_slash_notice(
+                    ctx,
+                    format!("policy mode already {}", format_policy_mode(target)),
+                    false,
+                );
+            } else {
+                request_policy_mode_async(target, ctx).await?;
+            }
+        }
+        Err(err) => emit_slash_notice(ctx, err.to_string(), true),
     }
-    if matches!(name, "model" | "m") && trimmed.is_empty() {
-        ctx.state.apply_tui_event(TuiEvent::OpenModelPicker, width);
-        return Ok(true);
+    Ok(())
+}
+
+async fn handle_effort_slash(trimmed: &str, ctx: &mut BridgeCtx) -> Result<(), CliError> {
+    let width = current_terminal_width(&ctx.terminal);
+    if trimmed.is_empty() {
+        let active_str = match ctx.ctrl.cfg.thinking.mode {
+            ThinkingMode::Disabled => "off",
+            ThinkingMode::Adaptive { .. } => ctx
+                .ctrl
+                .cfg
+                .thinking
+                .effort
+                .map_or("medium", |e| e.as_str()),
+            ThinkingMode::Budget { .. } => "high",
+        };
+        let items = [
+            ("low", "Low thinking budget"),
+            ("medium", "Balanced thinking budget"),
+            ("high", "Deep reasoning budget"),
+            ("xhigh", "Extra-high reasoning depth"),
+            ("max", "Maximum reasoning depth"),
+            ("off", "Disable extended thinking"),
+        ]
+        .into_iter()
+        .map(|(val, desc)| QuickSelectItem {
+            value: val.to_owned(),
+            label: val.to_owned(),
+            description: desc.to_owned(),
+            is_active: active_str == val,
+            locked: false,
+        })
+        .collect();
+        ctx.state.apply_tui_event(
+            TuiEvent::OpenQuickSelect(QuickSelectOverlayState::new(
+                "Thinking Effort (/effort)",
+                "effort",
+                items,
+            )),
+            width,
+        );
+        return Ok(());
     }
-    if matches!(name, "resume" | "r") && trimmed.is_empty() {
-        open_session_picker(ctx).await?;
-        return Ok(true);
+
+    match parse_thinking_spec(trimmed) {
+        Ok(thinking) => {
+            ctx.ctrl.wired.handle.set_thinking(thinking.clone()).await?;
+            ctx.ctrl.cfg.thinking = thinking;
+            if let Ok(snap) = ctx.ctrl.wired.handle.snapshot().await {
+                ctx.state.apply_tui_event(
+                    TuiEvent::SessionUpdated(build_session_info(&ctx.ctrl, &snap)),
+                    width,
+                );
+            }
+        }
+        Err(err) => emit_slash_notice(ctx, err.to_string(), true),
     }
-    if matches!(name, "rewind" | "undo") && trimmed.is_empty() {
-        let snap = ctx.ctrl.wired.handle.snapshot().await?;
-        ctx.state
-            .apply_tui_event(TuiEvent::OpenRewindPicker(snap.rewind_points), width);
-        return Ok(true);
+    Ok(())
+}
+
+async fn handle_plan_toggle_slash(trimmed: &str, ctx: &mut BridgeCtx) -> Result<(), CliError> {
+    if trimmed.is_empty() {
+        if ctx.ctrl.policy_mode == PolicyMode::Plan {
+            emit_slash_notice(ctx, "already in plan mode (/plan off to exit)", false);
+        } else {
+            ctx.ctrl.previous_non_plan_mode = Some(ctx.ctrl.policy_mode);
+            request_policy_mode_async(PolicyMode::Plan, ctx).await?;
+        }
+        return Ok(());
     }
-    if matches!(name, "help" | "?") && trimmed.is_empty() {
-        ctx.state.apply_tui_event(TuiEvent::OpenHelp, width);
-        return Ok(true);
+
+    if ctx.ctrl.policy_mode == PolicyMode::Plan {
+        let restore = ctx
+            .ctrl
+            .previous_non_plan_mode
+            .unwrap_or(PolicyMode::Standard);
+        request_policy_mode_async(restore, ctx).await?;
+    } else {
+        emit_slash_notice(ctx, "not currently in plan mode", false);
     }
-    if name == "compact" {
-        let focus = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-        ctx.ctrl.wired.handle.compact(focus).await?;
-        ctx.state
-            .apply_tui_event(TuiEvent::CompactionStarted, width);
-        return Ok(true);
+    Ok(())
+}
+
+fn is_read_only_busy_safe_slash(canon: &str, trimmed: &str) -> bool {
+    let sub = trimmed.split_whitespace().next().unwrap_or("");
+    match canon {
+        "status" | "context" | "cost" | "tools" | "diff" | "help" => true,
+        "doctor" => sub.eq_ignore_ascii_case("report"),
+        "config" => {
+            sub.is_empty() || sub.eq_ignore_ascii_case("show") || sub.eq_ignore_ascii_case("path")
+        }
+        "permissions" | "memory" => sub.is_empty() || sub.eq_ignore_ascii_case("list"),
+        "models" => !sub.eq_ignore_ascii_case("sync"),
+        _ => false,
     }
-    Ok(false)
 }
 
 async fn handle_slash_command(
@@ -734,7 +1095,25 @@ async fn handle_slash_command(
 ) -> Result<bool, CliError> {
     let width = current_terminal_width(&ctx.terminal);
     let trimmed = args.trim();
-    if try_handle_tui_overlay_slash(name, trimmed, ctx).await? {
+    match try_handle_tui_overlay_slash(name, trimmed, ctx).await? {
+        SlashIntercept::Exit => return Ok(true),
+        SlashIntercept::Handled => return Ok(false),
+        SlashIntercept::NotHandled => {}
+    }
+
+    let canon = ctx
+        .ctrl
+        .registry
+        .lookup(name)
+        .map_or_else(|| name.to_owned(), |m| m.name.clone());
+    if (ctx.state.is_busy() || ctx.state.compacting)
+        && !is_read_only_busy_safe_slash(&canon, trimmed)
+    {
+        emit_slash_notice(
+            ctx,
+            format!("cannot run /{name} while a turn is running — wait or press Esc"),
+            true,
+        );
         return Ok(false);
     }
 
@@ -971,6 +1350,14 @@ pub(crate) async fn open_session_picker(ctx: &mut BridgeCtx) -> Result<(), CliEr
 }
 
 async fn switch_model_live(spec: &str, ctx: &mut BridgeCtx) -> Result<(), CliError> {
+    if ctx.state.is_busy() || ctx.state.compacting {
+        emit_slash_notice(
+            ctx,
+            "cannot switch model while a turn is running — wait or press Esc",
+            true,
+        );
+        return Ok(());
+    }
     let width = current_terminal_width(&ctx.terminal);
     let mut sink = TuiCommandSink::new(ctx.ctrl.cfg.catalog_entry.pricing, "model", false);
     match ctx.ctrl.switch_model_interactive(spec, &mut sink).await {
@@ -997,6 +1384,14 @@ async fn switch_session_live(
     fork_entry: Option<EntryId>,
     ctx: &mut BridgeCtx,
 ) -> Result<(), CliError> {
+    if ctx.state.is_busy() || ctx.state.compacting {
+        emit_slash_notice(
+            ctx,
+            "cannot switch session while a turn is running — wait or press Esc",
+            true,
+        );
+        return Ok(());
+    }
     let width = current_terminal_width(&ctx.terminal);
     let mut sink = TuiCommandSink::new(ctx.ctrl.cfg.catalog_entry.pricing, "resume", false);
     if let Err(err) = ctx
@@ -1019,6 +1414,14 @@ async fn switch_session_live(
 }
 
 async fn fork_to_entry_live(entry_id: EntryId, ctx: &mut BridgeCtx) -> Result<(), CliError> {
+    if ctx.state.is_busy() || ctx.state.compacting {
+        emit_slash_notice(
+            ctx,
+            "cannot rewind while a turn is running — wait or press Esc",
+            true,
+        );
+        return Ok(());
+    }
     ctx.ctrl.wired.handle.fork(entry_id).await?;
     Ok(())
 }
@@ -1078,6 +1481,8 @@ fn sync_ctrl_from_agent_event(ctrl: &mut SessionController, event: &AgentEvent) 
         if *current != PolicyMode::Plan {
             ctrl.previous_non_plan_mode = Some(*current);
         }
+    } else if let AgentEvent::ThinkingChanged { thinking } = event {
+        ctrl.cfg.thinking = thinking.clone();
     }
 }
 
@@ -1110,14 +1515,23 @@ fn render_current_frame(
     terminal: &mut InlineTerminal<CrosstermSurface<Stdout>>,
     state: &mut TuiState,
 ) -> Result<(), CliError> {
-    if state.is_alt_screen() {
-        let theme = state.theme.clone();
-        let transcript = &state.transcript;
-        let viewer = &mut state.viewer;
-        terminal
-            .draw_fullscreen(|area, buf| viewer.render(area, buf, transcript, &theme))
-            .map_err(map_tui_err)?;
-        return Ok(());
+    match state.screen_mode {
+        ScreenMode::Fullscreen => {
+            terminal
+                .draw_fullscreen(|area, buf| render_fullscreen_workspace(state, area, buf))
+                .map_err(map_tui_err)?;
+            return Ok(());
+        }
+        ScreenMode::FullscreenTranscript => {
+            let theme = state.theme.clone();
+            let transcript = &state.transcript;
+            let viewer = &mut state.viewer;
+            terminal
+                .draw_fullscreen(|area, buf| viewer.render(area, buf, transcript, &theme))
+                .map_err(map_tui_err)?;
+            return Ok(());
+        }
+        ScreenMode::Inline => {}
     }
 
     let scrollback = state.take_pending_scrollback();
@@ -1148,6 +1562,10 @@ fn build_tui_config(ctrl: &SessionController) -> TuiConfig {
         sandbox_enabled: ctrl.cfg.sandbox_enabled,
         read_only: ctrl.cfg.read_only,
         use_color: ctrl.cfg.use_color,
+        initial_fullscreen: ctrl.cfg.tui.fullscreen,
+        mouse_scroll: ctrl.cfg.tui.mouse_scroll,
+        markdown_line_numbers: ctrl.cfg.tui.markdown_line_numbers,
+        status_bar: ctrl.cfg.tui.status_bar.clone(),
         memory_count: ctrl.cfg.memory_files.len(),
         builtin_command_count: ctrl.registry.builtin_command_count(),
         custom_command_count: ctrl.registry.custom_command_count(),
@@ -1172,6 +1590,8 @@ pub(crate) fn build_session_info(
         effort: snap.thinking.effort.map(|e| e.as_str().to_owned()),
         policy_mode: snap.policy_mode,
         context_utilization_percent: snap.context.utilization_percent,
+        context_estimated_tokens: snap.context.total_estimated_tokens,
+        context_window: snap.context.context_window,
         cumulative_usage: snap.cumulative_usage,
         estimated_cost_usd,
         pricing,
@@ -1212,6 +1632,8 @@ const fn map_completer(kind: ArgCompleterKind) -> SlashCompleterKind {
         ArgCompleterKind::ConfigAction => SlashCompleterKind::ConfigAction,
         ArgCompleterKind::DoctorAction => SlashCompleterKind::DoctorAction,
         ArgCompleterKind::SessionsAction => SlashCompleterKind::SessionsAction,
+        ArgCompleterKind::FullscreenArg => SlashCompleterKind::FullscreenArg,
+        ArgCompleterKind::StatusBarArg => SlashCompleterKind::StatusBarArg,
     }
 }
 
@@ -1336,7 +1758,7 @@ fn unescape_history_line(line: &str) -> String {
     out
 }
 
-fn map_tui_err(err: medal_tui::TuiError) -> CliError {
+pub(crate) fn map_tui_err(err: medal_tui::TuiError) -> CliError {
     match err {
         medal_tui::TuiError::Io(io_err) => CliError::Io(io_err),
         medal_tui::TuiError::Terminal(msg) => CliError::Config(msg),

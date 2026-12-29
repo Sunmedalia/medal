@@ -1,0 +1,1052 @@
+//! 可自定义图形化底部状态栏：支持多布局、模块开关排序及条状图/圆圈图/圆点图仪表盘。
+
+use medal_core::ThinkingMode;
+use medal_protocol::{PolicyMode, SessionId, TokenUsage};
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Widget;
+use serde::{Deserialize, Serialize};
+
+use crate::theme::ThemePalette;
+use crate::wrap::{display_width, truncate_line_to_width, truncate_str_to_width};
+
+/// 状态栏行数布局模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatusBarLayout {
+    /// 单行紧凑布局（默认）。
+    #[default]
+    SingleLine,
+    /// 双行丰富布局（上下四槽位展示工作区/Git/模式与图形指标）。
+    TwoLine,
+}
+
+/// 上下文窗口占用指示图形样式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextChartStyle {
+    /// 8 阶平滑块进度条（默认，例如 `███▌░░░░ 42%`）。
+    #[default]
+    Bar,
+    /// 5 阶圆圈饼图（`○ ◔ ◑ ◕ ●`）。
+    Ring,
+    /// 5 枚圆点图（`●●●○○ 42%`）。
+    Dots,
+    /// 细线刻度条（`━━━╸──── 42%`）。
+    Gauge,
+    /// 极简纯文本百分比（`42% ctx`）。
+    Text,
+}
+
+/// 推理 Effort 指示样式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffortChartStyle {
+    /// 圆点强度指示（`●●●○○ high`）。
+    #[default]
+    Dots,
+    /// 阶梯信号条（`▁▂▃ high`）。
+    Bars,
+    /// 纯文本标签（`high`）。
+    Text,
+}
+
+/// Token 消耗展示样式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenChartStyle {
+    /// 带缓存/输入/输出占比条状图（`↑12.4k ↓3.2k ▓▓▓▒░`）。
+    Bar,
+    /// 紧凑箭头摘要（默认，`↑12.4k ↓3.2k`）。
+    #[default]
+    Compact,
+    /// 单值总量摘要（`15.6k tok`）。
+    Total,
+    /// 详细数字与缓存命中率（`in:12.4k out:3.2k 68%⚡`）。
+    Detailed,
+}
+
+/// 可放入状态栏任意槽位的功能模块种类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatusItemKind {
+    /// 权限策略模式徽标（`standard` / `plan` / `auto-edit` 等）。
+    Mode,
+    /// OS 沙箱关闭警告指示。
+    Sandbox,
+    /// 当前模型名（或未配置密钥提醒）。
+    Model,
+    /// 推理思考 Effort 图形或文字指示。
+    Effort,
+    /// 上下文窗口占用图形与百分比。
+    Context,
+    /// 累计 Token 消耗与缓存分布。
+    Tokens,
+    /// 累计预估美元费用。
+    Cost,
+    /// 当前工作区目录名。
+    Workspace,
+    /// 当前 Git 分支名。
+    Git,
+    /// 当前会话短 ID。
+    Session,
+    /// 当前画面模式徽标（`INLINE` / `FULL`）。
+    ScreenMode,
+    /// `/help` 快捷键提示。
+    Help,
+}
+
+impl StatusItemKind {
+    /// 全部可配置状态栏模块的稳定清单（供 `/statusbar` 界面枚举与排序）。
+    pub const ALL: [Self; 12] = [
+        Self::Mode,
+        Self::Sandbox,
+        Self::Model,
+        Self::Effort,
+        Self::Context,
+        Self::Tokens,
+        Self::Cost,
+        Self::Workspace,
+        Self::Git,
+        Self::Session,
+        Self::ScreenMode,
+        Self::Help,
+    ];
+
+    /// 返回面向配置界面的可读名称。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Mode => "Policy Mode",
+            Self::Sandbox => "Sandbox Warning",
+            Self::Model => "Active Model",
+            Self::Effort => "Thinking Effort",
+            Self::Context => "Context Usage",
+            Self::Tokens => "Token Usage",
+            Self::Cost => "Estimated Cost",
+            Self::Workspace => "Workspace Name",
+            Self::Git => "Git Branch",
+            Self::Session => "Session ID",
+            Self::ScreenMode => "Screen Mode",
+            Self::Help => "Help Shortcut",
+        }
+    }
+}
+
+/// 一键预设样式方案。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusBarPreset {
+    /// 均衡单行布局（条状上下文 + 圆点 Effort）。
+    Balanced,
+    /// 丰富双行布局（含堆叠 Token 条、工作区、Git、会话 ID 与模式徽标）。
+    Rich,
+    /// 极简圆圈单行布局（圆圈图上下文 + 核心字段）。
+    Minimal,
+    /// 紧凑图形单行布局（圆点上下文 + 堆叠 Token 条）。
+    Compact,
+}
+
+impl StatusBarPreset {
+    /// 解析预设名。
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "balanced" | "default" => Some(Self::Balanced),
+            "rich" | "full" | "two_line" | "twoline" => Some(Self::Rich),
+            "minimal" | "min" => Some(Self::Minimal),
+            "compact" => Some(Self::Compact),
+            _ => None,
+        }
+    }
+
+    /// 预设展示名称。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Balanced => "Balanced",
+            Self::Rich => "Rich (2-row)",
+            Self::Minimal => "Minimal",
+            Self::Compact => "Compact",
+        }
+    }
+}
+
+/// 底部状态栏完整用户配置（可序列化至 `~/.medal/config.toml` `[tui.status_bar]`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StatusBarConfig {
+    /// 是否显示底部状态栏。
+    pub enabled: bool,
+    /// 单行或双行布局。
+    pub layout: StatusBarLayout,
+    /// 第一行左侧模块列表（按渲染顺序）。
+    pub left: Vec<StatusItemKind>,
+    /// 第一行右侧模块列表（按渲染顺序）。
+    pub right: Vec<StatusItemKind>,
+    /// 第二行左侧模块列表（仅 `TwoLine` 生效）。
+    pub second_left: Vec<StatusItemKind>,
+    /// 第二行右侧模块列表（仅 `TwoLine` 生效）。
+    pub second_right: Vec<StatusItemKind>,
+    /// 上下文窗口占用指示图样式。
+    pub context_style: ContextChartStyle,
+    /// 条状图 / 刻度条宽度（4..=16 列）。
+    pub context_bar_width: u8,
+    /// 是否在上下文占用旁附带具体 Token 比值（如 `84k/200k`）。
+    pub context_show_tokens: bool,
+    /// 推理 Effort 指示图样式。
+    pub effort_style: EffortChartStyle,
+    /// Token 消耗展示样式。
+    pub tokens_style: TokenChartStyle,
+}
+
+impl Default for StatusBarConfig {
+    fn default() -> Self {
+        Self::from_preset(StatusBarPreset::Balanced)
+    }
+}
+
+impl StatusBarConfig {
+    /// 根据命名预设生成状态栏配置。
+    pub fn from_preset(preset: StatusBarPreset) -> Self {
+        match preset {
+            StatusBarPreset::Balanced => Self {
+                enabled: true,
+                layout: StatusBarLayout::SingleLine,
+                left: vec![
+                    StatusItemKind::Mode,
+                    StatusItemKind::Sandbox,
+                    StatusItemKind::Model,
+                    StatusItemKind::Effort,
+                ],
+                right: vec![
+                    StatusItemKind::Context,
+                    StatusItemKind::Tokens,
+                    StatusItemKind::Cost,
+                    StatusItemKind::Help,
+                ],
+                second_left: vec![
+                    StatusItemKind::Workspace,
+                    StatusItemKind::Git,
+                    StatusItemKind::Session,
+                ],
+                second_right: vec![StatusItemKind::ScreenMode, StatusItemKind::Help],
+                context_style: ContextChartStyle::Bar,
+                context_bar_width: 8,
+                context_show_tokens: false,
+                effort_style: EffortChartStyle::Dots,
+                tokens_style: TokenChartStyle::Compact,
+            },
+            StatusBarPreset::Rich => Self {
+                enabled: true,
+                layout: StatusBarLayout::TwoLine,
+                left: vec![
+                    StatusItemKind::Mode,
+                    StatusItemKind::Sandbox,
+                    StatusItemKind::Model,
+                    StatusItemKind::Effort,
+                ],
+                right: vec![
+                    StatusItemKind::Context,
+                    StatusItemKind::Tokens,
+                    StatusItemKind::Cost,
+                ],
+                second_left: vec![
+                    StatusItemKind::Workspace,
+                    StatusItemKind::Git,
+                    StatusItemKind::Session,
+                ],
+                second_right: vec![StatusItemKind::ScreenMode, StatusItemKind::Help],
+                context_style: ContextChartStyle::Bar,
+                context_bar_width: 10,
+                context_show_tokens: true,
+                effort_style: EffortChartStyle::Bars,
+                tokens_style: TokenChartStyle::Bar,
+            },
+            StatusBarPreset::Minimal => Self {
+                enabled: true,
+                layout: StatusBarLayout::SingleLine,
+                left: vec![StatusItemKind::Mode, StatusItemKind::Model],
+                right: vec![StatusItemKind::Context, StatusItemKind::Help],
+                second_left: vec![StatusItemKind::Workspace, StatusItemKind::Git],
+                second_right: vec![StatusItemKind::ScreenMode],
+                context_style: ContextChartStyle::Ring,
+                context_bar_width: 6,
+                context_show_tokens: false,
+                effort_style: EffortChartStyle::Text,
+                tokens_style: TokenChartStyle::Total,
+            },
+            StatusBarPreset::Compact => Self {
+                enabled: true,
+                layout: StatusBarLayout::SingleLine,
+                left: vec![
+                    StatusItemKind::Mode,
+                    StatusItemKind::Model,
+                    StatusItemKind::Effort,
+                ],
+                right: vec![
+                    StatusItemKind::Context,
+                    StatusItemKind::Tokens,
+                    StatusItemKind::Cost,
+                    StatusItemKind::Help,
+                ],
+                second_left: vec![
+                    StatusItemKind::Workspace,
+                    StatusItemKind::Git,
+                    StatusItemKind::Session,
+                ],
+                second_right: vec![StatusItemKind::ScreenMode],
+                context_style: ContextChartStyle::Dots,
+                context_bar_width: 6,
+                context_show_tokens: false,
+                effort_style: EffortChartStyle::Dots,
+                tokens_style: TokenChartStyle::Bar,
+            },
+        }
+    }
+
+    /// 识别当前配置所属的预设（如精确匹配）或返回 `None`（自定义）。
+    pub fn matching_preset(&self) -> Option<StatusBarPreset> {
+        [
+            StatusBarPreset::Balanced,
+            StatusBarPreset::Rich,
+            StatusBarPreset::Minimal,
+            StatusBarPreset::Compact,
+        ]
+        .into_iter()
+        .find(|&p| Self::from_preset(p) == *self)
+    }
+}
+
+/// 供状态栏渲染器读取的只读快照视图（解耦纯渲染与完整状态机）。
+#[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct StatusBarView<'a> {
+    /// 策略模式。
+    pub policy_mode: PolicyMode,
+    /// OS 沙箱开关。
+    pub sandbox_enabled: bool,
+    /// 当前模型 ID。
+    pub model_id: &'a str,
+    /// 凭据是否就绪。
+    pub provider_ready: bool,
+    /// 思考配置模式。
+    pub thinking: ThinkingMode,
+    /// 推理深度文本。
+    pub effort: Option<&'a str>,
+    /// 上下文占比（`0..=100`）。
+    pub context_utilization_percent: u8,
+    /// 当前上下文估算 Token 数。
+    pub context_estimated_tokens: u64,
+    /// 当前上下文窗口上限。
+    pub context_window: u64,
+    /// 会话累计 Token 用量。
+    pub cumulative_usage: TokenUsage,
+    /// 累计预估费用（美元）。
+    pub estimated_cost_usd: Option<f64>,
+    /// 工作区展示名。
+    pub workspace_name: &'a str,
+    /// 当前 Git 分支名。
+    pub git_branch: Option<&'a str>,
+    /// 当前会话 ID。
+    pub session_id: SessionId,
+    /// 是否处于全屏工作区模式。
+    pub is_fullscreen: bool,
+    /// 是否处于双击 Ctrl+C 确认窗。
+    pub ctrl_c_armed: bool,
+    /// 是否处于双击 Esc 确认窗。
+    pub esc_armed: bool,
+}
+
+/// 根据状态栏配置与当前交互状态计算应占终端行数（`0` / `1` / `2`）。
+pub fn desired_status_bar_height(
+    cfg: &StatusBarConfig,
+    has_overlay: bool,
+    ctrl_c_armed: bool,
+    esc_armed: bool,
+) -> u16 {
+    if has_overlay || !cfg.enabled {
+        return 0;
+    }
+    if ctrl_c_armed || esc_armed {
+        return 1;
+    }
+    match cfg.layout {
+        StatusBarLayout::SingleLine => 1,
+        StatusBarLayout::TwoLine => 2,
+    }
+}
+
+/// 将自定义底部状态栏渲染进给定 `area`（支持 1 行与 2 行自适应）。
+pub fn render_status_bar(
+    cfg: &StatusBarConfig,
+    view: &StatusBarView<'_>,
+    area: Rect,
+    buf: &mut Buffer,
+    theme: &ThemePalette,
+) {
+    if area.width == 0 || area.height == 0 || !cfg.enabled {
+        return;
+    }
+    if view.ctrl_c_armed || view.esc_armed {
+        let msg = if view.ctrl_c_armed {
+            "  Ctrl+C again to exit"
+        } else {
+            "  Esc again to rewind"
+        };
+        truncate_line_to_width(&Line::from(Span::styled(msg, theme.warn)), area.width)
+            .render(Rect::new(area.x, area.y, area.width, 1), buf);
+        return;
+    }
+
+    render_status_row(
+        &cfg.left,
+        &cfg.right,
+        cfg,
+        view,
+        Rect::new(area.x, area.y, area.width, 1),
+        buf,
+        theme,
+        false,
+    );
+
+    if cfg.layout == StatusBarLayout::TwoLine && area.height >= 2 {
+        render_status_row(
+            &cfg.second_left,
+            &cfg.second_right,
+            cfg,
+            view,
+            Rect::new(area.x, area.y.saturating_add(1), area.width, 1),
+            buf,
+            theme,
+            false,
+        );
+    }
+}
+
+/// 在 `/statusbar` 定制浮窗顶部渲染实时预览效果（空闲零消耗时自动填充示例数据以便直观预览图表）。
+pub fn render_status_bar_preview(
+    cfg: &StatusBarConfig,
+    live_view: &StatusBarView<'_>,
+    area: Rect,
+    buf: &mut Buffer,
+    theme: &ThemePalette,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let sample_usage = if live_view.cumulative_usage.total_input_tokens() == 0
+        && live_view.cumulative_usage.output_tokens == 0
+    {
+        TokenUsage {
+            input_tokens: 4_000,
+            cache_read_tokens: 8_400,
+            cache_write_tokens: 0,
+            output_tokens: 3_200,
+        }
+    } else {
+        live_view.cumulative_usage
+    };
+    let preview = StatusBarView {
+        context_utilization_percent: if live_view.context_utilization_percent == 0 {
+            42
+        } else {
+            live_view.context_utilization_percent
+        },
+        context_estimated_tokens: if live_view.context_estimated_tokens == 0 {
+            84_000
+        } else {
+            live_view.context_estimated_tokens
+        },
+        context_window: if live_view.context_window == 0 {
+            200_000
+        } else {
+            live_view.context_window
+        },
+        cumulative_usage: sample_usage,
+        estimated_cost_usd: live_view
+            .estimated_cost_usd
+            .filter(|c| *c > 0.0)
+            .or(Some(0.042)),
+        ctrl_c_armed: false,
+        esc_armed: false,
+        ..live_view.clone()
+    };
+
+    render_status_row(
+        &cfg.left,
+        &cfg.right,
+        cfg,
+        &preview,
+        Rect::new(area.x, area.y, area.width, 1),
+        buf,
+        theme,
+        true,
+    );
+    if cfg.layout == StatusBarLayout::TwoLine && area.height >= 2 {
+        render_status_row(
+            &cfg.second_left,
+            &cfg.second_right,
+            cfg,
+            &preview,
+            Rect::new(area.x, area.y.saturating_add(1), area.width, 1),
+            buf,
+            theme,
+            true,
+        );
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "internal status row compositor")]
+fn render_status_row(
+    left_kinds: &[StatusItemKind],
+    right_kinds: &[StatusItemKind],
+    cfg: &StatusBarConfig,
+    view: &StatusBarView<'_>,
+    row_rect: Rect,
+    buf: &mut Buffer,
+    theme: &ThemePalette,
+    is_preview: bool,
+) {
+    let w = usize::from(row_rect.width);
+    let mut left_spans = vec![Span::raw("  ")];
+    for (idx, kind) in left_kinds
+        .iter()
+        .filter_map(|&k| format_status_item(k, cfg, view, theme, is_preview))
+        .enumerate()
+    {
+        if idx > 0 {
+            left_spans.push(Span::styled("  ", theme.dim));
+        }
+        left_spans.extend(kind);
+    }
+
+    let mut right_blocks: Vec<Vec<Span<'static>>> = right_kinds
+        .iter()
+        .filter_map(|&k| format_status_item(k, cfg, view, theme, is_preview))
+        .collect();
+
+    // 窄终端按左侧靠前的次要右项优先退让，保证布局紧凑不挤压核心左侧字段。
+    let max_right_budget = w.saturating_sub(14);
+    while right_blocks.len() > 1 && blocks_display_width(&right_blocks) > max_right_budget {
+        right_blocks.remove(0);
+    }
+
+    let mut right_spans = Vec::new();
+    for (idx, block) in right_blocks.into_iter().enumerate() {
+        if idx > 0 {
+            right_spans.push(Span::styled("  ", theme.dim));
+        }
+        right_spans.extend(block);
+    }
+    if !right_spans.is_empty() {
+        right_spans.push(Span::raw("  "));
+    }
+
+    let right_line = Line::from(right_spans);
+    let right_w = right_line.width();
+    let left_budget = w.saturating_sub(right_w.saturating_add(1));
+    let mut line = truncate_line_to_width(
+        &Line::from(left_spans),
+        u16::try_from(left_budget).unwrap_or(0),
+    );
+    let pad = w.saturating_sub(line.width().saturating_add(right_w));
+    if pad > 0 {
+        line.spans.push(Span::raw(" ".repeat(pad)));
+    }
+    line.spans.extend(right_line.spans);
+    truncate_line_to_width(&line, row_rect.width).render(row_rect, buf);
+}
+
+fn blocks_display_width(blocks: &[Vec<Span<'static>>]) -> usize {
+    if blocks.is_empty() {
+        return 0;
+    }
+    let sep = blocks.len().saturating_sub(1) * 2;
+    let sum: usize = blocks
+        .iter()
+        .flat_map(|b| b.iter())
+        .map(|s| display_width(s.content.as_ref()))
+        .sum();
+    sum + sep + 2
+}
+
+fn format_status_item(
+    kind: StatusItemKind,
+    cfg: &StatusBarConfig,
+    view: &StatusBarView<'_>,
+    theme: &ThemePalette,
+    is_preview: bool,
+) -> Option<Vec<Span<'static>>> {
+    match kind {
+        StatusItemKind::Mode => {
+            let (mode, style) = theme.policy_badge(view.policy_mode);
+            Some(vec![Span::styled(mode, style)])
+        }
+        StatusItemKind::Sandbox => {
+            if view.sandbox_enabled {
+                None
+            } else {
+                Some(vec![Span::styled("sandbox off", theme.warn)])
+            }
+        }
+        StatusItemKind::Model => {
+            if view.provider_ready {
+                Some(vec![Span::styled(
+                    truncate_str_to_width(view.model_id, 26),
+                    theme.dim,
+                )])
+            } else {
+                Some(vec![Span::styled("No API key", theme.warn)])
+            }
+        }
+        StatusItemKind::Effort => {
+            if !view.provider_ready && !is_preview {
+                return None;
+            }
+            Some(render_effort_widget(
+                view.thinking,
+                view.effort,
+                cfg.effort_style,
+                theme,
+            ))
+        }
+        StatusItemKind::Context => {
+            let pct = view.context_utilization_percent;
+            if pct == 0 && !is_preview {
+                return None;
+            }
+            Some(render_context_widget(
+                pct,
+                view.context_estimated_tokens,
+                view.context_window,
+                cfg,
+                theme,
+            ))
+        }
+        StatusItemKind::Tokens => {
+            render_tokens_widget(view.cumulative_usage, cfg.tokens_style, theme)
+        }
+        StatusItemKind::Cost => view
+            .estimated_cost_usd
+            .filter(|c| *c > 0.0)
+            .map(|cost| vec![Span::styled(format!("${cost:.3}"), theme.dim)]),
+        StatusItemKind::Workspace => Some(vec![Span::styled(
+            format!("⌂ {}", truncate_str_to_width(view.workspace_name, 18)),
+            theme.dim,
+        )]),
+        StatusItemKind::Git => view.git_branch.filter(|b| !b.is_empty()).map(|b| {
+            vec![Span::styled(
+                format!("⎇ {}", truncate_str_to_width(b, 18)),
+                theme.dim,
+            )]
+        }),
+        StatusItemKind::Session => {
+            let s = view.session_id.to_string();
+            Some(vec![Span::styled(
+                format!("#{}", &s[..s.len().min(6)]),
+                theme.dim,
+            )])
+        }
+        StatusItemKind::ScreenMode => {
+            let (lbl, st) = if view.is_fullscreen {
+                ("FULL", theme.info)
+            } else {
+                ("INLINE", theme.dim)
+            };
+            Some(vec![Span::styled(lbl, st)])
+        }
+        StatusItemKind::Help => Some(vec![Span::styled("/help", theme.dim)]),
+    }
+}
+
+/// 渲染上下文窗口占用图形指示器（支持条状图、圆圈图、圆点图、刻度条与纯文本）。
+pub fn render_context_widget(
+    pct: u8,
+    estimated_tokens: u64,
+    window: u64,
+    cfg: &StatusBarConfig,
+    theme: &ThemePalette,
+) -> Vec<Span<'static>> {
+    let clamped = pct.min(100);
+    let fill_style = if clamped >= 85 {
+        theme.ctx_danger
+    } else if clamped >= 70 {
+        theme.ctx_warn
+    } else {
+        theme.ctx_ok
+    };
+    let bar_w = usize::from(cfg.context_bar_width.clamp(4, 16));
+    let mut spans = match cfg.context_style {
+        ContextChartStyle::Bar => render_smooth_bar(clamped, bar_w, fill_style, theme),
+        ContextChartStyle::Ring => {
+            let glyph = match clamped {
+                0 => "○",
+                1..=30 => "◔",
+                31..=60 => "◑",
+                61..=89 => "◕",
+                _ => "●",
+            };
+            vec![
+                Span::styled(glyph, fill_style),
+                Span::styled(format!(" {clamped}%"), theme.dim),
+            ]
+        }
+        ContextChartStyle::Dots => {
+            let filled = if clamped == 0 {
+                0
+            } else {
+                usize::from(clamped).div_ceil(20).min(5)
+            };
+            let empty = 5usize.saturating_sub(filled);
+            vec![
+                Span::styled("●".repeat(filled), fill_style),
+                Span::styled("○".repeat(empty), theme.gauge_track),
+                Span::styled(format!(" {clamped}%"), theme.dim),
+            ]
+        }
+        ContextChartStyle::Gauge => {
+            let filled = usize::from(clamped) * bar_w / 100;
+            let has_tip = clamped > 0 && filled < bar_w;
+            let empty = bar_w
+                .saturating_sub(filled)
+                .saturating_sub(usize::from(has_tip));
+            let mut v = Vec::new();
+            if filled > 0 {
+                v.push(Span::styled("━".repeat(filled), fill_style));
+            }
+            if has_tip {
+                v.push(Span::styled("╸", fill_style));
+            }
+            if empty > 0 {
+                v.push(Span::styled("─".repeat(empty), theme.gauge_track));
+            }
+            v.push(Span::styled(format!(" {clamped}%"), theme.dim));
+            v
+        }
+        ContextChartStyle::Text => vec![Span::styled(format!("{clamped}% ctx"), fill_style)],
+    };
+
+    if cfg.context_show_tokens && window > 0 {
+        spans.push(Span::styled(
+            format!(
+                " ({}/{})",
+                compact_tokens(estimated_tokens),
+                compact_tokens(window)
+            ),
+            theme.dim,
+        ));
+    }
+    spans
+}
+
+fn render_smooth_bar(
+    pct: u8,
+    bar_w: usize,
+    fill_style: ratatui::style::Style,
+    theme: &ThemePalette,
+) -> Vec<Span<'static>> {
+    const PARTIALS: [&str; 8] = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"];
+    let total_eighths = bar_w.saturating_mul(8);
+    let mut filled_eighths = usize::from(pct).saturating_mul(total_eighths) / 100;
+    if pct > 0 && filled_eighths == 0 {
+        filled_eighths = 1;
+    }
+    let full = (filled_eighths / 8).min(bar_w);
+    let partial = if full < bar_w { filled_eighths % 8 } else { 0 };
+    let has_partial = partial > 0;
+    let empty = bar_w
+        .saturating_sub(full)
+        .saturating_sub(usize::from(has_partial));
+
+    let mut spans = Vec::new();
+    if full > 0 {
+        spans.push(Span::styled("█".repeat(full), fill_style));
+    }
+    if has_partial {
+        spans.push(Span::styled(PARTIALS[partial], fill_style));
+    }
+    if empty > 0 {
+        spans.push(Span::styled("░".repeat(empty), theme.gauge_track));
+    }
+    spans.push(Span::styled(format!(" {pct}%"), theme.dim));
+    spans
+}
+
+/// 渲染推理 Effort 图形指示（圆点、阶梯信号条或纯文本）。
+pub fn render_effort_widget(
+    thinking: ThinkingMode,
+    effort: Option<&str>,
+    style: EffortChartStyle,
+    theme: &ThemePalette,
+) -> Vec<Span<'static>> {
+    let (level, label) = match thinking {
+        ThinkingMode::Disabled => (0usize, "off".to_owned()),
+        ThinkingMode::Budget { budget_tokens } => (3usize, format!("b:{budget_tokens}")),
+        ThinkingMode::Adaptive { .. } => {
+            let text = effort.unwrap_or("medium");
+            let lvl = match text.trim().to_ascii_lowercase().as_str() {
+                "off" | "disabled" => 0,
+                "low" => 1,
+                "high" => 3,
+                "xhigh" | "x-high" => 4,
+                "max" => 5,
+                // medium / med / fallback
+                _ => 2,
+            };
+            (lvl, text.to_owned())
+        }
+    };
+
+    match style {
+        EffortChartStyle::Dots => vec![
+            Span::styled("●".repeat(level), theme.accent),
+            Span::styled("○".repeat(5usize.saturating_sub(level)), theme.gauge_track),
+            Span::styled(format!(" {label}"), theme.dim),
+        ],
+        EffortChartStyle::Bars => {
+            const BARS: [&str; 5] = ["▁", "▂", "▃", "▄", "▅"];
+            let mut v = Vec::new();
+            let active: String = BARS[..level].concat();
+            let rest: String = BARS[level..].concat();
+            if !active.is_empty() {
+                v.push(Span::styled(active, theme.accent));
+            }
+            if !rest.is_empty() {
+                v.push(Span::styled(rest, theme.gauge_track));
+            }
+            v.push(Span::styled(format!(" {label}"), theme.dim));
+            v
+        }
+        EffortChartStyle::Text => vec![Span::styled(label, theme.dim)],
+    }
+}
+
+/// 渲染累计 Token 消耗指示（支持缓存/输入/输出占比条、紧凑模式、总量与详情）。
+pub fn render_tokens_widget(
+    usage: TokenUsage,
+    style: TokenChartStyle,
+    theme: &ThemePalette,
+) -> Option<Vec<Span<'static>>> {
+    let total_in = usage.total_input_tokens();
+    let total_out = usage.output_tokens;
+    let total = total_in.saturating_add(total_out);
+    if total == 0 {
+        return None;
+    }
+    let hit_pct = usage
+        .cache_read_tokens
+        .saturating_mul(100)
+        .checked_div(total_in)
+        .unwrap_or(0);
+
+    let spans = match style {
+        TokenChartStyle::Bar => {
+            let mut v = vec![Span::styled(
+                format!(
+                    "↑{} ↓{} ",
+                    compact_tokens(total_in),
+                    compact_tokens(total_out)
+                ),
+                theme.dim,
+            )];
+            v.extend(render_token_stacked_bar(usage, 6, theme));
+            v
+        }
+        TokenChartStyle::Compact => {
+            let text = if usage.cache_read_tokens > 0 {
+                format!(
+                    "↑{} ↓{} ({hit_pct}%⚡)",
+                    compact_tokens(total_in),
+                    compact_tokens(total_out)
+                )
+            } else {
+                format!(
+                    "↑{} ↓{}",
+                    compact_tokens(total_in),
+                    compact_tokens(total_out)
+                )
+            };
+            vec![Span::styled(text, theme.dim)]
+        }
+        TokenChartStyle::Total => vec![Span::styled(
+            format!("{} tok", compact_tokens(total)),
+            theme.dim,
+        )],
+        TokenChartStyle::Detailed => {
+            let text = if usage.cache_read_tokens > 0 {
+                format!(
+                    "in:{} out:{} {hit_pct}%⚡",
+                    compact_tokens(total_in),
+                    compact_tokens(total_out)
+                )
+            } else {
+                format!(
+                    "in:{} out:{}",
+                    compact_tokens(total_in),
+                    compact_tokens(total_out)
+                )
+            };
+            vec![Span::styled(text, theme.dim)]
+        }
+    };
+    Some(spans)
+}
+
+fn render_token_stacked_bar(
+    usage: TokenUsage,
+    width: usize,
+    theme: &ThemePalette,
+) -> Vec<Span<'static>> {
+    let cached = usage.cache_read_tokens;
+    let uncached_in = usage.input_tokens.saturating_add(usage.cache_write_tokens);
+    let out = usage.output_tokens;
+    let sum = cached
+        .saturating_add(uncached_in)
+        .saturating_add(out)
+        .max(1);
+
+    let seg = |val: u64, remain: usize| -> usize {
+        if val == 0 || remain == 0 {
+            return 0;
+        }
+        let w_u64 = u64::try_from(width).unwrap_or(6);
+        let n = val.saturating_mul(w_u64).div_ceil(sum);
+        usize::try_from(n).unwrap_or(remain).clamp(1, remain)
+    };
+    let c_len = seg(cached, width);
+    let i_len = seg(uncached_in, width.saturating_sub(c_len));
+    let mut o_len = seg(out, width.saturating_sub(c_len + i_len));
+    let used = c_len + i_len + o_len;
+    if used < width && out > 0 {
+        o_len += width - used;
+    }
+
+    let mut spans = Vec::new();
+    if c_len > 0 {
+        spans.push(Span::styled("▓".repeat(c_len), theme.token_cache));
+    }
+    if i_len > 0 {
+        spans.push(Span::styled("█".repeat(i_len), theme.token_in));
+    }
+    if o_len > 0 {
+        spans.push(Span::styled("▒".repeat(o_len), theme.token_out));
+    }
+    let rem = width.saturating_sub(c_len + i_len + o_len);
+    if rem > 0 {
+        spans.push(Span::styled("░".repeat(rem), theme.gauge_track));
+    }
+    spans
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn compact_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", (n as f64) / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", (n as f64) / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_view() -> StatusBarView<'static> {
+        StatusBarView {
+            policy_mode: PolicyMode::AutoEdit,
+            sandbox_enabled: true,
+            model_id: "claude-sonnet-5-6",
+            provider_ready: true,
+            thinking: ThinkingMode::Adaptive {
+                display: medal_core::ThinkingDisplay::Summarized,
+            },
+            effort: Some("high"),
+            context_utilization_percent: 42,
+            context_estimated_tokens: 84_000,
+            context_window: 200_000,
+            cumulative_usage: TokenUsage {
+                input_tokens: 4_000,
+                cache_read_tokens: 8_400,
+                cache_write_tokens: 0,
+                output_tokens: 3_200,
+            },
+            estimated_cost_usd: Some(0.042),
+            workspace_name: "medal",
+            git_branch: Some("main"),
+            session_id: SessionId::new(),
+            is_fullscreen: false,
+            ctrl_c_armed: false,
+            esc_armed: false,
+        }
+    }
+
+    fn render_row_text(
+        cfg: &StatusBarConfig,
+        view: &StatusBarView<'_>,
+        w: u16,
+        h: u16,
+        color: bool,
+    ) -> Vec<String> {
+        let theme = ThemePalette::adaptive(color);
+        let area = Rect::new(0, 0, w, h);
+        let mut buf = Buffer::empty(area);
+        render_status_bar(cfg, view, area, &mut buf, &theme);
+        (0..h)
+            .map(|y| {
+                (0..w)
+                    .map(|x| buf.cell((x, y)).map_or(" ", ratatui::buffer::Cell::symbol))
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn renders_all_chart_styles_monochrome_and_two_line_without_overflow() {
+        let view = test_view();
+        for style in [
+            ContextChartStyle::Bar,
+            ContextChartStyle::Ring,
+            ContextChartStyle::Dots,
+            ContextChartStyle::Gauge,
+            ContextChartStyle::Text,
+        ] {
+            let mut cfg = StatusBarConfig {
+                context_style: style,
+                effort_style: EffortChartStyle::Bars,
+                tokens_style: TokenChartStyle::Bar,
+                ..StatusBarConfig::from_preset(StatusBarPreset::Rich)
+            };
+            for color in [true, false] {
+                for w in [36u16, 52, 80, 120] {
+                    let rows = render_row_text(&cfg, &view, w, 2, color);
+                    assert_eq!(rows.len(), 2);
+                    for row in rows {
+                        assert!(display_width(&row) <= usize::from(w));
+                    }
+                }
+            }
+            cfg.layout = StatusBarLayout::SingleLine;
+            let row = &render_row_text(&cfg, &view, 100, 1, true)[0];
+            assert!(row.contains("42%"), "{row}");
+            assert!(row.contains("▁▂▃"), "{row}");
+        }
+    }
+
+    #[test]
+    fn config_roundtrips_json_and_matches_presets() {
+        for preset in [
+            StatusBarPreset::Balanced,
+            StatusBarPreset::Rich,
+            StatusBarPreset::Minimal,
+            StatusBarPreset::Compact,
+        ] {
+            let cfg = StatusBarConfig::from_preset(preset);
+            assert_eq!(cfg.matching_preset(), Some(preset));
+            let json = serde_json::to_string(&cfg).unwrap();
+            let decoded: StatusBarConfig = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, cfg);
+        }
+    }
+}

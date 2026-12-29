@@ -21,6 +21,7 @@ use crate::diff::build_edit_preview_diff;
 use crate::overlay_auth::AuthOverlayState;
 use crate::overlay_doctor::DoctorOverlayState;
 use crate::overlay_settings::SettingsOverlayState;
+use crate::overlay_statusbar::StatusBarOverlayState;
 use crate::theme::ThemePalette;
 use crate::transcript::{
     TranscriptEntry, TranscriptLog, format_tool_header, render_entry_inspector,
@@ -65,6 +66,10 @@ pub enum SlashCompleterKind {
     DoctorAction,
     /// 补全 `/sessions` 子动作。
     SessionsAction,
+    /// 补全 `/fullscreen` 子动作。
+    FullscreenArg,
+    /// 补全 `/statusbar` 预设与动作。
+    StatusBarArg,
 }
 
 /// 斜杠命令元信息快照（供实时补全与 `/help` 展示）。
@@ -227,6 +232,22 @@ pub struct CompletionItem {
     pub match_indices: Vec<usize>,
     /// 接受命令后是否自动补尾随空格。
     pub append_space: bool,
+    /// 若为 `true`，说明选中后仍需继续输入或补全后续片段（如目录或前置 Flag），按 `Enter` 不直接提交。
+    pub continues_input: bool,
+}
+
+/// 当前自动补全弹窗触发的上下文类别。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AutocompleteKind {
+    /// 无补全。
+    #[default]
+    None,
+    /// 正在补全 `/<command>` 主命令。
+    SlashCommand,
+    /// 正在补全 `/<command> <arg>` 参数。
+    SlashArg,
+    /// 正在补全 `@<path>` 工作区文件。
+    AtFile,
 }
 
 /// 编辑区上方的自动补全浮动面板状态。
@@ -244,6 +265,8 @@ pub struct AutocompletePopup {
     pub visible: bool,
     /// 用户是否已用上下方向键在浮窗内移动选择。
     pub navigated: bool,
+    /// 当前候选集合所属的语法上下文。
+    pub kind: AutocompleteKind,
 }
 
 impl AutocompletePopup {
@@ -254,6 +277,7 @@ impl AutocompletePopup {
         self.scroll = 0;
         self.visible = false;
         self.navigated = false;
+        self.kind = AutocompleteKind::None;
     }
 
     /// 上移选中项。
@@ -326,6 +350,7 @@ impl AutocompletePopup {
                     complete_slash_commands(commands, &needle),
                     trimmed_start,
                     prefix.len(),
+                    AutocompleteKind::SlashCommand,
                 );
                 return;
             }
@@ -338,26 +363,47 @@ impl AutocompletePopup {
                 let candidates = compute_arg_candidates(
                     cmd_raw, arg_part, commands, models, sessions, providers, files,
                 );
-                self.set_candidates(candidates, arg_start, prefix.len());
+                self.set_candidates(
+                    candidates,
+                    arg_start,
+                    prefix.len(),
+                    AutocompleteKind::SlashArg,
+                );
                 return;
             }
         }
 
         if let Some((at_start, needle)) = find_at_prefix(prefix) {
-            self.set_candidates(complete_at_files(files, needle), at_start, prefix.len());
+            self.set_candidates(
+                complete_at_files(files, needle),
+                at_start,
+                prefix.len(),
+                AutocompleteKind::AtFile,
+            );
             return;
         }
 
         self.clear();
     }
 
-    fn set_candidates(&mut self, items: Vec<CompletionItem>, start: usize, end: usize) {
+    fn set_candidates(
+        &mut self,
+        items: Vec<CompletionItem>,
+        start: usize,
+        end: usize,
+        kind: AutocompleteKind,
+    ) {
         self.items = items;
         self.replace_range = (start, end);
         self.selected = 0;
         self.scroll = 0;
         self.visible = !self.items.is_empty();
         self.navigated = false;
+        self.kind = if self.visible {
+            kind
+        } else {
+            AutocompleteKind::None
+        };
     }
 
     /// 浮窗当前所需显示行数（包含上下边框）。
@@ -459,8 +505,16 @@ impl AutocompletePopup {
         }
 
         let bottom_y = area.y.saturating_add(area.height.saturating_sub(1));
-        Line::from(Span::styled(" ".repeat(box_w), theme.border_focus))
-            .render(Rect::new(area.x, bottom_y, area.width, 1), buf);
+        let hint = truncate_str_to_width(
+            " ↑/↓ move · Enter select · Tab complete · Esc dismiss ",
+            box_w,
+        );
+        let fill_bot = box_w.saturating_sub(display_width(&hint));
+        Line::from(vec![
+            Span::styled(hint, theme.dim),
+            Span::styled(" ".repeat(fill_bot), theme.border_focus),
+        ])
+        .render(Rect::new(area.x, bottom_y, area.width, 1), buf);
     }
 }
 
@@ -484,6 +538,7 @@ fn complete_slash_commands(commands: &[SlashCommandItem], needle: &str) -> Vec<C
                         description: base_desc,
                         match_indices: shifted,
                         append_space: cmd.arg_hint.is_some(),
+                        continues_input: false,
                     },
                 ));
             }
@@ -504,6 +559,7 @@ fn complete_slash_commands(commands: &[SlashCommandItem], needle: &str) -> Vec<C
                     },
                     match_indices: Vec::new(),
                     append_space: cmd.arg_hint.is_some(),
+                    continues_input: false,
                 },
             ))
         })
@@ -532,6 +588,7 @@ fn complete_at_files(files: &FileIndex, needle: &str) -> Vec<CompletionItem> {
                     description: if path.ends_with('/') { "dir" } else { "file" }.to_owned(),
                     match_indices: shifted,
                     append_space: !path.ends_with('/'),
+                    continues_input: true,
                 },
             ))
         })
@@ -573,81 +630,6 @@ fn compute_arg_candidates(
     };
     let needle = arg_prefix.to_ascii_lowercase();
     match cmd.completer {
-        SlashCompleterKind::PolicyMode => filter_static_choices(
-            &[
-                ("standard", "Ask on write & shell"),
-                ("plan", "Read-only planning mode"),
-                ("auto-edit", "Auto-approve workspace edits"),
-                ("bypass-approvals", "Skip Ask prompts (keep Deny)"),
-                ("dangerously-bypass-all", "Skip soft Deny (keep HardDeny)"),
-            ],
-            &needle,
-        ),
-        SlashCompleterKind::Effort => filter_static_choices(
-            &[
-                ("low", "Low thinking budget"),
-                ("medium", "Balanced thinking budget"),
-                ("high", "Deep reasoning budget"),
-                ("xhigh", "Extra-high reasoning"),
-                ("max", "Maximum reasoning depth"),
-                ("off", "Disable thinking"),
-            ],
-            &needle,
-        ),
-        SlashCompleterKind::PermissionsAction => filter_static_choices(
-            &[
-                ("list", "Inspect rules & session approvals"),
-                ("reset", "Clear session tool approvals"),
-            ],
-            &needle,
-        ),
-        SlashCompleterKind::MemoryAction => filter_static_choices(
-            &[
-                ("list", "List discovered instruction files"),
-                ("reload", "Rescan memory & custom commands"),
-            ],
-            &needle,
-        ),
-        SlashCompleterKind::ReviewFlag => filter_static_choices(
-            &[
-                ("--uncommitted", "Review staged & unstaged changes"),
-                ("--base", "Review diff against base branch"),
-                ("--commit", "Review a specific commit SHA"),
-            ],
-            &needle,
-        ),
-        SlashCompleterKind::ModelsAction => filter_static_choices(
-            &[
-                ("list", "List catalog models"),
-                ("show", "Inspect details of a model"),
-                ("sync", "Sync models.dev catalog online"),
-            ],
-            &needle,
-        ),
-        SlashCompleterKind::ConfigAction => filter_static_choices(
-            &[
-                ("show", "Show effective redacted configuration"),
-                ("path", "Show config, auth, and session paths"),
-                ("edit", "Open interactive /settings editor"),
-                ("reload", "Reload config.toml & auth.json from disk"),
-            ],
-            &needle,
-        ),
-        SlashCompleterKind::DoctorAction => filter_static_choices(
-            &[
-                ("report", "Print diagnostics report to transcript"),
-                ("fix", "Run safe automatic repairs"),
-            ],
-            &needle,
-        ),
-        SlashCompleterKind::SessionsAction => filter_static_choices(
-            &[
-                ("all", "List sessions across all workspaces"),
-                ("show", "Inspect entries in a saved session"),
-                ("delete", "Delete a saved session"),
-            ],
-            &needle,
-        ),
         SlashCompleterKind::ProviderId => complete_provider_ids(providers, &needle),
         SlashCompleterKind::CommandName => complete_command_names(commands, &needle),
         SlashCompleterKind::ModelId => complete_model_ids(models, &needle),
@@ -662,6 +644,107 @@ fn compute_arg_candidates(
         }
         SlashCompleterKind::FilePath => complete_file_items(files, &needle),
         SlashCompleterKind::None => Vec::new(),
+        other => static_arg_candidates(other, &needle),
+    }
+}
+
+fn static_arg_candidates(completer: SlashCompleterKind, needle: &str) -> Vec<CompletionItem> {
+    match completer {
+        SlashCompleterKind::PolicyMode => filter_static_choices(
+            &[
+                ("standard", "Ask on write & shell"),
+                ("plan", "Read-only planning mode"),
+                ("auto-edit", "Auto-approve workspace edits"),
+                ("bypass-approvals", "Skip Ask prompts (keep Deny)"),
+                ("dangerously-bypass-all", "Skip soft Deny (keep HardDeny)"),
+            ],
+            needle,
+        ),
+        SlashCompleterKind::Effort => filter_static_choices(
+            &[
+                ("low", "Low thinking budget"),
+                ("medium", "Balanced thinking budget"),
+                ("high", "Deep reasoning budget"),
+                ("xhigh", "Extra-high reasoning"),
+                ("max", "Maximum reasoning depth"),
+                ("off", "Disable thinking"),
+            ],
+            needle,
+        ),
+        SlashCompleterKind::PermissionsAction => filter_static_choices(
+            &[
+                ("list", "Inspect rules & session approvals"),
+                ("reset", "Clear session tool approvals"),
+            ],
+            needle,
+        ),
+        SlashCompleterKind::MemoryAction => filter_static_choices(
+            &[
+                ("list", "List discovered instruction files"),
+                ("reload", "Rescan memory & custom commands"),
+            ],
+            needle,
+        ),
+        SlashCompleterKind::ReviewFlag => filter_choices_with_cont(
+            &[
+                ("--uncommitted", "Review staged & unstaged changes", false),
+                ("--base", "Review diff against base branch", true),
+                ("--commit", "Review a specific commit SHA", true),
+            ],
+            needle,
+        ),
+        SlashCompleterKind::ModelsAction => filter_choices_with_cont(
+            &[
+                ("list", "List catalog models", false),
+                ("show", "Inspect details of a model", true),
+                ("sync", "Sync models.dev catalog online", false),
+            ],
+            needle,
+        ),
+        SlashCompleterKind::ConfigAction => filter_static_choices(
+            &[
+                ("show", "Show effective redacted configuration"),
+                ("path", "Show config, auth, and session paths"),
+                ("edit", "Open interactive /settings editor"),
+                ("reload", "Reload config.toml & auth.json from disk"),
+            ],
+            needle,
+        ),
+        SlashCompleterKind::DoctorAction => filter_static_choices(
+            &[
+                ("report", "Print diagnostics report to transcript"),
+                ("fix", "Run safe automatic repairs"),
+            ],
+            needle,
+        ),
+        SlashCompleterKind::SessionsAction => filter_choices_with_cont(
+            &[
+                ("all", "List sessions across all workspaces", false),
+                ("show", "Inspect entries in a saved session", true),
+                ("delete", "Delete a saved session", true),
+            ],
+            needle,
+        ),
+        SlashCompleterKind::FullscreenArg => filter_static_choices(
+            &[
+                ("toggle", "Switch between Inline and Fullscreen"),
+                ("on", "Enter interactive Fullscreen workspace"),
+                ("off", "Return to Inline scrollback mode"),
+            ],
+            needle,
+        ),
+        SlashCompleterKind::StatusBarArg => filter_static_choices(
+            &[
+                ("edit", "Open interactive status bar customizer"),
+                ("balanced", "Balanced 1-row bar + Effort dots"),
+                ("rich", "Rich 2-row workspace, Git & token bar"),
+                ("minimal", "Minimal 1-row ring chart"),
+                ("compact", "Compact dots + stacked token bar"),
+                ("reset", "Restore default Balanced layout"),
+            ],
+            needle,
+        ),
+        _ => Vec::new(),
     }
 }
 
@@ -683,6 +766,7 @@ fn complete_provider_ids(providers: &[String], needle: &str) -> Vec<CompletionIt
                 description: "provider".to_owned(),
                 match_indices: idxs,
                 append_space: false,
+                continues_input: false,
             })
         })
         .collect()
@@ -699,6 +783,24 @@ fn filter_static_choices(choices: &[(&str, &str)], needle: &str) -> Vec<Completi
                 description: (*desc).to_owned(),
                 match_indices: idxs,
                 append_space: false,
+                continues_input: false,
+            })
+        })
+        .collect()
+}
+
+fn filter_choices_with_cont(choices: &[(&str, &str, bool)], needle: &str) -> Vec<CompletionItem> {
+    choices
+        .iter()
+        .filter_map(|(choice, desc, cont)| {
+            let (_, idxs) = fuzzy_score(choice, needle)?;
+            Some(CompletionItem {
+                display: (*choice).to_owned(),
+                replacement: (*choice).to_owned(),
+                description: (*desc).to_owned(),
+                match_indices: idxs,
+                append_space: *cont,
+                continues_input: *cont,
             })
         })
         .collect()
@@ -717,6 +819,7 @@ fn complete_command_names(commands: &[SlashCommandItem], needle: &str) -> Vec<Co
                     description: c.summary.clone(),
                     match_indices: idxs,
                     append_space: false,
+                    continues_input: false,
                 },
             ))
         })
@@ -738,6 +841,7 @@ fn complete_model_ids(models: &[ModelOption], needle: &str) -> Vec<CompletionIte
                     description: format!("{} · {}k ctx", m.provider_id, m.context_window / 1000),
                     match_indices: idxs,
                     append_space: false,
+                    continues_input: false,
                 },
             ))
         })
@@ -762,6 +866,7 @@ fn complete_session_ids(sessions: &[SessionOption], needle: &str) -> Vec<Complet
                     .unwrap_or_else(|| format!("{} ({} entries)", s.model, s.entry_count)),
                 match_indices: idxs,
                 append_space: false,
+                continues_input: false,
             })
         })
         .collect();
@@ -774,6 +879,7 @@ fn complete_session_ids(sessions: &[SessionOption], needle: &str) -> Vec<Complet
                 description: "Latest session in workspace".to_owned(),
                 match_indices: Vec::new(),
                 append_space: false,
+                continues_input: false,
             },
         );
     }
@@ -786,14 +892,16 @@ fn complete_file_items(files: &FileIndex, needle: &str) -> Vec<CompletionItem> {
         .iter()
         .filter_map(|path| {
             let (score, idxs) = fuzzy_score(path, needle)?;
+            let is_dir = path.ends_with('/');
             Some((
                 score,
                 CompletionItem {
                     display: path.clone(),
                     replacement: path.clone(),
-                    description: if path.ends_with('/') { "dir" } else { "file" }.to_owned(),
+                    description: if is_dir { "dir" } else { "file" }.to_owned(),
                     match_indices: idxs,
                     append_space: false,
+                    continues_input: is_dir,
                 },
             ))
         })
@@ -1503,6 +1611,120 @@ impl SessionPickerState {
     }
 }
 
+/// `/mode` 或 `/effort` 无参触发的轻量快速单选浮窗（支持 Turn 运行中直达展示）。
+#[derive(Debug, Clone)]
+pub struct QuickSelectItem {
+    /// 提交给斜杠命令的参数值。
+    pub value: String,
+    /// 显示名。
+    pub label: String,
+    /// 右侧说明。
+    pub description: String,
+    /// 当前是否处于激活态。
+    pub is_active: bool,
+    /// 是否被当前安全策略锁定。
+    pub locked: bool,
+}
+
+/// 通用单选快速面板状态。
+#[derive(Debug, Clone)]
+pub struct QuickSelectOverlayState {
+    /// 面板标题。
+    pub title: String,
+    /// 选中后派发的命令名（如 `"mode"` / `"effort"`）。
+    pub command_name: String,
+    /// 候选项列表。
+    pub items: Vec<QuickSelectItem>,
+    /// 当前高亮下标。
+    pub selected: usize,
+}
+
+impl QuickSelectOverlayState {
+    /// 创建快速选择器，默认高亮当前激活项。
+    pub fn new(
+        title: impl Into<String>,
+        command_name: impl Into<String>,
+        items: Vec<QuickSelectItem>,
+    ) -> Self {
+        let selected = items.iter().position(|it| it.is_active).unwrap_or(0);
+        Self {
+            title: title.into(),
+            command_name: command_name.into(),
+            items,
+            selected,
+        }
+    }
+
+    /// 渲染快速选择器浮窗。
+    pub fn render(&self, area: Rect, buf: &mut Buffer, theme: &ThemePalette) -> Option<(u16, u16)> {
+        if area.width < 18 || area.height < 4 {
+            return None;
+        }
+        render_box_top(
+            area,
+            buf,
+            &format!(" {} ", self.title),
+            None,
+            theme.border_focus,
+            theme.brand,
+        );
+        let inner_w = usize::from(area.width).saturating_sub(4);
+        let visible = usize::from(area.height.saturating_sub(2));
+        for row in 0..visible {
+            let y = area
+                .y
+                .saturating_add(1)
+                .saturating_add(u16::try_from(row).unwrap_or(0));
+            let Some(item) = self.items.get(row) else {
+                Line::from(vec![
+                    Span::styled("  ", theme.border_focus),
+                    Span::raw(" ".repeat(inner_w)),
+                    Span::styled("  ", theme.border_focus),
+                ])
+                .render(Rect::new(area.x, y, area.width, 1), buf);
+                continue;
+            };
+            let is_sel = row == self.selected;
+            let row_st = if is_sel {
+                theme.selection
+            } else {
+                theme.normal
+            };
+            let mark = if item.is_active { "● " } else { "  " };
+            let left =
+                truncate_str_to_width(&format!("{mark}{}", item.label), (inner_w / 2).max(12));
+            let left_w = display_width(&left);
+            let desc = truncate_str_to_width(&item.description, inner_w.saturating_sub(left_w + 2));
+            let pad = inner_w
+                .saturating_sub(left_w)
+                .saturating_sub(display_width(&desc));
+            let desc_st = if is_sel {
+                theme.selection
+            } else if item.locked {
+                theme.warn
+            } else {
+                theme.dim
+            };
+            Line::from(vec![
+                Span::styled("  ", theme.border_focus),
+                Span::styled(left, row_st),
+                Span::styled(" ".repeat(pad), row_st),
+                Span::styled(desc, desc_st),
+                Span::styled("  ", theme.border_focus),
+            ])
+            .render(Rect::new(area.x, y, area.width, 1), buf);
+        }
+        render_box_bottom_hints(
+            area,
+            buf,
+            &[("↑/↓", "move"), ("Enter", "apply"), ("Esc", "close")],
+            theme.border_focus,
+            theme,
+        );
+        None
+    }
+}
+
 /// 当前正在底部占位的交互式模态覆盖层。
 #[derive(Debug, Clone)]
 pub enum ActiveOverlay {
@@ -1518,6 +1740,10 @@ pub enum ActiveOverlay {
     Auth(AuthOverlayState),
     /// 交互式配置编辑器浮窗（`/settings`）。
     Settings(SettingsOverlayState),
+    /// 底部状态栏图形自定义浮窗（`/statusbar`）。
+    StatusBar(Box<StatusBarOverlayState>),
+    /// `/mode` 或 `/effort` 快速直选面板。
+    QuickSelect(QuickSelectOverlayState),
     /// 环境健康诊断与一键修复浮窗（`/doctor`）。
     Doctor(DoctorOverlayState),
     /// 快捷键与斜杠命令速查卡（`/help`）。
@@ -1537,6 +1763,11 @@ impl ActiveOverlay {
             Self::RewindPicker(p) => picker_height(p.filtered.len(), max_height),
             Self::Auth(a) => a.desired_height(max_height),
             Self::Settings(s) => s.desired_height(max_height),
+            Self::StatusBar(sb) => sb.desired_height(max_height),
+            Self::QuickSelect(q) => {
+                let rows = u16::try_from(q.items.len().clamp(1, MAX_POPUP_ROWS)).unwrap_or(6);
+                rows.saturating_add(2).min(max_height.max(4))
+            }
             Self::Doctor(d) => d.desired_height(max_height),
             Self::Help { .. } => max_height.clamp(8, 18),
         }
