@@ -1588,6 +1588,7 @@ mod tests {
                     "DATA_0_".repeat(600),
                     false,
                 )],
+                delegated_usage: TokenUsage::default(),
             },
         );
         let a1 = SessionEntry::new(
@@ -1614,6 +1615,7 @@ mod tests {
                     "DATA_1_".repeat(600),
                     false,
                 )],
+                delegated_usage: TokenUsage::default(),
             },
         );
 
