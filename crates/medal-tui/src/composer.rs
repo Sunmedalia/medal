@@ -488,7 +488,9 @@ impl ComposerState {
             return false;
         };
         match key.code {
-            KeyCode::Esc => {
+            KeyCode::Esc | KeyCode::Char('c')
+                if key.code == KeyCode::Esc || key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
                 // 取消搜索并保持原文本不变
                 return true;
             }
@@ -1211,5 +1213,26 @@ mod tests {
         comp.handle_paste(real_second);
         let combined = comp.take_submission();
         assert_eq!(combined, format!("{fake_placeholder}\n{real_second}"));
+    }
+
+    #[test]
+    fn reverse_search_cancels_on_ctrl_c_and_preserves_draft() {
+        let mut comp = ComposerState::new();
+        comp.set_history(vec!["previous command".to_owned()]);
+        comp.set_text("keep this draft");
+        comp.start_reverse_search();
+        assert!(comp.is_reverse_searching());
+
+        assert!(
+            comp.handle_reverse_search_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE,))
+        );
+        assert!(
+            comp.handle_reverse_search_key(KeyEvent::new(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL,
+            ))
+        );
+        assert!(!comp.is_reverse_searching());
+        assert_eq!(comp.text(), "keep this draft");
     }
 }

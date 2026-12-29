@@ -704,6 +704,10 @@ impl TuiState {
                     app.push(req);
                     self.overlay = Some(ActiveOverlay::Approval(app));
                 }
+                if self.is_alt_screen() {
+                    self.screen_mode = ScreenMode::Inline;
+                    actions.push(TuiAction::LeaveAltScreen);
+                }
             }
             AgentEvent::TurnCompleted {
                 usage, stop_reason, ..
@@ -1059,16 +1063,73 @@ impl TuiState {
                 self.handle_rewind_picker_key(picker, key, width)
             }
             ActiveOverlay::Help { mut scroll } => {
+                let no_ctrl_alt = !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
                 match key.code {
-                    KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => return Vec::new(),
-                    KeyCode::Up | KeyCode::Char('k') => scroll = scroll.saturating_sub(1),
-                    KeyCode::Down | KeyCode::Char('j') => scroll = scroll.saturating_add(1),
+                    KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')
+                        if !matches!(key.code, KeyCode::Char(_)) || no_ctrl_alt =>
+                    {
+                        return Vec::new();
+                    }
+                    KeyCode::Up | KeyCode::Char('k') if key.code == KeyCode::Up || no_ctrl_alt => {
+                        scroll = scroll.saturating_sub(1);
+                    }
+                    KeyCode::Down | KeyCode::Char('j')
+                        if key.code == KeyCode::Down || no_ctrl_alt =>
+                    {
+                        scroll = scroll.saturating_add(1);
+                    }
                     _ => {}
                 }
                 self.overlay = Some(ActiveOverlay::Help { scroll });
                 Vec::new()
             }
         }
+    }
+
+    fn handle_approval_reason_key(
+        &mut self,
+        mut app: ApprovalOverlayState,
+        key: KeyEvent,
+    ) -> Vec<TuiAction> {
+        match key.code {
+            KeyCode::Esc => {
+                app.editing_reason = false;
+                app.reason_input.clear();
+                self.overlay = Some(ActiveOverlay::Approval(app));
+            }
+            KeyCode::Enter => {
+                let reason = app.reason_input.trim().to_owned();
+                let call_id = app.pop_front().map(|r| r.call_id);
+                if !app.queue.is_empty() {
+                    self.overlay = Some(ActiveOverlay::Approval(app));
+                }
+                if let Some(cid) = call_id {
+                    return vec![TuiAction::ApprovalResponse {
+                        call_id: cid,
+                        decision: ApprovalDecision::Deny {
+                            reason: (!reason.is_empty()).then_some(reason),
+                        },
+                        switch_to_auto_edit: false,
+                    }];
+                }
+            }
+            KeyCode::Backspace => {
+                app.reason_input.pop();
+                self.overlay = Some(ActiveOverlay::Approval(app));
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                app.reason_input.push(c);
+                self.overlay = Some(ActiveOverlay::Approval(app));
+            }
+            _ => self.overlay = Some(ActiveOverlay::Approval(app)),
+        }
+        Vec::new()
     }
 
     fn handle_approval_overlay_key(
@@ -1078,51 +1139,20 @@ impl TuiState {
         width: u16,
     ) -> Vec<TuiAction> {
         if app.editing_reason {
-            match key.code {
-                KeyCode::Esc => {
-                    app.editing_reason = false;
-                    app.reason_input.clear();
-                    self.overlay = Some(ActiveOverlay::Approval(app));
-                }
-                KeyCode::Enter => {
-                    let reason = app.reason_input.trim().to_owned();
-                    let call_id = app.pop_front().map(|r| r.call_id);
-                    if !app.queue.is_empty() {
-                        self.overlay = Some(ActiveOverlay::Approval(app));
-                    }
-                    if let Some(cid) = call_id {
-                        return vec![TuiAction::ApprovalResponse {
-                            call_id: cid,
-                            decision: ApprovalDecision::Deny {
-                                reason: (!reason.is_empty()).then_some(reason),
-                            },
-                            switch_to_auto_edit: false,
-                        }];
-                    }
-                }
-                KeyCode::Backspace => {
-                    app.reason_input.pop();
-                    self.overlay = Some(ActiveOverlay::Approval(app));
-                }
-                KeyCode::Char(c)
-                    if !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                {
-                    app.reason_input.push(c);
-                    self.overlay = Some(ActiveOverlay::Approval(app));
-                }
-                _ => self.overlay = Some(ActiveOverlay::Approval(app)),
-            }
-            return Vec::new();
+            return self.handle_approval_reason_key(app, key);
         }
 
+        let no_ctrl_alt = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         let choice = match key.code {
-            KeyCode::Char('y' | 'Y') => Some(0usize),
-            KeyCode::Char('s' | 'S') => Some(1usize),
-            KeyCode::Char('e' | 'E') => Some(2usize),
-            KeyCode::Char('n' | 'N') | KeyCode::Esc => Some(3usize),
-            KeyCode::Char('r' | 'R') => {
+            KeyCode::Char('y' | 'Y') if no_ctrl_alt => Some(0usize),
+            KeyCode::Char('s' | 'S') if no_ctrl_alt => Some(1usize),
+            KeyCode::Char('e' | 'E') if no_ctrl_alt => Some(2usize),
+            KeyCode::Char('n' | 'N') | KeyCode::Esc if key.code == KeyCode::Esc || no_ctrl_alt => {
+                Some(3usize)
+            }
+            KeyCode::Char('r' | 'R') if no_ctrl_alt => {
                 app.editing_reason = true;
                 self.overlay = Some(ActiveOverlay::Approval(app));
                 return Vec::new();
@@ -1789,5 +1819,90 @@ mod tests {
             &state.transcript.entries()[1],
             TranscriptEntry::Notice { text, .. } if text == "synced"
         ));
+    }
+
+    #[test]
+    fn approval_exits_alt_screen_and_ignores_ctrl_letter_shortcuts() {
+        let mut state = test_state();
+        let tid = TurnId::new();
+        let cid = ToolCallId::new("c_alt").unwrap();
+
+        // Alt+Screen (`Ctrl+O`) 打开后若来了审批请求，必须自动切回 Inline
+        let enter_actions = state.handle_key(
+            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+            100,
+            30,
+        );
+        assert_eq!(enter_actions, vec![TuiAction::EnterAltScreen]);
+        assert!(state.is_alt_screen());
+
+        let app_actions = state.apply_agent_event(
+            AgentEvent::ApprovalRequested {
+                turn_id: tid,
+                call_id: cid.clone(),
+                tool_name: "shell_exec".to_owned(),
+                input: json!({"command": "ls"}),
+                capability: CapabilityKind::ProcessExec,
+                reason: "confirm".to_owned(),
+            },
+            100,
+        );
+        assert!(!state.is_alt_screen());
+        assert!(app_actions.contains(&TuiAction::LeaveAltScreen));
+        assert!(matches!(state.overlay, Some(ActiveOverlay::Approval(_))));
+
+        // Ctrl/Alt 修饰单字母不得误触审批决策
+        assert!(
+            state
+                .handle_key(
+                    KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+                    100,
+                    30
+                )
+                .is_empty()
+        );
+        assert!(
+            state
+                .handle_key(
+                    KeyEvent::new(KeyCode::Char('n'), KeyModifiers::ALT),
+                    100,
+                    30
+                )
+                .is_empty()
+        );
+        assert!(matches!(state.overlay, Some(ActiveOverlay::Approval(_))));
+
+        // 普通单字母正常拒绝关闭
+        let deny = state.handle_key(key(KeyCode::Char('n')), 100, 30);
+        assert_eq!(
+            deny,
+            vec![TuiAction::ApprovalResponse {
+                call_id: cid,
+                decision: ApprovalDecision::Deny {
+                    reason: Some("denied by user in TUI prompt".to_owned()),
+                },
+                switch_to_auto_edit: false,
+            }]
+        );
+        assert!(state.overlay.is_none());
+
+        // Help 面板同样忽略 Ctrl+Q / Ctrl+J，普通 q 可关闭
+        state.apply_tui_event(TuiEvent::OpenHelp, 100);
+        state.handle_key(
+            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
+            100,
+            30,
+        );
+        state.handle_key(
+            KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL),
+            100,
+            30,
+        );
+        assert!(matches!(
+            state.overlay,
+            Some(ActiveOverlay::Help { scroll: 0 })
+        ));
+        state.handle_key(key(KeyCode::Char('q')), 100, 30);
+        assert!(state.overlay.is_none());
     }
 }

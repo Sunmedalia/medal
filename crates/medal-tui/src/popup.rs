@@ -21,7 +21,7 @@ use crate::theme::ThemePalette;
 use crate::transcript::{
     TranscriptEntry, TranscriptLog, format_tool_header, render_entry_inspector,
 };
-use crate::wrap::{display_width, truncate_str_to_width, wrap_line};
+use crate::wrap::{display_width, truncate_line_to_width, truncate_str_to_width, wrap_line};
 
 const MAX_INDEXED_FILES: usize = 4_000;
 const MAX_POPUP_ROWS: usize = 8;
@@ -285,7 +285,11 @@ impl AutocompletePopup {
         sessions: &[SessionOption],
         files: &FileIndex,
     ) {
-        let prefix = &text[..cursor.min(text.len())];
+        let mut safe_cursor = cursor.min(text.len());
+        while safe_cursor > 0 && !text.is_char_boundary(safe_cursor) {
+            safe_cursor -= 1;
+        }
+        let prefix = &text[..safe_cursor];
         if prefix.contains('\n') && find_at_prefix(prefix).is_none() {
             self.clear();
             return;
@@ -298,35 +302,11 @@ impl AutocompletePopup {
         {
             if !after_slash.contains(char::is_whitespace) {
                 let needle = after_slash.to_ascii_lowercase();
-                let mut scored: Vec<(i32, CompletionItem)> = commands
-                    .iter()
-                    .filter_map(|cmd| {
-                        let (score, idxs) = fuzzy_score(&cmd.name, &needle)?;
-                        // 偏移 +1 跳过前导 '/'
-                        let shifted = idxs.into_iter().map(|i| i + 1).collect();
-                        let hint = cmd
-                            .arg_hint
-                            .as_deref()
-                            .map_or_else(String::new, |h| format!(" {h}"));
-                        Some((
-                            score,
-                            CompletionItem {
-                                display: format!("/{}", cmd.name),
-                                replacement: format!("/{}", cmd.name),
-                                description: format!("{hint} {}", cmd.summary).trim().to_owned(),
-                                match_indices: shifted,
-                                append_space: cmd.arg_hint.is_some(),
-                            },
-                        ))
-                    })
-                    .collect();
-                scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.display.cmp(&b.1.display)));
-                self.items = scored.into_iter().take(60).map(|(_, it)| it).collect();
-                self.replace_range = (trimmed_start, prefix.len());
-                self.selected = 0;
-                self.scroll = 0;
-                self.visible = !self.items.is_empty();
-                self.navigated = false;
+                self.set_candidates(
+                    complete_slash_commands(commands, &needle),
+                    trimmed_start,
+                    prefix.len(),
+                );
                 return;
             }
 
@@ -337,50 +317,26 @@ impl AutocompletePopup {
                 let arg_start = prefix.len() - arg_part.len();
                 let candidates =
                     compute_arg_candidates(cmd_raw, arg_part, commands, models, sessions, files);
-                self.items = candidates;
-                self.replace_range = (arg_start, prefix.len());
-                self.selected = 0;
-                self.scroll = 0;
-                self.visible = !self.items.is_empty();
-                self.navigated = false;
+                self.set_candidates(candidates, arg_start, prefix.len());
                 return;
             }
         }
 
         if let Some((at_start, needle)) = find_at_prefix(prefix) {
-            let mut scored: Vec<(i32, CompletionItem)> = files
-                .files
-                .iter()
-                .filter_map(|path| {
-                    let (score, idxs) = fuzzy_score(path, needle)?;
-                    let shifted = idxs.into_iter().map(|i| i + 1).collect();
-                    Some((
-                        score,
-                        CompletionItem {
-                            display: format!("@{path}"),
-                            replacement: format!("@{path}"),
-                            description: if path.ends_with('/') {
-                                "dir".to_owned()
-                            } else {
-                                "file".to_owned()
-                            },
-                            match_indices: shifted,
-                            append_space: !path.ends_with('/'),
-                        },
-                    ))
-                })
-                .collect();
-            scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.display.cmp(&b.1.display)));
-            self.items = scored.into_iter().take(60).map(|(_, it)| it).collect();
-            self.replace_range = (at_start, prefix.len());
-            self.selected = 0;
-            self.scroll = 0;
-            self.visible = !self.items.is_empty();
-            self.navigated = false;
+            self.set_candidates(complete_at_files(files, needle), at_start, prefix.len());
             return;
         }
 
         self.clear();
+    }
+
+    fn set_candidates(&mut self, items: Vec<CompletionItem>, start: usize, end: usize) {
+        self.items = items;
+        self.replace_range = (start, end);
+        self.selected = 0;
+        self.scroll = 0;
+        self.visible = !self.items.is_empty();
+        self.navigated = false;
     }
 
     /// 浮窗当前所需显示行数（包含上下边框）。
@@ -400,7 +356,18 @@ impl AutocompletePopup {
         let box_w = usize::from(area.width);
         let inner_w = box_w.saturating_sub(4);
         let visible_rows = usize::from(area.height.saturating_sub(2)).min(self.items.len());
-        let title = format!(" completions ({}/{}) ", self.selected + 1, self.items.len());
+        let mut effective_scroll = self.scroll;
+        if visible_rows > 0 {
+            if self.selected < effective_scroll {
+                effective_scroll = self.selected;
+            } else if self.selected >= effective_scroll + visible_rows {
+                effective_scroll = self.selected + 1 - visible_rows;
+            }
+        }
+        let title = truncate_str_to_width(
+            &format!(" completions ({}/{}) ", self.selected + 1, self.items.len()),
+            box_w.saturating_sub(2),
+        );
         let fill = box_w
             .saturating_sub(2)
             .saturating_sub(display_width(&title));
@@ -413,7 +380,7 @@ impl AutocompletePopup {
         .render(Rect::new(area.x, area.y, area.width, 1), buf);
 
         for row in 0..visible_rows {
-            let idx = self.scroll + row;
+            let idx = effective_scroll + row;
             let Some(item) = self.items.get(idx) else {
                 break;
             };
@@ -477,6 +444,82 @@ impl AutocompletePopup {
         ))
         .render(Rect::new(area.x, bottom_y, area.width, 1), buf);
     }
+}
+
+fn complete_slash_commands(commands: &[SlashCommandItem], needle: &str) -> Vec<CompletionItem> {
+    let mut scored: Vec<(i32, CompletionItem)> = commands
+        .iter()
+        .filter_map(|cmd| {
+            let hint = cmd
+                .arg_hint
+                .as_deref()
+                .map_or_else(String::new, |h| format!(" {h}"));
+            let base_desc = format!("{hint} {}", cmd.summary).trim().to_owned();
+            if let Some((score, idxs)) = fuzzy_score(&cmd.name, needle) {
+                // 偏移 +1 跳过前导 '/'
+                let shifted = idxs.into_iter().map(|i| i + 1).collect();
+                return Some((
+                    score,
+                    CompletionItem {
+                        display: format!("/{}", cmd.name),
+                        replacement: format!("/{}", cmd.name),
+                        description: base_desc,
+                        match_indices: shifted,
+                        append_space: cmd.arg_hint.is_some(),
+                    },
+                ));
+            }
+            let (best_alias, alias_score) = cmd
+                .aliases
+                .iter()
+                .filter_map(|alias| fuzzy_score(alias, needle).map(|(s, _)| (alias, s)))
+                .max_by_key(|(_, s)| *s)?;
+            Some((
+                alias_score.saturating_sub(1),
+                CompletionItem {
+                    display: format!("/{}", cmd.name),
+                    replacement: format!("/{}", cmd.name),
+                    description: if base_desc.is_empty() {
+                        format!("alias /{best_alias}")
+                    } else {
+                        format!("(/{best_alias}) {base_desc}")
+                    },
+                    match_indices: Vec::new(),
+                    append_space: cmd.arg_hint.is_some(),
+                },
+            ))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.display.cmp(&b.1.display)));
+    scored.into_iter().take(60).map(|(_, it)| it).collect()
+}
+
+fn complete_at_files(files: &FileIndex, needle: &str) -> Vec<CompletionItem> {
+    let mut scored: Vec<(i32, CompletionItem)> = files
+        .files
+        .iter()
+        .filter_map(|path| {
+            let (score, idxs) = fuzzy_score(path, needle)?;
+            let shifted = idxs.into_iter().map(|i| i + 1).collect();
+            let replacement = if path.chars().any(char::is_whitespace) {
+                format!("@\"{path}\"")
+            } else {
+                format!("@{path}")
+            };
+            Some((
+                score,
+                CompletionItem {
+                    display: format!("@{path}"),
+                    replacement,
+                    description: if path.ends_with('/') { "dir" } else { "file" }.to_owned(),
+                    match_indices: shifted,
+                    append_space: !path.ends_with('/'),
+                },
+            ))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.display.cmp(&b.1.display)));
+    scored.into_iter().take(60).map(|(_, it)| it).collect()
 }
 
 fn find_at_prefix(before_cursor: &str) -> Option<(usize, &str)> {
@@ -828,7 +871,10 @@ impl ApprovalOverlayState {
         } else {
             " ".to_owned()
         };
-        let title = format!(" Approval Required{queue_badge}");
+        let title = truncate_str_to_width(
+            &format!(" Approval Required{queue_badge}"),
+            box_w.saturating_sub(2),
+        );
         let fill = box_w
             .saturating_sub(2)
             .saturating_sub(display_width(&title));
@@ -951,18 +997,39 @@ fn render_approval_options_row(
     theme: &ThemePalette,
     inner_w: usize,
 ) {
-    let options = [
+    let full_options = [
         ("[y] Once", true),
         ("[s] Session", true),
         ("[e] Auto-Edit", !read_only),
         ("[n] Deny  [r] Reason", true),
     ];
-    let mut opt_spans = vec![Span::styled("│ ", theme.warn)];
-    let mut used = 0usize;
+    let compact_options = [
+        ("[y]Once", true),
+        ("[s]Sess", true),
+        ("[e]Auto", !read_only),
+        ("[n]/[r]", true),
+    ];
+    let mini_options = [
+        ("[y]", true),
+        ("[s]", true),
+        ("[e]", !read_only),
+        ("[n]/[r]", true),
+    ];
+    let options_width = |opts: &[(&str, bool); 4], sep_w: usize| -> usize {
+        opts.iter().map(|(l, _)| display_width(l)).sum::<usize>() + sep_w * 3
+    };
+    let (options, sep) = if options_width(&full_options, 2) <= inner_w {
+        (full_options, "  ")
+    } else if options_width(&compact_options, 1) <= inner_w {
+        (compact_options, " ")
+    } else {
+        (mini_options, " ")
+    };
+
+    let mut inner_spans = Vec::new();
     for (idx, (label, enabled)) in options.iter().enumerate() {
         if idx > 0 {
-            opt_spans.push(Span::raw("  "));
-            used += 2;
+            inner_spans.push(Span::raw(sep));
         }
         let style = if !enabled {
             theme.dim
@@ -971,9 +1038,19 @@ fn render_approval_options_row(
         } else {
             theme.normal
         };
-        used += display_width(label);
-        opt_spans.push(Span::styled((*label).to_owned(), style));
+        inner_spans.push(Span::styled((*label).to_owned(), style));
     }
+    let inner_line = truncate_line_to_width(
+        &Line::from(inner_spans),
+        u16::try_from(inner_w).unwrap_or(u16::MAX),
+    );
+    let used: usize = inner_line
+        .spans
+        .iter()
+        .map(|s| display_width(s.content.as_ref()))
+        .sum();
+    let mut opt_spans = vec![Span::styled("│ ", theme.warn)];
+    opt_spans.extend(inner_line.spans);
     let pad = inner_w.saturating_sub(used);
     if pad > 0 {
         opt_spans.push(Span::raw(" ".repeat(pad)));
@@ -1241,7 +1318,10 @@ fn render_picker_chrome<T>(
     inner_w: usize,
     footer_hint: &str,
 ) -> (u16, u16) {
-    let title = format!(" {} ({}) ", picker.title, picker.filtered.len());
+    let title = truncate_str_to_width(
+        &format!(" {} ({}) ", picker.title, picker.filtered.len()),
+        box_w.saturating_sub(2),
+    );
     let fill = box_w
         .saturating_sub(2)
         .saturating_sub(display_width(&title));
@@ -1372,8 +1452,10 @@ pub fn render_help_overlay(
     }
     let box_w = usize::from(area.width);
     let inner_w = box_w.saturating_sub(4);
-    let title = " Keyboard Shortcuts & Commands ";
-    let fill = box_w.saturating_sub(2).saturating_sub(display_width(title));
+    let title = truncate_str_to_width(" Keyboard Shortcuts & Commands ", box_w.saturating_sub(2));
+    let fill = box_w
+        .saturating_sub(2)
+        .saturating_sub(display_width(&title));
     Line::from(vec![
         Span::styled("╭", theme.border_focus),
         Span::styled(title, theme.brand),
@@ -1432,8 +1514,8 @@ pub fn render_help_overlay(
     }
 
     let bottom_y = area.y.saturating_add(area.height.saturating_sub(1));
-    let hint = " ↑/↓ scroll · Esc close ";
-    let b_fill = box_w.saturating_sub(2).saturating_sub(display_width(hint));
+    let hint = truncate_str_to_width(" ↑/↓ scroll · Esc close ", box_w.saturating_sub(2));
+    let b_fill = box_w.saturating_sub(2).saturating_sub(display_width(&hint));
     Line::from(vec![
         Span::styled("╰", theme.border_focus),
         Span::styled(hint, theme.dim),
@@ -2035,5 +2117,118 @@ mod tests {
         }
         assert!(unwrapped.contains("beta_unique_hit"));
         assert_eq!(unwrapped.matches("alpha_long_token_").count(), 5);
+    }
+
+    #[test]
+    fn autocomplete_matches_aliases_quotes_spaces_and_scrolls_short_terminal() {
+        let theme = ThemePalette::adaptive(false);
+        let cmds = vec![
+            SlashCommandItem {
+                name: "rewind".to_owned(),
+                aliases: vec!["undo".to_owned()],
+                category: "Session".to_owned(),
+                arg_hint: None,
+                summary: "Rewind to a checkpoint".to_owned(),
+                completer: SlashCompleterKind::None,
+            },
+            SlashCommandItem {
+                name: "cmd1".to_owned(),
+                aliases: Vec::new(),
+                category: "Cat".to_owned(),
+                arg_hint: None,
+                summary: "one".to_owned(),
+                completer: SlashCompleterKind::None,
+            },
+            SlashCommandItem {
+                name: "cmd2".to_owned(),
+                aliases: Vec::new(),
+                category: "Cat".to_owned(),
+                arg_hint: None,
+                summary: "two".to_owned(),
+                completer: SlashCompleterKind::None,
+            },
+            SlashCommandItem {
+                name: "cmd3".to_owned(),
+                aliases: Vec::new(),
+                category: "Cat".to_owned(),
+                arg_hint: None,
+                summary: "three".to_owned(),
+                completer: SlashCompleterKind::None,
+            },
+            SlashCommandItem {
+                name: "cmd4".to_owned(),
+                aliases: Vec::new(),
+                category: "Cat".to_owned(),
+                arg_hint: None,
+                summary: "four".to_owned(),
+                completer: SlashCompleterKind::None,
+            },
+            SlashCommandItem {
+                name: "cmd5".to_owned(),
+                aliases: Vec::new(),
+                category: "Cat".to_owned(),
+                arg_hint: None,
+                summary: "five".to_owned(),
+                completer: SlashCompleterKind::None,
+            },
+        ];
+        let files = FileIndex {
+            files: vec!["docs/my spec.md".to_owned()],
+            ready: true,
+        };
+
+        let mut popup = AutocompletePopup::default();
+        // 别名匹配：/und -> /rewind
+        popup.recompute("/und", 4, &cmds, &[], &[], &files);
+        let first = popup.current().expect("alias candidate");
+        assert_eq!(first.replacement, "/rewind");
+        assert!(first.description.contains("/undo"));
+
+        // 带空格路径用 @"..." 包裹
+        popup.recompute("@spec", 5, &cmds, &[], &[], &files);
+        let file_hit = popup.current().expect("file candidate");
+        assert_eq!(file_hit.display, "@docs/my spec.md");
+        assert_eq!(file_hit.replacement, "@\"docs/my spec.md\"");
+
+        // 落在 UTF-8 多字节字符中间的 cursor 不 panic
+        popup.recompute("中文测试", 2, &cmds, &[], &[], &files);
+        assert!(!popup.visible);
+
+        // 矮终端下滚动渲染（visible_rows = 3, selected = 5）
+        popup.recompute("/", 1, &cmds, &[], &[], &files);
+        for _ in 0..5 {
+            popup.select_next();
+        }
+        let area = Rect::new(0, 0, 40, 5);
+        let mut buf = Buffer::empty(area);
+        popup.render(area, &mut buf, &theme);
+        assert_eq!(buf.cell((39, 0)).unwrap().symbol(), "╮");
+        let rows: String = (1..4)
+            .map(|y| {
+                (0..40)
+                    .map(|x| buf.cell((x, y)).unwrap().symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        assert!(rows.contains("/rewind"));
+
+        // 50 列窄屏渲染审批弹窗右边框完整且不溢出
+        let mut app = ApprovalOverlayState::default();
+        app.push(PendingApproval {
+            turn_id: TurnId::new(),
+            call_id: ToolCallId::new("c_narrow").unwrap(),
+            tool_name: "shell_exec".to_owned(),
+            input: serde_json::json!({"command": "echo ok"}),
+            capability: CapabilityKind::ProcessExec,
+            reason: "allow shell".to_owned(),
+        });
+        let app_area = Rect::new(0, 0, 50, 9);
+        let mut app_buf = Buffer::empty(app_area);
+        app.render(app_area, &mut app_buf, &theme, false);
+        assert_eq!(app_buf.cell((49, 0)).unwrap().symbol(), "╮");
+        assert_eq!(app_buf.cell((49, 8)).unwrap().symbol(), "╯");
+        for y in 1..8 {
+            assert_eq!(app_buf.cell((49, y)).unwrap().symbol(), "│");
+        }
     }
 }

@@ -4,7 +4,7 @@ use std::io::{self, Stdout};
 use std::path::Path;
 use std::time::Duration;
 
-use crossterm::event::{Event as CrosstermEvent, EventStream};
+use crossterm::event::{Event as CrosstermEvent, EventStream, KeyEventKind};
 use futures::StreamExt;
 use medal_core::{SessionSnapshot, SessionStore, ThinkingConfig};
 use medal_protocol::{AgentEvent, ApprovalDecision, EntryId, PolicyMode, SessionId};
@@ -175,7 +175,7 @@ pub async fn run_tui_session(
     let terminal = InlineTerminal::new(CrosstermSurface::new(io::stdout())).map_err(map_tui_err)?;
     let ctrl = SessionController::new(wired, cfg.clone(), global_cfg, project_cfg, catalog);
     let snap = ctrl.wired.handle.snapshot().await?;
-    let init_w = terminal.viewport_area().width;
+    let init_w = current_terminal_width(&terminal);
 
     let mut state = TuiState::new(
         build_tui_config(&ctrl),
@@ -209,22 +209,24 @@ pub async fn run_tui_session(
         history_path,
     });
 
-    if let Some(first) = initial_prompt
-        && !first.trim().is_empty()
-    {
-        dispatch_actions(vec![TuiAction::SubmitPrompt(first)], &mut ctx).await?;
+    let loop_res: Result<(), CliError> = async {
+        if let Some(first) = initial_prompt
+            && !first.trim().is_empty()
+        {
+            dispatch_actions(vec![TuiAction::SubmitPrompt(first)], &mut ctx).await?;
+        }
+
+        render_current_frame(&mut ctx.terminal, &mut ctx.state)?;
+        run_event_loop(&mut ctx, &mut file_rx).await
     }
-
-    render_current_frame(&mut ctx.terminal, &mut ctx.state)?;
-
-    let loop_res = run_event_loop(&mut ctx, &mut file_rx).await;
+    .await;
 
     let _ = ctx
         .restore_guard
         .restore(
             &mut ctx.ctrl,
             &mut ctx.state,
-            ctx.terminal.viewport_area().width,
+            current_terminal_width(&ctx.terminal),
         )
         .await;
     if !ctx.ctrl.cfg.ephemeral {
@@ -251,6 +253,7 @@ async fn run_event_loop(
     let mut event_stream = EventStream::new();
     let mut ticker = tokio::time::interval(Duration::from_millis(80));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut file_rx_open = true;
 
     loop {
         let animate = ctx.state.needs_animation_tick();
@@ -258,8 +261,12 @@ async fn run_event_loop(
             maybe_ct = event_stream.next() => {
                 match maybe_ct {
                     Some(Ok(ct_evt)) => {
-                        if handle_crossterm_event(ct_evt, ctx).await? {
+                        let (should_quit, needs_redraw) = handle_crossterm_event(ct_evt, ctx).await?;
+                        if should_quit {
                             break;
+                        }
+                        if !needs_redraw {
+                            continue;
                         }
                     }
                     Some(Err(err)) => return Err(CliError::Io(err)),
@@ -274,10 +281,13 @@ async fn run_event_loop(
                     break;
                 }
             }
-            maybe_files = file_rx.recv() => {
+            maybe_files = file_rx.recv(), if file_rx_open => {
                 if let Some(files) = maybe_files {
-                    let w = ctx.terminal.viewport_area().width;
+                    let w = current_terminal_width(&ctx.terminal);
                     ctx.state.apply_tui_event(TuiEvent::FileIndexReady(files), w);
+                } else {
+                    file_rx_open = false;
+                    continue;
                 }
             }
             _ = ticker.tick(), if animate => {
@@ -293,27 +303,28 @@ async fn run_event_loop(
 async fn handle_crossterm_event(
     event: CrosstermEvent,
     ctx: &mut BridgeCtx,
-) -> Result<bool, CliError> {
+) -> Result<(bool, bool), CliError> {
     let size = ctx.terminal.surface().size().map_err(map_tui_err)?;
     match event {
-        CrosstermEvent::Key(key) => {
+        CrosstermEvent::Key(key) if key.kind != KeyEventKind::Release => {
             let actions = ctx.state.handle_key(key, size.width, size.height);
-            dispatch_actions(actions, ctx).await
+            let quit = dispatch_actions(actions, ctx).await?;
+            Ok((quit, true))
         }
         CrosstermEvent::Paste(text) => {
             ctx.state.handle_paste(&text);
-            Ok(false)
+            Ok((false, true))
         }
         CrosstermEvent::Resize(_, _) => {
             ctx.terminal.invalidate();
-            Ok(false)
+            Ok((false, true))
         }
-        _ => Ok(false),
+        _ => Ok((false, false)),
     }
 }
 
 async fn handle_agent_event(event: AgentEvent, ctx: &mut BridgeCtx) -> Result<bool, CliError> {
-    let width = ctx.terminal.viewport_area().width;
+    let width = current_terminal_width(&ctx.terminal);
     let should_refresh_snap = matches!(
         event,
         AgentEvent::TurnCompleted { .. }
@@ -363,7 +374,7 @@ async fn handle_agent_event(event: AgentEvent, ctx: &mut BridgeCtx) -> Result<bo
 }
 
 async fn dispatch_actions(actions: Vec<TuiAction>, ctx: &mut BridgeCtx) -> Result<bool, CliError> {
-    let width = ctx.terminal.viewport_area().width;
+    let width = current_terminal_width(&ctx.terminal);
     for action in actions {
         match action {
             TuiAction::Quit => return Ok(true),
@@ -429,7 +440,7 @@ async fn request_policy_mode_async(
     target: PolicyMode,
     ctx: &mut BridgeCtx,
 ) -> Result<(), CliError> {
-    let width = ctx.terminal.viewport_area().width;
+    let width = current_terminal_width(&ctx.terminal);
     if ctx.ctrl.cfg.read_only && target != PolicyMode::Plan {
         ctx.state.apply_tui_event(
             TuiEvent::Notice {
@@ -445,7 +456,17 @@ async fn request_policy_mode_async(
 }
 
 async fn handle_local_shell(command: &str, ctx: &mut BridgeCtx) -> Result<(), CliError> {
-    let width = ctx.terminal.viewport_area().width;
+    let width = current_terminal_width(&ctx.terminal);
+    if command.trim().is_empty() {
+        ctx.state.apply_tui_event(
+            TuiEvent::Notice {
+                text: "usage: !<shell command> (for example !git status)".to_owned(),
+                is_error: true,
+            },
+            width,
+        );
+        return Ok(());
+    }
     if ctx.ctrl.cfg.read_only {
         ctx.state.apply_tui_event(
             TuiEvent::Notice {
@@ -475,12 +496,12 @@ async fn handle_local_shell(command: &str, ctx: &mut BridgeCtx) -> Result<(), Cl
             exit_code,
             notice,
         },
-        ctx.terminal.viewport_area().width,
+        current_terminal_width(&ctx.terminal),
     );
     let branch = current_git_branch(&ctx.ctrl.cfg.workspace_root);
     ctx.state.apply_tui_event(
         TuiEvent::GitBranchUpdated(branch),
-        ctx.terminal.viewport_area().width,
+        current_terminal_width(&ctx.terminal),
     );
     Ok(())
 }
@@ -507,7 +528,7 @@ async fn handle_slash_command(
     args: &str,
     ctx: &mut BridgeCtx,
 ) -> Result<bool, CliError> {
-    let width = ctx.terminal.viewport_area().width;
+    let width = current_terminal_width(&ctx.terminal);
     let trimmed = args.trim();
 
     if matches!(name, "model" | "m") && trimmed.is_empty() {
@@ -607,7 +628,7 @@ async fn sync_state_after_slash_continue(
     sink_actions: Vec<TuiAction>,
     ctx: &mut BridgeCtx,
 ) -> Result<bool, CliError> {
-    let width = ctx.terminal.viewport_area().width;
+    let width = current_terminal_width(&ctx.terminal);
     if ctx.ctrl.session_generation == prev_gen {
         if ctx.ctrl.wired.head_entry_id != prev_head {
             sync_transcript_from_branch(ctx).await?;
@@ -645,7 +666,7 @@ async fn submit_user_prompt(
     temporary_model: Option<&str>,
     ctx: &mut BridgeCtx,
 ) -> Result<(), CliError> {
-    let width = ctx.terminal.viewport_area().width;
+    let width = current_terminal_width(&ctx.terminal);
     let prompt = if let Some(lbl) = label {
         ctx.state.apply_tui_event(
             TuiEvent::Notice {
@@ -729,7 +750,7 @@ async fn submit_user_prompt(
 }
 
 async fn open_session_picker(ctx: &mut BridgeCtx) -> Result<(), CliError> {
-    let width = ctx.terminal.viewport_area().width;
+    let width = current_terminal_width(&ctx.terminal);
     if ctx.ctrl.cfg.ephemeral {
         ctx.state.apply_tui_event(
             TuiEvent::Notice {
@@ -761,7 +782,7 @@ async fn open_session_picker(ctx: &mut BridgeCtx) -> Result<(), CliError> {
 }
 
 async fn switch_model_live(spec: &str, ctx: &mut BridgeCtx) -> Result<(), CliError> {
-    let width = ctx.terminal.viewport_area().width;
+    let width = current_terminal_width(&ctx.terminal);
     let mut sink = TuiCommandSink::new(ctx.ctrl.cfg.catalog_entry.pricing, "model", false);
     if let Err(err) = ctx.ctrl.switch_model(spec, &mut sink).await {
         let _ = sink.write_notice(&err.to_string());
@@ -786,7 +807,7 @@ async fn switch_session_live(
     fork_entry: Option<EntryId>,
     ctx: &mut BridgeCtx,
 ) -> Result<(), CliError> {
-    let width = ctx.terminal.viewport_area().width;
+    let width = current_terminal_width(&ctx.terminal);
     let mut sink = TuiCommandSink::new(ctx.ctrl.cfg.catalog_entry.pricing, "resume", false);
     if let Err(err) = ctx
         .ctrl
@@ -813,7 +834,7 @@ async fn fork_to_entry_live(entry_id: EntryId, ctx: &mut BridgeCtx) -> Result<()
 }
 
 async fn sync_transcript_from_branch(ctx: &mut BridgeCtx) -> Result<(), CliError> {
-    let width = ctx.terminal.viewport_area().width;
+    let width = current_terminal_width(&ctx.terminal);
     let entries = ctx.ctrl.wired.handle.active_branch().await?;
     let hydrated = hydrate_from_entries(&entries, ctx.ctrl.cfg.catalog_entry.pricing);
     ctx.state
@@ -822,7 +843,7 @@ async fn sync_transcript_from_branch(ctx: &mut BridgeCtx) -> Result<(), CliError
 }
 
 async fn sync_after_session_reset(ctx: &mut BridgeCtx) -> Result<(), CliError> {
-    let width = ctx.terminal.viewport_area().width;
+    let width = current_terminal_width(&ctx.terminal);
     let snap = ctx.ctrl.wired.handle.snapshot().await?;
     let info = build_session_info(&ctx.ctrl, &snap);
     let banner = BannerInfo {
@@ -882,6 +903,13 @@ fn flush_sink_to_state(
         state.apply_tui_event(te, width);
     }
     actions
+}
+
+fn current_terminal_width(terminal: &InlineTerminal<CrosstermSurface<Stdout>>) -> u16 {
+    terminal
+        .surface()
+        .size()
+        .map_or(terminal.viewport_area().width, |s| s.width)
 }
 
 fn render_current_frame(

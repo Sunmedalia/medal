@@ -262,12 +262,15 @@ pub fn render_banner(
 ) -> Vec<ratatui::text::Line<'static>> {
     use ratatui::text::{Line, Span};
 
-    let box_w = usize::from(width.clamp(40, 86));
+    let box_w = usize::from(width.clamp(16, 86));
     let inner_w = box_w.saturating_sub(4);
-    let title = format!("─ medal v{} ", info.version);
+    let title = truncate_str_to_width(
+        &format!("─ medal v{} ", info.version),
+        box_w.saturating_sub(2),
+    );
     let top_fill = box_w
         .saturating_sub(2)
-        .saturating_sub(title.chars().count());
+        .saturating_sub(crate::wrap::display_width(&title));
     let mut lines = Vec::new();
     lines.push(Line::from(vec![
         Span::styled("╭", theme.border_focus),
@@ -565,13 +568,8 @@ fn render_tool_execution(
         let shown = lines.len().min(limit);
         for (idx, line) in lines.iter().take(shown).enumerate() {
             let pfx = if idx == 0 { "  ⎿ " } else { "    " };
-            let style = if expand_details {
-                theme.dim
-            } else {
-                err_or_dim
-            };
             out.extend(wrap_line(
-                &Line::from(Span::styled((*line).to_owned(), style)),
+                &Line::from(Span::styled((*line).to_owned(), err_or_dim)),
                 width,
                 Some(Span::styled(pfx, theme.dim)),
                 Some(&cont),
@@ -911,11 +909,32 @@ fn hydrate_tool_results(
         let header_summary = format_tool_header(&tool_name, input.as_ref());
         let mut full = String::new();
         for out_blk in content {
-            if let medal_protocol::ToolOutputBlock::Text { text } = out_blk {
-                if !full.is_empty() {
-                    full.push('\n');
+            match out_blk {
+                medal_protocol::ToolOutputBlock::Text { text } => {
+                    if !full.is_empty() {
+                        full.push('\n');
+                    }
+                    full.push_str(text);
                 }
-                full.push_str(text);
+                medal_protocol::ToolOutputBlock::TruncatedNotice {
+                    original_bytes,
+                    kept_bytes,
+                    spill_path,
+                } => {
+                    if !full.is_empty() {
+                        full.push('\n');
+                    }
+                    let notice = match spill_path {
+                        Some(path) => format!(
+                            "[truncated: kept {kept_bytes} of {original_bytes} bytes; full output saved to {path}]"
+                        ),
+                        None => {
+                            format!("[truncated: kept {kept_bytes} of {original_bytes} bytes]")
+                        }
+                    };
+                    full.push_str(&notice);
+                }
+                _ => {}
             }
         }
         let preview = full.lines().next().unwrap_or("").to_owned();
@@ -996,6 +1015,87 @@ mod tests {
         assert!(matches!(
             &hydrated[1],
             TranscriptEntry::ToolExecution { header_summary, .. } if header_summary == "Read(src/main.rs)"
+        ));
+    }
+
+    #[test]
+    fn narrow_banner_expanded_error_tool_and_truncated_notice_work() {
+        let theme = ThemePalette::adaptive(true);
+        let banner = BannerInfo {
+            version: "0.1.0".to_owned(),
+            model_id: "claude-sonnet-5-6".to_owned(),
+            protocol: WireProtocol::AnthropicMessages,
+            thinking: ThinkingMode::Disabled,
+            effort: None,
+            policy_mode: PolicyMode::Standard,
+            sandbox_enabled: true,
+            workspace: "/tmp/very/long/workspace/path".to_owned(),
+            git_branch: Some("feat/rich-tui".to_owned()),
+            session_id: SessionId::new(),
+            memory_count: 1,
+            custom_command_count: 2,
+        };
+        let rendered = render_banner(&banner, 30, &theme);
+        for line in rendered.iter().filter(|l| !l.spans.is_empty()) {
+            assert_eq!(line.width(), 30);
+        }
+
+        let failed_entry = TranscriptEntry::ToolExecution {
+            call_id: "c_err".to_owned(),
+            tool_name: "shell_exec".to_owned(),
+            header_summary: "Bash(false)".to_owned(),
+            input: Some(json!({"command": "false"})),
+            output_preview: "fatal error line".to_owned(),
+            full_output: Some("fatal error line\nmore details".to_owned()),
+            is_error: true,
+            duration_ms: 120,
+        };
+        let expanded_lines = render_entry_inspector(&failed_entry, 80, &theme, true);
+        let first_body = &expanded_lines[1];
+        assert_eq!(first_body.spans[1].style.fg, theme.error.fg);
+
+        let tid = TurnId::new();
+        let cid = ToolCallId::new("c_trunc").unwrap();
+        let e1 = SessionEntry::new(
+            None,
+            1,
+            EntryPayload::AssistantMessage {
+                turn_id: tid,
+                content: vec![ContentBlock::ToolUse {
+                    id: cid.clone(),
+                    name: "shell_exec".to_owned(),
+                    input: json!({"command": "cat huge.log"}),
+                }],
+                usage: TokenUsage::default(),
+                stop_reason: StopReason::ToolUse,
+            },
+        );
+        let e2 = SessionEntry::new(
+            Some(e1.id),
+            2,
+            EntryPayload::ToolResults {
+                turn_id: tid,
+                results: vec![ContentBlock::ToolResult {
+                    tool_use_id: cid,
+                    content: vec![
+                        medal_protocol::ToolOutputBlock::text("head line"),
+                        medal_protocol::ToolOutputBlock::TruncatedNotice {
+                            original_bytes: 10_000,
+                            kept_bytes: 512,
+                            spill_path: Some("/tmp/spill.log".to_owned()),
+                        },
+                    ],
+                    is_error: false,
+                }],
+            },
+        );
+        let hydrated = hydrate_from_entries(&[e1, e2], None);
+        assert_eq!(hydrated.len(), 1);
+        assert!(matches!(
+            &hydrated[0],
+            TranscriptEntry::ToolExecution { full_output: Some(full), .. }
+                if full.contains("head line")
+                    && full.contains("[truncated: kept 512 of 10000 bytes; full output saved to /tmp/spill.log]")
         ));
     }
 }
