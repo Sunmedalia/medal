@@ -230,12 +230,12 @@ pub fn sha256_hex(data: &[u8]) -> String {
     }
     padded.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in padded.chunks_exact(64) {
+    let (blocks, _) = padded.as_chunks::<64>();
+    for chunk in blocks {
         let mut schedule = [0_u32; 64];
-        for (idx, word_bytes) in chunk.chunks_exact(4).enumerate() {
-            if let Ok(arr) = <[u8; 4]>::try_from(word_bytes) {
-                schedule[idx] = u32::from_be_bytes(arr);
-            }
+        let (words, _) = chunk.as_chunks::<4>();
+        for (idx, word_bytes) in words.iter().enumerate() {
+            schedule[idx] = u32::from_be_bytes(*word_bytes);
         }
         for i in 16..64 {
             let sigma0 = schedule[i - 15].rotate_right(7)
