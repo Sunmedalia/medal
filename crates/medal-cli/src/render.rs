@@ -221,13 +221,14 @@ impl<W: Write> TerminalRenderer<W> {
 
         writeln!(
             self.out,
-            "{} {} {}% ({} / {} window, compact_at={})",
+            "{} {} {}% ({} / {} window, compact_at={}, {})",
             self.theme.bold("Context budget"),
             self.theme.cyan(&bar),
             breakdown.utilization_percent,
             breakdown.total_estimated_tokens,
             breakdown.context_window,
-            breakdown.compaction_trigger_tokens
+            breakdown.compaction_trigger_tokens,
+            breakdown.estimate_source.label()
         )?;
         writeln!(
             self.out,
@@ -275,6 +276,7 @@ impl<W: Write> TerminalRenderer<W> {
             | AgentEvent::ToolFinished { .. }
             | AgentEvent::ApprovalRequested { .. } => self.render_tool_event(event)?,
             AgentEvent::ContextCompacted { .. }
+            | AgentEvent::ContextPruned { .. }
             | AgentEvent::PolicyModeChanged { .. }
             | AgentEvent::ThinkingChanged { .. }
             | AgentEvent::ModelChanged { .. }
@@ -312,6 +314,14 @@ impl<W: Write> TerminalRenderer<W> {
                 estimated_tokens,
                 ..
             } => format!("[compacted checkpoint {checkpoint_id}, ~{estimated_tokens} tokens]"),
+            AgentEvent::ContextPruned {
+                pruned_count,
+                saved_bytes,
+                ..
+            } => format!(
+                "[pruned {pruned_count} stale tool output(s), ~{} KB freed]",
+                saved_bytes / 1024
+            ),
             AgentEvent::PolicyModeChanged { previous, current } => format!(
                 "[policy mode: {} -> {}]",
                 format_policy_mode(*previous),

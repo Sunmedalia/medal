@@ -1336,6 +1336,18 @@ impl TuiState {
                     width,
                 );
             }
+            AgentEvent::ContextPruned {
+                pruned_count,
+                saved_bytes,
+                ..
+            } => {
+                let kb = saved_bytes / 1024;
+                self.push_notice(
+                    format!("pruned {pruned_count} stale tool output(s) (~{kb} KB freed)"),
+                    false,
+                    width,
+                );
+            }
             AgentEvent::PolicyModeChanged { previous, current } => {
                 self.session.policy_mode = current;
                 self.push_notice(

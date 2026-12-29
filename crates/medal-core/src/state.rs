@@ -9,7 +9,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use medal_protocol::{ContentBlock, EntryId, EntryPayload, SessionEntry, SessionId, TokenUsage};
+use medal_protocol::{
+    ContentBlock, EntryId, EntryPayload, SessionEntry, SessionId, ThinkingConfig, TokenUsage,
+};
 
 use crate::error::StateError;
 
@@ -44,9 +46,11 @@ pub struct SessionState {
     system_prompt: Option<String>,
     /// 创建该会话时绑定的工作区根目录。
     workspace_root: Option<String>,
-    /// 通过 `SessionRenamed` 显式设置的会话标题。
+    /// 通过 `SessionRenamed` 显式设置的会话标题（由当前活跃分支推导）。
     title: Option<String>,
-    /// 本会话全部分支累计消耗的 Token 统计。
+    /// 最近一次通过 `ThinkingChanged` 设置的思考配置（由当前活跃分支推导）。
+    thinking: Option<ThinkingConfig>,
+    /// 本会话全部分支累计消耗的 Token 统计（包含压缩开销）。
     cumulative_usage: TokenUsage,
 }
 
@@ -62,6 +66,7 @@ impl SessionState {
             system_prompt: None,
             workspace_root: None,
             title: None,
+            thinking: None,
             cumulative_usage: TokenUsage::default(),
         }
     }
@@ -103,12 +108,17 @@ impl SessionState {
         self.workspace_root.as_deref()
     }
 
-    /// 返回最近一次通过 `SessionRenamed` 设置的会话标题（如有）。
+    /// 返回最近一次通过 `SessionRenamed` 设置的活跃分支会话标题（如有）。
     pub fn title(&self) -> Option<&str> {
         self.title.as_deref()
     }
 
-    /// 返回会话累计 Token 消耗。
+    /// 返回当前活跃分支最新持久化的思考配置（如有）。
+    pub const fn thinking(&self) -> Option<&ThinkingConfig> {
+        self.thinking.as_ref()
+    }
+
+    /// 返回会话累计 Token 消耗（含全部分支及上下文压缩消耗）。
     pub const fn cumulative_usage(&self) -> TokenUsage {
         self.cumulative_usage
     }
@@ -161,6 +171,17 @@ impl SessionState {
             });
         }
 
+        // 若为分支切换审计节点，先校验目标节点存在，确保原子不变量
+        let branch_switch_target = match &entry.payload {
+            EntryPayload::BranchSwitched { target_entry_id } => {
+                if !self.entries.contains_key(target_entry_id) {
+                    return Err(StateError::UnknownEntry(*target_entry_id));
+                }
+                Some(*target_entry_id)
+            }
+            _ => None,
+        };
+
         match &entry.payload {
             EntryPayload::SessionCreated {
                 model,
@@ -177,20 +198,34 @@ impl SessionState {
             EntryPayload::SessionRenamed { title } => {
                 self.title = Some(title.clone());
             }
-            EntryPayload::AssistantMessage { usage, .. } => {
+            EntryPayload::ThinkingChanged { thinking } => {
+                self.thinking = Some(thinking.clone());
+            }
+            EntryPayload::AssistantMessage { usage, .. }
+            | EntryPayload::CompactionCheckpoint { usage, .. } => {
                 self.cumulative_usage.accumulate(usage);
             }
             _ => {}
         }
 
+        let jumped_branch = self.head.is_some() && entry.parent_id != self.head;
         let id = entry.id;
         self.entries.insert(id, entry);
         self.order.push(id);
-        self.head = Some(id);
+        if let Some(target_id) = branch_switch_target {
+            self.head = Some(target_id);
+            self.recompute_active_branch_metadata();
+        } else {
+            self.head = Some(id);
+            if jumped_branch {
+                // 兼容旧版无 BranchSwitched 节点的分叉日志：头指针跳转分支时同步重算活跃分支元数据
+                self.recompute_active_branch_metadata();
+            }
+        }
         Ok(())
     }
 
-    /// 非破坏式分叉：将活跃分支指针 `head` 拨回到任意历史节点。
+    /// 非破坏式分叉：将活跃分支指针 `head` 拨回到任意历史节点，并按新活跃分支重算元数据。
     ///
     /// 后续新写入的节点会自动以 `state.head()` 作为 `parent_id`，从而从 `target_entry_id`
     /// 生长出一条新分支，原有分支的历史数据分毫不损。
@@ -199,7 +234,42 @@ impl SessionState {
             return Err(StateError::UnknownEntry(target_entry_id));
         }
         self.head = Some(target_entry_id);
+        self.recompute_active_branch_metadata();
         Ok(())
+    }
+
+    /// 沿当前活跃分支重算 `model` / `title` / `thinking`，避免废弃分叉分支污染活跃元数据。
+    fn recompute_active_branch_metadata(&mut self) {
+        let Ok(branch) = self.active_branch() else {
+            return;
+        };
+        let mut model = None;
+        let mut title = None;
+        let mut thinking = None;
+        for entry in branch {
+            match &entry.payload {
+                EntryPayload::SessionCreated {
+                    model: root_model, ..
+                } => {
+                    model = Some(root_model.clone());
+                }
+                EntryPayload::ModelChanged { current, .. } => {
+                    model = Some(current.clone());
+                }
+                EntryPayload::SessionRenamed { title: next_title } => {
+                    title = Some(next_title.clone());
+                }
+                EntryPayload::ThinkingChanged {
+                    thinking: next_thinking,
+                } => {
+                    thinking = Some(next_thinking.clone());
+                }
+                _ => {}
+            }
+        }
+        self.model = model;
+        self.title = title;
+        self.thinking = thinking;
     }
 
     /// 沿 `head -> parent_id -> root` 回溯并反序，返回当前活跃分支从根到 `HEAD` 的正序路径。
@@ -476,5 +546,117 @@ mod tests {
         assert_eq!(points[0].preview, "first prompt");
         assert_eq!(points[1].turn_index, 2);
         assert_eq!(points[1].parent_entry_id, Some(model_changed.id));
+    }
+
+    #[test]
+    fn branch_switched_persists_head_and_isolates_active_branch_metadata() {
+        let mut state = SessionState::new(SessionId::new());
+        let root = mk_entry(
+            None,
+            100,
+            EntryPayload::SessionCreated {
+                model: "claude-sonnet-5-6".to_owned(),
+                system_prompt: "sys".to_owned(),
+                workspace_root: None,
+            },
+        );
+        let rename_a = mk_entry(
+            Some(root.id),
+            200,
+            EntryPayload::SessionRenamed {
+                title: "abandoned branch title".to_owned(),
+            },
+        );
+        let model_a = mk_entry(
+            Some(rename_a.id),
+            210,
+            EntryPayload::ModelChanged {
+                previous: "claude-sonnet-5-6".to_owned(),
+                current: "gpt-6.3-astra".to_owned(),
+            },
+        );
+        let thinking_a = mk_entry(
+            Some(model_a.id),
+            220,
+            EntryPayload::ThinkingChanged {
+                thinking: ThinkingConfig::adaptive(medal_protocol::ReasoningEffort::High),
+            },
+        );
+        let switched = mk_entry(
+            Some(root.id),
+            300,
+            EntryPayload::BranchSwitched {
+                target_entry_id: root.id,
+            },
+        );
+
+        for e in [&root, &rename_a, &model_a, &thinking_a, &switched] {
+            state.apply(e.clone()).unwrap();
+        }
+
+        // BranchSwitched 后 head 精准指向 root，且不再受废弃分支的 model/title/thinking 污染
+        assert_eq!(state.head(), Some(root.id));
+        assert_eq!(state.model(), Some("claude-sonnet-5-6"));
+        assert_eq!(state.title(), None);
+        assert_eq!(state.thinking(), None);
+        let active_ids: Vec<EntryId> = state
+            .active_branch()
+            .unwrap()
+            .into_iter()
+            .map(|e| e.id)
+            .collect();
+        assert_eq!(active_ids, vec![root.id]);
+    }
+
+    #[test]
+    fn legacy_fork_without_branch_switched_recomputes_active_branch_metadata() {
+        let root = mk_entry(
+            None,
+            100,
+            EntryPayload::SessionCreated {
+                model: "claude-sonnet-5-6".to_owned(),
+                system_prompt: "sys".to_owned(),
+                workspace_root: None,
+            },
+        );
+        let rename_a = mk_entry(
+            Some(root.id),
+            200,
+            EntryPayload::SessionRenamed {
+                title: "abandoned branch A".to_owned(),
+            },
+        );
+        let model_a = mk_entry(
+            Some(rename_a.id),
+            210,
+            EntryPayload::ModelChanged {
+                previous: "claude-sonnet-5-6".to_owned(),
+                current: "gpt-6.3-astra".to_owned(),
+            },
+        );
+        let thinking_a = mk_entry(
+            Some(model_a.id),
+            220,
+            EntryPayload::ThinkingChanged {
+                thinking: ThinkingConfig::adaptive(medal_protocol::ReasoningEffort::Max),
+            },
+        );
+        // 旧版分叉日志：无 BranchSwitched 节点，分支 B 直接把 parent_id 指回 root
+        let user_b = mk_entry(
+            Some(root.id),
+            300,
+            EntryPayload::UserMessage {
+                content: vec![ContentBlock::text("branch B")],
+            },
+        );
+
+        let rebuilt = SessionState::from_entries(
+            SessionId::new(),
+            vec![root, rename_a, model_a, thinking_a, user_b],
+        )
+        .unwrap();
+        assert_eq!(rebuilt.model(), Some("claude-sonnet-5-6"));
+        assert_eq!(rebuilt.title(), None);
+        assert_eq!(rebuilt.thinking(), None);
     }
 }

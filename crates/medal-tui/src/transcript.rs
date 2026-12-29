@@ -822,11 +822,12 @@ fn render_context_report(
     header.push(Span::styled("]", theme.gauge_track));
     header.push(Span::styled(
         format!(
-            " {}% ({} / {} · compact_at={})",
+            " {}% ({} / {} · compact_at={} · {})",
             bd.utilization_percent,
             format_compact_tokens(bd.total_estimated_tokens),
             format_compact_tokens(bd.context_window),
             format_compact_tokens(bd.compaction_trigger_tokens),
+            bd.estimate_source.label(),
         ),
         theme.normal,
     ));

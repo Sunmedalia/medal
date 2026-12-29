@@ -199,6 +199,15 @@ pub enum AgentEvent {
         /// 摘要的估算 Token 数。
         estimated_tokens: u64,
     },
+    /// 运行时通过粘性微压缩折叠了陈旧大型工具输出（零额外 LLM 调用）。
+    ContextPruned {
+        /// 折叠覆盖到的最新历史节点 ID。
+        covers_up_to: EntryId,
+        /// 被折叠的大型工具输出块数量。
+        pruned_count: usize,
+        /// 估算节省的原始输出字节数。
+        saved_bytes: usize,
+    },
     /// 会话活跃分支已切换至历史分叉点。
     SessionForked {
         /// 请求的分叉源节点 ID。
