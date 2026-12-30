@@ -1028,7 +1028,10 @@ async fn write_lock_blocks_concurrent_writers_and_delete_while_allowing_reads() 
         store_a.load_entries(&sid).await,
         Err(StoreError::SessionNotFound(id)) if id == sid
     ));
-    assert!(store_a.list_sessions().await.unwrap().is_empty());
+    assert_eq!(
+        store_a.list_sessions().await.unwrap(),
+        [] as [medal_protocol::SessionMeta; 0]
+    );
 }
 
 #[tokio::test]

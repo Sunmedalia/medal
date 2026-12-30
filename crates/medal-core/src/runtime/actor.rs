@@ -277,7 +277,7 @@ impl SessionActor {
                 (TokenUsage::default(), StopReason::Failed)
             }
         };
-        self.flush_deferred_config_entries().await;
+        self.flush_deferred_config_entries(false).await;
         let _ = self
             .event_tx
             .send(AgentEvent::TurnCompleted {
@@ -502,7 +502,7 @@ impl SessionActor {
         *self.usage_anchor_after.write().await = head;
     }
 
-    async fn flush_deferred_config_entries(&mut self) {
+    async fn flush_deferred_config_entries(&mut self, non_blocking_events: bool) {
         if let Some((previous, current)) = self.pending_policy_mode.take()
             && previous != current
             && let Err(err) = self
@@ -510,11 +510,12 @@ impl SessionActor {
                 .append_payload(EntryPayload::PolicyModeChanged { previous, current })
                 .await
         {
-            self.emit_error(
+            self.emit_error_mode(
                 None,
                 ErrorCode::Store,
                 format!("failed to persist deferred policy mode change: {err}"),
                 true,
+                non_blocking_events,
             )
             .await;
         }
@@ -524,11 +525,12 @@ impl SessionActor {
                 .append_payload(EntryPayload::ThinkingChanged { thinking })
                 .await
         {
-            self.emit_error(
+            self.emit_error_mode(
                 None,
                 ErrorCode::Store,
                 format!("failed to persist deferred thinking config change: {err}"),
                 true,
+                non_blocking_events,
             )
             .await;
         }
@@ -541,17 +543,20 @@ impl SessionActor {
                 .await
             {
                 Ok(_) => {
-                    let _ = self
-                        .event_tx
-                        .send(AgentEvent::SessionRenamed { title })
-                        .await;
+                    let evt = AgentEvent::SessionRenamed { title };
+                    if non_blocking_events {
+                        let _ = self.event_tx.try_send(evt);
+                    } else {
+                        let _ = self.event_tx.send(evt).await;
+                    }
                 }
                 Err(err) => {
-                    self.emit_error(
+                    self.emit_error_mode(
                         None,
                         ErrorCode::Store,
                         format!("failed to persist deferred session title: {err}"),
                         true,
+                        non_blocking_events,
                     )
                     .await;
                 }
@@ -853,25 +858,24 @@ impl SessionActor {
                     let (usage, stop_reason) = match turn.handle.await {
                         Ok(outcome) => outcome,
                         Err(err) => {
-                            self.emit_error(
+                            self.emit_error_mode(
                                 Some(turn.turn_id),
                                 ErrorCode::Internal,
                                 format!("turn task panicked or aborted: {err}"),
+                                true,
                                 true,
                             )
                             .await;
                             (TokenUsage::default(), StopReason::Failed)
                         }
                     };
-                    self.flush_deferred_config_entries().await;
-                    let _ = self
-                        .event_tx
-                        .send(AgentEvent::TurnCompleted {
-                            turn_id: turn.turn_id,
-                            usage,
-                            stop_reason,
-                        })
-                        .await;
+                    self.flush_deferred_config_entries(true).await;
+                    // 停机路径禁止阻塞在未排空的事件通道上，避免调用方持有 event_rx 等待 shutdown 时死锁。
+                    let _ = self.event_tx.try_send(AgentEvent::TurnCompleted {
+                        turn_id: turn.turn_id,
+                        usage,
+                        stop_reason,
+                    });
                 }
                 ActiveTask::Compaction(mut comp) => {
                     comp.token.cancel();
@@ -891,14 +895,28 @@ impl SessionActor {
         message: String,
         recoverable: bool,
     ) {
-        let _ = self
-            .event_tx
-            .send(AgentEvent::Error {
-                turn_id,
-                code,
-                message,
-                recoverable,
-            })
+        self.emit_error_mode(turn_id, code, message, recoverable, false)
             .await;
+    }
+
+    async fn emit_error_mode(
+        &self,
+        turn_id: Option<TurnId>,
+        code: ErrorCode,
+        message: String,
+        recoverable: bool,
+        non_blocking: bool,
+    ) {
+        let evt = AgentEvent::Error {
+            turn_id,
+            code,
+            message,
+            recoverable,
+        };
+        if non_blocking {
+            let _ = self.event_tx.try_send(evt);
+        } else {
+            let _ = self.event_tx.send(evt).await;
+        }
     }
 }

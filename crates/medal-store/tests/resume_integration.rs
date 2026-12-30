@@ -476,6 +476,9 @@ async fn active_runtime_holds_session_write_lock_until_shutdown_and_resume_prepa
     handle2.shutdown().await?;
 
     external.delete_session(&sid).await?;
-    assert!(external.list_sessions().await?.is_empty());
+    assert_eq!(
+        external.list_sessions().await?,
+        [] as [medal_protocol::SessionMeta; 0]
+    );
     Ok(())
 }

@@ -12,7 +12,6 @@ use crate::cli::{ConfigAction, ModelsAction, SandboxAction, SessionsAction};
 use crate::commands::builtin::format_config_report;
 use crate::config::{self, default_global_config_path};
 use crate::error::CliError;
-use crate::output::write_last_message_file;
 use crate::resume::summarize_entry;
 use crate::sandbox_install;
 use crate::update;
@@ -146,7 +145,7 @@ pub(crate) async fn handle_sessions_command(
             let exported =
                 session_export::export_session_by_query(&store, &session_id, json).await?;
             if let Some(path) = output {
-                write_last_message_file(&path, &exported.content)?;
+                session_export::write_export_file(&path, &exported.content)?;
                 println!(
                     "Exported session {} to {}",
                     exported.session_id,

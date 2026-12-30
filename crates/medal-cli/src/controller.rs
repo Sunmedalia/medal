@@ -36,7 +36,6 @@ use crate::doctor::{StartupIssue, collect_diagnostics_async, execute_local_repai
 use crate::editor::{CompletionSnapshot, SharedCompletionState};
 use crate::error::CliError;
 use crate::memory::{compose_system_prompt, discover_memory_files};
-use crate::output::write_last_message_file;
 use crate::prompt::compose_default_base_prompt;
 use crate::render::CommandSink;
 use crate::wiring::{WiredSession, build_provider_with_shared_client};
@@ -380,7 +379,7 @@ impl SessionController {
             .await?;
         let out_path =
             medal_app::sessions::export::default_export_path(&self.cfg.workspace_root, sid, false);
-        write_last_message_file(&out_path, &rendered)?;
+        medal_app::sessions::export::write_export_file(&out_path, &rendered)?;
         Ok(out_path)
     }
 
