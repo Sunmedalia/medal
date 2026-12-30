@@ -25,6 +25,7 @@ use super::journal::SessionJournal;
 use super::turn::TurnRunner;
 
 mod reconfigure;
+mod status;
 
 enum ActiveTask {
     Turn(ActiveTurn),
@@ -75,6 +76,7 @@ pub(super) struct SessionActor {
     pub(super) cmd_rx: mpsc::Receiver<ActorMessage>,
     pub(super) event_tx: mpsc::Sender<AgentEvent>,
     active_task: Option<ActiveTask>,
+    cached_status: Option<status::CachedStatus>,
 }
 
 impl SessionActor {
@@ -120,6 +122,7 @@ impl SessionActor {
             cmd_rx,
             event_tx,
             active_task: None,
+            cached_status: None,
         }
     }
 
@@ -145,6 +148,7 @@ impl SessionActor {
     }
 
     pub(super) async fn run(mut self) {
+        let mut cancellation = None;
         loop {
             tokio::select! {
                 maybe_msg = self.cmd_rx.recv() => {
@@ -152,6 +156,12 @@ impl SessionActor {
                         Some(ActorMessage::Command(Command::Shutdown)) | None => {
                             self.shutdown_active_task().await;
                             break;
+                        }
+                        Some(ActorMessage::Cancel(requested)) => {
+                            if self.active_task.is_some() {
+                                cancellation.get_or_insert(requested);
+                            }
+                            self.cancel_active_task(requested).await;
                         }
                         Some(ActorMessage::Command(cmd)) => {
                             self.handle_command(cmd).await;
@@ -190,6 +200,15 @@ impl SessionActor {
                             let res = self.handle_update_system_prompt(system_prompt).await;
                             let _ = reply.send(res);
                         }
+                        Some(ActorMessage::RewindPoints { reply }) => {
+                            let _ = reply.send(self.journal.with_state(SessionState::rewind_points).await.map_err(CoreError::State));
+                        }
+                        Some(ActorMessage::ToolPolicy { reply }) => {
+                            let _ = reply.send(Ok(self.tool_policy().await));
+                        }
+                        Some(ActorMessage::Status { reply }) => {
+                            let _ = reply.send(self.build_status().await);
+                        }
                         Some(ActorMessage::Snapshot { reply }) => {
                             let res = self.build_snapshot().await;
                             let _ = reply.send(res);
@@ -214,6 +233,13 @@ impl SessionActor {
                     match completed {
                         CompletedTask::Turn(turn_id, res) => self.finish_turn(turn_id, res).await,
                         CompletedTask::Compaction(res, reply) => self.finish_compaction(res, reply).await,
+                    }
+                    if let Some(requested) = cancellation.take() {
+                        tracing::debug!(
+                            completion_us = requested.elapsed().as_micros(),
+                            event_backlog = self.event_tx.max_capacity() - self.event_tx.capacity(),
+                            "runtime task completed after cancel request"
+                        );
                     }
                 }
             }
@@ -347,7 +373,6 @@ impl SessionActor {
                     .await;
                 }
             }
-            Command::Cancel => self.cancel_active_task().await,
             Command::Steer { content } => self.handle_steer(content).await,
             Command::SetPolicyMode { mode } => {
                 self.publish_setting(LiveSetting::PolicyMode(mode)).await;
@@ -417,7 +442,13 @@ impl SessionActor {
             .await;
     }
 
-    async fn cancel_active_task(&self) {
+    async fn cancel_active_task(&self, requested: std::time::Instant) {
+        tracing::debug!(
+            active = self.active_task.is_some(),
+            dispatch_us = requested.elapsed().as_micros(),
+            event_backlog = self.event_tx.max_capacity() - self.event_tx.capacity(),
+            "runtime cancel dispatched"
+        );
         match &self.active_task {
             Some(ActiveTask::Turn(turn)) => {
                 turn.token.cancel();
@@ -625,17 +656,27 @@ impl SessionActor {
         Ok(())
     }
 
-    async fn build_snapshot(&self) -> Result<SessionSnapshot, CoreError> {
-        let (policy_mode, session_approved_tools, session_approved_patterns) = {
-            let guard = self.policy.read().await;
-            (
-                guard.mode(),
-                guard.session_approved_tools().clone(),
-                guard.session_approved_patterns().clone(),
-            )
-        };
-        let live_thinking = self.thinking.read().await.clone();
+    async fn tool_policy(&self) -> crate::SessionToolPolicy {
         let tools = self.deps.registry.specs();
+        let policy = self.policy.read().await;
+        crate::SessionToolPolicy {
+            session_id: self.journal.session_id,
+            tools,
+            policy_mode: policy.mode(),
+            session_approved_tools: policy.session_approved_tools().clone(),
+            session_approved_patterns: policy.session_approved_patterns().clone(),
+        }
+    }
+
+    async fn build_snapshot(&self) -> Result<SessionSnapshot, CoreError> {
+        let crate::SessionToolPolicy {
+            policy_mode,
+            session_approved_tools,
+            session_approved_patterns,
+            tools,
+            ..
+        } = self.tool_policy().await;
+        let live_thinking = self.thinking.read().await.clone();
         let mut base_proj = self.config.projection.clone();
         base_proj.thinking = live_thinking.clone();
         base_proj.usage_anchor_after = *self.usage_anchor_after.read().await;

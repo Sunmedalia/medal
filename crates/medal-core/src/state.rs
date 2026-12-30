@@ -7,7 +7,7 @@
 //!   仅移动 `head` 指针即可从任意历史节点开启新分支，而 [`SessionState::active_branch`] 会精准
 //!   隔离出当前活跃分支的路径。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use medal_protocol::{
     ContentBlock, EntryId, EntryPayload, PolicyMode, SessionEntry, SessionId, ThinkingConfig,
@@ -35,10 +35,11 @@ pub struct RewindPoint {
 #[derive(Debug, Clone)]
 pub struct SessionState {
     session_id: SessionId,
-    /// 按 `EntryId` 索引的全部历史节点（包含已分叉的非活跃分支）。
-    entries: HashMap<EntryId, SessionEntry>,
-    /// 记录节点追加的全局物理顺序（用于有序遍历所有事件或子节点）。
-    order: Vec<EntryId>,
+    /// 只追加，物理顺序即日志顺序。索引在 Vec 扩容后仍然有效。
+    entries: Vec<SessionEntry>,
+    positions: HashMap<EntryId, usize>,
+    /// 从根到 HEAD 的物理下标，普通追加仅压入一个下标。
+    active: Vec<usize>,
     /// 当前活跃分支的尖端指针（`HEAD`）。
     head: Option<EntryId>,
     /// 从 `SessionCreated` 根节点或最新 `ModelChanged` 节点提取的当前模型名。
@@ -74,8 +75,9 @@ impl SessionState {
     pub fn new(session_id: SessionId) -> Self {
         Self {
             session_id,
-            entries: HashMap::new(),
-            order: Vec::new(),
+            entries: Vec::new(),
+            positions: HashMap::new(),
+            active: Vec::new(),
             head: None,
             model: None,
             initial_model: None,
@@ -99,6 +101,12 @@ impl SessionState {
         entries: impl IntoIterator<Item = SessionEntry>,
     ) -> Result<Self, StateError> {
         let mut state = Self::new(session_id);
+        let entries = entries.into_iter();
+        // JSONL 加载通常提供已知长度。预留连续存储，避免回放中反复搬移大型节点。
+        let count = entries.size_hint().0.min(65_536);
+        state.entries.reserve_exact(count);
+        state.positions.reserve(count);
+        state.active.reserve_exact(count);
         for entry in entries {
             state.apply(entry)?;
         }
@@ -192,15 +200,12 @@ impl SessionState {
 
     /// 按 [`EntryId`] 精确查找事件节点。
     pub fn get(&self, id: EntryId) -> Option<&SessionEntry> {
-        self.entries.get(&id)
+        self.positions.get(&id).map(|&i| &self.entries[i])
     }
 
     /// 按日志写入顺序返回全部分支上的所有节点。
     pub fn all_entries(&self) -> Vec<&SessionEntry> {
-        self.order
-            .iter()
-            .filter_map(|id| self.entries.get(id))
-            .collect()
+        self.entries.iter().collect()
     }
 
     /// 纯状态转移函数：校验不变量并应用一条不可变 [`SessionEntry`]。
@@ -210,7 +215,7 @@ impl SessionState {
     /// - 拒绝指向未知 `parent_id` 的孤儿节点；
     /// - 成功后将 `head` 推进至新节点并同步更新元数据与累计 Token。
     pub fn apply(&mut self, entry: SessionEntry) -> Result<(), StateError> {
-        if self.entries.contains_key(&entry.id) {
+        if self.positions.contains_key(&entry.id) {
             return Err(StateError::DuplicateEntry(entry.id));
         }
 
@@ -220,7 +225,7 @@ impl SessionState {
 
         // Rust 2024 let-chains：仅在携带 parent_id 且其不存在时报错
         if let Some(parent_id) = entry.parent_id
-            && !self.entries.contains_key(&parent_id)
+            && !self.positions.contains_key(&parent_id)
         {
             return Err(StateError::UnknownParent {
                 entry_id: entry.id,
@@ -231,7 +236,7 @@ impl SessionState {
         // 若为分支切换审计节点，先校验目标节点存在，确保原子不变量
         let branch_switch_target = match &entry.payload {
             EntryPayload::BranchSwitched { target_entry_id } => {
-                if !self.entries.contains_key(target_entry_id) {
+                if !self.positions.contains_key(target_entry_id) {
                     return Err(StateError::UnknownEntry(*target_entry_id));
                 }
                 Some(*target_entry_id)
@@ -242,8 +247,9 @@ impl SessionState {
         self.apply_metadata(&entry.payload);
         let jumped_branch = self.head.is_some() && entry.parent_id != self.head;
         let id = entry.id;
-        self.entries.insert(id, entry);
-        self.order.push(id);
+        let index = self.entries.len();
+        self.positions.insert(id, index);
+        self.entries.push(entry);
         if let Some(target_id) = branch_switch_target {
             self.head = Some(target_id);
             self.recompute_active_branch_metadata();
@@ -252,6 +258,8 @@ impl SessionState {
             if jumped_branch {
                 // 兼容旧版无 BranchSwitched 节点的分叉日志：头指针跳转分支时同步重算活跃分支元数据
                 self.recompute_active_branch_metadata();
+            } else {
+                self.active.push(index);
             }
         }
         Ok(())
@@ -333,7 +341,7 @@ impl SessionState {
     /// 后续新写入的节点会自动以 `state.head()` 作为 `parent_id`，从而从 `target_entry_id`
     /// 生长出一条新分支，原有分支的历史数据分毫不损。
     pub fn fork_to(&mut self, target_entry_id: EntryId) -> Result<(), StateError> {
-        if !self.entries.contains_key(&target_entry_id) {
+        if !self.positions.contains_key(&target_entry_id) {
             return Err(StateError::UnknownEntry(target_entry_id));
         }
         self.head = Some(target_entry_id);
@@ -343,10 +351,16 @@ impl SessionState {
 
     /// 沿当前活跃分支重算 `model` / `provider` / `title` / `thinking` / `policy_mode` / `todos`，委托协议层权威实现消除漂移。
     fn recompute_active_branch_metadata(&mut self) {
-        let Ok(branch) = self.active_branch() else {
-            return;
-        };
-        let meta = medal_protocol::derive_active_branch_meta(branch);
+        // apply 只接受已存在的父节点并拒绝重复 ID，父下标严格递减，无需逐次构建防环集合。
+        self.active.clear();
+        let mut cursor = self.head;
+        while let Some(id) = cursor {
+            let index = self.positions[&id];
+            self.active.push(index);
+            cursor = self.entries[index].parent_id;
+        }
+        self.active.reverse();
+        let meta = medal_protocol::derive_active_branch_meta(self.active_entries());
         self.model = meta.model;
         self.provider = meta.provider;
         self.title = meta.title;
@@ -355,61 +369,41 @@ impl SessionState {
         self.todos = meta.todos;
     }
 
-    /// 沿 `head -> parent_id -> root` 回溯并反序，返回当前活跃分支从根到 `HEAD` 的正序路径。
-    ///
-    /// 兄弟/历史分叉分支上的节点会被自然隔离在外；内置 `HashSet` 防环检测避免损坏日志死循环。
+    fn active_entries(&self) -> impl DoubleEndedIterator<Item = &SessionEntry> + ExactSizeIterator {
+        self.active.iter().map(|&i| &self.entries[i])
+    }
+
+    pub(crate) fn active_len(&self) -> usize {
+        self.active.len()
+    }
+
+    /// 返回从根至 HEAD 的活跃路径，保留原接口以兼容已有调用方。
     pub fn active_branch(&self) -> Result<Vec<&SessionEntry>, StateError> {
-        let Some(mut cursor) = self.head else {
-            return Ok(Vec::new());
-        };
-
-        let mut visited = HashSet::new();
-        let mut reversed = Vec::new();
-
-        loop {
-            if !visited.insert(cursor) {
-                return Err(StateError::CycleDetected(cursor));
-            }
-            let entry = self
-                .entries
-                .get(&cursor)
-                .ok_or(StateError::UnknownEntry(cursor))?;
-            reversed.push(entry);
-            match entry.parent_id {
-                Some(parent) => cursor = parent,
-                None => break,
-            }
-        }
-
-        reversed.reverse();
-        Ok(reversed)
+        Ok(self.active_entries().collect())
     }
 
     /// 查找当前活跃分支上最新的一条 [`EntryPayload::CompactionCheckpoint`]（如有）。
     pub fn latest_compaction(&self) -> Result<Option<&SessionEntry>, StateError> {
-        let branch = self.active_branch()?;
-        Ok(branch
-            .into_iter()
+        Ok(self
+            .active_entries()
             .rev()
             .find(|entry| matches!(entry.payload, EntryPayload::CompactionCheckpoint { .. })))
     }
 
     /// 返回直接挂载在 `parent_id` 下的所有子节点（用于展示会话的分叉树结构）。
     pub fn children_of(&self, parent_id: EntryId) -> Vec<&SessionEntry> {
-        self.order
+        self.entries
             .iter()
-            .filter_map(|id| self.entries.get(id))
             .filter(|entry| entry.parent_id == Some(parent_id))
             .collect()
     }
 
     /// 列出当前活跃分支上的全部用户消息轮次，供 `/rewind` 按轮次无损回退。
     pub fn rewind_points(&self) -> Result<Vec<RewindPoint>, StateError> {
-        let branch = self.active_branch()?;
         let mut points = Vec::new();
         let mut turn_index = 0usize;
 
-        for entry in branch {
+        for entry in self.active_entries() {
             if let EntryPayload::UserMessage { content } = &entry.payload {
                 turn_index += 1;
                 points.push(RewindPoint {

@@ -171,10 +171,10 @@ pub(super) async fn handle_fork_cmd<S: CommandSink>(
     ctx: &mut CommandExecContext<'_, S>,
 ) -> Result<(), CliError> {
     let Some(query) = arg else {
-        let snap = ctx.handle.snapshot().await?;
+        let points = ctx.handle.rewind_points().await?;
         ctx.renderer
             .write_notice("usage: /fork <entry_id|prefix> (recent turn entries):")?;
-        for rp in snap.rewind_points.iter().rev().take(6) {
+        for rp in points.iter().rev().take(6) {
             ctx.renderer.write_plain(&format!(
                 "  turn {:>2} | {} | {}",
                 rp.turn_index, rp.user_entry_id, rp.preview
@@ -213,8 +213,8 @@ pub(super) async fn handle_rewind_cmd<S: CommandSink>(
     arg: Option<&str>,
     ctx: &mut CommandExecContext<'_, S>,
 ) -> Result<(), CliError> {
-    let snap = ctx.handle.snapshot().await?;
-    if snap.rewind_points.is_empty() {
+    let points = ctx.handle.rewind_points().await?;
+    if points.is_empty() {
         ctx.renderer
             .write_notice("no user turns in active branch to rewind")?;
         return Ok(());
@@ -223,7 +223,7 @@ pub(super) async fn handle_rewind_cmd<S: CommandSink>(
     let Some(sub) = arg else {
         ctx.renderer
             .write_notice("Rewind points (use /rewind <turn> or /rewind last):")?;
-        for rp in &snap.rewind_points {
+        for rp in &points {
             ctx.renderer.write_plain(&format!(
                 "  [{:>2}] {}  {}",
                 rp.turn_index, rp.user_entry_id, rp.preview
@@ -233,7 +233,7 @@ pub(super) async fn handle_rewind_cmd<S: CommandSink>(
     };
 
     if sub.eq_ignore_ascii_case("list") {
-        for rp in &snap.rewind_points {
+        for rp in &points {
             ctx.renderer.write_plain(&format!(
                 "  [{:>2}] {}  {}",
                 rp.turn_index, rp.user_entry_id, rp.preview
@@ -243,14 +243,12 @@ pub(super) async fn handle_rewind_cmd<S: CommandSink>(
     }
 
     let chosen = if sub.eq_ignore_ascii_case("last") {
-        snap.rewind_points.last()
+        points.last()
     } else {
         let turn_num = sub
             .parse::<usize>()
             .map_err(|_| CliError::Parse(format!("invalid rewind target '{sub}'")))?;
-        snap.rewind_points
-            .iter()
-            .find(|rp| rp.turn_index == turn_num)
+        points.iter().find(|rp| rp.turn_index == turn_num)
     };
 
     let Some(point) = chosen else {
@@ -278,7 +276,7 @@ pub(super) async fn handle_rename_cmd<S: CommandSink>(
     ctx: &mut CommandExecContext<'_, S>,
 ) -> Result<(), CliError> {
     let Some(title) = arg else {
-        let snap = ctx.handle.snapshot().await?;
+        let snap = ctx.handle.status().await?;
         let current = snap.title.as_deref().unwrap_or("(untitled)");
         ctx.renderer.write_notice(&format!(
             "current title: {current} | usage: /rename <title>"

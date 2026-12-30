@@ -1557,6 +1557,13 @@ async fn reconfiguration_is_atomic_and_does_not_wait_for_event_capacity() {
 async fn control_session(
     compactor: Arc<dyn CompactionStrategy>,
 ) -> (SessionHandle, tokio::sync::mpsc::Receiver<AgentEvent>) {
+    control_session_with_estimator(compactor, Arc::new(HeuristicTokenEstimator)).await
+}
+
+async fn control_session_with_estimator(
+    compactor: Arc<dyn CompactionStrategy>,
+    estimator: Arc<dyn crate::TokenEstimator>,
+) -> (SessionHandle, tokio::sync::mpsc::Receiver<AgentEvent>) {
     let mut cfg = RuntimeConfig::new("model-a", "sys", ".");
     cfg.event_channel_capacity = 16;
     AgentRuntime::spawn_new(
@@ -1569,7 +1576,7 @@ async fn control_session(
             policy: PolicyEngine::safe_defaults(),
             hooks: Vec::new(),
             compactor,
-            estimator: Arc::new(HeuristicTokenEstimator),
+            estimator,
         },
     )
     .await
@@ -1907,4 +1914,225 @@ async fn deferred_policy_mode_toggle_back_skips_noop_audit_entry() {
         "toggling policy mode back to original mid-turn must not append a no-op audit entry"
     );
     handle.shutdown().await.unwrap();
+}
+
+async fn assert_status_matches_snapshot(handle: &SessionHandle) -> SessionStatus {
+    let status = handle.status().await.unwrap();
+    assert_eq!(handle.status().await.unwrap(), status);
+    let full = handle.snapshot().await.unwrap();
+    assert_eq!(status.context, full.context);
+    assert_eq!(status.title, full.title);
+    assert_eq!(status.head_entry_id, full.head_entry_id);
+    assert_eq!(status.model, full.model);
+    assert_eq!(status.provider, full.provider);
+    assert_eq!(status.policy_mode, full.policy_mode);
+    assert_eq!(status.thinking, full.thinking);
+    assert_eq!(status.budget, full.budget);
+    assert_eq!(status.cumulative_usage, full.cumulative_usage);
+    assert_eq!(status.todos, full.todos);
+    assert_eq!(handle.rewind_points().await.unwrap(), full.rewind_points);
+    let tools = handle.tool_policy().await.unwrap();
+    assert_eq!(tools.tools, full.tools);
+    assert_eq!(tools.session_approved_tools, full.session_approved_tools);
+    status
+}
+
+#[tokio::test]
+async fn status_matches_full_projection_across_history_and_runtime_changes() {
+    let (handle, mut rx) = control_session(Arc::new(DeterministicCompactor)).await;
+    let root = assert_status_matches_snapshot(&handle)
+        .await
+        .head_entry_id
+        .unwrap();
+    handle.prompt("start").await.unwrap();
+    while !matches!(rx.recv().await.unwrap(), AgentEvent::TurnCompleted { .. }) {}
+    let before = assert_status_matches_snapshot(&handle).await;
+    handle.compact_confirmed(None).await.unwrap();
+    let compacted = assert_status_matches_snapshot(&handle).await;
+    assert!(compacted.context.checkpoint_id.is_some());
+    handle
+        .fork_confirmed(before.head_entry_id.unwrap())
+        .await
+        .unwrap();
+    assert!(
+        assert_status_matches_snapshot(&handle)
+            .await
+            .context
+            .checkpoint_id
+            .is_none()
+    );
+    handle.fork_confirmed(root).await.unwrap();
+    let first = assert_status_matches_snapshot(&handle).await;
+    handle.fork_confirmed(root).await.unwrap();
+    assert_eq!(
+        assert_status_matches_snapshot(&handle)
+            .await
+            .context
+            .total_dag_entries,
+        first.context.total_dag_entries + 1
+    );
+    handle.rename_confirmed("renamed").await.unwrap();
+    handle
+        .update_system_prompt("longer system prompt for status invalidation".into())
+        .await
+        .unwrap();
+    let changed = assert_status_matches_snapshot(&handle).await;
+    handle.update_system_prompt("sys".into()).await.unwrap();
+    assert_ne!(
+        changed.context.system_prompt_tokens,
+        assert_status_matches_snapshot(&handle)
+            .await
+            .context
+            .system_prompt_tokens
+    );
+    handle
+        .reconfigure_with_events(model_b_spec())
+        .await
+        .unwrap();
+    let baseline = assert_status_matches_snapshot(&handle).await;
+    let mut registry = ToolRegistry::new();
+    registry
+        .register(Arc::new(SlowTool {
+            sleep: Duration::ZERO,
+            override_timeout: None,
+        }))
+        .unwrap();
+    handle
+        .reconfigure_with_events(RuntimeReconfigSpec {
+            registry: Some(Arc::new(registry)),
+            ..model_b_spec()
+        })
+        .await
+        .unwrap();
+    let with_tool = assert_status_matches_snapshot(&handle).await;
+    assert_eq!(baseline.head_entry_id, with_tool.head_entry_id);
+    assert!(with_tool.context.tools_tokens > baseline.context.tools_tokens);
+    handle
+        .apply_setting(LiveSetting::PolicyMode(PolicyMode::Plan))
+        .await
+        .unwrap();
+    assert_status_matches_snapshot(&handle).await;
+    handle.shutdown().await.unwrap();
+}
+
+struct BurstProvider;
+
+#[async_trait]
+impl ModelProvider for BurstProvider {
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities::default()
+    }
+
+    async fn stream(
+        &self,
+        _: ModelRequest,
+    ) -> Result<
+        crate::ports::BoxStream<'static, Result<ModelStreamEvent, ProviderError>>,
+        ProviderError,
+    > {
+        Ok(Box::pin(stream::repeat(Ok(ModelStreamEvent::TextDelta(
+            "x".into(),
+        )))))
+    }
+}
+
+#[tokio::test]
+async fn full_stream_queue_allows_cancel_dispatch_before_ordered_completion() {
+    let mut cfg = RuntimeConfig::new("m", "sys", ".");
+    cfg.event_channel_capacity = 16;
+    let (handle, mut events) = AgentRuntime::spawn_new(
+        cfg,
+        RuntimeDeps {
+            provider: Arc::new(BurstProvider),
+            store: Arc::new(MemStore(Mutex::new(BTreeMap::new()))),
+            sandbox: Arc::new(StubSandbox),
+            registry: Arc::new(ToolRegistry::new()),
+            policy: PolicyEngine::safe_defaults(),
+            hooks: Vec::new(),
+            compactor: Arc::new(DeterministicCompactor),
+            estimator: Arc::new(HeuristicTokenEstimator),
+        },
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        handle.prompt("start").await.unwrap();
+        while events.capacity() != 0 {
+            tokio::task::yield_now().await;
+        }
+        let start = std::time::Instant::now();
+        handle.cancel().await.unwrap();
+        // 同一命令队列的屏障，公共事件仍未被消费。
+        handle.status().await.unwrap();
+        let barrier = start.elapsed();
+        assert_eq!(events.len(), 16);
+        let mut started = None;
+        let mut fragments = 0;
+        loop {
+            match events.recv().await.unwrap() {
+                AgentEvent::TurnStarted { turn_id } => started = Some(turn_id),
+                AgentEvent::ModelTextDelta { turn_id, .. } => {
+                    assert_eq!(Some(turn_id), started);
+                    fragments += 1;
+                }
+                AgentEvent::TurnCompleted {
+                    turn_id,
+                    stop_reason,
+                    ..
+                } => {
+                    assert_eq!(Some(turn_id), started);
+                    assert_eq!(stop_reason, StopReason::Cancelled);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(fragments > 0);
+        eprintln!(
+            "queue=16 cancel_barrier={barrier:?} completion={:?}",
+            start.elapsed()
+        );
+        handle.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn repeated_status_skips_projection_only_for_stable_estimators() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct CountingEstimator {
+        stable: bool,
+        calls: AtomicUsize,
+    }
+    impl crate::TokenEstimator for CountingEstimator {
+        fn cacheable(&self) -> bool {
+            self.stable
+        }
+        fn estimate_request(&self, req: &ModelRequest) -> u64 {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            HeuristicTokenEstimator.estimate_request(req)
+        }
+        fn estimate_text(&self, text: &str) -> u64 {
+            HeuristicTokenEstimator.estimate_text(text)
+        }
+    }
+    for stable in [true, false] {
+        let estimator = Arc::new(CountingEstimator {
+            stable,
+            calls: AtomicUsize::new(0),
+        });
+        let (handle, _rx) =
+            control_session_with_estimator(Arc::new(DeterministicCompactor), estimator.clone())
+                .await;
+        handle.status().await.unwrap();
+        let before = estimator.calls.load(Ordering::Relaxed);
+        assert!(before > 0);
+        handle.rewind_points().await.unwrap();
+        handle.tool_policy().await.unwrap();
+        assert_eq!(estimator.calls.load(Ordering::Relaxed), before);
+        handle.status().await.unwrap();
+        assert_eq!(estimator.calls.load(Ordering::Relaxed) == before, stable);
+        handle.shutdown().await.unwrap();
+    }
 }

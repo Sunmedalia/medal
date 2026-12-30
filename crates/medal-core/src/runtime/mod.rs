@@ -32,6 +32,7 @@ use compaction_plan::now_ms;
 
 pub use config::{
     ModelSwitchSpec, RuntimeConfig, RuntimeDeps, RuntimeReconfigSpec, SessionSnapshot,
+    SessionStatus, SessionToolPolicy,
 };
 pub use handle::{LiveSetting, PendingCompaction, SessionHandle};
 

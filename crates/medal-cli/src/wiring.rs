@@ -830,7 +830,7 @@ pub async fn spawn_wired_session_with_options(
     }
 
     if resume.is_some() {
-        match handle.snapshot().await {
+        match handle.status().await {
             Ok(snap) => {
                 todo_store.set(snap.todos);
             }

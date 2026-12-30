@@ -418,7 +418,7 @@ async fn handle_repl_line(
 }
 
 async fn sync_ctrl_from_actor_snapshot(ctrl: &mut SessionController) {
-    if let Ok(snap) = ctrl.wired.handle.snapshot().await {
+    if let Ok(snap) = ctrl.wired.handle.status().await {
         ctrl.policy_mode = snap.policy_mode;
         ctrl.cfg.policy_mode = snap.policy_mode;
         if snap.policy_mode != PolicyMode::Plan {

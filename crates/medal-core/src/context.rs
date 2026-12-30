@@ -76,6 +76,11 @@ impl ContextBudget {
 
 /// 可插拔的 Token 估算端口（默认提供轻量启发式估算，未来可替换为精确 BPE Tokenizer）。
 pub trait TokenEstimator: Send + Sync {
+    /// 只有对相同请求始终给出相同结果的估算器才允许复用状态栏统计。
+    fn cacheable(&self) -> bool {
+        false
+    }
+
     /// 估算整份 [`ModelRequest`]（含系统提示词、工具定义与全部消息）的输入 Token 数。
     fn estimate_request(&self, request: &ModelRequest) -> u64;
 
@@ -91,7 +96,14 @@ pub trait TokenEstimator: Send + Sync {
 pub struct HeuristicTokenEstimator;
 
 impl TokenEstimator for HeuristicTokenEstimator {
+    fn cacheable(&self) -> bool {
+        true
+    }
+
     fn estimate_text(&self, text: &str) -> u64 {
+        if text.is_ascii() {
+            return (text.len() as u64).div_ceil(4);
+        }
         let mut ascii_chars: u64 = 0;
         let mut non_ascii_chars: u64 = 0;
         for ch in text.chars() {
@@ -544,7 +556,7 @@ impl ContextProjector {
         config: &ProjectionConfig,
     ) -> Result<ContextBreakdown, CoreError> {
         let projected = Self::project(state, tools, budget, estimator, config)?;
-        let active_entry_count = state.active_branch()?.len();
+        let active_entry_count = state.active_len();
 
         let (raw_sys, raw_tools, raw_summary) = estimate_prefix_breakdown(
             &projected.request,

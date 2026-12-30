@@ -390,7 +390,7 @@ impl fmt::Debug for RuntimeReconfigSpec {
     }
 }
 
-/// 会话运行时的只读全量状态快照（供 `/status`、`/context`、`/tools`、`/rewind` 与 `/permissions` 使用）。
+/// 会话运行时的只读全量状态快照（包括工具定义、回退点与审批详情）。
 #[derive(Debug, Clone)]
 pub struct SessionSnapshot {
     /// 当前会话 ID。
@@ -425,4 +425,48 @@ pub struct SessionSnapshot {
     pub rewind_points: Vec<RewindPoint>,
     /// 活跃分支上的最新结构化任务清单。
     pub todos: Vec<TodoItem>,
+}
+
+/// 面向状态栏的只读摘要，不收集工具定义、审批列表和回退点。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionStatus {
+    /// 当前会话 ID。
+    pub session_id: SessionId,
+    /// 会话标题（如已通过 `/rename` 设置）。
+    pub title: Option<String>,
+    /// 会话绑定的工作区根目录。
+    pub workspace_root: Option<String>,
+    /// 当前生效的模型标识。
+    pub model: String,
+    /// 当前生效的 Provider 标识（如有）。
+    pub provider: Option<String>,
+    /// 当前活跃分支尖端节点 ID。
+    pub head_entry_id: Option<EntryId>,
+    /// 当前策略评估模式。
+    pub policy_mode: PolicyMode,
+    /// 当前思考/推理配置。
+    pub thinking: ThinkingConfig,
+    /// 当前上下文预算。
+    pub budget: ContextBudget,
+    /// 当前会话累计 Token 消耗。
+    pub cumulative_usage: TokenUsage,
+    /// 上下文窗口拆解详情。
+    pub context: ContextBreakdown,
+    /// 活跃分支上的最新结构化任务清单。
+    pub todos: Vec<TodoItem>,
+}
+
+/// 工具目录与本次会话的审批状态，不触发历史投影。
+#[derive(Debug, Clone)]
+pub struct SessionToolPolicy {
+    /// 会话 ID。
+    pub session_id: SessionId,
+    /// 当前策略。
+    pub policy_mode: PolicyMode,
+    /// 当前会话已授予的 `ApproveForSession` 工具列表。
+    pub session_approved_tools: BTreeSet<String>,
+    /// 当前会话已授予的 `ApprovePatternForSession` 细粒度作用域模式（按工具名分组）。
+    pub session_approved_patterns: std::collections::BTreeMap<String, BTreeSet<String>>,
+    /// 当前注册表中的全部工具规格。
+    pub tools: Vec<ToolSpec>,
 }

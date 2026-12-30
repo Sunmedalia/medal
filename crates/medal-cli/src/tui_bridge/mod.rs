@@ -203,7 +203,7 @@ async fn build_initial_tui_state(
     history_path: &std::path::Path,
     startup_notices: &[String],
 ) -> Result<TuiState, CliError> {
-    let snap = ctrl.wired.handle.snapshot().await?;
+    let snap = ctrl.wired.handle.status().await?;
     let mut state = TuiState::new(
         build_tui_config(ctrl),
         build_session_info(ctrl, &snap).await,
@@ -573,7 +573,7 @@ async fn sync_fork_state_to_tui(ctx: &mut BridgeCtx, width: u16) -> Result<(), C
 }
 
 /// 以 Actor 快照为权威值同步控制器模式与思考配置，防止较早入队的控制事件覆盖后续内联确认的新设置。
-fn sync_ctrl_from_snapshot(ctrl: &mut SessionController, snap: &medal_core::SessionSnapshot) {
+fn sync_ctrl_from_snapshot(ctrl: &mut SessionController, snap: &medal_core::SessionStatus) {
     ctrl.policy_mode = snap.policy_mode;
     ctrl.cfg.policy_mode = snap.policy_mode;
     if snap.policy_mode != PolicyMode::Plan {
@@ -588,7 +588,7 @@ async fn refresh_snapshot_after_batch(
     has_live_setting_event: bool,
 ) {
     if !(ctx.state.is_busy() || ctx.state.compacting)
-        && let Ok(snap) = ctx.ctrl.wired.handle.snapshot().await
+        && let Ok(snap) = ctx.ctrl.wired.handle.status().await
     {
         sync_ctrl_from_snapshot(&mut ctx.ctrl, &snap);
         ctx.state
@@ -598,12 +598,33 @@ async fn refresh_snapshot_after_batch(
             .apply_tui_event(TuiEvent::SessionUpdated(info), width);
         return;
     }
-    if has_live_setting_event && let Ok(snap) = ctx.ctrl.wired.handle.snapshot().await {
+    if has_live_setting_event && let Ok(snap) = ctx.ctrl.wired.handle.status().await {
         sync_ctrl_from_snapshot(&mut ctx.ctrl, &snap);
     }
     let branch = current_git_branch_async(ctx.ctrl.cfg.workspace_root.clone()).await;
     ctx.state
         .apply_tui_event(TuiEvent::GitBranchUpdated(branch), width);
+}
+
+/// 只合并同一帧内相邻、同轮、同类的可追加文本，所有其他事件都是边界。
+fn push_batch_event(batch: &mut Vec<AgentEvent>, event: AgentEvent) {
+    match (batch.last_mut(), &event) {
+        (
+            Some(AgentEvent::ModelTextDelta { turn_id, delta }),
+            AgentEvent::ModelTextDelta {
+                turn_id: next,
+                delta: part,
+            },
+        )
+        | (
+            Some(AgentEvent::ModelThinkingDelta { turn_id, delta }),
+            AgentEvent::ModelThinkingDelta {
+                turn_id: next,
+                delta: part,
+            },
+        ) if turn_id == next => delta.push_str(part),
+        _ => batch.push(event),
+    }
 }
 
 async fn handle_agent_batch(
@@ -613,13 +634,21 @@ async fn handle_agent_batch(
     let width = current_terminal_width(&ctx.terminal);
     let mut batch = Vec::with_capacity(16);
     batch.push(first);
+    let mut received = 1;
     // 非阻塞合批排空已就绪的流式事件，把单帧重绘控制在 60fps 预算内
     for _ in 1..MAX_AGENT_EVENT_BATCH {
         let Ok(next_evt) = ctx.ctrl.wired.events.try_recv() else {
             break;
         };
-        batch.push(next_evt);
+        received += 1;
+        push_batch_event(&mut batch, next_evt);
     }
+    tracing::trace!(
+        received,
+        reduced = batch.len(),
+        event_backlog = ctx.ctrl.wired.events.len(),
+        "TUI event batch"
+    );
 
     let mut immediate = false;
     let mut should_refresh_snap = false;

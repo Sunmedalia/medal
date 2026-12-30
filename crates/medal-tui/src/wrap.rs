@@ -34,6 +34,10 @@ pub fn grapheme_display_width(grapheme: &str) -> usize {
 
 /// 计算文本在终端中的显示列宽（按扩展字素簇统计，制表符按 4 列计算）。
 pub fn display_width(text: &str) -> usize {
+    // 可打印 ASCII 每字节一列。控制符、组合字符和宽字符仍按完整字素处理。
+    if text.bytes().all(|b| (b' '..=b'~').contains(&b)) {
+        return text.len();
+    }
     let mut width = 0usize;
     for grapheme in text.graphemes(true) {
         width = width.saturating_add(grapheme_display_width(grapheme));
@@ -353,6 +357,20 @@ fn wrap_line_internal<'a>(
         decorative_prefix,
         hit_zones,
     );
+    // 绝大多数历史短行只有一个样式块，无需为每个字素建立临时分词对象。
+    // 有点击区域时仍逐字素记录原列到屏幕坐标的映射。
+    if hit_zones.is_none()
+        && let [span] = line.spans.as_slice()
+        && !span.content.is_empty()
+        && !span.content.contains(['\t', '\r', '\n'])
+        && b.cur_width.saturating_add(display_width(&span.content)) <= max_cols
+    {
+        b.cur_spans.push(Span::styled(
+            span.content.clone(),
+            line.style.patch(span.style),
+        ));
+        return b.finish();
+    }
     let tokens = tokenize_styled_line(line, start_col);
 
     let cont_budget = if b.cont_prefix.is_some() && b.cont_prefix_width < max_cols {
@@ -630,6 +648,31 @@ pub fn truncate_line_to_width(line: &Line<'static>, max_width: u16) -> Line<'sta
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_line_matches_grapheme_layout_including_prefix_and_style() {
+        use ratatui::style::{Color, Modifier};
+        for text in ["hello world", "中文 👩‍💻 e\u{301}", "a\tb", "a\r\nb", ""] {
+            let line = Line::from(Span::styled(text, Style::default().fg(Color::Green)))
+                .style(Style::default().add_modifier(Modifier::BOLD));
+            for width in [1, 7, 80] {
+                let prefix = Span::raw("▎ ");
+                let normal =
+                    wrap_line_with_meta(&line, width, Some(prefix.clone()), Some(&prefix), true);
+                let tracked = wrap_line_internal(
+                    &line,
+                    width,
+                    Some(prefix.clone()),
+                    Some(&prefix),
+                    true,
+                    0,
+                    Some(&[]),
+                )
+                .0;
+                assert_eq!(normal, tracked);
+            }
+        }
+    }
 
     #[test]
     fn wraps_cjk_and_hanging_indents_within_max_width() {

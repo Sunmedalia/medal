@@ -366,3 +366,55 @@ fn tui_reset_session_before_flush_preserves_resume_and_fallback_notices() {
             .any(|n| n.contains("fallback warning: missing credentials"))
     );
 }
+
+#[test]
+fn adjacent_delta_merging_preserves_turn_approval_and_lifecycle_boundaries() {
+    use medal_protocol::{CapabilityKind, StopReason, TokenUsage, ToolCallId, TurnId};
+    let turn_id = TurnId::new();
+    let text = |turn_id, delta: &str| AgentEvent::ModelTextDelta {
+        turn_id,
+        delta: delta.into(),
+    };
+    let thought = |delta: &str| AgentEvent::ModelThinkingDelta {
+        turn_id,
+        delta: delta.into(),
+    };
+    let approval = AgentEvent::ApprovalRequested {
+        turn_id,
+        call_id: ToolCallId::new("call_1").unwrap(),
+        tool_name: "shell".into(),
+        input: serde_json::json!({}),
+        capability: CapabilityKind::ProcessExec,
+        reason: "ask".into(),
+    };
+    let done = AgentEvent::TurnCompleted {
+        turn_id,
+        usage: TokenUsage::default(),
+        stop_reason: StopReason::EndTurn,
+    };
+    let other = TurnId::new();
+    let mut batch = Vec::new();
+    for event in [
+        thought("a"),
+        thought("b"),
+        text(turn_id, "中"),
+        text(turn_id, "文"),
+        approval.clone(),
+        text(turn_id, "c"),
+        text(other, "d"),
+        done.clone(),
+    ] {
+        push_batch_event(&mut batch, event);
+    }
+    assert_eq!(
+        batch,
+        [
+            thought("ab"),
+            text(turn_id, "中文"),
+            approval,
+            text(turn_id, "c"),
+            text(other, "d"),
+            done
+        ]
+    );
+}

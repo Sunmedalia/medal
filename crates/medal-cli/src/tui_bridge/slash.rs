@@ -234,9 +234,9 @@ async fn handle_idle_only_overlay_slash(
                 .apply_tui_event(TuiEvent::CompactionStarted, width);
         }
         "rewind" => {
-            let snap = ctx.ctrl.wired.handle.snapshot().await?;
+            let points = ctx.ctrl.wired.handle.rewind_points().await?;
             ctx.state
-                .apply_tui_event(TuiEvent::OpenRewindPicker(snap.rewind_points), width);
+                .apply_tui_event(TuiEvent::OpenRewindPicker(points), width);
         }
         _ => open_session_picker(ctx).await?,
     }
@@ -605,7 +605,7 @@ async fn sync_state_after_slash_continue(
         let _ = super::sync_background_jobs_status(ctx).await;
     }
     if !(ctx.state.is_busy() || ctx.state.compacting)
-        && let Ok(snap) = ctx.ctrl.wired.handle.snapshot().await
+        && let Ok(snap) = ctx.ctrl.wired.handle.status().await
     {
         if ctx.ctrl.wired.head_entry_id != prev_head {
             ctx.state

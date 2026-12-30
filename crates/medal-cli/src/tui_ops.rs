@@ -1610,7 +1610,7 @@ pub(crate) async fn handle_rename_session(ctx: &mut BridgeCtx, sid: SessionId, t
     let feedback = match ctx.ctrl.rename_any_session(sid, title).await {
         Ok(()) => {
             if sid == ctx.ctrl.wired.session_id
-                && let Ok(snap) = ctx.ctrl.wired.handle.snapshot().await
+                && let Ok(snap) = ctx.ctrl.wired.handle.status().await
             {
                 let width = current_terminal_width(&ctx.terminal);
                 let info = build_session_info(&ctx.ctrl, &snap).await;
@@ -1662,7 +1662,7 @@ pub(crate) async fn refresh_all_ui_snapshots(ctx: &mut BridgeCtx, auth_notice: O
         width,
     );
     if !(ctx.state.is_busy() || ctx.state.compacting)
-        && let Ok(snap) = ctx.ctrl.wired.handle.snapshot().await
+        && let Ok(snap) = ctx.ctrl.wired.handle.status().await
     {
         let info = build_session_info(&ctx.ctrl, &snap).await;
         ctx.state
