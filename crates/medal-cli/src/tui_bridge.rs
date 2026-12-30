@@ -5,7 +5,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{Event as CrosstermEvent, EventStream, KeyEventKind, MouseEventKind};
-use futures::{FutureExt, StreamExt};
+use futures::StreamExt;
 use medal_core::{SessionSnapshot, SessionStore, ThinkingConfig, ThinkingMode};
 use medal_protocol::{AgentEvent, ApprovalDecision, EntryId, PolicyMode, SessionId};
 use medal_provider::{ModelCatalog, ModelPricing};
@@ -170,6 +170,7 @@ impl TurnRestoreGuard {
 pub(crate) struct BridgeCtx {
     pub(crate) ctrl: SessionController,
     pub(crate) terminal: TuiTerminal,
+    pub(crate) event_stream: Option<EventStream>,
     pub(crate) state: TuiState,
     restore_guard: TurnRestoreGuard,
     history_path: std::path::PathBuf,
@@ -178,6 +179,27 @@ pub(crate) struct BridgeCtx {
     pub(crate) catalog_syncing: bool,
     pub(crate) sandbox_installing: bool,
     pub(crate) gateway_refresh_pending: bool,
+}
+
+impl BridgeCtx {
+    /// 先销毁活跃 `EventStream` 再挂起终端运行外部子进程（`$EDITOR` / `!shell`），
+    /// 返回后再重建 `EventStream`，彻底消除后台 stdin 读取线程竞态。
+    async fn suspend_for_external<F, Fut, T>(&mut self, f: F) -> Result<T, CliError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = T>,
+    {
+        let had_stream = self.event_stream.take().is_some();
+        let res = self
+            .terminal
+            .suspend_for_external(f)
+            .await
+            .map_err(map_tui_err);
+        if had_stream {
+            self.event_stream = Some(EventStream::new());
+        }
+        res
+    }
 }
 
 /// 启动富终端 Inline TUI 交互会话，统一驱动按键流、智能体事件流、异步索引与审批面板。
@@ -247,6 +269,7 @@ pub async fn run_tui_session(
     let mut ctx = Box::new(BridgeCtx {
         ctrl,
         terminal,
+        event_stream: None,
         state,
         restore_guard: TurnRestoreGuard::default(),
         history_path,
@@ -358,7 +381,6 @@ const fn is_streamable_agent_event(event: &AgentEvent) -> bool {
 
 async fn handle_crossterm_burst(
     first: CrosstermEvent,
-    event_stream: &mut EventStream,
     ctx: &mut BridgeCtx,
 ) -> Result<(bool, bool), CliError> {
     let is_wheel = matches!(
@@ -370,14 +392,15 @@ async fn handle_crossterm_burst(
     if should_quit || !is_wheel {
         return Ok((should_quit, drew));
     }
-    // 合并同一时刻堆积的滚轮惯性事件，彻底消除触控板快速滚动卡顿
+    // 仅在事件已就绪时同步排空堆积的滚轮惯性事件，避免调用 EventStream::next().now_or_never()
+    // 残留后台未完成的 stdin 读取线程。
     for _ in 0..MAX_MOUSE_COALESCE {
-        let extra = match event_stream.next().now_or_never() {
-            Some(Some(Ok(evt))) => evt,
-            Some(Some(Err(err))) => return Err(CliError::Io(err)),
-            Some(None) => return Ok((true, drew)),
-            None => break,
-        };
+        match crossterm::event::poll(Duration::ZERO) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(err) => return Err(CliError::Io(err)),
+        }
+        let extra = crossterm::event::read().map_err(CliError::Io)?;
         let still_wheel = matches!(
             extra,
             CrosstermEvent::Mouse(m)
@@ -501,13 +524,23 @@ async fn handle_agent_batch(
     Ok((quit, immediate || quit))
 }
 
+enum LoopWake {
+    Crossterm(Option<io::Result<CrosstermEvent>>),
+    Agent(Option<AgentEvent>),
+    Files(Option<Vec<String>>),
+    Bg(Option<BackgroundResult>),
+    FrameTimer,
+    Tick,
+    BgJobsTick,
+}
+
 #[allow(clippy::too_many_lines)]
 async fn run_event_loop(
     ctx: &mut BridgeCtx,
     file_rx: &mut mpsc::Receiver<Vec<String>>,
     bg_rx: &mut mpsc::Receiver<BackgroundResult>,
 ) -> Result<(), CliError> {
-    let mut event_stream = EventStream::new();
+    ctx.event_stream = Some(EventStream::new());
     let mut ticker = tokio::time::interval(Duration::from_millis(80));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut bg_jobs_ticker = tokio::time::interval(Duration::from_secs(1));
@@ -526,24 +559,46 @@ async fn run_event_loop(
         let mut immediate_redraw = false;
         let mut clock_stepped = false;
 
-        tokio::select! {
-            biased;
-            maybe_ct = event_stream.next() => {
+        let wake = {
+            let es = &mut ctx.event_stream;
+            let agent_rx = &mut ctx.ctrl.wired.events;
+            tokio::select! {
+                biased;
+                maybe_ct = async {
+                    match es.as_mut() {
+                        Some(stream) => stream.next().await,
+                        None => std::future::pending().await,
+                    }
+                } => LoopWake::Crossterm(maybe_ct),
+                maybe_agent = agent_rx.recv() => LoopWake::Agent(maybe_agent),
+                maybe_files = file_rx.recv(), if file_rx_open => LoopWake::Files(maybe_files),
+                maybe_bg = bg_rx.recv(), if bg_rx_open => LoopWake::Bg(maybe_bg),
+                () = &mut frame_timer, if has_pending_frame => LoopWake::FrameTimer,
+                _ = ticker.tick(), if animate => LoopWake::Tick,
+                _ = bg_jobs_ticker.tick(), if poll_bg_jobs => LoopWake::BgJobsTick,
+            }
+        };
+
+        match wake {
+            LoopWake::Crossterm(maybe_ct) => {
                 clock_stepped |= pacer.sync_clock(&mut ctx.state, Instant::now());
                 match maybe_ct {
                     Some(Ok(ct_evt)) => {
-                        let (quit, drew) = handle_crossterm_burst(ct_evt, &mut event_stream, ctx).await?;
+                        let (quit, drew) = handle_crossterm_burst(ct_evt, ctx).await?;
                         if quit {
                             break;
                         }
                         needs_redraw |= drew;
                         immediate_redraw |= drew;
                     }
-                    Some(Err(err)) => return Err(CliError::Io(err)),
+                    Some(Err(err)) => {
+                        ctx.event_stream = None;
+                        return Err(CliError::Io(err));
+                    }
                     None => break,
                 }
             }
-            maybe_agent = ctx.ctrl.wired.events.recv() => {
+            LoopWake::Agent(maybe_agent) => {
                 clock_stepped |= pacer.sync_clock(&mut ctx.state, Instant::now());
                 let Some(first_evt) = maybe_agent else {
                     break;
@@ -555,18 +610,19 @@ async fn run_event_loop(
                 needs_redraw = true;
                 immediate_redraw |= immediate;
             }
-            maybe_files = file_rx.recv(), if file_rx_open => {
+            LoopWake::Files(maybe_files) => {
                 clock_stepped |= pacer.sync_clock(&mut ctx.state, Instant::now());
                 if let Some(files) = maybe_files {
                     let w = current_terminal_width(&ctx.terminal);
-                    ctx.state.apply_tui_event(TuiEvent::FileIndexReady(files), w);
+                    ctx.state
+                        .apply_tui_event(TuiEvent::FileIndexReady(files), w);
                     needs_redraw = true;
                     immediate_redraw = true;
                 } else {
                     file_rx_open = false;
                 }
             }
-            maybe_bg = bg_rx.recv(), if bg_rx_open => {
+            LoopWake::Bg(maybe_bg) => {
                 clock_stepped |= pacer.sync_clock(&mut ctx.state, Instant::now());
                 if let Some(res) = maybe_bg {
                     tui_ops::handle_background_result(res, ctx).await;
@@ -576,19 +632,19 @@ async fn run_event_loop(
                     bg_rx_open = false;
                 }
             }
-            () = &mut frame_timer, if has_pending_frame => {
+            LoopWake::FrameTimer => {
                 clock_stepped |= pacer.sync_clock(&mut ctx.state, Instant::now());
                 needs_redraw = true;
                 immediate_redraw = true;
             }
-            _ = ticker.tick(), if animate => {
+            LoopWake::Tick => {
                 clock_stepped |= pacer.sync_clock(&mut ctx.state, Instant::now());
                 if pacer.dirty {
                     needs_redraw = true;
                     immediate_redraw = true;
                 }
             }
-            _ = bg_jobs_ticker.tick(), if poll_bg_jobs => {
+            LoopWake::BgJobsTick => {
                 if sync_background_jobs_status(ctx).await {
                     needs_redraw = true;
                     immediate_redraw = true;
@@ -613,6 +669,7 @@ async fn run_event_loop(
         }
     }
 
+    ctx.event_stream = None;
     Ok(())
 }
 
@@ -944,7 +1001,6 @@ async fn handle_open_external_editor(
     let ws = ctx.ctrl.cfg.workspace_root.clone();
 
     let status_res = ctx
-        .terminal
         .suspend_for_external(|| {
             let path = tmp_path.clone();
             async move {
@@ -956,8 +1012,7 @@ async fn handle_open_external_editor(
                     .await
             }
         })
-        .await
-        .map_err(map_tui_err)?;
+        .await?;
 
     match status_res {
         Ok(status) if status.success() => match std::fs::read_to_string(&tmp_path) {
@@ -965,6 +1020,7 @@ async fn handle_open_external_editor(
                 let normalized = edited.replace("\r\n", "\n");
                 let cleaned = normalized.strip_suffix('\n').unwrap_or(&normalized);
                 ctx.state.composer.set_text(cleaned);
+                ctx.state.refresh_autocomplete();
                 let msg = if cleaned.trim().is_empty() {
                     "Cleared composer from external editor"
                 } else {
@@ -1075,10 +1131,8 @@ async fn handle_local_shell(command: &str, ctx: &mut BridgeCtx) -> Result<(), Cl
         }
     } else {
         let exec_res = ctx
-            .terminal
             .suspend_for_external(|| async move { run_local_shell(&cmd_owned, &ws).await })
-            .await
-            .map_err(map_tui_err)?;
+            .await?;
         match exec_res {
             Ok(code) => (Some(code), None, None),
             Err(CliError::Interrupted) => (None, Some("local shell interrupted".to_owned()), None),

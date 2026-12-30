@@ -376,24 +376,114 @@ fn select_subagent_final_text(prior_steps: &[String], last_step: &str) -> String
     const SUBSTANTIVE_TEXT_CHARS: usize = 120;
 
     let last = last_step.trim();
-    let prior = prior_steps.join("\n\n");
+    let non_empty_prior: Vec<&str> = prior_steps
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|step| !step.is_empty())
+        .collect();
     if last.is_empty() {
-        return prior;
+        return non_empty_prior.join("\n\n");
     }
-    if prior.is_empty() {
+    if non_empty_prior.is_empty() {
         return last.to_owned();
     }
 
-    let last_chars = last.chars().count();
-    let prior_chars = prior.chars().count();
-    let last_is_short_ack = last_chars < SUBSTANTIVE_TEXT_CHARS && prior_chars > last_chars;
-    let prior_is_substantive =
-        (prior_chars >= SUBSTANTIVE_TEXT_CHARS || prior.contains('\n')) && last_chars < prior_chars;
-    if last_is_short_ack || prior_is_substantive {
-        format!("{prior}\n\n{last}")
+    // 逐条检查单个前序步骤是否具备实质性内容（避免对 join("\n\n") 后的拼接串误判包含换行）
+    let has_substantive_prior_step = non_empty_prior
+        .iter()
+        .any(|step| step.chars().count() >= SUBSTANTIVE_TEXT_CHARS || step.contains('\n'));
+    if is_trivial_acknowledgment(last) && has_substantive_prior_step {
+        format!("{}\n\n{last}", non_empty_prior.join("\n\n"))
     } else {
         last.to_owned()
     }
+}
+
+fn is_trivial_acknowledgment(text: &str) -> bool {
+    let trimmed = text.trim_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '.' | '!'
+                    | '?'
+                    | ','
+                    | ';'
+                    | ':'
+                    | '-'
+                    | '—'
+                    | '…'
+                    | '。'
+                    | '！'
+                    | '？'
+                    | '，'
+                    | '、'
+                    | '"'
+                    | '\''
+                    | ')'
+                    | ']'
+            )
+    });
+    if trimmed.is_empty() {
+        return true;
+    }
+    let normalized = trimmed
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    matches!(
+        normalized.as_str(),
+        "done"
+            | "all done"
+            | "done now"
+            | "i'm done"
+            | "im done"
+            | "i am done"
+            | "completed"
+            | "complete"
+            | "task completed"
+            | "task complete"
+            | "task is done"
+            | "task is complete"
+            | "all tasks completed"
+            | "all set"
+            | "finished"
+            | "all finished"
+            | "ok"
+            | "okay"
+            | "got it"
+            | "understood"
+            | "noted"
+            | "acknowledged"
+            | "thanks"
+            | "thank you"
+            | "sure"
+            | "confirmed"
+            | "ready"
+            | "that's all"
+            | "thats all"
+            | "that is all"
+            | "that's it"
+            | "thats it"
+            | "that is it"
+            | "nothing else"
+            | "updated"
+            | "saved"
+            | "recorded"
+            | "logged"
+            | "完成"
+            | "已完成"
+            | "好了"
+            | "好的"
+            | "收到"
+            | "明白"
+            | "搞定"
+            | "已搞定"
+            | "结束了"
+            | "已更新"
+            | "已保存"
+    )
 }
 
 fn sanitize_subagent_error(raw: &str) -> String {
@@ -416,10 +506,42 @@ mod tests {
     #[test]
     fn select_subagent_final_text_preserves_substantive_analysis_before_tiny_ack() {
         let detailed = "Found 3 critical bugs:\n1. policy.rs consume_balanced_parens ignores nested quotes\n2. pipeline.rs hangs on leaked ProgressSender\n3. runtime.rs swallows triggering user message on overflow";
-        let combined = select_subagent_final_text(&[detailed.to_owned()], "Done.");
-        assert!(combined.contains("Found 3 critical bugs:"));
-        assert!(combined.contains("policy.rs consume_balanced_parens"));
-        assert!(combined.ends_with("Done."));
+        for ack in [
+            "Done.",
+            "All set!",
+            "Completed.",
+            "OK",
+            "Got it.",
+            "Finished",
+        ] {
+            let combined = select_subagent_final_text(&[detailed.to_owned()], ack);
+            assert!(combined.contains("Found 3 critical bugs:"), "ack={ack}");
+            assert!(
+                combined.contains("policy.rs consume_balanced_parens"),
+                "ack={ack}"
+            );
+            assert!(combined.ends_with(ack), "ack={ack}");
+        }
+
+        // 多个短过渡旁白拼接产生的 `\n\n` 不得被误判为实质性前序内容，且简短精确结论不得被污染
+        let two_narrations = vec![
+            "Let me read file A.".to_owned(),
+            "Now checking file B.".to_owned(),
+        ];
+        for concise_answer in ["Yes, line 12.", "42", "No, it is safe."] {
+            assert_eq!(
+                select_subagent_final_text(&two_narrations, concise_answer),
+                concise_answer
+            );
+            assert_eq!(
+                select_subagent_final_text(&[detailed.to_owned()], concise_answer),
+                concise_answer
+            );
+        }
+        assert_eq!(
+            select_subagent_final_text(&two_narrations, "Done."),
+            "Done."
+        );
 
         // 短过渡旁白 + 完整最终总结：仅保留最终总结
         let final_report = "Complete audit report: checked all 12 files in crates/medal-core/src and verified all invariants hold with full test coverage across lexer, pipeline, compaction, and subagent.";

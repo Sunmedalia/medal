@@ -286,8 +286,8 @@ mod unix_fd {
     use medal_core::{PathAccess, SandboxError};
     use rustix::fd::OwnedFd;
     use rustix::fs::{
-        AtFlags, FileType, Mode, OFlags, fcntl_setfl, mkdirat, open, openat, renameat, statat,
-        unlinkat,
+        AtFlags, FileType, Mode, OFlags, fchmod, fcntl_setfl, mkdirat, open, openat, renameat,
+        statat, unlinkat,
     };
     use rustix::io::Errno;
 
@@ -420,9 +420,9 @@ mod unix_fd {
                 }
             }
 
-            // 校验目标路径当前并非软链接或非常规文件（FIFO/目录/设备），并继承已有权限位
+            // 校验目标路径当前并非软链接、非常规文件或只读文件（无属主写权限位），并保留已有权限位
             let default_mode = Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::ROTH;
-            let file_mode = match statat(&dir_fd, *leaf, AtFlags::SYMLINK_NOFOLLOW) {
+            let existing_mode = match statat(&dir_fd, *leaf, AtFlags::SYMLINK_NOFOLLOW) {
                 Ok(st) => {
                     let ft = FileType::from_raw_mode(st.st_mode);
                     if ft == FileType::Symlink {
@@ -439,9 +439,17 @@ mod unix_fd {
                             ),
                         });
                     }
-                    Mode::from_raw_mode(st.st_mode & 0o777)
+                    if st.st_mode & 0o200 == 0 {
+                        return Err(SandboxError::ExecutionFailed {
+                            message: format!(
+                                "refusing to overwrite read-only file '{}' (permission denied)",
+                                canonical.display()
+                            ),
+                        });
+                    }
+                    Some(Mode::from_raw_mode(st.st_mode & 0o777))
                 }
-                Err(Errno::NOENT) => default_mode,
+                Err(Errno::NOENT) => None,
                 Err(err) => {
                     return Err(SandboxError::ExecutionFailed {
                         message: format!("failed to inspect '{}': {err}", canonical.display()),
@@ -449,8 +457,22 @@ mod unix_fd {
                 }
             };
 
+            let create_mode = existing_mode.unwrap_or(default_mode);
             let (tmp_name, mut tmp_file) =
-                create_unique_temp_in_dir(&dir_fd, file_mode, &canonical)?;
+                create_unique_temp_in_dir(&dir_fd, create_mode, &canonical)?;
+
+            if let Some(mode) = existing_mode
+                && let Err(err) = fchmod(&tmp_file, mode)
+            {
+                drop(tmp_file);
+                let _ = unlinkat(&dir_fd, tmp_name.as_str(), AtFlags::empty());
+                return Err(SandboxError::ExecutionFailed {
+                    message: format!(
+                        "failed to preserve file permissions for '{}': {err}",
+                        canonical.display()
+                    ),
+                });
+            }
 
             if let Err(err) = tmp_file.write_all(data) {
                 drop(tmp_file);
@@ -865,5 +887,38 @@ mod tests {
             !outside.path().join("write_probe.txt").exists(),
             "TOCTOU race escaped write outside workspace!"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_atomic_rejects_read_only_files_and_preserves_mode_despite_umask() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let ws = tempdir().unwrap();
+        let guard = WorkspacePathGuard::new(ws.path()).unwrap();
+
+        // 1. 只读文件（无属主写权限位 0o200）必须拒绝覆盖且保持原内容不变
+        let ro_path = ws.path().join("readonly.txt");
+        std::fs::write(&ro_path, "immutable").unwrap();
+        std::fs::set_permissions(&ro_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        let err = guard
+            .write_file_atomic(Path::new("readonly.txt"), b"overwritten")
+            .unwrap_err();
+        assert!(matches!(err, SandboxError::ExecutionFailed { .. }));
+        assert_eq!(std::fs::read_to_string(&ro_path).unwrap(), "immutable");
+        // 恢复写权限便于 tempdir 清理
+        std::fs::set_permissions(&ro_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        // 2. 替换已有可执行/组可写文件时，fchmod 必须完整保留原权限位（不被 umask 0o022 剥离组写位）
+        let exec_path = ws.path().join("script.sh");
+        std::fs::write(&exec_path, "#!/bin/sh\necho old\n").unwrap();
+        std::fs::set_permissions(&exec_path, std::fs::Permissions::from_mode(0o775)).unwrap();
+
+        guard
+            .write_file_atomic(Path::new("script.sh"), b"#!/bin/sh\necho new\n")
+            .unwrap();
+        let actual_mode = std::fs::metadata(&exec_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(actual_mode, 0o775);
     }
 }

@@ -205,26 +205,60 @@ fn scan_session_dir(
     Ok(Some((discovered, index, load_state)))
 }
 
-/// 判断不含换行符的末尾残缺行是否属于掉电引起的 `\0` 零字节块损坏：
-/// - 纯 `\0` 块（可带前导 ASCII 空白）；
-/// - 以 `\0` 开头的残缺尾行；
-/// - 合法前缀（截断的 JSON 或缺换行的 JSON）后紧跟 `\0` 字节块。
-fn is_nul_corrupted_tail(line: &[u8]) -> bool {
+/// 末尾含 `\0` 字节块的分类结果。
+enum NulTailKind {
+    /// 非合法掉电 NUL 尾（如 `\0` 后出现非零字节或无效完整对象）：必须上报 `CorruptedLog`。
+    Invalid,
+    /// 纯 `\0` 块或截断 JSON 后紧跟全 `\0` 字节块：可安全丢弃回上一个完整换行边界。
+    Discardable,
+    /// 完整合法的 `SessionEntry`（且 `schema_version` 兼容）后紧跟全 `\0` 字节块：
+    /// 保留并恢复该记录，仅截断尾部 `\0` 后缀并在修复时补齐换行符。
+    RecoverableEntry {
+        entry: Box<SessionEntry>,
+        valid_prefix_len: usize,
+    },
+}
+
+/// 分类不含换行符的末尾残缺行是否属于掉电引起的 `\0` 零字节块损坏：
+/// - 严格要求 `trimmed[first_nul..]` 全部为 `0u8`，若其后出现任何非零字节立即判定为 `Invalid`；
+/// - 若 `first_nul` 之前已反序列化为完整合法的 `SessionEntry`（且版本匹配），返回 `RecoverableEntry`
+///   避免静默丢失有效记录；
+/// - 若为纯 `\0` 块或截断 JSON 前缀 + 全 `\0` 尾，返回 `Discardable`。
+fn classify_nul_tail(line: &[u8], line_num: usize) -> Result<NulTailKind, StoreError> {
     let Some(first_non_ws) = line.iter().position(|b| !b.is_ascii_whitespace()) else {
-        return false;
+        return Ok(NulTailKind::Invalid);
     };
     let trimmed = &line[first_non_ws..];
     let Some(first_nul) = trimmed.iter().position(|b| *b == 0) else {
-        return false;
+        return Ok(NulTailKind::Invalid);
     };
+    if !trimmed[first_nul..].iter().all(|b| *b == 0) {
+        return Ok(NulTailKind::Invalid);
+    }
     if first_nul == 0 {
-        return true;
+        return Ok(NulTailKind::Discardable);
     }
     let prefix = &trimmed[..first_nul];
-    match serde_json::from_slice::<serde_json::Value>(prefix) {
-        Ok(serde_json::Value::Object(_)) => true,
-        Ok(_) => false,
-        Err(err) => err.is_eof(),
+    match serde_json::from_slice::<SessionEntry>(prefix) {
+        Ok(entry) => {
+            if entry.schema_version != PROTOCOL_SCHEMA_VERSION {
+                return Err(StoreError::CorruptedLog {
+                    line: line_num,
+                    message: format!(
+                        "incompatible schema_version {} (supported: {PROTOCOL_SCHEMA_VERSION})",
+                        entry.schema_version
+                    ),
+                });
+            }
+            Ok(NulTailKind::RecoverableEntry {
+                entry: Box::new(entry),
+                valid_prefix_len: first_non_ws + first_nul,
+            })
+        }
+        Err(_) => match serde_json::from_slice::<serde_json::Value>(prefix) {
+            Err(err) if err.is_eof() => Ok(NulTailKind::Discardable),
+            Ok(_) | Err(_) => Ok(NulTailKind::Invalid),
+        },
     }
 }
 
@@ -241,12 +275,13 @@ fn parse_jsonl_bytes(
     let mut entries = Vec::new();
     let mut offset = 0;
     for (idx, line) in raw.split_inclusive(|b| *b == b'\n').enumerate() {
+        let line_num = idx + 1;
         if !line.iter().all(u8::is_ascii_whitespace) {
             match serde_json::from_slice::<SessionEntry>(line) {
                 Ok(entry) => {
                     if entry.schema_version != PROTOCOL_SCHEMA_VERSION {
                         return Err(StoreError::CorruptedLog {
-                            line: idx + 1,
+                            line: line_num,
                             message: format!(
                                 "incompatible schema_version {} (supported: {PROTOCOL_SCHEMA_VERSION})",
                                 entry.schema_version
@@ -255,22 +290,50 @@ fn parse_jsonl_bytes(
                     }
                     entries.push(entry);
                 }
-                Err(err)
-                    if recover_truncated_tail
-                        && !line.ends_with(b"\n")
-                        && (err.is_eof() || is_nul_corrupted_tail(line)) =>
-                {
-                    tracing::warn!(
-                        %session_id,
-                        line = idx + 1,
-                        error = %err,
-                        "ignoring truncated or NUL-corrupted trailing JSONL record during session recovery"
-                    );
-                    break;
+                Err(err) if recover_truncated_tail && !line.ends_with(b"\n") => {
+                    if err.is_eof() {
+                        tracing::warn!(
+                            %session_id,
+                            line = line_num,
+                            error = %err,
+                            "ignoring truncated trailing JSONL record during session recovery"
+                        );
+                        break;
+                    }
+                    match classify_nul_tail(line, line_num)? {
+                        NulTailKind::RecoverableEntry {
+                            entry,
+                            valid_prefix_len,
+                        } => {
+                            tracing::warn!(
+                                %session_id,
+                                line = line_num,
+                                "recovered complete trailing JSONL record before NUL tail block"
+                            );
+                            entries.push(*entry);
+                            offset += valid_prefix_len;
+                            break;
+                        }
+                        NulTailKind::Discardable => {
+                            tracing::warn!(
+                                %session_id,
+                                line = line_num,
+                                error = %err,
+                                "ignoring NUL-corrupted trailing JSONL record during session recovery"
+                            );
+                            break;
+                        }
+                        NulTailKind::Invalid => {
+                            return Err(StoreError::CorruptedLog {
+                                line: line_num,
+                                message: err.to_string(),
+                            });
+                        }
+                    }
                 }
                 Err(err) => {
                     return Err(StoreError::CorruptedLog {
-                        line: idx + 1,
+                        line: line_num,
                         message: err.to_string(),
                     });
                 }
@@ -313,10 +376,10 @@ fn prepare_append_sync(
     )?;
     if valid_len < raw.len() {
         file.set_len(valid_len as u64).map_err(io_error)?;
-        file.seek(SeekFrom::End(0)).map_err(io_error)?;
-    } else {
-        // 最后一条 JSON 已完整写入，只缺换行符。
-        file.seek(SeekFrom::End(0)).map_err(io_error)?;
+    }
+    file.seek(SeekFrom::End(0)).map_err(io_error)?;
+    if valid_len > 0 && raw[valid_len - 1] != b'\n' {
+        // 最后一条 JSON 完整写入（含裁去尾部 NUL 后恢复的记录）仅缺换行符时补齐 `\n`。
         file.write_all(b"\n").map_err(io_error)?;
     }
     Ok(true)
@@ -502,6 +565,7 @@ impl SessionStore for JsonlSessionStore {
             .map(|(entries, _)| entries)
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn list_sessions(&self) -> Result<Vec<SessionMeta>, StoreError> {
         let root_dir = self.root_dir.clone();
         let scan = tokio::task::spawn_blocking(move || scan_session_dir(&root_dir))
@@ -523,10 +587,16 @@ impl SessionStore for JsonlSessionStore {
 
             if let Some(cached) = index.entries.get(&file.key)
                 && cached.stamp() == file.stamp
-                && cached.meta.id == file.session_id
             {
-                metas.push(cached.meta.clone());
-                continue;
+                if cached.invalid {
+                    continue;
+                }
+                if let Some(meta) = &cached.meta
+                    && meta.id == file.session_id
+                {
+                    metas.push(meta.clone());
+                    continue;
+                }
             }
 
             match self.load_entries_with_stamp(&file.session_id).await {
@@ -549,11 +619,22 @@ impl SessionStore for JsonlSessionStore {
                         index_changed = true;
                     }
                 }
-                Err(err) => {
+                Err(err @ StoreError::CorruptedLog { .. }) => {
                     tracing::warn!(
                         session_id = %file.session_id,
                         error = %err,
                         "skipping corrupted or incompatible session file during list_sessions"
+                    );
+                    index
+                        .entries
+                        .insert(file.key, IndexedSession::invalid(file.stamp));
+                    index_changed = true;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        session_id = %file.session_id,
+                        error = %err,
+                        "skipping unreadable session file during list_sessions"
                     );
                     if index.entries.remove(&file.key).is_some() {
                         index_changed = true;
@@ -740,6 +821,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn jsonl_store_recovers_trailing_nul_blocks_and_partial_json_nul_tail() {
         let dir = tempdir().unwrap();
         let store = JsonlSessionStore::new(dir.path());
@@ -782,9 +864,7 @@ mod tests {
                 &[0u8; 512],
             ]
             .concat(),
-            // 4. NUL 前缀 + 残缺尾行
-            [valid_line.as_bytes(), b"\0\0\0{\"schema_version\":1"].concat(),
-            // 5. 仅含空白后跟 NUL 尾
+            // 4. 仅含空白后跟全 NUL 尾
             [valid_line.as_bytes(), b"   \0\0\0\0"].concat(),
         ];
 
@@ -804,6 +884,49 @@ mod tests {
                 strict_store.load_entries(&sid).await.unwrap(),
                 vec![e1.clone(), e2.clone()]
             );
+        }
+
+        // 5. 完整合法的 SessionEntry 后仅跟纯 NUL 字节块时必须恢复该条目（而非静默删除！），
+        // 并在下次追加时仅截断 NUL 后缀并补齐换行符
+        let e3 = SessionEntry::new(
+            Some(e2.id),
+            3_000,
+            EntryPayload::UserMessage {
+                content: vec![ContentBlock::text("after recovered nul entry")],
+            },
+        );
+        let valid_before_nul = [
+            valid_line.as_bytes(),
+            serde_json::to_string(&e2).unwrap().as_bytes(),
+            &[0u8; 512],
+        ]
+        .concat();
+        fs::write(&path, &valid_before_nul).await.unwrap();
+        assert_eq!(
+            store.load_entries(&sid).await.unwrap(),
+            vec![e1.clone(), e2.clone()]
+        );
+        store.append(&sid, &e3).await.unwrap();
+        assert_eq!(
+            strict_store.load_entries(&sid).await.unwrap(),
+            vec![e1.clone(), e2.clone(), e3.clone()]
+        );
+
+        // 6. NUL 之后若出现任何非 NUL 字节（非掉电尾部清零块），必须上报 CorruptedLog 而非静默吞掉
+        for non_zero_after_nul in [
+            [valid_line.as_bytes(), b"\0\0\0{\"schema_version\":1"].concat(),
+            [
+                valid_line.as_bytes(),
+                serde_json::to_string(&e2).unwrap().as_bytes(),
+                b"\0\0trailing-garbage",
+            ]
+            .concat(),
+        ] {
+            fs::write(&path, &non_zero_after_nul).await.unwrap();
+            assert!(matches!(
+                store.load_entries(&sid).await,
+                Err(StoreError::CorruptedLog { line: 2, .. })
+            ));
         }
 
         // 文件仅含纯 NUL 块（首条写入前掉电）也可干净截断恢复
@@ -1128,9 +1251,43 @@ mod tests {
         ));
 
         // 但 list_sessions() 跳过全部异常文件，正常返回健康会话
+        store.reset_parse_count();
         let listed = store.list_sessions().await.unwrap();
         let ids: Vec<SessionId> = listed.iter().map(|m| m.id).collect();
         assert_eq!(ids, vec![healthy_b, healthy_a]);
+        assert!(store.parse_count() >= 3);
+
+        // 负缓存命中：再次调用 list_sessions() 时不再重复解析未变化的损坏/未来 schema 文件
+        store.reset_parse_count();
+        let listed_again = store.list_sessions().await.unwrap();
+        assert_eq!(listed_again, listed);
+        assert_eq!(
+            store.parse_count(),
+            0,
+            "negative cache should skip re-parsing unchanged corrupted/incompatible files"
+        );
+
+        // 一旦异常文件被修复（FileStamp 变化），应重新解析并恢复展示
+        let repaired_entry = SessionEntry::new(
+            None,
+            3_000,
+            EntryPayload::SessionCreated {
+                model: "m-repaired".to_owned(),
+                system_prompt: "sys".to_owned(),
+                workspace_root: None,
+            },
+        );
+        fs::write(
+            store.session_file_path(&mid_corrupt),
+            format!("{}\n", serde_json::to_string(&repaired_entry).unwrap()),
+        )
+        .await
+        .unwrap();
+        store.reset_parse_count();
+        let after_repair = store.list_sessions().await.unwrap();
+        assert_eq!(store.parse_count(), 1);
+        let after_ids: Vec<SessionId> = after_repair.iter().map(|m| m.id).collect();
+        assert_eq!(after_ids, vec![mid_corrupt, healthy_b, healthy_a]);
     }
 
     #[tokio::test]

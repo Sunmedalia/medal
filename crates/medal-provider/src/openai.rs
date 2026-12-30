@@ -430,7 +430,7 @@ impl ModelProvider for OpenAiProvider {
             .json(&body)
             .send()
             .await
-            .map_err(|err| map_reqwest_error(&err))?;
+            .map_err(map_reqwest_error)?;
 
         let status = response.status();
         if !status.is_success() {

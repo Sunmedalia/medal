@@ -395,6 +395,8 @@ pub struct TestSurface {
     pub mouse_capture: bool,
     /// 同步帧计数（用于断言原子性）。
     pub sync_frames: usize,
+    /// `cursor_position` 查询次数（用于断言运行期不触发同步 stdin 光标查询）。
+    pub cursor_position_calls: usize,
 }
 
 impl TestSurface {
@@ -408,6 +410,7 @@ impl TestSurface {
             in_alt_screen: false,
             mouse_capture: false,
             sync_frames: 0,
+            cursor_position_calls: 0,
         }
     }
 
@@ -438,6 +441,7 @@ impl TerminalSurface for TestSurface {
     }
 
     fn cursor_position(&mut self) -> Result<Position, TuiError> {
+        self.cursor_position_calls = self.cursor_position_calls.saturating_add(1);
         Ok(self.cursor_pos)
     }
 
@@ -621,7 +625,7 @@ impl<S: TerminalSurface> InlineTerminal<S> {
         self.screen_size
     }
 
-    /// 主动向终端查询并更新缓存的窗口尺寸；尺寸变化时在 Inline 模式下重新探测光标位置以抵消终端 reflow 错位。
+    /// 主动向终端查询并更新缓存的窗口尺寸；尺寸变化时在不读取 stdin 的前提下安全收敛视口锚点。
     pub fn refresh_size(&mut self) -> Result<Size, TuiError> {
         let size = self.surface.size()?;
         if size != self.screen_size {
@@ -633,16 +637,21 @@ impl<S: TerminalSurface> InlineTerminal<S> {
     fn reanchor_on_resize(&mut self, new_size: Size) {
         self.screen_size = new_size;
         let max_y = new_size.height.saturating_sub(1);
-        if self.alt_screen {
-            self.viewport_area.y = self.viewport_area.y.min(max_y);
+        // 严禁在 EventStream 活跃或 BeginSynchronizedUpdate 期间调用 cursor_position() 读 stdin；
+        // 直接按新终端高度将视口起行与缓存光标相对偏移收敛到合法边界内。
+        let clamped_h = self.viewport_area.height.min(new_size.height);
+        let max_top = if clamped_h > 0 {
+            new_size.height.saturating_sub(clamped_h)
         } else {
-            let reanchored_y = self.surface.cursor_position().ok().map_or_else(
-                || self.viewport_area.y.min(max_y),
-                |pos| pos.y.saturating_sub(self.last_cursor_offset_y).min(max_y),
-            );
-            self.viewport_area.y = reanchored_y;
-        }
+            max_y
+        };
+        self.viewport_area.y = self.viewport_area.y.min(max_top).min(max_y);
         self.viewport_area.width = new_size.width;
+        self.viewport_area.height = clamped_h;
+        self.last_cursor_offset_y = self
+            .last_cursor_offset_y
+            .min(clamped_h.saturating_sub(1))
+            .min(max_y);
         self.dirty_all = true;
     }
 
@@ -746,8 +755,11 @@ impl<S: TerminalSurface> InlineTerminal<S> {
             .draw_cells(diff_cells.into_iter().map(|(x, y, c)| (x, y + offset_y, c)))?;
         std::mem::swap(&mut self.previous_buf, &mut self.current_buf);
 
-        self.last_cursor_offset_y =
-            relative_cursor.map_or(0, |(_, cy)| cy.min(target_h.saturating_sub(1)));
+        if let Some((_, cy)) = relative_cursor {
+            self.last_cursor_offset_y = cy.min(target_h.saturating_sub(1));
+        } else {
+            self.last_cursor_offset_y = self.last_cursor_offset_y.min(target_h.saturating_sub(1));
+        }
         let abs_cursor = relative_cursor.map(|(cx, cy)| {
             Position::new(
                 cx.min(self.screen_size.width.saturating_sub(1)),
@@ -1241,28 +1253,53 @@ mod tests {
     }
 
     #[test]
-    fn refresh_size_clamps_inline_viewport_on_shrink_and_reprobes_reflow() {
+    fn refresh_size_and_sync_inline_frame_clamp_viewport_without_querying_stdin_cursor() {
         let mut surface = TestSurface::new(80, 24);
         surface.cursor_pos = Position::new(0, 20);
         let mut term = InlineTerminal::new(surface).unwrap();
         assert_eq!(term.viewport_area().y, 20);
+        assert_eq!(term.surface().cursor_position_calls, 1);
 
         term.surface.resize(80, 10);
         let new_sz = term.refresh_size().unwrap();
         assert_eq!(new_sz, Size::new(80, 10));
         assert!(term.viewport_area().y < 10);
+        assert_eq!(
+            term.surface().cursor_position_calls,
+            1,
+            "refresh_size must not call cursor_position() while EventStream is active"
+        );
+
         term.sync_inline_frame(&[], 4, |area, buf| {
             Paragraph::new("ok").render(area, buf);
             Some((2, 2))
         })
         .unwrap();
         assert!(term.viewport_area().y + term.viewport_area().height <= 10);
+        assert_eq!(term.last_cursor_offset_y, 2);
+        assert_eq!(term.surface().cursor_position_calls, 1);
 
-        // 模拟终端变宽引发内容 reflow，光标上移至 y = 5（相对偏移为 2）-> 视口应重锚至 y = 3
-        term.surface.resize(120, 24);
-        term.surface.cursor_pos = Position::new(2, 5);
-        term.refresh_size().unwrap();
-        assert_eq!(term.viewport_area().y, 3);
+        // 光标在流式输出期间隐藏时仍保持 last_cursor_offset_y 合理且不读 stdin
+        term.sync_inline_frame(&[], 4, |area, buf| {
+            Paragraph::new("streaming").render(area, buf);
+            None
+        })
+        .unwrap();
+        assert_eq!(term.last_cursor_offset_y, 2);
+
+        // 视口在 sync_inline_frame 内部遇到尺寸变更时同样不得调用 cursor_position()
+        term.surface.resize(120, 6);
+        term.sync_inline_frame(&[], 3, |area, buf| {
+            Paragraph::new("resized").render(area, buf);
+            None
+        })
+        .unwrap();
+        assert!(term.viewport_area().y + term.viewport_area().height <= 6);
+        assert_eq!(
+            term.surface().cursor_position_calls,
+            1,
+            "sync_inline_frame must never call cursor_position() inside begin_sync()"
+        );
     }
 
     #[test]

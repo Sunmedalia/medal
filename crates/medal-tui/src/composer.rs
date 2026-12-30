@@ -323,6 +323,7 @@ pub struct ComposerState {
     history: Vec<String>,
     history_idx: Option<usize>,
     history_draft: String,
+    history_draft_pastes: Vec<PasteSnippet>,
     reverse_search: Option<ReverseSearchState>,
 }
 
@@ -346,8 +347,15 @@ impl ComposerState {
             history: Vec::new(),
             history_idx: None,
             history_draft: String::new(),
+            history_draft_pastes: Vec::new(),
             reverse_search: None,
         }
+    }
+
+    /// 计算输入区域可用正文列宽（与 `desired_height`、`render` 及按键移动统一对齐）。
+    pub const fn inner_width_for(total_width: u16) -> u16 {
+        let w = total_width.saturating_sub(6);
+        if w < 1 { 1 } else { w }
     }
 
     fn bump_revision(&mut self) {
@@ -388,6 +396,7 @@ impl ComposerState {
         self.pastes.clear();
         self.history_idx = None;
         self.history_draft.clear();
+        self.history_draft_pastes.clear();
         self.reverse_search = None;
     }
 
@@ -399,6 +408,8 @@ impl ComposerState {
         self.sticky_col = None;
         self.pastes.clear();
         self.history_idx = None;
+        self.history_draft.clear();
+        self.history_draft_pastes.clear();
     }
 
     /// 替换字节区间 `[start..end]` 为新文本并将光标移至插入尾部。
@@ -499,45 +510,24 @@ impl ComposerState {
         bs % 2 == 1
     }
 
+    /// 非破坏性地返回展开全部粘贴胶囊占位符后的完整编辑文本（供 `$EDITOR` 草稿导出等使用）。
+    pub fn expanded_text(&self) -> String {
+        expand_paste_placeholders(&self.text, &self.pastes)
+    }
+
     /// 取出并展开折叠胶囊后的完整提交文本，同时清空编辑器。
     ///
     /// 仅在整体为空白时返回空串；否则仅剥离前导空行与尾部空白，完整保留首行代码缩进。
     pub fn take_submission(&mut self) -> String {
         let raw = std::mem::take(&mut self.text);
         let pastes = std::mem::take(&mut self.pastes);
-        let expanded = if pastes.is_empty() {
-            raw
-        } else {
-            let mut out = String::with_capacity(raw.len());
-            let mut pos = 0usize;
-            let mut used = vec![false; pastes.len()];
-            while pos < raw.len() {
-                let best = pastes
-                    .iter()
-                    .enumerate()
-                    .filter(|(idx, _)| !used[*idx])
-                    .filter_map(|(idx, p)| {
-                        raw[pos..]
-                            .find(&p.placeholder)
-                            .map(|rel| (pos + rel, idx, p))
-                    })
-                    .min_by_key(|(abs_start, idx, _)| (*abs_start, *idx));
-                let Some((start, idx, snippet)) = best else {
-                    out.push_str(&raw[pos..]);
-                    break;
-                };
-                out.push_str(&raw[pos..start]);
-                out.push_str(&snippet.content);
-                used[idx] = true;
-                pos = start + snippet.placeholder.len();
-            }
-            out
-        };
+        let expanded = expand_paste_placeholders(&raw, &pastes);
         self.cursor = 0;
         self.bump_revision();
         self.sticky_col = None;
         self.history_idx = None;
         self.history_draft.clear();
+        self.history_draft_pastes.clear();
         self.reverse_search = None;
         finalize_submission(&expanded)
     }
@@ -752,7 +742,7 @@ impl ComposerState {
         true
     }
 
-    /// 向上浏览上一条输入历史（保留当前草稿）。
+    /// 向上浏览上一条输入历史（保留当前草稿及粘贴胶囊）。
     pub fn history_prev(&mut self) {
         if self.history.is_empty() {
             return;
@@ -760,6 +750,7 @@ impl ComposerState {
         let next_idx = match self.history_idx {
             None => {
                 self.history_draft.clone_from(&self.text);
+                self.history_draft_pastes.clone_from(&self.pastes);
                 self.history.len() - 1
             }
             Some(0) => 0,
@@ -773,7 +764,7 @@ impl ComposerState {
         self.sticky_col = None;
     }
 
-    /// 向下浏览下一条输入历史，越过末尾时恢复先前草稿。
+    /// 向下浏览下一条输入历史，越过末尾时恢复先前草稿及粘贴胶囊。
     pub fn history_next(&mut self) {
         let Some(idx) = self.history_idx else {
             return;
@@ -783,13 +774,14 @@ impl ComposerState {
             self.history_idx = Some(next);
             self.text = self.history[next].clone();
             self.cursor = self.text.len();
+            self.pastes.clear();
         } else {
             self.history_idx = None;
             self.text = std::mem::take(&mut self.history_draft);
+            self.pastes = std::mem::take(&mut self.history_draft_pastes);
             self.cursor = self.text.len();
         }
         self.bump_revision();
-        self.pastes.clear();
         self.sticky_col = None;
     }
 
@@ -974,7 +966,7 @@ impl ComposerState {
 
     /// 计算多行输入框所需的动态高度（复用内部视觉布局缓存，消除单帧多次重复计算）。
     pub fn desired_height(&self, total_width: u16, max_height: u16) -> u16 {
-        let inner_w = total_width.saturating_sub(6).max(8);
+        let inner_w = Self::inner_width_for(total_width);
         let layout = self.cached_visual_layout(inner_w);
         let extra = u16::from(self.reverse_search.is_some());
         let rows = u16::try_from(layout.rows.len()).unwrap_or(u16::MAX);
@@ -995,7 +987,7 @@ impl ComposerState {
             return None;
         }
         let box_w = usize::from(area.width);
-        let inner_w = area.width.saturating_sub(6).max(1);
+        let inner_w = Self::inner_width_for(area.width);
         let layout = self.cached_visual_layout(inner_w);
 
         let label = if self.is_shell_mode() {
@@ -1176,7 +1168,10 @@ impl ComposerState {
     }
 
     fn exit_history_browse(&mut self) {
-        self.history_idx = None;
+        if self.history_idx.take().is_some() {
+            self.history_draft.clear();
+            self.history_draft_pastes.clear();
+        }
     }
 
     fn prune_orphaned_pastes(&mut self) {
@@ -1250,6 +1245,36 @@ impl ComposerState {
         }
         None
     }
+}
+
+fn expand_paste_placeholders(raw: &str, pastes: &[PasteSnippet]) -> String {
+    if pastes.is_empty() {
+        return raw.to_owned();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut pos = 0usize;
+    let mut used = vec![false; pastes.len()];
+    while pos < raw.len() {
+        let best = pastes
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| !used[*idx])
+            .filter_map(|(idx, p)| {
+                raw[pos..]
+                    .find(&p.placeholder)
+                    .map(|rel| (pos + rel, idx, p))
+            })
+            .min_by_key(|(abs_start, idx, _)| (*abs_start, *idx));
+        let Some((start, idx, snippet)) = best else {
+            out.push_str(&raw[pos..]);
+            break;
+        };
+        out.push_str(&raw[pos..start]);
+        out.push_str(&snippet.content);
+        used[idx] = true;
+        pos = start + snippet.placeholder.len();
+    }
+    out
 }
 
 fn finalize_submission(expanded: &str) -> String {
@@ -1713,5 +1738,56 @@ mod tests {
         );
         assert!(!comp.is_reverse_searching());
         assert_eq!(comp.text(), "keep this draft");
+    }
+
+    #[test]
+    fn expanded_text_is_nondestructive_and_history_roundtrip_preserves_paste_capsules() {
+        let mut comp = ComposerState::new();
+        comp.set_history(vec!["earlier prompt".to_owned()]);
+        let big = (1..=8)
+            .map(|i| format!("payload line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        comp.insert_char('>');
+        comp.insert_char(' ');
+        comp.handle_paste(&big);
+
+        let expanded = comp.expanded_text();
+        assert_eq!(expanded, format!("> {big}"));
+        assert!(comp.text().contains("[Pasted #1 · 8 lines]"));
+
+        // Browse up to history and back down to draft -> paste capsule metadata survives
+        comp.history_prev();
+        assert_eq!(comp.text(), "earlier prompt");
+        comp.history_next();
+        assert!(comp.text().contains("[Pasted #1 · 8 lines]"));
+        assert_eq!(comp.expanded_text(), format!("> {big}"));
+        assert_eq!(comp.take_submission(), format!("> {big}"));
+    }
+
+    #[test]
+    fn narrow_terminal_inner_width_is_consistent_across_height_and_render() {
+        let theme = ThemePalette::adaptive(false);
+        let mut comp = ComposerState::new();
+        comp.set_text("abcdefghij");
+        for width in 7..=13 {
+            let h = comp.desired_height(width, 20);
+            let area = Rect::new(0, 0, width, h);
+            let mut buf = Buffer::empty(area);
+            let cursor = comp.render(
+                area,
+                &mut buf,
+                &theme,
+                ComposerRenderCtx {
+                    busy: false,
+                    provider_ready: true,
+                    inline_hint: None,
+                },
+            );
+            assert!(cursor.is_some());
+            let expected_rows =
+                10usize.div_ceil(usize::from(ComposerState::inner_width_for(width)));
+            assert_eq!(usize::from(h), expected_rows + 1);
+        }
     }
 }

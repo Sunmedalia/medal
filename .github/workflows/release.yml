@@ -16,7 +16,6 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  BWRAP_VERSION: "0.11.0"
 
 jobs:
   verify:
@@ -24,22 +23,39 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
+      bwrap_version: ${{ steps.meta.outputs.bwrap_version }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          fetch-depth: 0
       - id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          TAG="${{ inputs.tag || github.ref_name }}"
-          VER="${TAG#v}"
-          CRATE_VER="$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)"
-          if [ -z "$TAG" ] || [ "$VER" = "$TAG" ]; then
-            echo "error: tag '$TAG' must start with 'v'" >&2
+          TAG="${INPUT_TAG:-${REF_NAME}}"
+          if ! printf '%s\n' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$'; then
+            echo "error: tag '$TAG' does not match semver tag pattern (vX.Y.Z)" >&2
             exit 1
           fi
+          if ! git rev-parse --verify "refs/tags/${TAG}" >/dev/null 2>&1; then
+            echo "error: git tag 'refs/tags/${TAG}' does not exist" >&2
+            exit 1
+          fi
+          VER="${TAG#v}"
+          CRATE_VER="$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)"
           if [ "$VER" != "$CRATE_VER" ]; then
             echo "error: tag version '$VER' does not match Cargo.toml version '$CRATE_VER'" >&2
             exit 1
           fi
+          BWRAP_VERSION="$(sh scripts/build-bwrap.sh --print-version)"
+          if ! printf '%s\n' "$BWRAP_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'; then
+            echo "error: invalid BWRAP_VERSION '$BWRAP_VERSION' from scripts/build-bwrap.sh" >&2
+            exit 1
+          fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "bwrap_version=$BWRAP_VERSION" >> "$GITHUB_OUTPUT"
       - run: |
           sh -n install.sh
           sh -n scripts/build-bwrap.sh
@@ -53,30 +69,66 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
+            glibc_version: "2.31"
             runner: ubuntu-24.04
+            use_zigbuild: true
           - target: aarch64-unknown-linux-gnu
+            glibc_version: "2.31"
             runner: ubuntu-24.04-arm
+            use_zigbuild: true
           - target: aarch64-apple-darwin
-            runner: macos-latest
+            glibc_version: ""
+            runner: macos-15
+            use_zigbuild: false
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.verify.outputs.tag }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: release-${{ matrix.target }}
-      - run: cargo build --release --locked -p medal-cli --bin medal --target ${{ matrix.target }}
+          shared-key: release-${{ matrix.target }}${{ matrix.glibc_version && format('-glibc-{0}', matrix.glibc_version) || '' }}
+      - name: Install Zig
+        if: matrix.use_zigbuild
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.1
+      - name: Install cargo-zigbuild
+        if: matrix.use_zigbuild
+        uses: taiki-e/install-action@cargo-zigbuild
+      - name: Build release binary (Linux, glibc <= ${{ matrix.glibc_version }})
+        if: matrix.use_zigbuild
+        env:
+          TARGET: ${{ matrix.target }}
+          GLIBC_VERSION: ${{ matrix.glibc_version }}
+        run: cargo zigbuild --release --locked -p medal-cli --bin medal --target "${TARGET}.${GLIBC_VERSION}"
+      - name: Build release binary (macOS)
+        if: ${{ !matrix.use_zigbuild }}
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo build --release --locked -p medal-cli --bin medal --target "${TARGET}"
       - name: Stage raw binary
         env:
           TAG: ${{ needs.verify.outputs.tag }}
           TARGET: ${{ matrix.target }}
+          USE_ZIGBUILD: ${{ matrix.use_zigbuild }}
+          GLIBC_VERSION: ${{ matrix.glibc_version }}
         run: |
           mkdir -p dist
           cp "target/${TARGET}/release/medal" "dist/medal-${TAG}-${TARGET}"
           chmod 755 "dist/medal-${TAG}-${TARGET}"
           file "dist/medal-${TAG}-${TARGET}"
+          if [ "$USE_ZIGBUILD" = "true" ]; then
+            MAX_GLIBC="$(readelf --version-info "dist/medal-${TAG}-${TARGET}" | { grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' || true; } | sed 's/^GLIBC_//' | sort -V | tail -n 1)"
+            echo "Max required GLIBC version: ${MAX_GLIBC:-none}"
+            if [ -n "$MAX_GLIBC" ] && [ "$(printf '%s\n%s\n' "$GLIBC_VERSION" "$MAX_GLIBC" | sort -V | tail -n 1)" != "$GLIBC_VERSION" ]; then
+              echo "error: binary requires GLIBC_${MAX_GLIBC}, which exceeds maximum allowed GLIBC_${GLIBC_VERSION}" >&2
+              exit 1
+            fi
+          fi
           "./dist/medal-${TAG}-${TARGET}" --version
       - uses: actions/upload-artifact@v4
         with:
@@ -102,9 +154,12 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.verify.outputs.tag }}
       - name: Build static bwrap
         env:
           TAG: ${{ needs.verify.outputs.tag }}
+          BWRAP_VERSION: ${{ needs.verify.outputs.bwrap_version }}
           ARCH: ${{ matrix.arch }}
           TARGET: ${{ matrix.target }}
           INCLUDE_SOURCE: ${{ matrix.include_source }}
@@ -113,7 +168,7 @@ jobs:
           set -- docker run --rm \
             -e "OUTPUT_UID=$(id -u)" \
             -e "OUTPUT_GID=$(id -g)" \
-            -v "${{ github.workspace }}:/work" \
+            -v "${GITHUB_WORKSPACE}:/work" \
             -w /work \
             alpine:3.21 \
             /bin/sh scripts/build-bwrap.sh \
@@ -133,7 +188,7 @@ jobs:
           name: medal-bwrap-${{ matrix.target }}
           path: |
             dist/medal-bwrap-${{ needs.verify.outputs.tag }}-${{ matrix.target }}
-            dist/bubblewrap-${{ env.BWRAP_VERSION }}.tar.xz
+            dist/bubblewrap-${{ needs.verify.outputs.bwrap_version }}.tar.xz
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: ${{ !matrix.include_source }}
@@ -148,6 +203,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.verify.outputs.tag }}
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -155,6 +212,7 @@ jobs:
       - name: Generate checksums and release notes
         env:
           TAG: ${{ needs.verify.outputs.tag }}
+          BWRAP_VERSION: ${{ needs.verify.outputs.bwrap_version }}
         run: |
           (
             cd dist

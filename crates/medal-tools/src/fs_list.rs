@@ -7,13 +7,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use ignore::{WalkBuilder, WalkState};
+use ignore::WalkState;
 use medal_core::{PathAccess, ToolContext, ToolError, ToolOutput, TypedTool};
 use medal_protocol::{CapabilityKind, ConcurrencySafety};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::util::map_sandbox_err;
+use crate::util::{build_safe_walker, is_protected_credential_path, map_sandbox_err};
 
 const DEFAULT_MAX_DEPTH: usize = 2;
 const MAX_ALLOWED_DEPTH: usize = 4;
@@ -101,12 +101,15 @@ impl TypedTool for ListDirTool {
             .max_entries
             .unwrap_or(DEFAULT_MAX_ENTRIES)
             .clamp(1, MAX_ALLOWED_ENTRIES);
+        let workspace_root = std::fs::canonicalize(&ctx.workspace_root)
+            .unwrap_or_else(|_| ctx.workspace_root.clone());
         let display_root = dir_input.to_owned();
         let cancel = ctx.cancel;
 
         let rendered = tokio::task::spawn_blocking(move || {
             list_directory_tree(
                 &safe_dir,
+                &workspace_root,
                 &display_root,
                 max_depth,
                 show_hidden,
@@ -153,8 +156,10 @@ impl Drop for ThreadEntryBuffer {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn list_directory_tree(
     safe_dir: &Path,
+    workspace_root: &Path,
     display_root: &str,
     max_depth: usize,
     show_hidden: bool,
@@ -162,8 +167,14 @@ fn list_directory_tree(
     max_entries: usize,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<String, ToolError> {
-    let (entries, was_capped) =
-        collect_entries_parallel(safe_dir, max_depth, show_hidden, no_ignore, cancel)?;
+    let (entries, was_capped) = collect_entries_parallel(
+        safe_dir,
+        workspace_root,
+        max_depth,
+        show_hidden,
+        no_ignore,
+        cancel,
+    )?;
 
     let mut root = TreeNode {
         is_dir: true,
@@ -207,6 +218,7 @@ fn list_directory_tree(
 
 fn collect_entries_parallel(
     safe_dir: &Path,
+    workspace_root: &Path,
     max_depth: usize,
     show_hidden: bool,
     no_ignore: bool,
@@ -219,24 +231,18 @@ fn collect_entries_parallel(
 
     let threads =
         std::thread::available_parallelism().map_or(4, |n| n.get().min(MAX_WALKER_THREADS));
-    let mut builder = WalkBuilder::new(safe_dir);
-    builder
-        .max_depth(Some(max_depth))
-        .hidden(!show_hidden)
-        .threads(threads)
-        .filter_entry(|entry| entry.depth() == 0 || entry.file_name() != ".git");
-    if no_ignore {
-        builder.git_ignore(false).ignore(false).parents(false);
-    } else {
-        builder
-            .git_ignore(true)
-            .git_global(false)
-            .require_git(false);
-    }
-
-    let walker = builder.build_parallel();
+    let walker = build_safe_walker(
+        safe_dir,
+        workspace_root,
+        no_ignore,
+        !show_hidden,
+        Some(max_depth),
+        threads,
+    )
+    .build_parallel();
     walker.run(|| {
         let safe_dir = safe_dir.to_path_buf();
+        let workspace_root = workspace_root.to_path_buf();
         let cancel = cancel.clone();
         let scanned = Arc::clone(&scanned);
         let hit_scan_cap = Arc::clone(&hit_scan_cap);
@@ -255,6 +261,14 @@ fn collect_entries_parallel(
                 return WalkState::Continue;
             };
             if entry.depth() == 0 {
+                return WalkState::Continue;
+            }
+            let cred_rel = entry
+                .path()
+                .strip_prefix(&workspace_root)
+                .or_else(|_| entry.path().strip_prefix(&safe_dir))
+                .unwrap_or_else(|_| entry.path());
+            if is_protected_credential_path(cred_rel) {
                 return WalkState::Continue;
             }
             if scanned.fetch_add(1, Ordering::Relaxed) >= MAX_SCAN_ENTRIES {

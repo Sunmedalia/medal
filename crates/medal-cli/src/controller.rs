@@ -28,9 +28,10 @@ use crate::commands::{
 };
 use crate::config::{
     ApiKeySource, CustomModelConfig, FileConfig, ResolvedConfig, SandboxPreferences,
-    TuiPreferences, edit_config_field, edit_config_fields, load_toml_file, load_toml_file_lenient,
-    parse_policy_mode, parse_thinking_spec, persist_tui_setting_show_live_thinking,
-    resolve_live_target, resolve_model_override_with_auth,
+    TuiPreferences, default_trusted_projects_path, edit_config_field, edit_config_fields,
+    load_project_config_with_trust, load_toml_file, load_toml_file_lenient, parse_policy_mode,
+    parse_thinking_spec, persist_tui_setting_show_live_thinking, resolve_live_target,
+    resolve_model_override_with_auth, revoke_project_config_trust_at,
 };
 use crate::doctor::{StartupIssue, collect_diagnostics_async, execute_local_repair};
 use crate::editor::{CompletionSnapshot, SharedCompletionState};
@@ -1258,6 +1259,7 @@ impl SessionController {
     }
 
     /// 从磁盘重新加载全局配置、`auth.json`、（可选）信任的 `.medal.toml`、记忆与自定义命令。
+    #[allow(clippy::too_many_lines)]
     pub async fn reload_from_disk(
         &mut self,
         trust_project: Option<bool>,
@@ -1295,23 +1297,50 @@ impl SessionController {
             });
         }
 
-        let next_trust = trust_project.unwrap_or(self.cfg.trust_project_config);
-        let next_proj = if self.cfg.explicit_config_path.is_some() {
-            if next_trust {
+        let mut next_explicit_cli_trust = self.cfg.explicit_cli_trust_project_config;
+        let (next_proj, next_trust) = if self.cfg.explicit_config_path.is_some() {
+            if trust_project == Some(true) || self.cfg.trust_project_config {
                 return Err(CliError::Config(
                     "cannot trust workspace config with --config".into(),
                 ));
             }
-            Some(self.config_for_edit()?)
-        } else if next_trust {
-            load_toml_file(&self.cfg.workspace_root.join(".medal.toml"))?
+            (Some(self.config_for_edit()?), false)
         } else {
-            None
+            match trust_project {
+                Some(true) => load_project_config_with_trust(
+                    &self.cfg.workspace_root,
+                    &self.cfg.medal_home,
+                    true,
+                    true,
+                )?,
+                Some(false) => {
+                    next_explicit_cli_trust = false;
+                    if self.cfg.medal_home.is_absolute() {
+                        let store_path = default_trusted_projects_path(&self.cfg.medal_home);
+                        if let Err(err) =
+                            revoke_project_config_trust_at(&store_path, &self.cfg.workspace_root)
+                        {
+                            tracing::warn!(%err, path = %store_path.display(), "failed to revoke project config trust");
+                        }
+                    }
+                    (None, false)
+                }
+                None => {
+                    let allow_explicit = self.cfg.explicit_cli_trust_project_config;
+                    load_project_config_with_trust(
+                        &self.cfg.workspace_root,
+                        &self.cfg.medal_home,
+                        allow_explicit,
+                        false,
+                    )?
+                }
+            }
         };
 
         // 先构造并安装完整快照。若沙箱或配置校验失败，界面不能提前显示为已撤销信任。
         let mut current = self.cfg.clone();
         current.trust_project_config = next_trust;
+        current.explicit_cli_trust_project_config = next_explicit_cli_trust;
         let mut next_cfg = resolve_live_target(
             &current,
             glob.as_ref(),
@@ -1351,6 +1380,14 @@ impl SessionController {
             TuiPreferences::merge(current.security.fullscreen, p.tui.as_ref(), g.tui.as_ref());
         next_cfg.tui_theme = next_cfg.tui.theme.clone();
         next_cfg.show_live_thinking = next_cfg.tui.show_live_thinking;
+        let mut config_warnings = glob
+            .as_ref()
+            .map(|cfg_g| cfg_g.unknown_key_warnings.clone())
+            .unwrap_or_default();
+        if let Some(cfg_p) = next_proj.as_ref() {
+            config_warnings.extend(cfg_p.unknown_key_warnings.iter().cloned());
+        }
+        next_cfg.config_warnings = config_warnings;
         self.reconfigure_live(next_cfg).await?;
         if trust_changed {
             self.previous_non_plan_mode = (mode != PolicyMode::Plan).then_some(mode);

@@ -1390,7 +1390,19 @@ async fn shell_exec_injects_non_interactive_env_and_emits_multiline_progress() -
         )
         .await?;
     assert!(!out.is_error);
-    assert!(first_text(&out).contains("0|cat|cat|1|true"));
+    let expected = format!(
+        "{}|{}|{}|{}|{}",
+        std::env::var("GIT_TERMINAL_PROMPT").unwrap_or_else(|_| "0".to_owned()),
+        std::env::var("PAGER").unwrap_or_else(|_| "cat".to_owned()),
+        std::env::var("GIT_PAGER").unwrap_or_else(|_| "cat".to_owned()),
+        std::env::var("PIP_NO_INPUT").unwrap_or_else(|_| "1".to_owned()),
+        std::env::var("CI").unwrap_or_default(),
+    );
+    assert!(
+        first_text(&out).contains(&expected),
+        "expected env line '{expected}', got: {}",
+        first_text(&out)
+    );
 
     let mut seen_multiline = false;
     while let Ok(msg) = rx.try_recv() {
@@ -1702,5 +1714,250 @@ async fn read_and_edit_reject_non_regular_fifo_files() -> TestResult {
         edit_err.to_string().contains("not a regular file"),
         "got: {edit_err}"
     );
+    Ok(())
+}
+
+struct StuckCancelSandbox {
+    root: PathBuf,
+    aborted: Arc<std::sync::atomic::AtomicBool>,
+}
+
+struct AbortGuard(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for AbortGuard {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl ExecutionSandbox for StuckCancelSandbox {
+    fn validate_path(&self, path: &Path, _access: PathAccess) -> Result<PathBuf, SandboxError> {
+        Ok(self.root.join(path))
+    }
+
+    async fn exec(
+        &self,
+        spec: CommandSpec,
+        cancel: CancellationToken,
+    ) -> Result<CommandOutput, SandboxError> {
+        self.exec_streaming(spec, cancel, Arc::new(|_, _| {})).await
+    }
+
+    async fn exec_streaming(
+        &self,
+        _spec: CommandSpec,
+        _cancel: CancellationToken,
+        _on_chunk: Arc<dyn Fn(bool, &str) + Send + Sync>,
+    ) -> Result<CommandOutput, SandboxError> {
+        let _guard = AbortGuard(Arc::clone(&self.aborted));
+        std::future::pending::<Result<CommandOutput, SandboxError>>().await
+    }
+}
+
+#[tokio::test]
+async fn background_shell_stop_all_does_not_brick_future_jobs_and_wakes_waiters_on_timeout()
+-> TestResult {
+    let dir = tempdir()?;
+    let root = std::fs::canonicalize(dir.path())?;
+    let sb: Arc<dyn ExecutionSandbox> = Arc::new(TestSandbox::new(&root)?);
+
+    let bg = Arc::new(medal_tools::BackgroundShellManager::new());
+    let mut reg = ToolRegistry::new();
+    let pack = CodingToolpack::new().with_background_shell(Arc::clone(&bg));
+    reg.register_provider(&pack).await?;
+
+    let start_tool = reg.get("shell_bg_start").ok_or("missing shell_bg_start")?;
+    let poll_tool = reg.get("shell_bg_poll").ok_or("missing shell_bg_poll")?;
+
+    // 1. 启动任务并调用 stop_all()
+    let _ = start_tool
+        .execute(
+            make_ctx(&root, Arc::clone(&sb)),
+            json!({ "command": "sleep 30" }),
+        )
+        .await?;
+    assert_eq!(bg.running_count().await, 1);
+    bg.stop_all().await;
+    assert_eq!(bg.running_count().await, 0);
+
+    // 2. stop_all() 后必须能继续启动新后台任务并正常产生输出与退出
+    let start2 = start_tool
+        .execute(
+            make_ctx(&root, Arc::clone(&sb)),
+            json!({ "command": "printf 'after-stop-all-ok\\n'" }),
+        )
+        .await?;
+    assert!(first_text(&start2).contains("bg_2"));
+
+    let poll2 = poll_tool
+        .execute(
+            make_ctx(&root, Arc::clone(&sb)),
+            json!({ "job_id": "bg_2", "wait_for_exit": true, "wait_ms": 3000 }),
+        )
+        .await?;
+    let poll2_txt = first_text(&poll2);
+    assert!(poll2_txt.contains("status: exited(0)"), "got: {poll2_txt}");
+    assert!(poll2_txt.contains("after-stop-all-ok"), "got: {poll2_txt}");
+
+    // 3. 模拟忽略 cancel 的卡死任务：stop_all() 超时时必须真实 abort 任务并立刻唤醒并发 wait_for_exit 轮询
+    let aborted_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stuck_sb: Arc<dyn ExecutionSandbox> = Arc::new(StuckCancelSandbox {
+        root: root.clone(),
+        aborted: Arc::clone(&aborted_flag),
+    });
+
+    let _ = start_tool
+        .execute(
+            make_ctx(&root, Arc::clone(&stuck_sb)),
+            json!({ "command": "stuck-forever" }),
+        )
+        .await?;
+
+    let poll_clone = Arc::clone(&poll_tool);
+    let root_clone = root.clone();
+    let sb_clone = Arc::clone(&stuck_sb);
+    let waiter = tokio::spawn(async move {
+        poll_clone
+            .execute(
+                make_ctx(&root_clone, sb_clone),
+                json!({ "job_id": "bg_3", "wait_for_exit": true, "wait_ms": 20_000 }),
+            )
+            .await
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let t0 = std::time::Instant::now();
+    bg.stop_all().await;
+
+    let waiter_res = tokio::time::timeout(std::time::Duration::from_secs(2), waiter).await???;
+    let waiter_txt = first_text(&waiter_res);
+    assert!(
+        waiter_txt.contains("status: stopped"),
+        "expected waiter to wake immediately with stopped, got: {waiter_txt}"
+    );
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(5),
+        "waiter should not sit until 20s timeout"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert!(
+        aborted_flag.load(std::sync::atomic::Ordering::SeqCst),
+        "inner stuck job task must be aborted on stop_all timeout"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn directory_walks_skip_protected_credential_files_and_grep_exact_limit_not_truncated()
+-> TestResult {
+    let dir = tempdir()?;
+    let root = std::fs::canonicalize(dir.path())?;
+    let sb: Arc<dyn ExecutionSandbox> = Arc::new(TestSandbox::new(&root)?);
+
+    std::fs::create_dir_all(root.join(".ssh"))?;
+    std::fs::create_dir_all(root.join(".aws"))?;
+    std::fs::create_dir_all(root.join(".kube"))?;
+    std::fs::write(root.join(".env"), "API_SECRET=super_secret_env\n")?;
+    std::fs::write(root.join(".env.local"), "LOCAL_SECRET=super_secret_local\n")?;
+    std::fs::write(
+        root.join(".env.example"),
+        "API_SECRET=example_placeholder\n",
+    )?;
+    std::fs::write(root.join(".ssh/id_rsa"), "PRIVATE_SSH_KEY_MATERIAL\n")?;
+    std::fs::write(root.join(".aws/credentials"), "AWS_SECRET_ACCESS_KEY=123\n")?;
+    std::fs::write(root.join(".kube/config"), "KUBE_TOKEN=xyz\n")?;
+    std::fs::write(root.join("server.pem"), "BEGIN_PRIVATE_KEY\n")?;
+    std::fs::write(root.join("exact.txt"), "hit-1\nhit-2\nhit-3\n")?;
+
+    let mut reg = ToolRegistry::new();
+    register_coding_tools(&mut reg, None).await?;
+    let grep_tool = reg.get("grep").ok_or("missing grep")?;
+    let glob_tool = reg.get("glob").ok_or("missing glob")?;
+    let list_tool = reg.get("list_dir").ok_or("missing list_dir")?;
+
+    // 1. grep 目录递归遍历（即使 no_ignore=true 且 include=".env"）必须跳过 .env / .ssh/id_rsa 等凭据文件
+    let grep_env = grep_tool
+        .execute(
+            make_ctx(&root, Arc::clone(&sb)),
+            json!({ "pattern": ".", "include": ".env", "no_ignore": true }),
+        )
+        .await?;
+    assert_eq!(first_text(&grep_env), "no matches found");
+
+    let grep_all = grep_tool
+        .execute(
+            make_ctx(&root, Arc::clone(&sb)),
+            json!({ "pattern": "SECRET|PRIVATE|TOKEN", "no_ignore": true }),
+        )
+        .await?;
+    let grep_all_txt = first_text(&grep_all);
+    assert!(grep_all_txt.contains(".env.example"), "got: {grep_all_txt}");
+    assert!(!grep_all_txt.contains("super_secret_env"));
+    assert!(!grep_all_txt.contains("super_secret_local"));
+    assert!(!grep_all_txt.contains("PRIVATE_SSH_KEY_MATERIAL"));
+    assert!(!grep_all_txt.contains("AWS_SECRET_ACCESS_KEY"));
+    assert!(!grep_all_txt.contains("KUBE_TOKEN"));
+    assert!(!grep_all_txt.contains("BEGIN_PRIVATE_KEY"));
+
+    // 2. glob 目录遍历（含 no_ignore=true）同样跳过凭据文件但放行 .env.example
+    let glob_env = glob_tool
+        .execute(
+            make_ctx(&root, Arc::clone(&sb)),
+            json!({ "pattern": "**/.env*", "no_ignore": true }),
+        )
+        .await?;
+    assert_eq!(first_text(&glob_env), ".env.example");
+
+    let glob_ssh = glob_tool
+        .execute(
+            make_ctx(&root, Arc::clone(&sb)),
+            json!({ "pattern": "**/*", "no_ignore": true }),
+        )
+        .await?;
+    let glob_ssh_txt = first_text(&glob_ssh);
+    assert!(glob_ssh_txt.contains(".env.example"));
+    assert!(!glob_ssh_txt.contains(".ssh/id_rsa"));
+    assert!(!glob_ssh_txt.contains(".aws/credentials"));
+    assert!(!glob_ssh_txt.contains(".kube/config"));
+    assert!(!glob_ssh_txt.contains("server.pem"));
+
+    // 3. list_dir（即使 show_hidden=true, no_ignore=true）跳过凭据文件与 .ssh/.aws
+    let list_out = list_tool
+        .execute(
+            make_ctx(&root, Arc::clone(&sb)),
+            json!({ "show_hidden": true, "no_ignore": true, "max_depth": 4 }),
+        )
+        .await?;
+    let list_txt = first_text(&list_out);
+    assert!(list_txt.contains(".env.example"), "got: {list_txt}");
+    assert!(!list_txt.contains(".ssh"));
+    assert!(!list_txt.contains(".aws"));
+    assert!(!list_txt.contains("id_rsa"));
+    assert!(!list_txt.contains("server.pem"));
+    assert!(!list_txt.lines().any(|l| l.trim().starts_with(".env (")));
+
+    // 4. grep 单文件模式命中数恰好等于 max_matches 时不得误报截断
+    let exact_ok = grep_tool
+        .execute(
+            make_ctx(&root, Arc::clone(&sb)),
+            json!({ "path": "exact.txt", "pattern": "hit-", "max_matches": 3 }),
+        )
+        .await?;
+    let exact_ok_txt = first_text(&exact_ok);
+    assert!(exact_ok_txt.contains("exact.txt:3: hit-3"));
+    assert!(
+        !exact_ok_txt.contains("stopped at max_matches"),
+        "exact match count must not falsely report truncated: {exact_ok_txt}"
+    );
+
+    // 超过 max_matches 时才报告截断
+    let exact_trunc = grep_tool
+        .execute(
+            make_ctx(&root, sb),
+            json!({ "path": "exact.txt", "pattern": "hit-", "max_matches": 2 }),
+        )
+        .await?;
+    assert!(first_text(&exact_trunc).contains("stopped at max_matches=2"));
     Ok(())
 }

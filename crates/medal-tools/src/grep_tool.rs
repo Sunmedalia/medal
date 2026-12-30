@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use ignore::{WalkBuilder, WalkState};
+use ignore::WalkState;
 use medal_core::{PathAccess, ToolContext, ToolError, ToolOutput, TypedTool};
 use medal_protocol::{CapabilityKind, ConcurrencySafety};
 use regex::{Regex, RegexBuilder};
@@ -15,7 +15,8 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::util::{
-    CompiledGlob, is_likely_binary, map_sandbox_err, normalize_rel_path, truncate_line_chars,
+    CompiledGlob, build_safe_walker, is_likely_binary, is_protected_credential_path,
+    map_sandbox_err, normalize_rel_path, truncate_line_chars,
 };
 
 const DEFAULT_MAX_MATCHES: usize = 100;
@@ -252,6 +253,7 @@ struct FileSearchBatch {
     path: PathBuf,
     rel: String,
     match_count: usize,
+    hit_truncated: bool,
     lines: Vec<String>,
 }
 
@@ -385,10 +387,9 @@ fn search_single_file_target(
             skipped_oversized,
         });
     };
-    let truncated = batch.match_count >= opts.limit;
     Ok(SearchSummary {
         lines: batch.lines,
-        truncated,
+        truncated: batch.hit_truncated,
         skipped_oversized,
     })
 }
@@ -409,21 +410,15 @@ fn walk_and_search_parallel(
 
     let threads =
         std::thread::available_parallelism().map_or(4, |n| n.get().min(MAX_WALKER_THREADS));
-    let mut builder = WalkBuilder::new(safe_target);
-    builder
-        .hidden(false)
-        .threads(threads)
-        .filter_entry(|entry| entry.file_name() != ".git");
-    if opts.no_ignore {
-        builder.git_ignore(false).ignore(false).parents(false);
-    } else {
-        builder
-            .git_ignore(true)
-            .git_global(false)
-            .require_git(false);
-    }
-
-    let walker = builder.build_parallel();
+    let walker = build_safe_walker(
+        safe_target,
+        workspace_root,
+        opts.no_ignore,
+        false,
+        None,
+        threads,
+    )
+    .build_parallel();
     walker.run(|| {
         let safe_target = safe_target.to_path_buf();
         let workspace_root = workspace_root.to_path_buf();
@@ -452,6 +447,13 @@ fn walk_and_search_parallel(
                 return WalkState::Continue;
             }
             let path = entry.into_path();
+            let cred_rel = path
+                .strip_prefix(&workspace_root)
+                .or_else(|_| path.strip_prefix(&safe_target))
+                .unwrap_or(path.as_path());
+            if is_protected_credential_path(cred_rel) {
+                return WalkState::Continue;
+            }
             // include/exclude 相对基准与 glob 对齐（相对搜索根 safe_target），输出路径相对 workspace_root
             let match_rel = normalize_rel_path(&path, &safe_target);
             if !opts.keep_rel(&match_rel) {
@@ -582,6 +584,7 @@ fn search_single_file(
                 path: file_path.to_path_buf(),
                 rel: rel.to_owned(),
                 match_count: 1,
+                hit_truncated: false,
                 lines: vec![rel.to_owned()],
             })
         }
@@ -595,6 +598,7 @@ fn search_single_file(
                 path: file_path.to_path_buf(),
                 rel: rel.to_owned(),
                 match_count: 1,
+                hit_truncated: false,
                 lines: vec![format!("{rel}: {count}")],
             })
         }
@@ -604,7 +608,7 @@ fn search_single_file(
                 _ => (remaining, false),
             };
             let mut lines = Vec::new();
-            let matched_in_file = if opts.multiline {
+            let (matched_in_file, file_hit_truncated) = if opts.multiline {
                 collect_multiline_content_matches(
                     rel,
                     &text,
@@ -629,6 +633,7 @@ fn search_single_file(
                 path: file_path.to_path_buf(),
                 rel: rel.to_owned(),
                 match_count: matched_in_file,
+                hit_truncated: !capped_by_per_file && file_hit_truncated,
                 lines,
             })
         }
@@ -643,9 +648,9 @@ fn collect_content_matches(
     file_cap: usize,
     capped_by_per_file: bool,
     out: &mut Vec<String>,
-) -> usize {
+) -> (usize, bool) {
     if file_cap == 0 {
-        return 0;
+        return (0, false);
     }
     let lines: Vec<&str> = text.lines().collect();
     let mut match_indices = Vec::new();
@@ -670,7 +675,7 @@ fn collect_content_matches(
         capped_by_per_file && file_hit_truncated,
         out,
     );
-    match_indices.len()
+    (match_indices.len(), file_hit_truncated)
 }
 
 fn collect_multiline_content_matches(
@@ -681,13 +686,13 @@ fn collect_multiline_content_matches(
     file_cap: usize,
     capped_by_per_file: bool,
     out: &mut Vec<String>,
-) -> usize {
+) -> (usize, bool) {
     if file_cap == 0 || text.is_empty() {
-        return 0;
+        return (0, false);
     }
     let lines: Vec<&str> = text.lines().collect();
     if lines.is_empty() {
-        return 0;
+        return (0, false);
     }
     let mut line_starts = Vec::with_capacity(lines.len());
     line_starts.push(0usize);
@@ -727,7 +732,7 @@ fn collect_multiline_content_matches(
     }
 
     if match_indices.is_empty() {
-        return 0;
+        return (0, false);
     }
     match_indices.sort_unstable();
     match_indices.dedup();
@@ -741,7 +746,7 @@ fn collect_multiline_content_matches(
         capped_by_per_file && file_hit_truncated,
         out,
     );
-    match_count
+    (match_count, file_hit_truncated)
 }
 
 fn emit_matched_lines(

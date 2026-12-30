@@ -32,15 +32,13 @@ struct CachedFsEntry {
 }
 
 #[derive(Debug, Clone)]
-#[allow(clippy::struct_excessive_bools)]
 struct TranscriptLineCache {
     transcript_revision: u64,
     entry_count: usize,
     width: u16,
     show_live_thinking: bool,
     markdown_line_numbers: bool,
-    use_color: bool,
-    is_light: bool,
+    theme_key: u64,
     entries: Vec<CachedFsEntry>,
     total_lines: usize,
 }
@@ -216,13 +214,13 @@ impl FullscreenState {
     ) {
         let state_entries = transcript.entries();
         let rev = transcript.revision();
+        let theme_key = theme.cache_key();
         let compatible = self.line_cache.as_ref().is_some_and(|c| {
             c.transcript_revision == rev
                 && c.width == body_w
                 && c.show_live_thinking == show_live_thinking
                 && c.markdown_line_numbers == markdown_line_numbers
-                && c.use_color == theme.use_color
-                && c.is_light == theme.is_light
+                && c.theme_key == theme_key
                 && c.entry_count <= state_entries.len()
         });
         let md_opts = MarkdownRenderOptions {
@@ -252,8 +250,7 @@ impl FullscreenState {
                 width: body_w,
                 show_live_thinking,
                 markdown_line_numbers,
-                use_color: theme.use_color,
-                is_light: theme.is_light,
+                theme_key,
                 entries,
                 total_lines: cursor,
             });

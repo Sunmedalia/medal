@@ -2,6 +2,8 @@
 
 use std::io::{self, Write};
 use std::process::{Command, Stdio};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -10,6 +12,10 @@ use crate::error::TuiError;
 
 /// OSC 52 单次安全负载上限（74 KiB 原文对应 ~100 KiB Base64，兼容常见终端与 tmux 缓冲上限）。
 const MAX_OSC52_BYTES: usize = 74 * 1024;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const CLIPBOARD_CMD_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const CLIPBOARD_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// 剪贴板写入实际采用的通道。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +121,16 @@ fn try_copy_native(text: &str) -> bool {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn run_clipboard_cmd(program: &str, args: &[&str], text: &str) -> bool {
+    run_clipboard_cmd_with_timeout(program, args, text, CLIPBOARD_CMD_TIMEOUT)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn run_clipboard_cmd_with_timeout(
+    program: &str,
+    args: &[&str],
+    text: &str,
+    timeout: Duration,
+) -> bool {
     let Ok(mut child) = Command::new(program)
         .args(args)
         .stdin(Stdio::piped())
@@ -131,7 +147,26 @@ fn run_clipboard_cmd(program: &str, args: &[&str], text: &str) -> bool {
         let _ = child.wait();
         return false;
     }
-    child.wait().is_ok_and(|status| status.success())
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(CLIPBOARD_POLL_INTERVAL.min(remaining));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -168,5 +203,14 @@ mod tests {
         let decoded = BASE64_STANDARD.decode(b64).unwrap();
         assert!(decoded.len() <= MAX_OSC52_BYTES);
         assert!(std::str::from_utf8(&decoded).is_ok());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn clipboard_cmd_kills_wedged_child_after_timeout() {
+        let start = Instant::now();
+        let ok = run_clipboard_cmd_with_timeout("sleep", &["10"], "hi", Duration::from_millis(60));
+        assert!(!ok);
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 }

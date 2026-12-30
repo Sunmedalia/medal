@@ -56,19 +56,27 @@ pub fn preferred_shell() -> &'static str {
     }
 }
 
-/// 注入非交互式默认环境变量（仅当目标 `env` 中尚未设置时写入），
+/// 注入非交互式默认环境变量（仅当宿主环境与目标 `env` 中均未设置时写入），
 /// 防止 `git`、`less`、`pip` 等命令因等待 TTY 交互输入而挂起。
 pub(crate) fn apply_non_interactive_env_defaults(env: &mut BTreeMap<String, String>) {
-    const DEFAULTS: [(&str, &str); 5] = [
+    apply_non_interactive_env_defaults_with(env, |key| std::env::var_os(key).is_some());
+}
+
+fn apply_non_interactive_env_defaults_with(
+    env: &mut BTreeMap<String, String>,
+    is_set_in_host: impl Fn(&str) -> bool,
+) {
+    const DEFAULTS: [(&str, &str); 4] = [
         ("GIT_TERMINAL_PROMPT", "0"),
         ("PAGER", "cat"),
         ("GIT_PAGER", "cat"),
         ("PIP_NO_INPUT", "1"),
-        ("CI", "true"),
     ];
     for (key, value) in DEFAULTS {
-        env.entry(key.to_owned())
-            .or_insert_with(|| value.to_owned());
+        if !is_set_in_host(key) {
+            env.entry(key.to_owned())
+                .or_insert_with(|| value.to_owned());
+        }
     }
 }
 
@@ -438,19 +446,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn non_interactive_env_defaults_do_not_override_existing_values() {
+    fn non_interactive_env_defaults_respect_existing_and_host_values_without_ci() {
         let mut env = BTreeMap::new();
         env.insert("PAGER".to_owned(), "less -R".to_owned());
-        apply_non_interactive_env_defaults(&mut env);
+        apply_non_interactive_env_defaults_with(&mut env, |key| key == "GIT_PAGER");
 
         assert_eq!(
             env.get("GIT_TERMINAL_PROMPT").map(String::as_str),
             Some("0")
         );
         assert_eq!(env.get("PAGER").map(String::as_str), Some("less -R"));
-        assert_eq!(env.get("GIT_PAGER").map(String::as_str), Some("cat"));
+        assert!(!env.contains_key("GIT_PAGER"));
         assert_eq!(env.get("PIP_NO_INPUT").map(String::as_str), Some("1"));
-        assert_eq!(env.get("CI").map(String::as_str), Some("true"));
+        assert!(!env.contains_key("CI"));
     }
 
     #[test]

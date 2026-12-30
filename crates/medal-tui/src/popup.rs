@@ -713,10 +713,12 @@ fn static_arg_candidates(completer: SlashCompleterKind, needle: &str) -> Vec<Com
             ],
             needle,
         ),
-        SlashCompleterKind::PermissionsAction => filter_static_choices(
+        SlashCompleterKind::PermissionsAction => filter_choices_with_cont(
             &[
-                ("list", "Inspect rules & session approvals"),
-                ("reset", "Clear session tool approvals"),
+                ("list", "Inspect rules & session approvals", false),
+                ("add", "Add a persistent permission rule", true),
+                ("remove", "Remove a persistent permission rule", true),
+                ("reset", "Clear session tool approvals", false),
             ],
             needle,
         ),

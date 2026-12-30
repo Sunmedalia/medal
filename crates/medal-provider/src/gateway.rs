@@ -116,16 +116,24 @@ pub(crate) fn endpoint(base: &str, resource: &str) -> Result<Url, ProviderError>
     Ok(url)
 }
 
-/// 构造 Anthropic 端点 URL（`/v1/<resource>`），去重已有 `/v1` 并完整保留 `?query` 参数。
+/// 构造 Anthropic 端点 URL（`/v1/<resource>`），去重已有 `/v1`、`/v1/<resource>` 或 `/<resource>`（大小写不敏感）并完整保留 `?query` 参数。
 pub(crate) fn anthropic_endpoint(base: &str, resource: &str) -> Result<Url, ProviderError> {
     let mut url = Url::parse(base.trim()).map_err(|err| ProviderError::InvalidRequest {
         message: format!("invalid Anthropic base URL: {err}"),
     })?;
     let path = url.path().trim_end_matches('/');
-    let full_path = if path.ends_with("/v1") {
-        format!("{path}/{resource}")
+    let lower_path = path.to_ascii_lowercase();
+    let res = resource.trim_start_matches('/');
+    let lower_res = res.to_ascii_lowercase();
+    let v1_res_suffix = format!("/v1/{lower_res}");
+    let res_suffix = format!("/{lower_res}");
+
+    let full_path = if lower_path.ends_with(&v1_res_suffix) || lower_path.ends_with(&res_suffix) {
+        path.to_owned()
+    } else if lower_path.ends_with("/v1") {
+        format!("{path}/{res}")
     } else {
-        format!("{path}/v1/{resource}")
+        format!("{path}/v1/{res}")
     };
     url.set_path(&full_path);
     Ok(url)
@@ -146,9 +154,7 @@ pub async fn discover_gateway_model(
     if crate::http::is_loopback_url(&url) {
         builder = builder.no_proxy();
     }
-    let client = builder
-        .build()
-        .map_err(|err| crate::http::map_reqwest_error(&err))?;
+    let client = builder.build().map_err(crate::http::map_reqwest_error)?;
     let mut req = client.get(url);
     if let Some(key) = api_key {
         req = req.bearer_auth(key);
@@ -157,13 +163,9 @@ pub async fn discover_gateway_model(
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
-        .map_err(|err| crate::http::map_reqwest_error(&err))?;
+        .map_err(crate::http::map_reqwest_error)?;
     let mut bytes = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|err| crate::http::map_reqwest_error(&err))?
-    {
+    while let Some(chunk) = resp.chunk().await.map_err(crate::http::map_reqwest_error)? {
         if bytes.len() + chunk.len() > 4 * 1024 * 1024 {
             return Err(ProviderError::InvalidRequest {
                 message: "gateway model list exceeds 4 MiB".to_owned(),
@@ -523,6 +525,24 @@ mod tests {
             ant_query.as_str(),
             "https://proxy.corp.internal/anthropic/v1/messages?tenant=acme&v=2"
         );
+
+        // 去重 /v1/messages、/messages 与大小写不敏感的 /V1，但不误伤非段边界前缀（如 /my-messages）
+        for (base, expected) in [
+            ("https://api.anthropic.com/v1/messages", "/v1/messages"),
+            ("https://api.anthropic.com/V1/messages/", "/V1/messages"),
+            (
+                "https://proxy.corp/anthropic/messages",
+                "/anthropic/messages",
+            ),
+            ("https://proxy.corp/anthropic/V1/", "/anthropic/V1/messages"),
+            ("https://proxy.corp/my-messages", "/my-messages/v1/messages"),
+        ] {
+            assert_eq!(
+                anthropic_endpoint(base, "messages").unwrap().path(),
+                expected,
+                "base={base}"
+            );
+        }
     }
 
     #[test]

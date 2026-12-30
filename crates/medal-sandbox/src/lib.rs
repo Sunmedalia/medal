@@ -138,8 +138,14 @@ fn build_platform_sandbox(
 
     match std::env::consts::OS {
         "macos" => {
+            let default_seatbelt = SeatbeltConfig::default();
             let mut cfg = SeatbeltConfig {
                 read_only_workspace: options.read_only_workspace,
+                extra_writable_paths: if options.read_only_workspace {
+                    Vec::new()
+                } else {
+                    default_seatbelt.extra_writable_paths
+                },
                 extra_read_only_paths: options.read_only_roots,
                 protected_read_only_subpaths: protected_subpaths,
                 protected_no_unlink_paths: if effective_allow_git_write {
@@ -150,7 +156,7 @@ fn build_platform_sandbox(
                 allow_loopback: options.allow_loopback,
                 env_policy: options.env_policy,
                 resource_limits: options.resource_limits,
-                ..SeatbeltConfig::default()
+                ..default_seatbelt
             };
             for dir in dev_caches.into_iter().chain(normalized_extra) {
                 if !cfg.extra_writable_paths.contains(&dir) {

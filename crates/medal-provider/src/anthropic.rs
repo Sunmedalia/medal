@@ -28,9 +28,9 @@ use serde_json::{Value, json};
 use crate::http::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_SSE_IDLE_TIMEOUT, HttpClientConfig, MAX_ERROR_BODY_BYTES,
     build_http_client_for_url_with_config, classify_http_error, classify_stream_error,
-    drive_sse_stream_with_options, map_reqwest_error, normalize_tool_use_input,
-    read_bounded_text_lossy, redact_headers_for_debug, redact_url_for_debug,
-    render_tool_output_text,
+    drive_sse_stream_with_options, looks_like_context_overflow, map_reqwest_error,
+    normalize_tool_use_input, read_bounded_text_lossy, redact_headers_for_debug,
+    redact_url_for_debug, render_tool_output_text,
 };
 
 /// Anthropic 请求鉴权头传输方式。
@@ -381,48 +381,55 @@ impl ModelProvider for AnthropicProvider {
             req_builder.json(body).send()
         };
 
-        let mut response = if self.downgraded_legacy.load(Ordering::Acquire) {
+        let response = if self.downgraded_legacy.load(Ordering::Acquire) {
             let legacy_cfg = self.config.downgraded_to_legacy_2023();
             let legacy_body = build_request_body(&request, &legacy_cfg);
-            send_with_config(&legacy_cfg, &legacy_body)
+            let resp = send_with_config(&legacy_cfg, &legacy_body)
                 .await
-                .map_err(|err| map_reqwest_error(&err))?
-        } else {
-            let body = build_request_body(&request, &self.config);
-            let mut resp = send_with_config(&self.config, &body)
-                .await
-                .map_err(|err| map_reqwest_error(&err))?;
-
-            // 若默认现代头（2026-10-21 + Bearer）在传统 2023-06-01 端点上遭遇 400/401/403，
-            // 重建兼容的 2023-06-01 请求体（剥离 adaptive thinking / output_config.effort / 无 beta 的 1h ttl）
-            // 并降级重试一次；一旦成功则通过 AtomicBool 记住降级状态，后续步骤不再重复白发失败 POST。
-            if !resp.status().is_success()
-                && matches!(resp.status().as_u16(), 400 | 401 | 403)
-                && self.config.api_version == "2026-10-21"
-                && self.config.auth == AnthropicAuth::Bearer
-                && !self.config.api_key.trim().is_empty()
-            {
-                let legacy_cfg = self.config.downgraded_to_legacy_2023();
-                let legacy_body = build_request_body(&request, &legacy_cfg);
-                if let Ok(fallback) = send_with_config(&legacy_cfg, &legacy_body).await
-                    && fallback.status().is_success()
-                {
-                    self.downgraded_legacy.store(true, Ordering::Release);
-                    resp = fallback;
-                }
+                .map_err(map_reqwest_error)?;
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let headers = resp.headers().clone();
+                let err_body = read_bounded_text_lossy(resp, MAX_ERROR_BODY_BYTES).await;
+                return Err(classify_http_error(status, &headers, &err_body));
             }
             resp
+        } else {
+            let body = build_request_body(&request, &self.config);
+            let resp = send_with_config(&self.config, &body)
+                .await
+                .map_err(map_reqwest_error)?;
+
+            if resp.status().is_success() {
+                resp
+            } else {
+                let status = resp.status();
+                let headers = resp.headers().clone();
+                let err_body = read_bounded_text_lossy(resp, MAX_ERROR_BODY_BYTES).await;
+
+                // 先读取有界错误体再决定是否降级：仅在鉴权/版本/现代专有字段不兼容时尝试
+                // 2023-06-01 + x-api-key 回退，绝不对 context overflow 或工具 Schema 错误盲目重试。
+                if self.config.api_version == "2026-10-21"
+                    && self.config.auth == AnthropicAuth::Bearer
+                    && !self.config.api_key.trim().is_empty()
+                    && should_attempt_legacy_2023_fallback(status, &err_body)
+                {
+                    let legacy_cfg = self.config.downgraded_to_legacy_2023();
+                    let legacy_body = build_request_body(&request, &legacy_cfg);
+                    if let Ok(fallback) = send_with_config(&legacy_cfg, &legacy_body).await
+                        && fallback.status().is_success()
+                    {
+                        self.downgraded_legacy.store(true, Ordering::Release);
+                        fallback
+                    } else {
+                        return Err(classify_http_error(status, &headers, &err_body));
+                    }
+                } else {
+                    return Err(classify_http_error(status, &headers, &err_body));
+                }
+            }
         };
 
-        let status = response.status();
-        if !status.is_success() {
-            let headers = response.headers().clone();
-            let err_body = read_bounded_text_lossy(response, MAX_ERROR_BODY_BYTES).await;
-            return Err(classify_http_error(status, &headers, &err_body));
-        }
-
-        // 确保使用后的 response 无需可变绑定警告
-        let _ = &mut response;
         Ok(drive_sse_stream_with_options(
             response,
             AnthropicSseParser::default(),
@@ -442,8 +449,123 @@ struct WireMessage {
     blocks: Vec<Value>,
 }
 
+fn should_attempt_legacy_2023_fallback(status: reqwest::StatusCode, err_body: &str) -> bool {
+    if looks_like_context_overflow(err_body) {
+        return false;
+    }
+    match status.as_u16() {
+        401 | 403 => true,
+        400 => {
+            let lower = err_body.to_ascii_lowercase();
+            lower.contains("anthropic-version")
+                || lower.contains("anthropic_version")
+                || lower.contains("unsupported version")
+                || lower.contains("invalid version")
+                || lower.contains("2026-10-21")
+                || lower.contains("adaptive")
+                || lower.contains("output_config")
+                || lower.contains("effort")
+                || lower.contains("ttl")
+                || lower.contains("extra inputs")
+                || lower.contains("x-api-key")
+        }
+        _ => false,
+    }
+}
+
+fn parse_api_version_date(api_version: &str) -> Option<(u32, u32, u32)> {
+    let trimmed = api_version.trim();
+    // 支持纯 "YYYY-MM-DD" 与云厂商前缀形式（如 "bedrock-2023-05-31"、"vertex-2023-10-16"）
+    let date_str = match trimmed.len().cmp(&10) {
+        std::cmp::Ordering::Equal => trimmed,
+        std::cmp::Ordering::Greater => {
+            let split_at = trimmed.len() - 10;
+            let prefix = trimmed.get(..split_at)?;
+            if !prefix.ends_with('-') {
+                return None;
+            }
+            trimmed.get(split_at..)?
+        }
+        std::cmp::Ordering::Less => return None,
+    };
+
+    let bytes = date_str.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let year: u32 = date_str[0..4].parse().ok()?;
+    let month: u32 = date_str[5..7].parse().ok()?;
+    let day: u32 = date_str[8..10].parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    Some((year, month, day))
+}
+
 fn is_legacy_2023_api_version(api_version: &str) -> bool {
-    api_version.trim() < "2026-10-21"
+    parse_api_version_date(api_version).is_none_or(|date| date < (2026, 10, 21))
+}
+
+fn is_ephemeral_system_reminder_block(block: &Value) -> bool {
+    block["type"].as_str() == Some("text")
+        && block["text"]
+            .as_str()
+            .is_some_and(|t| t.trim_start().starts_with("<system_reminder>"))
+}
+
+fn is_cacheable_block(block: &Value) -> bool {
+    !matches!(
+        block["type"].as_str(),
+        Some("thinking" | "redacted_thinking")
+    )
+}
+
+fn place_user_cache_breakpoint(
+    wire_msgs: &mut [WireMessage],
+    ttl: CacheTtl,
+    allow_extended_ttl: bool,
+) {
+    let Some(last_user_idx) = wire_msgs.iter().rposition(|m| m.role == "user") else {
+        return;
+    };
+
+    let last_is_reminder = wire_msgs[last_user_idx]
+        .blocks
+        .last()
+        .is_some_and(is_ephemeral_system_reminder_block);
+
+    if !last_is_reminder {
+        if let Some(last_block) = wire_msgs[last_user_idx].blocks.last_mut() {
+            attach_cache_control(last_block, ttl, allow_extended_ttl);
+        }
+        return;
+    }
+
+    // 跳过末尾临时注入的 `<system_reminder>` 块，将断点精准放在紧邻其前的稳定内容块上，
+    // 保障 `/plan` 多步工具循环实现 100% 消息级 Prompt Cache 命中。
+    if let Some(target_block) = wire_msgs[last_user_idx]
+        .blocks
+        .iter_mut()
+        .rev()
+        .skip_while(|b| is_ephemeral_system_reminder_block(b))
+        .find(|b| is_cacheable_block(b))
+    {
+        attach_cache_control(target_block, ttl, allow_extended_ttl);
+        return;
+    }
+
+    // 若最后一条 user 消息仅包含 `<system_reminder>`，回退到前一条消息的最后一个可缓存内容块。
+    for prev_msg in wire_msgs[..last_user_idx].iter_mut().rev() {
+        if let Some(target_block) = prev_msg
+            .blocks
+            .iter_mut()
+            .rev()
+            .find(|b| is_cacheable_block(b))
+        {
+            attach_cache_control(target_block, ttl, allow_extended_ttl);
+            return;
+        }
+    }
 }
 
 fn allows_extended_cache_ttl(config: &AnthropicConfig) -> bool {
@@ -486,11 +608,8 @@ pub(crate) fn build_request_body(request: &ModelRequest, config: &AnthropicConfi
         }
     }
 
-    if request.enable_prompt_cache
-        && let Some(last_user) = wire_msgs.iter_mut().rev().find(|m| m.role == "user")
-        && let Some(last_block) = last_user.blocks.last_mut()
-    {
-        attach_cache_control(last_block, request.cache_ttl, allow_extended_ttl);
+    if request.enable_prompt_cache {
+        place_user_cache_breakpoint(&mut wire_msgs, request.cache_ttl, allow_extended_ttl);
     }
 
     let messages_json: Vec<Value> = wire_msgs
@@ -1512,6 +1631,151 @@ mod tests {
         }
         assert!(done2);
         assert_eq!(hit_count.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn parses_prefixed_legacy_api_versions_and_places_cache_breakpoint_before_system_reminder() {
+        // 1. 显式 YYYY-MM-DD 解析：bedrock/vertex 2023 版本必须识别为 legacy，现代版本识别为 modern
+        assert!(is_legacy_2023_api_version("2023-06-01"));
+        assert!(is_legacy_2023_api_version("bedrock-2023-05-31"));
+        assert!(is_legacy_2023_api_version("vertex-2023-10-16"));
+        assert!(is_legacy_2023_api_version("unknown-version"));
+        assert!(!is_legacy_2023_api_version("2026-10-21"));
+        assert!(!is_legacy_2023_api_version("bedrock-2026-10-21"));
+        assert!(!is_legacy_2023_api_version("2027-01-01"));
+
+        // 2. /plan 注入的 <system_reminder> 紧跟在 tool_result 之后合并到同一 user 消息时，
+        //    cache_control 必须放在 tool_result 上而非临时 <system_reminder> 块上
+        let cfg = AnthropicConfig::new("sk-ant-plan");
+        let call_id = ToolCallId::new("toolu_plan_1").unwrap();
+        let req_merged = ModelRequest {
+            model: "claude-opus-5-6".to_owned(),
+            system_prompt: "sys".to_owned(),
+            messages: vec![
+                Message::user_text("draft plan"),
+                Message::assistant(vec![ContentBlock::ToolUse {
+                    id: call_id.clone(),
+                    name: "read_file".to_owned(),
+                    input: json!({"path": "lib.rs"}),
+                }]),
+                Message::tool_results(vec![ContentBlock::tool_result_text(
+                    call_id,
+                    "file content",
+                    false,
+                )]),
+                Message::user_text("<system_reminder>Plan mode active</system_reminder>"),
+            ],
+            tools: Vec::new(),
+            max_tokens: 4096,
+            temperature: None,
+            thinking: ThinkingConfig::disabled(),
+            enable_prompt_cache: true,
+            cache_ttl: CacheTtl::Extended,
+            cache_key: None,
+        };
+        let body_merged = build_request_body(&req_merged, &cfg);
+        let merged_blocks = body_merged["messages"][2]["content"].as_array().unwrap();
+        assert_eq!(merged_blocks.len(), 2);
+        assert_eq!(merged_blocks[0]["type"], "tool_result");
+        assert_eq!(merged_blocks[0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(merged_blocks[0]["cache_control"]["ttl"], "1h");
+        assert!(
+            merged_blocks[1].get("cache_control").is_none(),
+            "<system_reminder> must not carry cache_control: {merged_blocks:?}"
+        );
+
+        // 3. 若最后一条 user 消息仅包含 <system_reminder>，断点回退至前一条消息的最后一个可缓存块
+        let req_solo = ModelRequest {
+            messages: vec![
+                Message::user_text("hello"),
+                Message::assistant(vec![
+                    ContentBlock::Thinking {
+                        text: "thought".to_owned(),
+                        signature: Some("sig_1".to_owned()),
+                        redacted: false,
+                    },
+                    ContentBlock::Text {
+                        text: "answer".to_owned(),
+                    },
+                ]),
+                Message::user_text("<system_reminder>Plan mode reminder</system_reminder>"),
+            ],
+            ..req_merged
+        };
+        let body_solo = build_request_body(&req_solo, &cfg);
+        let prev_blocks = body_solo["messages"][1]["content"].as_array().unwrap();
+        assert!(prev_blocks[0].get("cache_control").is_none());
+        assert_eq!(prev_blocks[1]["cache_control"]["type"], "ephemeral");
+        let reminder_blocks = body_solo["messages"][2]["content"].as_array().unwrap();
+        assert!(reminder_blocks[0].get("cache_control").is_none());
+    }
+
+    #[tokio::test]
+    async fn anthropic_does_not_downgrade_on_context_overflow_or_invalid_tool_schema() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        assert!(!should_attempt_legacy_2023_fallback(
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"error":{"type":"invalid_request_error","message":"prompt is too long: 210000 tokens > 200000"}}"#
+        ));
+        assert!(!should_attempt_legacy_2023_fallback(
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"error":{"type":"invalid_request_error","message":"tools.0.input_schema: invalid JSON schema"}}"#
+        ));
+        assert!(should_attempt_legacy_2023_fallback(
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"error":{"type":"invalid_request_error","message":"output_config: Extra inputs are not permitted"}}"#
+        ));
+        assert!(should_attempt_legacy_2023_fallback(
+            reqwest::StatusCode::UNAUTHORIZED,
+            r#"{"error":{"type":"authentication_error","message":"invalid x-api-key"}}"#
+        ));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await.unwrap();
+            let err_body = r#"{"error":{"type":"invalid_request_error","message":"prompt is too long: 210000 tokens > 200000"}}"#;
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_body}",
+                err_body.len()
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+            stream.shutdown().await.unwrap();
+        });
+
+        let provider = AnthropicProvider::new(
+            AnthropicConfig::new("sk-no-downgrade").with_base_url(format!("http://{addr}")),
+        )
+        .unwrap();
+        let req = ModelRequest {
+            model: "claude-opus-5-6".to_owned(),
+            system_prompt: String::new(),
+            messages: vec![Message::user_text("too long")],
+            tools: Vec::new(),
+            max_tokens: 1024,
+            temperature: None,
+            thinking: ThinkingConfig::disabled(),
+            enable_prompt_cache: false,
+            cache_ttl: CacheTtl::Standard,
+            cache_key: None,
+        };
+        let Err(err) = provider.stream(req).await else {
+            panic!("expected context overflow error");
+        };
+        assert!(err.is_context_overflow(), "got: {err:?}");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "context overflow 400 must not trigger legacy 2023 retry"
+        );
     }
 
     struct StubSpecTool;

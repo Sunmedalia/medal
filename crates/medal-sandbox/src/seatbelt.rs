@@ -9,7 +9,7 @@
 //!   敏感凭据路径强制只读/拒读，对非 UTF-8 路径 fail-closed 报错拒绝执行。
 
 use std::fmt::Write as _;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -17,7 +17,8 @@ use medal_core::{CommandOutput, CommandSpec, ExecutionSandbox, PathAccess, Sandb
 use tokio_util::sync::CancellationToken;
 
 use crate::env::{
-    SandboxEnvPolicy, canonicalize_or_parent, default_denied_read_paths, resolve_git_worktree_info,
+    PROTECTED_GIT_SUBPATH_RELS, SandboxEnvPolicy, canonicalize_or_parent,
+    default_denied_read_paths, expand_protected_path, is_symlink, resolve_git_worktree_info,
 };
 use crate::path_guard::WorkspacePathGuard;
 use crate::process::ResourceLimits;
@@ -113,6 +114,7 @@ pub struct SeatbeltSandbox {
 
 impl SeatbeltSandbox {
     /// 构造绑定到指定工作区与配置的 [`SeatbeltSandbox`]（遇非 UTF-8 路径 fail-closed 报错）。
+    #[allow(clippy::too_many_lines)]
     pub fn new(
         workspace_root: impl AsRef<Path>,
         mut config: SeatbeltConfig,
@@ -122,51 +124,86 @@ impl SeatbeltSandbox {
         let canon_ws = guard.canonical_root().to_path_buf();
         ensure_utf8_path(&canon_ws)?;
 
-        // 尽量规范化额外可写目录（含尚不存在但父目录带软链接如 /var -> /private/var 的路径）
-        config.extra_writable_paths = config
-            .extra_writable_paths
-            .into_iter()
-            .map(|p| canonicalize_or_parent(&p))
-            .collect();
+        // 只读工作区模式下不默认开放宿主机 /tmp / /private/tmp / $TMPDIR 写入；
+        // 可写模式下规范化并去重 extra_writable_paths（消除 /tmp 与 /private/tmp 重复条目）。
+        config.extra_writable_paths = if config.read_only_workspace {
+            Vec::new()
+        } else {
+            let mut deduped = Vec::new();
+            for p in config.extra_writable_paths {
+                let resolved = canonicalize_or_parent(&p);
+                if !deduped.contains(&resolved) {
+                    deduped.push(resolved);
+                }
+            }
+            deduped
+        };
 
         let dot_git = canon_ws.join(".git");
-        let resolved_subpaths: Vec<PathBuf> = config
-            .protected_read_only_subpaths
-            .into_iter()
-            .map(|p| {
-                let joined = if p.is_absolute() { p } else { canon_ws.join(p) };
-                canonicalize_or_parent(&joined)
-            })
-            .collect();
-        let whole_git_protected = resolved_subpaths.iter().any(|p| p == &dot_git);
-        let partial_git_protected = resolved_subpaths
-            .iter()
-            .any(|p| p.starts_with(&dot_git) && p != &dot_git);
-        config.protected_read_only_subpaths = resolved_subpaths;
+        let dot_git_is_symlink = is_symlink(&dot_git);
 
-        config.protected_no_unlink_paths = config
-            .protected_no_unlink_paths
-            .into_iter()
-            .map(|p| {
-                let joined = if p.is_absolute() { p } else { canon_ws.join(p) };
-                canonicalize_or_parent(&joined)
-            })
-            .collect();
+        let mut expanded_no_unlink = Vec::new();
+        for p in config.protected_no_unlink_paths {
+            for path in expand_protected_path(&canon_ws, p) {
+                if !expanded_no_unlink.contains(&path) {
+                    expanded_no_unlink.push(path);
+                }
+            }
+        }
+
+        let mut expanded_subpaths = Vec::new();
+        for p in config.protected_read_only_subpaths {
+            let expanded = expand_protected_path(&canon_ws, p);
+            if expanded.len() > 1 && !expanded_no_unlink.contains(&expanded[0]) {
+                // 存在符号链接（如 .git/hooks -> target）：同时锁定未解引用路径防 unlink/重建绕过
+                expanded_no_unlink.push(expanded[0].clone());
+            }
+            for path in expanded {
+                if !expanded_subpaths.contains(&path) {
+                    expanded_subpaths.push(path);
+                }
+            }
+        }
+
+        let whole_git_protected =
+            dot_git_is_symlink || expanded_subpaths.iter().any(|p| p == &dot_git);
+        let partial_git_protected = !dot_git_is_symlink
+            && expanded_subpaths
+                .iter()
+                .any(|p| p.starts_with(&dot_git) && p != &dot_git);
+
+        // 若 `.git` 本身是符号链接，一律 fail-closed：同时保护未解引用 `.git` 及其解析目标，
+        // 并禁止 unlink/重建/改写，忽略局部放宽（allow_git_write）。
+        if dot_git_is_symlink {
+            for path in expand_protected_path(&canon_ws, PathBuf::from(".git")) {
+                if !expanded_subpaths.contains(&path) {
+                    expanded_subpaths.push(path.clone());
+                }
+                if !expanded_no_unlink.contains(&path) {
+                    expanded_no_unlink.push(path);
+                }
+            }
+        }
+
+        config.protected_read_only_subpaths = expanded_subpaths;
+        config.protected_no_unlink_paths = expanded_no_unlink;
 
         // 处理 Git worktree / submodule 的 `.git` 文件：
-        // 1. 始终加入只读与禁止写入/删除保护（阻断原地改写 `gitdir:`）；
+        // 1. 始终加入只读与禁止写入/删除保护（含未解引用路径与规范路径，阻断原地改写 `gitdir:`）；
         // 2. 保护指向的真实 `gitdir` 与 `commondir`。
         if let Some(wt) = resolve_git_worktree_info(&canon_ws) {
-            if !config
-                .protected_read_only_subpaths
-                .contains(&wt.dot_git_file)
-            {
-                config
+            for dot_git_variant in [dot_git.clone(), wt.dot_git_file] {
+                if !config
                     .protected_read_only_subpaths
-                    .push(wt.dot_git_file.clone());
-            }
-            if !config.protected_no_unlink_paths.contains(&wt.dot_git_file) {
-                config.protected_no_unlink_paths.push(wt.dot_git_file);
+                    .contains(&dot_git_variant)
+                {
+                    config
+                        .protected_read_only_subpaths
+                        .push(dot_git_variant.clone());
+                }
+                if !config.protected_no_unlink_paths.contains(&dot_git_variant) {
+                    config.protected_no_unlink_paths.push(dot_git_variant);
+                }
             }
             for git_target in std::iter::once(wt.gitdir).chain(wt.commondir) {
                 if whole_git_protected || !partial_git_protected {
@@ -177,10 +214,17 @@ impl SeatbeltSandbox {
                     if !config.protected_no_unlink_paths.contains(&git_target) {
                         config.protected_no_unlink_paths.push(git_target.clone());
                     }
-                    for rel in ["hooks", "config", "config.worktree", "info/attributes"] {
-                        let sub = canonicalize_or_parent(&git_target.join(rel));
-                        if !config.protected_read_only_subpaths.contains(&sub) {
-                            config.protected_read_only_subpaths.push(sub);
+                    for rel in PROTECTED_GIT_SUBPATH_RELS {
+                        let expanded = expand_protected_path(&canon_ws, git_target.join(rel));
+                        if expanded.len() > 1
+                            && !config.protected_no_unlink_paths.contains(&expanded[0])
+                        {
+                            config.protected_no_unlink_paths.push(expanded[0].clone());
+                        }
+                        for sub in expanded {
+                            if !config.protected_read_only_subpaths.contains(&sub) {
+                                config.protected_read_only_subpaths.push(sub);
+                            }
                         }
                     }
                 }
@@ -393,7 +437,7 @@ pub fn build_seatbelt_profile_full(
 ///
 /// - 遇任何非 UTF-8 路径立即返回 `Err(SandboxError::PathResolutionFailed)`（fail-closed）；
 /// - 显式支持 `read_only_workspace` 在 OS 层彻底禁止工作区写入；
-/// - 对包含 `.git` 组件的保护路径自动生成 APFS 大小写不敏感正则规则。
+/// - 对所有只读/拒读/禁止 unlink 保护路径自动生成 APFS 大小写不敏感正则规则。
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub fn try_build_seatbelt_profile(
     workspace_root: &Path,
@@ -420,6 +464,7 @@ pub fn try_build_seatbelt_profile(
          (allow signal (target same-sandbox))\n\
          (allow sysctl-read)\n\
          (allow ipc-posix-shm-read-data)\n\
+         (allow system-socket (socket-domain AF_UNIX))\n\
          (allow file-ioctl\n\
              (literal \"/dev/null\")\n\
              (literal \"/dev/zero\")\n\
@@ -448,32 +493,30 @@ pub fn try_build_seatbelt_profile(
         let _ = writeln!(profile, "    (subpath \"{}\")", escape_sbpl(path_str));
     }
     profile.push_str(")\n");
+    // 放行 `/dev/fd` 写数据，确保 `/dev/stderr`、`/dev/stdout` 与进程替换 `>(...)` 正常工作
+    profile.push_str("(allow file-write-data (subpath \"/dev/fd\"))\n");
 
     // SBPL 中后出现的 rule 优先级高于前序规则，因此在放行之后叠加 deny：
-    // 1. 只读工作区模式显式拒绝整个工作区写入（即便工作区位于 /tmp 或 $TMPDIR 内）；
-    // 2. `.git` 等敏感子路径与拒读路径施加只读 carve-out（含 APFS 大小写不敏感正则）。
+    // 1. 只读工作区模式显式拒绝整个工作区写入（含 APFS 大小写不敏感正则，即便工作区位于 /tmp 内）；
+    // 2. 所有受保护子路径与拒读路径一律叠加精确 subpath 与 APFS 大小写不敏感正则。
     if read_only_workspace || !protected_strs.is_empty() || !denied_read_strs.is_empty() {
         profile.push_str("(deny file-write*\n");
         if read_only_workspace {
             let _ = writeln!(profile, "    (subpath \"{}\")", escape_sbpl(ws_str));
+            let ws_re = case_insensitive_subpath_regex(ws_str);
+            let _ = writeln!(profile, "    (regex #\"{}\")", escape_sbpl(&ws_re));
         }
-        for (raw_path, path_str) in protected_read_only
-            .iter()
-            .zip(protected_strs.iter())
-            .chain(denied_read_paths.iter().zip(denied_read_strs.iter()))
-        {
+        for path_str in protected_strs.iter().chain(denied_read_strs.iter()) {
             let _ = writeln!(profile, "    (subpath \"{}\")", escape_sbpl(path_str));
-            if contains_git_component(raw_path) {
-                let re = case_insensitive_subpath_regex(path_str);
-                let _ = writeln!(profile, "    (regex #\"{}\")", escape_sbpl(&re));
-            }
+            let re = case_insensitive_subpath_regex(path_str);
+            let _ = writeln!(profile, "    (regex #\"{}\")", escape_sbpl(&re));
         }
         profile.push_str(")\n");
     }
 
     if !no_unlink_strs.is_empty() {
         // 封堵 `allow_git_write = true` 下 `mv .git .git_orig` 替换目录，以及对 worktree `.git` 文件
-        // 执行 `file-write-data` 篡改 `gitdir:` 或修改元数据。
+        // 执行 `file-write-data` 篡改 `gitdir:` 或修改元数据（对全部条目应用 APFS 大小写不敏感正则）。
         for op in [
             "file-write-unlink",
             "file-write-create",
@@ -482,12 +525,10 @@ pub fn try_build_seatbelt_profile(
             "file-write-mode",
         ] {
             let _ = writeln!(profile, "(deny {op}");
-            for (raw_path, path_str) in protected_no_unlink.iter().zip(no_unlink_strs.iter()) {
+            for path_str in &no_unlink_strs {
                 let _ = writeln!(profile, "    (literal \"{}\")", escape_sbpl(path_str));
-                if contains_git_component(raw_path) {
-                    let re = case_insensitive_literal_regex(path_str);
-                    let _ = writeln!(profile, "    (regex #\"{}\")", escape_sbpl(&re));
-                }
+                let re = case_insensitive_literal_regex(path_str);
+                let _ = writeln!(profile, "    (regex #\"{}\")", escape_sbpl(&re));
             }
             profile.push_str(")\n");
         }
@@ -497,19 +538,30 @@ pub fn try_build_seatbelt_profile(
         profile.push_str("(deny file-read*\n");
         for path_str in &denied_read_strs {
             let _ = writeln!(profile, "    (subpath \"{}\")", escape_sbpl(path_str));
+            let re = case_insensitive_subpath_regex(path_str);
+            let _ = writeln!(profile, "    (regex #\"{}\")", escape_sbpl(&re));
         }
         profile.push_str(")\n");
     }
 
     if allow_network {
-        profile.push_str("(allow network*)\n");
+        // 仅放行 IP 网络与系统 DNS 解析套接字，严禁使用宽泛 `(allow network*)` 防止连接宿主机
+        // SSH_AUTH_SOCK 等 Unix Domain Socket 逃逸。
         profile.push_str("(allow system-socket)\n");
+        profile.push_str("(allow network-outbound (remote ip))\n");
+        profile.push_str("(allow network-inbound (local ip))\n");
+        profile.push_str("(allow network-bind (local ip))\n");
+        profile.push_str("(allow network-outbound (literal \"/private/var/run/mDNSResponder\"))\n");
         profile.push_str(
             "(allow mach-lookup\n\
                  (global-name \"com.apple.mDNSResponder\")\n\
                  (global-name \"com.apple.dnssd.service\")\n\
                  (global-name \"com.apple.SystemConfiguration.configd\")\n\
+                 (global-name \"com.apple.SystemConfiguration.DNSConfiguration\")\n\
                  (global-name \"com.apple.TrustEvaluationAgent\")\n\
+                 (global-name \"com.apple.trustd\")\n\
+                 (global-name \"com.apple.trustd.agent\")\n\
+                 (global-name \"com.apple.SecurityServer\")\n\
              )\n",
         );
     } else {
@@ -517,7 +569,7 @@ pub fn try_build_seatbelt_profile(
         profile.push_str("(deny network-inbound)\n");
         profile.push_str("(deny network-bind)\n");
         if allow_loopback {
-            // 仅放行本机回环（127.0.0.1 / ::1），外网出站/入站仍保持完全阻断。
+            // 仅放行本机回环（127.0.0.1 / ::1），外网出站/入站与宿主机 Unix Socket 仍保持完全阻断。
             profile.push_str("(allow system-socket)\n");
             profile.push_str("(allow network-bind (local ip \"localhost:*\"))\n");
             profile.push_str("(allow network-inbound (local ip \"localhost:*\"))\n");
@@ -541,15 +593,12 @@ fn ensure_utf8_paths(paths: &[PathBuf]) -> Result<Vec<&str>, SandboxError> {
     paths.iter().map(|p| ensure_utf8_path(p)).collect()
 }
 
-fn contains_git_component(path: &Path) -> bool {
-    path.components().any(|comp| {
-        matches!(comp, Component::Normal(seg) if seg.to_str().is_some_and(|s| s.eq_ignore_ascii_case(".git")))
-    })
-}
-
 /// 将绝对路径转换为 APFS 大小写不敏感的 POSIX ERE 正则（匹配路径自身及所有子路径 `($|/)`）。
 fn case_insensitive_subpath_regex(path: &str) -> String {
     let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() && path.starts_with('/') {
+        return "^/".to_owned();
+    }
     let mut out = String::with_capacity(trimmed.len() * 3 + 8);
     out.push('^');
     push_case_insensitive_ere(&mut out, trimmed);
@@ -560,6 +609,9 @@ fn case_insensitive_subpath_regex(path: &str) -> String {
 /// 将绝对路径转换为 APFS 大小写不敏感的 POSIX ERE 精确匹配正则（仅匹配路径本身）。
 fn case_insensitive_literal_regex(path: &str) -> String {
     let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() && path.starts_with('/') {
+        return "^/$".to_owned();
+    }
     let mut out = String::with_capacity(trimmed.len() * 3 + 4);
     out.push('^');
     push_case_insensitive_ere(&mut out, trimmed);
@@ -740,8 +792,173 @@ mod tests {
         assert!(no_net.contains("(deny network-bind)"));
 
         let with_net = build_seatbelt_profile(ws, &extra, &protected, true);
-        assert!(with_net.contains("(allow network*)"));
+        assert!(!with_net.contains("(allow network*)"));
+        assert!(with_net.contains("(allow network-outbound (remote ip))"));
+        assert!(with_net.contains("(allow network-inbound (local ip))"));
+        assert!(with_net.contains("(allow network-bind (local ip))"));
+        assert!(
+            with_net
+                .contains("(allow network-outbound (literal \"/private/var/run/mDNSResponder\"))")
+        );
+        assert!(with_net.contains("com.apple.trustd"));
+        assert!(with_net.contains("com.apple.trustd.agent"));
+        assert!(with_net.contains("com.apple.SecurityServer"));
+        assert!(with_net.contains("com.apple.SystemConfiguration.DNSConfiguration"));
         assert!(!with_net.contains("(deny network-outbound)"));
+        assert!(no_net.contains("(allow file-write-data (subpath \"/dev/fd\"))"));
+        assert!(no_net.contains("(allow system-socket (socket-domain AF_UNIX))"));
+    }
+
+    #[test]
+    fn case_insensitive_regex_applies_to_all_read_write_and_no_unlink_denies_with_metachar_escaping()
+     {
+        let ws = Path::new("/tmp/ws+dir(1)[a]");
+        let protected = vec![
+            PathBuf::from("/tmp/bare.repo/worktrees/feat"),
+            PathBuf::from("/tmp/spill+dir(2)"),
+        ];
+        let no_unlink = vec![PathBuf::from("/tmp/bare.repo/worktrees/feat")];
+        let denied_reads = vec![
+            PathBuf::from("/Users/alice/.ssh"),
+            PathBuf::from("/Users/alice/my+keys(1)[0].pem"),
+        ];
+
+        let profile = try_build_seatbelt_profile(
+            ws,
+            &[],
+            &protected,
+            &no_unlink,
+            &denied_reads,
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+
+        // 1. read_only_workspace 具备大小写不敏感正则与元字符转义
+        assert!(profile.contains(r"[Ww][Ss]\\+[Dd][Ii][Rr]\\(1\\)\\[[Aa]\\]($|/)"));
+        // 2. 非 `.git` 路径（bare repo worktree、spill dir）的写保护也具备大小写不敏感正则
+        assert!(profile.contains(r"[Bb][Aa][Rr][Ee]\\.[Rr][Ee][Pp][Oo]/[Ww][Oo][Rr][Kk][Tt][Rr][Ee][Ee][Ss]/[Ff][Ee][Aa][Tt]($|/)"));
+        assert!(profile.contains(r"[Ss][Pp][Ii][Ll][Ll]\\+[Dd][Ii][Rr]\\(2\\)($|/)"));
+        // 3. protected_no_unlink 非 `.git` 路径也具备大小写不敏感 literal 正则
+        assert!(profile.contains(r"[Bb][Aa][Rr][Ee]\\.[Rr][Ee][Pp][Oo]/[Ww][Oo][Rr][Kk][Tt][Rr][Ee][Ee][Ss]/[Ff][Ee][Aa][Tt]$"));
+        // 4. denied_read_paths 在 (deny file-read*) 中同样具备大小写不敏感正则与元字符转义
+        let deny_read_pos = profile.find("(deny file-read*\n").unwrap();
+        let deny_read_section = &profile[deny_read_pos..];
+        assert!(deny_read_section.contains(r"\\.[Ss][Ss][Hh]($|/)"));
+        assert!(
+            deny_read_section
+                .contains(r"[Mm][Yy]\\+[Kk][Ee][Yy][Ss]\\(1\\)\\[0\\]\\.[Pp][Ee][Mm]($|/)")
+        );
+    }
+
+    #[test]
+    fn seatbelt_deduplicates_extra_writable_and_clears_default_tmp_in_read_only_workspace() {
+        let ws = tempdir().unwrap();
+
+        let writable_sb = SeatbeltSandbox::new(
+            ws.path(),
+            SeatbeltConfig {
+                extra_writable_paths: vec![
+                    PathBuf::from("/tmp"),
+                    PathBuf::from("/private/tmp"),
+                    PathBuf::from("/tmp"),
+                ],
+                ..SeatbeltConfig::default()
+            },
+        )
+        .unwrap();
+        let canon_tmp = canonicalize_or_parent(Path::new("/tmp"));
+        let tmp_occurrences = writable_sb
+            .config()
+            .extra_writable_paths
+            .iter()
+            .filter(|p| **p == canon_tmp)
+            .count();
+        assert_eq!(tmp_occurrences, 1);
+
+        let readonly_sb = SeatbeltSandbox::new(
+            ws.path(),
+            SeatbeltConfig {
+                read_only_workspace: true,
+                ..SeatbeltConfig::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            readonly_sb.config().extra_writable_paths.is_empty(),
+            "read_only_workspace must not allow host /tmp writes by default, got {:?}",
+            readonly_sb.config().extra_writable_paths
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn seatbelt_preserves_undereferenced_symlinked_git_and_hooks_fail_closed() {
+        let tmp = tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let real_git = tmp.path().join("external_git");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(real_git.join("hooks")).unwrap();
+        std::os::unix::fs::symlink(&real_git, ws.join(".git")).unwrap();
+
+        // 即使传入 allow_git_write 子路径，符号链接 `.git` 仍 fail-closed 同时锁定未解引用 `.git` 与目标
+        let sb = SeatbeltSandbox::new(
+            &ws,
+            SeatbeltConfig {
+                protected_read_only_subpaths: crate::env::protected_git_subpaths(true),
+                ..SeatbeltConfig::default()
+            },
+        )
+        .unwrap();
+        let canon_ws = std::fs::canonicalize(&ws).unwrap();
+        let canon_real_git = std::fs::canonicalize(&real_git).unwrap();
+        let underef_git = canon_ws.join(".git");
+        assert!(
+            sb.config()
+                .protected_read_only_subpaths
+                .contains(&underef_git)
+        );
+        assert!(
+            sb.config()
+                .protected_read_only_subpaths
+                .contains(&canon_real_git)
+        );
+        assert!(sb.config().protected_no_unlink_paths.contains(&underef_git));
+
+        // 普通 `.git` 目录下 `.git/hooks` 为符号链接时，同时保留未解引用 `.git/hooks` 与真实目标并防 unlink
+        let ws2 = tmp.path().join("ws2");
+        let real_hooks = tmp.path().join("real_hooks");
+        std::fs::create_dir_all(ws2.join(".git")).unwrap();
+        std::fs::create_dir_all(&real_hooks).unwrap();
+        std::os::unix::fs::symlink(&real_hooks, ws2.join(".git/hooks")).unwrap();
+
+        let sb2 = SeatbeltSandbox::new(
+            &ws2,
+            SeatbeltConfig {
+                protected_read_only_subpaths: crate::env::protected_git_subpaths(true),
+                ..SeatbeltConfig::default()
+            },
+        )
+        .unwrap();
+        let canon_ws2 = std::fs::canonicalize(&ws2).unwrap();
+        let canon_real_hooks = std::fs::canonicalize(&real_hooks).unwrap();
+        let underef_hooks = canon_ws2.join(".git/hooks");
+        assert!(
+            sb2.config()
+                .protected_read_only_subpaths
+                .contains(&underef_hooks)
+        );
+        assert!(
+            sb2.config()
+                .protected_read_only_subpaths
+                .contains(&canon_real_hooks)
+        );
+        assert!(
+            sb2.config()
+                .protected_no_unlink_paths
+                .contains(&underef_hooks)
+        );
     }
 
     #[test]
@@ -1126,7 +1343,6 @@ mod tests {
             ws.path(),
             SeatbeltConfig {
                 read_only_workspace: true,
-                extra_writable_paths: vec![],
                 ..SeatbeltConfig::default()
             },
         )
@@ -1146,5 +1362,123 @@ mod tests {
             .unwrap();
         assert_ne!(ro_res.exit_code, Some(0));
         assert!(!ws.path().join("ro_fail.txt").exists());
+
+        // 5. `/dev/stderr` 写入与离线 `socket.socketpair()` 放行（确保 dev tools / Python asyncio 可用）
+        let dev_stderr = rt
+            .block_on(sb.exec(
+                CommandSpec {
+                    program: "/bin/sh".to_owned(),
+                    args: vec![
+                        "-c".to_owned(),
+                        "echo err >&2 && echo ok >/dev/stderr".to_owned(),
+                    ],
+                    cwd: ws.path().to_path_buf(),
+                    env: std::collections::BTreeMap::new(),
+                    timeout: std::time::Duration::from_secs(5),
+                    allow_network: false,
+                },
+                CancellationToken::new(),
+            ))
+            .unwrap();
+        assert_eq!(
+            dev_stderr.exit_code,
+            Some(0),
+            "expected /dev/stderr redirect to succeed, stderr={:?}",
+            dev_stderr.stderr
+        );
+        assert!(dev_stderr.stderr.contains("err"));
+        assert!(dev_stderr.stderr.contains("ok"));
+
+        let sockpair = rt
+            .block_on(sb.exec(
+                CommandSpec {
+                    program: "python3".to_owned(),
+                    args: vec![
+                        "-c".to_owned(),
+                        "import socket; a, b = socket.socketpair(); a.sendall(b'ping'); assert b.recv(4) == b'ping'".to_owned(),
+                    ],
+                    cwd: ws.path().to_path_buf(),
+                    env: std::collections::BTreeMap::new(),
+                    timeout: std::time::Duration::from_secs(5),
+                    allow_network: false,
+                },
+                CancellationToken::new(),
+            ))
+            .unwrap();
+        assert_eq!(
+            sockpair.exit_code,
+            Some(0),
+            "expected offline AF_UNIX socketpair to succeed, stderr={:?}",
+            sockpair.stderr
+        );
+
+        // 6. APFS 大小写变体拒读（`denied_read_paths` 大小写绕过如 `.SSH/id_rsa`）必须被拦截
+        let secret_dir = outside.path().join(".ssh");
+        std::fs::create_dir_all(&secret_dir).unwrap();
+        std::fs::write(secret_dir.join("id_rsa"), "PRIVATE-KEY-DATA").unwrap();
+        let secret_sb = SeatbeltSandbox::new(
+            ws.path(),
+            SeatbeltConfig {
+                extra_writable_paths: vec![],
+                denied_read_paths: vec![secret_dir],
+                ..SeatbeltConfig::default()
+            },
+        )
+        .unwrap();
+        let upper_secret_path = outside.path().join(".SSH/ID_RSA");
+        let case_read = rt
+            .block_on(secret_sb.exec(
+                CommandSpec {
+                    program: "/bin/sh".to_owned(),
+                    args: vec![
+                        "-c".to_owned(),
+                        "cat \"$1\"".to_owned(),
+                        "sh".to_owned(),
+                        upper_secret_path.display().to_string(),
+                    ],
+                    cwd: ws.path().to_path_buf(),
+                    env: std::collections::BTreeMap::new(),
+                    timeout: std::time::Duration::from_secs(5),
+                    allow_network: false,
+                },
+                CancellationToken::new(),
+            ))
+            .unwrap();
+        assert_ne!(
+            case_read.exit_code,
+            Some(0),
+            "expected APFS case-variant secret read to be blocked, stdout={:?}",
+            case_read.stdout
+        );
+        assert!(!case_read.stdout.contains("PRIVATE-KEY-DATA"));
+
+        // 7. 即使 `allow_network: true`，连接宿主机 Unix Domain Socket 也必须被拦截
+        let sock_path = outside.path().join("host-agent.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+        for allow_net in [false, true] {
+            let unix_connect = rt
+                .block_on(sb.exec(
+                    CommandSpec {
+                        program: "python3".to_owned(),
+                        args: vec![
+                            "-c".to_owned(),
+                            "import socket, sys; s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.connect(sys.argv[1])".to_owned(),
+                            sock_path.display().to_string(),
+                        ],
+                        cwd: ws.path().to_path_buf(),
+                        env: std::collections::BTreeMap::new(),
+                        timeout: std::time::Duration::from_secs(5),
+                        allow_network: allow_net,
+                    },
+                    CancellationToken::new(),
+                ))
+                .unwrap();
+            assert_ne!(
+                unix_connect.exit_code,
+                Some(0),
+                "expected host Unix socket connect to be blocked when allow_network={allow_net}, stderr={:?}",
+                unix_connect.stderr
+            );
+        }
     }
 }

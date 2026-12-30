@@ -1,5 +1,6 @@
 //! `medal update` 自升级与版本检查模块：复用 GitHub Releases 下载与 `SHA256SUMS.txt` 验签逻辑。
 
+use std::cmp::Ordering;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -95,10 +96,20 @@ pub fn medal_asset_name(tag: &str, os: &str, arch: &str) -> Option<String> {
     medal_target_triple(os, arch).map(|target| format!("medal-{tag}-{target}"))
 }
 
-/// 解析形如 `v0.0.4` 或 `0.0.4-rc.1` 的核心 `SemVer` 三元组 `(major, minor, patch)`。
-pub fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
-    let stripped = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
-    let core = stripped.split(['-', '+']).next()?;
+struct SemverParts<'a> {
+    core: (u64, u64, u64),
+    pre: Option<&'a str>,
+}
+
+fn split_semver_parts(raw: &str) -> Option<SemverParts<'_>> {
+    let trimmed = raw.trim();
+    let stripped = trimmed.strip_prefix('v').unwrap_or(trimmed);
+    let without_build = stripped.split('+').next()?;
+    let (core, pre) = match without_build.split_once('-') {
+        Some((c, p)) if !p.is_empty() => (c, Some(p)),
+        Some((_, _)) => return None,
+        None => (without_build, None),
+    };
     let mut parts = core.split('.');
     let major = parts.next()?.parse::<u64>().ok()?;
     let minor = parts.next()?.parse::<u64>().ok()?;
@@ -106,10 +117,58 @@ pub fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
     if parts.next().is_some() {
         return None;
     }
-    Some((major, minor, patch))
+    Some(SemverParts {
+        core: (major, minor, patch),
+        pre,
+    })
 }
 
-/// 判断当前运行版本是否已经满足目标 Release 标签（当请求 `"latest"` 时，高于或等于均视为已最新）。
+fn compare_prerelease(lhs: Option<&str>, rhs: Option<&str>) -> Ordering {
+    match (lhs, rhs) {
+        (None, None) => Ordering::Equal,
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(a), Some(b)) => {
+            let mut a_iter = a.split('.');
+            let mut b_iter = b.split('.');
+            loop {
+                match (a_iter.next(), b_iter.next()) {
+                    (None, None) => return Ordering::Equal,
+                    (None, Some(_)) => return Ordering::Less,
+                    (Some(_), None) => return Ordering::Greater,
+                    (Some(x), Some(y)) => {
+                        let ord = match (x.parse::<u64>(), y.parse::<u64>()) {
+                            (Ok(xn), Ok(yn)) => xn.cmp(&yn),
+                            (Ok(_), Err(_)) => Ordering::Less,
+                            (Err(_), Ok(_)) => Ordering::Greater,
+                            (Err(_), Err(_)) => x.cmp(y),
+                        };
+                        if ord != Ordering::Equal {
+                            return ord;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn compare_semver(lhs: &str, rhs: &str) -> Option<Ordering> {
+    let l = split_semver_parts(lhs)?;
+    let r = split_semver_parts(rhs)?;
+    Some(
+        l.core
+            .cmp(&r.core)
+            .then_with(|| compare_prerelease(l.pre, r.pre)),
+    )
+}
+
+/// 解析形如 `v0.0.4` 或 `0.0.4-rc.1` 的核心 `SemVer` 三元组 `(major, minor, patch)`。
+pub fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
+    split_semver_parts(raw).map(|parts| parts.core)
+}
+
+/// 判断当前运行版本是否已经满足目标 Release 标签（当请求 `"latest"` 时，按 `SemVer 2.0.0` 比较，高于或等于均视为已最新）。
 pub fn is_up_to_date(current_version: &str, target_tag: &str, requesting_latest: bool) -> bool {
     let cur = current_version
         .trim()
@@ -122,10 +181,8 @@ pub fn is_up_to_date(current_version: &str, target_tag: &str, requesting_latest:
     if cur == tgt {
         return true;
     }
-    if requesting_latest
-        && let (Some(c), Some(t)) = (parse_semver_tuple(cur), parse_semver_tuple(tgt))
-    {
-        return c >= t;
+    if requesting_latest && let Some(ord) = compare_semver(cur, tgt) {
+        return matches!(ord, Ordering::Greater | Ordering::Equal);
     }
     false
 }
@@ -331,6 +388,13 @@ mod tests {
         assert!(!is_up_to_date("0.0.3", "v0.0.4", true));
         // Explicit version downgrade/pin is allowed when not requesting latest
         assert!(!is_up_to_date("0.0.4", "v0.0.3", false));
+
+        // SemVer 2.0.0 prerelease precedence: prerelease < stable release
+        assert!(!is_up_to_date("0.0.4-rc.1", "v0.0.4", true));
+        assert!(is_up_to_date("0.0.4", "v0.0.4-rc.1", true));
+        assert!(!is_up_to_date("0.0.4-rc.1", "v0.0.4-rc.2", true));
+        assert!(is_up_to_date("0.0.4-rc.10", "v0.0.4-rc.2", true));
+        assert!(!is_up_to_date("0.0.4-alpha", "v0.0.4-alpha.1", true));
     }
 
     #[tokio::test]

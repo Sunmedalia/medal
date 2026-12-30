@@ -26,6 +26,8 @@ const MAX_DIFF_PREVIEW_LINES: usize = 200;
 const MAX_REVIEW_DIFF_CHARS: usize = 48_000;
 const MAX_REVIEW_UNTRACKED_FILE_BYTES: usize = 32 * 1024;
 const MAX_REVIEW_UNTRACKED_TOTAL_BYTES: usize = 128 * 1024;
+const MAX_REVIEW_UNTRACKED_FILES: usize = 100;
+const MAX_REVIEW_SKIPPED_NOTICES: usize = 20;
 const REVIEW_EXCLUDED_LOCKFILES: &[&str] = &[
     "Cargo.lock",
     "package-lock.json",
@@ -449,7 +451,7 @@ pub async fn execute_builtin<S: CommandSink>(
             handle_diff_cmd(trimmed_opt.as_deref(), ctx)?;
             Ok(CommandAction::Continue)
         }
-        "review" => handle_review_cmd(args, ctx),
+        "review" => handle_review_cmd(args, ctx).await,
         "init" => Ok(handle_init_cmd(trimmed_opt.as_deref(), ctx)),
         "memory" => handle_memory_cmd(trimmed_opt.as_deref(), ctx),
         "tools" => {
@@ -1585,7 +1587,7 @@ fn handle_diff_cmd<S: CommandSink>(
     ctx.renderer.write_plain(out.trim_end())
 }
 
-fn handle_review_cmd<S: CommandSink>(
+async fn handle_review_cmd<S: CommandSink>(
     raw_args: &str,
     ctx: &mut CommandExecContext<'_, S>,
 ) -> Result<CommandAction, CliError> {
@@ -1618,13 +1620,19 @@ fn handle_review_cmd<S: CommandSink>(
         }
     }
 
-    let prompt = prepare_review_prompt(
-        &ctx.cfg.workspace_root,
-        uncommitted,
-        base.as_deref(),
-        commit.as_deref(),
-        &extra.join(" "),
-    )?;
+    let ws = ctx.cfg.workspace_root.clone();
+    let extra_joined = extra.join(" ");
+    let prompt = tokio::task::spawn_blocking(move || {
+        prepare_review_prompt(
+            &ws,
+            uncommitted,
+            base.as_deref(),
+            commit.as_deref(),
+            &extra_joined,
+        )
+    })
+    .await
+    .map_err(|err| CliError::Config(format!("review task failed: {err}")))??;
 
     let temp_mode = (*ctx.policy_mode != PolicyMode::Plan).then_some(PolicyMode::Plan);
     Ok(CommandAction::SubmitPrompt {
@@ -1661,6 +1669,25 @@ fn run_git_review_capture(workspace_root: &Path, prefix: &[&str]) -> Result<Stri
     run_git_capture(workspace_root, &args)
 }
 
+fn push_review_skip_notice(
+    out: &mut String,
+    skipped_notices: &mut usize,
+    omitted_skipped_notices: &mut usize,
+    rel: &str,
+    reason: &str,
+) {
+    if *skipped_notices < MAX_REVIEW_SKIPPED_NOTICES {
+        *skipped_notices = skipped_notices.saturating_add(1);
+        let _ = writeln!(
+            out,
+            "diff --git a/{rel} b/{rel}\nnew file (untracked)\n[{reason}]\n"
+        );
+    } else {
+        *omitted_skipped_notices = omitted_skipped_notices.saturating_add(1);
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 fn collect_untracked_review_section(workspace_root: &Path) -> Result<String, CliError> {
     let output = StdCommand::new("git")
         .args([
@@ -1679,7 +1706,10 @@ fn collect_untracked_review_section(workspace_root: &Path) -> Result<String, Cli
 
     let mut out = String::new();
     let mut total_bytes = 0usize;
+    let mut included_files = 0usize;
     let mut omitted_count = 0usize;
+    let mut skipped_notices = 0usize;
+    let mut omitted_skipped_notices = 0usize;
 
     for raw_entry in output.stdout.split(|&b| b == 0) {
         if raw_entry.is_empty() {
@@ -1692,6 +1722,12 @@ fn collect_untracked_review_section(workspace_root: &Path) -> Result<String, Cli
         if is_review_excluded_lockfile(rel_path) {
             continue;
         }
+        if total_bytes >= MAX_REVIEW_UNTRACKED_TOTAL_BYTES
+            || included_files >= MAX_REVIEW_UNTRACKED_FILES
+        {
+            omitted_count = omitted_count.saturating_add(1);
+            continue;
+        }
         let full_path = workspace_root.join(rel_path);
         let Ok(meta) = std::fs::symlink_metadata(&full_path) else {
             continue;
@@ -1701,27 +1737,34 @@ fn collect_untracked_review_section(workspace_root: &Path) -> Result<String, Cli
         }
         let file_len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
         if file_len > MAX_REVIEW_UNTRACKED_FILE_BYTES {
-            let _ = writeln!(
-                out,
-                "diff --git a/{rel} b/{rel}\nnew file (untracked)\n[skipped oversized untracked file: {file_len} bytes > {MAX_REVIEW_UNTRACKED_FILE_BYTES} bytes]\n"
+            push_review_skip_notice(
+                &mut out,
+                &mut skipped_notices,
+                &mut omitted_skipped_notices,
+                rel,
+                &format!(
+                    "skipped oversized untracked file: {file_len} bytes > {MAX_REVIEW_UNTRACKED_FILE_BYTES} bytes"
+                ),
             );
+            continue;
+        }
+        if total_bytes.saturating_add(file_len) > MAX_REVIEW_UNTRACKED_TOTAL_BYTES {
+            omitted_count = omitted_count.saturating_add(1);
             continue;
         }
         let Ok(bytes) = std::fs::read(&full_path) else {
             continue;
         };
-        let is_binary = bytes.iter().take(8192).any(|&b| b == 0);
-        let Ok(text) = std::str::from_utf8(&bytes) else {
-            let _ = writeln!(
-                out,
-                "diff --git a/{rel} b/{rel}\nnew file (untracked)\n[skipped binary/non-UTF-8 untracked file]\n"
-            );
-            continue;
-        };
-        if is_binary {
-            let _ = writeln!(
-                out,
-                "diff --git a/{rel} b/{rel}\nnew file (untracked)\n[skipped binary untracked file]\n"
+        if bytes.len() > MAX_REVIEW_UNTRACKED_FILE_BYTES {
+            push_review_skip_notice(
+                &mut out,
+                &mut skipped_notices,
+                &mut omitted_skipped_notices,
+                rel,
+                &format!(
+                    "skipped oversized untracked file: {} bytes > {MAX_REVIEW_UNTRACKED_FILE_BYTES} bytes",
+                    bytes.len()
+                ),
             );
             continue;
         }
@@ -1729,7 +1772,29 @@ fn collect_untracked_review_section(workspace_root: &Path) -> Result<String, Cli
             omitted_count = omitted_count.saturating_add(1);
             continue;
         }
+        let is_binary = bytes.iter().take(8192).any(|&b| b == 0);
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            push_review_skip_notice(
+                &mut out,
+                &mut skipped_notices,
+                &mut omitted_skipped_notices,
+                rel,
+                "skipped binary/non-UTF-8 untracked file",
+            );
+            continue;
+        };
+        if is_binary {
+            push_review_skip_notice(
+                &mut out,
+                &mut skipped_notices,
+                &mut omitted_skipped_notices,
+                rel,
+                "skipped binary untracked file",
+            );
+            continue;
+        }
         total_bytes = total_bytes.saturating_add(bytes.len());
+        included_files = included_files.saturating_add(1);
         let line_count = text.lines().count();
         let _ = writeln!(out, "diff --git a/{rel} b/{rel}");
         let _ = writeln!(out, "new file (untracked)");
@@ -1742,10 +1807,16 @@ fn collect_untracked_review_section(workspace_root: &Path) -> Result<String, Cli
         out.push('\n');
     }
 
+    if omitted_skipped_notices > 0 {
+        let _ = writeln!(
+            out,
+            "... [{omitted_skipped_notices} additional skipped untracked file notice(s) omitted]"
+        );
+    }
     if omitted_count > 0 {
         let _ = writeln!(
             out,
-            "... [{omitted_count} additional untracked file(s) omitted due to {MAX_REVIEW_UNTRACKED_TOTAL_BYTES}-byte review cap]"
+            "... [{omitted_count} additional untracked file(s) omitted due to {MAX_REVIEW_UNTRACKED_TOTAL_BYTES}-byte / {MAX_REVIEW_UNTRACKED_FILES}-file review cap]"
         );
     }
     Ok(out)
@@ -2660,6 +2731,43 @@ mod tests {
         assert!(
             prompt.contains("skipped oversized untracked file") && prompt.contains("huge.txt"),
             "oversized untracked file should be noted and skipped:\n{prompt}"
+        );
+    }
+
+    #[test]
+    fn collect_untracked_review_section_caps_file_count_and_skipped_notices() {
+        let dir = tempdir().unwrap();
+        assert!(
+            StdCommand::new("git")
+                .args(["init", "-q"])
+                .current_dir(dir.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        // 1. Over 100 small untracked files -> bounded at MAX_REVIEW_UNTRACKED_FILES with omission summary
+        for i in 0..115 {
+            std::fs::write(dir.path().join(format!("f_{i:03}.txt")), "hello\n").unwrap();
+        }
+        // 2. Over 20 oversized untracked files -> skipped notices capped at MAX_REVIEW_SKIPPED_NOTICES
+        let oversized = "z".repeat(MAX_REVIEW_UNTRACKED_FILE_BYTES + 16);
+        for i in 0..25 {
+            std::fs::write(dir.path().join(format!("big_{i:02}.txt")), &oversized).unwrap();
+        }
+
+        let section = collect_untracked_review_section(dir.path()).unwrap();
+        assert_eq!(
+            section.matches("skipped oversized untracked file").count(),
+            MAX_REVIEW_SKIPPED_NOTICES
+        );
+        assert!(
+            section.contains("5 additional skipped untracked file notice(s) omitted"),
+            "{section}"
+        );
+        assert!(
+            section.contains("15 additional untracked file(s) omitted"),
+            "{section}"
         );
     }
 

@@ -560,6 +560,8 @@ pub struct ResolvedConfig {
     pub explicit_config_path: Option<PathBuf>,
     /// 是否已显式信任项目级配置与提权声明。
     pub trust_project_config: bool,
+    /// 是否通过 CLI 显式传入了 `--trust-project-config`（区分持久化 SHA-256 信任，用于热重载防绕过）。
+    pub explicit_cli_trust_project_config: bool,
     /// 是否仅在内存中运行本次会话（不落盘到 JSONL）。
     pub ephemeral: bool,
     /// 是否启用项目记忆发现。
@@ -677,6 +679,10 @@ impl fmt::Debug for ResolvedConfig {
             .field("cache_path", &self.cache_path)
             .field("explicit_config_path", &self.explicit_config_path)
             .field("trust_project_config", &self.trust_project_config)
+            .field(
+                "explicit_cli_trust_project_config",
+                &self.explicit_cli_trust_project_config,
+            )
             .field("ephemeral", &self.ephemeral)
             .field("load_project_memory", &self.load_project_memory)
             .field("memory_files", &self.memory_files)
@@ -919,6 +925,17 @@ pub fn detect_unknown_config_keys(raw: &str, source_label: &str) -> Vec<String> 
     warnings
 }
 
+fn parse_toml_str(path: &Path, raw: &str) -> Result<FileConfig, CliError> {
+    let mut parsed: FileConfig = toml::from_str(raw)
+        .map_err(|err| CliError::Parse(format!("failed to parse '{}': {err}", path.display())))?;
+    let warnings = detect_unknown_config_keys(raw, &path.display().to_string());
+    for warn in &warnings {
+        tracing::warn!("{warn}");
+    }
+    parsed.unknown_key_warnings = warnings;
+    Ok(parsed)
+}
+
 /// 从磁盘读取并解析 TOML 配置文件；当文件不存在时返回 `Ok(None)`，并检测未知配置键。
 pub fn load_toml_file(path: &Path) -> Result<Option<FileConfig>, CliError> {
     let raw = match std::fs::read_to_string(path) {
@@ -926,14 +943,7 @@ pub fn load_toml_file(path: &Path) -> Result<Option<FileConfig>, CliError> {
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(CliError::Io(err)),
     };
-    let mut parsed: FileConfig = toml::from_str(&raw)
-        .map_err(|err| CliError::Parse(format!("failed to parse '{}': {err}", path.display())))?;
-    let warnings = detect_unknown_config_keys(&raw, &path.display().to_string());
-    for warn in &warnings {
-        tracing::warn!("{warn}");
-    }
-    parsed.unknown_key_warnings = warnings;
-    Ok(Some(parsed))
+    parse_toml_str(path, &raw).map(Some)
 }
 
 /// 宽松读取并解析 TOML 配置文件（供交互式 TUI 启动时收集坏配置供 `/doctor` 修复），同时检测未知键。
@@ -987,21 +997,33 @@ pub fn load_project_config_with_trust(
         .then(|| default_trusted_projects_path(medal_home));
 
     if explicit_trust {
-        let parsed = load_toml_file(&proj_path)?;
+        let raw_str = std::str::from_utf8(&raw_bytes).map_err(|err| {
+            CliError::Parse(format!(
+                "failed to read '{}' as UTF-8: {err}",
+                proj_path.display()
+            ))
+        })?;
+        let parsed = parse_toml_str(&proj_path, raw_str)?;
         if persist_trust
             && let Some(ref store_path) = trust_store_path
             && let Err(err) = record_project_config_trust_at(store_path, workspace_root, &raw_bytes)
         {
             tracing::warn!(%err, path = %store_path.display(), "failed to persist project config trust");
         }
-        return Ok((parsed, true));
+        return Ok((Some(parsed), true));
     }
 
     if let Some(ref store_path) = trust_store_path
         && is_project_config_trusted_at(store_path, workspace_root, &raw_bytes)
     {
-        let parsed = load_toml_file(&proj_path)?;
-        return Ok((parsed, true));
+        let raw_str = std::str::from_utf8(&raw_bytes).map_err(|err| {
+            CliError::Parse(format!(
+                "failed to read '{}' as UTF-8: {err}",
+                proj_path.display()
+            ))
+        })?;
+        let parsed = parse_toml_str(&proj_path, raw_str)?;
+        return Ok((Some(parsed), true));
     }
 
     Ok((None, false))
@@ -1309,6 +1331,7 @@ pub fn resolve_config_with_auth(
             ResumePrompt::Saved
         },
         trust_project_config: cli.trust_project_config,
+        explicit_cli_trust_project_config: cli.trust_project_config,
         cli_base_url: cli.base_url.clone(),
         read_only,
         security,

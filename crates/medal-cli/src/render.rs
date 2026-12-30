@@ -88,21 +88,26 @@ enum SanitizerState {
     InStringEsc,
 }
 
+const MAX_ESC_SEQ_LEN: usize = 4096;
+
 /// 流式终端转义序列与危险控制字符消毒状态机（支持跨分片拦截 CSI/OSC/DCS/APC/BiDi 注入）。
 #[derive(Debug, Clone)]
 struct EscapeSanitizer {
     state: SanitizerState,
+    seq_len: usize,
 }
 
 impl EscapeSanitizer {
     const fn new() -> Self {
         Self {
             state: SanitizerState::Normal,
+            seq_len: 0,
         }
     }
 
     const fn reset(&mut self) {
         self.state = SanitizerState::Normal;
+        self.seq_len = 0;
     }
 
     fn push_str(&mut self, input: &str) -> String {
@@ -118,58 +123,98 @@ impl EscapeSanitizer {
             SanitizerState::Normal => match ch {
                 '\x1b' => self.state = SanitizerState::AfterEsc,
                 // 8-bit C1 序列入口
-                '\u{009B}' => self.state = SanitizerState::InCsi,
-                '\u{009D}' => self.state = SanitizerState::InOsc,
+                '\u{009B}' => {
+                    self.state = SanitizerState::InCsi;
+                    self.seq_len = 0;
+                }
+                '\u{009D}' => {
+                    self.state = SanitizerState::InOsc;
+                    self.seq_len = 0;
+                }
                 '\u{0090}' | '\u{0098}' | '\u{009E}' | '\u{009F}' => {
                     self.state = SanitizerState::InStringSeq;
+                    self.seq_len = 0;
                 }
                 '\n' | '\t' => out.push(ch),
                 c if is_dangerous_control_or_bidi(c) => {}
                 c => out.push(c),
             },
             SanitizerState::AfterEsc => match ch {
-                '[' => self.state = SanitizerState::InCsi,
-                ']' => self.state = SanitizerState::InOsc,
-                'P' | 'X' | '^' | '_' => self.state = SanitizerState::InStringSeq,
+                '[' => {
+                    self.state = SanitizerState::InCsi;
+                    self.seq_len = 0;
+                }
+                ']' => {
+                    self.state = SanitizerState::InOsc;
+                    self.seq_len = 0;
+                }
+                'P' | 'X' | '^' | '_' => {
+                    self.state = SanitizerState::InStringSeq;
+                    self.seq_len = 0;
+                }
                 // 2-byte / 3-byte ESC 序列中间字节（0x20..=0x2F），等待终结符
                 '\x20'..='\x2F' => {}
                 // 标准 ESC 终结字节（0x30..=0x7E）消耗后回到正文
-                '\x30'..='\x7E' => self.state = SanitizerState::Normal,
+                '\x30'..='\x7E' => self.reset(),
                 // 遇到新 ESC 则重新识别，其余直接回到正文并重新处理当前字符
                 '\x1b' => self.state = SanitizerState::AfterEsc,
                 other => {
-                    self.state = SanitizerState::Normal;
+                    self.reset();
                     self.push_char(other, out);
                 }
             },
             SanitizerState::InCsi => {
                 // CSI 参数字节 0x30..=0x3F、中间字节 0x20..=0x2F；终结字节 0x40..=0x7E 结束序列
                 if ('\x40'..='\x7E').contains(&ch) {
-                    self.state = SanitizerState::Normal;
+                    self.reset();
                 } else if ch == '\x1b' {
                     self.state = SanitizerState::AfterEsc;
+                    self.seq_len = 0;
                 } else if !('\x20'..='\x3F').contains(&ch) {
-                    self.state = SanitizerState::Normal;
+                    self.reset();
                     self.push_char(ch, out);
+                } else {
+                    self.seq_len = self.seq_len.saturating_add(1);
+                    if self.seq_len > MAX_ESC_SEQ_LEN {
+                        self.reset();
+                    }
                 }
             }
-            SanitizerState::InOsc => match ch {
-                '\x07' | '\u{009C}' => self.state = SanitizerState::Normal,
-                '\x1b' => self.state = SanitizerState::InOscEsc,
-                _ => {}
-            },
-            SanitizerState::InOscEsc | SanitizerState::InStringEsc => match ch {
-                '\\' => self.state = SanitizerState::Normal,
-                '\x1b' => self.state = SanitizerState::AfterEsc,
-                other => {
-                    self.state = SanitizerState::AfterEsc;
-                    self.push_char(other, out);
+            SanitizerState::InOsc | SanitizerState::InStringSeq => match ch {
+                '\x07' | '\u{009C}' => self.reset(),
+                '\x1b' => {
+                    self.state = if self.state == SanitizerState::InOsc {
+                        SanitizerState::InOscEsc
+                    } else {
+                        SanitizerState::InStringEsc
+                    };
+                }
+                '\n' => {
+                    self.reset();
+                    out.push('\n');
+                }
+                _ => {
+                    self.seq_len = self.seq_len.saturating_add(1);
+                    if self.seq_len > MAX_ESC_SEQ_LEN {
+                        self.reset();
+                    }
                 }
             },
-            SanitizerState::InStringSeq => match ch {
-                '\x07' | '\u{009C}' => self.state = SanitizerState::Normal,
-                '\x1b' => self.state = SanitizerState::InStringEsc,
-                _ => {}
+            SanitizerState::InOscEsc | SanitizerState::InStringEsc => match ch {
+                '\\' => self.reset(),
+                '\x1b' => {
+                    self.state = SanitizerState::AfterEsc;
+                    self.seq_len = 0;
+                }
+                '\n' => {
+                    self.reset();
+                    out.push('\n');
+                }
+                other => {
+                    self.state = SanitizerState::AfterEsc;
+                    self.seq_len = 0;
+                    self.push_char(other, out);
+                }
             },
         }
     }
@@ -820,5 +865,17 @@ mod tests {
         assert!(!output_text.contains("evil_title"));
         assert!(!output_text.contains('\u{202E}'));
         assert!(!output_text.contains('\u{2066}'));
+    }
+
+    #[test]
+    fn unterminated_osc_dcs_apc_sequences_recover_on_newline_or_max_len() {
+        assert_eq!(sanitize_terminal_text("\x1b]0;evil\nhello"), "\nhello");
+        assert_eq!(sanitize_terminal_text("\x1bPevil\nhello"), "\nhello");
+        assert_eq!(sanitize_terminal_text("\x1b_evil\nhello"), "\nhello");
+
+        let huge_unterminated = format!("\x1b]0;{}RECOVERED", "a".repeat(MAX_ESC_SEQ_LEN + 1));
+        let cleaned = sanitize_terminal_text(&huge_unterminated);
+        assert!(cleaned.ends_with("RECOVERED"), "cleaned={cleaned:?}");
+        assert!(!cleaned.contains('\x1b'));
     }
 }

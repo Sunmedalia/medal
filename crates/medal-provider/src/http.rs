@@ -175,12 +175,19 @@ pub(crate) fn redact_headers_for_debug(headers: &BTreeMap<String, String>) -> BT
 
 pub(crate) fn redact_url_for_debug(raw: &str) -> String {
     match reqwest::Url::parse(raw.trim()) {
-        Ok(mut parsed) if !parsed.username().is_empty() || parsed.password().is_some() => {
-            let _ = parsed.set_username("<redacted>");
-            let _ = parsed.set_password(None);
-            parsed.to_string()
+        Ok(mut parsed) => {
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                let _ = parsed.set_username("<redacted>");
+                let _ = parsed.set_password(None);
+            }
+            let had_query = parsed.query().is_some();
+            if had_query {
+                parsed.set_query(None);
+                format!("{parsed}?<redacted>")
+            } else {
+                parsed.to_string()
+            }
         }
-        Ok(parsed) => parsed.to_string(),
         Err(_) => "<invalid-url>".to_owned(),
     }
 }
@@ -507,7 +514,7 @@ fn parse_reset_duration(raw: &str, now: SystemTime) -> Option<Duration> {
     parse_http_date(trimmed, now)
 }
 
-/// 解析 Go / OpenAI 风格的组合时长（例如 `"500ms"`、`"1s"`、`"1m30s"`、`"2m0.5s"`、`"1h2m3s"`）。
+/// 解析 Go / OpenAI 风格的组合时长（例如 `"250µs"`、`"500us"`、`"1500ns"`、`"500ms"`、`"1s"`、`"1m30s"`、`"2m0.5s"`、`"1h2m3s"`）。
 fn parse_go_style_duration(raw: &str) -> Option<Duration> {
     let bytes = raw.as_bytes();
     let mut i = 0;
@@ -528,12 +535,18 @@ fn parse_go_style_duration(raw: &str) -> Option<Duration> {
         }
 
         let unit_start = i;
-        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
-            i += 1;
+        for ch in raw[i..].chars() {
+            if ch.is_alphabetic() || ch == '\u{00B5}' || ch == '\u{03BC}' {
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
         }
         let unit = raw.get(unit_start..i)?;
         let mult = match unit {
-            "ms" => 0.001,
+            "ns" => 1e-9,
+            "us" | "µs" | "μs" => 1e-6,
+            "ms" => 1e-3,
             "s" => 1.0,
             "m" => 60.0,
             "h" => 3_600.0,
@@ -571,9 +584,13 @@ fn parse_http_date(raw: &str, now: SystemTime) -> Option<Duration> {
     Some(Duration::from_secs(target_unix.saturating_sub(now_unix)))
 }
 
-/// 解析简单 RFC 3339 UTC 时间戳（例如 `"2026-12-30T03:00:00Z"` 或含小数秒）。
+/// 解析简单 RFC 3339 UTC 时间戳（例如 `"2026-12-30T03:00:00Z"`、`"+00:00"`、`"-00:00"` 或含小数秒）。
 fn parse_rfc3339_utc(raw: &str, now: SystemTime) -> Option<Duration> {
-    let stripped = raw.strip_suffix('Z').or_else(|| raw.strip_suffix('z'))?;
+    let stripped = raw
+        .strip_suffix('Z')
+        .or_else(|| raw.strip_suffix('z'))
+        .or_else(|| raw.strip_suffix("+00:00"))
+        .or_else(|| raw.strip_suffix("-00:00"))?;
     let (date_part, time_part) = stripped
         .split_once('T')
         .or_else(|| stripped.split_once('t'))?;
@@ -793,26 +810,27 @@ pub(crate) fn classify_stream_error(
     ProviderError::StreamCorrupted { message }
 }
 
-/// 将 `reqwest` 传输层错误映射为可重试、流损坏或重定向拦截错误。
-pub(crate) fn map_reqwest_error(err: &reqwest::Error) -> ProviderError {
-    if err.is_redirect() {
-        ProviderError::InvalidRequest {
-            message: err.to_string(),
-        }
-    } else if err.is_timeout() || err.is_connect() {
-        ProviderError::Transient {
-            status: err.status().map(|s| s.as_u16()),
-            message: err.to_string(),
-        }
-    } else if err.is_decode() || err.is_body() {
-        ProviderError::StreamCorrupted {
-            message: err.to_string(),
-        }
+/// 将 `reqwest` 传输层错误映射为可重试、流损坏或不可重试请求错误（自动脱敏 URL 凭据与查询参数）。
+pub(crate) fn map_reqwest_error(err: reqwest::Error) -> ProviderError {
+    let is_invalid = err.is_redirect() || err.is_builder();
+    let is_timeout_or_connect = err.is_timeout() || err.is_connect();
+    let is_decode_or_body = err.is_decode() || err.is_body();
+    let status = err.status().map(|s| s.as_u16());
+    let safe_url = err.url().map(|u| redact_url_for_debug(u.as_str()));
+    let base_msg = err.without_url().to_string();
+    let message = match safe_url {
+        Some(url) => format!("{base_msg} ({url})"),
+        None => base_msg,
+    };
+
+    if is_invalid {
+        ProviderError::InvalidRequest { message }
+    } else if is_timeout_or_connect {
+        ProviderError::Transient { status, message }
+    } else if is_decode_or_body {
+        ProviderError::StreamCorrupted { message }
     } else {
-        ProviderError::Transient {
-            status: err.status().map(|s| s.as_u16()),
-            message: err.to_string(),
-        }
+        ProviderError::Transient { status, message }
     }
 }
 
@@ -953,7 +971,7 @@ where
 {
     let raw_bytes = response
         .bytes_stream()
-        .map(|res| res.map_err(|err| map_reqwest_error(&err)));
+        .map(|res| res.map_err(map_reqwest_error));
     drive_sse_bytes_stream(raw_bytes, state, idle_timeout, parse_fn, on_eof)
 }
 
@@ -1289,7 +1307,7 @@ mod tests {
             Some(Duration::from_secs(120))
         );
 
-        // 7. RFC 3339 UTC 重置时间戳
+        // 7. RFC 3339 UTC 重置时间戳（支持 Z / +00:00 / -00:00）
         let mut rfc = HeaderMap::new();
         rfc.insert(
             "x-ratelimit-reset-requests",
@@ -1298,6 +1316,40 @@ mod tests {
         assert_eq!(
             parse_retry_after_raw(&rfc, base_now),
             Some(Duration::from_secs(90))
+        );
+        rfc.insert(
+            "x-ratelimit-reset-requests",
+            HeaderValue::from_static("2015-10-21T07:29:15.250+00:00"),
+        );
+        assert_eq!(
+            parse_retry_after_raw(&rfc, base_now),
+            Some(Duration::from_secs(75))
+        );
+        rfc.insert(
+            "x-ratelimit-reset-requests",
+            HeaderValue::from_static("2015-10-21T07:28:30-00:00"),
+        );
+        assert_eq!(
+            parse_retry_after_raw(&rfc, base_now),
+            Some(Duration::from_secs(30))
+        );
+
+        // 8. Go 风格微秒与纳秒时长（µs / us / ns）
+        assert_eq!(
+            parse_go_style_duration("500us"),
+            Some(Duration::from_micros(500))
+        );
+        assert_eq!(
+            parse_go_style_duration("250µs"),
+            Some(Duration::from_micros(250))
+        );
+        assert_eq!(
+            parse_go_style_duration("1500ns"),
+            Some(Duration::from_nanos(1500))
+        );
+        assert_eq!(
+            parse_go_style_duration("1s500µs"),
+            Some(Duration::from_micros(1_000_500))
         );
     }
 
@@ -1455,7 +1507,7 @@ mod tests {
             .unwrap_err();
 
         assert!(err.is_redirect(), "expected redirect error, got: {err}");
-        let mapped = map_reqwest_error(&err);
+        let mapped = map_reqwest_error(err);
         assert!(matches!(mapped, ProviderError::InvalidRequest { .. }));
         assert!(
             !evil_hit.load(Ordering::SeqCst),
@@ -1474,5 +1526,56 @@ mod tests {
         assert!(!dbg.contains("hunter2"), "{dbg}");
         assert!(dbg.contains("trace-ok"), "{dbg}");
         assert!(dbg.contains("<redacted>"), "{dbg}");
+    }
+
+    #[tokio::test]
+    async fn map_reqwest_error_marks_builder_non_retryable_and_redacts_query_secrets() {
+        let client = reqwest::Client::new();
+
+        // 1. 非法请求头触发 reqwest builder 错误 -> InvalidRequest（不可重试）
+        let builder_err = client
+            .post("https://api.example.com/v1/messages?api_key=sk-super-secret-1")
+            .header("x-bad", "line1\nline2")
+            .send()
+            .await
+            .unwrap_err();
+        assert!(
+            builder_err.is_builder(),
+            "expected builder error: {builder_err}"
+        );
+        let mapped_builder = map_reqwest_error(builder_err);
+        assert!(
+            matches!(mapped_builder, ProviderError::InvalidRequest { .. }),
+            "builder error must map to InvalidRequest, got: {mapped_builder:?}"
+        );
+        assert!(!mapped_builder.is_retryable());
+        assert!(
+            !mapped_builder.to_string().contains("sk-super-secret-1"),
+            "secret query param leaked: {mapped_builder}"
+        );
+
+        // 2. 连接失败的 URL 携带 ?api_key=... 时不得泄露查询凭据
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = listener.local_addr().unwrap();
+        drop(listener);
+        let conn_err = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!(
+                "http://{closed_addr}/v1/messages?api_key=sk-super-secret-2"
+            ))
+            .send()
+            .await
+            .unwrap_err();
+        let mapped_conn = map_reqwest_error(conn_err);
+        assert!(
+            !mapped_conn.to_string().contains("sk-super-secret-2"),
+            "query api_key leaked into error: {mapped_conn}"
+        );
+        assert!(
+            mapped_conn.to_string().contains("?<redacted>"),
+            "expected redacted query marker: {mapped_conn}"
+        );
     }
 }

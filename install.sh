@@ -2,7 +2,7 @@
 set -eu
 
 REPO="${MEDAL_REPO:-Sunmedalia/medal}"
-INSTALL_DIR="${MEDAL_INSTALL_DIR:-${HOME}/.local/bin}"
+INSTALL_DIR="${MEDAL_INSTALL_DIR:-}"
 VERSION="${MEDAL_VERSION:-latest}"
 INSTALL_SANDBOX="${MEDAL_INSTALL_SANDBOX:-1}"
 SANDBOX_ONLY="${MEDAL_SANDBOX_ONLY:-0}"
@@ -14,14 +14,14 @@ Usage: install.sh [--version <tag>] [--dir <install_dir>] [--no-sandbox | --sand
 
 Options:
   -v, --version <tag>   Release tag to install (default: latest, e.g. v0.0.3)
-  -d, --dir <dir>       Destination directory (default: ~/.local/bin)
+  -d, --dir <dir>       Destination directory (default: ~/.local/bin, or ~/.medal/bin with --sandbox-only)
       --no-sandbox      Skip installing the Linux medal-bwrap sandbox helper
       --sandbox-only    Install only the Linux medal-bwrap sandbox helper
   -h, --help            Show this help message
 
 Environment variables:
   MEDAL_VERSION          Release tag to install (default: latest, e.g. v0.0.3)
-  MEDAL_INSTALL_DIR      Destination directory (default: ~/.local/bin)
+  MEDAL_INSTALL_DIR      Destination directory (default: ~/.local/bin, or ~/.medal/bin with --sandbox-only)
   MEDAL_REPO             GitHub repository (default: Sunmedalia/medal)
   MEDAL_INSTALL_SANDBOX  Set to 0 to skip Linux medal-bwrap installation (default: 1)
   MEDAL_SANDBOX_ONLY     Set to 1 to install only Linux medal-bwrap (default: 0)
@@ -71,6 +71,14 @@ if [ "$INSTALL_SANDBOX" = "0" ] && [ "$SANDBOX_ONLY" = "1" ]; then
   exit 1
 fi
 
+if [ -z "$INSTALL_DIR" ]; then
+  if [ "$SANDBOX_ONLY" = "1" ]; then
+    INSTALL_DIR="${HOME}/.medal/bin"
+  else
+    INSTALL_DIR="${HOME}/.local/bin"
+  fi
+fi
+
 cleanup() {
   if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
     rm -rf "$TMP_DIR"
@@ -101,7 +109,7 @@ resolve_latest_tag() {
   if command -v curl >/dev/null 2>&1; then
     effective_url="$(curl -fsSL -o /dev/null -w '%{url_effective}' "$latest_url")"
   elif command -v wget >/dev/null 2>&1; then
-    effective_url="$(wget --spider -S -O /dev/null "$latest_url" 2>&1 | awk '/^  Location: / { print $2 }' | tail -n 1 | tr -d '\r')"
+    effective_url="$(wget --spider -S -O /dev/null "$latest_url" 2>&1 | awk 'tolower($1) == "location:" { print $2 }' | tail -n 1 | tr -d '\r')"
     case "$effective_url" in
       /*) effective_url="https://github.com${effective_url}" ;;
     esac

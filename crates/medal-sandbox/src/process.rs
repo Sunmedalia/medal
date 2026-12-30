@@ -51,7 +51,7 @@ impl ResourceLimits {
         }
     }
 
-    /// 若配置了资源限额（且在 Unix 平台上），用零 `unsafe` 的 `/bin/sh -c 'ulimit ...; exec "$@"'`
+    /// 若配置了资源限额（且在 Unix 平台上），用零 `unsafe` 的 `/bin/sh -c 'ulimit ...; exec -- "$@"'`
     /// 包装目标程序与参数；未启用限额时原样返回。
     pub(crate) fn wrap_command(self, program: &str, args: &[String]) -> (String, Vec<String>) {
         #[cfg(unix)]
@@ -59,16 +59,30 @@ impl ResourceLimits {
             let mut script = String::new();
             if let Some(bytes) = self.max_file_size_bytes {
                 let blocks = if bytes == 0 { 0 } else { bytes.div_ceil(512) };
-                let _ = write!(script, "ulimit -f {blocks}; ");
+                let _ = write!(
+                    script,
+                    "ulimit -f {blocks} 2>/dev/null || ulimit -S -f {blocks} 2>/dev/null || true; "
+                );
             }
             if let Some(secs) = self.max_cpu_secs {
-                let _ = write!(script, "ulimit -t {secs}; ");
+                let _ = write!(
+                    script,
+                    "ulimit -t {secs} 2>/dev/null || ulimit -S -t {secs} 2>/dev/null || true; "
+                );
             }
             if let Some(procs) = self.max_processes {
-                // 部分极简 /bin/sh（如旧版 dash）不支持 -u，失败时不阻断后续 exec
-                let _ = write!(script, "ulimit -u {procs} 2>/dev/null || true; ");
+                // 不使用子 shell `(...)`，确保在 Debian/Ubuntu `dash`（使用 `-p`）与 bash/zsh（使用 `-u`）下均生效
+                let _ = write!(
+                    script,
+                    "ulimit -u {procs} 2>/dev/null || ulimit -p {procs} 2>/dev/null || true; "
+                );
             }
             if let Some(as_bytes) = self.max_address_space_bytes {
+                #[cfg(target_os = "macos")]
+                tracing::warn!(
+                    max_address_space_bytes = as_bytes,
+                    "RLIMIT_AS (ulimit -v) is unsupported on macOS and will not be enforced"
+                );
                 let kib = if as_bytes == 0 {
                     0
                 } else {
@@ -76,7 +90,7 @@ impl ResourceLimits {
                 };
                 let _ = write!(script, "ulimit -v {kib} 2>/dev/null || true; ");
             }
-            script.push_str("exec \"$@\"");
+            script.push_str("exec -- \"$@\"");
 
             let mut wrapped = Vec::with_capacity(args.len() + 4);
             wrapped.push("-c".to_owned());
@@ -224,20 +238,14 @@ pub(crate) async fn run_command_streaming(
             let status = wait_res.map_err(|err| SandboxError::ExecutionFailed {
                 message: format!("failed waiting for subprocess: {err}"),
             })?;
-            // 直接子进程已退出并被回收：立即清理同进程组中残留的后台孙进程（例如 `sleep 3600 &`），
-            // 同步执行零 await 避免 PID 复用窗口，随后再解除 guard 的 pgid 信号责任。
-            #[cfg(unix)]
-            if let Some(pid) = pgid {
-                send_pgid_signal_sync(pid, rustix::process::Signal::TERM);
-                send_pgid_signal_sync(pid, rustix::process::Signal::KILL);
-            }
-            guard.disarm_pgid();
-
-            // 即使孙进程通过 setsid 脱离了进程组但仍持有 stdout/stderr FD，
-            // 也必须在剩余超时与 cancel 约束下排空管道，超时时保留已缓冲的部分输出。
-            let drain_res = drain_pipes_with_deadline(
+            // 先短暂等待（最多 10ms）确认 stdout/stderr 管道是否已自然到达 EOF：
+            // 正常退出的命令无需在 child.wait() 回收后向 -PGID 发信号，避免潜在的 PID 复用窗口；
+            // 仅当管道仍被残留后台孙进程持有（例如 `sleep 3600 &`）或触发取消时才清理进程组。
+            let drain_res = drain_pipes_after_clean_exit(
                 stdout_reader,
                 stderr_reader,
+                pgid,
+                &mut guard,
                 deadline,
                 &cancel,
             )
@@ -270,34 +278,139 @@ enum PipeDrainOutcome {
     Cancelled,
 }
 
-async fn drain_pipes_with_deadline(
-    mut stdout_reader: PipeReaderHandle,
-    mut stderr_reader: PipeReaderHandle,
+const CLEAN_EXIT_PIPE_GRACE: Duration = Duration::from_millis(10);
+
+async fn drain_pipes_after_clean_exit(
+    stdout_reader: PipeReaderHandle,
+    stderr_reader: PipeReaderHandle,
+    pgid: Option<u32>,
+    guard: &mut ProcessGroupGuard,
     deadline: Instant,
     cancel: &CancellationToken,
 ) -> PipeDrainOutcome {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    let join_both = async {
-        let out = (&mut stdout_reader.task).await.ok();
-        let err = (&mut stderr_reader.task).await.ok();
-        (out, err)
-    };
+    let (outcome, _) = drain_pipes_after_clean_exit_inner(
+        stdout_reader,
+        stderr_reader,
+        pgid,
+        guard,
+        deadline,
+        cancel,
+    )
+    .await;
+    outcome
+}
 
-    tokio::select! {
-        () = cancel.cancelled() => {
-            stdout_reader.abort();
-            stderr_reader.abort();
-            PipeDrainOutcome::Cancelled
+async fn drain_pipes_after_clean_exit_inner(
+    mut stdout_reader: PipeReaderHandle,
+    mut stderr_reader: PipeReaderHandle,
+    #[cfg_attr(not(unix), allow(unused_variables))] pgid: Option<u32>,
+    guard: &mut ProcessGroupGuard,
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> (PipeDrainOutcome, bool) {
+    let mut stdout_done: Option<String> = None;
+    let mut stderr_done: Option<String> = None;
+
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let quick_deadline = Instant::now() + remaining.min(CLEAN_EXIT_PIPE_GRACE);
+
+    loop {
+        if stdout_done.is_some() && stderr_done.is_some() {
+            guard.disarm_pgid();
+            return (
+                PipeDrainOutcome::Completed {
+                    stdout: stdout_done.unwrap_or_default(),
+                    stderr: stderr_done.unwrap_or_default(),
+                },
+                false,
+            );
         }
-        () = tokio::time::sleep(remaining) => {
-            let stdout = stdout_reader.abort_and_snapshot();
-            let stderr = stderr_reader.abort_and_snapshot();
-            PipeDrainOutcome::TimedOut { stdout, stderr }
+
+        let quick_sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(quick_deadline));
+        tokio::select! {
+            () = cancel.cancelled() => {
+                let signaled = signal_lingering_pgid(pgid);
+                guard.disarm_pgid();
+                stdout_reader.abort();
+                stderr_reader.abort();
+                return (PipeDrainOutcome::Cancelled, signaled);
+            }
+            () = quick_sleep => {
+                break;
+            }
+            res = &mut stdout_reader.task, if stdout_done.is_none() => {
+                stdout_done = Some(res.unwrap_or_else(|_| stdout_reader.snapshot()));
+            }
+            res = &mut stderr_reader.task, if stderr_done.is_none() => {
+                stderr_done = Some(res.unwrap_or_else(|_| stderr_reader.snapshot()));
+            }
         }
-        (out_res, err_res) = join_both => {
-            let stdout = out_res.unwrap_or_else(|| stdout_reader.snapshot());
-            let stderr = err_res.unwrap_or_else(|| stderr_reader.snapshot());
-            PipeDrainOutcome::Completed { stdout, stderr }
+    }
+
+    // 管道在短等待后仍未关闭，说明有后台孙进程继续持有写端：清理进程组后再等待至 deadline。
+    let signaled = signal_lingering_pgid(pgid);
+    guard.disarm_pgid();
+
+    let outcome = drain_remaining_pipes_with_deadline(
+        stdout_reader,
+        stderr_reader,
+        stdout_done,
+        stderr_done,
+        deadline,
+        cancel,
+    )
+    .await;
+    (outcome, signaled)
+}
+
+fn signal_lingering_pgid(
+    #[cfg_attr(not(unix), allow(unused_variables))] pgid: Option<u32>,
+) -> bool {
+    #[cfg(unix)]
+    if let Some(pid) = pgid {
+        send_pgid_signal_sync(pid, rustix::process::Signal::TERM);
+        send_pgid_signal_sync(pid, rustix::process::Signal::KILL);
+        return true;
+    }
+    false
+}
+
+async fn drain_remaining_pipes_with_deadline(
+    mut stdout_reader: PipeReaderHandle,
+    mut stderr_reader: PipeReaderHandle,
+    mut stdout_done: Option<String>,
+    mut stderr_done: Option<String>,
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> PipeDrainOutcome {
+    let deadline_sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
+    tokio::pin!(deadline_sleep);
+
+    loop {
+        if stdout_done.is_some() && stderr_done.is_some() {
+            return PipeDrainOutcome::Completed {
+                stdout: stdout_done.unwrap_or_default(),
+                stderr: stderr_done.unwrap_or_default(),
+            };
+        }
+
+        tokio::select! {
+            () = cancel.cancelled() => {
+                stdout_reader.abort();
+                stderr_reader.abort();
+                return PipeDrainOutcome::Cancelled;
+            }
+            () = &mut deadline_sleep => {
+                let stdout = stdout_done.unwrap_or_else(|| stdout_reader.abort_and_snapshot());
+                let stderr = stderr_done.unwrap_or_else(|| stderr_reader.abort_and_snapshot());
+                return PipeDrainOutcome::TimedOut { stdout, stderr };
+            }
+            res = &mut stdout_reader.task, if stdout_done.is_none() => {
+                stdout_done = Some(res.unwrap_or_else(|_| stdout_reader.snapshot()));
+            }
+            res = &mut stderr_reader.task, if stderr_done.is_none() => {
+                stderr_done = Some(res.unwrap_or_else(|_| stderr_reader.snapshot()));
+            }
         }
     }
 }
@@ -699,5 +812,87 @@ mod tests {
         let captured = collect_reader_bounded(handle, Duration::from_millis(50)).await;
         drop(writer);
         assert_eq!(captured, "already-buffered-line\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resource_limits_wrap_command_uses_portable_ulimit_and_exec_double_dash() {
+        let limits = ResourceLimits {
+            max_processes: Some(128),
+            max_file_size_bytes: Some(2048),
+            max_cpu_secs: Some(60),
+            max_address_space_bytes: Some(1024 * 1024),
+        };
+        let (prog, args) = limits.wrap_command("-weird-bin", &["arg1".to_owned()]);
+        assert_eq!(prog, "/bin/sh");
+        assert_eq!(args[0], "-c");
+        let script = &args[1];
+        assert!(script.contains("ulimit -f 4 2>/dev/null || ulimit -S -f 4 2>/dev/null || true;"));
+        assert!(
+            script.contains("ulimit -t 60 2>/dev/null || ulimit -S -t 60 2>/dev/null || true;")
+        );
+        assert!(script.contains("ulimit -u 128 2>/dev/null || ulimit -p 128 2>/dev/null || true;"));
+        assert!(!script.contains("(ulimit"));
+        assert!(script.ends_with("exec -- \"$@\""));
+        assert_eq!(args[3], "-weird-bin");
+        assert_eq!(args[4], "arg1");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resource_limits_silences_hard_limit_raise_error_and_execs_dash_program_safely() {
+        let limits = ResourceLimits {
+            max_file_size_bytes: Some(u64::MAX / 2),
+            max_cpu_secs: Some(u64::MAX / 2),
+            max_processes: Some(256),
+            max_address_space_bytes: None,
+        };
+        let (prog, args) = limits.wrap_command("/bin/echo", &["hello".to_owned()]);
+        let mut cmd = Command::new(prog);
+        cmd.args(args);
+        let out = run_command(cmd, Duration::from_secs(5), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(out.exit_code, Some(0));
+        assert_eq!(out.stdout.trim(), "hello");
+        assert!(
+            out.stderr.trim().is_empty(),
+            "unexpected ulimit stderr: {:?}",
+            out.stderr
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn clean_exit_does_not_signal_reaped_pgid_when_pipes_close_immediately() {
+        let stdout_reader = spawn_pipe_reader(Some(std::io::Cursor::new(b"ok\n")), false, None);
+        let stderr_reader = spawn_pipe_reader(Some(std::io::Cursor::new(b"")), true, None);
+        // 传入一个假想 PID，验证管道自然关闭时绝不会触发信号发送路径
+        let mut guard = ProcessGroupGuard::new(
+            Some(999_999),
+            stdout_reader.task.abort_handle(),
+            stderr_reader.task.abort_handle(),
+        );
+        let (outcome, signaled) = drain_pipes_after_clean_exit_inner(
+            stdout_reader,
+            stderr_reader,
+            Some(999_999),
+            &mut guard,
+            Instant::now() + Duration::from_secs(5),
+            &CancellationToken::new(),
+        )
+        .await;
+        guard.disarm_all();
+        assert!(
+            !signaled,
+            "clean exit with closed pipes must not signal reaped PGID"
+        );
+        match outcome {
+            PipeDrainOutcome::Completed { stdout, stderr } => {
+                assert_eq!(stdout, "ok\n");
+                assert_eq!(stderr, "");
+            }
+            _ => panic!("expected clean completion"),
+        }
     }
 }

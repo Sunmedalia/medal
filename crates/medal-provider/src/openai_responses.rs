@@ -319,7 +319,7 @@ impl ModelProvider for OpenAiResponsesProvider {
             .json(&body)
             .send()
             .await
-            .map_err(|err| map_reqwest_error(&err))?;
+            .map_err(map_reqwest_error)?;
 
         let status = response.status();
         if !status.is_success() {
@@ -551,13 +551,53 @@ struct ResponsesToolCallState {
     started: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OpenItemRef {
+    item_id: Option<String>,
+    output_index: Option<usize>,
+    call_id: Option<ToolCallId>,
+}
+
+impl OpenItemRef {
+    fn matches(
+        &self,
+        item_id: Option<&str>,
+        output_index: Option<usize>,
+        call_id: Option<&ToolCallId>,
+    ) -> bool {
+        (item_id.is_some() && self.item_id.as_deref() == item_id)
+            || (output_index.is_some() && self.output_index == output_index)
+            || (call_id.is_some() && self.call_id.as_ref() == call_id)
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum ResponsesStreamPhase {
     #[default]
     Streaming,
-    /// 已收到 `[DONE]` 或至少一个 `output_item.done`，EOF 时可安全补发收尾 `Done`。
+    /// 至少一个非推理 `output_item.done` 已完成且无挂起未完结项/文本，EOF 时可安全补发收尾 `Done`。
     CompletableOnEof,
+    /// 已收到显式 `[DONE]` 哨兵帧，EOF 时可直接收尾 `Done`。
+    DoneMarkerReceived,
     DoneEmitted,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum ResponsesStopHint {
+    #[default]
+    EndTurn,
+    ToolUse,
+    Refusal,
+}
+
+impl ResponsesStopHint {
+    const fn to_stop_reason(self) -> StopReason {
+        match self {
+            Self::EndTurn => StopReason::EndTurn,
+            Self::ToolUse => StopReason::ToolUse,
+            Self::Refusal => StopReason::Refusal,
+        }
+    }
 }
 
 /// OpenAI Responses API 语义化 SSE 状态机。
@@ -566,13 +606,38 @@ pub(crate) struct OpenAiResponsesSseParser {
     calls_by_id: BTreeMap<ToolCallId, ResponsesToolCallState>,
     calls_by_item_id: BTreeMap<String, ToolCallId>,
     calls_by_index: BTreeMap<usize, ToolCallId>,
+    open_items: Vec<OpenItemRef>,
     phase: ResponsesStreamPhase,
+    stop_hint: ResponsesStopHint,
+    saw_completed_non_reasoning_item: bool,
+    has_open_text: bool,
     has_open_reasoning_text: bool,
-    saw_tool_call: bool,
-    saw_refusal: bool,
 }
 
 impl OpenAiResponsesSseParser {
+    fn mark_streaming_active(&mut self) {
+        if self.phase == ResponsesStreamPhase::CompletableOnEof {
+            self.phase = ResponsesStreamPhase::Streaming;
+        }
+    }
+
+    fn note_tool_call(&mut self) {
+        if self.stop_hint == ResponsesStopHint::EndTurn {
+            self.stop_hint = ResponsesStopHint::ToolUse;
+        }
+    }
+
+    fn note_refusal(&mut self) {
+        self.stop_hint = ResponsesStopHint::Refusal;
+    }
+
+    fn has_open_items_or_text(&self) -> bool {
+        self.has_open_text
+            || self.has_open_reasoning_text
+            || !self.open_items.is_empty()
+            || !self.calls_by_id.is_empty()
+    }
+
     pub(crate) fn feed(
         &mut self,
         event_name: &str,
@@ -583,8 +648,8 @@ impl OpenAiResponsesSseParser {
             return Ok(Vec::new());
         }
         if trimmed == "[DONE]" {
-            if self.phase == ResponsesStreamPhase::Streaming {
-                self.phase = ResponsesStreamPhase::CompletableOnEof;
+            if self.phase != ResponsesStreamPhase::DoneEmitted {
+                self.phase = ResponsesStreamPhase::DoneMarkerReceived;
             }
             return Ok(Vec::new());
         }
@@ -604,20 +669,38 @@ impl OpenAiResponsesSseParser {
         match kind {
             "response.output_item.added" => self.handle_output_item_added(&payload),
             "response.output_text.delta" => {
-                Ok(extract_delta(&payload, ModelStreamEvent::TextDelta))
+                let evts = extract_delta(&payload, ModelStreamEvent::TextDelta);
+                if !evts.is_empty() {
+                    self.has_open_text = true;
+                    self.mark_streaming_active();
+                }
+                Ok(evts)
+            }
+            "response.output_text.done" | "response.refusal.done" => {
+                self.has_open_text = false;
+                Ok(Vec::new())
             }
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
                 let evts = extract_delta(&payload, ModelStreamEvent::ThinkingDelta);
                 if !evts.is_empty() {
                     self.has_open_reasoning_text = true;
+                    self.mark_streaming_active();
                 }
                 Ok(evts)
             }
             "response.refusal.delta" => {
-                self.saw_refusal = true;
-                Ok(extract_delta(&payload, ModelStreamEvent::TextDelta))
+                self.note_refusal();
+                let evts = extract_delta(&payload, ModelStreamEvent::TextDelta);
+                if !evts.is_empty() {
+                    self.has_open_text = true;
+                    self.mark_streaming_active();
+                }
+                Ok(evts)
             }
-            "response.function_call_arguments.delta" => self.handle_func_args_delta(&payload),
+            "response.function_call_arguments.delta" => {
+                self.mark_streaming_active();
+                self.handle_func_args_delta(&payload)
+            }
             "response.function_call_arguments.done" => Ok(self.handle_func_args_done(&payload)),
             "response.output_item.done" => self.handle_output_item_done(&payload),
             "response.completed" | "response.done" => Ok(self.handle_completed(&payload)),
@@ -627,23 +710,25 @@ impl OpenAiResponsesSseParser {
         }
     }
 
-    /// 流正常 EOF 兜底：若网关省略 `response.completed` 但已送出 `[DONE]` 或已完整完成输出项，
-    /// 则收尾关闭挂起工具调用并补发 `Done`；若中途断流则不伪造成功。
+    /// 流正常 EOF 兜底：仅当收到 `[DONE]`，或至少一个非推理输出项已完成且无任何挂起未完结项/文本时
+    /// 才补发收尾 `Done`；若仅推理完成或中途断流则绝不伪造成功。
     pub(crate) fn finish_on_eof(&mut self) -> Vec<ModelStreamEvent> {
-        if self.phase != ResponsesStreamPhase::CompletableOnEof {
+        let can_complete = match self.phase {
+            ResponsesStreamPhase::DoneMarkerReceived => true,
+            ResponsesStreamPhase::CompletableOnEof => {
+                self.saw_completed_non_reasoning_item && !self.has_open_items_or_text()
+            }
+            ResponsesStreamPhase::Streaming | ResponsesStreamPhase::DoneEmitted => false,
+        };
+        if !can_complete {
             return Vec::new();
         }
         self.phase = ResponsesStreamPhase::DoneEmitted;
         let mut out = Vec::new();
         self.flush_open_tool_calls(&mut out);
-        let stop_reason = if self.saw_refusal {
-            StopReason::Refusal
-        } else if self.saw_tool_call {
-            StopReason::ToolUse
-        } else {
-            StopReason::EndTurn
-        };
-        out.push(ModelStreamEvent::Done { stop_reason });
+        out.push(ModelStreamEvent::Done {
+            stop_reason: self.stop_hint.to_stop_reason(),
+        });
         out
     }
 
@@ -687,7 +772,35 @@ impl OpenAiResponsesSseParser {
         &mut self,
         payload: &Value,
     ) -> Result<Vec<ModelStreamEvent>, ProviderError> {
+        self.mark_streaming_active();
         let item = &payload["item"];
+        let item_id = item["id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let output_index = payload["output_index"]
+            .as_u64()
+            .and_then(|i| usize::try_from(i).ok());
+        let call_id_opt = item["call_id"]
+            .as_str()
+            .and_then(|cid| ToolCallId::new(cid).ok());
+        if item_id.is_some() || output_index.is_some() || call_id_opt.is_some() {
+            let item_ref = OpenItemRef {
+                item_id: item_id.clone(),
+                output_index,
+                call_id: call_id_opt,
+            };
+            if !self.open_items.iter().any(|existing| {
+                existing.matches(
+                    item_ref.item_id.as_deref(),
+                    item_ref.output_index,
+                    item_ref.call_id.as_ref(),
+                )
+            }) {
+                self.open_items.push(item_ref);
+            }
+        }
+
         if item["type"].as_str() != Some("function_call") {
             return Ok(Vec::new());
         }
@@ -701,21 +814,16 @@ impl OpenAiResponsesSseParser {
                 message: format!("missing or invalid Responses function_call id: {err}"),
             })?;
         let name = item["name"].as_str().unwrap_or("").to_owned();
-        let output_index = payload["output_index"]
-            .as_u64()
-            .and_then(|i| usize::try_from(i).ok());
 
-        if let Some(item_id) = item["id"].as_str()
-            && !item_id.is_empty()
-        {
+        if let Some(ref id_str) = item_id {
             self.calls_by_item_id
-                .insert(item_id.to_owned(), call_id.clone());
+                .insert(id_str.clone(), call_id.clone());
         }
         if let Some(idx) = output_index {
             self.calls_by_index.insert(idx, call_id.clone());
         }
 
-        self.saw_tool_call = true;
+        self.note_tool_call();
         let mut out = vec![ModelStreamEvent::ToolCallStart {
             id: call_id.clone(),
             name: name.clone(),
@@ -779,113 +887,155 @@ impl OpenAiResponsesSseParser {
         &mut self,
         payload: &Value,
     ) -> Result<Vec<ModelStreamEvent>, ProviderError> {
-        if self.phase == ResponsesStreamPhase::Streaming {
-            self.phase = ResponsesStreamPhase::CompletableOnEof;
-        }
         let item = &payload["item"];
-        match item["type"].as_str().unwrap_or("") {
+        let item_type = item["type"].as_str().unwrap_or("");
+        let done_item_id = item["id"].as_str().filter(|s| !s.is_empty());
+        let done_output_idx = payload["output_index"]
+            .as_u64()
+            .and_then(|i| usize::try_from(i).ok());
+        let done_call_id = item["call_id"]
+            .as_str()
+            .and_then(|cid| ToolCallId::new(cid).ok());
+        if let Some(pos) = self
+            .open_items
+            .iter()
+            .position(|entry| entry.matches(done_item_id, done_output_idx, done_call_id.as_ref()))
+        {
+            self.open_items.remove(pos);
+        }
+
+        let events = match item_type {
             "function_call" => {
-                self.saw_tool_call = true;
-                let from_item = item["id"]
-                    .as_str()
-                    .and_then(|id| self.calls_by_item_id.remove(id));
-                let from_idx = payload["output_index"]
-                    .as_u64()
-                    .and_then(|i| usize::try_from(i).ok())
-                    .and_then(|idx| self.calls_by_index.remove(&idx));
-                let existing_id = from_item.or(from_idx);
-
-                let mut out = Vec::new();
-                let mut slot = if let Some(id) = existing_id
-                    && let Some(st) = self.calls_by_id.remove(&id)
-                {
-                    st
-                } else {
-                    // 兼容部分网关跳过 output_item.added 直接在 output_item.done 返回完整 function_call
-                    let raw_id = item["call_id"]
-                        .as_str()
-                        .or_else(|| item["id"].as_str())
-                        .unwrap_or("");
-                    let id = ToolCallId::new(raw_id).map_err(|err| {
-                        ProviderError::StreamCorrupted {
-                            message: format!(
-                                "missing or invalid Responses function_call id in output_item.done: {err}"
-                            ),
-                        }
-                    })?;
-                    let name = item["name"].as_str().unwrap_or("").to_owned();
-                    out.push(ModelStreamEvent::ToolCallStart {
-                        id: id.clone(),
-                        name: name.clone(),
-                    });
-                    ResponsesToolCallState {
-                        id,
-                        name,
-                        emitted_args: String::new(),
-                        started: true,
-                    }
-                };
-
-                if slot.name.is_empty()
-                    && let Some(name) = item["name"].as_str().filter(|s| !s.is_empty())
-                {
-                    name.clone_into(&mut slot.name);
-                    out.push(ModelStreamEvent::ToolCallStart {
-                        id: slot.id.clone(),
-                        name: slot.name.clone(),
-                    });
-                } else if !slot.started {
-                    slot.started = true;
-                    out.push(ModelStreamEvent::ToolCallStart {
-                        id: slot.id.clone(),
-                        name: slot.name.clone(),
-                    });
-                }
-
-                if let Some(final_args) = item["arguments"].as_str() {
-                    Self::append_missing_args(&mut slot, final_args, &mut out);
-                }
-
-                out.push(ModelStreamEvent::ToolCallEnd { id: slot.id });
-                Ok(out)
+                self.handle_function_call_done(item, done_item_id, done_output_idx, done_call_id)?
             }
-            "reasoning" => {
-                let had_text = std::mem::replace(&mut self.has_open_reasoning_text, false);
-                let fallback_summary = if had_text {
-                    String::new()
-                } else {
-                    extract_reasoning_summary_text(item)
-                };
-                let enc = item["encrypted_content"].as_str().filter(|s| !s.is_empty());
-
-                let mut out = Vec::new();
-                if let Some(enc_blob) = enc {
-                    if had_text {
-                        out.push(ModelStreamEvent::ThinkingSignature(enc_blob.to_owned()));
-                    } else if !fallback_summary.is_empty() {
-                        // ThinkingDelta 会驱动 StreamAccumulator 先落盘前一个带签名的思考块，防止多段签名拼接损坏
-                        out.push(ModelStreamEvent::ThinkingDelta(fallback_summary));
-                        out.push(ModelStreamEvent::ThinkingSignature(enc_blob.to_owned()));
-                    } else {
-                        // 无摘要文本的加密推理块先发 RedactedThinking 强制切分块边界，避免多段 encrypted_content 串接
-                        out.push(ModelStreamEvent::RedactedThinking);
-                        out.push(ModelStreamEvent::ThinkingSignature(enc_blob.to_owned()));
-                    }
-                } else if !had_text && !fallback_summary.is_empty() {
-                    out.push(ModelStreamEvent::ThinkingDelta(fallback_summary));
-                }
-                Ok(out)
-            }
+            "reasoning" => self.handle_reasoning_done(item),
             "message" => {
+                self.has_open_text = false;
+                self.saw_completed_non_reasoning_item = true;
                 if let Some(parts) = item["content"].as_array()
                     && parts.iter().any(|p| p["type"].as_str() == Some("refusal"))
                 {
-                    self.saw_refusal = true;
+                    self.note_refusal();
                 }
-                Ok(Vec::new())
+                Vec::new()
             }
-            _ => Ok(Vec::new()),
+            other => {
+                if !other.is_empty() {
+                    self.saw_completed_non_reasoning_item = true;
+                }
+                Vec::new()
+            }
+        };
+
+        // 绝不因单个 reasoning 项结束就进入 CompletableOnEof；仅当非推理输出项完成且零挂起项/文本时才允许 EOF 收尾。
+        if self.phase == ResponsesStreamPhase::Streaming
+            && item_type != "reasoning"
+            && self.saw_completed_non_reasoning_item
+            && !self.has_open_items_or_text()
+        {
+            self.phase = ResponsesStreamPhase::CompletableOnEof;
         }
+        Ok(events)
+    }
+
+    fn handle_function_call_done(
+        &mut self,
+        item: &Value,
+        done_item_id: Option<&str>,
+        done_output_idx: Option<usize>,
+        done_call_id: Option<ToolCallId>,
+    ) -> Result<Vec<ModelStreamEvent>, ProviderError> {
+        self.note_tool_call();
+        self.saw_completed_non_reasoning_item = true;
+        let from_item = done_item_id.and_then(|id| self.calls_by_item_id.remove(id));
+        let from_idx = done_output_idx.and_then(|idx| self.calls_by_index.remove(&idx));
+        let from_call_id = done_call_id.filter(|cid| self.calls_by_id.contains_key(cid));
+        let existing_id = from_item.or(from_idx).or(from_call_id);
+
+        let mut out = Vec::new();
+        let mut slot = if let Some(id) = existing_id
+            && let Some(st) = self.calls_by_id.remove(&id)
+        {
+            st
+        } else {
+            // 兼容部分网关跳过 output_item.added 直接在 output_item.done 返回完整 function_call
+            let raw_id = item["call_id"]
+                .as_str()
+                .or_else(|| item["id"].as_str())
+                .unwrap_or("");
+            let id = ToolCallId::new(raw_id).map_err(|err| ProviderError::StreamCorrupted {
+                message: format!(
+                    "missing or invalid Responses function_call id in output_item.done: {err}"
+                ),
+            })?;
+            let name = item["name"].as_str().unwrap_or("").to_owned();
+            out.push(ModelStreamEvent::ToolCallStart {
+                id: id.clone(),
+                name: name.clone(),
+            });
+            ResponsesToolCallState {
+                id,
+                name,
+                emitted_args: String::new(),
+                started: true,
+            }
+        };
+
+        // 清理 calls_by_item_id / calls_by_index 中所有指向该 slot.id 的残留映射，
+        // 防止部分字段缺失时在 flush_open_tool_calls 阶段重复发射 ToolCallEnd。
+        self.calls_by_item_id.retain(|_, v| *v != slot.id);
+        self.calls_by_index.retain(|_, v| *v != slot.id);
+
+        if slot.name.is_empty()
+            && let Some(name) = item["name"].as_str().filter(|s| !s.is_empty())
+        {
+            name.clone_into(&mut slot.name);
+            out.push(ModelStreamEvent::ToolCallStart {
+                id: slot.id.clone(),
+                name: slot.name.clone(),
+            });
+        } else if !slot.started {
+            slot.started = true;
+            out.push(ModelStreamEvent::ToolCallStart {
+                id: slot.id.clone(),
+                name: slot.name.clone(),
+            });
+        }
+
+        if let Some(final_args) = item["arguments"].as_str() {
+            Self::append_missing_args(&mut slot, final_args, &mut out);
+        }
+
+        out.push(ModelStreamEvent::ToolCallEnd { id: slot.id });
+        Ok(out)
+    }
+
+    fn handle_reasoning_done(&mut self, item: &Value) -> Vec<ModelStreamEvent> {
+        let had_text = std::mem::replace(&mut self.has_open_reasoning_text, false);
+        let fallback_summary = if had_text {
+            String::new()
+        } else {
+            extract_reasoning_summary_text(item)
+        };
+        let enc = item["encrypted_content"].as_str().filter(|s| !s.is_empty());
+
+        let mut out = Vec::new();
+        if let Some(enc_blob) = enc {
+            if had_text {
+                out.push(ModelStreamEvent::ThinkingSignature(enc_blob.to_owned()));
+            } else if !fallback_summary.is_empty() {
+                // ThinkingDelta 会驱动 StreamAccumulator 先落盘前一个带签名的思考块，防止多段签名拼接损坏
+                out.push(ModelStreamEvent::ThinkingDelta(fallback_summary));
+                out.push(ModelStreamEvent::ThinkingSignature(enc_blob.to_owned()));
+            } else {
+                // 无摘要文本的加密推理块先发 RedactedThinking 强制切分块边界，避免多段 encrypted_content 串接
+                out.push(ModelStreamEvent::RedactedThinking);
+                out.push(ModelStreamEvent::ThinkingSignature(enc_blob.to_owned()));
+            }
+        } else if !had_text && !fallback_summary.is_empty() {
+            out.push(ModelStreamEvent::ThinkingDelta(fallback_summary));
+        }
+        out
     }
 
     fn handle_completed(&mut self, payload: &Value) -> Vec<ModelStreamEvent> {
@@ -902,14 +1052,9 @@ impl OpenAiResponsesSseParser {
 
         self.flush_open_tool_calls(&mut out);
 
-        let stop_reason = if self.saw_refusal {
-            StopReason::Refusal
-        } else if self.saw_tool_call {
-            StopReason::ToolUse
-        } else {
-            StopReason::EndTurn
-        };
-        out.push(ModelStreamEvent::Done { stop_reason });
+        out.push(ModelStreamEvent::Done {
+            stop_reason: self.stop_hint.to_stop_reason(),
+        });
         out
     }
 
@@ -939,11 +1084,12 @@ impl OpenAiResponsesSseParser {
         }
         self.flush_open_tool_calls(&mut out);
 
-        let stop_reason = if reason == "content_filter" || self.saw_refusal {
-            StopReason::Refusal
-        } else {
-            StopReason::MaxTokens
-        };
+        let stop_reason =
+            if reason == "content_filter" || self.stop_hint == ResponsesStopHint::Refusal {
+                StopReason::Refusal
+            } else {
+                StopReason::MaxTokens
+            };
         out.push(ModelStreamEvent::Done { stop_reason });
         Ok(out)
     }
@@ -1406,6 +1552,121 @@ mod tests {
             build_request_body(&astra_max, &official_cfg)["reasoning"]["effort"],
             "high"
         );
+    }
+
+    #[test]
+    fn responses_sse_does_not_emit_fake_done_after_reasoning_or_mid_text_eof() {
+        // 1. reasoning 项结束后紧跟半截输出文本并发生 EOF：绝不能伪造 Done！
+        let mut p1 = OpenAiResponsesSseParser::default();
+        let _ = p1
+            .feed(
+                "response.output_item.done",
+                r#"{"output_index":0,"item":{"id":"rs_1","type":"reasoning","encrypted_content":"enc_1"}}"#,
+            )
+            .unwrap();
+        let _ = p1
+            .feed(
+                "response.output_text.delta",
+                r#"{"delta":"halfway answer"}"#,
+            )
+            .unwrap();
+        assert!(
+            p1.finish_on_eof().is_empty(),
+            "mid-text EOF after reasoning must not emit fake Done"
+        );
+
+        // 2. 仅 reasoning 项完成即发生 EOF（无消息/工具项且无 [DONE]）：也不得伪造 Done
+        let mut p2 = OpenAiResponsesSseParser::default();
+        let _ = p2
+            .feed(
+                "response.output_item.done",
+                r#"{"output_index":0,"item":{"id":"rs_1","type":"reasoning","encrypted_content":"enc_1"}}"#,
+            )
+            .unwrap();
+        assert!(
+            p2.finish_on_eof().is_empty(),
+            "reasoning-only EOF must not emit fake Done"
+        );
+
+        // 3. 前一个非推理项完成后，又开启新项并中途断流：CompletableOnEof 必须被重置回 Streaming
+        let mut p3 = OpenAiResponsesSseParser::default();
+        let _ = p3
+            .feed(
+                "response.output_item.done",
+                r#"{"output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"glob","arguments":"{}"}}"#,
+            )
+            .unwrap();
+        let _ = p3
+            .feed(
+                "response.output_item.added",
+                r#"{"output_index":1,"item":{"id":"msg_1","type":"message"}}"#,
+            )
+            .unwrap();
+        let _ = p3
+            .feed("response.output_text.delta", r#"{"delta":"trunc"}"#)
+            .unwrap();
+        assert!(
+            p3.finish_on_eof().is_empty(),
+            "EOF with open message item must not emit fake Done"
+        );
+    }
+
+    #[test]
+    fn responses_output_item_done_falls_back_to_call_id_and_cleans_stale_maps() {
+        let mut parser = OpenAiResponsesSseParser::default();
+        let mut events = Vec::new();
+        events.extend(
+            parser
+                .feed(
+                    "response.output_item.added",
+                    r#"{"output_index":0,"item":{"id":"fc_item_1","type":"function_call","call_id":"call_fallback_1","name":"read_file"}}"#,
+                )
+                .unwrap(),
+        );
+        events.extend(
+            parser
+                .feed(
+                    "response.function_call_arguments.delta",
+                    r#"{"item_id":"fc_item_1","output_index":0,"delta":"{\"path\":\"lib.rs\"}"}"#,
+                )
+                .unwrap(),
+        );
+        // output_item.done 省略 item.id 与 output_index，仅携带 call_id
+        events.extend(
+            parser
+                .feed(
+                    "response.output_item.done",
+                    r#"{"item":{"type":"function_call","call_id":"call_fallback_1","name":"read_file","arguments":"{\"path\":\"lib.rs\"}"}}"#,
+                )
+                .unwrap(),
+        );
+        events.extend(
+            parser
+                .feed(
+                    "response.completed",
+                    r#"{"response":{"status":"completed"}}"#,
+                )
+                .unwrap(),
+        );
+
+        let starts = events
+            .iter()
+            .filter(|e| matches!(e, ModelStreamEvent::ToolCallStart { .. }))
+            .count();
+        let deltas = events
+            .iter()
+            .filter(|e| matches!(e, ModelStreamEvent::ToolCallArgsDelta { .. }))
+            .count();
+        let ends = events
+            .iter()
+            .filter(|e| matches!(e, ModelStreamEvent::ToolCallEnd { .. }))
+            .count();
+        assert_eq!(starts, 1, "ToolCallStart must not duplicate: {events:?}");
+        assert_eq!(
+            deltas, 1,
+            "ToolCallArgsDelta must not duplicate: {events:?}"
+        );
+        assert_eq!(ends, 1, "ToolCallEnd must not duplicate: {events:?}");
     }
 
     struct StubSpecTool;

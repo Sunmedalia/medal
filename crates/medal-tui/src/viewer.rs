@@ -73,11 +73,11 @@ struct CachedViewerEntry {
 
 #[derive(Debug, Clone)]
 struct ViewerLineCache {
+    cache_generation: u64,
     transcript_revision: u64,
     source_entry_count: usize,
     body_width: u16,
-    use_color: bool,
-    is_light: bool,
+    theme_key: u64,
     md_opts: MarkdownRenderOptions,
     filter: TranscriptFilter,
     entries: Vec<CachedViewerEntry>,
@@ -88,6 +88,7 @@ struct ViewerLineCache {
 struct SearchMatchCacheKey {
     query: String,
     filter: TranscriptFilter,
+    cache_generation: u64,
     history_rev: u64,
     history_lines: usize,
     live_len: usize,
@@ -99,8 +100,7 @@ struct LiveThinkingCache {
     source_bytes: usize,
     tail_fp: u64,
     width: u16,
-    use_color: bool,
-    is_light: bool,
+    theme_key: u64,
     line_count: usize,
     wrapped_lines: Vec<Line<'static>>,
 }
@@ -182,6 +182,8 @@ pub struct TranscriptViewerState {
     pub copy_feedback: Option<String>,
     /// 按条目增量渲染缓存。
     cache: Option<ViewerLineCache>,
+    /// 单调递增缓存代数（任意重建/展开/折叠/追加/尺寸变更均递增，确保搜索结果同步失效）。
+    next_cache_generation: u64,
     /// 实时流式 Markdown 增量缓存。
     live_md_cache: IncrementalMarkdownCache,
     /// 实时展开态思考块折行缓存。
@@ -220,6 +222,7 @@ impl Default for TranscriptViewerState {
             search_cache_key: None,
             copy_feedback: None,
             cache: None,
+            next_cache_generation: 0,
             live_md_cache: IncrementalMarkdownCache::default(),
             live_thinking_cache: LiveThinkingCache::default(),
             last_live_range: None,
@@ -887,11 +890,11 @@ impl TranscriptViewerState {
     ) {
         let entries = transcript.entries();
         let rev = transcript.revision();
+        let theme_key = theme.cache_key();
         let compatible = self.cache.as_ref().is_some_and(|c| {
             c.transcript_revision == rev
                 && c.body_width == body_w
-                && c.use_color == theme.use_color
-                && c.is_light == theme.is_light
+                && c.theme_key == theme_key
                 && c.md_opts == md_opts
                 && c.filter == self.filter
                 && c.source_entry_count <= entries.len()
@@ -909,12 +912,13 @@ impl TranscriptViewerState {
                 cursor = item.end_line;
                 cached.push(item);
             }
+            self.next_cache_generation = self.next_cache_generation.wrapping_add(1);
             self.cache = Some(ViewerLineCache {
+                cache_generation: self.next_cache_generation,
                 transcript_revision: rev,
                 source_entry_count: entries.len(),
                 body_width: body_w,
-                use_color: theme.use_color,
-                is_light: theme.is_light,
+                theme_key,
                 md_opts,
                 filter: self.filter,
                 entries: cached,
@@ -925,6 +929,7 @@ impl TranscriptViewerState {
 
         let expand_all = self.expand_all;
         let expanded_set = &self.expanded;
+        let mut mutated = false;
         if let Some(cache) = &mut self.cache {
             let mut dirty_offsets = false;
             // 仅重排展开态发生变化的单条条目（O(1) 切换）
@@ -964,9 +969,17 @@ impl TranscriptViewerState {
                 }
                 cache.source_entry_count = entries.len();
                 cache.total_lines = cursor;
+                mutated = true;
             }
             if dirty_offsets {
                 cache.rebuild_offsets();
+                mutated = true;
+            }
+        }
+        if mutated {
+            self.next_cache_generation = self.next_cache_generation.wrapping_add(1);
+            if let Some(cache) = &mut self.cache {
+                cache.cache_generation = self.next_cache_generation;
             }
         }
     }
@@ -1034,11 +1047,13 @@ impl TranscriptViewerState {
             return;
         }
 
+        let cache_generation = self.cache.as_ref().map_or(0, |c| c.cache_generation);
         let history_len = self.cache.as_ref().map_or(0, |c| c.total_lines);
         let live_fp = live_lines_fingerprint(live_lines);
         let cache_hit = self.search_cache_key.as_ref().is_some_and(|k| {
             k.query == self.search_query
                 && k.filter == self.filter
+                && k.cache_generation == cache_generation
                 && k.history_rev == history_rev
                 && k.history_lines == history_len
                 && k.live_len == live_lines.len()
@@ -1066,6 +1081,7 @@ impl TranscriptViewerState {
             self.search_cache_key = Some(SearchMatchCacheKey {
                 query: self.search_query.clone(),
                 filter: self.filter,
+                cache_generation,
                 history_rev,
                 history_lines: history_len,
                 live_len: live_lines.len(),
@@ -1359,13 +1375,15 @@ fn fnv_tail_fp(text: &str) -> u64 {
 
 fn live_lines_fingerprint(lines: &[Line<'static>]) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64 ^ (lines.len() as u64);
-    for line in lines.iter().rev().take(4) {
+    for line in lines {
         for span in &line.spans {
             for &b in span.content.as_bytes() {
                 hash ^= u64::from(b);
                 hash = hash.wrapping_mul(0x0100_0000_01b3);
             }
         }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
     hash
 }
@@ -1443,11 +1461,11 @@ fn append_live_thinking(
         return;
     }
     let fp = fnv_tail_fp(&lv.turn.thinking_buf);
+    let theme_key = theme.cache_key();
     let cache_valid = cache.source_bytes == lv.turn.thinking_buf.len()
         && cache.tail_fp == fp
         && cache.width == body_w
-        && cache.use_color == theme.use_color
-        && cache.is_light == theme.is_light;
+        && cache.theme_key == theme_key;
     let line_count = if cache_valid && cache.line_count > 0 {
         cache.line_count
     } else {
@@ -1477,8 +1495,7 @@ fn append_live_thinking(
             cache.source_bytes = lv.turn.thinking_buf.len();
             cache.tail_fp = fp;
             cache.width = body_w;
-            cache.use_color = theme.use_color;
-            cache.is_light = theme.is_light;
+            cache.theme_key = theme_key;
             cache.line_count = line_count;
             cache.wrapped_lines = wrapped;
         }
@@ -1980,6 +1997,50 @@ mod tests {
                 text: "fn answer() -> u32 { 42 }".to_owned(),
                 label: "code block".to_owned(),
             }
+        );
+    }
+
+    #[test]
+    fn search_cache_invalidates_on_expand_and_hashes_all_live_lines() {
+        let theme = ThemePalette::adaptive(true);
+        let mut log = TranscriptLog::new();
+        log.push(TranscriptEntry::Thinking {
+            text: "hidden_secret_token_alpha".to_owned(),
+            duration_ms: 120,
+            line_count: 1,
+        });
+        log.push(TranscriptEntry::Thinking {
+            text: "latest_thinking_beta".to_owned(),
+            duration_ms: 100,
+            line_count: 1,
+        });
+
+        let mut viewer = TranscriptViewerState::default();
+        viewer.open_for_current(log.entries(), None, false, false);
+        viewer.search_query = "hidden_secret_token_alpha".to_owned();
+        let area = Rect::new(0, 0, 80, 20);
+        let mut buf = Buffer::empty(area);
+
+        // Entry 0 is collapsed initially -> 0 search hits
+        viewer.render(area, &mut buf, &log, &theme);
+        assert!(viewer.search_matches.is_empty());
+
+        // Collapse entry 1 and expand entry 0 (total lines may even stay identical!)
+        viewer.expanded.clear();
+        viewer.expanded.insert(0);
+        viewer.render(area, &mut buf, &log, &theme);
+        assert!(
+            !viewer.search_matches.is_empty(),
+            "expanding entry 0 must bump cache_generation and recompute search_matches"
+        );
+
+        // live_lines_fingerprint hashes ALL lines, not only the last 4
+        let lines_a: Vec<Line<'static>> = (0..10).map(|i| Line::from(format!("row {i}"))).collect();
+        let mut lines_b = lines_a.clone();
+        lines_b[0] = Line::from("row 0 mutated");
+        assert_ne!(
+            live_lines_fingerprint(&lines_a),
+            live_lines_fingerprint(&lines_b)
         );
     }
 }

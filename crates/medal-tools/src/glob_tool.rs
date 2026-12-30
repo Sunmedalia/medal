@@ -9,13 +9,16 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use async_trait::async_trait;
-use ignore::{WalkBuilder, WalkState};
+use ignore::WalkState;
 use medal_core::{PathAccess, ToolContext, ToolError, ToolOutput, TypedTool};
 use medal_protocol::{CapabilityKind, ConcurrencySafety};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::util::{CompiledGlob, map_sandbox_err, normalize_rel_path};
+use crate::util::{
+    CompiledGlob, build_safe_walker, is_protected_credential_path, map_sandbox_err,
+    normalize_rel_path,
+};
 
 const DEFAULT_MAX_RESULTS: usize = 200;
 const MAX_RESULTS_CAP: usize = 2_000;
@@ -163,21 +166,51 @@ impl TypedTool for GlobTool {
             message: format!("glob worker panicked: {err}"),
         })??;
 
-        if matches.is_empty() {
-            return Ok(ToolOutput::text("no matching files found"));
-        }
+        Ok(ToolOutput::text(format_glob_output(
+            &matches,
+            total_found,
+            limit,
+            hit_scan_cap,
+        )))
+    }
+}
 
-        let mut out = matches.join("\n");
-        if total_found > limit {
-            let suffix = if hit_scan_cap { "+" } else { "" };
+fn format_glob_output(
+    matches: &[String],
+    total_found: usize,
+    limit: usize,
+    hit_scan_cap: bool,
+) -> String {
+    if matches.is_empty() {
+        return if hit_scan_cap {
+            format!(
+                "no matching files found (scan capped at {MAX_SCAN_ENTRIES} entries; refine your pattern or base_dir)"
+            )
+        } else {
+            "no matching files found".to_owned()
+        };
+    }
+
+    let mut out = matches.join("\n");
+    if total_found > limit {
+        if hit_scan_cap {
             let _ = write!(
                 out,
-                "\n... (showing {limit} of {total_found}{suffix} matches; refine your pattern)"
+                "\n... (showing {limit} of {total_found}+ matches; scan capped at {MAX_SCAN_ENTRIES} entries; refine your pattern or base_dir)"
+            );
+        } else {
+            let _ = write!(
+                out,
+                "\n... (showing {limit} of {total_found} matches; refine your pattern)"
             );
         }
-
-        Ok(ToolOutput::text(out))
+    } else if hit_scan_cap {
+        let _ = write!(
+            out,
+            "\n... (scan capped at {MAX_SCAN_ENTRIES} entries; additional matches may have been omitted; refine your pattern or base_dir)"
+        );
     }
+    out
 }
 
 fn walk_glob_parallel(
@@ -197,21 +230,8 @@ fn walk_glob_parallel(
 
     let threads =
         std::thread::available_parallelism().map_or(4, |n| n.get().min(MAX_WALKER_THREADS));
-    let mut builder = WalkBuilder::new(safe_base);
-    builder
-        .hidden(false)
-        .threads(threads)
-        .filter_entry(|entry| entry.file_name() != ".git");
-    if no_ignore {
-        builder.git_ignore(false).ignore(false).parents(false);
-    } else {
-        builder
-            .git_ignore(true)
-            .git_global(false)
-            .require_git(false);
-    }
-
-    let walker = builder.build_parallel();
+    let walker = build_safe_walker(safe_base, workspace_root, no_ignore, false, None, threads)
+        .build_parallel();
     walker.run(|| {
         let compiled = compiled.clone();
         let safe_base = safe_base.to_path_buf();
@@ -240,6 +260,14 @@ fn walk_glob_parallel(
                 return WalkState::Continue;
             };
             if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                return WalkState::Continue;
+            }
+            let cred_rel = entry
+                .path()
+                .strip_prefix(&workspace_root)
+                .or_else(|_| entry.path().strip_prefix(&safe_base))
+                .unwrap_or_else(|_| entry.path());
+            if is_protected_credential_path(cred_rel) {
                 return WalkState::Continue;
             }
             let match_rel = normalize_rel_path(entry.path(), &safe_base);
@@ -326,5 +354,23 @@ mod tests {
                 "old_11998.rs"
             ]
         );
+    }
+
+    #[test]
+    fn glob_output_always_reports_scan_cap_even_when_empty_or_under_limit() {
+        let empty_capped = format_glob_output(&[], 0, 200, true);
+        assert!(empty_capped.contains("no matching files found"));
+        assert!(empty_capped.contains("scan capped"));
+
+        let empty_uncapped = format_glob_output(&[], 0, 200, false);
+        assert_eq!(empty_uncapped, "no matching files found");
+
+        let under_limit_capped = format_glob_output(&["src/lib.rs".to_owned()], 1, 200, true);
+        assert!(under_limit_capped.contains("src/lib.rs"));
+        assert!(under_limit_capped.contains("scan capped"));
+
+        let over_limit_capped = format_glob_output(&["src/lib.rs".to_owned()], 5, 1, true);
+        assert!(over_limit_capped.contains("showing 1 of 5+ matches"));
+        assert!(over_limit_capped.contains("scan capped"));
     }
 }

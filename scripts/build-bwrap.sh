@@ -26,6 +26,7 @@ Options:
   --source-out <path>  Optional destination path to copy the verified upstream source tarball
   --version <ver>      Upstream Bubblewrap version (default: 0.11.0)
   --sha256 <hex>       Expected SHA-256 checksum of upstream source tarball
+  --print-version      Print the pinned default Bubblewrap version and exit
   --in-container       Run build directly in the current Alpine environment without Docker
   -h, --help           Show this help message
 EOF
@@ -72,6 +73,10 @@ while [ "$#" -gt 0 ]; do
       fi
       BWRAP_SHA256="$2"
       shift 2
+      ;;
+    --print-version)
+      printf '%s\n' "$BWRAP_VERSION"
+      exit 0
       ;;
     --in-container)
       IN_CONTAINER=1

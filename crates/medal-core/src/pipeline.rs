@@ -506,10 +506,18 @@ impl ToolPipeline {
         call_id: &ToolCallId,
         spec: &ToolSpec,
         input: &Value,
-        reason: String,
+        mut reason: String,
         rev_rx: &mut watch::Receiver<u64>,
         cancel: &CancellationToken,
     ) -> Result<(Option<ApprovalRecord>, Option<ToolOutput>), CoreError> {
+        // 注册并发送审批请求前再复核一次策略版本号，消除兄弟并行任务刚授予会话放行时的多余弹窗
+        if let Some(early) = self
+            .recheck_policy_revision(spec, input, &mut reason, rev_rx)
+            .await
+        {
+            return Ok(early);
+        }
+
         // 严格先注册 oneshot 再发事件，彻底消除快速自动审批场景下的竞态丢消息
         let mut rx = self.approvals.register(call_id.clone()).await;
         if self
@@ -565,6 +573,18 @@ impl ToolPipeline {
             }
         };
 
+        Ok(self
+            .apply_approval_decision(turn_id, call_id, spec, decision)
+            .await)
+    }
+
+    async fn apply_approval_decision(
+        &self,
+        turn_id: TurnId,
+        call_id: &ToolCallId,
+        spec: &ToolSpec,
+        decision: ApprovalDecision,
+    ) -> (Option<ApprovalRecord>, Option<ToolOutput>) {
         let mut record = ApprovalRecord {
             turn_id,
             call_id: call_id.clone(),
@@ -573,12 +593,12 @@ impl ToolPipeline {
         };
 
         match decision {
-            ApprovalDecision::ApproveOnce => Ok((Some(record), None)),
+            ApprovalDecision::ApproveOnce => (Some(record), None),
             ApprovalDecision::ApproveForSession => {
                 self.policy.write().await.approve_for_session(&spec.name);
                 self.policy_revision
                     .send_modify(|rev| *rev = rev.wrapping_add(1));
-                Ok((Some(record), None))
+                (Some(record), None)
             }
             ApprovalDecision::ApprovePatternForSession { pattern } => {
                 let accepted = self
@@ -597,16 +617,47 @@ impl ToolPipeline {
                     );
                     record.decision = ApprovalDecision::ApproveOnce;
                 }
-                Ok((Some(record), None))
+                (Some(record), None)
             }
             ApprovalDecision::Deny { reason } => {
                 let msg = reason.unwrap_or_else(|| "denied by operator".to_owned());
-                Ok((
+                (
                     Some(record),
                     Some(ToolOutput::error(format!("tool call denied: {msg}"))),
-                ))
+                )
             }
         }
+    }
+
+    async fn recheck_policy_revision(
+        &self,
+        spec: &ToolSpec,
+        input: &Value,
+        reason: &mut String,
+        rev_rx: &mut watch::Receiver<u64>,
+    ) -> Option<(Option<ApprovalRecord>, Option<ToolOutput>)> {
+        while rev_rx.has_changed().unwrap_or(false) {
+            let _ = rev_rx.borrow_and_update();
+            let re_eval = self.evaluate_policy_snapshot(spec, input).await;
+            match re_eval.decision {
+                PolicyDecision::Allow => return Some((None, None)),
+                PolicyDecision::Deny {
+                    reason: deny_reason,
+                } => {
+                    return Some((
+                        None,
+                        Some(ToolOutput::error(format!(
+                            "denied by policy '{}': {deny_reason}",
+                            re_eval.matched_policy
+                        ))),
+                    ));
+                }
+                PolicyDecision::Ask { reason: new_reason } => {
+                    *reason = new_reason;
+                }
+            }
+        }
+        None
     }
 
     async fn invoke_tool_with_progress(
@@ -1312,5 +1363,57 @@ mod tests {
         assert!(dump.contains("read:a"));
         assert!(dump.contains("read:b"));
         assert!(dump.contains("read:c"));
+    }
+
+    #[tokio::test]
+    async fn wait_for_approval_rechecks_policy_revision_before_emitting_prompt() {
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(AskReadTool)).unwrap();
+        let mut policy = PolicyEngine::safe_defaults();
+        policy.prepend_policy(Arc::new(crate::policy::RulePolicy::new(vec![
+            crate::policy::PolicyRule {
+                id: "ask-all-read".to_owned(),
+                tool_pattern: Some("ask_read".to_owned()),
+                capability: None,
+                action: crate::policy::PolicyAction::Ask,
+                hard_deny: false,
+                reason: Some("confirm".to_owned()),
+            },
+        ])));
+
+        let (pipeline, mut event_rx) = make_test_pipeline(reg, policy, Vec::new());
+        let spec = AskReadTool.spec();
+        let call_id = ToolCallId::new("c_pre_rev").unwrap();
+
+        // 模拟初次评估 Ask 之后、尚未发射 ApprovalRequested 之前，兄弟并行任务已授予会话放行
+        let mut rev_rx = pipeline.policy_revision.subscribe();
+        let _ = rev_rx.borrow_and_update();
+        pipeline
+            .policy
+            .write()
+            .await
+            .approve_for_session("ask_read");
+        pipeline
+            .policy_revision
+            .send_modify(|rev| *rev = rev.wrapping_add(1));
+
+        let (record, blocked) = pipeline
+            .wait_for_approval(
+                TurnId::new(),
+                &call_id,
+                &spec,
+                &json!({"tag": "fast"}),
+                "confirm".to_owned(),
+                &mut rev_rx,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(record.is_none());
+        assert!(blocked.is_none());
+        assert!(
+            event_rx.try_recv().is_err(),
+            "must not emit spurious ApprovalRequested when policy revision already approved"
+        );
     }
 }

@@ -678,6 +678,13 @@ impl SessionActor {
         cmd_rx: mpsc::Receiver<ActorMessage>,
         event_tx: mpsc::Sender<AgentEvent>,
     ) -> Self {
+        let initial_anchor_after = if config.projection.system_prompt_override.is_some()
+            || config.projection.system_prompt_suffix.is_some()
+        {
+            state.head()
+        } else {
+            None
+        };
         let journal = SessionJournal::new(state, Arc::clone(&deps.store));
         let policy = Arc::new(RwLock::new(deps.policy.clone()));
         let (policy_revision_tx, _policy_revision_rx) = watch::channel(0_u64);
@@ -692,7 +699,7 @@ impl SessionActor {
             policy_revision: Arc::new(policy_revision_tx),
             thinking,
             initial_thinking,
-            usage_anchor_after: Arc::new(RwLock::new(None)),
+            usage_anchor_after: Arc::new(RwLock::new(initial_anchor_after)),
             pending_policy_mode: None,
             pending_thinking: None,
             pending_rename: None,
@@ -1414,7 +1421,14 @@ impl SessionActor {
                     .unwrap_or_else(|| self.initial_thinking.clone());
                 *self.thinking.write().await = next_thinking.clone();
                 self.config.projection.thinking = next_thinking;
-                *self.usage_anchor_after.write().await = None;
+                let next_anchor_after = if self.config.projection.system_prompt_override.is_some()
+                    || self.config.projection.system_prompt_suffix.is_some()
+                {
+                    self.journal.with_state(SessionState::head).await
+                } else {
+                    None
+                };
+                *self.usage_anchor_after.write().await = next_anchor_after;
                 let _ = self
                     .event_tx
                     .send(AgentEvent::SessionForked {
@@ -2052,13 +2066,18 @@ impl TurnRunner {
                                             remaining = acc.tool_map.len(),
                                             "dropped truncated tool call(s) on StopReason::MaxTokens"
                                         );
-                                        if acc.tool_map.is_empty()
-                                            && acc.text_buf.is_empty()
-                                            && acc.completed_thinking.is_empty()
-                                            && !acc.thinking_active
+                                        if acc.tool_map.is_empty() && acc.text_buf.trim().is_empty()
                                         {
-                                            "[Response truncated at max_tokens before tool call completed]"
-                                                .clone_into(&mut acc.text_buf);
+                                            let notice = "[Response truncated at max_tokens before tool call completed]";
+                                            notice.clone_into(&mut acc.text_buf);
+                                            acc.emitted_any_delta = true;
+                                            let _ = self
+                                                .event_tx
+                                                .send(AgentEvent::ModelTextDelta {
+                                                    turn_id,
+                                                    delta: notice.to_owned(),
+                                                })
+                                                .await;
                                         }
                                     }
                                     return Ok(acc.finalize(StopReason::MaxTokens));
@@ -3748,6 +3767,204 @@ mod tests {
             entries
                 .iter()
                 .any(|e| matches!(e.payload, EntryPayload::SessionRenamed { .. }))
+        );
+        let _ = handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn max_tokens_truncated_tool_call_with_active_thinking_emits_notice_and_text_block() {
+        let store = Arc::new(MemStore(Mutex::new(BTreeMap::new())));
+        let provider = Arc::new(ScriptedStreamProvider {
+            responses: Mutex::new(VecDeque::from([vec![
+                Ok(ModelStreamEvent::ThinkingDelta(
+                    "reasoning before tool".to_owned(),
+                )),
+                Ok(ModelStreamEvent::ThinkingSignature("sig_123".to_owned())),
+                Ok(ModelStreamEvent::ToolCallStart {
+                    id: ToolCallId::new("cut_call").unwrap(),
+                    name: "slow_tool".to_owned(),
+                }),
+                Ok(ModelStreamEvent::ToolCallArgsDelta {
+                    id: ToolCallId::new("cut_call").unwrap(),
+                    delta: "{\"path\":\"trunc".to_owned(),
+                }),
+                Ok(ModelStreamEvent::Done {
+                    stop_reason: StopReason::MaxTokens,
+                }),
+            ]])),
+        });
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(SlowTool {
+            sleep: Duration::from_millis(1),
+            override_timeout: None,
+        }))
+        .unwrap();
+        let (handle, mut rx) = AgentRuntime::spawn_new(
+            RuntimeConfig::new("m", "s", "."),
+            RuntimeDeps {
+                provider,
+                store: Arc::clone(&store) as Arc<dyn SessionStore>,
+                sandbox: Arc::new(StubSandbox),
+                registry: Arc::new(reg),
+                policy: PolicyEngine::safe_defaults(),
+                hooks: Vec::new(),
+                compactor: Arc::new(DeterministicCompactor),
+                estimator: Arc::new(HeuristicTokenEstimator),
+            },
+        )
+        .await
+        .unwrap();
+        let sid = handle.session_id();
+        let _ = rx.recv().await;
+
+        handle
+            .prompt("trigger max_tokens with thinking")
+            .await
+            .unwrap();
+        let mut streamed_text = String::new();
+        let mut stop = None;
+        while let Some(evt) = rx.recv().await {
+            match evt {
+                AgentEvent::ModelTextDelta { delta, .. } => streamed_text.push_str(&delta),
+                AgentEvent::TurnCompleted { stop_reason, .. } => {
+                    stop = Some(stop_reason);
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        assert_eq!(stop, Some(StopReason::MaxTokens));
+        assert!(streamed_text.contains("Response truncated at max_tokens"));
+
+        let entries = store.load_entries(&sid).await.unwrap();
+        let asst = entries
+            .iter()
+            .find_map(|e| match &e.payload {
+                EntryPayload::AssistantMessage { content, .. } => Some(content),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            asst.iter()
+                .any(|b| matches!(b, ContentBlock::Thinking { .. }))
+        );
+        assert!(asst.iter().any(|b| matches!(
+            b,
+            ContentBlock::Text { text } if text.contains("Response truncated at max_tokens")
+        )));
+        let _ = handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn fork_preserves_usage_anchor_invalidation_when_system_prompt_override_is_active() {
+        let store = Arc::new(MemStore(Mutex::new(BTreeMap::new())));
+        let provider = Arc::new(ScriptedStreamProvider {
+            responses: Mutex::new(VecDeque::from([
+                vec![
+                    Ok(ModelStreamEvent::TextDelta("turn 1".to_owned())),
+                    Ok(ModelStreamEvent::Usage(TokenUsage {
+                        input_tokens: 1_500,
+                        output_tokens: 20,
+                        cache_read_tokens: 0,
+                        cache_write_tokens: 0,
+                    })),
+                    Ok(ModelStreamEvent::Done {
+                        stop_reason: StopReason::EndTurn,
+                    }),
+                ],
+                vec![
+                    Ok(ModelStreamEvent::TextDelta("turn 2".to_owned())),
+                    Ok(ModelStreamEvent::Usage(TokenUsage {
+                        input_tokens: 1_800,
+                        output_tokens: 25,
+                        cache_read_tokens: 0,
+                        cache_write_tokens: 0,
+                    })),
+                    Ok(ModelStreamEvent::Done {
+                        stop_reason: StopReason::EndTurn,
+                    }),
+                ],
+                vec![
+                    Ok(ModelStreamEvent::TextDelta("forked turn".to_owned())),
+                    Ok(ModelStreamEvent::Usage(TokenUsage {
+                        input_tokens: 2_100,
+                        output_tokens: 30,
+                        cache_read_tokens: 0,
+                        cache_write_tokens: 0,
+                    })),
+                    Ok(ModelStreamEvent::Done {
+                        stop_reason: StopReason::EndTurn,
+                    }),
+                ],
+            ])),
+        });
+        let (handle, mut events) = AgentRuntime::spawn_new(
+            RuntimeConfig::new("m", "original-sys", "."),
+            RuntimeDeps {
+                provider,
+                store: Arc::clone(&store) as Arc<dyn SessionStore>,
+                sandbox: Arc::new(StubSandbox),
+                registry: Arc::new(ToolRegistry::new()),
+                policy: PolicyEngine::safe_defaults(),
+                hooks: Vec::new(),
+                compactor: Arc::new(DeterministicCompactor),
+                estimator: Arc::new(HeuristicTokenEstimator),
+            },
+        )
+        .await
+        .unwrap();
+        let _ = events.recv().await;
+
+        handle.prompt("first turn").await.unwrap();
+        while let Some(evt) = events.recv().await {
+            if matches!(evt, AgentEvent::TurnCompleted { .. }) {
+                break;
+            }
+        }
+        let after_turn1 = handle.snapshot().await.unwrap();
+        let fork_target = after_turn1.head_entry_id.unwrap();
+        assert_eq!(
+            after_turn1.context.estimate_source,
+            crate::context::TokenEstimateSource::AnchoredUsage
+        );
+
+        // 更新系统提示词后跑第二轮，再回退分叉到第一轮（第一轮的 usage 是在旧系统提示词下测得的）
+        handle
+            .update_system_prompt("updated-much-longer-system-prompt".to_owned())
+            .await
+            .unwrap();
+        handle.prompt("second turn").await.unwrap();
+        while let Some(evt) = events.recv().await {
+            if matches!(evt, AgentEvent::TurnCompleted { .. }) {
+                break;
+            }
+        }
+
+        handle.fork(fork_target).await.unwrap();
+        while let Some(evt) = events.recv().await {
+            if matches!(evt, AgentEvent::SessionForked { .. }) {
+                break;
+            }
+        }
+        let after_fork = handle.snapshot().await.unwrap();
+        assert_eq!(
+            after_fork.context.estimate_source,
+            crate::context::TokenEstimateSource::Heuristic
+        );
+
+        // 在分叉分支上完成一轮新推理后，恢复 AnchoredUsage
+        handle.prompt("on forked branch").await.unwrap();
+        while let Some(evt) = events.recv().await {
+            if matches!(evt, AgentEvent::TurnCompleted { .. }) {
+                break;
+            }
+        }
+        let after_fork_turn = handle.snapshot().await.unwrap();
+        assert_eq!(
+            after_fork_turn.context.estimate_source,
+            crate::context::TokenEstimateSource::AnchoredUsage
         );
         let _ = handle.shutdown().await;
     }

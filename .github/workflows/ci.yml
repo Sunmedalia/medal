@@ -115,7 +115,7 @@ jobs:
           bwrap --version
       - name: Live bwrap sandbox smoke test
         run: |
-          if bwrap --ro-bind / / --unshare-pid --proc /proc -- /bin/sh -c true; then
+          if bwrap --ro-bind / / --dev /dev --unshare-pid --proc /proc --unshare-ipc --unshare-uts --unshare-net --cap-drop ALL --die-with-parent --new-session --size 67108864 --tmpfs /tmp -- /bin/sh -c true; then
             cargo test --locked -p medal-sandbox live_bwrap -- --ignored --nocapture
           else
             userns_flag="$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo unknown)"

@@ -53,8 +53,7 @@ struct ActiveTailCache {
     tail_fp: u64,
     width: u16,
     opts: MarkdownRenderOptions,
-    use_color: bool,
-    is_light: bool,
+    theme_key: u64,
     lines: Vec<Line<'static>>,
 }
 
@@ -109,8 +108,7 @@ fn prefix_fingerprint(full_md: &str, prefix_len: usize) -> u64 {
 pub struct IncrementalMarkdownCache {
     width: u16,
     opts: MarkdownRenderOptions,
-    use_color: bool,
-    is_light: bool,
+    theme_key: u64,
     source_committed_bytes: usize,
     source_total_bytes: usize,
     committed_prefix_fp: u64,
@@ -151,6 +149,7 @@ impl IncrementalMarkdownCache {
             return;
         }
         let max_width = width.max(8);
+        let theme_key = theme.cache_key();
         let prefix_matches = full_md.len() >= self.source_committed_bytes
             && full_md.is_char_boundary(self.source_committed_bytes)
             && prefix_fingerprint(full_md, self.source_committed_bytes) == self.committed_prefix_fp;
@@ -158,8 +157,7 @@ impl IncrementalMarkdownCache {
         if prefix_matches
             && self.width == max_width
             && self.opts == opts
-            && self.use_color == theme.use_color
-            && self.is_light == theme.is_light
+            && self.theme_key == theme_key
             && self.source_total_bytes == full_md.len()
             && self.tail_fp == fp
         {
@@ -169,15 +167,13 @@ impl IncrementalMarkdownCache {
         let compatible = prefix_matches
             && self.width == max_width
             && self.opts == opts
-            && self.use_color == theme.use_color
-            && self.is_light == theme.is_light
+            && self.theme_key == theme_key
             && full_md.len() >= self.source_total_bytes;
         if !compatible {
             self.clear();
             self.width = max_width;
             self.opts = opts;
-            self.use_color = theme.use_color;
-            self.is_light = theme.is_light;
+            self.theme_key = theme_key;
         }
 
         self.advance_committed_blocks(full_md, max_width, theme, opts);
@@ -187,6 +183,7 @@ impl IncrementalMarkdownCache {
         self.tail_fp = fp;
     }
 
+    #[allow(clippy::too_many_lines)]
     fn advance_committed_blocks(
         &mut self,
         full_md: &str,
@@ -222,7 +219,13 @@ impl IncrementalMarkdownCache {
             }
 
             let step = if self.pending_table_header.is_some() {
-                scan_continued_table_step(remaining)
+                match scan_continued_table_step(remaining) {
+                    ContinuedTableStep::Step(s) => s,
+                    ContinuedTableStep::NotTable => {
+                        self.pending_table_header = None;
+                        scan_commit_step(remaining)
+                    }
+                }
             } else {
                 scan_commit_step(remaining)
             };
@@ -230,13 +233,15 @@ impl IncrementalMarkdownCache {
             match step {
                 CommitStep::CompleteBlock(rel_end) => {
                     let chunk = &remaining[..rel_end];
+                    let is_continued_rows =
+                        self.pending_table_header.is_some() && chunk.trim_start().starts_with('|');
                     let rendered = if let Some(header) = self.pending_table_header.take() {
                         render_continued_table_chunk(&header, chunk, max_width, theme, opts)
                     } else {
                         render_markdown_with_options(chunk, max_width, theme, opts)
                     };
                     if !rendered.is_empty() {
-                        if self.has_emitted_block {
+                        if self.has_emitted_block && !is_continued_rows {
                             newly_committed.push(Line::default());
                         }
                         newly_committed.extend(rendered);
@@ -250,13 +255,15 @@ impl IncrementalMarkdownCache {
                     header_and_sep,
                 } => {
                     let chunk = &remaining[..rel_end];
+                    let is_continued_rows =
+                        self.pending_table_header.is_some() && chunk.trim_start().starts_with('|');
                     let rendered = if let Some(header) = self.pending_table_header.as_deref() {
                         render_continued_table_chunk(header, chunk, max_width, theme, opts)
                     } else {
                         render_markdown_with_options(chunk, max_width, theme, opts)
                     };
                     if !rendered.is_empty() {
-                        if self.has_emitted_block {
+                        if self.has_emitted_block && !is_continued_rows {
                             newly_committed.push(Line::default());
                         }
                         newly_committed.extend(rendered);
@@ -313,8 +320,9 @@ impl IncrementalMarkdownCache {
         let rendered_tail = if let Some(sf) = &self.open_fence {
             render_open_fence_tail(tail_src, sf, max_width, theme, opts)
         } else if let Some(header) = self.pending_table_header.as_deref() {
+            let is_continued_rows = tail_src.trim_start().starts_with('|');
             let mut rows = render_continued_table_chunk(header, tail_src, max_width, theme, opts);
-            if self.has_emitted_block && !rows.is_empty() {
+            if self.has_emitted_block && !is_continued_rows && !rows.is_empty() {
                 rows.insert(0, Line::default());
             }
             rows
@@ -433,7 +441,13 @@ impl MarkdownStreamCollector {
             }
 
             let step = if self.pending_table_header.is_some() {
-                scan_continued_table_step(remaining)
+                match scan_continued_table_step(remaining) {
+                    ContinuedTableStep::Step(s) => s,
+                    ContinuedTableStep::NotTable => {
+                        self.pending_table_header = None;
+                        scan_commit_step(remaining)
+                    }
+                }
             } else {
                 scan_commit_step(remaining)
             };
@@ -441,13 +455,15 @@ impl MarkdownStreamCollector {
             match step {
                 CommitStep::CompleteBlock(rel_end) => {
                     let chunk = &remaining[..rel_end];
+                    let is_continued_rows =
+                        self.pending_table_header.is_some() && chunk.trim_start().starts_with('|');
                     let rendered = if let Some(header) = self.pending_table_header.take() {
                         render_continued_table_chunk(&header, chunk, max_width, theme, opts)
                     } else {
                         render_markdown_with_options(chunk, max_width, theme, opts)
                     };
                     if !rendered.is_empty() {
-                        if self.has_emitted_block {
+                        if self.has_emitted_block && !is_continued_rows {
                             out.push(Line::default());
                         }
                         out.extend(rendered);
@@ -460,13 +476,15 @@ impl MarkdownStreamCollector {
                     header_and_sep,
                 } => {
                     let chunk = &remaining[..rel_end];
+                    let is_continued_rows =
+                        self.pending_table_header.is_some() && chunk.trim_start().starts_with('|');
                     let rendered = if let Some(header) = self.pending_table_header.as_deref() {
                         render_continued_table_chunk(header, chunk, max_width, theme, opts)
                     } else {
                         render_markdown_with_options(chunk, max_width, theme, opts)
                     };
                     if !rendered.is_empty() {
-                        if self.has_emitted_block {
+                        if self.has_emitted_block && !is_continued_rows {
                             out.push(Line::default());
                         }
                         out.extend(rendered);
@@ -543,6 +561,7 @@ impl MarkdownStreamCollector {
             return;
         }
         let max_width = width.max(8);
+        let theme_key = theme.cache_key();
         let fp = tail_fingerprint(remaining);
         {
             let borrowed = self.tail_cache.borrow();
@@ -552,8 +571,7 @@ impl MarkdownStreamCollector {
                     && c.tail_fp == fp
                     && c.width == max_width
                     && c.opts == opts
-                    && c.use_color == theme.use_color
-                    && c.is_light == theme.is_light
+                    && c.theme_key == theme_key
             }) {
                 return;
             }
@@ -571,8 +589,7 @@ impl MarkdownStreamCollector {
             tail_fp: fp,
             width: max_width,
             opts,
-            use_color: theme.use_color,
-            is_light: theme.is_light,
+            theme_key,
             lines,
         });
     }
@@ -612,13 +629,15 @@ impl MarkdownStreamCollector {
             }
             tail.push(render_code_fence_footer(0, max_width, theme));
         } else if !remaining.trim().is_empty() {
+            let is_continued_rows =
+                self.pending_table_header.is_some() && remaining.trim_start().starts_with('|');
             let rest = if let Some(header) = self.pending_table_header.take() {
                 render_continued_table_chunk(&header, remaining, max_width, theme, opts)
             } else {
                 render_markdown_with_options(remaining, max_width, theme, opts)
             };
             if !rest.is_empty() {
-                if self.has_emitted_block {
+                if self.has_emitted_block && !is_continued_rows {
                     tail.push(Line::default());
                 }
                 tail.extend(rest);
@@ -784,13 +803,27 @@ fn render_continued_table_chunk(
         let mut combined = String::with_capacity(header_and_sep.len() + chunk.len());
         combined.push_str(header_and_sep);
         combined.push_str(chunk);
-        render_markdown_with_options(&combined, max_width, theme, opts)
+        let mut rendered = render_markdown_with_options(&combined, max_width, theme, opts);
+        // 剥离重复的表格顶框、表头行与表头分隔线，避免超过 24 行的续表重复渲染表头
+        if let Some(sep_idx) = rendered.iter().position(|line| {
+            line.spans
+                .first()
+                .is_some_and(|s| s.content.starts_with("├─"))
+        }) {
+            rendered.drain(..=sep_idx);
+        }
+        rendered
     } else {
         render_markdown_with_options(chunk, max_width, theme, opts)
     }
 }
 
-fn scan_continued_table_step(remaining: &str) -> CommitStep {
+enum ContinuedTableStep {
+    Step(CommitStep),
+    NotTable,
+}
+
+fn scan_continued_table_step(remaining: &str) -> ContinuedTableStep {
     let mut byte_pos = 0usize;
     let mut rows = 0usize;
     for raw_line in remaining.split_inclusive('\n') {
@@ -799,25 +832,27 @@ fn scan_continued_table_step(remaining: &str) -> CommitStep {
         }
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
-            return CommitStep::CompleteBlock(byte_pos.saturating_add(raw_line.len()));
+            return ContinuedTableStep::Step(CommitStep::CompleteBlock(
+                byte_pos.saturating_add(raw_line.len()),
+            ));
         }
         if !trimmed.starts_with('|') {
             return if byte_pos > 0 {
-                CommitStep::CompleteBlock(byte_pos)
+                ContinuedTableStep::Step(CommitStep::CompleteBlock(byte_pos))
             } else {
-                CommitStep::CompleteBlock(raw_line.len())
+                ContinuedTableStep::NotTable
             };
         }
         byte_pos = byte_pos.saturating_add(raw_line.len());
         rows = rows.saturating_add(1);
         if rows >= STREAM_LONG_TABLE_COMMIT_ROWS {
-            return CommitStep::CompleteTableChunk {
+            return ContinuedTableStep::Step(CommitStep::CompleteTableChunk {
                 rel_end: byte_pos,
                 header_and_sep: None,
-            };
+            });
         }
     }
-    CommitStep::None
+    ContinuedTableStep::Step(CommitStep::None)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1910,14 +1945,64 @@ fn highlight_diff_fence_line(line: &str, theme: &ThemePalette) -> Line<'static> 
     Line::from(Span::styled(line.to_owned(), style))
 }
 
+fn rgb_to_ansi256(r: u8, g: u8, b: u8) -> u8 {
+    const CUBE: [u8; 6] = [0, 95, 135, 175, 215, 255];
+
+    let nearest_cube = |v: u8| -> usize {
+        let mut best_idx = 0usize;
+        let mut best_dist = u32::MAX;
+        for (idx, &level) in CUBE.iter().enumerate() {
+            let d = u32::from(v.abs_diff(level));
+            if d < best_dist {
+                best_dist = d;
+                best_idx = idx;
+            }
+        }
+        best_idx
+    };
+
+    let ri = nearest_cube(r);
+    let gi = nearest_cube(g);
+    let bi = nearest_cube(b);
+    let cr = CUBE[ri];
+    let cg = CUBE[gi];
+    let cb = CUBE[bi];
+    let cube_dist = u32::from(r.abs_diff(cr)).pow(2)
+        + u32::from(g.abs_diff(cg)).pow(2)
+        + u32::from(b.abs_diff(cb)).pow(2);
+    let cube_idx = 16u8
+        .saturating_add(u8::try_from(ri).unwrap_or(0).saturating_mul(36))
+        .saturating_add(u8::try_from(gi).unwrap_or(0).saturating_mul(6))
+        .saturating_add(u8::try_from(bi).unwrap_or(0));
+
+    let gray_avg = (u32::from(r) + u32::from(g) + u32::from(b)) / 3;
+    let gray_step = gray_avg.saturating_sub(8).saturating_add(5) / 10;
+    let gray_step_clamped = u8::try_from(gray_step.min(23)).unwrap_or(23);
+    let gv = 8u8.saturating_add(gray_step_clamped.saturating_mul(10));
+    let gray_dist = u32::from(r.abs_diff(gv)).pow(2)
+        + u32::from(g.abs_diff(gv)).pow(2)
+        + u32::from(b.abs_diff(gv)).pow(2);
+
+    if gray_dist < cube_dist {
+        232u8.saturating_add(gray_step_clamped)
+    } else {
+        cube_idx
+    }
+}
+
 fn map_syntect_style(st: syntect::highlighting::Style, theme: &ThemePalette) -> Style {
     let mut out = Style::default();
     if theme.use_color {
-        out = out.fg(Color::Rgb(
-            st.foreground.r,
-            st.foreground.g,
-            st.foreground.b,
-        ));
+        let fg = if theme.truecolor {
+            Color::Rgb(st.foreground.r, st.foreground.g, st.foreground.b)
+        } else {
+            Color::Indexed(rgb_to_ansi256(
+                st.foreground.r,
+                st.foreground.g,
+                st.foreground.b,
+            ))
+        };
+        out = out.fg(fg);
     }
     if st.font_style.contains(FontStyle::BOLD) {
         out = out.add_modifier(Modifier::BOLD);
@@ -2575,5 +2660,101 @@ See [medal docs](https://example.com/docs) and:\n\
             !early_table.is_empty(),
             "long blank-line-free table must flush incrementally"
         );
+    }
+
+    #[test]
+    fn continued_table_does_not_duplicate_headers_or_corrupt_following_code_fence() {
+        let theme = ThemePalette::from_preset(crate::theme::ThemePreset::Dark, true);
+        for row_count in [24usize, 25usize, 50usize] {
+            let mut stream = MarkdownStreamCollector::new();
+            let mut emitted = Vec::new();
+            stream.push_delta("| Key | Value |\n|---|---|\n");
+            for i in 1..=row_count {
+                stream.push_delta(&format!("| k{i} | v{i} |\n"));
+                emitted.extend(stream.take_committed_lines(60, &theme));
+            }
+            stream.push_delta("```rust\nfn after_table() -> u32 { 42 }\n```\n");
+            emitted.extend(stream.take_committed_lines(60, &theme));
+            let (_, tail) = stream.finish(60, &theme);
+            emitted.extend(tail);
+
+            let text_lines = lines_to_text(&emitted);
+            let joined = text_lines.join("\n");
+            let header_count = text_lines
+                .iter()
+                .filter(|l| l.contains("Key") && l.contains("Value"))
+                .count();
+            let table_top_count = text_lines.iter().filter(|l| l.starts_with("╭─")).count();
+            assert_eq!(
+                header_count, 1,
+                "table ({row_count} rows) duplicated header:\n{joined}"
+            );
+            // 1 for table top + 1 for `╭─ rust` code fence
+            assert_eq!(
+                table_top_count, 2,
+                "expected 1 table top + 1 rust fence header ({row_count} rows):\n{joined}"
+            );
+            assert!(
+                joined.contains("╭─ rust"),
+                "rust code fence header missing after {row_count}-row table:\n{joined}"
+            );
+            assert!(
+                joined.contains("fn after_table() -> u32 { 42 }"),
+                "rust code body missing after {row_count}-row table:\n{joined}"
+            );
+            assert!(
+                !joined.contains("```rust"),
+                "raw fence delimiter leaked after {row_count}-row table:\n{joined}"
+            );
+            assert!(
+                joined.contains(&format!("k{row_count}")),
+                "last table row k{row_count} missing:\n{joined}"
+            );
+        }
+    }
+
+    #[test]
+    fn syntect_respects_truecolor_flag_and_caches_invalidate_on_theme_override() {
+        let dark = ThemePalette::from_preset(crate::theme::ThemePreset::Dark, true);
+        assert!(!dark.truecolor);
+        let dark_line = highlight_code_line("fn main() { let x = 42; }", "rust", &dark);
+        assert!(
+            dark_line
+                .spans
+                .iter()
+                .all(|s| !matches!(s.style.fg, Some(Color::Rgb(_, _, _)))),
+            "non-truecolor theme must quantize syntect colors to ANSI 256: {dark_line:?}"
+        );
+        assert!(
+            dark_line
+                .spans
+                .iter()
+                .any(|s| matches!(s.style.fg, Some(Color::Indexed(_))))
+        );
+
+        let tc = ThemePalette::from_preset(crate::theme::ThemePreset::Truecolor, true);
+        assert!(tc.truecolor);
+        let tc_line = highlight_code_line("fn main() { let x = 42; }", "rust", &tc);
+        assert!(
+            tc_line
+                .spans
+                .iter()
+                .any(|s| matches!(s.style.fg, Some(Color::Rgb(_, _, _))))
+        );
+
+        // Changing custom theme overrides invalidates IncrementalMarkdownCache
+        let custom_cfg = crate::theme::ThemeConfig {
+            preset: crate::theme::ThemePreset::Dark,
+            accent: Some("#ff8800".to_owned()),
+            ..crate::theme::ThemeConfig::default()
+        };
+        let custom = ThemePalette::from_config(&custom_cfg, true);
+        let opts = MarkdownRenderOptions::default();
+        let mut cache = IncrementalMarkdownCache::default();
+        cache.sync("[docs](https://example.com)", 60, &dark, opts);
+        let before = cache.tail_lines().to_vec();
+        cache.sync("[docs](https://example.com)", 60, &custom, opts);
+        let after = cache.tail_lines().to_vec();
+        assert_ne!(before, after);
     }
 }

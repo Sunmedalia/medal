@@ -281,8 +281,12 @@ fn apply_exact_match(
     } else {
         &exact_offsets[..1]
     };
-    let updated = if orig_uses_crlf && new_text.contains('\n') {
-        let crlf_new = new_text.replace("\r\n", "\n").replace('\n', "\r\n");
+    let should_auto_crlf = orig_uses_crlf
+        && !old_text.contains('\n')
+        && new_text.contains('\n')
+        && !new_text.contains("\r\n");
+    let updated = if should_auto_crlf {
+        let crlf_new = new_text.replace('\n', "\r\n");
         let mut out = String::with_capacity(original.len());
         let mut prev_end = 0usize;
         for &start in targets {
@@ -583,5 +587,49 @@ mod tests {
         let crlf_edit =
             apply_single_edit(orig, "crlf_line", "cr_1\ncr_2", false, "mix.txt").unwrap();
         assert_eq!(crlf_edit.updated, "unix_line\ncr_1\r\ncr_2\r\n");
+    }
+
+    #[test]
+    fn tier1_exact_match_allows_intentional_crlf_to_lf_and_explicit_mixed_eol_edits() {
+        // 显式 CRLF -> LF 转换（old_text 已含显式换行）：必须原样保留 new_text
+        let orig = "line1\r\nline2\r\n";
+        let converted = apply_single_edit(
+            orig,
+            "line1\r\nline2\r\n",
+            "line1\nline2\n",
+            false,
+            "eol.txt",
+        )
+        .unwrap();
+        assert_eq!(converted.tier, MatchTier::Exact);
+        assert_eq!(converted.updated, "line1\nline2\n");
+
+        // old_text 含显式换行且 new_text 含混合行尾：原样保留 new_text
+        let mixed_orig = "a\r\nb\r\nc\r\n";
+        let mixed_edit = apply_single_edit(
+            mixed_orig,
+            "a\r\nb\r\n",
+            "a\r\nunix_mid\nb\r\n",
+            false,
+            "mixed.txt",
+        )
+        .unwrap();
+        assert_eq!(mixed_edit.tier, MatchTier::Exact);
+        assert_eq!(mixed_edit.updated, "a\r\nunix_mid\nb\r\nc\r\n");
+
+        // 单行 old_text 但 new_text 已显式包含 \r\n 与 \n 混合行尾：原样保留 new_text
+        let explicit_mixed = apply_single_edit(
+            "marker\r\nrest\r\n",
+            "marker",
+            "win_part\r\nunix_part\nend",
+            false,
+            "mixed2.txt",
+        )
+        .unwrap();
+        assert_eq!(explicit_mixed.tier, MatchTier::Exact);
+        assert_eq!(
+            explicit_mixed.updated,
+            "win_part\r\nunix_part\nend\r\nrest\r\n"
+        );
     }
 }

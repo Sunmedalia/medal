@@ -39,6 +39,8 @@ const MAX_POLL_MAX_BYTES: usize = 64 * 1024;
 const MAX_POLL_WAIT_SECS: u64 = 30;
 const MAX_POLL_WAIT_MS: u64 = MAX_POLL_WAIT_SECS * 1_000;
 const DEFAULT_WAIT_CONDITION_MS: u64 = 10_000;
+/// `wait_for_pattern` 增量扫描时的前向重叠窗口，覆盖跨分块拆分的单行/多字符模式同时避免 O(N²) 整缓冲重扫。
+const PATTERN_SCAN_OVERLAP_BYTES: usize = 4 * 1024;
 /// 并发回收后台进程组的等待窗口（高于 `terminate_child_tree` ~900ms 清理耗时）。
 const STOP_ALL_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 const STOP_ONE_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -127,17 +129,12 @@ impl StreamRing {
         self.buf.push_str(text);
     }
 
-    fn has_unread(&self) -> bool {
-        self.base_offset.saturating_add(self.buf.len()) > self.cursor
+    fn end_offset(&self) -> usize {
+        self.base_offset.saturating_add(self.buf.len())
     }
 
-    fn unread_slice(&self) -> &str {
-        let rel_start = self.cursor.saturating_sub(self.base_offset);
-        if rel_start >= self.buf.len() {
-            ""
-        } else {
-            &self.buf[rel_start..]
-        }
+    fn has_unread(&self) -> bool {
+        self.end_offset() > self.cursor
     }
 
     fn tail_slice(&self, tail_bytes: usize) -> &str {
@@ -151,9 +148,38 @@ impl StreamRing {
         &self.buf[start..]
     }
 
-    fn matches_pattern(&self, pattern: &Regex, tail_bytes: Option<usize>) -> bool {
-        let slice = tail_bytes.map_or_else(|| self.unread_slice(), |n| self.tail_slice(n));
-        !slice.is_empty() && pattern.is_match(slice)
+    /// 拷贝待扫描的增量输出片段（带小幅前向重叠窗口以覆盖跨块拆分的模式），
+    /// 并推进 `scan_pos`，使调用方可以在释放 `StdMutex` 后执行正则匹配，杜绝持锁 O(N²) 重扫。
+    fn extract_scan_slice(
+        &self,
+        scan_pos: &mut Option<usize>,
+        tail_bytes: Option<usize>,
+    ) -> String {
+        let end = self.end_offset();
+        if *scan_pos == Some(end) {
+            return String::new();
+        }
+        if let Some(tail) = tail_bytes {
+            *scan_pos = Some(end);
+            return self.tail_slice(tail).to_owned();
+        }
+        let unread_start = self.cursor.max(self.base_offset);
+        let global_start = match *scan_pos {
+            Some(prev_end) => prev_end
+                .saturating_sub(PATTERN_SCAN_OVERLAP_BYTES)
+                .max(unread_start),
+            None => unread_start,
+        };
+        *scan_pos = Some(end);
+        let mut rel_start = global_start.saturating_sub(self.base_offset);
+        while rel_start < self.buf.len() && !self.buf.is_char_boundary(rel_start) {
+            rel_start += 1;
+        }
+        if rel_start >= self.buf.len() {
+            String::new()
+        } else {
+            self.buf[rel_start..].to_owned()
+        }
     }
 
     /// 读取输出：支持 `tail_bytes` 读尾缀与 `peek` 不推进游标，返回 `(text, dropped_bytes)`。
@@ -283,42 +309,56 @@ impl BackgroundShellManager {
         }
     }
 
-    /// 并发停止并尽力等待全部后台任务退出（建议在会话关闭、`/new` 或 `/resume` 切换时调用）。
+    /// 并发停止并尽力等待全部现有后台任务退出（建议在会话关闭、`/new` 或 `/resume` 切换时调用）。
+    ///
+    /// 设计意图：绝不取消 `self.root_cancel`（仅留给 `Drop` 使用），确保 `stop_all()` 后
+    /// 同一会话管理器仍可继续正常启动新的后台任务。
     pub async fn stop_all(&self) {
-        self.root_cancel.cancel();
-        let (handles, buffers): (Vec<JoinHandle<()>>, Vec<Arc<StdMutex<BgJobBuffer>>>) = {
+        let (handles, job_states) = {
             let mut jobs = self.jobs.lock().await;
             let mut handles = Vec::new();
-            let mut buffers = Vec::new();
+            let mut job_states = Vec::new();
             for job in jobs.iter_mut() {
                 job.cancel.cancel();
-                buffers.push(Arc::clone(&job.buffer));
+                job_states.push((Arc::clone(&job.buffer), Arc::clone(&job.notify)));
                 if let Some(handle) = job.join.take() {
                     handles.push(handle);
                 }
             }
-            (handles, buffers)
+            (handles, job_states)
         };
 
         if !handles.is_empty() {
+            let abort_handles: Vec<_> = handles.iter().map(JoinHandle::abort_handle).collect();
             let mut join_set = JoinSet::new();
             for handle in handles {
                 join_set.spawn(async move {
                     let _ = handle.await;
                 });
             }
-            let _ = tokio::time::timeout(STOP_ALL_WAIT_TIMEOUT, async {
+            let timed_out = tokio::time::timeout(STOP_ALL_WAIT_TIMEOUT, async {
                 while join_set.join_next().await.is_some() {}
             })
-            .await;
-            join_set.abort_all();
+            .await
+            .is_err();
+            if timed_out {
+                join_set.abort_all();
+                for abort_handle in abort_handles {
+                    abort_handle.abort();
+                }
+            }
         }
 
-        for buffer in buffers {
+        for (buffer, notify) in job_states {
+            let mut marked = false;
             if let Ok(mut guard) = buffer.lock()
                 && guard.status.is_running()
             {
                 guard.mark_finished(BgJobStatus::Stopped);
+                marked = true;
+            }
+            if marked {
+                notify.notify_waiters();
             }
         }
     }
@@ -485,56 +525,38 @@ impl BackgroundShellManager {
             )
         };
 
-        // 按统一截止时间等待：支持普通增量等待、wait_for_pattern、wait_for_exit 并全程响应 cancel。
-        // 必须在加锁检查条件前 enable() 注册 waiter，杜绝 lost-wakeup 竞态。
-        if !req.wait_duration.is_zero() {
-            let deadline = tokio::time::Instant::now() + req.wait_duration;
-            loop {
-                let notified = notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
+        let mut stdout_scan_pos: Option<usize> = None;
+        let mut stderr_scan_pos: Option<usize> = None;
+        let pattern_matched_in_wait = if req.wait_duration.is_zero() {
+            false
+        } else {
+            wait_for_poll_condition(
+                &buffer,
+                &notify,
+                &req,
+                &mut stdout_scan_pos,
+                &mut stderr_scan_pos,
+                cancel,
+            )
+            .await?
+        };
 
-                let satisfied = buffer.lock().map_or(true, |b| {
-                    if !b.status.is_running() {
-                        return true;
-                    }
-                    if req.wait_for_exit {
-                        return false;
-                    }
-                    if let Some(pat) = &req.wait_for_pattern {
-                        return b.stdout.matches_pattern(pat, req.tail_bytes)
-                            || b.stderr.matches_pattern(pat, req.tail_bytes);
-                    }
-                    b.stdout.has_unread() || b.stderr.has_unread()
-                });
-                if satisfied {
-                    break;
-                }
-
-                tokio::select! {
-                    () = cancel.cancelled() => return Err(ToolError::Cancelled),
-                    () = tokio::time::sleep_until(deadline) => break,
-                    () = notified => {}
-                }
-            }
-        }
-
-        let (
-            status,
-            elapsed,
-            pattern_matched,
-            raw_stdout,
-            stdout_dropped,
-            raw_stderr,
-            stderr_dropped,
-        ) = {
+        let (status, elapsed, final_scan, raw_stdout, stdout_dropped, raw_stderr, stderr_dropped) = {
             let mut guard = buffer.lock().map_err(|_| ToolError::ExecutionFailed {
                 message: "background job buffer lock poisoned".to_owned(),
             })?;
-            let matched = req.wait_for_pattern.as_ref().map(|pat| {
-                guard.stdout.matches_pattern(pat, req.tail_bytes)
-                    || guard.stderr.matches_pattern(pat, req.tail_bytes)
-            });
+            let pending_scan = if req.wait_for_pattern.is_some() && !pattern_matched_in_wait {
+                Some((
+                    guard
+                        .stdout
+                        .extract_scan_slice(&mut stdout_scan_pos, req.tail_bytes),
+                    guard
+                        .stderr
+                        .extract_scan_slice(&mut stderr_scan_pos, req.tail_bytes),
+                ))
+            } else {
+                None
+            };
             let (out, out_drop) = guard
                 .stdout
                 .read_output(req.max_bytes, req.tail_bytes, req.peek);
@@ -544,13 +566,21 @@ impl BackgroundShellManager {
             (
                 guard.status.clone(),
                 guard.elapsed_since(started_at),
-                matched,
+                pending_scan,
                 out,
                 out_drop,
                 err,
                 err_drop,
             )
         };
+
+        let pattern_matched = req.wait_for_pattern.as_ref().map(|pat| {
+            pattern_matched_in_wait
+                || final_scan.is_some_and(|(out_chunk, err_chunk)| {
+                    (!out_chunk.is_empty() && pat.is_match(&out_chunk))
+                        || (!err_chunk.is_empty() && pat.is_match(&err_chunk))
+                })
+        });
 
         let stdout = apply_line_filter(&raw_stdout, req.filter.as_ref());
         let stderr = apply_line_filter(&raw_stderr, req.filter.as_ref());
@@ -573,7 +603,7 @@ impl BackgroundShellManager {
 
     async fn stop_job(&self, job_id: &str) -> Result<String, ToolError> {
         let target_id = job_id.trim();
-        let (buffer, join, command, started_at) = {
+        let (buffer, notify, join, command, started_at) = {
             let mut jobs = self.jobs.lock().await;
             let job = jobs.iter_mut().find(|j| j.id == target_id).ok_or_else(|| {
                 ToolError::InvalidInput {
@@ -583,6 +613,7 @@ impl BackgroundShellManager {
             job.cancel.cancel();
             (
                 Arc::clone(&job.buffer),
+                Arc::clone(&job.notify),
                 job.join.take(),
                 job.command.clone(),
                 job.started_at,
@@ -590,15 +621,23 @@ impl BackgroundShellManager {
         };
 
         if let Some(handle) = join {
-            let _ = tokio::time::timeout(STOP_ONE_WAIT_TIMEOUT, handle).await;
+            let abort_handle = handle.abort_handle();
+            if tokio::time::timeout(STOP_ONE_WAIT_TIMEOUT, handle)
+                .await
+                .is_err()
+            {
+                abort_handle.abort();
+            }
         }
 
-        let (status, elapsed, stdout, stdout_dropped, stderr, stderr_dropped) = {
+        let (marked_stopped, status, elapsed, stdout, stdout_dropped, stderr, stderr_dropped) = {
             let mut guard = buffer.lock().map_err(|_| ToolError::ExecutionFailed {
                 message: "background job buffer lock poisoned".to_owned(),
             })?;
+            let mut marked = false;
             if guard.status.is_running() {
                 guard.mark_finished(BgJobStatus::Stopped);
+                marked = true;
             }
             let (out, out_drop) = guard
                 .stdout
@@ -607,6 +646,7 @@ impl BackgroundShellManager {
                 .stderr
                 .read_output(DEFAULT_POLL_MAX_BYTES, None, false);
             (
+                marked,
                 guard.status.clone(),
                 guard.elapsed_since(started_at),
                 out,
@@ -615,6 +655,9 @@ impl BackgroundShellManager {
                 err_drop,
             )
         };
+        if marked_stopped {
+            notify.notify_waiters();
+        }
 
         Ok(format_poll_report(&PollReportData {
             job_id: target_id,
@@ -646,6 +689,63 @@ impl BackgroundShellManager {
             );
         }
         out.trim_end().to_owned()
+    }
+}
+
+/// 按统一截止时间等待：支持普通增量等待、`wait_for_pattern`、`wait_for_exit` 并全程响应 `cancel`。
+///
+/// 必须在加锁检查条件前 `enable()` 注册 waiter 以杜绝 lost-wakeup 竞态；
+/// 对 `wait_for_pattern` 仅拷贝增量片段出锁后再运行正则，避免持 `StdMutex` 发生 O(N²) 重扫。
+async fn wait_for_poll_condition(
+    buffer: &StdMutex<BgJobBuffer>,
+    notify: &Notify,
+    req: &PollRequest<'_>,
+    stdout_scan_pos: &mut Option<usize>,
+    stderr_scan_pos: &mut Option<usize>,
+    cancel: &CancellationToken,
+) -> Result<bool, ToolError> {
+    let deadline = tokio::time::Instant::now() + req.wait_duration;
+    loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let (satisfied, pending_scan) = {
+            let Ok(guard) = buffer.lock() else {
+                return Ok(false);
+            };
+            if !guard.status.is_running() {
+                (true, None)
+            } else if req.wait_for_exit {
+                (false, None)
+            } else if req.wait_for_pattern.is_some() {
+                let out_chunk = guard
+                    .stdout
+                    .extract_scan_slice(stdout_scan_pos, req.tail_bytes);
+                let err_chunk = guard
+                    .stderr
+                    .extract_scan_slice(stderr_scan_pos, req.tail_bytes);
+                (false, Some((out_chunk, err_chunk)))
+            } else {
+                (guard.stdout.has_unread() || guard.stderr.has_unread(), None)
+            }
+        };
+
+        if satisfied {
+            return Ok(false);
+        }
+        if let (Some(pat), Some((out_chunk, err_chunk))) = (&req.wait_for_pattern, pending_scan)
+            && ((!out_chunk.is_empty() && pat.is_match(&out_chunk))
+                || (!err_chunk.is_empty() && pat.is_match(&err_chunk)))
+        {
+            return Ok(true);
+        }
+
+        tokio::select! {
+            () = cancel.cancelled() => return Err(ToolError::Cancelled),
+            () = tokio::time::sleep_until(deadline) => return Ok(false),
+            () = notified => {}
+        }
     }
 }
 
@@ -1049,5 +1149,27 @@ mod tests {
         ring.push(&huge);
         assert!(ring.buf.len() <= BG_STREAM_BUFFER_BYTES);
         assert!(ring.buf.ends_with("TAIL"));
+    }
+
+    #[test]
+    fn stream_ring_extract_scan_slice_is_incremental_with_overlap() {
+        let mut ring = StreamRing::default();
+        let mut scan_pos = None;
+
+        // 写入大段前置数据 + 跨分块拆分的模式前缀
+        ring.push(&"a".repeat(20_000));
+        ring.push("READ");
+        let first = ring.extract_scan_slice(&mut scan_pos, None);
+        assert_eq!(first.len(), 20_004);
+        assert_eq!(scan_pos, Some(20_004));
+
+        // 无新增数据时返回空串，避免重复拷贝/重扫
+        assert!(ring.extract_scan_slice(&mut scan_pos, None).is_empty());
+
+        // 追加剩余模式后缀：只拷贝重叠窗口 + 新片段，而非整段 20 KiB
+        ring.push("Y port=8080\n");
+        let second = ring.extract_scan_slice(&mut scan_pos, None);
+        assert!(second.contains("READY port=8080"));
+        assert!(second.len() <= PATTERN_SCAN_OVERLAP_BYTES + 32);
     }
 }

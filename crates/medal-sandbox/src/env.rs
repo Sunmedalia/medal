@@ -42,15 +42,23 @@ pub const DEFAULT_SCRUBBED_ENV_VARS: &[&str] = &[
     "HUGGING_FACE_HUB_TOKEN",
     "HF_TOKEN",
     "DATABASE_URL",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "PGPASSWORD",
+    "MYSQL_PWD",
+    "NPM_CONFIG__AUTHTOKEN",
+    "REDIS_URL",
+    "POSTGRES_URL",
     // 本机凭据代理套接字（防止沙箱子进程借 SSH/GPG agent 越权签名或登录）
     "SSH_AUTH_SOCK",
     "GPG_AGENT_INFO",
 ];
 
-/// 按后缀保守识别的敏感密钥变量尾缀（覆盖 `*_TOKEN`、`*_PASSWORD`、`*_PRIVATE_KEY`、`CARGO_REGISTRIES_*_TOKEN` 等）。
+/// 按后缀保守识别的敏感密钥变量尾缀（覆盖 `*_TOKEN`、`*_PASSWORD`、`*_PRIVATE_KEY`、`*_SECRET`、`*_ACCESS_KEY` 等）。
 const DEFAULT_SCRUBBED_ENV_SUFFIXES: &[&str] = &[
     "_API_KEY",
+    "_SECRET",
     "_SECRET_KEY",
+    "_ACCESS_KEY",
     "_SECRET_ACCESS_KEY",
     "_TOKEN",
     "_PASSWORD",
@@ -75,6 +83,8 @@ const DEFAULT_HOME_DENIED_READ_RELPATHS: &[&str] = &[
     ".docker/config.json",
     ".netrc",
     ".medal/auth.json",
+    ".medal/auth.json.bak",
+    ".medal/trusted_projects.json",
     ".medal/sessions",
     ".medal/logs",
     ".config/gh/hosts.yml",
@@ -329,29 +339,102 @@ pub fn apply_env_policy_for_network(
     cmd.envs(explicit_env);
 }
 
+/// 当 `allow_git_write == true` 时在 Git 目录内强制保持只读保护的相对子路径集合。
+///
+/// 使用整个 `info` 目录（`git commit`/`checkout` 不会写入 `.git/info`）替代可能缺失的 `info/attributes`。
+pub(crate) const PROTECTED_GIT_SUBPATH_RELS: &[&str] =
+    &["hooks", "config", "config.worktree", "info"];
+
 /// 根据 `allow_git_write` 返回工作区内需要保持只读保护的 Git 子路径集合。
 ///
 /// - `false`（默认）：保护整个 `.git` 目录；
 /// - `true`：允许写入 `.git` 元数据以支持 `git commit`/`checkout`，但强制保留
-///   `.git/hooks`、`.git/config`、`.git/config.worktree` 与 `.git/info/attributes` 只读。
+///   `.git/hooks`、`.git/config`、`.git/config.worktree` 与 `.git/info` 只读。
 pub fn protected_git_subpaths(allow_git_write: bool) -> Vec<PathBuf> {
     if allow_git_write {
-        vec![
-            PathBuf::from(".git/hooks"),
-            PathBuf::from(".git/config"),
-            PathBuf::from(".git/config.worktree"),
-            PathBuf::from(".git/info/attributes"),
-        ]
+        PROTECTED_GIT_SUBPATH_RELS
+            .iter()
+            .map(|rel| PathBuf::from(".git").join(rel))
+            .collect()
     } else {
         vec![PathBuf::from(".git")]
     }
 }
 
-/// 若工作区根下的 `.git` 是一个普通文件（Git worktree / submodule），解析其 `gitdir:`
-/// 及关联的 `commondir`，供 Linux `bwrap` 与 macOS Seatbelt 同步保护指向的真实 Git 目录。
+/// 判断路径本身是否为符号链接（不跟随链接目标）。
+pub(crate) fn is_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
+/// 展开受保护路径：在返回 `canonicalize_or_parent` 目标的同时，若未解引用的 `canon_ws.join(raw)`
+/// 与规范化目标不同（例如存在符号链接 `.git` 或 `.git/hooks`），同时保留未解引用路径防替换绕过。
+pub(crate) fn expand_protected_path(canon_ws: &Path, raw: PathBuf) -> Vec<PathBuf> {
+    let joined = if raw.is_absolute() {
+        raw
+    } else {
+        canon_ws.join(raw)
+    };
+    let resolved = canonicalize_or_parent(&joined);
+    if joined == resolved {
+        vec![resolved]
+    } else {
+        vec![joined, resolved]
+    }
+}
+
+/// 检查 Git 目录的 `config` 文件是否启用了 `extensions.worktreeConfig`。
+///
+/// 仅当 `config.worktree` 文件本身存在或 `extensions.worktreeConfig` 为真时，
+/// Linux `bwrap` 才需要将其视为必需的只读挂载点。
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn git_config_enables_worktree_config(git_dir: &Path) -> bool {
+    let config_path = git_dir.join("config");
+    let Ok(file) = std::fs::File::open(config_path) else {
+        return false;
+    };
+    let mut raw = String::new();
+    if file.take(256 * 1024).read_to_string(&mut raw).is_err() {
+        return false;
+    }
+
+    let mut in_extensions = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix('[') {
+            if let Some(end) = rest.find(']') {
+                let header = rest[..end].trim();
+                in_extensions = header.eq_ignore_ascii_case("extensions");
+            }
+            continue;
+        }
+        if !in_extensions {
+            continue;
+        }
+        let no_comment = trimmed.split(['#', ';']).next().map_or("", str::trim);
+        if let Some((key, value)) = no_comment.split_once('=') {
+            if key.trim().eq_ignore_ascii_case("worktreeconfig") {
+                let v = value.trim().trim_matches('"');
+                return v.eq_ignore_ascii_case("true")
+                    || v.eq_ignore_ascii_case("yes")
+                    || v.eq_ignore_ascii_case("on")
+                    || v == "1";
+            }
+        } else if no_comment.eq_ignore_ascii_case("worktreeconfig") {
+            // Git INI 中无 `=` 的布尔键隐式视为 true
+            return true;
+        }
+    }
+    false
+}
+
+/// 若工作区根下的 `.git` 是一个普通文件（或指向普通文件的软链接，如 Git worktree / submodule），
+/// 解析其 `gitdir:` 及关联的 `commondir`，供 Linux `bwrap` 与 macOS Seatbelt 同步保护指向的真实 Git 目录。
 pub(crate) fn resolve_git_worktree_info(workspace_root: &Path) -> Option<GitWorktreeInfo> {
     let dot_git = workspace_root.join(".git");
-    let meta = std::fs::symlink_metadata(&dot_git).ok()?;
+    let meta = std::fs::metadata(&dot_git).ok()?;
     if !meta.file_type().is_file() {
         return None;
     }
@@ -425,6 +508,7 @@ pub fn default_denied_read_paths(workspace_root: &Path) -> Vec<PathBuf> {
     for single_var in [
         "AWS_SHARED_CREDENTIALS_FILE",
         "AWS_CONFIG_FILE",
+        "GOOGLE_APPLICATION_CREDENTIALS",
         "GNUPGHOME",
         "NPM_CONFIG_USERCONFIG",
         "CLOUDSDK_CONFIG",
@@ -477,6 +561,30 @@ pub fn default_denied_read_paths_for_home(home: &Path, workspace_root: &Path) ->
         }
         if !out.contains(&resolved) {
             out.push(resolved);
+        }
+    }
+
+    // 扫描 `~/.medal/auth.json.bak*` 备份凭据文件一并拒读，防止旧密钥备份泄露
+    let medal_dir = resolved_home.join(".medal");
+    if let Ok(entries) = std::fs::read_dir(&medal_dir) {
+        let mut bak_paths = Vec::new();
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str()
+                && name.starts_with("auth.json.bak")
+            {
+                bak_paths.push(entry.path());
+            }
+        }
+        bak_paths.sort();
+        for candidate in bak_paths {
+            let resolved = canonicalize_or_parent(&candidate);
+            if overlaps_workspace(&resolved, &canon_ws) || overlaps_workspace(&candidate, &canon_ws)
+            {
+                continue;
+            }
+            if !out.contains(&resolved) {
+                out.push(resolved);
+            }
         }
     }
     out
@@ -785,9 +893,87 @@ mod tests {
                 PathBuf::from(".git/hooks"),
                 PathBuf::from(".git/config"),
                 PathBuf::from(".git/config.worktree"),
-                PathBuf::from(".git/info/attributes"),
+                PathBuf::from(".git/info"),
             ]
         );
+    }
+
+    #[test]
+    fn env_scrubbing_and_denied_reads_cover_expanded_credentials_and_auth_backups() {
+        let removed = collect_scrubbed_env_keys_from_iter(
+            [
+                "GOOGLE_APPLICATION_CREDENTIALS",
+                "PGPASSWORD",
+                "MYSQL_PWD",
+                "NPM_CONFIG__AUTHTOKEN",
+                "REDIS_URL",
+                "POSTGRES_URL",
+                "JWT_SECRET",
+                "CLOUD_ACCESS_KEY",
+                "SAFE_ENV",
+            ],
+            &SandboxEnvPolicy::default(),
+            &BTreeMap::new(),
+        );
+        assert_eq!(
+            removed,
+            vec![
+                "CLOUD_ACCESS_KEY".to_owned(),
+                "GOOGLE_APPLICATION_CREDENTIALS".to_owned(),
+                "JWT_SECRET".to_owned(),
+                "MYSQL_PWD".to_owned(),
+                "NPM_CONFIG__AUTHTOKEN".to_owned(),
+                "PGPASSWORD".to_owned(),
+                "POSTGRES_URL".to_owned(),
+                "REDIS_URL".to_owned(),
+            ]
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let ws = tmp.path().join("repo");
+        std::fs::create_dir_all(home.join(".medal")).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(home.join(".medal/auth.json.bak.1"), "old-secret").unwrap();
+        std::fs::write(home.join(".medal/auth.json.bak.2026"), "older-secret").unwrap();
+
+        let denied = default_denied_read_paths_for_home(&home, &ws);
+        let canon_home = std::fs::canonicalize(&home).unwrap();
+        for expected in [
+            ".medal/trusted_projects.json",
+            ".medal/auth.json.bak",
+            ".medal/auth.json.bak.1",
+            ".medal/auth.json.bak.2026",
+        ] {
+            assert!(
+                denied.contains(&canon_home.join(expected)),
+                "missing denied credential path: {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn git_config_enables_worktree_config_detects_extension_flag() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git_dir = tmp.path().join(".git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+
+        std::fs::write(git_dir.join("config"), "[core]\n\tbare = false\n").unwrap();
+        assert!(!git_config_enables_worktree_config(&git_dir));
+
+        std::fs::write(
+            git_dir.join("config"),
+            "[core]\n\tbare = false\n[extensions]\n\tworktreeConfig = true\n",
+        )
+        .unwrap();
+        assert!(git_config_enables_worktree_config(&git_dir));
+
+        std::fs::write(
+            git_dir.join("config"),
+            "[extensions]\n\tworktreeConfig = false\n",
+        )
+        .unwrap();
+        assert!(!git_config_enables_worktree_config(&git_dir));
     }
 
     #[test]

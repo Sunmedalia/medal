@@ -6,6 +6,18 @@ use similar::{ChangeTag, TextDiff};
 
 use crate::theme::ThemePalette;
 
+/// 超过该字节长度的修改行跳过 `similar::TextDiff::from_words`，回退至整行样式以避免 CPU `DoS`。
+const MAX_WORD_DIFF_LINE_BYTES: usize = 512;
+
+fn is_file_header_line(raw: &str) -> bool {
+    raw.starts_with("--- ")
+        || raw.starts_with("---\t")
+        || raw.starts_with("+++ ")
+        || raw.starts_with("+++\t")
+        || raw.starts_with("diff --git")
+        || raw.starts_with("index ")
+}
+
 /// 判断多行文本是否包含标准 Unified Diff 片段。
 pub fn looks_like_unified_diff(text: &str) -> bool {
     let mut has_hunk = false;
@@ -31,13 +43,19 @@ fn expand_tabs(s: &str) -> String {
     }
 }
 
-fn parse_hunk_starts(header: &str) -> Option<(usize, usize)> {
+fn parse_hunk_header(header: &str) -> Option<(usize, usize, usize, usize)> {
     let rest = header.strip_prefix("@@ -")?;
     let (old_part, after_old) = rest.split_once(' ')?;
     let new_part = after_old.strip_prefix('+')?.split_whitespace().next()?;
-    let old_start: usize = old_part.split(',').next()?.parse().ok()?;
-    let new_start: usize = new_part.split(',').next()?.parse().ok()?;
-    Some((old_start, new_start))
+    let (old_start, old_count) = match old_part.split_once(',') {
+        Some((s, c)) => (s.parse().ok()?, c.parse().ok()?),
+        None => (old_part.parse().ok()?, 1),
+    };
+    let (new_start, new_count) = match new_part.split_once(',') {
+        Some((s, c)) => (s.parse().ok()?, c.parse().ok()?),
+        None => (new_part.parse().ok()?, 1),
+    };
+    Some((old_start, old_count, new_start, new_count))
 }
 
 fn format_gutter(old_no: Option<usize>, new_no: Option<usize>, width: usize) -> String {
@@ -54,6 +72,27 @@ fn render_inline_diff_pair(
     gutter_w: usize,
     theme: &ThemePalette,
 ) -> (Line<'static>, Line<'static>) {
+    if old_line.len() > MAX_WORD_DIFF_LINE_BYTES || new_line.len() > MAX_WORD_DIFF_LINE_BYTES {
+        return (
+            Line::from(vec![
+                Span::styled(
+                    format_gutter(Some(old_no), None, gutter_w),
+                    theme.code_gutter,
+                ),
+                Span::styled("-", theme.diff_del),
+                Span::styled(expand_tabs(old_line), theme.diff_del),
+            ]),
+            Line::from(vec![
+                Span::styled(
+                    format_gutter(None, Some(new_no), gutter_w),
+                    theme.code_gutter,
+                ),
+                Span::styled("+", theme.diff_add),
+                Span::styled(expand_tabs(new_line), theme.diff_add),
+            ]),
+        );
+    }
+
     let word_diff = TextDiff::from_words(old_line, new_line);
     let mut del_spans = vec![
         Span::styled(
@@ -89,6 +128,7 @@ fn render_inline_diff_pair(
     (Line::from(del_spans), Line::from(add_spans))
 }
 
+#[expect(clippy::too_many_arguments, reason = "internal paired diff helper")]
 fn append_paired_diff_block(
     del_lines_raw: &[&str],
     add_lines_raw: &[&str],
@@ -96,13 +136,23 @@ fn append_paired_diff_block(
     new_start: usize,
     gutter_w: usize,
     theme: &ThemePalette,
+    budget: Option<usize>,
     out: &mut Vec<Line<'static>>,
 ) {
-    let paired = del_lines_raw.len().min(add_lines_raw.len());
-    let mut del_out = Vec::with_capacity(del_lines_raw.len());
-    let mut add_out = Vec::with_capacity(add_lines_raw.len());
+    let del_take = budget.map_or(del_lines_raw.len(), |b| del_lines_raw.len().min(b));
+    let add_take = budget.map_or(add_lines_raw.len(), |b| {
+        add_lines_raw.len().min(b.saturating_sub(del_take))
+    });
+    if del_take == 0 && add_take == 0 {
+        return;
+    }
 
-    for p in 0..paired {
+    let paired = del_lines_raw.len().min(add_lines_raw.len());
+    let pair_limit = paired.min(del_take.max(add_take));
+    let mut del_out = Vec::with_capacity(del_take);
+    let mut add_out = Vec::with_capacity(add_take);
+
+    for p in 0..pair_limit {
         let (d, a) = render_inline_diff_pair(
             del_lines_raw[p],
             add_lines_raw[p],
@@ -111,10 +161,19 @@ fn append_paired_diff_block(
             gutter_w,
             theme,
         );
-        del_out.push(d);
-        add_out.push(a);
+        if p < del_take {
+            del_out.push(d);
+        }
+        if p < add_take {
+            add_out.push(a);
+        }
     }
-    for (offset, line) in del_lines_raw.iter().enumerate().skip(paired) {
+    for (offset, line) in del_lines_raw
+        .iter()
+        .enumerate()
+        .take(del_take)
+        .skip(pair_limit)
+    {
         del_out.push(Line::from(vec![
             Span::styled(
                 format_gutter(Some(old_start + offset), None, gutter_w),
@@ -124,7 +183,12 @@ fn append_paired_diff_block(
             Span::styled(expand_tabs(line), theme.diff_del),
         ]));
     }
-    for (offset, line) in add_lines_raw.iter().enumerate().skip(paired) {
+    for (offset, line) in add_lines_raw
+        .iter()
+        .enumerate()
+        .take(add_take)
+        .skip(pair_limit)
+    {
         add_out.push(Line::from(vec![
             Span::styled(
                 format_gutter(None, Some(new_start + offset), gutter_w),
@@ -139,29 +203,36 @@ fn append_paired_diff_block(
 }
 
 /// 将 Unified Diff 文本渲染为带语法着色、双栏行号与行内词级高亮的 [`Line`] 列表（支持可选最大显示行数折叠）。
+#[allow(clippy::too_many_lines)]
 pub fn render_unified_diff(
     text: &str,
     max_lines: Option<usize>,
     theme: &ThemePalette,
 ) -> Vec<Line<'static>> {
     let raw_lines: Vec<&str> = text.lines().collect();
-    if !raw_lines.iter().any(|l| parse_hunk_starts(l).is_some()) {
+    if !raw_lines.iter().any(|l| parse_hunk_header(l).is_some()) {
         return render_plain_diff_lines(&raw_lines, max_lines, theme);
     }
 
+    let total_lines = raw_lines.len();
+    let limit = max_lines.unwrap_or(total_lines);
     let gutter_w = estimate_max_hunk_line(&raw_lines).to_string().len().max(2);
-    let mut rendered: Vec<Line<'static>> = Vec::with_capacity(raw_lines.len());
+    let mut rendered: Vec<Line<'static>> = Vec::with_capacity(limit.min(total_lines) + 1);
     let mut old_ln: Option<usize> = None;
     let mut new_ln: Option<usize> = None;
+    let mut old_rem = 0usize;
+    let mut new_rem = 0usize;
     let mut idx = 0usize;
 
-    while idx < raw_lines.len() {
+    while idx < raw_lines.len() && rendered.len() < limit {
         let raw = raw_lines[idx];
-        if raw.starts_with("+++")
-            || raw.starts_with("---")
-            || raw.starts_with("diff --git")
-            || raw.starts_with("index ")
-        {
+        let in_hunk = old_ln.is_some() && (old_rem > 0 || new_rem > 0);
+
+        if raw.starts_with("diff --git") || (!in_hunk && is_file_header_line(raw)) {
+            old_ln = None;
+            new_ln = None;
+            old_rem = 0;
+            new_rem = 0;
             rendered.push(Line::from(Span::styled(
                 format!("  {}", expand_tabs(raw)),
                 theme.diff_header,
@@ -169,9 +240,11 @@ pub fn render_unified_diff(
             idx += 1;
             continue;
         }
-        if let Some((o, n)) = parse_hunk_starts(raw) {
+        if let Some((o, o_cnt, n, n_cnt)) = parse_hunk_header(raw) {
             old_ln = Some(o);
             new_ln = Some(n);
+            old_rem = o_cnt;
+            new_rem = n_cnt;
             rendered.push(Line::from(Span::styled(
                 format!("  {}", expand_tabs(raw)),
                 theme.diff_hunk,
@@ -186,19 +259,22 @@ pub fn render_unified_diff(
             let del_start = idx;
             while idx < raw_lines.len()
                 && raw_lines[idx].starts_with('-')
-                && !raw_lines[idx].starts_with("---")
+                && (old_rem > 0 || !is_file_header_line(raw_lines[idx]))
             {
+                old_rem = old_rem.saturating_sub(1);
                 idx += 1;
             }
             let del_body: Vec<&str> = raw_lines[del_start..idx].iter().map(|s| &s[1..]).collect();
             let add_start = idx;
             while idx < raw_lines.len()
                 && raw_lines[idx].starts_with('+')
-                && !raw_lines[idx].starts_with("+++")
+                && (new_rem > 0 || !is_file_header_line(raw_lines[idx]))
             {
+                new_rem = new_rem.saturating_sub(1);
                 idx += 1;
             }
             let add_body: Vec<&str> = raw_lines[add_start..idx].iter().map(|s| &s[1..]).collect();
+            let remaining_budget = max_lines.map(|lim| lim.saturating_sub(rendered.len()));
             append_paired_diff_block(
                 &del_body,
                 &add_body,
@@ -206,6 +282,7 @@ pub fn render_unified_diff(
                 n_start,
                 gutter_w,
                 theme,
+                remaining_budget,
                 &mut rendered,
             );
             old_ln = Some(o_start.saturating_add(del_body.len()));
@@ -221,6 +298,7 @@ pub fn render_unified_diff(
                 Span::styled(expand_tabs(raw), theme.diff_add),
             ]));
             new_ln = Some(n.saturating_add(1));
+            new_rem = new_rem.saturating_sub(1);
         } else if raw.starts_with(' ')
             && let (Some(o), Some(n)) = (old_ln, new_ln)
         {
@@ -230,6 +308,8 @@ pub fn render_unified_diff(
             ]));
             old_ln = Some(o.saturating_add(1));
             new_ln = Some(n.saturating_add(1));
+            old_rem = old_rem.saturating_sub(1);
+            new_rem = new_rem.saturating_sub(1);
         } else {
             rendered.push(Line::from(Span::styled(
                 format!("  {}", expand_tabs(raw)),
@@ -239,7 +319,7 @@ pub fn render_unified_diff(
         idx += 1;
     }
 
-    truncate_diff_output(rendered, max_lines, theme)
+    append_truncation_footer(rendered, total_lines, max_lines, theme)
 }
 
 fn render_plain_diff_lines(
@@ -253,11 +333,7 @@ fn render_plain_diff_lines(
 
     let mut out = Vec::with_capacity(shown + 1);
     for raw in raw_lines.iter().take(shown) {
-        let style = if raw.starts_with("+++")
-            || raw.starts_with("---")
-            || raw.starts_with("diff --git")
-            || raw.starts_with("index ")
-        {
+        let style = if is_file_header_line(raw) {
             theme.diff_header
         } else if raw.starts_with("@@") {
             theme.diff_hunk
@@ -272,47 +348,51 @@ fn render_plain_diff_lines(
         out.push(Line::from(Span::styled(format!("  {expanded}"), style)));
     }
 
-    if total > shown {
-        let hidden = total.saturating_sub(shown);
-        out.push(Line::from(Span::styled(
-            format!("  … +{hidden} more diff line(s) (Ctrl+O to expand)"),
-            theme.dim,
-        )));
-    }
-    out
+    append_truncation_footer(out, total, max_lines, theme)
 }
 
 fn estimate_max_hunk_line(raw_lines: &[&str]) -> usize {
     let mut max_no = 1usize;
     let mut old_ln = 0usize;
     let mut new_ln = 0usize;
+    let mut old_rem = 0usize;
+    let mut new_rem = 0usize;
     for raw in raw_lines {
-        if let Some((o, n)) = parse_hunk_starts(raw) {
+        if let Some((o, o_cnt, n, n_cnt)) = parse_hunk_header(raw) {
             old_ln = o;
             new_ln = n;
-        } else if raw.starts_with('-') && !raw.starts_with("---") {
+            old_rem = o_cnt;
+            new_rem = n_cnt;
+        } else if raw.starts_with("diff --git") {
+            old_rem = 0;
+            new_rem = 0;
+        } else if raw.starts_with('-') && (old_rem > 0 || !is_file_header_line(raw)) {
             old_ln = old_ln.saturating_add(1);
-        } else if raw.starts_with('+') && !raw.starts_with("+++") {
+            old_rem = old_rem.saturating_sub(1);
+        } else if raw.starts_with('+') && (new_rem > 0 || !is_file_header_line(raw)) {
             new_ln = new_ln.saturating_add(1);
+            new_rem = new_rem.saturating_sub(1);
         } else if raw.starts_with(' ') {
             old_ln = old_ln.saturating_add(1);
             new_ln = new_ln.saturating_add(1);
+            old_rem = old_rem.saturating_sub(1);
+            new_rem = new_rem.saturating_sub(1);
         }
         max_no = max_no.max(old_ln).max(new_ln);
     }
     max_no
 }
 
-fn truncate_diff_output(
+fn append_truncation_footer(
     mut lines: Vec<Line<'static>>,
+    total_lines: usize,
     max_lines: Option<usize>,
     theme: &ThemePalette,
 ) -> Vec<Line<'static>> {
-    let total = lines.len();
-    let limit = max_lines.unwrap_or(total);
-    if total > limit {
+    let limit = max_lines.unwrap_or(total_lines);
+    if total_lines > limit {
         lines.truncate(limit);
-        let hidden = total.saturating_sub(limit);
+        let hidden = total_lines.saturating_sub(limit);
         lines.push(Line::from(Span::styled(
             format!("  … +{hidden} more diff line(s) (Ctrl+O to expand)"),
             theme.dim,
@@ -322,6 +402,7 @@ fn truncate_diff_output(
 }
 
 /// 根据 `edit_file` 审批入参生成执行前彩色 Diff 预览（含双栏旧/新行号与 `similar` 词级行内高亮）。
+#[allow(clippy::too_many_lines)]
 pub fn build_edit_preview_diff(
     path: &str,
     old_text: &str,
@@ -335,21 +416,47 @@ pub fn build_edit_preview_diff(
         return Vec::new();
     }
 
+    let mut total_lines = 2usize;
+    for group in &groups {
+        if group.is_empty() {
+            continue;
+        }
+        total_lines = total_lines.saturating_add(1);
+        for op in group {
+            total_lines = total_lines.saturating_add(match *op {
+                similar::DiffOp::Replace {
+                    old_len, new_len, ..
+                } => old_len.saturating_add(new_len),
+                similar::DiffOp::Delete { old_len, .. } => old_len,
+                similar::DiffOp::Insert { new_len, .. } => new_len,
+                similar::DiffOp::Equal { len, .. } => len,
+            });
+        }
+    }
+
+    let limit = max_lines.unwrap_or(total_lines);
     let max_old = old_text.lines().count().max(1);
     let max_new = new_text.lines().count().max(1);
     let gutter_w = max_old.max(max_new).to_string().len().max(2);
 
-    let mut out = Vec::new();
-    out.push(Line::from(Span::styled(
-        format!("  --- {path}"),
-        theme.diff_header,
-    )));
-    out.push(Line::from(Span::styled(
-        format!("  +++ {path}"),
-        theme.diff_header,
-    )));
+    let mut out = Vec::with_capacity(limit.min(total_lines) + 1);
+    if out.len() < limit {
+        out.push(Line::from(Span::styled(
+            format!("  --- {path}"),
+            theme.diff_header,
+        )));
+    }
+    if out.len() < limit {
+        out.push(Line::from(Span::styled(
+            format!("  +++ {path}"),
+            theme.diff_header,
+        )));
+    }
 
-    for group in &groups {
+    'groups: for group in &groups {
+        if out.len() >= limit {
+            break;
+        }
         let Some(first) = group.first() else {
             continue;
         };
@@ -366,6 +473,9 @@ pub fn build_edit_preview_diff(
         )));
 
         for op in group {
+            if out.len() >= limit {
+                break 'groups;
+            }
             match *op {
                 similar::DiffOp::Replace {
                     old_index,
@@ -381,6 +491,7 @@ pub fn build_edit_preview_diff(
                         .iter()
                         .map(|s| s.trim_end_matches(['\r', '\n']))
                         .collect();
+                    let remaining_budget = max_lines.map(|lim| lim.saturating_sub(out.len()));
                     append_paired_diff_block(
                         &old_body,
                         &new_body,
@@ -388,11 +499,15 @@ pub fn build_edit_preview_diff(
                         new_index + 1,
                         gutter_w,
                         theme,
+                        remaining_budget,
                         &mut out,
                     );
                 }
                 _ => {
                     for change in diff.iter_changes(op) {
+                        if out.len() >= limit {
+                            break 'groups;
+                        }
                         let (sign, base_style): (&str, Style) = match change.tag() {
                             ChangeTag::Delete => ("-", theme.diff_del),
                             ChangeTag::Insert => ("+", theme.diff_add),
@@ -415,7 +530,7 @@ pub fn build_edit_preview_diff(
         }
     }
 
-    truncate_diff_output(out, max_lines, theme)
+    append_truncation_footer(out, total_lines, max_lines, theme)
 }
 
 #[cfg(test)]
@@ -501,6 +616,75 @@ mod tests {
                 .iter()
                 .any(|s| s.style == theme.diff_add_inline && s.content.contains("new_user")),
             "expected inline add emphasis: {add_line:?}"
+        );
+    }
+
+    #[test]
+    fn hunk_body_keeps_triple_dashes_and_pluses_as_diff_lines_and_skips_long_word_diff() {
+        let theme = ThemePalette::from_preset(crate::theme::ThemePreset::Truecolor, true);
+        let diff = "\
+--- a/doc.md
++++ b/doc.md
+@@ -1,4 +1,4 @@
+ keep
+----
+--- comment
+-old
++++count
++new
++end
+--- a/second.rs
++++ b/second.rs
+@@ -1,1 +1,1 @@
+-a
++b
+";
+        let lines = render_unified_diff(diff, None, &theme);
+        // Header lines outside hunk keep diff_header style
+        assert_eq!(lines[0].spans[0].style, theme.diff_header);
+        assert_eq!(lines[1].spans[0].style, theme.diff_header);
+
+        // Deleted `----` and `-- comment` inside hunk stay diff_del with accurate line numbers (2, 3)
+        let del_dashes = lines
+            .iter()
+            .find(|l| l.spans.iter().any(|s| s.content.contains("---")) && l.spans.len() > 1)
+            .expect("deleted ---- line rendered with gutter");
+        assert!(del_dashes.spans[0].content.contains('2'));
+        assert_eq!(del_dashes.spans[1].style, theme.diff_del);
+
+        let add_pluses = lines
+            .iter()
+            .find(|l| l.spans.iter().any(|s| s.content.contains("++count")))
+            .expect("added +++count line rendered with gutter");
+        assert!(add_pluses.spans[0].content.contains('2'));
+        assert_eq!(add_pluses.spans[1].style, theme.diff_add);
+
+        // Second file headers after hunk completes are still classified as diff_header
+        let second_hdr = lines
+            .iter()
+            .find(|l| {
+                l.spans
+                    .iter()
+                    .any(|s| s.content.contains("--- a/second.rs"))
+            })
+            .expect("second file header");
+        assert_eq!(second_hdr.spans[0].style, theme.diff_header);
+
+        // Oversized modified lines (> 512 bytes) skip word-level diff and fall back to line style
+        let long_old = "word ".repeat(140);
+        let long_new = format!("{}changed", "word ".repeat(140));
+        let (d_line, a_line) = render_inline_diff_pair(&long_old, &long_new, 1, 1, 2, &theme);
+        assert!(
+            d_line
+                .spans
+                .iter()
+                .all(|s| s.style != theme.diff_del_inline)
+        );
+        assert!(
+            a_line
+                .spans
+                .iter()
+                .all(|s| s.style != theme.diff_add_inline)
         );
     }
 }

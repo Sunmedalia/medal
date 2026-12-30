@@ -108,6 +108,7 @@ pub fn parse_color_spec(raw: &str) -> Option<Color> {
     let trimmed = raw.trim();
     if let Some(hex) = trimmed.strip_prefix('#')
         && hex.len() == 6
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
     {
         let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
         let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
@@ -775,6 +776,40 @@ impl ThemePalette {
         }
     }
 
+    /// 计算涵盖色彩能力、主题预设与全部自定义覆写色的稳定缓存指纹（供渲染缓存失效判定）。
+    pub fn cache_key(&self) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325_u64;
+        fnv_mix_u8(&mut h, u8::from(self.use_color));
+        fnv_mix_u8(&mut h, u8::from(self.is_light));
+        fnv_mix_u8(&mut h, u8::from(self.truecolor));
+        let preset_tag = match self.preset {
+            ThemePreset::Auto => 0,
+            ThemePreset::Dark => 1,
+            ThemePreset::Light => 2,
+            ThemePreset::HighContrast => 3,
+            ThemePreset::Truecolor => 4,
+        };
+        fnv_mix_u8(&mut h, preset_tag);
+        for style in [
+            self.brand,
+            self.accent,
+            self.normal,
+            self.dim,
+            self.success,
+            self.warn,
+            self.error,
+            self.thinking,
+            self.heading_1,
+            self.code_inline,
+            self.table_header,
+            self.diff_add,
+            self.diff_del,
+        ] {
+            fnv_mix_style(&mut h, style);
+        }
+        h
+    }
+
     /// 返回指定 [`PolicyMode`] 在状态栏中的徽标文本与对应语义样式。
     pub fn policy_badge(&self, mode: PolicyMode) -> (&'static str, Style) {
         if mode == PolicyMode::Standard {
@@ -793,6 +828,55 @@ impl ThemePalette {
         } else {
             ("custom", self.dim)
         }
+    }
+}
+
+fn fnv_mix_u8(hash: &mut u64, byte: u8) {
+    *hash ^= u64::from(byte);
+    *hash = hash.wrapping_mul(0x0100_0000_01b3);
+}
+
+fn fnv_mix_color(hash: &mut u64, color: Option<Color>) {
+    match color {
+        None => fnv_mix_u8(hash, 0),
+        Some(Color::Reset) => fnv_mix_u8(hash, 1),
+        Some(Color::Black) => fnv_mix_u8(hash, 2),
+        Some(Color::Red) => fnv_mix_u8(hash, 3),
+        Some(Color::Green) => fnv_mix_u8(hash, 4),
+        Some(Color::Yellow) => fnv_mix_u8(hash, 5),
+        Some(Color::Blue) => fnv_mix_u8(hash, 6),
+        Some(Color::Magenta) => fnv_mix_u8(hash, 7),
+        Some(Color::Cyan) => fnv_mix_u8(hash, 8),
+        Some(Color::Gray) => fnv_mix_u8(hash, 9),
+        Some(Color::DarkGray) => fnv_mix_u8(hash, 10),
+        Some(Color::LightRed) => fnv_mix_u8(hash, 11),
+        Some(Color::LightGreen) => fnv_mix_u8(hash, 12),
+        Some(Color::LightYellow) => fnv_mix_u8(hash, 13),
+        Some(Color::LightBlue) => fnv_mix_u8(hash, 14),
+        Some(Color::LightMagenta) => fnv_mix_u8(hash, 15),
+        Some(Color::LightCyan) => fnv_mix_u8(hash, 16),
+        Some(Color::White) => fnv_mix_u8(hash, 17),
+        Some(Color::Indexed(idx)) => {
+            fnv_mix_u8(hash, 18);
+            fnv_mix_u8(hash, idx);
+        }
+        Some(Color::Rgb(r, g, b)) => {
+            fnv_mix_u8(hash, 19);
+            fnv_mix_u8(hash, r);
+            fnv_mix_u8(hash, g);
+            fnv_mix_u8(hash, b);
+        }
+    }
+}
+
+fn fnv_mix_style(hash: &mut u64, style: Style) {
+    fnv_mix_color(hash, style.fg);
+    fnv_mix_color(hash, style.bg);
+    for byte in style.add_modifier.bits().to_le_bytes() {
+        fnv_mix_u8(hash, byte);
+    }
+    for byte in style.sub_modifier.bits().to_le_bytes() {
+        fnv_mix_u8(hash, byte);
     }
 }
 
@@ -843,5 +927,23 @@ mod tests {
         let palette = ThemePalette::from_config(&cfg, true);
         assert_eq!(palette.accent.fg, Some(Color::Rgb(0xff, 0x88, 0x00)));
         assert_eq!(palette.error.fg, Some(Color::LightRed));
+
+        let dark = ThemePalette::from_preset(ThemePreset::Dark, true);
+        let tc = ThemePalette::from_preset(ThemePreset::Truecolor, true);
+        let hc = ThemePalette::from_preset(ThemePreset::HighContrast, true);
+        assert_ne!(dark.cache_key(), palette.cache_key());
+        assert_ne!(dark.cache_key(), tc.cache_key());
+        assert_ne!(dark.cache_key(), hc.cache_key());
+    }
+
+    #[test]
+    fn parse_color_spec_rejects_multibyte_six_byte_hex_without_panicking() {
+        assert_eq!(parse_color_spec("#你好"), None);
+        assert_eq!(parse_color_spec("#a中bc"), None);
+        assert_eq!(parse_color_spec("#zzzzzz"), None);
+        assert_eq!(
+            parse_color_spec("#ff8800"),
+            Some(Color::Rgb(0xff, 0x88, 0x00))
+        );
     }
 }

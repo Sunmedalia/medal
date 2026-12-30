@@ -1419,12 +1419,11 @@ impl TuiState {
         }
         if ctrl && key.code == KeyCode::Char('g') {
             return vec![TuiAction::OpenExternalEditor {
-                initial_text: self.composer.text().to_owned(),
+                initial_text: self.composer.expanded_text(),
             }];
         }
         if ctrl && key.code == KeyCode::Char('y') {
             if let Some(reply) = self.last_assistant_reply() {
-                self.push_notice("copied last assistant reply", false, width);
                 return vec![TuiAction::CopyToClipboard {
                     text: reply,
                     label: "last assistant reply".to_owned(),
@@ -1498,7 +1497,7 @@ impl TuiState {
             return self.handle_enter_key(alt, shift, width);
         }
 
-        let inner_w = width.saturating_sub(6).max(8);
+        let inner_w = ComposerState::inner_width_for(width);
         if self.composer.handle_edit_key(key, inner_w) {
             self.refresh_autocomplete();
         }
@@ -1731,7 +1730,7 @@ impl TuiState {
                 turn_id,
                 call_id,
                 request,
-            } => self.on_user_question_requested(turn_id, call_id, request, &mut actions),
+            } => self.on_user_question_requested(turn_id, call_id, request, width, &mut actions),
             AgentEvent::TodoListUpdated { items } => {
                 self.todos = items;
             }
@@ -1893,8 +1892,13 @@ impl TuiState {
         turn_id: TurnId,
         call_id: ToolCallId,
         request: UserQuestionRequest,
+        width: u16,
         actions: &mut Vec<TuiAction>,
     ) {
+        self.flush_pending_thinking(width);
+        self.flush_pending_markdown(width);
+        let cid = call_id.to_string();
+        self.turn.streaming_tool_calls.retain(|c| c.call_id != cid);
         let pending = PendingUserQuestion {
             turn_id,
             call_id,
@@ -2081,6 +2085,8 @@ impl TuiState {
             } => {
                 self.compacting = false;
                 if !recoverable {
+                    self.flush_pending_thinking(width);
+                    self.flush_pending_markdown(width);
                     self.turn_pending = false;
                     self.turn.turn_id = None;
                     self.turn.streaming_tool_calls.clear();
@@ -2896,7 +2902,8 @@ impl TuiState {
         self.refresh_autocomplete();
     }
 
-    fn refresh_autocomplete(&mut self) {
+    /// 根据当前输入框文本与光标位置重新计算自动补全候选（外部更新输入框文本后应调用）。
+    pub fn refresh_autocomplete(&mut self) {
         self.autocomplete.navigated = false;
         if self.composer.is_reverse_searching() {
             self.autocomplete.clear();
@@ -3045,6 +3052,9 @@ impl TuiState {
     }
 
     fn push_transcript_and_scrollback(&mut self, entry: TranscriptEntry, width: u16) {
+        if let Some(w) = self.pending_md_flush_width.take() {
+            self.flush_streaming_markdown_scrollback(w);
+        }
         if self.emits_inline_scrollback() {
             let opts = self.md_opts();
             let lines = render_entry_compact_with_opts(
@@ -5289,9 +5299,14 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_g_emits_open_external_editor_and_bg_jobs_update_state() {
+    fn ctrl_g_emits_expanded_paste_and_ctrl_y_does_not_emit_duplicate_notice() {
         let mut st = test_state();
-        st.composer.set_text("draft prompt");
+        let _ = st.take_pending_scrollback();
+        let big = (1..=8)
+            .map(|i| format!("draft line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        st.composer.handle_paste(&big);
         let acts = st.handle_key(
             KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
             80,
@@ -5299,9 +5314,27 @@ mod tests {
         );
         assert_eq!(
             acts,
-            vec![TuiAction::OpenExternalEditor {
-                initial_text: "draft prompt".to_owned(),
+            vec![TuiAction::OpenExternalEditor { initial_text: big }]
+        );
+
+        st.transcript.push(TranscriptEntry::AssistantMarkdown {
+            markdown: "Assistant reply".to_owned(),
+        });
+        let copy_acts = st.handle_key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+            80,
+            24,
+        );
+        assert_eq!(
+            copy_acts,
+            vec![TuiAction::CopyToClipboard {
+                text: "Assistant reply".to_owned(),
+                label: "last assistant reply".to_owned(),
             }]
+        );
+        assert!(
+            st.take_pending_scrollback().is_empty(),
+            "Ctrl+Y should let tui_bridge emit the single accurate clipboard notice"
         );
 
         st.apply_tui_event(
@@ -5313,5 +5346,141 @@ mod tests {
         );
         assert_eq!(st.bg_job_count, 2);
         assert_eq!(st.bg_jobs_summary.as_deref(), Some("2 bg shells"));
+    }
+
+    #[test]
+    fn deferred_markdown_flushes_in_order_before_notices_fatal_errors_and_user_questions() {
+        // 1. Scrollback ordering: completed markdown paragraph flushes before subsequent notice in same batch
+        let mut st = test_state();
+        let _ = st.take_pending_scrollback();
+        let tid = TurnId::new();
+        st.apply_agent_batch(
+            [
+                AgentEvent::TurnStarted { turn_id: tid },
+                AgentEvent::ModelTextDelta {
+                    turn_id: tid,
+                    delta: "First paragraph before prune.\n\n".to_owned(),
+                },
+                AgentEvent::ContextPruned {
+                    pruned_count: 1,
+                    saved_bytes: 2048,
+                    covers_up_to: EntryId::new(),
+                },
+            ],
+            80,
+        );
+        let lines: Vec<String> = st
+            .take_pending_scrollback()
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect();
+        let md_pos = lines
+            .iter()
+            .position(|l| l.contains("First paragraph before prune."))
+            .expect("markdown paragraph emitted");
+        let notice_pos = lines
+            .iter()
+            .position(|l| l.contains("pruned 1 stale"))
+            .expect("prune notice emitted");
+        assert!(
+            md_pos < notice_pos,
+            "markdown must precede later notice in scrollback: {lines:#?}"
+        );
+    }
+
+    #[test]
+    fn fatal_error_and_user_question_flush_pending_thinking_and_markdown() {
+        // 1. Fatal error flushes pending thinking & partial markdown before resetting turn
+        let mut st_err = test_state();
+        let _ = st_err.take_pending_scrollback();
+        let tid2 = TurnId::new();
+        st_err.apply_agent_event(AgentEvent::TurnStarted { turn_id: tid2 }, 80);
+        st_err.apply_agent_event(
+            AgentEvent::ModelThinkingDelta {
+                turn_id: tid2,
+                delta: "reasoning before crash".to_owned(),
+            },
+            80,
+        );
+        st_err.apply_agent_event(
+            AgentEvent::ModelTextDelta {
+                turn_id: tid2,
+                delta: "partial answer before fatal error".to_owned(),
+            },
+            80,
+        );
+        st_err.apply_agent_event(
+            AgentEvent::Error {
+                turn_id: Some(tid2),
+                code: medal_protocol::ErrorCode::Provider,
+                message: "upstream disconnected".to_owned(),
+                recoverable: false,
+            },
+            80,
+        );
+        assert!(st_err.transcript.entries().iter().any(|e| matches!(
+            e,
+            TranscriptEntry::Thinking { text, .. } if text.contains("reasoning before crash")
+        )));
+        assert!(st_err.transcript.entries().iter().any(|e| matches!(
+            e,
+            TranscriptEntry::AssistantMarkdown { markdown } if markdown.contains("partial answer before fatal error")
+        )));
+        let err_lines: Vec<String> = st_err
+            .take_pending_scrollback()
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect();
+        let ans_pos = err_lines
+            .iter()
+            .position(|l| l.contains("partial answer before fatal error"))
+            .expect("partial answer flushed to scrollback");
+        let err_pos = err_lines
+            .iter()
+            .position(|l| l.contains("upstream disconnected"))
+            .expect("error notice emitted");
+        assert!(ans_pos < err_pos);
+
+        // 3. UserQuestionRequested flushes pending thinking & markdown before opening modal
+        let mut st_q = test_state();
+        let _ = st_q.take_pending_scrollback();
+        let tid3 = TurnId::new();
+        st_q.apply_agent_event(AgentEvent::TurnStarted { turn_id: tid3 }, 80);
+        st_q.apply_agent_event(
+            AgentEvent::ModelThinkingDelta {
+                turn_id: tid3,
+                delta: "need clarification".to_owned(),
+            },
+            80,
+        );
+        st_q.apply_agent_event(
+            AgentEvent::ModelTextDelta {
+                turn_id: tid3,
+                delta: "Let me ask a quick question.".to_owned(),
+            },
+            80,
+        );
+        st_q.apply_agent_event(
+            AgentEvent::UserQuestionRequested {
+                turn_id: tid3,
+                call_id: ToolCallId::new("ask-1").unwrap(),
+                request: UserQuestionRequest {
+                    question: "Proceed?".to_owned(),
+                    options: Vec::new(),
+                    multi_select: false,
+                    allow_freeform: true,
+                },
+            },
+            80,
+        );
+        assert!(matches!(st_q.overlay, Some(ActiveOverlay::UserQuestion(_))));
+        assert!(st_q.transcript.entries().iter().any(|e| matches!(
+            e,
+            TranscriptEntry::Thinking { text, .. } if text.contains("need clarification")
+        )));
+        assert!(st_q.transcript.entries().iter().any(|e| matches!(
+            e,
+            TranscriptEntry::AssistantMarkdown { markdown } if markdown.contains("Let me ask a quick question.")
+        )));
     }
 }

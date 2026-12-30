@@ -96,6 +96,7 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
             cli.command,
             Some(CliCommand::Doctor | CliCommand::Sandbox { .. } | CliCommand::Update { .. })
         );
+    let explicit_cli_trust_project_config = cli.trust_project_config;
     let LoadedConfigLayers {
         global_cfg,
         project_cfg,
@@ -134,6 +135,7 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
         use_color,
     )
     .await?;
+    resolved.explicit_cli_trust_project_config = explicit_cli_trust_project_config;
 
     match cli.command.take() {
         Some(CliCommand::Models { action }) => {
@@ -265,13 +267,19 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
             instructions,
         }) => {
             resolved.policy_mode = PolicyMode::Plan;
-            let review_prompt = prepare_review_prompt(
-                &resolved.workspace_root,
-                uncommitted,
-                base.as_deref(),
-                commit.as_deref(),
-                &instructions.join(" "),
-            )?;
+            let ws = resolved.workspace_root.clone();
+            let extra_joined = instructions.join(" ");
+            let review_prompt = tokio::task::spawn_blocking(move || {
+                prepare_review_prompt(
+                    &ws,
+                    uncommitted,
+                    base.as_deref(),
+                    commit.as_deref(),
+                    &extra_joined,
+                )
+            })
+            .await
+            .map_err(|err| CliError::Config(format!("review task failed: {err}")))??;
             let fork_id = resolve_initial_fork(&resolved, resume_id, cli.fork.as_deref()).await?;
             let wiring_opts = make_wiring_options(
                 false,
@@ -656,7 +664,7 @@ async fn handle_resume_subcommand(
             resume_cli.model = Some(m.to_owned());
         }
     }
-    let (resumed_cfg, resumed_catalog) = resolve_with_gateway(
+    let (mut resumed_cfg, resumed_catalog) = resolve_with_gateway(
         &resume_cli,
         global_cfg.cloned(),
         project_cfg.cloned(),
@@ -664,6 +672,7 @@ async fn handle_resume_subcommand(
         resolved.use_color,
     )
     .await?;
+    resumed_cfg.explicit_cli_trust_project_config = resolved.explicit_cli_trust_project_config;
     let fork_id = resolve_initial_fork(&resumed_cfg, Some(target_id), cli.fork.as_deref()).await?;
 
     let wiring_opts = make_wiring_options(

@@ -24,7 +24,8 @@ use medal_core::{CommandOutput, CommandSpec, ExecutionSandbox, PathAccess, Sandb
 use tokio_util::sync::CancellationToken;
 
 use crate::env::{
-    SandboxEnvPolicy, canonicalize_or_parent, default_denied_read_paths, resolve_git_worktree_info,
+    PROTECTED_GIT_SUBPATH_RELS, SandboxEnvPolicy, canonicalize_or_parent,
+    default_denied_read_paths, expand_protected_path, is_symlink, resolve_git_worktree_info,
 };
 use crate::path_guard::WorkspacePathGuard;
 use crate::process::ResourceLimits;
@@ -132,6 +133,8 @@ pub struct BubblewrapConfig {
     pub read_only_workspace: bool,
     /// 是否使用隔离的 `--size <tmpfs_size_bytes> --tmpfs /tmp` 替代宿主 `/tmp` 绑定挂载（默认 `true`）。
     pub isolate_tmp: bool,
+    /// 当前 `bwrap` 二进制是否支持 `--size` 选项（`bwrap >= 0.7.0`；默认 `true`，在 [`BubblewrapSandbox::new`] 中自动探测降级）。
+    pub supports_tmpfs_size: bool,
     /// 隔离 `/tmp` tmpfs 的字节大小上限（默认 256 MiB）。
     pub tmpfs_size_bytes: u64,
     /// 敏感目录 `--tmpfs` 遮蔽的字节大小上限（默认 64 KiB）。
@@ -174,6 +177,7 @@ impl Default for BubblewrapConfig {
             bwrap_path: PathBuf::from("bwrap"),
             read_only_workspace: false,
             isolate_tmp: true,
+            supports_tmpfs_size: true,
             tmpfs_size_bytes: DEFAULT_TMPFS_SIZE_BYTES,
             mask_tmpfs_size_bytes: DEFAULT_MASK_TMPFS_SIZE_BYTES,
             extra_writable_paths: Vec::new(),
@@ -248,71 +252,128 @@ impl BubblewrapSandbox {
             .with_read_only_roots(config.extra_read_only_paths.clone());
         let canon_ws = guard.canonical_root().to_path_buf();
 
+        // 自动探测旧版 bwrap（如 Ubuntu 22.04 的 bwrap 0.6.1，无 `--size` 选项），
+        // 避免所有命令因 `Unknown option --size` 失败。
+        if config.supports_tmpfs_size
+            && probe_bwrap_tmpfs_size_support(&config.bwrap_path) == Some(false)
+        {
+            tracing::warn!(
+                bwrap = %config.bwrap_path.display(),
+                "detected bubblewrap < 0.7.0 without --size support; omitting --size on --tmpfs mounts (consider running `medal sandbox install` for a newer medal-bwrap)"
+            );
+            config.supports_tmpfs_size = false;
+        }
+
         config.extra_writable_paths = if config.read_only_workspace {
             Vec::new()
         } else {
-            config
-                .extra_writable_paths
-                .into_iter()
-                .map(|p| canonicalize_or_parent(&p))
-                .collect()
+            let mut deduped = Vec::new();
+            for p in config.extra_writable_paths {
+                let resolved = canonicalize_or_parent(&p);
+                if !deduped.contains(&resolved) {
+                    deduped.push(resolved);
+                }
+            }
+            deduped
         };
 
         let dot_git = canon_ws.join(".git");
-        let resolved_subpaths: Vec<PathBuf> = config
-            .protected_read_only_subpaths
-            .into_iter()
-            .map(|p| {
-                let joined = if p.is_absolute() { p } else { canon_ws.join(p) };
-                canonicalize_or_parent(&joined)
-            })
-            .collect();
-        let whole_git_protected = resolved_subpaths.iter().any(|p| p == &dot_git);
-        let partial_git_protected = resolved_subpaths
-            .iter()
-            .any(|p| p.starts_with(&dot_git) && p != &dot_git);
-        config.protected_read_only_subpaths = resolved_subpaths;
+        let dot_git_is_symlink = is_symlink(&dot_git);
 
-        config.protected_mountpoint_pins = config
-            .protected_mountpoint_pins
-            .into_iter()
-            .map(|p| {
-                let joined = if p.is_absolute() { p } else { canon_ws.join(p) };
-                canonicalize_or_parent(&joined)
-            })
-            .collect();
-        // 当仅保护 `.git` 子路径（`allow_git_write = true`）且 `.git` 是目录时，
-        // 自动将 `.git` 加入挂载点固定清单，防止 `mv .git .git_bak` 绕过 `.git/hooks` 只读挂载。
-        if partial_git_protected
-            && !whole_git_protected
-            && !config.protected_mountpoint_pins.contains(&dot_git)
-        {
-            config.protected_mountpoint_pins.push(dot_git.clone());
+        let mut expanded_subpaths = Vec::new();
+        for p in config.protected_read_only_subpaths {
+            for path in expand_protected_path(&canon_ws, p) {
+                if !expanded_subpaths.contains(&path) {
+                    expanded_subpaths.push(path);
+                }
+            }
         }
 
-        // 处理 Git worktree / submodule 的 `.git` 普通文件：
-        // 1. 始终将 `.git` 文件本身加入只读保护，禁止篡改 `gitdir:` 指向；
-        // 2. 同步保护 `gitdir` 与关联 `commondir`（完整只读或 hooks/config 只读 + 挂载点固定）。
-        if let Some(wt) = resolve_git_worktree_info(&canon_ws) {
-            if !config
-                .protected_read_only_subpaths
-                .contains(&wt.dot_git_file)
+        let whole_git_protected =
+            dot_git_is_symlink || expanded_subpaths.iter().any(|p| p == &dot_git);
+        let partial_git_protected = !dot_git_is_symlink
+            && expanded_subpaths
+                .iter()
+                .any(|p| p.starts_with(&dot_git) && p != &dot_git);
+
+        // 若 `.git` 本身是符号链接，一律 fail-closed 保护未解引用 `.git` 与规范化目标，绝不放行局部写入。
+        if dot_git_is_symlink {
+            for path in expand_protected_path(&canon_ws, PathBuf::from(".git")) {
+                if !expanded_subpaths.contains(&path) {
+                    expanded_subpaths.push(path);
+                }
+            }
+        }
+        config.protected_read_only_subpaths = expanded_subpaths;
+
+        let mut pins = Vec::new();
+        if !config.read_only_workspace {
+            for p in config.protected_mountpoint_pins {
+                let joined = if p.is_absolute() { p } else { canon_ws.join(p) };
+                let resolved = canonicalize_or_parent(&joined);
+                // 安全不变量：mountpoint pin 使用 `--bind`（可写挂载），严禁对工作区与额外可写目录之外的外部路径建 pin！
+                let within_writable = is_strictly_within_any_writable(
+                    &resolved,
+                    &canon_ws,
+                    &config.extra_writable_paths,
+                    config.isolate_tmp,
+                );
+                if within_writable
+                    && !(dot_git_is_symlink && (joined == dot_git || resolved == dot_git))
+                    && !pins.contains(&resolved)
+                {
+                    pins.push(resolved);
+                }
+            }
+            // 当仅保护 `.git` 子路径（`allow_git_write = true`）且 `.git` 不是符号链接时，
+            // 自动将 `.git` 加入挂载点固定清单，防止 `mv .git .git_bak` 绕过 `.git/hooks` 只读挂载。
+            if partial_git_protected
+                && !whole_git_protected
+                && !dot_git_is_symlink
+                && !pins.contains(&dot_git)
             {
-                config.protected_read_only_subpaths.push(wt.dot_git_file);
+                pins.push(dot_git.clone());
+            }
+        }
+        config.protected_mountpoint_pins = pins;
+
+        // 处理 Git worktree / submodule 的 `.git` 普通文件：
+        // 1. 始终将 `.git` 文件本身（含未解引用与规范路径）加入只读保护，禁止篡改 `gitdir:` 指向；
+        // 2. 位于工作区之外的 `gitdir` 与 `commondir` 必须始终保持整目录只读（绝不加入
+        //    `protected_mountpoint_pins`，防止 `--bind` 意外授予工作区外写权限！）；
+        // 3. 仅当 `git_target` 位于工作区内部且 `allow_git_write = true` 时才按子路径只读 + pin。
+        if let Some(wt) = resolve_git_worktree_info(&canon_ws) {
+            for dot_git_variant in [dot_git.clone(), wt.dot_git_file] {
+                if !config
+                    .protected_read_only_subpaths
+                    .contains(&dot_git_variant)
+                {
+                    config.protected_read_only_subpaths.push(dot_git_variant);
+                }
             }
             for git_target in std::iter::once(wt.gitdir).chain(wt.commondir) {
-                if whole_git_protected || !partial_git_protected {
-                    if !config.protected_read_only_subpaths.contains(&git_target) {
-                        config.protected_read_only_subpaths.push(git_target);
+                let is_external = !git_target.starts_with(&canon_ws);
+                if is_external
+                    || whole_git_protected
+                    || !partial_git_protected
+                    || is_symlink(&git_target)
+                {
+                    for path in expand_protected_path(&canon_ws, git_target) {
+                        if !config.protected_read_only_subpaths.contains(&path) {
+                            config.protected_read_only_subpaths.push(path);
+                        }
                     }
                 } else {
-                    if !config.protected_mountpoint_pins.contains(&git_target) {
+                    if !config.read_only_workspace
+                        && !config.protected_mountpoint_pins.contains(&git_target)
+                    {
                         config.protected_mountpoint_pins.push(git_target.clone());
                     }
-                    for rel in ["hooks", "config", "config.worktree", "info/attributes"] {
-                        let sub = canonicalize_or_parent(&git_target.join(rel));
-                        if !config.protected_read_only_subpaths.contains(&sub) {
-                            config.protected_read_only_subpaths.push(sub);
+                    for rel in PROTECTED_GIT_SUBPATH_RELS {
+                        for sub in expand_protected_path(&canon_ws, git_target.join(rel)) {
+                            if !config.protected_read_only_subpaths.contains(&sub) {
+                                config.protected_read_only_subpaths.push(sub);
+                            }
                         }
                     }
                 }
@@ -516,6 +577,57 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+/// 纯函数：解析 `bwrap --version` 输出，判断是否支持 `--size`（Bubblewrap >= 0.7.0）。
+pub fn bwrap_version_supports_tmpfs_size(version_output: &str) -> Option<bool> {
+    for token in version_output.split_whitespace() {
+        let trimmed = token.trim_start_matches('v');
+        let mut parts = trimmed.split('.');
+        let major_str = parts.next()?;
+        let Some(minor_raw) = parts.next() else {
+            continue;
+        };
+        let minor_str: String = minor_raw.chars().take_while(char::is_ascii_digit).collect();
+        if major_str.is_empty() || minor_str.is_empty() {
+            continue;
+        }
+        if let (Ok(major), Ok(minor)) = (major_str.parse::<u32>(), minor_str.parse::<u32>()) {
+            return Some((major, minor) >= (0, 7));
+        }
+    }
+    None
+}
+
+/// 探测指定 `bwrap` 二进制是否支持 `--size` 选项（先解析 `--version`，无法解析时回退检查 `--help`）。
+pub(crate) fn probe_bwrap_tmpfs_size_support(bwrap_path: &Path) -> Option<bool> {
+    let version_out = std::process::Command::new(bwrap_path)
+        .arg("--version")
+        .output()
+        .ok()?;
+    if version_out.status.success() {
+        let stdout = String::from_utf8_lossy(&version_out.stdout);
+        if let Some(supported) = bwrap_version_supports_tmpfs_size(&stdout) {
+            return Some(supported);
+        }
+        let stderr = String::from_utf8_lossy(&version_out.stderr);
+        if let Some(supported) = bwrap_version_supports_tmpfs_size(&stderr) {
+            return Some(supported);
+        }
+    }
+    let help_out = std::process::Command::new(bwrap_path)
+        .arg("--help")
+        .output()
+        .ok()?;
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&help_out.stdout),
+        String::from_utf8_lossy(&help_out.stderr)
+    );
+    if combined.trim().is_empty() {
+        return None;
+    }
+    Some(combined.contains("--size"))
+}
+
 /// 探测已解析的 Bubblewrap 二进制版本与命名空间运行健康状态。
 pub fn probe_bwrap_health(resolved: &ResolvedBwrap) -> BwrapHealth {
     #[cfg(target_os = "linux")]
@@ -537,35 +649,71 @@ pub fn probe_bwrap_health(resolved: &ResolvedBwrap) -> BwrapHealth {
             std::fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
                 .is_ok_and(|raw| raw.trim() == "1");
 
-        let mut cmd = std::process::Command::new(&resolved.path);
-        cmd.args([
-            "--ro-bind",
-            "/",
-            "/",
-            "--dev",
-            "/dev",
-            "--unshare-pid",
-            "--proc",
-            "/proc",
-            "--unshare-ipc",
-            "--unshare-uts",
-            "--cap-drop",
-            "ALL",
-            "--die-with-parent",
-            "--new-session",
-            "--",
-            "/bin/sh",
-            "-c",
-            "true",
-        ]);
-        match cmd.output() {
-            Ok(out) => classify_bwrap_probe_output(
-                resolved,
-                version,
-                out.status.success(),
-                &String::from_utf8_lossy(&out.stderr),
-                apparmor_restricted,
-            ),
+        let try_size = version
+            .as_deref()
+            .and_then(bwrap_version_supports_tmpfs_size)
+            .unwrap_or(true);
+
+        let run_probe = |with_size: bool| {
+            let mut cmd = std::process::Command::new(&resolved.path);
+            cmd.args(["--ro-bind", "/", "/", "--dev", "/dev"]);
+            if with_size {
+                cmd.args(["--size", "65536", "--tmpfs", "/tmp"]);
+            } else {
+                cmd.args(["--tmpfs", "/tmp"]);
+            }
+            cmd.args([
+                "--unshare-pid",
+                "--proc",
+                "/proc",
+                "--unshare-ipc",
+                "--unshare-uts",
+                "--cap-drop",
+                "ALL",
+                "--die-with-parent",
+                "--new-session",
+                "--",
+                "/bin/sh",
+                "-c",
+                "true",
+            ]);
+            cmd.output()
+        };
+
+        match run_probe(try_size) {
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+                if try_size
+                    && !out.status.success()
+                    && stderr.to_ascii_lowercase().contains("unknown option")
+                    && stderr.contains("--size")
+                {
+                    match run_probe(false) {
+                        Ok(retry_out) => classify_bwrap_probe_output(
+                            resolved,
+                            version,
+                            retry_out.status.success(),
+                            &String::from_utf8_lossy(&retry_out.stderr),
+                            apparmor_restricted,
+                        ),
+                        Err(err) => BwrapHealth::ExecutionFailed {
+                            resolved: resolved.clone(),
+                            detail: format!(
+                                "failed to invoke '{}': {err}",
+                                resolved.path.display()
+                            ),
+                        },
+                    }
+                } else {
+                    classify_bwrap_probe_output(
+                        resolved,
+                        version,
+                        out.status.success(),
+                        &stderr,
+                        apparmor_restricted,
+                    )
+                }
+            }
             Err(err) => BwrapHealth::ExecutionFailed {
                 resolved: resolved.clone(),
                 detail: format!("failed to invoke '{}': {err}", resolved.path.display()),
@@ -722,12 +870,13 @@ pub fn build_bwrap_args_with_hardening(
     // 隔离 `/tmp` tmpfs 置于工作区与 `spill_dir` 之前，使位于 `/tmp` 下的工作区或只读 spill_dir 仍可叠加可见，
     // 同时彻底隐藏宿主机 `/tmp` 中的其他文件。
     if config.isolate_tmp {
-        args.extend([
-            OsString::from("--size"),
-            OsString::from(config.tmpfs_size_bytes.to_string()),
-            OsString::from("--tmpfs"),
-            OsString::from("/tmp"),
-        ]);
+        if config.supports_tmpfs_size {
+            args.extend([
+                OsString::from("--size"),
+                OsString::from(config.tmpfs_size_bytes.to_string()),
+            ]);
+        }
+        args.extend([OsString::from("--tmpfs"), OsString::from("/tmp")]);
     }
 
     let ws_mount_flag = if config.read_only_workspace {
@@ -750,12 +899,52 @@ pub fn build_bwrap_args_with_hardening(
             args.extend([OsString::from("--bind"), os.clone(), os]);
         }
 
-        // 在只读子路径叠加之前先固定独立挂载点（如 `.git`），Linux VFS 对挂载点执行 rename 会返回 EBUSY，
-        // 封堵 `allow_git_write = true` 下的 `mv .git .git_bak` 绕过。
+        // 在只读子路径叠加之前固定所有位于可写根目录内的父级挂载点（由浅入深排序）：
+        // 1. 仅允许严格位于工作区或 extra_writable 内的路径作为 pin，绝不把外部只读路径升级为可写 `--bind`；
+        // 2. 自动为每个受保护子路径（如 `.git/hooks`、`.git/info` 或更深层目录）固定所有可写祖先目录，
+        //    确保 Linux VFS 对中间父目录执行 `rename` 返回 EBUSY，封堵重命名绕过。
+        let mut effective_pins: Vec<PathBuf> = Vec::new();
         for pin in &config.protected_mountpoint_pins {
-            if protected_read_only.contains(pin) {
-                continue;
+            if is_strictly_within_any_writable(
+                pin,
+                workspace_root,
+                extra_writable,
+                config.isolate_tmp,
+            ) && !protected_read_only.contains(pin)
+                && !effective_pins.contains(pin)
+            {
+                effective_pins.push(pin.clone());
             }
+        }
+        for ro_path in protected_read_only {
+            let mut ancestor = ro_path.parent();
+            while let Some(parent) = ancestor {
+                if is_strictly_within_any_writable(
+                    parent,
+                    workspace_root,
+                    extra_writable,
+                    config.isolate_tmp,
+                ) {
+                    let parent_buf = parent.to_path_buf();
+                    if !protected_read_only.contains(&parent_buf)
+                        && !effective_pins.contains(&parent_buf)
+                    {
+                        effective_pins.push(parent_buf);
+                    }
+                    ancestor = parent.parent();
+                } else {
+                    break;
+                }
+            }
+        }
+        effective_pins.sort_by(|a, b| {
+            a.components()
+                .count()
+                .cmp(&b.components().count())
+                .then_with(|| a.cmp(b))
+        });
+
+        for pin in effective_pins {
             let os = pin.as_os_str().to_os_string();
             args.extend([OsString::from("--bind"), os.clone(), os]);
         }
@@ -766,15 +955,13 @@ pub fn build_bwrap_args_with_hardening(
         args.extend([OsString::from("--ro-bind"), os.clone(), os]);
     }
 
-    // 敏感凭据与宿主运行时目录遮蔽放在所有读写/只读挂载之后，且全部携带 `--size` 内存限额。
+    // 敏感凭据与宿主运行时目录遮蔽放在所有读写/只读挂载之后，支持 `--size` 时附加内存限额。
     let mask_size_str = config.mask_tmpfs_size_bytes.to_string();
     for dir in denied_read_dirs {
-        args.extend([
-            OsString::from("--size"),
-            OsString::from(&mask_size_str),
-            OsString::from("--tmpfs"),
-            dir.as_os_str().to_os_string(),
-        ]);
+        if config.supports_tmpfs_size {
+            args.extend([OsString::from("--size"), OsString::from(&mask_size_str)]);
+        }
+        args.extend([OsString::from("--tmpfs"), dir.as_os_str().to_os_string()]);
     }
     for file in denied_read_files {
         args.extend([
@@ -874,17 +1061,48 @@ impl ExecutionSandbox for BubblewrapSandbox {
     }
 }
 
-#[cfg(target_os = "linux")]
+fn is_strictly_within_any_writable(
+    path: &Path,
+    workspace_root: &Path,
+    extra_writable: &[PathBuf],
+    isolate_tmp: bool,
+) -> bool {
+    if path.starts_with(workspace_root) && path != workspace_root {
+        return true;
+    }
+    extra_writable.iter().any(|root| {
+        if isolate_tmp && root == Path::new("/tmp") {
+            return false;
+        }
+        path.starts_with(root) && path != root
+    })
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug)]
+struct PreparedBwrapMounts {
+    existing_extra: Vec<PathBuf>,
+    existing_protected: Vec<PathBuf>,
+    effective_cfg: BubblewrapConfig,
+}
+
+#[cfg(any(target_os = "linux", test))]
 impl BubblewrapSandbox {
-    fn build_bwrap_command(
-        &self,
-        spec: &CommandSpec,
-    ) -> Result<tokio::process::Command, SandboxError> {
-        let safe_cwd = self.guard.validate(&spec.cwd, PathAccess::Read)?;
-        let allow_network = self
-            .config
-            .allow_network_override
-            .unwrap_or(spec.allow_network);
+    #[allow(clippy::too_many_lines)]
+    fn prepare_bwrap_mounts(&self) -> Result<PreparedBwrapMounts, SandboxError> {
+        let canon_ws = self.guard.canonical_root();
+        let dot_git = canon_ws.join(".git");
+
+        // Fail-Closed：在可写工作区下若 `.git` 本身是符号链接，Linux `bwrap` 挂载会跟随符号链接
+        // 而无法阻止在工作区目录内 `unlink .git` 后重建伪造 `.git`，因此直接拒绝执行。
+        if !self.config.read_only_workspace && is_symlink(&dot_git) {
+            return Err(SandboxError::ExecutionFailed {
+                message: format!(
+                    "refusing writable Bubblewrap execution because '{}' is a symbolic link (fail-closed)",
+                    dot_git.display()
+                ),
+            });
+        }
 
         // bwrap 要求传入的 --bind / --ro-bind 源路径在宿主机真实存在，预先过滤缺失条目避免误失败
         let existing_extra: Vec<PathBuf> = self
@@ -901,33 +1119,125 @@ impl BubblewrapSandbox {
             .filter(|p| p.exists())
             .cloned()
             .collect();
-        // 过滤仅存在的挂载点固定目录（防 `mv .git .git_bak`）
         let mut effective_cfg = self.config.clone();
         effective_cfg.protected_mountpoint_pins = self
             .config
             .protected_mountpoint_pins
             .iter()
-            .filter(|p| p.is_dir())
+            .filter(|p| {
+                p.is_dir()
+                    && !is_symlink(p)
+                    && is_strictly_within_any_writable(
+                        p,
+                        canon_ws,
+                        &existing_extra,
+                        self.config.isolate_tmp,
+                    )
+            })
             .cloned()
             .collect();
 
-        // Fail-Closed：若配置了 `.git/hooks` 或 `.git/config` 保护（allow_git_write=true），但宿主机 `.git`
-        // 目录中缺少对应挂载点（或为悬空软链接），回退保护整个 `.git` 防止绕过；
-        // 若 `.git` 是普通文件（worktree/submodule），始终保证其只读挂载。
-        let git_path = self.guard.canonical_root().join(".git");
-        if git_path.is_dir() {
-            let missing_git_guard = self
+        // 收集所有需要执行 fail-closed 完整性校验的 Git 目录目标（覆盖标准 `.git` 与所有已 pin 的 Git 目录）。
+        let mut git_dir_targets: Vec<PathBuf> = Vec::new();
+        if dot_git.is_dir() && !is_symlink(&dot_git) {
+            git_dir_targets.push(dot_git.clone());
+        } else if dot_git.is_file() {
+            if !existing_protected.contains(&dot_git) {
+                existing_protected.push(dot_git.clone());
+            }
+            if let Some(wt) = resolve_git_worktree_info(canon_ws) {
+                for git_target in std::iter::once(wt.gitdir).chain(wt.commondir) {
+                    if !git_target.starts_with(canon_ws) {
+                        // 外部 worktree gitdir/commondir 必须整目录只读且绝不进入 pins
+                        effective_cfg
+                            .protected_mountpoint_pins
+                            .retain(|p| p != &git_target);
+                        if git_target.exists() && !existing_protected.contains(&git_target) {
+                            existing_protected.push(git_target);
+                        }
+                    } else if git_target.is_dir() && !git_dir_targets.contains(&git_target) {
+                        git_dir_targets.push(git_target);
+                    }
+                }
+            }
+        }
+        for pin in &effective_cfg.protected_mountpoint_pins {
+            let has_protected_children = self
                 .config
                 .protected_read_only_subpaths
                 .iter()
-                .filter(|p| p.starts_with(&git_path) && *p != &git_path)
-                .any(|p| !p.exists());
-            if missing_git_guard && !existing_protected.contains(&git_path) {
-                existing_protected.push(git_path);
+                .any(|p| p.starts_with(pin) && p != pin);
+            if has_protected_children && !git_dir_targets.contains(pin) {
+                git_dir_targets.push(pin.clone());
             }
-        } else if git_path.is_file() && !existing_protected.contains(&git_path) {
-            existing_protected.push(git_path);
         }
+
+        // Fail-Closed：对每一个 Git 目录目标校验其受保护子路径（如 hooks/config/info）：
+        // - 若子路径是符号链接（防 unlink + 重建绕过），回退保护整个 Git 目录；
+        // - 可选的 `config.worktree` 仅在真实存在或 `.git/config` 启用 `extensions.worktreeConfig` 时
+        //   视为必需项，避免标准 Git 仓库在 `--allow-git-write` 下被误锁死整个 `.git`。
+        for git_dir in git_dir_targets {
+            if is_symlink(&git_dir) {
+                effective_cfg
+                    .protected_mountpoint_pins
+                    .retain(|p| p != &git_dir);
+                for variant in expand_protected_path(canon_ws, git_dir) {
+                    if variant.exists() && !existing_protected.contains(&variant) {
+                        existing_protected.push(variant);
+                    }
+                }
+                continue;
+            }
+            let worktree_cfg_path = git_dir.join("config.worktree");
+            let worktree_cfg_required = crate::env::git_config_enables_worktree_config(&git_dir);
+            let fail_closed_needed = self
+                .config
+                .protected_read_only_subpaths
+                .iter()
+                .filter(|p| p.starts_with(&git_dir) && *p != &git_dir)
+                .any(|p| {
+                    if is_symlink(p) {
+                        return true;
+                    }
+                    if p.exists() {
+                        return false;
+                    }
+                    if *p == worktree_cfg_path && !worktree_cfg_required {
+                        return false;
+                    }
+                    true
+                });
+            if fail_closed_needed {
+                effective_cfg
+                    .protected_mountpoint_pins
+                    .retain(|p| p != &git_dir);
+                if !existing_protected.contains(&git_dir) {
+                    existing_protected.push(git_dir);
+                }
+            }
+        }
+
+        Ok(PreparedBwrapMounts {
+            existing_extra,
+            existing_protected,
+            effective_cfg,
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl BubblewrapSandbox {
+    fn build_bwrap_command(
+        &self,
+        spec: &CommandSpec,
+    ) -> Result<tokio::process::Command, SandboxError> {
+        let safe_cwd = self.guard.validate(&spec.cwd, PathAccess::Read)?;
+        let allow_network = self
+            .config
+            .allow_network_override
+            .unwrap_or(spec.allow_network);
+
+        let prepared = self.prepare_bwrap_mounts()?;
 
         let mut denied_dirs = Vec::new();
         let mut denied_files = Vec::new();
@@ -950,12 +1260,12 @@ impl BubblewrapSandbox {
         let args = build_bwrap_args_with_hardening(
             self.guard.canonical_root(),
             &safe_cwd,
-            &existing_extra,
-            &existing_protected,
+            &prepared.existing_extra,
+            &prepared.existing_protected,
             &denied_dirs,
             &denied_files,
             &unset_env_keys,
-            &effective_cfg,
+            &prepared.effective_cfg,
             spec,
             allow_network,
         );
@@ -1101,6 +1411,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn git_worktree_file_and_mountpoint_pin_are_protected_in_bwrap_config() {
         let tmp = tempdir().unwrap();
         let main_git = tmp.path().join("main/.git");
@@ -1115,7 +1426,8 @@ mod tests {
         )
         .unwrap();
 
-        // 即使 allow_git_write = true（仅保护 hooks/config），.git 文件本身必须只读且 gitdir/commondir 受保护
+        // 即使 allow_git_write = true，外部 worktree 的 gitdir/commondir 必须保持整目录只读，
+        // 绝不得进入 protected_mountpoint_pins（防止 `--bind` 授予工作区外写权限！）
         let cfg = BubblewrapConfig {
             protected_read_only_subpaths: crate::env::protected_git_subpaths(true),
             ..BubblewrapConfig::default()
@@ -1133,27 +1445,57 @@ mod tests {
         assert!(
             sb.config()
                 .protected_read_only_subpaths
-                .contains(&canon_gitdir.join("hooks"))
-        );
-        assert!(
-            sb.config()
-                .protected_read_only_subpaths
-                .contains(&canon_main_git.join("hooks"))
-        );
-        assert!(
-            sb.config()
-                .protected_mountpoint_pins
                 .contains(&canon_gitdir)
         );
         assert!(
             sb.config()
+                .protected_read_only_subpaths
+                .contains(&canon_main_git)
+        );
+        assert!(
+            !sb.config()
+                .protected_mountpoint_pins
+                .contains(&canon_gitdir)
+        );
+        assert!(
+            !sb.config()
                 .protected_mountpoint_pins
                 .contains(&canon_main_git)
         );
 
-        // 普通仓库 allow_git_write = true 时 .git 应被固定为独立 --bind 挂载点防 mv .git 绕过
+        let wt_spec = CommandSpec {
+            program: "/bin/sh".to_owned(),
+            args: vec!["-c".to_owned(), "true".to_owned()],
+            cwd: sb.guard.canonical_root().to_path_buf(),
+            env: BTreeMap::new(),
+            timeout: Duration::from_secs(5),
+            allow_network: false,
+        };
+        let wt_prepared = sb.prepare_bwrap_mounts().unwrap();
+        let wt_args: Vec<String> = build_bwrap_args(
+            sb.guard.canonical_root(),
+            sb.guard.canonical_root(),
+            &wt_prepared.existing_extra,
+            &wt_prepared.existing_protected,
+            &wt_prepared.effective_cfg,
+            &wt_spec,
+            false,
+        )
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        let gitdir_str = canon_gitdir.to_string_lossy().into_owned();
+        let main_git_str = canon_main_git.to_string_lossy().into_owned();
+        assert!(find_subsequence(&wt_args, &["--bind", &gitdir_str, &gitdir_str]).is_none());
+        assert!(find_subsequence(&wt_args, &["--bind", &main_git_str, &main_git_str]).is_none());
+        assert!(find_subsequence(&wt_args, &["--ro-bind", &gitdir_str, &gitdir_str]).is_some());
+        assert!(find_subsequence(&wt_args, &["--ro-bind", &main_git_str, &main_git_str]).is_some());
+
+        // 普通标准 Git 仓库（含 hooks/config/info，无可选 config.worktree）在 allow_git_write = true 时：
+        // 不得误触发整目录 fail-closed，且 `.git` 固定为独立 `--bind` 挂载点，hooks/config/info 为 `--ro-bind`
         let normal_ws = tempdir().unwrap();
         std::fs::create_dir_all(normal_ws.path().join(".git/hooks")).unwrap();
+        std::fs::create_dir_all(normal_ws.path().join(".git/info")).unwrap();
         std::fs::write(normal_ws.path().join(".git/config"), "[core]\n").unwrap();
         let normal_sb = BubblewrapSandbox::new(
             normal_ws.path(),
@@ -1164,11 +1506,23 @@ mod tests {
         )
         .unwrap();
         let canon_normal_git = normal_sb.guard.canonical_root().join(".git");
+        let normal_prepared = normal_sb.prepare_bwrap_mounts().unwrap();
         assert!(
-            normal_sb
-                .config()
+            !normal_prepared
+                .existing_protected
+                .contains(&canon_normal_git),
+            "standard git repo without optional config.worktree must not fail-closed whole .git"
+        );
+        assert!(
+            normal_prepared
+                .effective_cfg
                 .protected_mountpoint_pins
                 .contains(&canon_normal_git)
+        );
+        assert!(
+            normal_prepared
+                .existing_protected
+                .contains(&canon_normal_git.join("info"))
         );
 
         let spec = CommandSpec {
@@ -1182,9 +1536,9 @@ mod tests {
         let args: Vec<String> = build_bwrap_args(
             normal_sb.guard.canonical_root(),
             normal_sb.guard.canonical_root(),
-            &normal_sb.config().extra_writable_paths,
-            &normal_sb.config().protected_read_only_subpaths,
-            normal_sb.config(),
+            &normal_prepared.existing_extra,
+            &normal_prepared.existing_protected,
+            &normal_prepared.effective_cfg,
             &spec,
             false,
         )
@@ -1196,9 +1550,175 @@ mod tests {
             .join("hooks")
             .to_string_lossy()
             .into_owned();
+        let info_str = canon_normal_git.join("info").to_string_lossy().into_owned();
         let pin_pos = find_subsequence(&args, &["--bind", &git_str, &git_str]).unwrap();
         let ro_hooks_pos = find_subsequence(&args, &["--ro-bind", &hooks_str, &hooks_str]).unwrap();
+        let ro_info_pos = find_subsequence(&args, &["--ro-bind", &info_str, &info_str]).unwrap();
         assert!(pin_pos < ro_hooks_pos);
+        assert!(pin_pos < ro_info_pos);
+    }
+
+    #[test]
+    fn bwrap_fail_closes_when_worktree_config_extension_enabled_but_file_missing_or_hooks_symlinked()
+     {
+        // 1. 当 `.git/config` 显式启用 extensions.worktreeConfig 但缺少 config.worktree 时必须 fail-closed
+        let ws = tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join(".git/hooks")).unwrap();
+        std::fs::create_dir_all(ws.path().join(".git/info")).unwrap();
+        std::fs::write(
+            ws.path().join(".git/config"),
+            "[core]\n[extensions]\n\tworktreeConfig = true\n",
+        )
+        .unwrap();
+        let sb = BubblewrapSandbox::new(
+            ws.path(),
+            BubblewrapConfig {
+                protected_read_only_subpaths: crate::env::protected_git_subpaths(true),
+                ..BubblewrapConfig::default()
+            },
+        )
+        .unwrap();
+        let prepared = sb.prepare_bwrap_mounts().unwrap();
+        let canon_git = sb.guard.canonical_root().join(".git");
+        assert!(prepared.existing_protected.contains(&canon_git));
+        assert!(
+            !prepared
+                .effective_cfg
+                .protected_mountpoint_pins
+                .contains(&canon_git)
+        );
+
+        // 2. `.git/hooks` 为符号链接时必须 fail-closed 保护整个 `.git` 与符号链接目标
+        let ws2 = tempdir().unwrap();
+        let external_hooks = tempdir().unwrap();
+        std::fs::create_dir_all(ws2.path().join(".git/info")).unwrap();
+        std::fs::write(ws2.path().join(".git/config"), "[core]\n").unwrap();
+        std::os::unix::fs::symlink(external_hooks.path(), ws2.path().join(".git/hooks")).unwrap();
+        let sb2 = BubblewrapSandbox::new(
+            ws2.path(),
+            BubblewrapConfig {
+                protected_read_only_subpaths: crate::env::protected_git_subpaths(true),
+                ..BubblewrapConfig::default()
+            },
+        )
+        .unwrap();
+        let prepared2 = sb2.prepare_bwrap_mounts().unwrap();
+        let canon_git2 = sb2.guard.canonical_root().join(".git");
+        let canon_ext_hooks = std::fs::canonicalize(external_hooks.path()).unwrap();
+        assert!(prepared2.existing_protected.contains(&canon_git2));
+        assert!(prepared2.existing_protected.contains(&canon_ext_hooks));
+
+        // 3. `.git` 本身为符号链接时，可写工作区下必须 fail-closed 报错拒绝执行
+        let ws3 = tempdir().unwrap();
+        let ext_git = tempdir().unwrap();
+        std::os::unix::fs::symlink(ext_git.path(), ws3.path().join(".git")).unwrap();
+        let sb3 = BubblewrapSandbox::new(
+            ws3.path(),
+            BubblewrapConfig {
+                protected_read_only_subpaths: crate::env::protected_git_subpaths(true),
+                ..BubblewrapConfig::default()
+            },
+        )
+        .unwrap();
+        assert!(sb3.prepare_bwrap_mounts().is_err());
+    }
+
+    #[test]
+    fn bwrap_pins_nested_writable_parent_directories_and_detects_old_bwrap_without_size() {
+        // 1. 嵌套受保护路径的每个可写祖先目录都必须由浅入深固定为 `--bind` 挂载点
+        let ws = Path::new("/workspace/repo");
+        let protected = vec![PathBuf::from("/workspace/repo/a/b/secret.txt")];
+        let spec = CommandSpec {
+            program: "/bin/sh".to_owned(),
+            args: vec!["-c".to_owned(), "true".to_owned()],
+            cwd: ws.to_path_buf(),
+            env: BTreeMap::new(),
+            timeout: Duration::from_secs(5),
+            allow_network: false,
+        };
+        let cfg = BubblewrapConfig::default();
+        let args: Vec<String> = build_bwrap_args(ws, ws, &[], &protected, &cfg, &spec, false)
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        let pin_a =
+            find_subsequence(&args, &["--bind", "/workspace/repo/a", "/workspace/repo/a"]).unwrap();
+        let pin_ab = find_subsequence(
+            &args,
+            &["--bind", "/workspace/repo/a/b", "/workspace/repo/a/b"],
+        )
+        .unwrap();
+        let ro_secret = find_subsequence(
+            &args,
+            &[
+                "--ro-bind",
+                "/workspace/repo/a/b/secret.txt",
+                "/workspace/repo/a/b/secret.txt",
+            ],
+        )
+        .unwrap();
+        assert!(pin_a < pin_ab);
+        assert!(pin_ab < ro_secret);
+
+        // 2. bwrap 版本解析与 `< 0.7.0` 自动禁用 `--size` 选项
+        assert_eq!(
+            bwrap_version_supports_tmpfs_size("bubblewrap 0.6.1"),
+            Some(false)
+        );
+        assert_eq!(
+            bwrap_version_supports_tmpfs_size("bubblewrap 0.7.0"),
+            Some(true)
+        );
+        assert_eq!(
+            bwrap_version_supports_tmpfs_size("bubblewrap 0.11.0"),
+            Some(true)
+        );
+        assert_eq!(
+            bwrap_version_supports_tmpfs_size("bubblewrap 1.0.0"),
+            Some(true)
+        );
+        assert_eq!(bwrap_version_supports_tmpfs_size("unknown"), None);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let tmp = tempdir().unwrap();
+            let ws_dir = tmp.path().join("ws");
+            std::fs::create_dir_all(&ws_dir).unwrap();
+            let fake_bwrap = tmp.path().join("fake-bwrap-0.6.1");
+            std::fs::write(&fake_bwrap, "#!/bin/sh\necho 'bubblewrap 0.6.1'\n").unwrap();
+            std::fs::set_permissions(&fake_bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let sb = BubblewrapSandbox::new(
+                &ws_dir,
+                BubblewrapConfig {
+                    bwrap_path: fake_bwrap,
+                    ..BubblewrapConfig::default()
+                },
+            )
+            .unwrap();
+            assert!(!sb.config().supports_tmpfs_size);
+
+            let old_args: Vec<String> = build_bwrap_args_with_hardening(
+                sb.guard.canonical_root(),
+                sb.guard.canonical_root(),
+                &[],
+                &[],
+                &[PathBuf::from("/home/u/.ssh")],
+                &[],
+                &[],
+                sb.config(),
+                &spec,
+                false,
+            )
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+            assert!(!old_args.contains(&"--size".to_owned()));
+            assert!(find_subsequence(&old_args, &["--tmpfs", "/tmp"]).is_some());
+            assert!(find_subsequence(&old_args, &["--tmpfs", "/home/u/.ssh"]).is_some());
+        }
     }
 
     #[test]

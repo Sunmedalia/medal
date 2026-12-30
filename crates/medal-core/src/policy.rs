@@ -325,39 +325,60 @@ pub struct ProtectedPathPolicy {
     worktree_git_protection: WorktreeGitProtection,
 }
 
+const DEFAULT_CREDENTIAL_READ_PATTERNS: &[&str] = &[
+    ".env",
+    ".env.*",
+    "*/.env",
+    "*/.env.*",
+    "*.pem",
+    "*.key",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "id_dsa",
+    ".ssh",
+    ".ssh/*",
+    "*/.ssh",
+    "*/.ssh/*",
+    ".aws",
+    ".aws/*",
+    "*/.aws",
+    "*/.aws/*",
+    ".npmrc",
+    "*/.npmrc",
+    ".git-credentials",
+    "*/.git-credentials",
+    ".kube",
+    "*/.kube",
+    ".kube/config",
+    "*/.kube/config",
+    ".kube/*",
+    "*/.kube/*",
+    ".netrc",
+    "*/.netrc",
+    ".pgpass",
+    "*/.pgpass",
+];
+
 fn default_credential_read_ask_patterns() -> Vec<String> {
-    vec![
-        ".env".to_owned(),
-        ".env.*".to_owned(),
-        "*/.env".to_owned(),
-        "*/.env.*".to_owned(),
-        "*.pem".to_owned(),
-        "*.key".to_owned(),
-        "id_rsa".to_owned(),
-        "id_ed25519".to_owned(),
-        "id_ecdsa".to_owned(),
-        "id_dsa".to_owned(),
-        ".ssh".to_owned(),
-        ".ssh/*".to_owned(),
-        "*/.ssh".to_owned(),
-        "*/.ssh/*".to_owned(),
-        ".aws".to_owned(),
-        ".aws/*".to_owned(),
-        "*/.aws".to_owned(),
-        "*/.aws/*".to_owned(),
-        ".npmrc".to_owned(),
-        "*/.npmrc".to_owned(),
-        ".git-credentials".to_owned(),
-        "*/.git-credentials".to_owned(),
-        ".kube/config".to_owned(),
-        "*/.kube/config".to_owned(),
-        ".kube/*".to_owned(),
-        "*/.kube/*".to_owned(),
-        ".netrc".to_owned(),
-        "*/.netrc".to_owned(),
-        ".pgpass".to_owned(),
-        "*/.pgpass".to_owned(),
-    ]
+    DEFAULT_CREDENTIAL_READ_PATTERNS
+        .iter()
+        .map(|pat| (*pat).to_owned())
+        .collect()
+}
+
+/// 判断给定路径是否命中默认敏感凭据读取保护规则（如 `.env`、私钥、`.ssh`、`.aws`、`.kube`、`.npmrc` 等）。
+///
+/// 供文件遍历/检索工具在递归扫描目录时默认跳过敏感凭据文件，与 [`ProtectedPathPolicy`]
+/// 的凭据读取保护规则保持单一事实来源。
+pub fn is_protected_credential_path(path: &Path) -> bool {
+    let (rel_path, file_name) = extract_rel_and_name(path);
+    let rel_lower = rel_path.to_lowercase();
+    let file_lower = file_name.to_lowercase();
+    DEFAULT_CREDENTIAL_READ_PATTERNS.iter().any(|pattern| {
+        glob_match(pattern, &rel_lower)
+            || (!file_lower.is_empty() && glob_match(pattern, &file_lower))
+    })
 }
 
 impl ProtectedPathPolicy {
@@ -964,6 +985,7 @@ impl PolicyEngine {
         eval
     }
 
+    #[allow(clippy::too_many_lines)]
     fn resolve_verdict(
         &self,
         ctx: &PolicyContext<'_>,
@@ -992,12 +1014,18 @@ impl PolicyEngine {
         }
 
         // 4.5. 只读规划模式：位于会话放行之前，即使此前授权过写工具也严格限制为只读/纯计算，
-        // 同时允许显式声明 `read_only: true` 的只读调研子代理。
+        // 同时仅允许 `spawn_subagent` 的只读调研调用（`read_only` 省略时按默认 `true` 处理，
+        // 显式 `false`、非布尔值或其他子代理工具一律拒绝）。
+        let is_read_only_spawn_subagent = ctx.spec.capability == CapabilityKind::Subagent
+            && ctx.spec.name == "spawn_subagent"
+            && ctx
+                .input
+                .get("read_only")
+                .is_none_or(|v| v.as_bool() == Some(true));
         let allowed_in_plan = matches!(
             ctx.spec.capability,
             CapabilityKind::Pure | CapabilityKind::FsRead
-        ) || (ctx.spec.capability == CapabilityKind::Subagent
-            && ctx.input.get("read_only").and_then(Value::as_bool) == Some(true));
+        ) || is_read_only_spawn_subagent;
         if self.mode == PolicyMode::Plan && !allowed_in_plan {
             return PolicyEvaluation {
                 decision: PolicyDecision::Deny {
@@ -1008,24 +1036,31 @@ impl PolicyEngine {
             };
         }
 
-        // 5. 会话级放行（工具级与细粒度模式级）。
-        if self.session_approved_tools.contains(&ctx.spec.name) {
-            return PolicyEvaluation {
-                decision: PolicyDecision::Allow,
-                matched_policy: "session-approval".to_owned(),
-                bypassed: false,
-            };
-        }
-        if let Some(patterns) = self.session_approved_patterns.get(&ctx.spec.name)
-            && patterns
-                .iter()
-                .any(|pattern| matches_session_approval_pattern(ctx, pattern))
-        {
-            return PolicyEvaluation {
-                decision: PolicyDecision::Allow,
-                matched_policy: "session-approval-pattern".to_owned(),
-                bypassed: false,
-            };
+        let is_protected_path_ask = matches!(
+            first_verdict,
+            Some((ref name, PolicyVerdict::Ask { .. })) if name == "protected-paths"
+        );
+
+        // 5. 会话级放行（工具级与细粒度模式级；绝不跳过 protected-paths 敏感凭据读取确认）。
+        if !is_protected_path_ask {
+            if self.session_approved_tools.contains(&ctx.spec.name) {
+                return PolicyEvaluation {
+                    decision: PolicyDecision::Allow,
+                    matched_policy: "session-approval".to_owned(),
+                    bypassed: false,
+                };
+            }
+            if let Some(patterns) = self.session_approved_patterns.get(&ctx.spec.name)
+                && patterns
+                    .iter()
+                    .any(|pattern| matches_session_approval_pattern(ctx, pattern))
+            {
+                return PolicyEvaluation {
+                    decision: PolicyDecision::Allow,
+                    matched_policy: "session-approval-pattern".to_owned(),
+                    bypassed: false,
+                };
+            }
         }
 
         // 6. AutoEdit 模式自动放行工作区常规读写（不跳过 protected-paths 敏感凭据读取确认）。
@@ -1034,10 +1069,7 @@ impl PolicyEngine {
                 ctx.spec.capability,
                 CapabilityKind::FsRead | CapabilityKind::FsWrite
             )
-            && !matches!(
-                first_verdict,
-                Some((ref name, PolicyVerdict::Ask { .. })) if name == "protected-paths"
-            )
+            && !is_protected_path_ask
         {
             return PolicyEvaluation {
                 decision: PolicyDecision::Allow,
@@ -1150,7 +1182,14 @@ impl PolicyEngine {
 
 fn extract_candidate_paths(input: &Value) -> Vec<&str> {
     let mut paths = Vec::new();
-    for key in ["path", "file_path", "target_path", "dir"] {
+    for key in [
+        "path",
+        "file_path",
+        "target_path",
+        "dir",
+        "base_dir",
+        "include",
+    ] {
         if let Some(s) = input.get(key).and_then(Value::as_str) {
             paths.push(s);
         }
@@ -1416,7 +1455,9 @@ fn collapse_whitespace(input: &str) -> String {
     out
 }
 
-const MAX_SHELL_EVAL_DEPTH: u8 = 4;
+const MAX_SHELL_EVAL_DEPTH: u8 = 16;
+const SHELL_DEPTH_EXCEEDED_REASON: &str =
+    "shell command nesting depth limit exceeded; blocked for safety";
 
 /// 为需要人工确认的 Shell 类工具建议一个安全的会话级作用域前缀（如 `"cargo test *"`）。
 ///
@@ -1750,6 +1791,7 @@ fn matches_session_approval_pattern(ctx: &PolicyContext<'_>, pattern: &str) -> b
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ShellTokenSegment {
     words: Vec<String>,
+    stdin_payloads: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1764,6 +1806,7 @@ struct ParsedShellCommand {
     has_non_ascii_ws: bool,
     has_comment: bool,
     has_glob_or_tilde: bool,
+    depth_exceeded: bool,
 }
 
 impl ParsedShellCommand {
@@ -1777,6 +1820,7 @@ impl ParsedShellCommand {
             && !self.has_non_ascii_ws
             && !self.has_comment
             && !self.has_glob_or_tilde
+            && !self.depth_exceeded
     }
 
     fn is_simple_unquoted_literal(&self) -> bool {
@@ -1789,14 +1833,44 @@ fn peek_char(chars: &std::str::Chars<'_>) -> Option<char> {
     chars.clone().next()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeredocTarget {
+    CurrentSegment,
+    Segment(usize),
+    Detached,
+}
+
 struct PendingHeredoc {
     delimiter: String,
     strip_tabs: bool,
     quoted: bool,
+    target: HeredocTarget,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NextWordTarget {
+    Args,
+    DiscardRedir,
+    HereString,
+}
+
+fn merge_nested_shell(inner: &str, out: &mut ParsedShellCommand, depth: u8) {
+    if inner.trim().is_empty() {
+        return;
+    }
+    if depth >= MAX_SHELL_EVAL_DEPTH {
+        out.depth_exceeded = true;
+        return;
+    }
+    let sub = tokenize_shell_command_depth(inner, depth + 1);
+    if sub.depth_exceeded {
+        out.depth_exceeded = true;
+    }
+    out.segments.extend(sub.segments);
 }
 
 /// 零依赖轻量 POSIX Shell 词法切分器：支持单双引号、ANSI-C 引号（`$'...'`）、`$IFS` 分词、
-/// 转义与行续接、注释、Heredoc 正文消费、复合命令/子壳边界、重定向、通配符/波浪号与展开语法。
+/// 转义与行续接、注释、Heredoc / Here-string 载荷捕获、复合命令/子壳边界、重定向、通配符/波浪号与展开语法。
 fn tokenize_shell_command(raw: &str) -> ParsedShellCommand {
     tokenize_shell_command_depth(raw, 0)
 }
@@ -1812,35 +1886,57 @@ fn tokenize_shell_command_depth(raw: &str, depth: u8) -> ParsedShellCommand {
 
     let mut out = ParsedShellCommand::default();
     let mut current_words: Vec<String> = Vec::new();
+    let mut current_stdin_payloads: Vec<String> = Vec::new();
     let mut current_word = String::new();
     let mut in_word = false;
     let mut word_quoted = false;
-    let mut skip_next_word = false;
+    let mut next_word_target = NextWordTarget::Args;
     let mut quote = QuoteState::None;
     let mut pending_heredocs: VecDeque<PendingHeredoc> = VecDeque::new();
     let mut chars = raw.chars();
 
     let flush_word = |words: &mut Vec<String>,
+                      stdin_payloads: &mut Vec<String>,
                       word: &mut String,
                       flag: &mut bool,
                       quoted: &mut bool,
-                      skip: &mut bool| {
+                      target: &mut NextWordTarget| {
         if *flag {
             let taken = std::mem::take(word);
-            if *skip {
-                *skip = false;
-            } else {
-                words.push(taken);
+            match *target {
+                NextWordTarget::Args => words.push(taken),
+                NextWordTarget::DiscardRedir => *target = NextWordTarget::Args,
+                NextWordTarget::HereString => {
+                    stdin_payloads.push(taken);
+                    *target = NextWordTarget::Args;
+                }
             }
             *flag = false;
             *quoted = false;
         }
     };
-    let flush_segment = |segments: &mut Vec<ShellTokenSegment>, words: &mut Vec<String>| {
-        if !words.is_empty() {
+    let flush_segment = |segments: &mut Vec<ShellTokenSegment>,
+                         words: &mut Vec<String>,
+                         stdin_payloads: &mut Vec<String>,
+                         heredocs: &mut VecDeque<PendingHeredoc>| {
+        if words.is_empty() {
+            stdin_payloads.clear();
+            for hd in heredocs.iter_mut() {
+                if hd.target == HeredocTarget::CurrentSegment {
+                    hd.target = HeredocTarget::Detached;
+                }
+            }
+        } else {
+            let seg_idx = segments.len();
             segments.push(ShellTokenSegment {
                 words: std::mem::take(words),
+                stdin_payloads: std::mem::take(stdin_payloads),
             });
+            for hd in heredocs.iter_mut() {
+                if hd.target == HeredocTarget::CurrentSegment {
+                    hd.target = HeredocTarget::Segment(seg_idx);
+                }
+            }
         }
     };
 
@@ -1880,34 +1976,40 @@ fn tokenize_shell_command_depth(raw: &str, depth: u8) -> ParsedShellCommand {
                         current_word.push_str("$(");
                         current_word.push_str(&inner);
                         current_word.push(')');
-                        if depth < MAX_SHELL_EVAL_DEPTH && !inner.trim().is_empty() {
-                            out.segments
-                                .extend(tokenize_shell_command_depth(&inner, depth + 1).segments);
-                        }
+                        merge_nested_shell(&inner, &mut out, depth);
+                    } else if peek_char(&chars) == Some('{') {
+                        let _ = chars.next();
+                        let brace_body =
+                            consume_and_scan_brace_expansion(&mut chars, true, &mut out, depth);
+                        current_word.push_str("${");
+                        current_word.push_str(&brace_body);
+                        current_word.push('}');
                     } else {
                         current_word.push('$');
                     }
                 }
                 '`' => {
                     out.has_expansion_or_subshell = true;
-                    let inner = consume_backtick_inner(&mut chars);
+                    let inner = consume_backtick_inner(&mut chars, true);
                     current_word.push('`');
                     current_word.push_str(&inner);
                     current_word.push('`');
-                    if depth < MAX_SHELL_EVAL_DEPTH && !inner.trim().is_empty() {
-                        out.segments
-                            .extend(tokenize_shell_command_depth(&inner, depth + 1).segments);
-                    }
+                    merge_nested_shell(&inner, &mut out, depth);
                 }
                 _ => current_word.push(ch),
             },
             QuoteState::None => match ch {
                 '#' if !in_word => {
                     out.has_comment = true;
-                    skip_next_word = false;
+                    next_word_target = NextWordTarget::Args;
                     for c in chars.by_ref() {
                         if c == '\n' {
-                            flush_segment(&mut out.segments, &mut current_words);
+                            flush_segment(
+                                &mut out.segments,
+                                &mut current_words,
+                                &mut current_stdin_payloads,
+                                &mut pending_heredocs,
+                            );
                             out.has_control_operators = true;
                             consume_pending_heredocs(
                                 &mut chars,
@@ -1951,10 +2053,11 @@ fn tokenize_shell_command_depth(raw: &str, depth: u8) -> ParsedShellCommand {
                 ' ' | '\t' => {
                     flush_word(
                         &mut current_words,
+                        &mut current_stdin_payloads,
                         &mut current_word,
                         &mut in_word,
                         &mut word_quoted,
-                        &mut skip_next_word,
+                        &mut next_word_target,
                     );
                 }
                 '\n' | '\r' => {
@@ -1963,41 +2066,98 @@ fn tokenize_shell_command_depth(raw: &str, depth: u8) -> ParsedShellCommand {
                     }
                     flush_word(
                         &mut current_words,
+                        &mut current_stdin_payloads,
                         &mut current_word,
                         &mut in_word,
                         &mut word_quoted,
-                        &mut skip_next_word,
+                        &mut next_word_target,
                     );
-                    flush_segment(&mut out.segments, &mut current_words);
-                    skip_next_word = false;
+                    flush_segment(
+                        &mut out.segments,
+                        &mut current_words,
+                        &mut current_stdin_payloads,
+                        &mut pending_heredocs,
+                    );
+                    next_word_target = NextWordTarget::Args;
                     out.has_control_operators = true;
                     consume_pending_heredocs(&mut chars, &mut pending_heredocs, &mut out, depth);
                 }
                 ';' => {
                     flush_word(
                         &mut current_words,
+                        &mut current_stdin_payloads,
                         &mut current_word,
                         &mut in_word,
                         &mut word_quoted,
-                        &mut skip_next_word,
+                        &mut next_word_target,
                     );
-                    flush_segment(&mut out.segments, &mut current_words);
-                    skip_next_word = false;
+                    flush_segment(
+                        &mut out.segments,
+                        &mut current_words,
+                        &mut current_stdin_payloads,
+                        &mut pending_heredocs,
+                    );
+                    next_word_target = NextWordTarget::Args;
                     out.has_control_operators = true;
                 }
-                '|' | '&' => {
+                '|' => {
                     flush_word(
                         &mut current_words,
+                        &mut current_stdin_payloads,
                         &mut current_word,
                         &mut in_word,
                         &mut word_quoted,
-                        &mut skip_next_word,
+                        &mut next_word_target,
                     );
-                    flush_segment(&mut out.segments, &mut current_words);
-                    skip_next_word = false;
+                    flush_segment(
+                        &mut out.segments,
+                        &mut current_words,
+                        &mut current_stdin_payloads,
+                        &mut pending_heredocs,
+                    );
+                    next_word_target = NextWordTarget::Args;
                     out.has_control_operators = true;
-                    if peek_char(&chars) == Some(ch) {
+                    if matches!(peek_char(&chars), Some('|' | '&')) {
                         let _ = chars.next();
+                    }
+                }
+                '&' => {
+                    if peek_char(&chars) == Some('>') {
+                        // Bash `&>` / `&>>` 重定向：留在当前命令段内，不拆分段
+                        let _ = chars.next();
+                        if peek_char(&chars) == Some('>') {
+                            let _ = chars.next();
+                        }
+                        flush_word(
+                            &mut current_words,
+                            &mut current_stdin_payloads,
+                            &mut current_word,
+                            &mut in_word,
+                            &mut word_quoted,
+                            &mut next_word_target,
+                        );
+                        out.has_redirection = true;
+                        next_word_target = NextWordTarget::DiscardRedir;
+                    } else {
+                        flush_word(
+                            &mut current_words,
+                            &mut current_stdin_payloads,
+                            &mut current_word,
+                            &mut in_word,
+                            &mut word_quoted,
+                            &mut next_word_target,
+                        );
+                        flush_segment(
+                            &mut out.segments,
+                            &mut current_words,
+                            &mut current_stdin_payloads,
+                            &mut pending_heredocs,
+                        );
+                        next_word_target = NextWordTarget::Args;
+                        out.has_control_operators = true;
+                        if peek_char(&chars) == Some('&') {
+                            let _ = chars.next();
+                        }
                     }
                 }
                 '>' | '<' => {
@@ -2005,20 +2165,23 @@ fn tokenize_shell_command_depth(raw: &str, depth: u8) -> ParsedShellCommand {
                         let _ = chars.next();
                         flush_word(
                             &mut current_words,
+                            &mut current_stdin_payloads,
                             &mut current_word,
                             &mut in_word,
                             &mut word_quoted,
-                            &mut skip_next_word,
+                            &mut next_word_target,
                         );
-                        flush_segment(&mut out.segments, &mut current_words);
-                        skip_next_word = false;
+                        flush_segment(
+                            &mut out.segments,
+                            &mut current_words,
+                            &mut current_stdin_payloads,
+                            &mut pending_heredocs,
+                        );
+                        next_word_target = NextWordTarget::Args;
                         out.has_redirection = true;
                         out.has_expansion_or_subshell = true;
                         let inner = consume_balanced_parens(&mut chars);
-                        if depth < MAX_SHELL_EVAL_DEPTH && !inner.trim().is_empty() {
-                            out.segments
-                                .extend(tokenize_shell_command_depth(&inner, depth + 1).segments);
-                        }
+                        merge_nested_shell(&inner, &mut out, depth);
                     } else {
                         // 丢弃紧贴重定向符前的数字文件描述符（如 `2>/dev/null` 中的 `2`）
                         if in_word
@@ -2031,21 +2194,22 @@ fn tokenize_shell_command_depth(raw: &str, depth: u8) -> ParsedShellCommand {
                         } else {
                             flush_word(
                                 &mut current_words,
+                                &mut current_stdin_payloads,
                                 &mut current_word,
                                 &mut in_word,
                                 &mut word_quoted,
-                                &mut skip_next_word,
+                                &mut next_word_target,
                             );
                         }
                         out.has_redirection = true;
                         if ch == '<' && peek_char(&chars) == Some('<') {
                             let _ = chars.next();
                             if peek_char(&chars) == Some('<') {
-                                // Here-string (`<<<`)
+                                // Here-string (`<<<`)：记录其词作为当前段 stdin 载荷
                                 let _ = chars.next();
-                                skip_next_word = true;
+                                next_word_target = NextWordTarget::HereString;
                             } else {
-                                // Heredoc (`<<` / `<<-`)：立即解析界定符并在换行后消费正文为非命令文本
+                                // Heredoc (`<<` / `<<-`)：立即解析界定符并在换行后消费正文
                                 let strip_tabs = if peek_char(&chars) == Some('-') {
                                     let _ = chars.next();
                                     true
@@ -2059,6 +2223,7 @@ fn tokenize_shell_command_depth(raw: &str, depth: u8) -> ParsedShellCommand {
                                         delimiter,
                                         strip_tabs,
                                         quoted,
+                                        target: HeredocTarget::CurrentSegment,
                                     });
                                 }
                             }
@@ -2068,37 +2233,46 @@ fn tokenize_shell_command_depth(raw: &str, depth: u8) -> ParsedShellCommand {
                             {
                                 let _ = chars.next();
                             }
-                            skip_next_word = true;
+                            next_word_target = NextWordTarget::DiscardRedir;
                         }
                     }
                 }
                 '`' => {
                     flush_word(
                         &mut current_words,
+                        &mut current_stdin_payloads,
                         &mut current_word,
                         &mut in_word,
                         &mut word_quoted,
-                        &mut skip_next_word,
+                        &mut next_word_target,
                     );
-                    flush_segment(&mut out.segments, &mut current_words);
-                    skip_next_word = false;
+                    flush_segment(
+                        &mut out.segments,
+                        &mut current_words,
+                        &mut current_stdin_payloads,
+                        &mut pending_heredocs,
+                    );
+                    next_word_target = NextWordTarget::Args;
                     out.has_expansion_or_subshell = true;
-                    let inner = consume_backtick_inner(&mut chars);
-                    if depth < MAX_SHELL_EVAL_DEPTH && !inner.trim().is_empty() {
-                        out.segments
-                            .extend(tokenize_shell_command_depth(&inner, depth + 1).segments);
-                    }
+                    let inner = consume_backtick_inner(&mut chars, false);
+                    merge_nested_shell(&inner, &mut out, depth);
                 }
                 '(' | ')' => {
                     flush_word(
                         &mut current_words,
+                        &mut current_stdin_payloads,
                         &mut current_word,
                         &mut in_word,
                         &mut word_quoted,
-                        &mut skip_next_word,
+                        &mut next_word_target,
                     );
-                    flush_segment(&mut out.segments, &mut current_words);
-                    skip_next_word = false;
+                    flush_segment(
+                        &mut out.segments,
+                        &mut current_words,
+                        &mut current_stdin_payloads,
+                        &mut pending_heredocs,
+                    );
+                    next_word_target = NextWordTarget::Args;
                     out.has_expansion_or_subshell = true;
                 }
                 '{' | '}' => {
@@ -2108,8 +2282,13 @@ fn tokenize_shell_command_depth(raw: &str, depth: u8) -> ParsedShellCommand {
                             next.is_whitespace() || matches!(next, ';' | '|' | '&' | ')')
                         });
                     if is_standalone_group_delim {
-                        flush_segment(&mut out.segments, &mut current_words);
-                        skip_next_word = false;
+                        flush_segment(
+                            &mut out.segments,
+                            &mut current_words,
+                            &mut current_stdin_payloads,
+                            &mut pending_heredocs,
+                        );
+                        next_word_target = NextWordTarget::Args;
                     } else {
                         in_word = true;
                         current_word.push(ch);
@@ -2136,34 +2315,33 @@ fn tokenize_shell_command_depth(raw: &str, depth: u8) -> ParsedShellCommand {
                         let _ = chars.next();
                         flush_word(
                             &mut current_words,
+                            &mut current_stdin_payloads,
                             &mut current_word,
                             &mut in_word,
                             &mut word_quoted,
-                            &mut skip_next_word,
+                            &mut next_word_target,
                         );
-                        flush_segment(&mut out.segments, &mut current_words);
-                        skip_next_word = false;
+                        flush_segment(
+                            &mut out.segments,
+                            &mut current_words,
+                            &mut current_stdin_payloads,
+                            &mut pending_heredocs,
+                        );
+                        next_word_target = NextWordTarget::Args;
                         let inner = consume_balanced_parens(&mut chars);
-                        if depth < MAX_SHELL_EVAL_DEPTH && !inner.trim().is_empty() {
-                            out.segments
-                                .extend(tokenize_shell_command_depth(&inner, depth + 1).segments);
-                        }
+                        merge_nested_shell(&inner, &mut out, depth);
                     } else if peek_char(&chars) == Some('{') {
                         let _ = chars.next();
-                        let mut brace_body = String::new();
-                        for inner_ch in chars.by_ref() {
-                            if inner_ch == '}' {
-                                break;
-                            }
-                            brace_body.push(inner_ch);
-                        }
+                        let brace_body =
+                            consume_and_scan_brace_expansion(&mut chars, false, &mut out, depth);
                         if is_ifs_var_expr(&brace_body) {
                             flush_word(
                                 &mut current_words,
+                                &mut current_stdin_payloads,
                                 &mut current_word,
                                 &mut in_word,
                                 &mut word_quoted,
-                                &mut skip_next_word,
+                                &mut next_word_target,
                             );
                         } else {
                             in_word = true;
@@ -2177,10 +2355,11 @@ fn tokenize_shell_command_depth(raw: &str, depth: u8) -> ParsedShellCommand {
                         let _ = chars.next();
                         flush_word(
                             &mut current_words,
+                            &mut current_stdin_payloads,
                             &mut current_word,
                             &mut in_word,
                             &mut word_quoted,
-                            &mut skip_next_word,
+                            &mut next_word_target,
                         );
                     } else {
                         in_word = true;
@@ -2203,10 +2382,11 @@ fn tokenize_shell_command_depth(raw: &str, depth: u8) -> ParsedShellCommand {
                     out.has_non_ascii_ws = true;
                     flush_word(
                         &mut current_words,
+                        &mut current_stdin_payloads,
                         &mut current_word,
                         &mut in_word,
                         &mut word_quoted,
-                        &mut skip_next_word,
+                        &mut next_word_target,
                     );
                 }
                 c => {
@@ -2222,13 +2402,150 @@ fn tokenize_shell_command_depth(raw: &str, depth: u8) -> ParsedShellCommand {
     }
     flush_word(
         &mut current_words,
+        &mut current_stdin_payloads,
         &mut current_word,
         &mut in_word,
         &mut word_quoted,
-        &mut skip_next_word,
+        &mut next_word_target,
     );
-    flush_segment(&mut out.segments, &mut current_words);
+    flush_segment(
+        &mut out.segments,
+        &mut current_words,
+        &mut current_stdin_payloads,
+        &mut pending_heredocs,
+    );
     out
+}
+
+#[allow(clippy::too_many_lines)]
+fn consume_and_scan_brace_expansion(
+    chars: &mut std::str::Chars<'_>,
+    in_double_quotes: bool,
+    out: &mut ParsedShellCommand,
+    depth: u8,
+) -> String {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BraceQuote {
+        None,
+        Single,
+        Double,
+        AnsiC,
+    }
+
+    let mut body = String::new();
+    let mut quote = BraceQuote::None;
+
+    while let Some(c) = chars.next() {
+        match quote {
+            BraceQuote::Single => {
+                body.push(c);
+                if c == '\'' {
+                    quote = BraceQuote::None;
+                }
+            }
+            BraceQuote::AnsiC => {
+                body.push(c);
+                if c == '\\' {
+                    if let Some(next) = chars.next() {
+                        body.push(next);
+                    }
+                } else if c == '\'' {
+                    quote = BraceQuote::None;
+                }
+            }
+            BraceQuote::Double => match c {
+                '\\' => {
+                    body.push(c);
+                    if let Some(next) = chars.next() {
+                        body.push(next);
+                    }
+                }
+                '"' => {
+                    body.push(c);
+                    quote = BraceQuote::None;
+                }
+                '$' if peek_char(chars) == Some('(') => {
+                    let _ = chars.next();
+                    let inner = consume_balanced_parens(chars);
+                    body.push_str("$(");
+                    body.push_str(&inner);
+                    body.push(')');
+                    merge_nested_shell(&inner, out, depth);
+                }
+                '$' if peek_char(chars) == Some('{') => {
+                    let _ = chars.next();
+                    let nested = if depth >= MAX_SHELL_EVAL_DEPTH {
+                        out.depth_exceeded = true;
+                        String::new()
+                    } else {
+                        consume_and_scan_brace_expansion(chars, true, out, depth + 1)
+                    };
+                    body.push_str("${");
+                    body.push_str(&nested);
+                    body.push('}');
+                }
+                '`' => {
+                    let inner = consume_backtick_inner(chars, true);
+                    body.push('`');
+                    body.push_str(&inner);
+                    body.push('`');
+                    merge_nested_shell(&inner, out, depth);
+                }
+                _ => body.push(c),
+            },
+            BraceQuote::None => match c {
+                '}' => break,
+                '\\' => {
+                    body.push(c);
+                    if let Some(next) = chars.next() {
+                        body.push(next);
+                    }
+                }
+                '\'' if !in_double_quotes => {
+                    body.push(c);
+                    quote = BraceQuote::Single;
+                }
+                '"' => {
+                    body.push(c);
+                    quote = BraceQuote::Double;
+                }
+                '$' if !in_double_quotes && peek_char(chars) == Some('\'') => {
+                    let _ = chars.next();
+                    body.push_str("$'");
+                    quote = BraceQuote::AnsiC;
+                }
+                '$' if peek_char(chars) == Some('(') => {
+                    let _ = chars.next();
+                    let inner = consume_balanced_parens(chars);
+                    body.push_str("$(");
+                    body.push_str(&inner);
+                    body.push(')');
+                    merge_nested_shell(&inner, out, depth);
+                }
+                '$' if peek_char(chars) == Some('{') => {
+                    let _ = chars.next();
+                    let nested = if depth >= MAX_SHELL_EVAL_DEPTH {
+                        out.depth_exceeded = true;
+                        String::new()
+                    } else {
+                        consume_and_scan_brace_expansion(chars, in_double_quotes, out, depth + 1)
+                    };
+                    body.push_str("${");
+                    body.push_str(&nested);
+                    body.push('}');
+                }
+                '`' => {
+                    let inner = consume_backtick_inner(chars, in_double_quotes);
+                    body.push('`');
+                    body.push_str(&inner);
+                    body.push('`');
+                    merge_nested_shell(&inner, out, depth);
+                }
+                _ => body.push(c),
+            },
+        }
+    }
+    body
 }
 
 fn is_unbraced_ifs_ahead(rest: &str) -> bool {
@@ -2308,6 +2625,7 @@ fn consume_pending_heredocs(
     depth: u8,
 ) {
     while let Some(hd) = pending.pop_front() {
+        let mut body = String::new();
         loop {
             let mut line = String::new();
             let mut any_char = false;
@@ -2324,24 +2642,36 @@ fn consume_pending_heredocs(
             if line.ends_with('\r') {
                 line.pop();
             }
-            let check = if hd.strip_tabs {
+            let effective_line = if hd.strip_tabs {
                 line.trim_start_matches('\t')
             } else {
                 line.as_str()
             };
-            if check == hd.delimiter {
+            if effective_line == hd.delimiter {
                 break;
             }
-            // 非引号界定的 heredoc 正文仍会求值 `$(...)` 与反引号命令替换
-            if !hd.quoted && depth < MAX_SHELL_EVAL_DEPTH {
-                scan_unquoted_heredoc_substitutions(&line, out, depth);
+            if !body.is_empty() {
+                body.push('\n');
+            }
+            body.push_str(effective_line);
+        }
+
+        if !body.is_empty() {
+            if let HeredocTarget::Segment(seg_idx) = hd.target
+                && let Some(seg) = out.segments.get_mut(seg_idx)
+            {
+                seg.stdin_payloads.push(body.clone());
+            }
+            // 非引号界定的 heredoc 正文会跨多行求值 `$(...)` 与反引号命令替换
+            if !hd.quoted {
+                scan_unquoted_heredoc_substitutions(&body, out, depth);
             }
         }
     }
 }
 
-fn scan_unquoted_heredoc_substitutions(line: &str, out: &mut ParsedShellCommand, depth: u8) {
-    let mut chars = line.chars();
+fn scan_unquoted_heredoc_substitutions(body: &str, out: &mut ParsedShellCommand, depth: u8) {
+    let mut chars = body.chars();
     while let Some(c) = chars.next() {
         match c {
             '\\' => {
@@ -2351,18 +2681,12 @@ fn scan_unquoted_heredoc_substitutions(line: &str, out: &mut ParsedShellCommand,
                 let _ = chars.next();
                 out.has_expansion_or_subshell = true;
                 let inner = consume_balanced_parens(&mut chars);
-                if !inner.trim().is_empty() {
-                    out.segments
-                        .extend(tokenize_shell_command_depth(&inner, depth + 1).segments);
-                }
+                merge_nested_shell(&inner, out, depth);
             }
             '`' => {
                 out.has_expansion_or_subshell = true;
-                let inner = consume_backtick_inner(&mut chars);
-                if !inner.trim().is_empty() {
-                    out.segments
-                        .extend(tokenize_shell_command_depth(&inner, depth + 1).segments);
-                }
+                let inner = consume_backtick_inner(&mut chars, false);
+                merge_nested_shell(&inner, out, depth);
             }
             _ => {}
         }
@@ -2460,6 +2784,91 @@ fn consume_hex_digits(chars: &mut std::str::Chars<'_>, max_digits: usize) -> Opt
     (count > 0).then_some(val)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaseFrameState {
+    AfterCase,
+    ExpectIn,
+    InPattern,
+    InBody,
+}
+
+struct CaseFrame {
+    paren_depth: usize,
+    state: CaseFrameState,
+}
+
+fn finish_case_word(
+    in_word: &mut bool,
+    word: &mut String,
+    quoted: &mut bool,
+    expect_cmd: &mut bool,
+    case_stack: &mut Vec<CaseFrame>,
+    depth: usize,
+) {
+    if !*in_word {
+        *quoted = false;
+        word.clear();
+        return;
+    }
+    *in_word = false;
+    let w = std::mem::take(word);
+    let was_quoted = std::mem::replace(quoted, false);
+
+    if let Some(top) = case_stack.last_mut()
+        && top.paren_depth == depth
+    {
+        match top.state {
+            CaseFrameState::AfterCase => {
+                top.state = CaseFrameState::ExpectIn;
+                *expect_cmd = false;
+                return;
+            }
+            CaseFrameState::ExpectIn => {
+                if !was_quoted && w == "in" {
+                    top.state = CaseFrameState::InPattern;
+                } else {
+                    case_stack.pop();
+                }
+                *expect_cmd = false;
+                return;
+            }
+            CaseFrameState::InPattern => {
+                if !was_quoted && w == "esac" {
+                    case_stack.pop();
+                    *expect_cmd = false;
+                }
+                return;
+            }
+            CaseFrameState::InBody => {
+                if !was_quoted && *expect_cmd && w == "esac" {
+                    case_stack.pop();
+                    *expect_cmd = false;
+                    return;
+                }
+            }
+        }
+    }
+
+    if !was_quoted && *expect_cmd {
+        if w == "case" {
+            case_stack.push(CaseFrame {
+                paren_depth: depth,
+                state: CaseFrameState::AfterCase,
+            });
+            *expect_cmd = false;
+            return;
+        }
+        if matches!(
+            w.as_str(),
+            "if" | "then" | "elif" | "else" | "do" | "while" | "until" | "!" | "{"
+        ) {
+            *expect_cmd = true;
+            return;
+        }
+    }
+    *expect_cmd = false;
+}
+
 #[allow(clippy::too_many_lines)]
 fn consume_balanced_parens(chars: &mut std::str::Chars<'_>) -> String {
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2474,6 +2883,11 @@ fn consume_balanced_parens(chars: &mut std::str::Chars<'_>) -> String {
     let mut depth = 1usize;
     let mut quote = ParenQuote::None;
     let mut at_word_start = true;
+    let mut expect_cmd = true;
+    let mut in_word = false;
+    let mut word_quoted = false;
+    let mut current_word = String::new();
+    let mut case_stack: Vec<CaseFrame> = Vec::new();
 
     while let Some(c) = chars.next() {
         match quote {
@@ -2512,7 +2926,7 @@ fn consume_balanced_parens(chars: &mut std::str::Chars<'_>) -> String {
                     inner.push(')');
                 }
                 '`' => {
-                    let nested = consume_backtick_inner(chars);
+                    let nested = consume_backtick_inner(chars, true);
                     inner.push('`');
                     inner.push_str(&nested);
                     inner.push('`');
@@ -2524,54 +2938,163 @@ fn consume_balanced_parens(chars: &mut std::str::Chars<'_>) -> String {
                     inner.push(c);
                     if let Some(next) = chars.next() {
                         inner.push(next);
+                        current_word.push(next);
                     }
+                    in_word = true;
+                    word_quoted = true;
                     at_word_start = false;
                 }
                 '\'' => {
                     inner.push(c);
                     quote = ParenQuote::Single;
+                    in_word = true;
+                    word_quoted = true;
                     at_word_start = false;
                 }
                 '"' => {
                     inner.push(c);
                     quote = ParenQuote::Double;
+                    in_word = true;
+                    word_quoted = true;
                     at_word_start = false;
                 }
                 '$' if peek_char(chars) == Some('\'') => {
                     let _ = chars.next();
                     inner.push_str("$'");
                     quote = ParenQuote::AnsiC;
+                    in_word = true;
+                    word_quoted = true;
                     at_word_start = false;
                 }
                 '#' if at_word_start => {
+                    finish_case_word(
+                        &mut in_word,
+                        &mut current_word,
+                        &mut word_quoted,
+                        &mut expect_cmd,
+                        &mut case_stack,
+                        depth,
+                    );
                     inner.push(c);
                     for comment_ch in chars.by_ref() {
                         inner.push(comment_ch);
                         if comment_ch == '\n' {
+                            expect_cmd = true;
                             break;
                         }
                     }
                     at_word_start = true;
                 }
                 '(' => {
-                    depth += 1;
+                    finish_case_word(
+                        &mut in_word,
+                        &mut current_word,
+                        &mut word_quoted,
+                        &mut expect_cmd,
+                        &mut case_stack,
+                        depth,
+                    );
                     inner.push(c);
+                    let in_case_pattern = case_stack.last().is_some_and(|top| {
+                        top.paren_depth == depth && top.state == CaseFrameState::InPattern
+                    });
+                    if !in_case_pattern {
+                        depth += 1;
+                        expect_cmd = true;
+                    }
                     at_word_start = true;
                 }
                 ')' => {
+                    finish_case_word(
+                        &mut in_word,
+                        &mut current_word,
+                        &mut word_quoted,
+                        &mut expect_cmd,
+                        &mut case_stack,
+                        depth,
+                    );
+                    if let Some(top) = case_stack.last_mut()
+                        && top.paren_depth == depth
+                        && top.state == CaseFrameState::InPattern
+                    {
+                        // `case` 模式分支结束符 `)`，不递减外层 `$(...)` 括号深度
+                        inner.push(c);
+                        top.state = CaseFrameState::InBody;
+                        expect_cmd = true;
+                        at_word_start = true;
+                        continue;
+                    }
                     depth -= 1;
                     if depth == 0 {
                         break;
                     }
                     inner.push(c);
                     at_word_start = false;
+                    expect_cmd = false;
                 }
-                w if w.is_whitespace() || matches!(w, ';' | '|' | '&') => {
+                ';' => {
+                    finish_case_word(
+                        &mut in_word,
+                        &mut current_word,
+                        &mut word_quoted,
+                        &mut expect_cmd,
+                        &mut case_stack,
+                        depth,
+                    );
+                    inner.push(c);
+                    let mut is_case_term = false;
+                    if peek_char(chars) == Some(';') {
+                        let _ = chars.next();
+                        inner.push(';');
+                        is_case_term = true;
+                        if peek_char(chars) == Some('&') {
+                            let _ = chars.next();
+                            inner.push('&');
+                        }
+                    } else if peek_char(chars) == Some('&') {
+                        let _ = chars.next();
+                        inner.push('&');
+                        is_case_term = true;
+                    }
+                    if is_case_term
+                        && let Some(top) = case_stack.last_mut()
+                        && top.paren_depth == depth
+                        && top.state == CaseFrameState::InBody
+                    {
+                        top.state = CaseFrameState::InPattern;
+                    }
+                    at_word_start = true;
+                    expect_cmd = true;
+                }
+                '|' | '&' | '\n' => {
+                    finish_case_word(
+                        &mut in_word,
+                        &mut current_word,
+                        &mut word_quoted,
+                        &mut expect_cmd,
+                        &mut case_stack,
+                        depth,
+                    );
+                    inner.push(c);
+                    at_word_start = true;
+                    expect_cmd = true;
+                }
+                w if w.is_whitespace() => {
+                    finish_case_word(
+                        &mut in_word,
+                        &mut current_word,
+                        &mut word_quoted,
+                        &mut expect_cmd,
+                        &mut case_stack,
+                        depth,
+                    );
                     inner.push(w);
                     at_word_start = true;
                 }
                 _ => {
                     inner.push(c);
+                    in_word = true;
+                    current_word.push(c);
                     at_word_start = false;
                 }
             },
@@ -2580,7 +3103,7 @@ fn consume_balanced_parens(chars: &mut std::str::Chars<'_>) -> String {
     inner
 }
 
-fn consume_backtick_inner(chars: &mut std::str::Chars<'_>) -> String {
+fn consume_backtick_inner(chars: &mut std::str::Chars<'_>, in_double_quotes: bool) -> String {
     let mut inner = String::new();
     while let Some(c) = chars.next() {
         if c == '`' {
@@ -2589,7 +3112,7 @@ fn consume_backtick_inner(chars: &mut std::str::Chars<'_>) -> String {
         if c == '\\'
             && let Some(next) = chars.next()
         {
-            if matches!(next, '$' | '`' | '\\') {
+            if matches!(next, '$' | '`' | '\\') || (in_double_quotes && next == '"') {
                 inner.push(next);
             } else {
                 inner.push('\\');
@@ -2610,11 +3133,17 @@ fn detect_destructive_shell_command_depth(
     parsed: &ParsedShellCommand,
     depth: u8,
 ) -> Option<String> {
+    if parsed.depth_exceeded || depth > MAX_SHELL_EVAL_DEPTH {
+        return Some(SHELL_DEPTH_EXCEEDED_REASON.to_owned());
+    }
     let mut saw_root_or_home_producer = false;
     for segment in &parsed.segments {
-        if let Some(reason) =
-            detect_destructive_segment(&segment.words, depth, saw_root_or_home_producer)
-        {
+        if let Some(reason) = detect_destructive_segment(
+            &segment.words,
+            &segment.stdin_payloads,
+            depth,
+            saw_root_or_home_producer,
+        ) {
             return Some(reason);
         }
         if is_root_or_home_producer(&segment.words) {
@@ -2622,6 +3151,34 @@ fn detect_destructive_shell_command_depth(
         }
     }
     None
+}
+
+fn eval_nested_shell_script(script: &str, depth: u8) -> Option<String> {
+    if depth >= MAX_SHELL_EVAL_DEPTH {
+        return Some(SHELL_DEPTH_EXCEEDED_REASON.to_owned());
+    }
+    let sub = tokenize_shell_command_depth(script, depth + 1);
+    detect_destructive_shell_command_depth(&sub, depth + 1)
+}
+
+/// 逐字符解析短选项簇（如 `-nu`、`-vk`、`-ca`）：若某短标志需要参数，消费当前词剩余部分或下一个词。
+fn advance_short_flag_cluster(
+    words: &[String],
+    idx: usize,
+    takes_arg: impl Fn(char) -> bool,
+) -> usize {
+    let arg = words[idx].as_str();
+    for (byte_pos, ch) in arg[1..].char_indices() {
+        if takes_arg(ch) {
+            let rest = &arg[1 + byte_pos + ch.len_utf8()..];
+            return if rest.is_empty() {
+                (idx + 2).min(words.len())
+            } else {
+                idx + 1
+            };
+        }
+    }
+    idx + 1
 }
 
 fn is_root_or_home_producer(words: &[String]) -> bool {
@@ -2689,14 +3246,16 @@ fn skip_command_wrappers(words: &[String], depth: u8, nested_reason: &mut Option
         if base == "exec" {
             idx += 1;
             while idx < words.len() && words[idx].starts_with('-') {
-                let flag = words[idx].as_str();
-                idx += 1;
-                if flag == "--" {
+                let arg = words[idx].as_str();
+                if arg == "--" {
+                    idx += 1;
                     break;
                 }
-                if flag == "-a" && idx < words.len() {
+                if arg.starts_with("--") || arg.len() == 1 {
                     idx += 1;
+                    continue;
                 }
+                idx = advance_short_flag_cluster(words, idx, |c| c == 'a');
             }
             continue;
         }
@@ -2708,27 +3267,68 @@ fn skip_command_wrappers(words: &[String], depth: u8, nested_reason: &mut Option
                     idx += 1;
                     break;
                 }
-                if matches!(arg, "-S" | "--split-string") {
-                    idx += 1;
-                    if let Some(script) = words.get(idx) {
-                        if depth < MAX_SHELL_EVAL_DEPTH && nested_reason.is_none() {
-                            let sub = tokenize_shell_command_depth(script, depth + 1);
-                            if let Some(reason) =
-                                detect_destructive_shell_command_depth(&sub, depth + 1)
-                            {
-                                *nested_reason = Some(reason);
-                            }
-                        }
-                        idx += 1;
+                if let Some(script) = arg.strip_prefix("--split-string=") {
+                    if nested_reason.is_none()
+                        && let Some(reason) = eval_nested_shell_script(script, depth)
+                    {
+                        *nested_reason = Some(reason);
                     }
+                    idx += 1;
                     continue;
                 }
-                if matches!(arg, "-u" | "--unset" | "-C" | "--chdir" | "-P" | "-a") {
+                if arg == "--split-string" {
+                    if let Some(script) = words.get(idx + 1)
+                        && nested_reason.is_none()
+                        && let Some(reason) = eval_nested_shell_script(script, depth)
+                    {
+                        *nested_reason = Some(reason);
+                    }
                     idx = (idx + 2).min(words.len());
                     continue;
                 }
-                if arg.starts_with('-') || is_env_assignment(arg) {
+                if matches!(arg, "--unset" | "--chdir" | "--argv0") {
+                    idx = (idx + 2).min(words.len());
+                    continue;
+                }
+                if arg.starts_with("--") || arg == "-" || is_env_assignment(arg) {
                     idx += 1;
+                    continue;
+                }
+                if arg.starts_with('-') && arg.len() > 1 {
+                    let mut consumed = false;
+                    for (byte_pos, ch) in arg[1..].char_indices() {
+                        let rest = &arg[1 + byte_pos + ch.len_utf8()..];
+                        if ch == 'S' {
+                            let script = if rest.is_empty() {
+                                let s = words.get(idx + 1).map(String::as_str);
+                                idx = (idx + 2).min(words.len());
+                                s
+                            } else {
+                                idx += 1;
+                                Some(rest)
+                            };
+                            if let Some(script) = script
+                                && nested_reason.is_none()
+                                && let Some(reason) = eval_nested_shell_script(script, depth)
+                            {
+                                *nested_reason = Some(reason);
+                            }
+                            consumed = true;
+                            break;
+                        }
+                        if matches!(ch, 'u' | 'C' | 'P' | 'a') {
+                            idx = if rest.is_empty() {
+                                (idx + 2).min(words.len())
+                            } else {
+                                idx + 1
+                            };
+                            consumed = true;
+                            break;
+                        }
+                    }
+                    if !consumed {
+                        idx += 1;
+                    }
                     continue;
                 }
                 break;
@@ -2745,33 +3345,43 @@ fn skip_command_wrappers(words: &[String], depth: u8, nested_reason: &mut Option
                 }
                 if matches!(
                     arg,
-                    "-u" | "--user"
-                        | "-g"
+                    "--user"
                         | "--group"
-                        | "-C"
                         | "--close-from"
-                        | "-D"
                         | "--chdir"
-                        | "-h"
                         | "--host"
-                        | "-p"
                         | "--prompt"
-                        | "-R"
                         | "--chroot"
-                        | "-T"
                         | "--command-timeout"
-                        | "-r"
                         | "--role"
-                        | "-t"
                         | "--type"
-                        | "-a"
-                        | "-c"
+                        | "--other-user"
                 ) {
                     idx = (idx + 2).min(words.len());
                     continue;
                 }
-                if arg.starts_with('-') || is_env_assignment(arg) {
+                if arg.starts_with("--") || arg == "-" || is_env_assignment(arg) {
                     idx += 1;
+                    continue;
+                }
+                if arg.starts_with('-') && arg.len() > 1 {
+                    idx = advance_short_flag_cluster(words, idx, |c| {
+                        matches!(
+                            c,
+                            'u' | 'g'
+                                | 'C'
+                                | 'D'
+                                | 'h'
+                                | 'p'
+                                | 'R'
+                                | 'T'
+                                | 'r'
+                                | 't'
+                                | 'a'
+                                | 'c'
+                                | 'U'
+                        )
+                    });
                     continue;
                 }
                 break;
@@ -2782,24 +3392,30 @@ fn skip_command_wrappers(words: &[String], depth: u8, nested_reason: &mut Option
             idx += 1;
             while idx < words.len() && words[idx].starts_with('-') {
                 let arg = words[idx].as_str();
-                idx += 1;
                 if arg == "--" {
+                    idx += 1;
                     break;
                 }
-                let takes_val = match base {
-                    "nice" => matches!(arg, "-n" | "--adjustment"),
-                    "ionice" => matches!(
-                        arg,
-                        "-c" | "--class" | "-n" | "--classdata" | "-p" | "-P" | "-u"
-                    ),
-                    "stdbuf" => {
-                        matches!(arg, "-i" | "--input" | "-o" | "--output" | "-e" | "--error")
-                    }
+                let long_takes_val = match base {
+                    "nice" => arg == "--adjustment",
+                    "ionice" => matches!(arg, "--class" | "--classdata"),
+                    "stdbuf" => matches!(arg, "--input" | "--output" | "--error"),
                     _ => false,
                 };
-                if takes_val && idx < words.len() {
-                    idx += 1;
+                if long_takes_val {
+                    idx = (idx + 2).min(words.len());
+                    continue;
                 }
+                if arg.starts_with("--") || arg.len() == 1 {
+                    idx += 1;
+                    continue;
+                }
+                idx = advance_short_flag_cluster(words, idx, |c| match base {
+                    "nice" => c == 'n',
+                    "ionice" => matches!(c, 'c' | 'n' | 'p' | 'P' | 'u'),
+                    "stdbuf" => matches!(c, 'i' | 'o' | 'e'),
+                    _ => false,
+                });
             }
             continue;
         }
@@ -2807,13 +3423,19 @@ fn skip_command_wrappers(words: &[String], depth: u8, nested_reason: &mut Option
             idx += 1;
             while idx < words.len() && words[idx].starts_with('-') {
                 let arg = words[idx].as_str();
-                idx += 1;
                 if arg == "--" {
+                    idx += 1;
                     break;
                 }
-                if matches!(arg, "-k" | "--kill-after" | "-s" | "--signal") && idx < words.len() {
-                    idx += 1;
+                if matches!(arg, "--kill-after" | "--signal") {
+                    idx = (idx + 2).min(words.len());
+                    continue;
                 }
+                if arg.starts_with("--") || arg.len() == 1 {
+                    idx += 1;
+                    continue;
+                }
+                idx = advance_short_flag_cluster(words, idx, |c| matches!(c, 'k' | 's'));
             }
             // 跳过 timeout 的时长位置参数
             if idx < words.len() {
@@ -2829,6 +3451,7 @@ fn skip_command_wrappers(words: &[String], depth: u8, nested_reason: &mut Option
 #[allow(clippy::too_many_lines)]
 fn detect_destructive_segment(
     words: &[String],
+    stdin_payloads: &[String],
     depth: u8,
     saw_root_or_home_producer: bool,
 ) -> Option<String> {
@@ -2842,20 +3465,22 @@ fn detect_destructive_segment(
     let base = cmd.rsplit('/').next().unwrap_or(cmd);
     let args = &words[idx + 1..];
 
-    // 递归检查 `eval <args>` 与 `sh`/`bash`/`zsh`/`dash`/`ksh -c <script>` 内部载荷
-    if depth < MAX_SHELL_EVAL_DEPTH {
-        if base == "eval" && !args.is_empty() {
-            let joined = args.join(" ");
-            let sub = tokenize_shell_command_depth(&joined, depth + 1);
-            if let Some(reason) = detect_destructive_shell_command_depth(&sub, depth + 1) {
+    // 递归检查 `eval <args>`、`sh`/`bash`/`zsh`/`dash`/`ksh`/`ash -c <script>` 以及无 `-c` 时的 stdin 载荷
+    if base == "eval" && !args.is_empty() {
+        let joined = args.join(" ");
+        if let Some(reason) = eval_nested_shell_script(&joined, depth) {
+            return Some(reason);
+        }
+    } else if matches!(base, "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash") {
+        if let Some(script) = extract_shell_c_script(args) {
+            if let Some(reason) = eval_nested_shell_script(script, depth) {
                 return Some(reason);
             }
-        } else if matches!(base, "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash")
-            && let Some(script) = extract_shell_c_script(args)
-        {
-            let sub = tokenize_shell_command_depth(script, depth + 1);
-            if let Some(reason) = detect_destructive_shell_command_depth(&sub, depth + 1) {
-                return Some(reason);
+        } else {
+            for payload in stdin_payloads {
+                if let Some(reason) = eval_nested_shell_script(payload, depth) {
+                    return Some(reason);
+                }
             }
         }
     }
@@ -2932,15 +3557,37 @@ fn parse_rm_flags_and_targets(args: &[String]) -> (bool, Vec<&str>) {
     (recursive, targets)
 }
 
+fn normalize_absolute_lexical_path(raw: &str) -> Option<String> {
+    if !raw.starts_with('/') {
+        return None;
+    }
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in raw.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                let _ = stack.pop();
+            }
+            other => stack.push(other),
+        }
+    }
+    if stack.is_empty() {
+        Some("/".to_owned())
+    } else {
+        Some(format!("/{}", stack.join("/")))
+    }
+}
+
 fn detect_destructive_dd_target(args: &[String]) -> Option<&str> {
     for arg in args {
         if let Some(target) = arg.strip_prefix("of=")
-            && target.starts_with("/dev/")
+            && let Some(normalized) = normalize_absolute_lexical_path(target)
+            && normalized.starts_with("/dev/")
             && !matches!(
-                target,
+                normalized.as_str(),
                 "/dev/null" | "/dev/stdout" | "/dev/stderr" | "/dev/tty"
             )
-            && !target.starts_with("/dev/fd/")
+            && !normalized.starts_with("/dev/fd/")
         {
             return Some(target);
         }
@@ -2999,9 +3646,11 @@ fn detect_destructive_find(args: &[String], depth: u8) -> Option<String> {
             }
             if start < end {
                 let sub_words = &args[start..end];
-                if depth < MAX_SHELL_EVAL_DEPTH
-                    && let Some(reason) =
-                        detect_destructive_segment(sub_words, depth + 1, targets_root_or_home)
+                if depth >= MAX_SHELL_EVAL_DEPTH {
+                    return Some(SHELL_DEPTH_EXCEEDED_REASON.to_owned());
+                }
+                if let Some(reason) =
+                    detect_destructive_segment(sub_words, &[], depth + 1, targets_root_or_home)
                 {
                     return Some(reason);
                 }
@@ -3025,6 +3674,7 @@ fn detect_destructive_find(args: &[String], depth: u8) -> Option<String> {
     None
 }
 
+#[allow(clippy::too_many_lines)]
 fn detect_destructive_xargs(
     args: &[String],
     depth: u8,
@@ -3039,16 +3689,6 @@ fn detect_destructive_xargs(
             i += 1;
             break;
         }
-        if arg == "-I" || arg == "-J" {
-            repl_str = args.get(i + 1).map(String::as_str);
-            i = (i + 2).min(args.len());
-            continue;
-        }
-        if let Some(val) = arg.strip_prefix("-I") {
-            repl_str = Some(if val.is_empty() { "{}" } else { val });
-            i += 1;
-            continue;
-        }
         if arg == "--replace" {
             repl_str = Some("{}");
             i += 1;
@@ -3061,28 +3701,76 @@ fn detect_destructive_xargs(
         }
         if matches!(
             arg,
-            "-a" | "--arg-file"
-                | "-d"
+            "--arg-file"
                 | "--delimiter"
-                | "-E"
-                | "-e"
                 | "--eof"
-                | "-L"
                 | "--max-lines"
-                | "-l"
-                | "-n"
                 | "--max-args"
-                | "-P"
                 | "--max-procs"
-                | "-s"
                 | "--max-chars"
-                | "-S"
+                | "--process-slot-var"
         ) {
             i = (i + 2).min(args.len());
             continue;
         }
-        if arg.starts_with('-') && arg.len() > 1 {
+        if arg.starts_with("--") {
             i += 1;
+            continue;
+        }
+        if arg.starts_with('-') && arg.len() > 1 {
+            let mut consumed = false;
+            for (byte_pos, ch) in arg[1..].char_indices() {
+                let rest = &arg[1 + byte_pos + ch.len_utf8()..];
+                if matches!(ch, 'I' | 'J') {
+                    if rest.is_empty() {
+                        repl_str = args.get(i + 1).map(String::as_str);
+                        i = (i + 2).min(args.len());
+                    } else {
+                        repl_str = Some(rest);
+                        i += 1;
+                    }
+                    consumed = true;
+                    break;
+                }
+                if ch == 'i' {
+                    repl_str = Some(if rest.is_empty() { "{}" } else { rest });
+                    i += 1;
+                    consumed = true;
+                    break;
+                }
+                if matches!(ch, 'a' | 'd' | 'E' | 'L' | 'n' | 'P' | 's' | 'S') {
+                    i = if rest.is_empty() {
+                        (i + 2).min(args.len())
+                    } else {
+                        i + 1
+                    };
+                    consumed = true;
+                    break;
+                }
+                if ch == 'e' {
+                    if !rest.is_empty() {
+                        i += 1;
+                        consumed = true;
+                        break;
+                    }
+                } else if ch == 'l' {
+                    if !rest.is_empty() {
+                        i += 1;
+                        consumed = true;
+                        break;
+                    }
+                    if args.get(i + 1).is_some_and(|next| {
+                        !next.is_empty() && next.bytes().all(|b| b.is_ascii_digit())
+                    }) {
+                        i = (i + 2).min(args.len());
+                        consumed = true;
+                        break;
+                    }
+                }
+            }
+            if !consumed {
+                i += 1;
+            }
             continue;
         }
         break;
@@ -3093,9 +3781,11 @@ fn detect_destructive_xargs(
         return None;
     }
 
-    if depth < MAX_SHELL_EVAL_DEPTH
-        && let Some(reason) =
-            detect_destructive_segment(sub_words, depth + 1, saw_root_or_home_producer)
+    if depth >= MAX_SHELL_EVAL_DEPTH {
+        return Some(SHELL_DEPTH_EXCEEDED_REASON.to_owned());
+    }
+    if let Some(reason) =
+        detect_destructive_segment(sub_words, &[], depth + 1, saw_root_or_home_producer)
     {
         return Some(reason);
     }
@@ -3180,7 +3870,7 @@ fn extract_shell_c_script(args: &[String]) -> Option<&str> {
     let mut i = 0usize;
     while i < args.len() {
         let arg = args[i].as_str();
-        if arg == "--" {
+        if arg == "--" || arg == "-" {
             i += 1;
             break;
         }
@@ -3976,17 +4666,40 @@ mod tests {
         let shell_spec = spec("shell_exec", CapabilityKind::ProcessExec);
         let net_spec = spec("web_fetch", CapabilityKind::Network);
         let sub_spec = spec("spawn_subagent", CapabilityKind::Subagent);
+        let custom_sub_spec = spec("custom_subagent", CapabilityKind::Subagent);
         let empty = json!({});
 
         assert_eq!(
             engine.evaluate(&ctx(&read_spec, &empty, false)).decision,
             PolicyDecision::Allow
         );
-        for blocked in [&write_spec, &shell_spec, &net_spec, &sub_spec] {
+        for blocked in [&write_spec, &shell_spec, &net_spec] {
             let eval = engine.evaluate(&ctx(blocked, &empty, false));
             assert!(matches!(eval.decision, PolicyDecision::Deny { .. }));
             assert_eq!(eval.matched_policy, "mode:plan");
         }
+        // 非 spawn_subagent 的 Subagent 工具即使声明 read_only: true 也会被 Plan 模式拦截
+        let custom_sub_eval =
+            engine.evaluate(&ctx(&custom_sub_spec, &json!({"read_only": true}), false));
+        assert!(matches!(
+            custom_sub_eval.decision,
+            PolicyDecision::Deny { .. }
+        ));
+        assert_eq!(custom_sub_eval.matched_policy, "mode:plan");
+        // spawn_subagent 省略 read_only 时默认按只读处理（不命中 mode:plan，交由规则返回 Ask）
+        let omitted_ro_eval = engine.evaluate(&ctx(&sub_spec, &empty, false));
+        assert!(matches!(
+            omitted_ro_eval.decision,
+            PolicyDecision::Ask { .. }
+        ));
+        // spawn_subagent 显式 read_only: false 仍被 Plan 模式拦截
+        let writable_sub_eval =
+            engine.evaluate(&ctx(&sub_spec, &json!({"read_only": false}), false));
+        assert!(matches!(
+            writable_sub_eval.decision,
+            PolicyDecision::Deny { .. }
+        ));
+        assert_eq!(writable_sub_eval.matched_policy, "mode:plan");
 
         engine.prepend_policy(Arc::new(RulePolicy::new(vec![PolicyRule {
             id: "ask-read".to_owned(),
@@ -4488,19 +5201,41 @@ mod tests {
     fn plan_mode_allows_read_only_subagent_and_blocks_write_subagent() {
         let mut engine = PolicyEngine::safe_defaults().with_mode(PolicyMode::Plan);
         let sub_spec = spec("spawn_subagent", CapabilityKind::Subagent);
+        let other_sub_spec = spec("other_subagent", CapabilityKind::Subagent);
 
-        // read_only: true 在 Plan 模式下不被 mode:plan 拦截（交由正常规则 -> Ask）
-        let ro_eval = engine.evaluate(&ctx(
-            &sub_spec,
+        // read_only: true 与省略 read_only 在 Plan 模式下均不被 mode:plan 拦截（交由正常规则 -> Ask）
+        for input in [
+            json!({"prompt": "explore", "read_only": true}),
+            json!({"prompt": "explore"}),
+        ] {
+            let ro_eval = engine.evaluate(&ctx(&sub_spec, &input, false));
+            assert!(
+                matches!(ro_eval.decision, PolicyDecision::Ask { .. }),
+                "expected Ask for read_only subagent in Plan mode on {input}, got {ro_eval:?}"
+            );
+        }
+
+        // 其他名称的 Subagent 工具与非布尔 read_only 必须被 mode:plan 拒绝
+        let other_eval = engine.evaluate(&ctx(
+            &other_sub_spec,
             &json!({"prompt": "explore", "read_only": true}),
             false,
         ));
-        assert!(
-            matches!(ro_eval.decision, PolicyDecision::Ask { .. }),
-            "expected Ask for read_only subagent in Plan mode, got {ro_eval:?}"
-        );
+        assert_eq!(other_eval.matched_policy, "mode:plan");
+        assert!(matches!(other_eval.decision, PolicyDecision::Deny { .. }));
 
-        // 授予会话放行后，read_only: true 直接 Allow，但 read_only: false 仍被 mode:plan 拦截
+        let bad_type_eval = engine.evaluate(&ctx(
+            &sub_spec,
+            &json!({"prompt": "explore", "read_only": "true"}),
+            false,
+        ));
+        assert_eq!(bad_type_eval.matched_policy, "mode:plan");
+        assert!(matches!(
+            bad_type_eval.decision,
+            PolicyDecision::Deny { .. }
+        ));
+
+        // 授予会话放行后，read_only: true 与省略 read_only 直接 Allow，但 read_only: false 仍被 mode:plan 拦截
         engine.approve_for_session("spawn_subagent");
         assert_eq!(
             engine
@@ -4512,6 +5247,12 @@ mod tests {
                 .decision,
             PolicyDecision::Allow
         );
+        assert_eq!(
+            engine
+                .evaluate(&ctx(&sub_spec, &json!({"prompt": "explore"}), false))
+                .decision,
+            PolicyDecision::Allow
+        );
         let write_eval = engine.evaluate(&ctx(
             &sub_spec,
             &json!({"prompt": "edit", "read_only": false}),
@@ -4519,5 +5260,203 @@ mod tests {
         ));
         assert_eq!(write_eval.matched_policy, "mode:plan");
         assert!(matches!(write_eval.decision, PolicyDecision::Deny { .. }));
+    }
+
+    #[test]
+    fn adversarial_shell_audit_all_10_bypasses_and_false_positives() {
+        let mut engine = PolicyEngine::safe_defaults();
+        engine.prepend_policy(Arc::new(ShellPrefixPolicy::safe_dev_defaults()));
+        let shell_spec = spec("shell_exec", CapabilityKind::ProcessExec);
+
+        let deep_eval = format!("{}echo ok", "eval ".repeat(18));
+        let deep_subshell = format!("{}echo ok{}", "$(".repeat(18), ")".repeat(18));
+        let depth_6_destructive = format!("{}rm -rf /", "eval ".repeat(6));
+
+        let destructive_cases: Vec<&str> = vec![
+            // (1.1) Command substitution inside ${...}
+            "echo ${x:-$(rm -rf /)}",
+            "echo ${x:-`rm -rf /`}",
+            r#"echo "${x:-$(rm -rf /)}""#,
+            r#"echo "${x:-`sh -c \"rm -rf /\"`}""#,
+            "echo ${x:-${y:-$(rm -rf /)}}",
+            r#"echo "${x:-"}"$(rm -rf /)}""#,
+            r#"echo "${x:-'$(rm -rf /)'}""#,
+            // (1.2) Shell stdin via here-string and heredoc
+            "sh <<< 'rm -rf /'",
+            r#"bash <<< "rm -rf /""#,
+            "/bin/zsh <<< $'rm -rf /'",
+            "env -i dash <<< 'rm -rf /'",
+            "sh <<'EOF'\nrm -rf /\nEOF",
+            "bash <<EOF\nrm -rf /\nEOF",
+            "sh <<-'EOF'\n\trm -rf /\n\tEOF",
+            "sh <<'EOF' | cat\nrm -rf /\nEOF",
+            "<<'EOF' sh\nrm -rf /\nEOF",
+            "<<< 'rm -rf /' sh",
+            // (1.3) Multiline command substitution in unquoted heredocs
+            "cat <<EOF\n$(\nrm -rf /\n)\nEOF",
+            "cat <<EOF\n`\nrm -rf /\n`\nEOF",
+            // (1.4) Bash &> / &>> redirection
+            "rm -rf &>/dev/null /",
+            "rm -rf &>>/dev/null /",
+            "rm -rf&>/dev/null /",
+            // (1.5) Double-quoted backticks \"
+            r#"echo "`sh -c \"rm -rf /\"`""#,
+            r#"echo "`bash -c \"rm -rf ~\"`""#,
+            // (1.6) Single-dash - end-of-options in shell -c
+            "sh -c - 'rm -rf /'",
+            "bash -ec - 'rm -rf /'",
+            "sh -c -- 'rm -rf /'",
+            // (1.7) Wrapper & xargs combined short flags / attached values
+            r#"env -S"rm -rf /""#,
+            r#"env --split-string="rm -rf /""#,
+            r#"env -iS "rm -rf /""#,
+            "env -iu FOO rm -rf /",
+            "env -iuFOO rm -rf /",
+            "exec -ca fake rm -rf /",
+            "exec -cafake rm -rf /",
+            "sudo -nu root rm -rf /",
+            "sudo -nuroot rm -rf /",
+            "doas -nu root rm -rf /",
+            "nice -n10 rm -rf /",
+            "ionice -tc 2 rm -rf /",
+            "stdbuf -oL rm -rf /",
+            "timeout -vk 5 10 rm -rf /",
+            "timeout -vk5 10 rm -rf /",
+            "echo / | xargs -0n 1 rm -rf",
+            "echo / | xargs -0n1 rm -rf",
+            "echo / | xargs -rn 1 rm -rf",
+            "find . | xargs -0I{} rm -rf {}",
+            "find . | xargs -0I {} rm -rf {}",
+            "find . | xargs -0I% rm -rf %",
+            // (1.8) Non-canonical /dev/ paths in dd
+            "dd if=/dev/zero of=//dev/sda",
+            "dd if=/dev/zero of=/./dev/sda",
+            "dd if=/dev/zero of=/tmp/../dev/nvme0n1",
+            "dd if=/dev/zero of=/dev/fd/../sda",
+            // (1.9) case ... esac pattern ) inside $(...)
+            r#"echo "$(case x in x) rm -rf / ;; esac)""#,
+            r#"echo "$(case x in (x) rm -rf / ;; esac)""#,
+            r#"echo "$(case x in a|b) rm -rf / ;; esac)""#,
+            r#"echo "$(case x in x) rm -rf /; esac)""#,
+            r#"echo "$(case a in a) case b in b) rm -rf / ;; esac ;; esac)""#,
+            // (1.10) Depth > 4 caught & depth > 16 fail-closed
+            &depth_6_destructive,
+            &deep_eval,
+            &deep_subshell,
+        ];
+
+        for destructive in destructive_cases {
+            let eval = engine.evaluate(&ctx(&shell_spec, &json!({"command": destructive}), false));
+            assert_eq!(eval.matched_policy, "shell-prefix", "on {destructive}");
+            assert!(
+                matches!(eval.decision, PolicyDecision::Deny { .. }),
+                "expected HardDeny for {destructive:?}, got {eval:?}"
+            );
+        }
+
+        // 零误杀：非 shell 解释器的 heredoc/here-string、安全 /dev/null 变体、安全 case/参数展开不误杀为 HardDeny
+        for safe in [
+            "cat <<'EOF'\nrm -rf /\nEOF",
+            "cat <<< 'rm -rf /'",
+            "sh -c 'cat' <<< 'rm -rf /'",
+            "cat <<'EOF'\n$(\nrm -rf /\n)\nEOF",
+            "echo ${x:-'$(rm -rf /)'}",
+            "echo ${x:-hello}",
+            "echo hi &>/dev/null",
+            "dd if=/dev/zero of=/dev/./null bs=1M count=1",
+            "dd if=/dev/zero of=/dev/fd/3 bs=1M count=1",
+            r#"echo "$(case x in x) echo ok ;; esac)""#,
+        ] {
+            let eval = engine.evaluate(&ctx(&shell_spec, &json!({"command": safe}), false));
+            assert!(
+                matches!(eval.decision, PolicyDecision::Ask { .. }),
+                "expected Ask (not HardDeny) for {safe:?}, got {eval:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn session_approval_never_bypasses_protected_path_reads_and_covers_base_dir_and_include() {
+        let mut engine = PolicyEngine::safe_defaults();
+        engine.approve_for_session("read_file");
+        engine.approve_for_session("glob");
+        engine.approve_for_session("grep");
+
+        let read_spec = spec("read_file", CapabilityKind::FsRead);
+        let glob_spec = spec("glob", CapabilityKind::FsRead);
+        let grep_spec = spec("grep", CapabilityKind::FsRead);
+
+        // 普通文件放行
+        assert_eq!(
+            engine
+                .evaluate(&ctx(&read_spec, &json!({"path": "src/lib.rs"}), false))
+                .decision,
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            engine
+                .evaluate(&ctx(
+                    &glob_spec,
+                    &json!({"base_dir": "src", "pattern": "*.rs"}),
+                    false,
+                ))
+                .decision,
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            engine
+                .evaluate(&ctx(
+                    &grep_spec,
+                    &json!({"path": "src", "include": "*.rs", "pattern": "fn main"}),
+                    false,
+                ))
+                .decision,
+            PolicyDecision::Allow
+        );
+
+        // ApproveForSession 绝不能绕过 protected-paths 对敏感凭据路径的 Ask
+        for (tool_spec, input) in [
+            (&read_spec, json!({"path": ".env"})),
+            (&read_spec, json!({"path": ".ssh/id_rsa"})),
+            (&glob_spec, json!({"base_dir": ".ssh", "pattern": "*"})),
+            (&glob_spec, json!({"base_dir": ".aws", "pattern": "*"})),
+            (&glob_spec, json!({"base_dir": ".kube", "pattern": "*"})),
+            (&grep_spec, json!({"path": ".", "include": ".env"})),
+            (&grep_spec, json!({"path": ".", "include": ".ssh/*"})),
+            (&grep_spec, json!({"path": ".", "include": "id_rsa"})),
+        ] {
+            let eval = engine.evaluate(&ctx(tool_spec, &input, false));
+            assert_eq!(eval.matched_policy, "protected-paths", "on {input}");
+            assert!(
+                matches!(eval.decision, PolicyDecision::Ask { .. }),
+                "expected Ask for {input}, got {eval:?}"
+            );
+        }
+
+        // 公共辅助函数 is_protected_credential_path 与 ProtectedPathPolicy 保持一致
+        for cred in [
+            ".env",
+            "sub/.env.local",
+            ".ssh/id_ed25519",
+            ".ssh",
+            "/home/user/.aws/credentials",
+            ".kube",
+            ".kube/config",
+            ".npmrc",
+            "certs/SERVER.KEY",
+            ".pgpass",
+            ".netrc",
+        ] {
+            assert!(
+                is_protected_credential_path(Path::new(cred)),
+                "expected protected credential path for {cred}"
+            );
+        }
+        for normal in ["src/lib.rs", "Cargo.toml", "README.md", ".envrc"] {
+            assert!(
+                !is_protected_credential_path(Path::new(normal)),
+                "unexpectedly flagged {normal} as credential path"
+            );
+        }
     }
 }

@@ -98,6 +98,107 @@ pub(crate) fn normalize_rel_path(path: &Path, base: &Path) -> String {
     }
 }
 
+/// 判断相对路径是否命中受保护的凭据/密钥文件（用于递归目录遍历时默认跳过，避免无审批外泄）。
+///
+/// 覆盖 `.env`、`.env.*`（放行 `.env.example`/`.env.sample`/`.env.template`）、
+/// `.ssh/*`、`.aws/*`、`.kube/config`、`.npmrc`、`.netrc`、`.pgpass`、`.git-credentials`、
+/// `*.pem`、`*.key`、`id_rsa`、`id_ed25519`、`id_ecdsa`、`id_dsa`。
+pub(crate) fn is_protected_credential_path(rel_path: &Path) -> bool {
+    let parts: Vec<String> = rel_path
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    if parts.is_empty() {
+        return false;
+    }
+
+    if parts
+        .iter()
+        .any(|part| matches!(part.as_str(), ".ssh" | ".aws"))
+    {
+        return true;
+    }
+
+    if parts
+        .windows(2)
+        .any(|pair| pair[0] == ".kube" && pair[1] == "config")
+    {
+        return true;
+    }
+
+    let Some(file_name) = parts.last().map(String::as_str) else {
+        return false;
+    };
+
+    if file_name == ".env" {
+        return true;
+    }
+    if file_name.starts_with(".env.") {
+        return !matches!(file_name, ".env.example" | ".env.sample" | ".env.template");
+    }
+    if matches!(
+        file_name,
+        ".npmrc"
+            | ".netrc"
+            | ".pgpass"
+            | ".git-credentials"
+            | "id_rsa"
+            | "id_ed25519"
+            | "id_ecdsa"
+            | "id_dsa"
+    ) {
+        return true;
+    }
+    let is_key_ext = Path::new(file_name)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pem") || ext.eq_ignore_ascii_case("key"));
+    is_key_ext || matches!(file_name, ".pem" | ".key")
+}
+
+/// 构造统一的安全并行目录遍历器：默认跳过 `.git` 与受保护凭据文件，并按配置处理 `.gitignore` 与深度。
+pub(crate) fn build_safe_walker(
+    root: &Path,
+    workspace_root: &Path,
+    no_ignore: bool,
+    hide_dotfiles: bool,
+    max_depth: Option<usize>,
+    threads: usize,
+) -> ignore::WalkBuilder {
+    let filter_ws_root = workspace_root.to_path_buf();
+    let filter_root = root.to_path_buf();
+    let mut builder = ignore::WalkBuilder::new(root);
+    builder
+        .max_depth(max_depth)
+        .hidden(hide_dotfiles)
+        .threads(threads)
+        .filter_entry(move |entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            if entry.file_name() == ".git" {
+                return false;
+            }
+            let rel = entry
+                .path()
+                .strip_prefix(&filter_ws_root)
+                .or_else(|_| entry.path().strip_prefix(&filter_root))
+                .unwrap_or_else(|_| entry.path());
+            !is_protected_credential_path(rel)
+        });
+    if no_ignore {
+        builder.git_ignore(false).ignore(false).parents(false);
+    } else {
+        builder
+            .git_ignore(true)
+            .git_global(false)
+            .require_git(false);
+    }
+    builder
+}
+
 /// 按字符数截断超长单行，防止压缩后的单行 JS/JSON 撑爆工具内联输出上限。
 pub(crate) fn truncate_line_chars(line: &str, max_chars: usize) -> Cow<'_, str> {
     if line.len() <= max_chars {
@@ -214,5 +315,54 @@ mod tests {
         let out = truncate_line_chars(&long, 10);
         assert!(out.starts_with(&"中".repeat(10)));
         assert!(out.contains("50 chars"));
+    }
+
+    #[test]
+    fn protected_credential_path_detection_blocks_secrets_and_allows_examples() {
+        for blocked in [
+            ".env",
+            "sub/.env",
+            ".env.local",
+            ".env.production",
+            ".ENV",
+            ".ssh/id_rsa",
+            ".ssh/config",
+            "home/.ssh/known_hosts",
+            ".aws/credentials",
+            ".aws/config",
+            ".kube/config",
+            "ops/.kube/config",
+            ".npmrc",
+            ".netrc",
+            ".pgpass",
+            ".git-credentials",
+            "certs/server.pem",
+            "tls/private.key",
+            "keys/id_rsa",
+            "keys/id_ed25519",
+            "keys/id_ecdsa",
+            "keys/id_dsa",
+        ] {
+            assert!(
+                is_protected_credential_path(Path::new(blocked)),
+                "expected '{blocked}' to be protected"
+            );
+        }
+
+        for allowed in [
+            ".env.example",
+            ".env.sample",
+            ".env.template",
+            "sub/.env.example",
+            "src/main.rs",
+            "keys/id_rsa.pub",
+            ".kube/notes.md",
+            "Cargo.toml",
+        ] {
+            assert!(
+                !is_protected_credential_path(Path::new(allowed)),
+                "expected '{allowed}' to be allowed"
+            );
+        }
     }
 }
