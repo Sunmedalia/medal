@@ -628,16 +628,24 @@ impl ComposerState {
 
     /// 计算多行输入框所需的动态高度（包含上下边框与可选搜索行）。
     pub fn desired_height(&self, total_width: u16, max_height: u16) -> u16 {
-        let inner_w = total_width.saturating_sub(6).max(8);
+        let inner_w = if max_height < 3 {
+            total_width.saturating_sub(2).max(4)
+        } else {
+            total_width.saturating_sub(6).max(8)
+        };
         let layout = compute_visual_layout(&self.text, self.cursor, inner_w);
         let extra = u16::from(self.reverse_search.is_some());
         let rows = u16::try_from(layout.rows.len()).unwrap_or(u16::MAX);
-        rows.saturating_add(2)
-            .saturating_add(extra)
-            .clamp(3, max_height.max(3))
+        if max_height < 3 {
+            rows.saturating_add(extra).clamp(1, max_height.max(1))
+        } else {
+            rows.saturating_add(2)
+                .saturating_add(extra)
+                .clamp(3, max_height)
+        }
     }
 
-    /// 渲染带柔和灰白圆角细边框与上下文高亮的多行输入框，并返回相对视口起点的硬件光标位置。
+    /// 渲染带柔和灰白圆角细边框与上下文高亮的多行输入框（极矮终端自动退化为无边框模式），并返回相对视口起点的硬件光标位置。
     pub fn render(
         &self,
         area: Rect,
@@ -645,8 +653,11 @@ impl ComposerState {
         theme: &ThemePalette,
         ctx: ComposerRenderCtx<'_>,
     ) -> Option<(u16, u16)> {
-        if area.width < 7 || area.height < 3 {
+        if area.width < 4 || area.height == 0 {
             return None;
+        }
+        if area.height < 3 || area.width < 7 {
+            return Some(self.render_borderless_compact(area, buf, theme, ctx));
         }
         let border_style = theme.composer_border;
         let box_w = usize::from(area.width);
@@ -722,6 +733,105 @@ impl ComposerState {
             .saturating_add(u16::try_from(layout.cursor_col).unwrap_or(0))
             .min(max_cx);
         Some((cursor_x, cursor_y))
+    }
+
+    fn render_borderless_compact(
+        &self,
+        area: Rect,
+        buf: &mut Buffer,
+        theme: &ThemePalette,
+        ctx: ComposerRenderCtx<'_>,
+    ) -> (u16, u16) {
+        let inner_w = area.width.saturating_sub(2).max(1);
+        let layout = compute_visual_layout(&self.text, self.cursor, inner_w);
+        let search_rows = usize::from(self.reverse_search.is_some() && area.height >= 2);
+        let visible_rows = usize::from(area.height).saturating_sub(search_rows);
+        let scroll_row = if layout.cursor_row >= visible_rows && visible_rows > 0 {
+            layout.cursor_row + 1 - visible_rows
+        } else {
+            0
+        };
+        let prompt_glyph = if self.is_shell_mode() {
+            Span::styled("! ", theme.shell_accent)
+        } else if ctx.busy {
+            Span::styled("↳ ", theme.accent)
+        } else {
+            Span::styled("❯ ", theme.user_bar)
+        };
+        if area.height == 1
+            && let Some(rs) = &self.reverse_search
+        {
+            return self.render_reverse_search_row(
+                rs,
+                area,
+                buf,
+                theme,
+                theme.composer_border,
+                usize::from(area.width),
+            );
+        }
+        for idx in 0..visible_rows {
+            let row_y = area.y.saturating_add(u16::try_from(idx).unwrap_or(0));
+            let visual_idx = scroll_row + idx;
+            let pfx = if visual_idx == 0 {
+                prompt_glyph.clone()
+            } else {
+                Span::raw("  ")
+            };
+            let mut spans = vec![pfx];
+            if let Some(vrow) = layout.rows.get(visual_idx)
+                && !self.text.is_empty()
+            {
+                spans.extend(style_composer_slice(
+                    &self.text,
+                    vrow.start,
+                    vrow.end,
+                    &self.pastes,
+                    theme,
+                ));
+            } else if visual_idx == 0 && self.text.is_empty() {
+                let placeholder = if let Some(msg) = ctx.copy_notice {
+                    format!("✓ {msg}")
+                } else if ctx.busy {
+                    "Steer this turn…".to_owned()
+                } else if !ctx.provider_ready {
+                    "Press Enter to connect".to_owned()
+                } else {
+                    "Message medal…".to_owned()
+                };
+                let clipped =
+                    crate::wrap::truncate_str_to_width(&placeholder, usize::from(inner_w));
+                spans.push(Span::styled(clipped, theme.dim));
+            }
+            Line::from(spans).render(Rect::new(area.x, row_y, area.width, 1), buf);
+        }
+        if search_rows > 0
+            && let Some(rs) = &self.reverse_search
+        {
+            let sy = area
+                .y
+                .saturating_add(u16::try_from(visible_rows).unwrap_or(0));
+            return self.render_reverse_search_row(
+                rs,
+                Rect::new(area.x, sy, area.width, 1),
+                buf,
+                theme,
+                theme.composer_border,
+                usize::from(area.width),
+            );
+        }
+        let rel_row = layout.cursor_row.saturating_sub(scroll_row);
+        let cy = area
+            .y
+            .saturating_add(u16::try_from(rel_row).unwrap_or(0))
+            .min(area.y.saturating_add(area.height.saturating_sub(1)));
+        let max_cx = area.x.saturating_add(area.width.saturating_sub(1));
+        let cx = area
+            .x
+            .saturating_add(2)
+            .saturating_add(u16::try_from(layout.cursor_col).unwrap_or(0))
+            .min(max_cx);
+        (cx, cy)
     }
 
     #[expect(clippy::too_many_arguments, reason = "internal render helper")]
@@ -887,15 +997,26 @@ fn render_composer_top_border(
     theme: &ThemePalette,
 ) {
     let avail = box_w.saturating_sub(2);
-    let (right_tag, right_style) = if let Some(msg) = copy_notice {
+    let (raw_right, right_style) = if let Some(msg) = copy_notice {
         (format!(" ✓ {msg} "), theme.success)
     } else if visual_line_count > 1 {
         (format!(" {visual_line_count} lines "), theme.dim)
     } else {
         (String::new(), theme.dim)
     };
+    let (right_tag, show_right) = if raw_right.is_empty() {
+        (String::new(), false)
+    } else if copy_notice.is_some() && avail >= 6 {
+        let budget = avail.saturating_sub(2);
+        let clipped = crate::wrap::truncate_str_to_width(&raw_right, budget);
+        let w = display_width(&clipped);
+        (clipped, w > 0 && avail > w + 1)
+    } else {
+        let rw = display_width(&raw_right);
+        let show = avail > rw + 4;
+        (raw_right, show)
+    };
     let right_w = display_width(&right_tag);
-    let show_right = !right_tag.is_empty() && avail > right_w + 4;
     let right_suffix_w = if show_right { right_w + 1 } else { 0 };
 
     let left_budget = avail.saturating_sub(right_suffix_w).saturating_sub(2);
@@ -1364,5 +1485,50 @@ mod tests {
         );
         assert!(!comp.is_reverse_searching());
         assert_eq!(comp.text(), "keep this draft");
+    }
+
+    #[test]
+    fn borderless_compact_fallback_and_narrow_copy_notice_work() {
+        let theme = ThemePalette::adaptive(true);
+        let mut comp = ComposerState::new();
+        comp.set_text("hello\nworld");
+        assert_eq!(comp.desired_height(30, 1), 1);
+        assert_eq!(comp.desired_height(30, 2), 2);
+        comp.set_text("hello");
+        assert_eq!(comp.desired_height(30, 2), 1);
+
+        let area1 = Rect::new(0, 0, 16, 1);
+        let mut buf1 = Buffer::empty(area1);
+        let cur1 = comp.render(
+            area1,
+            &mut buf1,
+            &theme,
+            ComposerRenderCtx {
+                busy: false,
+                provider_ready: true,
+                inline_hint: None,
+                copy_notice: None,
+            },
+        );
+        assert_eq!(cur1, Some((7, 0)));
+        assert_eq!(buf1.cell((0, 0)).unwrap().symbol(), "❯");
+
+        let area2 = Rect::new(0, 0, 14, 3);
+        let mut buf2 = Buffer::empty(area2);
+        let _ = comp.render(
+            area2,
+            &mut buf2,
+            &theme,
+            ComposerRenderCtx {
+                busy: false,
+                provider_ready: true,
+                inline_hint: None,
+                copy_notice: Some("Copied 123456 chars"),
+            },
+        );
+        let top_row: String = (0..14)
+            .map(|x| buf2.cell((x, 0)).unwrap().symbol())
+            .collect();
+        assert!(top_row.contains("✓"), "{top_row:?}");
     }
 }

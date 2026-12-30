@@ -61,7 +61,7 @@ pub fn render_unified_diff(
     if total > shown {
         let hidden = total.saturating_sub(shown);
         out.push(Line::from(Span::styled(
-            format!("  … +{hidden} more diff line(s)"),
+            format!("  … +{hidden} more diff line(s) (/fs to expand)"),
             theme.dim,
         )));
     }

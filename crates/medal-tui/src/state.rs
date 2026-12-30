@@ -14,7 +14,7 @@ use medal_provider::{ModelPricing, WireProtocol};
 use serde_json::Value;
 
 use crate::composer::ComposerState;
-use crate::fullscreen::{FullscreenMouseOutcome, FullscreenState};
+use crate::fullscreen::{FullscreenExpandOutcome, FullscreenMouseOutcome, FullscreenState};
 use crate::markdown::{MarkdownRenderOptions, MarkdownStreamCollector};
 use crate::overlay_auth::{AuthOverlayState, AuthProbeStatus, ProviderAuthItem};
 use crate::overlay_doctor::{DoctorCheckItem, DoctorOverlayState};
@@ -897,14 +897,24 @@ impl TuiState {
             .map(|(msg, _)| msg.as_str())
     }
 
-    fn trigger_copy(&mut self, text: String) -> Vec<TuiAction> {
+    pub(crate) fn trigger_copy(&mut self, text: String) -> Vec<TuiAction> {
+        let line_count = text.lines().count().max(1);
         let label = if text.contains('\n') {
-            format!("Copied {} lines", text.lines().count().max(1))
+            if line_count == 1 {
+                "Copied 1 line".to_owned()
+            } else {
+                format!("Copied {line_count} lines")
+            }
         } else {
             format!("Copied {} chars", text.chars().count())
         };
         self.copy_toast = Some((label, self.tick_count.saturating_add(25)));
         vec![TuiAction::CopyToClipboard(text)]
+    }
+
+    fn open_overlay(&mut self, overlay: ActiveOverlay) {
+        self.fullscreen.clear_selection();
+        self.overlay = Some(overlay);
     }
 
     /// 是否正处于双击 `Ctrl+C` 退出确认窗口内。
@@ -1013,6 +1023,7 @@ impl TuiState {
             handle_overlay_paste(overlay, raw, &self.config.workspace_path);
             return;
         }
+        self.fullscreen.clear_selection();
         self.composer.handle_paste(raw);
         self.refresh_autocomplete();
     }
@@ -1065,7 +1076,7 @@ impl TuiState {
         if self.is_fullscreen()
             && self.overlay.is_none()
             && matches!(key.code, KeyCode::Char('c' | 'C'))
-            && ((ctrl && shift)
+            && ((ctrl && (shift || key.code == KeyCode::Char('C')))
                 || key.modifiers.contains(KeyModifiers::SUPER)
                 || (key.modifiers.contains(KeyModifiers::ALT) && !ctrl))
         {
@@ -1094,6 +1105,7 @@ impl TuiState {
             return Some(Vec::new());
         }
         if ctrl && key.code == KeyCode::Char('t') {
+            self.fullscreen.clear_selection();
             self.show_live_thinking = !self.show_live_thinking;
             let state_word = if self.show_live_thinking {
                 "expanded"
@@ -1128,6 +1140,7 @@ impl TuiState {
             return Vec::new();
         }
         if ctrl && key.code == KeyCode::Char('r') {
+            self.fullscreen.clear_selection();
             self.composer.start_reverse_search();
             self.autocomplete.clear();
             return Vec::new();
@@ -1187,6 +1200,14 @@ impl TuiState {
                 }
                 KeyCode::End if alt && !ctrl => {
                     self.fullscreen.jump_bottom();
+                    return Vec::new();
+                }
+                KeyCode::Char('e' | 'E') if alt && !ctrl => {
+                    if self.fullscreen.toggle_visible_expandable(&self.transcript)
+                        == FullscreenExpandOutcome::ToggleLiveThinking
+                    {
+                        self.show_live_thinking = !self.show_live_thinking;
+                    }
                     return Vec::new();
                 }
                 _ => {}
@@ -1340,6 +1361,7 @@ impl TuiState {
             let queued = self.composer.take_submission();
             self.autocomplete.clear();
             if !queued.is_empty() {
+                self.fullscreen.clear_selection();
                 self.composer.push_history(&queued);
                 self.follow_up_queue.push_back(queued);
             }
@@ -1359,6 +1381,7 @@ impl TuiState {
         match event {
             AgentEvent::TurnStarted { turn_id } => {
                 self.turn_pending = false;
+                self.fullscreen.live_tools_expanded = false;
                 self.fullscreen.invalidate_streaming_cache();
                 self.turn = TurnRuntimeState {
                     turn_id: Some(turn_id),
@@ -1563,7 +1586,7 @@ impl TuiState {
                 app.hotkeys_armed_after_tick = self.tick_count.saturating_add(4);
             }
             app.push(req);
-            self.overlay = Some(ActiveOverlay::Approval(app));
+            self.open_overlay(ActiveOverlay::Approval(app));
             if interrupted_overlay {
                 self.push_notice(
                     "approval requested (interrupted active overlay; press Esc/n or wait briefly to confirm)",
@@ -1590,7 +1613,7 @@ impl TuiState {
         } else {
             let mut q = UserQuestionOverlayState::default();
             q.push(pending);
-            self.overlay = Some(ActiveOverlay::UserQuestion(q));
+            self.open_overlay(ActiveOverlay::UserQuestion(q));
         }
     }
 
@@ -1861,7 +1884,7 @@ impl TuiState {
             TuiEvent::OpenModelPicker => self.open_model_picker(),
             TuiEvent::OpenSessionPicker(sessions) => self.open_session_picker(sessions),
             TuiEvent::OpenRewindPicker(points) => self.open_rewind_picker(points, width),
-            TuiEvent::OpenHelp => self.overlay = Some(ActiveOverlay::Help { scroll: 0 }),
+            TuiEvent::OpenHelp => self.open_overlay(ActiveOverlay::Help { scroll: 0 }),
             TuiEvent::ShowSetupCard { title, items, hint } => self.push_transcript_and_scrollback(
                 TranscriptEntry::SetupCard { title, items, hint },
                 width,
@@ -1870,7 +1893,7 @@ impl TuiState {
                 providers,
                 focus_provider,
             } => {
-                self.overlay = Some(ActiveOverlay::Auth(AuthOverlayState::new(
+                self.open_overlay(ActiveOverlay::Auth(AuthOverlayState::new(
                     providers,
                     focus_provider.as_deref(),
                 )));
@@ -1888,7 +1911,7 @@ impl TuiState {
                 }
             }
             TuiEvent::OpenSettingsOverlay(snapshot) => {
-                self.overlay = Some(ActiveOverlay::Settings(SettingsOverlayState::new(snapshot)));
+                self.open_overlay(ActiveOverlay::Settings(SettingsOverlayState::new(snapshot)));
             }
             TuiEvent::SettingsUpdated {
                 snapshot,
@@ -1899,7 +1922,7 @@ impl TuiState {
                 }
             }
             TuiEvent::OpenDoctorOverlay(checks) => {
-                self.overlay = Some(ActiveOverlay::Doctor(DoctorOverlayState::new(checks)));
+                self.open_overlay(ActiveOverlay::Doctor(DoctorOverlayState::new(checks)));
             }
             TuiEvent::DoctorUpdated { checks, status_msg } => {
                 if let Some(ActiveOverlay::Doctor(doc)) = &mut self.overlay {
@@ -1908,12 +1931,12 @@ impl TuiState {
             }
             TuiEvent::BackgroundActivity(activity) => self.bg_activity = activity,
             TuiEvent::OpenStatusBarOverlay => {
-                self.overlay = Some(ActiveOverlay::StatusBar(Box::new(
+                self.open_overlay(ActiveOverlay::StatusBar(Box::new(
                     StatusBarOverlayState::new(self.status_bar.clone()),
                 )));
             }
             TuiEvent::OpenQuickSelect(q) => {
-                self.overlay = Some(ActiveOverlay::QuickSelect(q));
+                self.open_overlay(ActiveOverlay::QuickSelect(q));
             }
             TuiEvent::StatusBarConfigUpdated(cfg) => {
                 self.status_bar = *cfg;
@@ -1926,10 +1949,13 @@ impl TuiState {
             }
             TuiEvent::MarkdownLineNumbersUpdated(enabled) => {
                 self.markdown_line_numbers = enabled;
-                self.fullscreen.invalidate_cache();
+                self.fullscreen.invalidate_rendered_lines();
             }
             TuiEvent::MouseScrollUpdated(enabled) => {
                 self.mouse_scroll_enabled = enabled;
+                if !enabled {
+                    self.fullscreen.clear_selection();
+                }
             }
             TuiEvent::TodosUpdated(items) => {
                 self.todos = items;
@@ -2015,13 +2041,13 @@ impl TuiState {
     fn open_model_picker(&mut self) {
         let mut picker = ModelPickerState::new(self.models.clone());
         picker.select_active(&self.session.provider_id, &self.session.model_id);
-        self.overlay = Some(ActiveOverlay::ModelPicker(picker));
+        self.open_overlay(ActiveOverlay::ModelPicker(picker));
     }
 
     fn open_session_picker(&mut self, sessions: Vec<SessionOption>) {
         self.sessions.clone_from(&sessions);
         let picker = SessionPickerState::new(sessions, self.config.workspace_path.clone());
-        self.overlay = Some(ActiveOverlay::SessionPicker(picker));
+        self.open_overlay(ActiveOverlay::SessionPicker(picker));
     }
 
     fn open_rewind_picker(&mut self, mut points: Vec<RewindPoint>, width: u16) {
@@ -2031,7 +2057,7 @@ impl TuiState {
         }
         points.reverse();
         let picker = PickerState::new("Rewind Conversation", points, false);
-        self.overlay = Some(ActiveOverlay::RewindPicker(picker));
+        self.open_overlay(ActiveOverlay::RewindPicker(picker));
     }
 
     fn handle_cycle_policy_mode(&mut self, width: u16) -> Vec<TuiAction> {
@@ -2082,6 +2108,7 @@ impl TuiState {
                     if let TuiAction::UpdateSetting { key: k, value: v } = act
                         && k == "show_live_thinking"
                     {
+                        self.fullscreen.clear_selection();
                         self.show_live_thinking = v == "true";
                     }
                 }
@@ -2629,6 +2656,7 @@ impl TuiState {
         if self.turn.thinking_buf.is_empty() {
             return;
         }
+        self.fullscreen.clear_selection();
         let text = std::mem::take(&mut self.turn.thinking_buf);
         let started_ms = self
             .turn
@@ -3402,7 +3430,7 @@ mod tests {
             100,
         );
         assert!(!state.is_alt_screen());
-        assert!(app_actions.is_empty());
+        assert_eq!(app_actions, [] as [TuiAction; 0]);
         assert!(matches!(state.overlay, Some(ActiveOverlay::Approval(_))));
 
         // Ctrl/Alt 修饰单字母不得误触审批决策

@@ -8,21 +8,23 @@ use ratatui::layout::Rect;
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::markdown::{IncrementalMarkdownCache, MarkdownRenderOptions};
 use crate::state::{ScreenMode, TuiState};
 use crate::status_bar::{StatusBarView, desired_status_bar_height, render_status_bar};
 use crate::theme::ThemePalette;
 use crate::transcript::{
-    TranscriptEntry, TranscriptLog, render_entry_compact_with_opts,
-    render_entry_inspector_with_opts,
+    TranscriptEntry, TranscriptLog, render_entry_compact_with_meta,
+    render_entry_inspector_with_meta,
 };
 use crate::widgets::{
     has_active_todos, push_streaming_thinking_lines, push_streaming_tool_call_lines,
     push_streaming_tools_lines, render_active_area, render_status_strip, render_todo_strip,
 };
 use crate::wrap::{
-    char_display_width, display_width, truncate_line_to_width, truncate_str_to_width, wrap_line,
+    VisualLineMeta, display_width, grapheme_display_width, rewrap_visual_line_with_meta,
+    truncate_line_to_width, truncate_str_to_width, wrap_line_with_meta,
 };
 
 const DOUBLE_CLICK_MS: u64 = 450;
@@ -71,6 +73,17 @@ pub enum FullscreenMouseOutcome {
     Copied(String),
 }
 
+/// `/fullscreen` 下键盘 `Alt+E` 展开/收起可见条目的归约结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FullscreenExpandOutcome {
+    /// 当前无可用可展开条目。
+    None,
+    /// 切换了一个历史条目或活跃工具进度的展开状态。
+    ToggledEntry,
+    /// 当前焦点位于实时 Thinking 预览，需要翻转 `show_live_thinking`。
+    ToggleLiveThinking,
+}
+
 #[derive(Debug, Clone)]
 struct CachedFsEntry {
     entry_idx: usize,
@@ -79,7 +92,7 @@ struct CachedFsEntry {
     start_line: usize,
     end_line: usize,
     lines: Vec<Line<'static>>,
-    soft_wrapped: Vec<bool>,
+    meta: Vec<VisualLineMeta>,
 }
 
 #[derive(Debug, Clone)]
@@ -95,7 +108,7 @@ struct TranscriptLineCache {
 }
 
 impl TranscriptLineCache {
-    fn line_with_soft_wrap(&self, global_row: usize) -> Option<(&Line<'static>, bool)> {
+    fn line_with_meta(&self, global_row: usize) -> Option<(&Line<'static>, VisualLineMeta)> {
         if global_row >= self.total_lines || self.entries.is_empty() {
             return None;
         }
@@ -103,8 +116,8 @@ impl TranscriptLineCache {
         let item = self.entries.get(pos)?;
         let rel = global_row.checked_sub(item.start_line)?;
         let line = item.lines.get(rel)?;
-        let soft = item.soft_wrapped.get(rel).copied().unwrap_or(false);
-        Some((line, soft))
+        let meta = item.meta.get(rel).copied().unwrap_or_default();
+        Some((line, meta))
     }
 
     fn entry_at_row(&self, global_row: usize) -> Option<&CachedFsEntry> {
@@ -126,6 +139,13 @@ impl TranscriptLineCache {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PointerPressState {
+    anchor: TextPoint,
+    dragged: bool,
+    had_selection: bool,
+}
+
 /// `/fullscreen` 交互式全屏工作区的滚动、原地展开、文本选择与增量行缓存状态。
 #[derive(Debug, Clone)]
 pub struct FullscreenState {
@@ -143,14 +163,16 @@ pub struct FullscreenState {
     pub selection: Option<TextSelection>,
     /// 切换到全屏时刻已经刷入 Inline Scrollback 的条目数（退出回 Inline 时增量补刷）。
     pub(crate) inline_synced_entries: usize,
+    /// 当前流式工具进度行是否展开完整输出。
+    pub live_tools_expanded: bool,
     last_pane_rect: Rect,
     line_cache: Option<TranscriptLineCache>,
     streaming_cache: IncrementalMarkdownCache,
     last_thinking_lines: Vec<Line<'static>>,
+    last_thinking_meta: Vec<VisualLineMeta>,
     last_tools_lines: Vec<Line<'static>>,
-    press_anchor: Option<TextPoint>,
-    dragged: bool,
-    press_had_selection: bool,
+    last_tools_meta: Vec<VisualLineMeta>,
+    press: Option<PointerPressState>,
     last_click: Option<(u64, u16, u16, u8)>,
 }
 
@@ -164,14 +186,15 @@ impl Default for FullscreenState {
             expanded_entries: BTreeSet::new(),
             selection: None,
             inline_synced_entries: 0,
+            live_tools_expanded: false,
             last_pane_rect: Rect::ZERO,
             line_cache: None,
             streaming_cache: IncrementalMarkdownCache::default(),
             last_thinking_lines: Vec::new(),
+            last_thinking_meta: Vec::new(),
             last_tools_lines: Vec::new(),
-            press_anchor: None,
-            dragged: false,
-            press_had_selection: false,
+            last_tools_meta: Vec::new(),
+            press: None,
             last_click: None,
         }
     }
@@ -224,29 +247,36 @@ impl FullscreenState {
 
     /// 清空已缓存的历史视觉行与选区（例如会话切换或 `/rewind` 后调用）。
     pub fn invalidate_cache(&mut self) {
+        self.expanded_entries.clear();
+        self.live_tools_expanded = false;
+        self.invalidate_rendered_lines();
+    }
+
+    /// 仅清空已缓存视觉行与选区，保留用户的条目展开状态（供切换行号等渲染偏好时调用）。
+    pub fn invalidate_rendered_lines(&mut self) {
         self.line_cache = None;
         self.streaming_cache.clear();
         self.last_thinking_lines.clear();
+        self.last_thinking_meta.clear();
         self.last_tools_lines.clear();
-        self.expanded_entries.clear();
+        self.last_tools_meta.clear();
         self.selection = None;
-        self.press_anchor = None;
-        self.dragged = false;
-        self.press_had_selection = false;
+        self.press = None;
         self.last_click = None;
     }
 
     pub(crate) fn invalidate_streaming_cache(&mut self) {
         self.streaming_cache.clear();
         self.last_thinking_lines.clear();
+        self.last_thinking_meta.clear();
         self.last_tools_lines.clear();
+        self.last_tools_meta.clear();
         let history_len = self.line_cache.as_ref().map_or(0, |c| c.total_lines);
         if let Some(sel) = self.selection {
             let (_, end) = sel.normalized();
             if end.row >= history_len {
                 self.selection = None;
-                self.press_anchor = None;
-                self.dragged = false;
+                self.press = None;
             }
         }
     }
@@ -258,46 +288,59 @@ impl FullscreenState {
 
     /// 清除当前文本选区高亮，若有清除则返回 `true`。
     pub fn clear_selection(&mut self) -> bool {
-        self.press_anchor = None;
-        self.dragged = false;
-        self.press_had_selection = false;
+        self.press = None;
         self.selection.take().is_some()
     }
 
-    fn line_with_soft_wrap(&self, global_row: usize) -> Option<(&Line<'static>, bool)> {
+    fn line_with_meta(&self, global_row: usize) -> Option<(&Line<'static>, VisualLineMeta)> {
         let history_len = self.line_cache.as_ref().map_or(0, |c| c.total_lines);
         if global_row < history_len {
             return self
                 .line_cache
                 .as_ref()
-                .and_then(|c| c.line_with_soft_wrap(global_row));
+                .and_then(|c| c.line_with_meta(global_row));
         }
         let r1 = global_row - history_len;
         if let Some(line) = self.last_thinking_lines.get(r1) {
-            return Some((line, false));
+            let meta = self.last_thinking_meta.get(r1).copied().unwrap_or_default();
+            return Some((line, meta));
         }
         let r2 = r1 - self.last_thinking_lines.len();
         let md_committed = self.streaming_cache.committed_lines();
         if let Some(line) = md_committed.get(r2) {
-            return Some((line, false));
+            let meta = self
+                .streaming_cache
+                .committed_meta()
+                .get(r2)
+                .copied()
+                .unwrap_or_default();
+            return Some((line, meta));
         }
         let r3 = r2 - md_committed.len();
         let md_tail = self.streaming_cache.tail_lines();
         if let Some(line) = md_tail.get(r3) {
-            return Some((line, false));
+            let meta = self
+                .streaming_cache
+                .tail_meta()
+                .get(r3)
+                .copied()
+                .unwrap_or_default();
+            return Some((line, meta));
         }
-        self.last_tools_lines
-            .get(r3 - md_tail.len())
-            .map(|line| (line, false))
+        let r4 = r3 - md_tail.len();
+        self.last_tools_lines.get(r4).map(|line| {
+            let meta = self.last_tools_meta.get(r4).copied().unwrap_or_default();
+            (line, meta)
+        })
     }
 
-    /// 按当前文档选区从视觉行缓存中提取干净文本（自动去除代码块行号槽并还原软折行）。
-    pub fn extract_selected_text(&self, theme: &ThemePalette) -> Option<String> {
+    /// 按当前文档选区从视觉行缓存中提取干净文本（自动去除装饰槽并还原软折行）。
+    pub fn extract_selected_text(&self, _theme: &ThemePalette) -> Option<String> {
         let sel = self.selection?;
         let (start, end) = sel.normalized();
         if start.row == end.row {
-            let (line, _) = self.line_with_soft_wrap(start.row)?;
-            let slice = extract_line_slice(line, start.col, Some(end.col), theme);
+            let (line, meta) = self.line_with_meta(start.row)?;
+            let slice = extract_line_slice(line, meta, start.col, Some(end.col), false);
             return (!slice.is_empty()).then_some(slice);
         }
 
@@ -305,17 +348,17 @@ impl FullscreenState {
         let mut prev_soft = false;
         let mut any_row = false;
         for row in start.row..=end.row {
-            let Some((line, soft_wrap_next)) = self.line_with_soft_wrap(row) else {
+            let Some((line, meta)) = self.line_with_meta(row) else {
                 break;
             };
             let col_start = if row == start.row { start.col } else { 0 };
             let col_end = if row == end.row { Some(end.col) } else { None };
-            let part = extract_line_slice(line, col_start, col_end, theme);
+            let part = extract_line_slice(line, meta, col_start, col_end, row > start.row);
             if any_row && !prev_soft {
                 out.push('\n');
             }
             out.push_str(&part);
-            prev_soft = soft_wrap_next;
+            prev_soft = meta.soft_wrap_next;
             any_row = true;
         }
         (!out.is_empty()).then_some(out)
@@ -364,6 +407,7 @@ impl FullscreenState {
     }
 
     fn handle_wheel_scroll(&mut self, mouse: MouseEvent, up: bool) -> FullscreenMouseOutcome {
+        self.last_click = None;
         if up {
             self.scroll_up(3);
         } else {
@@ -409,10 +453,13 @@ impl FullscreenState {
             };
         }
         let pt = self.point_for_clamped_pointer(mouse.column, mouse.row);
-        self.press_had_selection = self.selection.take().is_some();
-        self.dragged = false;
-        self.press_anchor = Some(pt);
-        if self.press_had_selection {
+        let had_selection = self.selection.take().is_some();
+        self.press = Some(PointerPressState {
+            anchor: pt,
+            dragged: false,
+            had_selection,
+        });
+        if had_selection {
             FullscreenMouseOutcome::Redraw
         } else {
             FullscreenMouseOutcome::None
@@ -420,7 +467,7 @@ impl FullscreenState {
     }
 
     fn handle_left_drag(&mut self, mouse: MouseEvent) -> FullscreenMouseOutcome {
-        let Some(anchor) = self.press_anchor else {
+        let Some(mut press) = self.press else {
             return FullscreenMouseOutcome::None;
         };
         let pane = self.last_pane_rect;
@@ -446,13 +493,14 @@ impl FullscreenState {
         } else {
             self.point_for_clamped_pointer(mouse.column, mouse.row)
         };
-        if !self.dragged && head == anchor {
+        if !press.dragged && head == press.anchor {
             return FullscreenMouseOutcome::None;
         }
         self.follow_tail = false;
-        self.dragged = true;
+        press.dragged = true;
+        self.press = Some(press);
         self.selection = Some(TextSelection {
-            anchor,
+            anchor: press.anchor,
             head,
             dragging: true,
         });
@@ -466,10 +514,10 @@ impl FullscreenState {
         theme: &ThemePalette,
         elapsed_ms: u64,
     ) -> FullscreenMouseOutcome {
-        let anchor = self.press_anchor.take();
-        let was_dragged = std::mem::take(&mut self.dragged);
-        let had_prev_sel = std::mem::take(&mut self.press_had_selection);
-        if was_dragged {
+        let Some(press) = self.press.take() else {
+            return FullscreenMouseOutcome::None;
+        };
+        if press.dragged {
             self.last_click = None;
             if let Some(sel) = &mut self.selection {
                 sel.dragging = false;
@@ -480,9 +528,8 @@ impl FullscreenState {
             self.selection = None;
             return FullscreenMouseOutcome::Redraw;
         }
-        let Some(pt) = anchor else {
-            return FullscreenMouseOutcome::None;
-        };
+        let pt = press.anchor;
+        let had_prev_sel = press.had_selection;
 
         let click_count = if let Some((prev_ms, prev_col, prev_row, prev_count)) = self.last_click
             && elapsed_ms.saturating_sub(prev_ms) <= DOUBLE_CLICK_MS
@@ -505,11 +552,26 @@ impl FullscreenState {
         }
 
         let history_len = self.line_cache.as_ref().map_or(0, |c| c.total_lines);
-        if pt.row >= history_len
-            && pt.row < history_len.saturating_add(self.last_thinking_lines.len())
-        {
+        let thinking_end = history_len.saturating_add(self.last_thinking_lines.len());
+        if pt.row >= history_len && pt.row < thinking_end {
+            self.last_click = None;
+            self.selection = None;
             self.follow_tail = false;
             return FullscreenMouseOutcome::ToggleLiveThinking;
+        }
+        let md_len = self
+            .streaming_cache
+            .committed_lines()
+            .len()
+            .saturating_add(self.streaming_cache.tail_lines().len());
+        let tools_start = thinking_end.saturating_add(md_len);
+        let tools_end = tools_start.saturating_add(self.last_tools_lines.len());
+        if pt.row >= tools_start && pt.row < tools_end {
+            self.last_click = None;
+            self.selection = None;
+            self.follow_tail = false;
+            self.live_tools_expanded = !self.live_tools_expanded;
+            return FullscreenMouseOutcome::Redraw;
         }
 
         let hit = self
@@ -524,6 +586,8 @@ impl FullscreenState {
                 .get(entry_idx)
                 .is_some_and(TranscriptEntry::is_expandable)
         {
+            self.last_click = None;
+            self.selection = None;
             self.follow_tail = false;
             if !self.expanded_entries.remove(&entry_idx) {
                 self.expanded_entries.insert(entry_idx);
@@ -533,19 +597,96 @@ impl FullscreenState {
         FullscreenMouseOutcome::None
     }
 
+    /// 键盘 `Alt+E` 切换当前视口内最接近底部的可展开条目（无历史可展开条目时检查实时工具/思考或最新可展开条目）。
+    pub fn toggle_visible_expandable(
+        &mut self,
+        transcript: &TranscriptLog,
+    ) -> FullscreenExpandOutcome {
+        let view_start = self.scroll;
+        let view_end = view_start.saturating_add(self.last_pane_height.max(1));
+        if let Some(cache) = &self.line_cache
+            && let Some(entry_idx) = cache
+                .entries
+                .iter()
+                .rev()
+                .find(|e| {
+                    e.expandable
+                        && e.end_line > view_start
+                        && e.start_line < view_end
+                        && transcript
+                            .entries()
+                            .get(e.entry_idx)
+                            .is_some_and(TranscriptEntry::is_expandable)
+                })
+                .map(|e| e.entry_idx)
+        {
+            self.clear_selection();
+            self.last_click = None;
+            self.follow_tail = false;
+            if !self.expanded_entries.remove(&entry_idx) {
+                self.expanded_entries.insert(entry_idx);
+            }
+            return FullscreenExpandOutcome::ToggledEntry;
+        }
+
+        let history_len = self.line_cache.as_ref().map_or(0, |c| c.total_lines);
+        let thinking_end = history_len.saturating_add(self.last_thinking_lines.len());
+        let md_len = self
+            .streaming_cache
+            .committed_lines()
+            .len()
+            .saturating_add(self.streaming_cache.tail_lines().len());
+        let tools_start = thinking_end.saturating_add(md_len);
+        let tools_end = tools_start.saturating_add(self.last_tools_lines.len());
+        if !self.last_tools_lines.is_empty() && tools_end > view_start && tools_start < view_end {
+            self.clear_selection();
+            self.last_click = None;
+            self.follow_tail = false;
+            self.live_tools_expanded = !self.live_tools_expanded;
+            return FullscreenExpandOutcome::ToggledEntry;
+        }
+        if !self.last_thinking_lines.is_empty()
+            && thinking_end > view_start
+            && history_len < view_end
+        {
+            self.clear_selection();
+            self.last_click = None;
+            self.follow_tail = false;
+            return FullscreenExpandOutcome::ToggleLiveThinking;
+        }
+
+        if let Some(entry_idx) = transcript
+            .entries()
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, e)| e.is_expandable())
+            .map(|(idx, _)| idx)
+        {
+            self.clear_selection();
+            self.last_click = None;
+            self.follow_tail = false;
+            if !self.expanded_entries.remove(&entry_idx) {
+                self.expanded_entries.insert(entry_idx);
+            }
+            return FullscreenExpandOutcome::ToggledEntry;
+        }
+        FullscreenExpandOutcome::None
+    }
+
     fn try_multi_click_select(
         &mut self,
         pt: TextPoint,
         click_count: u8,
         theme: &ThemePalette,
     ) -> FullscreenMouseOutcome {
-        let Some((line, _)) = self.line_with_soft_wrap(pt.row) else {
+        let Some((line, meta)) = self.line_with_meta(pt.row) else {
             return FullscreenMouseOutcome::None;
         };
         let bounds = if click_count == 2 {
-            word_bounds_at(line, pt.col, theme)
+            word_bounds_at(line, pt.col, meta)
         } else {
-            line_bounds(line, theme)
+            line_bounds(line, meta)
         };
         let Some((lo, hi)) = bounds else {
             return FullscreenMouseOutcome::None;
@@ -587,11 +728,15 @@ impl FullscreenState {
             show_line_numbers: markdown_line_numbers,
         };
         if !compatible {
-            if self.line_cache.as_ref().is_some_and(|c| c.width != body_w) {
-                self.selection = None;
-                self.press_anchor = None;
-                self.dragged = false;
-                self.press_had_selection = false;
+            let structural_change = self.line_cache.as_ref().is_some_and(|c| {
+                c.transcript_revision != rev
+                    || c.width != body_w
+                    || c.show_live_thinking != show_live_thinking
+                    || c.markdown_line_numbers != markdown_line_numbers
+                    || state_entries.len() < c.entry_count
+            });
+            if structural_change {
+                self.clear_selection();
             }
             let mut entries = Vec::with_capacity(state_entries.len());
             let mut cursor = 0usize;
@@ -624,55 +769,90 @@ impl FullscreenState {
         }
 
         let expanded = &self.expanded_entries;
-        if let Some(cache) = &mut self.line_cache {
-            let mut dirty_offsets = false;
-            for item in &mut cache.entries {
-                let want_exp = expanded.contains(&item.entry_idx);
-                if item.expandable
-                    && item.expanded != want_exp
-                    && let Some(entry) = state_entries.get(item.entry_idx)
-                {
-                    let rebuilt = build_fs_entry(
-                        item.entry_idx,
-                        entry,
-                        body_w,
-                        theme,
-                        show_live_thinking,
-                        want_exp,
-                        md_opts,
-                        0,
-                    );
-                    item.expanded = want_exp;
-                    item.lines = rebuilt.lines;
-                    item.soft_wrapped = rebuilt.soft_wrapped;
-                    dirty_offsets = true;
-                }
-            }
-            if cache.entry_count < state_entries.len() {
-                let mut cursor = cache.total_lines;
-                for (idx, entry) in state_entries.iter().enumerate().skip(cache.entry_count) {
-                    let is_exp = expanded.contains(&idx);
-                    let item = build_fs_entry(
-                        idx,
-                        entry,
-                        body_w,
-                        theme,
-                        show_live_thinking,
-                        is_exp,
-                        md_opts,
-                        cursor,
-                    );
-                    cursor = item.end_line;
-                    cache.entries.push(item);
-                }
-                cache.entry_count = state_entries.len();
-                cache.total_lines = cursor;
-            }
-            if dirty_offsets {
-                cache.rebuild_offsets();
-            }
+        let clear_sel = if let Some(cache) = &mut self.line_cache {
+            sync_cached_entries_incremental(
+                cache,
+                state_entries,
+                expanded,
+                body_w,
+                theme,
+                show_live_thinking,
+                md_opts,
+                self.selection,
+            )
+        } else {
+            false
+        };
+        if clear_sel {
+            self.clear_selection();
         }
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal incremental cache synchronization helper"
+)]
+fn sync_cached_entries_incremental(
+    cache: &mut TranscriptLineCache,
+    state_entries: &[TranscriptEntry],
+    expanded: &BTreeSet<usize>,
+    body_w: u16,
+    theme: &ThemePalette,
+    show_live_thinking: bool,
+    md_opts: MarkdownRenderOptions,
+    selection: Option<TextSelection>,
+) -> bool {
+    let old_total = cache.total_lines;
+    let mut dirty_offsets = false;
+    for item in &mut cache.entries {
+        let want_exp = expanded.contains(&item.entry_idx);
+        if item.expandable
+            && item.expanded != want_exp
+            && let Some(entry) = state_entries.get(item.entry_idx)
+        {
+            let rebuilt = build_fs_entry(
+                item.entry_idx,
+                entry,
+                body_w,
+                theme,
+                show_live_thinking,
+                want_exp,
+                md_opts,
+                0,
+            );
+            item.expanded = want_exp;
+            item.lines = rebuilt.lines;
+            item.meta = rebuilt.meta;
+            dirty_offsets = true;
+        }
+    }
+    let appended = cache.entry_count < state_entries.len();
+    if appended {
+        let mut cursor = cache.total_lines;
+        for (idx, entry) in state_entries.iter().enumerate().skip(cache.entry_count) {
+            let is_exp = expanded.contains(&idx);
+            let item = build_fs_entry(
+                idx,
+                entry,
+                body_w,
+                theme,
+                show_live_thinking,
+                is_exp,
+                md_opts,
+                cursor,
+            );
+            cursor = item.end_line;
+            cache.entries.push(item);
+        }
+        cache.entry_count = state_entries.len();
+        cache.total_lines = cursor;
+    }
+    if dirty_offsets {
+        cache.rebuild_offsets();
+        return true;
+    }
+    appended && selection.is_some_and(|s| s.normalized().1.row >= old_total)
 }
 
 #[expect(
@@ -693,23 +873,21 @@ fn build_fs_entry(
     let raw_lines = if matches!(entry, TranscriptEntry::Thinking { .. }) {
         let effective_show = show_live_thinking ^ toggled;
         if toggled {
-            render_entry_inspector_with_opts(entry, body_w, theme, effective_show, md_opts)
+            render_entry_inspector_with_meta(entry, body_w, theme, effective_show, md_opts)
         } else {
-            render_entry_compact_with_opts(entry, body_w, theme, effective_show, md_opts)
+            render_entry_compact_with_meta(entry, body_w, theme, effective_show, md_opts)
         }
     } else if toggled {
-        render_entry_inspector_with_opts(entry, body_w, theme, true, md_opts)
+        render_entry_inspector_with_meta(entry, body_w, theme, true, md_opts)
     } else {
-        render_entry_compact_with_opts(entry, body_w, theme, show_live_thinking, md_opts)
+        render_entry_compact_with_meta(entry, body_w, theme, show_live_thinking, md_opts)
     };
     let mut lines = Vec::new();
-    let mut soft_wrapped = Vec::new();
-    for raw in raw_lines {
-        let wrapped = wrap_line(&raw, body_w, None, None);
-        let wlen = wrapped.len();
-        for (i, wline) in wrapped.into_iter().enumerate() {
+    let mut meta = Vec::new();
+    for (raw, m) in raw_lines {
+        for (wline, wm) in rewrap_visual_line_with_meta(raw, m, body_w) {
             lines.push(wline);
-            soft_wrapped.push(i + 1 < wlen);
+            meta.push(wm);
         }
     }
     let end_line = start_line.saturating_add(lines.len());
@@ -720,7 +898,7 @@ fn build_fs_entry(
         start_line,
         end_line,
         lines,
-        soft_wrapped,
+        meta,
     }
 }
 
@@ -817,6 +995,56 @@ pub fn render_fullscreen_workspace(
     cursor
 }
 
+fn sync_live_streaming_caches(state: &mut TuiState, body_w: u16, md_opts: MarkdownRenderOptions) {
+    let mut thinking_wrapped = Vec::new();
+    let mut thinking_meta = Vec::new();
+    {
+        let mut raw = Vec::new();
+        push_streaming_thinking_lines(state, &mut raw);
+        for line in raw {
+            let gutter_w = line
+                .spans
+                .first()
+                .filter(|s| s.content.as_ref() == "  │ ")
+                .map_or(0, |s| display_width(s.content.as_ref()));
+            let seed_meta = VisualLineMeta {
+                soft_wrap_next: false,
+                gutter_spans: usize::from(gutter_w > 0),
+                gutter_width: gutter_w,
+            };
+            for (wl, wm) in rewrap_visual_line_with_meta(line, seed_meta, body_w) {
+                thinking_wrapped.push(wl);
+                thinking_meta.push(wm);
+            }
+        }
+    }
+
+    let mut tools_wrapped = Vec::new();
+    let mut tools_meta = Vec::new();
+    {
+        let mut raw = Vec::new();
+        push_streaming_tool_call_lines(state, &mut raw);
+        push_streaming_tools_lines(state, &mut raw);
+        for line in raw {
+            for (wl, wm) in wrap_line_with_meta(&line, body_w, None, None, false) {
+                tools_wrapped.push(wl);
+                tools_meta.push(wm);
+            }
+        }
+    }
+
+    state.fullscreen.last_thinking_lines = thinking_wrapped;
+    state.fullscreen.last_thinking_meta = thinking_meta;
+    state.fullscreen.last_tools_lines = tools_wrapped;
+    state.fullscreen.last_tools_meta = tools_meta;
+    state.fullscreen.streaming_cache.sync(
+        state.turn.markdown.full_markdown(),
+        body_w,
+        &state.theme,
+        md_opts,
+    );
+}
+
 fn render_history_pane(state: &mut TuiState, area: Rect, pane_h: u16, buf: &mut Buffer) {
     let has_sb = area.width > 12;
     let body_w = if has_sb {
@@ -831,33 +1059,7 @@ fn render_history_pane(state: &mut TuiState, area: Rect, pane_h: u16, buf: &mut 
         show_line_numbers: line_nums,
     };
 
-    let mut thinking_wrapped = Vec::new();
-    {
-        let mut raw = Vec::new();
-        push_streaming_thinking_lines(state, &mut raw);
-        for line in raw {
-            thinking_wrapped.extend(wrap_line(&line, body_w, None, None));
-        }
-    }
-
-    let mut tools_wrapped = Vec::new();
-    {
-        let mut raw = Vec::new();
-        push_streaming_tool_call_lines(state, &mut raw);
-        push_streaming_tools_lines(state, &mut raw);
-        for line in raw {
-            tools_wrapped.extend(wrap_line(&line, body_w, None, None));
-        }
-    }
-
-    state.fullscreen.last_thinking_lines = thinking_wrapped;
-    state.fullscreen.last_tools_lines = tools_wrapped;
-    state.fullscreen.streaming_cache.sync(
-        state.turn.markdown.full_markdown(),
-        body_w,
-        &state.theme,
-        md_opts,
-    );
+    sync_live_streaming_caches(state, body_w, md_opts);
     state.fullscreen.sync_finalized_cache(
         &state.transcript,
         body_w,
@@ -898,7 +1100,7 @@ fn render_history_pane(state: &mut TuiState, area: Rect, pane_h: u16, buf: &mut 
             |global_row| {
                 state
                     .fullscreen
-                    .line_with_soft_wrap(global_row)
+                    .line_with_meta(global_row)
                     .map(|(line, _)| line)
             },
             scroll,
@@ -1059,54 +1261,28 @@ fn apply_selection_highlight(
     }
 }
 
-fn is_decorative_gutter_str(s: &str) -> bool {
-    let rest = s.trim_start_matches(' ');
-    let Some(after_bar) = rest.strip_prefix("│ ") else {
-        return false;
-    };
-    if after_bar.is_empty() {
-        return true;
-    }
-    let Some(mid) = after_bar.strip_suffix(" │ ") else {
-        return false;
-    };
-    !mid.is_empty() && mid.chars().all(|c| c == ' ' || c.is_ascii_digit())
-}
-
-fn decorative_gutter_info(line: &Line<'_>, theme: &ThemePalette) -> (usize, usize) {
-    let Some(first) = line.spans.first() else {
-        return (0, 0);
-    };
-    let style = line.style.patch(first.style);
-    if style != theme.code_gutter && style != theme.code_fence && style != theme.dim {
-        return (0, 0);
-    }
-    let raw_full: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-    let trimmed_end = raw_full.trim_end();
-    if trimmed_end.ends_with('│') && trimmed_end.matches('│').count() >= 2 {
-        return (0, 0);
-    }
-    let content = first.content.as_ref();
-    if is_decorative_gutter_str(content) {
-        (1, display_width(content))
-    } else {
-        (0, 0)
-    }
-}
-
 fn extract_line_slice(
     line: &Line<'_>,
+    meta: VisualLineMeta,
     col_start: u16,
     col_end_inclusive: Option<u16>,
-    theme: &ThemePalette,
+    force_skip_gutter: bool,
 ) -> String {
     let c_lo = usize::from(col_start);
     let c_hi = col_end_inclusive.map(usize::from);
-    let (gutter_spans, gutter_w) = decorative_gutter_info(line, theme);
-    let skip_gutter = gutter_spans > 0 && c_lo < gutter_w && c_hi.is_none_or(|end| end >= gutter_w);
+    if force_skip_gutter && meta.gutter_spans > 0 && c_hi.is_some_and(|e| e < meta.gutter_width) {
+        return String::new();
+    }
+    let skip_gutter = meta.gutter_spans > 0
+        && c_lo < meta.gutter_width
+        && (force_skip_gutter || c_hi.is_none_or(|end| end >= meta.gutter_width));
 
-    let mut cur_col = if skip_gutter { gutter_w } else { 0 };
-    let start_span = if skip_gutter { gutter_spans } else { 0 };
+    let start_span = if skip_gutter {
+        meta.gutter_spans.min(line.spans.len())
+    } else {
+        0
+    };
+    let mut cur_col = if skip_gutter { meta.gutter_width } else { 0 };
     let total_w: usize = line
         .spans
         .iter()
@@ -1116,11 +1292,11 @@ fn extract_line_slice(
     let mut out = String::new();
     let mut prev_included = false;
     for span in line.spans.iter().skip(start_span) {
-        for ch in span.content.chars() {
-            let w = char_display_width(ch);
+        for g in span.content.graphemes(true) {
+            let w = grapheme_display_width(g);
             if w == 0 {
                 if prev_included {
-                    out.push(ch);
+                    out.push_str(g);
                 }
                 continue;
             }
@@ -1129,7 +1305,7 @@ fn extract_line_slice(
             cur_col = ch_end;
             let overlap = ch_end > c_lo && c_hi.is_none_or(|end| ch_start <= end);
             if overlap {
-                out.push(ch);
+                out.push_str(g);
                 prev_included = true;
             } else {
                 prev_included = false;
@@ -1137,7 +1313,7 @@ fn extract_line_slice(
         }
     }
 
-    if c_hi.is_none_or(|end| end.saturating_add(1) >= total_w) {
+    if !meta.soft_wrap_next && c_hi.is_none_or(|end| end.saturating_add(1) >= total_w) {
         let trimmed_len = out.trim_end_matches(' ').len();
         out.truncate(trimmed_len);
     }
@@ -1151,75 +1327,86 @@ enum WordCharClass {
     Punct,
 }
 
-fn classify_word_char(ch: char) -> WordCharClass {
-    if ch.is_whitespace() {
+fn classify_word_grapheme(g: &str) -> WordCharClass {
+    if g.chars().all(char::is_whitespace) {
         WordCharClass::Space
-    } else if ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | '~' | '@' | ':') {
+    } else if g
+        .chars()
+        .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | '~' | '@' | ':'))
+    {
         WordCharClass::WordOrPath
     } else {
         WordCharClass::Punct
     }
 }
 
-fn indexed_body_chars(line: &Line<'_>, theme: &ThemePalette) -> Vec<(char, usize, usize)> {
-    let (gutter_spans, gutter_w) = decorative_gutter_info(line, theme);
-    let mut cur_col = gutter_w;
-    let mut chars = Vec::new();
-    for span in line.spans.iter().skip(gutter_spans) {
-        for ch in span.content.chars() {
-            let w = char_display_width(ch);
+fn indexed_body_graphemes<'a>(
+    line: &'a Line<'a>,
+    meta: VisualLineMeta,
+) -> Vec<(&'a str, usize, usize)> {
+    let mut cur_col = meta.gutter_width;
+    let mut out = Vec::new();
+    for span in line.spans.iter().skip(meta.gutter_spans) {
+        for g in span.content.graphemes(true) {
+            let w = grapheme_display_width(g);
             if w == 0 {
                 continue;
             }
             let start = cur_col;
             let end = cur_col.saturating_add(w);
             cur_col = end;
-            chars.push((ch, start, end));
+            out.push((g, start, end));
         }
     }
-    chars
+    out
 }
 
-fn word_bounds_at(line: &Line<'_>, col: u16, theme: &ThemePalette) -> Option<(u16, u16)> {
-    let chars = indexed_body_chars(line, theme);
+fn word_bounds_at(line: &Line<'_>, col: u16, meta: VisualLineMeta) -> Option<(u16, u16)> {
+    let graphemes = indexed_body_graphemes(line, meta);
     let c = usize::from(col);
-    let hit = chars
+    let hit = graphemes
         .iter()
         .position(|(_, start, end)| c >= *start && c < *end)?;
-    let cls = classify_word_char(chars[hit].0);
+    let cls = classify_word_grapheme(graphemes[hit].0);
     if cls == WordCharClass::Space {
         return None;
     }
 
     let mut lo = hit;
-    while lo > 0 && classify_word_char(chars[lo - 1].0) == cls {
+    while lo > 0 && classify_word_grapheme(graphemes[lo - 1].0) == cls {
         lo -= 1;
     }
     let mut hi = hit;
-    while hi + 1 < chars.len() && classify_word_char(chars[hi + 1].0) == cls {
+    while hi + 1 < graphemes.len() && classify_word_grapheme(graphemes[hi + 1].0) == cls {
         hi += 1;
     }
     if cls == WordCharClass::WordOrPath {
-        while lo < hi && chars[lo].0 == ':' {
+        while lo < hi && graphemes[lo].0 == ":" && graphemes.get(lo + 1).is_some_and(|n| n.0 != ":")
+        {
             lo += 1;
         }
-        while hi > lo && matches!(chars[hi].0, '.' | ':') {
+        while hi > lo
+            && matches!(graphemes[hi].0, "." | ":")
+            && graphemes[hi - 1].0 != graphemes[hi].0
+        {
             hi -= 1;
         }
     }
     Some((
-        u16::try_from(chars[lo].1).ok()?,
-        u16::try_from(chars[hi].2.saturating_sub(1)).ok()?,
+        u16::try_from(graphemes[lo].1).ok()?,
+        u16::try_from(graphemes[hi].2.saturating_sub(1)).ok()?,
     ))
 }
 
-fn line_bounds(line: &Line<'_>, theme: &ThemePalette) -> Option<(u16, u16)> {
-    let chars = indexed_body_chars(line, theme);
-    let first = chars.first()?;
-    let last_idx = chars.iter().rposition(|(ch, _, _)| !ch.is_whitespace())?;
+fn line_bounds(line: &Line<'_>, meta: VisualLineMeta) -> Option<(u16, u16)> {
+    let graphemes = indexed_body_graphemes(line, meta);
+    let first = graphemes.first()?;
+    let last_idx = graphemes
+        .iter()
+        .rposition(|(g, _, _)| !g.chars().all(char::is_whitespace))?;
     Some((
         u16::try_from(first.1).ok()?,
-        u16::try_from(chars[last_idx].2.saturating_sub(1)).ok()?,
+        u16::try_from(graphemes[last_idx].2.saturating_sub(1)).ok()?,
     ))
 }
 
@@ -1603,13 +1790,13 @@ mod tests {
         assert!(after.contains("l8-expanded-tail"), "{after}");
 
         // Ctrl+O 不再打开任何 Alt-Screen 检查器，继续留在 /fullscreen
-        assert!(
+        assert_eq!(
             st.handle_key(
                 KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
                 80,
                 20,
-            )
-            .is_empty()
+            ),
+            [] as [crate::state::TuiAction; 0]
         );
         assert!(st.is_fullscreen());
     }
@@ -1703,7 +1890,7 @@ mod tests {
             20,
         );
         assert!(c2);
-        assert!(a2.is_empty());
+        assert_eq!(a2, [] as [crate::state::TuiAction; 0]);
 
         // 验证渲染层对选区（含双宽汉字）施加 REVERSED 高亮
         let mut hl_buf = Buffer::empty(area);
@@ -1786,7 +1973,10 @@ mod tests {
 
         // 双击文件路径 -> 复制完整路径
         st.advance_clock(160);
-        assert!(send_click(&mut st, path_col, path_row, 80, 14).1.is_empty());
+        assert_eq!(
+            send_click(&mut st, path_col, path_row, 80, 14).1,
+            [] as [crate::state::TuiAction; 0]
+        );
         st.advance_clock(160);
         let dbl = send_click(&mut st, path_col, path_row, 80, 14).1;
         assert_eq!(
@@ -1801,7 +1991,10 @@ mod tests {
             .find(|&y| buf_text(&buf, Rect::new(0, y, 80, 1)).contains("Bash(echo guard)"))
             .expect("tool row");
         st.advance_clock(600);
-        assert!(send_click(&mut st, 6, tool_row, 80, 14).1.is_empty());
+        assert_eq!(
+            send_click(&mut st, 6, tool_row, 80, 14).1,
+            [] as [crate::state::TuiAction; 0]
+        );
         assert!(!st.fullscreen.has_selection());
         assert!(!st.fullscreen.expanded_entries.contains(&2));
 
@@ -1849,7 +2042,10 @@ mod tests {
         st.advance_clock(160);
         send_click(&mut st, path_col, path_row, 80, 14);
         assert!(st.fullscreen.has_selection());
-        assert!(st.handle_key(key(KeyCode::Esc), 80, 14).is_empty());
+        assert_eq!(
+            st.handle_key(key(KeyCode::Esc), 80, 14),
+            [] as [crate::state::TuiAction; 0]
+        );
         assert!(!st.fullscreen.has_selection());
         assert!(!st.esc_armed());
 
@@ -1915,6 +2111,245 @@ mod tests {
             14,
         );
         assert!(st.fullscreen.scroll > start_scroll);
+    }
+
+    #[test]
+    fn fullscreen_gutter_table_and_softwrap_extraction_work() {
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+
+        let mut st = fullscreen_test_state(true);
+        st.transcript.push(TranscriptEntry::AssistantMarkdown {
+            markdown: "```rust\nlet bar = \"│\";\nlet next = 1;\n```\n\n| A | B |\n| --- | --- |\n| left | right |\n\nalpha bravo charlie delta echo foxtrot".to_owned(),
+        });
+        let area = Rect::new(0, 0, 26, 20);
+        let mut buf = Buffer::empty(area);
+        render_fullscreen_workspace(&mut st, area, &mut buf);
+
+        let rows: Vec<String> = (0..20)
+            .map(|r| {
+                (0..26)
+                    .map(|c| buf.cell((c, r)).unwrap().symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        let code1 = rows
+            .iter()
+            .position(|r| r.contains("let bar"))
+            .expect("code line 1");
+        let code2 = code1 + 1;
+
+        st.fullscreen.selection = Some(TextSelection {
+            anchor: TextPoint {
+                row: st.fullscreen.scroll + code1,
+                col: 1,
+            },
+            head: TextPoint {
+                row: st.fullscreen.scroll + code2,
+                col: 2,
+            },
+            dragging: false,
+        });
+        let multi = st.fullscreen.extract_selected_text(&st.theme).unwrap();
+        assert!(multi.contains("let bar = \"│\";"), "{multi:?}");
+        assert!(!multi.contains("│   2"), "leaked gutter: {multi:?}");
+
+        let tbl_row = rows
+            .iter()
+            .position(|r| r.contains("left"))
+            .expect("table row");
+        st.fullscreen.selection = Some(TextSelection {
+            anchor: TextPoint {
+                row: st.fullscreen.scroll + tbl_row,
+                col: 0,
+            },
+            head: TextPoint {
+                row: st.fullscreen.scroll + tbl_row,
+                col: 20,
+            },
+            dragging: false,
+        });
+        let tbl = st.fullscreen.extract_selected_text(&st.theme).unwrap();
+        assert!(tbl.starts_with('│'), "{tbl:?}");
+
+        let prose_r1 = rows
+            .iter()
+            .position(|r| r.contains("alpha bravo"))
+            .expect("prose row 1");
+        st.fullscreen.selection = Some(TextSelection {
+            anchor: TextPoint {
+                row: st.fullscreen.scroll + prose_r1,
+                col: 0,
+            },
+            head: TextPoint {
+                row: st.fullscreen.scroll + prose_r1 + 1,
+                col: 10,
+            },
+            dragging: false,
+        });
+        let prose = st.fullscreen.extract_selected_text(&st.theme).unwrap();
+        assert!(prose.contains(' '), "missing soft-wrap space: {prose:?}");
+        assert!(!prose.contains('\n'), "expected soft unwrap: {prose:?}");
+    }
+
+    #[test]
+    fn fullscreen_zwj_word_bounds_ctrl_c_and_singular_toast_work() {
+        use crate::wrap::display_width;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+
+        let mut st = fullscreen_test_state(true);
+        st.transcript.push(TranscriptEntry::AssistantMarkdown {
+            markdown: "👨‍👩‍👧 family .. std::vec::Vec".to_owned(),
+        });
+        let area = Rect::new(0, 0, 40, 14);
+        let mut buf = Buffer::empty(area);
+        render_fullscreen_workspace(&mut st, area, &mut buf);
+
+        let rows: Vec<String> = (0..14)
+            .map(|r| {
+                (0..40)
+                    .map(|c| buf.cell((c, r)).unwrap().symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        let fam_row = rows
+            .iter()
+            .position(|r| r.contains("family"))
+            .expect("family row");
+        st.fullscreen.selection = Some(TextSelection {
+            anchor: TextPoint {
+                row: st.fullscreen.scroll + fam_row,
+                col: 0,
+            },
+            head: TextPoint {
+                row: st.fullscreen.scroll + fam_row,
+                col: 8,
+            },
+            dragging: false,
+        });
+        let fam_acts = st.handle_key(
+            KeyEvent::new(KeyCode::Char('C'), KeyModifiers::CONTROL),
+            40,
+            14,
+        );
+        assert_eq!(
+            fam_acts,
+            vec![TuiAction::CopyToClipboard("👨‍👩‍👧 family".to_owned())]
+        );
+
+        let (line, meta) = st
+            .fullscreen
+            .line_with_meta(st.fullscreen.scroll + fam_row)
+            .unwrap();
+        let dots_byte = rows[fam_row].find("..").unwrap();
+        let dots_col = u16::try_from(display_width(&rows[fam_row][..dots_byte])).unwrap();
+        let (d_lo, d_hi) = word_bounds_at(line, dots_col, meta).unwrap();
+        assert_eq!(
+            extract_line_slice(line, meta, d_lo, Some(d_hi), false),
+            ".."
+        );
+        let scoped_byte = rows[fam_row].find("std::vec").unwrap();
+        let scoped_col = u16::try_from(display_width(&rows[fam_row][..scoped_byte])).unwrap();
+        let (s_lo, s_hi) = word_bounds_at(line, scoped_col, meta).unwrap();
+        assert_eq!(
+            extract_line_slice(line, meta, s_lo, Some(s_hi), false),
+            "std::vec::Vec"
+        );
+        let singular = st.trigger_copy("one\n".to_owned());
+        assert_eq!(
+            singular,
+            vec![TuiAction::CopyToClipboard("one\n".to_owned())]
+        );
+        assert_eq!(st.active_copy_notice(), Some("Copied 1 line"));
+    }
+
+    #[test]
+    fn fullscreen_expand_click_wheel_drift_and_shortcut_guards() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+        use serde_json::json;
+
+        let mut st = fullscreen_test_state(true);
+        st.transcript.push(TranscriptEntry::ToolExecution {
+            call_id: "c_exp".to_owned(),
+            tool_name: "shell_exec".to_owned(),
+            header_summary: "Bash(seq 1 10)".to_owned(),
+            input: Some(json!({"command": "seq 1 10"})),
+            output_preview: "ok".to_owned(),
+            full_output: Some("l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8".to_owned()),
+            is_error: false,
+            duration_ms: 50,
+        });
+        let area = Rect::new(0, 0, 80, 18);
+        let mut buf = Buffer::empty(area);
+        render_fullscreen_workspace(&mut st, area, &mut buf);
+        let tool_row = (0..18)
+            .find(|&r| {
+                (0..80)
+                    .map(|c| buf.cell((c, r)).unwrap().symbol())
+                    .collect::<String>()
+                    .contains("Bash(seq 1 10)")
+            })
+            .expect("tool row");
+
+        assert!(send_click(&mut st, 4, tool_row, 80, 18).0);
+        assert!(st.fullscreen.expanded_entries.contains(&1));
+        st.advance_clock(160);
+        assert!(send_click(&mut st, 4, tool_row, 80, 18).0);
+        assert!(!st.fullscreen.expanded_entries.contains(&1));
+        assert!(!st.fullscreen.has_selection());
+
+        st.advance_clock(160);
+        send_click(&mut st, 4, tool_row, 80, 18);
+        st.handle_mouse_with_actions(
+            MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 4,
+                row: tool_row,
+                modifiers: KeyModifiers::NONE,
+            },
+            80,
+            18,
+        );
+        st.advance_clock(80);
+        let (_, acts_after_wheel) = send_click(&mut st, 4, tool_row, 80, 18);
+        assert_eq!(acts_after_wheel, Vec::new());
+
+        st.fullscreen.expanded_entries.clear();
+        st.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::ALT), 80, 18);
+        assert!(st.fullscreen.expanded_entries.contains(&1));
+        st.apply_tui_event(
+            crate::state::TuiEvent::MarkdownLineNumbersUpdated(false),
+            80,
+        );
+        assert!(st.fullscreen.expanded_entries.contains(&1));
+
+        for action_clear in [0u8, 1, 2, 3] {
+            st.fullscreen.selection = Some(TextSelection {
+                anchor: TextPoint { row: 0, col: 0 },
+                head: TextPoint { row: 0, col: 3 },
+                dragging: false,
+            });
+            match action_clear {
+                0 => {
+                    st.handle_key(
+                        KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
+                        80,
+                        18,
+                    );
+                }
+                1 => st.handle_paste("abc"),
+                2 => st.apply_tui_event(crate::state::TuiEvent::OpenHelp, 80),
+                _ => {
+                    st.overlay = None;
+                    st.apply_tui_event(crate::state::TuiEvent::MouseScrollUpdated(false), 80);
+                }
+            }
+            assert!(!st.fullscreen.has_selection(), "case {action_clear}");
+        }
     }
 
     fn key(code: crossterm::event::KeyCode) -> crossterm::event::KeyEvent {

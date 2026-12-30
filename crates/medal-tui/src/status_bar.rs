@@ -338,10 +338,12 @@ impl StatusBarConfig {
         .into_iter()
         .find(|&p| {
             let preset = Self::from_preset(p);
+            let row2_matches = self.layout == StatusBarLayout::SingleLine
+                || row2 == merged_row_items(&preset.second_left, &preset.second_right);
             self.enabled == preset.enabled
                 && self.layout == preset.layout
                 && row1 == merged_row_items(&preset.left, &preset.right)
-                && row2 == merged_row_items(&preset.second_left, &preset.second_right)
+                && row2_matches
                 && self.context_style == preset.context_style
                 && self.context_bar_width == preset.context_bar_width
                 && self.context_show_tokens == preset.context_show_tokens
@@ -573,12 +575,14 @@ fn render_status_row(
     if w == 0 {
         return;
     }
-    let avail = if w > 8 { w.saturating_sub(2) } else { w };
+    let (mut line_spans, mut used, avail) = if w <= 8 {
+        (Vec::new(), 0usize, w)
+    } else {
+        (vec![Span::raw("  ")], 2usize, w.saturating_sub(2))
+    };
     let merged = merged_row_items(left_kinds, right_kinds);
     let model_budget = compute_row_model_budget(&merged, cfg, view, theme, is_preview, avail);
 
-    let mut line_spans = vec![Span::raw("  ")];
-    let mut used = 2usize;
     let mut count = 0usize;
     for kind in merged {
         let Some(spans) = format_status_item(kind, cfg, view, theme, is_preview, model_budget)
@@ -595,7 +599,7 @@ fn render_status_row(
             2usize.saturating_add(block_w)
         };
         if count > 0 && used.saturating_add(needed) > avail {
-            break;
+            continue;
         }
         if count > 0 {
             line_spans.push(Span::styled("  ", theme.dim));
@@ -1433,5 +1437,42 @@ mod tests {
         assert_eq!(legacy.matching_preset(), Some(StatusBarPreset::Balanced));
         let legacy_row = render_row_text(&legacy, &view, 120, 1, false)[0].clone();
         assert_eq!(legacy_row, row);
+    }
+
+    #[test]
+    fn single_line_preset_narrow_eight_cols_overflow_continue_and_mono_effort() {
+        let mut sl = StatusBarConfig::from_preset(StatusBarPreset::Balanced);
+        sl.second_left.clear();
+        sl.second_right.push(StatusItemKind::Cost);
+        assert_eq!(sl.matching_preset(), Some(StatusBarPreset::Balanced));
+
+        // 宽度 8 时不留 2 格左边距；前置超宽项溢出后继续保留后续可放下的短项
+        let mut view = test_view();
+        view.git_branch = Some("feature/very-long-branch-name-for-overflow");
+        let narrow = StatusBarConfig {
+            left: vec![StatusItemKind::ScreenMode],
+            right: Vec::new(),
+            ..StatusBarConfig::default()
+        };
+        let mut view_fs = test_view();
+        view_fs.is_fullscreen = true;
+        let row8 = render_row_text(&narrow, &view_fs, 8, 1, false)[0].clone();
+        assert_eq!(row8, "FULL");
+
+        let overflow_cfg = StatusBarConfig {
+            left: vec![
+                StatusItemKind::Model,
+                StatusItemKind::Git,
+                StatusItemKind::Cost,
+            ],
+            right: Vec::new(),
+            ..StatusBarConfig::default()
+        };
+        let row36 = render_row_text(&overflow_cfg, &view, 36, 1, false)[0].clone();
+        assert!(!row36.contains("very-long-branch"), "{row36:?}");
+        assert!(row36.contains("$0.042"), "{row36:?}");
+
+        let mono = ThemePalette::adaptive(false);
+        assert_ne!(mono.effort_low, mono.effort_medium);
     }
 }

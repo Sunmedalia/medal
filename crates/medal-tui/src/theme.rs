@@ -240,7 +240,7 @@ impl ThemePalette {
             token_cache: dim,
             effort_off: dim,
             effort_low: Style::default(),
-            effort_medium: Style::default(),
+            effort_medium: Style::default().add_modifier(Modifier::ITALIC),
             effort_high: bold,
             effort_xhigh: bold.patch(underline),
             effort_max: bold.patch(reversed),

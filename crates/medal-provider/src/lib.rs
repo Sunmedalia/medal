@@ -29,7 +29,7 @@ pub use catalog::{
     fetch_models_dev_json,
 };
 pub use gateway::{ProbeResult, discover_gateway_model, probe_provider_connection};
-pub use http::is_loopback_base_url;
+pub use http::{is_local_or_lan_base_url, is_loopback_base_url};
 pub use openai::{
     ChatReasoningStyle, MaxTokensField, OpenAiConfig, OpenAiProvider, ReasoningHistoryPolicy,
     SystemRole, TemperaturePolicy,

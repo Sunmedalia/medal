@@ -33,7 +33,8 @@ pub fn desired_viewport_height(state: &TuiState, screen_width: u16, screen_heigh
         let comp_max = (max_body_h / 2).clamp(3, 8);
         let comp_h = state.composer.desired_height(screen_width, comp_max);
         let pop_max = max_body_h.saturating_sub(comp_h);
-        let pop_h = state.autocomplete.desired_height().min(pop_max);
+        let raw_pop = state.autocomplete.desired_height().min(pop_max);
+        let pop_h = if raw_pop >= 3 { raw_pop } else { 0 };
         comp_h.saturating_add(pop_h)
     };
 
@@ -102,7 +103,8 @@ pub fn render_inline_viewport(
         let cmax = (max_body_h / 2).clamp(3, 8).min(cap);
         let comp_h = state.composer.desired_height(area.width, cmax).min(cap);
         let pop_max = cap.saturating_sub(comp_h);
-        let pop_h = state.autocomplete.desired_height().min(pop_max);
+        let raw_pop = state.autocomplete.desired_height().min(pop_max);
+        let pop_h = if raw_pop >= 3 { raw_pop } else { 0 };
         (comp_h.saturating_add(pop_h), cmax)
     };
 
@@ -230,16 +232,24 @@ pub(crate) fn push_streaming_tools_lines(state: &TuiState, lines: &mut Vec<Line<
             Span::styled(format!("  [{dur}]"), theme.tool_meta),
         ]));
         if !tool.progress_lines.is_empty() {
-            let shown_skip = tool
-                .progress_lines
-                .len()
-                .saturating_sub(MAX_INLINE_TOOL_PROGRESS_LINES);
-            if tool.total_progress_lines > MAX_INLINE_TOOL_PROGRESS_LINES {
-                let omitted = tool
-                    .total_progress_lines
-                    .saturating_sub(MAX_INLINE_TOOL_PROGRESS_LINES);
+            let expand_tools = state.is_fullscreen() && state.fullscreen.live_tools_expanded;
+            let shown_skip = if expand_tools {
+                0
+            } else {
+                tool.progress_lines
+                    .len()
+                    .saturating_sub(MAX_INLINE_TOOL_PROGRESS_LINES)
+            };
+            let shown_len = tool.progress_lines.len().saturating_sub(shown_skip);
+            if tool.total_progress_lines > shown_len {
+                let omitted = tool.total_progress_lines.saturating_sub(shown_len);
+                let hint = if state.is_fullscreen() && !expand_tools {
+                    " (click or Alt+E to expand)"
+                } else {
+                    ""
+                };
                 lines.push(Line::from(Span::styled(
-                    format!("    … +{omitted} earlier line(s)"),
+                    format!("    … +{omitted} earlier line(s){hint}"),
                     theme.dim,
                 )));
             }
@@ -607,5 +617,97 @@ fn format_bytes_compact(bytes: usize) -> String {
         format!("{:.1} KB", (bytes as f64) / 1024.0)
     } else {
         format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{ActiveToolState, TuiConfig, TuiSessionInfo};
+    use crate::status_bar::StatusBarConfig;
+    use medal_core::ThinkingMode;
+    use medal_protocol::{PolicyMode, SessionId, TokenUsage};
+    use medal_provider::WireProtocol;
+
+    #[test]
+    fn inline_short_viewport_guards_pop_h_and_fullscreen_expands_live_tools() {
+        let cfg = TuiConfig {
+            version: "0.0.3".to_owned(),
+            workspace_name: "medal".to_owned(),
+            workspace_path: "/tmp/medal".to_owned(),
+            sandbox_enabled: true,
+            read_only: false,
+            use_color: true,
+            initial_fullscreen: true,
+            mouse_scroll: true,
+            markdown_line_numbers: true,
+            status_bar: StatusBarConfig::default(),
+            memory_count: 0,
+            builtin_command_count: 32,
+            custom_command_count: 0,
+        };
+        let session = TuiSessionInfo {
+            session_id: SessionId::new(),
+            model_id: "claude-sonnet-5-6".to_owned(),
+            provider_id: "anthropic".to_owned(),
+            provider_ready: true,
+            api_key_status: "auth.json".to_owned(),
+            protocol: WireProtocol::AnthropicMessages,
+            thinking: ThinkingMode::Disabled,
+            effort: None,
+            policy_mode: PolicyMode::Standard,
+            context_utilization_percent: 0,
+            context_estimated_tokens: 0,
+            context_window: 200_000,
+            cumulative_usage: TokenUsage::default(),
+            estimated_cost_usd: None,
+            pricing: None,
+            git_branch: None,
+        };
+        let mut st = TuiState::new(cfg, session, Vec::new(), Vec::new(), 80);
+        st.handle_key(
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char('/'),
+                crossterm::event::KeyModifiers::NONE,
+            ),
+            80,
+            7,
+        );
+        let h = desired_viewport_height(&st, 80, 7);
+        assert!(h <= 7);
+
+        let area = Rect::new(0, 0, 40, 4);
+        let mut buf = Buffer::empty(area);
+        let cur = render_inline_viewport(&st, area, 7, &mut buf);
+        assert!(cur.is_some());
+
+        st.turn.active_tools.push(ActiveToolState {
+            call_id: "c1".to_owned(),
+            tool_name: "shell_exec".to_owned(),
+            header: "Bash(seq 1 5)".to_owned(),
+            input: None,
+            started_tick: 0,
+            started_ms: 0,
+            progress: None,
+            progress_lines: (1..=5).map(|i| format!("l{i}")).collect(),
+            total_progress_lines: 5,
+        });
+        st.fullscreen.live_tools_expanded = false;
+        let mut compact = Vec::new();
+        push_streaming_tools_lines(&st, &mut compact);
+        assert!(!compact.iter().any(|l| {
+            let s: String = l.spans.iter().map(|sp| sp.content.as_ref()).collect();
+            s.contains("l1")
+        }));
+
+        st.fullscreen.live_tools_expanded = true;
+        let mut expanded = Vec::new();
+        push_streaming_tools_lines(&st, &mut expanded);
+        let text: Vec<String> = expanded
+            .iter()
+            .map(|l| l.spans.iter().map(|sp| sp.content.as_ref()).collect())
+            .collect();
+        assert!(text.iter().any(|l| l.contains("l1")), "{text:?}");
+        assert!(text.iter().any(|l| l.contains("l5")), "{text:?}");
     }
 }

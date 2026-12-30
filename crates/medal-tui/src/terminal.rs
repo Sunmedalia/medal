@@ -27,7 +27,7 @@ use ratatui::text::Line;
 use crate::error::TuiError;
 use crate::wrap::wrap_line;
 
-const MAX_OSC52_INPUT_BYTES: usize = 100 * 1024;
+pub(crate) const MAX_OSC52_INPUT_BYTES: usize = 74_994;
 const BASE64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 static RAW_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -317,13 +317,14 @@ impl<W: Write> TerminalSurface for CrosstermSurface<W> {
         if text.is_empty() {
             return Ok(());
         }
-        let payload = truncate_utf8_bytes(text, MAX_OSC52_INPUT_BYTES);
-        let b64 = encode_base64(payload.as_bytes());
-        if std::env::var_os("TMUX").is_some() {
-            write!(self.out, "\x1bPtmux;\x1b\x1b]52;c;{b64}\x07\x1b\\")?;
-        } else {
-            write!(self.out, "\x1b]52;c;{b64}\x07")?;
-        }
+        let in_tmux = std::env::var("TMUX")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+        let in_screen = std::env::var("STY")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+        let seq = format_osc52_sequence(text, in_tmux, in_screen);
+        self.out.write_all(seq.as_bytes())?;
         self.out.flush()?;
         Ok(())
     }
@@ -1132,6 +1133,28 @@ fn map_modifiers(m: Modifier) -> Attributes {
     attrs
 }
 
+pub(crate) fn format_osc52_sequence(text: &str, in_tmux: bool, in_screen: bool) -> String {
+    let payload = truncate_utf8_bytes(text, MAX_OSC52_INPUT_BYTES);
+    let b64 = encode_base64(payload.as_bytes());
+    if in_tmux {
+        format!("\x1bPtmux;\x1b\x1b]52;c;{b64}\x07\x1b\\")
+    } else if in_screen {
+        // GNU screen 限制单段 DCS 字符串长度，按 <= 760 字节分片包装透传
+        let raw_osc = format!("\x1b]52;c;{b64}\x07");
+        let bytes = raw_osc.as_bytes();
+        let mut out = String::with_capacity(bytes.len() + (bytes.len() / 760 + 1) * 4);
+        for chunk in bytes.chunks(760) {
+            let s = std::str::from_utf8(chunk).unwrap_or("");
+            out.push_str("\x1bP");
+            out.push_str(s);
+            out.push_str("\x1b\\");
+        }
+        out
+    } else {
+        format!("\x1b]52;c;{b64}\x07")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use ratatui::text::Span;
@@ -1293,5 +1316,28 @@ mod tests {
         let mut ts = TestSurface::new(40, 10);
         ts.copy_to_clipboard("copied line").unwrap();
         assert_eq!(ts.clipboard_writes, vec!["copied line".to_owned()]);
+    }
+
+    #[test]
+    fn osc52_enforces_byte_cap_tmux_and_gnu_screen_chunking() {
+        let huge = "a".repeat(100_000);
+        let seq = format_osc52_sequence(&huge, false, false);
+        let b64 = seq
+            .strip_prefix("\x1b]52;c;")
+            .and_then(|s| s.strip_suffix('\x07'))
+            .unwrap();
+        assert!(b64.len() < 100_000, "b64 len={}", b64.len());
+
+        let tmux = format_osc52_sequence("hi", true, false);
+        assert!(tmux.starts_with("\x1bPtmux;\x1b\x1b]52;c;aGk=\x07\x1b\\"));
+
+        let medium = "x".repeat(2_000);
+        let screen = format_osc52_sequence(&medium, false, true);
+        let chunks: Vec<&str> = screen.split("\x1b\\").filter(|s| !s.is_empty()).collect();
+        assert!(chunks.len() > 1);
+        for chunk in chunks {
+            assert!(chunk.starts_with("\x1bP"));
+            assert!(chunk.len() <= 762);
+        }
     }
 }

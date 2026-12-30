@@ -11,10 +11,20 @@ use medal_provider::{ModelPricing, WireProtocol};
 use serde_json::Value;
 
 use crate::diff::{looks_like_unified_diff, render_unified_diff};
-use crate::markdown::{MarkdownRenderOptions, render_markdown_with_options};
+use crate::markdown::{MarkdownRenderOptions, render_markdown_with_meta};
 use crate::popup::escape_untrusted_text;
 use crate::theme::ThemePalette;
-use crate::wrap::{truncate_str_to_width, wrap_line};
+use crate::wrap::{VisualLineMeta, truncate_str_to_width, wrap_line, wrap_line_with_meta};
+
+type MetaLine = (ratatui::text::Line<'static>, VisualLineMeta);
+
+fn push_hard_line(out: &mut Vec<MetaLine>, line: ratatui::text::Line<'static>) {
+    out.push((line, VisualLineMeta::default()));
+}
+
+fn extend_hard_lines(out: &mut Vec<MetaLine>, lines: Vec<ratatui::text::Line<'static>>) {
+    out.extend(lines.into_iter().map(|l| (l, VisualLineMeta::default())));
+}
 
 const MAX_INLINE_DIFF_LINES: usize = 24;
 const MAX_INLINE_TOOL_OUTPUT_LINES: usize = 6;
@@ -405,7 +415,21 @@ pub fn render_entry_compact_with_opts(
     show_thinking: bool,
     md_opts: MarkdownRenderOptions,
 ) -> Vec<ratatui::text::Line<'static>> {
-    render_entry_with_mode(entry, width, theme, show_thinking, false, false, md_opts)
+    render_entry_compact_with_meta(entry, width, theme, show_thinking, md_opts)
+        .into_iter()
+        .map(|(l, _)| l)
+        .collect()
+}
+
+/// 按自定义 [`MarkdownRenderOptions`] 渲染紧凑条目并附带软折与装饰槽元数据。
+pub(crate) fn render_entry_compact_with_meta(
+    entry: &TranscriptEntry,
+    width: u16,
+    theme: &ThemePalette,
+    show_thinking: bool,
+    md_opts: MarkdownRenderOptions,
+) -> Vec<MetaLine> {
+    render_entry_with_mode_meta(entry, width, theme, show_thinking, false, false, md_opts)
 }
 
 /// 在全屏展开视图中渲染单条 [`TranscriptEntry`]（支持逐项展开）。
@@ -432,10 +456,24 @@ pub fn render_entry_inspector_with_opts(
     expanded: bool,
     md_opts: MarkdownRenderOptions,
 ) -> Vec<ratatui::text::Line<'static>> {
-    render_entry_with_mode(entry, width, theme, expanded, expanded, true, md_opts)
+    render_entry_inspector_with_meta(entry, width, theme, expanded, md_opts)
+        .into_iter()
+        .map(|(l, _)| l)
+        .collect()
 }
 
-fn render_entry_with_mode(
+/// 在详情/全屏视图中渲染条目并附带软折与装饰槽元数据。
+pub(crate) fn render_entry_inspector_with_meta(
+    entry: &TranscriptEntry,
+    width: u16,
+    theme: &ThemePalette,
+    expanded: bool,
+    md_opts: MarkdownRenderOptions,
+) -> Vec<MetaLine> {
+    render_entry_with_mode_meta(entry, width, theme, expanded, expanded, true, md_opts)
+}
+
+fn render_entry_with_mode_meta(
     entry: &TranscriptEntry,
     width: u16,
     theme: &ThemePalette,
@@ -443,13 +481,16 @@ fn render_entry_with_mode(
     expand_details: bool,
     inspector_mode: bool,
     md_opts: MarkdownRenderOptions,
-) -> Vec<ratatui::text::Line<'static>> {
+) -> Vec<MetaLine> {
     use ratatui::text::Line;
 
     let w = width.max(12);
-    let mut out = Vec::new();
+    let mut out: Vec<MetaLine> = Vec::new();
     match entry {
-        TranscriptEntry::Banner(info) => return render_banner(info, w, theme),
+        TranscriptEntry::Banner(info) => {
+            extend_hard_lines(&mut out, render_banner(info, w, theme));
+            return out;
+        }
         TranscriptEntry::UserMessage { text, attachments } => {
             render_user_message(&mut out, text, attachments, w, theme);
         }
@@ -469,7 +510,7 @@ fn render_entry_with_mode(
             );
         }
         TranscriptEntry::AssistantMarkdown { markdown } => {
-            out.extend(render_markdown_with_options(markdown, w, theme, md_opts));
+            out.extend(render_markdown_with_meta(markdown, w, theme, md_opts));
         }
         TranscriptEntry::ToolExecution {
             tool_name,
@@ -534,12 +575,12 @@ fn render_entry_with_mode(
             theme,
         ),
     }
-    out.push(Line::default());
+    push_hard_line(&mut out, Line::default());
     out
 }
 
 fn render_user_message(
-    out: &mut Vec<ratatui::text::Line<'static>>,
+    out: &mut Vec<MetaLine>,
     text: &str,
     attachments: &[AttachmentSummary],
     width: u16,
@@ -553,15 +594,16 @@ fn render_user_message(
         } else {
             cont.clone()
         };
-        out.extend(wrap_line(
+        out.extend(wrap_line_with_meta(
             &Line::from(Span::styled(raw_line.to_owned(), theme.user_text)),
             width,
             Some(prefix),
             Some(&cont),
+            false,
         ));
     }
     if text.trim().is_empty() {
-        out.push(Line::from(Span::styled("▎❯", theme.user_bar)));
+        push_hard_line(out, Line::from(Span::styled("▎❯", theme.user_bar)));
     }
     for att in attachments {
         let label = if att.is_dir {
@@ -569,12 +611,12 @@ fn render_user_message(
         } else {
             format!("  📎 {} ({} B)", att.display_path, att.bytes)
         };
-        out.push(Line::from(Span::styled(label, theme.dim)));
+        push_hard_line(out, Line::from(Span::styled(label, theme.dim)));
     }
 }
 
 fn render_thinking_block(
-    out: &mut Vec<ratatui::text::Line<'static>>,
+    out: &mut Vec<MetaLine>,
     text: &str,
     duration_ms: u64,
     line_count: usize,
@@ -585,30 +627,37 @@ fn render_thinking_block(
     use ratatui::text::{Line, Span};
     let dur = format_duration_tenths(duration_ms);
     if show_thinking {
-        out.push(Line::from(Span::styled(
-            format!("▾ Thought for {dur} ({line_count} lines)"),
-            theme.thinking,
-        )));
+        push_hard_line(
+            out,
+            Line::from(Span::styled(
+                format!("▾ Thought for {dur} ({line_count} lines)"),
+                theme.thinking,
+            )),
+        );
         let bar = Span::styled("  │ ", theme.dim);
         for line in text.lines() {
-            out.extend(wrap_line(
+            out.extend(wrap_line_with_meta(
                 &Line::from(Span::styled(line.to_owned(), theme.thinking)),
                 width,
                 Some(bar.clone()),
                 Some(&bar),
+                true,
             ));
         }
     } else {
-        out.push(Line::from(Span::styled(
-            format!("▸ Thought for {dur} ({line_count} lines)"),
-            theme.thinking,
-        )));
+        push_hard_line(
+            out,
+            Line::from(Span::styled(
+                format!("▸ Thought for {dur} ({line_count} lines)"),
+                theme.thinking,
+            )),
+        );
     }
 }
 
 #[expect(clippy::too_many_arguments, reason = "internal entry render helper")]
 fn render_tool_execution(
-    out: &mut Vec<ratatui::text::Line<'static>>,
+    out: &mut Vec<MetaLine>,
     tool_name: &str,
     header_summary: &str,
     input: Option<&Value>,
@@ -647,10 +696,33 @@ fn render_tool_execution(
         header_spans.push(Span::styled(header_summary.to_owned(), theme.bold));
     }
     header_spans.push(Span::styled(timing, theme.tool_meta));
-    out.push(Line::from(header_spans));
+    push_hard_line(out, Line::from(header_spans));
 
     if expand_details && let Some(val) = input {
-        render_tool_input_details(out, tool_name, val, full_output.is_some(), width, theme);
+        let mut input_lines = Vec::new();
+        render_tool_input_details(
+            &mut input_lines,
+            tool_name,
+            val,
+            full_output.is_some(),
+            width,
+            theme,
+        );
+        for line in input_lines {
+            let gutter_w = line
+                .spans
+                .first()
+                .filter(|s| s.content.as_ref() == "  │ ")
+                .map_or(0, |s| crate::wrap::display_width(s.content.as_ref()));
+            out.push((
+                line,
+                VisualLineMeta {
+                    soft_wrap_next: false,
+                    gutter_spans: usize::from(gutter_w > 0),
+                    gutter_width: gutter_w,
+                },
+            ));
+        }
     }
 
     let cont = Span::styled("    ", theme.dim);
@@ -659,7 +731,7 @@ fn render_tool_execution(
     if let Some(full) = full_output {
         if matches!(tool_name, "edit_file" | "multi_edit") || looks_like_unified_diff(full) {
             let limit = (!expand_details).then_some(MAX_INLINE_DIFF_LINES);
-            out.extend(render_unified_diff(full, limit, theme));
+            extend_hard_lines(out, render_unified_diff(full, limit, theme));
             return;
         }
         let lines: Vec<&str> = full.lines().collect();
@@ -671,25 +743,33 @@ fn render_tool_execution(
         let shown = lines.len().min(limit);
         for (idx, line) in lines.iter().take(shown).enumerate() {
             let pfx = if idx == 0 { "  ⎿ " } else { "    " };
-            out.extend(wrap_line(
+            out.extend(wrap_line_with_meta(
                 &Line::from(Span::styled((*line).to_owned(), err_or_dim)),
                 width,
                 Some(Span::styled(pfx, theme.dim)),
                 Some(&cont),
+                false,
             ));
         }
         if lines.len() > shown {
-            out.push(Line::from(Span::styled(
-                format!("    … +{} more line(s)", lines.len() - shown),
-                theme.dim,
-            )));
+            push_hard_line(
+                out,
+                Line::from(Span::styled(
+                    format!(
+                        "    … +{} more line(s) (/fs to expand)",
+                        lines.len() - shown
+                    ),
+                    theme.dim,
+                )),
+            );
         }
     } else if !output_preview.trim().is_empty() {
-        out.extend(wrap_line(
+        out.extend(wrap_line_with_meta(
             &Line::from(Span::styled(output_preview.to_owned(), err_or_dim)),
             width,
             Some(Span::styled("  ⎿ ", theme.dim)),
             Some(&cont),
+            false,
         ));
     }
 }
@@ -988,7 +1068,7 @@ fn render_write_input_details(
 }
 
 fn render_local_shell(
-    out: &mut Vec<ratatui::text::Line<'static>>,
+    out: &mut Vec<MetaLine>,
     command: &str,
     exit_code: Option<i32>,
     notice: Option<&str>,
@@ -1000,19 +1080,25 @@ fn render_local_shell(
         Some(code) => Span::styled(format!(" [exit {code}]"), theme.tool_err),
         None => Span::styled(" [interrupted]", theme.warn),
     };
-    out.push(Line::from(vec![
-        Span::styled("! ", theme.shell_accent),
-        Span::styled(command.to_owned(), theme.bold),
-        status,
-    ]));
+    push_hard_line(
+        out,
+        Line::from(vec![
+            Span::styled("! ", theme.shell_accent),
+            Span::styled(command.to_owned(), theme.bold),
+            status,
+        ]),
+    );
     if let Some(msg) = notice {
-        out.push(Line::from(Span::styled(format!("  ⎿ {msg}"), theme.dim)));
+        push_hard_line(
+            out,
+            Line::from(Span::styled(format!("  ⎿ {msg}"), theme.dim)),
+        );
     }
 }
 
 #[expect(clippy::too_many_arguments, reason = "internal entry render helper")]
 fn render_command_report(
-    out: &mut Vec<ratatui::text::Line<'static>>,
+    out: &mut Vec<MetaLine>,
     title: &str,
     body: &str,
     is_diff: bool,
@@ -1027,31 +1113,35 @@ fn render_command_report(
     } else {
         ""
     };
-    out.push(Line::from(Span::styled(
-        format!("{marker}── {title} ──"),
-        theme.info,
-    )));
+    push_hard_line(
+        out,
+        Line::from(Span::styled(format!("{marker}── {title} ──"), theme.info)),
+    );
     if is_diff {
         let limit = (!expand_details).then_some(120);
-        out.extend(render_unified_diff(body, limit, theme));
+        extend_hard_lines(out, render_unified_diff(body, limit, theme));
         return;
     }
     let lines: Vec<&str> = body.lines().collect();
     let limit = if expand_details { lines.len() } else { 80 };
     let pad = Span::raw("  ");
     for line in lines.iter().take(limit) {
-        out.extend(wrap_line(
+        out.extend(wrap_line_with_meta(
             &Line::from(Span::styled((*line).to_owned(), theme.normal)),
             width,
             Some(pad.clone()),
             Some(&pad),
+            false,
         ));
     }
     if lines.len() > limit {
-        out.push(Line::from(Span::styled(
-            format!("  … +{} more line(s)", lines.len() - limit),
-            theme.dim,
-        )));
+        push_hard_line(
+            out,
+            Line::from(Span::styled(
+                format!("  … +{} more line(s) (/fs to expand)", lines.len() - limit),
+                theme.dim,
+            )),
+        );
     }
 }
 
@@ -1132,6 +1222,17 @@ pub(crate) fn allocate_stacked_cells<const N: usize>(
 }
 
 fn render_context_report(
+    out: &mut Vec<MetaLine>,
+    bd: &ContextBreakdown,
+    width: u16,
+    theme: &ThemePalette,
+) {
+    let mut lines = Vec::new();
+    render_context_report_lines(&mut lines, bd, width, theme);
+    extend_hard_lines(out, lines);
+}
+
+fn render_context_report_lines(
     out: &mut Vec<ratatui::text::Line<'static>>,
     bd: &ContextBreakdown,
     width: u16,
@@ -1288,7 +1389,7 @@ fn context_legend_line(
 }
 
 fn render_notice(
-    out: &mut Vec<ratatui::text::Line<'static>>,
+    out: &mut Vec<MetaLine>,
     text: &str,
     is_error: bool,
     width: u16,
@@ -1299,17 +1400,18 @@ fn render_notice(
     let style = if is_error { theme.error } else { theme.info };
     let cont = Span::styled("  ", style);
     for line in text.lines() {
-        out.extend(wrap_line(
+        out.extend(wrap_line_with_meta(
             &Line::from(Span::styled(format!("{prefix}{line}"), style)),
             width,
             None,
             Some(&cont),
+            false,
         ));
     }
 }
 
 fn render_setup_card(
-    out: &mut Vec<ratatui::text::Line<'static>>,
+    out: &mut Vec<MetaLine>,
     title: &str,
     items: &[(String, String)],
     hint: &str,
@@ -1325,10 +1427,10 @@ fn render_setup_card(
     if !hint.is_empty() {
         spans.push(Span::styled(format!("  {hint}"), theme.dim));
     }
-    out.push(crate::wrap::truncate_line_to_width(
-        &Line::from(spans),
-        width,
-    ));
+    push_hard_line(
+        out,
+        crate::wrap::truncate_line_to_width(&Line::from(spans), width),
+    );
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -1343,7 +1445,7 @@ fn format_compact_tokens(n: u64) -> String {
 }
 
 fn render_turn_summary(
-    out: &mut Vec<ratatui::text::Line<'static>>,
+    out: &mut Vec<MetaLine>,
     stop_reason: StopReason,
     usage: TokenUsage,
     duration_ms: u64,
@@ -1367,7 +1469,7 @@ fn render_turn_summary(
         let _ = write!(summary, " · ~${usd:.4}");
     }
     summary.push_str(" ──");
-    out.push(Line::from(Span::styled(summary, theme.dim)));
+    push_hard_line(out, Line::from(Span::styled(summary, theme.dim)));
 }
 
 fn format_duration_tenths(duration_ms: u64) -> String {
