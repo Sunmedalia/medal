@@ -317,12 +317,8 @@ impl<W: Write> TerminalSurface for CrosstermSurface<W> {
         if text.is_empty() {
             return Ok(());
         }
-        let in_tmux = std::env::var("TMUX")
-            .ok()
-            .is_some_and(|v| !v.trim().is_empty());
-        let in_screen = std::env::var("STY")
-            .ok()
-            .is_some_and(|v| !v.trim().is_empty());
+        let in_tmux = std::env::var("TMUX").is_ok_and(|v| !v.trim().is_empty());
+        let in_screen = std::env::var("STY").is_ok_and(|v| !v.trim().is_empty());
         let seq = format_osc52_sequence(text, in_tmux, in_screen);
         self.out.write_all(seq.as_bytes())?;
         self.out.flush()?;

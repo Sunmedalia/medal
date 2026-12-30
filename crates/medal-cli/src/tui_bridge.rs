@@ -2265,12 +2265,8 @@ async fn copy_to_os_clipboard(text: &str) {
     }
     let wayland = std::env::var("WAYLAND_DISPLAY").ok();
     let display = std::env::var("DISPLAY").ok();
-    let is_wsl = std::env::var("WSL_DISTRO_NAME")
-        .ok()
-        .is_some_and(|v| !v.trim().is_empty())
-        || std::env::var("WSL_INTEROP")
-            .ok()
-            .is_some_and(|v| !v.trim().is_empty());
+    let is_wsl = std::env::var("WSL_DISTRO_NAME").is_ok_and(|v| !v.trim().is_empty())
+        || std::env::var("WSL_INTEROP").is_ok_and(|v| !v.trim().is_empty());
     let candidates = clipboard_candidates_for_env(
         std::env::consts::OS,
         wayland.as_deref(),
