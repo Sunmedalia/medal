@@ -771,7 +771,7 @@ async fn p0_p1_export_ephemeral_permissions_persist_bg_and_file_tracker_lifecycl
             .await?,
         CommandAction::Continue
     );
-    assert!(ctrl.cfg.policy_rules.is_empty());
+    assert_eq!(ctrl.cfg.policy_rules.len(), 0);
     let saved_after_rm = std::fs::read_to_string(&config_path)?;
     assert!(
         saved_after_rm.contains("# keep my user comment"),

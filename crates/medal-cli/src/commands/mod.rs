@@ -642,7 +642,7 @@ mod tests {
             ),
             other => panic!("unexpected action: {other:?}"),
         }
-        assert!(trusted_sink.notices.is_empty());
+        assert_eq!(trusted_sink.notices, Vec::<String>::new());
 
         // User-scoped command preserves effort even when project config is untrusted.
         cfg.trust_project_config = false;

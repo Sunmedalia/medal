@@ -877,10 +877,10 @@ impl OpenAiSseParser {
             existing
         } else {
             let synth_idx = wire_idx.unwrap_or(self.call_order.len());
-            let synth_id = ToolCallId::new(format!("call_{}_{synth_idx}", &self.synthetic_prefix))
+            let synth_id = ToolCallId::new(format!("call_{}_{synth_idx}", self.synthetic_prefix))
                 .map_err(|err| ProviderError::StreamCorrupted {
-                    message: format!("invalid synthetic tool_call id: {err}"),
-                })?;
+                message: format!("invalid synthetic tool_call id: {err}"),
+            })?;
             self.ensure_tool_call_slot(&synth_id);
             synth_id
         };

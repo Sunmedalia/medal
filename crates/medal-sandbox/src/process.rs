@@ -90,7 +90,9 @@ impl ResourceLimits {
                 };
                 let _ = write!(script, "ulimit -v {kib} 2>/dev/null || true; ");
             }
-            script.push_str("exec -- \"$@\"");
+            // Debian/Ubuntu `dash` 的 `exec` 不支持 `--`（会把 `--` 当作命令名报 127），
+            // 而 bash/zsh 的 `exec` 会把 `-` 开头的程序名当选项；仅对 `-*` 走 `exec env -- "$@"` 兼顾所有 POSIX sh。
+            script.push_str("case \"$1\" in -*) exec env -- \"$@\" ;; *) exec \"$@\" ;; esac");
 
             let mut wrapped = Vec::with_capacity(args.len() + 4);
             wrapped.push("-c".to_owned());
@@ -955,7 +957,9 @@ mod tests {
         );
         assert!(script.contains("ulimit -u 128 2>/dev/null || ulimit -p 128 2>/dev/null || true;"));
         assert!(!script.contains("(ulimit"));
-        assert!(script.ends_with("exec -- \"$@\""));
+        assert!(
+            script.ends_with("case \"$1\" in -*) exec env -- \"$@\" ;; *) exec \"$@\" ;; esac")
+        );
         assert_eq!(args[3], "-weird-bin");
         assert_eq!(args[4], "arg1");
     }

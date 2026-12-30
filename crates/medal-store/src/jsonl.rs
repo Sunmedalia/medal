@@ -974,7 +974,7 @@ mod tests {
 
         // 文件仅含纯 NUL 块（首条写入前掉电）也可干净截断恢复
         fs::write(&path, vec![0u8; 512]).await.unwrap();
-        assert!(store.load_entries(&sid).await.unwrap().is_empty());
+        assert_eq!(store.load_entries(&sid).await.unwrap().len(), 0);
         store.append(&sid, &e1).await.unwrap();
         assert_eq!(
             strict_store.load_entries(&sid).await.unwrap(),

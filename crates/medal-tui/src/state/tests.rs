@@ -1715,7 +1715,7 @@ fn streaming_tool_call_delta_progress_ring_and_phase_status_strip_work() {
         },
         80,
     );
-    assert!(st.turn.streaming_tool_calls.is_empty());
+    assert_eq!(st.turn.streaming_tool_calls.len(), 0);
     assert_eq!(st.turn.phase(st.turn_pending), TurnPhase::RunningTools);
 
     for i in 1..=5 {
@@ -1861,7 +1861,7 @@ fn denied_or_blocked_tool_clears_streaming_call_and_preserves_markdown_order() {
         },
         80,
     );
-    assert!(st.turn.streaming_tool_calls.is_empty());
+    assert_eq!(st.turn.streaming_tool_calls.len(), 0);
 
     // 未经 ToolStarted 直接 ToolFinished（如策略拒绝或非法 JSON）也必须保持干净且顺序正确
     let cid2 = ToolCallId::new("call_blocked").unwrap();
@@ -1894,7 +1894,7 @@ fn denied_or_blocked_tool_clears_streaming_call_and_preserves_markdown_order() {
         },
         80,
     );
-    assert!(st.turn.streaming_tool_calls.is_empty());
+    assert_eq!(st.turn.streaming_tool_calls.len(), 0);
     assert_eq!(st.turn.phase(st.turn_pending), TurnPhase::Connecting);
     // 后续步骤文本不得拼接到工具之前的 Markdown 中
     st.apply_agent_event(

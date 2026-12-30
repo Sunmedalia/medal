@@ -1164,7 +1164,7 @@ mod tests {
         assert_eq!(scan_pos, Some(20_004));
 
         // 无新增数据时返回空串，避免重复拷贝/重扫
-        assert!(ring.extract_scan_slice(&mut scan_pos, None).is_empty());
+        assert_eq!(ring.extract_scan_slice(&mut scan_pos, None), "");
 
         // 追加剩余模式后缀：只拷贝重叠窗口 + 新片段，而非整段 20 KiB
         ring.push("Y port=8080\n");

@@ -459,6 +459,6 @@ mod tests {
                 .validate_path(Path::new("ro.txt"), PathAccess::Write)
                 .is_err()
         );
-        assert!(ro_sb.build_policy_descriptor(false)["rw_paths"].is_empty());
+        assert_eq!(ro_sb.build_policy_descriptor(false)["rw_paths"].len(), 0);
     }
 }

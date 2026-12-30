@@ -3806,7 +3806,7 @@ X-Model-Tag = "v2"
         .unwrap();
 
         let loaded = load_toml_file(&cfg_path).unwrap().unwrap();
-        assert!(loaded.unknown_key_warnings.is_empty());
+        assert_eq!(loaded.unknown_key_warnings, Vec::<String>::new());
         let cli = Cli::parse_from(["medal"]);
         let resolved = resolve_config(
             &cli,
