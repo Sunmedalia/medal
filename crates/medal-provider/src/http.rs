@@ -179,6 +179,43 @@ pub(crate) fn redact_headers_for_debug(headers: &BTreeMap<String, String>) -> BT
         .collect()
 }
 
+const RESERVED_EXTRA_HEADERS: &[&str] = &[
+    "authorization",
+    "x-api-key",
+    "x-goog-api-key",
+    "content-type",
+    "content-length",
+    "host",
+    "transfer-encoding",
+    "connection",
+];
+
+fn is_reserved_extra_header(name: &str) -> bool {
+    let trimmed = name.trim();
+    RESERVED_EXTRA_HEADERS
+        .iter()
+        .any(|reserved| trimmed.eq_ignore_ascii_case(reserved))
+}
+
+/// 将用户配置的 `extra_headers` 安全地附加到请求构造器中，
+/// 自动跳过认证与 HTTP 帧传输保留头（忽略大小写）并记录告警日志。
+pub(crate) fn apply_safe_extra_headers(
+    mut req: reqwest::RequestBuilder,
+    extra_headers: &BTreeMap<String, String>,
+) -> reqwest::RequestBuilder {
+    for (k, v) in extra_headers {
+        if is_reserved_extra_header(k) {
+            tracing::warn!(
+                header = %k,
+                "skipping reserved header configured in extra_headers"
+            );
+            continue;
+        }
+        req = req.header(k.as_str(), v.as_str());
+    }
+    req
+}
+
 pub(crate) fn redact_url_for_debug(raw: &str) -> String {
     match reqwest::Url::parse(raw.trim()) {
         Ok(mut parsed) => {
@@ -816,6 +853,33 @@ pub(crate) fn classify_stream_error(
         return ProviderError::Authentication { message };
     }
 
+    if ty.contains("overloaded") || code.contains("overloaded") {
+        return ProviderError::Transient {
+            status: status.or(Some(529)),
+            message,
+        };
+    }
+
+    if matches!(status, Some(408 | 409 | 501..=599))
+        || ty.contains("service_unavailable")
+        || code.contains("service_unavailable")
+        || ty == "unavailable"
+        || code == "unavailable"
+        || ty == "aborted"
+        || code == "aborted"
+        || ty.contains("deadline_exceeded")
+        || code.contains("deadline_exceeded")
+        || ty.contains("timeout")
+        || code.contains("timeout")
+        || ty.contains("capacity")
+        || code.contains("capacity")
+    {
+        return ProviderError::Transient {
+            status: status.or(Some(500)),
+            message,
+        };
+    }
+
     if ty.contains("context_length")
         || ty.contains("context_window")
         || code.contains("context_length")
@@ -829,34 +893,15 @@ pub(crate) fn classify_stream_error(
         };
     }
 
-    if ty.contains("overloaded") || code.contains("overloaded") {
-        return ProviderError::Transient {
-            status: status.or(Some(529)),
-            message,
-        };
-    }
-
-    if matches!(status, Some(408 | 409 | 500..=599))
+    if status == Some(500)
         || ty.contains("server_error")
         || code.contains("server_error")
         || ty.contains("internal_error")
         || code.contains("internal_error")
         || ty == "internal"
         || code == "internal"
-        || ty.contains("service_unavailable")
-        || code.contains("service_unavailable")
-        || ty == "unavailable"
-        || code == "unavailable"
-        || ty == "aborted"
-        || code == "aborted"
-        || ty.contains("deadline_exceeded")
-        || code.contains("deadline_exceeded")
-        || ty.contains("timeout")
-        || code.contains("timeout")
         || ty == "api_error"
         || code == "api_error"
-        || ty.contains("capacity")
-        || code.contains("capacity")
     {
         return ProviderError::Transient {
             status: status.or(Some(500)),
@@ -876,7 +921,7 @@ pub(crate) fn classify_stream_error(
     ProviderError::StreamCorrupted { message }
 }
 
-/// 将 `reqwest` 传输层错误映射为可重试、流损坏或不可重试请求错误（自动脱敏 URL 凭据与查询参数）。
+/// 将 `reqwest` 传输层错误映射为可重试的瞬时故障/流中断或不可重试请求错误（自动脱敏 URL 凭据与查询参数）。
 pub(crate) fn map_reqwest_error(err: reqwest::Error) -> ProviderError {
     let is_invalid = err.is_redirect() || err.is_builder();
     let is_timeout_or_connect = err.is_timeout() || err.is_connect();
@@ -894,26 +939,51 @@ pub(crate) fn map_reqwest_error(err: reqwest::Error) -> ProviderError {
     } else if is_timeout_or_connect {
         ProviderError::Transient { status, message }
     } else if is_decode_or_body {
-        ProviderError::StreamCorrupted { message }
+        ProviderError::StreamInterrupted { message }
     } else {
         ProviderError::Transient { status, message }
     }
 }
 
+fn looks_like_non_overflow_error(lower: &str) -> bool {
+    lower.contains("unavailable")
+        || lower.contains("overloaded")
+        || lower.contains("bad gateway")
+        || lower.contains("gateway timeout")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("too many requests")
+        || lower.contains("concurrent requests")
+        || lower.contains("output token")
+        || lower.contains("output_tokens")
+        || lower.contains("max_output_tokens")
+        || lower.contains("completion_tokens")
+        || lower.contains("max_completion_tokens")
+}
+
 pub(crate) fn looks_like_context_overflow(body: &str) -> bool {
     let lower = body.to_ascii_lowercase();
+    if looks_like_non_overflow_error(&lower) {
+        return false;
+    }
     lower.contains("context_length_exceeded")
         || lower.contains("model_context_window_exceeded")
         || lower.contains("maximum context length")
         || lower.contains("maximum input length")
         || lower.contains("prompt is too long")
+        || lower.contains("input is too long")
         || lower.contains("too many tokens")
         || lower.contains("token limit exceeded")
-        || lower.contains("input is too long")
-        || lower.contains("exceeds the maximum")
+        || lower.contains("request too large")
         || lower.contains("exceeds the maximum number of tokens")
-        || lower.contains("reduce the length")
-        || lower.contains("context window")
+        || lower.contains("exceeds the model's maximum context")
+        || lower.contains("exceeds the context window")
+        || lower.contains("exceeded model context window")
+        || lower.contains("exceeded the context window")
+        || lower.contains("context window exceeded")
+        || lower.contains("context window limit")
+        || lower.contains("reduce the length of the messages")
+        || lower.contains("reduce the length of your prompt")
         || lower.contains("token count exceeds")
         || lower.contains("request payload size exceeds")
 }
@@ -1273,8 +1343,11 @@ where
                 Ok(Some(Err(transport_err))) => {
                     drv.done = true;
                     let mapped = match transport_err {
-                        // 在尚未产出任何实质内容增量前发生的传输/解码断连可安全自动重试。
-                        ProviderError::StreamCorrupted { message } if !drv.emitted_any_content => {
+                        // 在尚未产出任何实质内容增量前发生的传输/解码中断可安全自动重试为 Transient；
+                        // 确定性 `StreamCorrupted` 绝不降级为可重试错误。
+                        ProviderError::StreamInterrupted { message }
+                            if !drv.emitted_any_content =>
+                        {
                             ProviderError::Transient {
                                 status: None,
                                 message,
@@ -1304,12 +1377,18 @@ where
                         drv.record_events(eof_events);
                     }
 
-                    if !had_error && !drv.saw_done && !drv.emitted_any_content {
-                        drv.queue.push_back(Err(ProviderError::Transient {
-                            status: None,
-                            message: "SSE stream disconnected before receiving any content"
-                                .to_owned(),
-                        }));
+                    if !had_error && !drv.saw_done {
+                        if drv.emitted_any_content {
+                            drv.queue.push_back(Err(ProviderError::StreamInterrupted {
+                                message: "SSE stream ended prematurely before Done".to_owned(),
+                            }));
+                        } else {
+                            drv.queue.push_back(Err(ProviderError::Transient {
+                                status: None,
+                                message: "SSE stream disconnected before receiving any content"
+                                    .to_owned(),
+                            }));
+                        }
                     }
 
                     if drv.queue.is_empty() {
@@ -1626,8 +1705,8 @@ mod tests {
 
     #[tokio::test]
     async fn pre_delta_disconnect_is_marked_retryable_transient() {
-        // 1. 收到任何内容增量前发生传输 StreamCorrupted -> 转为 Transient（可重试）
-        let pre_delta_err = stream::iter(vec![Err(ProviderError::StreamCorrupted {
+        // 1. 收到任何内容增量前发生传输 StreamInterrupted -> 转为 Transient（可重试）
+        let pre_delta_err = stream::iter(vec![Err(ProviderError::StreamInterrupted {
             message: "connection reset by peer".to_owned(),
         })]);
         let mut s1 = drive_sse_bytes_stream(
@@ -1653,6 +1732,181 @@ mod tests {
         let err2 = s2.next().await.unwrap().unwrap_err();
         assert!(err2.is_retryable());
         assert!(matches!(err2, ProviderError::Transient { .. }));
+
+        // 3. 产出部分内容后提前 EOF（无 Done）-> StreamInterrupted（可重试）
+        let mid_eof = stream::iter(vec![Ok(Bytes::from_static(b"data: half\n\n"))]);
+        let mut s3 = drive_sse_bytes_stream(
+            mid_eof,
+            (),
+            Duration::from_secs(5),
+            |_st, _evt, data| Ok(vec![ModelStreamEvent::TextDelta(data.to_owned())]),
+            |_st| Vec::new(),
+        );
+        assert_eq!(
+            s3.next().await.unwrap().unwrap(),
+            ModelStreamEvent::TextDelta("half".to_owned())
+        );
+        let err3 = s3.next().await.unwrap().unwrap_err();
+        assert!(err3.is_retryable());
+        assert!(matches!(err3, ProviderError::StreamInterrupted { .. }));
+
+        // 4. 确定性 StreamCorrupted（如非法协议帧）即使在首增量前也不得转为可重试 Transient
+        let corrupted = stream::iter(vec![Err(ProviderError::StreamCorrupted {
+            message: "invalid JSON frame".to_owned(),
+        })]);
+        let mut s4 = drive_sse_bytes_stream(
+            corrupted,
+            (),
+            Duration::from_secs(5),
+            |_st, _evt, _data| Ok(Vec::new()),
+            |_st| Vec::new(),
+        );
+        let err4 = s4.next().await.unwrap().unwrap_err();
+        assert!(!err4.is_retryable());
+        assert!(matches!(err4, ProviderError::StreamCorrupted { .. }));
+    }
+
+    #[test]
+    fn context_overflow_does_not_misclassify_transient_5xx_or_output_token_errors() {
+        let empty = HeaderMap::new();
+
+        // 500 瞬时/不可用错误即便提到 "context window" 也不得误判为 ContextOverflow
+        let err_500 = classify_http_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &empty,
+            "500 Internal Server Error: service unavailable while checking context window",
+        );
+        assert!(
+            matches!(
+                err_500,
+                ProviderError::Transient {
+                    status: Some(500),
+                    ..
+                }
+            ),
+            "expected Transient for 500 unavailable, got: {err_500:?}"
+        );
+
+        // 503 并发上限即便提到 "exceeds the maximum" 也不得误判为 ContextOverflow
+        let err_503 = classify_http_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &empty,
+            "503 UNAVAILABLE: exceeds the maximum concurrent requests",
+        );
+        assert!(
+            matches!(
+                err_503,
+                ProviderError::Transient {
+                    status: Some(503),
+                    ..
+                }
+            ),
+            "expected Transient for 503 unavailable, got: {err_503:?}"
+        );
+
+        // SSE 500/503 错误同样不得误判为 ContextOverflow
+        let sse_500 = classify_stream_error(
+            "server_error",
+            "",
+            Some(500),
+            "500 Internal Server Error: service unavailable while checking context window"
+                .to_owned(),
+        );
+        assert!(matches!(
+            sse_500,
+            ProviderError::Transient {
+                status: Some(500),
+                ..
+            }
+        ));
+        let sse_503 = classify_stream_error(
+            "unavailable",
+            "",
+            Some(503),
+            "503 UNAVAILABLE: exceeds the maximum concurrent requests".to_owned(),
+        );
+        assert!(matches!(
+            sse_503,
+            ProviderError::Transient {
+                status: Some(503),
+                ..
+            }
+        ));
+
+        // 输出 Token 上限与限流错误不得误判为 ContextOverflow
+        assert!(!looks_like_context_overflow(
+            "max_output_tokens exceeds the maximum number of tokens (16384)"
+        ));
+        assert!(!looks_like_context_overflow(
+            "rate limit exceeded: too many tokens per minute"
+        ));
+
+        // 真正的上下文溢出体仍精准分类为 ContextOverflow
+        assert!(matches!(
+            classify_http_error(
+                StatusCode::BAD_REQUEST,
+                &empty,
+                "This request exceeds the context window limit for this model"
+            ),
+            ProviderError::ContextOverflow { .. }
+        ));
+        assert!(matches!(
+            classify_http_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &empty,
+                "This model's maximum context length is 128000 tokens; reduce the length of the messages"
+            ),
+            ProviderError::ContextOverflow { .. }
+        ));
+    }
+
+    #[test]
+    fn apply_safe_extra_headers_filters_reserved_headers_case_insensitively() {
+        let mut extra = BTreeMap::new();
+        extra.insert("Authorization".to_owned(), "Bearer evil".to_owned());
+        extra.insert("x-api-key".to_owned(), "sk-evil".to_owned());
+        extra.insert("X-Goog-Api-Key".to_owned(), "AIza-evil".to_owned());
+        extra.insert("Content-Type".to_owned(), "text/plain".to_owned());
+        extra.insert("CONTENT-LENGTH".to_owned(), "9999".to_owned());
+        extra.insert("Host".to_owned(), "evil.example.com".to_owned());
+        extra.insert("Transfer-Encoding".to_owned(), "chunked".to_owned());
+        extra.insert("Connection".to_owned(), "close".to_owned());
+        extra.insert("HTTP-Referer".to_owned(), "https://medal.dev".to_owned());
+        extra.insert("X-Title".to_owned(), "Medal CLI".to_owned());
+        extra.insert("X-Custom-Tenant".to_owned(), "tenant-42".to_owned());
+
+        let client = reqwest::Client::new();
+        let req = client
+            .post("https://api.example.com/v1/messages")
+            .header("x-api-key", "sk-legitimate");
+        let built = apply_safe_extra_headers(req, &extra).build().unwrap();
+        let headers = built.headers();
+
+        assert_eq!(
+            headers.get("x-api-key").and_then(|v| v.to_str().ok()),
+            Some("sk-legitimate")
+        );
+        assert_eq!(headers.get_all("x-api-key").iter().count(), 1);
+        assert!(headers.get("authorization").is_none());
+        assert!(headers.get("x-goog-api-key").is_none());
+        assert!(headers.get("content-type").is_none());
+        assert!(headers.get("content-length").is_none());
+        assert!(headers.get("host").is_none());
+        assert!(headers.get("transfer-encoding").is_none());
+        assert!(headers.get("connection").is_none());
+
+        assert_eq!(
+            headers.get("http-referer").and_then(|v| v.to_str().ok()),
+            Some("https://medal.dev")
+        );
+        assert_eq!(
+            headers.get("x-title").and_then(|v| v.to_str().ok()),
+            Some("Medal CLI")
+        );
+        assert_eq!(
+            headers.get("x-custom-tenant").and_then(|v| v.to_str().ok()),
+            Some("tenant-42")
+        );
     }
 
     #[tokio::test]

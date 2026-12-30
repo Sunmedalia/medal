@@ -148,9 +148,54 @@ impl fmt::Debug for ToolPipeline {
 /// 在调用入口可能提前发现的参数预校验错误表（例如流式 JSON 拼接语法损坏）。
 pub(crate) type MalformedInputMap = HashMap<ToolCallId, String>;
 
-struct CallExecution {
-    outcome: ToolCallOutcome,
-    failure: Option<CoreError>,
+enum CallExecution {
+    Finished {
+        outcome: ToolCallOutcome,
+        failure: Option<CoreError>,
+    },
+    PendingFinish {
+        call_id: ToolCallId,
+        tool_name: String,
+        output: ToolOutput,
+        approval_record: Option<ApprovalRecord>,
+        failure: Option<CoreError>,
+    },
+}
+
+fn inline_text_bytes(output: &ToolOutput) -> usize {
+    let mut bytes = 0usize;
+    let mut has_non_empty = false;
+    for block in &output.content {
+        if let ToolOutputBlock::Text { text } = block {
+            if has_non_empty {
+                bytes = bytes.saturating_add(1);
+            }
+            bytes = bytes.saturating_add(text.len());
+            if !text.is_empty() {
+                has_non_empty = true;
+            }
+        }
+    }
+    bytes
+}
+
+/// 按水位填充算法计算并行批次的单调用内联字节上限：
+/// 保留小输出原样不截断，仅把超出公平水位的超大输出统一压低至同一水位线，确保批次总字节 `<= budget`。
+fn compute_water_level(sizes: &[usize], budget: usize) -> usize {
+    let mut sorted = sizes.to_vec();
+    sorted.sort_unstable();
+    let mut remaining_budget = budget;
+    let len = sorted.len();
+    for (idx, &size) in sorted.iter().enumerate() {
+        let remaining_count = len - idx;
+        let fair_share = remaining_budget / remaining_count;
+        if size <= fair_share {
+            remaining_budget = remaining_budget.saturating_sub(size);
+        } else {
+            return fair_share;
+        }
+    }
+    budget
 }
 
 fn interrupted_outcome(call_id: ToolCallId) -> ToolCallOutcome {
@@ -169,6 +214,7 @@ fn interrupted_outcome(call_id: ToolCallId) -> ToolCallOutcome {
 
 impl ToolPipeline {
     /// 按 [`partition_tool_calls`] 划分的因果批次执行整组工具调用。
+    #[allow(clippy::too_many_lines)]
     pub(crate) async fn execute_batches(
         &self,
         turn_id: TurnId,
@@ -185,31 +231,26 @@ impl ToolPipeline {
                 ExecutionBatch::Serial(call) => vec![call],
                 ExecutionBatch::Parallel(calls) => calls,
             };
-            // 并行批次共享总内联输出预算，防止 10 路并行读文件在单步直接撑爆上下文窗口。
-            let batch_truncation = if calls.len() > 1 && self.max_batch_inline_bytes > 0 {
-                let per_call_cap = (self.max_batch_inline_bytes / calls.len()).max(4_096);
-                TruncationConfig {
-                    max_inline_bytes: self.truncation.max_inline_bytes.min(per_call_cap),
-                    spill_dir: self.truncation.spill_dir.clone(),
-                }
-            } else {
-                self.truncation.clone()
-            };
             let results = join_all(calls.into_iter().map(|call| {
                 let token = batch_cancel.clone();
-                let trunc = batch_truncation.clone();
                 async move {
                     if token.is_cancelled() {
-                        return CallExecution {
+                        return CallExecution::Finished {
                             outcome: interrupted_outcome(call.id),
                             failure: Some(CoreError::Cancelled),
                         };
                     }
                     let pre_err = malformed_inputs.get(&call.id).cloned();
                     let exec = self
-                        .execute_call(turn_id, call, pre_err, &trunc, token.clone())
+                        .execute_call(turn_id, call, pre_err, token.clone())
                         .await;
-                    if matches!(exec.failure, Some(CoreError::Cancelled)) {
+                    let is_cancelled = match &exec {
+                        CallExecution::Finished { failure, .. }
+                        | CallExecution::PendingFinish { failure, .. } => {
+                            matches!(failure, Some(CoreError::Cancelled))
+                        }
+                    };
+                    if is_cancelled {
                         token.cancel();
                     }
                     exec
@@ -217,14 +258,72 @@ impl ToolPipeline {
             }))
             .await;
 
+            // 先按单调用上限统计各调用的内联字节，仅当并行批次总字节超过 max_batch_inline_bytes 时
+            // 启用水位填充算法，保护小输出不被误伤同时严守任意并发度下的批次总预算上限。
+            let capped_sizes: Vec<usize> = results
+                .iter()
+                .filter_map(|exec| match exec {
+                    CallExecution::PendingFinish { output, .. } => {
+                        Some(inline_text_bytes(output).min(self.truncation.max_inline_bytes))
+                    }
+                    CallExecution::Finished { .. } => None,
+                })
+                .collect();
+            let total_inline: usize = capped_sizes.iter().copied().sum();
+            let effective_cap = if capped_sizes.len() > 1
+                && self.max_batch_inline_bytes > 0
+                && total_inline > self.max_batch_inline_bytes
+            {
+                let water_level = compute_water_level(&capped_sizes, self.max_batch_inline_bytes);
+                self.truncation.max_inline_bytes.min(water_level)
+            } else {
+                self.truncation.max_inline_bytes
+            };
+            let effective_truncation = TruncationConfig {
+                max_inline_bytes: effective_cap,
+                spill_dir: self.truncation.spill_dir.clone(),
+            };
+
             for exec in results {
-                if let Some(err) = exec.failure
-                    && matches!(failure, None | Some(CoreError::Cancelled))
-                {
-                    // 兄弟任务的级联取消不能掩盖最初的执行错误。
-                    failure = Some(err);
+                match exec {
+                    CallExecution::Finished {
+                        outcome,
+                        failure: err,
+                    } => {
+                        if let Some(err) = err
+                            && matches!(failure, None | Some(CoreError::Cancelled))
+                        {
+                            // 兄弟任务的级联取消不能掩盖最初的执行错误。
+                            failure = Some(err);
+                        }
+                        outcomes.push(outcome);
+                    }
+                    CallExecution::PendingFinish {
+                        call_id,
+                        tool_name,
+                        output,
+                        approval_record,
+                        failure: err,
+                    } => {
+                        if let Some(err) = err
+                            && matches!(failure, None | Some(CoreError::Cancelled))
+                        {
+                            failure = Some(err);
+                        }
+                        let truncated =
+                            truncate_tool_output(output, &call_id, &effective_truncation).await;
+                        let outcome = self
+                            .finish_outcome(
+                                turn_id,
+                                &call_id,
+                                &tool_name,
+                                truncated,
+                                approval_record,
+                            )
+                            .await;
+                        outcomes.push(outcome);
+                    }
                 }
-                outcomes.push(exec.outcome);
             }
         }
         (outcomes, failure)
@@ -236,7 +335,6 @@ impl ToolPipeline {
         turn_id: TurnId,
         call: ToolCall,
         malformed_reason: Option<String>,
-        truncation: &TruncationConfig,
         cancel: CancellationToken,
     ) -> CallExecution {
         let span = tracing::info_span!(
@@ -251,39 +349,31 @@ impl ToolPipeline {
             if let Some(parse_err) = malformed_reason {
                 let err_out =
                     ToolOutput::error(format!("invalid tool JSON arguments: {parse_err}"));
-                let outcome = self
-                    .emit_started_and_finish(
+                return self
+                    .emit_started_and_pending(
                         turn_id,
-                        &call.id,
-                        &call.name,
+                        call.id,
+                        call.name,
                         &call.input,
                         err_out,
                         None,
                     )
                     .await;
-                return CallExecution {
-                    outcome,
-                    failure: None,
-                };
             }
 
             // 步骤 1：查找工具（未找到则以模型可自纠错错误返回）
             let Some(tool) = self.registry.get(&call.name) else {
                 let err_out = ToolOutput::error(format!("unknown tool '{}'", call.name));
-                let outcome = self
-                    .emit_started_and_finish(
+                return self
+                    .emit_started_and_pending(
                         turn_id,
-                        &call.id,
-                        &call.name,
+                        call.id,
+                        call.name,
                         &call.input,
                         err_out,
                         None,
                     )
                     .await;
-                return CallExecution {
-                    outcome,
-                    failure: None,
-                };
             };
             let spec = tool.spec();
 
@@ -294,24 +384,20 @@ impl ToolPipeline {
                 .await
             {
                 Ok(Some(blocked_out)) => {
-                    let outcome = self
-                        .emit_started_and_finish(
+                    return self
+                        .emit_started_and_pending(
                             turn_id,
-                            &call.id,
-                            &spec.name,
+                            call.id,
+                            spec.name,
                             &input,
                             blocked_out,
                             None,
                         )
                         .await;
-                    return CallExecution {
-                        outcome,
-                        failure: None,
-                    };
                 }
                 Ok(None) => {}
                 Err(CoreError::Cancelled) => {
-                    return CallExecution {
+                    return CallExecution::Finished {
                         outcome: interrupted_outcome(call.id),
                         failure: Some(CoreError::Cancelled),
                     };
@@ -319,21 +405,18 @@ impl ToolPipeline {
                 Err(err) => {
                     // 单个工具的前置钩子异常隔离为该 call_id 的错误结果，绝不取消健康兄弟工具或中止 Turn。
                     self.emit_recoverable_tool_error(turn_id, &err).await;
-                    let isolated = truncate_tool_output(
-                        ToolOutput::error("Tool hook failed. Verify side effects before retrying."),
-                        &call.id,
-                        truncation,
-                    )
-                    .await;
-                    let outcome = self
-                        .emit_started_and_finish(
-                            turn_id, &call.id, &spec.name, &input, isolated, None,
+                    return self
+                        .emit_started_and_pending(
+                            turn_id,
+                            call.id,
+                            spec.name,
+                            &input,
+                            ToolOutput::error(
+                                "Tool hook failed. Verify side effects before retrying.",
+                            ),
+                            None,
                         )
                         .await;
-                    return CallExecution {
-                        outcome,
-                        failure: None,
-                    };
                 }
             }
 
@@ -344,30 +427,26 @@ impl ToolPipeline {
             {
                 Ok(res) => res,
                 Err(err) => {
-                    return CallExecution {
+                    return CallExecution::Finished {
                         outcome: interrupted_outcome(call.id),
                         failure: Some(err),
                     };
                 }
             };
             if let Some(denied_out) = policy_blocked {
-                let outcome = self
-                    .emit_started_and_finish(
+                return self
+                    .emit_started_and_pending(
                         turn_id,
-                        &call.id,
-                        &spec.name,
+                        call.id,
+                        spec.name,
                         &input,
                         denied_out,
                         approval_record,
                     )
                     .await;
-                return CallExecution {
-                    outcome,
-                    failure: None,
-                };
             }
 
-            // 步骤 4-6：发射 ToolStarted、受控执行、后置脱敏钩子与截断落盘
+            // 步骤 4-6：发射 ToolStarted、受控执行与后置脱敏钩子（截断落盘与 ToolFinished 交由批次水位收口）
             self.execute_approved_call(
                 turn_id,
                 call.id,
@@ -375,7 +454,6 @@ impl ToolPipeline {
                 spec,
                 input,
                 approval_record,
-                truncation,
                 cancel,
             )
             .await
@@ -393,7 +471,6 @@ impl ToolPipeline {
         spec: ToolSpec,
         input: Value,
         approval_record: Option<ApprovalRecord>,
-        truncation: &TruncationConfig,
         cancel: CancellationToken,
     ) -> CallExecution {
         // 自此处起无论执行成功、取消、内部出错还是后置钩子失败，均补齐 ToolFinished 并保留 approval_record。
@@ -436,11 +513,13 @@ impl ToolPipeline {
                 )
             }
         };
-        let output = truncate_tool_output(output, &call_id, truncation).await;
-        let outcome = self
-            .finish_outcome(turn_id, &call_id, &spec.name, output, approval_record)
-            .await;
-        CallExecution { outcome, failure }
+        CallExecution::PendingFinish {
+            call_id,
+            tool_name: spec.name,
+            output,
+            approval_record,
+            failure,
+        }
     }
 
     async fn emit_recoverable_tool_error(&self, turn_id: TurnId, err: &CoreError) {
@@ -865,27 +944,32 @@ impl ToolPipeline {
         Ok(output)
     }
 
-    async fn emit_started_and_finish(
+    async fn emit_started_and_pending(
         &self,
         turn_id: TurnId,
-        call_id: &ToolCallId,
-        tool_name: &str,
+        call_id: ToolCallId,
+        tool_name: String,
         input: &Value,
         output: ToolOutput,
         approval_record: Option<ApprovalRecord>,
-    ) -> ToolCallOutcome {
+    ) -> CallExecution {
         let event_input = summarize_tool_input(input);
         let _ = self
             .event_tx
             .send(AgentEvent::ToolStarted {
                 turn_id,
                 call_id: call_id.clone(),
-                tool_name: tool_name.to_owned(),
+                tool_name: tool_name.clone(),
                 input: Some(event_input),
             })
             .await;
-        self.finish_outcome(turn_id, call_id, tool_name, output, approval_record)
-            .await
+        CallExecution::PendingFinish {
+            call_id,
+            tool_name,
+            output,
+            approval_record,
+            failure: None,
+        }
     }
 
     async fn finish_outcome(
@@ -1652,5 +1736,104 @@ mod tests {
             assert!(std::path::Path::new(&path).exists());
             assert!(orig.unwrap_or(0) >= 19_000);
         }
+    }
+
+    struct SizedReadTool;
+
+    #[async_trait::async_trait]
+    impl Tool for SizedReadTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "sized_read".to_owned(),
+                description: "returns exact-sized text payload".to_owned(),
+                input_schema: json!({"type": "object"}),
+                concurrency: medal_protocol::ConcurrencySafety::ReadOnlyParallel,
+                capability: medal_protocol::CapabilityKind::FsRead,
+            }
+        }
+
+        async fn execute(&self, _ctx: ToolContext, input: Value) -> Result<ToolOutput, ToolError> {
+            let bytes = usize::try_from(input["bytes"].as_u64().unwrap_or(200)).unwrap_or(200);
+            Ok(ToolOutput::text("x".repeat(bytes)))
+        }
+    }
+
+    fn outcome_inline_text_bytes(outcome: &ToolCallOutcome) -> usize {
+        let ContentBlock::ToolResult { content, .. } = &outcome.result_block else {
+            return 0;
+        };
+        content
+            .iter()
+            .filter_map(|b| match b {
+                ToolOutputBlock::Text { text } => Some(text.len()),
+                _ => None,
+            })
+            .sum()
+    }
+
+    #[tokio::test]
+    async fn water_filling_preserves_large_output_alongside_small_siblings_and_caps_wide_batches() {
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(SizedReadTool)).unwrap();
+        let (mut pipeline, mut rx) =
+            make_test_pipeline(reg, PolicyEngine::safe_defaults(), Vec::new());
+        let drain_task = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        pipeline.truncation = TruncationConfig {
+            max_inline_bytes: 32 * 1024,
+            spill_dir: None,
+        };
+        pipeline.max_batch_inline_bytes = 96 * 1024;
+
+        // (a) 7x200B + 1x28KiB = ~29.4KiB <= 96KiB -> 28KiB 输出必须 100% 完整保留无截断
+        let mut skewed_calls: Vec<ToolCall> = (0..7)
+            .map(|i| ToolCall {
+                id: ToolCallId::new(format!("small_{i}")).unwrap(),
+                name: "sized_read".to_owned(),
+                input: json!({"bytes": 200}),
+            })
+            .collect();
+        skewed_calls.push(ToolCall {
+            id: ToolCallId::new("big_one").unwrap(),
+            name: "sized_read".to_owned(),
+            input: json!({"bytes": 28 * 1024}),
+        });
+        let (skewed_outcomes, failure) = pipeline
+            .execute_batches(
+                TurnId::new(),
+                skewed_calls,
+                &MalformedInputMap::new(),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(failure.is_none());
+        assert_eq!(skewed_outcomes.len(), 8);
+        assert_eq!(outcome_inline_text_bytes(&skewed_outcomes[7]), 28 * 1024);
+        assert!(!format!("{:?}", skewed_outcomes[7].result_block).contains("TruncatedNotice"));
+
+        // (b) 30x6KiB = 180KiB > 96KiB -> 即使超过 24 路并发，总内联字节也必须严守 <= 96KiB
+        let wide_calls: Vec<ToolCall> = (0..30)
+            .map(|i| ToolCall {
+                id: ToolCallId::new(format!("wide_{i}")).unwrap(),
+                name: "sized_read".to_owned(),
+                input: json!({"bytes": 6 * 1024}),
+            })
+            .collect();
+        let (wide_outcomes, failure) = pipeline
+            .execute_batches(
+                TurnId::new(),
+                wide_calls,
+                &MalformedInputMap::new(),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(failure.is_none());
+        assert_eq!(wide_outcomes.len(), 30);
+        let total_bytes: usize = wide_outcomes.iter().map(outcome_inline_text_bytes).sum();
+        assert!(
+            total_bytes <= 96 * 1024,
+            "expected aggregate inline bytes <= 96KiB, got {total_bytes}"
+        );
+        drop(pipeline);
+        let _ = drain_task.await;
     }
 }

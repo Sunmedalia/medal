@@ -46,7 +46,7 @@ use crate::commands::builtin::{
 use crate::commands::discover_custom_commands;
 use crate::config::{
     ResumeCliOverrides, default_global_config_path, load_project_config_with_trust, load_toml_file,
-    load_toml_file_lenient, resolve_config_with_auth, resolve_live_target,
+    load_toml_file_lenient, resolve_config_with_auth, resolve_live_target_with_base_url_override,
     resolve_resumed_session_settings,
 };
 use crate::doctor::{StartupIssue, collect_diagnostics_async, format_diagnostics_report};
@@ -130,6 +130,11 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
     )
     .await?;
     resolved.explicit_cli_trust_project_config = explicit_cli_trust_project_config;
+    if matches!(cli.command, Some(CliCommand::Review { .. })) {
+        resolved.read_only = true;
+        resolved.policy_mode = PolicyMode::Plan;
+        resolved.explicit_cli_mode = true;
+    }
 
     let resume_id = if matches!(cli.command, Some(CliCommand::Resume { .. })) {
         None
@@ -303,7 +308,9 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
             for warn in &startup_resume_warnings {
                 eprintln!("warning: {warn}");
             }
+            resolved.read_only = true;
             resolved.policy_mode = PolicyMode::Plan;
+            resolved.explicit_cli_mode = true;
             let ws = resolved.workspace_root.clone();
             let extra_joined = instructions.join(" ");
             let review_prompt = tokio::task::spawn_blocking(move || {
@@ -663,7 +670,7 @@ async fn execute_headless_turn(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 async fn apply_startup_resume_settings(
     base_cfg: &config::ResolvedConfig,
     cli_base_url: Option<&str>,
@@ -674,6 +681,34 @@ async fn apply_startup_resume_settings(
     session_id: SessionId,
     fork_query: Option<&str>,
     allow_auth_fallback: bool,
+) -> Result<(config::ResolvedConfig, Option<EntryId>, Vec<String>), CliError> {
+    apply_startup_resume_settings_with_env(
+        base_cfg,
+        cli_base_url,
+        global_cfg,
+        project_cfg,
+        catalog,
+        auth_store,
+        session_id,
+        fork_query,
+        allow_auth_fallback,
+        |k| std::env::var(k).ok(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn apply_startup_resume_settings_with_env(
+    base_cfg: &config::ResolvedConfig,
+    cli_base_url: Option<&str>,
+    global_cfg: Option<&config::FileConfig>,
+    project_cfg: Option<&config::FileConfig>,
+    catalog: &mut ModelCatalog,
+    auth_store: &AuthStore,
+    session_id: SessionId,
+    fork_query: Option<&str>,
+    allow_auth_fallback: bool,
+    env_lookup: impl Fn(&str) -> Option<String>,
 ) -> Result<(config::ResolvedConfig, Option<EntryId>, Vec<String>), CliError> {
     let entries = JsonlSessionStore::new(&base_cfg.session_dir)
         .load_entries(&session_id)
@@ -697,6 +732,7 @@ async fn apply_startup_resume_settings(
         &base_cfg.resume,
         ResumeCliOverrides {
             read_only: base_cfg.read_only,
+            sandbox_enabled: base_cfg.sandbox_enabled,
             explicit_model: base_cfg.explicit_cli_model,
             explicit_provider: base_cfg.explicit_cli_provider,
             explicit_effort: base_cfg.explicit_cli_effort,
@@ -713,7 +749,7 @@ async fn apply_startup_resume_settings(
             .provider
             .as_deref()
             .map_or_else(|| saved_model.clone(), |p| format!("{p}/{saved_model}"));
-        let mut candidate_res = resolve_live_target(
+        let mut candidate_res = resolve_live_target_with_base_url_override(
             base_cfg,
             global_cfg,
             project_cfg,
@@ -721,21 +757,10 @@ async fn apply_startup_resume_settings(
             resumed.provider.as_deref(),
             saved_model,
             None,
+            cli_base_url,
             auth_store,
-            |k| std::env::var(k).ok(),
+            &env_lookup,
         );
-        let apply_cli_base_url = |res: &mut Result<config::ResolvedConfig, CliError>| {
-            if let Ok(candidate) = res
-                && let Some(url) = cli_base_url.map(str::trim).filter(|u| !u.is_empty())
-            {
-                candidate.base_url = Some(url.to_owned());
-                candidate.catalog_entry.base_url = Some(url.to_owned());
-                if candidate.api_key.is_none() {
-                    candidate.api_key.clone_from(&base_cfg.api_key);
-                }
-            }
-        };
-        apply_cli_base_url(&mut candidate_res);
         if let Ok(ref candidate) = candidate_res
             && candidate.base_url.is_some()
             && candidate.catalog_entry.protocol != WireProtocol::AnthropicMessages
@@ -749,7 +774,7 @@ async fn apply_startup_resume_settings(
                 discover_gateway_model(&candidate.catalog_entry, candidate.api_key.as_deref()).await
         {
             catalog.insert(found);
-            candidate_res = resolve_live_target(
+            candidate_res = resolve_live_target_with_base_url_override(
                 base_cfg,
                 global_cfg,
                 project_cfg,
@@ -757,10 +782,10 @@ async fn apply_startup_resume_settings(
                 resumed.provider.as_deref(),
                 saved_model,
                 None,
+                cli_base_url,
                 auth_store,
-                |k| std::env::var(k).ok(),
+                &env_lookup,
             );
-            apply_cli_base_url(&mut candidate_res);
             if let Ok(ref refreshed) = candidate_res {
                 catalog.insert(refreshed.catalog_entry.clone());
             }
@@ -793,6 +818,12 @@ async fn apply_startup_resume_settings(
         } else {
             next_cfg.thinking = medal_core::ThinkingConfig::disabled();
         }
+    } else if next_cfg.catalog_entry.capabilities.supports_thinking
+        || !base_cfg.thinking.is_enabled()
+    {
+        next_cfg.thinking = base_cfg.thinking.clone();
+    } else {
+        next_cfg.thinking = medal_core::ThinkingConfig::disabled();
     }
 
     if let Some(saved_mode) = resumed.policy_mode {
@@ -1625,6 +1656,245 @@ mod tests {
         assert!(
             err.to_string().contains("cannot combine --resume/-c"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn startup_resume_enforces_endpoint_isolation_and_keyless_local_gateway() {
+        use clap::Parser;
+        use medal_protocol::SessionEntry;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonlSessionStore::new(dir.path());
+
+        // Session 1: OpenAI gpt-6.3-astra
+        let sid_oai = SessionId::new();
+        let root_oai = SessionEntry::new(
+            None,
+            1_000,
+            EntryPayload::SessionCreated {
+                model: "gpt-6.3-astra".to_owned(),
+                provider: Some("openai".to_owned()),
+                system_prompt: "sys".to_owned(),
+                workspace_root: None,
+                thinking: None,
+                policy_mode: None,
+            },
+        );
+        store.append(&sid_oai, &root_oai).await.unwrap();
+
+        // Resuming an openai session with a third-party --base-url MUST NOT attach OPENAI_API_KEY
+        // or copy ANTHROPIC_API_KEY from base_cfg.
+        let cli_third_party = Cli::parse_from([
+            "medal",
+            "--no-sandbox",
+            "--session-dir",
+            dir.path().to_str().unwrap(),
+            "--base-url",
+            "https://third-party.example/v1",
+        ]);
+        let mut catalog = ModelCatalog::builtin();
+        let auth = AuthStore::default();
+        let env_lookup = |k: &str| match k {
+            "OPENAI_API_KEY" => Some("sk-openai-secret".to_owned()),
+            "ANTHROPIC_API_KEY" => Some("sk-anthropic-secret".to_owned()),
+            _ => None,
+        };
+        let base_cfg = resolve_config_with_auth(
+            &cli_third_party,
+            None,
+            None,
+            &catalog,
+            false,
+            &auth,
+            env_lookup,
+        )
+        .unwrap();
+        let (resumed_oai, _, _) = apply_startup_resume_settings_with_env(
+            &base_cfg,
+            cli_third_party.base_url.as_deref(),
+            None,
+            None,
+            &mut catalog,
+            &auth,
+            sid_oai,
+            None,
+            false,
+            env_lookup,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resumed_oai.catalog_entry.provider_id, "openai");
+        assert_eq!(
+            resumed_oai.base_url.as_deref(),
+            Some("https://third-party.example/v1")
+        );
+        assert!(
+            resumed_oai.api_key.is_none(),
+            "OPENAI_API_KEY or base_cfg key must never leak to third-party --base-url"
+        );
+        assert_eq!(resumed_oai.api_key_source, config::ApiKeySource::Missing);
+
+        // Session 2: DeepSeek deepseek-flash resumed against a keyless local gateway
+        let sid_ds = SessionId::new();
+        let root_ds = SessionEntry::new(
+            None,
+            2_000,
+            EntryPayload::SessionCreated {
+                model: "deepseek-flash".to_owned(),
+                provider: Some("deepseek".to_owned()),
+                system_prompt: "sys".to_owned(),
+                workspace_root: None,
+                thinking: None,
+                policy_mode: None,
+            },
+        );
+        store.append(&sid_ds, &root_ds).await.unwrap();
+
+        let cli_local = Cli::parse_from([
+            "medal",
+            "--no-sandbox",
+            "--session-dir",
+            dir.path().to_str().unwrap(),
+            "--base-url",
+            "http://127.0.0.1:11434/v1",
+        ]);
+        let base_local =
+            resolve_config_with_auth(&cli_local, None, None, &catalog, false, &auth, |_| None)
+                .unwrap();
+        let (resumed_ds, _, _) = apply_startup_resume_settings_with_env(
+            &base_local,
+            cli_local.base_url.as_deref(),
+            None,
+            None,
+            &mut catalog,
+            &auth,
+            sid_ds,
+            None,
+            false,
+            |_| None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resumed_ds.catalog_entry.provider_id, "deepseek");
+        assert_eq!(resumed_ds.model_id, "deepseek-flash");
+        assert_eq!(
+            resumed_ds.base_url.as_deref(),
+            Some("http://127.0.0.1:11434/v1")
+        );
+        assert_eq!(
+            resumed_ds.api_key_source,
+            config::ApiKeySource::KeylessLocalGateway
+        );
+        assert!(build_provider(&resumed_ds).is_ok());
+    }
+
+    #[tokio::test]
+    async fn startup_resume_preserves_cli_effort_off_and_file_effort_when_restore_effort_disabled()
+    {
+        use clap::Parser;
+        use medal_core::{ReasoningEffort, ThinkingConfig};
+        use medal_protocol::SessionEntry;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonlSessionStore::new(dir.path());
+        let sid = SessionId::new();
+        let root = SessionEntry::new(
+            None,
+            1_000,
+            EntryPayload::SessionCreated {
+                model: "gpt-6.3-astra".to_owned(),
+                provider: Some("openai".to_owned()),
+                system_prompt: "sys".to_owned(),
+                workspace_root: None,
+                thinking: Some(ThinkingConfig::adaptive(ReasoningEffort::Low)),
+                policy_mode: None,
+            },
+        );
+        store.append(&sid, &root).await.unwrap();
+
+        let mut catalog = ModelCatalog::builtin();
+        let auth = AuthStore::default();
+        let env_lookup = |k: &str| (k == "OPENAI_API_KEY").then(|| "sk-oai".to_owned());
+
+        // Case 1: `--resume <id> --effort off` must NOT be overwritten with model default Medium
+        let cli_off = Cli::parse_from([
+            "medal",
+            "--no-sandbox",
+            "--session-dir",
+            dir.path().to_str().unwrap(),
+            "--effort",
+            "off",
+        ]);
+        let base_off =
+            resolve_config_with_auth(&cli_off, None, None, &catalog, false, &auth, env_lookup)
+                .unwrap();
+        assert_eq!(base_off.thinking, ThinkingConfig::disabled());
+        let (resumed_off, _, _) = apply_startup_resume_settings_with_env(
+            &base_off,
+            None,
+            None,
+            None,
+            &mut catalog,
+            &auth,
+            sid,
+            None,
+            false,
+            env_lookup,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resumed_off.model_id, "gpt-6.3-astra");
+        assert_eq!(resumed_off.thinking, ThinkingConfig::disabled());
+
+        // Case 2: config.toml `effort = "high"` with `[resume] restore_effort = false` must keep High
+        let glob = config::FileConfig {
+            effort: Some("high".to_owned()),
+            resume: Some(config::ResumeFileConfig {
+                restore_effort: Some(false),
+                ..config::ResumeFileConfig::default()
+            }),
+            ..config::FileConfig::default()
+        };
+        let cli_cfg = Cli::parse_from([
+            "medal",
+            "--no-sandbox",
+            "--session-dir",
+            dir.path().to_str().unwrap(),
+        ]);
+        let base_cfg = resolve_config_with_auth(
+            &cli_cfg,
+            Some(glob.clone()),
+            None,
+            &catalog,
+            false,
+            &auth,
+            env_lookup,
+        )
+        .unwrap();
+        assert_eq!(
+            base_cfg.thinking,
+            ThinkingConfig::adaptive(ReasoningEffort::High)
+        );
+        let (resumed_cfg, _, _) = apply_startup_resume_settings_with_env(
+            &base_cfg,
+            None,
+            Some(&glob),
+            None,
+            &mut catalog,
+            &auth,
+            sid,
+            None,
+            false,
+            env_lookup,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resumed_cfg.model_id, "gpt-6.3-astra");
+        assert_eq!(
+            resumed_cfg.thinking,
+            ThinkingConfig::adaptive(ReasoningEffort::High)
         );
     }
 }

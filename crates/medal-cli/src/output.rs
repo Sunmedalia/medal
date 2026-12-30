@@ -244,6 +244,9 @@ fn track_last_text(event: &AgentEvent, step_text: &mut String, last_text: &mut S
         AgentEvent::ModelTextDelta { delta, .. } => {
             step_text.push_str(delta);
         }
+        AgentEvent::StepRetry { .. } | AgentEvent::ModelStepReset { .. } => {
+            step_text.clear();
+        }
         AgentEvent::ToolStarted { .. } | AgentEvent::ToolFinished { .. } => {
             if !step_text.trim().is_empty() {
                 *last_text = std::mem::take(step_text);
@@ -371,5 +374,89 @@ mod tests {
             }
         }
         assert!(saw_step_retry);
+    }
+
+    #[test]
+    fn headless_sink_clears_partial_step_text_on_step_retry_and_model_step_reset() {
+        let sid = SessionId::new();
+        let tid = TurnId::new();
+        let events = [
+            AgentEvent::TurnStarted { turn_id: tid },
+            AgentEvent::ModelTextDelta {
+                turn_id: tid,
+                delta: "aborted partial ".to_owned(),
+            },
+            AgentEvent::StepRetry {
+                turn_id: tid,
+                attempt: 1,
+                max_attempts: 3,
+                reason: "stream truncated".to_owned(),
+                delay_ms: 500,
+            },
+            AgentEvent::ModelTextDelta {
+                turn_id: tid,
+                delta: "interrupted draft ".to_owned(),
+            },
+            AgentEvent::ModelStepReset {
+                turn_id: tid,
+                reason: "turn duration timeout".to_owned(),
+            },
+            AgentEvent::ModelTextDelta {
+                turn_id: tid,
+                delta: "clean final answer".to_owned(),
+            },
+            AgentEvent::TurnCompleted {
+                turn_id: tid,
+                usage: TokenUsage::default(),
+                stop_reason: StopReason::EndTurn,
+            },
+        ];
+
+        // 1. JSON mode must NOT concatenate aborted partial text before retried/final text
+        let mut json_buf = Vec::new();
+        let mut json_sink =
+            HeadlessSink::new(OutputFormatArg::Json, &mut json_buf, None, None).unwrap();
+        for evt in &events {
+            json_sink.on_event(evt).unwrap();
+        }
+        let json_last = json_sink
+            .finish(sid, "claude-sonnet-5-6", StopReason::EndTurn)
+            .unwrap();
+        assert_eq!(json_last, "clean final answer");
+        let parsed: Value = serde_json::from_slice(&json_buf).unwrap();
+        assert_eq!(parsed["text"], "clean final answer");
+
+        // 2. StreamJson mode returns clean last_text for `-o` and emits structured records for StepRetry & ModelStepReset
+        let mut stream_buf = Vec::new();
+        let mut stream_sink =
+            HeadlessSink::new(OutputFormatArg::StreamJson, &mut stream_buf, None, None).unwrap();
+        for evt in &events {
+            stream_sink.on_event(evt).unwrap();
+        }
+        let stream_last = stream_sink
+            .finish(sid, "claude-sonnet-5-6", StopReason::EndTurn)
+            .unwrap();
+        assert_eq!(stream_last, "clean final answer");
+        let records: Vec<Value> = std::str::from_utf8(&stream_buf)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(records.iter().any(|r| r["event"] == "step_retry"));
+        assert!(records.iter().any(|r| {
+            r["event"] == "model_step_reset" && r["reason"] == "turn duration timeout"
+        }));
+
+        // 3. Text mode also returns clean last_text for `-o`
+        let renderer = TerminalRenderer::new(Vec::new(), crate::render::Theme::new(false), None);
+        let mut text_sink =
+            HeadlessSink::new(OutputFormatArg::Text, Vec::new(), Some(renderer), None).unwrap();
+        for evt in &events {
+            text_sink.on_event(evt).unwrap();
+        }
+        let text_last = text_sink
+            .finish(sid, "claude-sonnet-5-6", StopReason::EndTurn)
+            .unwrap();
+        assert_eq!(text_last, "clean final answer");
     }
 }

@@ -257,9 +257,10 @@ fn run_fails_on_provider_errors_and_truncated_responses() -> TestResult {
             cmd.args(["--model", "deepseek-flash"]);
         } else {
             let log = std::fs::read_dir(ws.path().join(".medal/sessions"))?
-                .next()
-                .ok_or("no session created")??
-                .path();
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .find(|path| path.extension().and_then(|e| e.to_str()) == Some("jsonl"))
+                .ok_or("no session created")?;
             cmd.arg("--resume")
                 .arg(log.file_stem().ok_or("missing id")?);
             if expected == "EndTurn" {

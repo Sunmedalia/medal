@@ -807,9 +807,9 @@ pub struct ResolvedConfig {
     pub strict_read_before_edit: bool,
     /// 合并后的 `[resume]` 会话恢复偏好设置。
     pub resume: ResumeConfig,
-    /// 本次启动是否通过 CLI 显式指定了 `--model`（或 `MEDAL_MODEL`）。
+    /// 本次启动是否通过 CLI 显式指定了 `--model`（不含 `MEDAL_MODEL` 环境变量）。
     pub explicit_cli_model: bool,
-    /// 本次启动是否通过 CLI 显式指定了 `--provider`（或 `MEDAL_PROVIDER`）。
+    /// 本次启动是否通过 CLI 显式指定了 `--provider`（不含 `MEDAL_PROVIDER` 环境变量）。
     pub explicit_cli_provider: bool,
     /// 本次启动是否通过 CLI 显式指定了 `--effort`。
     pub explicit_cli_effort: bool,
@@ -1794,19 +1794,30 @@ fn resolve_model_entry(
     auth: &AuthStore,
     env_lookup: &impl Fn(&str) -> Option<String>,
 ) -> (String, CatalogModelEntry, Option<CustomModelConfig>) {
+    let env_model = env_lookup("MEDAL_MODEL")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let env_provider = env_lookup("MEDAL_PROVIDER")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
     let model_layer = if let Some(ref m) = cli.model {
         Some((0u8, m.clone()))
-    } else if let Some(ref m) = proj.model {
+    } else if let Some(ref m) = env_model {
         Some((1u8, m.clone()))
+    } else if let Some(ref m) = proj.model {
+        Some((2u8, m.clone()))
     } else {
-        glob.model.as_ref().map(|m| (2u8, m.clone()))
+        glob.model.as_ref().map(|m| (3u8, m.clone()))
     };
     let provider_layer = if let Some(ref p) = cli.provider {
         Some((0u8, p.clone()))
-    } else if let Some(ref p) = proj.provider {
+    } else if let Some(ref p) = env_provider {
         Some((1u8, p.clone()))
+    } else if let Some(ref p) = proj.provider {
+        Some((2u8, p.clone()))
     } else {
-        glob.provider.as_ref().map(|p| (2u8, p.clone()))
+        glob.provider.as_ref().map(|p| (3u8, p.clone()))
     };
 
     let (provider_hint, explicit_model) = match (model_layer, provider_layer) {
@@ -1825,10 +1836,11 @@ fn resolve_model_entry(
             std::cmp::Ordering::Equal => (Some(p), Some(m)),
             std::cmp::Ordering::Greater => {
                 let pid = normalize_provider_id(&p);
-                let lower_provider = if ml == 1 {
-                    proj.provider.as_deref()
-                } else {
-                    glob.provider.as_deref()
+                let lower_provider = match ml {
+                    1 => env_provider.as_deref(),
+                    2 => proj.provider.as_deref(),
+                    3 => glob.provider.as_deref(),
+                    _ => None,
                 };
                 let same_layer_provider =
                     lower_provider.map(normalize_provider_id).as_deref() == Some(pid.as_str());
@@ -1850,8 +1862,9 @@ fn resolve_model_entry(
                     .get(&m)
                     .or_else(|| glob.models.get(&m))
                     .is_some_and(|c| c.provider.is_some() && c.matches_provider(Some(&pid)));
-                let lower_same_model = (ml < 1 && proj.model.as_deref() == Some(m.as_str()))
-                    || glob.model.as_deref() == Some(m.as_str());
+                let lower_same_model = (ml < 1 && env_model.as_deref() == Some(m.as_str()))
+                    || (ml < 2 && proj.model.as_deref() == Some(m.as_str()))
+                    || (ml < 3 && glob.model.as_deref() == Some(m.as_str()));
                 let belongs_elsewhere = !custom_maps_to_p
                     && !lower_same_model
                     && (catalog
@@ -2309,7 +2322,7 @@ pub fn resolve_model_override_with_auth(
 }
 
 /// 切换模型时可由目录推断提供商。只更新凭据或设置时必须精确匹配当前提供商。
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_live_target(
     current: &ResolvedConfig,
     global_cfg: Option<&FileConfig>,
@@ -2318,6 +2331,35 @@ pub(crate) fn resolve_live_target(
     provider: Option<&str>,
     target_spec: &str,
     explicit_effort: Option<ReasoningEffort>,
+    auth: &AuthStore,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Result<ResolvedConfig, CliError> {
+    resolve_live_target_with_base_url_override(
+        current,
+        global_cfg,
+        project_cfg,
+        catalog,
+        provider,
+        target_spec,
+        explicit_effort,
+        None,
+        auth,
+        env_lookup,
+    )
+}
+
+/// 同 [`resolve_live_target`]，支持显式传入启动期 `--base-url` / `MEDAL_BASE_URL` 覆盖，
+/// 确保 `base_url`、`api_key` 与 `api_key_source` 通过端点隔离逻辑原子解析，绝不跨厂商泄露密钥。
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(crate) fn resolve_live_target_with_base_url_override(
+    current: &ResolvedConfig,
+    global_cfg: Option<&FileConfig>,
+    project_cfg: Option<&FileConfig>,
+    catalog: &ModelCatalog,
+    provider: Option<&str>,
+    target_spec: &str,
+    explicit_effort: Option<ReasoningEffort>,
+    startup_base_url_override: Option<&str>,
     auth: &AuthStore,
     env_lookup: impl Fn(&str) -> Option<String>,
 ) -> Result<ResolvedConfig, CliError> {
@@ -2355,14 +2397,19 @@ pub(crate) fn resolve_live_target(
     let model_id = entry.model_id.clone();
     let same_provider = normalize_provider_id(&entry.provider_id)
         == normalize_provider_id(&current.catalog_entry.provider_id);
-    let scoped_cli_base = current.cli_base_url.as_deref().filter(|_| {
-        cli_base_url_applies_to_provider(
-            current.cli_base_url.as_deref(),
-            current.cli_provider.as_deref(),
-            &current.catalog_entry.provider_id,
-            &entry.provider_id,
-            auth.get(&entry.provider_id).is_some(),
-        )
+    let explicit_startup_base = startup_base_url_override
+        .map(str::trim)
+        .filter(|u| !u.is_empty());
+    let scoped_cli_base = explicit_startup_base.or_else(|| {
+        current.cli_base_url.as_deref().filter(|_| {
+            cli_base_url_applies_to_provider(
+                current.cli_base_url.as_deref(),
+                current.cli_provider.as_deref(),
+                &current.catalog_entry.provider_id,
+                &entry.provider_id,
+                auth.get(&entry.provider_id).is_some(),
+            )
+        })
     });
     let (base_url, api_key, api_key_source) = resolve_endpoint_and_key(
         scoped_cli_base,
@@ -2773,19 +2820,34 @@ fn resolve_thinking_config(
 }
 
 /// 调用方对恢复会话设置的 CLI 覆盖约束。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct ResumeCliOverrides {
-    /// `--sandbox read-only` 硬约束（始终强制 `PolicyMode::Plan`）。
+    /// `--sandbox read-only` 或 `medal review` 硬约束（始终强制 `PolicyMode::Plan`）。
     pub read_only: bool,
-    /// 是否通过 CLI 显式指定了 `--model`（或 `MEDAL_MODEL`）。
+    /// 当前是否启用 OS 沙箱（未启用时 `BypassApprovals` / `--full-auto` 必须降级为 `Standard`）。
+    pub sandbox_enabled: bool,
+    /// 是否通过 CLI 显式指定了 `--model`（不含 `MEDAL_MODEL` 环境变量）。
     pub explicit_model: bool,
-    /// 是否通过 CLI 显式指定了 `--provider`（或 `MEDAL_PROVIDER`）。
+    /// 是否通过 CLI 显式指定了 `--provider`（不含 `MEDAL_PROVIDER` 环境变量）。
     pub explicit_provider: bool,
     /// 是否通过 CLI 显式指定了 `--effort`。
     pub explicit_effort: bool,
     /// 是否通过 CLI 显式指定了 `--mode` / `--permission-mode` / `--full-auto` / `--yolo`。
     pub explicit_mode: bool,
+}
+
+impl Default for ResumeCliOverrides {
+    fn default() -> Self {
+        Self {
+            read_only: false,
+            sandbox_enabled: true,
+            explicit_model: false,
+            explicit_provider: false,
+            explicit_effort: false,
+            explicit_mode: false,
+        }
+    }
 }
 
 /// 经统一优先级解析后的待恢复会话目标设置与安全告警。
@@ -2861,6 +2923,11 @@ pub fn resolve_resumed_session_settings(
                 "resumed session {} saved mode '{}' was clamped to 'standard' (set [resume].restore_bypass_modes = true to auto-restore)",
                 session_id,
                 format_policy_mode(saved_mode)
+            ));
+            Some(PolicyMode::Standard)
+        } else if saved_mode == PolicyMode::BypassApprovals && !overrides.sandbox_enabled {
+            warnings.push(format!(
+                "resumed session {session_id} saved mode 'bypass-approvals' (--full-auto) requires OS sandbox and was clamped to 'standard'"
             ));
             Some(PolicyMode::Standard)
         } else {
@@ -3980,7 +4047,7 @@ peek_output_max_lines = 160
         assert_eq!(full.thinking, Some(ThinkingConfig::disabled()));
         assert_eq!(full.policy_mode, Some(PolicyMode::BypassApprovals));
         assert_eq!(full.todos.len(), 1);
-        assert!(full.warnings.is_empty());
+        assert_eq!(full.warnings, Vec::<String>::new());
 
         // 2. restore_bypass_modes = false clamps BypassApprovals -> Standard with warning
         let clamped_cfg = ResumeConfig {
@@ -4021,6 +4088,7 @@ peek_output_max_lines = 160
             &ResumeConfig::default(),
             ResumeCliOverrides {
                 read_only: false,
+                sandbox_enabled: true,
                 explicit_model: true,
                 explicit_provider: false,
                 explicit_effort: true,
@@ -4033,7 +4101,23 @@ peek_output_max_lines = 160
         assert_eq!(explicit.thinking, None);
         assert_eq!(explicit.policy_mode, None);
 
-        // 5. Forking to e2 reads pre-e3 model/provider/thinking/policy_mode
+        // 5. H1: BypassApprovals clamps to Standard when sandbox_enabled == false, restores when true
+        let no_sandbox = resolve_resumed_session_settings(
+            sid,
+            entries.clone(),
+            None,
+            &ResumeConfig::default(),
+            ResumeCliOverrides {
+                sandbox_enabled: false,
+                ..ResumeCliOverrides::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(no_sandbox.policy_mode, Some(PolicyMode::Standard));
+        assert_eq!(no_sandbox.warnings.len(), 1);
+        assert!(no_sandbox.warnings[0].contains("OS sandbox"));
+
+        // 6. Forking to e2 reads pre-e3 model/provider/thinking/policy_mode
         let forked = resolve_resumed_session_settings(
             sid,
             entries,
@@ -4050,5 +4134,69 @@ peek_output_max_lines = 160
         );
         assert_eq!(forked.policy_mode, Some(PolicyMode::AutoEdit));
         assert_eq!(forked.todos.len(), 1);
+    }
+
+    #[test]
+    fn env_model_and_provider_set_new_session_defaults_without_blocking_resume() {
+        let catalog = ModelCatalog::builtin();
+        let cli = Cli::parse_from(["medal", "--no-sandbox"]);
+        let glob = FileConfig {
+            provider: Some("anthropic".to_owned()),
+            model: Some("claude-sonnet-5-6".to_owned()),
+            ..FileConfig::default()
+        };
+        let env_map = HashMap::from([
+            ("MEDAL_PROVIDER", "deepseek"),
+            ("MEDAL_MODEL", "deepseek-flash"),
+            ("DEEPSEEK_API_KEY", "sk-ds-env"),
+        ]);
+        let resolved = resolve_config_with_auth(
+            &cli,
+            Some(glob),
+            None,
+            &catalog,
+            false,
+            &AuthStore::default(),
+            |k| env_map.get(k).map(|v| (*v).to_owned()),
+        )
+        .unwrap();
+
+        // MEDAL_PROVIDER / MEDAL_MODEL override config.toml for new sessions
+        assert_eq!(resolved.catalog_entry.provider_id, "deepseek");
+        assert_eq!(resolved.model_id, "deepseek-flash");
+        // But they do NOT set explicit_cli_model / explicit_cli_provider, so --resume still restores saved session model/provider!
+        assert!(!resolved.explicit_cli_model);
+        assert!(!resolved.explicit_cli_provider);
+
+        let sid = SessionId::new();
+        let root = SessionEntry::new(
+            None,
+            1_000,
+            medal_protocol::EntryPayload::SessionCreated {
+                model: "gpt-6.3-astra".to_owned(),
+                provider: Some("openai".to_owned()),
+                system_prompt: "sys".to_owned(),
+                workspace_root: None,
+                thinking: None,
+                policy_mode: None,
+            },
+        );
+        let resumed = resolve_resumed_session_settings(
+            sid,
+            vec![root],
+            None,
+            &resolved.resume,
+            ResumeCliOverrides {
+                read_only: resolved.read_only,
+                sandbox_enabled: resolved.sandbox_enabled,
+                explicit_model: resolved.explicit_cli_model,
+                explicit_provider: resolved.explicit_cli_provider,
+                explicit_effort: resolved.explicit_cli_effort,
+                explicit_mode: resolved.explicit_cli_mode,
+            },
+        )
+        .unwrap();
+        assert_eq!(resumed.provider.as_deref(), Some("openai"));
+        assert_eq!(resumed.model.as_deref(), Some("gpt-6.3-astra"));
     }
 }

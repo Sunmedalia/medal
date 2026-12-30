@@ -39,10 +39,10 @@ const GEMINI_MODEL_ENCODE_SET: &AsciiSet = &CONTROLS
 use crate::credentials::{CredentialProvider, ResolvedCredential, StaticCredential};
 use crate::http::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_SSE_IDLE_TIMEOUT, HttpClientConfig, MAX_ERROR_BODY_BYTES,
-    build_http_client_for_url_with_config, classify_http_error, classify_stream_error,
-    drive_sse_stream_with_options, map_reqwest_error, normalize_tool_use_input,
-    read_bounded_text_lossy, redact_headers_for_debug, redact_url_for_debug,
-    render_tool_output_text, resolve_media_to_base64,
+    apply_safe_extra_headers, build_http_client_for_url_with_config, classify_http_error,
+    classify_stream_error, drive_sse_stream_with_options, map_reqwest_error,
+    normalize_tool_use_input, read_bounded_text_lossy, redact_headers_for_debug,
+    redact_url_for_debug, render_tool_output_text, resolve_media_to_base64,
 };
 
 /// Google Gemini 原生 API 默认基础地址。
@@ -75,11 +75,12 @@ pub struct GeminiConfig {
 
 impl fmt::Debug for GeminiConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_base_url = redact_url_for_debug(&self.base_url);
         let redacted_headers = redact_headers_for_debug(&self.extra_headers);
         let redacted_proxy = self.proxy_url.as_deref().map(redact_url_for_debug);
         f.debug_struct("GeminiConfig")
             .field("credential", &self.credential.name())
-            .field("base_url", &self.base_url)
+            .field("base_url", &redacted_base_url)
             .field("cached_content", &self.cached_content)
             .field("extra_headers", &redacted_headers)
             .field("capabilities", &self.capabilities)
@@ -279,9 +280,7 @@ impl ModelProvider for GeminiProvider {
             ResolvedCredential::Header { name, value } => req_builder.header(name, value),
             _ => req_builder,
         };
-        for (k, v) in &self.config.extra_headers {
-            req_builder = req_builder.header(k.as_str(), v.as_str());
-        }
+        req_builder = apply_safe_extra_headers(req_builder, &self.config.extra_headers);
 
         let response = req_builder
             .json(&body)
@@ -890,5 +889,32 @@ mod tests {
         )
         .unwrap();
         assert_eq!(provider.config.idle_timeout, Duration::from_secs(20));
+    }
+
+    #[test]
+    fn gemini_config_debug_redacts_base_url_userinfo_and_query_params() {
+        let cfg = GeminiConfig::new("AIza-secret")
+            .with_base_url("https://alice:hunter2@gemini.proxy.local/v1?key=AIzaQuerySecret");
+        let dbg = format!("{cfg:?}");
+        assert!(
+            !dbg.contains("alice"),
+            "base_url username leaked into Debug: {dbg}"
+        );
+        assert!(
+            !dbg.contains("hunter2"),
+            "base_url password leaked into Debug: {dbg}"
+        );
+        assert!(
+            !dbg.contains("AIzaQuerySecret"),
+            "base_url query param leaked into Debug: {dbg}"
+        );
+        assert!(
+            dbg.contains("?<redacted>"),
+            "expected redacted query marker in Debug: {dbg}"
+        );
+        assert!(
+            dbg.contains("%3Credacted%3E@gemini.proxy.local"),
+            "expected redacted userinfo in Debug: {dbg}"
+        );
     }
 }

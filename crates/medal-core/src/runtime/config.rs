@@ -59,7 +59,11 @@ pub struct RuntimeConfig {
     pub doom_loop_warn_threshold: usize,
     /// 滑窗内相同失败工具调用触发硬熔断的阈值（默认 `5`，`0` 表示禁用）。
     pub doom_loop_break_threshold: usize,
-    /// 连续全失败工具步触发硬熔断的阈值（默认 `8`，`0` 表示禁用）。
+    /// 滑窗内相同成功工具调用产生完全一致输出触发无进展提醒的阈值（默认 `6`，`0` 表示禁用）。
+    pub no_progress_warn_threshold: usize,
+    /// 滑窗内相同成功工具调用产生完全一致输出触发无进展硬熔断的阈值（默认 `10`，`0` 表示禁用）。
+    pub no_progress_break_threshold: usize,
+    /// 连续全失败工具步或高错误率滑窗触发硬熔断的阈值（默认 `8`，`0` 表示禁用）。
     pub max_consecutive_error_steps: usize,
     /// 上行控制指令有界通道容量。
     pub command_channel_capacity: usize,
@@ -71,8 +75,18 @@ pub struct RuntimeConfig {
     pub allow_user_questions: bool,
     /// 达到 `max_turn_steps` 或 `max_turn_duration` 后是否自动执行一次总结推理步（默认 `true`）。
     pub synthesize_on_max_steps: bool,
-    /// 是否向策略上下文声明已启用 OS 沙箱。
+    /// 是否向策略上下文声明已启用 OS 沙箱（默认 `true`）。
     pub sandbox_enabled: bool,
+    /// `/fork` 或 `/rewind` 时是否从目标历史分支恢复策略模式（默认 `true`）。
+    pub restore_mode_on_fork: bool,
+    /// `/fork` 或 `/rewind` 时是否允许恢复 `BypassApprovals` / `DangerouslyBypassAll` 高权限模式（默认 `true`）。
+    pub restore_bypass_modes_on_fork: bool,
+    /// 是否已将当前会话锁定为只读安全基线（为 `true` 时 `/fork` 绝不提权修改策略模式，默认 `false`）。
+    pub read_only_locked: bool,
+    /// `/fork` 或 `/rewind` 时是否锁定当前模型与 Provider 不随历史分支回退（默认 `false`）。
+    pub lock_model_on_fork: bool,
+    /// `/fork` 或 `/rewind` 时是否锁定当前思考配置不随历史分支回退（默认 `false`）。
+    pub lock_thinking_on_fork: bool,
 }
 
 impl Default for RuntimeConfig {
@@ -97,13 +111,20 @@ impl Default for RuntimeConfig {
             max_todo_closure_nudges: 2,
             doom_loop_warn_threshold: 3,
             doom_loop_break_threshold: 5,
+            no_progress_warn_threshold: 6,
+            no_progress_break_threshold: 10,
             max_consecutive_error_steps: 8,
             command_channel_capacity: 64,
             event_channel_capacity: 256,
             is_subagent: false,
             allow_user_questions: false,
             synthesize_on_max_steps: true,
-            sandbox_enabled: false,
+            sandbox_enabled: true,
+            restore_mode_on_fork: true,
+            restore_bypass_modes_on_fork: true,
+            read_only_locked: false,
+            lock_model_on_fork: false,
+            lock_thinking_on_fork: false,
         }
     }
 }
@@ -230,10 +251,11 @@ impl fmt::Debug for ModelSwitchSpec {
     }
 }
 
-/// 运行中热重载凭据、网关、沙箱、缓存窗口或步数上限时提供的运行时重配置规格。
+/// 运行中热重载凭据、网关、沙箱、缓存窗口、护栏阈值或步数上限时提供的运行时重配置规格。
 ///
-/// 与 [`ModelSwitchSpec`] 的区别在于：当 `model_id` 与 `provider_id` 均未发生变更时，
-/// 不会向会话 DAG 追加冗余的 `ModelChanged` 审计节点，适用于 TUI 内通过 `/login` 或 `/settings` 原地修复配置。
+/// 与 [`ModelSwitchSpec`] 的区别在于：当 `model_id` 与 `provider_id` 均未发生变更，或
+/// `record_audit_entries` 为 `false`（例如 `/fork`/`/rewind` 同步 Provider）时，
+/// 不会向会话 DAG 追加冗余的 `ModelChanged` 审计节点。
 pub struct RuntimeReconfigSpec {
     /// 目标模型标识。
     pub model_id: String,
@@ -253,6 +275,38 @@ pub struct RuntimeReconfigSpec {
     pub cache_ttl: CacheTtl,
     /// 单轮 Turn 最大推理-工具循环步数（`None` 或 `Some(0)` 表示无限制）。
     pub max_turn_steps: Option<usize>,
+    /// 可选更新单轮 Turn 最大墙钟持续时间（`Some(None)` 清空为无限制，`None` 保持现值）。
+    pub max_turn_duration: Option<Option<Duration>>,
+    /// 可选更新模型瞬时/限流/断流错误最大重试次数。
+    pub max_provider_retries: Option<u32>,
+    /// 可选更新 `StopReason::MaxTokens` 自动续写最大次数。
+    pub max_token_continuations: Option<usize>,
+    /// 可选更新未完成 Todo 收口提醒最大次数。
+    pub max_todo_closure_nudges: Option<usize>,
+    /// 可选更新相同失败工具调用告警阈值。
+    pub doom_loop_warn_threshold: Option<usize>,
+    /// 可选更新相同失败工具调用硬熔断阈值。
+    pub doom_loop_break_threshold: Option<usize>,
+    /// 可选更新相同成功工具调用无进展告警阈值。
+    pub no_progress_warn_threshold: Option<usize>,
+    /// 可选更新相同成功工具调用无进展硬熔断阈值。
+    pub no_progress_break_threshold: Option<usize>,
+    /// 可选更新连续错误步/高错误率滑窗硬熔断阈值。
+    pub max_consecutive_error_steps: Option<usize>,
+    /// 可选更新达到步数或时长上限后是否自动执行总结推理步。
+    pub synthesize_on_max_steps: Option<bool>,
+    /// 可选更新 `/fork` 恢复策略模式开关。
+    pub restore_mode_on_fork: Option<bool>,
+    /// 可选更新 `/fork` 恢复高权限 Bypass 模式开关。
+    pub restore_bypass_modes_on_fork: Option<bool>,
+    /// 可选更新只读锁定开关。
+    pub read_only_locked: Option<bool>,
+    /// 可选更新 `/fork` 锁定模型/Provider 开关。
+    pub lock_model_on_fork: Option<bool>,
+    /// 可选更新 `/fork` 锁定思考配置开关。
+    pub lock_thinking_on_fork: Option<bool>,
+    /// 是否将本次模型/Provider 或策略变更追加为审计节点（常规重配置为 `true`，`/fork` 同步 Provider 为 `false`）。
+    pub record_audit_entries: bool,
     /// 可选替换工具注册表（用于同步更新子代理派生器）。
     pub registry: Option<Arc<ToolRegistry>>,
     /// 可选替换执行沙箱与沙箱开关状态。
@@ -268,6 +322,35 @@ impl RuntimeReconfigSpec {
         self.provider_id = provider_id;
         self
     }
+
+    /// 从完整的 [`RuntimeConfig`] 同步全部护栏、超时、重试、总结与分叉恢复策略字段。
+    #[must_use]
+    pub const fn with_runtime_config(mut self, cfg: &RuntimeConfig) -> Self {
+        self.max_turn_steps = cfg.max_turn_steps;
+        self.max_turn_duration = Some(cfg.max_turn_duration);
+        self.max_provider_retries = Some(cfg.max_provider_retries);
+        self.max_token_continuations = Some(cfg.max_token_continuations);
+        self.max_todo_closure_nudges = Some(cfg.max_todo_closure_nudges);
+        self.doom_loop_warn_threshold = Some(cfg.doom_loop_warn_threshold);
+        self.doom_loop_break_threshold = Some(cfg.doom_loop_break_threshold);
+        self.no_progress_warn_threshold = Some(cfg.no_progress_warn_threshold);
+        self.no_progress_break_threshold = Some(cfg.no_progress_break_threshold);
+        self.max_consecutive_error_steps = Some(cfg.max_consecutive_error_steps);
+        self.synthesize_on_max_steps = Some(cfg.synthesize_on_max_steps);
+        self.restore_mode_on_fork = Some(cfg.restore_mode_on_fork);
+        self.restore_bypass_modes_on_fork = Some(cfg.restore_bypass_modes_on_fork);
+        self.read_only_locked = Some(cfg.read_only_locked);
+        self.lock_model_on_fork = Some(cfg.lock_model_on_fork);
+        self.lock_thinking_on_fork = Some(cfg.lock_thinking_on_fork);
+        self
+    }
+
+    /// 设置是否向会话 DAG 写入 `ModelChanged`/`PolicyModeChanged` 审计节点。
+    #[must_use]
+    pub const fn with_record_audit_entries(mut self, record: bool) -> Self {
+        self.record_audit_entries = record;
+        self
+    }
 }
 
 impl fmt::Debug for RuntimeReconfigSpec {
@@ -280,6 +363,26 @@ impl fmt::Debug for RuntimeReconfigSpec {
             .field("thinking", &self.thinking)
             .field("cache_ttl", &self.cache_ttl)
             .field("max_turn_steps", &self.max_turn_steps)
+            .field("max_turn_duration", &self.max_turn_duration)
+            .field("max_provider_retries", &self.max_provider_retries)
+            .field("max_token_continuations", &self.max_token_continuations)
+            .field("max_todo_closure_nudges", &self.max_todo_closure_nudges)
+            .field("doom_loop_warn_threshold", &self.doom_loop_warn_threshold)
+            .field("doom_loop_break_threshold", &self.doom_loop_break_threshold)
+            .field(
+                "no_progress_warn_threshold",
+                &self.no_progress_warn_threshold,
+            )
+            .field(
+                "no_progress_break_threshold",
+                &self.no_progress_break_threshold,
+            )
+            .field(
+                "max_consecutive_error_steps",
+                &self.max_consecutive_error_steps,
+            )
+            .field("synthesize_on_max_steps", &self.synthesize_on_max_steps)
+            .field("record_audit_entries", &self.record_audit_entries)
             .field("has_registry_override", &self.registry.is_some())
             .field("has_sandbox_override", &self.sandbox.is_some())
             .field("has_policy_override", &self.policy.is_some())

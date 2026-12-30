@@ -15,7 +15,8 @@ use crate::context::{HeuristicTokenEstimator, TokenEstimator, format_todos_summa
 use crate::error::{CoreError, ProviderError};
 use crate::ports::{
     CacheTtl, CompactionCachePrefix, CompactionRequest, CompactionResult, CompactionStrategy,
-    ModelProvider, ModelRequest, ModelStreamEvent, ThinkingConfig,
+    ModelProvider, ModelRequest, ModelStreamEvent, ProviderCapabilities, ThinkingConfig,
+    ThinkingMode,
 };
 
 const MAX_COMPACTION_RETRIES: u32 = 2;
@@ -161,7 +162,7 @@ impl ModelCompactor {
         todos_note: Option<&str>,
         focus: &str,
         max_output: u32,
-        context_window: u64,
+        caps: &ProviderCapabilities,
         cancel: &CancellationToken,
     ) -> Result<Option<(String, TokenUsage)>, (CoreError, TokenUsage)> {
         let mut messages = prefix.messages;
@@ -172,22 +173,45 @@ impl ModelCompactor {
         }
         messages.push(Message::user_text(prompt));
 
-        // 压缩摘要器始终禁用 thinking，防止推理 Token 挤占 max_output 触发 MaxTokens 截断。
+        let cap_max_out = u32::try_from(caps.max_output_tokens).unwrap_or(8_192);
+        // 保留主对话的 thinking 配置以命中 Anthropic/OpenAI Prompt Cache，同时为思考预算预留足够 max_tokens 余量；
+        // 若目标模型不支持思考或输出上限不足以容纳 budget_tokens + 摘要正文，则回退至 Transcript 模式。
+        let (warm_thinking, warm_max_tokens) = if prefix.thinking.is_enabled() {
+            if caps.supports_thinking {
+                let effective_max = match prefix.thinking.mode {
+                    ThinkingMode::Budget { budget_tokens } => {
+                        let min_required = budget_tokens.saturating_add(512);
+                        if cap_max_out < min_required {
+                            return Ok(None);
+                        }
+                        budget_tokens.saturating_add(max_output).min(cap_max_out)
+                    }
+                    ThinkingMode::Adaptive { .. } => max_output.saturating_mul(2).min(cap_max_out),
+                    ThinkingMode::Disabled => max_output,
+                };
+                (prefix.thinking, effective_max)
+            } else {
+                (ThinkingConfig::disabled(), max_output)
+            }
+        } else {
+            (ThinkingConfig::disabled(), max_output)
+        };
+
         let warm_req = ModelRequest {
             model: model.to_owned(),
             system_prompt: prefix.system_prompt,
             messages,
             tools: prefix.tools,
-            max_tokens: max_output,
+            max_tokens: warm_max_tokens,
             temperature: None,
-            thinking: ThinkingConfig::disabled(),
+            thinking: warm_thinking,
             enable_prompt_cache: true,
             cache_ttl: prefix.cache_ttl,
             cache_key: prefix.cache_key,
         };
 
         let est_input = self.estimator.estimate_request(&warm_req);
-        if est_input.saturating_add(u64::from(max_output)) > context_window {
+        if est_input.saturating_add(u64::from(warm_max_tokens)) > caps.context_window {
             return Ok(None);
         }
 
@@ -320,7 +344,7 @@ impl CompactionStrategy for ModelCompactor {
                     todos_note.as_deref(),
                     &focus,
                     max_output,
-                    caps.context_window,
+                    &caps,
                     &cancel,
                 )
                 .await
@@ -432,7 +456,7 @@ async fn consume_compaction_stream(
                     Some(Ok(ModelStreamEvent::TextDelta(delta))) => summary.push_str(&delta),
                     Some(Ok(ModelStreamEvent::Usage(u))) => usage.accumulate(&u),
                     Some(Ok(ModelStreamEvent::Done { stop_reason })) => break stop_reason,
-                    None => return Err(CoreError::Provider(ProviderError::StreamCorrupted {
+                    None => return Err(CoreError::Provider(ProviderError::StreamInterrupted {
                         message: "compaction stream ended before Done".to_owned(),
                     })),
                     Some(Ok(_)) => {}
@@ -1235,6 +1259,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn cache_warm_compaction_preserves_thinking_config_and_active_todos() {
         use medal_protocol::{ReasoningEffort, TodoItem, TodoStatus};
 
@@ -1310,7 +1335,8 @@ mod tests {
         {
             let captured = warm_provider.captured_requests.lock().unwrap();
             assert_eq!(captured.len(), 1);
-            assert!(!captured[0].thinking.is_enabled());
+            assert_eq!(captured[0].thinking, active_thinking);
+            assert!(captured[0].max_tokens >= 2_048);
             let prompt_dump = format!("{:?}", captured[0].messages.last());
             assert!(prompt_dump.contains("Fix lexer heredoc"));
             assert!(prompt_dump.contains("Add regression tests"));
@@ -1347,8 +1373,8 @@ mod tests {
 
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
-    async fn cache_warm_compaction_disables_thinking_so_thinking_budget_never_eats_summary_output()
-    {
+    async fn cache_warm_compaction_preserves_thinking_with_budget_headroom_and_falls_back_when_tight()
+     {
         let u1 = SessionEntry::new(
             None,
             1,
@@ -1357,7 +1383,7 @@ mod tests {
             },
         );
 
-        // 1. 即使主会话启用了 thinking 且 Provider 不支持 thinking，压缩摘要器强制禁用 thinking 后仍可走 cache-warm
+        // 1. Provider 不支持 thinking 时，降级为关闭 thinking 仍可走 cache-warm
         let no_think_provider = Arc::new(StubCompactionProvider {
             caps: ProviderCapabilities {
                 context_window: 50_000,
@@ -1404,11 +1430,11 @@ mod tests {
             assert!(!captured[0].thinking.is_enabled());
         }
 
-        // 2. 即使主会话配置了高额 Budget 思考预算，压缩摘要器强制禁用 thinking，不挤占 max_output
-        let tight_budget_provider = Arc::new(StubCompactionProvider {
+        // 2. Budget 思考模式且 max_output_tokens 充裕：保留原 thinking 配置并自动抬高 max_tokens 给摘要留足余量
+        let headroom_provider = Arc::new(StubCompactionProvider {
             caps: ProviderCapabilities {
                 context_window: 50_000,
-                max_output_tokens: 4_096,
+                max_output_tokens: 16_384,
                 supports_thinking: true,
                 ..ProviderCapabilities::default()
             },
@@ -1420,11 +1446,62 @@ mod tests {
             ])])),
             captured_requests: Mutex::new(Vec::new()),
         });
-        let compactor2 = ModelCompactor::new(
+        let compactor2 =
+            ModelCompactor::new(headroom_provider.clone(), Arc::new(HeuristicTokenEstimator));
+        let budget_thinking = ThinkingConfig::budget(3_900);
+        let res2 = compactor2
+            .compact(
+                CompactionRequest {
+                    session_id: SessionId::new(),
+                    model: "claude-sonnet-5-6".to_owned(),
+                    entries: vec![u1.clone()],
+                    instructions: None,
+                    target_max_tokens: 2_048,
+                    cached_prefix: Some(CompactionCachePrefix {
+                        system_prompt: "SYS".to_owned(),
+                        tools: Vec::new(),
+                        messages: vec![Message::user_text("summarize session")],
+                        thinking: budget_thinking.clone(),
+                        cache_ttl: CacheTtl::Standard,
+                        cache_key: Some("k2".to_owned()),
+                    }),
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res2.summary, "warm summary 2");
+        {
+            let captured = headroom_provider.captured_requests.lock().unwrap();
+            assert_eq!(captured.len(), 1);
+            assert!(captured[0].enable_prompt_cache);
+            assert_eq!(captured[0].thinking, budget_thinking);
+            assert_eq!(captured[0].max_tokens, 3_900 + 2_048);
+        }
+
+        // 3. Budget 思考预算接近 cap_max_out 无余量时，干净降级到 transcript compaction（禁用 thinking）
+        let tight_budget_provider = Arc::new(StubCompactionProvider {
+            caps: ProviderCapabilities {
+                context_window: 50_000,
+                max_output_tokens: 4_096,
+                supports_thinking: true,
+                ..ProviderCapabilities::default()
+            },
+            responses: Mutex::new(VecDeque::from([Ok(vec![
+                Ok(ModelStreamEvent::TextDelta(
+                    "transcript fallback summary".to_owned(),
+                )),
+                Ok(ModelStreamEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                }),
+            ])])),
+            captured_requests: Mutex::new(Vec::new()),
+        });
+        let compactor3 = ModelCompactor::new(
             tight_budget_provider.clone(),
             Arc::new(HeuristicTokenEstimator),
         );
-        let res2 = compactor2
+        let res3 = compactor3
             .compact(
                 CompactionRequest {
                     session_id: SessionId::new(),
@@ -1438,20 +1515,19 @@ mod tests {
                         messages: vec![Message::user_text("summarize session")],
                         thinking: ThinkingConfig::budget(3_900),
                         cache_ttl: CacheTtl::Standard,
-                        cache_key: Some("k2".to_owned()),
+                        cache_key: Some("k3".to_owned()),
                     }),
                 },
                 CancellationToken::new(),
             )
             .await
             .unwrap();
-        assert_eq!(res2.summary, "warm summary 2");
+        assert_eq!(res3.summary, "transcript fallback summary");
         {
             let captured = tight_budget_provider.captured_requests.lock().unwrap();
             assert_eq!(captured.len(), 1);
-            assert!(captured[0].enable_prompt_cache);
+            assert!(!captured[0].enable_prompt_cache);
             assert!(!captured[0].thinking.is_enabled());
-            assert_eq!(captured[0].max_tokens, 2_048);
         }
     }
 

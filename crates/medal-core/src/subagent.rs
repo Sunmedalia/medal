@@ -132,6 +132,8 @@ pub struct SubagentSpawner {
     pub default_timeout: Option<Duration>,
     /// 截断配置。
     pub truncation: TruncationConfig,
+    /// 继承自父运行时的并行工具批次内联输出总字节上限。
+    pub max_batch_inline_bytes: usize,
     /// 是否启用了 OS 沙箱。
     pub sandbox_enabled: bool,
     /// 继承自父运行时的模型瞬时/断流重试次数上限。
@@ -140,12 +142,22 @@ pub struct SubagentSpawner {
     pub retry_base_delay: Duration,
     /// 继承自父运行时的退避上限。
     pub max_retry_delay: Duration,
+    /// 继承自父运行时的 `MaxTokens` 自动续写最大次数。
+    pub max_token_continuations: usize,
+    /// 继承自父运行时的未完成 Todo 收口提醒最大次数。
+    pub max_todo_closure_nudges: usize,
     /// 继承自父运行时的相同失败工具调用告警阈值。
     pub doom_loop_warn_threshold: usize,
     /// 继承自父运行时的相同失败工具调用熔断阈值。
     pub doom_loop_break_threshold: usize,
-    /// 继承自父运行时的连续全失败工具步熔断阈值。
+    /// 继承自父运行时的相同成功工具调用无进展告警阈值。
+    pub no_progress_warn_threshold: usize,
+    /// 继承自父运行时的相同成功工具调用无进展熔断阈值。
+    pub no_progress_break_threshold: usize,
+    /// 继承自父运行时的连续错误步/高错误率滑窗熔断阈值。
     pub max_consecutive_error_steps: usize,
+    /// 继承自父运行时的步数或超时耗尽自动总结开关。
+    pub synthesize_on_max_steps: bool,
     /// 可选跨模型/跨提供商路由解析器。
     pub model_resolver: Option<Arc<dyn SubagentModelResolver>>,
     /// 可选并发限流信号量（推荐多个并行子代理共享同一实例以防止打爆限流）。
@@ -187,15 +199,21 @@ impl SubagentSpawner {
         self
     }
 
-    /// 从父级 [`RuntimeConfig`] 同步重试退避与死循环/错误连续步护栏参数。
+    /// 从父级 [`RuntimeConfig`] 同步重试退避、续写/收口、批次内联上限、总结与死循环/无进展护栏参数。
     #[must_use]
     pub const fn with_runtime_guardrails(mut self, cfg: &RuntimeConfig) -> Self {
+        self.max_batch_inline_bytes = cfg.max_batch_inline_bytes;
         self.max_provider_retries = cfg.max_provider_retries;
         self.retry_base_delay = cfg.retry_base_delay;
         self.max_retry_delay = cfg.max_retry_delay;
+        self.max_token_continuations = cfg.max_token_continuations;
+        self.max_todo_closure_nudges = cfg.max_todo_closure_nudges;
         self.doom_loop_warn_threshold = cfg.doom_loop_warn_threshold;
         self.doom_loop_break_threshold = cfg.doom_loop_break_threshold;
+        self.no_progress_warn_threshold = cfg.no_progress_warn_threshold;
+        self.no_progress_break_threshold = cfg.no_progress_break_threshold;
         self.max_consecutive_error_steps = cfg.max_consecutive_error_steps;
+        self.synthesize_on_max_steps = cfg.synthesize_on_max_steps;
         self
     }
 
@@ -290,7 +308,10 @@ impl SubagentSpawner {
         }
 
         let effective_max_steps = spec.max_steps.filter(|&n| n > 0);
-        let effective_timeout = spec.timeout.or(self.default_timeout);
+        let effective_timeout = spec
+            .timeout
+            .filter(|d| !d.is_zero())
+            .or_else(|| self.default_timeout.filter(|d| !d.is_zero()));
 
         let child_config = RuntimeConfig {
             model,
@@ -299,18 +320,23 @@ impl SubagentSpawner {
             budget: child_budget,
             projection: child_projection,
             truncation: self.truncation.clone(),
+            max_batch_inline_bytes: self.max_batch_inline_bytes,
             default_tool_timeout: self.default_tool_timeout,
             max_turn_steps: effective_max_steps,
             max_turn_duration: effective_timeout,
             max_provider_retries: self.max_provider_retries,
             retry_base_delay: self.retry_base_delay,
             max_retry_delay: self.max_retry_delay,
+            max_token_continuations: self.max_token_continuations,
+            max_todo_closure_nudges: self.max_todo_closure_nudges,
             doom_loop_warn_threshold: self.doom_loop_warn_threshold,
             doom_loop_break_threshold: self.doom_loop_break_threshold,
+            no_progress_warn_threshold: self.no_progress_warn_threshold,
+            no_progress_break_threshold: self.no_progress_break_threshold,
             max_consecutive_error_steps: self.max_consecutive_error_steps,
             is_subagent: true,
             allow_user_questions: false,
-            synthesize_on_max_steps: true,
+            synthesize_on_max_steps: self.synthesize_on_max_steps,
             sandbox_enabled: self.sandbox_enabled,
             ..RuntimeConfig::default()
         };
@@ -377,6 +403,11 @@ async fn drive_child_events(
                         progress.emit(format!(
                             "[subagent] retrying step ({attempt}/{max_attempts}): {reason}"
                         ));
+                    }
+                    Some(AgentEvent::ModelStepReset { reason, .. }) => {
+                        // 丢弃因墙钟超时等原因中止的未落盘部分输出，防止后续总结步文本被拼接到残缺半句上
+                        step_text.clear();
+                        progress.emit(format!("[subagent] resetting step: {reason}"));
                     }
                     Some(AgentEvent::ToolFinished { tool_name, is_error, .. }) => {
                         let status = if is_error { "failed" } else { "done" };

@@ -350,11 +350,11 @@ mod tests {
     fn flushes_pending_event_at_eof_without_trailing_blank_line() {
         let mut decoder = SseDecoder::default();
         // 情况 1：完全没有尾部换行
-        assert!(
+        assert_eq!(
             decoder
                 .feed(b"event: message_stop\ndata: {\"type\":\"message_stop\"}")
-                .unwrap()
-                .is_empty()
+                .unwrap(),
+            []
         );
         let flushed = decoder.finish().unwrap();
         assert_eq!(
@@ -368,7 +368,7 @@ mod tests {
 
         // 情况 2：仅有单个 \n 而缺少空行 \n\n
         let mut decoder2 = SseDecoder::default();
-        assert!(decoder2.feed(b"data: [DONE]\n").unwrap().is_empty());
+        assert_eq!(decoder2.feed(b"data: [DONE]\n").unwrap(), []);
         let flushed2 = decoder2.finish().unwrap();
         assert_eq!(
             flushed2,

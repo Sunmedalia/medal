@@ -565,6 +565,28 @@ impl TranscriptEntry {
             _ => false,
         }
     }
+
+    /// 返回条目进入 Stage 1 原地 Peek 时的初始输出行数上限。
+    pub(crate) fn initial_peek_output_limit(&self, cfg: &ExpandConfig) -> usize {
+        match self {
+            Self::CommandReport { is_diff, .. } => {
+                let base: usize = if *is_diff { 120 } else { 80 };
+                base.saturating_add(cfg.peek_output_step)
+            }
+            _ => cfg.peek_output_lines,
+        }
+    }
+
+    /// 返回条目在 Stage 1 原地 Peek 中允许展开的最大输出行数上限。
+    pub(crate) fn max_peek_output_limit(&self, cfg: &ExpandConfig) -> usize {
+        match self {
+            Self::CommandReport { is_diff, .. } => {
+                let base: usize = if *is_diff { 120 } else { 80 };
+                base.saturating_add(cfg.peek_output_max_lines.max(cfg.peek_output_step))
+            }
+            _ => cfg.peek_output_max_lines,
+        }
+    }
 }
 
 /// 整场会话的不可变/追加 Transcript 记录。
@@ -613,6 +635,17 @@ impl TranscriptLog {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// 截断尾部未提交条目（如失败推理步回滚幽灵思考条目）；若长度实际缩减则递增版本号并返回 `true`。
+    pub fn truncate(&mut self, len: usize) -> bool {
+        if self.entries.len() > len {
+            self.entries.truncate(len);
+            self.revision = self.revision.wrapping_add(1);
+            true
+        } else {
+            false
+        }
     }
 
     /// 保留可选首条欢迎横幅并整体替换为新的重放条目（用于 `/rewind` / `/fork` 分叉后同步详情查看器）。
@@ -2145,10 +2178,17 @@ fn render_command_report(
     }
     push_hard_line(out, Line::from(h_spans));
 
-    let base_limit = if is_diff { 120 } else { 80 };
+    let base_limit: usize = if is_diff { 120 } else { 80 };
+    let max_limit = base_limit.saturating_add(
+        expand_cfg
+            .peek_output_max_lines
+            .max(expand_cfg.peek_output_step),
+    );
     let limit = match expand_level {
         ToolExpandLevel::Collapsed => base_limit,
-        ToolExpandLevel::Peek { output_limit } => output_limit.max(base_limit),
+        ToolExpandLevel::Peek { output_limit } => {
+            output_limit.max(base_limit.saturating_add(expand_cfg.peek_output_step))
+        }
     };
 
     let (hidden, total_lines) = if is_diff {
@@ -2181,17 +2221,23 @@ fn render_command_report(
             let mut f_col = 0usize;
             if is_peek {
                 push_span_col(&mut f_spans, &mut f_col, "  ".to_owned(), theme.dim);
-                if limit < expand_cfg.peek_output_max_lines.max(base_limit) {
-                    push_pill_span(
-                        &mut f_spans,
-                        &mut f_col,
-                        format!("[+{} more ({hidden} left)]", expand_cfg.peek_output_step),
-                        theme.key_hint,
-                        EntryClickAction::PeekMoreOutput,
-                        f_idx,
-                        hit_zones,
-                    );
-                    push_span_col(&mut f_spans, &mut f_col, " ".to_owned(), theme.dim);
+                if limit < max_limit {
+                    let next_step = expand_cfg
+                        .peek_output_step
+                        .min(max_limit.saturating_sub(limit))
+                        .min(hidden);
+                    if next_step > 0 {
+                        push_pill_span(
+                            &mut f_spans,
+                            &mut f_col,
+                            format!("[+{next_step} more ({hidden} left)]"),
+                            theme.key_hint,
+                            EntryClickAction::PeekMoreOutput,
+                            f_idx,
+                            hit_zones,
+                        );
+                        push_span_col(&mut f_spans, &mut f_col, " ".to_owned(), theme.dim);
+                    }
                 }
                 push_pill_span(
                     &mut f_spans,

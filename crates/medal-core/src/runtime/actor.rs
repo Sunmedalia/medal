@@ -620,10 +620,13 @@ impl SessionActor {
         }
         let previous = self.config.model.clone();
         let current = spec.model_id.clone();
-        let next_provider_id = spec
-            .provider_id
-            .clone()
-            .or_else(|| self.config.provider.clone());
+        let next_provider_id = if spec.model_id == self.config.model {
+            spec.provider_id
+                .clone()
+                .or_else(|| self.config.provider.clone())
+        } else {
+            spec.provider_id.clone()
+        };
 
         self.journal
             .append_payload(EntryPayload::ModelChanged {
@@ -656,6 +659,7 @@ impl SessionActor {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn handle_reconfigure(&mut self, spec: RuntimeReconfigSpec) -> Result<(), CoreError> {
         if self.active_task.is_some() {
             return Err(CoreError::Config {
@@ -665,14 +669,16 @@ impl SessionActor {
 
         let previous_model = self.config.model.clone();
         let current_model = spec.model_id.clone();
-        let next_provider_id = spec
-            .provider_id
-            .clone()
-            .or_else(|| self.config.provider.clone());
+        let next_provider_id = if spec.model_id == self.config.model {
+            spec.provider_id
+                .clone()
+                .or_else(|| self.config.provider.clone())
+        } else {
+            spec.provider_id.clone()
+        };
         let model_changed = previous_model != current_model;
-        let provider_changed =
-            spec.provider_id.is_some() && spec.provider_id != self.config.provider;
-        if model_changed || provider_changed {
+        let provider_changed = next_provider_id != self.config.provider;
+        if spec.record_audit_entries && (model_changed || provider_changed) {
             self.journal
                 .append_payload(EntryPayload::ModelChanged {
                     previous: previous_model.clone(),
@@ -702,12 +708,14 @@ impl SessionActor {
                 }
             }
             if next_mode != prev_mode {
-                self.journal
-                    .append_payload(EntryPayload::PolicyModeChanged {
-                        previous: prev_mode,
-                        current: next_mode,
-                    })
-                    .await?;
+                if spec.record_audit_entries {
+                    self.journal
+                        .append_payload(EntryPayload::PolicyModeChanged {
+                            previous: prev_mode,
+                            current: next_mode,
+                        })
+                        .await?;
+                }
                 policy_mode_change = Some((prev_mode, next_mode));
             }
             *self.policy.write().await = next_policy;
@@ -723,6 +731,51 @@ impl SessionActor {
         *self.thinking.write().await = spec.thinking;
         self.config.projection.cache_ttl = spec.cache_ttl;
         self.config.max_turn_steps = spec.max_turn_steps.filter(|&n| n > 0);
+        if let Some(max_turn_duration) = spec.max_turn_duration {
+            self.config.max_turn_duration = max_turn_duration.filter(|d| !d.is_zero());
+        }
+        if let Some(retries) = spec.max_provider_retries {
+            self.config.max_provider_retries = retries;
+        }
+        if let Some(continuations) = spec.max_token_continuations {
+            self.config.max_token_continuations = continuations;
+        }
+        if let Some(nudges) = spec.max_todo_closure_nudges {
+            self.config.max_todo_closure_nudges = nudges;
+        }
+        if let Some(warn) = spec.doom_loop_warn_threshold {
+            self.config.doom_loop_warn_threshold = warn;
+        }
+        if let Some(brk) = spec.doom_loop_break_threshold {
+            self.config.doom_loop_break_threshold = brk;
+        }
+        if let Some(warn) = spec.no_progress_warn_threshold {
+            self.config.no_progress_warn_threshold = warn;
+        }
+        if let Some(brk) = spec.no_progress_break_threshold {
+            self.config.no_progress_break_threshold = brk;
+        }
+        if let Some(max_err_steps) = spec.max_consecutive_error_steps {
+            self.config.max_consecutive_error_steps = max_err_steps;
+        }
+        if let Some(synth) = spec.synthesize_on_max_steps {
+            self.config.synthesize_on_max_steps = synth;
+        }
+        if let Some(v) = spec.restore_mode_on_fork {
+            self.config.restore_mode_on_fork = v;
+        }
+        if let Some(v) = spec.restore_bypass_modes_on_fork {
+            self.config.restore_bypass_modes_on_fork = v;
+        }
+        if let Some(v) = spec.read_only_locked {
+            self.config.read_only_locked = v;
+        }
+        if let Some(v) = spec.lock_model_on_fork {
+            self.config.lock_model_on_fork = v;
+        }
+        if let Some(v) = spec.lock_thinking_on_fork {
+            self.config.lock_thinking_on_fork = v;
+        }
         self.deps.provider = spec.provider;
         self.deps.compactor = spec.compactor;
         if let Some(registry) = spec.registry {
@@ -734,7 +787,7 @@ impl SessionActor {
         }
         self.invalidate_usage_anchor().await;
 
-        if model_changed {
+        if model_changed && spec.record_audit_entries {
             let _ = self
                 .event_tx
                 .send(AgentEvent::ModelChanged {
@@ -857,23 +910,43 @@ impl SessionActor {
                     })
                     .await;
 
-                let next_thinking = after_thinking.unwrap_or_else(|| self.initial_thinking.clone());
-                *self.thinking.write().await = next_thinking.clone();
-                self.config.projection.thinking = next_thinking;
+                if !self.config.lock_thinking_on_fork && self.config.use_saved_thinking {
+                    let next_thinking =
+                        after_thinking.unwrap_or_else(|| self.initial_thinking.clone());
+                    *self.thinking.write().await = next_thinking.clone();
+                    self.config.projection.thinking = next_thinking;
+                }
 
-                if after_model != before_model
-                    && let Some(reverted_model) = after_model
+                if !self.config.lock_model_on_fork {
+                    if after_model != before_model
+                        && let Some(reverted_model) = after_model
+                    {
+                        self.config.model.clone_from(&reverted_model);
+                        self.config.projection.model_override = Some(reverted_model);
+                    }
+                    if after_provider != before_provider {
+                        self.config.provider = after_provider;
+                    }
+                }
+                if !self.config.read_only_locked
+                    && self.config.restore_mode_on_fork
+                    && after_policy_mode != before_policy_mode
                 {
-                    self.config.model = reverted_model;
-                }
-                if after_provider != before_provider {
-                    self.config.provider = after_provider;
-                }
-                if after_policy_mode != before_policy_mode {
                     let next_mode = after_policy_mode.unwrap_or(self.initial_policy_mode);
-                    self.policy.write().await.set_mode(next_mode);
-                    self.policy_revision
-                        .send_modify(|rev| *rev = rev.wrapping_add(1));
+                    let allow_mode = match next_mode {
+                        PolicyMode::BypassApprovals => {
+                            self.config.restore_bypass_modes_on_fork && self.config.sandbox_enabled
+                        }
+                        PolicyMode::DangerouslyBypassAll => {
+                            self.config.restore_bypass_modes_on_fork
+                        }
+                        _ => true,
+                    };
+                    if allow_mode {
+                        self.policy.write().await.set_mode(next_mode);
+                        self.policy_revision
+                            .send_modify(|rev| *rev = rev.wrapping_add(1));
+                    }
                 }
 
                 let next_anchor_after = if self.config.projection.system_prompt_override.is_some()

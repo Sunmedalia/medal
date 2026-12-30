@@ -107,6 +107,7 @@ impl ModelProvider for FixedProvider {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn reconfigure_swaps_same_model_without_model_changed_and_records_when_model_changes() {
     let store = Arc::new(MemStore(Mutex::new(BTreeMap::new())));
     let deps = RuntimeDeps {
@@ -142,6 +143,22 @@ async fn reconfigure_swaps_same_model_without_model_changed_and_records_when_mod
             thinking: ThinkingConfig::disabled(),
             cache_ttl: CacheTtl::Extended,
             max_turn_steps: Some(12),
+            max_turn_duration: None,
+            max_provider_retries: None,
+            max_token_continuations: None,
+            max_todo_closure_nudges: None,
+            doom_loop_warn_threshold: None,
+            doom_loop_break_threshold: None,
+            no_progress_warn_threshold: None,
+            no_progress_break_threshold: None,
+            max_consecutive_error_steps: None,
+            synthesize_on_max_steps: None,
+            restore_mode_on_fork: None,
+            restore_bypass_modes_on_fork: None,
+            read_only_locked: None,
+            lock_model_on_fork: None,
+            lock_thinking_on_fork: None,
+            record_audit_entries: true,
             registry: None,
             sandbox: Some((Arc::new(StubSandbox), true)),
             policy: None,
@@ -182,6 +199,22 @@ async fn reconfigure_swaps_same_model_without_model_changed_and_records_when_mod
             thinking: ThinkingConfig::disabled(),
             cache_ttl: CacheTtl::Standard,
             max_turn_steps: Some(20),
+            max_turn_duration: None,
+            max_provider_retries: None,
+            max_token_continuations: None,
+            max_todo_closure_nudges: None,
+            doom_loop_warn_threshold: None,
+            doom_loop_break_threshold: None,
+            no_progress_warn_threshold: None,
+            no_progress_break_threshold: None,
+            max_consecutive_error_steps: None,
+            synthesize_on_max_steps: None,
+            restore_mode_on_fork: None,
+            restore_bypass_modes_on_fork: None,
+            read_only_locked: None,
+            lock_model_on_fork: None,
+            lock_thinking_on_fork: None,
+            record_audit_entries: true,
             registry: None,
             sandbox: None,
             policy: None,
@@ -1171,5 +1204,275 @@ async fn fork_preserves_usage_anchor_invalidation_when_system_prompt_override_is
         after_fork_turn.context.estimate_source,
         crate::context::TokenEstimateSource::AnchoredUsage
     );
+    let _ = handle.shutdown().await;
+}
+
+struct CaptureModelProvider {
+    models: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl ModelProvider for CaptureModelProvider {
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities::default()
+    }
+
+    async fn stream(
+        &self,
+        request: ModelRequest,
+    ) -> Result<crate::BoxStream<'static, Result<ModelStreamEvent, ProviderError>>, ProviderError>
+    {
+        self.models.lock().await.push(request.model);
+        Ok(Box::pin(futures::stream::iter(vec![
+            Ok(ModelStreamEvent::TextDelta("ok".to_owned())),
+            Ok(ModelStreamEvent::Done {
+                stop_reason: StopReason::EndTurn,
+            }),
+        ])))
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn fork_respects_security_and_lock_policies_and_updates_projection_model_override() {
+    let store = Arc::new(MemStore(Mutex::new(BTreeMap::new())));
+    let root_thinking = ThinkingConfig::adaptive(medal_protocol::ReasoningEffort::High);
+    let mut cfg = RuntimeConfig::new("claude-sonnet-5-6", "sys", ".").with_provider("anthropic");
+    cfg.projection.thinking = root_thinking.clone();
+
+    let (h0, mut rx0) = AgentRuntime::spawn_new(
+        cfg,
+        RuntimeDeps {
+            provider: Arc::new(FixedProvider("ok")),
+            store: Arc::clone(&store) as Arc<dyn SessionStore>,
+            sandbox: Arc::new(StubSandbox),
+            registry: Arc::new(ToolRegistry::new()),
+            policy: PolicyEngine::safe_defaults().with_mode(PolicyMode::BypassApprovals),
+            hooks: Vec::new(),
+            compactor: Arc::new(DeterministicCompactor),
+            estimator: Arc::new(HeuristicTokenEstimator),
+        },
+    )
+    .await
+    .unwrap();
+    let sid = h0.session_id();
+    let _ = rx0.recv().await;
+    let root_id = store.load_entries(&sid).await.unwrap()[0].id;
+
+    // 切到 Plan + 新模型 + 关闭思考，形成历史分叉点
+    h0.set_policy_mode(PolicyMode::Plan).await.unwrap();
+    let _ = rx0.recv().await;
+    h0.switch_model(ModelSwitchSpec {
+        model_id: "gpt-6.3-astra".to_owned(),
+        provider_id: Some("openai".to_owned()),
+        provider: Arc::new(FixedProvider("ok")),
+        compactor: Arc::new(DeterministicCompactor),
+        budget: ContextBudget::default(),
+        max_tokens: 4096,
+        thinking: ThinkingConfig::disabled(),
+        cache_ttl: CacheTtl::Standard,
+        registry: None,
+    })
+    .await
+    .unwrap();
+    let _ = rx0.recv().await;
+    let _ = h0.shutdown().await;
+
+    // 场景 1：恢复时开启 read_only_locked + lock_model_on_fork + use_saved_thinking=false ->
+    // fork 回 root 绝不能提权到 BypassApprovals、绝不能覆写锁定的模型或思考配置
+    let locked_thinking = ThinkingConfig::adaptive(medal_protocol::ReasoningEffort::Low);
+    let mut locked_cfg =
+        RuntimeConfig::new("locked-model", "sys", ".").with_provider("locked-prov");
+    locked_cfg.projection.thinking = locked_thinking.clone();
+    locked_cfg.use_saved_thinking = false;
+    locked_cfg.read_only_locked = true;
+    locked_cfg.lock_model_on_fork = true;
+    locked_cfg.lock_thinking_on_fork = true;
+
+    let (h1, mut rx1) = AgentRuntime::resume(
+        sid,
+        locked_cfg,
+        RuntimeDeps {
+            provider: Arc::new(FixedProvider("ok")),
+            store: Arc::clone(&store) as Arc<dyn SessionStore>,
+            sandbox: Arc::new(StubSandbox),
+            registry: Arc::new(ToolRegistry::new()),
+            policy: PolicyEngine::safe_defaults().with_mode(PolicyMode::Plan),
+            hooks: Vec::new(),
+            compactor: Arc::new(DeterministicCompactor),
+            estimator: Arc::new(HeuristicTokenEstimator),
+        },
+    )
+    .await
+    .unwrap();
+    let _ = rx1.recv().await;
+    h1.fork(root_id).await.unwrap();
+    while let Some(evt) = rx1.recv().await {
+        if matches!(evt, AgentEvent::SessionForked { .. }) {
+            break;
+        }
+    }
+    let snap1 = h1.snapshot().await.unwrap();
+    assert_eq!(snap1.policy_mode, PolicyMode::Plan);
+    assert_eq!(snap1.model, "locked-model");
+    assert_eq!(snap1.provider.as_deref(), Some("locked-prov"));
+    assert_eq!(snap1.thinking, locked_thinking);
+    let _ = h1.shutdown().await;
+
+    // 场景 2：未锁模型，但 sandbox_enabled=false -> fork 回 BypassApprovals 必须跳过提权，
+    // 且模型回退时同步更新 projection.model_override，后续真实模型请求发往回退后的模型
+    let sent_models = Arc::new(Mutex::new(Vec::new()));
+    let mut nosb_cfg = RuntimeConfig::new("gpt-6.3-astra", "sys", ".").with_provider("openai");
+    nosb_cfg.sandbox_enabled = false;
+    nosb_cfg.restore_mode_on_fork = true;
+    nosb_cfg.restore_bypass_modes_on_fork = true;
+
+    // 先构造独立的新会话用于场景 2，避免场景 1 的 BranchSwitched 影响初始头指针
+    let store2 = Arc::new(MemStore(Mutex::new(BTreeMap::new())));
+    let (h2_init, mut rx2_init) = AgentRuntime::spawn_new(
+        RuntimeConfig::new("claude-sonnet-5-6", "sys", ".").with_provider("anthropic"),
+        RuntimeDeps {
+            provider: Arc::new(FixedProvider("ok")),
+            store: Arc::clone(&store2) as Arc<dyn SessionStore>,
+            sandbox: Arc::new(StubSandbox),
+            registry: Arc::new(ToolRegistry::new()),
+            policy: PolicyEngine::safe_defaults().with_mode(PolicyMode::BypassApprovals),
+            hooks: Vec::new(),
+            compactor: Arc::new(DeterministicCompactor),
+            estimator: Arc::new(HeuristicTokenEstimator),
+        },
+    )
+    .await
+    .unwrap();
+    let sid2 = h2_init.session_id();
+    let _ = rx2_init.recv().await;
+    let root2 = store2.load_entries(&sid2).await.unwrap()[0].id;
+    h2_init.set_policy_mode(PolicyMode::Standard).await.unwrap();
+    let _ = rx2_init.recv().await;
+    h2_init
+        .switch_model(ModelSwitchSpec {
+            model_id: "gpt-6.3-astra".to_owned(),
+            provider_id: Some("openai".to_owned()),
+            provider: Arc::new(FixedProvider("ok")),
+            compactor: Arc::new(DeterministicCompactor),
+            budget: ContextBudget::default(),
+            max_tokens: 4096,
+            thinking: ThinkingConfig::disabled(),
+            cache_ttl: CacheTtl::Standard,
+            registry: None,
+        })
+        .await
+        .unwrap();
+    let _ = rx2_init.recv().await;
+    let _ = h2_init.shutdown().await;
+
+    let (h2, mut rx2) = AgentRuntime::resume(
+        sid2,
+        nosb_cfg,
+        RuntimeDeps {
+            provider: Arc::new(CaptureModelProvider {
+                models: Arc::clone(&sent_models),
+            }),
+            store: Arc::clone(&store2) as Arc<dyn SessionStore>,
+            sandbox: Arc::new(StubSandbox),
+            registry: Arc::new(ToolRegistry::new()),
+            policy: PolicyEngine::safe_defaults().with_mode(PolicyMode::Standard),
+            hooks: Vec::new(),
+            compactor: Arc::new(DeterministicCompactor),
+            estimator: Arc::new(HeuristicTokenEstimator),
+        },
+    )
+    .await
+    .unwrap();
+    let _ = rx2.recv().await;
+    h2.fork(root2).await.unwrap();
+    while let Some(evt) = rx2.recv().await {
+        if matches!(evt, AgentEvent::SessionForked { .. }) {
+            break;
+        }
+    }
+    let snap2 = h2.snapshot().await.unwrap();
+    assert_eq!(snap2.policy_mode, PolicyMode::Standard);
+    assert_eq!(snap2.model, "claude-sonnet-5-6");
+    h2.prompt("check projected model").await.unwrap();
+    while let Some(evt) = rx2.recv().await {
+        if matches!(evt, AgentEvent::TurnCompleted { .. }) {
+            break;
+        }
+    }
+    assert_eq!(
+        sent_models.lock().await.as_slice(),
+        &["claude-sonnet-5-6".to_owned()]
+    );
+    let _ = h2.shutdown().await;
+}
+
+#[tokio::test]
+async fn reconfigure_record_audit_entries_false_suppresses_spurious_model_changed_and_clears_stale_provider()
+ {
+    let store = Arc::new(MemStore(Mutex::new(BTreeMap::new())));
+    let (handle, mut events) = AgentRuntime::spawn_new(
+        RuntimeConfig::new("claude-sonnet-5-6", "sys", ".").with_provider("anthropic"),
+        RuntimeDeps {
+            provider: Arc::new(FixedProvider("ok")),
+            store: Arc::clone(&store) as Arc<dyn SessionStore>,
+            sandbox: Arc::new(StubSandbox),
+            registry: Arc::new(ToolRegistry::new()),
+            policy: PolicyEngine::safe_defaults(),
+            hooks: Vec::new(),
+            compactor: Arc::new(DeterministicCompactor),
+            estimator: Arc::new(HeuristicTokenEstimator),
+        },
+    )
+    .await
+    .unwrap();
+    let sid = handle.session_id();
+    let _ = events.recv().await;
+
+    // 1. record_audit_entries = false 且同步切换不同模型并省略 provider_id ->
+    //    不写 ModelChanged 节点，且清理旧的 "anthropic" provider 防止残留污染
+    handle
+        .reconfigure(RuntimeReconfigSpec {
+            model_id: "gpt-6.3-astra".to_owned(),
+            provider_id: None,
+            provider: Arc::new(FixedProvider("ok2")),
+            compactor: Arc::new(DeterministicCompactor),
+            budget: ContextBudget::default(),
+            max_tokens: 4096,
+            thinking: ThinkingConfig::disabled(),
+            cache_ttl: CacheTtl::Standard,
+            max_turn_steps: None,
+            max_turn_duration: Some(Some(Duration::from_secs(30))),
+            max_provider_retries: Some(2),
+            max_token_continuations: Some(1),
+            max_todo_closure_nudges: Some(1),
+            doom_loop_warn_threshold: Some(4),
+            doom_loop_break_threshold: Some(6),
+            no_progress_warn_threshold: Some(5),
+            no_progress_break_threshold: Some(9),
+            max_consecutive_error_steps: Some(7),
+            synthesize_on_max_steps: Some(false),
+            restore_mode_on_fork: Some(false),
+            restore_bypass_modes_on_fork: Some(false),
+            read_only_locked: Some(true),
+            lock_model_on_fork: Some(true),
+            lock_thinking_on_fork: Some(true),
+            record_audit_entries: false,
+            registry: None,
+            sandbox: None,
+            policy: None,
+        })
+        .await
+        .unwrap();
+
+    let entries = store.load_entries(&sid).await.unwrap();
+    assert_eq!(
+        entries.len(),
+        1,
+        "record_audit_entries=false must not append ModelChanged"
+    );
+    let snap = handle.snapshot().await.unwrap();
+    assert_eq!(snap.model, "gpt-6.3-astra");
+    assert_eq!(snap.provider, None);
     let _ = handle.shutdown().await;
 }

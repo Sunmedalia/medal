@@ -77,7 +77,9 @@ pub(crate) enum BackgroundResult {
     /// 磁盘溢写输出文件按需异步加载完成。
     SpillFileLoaded {
         entry_idx: usize,
-        content: Result<String, String>,
+        spill_path: String,
+        transcript_generation: u64,
+        result: Result<String, String>,
     },
 }
 
@@ -1887,6 +1889,7 @@ pub(crate) async fn refresh_catalog_ui(ctx: &mut BridgeCtx) {
     refresh_all_ui_snapshots(ctx, None).await;
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn handle_background_result(res: BackgroundResult, ctx: &mut BridgeCtx) {
     let width = current_terminal_width(&ctx.terminal);
     match res {
@@ -1980,9 +1983,21 @@ pub(crate) async fn handle_background_result(res: BackgroundResult, ctx: &mut Br
             ctx.state
                 .apply_tui_event(TuiEvent::Notice { text, is_error }, width);
         }
-        BackgroundResult::SpillFileLoaded { entry_idx, content } => {
-            ctx.state
-                .apply_tui_event(TuiEvent::SpillFileLoaded { entry_idx, content }, width);
+        BackgroundResult::SpillFileLoaded {
+            entry_idx,
+            spill_path,
+            transcript_generation,
+            result,
+        } => {
+            ctx.state.apply_tui_event(
+                TuiEvent::SpillFileLoaded {
+                    entry_idx,
+                    spill_path,
+                    transcript_generation,
+                    result,
+                },
+                width,
+            );
         }
     }
 }

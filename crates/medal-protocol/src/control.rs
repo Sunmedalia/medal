@@ -253,6 +253,20 @@ pub enum AgentEvent {
         /// 本次退避等待毫秒数。
         delay_ms: u64,
     },
+    /// 当前未落盘流式推理步被中止（如墙钟超时转入收尾总结）前发射，通知前端清空该步未提交的临时缓冲。
+    ModelStepReset {
+        /// 所属 Turn ID。
+        turn_id: TurnId,
+        /// 触发丢弃/重置的简明原因。
+        reason: String,
+    },
+    /// 模型因 `MaxTokens` 截断导致某个未闭合工具调用被运行时丢弃时发射，通知前端移除对应的流式工具占位。
+    ModelToolCallDropped {
+        /// 所属 Turn ID。
+        turn_id: TurnId,
+        /// 被丢弃的未完整工具调用 ID。
+        call_id: ToolCallId,
+    },
     /// 工具执行完成（含失败或被拒绝）后发射。
     ToolFinished {
         /// 所属 Turn ID。

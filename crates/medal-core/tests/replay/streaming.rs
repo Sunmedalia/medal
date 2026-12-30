@@ -1017,3 +1017,388 @@ async fn max_steps_countdown_and_synthesis_overflow_recovery_work_cleanly() -> T
     handle.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn stream_corrupted_fails_immediately_without_retry_while_stream_interrupted_retries()
+-> TestResult {
+    // 1. 确定性协议错误（未闭合 ToolCall + 非 ToolUse 结束）-> StreamCorrupted 绝不重试，第 1 次即失败
+    let corrupted_provider = Arc::new(ScriptedProvider::new(vec![
+        ScriptedResponse::Events(vec![
+            Ok(ModelStreamEvent::ToolCallStart {
+                id: ToolCallId::new("broken_1")?,
+                name: "read_file".to_owned(),
+            }),
+            Ok(ModelStreamEvent::Done {
+                stop_reason: StopReason::EndTurn,
+            }),
+        ]),
+        // 若发生重试才会消费此条
+        text_reply("must not be reached"),
+    ]));
+    let mut cfg = RuntimeConfig::new("mock", "sys", "/tmp");
+    cfg.retry_base_delay = Duration::from_millis(1);
+    cfg.max_provider_retries = 3;
+
+    let (handle, mut rx) = AgentRuntime::spawn_new(
+        cfg,
+        base_deps(
+            Arc::clone(&corrupted_provider) as Arc<dyn ModelProvider>,
+            Arc::new(InMemoryStore::default()),
+            ToolRegistry::new(),
+            PolicyEngine::safe_defaults(),
+        ),
+    )
+    .await?;
+    handle.prompt("trigger corrupted stream").await?;
+    let events = drain_until_turn_done(&mut rx).await?;
+    assert!(matches!(
+        events.last(),
+        Some(AgentEvent::TurnCompleted {
+            stop_reason: StopReason::Failed,
+            ..
+        })
+    ));
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::StepRetry { .. }))
+    );
+    assert_eq!(corrupted_provider.recorded_requests().await.len(), 1);
+    handle.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn max_tokens_mixed_valid_and_dropped_tools_emits_dropped_event_and_respects_continuation_cap()
+-> TestResult {
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(EchoNamedTool {
+        name: "read_ok".to_owned(),
+        capability: CapabilityKind::FsRead,
+    }))?;
+
+    let mk_mixed = |idx: usize| -> TestResult<ScriptedResponse> {
+        let ok_id = ToolCallId::new(format!("ok_{idx}"))?;
+        let cut_id = ToolCallId::new(format!("cut_{idx}"))?;
+        Ok(ScriptedResponse::Events(vec![
+            Ok(ModelStreamEvent::ToolCallStart {
+                id: ok_id.clone(),
+                name: "read_ok".to_owned(),
+            }),
+            Ok(ModelStreamEvent::ToolCallArgsDelta {
+                id: ok_id.clone(),
+                delta: format!("{{\"i\":{idx}}}"),
+            }),
+            Ok(ModelStreamEvent::ToolCallEnd { id: ok_id }),
+            Ok(ModelStreamEvent::ToolCallStart {
+                id: cut_id.clone(),
+                name: "edit_file".to_owned(),
+            }),
+            Ok(ModelStreamEvent::ToolCallArgsDelta {
+                id: cut_id,
+                delta: "{\"path\":\"big.rs\",\"new_text\":\"trunc".to_owned(),
+            }),
+            Ok(ModelStreamEvent::Done {
+                stop_reason: StopReason::MaxTokens,
+            }),
+        ]))
+    };
+
+    // max_token_continuations = 1 -> 第 1 次混合截断继续，第 2 次超限后执行完合法工具即进入总结收敛，绝不死循环
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        mk_mixed(1)?,
+        mk_mixed(2)?,
+        text_reply("synthesized after truncation cap"),
+    ]));
+    let mut cfg = RuntimeConfig::new("mock", "sys", "/tmp");
+    cfg.max_token_continuations = 1;
+    cfg.synthesize_on_max_steps = true;
+
+    let (handle, mut rx) = AgentRuntime::spawn_new(
+        cfg,
+        base_deps(
+            Arc::clone(&provider) as Arc<dyn ModelProvider>,
+            Arc::new(InMemoryStore::default()),
+            reg,
+            PolicyEngine::safe_defaults(),
+        ),
+    )
+    .await?;
+    handle.prompt("mixed max tokens loop").await?;
+    let events = drain_until_turn_done(&mut rx).await?;
+
+    let dropped_ids: Vec<String> = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::ModelToolCallDropped { call_id, .. } => Some(call_id.as_str().to_owned()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(dropped_ids, vec!["cut_1".to_owned(), "cut_2".to_owned()]);
+    assert!(matches!(
+        events.last(),
+        Some(AgentEvent::TurnCompleted {
+            stop_reason: StopReason::MaxTokens,
+            ..
+        })
+    ));
+    assert_eq!(provider.recorded_requests().await.len(), 3);
+    handle.shutdown().await?;
+    Ok(())
+}
+
+struct HangingMidStreamProvider {
+    call_idx: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl ModelProvider for HangingMidStreamProvider {
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities::default()
+    }
+
+    async fn stream(
+        &self,
+        _request: ModelRequest,
+    ) -> Result<
+        medal_core::BoxStream<'static, Result<ModelStreamEvent, ProviderError>>,
+        ProviderError,
+    > {
+        use futures::StreamExt as _;
+
+        let idx = self
+            .call_idx
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if idx == 0 {
+            let s = futures::stream::once(async {
+                Ok(ModelStreamEvent::TextDelta("aborted half ".to_owned()))
+            })
+            .chain(futures::stream::pending());
+            Ok(Box::pin(s))
+        } else {
+            Ok(Box::pin(futures::stream::iter(vec![
+                Ok(ModelStreamEvent::TextDelta(
+                    "clean timeout synthesis".to_owned(),
+                )),
+                Ok(ModelStreamEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                }),
+            ])))
+        }
+    }
+}
+
+#[tokio::test]
+async fn mid_stream_turn_duration_timeout_emits_model_step_reset_before_synthesis() -> TestResult {
+    let provider = Arc::new(HangingMidStreamProvider {
+        call_idx: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let mut cfg = RuntimeConfig::new("mock", "sys", "/tmp");
+    cfg.max_turn_duration = Some(Duration::from_millis(50));
+    cfg.synthesize_on_max_steps = true;
+
+    let (handle, mut rx) = AgentRuntime::spawn_new(
+        cfg,
+        base_deps(
+            provider,
+            Arc::new(InMemoryStore::default()),
+            ToolRegistry::new(),
+            PolicyEngine::safe_defaults(),
+        ),
+    )
+    .await?;
+    handle.prompt("hang mid stream").await?;
+    let events = drain_until_turn_done(&mut rx).await?;
+
+    let reset_pos = events
+        .iter()
+        .position(|e| matches!(e, AgentEvent::ModelStepReset { .. }))
+        .expect("must emit ModelStepReset on mid-stream timeout");
+    let synth_pos = events
+        .iter()
+        .position(|e| matches!(e, AgentEvent::ModelTextDelta { delta, .. } if delta.contains("clean timeout synthesis")))
+        .expect("must emit synthesis text after reset");
+    assert!(
+        reset_pos < synth_pos,
+        "ModelStepReset must precede synthesis deltas"
+    );
+    assert!(matches!(
+        events.last(),
+        Some(AgentEvent::TurnCompleted {
+            stop_reason: StopReason::MaxSteps,
+            ..
+        })
+    ));
+    handle.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn empty_recovery_exhaustion_persists_valid_turn_and_caps_total_empty_recoveries()
+-> TestResult {
+    let store = Arc::new(InMemoryStore::default());
+    // 连续 3 次空回复：前 2 次恢复不落盘，第 3 次耗尽时落盘兜底文本（绝不静默丢失助手消息）
+    let empty = || {
+        ScriptedResponse::Events(vec![
+            Ok(ModelStreamEvent::TextDelta("   ".to_owned())),
+            Ok(ModelStreamEvent::Done {
+                stop_reason: StopReason::EndTurn,
+            }),
+        ])
+    };
+    let provider = Arc::new(ScriptedProvider::new(vec![empty(), empty(), empty()]));
+    let (handle, mut rx) = AgentRuntime::spawn_new(
+        RuntimeConfig::new("mock", "sys", "/tmp"),
+        base_deps(
+            Arc::clone(&provider) as Arc<dyn ModelProvider>,
+            Arc::clone(&store) as Arc<dyn SessionStore>,
+            ToolRegistry::new(),
+            PolicyEngine::safe_defaults(),
+        ),
+    )
+    .await?;
+
+    handle.prompt("hello").await?;
+    let events = drain_until_turn_done(&mut rx).await?;
+    assert!(matches!(
+        events.last(),
+        Some(AgentEvent::TurnCompleted {
+            stop_reason: StopReason::EndTurn,
+            ..
+        })
+    ));
+    assert_eq!(provider.recorded_requests().await.len(), 3);
+
+    let persisted_asst: Vec<_> = store
+        .entries(&handle.session_id())
+        .await
+        .into_iter()
+        .filter_map(|e| match e.payload {
+            EntryPayload::AssistantMessage { content, .. } => Some(content),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(persisted_asst.len(), 1);
+    assert!(format!("{:?}", persisted_asst[0]).contains("empty response"));
+    handle.shutdown().await?;
+    Ok(())
+}
+
+struct CountingMutTool {
+    executed: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Tool for CountingMutTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "counting_mut".to_owned(),
+            description: "mutating tool counting invocations".to_owned(),
+            input_schema: json!({}),
+            concurrency: ConcurrencySafety::MutatingSerial,
+            capability: CapabilityKind::FsWrite,
+        }
+    }
+
+    async fn execute(&self, _ctx: ToolContext, _input: Value) -> Result<ToolOutput, ToolError> {
+        self.executed.fetch_add(1, Ordering::SeqCst);
+        Ok(ToolOutput::text("mutated"))
+    }
+}
+
+struct DelayedToolCallProvider {
+    delay: Duration,
+    called: AtomicBool,
+}
+
+#[async_trait]
+impl ModelProvider for DelayedToolCallProvider {
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities::default()
+    }
+
+    async fn stream(
+        &self,
+        _request: ModelRequest,
+    ) -> Result<
+        medal_core::BoxStream<'static, Result<ModelStreamEvent, ProviderError>>,
+        ProviderError,
+    > {
+        use futures::StreamExt as _;
+
+        if self.called.swap(true, Ordering::SeqCst) {
+            Ok(Box::pin(futures::stream::iter(vec![
+                Ok(ModelStreamEvent::TextDelta("budget done".to_owned())),
+                Ok(ModelStreamEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                }),
+            ])))
+        } else {
+            let d = self.delay;
+            let call_id =
+                ToolCallId::new("late_mut").map_err(|e| ProviderError::InvalidRequest {
+                    message: e.to_string(),
+                })?;
+            let call_id_end = call_id.clone();
+            let s = futures::stream::once(async move {
+                tokio::time::sleep(d).await;
+                Ok(ModelStreamEvent::ToolCallStart {
+                    id: call_id,
+                    name: "counting_mut".to_owned(),
+                })
+            })
+            .chain(futures::stream::iter(vec![
+                Ok(ModelStreamEvent::ToolCallEnd { id: call_id_end }),
+                Ok(ModelStreamEvent::Done {
+                    stop_reason: StopReason::ToolUse,
+                }),
+            ]));
+            Ok(Box::pin(s))
+        }
+    }
+}
+
+#[tokio::test]
+async fn zero_remaining_tool_duration_never_executes_mutating_tool() -> TestResult {
+    let executed = Arc::new(AtomicUsize::new(0));
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(CountingMutTool {
+        executed: Arc::clone(&executed),
+    }))?;
+
+    let provider = Arc::new(DelayedToolCallProvider {
+        delay: Duration::from_millis(60),
+        called: AtomicBool::new(false),
+    });
+    let mut cfg = RuntimeConfig::new("mock", "sys", "/tmp");
+    cfg.max_turn_duration = Some(Duration::from_millis(40));
+    cfg.synthesize_on_max_steps = true;
+
+    let (handle, mut rx) = AgentRuntime::spawn_new(
+        cfg,
+        base_deps(
+            provider,
+            Arc::new(InMemoryStore::default()),
+            reg,
+            PolicyEngine::safe_defaults().with_mode(PolicyMode::BypassApprovals),
+        ),
+    )
+    .await?;
+    handle.prompt("do not mutate after deadline").await?;
+    let events = drain_until_turn_done(&mut rx).await?;
+
+    assert_eq!(
+        executed.load(Ordering::SeqCst),
+        0,
+        "mutating tool must never run once turn duration budget is exhausted"
+    );
+    assert!(matches!(
+        events.last(),
+        Some(AgentEvent::TurnCompleted {
+            stop_reason: StopReason::MaxSteps,
+            ..
+        })
+    ));
+    handle.shutdown().await?;
+    Ok(())
+}

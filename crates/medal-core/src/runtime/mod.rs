@@ -82,9 +82,15 @@ impl AgentRuntime {
             return Err(CoreError::State(StateError::EmptySession));
         }
 
-        // 先捕获调用方基础思考配置作为旧日志回退基线，避免被恢复后的活跃分支 thinking 覆盖。
+        // 先捕获调用方基础思考配置作为旧日志回退基线，避免被恢复后的活跃分支 thinking 覆盖；
+        // 当 use_saved_thinking 为 false（调用方显式锁定 --effort）时，initial_thinking 保持 caller_thinking，
+        // 防止后续 /fork 回退到根节点保存的旧思考配置。
         let caller_thinking = config.projection.thinking.clone();
-        let initial_thinking = state.initial_thinking().cloned().unwrap_or(caller_thinking);
+        let initial_thinking = if config.use_saved_thinking {
+            state.initial_thinking().cloned().unwrap_or(caller_thinking)
+        } else {
+            caller_thinking
+        };
 
         // 历史 PolicyModeChanged 只用于审计（CLI/控制面可按需将恢复的 PolicyMode 传入 deps.policy）。
         // 投影和压缩必须使用本次 Provider 绑定的模型。

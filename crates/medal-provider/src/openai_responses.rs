@@ -25,9 +25,9 @@ use serde_json::{Value, json};
 
 use crate::http::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_SSE_IDLE_TIMEOUT, HttpClientConfig, MAX_ERROR_BODY_BYTES,
-    build_http_client_for_url_with_config, classify_http_error, classify_stream_error,
-    drive_sse_stream_with_options, is_openai_official_base_url, join_text_blocks,
-    looks_like_context_overflow, map_reqwest_error, normalize_tool_use_input,
+    apply_safe_extra_headers, build_http_client_for_url_with_config, classify_http_error,
+    classify_stream_error, drive_sse_stream_with_options, is_openai_official_base_url,
+    join_text_blocks, looks_like_context_overflow, map_reqwest_error, normalize_tool_use_input,
     read_bounded_text_lossy, redact_headers_for_debug, redact_url_for_debug,
     render_tool_output_with_status, resolve_media_to_data_url,
 };
@@ -311,9 +311,7 @@ impl ModelProvider for OpenAiResponsesProvider {
         if let Some(org) = &self.config.organization {
             req_builder = req_builder.header("OpenAI-Organization", org);
         }
-        for (k, v) in &self.config.extra_headers {
-            req_builder = req_builder.header(k.as_str(), v.as_str());
-        }
+        req_builder = apply_safe_extra_headers(req_builder, &self.config.extra_headers);
 
         let response = req_builder
             .json(&body)
@@ -979,6 +977,10 @@ impl OpenAiResponsesSseParser {
     ) -> Result<Vec<ModelStreamEvent>, ProviderError> {
         let item = &payload["item"];
         let item_type = item["type"].as_str().unwrap_or("");
+        let item_incomplete = item
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s != "completed");
         let done_item_id = item["id"].as_str().filter(|s| !s.is_empty());
         let done_output_idx = payload["output_index"]
             .as_u64()
@@ -986,10 +988,10 @@ impl OpenAiResponsesSseParser {
         let done_call_id = item["call_id"]
             .as_str()
             .and_then(|cid| ToolCallId::new(cid).ok());
-        if let Some(pos) = self
-            .open_items
-            .iter()
-            .position(|entry| entry.matches(done_item_id, done_output_idx, done_call_id.as_ref()))
+        if !item_incomplete
+            && let Some(pos) = self.open_items.iter().position(|entry| {
+                entry.matches(done_item_id, done_output_idx, done_call_id.as_ref())
+            })
         {
             self.open_items.remove(pos);
         }
@@ -1000,8 +1002,10 @@ impl OpenAiResponsesSseParser {
             }
             "reasoning" => self.handle_reasoning_done(item),
             "message" => {
-                self.has_open_text = false;
-                self.saw_completed_non_reasoning_item = true;
+                if !item_incomplete {
+                    self.has_open_text = false;
+                    self.saw_completed_non_reasoning_item = true;
+                }
                 if let Some(parts) = item["content"].as_array()
                     && parts.iter().any(|p| p["type"].as_str() == Some("refusal"))
                 {
@@ -1010,15 +1014,16 @@ impl OpenAiResponsesSseParser {
                 Vec::new()
             }
             other => {
-                if !other.is_empty() {
+                if !other.is_empty() && !item_incomplete {
                     self.saw_completed_non_reasoning_item = true;
                 }
                 Vec::new()
             }
         };
 
-        // 绝不因单个 reasoning 项结束就进入 CompletableOnEof；仅当非推理输出项完成且零挂起项/文本时才允许 EOF 收尾。
-        if self.phase == ResponsesStreamPhase::Streaming
+        // 绝不因单个 reasoning 项或未完成项结束就进入 CompletableOnEof；仅当非推理输出项完成且零挂起项/文本时才允许 EOF 收尾。
+        if !item_incomplete
+            && self.phase == ResponsesStreamPhase::Streaming
             && item_type != "reasoning"
             && self.saw_completed_non_reasoning_item
             && !self.has_open_items_or_text()
@@ -1035,6 +1040,16 @@ impl OpenAiResponsesSseParser {
         done_output_idx: Option<usize>,
         done_call_id: Option<ToolCallId>,
     ) -> Result<Vec<ModelStreamEvent>, ProviderError> {
+        if item
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s != "completed")
+        {
+            // 未完成的 function_call（如 status == "incomplete"）保持挂起、不发射 ToolCallEnd，
+            // 也不进入 CompletableOnEof，让上层在 MaxTokens 时干净丢弃且早 EOF 不伪造 Done。
+            return Ok(Vec::new());
+        }
+
         self.note_tool_call();
         self.saw_completed_non_reasoning_item = true;
         let from_item = done_item_id.and_then(|id| self.calls_by_item_id.remove(id));
@@ -1754,8 +1769,9 @@ mod tests {
                 r#"{"delta":"halfway answer"}"#,
             )
             .unwrap();
-        assert!(
-            p1.finish_on_eof().is_empty(),
+        assert_eq!(
+            p1.finish_on_eof(),
+            [],
             "mid-text EOF after reasoning must not emit fake Done"
         );
 
@@ -1767,8 +1783,9 @@ mod tests {
                 r#"{"output_index":0,"item":{"id":"rs_1","type":"reasoning","encrypted_content":"enc_1"}}"#,
             )
             .unwrap();
-        assert!(
-            p2.finish_on_eof().is_empty(),
+        assert_eq!(
+            p2.finish_on_eof(),
+            [],
             "reasoning-only EOF must not emit fake Done"
         );
 
@@ -1789,9 +1806,77 @@ mod tests {
         let _ = p3
             .feed("response.output_text.delta", r#"{"delta":"trunc"}"#)
             .unwrap();
-        assert!(
-            p3.finish_on_eof().is_empty(),
+        assert_eq!(
+            p3.finish_on_eof(),
+            [],
             "EOF with open message item must not emit fake Done"
+        );
+    }
+
+    #[test]
+    fn responses_incomplete_function_call_omits_tool_call_end_and_does_not_complete_on_eof() {
+        let mut parser = OpenAiResponsesSseParser::default();
+        let mut events = Vec::new();
+        events.extend(
+            parser
+                .feed(
+                    "response.output_item.added",
+                    r#"{"output_index":0,"item":{"id":"fc_inc_1","type":"function_call","call_id":"call_inc_1","name":"write_file"}}"#,
+                )
+                .unwrap(),
+        );
+        events.extend(
+            parser
+                .feed(
+                    "response.function_call_arguments.delta",
+                    r#"{"item_id":"fc_inc_1","output_index":0,"delta":"{\"path\":\"a.rs\",\"content\":\"hel"}"#,
+                )
+                .unwrap(),
+        );
+        events.extend(
+            parser
+                .feed(
+                    "response.output_item.done",
+                    r#"{"output_index":0,"item":{"id":"fc_inc_1","type":"function_call","call_id":"call_inc_1","name":"write_file","arguments":"{\"path\":\"a.rs\",\"content\":\"hel","status":"incomplete"}}"#,
+                )
+                .unwrap(),
+        );
+
+        // 若在 response.incomplete 到达前发生 EOF，绝不伪造 Done { ToolUse }
+        assert_eq!(
+            parser.finish_on_eof(),
+            [],
+            "incomplete function_call item must not allow finish_on_eof to fabricate Done"
+        );
+
+        events.extend(
+            parser
+                .feed(
+                    "response.incomplete",
+                    r#"{"response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}"#,
+                )
+                .unwrap(),
+        );
+
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                ModelStreamEvent::ToolCallStart { id, name }
+                    if id.as_str() == "call_inc_1" && name == "write_file"
+            )),
+            "expected ToolCallStart: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, ModelStreamEvent::ToolCallEnd { .. })),
+            "incomplete function_call must not emit ToolCallEnd: {events:?}"
+        );
+        assert_eq!(
+            events.last(),
+            Some(&ModelStreamEvent::Done {
+                stop_reason: StopReason::MaxTokens
+            })
         );
     }
 

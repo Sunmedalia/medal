@@ -20,8 +20,8 @@ use crate::{build_session_meta_with_head, extract_title_from_blocks};
 pub(crate) const INDEX_FILE_NAME: &str = "index.json";
 /// 保护 `index.json` 跨进程读-改-写的独立锁文件（不以 `.jsonl` 结尾）。
 const INDEX_LOCK_FILE_NAME: &str = ".index.lock";
-/// Sidecar 索引格式版本号。
-const INDEX_SCHEMA_VERSION: u16 = 1;
+/// Sidecar 索引格式版本号（v2 新增 `provider` / `policy_mode` / `thinking_effort` 索引字段）。
+const INDEX_SCHEMA_VERSION: u16 = 2;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -419,11 +419,15 @@ fn apply_incremental_append(
 
     match &entry.payload {
         EntryPayload::ModelChanged {
-            current, provider, ..
+            previous,
+            current,
+            provider,
         } => {
             meta.model.clone_from(current);
             if provider.is_some() {
                 meta.provider.clone_from(provider);
+            } else if current != previous {
+                meta.provider = None;
             }
         }
         EntryPayload::PolicyModeChanged { current, .. } => {

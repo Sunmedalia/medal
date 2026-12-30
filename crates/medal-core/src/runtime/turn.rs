@@ -39,6 +39,7 @@ use super::stream::{ModelStepOutcome, StreamAccumulator};
 
 const MAX_PAUSE_TURNS: usize = 5;
 const MAX_EMPTY_RECOVERIES: usize = 2;
+const MAX_TOTAL_EMPTY_RECOVERIES: usize = 4;
 const COUNTDOWN_WARN_REMAINING_STEPS: usize = 3;
 
 // =============================================================================
@@ -159,12 +160,15 @@ impl TurnRunner {
         let mut step: usize = 0;
         let mut pause_turn_count: usize = 0;
         let mut token_continuations: usize = 0;
-        let mut empty_recoveries: usize = 0;
+        let mut consecutive_empty_recoveries: usize = 0;
+        let mut total_empty_recoveries: usize = 0;
         let mut todo_nudges: usize = 0;
         let mut pending_nudge: Option<String> = None;
         let mut doom_detector = DoomLoopDetector::new(
             self.config.doom_loop_warn_threshold,
             self.config.doom_loop_break_threshold,
+            self.config.no_progress_warn_threshold,
+            self.config.no_progress_break_threshold,
             self.config.max_consecutive_error_steps,
         );
 
@@ -211,6 +215,8 @@ impl TurnRunner {
             });
             let step_nudge = pending_nudge.take();
             let can_continue_max_tokens = token_continuations < self.config.max_token_continuations;
+            let can_recover_empty = consecutive_empty_recoveries < MAX_EMPTY_RECOVERIES
+                && total_empty_recoveries < MAX_TOTAL_EMPTY_RECOVERIES;
 
             let step_cancel = self.cancel.child_token();
             let step_result = self
@@ -220,6 +226,7 @@ impl TurnRunner {
                     countdown_reminder.as_deref(),
                     step_nudge.as_deref(),
                     can_continue_max_tokens,
+                    can_recover_empty,
                     &step_cancel,
                     remaining_duration,
                 )
@@ -228,6 +235,13 @@ impl TurnRunner {
             let (outcome, compaction_usage) = match step_result {
                 StepExecution::Completed(Ok(res)) => res,
                 StepExecution::TimedOut => {
+                    let _ = self
+                        .event_tx
+                        .send(AgentEvent::ModelStepReset {
+                            turn_id,
+                            reason: "turn duration limit reached mid-stream".to_owned(),
+                        })
+                        .await;
                     return self
                         .finish_with_budget_exhausted(
                             turn_id,
@@ -259,7 +273,7 @@ impl TurnRunner {
                     if !self.append_steered_messages(turn_id, steered).await {
                         return (total_usage, StopReason::Failed);
                     }
-                    empty_recoveries = 0;
+                    consecutive_empty_recoveries = 0;
                     step = step.saturating_add(1);
                     continue;
                 }
@@ -292,19 +306,22 @@ impl TurnRunner {
                     return (total_usage, StopReason::MaxTokens);
                 }
 
-                // 空回复或纯思考无正文回复：不落盘空助手消息，最多轻量引导恢复 2 次
+                // 空回复或纯思考无正文回复：在未达恢复上限时跳过落盘并引导恢复；耗尽后已落盘兜底文本且继续检查 todo 收口
                 if outcome.stop_reason == StopReason::EndTurn && !outcome.has_non_empty_text() {
-                    if empty_recoveries < MAX_EMPTY_RECOVERIES {
-                        empty_recoveries = empty_recoveries.saturating_add(1);
+                    if can_recover_empty {
+                        consecutive_empty_recoveries =
+                            consecutive_empty_recoveries.saturating_add(1);
+                        total_empty_recoveries = total_empty_recoveries.saturating_add(1);
+                        step = step.saturating_add(1);
                         push_nudge(
                             &mut pending_nudge,
                             "Your previous response contained no visible text or tool calls. Provide a clear answer to the user or invoke the next tool needed to complete the task.",
                         );
                         continue;
                     }
-                    return (total_usage, StopReason::EndTurn);
+                } else {
+                    consecutive_empty_recoveries = 0;
                 }
-                empty_recoveries = 0;
 
                 // 有界 Todo 收口提醒：若活跃任务清单仍有 Pending / InProgress 项，提醒模型完成验证或显式更新状态
                 if outcome.stop_reason == StopReason::EndTurn
@@ -320,7 +337,8 @@ impl TurnRunner {
                 return (total_usage, outcome.stop_reason);
             }
 
-            empty_recoveries = 0;
+            consecutive_empty_recoveries = 0;
+            let outcome_stop_reason = outcome.stop_reason;
             let executed_calls = outcome.tool_calls;
             let dropped_tools = outcome.dropped_truncated_tools;
 
@@ -384,6 +402,20 @@ impl TurnRunner {
             step = step.saturating_add(1);
 
             if !dropped_tools.is_empty() {
+                if outcome_stop_reason == StopReason::MaxTokens {
+                    token_continuations = token_continuations.saturating_add(1);
+                    if token_continuations > self.config.max_token_continuations {
+                        return self
+                            .finish_with_synthesis(
+                                turn_id,
+                                turn_start,
+                                total_usage,
+                                "Max-tokens tool-call truncation limit exhausted.",
+                                StopReason::MaxTokens,
+                            )
+                            .await;
+                    }
+                }
                 let drop_note = format!(
                     "Your previous response hit max_tokens and truncated the following incomplete tool call(s), which were dropped and NOT executed: {}. Review the completed tool results and retry those calls with smaller chunks if still needed.",
                     dropped_tools.join(", ")
@@ -414,6 +446,7 @@ impl TurnRunner {
         countdown_reminder: Option<&str>,
         step_nudge: Option<&str>,
         can_continue_max_tokens: bool,
+        allow_skip_empty: bool,
         step_cancel: &CancellationToken,
         remaining_duration: Option<Duration>,
     ) -> StepExecution {
@@ -423,6 +456,7 @@ impl TurnRunner {
             countdown_reminder,
             step_nudge,
             can_continue_max_tokens,
+            allow_skip_empty,
             step_cancel,
         );
         let Some(timeout) = remaining_duration else {
@@ -457,6 +491,16 @@ impl TurnRunner {
             return (outcomes, failure, false);
         };
 
+        // 剩余预算已归零时在同步路径立即取消令牌，杜绝定时器任务调度竞态放行越期写入工具
+        if timeout.is_zero() {
+            tool_cancel.cancel();
+            let (outcomes, failure) = self
+                .pipeline
+                .execute_batches(turn_id, calls, malformed_inputs, tool_cancel.clone())
+                .await;
+            return (outcomes, failure, true);
+        }
+
         let timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let timer_flag = Arc::clone(&timed_out);
         let timer_cancel = tool_cancel.clone();
@@ -479,16 +523,34 @@ impl TurnRunner {
         &self,
         turn_id: TurnId,
         turn_start: EntryId,
+        total_usage: TokenUsage,
+        reason: &str,
+    ) -> (TokenUsage, StopReason) {
+        self.finish_with_synthesis(
+            turn_id,
+            turn_start,
+            total_usage,
+            reason,
+            StopReason::MaxSteps,
+        )
+        .await
+    }
+
+    async fn finish_with_synthesis(
+        &self,
+        turn_id: TurnId,
+        turn_start: EntryId,
         mut total_usage: TokenUsage,
         reason: &str,
+        final_stop_reason: StopReason,
     ) -> (TokenUsage, StopReason) {
         if self.config.synthesize_on_max_steps && !self.cancel.is_cancelled() {
             let synth_usage = self
-                .run_max_steps_synthesis(turn_id, turn_start, reason)
+                .run_max_steps_synthesis(turn_id, turn_start, reason, final_stop_reason)
                 .await;
             total_usage.accumulate(&synth_usage);
         }
-        (total_usage, StopReason::MaxSteps)
+        (total_usage, final_stop_reason)
     }
 
     async fn run_max_steps_synthesis(
@@ -496,6 +558,7 @@ impl TurnRunner {
         turn_id: TurnId,
         turn_start: EntryId,
         reason: &str,
+        final_stop_reason: StopReason,
     ) -> TokenUsage {
         let synthesis_prompt = format!(
             "[System notice: {reason} Do not call any tools. Synthesize everything you observed into a concise, concrete final report citing file paths, findings, and any remaining gaps.]"
@@ -557,7 +620,7 @@ impl TurnRunner {
                             turn_id,
                             content: safe_blocks,
                             usage: outcome.usage,
-                            stop_reason: StopReason::MaxSteps,
+                            stop_reason: final_stop_reason,
                         })
                         .await;
                 } else {
@@ -565,7 +628,7 @@ impl TurnRunner {
                         "[Turn stopped: {reason} Final synthesis produced no summary text; review the tool outputs above.]"
                     );
                     let _ = self
-                        .emit_and_persist_notice(turn_id, &fallback, StopReason::MaxSteps)
+                        .emit_and_persist_notice(turn_id, &fallback, final_stop_reason)
                         .await;
                 }
                 total
@@ -576,7 +639,7 @@ impl TurnRunner {
                     "[Turn stopped: {reason} Final synthesis could not complete ({err}); review the partial progress above.]"
                 );
                 let _ = self
-                    .emit_and_persist_notice(turn_id, &fallback, StopReason::MaxSteps)
+                    .emit_and_persist_notice(turn_id, &fallback, final_stop_reason)
                     .await;
                 TokenUsage::default()
             }
@@ -672,6 +735,7 @@ impl TurnRunner {
     }
 
     #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_arguments, reason = "internal step execution")]
     async fn run_single_step(
         &self,
         turn_id: TurnId,
@@ -679,6 +743,7 @@ impl TurnRunner {
         countdown_reminder: Option<&str>,
         step_nudge: Option<&str>,
         can_continue_max_tokens: bool,
+        allow_skip_empty: bool,
         step_cancel: &CancellationToken,
     ) -> Result<(ModelStepOutcome, TokenUsage), CoreError> {
         let mut compaction_usage = TokenUsage::default();
@@ -740,20 +805,34 @@ impl TurnRunner {
             .await?;
         compaction_usage.accumulate(&overflow_usage);
 
-        // 空/纯思考 EndTurn 回复，以及尚可自动续写且无正文文本的 MaxTokens 截断回复，均不落盘空/纯思考 AssistantMessage
-        let skip_empty_end_turn = outcome.tool_calls.is_empty()
+        // 仅在仍允许空回复恢复时跳过空/纯思考 EndTurn 落盘；恢复次数耗尽时必须落盘有效文本，
+        // 避免会话 DAG 丢失本轮助手节点或绕过后续 Todo 收口检查。
+        let is_empty_end_turn = outcome.tool_calls.is_empty()
             && outcome.stop_reason == StopReason::EndTurn
             && !outcome.has_non_empty_text();
+        let skip_empty_end_turn = allow_skip_empty && is_empty_end_turn;
         let skip_empty_continuation = outcome.tool_calls.is_empty()
             && outcome.stop_reason == StopReason::MaxTokens
             && !outcome.has_non_empty_text()
             && can_continue_max_tokens;
 
         if !skip_empty_end_turn && !skip_empty_continuation {
+            let mut content = outcome.assistant_blocks.clone();
+            if is_empty_end_turn {
+                let notice = "[Model returned an empty response]";
+                let _ = self
+                    .event_tx
+                    .send(AgentEvent::ModelTextDelta {
+                        turn_id,
+                        delta: notice.to_owned(),
+                    })
+                    .await;
+                content.push(ContentBlock::text(notice));
+            }
             self.journal
                 .append_payload(EntryPayload::AssistantMessage {
                     turn_id,
-                    content: outcome.assistant_blocks.clone(),
+                    content,
                     usage: outcome.usage,
                     stop_reason: outcome.stop_reason,
                 })
@@ -1020,7 +1099,7 @@ impl TurnRunner {
                 () = step_cancel.cancelled() => return Err((CoreError::Cancelled, acc.emitted_any_delta)),
                 maybe_item = stream.next() => {
                     match maybe_item {
-                        None => return Err((CoreError::Provider(ProviderError::StreamCorrupted {
+                        None => return Err((CoreError::Provider(ProviderError::StreamInterrupted {
                             message: "stream ended before Done".to_owned(),
                         }), acc.emitted_any_delta)),
                         Some(Err(err)) => return Err((CoreError::Provider(err), acc.emitted_any_delta)),
@@ -1028,8 +1107,19 @@ impl TurnRunner {
                             if !acc.tool_map.is_empty() {
                                 if stop_reason == StopReason::MaxTokens {
                                     // 输出触及 max_tokens 截断：丢弃未闭合或 JSON 不完整的工具调用，
-                                    // 保留完整文本/思考与已完整闭合的工具调用，避免直接杀掉整个 Turn。
-                                    let dropped_tools = acc.drop_incomplete_tool_calls();
+                                    // 通知观测面移除对应占位，并保留完整文本/思考与已完整闭合的工具调用。
+                                    let dropped_pairs = acc.drop_incomplete_tool_calls();
+                                    let mut dropped_tools = Vec::with_capacity(dropped_pairs.len());
+                                    for (call_id, label) in dropped_pairs {
+                                        let _ = self
+                                            .event_tx
+                                            .send(AgentEvent::ModelToolCallDropped {
+                                                turn_id,
+                                                call_id,
+                                            })
+                                            .await;
+                                        dropped_tools.push(label);
+                                    }
                                     if !dropped_tools.is_empty() {
                                         tracing::warn!(
                                             dropped = ?dropped_tools,
@@ -1165,8 +1255,12 @@ impl TurnRunner {
         };
 
         let cached_prefix = if allow_cache_warm && self.config.projection.enable_prompt_cache {
-            self.build_compaction_cache_prefix(&plan.entries_to_compact, plan.prune_up_to)
-                .await
+            self.build_compaction_cache_prefix(
+                &plan.entries_to_compact,
+                plan.prune_up_to,
+                &plan.pre_checkpoint_todos,
+            )
+            .await
         } else {
             None
         };
@@ -1227,8 +1321,9 @@ impl TurnRunner {
         &self,
         entries: &[SessionEntry],
         prune_up_to: Option<EntryId>,
+        pre_checkpoint_todos: &[medal_protocol::TodoItem],
     ) -> Option<CompactionCachePrefix> {
-        let messages = project_messages_slice(entries, prune_up_to);
+        let messages = project_messages_slice(entries, prune_up_to, pre_checkpoint_todos);
         if messages.is_empty() {
             return None;
         }
@@ -1387,5 +1482,174 @@ fn apply_step_reminders(
             request.messages.push(Message::new(Role::User, vec![block]));
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use medal_protocol::{
+        CapabilityKind, ConcurrencySafety, SessionId, ToolCall, ToolCallId, ToolSpec,
+    };
+    use serde_json::{Value, json};
+    use tokio::sync::watch;
+
+    use super::*;
+    use crate::context::HeuristicTokenEstimator;
+    use crate::error::{SandboxError, StoreError, ToolError};
+    use crate::pipeline::{ApprovalBroker, MalformedInputMap};
+    use crate::policy::PolicyEngine;
+    use crate::ports::{
+        CommandOutput, CommandSpec, ExecutionSandbox, PathAccess, ProviderCapabilities,
+        SessionStore, Tool, ToolContext, ToolOutput, UserQuestionBroker,
+    };
+    use crate::state::SessionState;
+    use crate::tool::ToolRegistry;
+
+    struct NoopStore;
+    #[async_trait]
+    impl SessionStore for NoopStore {
+        async fn append(&self, _: &SessionId, _: &SessionEntry) -> Result<(), StoreError> {
+            Ok(())
+        }
+        async fn load_entries(&self, id: &SessionId) -> Result<Vec<SessionEntry>, StoreError> {
+            Err(StoreError::SessionNotFound(*id))
+        }
+        async fn list_sessions(&self) -> Result<Vec<medal_protocol::SessionMeta>, StoreError> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct NoopSandbox;
+    #[async_trait]
+    impl ExecutionSandbox for NoopSandbox {
+        fn validate_path(
+            &self,
+            path: &std::path::Path,
+            _: PathAccess,
+        ) -> Result<PathBuf, SandboxError> {
+            Ok(path.to_path_buf())
+        }
+        async fn exec(
+            &self,
+            _: CommandSpec,
+            _: CancellationToken,
+        ) -> Result<CommandOutput, SandboxError> {
+            Ok(CommandOutput {
+                exit_code: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+                timed_out: false,
+            })
+        }
+    }
+
+    struct DummyProvider;
+    #[async_trait]
+    impl ModelProvider for DummyProvider {
+        fn capabilities(&self) -> ProviderCapabilities {
+            ProviderCapabilities::default()
+        }
+        async fn stream(
+            &self,
+            _: ModelRequest,
+        ) -> Result<
+            crate::ports::BoxStream<'static, Result<ModelStreamEvent, ProviderError>>,
+            ProviderError,
+        > {
+            Ok(Box::pin(futures::stream::empty()))
+        }
+    }
+
+    struct MutCounterTool(Arc<AtomicUsize>);
+    #[async_trait]
+    impl Tool for MutCounterTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "mut_counter".to_owned(),
+                description: "counts executions".to_owned(),
+                input_schema: json!({}),
+                concurrency: ConcurrencySafety::MutatingSerial,
+                capability: CapabilityKind::FsWrite,
+            }
+        }
+        async fn execute(&self, _: ToolContext, _: Value) -> Result<ToolOutput, ToolError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolOutput::text("ran"))
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_batches_bounded_short_circuits_synchronously_on_zero_duration() {
+        let executed = Arc::new(AtomicUsize::new(0));
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(MutCounterTool(Arc::clone(&executed))))
+            .unwrap();
+        let (event_tx, _event_rx) = mpsc::channel(16);
+        let (rev_tx, _rev_rx) = watch::channel(0_u64);
+        let sid = SessionId::new();
+        let runner = TurnRunner {
+            config: RuntimeConfig::default(),
+            provider: Arc::new(DummyProvider),
+            compactor: Arc::new(DeterministicCompactor),
+            estimator: Arc::new(HeuristicTokenEstimator),
+            journal: SessionJournal::new(SessionState::new(sid), Arc::new(NoopStore)),
+            pipeline: ToolPipeline {
+                session_id: sid,
+                workspace_root: PathBuf::from("/tmp"),
+                is_subagent: false,
+                allow_user_questions: false,
+                sandbox_enabled: true,
+                default_tool_timeout: Duration::from_secs(5),
+                truncation: crate::truncation::TruncationConfig::default(),
+                max_batch_inline_bytes: 96 * 1024,
+                registry: Arc::new(reg),
+                sandbox: Arc::new(NoopSandbox),
+                policy: Arc::new(RwLock::new(
+                    PolicyEngine::safe_defaults()
+                        .with_mode(medal_protocol::PolicyMode::BypassApprovals),
+                )),
+                policy_revision: Arc::new(rev_tx),
+                hooks: Arc::new(Vec::new()),
+                approvals: ApprovalBroker::new(),
+                questions: UserQuestionBroker::new(),
+                event_tx: event_tx.clone(),
+            },
+            thinking: Arc::new(RwLock::new(ThinkingConfig::default())),
+            usage_anchor_after: Arc::new(RwLock::new(None)),
+            hooks: Arc::new(Vec::new()),
+            steer_queue: Arc::new(Mutex::new(VecDeque::new())),
+            event_tx,
+            cancel: CancellationToken::new(),
+        };
+
+        let tool_cancel = CancellationToken::new();
+        let calls = vec![ToolCall {
+            id: ToolCallId::new("c_zero").unwrap(),
+            name: "mut_counter".to_owned(),
+            input: json!({}),
+        }];
+        let (outcomes, failure, timed_out) = runner
+            .execute_batches_bounded(
+                TurnId::new(),
+                calls,
+                &MalformedInputMap::new(),
+                &tool_cancel,
+                Some(Duration::ZERO),
+            )
+            .await;
+
+        assert!(timed_out);
+        assert!(tool_cancel.is_cancelled());
+        assert!(matches!(failure, Some(CoreError::Cancelled)));
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(
+            executed.load(Ordering::SeqCst),
+            0,
+            "Duration::ZERO must cancel synchronously before any tool executes"
+        );
     }
 }

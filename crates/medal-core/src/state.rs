@@ -264,11 +264,15 @@ impl SessionState {
                 }
             }
             EntryPayload::ModelChanged {
-                current, provider, ..
+                previous,
+                current,
+                provider,
             } => {
                 self.model = Some(current.clone());
                 if provider.is_some() {
                     self.provider.clone_from(provider);
+                } else if current != previous {
+                    self.provider = None;
                 }
             }
             EntryPayload::PolicyModeChanged { current, .. } => {
@@ -808,5 +812,48 @@ mod tests {
         assert_eq!(state.provider(), Some("anthropic"));
         assert_eq!(state.policy_mode(), Some(PolicyMode::Standard));
         assert_eq!(state.thinking(), Some(&init_thinking));
+    }
+
+    #[test]
+    fn model_changed_without_provider_clears_stale_provider_when_model_differs() {
+        let mut state = SessionState::new(SessionId::new());
+        let root = mk_entry(
+            None,
+            100,
+            EntryPayload::SessionCreated {
+                model: "claude-sonnet-5-6".to_owned(),
+                provider: Some("anthropic".to_owned()),
+                system_prompt: "sys".to_owned(),
+                workspace_root: None,
+                thinking: None,
+                policy_mode: None,
+            },
+        );
+        let same_model = mk_entry(
+            Some(root.id),
+            200,
+            EntryPayload::ModelChanged {
+                previous: "claude-sonnet-5-6".to_owned(),
+                current: "claude-sonnet-5-6".to_owned(),
+                provider: None,
+            },
+        );
+        let diff_model = mk_entry(
+            Some(same_model.id),
+            300,
+            EntryPayload::ModelChanged {
+                previous: "claude-sonnet-5-6".to_owned(),
+                current: "gpt-6.3-astra".to_owned(),
+                provider: None,
+            },
+        );
+
+        state.apply(root).unwrap();
+        assert_eq!(state.provider(), Some("anthropic"));
+        state.apply(same_model).unwrap();
+        assert_eq!(state.provider(), Some("anthropic"));
+        state.apply(diff_model).unwrap();
+        assert_eq!(state.model(), Some("gpt-6.3-astra"));
+        assert_eq!(state.provider(), None);
     }
 }

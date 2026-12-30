@@ -8,6 +8,7 @@ use serde_json::Value;
 use crate::overlay_question::{PendingUserQuestion, UserQuestionOverlayState};
 use crate::popup::{ActiveOverlay, ApprovalOverlayState, PendingApproval};
 use crate::transcript::{TranscriptEntry, format_tool_header, render_entry_compact_with_opts};
+use crate::wrap::truncate_line_to_width;
 
 use super::events::TuiAction;
 use super::turn::{ActiveToolState, StreamingToolCallState, TurnRuntimeState};
@@ -41,7 +42,11 @@ impl TuiState {
                 reason,
                 delay_ms,
                 ..
-            } => self.on_step_retry(attempt, max_attempts, &reason, delay_ms),
+            } => self.on_step_retry(attempt, max_attempts, &reason, delay_ms, width),
+            AgentEvent::ModelStepReset { reason, .. } => self.on_model_step_reset(&reason, width),
+            AgentEvent::ModelToolCallDropped { call_id, .. } => {
+                self.on_model_tool_call_dropped(&call_id);
+            }
             AgentEvent::ModelThinkingDelta { delta, .. } => {
                 self.turn.retry_status = None;
                 if self.turn.thinking_started_tick.is_none() {
@@ -140,22 +145,91 @@ impl TuiState {
             started_ms: self.elapsed_ms,
             ..TurnRuntimeState::default()
         };
+        self.commit_step_watermark();
     }
 
-    fn on_step_retry(&mut self, attempt: u32, max_attempts: u32, reason: &str, delay_ms: u64) {
-        // 丢弃本失败推理步尚未落盘的临时缓冲，避免重试时出现重复或错乱拼接
+    fn commit_step_watermark(&mut self) {
+        self.turn.step_transcript_watermark = self.transcript.entries().len();
+        self.turn.step_text_bytes_watermark = self.turn.text_bytes;
+        self.turn.step_thinking_bytes_watermark = self.turn.thinking_bytes;
+        self.turn.step_scrollback_flushed = false;
+        self.turn.step_pending_scrollback_watermark = self.pending_scrollback.len();
+    }
+
+    fn rollback_uncommitted_step(&mut self, inline_divider: Option<String>, width: u16) {
+        // 丢弃本未提交推理步尚未落盘的临时缓冲，回滚幽灵思考条目、字节计数与未消费 Scrollback 行
         self.turn.thinking_buf.clear();
         self.turn.thinking_started_tick = None;
         self.turn.thinking_started_ms = None;
         self.turn.streaming_tool_calls.clear();
         self.turn.markdown.clear();
         self.pending_md_flush_width = None;
-        self.fullscreen.invalidate_streaming_cache();
+        self.turn.text_bytes = self.turn.step_text_bytes_watermark;
+        self.turn.thinking_bytes = self.turn.step_thinking_bytes_watermark;
+
+        let target_len = self.turn.step_transcript_watermark;
+        if self.transcript.truncate(target_len) {
+            self.transcript_generation = self.transcript_generation.wrapping_add(1);
+            let new_len = self.transcript.entries().len();
+            self.fullscreen
+                .expanded_entries
+                .retain(|&idx, _| idx < new_len);
+            self.fullscreen.inline_synced_entries =
+                self.fullscreen.inline_synced_entries.min(new_len);
+            if let Some(ActiveOverlay::ToolInspector(insp)) = &self.overlay
+                && insp.entry_idx >= new_len
+            {
+                self.overlay = None;
+            }
+            self.fullscreen.invalidate_rendered_lines();
+        } else {
+            self.fullscreen.invalidate_streaming_cache();
+        }
+
+        self.pending_scrollback
+            .truncate(self.turn.step_pending_scrollback_watermark);
+        if self.turn.step_scrollback_flushed && self.emits_inline_scrollback() {
+            if let Some(notice) = inline_divider {
+                let line = truncate_line_to_width(
+                    &ratatui::text::Line::from(ratatui::text::Span::styled(notice, self.theme.dim)),
+                    width.max(12),
+                );
+                self.pending_scrollback.push(line);
+            }
+            self.turn.step_scrollback_flushed = false;
+            self.turn.step_pending_scrollback_watermark = self.pending_scrollback.len();
+        }
+    }
+
+    fn on_step_retry(
+        &mut self,
+        attempt: u32,
+        max_attempts: u32,
+        reason: &str,
+        delay_ms: u64,
+        width: u16,
+    ) {
+        let divider = format!(
+            "  ↻ retrying step ({attempt}/{max_attempts}) — previous partial output discarded"
+        );
+        self.rollback_uncommitted_step(Some(divider), width);
         let tenths = delay_ms / 100;
         let secs = format!("{}.{}", tenths / 10, tenths % 10);
         self.turn.retry_status = Some(format!(
             "↻ Retrying step ({attempt}/{max_attempts}) in {secs}s: {reason}"
         ));
+    }
+
+    fn on_model_step_reset(&mut self, reason: &str, width: u16) {
+        let divider = format!("  ↻ step reset ({reason}) — previous partial output discarded");
+        self.rollback_uncommitted_step(Some(divider), width);
+        self.turn.retry_status = None;
+    }
+
+    fn on_model_tool_call_dropped(&mut self, call_id: &ToolCallId) {
+        let cid = call_id.to_string();
+        self.turn.streaming_tool_calls.retain(|c| c.call_id != cid);
+        self.fullscreen.expanded_live_tools.remove(call_id);
     }
 
     fn on_model_tool_call_delta(
@@ -207,6 +281,7 @@ impl TuiState {
     ) {
         self.flush_pending_thinking(width);
         self.flush_pending_markdown(width);
+        self.commit_step_watermark();
         let cid = call_id.to_string();
         self.turn.streaming_tool_calls.retain(|c| c.call_id != cid);
         let header = format_tool_header(&tool_name, input.as_ref());
@@ -262,6 +337,7 @@ impl TuiState {
     ) {
         self.flush_pending_thinking(width);
         self.flush_pending_markdown(width);
+        self.commit_step_watermark();
         let cid = call_id.to_string();
         self.turn.streaming_tool_calls.retain(|c| c.call_id != cid);
         let req = PendingApproval {
@@ -302,6 +378,7 @@ impl TuiState {
     ) {
         self.flush_pending_thinking(width);
         self.flush_pending_markdown(width);
+        self.commit_step_watermark();
         let cid = call_id.to_string();
         self.turn.streaming_tool_calls.retain(|c| c.call_id != cid);
         let pending = PendingUserQuestion {
@@ -366,6 +443,7 @@ impl TuiState {
             },
             width,
         );
+        self.commit_step_watermark();
     }
 
     fn on_turn_completed(

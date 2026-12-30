@@ -222,8 +222,12 @@ async fn dispatch_overlay_or_session_action(
         TuiAction::OpenExternalEditor { initial_text } => {
             handle_open_external_editor(&initial_text, ctx).await?;
         }
-        TuiAction::LoadSpillFile { entry_idx, path } => {
-            handle_load_spill_file(entry_idx, path, ctx);
+        TuiAction::LoadSpillFile {
+            entry_idx,
+            spill_path,
+            transcript_generation,
+        } => {
+            handle_load_spill_file(entry_idx, spill_path, transcript_generation, ctx);
         }
         _ => {}
     }
@@ -252,7 +256,13 @@ pub(crate) fn read_confined_spill_file(
 
     let file = std::fs::File::open(&canonical_target)
         .map_err(|err| format!("failed to open spill file: {err}"))?;
-    let total_bytes = file.metadata().ok().map(|m| m.len());
+    let metadata = file
+        .metadata()
+        .map_err(|err| format!("failed to inspect spill file metadata: {err}"))?;
+    if !metadata.is_file() {
+        return Err("access denied: spill path is not a regular file".to_owned());
+    }
+    let total_bytes = Some(metadata.len());
     let mut buf = Vec::new();
     let max_plus_one = u64::try_from(MAX_SPILL_READ_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
     file.take(max_plus_one)
@@ -277,17 +287,28 @@ pub(crate) fn read_confined_spill_file(
     Ok(text)
 }
 
-fn handle_load_spill_file(entry_idx: usize, path: String, ctx: &BridgeCtx) {
+fn handle_load_spill_file(
+    entry_idx: usize,
+    spill_path: String,
+    transcript_generation: u64,
+    ctx: &BridgeCtx,
+) {
     let spill_dir = ctx.ctrl.wired.spill_dir().map(Path::to_path_buf);
     let tx = ctx.bg_tx.clone();
     tokio::spawn(async move {
-        let content = tokio::task::spawn_blocking(move || {
-            read_confined_spill_file(spill_dir.as_deref(), &path)
+        let path_for_read = spill_path.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            read_confined_spill_file(spill_dir.as_deref(), &path_for_read)
         })
         .await
         .unwrap_or_else(|err| Err(format!("spill reader task failed: {err}")));
         let _ = tx
-            .send(tui_ops::BackgroundResult::SpillFileLoaded { entry_idx, content })
+            .send(tui_ops::BackgroundResult::SpillFileLoaded {
+                entry_idx,
+                spill_path,
+                transcript_generation,
+                result,
+            })
             .await;
     });
 }

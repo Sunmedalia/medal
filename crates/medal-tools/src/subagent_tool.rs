@@ -17,6 +17,8 @@ use serde_json::Value;
 /// 外层 `ToolPipeline` 的保底看门狗上限（24 小时）；子代理自身的实际墙钟限时由
 /// [`SubagentSpec::timeout`] 与 [`SubagentSpawner::default_timeout`] 精确执行并支持超时总结。
 const SUBAGENT_PIPELINE_WATCHDOG_SECS: u64 = 86_400;
+/// 当操作员显式允许无限制默认超时时，单次模型请求可指定的最大正数超时上限（24 小时）。
+const MAX_SUBAGENT_TIMEOUT_SECS: u64 = SUBAGENT_PIPELINE_WATCHDOG_SECS;
 
 /// Strongly-typed arguments for `spawn_subagent`.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -41,7 +43,7 @@ pub struct SpawnSubagentArgs {
     /// Optional maximum reasoning steps for the child agent (default: unlimited; `0` also means unlimited).
     #[serde(default)]
     pub max_steps: Option<usize>,
-    /// Optional wall-clock timeout in seconds (`None` = spawner default 600s, `0` = unlimited).
+    /// Optional wall-clock timeout in seconds (defaults to operator cap, cannot exceed or disable an operator-configured timeout).
     #[serde(default)]
     pub timeout_secs: Option<u64>,
 }
@@ -128,7 +130,7 @@ impl TypedTool for SpawnSubagentTool {
             .map(|list| list.into_iter().collect::<BTreeSet<String>>());
         let max_steps = normalize_max_steps(args.max_steps);
         let (default_timeout, timeout) =
-            resolve_timeout_fields(self.spawner.default_timeout, args.timeout_secs);
+            resolve_timeout_fields(self.spawner.default_timeout, args.timeout_secs)?;
         let spawner = self.spawner.clone().with_default_timeout(default_timeout);
 
         let system_prompt = args.system_prompt.unwrap_or_else(|| {
@@ -168,18 +170,33 @@ fn normalize_max_steps(raw: Option<usize>) -> Option<usize> {
     raw.filter(|&steps| steps > 0)
 }
 
-/// 将 `timeout_secs` 映射为 `(子派生器 default_timeout, SubagentSpec::timeout)`：
-/// - `None`：继承 `spawner.default_timeout`（默认 600s）；
-/// - `Some(0)`：显式禁用超时上限（清除派生器 `default_timeout` 并传入 `None`，避免 `Duration::ZERO` 触发立即超时）；
-/// - `Some(n)`：显式覆盖为 `Duration::from_secs(n)`。
+/// 将模型传入的 `timeout_secs` 映射为 `(子派生器 default_timeout, SubagentSpec::timeout)`：
+/// - 当操作员配置了 `default_timeout = Some(cap)`（非零）时，`cap` 为硬天花板：
+///   - `None`：继承 `Some(cap)`；
+///   - `Some(0)`：拒绝（模型绝不能通过 `timeout_secs = 0` 禁用操作员配置的超时上限）；
+///   - `Some(n)`：钳位至 `Duration::from_secs(n).min(cap)`，防止通过 `86400` 等超大值绕过上限。
+/// - 当操作员显式选择无限超时（`default_timeout = None`）时：
+///   - `None` / `Some(0)`：无超时上限；
+///   - `Some(n)`：允许指定正数超时（上限 `MAX_SUBAGENT_TIMEOUT_SECS`）。
 fn resolve_timeout_fields(
     default_timeout: Option<Duration>,
     raw_secs: Option<u64>,
-) -> (Option<Duration>, Option<Duration>) {
-    match raw_secs {
-        None => (default_timeout, None),
-        Some(0) => (None, None),
-        Some(secs) => (default_timeout, Some(Duration::from_secs(secs))),
+) -> Result<(Option<Duration>, Option<Duration>), ToolError> {
+    let operator_cap = default_timeout.filter(|d| !d.is_zero());
+    match (operator_cap, raw_secs) {
+        (Some(cap), None) => Ok((Some(cap), None)),
+        (Some(_), Some(0)) => Err(ToolError::InvalidInput {
+            message: "cannot disable operator-configured subagent timeout with timeout_secs=0; omit timeout_secs to use the configured limit or specify a positive duration within the limit".to_owned(),
+        }),
+        (Some(cap), Some(secs)) => {
+            let clamped = Duration::from_secs(secs.min(MAX_SUBAGENT_TIMEOUT_SECS)).min(cap);
+            Ok((Some(cap), Some(clamped)))
+        }
+        (None, None | Some(0)) => Ok((None, None)),
+        (None, Some(secs)) => Ok((
+            None,
+            Some(Duration::from_secs(secs.min(MAX_SUBAGENT_TIMEOUT_SECS))),
+        )),
     }
 }
 
@@ -255,20 +272,43 @@ mod tests {
     }
 
     #[test]
-    fn normalize_max_steps_and_timeout_handle_none_zero_and_positive_values() {
+    fn normalize_max_steps_and_timeout_enforce_operator_cap() {
         assert_eq!(normalize_max_steps(None), None);
         assert_eq!(normalize_max_steps(Some(0)), None);
         assert_eq!(normalize_max_steps(Some(15)), Some(15));
 
-        let default_600 = Some(Duration::from_secs(600));
+        let operator_600 = Some(Duration::from_secs(600));
+        // 省略 timeout_secs -> 继承操作员上限
         assert_eq!(
-            resolve_timeout_fields(default_600, None),
-            (default_600, None)
+            resolve_timeout_fields(operator_600, None).unwrap(),
+            (operator_600, None)
         );
-        assert_eq!(resolve_timeout_fields(default_600, Some(0)), (None, None));
+        // 缩短超时 -> 允许
         assert_eq!(
-            resolve_timeout_fields(default_600, Some(120)),
-            (default_600, Some(Duration::from_secs(120)))
+            resolve_timeout_fields(operator_600, Some(120)).unwrap(),
+            (operator_600, Some(Duration::from_secs(120)))
+        );
+        // 试图通过 86400 放大超时 -> 钳位到操作员上限 600s
+        assert_eq!(
+            resolve_timeout_fields(operator_600, Some(86_400)).unwrap(),
+            (operator_600, Some(Duration::from_secs(600)))
+        );
+        // 试图通过 timeout_secs=0 禁用操作员超时 -> 必须拒绝
+        assert!(matches!(
+            resolve_timeout_fields(operator_600, Some(0)),
+            Err(ToolError::InvalidInput { .. })
+        ));
+
+        // 当操作员显式配置 default_timeout=None（无上限）时，允许 0 与正数（受 24h 上限保护）
+        assert_eq!(resolve_timeout_fields(None, None).unwrap(), (None, None));
+        assert_eq!(resolve_timeout_fields(None, Some(0)).unwrap(), (None, None));
+        assert_eq!(
+            resolve_timeout_fields(None, Some(300)).unwrap(),
+            (None, Some(Duration::from_secs(300)))
+        );
+        assert_eq!(
+            resolve_timeout_fields(None, Some(999_999)).unwrap(),
+            (None, Some(Duration::from_secs(MAX_SUBAGENT_TIMEOUT_SECS)))
         );
     }
 }

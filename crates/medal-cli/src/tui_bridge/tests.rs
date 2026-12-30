@@ -250,6 +250,16 @@ fn read_confined_spill_file_enforces_directory_boundary_and_2mib_cap() {
         assert!(err_link.contains("access denied"));
     }
 
+    // Reject directory inside spill_dir (must be a regular file)
+    let sub_dir = spill.path().join("subdir");
+    std::fs::create_dir(&sub_dir).unwrap();
+    let err_dir =
+        read_confined_spill_file(Some(spill.path()), sub_dir.to_str().unwrap()).unwrap_err();
+    assert!(
+        err_dir.contains("access denied"),
+        "expected access denied for directory, got: {err_dir}"
+    );
+
     // Reject when spill_dir is None
     assert!(read_confined_spill_file(None, allowed_file.to_str().unwrap()).is_err());
 

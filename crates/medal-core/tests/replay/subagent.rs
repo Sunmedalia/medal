@@ -49,13 +49,19 @@ fn build_spawner(
         default_tool_timeout: Duration::from_secs(5),
         default_timeout: Some(medal_core::subagent::DEFAULT_SUBAGENT_TIMEOUT),
         truncation: TruncationConfig::default(),
+        max_batch_inline_bytes: 96 * 1024,
         sandbox_enabled: false,
         max_provider_retries: 5,
         retry_base_delay: Duration::from_millis(500),
         max_retry_delay: Duration::from_secs(120),
+        max_token_continuations: 3,
+        max_todo_closure_nudges: 2,
         doom_loop_warn_threshold: 3,
         doom_loop_break_threshold: 5,
+        no_progress_warn_threshold: 6,
+        no_progress_break_threshold: 10,
         max_consecutive_error_steps: 8,
+        synthesize_on_max_steps: true,
         model_resolver: None,
         concurrency_limit: None,
     }
@@ -694,5 +700,105 @@ async fn subagent_supports_unlimited_steps_survives_step_retry_and_enforces_time
         .await?;
     assert_eq!(timeout_res.stop_reason, StopReason::MaxSteps);
     assert!(timeout_res.final_text.contains("timeout synthesis report"));
+    Ok(())
+}
+
+struct MidStreamHangSubagentProvider {
+    call_idx: AtomicUsize,
+}
+
+#[async_trait]
+impl ModelProvider for MidStreamHangSubagentProvider {
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities::default()
+    }
+
+    async fn stream(
+        &self,
+        _request: ModelRequest,
+    ) -> Result<
+        medal_core::BoxStream<'static, Result<ModelStreamEvent, ProviderError>>,
+        ProviderError,
+    > {
+        use futures::StreamExt as _;
+
+        if self.call_idx.fetch_add(1, Ordering::SeqCst) == 0 {
+            let s = futures::stream::once(async {
+                Ok(ModelStreamEvent::TextDelta(
+                    "ABORTED-PARTIAL-PREFIX ".to_owned(),
+                ))
+            })
+            .chain(futures::stream::pending());
+            Ok(Box::pin(s))
+        } else {
+            Ok(Box::pin(futures::stream::iter(vec![
+                Ok(ModelStreamEvent::TextDelta(
+                    "clean subagent synthesis".to_owned(),
+                )),
+                Ok(ModelStreamEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                }),
+            ])))
+        }
+    }
+}
+
+#[tokio::test]
+async fn subagent_discards_partial_text_on_mid_stream_timeout_and_forwards_parent_guardrails()
+-> TestResult {
+    let store = Arc::new(InMemoryStore::default());
+    let policy = PolicyEngine::safe_defaults();
+    let provider = Arc::new(MidStreamHangSubagentProvider {
+        call_idx: AtomicUsize::new(0),
+    });
+
+    // 1. 子代理中途流超时 -> 收到 ModelStepReset 后丢弃未落盘部分文本，final_text 仅含干净总结
+    let spawner = build_spawner(
+        Arc::clone(&provider) as Arc<dyn ModelProvider>,
+        Arc::clone(&store) as Arc<dyn SessionStore>,
+        &ToolRegistry::new(),
+        &policy,
+    )
+    .with_default_timeout(Some(Duration::from_millis(50)));
+
+    let (prog_tx, _prog_rx) = tokio::sync::mpsc::channel(16);
+    let res = spawner
+        .run(
+            SubagentSpec {
+                prompt: "hang mid stream".to_owned(),
+                system_prompt: "child".to_owned(),
+                model_override: None,
+                thinking_override: None,
+                read_only: true,
+                allowed_tools: None,
+                max_steps: None,
+                // 即使 spec.timeout 为 Duration::ZERO，也必须安全回退至 default_timeout
+                timeout: Some(Duration::ZERO),
+            },
+            CancellationToken::new(),
+            &medal_core::ProgressSender::new(prog_tx),
+        )
+        .await?;
+    assert_eq!(res.stop_reason, StopReason::MaxSteps);
+    assert_eq!(res.final_text, "clean subagent synthesis");
+    assert!(!res.final_text.contains("ABORTED-PARTIAL-PREFIX"));
+
+    // 2. with_runtime_guardrails 必须完整透传 synthesize_on_max_steps / max_token_continuations /
+    //    max_todo_closure_nudges / max_batch_inline_bytes / no_progress_* 等父配置字段
+    let mut parent_cfg = RuntimeConfig::new("mock", "sys", "/tmp");
+    parent_cfg.synthesize_on_max_steps = false;
+    parent_cfg.max_token_continuations = 1;
+    parent_cfg.max_todo_closure_nudges = 0;
+    parent_cfg.max_batch_inline_bytes = 32 * 1024;
+    parent_cfg.no_progress_warn_threshold = 4;
+    parent_cfg.no_progress_break_threshold = 7;
+
+    let synced = spawner.with_runtime_guardrails(&parent_cfg);
+    assert!(!synced.synthesize_on_max_steps);
+    assert_eq!(synced.max_token_continuations, 1);
+    assert_eq!(synced.max_todo_closure_nudges, 0);
+    assert_eq!(synced.max_batch_inline_bytes, 32 * 1024);
+    assert_eq!(synced.no_progress_warn_threshold, 4);
+    assert_eq!(synced.no_progress_break_threshold, 7);
     Ok(())
 }

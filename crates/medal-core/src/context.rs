@@ -461,8 +461,7 @@ impl ContextProjector {
                 EntryPayload::AssistantMessage { content, usage, .. } => {
                     append_tool_results(&mut messages, Vec::new());
                     record_tool_call_hints(content, &mut tool_call_hints);
-                    let msg_idx = messages.len();
-                    messages.push(Message::new(Role::Assistant, content.clone()));
+                    let msg_idx = push_assistant_message(&mut messages, content.clone());
                     let actual_input = usage.total_input_tokens();
                     if actual_input > 0 && anchor_min_idx.is_none_or(|min_idx| idx > min_idx) {
                         usage_anchor = Some((msg_idx, actual_input));
@@ -696,10 +695,13 @@ fn plan_micro_compaction_with_threshold(
 /// 将指定有序条目列表投影为与主请求字节一致的消息列表（供 Cache-Warm 压缩构建热缓存前缀）。
 ///
 /// 当活跃分支的 `ToolResultsPruned` 节点位于待压缩切片之后时，调用方可通过 `external_prune_up_to`
-/// 传入对应裁剪截止节点，确保热前缀与主请求保持完全一致的折叠状态而不击穿 Prompt Cache。
+/// 传入对应裁剪截止节点；当待压缩切片以历史 `CompactionCheckpoint` 开头且其之前的分支存在
+/// `TodoListUpdated` 时，可通过 `pre_checkpoint_todos` 传入对应任务列表，确保热前缀首条消息
+/// 与 [`ContextProjector::project`] 保持字节完全一致而不击穿 Prompt Cache。
 pub(crate) fn project_messages_slice(
     entries: &[SessionEntry],
     external_prune_up_to: Option<EntryId>,
+    pre_checkpoint_todos: &[TodoItem],
 ) -> Vec<Message> {
     let refs: Vec<&SessionEntry> = entries.iter().collect();
     let (start_idx, _, summary_text) = find_active_checkpoint_start(&refs);
@@ -716,7 +718,8 @@ pub(crate) fn project_messages_slice(
 
     let mut messages = Vec::new();
     if let Some(summary) = summary_text {
-        let compacted_todos = find_latest_todos_in_slice(&refs[..start_idx]);
+        let compacted_todos = find_latest_todos_in_slice(&refs[..start_idx])
+            .or_else(|| (!pre_checkpoint_todos.is_empty()).then_some(pre_checkpoint_todos));
         messages.push(build_compaction_summary_message(summary, compacted_todos));
     }
 
@@ -730,7 +733,7 @@ pub(crate) fn project_messages_slice(
             EntryPayload::AssistantMessage { content, .. } => {
                 append_tool_results(&mut messages, Vec::new());
                 record_tool_call_hints(content, &mut tool_call_hints);
-                messages.push(Message::new(Role::Assistant, content.clone()));
+                let _ = push_assistant_message(&mut messages, content.clone());
             }
             EntryPayload::ToolResults { results, .. } => {
                 let effective_results = if prune_end_idx.is_some_and(|end| idx <= end) {
@@ -746,6 +749,26 @@ pub(crate) fn project_messages_slice(
 
     append_tool_results(&mut messages, Vec::new());
     messages
+}
+
+fn has_thinking_block(blocks: &[ContentBlock]) -> bool {
+    blocks
+        .iter()
+        .any(|block| matches!(block, ContentBlock::Thinking { .. }))
+}
+
+/// 推入 `Role::Assistant` 消息并在必要时插入最小合成用户边界，
+/// 防止来自 `todo_nudges` 或 `MaxTokens` 续写的连续助手消息在下游合并时把新的 `Thinking` 块排在旧正文之后。
+fn push_assistant_message(messages: &mut Vec<Message>, content: Vec<ContentBlock>) -> usize {
+    if let Some(prev) = messages.last()
+        && prev.role == Role::Assistant
+        && has_thinking_block(&content)
+    {
+        messages.push(Message::user_text("Continue."));
+    }
+    let msg_idx = messages.len();
+    messages.push(Message::new(Role::Assistant, content));
+    msg_idx
 }
 
 fn resolve_usage_anchor_min_idx(
@@ -1811,7 +1834,7 @@ mod tests {
         );
 
         let tr0_id = tr0.id;
-        let warm_msgs = project_messages_slice(&[root, u1, a0, tr0, a1, tr1], Some(tr0_id));
+        let warm_msgs = project_messages_slice(&[root, u1, a0, tr0, a1, tr1], Some(tr0_id), &[]);
         let warm_dump = format!("{warm_msgs:?}");
         assert!(
             warm_dump.contains("Tool result cleared to save context: read_file(src/file_0.rs)")
@@ -2400,5 +2423,196 @@ mod tests {
             proj_reanchored.estimate_source,
             TokenEstimateSource::AnchoredUsage
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn consecutive_assistant_messages_with_thinking_insert_continue_boundary() {
+        let mut state = SessionState::new(SessionId::new());
+        let turn_id = TurnId::new();
+        let root = SessionEntry::new(
+            None,
+            10,
+            EntryPayload::SessionCreated {
+                model: "claude-sonnet-5-6".to_owned(),
+                provider: Some("anthropic".to_owned()),
+                system_prompt: "sys".to_owned(),
+                workspace_root: None,
+                thinking: None,
+                policy_mode: None,
+            },
+        );
+        let u1 = SessionEntry::new(
+            Some(root.id),
+            20,
+            EntryPayload::UserMessage {
+                content: vec![ContentBlock::text("finish all todos")],
+            },
+        );
+        // 第 1 条助手消息（如 MaxTokens 续写或 todo_nudge 前落盘）含 Thinking + Text
+        let a1 = SessionEntry::new(
+            Some(u1.id),
+            30,
+            EntryPayload::AssistantMessage {
+                turn_id,
+                content: vec![
+                    ContentBlock::Thinking {
+                        text: "step 1 thought".to_owned(),
+                        signature: Some("sig_1".to_owned()),
+                        redacted: false,
+                    },
+                    ContentBlock::text("partial part 1"),
+                ],
+                usage: TokenUsage::default(),
+                stop_reason: StopReason::MaxTokens,
+            },
+        );
+        // 第 2 条紧邻助手消息（因 todo_nudge 或 MaxTokens 续写）再次含 Thinking + Text
+        let a2 = SessionEntry::new(
+            Some(a1.id),
+            40,
+            EntryPayload::AssistantMessage {
+                turn_id,
+                content: vec![
+                    ContentBlock::Thinking {
+                        text: "step 2 thought".to_owned(),
+                        signature: Some("sig_2".to_owned()),
+                        redacted: false,
+                    },
+                    ContentBlock::text("finished part 2"),
+                ],
+                usage: TokenUsage::default(),
+                stop_reason: StopReason::EndTurn,
+            },
+        );
+        // 第 3 条紧邻助手消息含 RedactedThinking + Text
+        let a3 = SessionEntry::new(
+            Some(a2.id),
+            50,
+            EntryPayload::AssistantMessage {
+                turn_id,
+                content: vec![
+                    ContentBlock::Thinking {
+                        text: String::new(),
+                        signature: Some("redacted_sig".to_owned()),
+                        redacted: true,
+                    },
+                    ContentBlock::text("todo wrap-up"),
+                ],
+                usage: TokenUsage::default(),
+                stop_reason: StopReason::EndTurn,
+            },
+        );
+
+        let all = [root, u1, a1, a2, a3];
+        for entry in &all {
+            state.apply(entry.clone()).unwrap();
+        }
+
+        let projected = ContextProjector::project(
+            &state,
+            &ToolRegistry::new(),
+            &ContextBudget::default(),
+            &HeuristicTokenEstimator,
+            &ProjectionConfig::default(),
+        )
+        .unwrap();
+
+        let roles: Vec<Role> = projected.request.messages.iter().map(|m| m.role).collect();
+        assert_eq!(
+            roles,
+            vec![
+                Role::User,
+                Role::Assistant,
+                Role::User,
+                Role::Assistant,
+                Role::User,
+                Role::Assistant,
+            ]
+        );
+        assert_eq!(
+            projected.request.messages[2],
+            Message::user_text("Continue.")
+        );
+        assert_eq!(
+            projected.request.messages[4],
+            Message::user_text("Continue.")
+        );
+
+        // Cache-Warm 前缀投影必须与主投影完全一致
+        let slice_msgs = project_messages_slice(&all, None, &[]);
+        assert_eq!(slice_msgs, projected.request.messages);
+    }
+
+    #[test]
+    fn project_messages_slice_matches_context_projector_with_pre_checkpoint_todos() {
+        let mut state = SessionState::new(SessionId::new());
+        let root = SessionEntry::new(
+            None,
+            10,
+            EntryPayload::SessionCreated {
+                model: "claude-sonnet-5-6".to_owned(),
+                provider: Some("anthropic".to_owned()),
+                system_prompt: "sys".to_owned(),
+                workspace_root: None,
+                thinking: None,
+                policy_mode: None,
+            },
+        );
+        let u1 = SessionEntry::new(
+            Some(root.id),
+            20,
+            EntryPayload::UserMessage {
+                content: vec![ContentBlock::text("start")],
+            },
+        );
+        let todos = vec![TodoItem {
+            id: "T1".to_owned(),
+            content: "Audit prompt cache prefix".to_owned(),
+            status: TodoStatus::InProgress,
+        }];
+        let todo_entry = SessionEntry::new(
+            Some(u1.id),
+            25,
+            EntryPayload::TodoListUpdated {
+                items: todos.clone(),
+            },
+        );
+        let cp = SessionEntry::new(
+            Some(todo_entry.id),
+            30,
+            EntryPayload::CompactionCheckpoint {
+                summary: "Compacted turn 1".to_owned(),
+                covers_up_to: todo_entry.id,
+                original_entry_count: 2,
+                estimated_tokens: 20,
+                usage: TokenUsage::default(),
+            },
+        );
+        let u2 = SessionEntry::new(
+            Some(cp.id),
+            40,
+            EntryPayload::UserMessage {
+                content: vec![ContentBlock::text("continue work")],
+            },
+        );
+        for e in [&root, &u1, &todo_entry, &cp, &u2] {
+            state.apply(e.clone()).unwrap();
+        }
+
+        let projected = ContextProjector::project(
+            &state,
+            &ToolRegistry::new(),
+            &ContextBudget::default(),
+            &HeuristicTokenEstimator,
+            &ProjectionConfig::default(),
+        )
+        .unwrap();
+
+        // plan_compaction 只会传入 [cp, u2]，需借助 pre_checkpoint_todos 还原与主请求完全一致的首条消息
+        let slice_msgs = project_messages_slice(&[cp, u2], None, &todos);
+        assert_eq!(slice_msgs, projected.request.messages);
+        assert!(format!("{:?}", slice_msgs[0]).contains("[Active Todo List]"));
+        assert!(format!("{:?}", slice_msgs[0]).contains("Audit prompt cache prefix"));
     }
 }

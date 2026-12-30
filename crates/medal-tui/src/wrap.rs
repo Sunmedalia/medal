@@ -1,10 +1,14 @@
 //! 基于 `unicode-segmentation` 与 `unicode-width` 的字素聚类、词边界折行与截断引擎
 //! （兼容 CJK 双宽字符、Emoji/ZWJ 组合序列、悬挂缩进与软折行元数据）。
 
+use std::collections::BTreeMap;
+
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+use crate::transcript::InlineHitZone;
 
 /// 单条视觉行的软折行与左侧装饰槽元数据。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -71,6 +75,8 @@ struct StyledGrapheme<'a> {
     text: &'a str,
     width: usize,
     style: Style,
+    orig_start: usize,
+    orig_end: usize,
 }
 
 enum WrapToken<'a> {
@@ -79,10 +85,11 @@ enum WrapToken<'a> {
     Word(Vec<StyledGrapheme<'a>>, usize),
 }
 
-fn tokenize_styled_line<'a>(line: &'a Line<'static>) -> Vec<WrapToken<'a>> {
+fn tokenize_styled_line<'a>(line: &'a Line<'static>, start_col: usize) -> Vec<WrapToken<'a>> {
     let mut tokens = Vec::new();
     let mut cur_word: Vec<StyledGrapheme<'a>> = Vec::new();
     let mut cur_word_w = 0usize;
+    let mut orig_col = start_col;
 
     let flush_word = |tokens: &mut Vec<WrapToken<'a>>,
                       word: &mut Vec<StyledGrapheme<'a>>,
@@ -104,10 +111,15 @@ fn tokenize_styled_line<'a>(line: &'a Line<'static>) -> Vec<WrapToken<'a>> {
             let is_ws = g == "\t" || g.chars().all(char::is_whitespace);
             let width = grapheme_display_width(g);
             let is_cjk = is_cjk_breakable(g);
+            let orig_start = orig_col;
+            let orig_end = orig_col.saturating_add(width);
+            orig_col = orig_end;
             let sg = StyledGrapheme {
                 text: g,
                 width,
                 style,
+                orig_start,
+                orig_end,
             };
             if is_ws {
                 flush_word(&mut tokens, &mut cur_word, &mut cur_word_w);
@@ -125,7 +137,71 @@ fn tokenize_styled_line<'a>(line: &'a Line<'static>) -> Vec<WrapToken<'a>> {
     tokens
 }
 
-struct RowBuilder {
+struct HitZoneTracker<'a> {
+    zones: &'a [InlineHitZone],
+    bounds: BTreeMap<(usize, usize), (usize, usize)>,
+}
+
+impl<'a> HitZoneTracker<'a> {
+    fn new(zones: &'a [InlineHitZone], first_prefix_width: usize) -> Self {
+        let mut bounds = BTreeMap::new();
+        if first_prefix_width > 0 {
+            for (hz_idx, hz) in zones.iter().enumerate() {
+                let s = usize::from(hz.col_start);
+                let e = usize::from(hz.col_end).min(first_prefix_width);
+                if e > s {
+                    bounds.insert((hz_idx, 0), (s, e));
+                }
+            }
+        }
+        Self { zones, bounds }
+    }
+
+    fn record(
+        &mut self,
+        vis_row: usize,
+        vis_start: usize,
+        vis_end: usize,
+        orig_start: usize,
+        orig_end: usize,
+    ) {
+        if vis_end <= vis_start || orig_end <= orig_start {
+            return;
+        }
+        for (hz_idx, hz) in self.zones.iter().enumerate() {
+            let hz_start = usize::from(hz.col_start);
+            let hz_end = usize::from(hz.col_end);
+            if orig_end > hz_start && orig_start < hz_end {
+                self.bounds
+                    .entry((hz_idx, vis_row))
+                    .and_modify(|(lo, hi)| {
+                        *lo = (*lo).min(vis_start);
+                        *hi = (*hi).max(vis_end);
+                    })
+                    .or_insert((vis_start, vis_end));
+            }
+        }
+    }
+
+    fn into_hit_zones(self, base_visual_row: usize, max_width: u16) -> Vec<InlineHitZone> {
+        let mut out = Vec::with_capacity(self.bounds.len());
+        for ((hz_idx, vis_row), (lo, hi)) in self.bounds {
+            let col_start = u16::try_from(lo).unwrap_or(max_width).min(max_width);
+            let col_end = u16::try_from(hi).unwrap_or(max_width).min(max_width);
+            if col_end > col_start {
+                out.push(InlineHitZone {
+                    line_offset: base_visual_row.saturating_add(vis_row),
+                    col_start,
+                    col_end,
+                    action: self.zones[hz_idx].action,
+                });
+            }
+        }
+        out
+    }
+}
+
+struct RowBuilder<'a> {
     result: Vec<(Line<'static>, VisualLineMeta)>,
     cur_spans: Vec<Span<'static>>,
     cur_text: String,
@@ -137,14 +213,16 @@ struct RowBuilder {
     max_cols: usize,
     cont_prefix: Option<Span<'static>>,
     cont_prefix_width: usize,
+    hit_tracker: Option<HitZoneTracker<'a>>,
 }
 
-impl RowBuilder {
+impl<'a> RowBuilder<'a> {
     fn new(
         max_cols: usize,
         first_prefix: Option<Span<'static>>,
         cont_prefix: Option<&Span<'static>>,
         decorative_prefix: bool,
+        hit_zones: Option<&'a [InlineHitZone]>,
     ) -> Self {
         let mut cur_spans = Vec::new();
         let mut cur_width = 0usize;
@@ -157,6 +235,9 @@ impl RowBuilder {
             cur_spans.push(prefix);
         }
         let cont_prefix_width = cont_prefix.map_or(0, |s| display_width(s.content.as_ref()));
+        let hit_tracker = hit_zones
+            .filter(|z| !z.is_empty())
+            .map(|z| HitZoneTracker::new(z, cur_width));
         Self {
             result: Vec::new(),
             cur_spans,
@@ -169,6 +250,7 @@ impl RowBuilder {
             max_cols,
             cont_prefix: cont_prefix.cloned(),
             cont_prefix_width,
+            hit_tracker,
         }
     }
 
@@ -210,16 +292,32 @@ impl RowBuilder {
             self.flush_segment();
             self.cur_style = sg.style;
         }
+        let vis_row = self.result.len();
+        let vis_start = self.cur_width;
         if sg.text == "\t" {
             self.cur_text.push_str("    ");
         } else {
             self.cur_text.push_str(sg.text);
         }
         self.cur_width = self.cur_width.saturating_add(sg.width);
+        if let Some(tracker) = &mut self.hit_tracker {
+            tracker.record(
+                vis_row,
+                vis_start,
+                self.cur_width,
+                sg.orig_start,
+                sg.orig_end,
+            );
+        }
         self.has_content_on_row = true;
     }
 
-    fn finish(mut self) -> Vec<(Line<'static>, VisualLineMeta)> {
+    fn finish(
+        mut self,
+    ) -> (
+        Vec<(Line<'static>, VisualLineMeta)>,
+        Option<HitZoneTracker<'a>>,
+    ) {
         self.flush_segment();
         if !self.cur_spans.is_empty() || self.result.is_empty() {
             self.result.push((
@@ -231,21 +329,31 @@ impl RowBuilder {
                 },
             ));
         }
-        self.result
+        (self.result, self.hit_tracker)
     }
 }
 
-/// 将单条带样式 [`Line`] 按 `max_width` 进行词边界与字素簇安全折行，并输出软折行与装饰槽元数据。
-pub(crate) fn wrap_line_with_meta(
+fn wrap_line_internal<'a>(
     line: &Line<'static>,
     max_width: u16,
     first_prefix: Option<Span<'static>>,
     cont_prefix: Option<&Span<'static>>,
     decorative_prefix: bool,
-) -> Vec<(Line<'static>, VisualLineMeta)> {
+    start_col: usize,
+    hit_zones: Option<&'a [InlineHitZone]>,
+) -> (
+    Vec<(Line<'static>, VisualLineMeta)>,
+    Option<HitZoneTracker<'a>>,
+) {
     let max_cols = usize::from(max_width.max(1));
-    let mut b = RowBuilder::new(max_cols, first_prefix, cont_prefix, decorative_prefix);
-    let tokens = tokenize_styled_line(line);
+    let mut b = RowBuilder::new(
+        max_cols,
+        first_prefix,
+        cont_prefix,
+        decorative_prefix,
+        hit_zones,
+    );
+    let tokens = tokenize_styled_line(line, start_col);
 
     let cont_budget = if b.cont_prefix.is_some() && b.cont_prefix_width < max_cols {
         max_cols.saturating_sub(b.cont_prefix_width)
@@ -294,31 +402,86 @@ pub(crate) fn wrap_line_with_meta(
     b.finish()
 }
 
+/// 将单条带样式 [`Line`] 按 `max_width` 进行词边界与字素簇安全折行，并输出软折行与装饰槽元数据。
+pub(crate) fn wrap_line_with_meta(
+    line: &Line<'static>,
+    max_width: u16,
+    first_prefix: Option<Span<'static>>,
+    cont_prefix: Option<&Span<'static>>,
+    decorative_prefix: bool,
+) -> Vec<(Line<'static>, VisualLineMeta)> {
+    wrap_line_internal(
+        line,
+        max_width,
+        first_prefix,
+        cont_prefix,
+        decorative_prefix,
+        0,
+        None,
+    )
+    .0
+}
+
 /// 若已渲染视觉行宽度超出 `max_width`，将其再折行并保留原有的装饰槽和软折尾标记。
 pub(crate) fn rewrap_visual_line_with_meta(
     line: Line<'static>,
     meta: VisualLineMeta,
     max_width: u16,
 ) -> Vec<(Line<'static>, VisualLineMeta)> {
+    rewrap_visual_line_with_hit_zones(line, meta, max_width, 0, &[]).0
+}
+
+/// 若已渲染视觉行宽度超出 `max_width`，将其再折行并精确重映射该逻辑行上的所有 [`InlineHitZone`] 到实际视觉行与列区间。
+pub(crate) fn rewrap_visual_line_with_hit_zones(
+    line: Line<'static>,
+    meta: VisualLineMeta,
+    max_width: u16,
+    base_visual_row: usize,
+    line_hit_zones: &[InlineHitZone],
+) -> (Vec<(Line<'static>, VisualLineMeta)>, Vec<InlineHitZone>) {
     let total_w: usize = line
         .spans
         .iter()
         .map(|s| display_width(s.content.as_ref()))
         .sum();
     if total_w <= usize::from(max_width.max(1)) {
-        return vec![(line, meta)];
+        let mapped = line_hit_zones
+            .iter()
+            .filter_map(|hz| {
+                let col_start = hz.col_start.min(max_width);
+                let col_end = hz.col_end.min(max_width);
+                (col_end > col_start).then_some(InlineHitZone {
+                    line_offset: base_visual_row,
+                    col_start,
+                    col_end,
+                    action: hz.action,
+                })
+            })
+            .collect();
+        return (vec![(line, meta)], mapped);
     }
-    let mut wrapped = if meta.gutter_spans == 1 && !line.spans.is_empty() {
+    let hz_opt = (!line_hit_zones.is_empty()).then_some(line_hit_zones);
+    let (mut wrapped, tracker) = if meta.gutter_spans == 1 && !line.spans.is_empty() {
         let first_prefix = line.spans[0].clone();
+        let prefix_w = display_width(first_prefix.content.as_ref());
         let body = Line::from(line.spans[1..].to_vec()).style(line.style);
-        wrap_line_with_meta(&body, max_width, Some(first_prefix), None, true)
+        wrap_line_internal(
+            &body,
+            max_width,
+            Some(first_prefix),
+            None,
+            true,
+            prefix_w,
+            hz_opt,
+        )
     } else {
-        wrap_line_with_meta(&line, max_width, None, None, false)
+        wrap_line_internal(&line, max_width, None, None, false, 0, hz_opt)
     };
     if let Some((_, last_meta)) = wrapped.last_mut() {
         last_meta.soft_wrap_next = meta.soft_wrap_next;
     }
-    wrapped
+    let mapped = tracker.map_or_else(Vec::new, |t| t.into_hit_zones(base_visual_row, max_width));
+    (wrapped, mapped)
 }
 
 /// 将单条带样式 [`Line`] 按 `max_width` 折行，支持首行前缀与续行悬挂缩进。

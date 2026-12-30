@@ -141,6 +141,8 @@ pub struct TuiState {
     pub files: FileIndex,
     /// 完整会话结构化日志。
     pub transcript: TranscriptLog,
+    /// 会话日志结构性世代号（每次清空、重置、同步替换或回滚截断时递增，防止陈旧异步溢写加载污染新条目）。
+    pub transcript_generation: u64,
     /// 多行输入编辑器。
     pub composer: ComposerState,
     /// 输入区上方自动补全浮窗。
@@ -225,6 +227,7 @@ impl TuiState {
             sessions: Vec::new(),
             files: FileIndex::default(),
             transcript: TranscriptLog::new(),
+            transcript_generation: 0,
             composer: ComposerState::new(),
             autocomplete: AutocompletePopup::default(),
             overlay: None,
@@ -318,6 +321,7 @@ impl TuiState {
                 .inline_synced_entries
                 .min(self.transcript.entries().len());
             self.pending_scrollback.clear();
+            self.turn.step_pending_scrollback_watermark = 0;
         }
         self.screen_mode = ScreenMode::Fullscreen;
         self.fullscreen.follow_tail = true;
@@ -396,7 +400,8 @@ impl TuiState {
     /// 打开 Stage 2 `ToolInspector` 抽屉并聚焦指定 `TranscriptLog` 条目索引。
     pub fn open_tool_inspector(&mut self, entry_idx: usize) {
         if self.transcript.entries().get(entry_idx).is_some() {
-            let insp = ToolInspectorOverlayState::new(entry_idx, &self.transcript);
+            let mut insp = ToolInspectorOverlayState::new(entry_idx, &self.transcript);
+            insp.transcript_generation = self.transcript_generation;
             self.open_overlay(ActiveOverlay::ToolInspector(insp));
         }
     }
@@ -482,6 +487,7 @@ impl TuiState {
         let Some(ActiveOverlay::ToolInspector(mut insp)) = self.overlay.take() else {
             return (false, Vec::new());
         };
+        insp.transcript_generation = self.transcript_generation;
         let (changed, keep, acts) = insp.handle_mouse(mouse, &self.transcript);
         if let Some((ref msg, false)) = insp.status_msg
             && acts
@@ -719,6 +725,12 @@ impl TuiState {
             self.flush_streaming_markdown_scrollback(width);
         }
         if self.emits_inline_scrollback() {
+            if self.turn.turn_id.is_some()
+                && self.pending_scrollback.len() > self.turn.step_pending_scrollback_watermark
+            {
+                self.turn.step_scrollback_flushed = true;
+            }
+            self.turn.step_pending_scrollback_watermark = 0;
             self.fullscreen.inline_synced_entries = self.transcript.entries().len();
         }
         std::mem::take(&mut self.pending_scrollback)

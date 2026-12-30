@@ -175,6 +175,7 @@ impl TuiState {
         mut insp: crate::overlay_inspector::ToolInspectorOverlayState,
         key: KeyEvent,
     ) -> Vec<TuiAction> {
+        insp.transcript_generation = self.transcript_generation;
         let (keep, acts) = insp.handle_key(key, &self.transcript);
         if let Some((ref msg, false)) = insp.status_msg
             && acts

@@ -104,11 +104,15 @@ pub fn derive_active_branch_meta<'a>(
                 }
             }
             EntryPayload::ModelChanged {
-                current, provider, ..
+                previous,
+                current,
+                provider,
             } => {
                 meta.model = Some(current.clone());
                 if provider.is_some() {
                     meta.provider.clone_from(provider);
+                } else if current != previous {
+                    meta.provider = None;
                 }
             }
             EntryPayload::PolicyModeChanged { current, .. } => {

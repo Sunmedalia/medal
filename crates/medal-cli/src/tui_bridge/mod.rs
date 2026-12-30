@@ -542,6 +542,36 @@ async fn handle_crossterm_burst(
     }
 }
 
+async fn sync_fork_state_to_tui(ctx: &mut BridgeCtx, width: u16) -> Result<(), CliError> {
+    match ctx.ctrl.sync_after_fork_with_warnings().await {
+        Ok((_, warnings)) => {
+            ctx.state.apply_tui_event(
+                TuiEvent::PricingUpdated(ctx.ctrl.cfg.catalog_entry.pricing),
+                width,
+            );
+            for warn in warnings {
+                ctx.state.apply_tui_event(
+                    TuiEvent::Notice {
+                        text: warn,
+                        is_error: true,
+                    },
+                    width,
+                );
+            }
+        }
+        Err(err) => {
+            ctx.state.apply_tui_event(
+                TuiEvent::Notice {
+                    text: format!("failed to sync session state after fork: {err}"),
+                    is_error: true,
+                },
+                width,
+            );
+        }
+    }
+    sync_transcript_from_branch(ctx).await
+}
+
 async fn handle_agent_batch(
     first: AgentEvent,
     ctx: &mut BridgeCtx,
@@ -616,8 +646,7 @@ async fn handle_agent_batch(
     }
 
     if is_forked {
-        let _ = ctx.ctrl.sync_after_fork().await;
-        sync_transcript_from_branch(ctx).await?;
+        sync_fork_state_to_tui(ctx, width).await?;
     }
 
     // 在下一条排队消息开始之前应用本轮期间收到的模型元数据。

@@ -2,7 +2,9 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use medal_protocol::{EntryId, EntryPayload, ErrorCode, PolicyMode, SessionEntry, TokenUsage};
+use medal_protocol::{
+    EntryId, EntryPayload, ErrorCode, PolicyMode, SessionEntry, TodoItem, TokenUsage,
+};
 
 use crate::context::{ProjectionConfig, find_active_prune_watermark};
 use crate::error::{CoreError, ProviderError, StateError};
@@ -21,6 +23,7 @@ pub(super) struct CompactionPlan {
     pub(super) covers_up_to: EntryId,
     pub(super) original_entry_count: usize,
     pub(super) prune_up_to: Option<EntryId>,
+    pub(super) pre_checkpoint_todos: Vec<TodoItem>,
 }
 
 const PLAN_MODE_SYSTEM_GUIDANCE: &str = "\
@@ -226,6 +229,19 @@ pub(super) fn plan_compaction(
             Some(branch[prune_pos.min(compact_end_pos)].id)
         });
 
+    let pre_checkpoint_todos = if prior_cp.is_some() {
+        branch[..after_covered]
+            .iter()
+            .rev()
+            .find_map(|entry| match &entry.payload {
+                EntryPayload::TodoListUpdated { items } => Some(items.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
     let mut entries_to_compact = Vec::with_capacity(usize::from(prior_cp.is_some()) + prefix_len);
     if let Some(cp) = prior_cp {
         entries_to_compact.push(cp);
@@ -246,6 +262,7 @@ pub(super) fn plan_compaction(
         covers_up_to,
         original_entry_count,
         prune_up_to,
+        pre_checkpoint_todos,
     }))
 }
 

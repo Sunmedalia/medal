@@ -113,12 +113,12 @@ pub struct Cli {
     #[arg(long, global = true, conflicts_with = "config")]
     pub trust_project_config: bool,
 
-    /// 模型提供商标识（例如 `anthropic`、`openai`、`deepseek`、`openrouter`）。
-    #[arg(long, global = true, env = "MEDAL_PROVIDER")]
+    /// 模型提供商标识（例如 `anthropic`、`openai`、`deepseek`、`openrouter`；也支持 `MEDAL_PROVIDER` 环境变量）。
+    #[arg(long, global = true)]
     pub provider: Option<String>,
 
-    /// 目标模型 ID（例如 `claude-sonnet-5-6`、`gpt-6.3-astra`、`deepseek-flash`）。
-    #[arg(long, short = 'm', global = true, env = "MEDAL_MODEL")]
+    /// 目标模型 ID（例如 `claude-sonnet-5-6`、`gpt-6.3-astra`、`deepseek-flash`；也支持 `MEDAL_MODEL` 环境变量）。
+    #[arg(long, short = 'm', global = true)]
     pub model: Option<String>,
 
     /// 覆盖 API 地址。OpenAI 兼容网关的裸地址自动补 `/v1`，显式路径保持不变。

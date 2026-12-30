@@ -2,7 +2,7 @@
 //! 支持 Command（`syntect` 语法高亮，无 2048B 截断）与 Output（词级 Diff 高亮与行号）、
 //! `/` 实时搜索与 `n`/`N` 跳转、`[`/`]` 跨条目切换、按需懒加载磁盘溢写文件及全屏鼠标交互。
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
@@ -53,6 +53,8 @@ struct InspectorHitRects {
 pub struct ToolInspectorOverlayState {
     /// 当前聚焦的 `TranscriptLog` 条目索引。
     pub entry_idx: usize,
+    /// 打开抽屉时的 `TuiState::transcript_generation`（用于异步溢写加载防串会话校验）。
+    pub transcript_generation: u64,
     /// 当前活动标签页（`Command` / `Output`）。
     pub active_tab: InspectorTab,
     /// 是否启用软折行（默认 `true`）。
@@ -76,6 +78,8 @@ pub struct ToolInspectorOverlayState {
     /// 底部/横幅状态反馈消息 `(文本, 是否为错误)`。
     pub status_msg: Option<(String, bool)>,
     last_body_meta: Cell<(usize, usize)>,
+    last_content_w: Cell<u16>,
+    last_logical_to_visual: RefCell<Vec<usize>>,
     last_hit_rects: Cell<InspectorHitRects>,
 }
 
@@ -88,6 +92,7 @@ impl ToolInspectorOverlayState {
             .map_or(InspectorTab::Output, default_tab_for_entry);
         Self {
             entry_idx,
+            transcript_generation: transcript.revision(),
             active_tab: default_tab,
             wrap: true,
             scroll: 0,
@@ -100,6 +105,8 @@ impl ToolInspectorOverlayState {
             loading_spill: false,
             status_msg: None,
             last_body_meta: Cell::new((0, 0)),
+            last_content_w: Cell::new(0),
+            last_logical_to_visual: RefCell::new(Vec::new()),
             last_hit_rects: Cell::new(InspectorHitRects::default()),
         }
     }
@@ -130,6 +137,7 @@ impl ToolInspectorOverlayState {
         match result {
             Ok(()) => {
                 self.status_msg = Some(("Loaded full spilled output".to_owned(), false));
+                self.last_logical_to_visual.borrow_mut().clear();
                 self.recompute_matches(transcript);
             }
             Err(err) => {
@@ -158,8 +166,14 @@ impl ToolInspectorOverlayState {
         }
 
         let (total, visible) = self.last_body_meta.get();
+        let has_layout = total > 0 || visible > 0;
         let page_step = visible.saturating_sub(2).max(1);
         let max_scroll = total.saturating_sub(visible.max(1));
+        let clamped_scroll = if has_layout {
+            self.scroll.min(max_scroll)
+        } else {
+            self.scroll
+        };
 
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') if key.code == KeyCode::Esc || no_ctrl_alt => {
@@ -172,46 +186,49 @@ impl ToolInspectorOverlayState {
                 };
                 self.scroll = 0;
                 self.h_scroll = 0;
+                self.last_logical_to_visual.borrow_mut().clear();
                 self.recompute_matches(transcript);
             }
             KeyCode::Char('1') if no_ctrl_alt => {
                 self.active_tab = InspectorTab::Command;
                 self.scroll = 0;
                 self.h_scroll = 0;
+                self.last_logical_to_visual.borrow_mut().clear();
                 self.recompute_matches(transcript);
             }
             KeyCode::Char('2') if no_ctrl_alt => {
                 self.active_tab = InspectorTab::Output;
                 self.scroll = 0;
                 self.h_scroll = 0;
+                self.last_logical_to_visual.borrow_mut().clear();
                 self.recompute_matches(transcript);
             }
             KeyCode::Up | KeyCode::Char('k') if key.code == KeyCode::Up || no_ctrl_alt => {
-                self.scroll = self.scroll.saturating_sub(1);
+                self.scroll = clamped_scroll.saturating_sub(1);
             }
             KeyCode::Down | KeyCode::Char('j') if key.code == KeyCode::Down || no_ctrl_alt => {
-                self.scroll = if total > 0 {
-                    self.scroll.saturating_add(1).min(max_scroll)
+                self.scroll = if has_layout {
+                    clamped_scroll.saturating_add(1).min(max_scroll)
                 } else {
                     self.scroll.saturating_add(1)
                 };
             }
             KeyCode::PageUp => {
-                self.scroll = self.scroll.saturating_sub(page_step);
+                self.scroll = clamped_scroll.saturating_sub(page_step);
             }
             KeyCode::PageDown => {
-                self.scroll = if total > 0 {
-                    self.scroll.saturating_add(page_step).min(max_scroll)
+                self.scroll = if has_layout {
+                    clamped_scroll.saturating_add(page_step).min(max_scroll)
                 } else {
                     self.scroll.saturating_add(page_step)
                 };
             }
             KeyCode::Char('u') if ctrl => {
-                self.scroll = self.scroll.saturating_sub(page_step);
+                self.scroll = clamped_scroll.saturating_sub(page_step);
             }
             KeyCode::Char('d') if ctrl => {
-                self.scroll = if total > 0 {
-                    self.scroll.saturating_add(page_step).min(max_scroll)
+                self.scroll = if has_layout {
+                    clamped_scroll.saturating_add(page_step).min(max_scroll)
                 } else {
                     self.scroll.saturating_add(page_step)
                 };
@@ -232,6 +249,7 @@ impl ToolInspectorOverlayState {
                 self.wrap = !self.wrap;
                 self.scroll = 0;
                 self.h_scroll = 0;
+                self.last_logical_to_visual.borrow_mut().clear();
             }
             KeyCode::Char('/') if no_ctrl_alt => {
                 self.searching = true;
@@ -272,7 +290,7 @@ impl ToolInspectorOverlayState {
         self.recompute_matches(transcript);
         if let Some(&first_line) = self.match_lines.first() {
             self.active_match = 0;
-            self.scroll = first_line;
+            self.scroll = self.visual_row_for_logical(first_line, transcript);
         }
     }
 
@@ -285,20 +303,36 @@ impl ToolInspectorOverlayState {
     ) -> (bool, bool, Vec<TuiAction>) {
         match mouse.kind {
             MouseEventKind::ScrollUp => {
-                let prev = self.scroll;
-                self.scroll = self.scroll.saturating_sub(3);
-                (self.scroll != prev, true, Vec::new())
+                let (total, visible) = self.last_body_meta.get();
+                let has_layout = total > 0 || visible > 0;
+                let max_scroll = total.saturating_sub(visible.max(1));
+                let base = if has_layout {
+                    self.scroll.min(max_scroll)
+                } else {
+                    self.scroll
+                };
+                let next = base.saturating_sub(3);
+                let changed = next != base || next != self.scroll;
+                self.scroll = next;
+                (changed, true, Vec::new())
             }
             MouseEventKind::ScrollDown => {
                 let (total, visible) = self.last_body_meta.get();
+                let has_layout = total > 0 || visible > 0;
                 let max_scroll = total.saturating_sub(visible.max(1));
-                let prev = self.scroll;
-                self.scroll = if total > 0 {
-                    self.scroll.saturating_add(3).min(max_scroll)
+                let base = if has_layout {
+                    self.scroll.min(max_scroll)
                 } else {
-                    self.scroll.saturating_add(3)
+                    self.scroll
                 };
-                (self.scroll != prev, true, Vec::new())
+                let next = if has_layout {
+                    base.saturating_add(3).min(max_scroll)
+                } else {
+                    base.saturating_add(3)
+                };
+                let changed = next != base || next != self.scroll;
+                self.scroll = next;
+                (changed, true, Vec::new())
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 let rects = self.last_hit_rects.get();
@@ -312,6 +346,7 @@ impl ToolInspectorOverlayState {
                         self.active_tab = InspectorTab::Command;
                         self.scroll = 0;
                         self.h_scroll = 0;
+                        self.last_logical_to_visual.borrow_mut().clear();
                         self.recompute_matches(transcript);
                         return (true, true, Vec::new());
                     }
@@ -322,6 +357,7 @@ impl ToolInspectorOverlayState {
                         self.active_tab = InspectorTab::Output;
                         self.scroll = 0;
                         self.h_scroll = 0;
+                        self.last_logical_to_visual.borrow_mut().clear();
                         self.recompute_matches(transcript);
                         return (true, true, Vec::new());
                     }
@@ -334,6 +370,7 @@ impl ToolInspectorOverlayState {
                     self.wrap = !self.wrap;
                     self.scroll = 0;
                     self.h_scroll = 0;
+                    self.last_logical_to_visual.borrow_mut().clear();
                     return (true, true, Vec::new());
                 }
                 if rect_contains(rects.btn_load_spill, col, row) {
@@ -346,6 +383,38 @@ impl ToolInspectorOverlayState {
         }
     }
 
+    fn visual_row_for_logical(&self, logical_idx: usize, transcript: &TranscriptLog) -> usize {
+        if !self.wrap {
+            return logical_idx;
+        }
+        {
+            let cached = self.last_logical_to_visual.borrow();
+            if !cached.is_empty() {
+                return cached.get(logical_idx).copied().unwrap_or(logical_idx);
+            }
+        }
+        let content_w = self.last_content_w.get();
+        if content_w == 0 {
+            return logical_idx;
+        }
+        let Some(entry) = transcript.entries().get(self.entry_idx) else {
+            return logical_idx;
+        };
+        let (_, map) = build_inspector_visual_lines(
+            entry,
+            self.active_tab,
+            content_w,
+            true,
+            0,
+            "",
+            None,
+            &ThemePalette::adaptive(false),
+        );
+        let target = map.get(logical_idx).copied().unwrap_or(logical_idx);
+        *self.last_logical_to_visual.borrow_mut() = map;
+        target
+    }
+
     fn handle_search_key(
         &mut self,
         key: KeyEvent,
@@ -356,7 +425,7 @@ impl ToolInspectorOverlayState {
                 self.searching = false;
                 self.recompute_matches(transcript);
                 if let Some(&line_idx) = self.match_lines.get(self.active_match) {
-                    self.scroll = line_idx;
+                    self.scroll = self.visual_row_for_logical(line_idx, transcript);
                 }
             }
             KeyCode::Esc => {
@@ -374,7 +443,7 @@ impl ToolInspectorOverlayState {
                     self.recompute_matches(transcript);
                     if let Some(&first_line) = self.match_lines.first() {
                         self.active_match = 0;
-                        self.scroll = first_line;
+                        self.scroll = self.visual_row_for_logical(first_line, transcript);
                     }
                 }
             }
@@ -389,13 +458,13 @@ impl ToolInspectorOverlayState {
         if query.is_empty() {
             return;
         }
-        let needle = query.to_ascii_lowercase();
+        let needle = query.to_lowercase();
         let Some(entry) = transcript.entries().get(self.entry_idx) else {
             return;
         };
         let plain_lines = extract_tab_plain_lines(entry, self.active_tab);
         for (idx, line) in plain_lines.iter().enumerate() {
-            if line.to_ascii_lowercase().contains(&needle) {
+            if line.to_lowercase().contains(&needle) {
                 self.match_lines.push(idx);
             }
         }
@@ -418,7 +487,8 @@ impl ToolInspectorOverlayState {
         } else {
             self.active_match.checked_sub(1).unwrap_or(len - 1)
         };
-        self.scroll = self.match_lines[self.active_match];
+        let logical_idx = self.match_lines[self.active_match];
+        self.scroll = self.visual_row_for_logical(logical_idx, transcript);
     }
 
     fn cycle_entry(&mut self, next: bool, transcript: &TranscriptLog) {
@@ -440,6 +510,7 @@ impl ToolInspectorOverlayState {
         self.h_scroll = 0;
         self.loading_spill = false;
         self.status_msg = None;
+        self.last_logical_to_visual.borrow_mut().clear();
         if let Some(entry) = transcript.entries().get(self.entry_idx) {
             self.active_tab = default_tab_for_entry(entry);
         }
@@ -494,7 +565,8 @@ impl ToolInspectorOverlayState {
         self.status_msg = Some(("Loading full spilled output…".to_owned(), false));
         vec![TuiAction::LoadSpillFile {
             entry_idx: self.entry_idx,
-            path: path.clone(),
+            spill_path: path.clone(),
+            transcript_generation: self.transcript_generation,
         }]
     }
 
@@ -509,9 +581,21 @@ impl ToolInspectorOverlayState {
     ) -> Option<(u16, u16)> {
         self.last_hit_rects.set(InspectorHitRects::default());
         if area.width < 20 || area.height < 6 {
+            self.last_body_meta.set((0, 0));
+            if area.width > 0 && area.height > 0 {
+                let notice = truncate_str_to_width("Inspector (Esc)", usize::from(area.width));
+                Line::from(Span::styled(notice, theme.dim))
+                    .render(Rect::new(area.x, area.y, area.width, 1), buf);
+            }
             return None;
         }
-        let entry = transcript.entries().get(self.entry_idx)?;
+        let Some(entry) = transcript.entries().get(self.entry_idx) else {
+            self.last_body_meta.set((0, 0));
+            let notice = truncate_str_to_width("Inspector (Esc)", usize::from(area.width));
+            Line::from(Span::styled(notice, theme.dim))
+                .render(Rect::new(area.x, area.y, area.width, 1), buf);
+            return None;
+        };
 
         let mut rects = InspectorHitRects::default();
         let expandables = transcript.expandable_indices();
@@ -652,9 +736,6 @@ impl ToolInspectorOverlayState {
             body_y = body_y.saturating_add(1);
             if self.searching || !self.search_query.is_empty() {
                 cursor_pos = self.render_search_row(banner_y, area, buf, theme);
-            } else if is_spilled {
-                rects.btn_load_spill =
-                    self.render_spill_banner(banner_y, area, orig_bytes, buf, theme);
             } else if let Some((ref msg, is_err)) = self.status_msg {
                 let st = if is_err { theme.error } else { theme.info };
                 truncate_line_to_width(
@@ -665,6 +746,9 @@ impl ToolInspectorOverlayState {
                     area.width,
                 )
                 .render(Rect::new(area.x, banner_y, area.width, 1), buf);
+            } else if is_spilled {
+                rects.btn_load_spill =
+                    self.render_spill_banner(banner_y, area, orig_bytes, buf, theme);
             }
         }
 
@@ -681,7 +765,7 @@ impl ToolInspectorOverlayState {
         .max(8);
 
         let active_logical = self.match_lines.get(self.active_match).copied();
-        let visual_lines = build_inspector_visual_lines(
+        let (visual_lines, logical_to_visual) = build_inspector_visual_lines(
             entry,
             self.active_tab,
             content_w,
@@ -693,6 +777,8 @@ impl ToolInspectorOverlayState {
         );
         let total_lines = visual_lines.len();
         self.last_body_meta.set((total_lines, body_rows));
+        self.last_content_w.set(content_w);
+        *self.last_logical_to_visual.borrow_mut() = logical_to_visual;
         let max_scroll = total_lines.saturating_sub(body_rows.max(1));
         let scroll = self.scroll.min(max_scroll);
 
@@ -751,6 +837,12 @@ impl ToolInspectorOverlayState {
         truncate_line_to_width(&Line::from(bottom_spans), area.width)
             .render(Rect::new(area.x, footer_y, area.width, 1), buf);
 
+        rects.tab_command = clamp_hit_rect(rects.tab_command, area);
+        rects.tab_output = clamp_hit_rect(rects.tab_output, area);
+        rects.btn_copy = clamp_hit_rect(rects.btn_copy, area);
+        rects.btn_wrap = clamp_hit_rect(rects.btn_wrap, area);
+        rects.btn_load_spill = clamp_hit_rect(rects.btn_load_spill, area);
+        rects.btn_close = clamp_hit_rect(rects.btn_close, area);
         self.last_hit_rects.set(rects);
         cursor_pos
     }
@@ -835,6 +927,24 @@ impl ToolInspectorOverlayState {
         )
         .render(Rect::new(area.x, y, area.width, 1), buf);
         Rect::new(btn_x, y, btn_w, 1)
+    }
+}
+
+fn clamp_hit_rect(rect: Rect, area: Rect) -> Rect {
+    if rect.width == 0 || rect.height == 0 || area.width == 0 || area.height == 0 {
+        return Rect::ZERO;
+    }
+    let right = area.right();
+    let bottom = area.bottom();
+    if rect.x < area.x || rect.y < area.y || rect.x >= right || rect.y >= bottom {
+        return Rect::ZERO;
+    }
+    let width = rect.width.min(right.saturating_sub(rect.x));
+    let height = rect.height.min(bottom.saturating_sub(rect.y));
+    if width == 0 || height == 0 {
+        Rect::ZERO
+    } else {
+        Rect::new(rect.x, rect.y, width, height)
     }
 }
 
@@ -988,7 +1098,7 @@ fn build_inspector_visual_lines(
     search_query: &str,
     active_logical_line: Option<usize>,
     theme: &ThemePalette,
-) -> Vec<Line<'static>> {
+) -> (Vec<Line<'static>>, Vec<usize>) {
     // Diff path for Output tab on edit_file / multi_edit / unified diff / CommandReport(is_diff)
     if tab == InspectorTab::Output {
         let diff_text = match entry {
@@ -1073,11 +1183,13 @@ fn finalize_styled_lines(
     active_logical_line: Option<usize>,
     line_num_width: Option<usize>,
     theme: &ThemePalette,
-) -> Vec<Line<'static>> {
-    let query_lower = search_query.trim().to_ascii_lowercase();
+) -> (Vec<Line<'static>>, Vec<usize>) {
+    let query_lower = search_query.trim().to_lowercase();
     let mut out = Vec::with_capacity(styled_lines.len());
+    let mut logical_to_visual = Vec::with_capacity(styled_lines.len());
 
     for (idx, line) in styled_lines.into_iter().enumerate() {
+        logical_to_visual.push(out.len());
         let is_active_match = active_logical_line == Some(idx);
         let highlighted = if query_lower.is_empty() {
             line
@@ -1113,7 +1225,7 @@ fn finalize_styled_lines(
             out.push(truncate_line_to_width(&shifted, content_w));
         }
     }
-    out
+    (out, logical_to_visual)
 }
 
 fn apply_search_highlight(
@@ -1122,42 +1234,99 @@ fn apply_search_highlight(
     is_active: bool,
     theme: &ThemePalette,
 ) -> Line<'static> {
-    if needle_lower.is_empty() {
+    if needle_lower.is_empty() || line.spans.is_empty() {
         return line;
     }
+    let total_len: usize = line.spans.iter().map(|s| s.content.len()).sum();
+    if total_len == 0 {
+        return line;
+    }
+
+    let mut full_text = String::with_capacity(total_len);
+    let mut span_ranges: Vec<(usize, usize, Style)> = Vec::with_capacity(line.spans.len());
+    for span in &line.spans {
+        let start = full_text.len();
+        full_text.push_str(span.content.as_ref());
+        let end = full_text.len();
+        span_ranges.push((start, end, line.style.patch(span.style)));
+    }
+
+    let mut lower_text = String::with_capacity(full_text.len());
+    let mut byte_map: Vec<(usize, usize)> = Vec::with_capacity(full_text.len());
+    for (orig_start, ch) in full_text.char_indices() {
+        let orig_end = orig_start + ch.len_utf8();
+        for lch in ch.to_lowercase() {
+            lower_text.push(lch);
+            for _ in 0..lch.len_utf8() {
+                byte_map.push((orig_start, orig_end));
+            }
+        }
+    }
+
+    let mut match_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel) = lower_text.get(cursor..).and_then(|s| s.find(needle_lower)) {
+        let l_start = cursor + rel;
+        let l_end = l_start + needle_lower.len();
+        if l_end > l_start
+            && let (Some(&(orig_s, _)), Some(&(_, orig_e))) =
+                (byte_map.get(l_start), byte_map.get(l_end - 1))
+            && orig_s < orig_e
+            && full_text.is_char_boundary(orig_s)
+            && full_text.is_char_boundary(orig_e)
+        {
+            if let Some(last) = match_ranges.last_mut()
+                && orig_s <= last.1
+            {
+                last.1 = last.1.max(orig_e);
+            } else {
+                match_ranges.push((orig_s, orig_e));
+            }
+        }
+        cursor = l_end.max(cursor + 1);
+    }
+
+    if match_ranges.is_empty() {
+        return line;
+    }
+
     let hl_style = if is_active {
         theme.match_highlight.add_modifier(Modifier::REVERSED)
     } else {
         theme.match_highlight
     };
-    let mut out_spans = Vec::with_capacity(line.spans.len());
-    for span in line.spans {
-        let text = span.content.as_ref();
-        let lower = text.to_ascii_lowercase();
-        if !lower.contains(needle_lower) || lower.len() != text.len() {
-            out_spans.push(span);
-            continue;
-        }
-        let mut cursor = 0usize;
-        while let Some(rel) = lower.get(cursor..).and_then(|s| s.find(needle_lower)) {
-            let start = cursor + rel;
-            let end = start + needle_lower.len();
-            if start > cursor
-                && let Some(before) = text.get(cursor..start)
-            {
-                out_spans.push(Span::styled(before.to_owned(), span.style));
+
+    let mut out_spans = Vec::with_capacity(span_ranges.len() + match_ranges.len() * 2);
+    for (span_start, span_end, orig_style) in span_ranges {
+        let mut pos = span_start;
+        for &(m_start, m_end) in &match_ranges {
+            if m_end <= span_start {
+                continue;
             }
-            if let Some(hit) = text.get(start..end) {
+            if m_start >= span_end {
+                break;
+            }
+            let hit_start = m_start.max(pos);
+            let hit_end = m_end.min(span_end);
+            if hit_start > pos
+                && let Some(before) = full_text.get(pos..hit_start)
+            {
+                out_spans.push(Span::styled(before.to_owned(), orig_style));
+            }
+            if hit_end > hit_start
+                && let Some(hit) = full_text.get(hit_start..hit_end)
+            {
                 out_spans.push(Span::styled(hit.to_owned(), hl_style));
             }
-            cursor = end;
+            pos = hit_end;
         }
-        if cursor < text.len()
-            && let Some(rest) = text.get(cursor..)
+        if pos < span_end
+            && let Some(rest) = full_text.get(pos..span_end)
         {
-            out_spans.push(Span::styled(rest.to_owned(), span.style));
+            out_spans.push(Span::styled(rest.to_owned(), orig_style));
         }
     }
+
     Line::from(out_spans)
 }
 
@@ -1330,7 +1499,8 @@ mod tests {
             l_acts,
             vec![TuiAction::LoadSpillFile {
                 entry_idx: idx0,
-                path: "/tmp/medal-spill/c_cmd.txt".to_owned()
+                spill_path: "/tmp/medal-spill/c_cmd.txt".to_owned(),
+                transcript_generation: log.revision(),
             }]
         );
         assert!(insp.loading_spill);
@@ -1377,5 +1547,207 @@ mod tests {
             &log,
         );
         assert!(!keep_after_close);
+    }
+
+    #[test]
+    fn wrapped_search_scrolls_to_visual_row_and_highlights_across_spans() {
+        let mut log = TranscriptLog::new();
+        let line0 = "a".repeat(90);
+        let line1 = "b".repeat(90);
+        let line2 = "fn foo_bar() { println!(\"needle_hit\"); }";
+        let idx = log.push(TranscriptEntry::ToolExecution {
+            call_id: "c_wrap_search".to_owned(),
+            tool_name: "shell_exec".to_owned(),
+            header_summary: "Bash(test)".to_owned(),
+            input: Some(json!({"command": "echo test"})),
+            output_preview: "head".to_owned(),
+            full_output: Some(format!("{line0}\n{line1}\n{line2}\ntail")),
+            spill_path: None,
+            original_output_bytes: None,
+            loaded_spill_output: None,
+            is_error: false,
+            duration_ms: 10,
+        });
+
+        let mut insp = ToolInspectorOverlayState::new(idx, &log);
+        assert!(insp.wrap);
+        // Narrow viewport (36 cols -> content_w = 33) forces line0 and line1 to wrap onto multiple visual rows
+        let _ = render_to_text(&insp, &log, 36, 10);
+        let map = insp.last_logical_to_visual.borrow().clone();
+        assert!(
+            map.len() >= 3 && map[2] > 2,
+            "expected logical line 2 to start past visual row 2, got {map:?}"
+        );
+
+        insp.handle_key(key(KeyCode::Char('/')), &log);
+        for ch in "needle_hit".chars() {
+            insp.handle_key(key(KeyCode::Char(ch)), &log);
+        }
+        assert_eq!(insp.match_lines, vec![2]);
+        assert_eq!(insp.scroll, map[2]);
+        assert!(insp.scroll > 2);
+
+        let (view, _) = render_to_text(&insp, &log, 36, 10);
+        assert!(view.contains("needle_hit"), "{view}");
+
+        // Cross-span match highlighting on a multi-span styled line (e.g. syntect tokens)
+        let theme = ThemePalette::adaptive(true);
+        let multi_span = Line::from(vec![
+            Span::styled("fn ", theme.accent),
+            Span::styled("foo_bar", theme.bold),
+            Span::styled("()", theme.dim),
+        ]);
+        let highlighted = apply_search_highlight(multi_span, "fn foo", true, &theme);
+        let expected_hl = theme.match_highlight.add_modifier(Modifier::REVERSED);
+        let reconstructed: String = highlighted
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(reconstructed, "fn foo_bar()");
+        let hl_text: String = highlighted
+            .spans
+            .iter()
+            .filter(|s| s.style == expected_hl)
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(hl_text, "fn foo");
+
+        // Unicode case-insensitive cross-span match (non-ASCII char length safety)
+        let uni_line = Line::from(vec![
+            Span::styled("ÜB", theme.accent),
+            Span::styled("ER_İ_test", theme.normal),
+        ]);
+        let uni_hl = apply_search_highlight(uni_line, "über", false, &theme);
+        let uni_matched: String = uni_hl
+            .spans
+            .iter()
+            .filter(|s| s.style == theme.match_highlight)
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(uni_matched, "ÜBER");
+    }
+
+    #[test]
+    fn spill_status_msg_is_not_shadowed_by_static_spill_banner() {
+        let mut log = TranscriptLog::new();
+        let idx = log.push(TranscriptEntry::ToolExecution {
+            call_id: "c_spill_err".to_owned(),
+            tool_name: "shell_exec".to_owned(),
+            header_summary: "Bash(run)".to_owned(),
+            input: Some(json!({"command": "echo run"})),
+            output_preview: "preview".to_owned(),
+            full_output: Some("clipped output".to_owned()),
+            spill_path: Some("/tmp/missing-spill.log".to_owned()),
+            original_output_bytes: Some(4096),
+            loaded_spill_output: None,
+            is_error: false,
+            duration_ms: 20,
+        });
+        let mut insp = ToolInspectorOverlayState::new(idx, &log);
+        // Before any status_msg, static spill banner is shown
+        let (before, _) = render_to_text(&insp, &log, 90, 12);
+        assert!(before.contains("Load full spilled output"), "{before}");
+
+        // After spill load error, status_msg takes precedence over static spill banner
+        insp.on_spill_loaded(idx, Err("file deleted"), &log);
+        let (after_err, _) = render_to_text(&insp, &log, 90, 12);
+        assert!(
+            after_err.contains("Failed to load spill file: file deleted"),
+            "{after_err}"
+        );
+        assert!(!after_err.contains("Output truncated"), "{after_err}");
+
+        // Copy confirmation also shows even while spilled
+        insp.handle_key(key(KeyCode::Char('y')), &log);
+        let (after_copy, _) = render_to_text(&insp, &log, 90, 12);
+        assert!(after_copy.contains("Copied raw command"), "{after_copy}");
+    }
+
+    #[test]
+    fn inspector_clamps_hit_rects_handles_tiny_viewport_and_resets_sticky_scroll_on_resize() {
+        let mut log = TranscriptLog::new();
+        let body = (0..25)
+            .map(|i| format!("line_{i:02} {}", "word ".repeat(14)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let idx = log.push(TranscriptEntry::ToolExecution {
+            call_id: "c_m10".to_owned(),
+            tool_name: "shell_exec".to_owned(),
+            header_summary: "Bash(long)".to_owned(),
+            input: Some(json!({"command": "echo long"})),
+            output_preview: "line_00".to_owned(),
+            full_output: Some(body),
+            spill_path: Some("/tmp/m10-spill.log".to_owned()),
+            original_output_bytes: Some(8192),
+            loaded_spill_output: None,
+            is_error: false,
+            duration_ms: 5,
+        });
+
+        let mut insp = ToolInspectorOverlayState::new(idx, &log);
+        // 1. Narrow width (24 cols): every hit rect must stay strictly within area bounds
+        let narrow = Rect::new(2, 1, 24, 10);
+        let theme = ThemePalette::adaptive(true);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 30, 12));
+        insp.render(&log, narrow, &mut buf, &theme);
+        let rects = insp.last_hit_rects.get();
+        for r in [
+            rects.tab_command,
+            rects.tab_output,
+            rects.btn_copy,
+            rects.btn_wrap,
+            rects.btn_load_spill,
+            rects.btn_close,
+        ] {
+            if r.width > 0 {
+                assert!(r.x >= narrow.x, "rect {r:?} left of {narrow:?}");
+                assert!(
+                    r.right() <= narrow.right(),
+                    "rect {r:?} overflows right of {narrow:?}"
+                );
+                assert!(r.y >= narrow.y && r.bottom() <= narrow.bottom());
+            }
+        }
+
+        // 2. Tiny viewport (< 20x6) renders dismiss notice instead of blank void, and Esc closes cleanly
+        let (tiny_txt, _) = render_to_text(&insp, &log, 18, 5);
+        assert!(tiny_txt.contains("Inspector (Esc)"), "{tiny_txt}");
+        let (keep_esc, _) = insp.handle_key(key(KeyCode::Esc), &log);
+        assert!(!keep_esc);
+
+        // 3. Resize scroll stickiness: scroll to bottom at narrow width, then widen and press Up ONCE
+        let mut insp2 = ToolInspectorOverlayState::new(idx, &log);
+        let _ = render_to_text(&insp2, &log, 30, 10);
+        insp2.handle_key(key(KeyCode::Char('G')), &log);
+        let narrow_scroll = insp2.scroll;
+        assert!(
+            narrow_scroll > 30,
+            "expected large wrapped scroll, got {narrow_scroll}"
+        );
+
+        // Widen terminal so total visual lines shrink dramatically
+        let _ = render_to_text(&insp2, &log, 110, 16);
+        let (wide_total, wide_vis) = insp2.last_body_meta.get();
+        let wide_max_scroll = wide_total.saturating_sub(wide_vis.max(1));
+        assert!(wide_max_scroll < narrow_scroll);
+
+        // Single Up keypress must immediately scroll above wide_max_scroll
+        insp2.handle_key(key(KeyCode::Up), &log);
+        assert_eq!(insp2.scroll, wide_max_scroll.saturating_sub(1));
+
+        // Same for WheelUp after jumping back to a stale huge scroll
+        insp2.scroll = narrow_scroll;
+        let (changed, _, _) = insp2.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 10,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            },
+            &log,
+        );
+        assert!(changed);
+        assert_eq!(insp2.scroll, wide_max_scroll.saturating_sub(3));
     }
 }

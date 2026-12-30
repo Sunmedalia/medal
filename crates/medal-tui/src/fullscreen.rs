@@ -25,8 +25,9 @@ use crate::widgets::{
     render_todo_strip,
 };
 use crate::wrap::{
-    VisualLineMeta, display_width, grapheme_display_width, rewrap_visual_line_with_meta,
-    truncate_line_to_width, truncate_str_to_width, wrap_line_with_meta,
+    VisualLineMeta, display_width, grapheme_display_width, rewrap_visual_line_with_hit_zones,
+    rewrap_visual_line_with_meta, truncate_line_to_width, truncate_str_to_width,
+    wrap_line_with_meta,
 };
 
 const DOUBLE_CLICK_MS: u64 = 450;
@@ -653,11 +654,12 @@ impl FullscreenState {
                 EntryClickAction::OpenDrawer => FullscreenMouseOutcome::OpenInspector(entry_idx),
                 EntryClickAction::PeekMoreOutput => {
                     self.follow_tail = false;
+                    let max_limit = entry.max_peek_output_limit(&cfg);
                     let next_limit = match self.expanded_entries.get(&entry_idx).copied() {
                         Some(ToolExpandLevel::Peek { output_limit }) => output_limit
                             .saturating_add(cfg.peek_output_step)
-                            .min(cfg.peek_output_max_lines),
-                        _ => cfg.peek_output_lines,
+                            .min(max_limit),
+                        _ => entry.initial_peek_output_limit(&cfg),
                     };
                     self.expanded_entries.insert(
                         entry_idx,
@@ -693,7 +695,7 @@ impl FullscreenState {
                 }
                 EntryClickAction::ToggleCollapse => {
                     self.follow_tail = false;
-                    self.toggle_entry_level(entry_idx, &cfg);
+                    self.toggle_entry_level(entry_idx, entry, &cfg);
                     FullscreenMouseOutcome::Redraw
                 }
             };
@@ -724,18 +726,23 @@ impl FullscreenState {
             self.last_click = None;
             self.selection = None;
             self.follow_tail = false;
-            self.toggle_entry_level(entry_idx, &cfg);
+            self.toggle_entry_level(entry_idx, entry, &cfg);
             return FullscreenMouseOutcome::Redraw;
         }
         FullscreenMouseOutcome::None
     }
 
-    fn toggle_entry_level(&mut self, entry_idx: usize, cfg: &ExpandConfig) {
+    fn toggle_entry_level(
+        &mut self,
+        entry_idx: usize,
+        entry: &TranscriptEntry,
+        cfg: &ExpandConfig,
+    ) {
         if self.expanded_entries.remove(&entry_idx).is_none() {
             self.expanded_entries.insert(
                 entry_idx,
                 ToolExpandLevel::Peek {
-                    output_limit: cfg.peek_output_lines,
+                    output_limit: entry.initial_peek_output_limit(cfg),
                 },
             );
         }
@@ -773,11 +780,12 @@ impl FullscreenState {
                             .is_some_and(TranscriptEntry::is_expandable)
                 })
                 .map(|e| e.entry_idx)
+            && let Some(entry) = transcript.entries().get(entry_idx)
         {
             self.clear_selection();
             self.last_click = None;
             self.follow_tail = false;
-            self.toggle_entry_level(entry_idx, &cfg);
+            self.toggle_entry_level(entry_idx, entry, &cfg);
             return FullscreenExpandOutcome::ToggledEntry;
         }
 
@@ -817,18 +825,17 @@ impl FullscreenState {
             return FullscreenExpandOutcome::ToggleLiveThinking;
         }
 
-        if let Some(entry_idx) = transcript
+        if let Some((entry_idx, entry)) = transcript
             .entries()
             .iter()
             .enumerate()
             .rev()
             .find(|(_, e)| e.is_expandable())
-            .map(|(idx, _)| idx)
         {
             self.clear_selection();
             self.last_click = None;
             self.follow_tail = false;
-            self.toggle_entry_level(entry_idx, &cfg);
+            self.toggle_entry_level(entry_idx, entry, &cfg);
             return FullscreenExpandOutcome::ToggledEntry;
         }
         FullscreenExpandOutcome::None
@@ -1069,24 +1076,23 @@ fn build_fs_entry(
     );
     let mut lines = Vec::new();
     let mut meta = Vec::new();
-    let mut line_map: Vec<usize> = Vec::with_capacity(rendered.lines.len());
-    for (raw, m) in rendered.lines {
-        line_map.push(lines.len());
-        for (wline, wm) in rewrap_visual_line_with_meta(raw, m, body_w) {
+    let mut hit_zones = Vec::new();
+    for (logical_idx, (raw, m)) in rendered.lines.into_iter().enumerate() {
+        let base_visual_row = lines.len();
+        let line_hz: Vec<InlineHitZone> = rendered
+            .hit_zones
+            .iter()
+            .copied()
+            .filter(|hz| hz.line_offset == logical_idx)
+            .collect();
+        let (wrapped, mapped_hz) =
+            rewrap_visual_line_with_hit_zones(raw, m, body_w, base_visual_row, &line_hz);
+        for (wline, wm) in wrapped {
             lines.push(wline);
             meta.push(wm);
         }
+        hit_zones.extend(mapped_hz);
     }
-    let hit_zones = rendered
-        .hit_zones
-        .into_iter()
-        .filter_map(|mut hz| {
-            hz.line_offset = *line_map.get(hz.line_offset)?;
-            hz.col_start = hz.col_start.min(body_w);
-            hz.col_end = hz.col_end.min(body_w);
-            (hz.col_end > hz.col_start).then_some(hz)
-        })
-        .collect();
     let end_line = start_line.saturating_add(lines.len());
     CachedFsEntry {
         entry_idx,
@@ -2779,5 +2785,160 @@ mod tests {
         assert!(txt.contains("t1_prog_07"), "{txt}"); // 30 - 24 + 1 = 07
         assert!(!txt.contains("t1_prog_06"), "{txt}"); // capped at 24 lines
         assert!(!txt.contains("$ cmd_two_alpha &&"), "{txt}"); // sibling stays collapsed
+    }
+
+    #[test]
+    fn narrow_wrapped_tool_card_pills_remain_clickable_on_wrapped_visual_rows() {
+        use serde_json::json;
+
+        let mut st = fullscreen_test_state(false);
+        let raw_cmd = (1..=6)
+            .map(|i| format!("echo wrapped_arg_{i}"))
+            .collect::<Vec<_>>()
+            .join(" && ");
+        let long_out = (1..=160)
+            .map(|i| format!("row_{i:03}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let hdr =
+            crate::transcript::format_tool_header("shell_exec", Some(&json!({"command": raw_cmd})));
+        st.transcript.push(TranscriptEntry::ToolExecution {
+            call_id: "c_narrow".to_owned(),
+            tool_name: "shell_exec".to_owned(),
+            header_summary: hdr,
+            input: Some(json!({"command": raw_cmd, "cwd": "crates/medal-tui"})),
+            output_preview: "row_001".to_owned(),
+            full_output: Some(long_out),
+            spill_path: Some("/tmp/narrow-spill.log".to_owned()),
+            original_output_bytes: Some(128 * 1024),
+            loaded_spill_output: None,
+            is_error: false,
+            duration_ms: 420,
+        });
+
+        // Width 60 (body_w = 59) wraps Stage 0 spilled footer & Stage 1 footer onto 2 visual rows
+        let area = Rect::new(0, 0, 60, 45);
+        let mut s0_buf = Buffer::empty(area);
+        render_fullscreen_workspace(&mut st, area, &mut s0_buf);
+        let s0_txt = buf_text(&s0_buf, area);
+        assert!(s0_txt.contains("[Inspect]"), "{s0_txt}");
+
+        // Find the footer [Inspect] on its wrapped row (distinct from the header row)
+        let (peek_x, peek_y) = find_substring_cell(&s0_buf, area, "[Peek +24]").expect("peek pill");
+        // Verify Stage 0 footer wraps onto 2 rows at width 60 (spilled tag pushes [Inspect] onto next row)
+        let footer_inspect = (peek_y..area.height)
+            .find_map(|y| find_substring_cell(&s0_buf, Rect::new(0, y, 60, 1), "[Inspect]"))
+            .expect("footer [Inspect] pill");
+        assert!(
+            footer_inspect.1 > peek_y || footer_inspect.0 > peek_x,
+            "expected footer [Inspect] after [Peek +24]"
+        );
+
+        // Clicking [Inspect] on the wrapped row must open ToolInspector
+        assert!(send_click(&mut st, footer_inspect.0 + 1, footer_inspect.1, 60, 45).0);
+        assert!(matches!(
+            st.overlay,
+            Some(crate::popup::ActiveOverlay::ToolInspector(ref insp)) if insp.entry_idx == 1
+        ));
+        st.overlay = None;
+
+        // Now expand to Stage 1 Peek via clicking [Peek +24]
+        st.advance_clock(600);
+        assert!(send_click(&mut st, peek_x + 1, peek_y, 60, 45).0);
+        assert_eq!(
+            st.fullscreen.expanded_entries.get(&1).copied(),
+            Some(ToolExpandLevel::Peek { output_limit: 24 })
+        );
+
+        // Render Stage 1 at width 60: footer `[+30 more (136 left)] [Open Drawer] [Copy output] [Collapse]` wraps onto 2 visual rows!
+        st.fullscreen.jump_bottom();
+        let mut s1_buf = Buffer::empty(area);
+        render_fullscreen_workspace(&mut st, area, &mut s1_buf);
+        let (more_x, more_y) =
+            find_substring_cell(&s1_buf, area, "[+30 more").expect("stage1 more pill");
+        let (collapse_x, collapse_y) = (more_y..area.height)
+            .find_map(|y| find_substring_cell(&s1_buf, Rect::new(0, y, 60, 1), "[Collapse]"))
+            .expect("stage1 wrapped [Collapse] pill");
+        assert!(
+            collapse_y > more_y,
+            "expected Stage 1 footer [Collapse] to wrap onto a second visual row (more_y={more_y}, collapse_y={collapse_y}, more_x={more_x})\n{}",
+            buf_text(&s1_buf, area)
+        );
+
+        // Clicking [Collapse] on the wrapped second visual row MUST collapse the card!
+        st.advance_clock(600);
+        assert!(send_click(&mut st, collapse_x + 2, collapse_y, 60, 45).0);
+        assert!(!st.fullscreen.expanded_entries.contains_key(&1));
+    }
+
+    #[test]
+    fn command_report_expand_and_more_clicks_reveal_lines_and_clamp_step_label() {
+        let mut st = fullscreen_test_state(false);
+        let body_150 = (1..=150)
+            .map(|i| format!("report_line_{i:03}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        st.transcript.push(TranscriptEntry::CommandReport {
+            title: "Audit Report".to_owned(),
+            body: body_150,
+            is_diff: false,
+        });
+
+        let area = Rect::new(0, 0, 100, 40);
+        let mut buf0 = Buffer::empty(area);
+        render_fullscreen_workspace(&mut st, area, &mut buf0);
+        let txt0 = buf_text(&buf0, area);
+        assert!(txt0.contains("report_line_080"), "{txt0}");
+        assert!(!txt0.contains("report_line_081"), "{txt0}");
+        assert!(txt0.contains("[Expand]"), "{txt0}");
+
+        // First click on [Expand] MUST immediately reveal 30 more lines (80 -> 110)
+        let (ex, ey) = find_substring_cell(&buf0, area, "[Expand]").expect("expand pill");
+        assert!(send_click(&mut st, ex + 1, ey, 100, 40).0);
+        assert_eq!(
+            st.fullscreen.expanded_entries.get(&1).copied(),
+            Some(ToolExpandLevel::Peek { output_limit: 110 })
+        );
+
+        st.fullscreen.jump_bottom();
+        let mut buf1 = Buffer::empty(area);
+        render_fullscreen_workspace(&mut st, area, &mut buf1);
+        let txt1 = buf_text(&buf1, area);
+        assert!(txt1.contains("report_line_110"), "{txt1}");
+        assert!(!txt1.contains("report_line_111"), "{txt1}");
+        assert!(txt1.contains("[+30 more (40 left)]"), "{txt1}");
+
+        // Second click on [+30 more (40 left)] -> 140 lines, and next pill MUST clamp to [+10 more (10 left)]!
+        let (m1x, m1y) =
+            find_substring_cell(&buf1, area, "[+30 more (40 left)]").expect("more 30 pill");
+        st.advance_clock(600);
+        assert!(send_click(&mut st, m1x + 2, m1y, 100, 40).0);
+        assert_eq!(
+            st.fullscreen.expanded_entries.get(&1).copied(),
+            Some(ToolExpandLevel::Peek { output_limit: 140 })
+        );
+
+        st.fullscreen.jump_bottom();
+        let mut buf2 = Buffer::empty(area);
+        render_fullscreen_workspace(&mut st, area, &mut buf2);
+        let txt2 = buf_text(&buf2, area);
+        assert!(txt2.contains("report_line_140"), "{txt2}");
+        assert!(!txt2.contains("report_line_141"), "{txt2}");
+        assert!(
+            txt2.contains("[+10 more (10 left)]"),
+            "expected clamped [+10 more (10 left)], got:\n{txt2}"
+        );
+
+        // Third click on [+10 more (10 left)] reveals all remaining lines up to 150
+        let (m2x, m2y) =
+            find_substring_cell(&buf2, area, "[+10 more (10 left)]").expect("more 10 pill");
+        st.advance_clock(600);
+        assert!(send_click(&mut st, m2x + 2, m2y, 100, 40).0);
+        st.fullscreen.jump_bottom();
+        let mut buf3 = Buffer::empty(area);
+        render_fullscreen_workspace(&mut st, area, &mut buf3);
+        let txt3 = buf_text(&buf3, area);
+        assert!(txt3.contains("report_line_150"), "{txt3}");
+        assert!(!txt3.contains("more ("), "{txt3}");
     }
 }

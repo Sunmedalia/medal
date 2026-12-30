@@ -870,12 +870,32 @@ async fn resume_restores_provider_model_effort_mode_todos_fork_and_handles_auth_
         5_000,
         EntryPayload::PolicyModeChanged {
             previous: PolicyMode::AutoEdit,
-            current: PolicyMode::BypassApprovals,
+            current: PolicyMode::DangerouslyBypassAll,
         },
     );
     for entry in [&e1, &e2, &e3, &e4, &e5] {
         store.append(&target_sid, entry).await?;
     }
+
+    // 1b. Persisted session saved in BypassApprovals (--full-auto): under --no-sandbox it must clamp to Standard
+    let bypass_sid = SessionId::new();
+    store
+        .append(
+            &bypass_sid,
+            &SessionEntry::new(
+                None,
+                5_500,
+                EntryPayload::SessionCreated {
+                    model: "local-a".to_owned(),
+                    provider: Some("local-gw-a".to_owned()),
+                    system_prompt: "sys".to_owned(),
+                    workspace_root: Some(std::fs::canonicalize(&ws)?.display().to_string()),
+                    thinking: None,
+                    policy_mode: Some(PolicyMode::BypassApprovals),
+                },
+            ),
+        )
+        .await?;
 
     // 2. Persisted session whose model requires missing credentials (hermetic: custom non-local HTTPS gateway)
     let missing_auth_sid = SessionId::new();
@@ -943,22 +963,33 @@ async fn resume_restores_provider_model_effort_mode_todos_fork_and_handles_auth_
     let wired = spawn_wired_session(&cfg, provider, None, None).await?;
     let mut ctrl = SessionController::new(wired, cfg, Some(global), None, catalog);
 
-    // A) Auto-restore model, provider, disabled thinking, BypassApprovals, and hydrated TodoStore
+    // A) Auto-restore model, provider, disabled thinking, DangerouslyBypassAll, and hydrated TodoStore
     let mut out_a = Vec::new();
     let mut sink_a = TerminalRenderer::new(&mut out_a, Theme::new(false), None);
     ctrl.switch_session(target_sid, None, &mut sink_a).await?;
     assert_eq!(ctrl.cfg.model_id, "local-b");
     assert_eq!(ctrl.cfg.catalog_entry.provider_id, "local-gw-b");
     assert_eq!(ctrl.cfg.thinking, ThinkingConfig::disabled());
-    assert_eq!(ctrl.policy_mode, PolicyMode::BypassApprovals);
-    assert_eq!(ctrl.cfg.policy_mode, PolicyMode::BypassApprovals);
+    assert_eq!(ctrl.policy_mode, PolicyMode::DangerouslyBypassAll);
+    assert_eq!(ctrl.cfg.policy_mode, PolicyMode::DangerouslyBypassAll);
     assert_eq!(ctrl.wired.todo_store().get().len(), 1);
     assert_eq!(
         ctrl.wired.todo_store().get()[0].content,
         "finish pillar wiring"
     );
 
-    // B) restore_bypass_modes = false clamps BypassApprovals -> Standard with warning notice
+    // A2) BypassApprovals (--full-auto) under --no-sandbox must clamp to Standard with warning
+    let mut out_a2 = Vec::new();
+    let mut sink_a2 = TerminalRenderer::new(&mut out_a2, Theme::new(false), None);
+    ctrl.switch_session(bypass_sid, None, &mut sink_a2).await?;
+    assert_eq!(ctrl.policy_mode, PolicyMode::Standard);
+    let text_a2 = String::from_utf8(out_a2)?;
+    assert!(
+        text_a2.contains("OS sandbox"),
+        "expected sandbox clamp notice for BypassApprovals under --no-sandbox: {text_a2}"
+    );
+
+    // B) restore_bypass_modes = false clamps DangerouslyBypassAll -> Standard with warning notice
     ctrl.cfg.resume = ResumeConfig {
         restore_bypass_modes: false,
         ..ResumeConfig::default()
@@ -1074,7 +1105,7 @@ peek_output_max_lines = 180
     )?;
 
     ctrl.reload_from_disk(None).await?;
-    assert!(ctrl.cfg.config_warnings.is_empty());
+    assert_eq!(ctrl.cfg.config_warnings, Vec::<String>::new());
     assert_eq!(ctrl.cfg.max_turn_steps, None);
     assert_eq!(ctrl.cfg.max_turn_duration_secs, Some(900));
     assert_eq!(ctrl.cfg.subagent_timeout_secs, None);
