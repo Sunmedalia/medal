@@ -33,3 +33,20 @@ pub async fn apply_thinking(
     *configured = target;
     Ok(event)
 }
+
+/// 格式化策略模式为人类可读小写标签。
+pub fn format_policy_mode(mode: PolicyMode) -> &'static str {
+    if mode == PolicyMode::Standard {
+        "standard"
+    } else if mode == PolicyMode::Plan {
+        "plan"
+    } else if mode == PolicyMode::AutoEdit {
+        "auto-edit"
+    } else if mode == PolicyMode::BypassApprovals {
+        "bypass-approvals"
+    } else if mode == PolicyMode::DangerouslyBypassAll {
+        "dangerously-bypass-all"
+    } else {
+        "custom"
+    }
+}

@@ -15,8 +15,8 @@ use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
-use crate::catalog_cache::default_medal_home;
-use crate::error::CliError;
+use crate::error::AppError;
+use crate::paths::default_medal_home;
 
 /// 全局信任清单文件名（位于 `~/.medal/` 下）。
 pub const TRUSTED_PROJECTS_FILENAME: &str = "trusted_projects.json";
@@ -70,14 +70,14 @@ impl TrustedProjectsStore {
     }
 
     /// 从指定路径读取项目信任存储；文件不存在时返回空存储。
-    pub fn load(path: &Path) -> Result<Self, CliError> {
+    pub fn load(path: &Path) -> Result<Self, AppError> {
         let raw = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Self::new()),
-            Err(err) => return Err(CliError::Io(err)),
+            Err(err) => return Err(AppError::Io(err)),
         };
         serde_json::from_str(&raw).map_err(|err| {
-            CliError::Parse(format!(
+            AppError::Parse(format!(
                 "failed to parse trusted projects store '{}': {err}",
                 path.display()
             ))
@@ -85,7 +85,7 @@ impl TrustedProjectsStore {
     }
 
     /// 以原子临时文件方式写盘（Unix 强制 `0600` 权限）。
-    pub fn save(&self, path: &Path) -> Result<(), CliError> {
+    pub fn save(&self, path: &Path) -> Result<(), AppError> {
         use std::io::Write as _;
 
         let parent = path
@@ -94,7 +94,7 @@ impl TrustedProjectsStore {
             .unwrap_or_else(|| Path::new("."));
         std::fs::create_dir_all(parent)?;
         let body = serde_json::to_string_pretty(self).map_err(|err| {
-            CliError::Parse(format!("failed to serialize trusted projects store: {err}"))
+            AppError::Parse(format!("failed to serialize trusted projects store: {err}"))
         })?;
         let mut tmp = NamedTempFile::new_in(parent)?;
         #[cfg(unix)]
@@ -107,7 +107,7 @@ impl TrustedProjectsStore {
         tmp.write_all(body.as_bytes())?;
         tmp.write_all(b"\n")?;
         tmp.as_file().sync_all()?;
-        tmp.persist(path).map_err(|err| CliError::Io(err.error))?;
+        tmp.persist(path).map_err(|err| AppError::Io(err.error))?;
         Ok(())
     }
 
@@ -168,10 +168,10 @@ pub fn is_project_config_trusted_at(
 pub fn record_project_config_trust(
     workspace_root: &Path,
     config_bytes: &[u8],
-) -> Result<String, CliError> {
+) -> Result<String, AppError> {
     let medal_home = default_medal_home();
     if !medal_home.is_absolute() {
-        return Err(CliError::Config(
+        return Err(AppError::Config(
             "cannot persist project trust without an absolute HOME directory".to_owned(),
         ));
     }
@@ -184,7 +184,7 @@ pub fn record_project_config_trust_at(
     store_path: &Path,
     workspace_root: &Path,
     config_bytes: &[u8],
-) -> Result<String, CliError> {
+) -> Result<String, AppError> {
     let mut store = match TrustedProjectsStore::load(store_path) {
         Ok(existing) => existing,
         Err(err) => {
@@ -198,7 +198,7 @@ pub fn record_project_config_trust_at(
 }
 
 /// 从默认 `~/.medal/trusted_projects.json` 中移除指定工作区的信任记录。
-pub fn revoke_project_config_trust(workspace_root: &Path) -> Result<bool, CliError> {
+pub fn revoke_project_config_trust(workspace_root: &Path) -> Result<bool, AppError> {
     let medal_home = default_medal_home();
     if !medal_home.is_absolute() {
         return Ok(false);
@@ -211,7 +211,7 @@ pub fn revoke_project_config_trust(workspace_root: &Path) -> Result<bool, CliErr
 pub fn revoke_project_config_trust_at(
     store_path: &Path,
     workspace_root: &Path,
-) -> Result<bool, CliError> {
+) -> Result<bool, AppError> {
     if !store_path.is_file() {
         return Ok(false);
     }

@@ -11,5 +11,13 @@ description = "Frontend-independent application services for medal sessions."
 medal-core.workspace = true
 medal-protocol.workspace = true
 
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ring.workspace = true
+tempfile.workspace = true
+tracing.workspace = true
+fd-lock.workspace = true
+
 [lints]
 workspace = true

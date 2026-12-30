@@ -2,5 +2,15 @@
 mod reconfigure;
 pub use reconfigure::{ChangeKind, RuntimeServices};
 
-mod settings;
+pub mod settings;
 pub use settings::{apply_policy_mode, apply_thinking};
+pub mod auth;
+pub mod custom;
+pub mod error;
+pub mod history;
+pub mod memory;
+pub mod paths;
+pub mod permissions;
+pub mod resume;
+pub mod review;
+pub mod trust;

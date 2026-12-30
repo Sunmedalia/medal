@@ -1,6 +1,6 @@
 //! `medal` CLI 组合根（Layer 4）：串联配置加载、`models.dev` 目录、项目记忆、运行时装配与终端交互。
 
-pub mod auth;
+pub use medal_app::auth;
 pub mod catalog_cache;
 pub mod cli;
 pub mod clipboard;
@@ -11,13 +11,13 @@ pub mod doctor;
 pub mod editor;
 pub mod error;
 pub mod input;
-pub mod memory;
+pub use medal_app::memory;
 pub mod output;
 pub mod prompt;
 pub mod render;
 pub mod repl;
 pub mod sandbox_install;
-pub mod trust;
+pub use medal_app::trust;
 pub mod tui_bridge;
 pub mod tui_ops;
 pub mod update;
@@ -592,7 +592,9 @@ async fn resolve_initial_resume_id(
         return Ok(Some(exact));
     }
     let metas = JsonlSessionStore::new(session_dir).list_sessions().await?;
-    resolve_session_id_prefix(&metas, raw).map(Some)
+    resolve_session_id_prefix(&metas, raw)
+        .map(Some)
+        .map_err(Into::into)
 }
 
 async fn resolve_initial_fork(
@@ -616,7 +618,9 @@ async fn resolve_initial_fork(
         .await?;
     let state = SessionState::from_entries(sid, entries)?;
     let branch = state.active_branch()?;
-    resolve_entry_id_prefix(&branch, query).map(Some)
+    resolve_entry_id_prefix(&branch, query)
+        .map(Some)
+        .map_err(Into::into)
 }
 
 async fn execute_headless_turn(

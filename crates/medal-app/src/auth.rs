@@ -7,11 +7,11 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use fd_lock::RwLock as FdRwLock;
-use medal_provider::WireProtocol;
+use medal_protocol::WireProtocol;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
-use crate::error::CliError;
+use crate::error::AppError;
 
 const AUTH_STORE_VERSION: u32 = 1;
 const DEFAULT_KEYCHAIN_SERVICE: &str = "medal-cli";
@@ -48,13 +48,13 @@ impl AuthStore {
     }
 
     /// 空白输入仅能复用原端点的密钥，不能将其重新绑定到另一个地址。
-    pub(crate) fn key_for_update(
+    pub fn key_for_update(
         &self,
         provider_id: &str,
         key: Option<&str>,
         base_url: Option<&str>,
         is_custom: bool,
-    ) -> Result<String, CliError> {
+    ) -> Result<String, AppError> {
         fn normalize(url: &str) -> &str {
             url.trim_end_matches('/')
         }
@@ -66,7 +66,7 @@ impl AuthStore {
             if existing.has_secret()
                 && existing.base_url().map(normalize) != base_url.map(normalize)
             {
-                return Err(CliError::Config(
+                return Err(AppError::Config(
                     "Base URL changed; enter a new API key or remove the old credential first"
                         .into(),
                 ));
@@ -76,7 +76,7 @@ impl AuthStore {
         if is_custom && base_url.is_some() {
             return Ok(String::new());
         }
-        Err(CliError::Parse("API key must not be empty".to_owned()))
+        Err(AppError::Parse("API key must not be empty".to_owned()))
     }
 
     /// 规范化提供商键名并写入或更新凭据。
@@ -152,13 +152,13 @@ impl StoredCredential {
     }
 
     /// 解析实际密钥值：对 `ApiKey` 直接返回原文，对 `Keychain` 按需向系统钥匙串查询。
-    pub fn resolve_secret(&self) -> Result<String, CliError> {
+    pub fn resolve_secret(&self) -> Result<String, AppError> {
         match self {
             Self::ApiKey { key, .. } => Ok(key.clone()),
             Self::Keychain {
                 service, account, ..
             } => load_keychain_secret(service, account)?.ok_or_else(|| {
-                CliError::Config(format!("keychain entry '{service}/{account}' not found"))
+                AppError::Config(format!("keychain entry '{service}/{account}' not found"))
             }),
         }
     }
@@ -319,9 +319,9 @@ pub fn load_auth_store_lenient(path: &Path) -> (AuthStore, Option<String>) {
 }
 
 /// 以排他 `flock` 写锁、原子临时文件与 Unix `0600` 权限将凭据存储写入磁盘。
-pub fn save_auth_store(path: &Path, store: &AuthStore) -> Result<(), CliError> {
+pub fn save_auth_store(path: &Path, store: &AuthStore) -> Result<(), AppError> {
     if !path.is_absolute() {
-        return Err(CliError::Config(
+        return Err(AppError::Config(
             "saving credentials requires an absolute HOME".into(),
         ));
     }
@@ -342,7 +342,7 @@ pub fn save_auth_store(path: &Path, store: &AuthStore) -> Result<(), CliError> {
     let _write_guard = lock_file.write()?;
 
     let mut payload = serde_json::to_string_pretty(store)
-        .map_err(|err| CliError::Parse(format!("failed to serialize auth store: {err}")))?;
+        .map_err(|err| AppError::Parse(format!("failed to serialize auth store: {err}")))?;
     payload.push('\n');
 
     let mut tmp = NamedTempFile::new_in(parent)?;
@@ -353,7 +353,7 @@ pub fn save_auth_store(path: &Path, store: &AuthStore) -> Result<(), CliError> {
     }
     tmp.write_all(payload.as_bytes())?;
     tmp.as_file().sync_all()?;
-    tmp.persist(path).map_err(|err| CliError::Io(err.error))?;
+    tmp.persist(path).map_err(|err| AppError::Io(err.error))?;
     Ok(())
 }
 
@@ -382,10 +382,10 @@ pub fn store_keychain_credential(
     secret: &str,
     base_url: Option<String>,
     protocol: Option<WireProtocol>,
-) -> Result<StoredCredential, CliError> {
+) -> Result<StoredCredential, AppError> {
     let account = normalize_provider_id(provider_id);
     if account.is_empty() {
-        return Err(CliError::Parse("provider_id must not be empty".to_owned()));
+        return Err(AppError::Parse("provider_id must not be empty".to_owned()));
     }
     store_keychain_secret(DEFAULT_KEYCHAIN_SERVICE, &account, secret)?;
     Ok(StoredCredential::Keychain {
@@ -397,12 +397,12 @@ pub fn store_keychain_credential(
 }
 
 /// 向操作系统钥匙串写入（或覆盖）一条通用密钥（零 `unsafe`；不通过命令行 argv 暴露明文密钥）。
-pub fn store_keychain_secret(service: &str, account: &str, secret: &str) -> Result<(), CliError> {
+pub fn store_keychain_secret(service: &str, account: &str, secret: &str) -> Result<(), AppError> {
     if [service, account, secret]
         .iter()
         .any(|s| s.contains('\n') || s.contains('\r') || s.contains('\0'))
     {
-        return Err(CliError::Parse(
+        return Err(AppError::Parse(
             "keychain fields must not contain control newlines or NUL bytes".to_owned(),
         ));
     }
@@ -422,7 +422,7 @@ pub fn store_keychain_secret(service: &str, account: &str, secret: &str) -> Resu
         }
         let output = child.wait_with_output()?;
         if !output.status.success() {
-            return Err(CliError::Config(format!(
+            return Err(AppError::Config(format!(
                 "macOS Keychain failed to store secret for '{service}/{account}'"
             )));
         }
@@ -448,7 +448,7 @@ pub fn store_keychain_secret(service: &str, account: &str, secret: &str) -> Resu
         }
         let status = child.wait()?;
         if !status.success() {
-            return Err(CliError::Config(format!(
+            return Err(AppError::Config(format!(
                 "Linux Secret Service failed to store secret for '{service}/{account}'"
             )));
         }
@@ -457,7 +457,7 @@ pub fn store_keychain_secret(service: &str, account: &str, secret: &str) -> Resu
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (service, account, secret);
-        Err(CliError::Config(
+        Err(AppError::Config(
             "system keychain is not supported on this platform".to_owned(),
         ))
     }
@@ -478,7 +478,7 @@ fn format_macos_security_add_cmd(service: &str, account: &str, secret: &str) -> 
 }
 
 /// 从操作系统钥匙串读取一条通用密钥；若条目不存在返回 `Ok(None)`。
-pub fn load_keychain_secret(service: &str, account: &str) -> Result<Option<String>, CliError> {
+pub fn load_keychain_secret(service: &str, account: &str) -> Result<Option<String>, AppError> {
     #[cfg(target_os = "macos")]
     {
         let output = std::process::Command::new("/usr/bin/security")
@@ -509,7 +509,7 @@ pub fn load_keychain_secret(service: &str, account: &str) -> Result<Option<Strin
 }
 
 /// 从操作系统钥匙串删除指定条目。
-pub fn delete_keychain_secret(service: &str, account: &str) -> Result<(), CliError> {
+pub fn delete_keychain_secret(service: &str, account: &str) -> Result<(), AppError> {
     #[cfg(target_os = "macos")]
     {
         let _ = std::process::Command::new("/usr/bin/security")
@@ -556,7 +556,7 @@ pub fn check_auth_permissions(path: &Path) -> AuthPermStatus {
 }
 
 /// 将 `auth.json` 权限修复为仅当前用户可读写（Unix `0600`）。
-pub fn repair_auth_permissions(path: &Path) -> Result<(), CliError> {
+pub fn repair_auth_permissions(path: &Path) -> Result<(), AppError> {
     if !path.exists() {
         return Ok(());
     }

@@ -1,5 +1,6 @@
 //! REPL 与 TUI 共享会话控制器。业务提交交给 medal-app，适配器和终端由 CLI 装配。
 
+use medal_app::permissions::{select_rule, unique_rule_id};
 mod lifecycle;
 mod reconfigure;
 
@@ -721,24 +722,7 @@ impl SessionController {
 
     /// 按 1-based 序号或规则 ID 移除一条用户权限规则、持久化到 `config.toml` 并立即热更新策略引擎。
     pub async fn remove_permission_rule(&mut self, selector: &str) -> Result<String, CliError> {
-        let trimmed = selector.trim();
-        let target_rule = if let Ok(one_based) = trimmed.parse::<usize>() {
-            if one_based == 0 || one_based > self.cfg.policy_rules.len() {
-                return Err(CliError::Parse(format!(
-                    "rule index {one_based} out of range (1..={})",
-                    self.cfg.policy_rules.len()
-                )));
-            }
-            self.cfg.policy_rules[one_based - 1].clone()
-        } else {
-            self.cfg
-                .policy_rules
-                .iter()
-                .find(|r| r.id == trimmed)
-                .cloned()
-                .ok_or_else(|| CliError::Parse(format!("permission rule '{trimmed}' not found")))?
-        };
-
+        let target_rule = select_rule(&self.cfg.policy_rules, selector)?;
         if self.cfg.ephemeral {
             let mut next_cfg = self.cfg.clone();
             next_cfg.policy_mode = self.policy_mode;
@@ -1670,25 +1654,6 @@ fn build_provider_for_interactive_with_shared(
             ))
         }
         Err(other) => Err(other),
-    }
-}
-
-fn unique_rule_id(base: &str, existing: &[PolicyRule]) -> String {
-    let base_clean = if base.trim().is_empty() {
-        "user-rule"
-    } else {
-        base.trim()
-    };
-    if !existing.iter().any(|r| r.id == base_clean) {
-        return base_clean.to_owned();
-    }
-    let mut seq = 2usize;
-    loop {
-        let candidate = format!("{base_clean}-{seq}");
-        if !existing.iter().any(|r| r.id == candidate) {
-            return candidate;
-        }
-        seq = seq.saturating_add(1);
     }
 }
 

@@ -1,7 +1,7 @@
 //! 可扩展斜杠命令注册表、命令元信息与自定义 Markdown 命令调度中心。
 
 pub mod builtin;
-pub mod custom;
+pub use medal_app::custom;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

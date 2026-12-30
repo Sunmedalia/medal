@@ -96,7 +96,7 @@ pub fn discover_memory_files(medal_home: &Path, workspace_root: &Path) -> Vec<Me
         }
         let remaining = MAX_TOTAL_MEMORY_BYTES.saturating_sub(total_bytes);
         let cap = MAX_MEMORY_FILE_BYTES.min(remaining);
-        let Ok((raw, truncated)) = crate::input::read_text_prefix(&canonical, cap) else {
+        let Ok((raw, truncated)) = read_text_prefix(&canonical, cap) else {
             continue;
         };
         let bounded = raw.trim().to_owned();
@@ -179,6 +179,29 @@ fn find_git_root(start: &Path) -> Option<PathBuf> {
         cursor = dir.parent();
     }
     None
+}
+
+pub fn read_text_prefix(path: &Path, cap: usize) -> std::io::Result<(String, bool)> {
+    use std::io::{Error, ErrorKind, Read};
+    let mut bytes = Vec::new();
+    let limit = u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1);
+    std::fs::File::open(path)?
+        .take(limit)
+        .read_to_end(&mut bytes)?;
+    let truncated = bytes.len() > cap;
+    bytes.truncate(cap);
+    if bytes.contains(&0) {
+        return Err(Error::new(ErrorKind::InvalidData, "binary file"));
+    }
+    let text = match std::str::from_utf8(&bytes) {
+        Ok(s) => s,
+        Err(e) if truncated && e.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..e.valid_up_to()])
+                .map_err(|err| Error::new(ErrorKind::InvalidData, err))?
+        }
+        Err(e) => return Err(Error::new(ErrorKind::InvalidData, e)),
+    };
+    Ok((text.to_owned(), truncated))
 }
 
 #[cfg(test)]

@@ -104,7 +104,7 @@ fn scan_commands_dir(root: &Path, scope: CustomCommandScope, out: &mut Vec<Custo
         let Some(name) = command_name_from_rel_path(rel) else {
             continue;
         };
-        let Ok((raw, false)) = crate::input::read_text_prefix(&file_path, 256 * 1024) else {
+        let Ok((raw, false)) = crate::memory::read_text_prefix(&file_path, 256 * 1024) else {
             continue;
         };
         let (fm, body) = parse_markdown_command(&raw);
