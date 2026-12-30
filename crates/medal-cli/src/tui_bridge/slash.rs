@@ -617,10 +617,7 @@ async fn sync_state_after_slash_continue(
         ctx.state
             .apply_tui_event(TuiEvent::SessionUpdated(info), width);
     }
-    if !sink_actions.is_empty() && Box::pin(dispatch_actions(sink_actions, ctx)).await? {
-        return Ok(true);
-    }
-    Ok(false)
+    Ok(!sink_actions.is_empty() && Box::pin(dispatch_actions(sink_actions, ctx)).await?)
 }
 
 pub(crate) fn collect_slash_items(registry: &SlashCommandRegistry) -> Vec<SlashCommandItem> {

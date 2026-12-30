@@ -1998,7 +1998,7 @@ fn apply_agent_batch_defers_markdown_flush_to_single_batch_end_flush() {
         "expected exactly 1 batch-end Markdown flush"
     );
     let flushed = st.take_pending_scrollback();
-    assert!(!flushed.is_empty());
+    assert_ne!(flushed.len(), 0);
     assert_eq!(st.md_scrollback_flush_count, 1);
 
     // Even calling apply_agent_event in a loop defers flush until take_pending_scrollback()
@@ -2013,7 +2013,7 @@ fn apply_agent_batch_defers_markdown_flush_to_single_batch_end_flush() {
     }
     assert_eq!(st.md_scrollback_flush_count, 1);
     let flushed2 = st.take_pending_scrollback();
-    assert!(!flushed2.is_empty());
+    assert_ne!(flushed2.len(), 0);
     assert_eq!(st.md_scrollback_flush_count, 2);
 }
 
@@ -2499,8 +2499,8 @@ fn step_retry_discards_uncommitted_step_buffers_and_shows_retry_status() {
         },
         80,
     );
-    assert!(!st.turn.markdown.full_markdown().is_empty());
-    assert!(!st.turn.streaming_tool_calls.is_empty());
+    assert_ne!(st.turn.markdown.full_markdown(), "");
+    assert_ne!(st.turn.streaming_tool_calls.len(), 0);
 
     // StepRetry resets uncommitted buffers and surfaces transient status message
     st.apply_agent_event(
@@ -2682,7 +2682,7 @@ fn step_retry_rolls_back_ghost_thinking_bytes_and_inline_scrollback() {
             |e| matches!(e, TranscriptEntry::Thinking { text, .. } if text == "aborted thought")
         )
     );
-    assert!(!st.pending_scrollback.is_empty());
+    assert_ne!(st.pending_scrollback.len(), 0);
 
     // StepRetry BEFORE take_pending_scrollback: discards ghost Thinking, bytes, AND pending_scrollback with NO divider
     st.apply_agent_event(
@@ -2720,7 +2720,7 @@ fn step_retry_rolls_back_ghost_thinking_bytes_and_inline_scrollback() {
         80,
     );
     let flushed_lines = st.take_pending_scrollback();
-    assert!(!flushed_lines.is_empty());
+    assert_ne!(flushed_lines.len(), 0);
     assert!(st.turn.step_scrollback_flushed);
 
     st.apply_agent_event(
@@ -2834,7 +2834,7 @@ fn model_tool_call_dropped_and_model_step_reset_clean_partial_state() {
         ],
         80,
     );
-    assert!(!st.take_pending_scrollback().is_empty());
+    assert_ne!(st.take_pending_scrollback().len(), 0);
 
     st.apply_agent_event(
         AgentEvent::ModelStepReset {

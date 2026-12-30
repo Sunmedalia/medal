@@ -1405,7 +1405,7 @@ mod tests {
                     store.append(&sid, &entry).await.unwrap();
                     if seq % 3 == 0 {
                         let snapshot = store.load_entries(&sid).await.unwrap();
-                        assert!(!snapshot.is_empty());
+                        assert_ne!(snapshot.len(), 0);
                     }
                 }
             }));
