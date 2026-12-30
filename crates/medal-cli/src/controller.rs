@@ -356,11 +356,12 @@ impl SessionController {
         }
     }
 
-    /// 删除非活跃的持久化会话。
-    pub fn delete_saved_session(&self, sid: SessionId) -> Result<(), CliError> {
-        self.history().validate_delete(sid)?;
-        std::fs::remove_file(self.cfg.session_dir.join(format!("{sid}.jsonl")))?;
-        Ok(())
+    /// 删除非活跃的持久化会话（统一经由 `medal-app` 与存储层会话写锁校验）。
+    pub async fn delete_saved_session(&self, sid: SessionId) -> Result<(), CliError> {
+        self.history()
+            .delete(&JsonlSessionStore::new(&self.cfg.session_dir), sid)
+            .await
+            .map_err(Into::into)
     }
 
     /// 通过运行时或会话存储更新标题。
@@ -377,12 +378,8 @@ impl SessionController {
             .history()
             .export(&JsonlSessionStore::new(&self.cfg.session_dir), sid, false)
             .await?;
-        let full = sid.to_string();
-        let short = &full[..full.len().min(8)];
-        let out_path = self
-            .cfg
-            .workspace_root
-            .join(format!("medal-export-{short}.md"));
+        let out_path =
+            medal_app::sessions::export::default_export_path(&self.cfg.workspace_root, sid, false);
         write_last_message_file(&out_path, &rendered)?;
         Ok(out_path)
     }

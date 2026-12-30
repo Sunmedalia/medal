@@ -297,6 +297,7 @@ fn approval_overlay_renders_narrow_and_tall_layouts_with_click_targets() {
         input: serde_json::json!({"command": "echo ok"}),
         capability: CapabilityKind::ProcessExec,
         reason: "allow shell".to_owned(),
+        options: medal_protocol::ApprovalOptions::default(),
     });
     let app_area = Rect::new(0, 0, 50, 9);
     let mut app_buf = Buffer::empty(app_area);
@@ -385,6 +386,7 @@ fn generic_mcp_approval_json_preview_is_bounded() {
         }),
         capability: CapabilityKind::Network,
         reason: "MCP external call".to_owned(),
+        options: medal_protocol::ApprovalOptions::default(),
     };
     let preview = build_approval_preview_lines(&req, 80, &theme);
     assert!(

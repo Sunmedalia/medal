@@ -8,7 +8,7 @@ use crate::tui_bridge::{
 };
 
 pub(crate) async fn handle_delete_session(ctx: &mut BridgeCtx, sid: SessionId) {
-    let feedback = match ctx.ctrl.delete_saved_session(sid) {
+    let feedback = match ctx.ctrl.delete_saved_session(sid).await {
         Ok(()) => {
             let full = sid.to_string();
             (

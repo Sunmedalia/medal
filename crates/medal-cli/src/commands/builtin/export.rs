@@ -1,7 +1,8 @@
-use super::sessions::active_session_state;
 use crate::commands::CommandExecContext;
 use crate::error::CliError;
 use crate::render::CommandSink;
+use medal_app::sessions::{Sessions, export as session_export};
+use medal_store::JsonlSessionStore;
 use std::path::PathBuf;
 
 pub(super) async fn handle_export_cmd<S: CommandSink>(
@@ -20,32 +21,27 @@ pub(super) async fn handle_export_cmd<S: CommandSink>(
         }
     }
 
-    let state = active_session_state(ctx).await?;
-    let branch = state.active_branch()?;
-    let content = render_export_content(&state, &branch, as_json)?;
-
-    let short = ctx.session_id.to_string();
-    let short_prefix = &short[..short.len().min(8)];
-    let ext = if as_json { "json" } else { "md" };
-    let out_path = match target_path {
-        Some(p) if p.is_absolute() => p,
-        Some(p) => ctx.cfg.workspace_root.join(p),
-        None => ctx
-            .cfg
-            .workspace_root
-            .join(format!("medal-export-{short_prefix}.{ext}")),
-    };
-
-    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
+    let store = JsonlSessionStore::new(&ctx.cfg.session_dir);
+    let exported = Sessions {
+        active: ctx.handle,
+        ephemeral: ctx.cfg.ephemeral,
     }
-    std::fs::write(&out_path, content)?;
+    .export_with_meta(&store, ctx.session_id, as_json)
+    .await?;
+
+    let out_path = session_export::resolve_export_path(
+        &ctx.cfg.workspace_root,
+        ctx.session_id,
+        target_path.as_deref(),
+        as_json,
+    );
+    session_export::write_export_file(&out_path, &exported.content)?;
     ctx.renderer.write_notice(&format!(
         "exported {} entries to {}",
-        branch.len(),
+        exported.entry_count,
         out_path.display()
     ))?;
     Ok(())
 }
 
-pub use medal_app::history::render_export_content;
+pub use medal_app::sessions::export::render_export_content;

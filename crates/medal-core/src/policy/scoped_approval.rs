@@ -1,11 +1,43 @@
 //! 会话级精细作用域审批建议与安全参数校验。
 
-use medal_protocol::CapabilityKind;
+use medal_protocol::{ApprovalDecision, ApprovalOptions, CapabilityKind};
 use serde_json::Value;
 
 use super::PolicyContext;
 use super::shell_lexer::tokenize_shell_command;
 use super::shell_policy::contains_parent_path_traversal;
+
+/// 统一计算单次工具审批的可用审批选项与会话级授权范围。
+///
+/// - Shell 执行类工具（`shell_exec` / `shell_bg_start`）仅在命中安全作用域白名单时允许细粒度
+///   [`ApprovalDecision::ApprovePatternForSession`]；复合/联网/解释器命令禁用会话级放行；
+/// - 其他工具默认允许 [`ApprovalDecision::ApproveForSession`]；
+/// - `read_only_locked` 为 `true`（如 `--sandbox read-only`）时禁用 `Auto-Edit` 选项。
+pub fn compute_approval_options(
+    tool_name: &str,
+    input: &Value,
+    read_only_locked: bool,
+) -> ApprovalOptions {
+    let is_shell = matches!(tool_name, "shell_exec" | "shell_bg_start");
+    let (session_decision, session_scope) = if is_shell {
+        match suggest_session_approval_scope(tool_name, input) {
+            Some(pattern) => (
+                Some(ApprovalDecision::ApprovePatternForSession {
+                    pattern: pattern.clone(),
+                }),
+                Some(pattern),
+            ),
+            None => (None, None),
+        }
+    } else {
+        (Some(ApprovalDecision::ApproveForSession), None)
+    };
+    ApprovalOptions {
+        session_decision,
+        session_scope,
+        allow_auto_edit: !read_only_locked,
+    }
+}
 
 /// - 含联网请求（`allow_network: true`）、管道/链式操作符（`&&`/`||`/`;`/`|`/`&`/换行）、
 ///   重定向、变量/命令替换、注释、通配符/波浪号展开、未闭合引号、前置环境变量赋值或路径前缀（`./`、`/`）时，

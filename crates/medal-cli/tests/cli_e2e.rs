@@ -974,3 +974,146 @@ async fn headless_client_resumes_streams_approves_and_cancels() -> TestResult {
     resumed.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn cross_process_cli_rename_and_delete_are_blocked_while_active_session_runs() -> TestResult {
+    use medal_app::sessions::Sessions;
+
+    let ws = tempdir()?;
+    let sessions = tempdir()?;
+    let mut cli = Cli::try_parse_from([
+        "medal",
+        "--no-sandbox",
+        "--mode",
+        "standard",
+        "--model",
+        "claude-sonnet-5-6",
+    ])?;
+    cli.workspace = ws.path().to_owned();
+    cli.session_dir = Some(sessions.path().to_owned());
+    let cfg = resolve_config(&cli, None, None, &ModelCatalog::builtin(), false, |_| None)?;
+
+    let provider = Arc::new(ScriptedCliProvider::new(vec![
+        text_step("reply 1"),
+        text_step("reply 2"),
+    ]));
+    let store = JsonlSessionStore::new(sessions.path());
+    let mut active = spawn_wired_session(&cfg, provider.clone(), None, None).await?;
+    let sid = active.session_id;
+
+    // 活跃进程 A 设置初始标题 "before"
+    Sessions {
+        active: &active.handle,
+        ephemeral: false,
+    }
+    .rename(&store, sid, "before")
+    .await?;
+
+    let bin = env!("CARGO_BIN_EXE_medal");
+    let run_cli_subproc = |args: &[&str]| -> std::io::Result<std::process::Output> {
+        Command::new(bin)
+            .env("HOME", ws.path())
+            .arg("--workspace")
+            .arg(ws.path())
+            .arg("--session-dir")
+            .arg(sessions.path())
+            .args(args)
+            .output()
+    };
+
+    // 1. 进程 B 尝试通过真实 CLI 子进程重命名活跃会话 -> 必须明确报占用冲突失败
+    let sid_str = sid.to_string();
+    let rename_busy = run_cli_subproc(&["sessions", "rename", &sid_str, "outside"])?;
+    assert!(
+        !rename_busy.status.success(),
+        "external CLI rename must fail while session is active; stdout={}, stderr={}",
+        String::from_utf8_lossy(&rename_busy.stdout),
+        String::from_utf8_lossy(&rename_busy.stderr)
+    );
+    let rename_stderr = String::from_utf8_lossy(&rename_busy.stderr);
+    assert!(
+        rename_stderr.contains("currently in use"),
+        "expected busy error on external rename, got: {rename_stderr}"
+    );
+
+    // 2. 进程 B 尝试通过真实 CLI 子进程删除活跃会话 -> 必须明确报占用冲突失败，日志文件完好
+    let delete_busy = run_cli_subproc(&["sessions", "delete", &sid_str])?;
+    assert!(
+        !delete_busy.status.success(),
+        "external CLI delete must fail while session is active; stdout={}, stderr={}",
+        String::from_utf8_lossy(&delete_busy.stdout),
+        String::from_utf8_lossy(&delete_busy.stderr)
+    );
+    let delete_stderr = String::from_utf8_lossy(&delete_busy.stderr);
+    assert!(
+        delete_stderr.contains("currently in use"),
+        "expected busy error on external delete, got: {delete_stderr}"
+    );
+    assert!(sessions.path().join(format!("{sid}.jsonl")).exists());
+
+    // 3. 进程 B 通过真实 CLI 子进程只读查看与导出活跃会话 -> 必须正常成功
+    let show_ok = run_cli_subproc(&["sessions", "show", &sid_str])?;
+    assert!(
+        show_ok.status.success(),
+        "external CLI show should succeed while active: {}",
+        String::from_utf8_lossy(&show_ok.stderr)
+    );
+    assert!(String::from_utf8_lossy(&show_ok.stdout).contains("before"));
+
+    let export_ok = run_cli_subproc(&["sessions", "export", &sid_str])?;
+    assert!(
+        export_ok.status.success(),
+        "external CLI export should succeed while active: {}",
+        String::from_utf8_lossy(&export_ok.stderr)
+    );
+    assert!(String::from_utf8_lossy(&export_ok.stdout).contains("# before"));
+
+    // 4. 进程 A 继续对话并正常退出：标题保持 "before"，重启恢复无任何 UnknownParent 或分叉异常
+    let timeout = std::time::Duration::from_secs(10);
+    let mut render_buf = Vec::new();
+    let mut renderer = TerminalRenderer::new(&mut render_buf, Theme::new(false), None);
+    active.handle.prompt("continue chat").await?;
+    let reason = tokio::time::timeout(
+        timeout,
+        drive_turn_rendered(
+            &active.handle,
+            &mut active.events,
+            &mut renderer,
+            ApprovalHandler::AutoApprove,
+            None,
+        ),
+    )
+    .await??;
+    assert_eq!(reason, StopReason::EndTurn);
+    active.shutdown().await;
+    drop(active);
+
+    let entries = store.load_entries(&sid).await?;
+    let rebuilt = medal_core::SessionState::from_entries(sid, entries)?;
+    assert_eq!(rebuilt.title(), Some("before"));
+    assert_eq!(rebuilt.len(), 4);
+
+    // 5. 进程 A 退出释放写锁后，外部 CLI 子进程重命名、恢复验证、删除均正常成功
+    let rename_ok = run_cli_subproc(&["sessions", "rename", &sid_str, "outside"])?;
+    assert!(
+        rename_ok.status.success(),
+        "external CLI rename should succeed after shutdown: {}",
+        String::from_utf8_lossy(&rename_ok.stderr)
+    );
+    let resumed = spawn_wired_session(&cfg, provider, Some(sid), None).await?;
+    assert_eq!(
+        resumed.handle.status().await?.title.as_deref(),
+        Some("outside")
+    );
+    resumed.shutdown().await;
+
+    let delete_ok = run_cli_subproc(&["sessions", "delete", &sid_str])?;
+    assert!(
+        delete_ok.status.success(),
+        "external CLI delete should succeed after shutdown: {}",
+        String::from_utf8_lossy(&delete_ok.stderr)
+    );
+    assert!(!sessions.path().join(format!("{sid}.jsonl")).exists());
+    Ok(())
+}

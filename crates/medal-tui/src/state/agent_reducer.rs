@@ -115,8 +115,9 @@ impl TuiState {
                 input,
                 capability,
                 reason,
+                options,
             } => self.on_approval_requested(
-                turn_id, call_id, tool_name, input, capability, reason, width,
+                turn_id, call_id, tool_name, input, capability, reason, options, width,
             ),
             AgentEvent::UserQuestionRequested {
                 turn_id,
@@ -333,6 +334,7 @@ impl TuiState {
         input: Value,
         capability: medal_protocol::CapabilityKind,
         reason: String,
+        options: medal_protocol::ApprovalOptions,
         width: u16,
     ) {
         self.flush_pending_thinking(width);
@@ -347,6 +349,7 @@ impl TuiState {
             input,
             capability,
             reason,
+            options,
         };
         if let Some(ActiveOverlay::Approval(app)) = &mut self.overlay {
             app.push(req);

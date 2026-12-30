@@ -2,17 +2,18 @@
 
 use std::io::{self, IsTerminal};
 
-use medal_core::{SessionState, SessionStore};
-use medal_protocol::{EntryId, EntryPayload, SessionId};
+use medal_app::sessions::{
+    history as session_history,
+    resume::{PreparedResume, prepare_resume_session},
+};
+use medal_core::SessionStore;
+use medal_protocol::{EntryPayload, SessionId};
 use medal_provider::{ModelCatalog, WireProtocol, gateway::discover_gateway_model};
 use medal_store::JsonlSessionStore;
 
 use crate::auth::AuthStore;
 use crate::cli::Cli;
-use crate::config::{
-    self, ResumeCliOverrides, resolve_live_target_with_base_url_override,
-    resolve_resumed_session_settings,
-};
+use crate::config::{self, ResumeCliOverrides, resolve_live_target_with_base_url_override};
 use crate::doctor::StartupIssue;
 use crate::error::CliError;
 use crate::repl::run_repl;
@@ -23,8 +24,8 @@ use crate::startup::{
 use crate::subcommands::print_session_table;
 use crate::tui_bridge::run_tui_session;
 use crate::wiring::{
-    SessionWiringOptions, build_provider, build_provider_for_interactive, resolve_entry_id_prefix,
-    resolve_session_id_prefix, spawn_wired_session_with_options,
+    SessionWiringOptions, build_provider, build_provider_for_interactive,
+    resolve_session_id_prefix, spawn_wired_session_prepared,
 };
 
 pub(crate) async fn resolve_initial_resume_id(
@@ -36,10 +37,7 @@ pub(crate) async fn resolve_initial_resume_id(
         let metas = store.list_sessions().await?;
         let ws = std::fs::canonicalize(&cli.workspace).unwrap_or_else(|_| cli.workspace.clone());
         let ws_str = ws.display().to_string();
-        let found = metas
-            .iter()
-            .find(|m| m.workspace_root.as_deref() == Some(ws_str.as_str()))
-            .map(|m| m.id)
+        let found = session_history::find_last_session_id(&metas, &ws_str, false, None)
             .ok_or_else(|| {
                 CliError::Config(format!(
                     "no previous session found for workspace '{ws_str}' (use 'medal sessions list --all' or 'medal resume --last --all')"
@@ -51,37 +49,9 @@ pub(crate) async fn resolve_initial_resume_id(
     let Some(raw) = cli.resume.as_deref() else {
         return Ok(None);
     };
-    if let Ok(exact) = raw.trim().parse::<SessionId>() {
-        return Ok(Some(exact));
-    }
-    let metas = JsonlSessionStore::new(session_dir).list_sessions().await?;
-    resolve_session_id_prefix(&metas, raw)
-        .map(Some)
-        .map_err(Into::into)
-}
-
-pub(crate) async fn resolve_initial_fork(
-    cfg: &config::ResolvedConfig,
-    resume_id: Option<SessionId>,
-    raw_fork: Option<&str>,
-) -> Result<Option<EntryId>, CliError> {
-    let Some(query) = raw_fork else {
-        return Ok(None);
-    };
-    if let Ok(exact) = query.trim().parse::<EntryId>() {
-        return Ok(Some(exact));
-    }
-    let Some(sid) = resume_id else {
-        return Err(CliError::Config(
-            "--fork requires --resume <session_id> or -c/--continue".to_owned(),
-        ));
-    };
-    let entries = JsonlSessionStore::new(&cfg.session_dir)
-        .load_entries(&sid)
-        .await?;
-    let state = SessionState::from_entries(sid, entries)?;
-    let branch = state.active_branch()?;
-    resolve_entry_id_prefix(&branch, query)
+    let store = JsonlSessionStore::new(session_dir);
+    session_history::resolve_session_id(&store, raw)
+        .await
         .map(Some)
         .map_err(Into::into)
 }
@@ -97,7 +67,7 @@ pub(crate) async fn apply_startup_resume_settings(
     session_id: SessionId,
     fork_query: Option<&str>,
     allow_auth_fallback: bool,
-) -> Result<(config::ResolvedConfig, Option<EntryId>, Vec<String>), CliError> {
+) -> Result<(config::ResolvedConfig, PreparedResume, Vec<String>), CliError> {
     apply_startup_resume_settings_with_env(
         base_cfg,
         cli_base_url,
@@ -125,26 +95,12 @@ pub(crate) async fn apply_startup_resume_settings_with_env(
     fork_query: Option<&str>,
     allow_auth_fallback: bool,
     env_lookup: impl Fn(&str) -> Option<String>,
-) -> Result<(config::ResolvedConfig, Option<EntryId>, Vec<String>), CliError> {
-    let entries = JsonlSessionStore::new(&base_cfg.session_dir)
-        .load_entries(&session_id)
-        .await?;
-    let fork_id = if let Some(query) = fork_query {
-        if let Ok(exact) = query.trim().parse::<EntryId>() {
-            Some(exact)
-        } else {
-            let state = SessionState::from_entries(session_id, entries.clone())?;
-            let branch = state.active_branch()?;
-            Some(resolve_entry_id_prefix(&branch, query)?)
-        }
-    } else {
-        None
-    };
-
-    let resumed = resolve_resumed_session_settings(
+) -> Result<(config::ResolvedConfig, PreparedResume, Vec<String>), CliError> {
+    let store = JsonlSessionStore::new(&base_cfg.session_dir);
+    let prepared = prepare_resume_session(
+        &store,
         session_id,
-        entries,
-        fork_id,
+        fork_query,
         &base_cfg.resume,
         ResumeCliOverrides {
             read_only: base_cfg.read_only,
@@ -154,14 +110,16 @@ pub(crate) async fn apply_startup_resume_settings_with_env(
             explicit_effort: base_cfg.explicit_cli_effort,
             explicit_mode: base_cfg.explicit_cli_mode,
         },
-    )?;
+    )
+    .await?;
 
     let mut next_cfg = base_cfg.clone();
-    let mut warnings = resumed.warnings;
+    let mut warnings = prepared.settings.warnings.clone();
     let base_ready = build_provider(base_cfg).is_ok();
 
-    if let Some(ref saved_model) = resumed.model {
-        let target_label = resumed
+    if let Some(ref saved_model) = prepared.settings.model {
+        let target_label = prepared
+            .settings
             .provider
             .as_deref()
             .map_or_else(|| saved_model.clone(), |p| format!("{p}/{saved_model}"));
@@ -170,7 +128,7 @@ pub(crate) async fn apply_startup_resume_settings_with_env(
             global_cfg,
             project_cfg,
             catalog,
-            resumed.provider.as_deref(),
+            prepared.settings.provider.as_deref(),
             saved_model,
             None,
             cli_base_url,
@@ -195,7 +153,7 @@ pub(crate) async fn apply_startup_resume_settings_with_env(
                 global_cfg,
                 project_cfg,
                 catalog,
-                resumed.provider.as_deref(),
+                prepared.settings.provider.as_deref(),
                 saved_model,
                 None,
                 cli_base_url,
@@ -228,7 +186,7 @@ pub(crate) async fn apply_startup_resume_settings_with_env(
         }
     }
 
-    if let Some(saved_thinking) = resumed.thinking {
+    if let Some(saved_thinking) = prepared.settings.thinking.clone() {
         if next_cfg.catalog_entry.capabilities.supports_thinking || !saved_thinking.is_enabled() {
             next_cfg.thinking = saved_thinking;
         } else {
@@ -242,11 +200,11 @@ pub(crate) async fn apply_startup_resume_settings_with_env(
         next_cfg.thinking = medal_core::ThinkingConfig::disabled();
     }
 
-    if let Some(saved_mode) = resumed.policy_mode {
+    if let Some(saved_mode) = prepared.settings.policy_mode {
         next_cfg.policy_mode = saved_mode;
     }
 
-    Ok((next_cfg, fork_id, warnings))
+    Ok((next_cfg, prepared, warnings))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -277,22 +235,18 @@ pub(crate) async fn handle_resume_subcommand(
     let target_id = if let Some(query) = session_query {
         resolve_session_id_prefix(&metas, query)?
     } else if last {
-        metas
-            .iter()
-            .find(|m| all || m.workspace_root.as_deref() == Some(ws_str.as_str()))
-            .map(|m| m.id)
-            .ok_or_else(|| {
-                CliError::Config(format!(
-                    "no recent session found for workspace '{ws_str}' (pass --all to search globally)"
-                ))
-            })?
+        session_history::find_last_session_id(&metas, &ws_str, all, None).ok_or_else(|| {
+            CliError::Config(format!(
+                "no recent session found for workspace '{ws_str}' (pass --all to search globally)"
+            ))
+        })?
     } else {
         println!("Recent sessions (pass 'medal resume <id|prefix>' or 'medal resume --last'):");
         print_session_table(&metas, &ws_str, all, 15);
         return Ok(());
     };
 
-    let (mut resumed_cfg, fork_id, resume_warnings) = apply_startup_resume_settings(
+    let (mut resumed_cfg, prepared, resume_warnings) = apply_startup_resume_settings(
         resolved,
         cli.base_url.as_deref(),
         global_cfg,
@@ -322,8 +276,7 @@ pub(crate) async fn handle_resume_subcommand(
         return execute_headless_turn(
             cli,
             &resumed_cfg,
-            Some(target_id),
-            fork_id,
+            Some(prepared),
             blocks,
             false,
             &wiring_opts,
@@ -339,8 +292,7 @@ pub(crate) async fn handle_resume_subcommand(
         auth_store,
         startup_issues,
         resume_warnings,
-        target_id,
-        fork_id,
+        prepared,
         &wiring_opts,
         initial_prompt,
     ))
@@ -357,21 +309,14 @@ async fn launch_resumed_interactive(
     auth_store: &AuthStore,
     startup_issues: Vec<StartupIssue>,
     startup_notices: Vec<String>,
-    target_id: SessionId,
-    fork_id: Option<EntryId>,
+    prepared: PreparedResume,
     wiring_opts: &SessionWiringOptions,
     initial_prompt: Option<String>,
 ) -> Result<(), CliError> {
     if !cli.no_tui && io::stdin().is_terminal() && io::stdout().is_terminal() {
         let (provider, provider_ready) = build_provider_for_interactive(resumed_cfg)?;
-        let wired = spawn_wired_session_with_options(
-            resumed_cfg,
-            provider,
-            Some(target_id),
-            fork_id,
-            wiring_opts,
-        )
-        .await?;
+        let wired =
+            spawn_wired_session_prepared(resumed_cfg, provider, prepared, wiring_opts).await?;
         Box::pin(run_tui_session(
             resumed_cfg,
             global_cfg.cloned(),
@@ -387,14 +332,8 @@ async fn launch_resumed_interactive(
         .await
     } else {
         let provider = build_provider(resumed_cfg)?;
-        let wired = spawn_wired_session_with_options(
-            resumed_cfg,
-            provider,
-            Some(target_id),
-            fork_id,
-            wiring_opts,
-        )
-        .await?;
+        let wired =
+            spawn_wired_session_prepared(resumed_cfg, provider, prepared, wiring_opts).await?;
         Box::pin(run_repl(
             resumed_cfg,
             global_cfg.cloned(),

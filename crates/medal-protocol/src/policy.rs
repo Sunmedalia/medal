@@ -2,6 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 
+const fn default_true() -> bool {
+    true
+}
+
 /// 会话级策略评估模式（支持分级 Bypass，兼顾便利性与硬安全红线）。
 ///
 /// 采用 `#[non_exhaustive]` 预留未来扩展模式，外部匹配需保留兜底分支。
@@ -63,6 +67,33 @@ pub enum ApprovalDecision {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
+}
+
+/// 由执行内核针对单次人工审批请求统一计算出的可用审批选项与会话授权范围。
+///
+/// 前端（TUI / REPL / SDK）只需直接渲染这些选项并回传用户选择，无需再自行判断工具类型或构造作用域。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalOptions {
+    /// 允许会话级放行时对应的决议（`ApproveForSession` 或细粒度 `ApprovePatternForSession`）；
+    /// 若该调用不支持会话级放行（如复合/联网/解释器 Shell 命令），为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_decision: Option<ApprovalDecision>,
+    /// 细粒度会话级授权作用域标签（例如 `"cargo test *"`），用于前端展示。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_scope: Option<String>,
+    /// 是否允许通过本次审批切换到 `PolicyMode::AutoEdit` 并放行本次调用（只读锁定会话为 `false`）。
+    #[serde(default = "default_true")]
+    pub allow_auto_edit: bool,
+}
+
+impl Default for ApprovalOptions {
+    fn default() -> Self {
+        Self {
+            session_decision: Some(ApprovalDecision::ApproveForSession),
+            session_scope: None,
+            allow_auto_edit: true,
+        }
+    }
 }
 
 #[cfg(test)]

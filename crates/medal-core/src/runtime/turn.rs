@@ -64,6 +64,7 @@ impl TurnRunner {
             is_subagent: actor.config.is_subagent,
             allow_user_questions: actor.config.allow_user_questions,
             sandbox_enabled: actor.config.sandbox_enabled,
+            read_only_locked: actor.config.read_only_locked,
             default_tool_timeout: actor.config.default_tool_timeout,
             truncation: actor.config.truncation.clone(),
             max_batch_inline_bytes: actor.config.max_batch_inline_bytes,

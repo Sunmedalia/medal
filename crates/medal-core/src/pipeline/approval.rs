@@ -153,6 +153,8 @@ impl ToolPipeline {
 
         // 严格先注册 oneshot 再发事件，彻底消除快速自动审批场景下的竞态丢消息
         let mut rx = self.approvals.register(call_id.clone()).await;
+        let options =
+            crate::policy::compute_approval_options(&spec.name, input, self.read_only_locked);
         if self
             .event_tx
             .send(AgentEvent::ApprovalRequested {
@@ -162,6 +164,7 @@ impl ToolPipeline {
                 input: input.clone(),
                 capability: spec.capability,
                 reason,
+                options,
             })
             .await
             .is_err()

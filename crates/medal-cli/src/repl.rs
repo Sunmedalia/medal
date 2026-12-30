@@ -5,8 +5,8 @@ use std::path::Path;
 
 use medal_core::SessionHandle;
 use medal_protocol::{
-    AgentEvent, ApprovalDecision, ContentBlock, PolicyMode, StopReason, ThinkingConfig,
-    UserQuestionRequest, UserQuestionResponse,
+    AgentEvent, ApprovalDecision, ApprovalOptions, ContentBlock, PolicyMode, StopReason,
+    ThinkingConfig, UserQuestionRequest, UserQuestionResponse,
 };
 use rustyline::config::CompletionType;
 use rustyline::error::ReadlineError;
@@ -136,16 +136,16 @@ async fn drive_turn_generic<O: TurnEventOutput>(
                 output.handle_event(&evt)?;
                 match evt {
                     AgentEvent::ApprovalRequested {
-                        call_id,
-                        tool_name,
-                        input,
-                        ..
+                        call_id, options, ..
                     } => {
-                        match resolve_approval(approval, &tool_name, &input, read_only).await {
+                        let effective_read_only = read_only || !options.allow_auto_edit;
+                        match resolve_approval(approval, &options, effective_read_only).await {
                             InteractiveChoice::Decision(decision) => {
                                 handle.approve_tool(call_id, decision).await?;
                             }
-                            InteractiveChoice::SwitchToAutoEditAndApprove if read_only => {
+                            InteractiveChoice::SwitchToAutoEditAndApprove
+                                if effective_read_only =>
+                            {
                                 let _ = output.write_notice(
                                     "cannot switch to auto-edit under --sandbox read-only",
                                 );
@@ -556,8 +556,7 @@ async fn submit_prompt_input(
 
 async fn resolve_approval(
     handler: ApprovalHandler,
-    tool_name: &str,
-    input: &serde_json::Value,
+    options: &ApprovalOptions,
     read_only: bool,
 ) -> InteractiveChoice {
     match handler {
@@ -566,14 +565,8 @@ async fn resolve_approval(
             reason: Some("denied by non-interactive policy".to_owned()),
         }),
         ApprovalHandler::Interactive => {
-            let is_shell = matches!(tool_name, "shell_exec" | "shell_bg_start");
-            let session_decision = if is_shell {
-                medal_core::suggest_session_approval_scope(tool_name, input)
-                    .map(|pattern| ApprovalDecision::ApprovePatternForSession { pattern })
-            } else {
-                Some(ApprovalDecision::ApproveForSession)
-            };
-            prompt_approval_stdin(session_decision, read_only).await
+            let effective_read_only = read_only || !options.allow_auto_edit;
+            prompt_approval_stdin(options.session_decision.clone(), effective_read_only).await
         }
     }
 }

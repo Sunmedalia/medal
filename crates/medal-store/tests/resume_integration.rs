@@ -344,3 +344,138 @@ async fn runtime_resumes_after_trailing_nul_crash_and_lists_despite_corrupted_si
 
     Ok(())
 }
+
+struct CountingStore {
+    inner: Arc<JsonlSessionStore>,
+    loads: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl SessionStore for CountingStore {
+    async fn acquire_write_lock(
+        &self,
+        session_id: &medal_protocol::SessionId,
+    ) -> Result<medal_core::SessionWriteLock, medal_core::StoreError> {
+        self.inner.acquire_write_lock(session_id).await
+    }
+
+    async fn append_locked(
+        &self,
+        lock: &medal_core::SessionWriteLock,
+        entry: &medal_protocol::SessionEntry,
+    ) -> Result<(), medal_core::StoreError> {
+        self.inner.append_locked(lock, entry).await
+    }
+
+    async fn append(
+        &self,
+        session_id: &medal_protocol::SessionId,
+        entry: &medal_protocol::SessionEntry,
+    ) -> Result<(), medal_core::StoreError> {
+        self.inner.append(session_id, entry).await
+    }
+
+    async fn load_entries(
+        &self,
+        session_id: &medal_protocol::SessionId,
+    ) -> Result<Vec<medal_protocol::SessionEntry>, medal_core::StoreError> {
+        self.loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.load_entries(session_id).await
+    }
+
+    async fn list_sessions(
+        &self,
+    ) -> Result<Vec<medal_protocol::SessionMeta>, medal_core::StoreError> {
+        self.inner.list_sessions().await
+    }
+
+    async fn delete_session(
+        &self,
+        session_id: &medal_protocol::SessionId,
+    ) -> Result<(), medal_core::StoreError> {
+        self.inner.delete_session(session_id).await
+    }
+}
+
+#[tokio::test]
+async fn active_runtime_holds_session_write_lock_until_shutdown_and_resume_prepared_loads_once()
+-> TestResult {
+    use medal_core::{CoreError, StoreError};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempdir()?;
+    let inner = Arc::new(JsonlSessionStore::new(dir.path()));
+    let counting = Arc::new(CountingStore {
+        inner: Arc::clone(&inner),
+        loads: AtomicUsize::new(0),
+    });
+    let external = JsonlSessionStore::new(dir.path());
+
+    let make_deps = |provider: Arc<dyn ModelProvider>| RuntimeDeps {
+        provider,
+        store: Arc::clone(&counting) as Arc<dyn SessionStore>,
+        sandbox: Arc::new(NoopSandbox),
+        registry: Arc::new(ToolRegistry::new()),
+        policy: PolicyEngine::safe_defaults(),
+        hooks: Vec::new(),
+        compactor: Arc::new(DeterministicCompactor),
+        estimator: Arc::new(HeuristicTokenEstimator),
+    };
+
+    // 1. 活跃运行时持有独占写锁：外部第二实例无法 resume/delete/append，但可以 load/list
+    let (handle1, mut rx1) = AgentRuntime::spawn_new(
+        RuntimeConfig::new("claude-sonnet-4", "system", dir.path()),
+        make_deps(Arc::new(MockChatProvider::new(vec!["reply 1"]))),
+    )
+    .await?;
+    let sid = handle1.session_id();
+    let _ = next_event(&mut rx1).await?;
+
+    let second_resume = AgentRuntime::resume(
+        sid,
+        RuntimeConfig::new("claude-sonnet-4", "system", dir.path()),
+        make_deps(Arc::new(MockChatProvider::new(vec![]))),
+    )
+    .await;
+    assert!(matches!(
+        second_resume,
+        Err(CoreError::Store(StoreError::SessionBusy { session_id })) if session_id == sid
+    ));
+    assert!(matches!(
+        external.delete_session(&sid).await,
+        Err(StoreError::SessionBusy { session_id }) if session_id == sid
+    ));
+    assert_eq!(external.load_entries(&sid).await?.len(), 1);
+    assert_eq!(external.list_sessions().await?.len(), 1);
+
+    handle1.prompt("turn 1").await?;
+    wait_turn_done(&mut rx1).await?;
+    handle1.shutdown().await?;
+
+    // 2. 停机后立刻通过 prepare_resume + resume_prepared 恢复，全程仅读取磁盘 1 次
+    counting.loads.store(0, Ordering::SeqCst);
+    let prepared = AgentRuntime::prepare_resume(sid, counting.as_ref()).await?;
+    assert_eq!(prepared.state().len(), 3);
+    assert_eq!(counting.loads.load(Ordering::SeqCst), 1);
+
+    let (handle2, mut rx2) = AgentRuntime::resume_prepared(
+        prepared,
+        RuntimeConfig::new("claude-sonnet-4", "system", dir.path()),
+        make_deps(Arc::new(MockChatProvider::new(vec!["reply 2"]))),
+    )
+    .await?;
+    let _ = next_event(&mut rx2).await?;
+    assert_eq!(
+        counting.loads.load(Ordering::SeqCst),
+        1,
+        "resume_prepared must not re-read JSONL from disk"
+    );
+
+    handle2.prompt("turn 2").await?;
+    wait_turn_done(&mut rx2).await?;
+    handle2.shutdown().await?;
+
+    external.delete_session(&sid).await?;
+    assert!(external.list_sessions().await?.is_empty());
+    Ok(())
+}

@@ -15,7 +15,7 @@ use crate::context::ContextProjector;
 use crate::error::CoreError;
 use crate::pipeline::ApprovalBroker;
 use crate::policy::PolicyEngine;
-use crate::ports::{Hook, UserQuestionBroker};
+use crate::ports::{Hook, SessionWriteLock, UserQuestionBroker};
 use crate::state::SessionState;
 
 use super::compaction_plan::{CompactionMode, effective_projection_for_mode, map_error_code};
@@ -82,6 +82,7 @@ pub(super) struct SessionActor {
 impl SessionActor {
     pub(super) fn new(
         state: SessionState,
+        write_lock: SessionWriteLock,
         config: RuntimeConfig,
         deps: RuntimeDeps,
         initial_thinking: ThinkingConfig,
@@ -95,7 +96,7 @@ impl SessionActor {
         } else {
             None
         };
-        let journal = SessionJournal::new(state, Arc::clone(&deps.store));
+        let journal = SessionJournal::new(state, Arc::clone(&deps.store), write_lock);
         let initial_policy_mode = deps.policy.mode();
         let policy = Arc::new(RwLock::new(deps.policy.clone()));
         let (policy_revision_tx, _policy_revision_rx) = watch::channel(0_u64);
@@ -147,12 +148,19 @@ impl SessionActor {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(super) async fn run(mut self) {
         let mut cancellation = None;
+        let mut shutdown_reply = None;
         loop {
             tokio::select! {
                 maybe_msg = self.cmd_rx.recv() => {
                     match maybe_msg {
+                        Some(ActorMessage::Shutdown { reply }) => {
+                            self.shutdown_active_task().await;
+                            shutdown_reply = Some(reply);
+                            break;
+                        }
                         Some(ActorMessage::Command(Command::Shutdown)) | None => {
                             self.shutdown_active_task().await;
                             break;
@@ -243,6 +251,11 @@ impl SessionActor {
                     }
                 }
             }
+        }
+        // 在回复 shutdown 确认前先彻底释放 Actor 与 SessionJournal，保证会话写锁已归还。
+        drop(self);
+        if let Some(reply) = shutdown_reply {
+            let _ = reply.send(());
         }
     }
 

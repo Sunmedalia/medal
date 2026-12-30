@@ -169,6 +169,12 @@ pub enum StoreError {
     /// 目标会话 ID 在存储中不存在。
     #[error("session '{0}' not found")]
     SessionNotFound(SessionId),
+    /// 目标会话正被其他活跃进程或会话独占写入，拒绝并发写入或删除。
+    #[error("session '{session_id}' is currently in use by another process or session")]
+    SessionBusy {
+        /// 发生写入占用冲突的会话 ID。
+        session_id: SessionId,
+    },
     /// 底层文件系统或数据库读写失败。
     #[error("storage I/O error: {message}")]
     Io {

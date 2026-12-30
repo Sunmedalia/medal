@@ -163,6 +163,7 @@ impl ApprovalOverlayState {
     ) -> (Option<(u16, u16)>, [Rect; 4]) {
         let session_enabled = req.session_approval_decision().is_some();
         let session_scope = req.session_scope_pattern();
+        let auto_edit_locked = !req.allows_auto_edit(read_only);
         let mut cur_y = area
             .y
             .saturating_add(area.height)
@@ -193,9 +194,9 @@ impl ApprovalOverlayState {
         let opt_rects = if vertical_opts {
             render_approval_options_vertical(
                 self.selected,
-                read_only,
+                auto_edit_locked,
                 session_enabled,
-                session_scope.as_deref(),
+                session_scope,
                 Rect::new(area.x, cur_y, area.width, opts_rows),
                 inner_w,
                 rail,
@@ -205,9 +206,9 @@ impl ApprovalOverlayState {
         } else {
             render_approval_options_row(
                 self.selected,
-                read_only,
+                auto_edit_locked,
                 session_enabled,
-                session_scope.as_deref(),
+                session_scope,
                 Rect::new(area.x, cur_y, area.width, 1),
                 inner_w,
                 rail,
@@ -433,10 +434,13 @@ fn render_compact_approval(
     let row0 = truncate_str_to_width(&format!("▎ ⚠ Approval Required: {header}"), w);
     Line::from(Span::styled(row0, theme.warn))
         .render(Rect::new(area.x, area.y, area.width, 1), buf);
-    let actions = if read_only {
-        "  [y] once  [s] session  [n] deny "
-    } else {
-        "  [y] once  [s] sess  [e] auto  [n] deny "
+    let session_enabled = req.session_approval_decision().is_some();
+    let auto_edit_enabled = req.allows_auto_edit(read_only);
+    let actions = match (session_enabled, auto_edit_enabled) {
+        (true, true) => "  [y] once  [s] sess  [e] auto  [n] deny ",
+        (true, false) => "  [y] once  [s] session  [n] deny ",
+        (false, true) => "  [y] once  [e] auto  [n] deny ",
+        (false, false) => "  [y] once  [n] deny ",
     };
     Line::from(Span::styled(truncate_str_to_width(actions, w), theme.bold)).render(
         Rect::new(area.x, area.y.saturating_add(1), area.width, 1),

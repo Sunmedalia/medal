@@ -47,9 +47,72 @@ pub type BoxStream<'a, T> = Pin<Box<dyn Stream<Item = T> + Send + 'a>>;
 // 3. 会话持久化端口（SessionStore）
 // =============================================================================
 
+/// 单个持久化会话的独占写入锁底层守卫（RAII，Drop 时释放进程内与跨进程锁）。
+pub trait SessionWriteGuard: Send + Sync + std::fmt::Debug + 'static {
+    /// 向下转型供具体 [`SessionStore`] 实现验证锁句柄归属。
+    fn as_any(&self) -> &dyn std::any::Any;
+}
+
+/// 封装单个会话独占写入租约的 RAII 句柄。
+///
+/// 同一持久化会话任意时刻只允许一个活跃写入方持有此锁；只读查看与导出不受影响。
+/// 当持有方退出、关闭或崩溃时，底层守卫自动释放锁。
+#[derive(Debug)]
+pub struct SessionWriteLock {
+    session_id: SessionId,
+    guard: Option<Box<dyn SessionWriteGuard>>,
+}
+
+impl SessionWriteLock {
+    /// 使用具体存储后端提供的守卫构造 [`SessionWriteLock`]。
+    pub fn new(session_id: SessionId, guard: Box<dyn SessionWriteGuard>) -> Self {
+        Self {
+            session_id,
+            guard: Some(guard),
+        }
+    }
+
+    /// 构造无锁占位句柄（供未实现跨进程锁的测试或虚拟 [`SessionStore`] 默认使用）。
+    pub const fn noop(session_id: SessionId) -> Self {
+        Self {
+            session_id,
+            guard: None,
+        }
+    }
+
+    /// 返回该写入租约绑定的会话 ID。
+    pub const fn session_id(&self) -> SessionId {
+        self.session_id
+    }
+
+    /// 向下转型为存储后端自定义的底层守卫类型，用于校验写入租约有效性。
+    pub fn downcast_guard<T: 'static>(&self) -> Option<&T> {
+        self.guard
+            .as_deref()
+            .and_then(|g| g.as_any().downcast_ref::<T>())
+    }
+}
+
 /// 只追加事件溯源会话存储端口（如 `JsonlSessionStore` / `MemorySessionStore`）。
 #[async_trait]
 pub trait SessionStore: Send + Sync {
+    /// 获取目标会话的独占写入租约（非阻塞）；若已被其他活跃进程或会话占用则返回 [`StoreError::SessionBusy`]。
+    async fn acquire_write_lock(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<SessionWriteLock, StoreError> {
+        Ok(SessionWriteLock::noop(*session_id))
+    }
+
+    /// 在调用方已持有 [`SessionWriteLock`] 的前提下，向目标会话日志尾部追加一条不可变事件节点。
+    async fn append_locked(
+        &self,
+        lock: &SessionWriteLock,
+        entry: &SessionEntry,
+    ) -> Result<(), StoreError> {
+        self.append(&lock.session_id(), entry).await
+    }
+
     /// 以持久化方式向目标会话日志尾部追加一条不可变事件节点。
     async fn append(&self, session_id: &SessionId, entry: &SessionEntry) -> Result<(), StoreError>;
 
@@ -58,6 +121,13 @@ pub trait SessionStore: Send + Sync {
 
     /// 列举存储中全部已知会话的摘要信息。
     async fn list_sessions(&self) -> Result<Vec<SessionMeta>, StoreError>;
+
+    /// 删除指定持久化会话（须在无活跃写入方占用时执行，否则返回 [`StoreError::SessionBusy`]）。
+    async fn delete_session(&self, session_id: &SessionId) -> Result<(), StoreError> {
+        Err(StoreError::Io {
+            message: format!("session deletion is not supported for '{session_id}'"),
+        })
+    }
 }
 
 // =============================================================================

@@ -1,14 +1,18 @@
 //! 新建、切换、恢复和回退会话。
 use super::{SessionController, build_provider_for_interactive_with_shared};
 use crate::auth::normalize_provider_id;
-use crate::config::{ApiKeySource, ResumeCliOverrides, resolve_resumed_session_settings};
+use crate::config::{ApiKeySource, ResumeCliOverrides};
 use crate::error::CliError;
 use crate::render::{CommandSink, format_policy_mode};
 use crate::wiring::{
-    build_provider, build_provider_for_interactive, spawn_wired_session_with_options,
+    build_provider, build_provider_for_interactive, spawn_wired_session_prepared,
+    spawn_wired_session_with_options,
 };
 use medal_app::ChangeKind;
-use medal_core::SessionStore;
+use medal_app::sessions::resume::{
+    PreparedResume, prepare_resume_session_with_entry, resolve_resumed_session_settings_from_state,
+};
+use medal_core::{PreparedSession, SessionState, SessionStore};
 use medal_protocol::{EntryId, PolicyMode, SessionId, ThinkingConfig};
 use medal_provider::UnconfiguredProvider;
 use medal_store::JsonlSessionStore;
@@ -61,22 +65,43 @@ impl SessionController {
         let mut warnings = Vec::new();
         let mut target_policy_mode = self.baseline_policy_mode;
         let current_is_ready = self.provider_ready && build_provider(&self.cfg).is_ok();
+        let overrides = ResumeCliOverrides {
+            read_only: self.cfg.read_only,
+            sandbox_enabled: self.cfg.sandbox_enabled,
+            ..ResumeCliOverrides::default()
+        };
+        let store = JsonlSessionStore::new(&self.cfg.session_dir);
+        let reloading_current = session_id == self.wired.session_id;
+        let mut prepared_other: Option<PreparedResume> = None;
+        let mut prepared_same: Option<(SessionState, medal_app::sessions::ResumedSessionSettings)> =
+            None;
 
         if !self.cfg.ephemeral {
-            let entries = JsonlSessionStore::new(&self.cfg.session_dir)
-                .load_entries(&session_id)
+            let resumed = if reloading_current {
+                let entries = store.load_entries(&session_id).await?;
+                let state = SessionState::from_entries(session_id, entries)?;
+                let settings = resolve_resumed_session_settings_from_state(
+                    &state,
+                    fork_entry,
+                    &self.cfg.resume,
+                    overrides,
+                )?;
+                let clone_settings = settings.clone();
+                prepared_same = Some((state, settings));
+                clone_settings
+            } else {
+                let prepared = prepare_resume_session_with_entry(
+                    &store,
+                    session_id,
+                    fork_entry,
+                    &self.cfg.resume,
+                    overrides,
+                )
                 .await?;
-            let resumed = resolve_resumed_session_settings(
-                session_id,
-                entries,
-                fork_entry,
-                &self.cfg.resume,
-                ResumeCliOverrides {
-                    read_only: self.cfg.read_only,
-                    sandbox_enabled: self.cfg.sandbox_enabled,
-                    ..ResumeCliOverrides::default()
-                },
-            )?;
+                let clone_settings = prepared.settings.clone();
+                prepared_other = Some(prepared);
+                clone_settings
+            };
             warnings.extend(resumed.warnings);
 
             if let Some(ref saved_model) = resumed.model {
@@ -147,15 +172,33 @@ impl SessionController {
         )?;
         let opts = self.wiring_options();
 
-        let next = spawn_wired_session_with_options(
-            &next_cfg,
-            provider,
-            Some(session_id),
-            fork_entry,
-            &opts,
-        )
-        .await?;
-        self.wired.shutdown().await;
+        let next = if let Some(prepared) = prepared_other {
+            let spawned =
+                spawn_wired_session_prepared(&next_cfg, provider, prepared, &opts).await?;
+            self.wired.shutdown().await;
+            spawned
+        } else if let Some((state, settings)) = prepared_same {
+            // 重载当前会话本身时先释放当前 Actor 持有的会话写锁，再基于已回放状态重新获取锁并启动。
+            self.wired.shutdown().await;
+            let write_lock = store.acquire_write_lock(&session_id).await?;
+            let prepared = PreparedResume {
+                session: PreparedSession::new(state, write_lock)?,
+                fork_entry,
+                settings,
+            };
+            spawn_wired_session_prepared(&next_cfg, provider, prepared, &opts).await?
+        } else {
+            let spawned = spawn_wired_session_with_options(
+                &next_cfg,
+                provider,
+                Some(session_id),
+                fork_entry,
+                &opts,
+            )
+            .await?;
+            self.wired.shutdown().await;
+            spawned
+        };
         self.wired = next;
         self.session_generation = self.session_generation.saturating_add(1);
         self.policy_mode = next_cfg.policy_mode;

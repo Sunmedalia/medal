@@ -5,7 +5,7 @@ mod render;
 
 use std::collections::VecDeque;
 
-use medal_protocol::{CapabilityKind, ToolCallId, TurnId};
+use medal_protocol::{ApprovalDecision, ApprovalOptions, CapabilityKind, ToolCallId, TurnId};
 use ratatui::layout::Rect;
 use ratatui::text::Line;
 use serde_json::Value;
@@ -32,32 +32,24 @@ pub struct PendingApproval {
     pub capability: CapabilityKind,
     /// 触发确认的原因。
     pub reason: String,
+    /// 由执行内核统一计算好的可用审批选项与会话授权范围。
+    pub options: ApprovalOptions,
 }
 
 impl PendingApproval {
-    /// 是否为受细粒度命令前缀约束的 Shell 执行类工具。
-    pub fn is_shell_tool(&self) -> bool {
-        matches!(self.tool_name.as_str(), "shell_exec" | "shell_bg_start")
+    /// 返回 `[s]` 会话级放行按钮对应的安全决议（由 Core 预先计算，禁用时为 `None`）。
+    pub const fn session_approval_decision(&self) -> Option<&ApprovalDecision> {
+        self.options.session_decision.as_ref()
     }
 
-    /// 计算 `[s]` 会话级放行按钮对应的安全决议；复合/联网/解释器 Shell 命令返回 `None`（禁用）。
-    pub fn session_approval_decision(&self) -> Option<medal_protocol::ApprovalDecision> {
-        if self.is_shell_tool() {
-            medal_core::suggest_session_approval_scope(&self.tool_name, &self.input).map(
-                |pattern| medal_protocol::ApprovalDecision::ApprovePatternForSession { pattern },
-            )
-        } else {
-            Some(medal_protocol::ApprovalDecision::ApproveForSession)
-        }
+    /// 返回细粒度会话级授权作用域标签（例如 `Some("cargo test *")`）。
+    pub fn session_scope_pattern(&self) -> Option<&str> {
+        self.options.session_scope.as_deref()
     }
 
-    /// 返回 Shell 工具对应的细粒度作用域标签（例如 `Some("cargo test *")`）。
-    pub fn session_scope_pattern(&self) -> Option<String> {
-        if self.is_shell_tool() {
-            medal_core::suggest_session_approval_scope(&self.tool_name, &self.input)
-        } else {
-            None
-        }
+    /// 判断本次审批是否允许通过 `[e]` 切换至 `Auto-Edit` 模式。
+    pub const fn allows_auto_edit(&self, read_only: bool) -> bool {
+        self.options.allow_auto_edit && !read_only
     }
 }
 

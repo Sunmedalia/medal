@@ -1,70 +1,86 @@
-//! Session lookup, history replay and portable export.
-use crate::error::AppError;
-use medal_core::SessionState;
-use medal_protocol::{
-    ContentBlock, EntryId, EntryPayload, SessionEntry, SessionId, SessionMeta, ToolOutputBlock,
-};
+//! 会话活跃分支的可移植导出（Markdown / JSON）与默认导出路径计算。
+
 use std::fmt::Write as _;
-/// 按完整 UUID 或唯一字符串前缀解析历史会话 ID。
-pub fn resolve_session_id_prefix(
-    metas: &[SessionMeta],
+use std::path::{Path, PathBuf};
+
+use medal_core::{SessionState, SessionStore};
+use medal_protocol::{ContentBlock, EntryPayload, SessionEntry, SessionId, ToolOutputBlock};
+
+use crate::error::AppError;
+
+use super::history::resolve_session_id;
+
+/// 渲染完成的单次会话导出结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportedSession {
+    /// 被导出的会话 ID。
+    pub session_id: SessionId,
+    /// 导出的活跃分支条目总数。
+    pub entry_count: usize,
+    /// 格式化后的 Markdown 或 JSON 字符串。
+    pub content: String,
+}
+
+/// 只读加载并导出指定持久化会话的活跃分支（不抢占写锁，允许导出其他进程正在使用的会话）。
+pub async fn export_persisted_session(
+    store: &dyn SessionStore,
+    sid: SessionId,
+    as_json: bool,
+) -> Result<ExportedSession, AppError> {
+    let entries = store.load_entries(&sid).await?;
+    let state = SessionState::from_entries(sid, entries)?;
+    let branch = state.active_branch()?;
+    let entry_count = branch.len();
+    let content = render_export_content(&state, &branch, as_json)?;
+    Ok(ExportedSession {
+        session_id: sid,
+        entry_count,
+        content,
+    })
+}
+
+/// 按 ID 或唯一前缀解析并导出持久化会话（供独立 CLI `medal sessions export` 调用）。
+pub async fn export_session_by_query(
+    store: &dyn SessionStore,
     query: &str,
-) -> Result<SessionId, AppError> {
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
-        return Err(AppError::Parse("session id cannot be empty".into()));
-    }
-    if let Ok(exact) = trimmed.parse::<SessionId>() {
-        return Ok(exact);
-    }
-    let needle = trimmed.to_ascii_lowercase();
-    let matches: Vec<SessionId> = metas
-        .iter()
-        .filter(|m| m.id.to_string().to_ascii_lowercase().starts_with(&needle))
-        .map(|m| m.id)
-        .collect();
+    as_json: bool,
+) -> Result<ExportedSession, AppError> {
+    let sid = resolve_session_id(store, query).await?;
+    export_persisted_session(store, sid, as_json).await
+}
 
-    match matches.as_slice() {
-        [only] => Ok(*only),
-        [] => Err(AppError::Parse(format!(
-            "no session found matching '{trimmed}'"
-        ))),
-        many => Err(AppError::Parse(format!(
-            "ambiguous session prefix '{trimmed}' matched {} sessions",
-            many.len()
-        ))),
+/// 计算工作区内的默认导出文件路径（`medal-export-<short_id>.md|json`）。
+pub fn default_export_path(workspace_root: &Path, sid: SessionId, as_json: bool) -> PathBuf {
+    let full = sid.to_string();
+    let short = &full[..full.len().min(8)];
+    let ext = if as_json { "json" } else { "md" };
+    workspace_root.join(format!("medal-export-{short}.{ext}"))
+}
+
+/// 根据可选显式路径解析最终导出文件路径（相对路径解析到工作区根目录，未传则使用默认文件名）。
+pub fn resolve_export_path(
+    workspace_root: &Path,
+    sid: SessionId,
+    explicit: Option<&Path>,
+    as_json: bool,
+) -> PathBuf {
+    match explicit {
+        Some(path) if path.is_absolute() => path.to_path_buf(),
+        Some(path) => workspace_root.join(path),
+        None => default_export_path(workspace_root, sid, as_json),
     }
 }
 
-/// 按完整 UUID 或唯一字符串前缀解析当前活跃分支中的历史节点 [`EntryId`]。
-pub fn resolve_entry_id_prefix(branch: &[&SessionEntry], query: &str) -> Result<EntryId, AppError> {
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
-        return Err(AppError::Parse("entry id cannot be empty".into()));
+/// 创建必要父目录并将导出内容写入磁盘文件。
+pub fn write_export_file(path: &Path, content: &str) -> Result<(), AppError> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
     }
-    if let Ok(exact) = trimmed.parse::<EntryId>() {
-        return Ok(exact);
-    }
-    let needle = trimmed.to_ascii_lowercase();
-    let matches: Vec<EntryId> = branch
-        .iter()
-        .filter(|e| e.id.to_string().to_ascii_lowercase().starts_with(&needle))
-        .map(|e| e.id)
-        .collect();
-
-    match matches.as_slice() {
-        [only] => Ok(*only),
-        [] => Err(AppError::Parse(format!(
-            "no entry found matching '{trimmed}' in active branch"
-        ))),
-        many => Err(AppError::Parse(format!(
-            "ambiguous entry prefix '{trimmed}' matched {} entries",
-            many.len()
-        ))),
-    }
+    std::fs::write(path, content)?;
+    Ok(())
 }
 
-/// 将活跃分支条目格式化为 Markdown 或 JSON 导出字符串（与 `medal sessions export` 共用）。
+/// 将活跃分支条目格式化为 Markdown 或 JSON 导出字符串（供 CLI、REPL 与 TUI 共用）。
 pub fn render_export_content(
     state: &SessionState,
     branch: &[&SessionEntry],

@@ -12,24 +12,31 @@
 //!    不影响其他健康会话的展示；新建会话文件后对父目录执行尽力而为的 `fsync`。
 
 mod codec;
+mod lock;
 #[cfg(test)]
 mod tests;
 
 use std::collections::{HashMap, HashSet};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
-use medal_core::{SessionStore, StoreError};
+use medal_core::{SessionStore, SessionWriteLock, StoreError};
 use medal_protocol::{EntryPayload, SessionEntry, SessionId, SessionMeta};
 use tokio::sync::Mutex;
 
 use self::codec::{append_entry_blocking, load_entries_blocking, scan_session_dir};
+use self::lock::{
+    acquire_session_write_lock_blocking, acquire_unleased_append_guard_blocking,
+    canonical_lock_path, lock_matches_session,
+};
 use crate::blob::{DEFAULT_BLOB_OFFLOAD_THRESHOLD_BYTES, FileBlobStore};
 use crate::index::{
     FileStamp, IndexBatch, IndexLoadState, IndexedSession, persist_scanned_index, session_file_key,
+    sync_dir_best_effort,
 };
 use crate::{build_session_meta_with_head, sort_sessions_desc};
 
@@ -127,11 +134,13 @@ impl JsonlSessionStore {
             message: format!("blocking read task failed for session '{session_id}': {err}"),
         })?
     }
-}
 
-#[async_trait]
-impl SessionStore for JsonlSessionStore {
-    async fn append(&self, session_id: &SessionId, entry: &SessionEntry) -> Result<(), StoreError> {
+    async fn append_inner(
+        &self,
+        session_id: &SessionId,
+        entry: &SessionEntry,
+        caller_holds_write_lock: bool,
+    ) -> Result<(), StoreError> {
         let session_lock = self.lock_for(*session_id).await;
         let session_guard = session_lock.lock_owned().await;
         let blob_store = self.blob_store();
@@ -142,12 +151,18 @@ impl SessionStore for JsonlSessionStore {
         let path = self.session_file_path(session_id);
         let sid = *session_id;
         let recover = self.recover_truncated_tail;
+        let require_existing = owned_entry.parent_id.is_some();
         #[cfg(test)]
         let parse_count = Arc::clone(&self.parse_count);
 
         tokio::task::spawn_blocking(move || {
             // 即使等待方被取消，也要将会话锁持有到真正完成写入。
             let _guard = session_guard;
+            let _shared_lease = if caller_holds_write_lock {
+                None
+            } else {
+                Some(acquire_unleased_append_guard_blocking(&root_dir, sid)?)
+            };
             match &mut owned_entry.payload {
                 EntryPayload::UserMessage { content }
                 | EntryPayload::AssistantMessage { content, .. } => {
@@ -172,6 +187,7 @@ impl SessionStore for JsonlSessionStore {
                 &path,
                 &sid,
                 &serialized,
+                require_existing,
                 recover,
                 #[cfg(test)]
                 &parse_count,
@@ -195,6 +211,86 @@ impl SessionStore for JsonlSessionStore {
         .await
         .map_err(|err| StoreError::Io {
             message: format!("blocking append task failed for session '{session_id}': {err}"),
+        })?
+    }
+}
+
+#[async_trait]
+impl SessionStore for JsonlSessionStore {
+    async fn acquire_write_lock(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<SessionWriteLock, StoreError> {
+        let root_dir = self.root_dir.clone();
+        let sid = *session_id;
+        tokio::task::spawn_blocking(move || acquire_session_write_lock_blocking(&root_dir, sid))
+            .await
+            .map_err(|err| StoreError::Io {
+                message: format!("blocking lock task failed for session '{session_id}': {err}"),
+            })?
+    }
+
+    async fn append_locked(
+        &self,
+        lock: &SessionWriteLock,
+        entry: &SessionEntry,
+    ) -> Result<(), StoreError> {
+        let session_id = lock.session_id();
+        let holds_lock = lock_matches_session(lock, &self.root_dir, session_id);
+        self.append_inner(&session_id, entry, holds_lock).await
+    }
+
+    async fn append(&self, session_id: &SessionId, entry: &SessionEntry) -> Result<(), StoreError> {
+        self.append_inner(session_id, entry, false).await
+    }
+
+    async fn delete_session(&self, session_id: &SessionId) -> Result<(), StoreError> {
+        let path = self.session_file_path(session_id);
+        if !path.exists() {
+            return Err(StoreError::SessionNotFound(*session_id));
+        }
+
+        let write_lock = self.acquire_write_lock(session_id).await?;
+        let session_lock = self.lock_for(*session_id).await;
+        let session_guard = session_lock.lock_owned().await;
+        let root_dir = self.root_dir.clone();
+        let sid = *session_id;
+        let index = Arc::clone(&self.index);
+
+        tokio::task::spawn_blocking(move || {
+            let _guard = session_guard;
+            let lock_path = canonical_lock_path(&root_dir, &sid);
+            let remove_res = std::fs::remove_file(&path);
+            let result = match remove_res {
+                Ok(()) => {
+                    let mut batch = index
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Err(err) = batch.remove(&root_dir, sid) {
+                        tracing::warn!(
+                            session_id = %sid,
+                            error = %err,
+                            "failed to remove deleted session from index"
+                        );
+                    }
+                    sync_dir_best_effort(&root_dir);
+                    Ok(())
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    Err(StoreError::SessionNotFound(sid))
+                }
+                Err(err) => Err(StoreError::Io {
+                    message: format!("failed to delete '{}': {err}", path.display()),
+                }),
+            };
+            // 删除会话后清理对应的隐藏锁文件，最后释放独占写锁。
+            let _ = std::fs::remove_file(&lock_path);
+            drop(write_lock);
+            result
+        })
+        .await
+        .map_err(|err| StoreError::Io {
+            message: format!("blocking delete task failed for session '{session_id}': {err}"),
         })?
     }
 

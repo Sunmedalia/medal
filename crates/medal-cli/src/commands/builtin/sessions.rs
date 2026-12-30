@@ -4,6 +4,7 @@ use crate::error::CliError;
 use crate::render::CommandSink;
 use crate::wiring::resolve_entry_id_prefix;
 use crate::wiring::resolve_session_id_prefix;
+use medal_app::sessions::{Sessions, history as session_history};
 use medal_core::SessionState;
 use medal_core::SessionStore;
 use medal_protocol::AgentEvent;
@@ -39,12 +40,7 @@ pub(super) async fn handle_resume_cmd<S: CommandSink>(
 
     let target = if query.eq_ignore_ascii_case("last") {
         let ws_str = ctx.cfg.workspace_root.display().to_string();
-        metas
-            .iter()
-            .find(|m| {
-                m.id != ctx.session_id && m.workspace_root.as_deref() == Some(ws_str.as_str())
-            })
-            .map(|m| m.id)
+        session_history::find_last_session_id(&metas, &ws_str, false, Some(ctx.session_id))
             .ok_or_else(|| CliError::Config("no saved sessions found to resume".to_owned()))?
     } else {
         resolve_session_id_prefix(&metas, query)?
@@ -71,14 +67,13 @@ pub(super) async fn handle_sessions_cmd<S: CommandSink>(
             let query = rest.ok_or_else(|| {
                 CliError::Parse("usage: /sessions show <session_id|prefix>".to_owned())
             })?;
-            let sid = resolve_session_id_prefix(&metas, query)?;
-            let entries = store.load_entries(&sid).await?;
-            let state = SessionState::from_entries(sid, entries)?;
-            let branch = state.active_branch()?;
+            let loaded = session_history::load_session(&store, query).await?;
+            let branch = loaded.active_branch()?;
             let mut out = format!(
-                "Session: {sid} | model={} | title={:?} | active_entries={}\n",
-                state.model().unwrap_or("-"),
-                state.title().unwrap_or("(untitled)"),
+                "Session: {} | model={} | title={:?} | active_entries={}\n",
+                loaded.session_id,
+                loaded.state.model().unwrap_or("-"),
+                loaded.state.title().unwrap_or("(untitled)"),
                 branch.len()
             );
             for (idx, entry) in branch.iter().take(40).enumerate() {
@@ -96,23 +91,15 @@ pub(super) async fn handle_sessions_cmd<S: CommandSink>(
             return Ok(());
         }
         if sub.eq_ignore_ascii_case("delete") {
-            if ctx.cfg.ephemeral {
-                return Err(CliError::Config(
-                    "cannot delete disk sessions in --ephemeral mode".to_owned(),
-                ));
-            }
             let query = rest.ok_or_else(|| {
                 CliError::Parse("usage: /sessions delete <session_id|prefix>".to_owned())
             })?;
-            let sid = resolve_session_id_prefix(&metas, query)?;
-            if sid == ctx.session_id {
-                return Err(CliError::Config(
-                    "cannot delete the active session; switch with /new or /resume first"
-                        .to_owned(),
-                ));
+            let sid = Sessions {
+                active: ctx.handle,
+                ephemeral: ctx.cfg.ephemeral,
             }
-            let path = ctx.cfg.session_dir.join(format!("{sid}.jsonl"));
-            std::fs::remove_file(&path)?;
+            .delete_by_query(&store, query)
+            .await?;
             ctx.renderer
                 .write_notice(&format!("deleted session {sid}"))?;
             return Ok(());
@@ -131,15 +118,7 @@ pub(super) async fn handle_sessions_cmd<S: CommandSink>(
     };
 
     let ws_str = ctx.cfg.workspace_root.display().to_string();
-    let filtered: Vec<_> = metas
-        .into_iter()
-        .filter(|m| {
-            show_all
-                || m.workspace_root.is_none()
-                || m.workspace_root.as_deref() == Some(ws_str.as_str())
-        })
-        .take(limit)
-        .collect();
+    let filtered = session_history::filter_sessions(&metas, &ws_str, show_all, limit);
 
     if filtered.is_empty() {
         ctx.renderer

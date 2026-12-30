@@ -25,6 +25,7 @@ use medal_protocol::{AgentEvent, EntryPayload, SessionEntry, SessionId, Thinking
 use tokio::sync::mpsc;
 
 use crate::error::{CoreError, StateError};
+use crate::ports::{SessionStore, SessionWriteLock};
 use crate::state::SessionState;
 
 use actor::SessionActor;
@@ -36,6 +37,50 @@ pub use config::{
 };
 pub use handle::{LiveSetting, PendingCompaction, SessionHandle};
 
+/// 预加载并持有独占写入租约的待恢复会话状态。
+///
+/// 允许上层在单次磁盘读取与单次事件回放之上完成模型、Provider、思考深度与策略模式解析，
+/// 随后直接移交给 [`AgentRuntime::resume_prepared`] 启动后台 Actor，消除重复读取/回放与 TOCTOU 竞争窗口。
+#[derive(Debug)]
+pub struct PreparedSession {
+    state: SessionState,
+    write_lock: SessionWriteLock,
+}
+
+impl PreparedSession {
+    /// 使用已校验的非空 [`SessionState`] 与对应的 [`SessionWriteLock`] 构造 [`PreparedSession`]。
+    pub fn new(state: SessionState, write_lock: SessionWriteLock) -> Result<Self, CoreError> {
+        if state.is_empty() {
+            return Err(CoreError::State(StateError::EmptySession));
+        }
+        if state.session_id() != write_lock.session_id() {
+            return Err(CoreError::Config {
+                message: format!(
+                    "session write lock mismatch: state is '{}' but lock is '{}'",
+                    state.session_id(),
+                    write_lock.session_id()
+                ),
+            });
+        }
+        Ok(Self { state, write_lock })
+    }
+
+    /// 返回绑定的会话 ID。
+    pub const fn session_id(&self) -> SessionId {
+        self.state.session_id()
+    }
+
+    /// 只读访问已回放的会话状态机。
+    pub const fn state(&self) -> &SessionState {
+        &self.state
+    }
+
+    /// 拆解取出内部状态机与独占写入锁。
+    pub fn into_parts(self) -> (SessionState, SessionWriteLock) {
+        (self.state, self.write_lock)
+    }
+}
+
 // =============================================================================
 // 2. 会话运行时启动入口与 Actor 控制主循环
 // =============================================================================
@@ -45,12 +90,13 @@ pub use handle::{LiveSetting, PendingCompaction, SessionHandle};
 pub struct AgentRuntime;
 
 impl AgentRuntime {
-    /// 初始化一个全新会话，持久化 `SessionCreated` 根节点并启动后台 Actor。
+    /// 初始化一个全新会话，获取会话级独占写入租约、持久化 `SessionCreated` 根节点并启动后台 Actor。
     pub async fn spawn_new(
         config: RuntimeConfig,
         deps: RuntimeDeps,
     ) -> Result<(SessionHandle, mpsc::Receiver<AgentEvent>), CoreError> {
         let session_id = SessionId::new();
+        let write_lock = deps.store.acquire_write_lock(&session_id).await?;
         let mut state = SessionState::new(session_id);
         let initial_thinking = config.projection.thinking.clone();
         let root = SessionEntry::new(
@@ -65,20 +111,42 @@ impl AgentRuntime {
                 policy_mode: Some(deps.policy.mode()),
             },
         );
-        deps.store.append(&session_id, &root).await?;
+        deps.store.append_locked(&write_lock, &root).await?;
         state.apply(root)?;
 
-        Self::spawn_actor(state, config, deps, initial_thinking).await
+        Self::spawn_actor(state, write_lock, config, deps, initial_thinking).await
+    }
+
+    /// 获取目标会话的独占写入租约并单次读取/回放其持久化日志，产出可复用的 [`PreparedSession`]。
+    ///
+    /// 若该会话已被其他活跃进程或运行时实例占用，立刻返回 [`crate::StoreError::SessionBusy`]。
+    pub async fn prepare_resume(
+        session_id: SessionId,
+        store: &dyn SessionStore,
+    ) -> Result<PreparedSession, CoreError> {
+        let write_lock = store.acquire_write_lock(&session_id).await?;
+        let entries = store.load_entries(&session_id).await?;
+        let state = SessionState::from_entries(session_id, entries)?;
+        PreparedSession::new(state, write_lock)
     }
 
     /// 从持久化 [`crate::ports::SessionStore`] 恢复已有会话（重建 DAG，权限取自当前调用方）并启动后台 Actor。
     pub async fn resume(
         session_id: SessionId,
+        config: RuntimeConfig,
+        deps: RuntimeDeps,
+    ) -> Result<(SessionHandle, mpsc::Receiver<AgentEvent>), CoreError> {
+        let prepared = Self::prepare_resume(session_id, deps.store.as_ref()).await?;
+        Self::resume_prepared(prepared, config, deps).await
+    }
+
+    /// 直接在预加载且持有独占写锁的 [`PreparedSession`] 上启动后台 Actor（不再重复读盘或回放）。
+    pub async fn resume_prepared(
+        prepared: PreparedSession,
         mut config: RuntimeConfig,
         deps: RuntimeDeps,
     ) -> Result<(SessionHandle, mpsc::Receiver<AgentEvent>), CoreError> {
-        let entries = deps.store.load_entries(&session_id).await?;
-        let state = SessionState::from_entries(session_id, entries)?;
+        let (state, write_lock) = prepared.into_parts();
         if state.is_empty() {
             return Err(CoreError::State(StateError::EmptySession));
         }
@@ -109,11 +177,12 @@ impl AgentRuntime {
             config.projection.thinking = saved_thinking;
         }
 
-        Self::spawn_actor(state, config, deps, initial_thinking).await
+        Self::spawn_actor(state, write_lock, config, deps, initial_thinking).await
     }
 
     async fn spawn_actor(
         state: SessionState,
+        write_lock: SessionWriteLock,
         config: RuntimeConfig,
         deps: RuntimeDeps,
         initial_thinking: ThinkingConfig,
@@ -132,7 +201,15 @@ impl AgentRuntime {
             })
             .await;
 
-        let actor = SessionActor::new(state, config, deps, initial_thinking, cmd_rx, event_tx);
+        let actor = SessionActor::new(
+            state,
+            write_lock,
+            config,
+            deps,
+            initial_thinking,
+            cmd_rx,
+            event_tx,
+        );
         tokio::spawn(actor.run());
 
         Ok((SessionHandle { session_id, cmd_tx }, event_rx))

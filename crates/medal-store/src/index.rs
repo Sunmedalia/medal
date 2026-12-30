@@ -401,6 +401,12 @@ impl IndexBatch {
         Ok(())
     }
 
+    pub(crate) fn remove(&mut self, root_dir: &Path, session_id: SessionId) -> std::io::Result<()> {
+        let key = session_file_key(&session_id);
+        self.pending.remove(&key);
+        invalidate(root_dir, &key)
+    }
+
     pub(crate) fn flush(&mut self, root_dir: &Path) -> std::io::Result<()> {
         if self.pending.is_empty() {
             return Ok(());

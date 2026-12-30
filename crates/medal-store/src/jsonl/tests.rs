@@ -966,3 +966,99 @@ async fn append_offloads_large_inline_media_to_blob_store_with_index_cache() {
     assert_eq!(metas[0].title.as_deref(), Some("inspect screenshot"));
     assert_eq!(metas[0].entry_count, 2);
 }
+
+#[tokio::test]
+async fn write_lock_blocks_concurrent_writers_and_delete_while_allowing_reads() {
+    let dir = tempdir().unwrap();
+    let store_a = JsonlSessionStore::new(dir.path());
+    let store_b = JsonlSessionStore::new(dir.path());
+    let sid = SessionId::new();
+    let root = SessionEntry::new(
+        None,
+        100,
+        EntryPayload::SessionCreated {
+            model: "claude-sonnet-5-6".to_owned(),
+            provider: Some("anthropic".to_owned()),
+            system_prompt: "sys".to_owned(),
+            workspace_root: None,
+            thinking: None,
+            policy_mode: None,
+        },
+    );
+
+    let lease = store_a.acquire_write_lock(&sid).await.unwrap();
+    store_a.append_locked(&lease, &root).await.unwrap();
+
+    // 另一实例无法获取写锁、无法绕过写锁追加、也无法删除，但可以只读加载与列举。
+    assert!(matches!(
+        store_b.acquire_write_lock(&sid).await,
+        Err(StoreError::SessionBusy { session_id }) if session_id == sid
+    ));
+    let rename = SessionEntry::new(
+        Some(root.id),
+        200,
+        EntryPayload::SessionRenamed {
+            title: "outside".to_owned(),
+        },
+    );
+    assert!(matches!(
+        store_b.append(&sid, &rename).await,
+        Err(StoreError::SessionBusy { session_id }) if session_id == sid
+    ));
+    assert!(matches!(
+        store_b.delete_session(&sid).await,
+        Err(StoreError::SessionBusy { session_id }) if session_id == sid
+    ));
+
+    let loaded = store_b.load_entries(&sid).await.unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(store_b.list_sessions().await.unwrap().len(), 1);
+
+    // 释放写锁后，外部可正常加锁写入并删除（同时清理索引条目）。
+    drop(lease);
+    let lease_b = store_b.acquire_write_lock(&sid).await.unwrap();
+    store_b.append_locked(&lease_b, &rename).await.unwrap();
+    drop(lease_b);
+
+    let after_rename = store_a.load_entries(&sid).await.unwrap();
+    assert_eq!(after_rename.len(), 2);
+
+    store_b.delete_session(&sid).await.unwrap();
+    assert!(matches!(
+        store_a.load_entries(&sid).await,
+        Err(StoreError::SessionNotFound(id)) if id == sid
+    ));
+    assert!(store_a.list_sessions().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn child_append_refuses_to_recreate_deleted_session_file() {
+    let dir = tempdir().unwrap();
+    let store = JsonlSessionStore::new(dir.path());
+    let sid = SessionId::new();
+    let root = SessionEntry::new(
+        None,
+        100,
+        EntryPayload::SessionCreated {
+            model: "claude-sonnet-5-6".to_owned(),
+            provider: None,
+            system_prompt: "sys".to_owned(),
+            workspace_root: None,
+            thinking: None,
+            policy_mode: None,
+        },
+    );
+    store.append(&sid, &root).await.unwrap();
+    std::fs::remove_file(store.session_file_path(&sid)).unwrap();
+
+    let orphan_child = SessionEntry::new(
+        Some(root.id),
+        200,
+        EntryPayload::UserMessage {
+            content: vec![ContentBlock::text("after external rm")],
+        },
+    );
+    let err = store.append(&sid, &orphan_child).await.unwrap_err();
+    assert!(matches!(err, StoreError::SessionNotFound(id) if id == sid));
+    assert!(!store.session_file_path(&sid).exists());
+}

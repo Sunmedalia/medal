@@ -32,7 +32,7 @@ pub use id::{EntryId, IdParseError, SessionId, ToolCallId, TurnId};
 pub use message::{
     ContentBlock, MediaSource, Message, Role, StopReason, TokenUsage, ToolOutputBlock,
 };
-pub use policy::{ApprovalDecision, PolicyDecision, PolicyMode};
+pub use policy::{ApprovalDecision, ApprovalOptions, PolicyDecision, PolicyMode};
 pub use session::{EntryPayload, SessionEntry, SessionMeta, TodoItem, TodoStatus};
 pub use text::{
     ceil_char_boundary, collapse_whitespace_preview, first_text_preview, floor_char_boundary,
