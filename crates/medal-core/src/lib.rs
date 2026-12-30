@@ -56,7 +56,7 @@ pub use ports::{
 };
 pub use runtime::{
     AgentRuntime, LiveSetting, ModelSwitchSpec, PendingCompaction, RuntimeConfig, RuntimeDeps,
-    RuntimeReconfigSpec, SessionHandle, SessionSnapshot,
+    RuntimeReconfigSpec, SessionHandle, SessionSnapshot, SessionStatus, SessionToolPolicy,
 };
 pub use scheduler::{ExecutionBatch, partition_tool_calls};
 pub use state::{RewindPoint, SessionState};

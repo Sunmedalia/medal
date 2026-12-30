@@ -190,7 +190,7 @@ async fn main() -> Result {
         }};
     }
     measure!("snapshot", handle.snapshot().await?);
-    measure!("status", handle.snapshot().await?);
+    measure!("status", handle.status().await?);
     measure!(
         "project",
         ContextProjector::project(

@@ -34,6 +34,10 @@ pub fn grapheme_display_width(grapheme: &str) -> usize {
 
 /// 计算文本在终端中的显示列宽（按扩展字素簇统计，制表符按 4 列计算）。
 pub fn display_width(text: &str) -> usize {
+    // 可打印 ASCII 每字节一列。控制符、组合字符和宽字符仍按完整字素处理。
+    if text.bytes().all(|b| (b' '..=b'~').contains(&b)) {
+        return text.len();
+    }
     let mut width = 0usize;
     for grapheme in text.graphemes(true) {
         width = width.saturating_add(grapheme_display_width(grapheme));

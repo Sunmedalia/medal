@@ -1908,3 +1908,102 @@ async fn deferred_policy_mode_toggle_back_skips_noop_audit_entry() {
     );
     handle.shutdown().await.unwrap();
 }
+
+async fn assert_status_matches_snapshot(handle: &SessionHandle) -> SessionStatus {
+    let status = handle.status().await.unwrap();
+    assert_eq!(handle.status().await.unwrap(), status);
+    let full = handle.snapshot().await.unwrap();
+    assert_eq!(status.context, full.context);
+    assert_eq!(status.title, full.title);
+    assert_eq!(status.head_entry_id, full.head_entry_id);
+    assert_eq!(status.model, full.model);
+    assert_eq!(status.provider, full.provider);
+    assert_eq!(status.policy_mode, full.policy_mode);
+    assert_eq!(status.thinking, full.thinking);
+    assert_eq!(status.budget, full.budget);
+    assert_eq!(status.cumulative_usage, full.cumulative_usage);
+    assert_eq!(status.todos, full.todos);
+    assert_eq!(handle.rewind_points().await.unwrap(), full.rewind_points);
+    let tools = handle.tool_policy().await.unwrap();
+    assert_eq!(tools.tools, full.tools);
+    assert_eq!(tools.session_approved_tools, full.session_approved_tools);
+    status
+}
+
+#[tokio::test]
+async fn status_matches_full_projection_across_history_and_runtime_changes() {
+    let (handle, mut rx) = control_session(Arc::new(DeterministicCompactor)).await;
+    let root = assert_status_matches_snapshot(&handle)
+        .await
+        .head_entry_id
+        .unwrap();
+    handle.prompt("start").await.unwrap();
+    while !matches!(rx.recv().await.unwrap(), AgentEvent::TurnCompleted { .. }) {}
+    let before = assert_status_matches_snapshot(&handle).await;
+    handle.compact_confirmed(None).await.unwrap();
+    let compacted = assert_status_matches_snapshot(&handle).await;
+    assert!(compacted.context.checkpoint_id.is_some());
+    handle
+        .fork_confirmed(before.head_entry_id.unwrap())
+        .await
+        .unwrap();
+    assert!(
+        assert_status_matches_snapshot(&handle)
+            .await
+            .context
+            .checkpoint_id
+            .is_none()
+    );
+    handle.fork_confirmed(root).await.unwrap();
+    let first = assert_status_matches_snapshot(&handle).await;
+    handle.fork_confirmed(root).await.unwrap();
+    assert_eq!(
+        assert_status_matches_snapshot(&handle)
+            .await
+            .context
+            .total_dag_entries,
+        first.context.total_dag_entries + 1
+    );
+    handle.rename_confirmed("renamed").await.unwrap();
+    handle
+        .update_system_prompt("longer system prompt for status invalidation".into())
+        .await
+        .unwrap();
+    let changed = assert_status_matches_snapshot(&handle).await;
+    handle.update_system_prompt("sys".into()).await.unwrap();
+    assert_ne!(
+        changed.context.system_prompt_tokens,
+        assert_status_matches_snapshot(&handle)
+            .await
+            .context
+            .system_prompt_tokens
+    );
+    handle
+        .reconfigure_with_events(model_b_spec())
+        .await
+        .unwrap();
+    let baseline = assert_status_matches_snapshot(&handle).await;
+    let mut registry = ToolRegistry::new();
+    registry
+        .register(Arc::new(SlowTool {
+            sleep: Duration::ZERO,
+            override_timeout: None,
+        }))
+        .unwrap();
+    handle
+        .reconfigure_with_events(RuntimeReconfigSpec {
+            registry: Some(Arc::new(registry)),
+            ..model_b_spec()
+        })
+        .await
+        .unwrap();
+    let with_tool = assert_status_matches_snapshot(&handle).await;
+    assert_eq!(baseline.head_entry_id, with_tool.head_entry_id);
+    assert!(with_tool.context.tools_tokens > baseline.context.tools_tokens);
+    handle
+        .apply_setting(LiveSetting::PolicyMode(PolicyMode::Plan))
+        .await
+        .unwrap();
+    assert_status_matches_snapshot(&handle).await;
+    handle.shutdown().await.unwrap();
+}

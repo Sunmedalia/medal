@@ -3,7 +3,7 @@
 use std::io::{self, Write};
 use std::path::Path;
 
-use medal_core::{SessionSnapshot, SessionStore, ThinkingConfig};
+use medal_core::{SessionStatus, SessionStore, ThinkingConfig};
 use medal_protocol::{AgentEvent, ContentBlock, EntryId, PolicyMode, SessionId};
 use medal_store::JsonlSessionStore;
 use medal_tui::{
@@ -247,7 +247,7 @@ pub(super) async fn sync_transcript_from_branch(ctx: &mut BridgeCtx) -> Result<(
 
 pub(crate) async fn sync_after_session_reset(ctx: &mut BridgeCtx) -> Result<(), CliError> {
     let width = current_terminal_width(&ctx.terminal);
-    let snap = ctx.ctrl.wired.handle.snapshot().await?;
+    let snap = ctx.ctrl.wired.handle.status().await?;
     let info = build_session_info(&ctx.ctrl, &snap).await;
     let banner = BannerInfo {
         version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -353,7 +353,7 @@ pub(super) fn build_tui_config(ctrl: &SessionController) -> TuiConfig {
 
 pub(crate) async fn build_session_info(
     ctrl: &SessionController,
-    snap: &SessionSnapshot,
+    snap: &SessionStatus,
 ) -> TuiSessionInfo {
     let pricing = ctrl.cfg.catalog_entry.pricing;
     let estimated_cost_usd = pricing.map(|p| p.estimate_cost_usd(snap.cumulative_usage));

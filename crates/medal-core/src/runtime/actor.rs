@@ -25,6 +25,7 @@ use super::journal::SessionJournal;
 use super::turn::TurnRunner;
 
 mod reconfigure;
+mod status;
 
 enum ActiveTask {
     Turn(ActiveTurn),
@@ -75,6 +76,7 @@ pub(super) struct SessionActor {
     pub(super) cmd_rx: mpsc::Receiver<ActorMessage>,
     pub(super) event_tx: mpsc::Sender<AgentEvent>,
     active_task: Option<ActiveTask>,
+    cached_status: Option<status::CachedStatus>,
 }
 
 impl SessionActor {
@@ -120,6 +122,7 @@ impl SessionActor {
             cmd_rx,
             event_tx,
             active_task: None,
+            cached_status: None,
         }
     }
 
@@ -189,6 +192,15 @@ impl SessionActor {
                         }) => {
                             let res = self.handle_update_system_prompt(system_prompt).await;
                             let _ = reply.send(res);
+                        }
+                        Some(ActorMessage::RewindPoints { reply }) => {
+                            let _ = reply.send(self.journal.with_state(SessionState::rewind_points).await.map_err(CoreError::State));
+                        }
+                        Some(ActorMessage::ToolPolicy { reply }) => {
+                            let _ = reply.send(Ok(self.tool_policy().await));
+                        }
+                        Some(ActorMessage::Status { reply }) => {
+                            let _ = reply.send(self.build_status().await);
                         }
                         Some(ActorMessage::Snapshot { reply }) => {
                             let res = self.build_snapshot().await;
@@ -625,17 +637,27 @@ impl SessionActor {
         Ok(())
     }
 
-    async fn build_snapshot(&self) -> Result<SessionSnapshot, CoreError> {
-        let (policy_mode, session_approved_tools, session_approved_patterns) = {
-            let guard = self.policy.read().await;
-            (
-                guard.mode(),
-                guard.session_approved_tools().clone(),
-                guard.session_approved_patterns().clone(),
-            )
-        };
-        let live_thinking = self.thinking.read().await.clone();
+    async fn tool_policy(&self) -> crate::SessionToolPolicy {
         let tools = self.deps.registry.specs();
+        let policy = self.policy.read().await;
+        crate::SessionToolPolicy {
+            session_id: self.journal.session_id,
+            tools,
+            policy_mode: policy.mode(),
+            session_approved_tools: policy.session_approved_tools().clone(),
+            session_approved_patterns: policy.session_approved_patterns().clone(),
+        }
+    }
+
+    async fn build_snapshot(&self) -> Result<SessionSnapshot, CoreError> {
+        let crate::SessionToolPolicy {
+            policy_mode,
+            session_approved_tools,
+            session_approved_patterns,
+            tools,
+            ..
+        } = self.tool_policy().await;
+        let live_thinking = self.thinking.read().await.clone();
         let mut base_proj = self.config.projection.clone();
         base_proj.thinking = live_thinking.clone();
         base_proj.usage_anchor_after = *self.usage_anchor_after.read().await;

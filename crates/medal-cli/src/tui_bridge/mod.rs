@@ -203,7 +203,7 @@ async fn build_initial_tui_state(
     history_path: &std::path::Path,
     startup_notices: &[String],
 ) -> Result<TuiState, CliError> {
-    let snap = ctrl.wired.handle.snapshot().await?;
+    let snap = ctrl.wired.handle.status().await?;
     let mut state = TuiState::new(
         build_tui_config(ctrl),
         build_session_info(ctrl, &snap).await,
@@ -573,7 +573,7 @@ async fn sync_fork_state_to_tui(ctx: &mut BridgeCtx, width: u16) -> Result<(), C
 }
 
 /// 以 Actor 快照为权威值同步控制器模式与思考配置，防止较早入队的控制事件覆盖后续内联确认的新设置。
-fn sync_ctrl_from_snapshot(ctrl: &mut SessionController, snap: &medal_core::SessionSnapshot) {
+fn sync_ctrl_from_snapshot(ctrl: &mut SessionController, snap: &medal_core::SessionStatus) {
     ctrl.policy_mode = snap.policy_mode;
     ctrl.cfg.policy_mode = snap.policy_mode;
     if snap.policy_mode != PolicyMode::Plan {
@@ -588,7 +588,7 @@ async fn refresh_snapshot_after_batch(
     has_live_setting_event: bool,
 ) {
     if !(ctx.state.is_busy() || ctx.state.compacting)
-        && let Ok(snap) = ctx.ctrl.wired.handle.snapshot().await
+        && let Ok(snap) = ctx.ctrl.wired.handle.status().await
     {
         sync_ctrl_from_snapshot(&mut ctx.ctrl, &snap);
         ctx.state
@@ -598,7 +598,7 @@ async fn refresh_snapshot_after_batch(
             .apply_tui_event(TuiEvent::SessionUpdated(info), width);
         return;
     }
-    if has_live_setting_event && let Ok(snap) = ctx.ctrl.wired.handle.snapshot().await {
+    if has_live_setting_event && let Ok(snap) = ctx.ctrl.wired.handle.status().await {
         sync_ctrl_from_snapshot(&mut ctx.ctrl, &snap);
     }
     let branch = current_git_branch_async(ctx.ctrl.cfg.workspace_root.clone()).await;

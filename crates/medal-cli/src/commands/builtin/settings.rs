@@ -15,7 +15,7 @@ pub(super) async fn handle_model_cmd<S: CommandSink>(
     ctx: &mut CommandExecContext<'_, S>,
 ) -> Result<CommandAction, CliError> {
     let Some(spec) = arg else {
-        let snap = ctx.handle.snapshot().await?;
+        let snap = ctx.handle.status().await?;
         let effort = snap
             .thinking
             .effort
@@ -76,7 +76,7 @@ pub(super) async fn handle_effort_cmd<S: CommandSink>(
     ctx: &mut CommandExecContext<'_, S>,
 ) -> Result<(), CliError> {
     let Some(raw) = arg else {
-        let snap = ctx.handle.snapshot().await?;
+        let snap = ctx.handle.status().await?;
         let desc = snap
             .thinking
             .effort
@@ -204,7 +204,7 @@ pub(super) async fn handle_permissions_cmd<S: CommandSink>(
         }
     }
 
-    let snap = ctx.handle.snapshot().await?;
+    let snap = ctx.handle.tool_policy().await?;
     let approved: Vec<String> = snap.session_approved_tools.into_iter().collect();
     let approved_str = if approved.is_empty() {
         "(none)".to_owned()

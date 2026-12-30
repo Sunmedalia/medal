@@ -10,7 +10,9 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::error::CoreError;
 
-use super::config::{ModelSwitchSpec, RuntimeReconfigSpec, SessionSnapshot};
+use super::config::{
+    ModelSwitchSpec, RuntimeReconfigSpec, SessionSnapshot, SessionStatus, SessionToolPolicy,
+};
 
 /// 供外层（CLI / TUI / SDK）驱动会话运行时的并发安全控制句柄。
 #[derive(Clone)]
@@ -74,6 +76,15 @@ pub(super) enum ActorMessage {
     UpdateSystemPrompt {
         system_prompt: String,
         reply: oneshot::Sender<Result<(), CoreError>>,
+    },
+    RewindPoints {
+        reply: Reply<Vec<crate::RewindPoint>>,
+    },
+    ToolPolicy {
+        reply: Reply<SessionToolPolicy>,
+    },
+    Status {
+        reply: Reply<SessionStatus>,
     },
     Snapshot {
         reply: oneshot::Sender<Result<SessionSnapshot, CoreError>>,
@@ -313,6 +324,22 @@ impl SessionHandle {
             message: "session runtime terminated before acknowledging system prompt update"
                 .to_owned(),
         })?
+    }
+
+    /// 按需生成活跃分支的回退点，不投影模型请求。
+    pub async fn rewind_points(&self) -> Result<Vec<crate::RewindPoint>, CoreError> {
+        self.request(|reply| ActorMessage::RewindPoints { reply })
+            .await
+    }
+    /// 按需读取工具目录和会话审批。
+    pub async fn tool_policy(&self) -> Result<SessionToolPolicy, CoreError> {
+        self.request(|reply| ActorMessage::ToolPolicy { reply })
+            .await
+    }
+
+    /// 读取状态栏摘要。连续读取相同投影时复用已计算的上下文统计。
+    pub async fn status(&self) -> Result<SessionStatus, CoreError> {
+        self.request(|reply| ActorMessage::Status { reply }).await
     }
 
     /// 获取当前运行时的只读全量状态快照（上下文拆解、工具表、策略模式与回退点）。

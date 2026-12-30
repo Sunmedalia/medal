@@ -17,14 +17,14 @@ use std::process::Command as StdCommand;
 pub(super) async fn handle_context_cmd<S: CommandSink>(
     ctx: &mut CommandExecContext<'_, S>,
 ) -> Result<(), CliError> {
-    let snap = ctx.handle.snapshot().await?;
+    let snap = ctx.handle.status().await?;
     ctx.renderer.render_context_breakdown(&snap.context)
 }
 
 pub(super) async fn handle_cost_cmd<S: CommandSink>(
     ctx: &mut CommandExecContext<'_, S>,
 ) -> Result<(), CliError> {
-    let snap = ctx.handle.snapshot().await?;
+    let snap = ctx.handle.status().await?;
     let u = snap.cumulative_usage;
     let total_in = u.total_input_tokens();
     let hit_pct = u
@@ -61,7 +61,7 @@ pub(super) async fn handle_cost_cmd<S: CommandSink>(
 pub(super) async fn handle_status_cmd<S: CommandSink>(
     ctx: &mut CommandExecContext<'_, S>,
 ) -> Result<(), CliError> {
-    let snap = ctx.handle.snapshot().await?;
+    let snap = ctx.handle.status().await?;
     let usage = snap.cumulative_usage;
     let cost_str = ctx.renderer.pricing().map_or_else(String::new, |p| {
         format!(
@@ -102,7 +102,7 @@ pub(super) async fn handle_status_cmd<S: CommandSink>(
 pub(super) async fn handle_todos_cmd<S: CommandSink>(
     ctx: &mut CommandExecContext<'_, S>,
 ) -> Result<(), CliError> {
-    let snap = ctx.handle.snapshot().await?;
+    let snap = ctx.handle.status().await?;
     if snap.todos.is_empty() {
         ctx.renderer
             .write_notice("no tasks in active branch checklist")?;
@@ -190,7 +190,7 @@ fn format_bg_jobs_report(summaries: &[BackgroundJobSummary]) -> String {
 pub(super) async fn handle_tools_cmd<S: CommandSink>(
     ctx: &mut CommandExecContext<'_, S>,
 ) -> Result<(), CliError> {
-    let snap = ctx.handle.snapshot().await?;
+    let snap = ctx.handle.tool_policy().await?;
     let mut engine = build_policy_engine(ctx.cfg);
     engine.set_mode(snap.policy_mode);
     for approved in &snap.session_approved_tools {
