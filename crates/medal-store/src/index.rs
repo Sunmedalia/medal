@@ -370,12 +370,17 @@ impl IndexBatch {
             build_session_meta_with_head(session_id, std::slice::from_ref(entry))
                 .map(|(meta, head)| IndexedSession::new(new_stamp, head, meta))
         } else {
-            // 不保留旧快照中的其他会话，避免覆盖并发进程的更新。
-            let previous =
-                previous.or_else(|| load_index_from_disk(root_dir).0.entries.remove(&key));
-            previous
+            // 不保留旧快照中的其他会话，避免覆盖并发进程的更新；若本地暂存基线已被其他进程推进，再尝试读取磁盘最新基线。
+            let previous = previous
                 .filter(|old| Some(old.stamp()) == prev_stamp)
-                .and_then(|old| apply_incremental_append(&old, entry, new_stamp))
+                .or_else(|| {
+                    load_index_from_disk(root_dir)
+                        .0
+                        .entries
+                        .remove(&key)
+                        .filter(|old| Some(old.stamp()) == prev_stamp)
+                });
+            previous.and_then(|old| apply_incremental_append(&old, entry, new_stamp))
         };
         if let Some(updated) = updated {
             self.pending.insert(key, updated);
@@ -769,5 +774,100 @@ mod tests {
         };
         let after_off = apply_incremental_append(&after_think, &e_think_off, stamp4).unwrap();
         assert_eq!(after_off.meta.as_ref().unwrap().thinking_effort, None);
+    }
+
+    #[test]
+    fn record_falls_back_to_disk_baseline_when_pending_entry_is_stale() {
+        let dir = tempdir().unwrap();
+        let sid = SessionId::new();
+        let key = session_file_key(&sid);
+        let root = SessionEntry::new(
+            None,
+            100,
+            EntryPayload::SessionCreated {
+                model: "m1".to_owned(),
+                provider: None,
+                system_prompt: "sys".to_owned(),
+                workspace_root: None,
+                thinking: None,
+                policy_mode: None,
+            },
+        );
+        let e1 = SessionEntry::new(
+            Some(root.id),
+            200,
+            EntryPayload::SessionRenamed {
+                title: "from-pending".to_owned(),
+            },
+        );
+        let e2 = SessionEntry::new(
+            Some(e1.id),
+            300,
+            EntryPayload::SessionRenamed {
+                title: "from-other-process".to_owned(),
+            },
+        );
+        let e3 = SessionEntry::new(
+            Some(e2.id),
+            400,
+            EntryPayload::SessionRenamed {
+                title: "from-current-process".to_owned(),
+            },
+        );
+
+        let stamp0 = FileStamp {
+            mtime_secs: 1,
+            mtime_nanos: 0,
+            size: 100,
+        };
+        let stamp1 = FileStamp {
+            mtime_secs: 2,
+            mtime_nanos: 0,
+            size: 200,
+        };
+        let stamp2 = FileStamp {
+            mtime_secs: 3,
+            mtime_nanos: 0,
+            size: 300,
+        };
+        let stamp3 = FileStamp {
+            mtime_secs: 4,
+            mtime_nanos: 0,
+            size: 400,
+        };
+
+        let mut batch = IndexBatch::default();
+        batch
+            .record(dir.path(), sid, &root, None, stamp0, false)
+            .unwrap();
+        // 先在本地 pending 中缓存 stamp1，未刷盘。
+        let (meta0, head0) =
+            build_session_meta_with_head(sid, std::slice::from_ref(&root)).unwrap();
+        let idx1 =
+            apply_incremental_append(&IndexedSession::new(stamp0, head0, meta0), &e1, stamp1)
+                .unwrap();
+        batch.pending.insert(key.clone(), idx1.clone());
+
+        // 模拟另一进程将主日志与 index.json 推进到 stamp2。
+        let idx2 = apply_incremental_append(&idx1, &e2, stamp2).unwrap();
+        let mut disk = SessionIndex::default();
+        disk.entries.insert(key.clone(), idx2);
+        write_index_atomic(dir.path(), &disk).unwrap();
+
+        // 本进程紧接着在 stamp2 之后追加 e3，应命中磁盘基线 stamp2 而非直接放弃增量更新。
+        batch
+            .record(dir.path(), sid, &e3, Some(stamp2), stamp3, false)
+            .unwrap();
+        let pending = batch
+            .pending
+            .get(&key)
+            .expect("should keep updated pending entry");
+        assert_eq!(pending.stamp(), stamp3);
+        assert_eq!(pending.head_entry_id, Some(e3.id));
+        assert_eq!(
+            pending.meta.as_ref().and_then(|m| m.title.as_deref()),
+            Some("from-current-process")
+        );
+        assert_eq!(pending.meta.as_ref().map(|m| m.entry_count), Some(4));
     }
 }
