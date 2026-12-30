@@ -1,0 +1,369 @@
+//! 组合根依赖装配：将 6 个 Port Trait 的生产实现接入 [`AgentRuntime`]。
+
+mod providers;
+mod tools;
+
+#[cfg(test)]
+mod tests;
+
+use std::fmt;
+use std::path::Path;
+use std::sync::Arc;
+
+use medal_core::{
+    AgentRuntime, CompactionStrategy, ExecutionSandbox, HeuristicTokenEstimator, ModelProvider,
+    PolicyEngine, RuntimeConfig, RuntimeDeps, SessionHandle, SessionStore, TokenEstimator,
+    ToolRegistry,
+};
+use medal_protocol::{AgentEvent, EntryId, SessionId};
+use medal_provider::{ModelCatalog, build_shared_http_client};
+use medal_store::{JsonlSessionStore, MemorySessionStore};
+use medal_tools::{BackgroundShellManager, FileReadTracker, TodoStore};
+use tempfile::TempDir;
+use tokio::sync::mpsc;
+
+use crate::auth::AuthStore;
+use crate::config::{FileConfig, ResolvedConfig, ResumePrompt};
+use crate::error::CliError;
+
+pub use medal_app::history::{resolve_entry_id_prefix, resolve_session_id_prefix};
+pub use providers::{
+    build_policy_engine, build_provider, build_provider_for_interactive,
+    build_provider_with_shared_client, build_sandbox, build_sandbox_with_spill,
+};
+pub use tools::{
+    build_coding_registry_and_compactor, build_coding_registry_and_compactor_with_options,
+    build_coding_registry_and_compactor_with_shared,
+    build_coding_registry_and_compactor_with_spill, build_runtime_config,
+};
+
+/// 控制会话工具装配与交互能力的扩展选项（默认按非交互模式装配，保持无头调用安全）。
+#[derive(Debug, Clone, Default)]
+pub struct SessionWiringOptions {
+    /// 是否为交互式 TUI / REPL 会话（开启时注册 `ask_user` 并允许向用户提问）。
+    pub interactive: bool,
+    /// 可选模型目录，用于子代理按 `model` 参数路由至轻快模型。
+    pub catalog: Option<ModelCatalog>,
+    /// 可选已保存凭据存储，用于子代理跨提供商安全解析密钥。
+    pub auth_store: Option<AuthStore>,
+    /// 可选全局配置层快照。
+    pub global_cfg: Option<FileConfig>,
+    /// 可选项目配置层快照。
+    pub project_cfg: Option<FileConfig>,
+}
+
+/// 装配完毕、随时可接收交互指令的运行时会话句柄打包结构体。
+pub struct WiredSession {
+    /// 用于发送 `Prompt` / `Steer` / `Cancel` / `ApproveTool` 等协议指令的句柄。
+    pub handle: SessionHandle,
+    /// 下行无损事件流接收端。
+    pub events: mpsc::Receiver<AgentEvent>,
+    /// 当前会话唯一 ID。
+    pub session_id: SessionId,
+    /// 当前活跃分支头节点 ID（用于状态展示与 `--fork` 参考）。
+    pub head_entry_id: Option<EntryId>,
+    /// 会话专属截断输出落盘临时目录（随会话释放自动清理，不污染工作区）。
+    spill_dir: Option<Arc<TempDir>>,
+    /// 会话级后台沙箱 Shell 管理器（退出或切换会话时统一清理进程组）。
+    bg_shells: Arc<BackgroundShellManager>,
+    /// 会话级共享文件已读快照追踪器（跨 `/model`、沙箱重建与热重载持久化，防止静默重置）。
+    file_tracker: Arc<FileReadTracker>,
+    /// 会话级共享任务清单状态存储（跨热重载保持 `todo_write` / `todo_read` 一致）。
+    todo_store: Arc<TodoStore>,
+    /// 可跨主 Provider 与子代理模型解析器复用的共享 HTTP 连接池。
+    shared_http_client: Option<reqwest::Client>,
+    /// 当前会话是否处于交互模式（用于 `/model`、`/new`、`/resume` 重装时保持一致）。
+    interactive: bool,
+}
+
+impl WiredSession {
+    /// 返回当前会话的工具截断落盘目录路径（如已创建）。
+    pub fn spill_dir(&self) -> Option<&Path> {
+        self.spill_dir_path()
+    }
+
+    /// 返回当前会话的工具截断落盘目录路径（如已创建）。
+    pub fn spill_dir_path(&self) -> Option<&Path> {
+        self.spill_dir.as_deref().map(TempDir::path)
+    }
+
+    /// 返回当前会话共享的后台 Shell 管理器句柄。
+    pub fn bg_shells(&self) -> Arc<BackgroundShellManager> {
+        Arc::clone(&self.bg_shells)
+    }
+
+    /// 返回当前会话共享的后台 Shell 管理器句柄（语义别名，便于上层统一调用）。
+    pub fn bg_shell_manager(&self) -> Arc<BackgroundShellManager> {
+        Arc::clone(&self.bg_shells)
+    }
+
+    /// 返回当前会话共享的 [`FileReadTracker`] 句柄。
+    pub fn file_tracker(&self) -> Arc<FileReadTracker> {
+        Arc::clone(&self.file_tracker)
+    }
+
+    /// 清空当前会话的文件已读快照（适用于 `/rewind` 或 `/compact` 之后重置快照基线）。
+    pub fn clear_file_tracker(&self) {
+        self.file_tracker.clear();
+    }
+
+    /// 返回当前会话共享的 [`TodoStore`] 句柄。
+    pub fn todo_store(&self) -> Arc<TodoStore> {
+        Arc::clone(&self.todo_store)
+    }
+
+    /// 返回当前会话缓存的共享 [`reqwest::Client`] 连接池（如有）。
+    pub fn shared_http_client(&self) -> Option<reqwest::Client> {
+        self.shared_http_client.clone()
+    }
+
+    /// 在模型切换、沙箱切换或配置热重载时重建工具注册表与压缩器，同时完整保留本会话共享的
+    /// [`FileReadTracker`]、[`TodoStore`]、[`BackgroundShellManager`] 与 HTTP 连接池。
+    pub async fn rebuild_registry_and_compactor(
+        &self,
+        cfg: &ResolvedConfig,
+        provider: &Arc<dyn ModelProvider>,
+        sandbox: &Arc<dyn ExecutionSandbox>,
+        policy: &PolicyEngine,
+        opts: &SessionWiringOptions,
+    ) -> Result<(Arc<ToolRegistry>, Arc<dyn CompactionStrategy>), CliError> {
+        build_coding_registry_and_compactor_with_shared(
+            cfg,
+            provider,
+            sandbox,
+            policy,
+            self.spill_dir_path(),
+            Arc::clone(&self.bg_shells),
+            Arc::clone(&self.file_tracker),
+            Arc::clone(&self.todo_store),
+            self.shared_http_client.clone(),
+            opts,
+        )
+        .await
+    }
+
+    /// 当前会话是否启用了交互式能力（如 `ask_user`）。
+    pub const fn is_interactive(&self) -> bool {
+        self.interactive
+    }
+
+    /// 优雅终止所有后台沙箱进程组并关闭运行时 Actor。
+    pub async fn shutdown(&self) {
+        self.bg_shells.stop_all().await;
+        let _ = self.handle.shutdown().await;
+    }
+}
+
+impl fmt::Debug for WiredSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WiredSession")
+            .field("session_id", &self.session_id)
+            .field("head_entry_id", &self.head_entry_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// 注入外部 [`ModelProvider`] 并装配完整的 [`AgentRuntime`]，支持新建、恢复与分叉会话（默认非交互模式）。
+pub async fn spawn_wired_session(
+    cfg: &ResolvedConfig,
+    provider: Arc<dyn ModelProvider>,
+    resume: Option<SessionId>,
+    fork: Option<EntryId>,
+) -> Result<WiredSession, CliError> {
+    spawn_wired_session_with_options(
+        cfg,
+        provider,
+        resume,
+        fork,
+        &SessionWiringOptions::default(),
+    )
+    .await
+}
+
+/// 同 [`spawn_wired_session`]，额外接收 [`SessionWiringOptions`]（交互模式与子代理模型目录路由）。
+pub async fn spawn_wired_session_with_options(
+    cfg: &ResolvedConfig,
+    provider: Arc<dyn ModelProvider>,
+    resume: Option<SessionId>,
+    fork: Option<EntryId>,
+    opts: &SessionWiringOptions,
+) -> Result<WiredSession, CliError> {
+    if fork.is_some() && resume.is_none() {
+        return Err(CliError::Config(
+            "--fork requires --resume <session_id>".to_owned(),
+        ));
+    }
+
+    let RuntimeBundle {
+        mut runtime_cfg,
+        deps,
+        spill_dir,
+        bg_shells,
+        file_tracker,
+        todo_store,
+        shared_http_client,
+    } = build_runtime_bundle(cfg, provider, opts).await?;
+    if resume.is_none() {
+        // 新建会话启动时的 `--model` / `--effort` / `--mode` 仅代表初始值，不应锁死会话内后续 `/rewind`；
+        // `read_only_locked` 与 `restore_bypass_modes_on_fork` 仍始终受安全策略强制约束。
+        runtime_cfg.restore_mode_on_fork = cfg.resume.restore_mode;
+        runtime_cfg.lock_model_on_fork = !cfg.resume.restore_model;
+        runtime_cfg.lock_thinking_on_fork = !cfg.resume.restore_effort;
+    } else {
+        match cfg.resume_prompt {
+            ResumePrompt::Saved => {}
+            ResumePrompt::Replace => {
+                runtime_cfg.projection.system_prompt_override = Some(cfg.system_prompt.clone());
+            }
+            ResumePrompt::Append => {
+                runtime_cfg
+                    .projection
+                    .system_prompt_suffix
+                    .clone_from(&cfg.append_system_prompt);
+            }
+        }
+    }
+
+    let (handle, mut events) = match resume {
+        Some(sid) => AgentRuntime::resume(sid, runtime_cfg, deps).await?,
+        None => AgentRuntime::spawn_new(runtime_cfg, deps).await?,
+    };
+
+    let session_id = handle.session_id();
+    let mut head_entry_id = match events.recv().await {
+        Some(AgentEvent::SessionReady { head_entry_id, .. }) => head_entry_id,
+        other => {
+            bg_shells.stop_all().await;
+            let _ = handle.shutdown().await;
+            return Err(CliError::Config(format!(
+                "expected SessionReady event on startup, got {other:?}"
+            )));
+        }
+    };
+
+    if let Some(target_entry) = fork {
+        head_entry_id = apply_initial_fork(&handle, session_id, target_entry).await?;
+    }
+
+    if resume.is_some() {
+        match handle.status().await {
+            Ok(snap) => {
+                todo_store.set(snap.todos);
+            }
+            Err(err) => {
+                tracing::warn!(%err, "failed to hydrate TodoStore from resumed session snapshot");
+            }
+        }
+    }
+
+    Ok(WiredSession {
+        handle,
+        events,
+        session_id,
+        head_entry_id,
+        spill_dir,
+        bg_shells,
+        file_tracker,
+        todo_store,
+        shared_http_client,
+        interactive: opts.interactive,
+    })
+}
+
+fn create_session_spill_dir() -> Option<Arc<TempDir>> {
+    match tempfile::Builder::new().prefix("medal-spill-").tempdir() {
+        Ok(dir) => Some(Arc::new(dir)),
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to create session tool spill directory");
+            None
+        }
+    }
+}
+
+struct RuntimeBundle {
+    runtime_cfg: RuntimeConfig,
+    deps: RuntimeDeps,
+    spill_dir: Option<Arc<TempDir>>,
+    bg_shells: Arc<BackgroundShellManager>,
+    file_tracker: Arc<FileReadTracker>,
+    todo_store: Arc<TodoStore>,
+    shared_http_client: Option<reqwest::Client>,
+}
+
+async fn build_runtime_bundle(
+    cfg: &ResolvedConfig,
+    provider: Arc<dyn ModelProvider>,
+    opts: &SessionWiringOptions,
+) -> Result<RuntimeBundle, CliError> {
+    let store: Arc<dyn SessionStore> = if cfg.ephemeral {
+        Arc::new(MemorySessionStore::new())
+    } else {
+        Arc::new(JsonlSessionStore::new(&cfg.session_dir))
+    };
+    let spill_dir = create_session_spill_dir();
+    let spill_path = spill_dir.as_deref().map(TempDir::path);
+    let sandbox = build_sandbox_with_spill(cfg, spill_path)?;
+    let policy = build_policy_engine(cfg);
+    let estimator: Arc<dyn TokenEstimator> = Arc::new(HeuristicTokenEstimator);
+    let bg_shells = Arc::new(BackgroundShellManager::new());
+    let file_tracker = Arc::new(if cfg.strict_read_before_edit {
+        FileReadTracker::strict()
+    } else {
+        FileReadTracker::new()
+    });
+    let todo_store = Arc::new(TodoStore::new());
+    let shared_http_client =
+        build_shared_http_client(&cfg.http_client_config(), cfg.base_url.as_deref()).ok();
+    let (registry, compactor) = build_coding_registry_and_compactor_with_shared(
+        cfg,
+        &provider,
+        &sandbox,
+        &policy,
+        spill_path,
+        Arc::clone(&bg_shells),
+        Arc::clone(&file_tracker),
+        Arc::clone(&todo_store),
+        shared_http_client.clone(),
+        opts,
+    )
+    .await?;
+
+    let runtime_cfg = build_runtime_config(cfg, spill_path, opts.interactive);
+
+    let deps = RuntimeDeps {
+        provider,
+        store,
+        sandbox,
+        registry,
+        policy,
+        hooks: Vec::new(),
+        compactor,
+        estimator,
+    };
+
+    Ok(RuntimeBundle {
+        runtime_cfg,
+        deps,
+        spill_dir,
+        bg_shells,
+        file_tracker,
+        todo_store,
+        shared_http_client,
+    })
+}
+
+async fn apply_initial_fork(
+    handle: &SessionHandle,
+    session_id: SessionId,
+    target_entry: EntryId,
+) -> Result<Option<EntryId>, CliError> {
+    match handle.fork_confirmed(target_entry).await {
+        Ok(head) => Ok(Some(head)),
+        Err(err) => {
+            let _ = handle.shutdown().await;
+            Err(CliError::Config(format!(
+                "failed to fork session '{session_id}' at '{target_entry}': {err}"
+            )))
+        }
+    }
+}
