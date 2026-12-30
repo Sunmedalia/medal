@@ -24,6 +24,8 @@ jobs:
         with:
           components: rustfmt
       - run: cargo fmt --all -- --check
+      - name: Check workspace dependency boundaries
+        run: python3 scripts/check-workspace-deps.py
 
   clippy:
     name: Clippy (ubuntu-latest)

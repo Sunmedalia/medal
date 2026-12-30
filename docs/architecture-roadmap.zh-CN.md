@@ -37,14 +37,27 @@
 
 ## 迭代清单
 
-### 第一阶段 · 继续按职责拆分
+### 第一阶段 · 按职责拆分（已完成）
 
 - [x] 按账号、模型目录、生命周期、重配置、重载和设置拆分控制器，抽出凭据选择、模型发现版本管理和项目授权规则。
 - [x] 拆出配置键、文件读写与测试，恢复参数移至应用层，配置优先级和显式 CLI 锁留在 CLI。
 - [x] 提取历史会话、导出、Git 审查和自定义命令工作流，供不同交互入口复用。
-- [ ] 将 `commands/builtin.rs` 按会话、诊断、配置、导出拆分。将回退、重命名、清除审批等仍按事件类型等待确认的路径改为专属应答，验证积压、取消及关闭场景。
-- [ ] 将 `transcript.rs` 的工具展示、上下文报告与呈现模型拆开。将 `fullscreen.rs` 的布局、选择和滚动分别测试。保留窄屏、宽字符、流式更新和展开视图回归用例。
-- [ ] 为 Cargo 工作区依赖关系增加 CI 检查。Core 仅依赖工作区内的 Protocol，App 和 TUI 不依赖具体适配器，CLI 保持组合根角色。
+- [x] 将 [内建命令](../crates/medal-cli/src/commands/builtin) 拆为目录、会话、诊断、设置、导出和工作区操作。分发层保留帮助和命令路由。
+- [x] [Transcript](../crates/medal-tui/src/transcript) 分离呈现模型、工具展示、上下文报告与历史恢复。[全屏工作区](../crates/medal-tui/src/fullscreen) 分离布局、选择和滚动，覆盖窄屏、宽字符、流式更新和渐进展开。
+- [x] CI 使用 [Cargo 依赖检查](../scripts/check-workspace-deps.py) 校验工作区内的直接依赖。Protocol 不引用其他成员，Core 只引用 Protocol，应用层、TUI 和具体适配器只引用 Core 与 Protocol，CLI 负责组合。检查涵盖开发、构建、可选和平台相关依赖。
+
+#### 控制指令的确认语义
+
+[SessionHandle](../crates/medal-core/src/runtime/handle.rs) 的同步等待路径通过每次调用独立的 oneshot 通道返回结果。CLI 的 `CommandExecContext` 已移除 `events` 字段，原 `drain_local_ack` 和 `drain_control_ack` 辅助函数也已移除。TUI 直接发起的异步指令仍可使用公共事件流，保留压缩期间的输入和取消处理。
+
+| 操作 | 等待结果 |
+| --- | --- |
+| 启动分叉、`/fork`、`/rewind` | `fork_confirmed` 返回已落盘的分支头，成功后更新 CLI 和文件读取状态 |
+| 重命名 | `rename_confirmed` 返回已落盘标题。回合中返回 `None` 表示排队，回合结束时写入最后一次请求的标题并发出事件 |
+| 清除审批 | `clear_approvals_confirmed` 返回本次清除数量 |
+| 手动压缩 | `compact_confirmed` 返回本次检查点事件或错误。取消返回 `CoreError::Cancelled`，运行时关闭会释放等待方 |
+
+[运行时测试](../crates/medal-core/src/runtime/tests.rs) 覆盖公共队列已满、旧事件保留、回合中延迟落盘、压缩成功与取消、忙碌拒绝和关闭时的等待方。专属应答不会额外向公共队列写入同一条确认。
 
 ### 第二阶段 · 先建立基准，再优化长会话
 
@@ -73,6 +86,9 @@
 | 热重载被拒绝、旧确认滞留、历史会话缺少提供商 | [CLI 集成测试](../crates/medal-cli/tests/live_config_guardrails.rs) 验证运行时、配置、文件编辑规则和价格同步 |
 
 ```sh
+python3 scripts/check-workspace-deps.py
+cargo test --locked -p medal-core confirmed_
+cargo test --locked -p medal-tui
 cargo test --locked -p medal-app
 cargo test --locked -p medal-core reconfiguration_is_atomic
 cargo test --locked -p medal-store combined_change_matches
