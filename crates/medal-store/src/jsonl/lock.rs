@@ -38,8 +38,14 @@ impl JsonlSessionWriteGuard {
 
 impl Drop for JsonlSessionWriteGuard {
     fn drop(&mut self) {
-        // 先关闭文件描述符释放 OS flock，再从进程内活跃集合移除，避免同进程紧随抢锁看到瞬态 EWOULDBLOCK。
-        let _ = self.file.take();
+        // 先显式 flock(LOCK_UN) 再关闭文件描述符，最后移除进程内活跃集合：
+        // 在多线程进程中若其他线程刚好 fork() 尚未 execve()，子进程会短暂继承同一 OFD，
+        // 仅 close(fd) 会把释放推迟到子进程 execve()；显式 Unlock 可立即解除 OFD 锁。
+        if let Some(file) = self.file.take() {
+            #[cfg(unix)]
+            let _ = rustix::fs::flock(&file, rustix::fs::FlockOperation::Unlock);
+            drop(file);
+        }
         let mut active = ACTIVE_SESSION_LOCKS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -58,7 +64,17 @@ impl SessionWriteGuard for JsonlSessionWriteGuard {
 /// 若任何进程或本进程内已有活跃写入方持有独占 [`JsonlSessionWriteGuard`]，获取共享锁将立刻返回
 /// [`StoreError::SessionBusy`]；否则允许底层并发测试通过 `.jsonl` 物理文件锁正常串行追加。
 pub(super) struct SharedAppendLease {
-    _file: Option<File>,
+    file: Option<File>,
+}
+
+impl Drop for SharedAppendLease {
+    fn drop(&mut self) {
+        if let Some(file) = self.file.take() {
+            #[cfg(unix)]
+            let _ = rustix::fs::flock(&file, rustix::fs::FlockOperation::Unlock);
+            drop(file);
+        }
+    }
 }
 
 fn open_lock_file(lock_path: &Path) -> Result<File, StoreError> {
@@ -190,7 +206,7 @@ pub(super) fn acquire_unleased_append_guard_blocking(
 
     let file = open_lock_file(&lock_path)?;
     try_flock_nonblocking(&file, false, session_id, &lock_path)?;
-    Ok(SharedAppendLease { _file: Some(file) })
+    Ok(SharedAppendLease { file: Some(file) })
 }
 
 pub(super) fn lock_matches_session(
