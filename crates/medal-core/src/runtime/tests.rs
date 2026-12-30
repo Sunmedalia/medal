@@ -1557,6 +1557,13 @@ async fn reconfiguration_is_atomic_and_does_not_wait_for_event_capacity() {
 async fn control_session(
     compactor: Arc<dyn CompactionStrategy>,
 ) -> (SessionHandle, tokio::sync::mpsc::Receiver<AgentEvent>) {
+    control_session_with_estimator(compactor, Arc::new(HeuristicTokenEstimator)).await
+}
+
+async fn control_session_with_estimator(
+    compactor: Arc<dyn CompactionStrategy>,
+    estimator: Arc<dyn crate::TokenEstimator>,
+) -> (SessionHandle, tokio::sync::mpsc::Receiver<AgentEvent>) {
     let mut cfg = RuntimeConfig::new("model-a", "sys", ".");
     cfg.event_channel_capacity = 16;
     AgentRuntime::spawn_new(
@@ -1569,7 +1576,7 @@ async fn control_session(
             policy: PolicyEngine::safe_defaults(),
             hooks: Vec::new(),
             compactor,
-            estimator: Arc::new(HeuristicTokenEstimator),
+            estimator,
         },
     )
     .await
@@ -2089,4 +2096,43 @@ async fn full_stream_queue_allows_cancel_dispatch_before_ordered_completion() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn repeated_status_skips_projection_only_for_stable_estimators() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct CountingEstimator {
+        stable: bool,
+        calls: AtomicUsize,
+    }
+    impl crate::TokenEstimator for CountingEstimator {
+        fn cacheable(&self) -> bool {
+            self.stable
+        }
+        fn estimate_request(&self, req: &ModelRequest) -> u64 {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            HeuristicTokenEstimator.estimate_request(req)
+        }
+        fn estimate_text(&self, text: &str) -> u64 {
+            HeuristicTokenEstimator.estimate_text(text)
+        }
+    }
+    for stable in [true, false] {
+        let estimator = Arc::new(CountingEstimator {
+            stable,
+            calls: AtomicUsize::new(0),
+        });
+        let (handle, _rx) =
+            control_session_with_estimator(Arc::new(DeterministicCompactor), estimator.clone())
+                .await;
+        handle.status().await.unwrap();
+        let before = estimator.calls.load(Ordering::Relaxed);
+        assert!(before > 0);
+        handle.rewind_points().await.unwrap();
+        handle.tool_policy().await.unwrap();
+        assert_eq!(estimator.calls.load(Ordering::Relaxed), before);
+        handle.status().await.unwrap();
+        assert_eq!(estimator.calls.load(Ordering::Relaxed) == before, stable);
+        handle.shutdown().await.unwrap();
+    }
 }

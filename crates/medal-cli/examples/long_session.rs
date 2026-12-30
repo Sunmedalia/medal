@@ -169,9 +169,10 @@ async fn main() -> Result {
     let handle = &wired.handle;
     let branch = handle.active_branch().await?;
     macro_rules! measure {
-        ($name:literal,$op:expr) => {{
+        ($name:literal,$op:expr $(,setup=$setup:expr)?) => {{
             let mut times = Vec::new();
             for i in 0..=samples {
+                $($setup;)?
                 let start = Instant::now();
                 let _result = black_box($op);
                 let elapsed = start.elapsed().as_nanos();
@@ -219,6 +220,11 @@ async fn main() -> Result {
     );
     measure!("frame", first_frame(&branch));
     measure!("append", handle.rename_confirmed("benchmark").await?);
+    measure!(
+        "status_after_append",
+        handle.status().await?,
+        setup = handle.rename_confirmed("invalidate").await?
+    );
     wired.shutdown().await;
     Ok(())
 }
