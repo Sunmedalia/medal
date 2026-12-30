@@ -32,7 +32,7 @@ pub use catalog::{
 pub use gateway::{ProbeResult, discover_gateway_model, probe_provider_connection};
 pub use http::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_SSE_IDLE_TIMEOUT, HttpClientConfig, build_shared_http_client,
-    is_loopback_base_url,
+    is_local_or_lan_base_url, is_loopback_base_url,
 };
 pub use openai::{
     ChatReasoningStyle, MaxTokensField, OpenAiConfig, OpenAiProvider, ReasoningHistoryPolicy,

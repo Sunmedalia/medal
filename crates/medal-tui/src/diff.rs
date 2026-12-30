@@ -394,7 +394,7 @@ fn append_truncation_footer(
         lines.truncate(limit);
         let hidden = total_lines.saturating_sub(limit);
         lines.push(Line::from(Span::styled(
-            format!("  … +{hidden} more diff line(s) (Ctrl+O to expand)"),
+            format!("  … +{hidden} more diff line(s) (/fs to expand)"),
             theme.dim,
         )));
     }
@@ -559,7 +559,8 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(joined.contains("--- src/lib.rs"));
-        assert!(joined.contains("Ctrl+O to expand"));
+        assert!(joined.contains("more diff line(s)"));
+        assert!(!joined.contains("Ctrl+O"));
 
         let tabbed = render_unified_diff("+\tindented_call();", None, &theme);
         assert_eq!(

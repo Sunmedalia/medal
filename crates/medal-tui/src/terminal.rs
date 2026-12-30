@@ -27,6 +27,9 @@ use ratatui::text::Line;
 use crate::error::TuiError;
 use crate::wrap::wrap_line;
 
+pub(crate) const MAX_OSC52_INPUT_BYTES: usize = 74_994;
+const BASE64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
 static RAW_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ALT_SCREEN_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MOUSE_CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -186,12 +189,14 @@ pub trait TerminalSurface {
         I: Iterator<Item = (u16, u16, &'a Cell)>;
     /// 设置或隐藏硬件光标。
     fn set_cursor(&mut self, pos: Option<Position>) -> Result<(), TuiError>;
-    /// 切换到全屏 Alternate Screen（供 `/fullscreen` 或 `Ctrl+O` 使用）。
+    /// 切换到全屏 Alternate Screen（供 `/fullscreen` 使用）。
     fn enter_alt_screen(&mut self) -> Result<(), TuiError>;
     /// 离开全屏 Alternate Screen 并回到主屏 Inline 视口。
     fn leave_alt_screen(&mut self) -> Result<(), TuiError>;
     /// 启用或关闭终端鼠标滚轮事件捕获（`/fullscreen` 滚动用）。
     fn set_mouse_capture(&mut self, enabled: bool) -> Result<(), TuiError>;
+    /// 将选中文本通过终端剪贴板原语（如 OSC 52）写入剪贴板。
+    fn copy_to_clipboard(&mut self, text: &str) -> Result<(), TuiError>;
     /// 暂停 Raw Mode 与辅助键盘协议以便安全运行外部子进程（如 `!shell`）。
     fn suspend_raw(&mut self) -> Result<(), TuiError>;
     /// 从外部子进程恢复 Raw Mode 与辅助键盘协议。
@@ -343,6 +348,18 @@ impl<W: Write> TerminalSurface for CrosstermSurface<W> {
         Ok(())
     }
 
+    fn copy_to_clipboard(&mut self, text: &str) -> Result<(), TuiError> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let in_tmux = std::env::var("TMUX").is_ok_and(|v| !v.trim().is_empty());
+        let in_screen = std::env::var("STY").is_ok_and(|v| !v.trim().is_empty());
+        let seq = format_osc52_sequence(text, in_tmux, in_screen);
+        self.out.write_all(seq.as_bytes())?;
+        self.out.flush()?;
+        Ok(())
+    }
+
     fn suspend_raw(&mut self) -> Result<(), TuiError> {
         if MOUSE_CAPTURE_ACTIVE.swap(false, Ordering::SeqCst) {
             let _ = queue!(self.out, DisableMouseCapture);
@@ -397,6 +414,8 @@ pub struct TestSurface {
     pub sync_frames: usize,
     /// `cursor_position` 查询次数（用于断言运行期不触发同步 stdin 光标查询）。
     pub cursor_position_calls: usize,
+    /// 记录经由 `copy_to_clipboard` 写入剪贴板的文本历史。
+    pub clipboard_writes: Vec<String>,
 }
 
 impl TestSurface {
@@ -411,6 +430,7 @@ impl TestSurface {
             mouse_capture: false,
             sync_frames: 0,
             cursor_position_calls: 0,
+            clipboard_writes: Vec::new(),
         }
     }
 
@@ -553,6 +573,13 @@ impl TerminalSurface for TestSurface {
 
     fn set_mouse_capture(&mut self, enabled: bool) -> Result<(), TuiError> {
         self.mouse_capture = enabled;
+        Ok(())
+    }
+
+    fn copy_to_clipboard(&mut self, text: &str) -> Result<(), TuiError> {
+        if !text.is_empty() {
+            self.clipboard_writes.push(text.to_owned());
+        }
         Ok(())
     }
 
@@ -848,7 +875,7 @@ impl<S: TerminalSurface> InlineTerminal<S> {
         Ok(())
     }
 
-    /// 进入全屏 Alternate Screen 模式（用于 `Ctrl+O` 详情与搜索视图）。
+    /// 进入全屏 Alternate Screen 模式（用于 `/fullscreen` 交互式全屏工作区）。
     pub fn enter_alt_screen(&mut self) -> Result<(), TuiError> {
         if !self.alt_screen {
             self.surface.enter_alt_screen()?;
@@ -877,6 +904,11 @@ impl<S: TerminalSurface> InlineTerminal<S> {
             self.mouse_capture = enabled;
         }
         Ok(())
+    }
+
+    /// 将文本通过底层终端表面（如 OSC 52）写入剪贴板。
+    pub fn copy_to_clipboard(&mut self, text: &str) -> Result<(), TuiError> {
+        self.surface.copy_to_clipboard(text)
     }
 
     /// 在全屏 Alternate Screen 模式下同步绘制整屏界面。
@@ -998,6 +1030,54 @@ impl<S: TerminalSurface> InlineTerminal<S> {
         }
         Ok(out)
     }
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+pub(crate) fn encode_base64(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    let mut i = 0usize;
+    while i + 3 <= bytes.len() {
+        let b0 = bytes[i];
+        let b1 = bytes[i + 1];
+        let b2 = bytes[i + 2];
+        out.push(char::from(BASE64_TABLE[usize::from(b0 >> 2)]));
+        out.push(char::from(
+            BASE64_TABLE[usize::from(((b0 & 0x03) << 4) | (b1 >> 4))],
+        ));
+        out.push(char::from(
+            BASE64_TABLE[usize::from(((b1 & 0x0f) << 2) | (b2 >> 6))],
+        ));
+        out.push(char::from(BASE64_TABLE[usize::from(b2 & 0x3f)]));
+        i += 3;
+    }
+    let rem = bytes.len() - i;
+    if rem == 1 {
+        let b0 = bytes[i];
+        out.push(char::from(BASE64_TABLE[usize::from(b0 >> 2)]));
+        out.push(char::from(BASE64_TABLE[usize::from((b0 & 0x03) << 4)]));
+        out.push('=');
+        out.push('=');
+    } else if rem == 2 {
+        let b0 = bytes[i];
+        let b1 = bytes[i + 1];
+        out.push(char::from(BASE64_TABLE[usize::from(b0 >> 2)]));
+        out.push(char::from(
+            BASE64_TABLE[usize::from(((b0 & 0x03) << 4) | (b1 >> 4))],
+        ));
+        out.push(char::from(BASE64_TABLE[usize::from((b1 & 0x0f) << 2)]));
+        out.push('=');
+    }
+    out
 }
 
 fn is_untrusted_terminal_control(ch: char) -> bool {
@@ -1124,6 +1204,28 @@ fn map_modifiers(m: Modifier) -> Attributes {
         attrs.set(Attribute::CrossedOut);
     }
     attrs
+}
+
+pub(crate) fn format_osc52_sequence(text: &str, in_tmux: bool, in_screen: bool) -> String {
+    let payload = truncate_utf8_bytes(text, MAX_OSC52_INPUT_BYTES);
+    let b64 = encode_base64(payload.as_bytes());
+    if in_tmux {
+        format!("\x1bPtmux;\x1b\x1b]52;c;{b64}\x07\x1b\\")
+    } else if in_screen {
+        // GNU screen 限制单段 DCS 字符串长度，按 <= 760 字节分片包装透传
+        let raw_osc = format!("\x1b]52;c;{b64}\x07");
+        let bytes = raw_osc.as_bytes();
+        let mut out = String::with_capacity(bytes.len() + (bytes.len() / 760 + 1) * 4);
+        for chunk in bytes.chunks(760) {
+            let s = std::str::from_utf8(chunk).unwrap_or("");
+            out.push_str("\x1bP");
+            out.push_str(s);
+            out.push_str("\x1b\\");
+        }
+        out
+    } else {
+        format!("\x1b]52;c;{b64}\x07")
+    }
 }
 
 #[cfg(test)]
@@ -1327,5 +1429,46 @@ mod tests {
             recommended_keyboard_enhancement_flags(false, Some("iTerm.app"), true),
             None
         );
+    }
+
+    #[test]
+    fn base64_and_clipboard_surface_encode_cleanly() {
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+        assert_eq!(encode_base64("你好".as_bytes()), "5L2g5aW9");
+
+        let mut ct = CrosstermSurface::new(Vec::new());
+        ct.copy_to_clipboard("hello").unwrap();
+        let seq = String::from_utf8(ct.out).unwrap();
+        assert!(seq.contains("]52;c;aGVsbG8="), "{seq:?}");
+
+        let mut ts = TestSurface::new(40, 10);
+        ts.copy_to_clipboard("copied line").unwrap();
+        assert_eq!(ts.clipboard_writes, vec!["copied line".to_owned()]);
+    }
+
+    #[test]
+    fn osc52_enforces_byte_cap_tmux_and_gnu_screen_chunking() {
+        let huge = "a".repeat(100_000);
+        let seq = format_osc52_sequence(&huge, false, false);
+        let b64 = seq
+            .strip_prefix("\x1b]52;c;")
+            .and_then(|s| s.strip_suffix('\x07'))
+            .unwrap();
+        assert!(b64.len() < 100_000, "b64 len={}", b64.len());
+
+        let tmux = format_osc52_sequence("hi", true, false);
+        assert!(tmux.starts_with("\x1bPtmux;\x1b\x1b]52;c;aGk=\x07\x1b\\"));
+
+        let medium = "x".repeat(2_000);
+        let screen = format_osc52_sequence(&medium, false, true);
+        let chunks: Vec<&str> = screen.split("\x1b\\").filter(|s| !s.is_empty()).collect();
+        assert!(chunks.len() > 1);
+        for chunk in chunks {
+            assert!(chunk.starts_with("\x1bP"));
+            assert!(chunk.len() <= 762);
+        }
     }
 }

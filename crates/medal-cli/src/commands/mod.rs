@@ -188,6 +188,8 @@ pub struct CommandExecContext<'a, S: CommandSink> {
     pub cfg: &'a mut ResolvedConfig,
     /// 合并后的模型目录。
     pub catalog: &'a ModelCatalog,
+    /// 已完成认证或配置的可用模型清单（`<provider>/<model>`）。
+    pub ready_models: Vec<String>,
     /// 命令注册表只读引用（供 `/help` 与 `/doctor` 检查）。
     pub registry: &'a SlashCommandRegistry,
     /// 当前会话运行时控制句柄。

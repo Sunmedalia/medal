@@ -216,6 +216,38 @@ pub fn is_loopback_base_url(base_url: &str) -> bool {
     is_loopback_url(&url)
 }
 
+/// 判断基础 URL 主机是否指向本机回环、`.local` 域名或私有/链路本地局域网 IP。
+pub fn is_local_or_lan_base_url(base_url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base_url.trim()) else {
+        return false;
+    };
+    if is_loopback_url(&url) {
+        return true;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if host
+        .rsplit_once('.')
+        .is_some_and(|(label, tld)| !label.is_empty() && tld.eq_ignore_ascii_case("local"))
+    {
+        return true;
+    }
+    let lower = host.to_ascii_lowercase();
+    let stripped = lower
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(lower.as_str());
+    match stripped.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => v4.is_private() || v4.is_link_local(),
+        Ok(IpAddr::V6(v6)) => {
+            let seg0 = v6.segments()[0];
+            (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80
+        }
+        Err(_) => false,
+    }
+}
+
 /// 判断基础 URL 主机是否属于 DeepSeek 官方域名（防 `evil-deepseek.com.attacker.test` 子串欺骗）。
 pub(crate) fn is_deepseek_base_url(base_url: &str) -> bool {
     let Ok(url) = reqwest::Url::parse(base_url.trim()) else {

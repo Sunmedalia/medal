@@ -4,18 +4,20 @@ use std::io::{self, BufWriter, Stdout, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{Event as CrosstermEvent, EventStream, KeyEventKind, MouseEventKind};
+use crossterm::event::{
+    Event as CrosstermEvent, EventStream, KeyEventKind, MouseButton, MouseEventKind,
+};
 use futures::StreamExt;
 use medal_core::{SessionSnapshot, SessionStore, ThinkingConfig, ThinkingMode};
 use medal_protocol::{AgentEvent, ApprovalDecision, EntryId, PolicyMode, SessionId};
 use medal_provider::{ModelCatalog, ModelPricing};
 use medal_store::JsonlSessionStore;
 use medal_tui::{
-    BannerInfo, CrosstermSurface, InlineTerminal, LiveTurnView, QuickSelectItem,
-    QuickSelectOverlayState, ScreenMode, SessionOption, SlashCommandItem, SlashCompleterKind,
-    StatusBarConfig, StatusBarPreset, TerminalGuard, TuiAction, TuiConfig, TuiEvent,
-    TuiSessionInfo, TuiState, desired_viewport_height, hydrate_from_entries,
-    render_fullscreen_workspace, render_inline_viewport, spawn_workspace_indexer,
+    BannerInfo, CrosstermSurface, InlineTerminal, QuickSelectItem, QuickSelectOverlayState,
+    ScreenMode, SessionOption, SlashCommandItem, SlashCompleterKind, StatusBarConfig,
+    StatusBarPreset, TerminalGuard, TuiAction, TuiConfig, TuiEvent, TuiSessionInfo, TuiState,
+    desired_viewport_height, hydrate_from_entries, render_fullscreen_workspace,
+    render_inline_viewport, spawn_workspace_indexer,
 };
 use tokio::sync::mpsc;
 
@@ -179,6 +181,43 @@ pub(crate) struct BridgeCtx {
     pub(crate) catalog_syncing: bool,
     pub(crate) sandbox_installing: bool,
     pub(crate) gateway_refresh_pending: bool,
+    pub(crate) discovery_inflight:
+        std::collections::HashMap<String, ((u64, u64), String, medal_provider::WireProtocol)>,
+    pub(crate) clipboard_tx: Option<mpsc::Sender<String>>,
+}
+
+async fn build_initial_tui_state(
+    ctrl: &SessionController,
+    init_w: u16,
+    history_path: &std::path::Path,
+) -> Result<TuiState, CliError> {
+    let snap = ctrl.wired.handle.snapshot().await?;
+    let mut state = TuiState::new(
+        build_tui_config(ctrl),
+        build_session_info(ctrl, &snap).await,
+        collect_slash_items(&ctrl.registry),
+        collect_model_options_with_auth(ctrl),
+        init_w,
+    );
+    state.show_live_thinking = ctrl.cfg.show_live_thinking;
+    state.set_theme_config(&ctrl.cfg.tui_theme);
+    state.apply_tui_event(
+        TuiEvent::ProviderListUpdated(collect_provider_ids(ctrl)),
+        init_w,
+    );
+    if !snap.todos.is_empty() {
+        state.apply_tui_event(TuiEvent::TodosUpdated(snap.todos.clone()), init_w);
+    }
+    emit_initial_setup_card(ctrl, &mut state, init_w);
+    if !ctrl.cfg.ephemeral {
+        state.composer.set_history(load_history_lines(history_path));
+    }
+    if ctrl.wired.head_entry_id.is_some() {
+        let entries = ctrl.wired.handle.active_branch().await?;
+        let hydrated = hydrate_from_entries(&entries, ctrl.cfg.catalog_entry.pricing);
+        state.apply_tui_event(TuiEvent::HydrateHistory(hydrated), init_w);
+    }
+    Ok(state)
 }
 
 impl BridgeCtx {
@@ -228,43 +267,14 @@ pub async fn run_tui_session(
         provider_ready,
         startup_issues,
     );
-    let snap = ctrl.wired.handle.snapshot().await?;
     let init_w = current_terminal_width(&terminal);
-
-    let mut state = TuiState::new(
-        build_tui_config(&ctrl),
-        build_session_info(&ctrl, &snap).await,
-        collect_slash_items(&ctrl.registry),
-        collect_model_options_with_auth(&ctrl),
-        init_w,
-    );
-    state.show_live_thinking = ctrl.cfg.show_live_thinking;
-    state.set_theme_config(&ctrl.cfg.tui_theme);
-    state.apply_tui_event(
-        TuiEvent::ProviderListUpdated(collect_provider_ids(&ctrl)),
-        init_w,
-    );
-    if !snap.todos.is_empty() {
-        state.apply_tui_event(TuiEvent::TodosUpdated(snap.todos.clone()), init_w);
-    }
-    emit_initial_setup_card(&ctrl, &mut state, init_w);
-
     let history_path = ctrl.cfg.medal_home.join("history.txt");
-    if !cfg.ephemeral {
-        state
-            .composer
-            .set_history(load_history_lines(&history_path));
-    }
-
-    if ctrl.wired.head_entry_id.is_some() {
-        let entries = ctrl.wired.handle.active_branch().await?;
-        let hydrated = hydrate_from_entries(&entries, ctrl.cfg.catalog_entry.pricing);
-        state.apply_tui_event(TuiEvent::HydrateHistory(hydrated), init_w);
-    }
+    let state = build_initial_tui_state(&ctrl, init_w, &history_path).await?;
 
     let (file_tx, mut file_rx) = mpsc::channel(4);
     spawn_workspace_indexer(ctrl.cfg.workspace_root.clone(), file_tx);
     let (bg_tx, mut bg_rx) = mpsc::channel(8);
+    let (clipboard_tx, clipboard_handle) = spawn_os_clipboard_worker();
 
     let mut ctx = Box::new(BridgeCtx {
         ctrl,
@@ -278,7 +288,10 @@ pub async fn run_tui_session(
         catalog_syncing: false,
         sandbox_installing: false,
         gateway_refresh_pending: false,
+        discovery_inflight: std::collections::HashMap::new(),
+        clipboard_tx: Some(clipboard_tx),
     });
+    tui_ops::spawn_saved_provider_discoveries(&mut ctx);
 
     let loop_res: Result<(), CliError> = async {
         if let Some(first) = initial_prompt
@@ -306,6 +319,8 @@ pub async fn run_tui_session(
             current_terminal_width(&ctx.terminal),
         )
         .await;
+    drop(ctx.clipboard_tx.take());
+    let _ = tokio::time::timeout(Duration::from_millis(500), clipboard_handle).await;
     if !ctx.ctrl.cfg.ephemeral
         && let Err(err) = save_history_lines(&ctx.history_path, ctx.state.composer.history())
     {
@@ -323,6 +338,19 @@ pub async fn run_tui_session(
     }
 
     loop_res
+}
+
+fn spawn_os_clipboard_worker() -> (mpsc::Sender<String>, tokio::task::JoinHandle<()>) {
+    let (clipboard_tx, mut clipboard_rx) = mpsc::channel::<String>(16);
+    let handle = tokio::spawn(async move {
+        while let Some(mut text) = clipboard_rx.recv().await {
+            while let Ok(newer) = clipboard_rx.try_recv() {
+                text = newer;
+            }
+            copy_to_os_clipboard(&text).await;
+        }
+    });
+    (clipboard_tx, handle)
 }
 
 #[derive(Debug)]
@@ -379,43 +407,129 @@ const fn is_streamable_agent_event(event: &AgentEvent) -> bool {
     )
 }
 
-async fn handle_crossterm_burst(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MouseBurstKind {
+    Moved,
+    Scroll,
+    LeftDrag,
+    Other,
+}
+
+fn classify_mouse_burst(evt: &CrosstermEvent) -> MouseBurstKind {
+    let CrosstermEvent::Mouse(m) = evt else {
+        return MouseBurstKind::Other;
+    };
+    match m.kind {
+        MouseEventKind::Moved => MouseBurstKind::Moved,
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => MouseBurstKind::Scroll,
+        MouseEventKind::Drag(MouseButton::Left) => MouseBurstKind::LeftDrag,
+        _ => MouseBurstKind::Other,
+    }
+}
+
+fn pull_ready_crossterm_event() -> Result<Option<CrosstermEvent>, CliError> {
+    // 仅在事件已就绪时同步排空堆积事件，避免调用 EventStream::next().now_or_never()
+    // 残留后台未完成的 stdin 读取线程。
+    match crossterm::event::poll(Duration::ZERO) {
+        Ok(true) => crossterm::event::read().map(Some).map_err(CliError::Io),
+        Ok(false) => Ok(None),
+        Err(err) => Err(CliError::Io(err)),
+    }
+}
+
+async fn handle_scroll_burst(
     first: CrosstermEvent,
     ctx: &mut BridgeCtx,
-) -> Result<(bool, bool), CliError> {
-    let is_wheel = matches!(
-        first,
-        CrosstermEvent::Mouse(m)
-            if matches!(m.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown)
-    );
-    let (should_quit, mut drew) = handle_crossterm_event(first, ctx).await?;
-    if should_quit || !is_wheel {
-        return Ok((should_quit, drew));
+) -> Result<(bool, bool, bool), CliError> {
+    let (quit, mut drew) = handle_crossterm_event(first, ctx).await?;
+    if quit {
+        return Ok((true, drew, false));
     }
-    // 仅在事件已就绪时同步排空堆积的滚轮惯性事件，避免调用 EventStream::next().now_or_never()
-    // 残留后台未完成的 stdin 读取线程。
+    let mut immediate = false;
     for _ in 0..MAX_MOUSE_COALESCE {
-        match crossterm::event::poll(Duration::ZERO) {
-            Ok(true) => {}
-            Ok(false) => break,
-            Err(err) => return Err(CliError::Io(err)),
-        }
-        let extra = crossterm::event::read().map_err(CliError::Io)?;
-        let still_wheel = matches!(
-            extra,
-            CrosstermEvent::Mouse(m)
-                if matches!(m.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown)
-        );
-        let (quit2, drew2) = handle_crossterm_event(extra, ctx).await?;
-        drew |= drew2;
-        if quit2 {
-            return Ok((true, drew));
-        }
-        if !still_wheel {
+        let Some(extra) = pull_ready_crossterm_event()? else {
             break;
+        };
+        let kind = classify_mouse_burst(&extra);
+        if kind == MouseBurstKind::Moved {
+            continue;
+        }
+        if kind == MouseBurstKind::Scroll {
+            let (q, d) = handle_crossterm_event(extra, ctx).await?;
+            drew |= d;
+            if q {
+                return Ok((true, drew, immediate));
+            }
+            continue;
+        }
+        let (q, d) = handle_crossterm_event(extra, ctx).await?;
+        drew |= d;
+        immediate |= d;
+        return Ok((q, drew, immediate));
+    }
+    Ok((false, drew, immediate))
+}
+
+async fn handle_left_drag_burst(
+    first: CrosstermEvent,
+    ctx: &mut BridgeCtx,
+) -> Result<(bool, bool, bool), CliError> {
+    let mut latest_drag = first;
+    let mut trailing: Option<CrosstermEvent> = None;
+    for _ in 0..MAX_MOUSE_COALESCE {
+        let Some(extra) = pull_ready_crossterm_event()? else {
+            break;
+        };
+        match classify_mouse_burst(&extra) {
+            MouseBurstKind::Moved => {}
+            MouseBurstKind::LeftDrag => latest_drag = extra,
+            MouseBurstKind::Scroll | MouseBurstKind::Other => {
+                trailing = Some(extra);
+                break;
+            }
         }
     }
-    Ok((false, drew))
+    let (mut quit, mut drew) = handle_crossterm_event(latest_drag, ctx).await?;
+    let mut immediate = false;
+    if !quit && let Some(next_evt) = trailing {
+        let (q, d) = handle_crossterm_event(next_evt, ctx).await?;
+        quit |= q;
+        drew |= d;
+        immediate |= d;
+    }
+    Ok((quit, drew, immediate))
+}
+
+async fn handle_crossterm_burst(
+    mut first: CrosstermEvent,
+    ctx: &mut BridgeCtx,
+) -> Result<(bool, bool, bool), CliError> {
+    if classify_mouse_burst(&first) == MouseBurstKind::Moved {
+        let mut found = None;
+        for _ in 0..MAX_MOUSE_COALESCE {
+            match pull_ready_crossterm_event()? {
+                Some(evt) if classify_mouse_burst(&evt) == MouseBurstKind::Moved => {}
+                Some(evt) => {
+                    found = Some(evt);
+                    break;
+                }
+                None => break,
+            }
+        }
+        let Some(next) = found else {
+            return Ok((false, false, false));
+        };
+        first = next;
+    }
+    match classify_mouse_burst(&first) {
+        MouseBurstKind::Moved => Ok((false, false, false)),
+        MouseBurstKind::Scroll => handle_scroll_burst(first, ctx).await,
+        MouseBurstKind::LeftDrag => handle_left_drag_burst(first, ctx).await,
+        MouseBurstKind::Other => {
+            let (quit, drew) = handle_crossterm_event(first, ctx).await?;
+            Ok((quit, drew, drew))
+        }
+    }
 }
 
 async fn handle_agent_batch(
@@ -584,12 +698,12 @@ async fn run_event_loop(
                 clock_stepped |= pacer.sync_clock(&mut ctx.state, Instant::now());
                 match maybe_ct {
                     Some(Ok(ct_evt)) => {
-                        let (quit, drew) = handle_crossterm_burst(ct_evt, ctx).await?;
+                        let (quit, drew, immediate) = handle_crossterm_burst(ct_evt, ctx).await?;
                         if quit {
                             break;
                         }
                         needs_redraw |= drew;
-                        immediate_redraw |= drew;
+                        immediate_redraw |= immediate;
                     }
                     Some(Err(err)) => {
                         ctx.event_stream = None;
@@ -733,10 +847,7 @@ pub(crate) fn apply_screen_actions(
 ) -> Result<(), CliError> {
     for action in actions {
         match action {
-            TuiAction::EnterAltScreen => {
-                ctx.terminal.enter_alt_screen().map_err(map_tui_err)?;
-            }
-            TuiAction::LeaveAltScreen | TuiAction::LeaveFullscreen => {
+            TuiAction::LeaveFullscreen => {
                 ctx.terminal.leave_alt_screen().map_err(map_tui_err)?;
             }
             TuiAction::EnterFullscreen { mouse_capture } => {
@@ -761,11 +872,25 @@ async fn dispatch_actions(actions: Vec<TuiAction>, ctx: &mut BridgeCtx) -> Resul
     for action in actions {
         match action {
             TuiAction::Quit => return Ok(true),
-            TuiAction::EnterAltScreen
-            | TuiAction::LeaveAltScreen
-            | TuiAction::EnterFullscreen { .. }
+            TuiAction::EnterFullscreen { .. }
             | TuiAction::LeaveFullscreen
             | TuiAction::SetMouseCapture(_) => apply_screen_actions(vec![action], ctx)?,
+            TuiAction::CopyToClipboard(text) => {
+                let _ = ctx.terminal.copy_to_clipboard(&text);
+                let ssh_conn = std::env::var("SSH_CONNECTION").ok();
+                let ssh_tty = std::env::var("SSH_TTY").ok();
+                let ssh_client = std::env::var("SSH_CLIENT").ok();
+                if !text.is_empty()
+                    && should_attempt_os_clipboard(
+                        ssh_conn.as_deref(),
+                        ssh_tty.as_deref(),
+                        ssh_client.as_deref(),
+                    )
+                    && let Some(tx) = &ctx.clipboard_tx
+                {
+                    let _ = tx.try_send(text);
+                }
+            }
             TuiAction::RedrawScreen => {
                 ctx.terminal
                     .reset_screen_for_redraw()
@@ -914,9 +1039,6 @@ async fn dispatch_overlay_or_session_action(
         TuiAction::OpenExternalEditor { initial_text } => {
             handle_open_external_editor(&initial_text, ctx).await?;
         }
-        TuiAction::CopyToClipboard { text, label } => {
-            handle_copy_to_clipboard(text, &label, ctx).await;
-        }
         _ => {}
     }
     Ok(())
@@ -1055,28 +1177,6 @@ async fn handle_open_external_editor(
         }
     }
     Ok(())
-}
-
-async fn handle_copy_to_clipboard(text: String, label: &str, ctx: &mut BridgeCtx) {
-    let res = tokio::task::spawn_blocking(move || medal_tui::copy_to_clipboard(&text)).await;
-    match res {
-        Ok(Ok(medal_tui::ClipboardMethod::Native)) => {
-            emit_slash_notice(ctx, format!("Copied {label} to clipboard"), false);
-        }
-        Ok(Ok(medal_tui::ClipboardMethod::Osc52)) => {
-            emit_slash_notice(ctx, format!("Copied {label} to clipboard (OSC 52)"), false);
-        }
-        Ok(Err(err)) => {
-            emit_slash_notice(ctx, format!("Failed to copy {label}: {err}"), true);
-        }
-        Err(err) => {
-            emit_slash_notice(
-                ctx,
-                format!("Clipboard task failed for {label}: {err}"),
-                true,
-            );
-        }
-    }
 }
 
 async fn request_policy_mode_async(
@@ -2042,35 +2142,11 @@ pub(crate) fn current_terminal_width(terminal: &TuiTerminal) -> u16 {
 }
 
 fn render_current_frame(terminal: &mut TuiTerminal, state: &mut TuiState) -> Result<(), CliError> {
-    match state.screen_mode {
-        ScreenMode::Fullscreen => {
-            terminal
-                .draw_fullscreen(|area, buf| render_fullscreen_workspace(state, area, buf))
-                .map_err(map_tui_err)?;
-            return Ok(());
-        }
-        ScreenMode::FullscreenTranscript => {
-            let is_busy = state.is_busy();
-            let elapsed_ms = state.elapsed_ms;
-            let tick_count = state.tick_count;
-            let md_opts = state.md_opts();
-            let live = LiveTurnView {
-                is_busy,
-                elapsed_ms,
-                tick_count,
-                turn: &state.turn,
-            };
-            let theme = &state.theme;
-            let transcript = &state.transcript;
-            let viewer = &mut state.viewer;
-            terminal
-                .draw_fullscreen(|area, buf| {
-                    viewer.render_live(area, buf, transcript, Some(live), theme, md_opts)
-                })
-                .map_err(map_tui_err)?;
-            return Ok(());
-        }
-        ScreenMode::Inline => {}
+    if state.screen_mode == ScreenMode::Fullscreen {
+        terminal
+            .draw_fullscreen(|area, buf| render_fullscreen_workspace(state, area, buf))
+            .map_err(map_tui_err)?;
+        return Ok(());
     }
 
     let scrollback = state.take_pending_scrollback();
@@ -2305,6 +2381,138 @@ pub(crate) fn map_tui_err(err: medal_tui::TuiError) -> CliError {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ClipboardEncoding {
+    Utf8,
+    Utf16LeWithBom,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ClipboardCmd {
+    bin: String,
+    args: Vec<String>,
+    encoding: ClipboardEncoding,
+}
+
+fn non_empty_env(val: Option<&str>) -> bool {
+    val.is_some_and(|s| !s.trim().is_empty())
+}
+
+fn should_attempt_os_clipboard(
+    ssh_conn: Option<&str>,
+    ssh_tty: Option<&str>,
+    ssh_client: Option<&str>,
+) -> bool {
+    !non_empty_env(ssh_conn) && !non_empty_env(ssh_tty) && !non_empty_env(ssh_client)
+}
+
+fn clipboard_candidates_for_env(
+    os: &str,
+    wayland_display: Option<&str>,
+    x11_display: Option<&str>,
+    is_wsl: bool,
+) -> Vec<ClipboardCmd> {
+    let utf8 = |bin: &str, args: &[&str]| ClipboardCmd {
+        bin: bin.to_owned(),
+        args: args.iter().map(|s| (*s).to_owned()).collect(),
+        encoding: ClipboardEncoding::Utf8,
+    };
+    match os {
+        "macos" => vec![utf8("pbcopy", &[])],
+        "windows" => vec![ClipboardCmd {
+            bin: "clip.exe".to_owned(),
+            args: Vec::new(),
+            encoding: ClipboardEncoding::Utf16LeWithBom,
+        }],
+        _ => {
+            let mut out = Vec::new();
+            if non_empty_env(wayland_display) {
+                out.push(utf8("wl-copy", &[]));
+            }
+            if non_empty_env(x11_display) {
+                out.push(utf8("xclip", &["-selection", "clipboard"]));
+                out.push(utf8("xsel", &["--clipboard", "--input"]));
+            }
+            if is_wsl {
+                out.push(ClipboardCmd {
+                    bin: "clip.exe".to_owned(),
+                    args: Vec::new(),
+                    encoding: ClipboardEncoding::Utf16LeWithBom,
+                });
+            }
+            out
+        }
+    }
+}
+
+fn encode_clipboard_payload(text: &str, encoding: &ClipboardEncoding) -> Vec<u8> {
+    match encoding {
+        ClipboardEncoding::Utf8 => text.as_bytes().to_vec(),
+        ClipboardEncoding::Utf16LeWithBom => {
+            let mut bytes = vec![0xFF, 0xFE];
+            for unit in text.encode_utf16() {
+                bytes.extend_from_slice(&unit.to_le_bytes());
+            }
+            bytes
+        }
+    }
+}
+
+async fn run_clipboard_candidates(candidates: &[ClipboardCmd], text: &str) -> bool {
+    use tokio::io::AsyncWriteExt;
+    use tokio::process::Command;
+
+    for cmd in candidates {
+        let Ok(mut child) = Command::new(&cmd.bin)
+            .args(&cmd.args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+        else {
+            continue;
+        };
+        let payload = encode_clipboard_payload(text, &cmd.encoding);
+        let write_ok = if let Some(mut stdin) = child.stdin.take() {
+            let wrote =
+                tokio::time::timeout(Duration::from_secs(2), stdin.write_all(&payload)).await;
+            let flushed = tokio::time::timeout(Duration::from_secs(1), stdin.shutdown()).await;
+            drop(stdin);
+            matches!(wrote, Ok(Ok(()))) && matches!(flushed, Ok(Ok(())))
+        } else {
+            false
+        };
+        if !write_ok {
+            let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
+            continue;
+        }
+        if let Ok(Ok(status)) = tokio::time::timeout(Duration::from_secs(2), child.wait()).await
+            && status.success()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+async fn copy_to_os_clipboard(text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    let wayland = std::env::var("WAYLAND_DISPLAY").ok();
+    let display = std::env::var("DISPLAY").ok();
+    let is_wsl = std::env::var("WSL_DISTRO_NAME").is_ok_and(|v| !v.trim().is_empty())
+        || std::env::var("WSL_INTEROP").is_ok_and(|v| !v.trim().is_empty());
+    let candidates = clipboard_candidates_for_env(
+        std::env::consts::OS,
+        wayland.as_deref(),
+        display.as_deref(),
+        is_wsl,
+    );
+    let _ = run_clipboard_candidates(&candidates, text).await;
+}
+
 #[cfg(test)]
 mod tests {
     use medal_core::{ContextBreakdown, HeuristicTokenEstimator};
@@ -2445,5 +2653,58 @@ mod tests {
             ))
         );
         assert_eq!(parse_editor_command("   "), None);
+    }
+
+    #[tokio::test]
+    async fn clipboard_candidates_fallback_and_mouse_burst_classify() {
+        assert_eq!(
+            clipboard_candidates_for_env("linux", Some(""), Some(" "), false),
+            Vec::new()
+        );
+        let linux_all = clipboard_candidates_for_env("linux", Some("wayland-0"), Some(":0"), true);
+        assert_eq!(
+            linux_all.iter().map(|c| c.bin.as_str()).collect::<Vec<_>>(),
+            vec!["wl-copy", "xclip", "xsel", "clip.exe"]
+        );
+        assert_eq!(
+            encode_clipboard_payload("hi", &ClipboardEncoding::Utf16LeWithBom),
+            vec![0xFF, 0xFE, b'h', 0, b'i', 0]
+        );
+        assert!(!should_attempt_os_clipboard(None, None, Some("1.2.3.4")));
+        assert!(should_attempt_os_clipboard(None, Some(""), None));
+
+        assert_eq!(
+            classify_mouse_burst(&CrosstermEvent::Mouse(crossterm::event::MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: 0,
+                row: 0,
+                modifiers: crossterm::event::KeyModifiers::NONE,
+            })),
+            MouseBurstKind::Moved
+        );
+        assert_eq!(
+            classify_mouse_burst(&CrosstermEvent::Mouse(crossterm::event::MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: 1,
+                row: 2,
+                modifiers: crossterm::event::KeyModifiers::NONE,
+            })),
+            MouseBurstKind::LeftDrag
+        );
+
+        let fallback = vec![
+            ClipboardCmd {
+                bin: "false".to_owned(),
+                args: Vec::new(),
+                encoding: ClipboardEncoding::Utf8,
+            },
+            ClipboardCmd {
+                bin: "cat".to_owned(),
+                args: Vec::new(),
+                encoding: ClipboardEncoding::Utf8,
+            },
+        ];
+        assert!(run_clipboard_candidates(&fallback, "copied").await);
+        assert!(!run_clipboard_candidates(&fallback[..1], "copied").await);
     }
 }

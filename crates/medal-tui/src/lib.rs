@@ -1,4 +1,4 @@
-//! `medal` 富终端 TUI 引擎（Layer 3.5）：Inline 原生滚动视口、`Ctrl+O` 全屏查看器与纯状态机组件库。
+//! `medal` 富终端 TUI 引擎（Layer 3.5）：Inline 原生滚动视口、全屏工作区与纯状态机组件库。
 //!
 //! # 架构定位
 //! - 严禁反向依赖 `medal-cli`、`rustyline`、`clap` 或外设适配器 crate；
@@ -22,14 +22,15 @@ pub mod status_bar;
 pub mod terminal;
 pub mod theme;
 pub mod transcript;
-pub mod viewer;
 pub mod widgets;
 pub mod wrap;
 
 pub use clipboard::{ClipboardMethod, copy_to_clipboard, encode_osc52};
 pub use composer::{ComposerState, SingleLineInput};
 pub use error::TuiError;
-pub use fullscreen::{FullscreenState, render_fullscreen_workspace};
+pub use fullscreen::{
+    FullscreenMouseOutcome, FullscreenState, TextPoint, TextSelection, render_fullscreen_workspace,
+};
 pub use markdown::{
     IncrementalMarkdownCache, MarkdownRenderOptions, render_markdown, render_markdown_with_options,
 };
@@ -53,8 +54,5 @@ pub use status_bar::{
 };
 pub use terminal::{CrosstermSurface, InlineTerminal, TerminalGuard, TerminalSurface, TestSurface};
 pub use theme::{ThemeConfig, ThemePalette, ThemePreset};
-pub use transcript::{
-    AttachmentSummary, BannerInfo, TranscriptEntry, TranscriptFilter, hydrate_from_entries,
-};
-pub use viewer::{LiveTurnView, TranscriptViewerState, ViewerKeyOutcome};
+pub use transcript::{AttachmentSummary, BannerInfo, TranscriptEntry, hydrate_from_entries};
 pub use widgets::{desired_viewport_height, render_inline_viewport};

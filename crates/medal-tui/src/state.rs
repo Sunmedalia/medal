@@ -15,7 +15,7 @@ use medal_provider::{ModelPricing, WireProtocol};
 use serde_json::Value;
 
 use crate::composer::{ComposerState, SingleLineInput};
-use crate::fullscreen::FullscreenState;
+use crate::fullscreen::{FullscreenExpandOutcome, FullscreenMouseOutcome, FullscreenState};
 use crate::markdown::{MarkdownRenderOptions, MarkdownStreamCollector};
 use crate::overlay_auth::{AuthOverlayState, AuthProbeStatus, ProviderAuthItem};
 use crate::overlay_doctor::{DoctorCheckItem, DoctorOverlayState};
@@ -24,9 +24,8 @@ use crate::overlay_settings::{SettingsOverlayState, SettingsSnapshot};
 use crate::overlay_statusbar::StatusBarOverlayState;
 use crate::popup::{
     ActiveOverlay, ApprovalOverlayState, AutocompleteKind, AutocompletePopup, FileIndex,
-    LiveTurnView, ModelOption, ModelPickerState, PendingApproval, PickerState,
-    QuickSelectOverlayState, SessionOption, SessionPickerState, SlashCommandItem,
-    TranscriptViewerState, ViewerKeyOutcome,
+    ModelOption, ModelPickerState, PendingApproval, PickerState, QuickSelectOverlayState,
+    SessionOption, SessionPickerState, SlashCommandItem,
 };
 use crate::status_bar::StatusBarConfig;
 use crate::theme::{ThemeConfig, ThemePalette};
@@ -50,8 +49,6 @@ pub enum ScreenMode {
     Inline,
     /// `/fullscreen` 交互式全屏工作区模式（Alternate Screen + 可滚动对话区 + 底部停靠输入与状态栏）。
     Fullscreen,
-    /// `Ctrl+O` 全屏 Alternate Screen 历史与详情查看模式。
-    FullscreenTranscript,
 }
 
 /// 初始化 TUI 所需的静态环境配置。
@@ -130,7 +127,7 @@ pub struct StreamingToolCallState {
     pub call_id: String,
     /// 工具名称。
     pub tool_name: String,
-    /// 增量累积的原始 JSON 入参缓冲（受控上限 64KB，供 `Ctrl+O` 实时展开查看）。
+    /// 增量累积的原始 JSON 入参缓冲（受控上限 64KB）。
     pub args_buf: String,
     /// 已接收的累计参数字节数。
     pub args_bytes: usize,
@@ -241,7 +238,7 @@ pub struct ActiveToolState {
     pub started_ms: u64,
     /// 最新一条进度消息（向后兼容快速读取）。
     pub progress: Option<String>,
-    /// 实时进度多行环形缓冲（最多保留 200 行，供底部预览与 `Ctrl+O` 完整观测）。
+    /// 实时进度多行环形缓冲（最多保留 200 行）。
     pub progress_lines: VecDeque<String>,
     /// 本工具累计收到的进度行数。
     pub total_progress_lines: usize,
@@ -485,10 +482,6 @@ pub enum TuiAction {
     SwitchSession(SessionId),
     /// 从回退选择器执行无损分叉。
     ForkToEntry(EntryId),
-    /// 切换进入全屏 Alternate Screen 详情视图。
-    EnterAltScreen,
-    /// 离开全屏 Alternate Screen 详情视图。
-    LeaveAltScreen,
     /// 切换进入 `/fullscreen` 交互式全屏工作区。
     EnterFullscreen {
         /// 是否同步启用鼠标滚轮捕获。
@@ -498,6 +491,8 @@ pub enum TuiAction {
     LeaveFullscreen,
     /// 动态切换终端鼠标捕获开关。
     SetMouseCapture(bool),
+    /// 将文本复制到系统与终端剪贴板。
+    CopyToClipboard(String),
     /// 清屏重绘。
     RedrawScreen,
     /// 保存提供商 API Key 或自定义网关到 `~/.medal/auth.json` 并热重载。
@@ -577,13 +572,6 @@ pub enum TuiAction {
         /// 编辑器初始草稿文本。
         initial_text: String,
     },
-    /// 将文本复制到系统剪贴板（通过 OSC 52 或原生剪贴板工具）。
-    CopyToClipboard {
-        /// 待复制文本内容。
-        text: String,
-        /// 简短来源标签（用于状态回执）。
-        label: String,
-    },
     /// 优雅退出交互会话。
     Quit,
 }
@@ -620,8 +608,6 @@ impl fmt::Debug for TuiAction {
             Self::SwitchModel(m) => f.debug_tuple("SwitchModel").field(m).finish(),
             Self::SwitchSession(sid) => f.debug_tuple("SwitchSession").field(sid).finish(),
             Self::ForkToEntry(eid) => f.debug_tuple("ForkToEntry").field(eid).finish(),
-            Self::EnterAltScreen => f.write_str("EnterAltScreen"),
-            Self::LeaveAltScreen => f.write_str("LeaveAltScreen"),
             Self::EnterFullscreen { mouse_capture } => f
                 .debug_struct("EnterFullscreen")
                 .field("mouse_capture", mouse_capture)
@@ -630,6 +616,10 @@ impl fmt::Debug for TuiAction {
             Self::SetMouseCapture(enabled) => {
                 f.debug_tuple("SetMouseCapture").field(enabled).finish()
             }
+            Self::CopyToClipboard(text) => f
+                .debug_struct("CopyToClipboard")
+                .field("text_len", &text.len())
+                .finish(),
             Self::RedrawScreen => f.write_str("RedrawScreen"),
             Self::SaveProviderAuth {
                 provider_id,
@@ -694,11 +684,6 @@ impl fmt::Debug for TuiAction {
                 .debug_struct("OpenExternalEditor")
                 .field("initial_text", initial_text)
                 .finish(),
-            Self::CopyToClipboard { text, label } => f
-                .debug_struct("CopyToClipboard")
-                .field("text_len", &text.len())
-                .field("label", label)
-                .finish(),
             Self::Quit => f.write_str("Quit"),
         }
     }
@@ -732,14 +717,10 @@ pub struct TuiState {
     pub autocomplete: AutocompletePopup,
     /// 底部模态覆盖层（审批、选择器、帮助）。
     pub overlay: Option<ActiveOverlay>,
-    /// `Ctrl+O` 全屏详情查看器状态。
-    pub viewer: TranscriptViewerState,
     /// `/fullscreen` 交互式全屏工作区状态。
     pub fullscreen: FullscreenState,
-    /// 当前画面模式（Inline、全屏工作区或全屏详情查看）。
+    /// 当前画面模式（Inline 或 `/fullscreen` 全屏工作区）。
     pub screen_mode: ScreenMode,
-    /// 进入 `Ctrl+O` 详情查看器前所处的画面模式（关闭后恢复至此）。
-    return_screen_mode: ScreenMode,
     /// 自定义底部状态栏配置。
     pub status_bar: StatusBarConfig,
     /// 是否在代码块左侧展示行号。
@@ -781,6 +762,7 @@ pub struct TuiState {
     clock_rem_ms: u64,
     ctrl_c_arm_until_tick: Option<u64>,
     esc_arm_until_tick: Option<u64>,
+    copy_toast: Option<(String, u64)>,
 }
 
 impl TuiState {
@@ -814,10 +796,8 @@ impl TuiState {
             composer: ComposerState::new(),
             autocomplete: AutocompletePopup::default(),
             overlay: None,
-            viewer: TranscriptViewerState::default(),
             fullscreen: FullscreenState::default(),
             screen_mode,
-            return_screen_mode: ScreenMode::Inline,
             status_bar,
             markdown_line_numbers,
             mouse_scroll_enabled,
@@ -841,6 +821,7 @@ impl TuiState {
             clock_rem_ms: 0,
             ctrl_c_arm_until_tick: None,
             esc_arm_until_tick: None,
+            copy_toast: None,
         };
         let banner = BannerInfo {
             version: config.version,
@@ -878,8 +859,6 @@ impl TuiState {
 
     pub(crate) const fn emits_inline_scrollback(&self) -> bool {
         matches!(self.screen_mode, ScreenMode::Inline)
-            || (matches!(self.screen_mode, ScreenMode::FullscreenTranscript)
-                && matches!(self.return_screen_mode, ScreenMode::Inline))
     }
 
     /// 是否处于 `/fullscreen` 交互式全屏工作区模式。
@@ -887,17 +866,9 @@ impl TuiState {
         matches!(self.screen_mode, ScreenMode::Fullscreen)
     }
 
-    /// 是否处于 `Ctrl+O` 全屏历史与详情查看器模式。
-    pub const fn is_fullscreen_transcript(&self) -> bool {
-        matches!(self.screen_mode, ScreenMode::FullscreenTranscript)
-    }
-
-    /// 是否处于任一全屏 Alternate Screen 模式。
+    /// 是否处于全屏 Alternate Screen 模式。
     pub const fn is_alt_screen(&self) -> bool {
-        matches!(
-            self.screen_mode,
-            ScreenMode::Fullscreen | ScreenMode::FullscreenTranscript
-        )
+        matches!(self.screen_mode, ScreenMode::Fullscreen)
     }
 
     /// 从 Inline 切换进入 `/fullscreen` 交互式全屏工作区。
@@ -938,9 +909,7 @@ impl TuiState {
             self.pending_scrollback
                 .extend(render_entry_compact_with_opts(
                     &TranscriptEntry::Notice {
-                        text: format!(
-                            "exited fullscreen ({skip} earlier entries omitted; press Ctrl+O to inspect)"
-                        ),
+                        text: format!("exited fullscreen ({skip} earlier entries omitted)"),
                         is_error: false,
                     },
                     width,
@@ -967,6 +936,7 @@ impl TuiState {
                     .take_committed_lines_with_opts(width, &self.theme, md_opts);
             self.pending_scrollback.extend(committed);
         }
+        self.fullscreen.clear_selection();
         self.fullscreen.inline_synced_entries = entries.len();
         self.screen_mode = ScreenMode::Inline;
         vec![TuiAction::LeaveFullscreen]
@@ -982,23 +952,12 @@ impl TuiState {
     pub fn set_theme_config(&mut self, cfg: &ThemeConfig) {
         self.theme = ThemePalette::from_config(cfg, self.config.use_color);
         self.fullscreen.invalidate_cache();
-        self.viewer.invalidate_cache();
     }
 
     /// 标记新提示词已发出等待运行时启动 Turn，并锚定本轮起始墙钟防止闪现陈旧耗时。
     pub fn mark_turn_pending(&mut self) {
         self.turn_pending = true;
         self.turn.started_ms = self.elapsed_ms;
-    }
-
-    /// 返回供 `Ctrl+O` 检查器渲染实时流式区使用的只读视图快照。
-    pub fn live_turn_view(&self) -> LiveTurnView<'_> {
-        LiveTurnView {
-            is_busy: self.is_busy(),
-            elapsed_ms: self.elapsed_ms,
-            tick_count: self.tick_count,
-            turn: &self.turn,
-        }
     }
 
     /// 处理鼠标事件（滚轮与点击展开），触发重绘时返回 `true`。
@@ -1013,13 +972,7 @@ impl TuiState {
         width: u16,
         _height: u16,
     ) -> (bool, Vec<TuiAction>) {
-        // 1. `Ctrl+O` 全屏检查器：支持滚轮与左键点击任意条目展开/折叠
-        if self.is_fullscreen_transcript() {
-            let changed = self.viewer.handle_mouse(mouse, &self.transcript);
-            return (changed, Vec::new());
-        }
-
-        // 2. 模态浮窗：在全屏/开启鼠标捕获下一致响应滚轮滚动，审批浮窗额外支持选项点击
+        // 1. 模态浮窗：仅在 /fullscreen 且开启鼠标捕获时响应滚轮，审批浮窗额外支持选项点击（Inline 视口坐标为相对坐标）
         if self.overlay.is_some() {
             if self.is_fullscreen() && self.mouse_scroll_enabled {
                 if matches!(self.overlay, Some(ActiveOverlay::Approval(_))) {
@@ -1034,22 +987,17 @@ impl TuiState {
             return (false, Vec::new());
         }
 
-        match mouse.kind {
-            MouseEventKind::ScrollUp => {
-                self.fullscreen.scroll_up(3);
+        match self
+            .fullscreen
+            .handle_mouse(mouse, &self.transcript, &self.theme, self.elapsed_ms)
+        {
+            FullscreenMouseOutcome::None => (false, Vec::new()),
+            FullscreenMouseOutcome::Redraw => (true, Vec::new()),
+            FullscreenMouseOutcome::ToggleLiveThinking => {
+                self.show_live_thinking = !self.show_live_thinking;
                 (true, Vec::new())
             }
-            MouseEventKind::ScrollDown => {
-                self.fullscreen.scroll_down(3);
-                (true, Vec::new())
-            }
-            MouseEventKind::Down(MouseButton::Left) => {
-                let changed =
-                    self.fullscreen
-                        .handle_click(mouse.column, mouse.row, &self.transcript);
-                (changed, Vec::new())
-            }
-            _ => (false, Vec::new()),
+            FullscreenMouseOutcome::Copied(text) => (true, self.trigger_copy(text)),
         }
     }
 
@@ -1150,6 +1098,35 @@ impl TuiState {
             || matches!(&self.overlay, Some(ActiveOverlay::Auth(a)) if a.is_probing())
             || self.ctrl_c_arm_until_tick.is_some()
             || self.esc_arm_until_tick.is_some()
+            || self.copy_toast.is_some()
+    }
+
+    /// 返回当前尚未过期的剪贴板复制提示文本（供输入区顶部边框显示）。
+    pub fn active_copy_notice(&self) -> Option<&str> {
+        self.copy_toast
+            .as_ref()
+            .filter(|(_, until)| self.tick_count <= *until)
+            .map(|(msg, _)| msg.as_str())
+    }
+
+    pub(crate) fn trigger_copy(&mut self, text: String) -> Vec<TuiAction> {
+        let line_count = text.lines().count().max(1);
+        let label = if text.contains('\n') {
+            if line_count == 1 {
+                "Copied 1 line".to_owned()
+            } else {
+                format!("Copied {line_count} lines")
+            }
+        } else {
+            format!("Copied {} chars", text.chars().count())
+        };
+        self.copy_toast = Some((label, self.tick_count.saturating_add(25)));
+        vec![TuiAction::CopyToClipboard(text)]
+    }
+
+    fn open_overlay(&mut self, overlay: ActiveOverlay) {
+        self.fullscreen.clear_selection();
+        self.overlay = Some(overlay);
     }
 
     /// 是否正处于双击 `Ctrl+C` 退出确认窗口内。
@@ -1204,6 +1181,13 @@ impl TuiState {
             .is_some_and(|until| self.tick_count > until)
         {
             self.esc_arm_until_tick = None;
+        }
+        if self
+            .copy_toast
+            .as_ref()
+            .is_some_and(|(_, until)| self.tick_count > *until)
+        {
+            self.copy_toast = None;
         }
     }
 
@@ -1268,13 +1252,11 @@ impl TuiState {
 
     /// 处理 Bracketed Paste 事件。
     pub fn handle_paste(&mut self, raw: &str) {
-        if self.is_fullscreen_transcript() {
-            return;
-        }
         if let Some(overlay) = &mut self.overlay {
             handle_overlay_paste(overlay, raw, &self.config.workspace_path);
             return;
         }
+        self.fullscreen.clear_selection();
         self.composer.handle_paste(raw);
         self.refresh_autocomplete();
     }
@@ -1284,41 +1266,11 @@ impl TuiState {
         &mut self,
         key: KeyEvent,
         terminal_width: u16,
-        terminal_height: u16,
+        _terminal_height: u16,
     ) -> Vec<TuiAction> {
         if key.kind == KeyEventKind::Release {
             return Vec::new();
         }
-        if self.is_fullscreen_transcript() {
-            match self.viewer.handle_key_event(
-                key,
-                &self.transcript,
-                terminal_height,
-                self.is_busy(),
-            ) {
-                ViewerKeyOutcome::Continue => return Vec::new(),
-                ViewerKeyOutcome::ToggleMouseCapture(enabled) => {
-                    return vec![TuiAction::SetMouseCapture(enabled)];
-                }
-                ViewerKeyOutcome::CopyText { text, label } => {
-                    return vec![TuiAction::CopyToClipboard { text, label }];
-                }
-                ViewerKeyOutcome::Close => {
-                    let target = self.return_screen_mode;
-                    self.screen_mode = target;
-                    return if target == ScreenMode::Fullscreen {
-                        if self.viewer.mouse_capture == self.mouse_scroll_enabled {
-                            Vec::new()
-                        } else {
-                            vec![TuiAction::SetMouseCapture(self.mouse_scroll_enabled)]
-                        }
-                    } else {
-                        vec![TuiAction::LeaveAltScreen]
-                    };
-                }
-            }
-        }
-
         if let Some(global) = self.handle_global_shortcut(key, terminal_width) {
             return global;
         }
@@ -1354,31 +1306,39 @@ impl TuiState {
     fn handle_global_shortcut(&mut self, key: KeyEvent, width: u16) -> Option<Vec<TuiAction>> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-        if ctrl && key.code == KeyCode::Char('o') {
-            let return_mode = if self.is_fullscreen() {
-                ScreenMode::Fullscreen
-            } else {
-                ScreenMode::Inline
-            };
-            self.return_screen_mode = return_mode;
-            self.screen_mode = ScreenMode::FullscreenTranscript;
-            self.viewer.open_for_current(
-                self.transcript.entries(),
-                self.fullscreen.selected_entry,
-                self.is_busy(),
-                self.mouse_scroll_enabled,
-            );
-            return Some(if return_mode == ScreenMode::Inline {
-                if self.mouse_scroll_enabled {
-                    vec![TuiAction::EnterAltScreen, TuiAction::SetMouseCapture(true)]
-                } else {
-                    vec![TuiAction::EnterAltScreen]
-                }
-            } else {
-                Vec::new()
-            });
+        if self.is_fullscreen()
+            && self.overlay.is_none()
+            && matches!(key.code, KeyCode::Char('c' | 'C'))
+            && ((ctrl && (shift || key.code == KeyCode::Char('C')))
+                || key.modifiers.contains(KeyModifiers::SUPER)
+                || (key.modifiers.contains(KeyModifiers::ALT) && !ctrl))
+        {
+            if let Some(text) = self.fullscreen.extract_selected_text(&self.theme) {
+                self.fullscreen.clear_selection();
+                return Some(self.trigger_copy(text));
+            }
+            if let Some(reply) = self
+                .transcript
+                .entries()
+                .iter()
+                .rev()
+                .find_map(|e| match e {
+                    TranscriptEntry::AssistantMarkdown { markdown } if !markdown.is_empty() => {
+                        Some(markdown.clone())
+                    }
+                    _ => None,
+                })
+            {
+                self.copy_toast = Some((
+                    "Copied last reply".to_owned(),
+                    self.tick_count.saturating_add(25),
+                ));
+                return Some(vec![TuiAction::CopyToClipboard(reply)]);
+            }
+            return Some(Vec::new());
         }
         if ctrl && key.code == KeyCode::Char('t') {
+            self.fullscreen.clear_selection();
             self.show_live_thinking = !self.show_live_thinking;
             let state_word = if self.show_live_thinking {
                 "expanded"
@@ -1397,6 +1357,7 @@ impl TuiState {
         None
     }
 
+    #[allow(clippy::too_many_lines)]
     fn handle_composer_key(&mut self, key: KeyEvent, width: u16) -> Vec<TuiAction> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -1413,6 +1374,7 @@ impl TuiState {
             return Vec::new();
         }
         if ctrl && key.code == KeyCode::Char('r') {
+            self.fullscreen.clear_selection();
             self.composer.start_reverse_search();
             self.autocomplete.clear();
             return Vec::new();
@@ -1424,10 +1386,11 @@ impl TuiState {
         }
         if ctrl && key.code == KeyCode::Char('y') {
             if let Some(reply) = self.last_assistant_reply() {
-                return vec![TuiAction::CopyToClipboard {
-                    text: reply,
-                    label: "last assistant reply".to_owned(),
-                }];
+                self.copy_toast = Some((
+                    "Copied last reply".to_owned(),
+                    self.tick_count.saturating_add(25),
+                ));
+                return vec![TuiAction::CopyToClipboard(reply)];
             }
             self.push_notice("no assistant reply to copy", false, width);
             return Vec::new();
@@ -1489,6 +1452,14 @@ impl TuiState {
                     self.fullscreen.jump_bottom();
                     return Vec::new();
                 }
+                KeyCode::Char('e' | 'E') if alt && !ctrl => {
+                    if self.fullscreen.toggle_visible_expandable(&self.transcript)
+                        == FullscreenExpandOutcome::ToggleLiveThinking
+                    {
+                        self.show_live_thinking = !self.show_live_thinking;
+                    }
+                    return Vec::new();
+                }
                 _ => {}
             }
         }
@@ -1499,6 +1470,7 @@ impl TuiState {
 
         let inner_w = ComposerState::inner_width_for(width);
         if self.composer.handle_edit_key(key, inner_w) {
+            self.fullscreen.clear_selection();
             self.refresh_autocomplete();
         }
         Vec::new()
@@ -1564,6 +1536,15 @@ impl TuiState {
 
     fn handle_ctrl_c(&mut self) -> Vec<TuiAction> {
         self.esc_arm_until_tick = None;
+        if self.is_fullscreen()
+            && !self.is_busy()
+            && !self.compacting
+            && let Some(text) = self.fullscreen.extract_selected_text(&self.theme)
+        {
+            self.fullscreen.clear_selection();
+            self.ctrl_c_arm_until_tick = None;
+            return self.trigger_copy(text);
+        }
         if self.is_busy() || self.compacting {
             self.ctrl_c_arm_until_tick = None;
             return vec![TuiAction::Cancel];
@@ -1584,6 +1565,14 @@ impl TuiState {
     fn handle_esc_key(&mut self) -> Vec<TuiAction> {
         if self.autocomplete.visible {
             self.autocomplete.clear();
+            return Vec::new();
+        }
+        if self.is_fullscreen()
+            && !self.is_busy()
+            && !self.compacting
+            && self.fullscreen.clear_selection()
+        {
+            self.esc_arm_until_tick = None;
             return Vec::new();
         }
         if self.is_busy() || self.compacting {
@@ -1622,6 +1611,7 @@ impl TuiState {
             let queued = self.composer.take_submission();
             self.autocomplete.clear();
             if !queued.is_empty() {
+                self.fullscreen.clear_selection();
                 self.composer.push_history(&queued);
                 self.follow_up_queue.push_back(queued);
             }
@@ -1658,8 +1648,8 @@ impl TuiState {
             AgentEvent::TurnStarted { turn_id } => {
                 self.turn_pending = false;
                 self.pending_md_flush_width = None;
+                self.fullscreen.live_tools_expanded = false;
                 self.fullscreen.invalidate_streaming_cache();
-                self.viewer.invalidate_streaming_cache();
                 self.turn = TurnRuntimeState {
                     turn_id: Some(turn_id),
                     started_tick: self.tick_count,
@@ -1717,20 +1707,13 @@ impl TuiState {
                 capability,
                 reason,
             } => self.on_approval_requested(
-                turn_id,
-                call_id,
-                tool_name,
-                input,
-                capability,
-                reason,
-                width,
-                &mut actions,
+                turn_id, call_id, tool_name, input, capability, reason, width,
             ),
             AgentEvent::UserQuestionRequested {
                 turn_id,
                 call_id,
                 request,
-            } => self.on_user_question_requested(turn_id, call_id, request, width, &mut actions),
+            } => self.on_user_question_requested(turn_id, call_id, request, width),
             AgentEvent::TodoListUpdated { items } => {
                 self.todos = items;
             }
@@ -1843,7 +1826,6 @@ impl TuiState {
         capability: medal_protocol::CapabilityKind,
         reason: String,
         width: u16,
-        actions: &mut Vec<TuiAction>,
     ) {
         self.flush_pending_thinking(width);
         self.flush_pending_markdown(width);
@@ -1867,22 +1849,13 @@ impl TuiState {
                 app.hotkeys_armed_after_tick = self.tick_count.saturating_add(4);
             }
             app.push(req);
-            self.overlay = Some(ActiveOverlay::Approval(app));
+            self.open_overlay(ActiveOverlay::Approval(app));
             if interrupted_overlay {
                 self.push_notice(
                     "approval requested (interrupted active overlay; press Esc/n or wait briefly to confirm)",
                     false,
                     width,
                 );
-            }
-        }
-        if self.is_fullscreen_transcript() {
-            let target = self.return_screen_mode;
-            self.screen_mode = target;
-            if target == ScreenMode::Inline {
-                actions.push(TuiAction::LeaveAltScreen);
-            } else if self.viewer.mouse_capture != self.mouse_scroll_enabled {
-                actions.push(TuiAction::SetMouseCapture(self.mouse_scroll_enabled));
             }
         }
     }
@@ -1893,7 +1866,6 @@ impl TuiState {
         call_id: ToolCallId,
         request: UserQuestionRequest,
         width: u16,
-        actions: &mut Vec<TuiAction>,
     ) {
         self.flush_pending_thinking(width);
         self.flush_pending_markdown(width);
@@ -1909,16 +1881,7 @@ impl TuiState {
         } else {
             let mut q = UserQuestionOverlayState::default();
             q.push(pending);
-            self.overlay = Some(ActiveOverlay::UserQuestion(q));
-        }
-        if self.is_fullscreen_transcript() {
-            let target = self.return_screen_mode;
-            self.screen_mode = target;
-            if target == ScreenMode::Inline {
-                actions.push(TuiAction::LeaveAltScreen);
-            } else if self.viewer.mouse_capture != self.mouse_scroll_enabled {
-                actions.push(TuiAction::SetMouseCapture(self.mouse_scroll_enabled));
-            }
+            self.open_overlay(ActiveOverlay::UserQuestion(q));
         }
     }
 
@@ -2136,9 +2099,6 @@ impl TuiState {
             TuiEvent::HydrateHistory(entries) => self.hydrate_entries(entries, width),
             TuiEvent::SyncTranscript(entries) => {
                 self.transcript.replace_after_banner(entries);
-                let prev_mouse = self.viewer.mouse_capture;
-                self.viewer = TranscriptViewerState::default();
-                self.viewer.mouse_capture = prev_mouse;
                 self.fullscreen.invalidate_cache();
                 self.fullscreen.follow_tail = true;
                 self.fullscreen.inline_synced_entries = self
@@ -2197,7 +2157,7 @@ impl TuiState {
             TuiEvent::OpenModelPicker => self.open_model_picker(),
             TuiEvent::OpenSessionPicker(sessions) => self.open_session_picker(sessions),
             TuiEvent::OpenRewindPicker(points) => self.open_rewind_picker(points, width),
-            TuiEvent::OpenHelp => self.overlay = Some(ActiveOverlay::Help { scroll: 0 }),
+            TuiEvent::OpenHelp => self.open_overlay(ActiveOverlay::Help { scroll: 0 }),
             TuiEvent::ShowSetupCard { title, items, hint } => self.push_transcript_and_scrollback(
                 TranscriptEntry::SetupCard { title, items, hint },
                 width,
@@ -2206,7 +2166,7 @@ impl TuiState {
                 providers,
                 focus_provider,
             } => {
-                self.overlay = Some(ActiveOverlay::Auth(AuthOverlayState::new(
+                self.open_overlay(ActiveOverlay::Auth(AuthOverlayState::new(
                     providers,
                     focus_provider.as_deref(),
                 )));
@@ -2224,7 +2184,7 @@ impl TuiState {
                 }
             }
             TuiEvent::OpenSettingsOverlay(snapshot) => {
-                self.overlay = Some(ActiveOverlay::Settings(SettingsOverlayState::new(snapshot)));
+                self.open_overlay(ActiveOverlay::Settings(SettingsOverlayState::new(snapshot)));
             }
             TuiEvent::SettingsUpdated {
                 snapshot,
@@ -2235,7 +2195,7 @@ impl TuiState {
                 }
             }
             TuiEvent::OpenDoctorOverlay(checks) => {
-                self.overlay = Some(ActiveOverlay::Doctor(DoctorOverlayState::new(checks)));
+                self.open_overlay(ActiveOverlay::Doctor(DoctorOverlayState::new(checks)));
             }
             TuiEvent::DoctorUpdated { checks, status_msg } => {
                 if let Some(ActiveOverlay::Doctor(doc)) = &mut self.overlay {
@@ -2244,12 +2204,12 @@ impl TuiState {
             }
             TuiEvent::BackgroundActivity(activity) => self.bg_activity = activity,
             TuiEvent::OpenStatusBarOverlay => {
-                self.overlay = Some(ActiveOverlay::StatusBar(Box::new(
+                self.open_overlay(ActiveOverlay::StatusBar(Box::new(
                     StatusBarOverlayState::new(self.status_bar.clone()),
                 )));
             }
             TuiEvent::OpenQuickSelect(q) => {
-                self.overlay = Some(ActiveOverlay::QuickSelect(q));
+                self.open_overlay(ActiveOverlay::QuickSelect(q));
             }
             TuiEvent::StatusBarConfigUpdated(cfg) => {
                 self.status_bar = *cfg;
@@ -2262,10 +2222,13 @@ impl TuiState {
             }
             TuiEvent::MarkdownLineNumbersUpdated(enabled) => {
                 self.markdown_line_numbers = enabled;
-                self.fullscreen.invalidate_cache();
+                self.fullscreen.invalidate_rendered_lines();
             }
             TuiEvent::MouseScrollUpdated(enabled) => {
                 self.mouse_scroll_enabled = enabled;
+                if !enabled {
+                    self.fullscreen.clear_selection();
+                }
             }
             TuiEvent::TodosUpdated(items) => {
                 self.todos = items;
@@ -2297,9 +2260,6 @@ impl TuiState {
         self.follow_up_queue.clear();
         self.todos.clear();
         self.overlay = None;
-        let prev_mouse = self.viewer.mouse_capture;
-        self.viewer = TranscriptViewerState::default();
-        self.viewer.mouse_capture = prev_mouse;
         self.fullscreen.invalidate_cache();
         self.fullscreen.follow_tail = true;
         if self.screen_mode == ScreenMode::Fullscreen {
@@ -2317,9 +2277,7 @@ impl TuiState {
             self.pending_scrollback
                 .extend(render_entry_compact_with_opts(
                     &TranscriptEntry::Notice {
-                        text: format!(
-                            "resumed session ({skip} earlier entries viewable via Ctrl+O)"
-                        ),
+                        text: format!("resumed session ({skip} earlier entries omitted)"),
                         is_error: false,
                     },
                     width,
@@ -2361,14 +2319,15 @@ impl TuiState {
     }
 
     fn open_model_picker(&mut self) {
-        let picker = ModelPickerState::new(self.models.clone());
-        self.overlay = Some(ActiveOverlay::ModelPicker(picker));
+        let mut picker = ModelPickerState::new(self.models.clone());
+        picker.select_active(&self.session.provider_id, &self.session.model_id);
+        self.open_overlay(ActiveOverlay::ModelPicker(picker));
     }
 
     fn open_session_picker(&mut self, sessions: Vec<SessionOption>) {
         self.sessions.clone_from(&sessions);
         let picker = SessionPickerState::new(sessions, self.config.workspace_path.clone());
-        self.overlay = Some(ActiveOverlay::SessionPicker(picker));
+        self.open_overlay(ActiveOverlay::SessionPicker(picker));
     }
 
     fn open_rewind_picker(&mut self, mut points: Vec<RewindPoint>, width: u16) {
@@ -2378,7 +2337,7 @@ impl TuiState {
         }
         points.reverse();
         let picker = PickerState::new("Rewind Conversation", points, false);
-        self.overlay = Some(ActiveOverlay::RewindPicker(picker));
+        self.open_overlay(ActiveOverlay::RewindPicker(picker));
     }
 
     fn handle_cycle_policy_mode(&mut self, width: u16) -> Vec<TuiAction> {
@@ -2429,6 +2388,7 @@ impl TuiState {
                     if let TuiAction::UpdateSetting { key: k, value: v } = act
                         && k == "show_live_thinking"
                     {
+                        self.fullscreen.clear_selection();
                         self.show_live_thinking = v == "true";
                     }
                 }
@@ -2707,12 +2667,9 @@ impl TuiState {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Esc => return Vec::new(),
-            KeyCode::Tab => {
-                if mp.discovered.take().is_some() {
-                    "Switch Model".clone_into(&mut mp.picker.title);
-                } else {
-                    mp.ready_only = !mp.ready_only;
-                }
+            KeyCode::Tab if mp.discovered.take().is_some() => {
+                "Switch Model".clone_into(&mut mp.picker.title);
+                mp.ready_only = true;
                 mp.refilter();
             }
             KeyCode::Char('k') if ctrl => {
@@ -2726,16 +2683,16 @@ impl TuiState {
             KeyCode::Up => mp.picker.select_prev(),
             KeyCode::Down => mp.picker.select_next(),
             KeyCode::Enter => {
-                return mp
-                    .picker
-                    .selected_item()
-                    .map(|m| {
-                        vec![TuiAction::SwitchModel(format!(
-                            "{}/{}",
-                            m.provider_id, m.model_id
-                        ))]
-                    })
-                    .unwrap_or_default();
+                if let Some(m) = mp.picker.selected_item() {
+                    return vec![TuiAction::SwitchModel(format!(
+                        "{}/{}",
+                        m.provider_id, m.model_id
+                    ))];
+                }
+                if !mp.has_any_ready() && mp.picker.filter.trim().is_empty() {
+                    return vec![TuiAction::OpenAuthForProvider(None)];
+                }
+                return Vec::new();
             }
             _ => {
                 let prev = mp.picker.filter.clone();
@@ -2921,6 +2878,7 @@ impl TuiState {
     }
 
     fn submit_composer_input(&mut self, width: u16) -> Vec<TuiAction> {
+        self.fullscreen.clear_selection();
         let submitted = self.composer.take_submission();
         self.autocomplete.clear();
         if submitted.is_empty() {
@@ -2987,6 +2945,7 @@ impl TuiState {
         if self.turn.thinking_buf.is_empty() {
             return;
         }
+        self.fullscreen.clear_selection();
         let text = std::mem::take(&mut self.turn.thinking_buf);
         let started_ms = self
             .turn
@@ -3018,7 +2977,6 @@ impl TuiState {
     fn flush_pending_markdown(&mut self, width: u16) {
         self.pending_md_flush_width = None;
         self.fullscreen.invalidate_streaming_cache();
-        self.viewer.invalidate_streaming_cache();
         if self.emits_inline_scrollback() {
             let opts = self.md_opts();
             let (full, tail) = self
@@ -3384,22 +3342,6 @@ mod tests {
             vec![TuiAction::SubmitPrompt("next task".to_owned())]
         );
         assert!(!state.needs_animation_tick());
-
-        // 6. Ctrl+O 进入和退出全屏 Alt-Screen 查看器（默认启用鼠标滚动/点击展开）
-        assert_eq!(
-            state.handle_key(
-                KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
-                100,
-                30
-            ),
-            vec![TuiAction::EnterAltScreen, TuiAction::SetMouseCapture(true)]
-        );
-        assert!(state.is_alt_screen());
-        assert_eq!(
-            state.handle_key(key(KeyCode::Esc), 100, 30),
-            vec![TuiAction::LeaveAltScreen]
-        );
-        assert!(!state.is_alt_screen());
     }
 
     #[test]
@@ -3417,7 +3359,7 @@ mod tests {
         let _ = state.take_pending_scrollback();
         let mut term = InlineTerminal::new(TestSurface::new(100, 30)).unwrap();
         let desired = desired_viewport_height(&state, 100, 30);
-        assert_eq!(desired, 3);
+        assert_eq!(desired, 4);
         term.sync_inline_frame(&[], desired, |area, buf| {
             render_inline_viewport(&state, area, 30, buf)
         })
@@ -3766,22 +3708,19 @@ mod tests {
     }
 
     #[test]
-    fn approval_exits_alt_screen_and_ignores_ctrl_letter_shortcuts() {
+    fn approval_ignores_ctrl_letter_shortcuts_and_ctrl_o_stays_inline() {
         let mut state = test_state();
         let tid = TurnId::new();
         let cid = ToolCallId::new("c_alt").unwrap();
 
-        // Alt+Screen (`Ctrl+O`) 打开后若来了审批请求，必须自动切回 Inline
-        let enter_actions = state.handle_key(
+        // 已移除 Ctrl+O 全屏检查器，按 Ctrl+O 不会切换 Alt-Screen
+        let ctrl_o_actions = state.handle_key(
             KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
             100,
             30,
         );
-        assert_eq!(
-            enter_actions,
-            vec![TuiAction::EnterAltScreen, TuiAction::SetMouseCapture(true)]
-        );
-        assert!(state.is_alt_screen());
+        assert_eq!(ctrl_o_actions, Vec::new());
+        assert!(!state.is_alt_screen());
 
         let app_actions = state.apply_agent_event(
             AgentEvent::ApprovalRequested {
@@ -3795,7 +3734,7 @@ mod tests {
             100,
         );
         assert!(!state.is_alt_screen());
-        assert!(app_actions.contains(&TuiAction::LeaveAltScreen));
+        assert_eq!(app_actions, [] as [TuiAction; 0]);
         assert!(matches!(state.overlay, Some(ActiveOverlay::Approval(_))));
 
         // Ctrl/Alt 修饰单字母不得误触审批决策
@@ -3885,7 +3824,7 @@ mod tests {
             render_inline_viewport(&state, area, 20, buf)
         })
         .unwrap();
-        let composer = term.surface().row_text(desired - 2);
+        let composer = term.surface().row_text(desired - 3);
         let footer = term.surface().row_text(desired - 1);
         assert!(composer.contains("Press Enter to connect"), "{composer}");
         assert!(footer.contains("No API key"), "{footer}");
@@ -4102,6 +4041,15 @@ mod tests {
         });
 
         state.apply_tui_event(TuiEvent::OpenModelPicker, 80);
+        {
+            let Some(ActiveOverlay::ModelPicker(ref mp)) = state.overlay else {
+                panic!("expected model picker");
+            };
+            assert!(mp.ready_only);
+            assert_eq!(mp.picker.filtered.len(), 1);
+            assert_eq!(mp.picker.selected_item().unwrap().provider_id, "anthropic");
+        }
+        // Pressing Tab must not expose unauthenticated models in /model
         state.handle_key(key(KeyCode::Tab), 80, 24);
         let Some(ActiveOverlay::ModelPicker(ref mp)) = state.overlay else {
             panic!("expected model picker");
@@ -4408,7 +4356,7 @@ mod tests {
         state.handle_key(key(KeyCode::Esc), 80, 24);
         assert!(state.overlay.is_none());
 
-        // 2. Fullscreen entry, mouse scroll, Ctrl+O roundtrip back to Fullscreen, approval stays in Fullscreen
+        // 2. Fullscreen entry, mouse scroll, approval stays in Fullscreen
         let enter_fs = state.enter_fullscreen();
         assert_eq!(
             enter_fs,
@@ -4431,23 +4379,15 @@ mod tests {
         ));
         assert!(!state.fullscreen.follow_tail);
 
-        // Ctrl+O from Fullscreen stays in alt-screen and keeps mouse capture enabled; 'm' toggles it
-        let ctrl_o = state.handle_key(
-            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
-            80,
-            24,
-        );
-        assert_eq!(ctrl_o, Vec::new());
-        assert!(state.is_fullscreen_transcript());
-        assert!(state.viewer.mouse_capture);
+        // Ctrl+O no longer switches into alt-screen viewer
         assert_eq!(
-            state.handle_key(key(KeyCode::Char('m')), 80, 24),
-            vec![TuiAction::SetMouseCapture(false)]
+            state.handle_key(
+                KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+                80,
+                24,
+            ),
+            Vec::new()
         );
-        assert!(!state.viewer.mouse_capture);
-
-        let exit_o = state.handle_key(key(KeyCode::Esc), 80, 24);
-        assert_eq!(exit_o, vec![TuiAction::SetMouseCapture(true)]);
         assert!(state.is_fullscreen());
 
         // ApprovalRequested keeps ScreenMode::Fullscreen intact
@@ -4533,46 +4473,6 @@ mod tests {
                 }]
             );
         }
-    }
-
-    #[test]
-    fn ctrl_o_from_inline_keeps_concurrent_scrollback_events() {
-        let mut state = test_state();
-        let _ = state.take_pending_scrollback();
-        assert_eq!(
-            state.handle_key(
-                KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
-                80,
-                24
-            ),
-            vec![TuiAction::EnterAltScreen, TuiAction::SetMouseCapture(true)]
-        );
-        assert!(state.is_fullscreen_transcript());
-        assert!(state.emits_inline_scrollback());
-
-        let tid = TurnId::new();
-        state.apply_agent_event(AgentEvent::TurnStarted { turn_id: tid }, 80);
-        state.apply_agent_event(
-            AgentEvent::ModelTextDelta {
-                turn_id: tid,
-                delta: "First block.\n\nSecond part".to_owned(),
-            },
-            80,
-        );
-        state.apply_tui_event(
-            TuiEvent::Notice {
-                text: "concurrent notice".to_owned(),
-                is_error: false,
-            },
-            80,
-        );
-        let text: String = state
-            .take_pending_scrollback()
-            .iter()
-            .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref()))
-            .collect();
-        assert!(text.contains("First block."));
-        assert!(text.contains("concurrent notice"));
     }
 
     #[test]
@@ -5080,32 +4980,6 @@ mod tests {
             call.preview_hint.as_deref(),
             Some("crates/medal-tui/src/state.rs")
         );
-
-        // 3. mouse_scroll_enabled=false 时在 Ctrl+O 中按 m 开启鼠标，若被审批打断回 /fullscreen 必须发 SetMouseCapture(false)
-        st.mouse_scroll_enabled = false;
-        st.screen_mode = ScreenMode::Fullscreen;
-        st.handle_key(
-            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
-            80,
-            24,
-        );
-        assert_eq!(
-            st.handle_key(key(KeyCode::Char('m')), 80, 24),
-            vec![TuiAction::SetMouseCapture(true)]
-        );
-        let acts = st.apply_agent_event(
-            AgentEvent::ApprovalRequested {
-                turn_id: TurnId::new(),
-                call_id: ToolCallId::new("c_m").unwrap(),
-                tool_name: "shell_exec".to_owned(),
-                input: json!({"command": "ls"}),
-                capability: CapabilityKind::ProcessExec,
-                reason: "confirm".to_owned(),
-            },
-            80,
-        );
-        assert_eq!(acts, vec![TuiAction::SetMouseCapture(false)]);
-        assert!(st.is_fullscreen());
     }
 
     #[test]
@@ -5327,14 +5201,12 @@ mod tests {
         );
         assert_eq!(
             copy_acts,
-            vec![TuiAction::CopyToClipboard {
-                text: "Assistant reply".to_owned(),
-                label: "last assistant reply".to_owned(),
-            }]
+            vec![TuiAction::CopyToClipboard("Assistant reply".to_owned())]
         );
+        assert_eq!(st.active_copy_notice(), Some("Copied last reply"));
         assert!(
             st.take_pending_scrollback().is_empty(),
-            "Ctrl+Y should let tui_bridge emit the single accurate clipboard notice"
+            "Ctrl+Y should surface the lightweight copy toast without spamming scrollback"
         );
 
         st.apply_tui_event(
@@ -5482,5 +5354,151 @@ mod tests {
             e,
             TranscriptEntry::AssistantMarkdown { markdown } if markdown.contains("Let me ask a quick question.")
         )));
+    }
+
+    #[test]
+    fn model_picker_guides_to_login_when_unauthenticated_and_widens_discovered_only_to_ready() {
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+
+        let mut st = test_state();
+        for m in &mut st.models {
+            m.auth_ready = false;
+            m.auth_tag = Some("no key".to_owned());
+        }
+        st.apply_tui_event(TuiEvent::OpenModelPicker, 64);
+        let h = desired_viewport_height(&st, 64, 20);
+        let area = Rect::new(0, 0, 64, h);
+        let mut buf = Buffer::empty(area);
+        render_inline_viewport(&st, area, 20, &mut buf);
+        let text: String = buf
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(text.contains("/login"), "{text}");
+
+        // Enter on empty configured list opens /login
+        let act = st.handle_key(key(KeyCode::Enter), 64, 20);
+        assert_eq!(act, vec![TuiAction::OpenAuthForProvider(None)]);
+
+        // Discovered gateway picker Tab widens only to authenticated models
+        st.models = vec![
+            ModelOption {
+                provider_id: "anthropic".to_owned(),
+                model_id: "claude-sonnet-5-6".to_owned(),
+                display_name: "Sonnet".to_owned(),
+                protocol: WireProtocol::AnthropicMessages,
+                context_window: 1_000_000,
+                max_output_tokens: 128_000,
+                supports_thinking: true,
+                input_per_mtok: None,
+                output_per_mtok: None,
+                auth_ready: false,
+                auth_tag: None,
+            },
+            ModelOption {
+                provider_id: "openai".to_owned(),
+                model_id: "gpt-6.3-astra".to_owned(),
+                display_name: "Astra".to_owned(),
+                protocol: WireProtocol::OpenAiResponses,
+                context_window: 1_050_000,
+                max_output_tokens: 128_000,
+                supports_thinking: true,
+                input_per_mtok: None,
+                output_per_mtok: None,
+                auth_ready: true,
+                auth_tag: Some("auth.json".to_owned()),
+            },
+            ModelOption {
+                provider_id: "my-gw".to_owned(),
+                model_id: "qwen3-coder".to_owned(),
+                display_name: "Qwen3".to_owned(),
+                protocol: WireProtocol::OpenAiChat,
+                context_window: 128_000,
+                max_output_tokens: 16_000,
+                supports_thinking: true,
+                input_per_mtok: None,
+                output_per_mtok: None,
+                auth_ready: true,
+                auth_tag: Some("auth.json".to_owned()),
+            },
+        ];
+        let mut mp = ModelPickerState::new(st.models.clone());
+        mp.discovered = Some(("my-gw".to_owned(), ["qwen3-coder".to_owned()].into()));
+        mp.refilter();
+        assert_eq!(mp.picker.filtered.len(), 1);
+        st.overlay = Some(ActiveOverlay::ModelPicker(mp));
+        st.handle_key(key(KeyCode::Tab), 64, 20);
+        let Some(ActiveOverlay::ModelPicker(ref widened)) = st.overlay else {
+            panic!("expected model picker");
+        };
+        assert!(widened.discovered.is_none());
+        assert!(widened.ready_only);
+        assert_eq!(widened.picker.filtered.len(), 2);
+        assert!(
+            widened
+                .picker
+                .filtered
+                .iter()
+                .all(|(i, _)| widened.picker.items[*i].auth_ready)
+        );
+    }
+
+    #[test]
+    fn settings_effort_row_renders_with_per_level_colors() {
+        use medal_core::CacheTtl;
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+
+        let mut st = test_state();
+        let make_snap = |effort: &str| SettingsSnapshot {
+            model_id: "claude-sonnet-5-6".to_owned(),
+            effort: effort.to_owned(),
+            policy_mode: PolicyMode::Standard,
+            cache_ttl: CacheTtl::Standard,
+            sandbox_enabled: true,
+            sandbox_locked: false,
+            read_only: false,
+            load_project_memory: true,
+            show_live_thinking: false,
+            max_tokens: 16_384,
+            max_turn_steps: 32,
+            base_url: None,
+            has_project_config: false,
+            trust_project_config: false,
+            fullscreen: false,
+            mouse_scroll: true,
+            markdown_line_numbers: true,
+            config_path: "~/.medal/config.toml".to_owned(),
+            api_key_summary: "auth.json".to_owned(),
+        };
+
+        let render_effort_cell_fg =
+            |st: &mut TuiState, effort: &str| -> (String, Option<ratatui::style::Color>) {
+                st.apply_tui_event(TuiEvent::OpenSettingsOverlay(make_snap(effort)), 80);
+                // Move selection away from Effort row (row index 2) so selection highlight doesn't override color
+                st.handle_key(key(KeyCode::Down), 80, 24);
+                st.handle_key(key(KeyCode::Down), 80, 24);
+                let h = desired_viewport_height(st, 80, 24);
+                let area = Rect::new(0, 0, 80, h);
+                let mut buf = Buffer::empty(area);
+                render_inline_viewport(st, area, 24, &mut buf);
+                // Row 0=top border, 1=Section, 2=ModelPicker, 3=Effort
+                let row_text: String = (0..80)
+                    .map(|x| buf.cell((x, 3)).unwrap().symbol())
+                    .collect();
+                let byte_idx = row_text.find(effort).expect("effort label missing");
+                let label_col = u16::try_from(row_text[..byte_idx].chars().count()).unwrap();
+                (row_text, buf.cell((label_col, 3)).unwrap().style().fg)
+            };
+
+        let (low_row, low_fg) = render_effort_cell_fg(&mut st, "low");
+        let (xhigh_row, xhigh_fg) = render_effort_cell_fg(&mut st, "xhigh");
+        assert!(low_row.contains("●○○○○ low"), "{low_row}");
+        assert!(xhigh_row.contains("●●●●○ xhigh"), "{xhigh_row}");
+        assert_eq!(low_fg, st.theme.effort_low.fg);
+        assert_eq!(xhigh_fg, st.theme.effort_xhigh.fg);
+        assert_ne!(low_fg, xhigh_fg);
     }
 }

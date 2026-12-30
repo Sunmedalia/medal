@@ -41,8 +41,10 @@
   ╲ ╱  medal  v0.0.3
    ◉   medal · main
 
-  ❯ Message medal…
-  standard  claude-sonnet-5-6                             12% ctx  /help
+  ╭────────────────────────────────────────────────╮
+  │ ❯ Message medal…                               │
+  ╰────────────────────────────────────────────────╯
+  standard  claude-sonnet-5-6  [●○○○  med]  12% ctx  /help
 ```
 
 ---
@@ -114,7 +116,7 @@ cargo run -p medal-cli -- models sync
 | **多协议引擎** | 3 大线协议 + 方言开关 + `models.dev` | `Anthropic`（Adaptive Thinking + `1h` Cache TTL）、`OpenAI Responses`（加密推理态 & 240K 拐点压缩）、`OpenAI Chat`（DeepSeek / OpenRouter / Ollama / vLLM） |
 | **安全沙箱** | 双平台 OS 隔离 + 不可绕过红线 | macOS `Seatbelt` & Linux `bwrap`（`.git` 只读隔离）+ 路径防逃逸 + 分级 `Policy` 链 + 全工作空间 `forbid(unsafe_code)` |
 | **并发工具链** | 强类型 Schema + 因果并发调度 | `TypedTool` + `schemars`；连续只读工具并发，写/Shell 操作串行屏障（`read`/`write`/`edit`/`glob`/`grep`/`shell`/`subagent`） |
-| **富终端体验** | Inline 原生滚动 TUI + 经典 REPL | 流式 Markdown/Diff 刷入原生 Scrollback、多行输入/大段粘贴折叠、`Ctrl+O` 全屏详情、`@path`/`!shell` 与 25 个斜杠命令 |
+| **富终端体验** | Inline 原生滚动 TUI + 经典 REPL | 流式 Markdown/Diff 刷入原生 Scrollback、柔和边框多行输入框/大段粘贴折叠、`/fullscreen` 原地展开与拖拽复制、`@path`/`!shell` 与 32 个内建斜杠命令 |
 
 ---
 
@@ -226,22 +228,24 @@ medal --resume <SESSION_ID_OR_PREFIX> --fork <ENTRY_ID_OR_PREFIX>
 | `Shift+Enter` / `Ctrl+J` / 行尾 `\` | 多行换行输入；大段粘贴自动折叠为 `[Pasted #N · M lines]` 胶囊，提交时无损展开 |
 | `PgUp` / `PgDn` | 在审批卡片（含编辑拒绝理由时）翻页查看完整 Shell 命令/权限、Diff 预览或工具参数 |
 | `Shift+Tab` | 循环切换策略模式（`standard` → `auto-edit` → `plan`）；`--sandbox read-only` 下锁定只读 |
-| `Ctrl+P` / `Ctrl+T` / `Ctrl+O` | 模糊切换模型 / 切换实时 Thinking 预览 / 进入或退出全屏详情查看器（支持 `/` 增量搜索与展开） |
+| `Ctrl+P` / `Ctrl+T` / `Alt+E` | 模糊切换模型 / 切换实时 Thinking 预览 / 在 `/fullscreen` 下用键盘展开或折叠可见条目 |
+| `Ctrl+Shift+C` / `Alt+C` / 鼠标拖拽 | 在 `/fullscreen` 下复制选中文本（或最近回复）；支持双/三击选词选行与滚轮滚动 |
+| `/fullscreen`（`/fs`） | 切换交互式全屏工作区（支持鼠标点击展开工具/思考/Diff 与选区复制，再输入 `/fs` 或通过 `/settings` 切回） |
 | `Esc` / `Esc ×2` | 关闭浮窗或优雅取消运行中 Turn/压缩；空闲时双击 `Esc` 打开 DAG 回退（`/rewind`）选择器 |
 | `Ctrl+R` / `Ctrl+L` / `Ctrl+C ×2` / `Ctrl+D` | 历史反向搜索 / 清屏重绘 / 双击退出 / 空输入退出 |
 | `Tab` | 模糊补全 `/commands`（含别名）、命令参数与 `@path` 工作区文件（自动按 `@"path with spaces"` 加引号） |
 | `@<path>` / `@"path with spaces"` | 经 `WorkspacePathGuard` 校验后附着工作区文件或目录清单（遵循 `.gitignore`，受大小限制） |
 | `!<command>` | 挂起 TUI 并在工作区执行本地 Shell 命令，零 Token 消耗、不污染上下文 |
 
-### 25 个内建斜杠命令 & 自定义命令
+### 32 个内建斜杠命令 & 自定义命令
 
 | 分类 | 命令 |
 | :--- | :--- |
 | **会话与分支** | `/new`（`/clear`）、`/resume`（`/r`）、`/sessions`（`/history`）、`/fork`、`/rewind`（`/undo`）、`/rename`、`/export` |
-| **模型与权限** | `/model`（`/m`）、`/effort`（`/thinking`）、`/mode`、`/plan [off \| <task>]`、`/permissions`（`/perms`） |
-| **上下文与账单** | `/compact [focus]`、`/context`（`/ctx`）、`/cost`（`/usage`）、`/status` |
+| **模型与权限** | `/model`（`/m`）、`/models`、`/login`、`/logout`、`/effort`（`/thinking`）、`/mode`、`/plan [off \| <task>]`、`/permissions`（`/perms`） |
+| **上下文与账单** | `/compact [focus]`、`/context`（`/ctx`）、`/cost`（`/usage`）、`/status`、`/todos` |
 | **研发工作流** | `/diff`、`/review`、`/init`、`/memory [list \| reload]` |
-| **诊断与通用** | `/tools`、`/config`、`/doctor`、`/help [cmd]`（`/?`）、`/exit`（`/quit`、`/q`） |
+| **界面与诊断** | `/tools`、`/settings`、`/fullscreen`（`/fs`）、`/statusbar`、`/config`、`/doctor`、`/help [cmd]`（`/?`）、`/exit`（`/quit`、`/q`） |
 
 ---
 

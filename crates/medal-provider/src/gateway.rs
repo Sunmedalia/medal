@@ -82,6 +82,9 @@ impl ProbeResult {
                         && template.base_url == entry.base_url
                     {
                         entry.protocol = template.protocol;
+                        if entry.env_vars.is_empty() && !template.env_vars.is_empty() {
+                            entry.env_vars.clone_from(&template.env_vars);
+                        }
                     }
                     entry.capabilities.clone_from(&template.capabilities);
                     entry.pricing = template.pricing;

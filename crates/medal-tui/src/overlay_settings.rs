@@ -481,28 +481,55 @@ impl SettingsOverlayState {
         let left_txt = truncate_str_to_width(&format!("  {label}"), left_budget);
         let left_w = display_width(&left_txt);
         let right_budget = inner_w.saturating_sub(left_w).saturating_sub(2);
-        let right_txt = if kind == SettingItemKind::ModelPicker && right_budget >= 2 {
-            format!(
-                "{} ▸",
-                compact_model_display(&self.snapshot.model_id, right_budget.saturating_sub(2))
-            )
+        let (right_spans, right_w) = if kind == SettingItemKind::Effort {
+            let level = crate::status_bar::effort_level_from_str(&self.snapshot.effort);
+            let (icon, meter_style, label_style) = theme.effort_badge(level);
+            let m_st = if is_sel { theme.selection } else { meter_style };
+            let track_st = if is_sel {
+                theme.selection
+            } else {
+                theme.gauge_track
+            };
+            let lbl_st = if is_sel { theme.selection } else { label_style };
+            let full_w = 5usize.saturating_add(1 + display_width(&self.snapshot.effort));
+            if right_budget >= full_w && right_budget >= 12 {
+                let mut rs = Vec::new();
+                if level > 0 {
+                    rs.push(Span::styled("●".repeat(level), m_st));
+                }
+                if level < 5 {
+                    rs.push(Span::styled("○".repeat(5 - level), track_st));
+                }
+                rs.push(Span::styled(format!(" {}", self.snapshot.effort), lbl_st));
+                (rs, full_w)
+            } else {
+                let txt = truncate_str_to_width(
+                    &format!("{icon} {}", self.snapshot.effort),
+                    right_budget,
+                );
+                let w = display_width(&txt);
+                (vec![Span::styled(txt, lbl_st)], w)
+            }
         } else {
-            truncate_str_to_width(&value_display, right_budget)
+            let right_txt = if kind == SettingItemKind::ModelPicker && right_budget >= 2 {
+                format!(
+                    "{} ▸",
+                    compact_model_display(&self.snapshot.model_id, right_budget.saturating_sub(2))
+                )
+            } else {
+                truncate_str_to_width(&value_display, right_budget)
+            };
+            let w = display_width(&right_txt);
+            (vec![Span::styled(right_txt, val_style)], w)
         };
-        let pad_mid = inner_w
-            .saturating_sub(left_w)
-            .saturating_sub(display_width(&right_txt));
+        let pad_mid = inner_w.saturating_sub(left_w).saturating_sub(right_w);
 
-        render_box_row(
-            row_rect,
-            buf,
-            theme.border_focus,
-            vec![
-                Span::styled(left_txt, row_style),
-                Span::styled(" ".repeat(pad_mid), row_style),
-                Span::styled(right_txt.clone(), val_style),
-            ],
-        );
+        let mut row_spans = vec![
+            Span::styled(left_txt, row_style),
+            Span::styled(" ".repeat(pad_mid), row_style),
+        ];
+        row_spans.extend(right_spans);
+        render_box_row(row_rect, buf, theme.border_focus, row_spans);
 
         if let Some((edit_idx, _)) = &self.editing
             && *edit_idx == idx
@@ -510,9 +537,7 @@ impl SettingsOverlayState {
             let cx = row_rect
                 .x
                 .saturating_add(2)
-                .saturating_add(
-                    u16::try_from(left_w + pad_mid + display_width(&right_txt)).unwrap_or(0),
-                )
+                .saturating_add(u16::try_from(left_w + pad_mid + right_w).unwrap_or(0))
                 .min(row_rect.x.saturating_add(row_rect.width.saturating_sub(3)));
             return Some((cx, row_rect.y));
         }

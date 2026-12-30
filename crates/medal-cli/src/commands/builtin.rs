@@ -949,18 +949,49 @@ async fn handle_model_cmd<S: CommandSink>(
             .thinking
             .effort
             .map_or_else(|| "off".to_owned(), |e| e.as_str().to_owned());
+        let active_provider = &ctx.cfg.catalog_entry.provider_id;
+        let auth_status = ctx.cfg.api_key_source.summary();
         ctx.renderer.write_notice(&format!(
-            "active model: {} ({:?}, effort={effort})",
+            "active model: {active_provider}/{} ({:?}, {auth_status}, effort={effort})",
             snap.model, ctx.cfg.catalog_entry.protocol
         ))?;
-        let models = ctx.catalog.list_entries(None);
-        let preview: Vec<String> = models
-            .into_iter()
-            .take(12)
-            .map(|m| format!("{}/{}", m.provider_id, m.model_id))
-            .collect();
-        ctx.renderer
-            .write_plain(&format!("  available: {}", preview.join(", ")))?;
+        if ctx.ready_models.is_empty() {
+            ctx.renderer.write_plain(
+                "  no authenticated models available; set a provider API key or run `/login` in TUI",
+            )?;
+        } else {
+            let active_qualified = format!("{active_provider}/{}", snap.model);
+            let mut prioritized: Vec<&str> = Vec::new();
+            for group in [0u8, 1, 2] {
+                for spec_item in &ctx.ready_models {
+                    let is_active = spec_item == &active_qualified || spec_item == &snap.model;
+                    let is_core = matches!(
+                        spec_item.split_once('/').map_or("", |(p, _)| p),
+                        "anthropic" | "openai" | "deepseek"
+                    );
+                    let bucket = if is_active {
+                        0
+                    } else if is_core {
+                        1
+                    } else {
+                        2
+                    };
+                    if bucket == group && prioritized.len() < 20 {
+                        prioritized.push(spec_item.as_str());
+                    }
+                }
+            }
+            let suffix = if ctx.ready_models.len() > prioritized.len() {
+                format!(
+                    " ... ({} total; run `/models list` to view all)",
+                    ctx.ready_models.len()
+                )
+            } else {
+                String::new()
+            };
+            ctx.renderer
+                .write_plain(&format!("  available: {}{suffix}", prioritized.join(", ")))?;
+        }
         return Ok(CommandAction::Continue);
     };
 

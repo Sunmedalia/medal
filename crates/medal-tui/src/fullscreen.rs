@@ -1,25 +1,88 @@
-//! 交互式全屏工作区（`/fullscreen`）：按条目增量缓存可滚动对话区、原地点击展开、增量流式渲染与统一底部停靠区。
+//! 交互式全屏工作区（`/fullscreen`）：按条目增量缓存可滚动对话区、原地点击展开、拖拽/双三击选区复制与统一底部停靠区。
 
 use std::collections::BTreeSet;
 
+use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
+use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::markdown::{IncrementalMarkdownCache, MarkdownRenderOptions};
 use crate::state::{ScreenMode, TuiState};
 use crate::status_bar::{StatusBarView, desired_status_bar_height, render_status_bar};
 use crate::theme::ThemePalette;
 use crate::transcript::{
-    TranscriptEntry, TranscriptLog, render_entry_compact_with_opts,
-    render_entry_inspector_with_opts,
+    TranscriptEntry, TranscriptLog, render_entry_compact_with_meta,
+    render_entry_inspector_with_meta,
 };
 use crate::widgets::{
     has_active_todos, push_streaming_thinking_lines, push_streaming_tool_call_lines,
     push_streaming_tools_lines, render_active_area, render_status_strip, render_todo_strip,
 };
-use crate::wrap::{truncate_line_to_width, truncate_str_to_width, wrap_line};
+use crate::wrap::{
+    VisualLineMeta, display_width, grapheme_display_width, rewrap_visual_line_with_meta,
+    truncate_line_to_width, truncate_str_to_width, wrap_line_with_meta,
+};
+
+const DOUBLE_CLICK_MS: u64 = 450;
+
+/// `/fullscreen` 对话区中以文档视觉行和显示列定位的文本坐标。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TextPoint {
+    /// 全局视觉行号（从 `0` 开始）。
+    pub row: usize,
+    /// 相对正文区左侧的视觉列号（从 `0` 开始，不含右侧滚动条）。
+    pub col: u16,
+}
+
+/// `/fullscreen` 对话区内的文档锚定文本选区。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextSelection {
+    /// 选区固定锚点。
+    pub anchor: TextPoint,
+    /// 选区活动端。
+    pub head: TextPoint,
+    /// 是否正处于左键按住拖拽中。
+    pub dragging: bool,
+}
+
+impl TextSelection {
+    /// 返回按文档前后顺序归一化后的 `(起点, 终点)`。
+    pub fn normalized(self) -> (TextPoint, TextPoint) {
+        if self.anchor <= self.head {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        }
+    }
+}
+
+/// `/fullscreen` 历史对话区处理鼠标交互后的状态归约结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FullscreenMouseOutcome {
+    /// 无需重绘，也无外部副作用。
+    None,
+    /// 仅需重绘视图（滚动、折叠/展开或清除/扩展选区高亮）。
+    Redraw,
+    /// 点击了正在流式生成的思考标题行，需要切换 `show_live_thinking`。
+    ToggleLiveThinking,
+    /// 完成了文本选中并提取出待写入剪贴板的干净文本。
+    Copied(String),
+}
+
+/// `/fullscreen` 下键盘 `Alt+E` 展开/收起可见条目的归约结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FullscreenExpandOutcome {
+    /// 当前无可用可展开条目。
+    None,
+    /// 切换了一个历史条目或活跃工具进度的展开状态。
+    ToggledEntry,
+    /// 当前焦点位于实时 Thinking 预览，需要翻转 `show_live_thinking`。
+    ToggleLiveThinking,
+}
 
 #[derive(Debug, Clone)]
 struct CachedFsEntry {
@@ -29,6 +92,7 @@ struct CachedFsEntry {
     start_line: usize,
     end_line: usize,
     lines: Vec<Line<'static>>,
+    meta: Vec<VisualLineMeta>,
 }
 
 #[derive(Debug, Clone)]
@@ -44,14 +108,16 @@ struct TranscriptLineCache {
 }
 
 impl TranscriptLineCache {
-    fn line_at(&self, global_row: usize) -> Option<&Line<'static>> {
+    fn line_with_meta(&self, global_row: usize) -> Option<(&Line<'static>, VisualLineMeta)> {
         if global_row >= self.total_lines || self.entries.is_empty() {
             return None;
         }
         let pos = self.entries.partition_point(|e| e.end_line <= global_row);
         let item = self.entries.get(pos)?;
         let rel = global_row.checked_sub(item.start_line)?;
-        item.lines.get(rel)
+        let line = item.lines.get(rel)?;
+        let meta = item.meta.get(rel).copied().unwrap_or_default();
+        Some((line, meta))
     }
 
     fn entry_at_row(&self, global_row: usize) -> Option<&CachedFsEntry> {
@@ -73,7 +139,14 @@ impl TranscriptLineCache {
     }
 }
 
-/// `/fullscreen` 交互式全屏工作区的滚动、原地展开与增量行缓存状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PointerPressState {
+    anchor: TextPoint,
+    dragged: bool,
+    had_selection: bool,
+}
+
+/// `/fullscreen` 交互式全屏工作区的滚动、原地展开、文本选择与增量行缓存状态。
 #[derive(Debug, Clone)]
 pub struct FullscreenState {
     /// 当前对话区顶部滚动偏移（Visual Line 下标）。
@@ -86,13 +159,21 @@ pub struct FullscreenState {
     pub last_pane_height: usize,
     /// 在 `/fullscreen` 对话区中通过鼠标点击原地展开的条目索引集合。
     pub expanded_entries: BTreeSet<usize>,
-    /// 最近一次点击选中的可展开条目索引（供 `Ctrl+O` 直接聚焦承接）。
-    pub selected_entry: Option<usize>,
+    /// 当前文档锚定文本选区（用于高亮显示与剪贴板复制）。
+    pub selection: Option<TextSelection>,
     /// 切换到全屏时刻已经刷入 Inline Scrollback 的条目数（退出回 Inline 时增量补刷）。
     pub(crate) inline_synced_entries: usize,
+    /// 当前流式工具进度行是否展开完整输出。
+    pub live_tools_expanded: bool,
     last_pane_rect: Rect,
     line_cache: Option<TranscriptLineCache>,
     streaming_cache: IncrementalMarkdownCache,
+    last_thinking_lines: Vec<Line<'static>>,
+    last_thinking_meta: Vec<VisualLineMeta>,
+    last_tools_lines: Vec<Line<'static>>,
+    last_tools_meta: Vec<VisualLineMeta>,
+    press: Option<PointerPressState>,
+    last_click: Option<(u64, u16, u16, u8)>,
 }
 
 impl Default for FullscreenState {
@@ -103,11 +184,18 @@ impl Default for FullscreenState {
             last_total_lines: 0,
             last_pane_height: 0,
             expanded_entries: BTreeSet::new(),
-            selected_entry: None,
+            selection: None,
             inline_synced_entries: 0,
+            live_tools_expanded: false,
             last_pane_rect: Rect::ZERO,
             line_cache: None,
             streaming_cache: IncrementalMarkdownCache::default(),
+            last_thinking_lines: Vec::new(),
+            last_thinking_meta: Vec::new(),
+            last_tools_lines: Vec::new(),
+            last_tools_meta: Vec::new(),
+            press: None,
+            last_click: None,
         }
     }
 }
@@ -157,35 +245,339 @@ impl FullscreenState {
         self.scroll = self.last_total_lines.saturating_sub(self.last_pane_height);
     }
 
-    /// 清空已缓存的历史视觉行（例如会话切换或 `/rewind` 后调用）。
+    /// 清空已缓存的历史视觉行与选区（例如会话切换或 `/rewind` 后调用）。
     pub fn invalidate_cache(&mut self) {
+        self.expanded_entries.clear();
+        self.live_tools_expanded = false;
+        self.invalidate_rendered_lines();
+    }
+
+    /// 仅清空已缓存视觉行与选区，保留用户的条目展开状态（供切换行号等渲染偏好时调用）。
+    pub fn invalidate_rendered_lines(&mut self) {
         self.line_cache = None;
         self.streaming_cache.clear();
-        self.expanded_entries.clear();
-        self.selected_entry = None;
+        self.last_thinking_lines.clear();
+        self.last_thinking_meta.clear();
+        self.last_tools_lines.clear();
+        self.last_tools_meta.clear();
+        self.selection = None;
+        self.press = None;
+        self.last_click = None;
     }
 
     pub(crate) fn invalidate_streaming_cache(&mut self) {
         self.streaming_cache.clear();
+        self.last_thinking_lines.clear();
+        self.last_thinking_meta.clear();
+        self.last_tools_lines.clear();
+        self.last_tools_meta.clear();
+        let history_len = self.line_cache.as_ref().map_or(0, |c| c.total_lines);
+        if let Some(sel) = self.selection {
+            let (_, end) = sel.normalized();
+            if end.row >= history_len {
+                self.selection = None;
+                self.press = None;
+            }
+        }
     }
 
-    /// 处理 `/fullscreen` 历史对话区内的鼠标左键点击：命中可展开条目时原地切换展开/折叠。
-    pub fn handle_click(&mut self, col: u16, row: u16, transcript: &TranscriptLog) -> bool {
-        let pane = self.last_pane_rect;
-        if pane.width == 0
-            || pane.height == 0
-            || col < pane.x
-            || col >= pane.x.saturating_add(pane.width)
-            || row < pane.y
-            || row >= pane.y.saturating_add(pane.height)
-        {
-            return false;
+    /// 当前是否存在非空选区高亮。
+    pub const fn has_selection(&self) -> bool {
+        self.selection.is_some()
+    }
+
+    /// 清除当前文本选区高亮，若有清除则返回 `true`。
+    pub fn clear_selection(&mut self) -> bool {
+        self.press = None;
+        self.selection.take().is_some()
+    }
+
+    fn line_with_meta(&self, global_row: usize) -> Option<(&Line<'static>, VisualLineMeta)> {
+        let history_len = self.line_cache.as_ref().map_or(0, |c| c.total_lines);
+        if global_row < history_len {
+            return self
+                .line_cache
+                .as_ref()
+                .and_then(|c| c.line_with_meta(global_row));
         }
-        let global_row = self.scroll.saturating_add(usize::from(row - pane.y));
+        let r1 = global_row - history_len;
+        if let Some(line) = self.last_thinking_lines.get(r1) {
+            let meta = self.last_thinking_meta.get(r1).copied().unwrap_or_default();
+            return Some((line, meta));
+        }
+        let r2 = r1 - self.last_thinking_lines.len();
+        let md_committed = self.streaming_cache.committed_lines();
+        if let Some(line) = md_committed.get(r2) {
+            let meta = self
+                .streaming_cache
+                .committed_meta()
+                .get(r2)
+                .copied()
+                .unwrap_or_default();
+            return Some((line, meta));
+        }
+        let r3 = r2 - md_committed.len();
+        let md_tail = self.streaming_cache.tail_lines();
+        if let Some(line) = md_tail.get(r3) {
+            let meta = self
+                .streaming_cache
+                .tail_meta()
+                .get(r3)
+                .copied()
+                .unwrap_or_default();
+            return Some((line, meta));
+        }
+        let r4 = r3 - md_tail.len();
+        self.last_tools_lines.get(r4).map(|line| {
+            let meta = self.last_tools_meta.get(r4).copied().unwrap_or_default();
+            (line, meta)
+        })
+    }
+
+    /// 按当前文档选区从视觉行缓存中提取干净文本（自动去除装饰槽并还原软折行）。
+    pub fn extract_selected_text(&self, _theme: &ThemePalette) -> Option<String> {
+        let sel = self.selection?;
+        let (start, end) = sel.normalized();
+        if start.row == end.row {
+            let (line, meta) = self.line_with_meta(start.row)?;
+            let slice = extract_line_slice(line, meta, start.col, Some(end.col), false);
+            return (!slice.is_empty()).then_some(slice);
+        }
+
+        let mut out = String::new();
+        let mut prev_soft = false;
+        let mut any_row = false;
+        for row in start.row..=end.row {
+            let Some((line, meta)) = self.line_with_meta(row) else {
+                break;
+            };
+            let col_start = if row == start.row { start.col } else { 0 };
+            let col_end = if row == end.row { Some(end.col) } else { None };
+            let part = extract_line_slice(line, meta, col_start, col_end, row > start.row);
+            if any_row && !prev_soft {
+                out.push('\n');
+            }
+            out.push_str(&part);
+            prev_soft = meta.soft_wrap_next;
+            any_row = true;
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    fn point_for_clamped_pointer(&self, col: u16, row: u16) -> TextPoint {
+        let pane = self.last_pane_rect;
+        let rel_row = if row < pane.y {
+            0
+        } else {
+            usize::from(row - pane.y).min(usize::from(pane.height.saturating_sub(1)))
+        };
+        let global_row = self
+            .scroll
+            .saturating_add(rel_row)
+            .min(self.last_total_lines.saturating_sub(1));
+        let rel_col = if col < pane.x {
+            0
+        } else {
+            col.saturating_sub(pane.x).min(pane.width.saturating_sub(1))
+        };
+        TextPoint {
+            row: global_row,
+            col: rel_col,
+        }
+    }
+
+    /// 处理 `/fullscreen` 历史对话区内的鼠标事件（滚轮、拖拽选区自动滚动、双/三击选词选行、原地点击展开）。
+    pub fn handle_mouse(
+        &mut self,
+        mouse: MouseEvent,
+        transcript: &TranscriptLog,
+        theme: &ThemePalette,
+        elapsed_ms: u64,
+    ) -> FullscreenMouseOutcome {
+        match mouse.kind {
+            MouseEventKind::ScrollUp => self.handle_wheel_scroll(mouse, true),
+            MouseEventKind::ScrollDown => self.handle_wheel_scroll(mouse, false),
+            MouseEventKind::Down(MouseButton::Left) => self.handle_left_down(mouse),
+            MouseEventKind::Drag(MouseButton::Left) => self.handle_left_drag(mouse),
+            MouseEventKind::Up(MouseButton::Left) => {
+                self.handle_left_up(mouse, transcript, theme, elapsed_ms)
+            }
+            _ => FullscreenMouseOutcome::None,
+        }
+    }
+
+    fn handle_wheel_scroll(&mut self, mouse: MouseEvent, up: bool) -> FullscreenMouseOutcome {
+        self.last_click = None;
+        if up {
+            self.scroll_up(3);
+        } else {
+            self.scroll_down(3);
+        }
+        let pane = self.last_pane_rect;
+        if let Some(sel) = &mut self.selection
+            && sel.dragging
+            && pane.width > 0
+            && pane.height > 0
+            && self.last_total_lines > 0
+        {
+            sel.head = TextPoint {
+                row: self
+                    .scroll
+                    .saturating_add(
+                        usize::from(mouse.row.saturating_sub(pane.y))
+                            .min(usize::from(pane.height.saturating_sub(1))),
+                    )
+                    .min(self.last_total_lines.saturating_sub(1)),
+                col: mouse
+                    .column
+                    .saturating_sub(pane.x)
+                    .min(pane.width.saturating_sub(1)),
+            };
+        }
+        FullscreenMouseOutcome::Redraw
+    }
+
+    fn handle_left_down(&mut self, mouse: MouseEvent) -> FullscreenMouseOutcome {
+        let pane = self.last_pane_rect;
+        let in_pane = pane.width > 0
+            && pane.height > 0
+            && mouse.column >= pane.x
+            && mouse.column < pane.x.saturating_add(pane.width)
+            && mouse.row >= pane.y
+            && mouse.row < pane.y.saturating_add(pane.height);
+        if !in_pane || self.last_total_lines == 0 {
+            return if self.clear_selection() {
+                FullscreenMouseOutcome::Redraw
+            } else {
+                FullscreenMouseOutcome::None
+            };
+        }
+        let pt = self.point_for_clamped_pointer(mouse.column, mouse.row);
+        let had_selection = self.selection.take().is_some();
+        self.press = Some(PointerPressState {
+            anchor: pt,
+            dragged: false,
+            had_selection,
+        });
+        if had_selection {
+            FullscreenMouseOutcome::Redraw
+        } else {
+            FullscreenMouseOutcome::None
+        }
+    }
+
+    fn handle_left_drag(&mut self, mouse: MouseEvent) -> FullscreenMouseOutcome {
+        let Some(mut press) = self.press else {
+            return FullscreenMouseOutcome::None;
+        };
+        let pane = self.last_pane_rect;
+        if pane.width == 0 || pane.height == 0 || self.last_total_lines == 0 {
+            return FullscreenMouseOutcome::None;
+        }
+        let head = if mouse.row < pane.y {
+            self.scroll_up(1);
+            TextPoint {
+                row: self.scroll.min(self.last_total_lines.saturating_sub(1)),
+                col: 0,
+            }
+        } else if mouse.row >= pane.y.saturating_add(pane.height) {
+            self.scroll_down(1);
+            let bottom_row = self
+                .scroll
+                .saturating_add(usize::from(pane.height.saturating_sub(1)))
+                .min(self.last_total_lines.saturating_sub(1));
+            TextPoint {
+                row: bottom_row,
+                col: pane.width.saturating_sub(1),
+            }
+        } else {
+            self.point_for_clamped_pointer(mouse.column, mouse.row)
+        };
+        if !press.dragged && head == press.anchor {
+            return FullscreenMouseOutcome::None;
+        }
+        self.follow_tail = false;
+        press.dragged = true;
+        self.press = Some(press);
+        self.selection = Some(TextSelection {
+            anchor: press.anchor,
+            head,
+            dragging: true,
+        });
+        FullscreenMouseOutcome::Redraw
+    }
+
+    fn handle_left_up(
+        &mut self,
+        mouse: MouseEvent,
+        transcript: &TranscriptLog,
+        theme: &ThemePalette,
+        elapsed_ms: u64,
+    ) -> FullscreenMouseOutcome {
+        let Some(press) = self.press.take() else {
+            return FullscreenMouseOutcome::None;
+        };
+        if press.dragged {
+            self.last_click = None;
+            if let Some(sel) = &mut self.selection {
+                sel.dragging = false;
+            }
+            if let Some(text) = self.extract_selected_text(theme) {
+                return FullscreenMouseOutcome::Copied(text);
+            }
+            self.selection = None;
+            return FullscreenMouseOutcome::Redraw;
+        }
+        let pt = press.anchor;
+        let had_prev_sel = press.had_selection;
+
+        let click_count = if let Some((prev_ms, prev_col, prev_row, prev_count)) = self.last_click
+            && elapsed_ms.saturating_sub(prev_ms) <= DOUBLE_CLICK_MS
+            && prev_row == mouse.row
+            && prev_col.abs_diff(mouse.column) <= if prev_count >= 2 { 2 } else { 1 }
+        {
+            (prev_count % 3) + 1
+        } else {
+            1
+        };
+        self.last_click = Some((elapsed_ms, mouse.column, mouse.row, click_count));
+
+        if click_count >= 2 {
+            return self.try_multi_click_select(pt, click_count, theme);
+        }
+
+        // 已有选区时单击仅负责取消选中，避免误折叠下方的工具/思考卡片
+        if had_prev_sel {
+            return FullscreenMouseOutcome::None;
+        }
+
+        let history_len = self.line_cache.as_ref().map_or(0, |c| c.total_lines);
+        let thinking_end = history_len.saturating_add(self.last_thinking_lines.len());
+        if pt.row >= history_len && pt.row < thinking_end {
+            self.last_click = None;
+            self.selection = None;
+            self.follow_tail = false;
+            return FullscreenMouseOutcome::ToggleLiveThinking;
+        }
+        let md_len = self
+            .streaming_cache
+            .committed_lines()
+            .len()
+            .saturating_add(self.streaming_cache.tail_lines().len());
+        let tools_start = thinking_end.saturating_add(md_len);
+        let tools_end = tools_start.saturating_add(self.last_tools_lines.len());
+        if pt.row >= tools_start && pt.row < tools_end {
+            self.last_click = None;
+            self.selection = None;
+            self.follow_tail = false;
+            self.live_tools_expanded = !self.live_tools_expanded;
+            return FullscreenMouseOutcome::Redraw;
+        }
+
         let hit = self
             .line_cache
             .as_ref()
-            .and_then(|c| c.entry_at_row(global_row))
+            .and_then(|c| c.entry_at_row(pt.row))
             .map(|e| (e.entry_idx, e.expandable));
         if let Some((entry_idx, expandable)) = hit
             && expandable
@@ -194,14 +586,124 @@ impl FullscreenState {
                 .get(entry_idx)
                 .is_some_and(TranscriptEntry::is_expandable)
         {
+            self.last_click = None;
+            self.selection = None;
             self.follow_tail = false;
-            self.selected_entry = Some(entry_idx);
             if !self.expanded_entries.remove(&entry_idx) {
                 self.expanded_entries.insert(entry_idx);
             }
-            return true;
+            return FullscreenMouseOutcome::Redraw;
         }
-        false
+        FullscreenMouseOutcome::None
+    }
+
+    /// 键盘 `Alt+E` 切换当前视口内最接近底部的可展开条目（无历史可展开条目时检查实时工具/思考或最新可展开条目）。
+    pub fn toggle_visible_expandable(
+        &mut self,
+        transcript: &TranscriptLog,
+    ) -> FullscreenExpandOutcome {
+        let view_start = self.scroll;
+        let view_end = view_start.saturating_add(self.last_pane_height.max(1));
+        if let Some(cache) = &self.line_cache
+            && let Some(entry_idx) = cache
+                .entries
+                .iter()
+                .rev()
+                .find(|e| {
+                    e.expandable
+                        && e.end_line > view_start
+                        && e.start_line < view_end
+                        && transcript
+                            .entries()
+                            .get(e.entry_idx)
+                            .is_some_and(TranscriptEntry::is_expandable)
+                })
+                .map(|e| e.entry_idx)
+        {
+            self.clear_selection();
+            self.last_click = None;
+            self.follow_tail = false;
+            if !self.expanded_entries.remove(&entry_idx) {
+                self.expanded_entries.insert(entry_idx);
+            }
+            return FullscreenExpandOutcome::ToggledEntry;
+        }
+
+        let history_len = self.line_cache.as_ref().map_or(0, |c| c.total_lines);
+        let thinking_end = history_len.saturating_add(self.last_thinking_lines.len());
+        let md_len = self
+            .streaming_cache
+            .committed_lines()
+            .len()
+            .saturating_add(self.streaming_cache.tail_lines().len());
+        let tools_start = thinking_end.saturating_add(md_len);
+        let tools_end = tools_start.saturating_add(self.last_tools_lines.len());
+        if !self.last_tools_lines.is_empty() && tools_end > view_start && tools_start < view_end {
+            self.clear_selection();
+            self.last_click = None;
+            self.follow_tail = false;
+            self.live_tools_expanded = !self.live_tools_expanded;
+            return FullscreenExpandOutcome::ToggledEntry;
+        }
+        if !self.last_thinking_lines.is_empty()
+            && thinking_end > view_start
+            && history_len < view_end
+        {
+            self.clear_selection();
+            self.last_click = None;
+            self.follow_tail = false;
+            return FullscreenExpandOutcome::ToggleLiveThinking;
+        }
+
+        if let Some(entry_idx) = transcript
+            .entries()
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, e)| e.is_expandable())
+            .map(|(idx, _)| idx)
+        {
+            self.clear_selection();
+            self.last_click = None;
+            self.follow_tail = false;
+            if !self.expanded_entries.remove(&entry_idx) {
+                self.expanded_entries.insert(entry_idx);
+            }
+            return FullscreenExpandOutcome::ToggledEntry;
+        }
+        FullscreenExpandOutcome::None
+    }
+
+    fn try_multi_click_select(
+        &mut self,
+        pt: TextPoint,
+        click_count: u8,
+        theme: &ThemePalette,
+    ) -> FullscreenMouseOutcome {
+        let Some((line, meta)) = self.line_with_meta(pt.row) else {
+            return FullscreenMouseOutcome::None;
+        };
+        let bounds = if click_count == 2 {
+            word_bounds_at(line, pt.col, meta)
+        } else {
+            line_bounds(line, meta)
+        };
+        let Some((lo, hi)) = bounds else {
+            return FullscreenMouseOutcome::None;
+        };
+        self.selection = Some(TextSelection {
+            anchor: TextPoint {
+                row: pt.row,
+                col: lo,
+            },
+            head: TextPoint {
+                row: pt.row,
+                col: hi,
+            },
+            dragging: false,
+        });
+        self.extract_selected_text(theme)
+            .map_or(FullscreenMouseOutcome::None, FullscreenMouseOutcome::Copied)
     }
 
     fn sync_finalized_cache(
@@ -227,6 +729,16 @@ impl FullscreenState {
             show_line_numbers: markdown_line_numbers,
         };
         if !compatible {
+            let structural_change = self.line_cache.as_ref().is_some_and(|c| {
+                c.transcript_revision != rev
+                    || c.width != body_w
+                    || c.show_live_thinking != show_live_thinking
+                    || c.markdown_line_numbers != markdown_line_numbers
+                    || state_entries.len() < c.entry_count
+            });
+            if structural_change {
+                self.clear_selection();
+            }
             let mut entries = Vec::with_capacity(state_entries.len());
             let mut cursor = 0usize;
             for (idx, entry) in state_entries.iter().enumerate() {
@@ -258,54 +770,90 @@ impl FullscreenState {
         }
 
         let expanded = &self.expanded_entries;
-        if let Some(cache) = &mut self.line_cache {
-            let mut dirty_offsets = false;
-            for item in &mut cache.entries {
-                let want_exp = expanded.contains(&item.entry_idx);
-                if item.expandable
-                    && item.expanded != want_exp
-                    && let Some(entry) = state_entries.get(item.entry_idx)
-                {
-                    let rebuilt = build_fs_entry(
-                        item.entry_idx,
-                        entry,
-                        body_w,
-                        theme,
-                        show_live_thinking,
-                        want_exp,
-                        md_opts,
-                        0,
-                    );
-                    item.expanded = want_exp;
-                    item.lines = rebuilt.lines;
-                    dirty_offsets = true;
-                }
-            }
-            if cache.entry_count < state_entries.len() {
-                let mut cursor = cache.total_lines;
-                for (idx, entry) in state_entries.iter().enumerate().skip(cache.entry_count) {
-                    let is_exp = expanded.contains(&idx);
-                    let item = build_fs_entry(
-                        idx,
-                        entry,
-                        body_w,
-                        theme,
-                        show_live_thinking,
-                        is_exp,
-                        md_opts,
-                        cursor,
-                    );
-                    cursor = item.end_line;
-                    cache.entries.push(item);
-                }
-                cache.entry_count = state_entries.len();
-                cache.total_lines = cursor;
-            }
-            if dirty_offsets {
-                cache.rebuild_offsets();
-            }
+        let clear_sel = if let Some(cache) = &mut self.line_cache {
+            sync_cached_entries_incremental(
+                cache,
+                state_entries,
+                expanded,
+                body_w,
+                theme,
+                show_live_thinking,
+                md_opts,
+                self.selection,
+            )
+        } else {
+            false
+        };
+        if clear_sel {
+            self.clear_selection();
         }
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal incremental cache synchronization helper"
+)]
+fn sync_cached_entries_incremental(
+    cache: &mut TranscriptLineCache,
+    state_entries: &[TranscriptEntry],
+    expanded: &BTreeSet<usize>,
+    body_w: u16,
+    theme: &ThemePalette,
+    show_live_thinking: bool,
+    md_opts: MarkdownRenderOptions,
+    selection: Option<TextSelection>,
+) -> bool {
+    let old_total = cache.total_lines;
+    let mut dirty_offsets = false;
+    for item in &mut cache.entries {
+        let want_exp = expanded.contains(&item.entry_idx);
+        if item.expandable
+            && item.expanded != want_exp
+            && let Some(entry) = state_entries.get(item.entry_idx)
+        {
+            let rebuilt = build_fs_entry(
+                item.entry_idx,
+                entry,
+                body_w,
+                theme,
+                show_live_thinking,
+                want_exp,
+                md_opts,
+                0,
+            );
+            item.expanded = want_exp;
+            item.lines = rebuilt.lines;
+            item.meta = rebuilt.meta;
+            dirty_offsets = true;
+        }
+    }
+    let appended = cache.entry_count < state_entries.len();
+    if appended {
+        let mut cursor = cache.total_lines;
+        for (idx, entry) in state_entries.iter().enumerate().skip(cache.entry_count) {
+            let is_exp = expanded.contains(&idx);
+            let item = build_fs_entry(
+                idx,
+                entry,
+                body_w,
+                theme,
+                show_live_thinking,
+                is_exp,
+                md_opts,
+                cursor,
+            );
+            cursor = item.end_line;
+            cache.entries.push(item);
+        }
+        cache.entry_count = state_entries.len();
+        cache.total_lines = cursor;
+    }
+    if dirty_offsets {
+        cache.rebuild_offsets();
+        return true;
+    }
+    appended && selection.is_some_and(|s| s.normalized().1.row >= old_total)
 }
 
 #[expect(
@@ -326,18 +874,22 @@ fn build_fs_entry(
     let raw_lines = if matches!(entry, TranscriptEntry::Thinking { .. }) {
         let effective_show = show_live_thinking ^ toggled;
         if toggled {
-            render_entry_inspector_with_opts(entry, body_w, theme, effective_show, md_opts)
+            render_entry_inspector_with_meta(entry, body_w, theme, effective_show, md_opts)
         } else {
-            render_entry_compact_with_opts(entry, body_w, theme, effective_show, md_opts)
+            render_entry_compact_with_meta(entry, body_w, theme, effective_show, md_opts)
         }
     } else if toggled {
-        render_entry_inspector_with_opts(entry, body_w, theme, true, md_opts)
+        render_entry_inspector_with_meta(entry, body_w, theme, true, md_opts)
     } else {
-        render_entry_compact_with_opts(entry, body_w, theme, show_live_thinking, md_opts)
+        render_entry_compact_with_meta(entry, body_w, theme, show_live_thinking, md_opts)
     };
     let mut lines = Vec::new();
-    for raw in raw_lines {
-        lines.extend(wrap_line(&raw, body_w, None, None));
+    let mut meta = Vec::new();
+    for (raw, m) in raw_lines {
+        for (wline, wm) in rewrap_visual_line_with_meta(raw, m, body_w) {
+            lines.push(wline);
+            meta.push(wm);
+        }
     }
     let end_line = start_line.saturating_add(lines.len());
     CachedFsEntry {
@@ -347,6 +899,7 @@ fn build_fs_entry(
         start_line,
         end_line,
         lines,
+        meta,
     }
 }
 
@@ -398,7 +951,10 @@ pub fn render_fullscreen_workspace(
         )
     } else {
         let cmax = (max_active_h / 2).clamp(3, 8).min(max_active_h);
-        let comp_h = state.composer.desired_height(area.width, cmax);
+        let comp_h = state
+            .composer
+            .desired_height(area.width, cmax)
+            .min(max_active_h);
         let pop_max = max_active_h.saturating_sub(comp_h);
         let raw_pop = state.autocomplete.desired_height().min(pop_max);
         let pop_h = if raw_pop >= 3 { raw_pop } else { 0 };
@@ -440,6 +996,56 @@ pub fn render_fullscreen_workspace(
     cursor
 }
 
+fn sync_live_streaming_caches(state: &mut TuiState, body_w: u16, md_opts: MarkdownRenderOptions) {
+    let mut thinking_wrapped = Vec::new();
+    let mut thinking_meta = Vec::new();
+    {
+        let mut raw = Vec::new();
+        push_streaming_thinking_lines(state, &mut raw);
+        for line in raw {
+            let gutter_w = line
+                .spans
+                .first()
+                .filter(|s| s.content.as_ref() == "  │ ")
+                .map_or(0, |s| display_width(s.content.as_ref()));
+            let seed_meta = VisualLineMeta {
+                soft_wrap_next: false,
+                gutter_spans: usize::from(gutter_w > 0),
+                gutter_width: gutter_w,
+            };
+            for (wl, wm) in rewrap_visual_line_with_meta(line, seed_meta, body_w) {
+                thinking_wrapped.push(wl);
+                thinking_meta.push(wm);
+            }
+        }
+    }
+
+    let mut tools_wrapped = Vec::new();
+    let mut tools_meta = Vec::new();
+    {
+        let mut raw = Vec::new();
+        push_streaming_tool_call_lines(state, &mut raw);
+        push_streaming_tools_lines(state, &mut raw);
+        for line in raw {
+            for (wl, wm) in wrap_line_with_meta(&line, body_w, None, None, false) {
+                tools_wrapped.push(wl);
+                tools_meta.push(wm);
+            }
+        }
+    }
+
+    state.fullscreen.last_thinking_lines = thinking_wrapped;
+    state.fullscreen.last_thinking_meta = thinking_meta;
+    state.fullscreen.last_tools_lines = tools_wrapped;
+    state.fullscreen.last_tools_meta = tools_meta;
+    state.fullscreen.streaming_cache.sync(
+        state.turn.markdown.full_markdown(),
+        body_w,
+        &state.theme,
+        md_opts,
+    );
+}
+
 fn render_history_pane(state: &mut TuiState, area: Rect, pane_h: u16, buf: &mut Buffer) {
     let has_sb = area.width > 12;
     let body_w = if has_sb {
@@ -454,31 +1060,7 @@ fn render_history_pane(state: &mut TuiState, area: Rect, pane_h: u16, buf: &mut 
         show_line_numbers: line_nums,
     };
 
-    let mut thinking_wrapped = Vec::new();
-    {
-        let mut raw = Vec::new();
-        push_streaming_thinking_lines(state, &mut raw);
-        for line in raw {
-            thinking_wrapped.extend(wrap_line(&line, body_w, None, None));
-        }
-    }
-
-    let mut tools_wrapped = Vec::new();
-    {
-        let mut raw = Vec::new();
-        push_streaming_tool_call_lines(state, &mut raw);
-        push_streaming_tools_lines(state, &mut raw);
-        for line in raw {
-            tools_wrapped.extend(wrap_line(&line, body_w, None, None));
-        }
-    }
-
-    state.fullscreen.streaming_cache.sync(
-        state.turn.markdown.full_markdown(),
-        body_w,
-        &state.theme,
-        md_opts,
-    );
+    sync_live_streaming_caches(state, body_w, md_opts);
     state.fullscreen.sync_finalized_cache(
         &state.transcript,
         body_w,
@@ -499,10 +1081,10 @@ fn render_history_pane(state: &mut TuiState, area: Rect, pane_h: u16, buf: &mut 
     let md_committed = state.fullscreen.streaming_cache.committed_lines();
     let md_tail = state.fullscreen.streaming_cache.tail_lines();
     let total_rows = history_len
-        .saturating_add(thinking_wrapped.len())
+        .saturating_add(state.fullscreen.last_thinking_lines.len())
         .saturating_add(md_committed.len())
         .saturating_add(md_tail.len())
-        .saturating_add(tools_wrapped.len());
+        .saturating_add(state.fullscreen.last_tools_lines.len());
     let max_scroll = total_rows.saturating_sub(pane_rows);
     let scroll = if follow_tail {
         max_scroll
@@ -513,24 +1095,20 @@ fn render_history_pane(state: &mut TuiState, area: Rect, pane_h: u16, buf: &mut 
     state.fullscreen.last_pane_rect = Rect::new(area.x, area.y, body_w, pane_h);
 
     if pane_h > 0 {
-        let history_cache = state.fullscreen.line_cache.as_ref();
+        let selection = state.fullscreen.selection;
         render_transcript_pane_indexed(
             total_rows,
             |global_row| {
-                lookup_fullscreen_row(
-                    global_row,
-                    history_cache,
-                    history_len,
-                    &thinking_wrapped,
-                    md_committed,
-                    md_tail,
-                    &tools_wrapped,
-                )
+                state
+                    .fullscreen
+                    .line_with_meta(global_row)
+                    .map(|(line, _)| line)
             },
             scroll,
             body_w,
             pane_rect,
             has_sb,
+            selection,
             &state.theme,
             buf,
         );
@@ -539,33 +1117,6 @@ fn render_history_pane(state: &mut TuiState, area: Rect, pane_h: u16, buf: &mut 
     state.fullscreen.last_pane_height = pane_rows;
     state.fullscreen.scroll = scroll;
     state.fullscreen.follow_tail = scroll == max_scroll;
-}
-
-fn lookup_fullscreen_row<'a>(
-    global_row: usize,
-    history: Option<&'a TranscriptLineCache>,
-    history_len: usize,
-    thinking: &'a [Line<'static>],
-    md_committed: &'a [Line<'static>],
-    md_tail: &'a [Line<'static>],
-    tools: &'a [Line<'static>],
-) -> Option<&'a Line<'static>> {
-    if global_row < history_len {
-        return history.and_then(|c| c.line_at(global_row));
-    }
-    let r1 = global_row - history_len;
-    if r1 < thinking.len() {
-        return thinking.get(r1);
-    }
-    let r2 = r1 - thinking.len();
-    if r2 < md_committed.len() {
-        return md_committed.get(r2);
-    }
-    let r3 = r2 - md_committed.len();
-    if r3 < md_tail.len() {
-        return md_tail.get(r3);
-    }
-    tools.get(r3 - md_tail.len())
 }
 
 pub(crate) fn status_bar_view_from_state(state: &TuiState) -> StatusBarView<'_> {
@@ -600,17 +1151,36 @@ fn render_transcript_pane_indexed<'a>(
     body_w: u16,
     pane_rect: Rect,
     has_scrollbar: bool,
+    selection: Option<TextSelection>,
     theme: &ThemePalette,
     buf: &mut Buffer,
 ) {
     let pane_rows = usize::from(pane_rect.height);
     let max_scroll = total_rows.saturating_sub(pane_rows);
+    let norm_sel = selection.map(TextSelection::normalized);
     for row in 0..pane_rows {
-        let Some(line) = lookup(scroll.saturating_add(row)) else {
+        let global_row = scroll.saturating_add(row);
+        let Some(line) = lookup(global_row) else {
             break;
         };
         let y = pane_rect.y.saturating_add(u16::try_from(row).unwrap_or(0));
         truncate_line_to_width(line, body_w).render(Rect::new(pane_rect.x, y, body_w, 1), buf);
+        if let Some((sel_start, sel_end)) = norm_sel
+            && global_row >= sel_start.row
+            && global_row <= sel_end.row
+            && body_w > 0
+        {
+            apply_selection_highlight(
+                line,
+                global_row,
+                sel_start,
+                sel_end,
+                pane_rect.x,
+                y,
+                body_w,
+                buf,
+            );
+        }
     }
 
     if has_scrollbar && pane_rows > 0 && total_rows > pane_rows {
@@ -639,6 +1209,210 @@ fn render_transcript_pane_indexed<'a>(
     }
 }
 
+#[expect(clippy::too_many_arguments, reason = "internal selection highlighter")]
+fn apply_selection_highlight(
+    line: &Line<'_>,
+    global_row: usize,
+    sel_start: TextPoint,
+    sel_end: TextPoint,
+    pane_x: u16,
+    y: u16,
+    body_w: u16,
+    buf: &mut Buffer,
+) {
+    let max_col = body_w.saturating_sub(1);
+    let line_w = line
+        .spans
+        .iter()
+        .map(|s| display_width(s.content.as_ref()))
+        .sum::<usize>()
+        .min(usize::from(body_w));
+    let line_last_col = u16::try_from(line_w.saturating_sub(1)).unwrap_or(0);
+
+    let (vis_lo, vis_hi) = if sel_start.row == sel_end.row {
+        (sel_start.col.min(max_col), sel_end.col.min(max_col))
+    } else if global_row == sel_start.row {
+        let hi = line_last_col.max(sel_start.col).min(max_col);
+        (sel_start.col.min(max_col), hi)
+    } else if global_row < sel_end.row {
+        (0, line_last_col.min(max_col))
+    } else {
+        (0, sel_end.col.min(max_col))
+    };
+
+    let mut lo = vis_lo.min(vis_hi);
+    let mut hi = vis_lo.max(vis_hi).min(max_col);
+    if lo > 0
+        && buf
+            .cell((pane_x.saturating_add(lo - 1), y))
+            .is_some_and(|c| display_width(c.symbol()) > 1)
+    {
+        lo -= 1;
+    }
+    if hi < max_col
+        && buf
+            .cell((pane_x.saturating_add(hi), y))
+            .is_some_and(|c| display_width(c.symbol()) > 1)
+    {
+        hi += 1;
+    }
+    for col in lo..=hi {
+        if let Some(cell) = buf.cell_mut((pane_x.saturating_add(col), y)) {
+            let st = cell.style().add_modifier(Modifier::REVERSED);
+            cell.set_style(st);
+        }
+    }
+}
+
+fn extract_line_slice(
+    line: &Line<'_>,
+    meta: VisualLineMeta,
+    col_start: u16,
+    col_end_inclusive: Option<u16>,
+    force_skip_gutter: bool,
+) -> String {
+    let c_lo = usize::from(col_start);
+    let c_hi = col_end_inclusive.map(usize::from);
+    if force_skip_gutter && meta.gutter_spans > 0 && c_hi.is_some_and(|e| e < meta.gutter_width) {
+        return String::new();
+    }
+    let skip_gutter = meta.gutter_spans > 0
+        && c_lo < meta.gutter_width
+        && (force_skip_gutter || c_hi.is_none_or(|end| end >= meta.gutter_width));
+
+    let start_span = if skip_gutter {
+        meta.gutter_spans.min(line.spans.len())
+    } else {
+        0
+    };
+    let mut cur_col = if skip_gutter { meta.gutter_width } else { 0 };
+    let total_w: usize = line
+        .spans
+        .iter()
+        .map(|s| display_width(s.content.as_ref()))
+        .sum();
+
+    let mut out = String::new();
+    let mut prev_included = false;
+    for span in line.spans.iter().skip(start_span) {
+        for g in span.content.graphemes(true) {
+            let w = grapheme_display_width(g);
+            if w == 0 {
+                if prev_included {
+                    out.push_str(g);
+                }
+                continue;
+            }
+            let ch_start = cur_col;
+            let ch_end = cur_col.saturating_add(w);
+            cur_col = ch_end;
+            let overlap = ch_end > c_lo && c_hi.is_none_or(|end| ch_start <= end);
+            if overlap {
+                out.push_str(g);
+                prev_included = true;
+            } else {
+                prev_included = false;
+            }
+        }
+    }
+
+    if !meta.soft_wrap_next && c_hi.is_none_or(|end| end.saturating_add(1) >= total_w) {
+        let trimmed_len = out.trim_end_matches(' ').len();
+        out.truncate(trimmed_len);
+    }
+    out
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WordCharClass {
+    Space,
+    WordOrPath,
+    Punct,
+}
+
+fn classify_word_grapheme(g: &str) -> WordCharClass {
+    if g.chars().all(char::is_whitespace) {
+        WordCharClass::Space
+    } else if g
+        .chars()
+        .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | '~' | '@' | ':'))
+    {
+        WordCharClass::WordOrPath
+    } else {
+        WordCharClass::Punct
+    }
+}
+
+fn indexed_body_graphemes<'a>(
+    line: &'a Line<'a>,
+    meta: VisualLineMeta,
+) -> Vec<(&'a str, usize, usize)> {
+    let mut cur_col = meta.gutter_width;
+    let mut out = Vec::new();
+    for span in line.spans.iter().skip(meta.gutter_spans) {
+        for g in span.content.graphemes(true) {
+            let w = grapheme_display_width(g);
+            if w == 0 {
+                continue;
+            }
+            let start = cur_col;
+            let end = cur_col.saturating_add(w);
+            cur_col = end;
+            out.push((g, start, end));
+        }
+    }
+    out
+}
+
+fn word_bounds_at(line: &Line<'_>, col: u16, meta: VisualLineMeta) -> Option<(u16, u16)> {
+    let graphemes = indexed_body_graphemes(line, meta);
+    let c = usize::from(col);
+    let hit = graphemes
+        .iter()
+        .position(|(_, start, end)| c >= *start && c < *end)?;
+    let cls = classify_word_grapheme(graphemes[hit].0);
+    if cls == WordCharClass::Space {
+        return None;
+    }
+
+    let mut lo = hit;
+    while lo > 0 && classify_word_grapheme(graphemes[lo - 1].0) == cls {
+        lo -= 1;
+    }
+    let mut hi = hit;
+    while hi + 1 < graphemes.len() && classify_word_grapheme(graphemes[hi + 1].0) == cls {
+        hi += 1;
+    }
+    if cls == WordCharClass::WordOrPath {
+        while lo < hi && graphemes[lo].0 == ":" && graphemes.get(lo + 1).is_some_and(|n| n.0 != ":")
+        {
+            lo += 1;
+        }
+        while hi > lo
+            && matches!(graphemes[hi].0, "." | ":")
+            && graphemes[hi - 1].0 != graphemes[hi].0
+        {
+            hi -= 1;
+        }
+    }
+    Some((
+        u16::try_from(graphemes[lo].1).ok()?,
+        u16::try_from(graphemes[hi].2.saturating_sub(1)).ok()?,
+    ))
+}
+
+fn line_bounds(line: &Line<'_>, meta: VisualLineMeta) -> Option<(u16, u16)> {
+    let graphemes = indexed_body_graphemes(line, meta);
+    let first = graphemes.first()?;
+    let last_idx = graphemes
+        .iter()
+        .rposition(|(g, _, _)| !g.chars().all(char::is_whitespace))?;
+    Some((
+        u16::try_from(first.1).ok()?,
+        u16::try_from(graphemes[last_idx].2.saturating_sub(1)).ok()?,
+    ))
+}
+
 #[cfg(test)]
 fn render_transcript_pane(
     (history, tail): (&[Line<'static>], &[Line<'static>]),
@@ -663,6 +1437,7 @@ fn render_transcript_pane(
         body_w,
         pane_rect,
         has_scrollbar,
+        None,
         theme,
         buf,
     );
@@ -958,11 +1733,34 @@ mod tests {
         assert!(!bottom_row.contains("/help"), "{bottom_row}");
     }
 
+    fn send_click(st: &mut TuiState, col: u16, row: u16, w: u16, h: u16) -> (bool, Vec<TuiAction>) {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        let (c1, _) = st.handle_mouse_with_actions(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: col,
+                row,
+                modifiers: KeyModifiers::NONE,
+            },
+            w,
+            h,
+        );
+        let (c2, acts) = st.handle_mouse_with_actions(
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: col,
+                row,
+                modifiers: KeyModifiers::NONE,
+            },
+            w,
+            h,
+        );
+        (c1 || c2, acts)
+    }
+
     #[test]
-    fn fullscreen_click_toggles_expandable_entry_in_place_and_hands_focus_to_ctrl_o() {
-        use crossterm::event::{
-            KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
-        };
+    fn fullscreen_click_toggles_expandable_entry_without_ctrl_o() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         use serde_json::json;
 
         let mut st = fullscreen_test_state(false);
@@ -980,24 +1778,12 @@ mod tests {
         let area = Rect::new(0, 0, 80, 20);
         let mut buf = Buffer::empty(area);
         render_fullscreen_workspace(&mut st, area, &mut buf);
-        let before = buf_text(&buf, area);
-        assert!(!before.contains("l8-expanded-tail"), "{before}");
+        assert!(!buf_text(&buf, area).contains("l8-expanded-tail"));
 
-        // 找到工具卡片行并模拟左键点击原地展开
         let tool_row = (0..12u16)
             .find(|&y| buf_text(&buf, Rect::new(0, y, 80, 1)).contains("Bash(echo hi)"))
             .expect("tool row in fullscreen pane");
-        assert!(st.handle_mouse(
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: 6,
-                row: tool_row,
-                modifiers: KeyModifiers::NONE,
-            },
-            80,
-            20,
-        ));
-        assert_eq!(st.fullscreen.selected_entry, Some(1));
+        assert!(send_click(&mut st, 6, tool_row, 80, 20).0);
         assert!(st.fullscreen.expanded_entries.contains(&1));
 
         let mut expanded_buf = Buffer::empty(area);
@@ -1006,18 +1792,21 @@ mod tests {
         assert!(after.contains("--full-clicked-arg"), "{after}");
         assert!(after.contains("l8-expanded-tail"), "{after}");
 
-        // 此时按 Ctrl+O 会直接承接选中条目 #1 并只展开它
-        st.handle_key(
-            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
-            80,
-            20,
+        // Ctrl+O 不再打开任何 Alt-Screen 检查器，继续留在 /fullscreen
+        assert_eq!(
+            st.handle_key(
+                KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+                80,
+                20,
+            ),
+            [] as [crate::state::TuiAction; 0]
         );
-        assert!(st.is_fullscreen_transcript());
-        assert_eq!(st.viewer.focused_entry, 1);
-        assert!(st.viewer.expanded.contains(&1));
+        assert!(st.is_fullscreen());
+    }
 
-        // 退出回 fullscreen，验证 show_live_thinking=true 时点击 Thinking 条目能原地收起且暂停 follow_tail
-        st.handle_key(key(KeyCode::Esc), 80, 20);
+    #[test]
+    fn fullscreen_live_and_completed_thinking_click_toggles() {
+        let mut st = fullscreen_test_state(false);
         st.show_live_thinking = true;
         st.fullscreen.follow_tail = true;
         st.transcript.push(TranscriptEntry::Thinking {
@@ -1025,28 +1814,545 @@ mod tests {
             duration_ms: 800,
             line_count: 1,
         });
+
+        let area = Rect::new(0, 0, 80, 20);
         let mut t_buf = Buffer::empty(area);
         render_fullscreen_workspace(&mut st, area, &mut t_buf);
-        let before_t = buf_text(&t_buf, area);
-        assert!(before_t.contains("deep thought detail line"), "{before_t}");
-        let think_row = (0..15u16)
+        assert!(buf_text(&t_buf, area).contains("deep thought detail line"));
+        let think_row = (0..16u16)
             .find(|&y| buf_text(&t_buf, Rect::new(0, y, 80, 1)).contains("Thought for"))
             .expect("thinking row");
-        assert!(st.handle_mouse(
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: 6,
-                row: think_row,
-                modifiers: KeyModifiers::NONE,
-            },
-            80,
-            20,
-        ));
+        assert!(send_click(&mut st, 6, think_row, 80, 20).0);
         assert!(!st.fullscreen.follow_tail);
         let mut t_collapsed = Buffer::empty(area);
         render_fullscreen_workspace(&mut st, area, &mut t_collapsed);
-        let after_t = buf_text(&t_collapsed, area);
-        assert!(!after_t.contains("deep thought detail line"), "{after_t}");
+        assert!(!buf_text(&t_collapsed, area).contains("deep thought detail line"));
+
+        // 流式进行中的 Thinking 也可直接点击展开/收起
+        st.advance_clock(600);
+        st.show_live_thinking = false;
+        let tid = TurnId::new();
+        st.apply_agent_event(AgentEvent::TurnStarted { turn_id: tid }, 80);
+        st.apply_agent_event(
+            AgentEvent::ModelThinkingDelta {
+                turn_id: tid,
+                delta: "streaming live thought".to_owned(),
+            },
+            80,
+        );
+        let mut live_buf = Buffer::empty(area);
+        render_fullscreen_workspace(&mut st, area, &mut live_buf);
+        let live_think_row = (0..16u16)
+            .find(|&y| buf_text(&live_buf, Rect::new(0, y, 80, 1)).contains("▸ Thinking"))
+            .expect("live thinking row");
+        assert!(send_click(&mut st, 4, live_think_row, 80, 20).0);
+        assert!(st.show_live_thinking);
+    }
+
+    #[test]
+    fn fullscreen_drag_select_copies_clean_text_strips_code_gutter_and_handles_cjk() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::style::Modifier;
+
+        let mut st = fullscreen_test_state(true);
+        st.transcript.push(TranscriptEntry::AssistantMarkdown {
+            markdown: "你好世界 hello\n```rust\nlet x = 1;\nlet y = 2;\n```".to_owned(),
+        });
+
+        let area = Rect::new(0, 0, 80, 20);
+        let mut buf = Buffer::empty(area);
+        render_fullscreen_workspace(&mut st, area, &mut buf);
+
+        let greet_row = (0..16u16)
+            .find(|&y| buf_text(&buf, Rect::new(0, y, 80, 1)).contains("hello"))
+            .expect("greeting row");
+        let code_y_row = (0..16u16)
+            .find(|&y| buf_text(&buf, Rect::new(0, y, 80, 1)).contains("let y = 2;"))
+            .expect("code line 2 row");
+
+        // 从中文第 2 汉字半格开始，拖拽到代码块第 2 行末尾（跨普通文本 + CJK + 带行号代码块）
+        let (c1, _) = st.handle_mouse_with_actions(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 2,
+                row: greet_row,
+                modifiers: crossterm::event::KeyModifiers::NONE,
+            },
+            80,
+            20,
+        );
+        assert!(!c1);
+        let (c2, a2) = st.handle_mouse_with_actions(
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: 25,
+                row: code_y_row,
+                modifiers: crossterm::event::KeyModifiers::NONE,
+            },
+            80,
+            20,
+        );
+        assert!(c2);
+        assert_eq!(a2, [] as [crate::state::TuiAction; 0]);
+
+        // 验证渲染层对选区（含双宽汉字）施加 REVERSED 高亮
+        let mut hl_buf = Buffer::empty(area);
+        render_fullscreen_workspace(&mut st, area, &mut hl_buf);
+        assert!(
+            hl_buf
+                .cell((2, greet_row))
+                .unwrap()
+                .style()
+                .add_modifier
+                .contains(Modifier::REVERSED)
+        );
+        assert!(
+            hl_buf
+                .cell((3, greet_row))
+                .unwrap()
+                .style()
+                .add_modifier
+                .contains(Modifier::REVERSED)
+        );
+
+        let (c3, acts) = st.handle_mouse_with_actions(
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 25,
+                row: code_y_row,
+                modifiers: crossterm::event::KeyModifiers::NONE,
+            },
+            80,
+            20,
+        );
+        assert!(c3);
+        let Some(TuiAction::CopyToClipboard(copied)) = acts.first() else {
+            panic!("expected CopyToClipboard, got {acts:?}");
+        };
+        assert!(copied.contains("好世界 hello"), "{copied:?}");
+        assert!(copied.contains("let x = 1;"), "{copied:?}");
+        assert!(copied.contains("let y = 2;"), "{copied:?}");
+        assert!(!copied.contains("│   1 │"), "gutter leaked: {copied:?}");
+        assert!(!copied.contains("│   2 │"), "gutter leaked: {copied:?}");
+
+        // 输入区顶部边框右侧展示轻量复制回执并在约 2s 后自动消失
+        let mut toast_buf = Buffer::empty(area);
+        render_fullscreen_workspace(&mut st, area, &mut toast_buf);
+        let toast_text = buf_text(&toast_buf, area);
+        assert!(toast_text.contains("✓ Copied"), "{toast_text}");
+        assert!(st.advance_clock(2_500));
+        assert!(st.active_copy_notice().is_none());
+    }
+
+    #[test]
+    fn fullscreen_double_and_triple_click_select_paths_and_lines() {
+        use serde_json::json;
+
+        let mut st = fullscreen_test_state(true);
+        st.transcript.push(TranscriptEntry::AssistantMarkdown {
+            markdown: "Check `crates/medal-tui/src/fullscreen.rs` please.\n\nSecond line content."
+                .to_owned(),
+        });
+        st.transcript.push(TranscriptEntry::ToolExecution {
+            call_id: "c_sel".to_owned(),
+            tool_name: "shell_exec".to_owned(),
+            header_summary: "Bash(echo guard)".to_owned(),
+            input: Some(json!({"command": "echo guard-expanded"})),
+            output_preview: "ok".to_owned(),
+            full_output: None,
+            is_error: false,
+            duration_ms: 50,
+        });
+
+        let area = Rect::new(0, 0, 80, 14);
+        let mut buf = Buffer::empty(area);
+        render_fullscreen_workspace(&mut st, area, &mut buf);
+
+        let path_row = (0..10u16)
+            .find(|&y| buf_text(&buf, Rect::new(0, y, 80, 1)).contains("fullscreen.rs"))
+            .expect("path row");
+        let row_str = buf_text(&buf, Rect::new(0, path_row, 80, 1));
+        let path_col = u16::try_from(row_str.find("fullscreen.rs").unwrap()).unwrap();
+
+        // 双击文件路径 -> 复制完整路径
+        st.advance_clock(160);
+        assert_eq!(
+            send_click(&mut st, path_col, path_row, 80, 14).1,
+            [] as [crate::state::TuiAction; 0]
+        );
+        st.advance_clock(160);
+        let dbl = send_click(&mut st, path_col, path_row, 80, 14).1;
+        assert_eq!(
+            dbl,
+            vec![TuiAction::CopyToClipboard(
+                "crates/medal-tui/src/fullscreen.rs".to_owned()
+            )]
+        );
+
+        // 存在选区时，点击下方可展开 Tool 卡片仅取消选中，不误触展开
+        let tool_row = (0..10u16)
+            .find(|&y| buf_text(&buf, Rect::new(0, y, 80, 1)).contains("Bash(echo guard)"))
+            .expect("tool row");
+        st.advance_clock(600);
+        assert_eq!(
+            send_click(&mut st, 6, tool_row, 80, 14).1,
+            [] as [crate::state::TuiAction; 0]
+        );
+        assert!(!st.fullscreen.has_selection());
+        assert!(!st.fullscreen.expanded_entries.contains(&2));
+
+        // 三击整行复制
+        st.advance_clock(600);
+        send_click(&mut st, path_col, path_row, 80, 14);
+        st.advance_clock(160);
+        send_click(&mut st, path_col, path_row, 80, 14);
+        st.advance_clock(160);
+        let triple = send_click(&mut st, path_col, path_row, 80, 14).1;
+        assert_eq!(
+            triple,
+            vec![TuiAction::CopyToClipboard(
+                "Check crates/medal-tui/src/fullscreen.rs please.".to_owned()
+            )]
+        );
+        assert!(st.fullscreen.has_selection());
+    }
+
+    #[test]
+    fn fullscreen_keyboard_copy_esc_and_drag_autoscroll() {
+        use crossterm::event::{
+            KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        };
+
+        let mut st = fullscreen_test_state(true);
+        st.transcript.push(TranscriptEntry::AssistantMarkdown {
+            markdown: "Check `crates/medal-tui/src/fullscreen.rs` please.\n\nSecond line content."
+                .to_owned(),
+        });
+
+        let area = Rect::new(0, 0, 80, 14);
+        let mut buf = Buffer::empty(area);
+        render_fullscreen_workspace(&mut st, area, &mut buf);
+
+        let path_row = (0..10u16)
+            .find(|&y| buf_text(&buf, Rect::new(0, y, 80, 1)).contains("fullscreen.rs"))
+            .expect("path row");
+        let row_str = buf_text(&buf, Rect::new(0, path_row, 80, 1));
+        let path_col = u16::try_from(row_str.find("fullscreen.rs").unwrap()).unwrap();
+
+        // 有选区时 Esc 仅取消选区、不进入 rewind 双击确认
+        st.advance_clock(160);
+        send_click(&mut st, path_col, path_row, 80, 14);
+        st.advance_clock(160);
+        send_click(&mut st, path_col, path_row, 80, 14);
+        assert!(st.fullscreen.has_selection());
+        assert_eq!(
+            st.handle_key(key(KeyCode::Esc), 80, 14),
+            [] as [crate::state::TuiAction; 0]
+        );
+        assert!(!st.fullscreen.has_selection());
+        assert!(!st.esc_armed());
+
+        // 选中后按 Ctrl+C 直接复制并清掉选区（且不触发退出双按）
+        st.advance_clock(600);
+        send_click(&mut st, path_col, path_row, 80, 14);
+        st.advance_clock(160);
+        send_click(&mut st, path_col, path_row, 80, 14);
+        let ctrl_c = st.handle_key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            80,
+            14,
+        );
+        assert_eq!(
+            ctrl_c,
+            vec![TuiAction::CopyToClipboard(
+                "crates/medal-tui/src/fullscreen.rs".to_owned()
+            )]
+        );
+        assert!(!st.fullscreen.has_selection());
+        assert!(!st.ctrl_c_armed());
+
+        // 无选区时按 Alt+C 复制最后一条助手回复
+        let alt_c = st.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT), 80, 14);
+        assert_eq!(
+            alt_c,
+            vec![TuiAction::CopyToClipboard(
+                "Check `crates/medal-tui/src/fullscreen.rs` please.\n\nSecond line content."
+                    .to_owned()
+            )]
+        );
+
+        // 长历史中向上滚后拖到底部以下可自动向下滚动扩展选区
+        for idx in 0..20 {
+            st.transcript.push(TranscriptEntry::Notice {
+                text: format!("scroll line {idx}"),
+                is_error: false,
+            });
+        }
+        let mut long_buf = Buffer::empty(area);
+        render_fullscreen_workspace(&mut st, area, &mut long_buf);
+        st.fullscreen.jump_top();
+        render_fullscreen_workspace(&mut st, area, &mut long_buf);
+        let start_scroll = st.fullscreen.scroll;
+        st.handle_mouse_with_actions(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 2,
+                row: 3,
+                modifiers: KeyModifiers::NONE,
+            },
+            80,
+            14,
+        );
+        st.handle_mouse_with_actions(
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: 10,
+                row: 12,
+                modifiers: KeyModifiers::NONE,
+            },
+            80,
+            14,
+        );
+        assert!(st.fullscreen.scroll > start_scroll);
+    }
+
+    #[test]
+    fn fullscreen_gutter_table_and_softwrap_extraction_work() {
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+
+        let mut st = fullscreen_test_state(true);
+        st.transcript.push(TranscriptEntry::AssistantMarkdown {
+            markdown: "```rust\nlet bar = \"│\";\nlet next = 1;\n```\n\n| A | B |\n| --- | --- |\n| left | right |\n\nalpha bravo charlie delta echo foxtrot".to_owned(),
+        });
+        let area = Rect::new(0, 0, 26, 20);
+        let mut buf = Buffer::empty(area);
+        render_fullscreen_workspace(&mut st, area, &mut buf);
+
+        let rows: Vec<String> = (0..20)
+            .map(|r| {
+                (0..26)
+                    .map(|c| buf.cell((c, r)).unwrap().symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        let code1 = rows
+            .iter()
+            .position(|r| r.contains("let bar"))
+            .expect("code line 1");
+        let code2 = code1 + 1;
+
+        st.fullscreen.selection = Some(TextSelection {
+            anchor: TextPoint {
+                row: st.fullscreen.scroll + code1,
+                col: 1,
+            },
+            head: TextPoint {
+                row: st.fullscreen.scroll + code2,
+                col: 2,
+            },
+            dragging: false,
+        });
+        let multi = st.fullscreen.extract_selected_text(&st.theme).unwrap();
+        assert!(multi.contains("let bar = \"│\";"), "{multi:?}");
+        assert!(!multi.contains("│   2"), "leaked gutter: {multi:?}");
+
+        let tbl_row = rows
+            .iter()
+            .position(|r| r.contains("left"))
+            .expect("table row");
+        st.fullscreen.selection = Some(TextSelection {
+            anchor: TextPoint {
+                row: st.fullscreen.scroll + tbl_row,
+                col: 0,
+            },
+            head: TextPoint {
+                row: st.fullscreen.scroll + tbl_row,
+                col: 20,
+            },
+            dragging: false,
+        });
+        let tbl = st.fullscreen.extract_selected_text(&st.theme).unwrap();
+        assert!(tbl.starts_with('│'), "{tbl:?}");
+
+        let prose_r1 = rows
+            .iter()
+            .position(|r| r.contains("alpha bravo"))
+            .expect("prose row 1");
+        st.fullscreen.selection = Some(TextSelection {
+            anchor: TextPoint {
+                row: st.fullscreen.scroll + prose_r1,
+                col: 0,
+            },
+            head: TextPoint {
+                row: st.fullscreen.scroll + prose_r1 + 1,
+                col: 10,
+            },
+            dragging: false,
+        });
+        let prose = st.fullscreen.extract_selected_text(&st.theme).unwrap();
+        assert!(prose.contains(' '), "missing soft-wrap space: {prose:?}");
+        assert!(!prose.contains('\n'), "expected soft unwrap: {prose:?}");
+    }
+
+    #[test]
+    fn fullscreen_zwj_word_bounds_ctrl_c_and_singular_toast_work() {
+        use crate::wrap::display_width;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+
+        let mut st = fullscreen_test_state(true);
+        st.transcript.push(TranscriptEntry::AssistantMarkdown {
+            markdown: "👨‍👩‍👧 family .. std::vec::Vec".to_owned(),
+        });
+        let area = Rect::new(0, 0, 40, 14);
+        let mut buf = Buffer::empty(area);
+        render_fullscreen_workspace(&mut st, area, &mut buf);
+
+        let rows: Vec<String> = (0..14)
+            .map(|r| {
+                (0..40)
+                    .map(|c| buf.cell((c, r)).unwrap().symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        let fam_row = rows
+            .iter()
+            .position(|r| r.contains("family"))
+            .expect("family row");
+        st.fullscreen.selection = Some(TextSelection {
+            anchor: TextPoint {
+                row: st.fullscreen.scroll + fam_row,
+                col: 0,
+            },
+            head: TextPoint {
+                row: st.fullscreen.scroll + fam_row,
+                col: 8,
+            },
+            dragging: false,
+        });
+        let fam_acts = st.handle_key(
+            KeyEvent::new(KeyCode::Char('C'), KeyModifiers::CONTROL),
+            40,
+            14,
+        );
+        assert_eq!(
+            fam_acts,
+            vec![TuiAction::CopyToClipboard("👨‍👩‍👧 family".to_owned())]
+        );
+
+        let (line, meta) = st
+            .fullscreen
+            .line_with_meta(st.fullscreen.scroll + fam_row)
+            .unwrap();
+        let dots_byte = rows[fam_row].find("..").unwrap();
+        let dots_col = u16::try_from(display_width(&rows[fam_row][..dots_byte])).unwrap();
+        let (d_lo, d_hi) = word_bounds_at(line, dots_col, meta).unwrap();
+        assert_eq!(
+            extract_line_slice(line, meta, d_lo, Some(d_hi), false),
+            ".."
+        );
+        let scoped_byte = rows[fam_row].find("std::vec").unwrap();
+        let scoped_col = u16::try_from(display_width(&rows[fam_row][..scoped_byte])).unwrap();
+        let (s_lo, s_hi) = word_bounds_at(line, scoped_col, meta).unwrap();
+        assert_eq!(
+            extract_line_slice(line, meta, s_lo, Some(s_hi), false),
+            "std::vec::Vec"
+        );
+        let singular = st.trigger_copy("one\n".to_owned());
+        assert_eq!(
+            singular,
+            vec![TuiAction::CopyToClipboard("one\n".to_owned())]
+        );
+        assert_eq!(st.active_copy_notice(), Some("Copied 1 line"));
+    }
+
+    #[test]
+    fn fullscreen_expand_click_wheel_drift_and_shortcut_guards() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+        use serde_json::json;
+
+        let mut st = fullscreen_test_state(true);
+        st.transcript.push(TranscriptEntry::ToolExecution {
+            call_id: "c_exp".to_owned(),
+            tool_name: "shell_exec".to_owned(),
+            header_summary: "Bash(seq 1 10)".to_owned(),
+            input: Some(json!({"command": "seq 1 10"})),
+            output_preview: "ok".to_owned(),
+            full_output: Some("l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8".to_owned()),
+            is_error: false,
+            duration_ms: 50,
+        });
+        let area = Rect::new(0, 0, 80, 18);
+        let mut buf = Buffer::empty(area);
+        render_fullscreen_workspace(&mut st, area, &mut buf);
+        let tool_row = (0..18)
+            .find(|&r| {
+                (0..80)
+                    .map(|c| buf.cell((c, r)).unwrap().symbol())
+                    .collect::<String>()
+                    .contains("Bash(seq 1 10)")
+            })
+            .expect("tool row");
+
+        assert!(send_click(&mut st, 4, tool_row, 80, 18).0);
+        assert!(st.fullscreen.expanded_entries.contains(&1));
+        st.advance_clock(160);
+        assert!(send_click(&mut st, 4, tool_row, 80, 18).0);
+        assert!(!st.fullscreen.expanded_entries.contains(&1));
+        assert!(!st.fullscreen.has_selection());
+
+        st.advance_clock(160);
+        send_click(&mut st, 4, tool_row, 80, 18);
+        st.handle_mouse_with_actions(
+            MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 4,
+                row: tool_row,
+                modifiers: KeyModifiers::NONE,
+            },
+            80,
+            18,
+        );
+        st.advance_clock(80);
+        let (_, acts_after_wheel) = send_click(&mut st, 4, tool_row, 80, 18);
+        assert_eq!(acts_after_wheel, Vec::new());
+
+        st.fullscreen.expanded_entries.clear();
+        st.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::ALT), 80, 18);
+        assert!(st.fullscreen.expanded_entries.contains(&1));
+        st.apply_tui_event(
+            crate::state::TuiEvent::MarkdownLineNumbersUpdated(false),
+            80,
+        );
+        assert!(st.fullscreen.expanded_entries.contains(&1));
+
+        for action_clear in [0u8, 1, 2, 3] {
+            st.fullscreen.selection = Some(TextSelection {
+                anchor: TextPoint { row: 0, col: 0 },
+                head: TextPoint { row: 0, col: 3 },
+                dragging: false,
+            });
+            match action_clear {
+                0 => {
+                    st.handle_key(
+                        KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
+                        80,
+                        18,
+                    );
+                }
+                1 => st.handle_paste("abc"),
+                2 => st.apply_tui_event(crate::state::TuiEvent::OpenHelp, 80),
+                _ => {
+                    st.overlay = None;
+                    st.apply_tui_event(crate::state::TuiEvent::MouseScrollUpdated(false), 80);
+                }
+            }
+            assert!(!st.fullscreen.has_selection(), "case {action_clear}");
+        }
     }
 
     fn key(code: crossterm::event::KeyCode) -> crossterm::event::KeyEvent {

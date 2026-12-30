@@ -144,7 +144,7 @@ pub enum EntryPayload {
     },
     /// 只追加粘性微压缩水位：投影时将截至 `covers_up_to` 的大型旧工具输出折叠为轻量占位符。
     ///
-    /// 原始 `ToolResults` 节点在 DAG 中完整保留，不影响 `/rewind`、`Ctrl+O` 展开或审计回放。
+    /// 原始 `ToolResults` 节点在 DAG 中完整保留，不影响 `/rewind`、`/fullscreen` 展开或审计回放。
     ToolResultsPruned {
         /// 折叠覆盖到的最新历史节点 ID。
         covers_up_to: EntryId,
