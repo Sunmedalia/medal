@@ -1242,6 +1242,7 @@ dependencies = [
  "medal-store",
  "medal-tools",
  "medal-tui",
+ "ratatui",
  "reqwest",
  "ring",
  "rustyline",
