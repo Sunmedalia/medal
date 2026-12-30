@@ -50,3 +50,60 @@ pub fn format_policy_mode(mode: PolicyMode) -> &'static str {
         "custom"
     }
 }
+
+use crate::error::AppError;
+use medal_core::ReasoningEffort;
+/// 解析策略模式字符串（同时兼容短横线与下划线写法）。
+pub fn parse_policy_mode(raw: &str) -> Result<PolicyMode, AppError> {
+    match raw.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+        "standard" | "default" => Ok(PolicyMode::Standard),
+        "plan" | "readonly" | "read-only" => Ok(PolicyMode::Plan),
+        "auto-edit" | "autoedit" | "accept-edits" => Ok(PolicyMode::AutoEdit),
+        "bypass-approvals" | "bypass" => Ok(PolicyMode::BypassApprovals),
+        "dangerously-bypass-all" | "dangerously" | "yolo" => Ok(PolicyMode::DangerouslyBypassAll),
+        other => Err(AppError::Parse(format!(
+            "unknown policy mode '{other}'; expected standard, plan, auto-edit, bypass-approvals, or dangerously-bypass-all"
+        ))),
+    }
+}
+
+/// 解析推理深度档位字符串。
+pub fn parse_effort(raw: &str) -> Result<ReasoningEffort, AppError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "low" => Ok(ReasoningEffort::Low),
+        "medium" | "med" => Ok(ReasoningEffort::Medium),
+        "high" => Ok(ReasoningEffort::High),
+        "xhigh" | "x-high" => Ok(ReasoningEffort::XHigh),
+        "max" => Ok(ReasoningEffort::Max),
+        other => Err(AppError::Parse(format!(
+            "unknown reasoning effort '{other}'; expected low, medium, high, xhigh, or max"
+        ))),
+    }
+}
+
+/// 解析思考档位或关闭指令（供 `/effort` 与配置复用）。
+pub fn parse_thinking_spec(raw: &str) -> Result<ThinkingConfig, AppError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" | "disabled" | "none" => Ok(ThinkingConfig::disabled()),
+        other => Ok(ThinkingConfig::adaptive(parse_effort(other)?)),
+    }
+}
+
+/// 显式档位优先。首次启动和热切换共享同一套模型默认值。
+pub fn model_thinking(
+    model: &str,
+    supported: bool,
+    effort: Option<ReasoningEffort>,
+) -> ThinkingConfig {
+    if let Some(level) = effort {
+        return ThinkingConfig::adaptive(level);
+    }
+    if !supported {
+        return ThinkingConfig::disabled();
+    }
+    ThinkingConfig::adaptive(if model == "claude-opus-5-6" {
+        ReasoningEffort::High
+    } else {
+        ReasoningEffort::Medium
+    })
+}

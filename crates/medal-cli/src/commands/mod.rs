@@ -405,66 +405,23 @@ fn resolve_custom_command_action<S: CommandSink>(
     policy_mode: PolicyMode,
     renderer: &mut S,
 ) -> Result<CommandAction, CliError> {
-    let mut temp_mode: Option<PolicyMode> = None;
-    let mut temp_thinking: Option<ThinkingConfig> = None;
-    let trusted = cmd.scope == CustomCommandScope::User || cfg.trust_project_config;
-
-    if let Some(raw_mode) = &cmd.mode {
-        if trusted {
-            let parsed = crate::config::parse_policy_mode(raw_mode)?;
-            if parsed != policy_mode {
-                temp_mode = Some(parsed);
-            }
-        } else {
-            renderer.write_notice(&format!(
-                "ignoring mode '{raw_mode}' in untrusted project command '/{}' (pass --trust-project-config to enable)",
-                cmd.name
-            ))?;
-        }
-    }
-
-    if let Some(raw_effort) = &cmd.effort {
-        if trusted {
-            let parsed = crate::config::parse_thinking_spec(raw_effort)?;
-            if parsed != cfg.thinking || cmd.model.is_some() {
-                temp_thinking = Some(parsed);
-            }
-        } else {
-            tracing::warn!(
-                command = %cmd.name,
-                effort = %raw_effort,
-                "ignoring effort override in untrusted project custom command"
-            );
-            renderer.write_notice(&format!(
-                "ignoring effort '{raw_effort}' in untrusted project command '/{}' (pass --trust-project-config to enable)",
-                cmd.name
-            ))?;
-        }
-    }
-
-    if let Some(raw_model) = &cmd.model
-        && !trusted
-    {
-        renderer.write_notice(&format!(
-            "ignoring model override '{raw_model}' in untrusted project command '/{}'",
-            cmd.name
-        ))?;
-    }
-
-    let mut prompt = expand_command_template(&cmd.body, args);
-    let expanded =
-        crate::input::expand_at_mentions(if trusted { &prompt } else { args }, &cfg.workspace_root);
-    if trusted {
-        prompt = expanded.final_prompt;
-    } else if let Some(appendix) = expanded.final_prompt.strip_prefix(args.trim_end()) {
-        prompt.push_str(appendix);
+    let plan = medal_app::custom::plan_command(
+        cmd,
+        args,
+        cfg.trust_project_config,
+        policy_mode,
+        &cfg.thinking,
+        |text| crate::input::expand_at_mentions(text, &cfg.workspace_root).final_prompt,
+    )?;
+    for notice in plan.notices {
+        renderer.write_notice(&notice)?;
     }
     Ok(CommandAction::SubmitPrompt {
-        prompt,
+        prompt: plan.prompt,
         label: Some(format!("/{}", cmd.name)),
-        temporary_mode: temp_mode,
-        temporary_thinking: temp_thinking,
-        temporary_model: cmd.model.clone().filter(|_| trusted),
+        temporary_mode: plan.mode,
+        temporary_thinking: plan.thinking,
+        temporary_model: plan.model,
     })
 }
 

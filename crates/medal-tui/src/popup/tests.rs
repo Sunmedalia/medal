@@ -4,7 +4,7 @@ use super::overlay_picker::picker_height;
 use super::*;
 use crate::theme::ThemePalette;
 use crate::wrap::display_width;
-use medal_protocol::{CapabilityKind, ToolCallId, TurnId};
+use medal_protocol::{CapabilityKind, ToolCallId, TurnId, WireProtocol};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 

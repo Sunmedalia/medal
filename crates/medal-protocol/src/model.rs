@@ -52,3 +52,30 @@ impl ModelPricing {
         input_cost + output_cost + cache_read_cost + cache_write_cost
     }
 }
+
+/// 模型目录候选项（供 `Ctrl+P` / `/model` 选择器使用）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelOption {
+    /// 提供商标识。
+    pub provider_id: String,
+    /// 模型 ID。
+    pub model_id: String,
+    /// 展示名。
+    pub display_name: String,
+    /// 线协议。
+    pub protocol: WireProtocol,
+    /// 上下文窗口长度。
+    pub context_window: u64,
+    /// 最大输出长度。
+    pub max_output_tokens: u64,
+    /// 是否支持思考。
+    pub supports_thinking: bool,
+    /// 输入单价（$/1M tokens）。
+    pub input_per_mtok: Option<f64>,
+    /// 输出单价（$/1M tokens）。
+    pub output_per_mtok: Option<f64>,
+    /// 当前是否已有可用凭据（或免密本地网关）。
+    pub auth_ready: bool,
+    /// 凭据来源标签（如 `"auth.json"` / `"env"` / `"no key"`）。
+    pub auth_tag: Option<String>,
+}

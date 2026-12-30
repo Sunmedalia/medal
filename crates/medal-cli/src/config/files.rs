@@ -1,0 +1,218 @@
+//! TOML parsing, trust verification and comment-preserving edits.
+use super::{
+    CliError, FileConfig, TuiFileConfig, default_trusted_projects_path, detect_unknown_config_keys,
+    is_project_config_trusted_at, record_project_config_trust_at,
+};
+use std::io::ErrorKind;
+use std::path::Path;
+use tempfile::NamedTempFile;
+fn parse_toml_str(path: &Path, raw: &str) -> Result<FileConfig, CliError> {
+    let mut parsed: FileConfig = toml::from_str(raw)
+        .map_err(|err| CliError::Parse(format!("failed to parse '{}': {err}", path.display())))?;
+    let warnings = detect_unknown_config_keys(raw, &path.display().to_string());
+    for warn in &warnings {
+        tracing::warn!("{warn}");
+    }
+    parsed.unknown_key_warnings = warnings;
+    Ok(parsed)
+}
+
+/// 从磁盘读取并解析 TOML 配置文件；当文件不存在时返回 `Ok(None)`，并检测未知配置键。
+pub fn load_toml_file(path: &Path) -> Result<Option<FileConfig>, CliError> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(CliError::Io(err)),
+    };
+    parse_toml_str(path, &raw).map(Some)
+}
+
+/// 宽松读取并解析 TOML 配置文件（供交互式 TUI 启动时收集坏配置供 `/doctor` 修复），同时检测未知键。
+pub fn load_toml_file_lenient(path: &Path) -> (Option<FileConfig>, Option<String>) {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == ErrorKind::NotFound => return (None, None),
+        Err(err) => {
+            return (
+                None,
+                Some(format!("failed to read '{}': {err}", path.display())),
+            );
+        }
+    };
+    match toml::from_str::<FileConfig>(&raw) {
+        Ok(mut parsed) => {
+            let warnings = detect_unknown_config_keys(&raw, &path.display().to_string());
+            for warn in &warnings {
+                tracing::warn!("{warn}");
+            }
+            parsed.unknown_key_warnings = warnings;
+            (Some(parsed), None)
+        }
+        Err(err) => (
+            None,
+            Some(format!("failed to parse '{}': {err}", path.display())),
+        ),
+    }
+}
+
+/// 结合持久化 SHA-256 信任存储加载工作区 `.medal.toml`：
+/// - `explicit_trust == true`（`--trust-project-config`）时加载 `.medal.toml`，并在 `persist_trust`
+///   允许时将摘要写入 `<medal_home>/trusted_projects.json`；
+/// - `explicit_trust == false` 时，仅当 `.medal.toml` 内容 SHA-256 与持久化记录一致才信任加载；
+///   任何内容变更都会使既有信任立即失效。
+pub fn load_project_config_with_trust(
+    workspace_root: &Path,
+    medal_home: &Path,
+    explicit_trust: bool,
+    persist_trust: bool,
+) -> Result<(Option<FileConfig>, bool), CliError> {
+    let proj_path = workspace_root.join(".medal.toml");
+    let raw_bytes = match std::fs::read(&proj_path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok((None, explicit_trust)),
+        Err(err) => return Err(CliError::Io(err)),
+    };
+
+    let trust_store_path = medal_home
+        .is_absolute()
+        .then(|| default_trusted_projects_path(medal_home));
+
+    if explicit_trust {
+        let raw_str = std::str::from_utf8(&raw_bytes).map_err(|err| {
+            CliError::Parse(format!(
+                "failed to read '{}' as UTF-8: {err}",
+                proj_path.display()
+            ))
+        })?;
+        let parsed = parse_toml_str(&proj_path, raw_str)?;
+        if persist_trust
+            && let Some(ref store_path) = trust_store_path
+            && let Err(err) = record_project_config_trust_at(store_path, workspace_root, &raw_bytes)
+        {
+            tracing::warn!(%err, path = %store_path.display(), "failed to persist project config trust");
+        }
+        return Ok((Some(parsed), true));
+    }
+
+    if let Some(ref store_path) = trust_store_path
+        && is_project_config_trusted_at(store_path, workspace_root, &raw_bytes)
+    {
+        let raw_str = std::str::from_utf8(&raw_bytes).map_err(|err| {
+            CliError::Parse(format!(
+                "failed to read '{}' as UTF-8: {err}",
+                proj_path.display()
+            ))
+        })?;
+        let parsed = parse_toml_str(&proj_path, raw_str)?;
+        return Ok((Some(parsed), true));
+    }
+
+    Ok((None, false))
+}
+
+/// 使用 `toml_edit` 无损持久化 `[tui].show_live_thinking`（保留用户注释与其它键）。
+pub fn persist_tui_setting_show_live_thinking(
+    config_path: &Path,
+    enabled: bool,
+) -> Result<FileConfig, CliError> {
+    let mut cfg = load_toml_file(config_path)?.unwrap_or_default();
+    let tui_entry = cfg.tui.get_or_insert_with(TuiFileConfig::default);
+    tui_entry.show_live_thinking = Some(enabled);
+    edit_config_field(config_path, "tui", Some("show_live_thinking"), &cfg)
+}
+
+/// 使用 `toml_edit` 无损持久化 `[tui.theme]`（保留用户注释与其它键）。
+pub fn persist_tui_theme(
+    config_path: &Path,
+    theme: &medal_tui::ThemeConfig,
+) -> Result<FileConfig, CliError> {
+    let mut cfg = load_toml_file(config_path)?.unwrap_or_default();
+    let tui_entry = cfg.tui.get_or_insert_with(TuiFileConfig::default);
+    tui_entry.theme = Some(theme.clone());
+    edit_config_field(config_path, "tui", Some("theme"), &cfg)
+}
+
+/// 以原子临时文件方式将 [`FileConfig`] 序列化并持久化为 TOML 配置文件。
+pub fn save_toml_file(path: &Path, cfg: &FileConfig) -> Result<(), CliError> {
+    let body = toml::to_string_pretty(cfg)
+        .map_err(|err| CliError::Parse(format!("failed to serialize config TOML: {err}")))?;
+    write_toml(path, &body)
+}
+
+/// 仅替换被编辑的字段，保留用户注释、未知字段及其它模型。
+pub(crate) fn edit_config_field(
+    path: &Path,
+    key: &str,
+    subkey: Option<&str>,
+    cfg: &FileConfig,
+) -> Result<FileConfig, CliError> {
+    edit_config_fields(path, &[(key, subkey)], cfg)
+}
+
+/// 在单个原子写盘周期内批量更新或移除多个配置字段，避免拆写产生半截状态。
+pub(crate) fn edit_config_fields(
+    path: &Path,
+    edits: &[(&str, Option<&str>)],
+    cfg: &FileConfig,
+) -> Result<FileConfig, CliError> {
+    use toml_edit::DocumentMut;
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let mut doc = raw
+        .parse::<DocumentMut>()
+        .map_err(|e| CliError::Parse(e.to_string()))?;
+    let updated = toml::to_string(cfg)
+        .map_err(|e| CliError::Parse(e.to_string()))?
+        .parse::<DocumentMut>()
+        .map_err(|e| CliError::Parse(e.to_string()))?;
+    for &(key, subkey) in edits {
+        if let Some(sub) = subkey {
+            let next_val = updated
+                .get(key)
+                .and_then(|item| item.as_table_like())
+                .and_then(|t| t.get(sub))
+                .cloned();
+            match next_val {
+                Some(val) => {
+                    if !doc.contains_key(key) {
+                        doc[key] = toml_edit::Item::Table(toml_edit::Table::new());
+                    }
+                    let table = doc[key].as_table_like_mut().ok_or_else(|| {
+                        CliError::Parse(format!("expected a '{key}' table in {}", path.display()))
+                    })?;
+                    table.insert(sub, val);
+                }
+                None => {
+                    if let Some(table) = doc.get_mut(key).and_then(|i| i.as_table_like_mut()) {
+                        table.remove(sub);
+                    }
+                }
+            }
+        } else if let Some(value) = updated.get(key) {
+            doc[key] = value.clone();
+        } else {
+            doc.remove(key);
+        }
+    }
+    let body = doc.to_string();
+    let parsed = toml::from_str(&body).map_err(|e| CliError::Parse(e.to_string()))?;
+    write_toml(path, &body)?;
+    Ok(parsed)
+}
+
+fn write_toml(path: &Path, body: &str) -> Result<(), CliError> {
+    use std::io::Write as _;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut tmp = NamedTempFile::new_in(parent)?;
+    tmp.write_all(body.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|err| CliError::Io(err.error))?;
+    Ok(())
+}

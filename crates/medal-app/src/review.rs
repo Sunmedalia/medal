@@ -390,7 +390,7 @@ pub fn prepare_review_prompt(
     );
     if !extra_instructions.trim().is_empty() {
         let focus = expand_focus(extra_instructions.trim());
-        let _ = writeln!(prompt, "\nAdditional focus:\n{}", focus);
+        let _ = writeln!(prompt, "\nAdditional focus:\n{focus}");
     }
     let _ = write!(prompt, "\n```diff\n{bounded_diff}{truncated_note}\n```");
     Ok(prompt)

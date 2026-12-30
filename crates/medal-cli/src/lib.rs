@@ -12,6 +12,7 @@ pub mod editor;
 pub mod error;
 pub mod input;
 pub use medal_app::memory;
+mod models;
 pub mod output;
 pub mod prompt;
 pub mod render;
