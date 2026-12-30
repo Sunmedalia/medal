@@ -4,17 +4,23 @@ use std::collections::BTreeMap;
 
 use medal_core::ThinkingMode;
 use medal_protocol::SessionId;
-use medal_provider::{CatalogModelEntry, ProbeResult, WireProtocol, probe_provider_connection};
+use medal_provider::{
+    CatalogModelEntry, ModelCatalog, ProbeResult, WireProtocol, probe_provider_connection,
+};
 use medal_tui::{
     ActiveOverlay, AuthProbeStatus, DoctorCheckItem, DoctorSeverity, ModelOption, ProviderAuthItem,
     SettingsSnapshot, TuiEvent,
 };
 
 use crate::auth::{
-    env_var_for_provider, mask_api_key, normalize_provider_id, provider_endpoint_matches_official,
+    AuthStore, env_var_for_provider, mask_api_key, normalize_provider_id,
+    provider_endpoint_matches_official,
 };
 use crate::catalog_cache::fetch_and_cache_catalog;
-use crate::config::{ApiKeySource, ResolvedConfig, resolve_api_key_with_source};
+use crate::config::{
+    ApiKeySource, FileConfig, ResolvedConfig, build_effective_catalog_entry,
+    resolve_api_key_with_source,
+};
 use crate::controller::SessionController;
 use crate::doctor::{
     DiagnosticSeverity, RepairActionKind, collect_diagnostics, execute_local_repair,
@@ -54,6 +60,12 @@ pub(crate) enum BackgroundResult {
         provider_id: String,
         probe_id: u64,
         open_picker: bool,
+        base_url: String,
+        result: ProbeResult,
+    },
+    /// 启动或同步时针对已登录提供商后台静默刷新可用模型。
+    ProviderModelsDiscovered {
+        provider_id: String,
         base_url: String,
         result: ProbeResult,
     },
@@ -276,38 +288,117 @@ pub(crate) fn build_doctor_items(ctrl: &SessionController) -> Vec<DoctorCheckIte
 
 /// 收集带凭据就绪徽章与来源标签的模型目录选项（复用 `resolve_api_key_with_source` 端点隔离逻辑）。
 pub(crate) fn collect_model_options_with_auth(ctrl: &SessionController) -> Vec<ModelOption> {
-    let proj = ctrl.project_cfg.as_ref();
-    let glob = ctrl.global_cfg.as_ref();
-    ctrl.catalog
-        .list_entries(None)
+    collect_model_options_from_parts(
+        &ctrl.cfg,
+        &ctrl.catalog,
+        &ctrl.auth_store,
+        ctrl.global_cfg.as_ref(),
+        ctrl.project_cfg.as_ref(),
+    )
+}
+
+/// 基于配置快照、模型目录与凭据存储汇总可选模型列表并标注认证就绪状态。
+pub(crate) fn collect_model_options_from_parts(
+    cfg: &ResolvedConfig,
+    catalog: &ModelCatalog,
+    auth_store: &AuthStore,
+    global_cfg: Option<&FileConfig>,
+    project_cfg: Option<&FileConfig>,
+) -> Vec<ModelOption> {
+    collect_model_options_from_parts_with_env(
+        cfg,
+        catalog,
+        auth_store,
+        global_cfg,
+        project_cfg,
+        &|k| std::env::var(k).ok(),
+    )
+}
+
+pub(crate) fn collect_model_options_from_parts_with_env(
+    cfg: &ResolvedConfig,
+    catalog: &ModelCatalog,
+    auth_store: &AuthStore,
+    global_cfg: Option<&FileConfig>,
+    project_cfg: Option<&FileConfig>,
+    env_lookup: &impl Fn(&str) -> Option<String>,
+) -> Vec<ModelOption> {
+    let trusted_proj =
+        project_cfg.filter(|_| cfg.trust_project_config || cfg.explicit_config_path.is_some());
+    let mut entries: BTreeMap<(String, String), CatalogModelEntry> = BTreeMap::new();
+    for entry in catalog.list_entries(None) {
+        entries.insert(
+            (entry.provider_id.clone(), entry.model_id.clone()),
+            (*entry).clone(),
+        );
+    }
+    for (model_id, custom) in global_cfg
         .into_iter()
-        .map(|entry| model_option_from_entry(entry, ctrl, glob, proj))
+        .flat_map(|g| g.models.iter())
+        .chain(trusted_proj.into_iter().flat_map(|p| p.models.iter()))
+    {
+        let entry = build_effective_catalog_entry(
+            catalog,
+            custom.provider.as_deref(),
+            model_id,
+            Some(custom),
+        );
+        entries.insert((entry.provider_id.clone(), entry.model_id.clone()), entry);
+    }
+    entries
+        .entry((
+            cfg.catalog_entry.provider_id.clone(),
+            cfg.catalog_entry.model_id.clone(),
+        ))
+        .or_insert_with(|| cfg.catalog_entry.clone());
+
+    entries
+        .values()
+        .map(|entry| {
+            model_option_from_entry(entry, cfg, auth_store, global_cfg, trusted_proj, env_lookup)
+        })
         .collect()
 }
 
 fn model_option_from_entry(
     entry: &CatalogModelEntry,
-    ctrl: &SessionController,
-    glob: Option<&crate::config::FileConfig>,
-    proj: Option<&crate::config::FileConfig>,
+    cfg: &ResolvedConfig,
+    auth_store: &AuthStore,
+    glob: Option<&FileConfig>,
+    proj: Option<&FileConfig>,
+    env_lookup: &impl Fn(&str) -> Option<String>,
 ) -> ModelOption {
-    let source = if entry.model_id == ctrl.cfg.catalog_entry.model_id
-        && entry.provider_id == ctrl.cfg.catalog_entry.provider_id
+    let custom = proj
+        .and_then(|p| p.models.get(&entry.model_id))
+        .or_else(|| glob.and_then(|g| g.models.get(&entry.model_id)))
+        .filter(|model| model.matches_provider(Some(&entry.provider_id)));
+    let saved_cred = auth_store.get(&entry.provider_id);
+    let env_name = proj
+        .and_then(|p| p.api_key_env.clone())
+        .or_else(|| glob.and_then(|g| g.api_key_env.clone()))
+        .or_else(|| custom.and_then(|c| c.api_key_env.clone()));
+
+    let source = if entry.model_id == cfg.catalog_entry.model_id
+        && entry.provider_id == cfg.catalog_entry.provider_id
     {
-        ctrl.cfg.api_key_source.clone()
+        cfg.api_key_source.clone()
     } else {
         let mut effective = entry.clone();
+        if custom.and_then(|c| c.protocol).is_none()
+            && let Some(saved_proto) = saved_cred.and_then(crate::auth::StoredCredential::protocol)
+            && (saved_cred
+                .and_then(crate::auth::StoredCredential::base_url)
+                .is_some()
+                || !matches!(
+                    effective.provider_id.as_str(),
+                    "anthropic" | "openai" | "deepseek"
+                ))
+        {
+            effective.protocol = saved_proto;
+        }
         let catalog_default_base = entry.base_url.clone();
-        let custom = proj
-            .and_then(|p| p.models.get(&entry.model_id))
-            .or_else(|| glob.and_then(|g| g.models.get(&entry.model_id)))
-            .filter(|model| model.matches_provider(Some(&entry.provider_id)));
-        let saved_base = ctrl
-            .auth_store
-            .get(&entry.provider_id)
-            .and_then(|c| c.base_url().map(str::to_owned));
-        effective.base_url = ctrl
-            .cfg
+        let saved_base = saved_cred.and_then(|c| c.base_url().map(str::to_owned));
+        effective.base_url = cfg
             .cli_base_url
             .clone()
             .or_else(|| proj.and_then(|p| p.base_url.clone()))
@@ -315,24 +406,47 @@ fn model_option_from_entry(
             .or_else(|| custom.and_then(|c| c.base_url.clone()))
             .or(saved_base)
             .or_else(|| catalog_default_base.clone());
-        let env_name = proj
-            .and_then(|p| p.api_key_env.clone())
-            .or_else(|| glob.and_then(|g| g.api_key_env.clone()))
-            .or_else(|| custom.and_then(|c| c.api_key_env.clone()));
         let (_, src) = resolve_api_key_with_source(
             env_name.as_deref(),
             &effective,
             catalog_default_base.as_deref(),
-            &ctrl.auth_store,
-            &|k| std::env::var(k).ok(),
+            auth_store,
+            env_lookup,
         );
         src
     };
 
+    let active_pid = cfg.catalog_entry.provider_id.as_str();
     let (auth_ready, auth_tag) = match source {
         ApiKeySource::AuthFile { .. } => (true, Some("auth.json".to_owned())),
-        ApiKeySource::EnvVar { var_name, .. } => (true, Some(format!("env:{var_name}"))),
-        ApiKeySource::KeylessLocalGateway => (true, Some("local gateway".to_owned())),
+        ApiKeySource::EnvVar { var_name, .. } => {
+            if var_name == "MEDAL_API_KEY" && env_name.as_deref() != Some("MEDAL_API_KEY") {
+                let ready = entry.provider_id == active_pid || custom.is_some();
+                (
+                    ready,
+                    Some(if ready {
+                        format!("env:{var_name}")
+                    } else {
+                        "no key".to_owned()
+                    }),
+                )
+            } else {
+                (true, Some(format!("env:{var_name}")))
+            }
+        }
+        ApiKeySource::KeylessLocalGateway => {
+            let ready = saved_cred.is_some_and(|c| c.base_url().is_some())
+                || custom.is_some()
+                || entry.provider_id == active_pid;
+            (
+                ready,
+                Some(if ready {
+                    "local gateway".to_owned()
+                } else {
+                    "no key".to_owned()
+                }),
+            )
+        }
         ApiKeySource::Missing => (false, Some("no key".to_owned())),
     };
 
@@ -1088,6 +1202,59 @@ async fn apply_doctor_result(ctx: &mut BridgeCtx, res: Result<String, CliError>)
 
 pub(crate) fn handle_sync_models_catalog(ctx: &mut BridgeCtx) {
     sync_catalog(ctx, false);
+    spawn_saved_provider_discoveries(ctx);
+}
+
+/// 在后台静默探测 `auth.json` 中已登录提供商的远端 `/models`，以补充可切换模型清单。
+pub(crate) fn spawn_saved_provider_discoveries(ctx: &BridgeCtx) {
+    if !ctx.ctrl.auth_path.is_absolute() {
+        return;
+    }
+    for (pid, cred) in &ctx.ctrl.auth_store.providers {
+        let norm = normalize_provider_id(pid);
+        if norm.is_empty() {
+            continue;
+        }
+        let core = CORE_PROVIDERS.iter().find(|(id, _, _, _)| *id == norm);
+        let catalog_first = ctx
+            .ctrl
+            .catalog
+            .list_entries(Some(&norm))
+            .into_iter()
+            .next();
+        let base_url = cred
+            .base_url()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| core.map(|(_, _, base, _)| (*base).to_owned()))
+            .or_else(|| catalog_first.and_then(|e| e.base_url.clone()));
+        let Some(base_url) = base_url else {
+            continue;
+        };
+        let protocol = cred
+            .protocol()
+            .or_else(|| core.map(|(_, _, _, proto)| *proto))
+            .or_else(|| catalog_first.map(|e| e.protocol))
+            .unwrap_or(WireProtocol::OpenAiChat);
+        let key = cred.key().trim();
+        if protocol == WireProtocol::AnthropicMessages && key.is_empty() {
+            continue;
+        }
+        let key_opt = (!key.is_empty()).then(|| key.to_owned());
+        let tx = ctx.bg_tx.clone();
+        tokio::spawn(async move {
+            let result =
+                probe_provider_connection(protocol, &norm, &base_url, key_opt.as_deref()).await;
+            let _ = tx
+                .send(BackgroundResult::ProviderModelsDiscovered {
+                    provider_id: norm,
+                    base_url,
+                    result,
+                })
+                .await;
+        });
+    }
 }
 
 fn handle_install_linux_sandbox(ctx: &mut BridgeCtx) {
@@ -1206,7 +1373,7 @@ async fn finish_probe(
     let bound = saved.is_some_and(|cred| {
         cred.base_url().map_or_else(
             || provider_endpoint_matches_official(&provider, Some(base_url)),
-            |url| url == base_url,
+            |url| url.trim_end_matches('/') == base_url.trim_end_matches('/'),
         )
     });
     if bound && !ids.is_empty() {
@@ -1257,6 +1424,22 @@ pub(crate) async fn handle_background_result(res: BackgroundResult, ctx: &mut Br
                 return;
             }
             finish_probe(ctx, provider_id, &base_url, result, open_picker).await;
+        }
+        BackgroundResult::ProviderModelsDiscovered {
+            provider_id,
+            base_url,
+            result,
+        } => {
+            let bound = ctx.ctrl.auth_store.get(&provider_id).is_some_and(|cred| {
+                cred.base_url().map_or_else(
+                    || provider_endpoint_matches_official(&provider_id, Some(&base_url)),
+                    |url| url.trim_end_matches('/') == base_url.trim_end_matches('/'),
+                )
+            });
+            if bound && result.ok && !result.discovered_models.is_empty() {
+                ctx.ctrl.record_discovery(provider_id, result);
+                refresh_catalog_ui(ctx).await;
+            }
         }
         BackgroundResult::ModelsSync(sync_res, quiet) => {
             ctx.catalog_syncing = false;
@@ -1421,5 +1604,113 @@ pub(crate) async fn refresh_all_ui_snapshots(ctx: &mut BridgeCtx, auth_notice: O
             );
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+    use medal_provider::ModelCatalog;
+
+    use super::*;
+    use crate::auth::{AuthStore, StoredCredential};
+    use crate::cli::Cli;
+    use crate::config::{CustomModelConfig, FileConfig, resolve_config_with_auth};
+
+    #[test]
+    fn collect_model_options_only_marks_authenticated_or_configured_models_ready() {
+        let cli = Cli::parse_from(["medal", "--no-sandbox"]);
+        let mut auth = AuthStore::new();
+        auth.insert(
+            "openai",
+            StoredCredential::ApiKey {
+                key: "sk-openai-123".to_owned(),
+                base_url: None,
+                protocol: None,
+            },
+        );
+        auth.insert(
+            "my-gw",
+            StoredCredential::ApiKey {
+                key: String::new(),
+                base_url: Some("http://127.0.0.1:11434/v1".to_owned()),
+                protocol: Some(WireProtocol::OpenAiChat),
+            },
+        );
+
+        let mut glob = FileConfig::default();
+        glob.models.insert(
+            "qwen3-local".to_owned(),
+            CustomModelConfig {
+                provider: Some("my-gw".to_owned()),
+                ..Default::default()
+            },
+        );
+
+        let catalog = ModelCatalog::builtin();
+        let cfg = resolve_config_with_auth(
+            &cli,
+            Some(glob.clone()),
+            None,
+            &catalog,
+            false,
+            &auth,
+            |_| None,
+        )
+        .unwrap();
+
+        let opts = collect_model_options_from_parts_with_env(
+            &cfg,
+            &catalog,
+            &auth,
+            Some(&glob),
+            None,
+            &|_| None,
+        );
+        let ready: Vec<(&str, &str)> = opts
+            .iter()
+            .filter(|m| m.auth_ready)
+            .map(|m| (m.provider_id.as_str(), m.model_id.as_str()))
+            .collect();
+        assert!(ready.contains(&("openai", "gpt-6.3-astra")), "{ready:?}");
+        assert!(ready.contains(&("my-gw", "qwen3-local")), "{ready:?}");
+        assert!(
+            !ready.contains(&("anthropic", "claude-sonnet-5-6")),
+            "{ready:?}"
+        );
+        assert!(
+            !ready.contains(&("deepseek", "deepseek-flash")),
+            "{ready:?}"
+        );
+
+        // 通用 MEDAL_API_KEY 或全局 base_url 不得把无关目录提供商错误标为 auth_ready
+        let fallback_cli = Cli::parse_from(["medal", "--no-sandbox"]);
+        let fallback_cfg = resolve_config_with_auth(
+            &fallback_cli,
+            None,
+            None,
+            &catalog,
+            false,
+            &AuthStore::new(),
+            |k| (k == "MEDAL_API_KEY").then(|| "sk-generic".to_owned()),
+        )
+        .unwrap();
+        let fallback_opts = collect_model_options_from_parts_with_env(
+            &fallback_cfg,
+            &catalog,
+            &AuthStore::new(),
+            None,
+            None,
+            &|k| (k == "MEDAL_API_KEY").then(|| "sk-generic".to_owned()),
+        );
+        let fallback_ready: Vec<(&str, &str)> = fallback_opts
+            .iter()
+            .filter(|m| m.auth_ready)
+            .map(|m| (m.provider_id.as_str(), m.model_id.as_str()))
+            .collect();
+        assert!(
+            fallback_ready.iter().all(|(p, _)| *p == "anthropic"),
+            "{fallback_ready:?}"
+        );
     }
 }

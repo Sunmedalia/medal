@@ -22,32 +22,6 @@ const MAX_EXPANDED_INPUT_LINES: usize = 120;
 const MAX_EXPANDED_INPUT_LINE_BYTES: usize = 2048;
 const MAX_PRETTY_JSON_BYTES: usize = 24 * 1024;
 
-/// `Ctrl+O` 全屏详情查看器的条目分类过滤模式。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum TranscriptFilter {
-    /// 展示全部会话条目。
-    #[default]
-    All,
-    /// 仅展示工具执行与本地 `!shell` 记录。
-    Tools,
-    /// 仅展示模型思考过程块。
-    Thinking,
-    /// 仅展示错误通知、失败工具或非零退出命令。
-    Errors,
-}
-
-impl TranscriptFilter {
-    /// 返回用于顶部状态栏展示的简短标签。
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::All => "All",
-            Self::Tools => "Tools",
-            Self::Thinking => "Thinking",
-            Self::Errors => "Errors",
-        }
-    }
-}
-
 /// 启动横幅元信息。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BannerInfo {
@@ -96,7 +70,7 @@ pub struct AttachmentSummary {
     pub bytes: usize,
 }
 
-/// 结构化会话日志条目，既用于按块刷入 Scrollback，也支撑 `Ctrl+O` 全屏展开与折叠查看。
+/// 结构化会话日志条目，用于按块刷入 Scrollback 与全屏点击展开查看。
 #[derive(Debug, Clone, PartialEq)]
 pub enum TranscriptEntry {
     /// 启动欢迎卡片。
@@ -191,28 +165,12 @@ pub enum TranscriptEntry {
 }
 
 impl TranscriptEntry {
-    /// 判断该条目是否具备“折叠/展开”切换意义（用于 `Ctrl+O` 与点击展开）。
+    /// 判断该条目是否具备“折叠/展开”切换意义（用于全屏点击展开）。
     pub fn is_expandable(&self) -> bool {
         matches!(
             self,
             Self::Thinking { .. } | Self::ToolExecution { .. } | Self::CommandReport { .. }
         )
-    }
-
-    /// 判断该条目是否匹配 `Ctrl+O` 查看器的分类过滤条件。
-    pub fn matches_filter(&self, filter: TranscriptFilter) -> bool {
-        match filter {
-            TranscriptFilter::All => true,
-            TranscriptFilter::Tools => {
-                matches!(self, Self::ToolExecution { .. } | Self::LocalShell { .. })
-            }
-            TranscriptFilter::Thinking => matches!(self, Self::Thinking { .. }),
-            TranscriptFilter::Errors => match self {
-                Self::ToolExecution { is_error, .. } | Self::Notice { is_error, .. } => *is_error,
-                Self::LocalShell { exit_code, .. } => *exit_code != Some(0),
-                _ => false,
-            },
-        }
     }
 }
 
@@ -450,7 +408,7 @@ pub fn render_entry_compact_with_opts(
     render_entry_with_mode(entry, width, theme, show_thinking, false, false, md_opts)
 }
 
-/// 在 `Ctrl+O` 全屏查看器中渲染单条 [`TranscriptEntry`]（支持逐项展开）。
+/// 在全屏展开视图中渲染单条 [`TranscriptEntry`]（支持逐项展开）。
 pub fn render_entry_inspector(
     entry: &TranscriptEntry,
     width: u16,
@@ -642,7 +600,7 @@ fn render_thinking_block(
         }
     } else {
         out.push(Line::from(Span::styled(
-            format!("▸ Thought for {dur} ({line_count} lines · Ctrl+O to inspect)"),
+            format!("▸ Thought for {dur} ({line_count} lines)"),
             theme.thinking,
         )));
     }
@@ -722,10 +680,7 @@ fn render_tool_execution(
         }
         if lines.len() > shown {
             out.push(Line::from(Span::styled(
-                format!(
-                    "    … +{} more line(s) (click or Ctrl+O to expand)",
-                    lines.len() - shown
-                ),
+                format!("    … +{} more line(s)", lines.len() - shown),
                 theme.dim,
             )));
         }
@@ -739,7 +694,7 @@ fn render_tool_execution(
     }
 }
 
-/// 在展开态下将工具的完整结构化入参渲染为可读区块（供 `Ctrl+O` 与点击展开复用，带 `BiDi` 转义与行数上限保护）。
+/// 在展开态下将工具的完整结构化入参渲染为可读区块（供全屏点击展开复用，带 `BiDi` 转义与行数上限保护）。
 pub(crate) fn render_tool_input_details(
     out: &mut Vec<ratatui::text::Line<'static>>,
     tool_name: &str,
@@ -1094,10 +1049,7 @@ fn render_command_report(
     }
     if lines.len() > limit {
         out.push(Line::from(Span::styled(
-            format!(
-                "  … +{} more line(s) (Ctrl+O to expand)",
-                lines.len() - limit
-            ),
+            format!("  … +{} more line(s)", lines.len() - limit),
             theme.dim,
         )));
     }

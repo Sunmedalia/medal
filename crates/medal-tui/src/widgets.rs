@@ -8,7 +8,10 @@ use ratatui::widgets::Widget;
 
 use crate::composer::ComposerRenderCtx;
 use crate::fullscreen::status_bar_view_from_state;
-use crate::popup::{ActiveOverlay, escape_untrusted_text, render_help_overlay, render_picker_box};
+use crate::popup::{
+    ActiveOverlay, escape_untrusted_text, render_help_overlay, render_picker_box,
+    render_picker_box_with_empty,
+};
 use crate::state::{TuiState, TurnPhase};
 use crate::status_bar::{desired_status_bar_height, render_status_bar};
 use crate::wrap::{compact_model_display, truncate_line_to_width, truncate_str_to_width};
@@ -97,7 +100,7 @@ pub fn render_inline_viewport(
     } else {
         let cap = remaining_h.saturating_sub(status_h).saturating_sub(todo_h);
         let cmax = (max_body_h / 2).clamp(3, 8).min(cap);
-        let comp_h = state.composer.desired_height(area.width, cmax);
+        let comp_h = state.composer.desired_height(area.width, cmax).min(cap);
         let pop_max = cap.saturating_sub(comp_h);
         let pop_h = state.autocomplete.desired_height().min(pop_max);
         (comp_h.saturating_add(pop_h), cmax)
@@ -168,7 +171,7 @@ pub(crate) fn push_streaming_thinking_lines(state: &TuiState, lines: &mut Vec<Li
         let dur = format_duration_tenths(dur_ms);
         if state.show_live_thinking {
             lines.push(Line::from(Span::styled(
-                format!("▾ Thinking ({dur} · {line_count} lines · Ctrl+T collapse)"),
+                format!("▾ Thinking ({dur} · {line_count} lines)"),
                 theme.thinking,
             )));
             let tail: Vec<&str> = state.turn.thinking_buf.lines().collect();
@@ -181,9 +184,7 @@ pub(crate) fn push_streaming_thinking_lines(state: &TuiState, lines: &mut Vec<Li
             }
         } else {
             lines.push(Line::from(Span::styled(
-                format!(
-                    "▸ Thinking ({dur} · {line_count} lines · Ctrl+T preview · Ctrl+O inspect)"
-                ),
+                format!("▸ Thinking ({dur} · {line_count} lines)"),
                 theme.thinking,
             )));
         }
@@ -238,7 +239,7 @@ pub(crate) fn push_streaming_tools_lines(state: &TuiState, lines: &mut Vec<Line<
                     .total_progress_lines
                     .saturating_sub(MAX_INLINE_TOOL_PROGRESS_LINES);
                 lines.push(Line::from(Span::styled(
-                    format!("    … +{omitted} earlier line(s) (Ctrl+O live)"),
+                    format!("    … +{omitted} earlier line(s)"),
                     theme.dim,
                 )));
             }
@@ -437,7 +438,8 @@ pub(crate) fn render_active_area(
 
     let comp_h = state
         .composer
-        .desired_height(area.width, comp_max.min(area.height));
+        .desired_height(area.width, comp_max.min(area.height))
+        .min(area.height);
     let pop_h = state
         .autocomplete
         .desired_height()
@@ -461,6 +463,7 @@ pub(crate) fn render_active_area(
             busy: state.is_busy() || state.compacting,
             provider_ready: state.session.provider_ready,
             inline_hint: hint.as_deref(),
+            copy_notice: state.active_copy_notice(),
         },
     )
 }
@@ -479,15 +482,21 @@ fn render_overlay_area(
         }
         ActiveOverlay::UserQuestion(q) => q.render(area, buf, theme),
         ActiveOverlay::ModelPicker(mp) => {
-            let scope = if mp.ready_only || mp.discovered.is_some() {
-                "all"
+            let hint = if mp.discovered.is_some() {
+                " Enter select · Tab all ready · Ctrl+K login · F5 sync "
+            } else if mp.has_any_ready() {
+                " Enter select · Ctrl+K login · F5 sync · Esc close "
             } else {
-                "ready-only"
+                " Enter/Ctrl+K login · F5 sync · Esc close "
             };
-            let hint = format!(" Enter select · Tab {scope} · Ctrl+K key · F5 sync ");
+            let empty_msg = if mp.picker.filter.trim().is_empty() && !mp.has_any_ready() {
+                "No configured models — press Enter or Ctrl+K to /login"
+            } else {
+                "(no matching configured models)"
+            };
             let inner_w = usize::from(area.width).saturating_sub(4);
             let label_budget = (inner_w / 2).max(16).min(inner_w).saturating_sub(2);
-            render_picker_box(
+            render_picker_box_with_empty(
                 &mp.picker,
                 area,
                 buf,
@@ -503,7 +512,8 @@ fn render_overlay_area(
                         active,
                     )
                 },
-                &hint,
+                hint,
+                empty_msg,
             )
         }
         ActiveOverlay::SessionPicker(sp) => render_session_picker_overlay(sp, area, buf, theme),

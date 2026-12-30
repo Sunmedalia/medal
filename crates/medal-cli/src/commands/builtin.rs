@@ -873,14 +873,25 @@ async fn handle_model_cmd<S: CommandSink>(
             "active model: {} ({:?}, effort={effort})",
             snap.model, ctx.cfg.catalog_entry.protocol
         ))?;
-        let models = ctx.catalog.list_entries(None);
-        let preview: Vec<String> = models
-            .into_iter()
-            .take(12)
-            .map(|m| format!("{}/{}", m.provider_id, m.model_id))
-            .collect();
-        ctx.renderer
-            .write_plain(&format!("  available: {}", preview.join(", ")))?;
+        if ctx.ready_models.is_empty() {
+            ctx.renderer.write_plain(
+                "  no authenticated models available; run /login or set a provider API key",
+            )?;
+        } else {
+            let preview: Vec<&str> = ctx
+                .ready_models
+                .iter()
+                .take(20)
+                .map(String::as_str)
+                .collect();
+            let suffix = if ctx.ready_models.len() > 20 {
+                format!(" ... ({} total)", ctx.ready_models.len())
+            } else {
+                String::new()
+            };
+            ctx.renderer
+                .write_plain(&format!("  available: {}{suffix}", preview.join(", ")))?;
+        }
         return Ok(CommandAction::Continue);
     };
 

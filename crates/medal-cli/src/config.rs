@@ -1263,7 +1263,7 @@ impl SecurityOverrides {
     }
 }
 
-fn build_effective_catalog_entry(
+pub(crate) fn build_effective_catalog_entry(
     catalog: &ModelCatalog,
     provider_hint: Option<&str>,
     model_id: &str,

@@ -126,7 +126,13 @@ impl SessionController {
     ) -> Self {
         let custom_commands = discover_custom_commands(&cfg.medal_home, &cfg.workspace_root);
         let registry = SlashCommandRegistry::build(custom_commands);
-        let model_ids = collect_model_ids(&catalog);
+        let model_ids = collect_ready_model_ids(
+            &cfg,
+            &catalog,
+            &auth_store,
+            global_cfg.as_ref(),
+            project_cfg.as_ref(),
+        );
         let completion = Arc::new(RwLock::new(CompletionSnapshot::build(
             &registry,
             model_ids,
@@ -169,10 +175,12 @@ impl SessionController {
         args: &str,
         renderer: &mut S,
     ) -> Result<CommandAction, CliError> {
+        let ready_models = self.ready_model_specs();
         let action = {
             let mut ctx = CommandExecContext {
                 cfg: &mut self.cfg,
                 catalog: &self.catalog,
+                ready_models,
                 registry: &self.registry,
                 handle: &self.wired.handle,
                 events: &mut self.wired.events,
@@ -820,6 +828,7 @@ impl SessionController {
                     .and_then(|e| e.max_compaction_trigger_tokens),
             });
         }
+        self.refresh_completion_snapshot();
         Ok(())
     }
 
@@ -1554,8 +1563,26 @@ impl SessionController {
             .await;
     }
 
+    /// 返回已完成登录或凭据配置的可用模型列表（`<provider>/<model>`）。
+    pub fn ready_model_specs(&self) -> Vec<String> {
+        let mut specs: Vec<String> = crate::tui_ops::collect_model_options_with_auth(self)
+            .into_iter()
+            .filter(|m| m.auth_ready)
+            .map(|m| format!("{}/{}", m.provider_id, m.model_id))
+            .collect();
+        specs.sort();
+        specs.dedup();
+        specs
+    }
+
     fn refresh_completion_snapshot(&self) {
-        let model_ids = collect_model_ids(&self.catalog);
+        let model_ids = collect_ready_model_ids(
+            &self.cfg,
+            &self.catalog,
+            &self.auth_store,
+            self.global_cfg.as_ref(),
+            self.project_cfg.as_ref(),
+        );
         let next =
             CompletionSnapshot::build(&self.registry, model_ids, self.cfg.workspace_root.clone());
         if let Ok(mut guard) = self.completion.write() {
@@ -1564,12 +1591,24 @@ impl SessionController {
     }
 }
 
-fn collect_model_ids(catalog: &ModelCatalog) -> Vec<String> {
-    let mut ids: Vec<String> = catalog
-        .list_entries(None)
-        .into_iter()
-        .map(|e| e.model_id.clone())
-        .collect();
+fn collect_ready_model_ids(
+    cfg: &ResolvedConfig,
+    catalog: &ModelCatalog,
+    auth_store: &AuthStore,
+    global_cfg: Option<&FileConfig>,
+    project_cfg: Option<&FileConfig>,
+) -> Vec<String> {
+    let mut ids: Vec<String> = crate::tui_ops::collect_model_options_from_parts(
+        cfg,
+        catalog,
+        auth_store,
+        global_cfg,
+        project_cfg,
+    )
+    .into_iter()
+    .filter(|m| m.auth_ready)
+    .map(|m| m.model_id)
+    .collect();
     ids.sort();
     ids.dedup();
     ids

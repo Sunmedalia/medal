@@ -44,6 +44,8 @@ pub struct ComposerRenderCtx<'a> {
     pub provider_ready: bool,
     /// 当前斜杠命令内联参数提示（灰字占位，如 `"[focus]"`）。
     pub inline_hint: Option<&'a str>,
+    /// 临时复制反馈提示（显示在输入区顶部边框右侧）。
+    pub copy_notice: Option<&'a str>,
 }
 
 /// 多行交互输入编辑器状态机。
@@ -624,18 +626,18 @@ impl ComposerState {
         }
     }
 
-    /// 计算多行输入框所需的动态高度（包含顶部留白与可选搜索行）。
+    /// 计算多行输入框所需的动态高度（包含上下边框与可选搜索行）。
     pub fn desired_height(&self, total_width: u16, max_height: u16) -> u16 {
         let inner_w = total_width.saturating_sub(6).max(8);
         let layout = compute_visual_layout(&self.text, self.cursor, inner_w);
         let extra = u16::from(self.reverse_search.is_some());
         let rows = u16::try_from(layout.rows.len()).unwrap_or(u16::MAX);
-        rows.saturating_add(1)
+        rows.saturating_add(2)
             .saturating_add(extra)
-            .clamp(2, max_height.max(2))
+            .clamp(3, max_height.max(3))
     }
 
-    /// 渲染带上下文高亮的多行输入框，并返回相对视口起点的硬件光标位置。
+    /// 渲染带柔和灰白圆角细边框与上下文高亮的多行输入框，并返回相对视口起点的硬件光标位置。
     pub fn render(
         &self,
         area: Rect,
@@ -643,25 +645,27 @@ impl ComposerState {
         theme: &ThemePalette,
         ctx: ComposerRenderCtx<'_>,
     ) -> Option<(u16, u16)> {
-        if area.width < 7 || area.height < 2 {
+        if area.width < 7 || area.height < 3 {
             return None;
         }
+        let border_style = theme.composer_border;
         let box_w = usize::from(area.width);
         let inner_w = area.width.saturating_sub(6).max(1);
         let layout = compute_visual_layout(&self.text, self.cursor, inner_w);
 
-        let label = if self.is_shell_mode() {
-            "  Local shell".to_owned()
-        } else if layout.rows.len() > 1 {
-            format!("  {} lines", layout.rows.len())
-        } else {
-            String::new()
-        };
-        Line::from(Span::styled(label, theme.dim))
-            .render(Rect::new(area.x, area.y, area.width, 1), buf);
+        render_composer_top_border(
+            area,
+            buf,
+            box_w,
+            self.is_shell_mode(),
+            layout.rows.len(),
+            ctx.copy_notice,
+            border_style,
+            theme,
+        );
 
         let search_rows = u16::from(self.reverse_search.is_some());
-        let visible_rows = usize::from(area.height.saturating_sub(1).saturating_sub(search_rows));
+        let visible_rows = usize::from(area.height.saturating_sub(2).saturating_sub(search_rows));
         let scroll_row = if layout.cursor_row >= visible_rows && visible_rows > 0 {
             layout.cursor_row + 1 - visible_rows
         } else {
@@ -673,6 +677,7 @@ impl ComposerState {
             buf,
             theme,
             ctx,
+            border_style,
             inner_w,
             &layout,
             visible_rows,
@@ -689,9 +694,17 @@ impl ComposerState {
                 Rect::new(area.x, search_y, area.width, 1),
                 buf,
                 theme,
+                border_style,
                 box_w,
             )
         });
+
+        let bottom_y = area.y.saturating_add(area.height.saturating_sub(1));
+        Line::from(Span::styled(
+            format!("╰{}╯", "─".repeat(box_w.saturating_sub(2))),
+            border_style,
+        ))
+        .render(Rect::new(area.x, bottom_y, area.width, 1), buf);
 
         if let Some(pos) = search_cursor {
             return Some(pos);
@@ -718,6 +731,7 @@ impl ComposerState {
         buf: &mut Buffer,
         theme: &ThemePalette,
         ctx: ComposerRenderCtx<'_>,
+        border_style: ratatui::style::Style,
         inner_w: u16,
         layout: &VisualLayout,
         visible_rows: usize,
@@ -743,7 +757,7 @@ impl ComposerState {
                 Span::raw("  ")
             };
 
-            let mut spans = vec![Span::raw("  "), pfx];
+            let mut spans = vec![Span::styled("│ ", border_style), pfx];
             let mut content_w = 0usize;
 
             if let Some(vrow) = layout.rows.get(visual_idx)
@@ -786,7 +800,7 @@ impl ComposerState {
             if pad > 0 {
                 spans.push(Span::raw(" ".repeat(pad)));
             }
-            spans.push(Span::raw("  "));
+            spans.push(Span::styled(" │", border_style));
             Line::from(spans).render(Rect::new(area.x, row_y, area.width, 1), buf);
         }
     }
@@ -797,6 +811,7 @@ impl ComposerState {
         row_rect: Rect,
         buf: &mut Buffer,
         theme: &ThemePalette,
+        border_style: ratatui::style::Style,
         box_w: usize,
     ) -> (u16, u16) {
         let preview = rs
@@ -811,10 +826,10 @@ impl ComposerState {
         );
         let pad = inner_search_w.saturating_sub(display_width(&msg));
         Line::from(vec![
-            Span::raw("  "),
+            Span::styled("│ ", border_style),
             Span::styled(msg, theme.info),
             Span::raw(" ".repeat(pad)),
-            Span::raw("  "),
+            Span::styled(" │", border_style),
         ])
         .render(row_rect, buf);
 
@@ -855,6 +870,63 @@ impl ComposerState {
         }
         None
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal composer top border renderer"
+)]
+fn render_composer_top_border(
+    area: Rect,
+    buf: &mut Buffer,
+    box_w: usize,
+    shell_mode: bool,
+    visual_line_count: usize,
+    copy_notice: Option<&str>,
+    border_style: ratatui::style::Style,
+    theme: &ThemePalette,
+) {
+    let avail = box_w.saturating_sub(2);
+    let (right_tag, right_style) = if let Some(msg) = copy_notice {
+        (format!(" ✓ {msg} "), theme.success)
+    } else if visual_line_count > 1 {
+        (format!(" {visual_line_count} lines "), theme.dim)
+    } else {
+        (String::new(), theme.dim)
+    };
+    let right_w = display_width(&right_tag);
+    let show_right = !right_tag.is_empty() && avail > right_w + 4;
+    let right_suffix_w = if show_right { right_w + 1 } else { 0 };
+
+    let left_budget = avail.saturating_sub(right_suffix_w).saturating_sub(2);
+    let left_tag = if shell_mode && left_budget >= 5 {
+        crate::wrap::truncate_str_to_width(" Local shell ", left_budget)
+    } else {
+        String::new()
+    };
+    let left_used = if left_tag.is_empty() {
+        0
+    } else {
+        1 + display_width(&left_tag)
+    };
+    let mid_dashes = avail
+        .saturating_sub(left_used)
+        .saturating_sub(right_suffix_w);
+
+    let mut spans = vec![Span::styled("╭", border_style)];
+    if !left_tag.is_empty() {
+        spans.push(Span::styled("─", border_style));
+        spans.push(Span::styled(left_tag, theme.dim));
+    }
+    if mid_dashes > 0 {
+        spans.push(Span::styled("─".repeat(mid_dashes), border_style));
+    }
+    if show_right {
+        spans.push(Span::styled(right_tag, right_style));
+        spans.push(Span::styled("─", border_style));
+    }
+    spans.push(Span::styled("╮", border_style));
+    Line::from(spans).render(Rect::new(area.x, area.y, area.width, 1), buf);
 }
 
 fn recompute_search_matches(history: &[String], rs: &mut ReverseSearchState) {
@@ -1134,14 +1206,98 @@ mod tests {
                 busy: false,
                 provider_ready: true,
                 inline_hint: None,
+                copy_notice: None,
             },
         );
         assert_eq!(cursor, Some((15, 1)));
-        assert_eq!(buf.cell((49, 1)).unwrap().symbol(), " ");
+        assert_eq!(buf.cell((0, 0)).unwrap().symbol(), "╭");
+        assert_eq!(buf.cell((49, 0)).unwrap().symbol(), "╮");
+        assert_eq!(buf.cell((0, 1)).unwrap().symbol(), "│");
+        assert_eq!(buf.cell((49, 1)).unwrap().symbol(), "│");
+        assert_eq!(buf.cell((0, 2)).unwrap().symbol(), "╰");
+        assert_eq!(buf.cell((49, 2)).unwrap().symbol(), "╯");
+        assert_eq!(
+            buf.cell((0, 0)).unwrap().style().fg,
+            theme.composer_border.fg
+        );
+        assert!(
+            buf.cell((0, 0))
+                .unwrap()
+                .style()
+                .add_modifier
+                .contains(ratatui::style::Modifier::DIM)
+        );
+        assert_eq!(
+            buf.cell((49, 1)).unwrap().style().fg,
+            theme.composer_border.fg
+        );
+        assert_eq!(
+            buf.cell((0, 2)).unwrap().style().fg,
+            theme.composer_border.fg
+        );
     }
 
     #[test]
-    fn preserves_right_margin_with_tabs_and_pasted_backslashes() {
+    fn renders_subtle_border_for_multiline_and_reverse_search() {
+        for color in [true, false] {
+            let theme = ThemePalette::adaptive(color);
+            let mut comp = ComposerState::new();
+            comp.set_text("line1\nline2");
+            let h = comp.desired_height(30, 6);
+            assert_eq!(h, 4);
+            let area = Rect::new(0, 0, 30, h);
+            let mut buf = Buffer::empty(area);
+            let cursor = comp.render(
+                area,
+                &mut buf,
+                &theme,
+                ComposerRenderCtx {
+                    busy: false,
+                    provider_ready: true,
+                    inline_hint: None,
+                    copy_notice: None,
+                },
+            );
+            assert!(cursor.is_some());
+            assert_eq!(buf.cell((0, 0)).unwrap().symbol(), "╭");
+            assert_eq!(buf.cell((29, 0)).unwrap().symbol(), "╮");
+            assert_eq!(buf.cell((0, h - 1)).unwrap().symbol(), "╰");
+            assert_eq!(buf.cell((29, h - 1)).unwrap().symbol(), "╯");
+            for y in 1..h - 1 {
+                assert_eq!(buf.cell((0, y)).unwrap().symbol(), "│");
+                assert_eq!(buf.cell((29, y)).unwrap().symbol(), "│");
+            }
+            let top_row: String = (0..30)
+                .map(|x| buf.cell((x, 0)).unwrap().symbol())
+                .collect();
+            assert!(top_row.contains("2 lines"), "{top_row}");
+
+            comp.set_history(vec!["git status".to_owned()]);
+            comp.start_reverse_search();
+            let sh = comp.desired_height(30, 6);
+            let s_area = Rect::new(0, 0, 30, sh);
+            let mut s_buf = Buffer::empty(s_area);
+            let s_cursor = comp.render(
+                s_area,
+                &mut s_buf,
+                &theme,
+                ComposerRenderCtx {
+                    busy: false,
+                    provider_ready: true,
+                    inline_hint: None,
+                    copy_notice: None,
+                },
+            );
+            assert!(s_cursor.is_some());
+            assert_eq!(s_buf.cell((0, sh - 2)).unwrap().symbol(), "│");
+            assert_eq!(s_buf.cell((29, sh - 2)).unwrap().symbol(), "│");
+            assert_eq!(s_buf.cell((0, sh - 1)).unwrap().symbol(), "╰");
+            assert_eq!(s_buf.cell((29, sh - 1)).unwrap().symbol(), "╯");
+        }
+    }
+
+    #[test]
+    fn preserves_right_border_with_tabs_and_pasted_backslashes() {
         let theme = ThemePalette::adaptive(false);
         let mut comp = ComposerState::new();
         comp.set_text("a\tbcdefghijklmnop");
@@ -1156,14 +1312,19 @@ mod tests {
                 busy: false,
                 provider_ready: true,
                 inline_hint: None,
+                copy_notice: None,
             },
         );
         assert!(cursor.is_some());
-        for y in 1..h {
+        assert_eq!(buf.cell((0, 0)).unwrap().symbol(), "╭");
+        assert_eq!(buf.cell((19, 0)).unwrap().symbol(), "╮");
+        assert_eq!(buf.cell((0, h - 1)).unwrap().symbol(), "╰");
+        assert_eq!(buf.cell((19, h - 1)).unwrap().symbol(), "╯");
+        for y in 1..h.saturating_sub(1) {
             assert_eq!(
                 buf.cell((19, y)).unwrap().symbol(),
-                " ",
-                "right margin missing on row {y}"
+                "│",
+                "right border missing on row {y}"
             );
         }
 

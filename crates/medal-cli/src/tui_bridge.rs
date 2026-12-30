@@ -4,18 +4,20 @@ use std::io::{self, BufWriter, Stdout, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{Event as CrosstermEvent, EventStream, KeyEventKind, MouseEventKind};
+use crossterm::event::{
+    Event as CrosstermEvent, EventStream, KeyEventKind, MouseButton, MouseEventKind,
+};
 use futures::{FutureExt, StreamExt};
 use medal_core::{SessionSnapshot, SessionStore, ThinkingConfig, ThinkingMode};
 use medal_protocol::{AgentEvent, ApprovalDecision, EntryId, PolicyMode, SessionId};
 use medal_provider::{ModelCatalog, ModelPricing};
 use medal_store::JsonlSessionStore;
 use medal_tui::{
-    BannerInfo, CrosstermSurface, InlineTerminal, LiveTurnView, QuickSelectItem,
-    QuickSelectOverlayState, ScreenMode, SessionOption, SlashCommandItem, SlashCompleterKind,
-    StatusBarConfig, StatusBarPreset, TerminalGuard, TuiAction, TuiConfig, TuiEvent,
-    TuiSessionInfo, TuiState, desired_viewport_height, hydrate_from_entries,
-    render_fullscreen_workspace, render_inline_viewport, spawn_workspace_indexer,
+    BannerInfo, CrosstermSurface, InlineTerminal, QuickSelectItem, QuickSelectOverlayState,
+    ScreenMode, SessionOption, SlashCommandItem, SlashCompleterKind, StatusBarConfig,
+    StatusBarPreset, TerminalGuard, TuiAction, TuiConfig, TuiEvent, TuiSessionInfo, TuiState,
+    desired_viewport_height, hydrate_from_entries, render_fullscreen_workspace,
+    render_inline_viewport, spawn_workspace_indexer,
 };
 use tokio::sync::mpsc;
 
@@ -254,6 +256,7 @@ pub async fn run_tui_session(
         sandbox_installing: false,
         gateway_refresh_pending: false,
     });
+    tui_ops::spawn_saved_provider_discoveries(&ctx);
 
     let loop_res: Result<(), CliError> = async {
         if let Some(first) = initial_prompt
@@ -359,16 +362,21 @@ async fn handle_crossterm_burst(
     event_stream: &mut EventStream,
     ctx: &mut BridgeCtx,
 ) -> Result<(bool, bool), CliError> {
-    let is_wheel = matches!(
+    let is_burst_mouse = matches!(
         first,
         CrosstermEvent::Mouse(m)
-            if matches!(m.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown)
+            if matches!(
+                m.kind,
+                MouseEventKind::ScrollUp
+                    | MouseEventKind::ScrollDown
+                    | MouseEventKind::Drag(MouseButton::Left)
+            )
     );
     let (should_quit, mut drew) = handle_crossterm_event(first, ctx).await?;
-    if should_quit || !is_wheel {
+    if should_quit || !is_burst_mouse {
         return Ok((should_quit, drew));
     }
-    // 合并同一时刻堆积的滚轮惯性事件，彻底消除触控板快速滚动卡顿
+    // 合并同一时刻堆积的滚轮或拖拽选区事件，保持 60fps 流畅响应
     for _ in 0..MAX_MOUSE_COALESCE {
         let extra = match event_stream.next().now_or_never() {
             Some(Some(Ok(evt))) => evt,
@@ -376,17 +384,22 @@ async fn handle_crossterm_burst(
             Some(None) => return Ok((true, drew)),
             None => break,
         };
-        let still_wheel = matches!(
+        let still_burst = matches!(
             extra,
             CrosstermEvent::Mouse(m)
-                if matches!(m.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown)
+                if matches!(
+                    m.kind,
+                    MouseEventKind::ScrollUp
+                        | MouseEventKind::ScrollDown
+                        | MouseEventKind::Drag(MouseButton::Left)
+                )
         );
         let (quit2, drew2) = handle_crossterm_event(extra, ctx).await?;
         drew |= drew2;
         if quit2 {
             return Ok((true, drew));
         }
-        if !still_wheel {
+        if !still_burst {
             break;
         }
     }
@@ -621,10 +634,7 @@ pub(crate) fn apply_screen_actions(
 ) -> Result<(), CliError> {
     for action in actions {
         match action {
-            TuiAction::EnterAltScreen => {
-                ctx.terminal.enter_alt_screen().map_err(map_tui_err)?;
-            }
-            TuiAction::LeaveAltScreen | TuiAction::LeaveFullscreen => {
+            TuiAction::LeaveFullscreen => {
                 ctx.terminal.leave_alt_screen().map_err(map_tui_err)?;
             }
             TuiAction::EnterFullscreen { mouse_capture } => {
@@ -649,11 +659,17 @@ async fn dispatch_actions(actions: Vec<TuiAction>, ctx: &mut BridgeCtx) -> Resul
     for action in actions {
         match action {
             TuiAction::Quit => return Ok(true),
-            TuiAction::EnterAltScreen
-            | TuiAction::LeaveAltScreen
-            | TuiAction::EnterFullscreen { .. }
+            TuiAction::EnterFullscreen { .. }
             | TuiAction::LeaveFullscreen
             | TuiAction::SetMouseCapture(_) => apply_screen_actions(vec![action], ctx)?,
+            TuiAction::CopyToClipboard(text) => {
+                let _ = ctx.terminal.copy_to_clipboard(&text);
+                if std::env::var_os("SSH_CONNECTION").is_none()
+                    && std::env::var_os("SSH_TTY").is_none()
+                {
+                    spawn_os_clipboard_copy(text);
+                }
+            }
             TuiAction::RedrawScreen => {
                 ctx.terminal
                     .reset_screen_for_redraw()
@@ -1766,35 +1782,11 @@ pub(crate) fn current_terminal_width(terminal: &TuiTerminal) -> u16 {
 }
 
 fn render_current_frame(terminal: &mut TuiTerminal, state: &mut TuiState) -> Result<(), CliError> {
-    match state.screen_mode {
-        ScreenMode::Fullscreen => {
-            terminal
-                .draw_fullscreen(|area, buf| render_fullscreen_workspace(state, area, buf))
-                .map_err(map_tui_err)?;
-            return Ok(());
-        }
-        ScreenMode::FullscreenTranscript => {
-            let is_busy = state.is_busy();
-            let elapsed_ms = state.elapsed_ms;
-            let tick_count = state.tick_count;
-            let md_opts = state.md_opts();
-            let live = LiveTurnView {
-                is_busy,
-                elapsed_ms,
-                tick_count,
-                turn: &state.turn,
-            };
-            let theme = &state.theme;
-            let transcript = &state.transcript;
-            let viewer = &mut state.viewer;
-            terminal
-                .draw_fullscreen(|area, buf| {
-                    viewer.render_live(area, buf, transcript, Some(live), theme, md_opts)
-                })
-                .map_err(map_tui_err)?;
-            return Ok(());
-        }
-        ScreenMode::Inline => {}
+    if state.screen_mode == ScreenMode::Fullscreen {
+        terminal
+            .draw_fullscreen(|area, buf| render_fullscreen_workspace(state, area, buf))
+            .map_err(map_tui_err)?;
+        return Ok(());
     }
 
     let scrollback = state.take_pending_scrollback();
@@ -2026,6 +2018,57 @@ pub(crate) fn map_tui_err(err: medal_tui::TuiError) -> CliError {
         medal_tui::TuiError::Io(io_err) => CliError::Io(io_err),
         medal_tui::TuiError::Terminal(msg) => CliError::Config(msg),
     }
+}
+
+fn spawn_os_clipboard_copy(text: String) {
+    if text.is_empty() {
+        return;
+    }
+    tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt;
+        use tokio::process::Command;
+
+        #[cfg(target_os = "macos")]
+        let candidates: &[(&str, &[&str])] = &[("pbcopy", &[])];
+        #[cfg(target_os = "windows")]
+        let candidates: &[(&str, &[&str])] = &[("cmd", &["/c", "clip"])];
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let candidates: &[(&str, &[&str])] = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            &[
+                ("wl-copy", &[]),
+                ("xclip", &["-selection", "clipboard"]),
+                ("xsel", &["--clipboard", "--input"]),
+            ]
+        } else {
+            &[
+                ("xclip", &["-selection", "clipboard"]),
+                ("xsel", &["--clipboard", "--input"]),
+                ("wl-copy", &[]),
+            ]
+        };
+
+        for (bin, args) in candidates {
+            let Ok(mut child) = Command::new(bin)
+                .args(*args)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+            else {
+                continue;
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(2), stdin.write_all(text.as_bytes()))
+                        .await;
+                let _ = stdin.shutdown().await;
+                drop(stdin);
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            break;
+        }
+    });
 }
 
 #[cfg(test)]
