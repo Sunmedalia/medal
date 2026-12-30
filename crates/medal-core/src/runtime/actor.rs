@@ -148,6 +148,7 @@ impl SessionActor {
     }
 
     pub(super) async fn run(mut self) {
+        let mut cancellation = None;
         loop {
             tokio::select! {
                 maybe_msg = self.cmd_rx.recv() => {
@@ -155,6 +156,12 @@ impl SessionActor {
                         Some(ActorMessage::Command(Command::Shutdown)) | None => {
                             self.shutdown_active_task().await;
                             break;
+                        }
+                        Some(ActorMessage::Cancel(requested)) => {
+                            if self.active_task.is_some() {
+                                cancellation.get_or_insert(requested);
+                            }
+                            self.cancel_active_task(requested).await;
                         }
                         Some(ActorMessage::Command(cmd)) => {
                             self.handle_command(cmd).await;
@@ -226,6 +233,13 @@ impl SessionActor {
                     match completed {
                         CompletedTask::Turn(turn_id, res) => self.finish_turn(turn_id, res).await,
                         CompletedTask::Compaction(res, reply) => self.finish_compaction(res, reply).await,
+                    }
+                    if let Some(requested) = cancellation.take() {
+                        tracing::debug!(
+                            completion_us = requested.elapsed().as_micros(),
+                            event_backlog = self.event_tx.max_capacity() - self.event_tx.capacity(),
+                            "runtime task completed after cancel request"
+                        );
                     }
                 }
             }
@@ -359,7 +373,6 @@ impl SessionActor {
                     .await;
                 }
             }
-            Command::Cancel => self.cancel_active_task().await,
             Command::Steer { content } => self.handle_steer(content).await,
             Command::SetPolicyMode { mode } => {
                 self.publish_setting(LiveSetting::PolicyMode(mode)).await;
@@ -429,7 +442,13 @@ impl SessionActor {
             .await;
     }
 
-    async fn cancel_active_task(&self) {
+    async fn cancel_active_task(&self, requested: std::time::Instant) {
+        tracing::debug!(
+            active = self.active_task.is_some(),
+            dispatch_us = requested.elapsed().as_micros(),
+            event_backlog = self.event_tx.max_capacity() - self.event_tx.capacity(),
+            "runtime cancel dispatched"
+        );
         match &self.active_task {
             Some(ActiveTask::Turn(turn)) => {
                 turn.token.cancel();

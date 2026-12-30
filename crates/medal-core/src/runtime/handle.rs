@@ -64,6 +64,7 @@ pub(super) enum ActorMessage {
         reply: oneshot::Sender<Result<AgentEvent, CoreError>>,
     },
     Command(Command),
+    Cancel(std::time::Instant),
     SwitchModel {
         spec: Box<ModelSwitchSpec>,
         reply: oneshot::Sender<Result<(), CoreError>>,
@@ -183,8 +184,12 @@ impl SessionHandle {
 
     /// 发送任意协议 [`Command`] 到会话运行时。
     pub async fn send(&self, cmd: Command) -> Result<(), CoreError> {
+        let message = match cmd {
+            Command::Cancel => ActorMessage::Cancel(std::time::Instant::now()),
+            other => ActorMessage::Command(other),
+        };
         self.cmd_tx
-            .send(ActorMessage::Command(cmd))
+            .send(message)
             .await
             .map_err(|_| CoreError::Config {
                 message: "session runtime channel is closed".to_owned(),

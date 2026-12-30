@@ -1170,7 +1170,15 @@ impl TurnRunner {
                             return Ok(acc.finalize(stop_reason, Vec::new()));
                         }
                         Some(Ok(evt)) => {
+                            let stalled = (self.event_tx.capacity() == 0).then(std::time::Instant::now);
                             acc.apply_event(turn_id, evt, &self.event_tx).await;
+                            if let Some(start) = stalled {
+                                tracing::debug!(
+                                    capacity = self.event_tx.max_capacity(),
+                                    elapsed_us = start.elapsed().as_micros(),
+                                    "stream event processed with full queue"
+                                );
+                            }
                         }
                     }
                 }

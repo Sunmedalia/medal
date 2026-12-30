@@ -2007,3 +2007,86 @@ async fn status_matches_full_projection_across_history_and_runtime_changes() {
     assert_status_matches_snapshot(&handle).await;
     handle.shutdown().await.unwrap();
 }
+
+struct BurstProvider;
+
+#[async_trait]
+impl ModelProvider for BurstProvider {
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities::default()
+    }
+
+    async fn stream(
+        &self,
+        _: ModelRequest,
+    ) -> Result<
+        crate::ports::BoxStream<'static, Result<ModelStreamEvent, ProviderError>>,
+        ProviderError,
+    > {
+        Ok(Box::pin(stream::repeat(Ok(ModelStreamEvent::TextDelta(
+            "x".into(),
+        )))))
+    }
+}
+
+#[tokio::test]
+async fn full_stream_queue_allows_cancel_dispatch_before_ordered_completion() {
+    let mut cfg = RuntimeConfig::new("m", "sys", ".");
+    cfg.event_channel_capacity = 16;
+    let (handle, mut events) = AgentRuntime::spawn_new(
+        cfg,
+        RuntimeDeps {
+            provider: Arc::new(BurstProvider),
+            store: Arc::new(MemStore(Mutex::new(BTreeMap::new()))),
+            sandbox: Arc::new(StubSandbox),
+            registry: Arc::new(ToolRegistry::new()),
+            policy: PolicyEngine::safe_defaults(),
+            hooks: Vec::new(),
+            compactor: Arc::new(DeterministicCompactor),
+            estimator: Arc::new(HeuristicTokenEstimator),
+        },
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        handle.prompt("start").await.unwrap();
+        while events.capacity() != 0 {
+            tokio::task::yield_now().await;
+        }
+        let start = std::time::Instant::now();
+        handle.cancel().await.unwrap();
+        // 同一命令队列的屏障，公共事件仍未被消费。
+        handle.status().await.unwrap();
+        let barrier = start.elapsed();
+        assert_eq!(events.len(), 16);
+        let mut started = None;
+        let mut fragments = 0;
+        loop {
+            match events.recv().await.unwrap() {
+                AgentEvent::TurnStarted { turn_id } => started = Some(turn_id),
+                AgentEvent::ModelTextDelta { turn_id, .. } => {
+                    assert_eq!(Some(turn_id), started);
+                    fragments += 1;
+                }
+                AgentEvent::TurnCompleted {
+                    turn_id,
+                    stop_reason,
+                    ..
+                } => {
+                    assert_eq!(Some(turn_id), started);
+                    assert_eq!(stop_reason, StopReason::Cancelled);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(fragments > 0);
+        eprintln!(
+            "queue=16 cancel_barrier={barrier:?} completion={:?}",
+            start.elapsed()
+        );
+        handle.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}

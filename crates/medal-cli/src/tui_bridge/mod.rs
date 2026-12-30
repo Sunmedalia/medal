@@ -606,6 +606,27 @@ async fn refresh_snapshot_after_batch(
         .apply_tui_event(TuiEvent::GitBranchUpdated(branch), width);
 }
 
+/// 只合并同一帧内相邻、同轮、同类的可追加文本，所有其他事件都是边界。
+fn push_batch_event(batch: &mut Vec<AgentEvent>, event: AgentEvent) {
+    match (batch.last_mut(), &event) {
+        (
+            Some(AgentEvent::ModelTextDelta { turn_id, delta }),
+            AgentEvent::ModelTextDelta {
+                turn_id: next,
+                delta: part,
+            },
+        )
+        | (
+            Some(AgentEvent::ModelThinkingDelta { turn_id, delta }),
+            AgentEvent::ModelThinkingDelta {
+                turn_id: next,
+                delta: part,
+            },
+        ) if turn_id == next => delta.push_str(part),
+        _ => batch.push(event),
+    }
+}
+
 async fn handle_agent_batch(
     first: AgentEvent,
     ctx: &mut BridgeCtx,
@@ -613,13 +634,21 @@ async fn handle_agent_batch(
     let width = current_terminal_width(&ctx.terminal);
     let mut batch = Vec::with_capacity(16);
     batch.push(first);
+    let mut received = 1;
     // 非阻塞合批排空已就绪的流式事件，把单帧重绘控制在 60fps 预算内
     for _ in 1..MAX_AGENT_EVENT_BATCH {
         let Ok(next_evt) = ctx.ctrl.wired.events.try_recv() else {
             break;
         };
-        batch.push(next_evt);
+        received += 1;
+        push_batch_event(&mut batch, next_evt);
     }
+    tracing::trace!(
+        received,
+        reduced = batch.len(),
+        event_backlog = ctx.ctrl.wired.events.len(),
+        "TUI event batch"
+    );
 
     let mut immediate = false;
     let mut should_refresh_snap = false;
