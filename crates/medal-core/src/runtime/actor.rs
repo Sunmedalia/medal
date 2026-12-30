@@ -20,7 +20,7 @@ use crate::state::SessionState;
 
 use super::compaction_plan::{CompactionMode, effective_projection_for_mode, map_error_code};
 use super::config::{RuntimeConfig, RuntimeDeps, SessionSnapshot};
-use super::handle::{ActorMessage, LiveSetting};
+use super::handle::{ActorMessage, LiveSetting, Reply};
 use super::journal::SessionJournal;
 use super::turn::TurnRunner;
 
@@ -36,7 +36,10 @@ enum CompletedTask {
         TurnId,
         Result<(TokenUsage, StopReason), tokio::task::JoinError>,
     ),
-    Compaction(Result<Result<Option<SessionEntry>, CoreError>, tokio::task::JoinError>),
+    Compaction(
+        Result<Result<Option<SessionEntry>, CoreError>, tokio::task::JoinError>,
+        Option<Reply<AgentEvent>>,
+    ),
 }
 
 struct ActiveTurn {
@@ -46,6 +49,7 @@ struct ActiveTurn {
 }
 
 struct ActiveCompaction {
+    reply: Option<Reply<AgentEvent>>,
     token: CancellationToken,
     handle: JoinHandle<Result<Option<SessionEntry>, CoreError>>,
 }
@@ -134,7 +138,7 @@ impl SessionActor {
                 CompletedTask::Turn(turn.turn_id, result)
             }
             Some(ActiveTask::Compaction(comp)) => {
-                CompletedTask::Compaction((&mut comp.handle).await)
+                CompletedTask::Compaction((&mut comp.handle).await, comp.reply.take())
             }
             None => std::future::pending().await,
         }
@@ -151,6 +155,22 @@ impl SessionActor {
                         }
                         Some(ActorMessage::Command(cmd)) => {
                             self.handle_command(cmd).await;
+                        }
+                        Some(ActorMessage::Fork {target, reply}) => {
+                            let _ = reply.send(self.handle_fork(target).await);
+                        }
+                        Some(ActorMessage::Rename {title, reply}) => {
+                            let _ = reply.send(self.handle_rename_session(title).await);
+                        }
+                        Some(ActorMessage::ClearApprovals {reply}) => {
+                            let _ = reply.send(Ok(self.policy.write().await.clear_session_approvals()));
+                        }
+                        Some(ActorMessage::Compact {instructions, reply}) => {
+                            if self.active_task.is_some() {
+                                let _ = reply.send(Err(CoreError::Config {message: "cannot compact session while a task is active".into()}));
+                            } else {
+                                self.start_manual_compact(instructions, Some(reply));
+                            }
                         }
                         Some(ActorMessage::ApplySetting { setting, reply }) => {
                             let _ = reply.send(self.apply_setting(setting).await);
@@ -193,7 +213,7 @@ impl SessionActor {
                     self.active_task = None;
                     match completed {
                         CompletedTask::Turn(turn_id, res) => self.finish_turn(turn_id, res).await,
-                        CompletedTask::Compaction(res) => self.finish_compaction(res).await,
+                        CompletedTask::Compaction(res, reply) => self.finish_compaction(res, reply).await,
                     }
                 }
             }
@@ -246,55 +266,59 @@ impl SessionActor {
     async fn finish_compaction(
         &self,
         result: Result<Result<Option<SessionEntry>, CoreError>, tokio::task::JoinError>,
+        reply: Option<Reply<AgentEvent>>,
     ) {
-        match result {
-            Ok(Ok(Some(cp))) => {
-                if let EntryPayload::CompactionCheckpoint {
-                    covers_up_to,
-                    estimated_tokens,
-                    ..
-                } = cp.payload
-                {
-                    let _ = self
-                        .event_tx
-                        .send(AgentEvent::ContextCompacted {
-                            checkpoint_id: cp.id,
-                            covers_up_to,
-                            estimated_tokens,
-                        })
+        let outcome = match result {
+            Ok(Ok(Some(SessionEntry {
+                id,
+                payload:
+                    EntryPayload::CompactionCheckpoint {
+                        covers_up_to,
+                        estimated_tokens,
+                        ..
+                    },
+                ..
+            }))) => Ok(AgentEvent::ContextCompacted {
+                checkpoint_id: id,
+                covers_up_to,
+                estimated_tokens,
+            }),
+            Ok(Ok(_)) => Err(CoreError::Config {
+                message: "nothing to compact in active branch".into(),
+            }),
+            Ok(Err(err)) => Err(err),
+            Err(err) => {
+                let message = format!("compaction task panicked or aborted: {err}");
+                if let Some(reply) = reply {
+                    let _ = reply.send(Err(CoreError::Config { message }));
+                } else {
+                    self.emit_error(None, ErrorCode::Internal, message, true)
                         .await;
                 }
+                return;
             }
-            Ok(Ok(None)) => {
-                self.emit_error(
-                    None,
-                    ErrorCode::InvalidState,
-                    "nothing to compact in active branch".to_owned(),
-                    true,
-                )
-                .await;
+        };
+        if let Some(reply) = reply {
+            let _ = reply.send(outcome);
+            return;
+        }
+        match outcome {
+            Ok(event) => {
+                let _ = self.event_tx.send(event).await;
             }
-            Ok(Err(CoreError::Cancelled)) => {
+            Err(CoreError::Cancelled) => {
                 self.emit_error(
                     None,
                     ErrorCode::Cancelled,
-                    "compaction cancelled".to_owned(),
+                    "compaction cancelled".into(),
                     true,
                 )
                 .await;
             }
-            Ok(Err(err)) => {
+            Err(CoreError::Config { message }) => self.emit_busy_error(&message).await,
+            Err(err) => {
                 self.emit_error(None, map_error_code(&err), err.to_string(), true)
                     .await;
-            }
-            Err(err) => {
-                self.emit_error(
-                    None,
-                    ErrorCode::Internal,
-                    format!("compaction task panicked or aborted: {err}"),
-                    true,
-                )
-                .await;
             }
         }
     }
@@ -331,7 +355,19 @@ impl SessionActor {
             Command::SetThinking { thinking } => {
                 self.publish_setting(LiveSetting::Thinking(thinking)).await;
             }
-            Command::RenameSession { title } => self.handle_rename_session(title).await,
+            Command::RenameSession { title } => match self.handle_rename_session(title).await {
+                Ok(Some(title)) => {
+                    let _ = self
+                        .event_tx
+                        .send(AgentEvent::SessionRenamed { title })
+                        .await;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    self.emit_error(None, map_error_code(&err), err.to_string(), true)
+                        .await;
+                }
+            },
             Command::ClearSessionApprovals => {
                 let cleared_count = self.policy.write().await.clear_session_approvals();
                 let _ = self
@@ -345,17 +381,24 @@ impl SessionActor {
                     self.emit_busy_error("cannot compact session while a task is active")
                         .await;
                 } else {
-                    self.start_manual_compact(instructions);
+                    self.start_manual_compact(instructions, None);
                 }
             }
-            Command::Fork { from_entry_id } => {
-                if self.active_task.is_some() {
-                    self.emit_busy_error("cannot fork session while a task is active")
+            Command::Fork { from_entry_id } => match self.handle_fork(from_entry_id).await {
+                Ok(new_head_id) => {
+                    let _ = self
+                        .event_tx
+                        .send(AgentEvent::SessionForked {
+                            from_entry_id,
+                            new_head_id,
+                        })
                         .await;
-                } else {
-                    self.handle_fork(from_entry_id).await;
                 }
-            }
+                Err(err) => {
+                    self.emit_error(None, map_error_code(&err), err.to_string(), true)
+                        .await;
+                }
+            },
             Command::Shutdown => {}
             _ => {
                 self.emit_error(
@@ -538,51 +581,29 @@ impl SessionActor {
         Ok(event)
     }
 
-    async fn handle_rename_session(&mut self, title: String) {
+    async fn handle_rename_session(&mut self, title: String) -> Result<Option<String>, CoreError> {
         if matches!(self.active_task, Some(ActiveTask::Compaction(_))) {
-            self.emit_busy_error("cannot rename session while compaction is active")
-                .await;
-            return;
+            return Err(CoreError::Config {
+                message: "cannot rename session while compaction is active".into(),
+            });
         }
-
-        let trimmed = title.trim().to_owned();
-        if trimmed.is_empty() {
-            self.emit_error(
-                None,
-                ErrorCode::InvalidState,
-                "session title must not be empty".to_owned(),
-                true,
-            )
-            .await;
-            return;
+        let title = title.trim().to_owned();
+        if title.is_empty() {
+            return Err(CoreError::Config {
+                message: "session title must not be empty".into(),
+            });
         }
-
         if matches!(self.active_task, Some(ActiveTask::Turn(_))) {
-            // 运行中 Turn 期间延迟到 Turn 结束后再落盘，避免在 ToolUse/ToolResults 间插入无关节点
-            self.pending_rename = Some(trimmed);
-            return;
+            // 不在 ToolUse 与 ToolResults 之间插入标题节点。
+            self.pending_rename = Some(title);
+            return Ok(None);
         }
-
-        if let Err(err) = self
-            .journal
+        self.journal
             .append_payload(EntryPayload::SessionRenamed {
-                title: trimmed.clone(),
+                title: title.clone(),
             })
-            .await
-        {
-            self.emit_error(
-                None,
-                ErrorCode::Store,
-                format!("failed to persist session title: {err}"),
-                true,
-            )
-            .await;
-            return;
-        }
-        let _ = self
-            .event_tx
-            .send(AgentEvent::SessionRenamed { title: trimmed })
-            .await;
+            .await?;
+        Ok(Some(title))
     }
 
     async fn handle_update_system_prompt(
@@ -652,7 +673,11 @@ impl SessionActor {
         Ok(snapshot)
     }
 
-    fn start_manual_compact(&mut self, instructions: Option<String>) {
+    fn start_manual_compact(
+        &mut self,
+        instructions: Option<String>,
+        reply: Option<Reply<AgentEvent>>,
+    ) {
         let token = self.session_token.child_token();
         let runner = TurnRunner::from_actor(self, token.clone());
         let handle = tokio::spawn(async move {
@@ -660,10 +685,19 @@ impl SessionActor {
                 .compact_active_branch(instructions, CompactionMode::Full, true, false)
                 .await
         });
-        self.active_task = Some(ActiveTask::Compaction(ActiveCompaction { token, handle }));
+        self.active_task = Some(ActiveTask::Compaction(ActiveCompaction {
+            reply,
+            token,
+            handle,
+        }));
     }
 
-    async fn handle_fork(&mut self, from_entry_id: EntryId) {
+    async fn handle_fork(&mut self, from_entry_id: EntryId) -> Result<EntryId, CoreError> {
+        if self.active_task.is_some() {
+            return Err(CoreError::Config {
+                message: "cannot fork session while a task is active".into(),
+            });
+        }
         let (before_model, before_provider, before_policy_mode) = self
             .journal
             .with_state(|s| {
@@ -675,82 +709,66 @@ impl SessionActor {
             })
             .await;
 
-        match self.journal.fork_to(from_entry_id).await {
-            Ok(new_head_id) => {
-                // 同步活跃分支的持久化思考/模型/Provider/策略元数据到内存态，但不额外发射变更事件以保持 Fork 单事件契约
-                let (after_model, after_provider, after_thinking, after_policy_mode) = self
-                    .journal
-                    .with_state(|s| {
-                        (
-                            s.model().map(str::to_owned),
-                            s.provider().map(str::to_owned),
-                            s.thinking().cloned(),
-                            s.policy_mode(),
-                        )
-                    })
-                    .await;
+        let new_head_id = self.journal.fork_to(from_entry_id).await?;
+        // 同步活跃分支的持久化思考/模型/Provider/策略元数据到内存态，但不额外发射变更事件以保持 Fork 单事件契约
+        let (after_model, after_provider, after_thinking, after_policy_mode) = self
+            .journal
+            .with_state(|s| {
+                (
+                    s.model().map(str::to_owned),
+                    s.provider().map(str::to_owned),
+                    s.thinking().cloned(),
+                    s.policy_mode(),
+                )
+            })
+            .await;
 
-                if !self.config.lock_thinking_on_fork && self.config.use_saved_thinking {
-                    let next_thinking =
-                        after_thinking.unwrap_or_else(|| self.initial_thinking.clone());
-                    *self.thinking.write().await = next_thinking.clone();
-                    self.config.projection.thinking = next_thinking;
-                }
+        if !self.config.lock_thinking_on_fork && self.config.use_saved_thinking {
+            let next_thinking = after_thinking.unwrap_or_else(|| self.initial_thinking.clone());
+            *self.thinking.write().await = next_thinking.clone();
+            self.config.projection.thinking = next_thinking;
+        }
 
-                if !self.config.lock_model_on_fork {
-                    let model_changed = after_model != before_model;
-                    if model_changed && let Some(reverted_model) = after_model {
-                        self.config.model.clone_from(&reverted_model);
-                        self.config.projection.model_override = Some(reverted_model);
-                    }
-                    // 旧日志可能始终缺少 provider。切换模型时必须清空上一模型的运行时值，
-                    // 交由应用按新模型重新解析。显式锁定时保留模型与 provider 整体。
-                    if model_changed || after_provider != before_provider {
-                        self.config.provider = after_provider;
-                    }
-                }
-                if !self.config.read_only_locked
-                    && self.config.restore_mode_on_fork
-                    && after_policy_mode != before_policy_mode
-                {
-                    let next_mode = after_policy_mode.unwrap_or(self.initial_policy_mode);
-                    let allow_mode = match next_mode {
-                        PolicyMode::BypassApprovals => {
-                            self.config.restore_bypass_modes_on_fork && self.config.sandbox_enabled
-                        }
-                        PolicyMode::DangerouslyBypassAll => {
-                            self.config.restore_bypass_modes_on_fork
-                        }
-                        _ => true,
-                    };
-                    if allow_mode {
-                        self.policy.write().await.set_mode(next_mode);
-                        self.policy_revision
-                            .send_modify(|rev| *rev = rev.wrapping_add(1));
-                    }
-                }
-
-                let next_anchor_after = if self.config.projection.system_prompt_override.is_some()
-                    || self.config.projection.system_prompt_suffix.is_some()
-                {
-                    self.journal.with_state(SessionState::head).await
-                } else {
-                    None
-                };
-                *self.usage_anchor_after.write().await = next_anchor_after;
-                let _ = self
-                    .event_tx
-                    .send(AgentEvent::SessionForked {
-                        from_entry_id,
-                        new_head_id,
-                    })
-                    .await;
+        if !self.config.lock_model_on_fork {
+            let model_changed = after_model != before_model;
+            if model_changed && let Some(reverted_model) = after_model {
+                self.config.model.clone_from(&reverted_model);
+                self.config.projection.model_override = Some(reverted_model);
             }
-            Err(err) => {
-                self.emit_error(None, ErrorCode::InvalidState, err.to_string(), true)
-                    .await;
+            // 旧日志可能始终缺少 provider。切换模型时必须清空上一模型的运行时值，
+            // 交由应用按新模型重新解析。显式锁定时保留模型与 provider 整体。
+            if model_changed || after_provider != before_provider {
+                self.config.provider = after_provider;
             }
         }
+        if !self.config.read_only_locked
+            && self.config.restore_mode_on_fork
+            && after_policy_mode != before_policy_mode
+        {
+            let next_mode = after_policy_mode.unwrap_or(self.initial_policy_mode);
+            let allow_mode = match next_mode {
+                PolicyMode::BypassApprovals => {
+                    self.config.restore_bypass_modes_on_fork && self.config.sandbox_enabled
+                }
+                PolicyMode::DangerouslyBypassAll => self.config.restore_bypass_modes_on_fork,
+                _ => true,
+            };
+            if allow_mode {
+                self.policy.write().await.set_mode(next_mode);
+                self.policy_revision
+                    .send_modify(|rev| *rev = rev.wrapping_add(1));
+            }
+        }
+
+        let next_anchor_after = if self.config.projection.system_prompt_override.is_some()
+            || self.config.projection.system_prompt_suffix.is_some()
+        {
+            self.journal.with_state(SessionState::head).await
+        } else {
+            None
+        };
+        *self.usage_anchor_after.write().await = next_anchor_after;
+        Ok(new_head_id)
     }
 
     async fn start_turn(&mut self, initial_prompt: Vec<ContentBlock>) {

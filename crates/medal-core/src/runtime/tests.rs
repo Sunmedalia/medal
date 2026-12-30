@@ -932,7 +932,10 @@ async fn mid_turn_config_commands_do_not_interleave_tool_use_and_results() {
         ))
         .await
         .unwrap();
-    handle.rename_session("deferred title").await.unwrap();
+    assert_eq!(
+        handle.rename_confirmed("deferred title").await.unwrap(),
+        None
+    );
 
     release.notify_one();
     let mut saw_renamed = false;
@@ -1549,4 +1552,115 @@ async fn reconfiguration_is_atomic_and_does_not_wait_for_event_capacity() {
     assert_eq!(replay.policy_mode(), Some(live.policy_mode));
     assert_eq!(replay.model(), Some("model-b"));
     handle.shutdown().await.unwrap();
+}
+
+async fn control_session(
+    compactor: Arc<dyn CompactionStrategy>,
+) -> (SessionHandle, tokio::sync::mpsc::Receiver<AgentEvent>) {
+    let mut cfg = RuntimeConfig::new("model-a", "sys", ".");
+    cfg.event_channel_capacity = 16;
+    AgentRuntime::spawn_new(
+        cfg,
+        RuntimeDeps {
+            provider: Arc::new(FixedProvider("response")),
+            store: Arc::new(MemStore(Mutex::new(BTreeMap::new()))),
+            sandbox: Arc::new(StubSandbox),
+            registry: Arc::new(ToolRegistry::new()),
+            policy: PolicyEngine::safe_defaults(),
+            hooks: Vec::new(),
+            compactor,
+            estimator: Arc::new(HeuristicTokenEstimator),
+        },
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn confirmed_commands_preserve_full_event_queue_and_reject_after_shutdown() {
+    let (handle, mut rx) = control_session(Arc::new(DeterministicCompactor)).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let target = handle.active_branch().await.unwrap()[0].id;
+        for n in 0..15 {
+            handle.rename_session(format!("old-{n}")).await.unwrap();
+        }
+        handle.snapshot().await.unwrap();
+        assert_eq!(rx.capacity(), 0);
+        assert!(handle.rename_confirmed(" ").await.is_err());
+        assert_eq!(handle.rename_confirmed(" new ").await.unwrap().as_deref(), Some("new"));
+        assert_eq!(handle.clear_approvals_confirmed().await.unwrap(), 0);
+        let head = handle.fork_confirmed(target).await.unwrap();
+        assert_eq!(handle.snapshot().await.unwrap().head_entry_id, Some(head));
+        assert!(handle.compact_confirmed(None).await.is_err());
+        assert!(matches!(rx.recv().await, Some(AgentEvent::SessionReady {..})));
+        for n in 0..15 {
+            assert!(matches!(rx.recv().await, Some(AgentEvent::SessionRenamed {title}) if title == format!("old-{n}")));
+        }
+        assert!(rx.is_empty());
+        handle.shutdown().await.unwrap();
+        assert!(handle.clear_approvals_confirmed().await.is_err());
+    }).await.unwrap();
+}
+
+struct BlockingCompactor(Arc<tokio::sync::Notify>);
+
+#[async_trait]
+impl CompactionStrategy for BlockingCompactor {
+    async fn compact(
+        &self,
+        _: CompactionRequest,
+        cancel: CancellationToken,
+    ) -> Result<crate::ports::CompactionResult, CoreError> {
+        self.0.notify_one();
+        cancel.cancelled().await;
+        Err(CoreError::Cancelled)
+    }
+}
+
+#[tokio::test]
+async fn confirmed_compaction_routes_cancellation_and_shutdown_to_the_waiter() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let (handle, mut rx) = control_session(Arc::new(BlockingCompactor(entered.clone()))).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        handle.prompt("start").await.unwrap();
+        while !matches!(rx.recv().await.unwrap(), AgentEvent::TurnCompleted { .. }) {}
+        for shutdown in [false, true] {
+            let caller = handle.clone();
+            let pending = tokio::spawn(async move { caller.compact_confirmed(None).await });
+            entered.notified().await;
+            assert!(handle.compact_confirmed(None).await.is_err());
+            if shutdown {
+                handle.shutdown().await.unwrap();
+                assert!(pending.await.unwrap().is_err());
+            } else {
+                handle.cancel().await.unwrap();
+                assert!(matches!(pending.await.unwrap(), Err(CoreError::Cancelled)));
+            }
+            assert!(rx.is_empty());
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn confirmed_compaction_returns_the_committed_checkpoint_only_to_its_caller() {
+    let (handle, mut rx) = control_session(Arc::new(DeterministicCompactor)).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        handle.prompt("start").await.unwrap();
+        while !matches!(rx.recv().await.unwrap(), AgentEvent::TurnCompleted { .. }) {}
+        let AgentEvent::ContextCompacted { checkpoint_id, .. } =
+            handle.compact_confirmed(None).await.unwrap()
+        else {
+            panic!("expected a checkpoint");
+        };
+        assert_eq!(
+            handle.snapshot().await.unwrap().head_entry_id,
+            Some(checkpoint_id)
+        );
+        assert!(rx.is_empty());
+        handle.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
 }

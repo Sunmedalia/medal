@@ -26,7 +26,24 @@ pub enum LiveSetting {
     Thinking(ThinkingConfig),
 }
 
+pub(super) type Reply<T> = oneshot::Sender<Result<T, CoreError>>;
+
 pub(super) enum ActorMessage {
+    Fork {
+        target: EntryId,
+        reply: Reply<EntryId>,
+    },
+    Rename {
+        title: String,
+        reply: Reply<Option<String>>,
+    },
+    ClearApprovals {
+        reply: Reply<usize>,
+    },
+    Compact {
+        instructions: Option<String>,
+        reply: Reply<AgentEvent>,
+    },
     ApplySetting {
         setting: LiveSetting,
         reply: oneshot::Sender<Result<AgentEvent, CoreError>>,
@@ -62,18 +79,60 @@ impl fmt::Debug for SessionHandle {
 }
 
 impl SessionHandle {
-    /// 返回本次设置的确认事件，不向公共事件流重复投递。
-    pub async fn apply_setting(&self, setting: LiveSetting) -> Result<AgentEvent, CoreError> {
+    async fn request<T>(
+        &self,
+        build: impl FnOnce(Reply<T>) -> ActorMessage,
+    ) -> Result<T, CoreError> {
         let (reply, response) = oneshot::channel();
         self.cmd_tx
-            .send(ActorMessage::ApplySetting { setting, reply })
+            .send(build(reply))
             .await
             .map_err(|_| CoreError::Config {
                 message: "session runtime channel is closed".to_owned(),
             })?;
         response.await.map_err(|_| CoreError::Config {
-            message: "session runtime terminated before acknowledging setting".to_owned(),
+            message: "session runtime terminated before acknowledging request".to_owned(),
         })?
+    }
+
+    /// 返回本次设置的确认事件，不向公共事件流重复投递。
+    pub async fn apply_setting(&self, setting: LiveSetting) -> Result<AgentEvent, CoreError> {
+        self.request(|reply| ActorMessage::ApplySetting { setting, reply })
+            .await
+    }
+
+    /// 等待分叉持久化并返回新的分支头。
+    pub async fn fork_confirmed(&self, target: EntryId) -> Result<EntryId, CoreError> {
+        self.request(|reply| ActorMessage::Fork { target, reply })
+            .await
+    }
+
+    /// 返回已持久化的标题。回合中返回 None 表示已排队，落盘后由公共事件通知。
+    pub async fn rename_confirmed(
+        &self,
+        title: impl Into<String>,
+    ) -> Result<Option<String>, CoreError> {
+        let title = title.into();
+        self.request(|reply| ActorMessage::Rename { title, reply })
+            .await
+    }
+
+    /// 返回本次清除的审批数。
+    pub async fn clear_approvals_confirmed(&self) -> Result<usize, CoreError> {
+        self.request(|reply| ActorMessage::ClearApprovals { reply })
+            .await
+    }
+
+    /// 等待手动压缩完成。可通过另一个句柄调用 cancel 取消。
+    pub async fn compact_confirmed(
+        &self,
+        instructions: Option<String>,
+    ) -> Result<AgentEvent, CoreError> {
+        self.request(|reply| ActorMessage::Compact {
+            instructions,
+            reply,
+        })
+        .await
     }
 
     /// 返回绑定的会话 ID。
