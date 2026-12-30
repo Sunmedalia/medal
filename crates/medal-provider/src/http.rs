@@ -21,6 +21,20 @@ use serde_json::{Value, json};
 
 use crate::sse::{DEFAULT_MAX_SSE_BUFFER_BYTES, SseDecoder, SseFrame};
 
+/// 请求构造会读取并校验本地 Blob、编码媒体、序列化大段历史，统一交给阻塞线程池。
+pub(crate) async fn encode_request(
+    build: impl FnOnce() -> Value + Send + 'static,
+) -> Result<Vec<u8>, ProviderError> {
+    tokio::task::spawn_blocking(move || serde_json::to_vec(&build()))
+        .await
+        .map_err(|err| ProviderError::InvalidRequest {
+            message: format!("request preparation task failed: {err}"),
+        })?
+        .map_err(|err| ProviderError::InvalidRequest {
+            message: format!("failed to encode provider request: {err}"),
+        })
+}
+
 /// 允许从本地外置 `BlobRef` 加载的最大媒体字节数（20 MiB）。
 const MAX_MEDIA_BLOB_BYTES: u64 = 20 * 1024 * 1024;
 
@@ -1416,6 +1430,18 @@ mod tests {
     use reqwest::header::HeaderValue;
 
     use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn request_building_runs_off_the_runtime_thread() -> Result<(), ProviderError> {
+        let runtime_thread = std::thread::current().id();
+        let encoded = encode_request(move || {
+            assert_ne!(std::thread::current().id(), runtime_thread);
+            json!({"content":"hello"})
+        })
+        .await?;
+        assert_eq!(encoded, br#"{"content":"hello"}"#);
+        Ok(())
+    }
 
     #[test]
     fn classifies_http_status_codes_and_retry_after_including_503_529_and_cap() {

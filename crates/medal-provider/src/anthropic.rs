@@ -359,7 +359,13 @@ impl ModelProvider for AnthropicProvider {
     ) -> Result<BoxStream<'static, Result<ModelStreamEvent, ProviderError>>, ProviderError> {
         let url = crate::gateway::anthropic_endpoint(&self.config.base_url, "messages")?;
 
-        let send_with_config = |cfg: &AnthropicConfig, body: &Value| {
+        let request = Arc::new(request);
+        let prepare = |cfg: &AnthropicConfig| {
+            let request = Arc::clone(&request);
+            let config = cfg.clone();
+            crate::http::encode_request(move || build_request_body(&request, &config))
+        };
+        let send_with_config = |cfg: &AnthropicConfig, body: Vec<u8>| {
             let mut req_builder = self
                 .client
                 .post(url.clone())
@@ -376,13 +382,13 @@ impl ModelProvider for AnthropicProvider {
                 req_builder = req_builder.header("anthropic-beta", cfg.beta_headers.join(","));
             }
             req_builder = apply_safe_extra_headers(req_builder, &cfg.extra_headers);
-            req_builder.json(body).send()
+            req_builder.body(body).send()
         };
 
         let response = if self.downgraded_legacy.load(Ordering::Acquire) {
             let legacy_cfg = self.config.downgraded_to_legacy_2023();
-            let legacy_body = build_request_body(&request, &legacy_cfg);
-            let resp = send_with_config(&legacy_cfg, &legacy_body)
+            let legacy_body = prepare(&legacy_cfg).await?;
+            let resp = send_with_config(&legacy_cfg, legacy_body)
                 .await
                 .map_err(map_reqwest_error)?;
             if !resp.status().is_success() {
@@ -393,8 +399,8 @@ impl ModelProvider for AnthropicProvider {
             }
             resp
         } else {
-            let body = build_request_body(&request, &self.config);
-            let resp = send_with_config(&self.config, &body)
+            let body = prepare(&self.config).await?;
+            let resp = send_with_config(&self.config, body)
                 .await
                 .map_err(map_reqwest_error)?;
 
@@ -413,8 +419,8 @@ impl ModelProvider for AnthropicProvider {
                     && should_attempt_legacy_2023_fallback(status, &err_body)
                 {
                     let legacy_cfg = self.config.downgraded_to_legacy_2023();
-                    let legacy_body = build_request_body(&request, &legacy_cfg);
-                    if let Ok(fallback) = send_with_config(&legacy_cfg, &legacy_body).await
+                    let legacy_body = prepare(&legacy_cfg).await?;
+                    if let Ok(fallback) = send_with_config(&legacy_cfg, legacy_body).await
                         && fallback.status().is_success()
                     {
                         self.downgraded_legacy.store(true, Ordering::Release);

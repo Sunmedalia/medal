@@ -174,12 +174,14 @@ impl ModelProvider for OllamaProvider {
         request: ModelRequest,
     ) -> Result<BoxStream<'static, Result<ModelStreamEvent, ProviderError>>, ProviderError> {
         let url = format!("{}/api/chat", self.config.base_url.trim_end_matches('/'));
-        let body = build_request_body(&request, &self.config);
+        let config = self.config.clone();
+        let body =
+            crate::http::encode_request(move || build_request_body(&request, &config)).await?;
         let response = self
             .client
             .post(url)
             .header("content-type", "application/json")
-            .json(&body)
+            .body(body)
             .send()
             .await
             .map_err(map_reqwest_error)?;

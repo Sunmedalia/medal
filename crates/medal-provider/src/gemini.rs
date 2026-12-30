@@ -265,7 +265,11 @@ impl ModelProvider for GeminiProvider {
             .unwrap_or(&request.model);
         let model_path = utf8_percent_encode(raw_model, GEMINI_MODEL_ENCODE_SET);
         let url = format!("{base}/v1beta/models/{model_path}:streamGenerateContent?alt=sse");
-        let body = build_request_body(&request, self.config.cached_content.as_deref());
+        let cached_content = self.config.cached_content.clone();
+        let body = crate::http::encode_request(move || {
+            build_request_body(&request, cached_content.as_deref())
+        })
+        .await?;
 
         let cred = self.config.credential.resolve().await?;
         let mut req_builder = self
@@ -283,7 +287,7 @@ impl ModelProvider for GeminiProvider {
         req_builder = apply_safe_extra_headers(req_builder, &self.config.extra_headers);
 
         let response = req_builder
-            .json(&body)
+            .body(body)
             .send()
             .await
             .map_err(map_reqwest_error)?;

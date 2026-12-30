@@ -188,11 +188,8 @@ impl ModelProvider for BedrockProvider {
                 message: "Bedrock URL missing host".to_owned(),
             })?;
 
-        let body_val = build_converse_request_body(&request);
         let body_bytes =
-            serde_json::to_vec(&body_val).map_err(|err| ProviderError::InvalidRequest {
-                message: format!("failed to serialize Bedrock request: {err}"),
-            })?;
+            crate::http::encode_request(move || build_converse_request_body(&request)).await?;
 
         let signed = sign_sigv4_headers(
             &SigV4Params {
