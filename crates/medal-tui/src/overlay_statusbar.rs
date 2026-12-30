@@ -122,6 +122,13 @@ impl StatusBarOverlayState {
         preview_h.saturating_add(list_h + 4).min(max_height.max(8))
     }
 
+    /// 处理鼠标滚轮滚动以移动设置项焦点。
+    pub fn handle_mouse_scroll(&mut self, up: bool) -> bool {
+        let rows = Self::rows();
+        self.move_selection(&rows, !up);
+        true
+    }
+
     /// 处理按键事件；返回 `(keep_open, actions)`。
     pub fn handle_key(&mut self, key: KeyEvent) -> (bool, Vec<TuiAction>) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -697,6 +704,8 @@ mod tests {
             workspace_name: "medal",
             git_branch: Some("main"),
             session_id: SessionId::new(),
+            bg_job_count: 0,
+            bg_jobs_summary: None,
             is_fullscreen: false,
             ctrl_c_armed: false,
             esc_armed: false,

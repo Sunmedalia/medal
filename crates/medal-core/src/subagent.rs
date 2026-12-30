@@ -243,6 +243,8 @@ impl SubagentSpawner {
         child_projection.model_override = None;
         child_projection.system_prompt_override = None;
         child_projection.system_prompt_suffix = None;
+        child_projection.trailing_user_reminder = None;
+        child_projection.usage_anchor_after = None;
         child_projection.cache_key = None;
         if let Some(thinking) = spec.thinking_override {
             child_projection.thinking = thinking;
@@ -286,9 +288,8 @@ async fn drive_child_events(
     child_cancel: &CancellationToken,
     progress: &ProgressSender,
 ) -> Result<SubagentResult, CoreError> {
-    let mut all_text = String::new();
+    let mut prior_steps: Vec<String> = Vec::new();
     let mut step_text = String::new();
-    let mut need_step_separator = false;
     let mut last_error: Option<String> = None;
 
     loop {
@@ -306,20 +307,14 @@ async fn drive_child_events(
             maybe_evt = event_rx.recv() => {
                 match maybe_evt {
                     Some(AgentEvent::ModelTextDelta { delta, .. }) => {
-                        if need_step_separator {
-                            if !all_text.is_empty() && !all_text.ends_with('\n') && !delta.starts_with('\n') {
-                                all_text.push('\n');
-                            }
-                            need_step_separator = false;
-                        }
                         step_text.push_str(&delta);
-                        all_text.push_str(&delta);
                     }
                     Some(AgentEvent::ToolStarted { tool_name, .. }) => {
-                        step_text.clear();
-                        if !all_text.is_empty() {
-                            need_step_separator = true;
+                        let trimmed = step_text.trim();
+                        if !trimmed.is_empty() {
+                            prior_steps.push(trimmed.to_owned());
                         }
+                        step_text.clear();
                         progress.emit(format!("[subagent] running {tool_name}"));
                     }
                     Some(AgentEvent::ToolFinished { tool_name, is_error, .. }) => {
@@ -339,11 +334,7 @@ async fn drive_child_events(
                                 message: detail,
                             }));
                         }
-                        let final_text = if step_text.trim().is_empty() {
-                            all_text.trim().to_owned()
-                        } else {
-                            step_text.trim().to_owned()
-                        };
+                        let final_text = select_subagent_final_text(&prior_steps, &step_text);
                         return Ok(SubagentResult {
                             session_id: child_session_id,
                             final_text,
@@ -381,6 +372,120 @@ async fn drive_child_events(
     }
 }
 
+fn select_subagent_final_text(prior_steps: &[String], last_step: &str) -> String {
+    const SUBSTANTIVE_TEXT_CHARS: usize = 120;
+
+    let last = last_step.trim();
+    let non_empty_prior: Vec<&str> = prior_steps
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|step| !step.is_empty())
+        .collect();
+    if last.is_empty() {
+        return non_empty_prior.join("\n\n");
+    }
+    if non_empty_prior.is_empty() {
+        return last.to_owned();
+    }
+
+    // 逐条检查单个前序步骤是否具备实质性内容（避免对 join("\n\n") 后的拼接串误判包含换行）
+    let has_substantive_prior_step = non_empty_prior
+        .iter()
+        .any(|step| step.chars().count() >= SUBSTANTIVE_TEXT_CHARS || step.contains('\n'));
+    if is_trivial_acknowledgment(last) && has_substantive_prior_step {
+        format!("{}\n\n{last}", non_empty_prior.join("\n\n"))
+    } else {
+        last.to_owned()
+    }
+}
+
+fn is_trivial_acknowledgment(text: &str) -> bool {
+    let trimmed = text.trim_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '.' | '!'
+                    | '?'
+                    | ','
+                    | ';'
+                    | ':'
+                    | '-'
+                    | '—'
+                    | '…'
+                    | '。'
+                    | '！'
+                    | '？'
+                    | '，'
+                    | '、'
+                    | '"'
+                    | '\''
+                    | ')'
+                    | ']'
+            )
+    });
+    if trimmed.is_empty() {
+        return true;
+    }
+    let normalized = trimmed
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    matches!(
+        normalized.as_str(),
+        "done"
+            | "all done"
+            | "done now"
+            | "i'm done"
+            | "im done"
+            | "i am done"
+            | "completed"
+            | "complete"
+            | "task completed"
+            | "task complete"
+            | "task is done"
+            | "task is complete"
+            | "all tasks completed"
+            | "all set"
+            | "finished"
+            | "all finished"
+            | "ok"
+            | "okay"
+            | "got it"
+            | "understood"
+            | "noted"
+            | "acknowledged"
+            | "thanks"
+            | "thank you"
+            | "sure"
+            | "confirmed"
+            | "ready"
+            | "that's all"
+            | "thats all"
+            | "that is all"
+            | "that's it"
+            | "thats it"
+            | "that is it"
+            | "nothing else"
+            | "updated"
+            | "saved"
+            | "recorded"
+            | "logged"
+            | "完成"
+            | "已完成"
+            | "好了"
+            | "好的"
+            | "收到"
+            | "明白"
+            | "搞定"
+            | "已搞定"
+            | "结束了"
+            | "已更新"
+            | "已保存"
+    )
+}
+
 fn sanitize_subagent_error(raw: &str) -> String {
     let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut chars = collapsed.chars();
@@ -391,5 +496,63 @@ fn sanitize_subagent_error(raw: &str) -> String {
         "unknown failure".to_owned()
     } else {
         head
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_subagent_final_text_preserves_substantive_analysis_before_tiny_ack() {
+        let detailed = "Found 3 critical bugs:\n1. policy.rs consume_balanced_parens ignores nested quotes\n2. pipeline.rs hangs on leaked ProgressSender\n3. runtime.rs swallows triggering user message on overflow";
+        for ack in [
+            "Done.",
+            "All set!",
+            "Completed.",
+            "OK",
+            "Got it.",
+            "Finished",
+        ] {
+            let combined = select_subagent_final_text(&[detailed.to_owned()], ack);
+            assert!(combined.contains("Found 3 critical bugs:"), "ack={ack}");
+            assert!(
+                combined.contains("policy.rs consume_balanced_parens"),
+                "ack={ack}"
+            );
+            assert!(combined.ends_with(ack), "ack={ack}");
+        }
+
+        // 多个短过渡旁白拼接产生的 `\n\n` 不得被误判为实质性前序内容，且简短精确结论不得被污染
+        let two_narrations = vec![
+            "Let me read file A.".to_owned(),
+            "Now checking file B.".to_owned(),
+        ];
+        for concise_answer in ["Yes, line 12.", "42", "No, it is safe."] {
+            assert_eq!(
+                select_subagent_final_text(&two_narrations, concise_answer),
+                concise_answer
+            );
+            assert_eq!(
+                select_subagent_final_text(&[detailed.to_owned()], concise_answer),
+                concise_answer
+            );
+        }
+        assert_eq!(
+            select_subagent_final_text(&two_narrations, "Done."),
+            "Done."
+        );
+
+        // 短过渡旁白 + 完整最终总结：仅保留最终总结
+        let final_report = "Complete audit report: checked all 12 files in crates/medal-core/src and verified all invariants hold with full test coverage across lexer, pipeline, compaction, and subagent.";
+        let only_final =
+            select_subagent_final_text(&["Let me check the files.".to_owned()], final_report);
+        assert_eq!(only_final, final_report);
+
+        // 末尾为空时回退前序文本
+        assert_eq!(
+            select_subagent_final_text(&["Analysis complete.".to_owned()], "   "),
+            "Analysis complete."
+        );
     }
 }

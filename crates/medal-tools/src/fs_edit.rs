@@ -1,6 +1,7 @@
 //! `edit_file` 工具：支持 3 级保守匹配（精确 -> 行尾归一化 -> 行尾空白容错）、陈旧检测与原子写盘的局部编辑工具。
 
 use std::fmt::Write as _;
+use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -11,7 +12,7 @@ use serde::Deserialize;
 use similar::TextDiff;
 
 use crate::file_tracker::FileReadTracker;
-use crate::util::{atomic_write_file, map_sandbox_err};
+use crate::util::{MAX_EDIT_FILE_BYTES, map_sandbox_err, read_regular_file_bounded};
 
 /// Strongly-typed arguments for `edit_file`.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -94,25 +95,31 @@ impl TypedTool for EditFileTool {
         ctx: ToolContext,
         args: Self::Args,
     ) -> Result<ToolOutput, ToolError> {
-        let safe_path = ctx
-            .sandbox
-            .validate_path(std::path::Path::new(&args.path), PathAccess::Write)
-            .map_err(|err| map_sandbox_err(&err))?;
+        let sandbox = Arc::clone(&ctx.sandbox);
+        let req_path = args.path.clone();
+        let (safe_path, meta, raw_bytes) = tokio::task::spawn_blocking(move || {
+            // 先校验写权限（拦截 spill_dir 等只读根），再通过安全 FD 打开并做 fstat + 大小上限读取
+            let write_safe = sandbox
+                .validate_path(Path::new(&req_path), PathAccess::Write)
+                .map_err(|err| map_sandbox_err(&err))?;
+            let (_, file) = sandbox
+                .open_file_read(Path::new(&req_path))
+                .map_err(|err| map_sandbox_err(&err))?;
+            let (meta, bytes) =
+                read_regular_file_bounded(file, &req_path, MAX_EDIT_FILE_BYTES, "for editing")?;
+            Ok::<_, ToolError>((write_safe, meta, bytes))
+        })
+        .await
+        .map_err(|err| ToolError::Internal {
+            message: format!("edit_file read task panicked: {err}"),
+        })??;
 
-        let meta =
-            tokio::fs::metadata(&safe_path)
-                .await
-                .map_err(|err| ToolError::ExecutionFailed {
-                    message: format!("failed to read '{}' for editing: {err}", args.path),
-                })?;
         if let Some(tracker) = &self.tracker {
-            tracker.check_editable(&safe_path, &args.path, &meta)?;
+            tracker.check_editable_with_content(&safe_path, &args.path, &meta, &raw_bytes)?;
         }
 
-        let original = tokio::fs::read_to_string(&safe_path).await.map_err(|err| {
-            ToolError::ExecutionFailed {
-                message: format!("failed to read '{}' for editing: {err}", args.path),
-            }
+        let original = String::from_utf8(raw_bytes).map_err(|err| ToolError::ExecutionFailed {
+            message: format!("failed to read '{}' as UTF-8 for editing: {err}", args.path),
         })?;
 
         let applied = apply_single_edit(
@@ -123,11 +130,23 @@ impl TypedTool for EditFileTool {
             &args.path,
         )?;
 
-        atomic_write_file(&safe_path, applied.updated.as_bytes(), &args.path).await?;
+        let updated_bytes = applied.updated.as_bytes().to_vec();
+        let sandbox = Arc::clone(&ctx.sandbox);
+        let write_path = args.path.clone();
+        let written_path = tokio::task::spawn_blocking(move || {
+            sandbox
+                .write_file_atomic(Path::new(&write_path), &updated_bytes)
+                .map_err(|err| map_sandbox_err(&err))
+        })
+        .await
+        .map_err(|err| ToolError::Internal {
+            message: format!("edit_file write task panicked: {err}"),
+        })??;
+
         if let Some(tracker) = &self.tracker
-            && let Ok(new_meta) = tokio::fs::metadata(&safe_path).await
+            && let Ok(new_meta) = tokio::fs::metadata(&written_path).await
         {
-            tracker.record(&safe_path, &new_meta);
+            tracker.record_with_content(&written_path, &new_meta, applied.updated.as_bytes());
         }
 
         let diff = TextDiff::from_lines(&original, &applied.updated)
@@ -164,26 +183,23 @@ pub(crate) fn apply_single_edit(
         });
     }
 
-    // Tier 1：原样精确子串匹配
+    let orig_uses_crlf = original.contains("\r\n");
+
+    // Tier 1：原样精确子串匹配（在 CRLF 区间插入多行文本时自动保留 `\r\n`，防止破坏行尾风格）
     let exact_offsets: Vec<usize> = original.match_indices(old_text).map(|(i, _)| i).collect();
     if !exact_offsets.is_empty() {
-        if exact_offsets.len() > 1 && !replace_all {
-            return Err(ambiguity_error(original, &exact_offsets, display_path));
-        }
-        let updated = if replace_all {
-            original.replace(old_text, new_text)
-        } else {
-            original.replacen(old_text, new_text, 1)
-        };
-        return Ok(AppliedEdit {
-            updated,
-            replacements: if replace_all { exact_offsets.len() } else { 1 },
-            tier: MatchTier::Exact,
-        });
+        return apply_exact_match(
+            original,
+            old_text,
+            new_text,
+            replace_all,
+            orig_uses_crlf,
+            &exact_offsets,
+            display_path,
+        );
     }
 
     // Tier 2：CRLF/LF 行尾归一化匹配（仅按匹配区间保留原换行风格，不全局改写混合行尾文件的未改动部分）
-    let orig_uses_crlf = original.contains("\r\n");
     if orig_uses_crlf || old_text.contains("\r\n") {
         let (norm_orig, byte_map) = normalize_crlf_with_map(original);
         let norm_old = old_text.replace("\r\n", "\n");
@@ -211,8 +227,7 @@ pub(crate) fn apply_single_edit(
                 let orig_start = byte_map[norm_start];
                 let orig_end = byte_map[norm_end];
                 updated.push_str(&original[prev_orig_end..orig_start]);
-                let matched_slice = &original[orig_start..orig_end];
-                if matched_slice.contains("\r\n") {
+                if region_uses_crlf(original, orig_start, orig_end) {
                     updated.push_str(&norm_new.replace('\n', "\r\n"));
                 } else {
                     updated.push_str(&norm_new);
@@ -247,6 +262,83 @@ pub(crate) fn apply_single_edit(
     }
 
     Err(not_found_error(original, old_text, display_path))
+}
+
+fn apply_exact_match(
+    original: &str,
+    old_text: &str,
+    new_text: &str,
+    replace_all: bool,
+    orig_uses_crlf: bool,
+    exact_offsets: &[usize],
+    display_path: &str,
+) -> Result<AppliedEdit, ToolError> {
+    if exact_offsets.len() > 1 && !replace_all {
+        return Err(ambiguity_error(original, exact_offsets, display_path));
+    }
+    let targets = if replace_all {
+        exact_offsets
+    } else {
+        &exact_offsets[..1]
+    };
+    let should_auto_crlf = orig_uses_crlf
+        && !old_text.contains('\n')
+        && new_text.contains('\n')
+        && !new_text.contains("\r\n");
+    let updated = if should_auto_crlf {
+        let crlf_new = new_text.replace('\n', "\r\n");
+        let mut out = String::with_capacity(original.len());
+        let mut prev_end = 0usize;
+        for &start in targets {
+            let end = start + old_text.len();
+            out.push_str(&original[prev_end..start]);
+            if region_uses_crlf(original, start, end) {
+                out.push_str(&crlf_new);
+            } else {
+                out.push_str(new_text);
+            }
+            prev_end = end;
+        }
+        out.push_str(&original[prev_end..]);
+        out
+    } else if replace_all {
+        original.replace(old_text, new_text)
+    } else {
+        original.replacen(old_text, new_text, 1)
+    };
+
+    if updated == original {
+        return Err(ToolError::InvalidInput {
+            message: "old_text and new_text produced no effective change".to_owned(),
+        });
+    }
+    Ok(AppliedEdit {
+        updated,
+        replacements: targets.len(),
+        tier: MatchTier::Exact,
+    })
+}
+
+/// 判断 `original[start..end]` 所处行/片段是否采用 `\r\n` 行尾风格。
+fn region_uses_crlf(original: &str, start: usize, end: usize) -> bool {
+    let matched = &original[start..end];
+    if matched.contains("\r\n") {
+        return true;
+    }
+    if matched.contains('\n') {
+        return false;
+    }
+    let bytes = original.as_bytes();
+    // 单行匹配：查看当前行的终止换行符
+    if let Some(rel_nl) = original[end..].find('\n') {
+        let nl_pos = end + rel_nl;
+        return nl_pos > 0 && bytes[nl_pos - 1] == b'\r';
+    }
+    // 末行无换行符：查看前一行行尾风格
+    if let Some(prev_nl) = original[..start].rfind('\n') {
+        return prev_nl > 0 && bytes[prev_nl - 1] == b'\r';
+    }
+    original.contains("\r\n")
 }
 
 /// 将 `\r\n` 归一化为 `\n`，同时构建从归一化字节偏移映射回原串字节偏移的索引表（含末尾哨兵）。
@@ -352,9 +444,9 @@ fn try_trailing_whitespace_match(
                 last.content_end
             };
             let matched_region = &original[first.start..last.full_end];
-            let region_uses_crlf = matched_region.contains("\r\n")
+            let region_is_crlf = matched_region.contains("\r\n")
                 || (!matched_region.contains('\n') && orig_uses_crlf);
-            let normalized_new = if region_uses_crlf {
+            let normalized_new = if region_is_crlf {
                 new_text.replace("\r\n", "\n").replace('\n', "\r\n")
             } else {
                 new_text.replace("\r\n", "\n")
@@ -461,5 +553,83 @@ fn not_found_error(original: &str, old_text: &str, display_path: &str) -> ToolEr
 
     ToolError::ExecutionFailed {
         message: format!("old_text was not found in '{display_path}'{hint}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tier1_exact_match_preserves_crlf_line_endings() {
+        let orig = "fn a() {}\r\nfn b() {}\r\n";
+        let applied = apply_single_edit(
+            orig,
+            "fn a() {}",
+            "fn a() {\n    println!(\"hi\");\n}",
+            false,
+            "win.rs",
+        )
+        .unwrap();
+        assert_eq!(applied.tier, MatchTier::Exact);
+        assert_eq!(
+            applied.updated,
+            "fn a() {\r\n    println!(\"hi\");\r\n}\r\nfn b() {}\r\n"
+        );
+    }
+
+    #[test]
+    fn tier1_exact_match_respects_mixed_eol_sections() {
+        let orig = "unix_line\ncrlf_line\r\n";
+        let lf_edit = apply_single_edit(orig, "unix_line", "lf_1\nlf_2", false, "mix.txt").unwrap();
+        assert_eq!(lf_edit.updated, "lf_1\nlf_2\ncrlf_line\r\n");
+
+        let crlf_edit =
+            apply_single_edit(orig, "crlf_line", "cr_1\ncr_2", false, "mix.txt").unwrap();
+        assert_eq!(crlf_edit.updated, "unix_line\ncr_1\r\ncr_2\r\n");
+    }
+
+    #[test]
+    fn tier1_exact_match_allows_intentional_crlf_to_lf_and_explicit_mixed_eol_edits() {
+        // 显式 CRLF -> LF 转换（old_text 已含显式换行）：必须原样保留 new_text
+        let orig = "line1\r\nline2\r\n";
+        let converted = apply_single_edit(
+            orig,
+            "line1\r\nline2\r\n",
+            "line1\nline2\n",
+            false,
+            "eol.txt",
+        )
+        .unwrap();
+        assert_eq!(converted.tier, MatchTier::Exact);
+        assert_eq!(converted.updated, "line1\nline2\n");
+
+        // old_text 含显式换行且 new_text 含混合行尾：原样保留 new_text
+        let mixed_orig = "a\r\nb\r\nc\r\n";
+        let mixed_edit = apply_single_edit(
+            mixed_orig,
+            "a\r\nb\r\n",
+            "a\r\nunix_mid\nb\r\n",
+            false,
+            "mixed.txt",
+        )
+        .unwrap();
+        assert_eq!(mixed_edit.tier, MatchTier::Exact);
+        assert_eq!(mixed_edit.updated, "a\r\nunix_mid\nb\r\nc\r\n");
+
+        // 单行 old_text 但 new_text 已显式包含 \r\n 与 \n 混合行尾：原样保留 new_text
+        let explicit_mixed = apply_single_edit(
+            "marker\r\nrest\r\n",
+            "marker",
+            "win_part\r\nunix_part\nend",
+            false,
+            "mixed2.txt",
+        )
+        .unwrap();
+        assert_eq!(explicit_mixed.tier, MatchTier::Exact);
+        assert_eq!(
+            explicit_mixed.updated,
+            "win_part\r\nunix_part\nend\r\nrest\r\n"
+        );
     }
 }

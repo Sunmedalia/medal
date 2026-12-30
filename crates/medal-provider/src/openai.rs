@@ -10,20 +10,23 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use medal_core::{
     BoxStream, CoreError, ModelProvider, ModelRequest, ModelStreamEvent, ProviderCapabilities,
-    ProviderError,
+    ProviderError, ReasoningEffort,
 };
 use medal_protocol::{ContentBlock, Role, StopReason, TokenUsage, ToolCallId};
 use serde_json::{Value, json};
 
 use crate::http::{
-    DEFAULT_SSE_IDLE_TIMEOUT, build_http_client_for_url, classify_http_error,
+    DEFAULT_CONNECT_TIMEOUT, DEFAULT_SSE_IDLE_TIMEOUT, HttpClientConfig, MAX_ERROR_BODY_BYTES,
+    build_http_client_for_url_with_config, classify_http_error, classify_stream_error,
     drive_sse_stream_with_options, join_text_blocks, join_thinking_blocks, map_reqwest_error,
-    normalize_tool_use_input, render_tool_output_text,
+    normalize_tool_use_input, read_bounded_text_lossy, redact_headers_for_debug,
+    redact_url_for_debug, render_tool_output_with_status,
 };
 
 /// 发送系统提示词时使用的角色名。
@@ -116,6 +119,14 @@ pub struct OpenAiConfig {
     pub send_prompt_cache_key: bool,
     /// HTTP 建立连接超时。
     pub connect_timeout: Duration,
+    /// SSE 相邻实质数据帧之间的空闲超时（同时作为 HTTP 读超时）。
+    pub idle_timeout: Duration,
+    /// 可选单次请求总超时（默认 `None`）。
+    pub request_timeout: Option<Duration>,
+    /// 可选企业私有根 CA 证书 PEM 文件路径。
+    pub ca_cert_path: Option<PathBuf>,
+    /// 可选显式代理 URL（支持 `http://`/`https://`/`socks5h://`）。
+    pub proxy_url: Option<String>,
     /// 声明给运行时的模型能力画像。
     pub capabilities: ProviderCapabilities,
 }
@@ -135,7 +146,11 @@ impl OpenAiConfig {
             reasoning_history: ReasoningHistoryPolicy::Drop,
             include_stream_usage: true,
             send_prompt_cache_key: true,
-            connect_timeout: Duration::from_secs(15),
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            idle_timeout: DEFAULT_SSE_IDLE_TIMEOUT,
+            request_timeout: None,
+            ca_cert_path: None,
+            proxy_url: None,
             capabilities: ProviderCapabilities::default(),
         }
     }
@@ -157,7 +172,11 @@ impl OpenAiConfig {
             reasoning_history: ReasoningHistoryPolicy::PreserveReasoningContent,
             include_stream_usage: true,
             send_prompt_cache_key: false,
-            connect_timeout: Duration::from_secs(15),
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            idle_timeout: DEFAULT_SSE_IDLE_TIMEOUT,
+            request_timeout: None,
+            ca_cert_path: None,
+            proxy_url: None,
             capabilities: ProviderCapabilities::deepseek_v4_1_flash(),
         }
     }
@@ -176,7 +195,11 @@ impl OpenAiConfig {
             reasoning_history: ReasoningHistoryPolicy::Drop,
             include_stream_usage: true,
             send_prompt_cache_key: false,
-            connect_timeout: Duration::from_secs(15),
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            idle_timeout: DEFAULT_SSE_IDLE_TIMEOUT,
+            request_timeout: None,
+            ca_cert_path: None,
+            proxy_url: None,
             capabilities: ProviderCapabilities {
                 supports_prompt_cache: false,
                 ..ProviderCapabilities::default()
@@ -225,15 +248,90 @@ impl OpenAiConfig {
         self.temperature_policy = policy;
         self
     }
+
+    /// 链式设置建连超时。
+    #[must_use]
+    pub const fn with_connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = timeout;
+        self
+    }
+
+    /// 链式设置 SSE 流式空闲超时。
+    #[must_use]
+    pub const fn with_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.idle_timeout = timeout;
+        self
+    }
+
+    /// 链式设置可选单次请求总超时。
+    #[must_use]
+    pub const fn with_request_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.request_timeout = timeout;
+        self
+    }
+
+    /// 链式合并透传 HTTP 请求头。
+    #[must_use]
+    pub fn with_extra_headers(mut self, headers: BTreeMap<String, String>) -> Self {
+        self.extra_headers.extend(headers);
+        self
+    }
+
+    /// 链式设置企业私有 CA 证书 PEM 路径。
+    #[must_use]
+    pub fn with_ca_cert_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.ca_cert_path = Some(path.into());
+        self
+    }
+
+    /// 链式设置显式代理地址。
+    #[must_use]
+    pub fn with_proxy_url(mut self, proxy_url: impl Into<String>) -> Self {
+        let trimmed = proxy_url.into();
+        if !trimmed.trim().is_empty() {
+            self.proxy_url = Some(trimmed);
+        }
+        self
+    }
+
+    /// 批量应用共享 [`HttpClientConfig`] 中的超时、企业网络与透传头设置。
+    #[must_use]
+    pub fn with_http_config(mut self, http: &HttpClientConfig) -> Self {
+        self.connect_timeout = http.connect_timeout;
+        self.idle_timeout = http.idle_timeout;
+        self.request_timeout = http.request_timeout;
+        self.extra_headers.extend(http.extra_headers.clone());
+        if let Some(ca) = &http.ca_cert_path {
+            self.ca_cert_path = Some(ca.clone());
+        }
+        if let Some(proxy) = &http.proxy_url {
+            self.proxy_url = Some(proxy.clone());
+        }
+        self
+    }
+
+    fn http_client_config(&self) -> HttpClientConfig {
+        HttpClientConfig {
+            connect_timeout: self.connect_timeout,
+            idle_timeout: self.idle_timeout,
+            request_timeout: self.request_timeout,
+            extra_headers: self.extra_headers.clone(),
+            api_version: None,
+            ca_cert_path: self.ca_cert_path.clone(),
+            proxy_url: self.proxy_url.clone(),
+        }
+    }
 }
 
 impl fmt::Debug for OpenAiConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_headers = redact_headers_for_debug(&self.extra_headers);
+        let redacted_proxy = self.proxy_url.as_deref().map(redact_url_for_debug);
         f.debug_struct("OpenAiConfig")
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
             .field("base_url", &self.base_url)
             .field("organization", &self.organization)
-            .field("extra_headers", &self.extra_headers)
+            .field("extra_headers", &redacted_headers)
             .field("system_role", &self.system_role)
             .field("max_tokens_field", &self.max_tokens_field)
             .field("reasoning_style", &self.reasoning_style)
@@ -242,6 +340,10 @@ impl fmt::Debug for OpenAiConfig {
             .field("include_stream_usage", &self.include_stream_usage)
             .field("send_prompt_cache_key", &self.send_prompt_cache_key)
             .field("connect_timeout", &self.connect_timeout)
+            .field("idle_timeout", &self.idle_timeout)
+            .field("request_timeout", &self.request_timeout)
+            .field("ca_cert_path", &self.ca_cert_path)
+            .field("proxy_url", &redacted_proxy)
             .field("capabilities", &self.capabilities)
             .finish()
     }
@@ -270,8 +372,24 @@ impl OpenAiProvider {
                 message: "openai base_url must not be empty".to_owned(),
             });
         }
-        let client = build_http_client_for_url(config.connect_timeout, &config.base_url)?;
+        let client =
+            build_http_client_for_url_with_config(&config.http_client_config(), &config.base_url)?;
+        Self::with_client(config, client)
+    }
+
+    /// 使用调用方提供的共享 [`reqwest::Client`] 构造 [`OpenAiProvider`]，复用连接池。
+    pub fn with_client(config: OpenAiConfig, client: reqwest::Client) -> Result<Self, CoreError> {
+        if config.base_url.trim().is_empty() {
+            return Err(CoreError::Config {
+                message: "openai base_url must not be empty".to_owned(),
+            });
+        }
         Ok(Self { config, client })
+    }
+
+    /// 返回底层共享 [`reqwest::Client`] 引用。
+    pub const fn client(&self) -> &reqwest::Client {
+        &self.client
     }
 }
 
@@ -292,6 +410,9 @@ impl ModelProvider for OpenAiProvider {
             .client
             .post(url)
             .header("content-type", "application/json");
+        if let Some(req_timeout) = self.config.request_timeout {
+            req_builder = req_builder.timeout(req_timeout);
+        }
 
         if let Some(key) = &self.config.api_key
             && !key.is_empty()
@@ -309,19 +430,19 @@ impl ModelProvider for OpenAiProvider {
             .json(&body)
             .send()
             .await
-            .map_err(|err| map_reqwest_error(&err))?;
+            .map_err(map_reqwest_error)?;
 
         let status = response.status();
         if !status.is_success() {
             let headers = response.headers().clone();
-            let err_body = response.text().await.unwrap_or_default();
+            let err_body = read_bounded_text_lossy(response, MAX_ERROR_BODY_BYTES).await;
             return Err(classify_http_error(status, &headers, &err_body));
         }
 
         Ok(drive_sse_stream_with_options(
             response,
             OpenAiSseParser::default(),
-            DEFAULT_SSE_IDLE_TIMEOUT,
+            self.config.idle_timeout,
             |parser, _evt, data| parser.feed(data),
             OpenAiSseParser::finish_on_eof,
         ))
@@ -367,7 +488,10 @@ pub(crate) fn build_request_body(request: &ModelRequest, config: &OpenAiConfig) 
     match config.reasoning_style {
         ChatReasoningStyle::ReasoningEffort => {
             if let Some(effort) = request.thinking.effort {
-                root.insert("reasoning_effort".to_owned(), json!(effort.as_str()));
+                root.insert(
+                    "reasoning_effort".to_owned(),
+                    json!(normalize_openai_chat_effort(effort)),
+                );
             }
         }
         ChatReasoningStyle::DeepSeekThinking => {
@@ -484,18 +608,19 @@ fn append_wire_message(
             wire_messages.push(Value::Object(obj));
         }
         Role::Tool => {
-            // OpenAI 协议要求每条 tool_result 作为一条独立 `"role": "tool"` 消息发送
+            // OpenAI 协议要求每条 tool_result 作为一条独立 `"role": "tool"` 消息发送，
+            // 且无原生 is_error 字段，故在 is_error=true 时显式附加 [ERROR] 前缀。
             for block in &msg.content {
                 if let ContentBlock::ToolResult {
                     tool_use_id,
                     content,
-                    ..
+                    is_error,
                 } = block
                 {
                     wire_messages.push(json!({
                         "role": "tool",
                         "tool_call_id": tool_use_id.as_str(),
-                        "content": render_tool_output_text(content)
+                        "content": render_tool_output_with_status(content, *is_error)
                     }));
                 }
             }
@@ -503,13 +628,32 @@ fn append_wire_message(
     }
 }
 
+fn normalize_openai_chat_effort(effort: ReasoningEffort) -> &'static str {
+    match effort {
+        ReasoningEffort::Low => "low",
+        ReasoningEffort::Medium => "medium",
+        // OpenAI Chat Completions 仅接受 low / medium / high，不支持 xhigh / max
+        ReasoningEffort::High | ReasoningEffort::XHigh | ReasoningEffort::Max => "high",
+    }
+}
+
 // =============================================================================
 // 纯函数 SSE 流解析器（OpenAiSseParser）
 // =============================================================================
 
+#[derive(Debug, Clone)]
+struct OpenAiToolCallSlot {
+    id: ToolCallId,
+    name: String,
+    started: bool,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct OpenAiSseParser {
-    open_calls: BTreeMap<usize, ToolCallId>,
+    call_order: Vec<ToolCallId>,
+    calls_by_id: BTreeMap<ToolCallId, OpenAiToolCallSlot>,
+    active_by_index: BTreeMap<usize, ToolCallId>,
+    last_active_call: Option<ToolCallId>,
     finish_reason: Option<StopReason>,
     done_emitted: bool,
 }
@@ -531,11 +675,17 @@ impl OpenAiSseParser {
             })?;
 
         if let Some(err_obj) = chunk.get("error").filter(|v| !v.is_null()) {
+            let err_type = err_obj["type"].as_str().unwrap_or("");
+            let err_code = err_obj["code"].as_str().unwrap_or("");
+            let status = err_obj["code"]
+                .as_u64()
+                .or_else(|| err_obj["status"].as_u64())
+                .and_then(|v| u16::try_from(v).ok());
             let msg = err_obj["message"]
                 .as_str()
                 .unwrap_or("OpenAI stream error")
                 .to_owned();
-            return Err(ProviderError::StreamCorrupted { message: msg });
+            return Err(classify_stream_error(err_type, err_code, status, msg));
         }
 
         let mut out = Vec::new();
@@ -586,35 +736,7 @@ impl OpenAiSseParser {
 
         if let Some(tool_calls) = delta["tool_calls"].as_array() {
             for tc in tool_calls {
-                let idx = usize::try_from(tc["index"].as_u64().unwrap_or(0)).unwrap_or(0);
-                let call_id = if let Some(existing) = self.open_calls.get(&idx) {
-                    existing.clone()
-                } else {
-                    let raw_id = tc["id"]
-                        .as_str()
-                        .filter(|s| !s.trim().is_empty())
-                        .map_or_else(|| format!("call_idx_{idx}"), str::to_owned);
-                    let id =
-                        ToolCallId::new(raw_id).map_err(|err| ProviderError::StreamCorrupted {
-                            message: format!("invalid tool_call id: {err}"),
-                        })?;
-                    let name = tc["function"]["name"].as_str().unwrap_or("").to_owned();
-                    self.open_calls.insert(idx, id.clone());
-                    out.push(ModelStreamEvent::ToolCallStart {
-                        id: id.clone(),
-                        name,
-                    });
-                    id
-                };
-
-                if let Some(args_delta) = tc["function"]["arguments"].as_str()
-                    && !args_delta.is_empty()
-                {
-                    out.push(ModelStreamEvent::ToolCallArgsDelta {
-                        id: call_id,
-                        delta: args_delta.to_owned(),
-                    });
-                }
+                self.extract_tool_call_delta(tc, out)?;
             }
         }
 
@@ -626,6 +748,106 @@ impl OpenAiSseParser {
             self.finish_reason = Some(map_finish_reason(reason));
         }
 
+        Ok(())
+    }
+
+    fn resolve_tool_call_id(&mut self, tc: &Value) -> Result<ToolCallId, ProviderError> {
+        let wire_idx = tc["index"].as_u64().and_then(|i| usize::try_from(i).ok());
+        let raw_id = tc["id"].as_str().map(str::trim).filter(|s| !s.is_empty());
+
+        // 优先按显式 `id` 分槽（解决兼容网关省略 `index` 或并行调用重复返回 `index: 0` 导致的串槽覆盖），
+        // 续片无 `id` 时回退到 `active_by_index[idx]` 或 `last_active_call`。
+        let call_id = if let Some(id_str) = raw_id {
+            let parsed_id =
+                ToolCallId::new(id_str).map_err(|err| ProviderError::StreamCorrupted {
+                    message: format!("invalid tool_call id: {err}"),
+                })?;
+            self.ensure_tool_call_slot(&parsed_id);
+            parsed_id
+        } else if let Some(existing) = wire_idx
+            .and_then(|idx| self.active_by_index.get(&idx))
+            .cloned()
+        {
+            existing
+        } else if wire_idx.is_none()
+            && let Some(existing) = self.last_active_call.clone()
+        {
+            existing
+        } else {
+            let synth_idx = wire_idx.unwrap_or(self.call_order.len());
+            let synth_id = ToolCallId::new(format!("call_idx_{synth_idx}")).map_err(|err| {
+                ProviderError::StreamCorrupted {
+                    message: format!("invalid synthetic tool_call id: {err}"),
+                }
+            })?;
+            self.ensure_tool_call_slot(&synth_id);
+            synth_id
+        };
+
+        if let Some(idx) = wire_idx {
+            self.active_by_index.insert(idx, call_id.clone());
+        }
+        self.last_active_call = Some(call_id.clone());
+        Ok(call_id)
+    }
+
+    fn ensure_tool_call_slot(&mut self, id: &ToolCallId) {
+        if !self.calls_by_id.contains_key(id) {
+            self.call_order.push(id.clone());
+            self.calls_by_id.insert(
+                id.clone(),
+                OpenAiToolCallSlot {
+                    id: id.clone(),
+                    name: String::new(),
+                    started: false,
+                },
+            );
+        }
+    }
+
+    fn extract_tool_call_delta(
+        &mut self,
+        tc: &Value,
+        out: &mut Vec<ModelStreamEvent>,
+    ) -> Result<(), ProviderError> {
+        let call_id = self.resolve_tool_call_id(tc)?;
+        let name_chunk = tc["function"]["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let args_chunk = tc["function"]["arguments"]
+            .as_str()
+            .filter(|s| !s.is_empty());
+
+        if let Some(slot) = self.calls_by_id.get_mut(&call_id) {
+            if slot.name.is_empty()
+                && let Some(name) = name_chunk
+            {
+                name.clone_into(&mut slot.name);
+                if slot.started {
+                    // `function.name` 在后续分片才到达：补发一次 `ToolCallStart` 供上层补全工具名。
+                    out.push(ModelStreamEvent::ToolCallStart {
+                        id: slot.id.clone(),
+                        name: slot.name.clone(),
+                    });
+                }
+            }
+
+            if !slot.started && (!slot.name.is_empty() || args_chunk.is_some()) {
+                slot.started = true;
+                out.push(ModelStreamEvent::ToolCallStart {
+                    id: slot.id.clone(),
+                    name: slot.name.clone(),
+                });
+            }
+
+            if let Some(args_delta) = args_chunk {
+                out.push(ModelStreamEvent::ToolCallArgsDelta {
+                    id: slot.id.clone(),
+                    delta: args_delta.to_owned(),
+                });
+            }
+        }
         Ok(())
     }
 
@@ -643,11 +865,22 @@ impl OpenAiSseParser {
             return Vec::new();
         }
         self.done_emitted = true;
-        let had_tool_calls = !self.open_calls.is_empty();
-        let mut out: Vec<ModelStreamEvent> = std::mem::take(&mut self.open_calls)
-            .into_values()
-            .map(|id| ModelStreamEvent::ToolCallEnd { id })
-            .collect();
+        let had_tool_calls = !self.calls_by_id.is_empty();
+        self.active_by_index.clear();
+        self.last_active_call = None;
+
+        let mut out = Vec::new();
+        for id in std::mem::take(&mut self.call_order) {
+            if let Some(slot) = self.calls_by_id.remove(&id) {
+                if !slot.started {
+                    out.push(ModelStreamEvent::ToolCallStart {
+                        id: slot.id.clone(),
+                        name: slot.name,
+                    });
+                }
+                out.push(ModelStreamEvent::ToolCallEnd { id: slot.id });
+            }
+        }
         // 部分 OpenAI 兼容网关在流式返回 tool_calls 时误报 finish_reason="stop"，自动修正为 ToolUse。
         let stop_reason = match (self.finish_reason, had_tool_calls) {
             (None | Some(StopReason::EndTurn), true) => StopReason::ToolUse,
@@ -734,8 +967,10 @@ mod tests {
         assert_eq!(msgs[0]["role"], "developer");
         assert_eq!(msgs[3]["role"], "tool");
         assert_eq!(msgs[3]["tool_call_id"], "call_a");
+        assert_eq!(msgs[3]["content"], "content a");
         assert_eq!(msgs[4]["role"], "tool");
         assert_eq!(msgs[4]["tool_call_id"], "call_b");
+        assert_eq!(msgs[4]["content"], "[ERROR]\ncontent b");
     }
 
     #[test]
@@ -912,6 +1147,126 @@ mod tests {
             "expected JSON object, got {raw_args}"
         );
         assert_eq!(parsed_args["_invalid_input"], "{broken");
+    }
+
+    #[test]
+    fn sse_parser_handles_delayed_function_name_duplicate_index_and_stream_errors() {
+        // 1. function.name 在后续分片到达（分片 1 无 name 仅有 id，分片 2 补齐 name 与参数）
+        let mut delayed = OpenAiSseParser::default();
+        let mut ev1 = Vec::new();
+        for chunk in [
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_late","type":"function","function":{"name":"","arguments":""}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"read_file","arguments":"{\"path\":\"a.rs\"}"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+            "[DONE]",
+        ] {
+            ev1.extend(delayed.feed(chunk).unwrap());
+        }
+        assert_eq!(
+            ev1,
+            vec![
+                ModelStreamEvent::ToolCallStart {
+                    id: ToolCallId::new("call_late").unwrap(),
+                    name: "read_file".to_owned(),
+                },
+                ModelStreamEvent::ToolCallArgsDelta {
+                    id: ToolCallId::new("call_late").unwrap(),
+                    delta: r#"{"path":"a.rs"}"#.to_owned(),
+                },
+                ModelStreamEvent::ToolCallEnd {
+                    id: ToolCallId::new("call_late").unwrap(),
+                },
+                ModelStreamEvent::Done {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ]
+        );
+
+        // 1b. 参数先到、name 后到的极端分片顺序：补发带 name 的 ToolCallStart
+        let mut args_first = OpenAiSseParser::default();
+        let mut ev1b = Vec::new();
+        for chunk in [
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_af","function":{"arguments":"{\"k\":"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"grep","arguments":"1}"}}]}}]}"#,
+            "[DONE]",
+        ] {
+            ev1b.extend(args_first.feed(chunk).unwrap());
+        }
+        assert!(ev1b.contains(&ModelStreamEvent::ToolCallStart {
+            id: ToolCallId::new("call_af").unwrap(),
+            name: "grep".to_owned(),
+        }));
+
+        // 2. 并行工具调用重复 index: 0（或省略 index）按 id 正确分槽不互相覆盖
+        let mut dup_idx = OpenAiSseParser::default();
+        let mut ev2 = Vec::new();
+        for chunk in [
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_p1","function":{"name":"read_file","arguments":"{\"path\":\"1.rs\"}"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_p2","function":{"name":"read_file","arguments":"{\"path\":\"2.rs\"}"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"id":"call_p3","function":{"name":"glob","arguments":"{\"pattern\":\"*.rs\"}"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+            "[DONE]",
+        ] {
+            ev2.extend(dup_idx.feed(chunk).unwrap());
+        }
+        for id_str in ["call_p1", "call_p2", "call_p3"] {
+            let id = ToolCallId::new(id_str).unwrap();
+            assert!(
+                ev2.contains(&ModelStreamEvent::ToolCallEnd { id }),
+                "missing ToolCallEnd for {id_str}: {ev2:?}"
+            );
+        }
+
+        // 3. 流内错误精确分类（server_error / overloaded_error / rate_limit_error / context_length）
+        let mut err_parser = OpenAiSseParser::default();
+        assert!(matches!(
+            err_parser
+                .feed(r#"{"error":{"type":"server_error","message":"backend boom"}}"#)
+                .unwrap_err(),
+            ProviderError::Transient { .. }
+        ));
+        assert!(matches!(
+            err_parser
+                .feed(r#"{"error":{"type":"overloaded_error","message":"at capacity"}}"#)
+                .unwrap_err(),
+            ProviderError::Transient {
+                status: Some(529),
+                ..
+            }
+        ));
+        assert!(matches!(
+            err_parser
+                .feed(r#"{"error":{"code":"rate_limit_exceeded","message":"slow down"}}"#)
+                .unwrap_err(),
+            ProviderError::RateLimited { .. }
+        ));
+        assert!(matches!(
+            err_parser
+                .feed(r#"{"error":{"code":"context_length_exceeded","message":"too long"}}"#)
+                .unwrap_err(),
+            ProviderError::ContextOverflow { .. }
+        ));
+    }
+
+    #[test]
+    fn normalizes_xhigh_and_max_effort_to_high_for_openai_chat() {
+        let cfg = OpenAiConfig::new("sk-test");
+        for effort in [ReasoningEffort::XHigh, ReasoningEffort::Max] {
+            let req = ModelRequest {
+                model: "o3-mini".to_owned(),
+                system_prompt: String::new(),
+                messages: vec![Message::user_text("hi")],
+                tools: Vec::new(),
+                max_tokens: 1024,
+                temperature: None,
+                thinking: ThinkingConfig::adaptive(effort),
+                enable_prompt_cache: false,
+                cache_ttl: CacheTtl::Standard,
+                cache_key: None,
+            };
+            let body = build_request_body(&req, &cfg);
+            assert_eq!(body["reasoning_effort"], "high");
+        }
     }
 
     struct StubSpecTool;

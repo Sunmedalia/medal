@@ -276,3 +276,71 @@ async fn fork_persists_head_across_restart_without_new_turn() -> TestResult {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn runtime_resumes_after_trailing_nul_crash_and_lists_despite_corrupted_sibling() -> TestResult
+{
+    let dir = tempdir()?;
+    let store = Arc::new(JsonlSessionStore::new(dir.path()));
+
+    let make_deps = |provider: Arc<dyn ModelProvider>| RuntimeDeps {
+        provider,
+        store: Arc::clone(&store) as Arc<dyn SessionStore>,
+        sandbox: Arc::new(NoopSandbox),
+        registry: Arc::new(ToolRegistry::new()),
+        policy: PolicyEngine::safe_defaults(),
+        hooks: Vec::new(),
+        compactor: Arc::new(DeterministicCompactor),
+        estimator: Arc::new(HeuristicTokenEstimator),
+    };
+
+    // 1. 完成首轮对话并落盘
+    let (handle1, mut rx1) = AgentRuntime::spawn_new(
+        RuntimeConfig::new("claude-sonnet-4", "system", dir.path()),
+        make_deps(Arc::new(MockChatProvider::new(vec!["reply before crash"]))),
+    )
+    .await?;
+    let session_id = handle1.session_id();
+    let _ = next_event(&mut rx1).await?;
+    handle1.prompt("before power loss").await?;
+    wait_turn_done(&mut rx1).await?;
+    handle1.shutdown().await?;
+
+    // 2. 模拟掉电：在主会话末尾追加部分 JSON + 零字节块，并在同目录放入损坏的兄弟会话文件
+    let session_path = dir.path().join(format!("{session_id}.jsonl"));
+    let mut crashed_bytes = tokio::fs::read(&session_path).await?;
+    crashed_bytes.extend_from_slice(br#"{"schema_version":1,"id":"partial"#);
+    crashed_bytes.extend_from_slice(&[0u8; 2048]);
+    tokio::fs::write(&session_path, crashed_bytes).await?;
+
+    let broken_sibling = medal_protocol::SessionId::new();
+    tokio::fs::write(
+        dir.path().join(format!("{broken_sibling}.jsonl")),
+        b"corrupted-sibling-line\n",
+    )
+    .await?;
+
+    // 3. list_sessions 跳过损坏兄弟文件并正常返回可恢复会话
+    let listed = store.list_sessions().await?;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, session_id);
+    assert!(dir.path().join("index.json").exists());
+
+    // 4. 恢复会话并继续对话：尾部 NUL 块自动截断，后续严格校验读取完全通过
+    let (handle2, mut rx2) = AgentRuntime::resume(
+        session_id,
+        RuntimeConfig::new("claude-sonnet-4", "system", dir.path()),
+        make_deps(Arc::new(MockChatProvider::new(vec!["reply after crash"]))),
+    )
+    .await?;
+    let _ = next_event(&mut rx2).await?;
+    handle2.prompt("after power loss").await?;
+    wait_turn_done(&mut rx2).await?;
+    handle2.shutdown().await?;
+
+    let strict_store = JsonlSessionStore::new(dir.path()).with_recover_truncated_tail(false);
+    let entries = strict_store.load_entries(&session_id).await?;
+    assert_eq!(entries.len(), 5);
+
+    Ok(())
+}

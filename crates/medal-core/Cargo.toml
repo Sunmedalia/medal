@@ -9,6 +9,7 @@ description = "Domain-agnostic AI Agent Harness kernel: Port Traits, Functional 
 
 [dependencies]
 async-trait.workspace = true
+fastrand.workspace = true
 futures.workspace = true
 medal-protocol.workspace = true
 schemars.workspace = true

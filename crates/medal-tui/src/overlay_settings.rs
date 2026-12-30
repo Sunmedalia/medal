@@ -10,6 +10,7 @@ use ratatui::text::Span;
 use crate::chrome::{
     render_box_blank_row, render_box_bottom_hints, render_box_row, render_box_top,
 };
+use crate::composer::SingleLineInput;
 use crate::state::TuiAction;
 use crate::theme::ThemePalette;
 use crate::wrap::{compact_model_display, display_width, truncate_str_to_width};
@@ -94,6 +95,7 @@ pub struct SettingsOverlayState {
     pub scroll: usize,
     /// 若正在内联编辑文本/数字项，保存编辑中的 `(kind, draft)`。
     pub editing: Option<(usize, String)>,
+    editing_cursor: usize,
     /// 最近一次保存或操作提示信息。
     pub status_msg: Option<(String, bool)>,
 }
@@ -106,6 +108,7 @@ impl SettingsOverlayState {
             selected: 1,
             scroll: 0,
             editing: None,
+            editing_cursor: 0,
             status_msg: None,
         }
     }
@@ -160,37 +163,40 @@ impl SettingsOverlayState {
     /// 处理终端粘贴（仅内联编辑态有效）。
     pub fn handle_paste(&mut self, raw: &str) {
         if let Some((_, ref mut draft)) = self.editing {
-            let cleaned: String = raw
-                .chars()
-                .filter(|c| !matches!(c, '\r' | '\n' | '\t'))
-                .collect();
-            draft.push_str(cleaned.trim());
+            SingleLineInput::paste_into(draft, &mut self.editing_cursor, raw);
         }
+    }
+
+    /// 处理鼠标滚轮上下滚动设置项。
+    pub fn handle_mouse_scroll(&mut self, up: bool) -> bool {
+        if self.editing.is_some() {
+            return false;
+        }
+        let rows = self.rows();
+        self.move_selection(&rows, !up);
+        true
     }
 
     /// 处理按键事件；返回 `(keep_open, actions)`。
     pub fn handle_key(&mut self, key: KeyEvent) -> (bool, Vec<TuiAction>) {
         if let Some((idx, ref mut draft)) = self.editing {
-            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-            let alt = key.modifiers.contains(KeyModifiers::ALT);
             match key.code {
                 KeyCode::Esc => {
                     self.editing = None;
+                    self.editing_cursor = 0;
                 }
                 KeyCode::Enter => {
                     let val = draft.trim().to_owned();
                     let kind = self.rows().get(idx).copied();
                     self.editing = None;
+                    self.editing_cursor = 0;
                     if let Some(k) = kind {
                         return (true, Self::commit_inline_value(k, val));
                     }
                 }
-                KeyCode::Char('u') if ctrl => draft.clear(),
-                KeyCode::Backspace => {
-                    draft.pop();
+                _ => {
+                    let _ = SingleLineInput::edit_key(draft, &mut self.editing_cursor, key);
                 }
-                KeyCode::Char(c) if !ctrl && !alt => draft.push(c),
-                _ => {}
             }
             return (true, Vec::new());
         }
@@ -267,18 +273,21 @@ impl SettingsOverlayState {
             SettingItemKind::OpenDoctor => (true, vec![TuiAction::OpenDoctor]),
             SettingItemKind::CustomizeStatusBar => (true, vec![TuiAction::OpenStatusBar]),
             SettingItemKind::MaxTokens => {
-                self.editing = Some((self.selected, self.snapshot.max_tokens.to_string()));
+                let s = self.snapshot.max_tokens.to_string();
+                self.editing_cursor = s.len();
+                self.editing = Some((self.selected, s));
                 (true, Vec::new())
             }
             SettingItemKind::MaxTurnSteps => {
-                self.editing = Some((self.selected, self.snapshot.max_turn_steps.to_string()));
+                let s = self.snapshot.max_turn_steps.to_string();
+                self.editing_cursor = s.len();
+                self.editing = Some((self.selected, s));
                 (true, Vec::new())
             }
             SettingItemKind::BaseUrl => {
-                self.editing = Some((
-                    self.selected,
-                    self.snapshot.base_url.clone().unwrap_or_default(),
-                ));
+                let s = self.snapshot.base_url.clone().unwrap_or_default();
+                self.editing_cursor = s.len();
+                self.editing = Some((self.selected, s));
                 (true, Vec::new())
             }
             other => self.activate_cycle_or_toggle(other, forward),

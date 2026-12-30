@@ -6,19 +6,40 @@
 //! - 严格区分行首/空白后的 `@path` 与普通邮箱 `user@example.com` 或 Rust 属性；
 //! - 限制单文件 64 KiB、单次展开总量 256 KiB 与目录最多 200 条目，跳过二进制文件。
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
 use ignore::WalkBuilder;
-use medal_core::PathAccess;
-use medal_sandbox::WorkspacePathGuard;
+use medal_core::{CommandSpec, ExecutionSandbox, PathAccess, SandboxError};
+use medal_sandbox::{NoopSandbox, SandboxEnvPolicy, WorkspacePathGuard};
+use tokio_util::sync::CancellationToken;
 
 use crate::error::CliError;
 
 const MAX_AT_FILE_BYTES: usize = 64 * 1024;
 const MAX_AT_TOTAL_BYTES: usize = 256 * 1024;
 const MAX_AT_DIR_ENTRIES: usize = 200;
+const MAX_AT_RANGE_SCAN_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LineRange {
+    start: usize,
+    end: usize,
+}
+
+impl LineRange {
+    fn format_suffix(self) -> String {
+        if self.start == self.end {
+            format!("{}", self.start)
+        } else {
+            format!("{}-{}", self.start, self.end)
+        }
+    }
+}
 
 /// 对单行或整段用户终端输入的分类解析结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,22 +130,23 @@ pub fn expand_at_mentions(prompt: &str, workspace_root: &Path) -> ExpandedPrompt
         };
     };
 
-    let mut seen: Vec<PathBuf> = Vec::new();
+    let mut seen: Vec<(PathBuf, Option<LineRange>)> = Vec::new();
     let mut attachments = Vec::new();
     let mut warnings = Vec::new();
     let mut appendix = String::new();
     let mut total_bytes = 0usize;
 
     for raw_token in tokens {
-        let Some(candidate_rel) =
+        let Some((candidate_rel, line_range)) =
             resolve_existing_candidate(&guard, workspace_root, &raw_token, &mut warnings)
         else {
             continue;
         };
-        if seen.contains(&candidate_rel) {
+        let seen_key = (candidate_rel.clone(), line_range);
+        if seen.contains(&seen_key) {
             continue;
         }
-        seen.push(candidate_rel.clone());
+        seen.push(seen_key);
 
         if total_bytes >= MAX_AT_TOTAL_BYTES {
             warnings.push(format!(
@@ -140,6 +162,11 @@ pub fn expand_at_mentions(prompt: &str, workspace_root: &Path) -> ExpandedPrompt
             .to_string();
 
         if candidate_rel.is_dir() {
+            if line_range.is_some() {
+                warnings.push(format!(
+                    "ignored line range on directory '@{raw_token}'; attaching directory listing"
+                ));
+            }
             append_directory_attachment(
                 &candidate_rel,
                 &display_path,
@@ -148,14 +175,26 @@ pub fn expand_at_mentions(prompt: &str, workspace_root: &Path) -> ExpandedPrompt
                 &mut total_bytes,
             );
         } else if candidate_rel.is_file() {
-            append_file_attachment(
-                &candidate_rel,
-                &display_path,
-                &mut appendix,
-                &mut attachments,
-                &mut warnings,
-                &mut total_bytes,
-            );
+            if let Some(range) = line_range {
+                append_file_range_attachment(
+                    &candidate_rel,
+                    &display_path,
+                    range,
+                    &mut appendix,
+                    &mut attachments,
+                    &mut warnings,
+                    &mut total_bytes,
+                );
+            } else {
+                append_file_attachment(
+                    &candidate_rel,
+                    &display_path,
+                    &mut appendix,
+                    &mut attachments,
+                    &mut warnings,
+                    &mut total_bytes,
+                );
+            }
         }
     }
 
@@ -175,35 +214,292 @@ pub fn expand_at_mentions(prompt: &str, workspace_root: &Path) -> ExpandedPrompt
     }
 }
 
+const TRAILING_TOKEN_PUNCT: [char; 28] = [
+    ',', ';', ')', ']', '}', ':', '.', '!', '?', '`', '\'', '"', '，', '。', '！', '？', '；',
+    '：', '（', '）', '【', '】', '《', '》', '“', '”', '‘', '’',
+];
+
+const fn is_cjk_token_delimiter(ch: char) -> bool {
+    matches!(
+        ch,
+        '，' | '。'
+            | '！'
+            | '？'
+            | '；'
+            | '：'
+            | '（'
+            | '）'
+            | '【'
+            | '】'
+            | '《'
+            | '》'
+            | '“'
+            | '”'
+            | '‘'
+            | '’'
+            | '、'
+    )
+}
+
+const fn is_at_leading_boundary(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(ch, '(' | '[' | '{' | '"' | '\'' | '`')
+        || is_cjk_token_delimiter(ch)
+        || is_cjk_ideograph(ch)
+}
+
+const fn is_cjk_ideograph(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{3040}'..='\u{30FF}'
+            | '\u{AC00}'..='\u{D7AF}'
+    )
+}
+
+fn trim_token_edges(raw: &str) -> &str {
+    raw.trim_matches(|c: char| c == '`' || c == '、' || TRAILING_TOKEN_PUNCT.contains(&c))
+}
+
+enum RangeParseResult<'a> {
+    Valid(&'a str, LineRange),
+    Invalid(&'a str),
+    None,
+}
+
+fn split_path_and_line_range(token: &str) -> RangeParseResult<'_> {
+    let Some((prefix, suffix)) = token.rsplit_once(':') else {
+        return RangeParseResult::None;
+    };
+    if prefix.is_empty() || suffix.is_empty() {
+        return RangeParseResult::None;
+    }
+    if let Some((start_raw, end_raw)) = suffix.split_once('-') {
+        if !start_raw.is_empty()
+            && !end_raw.is_empty()
+            && start_raw.bytes().all(|b| b.is_ascii_digit())
+            && end_raw.bytes().all(|b| b.is_ascii_digit())
+        {
+            if let (Ok(start), Ok(end)) = (start_raw.parse::<usize>(), end_raw.parse::<usize>())
+                && start >= 1
+                && end >= start
+            {
+                return RangeParseResult::Valid(prefix, LineRange { start, end });
+            }
+            return RangeParseResult::Invalid(prefix);
+        }
+        return RangeParseResult::None;
+    }
+    if suffix.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(line) = suffix.parse::<usize>()
+            && line >= 1
+        {
+            return RangeParseResult::Valid(
+                prefix,
+                LineRange {
+                    start: line,
+                    end: line,
+                },
+            );
+        }
+        return RangeParseResult::Invalid(prefix);
+    }
+    RangeParseResult::None
+}
+
 fn resolve_existing_candidate(
     guard: &WorkspacePathGuard,
     workspace_root: &Path,
     raw_token: &str,
     warnings: &mut Vec<String>,
-) -> Option<PathBuf> {
-    let trimmed_punct = raw_token.trim_end_matches([',', ';', ')', ']', ':', '.']);
-    let attempts: Vec<&str> = if trimmed_punct == raw_token || trimmed_punct.is_empty() {
-        vec![raw_token]
-    } else {
-        vec![raw_token, trimmed_punct]
-    };
+) -> Option<(PathBuf, Option<LineRange>)> {
+    let trimmed =
+        raw_token.trim_end_matches(|c: char| c == '、' || TRAILING_TOKEN_PUNCT.contains(&c));
+    let edge_trimmed = trim_token_edges(raw_token);
+    let mut attempts: Vec<&str> = Vec::with_capacity(3);
+    attempts.push(raw_token);
+    if !trimmed.is_empty() && !attempts.contains(&trimmed) {
+        attempts.push(trimmed);
+    }
+    if !edge_trimmed.is_empty() && !attempts.contains(&edge_trimmed) {
+        attempts.push(edge_trimmed);
+    }
 
-    for attempt in attempts {
-        let candidate = Path::new(attempt);
-        match guard.validate(candidate, PathAccess::Read) {
-            Ok(resolved) if resolved.exists() => return Some(resolved),
-            Ok(_) => {}
-            Err(err) => {
-                // 当输入明确像是路径（含斜杠或以 `.` 开头）但被沙箱拦截时，给出明确安全提醒。
-                let raw_joined = workspace_root.join(attempt);
-                if attempt.contains('/') || attempt.starts_with('.') || raw_joined.exists() {
-                    warnings.push(format!("blocked '@{attempt}': {err}"));
+    for attempt in &attempts {
+        if let Some(found) = try_validate_candidate(guard, workspace_root, attempt, warnings) {
+            return Some((found, None));
+        }
+    }
+
+    for attempt in &attempts {
+        match split_path_and_line_range(attempt) {
+            RangeParseResult::Valid(path_part, range) => {
+                if let Some(found) =
+                    try_validate_candidate(guard, workspace_root, path_part, warnings)
+                {
+                    return Some((found, Some(range)));
+                }
+            }
+            RangeParseResult::Invalid(path_part) => {
+                if try_validate_candidate(guard, workspace_root, path_part, warnings).is_some() {
+                    warnings.push(format!(
+                        "invalid line range in '@{attempt}' (expected 1-based :line or :start-end with start <= end)"
+                    ));
                     return None;
                 }
             }
+            RangeParseResult::None => {}
         }
     }
     None
+}
+
+fn try_validate_candidate(
+    guard: &WorkspacePathGuard,
+    workspace_root: &Path,
+    attempt: &str,
+    warnings: &mut Vec<String>,
+) -> Option<PathBuf> {
+    let candidate = Path::new(attempt);
+    match guard.validate(candidate, PathAccess::Read) {
+        Ok(resolved) if resolved.exists() => Some(resolved),
+        Ok(_) => None,
+        Err(err) => {
+            // 当输入明确像是路径（含斜杠或以 `.` 开头）但被沙箱拦截时，给出明确安全提醒。
+            let raw_joined = workspace_root.join(attempt);
+            if attempt.contains('/') || attempt.starts_with('.') || raw_joined.exists() {
+                let msg = format!("blocked '@{attempt}': {err}");
+                if !warnings.contains(&msg) {
+                    warnings.push(msg);
+                }
+            }
+            None
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn append_file_range_attachment(
+    resolved: &Path,
+    display_path: &str,
+    range: LineRange,
+    appendix: &mut String,
+    attachments: &mut Vec<AttachedItem>,
+    warnings: &mut Vec<String>,
+    total_bytes: &mut usize,
+) {
+    let remaining = MAX_AT_TOTAL_BYTES.saturating_sub(*total_bytes);
+    let cap = MAX_AT_FILE_BYTES.min(remaining);
+    let Ok(file) = std::fs::File::open(resolved) else {
+        warnings.push(format!(
+            "skipped unreadable file '@{display_path}:{}'",
+            range.format_suffix()
+        ));
+        return;
+    };
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        warnings.push(format!("skipped non-regular file '@{display_path}'"));
+        return;
+    }
+
+    let mut reader = BufReader::new(file);
+    let mut line_buf = Vec::new();
+    let mut line_no = 0usize;
+    let mut scanned_bytes = 0usize;
+    let mut body = String::new();
+    let mut truncated = false;
+    let mut actual_end = 0usize;
+
+    loop {
+        line_buf.clear();
+        let Ok(n) = reader.read_until(b'\n', &mut line_buf) else {
+            warnings.push(format!(
+                "skipped unreadable file '@{display_path}:{}'",
+                range.format_suffix()
+            ));
+            return;
+        };
+        if n == 0 {
+            break;
+        }
+        scanned_bytes = scanned_bytes.saturating_add(n);
+        if line_buf.contains(&0) {
+            warnings.push(format!(
+                "skipped binary, non-UTF-8 or unreadable file '@{display_path}'"
+            ));
+            return;
+        }
+        line_no += 1;
+        if line_no >= range.start && line_no <= range.end {
+            let Ok(text) = std::str::from_utf8(&line_buf) else {
+                warnings.push(format!(
+                    "skipped binary, non-UTF-8 or unreadable file '@{display_path}'"
+                ));
+                return;
+            };
+            let stripped = text.trim_end_matches(['\r', '\n']);
+            let formatted = format!("{line_no:>4} | {stripped}\n");
+            if body.len().saturating_add(formatted.len()) > cap {
+                let avail = cap.saturating_sub(body.len());
+                if avail > 0 {
+                    let (part, _) = truncate_utf8_prefix(&formatted, avail);
+                    body.push_str(&part);
+                    if !body.ends_with('\n') {
+                        body.push('\n');
+                    }
+                    actual_end = line_no;
+                }
+                truncated = true;
+                break;
+            }
+            body.push_str(&formatted);
+            actual_end = line_no;
+        }
+        if line_no >= range.end {
+            break;
+        }
+        if scanned_bytes >= MAX_AT_RANGE_SCAN_BYTES {
+            warnings.push(format!(
+                "line range {} exceeds scan limit ({MAX_AT_RANGE_SCAN_BYTES} bytes) for '@{display_path}'",
+                range.format_suffix()
+            ));
+            return;
+        }
+    }
+
+    if actual_end == 0 {
+        warnings.push(format!(
+            "line range {} out of bounds for '@{display_path}' (file has {line_no} line(s))",
+            range.format_suffix()
+        ));
+        return;
+    }
+
+    let effective_range = LineRange {
+        start: range.start,
+        end: actual_end,
+    };
+    let range_label = effective_range.format_suffix();
+    let kept = body.len();
+    *total_bytes = total_bytes.saturating_add(kept);
+
+    let _ = writeln!(
+        appendix,
+        "<file path=\"{display_path}\" lines=\"{range_label}\">"
+    );
+    appendix.push_str(&body);
+    if truncated {
+        let _ = writeln!(appendix, "... [truncated: attached {kept} bytes]");
+    }
+    appendix.push_str("</file>\n");
+
+    attachments.push(AttachedItem {
+        display_path: format!("{display_path}:{range_label}"),
+        is_dir: false,
+        bytes: kept,
+        truncated,
+    });
 }
 
 fn append_file_attachment(
@@ -315,8 +611,7 @@ pub fn extract_at_tokens(prompt: &str) -> Vec<String> {
             continue;
         }
 
-        let preceded_by_boundary =
-            i == 0 || chars[i - 1].1.is_whitespace() || matches!(chars[i - 1].1, '(' | '[' | '"');
+        let preceded_by_boundary = i == 0 || is_at_leading_boundary(chars[i - 1].1);
         if !preceded_by_boundary {
             i += 1;
             continue;
@@ -344,7 +639,11 @@ pub fn extract_at_tokens(prompt: &str) -> Vec<String> {
 
         let start = i + 1;
         let mut end = start;
-        while end < chars.len() && !chars[end].1.is_whitespace() {
+        while end < chars.len()
+            && !chars[end].1.is_whitespace()
+            && chars[end].1 != '`'
+            && !is_cjk_token_delimiter(chars[end].1)
+        {
             end += 1;
         }
         if end > start {
@@ -439,10 +738,35 @@ pub async fn run_local_shell(command: &str, workspace_root: &Path) -> Result<i32
     }
 }
 
-/// 在工作区中执行本地 `!command` 并捕获输出，用于 `/fullscreen` 模式下免切屏回显。
+/// 在工作区中执行本地 `!command` 并有界捕获输出，用于 `/fullscreen` 模式下免切屏回显。
+///
+/// 底层通过 [`NoopSandbox`] 复用 `medal-sandbox` 的有界流式管道采集与独立进程组（`process_group(0)` +
+/// `rustix` `-PGID` 信号回收），防止 `!cat hugefile` OOM 及取消时残留孙进程挂起。
 pub async fn run_local_shell_captured(
     command: &str,
     workspace_root: &Path,
+) -> Result<(i32, String), CliError> {
+    let cancel = CancellationToken::new();
+    let cancel_on_ctrl_c = cancel.clone();
+    let exec_fut = run_local_shell_captured_with_cancel(command, workspace_root, cancel);
+    tokio::pin!(exec_fut);
+
+    tokio::select! {
+        res = &mut exec_fut => res,
+        ctrl = tokio::signal::ctrl_c() => {
+            let _ = ctrl;
+            cancel_on_ctrl_c.cancel();
+            let _ = tokio::time::timeout(Duration::from_millis(500), exec_fut).await;
+            Err(CliError::Interrupted)
+        }
+    }
+}
+
+/// 同 [`run_local_shell_captured`]，支持显式注入 [`CancellationToken`] 以协作式终止整个进程组。
+pub async fn run_local_shell_captured_with_cancel(
+    command: &str,
+    workspace_root: &Path,
+    cancel: CancellationToken,
 ) -> Result<(i32, String), CliError> {
     let trimmed = command.trim();
     if trimmed.is_empty() {
@@ -451,37 +775,35 @@ pub async fn run_local_shell_captured(
         ));
     }
 
+    let sandbox = NoopSandbox::new(workspace_root)?.with_env_policy(SandboxEnvPolicy {
+        scrub_secrets: false,
+        pass_through: Vec::new(),
+        extra_scrub: Vec::new(),
+    });
+
     #[cfg(unix)]
-    let mut cmd = {
-        let mut c = tokio::process::Command::new("sh");
-        c.arg("-c").arg(trimmed);
-        c
-    };
+    let (program, args) = ("sh".to_owned(), vec!["-c".to_owned(), trimmed.to_owned()]);
     #[cfg(not(unix))]
-    let mut cmd = {
-        let mut c = tokio::process::Command::new("cmd");
-        c.arg("/C").arg(trimmed);
-        c
+    let (program, args) = ("cmd".to_owned(), vec!["/C".to_owned(), trimmed.to_owned()]);
+
+    let spec = CommandSpec {
+        program,
+        args,
+        cwd: PathBuf::from("."),
+        env: BTreeMap::new(),
+        timeout: Duration::from_secs(60 * 60 * 24),
+        allow_network: true,
     };
 
-    cmd.current_dir(workspace_root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    let child = cmd.spawn()?;
-    tokio::select! {
-        out_res = child.wait_with_output() => {
-            let output = out_res?;
-            let code = output.status.code().unwrap_or(1);
-            let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
-            let err_txt = String::from_utf8_lossy(&output.stderr);
-            if !err_txt.is_empty() {
+    match sandbox.exec(spec, cancel).await {
+        Ok(output) => {
+            let code = output.exit_code.unwrap_or(1);
+            let mut combined = output.stdout;
+            if !output.stderr.is_empty() {
                 if !combined.is_empty() && !combined.ends_with('\n') {
                     combined.push('\n');
                 }
-                combined.push_str(&err_txt);
+                combined.push_str(&output.stderr);
             }
             if combined.len() > MAX_CAPTURED_SHELL_BYTES {
                 let mut end = MAX_CAPTURED_SHELL_BYTES;
@@ -493,10 +815,8 @@ pub async fn run_local_shell_captured(
             }
             Ok((code, combined))
         }
-        ctrl = tokio::signal::ctrl_c() => {
-            let _ = ctrl;
-            Err(CliError::Interrupted)
-        }
+        Err(SandboxError::Cancelled) => Err(CliError::Interrupted),
+        Err(err) => Err(CliError::Sandbox(err)),
     }
 }
 
@@ -561,6 +881,91 @@ mod tests {
                 .warnings
                 .iter()
                 .any(|w| w.contains("blocked") && w.contains("secret.txt"))
+        );
+    }
+
+    #[test]
+    fn expands_cjk_punctuation_backticks_and_line_ranges() {
+        let root = tempdir().unwrap();
+        let ws = root.path().join("ws");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(
+            ws.join("src/lib.rs"),
+            "line 1\nline 2\nline 3\nline 4\nline 5\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+        // CJK punctuation + surrounding backticks + no space after CJK char
+        let prompt =
+            "请帮我看看@src/lib.rs，还有（`@src/main.rs`）！邮箱 test@example.com 不应误伤。";
+        let expanded = expand_at_mentions(prompt, &ws);
+        assert_eq!(expanded.attachments.len(), 2);
+        assert!(expanded.final_prompt.contains("<file path=\"src/lib.rs\">"));
+        assert!(
+            expanded
+                .final_prompt
+                .contains("<file path=\"src/main.rs\">")
+        );
+        assert!(expanded.warnings.is_empty());
+
+        // Inclusive 1-based line range (@path:2-4) and single line (@path:5)
+        let range_prompt = "检查 `@src/lib.rs:2-4`，并核对@src/lib.rs:5。";
+        let range_expanded = expand_at_mentions(range_prompt, &ws);
+        assert_eq!(range_expanded.attachments.len(), 2);
+        assert_eq!(range_expanded.attachments[0].display_path, "src/lib.rs:2-4");
+        assert_eq!(range_expanded.attachments[1].display_path, "src/lib.rs:5");
+        assert!(
+            range_expanded
+                .final_prompt
+                .contains("<file path=\"src/lib.rs\" lines=\"2-4\">")
+        );
+        assert!(range_expanded.final_prompt.contains("   2 | line 2"));
+        assert!(range_expanded.final_prompt.contains("   4 | line 4"));
+        assert!(!range_expanded.final_prompt.contains("   1 | line 1"));
+        assert!(
+            range_expanded
+                .final_prompt
+                .contains("<file path=\"src/lib.rs\" lines=\"5\">")
+        );
+        assert!(range_expanded.final_prompt.contains("   5 | line 5"));
+
+        // Out of bounds range warns cleanly
+        let oob = expand_at_mentions("看 @src/lib.rs:100-120", &ws);
+        assert!(oob.attachments.is_empty());
+        assert!(oob.warnings.iter().any(|w| w.contains("out of bounds")));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_shell_captured_bounds_large_output_and_cleans_up_pgid_on_cancel() {
+        let dir = tempdir().unwrap();
+
+        // 1. Bounded streaming capture on > 2 MiB output finishes without OOM and truncates cleanly
+        let (code, output) = run_local_shell_captured_with_cancel(
+            "dd if=/dev/zero bs=1024 count=2500 2>/dev/null | tr '\\0' 'A'",
+            dir.path(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 0);
+        assert!(output.len() <= MAX_CAPTURED_SHELL_BYTES + 64);
+        assert!(output.contains("[output truncated]"));
+
+        // 2. Cancelling a shell with a background grandchild exits promptly without hanging
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            trigger.cancel();
+        });
+        let started = std::time::Instant::now();
+        let res = run_local_shell_captured_with_cancel("sleep 30 & wait", dir.path(), cancel).await;
+        assert!(matches!(res, Err(CliError::Interrupted)));
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "cancellation should kill the entire process group promptly"
         );
     }
 }

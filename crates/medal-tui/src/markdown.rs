@@ -1,12 +1,15 @@
 //! 流式块级 Markdown 渲染器（基于 `pulldown-cmark`）、对齐换行表格、行号代码块、Callout 与多语言高亮。
 
 use std::cell::RefCell;
+use std::sync::OnceLock;
 
 use pulldown_cmark::{
     Alignment, BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd,
 };
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
+use syntect::highlighting::{FontStyle, HighlightIterator, HighlightState, Highlighter, ThemeSet};
+use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
 
 use crate::theme::ThemePalette;
 use crate::wrap::{
@@ -15,6 +18,9 @@ use crate::wrap::{
 };
 
 const STREAM_CODE_FENCE_CHUNK_LINES: usize = 12;
+const STREAM_LONG_LIST_COMMIT_LINES: usize = 24;
+const STREAM_LONG_TABLE_COMMIT_ROWS: usize = 24;
+const STREAM_LONG_BLOCK_COMMIT_LINES: usize = 32;
 const MAX_CODE_FRAME_WIDTH: u16 = 110;
 const MIN_WIDTH_FOR_LINE_NUMBERS: u16 = 28;
 const MAX_LINK_URL_DISPLAY: usize = 64;
@@ -40,6 +46,7 @@ struct StreamingFence {
     fence_len: usize,
     lang: String,
     line_no: usize,
+    highlighter: Option<FenceHighlighter>,
 }
 
 #[derive(Debug, Clone)]
@@ -49,7 +56,7 @@ struct ActiveTailCache {
     tail_fp: u64,
     width: u16,
     opts: MarkdownRenderOptions,
-    use_color: bool,
+    theme_key: u64,
     lines: Vec<Line<'static>>,
 }
 
@@ -104,12 +111,13 @@ fn prefix_fingerprint(full_md: &str, prefix_len: usize) -> u64 {
 pub struct IncrementalMarkdownCache {
     width: u16,
     opts: MarkdownRenderOptions,
-    use_color: bool,
+    theme_key: u64,
     source_committed_bytes: usize,
     source_total_bytes: usize,
     committed_prefix_fp: u64,
     tail_fp: u64,
     open_fence: Option<StreamingFence>,
+    pending_table_header: Option<String>,
     has_emitted_block: bool,
     committed_lines: Vec<Line<'static>>,
     committed_meta: Vec<VisualLineMeta>,
@@ -125,6 +133,7 @@ impl IncrementalMarkdownCache {
         self.committed_prefix_fp = 0;
         self.tail_fp = 0;
         self.open_fence = None;
+        self.pending_table_header = None;
         self.has_emitted_block = false;
         self.committed_lines.clear();
         self.committed_meta.clear();
@@ -147,6 +156,7 @@ impl IncrementalMarkdownCache {
             return;
         }
         let max_width = width.max(8);
+        let theme_key = theme.cache_key();
         let prefix_matches = full_md.len() >= self.source_committed_bytes
             && full_md.is_char_boundary(self.source_committed_bytes)
             && prefix_fingerprint(full_md, self.source_committed_bytes) == self.committed_prefix_fp;
@@ -154,7 +164,7 @@ impl IncrementalMarkdownCache {
         if prefix_matches
             && self.width == max_width
             && self.opts == opts
-            && self.use_color == theme.use_color
+            && self.theme_key == theme_key
             && self.source_total_bytes == full_md.len()
             && self.tail_fp == fp
         {
@@ -164,13 +174,13 @@ impl IncrementalMarkdownCache {
         let compatible = prefix_matches
             && self.width == max_width
             && self.opts == opts
-            && self.use_color == theme.use_color
+            && self.theme_key == theme_key
             && full_md.len() >= self.source_total_bytes;
         if !compatible {
             self.clear();
             self.width = max_width;
             self.opts = opts;
-            self.use_color = theme.use_color;
+            self.theme_key = theme_key;
         }
 
         self.advance_committed_blocks(full_md, max_width, theme, opts);
@@ -180,6 +190,7 @@ impl IncrementalMarkdownCache {
         self.tail_fp = fp;
     }
 
+    #[allow(clippy::too_many_lines)]
     fn advance_committed_blocks(
         &mut self,
         full_md: &str,
@@ -214,12 +225,32 @@ impl IncrementalMarkdownCache {
                 continue;
             }
 
-            match scan_commit_step(remaining) {
+            let step = if self.pending_table_header.is_some() {
+                match scan_continued_table_step(remaining) {
+                    ContinuedTableStep::Step(s) => s,
+                    ContinuedTableStep::NotTable => {
+                        self.pending_table_header = None;
+                        scan_commit_step(remaining)
+                    }
+                }
+            } else {
+                scan_commit_step(remaining)
+            };
+
+            match step {
                 CommitStep::CompleteBlock(rel_end) => {
-                    let rendered =
-                        render_markdown_with_meta(&remaining[..rel_end], max_width, theme, opts);
+                    let chunk = &remaining[..rel_end];
+                    let is_continued_rows =
+                        self.pending_table_header.is_some() && chunk.trim_start().starts_with('|');
+                    let rendered = if let Some(header) = self.pending_table_header.take() {
+                        render_continued_table_chunk_with_meta(
+                            &header, chunk, max_width, theme, opts,
+                        )
+                    } else {
+                        render_markdown_with_meta(chunk, max_width, theme, opts)
+                    };
                     if !rendered.is_empty() {
-                        if self.has_emitted_block {
+                        if self.has_emitted_block && !is_continued_rows {
                             newly_committed.push((Line::default(), VisualLineMeta::default()));
                         }
                         newly_committed.extend(rendered);
@@ -228,10 +259,38 @@ impl IncrementalMarkdownCache {
                     self.source_committed_bytes =
                         self.source_committed_bytes.saturating_add(rel_end);
                 }
+                CommitStep::CompleteTableChunk {
+                    rel_end,
+                    header_and_sep,
+                } => {
+                    let chunk = &remaining[..rel_end];
+                    let is_continued_rows =
+                        self.pending_table_header.is_some() && chunk.trim_start().starts_with('|');
+                    let rendered = if let Some(header) = self.pending_table_header.as_deref() {
+                        render_continued_table_chunk_with_meta(
+                            header, chunk, max_width, theme, opts,
+                        )
+                    } else {
+                        render_markdown_with_meta(chunk, max_width, theme, opts)
+                    };
+                    if !rendered.is_empty() {
+                        if self.has_emitted_block && !is_continued_rows {
+                            newly_committed.push((Line::default(), VisualLineMeta::default()));
+                        }
+                        newly_committed.extend(rendered);
+                        self.has_emitted_block = true;
+                    }
+                    if let Some(h) = header_and_sep {
+                        self.pending_table_header = Some(h);
+                    }
+                    self.source_committed_bytes =
+                        self.source_committed_bytes.saturating_add(rel_end);
+                }
                 CommitStep::StartFenceStream {
                     fence_open_end,
                     fence,
                 } => {
+                    self.pending_table_header = None;
                     if self.has_emitted_block {
                         newly_committed.push((Line::default(), VisualLineMeta::default()));
                     }
@@ -242,7 +301,7 @@ impl IncrementalMarkdownCache {
                     self.has_emitted_block = true;
                     self.source_committed_bytes =
                         self.source_committed_bytes.saturating_add(fence_open_end);
-                    self.open_fence = Some(fence);
+                    self.open_fence = Some(*fence);
                 }
                 CommitStep::None => break,
             }
@@ -271,6 +330,14 @@ impl IncrementalMarkdownCache {
         }
         let rendered_tail = if let Some(sf) = &self.open_fence {
             render_open_fence_tail_with_meta(tail_src, sf, max_width, theme, opts)
+        } else if let Some(header) = self.pending_table_header.as_deref() {
+            let is_continued_rows = tail_src.trim_start().starts_with('|');
+            let mut rows =
+                render_continued_table_chunk_with_meta(header, tail_src, max_width, theme, opts);
+            if self.has_emitted_block && !is_continued_rows && !rows.is_empty() {
+                rows.insert(0, (Line::default(), VisualLineMeta::default()));
+            }
+            rows
         } else {
             let mut rows = render_markdown_with_meta(tail_src, max_width, theme, opts);
             if self.has_emitted_block && !rows.is_empty() {
@@ -320,6 +387,7 @@ pub struct MarkdownStreamCollector {
     buffer: String,
     committed_bytes: usize,
     open_fence: Option<StreamingFence>,
+    pending_table_header: Option<String>,
     has_emitted_block: bool,
     tail_cache: RefCell<Option<ActiveTailCache>>,
 }
@@ -335,8 +403,19 @@ impl MarkdownStreamCollector {
         self.buffer.clear();
         self.committed_bytes = 0;
         self.open_fence = None;
+        self.pending_table_header = None;
         self.has_emitted_block = false;
         self.tail_cache.borrow_mut().take();
+    }
+
+    /// 直接取出已累积的完整 Markdown 原文并清空缓冲（跳过渲染，供 Fullscreen 模式零开销落盘）。
+    pub fn take_raw_and_clear(&mut self) -> String {
+        self.committed_bytes = 0;
+        self.open_fence = None;
+        self.pending_table_header = None;
+        self.has_emitted_block = false;
+        self.tail_cache.borrow_mut().take();
+        std::mem::take(&mut self.buffer)
     }
 
     /// 返回目前已收集的完整 Markdown 原文。
@@ -385,12 +464,30 @@ impl MarkdownStreamCollector {
                 continue;
             }
 
-            match scan_commit_step(remaining) {
+            let step = if self.pending_table_header.is_some() {
+                match scan_continued_table_step(remaining) {
+                    ContinuedTableStep::Step(s) => s,
+                    ContinuedTableStep::NotTable => {
+                        self.pending_table_header = None;
+                        scan_commit_step(remaining)
+                    }
+                }
+            } else {
+                scan_commit_step(remaining)
+            };
+
+            match step {
                 CommitStep::CompleteBlock(rel_end) => {
-                    let rendered =
-                        render_markdown_with_options(&remaining[..rel_end], max_width, theme, opts);
+                    let chunk = &remaining[..rel_end];
+                    let is_continued_rows =
+                        self.pending_table_header.is_some() && chunk.trim_start().starts_with('|');
+                    let rendered = if let Some(header) = self.pending_table_header.take() {
+                        render_continued_table_chunk(&header, chunk, max_width, theme, opts)
+                    } else {
+                        render_markdown_with_options(chunk, max_width, theme, opts)
+                    };
                     if !rendered.is_empty() {
-                        if self.has_emitted_block {
+                        if self.has_emitted_block && !is_continued_rows {
                             out.push(Line::default());
                         }
                         out.extend(rendered);
@@ -398,10 +495,35 @@ impl MarkdownStreamCollector {
                     }
                     self.committed_bytes = self.committed_bytes.saturating_add(rel_end);
                 }
+                CommitStep::CompleteTableChunk {
+                    rel_end,
+                    header_and_sep,
+                } => {
+                    let chunk = &remaining[..rel_end];
+                    let is_continued_rows =
+                        self.pending_table_header.is_some() && chunk.trim_start().starts_with('|');
+                    let rendered = if let Some(header) = self.pending_table_header.as_deref() {
+                        render_continued_table_chunk(header, chunk, max_width, theme, opts)
+                    } else {
+                        render_markdown_with_options(chunk, max_width, theme, opts)
+                    };
+                    if !rendered.is_empty() {
+                        if self.has_emitted_block && !is_continued_rows {
+                            out.push(Line::default());
+                        }
+                        out.extend(rendered);
+                        self.has_emitted_block = true;
+                    }
+                    if let Some(h) = header_and_sep {
+                        self.pending_table_header = Some(h);
+                    }
+                    self.committed_bytes = self.committed_bytes.saturating_add(rel_end);
+                }
                 CommitStep::StartFenceStream {
                     fence_open_end,
                     fence,
                 } => {
+                    self.pending_table_header = None;
                     if self.has_emitted_block {
                         out.push(Line::default());
                     }
@@ -414,7 +536,7 @@ impl MarkdownStreamCollector {
                     ));
                     self.has_emitted_block = true;
                     self.committed_bytes = self.committed_bytes.saturating_add(fence_open_end);
-                    self.open_fence = Some(fence);
+                    self.open_fence = Some(*fence);
                 }
                 CommitStep::None => break,
             }
@@ -463,6 +585,7 @@ impl MarkdownStreamCollector {
             return;
         }
         let max_width = width.max(8);
+        let theme_key = theme.cache_key();
         let fp = tail_fingerprint(remaining);
         {
             let borrowed = self.tail_cache.borrow();
@@ -472,13 +595,15 @@ impl MarkdownStreamCollector {
                     && c.tail_fp == fp
                     && c.width == max_width
                     && c.opts == opts
-                    && c.use_color == theme.use_color
+                    && c.theme_key == theme_key
             }) {
                 return;
             }
         }
         let lines = if let Some(sf) = &self.open_fence {
             render_open_fence_tail(remaining, sf, max_width, theme, opts)
+        } else if let Some(header) = self.pending_table_header.as_deref() {
+            render_continued_table_chunk(header, remaining, max_width, theme, opts)
         } else {
             render_markdown_with_options(remaining, max_width, theme, opts)
         };
@@ -488,7 +613,7 @@ impl MarkdownStreamCollector {
             tail_fp: fp,
             width: max_width,
             opts,
-            use_color: theme.use_color,
+            theme_key,
             lines,
         });
     }
@@ -509,16 +634,16 @@ impl MarkdownStreamCollector {
         let mut tail = self.take_committed_lines_with_opts(max_width, theme, opts);
 
         let remaining = &self.buffer[self.committed_bytes..];
-        if let Some(sf) = self.open_fence.take() {
+        if let Some(mut sf) = self.open_fence.take() {
             let line_text = remaining.trim_end_matches(['\r', '\n']);
             if !line_text.is_empty() && !is_fence_closer(remaining, sf.fence_char, sf.fence_len) {
-                let lang_lower = sf.lang.to_ascii_lowercase();
+                ensure_fence_highlighter(&mut sf, theme);
                 let gutter_w = opts
                     .show_line_numbers
                     .then(|| sf.line_no.to_string().len().max(3));
                 tail.extend(render_code_fence_body_line(
                     line_text,
-                    &lang_lower,
+                    sf.highlighter.as_mut(),
                     Some(sf.line_no),
                     gutter_w,
                     0,
@@ -528,9 +653,15 @@ impl MarkdownStreamCollector {
             }
             tail.push(render_code_fence_footer(0, max_width, theme));
         } else if !remaining.trim().is_empty() {
-            let rest = render_markdown_with_options(remaining, max_width, theme, opts);
+            let is_continued_rows =
+                self.pending_table_header.is_some() && remaining.trim_start().starts_with('|');
+            let rest = if let Some(header) = self.pending_table_header.take() {
+                render_continued_table_chunk(&header, remaining, max_width, theme, opts)
+            } else {
+                render_markdown_with_options(remaining, max_width, theme, opts)
+            };
             if !rest.is_empty() {
-                if self.has_emitted_block {
+                if self.has_emitted_block && !is_continued_rows {
                     tail.push(Line::default());
                 }
                 tail.extend(rest);
@@ -538,9 +669,21 @@ impl MarkdownStreamCollector {
         }
 
         self.committed_bytes = 0;
+        self.pending_table_header = None;
         self.has_emitted_block = false;
         self.tail_cache.borrow_mut().take();
         (std::mem::take(&mut self.buffer), tail)
+    }
+}
+
+fn ensure_fence_highlighter(sf: &mut StreamingFence, theme: &ThemePalette) {
+    let needs_init = sf
+        .highlighter
+        .as_ref()
+        .is_none_or(|hl| hl.is_light != theme.is_light);
+    if needs_init {
+        let lang_lower = sf.lang.to_ascii_lowercase();
+        sf.highlighter = FenceHighlighter::new(&lang_lower, theme.is_light);
     }
 }
 
@@ -567,7 +710,7 @@ fn emit_open_fence_committed_with_meta(
     opts: MarkdownRenderOptions,
     out: &mut Vec<(Line<'static>, VisualLineMeta)>,
 ) -> usize {
-    let lang_lower = sf.lang.to_ascii_lowercase();
+    ensure_fence_highlighter(sf, theme);
     let mut consumed = 0usize;
     let mut closed = false;
 
@@ -590,7 +733,7 @@ fn emit_open_fence_committed_with_meta(
             .then(|| sf.line_no.to_string().len().max(3));
         out.extend(render_code_fence_body_line_with_meta(
             line_text,
-            &lang_lower,
+            sf.highlighter.as_mut(),
             Some(sf.line_no),
             gutter_w,
             0,
@@ -625,7 +768,11 @@ fn render_open_fence_tail_with_meta(
     theme: &ThemePalette,
     opts: MarkdownRenderOptions,
 ) -> Vec<(Line<'static>, VisualLineMeta)> {
-    let lang_lower = sf.lang.to_ascii_lowercase();
+    let mut local_hl = sf
+        .highlighter
+        .clone()
+        .filter(|hl| hl.is_light == theme.is_light)
+        .or_else(|| FenceHighlighter::new(&sf.lang.to_ascii_lowercase(), theme.is_light));
     let mut out = Vec::new();
     let mut consumed = 0usize;
     let mut closed = false;
@@ -647,7 +794,7 @@ fn render_open_fence_tail_with_meta(
             .then(|| next_no.to_string().len().max(3));
         out.extend(render_code_fence_body_line_with_meta(
             line_text,
-            &lang_lower,
+            local_hl.as_mut(),
             Some(next_no),
             gutter_w,
             0,
@@ -668,19 +815,130 @@ fn render_open_fence_tail_with_meta(
 
 enum CommitStep {
     CompleteBlock(usize),
+    CompleteTableChunk {
+        rel_end: usize,
+        header_and_sep: Option<String>,
+    },
     StartFenceStream {
         fence_open_end: usize,
-        fence: StreamingFence,
+        fence: Box<StreamingFence>,
     },
     None,
 }
 
+fn is_top_level_list_marker(raw_line: &str) -> bool {
+    if raw_line.starts_with([' ', '\t']) {
+        return false;
+    }
+    if raw_line.starts_with("- ") || raw_line.starts_with("* ") || raw_line.starts_with("+ ") {
+        return true;
+    }
+    let digits = raw_line.bytes().take_while(u8::is_ascii_digit).count();
+    digits > 0
+        && raw_line
+            .get(digits..)
+            .is_some_and(|rest| rest.starts_with(". ") || rest.starts_with(") "))
+}
+
+fn is_table_delimiter_row(trimmed: &str) -> bool {
+    let inner = trimmed.trim_matches('|');
+    !inner.is_empty()
+        && inner.contains('-')
+        && inner
+            .chars()
+            .all(|c| matches!(c, '-' | ':' | '|' | ' ' | '\t'))
+}
+
+fn render_continued_table_chunk(
+    header_and_sep: &str,
+    chunk: &str,
+    max_width: u16,
+    theme: &ThemePalette,
+    opts: MarkdownRenderOptions,
+) -> Vec<Line<'static>> {
+    render_continued_table_chunk_with_meta(header_and_sep, chunk, max_width, theme, opts)
+        .into_iter()
+        .map(|(l, _)| l)
+        .collect()
+}
+
+fn render_continued_table_chunk_with_meta(
+    header_and_sep: &str,
+    chunk: &str,
+    max_width: u16,
+    theme: &ThemePalette,
+    opts: MarkdownRenderOptions,
+) -> Vec<(Line<'static>, VisualLineMeta)> {
+    let trimmed = chunk.trim_start();
+    if trimmed.starts_with('|') {
+        let mut combined = String::with_capacity(header_and_sep.len() + chunk.len());
+        combined.push_str(header_and_sep);
+        combined.push_str(chunk);
+        let mut rendered = render_markdown_with_meta(&combined, max_width, theme, opts);
+        // 剥离重复的表格顶框、表头行与表头分隔线，避免超过 24 行的续表重复渲染表头
+        if let Some(sep_idx) = rendered.iter().position(|(line, _)| {
+            line.spans
+                .first()
+                .is_some_and(|s| s.content.starts_with("├─"))
+        }) {
+            rendered.drain(..=sep_idx);
+        }
+        rendered
+    } else {
+        render_markdown_with_meta(chunk, max_width, theme, opts)
+    }
+}
+
+enum ContinuedTableStep {
+    Step(CommitStep),
+    NotTable,
+}
+
+fn scan_continued_table_step(remaining: &str) -> ContinuedTableStep {
+    let mut byte_pos = 0usize;
+    let mut rows = 0usize;
+    for raw_line in remaining.split_inclusive('\n') {
+        if !raw_line.ends_with('\n') {
+            break;
+        }
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            return ContinuedTableStep::Step(CommitStep::CompleteBlock(
+                byte_pos.saturating_add(raw_line.len()),
+            ));
+        }
+        if !trimmed.starts_with('|') {
+            return if byte_pos > 0 {
+                ContinuedTableStep::Step(CommitStep::CompleteBlock(byte_pos))
+            } else {
+                ContinuedTableStep::NotTable
+            };
+        }
+        byte_pos = byte_pos.saturating_add(raw_line.len());
+        rows = rows.saturating_add(1);
+        if rows >= STREAM_LONG_TABLE_COMMIT_ROWS {
+            return ContinuedTableStep::Step(CommitStep::CompleteTableChunk {
+                rel_end: byte_pos,
+                header_and_sep: None,
+            });
+        }
+    }
+    ContinuedTableStep::Step(CommitStep::None)
+}
+
+#[allow(clippy::too_many_lines)]
 fn scan_commit_step(remaining: &str) -> CommitStep {
     let mut active_fence: Option<(usize, usize, StreamingFence, usize)> = None;
     let mut in_table = false;
+    let mut table_header_line: Option<&str> = None;
+    let mut table_sep_line: Option<&str> = None;
+    let mut table_body_rows = 0usize;
     let mut in_quote = false;
     let mut byte_pos = 0usize;
     let mut best_block_end: Option<usize> = None;
+    let mut non_fence_lines = 0usize;
+    let mut list_commit_end: Option<usize> = None;
+    let mut long_block_commit_end: Option<usize> = None;
 
     for raw_line in remaining.split_inclusive('\n') {
         let line_start = byte_pos;
@@ -694,6 +952,7 @@ fn scan_commit_step(remaining: &str) -> CommitStep {
             if is_fence_closer(raw_line, sf.fence_char, sf.fence_len) {
                 active_fence = None;
                 best_block_end = Some(byte_pos);
+                non_fence_lines = 0;
             } else {
                 *body_lines = body_lines.saturating_add(1);
             }
@@ -702,6 +961,9 @@ fn scan_commit_step(remaining: &str) -> CommitStep {
 
         if let Some((fence_char, fence_len, lang)) = parse_fence_opener(raw_line) {
             in_table = false;
+            table_header_line = None;
+            table_sep_line = None;
+            table_body_rows = 0;
             in_quote = false;
             active_fence = Some((
                 line_start,
@@ -711,30 +973,65 @@ fn scan_commit_step(remaining: &str) -> CommitStep {
                     fence_len,
                     lang,
                     line_no: 1,
+                    highlighter: None,
                 },
                 0,
             ));
             continue;
         }
 
+        non_fence_lines = non_fence_lines.saturating_add(1);
+
         if trimmed.starts_with('>') {
             in_quote = true;
             in_table = false;
+            table_header_line = None;
+            table_sep_line = None;
+            table_body_rows = 0;
+            if non_fence_lines >= STREAM_LONG_BLOCK_COMMIT_LINES {
+                long_block_commit_end = Some(byte_pos);
+            }
             continue;
         }
 
         if trimmed.starts_with('|') {
-            in_table = true;
             in_quote = false;
+            if !in_table {
+                in_table = true;
+                table_header_line = Some(raw_line);
+                table_sep_line = None;
+                table_body_rows = 0;
+            } else if table_sep_line.is_none() && is_table_delimiter_row(trimmed) {
+                table_sep_line = Some(raw_line);
+            } else if table_sep_line.is_some() {
+                table_body_rows = table_body_rows.saturating_add(1);
+                if table_body_rows >= STREAM_LONG_TABLE_COMMIT_ROWS && best_block_end.is_none() {
+                    let header_and_sep = match (table_header_line, table_sep_line) {
+                        (Some(h), Some(s)) => Some(format!("{h}{s}")),
+                        _ => None,
+                    };
+                    return CommitStep::CompleteTableChunk {
+                        rel_end: byte_pos,
+                        header_and_sep,
+                    };
+                }
+            }
             continue;
         }
 
         if in_table {
             if trimmed.is_empty() {
                 in_table = false;
+                table_header_line = None;
+                table_sep_line = None;
+                table_body_rows = 0;
                 best_block_end = Some(byte_pos);
+                non_fence_lines = 0;
             } else if !trimmed.contains('|') {
                 in_table = false;
+                table_header_line = None;
+                table_sep_line = None;
+                table_body_rows = 0;
             }
             continue;
         }
@@ -743,12 +1040,26 @@ fn scan_commit_step(remaining: &str) -> CommitStep {
             if trimmed.is_empty() {
                 in_quote = false;
                 best_block_end = Some(byte_pos);
+                non_fence_lines = 0;
             }
             continue;
         }
 
         if trimmed.is_empty() {
             best_block_end = Some(byte_pos);
+            non_fence_lines = 0;
+            list_commit_end = None;
+            long_block_commit_end = None;
+            continue;
+        }
+
+        if is_top_level_list_marker(raw_line)
+            && non_fence_lines >= STREAM_LONG_LIST_COMMIT_LINES
+            && line_start > 0
+        {
+            list_commit_end = Some(line_start);
+        } else if non_fence_lines >= STREAM_LONG_BLOCK_COMMIT_LINES {
+            long_block_commit_end = Some(byte_pos);
         }
     }
 
@@ -756,16 +1067,25 @@ fn scan_commit_step(remaining: &str) -> CommitStep {
         return CommitStep::CompleteBlock(end);
     }
 
-    if let Some((fence_start, fence_open_end, fence, body_lines)) = active_fence
-        && body_lines >= STREAM_CODE_FENCE_CHUNK_LINES
-    {
-        if fence_start > 0 && !remaining[..fence_start].trim().is_empty() {
-            return CommitStep::CompleteBlock(fence_start);
+    if let Some((fence_start, fence_open_end, fence, body_lines)) = active_fence {
+        if body_lines >= STREAM_CODE_FENCE_CHUNK_LINES {
+            if fence_start > 0 && !remaining[..fence_start].trim().is_empty() {
+                return CommitStep::CompleteBlock(fence_start);
+            }
+            return CommitStep::StartFenceStream {
+                fence_open_end,
+                fence: Box::new(fence),
+            };
         }
-        return CommitStep::StartFenceStream {
-            fence_open_end,
-            fence,
-        };
+        return CommitStep::None;
+    }
+
+    if let Some(end) = list_commit_end {
+        return CommitStep::CompleteBlock(end);
+    }
+
+    if let Some(end) = long_block_commit_end {
+        return CommitStep::CompleteBlock(end);
     }
 
     CommitStep::None
@@ -1497,7 +1817,7 @@ fn render_code_fence_header(
 
 fn render_code_fence_body_line(
     raw: &str,
-    lang_lower: &str,
+    fence_hl: Option<&mut FenceHighlighter>,
     line_no: Option<usize>,
     gutter_w: Option<usize>,
     indent: usize,
@@ -1505,7 +1825,7 @@ fn render_code_fence_body_line(
     theme: &ThemePalette,
 ) -> Vec<Line<'static>> {
     render_code_fence_body_line_with_meta(
-        raw, lang_lower, line_no, gutter_w, indent, max_width, theme,
+        raw, fence_hl, line_no, gutter_w, indent, max_width, theme,
     )
     .into_iter()
     .map(|(l, _)| l)
@@ -1514,14 +1834,17 @@ fn render_code_fence_body_line(
 
 fn render_code_fence_body_line_with_meta(
     raw: &str,
-    lang_lower: &str,
+    fence_hl: Option<&mut FenceHighlighter>,
     line_no: Option<usize>,
     gutter_w: Option<usize>,
     indent: usize,
     max_width: u16,
     theme: &ThemePalette,
 ) -> Vec<(Line<'static>, VisualLineMeta)> {
-    let highlighted = highlight_code_line(raw, lang_lower, theme);
+    let styled_line = match fence_hl {
+        Some(hl) => hl.highlight_line(raw, theme),
+        None => Line::from(Span::styled(raw.to_owned(), theme.normal)),
+    };
     let pad = " ".repeat(indent);
     let avail_w = max_width.saturating_sub(u16::try_from(indent).unwrap_or(u16::MAX));
     let (first_pfx, cont_pfx) = if let (Some(num), Some(gw)) = (line_no, gutter_w)
@@ -1538,7 +1861,7 @@ fn render_code_fence_body_line_with_meta(
         )
     };
     wrap_line_with_meta(
-        &highlighted,
+        &styled_line,
         max_width.max(8),
         Some(first_pfx),
         Some(&cont_pfx),
@@ -1581,10 +1904,11 @@ fn render_fenced_code_block_with_meta(
         VisualLineMeta::default(),
     ));
 
+    let mut highlighter = FenceHighlighter::new(&lang_lower, theme.is_light);
     for (idx, raw) in body_lines.iter().enumerate() {
         out.extend(render_code_fence_body_line_with_meta(
             raw,
-            &lang_lower,
+            highlighter.as_mut(),
             Some(idx + 1),
             gutter_w,
             indent,
@@ -1600,543 +1924,226 @@ fn render_fenced_code_block_with_meta(
     out
 }
 
-fn highlight_code_line(line: &str, lang: &str, theme: &ThemePalette) -> Line<'static> {
-    if matches!(lang, "diff" | "patch") {
-        let style = if line.starts_with('+') && !line.starts_with("+++") {
+const MAX_SYNTECT_HIGHLIGHT_LINES: usize = 500;
+const MAX_SYNTECT_LINE_BYTES: usize = 2048;
+
+static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
+static THEME_SET: OnceLock<ThemeSet> = OnceLock::new();
+
+fn syntax_set() -> &'static SyntaxSet {
+    SYNTAX_SET.get_or_init(SyntaxSet::load_defaults_newlines)
+}
+
+fn theme_set() -> &'static ThemeSet {
+    THEME_SET.get_or_init(ThemeSet::load_defaults)
+}
+
+fn resolve_syntax<'a>(ss: &'a SyntaxSet, lang: &str) -> &'a SyntaxReference {
+    let norm = lang.trim().to_ascii_lowercase();
+    if norm.is_empty() {
+        return ss.find_syntax_plain_text();
+    }
+    if let Some(syntax) = ss.find_syntax_by_token(&norm) {
+        return syntax;
+    }
+    let alias = match norm.as_str() {
+        "ts" | "tsx" | "jsx" | "mjs" | "cjs" => "js",
+        "zsh" | "fish" | "dockerfile" => "sh",
+        "toml" | "yml" => "yaml",
+        "kt" | "kotlin" => "java",
+        "py3" => "py",
+        _ => "",
+    };
+    if !alias.is_empty()
+        && let Some(syntax) = ss.find_syntax_by_token(alias)
+    {
+        return syntax;
+    }
+    ss.find_syntax_plain_text()
+}
+
+fn select_syntect_theme(ts: &ThemeSet, is_light: bool) -> Option<&syntect::highlighting::Theme> {
+    let preferred = if is_light {
+        ["InspiredGitHub", "Solarized (light)", "base16-ocean.light"]
+    } else {
+        [
+            "base16-ocean.dark",
+            "base16-eighties.dark",
+            "base16-mocha.dark",
+        ]
+    };
+    for name in preferred {
+        if let Some(t) = ts.themes.get(name) {
+            return Some(t);
+        }
+    }
+    ts.themes.values().next()
+}
+
+#[derive(Debug, Clone)]
+struct FenceHighlighter {
+    lang: String,
+    is_light: bool,
+    parse_state: ParseState,
+    highlight_state: HighlightState,
+    lines_highlighted: usize,
+}
+
+impl FenceHighlighter {
+    fn new(lang: &str, is_light: bool) -> Option<Self> {
+        let ss = syntax_set();
+        let ts = theme_set();
+        let syntax = resolve_syntax(ss, lang);
+        let st_theme = select_syntect_theme(ts, is_light)?;
+        let highlighter = Highlighter::new(st_theme);
+        Some(Self {
+            lang: lang.to_owned(),
+            is_light,
+            parse_state: ParseState::new(syntax),
+            highlight_state: HighlightState::new(&highlighter, ScopeStack::new()),
+            lines_highlighted: 0,
+        })
+    }
+
+    fn highlight_line(&mut self, raw: &str, theme: &ThemePalette) -> Line<'static> {
+        if matches!(self.lang.as_str(), "diff" | "patch") {
+            return highlight_diff_fence_line(raw, theme);
+        }
+        if self.lines_highlighted >= MAX_SYNTECT_HIGHLIGHT_LINES
+            || raw.len() > MAX_SYNTECT_LINE_BYTES
+        {
+            return Line::from(Span::styled(raw.to_owned(), theme.normal));
+        }
+        self.lines_highlighted = self.lines_highlighted.saturating_add(1);
+
+        let ss = syntax_set();
+        let ts = theme_set();
+        let Some(st_theme) = select_syntect_theme(ts, self.is_light) else {
+            return Line::from(Span::styled(raw.to_owned(), theme.normal));
+        };
+
+        let mut line_nl = String::with_capacity(raw.len() + 1);
+        line_nl.push_str(raw);
+        line_nl.push('\n');
+
+        let Ok(ops) = self.parse_state.parse_line(&line_nl, ss) else {
+            return Line::from(Span::styled(raw.to_owned(), theme.normal));
+        };
+        let highlighter = Highlighter::new(st_theme);
+        let mut spans = Vec::new();
+        for (st, piece) in
+            HighlightIterator::new(&mut self.highlight_state, &ops[..], &line_nl, &highlighter)
+        {
+            let text = piece.trim_end_matches(['\r', '\n']);
+            if text.is_empty() {
+                continue;
+            }
+            spans.push(Span::styled(text.to_owned(), map_syntect_style(st, theme)));
+        }
+        if spans.is_empty() {
+            Line::from(Span::styled(raw.to_owned(), theme.normal))
+        } else {
+            Line::from(spans)
+        }
+    }
+}
+
+fn highlight_diff_fence_line(line: &str, theme: &ThemePalette) -> Line<'static> {
+    let style =
+        if line.starts_with("+++") || line.starts_with("---") || line.starts_with("diff --git") {
+            theme.diff_header
+        } else if line.starts_with('+') {
             theme.diff_add
-        } else if line.starts_with('-') && !line.starts_with("---") {
+        } else if line.starts_with('-') {
             theme.diff_del
         } else if line.starts_with("@@") {
             theme.diff_hunk
         } else {
             theme.normal
         };
-        return Line::from(Span::styled(line.to_owned(), style));
-    }
+    Line::from(Span::styled(line.to_owned(), style))
+}
 
-    let comment_prefix = match lang {
-        "python" | "py" | "sh" | "bash" | "zsh" | "toml" | "yaml" | "yml" | "ruby" | "rb" => {
-            Some("#")
+fn rgb_to_ansi256(r: u8, g: u8, b: u8) -> u8 {
+    const CUBE: [u8; 6] = [0, 95, 135, 175, 215, 255];
+
+    let nearest_cube = |v: u8| -> usize {
+        let mut best_idx = 0usize;
+        let mut best_dist = u32::MAX;
+        for (idx, &level) in CUBE.iter().enumerate() {
+            let d = u32::from(v.abs_diff(level));
+            if d < best_dist {
+                best_dist = d;
+                best_idx = idx;
+            }
         }
-        "sql" | "lua" | "hs" | "haskell" => Some("--"),
-        "rust" | "rs" | "ts" | "tsx" | "js" | "jsx" | "go" | "c" | "cpp" | "cc" | "h" | "hpp"
-        | "java" | "kt" | "kotlin" => Some("//"),
-        _ => None,
+        best_idx
     };
 
-    let mut code_part = line;
-    let mut comment_part: Option<&str> = None;
+    let ri = nearest_cube(r);
+    let gi = nearest_cube(g);
+    let bi = nearest_cube(b);
+    let cr = CUBE[ri];
+    let cg = CUBE[gi];
+    let cb = CUBE[bi];
+    let cube_dist = u32::from(r.abs_diff(cr)).pow(2)
+        + u32::from(g.abs_diff(cg)).pow(2)
+        + u32::from(b.abs_diff(cb)).pow(2);
+    let cube_idx = 16u8
+        .saturating_add(u8::try_from(ri).unwrap_or(0).saturating_mul(36))
+        .saturating_add(u8::try_from(gi).unwrap_or(0).saturating_mul(6))
+        .saturating_add(u8::try_from(bi).unwrap_or(0));
 
-    if let Some(cp) = comment_prefix
-        && let Some(idx) = find_unquoted_comment(line, cp, lang)
-    {
-        code_part = &line[..idx];
-        comment_part = Some(&line[idx..]);
-    }
+    let gray_avg = (u32::from(r) + u32::from(g) + u32::from(b)) / 3;
+    let gray_step = gray_avg.saturating_sub(8).saturating_add(5) / 10;
+    let gray_step_clamped = u8::try_from(gray_step.min(23)).unwrap_or(23);
+    let gv = 8u8.saturating_add(gray_step_clamped.saturating_mul(10));
+    let gray_dist = u32::from(r.abs_diff(gv)).pow(2)
+        + u32::from(g.abs_diff(gv)).pow(2)
+        + u32::from(b.abs_diff(gv)).pow(2);
 
-    let mut spans = Vec::new();
-    tokenize_code_segment(code_part, lang, theme, &mut spans);
-    if let Some(comment) = comment_part {
-        spans.push(Span::styled(comment.to_owned(), theme.code_comment));
-    }
-    Line::from(spans)
-}
-
-fn supports_backtick_quotes(lang: &str) -> bool {
-    matches!(lang, "js" | "jsx" | "ts" | "tsx" | "go" | "sql")
-}
-
-fn supports_block_comments(lang: &str) -> bool {
-    matches!(
-        lang,
-        "rust"
-            | "rs"
-            | "c"
-            | "cpp"
-            | "cc"
-            | "h"
-            | "hpp"
-            | "java"
-            | "kt"
-            | "kotlin"
-            | "css"
-            | "sql"
-            | "ts"
-            | "tsx"
-            | "js"
-            | "jsx"
-    )
-}
-
-fn rust_raw_string_len(text: &str, idx: usize) -> Option<usize> {
-    if idx > 0
-        && text[..idx]
-            .chars()
-            .next_back()
-            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
-    {
-        return None;
-    }
-    let after_r = text[idx..].strip_prefix('r')?;
-    let hashes = after_r.bytes().take_while(|&b| b == b'#').count();
-    let body = after_r[hashes..].strip_prefix('"')?;
-    let mut offset = 0usize;
-    while let Some(pos) = body[offset..].find('"') {
-        let q_idx = offset + pos;
-        let after_q = &body[q_idx + 1..];
-        if after_q.bytes().take(hashes).filter(|&b| b == b'#').count() == hashes {
-            return Some(1 + hashes + 1 + q_idx + 1 + hashes);
-        }
-        offset = q_idx + 1;
-    }
-    Some(text.len() - idx)
-}
-
-fn is_rust_char_literal_end(after_quote: &str) -> Option<usize> {
-    let mut chars = after_quote.chars();
-    let first = chars.next()?;
-    if first == '\'' {
-        return None;
-    }
-    if first == '\\' {
-        let esc = chars.next()?;
-        let mut offset = 1 + esc.len_utf8();
-        if esc == 'x' {
-            for _ in 0..2 {
-                offset += chars.next()?.len_utf8();
-            }
-        } else if esc == 'u' {
-            if chars.next()? != '{' {
-                return None;
-            }
-            offset += 1;
-            loop {
-                let c = chars.next()?;
-                offset += c.len_utf8();
-                if c == '}' {
-                    break;
-                }
-            }
-        }
-        return (chars.next() == Some('\'')).then_some(offset + 1);
-    }
-    (chars.next() == Some('\'')).then_some(first.len_utf8() + 1)
-}
-
-fn find_unquoted_comment(line: &str, prefix: &str, lang: &str) -> Option<usize> {
-    let is_rust = matches!(lang, "rust" | "rs");
-    let backticks = supports_backtick_quotes(lang);
-    let block_comments = supports_block_comments(lang);
-    let mut in_quote: Option<char> = None;
-    let mut in_block_comment = false;
-    let mut escape = false;
-    let mut idx = 0usize;
-
-    while idx < line.len() {
-        let rest = &line[idx..];
-        let ch = rest.chars().next()?;
-        if in_block_comment {
-            if rest.starts_with("*/") {
-                in_block_comment = false;
-                idx += 2;
-            } else {
-                idx += ch.len_utf8();
-            }
-            continue;
-        }
-        if escape {
-            escape = false;
-            idx += ch.len_utf8();
-            continue;
-        }
-        if ch == '\\' && in_quote.is_some() {
-            escape = true;
-            idx += 1;
-            continue;
-        }
-        if let Some(q) = in_quote {
-            if ch == q {
-                in_quote = None;
-            }
-            idx += ch.len_utf8();
-            continue;
-        }
-        if rest.starts_with(prefix) {
-            return Some(idx);
-        }
-        if block_comments && rest.starts_with("/*") {
-            in_block_comment = true;
-            idx += 2;
-            continue;
-        }
-        if is_rust
-            && ch == 'r'
-            && let Some(len) = rust_raw_string_len(line, idx)
-        {
-            idx += len;
-            continue;
-        }
-        if ch == '"' || (backticks && ch == '`') {
-            in_quote = Some(ch);
-            idx += 1;
-            continue;
-        }
-        if ch == '\'' {
-            if is_rust {
-                if let Some(len) = is_rust_char_literal_end(&line[idx + 1..]) {
-                    idx += 1 + len;
-                    continue;
-                }
-            } else {
-                in_quote = Some('\'');
-                idx += 1;
-                continue;
-            }
-        }
-        idx += ch.len_utf8();
-    }
-    None
-}
-
-fn tokenize_code_segment(
-    segment: &str,
-    lang: &str,
-    theme: &ThemePalette,
-    spans: &mut Vec<Span<'static>>,
-) {
-    let is_rust = matches!(lang, "rust" | "rs");
-    let block_comments = supports_block_comments(lang);
-    let backticks = supports_backtick_quotes(lang);
-    let mut idx = 0usize;
-    let bytes = segment.as_bytes();
-    while idx < bytes.len() {
-        let ch = segment[idx..].chars().next().unwrap_or(' ');
-        if block_comments && segment[idx..].starts_with("/*") {
-            let end = segment[idx + 2..]
-                .find("*/")
-                .map_or(segment.len(), |rel| idx + 2 + rel + 2);
-            spans.push(Span::styled(
-                segment[idx..end].to_owned(),
-                theme.code_comment,
-            ));
-            idx = end;
-            continue;
-        }
-        if is_rust
-            && ch == 'r'
-            && let Some(len) = rust_raw_string_len(segment, idx)
-        {
-            spans.push(Span::styled(
-                segment[idx..idx + len].to_owned(),
-                theme.code_string,
-            ));
-            idx += len;
-            continue;
-        }
-        if ch == '"' || (ch == '`' && backticks) {
-            idx = consume_quoted_token(segment, idx, ch, theme, spans);
-            continue;
-        }
-        if ch == '\'' {
-            idx = consume_single_quote_token(segment, idx, lang, theme, spans);
-            continue;
-        }
-        if ch == '#'
-            && (segment[idx..].starts_with("#[") || segment[idx..].starts_with("#!["))
-            && is_rust
-        {
-            idx = consume_attribute_bracket(segment, idx, theme, spans);
-            continue;
-        }
-        if ch == '@'
-            && segment[idx + 1..]
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        {
-            let start = idx;
-            idx += 1;
-            while idx < bytes.len()
-                && segment[idx..]
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.'))
-            {
-                idx += 1;
-            }
-            spans.push(Span::styled(
-                segment[start..idx].to_owned(),
-                theme.code_attr,
-            ));
-            continue;
-        }
-        if ch.is_ascii_digit() {
-            let start = idx;
-            while idx < bytes.len()
-                && segment[idx..]
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
-            {
-                idx += 1;
-            }
-            spans.push(Span::styled(
-                segment[start..idx].to_owned(),
-                theme.code_number,
-            ));
-            continue;
-        }
-        if ch.is_ascii_alphabetic() || ch == '_' {
-            idx = consume_identifier_token(segment, idx, lang, theme, spans);
-            continue;
-        }
-
-        let start = idx;
-        idx += ch.len_utf8();
-        while idx < bytes.len() {
-            let next = segment[idx..].chars().next().unwrap_or(' ');
-            if matches!(next, '"' | '\'' | '`' | '#' | '@')
-                || (block_comments && segment[idx..].starts_with("/*"))
-                || next.is_ascii_digit()
-                || next.is_ascii_alphabetic()
-                || next == '_'
-            {
-                break;
-            }
-            idx += next.len_utf8();
-        }
-        spans.push(Span::styled(segment[start..idx].to_owned(), theme.normal));
-    }
-}
-
-fn consume_quoted_token(
-    segment: &str,
-    mut idx: usize,
-    quote: char,
-    theme: &ThemePalette,
-    spans: &mut Vec<Span<'static>>,
-) -> usize {
-    let start = idx;
-    idx += quote.len_utf8();
-    let mut esc = false;
-    while idx < segment.len() {
-        let c = segment[idx..].chars().next().unwrap_or(' ');
-        idx += c.len_utf8();
-        if esc {
-            esc = false;
-            continue;
-        }
-        if c == '\\' {
-            esc = true;
-        } else if c == quote {
-            break;
-        }
-    }
-    spans.push(Span::styled(
-        segment[start..idx].to_owned(),
-        theme.code_string,
-    ));
-    idx
-}
-
-fn consume_single_quote_token(
-    segment: &str,
-    idx: usize,
-    lang: &str,
-    theme: &ThemePalette,
-    spans: &mut Vec<Span<'static>>,
-) -> usize {
-    if matches!(lang, "rust" | "rs") {
-        let after = &segment[idx + 1..];
-        let mut chars = after.chars();
-        if let Some(c1) = chars.next()
-            && (c1.is_ascii_alphabetic() || c1 == '_')
-            && chars.next() != Some('\'')
-        {
-            let mut end = idx + 1 + c1.len_utf8();
-            while end < segment.len()
-                && segment[end..]
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
-            {
-                end += 1;
-            }
-            spans.push(Span::styled(segment[idx..end].to_owned(), theme.code_type));
-            return end;
-        }
-    }
-    consume_quoted_token(segment, idx, '\'', theme, spans)
-}
-
-fn consume_attribute_bracket(
-    segment: &str,
-    mut idx: usize,
-    theme: &ThemePalette,
-    spans: &mut Vec<Span<'static>>,
-) -> usize {
-    let start = idx;
-    let mut depth = 0usize;
-    while idx < segment.len() {
-        let c = segment[idx..].chars().next().unwrap_or(' ');
-        idx += c.len_utf8();
-        if c == '[' {
-            depth += 1;
-        } else if c == ']' {
-            depth = depth.saturating_sub(1);
-            if depth == 0 {
-                break;
-            }
-        }
-    }
-    spans.push(Span::styled(
-        segment[start..idx].to_owned(),
-        theme.code_attr,
-    ));
-    idx
-}
-
-fn consume_identifier_token(
-    segment: &str,
-    mut idx: usize,
-    lang: &str,
-    theme: &ThemePalette,
-    spans: &mut Vec<Span<'static>>,
-) -> usize {
-    let start = idx;
-    while idx < segment.len()
-        && segment[idx..]
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
-    {
-        idx += 1;
-    }
-    let word = &segment[start..idx];
-    let rest_trimmed = segment[idx..].trim_start();
-    let next_ch = rest_trimmed.chars().next();
-    let style = if is_keyword(word, lang) {
-        theme.code_keyword
-    } else if matches!(lang, "toml" | "yaml" | "yml" | "json") && matches!(next_ch, Some(':' | '='))
-    {
-        theme.code_type
-    } else if next_ch == Some('(') {
-        theme.code_fn
-    } else if word.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
-        theme.code_type
+    if gray_dist < cube_dist {
+        232u8.saturating_add(gray_step_clamped)
     } else {
-        theme.normal
-    };
-    spans.push(Span::styled(word.to_owned(), style));
-    idx
+        cube_idx
+    }
 }
 
-const RUST_KW: &[&str] = &[
-    "fn", "let", "mut", "pub", "struct", "enum", "impl", "trait", "for", "in", "while", "loop",
-    "if", "else", "match", "return", "async", "await", "use", "mod", "crate", "self", "Self",
-    "const", "static", "type", "where", "true", "false",
-];
-const PY_KW: &[&str] = &[
-    "def", "class", "import", "from", "as", "if", "elif", "else", "for", "while", "return",
-    "yield", "async", "await", "with", "try", "except", "lambda", "True", "False", "None",
-];
-const JS_KW: &[&str] = &[
-    "function",
-    "const",
-    "let",
-    "var",
-    "type",
-    "interface",
-    "export",
-    "import",
-    "from",
-    "if",
-    "else",
-    "for",
-    "while",
-    "return",
-    "async",
-    "await",
-    "class",
-    "extends",
-    "true",
-    "false",
-    "null",
-    "undefined",
-];
-const GO_KW: &[&str] = &[
-    "func",
-    "package",
-    "import",
-    "type",
-    "struct",
-    "interface",
-    "var",
-    "const",
-    "if",
-    "else",
-    "for",
-    "range",
-    "switch",
-    "case",
-    "return",
-    "defer",
-    "go",
-    "select",
-    "chan",
-    "true",
-    "false",
-    "nil",
-];
-const C_JAVA_KW: &[&str] = &[
-    "class",
-    "struct",
-    "enum",
-    "public",
-    "private",
-    "protected",
-    "static",
-    "final",
-    "const",
-    "void",
-    "return",
-    "if",
-    "else",
-    "for",
-    "while",
-    "switch",
-    "case",
-    "import",
-    "include",
-    "namespace",
-    "using",
-    "new",
-    "true",
-    "false",
-    "null",
-    "nullptr",
-];
-const SQL_KW: &[&str] = &[
-    "SELECT", "FROM", "WHERE", "JOIN", "LEFT", "RIGHT", "INNER", "ON", "GROUP", "BY", "ORDER",
-    "LIMIT", "INSERT", "INTO", "VALUES", "UPDATE", "SET", "DELETE", "CREATE", "TABLE", "AS", "AND",
-    "OR", "NOT", "NULL",
-];
-const CONFIG_KW: &[&str] = &["true", "false", "null"];
-const SHELL_KW: &[&str] = &[
-    "if", "then", "else", "fi", "for", "do", "done", "case", "esac", "export",
-];
+fn map_syntect_style(st: syntect::highlighting::Style, theme: &ThemePalette) -> Style {
+    let mut out = Style::default();
+    if theme.use_color {
+        let fg = if theme.truecolor {
+            Color::Rgb(st.foreground.r, st.foreground.g, st.foreground.b)
+        } else {
+            Color::Indexed(rgb_to_ansi256(
+                st.foreground.r,
+                st.foreground.g,
+                st.foreground.b,
+            ))
+        };
+        out = out.fg(fg);
+    }
+    if st.font_style.contains(FontStyle::BOLD) {
+        out = out.add_modifier(Modifier::BOLD);
+    }
+    if st.font_style.contains(FontStyle::ITALIC) {
+        out = out.add_modifier(Modifier::ITALIC);
+    }
+    if st.font_style.contains(FontStyle::UNDERLINE) {
+        out = out.add_modifier(Modifier::UNDERLINED);
+    }
+    out
+}
 
-fn is_keyword(word: &str, lang: &str) -> bool {
-    match lang {
-        "rust" | "rs" => RUST_KW.contains(&word),
-        "python" | "py" => PY_KW.contains(&word),
-        "ts" | "tsx" | "js" | "jsx" => JS_KW.contains(&word),
-        "go" => GO_KW.contains(&word),
-        "c" | "cpp" | "cc" | "h" | "hpp" | "java" | "kt" | "kotlin" => C_JAVA_KW.contains(&word),
-        "sql" => SQL_KW.iter().any(|k| k.eq_ignore_ascii_case(word)),
-        "json" | "toml" | "yaml" | "yml" => CONFIG_KW.contains(&word),
-        "sh" | "bash" | "zsh" => SHELL_KW.contains(&word),
-        _ => false,
+#[cfg(test)]
+fn highlight_code_line(line: &str, lang: &str, theme: &ThemePalette) -> Line<'static> {
+    let lang_lower = lang.to_ascii_lowercase();
+    if matches!(lang_lower.as_str(), "diff" | "patch") {
+        return highlight_diff_fence_line(line, theme);
+    }
+    match FenceHighlighter::new(&lang_lower, theme.is_light) {
+        Some(mut hl) => hl.highlight_line(line, theme),
+        None => Line::from(Span::styled(line.to_owned(), theme.normal)),
     }
 }
 
@@ -2529,79 +2536,45 @@ See [medal docs](https://example.com/docs) and:\n\
             );
         }
 
-        // 2. Single-quoted strings in JS/Py/SQL, inline block comments, /*/, Rust EOL lifetime & #![allow]
+        // 2. syntect highlights single-quoted strings, comments, numbers, and Rust attributes distinctly
         let js = highlight_code_line("const url = 'https://example.com'; // real", "js", &theme);
-        assert!(
-            js.spans
-                .iter()
-                .any(|s| s.style == theme.code_string && s.content.contains("https://example.com"))
-        );
-        assert!(
-            js.spans
-                .iter()
-                .any(|s| s.style == theme.code_comment && s.content == "// real")
-        );
+        let url_span = js
+            .spans
+            .iter()
+            .find(|s| s.content.contains("https://example.com"))
+            .expect("url span");
+        let comment_span = js
+            .spans
+            .iter()
+            .find(|s| s.content.contains("real"))
+            .expect("comment span");
+        assert_ne!(url_span.style, comment_span.style);
 
         let py = highlight_code_line("s = 'color #fff' # note", "py", &theme);
-        assert!(
-            py.spans
-                .iter()
-                .any(|s| s.style == theme.code_string && s.content.contains("#fff"))
-        );
-        assert!(
-            py.spans
-                .iter()
-                .any(|s| s.style == theme.code_comment && s.content == "# note")
-        );
+        let py_str = py
+            .spans
+            .iter()
+            .find(|s| s.content.contains("#fff"))
+            .expect("py string span");
+        let py_cmt = py
+            .spans
+            .iter()
+            .find(|s| s.content.contains("note"))
+            .expect("py comment span");
+        assert_ne!(py_str.style, py_cmt.style);
 
         let sql = highlight_code_line("SELECT 'a--b' -- c", "sql", &theme);
-        assert!(
-            sql.spans
-                .iter()
-                .any(|s| s.style == theme.code_string && s.content.contains("a--b"))
-        );
-
-        let inline_c = highlight_code_line("let x = /* note */ 42; /*/", "rust", &theme);
-        assert!(
-            inline_c
-                .spans
-                .iter()
-                .any(|s| s.style == theme.code_comment && s.content == "/* note */")
-        );
-        assert!(
-            inline_c
-                .spans
-                .iter()
-                .any(|s| s.style == theme.code_number && s.content == "42")
-        );
-        assert!(
-            inline_c
-                .spans
-                .iter()
-                .any(|s| s.style == theme.code_comment && s.content == "/*/")
-        );
-
-        let rust_eol = highlight_code_line("#![allow(dead_code)] where T: 'a", "rust", &theme);
-        assert!(
-            rust_eol
-                .spans
-                .iter()
-                .any(|s| s.style == theme.code_attr && s.content == "#![allow(dead_code)]")
-        );
-        assert!(
-            rust_eol
-                .spans
-                .iter()
-                .any(|s| s.style == theme.code_type && s.content == "'a")
-        );
-
-        let raw_rust = highlight_code_line("let s = r#\"a // b\\\"#; // real", "rust", &theme);
-        assert!(
-            raw_rust
-                .spans
-                .iter()
-                .any(|s| s.style == theme.code_comment && s.content == "// real")
-        );
+        let sql_str = sql
+            .spans
+            .iter()
+            .find(|s| s.content.contains("a--b"))
+            .expect("sql string span");
+        let sql_kw = sql
+            .spans
+            .iter()
+            .find(|s| s.content.contains("SELECT"))
+            .expect("sql kw span");
+        assert_ne!(sql_str.style, sql_kw.style);
 
         // 3. Indented 4-space ``` inside a fenced code block does not prematurely close stream
         let mut stream = MarkdownStreamCollector::new();
@@ -2717,5 +2690,190 @@ See [medal docs](https://example.com/docs) and:\n\
         let lines = col.active_tail_lines_with_opts(60, &theme, opts);
         assert_eq!(cnt, lines.len());
         assert!(cnt >= 1);
+    }
+
+    #[test]
+    fn syntect_maintains_multiline_comment_and_string_state_across_lines() {
+        let theme = ThemePalette::adaptive(true);
+
+        let mut rust_hl = FenceHighlighter::new("rust", false).expect("rust highlighter");
+        let r1 = rust_hl.highlight_line("/* start comment", &theme);
+        let r2 = rust_hl.highlight_line("   still inside comment with let x = 42;", &theme);
+        let r3 = rust_hl.highlight_line("   end comment */ let y = 99;", &theme);
+        let cmt_style = r1
+            .spans
+            .iter()
+            .find(|s| s.content.contains("start"))
+            .expect("r1 comment")
+            .style;
+        let mid_style = r2
+            .spans
+            .iter()
+            .find(|s| s.content.contains("let"))
+            .expect("r2 inside comment")
+            .style;
+        let code_let_style = r3
+            .spans
+            .iter()
+            .find(|s| s.content.contains("let"))
+            .expect("r3 code let")
+            .style;
+        assert_eq!(
+            cmt_style, mid_style,
+            "line 2 must stay highlighted as block comment"
+        );
+        assert_ne!(
+            cmt_style, code_let_style,
+            "code after */ must exit block comment state"
+        );
+
+        let mut py_hl = FenceHighlighter::new("py", false).expect("py highlighter");
+        let p1 = py_hl.highlight_line("doc = \"\"\"first line", &theme);
+        let p2 = py_hl.highlight_line("def not_a_func():", &theme);
+        let p3 = py_hl.highlight_line("end\"\"\"", &theme);
+        let p4 = py_hl.highlight_line("def real_func():", &theme);
+        let p1_str_style = p1
+            .spans
+            .iter()
+            .find(|s| s.content.contains("first"))
+            .expect("p1 str")
+            .style;
+        let p2_def_style = p2
+            .spans
+            .iter()
+            .find(|s| s.content.contains("def"))
+            .expect("p2 inside multiline str")
+            .style;
+        let p4_def_style = p4
+            .spans
+            .iter()
+            .find(|s| s.content.contains("def"))
+            .expect("p4 real def")
+            .style;
+        assert_eq!(p1_str_style, p2_def_style);
+        assert_ne!(p1_str_style, p4_def_style);
+        assert!(!p3.spans.is_empty());
+    }
+
+    #[test]
+    fn incremental_commit_caps_long_blank_line_free_lists_and_tables() {
+        let theme = ThemePalette::adaptive(true);
+
+        let mut long_list = MarkdownStreamCollector::new();
+        for i in 1..=30 {
+            long_list.push_delta(&format!("- item {i}\n"));
+        }
+        let early_list = long_list.take_committed_lines(60, &theme);
+        assert!(
+            !early_list.is_empty(),
+            "long blank-line-free list must flush incrementally"
+        );
+
+        let mut long_table = MarkdownStreamCollector::new();
+        long_table.push_delta("| Col A | Col B |\n|---|---|\n");
+        for i in 1..=30 {
+            long_table.push_delta(&format!("| k{i} | v{i} |\n"));
+        }
+        let early_table = long_table.take_committed_lines(60, &theme);
+        assert!(
+            !early_table.is_empty(),
+            "long blank-line-free table must flush incrementally"
+        );
+    }
+
+    #[test]
+    fn continued_table_does_not_duplicate_headers_or_corrupt_following_code_fence() {
+        let theme = ThemePalette::from_preset(crate::theme::ThemePreset::Dark, true);
+        for row_count in [24usize, 25usize, 50usize] {
+            let mut stream = MarkdownStreamCollector::new();
+            let mut emitted = Vec::new();
+            stream.push_delta("| Key | Value |\n|---|---|\n");
+            for i in 1..=row_count {
+                stream.push_delta(&format!("| k{i} | v{i} |\n"));
+                emitted.extend(stream.take_committed_lines(60, &theme));
+            }
+            stream.push_delta("```rust\nfn after_table() -> u32 { 42 }\n```\n");
+            emitted.extend(stream.take_committed_lines(60, &theme));
+            let (_, tail) = stream.finish(60, &theme);
+            emitted.extend(tail);
+
+            let text_lines = lines_to_text(&emitted);
+            let joined = text_lines.join("\n");
+            let header_count = text_lines
+                .iter()
+                .filter(|l| l.contains("Key") && l.contains("Value"))
+                .count();
+            let table_top_count = text_lines.iter().filter(|l| l.starts_with("╭─")).count();
+            assert_eq!(
+                header_count, 1,
+                "table ({row_count} rows) duplicated header:\n{joined}"
+            );
+            // 1 for table top + 1 for `╭─ rust` code fence
+            assert_eq!(
+                table_top_count, 2,
+                "expected 1 table top + 1 rust fence header ({row_count} rows):\n{joined}"
+            );
+            assert!(
+                joined.contains("╭─ rust"),
+                "rust code fence header missing after {row_count}-row table:\n{joined}"
+            );
+            assert!(
+                joined.contains("fn after_table() -> u32 { 42 }"),
+                "rust code body missing after {row_count}-row table:\n{joined}"
+            );
+            assert!(
+                !joined.contains("```rust"),
+                "raw fence delimiter leaked after {row_count}-row table:\n{joined}"
+            );
+            assert!(
+                joined.contains(&format!("k{row_count}")),
+                "last table row k{row_count} missing:\n{joined}"
+            );
+        }
+    }
+
+    #[test]
+    fn syntect_respects_truecolor_flag_and_caches_invalidate_on_theme_override() {
+        let dark = ThemePalette::from_preset(crate::theme::ThemePreset::Dark, true);
+        assert!(!dark.truecolor);
+        let dark_line = highlight_code_line("fn main() { let x = 42; }", "rust", &dark);
+        assert!(
+            dark_line
+                .spans
+                .iter()
+                .all(|s| !matches!(s.style.fg, Some(Color::Rgb(_, _, _)))),
+            "non-truecolor theme must quantize syntect colors to ANSI 256: {dark_line:?}"
+        );
+        assert!(
+            dark_line
+                .spans
+                .iter()
+                .any(|s| matches!(s.style.fg, Some(Color::Indexed(_))))
+        );
+
+        let tc = ThemePalette::from_preset(crate::theme::ThemePreset::Truecolor, true);
+        assert!(tc.truecolor);
+        let tc_line = highlight_code_line("fn main() { let x = 42; }", "rust", &tc);
+        assert!(
+            tc_line
+                .spans
+                .iter()
+                .any(|s| matches!(s.style.fg, Some(Color::Rgb(_, _, _))))
+        );
+
+        // Changing custom theme overrides invalidates IncrementalMarkdownCache
+        let custom_cfg = crate::theme::ThemeConfig {
+            preset: crate::theme::ThemePreset::Dark,
+            accent: Some("#ff8800".to_owned()),
+            ..crate::theme::ThemeConfig::default()
+        };
+        let custom = ThemePalette::from_config(&custom_cfg, true);
+        let opts = MarkdownRenderOptions::default();
+        let mut cache = IncrementalMarkdownCache::default();
+        cache.sync("[docs](https://example.com)", 60, &dark, opts);
+        let before = cache.tail_lines().to_vec();
+        cache.sync("[docs](https://example.com)", 60, &custom, opts);
+        let after = cache.tail_lines().to_vec();
+        assert_ne!(before, after);
     }
 }

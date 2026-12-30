@@ -103,6 +103,23 @@ impl DoctorOverlayState {
         rows.saturating_add(4).min(max_height.max(7))
     }
 
+    /// 处理鼠标滚轮上下滚动诊断检查条目。
+    pub fn handle_mouse_scroll(&mut self, up: bool) -> bool {
+        if self.checks.is_empty() {
+            return false;
+        }
+        if up {
+            self.selected = self
+                .selected
+                .checked_sub(1)
+                .unwrap_or(self.checks.len() - 1);
+        } else {
+            self.selected = (self.selected + 1) % self.checks.len();
+        }
+        self.sync_scroll();
+        true
+    }
+
     /// 处理按键事件；返回 `(keep_open, actions)`。
     pub fn handle_key(&mut self, key: KeyEvent) -> (bool, Vec<TuiAction>) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);

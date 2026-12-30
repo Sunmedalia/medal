@@ -1,23 +1,26 @@
-//! `list_dir` 工具：遵循 `.gitignore` 规则以确定性树形结构列举工作区目录，免除 `shell_exec("ls")` 审批开销。
+//! `list_dir` 工具：基于并行目录遍历（`ignore::WalkBuilder::build_parallel`）以确定性树形结构列举工作区目录，免除 `shell_exec("ls")` 审批开销。
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use ignore::WalkBuilder;
+use ignore::WalkState;
 use medal_core::{PathAccess, ToolContext, ToolError, ToolOutput, TypedTool};
 use medal_protocol::{CapabilityKind, ConcurrencySafety};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::util::map_sandbox_err;
+use crate::util::{build_safe_walker, is_protected_credential_path, map_sandbox_err};
 
 const DEFAULT_MAX_DEPTH: usize = 2;
 const MAX_ALLOWED_DEPTH: usize = 4;
 const DEFAULT_MAX_ENTRIES: usize = 200;
 const MAX_ALLOWED_ENTRIES: usize = 500;
 const MAX_SCAN_ENTRIES: usize = 10_000;
+const MAX_WALKER_THREADS: usize = 8;
 
 /// Strongly-typed arguments for `list_dir`.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -31,6 +34,9 @@ pub struct ListDirArgs {
     /// Include hidden dotfiles (default: false; `.git` is always skipped).
     #[serde(default)]
     pub show_hidden: Option<bool>,
+    /// Bypass `.gitignore` / `.ignore` rules while still skipping `.git` metadata (default: false).
+    #[serde(default)]
+    pub no_ignore: Option<bool>,
     /// Maximum number of entries returned (default: 200, max: 500).
     #[serde(default)]
     pub max_entries: Option<usize>,
@@ -49,7 +55,7 @@ impl TypedTool for ListDirTool {
     }
 
     fn description(&self) -> &'static str {
-        "List files and subdirectories in a workspace directory as a concise tree (respects .gitignore). Prefer this over shell_exec for inspecting directory layout."
+        "List files and subdirectories in a workspace directory as a concise tree (respects .gitignore unless no_ignore=true). Prefer this over shell_exec for inspecting directory layout."
     }
 
     fn concurrency(&self) -> ConcurrencySafety {
@@ -90,19 +96,24 @@ impl TypedTool for ListDirTool {
             .unwrap_or(DEFAULT_MAX_DEPTH)
             .clamp(1, MAX_ALLOWED_DEPTH);
         let show_hidden = args.show_hidden.unwrap_or(false);
+        let no_ignore = args.no_ignore.unwrap_or(false);
         let max_entries = args
             .max_entries
             .unwrap_or(DEFAULT_MAX_ENTRIES)
             .clamp(1, MAX_ALLOWED_ENTRIES);
+        let workspace_root = std::fs::canonicalize(&ctx.workspace_root)
+            .unwrap_or_else(|_| ctx.workspace_root.clone());
         let display_root = dir_input.to_owned();
         let cancel = ctx.cancel;
 
         let rendered = tokio::task::spawn_blocking(move || {
             list_directory_tree(
                 &safe_dir,
+                &workspace_root,
                 &display_root,
                 max_depth,
                 show_hidden,
+                no_ignore,
                 max_entries,
                 &cancel,
             )
@@ -123,53 +134,55 @@ struct TreeNode {
     children: BTreeMap<String, Self>,
 }
 
+struct CollectedEntry {
+    rel: PathBuf,
+    is_dir: bool,
+    size_bytes: Option<u64>,
+}
+
+struct ThreadEntryBuffer {
+    local: Vec<CollectedEntry>,
+    shared: Arc<Mutex<Vec<CollectedEntry>>>,
+}
+
+impl Drop for ThreadEntryBuffer {
+    fn drop(&mut self) {
+        if self.local.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.shared.lock() {
+            guard.append(&mut self.local);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn list_directory_tree(
     safe_dir: &Path,
+    workspace_root: &Path,
     display_root: &str,
     max_depth: usize,
     show_hidden: bool,
+    no_ignore: bool,
     max_entries: usize,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<String, ToolError> {
+    let (entries, was_capped) = collect_entries_parallel(
+        safe_dir,
+        workspace_root,
+        max_depth,
+        show_hidden,
+        no_ignore,
+        cancel,
+    )?;
+
     let mut root = TreeNode {
         is_dir: true,
         size_bytes: None,
         children: BTreeMap::new(),
     };
-    let mut scanned = 0usize;
-    let mut hit_scan_cap = false;
-
-    let walker = WalkBuilder::new(safe_dir)
-        .max_depth(Some(max_depth))
-        .hidden(!show_hidden)
-        .git_ignore(true)
-        .git_global(false)
-        .require_git(false)
-        .filter_entry(|entry| entry.depth() == 0 || entry.file_name() != ".git")
-        .build();
-
-    for entry in walker.flatten() {
-        if cancel.is_cancelled() {
-            return Err(ToolError::Cancelled);
-        }
-        if entry.depth() == 0 {
-            continue;
-        }
-        if scanned >= MAX_SCAN_ENTRIES {
-            hit_scan_cap = true;
-            break;
-        }
-        let Ok(rel) = entry.path().strip_prefix(safe_dir) else {
-            continue;
-        };
-        let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
-        let size_bytes = if is_dir {
-            None
-        } else {
-            entry.metadata().ok().map(|m| m.len())
-        };
-        insert_tree_path(&mut root, rel, is_dir, size_bytes);
-        scanned += 1;
+    for item in entries {
+        insert_tree_path(&mut root, &item.rel, item.is_dir, item.size_bytes);
     }
 
     let header_root = match display_root.trim_end_matches('/') {
@@ -192,8 +205,8 @@ fn list_directory_tree(
     let mut omitted = 0usize;
     render_children(&root, 0, max_entries, &mut emitted, &mut omitted, &mut out);
 
-    if omitted > 0 || hit_scan_cap {
-        let extra = if hit_scan_cap { "+" } else { "" };
+    if omitted > 0 || was_capped {
+        let extra = if was_capped { "+" } else { "" };
         let _ = write!(
             out,
             "... ({omitted}{extra} more entries omitted; pass a narrower path or lower max_depth)"
@@ -201,6 +214,93 @@ fn list_directory_tree(
     }
 
     Ok(out.trim_end().to_owned())
+}
+
+fn collect_entries_parallel(
+    safe_dir: &Path,
+    workspace_root: &Path,
+    max_depth: usize,
+    show_hidden: bool,
+    no_ignore: bool,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<(Vec<CollectedEntry>, bool), ToolError> {
+    let scanned = Arc::new(AtomicUsize::new(0));
+    let hit_scan_cap = Arc::new(AtomicBool::new(false));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let shared_entries: Arc<Mutex<Vec<CollectedEntry>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let threads =
+        std::thread::available_parallelism().map_or(4, |n| n.get().min(MAX_WALKER_THREADS));
+    let walker = build_safe_walker(
+        safe_dir,
+        workspace_root,
+        no_ignore,
+        !show_hidden,
+        Some(max_depth),
+        threads,
+    )
+    .build_parallel();
+    walker.run(|| {
+        let safe_dir = safe_dir.to_path_buf();
+        let workspace_root = workspace_root.to_path_buf();
+        let cancel = cancel.clone();
+        let scanned = Arc::clone(&scanned);
+        let hit_scan_cap = Arc::clone(&hit_scan_cap);
+        let cancelled = Arc::clone(&cancelled);
+        let mut buffer = ThreadEntryBuffer {
+            local: Vec::new(),
+            shared: Arc::clone(&shared_entries),
+        };
+
+        Box::new(move |entry_res| {
+            if cancel.is_cancelled() {
+                cancelled.store(true, Ordering::Relaxed);
+                return WalkState::Quit;
+            }
+            let Ok(entry) = entry_res else {
+                return WalkState::Continue;
+            };
+            if entry.depth() == 0 {
+                return WalkState::Continue;
+            }
+            let cred_rel = entry
+                .path()
+                .strip_prefix(&workspace_root)
+                .or_else(|_| entry.path().strip_prefix(&safe_dir))
+                .unwrap_or_else(|_| entry.path());
+            if is_protected_credential_path(cred_rel) {
+                return WalkState::Continue;
+            }
+            if scanned.fetch_add(1, Ordering::Relaxed) >= MAX_SCAN_ENTRIES {
+                hit_scan_cap.store(true, Ordering::Relaxed);
+                return WalkState::Quit;
+            }
+            let Ok(rel) = entry.path().strip_prefix(&safe_dir) else {
+                return WalkState::Continue;
+            };
+            let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+            let size_bytes = if is_dir {
+                None
+            } else {
+                entry.metadata().ok().map(|m| m.len())
+            };
+            buffer.local.push(CollectedEntry {
+                rel: rel.to_path_buf(),
+                is_dir,
+                size_bytes,
+            });
+            WalkState::Continue
+        })
+    });
+
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(ToolError::Cancelled);
+    }
+
+    let entries = shared_entries
+        .lock()
+        .map_or_else(|_| Vec::new(), |mut guard| std::mem::take(&mut *guard));
+    Ok((entries, hit_scan_cap.load(Ordering::Relaxed)))
 }
 
 fn insert_tree_path(root: &mut TreeNode, rel: &Path, is_dir: bool, size_bytes: Option<u64>) {

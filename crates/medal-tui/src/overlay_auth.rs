@@ -1,5 +1,7 @@
 //! 类 `pi` 的交互式 API Key 与自定义网关配置浮窗 (`/login`)。
 
+use std::fmt;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use medal_provider::WireProtocol;
 use ratatui::buffer::Buffer;
@@ -9,6 +11,7 @@ use ratatui::text::Span;
 use crate::chrome::{
     render_box_blank_row, render_box_bottom_hints, render_box_row, render_box_top,
 };
+use crate::composer::SingleLineInput;
 use crate::popup::{MAX_POPUP_ROWS, fuzzy_score};
 use crate::state::TuiAction;
 use crate::theme::ThemePalette;
@@ -74,7 +77,7 @@ pub enum FormField {
 }
 
 /// 第二个视图：单个提供商或自定义网关的密钥与端点表单状态。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ProviderFormState {
     /// 是否正在创建自定义兼容网关。
     pub is_custom: bool,
@@ -104,6 +107,31 @@ pub struct ProviderFormState {
     pub action_idx: usize,
     /// 本表单提示错误消息。
     pub form_error: Option<String>,
+    provider_id_cursor: usize,
+    api_key_cursor: usize,
+    base_url_cursor: usize,
+    default_model_cursor: usize,
+}
+
+impl fmt::Debug for ProviderFormState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProviderFormState")
+            .field("is_custom", &self.is_custom)
+            .field("provider_id", &self.provider_id)
+            .field("display_name", &self.display_name)
+            .field("default_env_var", &self.default_env_var)
+            .field("api_key", &"<redacted>")
+            .field("reveal_key", &self.reveal_key)
+            .field("base_url", &self.base_url)
+            .field("placeholder_base_url", &self.placeholder_base_url)
+            .field("protocol", &self.protocol)
+            .field("default_model", &self.default_model)
+            .field("has_existing_saved_key", &self.has_existing_saved_key)
+            .field("focus", &self.focus)
+            .field("action_idx", &self.action_idx)
+            .field("form_error", &self.form_error)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ProviderFormState {
@@ -124,8 +152,15 @@ impl ProviderFormState {
                 focus: FormField::BaseUrl,
                 action_idx: 0,
                 form_error: None,
+                provider_id_cursor: 0,
+                api_key_cursor: 0,
+                base_url_cursor: 0,
+                default_model_cursor: 0,
             }
         } else {
+            let base_url = item.saved_base_url.clone().unwrap_or_default();
+            let base_url_cursor = base_url.len();
+            let provider_id_cursor = item.provider_id.len();
             Self {
                 is_custom: item.saved_base_url.is_some()
                     && !matches!(
@@ -137,7 +172,7 @@ impl ProviderFormState {
                 default_env_var: item.default_env_var.clone(),
                 api_key: String::new(),
                 reveal_key: false,
-                base_url: item.saved_base_url.clone().unwrap_or_default(),
+                base_url,
                 placeholder_base_url: item
                     .default_base_url
                     .clone()
@@ -148,6 +183,10 @@ impl ProviderFormState {
                 focus: FormField::ApiKey,
                 action_idx: 0,
                 form_error: None,
+                provider_id_cursor,
+                api_key_cursor: 0,
+                base_url_cursor,
+                default_model_cursor: 0,
             }
         }
     }
@@ -198,12 +237,14 @@ impl ProviderFormState {
         self.protocol = list[next];
     }
 
-    fn active_text_mut(&mut self) -> Option<&mut String> {
+    fn active_text_and_cursor_mut(&mut self) -> Option<(&mut String, &mut usize)> {
         match self.focus {
-            FormField::ProviderId => Some(&mut self.provider_id),
-            FormField::ApiKey => Some(&mut self.api_key),
-            FormField::BaseUrl => Some(&mut self.base_url),
-            FormField::DefaultModel => Some(&mut self.default_model),
+            FormField::ProviderId => Some((&mut self.provider_id, &mut self.provider_id_cursor)),
+            FormField::ApiKey => Some((&mut self.api_key, &mut self.api_key_cursor)),
+            FormField::BaseUrl => Some((&mut self.base_url, &mut self.base_url_cursor)),
+            FormField::DefaultModel => {
+                Some((&mut self.default_model, &mut self.default_model_cursor))
+            }
             FormField::Protocol | FormField::ActionBar => None,
         }
     }
@@ -236,6 +277,7 @@ pub struct AuthOverlayState {
     pub items: Vec<ProviderAuthItem>,
     /// 模糊搜索关键词。
     pub filter: String,
+    filter_cursor: usize,
     /// 过滤后的 `(原下标, 匹配位置)`。
     pub filtered: Vec<(usize, Vec<usize>)>,
     /// 当前选中下标。
@@ -256,6 +298,7 @@ impl AuthOverlayState {
         let mut st = Self {
             items,
             filter: String::new(),
+            filter_cursor: 0,
             filtered: Vec::new(),
             selected: 0,
             scroll: 0,
@@ -382,20 +425,50 @@ impl AuthOverlayState {
         }
         match &mut self.view {
             AuthViewMode::ProviderList => {
-                self.filter.push_str(trimmed);
+                SingleLineInput::paste_into(&mut self.filter, &mut self.filter_cursor, trimmed);
                 self.refilter();
             }
             AuthViewMode::Configure(form) => {
                 form.form_error = None;
                 let editing_url = form.focus == FormField::BaseUrl;
-                if let Some(buf) = form.active_text_mut() {
+                if let Some((buf, cursor)) = form.active_text_and_cursor_mut() {
                     if editing_url
                         && (trimmed.starts_with("https://") || trimmed.starts_with("http://"))
                     {
                         buf.clear();
+                        *cursor = 0;
                     }
-                    buf.push_str(trimmed);
+                    SingleLineInput::paste_into(buf, cursor, trimmed);
                 }
+            }
+        }
+    }
+
+    /// 处理鼠标滚轮滚动（列表态切换选中提供商，表单态切换焦点字段）。
+    pub fn handle_mouse_scroll(&mut self, up: bool) -> bool {
+        match &mut self.view {
+            AuthViewMode::ProviderList => {
+                if self.filtered.is_empty() {
+                    return false;
+                }
+                if up {
+                    self.selected = self
+                        .selected
+                        .checked_sub(1)
+                        .unwrap_or(self.filtered.len() - 1);
+                } else {
+                    self.selected = (self.selected + 1) % self.filtered.len();
+                }
+                self.sync_scroll();
+                true
+            }
+            AuthViewMode::Configure(form) => {
+                if up {
+                    form.prev_field();
+                } else {
+                    form.next_field();
+                }
+                true
             }
         }
     }
@@ -410,7 +483,6 @@ impl AuthOverlayState {
 
     fn handle_list_key(&mut self, key: KeyEvent) -> (bool, Vec<TuiAction>) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
             KeyCode::Esc => return (false, Vec::new()),
             KeyCode::Up if !self.filtered.is_empty() => {
@@ -462,22 +534,20 @@ impl AuthOverlayState {
                     );
                 }
             }
-            KeyCode::Backspace => {
-                self.filter.pop();
-                self.refilter();
+            _ => {
+                let prev = self.filter.clone();
+                if SingleLineInput::edit_key(&mut self.filter, &mut self.filter_cursor, key)
+                    && self.filter != prev
+                {
+                    self.refilter();
+                }
             }
-            KeyCode::Char(c) if !ctrl && !alt => {
-                self.filter.push(c);
-                self.refilter();
-            }
-            _ => {}
         }
         (true, Vec::new())
     }
 
     fn handle_form_key(&mut self, key: KeyEvent) -> (bool, Vec<TuiAction>) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let AuthViewMode::Configure(ref mut form) = self.view else {
             return (true, Vec::new());
@@ -547,27 +617,10 @@ impl AuthOverlayState {
             return (true, Vec::new());
         }
 
-        if ctrl && key.code == KeyCode::Char('u') {
+        if let Some((buf, cursor)) = form.active_text_and_cursor_mut()
+            && SingleLineInput::edit_key(buf, cursor, key)
+        {
             form.form_error = None;
-            if let Some(buf) = form.active_text_mut() {
-                buf.clear();
-            }
-            return (true, Vec::new());
-        }
-        match key.code {
-            KeyCode::Backspace => {
-                form.form_error = None;
-                if let Some(buf) = form.active_text_mut() {
-                    buf.pop();
-                }
-            }
-            KeyCode::Char(c) if !ctrl && !alt => {
-                form.form_error = None;
-                if let Some(buf) = form.active_text_mut() {
-                    buf.push(c);
-                }
-            }
-            _ => {}
         }
         (true, Vec::new())
     }
@@ -1115,4 +1168,33 @@ fn tail_clip_to_width(text: &str, max_width: usize) -> String {
     rev_chars.reverse();
     let suffix: String = rev_chars.into_iter().collect();
     format!("…{suffix}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_form_state_debug_redacts_api_key() {
+        let secret = "sk-ant-super-secret-token-987654321";
+        let item = ProviderAuthItem {
+            provider_id: "anthropic".to_owned(),
+            display_name: "Anthropic".to_owned(),
+            default_env_var: "ANTHROPIC_API_KEY".to_owned(),
+            default_base_url: Some("https://api.anthropic.com".to_owned()),
+            protocol: WireProtocol::AnthropicMessages,
+            is_active: true,
+            status_label: String::new(),
+            has_saved_key: false,
+            has_env_key: false,
+            saved_base_url: None,
+            is_custom_entry: false,
+        };
+        let mut form = ProviderFormState::from_item(&item);
+        form.api_key = secret.to_owned();
+
+        let dbg = format!("{form:?}");
+        assert!(dbg.contains("<redacted>"), "{dbg}");
+        assert!(!dbg.contains(secret), "raw secret leaked in Debug: {dbg}");
+    }
 }

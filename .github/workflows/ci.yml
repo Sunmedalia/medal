@@ -26,7 +26,7 @@ jobs:
       - run: cargo fmt --all -- --check
 
   clippy:
-    name: Clippy
+    name: Clippy (ubuntu-latest)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -67,11 +67,24 @@ jobs:
           shellcheck --shell=sh install.sh scripts/build-bwrap.sh
 
   bwrap:
-    name: Static bwrap (x86_64-musl)
-    runs-on: ubuntu-24.04
+    name: Static bwrap (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+          - arch: aarch64
+            target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - name: Build static bwrap inside Alpine musl container
+        env:
+          ARCH: ${{ matrix.arch }}
+          TARGET: ${{ matrix.target }}
         run: |
           mkdir -p dist
           docker run --rm \
@@ -80,9 +93,12 @@ jobs:
             -v "${{ github.workspace }}:/work" \
             -w /work \
             alpine:3.21 \
-            /bin/sh scripts/build-bwrap.sh --in-container --output dist/medal-bwrap-x86_64-unknown-linux-musl
-          file dist/medal-bwrap-x86_64-unknown-linux-musl
-          ./dist/medal-bwrap-x86_64-unknown-linux-musl --version
+            /bin/sh scripts/build-bwrap.sh \
+              --in-container \
+              --arch "${ARCH}" \
+              --output "dist/medal-bwrap-${TARGET}"
+          file "dist/medal-bwrap-${TARGET}"
+          "./dist/medal-bwrap-${TARGET}" --version
 
   test:
     name: Test (ubuntu-latest)
@@ -92,3 +108,35 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked
+      - name: Install bubblewrap for live sandbox smoke test
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          bwrap --version
+      - name: Live bwrap sandbox smoke test
+        run: |
+          if bwrap --ro-bind / / --dev /dev --unshare-pid --proc /proc --unshare-ipc --unshare-uts --unshare-net --cap-drop ALL --die-with-parent --new-session --size 67108864 --tmpfs /tmp -- /bin/sh -c true; then
+            cargo test --locked -p medal-sandbox live_bwrap -- --ignored --nocapture
+          else
+            userns_flag="$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo unknown)"
+            echo "::notice::Skipping live bwrap tests: unprivileged user namespaces are unavailable on this runner (apparmor_restrict_unprivileged_userns=${userns_flag})."
+          fi
+
+  macos:
+    name: Build, Clippy & Test (macos-latest)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - name: Live Seatbelt sandbox smoke test
+        run: |
+          if /usr/bin/sandbox-exec -p '(version 1)(allow default)' /bin/sh -c true 2>/dev/null; then
+            cargo test --locked -p medal-sandbox live_seatbelt -- --ignored --nocapture
+          else
+            echo "::notice::Skipping live Seatbelt tests: /usr/bin/sandbox-exec is unavailable or nested on this runner."
+          fi

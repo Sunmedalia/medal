@@ -102,7 +102,7 @@ struct TranscriptLineCache {
     width: u16,
     show_live_thinking: bool,
     markdown_line_numbers: bool,
-    use_color: bool,
+    theme_key: u64,
     entries: Vec<CachedFsEntry>,
     total_lines: usize,
 }
@@ -716,12 +716,13 @@ impl FullscreenState {
     ) {
         let state_entries = transcript.entries();
         let rev = transcript.revision();
+        let theme_key = theme.cache_key();
         let compatible = self.line_cache.as_ref().is_some_and(|c| {
             c.transcript_revision == rev
                 && c.width == body_w
                 && c.show_live_thinking == show_live_thinking
                 && c.markdown_line_numbers == markdown_line_numbers
-                && c.use_color == theme.use_color
+                && c.theme_key == theme_key
                 && c.entry_count <= state_entries.len()
         });
         let md_opts = MarkdownRenderOptions {
@@ -761,7 +762,7 @@ impl FullscreenState {
                 width: body_w,
                 show_live_thinking,
                 markdown_line_numbers,
-                use_color: theme.use_color,
+                theme_key,
                 entries,
                 total_lines: cursor,
             });
@@ -1134,6 +1135,8 @@ pub(crate) fn status_bar_view_from_state(state: &TuiState) -> StatusBarView<'_> 
         workspace_name: &state.config.workspace_name,
         git_branch: state.session.git_branch.as_deref(),
         session_id: state.session.session_id,
+        bg_job_count: state.bg_job_count,
+        bg_jobs_summary: state.bg_jobs_summary.as_deref(),
         is_fullscreen: matches!(state.screen_mode, ScreenMode::Fullscreen),
         ctrl_c_armed: state.ctrl_c_armed(),
         esc_armed: state.esc_armed(),

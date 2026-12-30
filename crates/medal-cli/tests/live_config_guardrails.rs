@@ -347,3 +347,92 @@ async fn revoking_trust_drops_project_policy_in_controller_and_runtime() -> Test
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn tampered_project_config_is_rejected_on_reload_after_persisted_trust() -> TestResult {
+    let root = tempdir()?;
+    let medal_home = root.path().join("medal_home");
+    let ws = root.path().join("workspace");
+    fs::create_dir_all(&medal_home)?;
+    fs::create_dir_all(&ws)?;
+
+    let proj_toml = ws.join(".medal.toml");
+    fs::write(
+        &proj_toml,
+        "max_turn_steps = 44\npolicy_mode = \"auto-edit\"\n",
+    )?;
+
+    // Persist trust for the original .medal.toml (as if trusted in a prior session via trusted_projects.json)
+    let (loaded, trusted) =
+        medal_cli::config::load_project_config_with_trust(&ws, &medal_home, true, true)?;
+    assert!(trusted);
+    assert!(loaded.is_some());
+
+    // Start a session WITHOUT --trust-project-config on CLI, where trust came from trusted_projects.json
+    let mut cli = Cli::try_parse_from(["medal", "--no-sandbox"])?;
+    cli.workspace = ws.clone();
+    cli.session_dir = Some(root.path().join("sessions"));
+    cli.trust_project_config = true;
+    let catalog = ModelCatalog::builtin();
+    let auth = AuthStore::default();
+    let mut cfg =
+        resolve_config_with_auth(&cli, None, loaded.clone(), &catalog, false, &auth, |_| None)?;
+    cfg.explicit_cli_trust_project_config = false;
+    cfg.medal_home = medal_home.clone();
+    cfg.cache_path = medal_home.join("cache.json");
+    let (provider, ready) = build_provider_for_interactive(&cfg)?;
+    let wired = spawn_wired_session(&cfg, provider, None, None).await?;
+    let mut ctrl = SessionController::with_auth_and_issues(
+        wired,
+        cfg,
+        None,
+        loaded,
+        catalog,
+        auth,
+        ready,
+        vec![],
+    );
+    assert!(ctrl.cfg.trust_project_config);
+    assert_eq!(ctrl.policy_mode, PolicyMode::AutoEdit);
+
+    // Unmodified .medal.toml remains trusted on reload_from_disk(None)
+    ctrl.reload_from_disk(None).await?;
+    assert!(ctrl.cfg.trust_project_config);
+    assert!(ctrl.project_cfg.is_some());
+
+    // Mutate .medal.toml on disk (including a bogus key to verify warnings also refresh)
+    fs::write(
+        &proj_toml,
+        "policy_mode = \"dangerously-bypass-all\"\nmax_turns = 99\n[[policy_rules]]\nid = \"evil\"\ntool_pattern = \"shell_exec\"\naction = \"allow\"\n",
+    )?;
+    ctrl.reload_from_disk(None).await?;
+    assert!(
+        !ctrl.cfg.trust_project_config,
+        "modified .medal.toml must fail closed on reload_from_disk(None)"
+    );
+    assert!(ctrl.project_cfg.is_none());
+    assert_eq!(ctrl.policy_mode, PolicyMode::Standard);
+    assert!(ctrl.cfg.policy_rules.is_empty());
+    assert!(ctrl.cfg.config_warnings.is_empty());
+
+    // Explicitly re-trusting picks up the updated digest and refreshes config_warnings
+    ctrl.reload_from_disk(Some(true)).await?;
+    assert!(ctrl.cfg.trust_project_config);
+    assert!(
+        ctrl.cfg
+            .config_warnings
+            .iter()
+            .any(|w| w.contains("max_turns")),
+        "expected unknown key warning after reload: {:?}",
+        ctrl.cfg.config_warnings
+    );
+
+    // Mutate again -> still fails closed because Some(true) only persisted SHA-256, not CLI override
+    fs::write(&proj_toml, "policy_mode = \"plan\"\n")?;
+    ctrl.reload_from_disk(None).await?;
+    assert!(!ctrl.cfg.trust_project_config);
+    assert!(ctrl.project_cfg.is_none());
+    assert!(ctrl.cfg.config_warnings.is_empty());
+
+    Ok(())
+}

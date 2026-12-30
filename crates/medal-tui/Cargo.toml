@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Inline-viewport Ratatui TUI engine, streaming Markdown/Diff renderer, composer, and modal overlays for medal."
 
 [dependencies]
+base64.workspace = true
 crossterm.workspace = true
 ignore.workspace = true
 medal-core.workspace = true
@@ -18,6 +19,7 @@ ratatui.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 similar.workspace = true
+syntect.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 unicode-segmentation.workspace = true

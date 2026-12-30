@@ -98,15 +98,18 @@ pub enum StatusItemKind {
     Session,
     /// 当前画面模式徽标（`INLINE` / `FULL`）。
     ScreenMode,
+    /// 活跃后台 Shell 任务数量或摘要（如 `⚙ 2 bg`）。
+    BackgroundJobs,
     /// 已弃用的 `/help` 快捷键提示（仅保留反序列化兼容，不再渲染或展示于配置界面）。
     Help,
 }
 
 impl StatusItemKind {
     /// 全部可配置状态栏模块的稳定清单（供 `/statusbar` 界面枚举与排序）。
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Mode,
         Self::Sandbox,
+        Self::BackgroundJobs,
         Self::Model,
         Self::Effort,
         Self::Context,
@@ -123,6 +126,7 @@ impl StatusItemKind {
         match self {
             Self::Mode => "Policy Mode",
             Self::Sandbox => "Sandbox Warning",
+            Self::BackgroundJobs => "Background Jobs",
             Self::Model => "Active Model",
             Self::Effort => "Thinking Effort",
             Self::Context => "Context Usage",
@@ -222,6 +226,7 @@ impl Default for StatusBarConfig {
 
 impl StatusBarConfig {
     /// 根据命名预设生成状态栏配置。
+    #[allow(clippy::too_many_lines)]
     pub fn from_preset(preset: StatusBarPreset) -> Self {
         match preset {
             StatusBarPreset::Balanced => Self {
@@ -230,6 +235,7 @@ impl StatusBarConfig {
                 left: vec![
                     StatusItemKind::Mode,
                     StatusItemKind::Sandbox,
+                    StatusItemKind::BackgroundJobs,
                     StatusItemKind::Model,
                     StatusItemKind::Effort,
                     StatusItemKind::Context,
@@ -256,6 +262,7 @@ impl StatusBarConfig {
                 left: vec![
                     StatusItemKind::Mode,
                     StatusItemKind::Sandbox,
+                    StatusItemKind::BackgroundJobs,
                     StatusItemKind::Model,
                     StatusItemKind::Effort,
                     StatusItemKind::Context,
@@ -398,6 +405,10 @@ pub struct StatusBarView<'a> {
     pub git_branch: Option<&'a str>,
     /// 当前会话 ID。
     pub session_id: SessionId,
+    /// 当前活跃后台 Shell 任务数（为 `0` 时隐藏）。
+    pub bg_job_count: usize,
+    /// 可选后台任务自定义摘要文本（优先于纯数量展示）。
+    pub bg_jobs_summary: Option<&'a str>,
     /// 是否处于全屏工作区模式。
     pub is_fullscreen: bool,
     /// 是否处于双击 Ctrl+C 确认窗。
@@ -745,6 +756,23 @@ fn format_status_item(
             };
             Some(vec![Span::styled(lbl, st)])
         }
+        StatusItemKind::BackgroundJobs => {
+            if let Some(summary) = view.bg_jobs_summary.filter(|s| !s.trim().is_empty()) {
+                Some(vec![Span::styled(
+                    format!("⚙ {}", truncate_str_to_width(summary, 20)),
+                    theme.info,
+                )])
+            } else if view.bg_job_count > 0 {
+                let label = if view.bg_job_count == 1 {
+                    "⚙ 1 bg".to_owned()
+                } else {
+                    format!("⚙ {} bg", view.bg_job_count)
+                };
+                Some(vec![Span::styled(label, theme.info)])
+            } else {
+                None
+            }
+        }
         StatusItemKind::Help => None,
     }
 }
@@ -1077,6 +1105,8 @@ mod tests {
             workspace_name: "medal",
             git_branch: Some("main"),
             session_id: SessionId::new(),
+            bg_job_count: 0,
+            bg_jobs_summary: None,
             is_fullscreen: false,
             ctrl_c_armed: false,
             esc_armed: false,
@@ -1424,6 +1454,7 @@ mod tests {
             left: vec![
                 StatusItemKind::Mode,
                 StatusItemKind::Sandbox,
+                StatusItemKind::BackgroundJobs,
                 StatusItemKind::Model,
                 StatusItemKind::Effort,
             ],

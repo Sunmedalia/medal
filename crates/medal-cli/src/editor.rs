@@ -268,7 +268,7 @@ fn complete_command_arg(snap: &CompletionSnapshot, cmd_raw: &str, arg_prefix: &s
             "dangerously-bypass-all",
         ],
         ArgCompleterKind::Effort => &["low", "medium", "high", "xhigh", "max", "off"],
-        ArgCompleterKind::PermissionsAction => &["list", "reset"],
+        ArgCompleterKind::PermissionsAction => &["list", "add", "remove", "reset"],
         ArgCompleterKind::MemoryAction => &["list", "reload"],
         ArgCompleterKind::ReviewFlag => &["--uncommitted", "--base", "--commit"],
         ArgCompleterKind::ProviderId => {

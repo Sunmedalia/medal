@@ -20,20 +20,26 @@ pub mod http;
 pub mod openai;
 pub mod openai_responses;
 pub mod preset;
+mod sse;
 pub mod unconfigured;
 
 pub use anthropic::{AnthropicAuth, AnthropicConfig, AnthropicProvider};
 pub use catalog::{
-    CatalogModelEntry, MODELS_DEV_API_URL, ModelCatalog, ModelPricing,
+    CatalogModelEntry, MODELS_DEV_API_URL, ModelCatalog, ModelPricing, ProviderBuildOptions,
     build_provider_from_catalog_entry, build_provider_from_catalog_entry_with_keyless,
-    fetch_models_dev_json,
+    build_provider_from_catalog_entry_with_options, fetch_models_dev_json,
 };
 pub use gateway::{ProbeResult, discover_gateway_model, probe_provider_connection};
-pub use http::{is_local_or_lan_base_url, is_loopback_base_url};
+pub use http::{
+    DEFAULT_CONNECT_TIMEOUT, DEFAULT_SSE_IDLE_TIMEOUT, HttpClientConfig, build_shared_http_client,
+    is_local_or_lan_base_url, is_loopback_base_url,
+};
 pub use openai::{
     ChatReasoningStyle, MaxTokensField, OpenAiConfig, OpenAiProvider, ReasoningHistoryPolicy,
     SystemRole, TemperaturePolicy,
 };
 pub use openai_responses::{OpenAiResponsesConfig, OpenAiResponsesProvider};
-pub use preset::{ModelPreset, WireProtocol, build_provider_from_preset};
+pub use preset::{
+    ModelPreset, WireProtocol, build_provider_from_preset, build_provider_from_preset_with_options,
+};
 pub use unconfigured::UnconfiguredProvider;

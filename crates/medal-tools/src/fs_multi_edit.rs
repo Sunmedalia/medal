@@ -1,5 +1,6 @@
 //! `multi_edit` 工具：对同一文件在内存中按序验证全部编辑并在全部通过后一次性原子写盘。
 
+use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -11,7 +12,7 @@ use similar::TextDiff;
 
 use crate::file_tracker::FileReadTracker;
 use crate::fs_edit::{MatchTier, apply_single_edit};
-use crate::util::{atomic_write_file, map_sandbox_err};
+use crate::util::{MAX_EDIT_FILE_BYTES, map_sandbox_err, read_regular_file_bounded};
 
 /// A single replacement step inside [`MultiEditArgs`].
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -81,25 +82,30 @@ impl TypedTool for MultiEditTool {
             });
         }
 
-        let safe_path = ctx
-            .sandbox
-            .validate_path(std::path::Path::new(&args.path), PathAccess::Write)
-            .map_err(|err| map_sandbox_err(&err))?;
+        let sandbox = Arc::clone(&ctx.sandbox);
+        let req_path = args.path.clone();
+        let (safe_path, meta, raw_bytes) = tokio::task::spawn_blocking(move || {
+            let write_safe = sandbox
+                .validate_path(Path::new(&req_path), PathAccess::Write)
+                .map_err(|err| map_sandbox_err(&err))?;
+            let (_, file) = sandbox
+                .open_file_read(Path::new(&req_path))
+                .map_err(|err| map_sandbox_err(&err))?;
+            let (meta, bytes) =
+                read_regular_file_bounded(file, &req_path, MAX_EDIT_FILE_BYTES, "for editing")?;
+            Ok::<_, ToolError>((write_safe, meta, bytes))
+        })
+        .await
+        .map_err(|err| ToolError::Internal {
+            message: format!("multi_edit read task panicked: {err}"),
+        })??;
 
-        let meta =
-            tokio::fs::metadata(&safe_path)
-                .await
-                .map_err(|err| ToolError::ExecutionFailed {
-                    message: format!("failed to read '{}' for editing: {err}", args.path),
-                })?;
         if let Some(tracker) = &self.tracker {
-            tracker.check_editable(&safe_path, &args.path, &meta)?;
+            tracker.check_editable_with_content(&safe_path, &args.path, &meta, &raw_bytes)?;
         }
 
-        let original = tokio::fs::read_to_string(&safe_path).await.map_err(|err| {
-            ToolError::ExecutionFailed {
-                message: format!("failed to read '{}' for editing: {err}", args.path),
-            }
+        let original = String::from_utf8(raw_bytes).map_err(|err| ToolError::ExecutionFailed {
+            message: format!("failed to read '{}' as UTF-8 for editing: {err}", args.path),
         })?;
 
         let mut working = original.clone();
@@ -131,11 +137,23 @@ impl TypedTool for MultiEditTool {
             }
         }
 
-        atomic_write_file(&safe_path, working.as_bytes(), &args.path).await?;
+        let updated_bytes = working.as_bytes().to_vec();
+        let sandbox = Arc::clone(&ctx.sandbox);
+        let write_path = args.path.clone();
+        let written_path = tokio::task::spawn_blocking(move || {
+            sandbox
+                .write_file_atomic(Path::new(&write_path), &updated_bytes)
+                .map_err(|err| map_sandbox_err(&err))
+        })
+        .await
+        .map_err(|err| ToolError::Internal {
+            message: format!("multi_edit write task panicked: {err}"),
+        })??;
+
         if let Some(tracker) = &self.tracker
-            && let Ok(new_meta) = tokio::fs::metadata(&safe_path).await
+            && let Ok(new_meta) = tokio::fs::metadata(&written_path).await
         {
-            tracker.record(&safe_path, &new_meta);
+            tracker.record_with_content(&written_path, &new_meta, working.as_bytes());
         }
 
         let diff = TextDiff::from_lines(&original, &working)

@@ -16,6 +16,7 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 
 use crate::chrome::{render_box_bottom_hints, render_box_top, render_key_hint_spans};
+use crate::composer::SingleLineInput;
 use crate::diff::build_edit_preview_diff;
 use crate::overlay_auth::AuthOverlayState;
 use crate::overlay_doctor::DoctorOverlayState;
@@ -731,10 +732,12 @@ fn static_arg_candidates(completer: SlashCompleterKind, needle: &str) -> Vec<Com
             ],
             needle,
         ),
-        SlashCompleterKind::PermissionsAction => filter_static_choices(
+        SlashCompleterKind::PermissionsAction => filter_choices_with_cont(
             &[
-                ("list", "Inspect rules & session approvals"),
-                ("reset", "Clear session tool approvals"),
+                ("list", "Inspect rules & session approvals", false),
+                ("add", "Add a persistent permission rule", true),
+                ("remove", "Remove a persistent permission rule", true),
+                ("reset", "Clear session tool approvals", false),
             ],
             needle,
         ),
@@ -1176,6 +1179,8 @@ pub struct ApprovalOverlayState {
     pub editing_reason: bool,
     /// 用户输入的拒绝理由草稿。
     pub reason_input: String,
+    /// 拒绝理由光标字节偏移。
+    pub(crate) reason_cursor: usize,
     /// 在覆盖其他浮窗弹出审批时，防止正在输入中的快捷键瞬间误确认的解锁 tick 阈值。
     pub hotkeys_armed_after_tick: u64,
     /// 预览滚动顶行偏移（行数）。
@@ -1199,6 +1204,7 @@ impl ApprovalOverlayState {
         self.selected = 0;
         self.editing_reason = false;
         self.reason_input.clear();
+        self.reason_cursor = 0;
         self.hotkeys_armed_after_tick = 0;
         self.preview_scroll.set(0);
         self.preview_meta.set((0, 0));
@@ -2038,18 +2044,82 @@ fn build_approval_preview_lines(
         return preview;
     }
 
-    let pretty = serde_json::to_string_pretty(&req.input).unwrap_or_else(|_| req.input.to_string());
+    let (pretty, truncated_bytes) =
+        format_bounded_json_preview(&req.input, MAX_APPROVAL_JSON_PREVIEW_BYTES);
     let mut out = Vec::new();
+    let mut hit_line_cap = false;
     for line in pretty.lines() {
         let safe = escape_untrusted_text(line);
-        out.extend(wrap_line(
+        let wrapped = wrap_line(
             &Line::from(Span::styled(format!("  {safe}"), theme.normal)),
             cols,
             None,
             None,
-        ));
+        );
+        if out.len().saturating_add(wrapped.len()) > MAX_APPROVAL_JSON_PREVIEW_LINES {
+            let room = MAX_APPROVAL_JSON_PREVIEW_LINES.saturating_sub(out.len());
+            out.extend(wrapped.into_iter().take(room));
+            hit_line_cap = true;
+            break;
+        }
+        out.extend(wrapped);
+    }
+    if truncated_bytes || hit_line_cap {
+        let note = if truncated_bytes {
+            "  … (JSON preview truncated at 16 KiB)"
+        } else {
+            "  … (JSON preview truncated at 200 lines)"
+        };
+        out.push(Line::from(Span::styled(note, theme.dim)));
     }
     out
+}
+
+const MAX_APPROVAL_JSON_PREVIEW_BYTES: usize = 16 * 1024;
+const MAX_APPROVAL_JSON_PREVIEW_LINES: usize = 200;
+
+struct BoundedPreviewWriter {
+    buf: Vec<u8>,
+    limit: usize,
+    truncated: bool,
+}
+
+impl std::io::Write for BoundedPreviewWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len() >= self.limit {
+            self.truncated = true;
+            return Err(std::io::Error::other("preview byte cap reached"));
+        }
+        let room = self.limit.saturating_sub(self.buf.len());
+        if data.len() <= room {
+            self.buf.extend_from_slice(data);
+            Ok(data.len())
+        } else {
+            self.buf.extend_from_slice(&data[..room]);
+            self.truncated = true;
+            Err(std::io::Error::other("preview byte cap reached"))
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn format_bounded_json_preview(value: &Value, max_bytes: usize) -> (String, bool) {
+    let mut writer = BoundedPreviewWriter {
+        buf: Vec::with_capacity(max_bytes.min(4096)),
+        limit: max_bytes,
+        truncated: false,
+    };
+    let _ = serde_json::to_writer_pretty(&mut writer, value);
+    let mut valid_len = writer.buf.len();
+    while valid_len > 0 && std::str::from_utf8(&writer.buf[..valid_len]).is_err() {
+        valid_len -= 1;
+    }
+    writer.buf.truncate(valid_len);
+    let text = String::from_utf8(writer.buf).unwrap_or_default();
+    (text, writer.truncated)
 }
 
 fn build_shell_preview_lines(
@@ -2212,6 +2282,8 @@ pub struct PickerState<T> {
     pub title: String,
     /// 实时过滤输入框文本。
     pub filter: String,
+    /// 过滤框光标字节偏移。
+    pub(crate) filter_cursor: usize,
     /// 原始候选项。
     pub items: Vec<T>,
     /// 过滤后的 `(原索引, 命中位置)` 列表。
@@ -2231,6 +2303,7 @@ impl<T> PickerState<T> {
         Self {
             title: title.into(),
             filter: String::new(),
+            filter_cursor: 0,
             items,
             filtered,
             selected: 0,
@@ -2382,6 +2455,8 @@ pub struct SessionPickerState {
     pub workspace_path: String,
     /// 内联重命名草稿 `(session_id, draft_title)`。
     pub renaming: Option<(SessionId, String)>,
+    /// 内联重命名光标字节偏移。
+    pub(crate) renaming_cursor: usize,
     /// 等待删除二次确认的目标会话 ID。
     pub confirm_delete: Option<SessionId>,
     /// 底部提示消息。
@@ -2395,6 +2470,7 @@ impl SessionPickerState {
             picker: PickerState::new("Resume & Manage Sessions", sessions, false),
             workspace_path,
             renaming: None,
+            renaming_cursor: 0,
             confirm_delete: None,
             status_msg: None,
         };
@@ -2466,6 +2542,19 @@ impl QuickSelectOverlayState {
             selected,
             scroll: 0,
         }
+    }
+
+    /// 处理鼠标滚轮上下滚动选中项。
+    pub fn handle_mouse_scroll(&mut self, up: bool) -> bool {
+        if self.items.is_empty() {
+            return false;
+        }
+        if up {
+            self.selected = self.selected.checked_sub(1).unwrap_or(self.items.len() - 1);
+        } else {
+            self.selected = (self.selected + 1) % self.items.len();
+        }
+        true
     }
 
     /// 渲染快速选择器浮窗。
@@ -2834,10 +2923,12 @@ fn render_picker_chrome<T>(
     ])
     .render(Rect::new(area.x, bottom_y, area.width, 1), buf);
 
+    let cursor_col = SingleLineInput::cursor_col(&picker.filter, picker.filter_cursor)
+        .min(display_width(&filter_text));
     let cx = area
         .x
         .saturating_add(2 + u16::try_from(filter_prefix.len()).unwrap_or(0))
-        .saturating_add(u16::try_from(display_width(&filter_text)).unwrap_or(0));
+        .saturating_add(u16::try_from(cursor_col).unwrap_or(0));
     (cx, filter_y)
 }
 
@@ -3360,6 +3451,40 @@ mod tests {
             .collect();
         assert!(line_text.contains("deepseek-v4.1-flash"), "{line_text}");
         assert!(!line_text.contains("workbuddy-ai/"), "{line_text}");
+    }
+
+    #[test]
+    fn generic_mcp_approval_json_preview_is_bounded() {
+        let theme = ThemePalette::adaptive(true);
+        let giant_payload = "x".repeat(128 * 1024);
+        let req = PendingApproval {
+            turn_id: TurnId::new(),
+            call_id: ToolCallId::new("mcp_giant").unwrap(),
+            tool_name: "mcp__server__giant_tool".to_owned(),
+            input: serde_json::json!({
+                "blob": giant_payload,
+                "items": (0..500).collect::<Vec<i32>>(),
+            }),
+            capability: CapabilityKind::Network,
+            reason: "MCP external call".to_owned(),
+        };
+        let preview = build_approval_preview_lines(&req, 80, &theme);
+        assert!(
+            preview.len() <= MAX_APPROVAL_JSON_PREVIEW_LINES + 1,
+            "preview was not bounded: {} lines",
+            preview.len()
+        );
+        let joined: String = preview
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("truncated"), "missing truncation notice");
     }
 
     #[test]
