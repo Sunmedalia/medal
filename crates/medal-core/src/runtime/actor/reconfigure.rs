@@ -21,7 +21,11 @@ impl SessionActor {
             });
         }
         let tx = self.event_tx.clone();
-        let permit = tx.try_reserve().map_err(event_capacity_error)?;
+        let permit = match tx.try_reserve() {
+            Ok(permit) => Some(permit),
+            Err(TrySendError::Closed(())) => None,
+            Err(err @ TrySendError::Full(())) => return Err(event_capacity_error(err)),
+        };
         let previous = self.config.model.clone();
         let current = spec.model_id.clone();
         let next_provider_id = if spec.model_id == self.config.model {
@@ -56,7 +60,9 @@ impl SessionActor {
         }
         self.invalidate_usage_anchor().await;
 
-        permit.send(AgentEvent::ModelChanged { previous, current });
+        if let Some(permit) = permit {
+            permit.send(AgentEvent::ModelChanged { previous, current });
+        }
         Ok(())
     }
 
@@ -171,14 +177,16 @@ impl SessionActor {
             }
         }
         // 先保留全部通知容量，避免已提交却因前端等待确认而相互阻塞。
+        // 若事件接收端已关闭，则跳过广播（无订阅者不会产生背压死锁）。
         let tx = self.event_tx.clone();
         let permits = if inline_events || events.is_empty() {
             None
         } else {
-            Some(
-                tx.try_reserve_many(events.len())
-                    .map_err(event_capacity_error)?,
-            )
+            match tx.try_reserve_many(events.len()) {
+                Ok(permits) => Some(permits),
+                Err(TrySendError::Closed(())) => None,
+                Err(err @ TrySendError::Full(())) => return Err(event_capacity_error(err)),
+            }
         };
         if spec.record_audit_entries {
             let change = match (model_changed || provider_changed, policy_mode_change) {

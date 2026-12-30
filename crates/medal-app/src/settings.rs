@@ -13,11 +13,13 @@ pub async fn apply_policy_mode(
     let event = handle
         .apply_setting(LiveSetting::PolicyMode(target))
         .await?;
-    *configured = target;
-    *active = target;
-    if target != PolicyMode::Plan {
+    if target == PolicyMode::Plan && *active != PolicyMode::Plan {
+        *previous_non_plan = Some(*active);
+    } else if target != PolicyMode::Plan {
         *previous_non_plan = Some(target);
     }
+    *configured = target;
+    *active = target;
     Ok(event)
 }
 

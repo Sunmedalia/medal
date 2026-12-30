@@ -44,6 +44,7 @@
 Layer 4（组合根）     : medal-cli  ──► 装配所有具体实现，驱动 SessionHandle
                            │
 Layer 3（应用与展示） : medal-app（会话恢复与历史、模型与凭据选择、命令工作流、运行时控制） | medal-tui（终端交互与渲染）
+                           │  （消费 Core 控制面与 Protocol，彼此无横向依赖）
 Layer 2 & 3（外设层） : medal-provider | medal-store | medal-sandbox | medal-tools
                            │  （彼此零依赖，全部向内实现 Port Traits，支持并行编译与随时替换）
                            ▼

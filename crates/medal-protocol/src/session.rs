@@ -201,6 +201,7 @@ pub enum EntryPayload {
         /// 生效的模型。
         current: String,
         /// 生效的提供商。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         provider: Option<String>,
         /// 变更前的模式。
         previous_mode: PolicyMode,

@@ -48,6 +48,11 @@ impl Sessions<'_> {
 
         let entries = store.load_entries(&sid).await?;
         let state = SessionState::from_entries(sid, entries)?;
+        if state.is_empty() {
+            return Err(AppError::Config(format!(
+                "session '{sid}' does not exist or is empty"
+            )));
+        }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));

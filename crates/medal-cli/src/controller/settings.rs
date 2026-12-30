@@ -67,12 +67,12 @@ impl SessionController {
         rule.id = unique_rule_id(&rule.id, &existing_ids);
         let rule_id = rule.id.clone();
         target_cfg.policy_rules.push(rule);
-        self.save_setting("policy_rules", None, &target_cfg)?;
 
         let mut next_cfg = self.cfg.clone();
         next_cfg.policy_mode = self.policy_mode;
-        next_cfg.policy_rules = self.merged_policy_rules();
+        next_cfg.policy_rules = self.merged_policy_rules_with(&target_cfg);
         self.reconfigure_live(next_cfg).await?;
+        self.save_setting("policy_rules", None, &target_cfg)?;
         Ok(format!(
             "added permission rule '{rule_id}' and saved to {}",
             self.settings_path().display()
@@ -112,12 +112,12 @@ impl SessionController {
             )));
         };
         target_cfg.policy_rules.remove(pos);
-        self.save_setting("policy_rules", None, &target_cfg)?;
 
         let mut next_cfg = self.cfg.clone();
         next_cfg.policy_mode = self.policy_mode;
-        next_cfg.policy_rules = self.merged_policy_rules();
+        next_cfg.policy_rules = self.merged_policy_rules_with(&target_cfg);
         self.reconfigure_live(next_cfg).await?;
+        self.save_setting("policy_rules", None, &target_cfg)?;
         Ok(format!(
             "removed permission rule '{}' and updated {}",
             target_rule.id,
@@ -125,14 +125,15 @@ impl SessionController {
         ))
     }
 
-    fn merged_policy_rules(&self) -> Vec<PolicyRule> {
-        let mut rules = self
-            .global_cfg
-            .as_ref()
-            .map(|g| g.policy_rules.clone())
-            .unwrap_or_default();
+    fn merged_policy_rules_with(&self, edited: &FileConfig) -> Vec<PolicyRule> {
+        let (glob, proj) = if self.cfg.explicit_config_path.is_some() {
+            (self.global_cfg.as_ref(), Some(edited))
+        } else {
+            (Some(edited), self.project_cfg.as_ref())
+        };
+        let mut rules = glob.map(|g| g.policy_rules.clone()).unwrap_or_default();
         if (self.cfg.trust_project_config || self.cfg.explicit_config_path.is_some())
-            && let Some(proj) = self.project_cfg.as_ref()
+            && let Some(proj) = proj
         {
             rules.extend(proj.policy_rules.iter().cloned());
         }
@@ -187,11 +188,11 @@ impl SessionController {
                         )));
                     }
                 };
-                glob.cache_ttl = Some(ttl);
-                self.save_setting(key, None, &glob)?;
                 let mut next = self.cfg.clone();
                 next.cache_ttl = ttl;
                 self.reconfigure_live(next).await?;
+                glob.cache_ttl = Some(ttl);
+                self.save_setting(key, None, &glob)?;
                 format!("Saved cache_ttl = {ttl:?}")
             }
             "sandbox" => {
@@ -273,11 +274,11 @@ impl SessionController {
                 )
                 .unwrap_or(32_768);
                 let clamped = raw_val.clamp(128, cap_max_out.max(128));
-                glob.max_tokens = Some(clamped);
-                self.save_setting(key, None, glob)?;
                 let mut next = self.cfg.clone();
                 next.max_tokens = clamped;
                 self.reconfigure_live(next).await?;
+                glob.max_tokens = Some(clamped);
+                self.save_setting(key, None, glob)?;
                 format!("Saved max_tokens = {clamped}")
             }
             "max_turn_steps" => {
@@ -287,11 +288,11 @@ impl SessionController {
                     )
                 })?;
                 let effective = (raw_val > 0).then(|| raw_val.clamp(1, 256));
-                glob.max_turn_steps = Some(effective.unwrap_or(0));
-                self.save_setting(key, None, glob)?;
                 let mut next = self.cfg.clone();
                 next.max_turn_steps = effective;
                 self.reconfigure_live(next).await?;
+                glob.max_turn_steps = Some(effective.unwrap_or(0));
+                self.save_setting(key, None, glob)?;
                 match effective {
                     Some(limit) => format!("Saved max_turn_steps = {limit}"),
                     None => "Saved max_turn_steps = unlimited (0)".to_owned(),
@@ -308,12 +309,16 @@ impl SessionController {
                     ));
                 }
                 glob.base_url.clone_from(&new_url);
-                self.save_setting(key, None, glob)?;
+                let (next_glob, next_proj) = if self.cfg.explicit_config_path.is_some() {
+                    (self.global_cfg.as_ref(), Some(&*glob))
+                } else {
+                    (Some(&*glob), self.project_cfg.as_ref())
+                };
                 let preserved_effort = self.cfg.thinking.effort;
                 let mut next = resolve_live_target(
                     &self.cfg,
-                    self.global_cfg.as_ref(),
-                    self.project_cfg.as_ref(),
+                    next_glob,
+                    next_proj,
                     &self.catalog,
                     Some(&self.cfg.catalog_entry.provider_id),
                     &self.cfg.catalog_entry.model_id,
@@ -325,6 +330,7 @@ impl SessionController {
                     next.thinking = ThinkingConfig::disabled();
                 }
                 self.reconfigure_live(next).await?;
+                self.save_setting(key, None, glob)?;
                 format!(
                     "Saved base_url = {}",
                     new_url.as_deref().unwrap_or("(default)")

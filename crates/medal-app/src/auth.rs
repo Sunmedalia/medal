@@ -55,26 +55,76 @@ impl AuthStore {
         base_url: Option<&str>,
         is_custom: bool,
     ) -> Result<String, AppError> {
+        let cred = self.credential_for_update(provider_id, key, base_url, None, is_custom)?;
+        cred.resolve_secret()
+    }
+
+    /// 构造更新后的凭据条目：空白密钥在同端点下保留原存储形式（包括 Keychain 引用，不降级明文落盘）。
+    pub fn credential_for_update(
+        &self,
+        provider_id: &str,
+        key: Option<&str>,
+        base_url: Option<&str>,
+        protocol: Option<WireProtocol>,
+        is_custom: bool,
+    ) -> Result<StoredCredential, AppError> {
         fn normalize(url: &str) -> &str {
-            url.trim_end_matches('/')
+            url.trim().trim_end_matches('/')
         }
 
+        let cleaned_url = base_url
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned);
+        let existing = self.get(provider_id);
+        let next_protocol = protocol.or_else(|| existing.and_then(StoredCredential::protocol));
+
         if let Some(new_key) = key.map(str::trim).filter(|v| !v.is_empty()) {
-            return Ok(new_key.to_owned());
+            return Ok(StoredCredential::ApiKey {
+                key: new_key.to_owned(),
+                base_url: cleaned_url,
+                protocol: next_protocol,
+            });
         }
-        if let Some(existing) = self.get(provider_id) {
-            if existing.has_secret()
-                && existing.base_url().map(normalize) != base_url.map(normalize)
-            {
-                return Err(AppError::Config(
-                    "Base URL changed; enter a new API key or remove the old credential first"
-                        .into(),
-                ));
+        if let Some(existing) = existing {
+            if existing.has_secret() {
+                if existing.base_url().map(normalize) != cleaned_url.as_deref().map(normalize) {
+                    return Err(AppError::Config(
+                        "Base URL changed; enter a new API key or remove the old credential first"
+                            .into(),
+                    ));
+                }
+                return Ok(match existing {
+                    StoredCredential::ApiKey { key, .. } => StoredCredential::ApiKey {
+                        key: key.clone(),
+                        base_url: cleaned_url,
+                        protocol: next_protocol,
+                    },
+                    StoredCredential::Keychain {
+                        service, account, ..
+                    } => StoredCredential::Keychain {
+                        service: service.clone(),
+                        account: account.clone(),
+                        base_url: cleaned_url,
+                        protocol: next_protocol,
+                    },
+                });
             }
-            return existing.resolve_secret();
+            if is_custom && cleaned_url.is_some() {
+                return Ok(StoredCredential::ApiKey {
+                    key: String::new(),
+                    base_url: cleaned_url,
+                    protocol: next_protocol,
+                });
+            }
+            return Err(AppError::Parse("API key must not be empty".to_owned()));
         }
-        if is_custom && base_url.is_some() {
-            return Ok(String::new());
+        if is_custom && cleaned_url.is_some() {
+            return Ok(StoredCredential::ApiKey {
+                key: String::new(),
+                base_url: cleaned_url,
+                protocol: next_protocol,
+            });
         }
         Err(AppError::Parse("API key must not be empty".to_owned()))
     }
@@ -692,6 +742,42 @@ mod tests {
         assert_eq!(
             cmd,
             "add-generic-password -U -s \"medal-cli\" -a \"openai\" -w \"sk-\\\"secret\\\"\\\\1\"\n"
+        );
+
+        // 同端点更新协议时，Keychain 凭据应保持 Keychain 引用，不降级为明文 ApiKey。
+        let updated = store
+            .credential_for_update(
+                "openai",
+                None,
+                Some("https://gw-a.example.com/v1/"),
+                Some(WireProtocol::OpenAiResponses),
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            updated,
+            StoredCredential::Keychain {
+                service: "medal-cli".to_owned(),
+                account: "openai".to_owned(),
+                base_url: Some("https://gw-a.example.com/v1/".to_owned()),
+                protocol: Some(WireProtocol::OpenAiResponses),
+            }
+        );
+
+        // 无密钥网关清空 base_url 时应拒绝保存空密钥。
+        let mut keyless = AuthStore::new();
+        keyless.insert(
+            "localgw",
+            StoredCredential::ApiKey {
+                key: String::new(),
+                base_url: Some("http://127.0.0.1:8080/v1".to_owned()),
+                protocol: Some(WireProtocol::OpenAiChat),
+            },
+        );
+        assert!(
+            keyless
+                .credential_for_update("localgw", None, None, None, true)
+                .is_err()
         );
     }
 }

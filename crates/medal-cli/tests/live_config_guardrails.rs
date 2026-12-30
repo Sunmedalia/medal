@@ -863,3 +863,58 @@ async fn live_controls_do_not_consume_earlier_events() -> TestResult {
     ctrl.wired.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn reconfigure_preserves_canonical_wire_model_id_for_provider_qualified_model() -> TestResult
+{
+    let root = tempdir()?;
+    let mut ctrl = controller(
+        root.path(),
+        &[
+            "--no-sandbox",
+            "--ephemeral",
+            "--model",
+            "openai/gpt-6.3-astra",
+        ],
+    )
+    .await?;
+    let canonical = ctrl.cfg.catalog_entry.model_id.clone();
+    assert_eq!(canonical, "gpt-6.3-astra");
+    assert_eq!(ctrl.cfg.model_id, "openai/gpt-6.3-astra");
+
+    let mut next = ctrl.cfg.clone();
+    next.max_tokens = 2048;
+    ctrl.reconfigure_live(next).await?;
+
+    let snap = ctrl.wired.handle.snapshot().await?;
+    assert_eq!(snap.model, "gpt-6.3-astra");
+    ctrl.wired.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejected_setting_and_trust_reload_do_not_persist_to_disk() -> TestResult {
+    let root = tempdir()?;
+    std::fs::write(root.path().join(".medal.toml"), "max_turn_steps = 9\n")?;
+    let mut ctrl = controller(root.path(), &["--no-sandbox", "--ephemeral"]).await?;
+    let config_path = ctrl.global_config_path.clone();
+    let trust_path = ctrl.cfg.medal_home.join("trusted_projects.json");
+
+    // Ephemeral trust reload must not write trusted_projects.json even on success.
+    ctrl.reload_from_disk(Some(true)).await?;
+    assert!(!trust_path.exists());
+
+    // After actor shutdown, settings and trust reload must fail without writing disk files.
+    ctrl.wired.handle.shutdown().await?;
+    let mut buf = Vec::new();
+    let mut sink = TerminalRenderer::new(&mut buf, Theme::new(false), None);
+    assert!(
+        ctrl.apply_and_save_setting("max_tokens", "2048", &mut sink)
+            .await
+            .is_err()
+    );
+    assert!(!config_path.exists());
+    assert!(ctrl.reload_from_disk(Some(true)).await.is_err());
+    assert!(!trust_path.exists());
+    Ok(())
+}

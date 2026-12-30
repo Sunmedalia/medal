@@ -122,7 +122,6 @@ pub(super) async fn handle_plan_cmd<S: CommandSink>(
         }
         Some(task) => {
             if *ctx.policy_mode != PolicyMode::Plan {
-                *ctx.previous_non_plan_mode = Some(*ctx.policy_mode);
                 apply_policy_mode(PolicyMode::Plan, ctx).await?;
             }
             let task = crate::input::expand_at_mentions(task, &ctx.cfg.workspace_root).final_prompt;
@@ -141,7 +140,6 @@ pub(super) async fn handle_plan_cmd<S: CommandSink>(
                 let restore = (*ctx.previous_non_plan_mode).unwrap_or(PolicyMode::Standard);
                 apply_policy_mode(restore, ctx).await?;
             } else {
-                *ctx.previous_non_plan_mode = Some(*ctx.policy_mode);
                 apply_policy_mode(PolicyMode::Plan, ctx).await?;
             }
             Ok(CommandAction::Continue)

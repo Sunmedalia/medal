@@ -124,8 +124,8 @@ cargo run -p medal-cli -- models sync
 
 ```mermaid
 flowchart TB
-  CLI["Layer 4 · medal-cli (Composition Root, Config, Memory & Slash Commands)"]
-  APP["Layer 3 · medal-app (Session, Model & Command Services)"]
+  CLI["Layer 4 · medal-cli (Composition Root, Config & Slash Commands)"]
+  APP["Layer 3 · medal-app (Session, Model, Memory & Command Services)"]
   TUI["Layer 3.5 · medal-tui (Inline Viewport, Streaming Markdown/Diff & Overlays)"]
   STORE["Layer 2 · medal-store (JSONL / Memory DAG)"]
   PROV["Layer 2 · medal-provider (Anthropic / Responses / Chat)"]

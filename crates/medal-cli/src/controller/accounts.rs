@@ -51,22 +51,20 @@ impl SessionController {
         }
 
         let mut auth = self.auth_for_edit()?;
-        let final_key =
-            auth.key_for_update(&pid, api_key.as_deref(), cleaned_url.as_deref(), is_custom)?;
+        let updated_cred = auth.credential_for_update(
+            &pid,
+            api_key.as_deref(),
+            cleaned_url.as_deref(),
+            protocol,
+            is_custom,
+        )?;
 
         let existing = auth.get(&pid);
         let changed_endpoint =
-            existing.and_then(StoredCredential::base_url) != cleaned_url.as_deref();
-        let next_protocol = protocol.or_else(|| existing.and_then(StoredCredential::protocol));
-        let changed_protocol = existing.and_then(StoredCredential::protocol) != next_protocol;
-        auth.insert(
-            &pid,
-            StoredCredential::ApiKey {
-                key: final_key,
-                base_url: cleaned_url.clone(),
-                protocol: next_protocol,
-            },
-        );
+            existing.and_then(StoredCredential::base_url) != updated_cred.base_url();
+        let changed_protocol =
+            existing.and_then(StoredCredential::protocol) != updated_cred.protocol();
+        auth.insert(&pid, updated_cred);
         save_auth_store(&self.auth_path, &auth)?;
         self.auth_store = auth;
         self.bump_discovery_generation(&pid);

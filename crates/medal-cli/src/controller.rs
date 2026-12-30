@@ -29,8 +29,8 @@ use crate::config::{
     ApiKeySource, CustomModelConfig, FileConfig, ResolvedConfig, ResumeConfig, SandboxPreferences,
     TuiPreferences, default_trusted_projects_path, edit_config_field, edit_config_fields,
     load_project_config_with_trust, load_toml_file, load_toml_file_lenient, parse_policy_mode,
-    parse_thinking_spec, persist_tui_setting_show_live_thinking, resolve_live_target,
-    revoke_project_config_trust_at,
+    parse_thinking_spec, persist_tui_setting_show_live_thinking, record_project_config_trust_at,
+    resolve_live_target, revoke_project_config_trust_at,
 };
 use crate::doctor::{StartupIssue, collect_diagnostics_async, execute_local_repair};
 use crate::editor::{CompletionSnapshot, SharedCompletionState};

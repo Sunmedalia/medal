@@ -16,7 +16,11 @@ impl SessionController {
     pub(super) fn prune_stale_discoveries(&mut self) {
         let active = (self.cfg.api_key.is_some()
             || matches!(self.cfg.api_key_source, ApiKeySource::KeylessLocalGateway))
-        .then_some(self.cfg.catalog_entry.provider_id.as_str());
+        .then_some((
+            self.cfg.catalog_entry.provider_id.as_str(),
+            self.cfg.base_url.as_deref(),
+            self.cfg.catalog_entry.protocol,
+        ));
         let stale: Vec<String> = self
             .discoveries
             .iter()
@@ -25,7 +29,15 @@ impl SessionController {
                     .discovered_models
                     .first()
                     .map(|m| (m.base_url.as_deref(), m.protocol));
-                medal_app::discovery::is_stale(&self.auth_store, pid, active, first)
+                let default_base =
+                    crate::models::catalog_default_base_for_provider(&self.catalog, pid);
+                medal_app::discovery::is_stale(
+                    &self.auth_store,
+                    pid,
+                    active,
+                    default_base.as_deref(),
+                    first,
+                )
             })
             .map(|(pid, _)| pid.clone())
             .collect();
@@ -35,6 +47,44 @@ impl SessionController {
             }
             self.reload_catalog_from_cache();
         }
+    }
+
+    pub(super) fn candidate_catalog_for_reload(
+        &self,
+        next_cfg: &crate::config::ResolvedConfig,
+        next_auth: &crate::auth::AuthStore,
+    ) -> ModelCatalog {
+        let active = (next_cfg.api_key.is_some()
+            || matches!(next_cfg.api_key_source, ApiKeySource::KeylessLocalGateway))
+        .then_some((
+            next_cfg.catalog_entry.provider_id.as_str(),
+            next_cfg.base_url.as_deref(),
+            next_cfg.catalog_entry.protocol,
+        ));
+        let mut catalog = if next_cfg.cache_path.is_absolute() {
+            load_merged_catalog(&next_cfg.cache_path)
+        } else {
+            ModelCatalog::builtin()
+        };
+        for (pid, probe) in &self.discoveries {
+            let first = probe
+                .discovered_models
+                .first()
+                .map(|m| (m.base_url.as_deref(), m.protocol));
+            let default_base = crate::models::catalog_default_base_for_provider(&catalog, pid);
+            if !medal_app::discovery::is_stale(
+                next_auth,
+                pid,
+                active,
+                default_base.as_deref(),
+                first,
+            ) {
+                for entry in probe.models_with_defaults(&catalog) {
+                    catalog.insert(entry);
+                }
+            }
+        }
+        catalog
     }
 
     /// 仅保存已绑定网关的发现结果。模型列表更新时替换同一网关上次返回的条目。

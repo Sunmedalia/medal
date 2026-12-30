@@ -165,7 +165,7 @@ impl TurnRestoreGuard {
                 && let Some(old_cfg) = self.old_cfg.take()
             {
                 self.switched_model = false;
-                ctrl.install_model(old_cfg, &mut sink).await?;
+                ctrl.install_model_interactive(old_cfg, &mut sink).await?;
             } else if let Some(old_thinking) = self.old_thinking.take()
                 && ctrl.cfg.thinking != old_thinking
             {
@@ -572,6 +572,40 @@ async fn sync_fork_state_to_tui(ctx: &mut BridgeCtx, width: u16) -> Result<(), C
     sync_transcript_from_branch(ctx).await
 }
 
+/// 以 Actor 快照为权威值同步控制器模式与思考配置，防止较早入队的控制事件覆盖后续内联确认的新设置。
+fn sync_ctrl_from_snapshot(ctrl: &mut SessionController, snap: &medal_core::SessionSnapshot) {
+    ctrl.policy_mode = snap.policy_mode;
+    ctrl.cfg.policy_mode = snap.policy_mode;
+    if snap.policy_mode != PolicyMode::Plan {
+        ctrl.previous_non_plan_mode = Some(snap.policy_mode);
+    }
+    ctrl.cfg.thinking = snap.thinking.clone();
+}
+
+async fn refresh_snapshot_after_batch(
+    ctx: &mut BridgeCtx,
+    width: u16,
+    has_live_setting_event: bool,
+) {
+    if !(ctx.state.is_busy() || ctx.state.compacting)
+        && let Ok(snap) = ctx.ctrl.wired.handle.snapshot().await
+    {
+        sync_ctrl_from_snapshot(&mut ctx.ctrl, &snap);
+        ctx.state
+            .apply_tui_event(TuiEvent::TodosUpdated(snap.todos.clone()), width);
+        let info = build_session_info(&ctx.ctrl, &snap).await;
+        ctx.state
+            .apply_tui_event(TuiEvent::SessionUpdated(info), width);
+        return;
+    }
+    if has_live_setting_event && let Ok(snap) = ctx.ctrl.wired.handle.snapshot().await {
+        sync_ctrl_from_snapshot(&mut ctx.ctrl, &snap);
+    }
+    let branch = current_git_branch_async(ctx.ctrl.cfg.workspace_root.clone()).await;
+    ctx.state
+        .apply_tui_event(TuiEvent::GitBranchUpdated(branch), width);
+}
+
 async fn handle_agent_batch(
     first: AgentEvent,
     ctx: &mut BridgeCtx,
@@ -589,6 +623,7 @@ async fn handle_agent_batch(
 
     let mut immediate = false;
     let mut should_refresh_snap = false;
+    let mut has_live_setting_event = false;
     let mut is_forked = false;
     let mut is_fatal_turn_end = false;
     let mut should_sync_bg_jobs = false;
@@ -596,6 +631,12 @@ async fn handle_agent_batch(
     for evt in &batch {
         if !is_streamable_agent_event(evt) {
             immediate = true;
+        }
+        if matches!(
+            evt,
+            AgentEvent::PolicyModeChanged { .. } | AgentEvent::ThinkingChanged { .. }
+        ) {
+            has_live_setting_event = true;
         }
         if matches!(
             evt,
@@ -655,19 +696,7 @@ async fn handle_agent_batch(
     }
 
     if should_refresh_snap {
-        if !(ctx.state.is_busy() || ctx.state.compacting)
-            && let Ok(snap) = ctx.ctrl.wired.handle.snapshot().await
-        {
-            ctx.state
-                .apply_tui_event(TuiEvent::TodosUpdated(snap.todos.clone()), width);
-            let info = build_session_info(&ctx.ctrl, &snap).await;
-            ctx.state
-                .apply_tui_event(TuiEvent::SessionUpdated(info), width);
-        } else {
-            let branch = current_git_branch_async(ctx.ctrl.cfg.workspace_root.clone()).await;
-            ctx.state
-                .apply_tui_event(TuiEvent::GitBranchUpdated(branch), width);
-        }
+        refresh_snapshot_after_batch(ctx, width, has_live_setting_event).await;
     }
 
     if should_sync_bg_jobs {

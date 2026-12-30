@@ -246,6 +246,7 @@ impl SessionHandle {
     }
 
     /// 在空闲时热切换当前会话的底层模型与 Provider，并写入 `ModelChanged` 审计节点。
+    /// 若事件接收端仍打开但通道已满，在提交前返回错误以避免死锁。
     pub async fn switch_model(&self, spec: ModelSwitchSpec) -> Result<(), CoreError> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx

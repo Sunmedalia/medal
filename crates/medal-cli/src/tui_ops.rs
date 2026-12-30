@@ -39,6 +39,7 @@ pub(crate) enum BackgroundResult {
         probe_id: u64,
         open_picker: bool,
         base_url: String,
+        protocol: WireProtocol,
         result: ProbeResult,
     },
     /// 启动或同步时针对已登录提供商后台静默刷新可用模型。
@@ -538,6 +539,7 @@ fn start_probe(
                 probe_id,
                 open_picker,
                 base_url,
+                protocol,
                 result,
             })
             .await;
@@ -1091,6 +1093,16 @@ fn saved_provider_discovery_target(
     .or_else(|| core.map(|(_, _, _, proto)| *proto))
     .or_else(|| catalog_first.map(|e| e.protocol))
     .unwrap_or(WireProtocol::OpenAiChat);
+    let env_endpoint_allowed = match norm {
+        "openai" | "anthropic" | "deepseek" | "google" | "gemini" => {
+            provider_endpoint_matches_official(norm, Some(&base_url))
+        }
+        _ => default_base
+            .as_deref()
+            .is_some_and(|d| d.trim_end_matches('/') == base_url.trim_end_matches('/')),
+    };
+    let saved_blocks_env_fallback =
+        endpoint_matches_saved && (cred.has_secret() || cred_base.is_some());
     let key_opt = if endpoint_matches_saved {
         cred.resolve_secret()
             .ok()
@@ -1100,6 +1112,9 @@ fn saved_provider_discovery_target(
         None
     }
     .or_else(|| {
+        if !env_endpoint_allowed || saved_blocks_env_fallback {
+            return None;
+        }
         let env_name = crate::auth::env_var_for_provider(norm);
         env_lookup(&env_name)
             .map(|v| v.trim().to_owned())
@@ -1169,16 +1184,13 @@ pub(crate) fn collect_discovery_targets_with_env(
         && ctrl.cfg.cli_provider.is_none()
         && medal_provider::is_local_or_lan_base_url(cli_base)
     {
-        let key_opt = env_lookup("OPENAI_API_KEY")
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty());
         by_provider
             .entry("openai".to_owned())
             .or_insert_with(|| DiscoveryTarget {
                 provider_id: "openai".to_owned(),
                 base_url: cli_base.clone(),
                 protocol: WireProtocol::OpenAiChat,
-                api_key: key_opt,
+                api_key: None,
             });
     }
 
@@ -1186,10 +1198,6 @@ pub(crate) fn collect_discovery_targets_with_env(
         if by_provider.contains_key(pid) {
             continue;
         }
-        let env_name = crate::auth::env_var_for_provider(pid);
-        let key_opt = env_lookup(&env_name)
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty());
         let scoped_url = crate::config::scoped_file_base_url(
             trusted_proj,
             glob,
@@ -1199,6 +1207,14 @@ pub(crate) fn collect_discovery_targets_with_env(
             false,
         )
         .unwrap_or_else(|| default_url.to_owned());
+        let env_name = crate::auth::env_var_for_provider(pid);
+        let key_opt = provider_endpoint_matches_official(pid, Some(&scoped_url))
+            .then(|| {
+                env_lookup(&env_name)
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| !v.is_empty())
+            })
+            .flatten();
         if key_opt.is_some()
             || (proto != WireProtocol::AnthropicMessages
                 && medal_provider::is_local_or_lan_base_url(&scoped_url))
@@ -1410,6 +1426,7 @@ async fn finish_probe(
     ctx: &mut BridgeCtx,
     provider: String,
     base_url: &str,
+    protocol: WireProtocol,
     result: ProbeResult,
     open_picker: bool,
 ) {
@@ -1425,8 +1442,8 @@ async fn finish_probe(
     } else {
         AuthProbeStatus::Ok(format!("{} models", ids.len()))
     };
-    // 仅合并已保存的端点，避免将未保存的测试地址变成正式路由。
-    let bound = is_saved_endpoint_bound(&ctx.ctrl, &provider, base_url, None);
+    // 仅合并已保存的端点与协议，避免将未保存的测试地址或协议变成正式路由。
+    let bound = is_saved_endpoint_bound(&ctx.ctrl, &provider, base_url, Some(protocol));
     if bound && !ids.is_empty() {
         ctx.ctrl.record_discovery(provider.clone(), result);
         refresh_catalog_ui(ctx).await;
@@ -1470,12 +1487,13 @@ pub(crate) async fn handle_background_result(res: BackgroundResult, ctx: &mut Br
             probe_id,
             open_picker,
             base_url,
+            protocol,
             result,
         } => {
             if probe_id != ctx.probe_id {
                 return;
             }
-            finish_probe(ctx, provider_id, &base_url, result, open_picker).await;
+            finish_probe(ctx, provider_id, &base_url, protocol, result, open_picker).await;
         }
         BackgroundResult::ProviderModelsDiscovered {
             provider_id,

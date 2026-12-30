@@ -252,7 +252,18 @@ impl SessionController {
         } else {
             ChangeKind::RestoreBranch
         };
-        Box::pin(self.apply_runtime(next_cfg, kind, true))
+        let opts = self.wiring_options();
+        Box::pin(self.apply_runtime_with_options(next_cfg, kind, true, opts))
+            .await
+            .map(drop)
+    }
+
+    pub(super) async fn reconfigure_live_with_wiring(
+        &mut self,
+        next_cfg: ResolvedConfig,
+        opts: SessionWiringOptions,
+    ) -> Result<(), CliError> {
+        Box::pin(self.apply_runtime_with_options(next_cfg, ChangeKind::Reload, true, opts))
             .await
             .map(drop)
     }
@@ -262,6 +273,18 @@ impl SessionController {
         next_cfg: ResolvedConfig,
         kind: ChangeKind,
         allow_placeholder: bool,
+    ) -> Result<Vec<AgentEvent>, CliError> {
+        let opts = self.wiring_options();
+        self.apply_runtime_with_options(next_cfg, kind, allow_placeholder, opts)
+            .await
+    }
+
+    async fn apply_runtime_with_options(
+        &mut self,
+        next_cfg: ResolvedConfig,
+        kind: ChangeKind,
+        allow_placeholder: bool,
+        opts: SessionWiringOptions,
     ) -> Result<Vec<AgentEvent>, CliError> {
         if self
             .cfg
@@ -280,7 +303,8 @@ impl SessionController {
                 true,
             )
         };
-        self.commit_runtime(next_cfg, kind, provider, ready).await
+        self.commit_runtime_with_options(next_cfg, kind, provider, ready, opts)
+            .await
     }
 
     pub(super) async fn commit_runtime(
@@ -290,8 +314,20 @@ impl SessionController {
         provider: Arc<dyn medal_core::ModelProvider>,
         ready: bool,
     ) -> Result<Vec<AgentEvent>, CliError> {
-        let spill_path = self.wired.spill_dir_path();
         let opts = self.wiring_options();
+        self.commit_runtime_with_options(next_cfg, kind, provider, ready, opts)
+            .await
+    }
+
+    async fn commit_runtime_with_options(
+        &mut self,
+        next_cfg: ResolvedConfig,
+        kind: ChangeKind,
+        provider: Arc<dyn medal_core::ModelProvider>,
+        ready: bool,
+        opts: SessionWiringOptions,
+    ) -> Result<Vec<AgentEvent>, CliError> {
+        let spill_path = self.wired.spill_dir_path();
         let sandbox = build_sandbox_with_spill(&next_cfg, spill_path)?;
         let policy = build_policy_engine(&next_cfg);
         let (registry, compactor) = self

@@ -2,8 +2,10 @@ use super::{
     AuthStore, CliError, FileConfig, ModelCatalog, PolicyMode, ResumeConfig, SandboxPreferences,
     SessionController, StartupIssue, ThinkingConfig, TuiPreferences, default_trusted_projects_path,
     load_auth_store_lenient, load_project_config_with_trust, load_toml_file_lenient,
-    parse_thinking_spec, resolve_live_target, revoke_project_config_trust_at,
+    parse_thinking_spec, record_project_config_trust_at, resolve_live_target,
+    revoke_project_config_trust_at,
 };
+use crate::wiring::SessionWiringOptions;
 
 impl SessionController {
     /// 从磁盘重新加载全局配置、`auth.json`、（可选）信任的 `.medal.toml`、记忆与自定义命令。
@@ -46,6 +48,8 @@ impl SessionController {
         }
 
         let mut next_explicit_cli_trust = self.cfg.explicit_cli_trust_project_config;
+        let mut pending_trust_bytes: Option<Vec<u8>> = None;
+        let mut pending_revoke_trust = false;
         let (next_proj, next_trust) = if self.cfg.explicit_config_path.is_some() {
             if trust_project == Some(true) || self.cfg.trust_project_config {
                 return Err(CliError::Config(
@@ -55,22 +59,20 @@ impl SessionController {
             (Some(self.config_for_edit()?), false)
         } else {
             match trust_project {
-                Some(true) => load_project_config_with_trust(
-                    &self.cfg.workspace_root,
-                    &self.cfg.medal_home,
-                    true,
-                    true,
-                )?,
+                Some(true) => {
+                    // 先解析与校验，待运行时确认提交后再落盘 trusted_projects.json。
+                    let proj_path = self.cfg.workspace_root.join(".medal.toml");
+                    pending_trust_bytes = std::fs::read(&proj_path).ok();
+                    load_project_config_with_trust(
+                        &self.cfg.workspace_root,
+                        &self.cfg.medal_home,
+                        true,
+                        false,
+                    )?
+                }
                 Some(false) => {
                     next_explicit_cli_trust = false;
-                    if self.cfg.medal_home.is_absolute() {
-                        let store_path = default_trusted_projects_path(&self.cfg.medal_home);
-                        if let Err(err) =
-                            revoke_project_config_trust_at(&store_path, &self.cfg.workspace_root)
-                        {
-                            tracing::warn!(%err, path = %store_path.display(), "failed to revoke project config trust");
-                        }
-                    }
+                    pending_revoke_trust = true;
                     (None, false)
                 }
                 None => {
@@ -195,7 +197,33 @@ impl SessionController {
             config_warnings.extend(cfg_p.unknown_key_warnings.iter().cloned());
         }
         next_cfg.config_warnings = config_warnings;
-        self.reconfigure_live(next_cfg).await?;
+        let candidate_catalog = self.candidate_catalog_for_reload(&next_cfg, &auth);
+        let candidate_opts = SessionWiringOptions {
+            interactive: self.wired.is_interactive(),
+            catalog: Some(candidate_catalog),
+            auth_store: Some(auth.clone()),
+            global_cfg: glob.clone(),
+            project_cfg: next_proj.clone(),
+        };
+        self.reconfigure_live_with_wiring(next_cfg, candidate_opts)
+            .await?;
+        if !self.cfg.ephemeral && self.cfg.medal_home.is_absolute() {
+            let store_path = default_trusted_projects_path(&self.cfg.medal_home);
+            if let Some(raw_bytes) = pending_trust_bytes
+                && let Err(err) = record_project_config_trust_at(
+                    &store_path,
+                    &self.cfg.workspace_root,
+                    &raw_bytes,
+                )
+            {
+                tracing::warn!(%err, path = %store_path.display(), "failed to persist project config trust");
+            } else if pending_revoke_trust
+                && let Err(err) =
+                    revoke_project_config_trust_at(&store_path, &self.cfg.workspace_root)
+            {
+                tracing::warn!(%err, path = %store_path.display(), "failed to revoke project config trust");
+            }
+        }
         self.baseline_policy_mode = mode;
         self.baseline_thinking = reloaded_baseline_thinking;
         if trust_changed {

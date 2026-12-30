@@ -88,11 +88,14 @@ fn resolve_auth_file_credential(
             },
         ));
     }
-    // 已绑定自定义端点的记录（无密钥网关或读取失败的 Keychain 引用）不再回退到环境变量，防止密钥误发。
+    // 读取失败的 Keychain 引用或已绑定自定义端点的无密钥记录均不再回退到环境变量，防止密钥误发。
+    if cred.has_secret() {
+        return Some((None, ApiKeySource::Missing));
+    }
     if cred.base_url().is_some() {
         return Some((
             None,
-            if cred.has_secret() || protocol == WireProtocol::AnthropicMessages {
+            if protocol == WireProtocol::AnthropicMessages {
                 ApiKeySource::Missing
             } else {
                 ApiKeySource::KeylessLocalGateway
@@ -110,7 +113,9 @@ pub fn resolve_api_key_with_source(
     env_lookup: &impl Fn(&str) -> Option<String>,
 ) -> (Option<String>, ApiKeySource) {
     let lookup = |name: &str| {
-        let value = env_lookup(name).filter(|v| !v.trim().is_empty())?;
+        let value = env_lookup(name)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())?;
         let source = ApiKeySource::EnvVar {
             var_name: name.to_owned(),
             masked: mask_api_key(&value),
@@ -205,11 +210,13 @@ pub fn summarize_model_auth_status(
     has_custom: bool,
     env_name: Option<&str>,
 ) -> (bool, Option<String>) {
+    let norm_provider = normalize_provider_id(effective.provider_id);
+    let norm_active = normalize_provider_id(active_pid);
     let (ready, tag) = match source {
         ApiKeySource::AuthFile { .. } => (true, Some("auth.json".to_owned())),
         ApiKeySource::EnvVar { var_name, .. } => {
             if var_name == "MEDAL_API_KEY" && env_name != Some("MEDAL_API_KEY") {
-                let ready = effective.provider_id == active_pid || has_custom;
+                let ready = norm_provider == norm_active || has_custom;
                 let label = if ready {
                     format!("env:{var_name}")
                 } else {
@@ -242,7 +249,7 @@ pub fn summarize_model_auth_status(
         ApiKeySource::Missing => (false, Some("no key".to_owned())),
     };
     let requires_explicit_base = !matches!(
-        effective.provider_id,
+        norm_provider.as_str(),
         "anthropic"
             | "openai"
             | "deepseek"
@@ -288,5 +295,41 @@ mod tests {
         });
         assert_eq!(key, None);
         assert_eq!(source, ApiKeySource::Missing);
+    }
+
+    #[test]
+    fn unreadable_keychain_entry_without_base_url_fails_closed_and_env_is_trimmed() {
+        let mut auth = AuthStore::new();
+        auth.insert(
+            "openai",
+            StoredCredential::Keychain {
+                service: "medal-nonexistent-test-service".to_owned(),
+                account: "medal-nonexistent-test-account".to_owned(),
+                base_url: None,
+                protocol: None,
+            },
+        );
+        let target = CredentialTarget {
+            provider_id: "OpenAI",
+            base_url: Some("https://api.openai.com/v1"),
+            protocol: WireProtocol::OpenAiResponses,
+            env_vars: &[],
+            local_or_lan: false,
+        };
+        let (key, source) = resolve_api_key_with_source(None, target, None, &auth, &|name| {
+            (name == "MEDAL_API_KEY" || name == "OPENAI_API_KEY").then(|| "sk-env\n".to_owned())
+        });
+        assert_eq!(key, None);
+        assert_eq!(source, ApiKeySource::Missing);
+
+        // Env values are trimmed and mixed-case provider_id is normalized in summary.
+        let empty_auth = AuthStore::new();
+        let (key, source) = resolve_api_key_with_source(None, target, None, &empty_auth, &|name| {
+            (name == "OPENAI_API_KEY").then(|| "  sk-trimmed-key\n ".to_owned())
+        });
+        assert_eq!(key.as_deref(), Some("sk-trimmed-key"));
+        let (ready, tag) = summarize_model_auth_status(target, source, None, "openai", false, None);
+        assert!(ready);
+        assert_eq!(tag.as_deref(), Some("env:OPENAI_API_KEY"));
     }
 }

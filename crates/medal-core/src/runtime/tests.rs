@@ -1704,50 +1704,132 @@ async fn reconfigure_without_audit_entries_emits_no_policy_event_under_full_queu
 
 #[tokio::test]
 async fn start_compact_confirmed_enqueues_before_cancel_and_preserves_commit_on_shutdown() {
-    struct FinishBeforeShutdownCompactor {
-        entered: Arc<tokio::sync::Notify>,
-        release: Arc<tokio::sync::Notify>,
+    struct NotifyOnCheckpointStore {
+        inner: MemStore,
+        checkpoint_appended: Arc<tokio::sync::Notify>,
     }
 
     #[async_trait]
-    impl CompactionStrategy for FinishBeforeShutdownCompactor {
-        async fn compact(
+    impl SessionStore for NotifyOnCheckpointStore {
+        async fn append(
             &self,
-            _: CompactionRequest,
-            _: CancellationToken,
-        ) -> Result<crate::ports::CompactionResult, CoreError> {
-            self.entered.notify_one();
-            self.release.notified().await;
-            Ok(crate::ports::CompactionResult {
-                summary: "committed before shutdown".to_owned(),
-                estimated_tokens: 42,
-                usage: TokenUsage::default(),
-            })
+            session_id: &SessionId,
+            entry: &SessionEntry,
+        ) -> Result<(), StoreError> {
+            self.inner.append(session_id, entry).await?;
+            if matches!(entry.payload, EntryPayload::CompactionCheckpoint { .. }) {
+                self.checkpoint_appended.notify_one();
+            }
+            Ok(())
+        }
+
+        async fn load_entries(
+            &self,
+            session_id: &SessionId,
+        ) -> Result<Vec<SessionEntry>, StoreError> {
+            self.inner.load_entries(session_id).await
+        }
+
+        async fn list_sessions(&self) -> Result<Vec<SessionMeta>, StoreError> {
+            self.inner.list_sessions().await
         }
     }
 
+    // 1. start_compact_confirmed enqueues Compact before an immediate cancel() can overtake it.
     let entered = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::new(tokio::sync::Notify::new());
-    let (handle, mut rx) = control_session(Arc::new(FinishBeforeShutdownCompactor {
-        entered: Arc::clone(&entered),
-        release: Arc::clone(&release),
-    }))
-    .await;
+    let (handle, mut rx) = control_session(Arc::new(BlockingCompactor(entered.clone()))).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        handle.prompt("start").await.unwrap();
+        while !matches!(rx.recv().await.unwrap(), AgentEvent::TurnCompleted { .. }) {}
+
+        let pending = handle.start_compact_confirmed(None).await.unwrap();
+        handle.cancel().await.unwrap();
+        assert!(matches!(pending.wait().await, Err(CoreError::Cancelled)));
+        handle.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+
+    // 2. Once compaction has persisted its checkpoint, shutdown still delivers the committed event.
+    let checkpoint_appended = Arc::new(tokio::sync::Notify::new());
+    let store = Arc::new(NotifyOnCheckpointStore {
+        inner: MemStore(Mutex::new(BTreeMap::new())),
+        checkpoint_appended: Arc::clone(&checkpoint_appended),
+    });
+    let mut cfg = RuntimeConfig::new("model-a", "sys", ".");
+    cfg.event_channel_capacity = 16;
+    let (handle, mut rx) = AgentRuntime::spawn_new(
+        cfg,
+        RuntimeDeps {
+            provider: Arc::new(FixedProvider("response")),
+            store,
+            sandbox: Arc::new(StubSandbox),
+            registry: Arc::new(ToolRegistry::new()),
+            policy: PolicyEngine::safe_defaults(),
+            hooks: Vec::new(),
+            compactor: Arc::new(DeterministicCompactor),
+            estimator: Arc::new(HeuristicTokenEstimator),
+        },
+    )
+    .await
+    .unwrap();
 
     tokio::time::timeout(Duration::from_secs(3), async {
         handle.prompt("start").await.unwrap();
         while !matches!(rx.recv().await.unwrap(), AgentEvent::TurnCompleted { .. }) {}
 
         let pending = handle.start_compact_confirmed(None).await.unwrap();
-        entered.notified().await;
-        // Release compactor so it commits a checkpoint, then immediately send Shutdown.
-        release.notify_one();
+        checkpoint_appended.notified().await;
         handle.shutdown().await.unwrap();
         let event = pending.wait().await.unwrap();
         assert!(matches!(event, AgentEvent::ContextCompacted { .. }));
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn switch_model_and_reconfigure_succeed_when_event_receiver_is_dropped() {
+    let (handle, rx) = control_session(Arc::new(DeterministicCompactor)).await;
+    drop(rx);
+
+    handle
+        .switch_model(ModelSwitchSpec {
+            model_id: "model-b".to_owned(),
+            provider_id: Some("prov-b".to_owned()),
+            provider: Arc::new(FixedProvider("b")),
+            compactor: Arc::new(DeterministicCompactor),
+            budget: ContextBudget::default(),
+            max_tokens: 4096,
+            thinking: ThinkingConfig::disabled(),
+            cache_ttl: CacheTtl::Standard,
+            registry: None,
+        })
+        .await
+        .unwrap();
+
+    let mut spec = model_b_spec();
+    spec.model_id = "model-c".to_owned();
+    spec.policy = Some(PolicyEngine::safe_defaults().with_mode(PolicyMode::Plan));
+    handle.reconfigure(spec).await.unwrap();
+
+    let snap = handle.snapshot().await.unwrap();
+    assert_eq!(snap.model, "model-c");
+    assert_eq!(snap.policy_mode, PolicyMode::Plan);
+    handle.shutdown().await.unwrap();
+
+    // Verify ModelAndPolicyChanged omits `provider: None` and deserializes without `provider`.
+    let payload = EntryPayload::ModelAndPolicyChanged {
+        previous: "model-a".to_owned(),
+        current: "model-b".to_owned(),
+        provider: None,
+        previous_mode: PolicyMode::Standard,
+        current_mode: PolicyMode::Plan,
+    };
+    let json = serde_json::to_string(&payload).unwrap();
+    assert!(!json.contains("provider"));
+    let roundtrip: EntryPayload = serde_json::from_str(&json).unwrap();
+    assert_eq!(roundtrip, payload);
 }
 
 #[tokio::test]

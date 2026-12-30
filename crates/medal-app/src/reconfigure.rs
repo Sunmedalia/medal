@@ -50,8 +50,13 @@ impl RuntimeServices {
             policy,
         } = self;
         let record_audit_entries = kind != ChangeKind::RestoreBranch;
+        let model_id = cfg
+            .projection
+            .model_override
+            .clone()
+            .unwrap_or_else(|| cfg.model.clone());
         let spec = RuntimeReconfigSpec {
-            model_id: cfg.model.clone(),
+            model_id,
             provider_id: cfg.provider.clone(),
             provider,
             compactor,
