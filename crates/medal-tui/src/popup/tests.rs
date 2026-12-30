@@ -186,7 +186,7 @@ fn help_overlay_only_styles_shortcut_header_rows_when_scrolled() {
         theme.card_title.fg
     );
     assert_eq!(
-        un_scrolled.cell((3, 2)).unwrap().style().fg,
+        un_scrolled.cell((2, 2)).unwrap().style().fg,
         theme.key_hint.fg
     );
 

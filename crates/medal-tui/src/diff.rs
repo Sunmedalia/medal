@@ -9,7 +9,7 @@ use crate::theme::ThemePalette;
 /// 超过该字节长度的修改行跳过 `similar::TextDiff::from_words`，回退至整行样式以避免 CPU `DoS`。
 const MAX_WORD_DIFF_LINE_BYTES: usize = 512;
 
-fn is_file_header_line(raw: &str) -> bool {
+pub(crate) fn is_file_header_line(raw: &str) -> bool {
     raw.starts_with("--- ")
         || raw.starts_with("---\t")
         || raw.starts_with("+++ ")
@@ -43,7 +43,7 @@ fn expand_tabs(s: &str) -> String {
     }
 }
 
-fn parse_hunk_header(header: &str) -> Option<(usize, usize, usize, usize)> {
+pub(crate) fn parse_hunk_header(header: &str) -> Option<(usize, usize, usize, usize)> {
     let rest = header.strip_prefix("@@ -")?;
     let (old_part, after_old) = rest.split_once(' ')?;
     let new_part = after_old.strip_prefix('+')?.split_whitespace().next()?;

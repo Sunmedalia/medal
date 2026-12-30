@@ -173,6 +173,7 @@ pub fn render_status_bar_preview(
 }
 
 #[expect(clippy::too_many_arguments, reason = "internal status row compositor")]
+#[allow(clippy::too_many_lines)]
 fn render_status_row(
     left_kinds: &[StatusItemKind],
     right_kinds: &[StatusItemKind],
@@ -205,7 +206,16 @@ fn render_status_row(
     }
 
     let merged = merged_row_items(&clean_left, &clean_right);
-    let model_budget = compute_row_model_budget(&merged, cfg, view, theme, is_preview, avail);
+    let model_in_right = clean_right.contains(&StatusItemKind::Model);
+    let mut model_budget = compute_row_model_budget(
+        &merged,
+        !clean_left.is_empty() && !clean_right.is_empty(),
+        cfg,
+        view,
+        theme,
+        is_preview,
+        avail,
+    );
 
     let mut left_spans: Vec<Span<'static>> = Vec::new();
     let mut left_used = 0usize;
@@ -238,6 +248,9 @@ fn render_status_row(
 
     let min_gap = if left_count > 0 { 2usize } else { 0usize };
     let right_avail = avail.saturating_sub(left_used).saturating_sub(min_gap);
+    if model_in_right && right_avail >= 4 {
+        model_budget = model_budget.min(right_avail);
+    }
 
     let mut right_spans: Vec<Span<'static>> = Vec::new();
     let mut right_used = 0usize;
@@ -256,7 +269,7 @@ fn render_status_row(
         } else {
             ITEM_SEP_W.saturating_add(block_w)
         };
-        if right_used.saturating_add(needed) > right_avail {
+        if (left_count > 0 || right_count > 0) && right_used.saturating_add(needed) > right_avail {
             continue;
         }
         if right_count > 0 {
@@ -290,6 +303,7 @@ fn render_status_row(
 
 fn compute_row_model_budget(
     kinds: &[StatusItemKind],
+    has_split_gap: bool,
     cfg: &StatusBarConfig,
     view: &StatusBarView<'_>,
     theme: &ThemePalette,
@@ -324,8 +338,13 @@ fn compute_row_model_budget(
     loop {
         let non_model_sum: usize = widths.iter().map(|(_, w)| *w).sum();
         let visible_blocks = widths.len().saturating_add(1);
-        let used_without_model = non_model_sum
-            .saturating_add(visible_blocks.saturating_sub(1).saturating_mul(ITEM_SEP_W));
+        let sep_count = visible_blocks.saturating_sub(1);
+        let sep_cols = if has_split_gap && sep_count > 0 {
+            sep_count.saturating_mul(ITEM_SEP_W).saturating_sub(1)
+        } else {
+            sep_count.saturating_mul(ITEM_SEP_W)
+        };
+        let used_without_model = non_model_sum.saturating_add(sep_cols);
         let rem = avail.saturating_sub(used_without_model);
         if rem >= desired_min {
             return DEFAULT_MODEL_MAX_WIDTH.min(rem);

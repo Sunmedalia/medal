@@ -386,6 +386,18 @@ fn items_split_cleanly_between_left_and_right_slots() {
         row[git_pos..model_pos].contains("   "),
         "expected split gap between left and right groups: {row}"
     );
+
+    // Right-only row on narrow terminal still renders truncated first item instead of vanishing blank
+    let right_only = StatusBarConfig {
+        left: Vec::new(),
+        right: vec![StatusItemKind::Model],
+        ..StatusBarConfig::default()
+    };
+    let narrow_right = &render_row_text(&right_only, &view, 12, 1, false)[0];
+    assert!(
+        !narrow_right.trim().is_empty(),
+        "right-only narrow bar must not vanish blank"
+    );
 }
 
 #[test]

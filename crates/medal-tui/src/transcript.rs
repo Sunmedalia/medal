@@ -206,7 +206,7 @@ pub fn render_banner(
     ];
     let r2_right = vec![
         Span::styled("@file", theme.key_hint),
-        Span::styled(" attach   · ", theme.dim),
+        Span::styled(" attach  · ", theme.dim),
         Span::styled("!cmd", theme.key_hint),
         Span::styled(" local shell", theme.dim),
     ];

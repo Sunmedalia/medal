@@ -2,7 +2,7 @@
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 
@@ -123,13 +123,18 @@ impl ToolInspectorOverlayState {
         };
 
         push_tab_text(&mut tab_spans, &mut cur_x, "  ".to_owned(), theme.dim);
+        let active_tab_style = if theme.use_color {
+            theme.accent.add_modifier(Modifier::UNDERLINED)
+        } else {
+            theme.selection
+        };
         let cmd_style = if self.active_tab == InspectorTab::Command {
-            theme.accent
+            active_tab_style
         } else {
             theme.dim
         };
         let out_style = if self.active_tab == InspectorTab::Output {
-            theme.accent
+            active_tab_style
         } else {
             theme.dim
         };

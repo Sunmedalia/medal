@@ -373,3 +373,97 @@ async fn discovery_targets_cover_env_keyless_and_catalog_defaults_with_protocol_
         &|_| None,
     ));
 }
+
+#[tokio::test]
+async fn apply_theme_setting_preserves_custom_overrides_blocks_project_leak_and_respects_ephemeral()
+{
+    use crate::tui_bridge::TuiCommandSink;
+    use medal_tui::ThemePreset;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        "# keep comment\n[tui]\nfullscreen = false\n[tui.theme]\npreset = \"dark\"\naccent = \"#123456\"\n",
+    )
+    .unwrap();
+
+    let catalog = ModelCatalog::builtin();
+    let auth = AuthStore::new();
+    let cli = Cli::parse_from([
+        "medal",
+        "--no-sandbox",
+        "--config",
+        cfg_path.to_str().unwrap(),
+    ]);
+    let loaded = crate::config::load_toml_file(&cfg_path).unwrap().unwrap();
+    let mut cfg = resolve_config_with_auth(
+        &cli,
+        None,
+        Some(loaded.clone()),
+        &catalog,
+        false,
+        &auth,
+        |_| None,
+    )
+    .unwrap();
+    // Simulate a runtime/project override that should NOT leak into the persisted config file
+    cfg.tui_theme.brand = Some("#abcdef".to_owned());
+
+    let wired = crate::wiring::spawn_wired_session_with_options(
+        &cfg,
+        crate::wiring::build_provider_for_interactive(&cfg)
+            .unwrap()
+            .0,
+        None,
+        None,
+        &crate::wiring::SessionWiringOptions::default(),
+    )
+    .await
+    .unwrap();
+    let mut ctrl = SessionController::with_auth_and_issues(
+        wired,
+        cfg,
+        None,
+        Some(loaded),
+        catalog,
+        auth,
+        true,
+        Vec::new(),
+    );
+    let mut sink = TuiCommandSink::new(None, "settings", false);
+
+    // Invalid preset is rejected
+    assert!(
+        ctrl.apply_and_save_setting("theme", "neon_rainbow", &mut sink)
+            .await
+            .is_err()
+    );
+
+    // Valid preset persists losslessly without leaking runtime brand override
+    let msg = ctrl
+        .apply_and_save_setting("theme", "light", &mut sink)
+        .await
+        .unwrap();
+    assert!(msg.contains("Light"), "{msg}");
+    assert_eq!(ctrl.cfg.tui_theme.preset, ThemePreset::Light);
+    let disk_raw = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(disk_raw.contains("# keep comment"), "{disk_raw}");
+    assert!(disk_raw.contains("preset = \"light\""), "{disk_raw}");
+    assert!(disk_raw.contains("accent = \"#123456\""), "{disk_raw}");
+    assert!(!disk_raw.contains("#abcdef"), "{disk_raw}");
+
+    // Ephemeral mode updates in-memory preset only and does not touch disk
+    ctrl.cfg.ephemeral = true;
+    let eph_msg = ctrl
+        .apply_and_save_setting("theme", "truecolor", &mut sink)
+        .await
+        .unwrap();
+    assert!(eph_msg.contains("--ephemeral"), "{eph_msg}");
+    assert_eq!(ctrl.cfg.tui_theme.preset, ThemePreset::Truecolor);
+    let disk_after_eph = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(
+        disk_after_eph.contains("preset = \"light\""),
+        "{disk_after_eph}"
+    );
+}

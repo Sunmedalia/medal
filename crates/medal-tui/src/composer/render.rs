@@ -333,10 +333,12 @@ impl ComposerState {
 
         let query_prefix = format!("(reverse-i-search)`{}", rs.query);
         let query_w = display_width(&query_prefix).min(inner_search_w);
+        let max_cx = row_rect.x.saturating_add(row_rect.width.saturating_sub(1));
         let cx = row_rect
             .x
             .saturating_add(2)
-            .saturating_add(u16::try_from(query_w).unwrap_or(0));
+            .saturating_add(u16::try_from(query_w).unwrap_or(0))
+            .min(max_cx);
         (cx, row_rect.y)
     }
 }

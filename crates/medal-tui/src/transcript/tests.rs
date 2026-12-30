@@ -547,4 +547,37 @@ fn tool_headers_show_diff_stats_and_quiet_summaries() {
     )[0]
     .to_string();
     assert!(err_notice.contains("✗ Failed to save"), "{err_notice}");
+
+    // Unified diff hunk containing "--- note" and "+++ count" must count all changes accurately
+    let tricky_diff = "\
+--- a/query.sql
++++ b/query.sql
+@@ -1,3 +1,3 @@
+ SELECT 1;
+--- old comment
+-SELECT 2;
++++ new marker
++SELECT 3;
+--- a/other.rs
++++ b/other.rs
+@@ -1,1 +1,2 @@
+ keep
++added_in_second
+";
+    let tricky_entry = TranscriptEntry::ToolExecution {
+        call_id: "c_tricky".to_owned(),
+        tool_name: "edit_file".to_owned(),
+        header_summary: "Edit(query.sql)".to_owned(),
+        input: Some(json!({"path": "query.sql"})),
+        output_preview: String::new(),
+        full_output: Some(tricky_diff.to_owned()),
+        spill_path: None,
+        original_output_bytes: None,
+        loaded_spill_output: None,
+        is_error: false,
+        duration_ms: 40,
+    };
+    let tricky_header = render_entry_compact(&tricky_entry, 80, &theme, false)[0].to_string();
+    assert!(tricky_header.contains("+3"), "{tricky_header}");
+    assert!(tricky_header.contains("-2"), "{tricky_header}");
 }

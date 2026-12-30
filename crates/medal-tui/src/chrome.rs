@@ -27,17 +27,22 @@ pub fn render_hairline_rule(
         return;
     }
 
+    let has_left = left.is_some_and(|(raw, _)| !raw.trim().is_empty());
     let mut right_seg: Option<(String, Style, usize)> = None;
     if let Some((raw, st)) = right {
         let trimmed = raw.trim();
-        if !trimmed.is_empty() && total_w > 12 {
-            let max_right = (total_w / 2).min(total_w.saturating_sub(6));
-            let clipped = truncate_str_to_width(trimmed, max_right);
-            if !clipped.is_empty() {
-                let text = format!(" {clipped} ");
-                let w = display_width(&text);
-                if w + 4 <= total_w {
-                    right_seg = Some((text, st, w));
+        let min_left_reserve = if has_left { 10usize } else { 0usize };
+        if !trimmed.is_empty() && total_w > min_left_reserve.saturating_add(6) {
+            let max_right =
+                (total_w / 2).min(total_w.saturating_sub(min_left_reserve.saturating_add(5)));
+            if max_right >= 2 {
+                let clipped = truncate_str_to_width(trimmed, max_right);
+                if !clipped.is_empty() {
+                    let text = format!(" {clipped} ");
+                    let w = display_width(&text);
+                    if w + 4 + min_left_reserve <= total_w {
+                        right_seg = Some((text, st, w));
+                    }
                 }
             }
         }
@@ -118,8 +123,12 @@ pub fn render_box_bottom_hints(
     }
     let y = area.y.saturating_add(area.height.saturating_sub(1));
     let box_w = usize::from(area.width);
-    let avail = box_w.saturating_sub(4);
-    let hint_spans = render_key_hint_spans(hints, theme, avail);
+    // 预留左侧 "──"(2) + 右侧至少 "─"(1) 以及尾部留白(1)
+    let avail = box_w.saturating_sub(5);
+    let mut hint_spans = render_key_hint_spans(hints, theme, avail);
+    if !hint_spans.is_empty() && hint_spans.last().is_some_and(|s| s.content.as_ref() != " ") {
+        hint_spans.push(Span::styled(" ", theme.dim));
+    }
     let used: usize = hint_spans
         .iter()
         .map(|s| display_width(s.content.as_ref()))
@@ -201,4 +210,70 @@ pub fn render_key_hint_spans(
         spans.push(Span::styled(" ", theme.dim));
     }
     spans
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row_str(buf: &Buffer, y: u16, w: u16) -> String {
+        let mut out = String::new();
+        let mut x = 0u16;
+        while x < w {
+            let sym = buf.cell((x, y)).map_or(" ", ratatui::buffer::Cell::symbol);
+            out.push_str(sym);
+            let step = u16::try_from(display_width(sym).max(1)).unwrap_or(1);
+            x = x.saturating_add(step);
+        }
+        out
+    }
+
+    #[test]
+    fn hairline_rule_preserves_left_title_on_narrow_widths_and_cjk() {
+        let theme = ThemePalette::resolve_auto(false, true);
+        for w in [0u16, 1, 5, 12, 16, 20, 40] {
+            let area = Rect::new(0, 0, w, 1);
+            let mut buf = Buffer::empty(area);
+            render_hairline_rule(
+                area,
+                &mut buf,
+                theme.rule,
+                Some(("Settings", theme.brand)),
+                Some(("~/.medal/config.toml", theme.dim)),
+            );
+            if w >= 12 {
+                let row = row_str(&buf, 0, w);
+                assert!(row.contains("Set"), "left title dropped at w={w}: {row:?}");
+            }
+        }
+        let area = Rect::new(0, 0, 24, 1);
+        let mut buf = Buffer::empty(area);
+        render_hairline_rule(
+            area,
+            &mut buf,
+            theme.rule,
+            Some(("中文标题", theme.brand)),
+            Some(("1/5", theme.dim)),
+        );
+        let cjk_row = row_str(&buf, 0, 24);
+        assert!(cjk_row.contains("中文标题"), "{cjk_row:?}");
+        assert!(cjk_row.contains("1/5"), "{cjk_row:?}");
+    }
+
+    #[test]
+    fn bottom_hints_always_keep_trailing_space_before_rule() {
+        let theme = ThemePalette::resolve_auto(false, true);
+        let hints = &[("↑/↓", "move"), ("Enter", "apply"), ("Esc", "close")];
+        for w in 12..=50 {
+            let area = Rect::new(0, 0, w, 2);
+            let mut buf = Buffer::empty(area);
+            render_box_bottom_hints(area, &mut buf, hints, theme.rule, &theme);
+            let row = row_str(&buf, 1, w);
+            assert!(row.starts_with("──"), "w={w}: {row:?}");
+            assert!(
+                !row.contains("move─") && !row.contains("apply─") && !row.contains("close─"),
+                "missing space before rule at w={w}: {row:?}"
+            );
+        }
+    }
 }

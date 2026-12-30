@@ -293,27 +293,45 @@ fn format_cmd_truncation_badge(entry: &TranscriptEntry, tool_name: &str) -> Opti
     }
 }
 
-/// 快速统计 Unified Diff 输出中的新增/删除行数（跳过 `+++`/`---` 文件头），供工具卡片标题栏展示 `+N -M`。
+/// 快速统计 Unified Diff 输出中的新增/删除行数（按 hunk 计数器精准区分正文中的 `---`/`+++` 行与文件头），供工具卡片标题栏展示 `+N -M`。
 pub(super) fn count_unified_diff_stats(text: &str) -> Option<(usize, usize)> {
+    use crate::diff::{is_file_header_line, parse_hunk_header};
+
     let mut added = 0usize;
     let mut removed = 0usize;
-    let mut saw_hunk = false;
+    let mut in_hunk = false;
+    let mut old_rem = 0usize;
+    let mut new_rem = 0usize;
+
     for line in text.lines() {
-        if line.starts_with("@@ ") {
-            saw_hunk = true;
+        if line.starts_with("diff --git") {
+            in_hunk = false;
+            old_rem = 0;
+            new_rem = 0;
             continue;
         }
-        if !saw_hunk {
+        if let Some((_, o_cnt, _, n_cnt)) = parse_hunk_header(line) {
+            in_hunk = true;
+            old_rem = o_cnt;
+            new_rem = n_cnt;
             continue;
         }
-        if line.starts_with("+++ ") || line.starts_with("--- ") || line.starts_with("diff --git") {
-            saw_hunk = false;
+        if !in_hunk {
             continue;
         }
-        if line.starts_with('+') {
+        if old_rem == 0 && new_rem == 0 && is_file_header_line(line) {
+            in_hunk = false;
+            continue;
+        }
+        if line.starts_with('+') && (new_rem > 0 || !is_file_header_line(line)) {
             added = added.saturating_add(1);
-        } else if line.starts_with('-') {
+            new_rem = new_rem.saturating_sub(1);
+        } else if line.starts_with('-') && (old_rem > 0 || !is_file_header_line(line)) {
             removed = removed.saturating_add(1);
+            old_rem = old_rem.saturating_sub(1);
+        } else if line.starts_with(' ') {
+            old_rem = old_rem.saturating_sub(1);
+            new_rem = new_rem.saturating_sub(1);
         }
     }
     if added > 0 || removed > 0 {

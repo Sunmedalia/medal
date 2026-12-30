@@ -412,4 +412,35 @@ fn borderless_compact_fallback_and_narrow_copy_notice_work() {
         .map(|x| buf2.cell((x, 0)).unwrap().symbol())
         .collect();
     assert!(top_row.contains("✓"), "{top_row:?}");
+
+    // Oversized reverse-i-search query clamps hardware cursor strictly inside area width
+    comp.set_history(vec!["echo very long command".to_owned()]);
+    comp.start_reverse_search();
+    for ch in "very_long_search_query_exceeding_width".chars() {
+        comp.handle_reverse_search_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    let area3 = Rect::new(0, 0, 20, 4);
+    let mut buf3 = Buffer::empty(area3);
+    let cur3 = comp.render(
+        area3,
+        &mut buf3,
+        &theme,
+        ComposerRenderCtx {
+            busy: false,
+            provider_ready: true,
+            policy_mode: PolicyMode::Standard,
+            inline_hint: None,
+            copy_notice: None,
+            scroll_below: None,
+        },
+    );
+    let (cx, cy) = cur3.expect("reverse search cursor");
+    assert!(
+        cx < area3.x + area3.width,
+        "cursor x={cx} overflowed {area3:?}"
+    );
+    assert!(
+        cy < area3.y + area3.height,
+        "cursor y={cy} overflowed {area3:?}"
+    );
 }

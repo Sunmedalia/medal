@@ -320,9 +320,9 @@ impl QuickSelectOverlayState {
                 .saturating_add(u16::try_from(row).unwrap_or(0));
             let Some(item) = self.items.get(idx) else {
                 Line::from(vec![
-                    Span::styled("  ", theme.border_focus),
+                    Span::raw("  "),
                     Span::raw(" ".repeat(inner_w)),
-                    Span::styled("  ", theme.border_focus),
+                    Span::raw("  "),
                 ])
                 .render(Rect::new(area.x, y, area.width, 1), buf);
                 continue;
@@ -430,7 +430,7 @@ fn render_effort_quick_select_row(
     }
     left_spans.push(Span::styled(format!(" {}", item.label), lbl_st));
 
-    let left_budget = (inner_w / 2).max(12);
+    let left_budget = (inner_w / 2).max(16).min(inner_w);
     let left_line = truncate_line_to_width(
         &Line::from(left_spans),
         u16::try_from(left_budget).unwrap_or(u16::MAX),
@@ -452,13 +452,13 @@ fn render_effort_quick_select_row(
         theme.dim
     };
 
-    let mut spans = vec![Span::styled("  ", theme.border_focus)];
+    let mut spans = vec![Span::raw("  ")];
     spans.extend(left_line.spans);
     if pad > 0 {
         spans.push(Span::styled(" ".repeat(pad), row_st));
     }
     spans.push(Span::styled(desc, desc_st));
-    spans.push(Span::styled("  ", theme.border_focus));
+    spans.push(Span::raw("  "));
     Line::from(spans).render(row_rect, buf);
 }
 
@@ -519,10 +519,10 @@ pub fn render_picker_box_with_empty<T>(
         let msg = truncate_str_to_width(empty_message, inner_w);
         let pad = inner_w.saturating_sub(display_width(&msg));
         Line::from(vec![
-            Span::styled("  ", theme.border_focus),
+            Span::raw("  "),
             Span::styled(msg, theme.dim),
             Span::raw(" ".repeat(pad)),
-            Span::styled("  ", theme.border_focus),
+            Span::raw("  "),
         ])
         .render(
             Rect::new(area.x, area.y.saturating_add(2), area.width, 1),
@@ -539,9 +539,9 @@ pub fn render_picker_box_with_empty<T>(
         let Some((orig_idx, _)) = picker.filtered.get(effective_scroll + row) else {
             if !(picker.filtered.is_empty() && row == 0) {
                 Line::from(vec![
-                    Span::styled("  ", theme.border_focus),
+                    Span::raw("  "),
                     Span::raw(" ".repeat(inner_w)),
-                    Span::styled("  ", theme.border_focus),
+                    Span::raw("  "),
                 ])
                 .render(Rect::new(area.x, y, area.width, 1), buf);
             }

@@ -156,7 +156,14 @@ pub(super) fn render_code_fence_header(
     max_width: u16,
     theme: &ThemePalette,
 ) -> Line<'static> {
-    let frame_w = usize::from(max_width.clamp(8, MAX_CODE_FRAME_WIDTH)).saturating_sub(indent);
+    let capped = max_width.clamp(8, MAX_CODE_FRAME_WIDTH);
+    let frame_w = usize::from(capped).saturating_sub(indent);
+    if frame_w == 0 {
+        return crate::wrap::truncate_line_to_width(
+            &Line::from(Span::raw(" ".repeat(indent))),
+            capped,
+        );
+    }
     let name = if lang.is_empty() { "code" } else { lang };
     let count_tag = line_count.map_or_else(String::new, |n| {
         if n == 1 {
@@ -193,7 +200,7 @@ pub(super) fn render_code_fence_header(
     if fill_len > 0 {
         spans.push(Span::styled("─".repeat(fill_len), theme.code_fence));
     }
-    Line::from(spans)
+    crate::wrap::truncate_line_to_width(&Line::from(spans), capped)
 }
 
 pub(super) fn render_code_fence_body_line(

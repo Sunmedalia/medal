@@ -752,3 +752,77 @@ fn cycle_choice<'a>(choices: &[&'a str], current: &str, forward: bool) -> &'a st
     };
     choices[next]
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_snapshot(theme_preset: ThemePreset) -> SettingsSnapshot {
+        SettingsSnapshot {
+            model_id: "claude-sonnet-5-6".to_owned(),
+            effort: "high".to_owned(),
+            policy_mode: PolicyMode::Standard,
+            cache_ttl: CacheTtl::Standard,
+            sandbox_enabled: true,
+            sandbox_locked: false,
+            read_only: false,
+            load_project_memory: true,
+            show_live_thinking: false,
+            max_tokens: 16_384,
+            max_turn_steps: 32,
+            base_url: None,
+            has_project_config: false,
+            trust_project_config: false,
+            fullscreen: false,
+            mouse_scroll: true,
+            markdown_line_numbers: true,
+            theme_preset,
+            config_path: "~/.medal/config.toml".to_owned(),
+            api_key_summary: "auth.json".to_owned(),
+        }
+    }
+
+    #[test]
+    fn settings_overlay_cycles_theme_preset_forward_and_backward() {
+        let mut st = SettingsOverlayState::new(sample_snapshot(ThemePreset::Auto));
+        let theme_idx = st
+            .rows()
+            .iter()
+            .position(|r| matches!(r, SettingItemKind::ThemePreset))
+            .expect("theme row present");
+        st.selected = theme_idx;
+
+        let (_, fwd) = st.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(
+            fwd,
+            vec![TuiAction::UpdateSetting {
+                key: "theme".to_owned(),
+                value: "dark".to_owned(),
+            }]
+        );
+
+        let (_, back) = st.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        assert_eq!(
+            back,
+            vec![TuiAction::UpdateSetting {
+                key: "theme".to_owned(),
+                value: "truecolor".to_owned(),
+            }]
+        );
+
+        st.update_snapshot(sample_snapshot(ThemePreset::Light), None);
+        let area = Rect::new(0, 0, 72, 14);
+        let mut buf = Buffer::empty(area);
+        st.render(area, &mut buf, &ThemePalette::resolve_auto(true, true));
+        let rendered: String = (0..14)
+            .map(|y| {
+                (0..72)
+                    .map(|x| buf.cell((x, y)).unwrap().symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("Color Theme"), "{rendered}");
+        assert!(rendered.contains("Light"), "{rendered}");
+    }
+}

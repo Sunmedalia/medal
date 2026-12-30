@@ -218,21 +218,7 @@ impl SessionController {
                 let (count, _) = self.reload_memory().await;
                 format!("Saved load_project_memory = {enabled} ({count} file(s))")
             }
-            "theme" => {
-                let preset = medal_tui::ThemePreset::parse(trimmed).ok_or_else(|| {
-                    CliError::Parse(format!(
-                        "unknown theme preset '{trimmed}'; expected auto, dark, light, high_contrast, or truecolor"
-                    ))
-                })?;
-                let mut next_theme = self.cfg.tui_theme.clone();
-                next_theme.preset = preset;
-                let tui_entry = glob.tui.get_or_insert_with(Default::default);
-                tui_entry.theme = Some(next_theme.clone());
-                self.save_setting("tui", Some("theme"), &glob)?;
-                self.cfg.tui.theme = next_theme.clone();
-                self.cfg.tui_theme = next_theme;
-                format!("Saved tui.theme.preset = {}", preset.label())
-            }
+            "theme" => return self.apply_theme_setting(trimmed, &mut glob),
             "fullscreen" | "mouse_scroll" | "markdown_line_numbers" => {
                 return self.apply_tui_setting(key, trimmed, &mut glob);
             }
@@ -243,6 +229,33 @@ impl SessionController {
             }
         };
         Ok(msg)
+    }
+
+    fn apply_theme_setting(
+        &mut self,
+        trimmed: &str,
+        glob: &mut FileConfig,
+    ) -> Result<String, CliError> {
+        let preset = medal_tui::ThemePreset::parse(trimmed).ok_or_else(|| {
+            CliError::Parse(format!(
+                "unknown theme preset '{trimmed}'; expected auto, dark, light, high_contrast, or truecolor"
+            ))
+        })?;
+        if self.cfg.ephemeral {
+            self.cfg.tui.theme.preset = preset;
+            self.cfg.tui_theme.preset = preset;
+            return Ok(format!(
+                "Switched theme to {} (--ephemeral: config.toml unchanged)",
+                preset.label()
+            ));
+        }
+        let tui_entry = glob.tui.get_or_insert_with(Default::default);
+        let theme_entry = tui_entry.theme.get_or_insert_with(Default::default);
+        theme_entry.preset = preset;
+        self.save_setting("tui", Some("theme"), glob)?;
+        self.cfg.tui.theme.preset = preset;
+        self.cfg.tui_theme.preset = preset;
+        Ok(format!("Saved tui.theme.preset = {}", preset.label()))
     }
 
     fn apply_tui_setting(

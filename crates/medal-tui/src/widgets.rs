@@ -81,10 +81,13 @@ pub fn render_inline_viewport(
     let mut remaining_h = area.height.saturating_sub(footer_h);
     let mut y = area.y;
 
-    let status_h = u16::from(remaining_h > 0 && has_status_strip(state));
-    let queue_h = u16::from(remaining_h > status_h && !state.follow_up_queue.is_empty());
-    let todo_h =
-        u16::from(remaining_h > status_h.saturating_add(queue_h) && has_active_todos(state));
+    // 至少保留 1 行给活跃输入区或模态浮窗，避免极矮终端被辅助状态条挤占至 0 行
+    let status_h = u16::from(remaining_h > 1 && has_status_strip(state));
+    let queue_h =
+        u16::from(remaining_h > status_h.saturating_add(1) && !state.follow_up_queue.is_empty());
+    let todo_h = u16::from(
+        remaining_h > status_h.saturating_add(queue_h).saturating_add(1) && has_active_todos(state),
+    );
 
     let max_body_h = screen_height.saturating_sub(footer_h).max(2);
     let (active_h, comp_h, comp_max) = if let Some(overlay) = &state.overlay {
@@ -847,5 +850,70 @@ mod tests {
         assert!(text.iter().any(|l| l.contains("echo done")), "{text:?}");
         assert!(text.iter().any(|l| l.contains("l1")), "{text:?}");
         assert!(text.iter().any(|l| l.contains("l5")), "{text:?}");
+    }
+
+    #[test]
+    fn queue_strip_renders_and_short_viewport_always_preserves_composer() {
+        let cfg = TuiConfig {
+            version: "0.0.4".to_owned(),
+            workspace_name: "medal".to_owned(),
+            workspace_path: "/tmp/medal".to_owned(),
+            sandbox_enabled: true,
+            read_only: false,
+            use_color: true,
+            initial_fullscreen: false,
+            mouse_scroll: true,
+            markdown_line_numbers: true,
+            status_bar: StatusBarConfig::default(),
+            memory_count: 0,
+            builtin_command_count: 32,
+            custom_command_count: 0,
+        };
+        let session = TuiSessionInfo {
+            session_id: SessionId::new(),
+            model_id: "claude-sonnet-5-6".to_owned(),
+            provider_id: "anthropic".to_owned(),
+            provider_ready: true,
+            api_key_status: "auth.json".to_owned(),
+            protocol: WireProtocol::AnthropicMessages,
+            thinking: ThinkingMode::Disabled,
+            effort: None,
+            policy_mode: PolicyMode::Standard,
+            context_utilization_percent: 20,
+            context_estimated_tokens: 40_000,
+            context_window: 200_000,
+            cumulative_usage: TokenUsage::default(),
+            estimated_cost_usd: None,
+            pricing: None,
+            git_branch: None,
+        };
+        let mut st = TuiState::new(cfg, session, Vec::new(), Vec::new(), 80);
+        st.turn_pending = true;
+        st.todos.push(medal_protocol::TodoItem {
+            id: "1".to_owned(),
+            content: "Audit layout".to_owned(),
+            status: TodoStatus::InProgress,
+        });
+        st.follow_up_queue
+            .push_back("next \x1b[31mtask\x1b[0m\nsecond line".to_owned());
+        st.follow_up_queue.push_back("another task".to_owned());
+
+        let q_area = Rect::new(0, 0, 50, 1);
+        let mut q_buf = Buffer::empty(q_area);
+        render_queue_strip(&st, q_area, &mut q_buf);
+        let q_row: String = (0..50)
+            .map(|x| q_buf.cell((x, 0)).unwrap().symbol())
+            .collect();
+        assert!(q_row.contains("Queued (2):"), "{q_row}");
+        assert!(!q_row.contains('\x1b'), "{q_row:?}");
+
+        // Even at height 4 with footer + todo + status + queue all active, composer still renders and gets cursor
+        let tiny_area = Rect::new(0, 0, 48, 4);
+        let mut tiny_buf = Buffer::empty(tiny_area);
+        let cur = render_inline_viewport(&st, tiny_area, 4, &mut tiny_buf);
+        assert!(
+            cur.is_some(),
+            "composer must not be starved on short viewport"
+        );
     }
 }

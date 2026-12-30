@@ -455,7 +455,7 @@ impl ThemePalette {
             code_comment: dim.add_modifier(Modifier::ITALIC),
             code_number: rgb(255, 158, 100),
             code_type: rgb(42, 195, 222),
-            code_gutter: rule,
+            code_gutter: dim,
             code_fn: blue.add_modifier(Modifier::BOLD),
             code_attr: amber,
             quote: rgb(169, 177, 214).add_modifier(Modifier::ITALIC),
@@ -486,6 +486,7 @@ impl ThemePalette {
             border_focus: rgb(125, 207, 255),
             shell_accent: amber.add_modifier(Modifier::BOLD),
             selection: Style::default()
+                .fg(Color::Rgb(236, 240, 248))
                 .bg(Color::Rgb(42, 48, 60))
                 .add_modifier(Modifier::BOLD),
             match_highlight: amber
@@ -562,7 +563,7 @@ impl ThemePalette {
             code_comment: dim.add_modifier(Modifier::ITALIC),
             code_number: ochre,
             code_type: teal,
-            code_gutter: rule,
+            code_gutter: dim,
             code_fn: indigo,
             code_attr: ochre,
             quote: dim.add_modifier(Modifier::ITALIC),
@@ -595,6 +596,7 @@ impl ThemePalette {
             border_focus: rgb(37, 99, 235),
             shell_accent: ochre.add_modifier(Modifier::BOLD),
             selection: Style::default()
+                .fg(Color::Rgb(24, 30, 42))
                 .bg(Color::Rgb(228, 235, 248))
                 .add_modifier(Modifier::BOLD),
             match_highlight: ochre

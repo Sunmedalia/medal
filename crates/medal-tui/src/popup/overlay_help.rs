@@ -102,7 +102,10 @@ pub fn render_help_overlay(
                 );
             }
             Some(HelpRow::Shortcuts(pairs)) => {
-                let spans = render_key_hint_spans(pairs, theme, inner_w);
+                let mut spans = render_key_hint_spans(pairs, theme, inner_w.saturating_add(1));
+                if spans.first().is_some_and(|s| s.content.as_ref() == " ") {
+                    spans.remove(0);
+                }
                 render_box_row(row_rect, buf, theme.rule, spans);
             }
             Some(HelpRow::Command { name, summary }) => {
