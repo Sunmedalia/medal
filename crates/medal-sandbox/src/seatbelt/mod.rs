@@ -1,0 +1,530 @@
+//! macOS 原生 Seatbelt（`/usr/bin/sandbox-exec`）OS 级最小权限安全沙箱实现。
+//!
+//! 采用 `(deny default)` 最小授权 SBPL 白名单基线：
+//! - 仅放行常规开发者工具链必需的 `process-exec`、`process-fork`、`sysctl-read`、
+//!   沙箱内进程信号（`(target same-sandbox)`）、受控最小 `mach-lookup` 与受限文件读写；
+//! - 默认彻底封堵 `appleevent-send`（`osascript`）、`user-preference-write`（`defaults write`）、
+//!   高危 Mach 服务（剪贴板 `com.apple.pasteboard*`、`LaunchServices`、`cfprefsd`）及跨进程信号；
+//! - 对 `.git`（含 APFS 大小写不敏感变体 `.GIT`/`HOOKS`/`CONFIG` 与 worktree `.git` 文件）与
+//!   敏感凭据路径强制只读/拒读，对非 UTF-8 路径 fail-closed 报错拒绝执行。
+
+mod profile;
+#[cfg(test)]
+mod tests;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use medal_core::{
+    CommandOutput, CommandSpec, ExecutionSandbox, PathAccess, ProcessIoOptions, SandboxError,
+};
+use tokio_util::sync::CancellationToken;
+
+use crate::env::{
+    PROTECTED_GIT_SUBPATH_RELS, SandboxEnvPolicy, canonicalize_or_parent,
+    default_denied_read_paths, expand_protected_path, is_symlink, resolve_git_worktree_info,
+};
+use crate::path_guard::WorkspacePathGuard;
+use crate::process::ResourceLimits;
+
+use profile::ensure_utf8_path;
+
+pub use profile::{
+    build_seatbelt_profile, build_seatbelt_profile_full, build_seatbelt_profile_with_options,
+    try_build_seatbelt_profile,
+};
+
+/// macOS 内置 Seatbelt 执行器路径。
+pub const SEATBELT_BINARY_PATH: &str = "/usr/bin/sandbox-exec";
+
+/// 对 macOS Seatbelt (`/usr/bin/sandbox-exec`) 执行运行态冒烟探测后的健康状态。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SeatbeltHealth {
+    /// `/usr/bin/sandbox-exec` 存在且实测可正常施加 SBPL 策略并执行子进程。
+    Ready {
+        /// Seatbelt 二进制路径（`/usr/bin/sandbox-exec`）。
+        binary: PathBuf,
+    },
+    /// `/usr/bin/sandbox-exec` 缺失。
+    Missing,
+    /// 处于嵌套沙箱或内核拒绝施加 Seatbelt 策略（常见于 `sandbox_apply: Operation not permitted`）。
+    NestedOrRestricted {
+        /// Seatbelt 二进制路径。
+        binary: PathBuf,
+        /// 探测子进程返回的错误输出。
+        stderr: String,
+    },
+    /// 探测执行失败或当前非 macOS 平台。
+    ExecutionFailed {
+        /// 失败原因详情。
+        detail: String,
+    },
+}
+
+/// [`SeatbeltSandbox`] 的可定制策略参数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct SeatbeltConfig {
+    /// 是否将工作区以 OS 级只读模式保护（对应 `--sandbox read-only`，禁止一切工作区写入）。
+    pub read_only_workspace: bool,
+    /// 除工作区与 `/dev/null` 外允许写入的额外目录（默认包含 `/tmp` 等系统临时目录）。
+    pub extra_writable_paths: Vec<PathBuf>,
+    /// 工作区外允许工具只读访问的额外根目录（如会话工具截断输出落盘目录 `spill_dir`）。
+    pub extra_read_only_paths: Vec<PathBuf>,
+    /// 工作区内部强制保持只读的子路径（默认保护 `.git` 目录防止子进程篡改 Git 元数据或 hooks）。
+    pub protected_read_only_subpaths: Vec<PathBuf>,
+    /// 禁止重命名/删除/重建/篡改内容的字面量路径（例如开启 `allow_git_write` 时锁定 `.git`）。
+    pub protected_no_unlink_paths: Vec<PathBuf>,
+    /// 拒绝子进程读取与写入的宿主机敏感路径（如 `~/.ssh`、`~/.aws`、`~/.medal/auth.json`）。
+    pub denied_read_paths: Vec<PathBuf>,
+    /// 是否自动附加默认敏感凭据目录拒读清单（默认 `true`）。
+    pub deny_default_secret_reads: bool,
+    /// 在阻断外网（`allow_network == false`）时是否允许访问本地回环地址 `localhost:*`（默认 `false`）。
+    pub allow_loopback: bool,
+    /// 子进程环境变量脱敏策略（默认移除常见 API Key 与凭据环境变量）。
+    pub env_policy: SandboxEnvPolicy,
+    /// 子进程资源限额配置（Unix 上通过零 `unsafe` 的 POSIX `ulimit` 包装施加）。
+    pub resource_limits: ResourceLimits,
+    /// 若设置为 `Some(bool)`，将强制覆盖单次命令请求的网络开关。
+    pub allow_network_override: Option<bool>,
+}
+
+impl Default for SeatbeltConfig {
+    fn default() -> Self {
+        let mut paths = vec![PathBuf::from("/tmp"), PathBuf::from("/private/tmp")];
+        let env_tmp = std::env::temp_dir();
+        if let Ok(canon) = std::fs::canonicalize(&env_tmp) {
+            if !paths.contains(&canon) {
+                paths.push(canon);
+            }
+        } else if !paths.contains(&env_tmp) {
+            paths.push(env_tmp);
+        }
+        Self {
+            read_only_workspace: false,
+            extra_writable_paths: paths,
+            extra_read_only_paths: Vec::new(),
+            protected_read_only_subpaths: vec![PathBuf::from(".git")],
+            protected_no_unlink_paths: Vec::new(),
+            denied_read_paths: Vec::new(),
+            deny_default_secret_reads: true,
+            allow_loopback: false,
+            env_policy: SandboxEnvPolicy::default(),
+            resource_limits: ResourceLimits::default(),
+            allow_network_override: None,
+        }
+    }
+}
+
+/// 基于 macOS Seatbelt 的进程沙箱（非 macOS 平台调用 `exec` 将明确返回 `Unsupported`）。
+#[derive(Debug, Clone)]
+pub struct SeatbeltSandbox {
+    guard: WorkspacePathGuard,
+    config: SeatbeltConfig,
+}
+
+impl SeatbeltSandbox {
+    /// 构造绑定到指定工作区与配置的 [`SeatbeltSandbox`]（遇非 UTF-8 路径 fail-closed 报错）。
+    #[allow(clippy::too_many_lines)]
+    pub fn new(
+        workspace_root: impl AsRef<Path>,
+        mut config: SeatbeltConfig,
+    ) -> Result<Self, SandboxError> {
+        let guard = WorkspacePathGuard::new(workspace_root)?
+            .with_read_only_roots(config.extra_read_only_paths.clone());
+        let canon_ws = guard.canonical_root().to_path_buf();
+        ensure_utf8_path(&canon_ws)?;
+
+        // 只读工作区模式下不默认开放宿主机 /tmp / /private/tmp / $TMPDIR 写入；
+        // 可写模式下规范化并去重 extra_writable_paths（消除 /tmp 与 /private/tmp 重复条目）。
+        config.extra_writable_paths = if config.read_only_workspace {
+            Vec::new()
+        } else {
+            let mut deduped = Vec::new();
+            for p in config.extra_writable_paths {
+                let resolved = canonicalize_or_parent(&p);
+                if !deduped.contains(&resolved) {
+                    deduped.push(resolved);
+                }
+            }
+            deduped
+        };
+
+        let dot_git = canon_ws.join(".git");
+        let dot_git_is_symlink = is_symlink(&dot_git);
+
+        let mut expanded_no_unlink = Vec::new();
+        for p in config.protected_no_unlink_paths {
+            for path in expand_protected_path(&canon_ws, p) {
+                if !expanded_no_unlink.contains(&path) {
+                    expanded_no_unlink.push(path);
+                }
+            }
+        }
+
+        let mut expanded_subpaths = Vec::new();
+        for p in config.protected_read_only_subpaths {
+            let expanded = expand_protected_path(&canon_ws, p);
+            if expanded.len() > 1 && !expanded_no_unlink.contains(&expanded[0]) {
+                // 存在符号链接（如 .git/hooks -> target）：同时锁定未解引用路径防 unlink/重建绕过
+                expanded_no_unlink.push(expanded[0].clone());
+            }
+            for path in expanded {
+                if !expanded_subpaths.contains(&path) {
+                    expanded_subpaths.push(path);
+                }
+            }
+        }
+
+        let whole_git_protected =
+            dot_git_is_symlink || expanded_subpaths.iter().any(|p| p == &dot_git);
+        let partial_git_protected = !dot_git_is_symlink
+            && expanded_subpaths
+                .iter()
+                .any(|p| p.starts_with(&dot_git) && p != &dot_git);
+
+        // 若 `.git` 本身是符号链接，一律 fail-closed：同时保护未解引用 `.git` 及其解析目标，
+        // 并禁止 unlink/重建/改写，忽略局部放宽（allow_git_write）。
+        if dot_git_is_symlink {
+            for path in expand_protected_path(&canon_ws, PathBuf::from(".git")) {
+                if !expanded_subpaths.contains(&path) {
+                    expanded_subpaths.push(path.clone());
+                }
+                if !expanded_no_unlink.contains(&path) {
+                    expanded_no_unlink.push(path);
+                }
+            }
+        }
+
+        config.protected_read_only_subpaths = expanded_subpaths;
+        config.protected_no_unlink_paths = expanded_no_unlink;
+
+        // 处理 Git worktree / submodule 的 `.git` 文件：
+        // 1. 始终加入只读与禁止写入/删除保护（含未解引用路径与规范路径，阻断原地改写 `gitdir:`）；
+        // 2. 保护指向的真实 `gitdir` 与 `commondir`。
+        if let Some(wt) = resolve_git_worktree_info(&canon_ws) {
+            for dot_git_variant in [dot_git.clone(), wt.dot_git_file] {
+                if !config
+                    .protected_read_only_subpaths
+                    .contains(&dot_git_variant)
+                {
+                    config
+                        .protected_read_only_subpaths
+                        .push(dot_git_variant.clone());
+                }
+                if !config.protected_no_unlink_paths.contains(&dot_git_variant) {
+                    config.protected_no_unlink_paths.push(dot_git_variant);
+                }
+            }
+            for git_target in std::iter::once(wt.gitdir).chain(wt.commondir) {
+                if whole_git_protected || !partial_git_protected {
+                    if !config.protected_read_only_subpaths.contains(&git_target) {
+                        config.protected_read_only_subpaths.push(git_target);
+                    }
+                } else {
+                    if !config.protected_no_unlink_paths.contains(&git_target) {
+                        config.protected_no_unlink_paths.push(git_target.clone());
+                    }
+                    for rel in PROTECTED_GIT_SUBPATH_RELS {
+                        let expanded = expand_protected_path(&canon_ws, git_target.join(rel));
+                        if expanded.len() > 1
+                            && !config.protected_no_unlink_paths.contains(&expanded[0])
+                        {
+                            config.protected_no_unlink_paths.push(expanded[0].clone());
+                        }
+                        for sub in expanded {
+                            if !config.protected_read_only_subpaths.contains(&sub) {
+                                config.protected_read_only_subpaths.push(sub);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 额外只读根目录（如位于系统临时目录下的 spill_dir）同步加入 OS 级只读保护，
+        // 覆盖 extra_writable_paths 中的父级临时目录写权限。
+        for ro_root in guard.extra_read_only_roots() {
+            if !config.protected_read_only_subpaths.contains(ro_root) {
+                config.protected_read_only_subpaths.push(ro_root.clone());
+            }
+        }
+
+        // 合并默认与自定义的敏感凭据拒读路径，并排除与工作区重叠的条目避免自锁。
+        let mut denied_reads = Vec::new();
+        let extra_denied = std::mem::take(&mut config.denied_read_paths);
+        let default_denied = if config.deny_default_secret_reads {
+            default_denied_read_paths(&canon_ws)
+        } else {
+            Vec::new()
+        };
+        for raw in default_denied.into_iter().chain(extra_denied) {
+            let resolved = canonicalize_or_parent(&raw);
+            if resolved.starts_with(&canon_ws) || canon_ws.starts_with(&resolved) {
+                continue;
+            }
+            if !denied_reads.contains(&resolved) {
+                denied_reads.push(resolved);
+            }
+        }
+        config.denied_read_paths = denied_reads;
+
+        // 构造期立即校验所有将进入 SBPL 的路径均为合法 UTF-8，确保 fail-closed
+        for path in config
+            .extra_writable_paths
+            .iter()
+            .chain(config.protected_read_only_subpaths.iter())
+            .chain(config.protected_no_unlink_paths.iter())
+            .chain(config.denied_read_paths.iter())
+        {
+            ensure_utf8_path(path)?;
+        }
+
+        Ok(Self { guard, config })
+    }
+
+    /// 返回绑定到当前沙箱的配置只读引用。
+    pub const fn config(&self) -> &SeatbeltConfig {
+        &self.config
+    }
+}
+
+/// 在当前 macOS 宿主上执行真实的 `/usr/bin/sandbox-exec` 冒烟探测（供 `medal doctor` 调用），
+/// 可准确识别二进制缺失、嵌套沙箱受限（`Operation not permitted`）与其他执行失败。
+pub fn probe_seatbelt_health(workspace_root: &Path) -> SeatbeltHealth {
+    #[cfg(target_os = "macos")]
+    {
+        let binary = PathBuf::from(SEATBELT_BINARY_PATH);
+        if !binary.is_file() {
+            return SeatbeltHealth::Missing;
+        }
+        let resolved_ws = canonicalize_or_parent(workspace_root);
+        let profile = match try_build_seatbelt_profile(
+            &resolved_ws,
+            &[],
+            &[],
+            &[],
+            &[],
+            false,
+            false,
+            true,
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                return SeatbeltHealth::ExecutionFailed {
+                    detail: format!("failed to build Seatbelt probe profile: {err}"),
+                };
+            }
+        };
+
+        let mut cmd = std::process::Command::new(&binary);
+        cmd.arg("-p")
+            .arg(&profile)
+            .arg("--")
+            .arg("/bin/sh")
+            .arg("-c")
+            .arg("true");
+        match cmd.output() {
+            Ok(out) => classify_seatbelt_probe_output(
+                &binary,
+                out.status.success(),
+                &String::from_utf8_lossy(&out.stderr),
+            ),
+            Err(err) => SeatbeltHealth::ExecutionFailed {
+                detail: format!("failed to invoke '{}': {err}", binary.display()),
+            },
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = workspace_root;
+        SeatbeltHealth::ExecutionFailed {
+            detail: format!(
+                "Seatbelt is only supported on macOS (current OS: {})",
+                std::env::consts::OS
+            ),
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn classify_seatbelt_probe_output(binary: &Path, success: bool, stderr: &str) -> SeatbeltHealth {
+    if success {
+        return SeatbeltHealth::Ready {
+            binary: binary.to_path_buf(),
+        };
+    }
+
+    let trimmed = stderr.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let looks_nested_or_restricted = lower.contains("operation not permitted")
+        || lower.contains("sandbox_apply")
+        || lower.contains("already sandboxed")
+        || lower.contains("not permitted")
+        || lower.contains("eperm");
+    if looks_nested_or_restricted {
+        return SeatbeltHealth::NestedOrRestricted {
+            binary: binary.to_path_buf(),
+            stderr: if trimmed.is_empty() {
+                "sandbox_apply failed: Operation not permitted".to_owned()
+            } else {
+                trimmed.to_owned()
+            },
+        };
+    }
+
+    SeatbeltHealth::ExecutionFailed {
+        detail: if trimmed.is_empty() {
+            "sandbox-exec probe exited with non-zero status".to_owned()
+        } else {
+            trimmed.to_owned()
+        },
+    }
+}
+
+#[async_trait]
+impl ExecutionSandbox for SeatbeltSandbox {
+    fn validate_path(&self, path: &Path, access: PathAccess) -> Result<PathBuf, SandboxError> {
+        if self.config.read_only_workspace && access == PathAccess::Write {
+            return Err(SandboxError::ExecutionFailed {
+                message: "sandbox is configured in read-only workspace mode".to_owned(),
+            });
+        }
+        self.guard.validate(path, access)
+    }
+
+    fn open_file_read(&self, path: &Path) -> Result<(PathBuf, std::fs::File), SandboxError> {
+        self.guard.open_file_read(path)
+    }
+
+    fn write_file_atomic(&self, path: &Path, data: &[u8]) -> Result<PathBuf, SandboxError> {
+        if self.config.read_only_workspace {
+            return Err(SandboxError::ExecutionFailed {
+                message: "sandbox is configured in read-only workspace mode".to_owned(),
+            });
+        }
+        self.guard.write_file_atomic(path, data)
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn exec(
+        &self,
+        spec: CommandSpec,
+        cancel: CancellationToken,
+    ) -> Result<CommandOutput, SandboxError> {
+        let cmd = self.build_seatbelt_command(&spec)?;
+        crate::process::run_command(cmd, spec.timeout, cancel).await
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn exec_streaming(
+        &self,
+        spec: CommandSpec,
+        cancel: CancellationToken,
+        on_chunk: Arc<dyn Fn(bool, &str) + Send + Sync>,
+    ) -> Result<CommandOutput, SandboxError> {
+        let cmd = self.build_seatbelt_command(&spec)?;
+        crate::process::run_command_streaming(cmd, spec.timeout, cancel, Some(on_chunk)).await
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn exec_with_io(
+        &self,
+        mut spec: CommandSpec,
+        io: ProcessIoOptions,
+        cancel: CancellationToken,
+        on_chunk: Option<Arc<dyn Fn(bool, &str) + Send + Sync>>,
+    ) -> Result<CommandOutput, SandboxError> {
+        if io.use_pty
+            && let Some((pty_prog, pty_args)) =
+                crate::process::wrap_command_in_pty(&spec.program, &spec.args)
+        {
+            spec.program = pty_prog;
+            spec.args = pty_args;
+        }
+        let cmd = self.build_seatbelt_command(&spec)?;
+        crate::process::run_command_with_io(cmd, io, spec.timeout, cancel, on_chunk).await
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    async fn exec(
+        &self,
+        _spec: CommandSpec,
+        _cancel: CancellationToken,
+    ) -> Result<CommandOutput, SandboxError> {
+        Err(SandboxError::Unsupported {
+            message: "SeatbeltSandbox is only supported on macOS".to_owned(),
+        })
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    async fn exec_streaming(
+        &self,
+        _spec: CommandSpec,
+        _cancel: CancellationToken,
+        _on_chunk: Arc<dyn Fn(bool, &str) + Send + Sync>,
+    ) -> Result<CommandOutput, SandboxError> {
+        Err(SandboxError::Unsupported {
+            message: "SeatbeltSandbox is only supported on macOS".to_owned(),
+        })
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    async fn exec_with_io(
+        &self,
+        _spec: CommandSpec,
+        _io: ProcessIoOptions,
+        _cancel: CancellationToken,
+        _on_chunk: Option<Arc<dyn Fn(bool, &str) + Send + Sync>>,
+    ) -> Result<CommandOutput, SandboxError> {
+        Err(SandboxError::Unsupported {
+            message: "SeatbeltSandbox is only supported on macOS".to_owned(),
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl SeatbeltSandbox {
+    fn build_seatbelt_command(
+        &self,
+        spec: &CommandSpec,
+    ) -> Result<tokio::process::Command, SandboxError> {
+        let safe_cwd = self.guard.validate(&spec.cwd, PathAccess::Read)?;
+        let allow_network = self
+            .config
+            .allow_network_override
+            .unwrap_or(spec.allow_network);
+        let profile = try_build_seatbelt_profile(
+            self.guard.canonical_root(),
+            &self.config.extra_writable_paths,
+            &self.config.protected_read_only_subpaths,
+            &self.config.protected_no_unlink_paths,
+            &self.config.denied_read_paths,
+            allow_network,
+            self.config.allow_loopback,
+            self.config.read_only_workspace,
+        )?;
+
+        let (program, prog_args) = self
+            .config
+            .resource_limits
+            .wrap_command(&spec.program, &spec.args);
+
+        let mut cmd = tokio::process::Command::new(SEATBELT_BINARY_PATH);
+        cmd.arg("-p")
+            .arg(&profile)
+            .arg("--")
+            .arg(&program)
+            .args(&prog_args)
+            .current_dir(safe_cwd);
+        crate::env::apply_scrubbed_env_clear_for_network(
+            &mut cmd,
+            &self.config.env_policy,
+            &spec.env,
+            allow_network,
+        );
+        Ok(cmd)
+    }
+}

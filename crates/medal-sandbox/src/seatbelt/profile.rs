@@ -1,0 +1,276 @@
+//! macOS Seatbelt SBPL 策略构造、UTF-8 fail-closed 校验与 APFS 大小写不敏感正则转义。
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use medal_core::SandboxError;
+
+/// 纯函数：构造 macOS `sandbox-exec` 使用的 SBPL 策略字符串（非 UTF-8 路径 fail-closed 返回 deny-all 策略）。
+pub fn build_seatbelt_profile(
+    workspace_root: &Path,
+    extra_writable: &[PathBuf],
+    protected_read_only: &[PathBuf],
+    allow_network: bool,
+) -> String {
+    build_seatbelt_profile_with_options(
+        workspace_root,
+        extra_writable,
+        protected_read_only,
+        &[],
+        allow_network,
+        false,
+    )
+}
+
+/// 纯函数：构造含敏感凭据拒读与本地 Loopback 精细控制的 macOS SBPL 策略字符串。
+pub fn build_seatbelt_profile_with_options(
+    workspace_root: &Path,
+    extra_writable: &[PathBuf],
+    protected_read_only: &[PathBuf],
+    denied_read_paths: &[PathBuf],
+    allow_network: bool,
+    allow_loopback: bool,
+) -> String {
+    build_seatbelt_profile_full(
+        workspace_root,
+        extra_writable,
+        protected_read_only,
+        &[],
+        denied_read_paths,
+        allow_network,
+        allow_loopback,
+    )
+}
+
+/// 纯函数：构造完整 macOS SBPL 策略字符串（额外支持 `protected_no_unlink` 防 `.git` 重命名/内容篡改）。
+#[allow(clippy::too_many_arguments)]
+pub fn build_seatbelt_profile_full(
+    workspace_root: &Path,
+    extra_writable: &[PathBuf],
+    protected_read_only: &[PathBuf],
+    protected_no_unlink: &[PathBuf],
+    denied_read_paths: &[PathBuf],
+    allow_network: bool,
+    allow_loopback: bool,
+) -> String {
+    try_build_seatbelt_profile(
+        workspace_root,
+        extra_writable,
+        protected_read_only,
+        protected_no_unlink,
+        denied_read_paths,
+        allow_network,
+        allow_loopback,
+        false,
+    )
+    .unwrap_or_else(|_| "(version 1)\n(deny default)\n".to_owned())
+}
+
+/// 可失败纯函数：构造基于 `(deny default)` 最小权限白名单的 macOS SBPL 策略。
+///
+/// - 遇任何非 UTF-8 路径立即返回 `Err(SandboxError::PathResolutionFailed)`（fail-closed）；
+/// - 显式支持 `read_only_workspace` 在 OS 层彻底禁止工作区写入；
+/// - 对所有只读/拒读/禁止 unlink 保护路径自动生成 APFS 大小写不敏感正则规则。
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn try_build_seatbelt_profile(
+    workspace_root: &Path,
+    extra_writable: &[PathBuf],
+    protected_read_only: &[PathBuf],
+    protected_no_unlink: &[PathBuf],
+    denied_read_paths: &[PathBuf],
+    allow_network: bool,
+    allow_loopback: bool,
+    read_only_workspace: bool,
+) -> Result<String, SandboxError> {
+    let ws_str = ensure_utf8_path(workspace_root)?;
+    let extra_strs = ensure_utf8_paths(extra_writable)?;
+    let protected_strs = ensure_utf8_paths(protected_read_only)?;
+    let no_unlink_strs = ensure_utf8_paths(protected_no_unlink)?;
+    let denied_read_strs = ensure_utf8_paths(denied_read_paths)?;
+
+    let mut profile = String::from(
+        "(version 1)\n\
+         (deny default)\n\
+         (allow process-exec)\n\
+         (allow process-fork)\n\
+         (allow process-info* (target same-sandbox))\n\
+         (allow signal (target same-sandbox))\n\
+         (allow sysctl-read)\n\
+         (allow ipc-posix-shm-read-data)\n\
+         (allow system-socket (socket-domain AF_UNIX))\n\
+         (allow file-ioctl\n\
+             (literal \"/dev/null\")\n\
+             (literal \"/dev/zero\")\n\
+             (literal \"/dev/tty\")\n\
+             (literal \"/dev/dtracehelper\")\n\
+         )\n\
+         (allow mach-lookup\n\
+             (global-name \"com.apple.system.logger\")\n\
+             (global-name \"com.apple.system.notification_center\")\n\
+             (global-name \"com.apple.system.opendirectoryd.libinfo\")\n\
+             (global-name \"com.apple.system.opendirectoryd.membership\")\n\
+             (global-name \"com.apple.bsd.dirhelper\")\n\
+         )\n\
+         (allow file-read*)\n\
+         (deny file-write*)\n",
+    );
+
+    profile.push_str("(allow file-write*\n");
+    profile.push_str("    (literal \"/dev/null\")\n");
+    profile.push_str("    (literal \"/dev/zero\")\n");
+    profile.push_str("    (literal \"/dev/dtracehelper\")\n");
+    if !read_only_workspace {
+        let _ = writeln!(profile, "    (subpath \"{}\")", escape_sbpl(ws_str));
+    }
+    for path_str in &extra_strs {
+        let _ = writeln!(profile, "    (subpath \"{}\")", escape_sbpl(path_str));
+    }
+    profile.push_str(")\n");
+    // 放行 `/dev/fd` 写数据，确保 `/dev/stderr`、`/dev/stdout` 与进程替换 `>(...)` 正常工作
+    profile.push_str("(allow file-write-data (subpath \"/dev/fd\"))\n");
+
+    // SBPL 中后出现的 rule 优先级高于前序规则，因此在放行之后叠加 deny：
+    // 1. 只读工作区模式显式拒绝整个工作区写入（含 APFS 大小写不敏感正则，即便工作区位于 /tmp 内）；
+    // 2. 所有受保护子路径与拒读路径一律叠加精确 subpath 与 APFS 大小写不敏感正则。
+    if read_only_workspace || !protected_strs.is_empty() || !denied_read_strs.is_empty() {
+        profile.push_str("(deny file-write*\n");
+        if read_only_workspace {
+            let _ = writeln!(profile, "    (subpath \"{}\")", escape_sbpl(ws_str));
+            let ws_re = case_insensitive_subpath_regex(ws_str);
+            let _ = writeln!(profile, "    (regex #\"{}\")", escape_sbpl(&ws_re));
+        }
+        for path_str in protected_strs.iter().chain(denied_read_strs.iter()) {
+            let _ = writeln!(profile, "    (subpath \"{}\")", escape_sbpl(path_str));
+            let re = case_insensitive_subpath_regex(path_str);
+            let _ = writeln!(profile, "    (regex #\"{}\")", escape_sbpl(&re));
+        }
+        profile.push_str(")\n");
+    }
+
+    if !no_unlink_strs.is_empty() {
+        // 封堵 `allow_git_write = true` 下 `mv .git .git_orig` 替换目录，以及对 worktree `.git` 文件
+        // 执行 `file-write-data` 篡改 `gitdir:` 或修改元数据（对全部条目应用 APFS 大小写不敏感正则）。
+        for op in [
+            "file-write-unlink",
+            "file-write-create",
+            "file-write-data",
+            "file-write-flags",
+            "file-write-mode",
+        ] {
+            let _ = writeln!(profile, "(deny {op}");
+            for path_str in &no_unlink_strs {
+                let _ = writeln!(profile, "    (literal \"{}\")", escape_sbpl(path_str));
+                let re = case_insensitive_literal_regex(path_str);
+                let _ = writeln!(profile, "    (regex #\"{}\")", escape_sbpl(&re));
+            }
+            profile.push_str(")\n");
+        }
+    }
+
+    if !denied_read_strs.is_empty() {
+        profile.push_str("(deny file-read*\n");
+        for path_str in &denied_read_strs {
+            let _ = writeln!(profile, "    (subpath \"{}\")", escape_sbpl(path_str));
+            let re = case_insensitive_subpath_regex(path_str);
+            let _ = writeln!(profile, "    (regex #\"{}\")", escape_sbpl(&re));
+        }
+        profile.push_str(")\n");
+    }
+
+    if allow_network {
+        // 仅放行 IP 网络与系统 DNS 解析套接字，严禁使用宽泛 `(allow network*)` 防止连接宿主机
+        // SSH_AUTH_SOCK 等 Unix Domain Socket 逃逸。
+        profile.push_str("(allow system-socket)\n");
+        profile.push_str("(allow network-outbound (remote ip))\n");
+        profile.push_str("(allow network-inbound (local ip))\n");
+        profile.push_str("(allow network-bind (local ip))\n");
+        profile.push_str("(allow network-outbound (literal \"/private/var/run/mDNSResponder\"))\n");
+        profile.push_str(
+            "(allow mach-lookup\n\
+                 (global-name \"com.apple.mDNSResponder\")\n\
+                 (global-name \"com.apple.dnssd.service\")\n\
+                 (global-name \"com.apple.SystemConfiguration.configd\")\n\
+                 (global-name \"com.apple.SystemConfiguration.DNSConfiguration\")\n\
+                 (global-name \"com.apple.TrustEvaluationAgent\")\n\
+                 (global-name \"com.apple.trustd\")\n\
+                 (global-name \"com.apple.trustd.agent\")\n\
+                 (global-name \"com.apple.SecurityServer\")\n\
+             )\n",
+        );
+    } else {
+        profile.push_str("(deny network-outbound)\n");
+        profile.push_str("(deny network-inbound)\n");
+        profile.push_str("(deny network-bind)\n");
+        if allow_loopback {
+            // 仅放行本机回环（127.0.0.1 / ::1），外网出站/入站与宿主机 Unix Socket 仍保持完全阻断。
+            profile.push_str("(allow system-socket)\n");
+            profile.push_str("(allow network-bind (local ip \"localhost:*\"))\n");
+            profile.push_str("(allow network-inbound (local ip \"localhost:*\"))\n");
+            profile.push_str("(allow network-outbound (remote ip \"localhost:*\"))\n");
+        }
+    }
+
+    Ok(profile)
+}
+
+pub(super) fn ensure_utf8_path(path: &Path) -> Result<&str, SandboxError> {
+    path.to_str()
+        .ok_or_else(|| SandboxError::PathResolutionFailed {
+            path: path.to_path_buf(),
+            message: "non-UTF-8 path cannot be safely encoded in macOS Seatbelt SBPL profile"
+                .to_owned(),
+        })
+}
+
+fn ensure_utf8_paths(paths: &[PathBuf]) -> Result<Vec<&str>, SandboxError> {
+    paths.iter().map(|p| ensure_utf8_path(p)).collect()
+}
+
+/// 将绝对路径转换为 APFS 大小写不敏感的 POSIX ERE 正则（匹配路径自身及所有子路径 `($|/)`）。
+fn case_insensitive_subpath_regex(path: &str) -> String {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() && path.starts_with('/') {
+        return "^/".to_owned();
+    }
+    let mut out = String::with_capacity(trimmed.len() * 3 + 8);
+    out.push('^');
+    push_case_insensitive_ere(&mut out, trimmed);
+    out.push_str("($|/)");
+    out
+}
+
+/// 将绝对路径转换为 APFS 大小写不敏感的 POSIX ERE 精确匹配正则（仅匹配路径本身）。
+fn case_insensitive_literal_regex(path: &str) -> String {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() && path.starts_with('/') {
+        return "^/$".to_owned();
+    }
+    let mut out = String::with_capacity(trimmed.len() * 3 + 4);
+    out.push('^');
+    push_case_insensitive_ere(&mut out, trimmed);
+    out.push('$');
+    out
+}
+
+fn push_case_insensitive_ere(out: &mut String, raw: &str) {
+    for ch in raw.chars() {
+        if ch.is_ascii_alphabetic() {
+            out.push('[');
+            out.push(ch.to_ascii_uppercase());
+            out.push(ch.to_ascii_lowercase());
+            out.push(']');
+        } else if matches!(
+            ch,
+            '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '\\'
+        ) {
+            out.push('\\');
+            out.push(ch);
+        } else {
+            out.push(ch);
+        }
+    }
+}
+
+pub(super) fn escape_sbpl(raw: &str) -> String {
+    raw.replace('\\', "\\\\").replace('"', "\\\"")
+}
