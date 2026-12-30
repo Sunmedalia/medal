@@ -6,11 +6,24 @@
 
 | 模块 | 负责 | 不应引入 |
 | --- | --- | --- |
-| [medal-app](../crates/medal-app/src/lib.rs) | 编排模型切换、配置重载、回退同步，确认权限和思考设置 | 终端组件、具体 Provider、磁盘配置格式 |
+| [medal-app](../crates/medal-app/src/lib.rs) | 会话与命令服务、模型和凭据选择、运行时控制 | 终端组件、具体 Provider、CLI 参数 |
 | [medal-core](../crates/medal-core/src/runtime/actor/reconfigure.rs) | 校验运行时状态、提交日志、替换依赖、返回变更结果 | CLI 参数、终端渲染 |
 | [medal-cli](../crates/medal-cli/src/controller.rs) | 解析输入、装配适配器、协调前端和会话生命周期 | 重复实现运行时提交和历史回放规则 |
 | [medal-tui](../crates/medal-tui/src/transcript/hydrate.rs) | 输入、布局、展示状态、历史视图恢复 | Provider 实现、凭据写入、会话策略决策 |
 | [medal-protocol](../crates/medal-protocol/src/model.rs) | 消息、审计记录、模型协议和价格等共享类型 | 网络客户端和存储实现 |
+
+### 业务规则放在哪里
+
+下表中的模块位于 [medal-app/src](../crates/medal-app/src)。[CLI 控制器](../crates/medal-cli/src/controller) 负责连接服务与外部适配器。应用层和 TUI 各自只依赖工作区内的 core 和 protocol，可分别测试。
+
+| 用例 | 应用层职责 | CLI 保留职责 |
+| --- | --- | --- |
+| 恢复、回退与历史管理 | `resume`、`history`、`sessions` 处理恢复选项、历史定位、删除保护、重命名与导出 | 打开存储、切换活跃会话、选择输出路径 |
+| 账号与模型 | `auth`、`credentials`、`models`、`discovery` 管理凭据来源、端点隔离、模型候选与过期结果判定 | 装配 Provider、发起目录查询、调度后台任务 |
+| 项目与命令 | `trust`、`permissions`、`sandbox` 处理信任和权限规则，`custom`、`prompt`、`memory`、`review` 处理模板、记忆与审查 | 解析命令、提供 Shell 执行入口、请求交互确认、分发结果 |
+| 实时设置 | `settings`、`reconfigure` 编排设置变更和运行时确认 | 读取和编辑 TOML、解析配置优先级、构造运行时依赖 |
+
+部分迁出的 Rust 辅助函数现在返回 `AppError`。CLI 边界通过 `From` 转换为 `CliError`。直接匹配旧错误类型的调用方需要调整。
 
 ### 控制流程
 
@@ -26,8 +39,9 @@
 
 ### 第一阶段 · 继续按职责拆分
 
-- [ ] 将 `controller.rs` 中的凭据管理、模型发现缓存和配置编辑拆成独立模块。将前端无关的选择与校验规则逐项迁至应用层。保留密钥来源、端点隔离和项目配置授权测试。
-- [ ] 将 `config.rs` 按文件格式、优先级解析、恢复参数、持久化拆分。冷启动、热重载和恢复同一会话应得到一致的生效设置，并保留显式 CLI 锁。
+- [x] 按账号、模型目录、生命周期、重配置、重载和设置拆分控制器，抽出凭据选择、模型发现版本管理和项目授权规则。
+- [x] 拆出配置键、文件读写与测试，恢复参数移至应用层，配置优先级和显式 CLI 锁留在 CLI。
+- [x] 提取历史会话、导出、Git 审查和自定义命令工作流，供不同交互入口复用。
 - [ ] 将 `commands/builtin.rs` 按会话、诊断、配置、导出拆分。将回退、重命名、清除审批等仍按事件类型等待确认的路径改为专属应答，验证积压、取消及关闭场景。
 - [ ] 将 `transcript.rs` 的工具展示、上下文报告与呈现模型拆开。将 `fullscreen.rs` 的布局、选择和滚动分别测试。保留窄屏、宽字符、流式更新和展开视图回归用例。
 - [ ] 为 Cargo 工作区依赖关系增加 CI 检查。Core 仅依赖工作区内的 Protocol，App 和 TUI 不依赖具体适配器，CLI 保持组合根角色。
@@ -59,6 +73,7 @@
 | 热重载被拒绝、旧确认滞留、历史会话缺少提供商 | [CLI 集成测试](../crates/medal-cli/tests/live_config_guardrails.rs) 验证运行时、配置、文件编辑规则和价格同步 |
 
 ```sh
+cargo test --locked -p medal-app
 cargo test --locked -p medal-core reconfiguration_is_atomic
 cargo test --locked -p medal-store combined_change_matches
 cargo test --locked -p medal-cli --test live_config_guardrails
