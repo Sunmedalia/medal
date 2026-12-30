@@ -826,7 +826,7 @@ pub async fn spawn_wired_session_with_options(
     };
 
     if let Some(target_entry) = fork {
-        head_entry_id = apply_initial_fork(&handle, &mut events, session_id, target_entry).await?;
+        head_entry_id = apply_initial_fork(&handle, session_id, target_entry).await?;
     }
 
     if resume.is_some() {
@@ -938,26 +938,16 @@ async fn build_runtime_bundle(
 
 async fn apply_initial_fork(
     handle: &SessionHandle,
-    events: &mut mpsc::Receiver<AgentEvent>,
     session_id: SessionId,
     target_entry: EntryId,
 ) -> Result<Option<EntryId>, CliError> {
-    handle.fork(target_entry).await?;
-    loop {
-        match events.recv().await {
-            Some(AgentEvent::SessionForked { new_head_id, .. }) => return Ok(Some(new_head_id)),
-            Some(AgentEvent::Error { message, .. }) => {
-                let _ = handle.shutdown().await;
-                return Err(CliError::Config(format!(
-                    "failed to fork session '{session_id}' at '{target_entry}': {message}"
-                )));
-            }
-            Some(_) => {}
-            None => {
-                return Err(CliError::Config(
-                    "session runtime exited unexpectedly while forking".to_owned(),
-                ));
-            }
+    match handle.fork_confirmed(target_entry).await {
+        Ok(head) => Ok(Some(head)),
+        Err(err) => {
+            let _ = handle.shutdown().await;
+            Err(CliError::Config(format!(
+                "failed to fork session '{session_id}' at '{target_entry}': {err}"
+            )))
         }
     }
 }

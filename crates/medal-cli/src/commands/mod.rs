@@ -7,10 +7,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use medal_core::{PolicyRule, SessionHandle};
-use medal_protocol::{AgentEvent, EntryId, PolicyMode, SessionId, ThinkingConfig};
+use medal_protocol::{EntryId, PolicyMode, SessionId, ThinkingConfig};
 use medal_provider::ModelCatalog;
 use medal_tools::{BackgroundShellManager, FileReadTracker};
-use tokio::sync::mpsc;
 
 use crate::config::ResolvedConfig;
 use crate::error::CliError;
@@ -194,8 +193,6 @@ pub struct CommandExecContext<'a, S: CommandSink> {
     pub registry: &'a SlashCommandRegistry,
     /// 当前会话运行时控制句柄。
     pub handle: &'a SessionHandle,
-    /// 下行事件流接收端（用于等待控制面确认事件）。
-    pub events: &'a mut mpsc::Receiver<AgentEvent>,
     /// 前端无关的终端输出接收器。
     pub renderer: &'a mut S,
     /// 当前会话 ID。
@@ -513,7 +510,7 @@ mod tests {
         ) -> Result<(), CliError> {
             Ok(())
         }
-        fn render_event(&mut self, _event: &AgentEvent) -> Result<(), CliError> {
+        fn render_event(&mut self, _event: &medal_protocol::AgentEvent) -> Result<(), CliError> {
             Ok(())
         }
         fn pricing(&self) -> Option<medal_provider::ModelPricing> {

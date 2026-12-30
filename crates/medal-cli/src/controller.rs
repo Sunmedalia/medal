@@ -205,7 +205,6 @@ impl SessionController {
                 ready_models,
                 registry: &self.registry,
                 handle: &self.wired.handle,
-                events: &mut self.wired.events,
                 renderer,
                 session_id: self.wired.session_id,
                 head_entry_id: &mut self.wired.head_entry_id,

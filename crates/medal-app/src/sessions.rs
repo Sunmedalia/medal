@@ -37,7 +37,7 @@ impl Sessions<'_> {
             ));
         }
         if sid == self.active.session_id() {
-            self.active.rename_session(clean).await?;
+            self.active.rename_confirmed(clean).await?;
             return Ok(());
         }
         if self.ephemeral {
