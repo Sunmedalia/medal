@@ -12,7 +12,7 @@ use crate::PROTOCOL_SCHEMA_VERSION;
 use crate::id::{EntryId, SessionId, ToolCallId, TurnId};
 use crate::message::{ContentBlock, StopReason, TokenUsage};
 use crate::policy::{ApprovalDecision, PolicyMode};
-use crate::thinking::ThinkingConfig;
+use crate::thinking::{ReasoningEffort, ThinkingConfig};
 
 /// 结构化任务项的执行状态（用于 `todo_write` 与会话进度跟踪）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -73,15 +73,24 @@ impl SessionEntry {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EntryPayload {
-    /// 会话初始化根节点，固化默认模型、基础系统提示词与可选工作区路径。
+    /// 会话初始化根节点，固化默认模型、Provider、基础系统提示词、初始思考/策略模式与工作区路径。
     SessionCreated {
         /// 会话默认模型标识。
         model: String,
+        /// 可选的 Provider 标识（便于多网关同名模型恢复时准确还原目标 Provider）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
         /// 定义智能体行为的基础 System Prompt。
         system_prompt: String,
         /// 创建该会话时绑定的工作区根目录（便于 `-c/--continue` 按项目恢复）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workspace_root: Option<String>,
+        /// 创建该会话时的初始思考/推理配置（旧版日志为 `None`）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thinking: Option<ThinkingConfig>,
+        /// 创建该会话时的初始策略模式（旧版日志为 `None`）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        policy_mode: Option<PolicyMode>,
     },
     /// 用户输入的提示词或运行中注入的 `Steer` 纠偏内容。
     UserMessage {
@@ -181,6 +190,9 @@ pub enum EntryPayload {
         previous: String,
         /// 变更后的模型标识。
         current: String,
+        /// 可选的变更后 Provider 标识（旧版日志为 `None`）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
     },
     /// 审计/调试用系统备注（默认不投影进模型上下文）。
     SystemNote {
@@ -199,9 +211,18 @@ pub struct SessionMeta {
     pub title: Option<String>,
     /// 会话配置的模型名。
     pub model: String,
+    /// 会话活跃分支关联的 Provider 标识（历史旧日志可能为空）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
     /// 创建该会话时的工作区根目录（历史旧日志可能为空）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_root: Option<String>,
+    /// 会话活跃分支最新生效的策略模式（历史旧日志可能为空）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_mode: Option<PolicyMode>,
+    /// 会话活跃分支最新生效的推理档位（历史旧日志或关闭思考时为空）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_effort: Option<ReasoningEffort>,
     /// 会话创建时间（UTC Unix 毫秒）。
     pub created_at_ms: i64,
     /// 最近活跃时间（UTC Unix 毫秒）。
@@ -221,8 +242,11 @@ mod tests {
             1_700_000_000_000,
             EntryPayload::SessionCreated {
                 model: "claude-sonnet-4".to_owned(),
+                provider: Some("anthropic".to_owned()),
                 system_prompt: "You are a helpful coding agent.".to_owned(),
                 workspace_root: Some("/tmp/ws".to_owned()),
+                thinking: Some(ThinkingConfig::adaptive(ReasoningEffort::High)),
+                policy_mode: Some(PolicyMode::AutoEdit),
             },
         );
         let checkpoint = SessionEntry::new(
@@ -278,6 +302,7 @@ mod tests {
             EntryPayload::ModelChanged {
                 previous: "claude-sonnet-4".to_owned(),
                 current: "gpt-6.3-astra".to_owned(),
+                provider: Some("openai".to_owned()),
             },
         );
         let decoded_model_changed: SessionEntry =
@@ -306,8 +331,11 @@ mod tests {
             1_700_000_000_000,
             EntryPayload::SessionCreated {
                 model: "claude-sonnet-5-6".to_owned(),
+                provider: None,
                 system_prompt: "sys".to_owned(),
                 workspace_root: None,
+                thinking: None,
+                policy_mode: None,
             },
         );
         // 新载荷往返与旧版无 usage 字段的 CompactionCheckpoint 兼容
@@ -366,8 +394,11 @@ mod tests {
             1_700_000_000_000,
             EntryPayload::SessionCreated {
                 model: "claude-sonnet-5-6".to_owned(),
+                provider: None,
                 system_prompt: "sys".to_owned(),
                 workspace_root: None,
+                thinking: None,
+                policy_mode: None,
             },
         );
         let todo_entry = SessionEntry::new(

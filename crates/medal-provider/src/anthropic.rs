@@ -435,7 +435,7 @@ impl ModelProvider for AnthropicProvider {
             AnthropicSseParser::default(),
             self.config.idle_timeout,
             AnthropicSseParser::feed,
-            |_st| Vec::new(),
+            AnthropicSseParser::finish_on_eof,
         ))
     }
 }
@@ -951,6 +951,7 @@ enum ActiveBlock {
     Text,
     Thinking,
     ToolUse(ToolCallId),
+    Other,
 }
 
 /// 纯增量 Anthropic SSE 状态机，便于独立离线验证分片事件与错误映射。
@@ -1034,6 +1035,7 @@ impl AnthropicSseParser {
                 }
             }
             "redacted_thinking" => {
+                self.blocks.insert(index, ActiveBlock::Other);
                 out.push(ModelStreamEvent::RedactedThinking);
                 if let Some(sig) = block["data"].as_str()
                     && !sig.is_empty()
@@ -1052,7 +1054,9 @@ impl AnthropicSseParser {
                     .insert(index, ActiveBlock::ToolUse(call_id.clone()));
                 out.push(ModelStreamEvent::ToolCallStart { id: call_id, name });
             }
-            _ => {}
+            _ => {
+                self.blocks.insert(index, ActiveBlock::Other);
+            }
         }
 
         Ok(out)
@@ -1168,6 +1172,20 @@ impl AnthropicSseParser {
                 .unwrap_or(0),
         };
         vec![ModelStreamEvent::Usage(parsed)]
+    }
+
+    /// 流正常 EOF 兜底：当代理在 `message_delta` 之后、`message_stop` 之前断开连接，且所有已开启的
+    /// content block 均已收到 `content_block_stop` 时，优雅补发 `Done { stop_reason }`；
+    /// 若仍有未闭合内容块或未收到 `stop_reason`，则不伪造 `Done`，交由上层按截断流处理。
+    pub(crate) fn finish_on_eof(&mut self) -> Vec<ModelStreamEvent> {
+        if self.done_emitted || !self.blocks.is_empty() {
+            return Vec::new();
+        }
+        let Some(stop_reason) = self.stop_reason else {
+            return Vec::new();
+        };
+        self.done_emitted = true;
+        vec![ModelStreamEvent::Done { stop_reason }]
     }
 }
 
@@ -1979,6 +1997,76 @@ mod tests {
             1,
             "context overflow 400 must not trigger legacy 2023 retry"
         );
+    }
+
+    #[test]
+    fn finish_on_eof_completes_gracefully_after_message_delta_but_rejects_unclosed_block() {
+        // 1. 代理在 content_block_stop + message_delta 后、message_stop 前断开：优雅补发 Done
+        let mut clean = AnthropicSseParser::default();
+        for (evt, data) in [
+            (
+                "content_block_start",
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            ),
+            (
+                "content_block_delta",
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"done"}}"#,
+            ),
+            (
+                "content_block_stop",
+                r#"{"type":"content_block_stop","index":0}"#,
+            ),
+            (
+                "message_delta",
+                r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":12}}"#,
+            ),
+        ] {
+            let _ = clean.feed(evt, data).unwrap();
+        }
+        assert_eq!(
+            clean.finish_on_eof(),
+            vec![ModelStreamEvent::Done {
+                stop_reason: StopReason::EndTurn
+            }]
+        );
+        // 重复调用幂等，不重复发 Done
+        assert!(clean.finish_on_eof().is_empty());
+
+        // 2. 内容块尚未收到 content_block_stop 即发生 EOF：绝不伪造 Done
+        let mut mid_block = AnthropicSseParser::default();
+        for (evt, data) in [
+            (
+                "content_block_start",
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            ),
+            (
+                "content_block_delta",
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"half"}}"#,
+            ),
+            (
+                "message_delta",
+                r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#,
+            ),
+        ] {
+            let _ = mid_block.feed(evt, data).unwrap();
+        }
+        assert!(mid_block.finish_on_eof().is_empty());
+
+        // 3. 所有块已闭合但未收到 message_delta（无 stop_reason）：绝不伪造 Done
+        let mut no_reason = AnthropicSseParser::default();
+        for (evt, data) in [
+            (
+                "content_block_start",
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            ),
+            (
+                "content_block_stop",
+                r#"{"type":"content_block_stop","index":0}"#,
+            ),
+        ] {
+            let _ = no_reason.feed(evt, data).unwrap();
+        }
+        assert!(no_reason.finish_on_eof().is_empty());
     }
 
     struct StubSpecTool;

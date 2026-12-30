@@ -452,6 +452,29 @@ impl<W: Write> TerminalRenderer<W> {
             | AgentEvent::SessionRenamed { .. }
             | AgentEvent::SessionApprovalsCleared { .. }
             | AgentEvent::SessionForked { .. } => self.render_control_event(event)?,
+            AgentEvent::StepRetry {
+                attempt,
+                max_attempts,
+                reason,
+                delay_ms,
+                ..
+            } => {
+                self.end_stream_section()?;
+                let safe_reason = sanitize_terminal_text(reason);
+                let delay_label = if *delay_ms < 1000 {
+                    format!("{delay_ms}ms")
+                } else {
+                    let secs = delay_ms / 1000;
+                    let tenths = (delay_ms % 1000) / 100;
+                    format!("{secs}.{tenths}s")
+                };
+                writeln!(
+                    self.out,
+                    "{} attempt {attempt}/{max_attempts} in {delay_label}: {safe_reason}",
+                    self.theme.yellow("[retry]")
+                )?;
+                self.out.flush()?;
+            }
             AgentEvent::Error { code, message, .. } => {
                 self.end_stream_section()?;
                 let safe_msg = sanitize_terminal_text(message);
@@ -776,6 +799,15 @@ mod tests {
                 is_error: false,
                 output_preview: "ok".to_owned(),
                 output: None,
+                spill_path: None,
+                original_output_bytes: None,
+            },
+            AgentEvent::StepRetry {
+                turn_id,
+                attempt: 1,
+                max_attempts: 5,
+                reason: "transient\x1b[31m error".to_owned(),
+                delay_ms: 1500,
             },
             AgentEvent::ModelTextDelta {
                 turn_id,
@@ -799,6 +831,8 @@ mod tests {
         assert!(output_text.contains("[thinking] planning"));
         assert!(output_text.contains("[tool] read_file"));
         assert!(output_text.contains("[ok] read_file: ok"));
+        assert!(output_text.contains("[retry] attempt 1/5 in 1.5s: transient error"));
+        assert!(!output_text.contains('\x1b'));
         assert!(output_text.contains("All good."));
         assert!(output_text.contains("in=1000000 (cache=90%) out=10000"));
         assert!(output_text.contains("~$0.4800"));
@@ -852,6 +886,8 @@ mod tests {
                 is_error: false,
                 output_preview: "\x1b[2Jclean\u{2066}out\u{2069}".to_owned(),
                 output: None,
+                spill_path: None,
+                original_output_bytes: None,
             },
         ] {
             renderer.render_event(&evt).unwrap();

@@ -34,19 +34,16 @@ impl TuiState {
     pub fn apply_agent_event(&mut self, event: AgentEvent, width: u16) -> Vec<TuiAction> {
         let mut actions = Vec::new();
         match event {
-            AgentEvent::TurnStarted { turn_id } => {
-                self.turn_pending = false;
-                self.pending_md_flush_width = None;
-                self.fullscreen.live_tools_expanded = false;
-                self.fullscreen.invalidate_streaming_cache();
-                self.turn = TurnRuntimeState {
-                    turn_id: Some(turn_id),
-                    started_tick: self.tick_count,
-                    started_ms: self.elapsed_ms,
-                    ..TurnRuntimeState::default()
-                };
-            }
+            AgentEvent::TurnStarted { turn_id } => self.on_turn_started(turn_id),
+            AgentEvent::StepRetry {
+                attempt,
+                max_attempts,
+                reason,
+                delay_ms,
+                ..
+            } => self.on_step_retry(attempt, max_attempts, &reason, delay_ms),
             AgentEvent::ModelThinkingDelta { delta, .. } => {
+                self.turn.retry_status = None;
                 if self.turn.thinking_started_tick.is_none() {
                     self.turn.thinking_started_tick = Some(self.tick_count);
                     self.turn.thinking_started_ms = Some(self.elapsed_ms);
@@ -55,6 +52,7 @@ impl TuiState {
                 self.turn.thinking_buf.push_str(&delta);
             }
             AgentEvent::ModelTextDelta { delta, .. } => {
+                self.turn.retry_status = None;
                 self.flush_pending_thinking(width);
                 self.turn.text_bytes = self.turn.text_bytes.saturating_add(delta.len());
                 self.turn.markdown.push_delta(&delta);
@@ -68,13 +66,19 @@ impl TuiState {
                 name,
                 args_delta,
                 ..
-            } => self.on_model_tool_call_delta(&call_id, name, &args_delta, width),
+            } => {
+                self.turn.retry_status = None;
+                self.on_model_tool_call_delta(&call_id, name, &args_delta, width);
+            }
             AgentEvent::ToolStarted {
                 call_id,
                 tool_name,
                 input,
                 ..
-            } => self.on_tool_started(&call_id, tool_name, input, width),
+            } => {
+                self.turn.retry_status = None;
+                self.on_tool_started(&call_id, tool_name, input, width);
+            }
             AgentEvent::ToolProgress {
                 call_id, message, ..
             } => self.on_tool_progress(&call_id, &message),
@@ -84,9 +88,20 @@ impl TuiState {
                 is_error,
                 output_preview,
                 output,
+                spill_path,
+                original_output_bytes,
                 ..
             } => {
-                self.on_tool_finished(&call_id, tool_name, is_error, output_preview, output, width);
+                self.on_tool_finished(
+                    &call_id,
+                    tool_name,
+                    is_error,
+                    output_preview,
+                    output,
+                    spill_path,
+                    original_output_bytes,
+                    width,
+                );
             }
             AgentEvent::ApprovalRequested {
                 turn_id,
@@ -112,6 +127,35 @@ impl TuiState {
             other => self.apply_control_or_error_event(other, width),
         }
         actions
+    }
+
+    fn on_turn_started(&mut self, turn_id: TurnId) {
+        self.turn_pending = false;
+        self.pending_md_flush_width = None;
+        self.fullscreen.expanded_live_tools.clear();
+        self.fullscreen.invalidate_streaming_cache();
+        self.turn = TurnRuntimeState {
+            turn_id: Some(turn_id),
+            started_tick: self.tick_count,
+            started_ms: self.elapsed_ms,
+            ..TurnRuntimeState::default()
+        };
+    }
+
+    fn on_step_retry(&mut self, attempt: u32, max_attempts: u32, reason: &str, delay_ms: u64) {
+        // 丢弃本失败推理步尚未落盘的临时缓冲，避免重试时出现重复或错乱拼接
+        self.turn.thinking_buf.clear();
+        self.turn.thinking_started_tick = None;
+        self.turn.thinking_started_ms = None;
+        self.turn.streaming_tool_calls.clear();
+        self.turn.markdown.clear();
+        self.pending_md_flush_width = None;
+        self.fullscreen.invalidate_streaming_cache();
+        let tenths = delay_ms / 100;
+        let secs = format!("{}.{}", tenths / 10, tenths % 10);
+        self.turn.retry_status = Some(format!(
+            "↻ Retrying step ({attempt}/{max_attempts}) in {secs}s: {reason}"
+        ));
     }
 
     fn on_model_tool_call_delta(
@@ -274,6 +318,7 @@ impl TuiState {
         }
     }
 
+    #[expect(clippy::too_many_arguments, reason = "tool finished reducer helper")]
     fn on_tool_finished(
         &mut self,
         call_id: &ToolCallId,
@@ -281,11 +326,14 @@ impl TuiState {
         is_error: bool,
         output_preview: String,
         output: Option<String>,
+        spill_path: Option<String>,
+        original_output_bytes: Option<usize>,
         width: u16,
     ) {
         // 拒绝/拦截/非法入参/未知工具可能跳过 ToolStarted 直达 ToolFinished：此处兜底落盘并清掉流式准备态
         self.flush_pending_thinking(width);
         self.flush_pending_markdown(width);
+        self.fullscreen.expanded_live_tools.remove(call_id);
         let cid = call_id.to_string();
         self.turn.streaming_tool_calls.retain(|c| c.call_id != cid);
         let removed = self
@@ -310,6 +358,9 @@ impl TuiState {
                 input,
                 output_preview,
                 full_output: output,
+                spill_path,
+                original_output_bytes,
+                loaded_spill_output: None,
                 is_error,
                 duration_ms,
             },
@@ -329,8 +380,10 @@ impl TuiState {
         let duration_ms = self.elapsed_ms.saturating_sub(self.turn.started_ms);
         self.turn_pending = false;
         self.turn.turn_id = None;
+        self.turn.retry_status = None;
         self.turn.streaming_tool_calls.clear();
         self.turn.active_tools.clear();
+        self.fullscreen.expanded_live_tools.clear();
         self.steer_sent_count = 0;
         if matches!(
             self.overlay,
@@ -441,8 +494,10 @@ impl TuiState {
                     self.flush_pending_markdown(width);
                     self.turn_pending = false;
                     self.turn.turn_id = None;
+                    self.turn.retry_status = None;
                     self.turn.streaming_tool_calls.clear();
                     self.turn.active_tools.clear();
+                    self.fullscreen.expanded_live_tools.clear();
                     self.follow_up_queue.clear();
                     if matches!(
                         self.overlay,

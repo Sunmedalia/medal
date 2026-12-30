@@ -10,8 +10,8 @@
 use std::collections::{HashMap, HashSet};
 
 use medal_protocol::{
-    ContentBlock, EntryId, EntryPayload, SessionEntry, SessionId, ThinkingConfig, TodoItem,
-    TokenUsage,
+    ContentBlock, EntryId, EntryPayload, PolicyMode, SessionEntry, SessionId, ThinkingConfig,
+    TodoItem, TokenUsage,
 };
 
 use crate::error::StateError;
@@ -43,14 +43,26 @@ pub struct SessionState {
     head: Option<EntryId>,
     /// 从 `SessionCreated` 根节点或最新 `ModelChanged` 节点提取的当前模型名。
     model: Option<String>,
+    /// 从 `SessionCreated` 根节点固化的初始模型名。
+    initial_model: Option<String>,
+    /// 从 `SessionCreated` 根节点或最新 `ModelChanged` 节点提取的当前 Provider 标识。
+    provider: Option<String>,
+    /// 从 `SessionCreated` 根节点固化的初始 Provider 标识。
+    initial_provider: Option<String>,
     /// 从 `SessionCreated` 根节点提取的基础系统提示词。
     system_prompt: Option<String>,
     /// 创建该会话时绑定的工作区根目录。
     workspace_root: Option<String>,
     /// 通过 `SessionRenamed` 显式设置的会话标题（由当前活跃分支推导）。
     title: Option<String>,
-    /// 最近一次通过 `ThinkingChanged` 设置的思考配置（由当前活跃分支推导）。
+    /// 最近一次生效的思考配置（由当前活跃分支推导）。
     thinking: Option<ThinkingConfig>,
+    /// 从 `SessionCreated` 根节点固化的初始思考配置（旧版日志为 `None`）。
+    initial_thinking: Option<ThinkingConfig>,
+    /// 最近一次生效的策略模式（由当前活跃分支推导）。
+    policy_mode: Option<PolicyMode>,
+    /// 从 `SessionCreated` 根节点固化的初始策略模式（旧版日志为 `None`）。
+    initial_policy_mode: Option<PolicyMode>,
     /// 当前活跃分支上的最新结构化任务清单（由 `TodoListUpdated` 维护，随分叉隔离）。
     todos: Vec<TodoItem>,
     /// 本会话全部分支累计消耗的 Token 统计（包含压缩开销与委派子代理消耗）。
@@ -66,10 +78,16 @@ impl SessionState {
             order: Vec::new(),
             head: None,
             model: None,
+            initial_model: None,
+            provider: None,
+            initial_provider: None,
             system_prompt: None,
             workspace_root: None,
             title: None,
             thinking: None,
+            initial_thinking: None,
+            policy_mode: None,
+            initial_policy_mode: None,
             todos: Vec::new(),
             cumulative_usage: TokenUsage::default(),
         }
@@ -97,9 +115,24 @@ impl SessionState {
         self.head
     }
 
-    /// 返回会话根节点配置的默认模型名（若已初始化）。
+    /// 返回当前活跃分支生效的模型名（若已初始化）。
     pub fn model(&self) -> Option<&str> {
         self.model.as_deref()
+    }
+
+    /// 返回会话根节点固化的初始模型名（若已初始化）。
+    pub fn initial_model(&self) -> Option<&str> {
+        self.initial_model.as_deref()
+    }
+
+    /// 返回当前活跃分支生效的 Provider 标识（如有）。
+    pub fn provider(&self) -> Option<&str> {
+        self.provider.as_deref()
+    }
+
+    /// 返回会话根节点固化的初始 Provider 标识（如有）。
+    pub fn initial_provider(&self) -> Option<&str> {
+        self.initial_provider.as_deref()
     }
 
     /// 返回会话根节点配置的基础系统提示词（若已初始化）。
@@ -120,6 +153,21 @@ impl SessionState {
     /// 返回当前活跃分支最新持久化的思考配置（如有）。
     pub const fn thinking(&self) -> Option<&ThinkingConfig> {
         self.thinking.as_ref()
+    }
+
+    /// 返回会话根节点固化的初始思考配置（旧版日志为 `None`）。
+    pub const fn initial_thinking(&self) -> Option<&ThinkingConfig> {
+        self.initial_thinking.as_ref()
+    }
+
+    /// 返回当前活跃分支最新持久化的策略模式（如有）。
+    pub const fn policy_mode(&self) -> Option<PolicyMode> {
+        self.policy_mode
+    }
+
+    /// 返回会话根节点固化的初始策略模式（旧版日志为 `None`）。
+    pub const fn initial_policy_mode(&self) -> Option<PolicyMode> {
+        self.initial_policy_mode
     }
 
     /// 返回当前活跃分支上的结构化任务清单快照。
@@ -194,15 +242,37 @@ impl SessionState {
         match &entry.payload {
             EntryPayload::SessionCreated {
                 model,
+                provider,
                 system_prompt,
                 workspace_root,
+                thinking,
+                policy_mode,
             } => {
                 self.model = Some(model.clone());
+                self.initial_model = Some(model.clone());
+                self.provider.clone_from(provider);
+                self.initial_provider.clone_from(provider);
                 self.system_prompt = Some(system_prompt.clone());
                 self.workspace_root.clone_from(workspace_root);
+                self.initial_thinking.clone_from(thinking);
+                if thinking.is_some() {
+                    self.thinking.clone_from(thinking);
+                }
+                self.initial_policy_mode = *policy_mode;
+                if policy_mode.is_some() {
+                    self.policy_mode = *policy_mode;
+                }
             }
-            EntryPayload::ModelChanged { current, .. } => {
+            EntryPayload::ModelChanged {
+                current, provider, ..
+            } => {
                 self.model = Some(current.clone());
+                if provider.is_some() {
+                    self.provider.clone_from(provider);
+                }
+            }
+            EntryPayload::PolicyModeChanged { current, .. } => {
+                self.policy_mode = Some(*current);
             }
             EntryPayload::SessionRenamed { title } => {
                 self.title = Some(title.clone());
@@ -255,15 +325,17 @@ impl SessionState {
         Ok(())
     }
 
-    /// 沿当前活跃分支重算 `model` / `title` / `thinking` / `todos`，委托协议层权威实现消除漂移。
+    /// 沿当前活跃分支重算 `model` / `provider` / `title` / `thinking` / `policy_mode` / `todos`，委托协议层权威实现消除漂移。
     fn recompute_active_branch_metadata(&mut self) {
         let Ok(branch) = self.active_branch() else {
             return;
         };
         let meta = medal_protocol::derive_active_branch_meta(branch);
         self.model = meta.model;
+        self.provider = meta.provider;
         self.title = meta.title;
         self.thinking = meta.thinking;
+        self.policy_mode = meta.policy_mode;
         self.todos = meta.todos;
     }
 
@@ -363,8 +435,11 @@ mod tests {
             100,
             EntryPayload::SessionCreated {
                 model: "claude-sonnet-4".to_owned(),
+                provider: Some("anthropic".to_owned()),
                 system_prompt: "sys".to_owned(),
                 workspace_root: Some("/tmp/repo".to_owned()),
+                thinking: None,
+                policy_mode: None,
             },
         );
         let e2 = mk_entry(
@@ -429,8 +504,11 @@ mod tests {
             100,
             EntryPayload::SessionCreated {
                 model: "m".to_owned(),
+                provider: None,
                 system_prompt: "s".to_owned(),
                 workspace_root: None,
+                thinking: None,
+                policy_mode: None,
             },
         );
         state.apply(root.clone()).unwrap();
@@ -477,8 +555,13 @@ mod tests {
             100,
             EntryPayload::SessionCreated {
                 model: "claude-sonnet-5-6".to_owned(),
+                provider: Some("anthropic".to_owned()),
                 system_prompt: "sys".to_owned(),
                 workspace_root: Some("/tmp/ws".to_owned()),
+                thinking: Some(ThinkingConfig::adaptive(
+                    medal_protocol::ReasoningEffort::Medium,
+                )),
+                policy_mode: Some(PolicyMode::Standard),
             },
         );
         let u1 = mk_entry(
@@ -501,6 +584,7 @@ mod tests {
             EntryPayload::ModelChanged {
                 previous: "claude-sonnet-5-6".to_owned(),
                 current: "gpt-6.3-astra".to_owned(),
+                provider: Some("openai".to_owned()),
             },
         );
         let u2 = mk_entry(
@@ -537,8 +621,11 @@ mod tests {
             100,
             EntryPayload::SessionCreated {
                 model: "claude-sonnet-5-6".to_owned(),
+                provider: Some("anthropic".to_owned()),
                 system_prompt: "sys".to_owned(),
                 workspace_root: None,
+                thinking: None,
+                policy_mode: Some(PolicyMode::Standard),
             },
         );
         let rename_a = mk_entry(
@@ -554,6 +641,7 @@ mod tests {
             EntryPayload::ModelChanged {
                 previous: "claude-sonnet-5-6".to_owned(),
                 current: "gpt-6.3-astra".to_owned(),
+                provider: Some("openai".to_owned()),
             },
         );
         let thinking_a = mk_entry(
@@ -561,6 +649,14 @@ mod tests {
             220,
             EntryPayload::ThinkingChanged {
                 thinking: ThinkingConfig::adaptive(medal_protocol::ReasoningEffort::High),
+            },
+        );
+        let policy_a = mk_entry(
+            Some(thinking_a.id),
+            230,
+            EntryPayload::PolicyModeChanged {
+                previous: PolicyMode::Standard,
+                current: PolicyMode::BypassApprovals,
             },
         );
         let switched = mk_entry(
@@ -571,13 +667,23 @@ mod tests {
             },
         );
 
-        for e in [&root, &rename_a, &model_a, &thinking_a, &switched] {
+        for e in [
+            &root,
+            &rename_a,
+            &model_a,
+            &thinking_a,
+            &policy_a,
+            &switched,
+        ] {
             state.apply(e.clone()).unwrap();
         }
 
-        // BranchSwitched 后 head 精准指向 root，且不再受废弃分支的 model/title/thinking 污染
+        // BranchSwitched 后 head 精准指向 root，且不再受废弃分支的 model/provider/title/thinking/policy 污染
         assert_eq!(state.head(), Some(root.id));
         assert_eq!(state.model(), Some("claude-sonnet-5-6"));
+        assert_eq!(state.provider(), Some("anthropic"));
+        assert_eq!(state.policy_mode(), Some(PolicyMode::Standard));
+        assert_eq!(state.initial_policy_mode(), Some(PolicyMode::Standard));
         assert_eq!(state.title(), None);
         assert_eq!(state.thinking(), None);
         let active_ids: Vec<EntryId> = state
@@ -596,8 +702,11 @@ mod tests {
             100,
             EntryPayload::SessionCreated {
                 model: "claude-sonnet-5-6".to_owned(),
+                provider: Some("anthropic".to_owned()),
                 system_prompt: "sys".to_owned(),
                 workspace_root: None,
+                thinking: None,
+                policy_mode: None,
             },
         );
         let rename_a = mk_entry(
@@ -613,6 +722,7 @@ mod tests {
             EntryPayload::ModelChanged {
                 previous: "claude-sonnet-5-6".to_owned(),
                 current: "gpt-6.3-astra".to_owned(),
+                provider: Some("openai".to_owned()),
             },
         );
         let thinking_a = mk_entry(
@@ -637,7 +747,66 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rebuilt.model(), Some("claude-sonnet-5-6"));
+        assert_eq!(rebuilt.provider(), Some("anthropic"));
         assert_eq!(rebuilt.title(), None);
         assert_eq!(rebuilt.thinking(), None);
+    }
+
+    #[test]
+    fn fork_to_reverts_initial_provider_thinking_and_policy_mode() {
+        let mut state = SessionState::new(SessionId::new());
+        let init_thinking = ThinkingConfig::adaptive(medal_protocol::ReasoningEffort::Medium);
+        let root = mk_entry(
+            None,
+            100,
+            EntryPayload::SessionCreated {
+                model: "claude-sonnet-5-6".to_owned(),
+                provider: Some("anthropic".to_owned()),
+                system_prompt: "sys".to_owned(),
+                workspace_root: Some("/repo".to_owned()),
+                thinking: Some(init_thinking.clone()),
+                policy_mode: Some(PolicyMode::Standard),
+            },
+        );
+        let changed_model = mk_entry(
+            Some(root.id),
+            200,
+            EntryPayload::ModelChanged {
+                previous: "claude-sonnet-5-6".to_owned(),
+                current: "gpt-6.3-astra".to_owned(),
+                provider: Some("openai".to_owned()),
+            },
+        );
+        let changed_policy = mk_entry(
+            Some(changed_model.id),
+            210,
+            EntryPayload::PolicyModeChanged {
+                previous: PolicyMode::Standard,
+                current: PolicyMode::AutoEdit,
+            },
+        );
+        let changed_thinking = mk_entry(
+            Some(changed_policy.id),
+            220,
+            EntryPayload::ThinkingChanged {
+                thinking: ThinkingConfig::disabled(),
+            },
+        );
+
+        for e in [&root, &changed_model, &changed_policy, &changed_thinking] {
+            state.apply(e.clone()).unwrap();
+        }
+        assert_eq!(state.model(), Some("gpt-6.3-astra"));
+        assert_eq!(state.provider(), Some("openai"));
+        assert_eq!(state.policy_mode(), Some(PolicyMode::AutoEdit));
+        assert_eq!(state.thinking(), Some(&ThinkingConfig::disabled()));
+        assert_eq!(state.initial_thinking(), Some(&init_thinking));
+        assert_eq!(state.initial_policy_mode(), Some(PolicyMode::Standard));
+
+        state.fork_to(root.id).unwrap();
+        assert_eq!(state.model(), Some("claude-sonnet-5-6"));
+        assert_eq!(state.provider(), Some("anthropic"));
+        assert_eq!(state.policy_mode(), Some(PolicyMode::Standard));
+        assert_eq!(state.thinking(), Some(&init_thinking));
     }
 }

@@ -131,6 +131,7 @@ async fn reconfigure_swaps_same_model_without_model_changed_and_records_when_mod
     handle
         .reconfigure(RuntimeReconfigSpec {
             model_id: "model-a".to_owned(),
+            provider_id: None,
             provider: Arc::new(FixedProvider("reloaded")),
             compactor: Arc::new(DeterministicCompactor),
             budget: ContextBudget {
@@ -140,7 +141,7 @@ async fn reconfigure_swaps_same_model_without_model_changed_and_records_when_mod
             max_tokens: 4096,
             thinking: ThinkingConfig::disabled(),
             cache_ttl: CacheTtl::Extended,
-            max_turn_steps: 12,
+            max_turn_steps: Some(12),
             registry: None,
             sandbox: Some((Arc::new(StubSandbox), true)),
             policy: None,
@@ -173,13 +174,14 @@ async fn reconfigure_swaps_same_model_without_model_changed_and_records_when_mod
     handle
         .reconfigure(RuntimeReconfigSpec {
             model_id: "model-b".to_owned(),
+            provider_id: Some("openai".to_owned()),
             provider: Arc::new(FixedProvider("b-reply")),
             compactor: Arc::new(DeterministicCompactor),
             budget: ContextBudget::default(),
             max_tokens: 8192,
             thinking: ThinkingConfig::disabled(),
             cache_ttl: CacheTtl::Standard,
-            max_turn_steps: 20,
+            max_turn_steps: Some(20),
             registry: None,
             sandbox: None,
             policy: None,
@@ -592,8 +594,11 @@ fn find_safe_proactive_cut_does_not_deadlock_on_orphan_tool_use() {
         10,
         EntryPayload::SessionCreated {
             model: "m".to_owned(),
+            provider: None,
             system_prompt: "s".to_owned(),
             workspace_root: None,
+            thinking: None,
+            policy_mode: None,
         },
     );
     let u1 = SessionEntry::new(
@@ -674,8 +679,10 @@ async fn consume_model_stream_handles_max_tokens_partial_tool_call_gracefully() 
         override_timeout: None,
     }))
     .unwrap();
+    let mut cfg1 = RuntimeConfig::new("m", "s", ".");
+    cfg1.max_token_continuations = 0;
     let (handle1, mut rx1) = AgentRuntime::spawn_new(
-        RuntimeConfig::new("m", "s", "."),
+        cfg1,
         RuntimeDeps {
             provider: p1,
             store: store1,
@@ -849,7 +856,7 @@ fn find_safe_overflow_cut_preserves_latest_tool_results_step() {
     );
     let tail = vec![&u1, &a1, &tr1, &a2, &tr2];
     // 应保留最新的 (a2, tr2) 对，只压缩 [u1, a1, tr1]
-    assert_eq!(find_safe_overflow_cut(&tail, u1.id), 3);
+    assert_eq!(find_safe_overflow_cut(&tail, u1.id), Some(3));
 }
 
 struct GateTool {
@@ -995,8 +1002,10 @@ async fn max_tokens_truncated_tool_call_with_active_thinking_emits_notice_and_te
         override_timeout: None,
     }))
     .unwrap();
+    let mut cfg_mt = RuntimeConfig::new("m", "s", ".");
+    cfg_mt.max_token_continuations = 0;
     let (handle, mut rx) = AgentRuntime::spawn_new(
-        RuntimeConfig::new("m", "s", "."),
+        cfg_mt,
         RuntimeDeps {
             provider,
             store: Arc::clone(&store) as Arc<dyn SessionStore>,

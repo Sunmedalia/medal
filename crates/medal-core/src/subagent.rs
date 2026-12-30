@@ -32,6 +32,9 @@ use crate::truncation::TruncationConfig;
 /// 子代理默认最大并发数量（防止多只读调研子代理瞬间并发打爆上游限流）。
 pub const DEFAULT_SUBAGENT_MAX_CONCURRENCY: usize = 4;
 
+/// 子代理默认墙钟超时上限（10 分钟，防止无限步数子代理失控挂死）。
+pub const DEFAULT_SUBAGENT_TIMEOUT: Duration = Duration::from_secs(600);
+
 const MAX_PROPAGATED_ERROR_CHARS: usize = 512;
 
 /// 经 [`SubagentModelResolver`] 解析后的子代理目标模型与 Provider 依赖包。
@@ -77,8 +80,10 @@ pub struct SubagentSpec {
     pub read_only: bool,
     /// 允许子代理使用的工具白名单（为 `None` 时继承父注册表，仍受收紧后策略制约）。
     pub allowed_tools: Option<BTreeSet<String>>,
-    /// 子代理允许执行的最大推理迭代步数，防止失控消耗。
-    pub max_steps: usize,
+    /// 子代理允许执行的最大推理迭代步数（`None` 或 `Some(0)` 表示无步数上限，由超时与死循环护栏兜底）。
+    pub max_steps: Option<usize>,
+    /// 子代理单次运行的墙钟超时上限（`None` 时继承 [`SubagentSpawner::default_timeout`]）。
+    pub timeout: Option<Duration>,
 }
 
 /// 子代理执行完毕后汇总返回给父代理的精简结果。
@@ -123,10 +128,24 @@ pub struct SubagentSpawner {
     pub projection: ProjectionConfig,
     /// 单次工具默认超时。
     pub default_tool_timeout: Duration,
+    /// 子代理默认墙钟超时上限（默认 10 分钟，当 [`SubagentSpec::timeout`] 为 `None` 时生效）。
+    pub default_timeout: Option<Duration>,
     /// 截断配置。
     pub truncation: TruncationConfig,
     /// 是否启用了 OS 沙箱。
     pub sandbox_enabled: bool,
+    /// 继承自父运行时的模型瞬时/断流重试次数上限。
+    pub max_provider_retries: u32,
+    /// 继承自父运行时的指数退避基础间隔。
+    pub retry_base_delay: Duration,
+    /// 继承自父运行时的退避上限。
+    pub max_retry_delay: Duration,
+    /// 继承自父运行时的相同失败工具调用告警阈值。
+    pub doom_loop_warn_threshold: usize,
+    /// 继承自父运行时的相同失败工具调用熔断阈值。
+    pub doom_loop_break_threshold: usize,
+    /// 继承自父运行时的连续全失败工具步熔断阈值。
+    pub max_consecutive_error_steps: usize,
     /// 可选跨模型/跨提供商路由解析器。
     pub model_resolver: Option<Arc<dyn SubagentModelResolver>>,
     /// 可选并发限流信号量（推荐多个并行子代理共享同一实例以防止打爆限流）。
@@ -138,6 +157,7 @@ impl fmt::Debug for SubagentSpawner {
         f.debug_struct("SubagentSpawner")
             .field("base_model", &self.base_model)
             .field("workspace_root", &self.workspace_root)
+            .field("default_timeout", &self.default_timeout)
             .field("registry", &self.registry)
             .field("has_model_resolver", &self.model_resolver.is_some())
             .field("has_concurrency_limit", &self.concurrency_limit.is_some())
@@ -157,6 +177,25 @@ impl SubagentSpawner {
     #[must_use]
     pub fn with_model_resolver(mut self, resolver: Arc<dyn SubagentModelResolver>) -> Self {
         self.model_resolver = Some(resolver);
+        self
+    }
+
+    /// 配置子代理默认墙钟超时上限。
+    #[must_use]
+    pub const fn with_default_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.default_timeout = timeout;
+        self
+    }
+
+    /// 从父级 [`RuntimeConfig`] 同步重试退避与死循环/错误连续步护栏参数。
+    #[must_use]
+    pub const fn with_runtime_guardrails(mut self, cfg: &RuntimeConfig) -> Self {
+        self.max_provider_retries = cfg.max_provider_retries;
+        self.retry_base_delay = cfg.retry_base_delay;
+        self.max_retry_delay = cfg.max_retry_delay;
+        self.doom_loop_warn_threshold = cfg.doom_loop_warn_threshold;
+        self.doom_loop_break_threshold = cfg.doom_loop_break_threshold;
+        self.max_consecutive_error_steps = cfg.max_consecutive_error_steps;
         self
     }
 
@@ -250,6 +289,9 @@ impl SubagentSpawner {
             child_projection.thinking = thinking;
         }
 
+        let effective_max_steps = spec.max_steps.filter(|&n| n > 0);
+        let effective_timeout = spec.timeout.or(self.default_timeout);
+
         let child_config = RuntimeConfig {
             model,
             system_prompt: spec.system_prompt,
@@ -258,7 +300,14 @@ impl SubagentSpawner {
             projection: child_projection,
             truncation: self.truncation.clone(),
             default_tool_timeout: self.default_tool_timeout,
-            max_turn_steps: spec.max_steps.max(1),
+            max_turn_steps: effective_max_steps,
+            max_turn_duration: effective_timeout,
+            max_provider_retries: self.max_provider_retries,
+            retry_base_delay: self.retry_base_delay,
+            max_retry_delay: self.max_retry_delay,
+            doom_loop_warn_threshold: self.doom_loop_warn_threshold,
+            doom_loop_break_threshold: self.doom_loop_break_threshold,
+            max_consecutive_error_steps: self.max_consecutive_error_steps,
             is_subagent: true,
             allow_user_questions: false,
             synthesize_on_max_steps: true,
@@ -317,6 +366,18 @@ async fn drive_child_events(
                         step_text.clear();
                         progress.emit(format!("[subagent] running {tool_name}"));
                     }
+                    Some(AgentEvent::StepRetry {
+                        attempt,
+                        max_attempts,
+                        reason,
+                        ..
+                    }) => {
+                        // 丢弃未落盘重试步已累积的临时流式文本，避免与重试成功后的正文拼接重复
+                        step_text.clear();
+                        progress.emit(format!(
+                            "[subagent] retrying step ({attempt}/{max_attempts}): {reason}"
+                        ));
+                    }
                     Some(AgentEvent::ToolFinished { tool_name, is_error, .. }) => {
                         let status = if is_error { "failed" } else { "done" };
                         progress.emit(format!("[subagent] {tool_name} {status}"));
@@ -342,12 +403,13 @@ async fn drive_child_events(
                             stop_reason,
                         });
                     }
-                    Some(AgentEvent::Error { code, message, turn_id, recoverable }) => {
+                    Some(AgentEvent::Error { code, message, recoverable, .. }) => {
                         let sanitized = sanitize_subagent_error(&message);
                         let formatted = format!("subagent error ({code:?}): {sanitized}");
-                        tracing::warn!(%child_session_id, ?code, %sanitized, "subagent error");
+                        tracing::warn!(%child_session_id, ?code, %sanitized, recoverable, "subagent error");
                         last_error = Some(formatted.clone());
-                        if turn_id.is_some() || !recoverable {
+                        // 仅不可恢复错误立即终止子代理；可恢复警告/重试/单工具隔离错误绝不误杀运行中子代理
+                        if !recoverable {
                             let _ = handle.shutdown().await;
                             return Err(CoreError::Tool(ToolError::ExecutionFailed {
                                 message: formatted,

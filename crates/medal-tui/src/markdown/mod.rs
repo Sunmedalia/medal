@@ -20,6 +20,7 @@ use crate::wrap::{
 use highlight::FenceHighlighter;
 #[cfg(test)]
 use highlight::highlight_code_line;
+pub(crate) use highlight::highlight_lines_untruncated;
 #[cfg(test)]
 use ratatui::style::Color;
 use table::TableBuilder;

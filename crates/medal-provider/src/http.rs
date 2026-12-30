@@ -758,7 +758,21 @@ pub(crate) fn classify_http_error(
                 ProviderError::InvalidRequest { message }
             }
         }
-        408 | 409 | 500..=599 => ProviderError::Transient {
+        500 => {
+            if looks_like_context_overflow(body) {
+                ProviderError::ContextOverflow {
+                    prompt_tokens: None,
+                    limit: None,
+                    message,
+                }
+            } else {
+                ProviderError::Transient {
+                    status: Some(code),
+                    message,
+                }
+            }
+        }
+        408 | 409 | 501..=599 => ProviderError::Transient {
             status: Some(code),
             message,
         },
@@ -781,6 +795,8 @@ pub(crate) fn classify_stream_error(
         || code.contains("rate_limit")
         || ty.contains("too_many_requests")
         || code.contains("too_many_requests")
+        || ty.contains("resource_exhausted")
+        || code.contains("resource_exhausted")
     {
         return ProviderError::RateLimited {
             retry_after: None,
@@ -790,8 +806,10 @@ pub(crate) fn classify_stream_error(
 
     if matches!(status, Some(401 | 403))
         || ty.contains("authentication")
+        || ty.contains("unauthenticated")
         || ty.contains("permission")
         || code.contains("auth")
+        || code.contains("unauthenticated")
         || code.contains("invalid_api_key")
         || code.contains("permission")
     {
@@ -823,8 +841,16 @@ pub(crate) fn classify_stream_error(
         || code.contains("server_error")
         || ty.contains("internal_error")
         || code.contains("internal_error")
+        || ty == "internal"
+        || code == "internal"
         || ty.contains("service_unavailable")
         || code.contains("service_unavailable")
+        || ty == "unavailable"
+        || code == "unavailable"
+        || ty == "aborted"
+        || code == "aborted"
+        || ty.contains("deadline_exceeded")
+        || code.contains("deadline_exceeded")
         || ty.contains("timeout")
         || code.contains("timeout")
         || ty == "api_error"
@@ -840,6 +866,8 @@ pub(crate) fn classify_stream_error(
 
     if matches!(status, Some(400 | 422))
         || ty == "invalid_request_error"
+        || ty == "invalid_argument"
+        || code == "invalid_argument"
         || ty == "request_too_large"
     {
         return ProviderError::InvalidRequest { message };
@@ -883,6 +911,11 @@ pub(crate) fn looks_like_context_overflow(body: &str) -> bool {
         || lower.contains("token limit exceeded")
         || lower.contains("input is too long")
         || lower.contains("exceeds the maximum")
+        || lower.contains("exceeds the maximum number of tokens")
+        || lower.contains("reduce the length")
+        || lower.contains("context window")
+        || lower.contains("token count exceeds")
+        || lower.contains("request payload size exceeds")
 }
 
 /// 将 [`MediaSource`] 解析为标准 Base64 编码字符串（支持内联 Base64 与经 SHA-256 完整性校验的本地 `BlobRef`）。
@@ -1367,6 +1400,36 @@ mod tests {
                 ..
             }
         ));
+
+        // 部分代理会将上下文溢出包装为 HTTP 500：必须识别为 ContextOverflow 而非盲目重试
+        assert!(matches!(
+            classify_http_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &empty,
+                "Please reduce the length of the messages."
+            ),
+            ProviderError::ContextOverflow { .. }
+        ));
+        assert!(matches!(
+            classify_http_error(StatusCode::INTERNAL_SERVER_ERROR, &empty, "upstream panic"),
+            ProviderError::Transient {
+                status: Some(500),
+                ..
+            }
+        ));
+        for phrase in [
+            "Please reduce the length of your prompt",
+            "exceeded model context window",
+            "Input token count exceeds limit",
+            "input is too long for this model",
+            "The input exceeds the maximum number of tokens",
+            "Request payload size exceeds the limit",
+        ] {
+            assert!(
+                looks_like_context_overflow(phrase),
+                "expected overflow detection for: {phrase}"
+            );
+        }
     }
 
     #[test]

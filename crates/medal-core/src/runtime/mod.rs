@@ -12,6 +12,7 @@
 mod actor;
 mod compaction_plan;
 mod config;
+mod guardrails;
 mod handle;
 mod journal;
 mod stream;
@@ -20,7 +21,7 @@ mod turn;
 #[cfg(test)]
 mod tests;
 
-use medal_protocol::{AgentEvent, EntryPayload, SessionEntry, SessionId};
+use medal_protocol::{AgentEvent, EntryPayload, SessionEntry, SessionId, ThinkingConfig};
 use tokio::sync::mpsc;
 
 use crate::error::{CoreError, StateError};
@@ -50,19 +51,23 @@ impl AgentRuntime {
     ) -> Result<(SessionHandle, mpsc::Receiver<AgentEvent>), CoreError> {
         let session_id = SessionId::new();
         let mut state = SessionState::new(session_id);
+        let initial_thinking = config.projection.thinking.clone();
         let root = SessionEntry::new(
             None,
             now_ms(),
             EntryPayload::SessionCreated {
                 model: config.model.clone(),
+                provider: config.provider.clone(),
                 system_prompt: config.system_prompt.clone(),
                 workspace_root: Some(config.workspace_root.display().to_string()),
+                thinking: Some(initial_thinking.clone()),
+                policy_mode: Some(deps.policy.mode()),
             },
         );
         deps.store.append(&session_id, &root).await?;
         state.apply(root)?;
 
-        Self::spawn_actor(state, config, deps).await
+        Self::spawn_actor(state, config, deps, initial_thinking).await
     }
 
     /// 从持久化 [`crate::ports::SessionStore`] 恢复已有会话（重建 DAG，权限取自当前调用方）并启动后台 Actor。
@@ -77,25 +82,34 @@ impl AgentRuntime {
             return Err(CoreError::State(StateError::EmptySession));
         }
 
-        // 历史 PolicyModeChanged 只用于审计。投影和压缩必须使用本次 Provider 绑定的模型。
+        // 先捕获调用方基础思考配置作为旧日志回退基线，避免被恢复后的活跃分支 thinking 覆盖。
+        let caller_thinking = config.projection.thinking.clone();
+        let initial_thinking = state.initial_thinking().cloned().unwrap_or(caller_thinking);
+
+        // 历史 PolicyModeChanged 只用于审计（CLI/控制面可按需将恢复的 PolicyMode 传入 deps.policy）。
+        // 投影和压缩必须使用本次 Provider 绑定的模型。
         config
             .projection
             .model_override
             .get_or_insert_with(|| config.model.clone());
-        // 若调用方未在启动配置中显式启用思考模式，则延续活跃分支上持久化的 ThinkingChanged。
-        if !config.projection.thinking.is_enabled()
+        if config.provider.is_none() {
+            config.provider = state.provider().map(str::to_owned);
+        }
+        // 当 use_saved_thinking 为 true 且活跃分支持久化了思考配置时，恢复该配置（包含显式关闭思考）。
+        if config.use_saved_thinking
             && let Some(saved_thinking) = state.thinking().cloned()
         {
             config.projection.thinking = saved_thinking;
         }
 
-        Self::spawn_actor(state, config, deps).await
+        Self::spawn_actor(state, config, deps, initial_thinking).await
     }
 
     async fn spawn_actor(
         state: SessionState,
         config: RuntimeConfig,
         deps: RuntimeDeps,
+        initial_thinking: ThinkingConfig,
     ) -> Result<(SessionHandle, mpsc::Receiver<AgentEvent>), CoreError> {
         let session_id = state.session_id();
         let head_entry_id = state.head();
@@ -111,7 +125,7 @@ impl AgentRuntime {
             })
             .await;
 
-        let actor = SessionActor::new(state, config, deps, cmd_rx, event_tx);
+        let actor = SessionActor::new(state, config, deps, initial_thinking, cmd_rx, event_tx);
         tokio::spawn(actor.run());
 
         Ok((SessionHandle { session_id, cmd_tx }, event_rx))

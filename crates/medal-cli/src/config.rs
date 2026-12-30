@@ -6,8 +6,10 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use medal_core::{CacheTtl, ContextBudget, PolicyRule, ReasoningEffort, ThinkingConfig};
-use medal_protocol::PolicyMode;
+use medal_core::{
+    CacheTtl, ContextBudget, PolicyRule, ReasoningEffort, SessionState, ThinkingConfig,
+};
+use medal_protocol::{EntryId, PolicyMode, SessionEntry, SessionId, TodoItem};
 use medal_provider::{CatalogModelEntry, HttpClientConfig, ModelCatalog, WireProtocol};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
@@ -21,6 +23,7 @@ use crate::error::CliError;
 use crate::memory::{MemoryFile, compose_system_prompt, discover_memory_files};
 pub use crate::prompt::DEFAULT_SYSTEM_PROMPT;
 use crate::prompt::compose_default_base_prompt;
+use crate::render::format_policy_mode;
 pub use crate::trust::{
     default_trusted_projects_path, is_project_config_trusted, is_project_config_trusted_at,
     project_config_sha256, record_project_config_trust, record_project_config_trust_at,
@@ -105,9 +108,45 @@ pub struct FileConfig {
     /// 单步最大生成 Token 数。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
-    /// 单轮 Turn 最大推理-工具循环步数。
+    /// 单轮 Turn 最大推理-工具循环步数（`0` 或省略表示无步数上限）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_turn_steps: Option<usize>,
+    /// 子代理默认最大推理步数（`0` 或省略表示无步数上限）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_subagent_steps: Option<usize>,
+    /// 单轮 Turn 最大墙钟持续时间（秒；`0` 或省略表示不限）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_turn_duration_secs: Option<u64>,
+    /// 子代理默认墙钟超时时间（秒；默认 `600`，`0` 表示不限）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subagent_timeout_secs: Option<u64>,
+    /// 模型瞬时/限流/断流错误最大重试次数（默认 `5`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_provider_retries: Option<u32>,
+    /// `StopReason::MaxTokens` 自动续写最大次数（默认 `3`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_token_continuations: Option<usize>,
+    /// 回合结束前未完成 `todo_write` 收口提醒最大次数（默认 `2`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_todo_closure_nudges: Option<usize>,
+    /// 滑窗内相同失败工具调用告警阈值（默认 `3`，`0` 表示禁用）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub doom_loop_warn_threshold: Option<usize>,
+    /// 滑窗内相同失败工具调用硬熔断阈值（默认 `5`，`0` 表示禁用）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub doom_loop_break_threshold: Option<usize>,
+    /// 连续全失败工具步熔断阈值（默认 `8`，`0` 表示禁用）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_consecutive_error_steps: Option<usize>,
+    /// 达到步数或墙钟上限后是否自动执行总结步（默认 `true`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub synthesize_on_max_steps: Option<bool>,
+    /// 是否强制要求编辑/覆写已有文件前先执行 `read_file`（默认 `true`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strict_read_before_edit: Option<bool>,
+    /// 会话恢复偏好配置（`[resume]`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume: Option<ResumeFileConfig>,
     /// 附加的声明式权限策略规则（全局规则在先，项目规则追加在后）。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub policy_rules: Vec<PolicyRule>,
@@ -163,6 +202,21 @@ impl fmt::Debug for FileConfig {
             .field("load_project_memory", &self.load_project_memory)
             .field("max_tokens", &self.max_tokens)
             .field("max_turn_steps", &self.max_turn_steps)
+            .field("max_subagent_steps", &self.max_subagent_steps)
+            .field("max_turn_duration_secs", &self.max_turn_duration_secs)
+            .field("subagent_timeout_secs", &self.subagent_timeout_secs)
+            .field("max_provider_retries", &self.max_provider_retries)
+            .field("max_token_continuations", &self.max_token_continuations)
+            .field("max_todo_closure_nudges", &self.max_todo_closure_nudges)
+            .field("doom_loop_warn_threshold", &self.doom_loop_warn_threshold)
+            .field("doom_loop_break_threshold", &self.doom_loop_break_threshold)
+            .field(
+                "max_consecutive_error_steps",
+                &self.max_consecutive_error_steps,
+            )
+            .field("synthesize_on_max_steps", &self.synthesize_on_max_steps)
+            .field("strict_read_before_edit", &self.strict_read_before_edit)
+            .field("resume", &self.resume)
             .field("policy_rules", &self.policy_rules)
             .field("extra_headers", &redacted_headers)
             .field("api_version", &self.api_version)
@@ -324,7 +378,85 @@ impl SandboxPreferences {
     }
 }
 
-/// TOML `[tui]` 配置节（全屏启动、鼠标滚轮滚动、代码块行号、实时思考展开、配色主题与底部状态栏）。
+const fn default_true() -> bool {
+    true
+}
+
+/// TOML `[resume]` 配置文件节（区分未配置与显式配置以便 `project > global > default` 合并）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct ResumeFileConfig {
+    /// 恢复会话时是否还原会话持久化的模型与 Provider（默认 `true`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restore_model: Option<bool>,
+    /// 恢复会话时是否还原会话持久化的推理/思考档位（默认 `true`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restore_effort: Option<bool>,
+    /// 恢复会话时是否还原会话持久化的策略模式（默认 `true`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restore_mode: Option<bool>,
+    /// 恢复会话时是否自动还原 `BypassApprovals` / `DangerouslyBypassAll` 模式（默认 `true`；设为 `false` 则降级为 `Standard` 并告警）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restore_bypass_modes: Option<bool>,
+}
+
+/// 合并四级来源后的生效会话恢复偏好配置（全部默认 `true`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct ResumeConfig {
+    /// 恢复会话时是否还原模型与 Provider（默认 `true`）。
+    #[serde(default = "default_true")]
+    pub restore_model: bool,
+    /// 恢复会话时是否还原推理/思考档位（默认 `true`）。
+    #[serde(default = "default_true")]
+    pub restore_effort: bool,
+    /// 恢复会话时是否还原策略模式（默认 `true`）。
+    #[serde(default = "default_true")]
+    pub restore_mode: bool,
+    /// 恢复会话时是否允许自动还原高危 Bypass 模式（默认 `true`）。
+    #[serde(default = "default_true")]
+    pub restore_bypass_modes: bool,
+}
+
+impl Default for ResumeConfig {
+    fn default() -> Self {
+        Self {
+            restore_model: true,
+            restore_effort: true,
+            restore_mode: true,
+            restore_bypass_modes: true,
+        }
+    }
+}
+
+impl ResumeConfig {
+    /// 按 `项目 .medal.toml > 全局 config.toml > 默认 true` 合并 `[resume]` 配置。
+    pub(crate) fn merge(proj: Option<&ResumeFileConfig>, glob: Option<&ResumeFileConfig>) -> Self {
+        let def = Self::default();
+        Self {
+            restore_model: proj
+                .and_then(|r| r.restore_model)
+                .or_else(|| glob.and_then(|r| r.restore_model))
+                .unwrap_or(def.restore_model),
+            restore_effort: proj
+                .and_then(|r| r.restore_effort)
+                .or_else(|| glob.and_then(|r| r.restore_effort))
+                .unwrap_or(def.restore_effort),
+            restore_mode: proj
+                .and_then(|r| r.restore_mode)
+                .or_else(|| glob.and_then(|r| r.restore_mode))
+                .unwrap_or(def.restore_mode),
+            restore_bypass_modes: proj
+                .and_then(|r| r.restore_bypass_modes)
+                .or_else(|| glob.and_then(|r| r.restore_bypass_modes))
+                .unwrap_or(def.restore_bypass_modes),
+        }
+    }
+}
+
+/// TOML `[tui]` 配置节（全屏启动、鼠标滚轮滚动、代码块行号、实时思考展开、配色主题、工具展开与底部状态栏）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TuiFileConfig {
@@ -346,9 +478,12 @@ pub struct TuiFileConfig {
     /// 自定义终端语义配色主题配置（`[tui.theme]`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<medal_tui::ThemeConfig>,
+    /// 渐进式工具命令/输出展开行数配置（`[tui.expand]`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expand: Option<medal_tui::ExpandConfig>,
 }
 
-/// 合并四级来源后的生效 TUI 界面、主题与状态栏偏好设置。
+/// 合并四级来源后的生效 TUI 界面、主题、工具展开与状态栏偏好设置。
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct TuiPreferences {
@@ -364,6 +499,8 @@ pub struct TuiPreferences {
     pub status_bar: medal_tui::StatusBarConfig,
     /// 当前生效的终端配色主题配置。
     pub theme: medal_tui::ThemeConfig,
+    /// 当前生效的工具命令/输出渐进式展开配置。
+    pub expand: medal_tui::ExpandConfig,
 }
 
 impl Default for TuiPreferences {
@@ -375,6 +512,7 @@ impl Default for TuiPreferences {
             show_live_thinking: false,
             status_bar: medal_tui::StatusBarConfig::default(),
             theme: medal_tui::ThemeConfig::default(),
+            expand: medal_tui::ExpandConfig::default(),
         }
     }
 }
@@ -413,6 +551,10 @@ impl TuiPreferences {
                 .and_then(|t| t.theme.clone())
                 .or_else(|| glob.and_then(|t| t.theme.clone()))
                 .unwrap_or(def.theme),
+            expand: proj
+                .and_then(|t| t.expand.clone())
+                .or_else(|| glob.and_then(|t| t.expand.clone()))
+                .unwrap_or(def.expand),
         }
     }
 }
@@ -639,18 +781,52 @@ pub struct ResolvedConfig {
     pub system_prompt: String,
     /// 单步最大生成 Token 数。
     pub max_tokens: u32,
-    /// 单轮 Turn 最大步数上限。
-    pub max_turn_steps: usize,
+    /// 单轮 Turn 最大步数上限（`None` 表示无步数上限）。
+    pub max_turn_steps: Option<usize>,
+    /// 子代理默认最大推理步数上限（`None` 表示无步数上限）。
+    pub max_subagent_steps: Option<usize>,
+    /// 单轮 Turn 最大墙钟持续时间（秒；`None` 表示无限制）。
+    pub max_turn_duration_secs: Option<u64>,
+    /// 子代理默认墙钟超时时间（秒；默认 `Some(600)`，`None` 表示不限）。
+    pub subagent_timeout_secs: Option<u64>,
+    /// 模型瞬时/限流/断流错误最大重试次数（默认 `5`）。
+    pub max_provider_retries: u32,
+    /// `StopReason::MaxTokens` 自动续写最大次数（默认 `3`）。
+    pub max_token_continuations: usize,
+    /// 回合结束前未完成 `todo_write` 收口提醒最大次数（默认 `2`）。
+    pub max_todo_closure_nudges: usize,
+    /// 滑窗内相同失败工具调用告警阈值（默认 `3`，`0` 表示禁用）。
+    pub doom_loop_warn_threshold: usize,
+    /// 滑窗内相同失败工具调用硬熔断阈值（默认 `5`，`0` 表示禁用）。
+    pub doom_loop_break_threshold: usize,
+    /// 连续全失败工具步熔断阈值（默认 `8`，`0` 表示禁用）。
+    pub max_consecutive_error_steps: usize,
+    /// 达到步数或墙钟上限后是否自动执行总结步（默认 `true`）。
+    pub synthesize_on_max_steps: bool,
+    /// 是否强制要求编辑/覆写已有文件前先执行 `read_file`（默认 `true`）。
+    pub strict_read_before_edit: bool,
+    /// 合并后的 `[resume]` 会话恢复偏好设置。
+    pub resume: ResumeConfig,
+    /// 本次启动是否通过 CLI 显式指定了 `--model`（或 `MEDAL_MODEL`）。
+    pub explicit_cli_model: bool,
+    /// 本次启动是否通过 CLI 显式指定了 `--provider`（或 `MEDAL_PROVIDER`）。
+    pub explicit_cli_provider: bool,
+    /// 本次启动是否通过 CLI 显式指定了 `--effort`。
+    pub explicit_cli_effort: bool,
+    /// 本次启动是否通过 CLI 显式指定了 `--mode` / `--permission-mode` / `--full-auto` / `--yolo` / `--sandbox read-only`。
+    pub explicit_cli_mode: bool,
     /// 是否启用 OS 级沙箱。
     pub sandbox_enabled: bool,
     /// 合并后的 OS 沙箱细粒度加固与实用化偏好设置。
     pub sandbox_prefs: SandboxPreferences,
     /// 是否输出 ANSI 彩色样式。
     pub use_color: bool,
-    /// 合并后的 TUI 全屏、滚动、行号、主题与状态栏偏好设置。
+    /// 合并后的 TUI 全屏、滚动、行号、主题、展开与状态栏偏好设置。
     pub tui: TuiPreferences,
     /// 生效的 `[tui.theme]` 配色主题配置（与 `tui.theme` 同步）。
     pub tui_theme: medal_tui::ThemeConfig,
+    /// 生效的 `[tui.expand]` 工具渐进展开配置（与 `tui.expand` 同步）。
+    pub tui_expand: medal_tui::ExpandConfig,
     /// 是否默认展开实时思考预览（与 `tui.show_live_thinking` 同步）。
     pub show_live_thinking: bool,
     /// 解析全局/项目 `config.toml` 时捕获的未知字段或拼写告警列表。
@@ -731,11 +907,31 @@ impl fmt::Debug for ResolvedConfig {
             .field("policy_rules", &self.policy_rules)
             .field("max_tokens", &self.max_tokens)
             .field("max_turn_steps", &self.max_turn_steps)
+            .field("max_subagent_steps", &self.max_subagent_steps)
+            .field("max_turn_duration_secs", &self.max_turn_duration_secs)
+            .field("subagent_timeout_secs", &self.subagent_timeout_secs)
+            .field("max_provider_retries", &self.max_provider_retries)
+            .field("max_token_continuations", &self.max_token_continuations)
+            .field("max_todo_closure_nudges", &self.max_todo_closure_nudges)
+            .field("doom_loop_warn_threshold", &self.doom_loop_warn_threshold)
+            .field("doom_loop_break_threshold", &self.doom_loop_break_threshold)
+            .field(
+                "max_consecutive_error_steps",
+                &self.max_consecutive_error_steps,
+            )
+            .field("synthesize_on_max_steps", &self.synthesize_on_max_steps)
+            .field("strict_read_before_edit", &self.strict_read_before_edit)
+            .field("resume", &self.resume)
+            .field("explicit_cli_model", &self.explicit_cli_model)
+            .field("explicit_cli_provider", &self.explicit_cli_provider)
+            .field("explicit_cli_effort", &self.explicit_cli_effort)
+            .field("explicit_cli_mode", &self.explicit_cli_mode)
             .field("sandbox_enabled", &self.sandbox_enabled)
             .field("sandbox_prefs", &self.sandbox_prefs)
             .field("use_color", &self.use_color)
             .field("tui", &self.tui)
             .field("tui_theme", &self.tui_theme)
+            .field("tui_expand", &self.tui_expand)
             .field("show_live_thinking", &self.show_live_thinking)
             .field("config_warnings", &self.config_warnings)
             .finish_non_exhaustive()
@@ -758,6 +954,18 @@ const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
     "load_project_memory",
     "max_tokens",
     "max_turn_steps",
+    "max_subagent_steps",
+    "max_turn_duration_secs",
+    "subagent_timeout_secs",
+    "max_provider_retries",
+    "max_token_continuations",
+    "max_todo_closure_nudges",
+    "doom_loop_warn_threshold",
+    "doom_loop_break_threshold",
+    "max_consecutive_error_steps",
+    "synthesize_on_max_steps",
+    "strict_read_before_edit",
+    "resume",
     "policy_rules",
     "extra_headers",
     "api_version",
@@ -768,6 +976,13 @@ const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
     "request_timeout_secs",
     "tui",
     "models",
+];
+
+const KNOWN_RESUME_KEYS: &[&str] = &[
+    "restore_model",
+    "restore_effort",
+    "restore_mode",
+    "restore_bypass_modes",
 ];
 
 const KNOWN_SANDBOX_POLICY_KEYS: &[&str] = &[
@@ -788,6 +1003,14 @@ const KNOWN_TUI_KEYS: &[&str] = &[
     "show_live_thinking",
     "status_bar",
     "theme",
+    "expand",
+];
+
+const KNOWN_TUI_EXPAND_KEYS: &[&str] = &[
+    "peek_command_lines",
+    "peek_output_lines",
+    "peek_output_step",
+    "peek_output_max_lines",
 ];
 
 const KNOWN_TUI_STATUS_BAR_KEYS: &[&str] = &[
@@ -892,6 +1115,16 @@ pub fn detect_unknown_config_keys(raw: &str, source_label: &str) -> Vec<String> 
         );
     }
 
+    if let Some(toml::Value::Table(resume)) = root.get("resume") {
+        check_table_keys(
+            resume,
+            "resume",
+            KNOWN_RESUME_KEYS,
+            source_label,
+            &mut warnings,
+        );
+    }
+
     if let Some(toml::Value::Table(tui)) = root.get("tui") {
         check_table_keys(tui, "tui", KNOWN_TUI_KEYS, source_label, &mut warnings);
         if let Some(toml::Value::Table(sb)) = tui.get("status_bar") {
@@ -908,6 +1141,15 @@ pub fn detect_unknown_config_keys(raw: &str, source_label: &str) -> Vec<String> 
                 theme,
                 "tui.theme",
                 KNOWN_TUI_THEME_KEYS,
+                source_label,
+                &mut warnings,
+            );
+        }
+        if let Some(toml::Value::Table(expand)) = tui.get("expand") {
+            check_table_keys(
+                expand,
+                "tui.expand",
+                KNOWN_TUI_EXPAND_KEYS,
                 source_label,
                 &mut warnings,
             );
@@ -1306,13 +1548,59 @@ pub fn resolve_config_with_auth(
 
     let max_tokens = resolve_max_tokens(&catalog_entry, &proj, &glob);
 
-    let max_turn_steps = cli
-        .max_turns
-        .or(proj.max_turn_steps)
-        .or(glob.max_turn_steps)
-        .unwrap_or(32)
-        .max(1);
+    let max_turn_steps = security.max_turn_steps(&proj, &glob);
+    let max_subagent_steps = proj
+        .max_subagent_steps
+        .or(glob.max_subagent_steps)
+        .filter(|&n| n > 0);
+    let max_turn_duration_secs = proj
+        .max_turn_duration_secs
+        .or(glob.max_turn_duration_secs)
+        .filter(|&n| n > 0);
+    let subagent_timeout_secs = match proj.subagent_timeout_secs.or(glob.subagent_timeout_secs) {
+        Some(0) => None,
+        Some(secs) => Some(secs),
+        None => Some(600),
+    };
+    let max_provider_retries = proj
+        .max_provider_retries
+        .or(glob.max_provider_retries)
+        .unwrap_or(5);
+    let max_token_continuations = proj
+        .max_token_continuations
+        .or(glob.max_token_continuations)
+        .unwrap_or(3);
+    let max_todo_closure_nudges = proj
+        .max_todo_closure_nudges
+        .or(glob.max_todo_closure_nudges)
+        .unwrap_or(2);
+    let doom_loop_warn_threshold = proj
+        .doom_loop_warn_threshold
+        .or(glob.doom_loop_warn_threshold)
+        .unwrap_or(3);
+    let doom_loop_break_threshold = proj
+        .doom_loop_break_threshold
+        .or(glob.doom_loop_break_threshold)
+        .unwrap_or(5);
+    let max_consecutive_error_steps = proj
+        .max_consecutive_error_steps
+        .or(glob.max_consecutive_error_steps)
+        .unwrap_or(8);
+    let synthesize_on_max_steps = proj
+        .synthesize_on_max_steps
+        .or(glob.synthesize_on_max_steps)
+        .unwrap_or(true);
+    let strict_read_before_edit = proj
+        .strict_read_before_edit
+        .or(glob.strict_read_before_edit)
+        .unwrap_or(true);
+    let resume = ResumeConfig::merge(proj.resume.as_ref(), glob.resume.as_ref());
     let read_only = matches!(cli.sandbox, Some(SandboxModeArg::ReadOnly));
+    let explicit_cli_model = cli.model.is_some();
+    let explicit_cli_provider = cli.provider.is_some();
+    let explicit_cli_effort = cli.effort.is_some();
+    let explicit_cli_mode =
+        read_only || cli.dangerously_skip_permissions || cli.mode.is_some() || cli.full_auto;
     let sandbox_prefs = SandboxPreferences::merge(
         read_only,
         proj.sandbox_policy.as_ref(),
@@ -1320,6 +1608,7 @@ pub fn resolve_config_with_auth(
     );
     let tui = TuiPreferences::merge(cli.fullscreen, proj.tui.as_ref(), glob.tui.as_ref());
     let tui_theme = tui.theme.clone();
+    let tui_expand = tui.expand.clone();
     let show_live_thinking = tui.show_live_thinking;
 
     let provider_filter = Some(catalog_entry.provider_id.as_str());
@@ -1381,11 +1670,28 @@ pub fn resolve_config_with_auth(
         system_prompt: prompt_mem.system_prompt,
         max_tokens,
         max_turn_steps,
+        max_subagent_steps,
+        max_turn_duration_secs,
+        subagent_timeout_secs,
+        max_provider_retries,
+        max_token_continuations,
+        max_todo_closure_nudges,
+        doom_loop_warn_threshold,
+        doom_loop_break_threshold,
+        max_consecutive_error_steps,
+        synthesize_on_max_steps,
+        strict_read_before_edit,
+        resume,
+        explicit_cli_model,
+        explicit_cli_provider,
+        explicit_cli_effort,
+        explicit_cli_mode,
         sandbox_enabled,
         sandbox_prefs,
         use_color,
         tui,
         tui_theme,
+        tui_expand,
         show_live_thinking,
         config_warnings,
     })
@@ -1473,10 +1779,10 @@ fn resolve_max_tokens(
             .max_output_tokens
             .min(u64::from(u32::MAX)),
     )
-    .unwrap_or(16_384);
+    .unwrap_or(32_768);
     proj.max_tokens
         .or(glob.max_tokens)
-        .unwrap_or_else(|| cap_max_out.min(16_384))
+        .unwrap_or_else(|| cap_max_out.min(32_768))
         .clamp(128, cap_max_out.max(128))
 }
 
@@ -2086,18 +2392,7 @@ pub(crate) fn resolve_live_target(
         ThinkingConfig::adaptive(default_effort)
     };
 
-    let cap_max_out = u32::try_from(
-        entry
-            .capabilities
-            .max_output_tokens
-            .min(u64::from(u32::MAX)),
-    )
-    .unwrap_or(16_384);
-    let max_tokens = proj
-        .max_tokens
-        .or(glob.max_tokens)
-        .unwrap_or_else(|| cap_max_out.min(16_384))
-        .clamp(128, cap_max_out.max(128));
+    let max_tokens = resolve_max_tokens(&entry, &proj, &glob);
 
     let provider_filter = Some(entry.provider_id.as_str());
     let glob_model_net = glob
@@ -2136,6 +2431,7 @@ pub(crate) struct SecurityOverrides {
     pub(crate) sandbox: Option<bool>,
     mode: Option<PolicyMode>,
     pub(crate) fullscreen: bool,
+    cli_max_turn_steps: Option<usize>,
 }
 
 impl SecurityOverrides {
@@ -2161,6 +2457,7 @@ impl SecurityOverrides {
             sandbox,
             mode,
             fullscreen: cli.fullscreen,
+            cli_max_turn_steps: cli.max_turns,
         }
     }
 
@@ -2169,6 +2466,13 @@ impl SecurityOverrides {
             .or(proj.sandbox)
             .or(glob.sandbox)
             .unwrap_or(true)
+    }
+
+    pub(crate) fn max_turn_steps(self, proj: &FileConfig, glob: &FileConfig) -> Option<usize> {
+        self.cli_max_turn_steps
+            .or(proj.max_turn_steps)
+            .or(glob.max_turn_steps)
+            .filter(|&n| n > 0)
     }
 
     pub(crate) fn policy(
@@ -2447,7 +2751,7 @@ fn resolve_thinking_config(
     entry: &CatalogModelEntry,
 ) -> Result<ThinkingConfig, CliError> {
     if let Some(cli_effort) = cli.effort {
-        return Ok(ThinkingConfig::adaptive(cli_effort.into()));
+        return Ok(cli_effort.into());
     }
     if let Some(raw) = proj.effort.as_deref() {
         return parse_thinking_spec(raw);
@@ -2466,6 +2770,114 @@ fn resolve_thinking_config(
         ReasoningEffort::Medium
     };
     Ok(ThinkingConfig::adaptive(default_effort))
+}
+
+/// 调用方对恢复会话设置的 CLI 覆盖约束。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct ResumeCliOverrides {
+    /// `--sandbox read-only` 硬约束（始终强制 `PolicyMode::Plan`）。
+    pub read_only: bool,
+    /// 是否通过 CLI 显式指定了 `--model`（或 `MEDAL_MODEL`）。
+    pub explicit_model: bool,
+    /// 是否通过 CLI 显式指定了 `--provider`（或 `MEDAL_PROVIDER`）。
+    pub explicit_provider: bool,
+    /// 是否通过 CLI 显式指定了 `--effort`。
+    pub explicit_effort: bool,
+    /// 是否通过 CLI 显式指定了 `--mode` / `--permission-mode` / `--full-auto` / `--yolo`。
+    pub explicit_mode: bool,
+}
+
+/// 经统一优先级解析后的待恢复会话目标设置与安全告警。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumedSessionSettings {
+    /// 恢复目标的 Provider 标识（如有，用于消除多网关同名模型歧义）。
+    pub provider: Option<String>,
+    /// 恢复目标的模型 ID（如有）。
+    pub model: Option<String>,
+    /// 恢复目标的推理/思考配置（如有，含显式 `disabled`）。
+    pub thinking: Option<ThinkingConfig>,
+    /// 恢复目标的策略模式（已受 `read_only`、`restore_mode` 与 `restore_bypass_modes` 约束）。
+    pub policy_mode: Option<PolicyMode>,
+    /// 恢复目标活跃分支上的任务清单快照。
+    pub todos: Vec<TodoItem>,
+    /// 恢复过程中产生的安全降级或提示告警。
+    pub warnings: Vec<String>,
+}
+
+/// 统一的会话恢复设置解析入口（供 CLI `--resume`/`-c`、`medal resume`、TUI `/resume`/选择器与 REPL `/resume` 共用）。
+///
+/// 严格执行以下优先级链：
+/// 1. 硬约束：`--sandbox read-only` → 始终为 `PolicyMode::Plan`；
+/// 2. 显式 CLI 参数（`--model` / `--provider` / `--effort` / `--mode` / `--full-auto` / `--yolo`）；
+/// 3. 历史会话活跃分支状态（若传入 `fork_entry`，先执行 `state.fork_to(fork_entry)` 再读取）；
+///    受 `[resume]` 配置开关控制（`restore_bypass_modes == false` 时将 Bypass 模式降级为 `Standard` 并告警）；
+/// 4. 项目/全局默认配置 → 模型内置默认值（兼容历史旧版会话日志中为 `None` 的字段）。
+pub fn resolve_resumed_session_settings(
+    session_id: SessionId,
+    entries: Vec<SessionEntry>,
+    fork_entry: Option<EntryId>,
+    resume_cfg: &ResumeConfig,
+    overrides: ResumeCliOverrides,
+) -> Result<ResumedSessionSettings, CliError> {
+    let mut state = SessionState::from_entries(session_id, entries)?;
+    if state.is_empty() {
+        return Err(CliError::Config(format!(
+            "missing session root for '{session_id}'"
+        )));
+    }
+    if let Some(target_entry) = fork_entry {
+        state.fork_to(target_entry)?;
+    }
+
+    let mut warnings = Vec::new();
+    let (provider, model) =
+        if resume_cfg.restore_model && !overrides.explicit_model && !overrides.explicit_provider {
+            (
+                state.provider().map(str::to_owned),
+                state.model().map(str::to_owned),
+            )
+        } else {
+            (None, None)
+        };
+
+    let thinking = if resume_cfg.restore_effort && !overrides.explicit_effort {
+        state.thinking().cloned()
+    } else {
+        None
+    };
+
+    let policy_mode = if overrides.read_only {
+        Some(PolicyMode::Plan)
+    } else if overrides.explicit_mode || !resume_cfg.restore_mode {
+        None
+    } else if let Some(saved_mode) = state.policy_mode() {
+        if matches!(
+            saved_mode,
+            PolicyMode::BypassApprovals | PolicyMode::DangerouslyBypassAll
+        ) && !resume_cfg.restore_bypass_modes
+        {
+            warnings.push(format!(
+                "resumed session {} saved mode '{}' was clamped to 'standard' (set [resume].restore_bypass_modes = true to auto-restore)",
+                session_id,
+                format_policy_mode(saved_mode)
+            ));
+            Some(PolicyMode::Standard)
+        } else {
+            Some(saved_mode)
+        }
+    } else {
+        None
+    };
+
+    Ok(ResumedSessionSettings {
+        provider,
+        model,
+        thinking,
+        policy_mode,
+        todos: state.todos().to_vec(),
+        warnings,
+    })
 }
 
 #[cfg(test)]
@@ -3383,5 +3795,260 @@ X-Model-Tag = "v2"
         let (cfg3, trusted3) = load_project_config_with_trust(&ws, &home, false, true).unwrap();
         assert!(cfg3.is_none());
         assert!(!trusted3);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn resume_guardrail_and_tui_expand_config_parse_with_zero_unknown_key_warnings() {
+        let raw = r"
+max_turn_steps = 0
+max_subagent_steps = 0
+max_turn_duration_secs = 0
+subagent_timeout_secs = 0
+max_provider_retries = 7
+max_token_continuations = 4
+max_todo_closure_nudges = 3
+doom_loop_warn_threshold = 2
+doom_loop_break_threshold = 6
+max_consecutive_error_steps = 10
+synthesize_on_max_steps = false
+strict_read_before_edit = false
+
+[resume]
+restore_model = true
+restore_effort = false
+restore_mode = true
+restore_bypass_modes = false
+
+[tui.expand]
+peek_command_lines = 12
+peek_output_lines = 30
+peek_output_step = 40
+peek_output_max_lines = 160
+";
+        let warnings = detect_unknown_config_keys(raw, "config.toml");
+        assert!(
+            warnings.is_empty(),
+            "expected zero unknown-key warnings, got: {warnings:?}"
+        );
+
+        let parsed: FileConfig = toml::from_str(raw).unwrap();
+        let cli = Cli::parse_from(["medal"]);
+        let resolved = resolve_config(
+            &cli,
+            Some(parsed),
+            None,
+            &ModelCatalog::builtin(),
+            false,
+            |_| None,
+        )
+        .unwrap();
+
+        assert_eq!(resolved.max_turn_steps, None);
+        assert_eq!(resolved.max_subagent_steps, None);
+        assert_eq!(resolved.max_turn_duration_secs, None);
+        assert_eq!(resolved.subagent_timeout_secs, None);
+        assert_eq!(resolved.max_provider_retries, 7);
+        assert_eq!(resolved.max_token_continuations, 4);
+        assert_eq!(resolved.max_todo_closure_nudges, 3);
+        assert_eq!(resolved.doom_loop_warn_threshold, 2);
+        assert_eq!(resolved.doom_loop_break_threshold, 6);
+        assert_eq!(resolved.max_consecutive_error_steps, 10);
+        assert!(!resolved.synthesize_on_max_steps);
+        assert!(!resolved.strict_read_before_edit);
+        assert!(resolved.resume.restore_model);
+        assert!(!resolved.resume.restore_effort);
+        assert!(resolved.resume.restore_mode);
+        assert!(!resolved.resume.restore_bypass_modes);
+        assert_eq!(resolved.tui_expand.peek_command_lines, 12);
+        assert_eq!(resolved.tui_expand.peek_output_lines, 30);
+        assert_eq!(resolved.tui_expand.peek_output_step, 40);
+        assert_eq!(resolved.tui_expand.peek_output_max_lines, 160);
+
+        // Verify defaults when omitted + CLI --max-turn-steps 0 override + --effort off
+        let default_cli = Cli::parse_from(["medal", "--effort", "off"]);
+        let default_resolved = resolve_config(
+            &default_cli,
+            None,
+            None,
+            &ModelCatalog::builtin(),
+            false,
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(default_resolved.max_turn_steps, None);
+        assert_eq!(default_resolved.max_subagent_steps, None);
+        assert_eq!(default_resolved.max_turn_duration_secs, None);
+        assert_eq!(default_resolved.subagent_timeout_secs, Some(600));
+        assert_eq!(default_resolved.max_provider_retries, 5);
+        assert_eq!(default_resolved.max_token_continuations, 3);
+        assert_eq!(default_resolved.max_todo_closure_nudges, 2);
+        assert_eq!(default_resolved.doom_loop_warn_threshold, 3);
+        assert_eq!(default_resolved.doom_loop_break_threshold, 5);
+        assert_eq!(default_resolved.max_consecutive_error_steps, 8);
+        assert!(default_resolved.synthesize_on_max_steps);
+        assert!(default_resolved.strict_read_before_edit);
+        assert_eq!(default_resolved.resume, ResumeConfig::default());
+        assert_eq!(default_resolved.thinking, ThinkingConfig::disabled());
+        assert!(default_resolved.explicit_cli_effort);
+        assert_eq!(default_resolved.max_tokens, 32_768);
+
+        // CLI --max-turn-steps 0 overrides positive file config to unlimited (None)
+        let cli_zero = Cli::parse_from(["medal", "--max-turn-steps", "0"]);
+        let glob_capped = FileConfig {
+            max_turn_steps: Some(15),
+            ..FileConfig::default()
+        };
+        let zero_resolved = resolve_config(
+            &cli_zero,
+            Some(glob_capped),
+            None,
+            &ModelCatalog::builtin(),
+            false,
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(zero_resolved.max_turn_steps, None);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn resolve_resumed_session_settings_precedence_fork_and_bypass_modes() {
+        use medal_protocol::{EntryPayload, TodoStatus};
+
+        let sid = SessionId::new();
+        let e1 = SessionEntry::new(
+            None,
+            1_000,
+            EntryPayload::SessionCreated {
+                model: "claude-sonnet-5-6".to_owned(),
+                provider: Some("anthropic".to_owned()),
+                system_prompt: "sys".to_owned(),
+                workspace_root: Some("/tmp/ws".to_owned()),
+                thinking: Some(ThinkingConfig::adaptive(ReasoningEffort::High)),
+                policy_mode: Some(PolicyMode::AutoEdit),
+            },
+        );
+        let e2 = SessionEntry::new(
+            Some(e1.id),
+            2_000,
+            EntryPayload::TodoListUpdated {
+                items: vec![TodoItem {
+                    id: "t1".to_owned(),
+                    content: "early task".to_owned(),
+                    status: TodoStatus::InProgress,
+                }],
+            },
+        );
+        let e3 = SessionEntry::new(
+            Some(e2.id),
+            3_000,
+            EntryPayload::ModelChanged {
+                previous: "claude-sonnet-5-6".to_owned(),
+                current: "gpt-6.3-astra".to_owned(),
+                provider: Some("openai".to_owned()),
+            },
+        );
+        let e4 = SessionEntry::new(
+            Some(e3.id),
+            4_000,
+            EntryPayload::ThinkingChanged {
+                thinking: ThinkingConfig::disabled(),
+            },
+        );
+        let e5 = SessionEntry::new(
+            Some(e4.id),
+            5_000,
+            EntryPayload::PolicyModeChanged {
+                previous: PolicyMode::AutoEdit,
+                current: PolicyMode::BypassApprovals,
+            },
+        );
+        let entries = vec![e1.clone(), e2.clone(), e3, e4, e5];
+
+        // 1. Default [resume] auto-restores model, provider, disabled thinking, and BypassApprovals
+        let full = resolve_resumed_session_settings(
+            sid,
+            entries.clone(),
+            None,
+            &ResumeConfig::default(),
+            ResumeCliOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(full.provider.as_deref(), Some("openai"));
+        assert_eq!(full.model.as_deref(), Some("gpt-6.3-astra"));
+        assert_eq!(full.thinking, Some(ThinkingConfig::disabled()));
+        assert_eq!(full.policy_mode, Some(PolicyMode::BypassApprovals));
+        assert_eq!(full.todos.len(), 1);
+        assert!(full.warnings.is_empty());
+
+        // 2. restore_bypass_modes = false clamps BypassApprovals -> Standard with warning
+        let clamped_cfg = ResumeConfig {
+            restore_bypass_modes: false,
+            ..ResumeConfig::default()
+        };
+        let clamped = resolve_resumed_session_settings(
+            sid,
+            entries.clone(),
+            None,
+            &clamped_cfg,
+            ResumeCliOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(clamped.policy_mode, Some(PolicyMode::Standard));
+        assert_eq!(clamped.warnings.len(), 1);
+        assert!(clamped.warnings[0].contains("clamped"));
+
+        // 3. --sandbox read-only forces Plan regardless of saved mode
+        let ro = resolve_resumed_session_settings(
+            sid,
+            entries.clone(),
+            None,
+            &ResumeConfig::default(),
+            ResumeCliOverrides {
+                read_only: true,
+                ..ResumeCliOverrides::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(ro.policy_mode, Some(PolicyMode::Plan));
+
+        // 4. Explicit CLI overrides suppress restored model/effort/mode
+        let explicit = resolve_resumed_session_settings(
+            sid,
+            entries.clone(),
+            None,
+            &ResumeConfig::default(),
+            ResumeCliOverrides {
+                read_only: false,
+                explicit_model: true,
+                explicit_provider: false,
+                explicit_effort: true,
+                explicit_mode: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(explicit.provider, None);
+        assert_eq!(explicit.model, None);
+        assert_eq!(explicit.thinking, None);
+        assert_eq!(explicit.policy_mode, None);
+
+        // 5. Forking to e2 reads pre-e3 model/provider/thinking/policy_mode
+        let forked = resolve_resumed_session_settings(
+            sid,
+            entries,
+            Some(e2.id),
+            &ResumeConfig::default(),
+            ResumeCliOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(forked.provider.as_deref(), Some("anthropic"));
+        assert_eq!(forked.model.as_deref(), Some("claude-sonnet-5-6"));
+        assert_eq!(
+            forked.thinking,
+            Some(ThinkingConfig::adaptive(ReasoningEffort::High))
+        );
+        assert_eq!(forked.policy_mode, Some(PolicyMode::AutoEdit));
+        assert_eq!(forked.todos.len(), 1);
     }
 }

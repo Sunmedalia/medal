@@ -733,8 +733,9 @@ struct OpenAiToolCallSlot {
     started: bool,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct OpenAiSseParser {
+    synthetic_prefix: String,
     call_order: Vec<ToolCallId>,
     calls_by_id: BTreeMap<ToolCallId, OpenAiToolCallSlot>,
     active_by_index: BTreeMap<usize, ToolCallId>,
@@ -743,7 +744,24 @@ pub(crate) struct OpenAiSseParser {
     done_emitted: bool,
 }
 
+impl Default for OpenAiSseParser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl OpenAiSseParser {
+    pub(crate) fn new() -> Self {
+        Self {
+            synthetic_prefix: format!("{:016x}", fastrand::u64(..)),
+            call_order: Vec::new(),
+            calls_by_id: BTreeMap::new(),
+            active_by_index: BTreeMap::new(),
+            last_active_call: None,
+            finish_reason: None,
+            done_emitted: false,
+        }
+    }
     pub(crate) fn feed(&mut self, data: &str) -> Result<Vec<ModelStreamEvent>, ProviderError> {
         let trimmed = data.trim();
         if trimmed.is_empty() {
@@ -860,11 +878,10 @@ impl OpenAiSseParser {
             existing
         } else {
             let synth_idx = wire_idx.unwrap_or(self.call_order.len());
-            let synth_id = ToolCallId::new(format!("call_idx_{synth_idx}")).map_err(|err| {
-                ProviderError::StreamCorrupted {
+            let synth_id = ToolCallId::new(format!("call_{}_{synth_idx}", &self.synthetic_prefix))
+                .map_err(|err| ProviderError::StreamCorrupted {
                     message: format!("invalid synthetic tool_call id: {err}"),
-                }
-            })?;
+                })?;
             self.ensure_tool_call_slot(&synth_id);
             synth_id
         };
@@ -954,24 +971,32 @@ impl OpenAiSseParser {
         self.active_by_index.clear();
         self.last_active_call = None;
 
-        let mut out = Vec::new();
-        for id in std::mem::take(&mut self.call_order) {
-            if let Some(slot) = self.calls_by_id.remove(&id) {
-                if !slot.started {
-                    out.push(ModelStreamEvent::ToolCallStart {
-                        id: slot.id.clone(),
-                        name: slot.name,
-                    });
-                }
-                out.push(ModelStreamEvent::ToolCallEnd { id: slot.id });
-            }
-        }
         // 部分 OpenAI 兼容网关在流式返回 tool_calls 时误报 finish_reason="stop"，自动修正为 ToolUse。
         let stop_reason = match (self.finish_reason, had_tool_calls) {
             (None | Some(StopReason::EndTurn), true) => StopReason::ToolUse,
             (Some(reason), _) => reason,
             (None, false) => StopReason::EndTurn,
         };
+
+        let mut out = Vec::new();
+        if stop_reason == StopReason::MaxTokens {
+            // `finish_reason == "length"` 触发输出截断时，保留未闭合工具调用（不补发 `ToolCallEnd`），
+            // 使上层 `StreamAccumulator::drop_incomplete_tool_calls()` 丢弃截断调用而非执行空参数。
+            self.call_order.clear();
+            self.calls_by_id.clear();
+        } else {
+            for id in std::mem::take(&mut self.call_order) {
+                if let Some(slot) = self.calls_by_id.remove(&id) {
+                    if !slot.started {
+                        out.push(ModelStreamEvent::ToolCallStart {
+                            id: slot.id.clone(),
+                            name: slot.name,
+                        });
+                    }
+                    out.push(ModelStreamEvent::ToolCallEnd { id: slot.id });
+                }
+            }
+        }
         out.push(ModelStreamEvent::Done { stop_reason });
         out
     }
@@ -1414,6 +1439,64 @@ mod tests {
             let body = build_request_body(&req, &cfg);
             assert_eq!(body["reasoning_effort"], "high");
         }
+    }
+
+    #[test]
+    fn max_tokens_leaves_tool_calls_unclosed_and_synthetic_ids_are_unique_across_parsers() {
+        // 1. finish_reason == "length" 时不得补发 ToolCallEnd，防止上层把截断参数当作空对象执行
+        let mut trunc = OpenAiSseParser::new();
+        let mut evts = Vec::new();
+        for chunk in [
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_trunc","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"a.rs\",\"content\":\"part"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}"#,
+            "[DONE]",
+        ] {
+            evts.extend(trunc.feed(chunk).unwrap());
+        }
+        assert!(evts.iter().any(|e| matches!(
+            e,
+            ModelStreamEvent::ToolCallStart { id, name }
+                if id.as_str() == "call_trunc" && name == "write_file"
+        )));
+        assert!(
+            !evts
+                .iter()
+                .any(|e| matches!(e, ModelStreamEvent::ToolCallEnd { .. })),
+            "MaxTokens must not emit ToolCallEnd for truncated calls: {evts:?}"
+        );
+        assert_eq!(
+            evts.last(),
+            Some(&ModelStreamEvent::Done {
+                stop_reason: StopReason::MaxTokens
+            })
+        );
+
+        // 2. 两个独立 parser 在网关省略 tool_call id 时必须生成互不冲突的唯一合成 ID
+        let mut p1 = OpenAiSseParser::new();
+        let mut p2 = OpenAiSseParser::new();
+        let chunk_no_id = r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"type":"function","function":{"name":"read_file","arguments":"{}"}}]}}]}"#;
+        let ev1 = p1.feed(chunk_no_id).unwrap();
+        let ev2 = p2.feed(chunk_no_id).unwrap();
+        let id1 = ev1
+            .iter()
+            .find_map(|e| match e {
+                ModelStreamEvent::ToolCallStart { id, .. } => Some(id.as_str().to_owned()),
+                _ => None,
+            })
+            .unwrap();
+        let id2 = ev2
+            .iter()
+            .find_map(|e| match e {
+                ModelStreamEvent::ToolCallStart { id, .. } => Some(id.as_str().to_owned()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(id1.starts_with("call_") && id1.ends_with("_0"), "{id1}");
+        assert!(id2.starts_with("call_") && id2.ends_with("_0"), "{id2}");
+        assert_ne!(
+            id1, id2,
+            "synthetic IDs across parser instances must not collide"
+        );
     }
 
     struct StubSpecTool;

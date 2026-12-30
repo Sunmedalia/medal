@@ -189,7 +189,7 @@ async fn explicit_config_edits_and_reload_are_isolated() -> TestResult {
         .await?;
     ctrl.reload_from_disk(None).await?;
     assert_eq!(ctrl.cfg.max_tokens, 500);
-    assert_eq!(ctrl.cfg.max_turn_steps, 24);
+    assert_eq!(ctrl.cfg.max_turn_steps, Some(24));
     assert_ne!(
         ctrl.cfg.base_url.as_deref(),
         Some("https://ignored.invalid")

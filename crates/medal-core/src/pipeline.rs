@@ -19,8 +19,8 @@ use std::time::Duration;
 
 use futures::future::join_all;
 use medal_protocol::{
-    AgentEvent, ApprovalDecision, ContentBlock, PolicyDecision, SessionId, TodoItem, TokenUsage,
-    ToolCall, ToolCallId, ToolSpec, TurnId,
+    AgentEvent, ApprovalDecision, ContentBlock, ErrorCode, PolicyDecision, SessionId, TodoItem,
+    TokenUsage, ToolCall, ToolCallId, ToolOutputBlock, ToolSpec, TurnId,
 };
 use serde_json::Value;
 use tokio::sync::{Mutex, RwLock, mpsc, oneshot, watch};
@@ -124,6 +124,7 @@ pub(crate) struct ToolPipeline {
     pub(crate) sandbox_enabled: bool,
     pub(crate) default_tool_timeout: Duration,
     pub(crate) truncation: TruncationConfig,
+    pub(crate) max_batch_inline_bytes: usize,
     pub(crate) registry: Arc<ToolRegistry>,
     pub(crate) sandbox: Arc<dyn ExecutionSandbox>,
     pub(crate) policy: Arc<RwLock<PolicyEngine>>,
@@ -184,8 +185,19 @@ impl ToolPipeline {
                 ExecutionBatch::Serial(call) => vec![call],
                 ExecutionBatch::Parallel(calls) => calls,
             };
+            // 并行批次共享总内联输出预算，防止 10 路并行读文件在单步直接撑爆上下文窗口。
+            let batch_truncation = if calls.len() > 1 && self.max_batch_inline_bytes > 0 {
+                let per_call_cap = (self.max_batch_inline_bytes / calls.len()).max(4_096);
+                TruncationConfig {
+                    max_inline_bytes: self.truncation.max_inline_bytes.min(per_call_cap),
+                    spill_dir: self.truncation.spill_dir.clone(),
+                }
+            } else {
+                self.truncation.clone()
+            };
             let results = join_all(calls.into_iter().map(|call| {
                 let token = batch_cancel.clone();
+                let trunc = batch_truncation.clone();
                 async move {
                     if token.is_cancelled() {
                         return CallExecution {
@@ -195,9 +207,9 @@ impl ToolPipeline {
                     }
                     let pre_err = malformed_inputs.get(&call.id).cloned();
                     let exec = self
-                        .execute_call(turn_id, call, pre_err, token.clone())
+                        .execute_call(turn_id, call, pre_err, &trunc, token.clone())
                         .await;
-                    if exec.failure.is_some() {
+                    if matches!(exec.failure, Some(CoreError::Cancelled)) {
                         token.cancel();
                     }
                     exec
@@ -224,6 +236,7 @@ impl ToolPipeline {
         turn_id: TurnId,
         call: ToolCall,
         malformed_reason: Option<String>,
+        truncation: &TruncationConfig,
         cancel: CancellationToken,
     ) -> CallExecution {
         let span = tracing::info_span!(
@@ -297,10 +310,29 @@ impl ToolPipeline {
                     };
                 }
                 Ok(None) => {}
-                Err(err) => {
+                Err(CoreError::Cancelled) => {
                     return CallExecution {
                         outcome: interrupted_outcome(call.id),
-                        failure: Some(err),
+                        failure: Some(CoreError::Cancelled),
+                    };
+                }
+                Err(err) => {
+                    // 单个工具的前置钩子异常隔离为该 call_id 的错误结果，绝不取消健康兄弟工具或中止 Turn。
+                    self.emit_recoverable_tool_error(turn_id, &err).await;
+                    let isolated = truncate_tool_output(
+                        ToolOutput::error("Tool hook failed. Verify side effects before retrying."),
+                        &call.id,
+                        truncation,
+                    )
+                    .await;
+                    let outcome = self
+                        .emit_started_and_finish(
+                            turn_id, &call.id, &spec.name, &input, isolated, None,
+                        )
+                        .await;
+                    return CallExecution {
+                        outcome,
+                        failure: None,
                     };
                 }
             }
@@ -343,6 +375,7 @@ impl ToolPipeline {
                 spec,
                 input,
                 approval_record,
+                truncation,
                 cancel,
             )
             .await
@@ -360,6 +393,7 @@ impl ToolPipeline {
         spec: ToolSpec,
         input: Value,
         approval_record: Option<ApprovalRecord>,
+        truncation: &TruncationConfig,
         cancel: CancellationToken,
     ) -> CallExecution {
         // 自此处起无论执行成功、取消、内部出错还是后置钩子失败，均补齐 ToolFinished 并保留 approval_record。
@@ -384,23 +418,56 @@ impl ToolPipeline {
         }
         .await;
 
-        // 内部诊断只随 failure 上报给调用方，不能写入模型可见的预览、日志或落盘文件。
+        // 仅 CancellationToken 中断整个批次/Turn；ToolError::Internal 与钩子故障隔离为单 call_id 的
+        // 脱敏 ToolResult { is_error: true }，同时向观测面发射可恢复 Error 告警，绝不泄露原始诊断或杀死兄弟工具。
         let (output, failure) = match result {
             Ok(output) => (output, None),
+            Err(CoreError::Cancelled) => (
+                ToolOutput::error("Tool call cancelled. Verify side effects before retrying."),
+                Some(CoreError::Cancelled),
+            ),
             Err(err) => {
-                let message = if matches!(err, CoreError::Cancelled) {
-                    "Tool call cancelled. Verify side effects before retrying."
-                } else {
-                    "Internal tool failure. Verify side effects before retrying."
-                };
-                (ToolOutput::error(message), Some(err))
+                self.emit_recoverable_tool_error(turn_id, &err).await;
+                (
+                    ToolOutput::error(
+                        "Internal tool failure. Verify side effects before retrying.",
+                    ),
+                    None,
+                )
             }
         };
-        let output = truncate_tool_output(output, &call_id, &self.truncation).await;
+        let output = truncate_tool_output(output, &call_id, truncation).await;
         let outcome = self
             .finish_outcome(turn_id, &call_id, &spec.name, output, approval_record)
             .await;
         CallExecution { outcome, failure }
+    }
+
+    async fn emit_recoverable_tool_error(&self, turn_id: TurnId, err: &CoreError) {
+        let code = match err {
+            CoreError::Tool(_) => ErrorCode::Tool,
+            CoreError::HookBlocked { .. } => ErrorCode::Policy,
+            CoreError::Sandbox(_) => ErrorCode::Sandbox,
+            CoreError::Store(_) => ErrorCode::Store,
+            CoreError::Config { .. } | CoreError::State(_) => ErrorCode::InvalidState,
+            _ => ErrorCode::Internal,
+        };
+        tracing::warn!(
+            session_id = %self.session_id,
+            %turn_id,
+            ?code,
+            error = %err,
+            "isolated tool/hook failure into per-call error result"
+        );
+        let _ = self
+            .event_tx
+            .send(AgentEvent::Error {
+                turn_id: Some(turn_id),
+                code,
+                message: err.to_string(),
+                recoverable: true,
+            })
+            .await;
     }
 
     async fn run_pre_hooks(
@@ -831,6 +898,18 @@ impl ToolPipeline {
     ) -> ToolCallOutcome {
         let preview = output.preview(200);
         let display_output = output.display_text(64 * 1024);
+        let (spill_path, original_output_bytes) = output
+            .content
+            .iter()
+            .find_map(|block| match block {
+                ToolOutputBlock::TruncatedNotice {
+                    original_bytes,
+                    spill_path,
+                    ..
+                } => Some((spill_path.clone(), Some(*original_bytes))),
+                _ => None,
+            })
+            .unwrap_or((None, None));
         let _ = self
             .event_tx
             .send(AgentEvent::ToolFinished {
@@ -840,6 +919,8 @@ impl ToolPipeline {
                 is_error: output.is_error,
                 output_preview: preview,
                 output: display_output,
+                spill_path,
+                original_output_bytes,
             })
             .await;
 
@@ -1135,6 +1216,7 @@ mod tests {
             sandbox_enabled: true,
             default_tool_timeout: Duration::from_secs(5),
             truncation: TruncationConfig::default(),
+            max_batch_inline_bytes: 96 * 1024,
             registry: Arc::new(registry),
             sandbox: Arc::new(StubPipelineSandbox),
             policy: Arc::new(RwLock::new(policy)),
@@ -1415,5 +1497,160 @@ mod tests {
             event_rx.try_recv().is_err(),
             "must not emit spurious ApprovalRequested when policy revision already approved"
         );
+    }
+
+    struct InternalFaultReadTool;
+
+    #[async_trait::async_trait]
+    impl Tool for InternalFaultReadTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "faulty_read".to_owned(),
+                description: "returns ToolError::Internal".to_owned(),
+                input_schema: json!({"type": "object"}),
+                concurrency: medal_protocol::ConcurrencySafety::ReadOnlyParallel,
+                capability: medal_protocol::CapabilityKind::FsRead,
+            }
+        }
+
+        async fn execute(&self, _ctx: ToolContext, _input: Value) -> Result<ToolOutput, ToolError> {
+            Err(ToolError::Internal {
+                message: "secret internal stack trace".to_owned(),
+            })
+        }
+    }
+
+    struct BulkReadTool(usize);
+
+    #[async_trait::async_trait]
+    impl Tool for BulkReadTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "bulk_read".to_owned(),
+                description: "emits large read output".to_owned(),
+                input_schema: json!({"type": "object"}),
+                concurrency: medal_protocol::ConcurrencySafety::ReadOnlyParallel,
+                capability: medal_protocol::CapabilityKind::FsRead,
+            }
+        }
+
+        async fn execute(&self, _ctx: ToolContext, input: Value) -> Result<ToolOutput, ToolError> {
+            let tag = input["tag"].as_str().unwrap_or("x");
+            let line = format!("{tag}:0123456789abcdef\n");
+            let reps = (self.0 / line.len()).max(1);
+            Ok(ToolOutput::text(line.repeat(reps)))
+        }
+    }
+
+    #[tokio::test]
+    async fn internal_tool_error_is_isolated_without_cancelling_parallel_siblings() {
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(InternalFaultReadTool)).unwrap();
+        reg.register(Arc::new(AskReadTool)).unwrap();
+        let (pipeline, mut event_rx) =
+            make_test_pipeline(reg, PolicyEngine::safe_defaults(), Vec::new());
+
+        let calls = vec![
+            ToolCall {
+                id: ToolCallId::new("bad_1").unwrap(),
+                name: "faulty_read".to_owned(),
+                input: json!({}),
+            },
+            ToolCall {
+                id: ToolCallId::new("good_2").unwrap(),
+                name: "ask_read".to_owned(),
+                input: json!({"tag": "healthy_sibling"}),
+            },
+        ];
+
+        let (outcomes, failure) = pipeline
+            .execute_batches(
+                TurnId::new(),
+                calls,
+                &MalformedInputMap::new(),
+                CancellationToken::new(),
+            )
+            .await;
+
+        assert!(
+            failure.is_none(),
+            "internal tool error must be isolated, not fail the batch"
+        );
+        assert_eq!(outcomes.len(), 2);
+        let bad_dump = format!("{:?}", outcomes[0].result_block);
+        assert!(bad_dump.contains("is_error: true"));
+        assert!(!bad_dump.contains("secret internal stack trace"));
+        let good_dump = format!("{:?}", outcomes[1].result_block);
+        assert!(good_dump.contains("is_error: false"));
+        assert!(good_dump.contains("read:healthy_sibling"));
+
+        drop(pipeline);
+        let mut saw_recoverable_err = false;
+        while let Some(evt) = event_rx.recv().await {
+            if matches!(
+                evt,
+                AgentEvent::Error {
+                    recoverable: true,
+                    code: ErrorCode::Tool,
+                    ..
+                }
+            ) {
+                saw_recoverable_err = true;
+            }
+        }
+        assert!(saw_recoverable_err);
+    }
+
+    #[tokio::test]
+    async fn parallel_batch_enforces_aggregate_inline_budget_and_populates_spill_metadata() {
+        let spill = tempfile::tempdir().unwrap();
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(BulkReadTool(20_000))).unwrap();
+        let (mut pipeline, mut event_rx) =
+            make_test_pipeline(reg, PolicyEngine::safe_defaults(), Vec::new());
+        pipeline.truncation = TruncationConfig {
+            max_inline_bytes: 32 * 1024,
+            spill_dir: Some(spill.path().to_path_buf()),
+        };
+        pipeline.max_batch_inline_bytes = 24 * 1024; // 4 parallel calls -> 6 KiB each
+
+        let calls: Vec<ToolCall> = (0..4)
+            .map(|i| ToolCall {
+                id: ToolCallId::new(format!("b{i}")).unwrap(),
+                name: "bulk_read".to_owned(),
+                input: json!({"tag": format!("f{i}")}),
+            })
+            .collect();
+
+        let (outcomes, failure) = pipeline
+            .execute_batches(
+                TurnId::new(),
+                calls,
+                &MalformedInputMap::new(),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(failure.is_none());
+        assert_eq!(outcomes.len(), 4);
+
+        drop(pipeline);
+        let mut finished_spills = Vec::new();
+        while let Some(evt) = event_rx.recv().await {
+            if let AgentEvent::ToolFinished {
+                call_id,
+                spill_path,
+                original_output_bytes,
+                ..
+            } = evt
+            {
+                finished_spills.push((call_id, spill_path, original_output_bytes));
+            }
+        }
+        assert_eq!(finished_spills.len(), 4);
+        for (_, spill_path, orig) in finished_spills {
+            let path = spill_path.expect("expected spill_path on ToolFinished");
+            assert!(std::path::Path::new(&path).exists());
+            assert!(orig.unwrap_or(0) >= 19_000);
+        }
     }
 }

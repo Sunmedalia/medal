@@ -262,6 +262,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn json_and_stream_json_sinks_emit_valid_machine_readable_outputs() {
         let sid = SessionId::new();
         let tid = TurnId::new();
@@ -281,6 +282,15 @@ mod tests {
                 is_error: false,
                 output_preview: "ok".to_owned(),
                 output: None,
+                spill_path: None,
+                original_output_bytes: None,
+            },
+            AgentEvent::StepRetry {
+                turn_id: tid,
+                attempt: 1,
+                max_attempts: 5,
+                reason: "rate limited".to_owned(),
+                delay_ms: 1500,
             },
             AgentEvent::ModelTextDelta {
                 turn_id: tid,
@@ -294,6 +304,8 @@ mod tests {
                 is_error: true,
                 output_preview: "denied".to_owned(),
                 output: None,
+                spill_path: None,
+                original_output_bytes: None,
             },
             AgentEvent::ModelTextDelta {
                 turn_id: tid,
@@ -348,8 +360,16 @@ mod tests {
             .unwrap();
         let lines: Vec<&str> = std::str::from_utf8(&stream_buf).unwrap().lines().collect();
         assert_eq!(lines.len(), events.len());
+        let mut saw_step_retry = false;
         for line in lines {
-            let _: Value = serde_json::from_str(line).unwrap();
+            let parsed_evt: Value = serde_json::from_str(line).unwrap();
+            if parsed_evt["event"] == "step_retry" {
+                saw_step_retry = true;
+                assert_eq!(parsed_evt["attempt"], 1);
+                assert_eq!(parsed_evt["max_attempts"], 5);
+                assert_eq!(parsed_evt["delay_ms"], 1500);
+            }
         }
+        assert!(saw_step_retry);
     }
 }

@@ -27,11 +27,12 @@ use crate::commands::{
     CommandAction, CommandExecContext, SlashCommandRegistry, discover_custom_commands,
 };
 use crate::config::{
-    ApiKeySource, CustomModelConfig, FileConfig, ResolvedConfig, SandboxPreferences,
-    TuiPreferences, default_trusted_projects_path, edit_config_field, edit_config_fields,
-    load_project_config_with_trust, load_toml_file, load_toml_file_lenient, parse_policy_mode,
-    parse_thinking_spec, persist_tui_setting_show_live_thinking, resolve_live_target,
-    resolve_model_override_with_auth, revoke_project_config_trust_at,
+    ApiKeySource, CustomModelConfig, FileConfig, ResolvedConfig, ResumeCliOverrides, ResumeConfig,
+    SandboxPreferences, TuiPreferences, default_trusted_projects_path, edit_config_field,
+    edit_config_fields, load_project_config_with_trust, load_toml_file, load_toml_file_lenient,
+    parse_policy_mode, parse_thinking_spec, persist_tui_setting_show_live_thinking,
+    resolve_live_target, resolve_model_override_with_auth, resolve_resumed_session_settings,
+    revoke_project_config_trust_at,
 };
 use crate::doctor::{StartupIssue, collect_diagnostics_async, execute_local_repair};
 use crate::editor::{CompletionSnapshot, SharedCompletionState};
@@ -39,10 +40,11 @@ use crate::error::CliError;
 use crate::memory::{compose_system_prompt, discover_memory_files};
 use crate::output::write_last_message_file;
 use crate::prompt::compose_default_base_prompt;
-use crate::render::CommandSink;
+use crate::render::{CommandSink, format_policy_mode};
 use crate::wiring::{
-    SessionWiringOptions, WiredSession, build_policy_engine, build_provider_for_interactive,
-    build_provider_with_shared_client, build_sandbox_with_spill, spawn_wired_session_with_options,
+    SessionWiringOptions, WiredSession, build_policy_engine, build_provider,
+    build_provider_for_interactive, build_provider_with_shared_client, build_sandbox_with_spill,
+    spawn_wired_session_with_options,
 };
 
 /// 交互会话的统一前端无关控制器。
@@ -193,6 +195,7 @@ impl SessionController {
         args: &str,
         renderer: &mut S,
     ) -> Result<CommandAction, CliError> {
+        let prev_head = self.wired.head_entry_id;
         let bg_shells = self.wired.bg_shell_manager();
         let file_tracker = self.wired.file_tracker();
         let ready_models = self.ready_model_specs();
@@ -214,6 +217,9 @@ impl SessionController {
             };
             self.registry.execute(name, args, &mut ctx).await?
         };
+        if self.wired.head_entry_id != prev_head && matches!(action, CommandAction::Continue) {
+            let _ = self.sync_after_fork().await;
+        }
 
         match action {
             CommandAction::SwitchModel { model_spec } => {
@@ -344,8 +350,20 @@ impl SessionController {
     }
 
     async fn resolve_live_model(&mut self, model_spec: &str) -> Result<ResolvedConfig, CliError> {
+        self.resolve_live_model_with_provider(None, model_spec)
+            .await
+    }
+
+    async fn resolve_live_model_with_provider(
+        &mut self,
+        explicit_provider: Option<&str>,
+        model_spec: &str,
+    ) -> Result<ResolvedConfig, CliError> {
         let trimmed = model_spec.trim();
-        let explicit_split = if self.catalog.lookup(None, trimmed).is_none()
+        let explicit_split = if let Some(provider) = explicit_provider {
+            let norm = normalize_provider_id(provider.trim());
+            (!norm.is_empty()).then_some((norm, trimmed.to_owned()))
+        } else if self.catalog.lookup(None, trimmed).is_none()
             && let Some((provider, id)) = trimmed.split_once('/')
         {
             let norm = normalize_provider_id(provider.trim());
@@ -480,6 +498,7 @@ impl SessionController {
             .handle
             .reconfigure(RuntimeReconfigSpec {
                 model_id: next_cfg.catalog_entry.model_id.clone(),
+                provider_id: Some(next_cfg.catalog_entry.provider_id.clone()),
                 provider,
                 compactor,
                 budget: next_cfg.budget,
@@ -573,6 +592,7 @@ impl SessionController {
             .handle
             .reconfigure(RuntimeReconfigSpec {
                 model_id: next_cfg.catalog_entry.model_id.clone(),
+                provider_id: Some(next_cfg.catalog_entry.provider_id.clone()),
                 provider,
                 compactor,
                 budget: next_cfg.budget,
@@ -627,6 +647,7 @@ impl SessionController {
             .handle
             .reconfigure(RuntimeReconfigSpec {
                 model_id: next_cfg.catalog_entry.model_id.clone(),
+                provider_id: Some(next_cfg.catalog_entry.provider_id.clone()),
                 provider,
                 compactor,
                 budget: next_cfg.budget,
@@ -1225,7 +1246,7 @@ impl SessionController {
                         .max_output_tokens
                         .min(u64::from(u32::MAX)),
                 )
-                .unwrap_or(16_384);
+                .unwrap_or(32_768);
                 let clamped = raw_val.clamp(128, cap_max_out.max(128));
                 glob.max_tokens = Some(clamped);
                 self.save_setting(key, None, glob)?;
@@ -1236,15 +1257,20 @@ impl SessionController {
             }
             "max_turn_steps" => {
                 let raw_val = trimmed.parse::<usize>().map_err(|_| {
-                    CliError::Parse("max_turn_steps must be a positive integer".to_owned())
+                    CliError::Parse(
+                        "max_turn_steps must be a non-negative integer (0 = unlimited)".to_owned(),
+                    )
                 })?;
-                let clamped = raw_val.clamp(1, 256);
-                glob.max_turn_steps = Some(clamped);
+                let effective = (raw_val > 0).then(|| raw_val.clamp(1, 256));
+                glob.max_turn_steps = Some(effective.unwrap_or(0));
                 self.save_setting(key, None, glob)?;
                 let mut next = self.cfg.clone();
-                next.max_turn_steps = clamped;
+                next.max_turn_steps = effective;
                 self.reconfigure_live(next).await?;
-                format!("Saved max_turn_steps = {clamped}")
+                match effective {
+                    Some(limit) => format!("Saved max_turn_steps = {limit}"),
+                    None => "Saved max_turn_steps = unlimited (0)".to_owned(),
+                }
             }
             "base_url" => {
                 let new_url = (!trimmed.is_empty()).then(|| trimmed.to_owned());
@@ -1394,9 +1420,53 @@ impl SessionController {
         if let Some(ttl) = p.cache_ttl.or(g.cache_ttl) {
             next_cfg.cache_ttl = ttl;
         }
-        if let Some(steps) = p.max_turn_steps.or(g.max_turn_steps) {
-            next_cfg.max_turn_steps = steps.max(1);
-        }
+        next_cfg.max_turn_steps = current.security.max_turn_steps(p, g);
+        next_cfg.max_subagent_steps = p
+            .max_subagent_steps
+            .or(g.max_subagent_steps)
+            .filter(|&n| n > 0);
+        next_cfg.max_turn_duration_secs = p
+            .max_turn_duration_secs
+            .or(g.max_turn_duration_secs)
+            .filter(|&n| n > 0);
+        next_cfg.subagent_timeout_secs = match p.subagent_timeout_secs.or(g.subagent_timeout_secs) {
+            Some(0) => None,
+            Some(secs) => Some(secs),
+            None => Some(600),
+        };
+        next_cfg.max_provider_retries = p
+            .max_provider_retries
+            .or(g.max_provider_retries)
+            .unwrap_or(5);
+        next_cfg.max_token_continuations = p
+            .max_token_continuations
+            .or(g.max_token_continuations)
+            .unwrap_or(3);
+        next_cfg.max_todo_closure_nudges = p
+            .max_todo_closure_nudges
+            .or(g.max_todo_closure_nudges)
+            .unwrap_or(2);
+        next_cfg.doom_loop_warn_threshold = p
+            .doom_loop_warn_threshold
+            .or(g.doom_loop_warn_threshold)
+            .unwrap_or(3);
+        next_cfg.doom_loop_break_threshold = p
+            .doom_loop_break_threshold
+            .or(g.doom_loop_break_threshold)
+            .unwrap_or(5);
+        next_cfg.max_consecutive_error_steps = p
+            .max_consecutive_error_steps
+            .or(g.max_consecutive_error_steps)
+            .unwrap_or(8);
+        next_cfg.synthesize_on_max_steps = p
+            .synthesize_on_max_steps
+            .or(g.synthesize_on_max_steps)
+            .unwrap_or(true);
+        next_cfg.strict_read_before_edit = p
+            .strict_read_before_edit
+            .or(g.strict_read_before_edit)
+            .unwrap_or(true);
+        next_cfg.resume = ResumeConfig::merge(p.resume.as_ref(), g.resume.as_ref());
         next_cfg.sandbox_prefs = SandboxPreferences::merge(
             current.read_only,
             p.sandbox_policy.as_ref(),
@@ -1405,6 +1475,7 @@ impl SessionController {
         next_cfg.tui =
             TuiPreferences::merge(current.security.fullscreen, p.tui.as_ref(), g.tui.as_ref());
         next_cfg.tui_theme = next_cfg.tui.theme.clone();
+        next_cfg.tui_expand = next_cfg.tui.expand.clone();
         next_cfg.show_live_thinking = next_cfg.tui.show_live_thinking;
         let mut config_warnings = glob
             .as_ref()
@@ -1763,7 +1834,8 @@ impl SessionController {
         Ok(())
     }
 
-    /// 切换并恢复另一条历史会话（`/resume <id>`），自动对齐目标会话的最近模型。
+    /// 切换并恢复另一条历史会话（`/resume <id>`），按 `[resume]` 配置自动对齐目标分支的模型、Provider、思考深度、策略模式与任务清单。
+    #[allow(clippy::too_many_lines)]
     pub async fn switch_session<S: CommandSink>(
         &mut self,
         session_id: SessionId,
@@ -1771,19 +1843,84 @@ impl SessionController {
         renderer: &mut S,
     ) -> Result<(), CliError> {
         let mut next_cfg = self.cfg.clone();
+        let mut warnings = Vec::new();
+        let mut target_policy_mode = self.policy_mode;
+        let current_is_ready = self.provider_ready && build_provider(&self.cfg).is_ok();
+
         if !self.cfg.ephemeral {
             let entries = JsonlSessionStore::new(&self.cfg.session_dir)
                 .load_entries(&session_id)
                 .await?;
-            let state = SessionState::from_entries(session_id, entries)?;
-            if let Some(session_model) = state.model()
-                && session_model != self.cfg.model_id
-            {
-                next_cfg = self.resolve_live_model(session_model).await?;
+            let resumed = resolve_resumed_session_settings(
+                session_id,
+                entries,
+                fork_entry,
+                &self.cfg.resume,
+                ResumeCliOverrides {
+                    read_only: self.cfg.read_only,
+                    ..ResumeCliOverrides::default()
+                },
+            )?;
+            warnings.extend(resumed.warnings);
+
+            if let Some(ref saved_model) = resumed.model {
+                let provider_changed = resumed.provider.as_deref().is_some_and(|p| {
+                    normalize_provider_id(p)
+                        != normalize_provider_id(&self.cfg.catalog_entry.provider_id)
+                });
+                let model_changed = saved_model != &self.cfg.model_id;
+                if model_changed || provider_changed {
+                    let target_label = resumed
+                        .provider
+                        .as_deref()
+                        .map_or_else(|| saved_model.clone(), |p| format!("{p}/{saved_model}"));
+                    match self
+                        .resolve_live_model_with_provider(resumed.provider.as_deref(), saved_model)
+                        .await
+                    {
+                        Ok(candidate) => {
+                            if build_provider(&candidate).is_ok() || !current_is_ready {
+                                next_cfg = candidate;
+                            } else {
+                                warnings.push(format!(
+                                    "resumed session model '{target_label}' has no configured credentials; keeping active model '{}/{}' (run /login or /model to switch)",
+                                    self.cfg.catalog_entry.provider_id, self.cfg.model_id
+                                ));
+                            }
+                        }
+                        Err(err) => {
+                            warnings.push(format!(
+                                "failed to resolve resumed session model '{target_label}' ({err}); keeping active model '{}/{}'",
+                                self.cfg.catalog_entry.provider_id, self.cfg.model_id
+                            ));
+                        }
+                    }
+                }
+            }
+
+            if let Some(saved_thinking) = resumed.thinking {
+                if next_cfg.catalog_entry.capabilities.supports_thinking
+                    || !saved_thinking.is_enabled()
+                {
+                    next_cfg.thinking = saved_thinking;
+                } else {
+                    next_cfg.thinking = ThinkingConfig::disabled();
+                }
+            }
+
+            if let Some(saved_mode) = resumed.policy_mode {
+                target_policy_mode = saved_mode;
             }
         }
-        next_cfg.policy_mode = self.policy_mode;
-        let (provider, ready) = build_provider_for_interactive(&next_cfg)?;
+
+        if self.cfg.read_only {
+            target_policy_mode = PolicyMode::Plan;
+        }
+        next_cfg.policy_mode = target_policy_mode;
+        let (provider, ready) = build_provider_for_interactive_with_shared(
+            &next_cfg,
+            self.reusable_http_client_for(&next_cfg),
+        )?;
         let opts = self.wiring_options();
 
         let next = spawn_wired_session_with_options(
@@ -1797,15 +1934,68 @@ impl SessionController {
         self.wired.shutdown().await;
         self.wired = next;
         self.session_generation = self.session_generation.saturating_add(1);
+        self.policy_mode = next_cfg.policy_mode;
+        if self.policy_mode != PolicyMode::Plan {
+            self.previous_non_plan_mode = Some(self.policy_mode);
+        }
         self.cfg = next_cfg;
         self.provider_ready = ready;
         renderer.set_pricing(self.cfg.catalog_entry.pricing);
         self.refresh_completion_snapshot();
         renderer.write_notice(&format!(
-            "resumed session {} (model={}, head={:?})",
-            self.wired.session_id, self.cfg.model_id, self.wired.head_entry_id
+            "resumed session {} (model={}/{}, mode={}, head={:?})",
+            self.wired.session_id,
+            self.cfg.catalog_entry.provider_id,
+            self.cfg.model_id,
+            format_policy_mode(self.policy_mode),
+            self.wired.head_entry_id
         ))?;
+        for warn in warnings {
+            renderer.write_notice(&warn)?;
+        }
         Ok(())
+    }
+
+    /// 在 `/fork` 或 `/rewind` 切换活跃分支后，从运行时权威快照同步思考配置、策略模式、模型/Provider 与任务清单。
+    pub async fn sync_after_fork(&mut self) -> Result<medal_core::SessionSnapshot, CliError> {
+        let snap = self.wired.handle.snapshot().await?;
+        self.wired.head_entry_id = snap.head_entry_id;
+        self.wired.todo_store().set(snap.todos.clone());
+        self.cfg.thinking = snap.thinking.clone();
+        self.cfg.policy_mode = snap.policy_mode;
+        self.policy_mode = snap.policy_mode;
+        if snap.policy_mode != PolicyMode::Plan {
+            self.previous_non_plan_mode = Some(snap.policy_mode);
+        }
+
+        let provider_changed = snap.provider.as_deref().is_some_and(|p| {
+            normalize_provider_id(p) != normalize_provider_id(&self.cfg.catalog_entry.provider_id)
+        });
+        let model_changed = snap.model != self.cfg.model_id;
+        if model_changed || provider_changed {
+            if let Ok(mut target_cfg) = self
+                .resolve_live_model_with_provider(snap.provider.as_deref(), &snap.model)
+                .await
+            {
+                target_cfg.thinking = snap.thinking.clone();
+                target_cfg.policy_mode = snap.policy_mode;
+                if build_provider(&target_cfg).is_ok() || !self.provider_ready {
+                    let _ = self.reconfigure_live(target_cfg).await;
+                } else {
+                    self.cfg.model_id.clone_from(&snap.model);
+                    if let Some(ref pid) = snap.provider {
+                        self.cfg.catalog_entry.provider_id.clone_from(pid);
+                    }
+                }
+            } else {
+                self.cfg.model_id.clone_from(&snap.model);
+                if let Some(ref pid) = snap.provider {
+                    self.cfg.catalog_entry.provider_id.clone_from(pid);
+                }
+            }
+        }
+        self.refresh_completion_snapshot();
+        Ok(snap)
     }
 
     /// 从磁盘重新加载记忆文件与自定义 Markdown 命令，并在会话空闲时立即热更新系统提示词。

@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use medal_core::ReasoningEffort;
+use medal_core::{ReasoningEffort, ThinkingConfig};
 use medal_protocol::PolicyMode;
 
 /// CLI 可选的安全策略模式枚举（对应 [`PolicyMode`]）。
@@ -33,9 +33,11 @@ impl From<PolicyModeArg> for PolicyMode {
     }
 }
 
-/// CLI 可选的推理深度档位（对应 [`ReasoningEffort`]）。
+/// CLI 可选的推理深度档位（对应 [`ThinkingConfig`]）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum EffortArg {
+    /// 关闭思考/推理（对应 [`ThinkingConfig::disabled`]）。
+    Off,
     /// 低强度思考（低延迟优先）。
     Low,
     /// 中等强度思考（默认平衡档）。
@@ -48,14 +50,15 @@ pub enum EffortArg {
     Max,
 }
 
-impl From<EffortArg> for ReasoningEffort {
+impl From<EffortArg> for ThinkingConfig {
     fn from(arg: EffortArg) -> Self {
         match arg {
-            EffortArg::Low => Self::Low,
-            EffortArg::Medium => Self::Medium,
-            EffortArg::High => Self::High,
-            EffortArg::Xhigh => Self::XHigh,
-            EffortArg::Max => Self::Max,
+            EffortArg::Off => Self::disabled(),
+            EffortArg::Low => Self::adaptive(ReasoningEffort::Low),
+            EffortArg::Medium => Self::adaptive(ReasoningEffort::Medium),
+            EffortArg::High => Self::adaptive(ReasoningEffort::High),
+            EffortArg::Xhigh => Self::adaptive(ReasoningEffort::XHigh),
+            EffortArg::Max => Self::adaptive(ReasoningEffort::Max),
         }
     }
 }
@@ -179,8 +182,8 @@ pub struct Cli {
     #[arg(short = 'o', long, global = true)]
     pub output_last_message: Option<PathBuf>,
 
-    /// 覆盖单轮 Turn 允许的最大推理-工具迭代步数。
-    #[arg(long, global = true)]
+    /// 覆盖单轮 Turn 允许的最大推理-工具迭代步数（`0` 表示无步数上限，默认无限制）。
+    #[arg(long = "max-turn-steps", visible_alias = "max-turns", global = true)]
     pub max_turns: Option<usize>,
 
     /// 覆盖默认系统提示词文本。
@@ -516,6 +519,18 @@ mod tests {
         let cont = Cli::try_parse_from(["medal", "-c"]).unwrap();
         assert!(cont.continue_session);
         assert!(!cont.no_tui);
+
+        let effort_off =
+            Cli::try_parse_from(["medal", "--effort", "off", "--max-turn-steps", "0"]).unwrap();
+        assert_eq!(effort_off.effort, Some(EffortArg::Off));
+        assert_eq!(
+            ThinkingConfig::from(EffortArg::Off),
+            ThinkingConfig::disabled()
+        );
+        assert_eq!(effort_off.max_turns, Some(0));
+
+        let legacy_max_turns = Cli::try_parse_from(["medal", "--max-turns", "12"]).unwrap();
+        assert_eq!(legacy_max_turns.max_turns, Some(12));
 
         let no_tui = Cli::try_parse_from(["medal", "--no-tui", "hello"]).unwrap();
         assert!(no_tui.no_tui);

@@ -66,9 +66,12 @@ pub enum ProviderError {
 }
 
 impl ProviderError {
-    /// 判断该错误是否适合执行指数退避重试。
+    /// 判断该错误是否适合执行指数退避重试（含限流、瞬时故障与中途断流/解码异常）。
     pub const fn is_retryable(&self) -> bool {
-        matches!(self, Self::RateLimited { .. } | Self::Transient { .. })
+        matches!(
+            self,
+            Self::RateLimited { .. } | Self::Transient { .. } | Self::StreamCorrupted { .. }
+        )
     }
 
     /// 判断该错误是否表示上下文窗口溢出（应触发自动压缩重试）。
@@ -324,6 +327,12 @@ mod tests {
         };
         assert!(!auth.is_retryable());
         assert!(!auth.is_context_overflow());
+
+        let corrupted = ProviderError::StreamCorrupted {
+            message: "stream dropped mid-response".to_owned(),
+        };
+        assert!(corrupted.is_retryable());
+        assert!(!corrupted.is_context_overflow());
     }
 
     #[test]

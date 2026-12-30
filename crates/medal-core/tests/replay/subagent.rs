@@ -47,8 +47,15 @@ fn build_spawner(
         budget: ContextBudget::default(),
         projection: ProjectionConfig::default(),
         default_tool_timeout: Duration::from_secs(5),
+        default_timeout: Some(medal_core::subagent::DEFAULT_SUBAGENT_TIMEOUT),
         truncation: TruncationConfig::default(),
         sandbox_enabled: false,
+        max_provider_retries: 5,
+        retry_base_delay: Duration::from_millis(500),
+        max_retry_delay: Duration::from_secs(120),
+        doom_loop_warn_threshold: 3,
+        doom_loop_break_threshold: 5,
+        max_consecutive_error_steps: 8,
         model_resolver: None,
         concurrency_limit: None,
     }
@@ -507,8 +514,11 @@ impl Tool for Phase3SpawnTool {
         let max_steps = input
             .get("max_steps")
             .and_then(Value::as_u64)
-            .and_then(|n| usize::try_from(n).ok())
-            .unwrap_or(4);
+            .and_then(|n| usize::try_from(n).ok());
+        let timeout = input
+            .get("timeout_ms")
+            .and_then(Value::as_u64)
+            .map(Duration::from_millis);
         let thinking_override = input
             .get("effort")
             .and_then(Value::as_str)
@@ -528,6 +538,7 @@ impl Tool for Phase3SpawnTool {
                     read_only,
                     allowed_tools: None,
                     max_steps,
+                    timeout,
                 },
                 ctx.cancel,
                 &ctx.progress,
@@ -567,4 +578,121 @@ impl medal_core::SubagentModelResolver for StaticModelResolver {
             Ok(None)
         }
     }
+}
+
+struct SlowProbeTool;
+
+#[async_trait]
+impl Tool for SlowProbeTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "slow_probe".to_owned(),
+            description: "sleeps briefly".to_owned(),
+            input_schema: json!({}),
+            concurrency: ConcurrencySafety::ReadOnlyParallel,
+            capability: CapabilityKind::FsRead,
+        }
+    }
+    async fn execute(&self, ctx: ToolContext, _input: Value) -> Result<ToolOutput, ToolError> {
+        tokio::select! {
+            () = ctx.cancel.cancelled() => Err(ToolError::Cancelled),
+            () = tokio::time::sleep(Duration::from_millis(40)) => Ok(ToolOutput::text("tick")),
+        }
+    }
+}
+
+#[tokio::test]
+async fn subagent_supports_unlimited_steps_survives_step_retry_and_enforces_timeout() -> TestResult
+{
+    // 1. 子代理无步数上限（None）且遇到中途断流 StepRetry 时不终止、不重复拼接缓冲文本
+    let mut child_reg = ToolRegistry::new();
+    child_reg.register(Arc::new(ProbeTool {
+        name: "read_only_probe".to_owned(),
+        concurrency: ConcurrencySafety::ReadOnlyParallel,
+        capability: CapabilityKind::FsRead,
+        block_on_cancel: false,
+        child_cancelled: Arc::new(AtomicBool::new(false)),
+    }))?;
+
+    let mut child_steps = vec![ScriptedResponse::Events(vec![Ok(
+        ModelStreamEvent::TextDelta("discarded-partial ".to_owned()),
+    )])];
+    for i in 0..6 {
+        child_steps.push(tool_call_events(vec![(
+            &format!("u{i}"),
+            "read_only_probe",
+            json!({}),
+        )])?);
+    }
+    child_steps.push(text_reply("subagent clean conclusion"));
+    let child_provider = Arc::new(ScriptedProvider::new(child_steps));
+
+    let store = Arc::new(InMemoryStore::default());
+    let policy = PolicyEngine::safe_defaults().with_mode(PolicyMode::BypassApprovals);
+    let mut spawner = build_spawner(
+        Arc::clone(&child_provider) as Arc<dyn ModelProvider>,
+        Arc::clone(&store) as Arc<dyn SessionStore>,
+        &child_reg,
+        &policy,
+    );
+    spawner.retry_base_delay = Duration::from_millis(1);
+    spawner.max_retry_delay = Duration::from_millis(10);
+
+    let (prog_tx, _prog_rx) = tokio::sync::mpsc::channel(16);
+    let res = spawner
+        .run(
+            SubagentSpec {
+                prompt: "deep research".to_owned(),
+                system_prompt: "child".to_owned(),
+                model_override: None,
+                thinking_override: None,
+                read_only: true,
+                allowed_tools: None,
+                max_steps: None,
+                timeout: Some(Duration::from_secs(10)),
+            },
+            CancellationToken::new(),
+            &medal_core::ProgressSender::new(prog_tx),
+        )
+        .await?;
+    assert_eq!(res.stop_reason, StopReason::EndTurn);
+    assert_eq!(res.final_text, "subagent clean conclusion");
+    assert!(!res.final_text.contains("discarded-partial"));
+
+    // 2. 子代理命中 timeout 时触发总结步并返回 MaxSteps
+    let mut slow_reg = ToolRegistry::new();
+    slow_reg.register(Arc::new(SlowProbeTool))?;
+    let slow_provider = Arc::new(ScriptedProvider::new(vec![
+        tool_call_events(vec![("t1", "slow_probe", json!({}))])?,
+        tool_call_events(vec![("t2", "slow_probe", json!({}))])?,
+        text_reply("timeout synthesis report"),
+    ]));
+    let slow_spawner = build_spawner(
+        Arc::clone(&slow_provider) as Arc<dyn ModelProvider>,
+        Arc::clone(&store) as Arc<dyn SessionStore>,
+        &slow_reg,
+        &policy,
+    )
+    .with_default_timeout(Some(Duration::from_millis(60)));
+
+    let (prog_tx2, _prog_rx2) = tokio::sync::mpsc::channel(16);
+    let timeout_res = slow_spawner
+        .run(
+            SubagentSpec {
+                prompt: "slow work".to_owned(),
+                system_prompt: "child".to_owned(),
+                model_override: None,
+                thinking_override: None,
+                read_only: true,
+                allowed_tools: None,
+                max_steps: None,
+                timeout: None,
+            },
+            CancellationToken::new(),
+            &medal_core::ProgressSender::new(prog_tx2),
+        )
+        .await?;
+    assert_eq!(timeout_res.stop_reason, StopReason::MaxSteps);
+    assert!(timeout_res.final_text.contains("timeout synthesis report"));
+    Ok(())
 }

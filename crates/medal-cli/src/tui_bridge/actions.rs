@@ -1,6 +1,8 @@
 //! TUI 动作分发（屏幕切换、审批/提问回传、剪贴板、外部编辑器与本地 Shell 快捷执行）。
 
-use std::io::Write;
+use std::fmt::Write as _;
+use std::io::{Read, Write};
+use std::path::Path;
 use std::time::Duration;
 
 use medal_protocol::{ApprovalDecision, PolicyMode};
@@ -220,9 +222,74 @@ async fn dispatch_overlay_or_session_action(
         TuiAction::OpenExternalEditor { initial_text } => {
             handle_open_external_editor(&initial_text, ctx).await?;
         }
+        TuiAction::LoadSpillFile { entry_idx, path } => {
+            handle_load_spill_file(entry_idx, path, ctx);
+        }
         _ => {}
     }
     Ok(())
+}
+
+const MAX_SPILL_READ_BYTES: usize = 2 * 1024 * 1024;
+
+/// 受限读取当前会话 `spill_dir` 内的溢写输出文件（严格校验规范路径在目录内，最多读取 2 MiB）。
+pub(crate) fn read_confined_spill_file(
+    spill_dir: Option<&Path>,
+    raw_path: &str,
+) -> Result<String, String> {
+    let Some(allowed_root) = spill_dir else {
+        return Err("session spill directory is unavailable".to_owned());
+    };
+    let canonical_root = std::fs::canonicalize(allowed_root)
+        .map_err(|err| format!("failed to resolve session spill directory: {err}"))?;
+    let canonical_target = std::fs::canonicalize(raw_path)
+        .map_err(|err| format!("failed to locate spill file: {err}"))?;
+    if !canonical_target.starts_with(&canonical_root) || !canonical_target.is_file() {
+        return Err(
+            "access denied: spill path is outside the active session spill directory".to_owned(),
+        );
+    }
+
+    let file = std::fs::File::open(&canonical_target)
+        .map_err(|err| format!("failed to open spill file: {err}"))?;
+    let total_bytes = file.metadata().ok().map(|m| m.len());
+    let mut buf = Vec::new();
+    let max_plus_one = u64::try_from(MAX_SPILL_READ_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
+    file.take(max_plus_one)
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("failed to read spill file: {err}"))?;
+
+    let truncated = buf.len() > MAX_SPILL_READ_BYTES;
+    if truncated {
+        buf.truncate(MAX_SPILL_READ_BYTES);
+    }
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    if truncated {
+        let total_desc = total_bytes.map_or_else(
+            || format!(">{MAX_SPILL_READ_BYTES}"),
+            |bytes| bytes.to_string(),
+        );
+        let _ = write!(
+            text,
+            "\n\n... [truncated spill preview at 2 MiB; total file size {total_desc} bytes — inspect with read_file/grep]"
+        );
+    }
+    Ok(text)
+}
+
+fn handle_load_spill_file(entry_idx: usize, path: String, ctx: &BridgeCtx) {
+    let spill_dir = ctx.ctrl.wired.spill_dir().map(Path::to_path_buf);
+    let tx = ctx.bg_tx.clone();
+    tokio::spawn(async move {
+        let content = tokio::task::spawn_blocking(move || {
+            read_confined_spill_file(spill_dir.as_deref(), &path)
+        })
+        .await
+        .unwrap_or_else(|err| Err(format!("spill reader task failed: {err}")));
+        let _ = tx
+            .send(tui_ops::BackgroundResult::SpillFileLoaded { entry_idx, content })
+            .await;
+    });
 }
 
 pub(super) fn parse_editor_command(raw: &str) -> Option<(String, Vec<String>)> {

@@ -1,13 +1,14 @@
-//! 单轮 Turn 推理执行器（`TurnRunner`）：模型流式调用、重试、工具管线与溢出自恢复。
+//! 单轮 Turn 推理执行器（`TurnRunner`）：模型流式调用、中断重试、护栏与渐进式溢出自恢复。
 
 use std::collections::VecDeque;
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt;
 use medal_protocol::{
     AgentEvent, ContentBlock, EntryId, EntryPayload, ErrorCode, Message, Role, SessionEntry,
-    StopReason, ThinkingConfig, TokenUsage, TurnId,
+    StopReason, ThinkingConfig, TodoStatus, TokenUsage, TurnId,
 };
 use tokio::sync::{Mutex, RwLock, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -15,8 +16,8 @@ use tracing::Instrument;
 
 use crate::compaction::DeterministicCompactor;
 use crate::context::{
-    ContextProjector, TokenEstimator, plan_micro_compaction, project_messages_slice,
-    resolve_effective_system_prompt,
+    ContextProjector, TokenEstimator, plan_emergency_tail_prune, plan_micro_compaction,
+    project_messages_slice, resolve_effective_system_prompt,
 };
 use crate::error::{CoreError, ProviderError};
 use crate::pipeline::ToolPipeline;
@@ -25,7 +26,6 @@ use crate::ports::{
     ModelRequest, ModelStreamEvent, TurnHookAction,
 };
 use crate::retry::RetryBackoff;
-use crate::state::SessionState;
 
 use super::actor::SessionActor;
 use super::compaction_plan::{
@@ -33,8 +33,13 @@ use super::compaction_plan::{
     map_error_code, plan_compaction,
 };
 use super::config::RuntimeConfig;
+use super::guardrails::{DoomLoopDetector, GuardrailVerdict};
 use super::journal::SessionJournal;
 use super::stream::{ModelStepOutcome, StreamAccumulator};
+
+const MAX_PAUSE_TURNS: usize = 5;
+const MAX_EMPTY_RECOVERIES: usize = 2;
+const COUNTDOWN_WARN_REMAINING_STEPS: usize = 3;
 
 // =============================================================================
 // 3. 单轮 Turn 推理与工具调度循环（TurnRunner）
@@ -65,6 +70,7 @@ impl TurnRunner {
             sandbox_enabled: actor.config.sandbox_enabled,
             default_tool_timeout: actor.config.default_tool_timeout,
             truncation: actor.config.truncation.clone(),
+            max_batch_inline_bytes: actor.config.max_batch_inline_bytes,
             registry: Arc::clone(&actor.deps.registry),
             sandbox: Arc::clone(&actor.deps.sandbox),
             policy: Arc::clone(&actor.policy),
@@ -122,6 +128,7 @@ impl TurnRunner {
         .await
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn run_loop(
         &self,
         turn_id: TurnId,
@@ -147,18 +154,95 @@ impl TurnRunner {
             }
         };
 
-        for _step in 0..self.config.max_turn_steps.max(1) {
+        let max_steps = self.config.effective_max_turn_steps();
+        let turn_started_at = tokio::time::Instant::now();
+        let mut step: usize = 0;
+        let mut pause_turn_count: usize = 0;
+        let mut token_continuations: usize = 0;
+        let mut empty_recoveries: usize = 0;
+        let mut todo_nudges: usize = 0;
+        let mut pending_nudge: Option<String> = None;
+        let mut doom_detector = DoomLoopDetector::new(
+            self.config.doom_loop_warn_threshold,
+            self.config.doom_loop_break_threshold,
+            self.config.max_consecutive_error_steps,
+        );
+
+        loop {
             if self.cancel.is_cancelled() {
                 return (total_usage, StopReason::Cancelled);
             }
 
-            let (outcome, compaction_usage) = match self.run_single_step(turn_id, turn_start).await
+            if let Some(limit) = max_steps
+                && step >= limit
             {
-                Ok(res) => res,
-                Err(CoreError::Cancelled | CoreError::Provider(ProviderError::Cancelled)) => {
+                return self
+                    .finish_with_budget_exhausted(
+                        turn_id,
+                        turn_start,
+                        total_usage,
+                        "Step budget exhausted.",
+                    )
+                    .await;
+            }
+
+            let remaining_duration = self
+                .config
+                .max_turn_duration
+                .map(|limit| limit.saturating_sub(turn_started_at.elapsed()));
+            if remaining_duration.is_some_and(|rem| rem.is_zero()) {
+                return self
+                    .finish_with_budget_exhausted(
+                        turn_id,
+                        turn_start,
+                        total_usage,
+                        "Time budget exhausted.",
+                    )
+                    .await;
+            }
+
+            let countdown_reminder = max_steps.and_then(|limit| {
+                let remaining = limit.saturating_sub(step);
+                (remaining > 0 && remaining <= COUNTDOWN_WARN_REMAINING_STEPS).then(|| {
+                    format!(
+                        "Step budget notice: {remaining} step(s) remaining in this turn. Complete verification and present your final response."
+                    )
+                })
+            });
+            let step_nudge = pending_nudge.take();
+            let can_continue_max_tokens = token_continuations < self.config.max_token_continuations;
+
+            let step_cancel = self.cancel.child_token();
+            let step_result = self
+                .run_single_step_bounded(
+                    turn_id,
+                    turn_start,
+                    countdown_reminder.as_deref(),
+                    step_nudge.as_deref(),
+                    can_continue_max_tokens,
+                    &step_cancel,
+                    remaining_duration,
+                )
+                .await;
+
+            let (outcome, compaction_usage) = match step_result {
+                StepExecution::Completed(Ok(res)) => res,
+                StepExecution::TimedOut => {
+                    return self
+                        .finish_with_budget_exhausted(
+                            turn_id,
+                            turn_start,
+                            total_usage,
+                            "Time budget exhausted.",
+                        )
+                        .await;
+                }
+                StepExecution::Completed(Err(
+                    CoreError::Cancelled | CoreError::Provider(ProviderError::Cancelled),
+                )) => {
                     return (total_usage, StopReason::Cancelled);
                 }
-                Err(err) => {
+                StepExecution::Completed(Err(err)) => {
                     let code = map_error_code(&err);
                     self.emit_turn_error(turn_id, code, err.to_string()).await;
                     return (total_usage, StopReason::Failed);
@@ -175,25 +259,88 @@ impl TurnRunner {
                     if !self.append_steered_messages(turn_id, steered).await {
                         return (total_usage, StopReason::Failed);
                     }
+                    empty_recoveries = 0;
+                    step = step.saturating_add(1);
                     continue;
                 }
-                // 服务端多步暂停（如 Anthropic pause_turn）时自动续跑，受 max_turn_steps 与 cancel 约束
+
+                // 服务端多步暂停（如 Anthropic pause_turn）独立计数且不占用常规推理步数
                 if outcome.stop_reason == StopReason::PauseTurn {
+                    pause_turn_count = pause_turn_count.saturating_add(1);
+                    if pause_turn_count <= MAX_PAUSE_TURNS {
+                        continue;
+                    }
+                    return (total_usage, StopReason::PauseTurn);
+                }
+
+                // MaxTokens 自动续写或引导拆分过大的工具调用参数
+                if outcome.stop_reason == StopReason::MaxTokens {
+                    if can_continue_max_tokens {
+                        token_continuations = token_continuations.saturating_add(1);
+                        step = step.saturating_add(1);
+                        let nudge = if outcome.dropped_truncated_tools.is_empty() {
+                            "Your previous response was cut off at max_tokens. Continue seamlessly from exactly where you stopped without repeating already-written content.".to_owned()
+                        } else {
+                            format!(
+                                "Your previous response hit max_tokens and truncated the following incomplete tool call(s), which were dropped and NOT executed: {}. Retry with smaller edit_file/multi_edit chunks or break the change into smaller steps.",
+                                outcome.dropped_truncated_tools.join(", ")
+                            )
+                        };
+                        push_nudge(&mut pending_nudge, &nudge);
+                        continue;
+                    }
+                    return (total_usage, StopReason::MaxTokens);
+                }
+
+                // 空回复或纯思考无正文回复：不落盘空助手消息，最多轻量引导恢复 2 次
+                if outcome.stop_reason == StopReason::EndTurn && !outcome.has_non_empty_text() {
+                    if empty_recoveries < MAX_EMPTY_RECOVERIES {
+                        empty_recoveries = empty_recoveries.saturating_add(1);
+                        push_nudge(
+                            &mut pending_nudge,
+                            "Your previous response contained no visible text or tool calls. Provide a clear answer to the user or invoke the next tool needed to complete the task.",
+                        );
+                        continue;
+                    }
+                    return (total_usage, StopReason::EndTurn);
+                }
+                empty_recoveries = 0;
+
+                // 有界 Todo 收口提醒：若活跃任务清单仍有 Pending / InProgress 项，提醒模型完成验证或显式更新状态
+                if outcome.stop_reason == StopReason::EndTurn
+                    && todo_nudges < self.config.max_todo_closure_nudges
+                    && let Some(todo_reminder) = self.build_unfinished_todo_nudge().await
+                {
+                    todo_nudges = todo_nudges.saturating_add(1);
+                    step = step.saturating_add(1);
+                    push_nudge(&mut pending_nudge, &todo_reminder);
                     continue;
                 }
+
                 return (total_usage, outcome.stop_reason);
             }
 
-            // 执行工具批次（并发只读 + 串行写屏障）
-            let (outcomes, failure) = self
-                .pipeline
-                .execute_batches(
+            empty_recoveries = 0;
+            let executed_calls = outcome.tool_calls;
+            let dropped_tools = outcome.dropped_truncated_tools;
+
+            // 执行工具批次（并发只读 + 串行写屏障），同时遵守剩余墙钟时长上限
+            let remaining_for_tools = self
+                .config
+                .max_turn_duration
+                .map(|limit| limit.saturating_sub(turn_started_at.elapsed()));
+            let tool_cancel = self.cancel.child_token();
+            let (outcomes, failure, timed_out_in_tools) = self
+                .execute_batches_bounded(
                     turn_id,
-                    outcome.tool_calls,
+                    executed_calls.clone(),
                     &outcome.malformed_inputs,
-                    self.cancel.clone(),
+                    &tool_cancel,
+                    remaining_for_tools,
                 )
                 .await;
+
+            let guardrail_verdict = doom_detector.observe_step(&executed_calls, &outcomes);
 
             // 单写者按确定性顺序持久化审批审计记录、ToolResults（含子代理用量汇总）与 TodoListUpdated
             let delegated_usage = match self.persist_tool_outcomes(turn_id, outcomes).await {
@@ -206,6 +353,16 @@ impl TurnRunner {
             };
             total_usage.accumulate(&delegated_usage);
 
+            if timed_out_in_tools && !self.cancel.is_cancelled() {
+                return self
+                    .finish_with_budget_exhausted(
+                        turn_id,
+                        turn_start,
+                        total_usage,
+                        "Time budget exhausted.",
+                    )
+                    .await;
+            }
             if let Some(err) = failure {
                 if matches!(err, CoreError::Cancelled) {
                     return (total_usage, StopReason::Cancelled);
@@ -223,56 +380,177 @@ impl TurnRunner {
             if !self.append_steered_messages(turn_id, steered).await {
                 return (total_usage, StopReason::Failed);
             }
-        }
 
+            step = step.saturating_add(1);
+
+            if !dropped_tools.is_empty() {
+                let drop_note = format!(
+                    "Your previous response hit max_tokens and truncated the following incomplete tool call(s), which were dropped and NOT executed: {}. Review the completed tool results and retry those calls with smaller chunks if still needed.",
+                    dropped_tools.join(", ")
+                );
+                push_nudge(&mut pending_nudge, &drop_note);
+            }
+
+            match guardrail_verdict {
+                GuardrailVerdict::Continue => {}
+                GuardrailVerdict::Warn(warn_msg) => {
+                    push_nudge(&mut pending_nudge, &warn_msg);
+                }
+                GuardrailVerdict::Break(diagnostic) => {
+                    let _ = self
+                        .emit_and_persist_notice(turn_id, &diagnostic, StopReason::EndTurn)
+                        .await;
+                    return (total_usage, StopReason::EndTurn);
+                }
+            }
+        }
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "internal bounded step runner")]
+    async fn run_single_step_bounded(
+        &self,
+        turn_id: TurnId,
+        turn_start: EntryId,
+        countdown_reminder: Option<&str>,
+        step_nudge: Option<&str>,
+        can_continue_max_tokens: bool,
+        step_cancel: &CancellationToken,
+        remaining_duration: Option<Duration>,
+    ) -> StepExecution {
+        let fut = self.run_single_step(
+            turn_id,
+            turn_start,
+            countdown_reminder,
+            step_nudge,
+            can_continue_max_tokens,
+            step_cancel,
+        );
+        let Some(timeout) = remaining_duration else {
+            return StepExecution::Completed(fut.await);
+        };
+        tokio::select! {
+            res = fut => StepExecution::Completed(res),
+            () = tokio::time::sleep(timeout) => {
+                step_cancel.cancel();
+                StepExecution::TimedOut
+            }
+        }
+    }
+
+    async fn execute_batches_bounded(
+        &self,
+        turn_id: TurnId,
+        calls: Vec<medal_protocol::ToolCall>,
+        malformed_inputs: &crate::pipeline::MalformedInputMap,
+        tool_cancel: &CancellationToken,
+        remaining_duration: Option<Duration>,
+    ) -> (
+        Vec<crate::pipeline::ToolCallOutcome>,
+        Option<CoreError>,
+        bool,
+    ) {
+        let Some(timeout) = remaining_duration else {
+            let (outcomes, failure) = self
+                .pipeline
+                .execute_batches(turn_id, calls, malformed_inputs, tool_cancel.clone())
+                .await;
+            return (outcomes, failure, false);
+        };
+
+        let timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let timer_flag = Arc::clone(&timed_out);
+        let timer_cancel = tool_cancel.clone();
+        let timer_task = tokio::spawn(async move {
+            tokio::time::sleep(timeout).await;
+            timer_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            timer_cancel.cancel();
+        });
+
+        let (outcomes, failure) = self
+            .pipeline
+            .execute_batches(turn_id, calls, malformed_inputs, tool_cancel.clone())
+            .await;
+        timer_task.abort();
+        let did_timeout = timed_out.load(std::sync::atomic::Ordering::SeqCst);
+        (outcomes, failure, did_timeout)
+    }
+
+    async fn finish_with_budget_exhausted(
+        &self,
+        turn_id: TurnId,
+        turn_start: EntryId,
+        mut total_usage: TokenUsage,
+        reason: &str,
+    ) -> (TokenUsage, StopReason) {
         if self.config.synthesize_on_max_steps && !self.cancel.is_cancelled() {
-            let synth_usage = self.run_max_steps_synthesis(turn_id).await;
+            let synth_usage = self
+                .run_max_steps_synthesis(turn_id, turn_start, reason)
+                .await;
             total_usage.accumulate(&synth_usage);
         }
-
         (total_usage, StopReason::MaxSteps)
     }
 
-    async fn run_max_steps_synthesis(&self, turn_id: TurnId) -> TokenUsage {
-        const SYNTHESIS_PROMPT: &str = "[System notice: Step budget exhausted. Do not call any tools. Synthesize everything you observed into a concise, concrete final report citing file paths, findings, and any remaining gaps.]";
+    async fn run_max_steps_synthesis(
+        &self,
+        turn_id: TurnId,
+        turn_start: EntryId,
+        reason: &str,
+    ) -> TokenUsage {
+        let synthesis_prompt = format!(
+            "[System notice: {reason} Do not call any tools. Synthesize everything you observed into a concise, concrete final report citing file paths, findings, and any remaining gaps.]"
+        );
 
-        let Ok(mut projected) = self.project_current().await else {
-            return TokenUsage::default();
+        let synthesis_cancel = self.cancel.child_token();
+        let synth_fut = self.invoke_with_overflow_recovery(
+            turn_id,
+            turn_start,
+            &synthesis_cancel,
+            false,
+            |req| {
+                // 保留既有 tools 规格以维持 Prompt Cache 前缀稳定并兼容 Anthropic 对历史 tool_use 的校验；
+                // 若末尾已是 User 消息（如 ToolResults）则合并为同一条 User 消息避免连续 User 角色冲突。
+                match req.messages.last_mut() {
+                    Some(last) if last.role == Role::User => {
+                        last.content
+                            .push(ContentBlock::text(synthesis_prompt.clone()));
+                    }
+                    _ => {
+                        req.messages
+                            .push(Message::user_text(synthesis_prompt.clone()));
+                    }
+                }
+            },
+        );
+        let result = if self.config.max_turn_duration.is_some() {
+            if let Ok(res) = tokio::time::timeout(Duration::from_secs(30), synth_fut).await {
+                res
+            } else {
+                synthesis_cancel.cancel();
+                Err(CoreError::Provider(ProviderError::Transient {
+                    status: None,
+                    message: "synthesis step timed out".to_owned(),
+                }))
+            }
+        } else {
+            synth_fut.await
         };
-        // 保留既有 tools 规格以维持 Prompt Cache 前缀稳定并兼容 Anthropic 对历史 tool_use 的校验；
-        // 若末尾已是 User 消息（如 ToolResults）则合并为同一条 User 消息避免连续 User 角色冲突。
-        match projected.request.messages.last_mut() {
-            Some(last) if last.role == Role::User => {
-                last.content.push(ContentBlock::text(SYNTHESIS_PROMPT));
-            }
-            _ => {
-                projected
-                    .request
-                    .messages
-                    .push(Message::user_text(SYNTHESIS_PROMPT));
-            }
-        }
 
-        if self
-            .run_before_model_hooks(turn_id, &projected.request)
-            .await
-            .is_err()
-        {
-            return TokenUsage::default();
-        }
-
-        match self
-            .invoke_model_with_retry(turn_id, projected.request)
-            .await
-        {
-            Ok(outcome) => {
+        match result {
+            Ok((outcome, compaction_usage)) => {
+                let mut total = compaction_usage;
+                total.accumulate(&outcome.usage);
                 // 总结步不执行任何后续工具调用：过滤潜在的 ToolUse 块以防 DAG 出现悬空调用。
                 let safe_blocks: Vec<ContentBlock> = outcome
                     .assistant_blocks
                     .into_iter()
                     .filter(|b| !matches!(b, ContentBlock::ToolUse { .. }))
                     .collect();
-                if !safe_blocks.is_empty() {
+                let has_text = safe_blocks.iter().any(|b| match b {
+                    ContentBlock::Text { text } => !text.trim().is_empty(),
+                    _ => false,
+                });
+                if has_text {
                     let _ = self
                         .journal
                         .append_payload(EntryPayload::AssistantMessage {
@@ -282,14 +560,76 @@ impl TurnRunner {
                             stop_reason: StopReason::MaxSteps,
                         })
                         .await;
+                } else {
+                    let fallback = format!(
+                        "[Turn stopped: {reason} Final synthesis produced no summary text; review the tool outputs above.]"
+                    );
+                    let _ = self
+                        .emit_and_persist_notice(turn_id, &fallback, StopReason::MaxSteps)
+                        .await;
                 }
-                outcome.usage
+                total
             }
             Err(err) => {
-                tracing::warn!(error = %err, "max-steps synthesis step failed; returning partial findings");
+                tracing::warn!(error = %err, "max-steps synthesis step failed; emitting fallback summary");
+                let fallback = format!(
+                    "[Turn stopped: {reason} Final synthesis could not complete ({err}); review the partial progress above.]"
+                );
+                let _ = self
+                    .emit_and_persist_notice(turn_id, &fallback, StopReason::MaxSteps)
+                    .await;
                 TokenUsage::default()
             }
         }
+    }
+
+    async fn emit_and_persist_notice(
+        &self,
+        turn_id: TurnId,
+        text: &str,
+        stop_reason: StopReason,
+    ) -> Result<(), CoreError> {
+        let _ = self
+            .event_tx
+            .send(AgentEvent::ModelTextDelta {
+                turn_id,
+                delta: text.to_owned(),
+            })
+            .await;
+        self.journal
+            .append_payload(EntryPayload::AssistantMessage {
+                turn_id,
+                content: vec![ContentBlock::text(text)],
+                usage: TokenUsage::default(),
+                stop_reason,
+            })
+            .await?;
+        Ok(())
+    }
+
+    async fn build_unfinished_todo_nudge(&self) -> Option<String> {
+        let todos = self.journal.with_state(|s| s.todos().to_vec()).await;
+        let unfinished: Vec<_> = todos
+            .into_iter()
+            .filter(|item| matches!(item.status, TodoStatus::Pending | TodoStatus::InProgress))
+            .collect();
+        if unfinished.is_empty() {
+            return None;
+        }
+        let mut msg = String::from("You still have unfinished items in your todo list:\n");
+        for item in &unfinished {
+            let status = match item.status {
+                TodoStatus::Pending => "pending",
+                TodoStatus::InProgress => "in_progress",
+                TodoStatus::Completed => "completed",
+                TodoStatus::Cancelled => "cancelled",
+            };
+            let _ = writeln!(msg, "- [{status}] ({}) {}", item.id, item.content);
+        }
+        msg.push_str(
+            "Complete and verify these items before concluding, or explicitly update their status via todo_write (completed/cancelled) if they are already done or blocked.",
+        );
+        Some(msg)
     }
 
     async fn run_before_turn_hooks(&self, turn_id: TurnId) -> bool {
@@ -336,6 +676,10 @@ impl TurnRunner {
         &self,
         turn_id: TurnId,
         turn_start: EntryId,
+        countdown_reminder: Option<&str>,
+        step_nudge: Option<&str>,
+        can_continue_max_tokens: bool,
+        step_cancel: &CancellationToken,
     ) -> Result<(ModelStepOutcome, TokenUsage), CoreError> {
         let mut compaction_usage = TokenUsage::default();
         let mut projected = self.project_current().await?;
@@ -359,7 +703,6 @@ impl TurnRunner {
                     Ok(Some(cp)) => {
                         compaction_usage.accumulate(&checkpoint_usage(&cp));
                         self.emit_compacted_event(&cp).await;
-                        projected = self.project_current().await?;
                     }
                     Ok(None) => {}
                     Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
@@ -384,73 +727,160 @@ impl TurnRunner {
             }
         }
 
-        self.run_before_model_hooks(turn_id, &projected.request)
-            .await?;
-
-        let outcome = match self
-            .invoke_model_with_retry(turn_id, projected.request)
-            .await
-        {
-            Ok(out) => out,
-            Err(CoreError::Provider(ProviderError::ContextOverflow { .. })) => {
-                // 上游仍然报溢出时：优先保留触发本步的新用户输入或最新工具结果，仅在保留尾部仍溢出时才回退全量压缩
-                let head_before = self.journal.with_state(SessionState::head).await;
-                let mut preserved_tail = false;
-                if let Some(cp) = self
-                    .compact_active_branch(
-                        None,
-                        CompactionMode::OverflowPreserveTail(turn_start),
-                        false,
-                        true,
-                    )
-                    .await?
-                {
-                    if let EntryPayload::CompactionCheckpoint { covers_up_to, .. } = cp.payload {
-                        preserved_tail = head_before.is_some_and(|h| covers_up_to != h);
-                    }
-                    compaction_usage.accumulate(&checkpoint_usage(&cp));
-                    self.emit_compacted_event(&cp).await;
-                }
-                let retry_projected = self.project_current().await?;
-                self.run_before_model_hooks(turn_id, &retry_projected.request)
-                    .await?;
-                match self
-                    .invoke_model_with_retry(turn_id, retry_projected.request)
-                    .await
-                {
-                    Ok(out) => out,
-                    Err(CoreError::Provider(ProviderError::ContextOverflow { .. }))
-                        if preserved_tail =>
-                    {
-                        if let Some(cp) = self
-                            .compact_active_branch(None, CompactionMode::Full, false, true)
-                            .await?
-                        {
-                            compaction_usage.accumulate(&checkpoint_usage(&cp));
-                            self.emit_compacted_event(&cp).await;
-                        }
-                        let full_retry_projected = self.project_current().await?;
-                        self.run_before_model_hooks(turn_id, &full_retry_projected.request)
-                            .await?;
-                        self.invoke_model_with_retry(turn_id, full_retry_projected.request)
-                            .await?
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
-            Err(err) => return Err(err),
-        };
-
-        self.journal
-            .append_payload(EntryPayload::AssistantMessage {
+        let (outcome, overflow_usage) = self
+            .invoke_with_overflow_recovery(
                 turn_id,
-                content: outcome.assistant_blocks.clone(),
-                usage: outcome.usage,
-                stop_reason: outcome.stop_reason,
-            })
+                turn_start,
+                step_cancel,
+                can_continue_max_tokens,
+                |req| {
+                    apply_step_reminders(req, countdown_reminder, step_nudge);
+                },
+            )
             .await?;
+        compaction_usage.accumulate(&overflow_usage);
+
+        // 空/纯思考 EndTurn 回复，以及尚可自动续写且无正文文本的 MaxTokens 截断回复，均不落盘空/纯思考 AssistantMessage
+        let skip_empty_end_turn = outcome.tool_calls.is_empty()
+            && outcome.stop_reason == StopReason::EndTurn
+            && !outcome.has_non_empty_text();
+        let skip_empty_continuation = outcome.tool_calls.is_empty()
+            && outcome.stop_reason == StopReason::MaxTokens
+            && !outcome.has_non_empty_text()
+            && can_continue_max_tokens;
+
+        if !skip_empty_end_turn && !skip_empty_continuation {
+            self.journal
+                .append_payload(EntryPayload::AssistantMessage {
+                    turn_id,
+                    content: outcome.assistant_blocks.clone(),
+                    usage: outcome.usage,
+                    stop_reason: outcome.stop_reason,
+                })
+                .await?;
+        }
 
         Ok((outcome, compaction_usage))
+    }
+
+    async fn invoke_projected_once<F>(
+        &self,
+        turn_id: TurnId,
+        step_cancel: &CancellationToken,
+        can_continue_max_tokens: bool,
+        decorate_request: &mut F,
+    ) -> Result<ModelStepOutcome, CoreError>
+    where
+        F: FnMut(&mut ModelRequest),
+    {
+        let mut projected = self.project_current().await?;
+        decorate_request(&mut projected.request);
+        self.run_before_model_hooks(turn_id, &projected.request)
+            .await?;
+        self.invoke_model_with_retry(
+            turn_id,
+            projected.request,
+            can_continue_max_tokens,
+            step_cancel,
+        )
+        .await
+    }
+
+    async fn invoke_with_overflow_recovery<F>(
+        &self,
+        turn_id: TurnId,
+        turn_start: EntryId,
+        step_cancel: &CancellationToken,
+        can_continue_max_tokens: bool,
+        mut decorate_request: F,
+    ) -> Result<(ModelStepOutcome, TokenUsage), CoreError>
+    where
+        F: FnMut(&mut ModelRequest),
+    {
+        let mut compaction_usage = TokenUsage::default();
+        match self
+            .invoke_projected_once(
+                turn_id,
+                step_cancel,
+                can_continue_max_tokens,
+                &mut decorate_request,
+            )
+            .await
+        {
+            Ok(out) => return Ok((out, compaction_usage)),
+            Err(CoreError::Provider(ProviderError::ContextOverflow { .. })) => {}
+            Err(err) => return Err(err),
+        }
+
+        // 阶段 1：优先压缩触发本步之前的历史并保留最新用户输入/工具结果（OverflowPreserveTail）
+        if let Some(cp) = self
+            .compact_active_branch(
+                None,
+                CompactionMode::OverflowPreserveTail(turn_start),
+                false,
+                true,
+            )
+            .await?
+        {
+            compaction_usage.accumulate(&checkpoint_usage(&cp));
+            self.emit_compacted_event(&cp).await;
+
+            match self
+                .invoke_projected_once(
+                    turn_id,
+                    step_cancel,
+                    can_continue_max_tokens,
+                    &mut decorate_request,
+                )
+                .await
+            {
+                Ok(out) => return Ok((out, compaction_usage)),
+                Err(CoreError::Provider(ProviderError::ContextOverflow { .. })) => {}
+                Err(err) => return Err(err),
+            }
+        }
+
+        // 阶段 2：在回退全量压缩前，尝试折叠最新一批超大 ToolResults，保住本轮用户目标与 spill_path
+        if let Some(pruned_entry) = self.try_emergency_tail_prune().await? {
+            self.emit_pruned_event(&pruned_entry).await;
+            match self
+                .invoke_projected_once(
+                    turn_id,
+                    step_cancel,
+                    can_continue_max_tokens,
+                    &mut decorate_request,
+                )
+                .await
+            {
+                Ok(out) => return Ok((out, compaction_usage)),
+                Err(CoreError::Provider(ProviderError::ContextOverflow { .. })) => {}
+                Err(err) => return Err(err),
+            }
+        }
+
+        // 阶段 3：仍溢出且存在未压缩尾部时，兜底执行全量压缩（Full）
+        if let Some(cp) = self
+            .compact_active_branch(None, CompactionMode::Full, false, true)
+            .await?
+        {
+            compaction_usage.accumulate(&checkpoint_usage(&cp));
+            self.emit_compacted_event(&cp).await;
+            let out = self
+                .invoke_projected_once(
+                    turn_id,
+                    step_cancel,
+                    can_continue_max_tokens,
+                    &mut decorate_request,
+                )
+                .await?;
+            return Ok((out, compaction_usage));
+        }
+
+        Err(CoreError::Provider(ProviderError::ContextOverflow {
+            prompt_tokens: None,
+            limit: None,
+            message: "context remained over limit after compaction".to_owned(),
+        }))
     }
 
     async fn project_current(&self) -> Result<crate::context::ProjectedContext, CoreError> {
@@ -496,65 +926,98 @@ impl TurnRunner {
         &self,
         turn_id: TurnId,
         request: ModelRequest,
+        can_continue_max_tokens: bool,
+        step_cancel: &CancellationToken,
     ) -> Result<ModelStepOutcome, CoreError> {
-        let mut attempt = 0;
+        let backoff = RetryBackoff {
+            max_retries: self.config.max_provider_retries,
+            base_delay: self.config.retry_base_delay,
+            max_delay: self.config.max_retry_delay,
+        };
+        let mut attempt: u32 = 0;
+
         loop {
-            if self.cancel.is_cancelled() {
+            if step_cancel.is_cancelled() {
                 return Err(CoreError::Cancelled);
             }
 
             let stream_res = tokio::select! {
-                () = self.cancel.cancelled() => return Err(CoreError::Cancelled),
+                () = step_cancel.cancelled() => return Err(CoreError::Cancelled),
                 res = self.provider.stream(request.clone()) => res,
             };
 
             let stream = match stream_res {
                 Ok(s) => s,
                 Err(err) if err.is_retryable() && attempt < self.config.max_provider_retries => {
-                    self.sleep_backoff(attempt, err.retry_after()).await?;
-                    attempt += 1;
+                    let delay = backoff.delay_for(attempt, err.retry_after());
+                    tracing::warn!(
+                        %turn_id,
+                        attempt = attempt + 1,
+                        max_attempts = self.config.max_provider_retries,
+                        delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                        error = %err,
+                        "retrying provider stream creation after retryable error"
+                    );
+                    RetryBackoff::sleep_duration(step_cancel, delay).await?;
+                    attempt = attempt.saturating_add(1);
                     continue;
                 }
                 Err(err) => return Err(CoreError::Provider(err)),
             };
 
-            match self.consume_model_stream(turn_id, stream).await {
+            match self
+                .consume_model_stream(turn_id, stream, can_continue_max_tokens, step_cancel)
+                .await
+            {
                 Ok(outcome) => return Ok(outcome),
-                Err((CoreError::Provider(err), false))
+                Err((CoreError::Provider(err), emitted_any_delta))
                     if err.is_retryable() && attempt < self.config.max_provider_retries =>
                 {
-                    self.sleep_backoff(attempt, err.retry_after()).await?;
-                    attempt += 1;
+                    let delay = backoff.delay_for(attempt, err.retry_after());
+                    let delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+                    let next_attempt = attempt.saturating_add(1);
+                    tracing::warn!(
+                        %turn_id,
+                        attempt = next_attempt,
+                        max_attempts = self.config.max_provider_retries,
+                        emitted_any_delta,
+                        delay_ms,
+                        error = %err,
+                        "retrying provider step after mid-stream retryable error"
+                    );
+                    // 若已向外发射过增量片段，必须在退避重试前发射 StepRetry 通知前端丢弃未落盘缓冲
+                    if emitted_any_delta {
+                        let _ = self
+                            .event_tx
+                            .send(AgentEvent::StepRetry {
+                                turn_id,
+                                attempt: next_attempt,
+                                max_attempts: self.config.max_provider_retries,
+                                reason: err.to_string(),
+                                delay_ms,
+                            })
+                            .await;
+                    }
+                    RetryBackoff::sleep_duration(step_cancel, delay).await?;
+                    attempt = next_attempt;
                 }
                 Err((err, _)) => return Err(err),
             }
         }
     }
 
-    async fn sleep_backoff(
-        &self,
-        attempt: usize,
-        retry_after: Option<Duration>,
-    ) -> Result<(), CoreError> {
-        let backoff = RetryBackoff {
-            max_retries: self.config.max_provider_retries,
-            base_delay: self.config.retry_base_delay,
-            max_delay: self.config.max_retry_delay,
-        };
-        backoff.sleep(&self.cancel, attempt, retry_after).await?;
-        Ok(())
-    }
-
     async fn consume_model_stream(
         &self,
         turn_id: TurnId,
         mut stream: crate::ports::BoxStream<'static, Result<ModelStreamEvent, ProviderError>>,
+        can_continue_max_tokens: bool,
+        step_cancel: &CancellationToken,
     ) -> Result<ModelStepOutcome, (CoreError, bool)> {
         let mut acc = StreamAccumulator::default();
 
         loop {
             tokio::select! {
-                () = self.cancel.cancelled() => return Err((CoreError::Cancelled, acc.emitted_any_delta)),
+                () = step_cancel.cancelled() => return Err((CoreError::Cancelled, acc.emitted_any_delta)),
                 maybe_item = stream.next() => {
                     match maybe_item {
                         None => return Err((CoreError::Provider(ProviderError::StreamCorrupted {
@@ -566,14 +1029,16 @@ impl TurnRunner {
                                 if stop_reason == StopReason::MaxTokens {
                                     // 输出触及 max_tokens 截断：丢弃未闭合或 JSON 不完整的工具调用，
                                     // 保留完整文本/思考与已完整闭合的工具调用，避免直接杀掉整个 Turn。
-                                    let dropped = acc.drop_incomplete_tool_calls();
-                                    if dropped > 0 {
+                                    let dropped_tools = acc.drop_incomplete_tool_calls();
+                                    if !dropped_tools.is_empty() {
                                         tracing::warn!(
-                                            dropped,
+                                            dropped = ?dropped_tools,
                                             remaining = acc.tool_map.len(),
                                             "dropped truncated tool call(s) on StopReason::MaxTokens"
                                         );
-                                        if acc.tool_map.is_empty() && acc.text_buf.trim().is_empty()
+                                        if acc.tool_map.is_empty()
+                                            && acc.text_buf.trim().is_empty()
+                                            && !can_continue_max_tokens
                                         {
                                             let notice = "[Response truncated at max_tokens before tool call completed]";
                                             notice.clone_into(&mut acc.text_buf);
@@ -587,7 +1052,7 @@ impl TurnRunner {
                                                 .await;
                                         }
                                     }
-                                    return Ok(acc.finalize(StopReason::MaxTokens));
+                                    return Ok(acc.finalize(StopReason::MaxTokens, dropped_tools));
                                 }
 
                                 let all_complete_valid = acc.all_tool_calls_complete_and_valid();
@@ -597,7 +1062,7 @@ impl TurnRunner {
                                 ) && all_complete_valid
                                 {
                                     // 兼容部分网关随完整 tool call 返回 finish_reason: "stop" 的行为
-                                    return Ok(acc.finalize(StopReason::ToolUse));
+                                    return Ok(acc.finalize(StopReason::ToolUse, Vec::new()));
                                 }
 
                                 if acc.tool_map.values().any(|call| !call.ended)
@@ -612,7 +1077,7 @@ impl TurnRunner {
                                     ));
                                 }
                             }
-                            return Ok(acc.finalize(stop_reason));
+                            return Ok(acc.finalize(stop_reason, Vec::new()));
                         }
                         Some(Ok(evt)) => {
                             acc.apply_event(turn_id, evt, &self.event_tx).await;
@@ -629,6 +1094,22 @@ impl TurnRunner {
             .with_state(|state| plan_micro_compaction(state, MIN_KEEP_RECENT_TOOL_STEPS))
             .await?
         else {
+            return Ok(None);
+        };
+
+        let entry = self
+            .journal
+            .append_payload(EntryPayload::ToolResultsPruned {
+                covers_up_to: plan.covers_up_to,
+                pruned_count: plan.pruned_count,
+                saved_bytes: plan.saved_bytes,
+            })
+            .await?;
+        Ok(Some(entry))
+    }
+
+    async fn try_emergency_tail_prune(&self) -> Result<Option<SessionEntry>, CoreError> {
+        let Some(plan) = self.journal.with_state(plan_emergency_tail_prune).await? else {
             return Ok(None);
         };
 
@@ -798,6 +1279,7 @@ impl TurnRunner {
         let mut results = Vec::with_capacity(outcomes.len());
         let mut delegated_usage = TokenUsage::default();
         let mut todo_updates = Vec::new();
+
         for outcome in outcomes {
             if let Some(rec) = outcome.approval_record {
                 self.journal
@@ -854,5 +1336,56 @@ impl TurnRunner {
                 recoverable: true,
             })
             .await;
+    }
+}
+
+enum StepExecution {
+    Completed(Result<(ModelStepOutcome, TokenUsage), CoreError>),
+    TimedOut,
+}
+
+fn push_nudge(slot: &mut Option<String>, addition: &str) {
+    let trimmed = addition.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    match slot {
+        Some(existing) => {
+            existing.push_str("\n\n");
+            existing.push_str(trimmed);
+        }
+        None => *slot = Some(trimmed.to_owned()),
+    }
+}
+
+fn apply_step_reminders(
+    request: &mut ModelRequest,
+    countdown_reminder: Option<&str>,
+    step_nudge: Option<&str>,
+) {
+    let mut parts: Vec<&str> = Vec::new();
+    if let Some(c) = countdown_reminder.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(c);
+    }
+    if let Some(n) = step_nudge.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(n);
+    }
+    if parts.is_empty() {
+        return;
+    }
+    let body = parts.join("\n\n");
+    let block = ContentBlock::text(format!("<system_reminder>\n{body}\n</system_reminder>"));
+    match request.messages.last_mut() {
+        Some(last) if last.role == Role::User => {
+            last.content.push(block);
+        }
+        Some(last) if last.role == Role::Tool => {
+            request.messages.push(Message::new(Role::User, vec![block]));
+        }
+        Some(_) if step_nudge.is_some() => {
+            // 续写、空回复恢复与未完成 Todo 收口提醒紧跟在 AssistantMessage 后，必须以独立 User 提醒消息触发续跑
+            request.messages.push(Message::new(Role::User, vec![block]));
+        }
+        _ => {}
     }
 }

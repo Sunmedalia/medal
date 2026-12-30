@@ -10,7 +10,7 @@ use crate::error::CoreError;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RetryBackoff {
     /// 最大重试次数（不含首次尝试）。
-    pub max_retries: usize,
+    pub max_retries: u32,
     /// 基础退避间隔。
     pub base_delay: Duration,
     /// 退避与 `Retry-After` 的最大延迟上限。
@@ -23,25 +23,22 @@ impl RetryBackoff {
     /// - 若上游返回 `retry_after`，优先尊重该值并按 `max_delay` 截顶；
     /// - 否则使用 `base_delay * 2^attempt`（截顶至 `max_delay`）并施加 Equal Jitter
     ///   （`[delay / 2, delay]`），防止多代理并发惊群效应。
-    pub(crate) fn delay_for(&self, attempt: usize, retry_after: Option<Duration>) -> Duration {
+    pub(crate) fn delay_for(&self, attempt: u32, retry_after: Option<Duration>) -> Duration {
         let base_cap = if let Some(explicit) = retry_after {
             return explicit.min(self.max_delay);
         } else {
-            let shift = u32::try_from(attempt).unwrap_or(8).min(8);
+            let shift = attempt.min(8);
             let factor = 1_u32.checked_shl(shift).unwrap_or(256);
             self.base_delay.saturating_mul(factor).min(self.max_delay)
         };
         apply_equal_jitter(base_cap)
     }
 
-    /// 按退避时长执行可取消睡眠；若期间 `cancel` 触发则返回 [`CoreError::Cancelled`]。
-    pub(crate) async fn sleep(
-        &self,
+    /// 按预先计算好的退避时长执行可取消睡眠；若期间 `cancel` 触发则返回 [`CoreError::Cancelled`]。
+    pub(crate) async fn sleep_duration(
         cancel: &CancellationToken,
-        attempt: usize,
-        retry_after: Option<Duration>,
+        delay: Duration,
     ) -> Result<Duration, CoreError> {
-        let delay = self.delay_for(attempt, retry_after);
         if delay.is_zero() {
             return Ok(delay);
         }
@@ -49,6 +46,17 @@ impl RetryBackoff {
             () = cancel.cancelled() => Err(CoreError::Cancelled),
             () = tokio::time::sleep(delay) => Ok(delay),
         }
+    }
+
+    /// 按退避时长执行可取消睡眠；若期间 `cancel` 触发则返回 [`CoreError::Cancelled`]。
+    pub(crate) async fn sleep(
+        &self,
+        cancel: &CancellationToken,
+        attempt: u32,
+        retry_after: Option<Duration>,
+    ) -> Result<Duration, CoreError> {
+        let delay = self.delay_for(attempt, retry_after);
+        Self::sleep_duration(cancel, delay).await
     }
 }
 

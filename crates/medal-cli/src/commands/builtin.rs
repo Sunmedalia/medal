@@ -859,8 +859,16 @@ pub fn render_export_content(
                 md.push_str(summary);
                 md.push_str("\n\n");
             }
-            EntryPayload::ModelChanged { previous, current } => {
-                let _ = writeln!(md, "> Model changed: `{previous}` -> `{current}`\n");
+            EntryPayload::ModelChanged {
+                previous,
+                current,
+                provider,
+            } => {
+                if let Some(pid) = provider {
+                    let _ = writeln!(md, "> Model changed: `{previous}` -> `{pid}/{current}`\n");
+                } else {
+                    let _ = writeln!(md, "> Model changed: `{previous}` -> `{current}`\n");
+                }
             }
             EntryPayload::PolicyModeChanged { previous, current } => {
                 let _ = writeln!(md, "> Mode changed: `{previous:?}` -> `{current:?}`\n");
@@ -2406,7 +2414,10 @@ pub fn format_config_report(cfg: &ResolvedConfig) -> String {
         cfg.budget.compaction_trigger_tokens(),
         cfg.max_tokens
     );
-    let _ = writeln!(out, "  max_turn_steps:     {}", cfg.max_turn_steps);
+    let steps_label = cfg
+        .max_turn_steps
+        .map_or_else(|| "unlimited".to_owned(), |n| n.to_string());
+    let _ = writeln!(out, "  max_turn_steps:     {steps_label}");
     let _ = writeln!(
         out,
         "  memory_files:       {} loaded (enabled={})",
@@ -2567,8 +2578,11 @@ mod tests {
             1_000,
             EntryPayload::SessionCreated {
                 model: "claude-sonnet-5-6".to_owned(),
+                provider: Some("anthropic".to_owned()),
                 system_prompt: "sys".to_owned(),
                 workspace_root: Some("/tmp/demo".to_owned()),
+                thinking: None,
+                policy_mode: None,
             },
         );
         let e2 = SessionEntry::new(

@@ -159,6 +159,8 @@ pub struct TurnRuntimeState {
     pub streaming_tool_calls: Vec<StreamingToolCallState>,
     /// 当前并发执行中的工具列表。
     pub active_tools: Vec<ActiveToolState>,
+    /// 当前流式推理步重试退避状态提示（如 `↻ Retrying step (1/5) in 0.5s: ...`）。
+    pub retry_status: Option<String>,
 }
 
 impl TurnRuntimeState {

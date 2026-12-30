@@ -1172,7 +1172,6 @@ impl OpenAiResponsesSseParser {
         if let Some(usage) = extract_responses_usage(&payload["response"]["usage"]) {
             out.push(ModelStreamEvent::Usage(usage));
         }
-        self.flush_open_tool_calls(&mut out);
 
         let stop_reason =
             if reason == "content_filter" || self.stop_hint == ResponsesStopHint::Refusal {
@@ -1180,6 +1179,16 @@ impl OpenAiResponsesSseParser {
             } else {
                 StopReason::MaxTokens
             };
+        if stop_reason == StopReason::MaxTokens {
+            // `MaxTokens` 截断时保留未闭合工具调用（不补发 `ToolCallEnd`），
+            // 由上层 `StreamAccumulator::drop_incomplete_tool_calls()` 丢弃半截工具调用。
+            self.calls_by_index.clear();
+            self.calls_by_item_id.clear();
+            self.calls_by_id.clear();
+        } else {
+            self.flush_open_tool_calls(&mut out);
+        }
+
         out.push(ModelStreamEvent::Done { stop_reason });
         Ok(out)
     }
@@ -1432,6 +1441,46 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.is_context_overflow());
+    }
+
+    #[test]
+    fn responses_incomplete_max_tokens_leaves_open_tool_calls_unclosed() {
+        // MaxTokens 截断时未闭合的 function_call 不得补发 ToolCallEnd，避免执行截断后的空参数
+        let mut trunc_call_parser = OpenAiResponsesSseParser::default();
+        let mut trunc_evts = Vec::new();
+        for (evt, data) in [
+            (
+                "response.output_item.added",
+                r#"{"output_index":0,"item":{"id":"fc_open","type":"function_call","call_id":"call_open_trunc","name":"write_file"}}"#,
+            ),
+            (
+                "response.function_call_arguments.delta",
+                r#"{"item_id":"fc_open","output_index":0,"delta":"{\"path\":\"a.rs\",\"content\":\"cut"}"#,
+            ),
+            (
+                "response.incomplete",
+                r#"{"response":{"incomplete_details":{"reason":"max_output_tokens"}}}"#,
+            ),
+        ] {
+            trunc_evts.extend(trunc_call_parser.feed(evt, data).unwrap());
+        }
+        assert!(trunc_evts.iter().any(|e| matches!(
+            e,
+            ModelStreamEvent::ToolCallStart { id, name }
+                if id.as_str() == "call_open_trunc" && name == "write_file"
+        )));
+        assert!(
+            !trunc_evts
+                .iter()
+                .any(|e| matches!(e, ModelStreamEvent::ToolCallEnd { .. })),
+            "MaxTokens incomplete must not emit ToolCallEnd for open calls: {trunc_evts:?}"
+        );
+        assert_eq!(
+            trunc_evts.last(),
+            Some(&ModelStreamEvent::Done {
+                stop_reason: StopReason::MaxTokens
+            })
+        );
     }
 
     #[test]

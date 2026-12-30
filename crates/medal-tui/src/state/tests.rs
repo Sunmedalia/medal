@@ -1889,6 +1889,8 @@ fn denied_or_blocked_tool_clears_streaming_call_and_preserves_markdown_order() {
             is_error: true,
             output_preview: "unknown tool".to_owned(),
             output: Some("unknown tool".to_owned()),
+            spill_path: None,
+            original_output_bytes: None,
         },
         80,
     );
@@ -2343,4 +2345,195 @@ fn settings_effort_row_renders_with_per_level_colors() {
     assert_eq!(low_fg, st.theme.effort_low.fg);
     assert_eq!(xhigh_fg, st.theme.effort_xhigh.fg);
     assert_ne!(low_fg, xhigh_fg);
+}
+
+#[test]
+fn ctrl_o_opens_tool_inspector_in_both_inline_and_fullscreen_and_loads_spill() {
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+
+    let mut st = test_state();
+    let tid = TurnId::new();
+    let cid = ToolCallId::new("c_spill").unwrap();
+    st.apply_agent_event(AgentEvent::TurnStarted { turn_id: tid }, 100);
+    st.apply_agent_event(
+        AgentEvent::ToolStarted {
+            turn_id: tid,
+            call_id: cid.clone(),
+            tool_name: "shell_exec".to_owned(),
+            input: Some(json!({"command": "cargo test --workspace && echo ok"})),
+        },
+        100,
+    );
+    st.apply_agent_event(
+        AgentEvent::ToolFinished {
+            turn_id: tid,
+            call_id: cid,
+            tool_name: "shell_exec".to_owned(),
+            is_error: false,
+            output_preview: "head line".to_owned(),
+            output: Some("head line\nclipped".to_owned()),
+            spill_path: Some("/tmp/spill-test.log".to_owned()),
+            original_output_bytes: Some(65_536),
+        },
+        100,
+    );
+
+    // Inline mode: Ctrl+O opens ToolInspector without switching to alt-screen
+    assert!(!st.is_fullscreen());
+    let acts = st.handle_key(
+        KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+        100,
+        30,
+    );
+    assert_eq!(acts, Vec::new());
+    assert!(!st.is_fullscreen());
+    assert!(matches!(st.overlay, Some(ActiveOverlay::ToolInspector(_))));
+
+    // Render inline viewport with drawer open
+    let h = desired_viewport_height(&st, 100, 30);
+    assert!(h >= 10, "drawer height too small: {h}");
+    let area = Rect::new(0, 0, 100, h);
+    let mut buf = Buffer::empty(area);
+    render_inline_viewport(&st, area, 30, &mut buf);
+    let rendered: String = buf
+        .content()
+        .iter()
+        .map(ratatui::buffer::Cell::symbol)
+        .collect();
+    assert!(rendered.contains("Tool Inspector"), "{rendered}");
+    assert!(rendered.contains("Load full spilled output"), "{rendered}");
+
+    // Press 'l' -> emits LoadSpillFile, then SpillFileLoaded updates entry and drawer
+    let load_acts = st.handle_key(key(KeyCode::Char('l')), 100, 30);
+    let Some(TuiAction::LoadSpillFile { entry_idx, path }) = load_acts.first().cloned() else {
+        panic!("expected LoadSpillFile, got {load_acts:?}");
+    };
+    assert_eq!(path, "/tmp/spill-test.log");
+    st.apply_tui_event(
+        TuiEvent::SpillFileLoaded {
+            entry_idx,
+            content: Ok("FULL_SPILLED_CONTENT_LINE".to_owned()),
+        },
+        100,
+    );
+    let mut buf2 = Buffer::empty(area);
+    render_inline_viewport(&st, area, 30, &mut buf2);
+    let rendered2: String = buf2
+        .content()
+        .iter()
+        .map(ratatui::buffer::Cell::symbol)
+        .collect();
+    assert!(
+        rendered2.contains("FULL_SPILLED_CONTENT_LINE"),
+        "{rendered2}"
+    );
+
+    // Second Ctrl+O closes drawer
+    st.handle_key(
+        KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+        100,
+        30,
+    );
+    assert!(st.overlay.is_none());
+
+    // ExpandConfigUpdated updates state config cleanly
+    let custom_cfg = crate::transcript::ExpandConfig {
+        peek_command_lines: 6,
+        peek_output_lines: 12,
+        peek_output_step: 15,
+        peek_output_max_lines: 60,
+    };
+    st.apply_tui_event(TuiEvent::ExpandConfigUpdated(custom_cfg.clone()), 100);
+    assert_eq!(st.expand_config, custom_cfg);
+
+    // Fullscreen mode: Ctrl+O also opens ToolInspector
+    let _ = st.enter_fullscreen();
+    st.handle_key(
+        KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+        100,
+        30,
+    );
+    assert!(st.is_fullscreen());
+    assert!(matches!(st.overlay, Some(ActiveOverlay::ToolInspector(_))));
+}
+
+#[test]
+fn step_retry_discards_uncommitted_step_buffers_and_shows_retry_status() {
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+
+    let mut st = test_state();
+    let tid = TurnId::new();
+    let cid = ToolCallId::new("c_half").unwrap();
+    st.apply_agent_event(AgentEvent::TurnStarted { turn_id: tid }, 80);
+    st.apply_agent_event(
+        AgentEvent::ModelThinkingDelta {
+            turn_id: tid,
+            delta: "partial failed thought".to_owned(),
+        },
+        80,
+    );
+    st.apply_agent_event(
+        AgentEvent::ModelToolCallDelta {
+            turn_id: tid,
+            call_id: cid,
+            name: Some("read_file".to_owned()),
+            args_delta: "{\"path\":\"src/".to_owned(),
+        },
+        80,
+    );
+    st.apply_agent_event(
+        AgentEvent::ModelTextDelta {
+            turn_id: tid,
+            delta: "partial garbled text".to_owned(),
+        },
+        80,
+    );
+    assert!(!st.turn.markdown.full_markdown().is_empty());
+    assert!(!st.turn.streaming_tool_calls.is_empty());
+
+    // StepRetry resets uncommitted buffers and surfaces transient status message
+    st.apply_agent_event(
+        AgentEvent::StepRetry {
+            turn_id: tid,
+            attempt: 2,
+            max_attempts: 5,
+            reason: "connection reset".to_owned(),
+            delay_ms: 1500,
+        },
+        80,
+    );
+    assert!(st.turn.thinking_buf.is_empty());
+    assert!(st.turn.streaming_tool_calls.is_empty());
+    assert!(st.turn.markdown.full_markdown().is_empty());
+    assert_eq!(
+        st.turn.retry_status.as_deref(),
+        Some("↻ Retrying step (2/5) in 1.5s: connection reset")
+    );
+
+    // Status strip displays the retry message
+    let area = Rect::new(0, 0, 80, 1);
+    let mut buf = Buffer::empty(area);
+    crate::widgets::render_status_strip(&st, area, &mut buf);
+    let strip: String = buf
+        .content()
+        .iter()
+        .map(ratatui::buffer::Cell::symbol)
+        .collect();
+    assert!(
+        strip.contains("↻ Retrying step (2/5) in 1.5s: connection reset"),
+        "{strip}"
+    );
+
+    // Resuming streaming clears retry_status and renders clean output without garbled tail
+    st.apply_agent_event(
+        AgentEvent::ModelTextDelta {
+            turn_id: tid,
+            delta: "Clean retried answer.".to_owned(),
+        },
+        80,
+    );
+    assert!(st.turn.retry_status.is_none());
+    assert_eq!(st.turn.markdown.full_markdown(), "Clean retried answer.");
 }

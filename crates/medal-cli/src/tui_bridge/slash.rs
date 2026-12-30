@@ -528,6 +528,10 @@ pub(super) async fn handle_slash_command(
         is_diff,
     );
     let action_res = ctx.ctrl.execute_slash(name, args, &mut sink).await;
+    let session_reset = ctx.ctrl.session_generation != prev_gen;
+    if session_reset {
+        sync_after_session_reset(ctx).await?;
+    }
     let sink_actions = flush_sink_to_state(&mut sink, &mut ctx.state, &mut ctx.ctrl, width);
 
     match action_res {
@@ -553,15 +557,9 @@ pub(super) async fn handle_slash_command(
             .await?;
         }
         Ok(_) => {
-            if sync_state_after_slash_continue(
-                name,
-                trimmed,
-                prev_gen,
-                prev_head,
-                sink_actions,
-                ctx,
-            )
-            .await?
+            if !session_reset
+                && sync_state_after_slash_continue(name, trimmed, prev_head, sink_actions, ctx)
+                    .await?
             {
                 return Ok(true);
             }
@@ -585,43 +583,42 @@ pub(super) async fn handle_slash_command(
 async fn sync_state_after_slash_continue(
     name: &str,
     trimmed: &str,
-    prev_gen: u64,
     prev_head: Option<EntryId>,
     sink_actions: Vec<TuiAction>,
     ctx: &mut BridgeCtx,
 ) -> Result<bool, CliError> {
     let width = current_terminal_width(&ctx.terminal);
-    if ctx.ctrl.session_generation == prev_gen {
+    if ctx.ctrl.wired.head_entry_id != prev_head {
+        sync_transcript_from_branch(ctx).await?;
+    }
+    if name == "memory" && trimmed.eq_ignore_ascii_case("reload") {
+        ctx.state.commands = collect_slash_items(&ctx.ctrl.registry);
+        ctx.state.config.memory_count = ctx.ctrl.cfg.memory_files.len();
+        ctx.state.config.builtin_command_count = ctx.ctrl.registry.builtin_command_count();
+        ctx.state.config.custom_command_count = ctx.ctrl.registry.custom_command_count();
+    } else if matches!(name, "model" | "m" | "models" | "config" | "logout") {
+        tui_ops::refresh_all_ui_snapshots(ctx, None).await;
+    } else if matches!(name, "doctor") {
+        ctx.state.apply_tui_event(
+            TuiEvent::ModelCatalogUpdated(collect_model_options_with_auth(&ctx.ctrl)),
+            width,
+        );
+    } else if matches!(name, "bg" | "jobs") {
+        let _ = super::sync_background_jobs_status(ctx).await;
+    }
+    if !(ctx.state.is_busy() || ctx.state.compacting)
+        && let Ok(snap) = ctx.ctrl.wired.handle.snapshot().await
+    {
         if ctx.ctrl.wired.head_entry_id != prev_head {
-            sync_transcript_from_branch(ctx).await?;
-        }
-        if name == "memory" && trimmed.eq_ignore_ascii_case("reload") {
-            ctx.state.commands = collect_slash_items(&ctx.ctrl.registry);
-            ctx.state.config.memory_count = ctx.ctrl.cfg.memory_files.len();
-            ctx.state.config.builtin_command_count = ctx.ctrl.registry.builtin_command_count();
-            ctx.state.config.custom_command_count = ctx.ctrl.registry.custom_command_count();
-        } else if matches!(name, "model" | "m" | "models" | "config" | "logout") {
-            tui_ops::refresh_all_ui_snapshots(ctx, None).await;
-        } else if matches!(name, "doctor") {
-            ctx.state.apply_tui_event(
-                TuiEvent::ModelCatalogUpdated(collect_model_options_with_auth(&ctx.ctrl)),
-                width,
-            );
-        } else if matches!(name, "bg" | "jobs") {
-            let _ = super::sync_background_jobs_status(ctx).await;
-        }
-        if !(ctx.state.is_busy() || ctx.state.compacting)
-            && let Ok(snap) = ctx.ctrl.wired.handle.snapshot().await
-        {
-            let info = build_session_info(&ctx.ctrl, &snap).await;
             ctx.state
-                .apply_tui_event(TuiEvent::SessionUpdated(info), width);
+                .apply_tui_event(TuiEvent::TodosUpdated(snap.todos.clone()), width);
         }
-        if !sink_actions.is_empty() && Box::pin(dispatch_actions(sink_actions, ctx)).await? {
-            return Ok(true);
-        }
-    } else {
-        sync_after_session_reset(ctx).await?;
+        let info = build_session_info(&ctx.ctrl, &snap).await;
+        ctx.state
+            .apply_tui_event(TuiEvent::SessionUpdated(info), width);
+    }
+    if !sink_actions.is_empty() && Box::pin(dispatch_actions(sink_actions, ctx)).await? {
+        return Ok(true);
     }
     Ok(false)
 }

@@ -222,6 +222,10 @@ fn isolated_cli(ws: &std::path::Path) -> Command {
 fn run_fails_on_provider_errors_and_truncated_responses() -> TestResult {
     let ws = tempdir()?;
     std::fs::write(ws.path().join(".medal.toml"), "invalid toml")?;
+    std::fs::write(
+        ws.path().join("retry_fast.toml"),
+        "max_provider_retries = 1\n",
+    )?;
     for (status, body, expected) in [
         ("401 Unauthorized", "unauthorized", "authentication failed"),
         (
@@ -239,11 +243,16 @@ fn run_fails_on_provider_errors_and_truncated_responses() -> TestResult {
             "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
             "before Done",
         ),
-        ("200 OK", "data: [DONE]\n\n", "EndTurn"),
+        (
+            "200 OK",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n",
+            "EndTurn",
+        ),
     ] {
         let server = TcpListener::bind("127.0.0.1:0")?;
         let url = format!("http://{}/v1", server.local_addr()?);
         let mut cmd = isolated_cli(ws.path());
+        cmd.args(["--config", "retry_fast.toml"]);
         if status.starts_with("401") {
             cmd.args(["--model", "deepseek-flash"]);
         } else {
@@ -263,7 +272,12 @@ fn run_fails_on_provider_errors_and_truncated_responses() -> TestResult {
             assert!(line.starts_with("GET /v1/models "));
             respond(stream, "404 Not Found", "{}")?;
         }
-        for _ in 0..if status.starts_with("500") { 4 } else { 1 } {
+        let expected_attempts = if status.starts_with("500") || expected == "before Done" {
+            2
+        } else {
+            1
+        };
+        for _ in 0..expected_attempts {
             let (stream, line, bytes) = request(&server, &mut child)?;
             assert!(line.starts_with("POST /v1/chat/completions "));
             let parsed: serde_json::Value = serde_json::from_slice(&bytes)?;
@@ -315,14 +329,14 @@ fn gateway_discovers_limits_and_prices_without_mixing_dialects() -> TestResult {
         assert!(line.starts_with("POST /v1/chat/completions "));
         let payload: serde_json::Value = serde_json::from_slice(&bytes)?;
         assert_eq!(payload["model"], model);
-        assert_eq!(payload["max_tokens"], 16_384);
+        assert_eq!(payload["max_tokens"], 32_768);
         assert_eq!(payload["thinking"]["type"], "enabled");
         assert!(payload.get("prompt_cache_key").is_none());
         assert!(payload.get("reasoning_effort").is_none());
         respond(
             stream,
             "200 OK",
-            "data: {\"usage\":{\"prompt_tokens\":100000,\"completion_tokens\":10000}}\n\ndata: [DONE]\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}],\"usage\":{\"prompt_tokens\":100000,\"completion_tokens\":10000}}\n\ndata: [DONE]\n\n",
         )?;
         let result = child.wait_with_output()?;
         assert!(result.status.success());
@@ -360,10 +374,20 @@ fn run_reports_step_exhaustion_as_failure() -> TestResult {
         "200 OK",
         &format!("data: {event}\n\ndata: [DONE]\n\n"),
     )?;
+    // 默认开启 synthesize_on_max_steps = true，触达步数上限时会发一次收尾总结请求
+    let (synth_stream, synth_line, _) = request(&server, &mut child)?;
+    assert!(synth_line.starts_with("POST /v1/chat/completions "));
+    respond(
+        synth_stream,
+        "200 OK",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"partial summary after step limit\"}}]}\n\ndata: [DONE]\n\n",
+    )?;
     let output = child.wait_with_output()?;
     let text = String::from_utf8(output.stdout)?;
     assert!(
-        text.contains("[ok] read_file") && text.contains("[done: MaxSteps"),
+        text.contains("[ok] read_file")
+            && text.contains("partial summary after step limit")
+            && text.contains("[done: MaxSteps"),
         "{text}"
     );
     assert_eq!(output.status.code(), Some(1));

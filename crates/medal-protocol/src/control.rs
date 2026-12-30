@@ -240,6 +240,19 @@ pub enum AgentEvent {
         /// 面向用户的进度消息。
         message: String,
     },
+    /// 流式推理步因可恢复瞬时故障或中途断流触发自动重试前发射，通知前端丢弃该未落盘步的临时流式缓冲。
+    StepRetry {
+        /// 所属 Turn ID。
+        turn_id: TurnId,
+        /// 本次即将发起的重试序号（从 1 开始）。
+        attempt: u32,
+        /// 配置的最大重试次数。
+        max_attempts: u32,
+        /// 触发重试的简明原因。
+        reason: String,
+        /// 本次退避等待毫秒数。
+        delay_ms: u64,
+    },
     /// 工具执行完成（含失败或被拒绝）后发射。
     ToolFinished {
         /// 所属 Turn ID。
@@ -255,6 +268,12 @@ pub enum AgentEvent {
         /// 可选多行完整输出文本（受控上限裁剪），供富终端 TUI 渲染 Diff 与详情展开。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output: Option<String>,
+        /// 若超长输出被溢写到临时文件，携带其磁盘路径供详情抽屉按需懒加载。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spill_path: Option<String>,
+        /// 若输出经过截断，记录原始字节数以便 UI 提示。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        original_output_bytes: Option<usize>,
     },
     /// 新的压缩检查点已持久化写入会话 DAG。
     ContextCompacted {
@@ -408,6 +427,13 @@ mod tests {
                 tool_name: "read_file".to_owned(),
                 input: Some(json!({"path": "src/lib.rs"})),
             },
+            AgentEvent::StepRetry {
+                turn_id: TurnId::new(),
+                attempt: 1,
+                max_attempts: 5,
+                reason: "stream reset".to_owned(),
+                delay_ms: 500,
+            },
             AgentEvent::ToolFinished {
                 turn_id: TurnId::new(),
                 call_id: ToolCallId::new("c_t").unwrap(),
@@ -415,6 +441,8 @@ mod tests {
                 is_error: false,
                 output_preview: "ok".to_owned(),
                 output: Some("line 1\nline 2".to_owned()),
+                spill_path: Some("/tmp/spill/c_t.txt".to_owned()),
+                original_output_bytes: Some(48_000),
             },
         ] {
             let decoded: AgentEvent =

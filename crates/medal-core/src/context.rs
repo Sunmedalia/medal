@@ -595,6 +595,22 @@ pub(crate) fn plan_micro_compaction(
     state: &SessionState,
     keep_recent_batches: usize,
 ) -> Result<Option<MicroCompactionPlan>, CoreError> {
+    plan_micro_compaction_with_threshold(state, keep_recent_batches, MICRO_COMPACT_MIN_SAVED_BYTES)
+}
+
+/// 应急溢出恢复专用：折叠活跃分支截至最新一批（含最新 `ToolResults`）的超长工具输出，
+/// 尽量避免在单批工具结果过大时直接回退为全量压缩丢失本轮上下文结构。
+pub(crate) fn plan_emergency_tail_prune(
+    state: &SessionState,
+) -> Result<Option<MicroCompactionPlan>, CoreError> {
+    plan_micro_compaction_with_threshold(state, 0, 1)
+}
+
+fn plan_micro_compaction_with_threshold(
+    state: &SessionState,
+    keep_recent_batches: usize,
+    min_saved_bytes: usize,
+) -> Result<Option<MicroCompactionPlan>, CoreError> {
     let branch = state.active_branch()?;
     if branch.is_empty() {
         return Ok(None);
@@ -666,7 +682,7 @@ pub(crate) fn plan_micro_compaction(
         }
     }
 
-    if pruned_count == 0 || saved_bytes < MICRO_COMPACT_MIN_SAVED_BYTES {
+    if pruned_count == 0 || saved_bytes < min_saved_bytes {
         return Ok(None);
     }
 
@@ -1109,8 +1125,11 @@ mod tests {
         for payload in [
             EntryPayload::SessionCreated {
                 model: "mock".into(),
+                provider: None,
                 system_prompt: String::new(),
                 workspace_root: None,
+                thinking: None,
+                policy_mode: None,
             },
             EntryPayload::UserMessage {
                 content: vec![ContentBlock::text("first")],
@@ -1157,8 +1176,11 @@ mod tests {
             100,
             EntryPayload::SessionCreated {
                 model: "claude-sonnet-4".to_owned(),
+                provider: None,
                 system_prompt: "You are medal.".to_owned(),
                 workspace_root: None,
+                thinking: None,
+                policy_mode: None,
             },
         );
         let e2 = SessionEntry::new(
@@ -1234,8 +1256,11 @@ mod tests {
             100,
             EntryPayload::SessionCreated {
                 model: "test-model".to_owned(),
+                provider: None,
                 system_prompt: "sys".to_owned(),
                 workspace_root: None,
+                thinking: None,
+                policy_mode: None,
             },
         );
         let e2 = SessionEntry::new(
@@ -1288,8 +1313,11 @@ mod tests {
                 100,
                 EntryPayload::SessionCreated {
                     model: "gpt-6.3-astra".to_owned(),
+                    provider: None,
                     system_prompt: "sys".to_owned(),
                     workspace_root: None,
+                    thinking: None,
+                    policy_mode: None,
                 },
             ))
             .unwrap();
@@ -1309,6 +1337,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn projection_drops_orphan_tool_results_and_aligns_partial_results() {
         let mut state = SessionState::new(SessionId::new());
         let id_a = medal_protocol::ToolCallId::new("t_a").unwrap();
@@ -1320,8 +1349,11 @@ mod tests {
             10,
             EntryPayload::SessionCreated {
                 model: "mock".into(),
+                provider: None,
                 system_prompt: String::new(),
                 workspace_root: None,
+                thinking: None,
+                policy_mode: None,
             },
         );
         let u1 = SessionEntry::new(
@@ -1428,8 +1460,11 @@ mod tests {
             100,
             EntryPayload::SessionCreated {
                 model: "claude-sonnet-5-6".to_owned(),
+                provider: None,
                 system_prompt: "You are medal.".to_owned(),
                 workspace_root: Some("/tmp/repo".to_owned()),
+                thinking: None,
+                policy_mode: None,
             },
         );
         let u1 = SessionEntry::new(
@@ -1492,8 +1527,11 @@ mod tests {
             10,
             EntryPayload::SessionCreated {
                 model: "claude-sonnet-5-6".to_owned(),
+                provider: None,
                 system_prompt: "sys".to_owned(),
                 workspace_root: None,
+                thinking: None,
+                policy_mode: None,
             },
         );
         let u1 = SessionEntry::new(
@@ -1570,6 +1608,7 @@ mod tests {
             EntryPayload::ModelChanged {
                 previous: "claude-sonnet-5-6".to_owned(),
                 current: "gpt-6.3-astra".to_owned(),
+                provider: None,
             },
         );
         state.apply(mc).unwrap();
@@ -1592,8 +1631,11 @@ mod tests {
             10,
             EntryPayload::SessionCreated {
                 model: "claude-sonnet-5-6".to_owned(),
+                provider: None,
                 system_prompt: "sys".to_owned(),
                 workspace_root: None,
+                thinking: None,
+                policy_mode: None,
             },
         );
         state.apply(root).unwrap();
@@ -1696,8 +1738,11 @@ mod tests {
             10,
             EntryPayload::SessionCreated {
                 model: "claude-sonnet-5-6".to_owned(),
+                provider: None,
                 system_prompt: "sys".to_owned(),
                 workspace_root: None,
+                thinking: None,
+                policy_mode: None,
             },
         );
         let u1 = SessionEntry::new(
@@ -1783,8 +1828,11 @@ mod tests {
             10,
             EntryPayload::SessionCreated {
                 model: "claude-sonnet-5-6".to_owned(),
+                provider: None,
                 system_prompt: "sys".to_owned(),
                 workspace_root: None,
+                thinking: None,
+                policy_mode: None,
             },
         );
         let u1 = SessionEntry::new(
@@ -1904,8 +1952,11 @@ mod tests {
             10,
             EntryPayload::SessionCreated {
                 model: "claude-sonnet-5-6".to_owned(),
+                provider: None,
                 system_prompt: "BASE_SYS".to_owned(),
                 workspace_root: None,
+                thinking: None,
+                policy_mode: None,
             },
         );
         let u1 = SessionEntry::new(
@@ -2090,8 +2141,11 @@ mod tests {
             10,
             EntryPayload::SessionCreated {
                 model: "claude-sonnet-5-6".to_owned(),
+                provider: None,
                 system_prompt: "BASE".to_owned(),
                 workspace_root: None,
+                thinking: None,
+                policy_mode: None,
             },
         );
         let u1 = SessionEntry::new(
@@ -2224,8 +2278,11 @@ mod tests {
             10,
             EntryPayload::SessionCreated {
                 model: "claude-sonnet-5-6".to_owned(),
+                provider: None,
                 system_prompt: "BASE".to_owned(),
                 workspace_root: None,
+                thinking: None,
+                policy_mode: None,
             },
         );
         let u1 = SessionEntry::new(

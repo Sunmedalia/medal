@@ -73,6 +73,11 @@ pub struct WiredSession {
 
 impl WiredSession {
     /// 返回当前会话的工具截断落盘目录路径（如已创建）。
+    pub fn spill_dir(&self) -> Option<&Path> {
+        self.spill_dir_path()
+    }
+
+    /// 返回当前会话的工具截断落盘目录路径（如已创建）。
     pub fn spill_dir_path(&self) -> Option<&Path> {
         self.spill_dir.as_deref().map(TempDir::path)
     }
@@ -418,6 +423,11 @@ pub async fn build_coding_registry_and_compactor_with_options(
 ) -> Result<(Arc<ToolRegistry>, Arc<dyn CompactionStrategy>), CliError> {
     let shared_http_client =
         build_shared_http_client(&cfg.http_client_config(), cfg.base_url.as_deref()).ok();
+    let file_tracker = Arc::new(if cfg.strict_read_before_edit {
+        FileReadTracker::strict()
+    } else {
+        FileReadTracker::new()
+    });
     build_coding_registry_and_compactor_with_shared(
         cfg,
         provider,
@@ -425,7 +435,7 @@ pub async fn build_coding_registry_and_compactor_with_options(
         policy,
         spill_dir,
         bg_shells,
-        Arc::new(FileReadTracker::new()),
+        file_tracker,
         Arc::new(TodoStore::new()),
         shared_http_client,
         opts,
@@ -485,6 +495,7 @@ pub async fn build_coding_registry_and_compactor_with_shared(
         }) as Arc<dyn SubagentModelResolver>
     });
 
+    let default_rt = RuntimeConfig::default();
     let spawner = SubagentSpawner {
         base_model: cfg.catalog_entry.model_id.clone(),
         workspace_root: cfg.workspace_root.clone(),
@@ -499,8 +510,15 @@ pub async fn build_coding_registry_and_compactor_with_shared(
         budget: cfg.budget,
         projection,
         default_tool_timeout,
+        default_timeout: cfg.subagent_timeout_secs.map(Duration::from_secs),
         truncation,
         sandbox_enabled: cfg.sandbox_enabled,
+        max_provider_retries: cfg.max_provider_retries,
+        retry_base_delay: default_rt.retry_base_delay,
+        max_retry_delay: default_rt.max_retry_delay,
+        doom_loop_warn_threshold: cfg.doom_loop_warn_threshold,
+        doom_loop_break_threshold: cfg.doom_loop_break_threshold,
+        max_consecutive_error_steps: cfg.max_consecutive_error_steps,
         model_resolver,
         concurrency_limit: None,
     }
@@ -595,6 +613,17 @@ pub async fn spawn_wired_session_with_options(
         head_entry_id = apply_initial_fork(&handle, &mut events, session_id, target_entry).await?;
     }
 
+    if resume.is_some() {
+        match handle.snapshot().await {
+            Ok(snap) => {
+                todo_store.set(snap.todos);
+            }
+            Err(err) => {
+                tracing::warn!(%err, "failed to hydrate TodoStore from resumed session snapshot");
+            }
+        }
+    }
+
     Ok(WiredSession {
         handle,
         events,
@@ -645,7 +674,11 @@ async fn build_runtime_bundle(
     let policy = build_policy_engine(cfg);
     let estimator: Arc<dyn TokenEstimator> = Arc::new(HeuristicTokenEstimator);
     let bg_shells = Arc::new(BackgroundShellManager::new());
-    let file_tracker = Arc::new(FileReadTracker::new());
+    let file_tracker = Arc::new(if cfg.strict_read_before_edit {
+        FileReadTracker::strict()
+    } else {
+        FileReadTracker::new()
+    });
     let todo_store = Arc::new(TodoStore::new());
     let shared_http_client =
         build_shared_http_client(&cfg.http_client_config(), cfg.base_url.as_deref()).ok();
@@ -678,13 +711,23 @@ async fn build_runtime_bundle(
 
     let runtime_cfg = RuntimeConfig {
         model: cfg.model_id.clone(),
+        provider: Some(cfg.catalog_entry.provider_id.clone()),
         system_prompt: cfg.system_prompt.clone(),
         workspace_root: cfg.workspace_root.clone(),
         budget: cfg.budget,
         projection,
+        use_saved_thinking: false,
         truncation,
         default_tool_timeout,
         max_turn_steps: cfg.max_turn_steps,
+        max_turn_duration: cfg.max_turn_duration_secs.map(Duration::from_secs),
+        max_provider_retries: cfg.max_provider_retries,
+        max_token_continuations: cfg.max_token_continuations,
+        max_todo_closure_nudges: cfg.max_todo_closure_nudges,
+        doom_loop_warn_threshold: cfg.doom_loop_warn_threshold,
+        doom_loop_break_threshold: cfg.doom_loop_break_threshold,
+        max_consecutive_error_steps: cfg.max_consecutive_error_steps,
+        synthesize_on_max_steps: cfg.synthesize_on_max_steps,
         allow_user_questions: opts.interactive,
         sandbox_enabled: cfg.sandbox_enabled,
         ..RuntimeConfig::default()

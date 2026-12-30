@@ -19,13 +19,14 @@ use medal_provider::{ModelPricing, WireProtocol};
 use crate::composer::ComposerState;
 use crate::fullscreen::{FullscreenMouseOutcome, FullscreenState};
 use crate::markdown::MarkdownRenderOptions;
+use crate::overlay_inspector::ToolInspectorOverlayState;
 use crate::popup::{
     ActiveOverlay, AutocompletePopup, FileIndex, ModelOption, SessionOption, SlashCommandItem,
 };
 use crate::status_bar::StatusBarConfig;
 use crate::theme::{ThemeConfig, ThemePalette};
 use crate::transcript::{
-    BannerInfo, TranscriptEntry, TranscriptLog, render_entry_compact_with_opts,
+    BannerInfo, ExpandConfig, TranscriptEntry, TranscriptLog, render_entry_compact_with_opts,
 };
 
 pub use events::{TuiAction, TuiEvent};
@@ -152,6 +153,8 @@ pub struct TuiState {
     pub screen_mode: ScreenMode,
     /// 自定义底部状态栏配置。
     pub status_bar: StatusBarConfig,
+    /// 渐进式工具命令/输出展开行数配置。
+    pub expand_config: ExpandConfig,
     /// 是否在代码块左侧展示行号。
     pub markdown_line_numbers: bool,
     /// 全屏模式下是否启用鼠标滚轮滚动。
@@ -228,6 +231,7 @@ impl TuiState {
             fullscreen: FullscreenState::default(),
             screen_mode,
             status_bar,
+            expand_config: ExpandConfig::default(),
             markdown_line_numbers,
             mouse_scroll_enabled,
             pending_scrollback: Vec::new(),
@@ -383,6 +387,37 @@ impl TuiState {
         self.fullscreen.invalidate_cache();
     }
 
+    /// 动态更新渐进式工具展开配置并刷新全屏视觉行缓存（保留用户已展开项）。
+    pub fn set_expand_config(&mut self, cfg: ExpandConfig) {
+        self.expand_config = cfg;
+        self.fullscreen.invalidate_rendered_lines();
+    }
+
+    /// 打开 Stage 2 `ToolInspector` 抽屉并聚焦指定 `TranscriptLog` 条目索引。
+    pub fn open_tool_inspector(&mut self, entry_idx: usize) {
+        if self.transcript.entries().get(entry_idx).is_some() {
+            let insp = ToolInspectorOverlayState::new(entry_idx, &self.transcript);
+            self.open_overlay(ActiveOverlay::ToolInspector(insp));
+        }
+    }
+
+    /// 打开 Stage 2 `ToolInspector` 抽屉并聚焦最新一条可展开条目（`Ctrl+O` 触发，Inline 与 Fullscreen 通用）。
+    pub fn open_latest_tool_inspector(&mut self) -> bool {
+        let Some(entry_idx) = self
+            .transcript
+            .entries()
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, e)| e.is_expandable())
+            .map(|(idx, _)| idx)
+        else {
+            return false;
+        };
+        self.open_tool_inspector(entry_idx);
+        true
+    }
+
     /// 标记新提示词已发出等待运行时启动 Turn，并锚定本轮起始墙钟防止闪现陈旧耗时。
     pub fn mark_turn_pending(&mut self) {
         self.turn_pending = true;
@@ -401,11 +436,14 @@ impl TuiState {
         width: u16,
         _height: u16,
     ) -> (bool, Vec<TuiAction>) {
-        // 1. 模态浮窗：仅在 /fullscreen 且开启鼠标捕获时响应滚轮，审批浮窗额外支持选项点击（Inline 视口坐标为相对坐标）
+        // 1. 模态浮窗：仅在 /fullscreen 且开启鼠标捕获时响应滚轮，审批/详情抽屉额外支持点击交互
         if self.overlay.is_some() {
             if self.is_fullscreen() && self.mouse_scroll_enabled {
                 if matches!(self.overlay, Some(ActiveOverlay::Approval(_))) {
                     return self.handle_approval_mouse(mouse, width);
+                }
+                if matches!(self.overlay, Some(ActiveOverlay::ToolInspector(_))) {
+                    return self.handle_inspector_mouse(mouse);
                 }
                 return self.handle_overlay_mouse_scroll(mouse);
             }
@@ -416,10 +454,13 @@ impl TuiState {
             return (false, Vec::new());
         }
 
-        match self
-            .fullscreen
-            .handle_mouse(mouse, &self.transcript, &self.theme, self.elapsed_ms)
-        {
+        match self.fullscreen.handle_mouse_with_config(
+            mouse,
+            &self.transcript,
+            &self.theme,
+            &self.expand_config,
+            self.elapsed_ms,
+        ) {
             FullscreenMouseOutcome::None => (false, Vec::new()),
             FullscreenMouseOutcome::Redraw => (true, Vec::new()),
             FullscreenMouseOutcome::ToggleLiveThinking => {
@@ -427,7 +468,32 @@ impl TuiState {
                 (true, Vec::new())
             }
             FullscreenMouseOutcome::Copied(text) => (true, self.trigger_copy(text)),
+            FullscreenMouseOutcome::CopiedWithLabel { text, label } => {
+                (true, self.trigger_copy_with_label(text, label))
+            }
+            FullscreenMouseOutcome::OpenInspector(entry_idx) => {
+                self.open_tool_inspector(entry_idx);
+                (true, Vec::new())
+            }
         }
+    }
+
+    fn handle_inspector_mouse(&mut self, mouse: MouseEvent) -> (bool, Vec<TuiAction>) {
+        let Some(ActiveOverlay::ToolInspector(mut insp)) = self.overlay.take() else {
+            return (false, Vec::new());
+        };
+        let (changed, keep, acts) = insp.handle_mouse(mouse, &self.transcript);
+        if let Some((ref msg, false)) = insp.status_msg
+            && acts
+                .iter()
+                .any(|a| matches!(a, TuiAction::CopyToClipboard(_)))
+        {
+            self.copy_toast = Some((msg.clone(), self.tick_count.saturating_add(25)));
+        }
+        if keep {
+            self.overlay = Some(ActiveOverlay::ToolInspector(insp));
+        }
+        (changed || !keep, acts)
     }
 
     fn handle_approval_mouse(&mut self, mouse: MouseEvent, width: u16) -> (bool, Vec<TuiAction>) {
@@ -514,7 +580,7 @@ impl TuiState {
                 }
                 *scroll != prev
             }
-            ActiveOverlay::Approval(_) => false,
+            ActiveOverlay::Approval(_) | ActiveOverlay::ToolInspector(_) => false,
         };
         (changed, Vec::new())
     }
@@ -549,6 +615,15 @@ impl TuiState {
         } else {
             format!("Copied {} chars", text.chars().count())
         };
+        self.copy_toast = Some((label, self.tick_count.saturating_add(25)));
+        vec![TuiAction::CopyToClipboard(text)]
+    }
+
+    pub(crate) fn trigger_copy_with_label(
+        &mut self,
+        text: String,
+        label: String,
+    ) -> Vec<TuiAction> {
         self.copy_toast = Some((label, self.tick_count.saturating_add(25)));
         vec![TuiAction::CopyToClipboard(text)]
     }
@@ -682,7 +757,7 @@ impl TuiState {
     /// 处理 Bracketed Paste 事件。
     pub fn handle_paste(&mut self, raw: &str) {
         if let Some(overlay) = &mut self.overlay {
-            handle_overlay_paste(overlay, raw, &self.config.workspace_path);
+            handle_overlay_paste(overlay, raw, &self.config.workspace_path, &self.transcript);
             return;
         }
         self.fullscreen.clear_selection();

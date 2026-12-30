@@ -107,14 +107,18 @@ pub(super) fn find_safe_proactive_cut(
     None
 }
 
-pub(super) fn find_safe_overflow_cut(active_tail: &[&SessionEntry], turn_start: EntryId) -> usize {
+pub(super) fn find_safe_overflow_cut(
+    active_tail: &[&SessionEntry],
+    turn_start: EntryId,
+) -> Option<usize> {
     // 1. 存在跨轮历史时，保留触发溢出的整个当前轮（从 turn_start 起）
     if let Some(cut) = active_tail.iter().position(|e| e.id == turn_start)
+        && cut > 0
         && active_tail[..cut]
             .iter()
             .any(|e| is_conversational(&e.payload))
     {
-        return cut;
+        return Some(cut);
     }
 
     // 2. 单轮多步工具调用溢出时，至少保留最新一批触发溢出的 Assistant(ToolUse) + ToolResults
@@ -125,7 +129,7 @@ pub(super) fn find_safe_overflow_cut(active_tail: &[&SessionEntry], turn_start: 
         .collect();
     if tool_result_positions.len() >= 2 {
         let cutoff_idx = tool_result_positions[tool_result_positions.len() - 2];
-        return cutoff_idx + 1;
+        return Some(cutoff_idx + 1);
     }
 
     // 3. 若尾部存在最新追加的 Steer / UserMessage，保留该触发消息
@@ -137,11 +141,11 @@ pub(super) fn find_safe_overflow_cut(active_tail: &[&SessionEntry], turn_start: 
             .iter()
             .any(|e| is_conversational(&e.payload))
     {
-        return last_user_idx;
+        return Some(last_user_idx);
     }
 
-    // 4. 仅剩单条超大消息时才回退全量压缩，保证应急恢复仍可推进
-    active_tail.len()
+    // 4. 无可保留尾部之前的前置历史时返回 None，交由调用方先尝试应急微压缩再回退 Full 压缩
+    None
 }
 
 pub(super) fn plan_compaction(
@@ -196,7 +200,10 @@ pub(super) fn plan_compaction(
     let prefix_len = match mode {
         CompactionMode::Full => active_tail.len(),
         CompactionMode::OverflowPreserveTail(turn_start) => {
-            find_safe_overflow_cut(&active_tail, turn_start)
+            let Some(cut) = find_safe_overflow_cut(&active_tail, turn_start) else {
+                return Ok(None);
+            };
+            cut
         }
         CompactionMode::ProactiveKeepTail(turn_start) => {
             let Some(cut) = find_safe_proactive_cut(&active_tail, turn_start) else {

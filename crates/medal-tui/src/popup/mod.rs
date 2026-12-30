@@ -16,6 +16,7 @@ use medal_provider::WireProtocol;
 
 use crate::overlay_auth::AuthOverlayState;
 use crate::overlay_doctor::DoctorOverlayState;
+use crate::overlay_inspector::ToolInspectorOverlayState;
 use crate::overlay_question::UserQuestionOverlayState;
 use crate::overlay_settings::SettingsOverlayState;
 use crate::overlay_statusbar::StatusBarOverlayState;
@@ -162,6 +163,8 @@ pub enum ActiveOverlay {
     QuickSelect(QuickSelectOverlayState),
     /// 环境健康诊断与一键修复浮窗（`/doctor`）。
     Doctor(DoctorOverlayState),
+    /// Stage 2 双标签工具/详情检视抽屉（`Ctrl+O` 或点击 `[Inspect]` / `[Open Drawer]`）。
+    ToolInspector(ToolInspectorOverlayState),
     /// 快捷键与斜杠命令速查卡（`/help`）。
     Help {
         /// 当前滚动行偏移。
@@ -186,6 +189,7 @@ impl ActiveOverlay {
                 rows.saturating_add(2).min(max_height.max(4))
             }
             Self::Doctor(d) => d.desired_height(max_height),
+            Self::ToolInspector(insp) => insp.desired_height(max_height),
             Self::Help { .. } => max_height.clamp(8, 18),
         }
     }

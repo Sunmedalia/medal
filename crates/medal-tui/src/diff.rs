@@ -202,16 +202,17 @@ fn append_paired_diff_block(
     out.extend(add_out);
 }
 
-/// 将 Unified Diff 文本渲染为带语法着色、双栏行号与行内词级高亮的 [`Line`] 列表（支持可选最大显示行数折叠）。
+/// 将 Unified Diff 文本渲染为带语法着色、双栏行号与行内词级高亮的 [`Line`] 列表，
+/// 返回 `(已渲染行, 剩余未渲染原始行数)`，不附带硬编码截断脚注（供渐进式展开卡片与抽屉复用）。
 #[allow(clippy::too_many_lines)]
-pub fn render_unified_diff(
+pub(crate) fn render_unified_diff_capped(
     text: &str,
     max_lines: Option<usize>,
     theme: &ThemePalette,
-) -> Vec<Line<'static>> {
+) -> (Vec<Line<'static>>, usize) {
     let raw_lines: Vec<&str> = text.lines().collect();
     if !raw_lines.iter().any(|l| parse_hunk_header(l).is_some()) {
-        return render_plain_diff_lines(&raw_lines, max_lines, theme);
+        return render_plain_diff_lines_capped(&raw_lines, max_lines, theme);
     }
 
     let total_lines = raw_lines.len();
@@ -319,19 +320,35 @@ pub fn render_unified_diff(
         idx += 1;
     }
 
-    append_truncation_footer(rendered, total_lines, max_lines, theme)
+    if total_lines > limit {
+        rendered.truncate(limit);
+        (rendered, total_lines.saturating_sub(limit))
+    } else {
+        (rendered, 0)
+    }
 }
 
-fn render_plain_diff_lines(
-    raw_lines: &[&str],
+/// 将 Unified Diff 文本渲染为带语法着色、双栏行号与行内词级高亮的 [`Line`] 列表（支持可选最大显示行数折叠）。
+pub fn render_unified_diff(
+    text: &str,
     max_lines: Option<usize>,
     theme: &ThemePalette,
 ) -> Vec<Line<'static>> {
+    let total_lines = text.lines().count();
+    let (rendered, _) = render_unified_diff_capped(text, max_lines, theme);
+    append_truncation_footer(rendered, total_lines, max_lines, theme)
+}
+
+fn render_plain_diff_lines_capped(
+    raw_lines: &[&str],
+    max_lines: Option<usize>,
+    theme: &ThemePalette,
+) -> (Vec<Line<'static>>, usize) {
     let total = raw_lines.len();
     let limit = max_lines.unwrap_or(total);
     let shown = total.min(limit);
 
-    let mut out = Vec::with_capacity(shown + 1);
+    let mut out = Vec::with_capacity(shown);
     for raw in raw_lines.iter().take(shown) {
         let style = if is_file_header_line(raw) {
             theme.diff_header
@@ -348,7 +365,7 @@ fn render_plain_diff_lines(
         out.push(Line::from(Span::styled(format!("  {expanded}"), style)));
     }
 
-    append_truncation_footer(out, total, max_lines, theme)
+    (out, total.saturating_sub(shown))
 }
 
 fn estimate_max_hunk_line(raw_lines: &[&str]) -> usize {

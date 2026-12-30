@@ -16,7 +16,7 @@ use crate::popup::{ActiveOverlay, ModelOption, QuickSelectOverlayState, SessionO
 use crate::status_bar::StatusBarConfig;
 use crate::theme::ThemeConfig;
 use crate::transcript::{
-    AttachmentSummary, BannerInfo, TranscriptEntry, render_entry_compact_with_opts,
+    AttachmentSummary, BannerInfo, ExpandConfig, TranscriptEntry, render_entry_compact_with_opts,
 };
 
 use super::turn::TurnRuntimeState;
@@ -167,6 +167,15 @@ pub enum TuiEvent {
     },
     /// 动态切换终端语义配色主题配置。
     ThemeUpdated(ThemeConfig),
+    /// 更新渐进式工具命令/输出展开行数配置。
+    ExpandConfigUpdated(ExpandConfig),
+    /// 磁盘溢写输出文件按需懒加载完成回执。
+    SpillFileLoaded {
+        /// 对应的 `TranscriptLog` 条目索引。
+        entry_idx: usize,
+        /// 读取结果（成功为完整 UTF-8 文本，失败为人类可读错误信息）。
+        content: Result<String, String>,
+    },
 }
 
 /// [`TuiState`] 归约后交由桥接层执行的副作用动作。
@@ -301,6 +310,13 @@ pub enum TuiAction {
         /// 编辑器初始草稿文本。
         initial_text: String,
     },
+    /// 按需异步加载磁盘上的超长工具溢写输出文件。
+    LoadSpillFile {
+        /// 目标 `TranscriptLog` 条目索引。
+        entry_idx: usize,
+        /// 溢写文件路径。
+        path: String,
+    },
     /// 优雅退出交互会话。
     Quit,
 }
@@ -412,6 +428,11 @@ impl fmt::Debug for TuiAction {
             Self::OpenExternalEditor { initial_text } => f
                 .debug_struct("OpenExternalEditor")
                 .field("initial_text", initial_text)
+                .finish(),
+            Self::LoadSpillFile { entry_idx, path } => f
+                .debug_struct("LoadSpillFile")
+                .field("entry_idx", entry_idx)
+                .field("path", path)
                 .finish(),
             Self::Quit => f.write_str("Quit"),
         }
@@ -590,7 +611,40 @@ impl TuiState {
             TuiEvent::ThemeUpdated(cfg) => {
                 self.set_theme_config(&cfg);
             }
+            TuiEvent::ExpandConfigUpdated(cfg) => {
+                self.set_expand_config(cfg);
+            }
+            TuiEvent::SpillFileLoaded { entry_idx, content } => {
+                self.on_spill_file_loaded(entry_idx, content, width);
+            }
             _ => {}
+        }
+    }
+
+    fn on_spill_file_loaded(
+        &mut self,
+        entry_idx: usize,
+        content: Result<String, String>,
+        width: u16,
+    ) {
+        match content {
+            Ok(text) => {
+                if self.transcript.set_loaded_spill_output(entry_idx, text) {
+                    self.fullscreen.invalidate_rendered_lines();
+                }
+                if let Some(ActiveOverlay::ToolInspector(insp)) = &mut self.overlay {
+                    insp.on_spill_loaded(entry_idx, Ok(()), &self.transcript);
+                }
+            }
+            Err(err) => {
+                if let Some(ActiveOverlay::ToolInspector(insp)) = &mut self.overlay
+                    && insp.entry_idx == entry_idx
+                {
+                    insp.on_spill_loaded(entry_idx, Err(&err), &self.transcript);
+                } else {
+                    self.push_notice(format!("failed to load spill file: {err}"), true, width);
+                }
+            }
         }
     }
 

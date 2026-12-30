@@ -14,9 +14,9 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 
-const DEFAULT_SUBAGENT_STEPS: usize = 10;
-const MAX_SUBAGENT_STEPS: usize = 24;
-const SUBAGENT_MAX_TIMEOUT_SECS: u64 = 600;
+/// 外层 `ToolPipeline` 的保底看门狗上限（24 小时）；子代理自身的实际墙钟限时由
+/// [`SubagentSpec::timeout`] 与 [`SubagentSpawner::default_timeout`] 精确执行并支持超时总结。
+const SUBAGENT_PIPELINE_WATCHDOG_SECS: u64 = 86_400;
 
 /// Strongly-typed arguments for `spawn_subagent`.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -38,9 +38,12 @@ pub struct SpawnSubagentArgs {
     /// Optional tool allowlist (still bounded by tightened subagent policy).
     #[serde(default)]
     pub allowed_tools: Option<Vec<String>>,
-    /// Maximum reasoning steps for the child agent (default: 10, max: 24).
+    /// Optional maximum reasoning steps for the child agent (default: unlimited; `0` also means unlimited).
     #[serde(default)]
     pub max_steps: Option<usize>,
+    /// Optional wall-clock timeout in seconds (`None` = spawner default 600s, `0` = unlimited).
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
 }
 
 /// 派生受限隔离子代理的工具封装（`spawn_subagent`）。
@@ -76,7 +79,7 @@ impl TypedTool for SpawnSubagentTool {
     }
 
     fn description(&self) -> &'static str {
-        "Delegate a focused sub-task to an isolated child agent. Defaults to read_only=true so multiple research subagents run in parallel safely; supports optional model/effort overrides for faster exploration."
+        "Delegate a focused sub-task to an isolated child agent. Defaults to read_only=true so multiple research subagents run in parallel safely; supports optional model/effort overrides, unlimited steps by default, and configurable timeout_secs."
     }
 
     fn concurrency(&self) -> ConcurrencySafety {
@@ -96,7 +99,7 @@ impl TypedTool for SpawnSubagentTool {
     }
 
     fn max_timeout(&self) -> Option<Duration> {
-        Some(Duration::from_secs(SUBAGENT_MAX_TIMEOUT_SECS))
+        Some(Duration::from_secs(SUBAGENT_PIPELINE_WATCHDOG_SECS))
     }
 
     async fn execute_typed(
@@ -123,17 +126,16 @@ impl TypedTool for SpawnSubagentTool {
         let allowed_tools = args
             .allowed_tools
             .map(|list| list.into_iter().collect::<BTreeSet<String>>());
-        let max_steps = args
-            .max_steps
-            .unwrap_or(DEFAULT_SUBAGENT_STEPS)
-            .clamp(1, MAX_SUBAGENT_STEPS);
+        let max_steps = normalize_max_steps(args.max_steps);
+        let (default_timeout, timeout) =
+            resolve_timeout_fields(self.spawner.default_timeout, args.timeout_secs);
+        let spawner = self.spawner.clone().with_default_timeout(default_timeout);
 
         let system_prompt = args.system_prompt.unwrap_or_else(|| {
             "You are a focused subagent executing a scoped task. Be concise, accurate, and cite exact file paths, symbol names, and observed facts.".to_owned()
         });
 
-        let result = self
-            .spawner
+        let result = spawner
             .run(
                 SubagentSpec {
                     prompt: args.prompt,
@@ -143,18 +145,13 @@ impl TypedTool for SpawnSubagentTool {
                     read_only,
                     allowed_tools,
                     max_steps,
+                    timeout,
                 },
                 ctx.cancel,
                 &ctx.progress,
             )
             .await
-            .map_err(|err| match err {
-                CoreError::Cancelled => ToolError::Cancelled,
-                CoreError::Tool(tool_err) => tool_err,
-                other => ToolError::ExecutionFailed {
-                    message: format!("subagent failed: {other}"),
-                },
-            })?;
+            .map_err(map_subagent_error)?;
 
         Ok(ToolOutput::text(format!(
             "[subagent session={} stop={:?} tokens={}]\n{}",
@@ -164,6 +161,37 @@ impl TypedTool for SpawnSubagentTool {
             result.final_text
         ))
         .with_delegated_usage(result.usage))
+    }
+}
+
+fn normalize_max_steps(raw: Option<usize>) -> Option<usize> {
+    raw.filter(|&steps| steps > 0)
+}
+
+/// 将 `timeout_secs` 映射为 `(子派生器 default_timeout, SubagentSpec::timeout)`：
+/// - `None`：继承 `spawner.default_timeout`（默认 600s）；
+/// - `Some(0)`：显式禁用超时上限（清除派生器 `default_timeout` 并传入 `None`，避免 `Duration::ZERO` 触发立即超时）；
+/// - `Some(n)`：显式覆盖为 `Duration::from_secs(n)`。
+fn resolve_timeout_fields(
+    default_timeout: Option<Duration>,
+    raw_secs: Option<u64>,
+) -> (Option<Duration>, Option<Duration>) {
+    match raw_secs {
+        None => (default_timeout, None),
+        Some(0) => (None, None),
+        Some(secs) => (default_timeout, Some(Duration::from_secs(secs))),
+    }
+}
+
+fn map_subagent_error(err: CoreError) -> ToolError {
+    match err {
+        CoreError::Cancelled => ToolError::Cancelled,
+        CoreError::Tool(ToolError::ExecutionFailed { message }) => {
+            ToolError::ExecutionFailed { message }
+        }
+        other => ToolError::ExecutionFailed {
+            message: format!("subagent failed: {other}"),
+        },
     }
 }
 
@@ -198,5 +226,49 @@ mod tests {
             Some(ReasoningEffort::Max)
         );
         assert!(!parse_effort_override("off").unwrap().is_enabled());
+    }
+
+    #[test]
+    fn map_subagent_error_isolates_internal_and_other_failures_from_parent_turn() {
+        assert!(matches!(
+            map_subagent_error(CoreError::Cancelled),
+            ToolError::Cancelled
+        ));
+        assert!(matches!(
+            map_subagent_error(CoreError::Tool(ToolError::Internal {
+                message: "child boom".to_owned(),
+            })),
+            ToolError::ExecutionFailed { message } if message.contains("child boom")
+        ));
+        assert!(matches!(
+            map_subagent_error(CoreError::Tool(ToolError::ExecutionFailed {
+                message: "child tool failed".to_owned(),
+            })),
+            ToolError::ExecutionFailed { message } if message == "child tool failed"
+        ));
+        assert!(matches!(
+            map_subagent_error(CoreError::Config {
+                message: "bad model".to_owned(),
+            }),
+            ToolError::ExecutionFailed { message } if message.contains("bad model")
+        ));
+    }
+
+    #[test]
+    fn normalize_max_steps_and_timeout_handle_none_zero_and_positive_values() {
+        assert_eq!(normalize_max_steps(None), None);
+        assert_eq!(normalize_max_steps(Some(0)), None);
+        assert_eq!(normalize_max_steps(Some(15)), Some(15));
+
+        let default_600 = Some(Duration::from_secs(600));
+        assert_eq!(
+            resolve_timeout_fields(default_600, None),
+            (default_600, None)
+        );
+        assert_eq!(resolve_timeout_fields(default_600, Some(0)), (None, None));
+        assert_eq!(
+            resolve_timeout_fields(default_600, Some(120)),
+            (default_600, Some(Duration::from_secs(120)))
+        );
     }
 }
