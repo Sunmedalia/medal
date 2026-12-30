@@ -101,6 +101,12 @@ impl SessionState {
         entries: impl IntoIterator<Item = SessionEntry>,
     ) -> Result<Self, StateError> {
         let mut state = Self::new(session_id);
+        let entries = entries.into_iter();
+        // JSONL 加载通常提供已知长度。预留连续存储，避免回放中反复搬移大型节点。
+        let count = entries.size_hint().0.min(65_536);
+        state.entries.reserve_exact(count);
+        state.positions.reserve(count);
+        state.active.reserve_exact(count);
         for entry in entries {
             state.apply(entry)?;
         }
