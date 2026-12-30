@@ -1247,12 +1247,12 @@ mod tests {
         let ascii =
             fit_transcript_line("USER: hello world this is a long line".to_owned(), 4, &est)
                 .unwrap();
-        assert!(!ascii.is_empty());
+        assert_ne!(ascii, "");
         assert!(est.estimate_text(&ascii) <= 4);
 
         let cjk =
             fit_transcript_line("你好世界这是一段很长的中文对话内容".to_owned(), 2, &est).unwrap();
-        assert!(!cjk.is_empty());
+        assert_ne!(cjk, "");
         assert!(est.estimate_text(&cjk) <= 2);
 
         assert!(fit_transcript_line("abc".to_owned(), 0, &est).is_none());
@@ -1555,7 +1555,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(!res.summary.is_empty());
+        assert_ne!(res.summary, "");
         assert!(res.estimated_tokens <= 64);
     }
 }
