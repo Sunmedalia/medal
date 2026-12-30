@@ -43,20 +43,22 @@ pub use pipeline::{ApprovalBroker, ApprovalRecord, ToolCallOutcome};
 pub use policy::{
     DenyNestedSubagentPolicy, Policy, PolicyAction, PolicyConfig, PolicyContext, PolicyEngine,
     PolicyEvaluation, PolicyRule, PolicyVerdict, ProtectedPathPolicy, ReadOnlySubagentPolicy,
-    RulePolicy, ShellPrefixPolicy, glob_match, is_protected_credential_path,
-    suggest_session_approval_scope,
+    RulePolicy, ShellPrefixPolicy, compute_approval_options, glob_match,
+    is_protected_credential_path, suggest_session_approval_scope,
 };
 pub use ports::{
     BoxStream, CacheTtl, CommandOutput, CommandSpec, CompactionCachePrefix, CompactionRequest,
     CompactionResult, CompactionStrategy, ExecutionSandbox, Hook, ModelProvider, ModelRequest,
     ModelStreamEvent, PathAccess, PostToolHookAction, ProcessIoOptions, ProgressSender,
-    ProviderCapabilities, ReasoningEffort, SessionStore, ThinkingConfig, ThinkingDisplay,
-    ThinkingMode, Tool, ToolContext, ToolHookAction, ToolHookContext, ToolOutput, ToolProvider,
-    TurnHookAction, UserQuestionBroker, UserQuestionHandle,
+    ProviderCapabilities, ReasoningEffort, SessionStore, SessionWriteGuard, SessionWriteLock,
+    ThinkingConfig, ThinkingDisplay, ThinkingMode, Tool, ToolContext, ToolHookAction,
+    ToolHookContext, ToolOutput, ToolProvider, TurnHookAction, UserQuestionBroker,
+    UserQuestionHandle,
 };
 pub use runtime::{
-    AgentRuntime, LiveSetting, ModelSwitchSpec, PendingCompaction, RuntimeConfig, RuntimeDeps,
-    RuntimeReconfigSpec, SessionHandle, SessionSnapshot, SessionStatus, SessionToolPolicy,
+    AgentRuntime, LiveSetting, ModelSwitchSpec, PendingCompaction, PreparedSession, RuntimeConfig,
+    RuntimeDeps, RuntimeReconfigSpec, SessionHandle, SessionSnapshot, SessionStatus,
+    SessionToolPolicy,
 };
 pub use scheduler::{ExecutionBatch, partition_tool_calls};
 pub use state::{RewindPoint, SessionState};

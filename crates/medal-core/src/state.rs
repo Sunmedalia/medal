@@ -349,6 +349,29 @@ impl SessionState {
         Ok(())
     }
 
+    /// 计算任意历史节点所在分支的元数据快照（不修改当前 `head`、不克隆整个状态机）。
+    ///
+    /// 适用于恢复并准备分叉时，在单次事件回放之上解析目标分叉点的模型、Provider、思考深度、策略模式与任务清单。
+    pub fn branch_metadata_at(
+        &self,
+        target_entry_id: EntryId,
+    ) -> Result<medal_protocol::ActiveBranchMeta, StateError> {
+        if !self.positions.contains_key(&target_entry_id) {
+            return Err(StateError::UnknownEntry(target_entry_id));
+        }
+        let mut indices = Vec::new();
+        let mut cursor = Some(target_entry_id);
+        while let Some(id) = cursor {
+            let index = self.positions[&id];
+            indices.push(index);
+            cursor = self.entries[index].parent_id;
+        }
+        indices.reverse();
+        Ok(medal_protocol::derive_active_branch_meta(
+            indices.into_iter().map(|i| &self.entries[i]),
+        ))
+    }
+
     /// 沿当前活跃分支重算 `model` / `provider` / `title` / `thinking` / `policy_mode` / `todos`，委托协议层权威实现消除漂移。
     fn recompute_active_branch_metadata(&mut self) {
         // apply 只接受已存在的父节点并拒绝重复 ID，父下标严格递减，无需逐次构建防环集合。

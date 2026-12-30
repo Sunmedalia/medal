@@ -212,6 +212,7 @@ fn fullscreen_renders_approval_overlay_on_compact_terminal() {
             input: json!({"command": "echo small"}),
             capability: CapabilityKind::ProcessExec,
             reason: "confirm".to_owned(),
+            options: medal_protocol::ApprovalOptions::default(),
         },
         80,
     );

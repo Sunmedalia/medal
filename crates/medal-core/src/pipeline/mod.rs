@@ -59,12 +59,14 @@ pub struct ToolCallOutcome {
 
 /// 统一执行并发/串行批次与 6 步拦截管线的工具执行器。
 #[derive(Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct ToolPipeline {
     pub(crate) session_id: SessionId,
     pub(crate) workspace_root: PathBuf,
     pub(crate) is_subagent: bool,
     pub(crate) allow_user_questions: bool,
     pub(crate) sandbox_enabled: bool,
+    pub(crate) read_only_locked: bool,
     pub(crate) default_tool_timeout: Duration,
     pub(crate) truncation: TruncationConfig,
     pub(crate) max_batch_inline_bytes: usize,

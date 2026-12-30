@@ -3,7 +3,8 @@
 use std::ffi::OsStr;
 use std::io::{self, IsTerminal, Read};
 
-use medal_protocol::{ContentBlock, EntryId, PolicyMode, SessionId, StopReason};
+use medal_app::sessions::resume::PreparedResume;
+use medal_protocol::{ContentBlock, PolicyMode, StopReason};
 use medal_provider::{ModelCatalog, WireProtocol, gateway::discover_gateway_model};
 
 use crate::auth::{AuthStore, default_auth_path, load_auth_store_lenient};
@@ -24,8 +25,7 @@ use crate::output::{HeadlessSink, write_last_message_file};
 use crate::render::{TerminalRenderer, Theme};
 use crate::repl::{ApprovalHandler, run_oneshot_blocks, run_oneshot_blocks_with_sink, run_repl};
 use crate::resume::{
-    apply_startup_resume_settings, handle_resume_subcommand, resolve_initial_fork,
-    resolve_initial_resume_id,
+    apply_startup_resume_settings, handle_resume_subcommand, resolve_initial_resume_id,
 };
 use crate::subcommands::{
     handle_config_command, handle_models_command, handle_sandbox_command, handle_sessions_command,
@@ -34,7 +34,7 @@ use crate::subcommands::{
 use crate::tui_bridge::run_tui_session;
 use crate::wiring::{
     SessionWiringOptions, build_provider, build_provider_for_interactive,
-    spawn_wired_session_with_options,
+    spawn_wired_session_prepared, spawn_wired_session_with_options,
 };
 
 /// 按 <https://no-color.org/> 规范计算是否启用终端 ANSI 配色：空字符串 `NO_COLOR=""` 不禁用配色。
@@ -117,13 +117,22 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
     } else {
         resolve_initial_resume_id(&cli, &session_dir).await?
     };
-    let mut initial_fork_id: Option<EntryId> = None;
+    if cli.fork.is_some()
+        && resume_id.is_none()
+        && is_session_execution_command(&cli)
+        && !matches!(cli.command, Some(CliCommand::Resume { .. }))
+    {
+        return Err(CliError::Config(
+            "--fork requires --resume <session_id> or -c/--continue".to_owned(),
+        ));
+    }
+    let mut prepared_resume: Option<PreparedResume> = None;
     let mut startup_resume_warnings: Vec<String> = Vec::new();
     if let Some(sid) = resume_id
         && is_session_execution_command(&cli)
     {
         let allow_auth_fallback = !cli.print && cli.command.is_none();
-        let (resumed_cfg, resolved_fork, warnings) = apply_startup_resume_settings(
+        let (resumed_cfg, prepared, warnings) = apply_startup_resume_settings(
             &resolved,
             cli.base_url.as_deref(),
             global_cfg.as_ref(),
@@ -136,7 +145,7 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
         )
         .await?;
         resolved = resumed_cfg;
-        initial_fork_id = resolved_fork;
+        prepared_resume = Some(prepared);
         startup_resume_warnings = warnings;
     }
 
@@ -197,10 +206,6 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
                 eprintln!("warning: {warn}");
             }
             let blocks = expanded.into_content_blocks();
-            let fork_id = match initial_fork_id {
-                Some(id) => Some(id),
-                None => resolve_initial_fork(&resolved, resume_id, cli.fork.as_deref()).await?,
-            };
             let wiring_opts = make_wiring_options(
                 false,
                 &catalog,
@@ -212,8 +217,7 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
                 return execute_headless_turn(
                     &cli,
                     &resolved,
-                    resume_id,
-                    fork_id,
+                    prepared_resume,
                     blocks,
                     auto_approve,
                     &wiring_opts,
@@ -221,14 +225,16 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
                 .await;
             }
             let provider = build_provider(&resolved)?;
-            let wired = spawn_wired_session_with_options(
-                &resolved,
-                provider,
-                resume_id,
-                fork_id,
-                &wiring_opts,
-            )
-            .await?;
+            let wired = match prepared_resume {
+                Some(prepared) => {
+                    spawn_wired_session_prepared(&resolved, provider, prepared, &wiring_opts)
+                        .await?
+                }
+                None => {
+                    spawn_wired_session_with_options(&resolved, provider, None, None, &wiring_opts)
+                        .await?
+                }
+            };
             let mut renderer = TerminalRenderer::new(
                 io::stdout(),
                 Theme::new(resolved.use_color),
@@ -253,10 +259,6 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
                 eprintln!("warning: {warn}");
             }
             let blocks = resolve_headless_prompt(&prompt, &resolved.workspace_root)?;
-            let fork_id = match initial_fork_id {
-                Some(id) => Some(id),
-                None => resolve_initial_fork(&resolved, resume_id, cli.fork.as_deref()).await?,
-            };
             let wiring_opts = make_wiring_options(
                 false,
                 &catalog,
@@ -267,8 +269,7 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
             execute_headless_turn(
                 &cli,
                 &resolved,
-                resume_id,
-                fork_id,
+                prepared_resume,
                 blocks,
                 auto_approve,
                 &wiring_opts,
@@ -300,10 +301,6 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
             })
             .await
             .map_err(|err| CliError::Config(format!("review task failed: {err}")))??;
-            let fork_id = match initial_fork_id {
-                Some(id) => Some(id),
-                None => resolve_initial_fork(&resolved, resume_id, cli.fork.as_deref()).await?,
-            };
             let wiring_opts = make_wiring_options(
                 false,
                 &catalog,
@@ -314,8 +311,7 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
             execute_headless_turn(
                 &cli,
                 &resolved,
-                resume_id,
-                fork_id,
+                prepared_resume,
                 vec![ContentBlock::text(review_prompt)],
                 false,
                 &wiring_opts,
@@ -349,10 +345,6 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
                     eprintln!("warning: {warn}");
                 }
                 let blocks = resolve_headless_prompt(&cli.prompt, &resolved.workspace_root)?;
-                let fork_id = match initial_fork_id {
-                    Some(id) => Some(id),
-                    None => resolve_initial_fork(&resolved, resume_id, cli.fork.as_deref()).await?,
-                };
                 let wiring_opts = make_wiring_options(
                     false,
                     &catalog,
@@ -363,18 +355,13 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
                 execute_headless_turn(
                     &cli,
                     &resolved,
-                    resume_id,
-                    fork_id,
+                    prepared_resume,
                     blocks,
                     false,
                     &wiring_opts,
                 )
                 .await
             } else {
-                let fork_id = match initial_fork_id {
-                    Some(id) => Some(id),
-                    None => resolve_initial_fork(&resolved, resume_id, cli.fork.as_deref()).await?,
-                };
                 let initial = (!cli.prompt.is_empty()).then(|| cli.prompt.join(" "));
                 let interactive_tools =
                     should_enable_interactive_tools(cli.print, io::stdin().is_terminal());
@@ -387,14 +374,27 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
                 );
                 if !cli.no_tui && io::stdin().is_terminal() && io::stdout().is_terminal() {
                     let (provider, provider_ready) = build_provider_for_interactive(&resolved)?;
-                    let wired = spawn_wired_session_with_options(
-                        &resolved,
-                        provider,
-                        resume_id,
-                        fork_id,
-                        &wiring_opts,
-                    )
-                    .await?;
+                    let wired = match prepared_resume {
+                        Some(prepared) => {
+                            spawn_wired_session_prepared(
+                                &resolved,
+                                provider,
+                                prepared,
+                                &wiring_opts,
+                            )
+                            .await?
+                        }
+                        None => {
+                            spawn_wired_session_with_options(
+                                &resolved,
+                                provider,
+                                None,
+                                None,
+                                &wiring_opts,
+                            )
+                            .await?
+                        }
+                    };
                     Box::pin(run_tui_session(
                         &resolved,
                         global_cfg,
@@ -410,14 +410,27 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
                     .await
                 } else {
                     let provider = build_provider(&resolved)?;
-                    let wired = spawn_wired_session_with_options(
-                        &resolved,
-                        provider,
-                        resume_id,
-                        fork_id,
-                        &wiring_opts,
-                    )
-                    .await?;
+                    let wired = match prepared_resume {
+                        Some(prepared) => {
+                            spawn_wired_session_prepared(
+                                &resolved,
+                                provider,
+                                prepared,
+                                &wiring_opts,
+                            )
+                            .await?
+                        }
+                        None => {
+                            spawn_wired_session_with_options(
+                                &resolved,
+                                provider,
+                                None,
+                                None,
+                                &wiring_opts,
+                            )
+                            .await?
+                        }
+                    };
                     Box::pin(run_repl(
                         &resolved,
                         global_cfg,
@@ -543,16 +556,20 @@ const fn is_session_execution_command(cli: &Cli) -> bool {
 pub(crate) async fn execute_headless_turn(
     cli: &Cli,
     resolved: &config::ResolvedConfig,
-    resume_id: Option<SessionId>,
-    fork_id: Option<EntryId>,
+    prepared_resume: Option<PreparedResume>,
     prompt_blocks: Vec<ContentBlock>,
     auto_approve: bool,
     wiring_opts: &SessionWiringOptions,
 ) -> Result<(), CliError> {
     let provider = build_provider(resolved)?;
-    let wired =
-        spawn_wired_session_with_options(resolved, provider, resume_id, fork_id, wiring_opts)
-            .await?;
+    let wired = match prepared_resume {
+        Some(prepared) => {
+            spawn_wired_session_prepared(resolved, provider, prepared, wiring_opts).await?
+        }
+        None => {
+            spawn_wired_session_with_options(resolved, provider, None, None, wiring_opts).await?
+        }
+    };
     let session_id = wired.session_id;
 
     let renderer = (cli.output_format == OutputFormatArg::Text).then(|| {

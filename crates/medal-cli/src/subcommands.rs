@@ -1,21 +1,20 @@
 //! CLI 辅助子命令实现：`models`、`sessions`、`config`、`sandbox`、`update`。
 
-use medal_core::{SessionState, SessionStore};
-use medal_protocol::{EntryPayload, SessionMeta};
+use medal_app::sessions::{export as session_export, history as session_history};
+use medal_core::SessionStore;
+use medal_protocol::SessionMeta;
 use medal_provider::ModelCatalog;
 use medal_store::JsonlSessionStore;
 
 use crate::auth::default_auth_path;
 use crate::catalog_cache::sync_models_dev_cache;
 use crate::cli::{ConfigAction, ModelsAction, SandboxAction, SessionsAction};
-use crate::commands::builtin::{format_config_report, render_export_content};
+use crate::commands::builtin::format_config_report;
 use crate::config::{self, default_global_config_path};
 use crate::error::CliError;
-use crate::output::write_last_message_file;
 use crate::resume::summarize_entry;
 use crate::sandbox_install;
 use crate::update;
-use crate::wiring::resolve_session_id_prefix;
 
 pub(crate) async fn handle_models_command(
     action: ModelsAction,
@@ -112,16 +111,14 @@ pub(crate) async fn handle_sessions_command(
             Ok(())
         }
         SessionsAction::Show { session_id } => {
-            let metas = store.list_sessions().await?;
-            let sid = resolve_session_id_prefix(&metas, &session_id)?;
-            let entries = store.load_entries(&sid).await?;
-            let state = SessionState::from_entries(sid, entries)?;
-            let branch = state.active_branch()?;
+            let loaded = session_history::load_session(&store, &session_id).await?;
+            let branch = loaded.active_branch()?;
             println!(
-                "Session: {sid} | model={} | title={:?} | head={:?} | active_entries={}",
-                state.model().unwrap_or("-"),
-                state.title().unwrap_or("(untitled)"),
-                state.head(),
+                "Session: {} | model={} | title={:?} | head={:?} | active_entries={}",
+                loaded.session_id,
+                loaded.state.model().unwrap_or("-"),
+                loaded.state.title().unwrap_or("(untitled)"),
+                loaded.state.head(),
                 branch.len()
             );
             for (idx, entry) in branch.iter().enumerate() {
@@ -134,27 +131,9 @@ pub(crate) async fn handle_sessions_command(
             Ok(())
         }
         SessionsAction::Rename { session_id, title } => {
-            let new_title = title.join(" ").trim().to_owned();
-            if new_title.is_empty() {
-                return Err(CliError::Parse(
-                    "session title must not be empty".to_owned(),
-                ));
-            }
-            let metas = store.list_sessions().await?;
-            let sid = resolve_session_id_prefix(&metas, &session_id)?;
-            let entries = store.load_entries(&sid).await?;
-            let state = SessionState::from_entries(sid, entries)?;
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
-            let entry = medal_protocol::SessionEntry::new(
-                state.head(),
-                now,
-                EntryPayload::SessionRenamed {
-                    title: new_title.clone(),
-                },
-            );
-            store.append(&sid, &entry).await?;
+            let raw_title = title.join(" ");
+            let (sid, new_title) =
+                session_history::rename_session_by_query(&store, &session_id, &raw_title).await?;
             println!("Renamed session {sid} -> '{new_title}'");
             Ok(())
         }
@@ -163,26 +142,23 @@ pub(crate) async fn handle_sessions_command(
             output,
             json,
         } => {
-            let metas = store.list_sessions().await?;
-            let sid = resolve_session_id_prefix(&metas, &session_id)?;
-            let entries = store.load_entries(&sid).await?;
-            let state = SessionState::from_entries(sid, entries)?;
-            let branch = state.active_branch()?;
-            let rendered = render_export_content(&state, &branch, json)?;
+            let exported =
+                session_export::export_session_by_query(&store, &session_id, json).await?;
             if let Some(path) = output {
-                write_last_message_file(&path, &rendered)?;
-                println!("Exported session {sid} to {}", path.display());
+                session_export::write_export_file(&path, &exported.content)?;
+                println!(
+                    "Exported session {} to {}",
+                    exported.session_id,
+                    path.display()
+                );
             } else {
-                print!("{rendered}");
+                print!("{}", exported.content);
             }
             Ok(())
         }
         SessionsAction::Delete { session_id } => {
-            let metas = store.list_sessions().await?;
-            let sid = resolve_session_id_prefix(&metas, &session_id)?;
-            let path = cfg.session_dir.join(format!("{sid}.jsonl"));
-            std::fs::remove_file(&path)?;
-            println!("Deleted session {sid} ({})", path.display());
+            let sid = session_history::delete_session_by_query(&store, &session_id).await?;
+            println!("Deleted session {sid}");
             Ok(())
         }
     }
@@ -421,13 +397,7 @@ fn print_bwrap_health(resolved: &medal_sandbox::ResolvedBwrap) {
 }
 
 pub(crate) fn print_session_table(metas: &[SessionMeta], ws_str: &str, all: bool, limit: usize) {
-    let filtered: Vec<&SessionMeta> = metas
-        .iter()
-        .filter(|m| {
-            all || m.workspace_root.is_none() || m.workspace_root.as_deref() == Some(ws_str)
-        })
-        .take(limit)
-        .collect();
+    let filtered = session_history::filter_sessions(metas, ws_str, all, limit);
     if filtered.is_empty() {
         println!("No matching sessions for workspace '{ws_str}' (pass --all to view all)");
         return;

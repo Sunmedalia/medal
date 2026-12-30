@@ -343,7 +343,13 @@ impl TuiState {
         choice_idx: usize,
         width: u16,
     ) -> Vec<TuiAction> {
-        if choice_idx == 2 && self.config.read_only {
+        let auto_edit_blocked = choice_idx == 2
+            && (self.config.read_only
+                || app
+                    .queue
+                    .front()
+                    .is_some_and(|req| !req.allows_auto_edit(self.config.read_only)));
+        if auto_edit_blocked {
             self.push_notice("auto-edit disabled under --sandbox read-only", true, width);
             self.overlay = Some(ActiveOverlay::Approval(app));
             return Vec::new();
@@ -352,10 +358,10 @@ impl TuiState {
             let Some(dec) = app
                 .queue
                 .front()
-                .and_then(crate::popup::PendingApproval::session_approval_decision)
+                .and_then(|req| req.session_approval_decision().cloned())
             else {
                 self.push_notice(
-                    "session approval unavailable for compound/network shell command; use [y] Once",
+                    "session approval unavailable for this tool call; use [y] Once",
                     true,
                     width,
                 );

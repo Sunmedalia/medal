@@ -176,6 +176,7 @@ fn make_test_pipeline(
         is_subagent: false,
         allow_user_questions: false,
         sandbox_enabled: true,
+        read_only_locked: false,
         default_tool_timeout: Duration::from_secs(5),
         truncation: TruncationConfig::default(),
         max_batch_inline_bytes: 96 * 1024,
@@ -711,4 +712,164 @@ async fn water_filling_preserves_large_output_alongside_small_siblings_and_caps_
     );
     drop(pipeline);
     let _ = drain_task.await;
+}
+
+struct NamedTestTool {
+    name: &'static str,
+    capability: medal_protocol::CapabilityKind,
+}
+
+#[async_trait::async_trait]
+impl Tool for NamedTestTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: self.name.to_owned(),
+            description: "named test tool".to_owned(),
+            input_schema: json!({"type": "object"}),
+            capability: self.capability,
+            concurrency: medal_protocol::ConcurrencySafety::MutatingSerial,
+        }
+    }
+
+    async fn execute(&self, _ctx: ToolContext, _input: Value) -> Result<ToolOutput, ToolError> {
+        Ok(ToolOutput::text("ok"))
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn approval_requested_carries_core_computed_options_and_scope() {
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(NamedTestTool {
+        name: "shell_exec",
+        capability: medal_protocol::CapabilityKind::ProcessExec,
+    }))
+    .unwrap();
+    reg.register(Arc::new(NamedTestTool {
+        name: "write_file",
+        capability: medal_protocol::CapabilityKind::FsWrite,
+    }))
+    .unwrap();
+
+    let (mut pipeline, mut rx) = make_test_pipeline(reg, PolicyEngine::safe_defaults(), Vec::new());
+    let turn_id = TurnId::new();
+
+    // 1. Safe single shell command gets scoped pattern + allow_auto_edit = true
+    let safe_call = ToolCall {
+        id: ToolCallId::new("c_safe_shell").unwrap(),
+        name: "shell_exec".to_owned(),
+        input: json!({"command": "cargo test -p medal-core"}),
+    };
+    let approvals = pipeline.approvals.clone();
+    let driver = tokio::spawn(async move {
+        while let Some(evt) = rx.recv().await {
+            if let AgentEvent::ApprovalRequested {
+                call_id, options, ..
+            } = evt
+            {
+                let _ = approvals
+                    .resolve(&call_id, ApprovalDecision::ApproveOnce)
+                    .await;
+                return Some(options);
+            }
+        }
+        None
+    });
+    let (_, err) = pipeline
+        .execute_batches(
+            turn_id,
+            vec![safe_call],
+            &MalformedInputMap::new(),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(err.is_none());
+    let safe_opts = driver.await.unwrap().expect("expected ApprovalRequested");
+    assert_eq!(
+        safe_opts.session_decision,
+        Some(ApprovalDecision::ApprovePatternForSession {
+            pattern: "cargo test *".to_owned()
+        })
+    );
+    assert_eq!(safe_opts.session_scope.as_deref(), Some("cargo test *"));
+    assert!(safe_opts.allow_auto_edit);
+
+    // 2. Compound shell + read_only_locked disables both session approval and auto-edit
+    let (event_tx2, mut rx2) = mpsc::channel(64);
+    pipeline.event_tx = event_tx2;
+    pipeline.read_only_locked = true;
+    let compound_call = ToolCall {
+        id: ToolCallId::new("c_compound_shell").unwrap(),
+        name: "shell_exec".to_owned(),
+        input: json!({"command": "cargo test && echo done"}),
+    };
+    let approvals2 = pipeline.approvals.clone();
+    let driver2 = tokio::spawn(async move {
+        while let Some(evt) = rx2.recv().await {
+            if let AgentEvent::ApprovalRequested {
+                call_id, options, ..
+            } = evt
+            {
+                let _ = approvals2
+                    .resolve(&call_id, ApprovalDecision::ApproveOnce)
+                    .await;
+                return Some(options);
+            }
+        }
+        None
+    });
+    let (_, err2) = pipeline
+        .execute_batches(
+            turn_id,
+            vec![compound_call],
+            &MalformedInputMap::new(),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(err2.is_none());
+    let compound_opts = driver2.await.unwrap().expect("expected ApprovalRequested");
+    assert_eq!(compound_opts.session_decision, None);
+    assert_eq!(compound_opts.session_scope, None);
+    assert!(!compound_opts.allow_auto_edit);
+
+    // 3. Non-shell tool allows full ApproveForSession with no shell pattern
+    let (event_tx3, mut rx3) = mpsc::channel(64);
+    pipeline.event_tx = event_tx3;
+    pipeline.read_only_locked = false;
+    let write_call = ToolCall {
+        id: ToolCallId::new("c_write_file").unwrap(),
+        name: "write_file".to_owned(),
+        input: json!({"path": "a.txt", "content": "hi"}),
+    };
+    let approvals3 = pipeline.approvals.clone();
+    let driver3 = tokio::spawn(async move {
+        while let Some(evt) = rx3.recv().await {
+            if let AgentEvent::ApprovalRequested {
+                call_id, options, ..
+            } = evt
+            {
+                let _ = approvals3
+                    .resolve(&call_id, ApprovalDecision::ApproveOnce)
+                    .await;
+                return Some(options);
+            }
+        }
+        None
+    });
+    let (_, err3) = pipeline
+        .execute_batches(
+            turn_id,
+            vec![write_call],
+            &MalformedInputMap::new(),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(err3.is_none());
+    let write_opts = driver3.await.unwrap().expect("expected ApprovalRequested");
+    assert_eq!(
+        write_opts.session_decision,
+        Some(ApprovalDecision::ApproveForSession)
+    );
+    assert_eq!(write_opts.session_scope, None);
+    assert!(write_opts.allow_auto_edit);
 }

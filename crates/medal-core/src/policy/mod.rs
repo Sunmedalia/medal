@@ -102,5 +102,5 @@ pub use rules::{
     DenyNestedSubagentPolicy, PolicyAction, PolicyConfig, PolicyRule, ReadOnlySubagentPolicy,
     RulePolicy,
 };
-pub use scoped_approval::suggest_session_approval_scope;
+pub use scoped_approval::{compute_approval_options, suggest_session_approval_scope};
 pub use shell_policy::ShellPrefixPolicy;

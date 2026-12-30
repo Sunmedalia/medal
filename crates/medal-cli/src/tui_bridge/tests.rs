@@ -386,6 +386,7 @@ fn adjacent_delta_merging_preserves_turn_approval_and_lifecycle_boundaries() {
         input: serde_json::json!({}),
         capability: CapabilityKind::ProcessExec,
         reason: "ask".into(),
+        options: medal_protocol::ApprovalOptions::default(),
     };
     let done = AgentEvent::TurnCompleted {
         turn_id,

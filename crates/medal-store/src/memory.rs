@@ -1,18 +1,42 @@
 //! 基于内存 `BTreeMap` 的轻量级 [`SessionStore`] 实现（适用于单测与隔离的子代理）。
 
-use std::collections::BTreeMap;
+use std::any::Any;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use medal_core::{SessionStore, StoreError};
+use medal_core::{SessionStore, SessionWriteGuard, SessionWriteLock, StoreError};
 use medal_protocol::{SessionEntry, SessionId, SessionMeta};
 use tokio::sync::RwLock;
 
 use crate::{build_session_meta, sort_sessions_desc};
 
+#[derive(Debug)]
+struct MemorySessionWriteGuard {
+    session_id: SessionId,
+    active_locks: Arc<Mutex<HashSet<SessionId>>>,
+}
+
+impl Drop for MemorySessionWriteGuard {
+    fn drop(&mut self) {
+        self.active_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.session_id);
+    }
+}
+
+impl SessionWriteGuard for MemorySessionWriteGuard {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
 /// 线程安全的内存会话存储后端。
 #[derive(Debug, Default)]
 pub struct MemorySessionStore {
     sessions: RwLock<BTreeMap<SessionId, Vec<SessionEntry>>>,
+    active_locks: Arc<Mutex<HashSet<SessionId>>>,
 }
 
 impl MemorySessionStore {
@@ -20,14 +44,75 @@ impl MemorySessionStore {
     pub fn new() -> Self {
         Self {
             sessions: RwLock::new(BTreeMap::new()),
+            active_locks: Arc::new(Mutex::new(HashSet::new())),
         }
+    }
+
+    fn is_locked(&self, session_id: &SessionId) -> bool {
+        self.active_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(session_id)
+    }
+
+    fn lock_belongs_to_self(&self, lock: &SessionWriteLock) -> bool {
+        lock.downcast_guard::<MemorySessionWriteGuard>()
+            .is_some_and(|guard| Arc::ptr_eq(&guard.active_locks, &self.active_locks))
     }
 }
 
 #[async_trait]
 impl SessionStore for MemorySessionStore {
-    async fn append(&self, session_id: &SessionId, entry: &SessionEntry) -> Result<(), StoreError> {
+    async fn acquire_write_lock(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<SessionWriteLock, StoreError> {
+        let mut active = self
+            .active_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !active.insert(*session_id) {
+            return Err(StoreError::SessionBusy {
+                session_id: *session_id,
+            });
+        }
+        drop(active);
+        Ok(SessionWriteLock::new(
+            *session_id,
+            Box::new(MemorySessionWriteGuard {
+                session_id: *session_id,
+                active_locks: Arc::clone(&self.active_locks),
+            }),
+        ))
+    }
+
+    async fn append_locked(
+        &self,
+        lock: &SessionWriteLock,
+        entry: &SessionEntry,
+    ) -> Result<(), StoreError> {
+        let session_id = lock.session_id();
+        if !self.lock_belongs_to_self(lock) {
+            return self.append(&session_id, entry).await;
+        }
         let mut guard = self.sessions.write().await;
+        if entry.parent_id.is_some() && !guard.contains_key(&session_id) {
+            return Err(StoreError::SessionNotFound(session_id));
+        }
+        guard.entry(session_id).or_default().push(entry.clone());
+        Ok(())
+    }
+
+    async fn append(&self, session_id: &SessionId, entry: &SessionEntry) -> Result<(), StoreError> {
+        if self.is_locked(session_id) {
+            return Err(StoreError::SessionBusy {
+                session_id: *session_id,
+            });
+        }
+        let mut guard = self.sessions.write().await;
+        if entry.parent_id.is_some() && !guard.contains_key(session_id) {
+            return Err(StoreError::SessionNotFound(*session_id));
+        }
         guard.entry(*session_id).or_default().push(entry.clone());
         Ok(())
     }
@@ -49,6 +134,15 @@ impl SessionStore for MemorySessionStore {
         // 按最近活跃时间倒序返回，方便前端展示最近会话
         sort_sessions_desc(&mut metas);
         Ok(metas)
+    }
+
+    async fn delete_session(&self, session_id: &SessionId) -> Result<(), StoreError> {
+        let _lock = self.acquire_write_lock(session_id).await?;
+        let mut guard = self.sessions.write().await;
+        guard
+            .remove(session_id)
+            .map(|_| ())
+            .ok_or(StoreError::SessionNotFound(*session_id))
     }
 }
 

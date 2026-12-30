@@ -10,6 +10,7 @@ use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 
+use medal_app::sessions::resume::PreparedResume;
 use medal_core::{
     AgentRuntime, CompactionStrategy, ExecutionSandbox, HeuristicTokenEstimator, ModelProvider,
     PolicyEngine, RuntimeConfig, RuntimeDeps, SessionHandle, SessionStore, TokenEstimator,
@@ -193,7 +194,45 @@ pub async fn spawn_wired_session_with_options(
             "--fork requires --resume <session_id>".to_owned(),
         ));
     }
+    let start = match resume {
+        Some(session_id) => SessionStartMode::ResumeId { session_id, fork },
+        None => SessionStartMode::New,
+    };
+    spawn_wired_session_inner(cfg, provider, start, opts).await
+}
 
+/// 在单次读盘/回放产出的 [`PreparedResume`] 上直接装配并启动运行时，避免重复读取与回放 JSONL。
+pub async fn spawn_wired_session_prepared(
+    cfg: &ResolvedConfig,
+    provider: Arc<dyn ModelProvider>,
+    prepared: PreparedResume,
+    opts: &SessionWiringOptions,
+) -> Result<WiredSession, CliError> {
+    spawn_wired_session_inner(
+        cfg,
+        provider,
+        SessionStartMode::Prepared(Box::new(prepared)),
+        opts,
+    )
+    .await
+}
+
+enum SessionStartMode {
+    New,
+    ResumeId {
+        session_id: SessionId,
+        fork: Option<EntryId>,
+    },
+    Prepared(Box<PreparedResume>),
+}
+
+async fn spawn_wired_session_inner(
+    cfg: &ResolvedConfig,
+    provider: Arc<dyn ModelProvider>,
+    start: SessionStartMode,
+    opts: &SessionWiringOptions,
+) -> Result<WiredSession, CliError> {
+    let is_resume = !matches!(start, SessionStartMode::New);
     let RuntimeBundle {
         mut runtime_cfg,
         deps,
@@ -203,13 +242,7 @@ pub async fn spawn_wired_session_with_options(
         todo_store,
         shared_http_client,
     } = build_runtime_bundle(cfg, provider, opts).await?;
-    if resume.is_none() {
-        // 新建会话启动时的 `--model` / `--effort` / `--mode` 仅代表初始值，不应锁死会话内后续 `/rewind`；
-        // `read_only_locked` 与 `restore_bypass_modes_on_fork` 仍始终受安全策略强制约束。
-        runtime_cfg.restore_mode_on_fork = cfg.resume.restore_mode;
-        runtime_cfg.lock_model_on_fork = !cfg.resume.restore_model;
-        runtime_cfg.lock_thinking_on_fork = !cfg.resume.restore_effort;
-    } else {
+    if is_resume {
         match cfg.resume_prompt {
             ResumePrompt::Saved => {}
             ResumePrompt::Replace => {
@@ -222,11 +255,34 @@ pub async fn spawn_wired_session_with_options(
                     .clone_from(&cfg.append_system_prompt);
             }
         }
+    } else {
+        // 新建会话启动时的 `--model` / `--effort` / `--mode` 仅代表初始值，不应锁死会话内后续 `/rewind`；
+        // `read_only_locked` 与 `restore_bypass_modes_on_fork` 仍始终受安全策略强制约束。
+        runtime_cfg.restore_mode_on_fork = cfg.resume.restore_mode;
+        runtime_cfg.lock_model_on_fork = !cfg.resume.restore_model;
+        runtime_cfg.lock_thinking_on_fork = !cfg.resume.restore_effort;
     }
 
-    let (handle, mut events) = match resume {
-        Some(sid) => AgentRuntime::resume(sid, runtime_cfg, deps).await?,
-        None => AgentRuntime::spawn_new(runtime_cfg, deps).await?,
+    let (fork, prehydrated_todos, (handle, mut events)) = match start {
+        SessionStartMode::New => (
+            None,
+            None,
+            AgentRuntime::spawn_new(runtime_cfg, deps).await?,
+        ),
+        SessionStartMode::ResumeId { session_id, fork } => (
+            fork,
+            None,
+            AgentRuntime::resume(session_id, runtime_cfg, deps).await?,
+        ),
+        SessionStartMode::Prepared(prepared) => {
+            let PreparedResume {
+                session,
+                fork_entry,
+                settings,
+            } = *prepared;
+            let spawned = AgentRuntime::resume_prepared(session, runtime_cfg, deps).await?;
+            (fork_entry, Some(settings.todos), spawned)
+        }
     };
 
     let session_id = handle.session_id();
@@ -245,7 +301,9 @@ pub async fn spawn_wired_session_with_options(
         head_entry_id = apply_initial_fork(&handle, session_id, target_entry).await?;
     }
 
-    if resume.is_some() {
+    if let Some(todos) = prehydrated_todos {
+        todo_store.set(todos);
+    } else if is_resume {
         match handle.status().await {
             Ok(snap) => {
                 todo_store.set(snap.todos);

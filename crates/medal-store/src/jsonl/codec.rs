@@ -312,6 +312,7 @@ pub(super) fn append_entry_blocking(
     path: &Path,
     session_id: &SessionId,
     payload_bytes: &[u8],
+    require_existing: bool,
     recover_truncated_tail: bool,
     #[cfg(test)] parse_count: &AtomicUsize,
 ) -> Result<AppendOutcome, StoreError> {
@@ -322,28 +323,42 @@ pub(super) fn append_entry_blocking(
         ),
     })?;
 
-    let (file, created_new) = match OpenOptions::new()
-        .create_new(true)
-        .read(true)
-        .append(true)
-        .open(path)
-    {
-        Ok(file) => (file, true),
-        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-            let file = OpenOptions::new()
-                .create(true)
-                .read(true)
-                .append(true)
-                .open(path)
-                .map_err(|open_err| StoreError::Io {
-                    message: format!("failed to open '{}': {open_err}", path.display()),
-                })?;
-            (file, false)
+    let (file, created_new) = if require_existing {
+        match OpenOptions::new().read(true).append(true).open(path) {
+            Ok(file) => (file, false),
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return Err(StoreError::SessionNotFound(*session_id));
+            }
+            Err(err) => {
+                return Err(StoreError::Io {
+                    message: format!("failed to open '{}': {err}", path.display()),
+                });
+            }
         }
-        Err(err) => {
-            return Err(StoreError::Io {
-                message: format!("failed to open '{}': {err}", path.display()),
-            });
+    } else {
+        match OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .append(true)
+            .open(path)
+        {
+            Ok(file) => (file, true),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                let file = OpenOptions::new()
+                    .create(true)
+                    .read(true)
+                    .append(true)
+                    .open(path)
+                    .map_err(|open_err| StoreError::Io {
+                        message: format!("failed to open '{}': {open_err}", path.display()),
+                    })?;
+                (file, false)
+            }
+            Err(err) => {
+                return Err(StoreError::Io {
+                    message: format!("failed to open '{}': {err}", path.display()),
+                });
+            }
         }
     };
 
@@ -358,6 +373,9 @@ pub(super) fn append_entry_blocking(
                 message: format!("failed to stat '{}': {err}", path.display()),
             })?;
             let was_empty = prev_meta.len() == 0;
+            if require_existing && was_empty {
+                return Err(StoreError::SessionNotFound(*session_id));
+            }
             let prev_stamp = if was_empty {
                 None
             } else {

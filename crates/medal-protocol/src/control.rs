@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::id::{EntryId, SessionId, ToolCallId, TurnId};
 use crate::message::{ContentBlock, StopReason, TokenUsage};
-use crate::policy::{ApprovalDecision, PolicyMode};
+use crate::policy::{ApprovalDecision, ApprovalOptions, PolicyMode};
 use crate::session::TodoItem;
 use crate::thinking::ThinkingConfig;
 use crate::tool::CapabilityKind;
@@ -204,6 +204,9 @@ pub enum AgentEvent {
         capability: CapabilityKind,
         /// 需要人工确认的原因说明。
         reason: String,
+        /// 由执行内核统一计算出的可用审批选项与会话授权范围。
+        #[serde(default)]
+        options: ApprovalOptions,
     },
     /// `ask_user` 工具向人类用户发起澄清提问，等待上层通过 [`Command::AnswerUserQuestion`] 回复。
     UserQuestionRequested {
@@ -382,18 +385,6 @@ mod tests {
         let decoded_cmd: Command = serde_json::from_str(&cmd_json).unwrap();
         assert_eq!(cmd, decoded_cmd);
 
-        let evt = AgentEvent::ApprovalRequested {
-            turn_id: TurnId::new(),
-            call_id: ToolCallId::new("call_1").unwrap(),
-            tool_name: "shell_exec".to_owned(),
-            input: json!({ "command": "cargo test" }),
-            capability: CapabilityKind::ProcessExec,
-            reason: "Process execution requires approval".to_owned(),
-        };
-        let evt_json = serde_json::to_string(&evt).unwrap();
-        let decoded_evt: AgentEvent = serde_json::from_str(&evt_json).unwrap();
-        assert_eq!(evt, decoded_evt);
-
         let mode_cmd = Command::SetPolicyMode {
             mode: PolicyMode::BypassApprovals,
         };
@@ -532,5 +523,36 @@ mod tests {
         let decoded_todo: AgentEvent =
             serde_json::from_str(&serde_json::to_string(&todo_evt).unwrap()).unwrap();
         assert_eq!(todo_evt, decoded_todo);
+    }
+
+    #[test]
+    fn legacy_approval_requested_defaults_options() {
+        let evt = AgentEvent::ApprovalRequested {
+            turn_id: TurnId::new(),
+            call_id: ToolCallId::new("call_1").unwrap(),
+            tool_name: "shell_exec".to_owned(),
+            input: json!({ "command": "cargo test" }),
+            capability: CapabilityKind::ProcessExec,
+            reason: "Process execution requires approval".to_owned(),
+            options: ApprovalOptions {
+                session_decision: Some(ApprovalDecision::ApprovePatternForSession {
+                    pattern: "cargo test *".to_owned(),
+                }),
+                session_scope: Some("cargo test *".to_owned()),
+                allow_auto_edit: true,
+            },
+        };
+        let evt_json = serde_json::to_string(&evt).unwrap();
+        let decoded_evt: AgentEvent = serde_json::from_str(&evt_json).unwrap();
+        assert_eq!(evt, decoded_evt);
+
+        let legacy_approval: AgentEvent = serde_json::from_str(
+            r#"{"event":"approval_requested","turn_id":"01900000-0000-7000-8000-000000000001","call_id":"c1","tool_name":"write_file","input":{},"capability":"fs_write","reason":"confirm"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            legacy_approval,
+            AgentEvent::ApprovalRequested { options, .. } if options == ApprovalOptions::default()
+        ));
     }
 }

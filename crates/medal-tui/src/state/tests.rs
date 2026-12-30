@@ -145,6 +145,7 @@ fn keybindings_steer_followup_approval_and_fullscreen_viewer_work_end_to_end() {
             }),
             capability: CapabilityKind::FsWrite,
             reason: "write requires confirmation".to_owned(),
+            options: medal_protocol::ApprovalOptions::default(),
         },
         100,
     );
@@ -257,6 +258,7 @@ fn overlays_clear_on_ctrl_c_and_turn_completion_and_failure_clears_queue() {
             input: json!({"command": "ls"}),
             capability: CapabilityKind::ProcessExec,
             reason: "confirm".to_owned(),
+            options: medal_protocol::ApprovalOptions::default(),
         },
         100,
     );
@@ -281,6 +283,7 @@ fn overlays_clear_on_ctrl_c_and_turn_completion_and_failure_clears_queue() {
             input: json!({"command": "pwd"}),
             capability: CapabilityKind::ProcessExec,
             reason: "confirm".to_owned(),
+            options: medal_protocol::ApprovalOptions::default(),
         },
         100,
     );
@@ -384,6 +387,7 @@ fn shell_approval_pages_show_command_tail_and_reset_for_next_request() {
                 input,
                 capability: CapabilityKind::ProcessExec,
                 reason: "confirm".to_owned(),
+                options: medal_protocol::ApprovalOptions::default(),
             },
             32,
         );
@@ -437,6 +441,7 @@ fn edit_and_reason_paging_and_zero_preview_height_work() {
             }),
             capability: CapabilityKind::FsWrite,
             reason: "write".to_owned(),
+            options: medal_protocol::ApprovalOptions::default(),
         },
         44,
     );
@@ -509,6 +514,7 @@ fn bidi_shell_escape_and_fallback_tool_paging_work() {
             }),
             capability: CapabilityKind::ProcessExec,
             reason: "confirm".to_owned(),
+            options: medal_protocol::ApprovalOptions::default(),
         },
         60,
     );
@@ -534,6 +540,7 @@ fn bidi_shell_escape_and_fallback_tool_paging_work() {
             }),
             capability: CapabilityKind::FsWrite,
             reason: "write".to_owned(),
+            options: medal_protocol::ApprovalOptions::default(),
         },
         44,
     );
@@ -573,6 +580,7 @@ fn approval_ignores_ctrl_letter_shortcuts_and_ctrl_o_stays_inline() {
             input: json!({"command": "ls"}),
             capability: CapabilityKind::ProcessExec,
             reason: "confirm".to_owned(),
+            options: medal_protocol::ApprovalOptions::default(),
         },
         100,
     );
@@ -1242,6 +1250,7 @@ fn quick_select_fullscreen_mouse_ctrl_o_and_approval_preserve_mode() {
             input: json!({"command": "ls"}),
             capability: CapabilityKind::ProcessExec,
             reason: "confirm".to_owned(),
+            options: medal_protocol::ApprovalOptions::default(),
         },
         80,
     );
@@ -1392,6 +1401,7 @@ fn approval_interrupting_overlay_arms_hotkeys_after_grace_ticks() {
             input: json!({"command": "echo hi"}),
             capability: CapabilityKind::ProcessExec,
             reason: "confirm".to_owned(),
+            options: medal_protocol::ApprovalOptions::default(),
         },
         80,
     );
@@ -1608,12 +1618,14 @@ fn shell_approval_uses_scoped_pattern_and_blocks_session_for_compound_commands()
     let mut st = test_state();
     let tid = TurnId::new();
     let simple_id = ToolCallId::new("call_simple_shell").unwrap();
+    let simple_input = json!({"command": "pytest -q tests/"});
     st.apply_agent_event(
         AgentEvent::ApprovalRequested {
             turn_id: tid,
             call_id: simple_id.clone(),
             tool_name: "shell_exec".to_owned(),
-            input: json!({"command": "pytest -q tests/"}),
+            options: medal_core::compute_approval_options("shell_exec", &simple_input, false),
+            input: simple_input,
             capability: CapabilityKind::ProcessExec,
             reason: "run tests".to_owned(),
         },
@@ -1636,12 +1648,14 @@ fn shell_approval_uses_scoped_pattern_and_blocks_session_for_compound_commands()
     );
 
     let compound_id = ToolCallId::new("call_compound_shell").unwrap();
+    let compound_input = json!({"command": "pytest && echo done"});
     st.apply_agent_event(
         AgentEvent::ApprovalRequested {
             turn_id: tid,
             call_id: compound_id,
             tool_name: "shell_exec".to_owned(),
-            input: json!({"command": "pytest && echo done"}),
+            options: medal_core::compute_approval_options("shell_exec", &compound_input, false),
+            input: compound_input,
             capability: CapabilityKind::ProcessExec,
             reason: "compound".to_owned(),
         },
@@ -1654,6 +1668,55 @@ fn shell_approval_uses_scoped_pattern_and_blocks_session_for_compound_commands()
     );
     assert_eq!(blocked, [] as [TuiAction; 0]);
     assert!(matches!(st.overlay, Some(ActiveOverlay::Approval(_))));
+
+    // TUI 严格服从 Core 计算的 ApprovalOptions（即使是非 Shell 工具且未设置本地 read_only）
+    let mut st2 = test_state();
+    let custom_id = ToolCallId::new("call_core_opts").unwrap();
+    st2.apply_agent_event(
+        AgentEvent::ApprovalRequested {
+            turn_id: tid,
+            call_id: custom_id.clone(),
+            tool_name: "write_file".to_owned(),
+            input: json!({"path": "a.txt", "content": "hi"}),
+            capability: CapabilityKind::FsWrite,
+            reason: "locked by core".to_owned(),
+            options: medal_protocol::ApprovalOptions {
+                session_decision: None,
+                session_scope: None,
+                allow_auto_edit: false,
+            },
+        },
+        100,
+    );
+    assert_eq!(
+        st2.handle_key(
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+            100,
+            24
+        ),
+        [] as [TuiAction; 0]
+    );
+    assert_eq!(
+        st2.handle_key(
+            KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+            100,
+            24
+        ),
+        [] as [TuiAction; 0]
+    );
+    let once = st2.handle_key(
+        KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+        100,
+        24,
+    );
+    assert_eq!(
+        once,
+        vec![TuiAction::ApprovalResponse {
+            call_id: custom_id,
+            decision: ApprovalDecision::ApproveOnce,
+            switch_to_auto_edit: false,
+        }]
+    );
 }
 
 #[test]
@@ -1757,6 +1820,7 @@ fn approval_mouse_click_and_scroll_dispatch_decision_cleanly() {
             input: json!({"command": "echo line1\necho line2\necho line3"}),
             capability: CapabilityKind::ProcessExec,
             reason: "confirm".to_owned(),
+            options: medal_protocol::ApprovalOptions::default(),
         },
         80,
     );
@@ -1858,6 +1922,7 @@ fn denied_or_blocked_tool_clears_streaming_call_and_preserves_markdown_order() {
             input: json!({"command": "rm -rf tmp"}),
             capability: CapabilityKind::ProcessExec,
             reason: "confirm".to_owned(),
+            options: medal_protocol::ApprovalOptions::default(),
         },
         80,
     );

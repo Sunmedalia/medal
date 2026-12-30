@@ -93,6 +93,9 @@ pub(super) enum ActorMessage {
     ActiveBranch {
         reply: oneshot::Sender<Result<Vec<SessionEntry>, CoreError>>,
     },
+    Shutdown {
+        reply: oneshot::Sender<()>,
+    },
 }
 
 impl fmt::Debug for SessionHandle {
@@ -385,8 +388,16 @@ impl SessionHandle {
         self.send(Command::Fork { from_entry_id }).await
     }
 
-    /// 优雅关闭会话运行时。
+    /// 优雅关闭会话运行时，等待后台任务退出并释放会话级独占写入锁后返回。
     pub async fn shutdown(&self) -> Result<(), CoreError> {
-        self.send(Command::Shutdown).await
+        let (reply, done) = oneshot::channel();
+        self.cmd_tx
+            .send(ActorMessage::Shutdown { reply })
+            .await
+            .map_err(|_| CoreError::Config {
+                message: "session runtime channel is closed".to_owned(),
+            })?;
+        let _ = done.await;
+        Ok(())
     }
 }

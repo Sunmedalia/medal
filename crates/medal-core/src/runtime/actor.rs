@@ -15,7 +15,7 @@ use crate::context::ContextProjector;
 use crate::error::CoreError;
 use crate::pipeline::ApprovalBroker;
 use crate::policy::PolicyEngine;
-use crate::ports::{Hook, UserQuestionBroker};
+use crate::ports::{Hook, SessionWriteLock, UserQuestionBroker};
 use crate::state::SessionState;
 
 use super::compaction_plan::{CompactionMode, effective_projection_for_mode, map_error_code};
@@ -82,6 +82,7 @@ pub(super) struct SessionActor {
 impl SessionActor {
     pub(super) fn new(
         state: SessionState,
+        write_lock: SessionWriteLock,
         config: RuntimeConfig,
         deps: RuntimeDeps,
         initial_thinking: ThinkingConfig,
@@ -95,7 +96,7 @@ impl SessionActor {
         } else {
             None
         };
-        let journal = SessionJournal::new(state, Arc::clone(&deps.store));
+        let journal = SessionJournal::new(state, Arc::clone(&deps.store), write_lock);
         let initial_policy_mode = deps.policy.mode();
         let policy = Arc::new(RwLock::new(deps.policy.clone()));
         let (policy_revision_tx, _policy_revision_rx) = watch::channel(0_u64);
@@ -147,12 +148,19 @@ impl SessionActor {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(super) async fn run(mut self) {
         let mut cancellation = None;
+        let mut shutdown_reply = None;
         loop {
             tokio::select! {
                 maybe_msg = self.cmd_rx.recv() => {
                     match maybe_msg {
+                        Some(ActorMessage::Shutdown { reply }) => {
+                            self.shutdown_active_task().await;
+                            shutdown_reply = Some(reply);
+                            break;
+                        }
                         Some(ActorMessage::Command(Command::Shutdown)) | None => {
                             self.shutdown_active_task().await;
                             break;
@@ -244,6 +252,11 @@ impl SessionActor {
                 }
             }
         }
+        // 在回复 shutdown 确认前先彻底释放 Actor 与 SessionJournal，保证会话写锁已归还。
+        drop(self);
+        if let Some(reply) = shutdown_reply {
+            let _ = reply.send(());
+        }
     }
 
     async fn finish_turn(
@@ -264,7 +277,7 @@ impl SessionActor {
                 (TokenUsage::default(), StopReason::Failed)
             }
         };
-        self.flush_deferred_config_entries().await;
+        self.flush_deferred_config_entries(false).await;
         let _ = self
             .event_tx
             .send(AgentEvent::TurnCompleted {
@@ -489,7 +502,7 @@ impl SessionActor {
         *self.usage_anchor_after.write().await = head;
     }
 
-    async fn flush_deferred_config_entries(&mut self) {
+    async fn flush_deferred_config_entries(&mut self, non_blocking_events: bool) {
         if let Some((previous, current)) = self.pending_policy_mode.take()
             && previous != current
             && let Err(err) = self
@@ -497,11 +510,12 @@ impl SessionActor {
                 .append_payload(EntryPayload::PolicyModeChanged { previous, current })
                 .await
         {
-            self.emit_error(
+            self.emit_error_mode(
                 None,
                 ErrorCode::Store,
                 format!("failed to persist deferred policy mode change: {err}"),
                 true,
+                non_blocking_events,
             )
             .await;
         }
@@ -511,11 +525,12 @@ impl SessionActor {
                 .append_payload(EntryPayload::ThinkingChanged { thinking })
                 .await
         {
-            self.emit_error(
+            self.emit_error_mode(
                 None,
                 ErrorCode::Store,
                 format!("failed to persist deferred thinking config change: {err}"),
                 true,
+                non_blocking_events,
             )
             .await;
         }
@@ -528,17 +543,20 @@ impl SessionActor {
                 .await
             {
                 Ok(_) => {
-                    let _ = self
-                        .event_tx
-                        .send(AgentEvent::SessionRenamed { title })
-                        .await;
+                    let evt = AgentEvent::SessionRenamed { title };
+                    if non_blocking_events {
+                        let _ = self.event_tx.try_send(evt);
+                    } else {
+                        let _ = self.event_tx.send(evt).await;
+                    }
                 }
                 Err(err) => {
-                    self.emit_error(
+                    self.emit_error_mode(
                         None,
                         ErrorCode::Store,
                         format!("failed to persist deferred session title: {err}"),
                         true,
+                        non_blocking_events,
                     )
                     .await;
                 }
@@ -840,25 +858,24 @@ impl SessionActor {
                     let (usage, stop_reason) = match turn.handle.await {
                         Ok(outcome) => outcome,
                         Err(err) => {
-                            self.emit_error(
+                            self.emit_error_mode(
                                 Some(turn.turn_id),
                                 ErrorCode::Internal,
                                 format!("turn task panicked or aborted: {err}"),
+                                true,
                                 true,
                             )
                             .await;
                             (TokenUsage::default(), StopReason::Failed)
                         }
                     };
-                    self.flush_deferred_config_entries().await;
-                    let _ = self
-                        .event_tx
-                        .send(AgentEvent::TurnCompleted {
-                            turn_id: turn.turn_id,
-                            usage,
-                            stop_reason,
-                        })
-                        .await;
+                    self.flush_deferred_config_entries(true).await;
+                    // 停机路径禁止阻塞在未排空的事件通道上，避免调用方持有 event_rx 等待 shutdown 时死锁。
+                    let _ = self.event_tx.try_send(AgentEvent::TurnCompleted {
+                        turn_id: turn.turn_id,
+                        usage,
+                        stop_reason,
+                    });
                 }
                 ActiveTask::Compaction(mut comp) => {
                     comp.token.cancel();
@@ -878,14 +895,28 @@ impl SessionActor {
         message: String,
         recoverable: bool,
     ) {
-        let _ = self
-            .event_tx
-            .send(AgentEvent::Error {
-                turn_id,
-                code,
-                message,
-                recoverable,
-            })
+        self.emit_error_mode(turn_id, code, message, recoverable, false)
             .await;
+    }
+
+    async fn emit_error_mode(
+        &self,
+        turn_id: Option<TurnId>,
+        code: ErrorCode,
+        message: String,
+        recoverable: bool,
+        non_blocking: bool,
+    ) {
+        let evt = AgentEvent::Error {
+            turn_id,
+            code,
+            message,
+            recoverable,
+        };
+        if non_blocking {
+            let _ = self.event_tx.try_send(evt);
+        } else {
+            let _ = self.event_tx.send(evt).await;
+        }
     }
 }
