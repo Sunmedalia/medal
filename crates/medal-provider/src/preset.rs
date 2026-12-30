@@ -255,9 +255,15 @@ pub fn build_provider_from_preset_with_options(
                     .ok_or_else(|| CoreError::Config {
                         message: format!("preset '{}' requires a Gemini API key", preset.id),
                     })?;
-            let mut cfg = GeminiConfig::new(key).with_base_url(base_url);
+            let mut cfg = GeminiConfig::new(key)
+                .with_base_url(base_url)
+                .with_http_config(&options.http);
             cfg.capabilities = preset.capabilities.clone();
-            Ok(Arc::new(GeminiProvider::new(cfg)?))
+            let provider = match options.shared_client {
+                Some(client) => GeminiProvider::with_client(cfg, client)?,
+                None => GeminiProvider::new(cfg)?,
+            };
+            Ok(Arc::new(provider))
         }
         WireProtocol::AwsBedrock => {
             let region = std::env::var("AWS_REGION")

@@ -1169,7 +1169,7 @@ mod tests {
                 .final_prompt
                 .contains("<file path=\"src/main.rs\">")
         );
-        assert!(expanded.warnings.is_empty());
+        assert_eq!(expanded.warnings, Vec::<String>::new());
 
         // Inclusive 1-based line range (@path:2-4) and single line (@path:5)
         let range_prompt = "检查 `@src/lib.rs:2-4`，并核对@src/lib.rs:5。";
@@ -1194,7 +1194,7 @@ mod tests {
 
         // Out of bounds range warns cleanly
         let oob = expand_at_mentions("看 @src/lib.rs:100-120", &ws);
-        assert!(oob.attachments.is_empty());
+        assert_eq!(oob.attachments.len(), 0);
         assert!(oob.warnings.iter().any(|w| w.contains("out of bounds")));
     }
 

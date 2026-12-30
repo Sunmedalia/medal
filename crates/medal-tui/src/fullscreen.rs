@@ -1,8 +1,9 @@
 //! 交互式全屏工作区（`/fullscreen`）：按条目增量缓存可滚动对话区、原地点击展开、拖拽/双三击选区复制与统一底部停靠区。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+use medal_protocol::ToolCallId;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Modifier;
@@ -15,16 +16,18 @@ use crate::state::{ScreenMode, TuiState};
 use crate::status_bar::{StatusBarView, desired_status_bar_height, render_status_bar};
 use crate::theme::ThemePalette;
 use crate::transcript::{
-    TranscriptEntry, TranscriptLog, render_entry_compact_with_meta,
-    render_entry_inspector_with_meta,
+    EntryClickAction, ExpandConfig, InlineHitZone, ToolExpandLevel, TranscriptEntry, TranscriptLog,
+    render_entry_progressive,
 };
 use crate::widgets::{
     has_active_todos, push_streaming_thinking_lines, push_streaming_tool_call_lines,
-    push_streaming_tools_lines, render_active_area, render_status_strip, render_todo_strip,
+    push_streaming_tools_lines_with_owners, render_active_area, render_status_strip,
+    render_todo_strip,
 };
 use crate::wrap::{
-    VisualLineMeta, display_width, grapheme_display_width, rewrap_visual_line_with_meta,
-    truncate_line_to_width, truncate_str_to_width, wrap_line_with_meta,
+    VisualLineMeta, display_width, grapheme_display_width, rewrap_visual_line_with_hit_zones,
+    rewrap_visual_line_with_meta, truncate_line_to_width, truncate_str_to_width,
+    wrap_line_with_meta,
 };
 
 const DOUBLE_CLICK_MS: u64 = 450;
@@ -71,6 +74,15 @@ pub enum FullscreenMouseOutcome {
     ToggleLiveThinking,
     /// 完成了文本选中并提取出待写入剪贴板的干净文本。
     Copied(String),
+    /// 点击了内联 `[Copy cmd]` / `[Copy output]` 胶囊，携带待复制文本与明确提示文案。
+    CopiedWithLabel {
+        /// 待写入剪贴板的原始文本。
+        text: String,
+        /// 面向用户的回执提示语。
+        label: String,
+    },
+    /// 点击了 `[Inspect]` / `[Open Drawer]` 胶囊，需打开 Stage 2 `ToolInspector` 聚焦指定条目。
+    OpenInspector(usize),
 }
 
 /// `/fullscreen` 下键盘 `Alt+E` 展开/收起可见条目的归约结果。
@@ -88,11 +100,12 @@ pub enum FullscreenExpandOutcome {
 struct CachedFsEntry {
     entry_idx: usize,
     expandable: bool,
-    expanded: bool,
+    expand_level: ToolExpandLevel,
     start_line: usize,
     end_line: usize,
     lines: Vec<Line<'static>>,
     meta: Vec<VisualLineMeta>,
+    hit_zones: Vec<InlineHitZone>,
 }
 
 #[derive(Debug, Clone)]
@@ -103,6 +116,7 @@ struct TranscriptLineCache {
     show_live_thinking: bool,
     markdown_line_numbers: bool,
     theme_key: u64,
+    expand_config: ExpandConfig,
     entries: Vec<CachedFsEntry>,
     total_lines: usize,
 }
@@ -157,14 +171,14 @@ pub struct FullscreenState {
     pub last_total_lines: usize,
     /// 上一次对话区可视高度。
     pub last_pane_height: usize,
-    /// 在 `/fullscreen` 对话区中通过鼠标点击原地展开的条目索引集合。
-    pub expanded_entries: BTreeSet<usize>,
+    /// 在 `/fullscreen` 对话区中按条目索引记录的渐进展开层级（缺省为 `Collapsed`）。
+    pub expanded_entries: BTreeMap<usize, ToolExpandLevel>,
     /// 当前文档锚定文本选区（用于高亮显示与剪贴板复制）。
     pub selection: Option<TextSelection>,
     /// 切换到全屏时刻已经刷入 Inline Scrollback 的条目数（退出回 Inline 时增量补刷）。
     pub(crate) inline_synced_entries: usize,
-    /// 当前流式工具进度行是否展开完整输出。
-    pub live_tools_expanded: bool,
+    /// 当前处于原地命令+进度预览态的单个运行中工具 ID 集合。
+    pub expanded_live_tools: BTreeSet<ToolCallId>,
     last_pane_rect: Rect,
     line_cache: Option<TranscriptLineCache>,
     streaming_cache: IncrementalMarkdownCache,
@@ -172,6 +186,7 @@ pub struct FullscreenState {
     last_thinking_meta: Vec<VisualLineMeta>,
     last_tools_lines: Vec<Line<'static>>,
     last_tools_meta: Vec<VisualLineMeta>,
+    last_tools_row_owners: Vec<(Option<ToolCallId>, bool)>,
     press: Option<PointerPressState>,
     last_click: Option<(u64, u16, u16, u8)>,
 }
@@ -183,10 +198,10 @@ impl Default for FullscreenState {
             follow_tail: true,
             last_total_lines: 0,
             last_pane_height: 0,
-            expanded_entries: BTreeSet::new(),
+            expanded_entries: BTreeMap::new(),
             selection: None,
             inline_synced_entries: 0,
-            live_tools_expanded: false,
+            expanded_live_tools: BTreeSet::new(),
             last_pane_rect: Rect::ZERO,
             line_cache: None,
             streaming_cache: IncrementalMarkdownCache::default(),
@@ -194,6 +209,7 @@ impl Default for FullscreenState {
             last_thinking_meta: Vec::new(),
             last_tools_lines: Vec::new(),
             last_tools_meta: Vec::new(),
+            last_tools_row_owners: Vec::new(),
             press: None,
             last_click: None,
         }
@@ -248,7 +264,7 @@ impl FullscreenState {
     /// 清空已缓存的历史视觉行与选区（例如会话切换或 `/rewind` 后调用）。
     pub fn invalidate_cache(&mut self) {
         self.expanded_entries.clear();
-        self.live_tools_expanded = false;
+        self.expanded_live_tools.clear();
         self.invalidate_rendered_lines();
     }
 
@@ -260,6 +276,7 @@ impl FullscreenState {
         self.last_thinking_meta.clear();
         self.last_tools_lines.clear();
         self.last_tools_meta.clear();
+        self.last_tools_row_owners.clear();
         self.selection = None;
         self.press = None;
         self.last_click = None;
@@ -271,6 +288,7 @@ impl FullscreenState {
         self.last_thinking_meta.clear();
         self.last_tools_lines.clear();
         self.last_tools_meta.clear();
+        self.last_tools_row_owners.clear();
         let history_len = self.line_cache.as_ref().map_or(0, |c| c.total_lines);
         if let Some(sel) = self.selection {
             let (_, end) = sel.normalized();
@@ -386,12 +404,30 @@ impl FullscreenState {
         }
     }
 
-    /// 处理 `/fullscreen` 历史对话区内的鼠标事件（滚轮、拖拽选区自动滚动、双/三击选词选行、原地点击展开）。
+    /// 处理 `/fullscreen` 历史对话区内的鼠标事件（滚轮、拖拽选区自动滚动、双/三击选词选行、原地渐进点击展开）。
     pub fn handle_mouse(
         &mut self,
         mouse: MouseEvent,
         transcript: &TranscriptLog,
         theme: &ThemePalette,
+        elapsed_ms: u64,
+    ) -> FullscreenMouseOutcome {
+        self.handle_mouse_with_config(
+            mouse,
+            transcript,
+            theme,
+            &ExpandConfig::default(),
+            elapsed_ms,
+        )
+    }
+
+    /// 按指定 [`ExpandConfig`] 处理 `/fullscreen` 历史对话区内的鼠标事件。
+    pub fn handle_mouse_with_config(
+        &mut self,
+        mouse: MouseEvent,
+        transcript: &TranscriptLog,
+        theme: &ThemePalette,
+        expand_cfg: &ExpandConfig,
         elapsed_ms: u64,
     ) -> FullscreenMouseOutcome {
         match mouse.kind {
@@ -400,7 +436,7 @@ impl FullscreenState {
             MouseEventKind::Down(MouseButton::Left) => self.handle_left_down(mouse),
             MouseEventKind::Drag(MouseButton::Left) => self.handle_left_drag(mouse),
             MouseEventKind::Up(MouseButton::Left) => {
-                self.handle_left_up(mouse, transcript, theme, elapsed_ms)
+                self.handle_left_up(mouse, transcript, theme, expand_cfg, elapsed_ms)
             }
             _ => FullscreenMouseOutcome::None,
         }
@@ -507,11 +543,13 @@ impl FullscreenState {
         FullscreenMouseOutcome::Redraw
     }
 
+    #[allow(clippy::too_many_lines)]
     fn handle_left_up(
         &mut self,
         mouse: MouseEvent,
         transcript: &TranscriptLog,
         theme: &ThemePalette,
+        expand_cfg: &ExpandConfig,
         elapsed_ms: u64,
     ) -> FullscreenMouseOutcome {
         let Some(press) = self.press.take() else {
@@ -567,41 +605,164 @@ impl FullscreenState {
         let tools_start = thinking_end.saturating_add(md_len);
         let tools_end = tools_start.saturating_add(self.last_tools_lines.len());
         if pt.row >= tools_start && pt.row < tools_end {
-            self.last_click = None;
-            self.selection = None;
-            self.follow_tail = false;
-            self.live_tools_expanded = !self.live_tools_expanded;
-            return FullscreenMouseOutcome::Redraw;
+            let local_row = pt.row - tools_start;
+            if let Some((Some(call_id), is_header)) =
+                self.last_tools_row_owners.get(local_row).cloned()
+            {
+                let already_expanded = self.expanded_live_tools.contains(&call_id);
+                if already_expanded && !is_header {
+                    // 已展开运行中工具点击正文行不误收起，便于安全选中文本
+                    return FullscreenMouseOutcome::None;
+                }
+                self.last_click = None;
+                self.selection = None;
+                self.follow_tail = false;
+                if !self.expanded_live_tools.remove(&call_id) {
+                    self.expanded_live_tools.insert(call_id);
+                }
+                return FullscreenMouseOutcome::Redraw;
+            }
+            return FullscreenMouseOutcome::None;
         }
 
-        let hit = self
-            .line_cache
-            .as_ref()
-            .and_then(|c| c.entry_at_row(pt.row))
-            .map(|e| (e.entry_idx, e.expandable));
-        if let Some((entry_idx, expandable)) = hit
-            && expandable
-            && transcript
-                .entries()
-                .get(entry_idx)
-                .is_some_and(TranscriptEntry::is_expandable)
-        {
+        let hit = self.line_cache.as_ref().and_then(|c| {
+            let e = c.entry_at_row(pt.row)?;
+            let local_line = pt.row.saturating_sub(e.start_line);
+            let pill_action = e
+                .hit_zones
+                .iter()
+                .find(|hz| {
+                    hz.line_offset == local_line && pt.col >= hz.col_start && pt.col < hz.col_end
+                })
+                .map(|hz| hz.action);
+            Some((e.entry_idx, e.expandable, local_line, pill_action))
+        });
+
+        let Some((entry_idx, expandable, local_line, pill_action)) = hit else {
+            return FullscreenMouseOutcome::None;
+        };
+        let Some(entry) = transcript.entries().get(entry_idx) else {
+            return FullscreenMouseOutcome::None;
+        };
+        let cfg = expand_cfg.sanitized();
+
+        // 1. 优先响应命中的内联胶囊（Pill）
+        if let Some(action) = pill_action {
+            self.last_click = None;
+            self.selection = None;
+            return match action {
+                EntryClickAction::OpenDrawer => FullscreenMouseOutcome::OpenInspector(entry_idx),
+                EntryClickAction::PeekMoreOutput => {
+                    self.follow_tail = false;
+                    let max_limit = entry.max_peek_output_limit(&cfg);
+                    let next_limit = match self.expanded_entries.get(&entry_idx).copied() {
+                        Some(ToolExpandLevel::Peek { output_limit }) => output_limit
+                            .saturating_add(cfg.peek_output_step)
+                            .min(max_limit),
+                        _ => entry.initial_peek_output_limit(&cfg),
+                    };
+                    self.expanded_entries.insert(
+                        entry_idx,
+                        ToolExpandLevel::Peek {
+                            output_limit: next_limit,
+                        },
+                    );
+                    FullscreenMouseOutcome::Redraw
+                }
+                EntryClickAction::CopyCommand => {
+                    if let Some(cmd) = entry.raw_command_text() {
+                        let chars = cmd.chars().count();
+                        FullscreenMouseOutcome::CopiedWithLabel {
+                            text: cmd,
+                            label: format!("Copied command ({chars} chars)"),
+                        }
+                    } else {
+                        FullscreenMouseOutcome::None
+                    }
+                }
+                EntryClickAction::CopyOutput => {
+                    if let Some(out) = entry.output_copy_text() {
+                        let lines = out.lines().count().max(1);
+                        let label = if out.contains('\n') {
+                            format!("Copied output ({lines} lines)")
+                        } else {
+                            format!("Copied output ({} chars)", out.chars().count())
+                        };
+                        FullscreenMouseOutcome::CopiedWithLabel { text: out, label }
+                    } else {
+                        FullscreenMouseOutcome::None
+                    }
+                }
+                EntryClickAction::ToggleCollapse => {
+                    self.follow_tail = false;
+                    self.toggle_entry_level(entry_idx, entry, &cfg);
+                    FullscreenMouseOutcome::Redraw
+                }
+            };
+        }
+
+        // 2. 点击胶囊之外的区域：安全点击策略
+        //    - Collapsed：点击卡片任意位置 -> 进入 Peek
+        //    - Peek：点击标题行（local_line == 0）-> 折叠回 Collapsed；点击正文行 -> 不折叠（便于安全阅读/选词）
+        if expandable && entry.is_expandable() {
+            let cur_level = self
+                .expanded_entries
+                .get(&entry_idx)
+                .copied()
+                .unwrap_or(ToolExpandLevel::Collapsed);
+            let show_live = self
+                .line_cache
+                .as_ref()
+                .is_some_and(|c| c.show_live_thinking);
+            let visually_expanded = if matches!(entry, TranscriptEntry::Thinking { .. }) {
+                show_live ^ matches!(cur_level, ToolExpandLevel::Peek { .. })
+            } else {
+                matches!(cur_level, ToolExpandLevel::Peek { .. })
+            };
+
+            if visually_expanded && local_line > 0 {
+                return FullscreenMouseOutcome::None;
+            }
             self.last_click = None;
             self.selection = None;
             self.follow_tail = false;
-            if !self.expanded_entries.remove(&entry_idx) {
-                self.expanded_entries.insert(entry_idx);
-            }
+            self.toggle_entry_level(entry_idx, entry, &cfg);
             return FullscreenMouseOutcome::Redraw;
         }
         FullscreenMouseOutcome::None
     }
 
-    /// 键盘 `Alt+E` 切换当前视口内最接近底部的可展开条目（无历史可展开条目时检查实时工具/思考或最新可展开条目）。
+    fn toggle_entry_level(
+        &mut self,
+        entry_idx: usize,
+        entry: &TranscriptEntry,
+        cfg: &ExpandConfig,
+    ) {
+        if self.expanded_entries.remove(&entry_idx).is_none() {
+            self.expanded_entries.insert(
+                entry_idx,
+                ToolExpandLevel::Peek {
+                    output_limit: entry.initial_peek_output_limit(cfg),
+                },
+            );
+        }
+    }
+
+    /// 键盘 `Alt+E` 切换当前视口内最接近底部的可展开条目（使用默认 [`ExpandConfig`]）。
     pub fn toggle_visible_expandable(
         &mut self,
         transcript: &TranscriptLog,
     ) -> FullscreenExpandOutcome {
+        self.toggle_visible_expandable_with_config(transcript, &ExpandConfig::default())
+    }
+
+    /// 按指定 [`ExpandConfig`] 执行 `Alt+E` 切换当前视口内最接近底部的可展开条目或单个活跃工具。
+    pub fn toggle_visible_expandable_with_config(
+        &mut self,
+        transcript: &TranscriptLog,
+        expand_cfg: &ExpandConfig,
+    ) -> FullscreenExpandOutcome {
+        let cfg = expand_cfg.sanitized();
         let view_start = self.scroll;
         let view_end = view_start.saturating_add(self.last_pane_height.max(1));
         if let Some(cache) = &self.line_cache
@@ -619,13 +780,12 @@ impl FullscreenState {
                             .is_some_and(TranscriptEntry::is_expandable)
                 })
                 .map(|e| e.entry_idx)
+            && let Some(entry) = transcript.entries().get(entry_idx)
         {
             self.clear_selection();
             self.last_click = None;
             self.follow_tail = false;
-            if !self.expanded_entries.remove(&entry_idx) {
-                self.expanded_entries.insert(entry_idx);
-            }
+            self.toggle_entry_level(entry_idx, entry, &cfg);
             return FullscreenExpandOutcome::ToggledEntry;
         }
 
@@ -638,11 +798,21 @@ impl FullscreenState {
             .saturating_add(self.streaming_cache.tail_lines().len());
         let tools_start = thinking_end.saturating_add(md_len);
         let tools_end = tools_start.saturating_add(self.last_tools_lines.len());
-        if !self.last_tools_lines.is_empty() && tools_end > view_start && tools_start < view_end {
+        if !self.last_tools_lines.is_empty()
+            && tools_end > view_start
+            && tools_start < view_end
+            && let Some(cid) = self
+                .last_tools_row_owners
+                .iter()
+                .rev()
+                .find_map(|(owner, _)| owner.clone())
+        {
             self.clear_selection();
             self.last_click = None;
             self.follow_tail = false;
-            self.live_tools_expanded = !self.live_tools_expanded;
+            if !self.expanded_live_tools.remove(&cid) {
+                self.expanded_live_tools.insert(cid);
+            }
             return FullscreenExpandOutcome::ToggledEntry;
         }
         if !self.last_thinking_lines.is_empty()
@@ -655,20 +825,17 @@ impl FullscreenState {
             return FullscreenExpandOutcome::ToggleLiveThinking;
         }
 
-        if let Some(entry_idx) = transcript
+        if let Some((entry_idx, entry)) = transcript
             .entries()
             .iter()
             .enumerate()
             .rev()
             .find(|(_, e)| e.is_expandable())
-            .map(|(idx, _)| idx)
         {
             self.clear_selection();
             self.last_click = None;
             self.follow_tail = false;
-            if !self.expanded_entries.remove(&entry_idx) {
-                self.expanded_entries.insert(entry_idx);
-            }
+            self.toggle_entry_level(entry_idx, entry, &cfg);
             return FullscreenExpandOutcome::ToggledEntry;
         }
         FullscreenExpandOutcome::None
@@ -712,6 +879,7 @@ impl FullscreenState {
         body_w: u16,
         show_live_thinking: bool,
         markdown_line_numbers: bool,
+        expand_config: &ExpandConfig,
         theme: &ThemePalette,
     ) {
         let state_entries = transcript.entries();
@@ -723,6 +891,7 @@ impl FullscreenState {
                 && c.show_live_thinking == show_live_thinking
                 && c.markdown_line_numbers == markdown_line_numbers
                 && c.theme_key == theme_key
+                && c.expand_config == *expand_config
                 && c.entry_count <= state_entries.len()
         });
         let md_opts = MarkdownRenderOptions {
@@ -734,6 +903,7 @@ impl FullscreenState {
                     || c.width != body_w
                     || c.show_live_thinking != show_live_thinking
                     || c.markdown_line_numbers != markdown_line_numbers
+                    || c.expand_config != *expand_config
                     || state_entries.len() < c.entry_count
             });
             if structural_change {
@@ -742,14 +912,19 @@ impl FullscreenState {
             let mut entries = Vec::with_capacity(state_entries.len());
             let mut cursor = 0usize;
             for (idx, entry) in state_entries.iter().enumerate() {
-                let is_exp = self.expanded_entries.contains(&idx);
+                let level = self
+                    .expanded_entries
+                    .get(&idx)
+                    .copied()
+                    .unwrap_or(ToolExpandLevel::Collapsed);
                 let item = build_fs_entry(
                     idx,
                     entry,
                     body_w,
                     theme,
                     show_live_thinking,
-                    is_exp,
+                    level,
+                    expand_config,
                     md_opts,
                     cursor,
                 );
@@ -763,6 +938,7 @@ impl FullscreenState {
                 show_live_thinking,
                 markdown_line_numbers,
                 theme_key,
+                expand_config: expand_config.clone(),
                 entries,
                 total_lines: cursor,
             });
@@ -778,6 +954,7 @@ impl FullscreenState {
                 body_w,
                 theme,
                 show_live_thinking,
+                expand_config,
                 md_opts,
                 self.selection,
             )
@@ -797,19 +974,23 @@ impl FullscreenState {
 fn sync_cached_entries_incremental(
     cache: &mut TranscriptLineCache,
     state_entries: &[TranscriptEntry],
-    expanded: &BTreeSet<usize>,
+    expanded: &BTreeMap<usize, ToolExpandLevel>,
     body_w: u16,
     theme: &ThemePalette,
     show_live_thinking: bool,
+    expand_config: &ExpandConfig,
     md_opts: MarkdownRenderOptions,
     selection: Option<TextSelection>,
 ) -> bool {
     let old_total = cache.total_lines;
     let mut dirty_offsets = false;
     for item in &mut cache.entries {
-        let want_exp = expanded.contains(&item.entry_idx);
+        let want_level = expanded
+            .get(&item.entry_idx)
+            .copied()
+            .unwrap_or(ToolExpandLevel::Collapsed);
         if item.expandable
-            && item.expanded != want_exp
+            && item.expand_level != want_level
             && let Some(entry) = state_entries.get(item.entry_idx)
         {
             let rebuilt = build_fs_entry(
@@ -818,13 +999,15 @@ fn sync_cached_entries_incremental(
                 body_w,
                 theme,
                 show_live_thinking,
-                want_exp,
+                want_level,
+                expand_config,
                 md_opts,
                 0,
             );
-            item.expanded = want_exp;
+            item.expand_level = want_level;
             item.lines = rebuilt.lines;
             item.meta = rebuilt.meta;
+            item.hit_zones = rebuilt.hit_zones;
             dirty_offsets = true;
         }
     }
@@ -832,14 +1015,18 @@ fn sync_cached_entries_incremental(
     if appended {
         let mut cursor = cache.total_lines;
         for (idx, entry) in state_entries.iter().enumerate().skip(cache.entry_count) {
-            let is_exp = expanded.contains(&idx);
+            let level = expanded
+                .get(&idx)
+                .copied()
+                .unwrap_or(ToolExpandLevel::Collapsed);
             let item = build_fs_entry(
                 idx,
                 entry,
                 body_w,
                 theme,
                 show_live_thinking,
-                is_exp,
+                level,
+                expand_config,
                 md_opts,
                 cursor,
             );
@@ -866,40 +1053,56 @@ fn build_fs_entry(
     body_w: u16,
     theme: &ThemePalette,
     show_live_thinking: bool,
-    toggled: bool,
+    expand_level: ToolExpandLevel,
+    expand_config: &ExpandConfig,
     md_opts: MarkdownRenderOptions,
     start_line: usize,
 ) -> CachedFsEntry {
     // Thinking 条目点击作为相对 show_live_thinking 的反相切换，保证在 show_live_thinking=true 时也能点收起
-    let raw_lines = if matches!(entry, TranscriptEntry::Thinking { .. }) {
-        let effective_show = show_live_thinking ^ toggled;
-        if toggled {
-            render_entry_inspector_with_meta(entry, body_w, theme, effective_show, md_opts)
-        } else {
-            render_entry_compact_with_meta(entry, body_w, theme, effective_show, md_opts)
-        }
-    } else if toggled {
-        render_entry_inspector_with_meta(entry, body_w, theme, true, md_opts)
+    let effective_show_thinking = if matches!(entry, TranscriptEntry::Thinking { .. }) {
+        show_live_thinking ^ matches!(expand_level, ToolExpandLevel::Peek { .. })
     } else {
-        render_entry_compact_with_meta(entry, body_w, theme, show_live_thinking, md_opts)
+        show_live_thinking
     };
+    let rendered = render_entry_progressive(
+        entry,
+        body_w,
+        theme,
+        effective_show_thinking,
+        expand_level,
+        true,
+        expand_config,
+        md_opts,
+    );
     let mut lines = Vec::new();
     let mut meta = Vec::new();
-    for (raw, m) in raw_lines {
-        for (wline, wm) in rewrap_visual_line_with_meta(raw, m, body_w) {
+    let mut hit_zones = Vec::new();
+    for (logical_idx, (raw, m)) in rendered.lines.into_iter().enumerate() {
+        let base_visual_row = lines.len();
+        let line_hz: Vec<InlineHitZone> = rendered
+            .hit_zones
+            .iter()
+            .copied()
+            .filter(|hz| hz.line_offset == logical_idx)
+            .collect();
+        let (wrapped, mapped_hz) =
+            rewrap_visual_line_with_hit_zones(raw, m, body_w, base_visual_row, &line_hz);
+        for (wline, wm) in wrapped {
             lines.push(wline);
             meta.push(wm);
         }
+        hit_zones.extend(mapped_hz);
     }
     let end_line = start_line.saturating_add(lines.len());
     CachedFsEntry {
         entry_idx,
         expandable: entry.is_expandable(),
-        expanded: toggled,
+        expand_level,
         start_line,
         end_line,
         lines,
         meta,
+        hit_zones,
     }
 }
 
@@ -1022,14 +1225,18 @@ fn sync_live_streaming_caches(state: &mut TuiState, body_w: u16, md_opts: Markdo
 
     let mut tools_wrapped = Vec::new();
     let mut tools_meta = Vec::new();
+    let mut tools_owners = Vec::new();
     {
         let mut raw = Vec::new();
+        let mut raw_owners = Vec::new();
         push_streaming_tool_call_lines(state, &mut raw);
-        push_streaming_tools_lines(state, &mut raw);
-        for line in raw {
+        raw_owners.resize(raw.len(), (None, false));
+        push_streaming_tools_lines_with_owners(state, &mut raw, &mut raw_owners);
+        for (line, owner) in raw.into_iter().zip(raw_owners) {
             for (wl, wm) in wrap_line_with_meta(&line, body_w, None, None, false) {
                 tools_wrapped.push(wl);
                 tools_meta.push(wm);
+                tools_owners.push(owner.clone());
             }
         }
     }
@@ -1038,6 +1245,7 @@ fn sync_live_streaming_caches(state: &mut TuiState, body_w: u16, md_opts: Markdo
     state.fullscreen.last_thinking_meta = thinking_meta;
     state.fullscreen.last_tools_lines = tools_wrapped;
     state.fullscreen.last_tools_meta = tools_meta;
+    state.fullscreen.last_tools_row_owners = tools_owners;
     state.fullscreen.streaming_cache.sync(
         state.turn.markdown.full_markdown(),
         body_w,
@@ -1066,6 +1274,7 @@ fn render_history_pane(state: &mut TuiState, area: Rect, pane_h: u16, buf: &mut 
         body_w,
         show_live,
         line_nums,
+        &state.expand_config,
         &state.theme,
     );
 
@@ -1759,7 +1968,7 @@ mod tests {
     }
 
     #[test]
-    fn fullscreen_click_toggles_expandable_entry_without_ctrl_o() {
+    fn fullscreen_click_toggles_expandable_entry_and_ctrl_o_opens_drawer() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         use serde_json::json;
 
@@ -1771,6 +1980,9 @@ mod tests {
             input: Some(json!({"command": "echo hi --full-clicked-arg"})),
             output_preview: "line 1".to_owned(),
             full_output: Some("l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8-expanded-tail".to_owned()),
+            spill_path: None,
+            original_output_bytes: None,
+            loaded_spill_output: None,
             is_error: false,
             duration_ms: 150,
         });
@@ -1784,7 +1996,7 @@ mod tests {
             .find(|&y| buf_text(&buf, Rect::new(0, y, 80, 1)).contains("Bash(echo hi)"))
             .expect("tool row in fullscreen pane");
         assert!(send_click(&mut st, 6, tool_row, 80, 20).0);
-        assert!(st.fullscreen.expanded_entries.contains(&1));
+        assert!(st.fullscreen.expanded_entries.contains_key(&1));
 
         let mut expanded_buf = Buffer::empty(area);
         render_fullscreen_workspace(&mut st, area, &mut expanded_buf);
@@ -1792,7 +2004,7 @@ mod tests {
         assert!(after.contains("--full-clicked-arg"), "{after}");
         assert!(after.contains("l8-expanded-tail"), "{after}");
 
-        // Ctrl+O 不再打开任何 Alt-Screen 检查器，继续留在 /fullscreen
+        // Ctrl+O 打开底部停靠 Stage 2 ToolInspector 抽屉，且保持在 /fullscreen
         assert_eq!(
             st.handle_key(
                 KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
@@ -1802,6 +2014,10 @@ mod tests {
             [] as [crate::state::TuiAction; 0]
         );
         assert!(st.is_fullscreen());
+        assert!(matches!(
+            st.overlay,
+            Some(crate::popup::ActiveOverlay::ToolInspector(_))
+        ));
     }
 
     #[test]
@@ -1960,6 +2176,9 @@ mod tests {
             input: Some(json!({"command": "echo guard-expanded"})),
             output_preview: "ok".to_owned(),
             full_output: None,
+            spill_path: None,
+            original_output_bytes: None,
+            loaded_spill_output: None,
             is_error: false,
             duration_ms: 50,
         });
@@ -1999,7 +2218,7 @@ mod tests {
             [] as [crate::state::TuiAction; 0]
         );
         assert!(!st.fullscreen.has_selection());
-        assert!(!st.fullscreen.expanded_entries.contains(&2));
+        assert!(!st.fullscreen.expanded_entries.contains_key(&2));
 
         // 三击整行复制
         st.advance_clock(600);
@@ -2283,6 +2502,9 @@ mod tests {
             input: Some(json!({"command": "seq 1 10"})),
             output_preview: "ok".to_owned(),
             full_output: Some("l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8".to_owned()),
+            spill_path: None,
+            original_output_bytes: None,
+            loaded_spill_output: None,
             is_error: false,
             duration_ms: 50,
         });
@@ -2299,10 +2521,11 @@ mod tests {
             .expect("tool row");
 
         assert!(send_click(&mut st, 4, tool_row, 80, 18).0);
-        assert!(st.fullscreen.expanded_entries.contains(&1));
+        assert!(st.fullscreen.expanded_entries.contains_key(&1));
+        render_fullscreen_workspace(&mut st, area, &mut buf);
         st.advance_clock(160);
         assert!(send_click(&mut st, 4, tool_row, 80, 18).0);
-        assert!(!st.fullscreen.expanded_entries.contains(&1));
+        assert!(!st.fullscreen.expanded_entries.contains_key(&1));
         assert!(!st.fullscreen.has_selection());
 
         st.advance_clock(160);
@@ -2323,12 +2546,12 @@ mod tests {
 
         st.fullscreen.expanded_entries.clear();
         st.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::ALT), 80, 18);
-        assert!(st.fullscreen.expanded_entries.contains(&1));
+        assert!(st.fullscreen.expanded_entries.contains_key(&1));
         st.apply_tui_event(
             crate::state::TuiEvent::MarkdownLineNumbersUpdated(false),
             80,
         );
-        assert!(st.fullscreen.expanded_entries.contains(&1));
+        assert!(st.fullscreen.expanded_entries.contains_key(&1));
 
         for action_clear in [0u8, 1, 2, 3] {
             st.fullscreen.selection = Some(TextSelection {
@@ -2357,5 +2580,365 @@ mod tests {
 
     fn key(code: crossterm::event::KeyCode) -> crossterm::event::KeyEvent {
         crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE)
+    }
+
+    fn find_substring_cell(buf: &Buffer, area: Rect, needle: &str) -> Option<(u16, u16)> {
+        for y in area.y..area.y.saturating_add(area.height) {
+            let row_str: String = (area.x..area.x.saturating_add(area.width))
+                .filter_map(|x| buf.cell((x, y)).map(ratatui::buffer::Cell::symbol))
+                .collect();
+            if let Some(byte_idx) = row_str.find(needle) {
+                let col_offset = display_width(&row_str[..byte_idx]);
+                return Some((
+                    area.x
+                        .saturating_add(u16::try_from(col_offset).unwrap_or(0)),
+                    y,
+                ));
+            }
+        }
+        None
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn progressive_click_flow_peek_step_cap_safe_body_copy_and_drawer() {
+        use serde_json::json;
+
+        let mut st = fullscreen_test_state(false);
+        let raw_cmd = (1..=14)
+            .map(|i| format!("echo step_{i}"))
+            .collect::<Vec<_>>()
+            .join(" && ");
+        let long_out = (1..=160)
+            .map(|i| format!("out_line_{i:03}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let hdr =
+            crate::transcript::format_tool_header("shell_exec", Some(&json!({"command": raw_cmd})));
+        st.transcript.push(TranscriptEntry::ToolExecution {
+            call_id: "c_prog".to_owned(),
+            tool_name: "shell_exec".to_owned(),
+            header_summary: hdr,
+            input: Some(json!({"command": raw_cmd, "cwd": "crates/medal-tui"})),
+            output_preview: "out_line_001".to_owned(),
+            full_output: Some(long_out.clone()),
+            spill_path: None,
+            original_output_bytes: None,
+            loaded_spill_output: None,
+            is_error: false,
+            duration_ms: 250,
+        });
+
+        let area = Rect::new(0, 0, 100, 45);
+        let mut buf = Buffer::empty(area);
+        render_fullscreen_workspace(&mut st, area, &mut buf);
+        let stage0 = buf_text(&buf, area);
+        assert!(stage0.contains("[Peek +24]"), "{stage0}");
+        assert!(!stage0.contains("(/fs to expand)"), "{stage0}");
+
+        // 1. Click card (Collapsed -> Peek(24))
+        let (px, py) = find_substring_cell(&buf, area, "[Peek +24]").expect("peek pill");
+        assert!(send_click(&mut st, px + 1, py, 100, 45).0);
+        assert_eq!(
+            st.fullscreen.expanded_entries.get(&1).copied(),
+            Some(ToolExpandLevel::Peek { output_limit: 24 })
+        );
+
+        let mut peek_buf = Buffer::empty(area);
+        render_fullscreen_workspace(&mut st, area, &mut peek_buf);
+        let peek_text = buf_text(&peek_buf, area);
+        assert!(peek_text.contains("more cmd line(s)"), "{peek_text}");
+        assert!(peek_text.contains("out_line_024"), "{peek_text}");
+        assert!(!peek_text.contains("out_line_025"), "{peek_text}");
+        assert!(peek_text.contains("[+30 more (136 left)]"), "{peek_text}");
+
+        // 2. Clicking a body line inside Peek does NOT collapse
+        let (bx, by) = find_substring_cell(&peek_buf, area, "out_line_005").expect("body line");
+        st.advance_clock(600);
+        let (changed, acts) = send_click(&mut st, bx + 2, by, 100, 45);
+        assert!(!changed);
+        assert_eq!(acts, Vec::new());
+        assert_eq!(
+            st.fullscreen.expanded_entries.get(&1).copied(),
+            Some(ToolExpandLevel::Peek { output_limit: 24 })
+        );
+
+        // 3. Click [Copy cmd] copies the EXACT raw command (not multi-line formatted)
+        let (cx, cy) = find_substring_cell(&peek_buf, area, "[Copy cmd]").expect("copy cmd pill");
+        st.advance_clock(600);
+        let (_, copy_acts) = send_click(&mut st, cx + 2, cy, 100, 45);
+        assert_eq!(copy_acts, vec![TuiAction::CopyToClipboard(raw_cmd)]);
+        assert!(
+            st.active_copy_notice()
+                .is_some_and(|m| m.contains("Copied command"))
+        );
+
+        // 4. Click [+30 more] -> Peek(54) -> repeat until capped at 120
+        let (mx, my) = find_substring_cell(&peek_buf, area, "[+30 more").expect("more pill");
+        st.advance_clock(600);
+        assert!(send_click(&mut st, mx + 2, my, 100, 45).0);
+        assert_eq!(
+            st.fullscreen.expanded_entries.get(&1).copied(),
+            Some(ToolExpandLevel::Peek { output_limit: 54 })
+        );
+
+        // Scroll to bottom and click [+30 more] repeatedly until capped at 120
+        for expected in [84usize, 114, 120] {
+            st.fullscreen.jump_bottom();
+            let mut b = Buffer::empty(area);
+            render_fullscreen_workspace(&mut st, area, &mut b);
+            let (x, y) = find_substring_cell(&b, area, "more (").expect("step pill");
+            st.advance_clock(600);
+            assert!(send_click(&mut st, x + 2, y, 100, 45).0);
+            assert_eq!(
+                st.fullscreen.expanded_entries.get(&1).copied(),
+                Some(ToolExpandLevel::Peek {
+                    output_limit: expected
+                })
+            );
+        }
+
+        // At cap 120: shows [Open Drawer (all 160 lines)] and clicking it opens ToolInspector on entry 1
+        st.fullscreen.jump_bottom();
+        let mut cap_buf = Buffer::empty(area);
+        render_fullscreen_workspace(&mut st, area, &mut cap_buf);
+        let cap_text = buf_text(&cap_buf, area);
+        assert!(
+            cap_text.contains("[Open Drawer (all 160 lines)]"),
+            "{cap_text}"
+        );
+        let (ox, oy) =
+            find_substring_cell(&cap_buf, area, "[Open Drawer (all 160 lines)]").expect("drawer");
+        st.advance_clock(600);
+        assert!(send_click(&mut st, ox + 2, oy, 100, 45).0);
+        assert!(matches!(
+            st.overlay,
+            Some(crate::popup::ActiveOverlay::ToolInspector(ref insp)) if insp.entry_idx == 1
+        ));
+
+        // Close drawer, click [Collapse] pill -> back to Collapsed
+        st.overlay = None;
+        let (kx, ky) = find_substring_cell(&cap_buf, area, "[Collapse]").expect("collapse pill");
+        st.advance_clock(600);
+        assert!(send_click(&mut st, kx + 2, ky, 100, 45).0);
+        assert!(!st.fullscreen.expanded_entries.contains_key(&1));
+    }
+
+    #[test]
+    fn per_tool_live_peek_expands_only_clicked_running_tool() {
+        use serde_json::json;
+
+        let mut st = fullscreen_test_state(false);
+        let tid = TurnId::new();
+        let cid1 = ToolCallId::new("live_1").unwrap();
+        let cid2 = ToolCallId::new("live_2").unwrap();
+        st.apply_agent_event(AgentEvent::TurnStarted { turn_id: tid }, 100);
+        st.apply_agent_event(
+            AgentEvent::ToolStarted {
+                turn_id: tid,
+                call_id: cid1.clone(),
+                tool_name: "shell_exec".to_owned(),
+                input: Some(json!({"command": "cmd_one_a && cmd_one_b && cmd_one_c"})),
+            },
+            100,
+        );
+        st.apply_agent_event(
+            AgentEvent::ToolStarted {
+                turn_id: tid,
+                call_id: cid2.clone(),
+                tool_name: "shell_exec".to_owned(),
+                input: Some(json!({"command": "cmd_two_alpha && cmd_two_beta"})),
+            },
+            100,
+        );
+        for i in 1..=30 {
+            st.apply_agent_event(
+                AgentEvent::ToolProgress {
+                    turn_id: tid,
+                    call_id: cid1.clone(),
+                    message: format!("t1_prog_{i:02}"),
+                },
+                100,
+            );
+            st.apply_agent_event(
+                AgentEvent::ToolProgress {
+                    turn_id: tid,
+                    call_id: cid2.clone(),
+                    message: format!("t2_prog_{i:02}"),
+                },
+                100,
+            );
+        }
+
+        let area = Rect::new(0, 0, 100, 40);
+        let mut buf = Buffer::empty(area);
+        render_fullscreen_workspace(&mut st, area, &mut buf);
+        let (x1, y1) = find_substring_cell(&buf, area, "cmd_one_a").expect("tool 1 header");
+        assert!(send_click(&mut st, x1, y1, 100, 40).0);
+        assert!(st.fullscreen.expanded_live_tools.contains(&cid1));
+        assert!(!st.fullscreen.expanded_live_tools.contains(&cid2));
+
+        let mut peek_buf = Buffer::empty(area);
+        render_fullscreen_workspace(&mut st, area, &mut peek_buf);
+        let txt = buf_text(&peek_buf, area);
+        assert!(txt.contains("$ cmd_one_a &&"), "{txt}");
+        assert!(txt.contains("t1_prog_07"), "{txt}"); // 30 - 24 + 1 = 07
+        assert!(!txt.contains("t1_prog_06"), "{txt}"); // capped at 24 lines
+        assert!(!txt.contains("$ cmd_two_alpha &&"), "{txt}"); // sibling stays collapsed
+    }
+
+    #[test]
+    fn narrow_wrapped_tool_card_pills_remain_clickable_on_wrapped_visual_rows() {
+        use serde_json::json;
+
+        let mut st = fullscreen_test_state(false);
+        let raw_cmd = (1..=6)
+            .map(|i| format!("echo wrapped_arg_{i}"))
+            .collect::<Vec<_>>()
+            .join(" && ");
+        let long_out = (1..=160)
+            .map(|i| format!("row_{i:03}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let hdr =
+            crate::transcript::format_tool_header("shell_exec", Some(&json!({"command": raw_cmd})));
+        st.transcript.push(TranscriptEntry::ToolExecution {
+            call_id: "c_narrow".to_owned(),
+            tool_name: "shell_exec".to_owned(),
+            header_summary: hdr,
+            input: Some(json!({"command": raw_cmd, "cwd": "crates/medal-tui"})),
+            output_preview: "row_001".to_owned(),
+            full_output: Some(long_out),
+            spill_path: Some("/tmp/narrow-spill.log".to_owned()),
+            original_output_bytes: Some(128 * 1024),
+            loaded_spill_output: None,
+            is_error: false,
+            duration_ms: 420,
+        });
+
+        // Width 60 (body_w = 59) wraps Stage 0 spilled footer & Stage 1 footer onto 2 visual rows
+        let area = Rect::new(0, 0, 60, 45);
+        let mut s0_buf = Buffer::empty(area);
+        render_fullscreen_workspace(&mut st, area, &mut s0_buf);
+        let s0_txt = buf_text(&s0_buf, area);
+        assert!(s0_txt.contains("[Inspect]"), "{s0_txt}");
+
+        // Find the footer [Inspect] on its wrapped row (distinct from the header row)
+        let (peek_x, peek_y) = find_substring_cell(&s0_buf, area, "[Peek +24]").expect("peek pill");
+        // Verify Stage 0 footer wraps onto 2 rows at width 60 (spilled tag pushes [Inspect] onto next row)
+        let footer_inspect = (peek_y..area.height)
+            .find_map(|y| find_substring_cell(&s0_buf, Rect::new(0, y, 60, 1), "[Inspect]"))
+            .expect("footer [Inspect] pill");
+        assert!(
+            footer_inspect.1 > peek_y || footer_inspect.0 > peek_x,
+            "expected footer [Inspect] after [Peek +24]"
+        );
+
+        // Clicking [Inspect] on the wrapped row must open ToolInspector
+        assert!(send_click(&mut st, footer_inspect.0 + 1, footer_inspect.1, 60, 45).0);
+        assert!(matches!(
+            st.overlay,
+            Some(crate::popup::ActiveOverlay::ToolInspector(ref insp)) if insp.entry_idx == 1
+        ));
+        st.overlay = None;
+
+        // Now expand to Stage 1 Peek via clicking [Peek +24]
+        st.advance_clock(600);
+        assert!(send_click(&mut st, peek_x + 1, peek_y, 60, 45).0);
+        assert_eq!(
+            st.fullscreen.expanded_entries.get(&1).copied(),
+            Some(ToolExpandLevel::Peek { output_limit: 24 })
+        );
+
+        // Render Stage 1 at width 60: footer `[+30 more (136 left)] [Open Drawer] [Copy output] [Collapse]` wraps onto 2 visual rows!
+        st.fullscreen.jump_bottom();
+        let mut s1_buf = Buffer::empty(area);
+        render_fullscreen_workspace(&mut st, area, &mut s1_buf);
+        let (more_x, more_y) =
+            find_substring_cell(&s1_buf, area, "[+30 more").expect("stage1 more pill");
+        let (collapse_x, collapse_y) = (more_y..area.height)
+            .find_map(|y| find_substring_cell(&s1_buf, Rect::new(0, y, 60, 1), "[Collapse]"))
+            .expect("stage1 wrapped [Collapse] pill");
+        assert!(
+            collapse_y > more_y,
+            "expected Stage 1 footer [Collapse] to wrap onto a second visual row (more_y={more_y}, collapse_y={collapse_y}, more_x={more_x})\n{}",
+            buf_text(&s1_buf, area)
+        );
+
+        // Clicking [Collapse] on the wrapped second visual row MUST collapse the card!
+        st.advance_clock(600);
+        assert!(send_click(&mut st, collapse_x + 2, collapse_y, 60, 45).0);
+        assert!(!st.fullscreen.expanded_entries.contains_key(&1));
+    }
+
+    #[test]
+    fn command_report_expand_and_more_clicks_reveal_lines_and_clamp_step_label() {
+        let mut st = fullscreen_test_state(false);
+        let body_150 = (1..=150)
+            .map(|i| format!("report_line_{i:03}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        st.transcript.push(TranscriptEntry::CommandReport {
+            title: "Audit Report".to_owned(),
+            body: body_150,
+            is_diff: false,
+        });
+
+        let area = Rect::new(0, 0, 100, 40);
+        let mut buf0 = Buffer::empty(area);
+        render_fullscreen_workspace(&mut st, area, &mut buf0);
+        let txt0 = buf_text(&buf0, area);
+        assert!(txt0.contains("report_line_080"), "{txt0}");
+        assert!(!txt0.contains("report_line_081"), "{txt0}");
+        assert!(txt0.contains("[Expand]"), "{txt0}");
+
+        // First click on [Expand] MUST immediately reveal 30 more lines (80 -> 110)
+        let (ex, ey) = find_substring_cell(&buf0, area, "[Expand]").expect("expand pill");
+        assert!(send_click(&mut st, ex + 1, ey, 100, 40).0);
+        assert_eq!(
+            st.fullscreen.expanded_entries.get(&1).copied(),
+            Some(ToolExpandLevel::Peek { output_limit: 110 })
+        );
+
+        st.fullscreen.jump_bottom();
+        let mut buf1 = Buffer::empty(area);
+        render_fullscreen_workspace(&mut st, area, &mut buf1);
+        let txt1 = buf_text(&buf1, area);
+        assert!(txt1.contains("report_line_110"), "{txt1}");
+        assert!(!txt1.contains("report_line_111"), "{txt1}");
+        assert!(txt1.contains("[+30 more (40 left)]"), "{txt1}");
+
+        // Second click on [+30 more (40 left)] -> 140 lines, and next pill MUST clamp to [+10 more (10 left)]!
+        let (m1x, m1y) =
+            find_substring_cell(&buf1, area, "[+30 more (40 left)]").expect("more 30 pill");
+        st.advance_clock(600);
+        assert!(send_click(&mut st, m1x + 2, m1y, 100, 40).0);
+        assert_eq!(
+            st.fullscreen.expanded_entries.get(&1).copied(),
+            Some(ToolExpandLevel::Peek { output_limit: 140 })
+        );
+
+        st.fullscreen.jump_bottom();
+        let mut buf2 = Buffer::empty(area);
+        render_fullscreen_workspace(&mut st, area, &mut buf2);
+        let txt2 = buf_text(&buf2, area);
+        assert!(txt2.contains("report_line_140"), "{txt2}");
+        assert!(!txt2.contains("report_line_141"), "{txt2}");
+        assert!(
+            txt2.contains("[+10 more (10 left)]"),
+            "expected clamped [+10 more (10 left)], got:\n{txt2}"
+        );
+
+        // Third click on [+10 more (10 left)] reveals all remaining lines up to 150
+        let (m2x, m2y) =
+            find_substring_cell(&buf2, area, "[+10 more (10 left)]").expect("more 10 pill");
+        st.advance_clock(600);
+        assert!(send_click(&mut st, m2x + 2, m2y, 100, 40).0);
+        st.fullscreen.jump_bottom();
+        let mut buf3 = Buffer::empty(area);
+        render_fullscreen_workspace(&mut st, area, &mut buf3);
+        let txt3 = buf_text(&buf3, area);
+        assert!(txt3.contains("report_line_150"), "{txt3}");
+        assert!(!txt3.contains("more ("), "{txt3}");
     }
 }

@@ -54,7 +54,13 @@ pub enum ProviderError {
         /// 诊断详情。
         message: String,
     },
-    /// SSE 流或增量 JSON 数据损坏、意外截断。
+    /// SSE / HTTP 流在传输中途断流、提前 EOF 或底层网络解码失败；属于瞬时传输故障，适合自动重试。
+    #[error("interrupted provider stream: {message}")]
+    StreamInterrupted {
+        /// 诊断详情。
+        message: String,
+    },
+    /// SSE 协议违规、帧超限、非法 JSON/ToolCallId 或确定性流式状态机错误；属于确定性错误，绝不盲目重试。
     #[error("corrupted provider stream: {message}")]
     StreamCorrupted {
         /// 诊断详情。
@@ -66,9 +72,12 @@ pub enum ProviderError {
 }
 
 impl ProviderError {
-    /// 判断该错误是否适合执行指数退避重试。
+    /// 判断该错误是否适合执行指数退避重试（仅限流、瞬时故障与传输层中途断流；确定性 `StreamCorrupted` 不重试）。
     pub const fn is_retryable(&self) -> bool {
-        matches!(self, Self::RateLimited { .. } | Self::Transient { .. })
+        matches!(
+            self,
+            Self::RateLimited { .. } | Self::Transient { .. } | Self::StreamInterrupted { .. }
+        )
     }
 
     /// 判断该错误是否表示上下文窗口溢出（应触发自动压缩重试）。
@@ -324,6 +333,18 @@ mod tests {
         };
         assert!(!auth.is_retryable());
         assert!(!auth.is_context_overflow());
+
+        let interrupted = ProviderError::StreamInterrupted {
+            message: "stream dropped mid-response".to_owned(),
+        };
+        assert!(interrupted.is_retryable());
+        assert!(!interrupted.is_context_overflow());
+
+        let corrupted = ProviderError::StreamCorrupted {
+            message: "malformed SSE protocol frame".to_owned(),
+        };
+        assert!(!corrupted.is_retryable());
+        assert!(!corrupted.is_context_overflow());
     }
 
     #[test]

@@ -46,8 +46,9 @@ const AZURE_PATH_QUERY_ENCODE_SET: &AsciiSet = &CONTROLS
 
 use crate::credentials::{CredentialProvider, ResolvedCredential, StaticCredential};
 use crate::http::{
-    DEFAULT_SSE_IDLE_TIMEOUT, MAX_ERROR_BODY_BYTES, build_http_client_for_url, classify_http_error,
-    drive_sse_stream_with_options, map_reqwest_error, read_bounded_text_lossy,
+    DEFAULT_SSE_IDLE_TIMEOUT, MAX_ERROR_BODY_BYTES, apply_safe_extra_headers,
+    build_http_client_for_url, classify_http_error, drive_sse_stream_with_options,
+    map_reqwest_error, read_bounded_text_lossy,
 };
 use crate::openai::{
     ChatReasoningStyle, MaxTokensField, OpenAiConfig, OpenAiSseParser, ReasoningHistoryPolicy,
@@ -187,9 +188,7 @@ impl ModelProvider for AzureOpenAiProvider {
             ResolvedCredential::Header { name, value } => req_builder.header(name, value),
             _ => req_builder,
         };
-        for (k, v) in &self.config.extra_headers {
-            req_builder = req_builder.header(k.as_str(), v.as_str());
-        }
+        req_builder = apply_safe_extra_headers(req_builder, &self.config.extra_headers);
 
         let response = req_builder
             .json(&body)

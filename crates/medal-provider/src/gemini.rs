@@ -6,7 +6,9 @@
 //! - **显式 Context Caching（`cachedContent`）**：支持挂载 Gemini 服务端缓存资源名；
 //! - **原生多模态**：通过 `inlineData` 传输图片与 PDF 文档，同时支持工具声明与函数结果回传。
 
+use std::collections::BTreeMap;
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -36,9 +38,11 @@ const GEMINI_MODEL_ENCODE_SET: &AsciiSet = &CONTROLS
 
 use crate::credentials::{CredentialProvider, ResolvedCredential, StaticCredential};
 use crate::http::{
-    DEFAULT_SSE_IDLE_TIMEOUT, MAX_ERROR_BODY_BYTES, build_http_client_for_url, classify_http_error,
-    drive_sse_stream_with_options, map_reqwest_error, normalize_tool_use_input,
-    read_bounded_text_lossy, render_tool_output_text, resolve_media_to_base64,
+    DEFAULT_CONNECT_TIMEOUT, DEFAULT_SSE_IDLE_TIMEOUT, HttpClientConfig, MAX_ERROR_BODY_BYTES,
+    apply_safe_extra_headers, build_http_client_for_url_with_config, classify_http_error,
+    classify_stream_error, drive_sse_stream_with_options, map_reqwest_error,
+    normalize_tool_use_input, read_bounded_text_lossy, redact_headers_for_debug,
+    redact_url_for_debug, render_tool_output_text, resolve_media_to_base64,
 };
 
 /// Google Gemini 原生 API 默认基础地址。
@@ -53,20 +57,38 @@ pub struct GeminiConfig {
     pub base_url: String,
     /// 可选显式 Gemini Context Caching 资源名称（如 `"cachedContents/abc123"`）。
     pub cached_content: Option<String>,
+    /// 额外透传 HTTP 请求头（使用 `BTreeMap` 保持确定性）。
+    pub extra_headers: BTreeMap<String, String>,
     /// 模型能力声明。
     pub capabilities: ProviderCapabilities,
     /// HTTP 连接超时。
     pub connect_timeout: Duration,
+    /// SSE 相邻实质数据帧之间的空闲超时（同时作为 HTTP 读超时）。
+    pub idle_timeout: Duration,
+    /// 可选单次请求总超时（默认 `None`）。
+    pub request_timeout: Option<Duration>,
+    /// 可选企业私有根 CA 证书 PEM 文件路径。
+    pub ca_cert_path: Option<PathBuf>,
+    /// 可选显式代理 URL（支持 `http://`/`https://`/`socks5h://`）。
+    pub proxy_url: Option<String>,
 }
 
 impl fmt::Debug for GeminiConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_base_url = redact_url_for_debug(&self.base_url);
+        let redacted_headers = redact_headers_for_debug(&self.extra_headers);
+        let redacted_proxy = self.proxy_url.as_deref().map(redact_url_for_debug);
         f.debug_struct("GeminiConfig")
             .field("credential", &self.credential.name())
-            .field("base_url", &self.base_url)
+            .field("base_url", &redacted_base_url)
             .field("cached_content", &self.cached_content)
+            .field("extra_headers", &redacted_headers)
             .field("capabilities", &self.capabilities)
             .field("connect_timeout", &self.connect_timeout)
+            .field("idle_timeout", &self.idle_timeout)
+            .field("request_timeout", &self.request_timeout)
+            .field("ca_cert_path", &self.ca_cert_path)
+            .field("proxy_url", &redacted_proxy)
             .finish()
     }
 }
@@ -78,6 +100,7 @@ impl GeminiConfig {
             credential: Arc::new(StaticCredential::header("x-goog-api-key", api_key)),
             base_url: DEFAULT_GEMINI_BASE_URL.to_owned(),
             cached_content: None,
+            extra_headers: BTreeMap::new(),
             capabilities: ProviderCapabilities {
                 context_window: 1_048_576,
                 max_output_tokens: 65_536,
@@ -85,7 +108,11 @@ impl GeminiConfig {
                 supports_prompt_cache: true,
                 supports_tool_use: true,
             },
-            connect_timeout: Duration::from_secs(30),
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            idle_timeout: DEFAULT_SSE_IDLE_TIMEOUT,
+            request_timeout: None,
+            ca_cert_path: None,
+            proxy_url: None,
         }
     }
 
@@ -102,9 +129,83 @@ impl GeminiConfig {
         self.cached_content = Some(cached_content.into());
         self
     }
+
+    /// 链式设置建连超时。
+    #[must_use]
+    pub const fn with_connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = timeout;
+        self
+    }
+
+    /// 链式设置 SSE 流式空闲超时。
+    #[must_use]
+    pub const fn with_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.idle_timeout = timeout;
+        self
+    }
+
+    /// 链式设置可选单次请求总超时。
+    #[must_use]
+    pub const fn with_request_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.request_timeout = timeout;
+        self
+    }
+
+    /// 链式合并透传 HTTP 请求头。
+    #[must_use]
+    pub fn with_extra_headers(mut self, headers: BTreeMap<String, String>) -> Self {
+        self.extra_headers.extend(headers);
+        self
+    }
+
+    /// 链式设置自定义企业 CA 证书 PEM 路径。
+    #[must_use]
+    pub fn with_ca_cert_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.ca_cert_path = Some(path.into());
+        self
+    }
+
+    /// 链式设置显式代理地址。
+    #[must_use]
+    pub fn with_proxy_url(mut self, proxy_url: impl Into<String>) -> Self {
+        let trimmed = proxy_url.into();
+        if !trimmed.trim().is_empty() {
+            self.proxy_url = Some(trimmed);
+        }
+        self
+    }
+
+    /// 批量应用共享 [`HttpClientConfig`] 中的企业网络、超时与透传头设置。
+    #[must_use]
+    pub fn with_http_config(mut self, http: &HttpClientConfig) -> Self {
+        self.connect_timeout = http.connect_timeout;
+        self.idle_timeout = http.idle_timeout;
+        self.request_timeout = http.request_timeout;
+        self.extra_headers.extend(http.extra_headers.clone());
+        if let Some(ca) = &http.ca_cert_path {
+            self.ca_cert_path = Some(ca.clone());
+        }
+        if let Some(proxy) = &http.proxy_url {
+            self.proxy_url = Some(proxy.clone());
+        }
+        self
+    }
+
+    fn http_client_config(&self) -> HttpClientConfig {
+        HttpClientConfig {
+            connect_timeout: self.connect_timeout,
+            idle_timeout: self.idle_timeout,
+            request_timeout: self.request_timeout,
+            extra_headers: self.extra_headers.clone(),
+            api_version: None,
+            ca_cert_path: self.ca_cert_path.clone(),
+            proxy_url: self.proxy_url.clone(),
+        }
+    }
 }
 
 /// 原生 Google Gemini `streamGenerateContent` 流式模型适配器。
+#[derive(Clone)]
 pub struct GeminiProvider {
     config: GeminiConfig,
     client: reqwest::Client,
@@ -126,8 +227,24 @@ impl GeminiProvider {
                 message: "gemini base_url must not be empty".to_owned(),
             });
         }
-        let client = build_http_client_for_url(config.connect_timeout, &config.base_url)?;
+        let client =
+            build_http_client_for_url_with_config(&config.http_client_config(), &config.base_url)?;
+        Self::with_client(config, client)
+    }
+
+    /// 使用调用方提供的共享 [`reqwest::Client`] 构造 [`GeminiProvider`]，实现跨模型/子代理连接池复用。
+    pub fn with_client(config: GeminiConfig, client: reqwest::Client) -> Result<Self, CoreError> {
+        if config.base_url.trim().is_empty() {
+            return Err(CoreError::Config {
+                message: "gemini base_url must not be empty".to_owned(),
+            });
+        }
         Ok(Self { config, client })
+    }
+
+    /// 返回底层共享 [`reqwest::Client`] 引用。
+    pub const fn client(&self) -> &reqwest::Client {
+        &self.client
     }
 }
 
@@ -155,11 +272,15 @@ impl ModelProvider for GeminiProvider {
             .client
             .post(url)
             .header("content-type", "application/json");
+        if let Some(req_timeout) = self.config.request_timeout {
+            req_builder = req_builder.timeout(req_timeout);
+        }
         req_builder = match cred {
             ResolvedCredential::Bearer(tok) => req_builder.bearer_auth(tok),
             ResolvedCredential::Header { name, value } => req_builder.header(name, value),
             _ => req_builder,
         };
+        req_builder = apply_safe_extra_headers(req_builder, &self.config.extra_headers);
 
         let response = req_builder
             .json(&body)
@@ -177,7 +298,7 @@ impl ModelProvider for GeminiProvider {
         Ok(drive_sse_stream_with_options(
             response,
             GeminiSseParser::default(),
-            DEFAULT_SSE_IDLE_TIMEOUT,
+            self.config.idle_timeout,
             |parser, _evt, data| parser.feed(data),
             GeminiSseParser::finish_on_eof,
         ))
@@ -426,23 +547,14 @@ impl GeminiSseParser {
                 message: format!("invalid Gemini SSE JSON: {err}"),
             })?;
 
-        if let Some(err_obj) = val.get("error") {
+        if let Some(err_obj) = val.get("error").filter(|v| !v.is_null()) {
+            let err_status = err_obj["status"].as_str().unwrap_or("");
+            let err_code = err_obj["code"].as_str().unwrap_or("");
+            let status = err_obj["code"].as_u64().and_then(|v| u16::try_from(v).ok());
             let msg = err_obj["message"]
                 .as_str()
                 .map_or_else(|| err_obj.to_string(), str::to_owned);
-            let code = err_obj["code"].as_u64();
-            return Err(match code {
-                Some(401 | 403) => ProviderError::Authentication { message: msg },
-                Some(429) => ProviderError::RateLimited {
-                    retry_after: None,
-                    message: msg,
-                },
-                Some(500..=599) => ProviderError::Transient {
-                    status: u16::try_from(code.unwrap_or(500)).ok(),
-                    message: msg,
-                },
-                _ => ProviderError::InvalidRequest { message: msg },
-            });
+            return Err(classify_stream_error(err_status, err_code, status, msg));
         }
 
         let mut events = Vec::new();
@@ -693,5 +805,116 @@ mod tests {
         assert_eq!(sig_only_parts.len(), 1);
         assert_eq!(sig_only_parts[0]["thoughtSignature"], "sig_fc_only");
         assert_eq!(sig_only_parts[0]["functionCall"]["name"], "read_file");
+    }
+
+    #[test]
+    fn gemini_sse_classifies_overflow_resource_exhausted_and_transient_errors() {
+        let mut parser = GeminiSseParser::default();
+
+        // 1. RESOURCE_EXHAUSTED（即使无数字 code）归类为 RateLimited（可重试）
+        let rate_err = parser
+            .feed(r#"{"error":{"status":"RESOURCE_EXHAUSTED","message":"quota limit reached"}}"#)
+            .unwrap_err();
+        assert!(matches!(rate_err, ProviderError::RateLimited { .. }));
+        assert!(rate_err.is_retryable());
+
+        // 2. 上下文溢出归类为 ContextOverflow（触发自动压缩），而非不可重试 InvalidRequest
+        let overflow_err = parser
+            .feed(r#"{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"The input token count (1200000) exceeds the maximum number of tokens allowed (1048576)."}}"#)
+            .unwrap_err();
+        assert!(overflow_err.is_context_overflow());
+
+        let payload_overflow = parser
+            .feed(r#"{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"Request payload size exceeds the limit"}}"#)
+            .unwrap_err();
+        assert!(payload_overflow.is_context_overflow());
+
+        // 3. UNAVAILABLE / INTERNAL 归类为 Transient（可重试）
+        let unavail = parser
+            .feed(r#"{"error":{"status":"UNAVAILABLE","message":"model temporarily overloaded"}}"#)
+            .unwrap_err();
+        assert!(matches!(unavail, ProviderError::Transient { .. }));
+        assert!(unavail.is_retryable());
+
+        let internal = parser
+            .feed(r#"{"error":{"status":"INTERNAL","message":"internal backend failure"}}"#)
+            .unwrap_err();
+        assert!(matches!(internal, ProviderError::Transient { .. }));
+        assert!(internal.is_retryable());
+
+        // 4. 普通参数错误保持 InvalidRequest
+        let invalid = parser
+            .feed(r#"{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"unknown field foo"}}"#)
+            .unwrap_err();
+        assert!(matches!(invalid, ProviderError::InvalidRequest { .. }));
+    }
+
+    #[test]
+    fn gemini_config_with_http_config_wires_timeouts_headers_proxy_and_ca() {
+        let http = HttpClientConfig::new()
+            .with_connect_timeout(Duration::from_secs(7))
+            .with_idle_timeout(Duration::from_secs(45))
+            .with_request_timeout(Some(Duration::from_secs(120)))
+            .with_extra_header("X-Corp-Trace", "trace-99")
+            .with_extra_header("X-Secret-Token", "super-secret")
+            .with_ca_cert_path("/etc/ssl/corp-ca.pem")
+            .with_proxy_url("http://user:pass@proxy.corp.local:8080");
+
+        let cfg = GeminiConfig::new("AIza-secret").with_http_config(&http);
+        assert_eq!(cfg.connect_timeout, Duration::from_secs(7));
+        assert_eq!(cfg.idle_timeout, Duration::from_secs(45));
+        assert_eq!(cfg.request_timeout, Some(Duration::from_secs(120)));
+        assert_eq!(
+            cfg.extra_headers.get("X-Corp-Trace").map(String::as_str),
+            Some("trace-99")
+        );
+        assert_eq!(
+            cfg.ca_cert_path.as_deref(),
+            Some(std::path::Path::new("/etc/ssl/corp-ca.pem"))
+        );
+        assert_eq!(
+            cfg.proxy_url.as_deref(),
+            Some("http://user:pass@proxy.corp.local:8080")
+        );
+
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("super-secret"));
+        assert!(!dbg.contains("pass@"));
+        assert!(dbg.contains("<redacted>"));
+
+        let shared = reqwest::Client::new();
+        let provider = GeminiProvider::with_client(
+            GeminiConfig::new("AIza-secret").with_idle_timeout(Duration::from_secs(20)),
+            shared,
+        )
+        .unwrap();
+        assert_eq!(provider.config.idle_timeout, Duration::from_secs(20));
+    }
+
+    #[test]
+    fn gemini_config_debug_redacts_base_url_userinfo_and_query_params() {
+        let cfg = GeminiConfig::new("AIza-secret")
+            .with_base_url("https://alice:hunter2@gemini.proxy.local/v1?key=AIzaQuerySecret");
+        let dbg = format!("{cfg:?}");
+        assert!(
+            !dbg.contains("alice"),
+            "base_url username leaked into Debug: {dbg}"
+        );
+        assert!(
+            !dbg.contains("hunter2"),
+            "base_url password leaked into Debug: {dbg}"
+        );
+        assert!(
+            !dbg.contains("AIzaQuerySecret"),
+            "base_url query param leaked into Debug: {dbg}"
+        );
+        assert!(
+            dbg.contains("?<redacted>"),
+            "expected redacted query marker in Debug: {dbg}"
+        );
+        assert!(
+            dbg.contains("%3Credacted%3E@gemini.proxy.local"),
+            "expected redacted userinfo in Debug: {dbg}"
+        );
     }
 }

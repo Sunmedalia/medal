@@ -16,7 +16,7 @@ use crate::popup::{ActiveOverlay, ModelOption, QuickSelectOverlayState, SessionO
 use crate::status_bar::StatusBarConfig;
 use crate::theme::ThemeConfig;
 use crate::transcript::{
-    AttachmentSummary, BannerInfo, TranscriptEntry, render_entry_compact_with_opts,
+    AttachmentSummary, BannerInfo, ExpandConfig, TranscriptEntry, render_entry_compact_with_opts,
 };
 
 use super::turn::TurnRuntimeState;
@@ -167,6 +167,19 @@ pub enum TuiEvent {
     },
     /// 动态切换终端语义配色主题配置。
     ThemeUpdated(ThemeConfig),
+    /// 更新渐进式工具命令/输出展开行数配置。
+    ExpandConfigUpdated(ExpandConfig),
+    /// 磁盘溢写输出文件按需懒加载完成回执。
+    SpillFileLoaded {
+        /// 对应的 `TranscriptLog` 条目索引。
+        entry_idx: usize,
+        /// 发起加载时的溢写文件路径（用于防跨条目污染校验）。
+        spill_path: String,
+        /// 发起加载时的 `TuiState::transcript_generation`（用于防跨会话/跨重放污染校验）。
+        transcript_generation: u64,
+        /// 读取结果（成功为完整 UTF-8 文本，失败为人类可读错误信息）。
+        result: Result<String, String>,
+    },
 }
 
 /// [`TuiState`] 归约后交由桥接层执行的副作用动作。
@@ -301,6 +314,15 @@ pub enum TuiAction {
         /// 编辑器初始草稿文本。
         initial_text: String,
     },
+    /// 按需异步加载磁盘上的超长工具溢写输出文件。
+    LoadSpillFile {
+        /// 目标 `TranscriptLog` 条目索引。
+        entry_idx: usize,
+        /// 溢写文件路径。
+        spill_path: String,
+        /// 发起加载时的 `TuiState::transcript_generation`。
+        transcript_generation: u64,
+    },
     /// 优雅退出交互会话。
     Quit,
 }
@@ -413,6 +435,16 @@ impl fmt::Debug for TuiAction {
                 .debug_struct("OpenExternalEditor")
                 .field("initial_text", initial_text)
                 .finish(),
+            Self::LoadSpillFile {
+                entry_idx,
+                spill_path,
+                transcript_generation,
+            } => f
+                .debug_struct("LoadSpillFile")
+                .field("entry_idx", entry_idx)
+                .field("spill_path", spill_path)
+                .field("transcript_generation", transcript_generation)
+                .finish(),
             Self::Quit => f.write_str("Quit"),
         }
     }
@@ -450,6 +482,10 @@ impl TuiState {
             TuiEvent::HydrateHistory(entries) => self.hydrate_entries(entries, width),
             TuiEvent::SyncTranscript(entries) => {
                 self.transcript.replace_after_banner(entries);
+                self.transcript_generation = self.transcript_generation.wrapping_add(1);
+                if matches!(self.overlay, Some(ActiveOverlay::ToolInspector(_))) {
+                    self.overlay = None;
+                }
                 self.fullscreen.invalidate_cache();
                 self.fullscreen.follow_tail = true;
                 self.fullscreen.inline_synced_entries = self
@@ -503,6 +539,7 @@ impl TuiState {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn apply_overlay_or_meta_event(&mut self, event: TuiEvent, width: u16) {
         match event {
             TuiEvent::OpenModelPicker => self.open_model_picker(),
@@ -590,7 +627,69 @@ impl TuiState {
             TuiEvent::ThemeUpdated(cfg) => {
                 self.set_theme_config(&cfg);
             }
+            TuiEvent::ExpandConfigUpdated(cfg) => {
+                self.set_expand_config(cfg);
+            }
+            TuiEvent::SpillFileLoaded {
+                entry_idx,
+                spill_path,
+                transcript_generation,
+                result,
+            } => {
+                self.on_spill_file_loaded(
+                    entry_idx,
+                    &spill_path,
+                    transcript_generation,
+                    result,
+                    width,
+                );
+            }
             _ => {}
+        }
+    }
+
+    fn on_spill_file_loaded(
+        &mut self,
+        entry_idx: usize,
+        spill_path: &str,
+        transcript_generation: u64,
+        result: Result<String, String>,
+        width: u16,
+    ) {
+        // 防跨会话/跨重放/跨条目污染：必须同时匹配世代号与目标条目的当前 spill_path
+        if transcript_generation != self.transcript_generation {
+            return;
+        }
+        let matches_target = matches!(
+            self.transcript.entries().get(entry_idx),
+            Some(TranscriptEntry::ToolExecution {
+                spill_path: Some(current_path),
+                ..
+            }) if current_path == spill_path
+        );
+        if !matches_target {
+            return;
+        }
+        match result {
+            Ok(text) => {
+                if self.transcript.set_loaded_spill_output(entry_idx, text) {
+                    self.fullscreen.invalidate_rendered_lines();
+                }
+                if let Some(ActiveOverlay::ToolInspector(insp)) = &mut self.overlay
+                    && insp.entry_idx == entry_idx
+                {
+                    insp.on_spill_loaded(entry_idx, Ok(()), &self.transcript);
+                }
+            }
+            Err(err) => {
+                if let Some(ActiveOverlay::ToolInspector(insp)) = &mut self.overlay
+                    && insp.entry_idx == entry_idx
+                {
+                    insp.on_spill_loaded(entry_idx, Err(&err), &self.transcript);
+                } else {
+                    self.push_notice(format!("failed to load spill file: {err}"), true, width);
+                }
+            }
         }
     }
 
@@ -603,6 +702,7 @@ impl TuiState {
     ) {
         self.session = session;
         self.transcript.clear();
+        self.transcript_generation = self.transcript_generation.wrapping_add(1);
         self.pending_md_flush_width = None;
         self.turn = TurnRuntimeState::default();
         self.turn_pending = false;

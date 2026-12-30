@@ -13,6 +13,7 @@ pub mod fullscreen;
 pub mod markdown;
 pub mod overlay_auth;
 pub mod overlay_doctor;
+pub mod overlay_inspector;
 pub mod overlay_question;
 pub mod overlay_settings;
 pub mod overlay_statusbar;
@@ -36,6 +37,7 @@ pub use markdown::{
 };
 pub use overlay_auth::{AuthOverlayState, AuthProbeStatus, AuthViewMode, ProviderAuthItem};
 pub use overlay_doctor::{DoctorCheckItem, DoctorOverlayState, DoctorSeverity};
+pub use overlay_inspector::{InspectorTab, ToolInspectorOverlayState};
 pub use overlay_question::{PendingUserQuestion, UserQuestionOverlayState};
 pub use overlay_settings::{SettingsOverlayState, SettingsSnapshot};
 pub use overlay_statusbar::StatusBarOverlayState;
@@ -54,5 +56,8 @@ pub use status_bar::{
 };
 pub use terminal::{CrosstermSurface, InlineTerminal, TerminalGuard, TerminalSurface, TestSurface};
 pub use theme::{ThemeConfig, ThemePalette, ThemePreset};
-pub use transcript::{AttachmentSummary, BannerInfo, TranscriptEntry, hydrate_from_entries};
+pub use transcript::{
+    AttachmentSummary, BannerInfo, EntryClickAction, ExpandConfig, InlineHitZone, ToolExpandLevel,
+    TranscriptEntry, format_shell_command_lines, hydrate_from_entries,
+};
 pub use widgets::{desired_viewport_height, render_inline_viewport};

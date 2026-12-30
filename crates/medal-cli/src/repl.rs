@@ -262,10 +262,11 @@ pub async fn run_repl(
     project_cfg: Option<FileConfig>,
     catalog: medal_provider::ModelCatalog,
     wired: WiredSession,
+    startup_notices: Vec<String>,
     initial_prompt: Option<String>,
 ) -> Result<(), CliError> {
     let mut ctrl = SessionController::new(wired, cfg.clone(), global_cfg, project_cfg, catalog);
-    let result = run_repl_loop(&mut ctrl, cfg, initial_prompt).await;
+    let result = run_repl_loop(&mut ctrl, cfg, &startup_notices, initial_prompt).await;
     // 无论正常退出、EOF 还是任意早期错误路径，都确保后台进程组与运行时优雅回收。
     ctrl.wired.shutdown().await;
     result
@@ -274,6 +275,7 @@ pub async fn run_repl(
 async fn run_repl_loop(
     ctrl: &mut SessionController,
     cfg: &ResolvedConfig,
+    startup_notices: &[String],
     initial_prompt: Option<String>,
 ) -> Result<(), CliError> {
     let mut renderer = TerminalRenderer::new(
@@ -286,6 +288,9 @@ async fn run_repl_loop(
         ctrl.wired.session_id,
         ctrl.registry.custom_command_count(),
     )?;
+    for notice in startup_notices {
+        renderer.write_notice(notice)?;
+    }
 
     if let Some(first_prompt) = initial_prompt
         && !first_prompt.trim().is_empty()

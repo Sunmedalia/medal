@@ -354,7 +354,9 @@ async fn slash_commands_plan_rewind_rename_custom_cmds_and_at_mentions_work_e2e(
     assert!(!exported.contains("custom check finished"));
     let snap = ctrl.wired.handle.snapshot().await?;
     assert_eq!(snap.title.as_deref(), Some("cli-parity-session"));
-    assert_eq!(snap.model, "local-switch-model");
+    // `/rewind last` 回退到 `/model local-switch-model` 之前的节点，因此分支模型随分叉正确回退为初始模型。
+    assert_eq!(snap.model, "claude-sonnet-5-6");
+    assert_eq!(ctrl.cfg.model_id, "claude-sonnet-5-6");
     assert_eq!(snap.rewind_points.len(), 2);
 
     // 验证 /effort high 与 AGENTS.md 注入进了后续模型请求
@@ -451,8 +453,11 @@ async fn binary_subcommands_models_config_doctor_and_sessions_crud() -> TestResu
         1_000,
         EntryPayload::SessionCreated {
             model: "claude-sonnet-5-6".to_owned(),
+            provider: Some("anthropic".to_owned()),
             system_prompt: "sys".to_owned(),
             workspace_root: Some(std::fs::canonicalize(&ws)?.display().to_string()),
+            thinking: None,
+            policy_mode: None,
         },
     );
     let e2 = SessionEntry::new(
@@ -766,7 +771,7 @@ async fn p0_p1_export_ephemeral_permissions_persist_bg_and_file_tracker_lifecycl
             .await?,
         CommandAction::Continue
     );
-    assert!(ctrl.cfg.policy_rules.is_empty());
+    assert_eq!(ctrl.cfg.policy_rules.len(), 0);
     let saved_after_rm = std::fs::read_to_string(&config_path)?;
     assert!(
         saved_after_rm.contains("# keep my user comment"),
@@ -797,6 +802,326 @@ async fn p0_p1_export_ephemeral_permissions_persist_bg_and_file_tracker_lifecycl
         "{out_text}"
     );
     assert!(out_text.contains("policy=deny"), "{out_text}");
+
+    ctrl.wired.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn resume_restores_provider_model_effort_mode_todos_fork_and_handles_auth_fallback()
+-> Result<(), Box<dyn std::error::Error>> {
+    use medal_cli::config::{CustomModelConfig, ResumeConfig};
+    use medal_core::ThinkingConfig;
+    use medal_protocol::{TodoItem, TodoStatus};
+    use medal_provider::WireProtocol;
+
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("ws");
+    let sess_dir = tmp.path().join("sessions");
+    std::fs::create_dir_all(&ws)?;
+    std::fs::create_dir_all(&sess_dir)?;
+
+    let store = JsonlSessionStore::new(&sess_dir);
+
+    // 1. Persisted session with custom local provider + BypassApprovals + disabled thinking + todos + forkable history
+    let target_sid = SessionId::new();
+    let e1 = SessionEntry::new(
+        None,
+        1_000,
+        EntryPayload::SessionCreated {
+            model: "local-a".to_owned(),
+            provider: Some("local-gw-a".to_owned()),
+            system_prompt: "sys".to_owned(),
+            workspace_root: Some(std::fs::canonicalize(&ws)?.display().to_string()),
+            thinking: Some(ThinkingConfig::adaptive(ReasoningEffort::High)),
+            policy_mode: Some(PolicyMode::AutoEdit),
+        },
+    );
+    let e2 = SessionEntry::new(
+        Some(e1.id),
+        2_000,
+        EntryPayload::TodoListUpdated {
+            items: vec![TodoItem {
+                id: "1".to_owned(),
+                content: "finish pillar wiring".to_owned(),
+                status: TodoStatus::InProgress,
+            }],
+        },
+    );
+    let e3 = SessionEntry::new(
+        Some(e2.id),
+        3_000,
+        EntryPayload::ModelChanged {
+            previous: "local-a".to_owned(),
+            current: "local-b".to_owned(),
+            provider: Some("local-gw-b".to_owned()),
+        },
+    );
+    let e4 = SessionEntry::new(
+        Some(e3.id),
+        4_000,
+        EntryPayload::ThinkingChanged {
+            thinking: ThinkingConfig::disabled(),
+        },
+    );
+    let e5 = SessionEntry::new(
+        Some(e4.id),
+        5_000,
+        EntryPayload::PolicyModeChanged {
+            previous: PolicyMode::AutoEdit,
+            current: PolicyMode::DangerouslyBypassAll,
+        },
+    );
+    for entry in [&e1, &e2, &e3, &e4, &e5] {
+        store.append(&target_sid, entry).await?;
+    }
+
+    // 1b. Persisted session saved in BypassApprovals (--full-auto): under --no-sandbox it must clamp to Standard
+    let bypass_sid = SessionId::new();
+    store
+        .append(
+            &bypass_sid,
+            &SessionEntry::new(
+                None,
+                5_500,
+                EntryPayload::SessionCreated {
+                    model: "local-a".to_owned(),
+                    provider: Some("local-gw-a".to_owned()),
+                    system_prompt: "sys".to_owned(),
+                    workspace_root: Some(std::fs::canonicalize(&ws)?.display().to_string()),
+                    thinking: None,
+                    policy_mode: Some(PolicyMode::BypassApprovals),
+                },
+            ),
+        )
+        .await?;
+
+    // 2. Persisted session whose model requires missing credentials (hermetic: custom non-local HTTPS gateway)
+    let missing_auth_sid = SessionId::new();
+    let m1 = SessionEntry::new(
+        None,
+        6_000,
+        EntryPayload::SessionCreated {
+            model: "corp-private-model".to_owned(),
+            provider: Some("corp-unauthed".to_owned()),
+            system_prompt: "sys".to_owned(),
+            workspace_root: Some(std::fs::canonicalize(&ws)?.display().to_string()),
+            thinking: Some(ThinkingConfig::adaptive(ReasoningEffort::Low)),
+            policy_mode: Some(PolicyMode::DangerouslyBypassAll),
+        },
+    );
+    store.append(&missing_auth_sid, &m1).await?;
+
+    let mut global = FileConfig::default();
+    global.models.insert(
+        "local-a".to_owned(),
+        CustomModelConfig {
+            provider: Some("local-gw-a".to_owned()),
+            protocol: Some(WireProtocol::OpenAiChat),
+            base_url: Some("http://127.0.0.1:18081/v1".to_owned()),
+            supports_thinking: Some(true),
+            ..CustomModelConfig::default()
+        },
+    );
+    global.models.insert(
+        "local-b".to_owned(),
+        CustomModelConfig {
+            provider: Some("local-gw-b".to_owned()),
+            protocol: Some(WireProtocol::OpenAiChat),
+            base_url: Some("http://127.0.0.1:18082/v1".to_owned()),
+            supports_thinking: Some(true),
+            ..CustomModelConfig::default()
+        },
+    );
+    global.models.insert(
+        "corp-private-model".to_owned(),
+        CustomModelConfig {
+            provider: Some("corp-unauthed".to_owned()),
+            protocol: Some(WireProtocol::OpenAiChat),
+            base_url: Some("https://unauthed.corp.invalid/v1".to_owned()),
+            api_key_env: Some("MEDAL_TEST_NONEXISTENT_CORP_KEY".to_owned()),
+            supports_thinking: Some(true),
+            ..CustomModelConfig::default()
+        },
+    );
+
+    let cli = Cli::parse_from([
+        "medal",
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--session-dir",
+        sess_dir.to_str().unwrap(),
+        "--no-sandbox",
+        "--model",
+        "local-a",
+    ]);
+    let catalog = ModelCatalog::builtin();
+    let cfg = resolve_config(&cli, Some(global.clone()), None, &catalog, false, |_| None)?;
+
+    let provider = Arc::new(ScriptedProvider::new(vec![]));
+    let wired = spawn_wired_session(&cfg, provider, None, None).await?;
+    let mut ctrl = SessionController::new(wired, cfg, Some(global), None, catalog);
+
+    // A) Auto-restore model, provider, disabled thinking, DangerouslyBypassAll, and hydrated TodoStore
+    let mut out_a = Vec::new();
+    let mut sink_a = TerminalRenderer::new(&mut out_a, Theme::new(false), None);
+    ctrl.switch_session(target_sid, None, &mut sink_a).await?;
+    assert_eq!(ctrl.cfg.model_id, "local-b");
+    assert_eq!(ctrl.cfg.catalog_entry.provider_id, "local-gw-b");
+    assert_eq!(ctrl.cfg.thinking, ThinkingConfig::disabled());
+    assert_eq!(ctrl.policy_mode, PolicyMode::DangerouslyBypassAll);
+    assert_eq!(ctrl.cfg.policy_mode, PolicyMode::DangerouslyBypassAll);
+    assert_eq!(ctrl.wired.todo_store().get().len(), 1);
+    assert_eq!(
+        ctrl.wired.todo_store().get()[0].content,
+        "finish pillar wiring"
+    );
+
+    // A2) BypassApprovals (--full-auto) under --no-sandbox must clamp to Standard with warning
+    let mut out_a2 = Vec::new();
+    let mut sink_a2 = TerminalRenderer::new(&mut out_a2, Theme::new(false), None);
+    ctrl.switch_session(bypass_sid, None, &mut sink_a2).await?;
+    assert_eq!(ctrl.policy_mode, PolicyMode::Standard);
+    let text_a2 = String::from_utf8(out_a2)?;
+    assert!(
+        text_a2.contains("OS sandbox"),
+        "expected sandbox clamp notice for BypassApprovals under --no-sandbox: {text_a2}"
+    );
+
+    // B) restore_bypass_modes = false clamps DangerouslyBypassAll -> Standard with warning notice
+    ctrl.cfg.resume = ResumeConfig {
+        restore_bypass_modes: false,
+        ..ResumeConfig::default()
+    };
+    let mut out_b = Vec::new();
+    let mut sink_b = TerminalRenderer::new(&mut out_b, Theme::new(false), None);
+    ctrl.switch_session(target_sid, None, &mut sink_b).await?;
+    assert_eq!(ctrl.policy_mode, PolicyMode::Standard);
+    let text_b = String::from_utf8(out_b)?;
+    assert!(
+        text_b.contains("clamped"),
+        "expected clamp notice: {text_b}"
+    );
+
+    // C) Missing auth on resumed session falls back to current working provider with warning (never aborts /resume)
+    let mut out_c = Vec::new();
+    let mut sink_c = TerminalRenderer::new(&mut out_c, Theme::new(false), None);
+    ctrl.switch_session(missing_auth_sid, None, &mut sink_c)
+        .await?;
+    assert_eq!(ctrl.wired.session_id, missing_auth_sid);
+    // Kept working local-gw-b/local-b instead of failing or dropping provider_ready
+    assert_eq!(ctrl.cfg.model_id, "local-b");
+    assert_eq!(ctrl.cfg.catalog_entry.provider_id, "local-gw-b");
+    assert!(ctrl.provider_ready);
+    assert_eq!(
+        ctrl.cfg.thinking,
+        ThinkingConfig::adaptive(ReasoningEffort::Low)
+    );
+    assert_eq!(ctrl.policy_mode, PolicyMode::Standard);
+    let text_c = String::from_utf8(out_c)?;
+    assert!(
+        text_c.contains("no configured credentials"),
+        "expected auth fallback warning: {text_c}"
+    );
+    assert!(
+        text_c.contains("clamped"),
+        "expected bypass clamp warning: {text_c}"
+    );
+
+    // D) Forking to e2 restores pre-e3 state (local-gw-a / local-a / High / AutoEdit)
+    ctrl.cfg.resume = ResumeConfig::default();
+    let mut out_d = Vec::new();
+    let mut sink_d = TerminalRenderer::new(&mut out_d, Theme::new(false), None);
+    ctrl.switch_session(target_sid, Some(e2.id), &mut sink_d)
+        .await?;
+    assert_eq!(ctrl.cfg.model_id, "local-a");
+    assert_eq!(ctrl.cfg.catalog_entry.provider_id, "local-gw-a");
+    assert_eq!(
+        ctrl.cfg.thinking,
+        ThinkingConfig::adaptive(ReasoningEffort::High)
+    );
+    assert_eq!(ctrl.policy_mode, PolicyMode::AutoEdit);
+    assert_eq!(ctrl.wired.todo_store().get().len(), 1);
+
+    ctrl.wired.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn reload_from_disk_syncs_resume_tui_expand_and_guardrails()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("ws");
+    let sess_dir = tmp.path().join("sessions");
+    let cfg_path = tmp.path().join("explicit.toml");
+    std::fs::create_dir_all(&ws)?;
+    std::fs::create_dir_all(&sess_dir)?;
+    std::fs::write(&cfg_path, "max_turn_steps = 12\n")?;
+
+    let cli = Cli::parse_from([
+        "medal",
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--session-dir",
+        sess_dir.to_str().unwrap(),
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--no-sandbox",
+    ]);
+    let catalog = ModelCatalog::builtin();
+    let initial_file = medal_cli::config::load_toml_file(&cfg_path)?;
+    let cfg = resolve_config(&cli, None, initial_file.clone(), &catalog, false, |k| {
+        (k == "ANTHROPIC_API_KEY").then(|| "sk-test-reload".to_owned())
+    })?;
+    let provider = Arc::new(ScriptedProvider::new(vec![]));
+    let wired = spawn_wired_session(&cfg, provider, None, None).await?;
+    let mut ctrl = SessionController::new(wired, cfg, None, initial_file, catalog);
+
+    std::fs::write(
+        &cfg_path,
+        r"
+max_turn_steps = 0
+max_turn_duration_secs = 900
+subagent_timeout_secs = 0
+max_provider_retries = 9
+max_token_continuations = 4
+max_todo_closure_nudges = 1
+doom_loop_warn_threshold = 2
+doom_loop_break_threshold = 4
+max_consecutive_error_steps = 6
+synthesize_on_max_steps = false
+strict_read_before_edit = false
+
+[resume]
+restore_bypass_modes = false
+
+[tui.expand]
+peek_command_lines = 15
+peek_output_lines = 32
+peek_output_step = 48
+peek_output_max_lines = 180
+",
+    )?;
+
+    ctrl.reload_from_disk(None).await?;
+    assert_eq!(ctrl.cfg.config_warnings, Vec::<String>::new());
+    assert_eq!(ctrl.cfg.max_turn_steps, None);
+    assert_eq!(ctrl.cfg.max_turn_duration_secs, Some(900));
+    assert_eq!(ctrl.cfg.subagent_timeout_secs, None);
+    assert_eq!(ctrl.cfg.max_provider_retries, 9);
+    assert_eq!(ctrl.cfg.max_token_continuations, 4);
+    assert_eq!(ctrl.cfg.max_todo_closure_nudges, 1);
+    assert_eq!(ctrl.cfg.doom_loop_warn_threshold, 2);
+    assert_eq!(ctrl.cfg.doom_loop_break_threshold, 4);
+    assert_eq!(ctrl.cfg.max_consecutive_error_steps, 6);
+    assert!(!ctrl.cfg.synthesize_on_max_steps);
+    assert!(!ctrl.cfg.strict_read_before_edit);
+    assert!(!ctrl.cfg.resume.restore_bypass_modes);
+    assert_eq!(ctrl.cfg.tui_expand.peek_command_lines, 15);
+    assert_eq!(ctrl.cfg.tui_expand.peek_output_lines, 32);
+    assert_eq!(ctrl.cfg.tui_expand.peek_output_step, 48);
+    assert_eq!(ctrl.cfg.tui_expand.peek_output_max_lines, 180);
 
     ctrl.wired.shutdown().await;
     Ok(())

@@ -1,18 +1,25 @@
 //! 组合根依赖装配：将 6 个 Port Trait 的生产实现接入 [`AgentRuntime`]。
 
+use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use medal_core::{
-    AgentRuntime, CompactionStrategy, CoreError, ExecutionSandbox, HeuristicTokenEstimator,
+    AgentRuntime, CompactionStrategy, CoreError, ExecutionSandbox, HeuristicTokenEstimator, Hook,
     ModelCompactor, ModelProvider, PolicyConfig, PolicyEngine, ProjectionConfig,
     ProtectedPathPolicy, RulePolicy, RuntimeConfig, RuntimeDeps, SessionHandle, SessionStore,
     ShellPrefixPolicy, SubagentModelResolver, SubagentResolvedModel, SubagentSpawner,
-    TokenEstimator, ToolRegistry, TruncationConfig, subagent::DEFAULT_SUBAGENT_MAX_CONCURRENCY,
+    TokenEstimator, ToolContext, ToolError, ToolOutput, ToolRegistry, TruncationConfig, TypedTool,
+    subagent::DEFAULT_SUBAGENT_MAX_CONCURRENCY,
 };
-use medal_protocol::{AgentEvent, EntryId, SessionEntry, SessionId, SessionMeta};
+use medal_protocol::{
+    AgentEvent, CapabilityKind, ConcurrencySafety, EntryId, SessionEntry, SessionId, SessionMeta,
+    StopReason, TokenUsage, TurnId,
+};
 use medal_provider::{
     ModelCatalog, ProviderBuildOptions, UnconfiguredProvider,
     build_provider_from_catalog_entry_with_options, build_shared_http_client, is_loopback_base_url,
@@ -22,7 +29,11 @@ use medal_sandbox::{
     default_sandbox_for_platform_with_options,
 };
 use medal_store::{JsonlSessionStore, MemorySessionStore};
-use medal_tools::{BackgroundShellManager, CodingToolpack, FileReadTracker, TodoStore};
+use medal_tools::{
+    BackgroundShellManager, CodingToolpack, EditFileTool, FileReadTracker, GlobTool, GrepTool,
+    ListDirTool, MultiEditTool, ReadFileTool, ShellExecTool, TodoStore, WriteFileTool,
+};
+use serde_json::Value;
 use tempfile::TempDir;
 use tokio::sync::mpsc;
 
@@ -72,6 +83,11 @@ pub struct WiredSession {
 }
 
 impl WiredSession {
+    /// 返回当前会话的工具截断落盘目录路径（如已创建）。
+    pub fn spill_dir(&self) -> Option<&Path> {
+        self.spill_dir_path()
+    }
+
     /// 返回当前会话的工具截断落盘目录路径（如已创建）。
     pub fn spill_dir_path(&self) -> Option<&Path> {
         self.spill_dir.as_deref().map(TempDir::path)
@@ -418,6 +434,11 @@ pub async fn build_coding_registry_and_compactor_with_options(
 ) -> Result<(Arc<ToolRegistry>, Arc<dyn CompactionStrategy>), CliError> {
     let shared_http_client =
         build_shared_http_client(&cfg.http_client_config(), cfg.base_url.as_deref()).ok();
+    let file_tracker = Arc::new(if cfg.strict_read_before_edit {
+        FileReadTracker::strict()
+    } else {
+        FileReadTracker::new()
+    });
     build_coding_registry_and_compactor_with_shared(
         cfg,
         provider,
@@ -425,12 +446,215 @@ pub async fn build_coding_registry_and_compactor_with_options(
         policy,
         spill_dir,
         bg_shells,
-        Arc::new(FileReadTracker::new()),
+        file_tracker,
         Arc::new(TodoStore::new()),
         shared_http_client,
         opts,
     )
     .await
+}
+
+/// 按子代理独立会话 ID 隔离 [`FileReadTracker`]，确保不同子代理之间互不污染且严格遵守 `strict_read_before_edit`。
+struct SubagentFileTrackerPool {
+    trackers: RwLock<HashMap<SessionId, Arc<FileReadTracker>>>,
+    strict_read_before_edit: AtomicBool,
+}
+
+impl SubagentFileTrackerPool {
+    fn new(strict_read_before_edit: bool) -> Self {
+        Self {
+            trackers: RwLock::new(HashMap::new()),
+            strict_read_before_edit: AtomicBool::new(strict_read_before_edit),
+        }
+    }
+
+    fn tracker_for(&self, session_id: SessionId) -> Arc<FileReadTracker> {
+        if let Ok(guard) = self.trackers.read()
+            && let Some(existing) = guard.get(&session_id)
+        {
+            return Arc::clone(existing);
+        }
+        let strict = self.strict_read_before_edit.load(Ordering::Relaxed);
+        let fresh = Arc::new(if strict {
+            FileReadTracker::strict()
+        } else {
+            FileReadTracker::new()
+        });
+        if let Ok(mut guard) = self.trackers.write() {
+            return Arc::clone(guard.entry(session_id).or_insert(fresh));
+        }
+        fresh
+    }
+
+    fn remove(&self, session_id: SessionId) {
+        if let Ok(mut guard) = self.trackers.write() {
+            guard.remove(&session_id);
+        }
+    }
+}
+
+struct SubagentTrackerCleanupHook {
+    pool: Arc<SubagentFileTrackerPool>,
+}
+
+#[async_trait]
+impl Hook for SubagentTrackerCleanupHook {
+    fn name(&self) -> &'static str {
+        "subagent-file-tracker-cleanup"
+    }
+
+    async fn after_turn(
+        &self,
+        session_id: SessionId,
+        _turn_id: TurnId,
+        _usage: TokenUsage,
+        _stop_reason: StopReason,
+    ) -> Result<(), CoreError> {
+        self.pool.remove(session_id);
+        Ok(())
+    }
+}
+
+struct ScopedSubagentFileTool<T, F> {
+    template: T,
+    pool: Arc<SubagentFileTrackerPool>,
+    factory: F,
+}
+
+impl<T, F> ScopedSubagentFileTool<T, F>
+where
+    T: TypedTool,
+    F: Fn(Arc<FileReadTracker>) -> T + Send + Sync,
+{
+    fn new(pool: Arc<SubagentFileTrackerPool>, factory: F) -> Self {
+        let template = factory(Arc::new(FileReadTracker::new()));
+        Self {
+            template,
+            pool,
+            factory,
+        }
+    }
+}
+
+#[async_trait]
+impl<T, F> TypedTool for ScopedSubagentFileTool<T, F>
+where
+    T: TypedTool + 'static,
+    F: Fn(Arc<FileReadTracker>) -> T + Send + Sync,
+{
+    type Args = T::Args;
+
+    fn name(&self) -> &str {
+        self.template.name()
+    }
+
+    fn description(&self) -> &str {
+        self.template.description()
+    }
+
+    fn concurrency(&self) -> ConcurrencySafety {
+        self.template.concurrency()
+    }
+
+    fn capability(&self) -> CapabilityKind {
+        self.template.capability()
+    }
+
+    fn max_timeout(&self) -> Option<Duration> {
+        self.template.max_timeout()
+    }
+
+    fn concurrency_for(&self, input: &Value) -> ConcurrencySafety {
+        self.template.concurrency_for(input)
+    }
+
+    async fn execute_typed(
+        &self,
+        ctx: ToolContext,
+        args: Self::Args,
+    ) -> Result<ToolOutput, ToolError> {
+        let tracker = self.pool.tracker_for(ctx.session_id);
+        let tool = (self.factory)(tracker);
+        tool.execute_typed(ctx, args).await
+    }
+}
+
+fn build_subagent_base_registry(
+    pool: Arc<SubagentFileTrackerPool>,
+) -> Result<ToolRegistry, CoreError> {
+    let mut reg = ToolRegistry::new();
+    reg.register_typed(ScopedSubagentFileTool::new(
+        Arc::clone(&pool),
+        ReadFileTool::with_tracker,
+    ))?;
+    reg.register_typed(ListDirTool)?;
+    reg.register_typed(ScopedSubagentFileTool::new(
+        Arc::clone(&pool),
+        WriteFileTool::with_tracker,
+    ))?;
+    reg.register_typed(ScopedSubagentFileTool::new(
+        Arc::clone(&pool),
+        EditFileTool::with_tracker,
+    ))?;
+    reg.register_typed(ScopedSubagentFileTool::new(
+        pool,
+        MultiEditTool::with_tracker,
+    ))?;
+    reg.register_typed(GlobTool)?;
+    reg.register_typed(GrepTool)?;
+    reg.register_typed(ShellExecTool)?;
+    Ok(reg)
+}
+
+/// 根据 [`ResolvedConfig`] 构造权威的 [`RuntimeConfig`]（含全部护栏、沙箱与分叉恢复安全锁）。
+pub fn build_runtime_config(
+    cfg: &ResolvedConfig,
+    spill_path: Option<&Path>,
+    interactive: bool,
+) -> RuntimeConfig {
+    let truncation = TruncationConfig {
+        spill_dir: spill_path.map(Path::to_path_buf),
+        ..TruncationConfig::default()
+    };
+    let default_tool_timeout = Duration::from_secs(120);
+    let projection = ProjectionConfig {
+        model_override: Some(cfg.catalog_entry.model_id.clone()),
+        max_tokens: cfg.max_tokens,
+        thinking: cfg.thinking.clone(),
+        cache_ttl: cfg.cache_ttl,
+        ..ProjectionConfig::default()
+    };
+
+    RuntimeConfig {
+        model: cfg.model_id.clone(),
+        provider: Some(cfg.catalog_entry.provider_id.clone()),
+        system_prompt: cfg.system_prompt.clone(),
+        workspace_root: cfg.workspace_root.clone(),
+        budget: cfg.budget,
+        projection,
+        use_saved_thinking: false,
+        truncation,
+        default_tool_timeout,
+        max_turn_steps: cfg.max_turn_steps,
+        max_turn_duration: cfg.max_turn_duration_secs.map(Duration::from_secs),
+        max_provider_retries: cfg.max_provider_retries,
+        max_token_continuations: cfg.max_token_continuations,
+        max_todo_closure_nudges: cfg.max_todo_closure_nudges,
+        doom_loop_warn_threshold: cfg.doom_loop_warn_threshold,
+        doom_loop_break_threshold: cfg.doom_loop_break_threshold,
+        max_consecutive_error_steps: cfg.max_consecutive_error_steps,
+        synthesize_on_max_steps: cfg.synthesize_on_max_steps,
+        allow_user_questions: interactive,
+        sandbox_enabled: cfg.sandbox_enabled,
+        restore_mode_on_fork: cfg.resume.restore_mode && !cfg.explicit_cli_mode,
+        restore_bypass_modes_on_fork: cfg.resume.restore_bypass_modes,
+        read_only_locked: cfg.read_only,
+        lock_model_on_fork: !cfg.resume.restore_model
+            || cfg.explicit_cli_model
+            || cfg.explicit_cli_provider,
+        lock_thinking_on_fork: !cfg.resume.restore_effort || cfg.explicit_cli_effort,
+        ..RuntimeConfig::default()
+    }
 }
 
 /// 完整参数化构造工具注册表与压缩策略，同时显式注入跨热重载共享的 [`FileReadTracker`]、
@@ -454,24 +678,12 @@ pub async fn build_coding_registry_and_compactor_with_shared(
         Arc::clone(&estimator),
     ));
 
-    // 子代理仅使用基础 8 工具并接入独立内存存储，杜绝历史污染、套娃派生、后台进程泄漏与交互挂起。
-    let mut base_registry = ToolRegistry::new();
-    base_registry
-        .register_provider(&CodingToolpack::new())
-        .await?;
+    // 子代理仅使用基础 8 工具、独立内存存储与按子会话隔离的 FileReadTracker，
+    // 杜绝历史污染、套娃派生、后台进程泄漏、交互挂起与跨子代理文件快照污染。
+    let subagent_tracker_pool = Arc::new(SubagentFileTrackerPool::new(cfg.strict_read_before_edit));
+    let base_registry = build_subagent_base_registry(Arc::clone(&subagent_tracker_pool))?;
     let subagent_store: Arc<dyn SessionStore> = Arc::new(MemorySessionStore::new());
-    let truncation = TruncationConfig {
-        spill_dir: spill_dir.map(Path::to_path_buf),
-        ..TruncationConfig::default()
-    };
-    let default_tool_timeout = Duration::from_secs(120);
-    let projection = ProjectionConfig {
-        model_override: Some(cfg.catalog_entry.model_id.clone()),
-        max_tokens: cfg.max_tokens,
-        thinking: cfg.thinking.clone(),
-        cache_ttl: cfg.cache_ttl,
-        ..ProjectionConfig::default()
-    };
+    let rt_cfg = build_runtime_config(cfg, spill_dir, opts.interactive);
 
     let model_resolver = opts.catalog.as_ref().map(|catalog| {
         Arc::new(CatalogSubagentModelResolver {
@@ -493,17 +705,33 @@ pub async fn build_coding_registry_and_compactor_with_shared(
         sandbox: Arc::clone(sandbox),
         registry: Arc::new(base_registry),
         policy: policy.clone(),
-        hooks: Vec::new(),
+        hooks: vec![Arc::new(SubagentTrackerCleanupHook {
+            pool: subagent_tracker_pool,
+        })],
         compactor: Arc::clone(&compactor),
         estimator,
         budget: cfg.budget,
-        projection,
-        default_tool_timeout,
-        truncation,
+        projection: rt_cfg.projection.clone(),
+        default_tool_timeout: rt_cfg.default_tool_timeout,
+        default_timeout: cfg.subagent_timeout_secs.map(Duration::from_secs),
+        truncation: rt_cfg.truncation.clone(),
+        max_batch_inline_bytes: rt_cfg.max_batch_inline_bytes,
         sandbox_enabled: cfg.sandbox_enabled,
+        max_provider_retries: rt_cfg.max_provider_retries,
+        retry_base_delay: rt_cfg.retry_base_delay,
+        max_retry_delay: rt_cfg.max_retry_delay,
+        max_token_continuations: rt_cfg.max_token_continuations,
+        max_todo_closure_nudges: rt_cfg.max_todo_closure_nudges,
+        doom_loop_warn_threshold: rt_cfg.doom_loop_warn_threshold,
+        doom_loop_break_threshold: rt_cfg.doom_loop_break_threshold,
+        no_progress_warn_threshold: rt_cfg.no_progress_warn_threshold,
+        no_progress_break_threshold: rt_cfg.no_progress_break_threshold,
+        max_consecutive_error_steps: rt_cfg.max_consecutive_error_steps,
+        synthesize_on_max_steps: rt_cfg.synthesize_on_max_steps,
         model_resolver,
         concurrency_limit: None,
     }
+    .with_runtime_guardrails(&rt_cfg)
     .with_concurrency_limit(DEFAULT_SUBAGENT_MAX_CONCURRENCY);
 
     let parent_pack = CodingToolpack::new()
@@ -559,7 +787,13 @@ pub async fn spawn_wired_session_with_options(
         todo_store,
         shared_http_client,
     } = build_runtime_bundle(cfg, provider, opts).await?;
-    if resume.is_some() {
+    if resume.is_none() {
+        // 新建会话启动时的 `--model` / `--effort` / `--mode` 仅代表初始值，不应锁死会话内后续 `/rewind`；
+        // `read_only_locked` 与 `restore_bypass_modes_on_fork` 仍始终受安全策略强制约束。
+        runtime_cfg.restore_mode_on_fork = cfg.resume.restore_mode;
+        runtime_cfg.lock_model_on_fork = !cfg.resume.restore_model;
+        runtime_cfg.lock_thinking_on_fork = !cfg.resume.restore_effort;
+    } else {
         match cfg.resume_prompt {
             ResumePrompt::Saved => {}
             ResumePrompt::Replace => {
@@ -593,6 +827,17 @@ pub async fn spawn_wired_session_with_options(
 
     if let Some(target_entry) = fork {
         head_entry_id = apply_initial_fork(&handle, &mut events, session_id, target_entry).await?;
+    }
+
+    if resume.is_some() {
+        match handle.snapshot().await {
+            Ok(snap) => {
+                todo_store.set(snap.todos);
+            }
+            Err(err) => {
+                tracing::warn!(%err, "failed to hydrate TodoStore from resumed session snapshot");
+            }
+        }
     }
 
     Ok(WiredSession {
@@ -645,7 +890,11 @@ async fn build_runtime_bundle(
     let policy = build_policy_engine(cfg);
     let estimator: Arc<dyn TokenEstimator> = Arc::new(HeuristicTokenEstimator);
     let bg_shells = Arc::new(BackgroundShellManager::new());
-    let file_tracker = Arc::new(FileReadTracker::new());
+    let file_tracker = Arc::new(if cfg.strict_read_before_edit {
+        FileReadTracker::strict()
+    } else {
+        FileReadTracker::new()
+    });
     let todo_store = Arc::new(TodoStore::new());
     let shared_http_client =
         build_shared_http_client(&cfg.http_client_config(), cfg.base_url.as_deref()).ok();
@@ -663,32 +912,7 @@ async fn build_runtime_bundle(
     )
     .await?;
 
-    let truncation = TruncationConfig {
-        spill_dir: spill_path.map(Path::to_path_buf),
-        ..TruncationConfig::default()
-    };
-    let default_tool_timeout = Duration::from_secs(120);
-    let projection = ProjectionConfig {
-        model_override: Some(cfg.catalog_entry.model_id.clone()),
-        max_tokens: cfg.max_tokens,
-        thinking: cfg.thinking.clone(),
-        cache_ttl: cfg.cache_ttl,
-        ..ProjectionConfig::default()
-    };
-
-    let runtime_cfg = RuntimeConfig {
-        model: cfg.model_id.clone(),
-        system_prompt: cfg.system_prompt.clone(),
-        workspace_root: cfg.workspace_root.clone(),
-        budget: cfg.budget,
-        projection,
-        truncation,
-        default_tool_timeout,
-        max_turn_steps: cfg.max_turn_steps,
-        allow_user_questions: opts.interactive,
-        sandbox_enabled: cfg.sandbox_enabled,
-        ..RuntimeConfig::default()
-    };
+    let runtime_cfg = build_runtime_config(cfg, spill_path, opts.interactive);
 
     let deps = RuntimeDeps {
         provider,
@@ -1003,5 +1227,96 @@ mod tests {
                 .is_err()
         );
         assert!(sb.write_file_atomic(Path::new("out.txt"), b"x").is_err());
+    }
+
+    #[tokio::test]
+    async fn subagent_file_tracker_pool_isolates_sessions_and_enforces_strict_mode() {
+        let ws = tempdir().unwrap();
+        let file_path = ws.path().join("target.txt");
+        std::fs::write(&file_path, "hello world\n").unwrap();
+
+        let cli = Cli::parse_from(["medal", "-C", ws.path().to_str().unwrap(), "--no-sandbox"]);
+        let cfg = resolve_config_with_auth(
+            &cli,
+            None,
+            None,
+            &ModelCatalog::builtin(),
+            false,
+            &AuthStore::default(),
+            |_| None,
+        )
+        .unwrap();
+        let sandbox = build_sandbox_with_spill(&cfg, None).unwrap();
+
+        let pool = Arc::new(SubagentFileTrackerPool::new(true));
+        let reg = build_subagent_base_registry(Arc::clone(&pool)).unwrap();
+        let read_tool = reg.get("read_file").expect("read_file");
+        let edit_tool = reg.get("edit_file").expect("edit_file");
+
+        let sid_a = SessionId::new();
+        let sid_b = SessionId::new();
+        let make_ctx = |sid: SessionId| {
+            let (prog_tx, _prog_rx) = mpsc::channel(4);
+            ToolContext {
+                session_id: sid,
+                turn_id: TurnId::new(),
+                call_id: ToolCallId::new("c1").unwrap(),
+                workspace_root: cfg.workspace_root.clone(),
+                sandbox: Arc::clone(&sandbox),
+                cancel: CancellationToken::new(),
+                progress: medal_core::ProgressSender::new(prog_tx),
+                user_question: None,
+            }
+        };
+
+        // Subagent A reads target.txt
+        read_tool
+            .execute(make_ctx(sid_a), json!({ "path": "target.txt" }))
+            .await
+            .unwrap();
+
+        // Subagent B has NOT read target.txt -> strict read-before-edit must reject it!
+        let err_b = edit_tool
+            .execute(
+                make_ctx(sid_b),
+                json!({
+                    "path": "target.txt",
+                    "old_text": "hello",
+                    "new_text": "hi"
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err_b.to_string().contains("has not been read"),
+            "expected strict read-before-edit rejection for sibling subagent, got: {err_b}"
+        );
+
+        // Subagent A CAN edit target.txt because it read it
+        edit_tool
+            .execute(
+                make_ctx(sid_a),
+                json!({
+                    "path": "target.txt",
+                    "old_text": "hello",
+                    "new_text": "hi"
+                }),
+            )
+            .await
+            .unwrap();
+
+        // Cleanup hook removes subagent A's tracker after turn completion
+        let hook = SubagentTrackerCleanupHook {
+            pool: Arc::clone(&pool),
+        };
+        hook.after_turn(
+            sid_a,
+            TurnId::new(),
+            TokenUsage::default(),
+            StopReason::EndTurn,
+        )
+        .await
+        .unwrap();
+        assert!(!pool.trackers.read().unwrap().contains_key(&sid_a));
     }
 }

@@ -201,6 +201,7 @@ async fn build_initial_tui_state(
     ctrl: &SessionController,
     init_w: u16,
     history_path: &std::path::Path,
+    startup_notices: &[String],
 ) -> Result<TuiState, CliError> {
     let snap = ctrl.wired.handle.snapshot().await?;
     let mut state = TuiState::new(
@@ -212,6 +213,7 @@ async fn build_initial_tui_state(
     );
     state.show_live_thinking = ctrl.cfg.show_live_thinking;
     state.set_theme_config(&ctrl.cfg.tui_theme);
+    state.set_expand_config(ctrl.cfg.tui_expand.clone());
     state.apply_tui_event(
         TuiEvent::ProviderListUpdated(collect_provider_ids(ctrl)),
         init_w,
@@ -227,6 +229,15 @@ async fn build_initial_tui_state(
         let entries = ctrl.wired.handle.active_branch().await?;
         let hydrated = hydrate_from_entries(&entries, ctrl.cfg.catalog_entry.pricing);
         state.apply_tui_event(TuiEvent::HydrateHistory(hydrated), init_w);
+    }
+    for notice in startup_notices {
+        state.apply_tui_event(
+            TuiEvent::Notice {
+                text: notice.clone(),
+                is_error: false,
+            },
+            init_w,
+        );
     }
     Ok(state)
 }
@@ -263,6 +274,7 @@ pub async fn run_tui_session(
     auth_store: AuthStore,
     provider_ready: bool,
     startup_issues: Vec<StartupIssue>,
+    startup_notices: Vec<String>,
     initial_prompt: Option<String>,
 ) -> Result<(), CliError> {
     let mut term_guard = TerminalGuard::enter().map_err(map_tui_err)?;
@@ -280,7 +292,7 @@ pub async fn run_tui_session(
     );
     let init_w = current_terminal_width(&terminal);
     let history_path = ctrl.cfg.medal_home.join("history.txt");
-    let state = build_initial_tui_state(&ctrl, init_w, &history_path).await?;
+    let state = build_initial_tui_state(&ctrl, init_w, &history_path, &startup_notices).await?;
 
     let (file_tx, mut file_rx) = mpsc::channel(4);
     spawn_workspace_indexer(ctrl.cfg.workspace_root.clone(), file_tx);
@@ -304,7 +316,7 @@ pub async fn run_tui_session(
     });
     tui_ops::spawn_saved_provider_discoveries(&mut ctx);
 
-    let loop_res: Result<(), CliError> = async {
+    let loop_res: Result<(), CliError> = Box::pin(async {
         if let Some(first) = initial_prompt
             && !first.trim().is_empty()
         {
@@ -318,8 +330,8 @@ pub async fn run_tui_session(
             }
         }
         render_current_frame(&mut ctx.terminal, &mut ctx.state)?;
-        run_event_loop(&mut ctx, &mut file_rx, &mut bg_rx).await
-    }
+        Box::pin(run_event_loop(&mut ctx, &mut file_rx, &mut bg_rx)).await
+    })
     .await;
 
     let _ = ctx
@@ -530,6 +542,36 @@ async fn handle_crossterm_burst(
     }
 }
 
+async fn sync_fork_state_to_tui(ctx: &mut BridgeCtx, width: u16) -> Result<(), CliError> {
+    match ctx.ctrl.sync_after_fork_with_warnings().await {
+        Ok((_, warnings)) => {
+            ctx.state.apply_tui_event(
+                TuiEvent::PricingUpdated(ctx.ctrl.cfg.catalog_entry.pricing),
+                width,
+            );
+            for warn in warnings {
+                ctx.state.apply_tui_event(
+                    TuiEvent::Notice {
+                        text: warn,
+                        is_error: true,
+                    },
+                    width,
+                );
+            }
+        }
+        Err(err) => {
+            ctx.state.apply_tui_event(
+                TuiEvent::Notice {
+                    text: format!("failed to sync session state after fork: {err}"),
+                    is_error: true,
+                },
+                width,
+            );
+        }
+    }
+    sync_transcript_from_branch(ctx).await
+}
+
 async fn handle_agent_batch(
     first: AgentEvent,
     ctx: &mut BridgeCtx,
@@ -604,7 +646,7 @@ async fn handle_agent_batch(
     }
 
     if is_forked {
-        sync_transcript_from_branch(ctx).await?;
+        sync_fork_state_to_tui(ctx, width).await?;
     }
 
     // 在下一条排队消息开始之前应用本轮期间收到的模型元数据。

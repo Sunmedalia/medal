@@ -189,7 +189,7 @@ async fn explicit_config_edits_and_reload_are_isolated() -> TestResult {
         .await?;
     ctrl.reload_from_disk(None).await?;
     assert_eq!(ctrl.cfg.max_tokens, 500);
-    assert_eq!(ctrl.cfg.max_turn_steps, 24);
+    assert_eq!(ctrl.cfg.max_turn_steps, Some(24));
     assert_ne!(
         ctrl.cfg.base_url.as_deref(),
         Some("https://ignored.invalid")
@@ -412,8 +412,8 @@ async fn tampered_project_config_is_rejected_on_reload_after_persisted_trust() -
     );
     assert!(ctrl.project_cfg.is_none());
     assert_eq!(ctrl.policy_mode, PolicyMode::Standard);
-    assert!(ctrl.cfg.policy_rules.is_empty());
-    assert!(ctrl.cfg.config_warnings.is_empty());
+    assert_eq!(ctrl.cfg.policy_rules.len(), 0);
+    assert_eq!(ctrl.cfg.config_warnings, Vec::<String>::new());
 
     // Explicitly re-trusting picks up the updated digest and refreshes config_warnings
     ctrl.reload_from_disk(Some(true)).await?;
@@ -432,7 +432,379 @@ async fn tampered_project_config_is_rejected_on_reload_after_persisted_trust() -
     ctrl.reload_from_disk(None).await?;
     assert!(!ctrl.cfg.trust_project_config);
     assert!(ctrl.project_cfg.is_none());
-    assert!(ctrl.cfg.config_warnings.is_empty());
+    assert_eq!(ctrl.cfg.config_warnings, Vec::<String>::new());
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn resume_with_initial_fork_cannot_escalate_policy_under_read_only_cli_mode_or_no_bypass()
+-> TestResult {
+    use medal_core::SessionStore;
+    use medal_protocol::{EntryPayload, SessionEntry, SessionId};
+    use medal_store::JsonlSessionStore;
+
+    let root = tempdir()?;
+    let session_dir = root.path().join("sessions");
+    let store = JsonlSessionStore::new(&session_dir);
+    let sid = SessionId::new();
+
+    // Build a session where e2 enters DangerouslyBypassAll and e3 returns to Standard
+    let e1 = SessionEntry::new(
+        None,
+        1_000,
+        EntryPayload::SessionCreated {
+            model: "claude-sonnet-5-6".to_owned(),
+            provider: Some("anthropic".to_owned()),
+            system_prompt: "sys".to_owned(),
+            workspace_root: Some(root.path().display().to_string()),
+            thinking: None,
+            policy_mode: Some(PolicyMode::Standard),
+        },
+    );
+    let e2 = SessionEntry::new(
+        Some(e1.id),
+        2_000,
+        EntryPayload::PolicyModeChanged {
+            previous: PolicyMode::Standard,
+            current: PolicyMode::DangerouslyBypassAll,
+        },
+    );
+    let e3 = SessionEntry::new(
+        Some(e2.id),
+        3_000,
+        EntryPayload::PolicyModeChanged {
+            previous: PolicyMode::DangerouslyBypassAll,
+            current: PolicyMode::Standard,
+        },
+    );
+    for entry in [&e1, &e2, &e3] {
+        store.append(&sid, entry).await?;
+    }
+
+    let catalog = ModelCatalog::builtin();
+    let auth = AuthStore::default();
+
+    // Case 1: read_only (e.g. `medal review -r S --fork e2` or `--sandbox read-only`) stays Plan
+    let mut cli_ro = Cli::try_parse_from(["medal", "--no-sandbox"])?;
+    cli_ro.workspace = root.path().to_owned();
+    cli_ro.session_dir = Some(session_dir.clone());
+    let mut cfg_ro =
+        resolve_config_with_auth(&cli_ro, None, None, &catalog, false, &auth, |_| None)?;
+    cfg_ro.read_only = true;
+    cfg_ro.policy_mode = PolicyMode::Plan;
+    cfg_ro.explicit_cli_mode = true;
+    let (p_ro, _) = build_provider_for_interactive(&cfg_ro)?;
+    let wired_ro = spawn_wired_session(&cfg_ro, p_ro, Some(sid), Some(e2.id)).await?;
+    assert_eq!(
+        wired_ro.handle.snapshot().await?.policy_mode,
+        PolicyMode::Plan
+    );
+    wired_ro.shutdown().await;
+
+    // Case 2: explicit `--mode standard -r S --fork e2` stays Standard
+    let mut cli_std = Cli::try_parse_from(["medal", "--no-sandbox", "--mode", "standard"])?;
+    cli_std.workspace = root.path().to_owned();
+    cli_std.session_dir = Some(session_dir.clone());
+    let cfg_std = resolve_config_with_auth(&cli_std, None, None, &catalog, false, &auth, |_| None)?;
+    assert!(cfg_std.explicit_cli_mode);
+    let (p_std, _) = build_provider_for_interactive(&cfg_std)?;
+    let wired_std = spawn_wired_session(&cfg_std, p_std, Some(sid), Some(e2.id)).await?;
+    assert_eq!(
+        wired_std.handle.snapshot().await?.policy_mode,
+        PolicyMode::Standard
+    );
+    wired_std.shutdown().await;
+
+    // Case 3: `[resume] restore_bypass_modes = false` with `-r S --fork e2` stays Standard
+    let glob_no_bypass = medal_cli::config::FileConfig {
+        resume: Some(medal_cli::config::ResumeFileConfig {
+            restore_bypass_modes: Some(false),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut cli_nb = Cli::try_parse_from(["medal", "--no-sandbox"])?;
+    cli_nb.workspace = root.path().to_owned();
+    cli_nb.session_dir = Some(session_dir);
+    let cfg_nb = resolve_config_with_auth(
+        &cli_nb,
+        Some(glob_no_bypass),
+        None,
+        &catalog,
+        false,
+        &auth,
+        |_| None,
+    )?;
+    assert!(!cfg_nb.resume.restore_bypass_modes);
+    let (p_nb, _) = build_provider_for_interactive(&cfg_nb)?;
+    let wired_nb = spawn_wired_session(&cfg_nb, p_nb, Some(sid), Some(e2.id)).await?;
+    assert_eq!(
+        wired_nb.handle.snapshot().await?.policy_mode,
+        PolicyMode::Standard
+    );
+    wired_nb.shutdown().await;
+
+    Ok(())
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn rewind_legacy_session_before_model_changed_appends_no_spurious_entry_and_syncs_pricing()
+-> TestResult {
+    use medal_core::SessionStore;
+    use medal_protocol::{ContentBlock, EntryPayload, SessionEntry, SessionId};
+    use medal_store::JsonlSessionStore;
+
+    let root = tempdir()?;
+    let session_dir = root.path().join("sessions");
+    let store = JsonlSessionStore::new(&session_dir);
+    let sid = SessionId::new();
+
+    // Legacy session with `provider: None` on both root and ModelChanged
+    let e1 = SessionEntry::new(
+        None,
+        1_000,
+        EntryPayload::SessionCreated {
+            model: "claude-sonnet-5-6".to_owned(),
+            provider: None,
+            system_prompt: "sys".to_owned(),
+            workspace_root: Some(root.path().display().to_string()),
+            thinking: None,
+            policy_mode: None,
+        },
+    );
+    let e2 = SessionEntry::new(
+        Some(e1.id),
+        2_000,
+        EntryPayload::UserMessage {
+            content: vec![ContentBlock::text("turn 1")],
+        },
+    );
+    let e3 = SessionEntry::new(
+        Some(e2.id),
+        3_000,
+        EntryPayload::ModelChanged {
+            previous: "claude-sonnet-5-6".to_owned(),
+            current: "gpt-6.3-astra".to_owned(),
+            provider: None,
+        },
+    );
+    for entry in [&e1, &e2, &e3] {
+        store.append(&sid, entry).await?;
+    }
+
+    let catalog = ModelCatalog::builtin();
+    let mut auth = AuthStore::default();
+    auth.insert(
+        "anthropic",
+        medal_cli::auth::StoredCredential::ApiKey {
+            key: "sk-ant-test".to_owned(),
+            base_url: None,
+            protocol: None,
+        },
+    );
+    auth.insert(
+        "openai",
+        medal_cli::auth::StoredCredential::ApiKey {
+            key: "sk-oai-test".to_owned(),
+            base_url: None,
+            protocol: None,
+        },
+    );
+
+    let mut cli = Cli::try_parse_from(["medal", "--no-sandbox", "--model", "gpt-6.3-astra"])?;
+    cli.workspace = root.path().to_owned();
+    cli.session_dir = Some(session_dir.clone());
+    let mut cfg = resolve_config_with_auth(&cli, None, None, &catalog, false, &auth, |_| None)?;
+    cfg.explicit_cli_model = false;
+    cfg.medal_home = root.path().to_owned();
+    cfg.cache_path = root.path().join("cache.json");
+    let (provider, ready) = build_provider_for_interactive(&cfg)?;
+    let wired = spawn_wired_session(&cfg, provider, Some(sid), None).await?;
+    let mut ctrl = SessionController::with_auth_and_issues(
+        wired,
+        cfg,
+        None,
+        None,
+        catalog.clone(),
+        auth,
+        ready,
+        vec![],
+    );
+    let mut sink = TerminalRenderer::new(
+        Vec::new(),
+        Theme::new(false),
+        ctrl.cfg.catalog_entry.pricing,
+    );
+
+    // Rewind back to e2 (before ModelChanged -> gpt-6.3-astra) via /fork
+    ctrl.execute_slash("fork", &e2.id.to_string(), &mut sink)
+        .await?;
+
+    // Verify head, model, provider, pricing, and zero spurious ModelChanged entries appended!
+    assert_eq!(ctrl.wired.head_entry_id, Some(e2.id));
+    assert_eq!(ctrl.cfg.model_id, "claude-sonnet-5-6");
+    assert_eq!(ctrl.cfg.catalog_entry.provider_id, "anthropic");
+    assert!(ctrl.provider_ready);
+    assert_eq!(
+        sink.pricing(),
+        catalog
+            .lookup(Some("anthropic"), "claude-sonnet-5-6")
+            .and_then(|e| e.pricing)
+    );
+    let persisted = store.load_entries(&sid).await?;
+    let model_changed_count = persisted
+        .iter()
+        .filter(|e| matches!(e.payload, EntryPayload::ModelChanged { .. }))
+        .count();
+    assert_eq!(
+        model_changed_count, 1,
+        "rewinding a legacy session must NOT append a spurious ModelChanged entry"
+    );
+    assert!(
+        matches!(
+            persisted.last().map(|e| &e.payload),
+            Some(EntryPayload::BranchSwitched { target_entry_id }) if *target_entry_id == e2.id
+        ),
+        "last persisted entry must be BranchSwitched to e2, got: {:?}",
+        persisted.last()
+    );
+
+    ctrl.wired.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn switch_session_resets_previous_non_plan_mode_and_does_not_leak_outgoing_mode_or_thinking()
+-> TestResult {
+    use medal_core::{ReasoningEffort, SessionStore, ThinkingConfig};
+    use medal_protocol::{EntryPayload, SessionEntry, SessionId};
+    use medal_store::JsonlSessionStore;
+
+    let root = tempdir()?;
+    let session_dir = root.path().join("sessions");
+    let store = JsonlSessionStore::new(&session_dir);
+
+    // Target 1: session saved in Plan mode
+    let sid_plan = SessionId::new();
+    store
+        .append(
+            &sid_plan,
+            &SessionEntry::new(
+                None,
+                1_000,
+                EntryPayload::SessionCreated {
+                    model: "claude-sonnet-5-6".to_owned(),
+                    provider: Some("anthropic".to_owned()),
+                    system_prompt: "sys".to_owned(),
+                    workspace_root: Some(root.path().display().to_string()),
+                    thinking: Some(ThinkingConfig::adaptive(ReasoningEffort::Low)),
+                    policy_mode: Some(PolicyMode::Plan),
+                },
+            ),
+        )
+        .await?;
+
+    // Target 2: legacy session with policy_mode: None and thinking: None
+    let sid_legacy = SessionId::new();
+    store
+        .append(
+            &sid_legacy,
+            &SessionEntry::new(
+                None,
+                2_000,
+                EntryPayload::SessionCreated {
+                    model: "claude-sonnet-5-6".to_owned(),
+                    provider: None,
+                    system_prompt: "sys".to_owned(),
+                    workspace_root: Some(root.path().display().to_string()),
+                    thinking: None,
+                    policy_mode: None,
+                },
+            ),
+        )
+        .await?;
+
+    // Start controller in Standard baseline, then escalate active session to DangerouslyBypassAll + XHigh
+    let mut ctrl = controller(root.path(), &["--no-sandbox"]).await?;
+    let mut sink = TerminalRenderer::new(Vec::new(), Theme::new(false), None);
+    assert_eq!(ctrl.policy_mode, PolicyMode::Standard);
+    let baseline_thinking = ctrl.cfg.thinking.clone();
+
+    ctrl.set_policy_mode_live(PolicyMode::DangerouslyBypassAll, &mut sink)
+        .await?;
+    ctrl.set_thinking_live(ThinkingConfig::adaptive(ReasoningEffort::XHigh), &mut sink)
+        .await?;
+    assert_eq!(ctrl.policy_mode, PolicyMode::DangerouslyBypassAll);
+    assert_eq!(
+        ctrl.previous_non_plan_mode,
+        Some(PolicyMode::DangerouslyBypassAll)
+    );
+
+    // 1. Switch from DangerouslyBypassAll -> Plan session: previous_non_plan_mode MUST reset to None,
+    //    so `/plan off` restores Standard (NOT DangerouslyBypassAll!).
+    ctrl.switch_session(sid_plan, None, &mut sink).await?;
+    assert_eq!(ctrl.policy_mode, PolicyMode::Plan);
+    assert_eq!(ctrl.previous_non_plan_mode, None);
+    ctrl.execute_slash("plan", "off", &mut sink).await?;
+    assert_eq!(ctrl.policy_mode, PolicyMode::Standard);
+
+    // Escalate again, then switch to legacy session (policy_mode: None, thinking: None)
+    ctrl.set_policy_mode_live(PolicyMode::DangerouslyBypassAll, &mut sink)
+        .await?;
+    ctrl.set_thinking_live(ThinkingConfig::adaptive(ReasoningEffort::XHigh), &mut sink)
+        .await?;
+    ctrl.switch_session(sid_legacy, None, &mut sink).await?;
+    assert_eq!(
+        ctrl.policy_mode,
+        PolicyMode::Standard,
+        "legacy session must fall back to baseline policy_mode, not outgoing DangerouslyBypassAll"
+    );
+    assert_eq!(
+        ctrl.cfg.thinking, baseline_thinking,
+        "legacy session must fall back to baseline thinking, not outgoing XHigh"
+    );
+
+    ctrl.wired.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn reload_propagates_guardrails_and_strict_read_before_edit_live() -> TestResult {
+    let root = tempdir()?;
+    let global_toml = root.path().join("config.toml");
+    fs::write(
+        &global_toml,
+        "strict_read_before_edit = true\nmax_provider_retries = 3\ndoom_loop_warn_threshold = 2\ndoom_loop_break_threshold = 4\nsynthesize_on_max_steps = true\n",
+    )?;
+    let mut ctrl = controller(root.path(), &["--no-sandbox"]).await?;
+    assert!(ctrl.cfg.strict_read_before_edit);
+    assert!(ctrl.wired.file_tracker().require_read_before_edit());
+    assert_eq!(ctrl.cfg.max_provider_retries, 3);
+    assert_eq!(ctrl.cfg.doom_loop_warn_threshold, 2);
+    assert_eq!(ctrl.cfg.doom_loop_break_threshold, 4);
+
+    // Update config.toml on disk and run /reload (reload_from_disk)
+    fs::write(
+        &global_toml,
+        "strict_read_before_edit = false\nmax_provider_retries = 7\ndoom_loop_warn_threshold = 4\ndoom_loop_break_threshold = 9\nmax_token_continuations = 5\nmax_todo_closure_nudges = 4\nmax_consecutive_error_steps = 12\nsynthesize_on_max_steps = false\n",
+    )?;
+    ctrl.reload_from_disk(None).await?;
+
+    assert!(!ctrl.cfg.strict_read_before_edit);
+    assert!(
+        !ctrl.wired.file_tracker().require_read_before_edit(),
+        "live FileReadTracker must reflect reloaded strict_read_before_edit"
+    );
+    assert_eq!(ctrl.cfg.max_provider_retries, 7);
+    assert_eq!(ctrl.cfg.doom_loop_warn_threshold, 4);
+    assert_eq!(ctrl.cfg.doom_loop_break_threshold, 9);
+    assert_eq!(ctrl.cfg.max_token_continuations, 5);
+    assert_eq!(ctrl.cfg.max_todo_closure_nudges, 4);
+    assert_eq!(ctrl.cfg.max_consecutive_error_steps, 12);
+    assert!(!ctrl.cfg.synthesize_on_max_steps);
+
+    ctrl.wired.shutdown().await;
     Ok(())
 }

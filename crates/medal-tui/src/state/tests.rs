@@ -1715,7 +1715,7 @@ fn streaming_tool_call_delta_progress_ring_and_phase_status_strip_work() {
         },
         80,
     );
-    assert!(st.turn.streaming_tool_calls.is_empty());
+    assert_eq!(st.turn.streaming_tool_calls.len(), 0);
     assert_eq!(st.turn.phase(st.turn_pending), TurnPhase::RunningTools);
 
     for i in 1..=5 {
@@ -1861,7 +1861,7 @@ fn denied_or_blocked_tool_clears_streaming_call_and_preserves_markdown_order() {
         },
         80,
     );
-    assert!(st.turn.streaming_tool_calls.is_empty());
+    assert_eq!(st.turn.streaming_tool_calls.len(), 0);
 
     // 未经 ToolStarted 直接 ToolFinished（如策略拒绝或非法 JSON）也必须保持干净且顺序正确
     let cid2 = ToolCallId::new("call_blocked").unwrap();
@@ -1889,10 +1889,12 @@ fn denied_or_blocked_tool_clears_streaming_call_and_preserves_markdown_order() {
             is_error: true,
             output_preview: "unknown tool".to_owned(),
             output: Some("unknown tool".to_owned()),
+            spill_path: None,
+            original_output_bytes: None,
         },
         80,
     );
-    assert!(st.turn.streaming_tool_calls.is_empty());
+    assert_eq!(st.turn.streaming_tool_calls.len(), 0);
     assert_eq!(st.turn.phase(st.turn_pending), TurnPhase::Connecting);
     // 后续步骤文本不得拼接到工具之前的 Markdown 中
     st.apply_agent_event(
@@ -1996,7 +1998,7 @@ fn apply_agent_batch_defers_markdown_flush_to_single_batch_end_flush() {
         "expected exactly 1 batch-end Markdown flush"
     );
     let flushed = st.take_pending_scrollback();
-    assert!(!flushed.is_empty());
+    assert_ne!(flushed.len(), 0);
     assert_eq!(st.md_scrollback_flush_count, 1);
 
     // Even calling apply_agent_event in a loop defers flush until take_pending_scrollback()
@@ -2011,7 +2013,7 @@ fn apply_agent_batch_defers_markdown_flush_to_single_batch_end_flush() {
     }
     assert_eq!(st.md_scrollback_flush_count, 1);
     let flushed2 = st.take_pending_scrollback();
-    assert!(!flushed2.is_empty());
+    assert_ne!(flushed2.len(), 0);
     assert_eq!(st.md_scrollback_flush_count, 2);
 }
 
@@ -2343,4 +2345,523 @@ fn settings_effort_row_renders_with_per_level_colors() {
     assert_eq!(low_fg, st.theme.effort_low.fg);
     assert_eq!(xhigh_fg, st.theme.effort_xhigh.fg);
     assert_ne!(low_fg, xhigh_fg);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn ctrl_o_opens_tool_inspector_in_both_inline_and_fullscreen_and_loads_spill() {
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+
+    let mut st = test_state();
+    let tid = TurnId::new();
+    let cid = ToolCallId::new("c_spill").unwrap();
+    st.apply_agent_event(AgentEvent::TurnStarted { turn_id: tid }, 100);
+    st.apply_agent_event(
+        AgentEvent::ToolStarted {
+            turn_id: tid,
+            call_id: cid.clone(),
+            tool_name: "shell_exec".to_owned(),
+            input: Some(json!({"command": "cargo test --workspace && echo ok"})),
+        },
+        100,
+    );
+    st.apply_agent_event(
+        AgentEvent::ToolFinished {
+            turn_id: tid,
+            call_id: cid,
+            tool_name: "shell_exec".to_owned(),
+            is_error: false,
+            output_preview: "head line".to_owned(),
+            output: Some("head line\nclipped".to_owned()),
+            spill_path: Some("/tmp/spill-test.log".to_owned()),
+            original_output_bytes: Some(65_536),
+        },
+        100,
+    );
+
+    // Inline mode: Ctrl+O opens ToolInspector without switching to alt-screen
+    assert!(!st.is_fullscreen());
+    let acts = st.handle_key(
+        KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+        100,
+        30,
+    );
+    assert_eq!(acts, Vec::new());
+    assert!(!st.is_fullscreen());
+    assert!(matches!(st.overlay, Some(ActiveOverlay::ToolInspector(_))));
+
+    // Render inline viewport with drawer open
+    let h = desired_viewport_height(&st, 100, 30);
+    assert!(h >= 10, "drawer height too small: {h}");
+    let area = Rect::new(0, 0, 100, h);
+    let mut buf = Buffer::empty(area);
+    render_inline_viewport(&st, area, 30, &mut buf);
+    let rendered: String = buf
+        .content()
+        .iter()
+        .map(ratatui::buffer::Cell::symbol)
+        .collect();
+    assert!(rendered.contains("Tool Inspector"), "{rendered}");
+    assert!(rendered.contains("Load full spilled output"), "{rendered}");
+
+    // Press 'l' -> emits LoadSpillFile, then SpillFileLoaded updates entry and drawer
+    let load_acts = st.handle_key(key(KeyCode::Char('l')), 100, 30);
+    let Some(TuiAction::LoadSpillFile {
+        entry_idx,
+        spill_path,
+        transcript_generation,
+    }) = load_acts.first().cloned()
+    else {
+        panic!("expected LoadSpillFile, got {load_acts:?}");
+    };
+    assert_eq!(spill_path, "/tmp/spill-test.log");
+    assert_eq!(transcript_generation, st.transcript_generation);
+    st.apply_tui_event(
+        TuiEvent::SpillFileLoaded {
+            entry_idx,
+            spill_path,
+            transcript_generation,
+            result: Ok("FULL_SPILLED_CONTENT_LINE".to_owned()),
+        },
+        100,
+    );
+    let mut buf2 = Buffer::empty(area);
+    render_inline_viewport(&st, area, 30, &mut buf2);
+    let rendered2: String = buf2
+        .content()
+        .iter()
+        .map(ratatui::buffer::Cell::symbol)
+        .collect();
+    assert!(
+        rendered2.contains("FULL_SPILLED_CONTENT_LINE"),
+        "{rendered2}"
+    );
+
+    // Second Ctrl+O closes drawer
+    st.handle_key(
+        KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+        100,
+        30,
+    );
+    assert!(st.overlay.is_none());
+
+    // ExpandConfigUpdated updates state config cleanly
+    let custom_cfg = crate::transcript::ExpandConfig {
+        peek_command_lines: 6,
+        peek_output_lines: 12,
+        peek_output_step: 15,
+        peek_output_max_lines: 60,
+    };
+    st.apply_tui_event(TuiEvent::ExpandConfigUpdated(custom_cfg.clone()), 100);
+    assert_eq!(st.expand_config, custom_cfg);
+
+    // Fullscreen mode: Ctrl+O also opens ToolInspector
+    let _ = st.enter_fullscreen();
+    st.handle_key(
+        KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+        100,
+        30,
+    );
+    assert!(st.is_fullscreen());
+    assert!(matches!(st.overlay, Some(ActiveOverlay::ToolInspector(_))));
+}
+
+#[test]
+fn step_retry_discards_uncommitted_step_buffers_and_shows_retry_status() {
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+
+    let mut st = test_state();
+    let tid = TurnId::new();
+    let cid = ToolCallId::new("c_half").unwrap();
+    st.apply_agent_event(AgentEvent::TurnStarted { turn_id: tid }, 80);
+    st.apply_agent_event(
+        AgentEvent::ModelThinkingDelta {
+            turn_id: tid,
+            delta: "partial failed thought".to_owned(),
+        },
+        80,
+    );
+    st.apply_agent_event(
+        AgentEvent::ModelToolCallDelta {
+            turn_id: tid,
+            call_id: cid,
+            name: Some("read_file".to_owned()),
+            args_delta: "{\"path\":\"src/".to_owned(),
+        },
+        80,
+    );
+    st.apply_agent_event(
+        AgentEvent::ModelTextDelta {
+            turn_id: tid,
+            delta: "partial garbled text".to_owned(),
+        },
+        80,
+    );
+    assert_ne!(st.turn.markdown.full_markdown(), "");
+    assert_ne!(st.turn.streaming_tool_calls.len(), 0);
+
+    // StepRetry resets uncommitted buffers and surfaces transient status message
+    st.apply_agent_event(
+        AgentEvent::StepRetry {
+            turn_id: tid,
+            attempt: 2,
+            max_attempts: 5,
+            reason: "connection reset".to_owned(),
+            delay_ms: 1500,
+        },
+        80,
+    );
+    assert_eq!(st.turn.thinking_buf, "");
+    assert_eq!(st.turn.streaming_tool_calls.len(), 0);
+    assert_eq!(st.turn.markdown.full_markdown(), "");
+    assert_eq!(
+        st.turn.retry_status.as_deref(),
+        Some("↻ Retrying step (2/5) in 1.5s: connection reset")
+    );
+
+    // Status strip displays the retry message
+    let area = Rect::new(0, 0, 80, 1);
+    let mut buf = Buffer::empty(area);
+    crate::widgets::render_status_strip(&st, area, &mut buf);
+    let strip: String = buf
+        .content()
+        .iter()
+        .map(ratatui::buffer::Cell::symbol)
+        .collect();
+    assert!(
+        strip.contains("↻ Retrying step (2/5) in 1.5s: connection reset"),
+        "{strip}"
+    );
+
+    // Resuming streaming clears retry_status and renders clean output without garbled tail
+    st.apply_agent_event(
+        AgentEvent::ModelTextDelta {
+            turn_id: tid,
+            delta: "Clean retried answer.".to_owned(),
+        },
+        80,
+    );
+    assert!(st.turn.retry_status.is_none());
+    assert_eq!(st.turn.markdown.full_markdown(), "Clean retried answer.");
+}
+
+#[test]
+fn stale_spill_file_loaded_after_reset_or_sync_is_silently_discarded() {
+    let mut st = test_state();
+    let tid = TurnId::new();
+    let cid = ToolCallId::new("c_old").unwrap();
+    st.apply_agent_event(AgentEvent::TurnStarted { turn_id: tid }, 80);
+    st.apply_agent_event(
+        AgentEvent::ToolFinished {
+            turn_id: tid,
+            call_id: cid,
+            tool_name: "shell_exec".to_owned(),
+            is_error: false,
+            output_preview: "old preview".to_owned(),
+            output: Some("old clipped".to_owned()),
+            spill_path: Some("/tmp/old-session-spill.log".to_owned()),
+            original_output_bytes: Some(12_345),
+        },
+        80,
+    );
+
+    // Open inspector and trigger async LoadSpillFile
+    assert!(st.open_latest_tool_inspector());
+    let acts = st.handle_key(key(KeyCode::Char('l')), 80, 24);
+    let Some(TuiAction::LoadSpillFile {
+        entry_idx,
+        spill_path,
+        transcript_generation: old_gen,
+    }) = acts.first().cloned()
+    else {
+        panic!("expected LoadSpillFile, got {acts:?}");
+    };
+    assert_eq!(entry_idx, 1);
+
+    // SyncTranscript replaces transcript with a NEW entry at the exact same entry_idx (1)
+    let replacement = TranscriptEntry::ToolExecution {
+        call_id: "c_new".to_owned(),
+        tool_name: "shell_exec".to_owned(),
+        header_summary: "Bash(new)".to_owned(),
+        input: None,
+        output_preview: "new preview".to_owned(),
+        full_output: Some("new clipped".to_owned()),
+        spill_path: Some("/tmp/new-branch-spill.log".to_owned()),
+        original_output_bytes: Some(9_999),
+        loaded_spill_output: None,
+        is_error: false,
+        duration_ms: 5,
+    };
+    st.apply_tui_event(TuiEvent::SyncTranscript(vec![replacement.clone()]), 80);
+    // M9: SyncTranscript must close the open ToolInspector
+    assert!(st.overlay.is_none());
+    assert_ne!(st.transcript_generation, old_gen);
+
+    // Stale SpillFileLoaded from old generation arrives -> must be silently ignored
+    st.apply_tui_event(
+        TuiEvent::SpillFileLoaded {
+            entry_idx,
+            spill_path: spill_path.clone(),
+            transcript_generation: old_gen,
+            result: Ok("CORRUPTED_OLD_SESSION_DATA".to_owned()),
+        },
+        80,
+    );
+    assert_eq!(st.transcript.entries()[1], replacement);
+
+    // Even with current generation, mismatched spill_path must be silently ignored
+    st.apply_tui_event(
+        TuiEvent::SpillFileLoaded {
+            entry_idx,
+            spill_path: "/tmp/wrong-path.log".to_owned(),
+            transcript_generation: st.transcript_generation,
+            result: Ok("CORRUPTED_WRONG_PATH_DATA".to_owned()),
+        },
+        80,
+    );
+    assert_eq!(st.transcript.entries()[1], replacement);
+
+    // ResetSession also increments generation and closes ToolInspector
+    assert!(st.open_latest_tool_inspector());
+    assert!(matches!(st.overlay, Some(ActiveOverlay::ToolInspector(_))));
+    let gen_before_reset = st.transcript_generation;
+    let sess = st.session.clone();
+    let banner = match &st.transcript.entries()[0] {
+        TranscriptEntry::Banner(b) => b.clone(),
+        other => panic!("expected banner at 0, got {other:?}"),
+    };
+    st.apply_tui_event(
+        TuiEvent::ResetSession {
+            session: Box::new(sess),
+            banner: Box::new(banner),
+            history: vec![replacement.clone()],
+        },
+        80,
+    );
+    assert!(st.overlay.is_none());
+    assert_ne!(st.transcript_generation, gen_before_reset);
+    st.apply_tui_event(
+        TuiEvent::SpillFileLoaded {
+            entry_idx: 1,
+            spill_path: "/tmp/new-branch-spill.log".to_owned(),
+            transcript_generation: gen_before_reset,
+            result: Err("stale error must not push notice".to_owned()),
+        },
+        80,
+    );
+    assert_eq!(st.transcript.entries().len(), 2);
+    assert_eq!(st.transcript.entries()[1], replacement);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn step_retry_rolls_back_ghost_thinking_bytes_and_inline_scrollback() {
+    let mut st = test_state();
+    let _ = st.take_pending_scrollback();
+    let tid = TurnId::new();
+    st.apply_agent_event(AgentEvent::TurnStarted { turn_id: tid }, 80);
+
+    // Attempt 1: Thinking -> Text (flushes ghost Thinking into transcript & pending_scrollback)
+    st.apply_agent_batch(
+        vec![
+            AgentEvent::ModelThinkingDelta {
+                turn_id: tid,
+                delta: "aborted thought".to_owned(),
+            },
+            AgentEvent::ModelTextDelta {
+                turn_id: tid,
+                delta: "aborted paragraph\n\nstill streaming".to_owned(),
+            },
+        ],
+        80,
+    );
+    assert!(
+        st.transcript.entries().iter().any(
+            |e| matches!(e, TranscriptEntry::Thinking { text, .. } if text == "aborted thought")
+        )
+    );
+    assert_ne!(st.pending_scrollback.len(), 0);
+
+    // StepRetry BEFORE take_pending_scrollback: discards ghost Thinking, bytes, AND pending_scrollback with NO divider
+    st.apply_agent_event(
+        AgentEvent::StepRetry {
+            turn_id: tid,
+            attempt: 1,
+            max_attempts: 3,
+            reason: "stream reset".to_owned(),
+            delay_ms: 500,
+        },
+        80,
+    );
+    assert!(
+        !st.transcript
+            .entries()
+            .iter()
+            .any(|e| matches!(e, TranscriptEntry::Thinking { .. }))
+    );
+    assert_eq!(st.turn.thinking_bytes, 0);
+    assert_eq!(st.turn.text_bytes, 0);
+    assert_eq!(st.take_pending_scrollback().len(), 0);
+
+    // Attempt 2: stream AND flush into native terminal scrollback before a second retry
+    st.apply_agent_batch(
+        vec![
+            AgentEvent::ModelThinkingDelta {
+                turn_id: tid,
+                delta: "second aborted thought".to_owned(),
+            },
+            AgentEvent::ModelTextDelta {
+                turn_id: tid,
+                delta: "flushed partial paragraph\n\n".to_owned(),
+            },
+        ],
+        80,
+    );
+    let flushed_lines = st.take_pending_scrollback();
+    assert_ne!(flushed_lines.len(), 0);
+    assert!(st.turn.step_scrollback_flushed);
+
+    st.apply_agent_event(
+        AgentEvent::StepRetry {
+            turn_id: tid,
+            attempt: 2,
+            max_attempts: 3,
+            reason: "upstream 502".to_owned(),
+            delay_ms: 1000,
+        },
+        80,
+    );
+    assert!(!st.turn.step_scrollback_flushed);
+    let divider_text: String = st
+        .take_pending_scrollback()
+        .iter()
+        .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref()))
+        .collect();
+    assert!(
+        divider_text.contains("retrying step (2/3)")
+            && divider_text.contains("previous partial output discarded"),
+        "{divider_text}"
+    );
+
+    // Attempt 3 succeeds: only ONE Thinking entry and exact byte counts
+    st.apply_agent_batch(
+        vec![
+            AgentEvent::ModelThinkingDelta {
+                turn_id: tid,
+                delta: "clean thought".to_owned(),
+            },
+            AgentEvent::ModelTextDelta {
+                turn_id: tid,
+                delta: "clean answer".to_owned(),
+            },
+            AgentEvent::TurnCompleted {
+                turn_id: tid,
+                usage: TokenUsage::default(),
+                stop_reason: StopReason::EndTurn,
+            },
+        ],
+        80,
+    );
+    let thinkings: Vec<&str> = st
+        .transcript
+        .entries()
+        .iter()
+        .filter_map(|e| match e {
+            TranscriptEntry::Thinking { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(thinkings, vec!["clean thought"]);
+    assert_eq!(st.turn.thinking_bytes, "clean thought".len());
+    assert_eq!(st.turn.text_bytes, "clean answer".len());
+}
+
+#[test]
+fn model_tool_call_dropped_and_model_step_reset_clean_partial_state() {
+    let mut st = test_state();
+    let _ = st.take_pending_scrollback();
+    let tid = TurnId::new();
+    let c_drop = ToolCallId::new("c_trunc").unwrap();
+    let c_keep = ToolCallId::new("c_good").unwrap();
+    st.apply_agent_event(AgentEvent::TurnStarted { turn_id: tid }, 80);
+
+    st.apply_agent_event(
+        AgentEvent::ModelToolCallDelta {
+            turn_id: tid,
+            call_id: c_drop.clone(),
+            name: Some("write_file".to_owned()),
+            args_delta: "{\"path\":\"a.rs\",\"content\":\"half".to_owned(),
+        },
+        80,
+    );
+    st.apply_agent_event(
+        AgentEvent::ModelToolCallDelta {
+            turn_id: tid,
+            call_id: c_keep.clone(),
+            name: Some("read_file".to_owned()),
+            args_delta: "{\"path\":\"b.rs\"}".to_owned(),
+        },
+        80,
+    );
+    st.fullscreen.expanded_live_tools.insert(c_drop.clone());
+    assert_eq!(st.turn.streaming_tool_calls.len(), 2);
+
+    // ModelToolCallDropped removes ONLY the dropped call
+    st.apply_agent_event(
+        AgentEvent::ModelToolCallDropped {
+            turn_id: tid,
+            call_id: c_drop.clone(),
+        },
+        80,
+    );
+    assert_eq!(st.turn.streaming_tool_calls.len(), 1);
+    assert_eq!(st.turn.streaming_tool_calls[0].call_id, "c_good");
+    assert!(!st.fullscreen.expanded_live_tools.contains(&c_drop));
+
+    // Emit partial thinking + text and flush to inline scrollback, then ModelStepReset
+    st.apply_agent_batch(
+        vec![
+            AgentEvent::ModelThinkingDelta {
+                turn_id: tid,
+                delta: "aborted synthesis thought".to_owned(),
+            },
+            AgentEvent::ModelTextDelta {
+                turn_id: tid,
+                delta: "aborted partial line\n\n".to_owned(),
+            },
+        ],
+        80,
+    );
+    assert_ne!(st.take_pending_scrollback().len(), 0);
+
+    st.apply_agent_event(
+        AgentEvent::ModelStepReset {
+            turn_id: tid,
+            reason: "wall-clock timeout".to_owned(),
+        },
+        80,
+    );
+    assert_eq!(st.turn.thinking_buf, "");
+    assert_eq!(st.turn.markdown.full_markdown(), "");
+    assert_eq!(st.turn.streaming_tool_calls.len(), 0);
+    assert_eq!(st.turn.thinking_bytes, 0);
+    assert_eq!(st.turn.text_bytes, 0);
+    assert!(
+        !st.transcript
+            .entries()
+            .iter()
+            .any(|e| matches!(e, TranscriptEntry::Thinking { .. }))
+    );
+    let reset_notice: String = st
+        .take_pending_scrollback()
+        .iter()
+        .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref()))
+        .collect();
+    assert!(
+        reset_notice.contains("wall-clock timeout")
+            && reset_notice.contains("previous partial output discarded"),
+        "{reset_notice}"
+    );
 }

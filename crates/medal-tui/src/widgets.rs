@@ -1,10 +1,11 @@
 //! 底部动态视口布局编排器：流式尾部、多工具并发进度、状态条、覆盖层、编辑器与自适应状态栏。
 
-use medal_protocol::TodoStatus;
+use medal_protocol::{TodoStatus, ToolCallId};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
+use serde_json::Value;
 
 use crate::composer::ComposerRenderCtx;
 use crate::fullscreen::status_bar_view_from_state;
@@ -14,10 +15,13 @@ use crate::popup::{
 };
 use crate::state::{TuiState, TurnPhase};
 use crate::status_bar::{desired_status_bar_height, render_status_bar};
+use crate::transcript::format_shell_command_lines;
 use crate::wrap::{compact_model_display, truncate_line_to_width, truncate_str_to_width};
 
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const MAX_INLINE_TOOL_PROGRESS_LINES: usize = 3;
+const MAX_LIVE_TOOL_PEEK_CMD_LINES: usize = 8;
+const MAX_LIVE_TOOL_PEEK_PROGRESS_LINES: usize = 24;
 
 /// 根据当前状态与终端尺寸计算底部动态视口所需总行数。
 pub fn desired_viewport_height(state: &TuiState, screen_width: u16, screen_height: u16) -> u16 {
@@ -211,6 +215,16 @@ pub(crate) fn push_streaming_tool_call_lines(state: &TuiState, lines: &mut Vec<L
 }
 
 pub(crate) fn push_streaming_tools_lines(state: &TuiState, lines: &mut Vec<Line<'static>>) {
+    let mut ignored = Vec::new();
+    push_streaming_tools_lines_with_owners(state, lines, &mut ignored);
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn push_streaming_tools_lines_with_owners(
+    state: &TuiState,
+    lines: &mut Vec<Line<'static>>,
+    row_owners: &mut Vec<(Option<ToolCallId>, bool)>,
+) {
     let theme = &state.theme;
     let spinner =
         SPINNER_FRAMES[usize::try_from(state.tick_count).unwrap_or(0) % SPINNER_FRAMES.len()];
@@ -222,29 +236,98 @@ pub(crate) fn push_streaming_tools_lines(state: &TuiState, lines: &mut Vec<Line<
             ),
             theme.info,
         )));
+        row_owners.push((None, false));
     }
     for tool in &state.turn.active_tools {
         let elapsed_ms = state.elapsed_ms.saturating_sub(tool.started_ms);
         let dur = format_duration_tenths(elapsed_ms);
-        lines.push(Line::from(vec![
-            Span::styled(format!("{spinner} "), theme.tool_running),
-            Span::styled(escape_untrusted_text(&tool.header), theme.bold),
-            Span::styled(format!("  [{dur}]"), theme.tool_meta),
-        ]));
+        let call_id = ToolCallId::new(tool.call_id.clone()).ok();
+        let expanded = state.is_fullscreen()
+            && call_id
+                .as_ref()
+                .is_some_and(|cid| state.fullscreen.expanded_live_tools.contains(cid));
+
+        let mut header_spans = Vec::new();
+        if state.is_fullscreen() {
+            header_spans.push(Span::styled(if expanded { "▾ " } else { "▸ " }, theme.dim));
+        }
+        header_spans.push(Span::styled(format!("{spinner} "), theme.tool_running));
+        header_spans.push(Span::styled(
+            escape_untrusted_text(&tool.header),
+            theme.bold,
+        ));
+        header_spans.push(Span::styled(format!("  [{dur}]"), theme.tool_meta));
+        lines.push(Line::from(header_spans));
+        row_owners.push((call_id.clone(), true));
+
+        // 单个活跃工具展开时：先展示格式化后的命令（上限 8 行），再展示受控上限的最近进度行（最多 24 行）
+        if expanded && let Some(input) = &tool.input {
+            let cmd_lines: Vec<String> =
+                if matches!(tool.tool_name.as_str(), "shell_exec" | "shell_bg_start") {
+                    input
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .map(format_shell_command_lines)
+                        .unwrap_or_default()
+                } else if tool.tool_name == "spawn_subagent" {
+                    input
+                        .get("prompt")
+                        .or_else(|| input.get("task"))
+                        .and_then(Value::as_str)
+                        .map(|p| p.lines().map(str::to_owned).collect())
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+            if !cmd_lines.is_empty() {
+                if cmd_lines.len() <= MAX_LIVE_TOOL_PEEK_CMD_LINES {
+                    for (idx, line) in cmd_lines.iter().enumerate() {
+                        let pfx = if idx == 0 { "  │ $ " } else { "  │   " };
+                        lines.push(Line::from(vec![
+                            Span::styled(pfx, theme.dim),
+                            Span::styled(escape_untrusted_text(line), theme.shell_accent),
+                        ]));
+                        row_owners.push((call_id.clone(), false));
+                    }
+                } else {
+                    let head_n = MAX_LIVE_TOOL_PEEK_CMD_LINES.saturating_sub(2);
+                    let omitted = cmd_lines.len().saturating_sub(head_n + 2);
+                    for (idx, line) in cmd_lines.iter().take(head_n).enumerate() {
+                        let pfx = if idx == 0 { "  │ $ " } else { "  │   " };
+                        lines.push(Line::from(vec![
+                            Span::styled(pfx, theme.dim),
+                            Span::styled(escape_untrusted_text(line), theme.shell_accent),
+                        ]));
+                        row_owners.push((call_id.clone(), false));
+                    }
+                    lines.push(Line::from(Span::styled(
+                        format!("  │ … +{omitted} more cmd line(s)"),
+                        theme.dim,
+                    )));
+                    row_owners.push((call_id.clone(), false));
+                    for line in cmd_lines.iter().skip(cmd_lines.len().saturating_sub(2)) {
+                        lines.push(Line::from(vec![
+                            Span::styled("  │   ", theme.dim),
+                            Span::styled(escape_untrusted_text(line), theme.shell_accent),
+                        ]));
+                        row_owners.push((call_id.clone(), false));
+                    }
+                }
+            }
+        }
+
         if !tool.progress_lines.is_empty() {
-            let expand_tools = state.is_fullscreen() && state.fullscreen.live_tools_expanded;
-            let shown_skip = if expand_tools {
-                0
+            let max_prog = if expanded {
+                MAX_LIVE_TOOL_PEEK_PROGRESS_LINES
             } else {
-                tool.progress_lines
-                    .len()
-                    .saturating_sub(MAX_INLINE_TOOL_PROGRESS_LINES)
+                MAX_INLINE_TOOL_PROGRESS_LINES
             };
+            let shown_skip = tool.progress_lines.len().saturating_sub(max_prog);
             let shown_len = tool.progress_lines.len().saturating_sub(shown_skip);
             if tool.total_progress_lines > shown_len {
                 let omitted = tool.total_progress_lines.saturating_sub(shown_len);
-                let hint = if state.is_fullscreen() && !expand_tools {
-                    " (click or Alt+E to expand)"
+                let hint = if state.is_fullscreen() && !expanded {
+                    " (click or Alt+E to peek)"
                 } else {
                     ""
                 };
@@ -252,6 +335,7 @@ pub(crate) fn push_streaming_tools_lines(state: &TuiState, lines: &mut Vec<Line<
                     format!("    … +{omitted} earlier line(s){hint}"),
                     theme.dim,
                 )));
+                row_owners.push((call_id.clone(), false));
             }
             for (idx, prog) in tool.progress_lines.iter().skip(shown_skip).enumerate() {
                 let pfx = if idx == 0 { "  ⎿ " } else { "    " };
@@ -259,12 +343,14 @@ pub(crate) fn push_streaming_tools_lines(state: &TuiState, lines: &mut Vec<Line<
                     Span::styled(pfx, theme.dim),
                     Span::styled(escape_untrusted_text(prog), theme.dim),
                 ]));
+                row_owners.push((call_id.clone(), false));
             }
         } else if let Some(prog) = &tool.progress {
             lines.push(Line::from(vec![
                 Span::styled("  ⎿ ", theme.dim),
                 Span::styled(escape_untrusted_text(prog), theme.dim),
             ]));
+            row_owners.push((call_id.clone(), false));
         }
     }
 }
@@ -358,54 +444,64 @@ pub(crate) fn render_status_strip(state: &TuiState, area: Rect, buf: &mut Buffer
             theme.info,
         ));
     } else if state.is_busy() {
-        let elapsed_ms = state.elapsed_ms.saturating_sub(state.turn.started_ms);
-        let dur = format_duration_tenths(elapsed_ms);
-        let status_label = match state.turn.phase(state.turn_pending) {
-            TurnPhase::Connecting | TurnPhase::Idle => {
-                format!("{spinner} Waiting for model ({dur} · Esc interrupt)")
-            }
-            TurnPhase::Thinking => {
-                let lines = state.turn.thinking_buf.lines().count().max(1);
-                format!("{spinner} Thinking ({dur} · {lines} lines · Esc interrupt)")
-            }
-            TurnPhase::Streaming => {
-                let sz = format_bytes_compact(state.turn.text_bytes);
-                format!("{spinner} Streaming ({dur} · {sz} · Esc interrupt)")
-            }
-            TurnPhase::PreparingTool => {
-                let label =
-                    escape_untrusted_text(&state.turn.streaming_tool_calls.last().map_or_else(
-                        || "tool".to_owned(),
-                        crate::state::StreamingToolCallState::display_header,
-                    ));
-                let total_b: usize = state
-                    .turn
-                    .streaming_tool_calls
-                    .iter()
-                    .map(|c| c.args_bytes)
-                    .sum();
+        if let Some(ref retry_msg) = state.turn.retry_status {
+            spans.push(Span::styled(
                 format!(
-                    "{spinner} Preparing {label} ({dur} · {} · Esc interrupt)",
-                    format_bytes_compact(total_b)
-                )
-            }
-            TurnPhase::RunningTools => {
-                let n = state.turn.active_tools.len();
-                if n == 1 {
-                    let h = escape_untrusted_text(
-                        state
-                            .turn
-                            .active_tools
-                            .first()
-                            .map_or("tool", |t| t.header.as_str()),
-                    );
-                    format!("{spinner} Running {h} ({dur} · Esc interrupt)")
-                } else {
-                    format!("{spinner} Running {n} tools ({dur} · Esc interrupt)")
+                    "{spinner} {} (Esc interrupt)",
+                    escape_untrusted_text(retry_msg)
+                ),
+                theme.warn,
+            ));
+        } else {
+            let elapsed_ms = state.elapsed_ms.saturating_sub(state.turn.started_ms);
+            let dur = format_duration_tenths(elapsed_ms);
+            let status_label = match state.turn.phase(state.turn_pending) {
+                TurnPhase::Connecting | TurnPhase::Idle => {
+                    format!("{spinner} Waiting for model ({dur} · Esc interrupt)")
                 }
-            }
-        };
-        spans.push(Span::styled(status_label, theme.info));
+                TurnPhase::Thinking => {
+                    let lines = state.turn.thinking_buf.lines().count().max(1);
+                    format!("{spinner} Thinking ({dur} · {lines} lines · Esc interrupt)")
+                }
+                TurnPhase::Streaming => {
+                    let sz = format_bytes_compact(state.turn.text_bytes);
+                    format!("{spinner} Streaming ({dur} · {sz} · Esc interrupt)")
+                }
+                TurnPhase::PreparingTool => {
+                    let label =
+                        escape_untrusted_text(&state.turn.streaming_tool_calls.last().map_or_else(
+                            || "tool".to_owned(),
+                            crate::state::StreamingToolCallState::display_header,
+                        ));
+                    let total_b: usize = state
+                        .turn
+                        .streaming_tool_calls
+                        .iter()
+                        .map(|c| c.args_bytes)
+                        .sum();
+                    format!(
+                        "{spinner} Preparing {label} ({dur} · {} · Esc interrupt)",
+                        format_bytes_compact(total_b)
+                    )
+                }
+                TurnPhase::RunningTools => {
+                    let n = state.turn.active_tools.len();
+                    if n == 1 {
+                        let h = escape_untrusted_text(
+                            state
+                                .turn
+                                .active_tools
+                                .first()
+                                .map_or("tool", |t| t.header.as_str()),
+                        );
+                        format!("{spinner} Running {h} ({dur} · Esc interrupt)")
+                    } else {
+                        format!("{spinner} Running {n} tools ({dur} · Esc interrupt)")
+                    }
+                }
+            };
+            spans.push(Span::styled(status_label, theme.info));
+        }
     } else if let Some(ref bg) = state.bg_activity {
         spans.push(Span::styled(format!("{spinner} {bg}"), theme.info));
     }
@@ -562,6 +658,7 @@ fn render_overlay_area(
             sb.render(&view, area, buf, theme)
         }
         ActiveOverlay::Doctor(doctor) => doctor.render(area, buf, theme),
+        ActiveOverlay::ToolInspector(insp) => insp.render(&state.transcript, area, buf, theme),
         ActiveOverlay::QuickSelect(q) => q.render(area, buf, theme),
         ActiveOverlay::Help { scroll } => {
             render_help_overlay(*scroll, &state.commands, area, buf, theme);
@@ -700,14 +797,15 @@ mod tests {
             call_id: "c1".to_owned(),
             tool_name: "shell_exec".to_owned(),
             header: "Bash(seq 1 5)".to_owned(),
-            input: None,
+            input: Some(serde_json::json!({"command": "seq 1 5 && echo done"})),
             started_tick: 0,
             started_ms: 0,
             progress: None,
             progress_lines: (1..=5).map(|i| format!("l{i}")).collect(),
             total_progress_lines: 5,
         });
-        st.fullscreen.live_tools_expanded = false;
+        let cid = ToolCallId::new("c1").unwrap();
+        st.fullscreen.expanded_live_tools.clear();
         let mut compact = Vec::new();
         push_streaming_tools_lines(&st, &mut compact);
         assert!(!compact.iter().any(|l| {
@@ -715,13 +813,15 @@ mod tests {
             s.contains("l1")
         }));
 
-        st.fullscreen.live_tools_expanded = true;
+        st.fullscreen.expanded_live_tools.insert(cid);
         let mut expanded = Vec::new();
         push_streaming_tools_lines(&st, &mut expanded);
         let text: Vec<String> = expanded
             .iter()
             .map(|l| l.spans.iter().map(|sp| sp.content.as_ref()).collect())
             .collect();
+        assert!(text.iter().any(|l| l.contains("$ seq 1 5 &&")), "{text:?}");
+        assert!(text.iter().any(|l| l.contains("echo done")), "{text:?}");
         assert!(text.iter().any(|l| l.contains("l1")), "{text:?}");
         assert!(text.iter().any(|l| l.contains("l5")), "{text:?}");
     }

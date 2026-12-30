@@ -20,6 +20,7 @@ use crate::wrap::{
 use highlight::FenceHighlighter;
 #[cfg(test)]
 use highlight::highlight_code_line;
+pub(crate) use highlight::highlight_lines_untruncated;
 #[cfg(test)]
 use ratatui::style::Color;
 use table::TableBuilder;
@@ -2341,7 +2342,7 @@ See [medal docs](https://example.com/docs) and:\n\
             .style;
         assert_eq!(p1_str_style, p2_def_style);
         assert_ne!(p1_str_style, p4_def_style);
-        assert!(!p3.spans.is_empty());
+        assert_ne!(p3.spans.len(), 0);
     }
 
     #[test]

@@ -27,9 +27,9 @@ use serde_json::{Value, json};
 
 use crate::http::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_SSE_IDLE_TIMEOUT, HttpClientConfig, MAX_ERROR_BODY_BYTES,
-    build_http_client_for_url_with_config, classify_http_error, classify_stream_error,
-    drive_sse_stream_with_options, looks_like_context_overflow, map_reqwest_error,
-    normalize_tool_use_input, read_bounded_text_lossy, redact_headers_for_debug,
+    apply_safe_extra_headers, build_http_client_for_url_with_config, classify_http_error,
+    classify_stream_error, drive_sse_stream_with_options, looks_like_context_overflow,
+    map_reqwest_error, normalize_tool_use_input, read_bounded_text_lossy, redact_headers_for_debug,
     redact_url_for_debug, render_tool_output_text, resolve_media_to_base64,
 };
 
@@ -375,9 +375,7 @@ impl ModelProvider for AnthropicProvider {
             if !cfg.beta_headers.is_empty() {
                 req_builder = req_builder.header("anthropic-beta", cfg.beta_headers.join(","));
             }
-            for (k, v) in &cfg.extra_headers {
-                req_builder = req_builder.header(k.as_str(), v.as_str());
-            }
+            req_builder = apply_safe_extra_headers(req_builder, &cfg.extra_headers);
             req_builder.json(body).send()
         };
 
@@ -435,7 +433,7 @@ impl ModelProvider for AnthropicProvider {
             AnthropicSseParser::default(),
             self.config.idle_timeout,
             AnthropicSseParser::feed,
-            |_st| Vec::new(),
+            AnthropicSseParser::finish_on_eof,
         ))
     }
 }
@@ -513,11 +511,15 @@ fn is_ephemeral_system_reminder_block(block: &Value) -> bool {
             .is_some_and(|t| t.trim_start().starts_with("<system_reminder>"))
 }
 
-fn is_cacheable_block(block: &Value) -> bool {
-    !matches!(
+fn is_thinking_block(block: &Value) -> bool {
+    matches!(
         block["type"].as_str(),
         Some("thinking" | "redacted_thinking")
     )
+}
+
+fn is_cacheable_block(block: &Value) -> bool {
+    !is_thinking_block(block)
 }
 
 fn place_user_cache_breakpoint(
@@ -595,11 +597,27 @@ pub(crate) fn build_request_body(request: &ModelRequest, config: &AnthropicConfi
         if blocks.is_empty() {
             continue;
         }
-        // 设计意图：合并连续同角色消息（如 ToolResult 后紧跟用户 Steer 插话），满足 Anthropic 交替约束。
-        if let Some(prev) = wire_msgs.last_mut()
-            && prev.role == wire_role
-        {
-            prev.blocks.extend(blocks);
+        // 设计意图：合并连续同角色消息（如 ToolResult 后紧跟用户 Steer 插话），满足 Anthropic 交替约束；
+        // 但若连续两条 assistant 消息合并会把 `thinking`/`redacted_thinking` 置于非思考块之后，
+        // 则插入最小合成 user 消息保持角色交替与 Anthropic thinking 块前置不变量（避免 HTTP 400）。
+        if wire_msgs.last().is_some_and(|prev| prev.role == wire_role) {
+            let breaks_thinking_order = wire_role == "assistant"
+                && wire_msgs
+                    .last()
+                    .is_some_and(|prev| prev.blocks.iter().any(|b| !is_thinking_block(b)))
+                && blocks.iter().any(is_thinking_block);
+            if breaks_thinking_order {
+                wire_msgs.push(WireMessage {
+                    role: "user",
+                    blocks: vec![json!({ "type": "text", "text": "Continue." })],
+                });
+                wire_msgs.push(WireMessage {
+                    role: wire_role,
+                    blocks,
+                });
+            } else if let Some(prev) = wire_msgs.last_mut() {
+                prev.blocks.extend(blocks);
+            }
         } else {
             wire_msgs.push(WireMessage {
                 role: wire_role,
@@ -951,6 +969,7 @@ enum ActiveBlock {
     Text,
     Thinking,
     ToolUse(ToolCallId),
+    Other,
 }
 
 /// 纯增量 Anthropic SSE 状态机，便于独立离线验证分片事件与错误映射。
@@ -1034,6 +1053,7 @@ impl AnthropicSseParser {
                 }
             }
             "redacted_thinking" => {
+                self.blocks.insert(index, ActiveBlock::Other);
                 out.push(ModelStreamEvent::RedactedThinking);
                 if let Some(sig) = block["data"].as_str()
                     && !sig.is_empty()
@@ -1052,7 +1072,9 @@ impl AnthropicSseParser {
                     .insert(index, ActiveBlock::ToolUse(call_id.clone()));
                 out.push(ModelStreamEvent::ToolCallStart { id: call_id, name });
             }
-            _ => {}
+            _ => {
+                self.blocks.insert(index, ActiveBlock::Other);
+            }
         }
 
         Ok(out)
@@ -1112,7 +1134,11 @@ impl AnthropicSseParser {
         &mut self,
         payload: &Value,
     ) -> Result<Vec<ModelStreamEvent>, ProviderError> {
-        if let Some(reason_str) = payload["delta"]["stop_reason"].as_str() {
+        if let Some(reason_str) = payload["delta"]["stop_reason"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             if reason_str == "model_context_window_exceeded" {
                 return Err(ProviderError::ContextOverflow {
                     prompt_tokens: None,
@@ -1168,6 +1194,20 @@ impl AnthropicSseParser {
                 .unwrap_or(0),
         };
         vec![ModelStreamEvent::Usage(parsed)]
+    }
+
+    /// 流正常 EOF 兜底：当代理在 `message_delta` 之后、`message_stop` 之前断开连接，且所有已开启的
+    /// content block 均已收到 `content_block_stop` 时，优雅补发 `Done { stop_reason }`；
+    /// 若仍有未闭合内容块或未收到 `stop_reason`，则不伪造 `Done`，交由上层按截断流处理。
+    pub(crate) fn finish_on_eof(&mut self) -> Vec<ModelStreamEvent> {
+        if self.done_emitted || !self.blocks.is_empty() {
+            return Vec::new();
+        }
+        let Some(stop_reason) = self.stop_reason else {
+            return Vec::new();
+        };
+        self.done_emitted = true;
+        vec![ModelStreamEvent::Done { stop_reason }]
     }
 }
 
@@ -1979,6 +2019,182 @@ mod tests {
             1,
             "context overflow 400 must not trigger legacy 2023 retry"
         );
+    }
+
+    #[test]
+    fn finish_on_eof_completes_gracefully_after_message_delta_but_rejects_unclosed_block() {
+        // 1. 代理在 content_block_stop + message_delta 后、message_stop 前断开：优雅补发 Done
+        let mut clean = AnthropicSseParser::default();
+        for (evt, data) in [
+            (
+                "content_block_start",
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            ),
+            (
+                "content_block_delta",
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"done"}}"#,
+            ),
+            (
+                "content_block_stop",
+                r#"{"type":"content_block_stop","index":0}"#,
+            ),
+            (
+                "message_delta",
+                r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":12}}"#,
+            ),
+        ] {
+            let _ = clean.feed(evt, data).unwrap();
+        }
+        assert_eq!(
+            clean.finish_on_eof(),
+            vec![ModelStreamEvent::Done {
+                stop_reason: StopReason::EndTurn
+            }]
+        );
+        // 重复调用幂等，不重复发 Done
+        assert_eq!(clean.finish_on_eof(), []);
+
+        // 2. 内容块尚未收到 content_block_stop 即发生 EOF：绝不伪造 Done
+        let mut mid_block = AnthropicSseParser::default();
+        for (evt, data) in [
+            (
+                "content_block_start",
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            ),
+            (
+                "content_block_delta",
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"half"}}"#,
+            ),
+            (
+                "message_delta",
+                r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#,
+            ),
+        ] {
+            let _ = mid_block.feed(evt, data).unwrap();
+        }
+        assert_eq!(mid_block.finish_on_eof(), []);
+
+        // 3. 所有块已闭合但未收到 message_delta（无 stop_reason）：绝不伪造 Done
+        let mut no_reason = AnthropicSseParser::default();
+        for (evt, data) in [
+            (
+                "content_block_start",
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            ),
+            (
+                "content_block_stop",
+                r#"{"type":"content_block_stop","index":0}"#,
+            ),
+        ] {
+            let _ = no_reason.feed(evt, data).unwrap();
+        }
+        assert_eq!(no_reason.finish_on_eof(), []);
+
+        // 4. 空字符串或纯空白 stop_reason 不得让 finish_on_eof 伪造 Done
+        for blank_reason in ["", "   "] {
+            let mut blank = AnthropicSseParser::default();
+            let _ = blank
+                .feed(
+                    "content_block_start",
+                    r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+                )
+                .unwrap();
+            let _ = blank
+                .feed(
+                    "content_block_stop",
+                    r#"{"type":"content_block_stop","index":0}"#,
+                )
+                .unwrap();
+            let delta = json!({
+                "type": "message_delta",
+                "delta": { "stop_reason": blank_reason }
+            })
+            .to_string();
+            let _ = blank.feed("message_delta", &delta).unwrap();
+            assert_eq!(
+                blank.finish_on_eof(),
+                [],
+                "blank stop_reason {blank_reason:?} must not allow finish_on_eof to emit Done"
+            );
+        }
+    }
+
+    #[test]
+    fn consecutive_assistant_messages_with_thinking_insert_synthetic_user_separator() {
+        let call_id = ToolCallId::new("toolu_seq_1").unwrap();
+        let req = ModelRequest {
+            model: "claude-sonnet-5-6".to_owned(),
+            system_prompt: String::new(),
+            messages: vec![
+                medal_protocol::Message::user_text("start"),
+                medal_protocol::Message::new(
+                    Role::Assistant,
+                    vec![
+                        ContentBlock::Thinking {
+                            text: "first thought".to_owned(),
+                            signature: Some("sig_1".to_owned()),
+                            redacted: false,
+                        },
+                        ContentBlock::Text {
+                            text: "first answer".to_owned(),
+                        },
+                    ],
+                ),
+                medal_protocol::Message::new(
+                    Role::Assistant,
+                    vec![
+                        ContentBlock::Thinking {
+                            text: "second thought".to_owned(),
+                            signature: Some("sig_2".to_owned()),
+                            redacted: false,
+                        },
+                        ContentBlock::Text {
+                            text: "second answer".to_owned(),
+                        },
+                        ContentBlock::ToolUse {
+                            id: call_id,
+                            name: "read_file".to_owned(),
+                            input: json!({"path": "lib.rs"}),
+                        },
+                    ],
+                ),
+            ],
+            tools: Vec::new(),
+            max_tokens: 1024,
+            temperature: None,
+            thinking: medal_core::ThinkingConfig::disabled(),
+            enable_prompt_cache: false,
+            cache_ttl: CacheTtl::Standard,
+            cache_key: None,
+        };
+
+        let body = build_request_body(&req, &AnthropicConfig::new("sk-ant-test"));
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(
+            msgs.len(),
+            4,
+            "expected user, assistant, synthetic user, assistant: {msgs:?}"
+        );
+        assert_eq!(msgs[0]["role"], "user");
+        assert_eq!(msgs[1]["role"], "assistant");
+        assert_eq!(msgs[1]["content"][0]["type"], "thinking");
+        assert_eq!(msgs[1]["content"][0]["thinking"], "first thought");
+        assert_eq!(msgs[1]["content"][1]["type"], "text");
+        assert_eq!(msgs[1]["content"][1]["text"], "first answer");
+
+        assert_eq!(msgs[2]["role"], "user");
+        assert_eq!(
+            msgs[2]["content"],
+            json!([{"type": "text", "text": "Continue."}])
+        );
+
+        assert_eq!(msgs[3]["role"], "assistant");
+        assert_eq!(msgs[3]["content"][0]["type"], "thinking");
+        assert_eq!(msgs[3]["content"][0]["thinking"], "second thought");
+        assert_eq!(msgs[3]["content"][1]["type"], "text");
+        assert_eq!(msgs[3]["content"][1]["text"], "second answer");
+        assert_eq!(msgs[3]["content"][2]["type"], "tool_use");
+        assert_eq!(msgs[3]["content"][2]["name"], "read_file");
     }
 
     struct StubSpecTool;

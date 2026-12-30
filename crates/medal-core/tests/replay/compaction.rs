@@ -579,3 +579,70 @@ async fn long_single_turn_supports_repeated_intra_turn_proactive_compactions() -
 // =============================================================================
 // Phase 3 回归测试：并行只读子代理/路由/汇总/MaxSteps 收口、Todo DAG、AskUser
 // =============================================================================
+
+#[tokio::test]
+async fn reactive_overflow_prunes_oversized_latest_tool_batch_before_full_compaction() -> TestResult
+{
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(SizedPayloadTool {
+        name: "huge_read",
+        bytes: 8_000,
+    }))?;
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        tool_call_events(vec![("r1", "huge_read", json!({"path": "giant.rs"}))])?,
+        // 首轮无前置历史：OverflowPreserveTail 返回 None，直接进入阶段 2 应急裁剪最新 ToolResults（发射 ContextPruned），随后重试成功
+        ScriptedResponse::Fail(ProviderError::ContextOverflow {
+            prompt_tokens: Some(250_000),
+            limit: Some(200_000),
+            message: "latest tool batch oversized".to_owned(),
+        }),
+        text_reply("recovered after pruning latest tool batch"),
+    ]));
+
+    let (handle, mut rx) = AgentRuntime::spawn_new(
+        RuntimeConfig::new("mock", "sys", "/tmp"),
+        base_deps(
+            Arc::clone(&provider) as Arc<dyn ModelProvider>,
+            Arc::new(InMemoryStore::default()),
+            reg,
+            PolicyEngine::safe_defaults(),
+        ),
+    )
+    .await?;
+
+    handle.prompt("read giant file").await?;
+    let events = drain_until_turn_done(&mut rx).await?;
+
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            AgentEvent::ContextPruned {
+                pruned_count: 1,
+                ..
+            }
+        )),
+        "expected emergency ContextPruned event before Full compaction, got: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ContextCompacted { .. })),
+        "should recover via emergency tail prune without destructive Full compaction: {events:?}"
+    );
+    assert!(matches!(
+        events.last(),
+        Some(AgentEvent::TurnCompleted {
+            stop_reason: StopReason::EndTurn,
+            ..
+        })
+    ));
+
+    let reqs = provider.recorded_requests().await;
+    assert_eq!(reqs.len(), 3);
+    let recovered_dump = format!("{:?}", reqs[2].messages);
+    assert!(recovered_dump.contains("read giant file"));
+    assert!(recovered_dump.contains("Tool result cleared to save context: huge_read(giant.rs)"));
+    handle.shutdown().await?;
+    Ok(())
+}

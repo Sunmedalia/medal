@@ -159,6 +159,18 @@ pub struct TurnRuntimeState {
     pub streaming_tool_calls: Vec<StreamingToolCallState>,
     /// 当前并发执行中的工具列表。
     pub active_tools: Vec<ActiveToolState>,
+    /// 当前流式推理步重试退避状态提示（如 `↻ Retrying step (1/5) in 0.5s: ...`）。
+    pub retry_status: Option<String>,
+    /// 当前未提交推理步起始时的 `TranscriptLog` 条目数水位（用于重试/重置回滚幽灵思考条目）。
+    pub step_transcript_watermark: usize,
+    /// 当前未提交推理步起始时的累计正文增量字节水位。
+    pub step_text_bytes_watermark: usize,
+    /// 当前未提交推理步起始时的累计思考增量字节水位。
+    pub step_thinking_bytes_watermark: usize,
+    /// 当前未提交推理步是否已有部分渲染行被刷入 Inline 原生终端 Scrollback。
+    pub step_scrollback_flushed: bool,
+    /// 当前未提交推理步起始时 `pending_scrollback` 队列的长度水位。
+    pub step_pending_scrollback_watermark: usize,
 }
 
 impl TurnRuntimeState {

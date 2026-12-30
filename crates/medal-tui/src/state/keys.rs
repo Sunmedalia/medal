@@ -124,6 +124,10 @@ impl TuiState {
             self.open_model_picker();
             return Vec::new();
         }
+        if ctrl && key.code == KeyCode::Char('o') {
+            self.open_latest_tool_inspector();
+            return Vec::new();
+        }
         if ctrl && key.code == KeyCode::Char('r') {
             self.fullscreen.clear_selection();
             self.composer.start_reverse_search();
@@ -204,8 +208,10 @@ impl TuiState {
                     return Vec::new();
                 }
                 KeyCode::Char('e' | 'E') if alt && !ctrl => {
-                    if self.fullscreen.toggle_visible_expandable(&self.transcript)
-                        == FullscreenExpandOutcome::ToggleLiveThinking
+                    if self.fullscreen.toggle_visible_expandable_with_config(
+                        &self.transcript,
+                        &self.expand_config,
+                    ) == FullscreenExpandOutcome::ToggleLiveThinking
                     {
                         self.show_live_thinking = !self.show_live_thinking;
                     }

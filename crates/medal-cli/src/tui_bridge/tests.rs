@@ -202,3 +202,167 @@ async fn clipboard_candidates_fallback_and_mouse_burst_classify() {
     assert!(run_clipboard_candidates(&fallback, "copied").await);
     assert!(!run_clipboard_candidates(&fallback[..1], "copied").await);
 }
+
+#[test]
+fn read_confined_spill_file_enforces_directory_boundary_and_2mib_cap() {
+    let spill = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+
+    let allowed_file = spill.path().join("tool-out.txt");
+    std::fs::write(&allowed_file, "hello spill output").unwrap();
+    let loaded = read_confined_spill_file(Some(spill.path()), allowed_file.to_str().unwrap());
+    assert_eq!(loaded.as_deref(), Ok("hello spill output"));
+
+    // Reject file outside spill_dir (including /etc/passwd and sibling tempdir)
+    let outside_file = outside.path().join("secret.txt");
+    std::fs::write(&outside_file, "secret").unwrap();
+    let err_outside =
+        read_confined_spill_file(Some(spill.path()), outside_file.to_str().unwrap()).unwrap_err();
+    assert!(
+        err_outside.contains("access denied"),
+        "expected access denied, got: {err_outside}"
+    );
+    if Path::new("/etc/passwd").is_file() {
+        let err_passwd = read_confined_spill_file(Some(spill.path()), "/etc/passwd").unwrap_err();
+        assert!(
+            err_passwd.contains("access denied"),
+            "expected access denied for /etc/passwd, got: {err_passwd}"
+        );
+    }
+
+    // Reject traversal path escaping spill_dir
+    let traversal = spill
+        .path()
+        .join("..")
+        .join(outside.path().file_name().unwrap())
+        .join("secret.txt");
+    let err_traversal =
+        read_confined_spill_file(Some(spill.path()), traversal.to_str().unwrap()).unwrap_err();
+    assert!(err_traversal.contains("access denied"));
+
+    // Reject symlink inside spill_dir pointing outside
+    #[cfg(unix)]
+    {
+        let link_path = spill.path().join("escape-link.txt");
+        std::os::unix::fs::symlink(&outside_file, &link_path).unwrap();
+        let err_link =
+            read_confined_spill_file(Some(spill.path()), link_path.to_str().unwrap()).unwrap_err();
+        assert!(err_link.contains("access denied"));
+    }
+
+    // Reject directory inside spill_dir (must be a regular file)
+    let sub_dir = spill.path().join("subdir");
+    std::fs::create_dir(&sub_dir).unwrap();
+    let err_dir =
+        read_confined_spill_file(Some(spill.path()), sub_dir.to_str().unwrap()).unwrap_err();
+    assert!(
+        err_dir.contains("access denied"),
+        "expected access denied for directory, got: {err_dir}"
+    );
+
+    // Reject when spill_dir is None
+    assert!(read_confined_spill_file(None, allowed_file.to_str().unwrap()).is_err());
+
+    // Bounded read caps output at 2 MiB with truncation suffix
+    let big_file = spill.path().join("huge.txt");
+    let big_payload = vec![b'x'; (2 * 1024 * 1024) + 512];
+    std::fs::write(&big_file, &big_payload).unwrap();
+    let big_loaded =
+        read_confined_spill_file(Some(spill.path()), big_file.to_str().unwrap()).unwrap();
+    assert!(big_loaded.contains("truncated spill preview at 2 MiB"));
+}
+
+#[test]
+fn tui_reset_session_before_flush_preserves_resume_and_fallback_notices() {
+    use medal_core::ThinkingMode;
+    use medal_protocol::{PolicyMode, SessionId, TokenUsage};
+    use medal_provider::WireProtocol;
+    use medal_tui::{BannerInfo, StatusBarConfig, TranscriptEntry, TuiConfig, TuiSessionInfo};
+
+    let sid = SessionId::new();
+    let session_info = TuiSessionInfo {
+        session_id: sid,
+        model_id: "claude-sonnet-5-6".to_owned(),
+        provider_id: "anthropic".to_owned(),
+        provider_ready: true,
+        api_key_status: "env:ANTHROPIC_API_KEY".to_owned(),
+        protocol: WireProtocol::AnthropicMessages,
+        thinking: ThinkingMode::Disabled,
+        effort: None,
+        policy_mode: PolicyMode::Standard,
+        context_utilization_percent: 0,
+        context_estimated_tokens: 0,
+        context_window: 200_000,
+        cumulative_usage: TokenUsage::default(),
+        estimated_cost_usd: None,
+        pricing: None,
+        git_branch: None,
+    };
+    let tui_cfg = TuiConfig {
+        version: "0.0.4".to_owned(),
+        workspace_name: "ws".to_owned(),
+        workspace_path: "/tmp/ws".to_owned(),
+        sandbox_enabled: true,
+        read_only: false,
+        use_color: false,
+        initial_fullscreen: false,
+        mouse_scroll: true,
+        markdown_line_numbers: true,
+        status_bar: StatusBarConfig::default(),
+        memory_count: 0,
+        builtin_command_count: 1,
+        custom_command_count: 0,
+    };
+    let mut state = TuiState::new(tui_cfg, session_info.clone(), Vec::new(), Vec::new(), 100);
+    let mut sink = TuiCommandSink::new(None, "resume", false);
+    sink.write_notice("resumed session demo").unwrap();
+    sink.write_notice("fallback warning: missing credentials")
+        .unwrap();
+
+    let banner = BannerInfo {
+        version: "0.0.4".to_owned(),
+        model_id: "claude-sonnet-5-6".to_owned(),
+        provider_id: "anthropic".to_owned(),
+        provider_ready: true,
+        api_key_status: "env:ANTHROPIC_API_KEY".to_owned(),
+        protocol: WireProtocol::AnthropicMessages,
+        thinking: ThinkingMode::Disabled,
+        effort: None,
+        policy_mode: PolicyMode::Standard,
+        sandbox_enabled: true,
+        workspace: "/tmp/ws".to_owned(),
+        git_branch: None,
+        session_id: sid,
+        memory_count: 0,
+        builtin_command_count: 1,
+        custom_command_count: 0,
+    };
+    state.apply_tui_event(
+        TuiEvent::ResetSession {
+            session: Box::new(session_info),
+            banner: Box::new(banner),
+            history: Vec::new(),
+        },
+        100,
+    );
+    let (tui_evts, _) = sink.drain();
+    for evt in tui_evts {
+        state.apply_tui_event(evt, 100);
+    }
+
+    let notices: Vec<&str> = state
+        .transcript
+        .entries()
+        .iter()
+        .filter_map(|e| match e {
+            TranscriptEntry::Notice { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(notices.iter().any(|n| n.contains("resumed session demo")));
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.contains("fallback warning: missing credentials"))
+    );
+}

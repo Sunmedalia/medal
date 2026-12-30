@@ -74,6 +74,13 @@ pub(crate) enum BackgroundResult {
     ModelsSync(Result<medal_provider::ModelCatalog, String>, bool),
     /// 后台安装托管 Linux `medal-bwrap` 沙箱完成。
     SandboxInstall(Result<String, String>),
+    /// 磁盘溢写输出文件按需异步加载完成。
+    SpillFileLoaded {
+        entry_idx: usize,
+        spill_path: String,
+        transcript_generation: u64,
+        result: Result<String, String>,
+    },
 }
 
 /// 返回当前生效凭据来源的脱敏单行状态描述。
@@ -277,7 +284,7 @@ pub(crate) fn build_settings_snapshot(
         load_project_memory: ctrl.cfg.load_project_memory,
         show_live_thinking,
         max_tokens: ctrl.cfg.max_tokens,
-        max_turn_steps: ctrl.cfg.max_turn_steps,
+        max_turn_steps: ctrl.cfg.max_turn_steps.unwrap_or(0),
         base_url: ctrl
             .global_cfg
             .as_ref()
@@ -1105,6 +1112,10 @@ fn sync_tui_prefs_from_ctrl(ctx: &mut BridgeCtx, width: u16) {
         TuiEvent::ThemeUpdated(ctx.ctrl.cfg.tui_theme.clone()),
         width,
     );
+    ctx.state.apply_tui_event(
+        TuiEvent::ExpandConfigUpdated(ctx.ctrl.cfg.tui_expand.clone()),
+        width,
+    );
     if ctx.state.status_bar != ctx.ctrl.cfg.tui.status_bar {
         ctx.state.apply_tui_event(
             TuiEvent::StatusBarConfigUpdated(Box::new(ctx.ctrl.cfg.tui.status_bar.clone())),
@@ -1878,6 +1889,7 @@ pub(crate) async fn refresh_catalog_ui(ctx: &mut BridgeCtx) {
     refresh_all_ui_snapshots(ctx, None).await;
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn handle_background_result(res: BackgroundResult, ctx: &mut BridgeCtx) {
     let width = current_terminal_width(&ctx.terminal);
     match res {
@@ -1970,6 +1982,22 @@ pub(crate) async fn handle_background_result(res: BackgroundResult, ctx: &mut Br
             }
             ctx.state
                 .apply_tui_event(TuiEvent::Notice { text, is_error }, width);
+        }
+        BackgroundResult::SpillFileLoaded {
+            entry_idx,
+            spill_path,
+            transcript_generation,
+            result,
+        } => {
+            ctx.state.apply_tui_event(
+                TuiEvent::SpillFileLoaded {
+                    entry_idx,
+                    spill_path,
+                    transcript_generation,
+                    result,
+                },
+                width,
+            );
         }
     }
 }

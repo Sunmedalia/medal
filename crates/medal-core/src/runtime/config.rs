@@ -23,6 +23,8 @@ use crate::truncation::TruncationConfig;
 pub struct RuntimeConfig {
     /// 默认模型标识（创建新会话时写入 `SessionCreated` 根节点）。
     pub model: String,
+    /// 可选的 Provider 标识（创建新会话与切换模型时持久化，便于多网关同名模型无歧义恢复）。
+    pub provider: Option<String>,
     /// 基础系统提示词。
     pub system_prompt: String,
     /// 约束沙箱与相对路径解析的工作区根目录。
@@ -31,18 +33,38 @@ pub struct RuntimeConfig {
     pub budget: ContextBudget,
     /// 投影生成参数（温度、思考预算、Cache 开关等）。
     pub projection: ProjectionConfig,
+    /// 恢复会话时是否应用活跃分支持久化的 `ThinkingConfig`（默认 `true`；显式 CLI 覆盖时置 `false`）。
+    pub use_saved_thinking: bool,
     /// 工具大输出截断与落盘保护配置。
     pub truncation: TruncationConfig,
+    /// 并行工具批次内联输出总字节上限（默认 96 KiB，防止多路并发读文件单步撑爆上下文）。
+    pub max_batch_inline_bytes: usize,
     /// 单次工具调用默认超时上限。
     pub default_tool_timeout: Duration,
-    /// 单轮 Turn 允许的最大模型-工具推理迭代步数，防止死循环。
-    pub max_turn_steps: usize,
-    /// 模型瞬时/限流错误最大重试次数。
-    pub max_provider_retries: usize,
-    /// 指数退避重试的基础间隔。
+    /// 单轮 Turn 允许的最大模型-工具推理迭代步数（`None` 或 `Some(0)` 表示无步数上限，由死循环与错误连续步护栏兜底）。
+    pub max_turn_steps: Option<usize>,
+    /// 单轮 Turn 允许的最大墙钟持续时间（主代理默认 `None` 不限，子代理默认 10 分钟）。
+    pub max_turn_duration: Option<Duration>,
+    /// 模型瞬时/限流/中途断流错误最大重试次数（默认 `5`）。
+    pub max_provider_retries: u32,
+    /// 指数退避重试的基础间隔（默认 `500ms`）。
     pub retry_base_delay: Duration,
-    /// 退避重试与服务端 `Retry-After` 的最大等待上限。
+    /// 退避重试与服务端 `Retry-After` 的最大等待上限（默认 `120s`）。
     pub max_retry_delay: Duration,
+    /// `StopReason::MaxTokens` 自动续写/拆分重试的最大次数（默认 `3`）。
+    pub max_token_continuations: usize,
+    /// 回合结束前检查未完成 `todo_write` 项并自动提醒收口的最大次数（默认 `2`）。
+    pub max_todo_closure_nudges: usize,
+    /// 滑窗内相同失败工具调用触发策略变更提醒的阈值（默认 `3`，`0` 表示禁用）。
+    pub doom_loop_warn_threshold: usize,
+    /// 滑窗内相同失败工具调用触发硬熔断的阈值（默认 `5`，`0` 表示禁用）。
+    pub doom_loop_break_threshold: usize,
+    /// 滑窗内相同成功工具调用产生完全一致输出触发无进展提醒的阈值（默认 `6`，`0` 表示禁用）。
+    pub no_progress_warn_threshold: usize,
+    /// 滑窗内相同成功工具调用产生完全一致输出触发无进展硬熔断的阈值（默认 `10`，`0` 表示禁用）。
+    pub no_progress_break_threshold: usize,
+    /// 连续全失败工具步或高错误率滑窗触发硬熔断的阈值（默认 `8`，`0` 表示禁用）。
+    pub max_consecutive_error_steps: usize,
     /// 上行控制指令有界通道容量。
     pub command_channel_capacity: usize,
     /// 下行事件流有界通道容量（无损传递，慢消费会施加背压而非丢事件）。
@@ -51,32 +73,58 @@ pub struct RuntimeConfig {
     pub is_subagent: bool,
     /// 是否允许工具通过 `ask_user` 向人类用户发起交互式提问（无头模式与子代理应为 `false`）。
     pub allow_user_questions: bool,
-    /// 达到 `max_turn_steps` 后是否自动执行一次总结推理步（子代理默认开启，主运行时默认关闭）。
+    /// 达到 `max_turn_steps` 或 `max_turn_duration` 后是否自动执行一次总结推理步（默认 `true`）。
     pub synthesize_on_max_steps: bool,
-    /// 是否向策略上下文声明已启用 OS 沙箱。
+    /// 是否向策略上下文声明已启用 OS 沙箱（默认 `true`）。
     pub sandbox_enabled: bool,
+    /// `/fork` 或 `/rewind` 时是否从目标历史分支恢复策略模式（默认 `true`）。
+    pub restore_mode_on_fork: bool,
+    /// `/fork` 或 `/rewind` 时是否允许恢复 `BypassApprovals` / `DangerouslyBypassAll` 高权限模式（默认 `true`）。
+    pub restore_bypass_modes_on_fork: bool,
+    /// 是否已将当前会话锁定为只读安全基线（为 `true` 时 `/fork` 绝不提权修改策略模式，默认 `false`）。
+    pub read_only_locked: bool,
+    /// `/fork` 或 `/rewind` 时是否锁定当前模型与 Provider 不随历史分支回退（默认 `false`）。
+    pub lock_model_on_fork: bool,
+    /// `/fork` 或 `/rewind` 时是否锁定当前思考配置不随历史分支回退（默认 `false`）。
+    pub lock_thinking_on_fork: bool,
 }
 
 impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
             model: "claude-sonnet-5-6".to_owned(),
+            provider: None,
             system_prompt: "You are a helpful AI assistant.".to_owned(),
             workspace_root: PathBuf::from("."),
             budget: ContextBudget::default(),
             projection: ProjectionConfig::default(),
+            use_saved_thinking: true,
             truncation: TruncationConfig::default(),
+            max_batch_inline_bytes: 96 * 1024,
             default_tool_timeout: Duration::from_secs(120),
-            max_turn_steps: 32,
-            max_provider_retries: 3,
-            retry_base_delay: Duration::from_millis(250),
-            max_retry_delay: Duration::from_secs(30),
+            max_turn_steps: None,
+            max_turn_duration: None,
+            max_provider_retries: 5,
+            retry_base_delay: Duration::from_millis(500),
+            max_retry_delay: Duration::from_secs(120),
+            max_token_continuations: 3,
+            max_todo_closure_nudges: 2,
+            doom_loop_warn_threshold: 3,
+            doom_loop_break_threshold: 5,
+            no_progress_warn_threshold: 6,
+            no_progress_break_threshold: 10,
+            max_consecutive_error_steps: 8,
             command_channel_capacity: 64,
             event_channel_capacity: 256,
             is_subagent: false,
             allow_user_questions: false,
-            synthesize_on_max_steps: false,
-            sandbox_enabled: false,
+            synthesize_on_max_steps: true,
+            sandbox_enabled: true,
+            restore_mode_on_fork: true,
+            restore_bypass_modes_on_fork: true,
+            read_only_locked: false,
+            lock_model_on_fork: false,
+            lock_thinking_on_fork: false,
         }
     }
 }
@@ -94,6 +142,35 @@ impl RuntimeConfig {
             workspace_root: workspace_root.into(),
             ..Self::default()
         }
+    }
+
+    /// 规范化单轮最大步数上限（`None` 与 `Some(0)` 均视为无限制）。
+    pub const fn effective_max_turn_steps(&self) -> Option<usize> {
+        match self.max_turn_steps {
+            Some(0) | None => None,
+            Some(limit) => Some(limit),
+        }
+    }
+
+    /// 附带 Provider 标识的链式构建辅助方法。
+    #[must_use]
+    pub fn with_provider(mut self, provider: impl Into<String>) -> Self {
+        self.provider = Some(provider.into());
+        self
+    }
+
+    /// 设置可选单轮最大步数上限（`None` 或 `Some(0)` 表示无限制）。
+    #[must_use]
+    pub const fn with_max_turn_steps(mut self, max_steps: Option<usize>) -> Self {
+        self.max_turn_steps = max_steps;
+        self
+    }
+
+    /// 设置可选单轮最大墙钟持续时间。
+    #[must_use]
+    pub const fn with_max_turn_duration(mut self, max_duration: Option<Duration>) -> Self {
+        self.max_turn_duration = max_duration;
+        self
     }
 }
 
@@ -133,6 +210,8 @@ impl fmt::Debug for RuntimeDeps {
 pub struct ModelSwitchSpec {
     /// 目标模型标识。
     pub model_id: String,
+    /// 可选的目标 Provider 标识（写入 `ModelChanged` 审计节点以便恢复还原）。
+    pub provider_id: Option<String>,
     /// 面向目标模型的新 `ModelProvider` 实例。
     pub provider: Arc<dyn ModelProvider>,
     /// 绑定的压缩策略实现（如绑定新 Provider 的 `ModelCompactor`）。
@@ -149,10 +228,20 @@ pub struct ModelSwitchSpec {
     pub registry: Option<Arc<ToolRegistry>>,
 }
 
+impl ModelSwitchSpec {
+    /// 附带 Provider 标识的链式构建辅助方法。
+    #[must_use]
+    pub fn with_provider_id(mut self, provider_id: Option<String>) -> Self {
+        self.provider_id = provider_id;
+        self
+    }
+}
+
 impl fmt::Debug for ModelSwitchSpec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ModelSwitchSpec")
             .field("model_id", &self.model_id)
+            .field("provider_id", &self.provider_id)
             .field("budget", &self.budget)
             .field("max_tokens", &self.max_tokens)
             .field("thinking", &self.thinking)
@@ -162,13 +251,16 @@ impl fmt::Debug for ModelSwitchSpec {
     }
 }
 
-/// 运行中热重载凭据、网关、沙箱、缓存窗口或步数上限时提供的运行时重配置规格。
+/// 运行中热重载凭据、网关、沙箱、缓存窗口、护栏阈值或步数上限时提供的运行时重配置规格。
 ///
-/// 与 [`ModelSwitchSpec`] 的区别在于：当 `model_id` 未发生变更时，不会向会话 DAG 追加冗余的
-/// `ModelChanged` 审计节点，适用于 TUI 内通过 `/login` 或 `/settings` 原地修复配置。
+/// 与 [`ModelSwitchSpec`] 的区别在于：当 `model_id` 与 `provider_id` 均未发生变更，或
+/// `record_audit_entries` 为 `false`（例如 `/fork`/`/rewind` 同步 Provider）时，
+/// 不会向会话 DAG 追加冗余的 `ModelChanged` 审计节点。
 pub struct RuntimeReconfigSpec {
     /// 目标模型标识。
     pub model_id: String,
+    /// 可选的目标 Provider 标识（写入 `ModelChanged` 并同步快照）。
+    pub provider_id: Option<String>,
     /// 新构造的 `ModelProvider` 实例。
     pub provider: Arc<dyn ModelProvider>,
     /// 绑定新 Provider 的压缩策略实现。
@@ -181,8 +273,40 @@ pub struct RuntimeReconfigSpec {
     pub thinking: ThinkingConfig,
     /// Prompt Cache 保留时长。
     pub cache_ttl: CacheTtl,
-    /// 单轮 Turn 最大推理-工具循环步数。
-    pub max_turn_steps: usize,
+    /// 单轮 Turn 最大推理-工具循环步数（`None` 或 `Some(0)` 表示无限制）。
+    pub max_turn_steps: Option<usize>,
+    /// 可选更新单轮 Turn 最大墙钟持续时间（`Some(None)` 清空为无限制，`None` 保持现值）。
+    pub max_turn_duration: Option<Option<Duration>>,
+    /// 可选更新模型瞬时/限流/断流错误最大重试次数。
+    pub max_provider_retries: Option<u32>,
+    /// 可选更新 `StopReason::MaxTokens` 自动续写最大次数。
+    pub max_token_continuations: Option<usize>,
+    /// 可选更新未完成 Todo 收口提醒最大次数。
+    pub max_todo_closure_nudges: Option<usize>,
+    /// 可选更新相同失败工具调用告警阈值。
+    pub doom_loop_warn_threshold: Option<usize>,
+    /// 可选更新相同失败工具调用硬熔断阈值。
+    pub doom_loop_break_threshold: Option<usize>,
+    /// 可选更新相同成功工具调用无进展告警阈值。
+    pub no_progress_warn_threshold: Option<usize>,
+    /// 可选更新相同成功工具调用无进展硬熔断阈值。
+    pub no_progress_break_threshold: Option<usize>,
+    /// 可选更新连续错误步/高错误率滑窗硬熔断阈值。
+    pub max_consecutive_error_steps: Option<usize>,
+    /// 可选更新达到步数或时长上限后是否自动执行总结推理步。
+    pub synthesize_on_max_steps: Option<bool>,
+    /// 可选更新 `/fork` 恢复策略模式开关。
+    pub restore_mode_on_fork: Option<bool>,
+    /// 可选更新 `/fork` 恢复高权限 Bypass 模式开关。
+    pub restore_bypass_modes_on_fork: Option<bool>,
+    /// 可选更新只读锁定开关。
+    pub read_only_locked: Option<bool>,
+    /// 可选更新 `/fork` 锁定模型/Provider 开关。
+    pub lock_model_on_fork: Option<bool>,
+    /// 可选更新 `/fork` 锁定思考配置开关。
+    pub lock_thinking_on_fork: Option<bool>,
+    /// 是否将本次模型/Provider 或策略变更追加为审计节点（常规重配置为 `true`，`/fork` 同步 Provider 为 `false`）。
+    pub record_audit_entries: bool,
     /// 可选替换工具注册表（用于同步更新子代理派生器）。
     pub registry: Option<Arc<ToolRegistry>>,
     /// 可选替换执行沙箱与沙箱开关状态。
@@ -191,15 +315,74 @@ pub struct RuntimeReconfigSpec {
     pub policy: Option<PolicyEngine>,
 }
 
+impl RuntimeReconfigSpec {
+    /// 附带 Provider 标识的链式构建辅助方法。
+    #[must_use]
+    pub fn with_provider_id(mut self, provider_id: Option<String>) -> Self {
+        self.provider_id = provider_id;
+        self
+    }
+
+    /// 从完整的 [`RuntimeConfig`] 同步全部护栏、超时、重试、总结与分叉恢复策略字段。
+    #[must_use]
+    pub const fn with_runtime_config(mut self, cfg: &RuntimeConfig) -> Self {
+        self.max_turn_steps = cfg.max_turn_steps;
+        self.max_turn_duration = Some(cfg.max_turn_duration);
+        self.max_provider_retries = Some(cfg.max_provider_retries);
+        self.max_token_continuations = Some(cfg.max_token_continuations);
+        self.max_todo_closure_nudges = Some(cfg.max_todo_closure_nudges);
+        self.doom_loop_warn_threshold = Some(cfg.doom_loop_warn_threshold);
+        self.doom_loop_break_threshold = Some(cfg.doom_loop_break_threshold);
+        self.no_progress_warn_threshold = Some(cfg.no_progress_warn_threshold);
+        self.no_progress_break_threshold = Some(cfg.no_progress_break_threshold);
+        self.max_consecutive_error_steps = Some(cfg.max_consecutive_error_steps);
+        self.synthesize_on_max_steps = Some(cfg.synthesize_on_max_steps);
+        self.restore_mode_on_fork = Some(cfg.restore_mode_on_fork);
+        self.restore_bypass_modes_on_fork = Some(cfg.restore_bypass_modes_on_fork);
+        self.read_only_locked = Some(cfg.read_only_locked);
+        self.lock_model_on_fork = Some(cfg.lock_model_on_fork);
+        self.lock_thinking_on_fork = Some(cfg.lock_thinking_on_fork);
+        self
+    }
+
+    /// 设置是否向会话 DAG 写入 `ModelChanged`/`PolicyModeChanged` 审计节点。
+    #[must_use]
+    pub const fn with_record_audit_entries(mut self, record: bool) -> Self {
+        self.record_audit_entries = record;
+        self
+    }
+}
+
 impl fmt::Debug for RuntimeReconfigSpec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RuntimeReconfigSpec")
             .field("model_id", &self.model_id)
+            .field("provider_id", &self.provider_id)
             .field("budget", &self.budget)
             .field("max_tokens", &self.max_tokens)
             .field("thinking", &self.thinking)
             .field("cache_ttl", &self.cache_ttl)
             .field("max_turn_steps", &self.max_turn_steps)
+            .field("max_turn_duration", &self.max_turn_duration)
+            .field("max_provider_retries", &self.max_provider_retries)
+            .field("max_token_continuations", &self.max_token_continuations)
+            .field("max_todo_closure_nudges", &self.max_todo_closure_nudges)
+            .field("doom_loop_warn_threshold", &self.doom_loop_warn_threshold)
+            .field("doom_loop_break_threshold", &self.doom_loop_break_threshold)
+            .field(
+                "no_progress_warn_threshold",
+                &self.no_progress_warn_threshold,
+            )
+            .field(
+                "no_progress_break_threshold",
+                &self.no_progress_break_threshold,
+            )
+            .field(
+                "max_consecutive_error_steps",
+                &self.max_consecutive_error_steps,
+            )
+            .field("synthesize_on_max_steps", &self.synthesize_on_max_steps)
+            .field("record_audit_entries", &self.record_audit_entries)
             .field("has_registry_override", &self.registry.is_some())
             .field("has_sandbox_override", &self.sandbox.is_some())
             .field("has_policy_override", &self.policy.is_some())
@@ -218,6 +401,8 @@ pub struct SessionSnapshot {
     pub workspace_root: Option<String>,
     /// 当前生效的模型标识。
     pub model: String,
+    /// 当前生效的 Provider 标识（如有）。
+    pub provider: Option<String>,
     /// 当前活跃分支尖端节点 ID。
     pub head_entry_id: Option<EntryId>,
     /// 当前策略评估模式。

@@ -27,11 +27,12 @@ use crate::commands::{
     CommandAction, CommandExecContext, SlashCommandRegistry, discover_custom_commands,
 };
 use crate::config::{
-    ApiKeySource, CustomModelConfig, FileConfig, ResolvedConfig, SandboxPreferences,
-    TuiPreferences, default_trusted_projects_path, edit_config_field, edit_config_fields,
-    load_project_config_with_trust, load_toml_file, load_toml_file_lenient, parse_policy_mode,
-    parse_thinking_spec, persist_tui_setting_show_live_thinking, resolve_live_target,
-    resolve_model_override_with_auth, revoke_project_config_trust_at,
+    ApiKeySource, CustomModelConfig, FileConfig, ResolvedConfig, ResumeCliOverrides, ResumeConfig,
+    SandboxPreferences, TuiPreferences, default_trusted_projects_path, edit_config_field,
+    edit_config_fields, load_project_config_with_trust, load_toml_file, load_toml_file_lenient,
+    parse_policy_mode, parse_thinking_spec, persist_tui_setting_show_live_thinking,
+    resolve_live_target, resolve_model_override_with_auth, resolve_resumed_session_settings,
+    revoke_project_config_trust_at,
 };
 use crate::doctor::{StartupIssue, collect_diagnostics_async, execute_local_repair};
 use crate::editor::{CompletionSnapshot, SharedCompletionState};
@@ -39,10 +40,11 @@ use crate::error::CliError;
 use crate::memory::{compose_system_prompt, discover_memory_files};
 use crate::output::write_last_message_file;
 use crate::prompt::compose_default_base_prompt;
-use crate::render::CommandSink;
+use crate::render::{CommandSink, format_policy_mode};
 use crate::wiring::{
-    SessionWiringOptions, WiredSession, build_policy_engine, build_provider_for_interactive,
-    build_provider_with_shared_client, build_sandbox_with_spill, spawn_wired_session_with_options,
+    SessionWiringOptions, WiredSession, build_policy_engine, build_provider,
+    build_provider_for_interactive, build_provider_with_shared_client, build_runtime_config,
+    build_sandbox_with_spill, spawn_wired_session_with_options,
 };
 
 /// 交互会话的统一前端无关控制器。
@@ -69,6 +71,10 @@ pub struct SessionController {
     pub policy_mode: PolicyMode,
     /// 切入 `Plan` 前记住的非规划模式（便于 `/plan off` 精准恢复）。
     pub previous_non_plan_mode: Option<PolicyMode>,
+    /// 启动或最近一次 `/reload` 解析的基线策略模式（切换至未记录模式的旧会话时作为干净回退）。
+    baseline_policy_mode: PolicyMode,
+    /// 启动或最近一次 `/reload` 解析的基线思考配置（切换至未记录思考的旧会话时作为干净回退）。
+    baseline_thinking: ThinkingConfig,
     /// 与终端补全器共享的线程安全状态快照。
     pub completion: SharedCompletionState,
     /// 每次 `/new` 或 `/resume` 切换底层会话实例时递增的代际号（供 TUI 精确识别同 ID 重载）。
@@ -155,6 +161,8 @@ impl SessionController {
         ));
         let policy_mode = cfg.policy_mode;
         let previous_non_plan_mode = (policy_mode != PolicyMode::Plan).then_some(policy_mode);
+        let baseline_policy_mode = policy_mode;
+        let baseline_thinking = cfg.thinking.clone();
         let auth_path = default_auth_path(&cfg.medal_home);
         let global_config_path = cfg.medal_home.join("config.toml");
 
@@ -170,6 +178,8 @@ impl SessionController {
             registry,
             policy_mode,
             previous_non_plan_mode,
+            baseline_policy_mode,
+            baseline_thinking,
             completion,
             session_generation: 0,
             auth_store,
@@ -193,6 +203,7 @@ impl SessionController {
         args: &str,
         renderer: &mut S,
     ) -> Result<CommandAction, CliError> {
+        let prev_head = self.wired.head_entry_id;
         let bg_shells = self.wired.bg_shell_manager();
         let file_tracker = self.wired.file_tracker();
         let ready_models = self.ready_model_specs();
@@ -214,6 +225,21 @@ impl SessionController {
             };
             self.registry.execute(name, args, &mut ctx).await?
         };
+        if self.wired.head_entry_id != prev_head && matches!(action, CommandAction::Continue) {
+            match self.sync_after_fork_with_warnings().await {
+                Ok((_, warnings)) => {
+                    renderer.set_pricing(self.cfg.catalog_entry.pricing);
+                    for warn in warnings {
+                        renderer.write_notice(&warn)?;
+                    }
+                }
+                Err(err) => {
+                    renderer.write_notice(&format!(
+                        "warning: failed to sync session state after fork: {err}"
+                    ))?;
+                }
+            }
+        }
 
         match action {
             CommandAction::SwitchModel { model_spec } => {
@@ -344,8 +370,20 @@ impl SessionController {
     }
 
     async fn resolve_live_model(&mut self, model_spec: &str) -> Result<ResolvedConfig, CliError> {
+        self.resolve_live_model_with_provider(None, model_spec)
+            .await
+    }
+
+    async fn resolve_live_model_with_provider(
+        &mut self,
+        explicit_provider: Option<&str>,
+        model_spec: &str,
+    ) -> Result<ResolvedConfig, CliError> {
         let trimmed = model_spec.trim();
-        let explicit_split = if self.catalog.lookup(None, trimmed).is_none()
+        let explicit_split = if let Some(provider) = explicit_provider {
+            let norm = normalize_provider_id(provider.trim());
+            (!norm.is_empty()).then_some((norm, trimmed.to_owned()))
+        } else if self.catalog.lookup(None, trimmed).is_none()
             && let Some((provider, id)) = trimmed.split_once('/')
         {
             let norm = normalize_provider_id(provider.trim());
@@ -464,6 +502,8 @@ impl SessionController {
         renderer: &mut S,
     ) -> Result<(), CliError> {
         next_cfg.policy_mode = self.policy_mode;
+        next_cfg.explicit_cli_model = false;
+        next_cfg.explicit_cli_provider = false;
         let spill_path = self.wired.spill_dir_path();
         let opts = self.wiring_options();
         let shared_client = self.reusable_http_client_for(&next_cfg);
@@ -477,21 +517,20 @@ impl SessionController {
 
         let model_changed = next_cfg.catalog_entry.model_id != self.cfg.model_id;
         self.wired
-            .handle
-            .reconfigure(RuntimeReconfigSpec {
-                model_id: next_cfg.catalog_entry.model_id.clone(),
-                provider,
-                compactor,
-                budget: next_cfg.budget,
-                max_tokens: next_cfg.max_tokens,
-                thinking: next_cfg.thinking.clone(),
-                cache_ttl: next_cfg.cache_ttl,
-                max_turn_steps: next_cfg.max_turn_steps,
-                registry: Some(registry),
-                sandbox: Some((sandbox, next_cfg.sandbox_enabled)),
-                policy: Some(policy),
-            })
-            .await?;
+            .file_tracker()
+            .set_require_read_before_edit(next_cfg.strict_read_before_edit);
+        let spec = build_reconfig_spec(
+            &next_cfg,
+            spill_path,
+            self.wired.is_interactive(),
+            provider,
+            compactor,
+            registry,
+            sandbox,
+            policy,
+            true,
+        );
+        self.wired.handle.reconfigure(spec).await?;
 
         if model_changed {
             drain_local_ack(&mut self.wired.events, renderer, |evt| match evt {
@@ -556,6 +595,8 @@ impl SessionController {
         renderer: &mut S,
     ) -> Result<bool, CliError> {
         next_cfg.policy_mode = self.policy_mode;
+        next_cfg.explicit_cli_model = false;
+        next_cfg.explicit_cli_provider = false;
         let spill_path = self.wired.spill_dir_path();
         let opts = self.wiring_options();
         let shared_client = self.reusable_http_client_for(&next_cfg);
@@ -570,21 +611,20 @@ impl SessionController {
 
         let model_changed = next_cfg.catalog_entry.model_id != self.cfg.model_id;
         self.wired
-            .handle
-            .reconfigure(RuntimeReconfigSpec {
-                model_id: next_cfg.catalog_entry.model_id.clone(),
-                provider,
-                compactor,
-                budget: next_cfg.budget,
-                max_tokens: next_cfg.max_tokens,
-                thinking: next_cfg.thinking.clone(),
-                cache_ttl: next_cfg.cache_ttl,
-                max_turn_steps: next_cfg.max_turn_steps,
-                registry: Some(registry),
-                sandbox: Some((sandbox, next_cfg.sandbox_enabled)),
-                policy: Some(policy),
-            })
-            .await?;
+            .file_tracker()
+            .set_require_read_before_edit(next_cfg.strict_read_before_edit);
+        let spec = build_reconfig_spec(
+            &next_cfg,
+            spill_path,
+            self.wired.is_interactive(),
+            provider,
+            compactor,
+            registry,
+            sandbox,
+            policy,
+            true,
+        );
+        self.wired.handle.reconfigure(spec).await?;
 
         if model_changed {
             let _ = drain_local_ack(&mut self.wired.events, renderer, |evt| match evt {
@@ -601,8 +641,26 @@ impl SessionController {
         Ok(ready)
     }
 
-    /// 无感热重载底层运行时（凭据、自定义网关、沙箱、Token 上限、步数等）；若模型未变则不污染 DAG。
+    /// 无感热重载底层运行时（凭据、自定义网关、沙箱、Token 上限、护栏与步数等）；若模型未变则不污染 DAG。
     pub async fn reconfigure_live(&mut self, next_cfg: ResolvedConfig) -> Result<(), CliError> {
+        Box::pin(self.reconfigure_live_with_options(next_cfg, true)).await
+    }
+
+    /// 同 [`Self::reconfigure_live`]，允许指定是否写入 `ModelChanged`/`PolicyModeChanged` 审计节点
+    /// （例如 `/fork` 或 `/rewind` 同步 Provider 时应传入 `record_audit_entries = false`）。
+    pub async fn reconfigure_live_with_options(
+        &mut self,
+        next_cfg: ResolvedConfig,
+        record_audit_entries: bool,
+    ) -> Result<(), CliError> {
+        Box::pin(self.reconfigure_live_inner(next_cfg, record_audit_entries)).await
+    }
+
+    async fn reconfigure_live_inner(
+        &mut self,
+        next_cfg: ResolvedConfig,
+        record_audit_entries: bool,
+    ) -> Result<(), CliError> {
         if self
             .cfg
             .security
@@ -624,21 +682,20 @@ impl SessionController {
             .await?;
 
         self.wired
-            .handle
-            .reconfigure(RuntimeReconfigSpec {
-                model_id: next_cfg.catalog_entry.model_id.clone(),
-                provider,
-                compactor,
-                budget: next_cfg.budget,
-                max_tokens: next_cfg.max_tokens,
-                thinking: next_cfg.thinking.clone(),
-                cache_ttl: next_cfg.cache_ttl,
-                max_turn_steps: next_cfg.max_turn_steps,
-                registry: Some(registry),
-                sandbox: Some((sandbox, next_cfg.sandbox_enabled)),
-                policy: Some(policy),
-            })
-            .await?;
+            .file_tracker()
+            .set_require_read_before_edit(next_cfg.strict_read_before_edit);
+        let spec = build_reconfig_spec(
+            &next_cfg,
+            spill_path,
+            self.wired.is_interactive(),
+            provider,
+            compactor,
+            registry,
+            sandbox,
+            policy,
+            record_audit_entries,
+        );
+        self.wired.handle.reconfigure(spec).await?;
 
         self.policy_mode = next_cfg.policy_mode;
         self.cfg = next_cfg;
@@ -1112,10 +1169,11 @@ impl SessionController {
         let msg = match key {
             "effort" => {
                 let thinking = parse_thinking_spec(trimmed)?;
-                self.set_thinking_live(thinking, sink).await?;
+                self.set_thinking_live(thinking.clone(), sink).await?;
                 let normalized = trimmed.to_ascii_lowercase();
                 glob.effort = Some(normalized.clone());
                 self.save_setting(key, None, &glob)?;
+                self.baseline_thinking = thinking;
                 format!("Saved effort = {normalized}")
             }
             "policy_mode" => {
@@ -1129,6 +1187,7 @@ impl SessionController {
                 let normalized = trimmed.to_ascii_lowercase().replace('_', "-");
                 glob.policy_mode = Some(normalized.clone());
                 self.save_setting(key, None, &glob)?;
+                self.baseline_policy_mode = mode;
                 format!("Saved policy_mode = {normalized}")
             }
             "cache_ttl" => {
@@ -1225,7 +1284,7 @@ impl SessionController {
                         .max_output_tokens
                         .min(u64::from(u32::MAX)),
                 )
-                .unwrap_or(16_384);
+                .unwrap_or(32_768);
                 let clamped = raw_val.clamp(128, cap_max_out.max(128));
                 glob.max_tokens = Some(clamped);
                 self.save_setting(key, None, glob)?;
@@ -1236,15 +1295,20 @@ impl SessionController {
             }
             "max_turn_steps" => {
                 let raw_val = trimmed.parse::<usize>().map_err(|_| {
-                    CliError::Parse("max_turn_steps must be a positive integer".to_owned())
+                    CliError::Parse(
+                        "max_turn_steps must be a non-negative integer (0 = unlimited)".to_owned(),
+                    )
                 })?;
-                let clamped = raw_val.clamp(1, 256);
-                glob.max_turn_steps = Some(clamped);
+                let effective = (raw_val > 0).then(|| raw_val.clamp(1, 256));
+                glob.max_turn_steps = Some(effective.unwrap_or(0));
                 self.save_setting(key, None, glob)?;
                 let mut next = self.cfg.clone();
-                next.max_turn_steps = clamped;
+                next.max_turn_steps = effective;
                 self.reconfigure_live(next).await?;
-                format!("Saved max_turn_steps = {clamped}")
+                match effective {
+                    Some(limit) => format!("Saved max_turn_steps = {limit}"),
+                    None => "Saved max_turn_steps = unlimited (0)".to_owned(),
+                }
             }
             "base_url" => {
                 let new_url = (!trimmed.is_empty()).then(|| trimmed.to_owned());
@@ -1394,9 +1458,53 @@ impl SessionController {
         if let Some(ttl) = p.cache_ttl.or(g.cache_ttl) {
             next_cfg.cache_ttl = ttl;
         }
-        if let Some(steps) = p.max_turn_steps.or(g.max_turn_steps) {
-            next_cfg.max_turn_steps = steps.max(1);
-        }
+        next_cfg.max_turn_steps = current.security.max_turn_steps(p, g);
+        next_cfg.max_subagent_steps = p
+            .max_subagent_steps
+            .or(g.max_subagent_steps)
+            .filter(|&n| n > 0);
+        next_cfg.max_turn_duration_secs = p
+            .max_turn_duration_secs
+            .or(g.max_turn_duration_secs)
+            .filter(|&n| n > 0);
+        next_cfg.subagent_timeout_secs = match p.subagent_timeout_secs.or(g.subagent_timeout_secs) {
+            Some(0) => None,
+            Some(secs) => Some(secs),
+            None => Some(600),
+        };
+        next_cfg.max_provider_retries = p
+            .max_provider_retries
+            .or(g.max_provider_retries)
+            .unwrap_or(5);
+        next_cfg.max_token_continuations = p
+            .max_token_continuations
+            .or(g.max_token_continuations)
+            .unwrap_or(3);
+        next_cfg.max_todo_closure_nudges = p
+            .max_todo_closure_nudges
+            .or(g.max_todo_closure_nudges)
+            .unwrap_or(2);
+        next_cfg.doom_loop_warn_threshold = p
+            .doom_loop_warn_threshold
+            .or(g.doom_loop_warn_threshold)
+            .unwrap_or(3);
+        next_cfg.doom_loop_break_threshold = p
+            .doom_loop_break_threshold
+            .or(g.doom_loop_break_threshold)
+            .unwrap_or(5);
+        next_cfg.max_consecutive_error_steps = p
+            .max_consecutive_error_steps
+            .or(g.max_consecutive_error_steps)
+            .unwrap_or(8);
+        next_cfg.synthesize_on_max_steps = p
+            .synthesize_on_max_steps
+            .or(g.synthesize_on_max_steps)
+            .unwrap_or(true);
+        next_cfg.strict_read_before_edit = p
+            .strict_read_before_edit
+            .or(g.strict_read_before_edit)
+            .unwrap_or(true);
+        next_cfg.resume = ResumeConfig::merge(p.resume.as_ref(), g.resume.as_ref());
         next_cfg.sandbox_prefs = SandboxPreferences::merge(
             current.read_only,
             p.sandbox_policy.as_ref(),
@@ -1405,7 +1513,22 @@ impl SessionController {
         next_cfg.tui =
             TuiPreferences::merge(current.security.fullscreen, p.tui.as_ref(), g.tui.as_ref());
         next_cfg.tui_theme = next_cfg.tui.theme.clone();
+        next_cfg.tui_expand = next_cfg.tui.expand.clone();
         next_cfg.show_live_thinking = next_cfg.tui.show_live_thinking;
+        let reloaded_baseline_thinking = if current.explicit_cli_effort {
+            self.baseline_thinking.clone()
+        } else if let Some(raw) = p.effort.as_deref().or(g.effort.as_deref()) {
+            parse_thinking_spec(raw)?
+        } else if !next_cfg.catalog_entry.capabilities.supports_thinking {
+            ThinkingConfig::disabled()
+        } else {
+            let default_effort = if next_cfg.catalog_entry.model_id == "claude-opus-5-6" {
+                medal_core::ReasoningEffort::High
+            } else {
+                medal_core::ReasoningEffort::Medium
+            };
+            ThinkingConfig::adaptive(default_effort)
+        };
         let mut config_warnings = glob
             .as_ref()
             .map(|cfg_g| cfg_g.unknown_key_warnings.clone())
@@ -1415,6 +1538,8 @@ impl SessionController {
         }
         next_cfg.config_warnings = config_warnings;
         self.reconfigure_live(next_cfg).await?;
+        self.baseline_policy_mode = mode;
+        self.baseline_thinking = reloaded_baseline_thinking;
         if trust_changed {
             self.previous_non_plan_mode = (mode != PolicyMode::Plan).then_some(mode);
         }
@@ -1745,6 +1870,10 @@ impl SessionController {
             self.cfg.clone()
         };
         next_cfg.policy_mode = self.policy_mode;
+        next_cfg.explicit_cli_model = false;
+        next_cfg.explicit_cli_provider = false;
+        next_cfg.explicit_cli_effort = false;
+        next_cfg.explicit_cli_mode = false;
         let (provider, ready) = build_provider_for_interactive(&next_cfg)?;
         let opts = self.wiring_options();
 
@@ -1763,7 +1892,8 @@ impl SessionController {
         Ok(())
     }
 
-    /// 切换并恢复另一条历史会话（`/resume <id>`），自动对齐目标会话的最近模型。
+    /// 切换并恢复另一条历史会话（`/resume <id>`），按 `[resume]` 配置自动对齐目标分支的模型、Provider、思考深度、策略模式与任务清单。
+    #[allow(clippy::too_many_lines)]
     pub async fn switch_session<S: CommandSink>(
         &mut self,
         session_id: SessionId,
@@ -1771,19 +1901,93 @@ impl SessionController {
         renderer: &mut S,
     ) -> Result<(), CliError> {
         let mut next_cfg = self.cfg.clone();
+        let mut warnings = Vec::new();
+        let mut target_policy_mode = self.baseline_policy_mode;
+        let current_is_ready = self.provider_ready && build_provider(&self.cfg).is_ok();
+
         if !self.cfg.ephemeral {
             let entries = JsonlSessionStore::new(&self.cfg.session_dir)
                 .load_entries(&session_id)
                 .await?;
-            let state = SessionState::from_entries(session_id, entries)?;
-            if let Some(session_model) = state.model()
-                && session_model != self.cfg.model_id
+            let resumed = resolve_resumed_session_settings(
+                session_id,
+                entries,
+                fork_entry,
+                &self.cfg.resume,
+                ResumeCliOverrides {
+                    read_only: self.cfg.read_only,
+                    sandbox_enabled: self.cfg.sandbox_enabled,
+                    ..ResumeCliOverrides::default()
+                },
+            )?;
+            warnings.extend(resumed.warnings);
+
+            if let Some(ref saved_model) = resumed.model {
+                // 当历史会话未记录 provider（legacy 日志）时，始终重新按规范提供商解析，
+                // 避免当前活跃自定义网关（同名模型）错误泄漏到旧会话。
+                let should_resolve = saved_model != &self.cfg.model_id
+                    || resumed.provider.is_none()
+                    || resumed.provider.as_deref().is_some_and(|p| {
+                        normalize_provider_id(p)
+                            != normalize_provider_id(&self.cfg.catalog_entry.provider_id)
+                    });
+                if should_resolve {
+                    let target_label = resumed
+                        .provider
+                        .as_deref()
+                        .map_or_else(|| saved_model.clone(), |p| format!("{p}/{saved_model}"));
+                    match self
+                        .resolve_live_model_with_provider(resumed.provider.as_deref(), saved_model)
+                        .await
+                    {
+                        Ok(candidate) => {
+                            if build_provider(&candidate).is_ok() || !current_is_ready {
+                                next_cfg = candidate;
+                            } else {
+                                warnings.push(format!(
+                                    "resumed session model '{target_label}' has no configured credentials; keeping active model '{}/{}' (run /login or /model to switch)",
+                                    self.cfg.catalog_entry.provider_id, self.cfg.model_id
+                                ));
+                            }
+                        }
+                        Err(err) => {
+                            warnings.push(format!(
+                                "failed to resolve resumed session model '{target_label}' ({err}); keeping active model '{}/{}'",
+                                self.cfg.catalog_entry.provider_id, self.cfg.model_id
+                            ));
+                        }
+                    }
+                }
+            }
+
+            let desired_thinking = resumed
+                .thinking
+                .unwrap_or_else(|| self.baseline_thinking.clone());
+            if next_cfg.catalog_entry.capabilities.supports_thinking
+                || !desired_thinking.is_enabled()
             {
-                next_cfg = self.resolve_live_model(session_model).await?;
+                next_cfg.thinking = desired_thinking;
+            } else {
+                next_cfg.thinking = ThinkingConfig::disabled();
+            }
+
+            if let Some(saved_mode) = resumed.policy_mode {
+                target_policy_mode = saved_mode;
             }
         }
-        next_cfg.policy_mode = self.policy_mode;
-        let (provider, ready) = build_provider_for_interactive(&next_cfg)?;
+
+        if self.cfg.read_only {
+            target_policy_mode = PolicyMode::Plan;
+        }
+        next_cfg.policy_mode = target_policy_mode;
+        next_cfg.explicit_cli_model = false;
+        next_cfg.explicit_cli_provider = false;
+        next_cfg.explicit_cli_effort = false;
+        next_cfg.explicit_cli_mode = false;
+        let (provider, ready) = build_provider_for_interactive_with_shared(
+            &next_cfg,
+            self.reusable_http_client_for(&next_cfg),
+        )?;
         let opts = self.wiring_options();
 
         let next = spawn_wired_session_with_options(
@@ -1797,15 +2001,166 @@ impl SessionController {
         self.wired.shutdown().await;
         self.wired = next;
         self.session_generation = self.session_generation.saturating_add(1);
+        self.policy_mode = next_cfg.policy_mode;
+        self.previous_non_plan_mode =
+            (self.policy_mode != PolicyMode::Plan).then_some(self.policy_mode);
         self.cfg = next_cfg;
         self.provider_ready = ready;
         renderer.set_pricing(self.cfg.catalog_entry.pricing);
         self.refresh_completion_snapshot();
         renderer.write_notice(&format!(
-            "resumed session {} (model={}, head={:?})",
-            self.wired.session_id, self.cfg.model_id, self.wired.head_entry_id
+            "resumed session {} (model={}/{}, mode={}, head={:?})",
+            self.wired.session_id,
+            self.cfg.catalog_entry.provider_id,
+            self.cfg.model_id,
+            format_policy_mode(self.policy_mode),
+            self.wired.head_entry_id
         ))?;
+        for warn in warnings {
+            renderer.write_notice(&warn)?;
+        }
         Ok(())
+    }
+
+    /// 在 `/fork` 或 `/rewind` 切换活跃分支后，从运行时权威快照同步思考配置、策略模式、模型/Provider 与任务清单。
+    pub async fn sync_after_fork(&mut self) -> Result<medal_core::SessionSnapshot, CliError> {
+        self.sync_after_fork_with_warnings()
+            .await
+            .map(|(snap, _)| snap)
+    }
+
+    /// 同 [`Self::sync_after_fork`]，同时返回同步过程中产生的凭据或回退告警，供 REPL 与 TUI 呈现。
+    pub async fn sync_after_fork_with_warnings(
+        &mut self,
+    ) -> Result<(medal_core::SessionSnapshot, Vec<String>), CliError> {
+        Box::pin(self.sync_after_fork_inner()).await
+    }
+
+    async fn sync_after_fork_inner(
+        &mut self,
+    ) -> Result<(medal_core::SessionSnapshot, Vec<String>), CliError> {
+        let snap = self.wired.handle.snapshot().await?;
+        self.wired.head_entry_id = snap.head_entry_id;
+        self.wired.todo_store().set(snap.todos.clone());
+        self.cfg.thinking = snap.thinking.clone();
+        self.cfg.policy_mode = snap.policy_mode;
+        self.policy_mode = snap.policy_mode;
+        self.previous_non_plan_mode =
+            (snap.policy_mode != PolicyMode::Plan).then_some(snap.policy_mode);
+
+        let mut warnings = Vec::new();
+        let effective_provider = match self.wired.handle.active_branch().await {
+            Ok(entries) => match SessionState::from_entries(snap.session_id, entries) {
+                Ok(state) => state.provider().map(str::to_owned),
+                Err(_) => snap.provider.clone(),
+            },
+            Err(_) => snap.provider.clone(),
+        };
+        let provider_changed = effective_provider.as_deref().is_some_and(|p| {
+            normalize_provider_id(p) != normalize_provider_id(&self.cfg.catalog_entry.provider_id)
+        });
+        let model_changed = snap.model != self.cfg.model_id;
+        if model_changed || provider_changed {
+            match self
+                .resolve_live_model_with_provider(effective_provider.as_deref(), &snap.model)
+                .await
+            {
+                Ok(mut target_cfg) => {
+                    target_cfg.thinking = snap.thinking.clone();
+                    target_cfg.policy_mode = snap.policy_mode;
+                    match self.reconfigure_live_with_options(target_cfg, false).await {
+                        Ok(()) => {
+                            if !self.provider_ready {
+                                warnings.push(format!(
+                                    "rewound to model '{}/{}' without configured credentials (run /login or /model to switch)",
+                                    self.cfg.catalog_entry.provider_id, self.cfg.model_id
+                                ));
+                            }
+                        }
+                        Err(err) => {
+                            let warn = self
+                                .install_unconfigured_after_fork_failure(
+                                    &snap,
+                                    effective_provider.as_deref(),
+                                    &err.to_string(),
+                                )
+                                .await;
+                            warnings.push(warn);
+                        }
+                    }
+                }
+                Err(err) => {
+                    let warn = self
+                        .install_unconfigured_after_fork_failure(
+                            &snap,
+                            effective_provider.as_deref(),
+                            &err.to_string(),
+                        )
+                        .await;
+                    warnings.push(warn);
+                }
+            }
+        }
+        self.refresh_completion_snapshot();
+        Ok((snap, warnings))
+    }
+
+    async fn install_unconfigured_after_fork_failure(
+        &mut self,
+        snap: &medal_core::SessionSnapshot,
+        provider_hint: Option<&str>,
+        detail: &str,
+    ) -> String {
+        let mut fallback_cfg = self.cfg.clone();
+        let entry = crate::config::build_effective_catalog_entry(
+            &self.catalog,
+            provider_hint,
+            &snap.model,
+            None,
+        );
+        let provider_id = entry.provider_id.clone();
+        fallback_cfg.model_id.clone_from(&snap.model);
+        fallback_cfg.catalog_entry = entry;
+        fallback_cfg.api_key = None;
+        fallback_cfg.api_key_source = ApiKeySource::Missing;
+        fallback_cfg.thinking = snap.thinking.clone();
+        fallback_cfg.policy_mode = snap.policy_mode;
+
+        let provider: Arc<dyn medal_core::ModelProvider> = Arc::new(UnconfiguredProvider::new(
+            &provider_id,
+            &snap.model,
+            fallback_cfg.catalog_entry.capabilities.clone(),
+            detail.to_owned(),
+        ));
+        let spill_path = self.wired.spill_dir_path();
+        let opts = self.wiring_options();
+        if let Ok(sandbox) = build_sandbox_with_spill(&fallback_cfg, spill_path) {
+            let policy = build_policy_engine(&fallback_cfg);
+            if let Ok((registry, compactor)) = self
+                .wired
+                .rebuild_registry_and_compactor(&fallback_cfg, &provider, &sandbox, &policy, &opts)
+                .await
+            {
+                let spec = build_reconfig_spec(
+                    &fallback_cfg,
+                    spill_path,
+                    self.wired.is_interactive(),
+                    provider,
+                    compactor,
+                    registry,
+                    sandbox,
+                    policy,
+                    false,
+                );
+                let _ = self.wired.handle.reconfigure(spec).await;
+            }
+        }
+        self.cfg = fallback_cfg;
+        self.provider_ready = false;
+        format!(
+            "rewound to model '{provider_id}/{}' but failed to initialize provider ({detail}); run /login or /model to reconfigure",
+            snap.model
+        )
     }
 
     /// 从磁盘重新加载记忆文件与自定义 Markdown 命令，并在会话空闲时立即热更新系统提示词。
@@ -2012,6 +2367,53 @@ fn unique_rule_id(base: &str, existing: &[PolicyRule]) -> String {
         }
         seq = seq.saturating_add(1);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_reconfig_spec(
+    cfg: &ResolvedConfig,
+    spill_path: Option<&Path>,
+    interactive: bool,
+    provider: Arc<dyn medal_core::ModelProvider>,
+    compactor: Arc<dyn medal_core::CompactionStrategy>,
+    registry: Arc<medal_core::ToolRegistry>,
+    sandbox: Arc<dyn medal_core::ExecutionSandbox>,
+    policy: medal_core::PolicyEngine,
+    record_audit_entries: bool,
+) -> RuntimeReconfigSpec {
+    let rt_cfg = build_runtime_config(cfg, spill_path, interactive);
+    RuntimeReconfigSpec {
+        model_id: cfg.catalog_entry.model_id.clone(),
+        provider_id: Some(cfg.catalog_entry.provider_id.clone()),
+        provider,
+        compactor,
+        budget: cfg.budget,
+        max_tokens: cfg.max_tokens,
+        thinking: cfg.thinking.clone(),
+        cache_ttl: cfg.cache_ttl,
+        max_turn_steps: cfg.max_turn_steps,
+        max_turn_duration: None,
+        max_provider_retries: None,
+        max_token_continuations: None,
+        max_todo_closure_nudges: None,
+        doom_loop_warn_threshold: None,
+        doom_loop_break_threshold: None,
+        no_progress_warn_threshold: None,
+        no_progress_break_threshold: None,
+        max_consecutive_error_steps: None,
+        synthesize_on_max_steps: None,
+        restore_mode_on_fork: None,
+        restore_bypass_modes_on_fork: None,
+        read_only_locked: None,
+        lock_model_on_fork: None,
+        lock_thinking_on_fork: None,
+        record_audit_entries,
+        registry: Some(registry),
+        sandbox: Some((sandbox, cfg.sandbox_enabled)),
+        policy: Some(policy),
+    }
+    .with_runtime_config(&rt_cfg)
+    .with_record_audit_entries(record_audit_entries)
 }
 
 fn parse_bool_setting(raw: &str) -> Result<bool, CliError> {

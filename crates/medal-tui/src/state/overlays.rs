@@ -142,6 +142,7 @@ impl TuiState {
                 }
                 acts
             }
+            ActiveOverlay::ToolInspector(insp) => self.handle_tool_inspector_key(insp, key),
             ActiveOverlay::QuickSelect(q) => self.handle_quick_select_key(q, key, width),
             ActiveOverlay::Help { mut scroll } => {
                 let no_ctrl_alt = !key
@@ -167,6 +168,26 @@ impl TuiState {
                 Vec::new()
             }
         }
+    }
+
+    fn handle_tool_inspector_key(
+        &mut self,
+        mut insp: crate::overlay_inspector::ToolInspectorOverlayState,
+        key: KeyEvent,
+    ) -> Vec<TuiAction> {
+        insp.transcript_generation = self.transcript_generation;
+        let (keep, acts) = insp.handle_key(key, &self.transcript);
+        if let Some((ref msg, false)) = insp.status_msg
+            && acts
+                .iter()
+                .any(|a| matches!(a, TuiAction::CopyToClipboard(_)))
+        {
+            self.copy_toast = Some((msg.clone(), self.tick_count.saturating_add(25)));
+        }
+        if keep {
+            self.overlay = Some(ActiveOverlay::ToolInspector(insp));
+        }
+        acts
     }
 
     fn handle_quick_select_key(
@@ -559,7 +580,12 @@ impl TuiState {
     }
 }
 
-pub(super) fn handle_overlay_paste(overlay: &mut ActiveOverlay, raw: &str, _ws: &str) {
+pub(super) fn handle_overlay_paste(
+    overlay: &mut ActiveOverlay,
+    raw: &str,
+    _ws: &str,
+    transcript: &crate::transcript::TranscriptLog,
+) {
     match overlay {
         ActiveOverlay::Approval(app) => {
             if app.editing_reason {
@@ -594,6 +620,7 @@ pub(super) fn handle_overlay_paste(overlay: &mut ActiveOverlay, raw: &str, _ws: 
         }
         ActiveOverlay::Auth(auth) => auth.handle_paste(raw),
         ActiveOverlay::Settings(settings) => settings.handle_paste(raw),
+        ActiveOverlay::ToolInspector(insp) => insp.handle_paste(raw, transcript),
         ActiveOverlay::StatusBar(_)
         | ActiveOverlay::Doctor(_)
         | ActiveOverlay::QuickSelect(_)

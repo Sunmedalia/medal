@@ -18,7 +18,7 @@ use crate::credentials::{CredentialProvider, GoogleAdcCredential, ResolvedCreden
 use crate::gemini::{GeminiSseParser, build_request_body as build_gemini_body};
 use crate::http::{
     DEFAULT_SSE_IDLE_TIMEOUT, MAX_ERROR_BODY_BYTES, build_http_client_for_url, classify_http_error,
-    drive_sse_stream, drive_sse_stream_with_options, map_reqwest_error, read_bounded_text_lossy,
+    drive_sse_stream_with_options, map_reqwest_error, read_bounded_text_lossy,
 };
 
 /// Vertex AI 模型发布商协议族。
@@ -212,10 +212,12 @@ impl ModelProvider for VertexProvider {
                 |parser, _evt, data| parser.feed(data),
                 GeminiSseParser::finish_on_eof,
             )),
-            VertexPublisher::Anthropic => Ok(drive_sse_stream(
+            VertexPublisher::Anthropic => Ok(drive_sse_stream_with_options(
                 response,
                 AnthropicSseParser::default(),
+                DEFAULT_SSE_IDLE_TIMEOUT,
                 AnthropicSseParser::feed,
+                AnthropicSseParser::finish_on_eof,
             )),
         }
     }

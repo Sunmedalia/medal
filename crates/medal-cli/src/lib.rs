@@ -45,8 +45,9 @@ use crate::commands::builtin::{
 };
 use crate::commands::discover_custom_commands;
 use crate::config::{
-    default_global_config_path, load_project_config_with_trust, load_toml_file,
-    load_toml_file_lenient, resolve_config_with_auth,
+    ResumeCliOverrides, default_global_config_path, load_project_config_with_trust, load_toml_file,
+    load_toml_file_lenient, resolve_config_with_auth, resolve_live_target_with_base_url_override,
+    resolve_resumed_session_settings,
 };
 use crate::doctor::{StartupIssue, collect_diagnostics_async, format_diagnostics_report};
 use crate::error::CliError;
@@ -85,6 +86,14 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
         io::stdout().is_terminal(),
     );
 
+    if (cli.resume.is_some() || cli.continue_session)
+        && matches!(cli.command, Some(CliCommand::Resume { .. }))
+    {
+        return Err(CliError::Config(
+            "cannot combine --resume/-c with the 'resume' subcommand; specify the session in one place"
+                .into(),
+        ));
+    }
     if cli.ephemeral
         && (cli.resume.is_some()
             || cli.continue_session
@@ -112,25 +121,7 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
     }
     let session_dir = config::resolve_session_dir(&cli, global_cfg.as_ref(), project_cfg.as_ref());
 
-    let resume_id = resolve_initial_resume_id(&cli, &session_dir).await?;
-    if let Some(sid) = resume_id
-        && cli.model.is_none()
-        && is_session_execution_command(&cli)
-    {
-        let entries = JsonlSessionStore::new(&session_dir)
-            .load_entries(&sid)
-            .await?;
-        let state = SessionState::from_entries(sid, entries)?;
-        if let Some(model) = state.model() {
-            cli.model = Some(model.to_owned());
-        } else {
-            return Err(CliError::Config(format!(
-                "missing session root for '{sid}'"
-            )));
-        }
-    }
-
-    let (mut resolved, catalog) = resolve_with_gateway(
+    let (mut resolved, mut catalog) = resolve_with_gateway(
         &cli,
         global_cfg.clone(),
         project_cfg.clone(),
@@ -139,6 +130,39 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
     )
     .await?;
     resolved.explicit_cli_trust_project_config = explicit_cli_trust_project_config;
+    if matches!(cli.command, Some(CliCommand::Review { .. })) {
+        resolved.read_only = true;
+        resolved.policy_mode = PolicyMode::Plan;
+        resolved.explicit_cli_mode = true;
+    }
+
+    let resume_id = if matches!(cli.command, Some(CliCommand::Resume { .. })) {
+        None
+    } else {
+        resolve_initial_resume_id(&cli, &session_dir).await?
+    };
+    let mut initial_fork_id: Option<EntryId> = None;
+    let mut startup_resume_warnings: Vec<String> = Vec::new();
+    if let Some(sid) = resume_id
+        && is_session_execution_command(&cli)
+    {
+        let allow_auth_fallback = !cli.print && cli.command.is_none();
+        let (resumed_cfg, resolved_fork, warnings) = apply_startup_resume_settings(
+            &resolved,
+            cli.base_url.as_deref(),
+            global_cfg.as_ref(),
+            project_cfg.as_ref(),
+            &mut catalog,
+            &auth_store,
+            sid,
+            cli.fork.as_deref(),
+            allow_auth_fallback,
+        )
+        .await?;
+        resolved = resumed_cfg;
+        initial_fork_id = resolved_fork;
+        startup_resume_warnings = warnings;
+    }
 
     match cli.command.take() {
         Some(CliCommand::Models { action }) => {
@@ -189,12 +213,18 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
             prompt,
             auto_approve,
         }) => {
+            for warn in &startup_resume_warnings {
+                eprintln!("warning: {warn}");
+            }
             let expanded = expand_at_mentions(&prompt.join(" "), &resolved.workspace_root);
             for warn in &expanded.warnings {
                 eprintln!("warning: {warn}");
             }
             let blocks = expanded.into_content_blocks();
-            let fork_id = resolve_initial_fork(&resolved, resume_id, cli.fork.as_deref()).await?;
+            let fork_id = match initial_fork_id {
+                Some(id) => Some(id),
+                None => resolve_initial_fork(&resolved, resume_id, cli.fork.as_deref()).await?,
+            };
             let wiring_opts = make_wiring_options(
                 false,
                 &catalog,
@@ -243,8 +273,14 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
             prompt,
             auto_approve,
         }) => {
+            for warn in &startup_resume_warnings {
+                eprintln!("warning: {warn}");
+            }
             let blocks = resolve_headless_prompt(&prompt, &resolved.workspace_root)?;
-            let fork_id = resolve_initial_fork(&resolved, resume_id, cli.fork.as_deref()).await?;
+            let fork_id = match initial_fork_id {
+                Some(id) => Some(id),
+                None => resolve_initial_fork(&resolved, resume_id, cli.fork.as_deref()).await?,
+            };
             let wiring_opts = make_wiring_options(
                 false,
                 &catalog,
@@ -269,7 +305,12 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
             commit,
             instructions,
         }) => {
+            for warn in &startup_resume_warnings {
+                eprintln!("warning: {warn}");
+            }
+            resolved.read_only = true;
             resolved.policy_mode = PolicyMode::Plan;
+            resolved.explicit_cli_mode = true;
             let ws = resolved.workspace_root.clone();
             let extra_joined = instructions.join(" ");
             let review_prompt = tokio::task::spawn_blocking(move || {
@@ -283,7 +324,10 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
             })
             .await
             .map_err(|err| CliError::Config(format!("review task failed: {err}")))??;
-            let fork_id = resolve_initial_fork(&resolved, resume_id, cli.fork.as_deref()).await?;
+            let fork_id = match initial_fork_id {
+                Some(id) => Some(id),
+                None => resolve_initial_fork(&resolved, resume_id, cli.fork.as_deref()).await?,
+            };
             let wiring_opts = make_wiring_options(
                 false,
                 &catalog,
@@ -313,6 +357,7 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
                 &resolved,
                 global_cfg.as_ref(),
                 project_cfg.as_ref(),
+                catalog,
                 &auth_store,
                 startup_issues,
                 session.as_deref(),
@@ -324,9 +369,14 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
         }
         None => {
             if cli.print {
+                for warn in &startup_resume_warnings {
+                    eprintln!("warning: {warn}");
+                }
                 let blocks = resolve_headless_prompt(&cli.prompt, &resolved.workspace_root)?;
-                let fork_id =
-                    resolve_initial_fork(&resolved, resume_id, cli.fork.as_deref()).await?;
+                let fork_id = match initial_fork_id {
+                    Some(id) => Some(id),
+                    None => resolve_initial_fork(&resolved, resume_id, cli.fork.as_deref()).await?,
+                };
                 let wiring_opts = make_wiring_options(
                     false,
                     &catalog,
@@ -345,8 +395,10 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
                 )
                 .await
             } else {
-                let fork_id =
-                    resolve_initial_fork(&resolved, resume_id, cli.fork.as_deref()).await?;
+                let fork_id = match initial_fork_id {
+                    Some(id) => Some(id),
+                    None => resolve_initial_fork(&resolved, resume_id, cli.fork.as_deref()).await?,
+                };
                 let initial = (!cli.prompt.is_empty()).then(|| cli.prompt.join(" "));
                 let interactive_tools =
                     should_enable_interactive_tools(cli.print, io::stdin().is_terminal());
@@ -376,6 +428,7 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
                         auth_store,
                         provider_ready,
                         startup_issues,
+                        startup_resume_warnings,
                         initial,
                     ))
                     .await
@@ -395,6 +448,7 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
                         project_cfg,
                         catalog,
                         wired,
+                        startup_resume_warnings,
                         initial,
                     ))
                     .await
@@ -617,11 +671,175 @@ async fn execute_headless_turn(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn apply_startup_resume_settings(
+    base_cfg: &config::ResolvedConfig,
+    cli_base_url: Option<&str>,
+    global_cfg: Option<&config::FileConfig>,
+    project_cfg: Option<&config::FileConfig>,
+    catalog: &mut ModelCatalog,
+    auth_store: &AuthStore,
+    session_id: SessionId,
+    fork_query: Option<&str>,
+    allow_auth_fallback: bool,
+) -> Result<(config::ResolvedConfig, Option<EntryId>, Vec<String>), CliError> {
+    apply_startup_resume_settings_with_env(
+        base_cfg,
+        cli_base_url,
+        global_cfg,
+        project_cfg,
+        catalog,
+        auth_store,
+        session_id,
+        fork_query,
+        allow_auth_fallback,
+        |k| std::env::var(k).ok(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn apply_startup_resume_settings_with_env(
+    base_cfg: &config::ResolvedConfig,
+    cli_base_url: Option<&str>,
+    global_cfg: Option<&config::FileConfig>,
+    project_cfg: Option<&config::FileConfig>,
+    catalog: &mut ModelCatalog,
+    auth_store: &AuthStore,
+    session_id: SessionId,
+    fork_query: Option<&str>,
+    allow_auth_fallback: bool,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Result<(config::ResolvedConfig, Option<EntryId>, Vec<String>), CliError> {
+    let entries = JsonlSessionStore::new(&base_cfg.session_dir)
+        .load_entries(&session_id)
+        .await?;
+    let fork_id = if let Some(query) = fork_query {
+        if let Ok(exact) = query.trim().parse::<EntryId>() {
+            Some(exact)
+        } else {
+            let state = SessionState::from_entries(session_id, entries.clone())?;
+            let branch = state.active_branch()?;
+            Some(resolve_entry_id_prefix(&branch, query)?)
+        }
+    } else {
+        None
+    };
+
+    let resumed = resolve_resumed_session_settings(
+        session_id,
+        entries,
+        fork_id,
+        &base_cfg.resume,
+        ResumeCliOverrides {
+            read_only: base_cfg.read_only,
+            sandbox_enabled: base_cfg.sandbox_enabled,
+            explicit_model: base_cfg.explicit_cli_model,
+            explicit_provider: base_cfg.explicit_cli_provider,
+            explicit_effort: base_cfg.explicit_cli_effort,
+            explicit_mode: base_cfg.explicit_cli_mode,
+        },
+    )?;
+
+    let mut next_cfg = base_cfg.clone();
+    let mut warnings = resumed.warnings;
+    let base_ready = build_provider(base_cfg).is_ok();
+
+    if let Some(ref saved_model) = resumed.model {
+        let target_label = resumed
+            .provider
+            .as_deref()
+            .map_or_else(|| saved_model.clone(), |p| format!("{p}/{saved_model}"));
+        let mut candidate_res = resolve_live_target_with_base_url_override(
+            base_cfg,
+            global_cfg,
+            project_cfg,
+            catalog,
+            resumed.provider.as_deref(),
+            saved_model,
+            None,
+            cli_base_url,
+            auth_store,
+            &env_lookup,
+        );
+        if let Ok(ref candidate) = candidate_res
+            && candidate.base_url.is_some()
+            && candidate.catalog_entry.protocol != WireProtocol::AnthropicMessages
+            && catalog
+                .lookup(
+                    Some(&candidate.catalog_entry.provider_id),
+                    &candidate.catalog_entry.model_id,
+                )
+                .is_none()
+            && let Ok(Some(found)) =
+                discover_gateway_model(&candidate.catalog_entry, candidate.api_key.as_deref()).await
+        {
+            catalog.insert(found);
+            candidate_res = resolve_live_target_with_base_url_override(
+                base_cfg,
+                global_cfg,
+                project_cfg,
+                catalog,
+                resumed.provider.as_deref(),
+                saved_model,
+                None,
+                cli_base_url,
+                auth_store,
+                &env_lookup,
+            );
+            if let Ok(ref refreshed) = candidate_res {
+                catalog.insert(refreshed.catalog_entry.clone());
+            }
+        }
+
+        match candidate_res {
+            Ok(candidate) => {
+                if build_provider(&candidate).is_ok() || !allow_auth_fallback || !base_ready {
+                    next_cfg = candidate;
+                } else {
+                    warnings.push(format!(
+                        "resumed session model '{target_label}' has no configured credentials; falling back to '{}/{}' (run /login or /model to switch)",
+                        base_cfg.catalog_entry.provider_id, base_cfg.model_id
+                    ));
+                }
+            }
+            Err(err) if allow_auth_fallback && base_ready => {
+                warnings.push(format!(
+                    "failed to resolve resumed session model '{target_label}' ({err}); falling back to '{}/{}'",
+                    base_cfg.catalog_entry.provider_id, base_cfg.model_id
+                ));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    if let Some(saved_thinking) = resumed.thinking {
+        if next_cfg.catalog_entry.capabilities.supports_thinking || !saved_thinking.is_enabled() {
+            next_cfg.thinking = saved_thinking;
+        } else {
+            next_cfg.thinking = medal_core::ThinkingConfig::disabled();
+        }
+    } else if next_cfg.catalog_entry.capabilities.supports_thinking
+        || !base_cfg.thinking.is_enabled()
+    {
+        next_cfg.thinking = base_cfg.thinking.clone();
+    } else {
+        next_cfg.thinking = medal_core::ThinkingConfig::disabled();
+    }
+
+    if let Some(saved_mode) = resumed.policy_mode {
+        next_cfg.policy_mode = saved_mode;
+    }
+
+    Ok((next_cfg, fork_id, warnings))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_resume_subcommand(
     cli: &Cli,
     resolved: &config::ResolvedConfig,
     global_cfg: Option<&config::FileConfig>,
     project_cfg: Option<&config::FileConfig>,
+    mut catalog: ModelCatalog,
     auth_store: &AuthStore,
     startup_issues: Vec<StartupIssue>,
     session_query: Option<&str>,
@@ -658,34 +876,31 @@ async fn handle_resume_subcommand(
         return Ok(());
     };
 
-    // 用恢复会话的最新模型重新解析 Config（仅当用户未通过 CLI 显式指定 `--model`）。
-    let mut resume_cli = cli.clone();
-    if resume_cli.model.is_none() {
-        let entries = store.load_entries(&target_id).await?;
-        let state = SessionState::from_entries(target_id, entries)?;
-        if let Some(m) = state.model() {
-            resume_cli.model = Some(m.to_owned());
-        }
-    }
-    let (mut resumed_cfg, resumed_catalog) = resolve_with_gateway(
-        &resume_cli,
-        global_cfg.cloned(),
-        project_cfg.cloned(),
+    let (mut resumed_cfg, fork_id, resume_warnings) = apply_startup_resume_settings(
+        resolved,
+        cli.base_url.as_deref(),
+        global_cfg,
+        project_cfg,
+        &mut catalog,
         auth_store,
-        resolved.use_color,
+        target_id,
+        cli.fork.as_deref(),
+        !cli.print,
     )
     .await?;
     resumed_cfg.explicit_cli_trust_project_config = resolved.explicit_cli_trust_project_config;
-    let fork_id = resolve_initial_fork(&resumed_cfg, Some(target_id), cli.fork.as_deref()).await?;
 
     let wiring_opts = make_wiring_options(
         should_enable_interactive_tools(cli.print, io::stdin().is_terminal()),
-        &resumed_catalog,
+        &catalog,
         auth_store,
         global_cfg,
         project_cfg,
     );
     if cli.print {
+        for warn in &resume_warnings {
+            eprintln!("warning: {warn}");
+        }
         let blocks =
             resolve_headless_prompt(initial_prompt.as_slice(), &resumed_cfg.workspace_root)?;
         return execute_headless_turn(
@@ -704,9 +919,10 @@ async fn handle_resume_subcommand(
         &resumed_cfg,
         global_cfg,
         project_cfg,
-        resumed_catalog,
+        catalog,
         auth_store,
         startup_issues,
+        resume_warnings,
         target_id,
         fork_id,
         &wiring_opts,
@@ -724,6 +940,7 @@ async fn launch_resumed_interactive(
     resumed_catalog: ModelCatalog,
     auth_store: &AuthStore,
     startup_issues: Vec<doctor::StartupIssue>,
+    startup_notices: Vec<String>,
     target_id: SessionId,
     fork_id: Option<EntryId>,
     wiring_opts: &SessionWiringOptions,
@@ -748,6 +965,7 @@ async fn launch_resumed_interactive(
             auth_store.clone(),
             provider_ready,
             startup_issues,
+            startup_notices,
             initial_prompt,
         ))
         .await
@@ -767,6 +985,7 @@ async fn launch_resumed_interactive(
             project_cfg.cloned(),
             resumed_catalog,
             wired,
+            startup_notices,
             initial_prompt,
         ))
         .await
@@ -1384,9 +1603,14 @@ pub(crate) fn summarize_entry(payload: &EntryPayload) -> String {
         EntryPayload::PolicyModeChanged { previous, current } => {
             format!("PolicyModeChanged({previous:?} -> {current:?})")
         }
-        EntryPayload::ModelChanged { previous, current } => {
-            format!("ModelChanged({previous} -> {current})")
-        }
+        EntryPayload::ModelChanged {
+            previous,
+            current,
+            provider,
+        } => match provider {
+            Some(pid) => format!("ModelChanged({previous} -> {pid}/{current})"),
+            None => format!("ModelChanged({previous} -> {current})"),
+        },
         EntryPayload::SessionRenamed { title } => {
             format!("SessionRenamed({title})")
         }
@@ -1421,5 +1645,256 @@ mod tests {
         assert!(!should_enable_interactive_tools(false, false));
         assert!(!should_enable_interactive_tools(true, true));
         assert!(!should_enable_interactive_tools(true, false));
+    }
+
+    #[tokio::test]
+    async fn run_cli_rejects_conflicting_resume_flag_and_subcommand() {
+        use clap::Parser;
+
+        let cli = Cli::parse_from(["medal", "-r", "sess-a", "resume", "sess-b"]);
+        let err = Box::pin(run_cli(cli)).await.unwrap_err();
+        assert!(
+            err.to_string().contains("cannot combine --resume/-c"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn startup_resume_enforces_endpoint_isolation_and_keyless_local_gateway() {
+        use clap::Parser;
+        use medal_protocol::SessionEntry;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonlSessionStore::new(dir.path());
+
+        // Session 1: OpenAI gpt-6.3-astra
+        let sid_oai = SessionId::new();
+        let root_oai = SessionEntry::new(
+            None,
+            1_000,
+            EntryPayload::SessionCreated {
+                model: "gpt-6.3-astra".to_owned(),
+                provider: Some("openai".to_owned()),
+                system_prompt: "sys".to_owned(),
+                workspace_root: None,
+                thinking: None,
+                policy_mode: None,
+            },
+        );
+        store.append(&sid_oai, &root_oai).await.unwrap();
+
+        // Resuming an openai session with a third-party --base-url MUST NOT attach OPENAI_API_KEY
+        // or copy ANTHROPIC_API_KEY from base_cfg.
+        let cli_third_party = Cli::parse_from([
+            "medal",
+            "--no-sandbox",
+            "--session-dir",
+            dir.path().to_str().unwrap(),
+            "--base-url",
+            "https://third-party.example/v1",
+        ]);
+        let mut catalog = ModelCatalog::builtin();
+        let auth = AuthStore::default();
+        let env_lookup = |k: &str| match k {
+            "OPENAI_API_KEY" => Some("sk-openai-secret".to_owned()),
+            "ANTHROPIC_API_KEY" => Some("sk-anthropic-secret".to_owned()),
+            _ => None,
+        };
+        let base_cfg = resolve_config_with_auth(
+            &cli_third_party,
+            None,
+            None,
+            &catalog,
+            false,
+            &auth,
+            env_lookup,
+        )
+        .unwrap();
+        let (resumed_oai, _, _) = apply_startup_resume_settings_with_env(
+            &base_cfg,
+            cli_third_party.base_url.as_deref(),
+            None,
+            None,
+            &mut catalog,
+            &auth,
+            sid_oai,
+            None,
+            false,
+            env_lookup,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resumed_oai.catalog_entry.provider_id, "openai");
+        assert_eq!(
+            resumed_oai.base_url.as_deref(),
+            Some("https://third-party.example/v1")
+        );
+        assert!(
+            resumed_oai.api_key.is_none(),
+            "OPENAI_API_KEY or base_cfg key must never leak to third-party --base-url"
+        );
+        assert_eq!(resumed_oai.api_key_source, config::ApiKeySource::Missing);
+
+        // Session 2: DeepSeek deepseek-flash resumed against a keyless local gateway
+        let sid_ds = SessionId::new();
+        let root_ds = SessionEntry::new(
+            None,
+            2_000,
+            EntryPayload::SessionCreated {
+                model: "deepseek-flash".to_owned(),
+                provider: Some("deepseek".to_owned()),
+                system_prompt: "sys".to_owned(),
+                workspace_root: None,
+                thinking: None,
+                policy_mode: None,
+            },
+        );
+        store.append(&sid_ds, &root_ds).await.unwrap();
+
+        let cli_local = Cli::parse_from([
+            "medal",
+            "--no-sandbox",
+            "--session-dir",
+            dir.path().to_str().unwrap(),
+            "--base-url",
+            "http://127.0.0.1:11434/v1",
+        ]);
+        let base_local =
+            resolve_config_with_auth(&cli_local, None, None, &catalog, false, &auth, |_| None)
+                .unwrap();
+        let (resumed_ds, _, _) = apply_startup_resume_settings_with_env(
+            &base_local,
+            cli_local.base_url.as_deref(),
+            None,
+            None,
+            &mut catalog,
+            &auth,
+            sid_ds,
+            None,
+            false,
+            |_| None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resumed_ds.catalog_entry.provider_id, "deepseek");
+        assert_eq!(resumed_ds.model_id, "deepseek-flash");
+        assert_eq!(
+            resumed_ds.base_url.as_deref(),
+            Some("http://127.0.0.1:11434/v1")
+        );
+        assert_eq!(
+            resumed_ds.api_key_source,
+            config::ApiKeySource::KeylessLocalGateway
+        );
+        assert!(build_provider(&resumed_ds).is_ok());
+    }
+
+    #[tokio::test]
+    async fn startup_resume_preserves_cli_effort_off_and_file_effort_when_restore_effort_disabled()
+    {
+        use clap::Parser;
+        use medal_core::{ReasoningEffort, ThinkingConfig};
+        use medal_protocol::SessionEntry;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonlSessionStore::new(dir.path());
+        let sid = SessionId::new();
+        let root = SessionEntry::new(
+            None,
+            1_000,
+            EntryPayload::SessionCreated {
+                model: "gpt-6.3-astra".to_owned(),
+                provider: Some("openai".to_owned()),
+                system_prompt: "sys".to_owned(),
+                workspace_root: None,
+                thinking: Some(ThinkingConfig::adaptive(ReasoningEffort::Low)),
+                policy_mode: None,
+            },
+        );
+        store.append(&sid, &root).await.unwrap();
+
+        let mut catalog = ModelCatalog::builtin();
+        let auth = AuthStore::default();
+        let env_lookup = |k: &str| (k == "OPENAI_API_KEY").then(|| "sk-oai".to_owned());
+
+        // Case 1: `--resume <id> --effort off` must NOT be overwritten with model default Medium
+        let cli_off = Cli::parse_from([
+            "medal",
+            "--no-sandbox",
+            "--session-dir",
+            dir.path().to_str().unwrap(),
+            "--effort",
+            "off",
+        ]);
+        let base_off =
+            resolve_config_with_auth(&cli_off, None, None, &catalog, false, &auth, env_lookup)
+                .unwrap();
+        assert_eq!(base_off.thinking, ThinkingConfig::disabled());
+        let (resumed_off, _, _) = apply_startup_resume_settings_with_env(
+            &base_off,
+            None,
+            None,
+            None,
+            &mut catalog,
+            &auth,
+            sid,
+            None,
+            false,
+            env_lookup,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resumed_off.model_id, "gpt-6.3-astra");
+        assert_eq!(resumed_off.thinking, ThinkingConfig::disabled());
+
+        // Case 2: config.toml `effort = "high"` with `[resume] restore_effort = false` must keep High
+        let glob = config::FileConfig {
+            effort: Some("high".to_owned()),
+            resume: Some(config::ResumeFileConfig {
+                restore_effort: Some(false),
+                ..config::ResumeFileConfig::default()
+            }),
+            ..config::FileConfig::default()
+        };
+        let cli_cfg = Cli::parse_from([
+            "medal",
+            "--no-sandbox",
+            "--session-dir",
+            dir.path().to_str().unwrap(),
+        ]);
+        let base_cfg = resolve_config_with_auth(
+            &cli_cfg,
+            Some(glob.clone()),
+            None,
+            &catalog,
+            false,
+            &auth,
+            env_lookup,
+        )
+        .unwrap();
+        assert_eq!(
+            base_cfg.thinking,
+            ThinkingConfig::adaptive(ReasoningEffort::High)
+        );
+        let (resumed_cfg, _, _) = apply_startup_resume_settings_with_env(
+            &base_cfg,
+            None,
+            Some(&glob),
+            None,
+            &mut catalog,
+            &auth,
+            sid,
+            None,
+            false,
+            env_lookup,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resumed_cfg.model_id, "gpt-6.3-astra");
+        assert_eq!(
+            resumed_cfg.thinking,
+            ThinkingConfig::adaptive(ReasoningEffort::High)
+        );
     }
 }

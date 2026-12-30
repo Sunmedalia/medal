@@ -452,6 +452,49 @@ impl<W: Write> TerminalRenderer<W> {
             | AgentEvent::SessionRenamed { .. }
             | AgentEvent::SessionApprovalsCleared { .. }
             | AgentEvent::SessionForked { .. } => self.render_control_event(event)?,
+            AgentEvent::StepRetry {
+                attempt,
+                max_attempts,
+                reason,
+                delay_ms,
+                ..
+            } => {
+                self.end_stream_section()?;
+                let safe_reason = sanitize_terminal_text(reason);
+                let delay_label = if *delay_ms < 1000 {
+                    format!("{delay_ms}ms")
+                } else {
+                    let secs = delay_ms / 1000;
+                    let tenths = (delay_ms % 1000) / 100;
+                    format!("{secs}.{tenths}s")
+                };
+                writeln!(
+                    self.out,
+                    "{} attempt {attempt}/{max_attempts} in {delay_label}: {safe_reason}",
+                    self.theme.yellow("[retry]")
+                )?;
+                self.out.flush()?;
+            }
+            AgentEvent::ModelStepReset { reason, .. } => {
+                self.end_stream_section()?;
+                let safe_reason = sanitize_terminal_text(reason);
+                writeln!(
+                    self.out,
+                    "{} {safe_reason}",
+                    self.theme.yellow("[step reset]")
+                )?;
+                self.out.flush()?;
+            }
+            AgentEvent::ModelToolCallDropped { call_id, .. } => {
+                self.end_stream_section()?;
+                let safe_id = sanitize_terminal_text(&call_id.to_string());
+                writeln!(
+                    self.out,
+                    "{} dropped incomplete tool call {safe_id}",
+                    self.theme.dim("[tool]")
+                )?;
+                self.out.flush()?;
+            }
             AgentEvent::Error { code, message, .. } => {
                 self.end_stream_section()?;
                 let safe_msg = sanitize_terminal_text(message);
@@ -776,6 +819,15 @@ mod tests {
                 is_error: false,
                 output_preview: "ok".to_owned(),
                 output: None,
+                spill_path: None,
+                original_output_bytes: None,
+            },
+            AgentEvent::StepRetry {
+                turn_id,
+                attempt: 1,
+                max_attempts: 5,
+                reason: "transient\x1b[31m error".to_owned(),
+                delay_ms: 1500,
             },
             AgentEvent::ModelTextDelta {
                 turn_id,
@@ -799,6 +851,8 @@ mod tests {
         assert!(output_text.contains("[thinking] planning"));
         assert!(output_text.contains("[tool] read_file"));
         assert!(output_text.contains("[ok] read_file: ok"));
+        assert!(output_text.contains("[retry] attempt 1/5 in 1.5s: transient error"));
+        assert!(!output_text.contains('\x1b'));
         assert!(output_text.contains("All good."));
         assert!(output_text.contains("in=1000000 (cache=90%) out=10000"));
         assert!(output_text.contains("~$0.4800"));
@@ -852,6 +906,8 @@ mod tests {
                 is_error: false,
                 output_preview: "\x1b[2Jclean\u{2066}out\u{2069}".to_owned(),
                 output: None,
+                spill_path: None,
+                original_output_bytes: None,
             },
         ] {
             renderer.render_event(&evt).unwrap();
@@ -877,5 +933,35 @@ mod tests {
         let cleaned = sanitize_terminal_text(&huge_unterminated);
         assert!(cleaned.ends_with("RECOVERED"), "cleaned={cleaned:?}");
         assert!(!cleaned.contains('\x1b'));
+    }
+
+    #[test]
+    fn renders_model_step_reset_and_tool_call_dropped_cleanly() {
+        let mut buf = Vec::new();
+        let mut renderer = TerminalRenderer::new(&mut buf, Theme::new(false), None);
+        let turn_id = TurnId::new();
+        let call_id = ToolCallId::new("call_drop_1").unwrap();
+
+        for evt in [
+            AgentEvent::ModelTextDelta {
+                turn_id,
+                delta: "partial".to_owned(),
+            },
+            AgentEvent::ModelStepReset {
+                turn_id,
+                reason: "timeout\x1b[31m reset".to_owned(),
+            },
+            AgentEvent::ModelToolCallDropped { turn_id, call_id },
+        ] {
+            renderer.render_event(&evt).unwrap();
+        }
+
+        let out = String::from_utf8(buf).unwrap();
+        assert!(out.contains("[step reset] timeout reset"), "{out}");
+        assert!(
+            out.contains("[tool] dropped incomplete tool call call_drop_1"),
+            "{out}"
+        );
+        assert!(!out.contains('\x1b'));
     }
 }

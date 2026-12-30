@@ -1510,7 +1510,7 @@ async fn background_shell_supports_peek_tail_filter_and_wait_for_pattern() -> Te
 
     bg.stop_all().await;
     assert_eq!(bg.running_count().await, 0);
-    assert!(bg.active_summary().await.is_empty());
+    assert_eq!(bg.active_summary().await.len(), 0);
     Ok(())
 }
 
@@ -1576,7 +1576,7 @@ async fn background_shell_freezes_elapsed_on_exit_and_supports_wait_for_exit() -
 
     bg.stop_all().await;
     assert_eq!(bg.running_count().await, 0);
-    assert!(bg.active_summary().await.is_empty());
+    assert_eq!(bg.active_summary().await.len(), 0);
     Ok(())
 }
 

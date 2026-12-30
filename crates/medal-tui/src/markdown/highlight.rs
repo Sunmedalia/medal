@@ -220,6 +220,26 @@ fn map_syntect_style(st: syntect::highlighting::Style, theme: &ThemePalette) -> 
     out
 }
 
+/// 面向 `ToolInspector` 等详情视图的多行 `syntect` 语法高亮（永不截断任何超长单行内容）。
+pub(crate) fn highlight_lines_untruncated(
+    lines: &[String],
+    lang: &str,
+    theme: &ThemePalette,
+) -> Vec<Line<'static>> {
+    let lang_lower = lang.to_ascii_lowercase();
+    let mut hl = FenceHighlighter::new(&lang_lower, theme.is_light);
+    lines
+        .iter()
+        .map(|raw| {
+            if let Some(highlighter) = hl.as_mut() {
+                highlighter.highlight_line(raw, theme)
+            } else {
+                Line::from(Span::styled(raw.clone(), theme.normal))
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 pub(super) fn highlight_code_line(line: &str, lang: &str, theme: &ThemePalette) -> Line<'static> {
     let lang_lower = lang.to_ascii_lowercase();

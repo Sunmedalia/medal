@@ -232,7 +232,8 @@ async fn approval_record_and_tool_finished_preserved_on_fatal_tool_error() -> Te
 
     assert!(saw_started);
     assert!(saw_finished_err);
-    assert_eq!(final_stop, StopReason::Failed);
+    // ToolError::Internal 隔离为该 call_id 的错误 ToolResult，回合可继续收口而非直接中止
+    assert_eq!(final_stop, StopReason::EndTurn);
 
     let entries = store.entries(&handle.session_id()).await;
     assert!(entries.iter().any(|e| matches!(
@@ -245,8 +246,6 @@ async fn approval_record_and_tool_finished_preserved_on_fatal_tool_error() -> Te
         EntryPayload::ToolResults { results, .. } if !results.is_empty()
     )));
 
-    handle.prompt("follow up").await?;
-    drain_until_turn_done(&mut rx).await?;
     let reqs = provider.recorded_requests().await;
     let follow_up = format!("{:?}", reqs[1].messages);
     assert!(!follow_up.contains("disk hardware fault"));
@@ -324,8 +323,10 @@ async fn todo_updates_persist_to_dag_and_rewind_across_fork() -> TestResult {
         text_reply("turn 2 done"),
     ]));
 
+    let mut cfg = RuntimeConfig::new("mock", "sys", "/tmp");
+    cfg.max_todo_closure_nudges = 0;
     let (handle, mut rx) = AgentRuntime::spawn_new(
-        RuntimeConfig::new("mock", "sys", "/tmp"),
+        cfg,
         base_deps(
             provider,
             Arc::new(InMemoryStore::default()),
@@ -511,4 +512,61 @@ impl Tool for MockTodoTool {
         })?;
         Ok(ToolOutput::text(format!("updated {} todos", items.len())).with_todo_update(items))
     }
+}
+
+#[tokio::test]
+async fn bounded_todo_closure_nudge_prompts_model_until_completed_or_capped() -> TestResult {
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(MockTodoTool))?;
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        // 1. 写入一条 Pending todo
+        tool_call_events(vec![(
+            "t1",
+            "todo_write",
+            json!({"items": [{"id": "1", "content": "Verify tests", "status": "in_progress"}]}),
+        )])?,
+        // 2. 模型试图过早结束，但仍有未完成 todo -> 触发第 1 次收口提醒
+        text_reply("I think I am done"),
+        // 3. 收到提醒后标记 completed
+        tool_call_events(vec![(
+            "t2",
+            "todo_write",
+            json!({"items": [{"id": "1", "content": "Verify tests", "status": "completed"}]}),
+        )])?,
+        // 4. 全部完成后正常收口
+        text_reply("All todos verified and completed."),
+    ]));
+
+    let (handle, mut rx) = AgentRuntime::spawn_new(
+        RuntimeConfig::new("mock", "sys", "/tmp"),
+        base_deps(
+            Arc::clone(&provider) as Arc<dyn ModelProvider>,
+            Arc::new(InMemoryStore::default()),
+            reg,
+            PolicyEngine::safe_defaults(),
+        ),
+    )
+    .await?;
+
+    handle.prompt("finish everything").await?;
+    let events = drain_until_turn_done(&mut rx).await?;
+    assert!(matches!(
+        events.last(),
+        Some(AgentEvent::TurnCompleted {
+            stop_reason: StopReason::EndTurn,
+            ..
+        })
+    ));
+
+    let reqs = provider.recorded_requests().await;
+    assert_eq!(reqs.len(), 4);
+    let nudge_dump = format!("{:?}", reqs[2].messages);
+    assert!(nudge_dump.contains("unfinished items in your todo list"));
+    assert!(nudge_dump.contains("Verify tests"));
+
+    let snap = handle.snapshot().await?;
+    assert_eq!(snap.todos[0].status, medal_protocol::TodoStatus::Completed);
+    handle.shutdown().await?;
+    Ok(())
 }

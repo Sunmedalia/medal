@@ -742,8 +742,11 @@ mod tests {
             1_000,
             EntryPayload::SessionCreated {
                 model: "claude-sonnet-4".to_owned(),
+                provider: Some("anthropic".to_owned()),
                 system_prompt: "sys".to_owned(),
                 workspace_root: Some("/tmp/repo-a".to_owned()),
+                thinking: None,
+                policy_mode: None,
             },
         );
         let e2 = SessionEntry::new(
@@ -758,8 +761,11 @@ mod tests {
             2_000,
             EntryPayload::SessionCreated {
                 model: "gpt-4.1".to_owned(),
+                provider: Some("openai".to_owned()),
                 system_prompt: "sys".to_owned(),
                 workspace_root: None,
+                thinking: None,
+                policy_mode: None,
             },
         );
 
@@ -788,8 +794,11 @@ mod tests {
             1_000,
             EntryPayload::SessionCreated {
                 model: "m".to_owned(),
+                provider: None,
                 system_prompt: "s".to_owned(),
                 workspace_root: None,
+                thinking: None,
+                policy_mode: None,
             },
         );
         let e2 = SessionEntry::new(
@@ -864,8 +873,11 @@ mod tests {
             1_000,
             EntryPayload::SessionCreated {
                 model: "claude-sonnet-4".to_owned(),
+                provider: None,
                 system_prompt: "sys".to_owned(),
                 workspace_root: None,
+                thinking: None,
+                policy_mode: None,
             },
         );
         let e2 = SessionEntry::new(
@@ -962,7 +974,7 @@ mod tests {
 
         // 文件仅含纯 NUL 块（首条写入前掉电）也可干净截断恢复
         fs::write(&path, vec![0u8; 512]).await.unwrap();
-        assert!(store.load_entries(&sid).await.unwrap().is_empty());
+        assert_eq!(store.load_entries(&sid).await.unwrap().len(), 0);
         store.append(&sid, &e1).await.unwrap();
         assert_eq!(
             strict_store.load_entries(&sid).await.unwrap(),
@@ -985,6 +997,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn list_sessions_uses_index_cache_and_updates_on_change_or_removal() {
         let dir = tempdir().unwrap();
         let store = JsonlSessionStore::new(dir.path());
@@ -996,8 +1009,11 @@ mod tests {
             1_000,
             EntryPayload::SessionCreated {
                 model: "m1".to_owned(),
+                provider: None,
                 system_prompt: "sys".to_owned(),
                 workspace_root: Some("/repo/one".to_owned()),
+                thinking: None,
+                policy_mode: None,
             },
         );
         let s2_e1 = SessionEntry::new(
@@ -1005,8 +1021,11 @@ mod tests {
             2_000,
             EntryPayload::SessionCreated {
                 model: "m2".to_owned(),
+                provider: None,
                 system_prompt: "sys".to_owned(),
                 workspace_root: Some("/repo/two".to_owned()),
+                thinking: None,
+                policy_mode: None,
             },
         );
 
@@ -1112,8 +1131,11 @@ mod tests {
             1_000,
             EntryPayload::SessionCreated {
                 model: "m1".to_owned(),
+                provider: None,
                 system_prompt: "sys".to_owned(),
                 workspace_root: None,
+                thinking: None,
+                policy_mode: None,
             },
         );
         store.append(&sid, &root).await.unwrap();
@@ -1154,8 +1176,11 @@ mod tests {
             100,
             EntryPayload::SessionCreated {
                 model: "model-a".to_owned(),
+                provider: None,
                 system_prompt: "sys".to_owned(),
                 workspace_root: None,
+                thinking: None,
+                policy_mode: None,
             },
         );
         let abandoned_rename = SessionEntry::new(
@@ -1171,6 +1196,7 @@ mod tests {
             EntryPayload::ModelChanged {
                 previous: "model-a".to_owned(),
                 current: "model-b".to_owned(),
+                provider: None,
             },
         );
         store.append(&sid, &root).await.unwrap();
@@ -1203,6 +1229,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn list_sessions_skips_corrupted_and_incompatible_files_without_failing() {
         let dir = tempdir().unwrap();
         let store = JsonlSessionStore::new(dir.path());
@@ -1218,8 +1245,11 @@ mod tests {
             1_000,
             EntryPayload::SessionCreated {
                 model: "m-a".to_owned(),
+                provider: None,
                 system_prompt: "sys".to_owned(),
                 workspace_root: None,
+                thinking: None,
+                policy_mode: None,
             },
         );
         let e_b = SessionEntry::new(
@@ -1227,8 +1257,11 @@ mod tests {
             2_000,
             EntryPayload::SessionCreated {
                 model: "m-b".to_owned(),
+                provider: None,
                 system_prompt: "sys".to_owned(),
                 workspace_root: None,
+                thinking: None,
+                policy_mode: None,
             },
         );
 
@@ -1304,8 +1337,11 @@ mod tests {
             3_000,
             EntryPayload::SessionCreated {
                 model: "m-repaired".to_owned(),
+                provider: None,
                 system_prompt: "sys".to_owned(),
                 workspace_root: None,
+                thinking: None,
+                policy_mode: None,
             },
         );
         fs::write(
@@ -1332,8 +1368,11 @@ mod tests {
             100,
             EntryPayload::SessionCreated {
                 model: "claude-sonnet-4".to_owned(),
+                provider: None,
                 system_prompt: "sys".to_owned(),
                 workspace_root: None,
+                thinking: None,
+                policy_mode: None,
             },
         );
         let init_store = JsonlSessionStore::new(dir.path());
@@ -1366,7 +1405,7 @@ mod tests {
                     store.append(&sid, &entry).await.unwrap();
                     if seq % 3 == 0 {
                         let snapshot = store.load_entries(&sid).await.unwrap();
-                        assert!(!snapshot.is_empty());
+                        assert_ne!(snapshot.len(), 0);
                     }
                 }
             }));
@@ -1400,8 +1439,11 @@ mod tests {
                 100,
                 EntryPayload::SessionCreated {
                     model: "m".to_owned(),
+                    provider: None,
                     system_prompt: "s".to_owned(),
                     workspace_root: None,
+                    thinking: None,
+                    policy_mode: None,
                 },
             );
             store.append(&sid, &entry).await.unwrap();
@@ -1463,8 +1505,13 @@ mod tests {
             100,
             EntryPayload::SessionCreated {
                 model: "claude-sonnet-5-6".to_owned(),
+                provider: Some("anthropic".to_owned()),
                 system_prompt: "sys".to_owned(),
                 workspace_root: Some("/work/medal".to_owned()),
+                thinking: Some(medal_protocol::ThinkingConfig::adaptive(
+                    medal_protocol::ReasoningEffort::Medium,
+                )),
+                policy_mode: Some(medal_protocol::PolicyMode::Standard),
             },
         );
         let e2 = SessionEntry::new(
@@ -1480,6 +1527,7 @@ mod tests {
             EntryPayload::ModelChanged {
                 previous: "claude-sonnet-5-6".to_owned(),
                 current: "gpt-6.3-astra".to_owned(),
+                provider: Some("openai".to_owned()),
             },
         );
         let e4 = SessionEntry::new(
@@ -1489,13 +1537,41 @@ mod tests {
                 title: "custom session title".to_owned(),
             },
         );
-        for e in [&e1, &e2, &e3, &e4] {
+        let e5 = SessionEntry::new(
+            Some(e4.id),
+            500,
+            EntryPayload::PolicyModeChanged {
+                previous: medal_protocol::PolicyMode::Standard,
+                current: medal_protocol::PolicyMode::AutoEdit,
+            },
+        );
+        let e6 = SessionEntry::new(
+            Some(e5.id),
+            600,
+            EntryPayload::ThinkingChanged {
+                thinking: medal_protocol::ThinkingConfig::adaptive(
+                    medal_protocol::ReasoningEffort::High,
+                ),
+            },
+        );
+        for e in [&e1, &e2, &e3, &e4, &e5, &e6] {
             store.append(&sid, e).await.unwrap();
         }
 
+        store.reset_parse_count();
         let metas = store.list_sessions().await.unwrap();
+        assert_eq!(store.parse_count(), 0);
         assert_eq!(metas.len(), 1);
         assert_eq!(metas[0].model, "gpt-6.3-astra");
+        assert_eq!(metas[0].provider.as_deref(), Some("openai"));
+        assert_eq!(
+            metas[0].policy_mode,
+            Some(medal_protocol::PolicyMode::AutoEdit)
+        );
+        assert_eq!(
+            metas[0].thinking_effort,
+            Some(medal_protocol::ReasoningEffort::High)
+        );
         assert_eq!(metas[0].title.as_deref(), Some("custom session title"));
         assert_eq!(metas[0].workspace_root.as_deref(), Some("/work/medal"));
     }
@@ -1515,8 +1591,11 @@ mod tests {
             100,
             EntryPayload::SessionCreated {
                 model: "claude-sonnet-5-6".to_owned(),
+                provider: None,
                 system_prompt: "sys".to_owned(),
                 workspace_root: None,
+                thinking: None,
+                policy_mode: None,
             },
         );
         let raw_png = vec![0x89u8; DEFAULT_BLOB_OFFLOAD_THRESHOLD_BYTES + 1024];

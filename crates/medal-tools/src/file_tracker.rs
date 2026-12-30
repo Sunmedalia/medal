@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 use medal_core::ToolError;
@@ -49,7 +50,7 @@ pub fn compute_sha256(bytes: &[u8]) -> [u8; 32] {
 #[derive(Debug, Default)]
 pub struct FileReadTracker {
     snapshots: RwLock<HashMap<PathBuf, FileSnapshot>>,
-    require_read_before_edit: bool,
+    require_read_before_edit: AtomicBool,
 }
 
 impl FileReadTracker {
@@ -57,7 +58,7 @@ impl FileReadTracker {
     pub fn new() -> Self {
         Self {
             snapshots: RwLock::new(HashMap::new()),
-            require_read_before_edit: false,
+            require_read_before_edit: AtomicBool::new(false),
         }
     }
 
@@ -65,8 +66,19 @@ impl FileReadTracker {
     pub fn strict() -> Self {
         Self {
             snapshots: RwLock::new(HashMap::new()),
-            require_read_before_edit: true,
+            require_read_before_edit: AtomicBool::new(true),
         }
+    }
+
+    /// 动态切换“编辑前必须先读”严格模式（支持运行时热重载而不丢失已记录的读取快照）。
+    pub fn set_require_read_before_edit(&self, enabled: bool) {
+        self.require_read_before_edit
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    /// 返回当前是否开启“编辑前必须先读”严格模式。
+    pub fn require_read_before_edit(&self) -> bool {
+        self.require_read_before_edit.load(Ordering::Relaxed)
     }
 
     /// 清空全部已记录的文件读取快照（供 `/rewind`、`/compact` 或会话切换时使旧快照失效）。
@@ -142,7 +154,7 @@ impl FileReadTracker {
             Some(prev) if prev.len != current.len || prev.modified != current.modified => {
                 Err(stale_error(display_path))
             }
-            None if self.require_read_before_edit => Err(unread_error(display_path)),
+            None if self.require_read_before_edit() => Err(unread_error(display_path)),
             _ => Ok(()),
         }
     }
@@ -192,7 +204,7 @@ impl FileReadTracker {
                     Ok(())
                 }
             }
-            None if self.require_read_before_edit => Err(unread_error(display_path)),
+            None if self.require_read_before_edit() => Err(unread_error(display_path)),
             None => Ok(()),
         }
     }
@@ -291,5 +303,48 @@ mod tests {
             .check_editable_with_content(&file, "hash.txt", &meta1, b"aaaa")
             .expect_err("cleared strict tracker must reject unread file");
         assert!(err.to_string().contains("has not been read"));
+    }
+
+    #[test]
+    fn toggling_require_read_before_edit_preserves_recorded_snapshots() {
+        let dir = tempdir().unwrap();
+        let read_file = dir.path().join("read.txt");
+        let unread_file = dir.path().join("unread.txt");
+        std::fs::write(&read_file, b"v1").unwrap();
+        std::fs::write(&unread_file, b"u1").unwrap();
+        let read_meta = std::fs::metadata(&read_file).unwrap();
+        let unread_meta = std::fs::metadata(&unread_file).unwrap();
+
+        let tracker = FileReadTracker::new();
+        assert!(!tracker.require_read_before_edit());
+        tracker.record_with_content(&read_file, &read_meta, b"v1");
+        assert!(
+            tracker
+                .check_editable_with_content(&unread_file, "unread.txt", &unread_meta, b"u1")
+                .is_ok()
+        );
+
+        // 动态开启严格模式后，未读文件被拦截，但此前已记录的快照仍然保留有效
+        tracker.set_require_read_before_edit(true);
+        assert!(tracker.require_read_before_edit());
+        assert!(
+            tracker
+                .check_editable_with_content(&unread_file, "unread.txt", &unread_meta, b"u1")
+                .is_err()
+        );
+        assert!(
+            tracker
+                .check_editable_with_content(&read_file, "read.txt", &read_meta, b"v1")
+                .is_ok()
+        );
+
+        // 动态关闭严格模式后恢复放行未读文件
+        tracker.set_require_read_before_edit(false);
+        assert!(!tracker.require_read_before_edit());
+        assert!(
+            tracker
+                .check_editable_with_content(&unread_file, "unread.txt", &unread_meta, b"u1")
+                .is_ok()
+        );
     }
 }

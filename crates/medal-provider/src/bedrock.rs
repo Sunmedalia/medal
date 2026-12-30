@@ -804,14 +804,8 @@ impl BedrockConverseParser {
         Ok(events)
     }
 
-    pub(crate) fn finish_on_eof(&mut self) -> Vec<ModelStreamEvent> {
-        if self.done_emitted {
-            return Vec::new();
-        }
-        self.done_emitted = true;
-        vec![ModelStreamEvent::Done {
-            stop_reason: StopReason::EndTurn,
-        }]
+    pub(crate) const fn is_done(&self) -> bool {
+        self.done_emitted
     }
 }
 
@@ -863,7 +857,12 @@ where
                     }
                     Ok(None) => {
                         done = true;
-                        queue.extend(parser.finish_on_eof().into_iter().map(Ok));
+                        if !parser.is_done() {
+                            queue.push_back(Err(ProviderError::StreamInterrupted {
+                                message: "Bedrock EventStream ended prematurely before messageStop"
+                                    .to_owned(),
+                            }));
+                        }
                         if queue.is_empty() {
                             return None;
                         }
@@ -981,5 +980,25 @@ mod tests {
             bad_dec.push(&corrupted),
             Err(ProviderError::StreamCorrupted { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn bedrock_premature_eof_before_message_stop_emits_retryable_stream_interrupted() {
+        let f1 = build_test_frame(
+            "contentBlockDelta",
+            br#"{"contentBlockIndex":0,"delta":{"text":"partial"}}"#,
+        );
+        let raw = stream::iter(vec![Ok(Bytes::from(f1))]);
+        let mut out = drive_bedrock_eventstream(raw, Duration::from_secs(5));
+        assert_eq!(
+            out.next().await.unwrap().unwrap(),
+            ModelStreamEvent::TextDelta("partial".to_owned())
+        );
+        let err = out.next().await.unwrap().unwrap_err();
+        assert!(
+            matches!(err, ProviderError::StreamInterrupted { .. }),
+            "expected StreamInterrupted on premature EOF, got: {err:?}"
+        );
+        assert!(err.is_retryable());
     }
 }

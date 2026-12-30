@@ -159,7 +159,7 @@ async fn controller_live_auth_save_remove_and_settings_persist_without_restart()
         .apply_and_save_setting("max_turn_steps", "48", &mut sink)
         .await?;
     assert!(steps_msg.contains("48"));
-    assert_eq!(ctrl.cfg.max_turn_steps, 48);
+    assert_eq!(ctrl.cfg.max_turn_steps, Some(48));
 
     let (saved_cfg, cfg_err) = load_toml_file_lenient(&ctrl.global_config_path);
     assert!(cfg_err.is_none());
@@ -577,7 +577,10 @@ async fn login_persists_provider_and_model_for_cold_restart_reuse() -> TestResul
         "deepseek-flash"
     );
 
-    verify_gateway_isolation_logout_parse_and_ephemeral(ws_str, &mut ctrl, &mut sink).await?;
+    Box::pin(verify_gateway_isolation_logout_parse_and_ephemeral(
+        ws_str, &mut ctrl, &mut sink,
+    ))
+    .await?;
     let _ = ctrl.wired.handle.shutdown().await;
     Ok(())
 }

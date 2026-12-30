@@ -69,8 +69,11 @@ mod tests {
             1_000,
             EntryPayload::SessionCreated {
                 model: "m1".to_owned(),
+                provider: Some("anthropic".to_owned()),
                 system_prompt: "sys".to_owned(),
                 workspace_root: None,
+                thinking: None,
+                policy_mode: None,
             },
         );
         let e1_msg = SessionEntry::new(
@@ -85,8 +88,11 @@ mod tests {
             2_000,
             EntryPayload::SessionCreated {
                 model: "m2".to_owned(),
+                provider: None,
                 system_prompt: "sys".to_owned(),
                 workspace_root: None,
+                thinking: None,
+                policy_mode: None,
             },
         );
 

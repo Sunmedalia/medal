@@ -411,6 +411,7 @@ async fn runtime_controls_model_switch_thinking_rename_plan_and_snapshot() -> Te
     handle
         .switch_model(medal_core::ModelSwitchSpec {
             model_id: "gpt-6.3-astra".to_owned(),
+            provider_id: Some("openai".to_owned()),
             provider: next_provider.clone(),
             compactor: Arc::new(DeterministicCompactor),
             budget: ContextBudget {
@@ -486,5 +487,100 @@ async fn runtime_controls_model_switch_thinking_rename_plan_and_snapshot() -> Te
     ));
 
     handle.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn resume_restores_saved_thinking_including_disabled_and_fork_reverts_initial_metadata()
+-> TestResult {
+    let store = Arc::new(InMemoryStore::default());
+    let initial_thinking = ThinkingConfig::adaptive(ReasoningEffort::Medium);
+
+    let mut cfg = RuntimeConfig::new("claude-sonnet-5-6", "sys", "/ws").with_provider("anthropic");
+    cfg.projection.thinking = initial_thinking.clone();
+
+    let (handle, mut rx) = AgentRuntime::spawn_new(
+        cfg,
+        base_deps(
+            Arc::new(ScriptedProvider::new(vec![text_reply("t1")])),
+            Arc::clone(&store) as Arc<dyn SessionStore>,
+            ToolRegistry::new(),
+            PolicyEngine::safe_defaults().with_mode(PolicyMode::AutoEdit),
+        ),
+    )
+    .await?;
+    let sid = handle.session_id();
+    let _ = next_event(&mut rx).await?;
+
+    // 验证 SessionCreated 持久化了初始 provider / thinking / policy_mode
+    let entries = store.entries(&sid).await;
+    let root_id = entries[0].id;
+    assert!(matches!(
+        &entries[0].payload,
+        EntryPayload::SessionCreated {
+            provider: Some(p),
+            thinking: Some(t),
+            policy_mode: Some(PolicyMode::AutoEdit),
+            ..
+        } if p == "anthropic" && *t == initial_thinking
+    ));
+
+    // 运行中显式关闭思考、切换模型/Provider 并切到 Plan 模式
+    handle.set_thinking(ThinkingConfig::disabled()).await?;
+    let _ = next_event(&mut rx).await?;
+    handle.set_policy_mode(PolicyMode::Plan).await?;
+    let _ = next_event(&mut rx).await?;
+    handle
+        .switch_model(medal_core::ModelSwitchSpec {
+            model_id: "gpt-6.3-astra".to_owned(),
+            provider_id: Some("openai".to_owned()),
+            provider: Arc::new(ScriptedProvider::new(vec![text_reply("switched")])),
+            compactor: Arc::new(DeterministicCompactor),
+            budget: ContextBudget::default(),
+            max_tokens: 8_192,
+            thinking: ThinkingConfig::disabled(),
+            cache_ttl: medal_protocol::CacheTtl::Standard,
+            registry: None,
+        })
+        .await?;
+    let _ = next_event(&mut rx).await?;
+    handle.shutdown().await?;
+
+    // 恢复会话：即使调用方默认配置启用了 High 思考，use_saved_thinking = true 也必须恢复活跃分支保存的 disabled！
+    let resume_provider = Arc::new(ScriptedProvider::new(vec![text_reply("resumed")]));
+    let mut resume_cfg = RuntimeConfig::new("gpt-6.3-astra", "sys", "/ws");
+    resume_cfg.projection.thinking = ThinkingConfig::adaptive(ReasoningEffort::High);
+    resume_cfg.use_saved_thinking = true;
+
+    let (resumed, mut rx2) = AgentRuntime::resume(
+        sid,
+        resume_cfg,
+        base_deps(
+            Arc::clone(&resume_provider) as Arc<dyn ModelProvider>,
+            Arc::clone(&store) as Arc<dyn SessionStore>,
+            ToolRegistry::new(),
+            PolicyEngine::safe_defaults().with_mode(PolicyMode::Plan),
+        ),
+    )
+    .await?;
+    let _ = next_event(&mut rx2).await?;
+
+    let snap_resumed = resumed.snapshot().await?;
+    assert_eq!(snap_resumed.provider.as_deref(), Some("openai"));
+    assert!(!snap_resumed.thinking.is_enabled());
+
+    // Fork 回 root 节点：必须还原 SessionCreated 时的初始 model / provider / thinking / policy_mode
+    resumed.fork(root_id).await?;
+    assert!(matches!(
+        next_event(&mut rx2).await?,
+        AgentEvent::SessionForked { .. }
+    ));
+    let snap_forked = resumed.snapshot().await?;
+    assert_eq!(snap_forked.model, "claude-sonnet-5-6");
+    assert_eq!(snap_forked.provider.as_deref(), Some("anthropic"));
+    assert_eq!(snap_forked.thinking, initial_thinking);
+    assert_eq!(snap_forked.policy_mode, PolicyMode::AutoEdit);
+
+    resumed.shutdown().await?;
     Ok(())
 }

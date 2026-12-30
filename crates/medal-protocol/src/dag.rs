@@ -8,6 +8,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::id::{EntryId, SessionId};
+use crate::policy::PolicyMode;
 use crate::session::{EntryPayload, SessionEntry, SessionMeta, TodoItem};
 use crate::text::first_text_preview;
 use crate::thinking::ThinkingConfig;
@@ -17,6 +18,8 @@ use crate::thinking::ThinkingConfig;
 pub struct ActiveBranchMeta {
     /// 活跃分支最新生效的模型标识（取 `SessionCreated` 或最新 `ModelChanged`）。
     pub model: Option<String>,
+    /// 活跃分支最新生效的 Provider 标识（取 `SessionCreated` 或最新 `ModelChanged`）。
+    pub provider: Option<String>,
     /// 根节点固化的基础系统提示词。
     pub system_prompt: Option<String>,
     /// 创建会话时绑定的工作区根目录。
@@ -27,6 +30,8 @@ pub struct ActiveBranchMeta {
     pub first_user_title: Option<String>,
     /// 活跃分支最新生效的推理/思考配置。
     pub thinking: Option<ThinkingConfig>,
+    /// 活跃分支最新生效的策略模式。
+    pub policy_mode: Option<PolicyMode>,
     /// 活跃分支最新的结构化任务清单。
     pub todos: Vec<TodoItem>,
 }
@@ -81,15 +86,37 @@ pub fn derive_active_branch_meta<'a>(
         match &entry.payload {
             EntryPayload::SessionCreated {
                 model,
+                provider,
                 system_prompt,
                 workspace_root,
+                thinking,
+                policy_mode,
             } => {
                 meta.model = Some(model.clone());
+                meta.provider.clone_from(provider);
                 meta.system_prompt = Some(system_prompt.clone());
                 meta.workspace_root.clone_from(workspace_root);
+                if thinking.is_some() {
+                    meta.thinking.clone_from(thinking);
+                }
+                if policy_mode.is_some() {
+                    meta.policy_mode = *policy_mode;
+                }
             }
-            EntryPayload::ModelChanged { current, .. } => {
+            EntryPayload::ModelChanged {
+                previous,
+                current,
+                provider,
+            } => {
                 meta.model = Some(current.clone());
+                if provider.is_some() {
+                    meta.provider.clone_from(provider);
+                } else if current != previous {
+                    meta.provider = None;
+                }
+            }
+            EntryPayload::PolicyModeChanged { current, .. } => {
+                meta.policy_mode = Some(*current);
             }
             EntryPayload::SessionRenamed { title } => {
                 meta.title = Some(title.clone());
@@ -122,11 +149,20 @@ pub fn build_session_meta(session_id: SessionId, entries: &[SessionEntry]) -> Op
         derive_active_branch_meta(active_entries)
     };
 
+    let thinking_effort = meta
+        .thinking
+        .as_ref()
+        .filter(|t| t.is_enabled())
+        .and_then(|t| t.effort);
+
     Some(SessionMeta {
         id: session_id,
         title: meta.title.or(meta.first_user_title),
         model: meta.model.unwrap_or_default(),
+        provider: meta.provider,
         workspace_root: meta.workspace_root,
+        policy_mode: meta.policy_mode,
+        thinking_effort,
         created_at_ms: first.timestamp_ms,
         updated_at_ms: last.timestamp_ms,
         entry_count: entries.len(),
@@ -147,8 +183,11 @@ mod tests {
             100,
             EntryPayload::SessionCreated {
                 model: "claude-sonnet-5-6".to_owned(),
+                provider: Some("anthropic".to_owned()),
                 system_prompt: "sys".to_owned(),
                 workspace_root: Some("/repo".to_owned()),
+                thinking: Some(ThinkingConfig::adaptive(ReasoningEffort::Medium)),
+                policy_mode: Some(PolicyMode::Standard),
             },
         );
         let abandoned = SessionEntry::new(

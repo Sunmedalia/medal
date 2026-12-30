@@ -290,11 +290,25 @@ mod tests {
     #[test]
     fn missing_os_backend_never_falls_back_to_noop() {
         let ws = tempfile::tempdir().unwrap();
-        assert!(matches!(
-            build_platform_sandbox(ws.path(), None, SandboxOptions::default()),
-            Err(SandboxError::Unsupported { .. })
-        ));
-        assert!(NoopSandbox::new(ws.path()).is_ok());
+        let res = build_platform_sandbox(ws.path(), None, SandboxOptions::default());
+        #[cfg(target_os = "linux")]
+        if probe_landlock_support().is_usable() {
+            // Linux 在无 bwrap 且内核支持 Landlock 时允许降级到真实 Landlock 内核沙箱，而非 Noop
+            assert!(res.is_ok(), "expected Landlock fallback when usable");
+            assert!(NoopSandbox::new(ws.path()).is_ok());
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            assert!(res.is_ok(), "expected WindowsSandbox fallback on Windows");
+            assert!(NoopSandbox::new(ws.path()).is_ok());
+            return;
+        }
+        #[allow(unreachable_code)]
+        {
+            assert!(matches!(res, Err(SandboxError::Unsupported { .. })));
+            assert!(NoopSandbox::new(ws.path()).is_ok());
+        }
     }
 
     #[test]

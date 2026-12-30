@@ -20,8 +20,8 @@ use crate::{build_session_meta_with_head, extract_title_from_blocks};
 pub(crate) const INDEX_FILE_NAME: &str = "index.json";
 /// 保护 `index.json` 跨进程读-改-写的独立锁文件（不以 `.jsonl` 结尾）。
 const INDEX_LOCK_FILE_NAME: &str = ".index.lock";
-/// Sidecar 索引格式版本号。
-const INDEX_SCHEMA_VERSION: u16 = 1;
+/// Sidecar 索引格式版本号（v2 新增 `provider` / `policy_mode` / `thinking_effort` 索引字段）。
+const INDEX_SCHEMA_VERSION: u16 = 2;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -418,8 +418,27 @@ fn apply_incremental_append(
     meta.entry_count = meta.entry_count.saturating_add(1);
 
     match &entry.payload {
-        EntryPayload::ModelChanged { current, .. } => {
+        EntryPayload::ModelChanged {
+            previous,
+            current,
+            provider,
+        } => {
             meta.model.clone_from(current);
+            if provider.is_some() {
+                meta.provider.clone_from(provider);
+            } else if current != previous {
+                meta.provider = None;
+            }
+        }
+        EntryPayload::PolicyModeChanged { current, .. } => {
+            meta.policy_mode = Some(*current);
+        }
+        EntryPayload::ThinkingChanged { thinking } => {
+            meta.thinking_effort = if thinking.is_enabled() {
+                thinking.effort
+            } else {
+                None
+            };
         }
         EntryPayload::SessionRenamed { title } => {
             meta.title = Some(title.clone());
@@ -479,8 +498,11 @@ mod tests {
             1_000,
             EntryPayload::SessionCreated {
                 model: "m1".to_owned(),
+                provider: None,
                 system_prompt: "sys".to_owned(),
                 workspace_root: None,
+                thinking: None,
+                policy_mode: None,
             },
         );
         let (meta, head) = build_session_meta_with_head(sid, std::slice::from_ref(&root)).unwrap();
@@ -535,8 +557,11 @@ mod tests {
             2_000,
             EntryPayload::SessionCreated {
                 model: "m-concurrent".to_owned(),
+                provider: None,
                 system_prompt: "sys".to_owned(),
                 workspace_root: None,
+                thinking: None,
+                policy_mode: None,
             },
         );
         let (meta, head) =
@@ -596,5 +621,102 @@ mod tests {
         write_index_atomic(dir.path(), &SessionIndex::default()).unwrap();
         let (_, state) = load_index_from_disk(dir.path());
         assert_eq!(state, IndexLoadState::Valid);
+    }
+
+    #[test]
+    fn incremental_append_updates_provider_policy_mode_and_thinking_effort() {
+        use medal_protocol::{PolicyMode, ReasoningEffort, ThinkingConfig};
+
+        let sid = SessionId::new();
+        let root = SessionEntry::new(
+            None,
+            100,
+            EntryPayload::SessionCreated {
+                model: "claude-sonnet-5-6".to_owned(),
+                provider: Some("anthropic".to_owned()),
+                system_prompt: "sys".to_owned(),
+                workspace_root: Some("/repo".to_owned()),
+                thinking: Some(ThinkingConfig::adaptive(ReasoningEffort::Medium)),
+                policy_mode: Some(PolicyMode::Standard),
+            },
+        );
+        let (meta, head) = build_session_meta_with_head(sid, std::slice::from_ref(&root)).unwrap();
+        let stamp0 = FileStamp {
+            mtime_secs: 1,
+            mtime_nanos: 0,
+            size: 100,
+        };
+        let indexed = IndexedSession::new(stamp0, head, meta);
+
+        let e_model = SessionEntry::new(
+            Some(root.id),
+            200,
+            EntryPayload::ModelChanged {
+                previous: "claude-sonnet-5-6".to_owned(),
+                current: "gpt-6.3-astra".to_owned(),
+                provider: Some("openai".to_owned()),
+            },
+        );
+        let stamp1 = FileStamp {
+            mtime_secs: 2,
+            mtime_nanos: 0,
+            size: 200,
+        };
+        let after_model = apply_incremental_append(&indexed, &e_model, stamp1).unwrap();
+        let meta1 = after_model.meta.as_ref().unwrap();
+        assert_eq!(meta1.model, "gpt-6.3-astra");
+        assert_eq!(meta1.provider.as_deref(), Some("openai"));
+
+        let e_policy = SessionEntry::new(
+            Some(e_model.id),
+            300,
+            EntryPayload::PolicyModeChanged {
+                previous: PolicyMode::Standard,
+                current: PolicyMode::AutoEdit,
+            },
+        );
+        let stamp2 = FileStamp {
+            mtime_secs: 3,
+            mtime_nanos: 0,
+            size: 300,
+        };
+        let after_policy = apply_incremental_append(&after_model, &e_policy, stamp2).unwrap();
+        assert_eq!(
+            after_policy.meta.as_ref().unwrap().policy_mode,
+            Some(PolicyMode::AutoEdit)
+        );
+
+        let e_think = SessionEntry::new(
+            Some(e_policy.id),
+            400,
+            EntryPayload::ThinkingChanged {
+                thinking: ThinkingConfig::adaptive(ReasoningEffort::XHigh),
+            },
+        );
+        let stamp3 = FileStamp {
+            mtime_secs: 4,
+            mtime_nanos: 0,
+            size: 400,
+        };
+        let after_think = apply_incremental_append(&after_policy, &e_think, stamp3).unwrap();
+        assert_eq!(
+            after_think.meta.as_ref().unwrap().thinking_effort,
+            Some(ReasoningEffort::XHigh)
+        );
+
+        let e_think_off = SessionEntry::new(
+            Some(e_think.id),
+            500,
+            EntryPayload::ThinkingChanged {
+                thinking: ThinkingConfig::disabled(),
+            },
+        );
+        let stamp4 = FileStamp {
+            mtime_secs: 5,
+            mtime_nanos: 0,
+            size: 500,
+        };
+        let after_off = apply_incremental_append(&after_think, &e_think_off, stamp4).unwrap();
+        assert_eq!(after_off.meta.as_ref().unwrap().thinking_effort, None);
     }
 }

@@ -215,8 +215,9 @@ pub(super) async fn switch_session_live(
         );
         return Ok(());
     }
+    sync_after_session_reset(ctx).await?;
     let _ = flush_sink_to_state(&mut sink, &mut ctx.state, &mut ctx.ctrl, width);
-    sync_after_session_reset(ctx).await
+    Ok(())
 }
 
 pub(super) async fn fork_to_entry_live(
@@ -280,6 +281,10 @@ pub(crate) async fn sync_after_session_reset(ctx: &mut BridgeCtx) -> Result<(), 
         ctx.state
             .apply_tui_event(TuiEvent::TodosUpdated(snap.todos), width);
     }
+    ctx.state.apply_tui_event(
+        TuiEvent::ModelCatalogUpdated(tui_ops::collect_model_options_with_auth(&ctx.ctrl)),
+        width,
+    );
     let _ = super::sync_background_jobs_status(ctx).await;
     Ok(())
 }
