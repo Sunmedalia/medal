@@ -13,8 +13,7 @@ use medal_tui::{
 };
 
 use crate::auth::{
-    AuthStore, env_var_for_provider, mask_api_key, normalize_provider_id,
-    provider_endpoint_matches_official,
+    AuthStore, env_var_for_provider, normalize_provider_id, provider_endpoint_matches_official,
 };
 use crate::catalog_cache::fetch_and_cache_catalog;
 use crate::config::{
@@ -210,14 +209,14 @@ fn build_provider_auth_row(
 ) -> (bool, bool, bool, ProviderAuthItem) {
     let saved = ctrl.auth_store.get(&pid);
     let default_env_var = env_var_for_provider(&pid);
-    let has_saved_key = saved.is_some_and(|c| !c.key().trim().is_empty());
+    let has_saved_key = saved.is_some_and(crate::auth::StoredCredential::has_secret);
     let has_env_key = std::env::var(&default_env_var).is_ok_and(|v| !v.trim().is_empty());
     let saved_base_url = saved.and_then(|c| c.base_url().map(str::to_owned));
     let protocol = saved
         .and_then(crate::auth::StoredCredential::protocol)
         .unwrap_or(seed.protocol);
     let status_label = if let Some(cred) = saved {
-        let masked = mask_api_key(cred.key());
+        let masked = cred.display_mask();
         if masked.is_empty() && cred.base_url().is_some() {
             "keyless".to_owned()
         } else {
@@ -577,7 +576,7 @@ fn summarize_model_auth_status(
         }
         ApiKeySource::KeylessLocalGateway => {
             let saved_keyless = saved_cred.is_some_and(|c| {
-                c.key().trim().is_empty()
+                !c.has_secret()
                     && c.base_url().is_some()
                     && effective
                         .base_url
@@ -585,10 +584,11 @@ fn summarize_model_auth_status(
                         .map(|u| u.trim_end_matches('/'))
                         == c.base_url().map(|u| u.trim_end_matches('/'))
             });
-            let local_or_lan = effective
-                .base_url
-                .as_deref()
-                .is_some_and(medal_provider::is_local_or_lan_base_url);
+            let local_or_lan = effective.protocol == WireProtocol::OllamaNative
+                || effective
+                    .base_url
+                    .as_deref()
+                    .is_some_and(medal_provider::is_local_or_lan_base_url);
             let ready = saved_keyless || local_or_lan;
             (
                 ready,
@@ -603,7 +603,14 @@ fn summarize_model_auth_status(
     };
     let requires_explicit_base = !matches!(
         effective.provider_id.as_str(),
-        "anthropic" | "openai" | "deepseek"
+        "anthropic"
+            | "openai"
+            | "deepseek"
+            | "google"
+            | "gemini"
+            | "ollama"
+            | "amazon-bedrock"
+            | "bedrock"
     );
     if ready && requires_explicit_base && effective.base_url.is_none() {
         (false, Some("no base_url".to_owned()))
@@ -918,17 +925,19 @@ fn start_probe(
         .map(|k| k.trim().to_owned())
         .filter(|k| !k.is_empty())
         .or_else(|| {
-            // 仅在 saved base_url 匹配或官方直连端点匹配时使用已保存凭据。
+            // 仅在 saved base_url 匹配或官方直连端点匹配时使用已保存凭据（支持 Keychain 按需解析）。
             ctx.ctrl.auth_store.get(&norm).and_then(|cred| {
-                let k = cred.key().trim();
-                if k.is_empty() {
-                    return None;
-                }
                 let allowed = match cred.base_url() {
                     Some(u) => u.trim_end_matches('/') == endpoint_trimmed,
                     None => provider_endpoint_matches_official(&norm, Some(endpoint_trimmed)),
                 };
-                allowed.then(|| k.to_owned())
+                if !allowed {
+                    return None;
+                }
+                cred.resolve_secret()
+                    .ok()
+                    .map(|k| k.trim().to_owned())
+                    .filter(|k| !k.is_empty())
             })
         })
         .or_else(|| {
@@ -1499,16 +1508,21 @@ fn saved_provider_discovery_target(
     .or_else(|| core.map(|(_, _, _, proto)| *proto))
     .or_else(|| catalog_first.map(|e| e.protocol))
     .unwrap_or(WireProtocol::OpenAiChat);
-    let key = cred.key().trim();
-    let key_opt = if !key.is_empty() && endpoint_matches_saved {
-        Some(key.to_owned())
+    let key_opt = if endpoint_matches_saved {
+        cred.resolve_secret()
+            .ok()
+            .map(|k| k.trim().to_owned())
+            .filter(|k| !k.is_empty())
     } else {
+        None
+    }
+    .or_else(|| {
         let env_name = crate::auth::env_var_for_provider(norm);
         env_lookup(&env_name)
             .map(|v| v.trim().to_owned())
             .filter(|v| !v.is_empty())
-    };
-    let has_saved_keyless = cred_base.is_some() && key.is_empty() && endpoint_matches_saved;
+    });
+    let has_saved_keyless = cred_base.is_some() && !cred.has_secret() && endpoint_matches_saved;
     if key_opt.is_none()
         && (protocol == WireProtocol::AnthropicMessages
             || (!has_saved_keyless && !medal_provider::is_local_or_lan_base_url(&base_url)))

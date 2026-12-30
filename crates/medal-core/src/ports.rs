@@ -393,6 +393,16 @@ impl ToolOutput {
         }
     }
 
+    /// 构造包含任意多模态输出块（文本/图片/资源）的工具输出。
+    pub fn blocks(content: Vec<ToolOutputBlock>) -> Self {
+        Self {
+            content,
+            is_error: false,
+            delegated_usage: TokenUsage::default(),
+            todo_update: None,
+        }
+    }
+
     /// 构造模型可自纠错的错误输出。
     pub fn error(message: impl Into<String>) -> Self {
         Self {
@@ -457,6 +467,36 @@ impl ToolOutput {
         for block in &self.content {
             match block {
                 ToolOutputBlock::Text { text } if !push_segment(text) => break,
+                ToolOutputBlock::Image {
+                    media_type,
+                    source,
+                    alt_text,
+                } => {
+                    let bytes = source.approx_byte_len();
+                    let label = match alt_text {
+                        Some(alt) if !alt.is_empty() => {
+                            format!("[image: {alt} ({media_type}, {bytes}B)]")
+                        }
+                        _ => format!("[image: {media_type}, {bytes}B]"),
+                    };
+                    if !push_segment(&label) {
+                        break;
+                    }
+                }
+                ToolOutputBlock::Resource {
+                    uri,
+                    media_type,
+                    title,
+                    ..
+                } => {
+                    let label = format!(
+                        "[resource: {} ({media_type})]",
+                        title.as_deref().unwrap_or(uri.as_str())
+                    );
+                    if !push_segment(&label) {
+                        break;
+                    }
+                }
                 ToolOutputBlock::TruncatedNotice {
                     original_bytes,
                     kept_bytes,
@@ -496,6 +536,43 @@ impl ToolOutput {
                     }
                     combined.push_str(text);
                 }
+                ToolOutputBlock::Image {
+                    media_type,
+                    source,
+                    alt_text,
+                } => {
+                    if !combined.is_empty() && !combined.ends_with('\n') {
+                        combined.push('\n');
+                    }
+                    let kb = source.approx_byte_len().div_ceil(1024);
+                    if let Some(alt) = alt_text {
+                        let _ = write!(combined, "[image: {alt} ({media_type}, ~{kb} KiB)]");
+                    } else {
+                        let _ = write!(combined, "[image: {media_type}, ~{kb} KiB]");
+                    }
+                }
+                ToolOutputBlock::Resource {
+                    uri,
+                    media_type,
+                    title,
+                    text,
+                    ..
+                } => {
+                    if !combined.is_empty() && !combined.ends_with('\n') {
+                        combined.push('\n');
+                    }
+                    let _ = write!(
+                        combined,
+                        "[resource: {} ({media_type})]",
+                        title.as_deref().unwrap_or(uri.as_str())
+                    );
+                    if let Some(body) = text
+                        && !body.trim().is_empty()
+                    {
+                        combined.push('\n');
+                        combined.push_str(body);
+                    }
+                }
                 ToolOutputBlock::TruncatedNotice {
                     original_bytes,
                     kept_bytes,
@@ -527,19 +604,13 @@ impl ToolOutput {
 
         let suffix = "\n... [truncated for display]";
         if max_bytes <= suffix.len() {
-            let mut end = max_bytes.min(combined.len());
-            while end > 0 && !combined.is_char_boundary(end) {
-                end -= 1;
-            }
+            let end = medal_protocol::floor_char_boundary(&combined, max_bytes);
             let prefix = &combined[..end];
             return (!prefix.is_empty()).then(|| prefix.to_owned());
         }
 
         let budget = max_bytes.saturating_sub(suffix.len());
-        let mut end = budget.min(combined.len());
-        while end > 0 && !combined.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = medal_protocol::floor_char_boundary(&combined, budget);
         let mut truncated = combined[..end].to_owned();
         truncated.push_str(suffix);
         Some(truncated)
@@ -643,6 +714,15 @@ pub struct CommandOutput {
     pub timed_out: bool,
 }
 
+/// 沙箱子进程可选交互 I/O 控制（支持预置标准输入与伪终端 PTY 非缓冲流式输出）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProcessIoOptions {
+    /// 可选写入子进程 `stdin` 后自动关闭（EOF）的字节载荷（供 `patch`/`jq`/`python -` 等工具使用）。
+    pub stdin: Option<Vec<u8>>,
+    /// 是否通过伪终端（PTY）包装子进程，消除长编译/测试任务的全缓冲输出延迟。
+    pub use_pty: bool,
+}
+
 /// 抽象工作区路径防逃逸与 OS 级进程沙箱（如 macOS Seatbelt / Linux Landlock）的核心端口。
 #[async_trait]
 pub trait ExecutionSandbox: Send + Sync {
@@ -704,6 +784,21 @@ pub trait ExecutionSandbox: Send + Sync {
             on_chunk(true, &out.stderr);
         }
         Ok(out)
+    }
+
+    /// 在沙箱边界内以可选 `stdin` 注入或 PTY 模式执行子进程（默认实现回退至 [`Self::exec_streaming`]）。
+    async fn exec_with_io(
+        &self,
+        spec: CommandSpec,
+        io: ProcessIoOptions,
+        cancel: CancellationToken,
+        on_chunk: Option<Arc<dyn Fn(bool, &str) + Send + Sync>>,
+    ) -> Result<CommandOutput, SandboxError> {
+        let _ = io;
+        match on_chunk {
+            Some(cb) => self.exec_streaming(spec, cancel, cb).await,
+            None => self.exec(spec, cancel).await,
+        }
     }
 }
 

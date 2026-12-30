@@ -13,10 +13,13 @@
 
 pub mod bwrap;
 pub mod env;
+pub mod landlock;
 pub mod noop;
 pub mod path_guard;
 pub mod process;
+pub mod proxy;
 pub mod seatbelt;
+pub mod windows;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -33,13 +36,24 @@ pub use env::{
     DEFAULT_SCRUBBED_ENV_VARS, SandboxEnvPolicy, default_denied_read_paths,
     default_dev_cache_paths, normalize_extra_writable_path, protected_git_subpaths,
 };
+pub use landlock::{
+    DEFAULT_BLOCKED_SECCOMP_SYSCALLS, LANDLOCK_HELPER_ENV, LandlockConfig, LandlockProbe,
+    LandlockSandbox, probe_landlock_support,
+};
 pub use noop::NoopSandbox;
 pub use path_guard::WorkspacePathGuard;
-pub use process::ResourceLimits;
+pub use process::{ResourceLimits, run_command_with_io, wrap_command_in_pty};
+pub use proxy::{
+    DEFAULT_DEV_ALLOWED_DOMAINS, DomainAllowlistPolicy, DomainProxySandbox, LocalDomainProxy,
+    domain_rule_matches, is_blocked_ip, normalize_hostname,
+};
 pub use seatbelt::{
     SEATBELT_BINARY_PATH, SeatbeltConfig, SeatbeltHealth, SeatbeltSandbox, build_seatbelt_profile,
     build_seatbelt_profile_full, build_seatbelt_profile_with_options, probe_seatbelt_health,
     try_build_seatbelt_profile,
+};
+pub use windows::{
+    WindowsSandbox, WindowsSandboxConfig, WindowsShellKind, build_windows_shell_invocation,
 };
 
 /// 跨平台 OS 沙箱装配参数（统一控制只读工作区、只读白名单、可写缓存、Git 写保护、Loopback、资源限额与环境变量脱敏）。
@@ -63,6 +77,8 @@ pub struct SandboxOptions {
     pub resource_limits: ResourceLimits,
     /// 子进程环境变量脱敏策略。
     pub env_policy: SandboxEnvPolicy,
+    /// 可选受控网络域名白名单（如 `crates.io`、`registry.npmjs.org`、`pypi.org`），配合 [`LocalDomainProxy`] 使用。
+    pub allowed_domains: Vec<String>,
 }
 
 /// 根据当前宿主平台自动选择最合适的默认 [`ExecutionSandbox`] 实现：
@@ -104,6 +120,76 @@ pub fn default_sandbox_for_platform_with_options(
     build_platform_sandbox(workspace_root, binary, options)
 }
 
+fn wrap_with_domain_proxy_if_configured(
+    inner: Arc<dyn ExecutionSandbox>,
+    allowed_domains: Vec<String>,
+) -> Arc<dyn ExecutionSandbox> {
+    if allowed_domains.is_empty() {
+        inner
+    } else {
+        Arc::new(DomainProxySandbox::new(
+            inner,
+            DomainAllowlistPolicy::from_domains(allowed_domains),
+        ))
+    }
+}
+
+fn build_fallback_sandbox(
+    workspace_root: &Path,
+    options: SandboxOptions,
+    unavailable: impl FnOnce() -> SandboxError,
+) -> Result<Arc<dyn ExecutionSandbox>, SandboxError> {
+    #[cfg(target_os = "linux")]
+    {
+        // Docker / K8s 等无 CLONE_NEWUSER 环境下自动降级到 Landlock + Seccomp 沙箱
+        let probe = probe_landlock_support();
+        if probe.is_usable() {
+            let allowed_domains = options.allowed_domains;
+            let effective_allow_git_write = options.allow_git_write && !options.read_only_workspace;
+            let protected_subpaths = protected_git_subpaths(effective_allow_git_write);
+            let mut cfg = LandlockConfig {
+                read_only_workspace: options.read_only_workspace,
+                extra_read_only_paths: options.read_only_roots,
+                protected_read_only_subpaths: protected_subpaths,
+                helper_binary: probe.helper_binary,
+                env_policy: options.env_policy,
+                resource_limits: options.resource_limits,
+                ..LandlockConfig::default()
+            };
+            if !options.read_only_workspace {
+                for p in &options.extra_writable_paths {
+                    if let Some(norm) = normalize_extra_writable_path(p, workspace_root)
+                        && !cfg.extra_writable_paths.contains(&norm)
+                    {
+                        cfg.extra_writable_paths.push(norm);
+                    }
+                }
+            }
+            let inner: Arc<dyn ExecutionSandbox> =
+                Arc::new(LandlockSandbox::new(workspace_root, cfg)?);
+            return Ok(wrap_with_domain_proxy_if_configured(inner, allowed_domains));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let allowed_domains = options.allowed_domains;
+        let effective_allow_git_write = options.allow_git_write && !options.read_only_workspace;
+        let cfg = WindowsSandboxConfig {
+            read_only_workspace: options.read_only_workspace,
+            extra_read_only_paths: options.read_only_roots,
+            protected_read_only_subpaths: protected_git_subpaths(effective_allow_git_write),
+            env_policy: options.env_policy,
+            ..WindowsSandboxConfig::default()
+        };
+        let inner: Arc<dyn ExecutionSandbox> = Arc::new(WindowsSandbox::new(workspace_root, cfg)?);
+        return Ok(wrap_with_domain_proxy_if_configured(inner, allowed_domains));
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    let _ = (workspace_root, options);
+    #[allow(unreachable_code)]
+    Err(unavailable())
+}
+
 fn build_platform_sandbox(
     workspace_root: &Path,
     binary: Option<PathBuf>,
@@ -117,8 +203,9 @@ fn build_platform_sandbox(
         ),
     };
     let Some(path) = binary else {
-        return Err(unavailable());
+        return build_fallback_sandbox(workspace_root, options, unavailable);
     };
+    let allowed_domains = options.allowed_domains;
     let effective_allow_git_write = options.allow_git_write && !options.read_only_workspace;
     let protected_subpaths = protected_git_subpaths(effective_allow_git_write);
     let dev_caches = if options.include_dev_caches && !options.read_only_workspace {
@@ -153,7 +240,8 @@ fn build_platform_sandbox(
                 } else {
                     Vec::new()
                 },
-                allow_loopback: options.allow_loopback,
+                // 配置了域名白名单代理时必须放行本地 Loopback，以便沙箱子进程仅经本机代理受控访问白名单域名
+                allow_loopback: options.allow_loopback || !allowed_domains.is_empty(),
                 env_policy: options.env_policy,
                 resource_limits: options.resource_limits,
                 ..default_seatbelt
@@ -163,7 +251,9 @@ fn build_platform_sandbox(
                     cfg.extra_writable_paths.push(dir);
                 }
             }
-            Ok(Arc::new(SeatbeltSandbox::new(workspace_root, cfg)?))
+            let inner: Arc<dyn ExecutionSandbox> =
+                Arc::new(SeatbeltSandbox::new(workspace_root, cfg)?);
+            Ok(wrap_with_domain_proxy_if_configured(inner, allowed_domains))
         }
         "linux" => {
             let mut cfg = BubblewrapConfig {
@@ -185,7 +275,9 @@ fn build_platform_sandbox(
                     cfg.extra_writable_paths.push(dir);
                 }
             }
-            Ok(Arc::new(BubblewrapSandbox::new(workspace_root, cfg)?))
+            let inner: Arc<dyn ExecutionSandbox> =
+                Arc::new(BubblewrapSandbox::new(workspace_root, cfg)?);
+            Ok(wrap_with_domain_proxy_if_configured(inner, allowed_domains))
         }
         _ => Err(unavailable()),
     }

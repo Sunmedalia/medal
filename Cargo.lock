@@ -1214,8 +1214,10 @@ name = "medal-cli"
 version = "0.0.3"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "clap",
  "crossterm",
+ "fd-lock",
  "futures",
  "ignore",
  "medal-core",
@@ -1273,15 +1275,19 @@ name = "medal-provider"
 version = "0.0.3"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "bytes",
  "fastrand",
  "futures",
  "http",
  "medal-core",
  "medal-protocol",
+ "percent-encoding",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
+ "time",
  "tokio",
  "tracing",
  "url",
@@ -1292,6 +1298,7 @@ name = "medal-sandbox"
 version = "0.0.3"
 dependencies = [
  "async-trait",
+ "ipnet",
  "medal-core",
  "rustix",
  "tempfile",
@@ -1305,10 +1312,12 @@ name = "medal-store"
 version = "0.0.3"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "fd-lock",
  "futures",
  "medal-core",
  "medal-protocol",
+ "ring",
  "serde",
  "serde_json",
  "tempfile",
@@ -1322,6 +1331,7 @@ name = "medal-tools"
 version = "0.0.3"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "globset",
  "ignore",
  "medal-core",

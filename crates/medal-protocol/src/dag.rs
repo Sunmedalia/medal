@@ -1,0 +1,198 @@
+//! 会话事件 DAG 活跃分支提取与元数据汇总的唯一权威实现。
+//!
+//! # 设计定位
+//! `medal-core::SessionState` 与 `medal-store` 都需要从只追加事件流中沿活跃分支推导
+//! `model` / `title` / `thinking` / `todos` 与 [`SessionMeta`]。将算法沉淀到协议层后，
+//! 彻底消除了两处独立实现之间的语义漂移。
+
+use std::collections::{HashMap, HashSet};
+
+use crate::id::{EntryId, SessionId};
+use crate::session::{EntryPayload, SessionEntry, SessionMeta, TodoItem};
+use crate::text::first_text_preview;
+use crate::thinking::ThinkingConfig;
+
+/// 沿当前活跃分支从根到 `HEAD` 推导出的会话元数据快照。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActiveBranchMeta {
+    /// 活跃分支最新生效的模型标识（取 `SessionCreated` 或最新 `ModelChanged`）。
+    pub model: Option<String>,
+    /// 根节点固化的基础系统提示词。
+    pub system_prompt: Option<String>,
+    /// 创建会话时绑定的工作区根目录。
+    pub workspace_root: Option<String>,
+    /// 通过 `SessionRenamed` 显式设置的会话标题。
+    pub title: Option<String>,
+    /// 活跃分支上首条用户消息提炼的自动标题（最多 60 字符）。
+    pub first_user_title: Option<String>,
+    /// 活跃分支最新生效的推理/思考配置。
+    pub thinking: Option<ThinkingConfig>,
+    /// 活跃分支最新的结构化任务清单。
+    pub todos: Vec<TodoItem>,
+}
+
+/// 从按追加顺序排列的事件切片中提取当前活跃分支（从根到 `HEAD` 的正序节点列表）。
+///
+/// 内置环路检测；若存在 `BranchSwitched` 节点且目标节点存在，会将 `HEAD` 拨至目标节点。
+pub fn extract_active_branch_entries(entries: &[SessionEntry]) -> Vec<&SessionEntry> {
+    let mut by_id: HashMap<EntryId, &SessionEntry> = HashMap::with_capacity(entries.len());
+    let mut head: Option<EntryId> = None;
+
+    for entry in entries {
+        by_id.insert(entry.id, entry);
+        match &entry.payload {
+            EntryPayload::BranchSwitched { target_entry_id }
+                if by_id.contains_key(target_entry_id) =>
+            {
+                head = Some(*target_entry_id);
+            }
+            _ => {
+                head = Some(entry.id);
+            }
+        }
+    }
+
+    let Some(mut cursor) = head else {
+        return Vec::new();
+    };
+    let mut visited = HashSet::new();
+    let mut reversed = Vec::new();
+    while visited.insert(cursor) {
+        let Some(&entry) = by_id.get(&cursor) else {
+            break;
+        };
+        reversed.push(entry);
+        match entry.parent_id {
+            Some(parent) => cursor = parent,
+            None => break,
+        }
+    }
+    reversed.reverse();
+    reversed
+}
+
+/// 从已排好序的活跃分支节点序列推导 [`ActiveBranchMeta`]。
+pub fn derive_active_branch_meta<'a>(
+    entries: impl IntoIterator<Item = &'a SessionEntry>,
+) -> ActiveBranchMeta {
+    let mut meta = ActiveBranchMeta::default();
+
+    for entry in entries {
+        match &entry.payload {
+            EntryPayload::SessionCreated {
+                model,
+                system_prompt,
+                workspace_root,
+            } => {
+                meta.model = Some(model.clone());
+                meta.system_prompt = Some(system_prompt.clone());
+                meta.workspace_root.clone_from(workspace_root);
+            }
+            EntryPayload::ModelChanged { current, .. } => {
+                meta.model = Some(current.clone());
+            }
+            EntryPayload::SessionRenamed { title } => {
+                meta.title = Some(title.clone());
+            }
+            EntryPayload::ThinkingChanged { thinking } => {
+                meta.thinking = Some(thinking.clone());
+            }
+            EntryPayload::TodoListUpdated { items } => {
+                meta.todos.clone_from(items);
+            }
+            EntryPayload::UserMessage { content } if meta.first_user_title.is_none() => {
+                meta.first_user_title = first_text_preview(content, 60);
+            }
+            _ => {}
+        }
+    }
+
+    meta
+}
+
+/// 从完整会话事件流构建 [`SessionMeta`]（基于活跃分支，隔离废弃分叉污染）。
+pub fn build_session_meta(session_id: SessionId, entries: &[SessionEntry]) -> Option<SessionMeta> {
+    let first = entries.first()?;
+    let last = entries.last()?;
+
+    let active_entries = extract_active_branch_entries(entries);
+    let meta = if active_entries.is_empty() {
+        derive_active_branch_meta(entries.iter())
+    } else {
+        derive_active_branch_meta(active_entries)
+    };
+
+    Some(SessionMeta {
+        id: session_id,
+        title: meta.title.or(meta.first_user_title),
+        model: meta.model.unwrap_or_default(),
+        workspace_root: meta.workspace_root,
+        created_at_ms: first.timestamp_ms,
+        updated_at_ms: last.timestamp_ms,
+        entry_count: entries.len(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::message::ContentBlock;
+    use crate::thinking::ReasoningEffort;
+
+    #[test]
+    fn active_branch_meta_isolates_abandoned_branches() {
+        let sid = SessionId::new();
+        let root = SessionEntry::new(
+            None,
+            100,
+            EntryPayload::SessionCreated {
+                model: "claude-sonnet-5-6".to_owned(),
+                system_prompt: "sys".to_owned(),
+                workspace_root: Some("/repo".to_owned()),
+            },
+        );
+        let abandoned = SessionEntry::new(
+            Some(root.id),
+            200,
+            EntryPayload::SessionRenamed {
+                title: "old".to_owned(),
+            },
+        );
+        let switched = SessionEntry::new(
+            Some(root.id),
+            300,
+            EntryPayload::BranchSwitched {
+                target_entry_id: root.id,
+            },
+        );
+        let thinking = SessionEntry::new(
+            Some(root.id),
+            350,
+            EntryPayload::ThinkingChanged {
+                thinking: ThinkingConfig::adaptive(ReasoningEffort::High),
+            },
+        );
+        let user = SessionEntry::new(
+            Some(thinking.id),
+            400,
+            EntryPayload::UserMessage {
+                content: vec![ContentBlock::text("active prompt")],
+            },
+        );
+
+        let all = [root, abandoned, switched, thinking, user];
+        let active = extract_active_branch_entries(&all);
+        let branch_meta = derive_active_branch_meta(active);
+        assert_eq!(branch_meta.model.as_deref(), Some("claude-sonnet-5-6"));
+        assert_eq!(branch_meta.title, None);
+        assert_eq!(
+            branch_meta.first_user_title.as_deref(),
+            Some("active prompt")
+        );
+        assert!(branch_meta.thinking.is_some());
+
+        let session_meta = build_session_meta(sid, &all).unwrap();
+        assert_eq!(session_meta.title.as_deref(), Some("active prompt"));
+        assert_eq!(session_meta.entry_count, 5);
+    }
+}

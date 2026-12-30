@@ -30,7 +30,7 @@ use crate::http::{
     build_http_client_for_url_with_config, classify_http_error, classify_stream_error,
     drive_sse_stream_with_options, looks_like_context_overflow, map_reqwest_error,
     normalize_tool_use_input, read_bounded_text_lossy, redact_headers_for_debug,
-    redact_url_for_debug, render_tool_output_text,
+    redact_url_for_debug, render_tool_output_text, resolve_media_to_base64,
 };
 
 /// Anthropic 请求鉴权头传输方式。
@@ -734,6 +734,28 @@ fn convert_message(
             ContentBlock::Text { text } if !text.is_empty() => {
                 blocks.push(json!({ "type": "text", "text": text }));
             }
+            ContentBlock::Image {
+                media_type, source, ..
+            } => {
+                if let Some(block) = encode_anthropic_image(media_type, source) {
+                    blocks.push(block);
+                }
+            }
+            ContentBlock::Document {
+                media_type,
+                source,
+                title,
+                extracted_text,
+            } => {
+                if let Some(block) = encode_anthropic_document(
+                    media_type,
+                    source,
+                    title.as_deref(),
+                    extracted_text.as_deref(),
+                ) {
+                    blocks.push(block);
+                }
+            }
             ContentBlock::Thinking {
                 text,
                 signature,
@@ -772,10 +794,11 @@ fn convert_message(
                 content,
                 is_error,
             } => {
+                let wire_content = encode_anthropic_tool_result_content(content);
                 blocks.push(json!({
                     "type": "tool_result",
                     "tool_use_id": tool_use_id.as_str(),
-                    "content": render_tool_output_text(content),
+                    "content": wire_content,
                     "is_error": is_error
                 }));
             }
@@ -784,6 +807,121 @@ fn convert_message(
     }
 
     (wire_role, blocks)
+}
+
+fn encode_anthropic_image(media_type: &str, source: &medal_protocol::MediaSource) -> Option<Value> {
+    match source {
+        medal_protocol::MediaSource::Url { url } => Some(json!({
+            "type": "image",
+            "source": { "type": "url", "url": url }
+        })),
+        other => resolve_media_to_base64(other).map(|data| {
+            json!({
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": media_type,
+                    "data": data
+                }
+            })
+        }),
+    }
+}
+
+fn encode_anthropic_document(
+    media_type: &str,
+    source: &medal_protocol::MediaSource,
+    title: Option<&str>,
+    extracted_text: Option<&str>,
+) -> Option<Value> {
+    if media_type.eq_ignore_ascii_case("application/pdf")
+        && let Some(data) = resolve_media_to_base64(source)
+    {
+        let mut obj = serde_json::Map::new();
+        obj.insert("type".to_owned(), json!("document"));
+        obj.insert(
+            "source".to_owned(),
+            json!({
+                "type": "base64",
+                "media_type": "application/pdf",
+                "data": data
+            }),
+        );
+        if let Some(t) = title {
+            obj.insert("title".to_owned(), json!(t));
+        }
+        return Some(Value::Object(obj));
+    }
+    extracted_text.map(|text| {
+        let heading = title.unwrap_or(media_type);
+        json!({ "type": "text", "text": format!("[Document: {heading}]\n{text}") })
+    })
+}
+
+fn encode_anthropic_tool_result_content(blocks: &[medal_protocol::ToolOutputBlock]) -> Value {
+    let has_media = blocks.iter().any(|b| {
+        matches!(
+            b,
+            medal_protocol::ToolOutputBlock::Image { .. }
+                | medal_protocol::ToolOutputBlock::Resource {
+                    source: Some(_),
+                    ..
+                }
+        )
+    });
+    if !has_media {
+        return json!(render_tool_output_text(blocks));
+    }
+    let mut parts = Vec::new();
+    for block in blocks {
+        match block {
+            medal_protocol::ToolOutputBlock::Text { text } if !text.is_empty() => {
+                parts.push(json!({ "type": "text", "text": text }));
+            }
+            medal_protocol::ToolOutputBlock::Image {
+                media_type, source, ..
+            } => {
+                if let Some(img) = encode_anthropic_image(media_type, source) {
+                    parts.push(img);
+                }
+            }
+            medal_protocol::ToolOutputBlock::Resource {
+                uri,
+                media_type,
+                title,
+                text,
+                source,
+            } => {
+                if let Some(src) = source
+                    && let Some(doc) = encode_anthropic_document(
+                        media_type,
+                        src,
+                        title.as_deref().or(Some(uri.as_str())),
+                        text.as_deref(),
+                    )
+                {
+                    parts.push(doc);
+                } else if let Some(body) = text {
+                    parts.push(json!({ "type": "text", "text": body }));
+                }
+            }
+            medal_protocol::ToolOutputBlock::TruncatedNotice {
+                original_bytes,
+                kept_bytes,
+                spill_path,
+            } => {
+                let notice =
+                    render_tool_output_text(&[medal_protocol::ToolOutputBlock::TruncatedNotice {
+                        original_bytes: *original_bytes,
+                        kept_bytes: *kept_bytes,
+                        spill_path: spill_path.clone(),
+                    }]);
+                parts.push(json!({ "type": "text", "text": notice }));
+            }
+            _ => {}
+        }
+    }
+    Value::Array(parts)
 }
 
 fn cache_control_value(ttl: CacheTtl, allow_extended_ttl: bool) -> Value {
@@ -1378,6 +1516,71 @@ mod tests {
             }
         }
         assert!(saw_done);
+    }
+
+    #[test]
+    fn encodes_multimodal_images_pdfs_and_tool_result_images() {
+        let call_id = ToolCallId::new("call_mm").unwrap();
+        let req = ModelRequest {
+            model: "claude-sonnet-5-6".to_owned(),
+            system_prompt: String::new(),
+            messages: vec![
+                Message::new(
+                    Role::User,
+                    vec![
+                        ContentBlock::text("Check screenshot and PDF"),
+                        ContentBlock::image_base64("image/png", "iVBORw0KGgo="),
+                        ContentBlock::document_base64(
+                            "application/pdf",
+                            "JVBERi0xLjQ=",
+                            Some("spec.pdf".to_owned()),
+                            None,
+                        ),
+                    ],
+                ),
+                Message::assistant(vec![ContentBlock::ToolUse {
+                    id: call_id.clone(),
+                    name: "read_file".to_owned(),
+                    input: json!({"path": "chart.png"}),
+                }]),
+                Message::tool_results(vec![ContentBlock::ToolResult {
+                    tool_use_id: call_id,
+                    content: vec![
+                        medal_protocol::ToolOutputBlock::text("chart.png (image/png)"),
+                        medal_protocol::ToolOutputBlock::image_base64(
+                            "image/png",
+                            "iVBORw0KGgo=",
+                            Some("chart.png".to_owned()),
+                        ),
+                    ],
+                    is_error: false,
+                }]),
+            ],
+            tools: Vec::new(),
+            max_tokens: 1024,
+            temperature: None,
+            thinking: ThinkingConfig::disabled(),
+            enable_prompt_cache: false,
+            cache_ttl: CacheTtl::Standard,
+            cache_key: None,
+        };
+
+        let body = build_request_body(&req, &AnthropicConfig::new("sk-test"));
+        assert_eq!(body["messages"][0]["content"][1]["type"], "image");
+        assert_eq!(
+            body["messages"][0]["content"][1]["source"]["media_type"],
+            "image/png"
+        );
+        assert_eq!(body["messages"][0]["content"][2]["type"], "document");
+        assert_eq!(
+            body["messages"][0]["content"][2]["source"]["media_type"],
+            "application/pdf"
+        );
+        let tr_content = body["messages"][2]["content"][0]["content"]
+            .as_array()
+            .unwrap();
+        assert_eq!(tr_content[0]["type"], "text");
+        assert_eq!(tr_content[1]["type"], "image");
     }
 
     #[test]

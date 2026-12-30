@@ -21,9 +21,10 @@ use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
 use medal_core::{SessionStore, StoreError};
-use medal_protocol::{PROTOCOL_SCHEMA_VERSION, SessionEntry, SessionId, SessionMeta};
+use medal_protocol::{EntryPayload, PROTOCOL_SCHEMA_VERSION, SessionEntry, SessionId, SessionMeta};
 use tokio::sync::Mutex;
 
+use crate::blob::{DEFAULT_BLOB_OFFLOAD_THRESHOLD_BYTES, FileBlobStore};
 use crate::index::{
     FileStamp, IndexLoadState, IndexedSession, SessionIndex, load_index_from_disk, lock_read_retry,
     persist_scanned_index, session_file_key, sync_dir_best_effort, update_index_after_append,
@@ -36,6 +37,7 @@ use crate::{build_session_meta_with_head, sort_sessions_desc};
 pub struct JsonlSessionStore {
     root_dir: PathBuf,
     recover_truncated_tail: bool,
+    blob_store: Option<FileBlobStore>,
     session_locks: Mutex<HashMap<SessionId, Weak<Mutex<()>>>>,
     index_lock: Mutex<()>,
     #[cfg(test)]
@@ -48,6 +50,7 @@ impl JsonlSessionStore {
         Self {
             root_dir: root_dir.into(),
             recover_truncated_tail: true,
+            blob_store: None,
             session_locks: Mutex::new(HashMap::new()),
             index_lock: Mutex::new(()),
             #[cfg(test)]
@@ -62,9 +65,23 @@ impl JsonlSessionStore {
         self
     }
 
+    /// 注入自定义多模态外置 [`FileBlobStore`]（默认落盘在 `<root_dir>/blobs`）。
+    #[must_use]
+    pub fn with_blob_store(mut self, blob_store: FileBlobStore) -> Self {
+        self.blob_store = Some(blob_store);
+        self
+    }
+
     /// 返回存储根目录路径。
     pub fn root_dir(&self) -> &Path {
         &self.root_dir
+    }
+
+    /// 返回关联的多模态外置 Blob 存储（默认 `<root_dir>/blobs`）。
+    pub fn blob_store(&self) -> FileBlobStore {
+        self.blob_store
+            .clone()
+            .unwrap_or_else(|| FileBlobStore::new(self.root_dir.join("blobs")))
     }
 
     fn session_file_path(&self, session_id: &SessionId) -> PathBuf {
@@ -489,8 +506,23 @@ fn append_entry_blocking(
 #[async_trait]
 impl SessionStore for JsonlSessionStore {
     async fn append(&self, session_id: &SessionId, entry: &SessionEntry) -> Result<(), StoreError> {
+        let mut owned_entry = entry.clone();
+        let blob_store = self.blob_store();
+        match &mut owned_entry.payload {
+            EntryPayload::UserMessage { content }
+            | EntryPayload::AssistantMessage { content, .. } => {
+                let _ = blob_store
+                    .offload_content_blocks(content, DEFAULT_BLOB_OFFLOAD_THRESHOLD_BYTES)?;
+            }
+            EntryPayload::ToolResults { results, .. } => {
+                let _ = blob_store
+                    .offload_content_blocks(results, DEFAULT_BLOB_OFFLOAD_THRESHOLD_BYTES)?;
+            }
+            _ => {}
+        }
+
         let mut serialized =
-            serde_json::to_string(entry).map_err(|err| StoreError::Serialization {
+            serde_json::to_string(&owned_entry).map_err(|err| StoreError::Serialization {
                 message: err.to_string(),
             })?;
         serialized.push('\n');
@@ -525,13 +557,12 @@ impl SessionStore for JsonlSessionStore {
         // 维护 sidecar 索引新鲜度；JSONL 主日志已安全落盘，索引更新失败仅告警降级。
         let _index_guard = self.index_lock.lock().await;
         let root_dir = self.root_dir.clone();
-        let entry_clone = entry.clone();
         let sid = *session_id;
         match tokio::task::spawn_blocking(move || {
             update_index_after_append(
                 &root_dir,
                 sid,
-                &entry_clone,
+                &owned_entry,
                 outcome.prev_stamp,
                 outcome.new_stamp,
                 outcome.repaired,
@@ -1467,5 +1498,59 @@ mod tests {
         assert_eq!(metas[0].model, "gpt-6.3-astra");
         assert_eq!(metas[0].title.as_deref(), Some("custom session title"));
         assert_eq!(metas[0].workspace_root.as_deref(), Some("/work/medal"));
+    }
+
+    #[tokio::test]
+    async fn append_offloads_large_inline_media_to_blob_store_with_index_cache() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD as BASE64;
+        use medal_protocol::MediaSource;
+
+        let dir = tempdir().unwrap();
+        let store = JsonlSessionStore::new(dir.path());
+        let sid = SessionId::new();
+
+        let root = SessionEntry::new(
+            None,
+            100,
+            EntryPayload::SessionCreated {
+                model: "claude-sonnet-5-6".to_owned(),
+                system_prompt: "sys".to_owned(),
+                workspace_root: None,
+            },
+        );
+        let raw_png = vec![0x89u8; DEFAULT_BLOB_OFFLOAD_THRESHOLD_BYTES + 1024];
+        let media_entry = SessionEntry::new(
+            Some(root.id),
+            200,
+            EntryPayload::UserMessage {
+                content: vec![
+                    ContentBlock::text("inspect screenshot"),
+                    ContentBlock::image_base64("image/png", BASE64.encode(&raw_png)),
+                ],
+            },
+        );
+
+        store.append(&sid, &root).await.unwrap();
+        store.append(&sid, &media_entry).await.unwrap();
+
+        let loaded = store.load_entries(&sid).await.unwrap();
+        assert_eq!(loaded.len(), 2);
+        let EntryPayload::UserMessage { content } = &loaded[1].payload else {
+            panic!("expected user message");
+        };
+        let ContentBlock::Image { source, .. } = &content[1] else {
+            panic!("expected image content block");
+        };
+        assert!(matches!(source, MediaSource::BlobRef { .. }));
+        assert_eq!(store.blob_store().load_bytes(source).unwrap(), raw_png);
+
+        // 增量索引缓存应零解析命中
+        store.reset_parse_count();
+        let metas = store.list_sessions().await.unwrap();
+        assert_eq!(store.parse_count(), 0);
+        assert_eq!(metas.len(), 1);
+        assert_eq!(metas[0].title.as_deref(), Some("inspect screenshot"));
+        assert_eq!(metas[0].entry_count, 2);
     }
 }

@@ -1,0 +1,1166 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use medal_protocol::{
+    AgentEvent, CacheTtl, ContentBlock, EntryPayload, Message, PolicyMode, SessionEntry, SessionId,
+    StopReason, ThinkingConfig, TokenUsage, ToolCallId, ToolSpec, TurnId,
+};
+use serde_json::{Value, json};
+use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
+
+use super::compaction_plan::{find_safe_overflow_cut, find_safe_proactive_cut};
+use super::*;
+use crate::context::ContextBudget;
+use crate::error::ProviderError;
+use crate::policy::PolicyEngine;
+use crate::ports::{
+    CompactionRequest, CompactionStrategy, ExecutionSandbox, ModelProvider, ModelRequest,
+    ModelStreamEvent, SessionStore,
+};
+use crate::tool::ToolRegistry;
+use std::path::Path;
+
+use async_trait::async_trait;
+use futures::stream;
+use medal_protocol::SessionMeta;
+
+use crate::compaction::DeterministicCompactor;
+use crate::context::HeuristicTokenEstimator;
+use crate::error::{SandboxError, StoreError};
+use crate::ports::{CommandOutput, CommandSpec, PathAccess, ProviderCapabilities};
+
+struct MemStore(Mutex<BTreeMap<SessionId, Vec<SessionEntry>>>);
+
+#[async_trait]
+impl SessionStore for MemStore {
+    async fn append(&self, session_id: &SessionId, entry: &SessionEntry) -> Result<(), StoreError> {
+        self.0
+            .lock()
+            .await
+            .entry(*session_id)
+            .or_default()
+            .push(entry.clone());
+        Ok(())
+    }
+
+    async fn load_entries(&self, session_id: &SessionId) -> Result<Vec<SessionEntry>, StoreError> {
+        self.0
+            .lock()
+            .await
+            .get(session_id)
+            .cloned()
+            .ok_or(StoreError::SessionNotFound(*session_id))
+    }
+
+    async fn list_sessions(&self) -> Result<Vec<SessionMeta>, StoreError> {
+        Ok(Vec::new())
+    }
+}
+
+struct StubSandbox;
+
+#[async_trait]
+impl ExecutionSandbox for StubSandbox {
+    fn validate_path(&self, path: &Path, _access: PathAccess) -> Result<PathBuf, SandboxError> {
+        Ok(path.to_path_buf())
+    }
+
+    async fn exec(
+        &self,
+        _spec: CommandSpec,
+        _cancel: CancellationToken,
+    ) -> Result<CommandOutput, SandboxError> {
+        Ok(CommandOutput {
+            exit_code: Some(0),
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: false,
+        })
+    }
+}
+
+struct FixedProvider(&'static str);
+
+#[async_trait]
+impl ModelProvider for FixedProvider {
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities::default()
+    }
+
+    async fn stream(
+        &self,
+        _request: ModelRequest,
+    ) -> Result<
+        crate::ports::BoxStream<'static, Result<ModelStreamEvent, ProviderError>>,
+        ProviderError,
+    > {
+        Ok(Box::pin(stream::iter(vec![
+            Ok(ModelStreamEvent::TextDelta(self.0.to_owned())),
+            Ok(ModelStreamEvent::Done {
+                stop_reason: StopReason::EndTurn,
+            }),
+        ])))
+    }
+}
+
+#[tokio::test]
+async fn reconfigure_swaps_same_model_without_model_changed_and_records_when_model_changes() {
+    let store = Arc::new(MemStore(Mutex::new(BTreeMap::new())));
+    let deps = RuntimeDeps {
+        provider: Arc::new(FixedProvider("initial")),
+        store: Arc::clone(&store) as Arc<dyn SessionStore>,
+        sandbox: Arc::new(StubSandbox),
+        registry: Arc::new(ToolRegistry::new()),
+        policy: PolicyEngine::safe_defaults(),
+        hooks: Vec::new(),
+        compactor: Arc::new(DeterministicCompactor),
+        estimator: Arc::new(HeuristicTokenEstimator),
+    };
+    let cfg = RuntimeConfig::new("model-a", "sys", ".");
+    let (handle, mut events) = AgentRuntime::spawn_new(cfg, deps).await.unwrap();
+    let sid = handle.session_id();
+    assert!(matches!(
+        events.recv().await,
+        Some(AgentEvent::SessionReady { .. })
+    ));
+
+    // 1. 同模型热重载不应向日志追加 ModelChanged
+    handle
+        .reconfigure(RuntimeReconfigSpec {
+            model_id: "model-a".to_owned(),
+            provider: Arc::new(FixedProvider("reloaded")),
+            compactor: Arc::new(DeterministicCompactor),
+            budget: ContextBudget {
+                context_window: 500_000,
+                ..ContextBudget::default()
+            },
+            max_tokens: 4096,
+            thinking: ThinkingConfig::disabled(),
+            cache_ttl: CacheTtl::Extended,
+            max_turn_steps: 12,
+            registry: None,
+            sandbox: Some((Arc::new(StubSandbox), true)),
+            policy: None,
+        })
+        .await
+        .unwrap();
+
+    let entries_after_same = store.load_entries(&sid).await.unwrap();
+    assert_eq!(entries_after_same.len(), 1);
+    assert!(matches!(
+        entries_after_same[0].payload,
+        EntryPayload::SessionCreated { .. }
+    ));
+    let snap = handle.snapshot().await.unwrap();
+    assert_eq!(snap.budget.context_window, 500_000);
+
+    // 验证新 Provider 已被使用
+    handle.prompt("hi").await.unwrap();
+    let mut got_text = String::new();
+    while let Some(evt) = events.recv().await {
+        match evt {
+            AgentEvent::ModelTextDelta { delta, .. } => got_text.push_str(&delta),
+            AgentEvent::TurnCompleted { .. } => break,
+            _ => {}
+        }
+    }
+    assert_eq!(got_text, "reloaded");
+
+    // 2. 切换不同模型时写入 ModelChanged 并发射事件
+    handle
+        .reconfigure(RuntimeReconfigSpec {
+            model_id: "model-b".to_owned(),
+            provider: Arc::new(FixedProvider("b-reply")),
+            compactor: Arc::new(DeterministicCompactor),
+            budget: ContextBudget::default(),
+            max_tokens: 8192,
+            thinking: ThinkingConfig::disabled(),
+            cache_ttl: CacheTtl::Standard,
+            max_turn_steps: 20,
+            registry: None,
+            sandbox: None,
+            policy: None,
+        })
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        events.recv().await,
+        Some(AgentEvent::ModelChanged { ref previous, ref current })
+            if previous == "model-a" && current == "model-b"
+    ));
+    let entries_after_diff = store.load_entries(&sid).await.unwrap();
+    assert!(
+        entries_after_diff
+            .iter()
+            .any(|e| matches!(e.payload, EntryPayload::ModelChanged { .. }))
+    );
+    let _ = handle.shutdown().await;
+}
+
+type CapturedRequests = Arc<Mutex<Vec<(String, Vec<Message>)>>>;
+
+struct CapturePromptProvider {
+    captured: CapturedRequests,
+    reply: &'static str,
+}
+
+#[async_trait]
+impl ModelProvider for CapturePromptProvider {
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities::default()
+    }
+
+    async fn stream(
+        &self,
+        request: ModelRequest,
+    ) -> Result<crate::BoxStream<'static, Result<ModelStreamEvent, ProviderError>>, ProviderError>
+    {
+        self.captured
+            .lock()
+            .await
+            .push((request.system_prompt, request.messages));
+        Ok(Box::pin(futures::stream::iter(vec![
+            Ok(ModelStreamEvent::TextDelta(self.reply.to_owned())),
+            Ok(ModelStreamEvent::Done {
+                stop_reason: StopReason::EndTurn,
+            }),
+        ])))
+    }
+}
+
+struct SlowTool {
+    sleep: Duration,
+    override_timeout: Option<Duration>,
+}
+
+#[async_trait]
+impl crate::ports::Tool for SlowTool {
+    fn spec(&self) -> medal_protocol::ToolSpec {
+        medal_protocol::ToolSpec {
+            name: "slow_tool".to_owned(),
+            description: "test slow tool".to_owned(),
+            input_schema: serde_json::json!({"type": "object"}),
+            concurrency: medal_protocol::ConcurrencySafety::ReadOnlyParallel,
+            capability: medal_protocol::CapabilityKind::FsRead,
+        }
+    }
+
+    async fn execute(
+        &self,
+        _ctx: crate::ports::ToolContext,
+        _input: serde_json::Value,
+    ) -> Result<crate::ports::ToolOutput, crate::error::ToolError> {
+        tokio::time::sleep(self.sleep).await;
+        Ok(crate::ports::ToolOutput::text("completed"))
+    }
+
+    fn max_timeout(&self) -> Option<Duration> {
+        self.override_timeout
+    }
+}
+
+struct SingleToolCallProvider {
+    called: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl ModelProvider for SingleToolCallProvider {
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities::default()
+    }
+
+    async fn stream(
+        &self,
+        _request: ModelRequest,
+    ) -> Result<crate::BoxStream<'static, Result<ModelStreamEvent, ProviderError>>, ProviderError>
+    {
+        if self.called.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            Ok(Box::pin(futures::stream::iter(vec![
+                Ok(ModelStreamEvent::TextDelta("done".to_owned())),
+                Ok(ModelStreamEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                }),
+            ])))
+        } else {
+            Ok(Box::pin(futures::stream::iter(vec![
+                Ok(ModelStreamEvent::ToolCallStart {
+                    id: ToolCallId::new("call_slow").unwrap(),
+                    name: "slow_tool".to_owned(),
+                }),
+                Ok(ModelStreamEvent::ToolCallArgsDelta {
+                    id: ToolCallId::new("call_slow").unwrap(),
+                    delta: "{}".to_owned(),
+                }),
+                Ok(ModelStreamEvent::ToolCallEnd {
+                    id: ToolCallId::new("call_slow").unwrap(),
+                }),
+                Ok(ModelStreamEvent::Done {
+                    stop_reason: StopReason::ToolUse,
+                }),
+            ])))
+        }
+    }
+}
+
+#[tokio::test]
+async fn update_system_prompt_applies_live_and_plan_mode_appends_guidance() {
+    let store = Arc::new(MemStore(Mutex::new(BTreeMap::new())));
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let deps = RuntimeDeps {
+        provider: Arc::new(CapturePromptProvider {
+            captured: Arc::clone(&captured),
+            reply: "ok",
+        }),
+        store: Arc::clone(&store) as Arc<dyn SessionStore>,
+        sandbox: Arc::new(StubSandbox),
+        registry: Arc::new(ToolRegistry::new()),
+        policy: PolicyEngine::safe_defaults(),
+        hooks: Vec::new(),
+        compactor: Arc::new(DeterministicCompactor),
+        estimator: Arc::new(HeuristicTokenEstimator),
+    };
+    let mut cfg = RuntimeConfig::new("model-a", "initial-sys", ".");
+    // 模拟 ResumePrompt::Append 场景，验证 update_system_prompt 不会重复保留旧 suffix
+    cfg.projection.system_prompt_suffix = Some("appended-once".to_owned());
+    let (handle, mut events) = AgentRuntime::spawn_new(cfg, deps).await.unwrap();
+    let _ = events.recv().await;
+
+    handle
+        .update_system_prompt("reloaded-sys\n\nappended-once".to_owned())
+        .await
+        .unwrap();
+    handle.set_policy_mode(PolicyMode::Plan).await.unwrap();
+    let _ = events.recv().await; // PolicyModeChanged
+
+    handle.prompt("plan this").await.unwrap();
+    while let Some(evt) = events.recv().await {
+        if matches!(evt, AgentEvent::TurnCompleted { .. }) {
+            break;
+        }
+    }
+
+    let prompts = captured.lock().await;
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0].0, "reloaded-sys\n\nappended-once");
+    assert_eq!(prompts[0].0.matches("appended-once").count(), 1);
+    // Plan 模式通过尾部用户消息 <system_reminder> 注入指令，保持 system_prompt 字节稳定不击穿缓存
+    assert!(!prompts[0].0.contains("read-only Plan mode"));
+    let plan_msg_dump = format!("{:?}", prompts[0].1.last());
+    assert!(plan_msg_dump.contains("<system_reminder>"));
+    assert!(plan_msg_dump.contains("read-only Plan mode"));
+
+    drop(prompts);
+    handle.set_policy_mode(PolicyMode::Standard).await.unwrap();
+    let _ = events.recv().await;
+    handle.prompt("now act").await.unwrap();
+    while let Some(evt) = events.recv().await {
+        if matches!(evt, AgentEvent::TurnCompleted { .. }) {
+            break;
+        }
+    }
+    let prompts = captured.lock().await;
+    assert_eq!(prompts[1].0, "reloaded-sys\n\nappended-once");
+    let std_msg_dump = format!("{:?}", prompts[1].1.last());
+    assert!(!std_msg_dump.contains("<system_reminder>"));
+    let _ = handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn tool_max_timeout_overrides_default_pipeline_timeout() {
+    let store = Arc::new(MemStore(Mutex::new(BTreeMap::new())));
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(SlowTool {
+        sleep: Duration::from_millis(120),
+        override_timeout: Some(Duration::from_secs(2)),
+    }))
+    .unwrap();
+    let deps = RuntimeDeps {
+        provider: Arc::new(SingleToolCallProvider {
+            called: std::sync::atomic::AtomicBool::new(false),
+        }),
+        store,
+        sandbox: Arc::new(StubSandbox),
+        registry: Arc::new(reg),
+        policy: PolicyEngine::safe_defaults(),
+        hooks: Vec::new(),
+        compactor: Arc::new(DeterministicCompactor),
+        estimator: Arc::new(HeuristicTokenEstimator),
+    };
+    let mut cfg = RuntimeConfig::new("model-a", "sys", ".");
+    // 默认超时设为极短 40ms，验证工具声明的 2s 上限可避免被管线提前杀死
+    cfg.default_tool_timeout = Duration::from_millis(40);
+    let (handle, mut events) = AgentRuntime::spawn_new(cfg, deps).await.unwrap();
+    let _ = events.recv().await;
+
+    handle.prompt("run slow").await.unwrap();
+    let mut tool_ok = false;
+    while let Some(evt) = events.recv().await {
+        match evt {
+            AgentEvent::ToolFinished {
+                is_error,
+                output_preview,
+                ..
+            } => {
+                assert!(!is_error, "expected success, got: {output_preview}");
+                assert!(output_preview.contains("completed"));
+                tool_ok = true;
+            }
+            AgentEvent::TurnCompleted { .. } => break,
+            _ => {}
+        }
+    }
+    assert!(tool_ok);
+    let _ = handle.shutdown().await;
+}
+
+struct FailingCompactor;
+
+#[async_trait]
+impl CompactionStrategy for FailingCompactor {
+    async fn compact(
+        &self,
+        _request: CompactionRequest,
+        _cancel: CancellationToken,
+    ) -> Result<crate::ports::CompactionResult, CoreError> {
+        Err(CoreError::Provider(ProviderError::Transient {
+            status: Some(503),
+            message: "compactor upstream temporarily unavailable".to_owned(),
+        }))
+    }
+}
+
+#[tokio::test]
+async fn proactive_compaction_transient_error_degrades_gracefully_and_continues_turn() {
+    let store = Arc::new(MemStore(Mutex::new(BTreeMap::new())));
+    let deps = RuntimeDeps {
+        provider: Arc::new(FixedProvider("still healthy")),
+        store,
+        sandbox: Arc::new(StubSandbox),
+        registry: Arc::new(ToolRegistry::new()),
+        policy: PolicyEngine::safe_defaults(),
+        hooks: Vec::new(),
+        compactor: Arc::new(FailingCompactor),
+        estimator: Arc::new(HeuristicTokenEstimator),
+    };
+    let mut cfg = RuntimeConfig::new("model-a", "sys", ".");
+    cfg.budget = ContextBudget {
+        context_window: 240,
+        reserve_output_tokens: 40,
+        compaction_threshold_percent: 50, // trigger at 100 tokens
+        max_compaction_trigger_tokens: None,
+    };
+    let (handle, mut events) = AgentRuntime::spawn_new(cfg, deps).await.unwrap();
+    let _ = events.recv().await;
+
+    // Turn 1: 积累历史使 Turn 2 触发主动压缩
+    handle.prompt("hello ".repeat(80)).await.unwrap();
+    while let Some(evt) = events.recv().await {
+        if matches!(evt, AgentEvent::TurnCompleted { .. }) {
+            break;
+        }
+    }
+
+    // Turn 2: 主动压缩失败不应中止 Turn，应发出可恢复警告并继续完成回复
+    handle.prompt("second turn").await.unwrap();
+    let mut saw_warning = false;
+    let mut got_text = String::new();
+    let mut final_stop = None;
+    while let Some(evt) = events.recv().await {
+        match evt {
+            AgentEvent::Error {
+                turn_id: None,
+                recoverable: true,
+                message,
+                ..
+            } if message.contains("proactive compaction failed") => {
+                saw_warning = true;
+            }
+            AgentEvent::ModelTextDelta { delta, .. } => got_text.push_str(&delta),
+            AgentEvent::TurnCompleted { stop_reason, .. } => {
+                final_stop = Some(stop_reason);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_warning);
+    assert_eq!(got_text, "still healthy");
+    assert_eq!(final_stop, Some(StopReason::EndTurn));
+    let _ = handle.shutdown().await;
+}
+
+struct OverflowThenCaptureProvider {
+    step: std::sync::atomic::AtomicUsize,
+    captured: Mutex<Vec<ModelRequest>>,
+}
+
+#[async_trait]
+impl ModelProvider for OverflowThenCaptureProvider {
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities::default()
+    }
+
+    async fn stream(
+        &self,
+        request: ModelRequest,
+    ) -> Result<crate::BoxStream<'static, Result<ModelStreamEvent, ProviderError>>, ProviderError>
+    {
+        self.captured.lock().await.push(request);
+        let n = self.step.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        match n {
+            0 => Ok(Box::pin(stream::iter(vec![
+                Ok(ModelStreamEvent::TextDelta("turn 1 ok".to_owned())),
+                Ok(ModelStreamEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                }),
+            ]))),
+            1 => Err(ProviderError::ContextOverflow {
+                prompt_tokens: Some(250_000),
+                limit: Some(200_000),
+                message: "too long".to_owned(),
+            }),
+            _ => Ok(Box::pin(stream::iter(vec![
+                Ok(ModelStreamEvent::TextDelta("turn 2 recovered".to_owned())),
+                Ok(ModelStreamEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                }),
+            ]))),
+        }
+    }
+}
+
+#[tokio::test]
+async fn overflow_compaction_preserves_triggering_newest_user_message() {
+    let store = Arc::new(MemStore(Mutex::new(BTreeMap::new())));
+    let provider = Arc::new(OverflowThenCaptureProvider {
+        step: std::sync::atomic::AtomicUsize::new(0),
+        captured: Mutex::new(Vec::new()),
+    });
+    let deps = RuntimeDeps {
+        provider: Arc::clone(&provider) as Arc<dyn ModelProvider>,
+        store,
+        sandbox: Arc::new(StubSandbox),
+        registry: Arc::new(ToolRegistry::new()),
+        policy: PolicyEngine::safe_defaults(),
+        hooks: Vec::new(),
+        compactor: Arc::new(DeterministicCompactor),
+        estimator: Arc::new(HeuristicTokenEstimator),
+    };
+    let (handle, mut events) =
+        AgentRuntime::spawn_new(RuntimeConfig::new("model-a", "sys", "."), deps)
+            .await
+            .unwrap();
+    let _ = events.recv().await;
+
+    handle.prompt("old turn context").await.unwrap();
+    while let Some(evt) = events.recv().await {
+        if matches!(evt, AgentEvent::TurnCompleted { .. }) {
+            break;
+        }
+    }
+
+    handle
+        .prompt("UNIQUE_TRIGGERING_USER_REQUEST_42")
+        .await
+        .unwrap();
+    while let Some(evt) = events.recv().await {
+        if matches!(evt, AgentEvent::TurnCompleted { .. }) {
+            break;
+        }
+    }
+
+    let captured = provider.captured.lock().await;
+    assert_eq!(captured.len(), 3);
+    let retry_msgs = &captured[2].messages;
+    assert!(retry_msgs.len() >= 2);
+    assert!(format!("{:?}", retry_msgs[0]).contains("Conversation Summary"));
+    assert_eq!(
+        retry_msgs.last(),
+        Some(&Message::user_text("UNIQUE_TRIGGERING_USER_REQUEST_42"))
+    );
+    let _ = handle.shutdown().await;
+}
+
+#[test]
+fn find_safe_proactive_cut_does_not_deadlock_on_orphan_tool_use() {
+    let root = SessionEntry::new(
+        None,
+        10,
+        EntryPayload::SessionCreated {
+            model: "m".to_owned(),
+            system_prompt: "s".to_owned(),
+            workspace_root: None,
+        },
+    );
+    let u1 = SessionEntry::new(
+        Some(root.id),
+        20,
+        EntryPayload::UserMessage {
+            content: vec![ContentBlock::text("turn 1")],
+        },
+    );
+    // 模拟中断遗留的无 ToolResults 孤儿 ToolUse
+    let orphan_tool_use = SessionEntry::new(
+        Some(u1.id),
+        30,
+        EntryPayload::AssistantMessage {
+            turn_id: TurnId::new(),
+            content: vec![ContentBlock::ToolUse {
+                id: ToolCallId::new("orphan_call").unwrap(),
+                name: "read_file".to_owned(),
+                input: json!({}),
+            }],
+            usage: TokenUsage::default(),
+            stop_reason: StopReason::ToolUse,
+        },
+    );
+    let u2 = SessionEntry::new(
+        Some(orphan_tool_use.id),
+        40,
+        EntryPayload::UserMessage {
+            content: vec![ContentBlock::text("turn 2")],
+        },
+    );
+    let tail = vec![&u1, &orphan_tool_use, &u2];
+    assert_eq!(find_safe_proactive_cut(&tail, u2.id), Some(2));
+}
+
+struct ScriptedStreamProvider {
+    responses: Mutex<VecDeque<Vec<Result<ModelStreamEvent, ProviderError>>>>,
+}
+
+#[async_trait]
+impl ModelProvider for ScriptedStreamProvider {
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities::default()
+    }
+
+    async fn stream(
+        &self,
+        _request: ModelRequest,
+    ) -> Result<crate::BoxStream<'static, Result<ModelStreamEvent, ProviderError>>, ProviderError>
+    {
+        let items = self.responses.lock().await.pop_front().unwrap();
+        Ok(Box::pin(stream::iter(items)))
+    }
+}
+
+#[tokio::test]
+async fn consume_model_stream_handles_max_tokens_partial_tool_call_gracefully() {
+    let store1 = Arc::new(MemStore(Mutex::new(BTreeMap::new())));
+    let p1 = Arc::new(ScriptedStreamProvider {
+        responses: Mutex::new(VecDeque::from([vec![
+            Ok(ModelStreamEvent::TextDelta("partial answer ".to_owned())),
+            Ok(ModelStreamEvent::ToolCallStart {
+                id: ToolCallId::new("cut_call").unwrap(),
+                name: "slow_tool".to_owned(),
+            }),
+            Ok(ModelStreamEvent::ToolCallArgsDelta {
+                id: ToolCallId::new("cut_call").unwrap(),
+                delta: "{\"path\":\"trunc".to_owned(),
+            }),
+            Ok(ModelStreamEvent::Done {
+                stop_reason: StopReason::MaxTokens,
+            }),
+        ]])),
+    });
+    let mut reg1 = ToolRegistry::new();
+    reg1.register(Arc::new(SlowTool {
+        sleep: Duration::from_millis(1),
+        override_timeout: None,
+    }))
+    .unwrap();
+    let (handle1, mut rx1) = AgentRuntime::spawn_new(
+        RuntimeConfig::new("m", "s", "."),
+        RuntimeDeps {
+            provider: p1,
+            store: store1,
+            sandbox: Arc::new(StubSandbox),
+            registry: Arc::new(reg1),
+            policy: PolicyEngine::safe_defaults(),
+            hooks: Vec::new(),
+            compactor: Arc::new(DeterministicCompactor),
+            estimator: Arc::new(HeuristicTokenEstimator),
+        },
+    )
+    .await
+    .unwrap();
+    let _ = rx1.recv().await;
+    handle1.prompt("trigger max_tokens").await.unwrap();
+    let mut stop1 = None;
+    let mut saw_tool_started = false;
+    while let Some(evt) = rx1.recv().await {
+        match evt {
+            AgentEvent::ToolStarted { .. } => saw_tool_started = true,
+            AgentEvent::TurnCompleted { stop_reason, .. } => {
+                stop1 = Some(stop_reason);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(stop1, Some(StopReason::MaxTokens));
+    assert!(!saw_tool_started);
+    let _ = handle1.shutdown().await;
+}
+
+#[tokio::test]
+async fn consume_model_stream_normalizes_end_turn_with_complete_tool_calls() {
+    let store2 = Arc::new(MemStore(Mutex::new(BTreeMap::new())));
+    let p2 = Arc::new(ScriptedStreamProvider {
+        responses: Mutex::new(VecDeque::from([
+            vec![
+                Ok(ModelStreamEvent::ToolCallStart {
+                    id: ToolCallId::new("ok_call").unwrap(),
+                    name: "slow_tool".to_owned(),
+                }),
+                Ok(ModelStreamEvent::ToolCallArgsDelta {
+                    id: ToolCallId::new("ok_call").unwrap(),
+                    delta: "{}".to_owned(),
+                }),
+                Ok(ModelStreamEvent::ToolCallEnd {
+                    id: ToolCallId::new("ok_call").unwrap(),
+                }),
+                Ok(ModelStreamEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                }),
+            ],
+            vec![
+                Ok(ModelStreamEvent::TextDelta("tool finished ok".to_owned())),
+                Ok(ModelStreamEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                }),
+            ],
+        ])),
+    });
+    let mut reg2 = ToolRegistry::new();
+    reg2.register(Arc::new(SlowTool {
+        sleep: Duration::from_millis(1),
+        override_timeout: None,
+    }))
+    .unwrap();
+    let (handle2, mut rx2) = AgentRuntime::spawn_new(
+        RuntimeConfig::new("m", "s", "."),
+        RuntimeDeps {
+            provider: p2,
+            store: store2,
+            sandbox: Arc::new(StubSandbox),
+            registry: Arc::new(reg2),
+            policy: PolicyEngine::safe_defaults(),
+            hooks: Vec::new(),
+            compactor: Arc::new(DeterministicCompactor),
+            estimator: Arc::new(HeuristicTokenEstimator),
+        },
+    )
+    .await
+    .unwrap();
+    let _ = rx2.recv().await;
+    handle2.prompt("gateway stop with tool").await.unwrap();
+    let mut executed = false;
+    let mut stop2 = None;
+    while let Some(evt) = rx2.recv().await {
+        match evt {
+            AgentEvent::ToolFinished {
+                is_error: false,
+                output_preview,
+                ..
+            } if output_preview.contains("completed") => {
+                executed = true;
+            }
+            AgentEvent::TurnCompleted { stop_reason, .. } => {
+                stop2 = Some(stop_reason);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(executed);
+    assert_eq!(stop2, Some(StopReason::EndTurn));
+    let _ = handle2.shutdown().await;
+}
+
+#[test]
+fn find_safe_overflow_cut_preserves_latest_tool_results_step() {
+    let t = TurnId::new();
+    let u1 = SessionEntry::new(
+        None,
+        10,
+        EntryPayload::UserMessage {
+            content: vec![ContentBlock::text("investigate")],
+        },
+    );
+    let a1 = SessionEntry::new(
+        Some(u1.id),
+        20,
+        EntryPayload::AssistantMessage {
+            turn_id: t,
+            content: vec![ContentBlock::ToolUse {
+                id: ToolCallId::new("c1").unwrap(),
+                name: "read".to_owned(),
+                input: json!({}),
+            }],
+            usage: TokenUsage::default(),
+            stop_reason: StopReason::ToolUse,
+        },
+    );
+    let tr1 = SessionEntry::new(
+        Some(a1.id),
+        30,
+        EntryPayload::ToolResults {
+            turn_id: t,
+            results: vec![ContentBlock::tool_result_text(
+                ToolCallId::new("c1").unwrap(),
+                "step1",
+                false,
+            )],
+            delegated_usage: TokenUsage::default(),
+        },
+    );
+    let a2 = SessionEntry::new(
+        Some(tr1.id),
+        40,
+        EntryPayload::AssistantMessage {
+            turn_id: t,
+            content: vec![ContentBlock::ToolUse {
+                id: ToolCallId::new("c2").unwrap(),
+                name: "read".to_owned(),
+                input: json!({}),
+            }],
+            usage: TokenUsage::default(),
+            stop_reason: StopReason::ToolUse,
+        },
+    );
+    let tr2 = SessionEntry::new(
+        Some(a2.id),
+        50,
+        EntryPayload::ToolResults {
+            turn_id: t,
+            results: vec![ContentBlock::tool_result_text(
+                ToolCallId::new("c2").unwrap(),
+                "latest_result",
+                false,
+            )],
+            delegated_usage: TokenUsage::default(),
+        },
+    );
+    let tail = vec![&u1, &a1, &tr1, &a2, &tr2];
+    // 应保留最新的 (a2, tr2) 对，只压缩 [u1, a1, tr1]
+    assert_eq!(find_safe_overflow_cut(&tail, u1.id), 3);
+}
+
+struct GateTool {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl crate::ports::Tool for GateTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "slow_tool".to_owned(),
+            description: "gate".to_owned(),
+            input_schema: json!({"type": "object"}),
+            concurrency: medal_protocol::ConcurrencySafety::ReadOnlyParallel,
+            capability: medal_protocol::CapabilityKind::FsRead,
+        }
+    }
+
+    async fn execute(
+        &self,
+        _ctx: crate::ports::ToolContext,
+        _input: Value,
+    ) -> Result<crate::ports::ToolOutput, crate::error::ToolError> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        Ok(crate::ports::ToolOutput::text("ok"))
+    }
+}
+
+#[tokio::test]
+async fn mid_turn_config_commands_do_not_interleave_tool_use_and_results() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+
+    let store = Arc::new(MemStore(Mutex::new(BTreeMap::new())));
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(GateTool {
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    }))
+    .unwrap();
+    let (handle, mut events) = AgentRuntime::spawn_new(
+        RuntimeConfig::new("m", "s", "."),
+        RuntimeDeps {
+            provider: Arc::new(SingleToolCallProvider {
+                called: std::sync::atomic::AtomicBool::new(false),
+            }),
+            store: Arc::clone(&store) as Arc<dyn SessionStore>,
+            sandbox: Arc::new(StubSandbox),
+            registry: Arc::new(reg),
+            policy: PolicyEngine::safe_defaults(),
+            hooks: Vec::new(),
+            compactor: Arc::new(DeterministicCompactor),
+            estimator: Arc::new(HeuristicTokenEstimator),
+        },
+    )
+    .await
+    .unwrap();
+    let sid = handle.session_id();
+    let _ = events.recv().await;
+
+    handle.prompt("start").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .unwrap();
+
+    handle.set_policy_mode(PolicyMode::AutoEdit).await.unwrap();
+    handle
+        .set_thinking(ThinkingConfig::adaptive(
+            medal_protocol::ReasoningEffort::High,
+        ))
+        .await
+        .unwrap();
+    handle.rename_session("deferred title").await.unwrap();
+
+    release.notify_one();
+    let mut saw_renamed = false;
+    while let Some(evt) = events.recv().await {
+        match evt {
+            AgentEvent::SessionRenamed { title } if title == "deferred title" => {
+                saw_renamed = true;
+            }
+            AgentEvent::TurnCompleted { .. } => break,
+            _ => {}
+        }
+    }
+    assert!(saw_renamed);
+
+    // 验证 AssistantMessage(ToolUse) 紧邻 ToolResults，配置变更节点统一落在 Turn 尾部
+    let entries = store.load_entries(&sid).await.unwrap();
+    let asst_tool_pos = entries
+        .iter()
+        .position(|e| matches!(e.payload, EntryPayload::AssistantMessage { .. }))
+        .unwrap();
+    assert!(matches!(
+        entries[asst_tool_pos + 1].payload,
+        EntryPayload::ToolResults { .. }
+    ));
+    assert!(
+        entries
+            .iter()
+            .any(|e| matches!(e.payload, EntryPayload::PolicyModeChanged { .. }))
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| matches!(e.payload, EntryPayload::ThinkingChanged { .. }))
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| matches!(e.payload, EntryPayload::SessionRenamed { .. }))
+    );
+    let _ = handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn max_tokens_truncated_tool_call_with_active_thinking_emits_notice_and_text_block() {
+    let store = Arc::new(MemStore(Mutex::new(BTreeMap::new())));
+    let provider = Arc::new(ScriptedStreamProvider {
+        responses: Mutex::new(VecDeque::from([vec![
+            Ok(ModelStreamEvent::ThinkingDelta(
+                "reasoning before tool".to_owned(),
+            )),
+            Ok(ModelStreamEvent::ThinkingSignature("sig_123".to_owned())),
+            Ok(ModelStreamEvent::ToolCallStart {
+                id: ToolCallId::new("cut_call").unwrap(),
+                name: "slow_tool".to_owned(),
+            }),
+            Ok(ModelStreamEvent::ToolCallArgsDelta {
+                id: ToolCallId::new("cut_call").unwrap(),
+                delta: "{\"path\":\"trunc".to_owned(),
+            }),
+            Ok(ModelStreamEvent::Done {
+                stop_reason: StopReason::MaxTokens,
+            }),
+        ]])),
+    });
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(SlowTool {
+        sleep: Duration::from_millis(1),
+        override_timeout: None,
+    }))
+    .unwrap();
+    let (handle, mut rx) = AgentRuntime::spawn_new(
+        RuntimeConfig::new("m", "s", "."),
+        RuntimeDeps {
+            provider,
+            store: Arc::clone(&store) as Arc<dyn SessionStore>,
+            sandbox: Arc::new(StubSandbox),
+            registry: Arc::new(reg),
+            policy: PolicyEngine::safe_defaults(),
+            hooks: Vec::new(),
+            compactor: Arc::new(DeterministicCompactor),
+            estimator: Arc::new(HeuristicTokenEstimator),
+        },
+    )
+    .await
+    .unwrap();
+    let sid = handle.session_id();
+    let _ = rx.recv().await;
+
+    handle
+        .prompt("trigger max_tokens with thinking")
+        .await
+        .unwrap();
+    let mut streamed_text = String::new();
+    let mut stop = None;
+    while let Some(evt) = rx.recv().await {
+        match evt {
+            AgentEvent::ModelTextDelta { delta, .. } => streamed_text.push_str(&delta),
+            AgentEvent::TurnCompleted { stop_reason, .. } => {
+                stop = Some(stop_reason);
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    assert_eq!(stop, Some(StopReason::MaxTokens));
+    assert!(streamed_text.contains("Response truncated at max_tokens"));
+
+    let entries = store.load_entries(&sid).await.unwrap();
+    let asst = entries
+        .iter()
+        .find_map(|e| match &e.payload {
+            EntryPayload::AssistantMessage { content, .. } => Some(content),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        asst.iter()
+            .any(|b| matches!(b, ContentBlock::Thinking { .. }))
+    );
+    assert!(asst.iter().any(|b| matches!(
+        b,
+        ContentBlock::Text { text } if text.contains("Response truncated at max_tokens")
+    )));
+    let _ = handle.shutdown().await;
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn fork_preserves_usage_anchor_invalidation_when_system_prompt_override_is_active() {
+    let store = Arc::new(MemStore(Mutex::new(BTreeMap::new())));
+    let provider = Arc::new(ScriptedStreamProvider {
+        responses: Mutex::new(VecDeque::from([
+            vec![
+                Ok(ModelStreamEvent::TextDelta("turn 1".to_owned())),
+                Ok(ModelStreamEvent::Usage(TokenUsage {
+                    input_tokens: 1_500,
+                    output_tokens: 20,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                })),
+                Ok(ModelStreamEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                }),
+            ],
+            vec![
+                Ok(ModelStreamEvent::TextDelta("turn 2".to_owned())),
+                Ok(ModelStreamEvent::Usage(TokenUsage {
+                    input_tokens: 1_800,
+                    output_tokens: 25,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                })),
+                Ok(ModelStreamEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                }),
+            ],
+            vec![
+                Ok(ModelStreamEvent::TextDelta("forked turn".to_owned())),
+                Ok(ModelStreamEvent::Usage(TokenUsage {
+                    input_tokens: 2_100,
+                    output_tokens: 30,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                })),
+                Ok(ModelStreamEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                }),
+            ],
+        ])),
+    });
+    let (handle, mut events) = AgentRuntime::spawn_new(
+        RuntimeConfig::new("m", "original-sys", "."),
+        RuntimeDeps {
+            provider,
+            store: Arc::clone(&store) as Arc<dyn SessionStore>,
+            sandbox: Arc::new(StubSandbox),
+            registry: Arc::new(ToolRegistry::new()),
+            policy: PolicyEngine::safe_defaults(),
+            hooks: Vec::new(),
+            compactor: Arc::new(DeterministicCompactor),
+            estimator: Arc::new(HeuristicTokenEstimator),
+        },
+    )
+    .await
+    .unwrap();
+    let _ = events.recv().await;
+
+    handle.prompt("first turn").await.unwrap();
+    while let Some(evt) = events.recv().await {
+        if matches!(evt, AgentEvent::TurnCompleted { .. }) {
+            break;
+        }
+    }
+    let after_turn1 = handle.snapshot().await.unwrap();
+    let fork_target = after_turn1.head_entry_id.unwrap();
+    assert_eq!(
+        after_turn1.context.estimate_source,
+        crate::context::TokenEstimateSource::AnchoredUsage
+    );
+
+    // 更新系统提示词后跑第二轮，再回退分叉到第一轮（第一轮的 usage 是在旧系统提示词下测得的）
+    handle
+        .update_system_prompt("updated-much-longer-system-prompt".to_owned())
+        .await
+        .unwrap();
+    handle.prompt("second turn").await.unwrap();
+    while let Some(evt) = events.recv().await {
+        if matches!(evt, AgentEvent::TurnCompleted { .. }) {
+            break;
+        }
+    }
+
+    handle.fork(fork_target).await.unwrap();
+    while let Some(evt) = events.recv().await {
+        if matches!(evt, AgentEvent::SessionForked { .. }) {
+            break;
+        }
+    }
+    let after_fork = handle.snapshot().await.unwrap();
+    assert_eq!(
+        after_fork.context.estimate_source,
+        crate::context::TokenEstimateSource::Heuristic
+    );
+
+    // 在分叉分支上完成一轮新推理后，恢复 AnchoredUsage
+    handle.prompt("on forked branch").await.unwrap();
+    while let Some(evt) = events.recv().await {
+        if matches!(evt, AgentEvent::TurnCompleted { .. }) {
+            break;
+        }
+    }
+    let after_fork_turn = handle.snapshot().await.unwrap();
+    assert_eq!(
+        after_fork_turn.context.estimate_source,
+        crate::context::TokenEstimateSource::AnchoredUsage
+    );
+    let _ = handle.shutdown().await;
+}

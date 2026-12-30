@@ -26,7 +26,7 @@ use crate::http::{
     build_http_client_for_url_with_config, classify_http_error, classify_stream_error,
     drive_sse_stream_with_options, join_text_blocks, join_thinking_blocks, map_reqwest_error,
     normalize_tool_use_input, read_bounded_text_lossy, redact_headers_for_debug,
-    redact_url_for_debug, render_tool_output_with_status,
+    redact_url_for_debug, render_tool_output_with_status, resolve_media_to_data_url,
 };
 
 /// 发送系统提示词时使用的角色名。
@@ -545,6 +545,75 @@ pub(crate) fn build_request_body(request: &ModelRequest, config: &OpenAiConfig) 
     Value::Object(root)
 }
 
+fn append_openai_user_message(blocks: &[ContentBlock], wire_messages: &mut Vec<Value>) {
+    let has_media = blocks.iter().any(|b| {
+        matches!(
+            b,
+            ContentBlock::Image { .. } | ContentBlock::Document { .. }
+        )
+    });
+    if has_media {
+        let mut parts = Vec::new();
+        for block in blocks {
+            match block {
+                ContentBlock::Text { text } if !text.is_empty() => {
+                    parts.push(json!({ "type": "text", "text": text }));
+                }
+                ContentBlock::Image {
+                    media_type,
+                    source,
+                    detail,
+                } => {
+                    if let Some(url) = resolve_media_to_data_url(media_type, source) {
+                        let mut img = serde_json::Map::new();
+                        img.insert("url".to_owned(), json!(url));
+                        if let Some(d) = detail {
+                            img.insert("detail".to_owned(), json!(d));
+                        }
+                        parts.push(json!({
+                            "type": "image_url",
+                            "image_url": Value::Object(img)
+                        }));
+                    }
+                }
+                ContentBlock::Document {
+                    media_type,
+                    source,
+                    title,
+                    extracted_text,
+                } => {
+                    if media_type.eq_ignore_ascii_case("application/pdf")
+                        && let Some(data_url) = resolve_media_to_data_url(media_type, source)
+                    {
+                        parts.push(json!({
+                            "type": "file",
+                            "file": {
+                                "filename": title.as_deref().unwrap_or("document.pdf"),
+                                "file_data": data_url
+                            }
+                        }));
+                    } else if let Some(text) = extracted_text {
+                        let label = title.as_deref().unwrap_or(media_type.as_str());
+                        parts.push(json!({
+                            "type": "text",
+                            "text": format!("[Document: {label}]\n{text}")
+                        }));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !parts.is_empty() {
+            wire_messages.push(json!({ "role": "user", "content": parts }));
+        }
+    } else {
+        let text = join_text_blocks(blocks);
+        if !text.is_empty() {
+            wire_messages.push(json!({ "role": "user", "content": text }));
+        }
+    }
+}
+
 fn append_wire_message(
     msg: &medal_protocol::Message,
     config: &OpenAiConfig,
@@ -560,12 +629,7 @@ fn append_wire_message(
                 }));
             }
         }
-        Role::User => {
-            let text = join_text_blocks(&msg.content);
-            if !text.is_empty() {
-                wire_messages.push(json!({ "role": "user", "content": text }));
-            }
-        }
+        Role::User => append_openai_user_message(&msg.content, wire_messages),
         Role::Assistant => {
             let text = join_text_blocks(&msg.content);
             let tool_calls: Vec<Value> = msg
@@ -609,7 +673,9 @@ fn append_wire_message(
         }
         Role::Tool => {
             // OpenAI 协议要求每条 tool_result 作为一条独立 `"role": "tool"` 消息发送，
-            // 且无原生 is_error 字段，故在 is_error=true 时显式附加 [ERROR] 前缀。
+            // 且无原生 is_error 字段，故在 is_error=true 时显式附加 [ERROR] 前缀；
+            // 若工具结果包含图片附件，随后追加一条含 image_url 的用户视觉补丁消息。
+            let mut deferred_media_parts = Vec::new();
             for block in &msg.content {
                 if let ContentBlock::ToolResult {
                     tool_use_id,
@@ -622,7 +688,26 @@ fn append_wire_message(
                         "tool_call_id": tool_use_id.as_str(),
                         "content": render_tool_output_with_status(content, *is_error)
                     }));
+                    for item in content {
+                        if let medal_protocol::ToolOutputBlock::Image {
+                            media_type, source, ..
+                        } = item
+                            && let Some(url) = resolve_media_to_data_url(media_type, source)
+                        {
+                            deferred_media_parts.push(json!({
+                                "type": "image_url",
+                                "image_url": { "url": url }
+                            }));
+                        }
+                    }
                 }
+            }
+            if !deferred_media_parts.is_empty() {
+                deferred_media_parts.insert(
+                    0,
+                    json!({ "type": "text", "text": "Attached image(s) returned by tool output:" }),
+                );
+                wire_messages.push(json!({ "role": "user", "content": deferred_media_parts }));
             }
         }
     }
@@ -1147,6 +1232,68 @@ mod tests {
             "expected JSON object, got {raw_args}"
         );
         assert_eq!(parsed_args["_invalid_input"], "{broken");
+    }
+
+    #[test]
+    fn encodes_multimodal_user_images_pdfs_and_tool_result_images() {
+        let call_id = ToolCallId::new("call_oa_mm").unwrap();
+        let req = ModelRequest {
+            model: "gpt-4o".to_owned(),
+            system_prompt: String::new(),
+            messages: vec![
+                Message::new(
+                    Role::User,
+                    vec![
+                        ContentBlock::text("Inspect"),
+                        ContentBlock::image_base64("image/png", "iVBORw0KGgo="),
+                        ContentBlock::document_base64(
+                            "application/pdf",
+                            "JVBERi0=",
+                            Some("doc.pdf".to_owned()),
+                            None,
+                        ),
+                    ],
+                ),
+                Message::assistant(vec![ContentBlock::ToolUse {
+                    id: call_id.clone(),
+                    name: "read_file".to_owned(),
+                    input: json!({"path": "img.png"}),
+                }]),
+                Message::tool_results(vec![ContentBlock::ToolResult {
+                    tool_use_id: call_id,
+                    content: vec![
+                        medal_protocol::ToolOutputBlock::text("img.png"),
+                        medal_protocol::ToolOutputBlock::image_base64(
+                            "image/png",
+                            "AAAA",
+                            Some("img.png".to_owned()),
+                        ),
+                    ],
+                    is_error: false,
+                }]),
+            ],
+            tools: Vec::new(),
+            max_tokens: 512,
+            temperature: None,
+            thinking: ThinkingConfig::disabled(),
+            enable_prompt_cache: false,
+            cache_ttl: CacheTtl::Standard,
+            cache_key: None,
+        };
+
+        let body = build_request_body(&req, &OpenAiConfig::new("sk-test"));
+        assert_eq!(body["messages"][0]["content"][1]["type"], "image_url");
+        assert!(
+            body["messages"][0]["content"][1]["image_url"]["url"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/png;base64,")
+        );
+        assert_eq!(body["messages"][0]["content"][2]["type"], "file");
+        assert_eq!(body["messages"][2]["role"], "tool");
+        // 工具返回的图片应通过紧随其后的 user 视觉补丁消息送达模型
+        assert_eq!(body["messages"][3]["role"], "user");
+        assert_eq!(body["messages"][3]["content"][1]["type"], "image_url");
     }
 
     #[test]

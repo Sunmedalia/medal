@@ -38,6 +38,8 @@ futures = "0.3"
 globset = "0.4"
 http = "1"
 ignore = "0.4"
+ipnet = "2"
+percent-encoding = "2"
 pulldown-cmark = { version = "0.13", default-features = false }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 regex = "1"
@@ -52,7 +54,8 @@ similar = "2"
 syntect = { version = "5", default-features = false, features = ["default-fancy"] }
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+time = { version = "0.3", features = ["formatting"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 toml = "0.8"
 toml_edit = "0.22"

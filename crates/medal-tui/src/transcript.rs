@@ -292,12 +292,12 @@ pub fn format_tool_header(tool_name: &str, input: Option<&Value>) -> String {
         }
         "shell_exec" => {
             let cmd = str_field("command").unwrap_or("?");
-            let single = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
+            let single = medal_protocol::collapse_whitespace_preview(cmd, 128);
             format!("Bash({})", truncate_str_to_width(&single, 56))
         }
         "shell_bg_start" => {
             let cmd = str_field("command").unwrap_or("?");
-            let single = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
+            let single = medal_protocol::collapse_whitespace_preview(cmd, 128);
             format!("BgStart({})", truncate_str_to_width(&single, 52))
         }
         "shell_bg_poll" => match str_field("job_id") {
@@ -308,7 +308,7 @@ pub fn format_tool_header(tool_name: &str, input: Option<&Value>) -> String {
         "todo_write" => format_todo_header(val),
         "ask_user" => {
             let q = str_field("question").unwrap_or("?");
-            let single = q.split_whitespace().collect::<Vec<_>>().join(" ");
+            let single = medal_protocol::collapse_whitespace_preview(q, 128);
             format!("Ask(\"{}\")", truncate_str_to_width(&single, 48))
         }
         "spawn_subagent" => format_subagent_header(val),
@@ -341,7 +341,7 @@ fn format_subagent_header(val: &Value) -> String {
     let task = str_field("task")
         .or_else(|| str_field("prompt"))
         .unwrap_or("subtask");
-    let single = task.split_whitespace().collect::<Vec<_>>().join(" ");
+    let single = medal_protocol::collapse_whitespace_preview(task, 128);
     let mut tags = Vec::new();
     if let Some(m) = str_field("model") {
         tags.push(m.to_owned());
@@ -857,10 +857,7 @@ fn push_input_line(
     use ratatui::text::{Line, Span};
     let rail = Span::styled("  │ ", theme.dim);
     let capped = if text.len() > MAX_EXPANDED_INPUT_LINE_BYTES {
-        let mut end = MAX_EXPANDED_INPUT_LINE_BYTES;
-        while end > 0 && !text.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = medal_protocol::floor_char_boundary(text, MAX_EXPANDED_INPUT_LINE_BYTES);
         format!("{}…", &text[..end])
     } else {
         text.to_owned()

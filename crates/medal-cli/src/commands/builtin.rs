@@ -274,6 +274,15 @@ pub fn builtin_command_metas() -> Vec<CommandMeta> {
             ArgCompleterKind::MemoryAction,
         ),
         meta(
+            "paste-image",
+            &["paste_image"],
+            CommandCategory::Workflow,
+            Some("[prompt]"),
+            "Attach a screenshot from system clipboard and send to model",
+            "Usage: /paste-image [prompt]\nCaptures PNG/JPEG image from macOS/Linux clipboard and submits a multimodal prompt.",
+            ArgCompleterKind::None,
+        ),
+        meta(
             "tools",
             &[],
             CommandCategory::Diagnostics,
@@ -369,6 +378,7 @@ fn meta(
 }
 
 /// 分派执行内建斜杠命令。
+#[allow(clippy::too_many_lines)]
 pub async fn execute_builtin<S: CommandSink>(
     name: &str,
     args: &str,
@@ -454,6 +464,12 @@ pub async fn execute_builtin<S: CommandSink>(
         "review" => handle_review_cmd(args, ctx).await,
         "init" => Ok(handle_init_cmd(trimmed_opt.as_deref(), ctx)),
         "memory" => handle_memory_cmd(trimmed_opt.as_deref(), ctx),
+        "paste-image" => {
+            ctx.renderer.write_notice(
+                "/paste-image attaches clipboard screenshots directly in interactive TUI; in REPL you can also reference local images via @screenshot.png",
+            )?;
+            Ok(CommandAction::Continue)
+        }
         "tools" => {
             handle_tools_cmd(ctx).await?;
             Ok(CommandAction::Continue)

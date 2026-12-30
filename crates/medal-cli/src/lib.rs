@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod catalog_cache;
 pub mod cli;
+pub mod clipboard;
 pub mod commands;
 pub mod config;
 pub mod controller;
@@ -26,7 +27,9 @@ use std::ffi::OsStr;
 use std::io::{self, IsTerminal, Read};
 
 use medal_core::{SessionState, SessionStore};
-use medal_protocol::{EntryId, EntryPayload, PolicyMode, SessionId, SessionMeta, StopReason};
+use medal_protocol::{
+    ContentBlock, EntryId, EntryPayload, PolicyMode, SessionId, SessionMeta, StopReason,
+};
 use medal_provider::{ModelCatalog, WireProtocol, gateway::discover_gateway_model};
 use medal_store::JsonlSessionStore;
 
@@ -50,7 +53,7 @@ use crate::error::CliError;
 use crate::input::expand_at_mentions;
 use crate::output::{HeadlessSink, write_last_message_file};
 use crate::render::{TerminalRenderer, Theme};
-use crate::repl::{ApprovalHandler, run_oneshot, run_oneshot_with_sink, run_repl};
+use crate::repl::{ApprovalHandler, run_oneshot_blocks, run_oneshot_blocks_with_sink, run_repl};
 use crate::tui_bridge::run_tui_session;
 use crate::wiring::{
     SessionWiringOptions, build_provider, build_provider_for_interactive, resolve_entry_id_prefix,
@@ -190,7 +193,7 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
             for warn in &expanded.warnings {
                 eprintln!("warning: {warn}");
             }
-            let prompt_text = expanded.final_prompt;
+            let blocks = expanded.into_content_blocks();
             let fork_id = resolve_initial_fork(&resolved, resume_id, cli.fork.as_deref()).await?;
             let wiring_opts = make_wiring_options(
                 false,
@@ -205,7 +208,7 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
                     &resolved,
                     resume_id,
                     fork_id,
-                    &prompt_text,
+                    blocks,
                     auto_approve,
                     &wiring_opts,
                 )
@@ -230,7 +233,7 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
             } else {
                 ApprovalHandler::Interactive
             };
-            let stop = run_oneshot(prompt_text, wired, &mut renderer, approval).await?;
+            let stop = run_oneshot_blocks(blocks, wired, &mut renderer, approval).await?;
             if stop == StopReason::Cancelled {
                 return Err(CliError::Interrupted);
             }
@@ -240,7 +243,7 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
             prompt,
             auto_approve,
         }) => {
-            let combined = resolve_headless_prompt(&prompt, &resolved.workspace_root)?;
+            let blocks = resolve_headless_prompt(&prompt, &resolved.workspace_root)?;
             let fork_id = resolve_initial_fork(&resolved, resume_id, cli.fork.as_deref()).await?;
             let wiring_opts = make_wiring_options(
                 false,
@@ -254,7 +257,7 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
                 &resolved,
                 resume_id,
                 fork_id,
-                &combined,
+                blocks,
                 auto_approve,
                 &wiring_opts,
             )
@@ -293,7 +296,7 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
                 &resolved,
                 resume_id,
                 fork_id,
-                &review_prompt,
+                vec![ContentBlock::text(review_prompt)],
                 false,
                 &wiring_opts,
             )
@@ -321,7 +324,7 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
         }
         None => {
             if cli.print {
-                let combined = resolve_headless_prompt(&cli.prompt, &resolved.workspace_root)?;
+                let blocks = resolve_headless_prompt(&cli.prompt, &resolved.workspace_root)?;
                 let fork_id =
                     resolve_initial_fork(&resolved, resume_id, cli.fork.as_deref()).await?;
                 let wiring_opts = make_wiring_options(
@@ -336,7 +339,7 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
                     &resolved,
                     resume_id,
                     fork_id,
-                    &combined,
+                    blocks,
                     false,
                     &wiring_opts,
                 )
@@ -567,7 +570,7 @@ async fn execute_headless_turn(
     resolved: &config::ResolvedConfig,
     resume_id: Option<SessionId>,
     fork_id: Option<EntryId>,
-    raw_prompt: &str,
+    prompt_blocks: Vec<ContentBlock>,
     auto_approve: bool,
     wiring_opts: &SessionWiringOptions,
 ) -> Result<(), CliError> {
@@ -599,7 +602,7 @@ async fn execute_headless_turn(
     } else {
         ApprovalHandler::Interactive
     };
-    let stop = run_oneshot_with_sink(raw_prompt.to_owned(), wired, &mut sink, approval).await?;
+    let stop = run_oneshot_blocks_with_sink(prompt_blocks, wired, &mut sink, approval).await?;
     let last_text = sink.finish(session_id, &resolved.model_id, stop)?;
     match stop {
         StopReason::Failed => return Err(CliError::TurnFailed),
@@ -683,14 +686,14 @@ async fn handle_resume_subcommand(
         project_cfg,
     );
     if cli.print {
-        let prompt =
+        let blocks =
             resolve_headless_prompt(initial_prompt.as_slice(), &resumed_cfg.workspace_root)?;
         return execute_headless_turn(
             cli,
             &resumed_cfg,
             Some(target_id),
             fork_id,
-            &prompt,
+            blocks,
             false,
             &wiring_opts,
         )
@@ -789,9 +792,9 @@ fn make_wiring_options(
 fn resolve_headless_prompt(
     args: &[String],
     workspace: &std::path::Path,
-) -> Result<String, CliError> {
-    // 只解析用户明确传入的 @path，管道、Git diff 和其他生成内容均按原文处理。
-    let arg_prompt = expand_at_mentions(&args.join(" "), workspace).final_prompt;
+) -> Result<Vec<ContentBlock>, CliError> {
+    // 只解析用户明确传入的 @path（含图片/PDF/Notebook 多模态附件），管道和生成内容按原文处理。
+    let expanded = expand_at_mentions(&args.join(" "), workspace);
     let piped = if io::stdin().is_terminal() {
         None
     } else {
@@ -801,14 +804,31 @@ fn resolve_headless_prompt(
         (!trimmed.is_empty()).then_some(trimmed)
     };
 
-    match (piped, !arg_prompt.trim().is_empty()) {
-        (Some(stdin_text), true) => Ok(format!("{arg_prompt}\n\n{stdin_text}")),
-        (Some(stdin_text), false) => Ok(stdin_text),
-        (None, true) => Ok(arg_prompt),
-        (None, false) => Err(CliError::Parse(
-            "no prompt provided (pass prompt arguments or pipe stdin)".to_owned(),
-        )),
+    let has_text = !expanded.final_prompt.trim().is_empty();
+    let has_media = !expanded.media_blocks.is_empty();
+    let mut blocks = Vec::new();
+    match (piped, has_text) {
+        (Some(stdin_text), true) => {
+            blocks.push(ContentBlock::text(format!(
+                "{}\n\n{stdin_text}",
+                expanded.final_prompt
+            )));
+        }
+        (Some(stdin_text), false) => {
+            blocks.push(ContentBlock::text(stdin_text));
+        }
+        (None, true) => {
+            blocks.push(ContentBlock::text(expanded.final_prompt));
+        }
+        (None, false) if has_media => {}
+        (None, false) => {
+            return Err(CliError::Parse(
+                "no prompt provided (pass prompt arguments or pipe stdin)".to_owned(),
+            ));
+        }
     }
+    blocks.extend(expanded.media_blocks);
+    Ok(blocks)
 }
 
 async fn resolve_with_gateway(

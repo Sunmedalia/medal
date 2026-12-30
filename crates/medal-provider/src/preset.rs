@@ -16,9 +16,14 @@ use medal_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::anthropic::{AnthropicConfig, AnthropicProvider};
+use crate::azure::{AzureOpenAiConfig, AzureOpenAiProvider};
+use crate::bedrock::{BedrockConfig, BedrockProvider};
 use crate::catalog::{ProviderBuildOptions, uses_openai_modern_chat_dialect};
+use crate::gemini::{DEFAULT_GEMINI_BASE_URL, GeminiConfig, GeminiProvider};
+use crate::ollama::{DEFAULT_OLLAMA_BASE_URL, OllamaConfig, OllamaProvider};
 use crate::openai::{MaxTokensField, OpenAiConfig, OpenAiProvider, SystemRole};
 use crate::openai_responses::{OpenAiResponsesConfig, OpenAiResponsesProvider};
+use crate::vertex::{VertexConfig, VertexProvider};
 
 /// 底层承载模型的 LLM 线协议分类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -30,6 +35,16 @@ pub enum WireProtocol {
     OpenAiResponses,
     /// OpenAI Chat Completions 及兼容生态（`/v1/chat/completions`）。
     OpenAiChat,
+    /// 原生 Google Gemini API（`streamGenerateContent?alt=sse`，支持 `thoughtSignature` 与缓存）。
+    GoogleGemini,
+    /// 原生 AWS Bedrock Converse Stream API（AWS SigV4 签名 + 二进制 EventStream）。
+    AwsBedrock,
+    /// 原生 Google Cloud Vertex AI（Google ADC 短期令牌 + Gemini / Claude on Vertex）。
+    GoogleVertex,
+    /// 原生 Azure OpenAI Service（Deployment 路由 + `api-key` / Entra ID）。
+    AzureOpenAi,
+    /// 原生 Ollama API（`/api/chat` NDJSON + `options.num_ctx` + `/api/show` 自动探测窗口）。
+    OllamaNative,
 }
 
 /// 将模型 ID、线协议、能力画像、成本敏感预算与默认思考配置捆绑的声明式预设。
@@ -154,6 +169,7 @@ pub fn build_provider_from_preset(
 }
 
 /// 同 [`build_provider_from_preset`]，支持传入 [`ProviderBuildOptions`] 复用共享连接池与企业网络配置。
+#[allow(clippy::too_many_lines)]
 pub fn build_provider_from_preset_with_options(
     preset: &ModelPreset,
     api_key: Option<String>,
@@ -232,7 +248,66 @@ pub fn build_provider_from_preset_with_options(
             };
             Ok(Arc::new(provider))
         }
+        WireProtocol::GoogleGemini => {
+            let key =
+                api_key
+                    .filter(|k| !k.trim().is_empty())
+                    .ok_or_else(|| CoreError::Config {
+                        message: format!("preset '{}' requires a Gemini API key", preset.id),
+                    })?;
+            let mut cfg = GeminiConfig::new(key).with_base_url(base_url);
+            cfg.capabilities = preset.capabilities.clone();
+            Ok(Arc::new(GeminiProvider::new(cfg)?))
+        }
+        WireProtocol::AwsBedrock => {
+            let region = std::env::var("AWS_REGION")
+                .or_else(|_| std::env::var("AWS_DEFAULT_REGION"))
+                .unwrap_or_else(|_| "us-east-1".to_owned());
+            let mut cfg = BedrockConfig::from_env(region);
+            if !base_url.trim().is_empty() && base_url != preset.default_base_url {
+                cfg = cfg.with_endpoint(base_url);
+            }
+            cfg.capabilities = preset.capabilities.clone();
+            Ok(Arc::new(BedrockProvider::new(cfg)?))
+        }
+        WireProtocol::GoogleVertex => {
+            let project = std::env::var("GOOGLE_CLOUD_PROJECT")
+                .or_else(|_| std::env::var("VERTEX_PROJECT_ID"))
+                .unwrap_or_default();
+            let location = std::env::var("GOOGLE_CLOUD_LOCATION")
+                .or_else(|_| std::env::var("VERTEX_LOCATION"))
+                .unwrap_or_else(|_| "us-central1".to_owned());
+            let mut cfg = VertexConfig::new(project, location);
+            cfg.capabilities = preset.capabilities.clone();
+            Ok(Arc::new(VertexProvider::new(cfg)?))
+        }
+        WireProtocol::AzureOpenAi => {
+            let key =
+                api_key
+                    .filter(|k| !k.trim().is_empty())
+                    .ok_or_else(|| CoreError::Config {
+                        message: format!("preset '{}' requires an Azure OpenAI API key", preset.id),
+                    })?;
+            let mut cfg = AzureOpenAiConfig::with_api_key(base_url, key);
+            cfg.capabilities = preset.capabilities.clone();
+            Ok(Arc::new(AzureOpenAiProvider::new(cfg)?))
+        }
+        WireProtocol::OllamaNative => {
+            let target = if base_url.trim().is_empty() {
+                DEFAULT_OLLAMA_BASE_URL.to_owned()
+            } else {
+                base_url
+            };
+            let mut cfg = OllamaConfig::default().with_base_url(target);
+            cfg.capabilities = preset.capabilities.clone();
+            Ok(Arc::new(OllamaProvider::new(cfg)?))
+        }
     }
+}
+
+#[allow(dead_code)]
+fn _keep_gemini_const_used() -> &'static str {
+    DEFAULT_GEMINI_BASE_URL
 }
 
 #[cfg(test)]

@@ -25,6 +25,7 @@ pub mod error;
 pub mod pipeline;
 pub mod policy;
 pub mod ports;
+pub(crate) mod retry;
 pub mod runtime;
 pub mod scheduler;
 pub mod state;
@@ -48,10 +49,10 @@ pub use policy::{
 pub use ports::{
     BoxStream, CacheTtl, CommandOutput, CommandSpec, CompactionCachePrefix, CompactionRequest,
     CompactionResult, CompactionStrategy, ExecutionSandbox, Hook, ModelProvider, ModelRequest,
-    ModelStreamEvent, PathAccess, PostToolHookAction, ProgressSender, ProviderCapabilities,
-    ReasoningEffort, SessionStore, ThinkingConfig, ThinkingDisplay, ThinkingMode, Tool,
-    ToolContext, ToolHookAction, ToolHookContext, ToolOutput, ToolProvider, TurnHookAction,
-    UserQuestionBroker, UserQuestionHandle,
+    ModelStreamEvent, PathAccess, PostToolHookAction, ProcessIoOptions, ProgressSender,
+    ProviderCapabilities, ReasoningEffort, SessionStore, ThinkingConfig, ThinkingDisplay,
+    ThinkingMode, Tool, ToolContext, ToolHookAction, ToolHookContext, ToolOutput, ToolProvider,
+    TurnHookAction, UserQuestionBroker, UserQuestionHandle,
 };
 pub use runtime::{
     AgentRuntime, ModelSwitchSpec, RuntimeConfig, RuntimeDeps, RuntimeReconfigSpec, SessionHandle,

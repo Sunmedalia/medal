@@ -245,6 +245,7 @@ pub fn build_sandbox_with_spill(
             read_only_workspace: cfg.read_only,
             resource_limits: ResourceLimits::default(),
             env_policy,
+            allowed_domains: cfg.sandbox_prefs.allowed_domains.clone(),
         };
         Ok(default_sandbox_for_platform_with_options(
             &cfg.workspace_root,

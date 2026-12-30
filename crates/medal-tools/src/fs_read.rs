@@ -68,7 +68,7 @@ impl TypedTool for ReadFileTool {
     }
 
     fn description(&self) -> &'static str {
-        "Read UTF-8 text file contents with 1-based line numbers (default up to 250 lines / 28 KiB per call). Supports line ranges, truncates overly long single lines, and rejects binary files, directories, or non-regular files."
+        "Read UTF-8 text files with 1-based line numbers (default up to 250 lines / 28 KiB per call), or inspect images (PNG/JPEG/GIF/WebP), PDF documents, and Jupyter notebooks (.ipynb). Supports line ranges, truncates overly long single lines, and rejects unsupported binary files, directories (use list_dir), or non-regular files."
     }
 
     fn concurrency(&self) -> ConcurrencySafety {
@@ -104,6 +104,25 @@ impl TypedTool for ReadFileTool {
             open_regular_file(Arc::clone(&ctx.sandbox), args.path.clone()).await?;
 
         let tokio_file = tokio::fs::File::from_std(std_file);
+
+        // 多模态格式（图片 / PDF / .ipynb）复用已打开普通文件 FD 走结构化多模态通道（无二次 open TOCTOU）
+        if args.start_line.is_none()
+            && args.end_line.is_none()
+            && let Some(kind) = crate::multimodal::classify_multimodal_path(&safe_path)
+        {
+            let (mm_output, raw_bytes) = crate::multimodal::read_multimodal_from_file(
+                kind,
+                tokio_file,
+                &args.path,
+                meta.len(),
+            )
+            .await?;
+            if let Some(tracker) = &self.tracker {
+                tracker.record_with_content(&safe_path, &meta, &raw_bytes);
+            }
+            return Ok(mm_output);
+        }
+
         let scanned = stream_read_lines(
             tokio_file,
             meta.len(),

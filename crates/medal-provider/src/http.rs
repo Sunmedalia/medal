@@ -8,15 +8,21 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::Bytes;
 use futures::{Stream, StreamExt, stream};
 use medal_core::{BoxStream, CoreError, ModelStreamEvent, ProviderError};
-use medal_protocol::{ContentBlock, ToolOutputBlock};
+use medal_protocol::{ContentBlock, MediaSource, ToolOutputBlock};
 use reqwest::StatusCode;
 use reqwest::header::HeaderMap;
+use ring::digest::{SHA256, digest};
 use serde_json::{Value, json};
 
 use crate::sse::{DEFAULT_MAX_SSE_BUFFER_BYTES, SseDecoder, SseFrame};
+
+/// 允许从本地外置 `BlobRef` 加载的最大媒体字节数（20 MiB）。
+const MAX_MEDIA_BLOB_BYTES: u64 = 20 * 1024 * 1024;
 
 /// 默认 HTTP 建立连接超时。
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -879,6 +885,67 @@ pub(crate) fn looks_like_context_overflow(body: &str) -> bool {
         || lower.contains("exceeds the maximum")
 }
 
+/// 将 [`MediaSource`] 解析为标准 Base64 编码字符串（支持内联 Base64 与经 SHA-256 完整性校验的本地 `BlobRef`）。
+///
+/// # 安全防线
+/// 读取 `BlobRef.path` 前强制校验：
+/// 1. `blob_id` 必须是 64 位小写十六进制 SHA-256 摘要；
+/// 2. 目标文件名必须以 `blob_id` 开头、为常规文件且大小不超过 20 MiB；
+/// 3. 读取后重新计算 SHA-256 并与 `blob_id` 精确比对，彻底杜绝篡改 JSONL 路径窃取宿主任意文件。
+pub(crate) fn resolve_media_to_base64(source: &MediaSource) -> Option<String> {
+    match source {
+        MediaSource::Base64 { data } => Some(data.clone()),
+        MediaSource::BlobRef {
+            blob_id,
+            path: Some(path),
+            ..
+        } => {
+            if blob_id.len() != 64
+                || !blob_id
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            {
+                return None;
+            }
+            let p = std::path::Path::new(path);
+            let file_name = p.file_name().and_then(|n| n.to_str())?;
+            if !file_name.starts_with(blob_id.as_str()) {
+                return None;
+            }
+            let meta = std::fs::metadata(p).ok()?;
+            if !meta.is_file() || meta.len() > MAX_MEDIA_BLOB_BYTES {
+                return None;
+            }
+            let bytes = std::fs::read(p).ok()?;
+            let actual = sha256_hex(&bytes);
+            if actual != *blob_id {
+                return None;
+            }
+            Some(BASE64.encode(bytes))
+        }
+        _ => None,
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let d = digest(&SHA256, bytes);
+    let mut out = String::with_capacity(d.as_ref().len() * 2);
+    for b in d.as_ref() {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// 将 [`MediaSource`] 解析为 `data:<media_type>;base64,<data>` 或远端 URL（适用于 OpenAI 视觉接口）。
+pub(crate) fn resolve_media_to_data_url(media_type: &str, source: &MediaSource) -> Option<String> {
+    match source {
+        MediaSource::Url { url } => Some(url.clone()),
+        other => {
+            resolve_media_to_base64(other).map(|b64| format!("data:{media_type};base64,{b64}"))
+        }
+    }
+}
+
 /// 将 `ToolOutputBlock` 列表拼接为发往厂商的纯文本表示。
 pub(crate) fn render_tool_output_text(blocks: &[ToolOutputBlock]) -> String {
     let mut out = String::new();
@@ -889,6 +956,40 @@ pub(crate) fn render_tool_output_text(blocks: &[ToolOutputBlock]) -> String {
                     out.push('\n');
                 }
                 out.push_str(text);
+            }
+            ToolOutputBlock::Image {
+                media_type,
+                source,
+                alt_text,
+            } => {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                let kb = source.approx_byte_len().div_ceil(1024);
+                if let Some(alt) = alt_text {
+                    let _ = write!(out, "[image attached: {alt} ({media_type}, ~{kb} KiB)]");
+                } else {
+                    let _ = write!(out, "[image attached: {media_type}, ~{kb} KiB]");
+                }
+            }
+            ToolOutputBlock::Resource {
+                uri,
+                media_type,
+                title,
+                text,
+                ..
+            } => {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                let label = title.as_deref().unwrap_or(uri.as_str());
+                let _ = write!(out, "[resource: {label} ({media_type})]");
+                if let Some(body) = text
+                    && !body.trim().is_empty()
+                {
+                    out.push('\n');
+                    out.push_str(body);
+                }
             }
             ToolOutputBlock::TruncatedNotice {
                 original_bytes,
@@ -1609,5 +1710,47 @@ mod tests {
             mapped_conn.to_string().contains("?<redacted>"),
             "expected redacted query marker: {mapped_conn}"
         );
+    }
+
+    #[test]
+    fn resolve_media_to_base64_verifies_blob_digest_and_blocks_arbitrary_paths() {
+        let dir = std::env::temp_dir().join(format!(
+            "medal-provider-blob-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let payload = b"\x89PNG\r\n\x1a\nvalid-media";
+        let digest_hex = sha256_hex(payload);
+        let blob_path = dir.join(format!("{digest_hex}.png"));
+        std::fs::write(&blob_path, payload).unwrap();
+
+        let valid = MediaSource::BlobRef {
+            blob_id: digest_hex.clone(),
+            byte_len: payload.len(),
+            path: Some(blob_path.display().to_string()),
+        };
+        assert_eq!(
+            resolve_media_to_base64(&valid),
+            Some(BASE64.encode(payload))
+        );
+
+        // 篡改内容后摘要不匹配，必须拒绝
+        std::fs::write(&blob_path, b"tampered-content").unwrap();
+        assert_eq!(resolve_media_to_base64(&valid), None);
+
+        // 指向非内容寻址的任意宿主机文件（如 secret.txt）必须拒绝
+        let secret = dir.join("secret.txt");
+        std::fs::write(&secret, payload).unwrap();
+        let forged = MediaSource::BlobRef {
+            blob_id: digest_hex,
+            byte_len: payload.len(),
+            path: Some(secret.display().to_string()),
+        };
+        assert_eq!(resolve_media_to_base64(&forged), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

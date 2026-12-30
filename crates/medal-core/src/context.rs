@@ -180,6 +180,23 @@ impl HeuristicTokenEstimator {
     fn estimate_block(self, block: &ContentBlock) -> u64 {
         match block {
             ContentBlock::Text { text } => self.estimate_text(text),
+            ContentBlock::Image { source, detail, .. } => {
+                estimate_image_tokens(source.approx_byte_len(), detail.as_deref())
+            }
+            ContentBlock::Document {
+                source,
+                title,
+                extracted_text,
+                ..
+            } => {
+                let title_tokens = title.as_deref().map_or(0, |t| self.estimate_text(t));
+                let body_tokens = if let Some(text) = extracted_text {
+                    self.estimate_text(text)
+                } else {
+                    ((source.approx_byte_len() as u64) / 6).clamp(256, 32_768)
+                };
+                body_tokens.saturating_add(title_tokens).saturating_add(16)
+            }
             ContentBlock::Thinking {
                 text, signature, ..
             } => {
@@ -202,6 +219,38 @@ impl HeuristicTokenEstimator {
                         ToolOutputBlock::Text { text } => {
                             sum = sum.saturating_add(self.estimate_text(text));
                         }
+                        ToolOutputBlock::Image {
+                            source, alt_text, ..
+                        } => {
+                            let alt = alt_text.as_deref().map_or(0, |t| self.estimate_text(t));
+                            sum = sum
+                                .saturating_add(estimate_image_tokens(
+                                    source.approx_byte_len(),
+                                    None,
+                                ))
+                                .saturating_add(alt);
+                        }
+                        ToolOutputBlock::Resource {
+                            uri,
+                            title,
+                            text,
+                            source,
+                            ..
+                        } => {
+                            let meta_tokens = self.estimate_text(uri).saturating_add(
+                                title.as_deref().map_or(0, |t| self.estimate_text(t)),
+                            );
+                            let payload_tokens = if let Some(t) = text {
+                                self.estimate_text(t)
+                            } else if let Some(src) = source {
+                                ((src.approx_byte_len() as u64) / 6).clamp(256, 32_768)
+                            } else {
+                                16
+                            };
+                            sum = sum
+                                .saturating_add(meta_tokens)
+                                .saturating_add(payload_tokens);
+                        }
                         ToolOutputBlock::TruncatedNotice { spill_path, .. } => {
                             let path_tokens =
                                 spill_path.as_deref().map_or(0, |p| self.estimate_text(p));
@@ -215,6 +264,17 @@ impl HeuristicTokenEstimator {
             _ => 0,
         }
     }
+}
+
+/// 按多模态视觉模型常见计费粒度估算单张图片的上下文 Token 占用。
+fn estimate_image_tokens(approx_bytes: usize, detail: Option<&str>) -> u64 {
+    if let Some(d) = detail
+        && d.eq_ignore_ascii_case("low")
+    {
+        return 256;
+    }
+    let scaled = (approx_bytes as u64) / 256;
+    scaled.clamp(1_024, 4_096)
 }
 
 /// 标记本次上下文 Token 估算的数据来源。
@@ -588,7 +648,7 @@ pub(crate) fn plan_micro_compaction(
                     is_error,
                 } = block
                 {
-                    let raw_bytes = tool_output_text_bytes(content);
+                    let raw_bytes = tool_output_payload_bytes(content);
                     if raw_bytes > MICRO_COMPACT_MIN_BYTES {
                         let stub = build_pruned_stub(
                             tool_use_id,
@@ -835,16 +895,7 @@ fn record_tool_call_hints(blocks: &[ContentBlock], hints: &mut HashMap<ToolCallI
                 .or_else(|| input.get("base_dir"))
                 .or_else(|| input.get("prompt"))
                 .and_then(serde_json::Value::as_str)
-                .map(|s| {
-                    let compact: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
-                    let mut chars = compact.chars();
-                    let head: String = chars.by_ref().take(60).collect();
-                    if chars.next().is_some() {
-                        format!("{head}...")
-                    } else {
-                        head
-                    }
-                });
+                .map(|s| medal_protocol::collapse_whitespace_preview(s, 60));
             let label = match arg_hint {
                 Some(arg) if !arg.is_empty() => format!("{name}({arg})"),
                 _ => name.clone(),
@@ -854,11 +905,18 @@ fn record_tool_call_hints(blocks: &[ContentBlock], hints: &mut HashMap<ToolCallI
     }
 }
 
-fn tool_output_text_bytes(blocks: &[ToolOutputBlock]) -> usize {
+fn tool_output_payload_bytes(blocks: &[ToolOutputBlock]) -> usize {
     blocks
         .iter()
         .map(|b| match b {
             ToolOutputBlock::Text { text } => text.len(),
+            ToolOutputBlock::Image { source, .. } => source.approx_byte_len(),
+            ToolOutputBlock::Resource { text, source, .. } => {
+                text.as_deref().map_or(0, str::len)
+                    + source
+                        .as_ref()
+                        .map_or(0, medal_protocol::MediaSource::approx_byte_len)
+            }
             _ => 0,
         })
         .sum()
@@ -905,7 +963,7 @@ fn prune_tool_result_blocks(
                 content,
                 is_error,
             } => {
-                let raw_bytes = tool_output_text_bytes(content);
+                let raw_bytes = tool_output_payload_bytes(content);
                 if raw_bytes > MICRO_COMPACT_MIN_BYTES {
                     let stub = build_pruned_stub(tool_use_id, content, *is_error, raw_bytes, hints);
                     ContentBlock::tool_result_text(tool_use_id.clone(), stub, *is_error)
@@ -1804,6 +1862,34 @@ mod tests {
             "stale pre-compaction usage must not inflate post-compaction estimate, got {}",
             projected.estimated_tokens
         );
+    }
+
+    #[test]
+    fn micro_compaction_prunes_oversized_multimodal_image_tool_results() {
+        let call_id = ToolCallId::new("call_img").unwrap();
+        let big_b64 = "A".repeat(8_192);
+        let blocks = vec![ContentBlock::ToolResult {
+            tool_use_id: call_id.clone(),
+            content: vec![
+                ToolOutputBlock::text("screenshot.png"),
+                ToolOutputBlock::image_base64("image/png", big_b64, Some("screenshot.png".into())),
+            ],
+            is_error: false,
+        }];
+        let mut hints = HashMap::new();
+        hints.insert(call_id, "read_file(screenshot.png)".to_owned());
+        let pruned = prune_tool_result_blocks(&blocks, &hints);
+        let ContentBlock::ToolResult { content, .. } = &pruned[0] else {
+            panic!("expected ToolResult");
+        };
+        assert_eq!(content.len(), 1);
+        match &content[0] {
+            ToolOutputBlock::Text { text } => {
+                assert!(text.contains("Tool result cleared"), "{text}");
+                assert!(text.contains("read_file(screenshot.png)"), "{text}");
+            }
+            other => panic!("expected pruned text stub, got {other:?}"),
+        }
     }
 
     #[test]

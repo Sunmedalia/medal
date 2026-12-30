@@ -1,0 +1,464 @@
+//! Linux Landlock + Seccomp 降级沙箱（面向无 `CLONE_NEWUSER` 权限的 Docker / Kubernetes 容器）。
+//!
+//! # 设计定位
+//! 在许多 CI 与容器环境（Docker / K8s）中，内核禁用了非特权 User Namespace（`CLONE_NEWUSER`），
+//! 导致 Bubblewrap (`bwrap`) 无法运行。本模块提供不依赖 User Namespace 的 Linux 降级沙箱：
+//! 1. **能力探测**：通过 `/sys/kernel/security/lsm` 与 `/proc/self/status` 零 `unsafe` 探测
+//!    Landlock LSM 与 Seccomp 可用性；
+//! 2. **声明式 Landlock + Seccomp 策略**：显式声明只读根路径、工作区可写路径、受保护 `.git`
+//!    子路径、高危系统调用阻断列表（`ptrace` / `mount` / `bpf` / `kexec_load` 等）及
+//!    `PR_SET_NO_NEW_PRIVS`（通过 `setpriv --no-new-privs` 零 `unsafe` 施加）；
+//! 3. **可选受管辅助二进制**：若存在外部 Landlock/Seccomp 执行器（环境变量
+//!    `MEDAL_LANDLOCK_HELPER`），自动透传策略 JSON 施加内核级 Landlock 规则集。
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use medal_core::{
+    CommandOutput, CommandSpec, ExecutionSandbox, PathAccess, ProcessIoOptions, SandboxError,
+};
+use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
+
+use crate::env::{SandboxEnvPolicy, apply_env_policy_for_network, default_denied_read_paths};
+use crate::path_guard::WorkspacePathGuard;
+use crate::process::{
+    ResourceLimits, run_command, run_command_streaming, run_command_with_io, wrap_command_in_pty,
+};
+
+/// 可选外部 Landlock + Seccomp 辅助执行器路径环境变量。
+pub const LANDLOCK_HELPER_ENV: &str = "MEDAL_LANDLOCK_HELPER";
+
+/// 默认通过 Seccomp 阻断的高危内核提权/逃逸系统调用列表。
+pub const DEFAULT_BLOCKED_SECCOMP_SYSCALLS: &[&str] = &[
+    "ptrace",
+    "process_vm_readv",
+    "process_vm_writev",
+    "mount",
+    "umount2",
+    "pivot_root",
+    "chroot",
+    "kexec_load",
+    "kexec_file_load",
+    "bpf",
+    "userfaultfd",
+    "perf_event_open",
+    "init_module",
+    "finit_module",
+    "delete_module",
+    "keyctl",
+    "add_key",
+    "request_key",
+];
+
+/// Linux 内核 Landlock / Seccomp 运行环境探测结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LandlockProbe {
+    /// 内核是否已加载 `landlock` LSM。
+    pub landlock_enabled: bool,
+    /// 内核是否支持 Seccomp（`CONFIG_SECCOMP`）。
+    pub seccomp_supported: bool,
+    /// 是否检测到 `setpriv` 可用于施加 `no-new-privs`。
+    pub setpriv_available: bool,
+    /// 是否检测到用户配置的外部 Landlock 辅助执行器。
+    pub helper_binary: Option<PathBuf>,
+}
+
+impl LandlockProbe {
+    /// 是否具备启用 Landlock + Seccomp 降级沙箱的基本内核条件。
+    pub const fn is_usable(&self) -> bool {
+        self.landlock_enabled || self.seccomp_supported
+    }
+}
+
+/// 探测当前主机是否支持 Linux Landlock + Seccomp 降级沙箱（纯文件读取，零 `unsafe`）。
+pub fn probe_landlock_support() -> LandlockProbe {
+    #[cfg(target_os = "linux")]
+    {
+        let lsm = std::fs::read_to_string("/sys/kernel/security/lsm").unwrap_or_default();
+        let landlock_enabled = lsm.split(',').any(|s| s.trim() == "landlock");
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let seccomp_supported = status.lines().any(|l| l.starts_with("Seccomp:"));
+        let setpriv_available =
+            Path::new("/usr/bin/setpriv").is_file() || Path::new("/bin/setpriv").is_file();
+        let helper_binary = std::env::var_os(LANDLOCK_HELPER_ENV)
+            .map(PathBuf::from)
+            .filter(|p| p.is_file());
+        LandlockProbe {
+            landlock_enabled,
+            seccomp_supported,
+            setpriv_available,
+            helper_binary,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        LandlockProbe {
+            landlock_enabled: false,
+            seccomp_supported: false,
+            setpriv_available: false,
+            helper_binary: None,
+        }
+    }
+}
+
+/// Landlock + Seccomp 降级沙箱配置。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LandlockConfig {
+    /// 是否将工作区以只读模式保护（对应 `--sandbox read-only`，禁止一切工作区写入）。
+    pub read_only_workspace: bool,
+    /// 允许读取的额外只读根目录（如会话 `spill_dir`）。
+    pub extra_read_only_paths: Vec<PathBuf>,
+    /// 除工作区与 `/tmp` 外允许写入的目录。
+    pub extra_writable_paths: Vec<PathBuf>,
+    /// 工作区内保持只读的受保护子路径（默认 `[".git"]`）。
+    pub protected_read_only_subpaths: Vec<PathBuf>,
+    /// 拒读的宿主机敏感路径。
+    pub denied_read_paths: Vec<PathBuf>,
+    /// Seccomp 阻断系统调用列表。
+    pub blocked_syscalls: Vec<String>,
+    /// 可选外部 Landlock 辅助执行器路径。
+    pub helper_binary: Option<PathBuf>,
+    /// 是否使用 `setpriv --no-new-privs` 禁止子进程通过 setuid/capabilities 提权。
+    pub enforce_no_new_privs: bool,
+    /// 子进程环境变量脱敏策略。
+    pub env_policy: SandboxEnvPolicy,
+    /// 子进程资源限额配置（Unix 上通过零 `unsafe` 的 POSIX `ulimit` 包装施加）。
+    pub resource_limits: ResourceLimits,
+}
+
+impl Default for LandlockConfig {
+    fn default() -> Self {
+        Self {
+            read_only_workspace: false,
+            extra_read_only_paths: Vec::new(),
+            extra_writable_paths: Vec::new(),
+            protected_read_only_subpaths: vec![PathBuf::from(".git")],
+            denied_read_paths: Vec::new(),
+            blocked_syscalls: DEFAULT_BLOCKED_SECCOMP_SYSCALLS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            helper_binary: std::env::var_os(LANDLOCK_HELPER_ENV)
+                .map(PathBuf::from)
+                .filter(|p| p.is_file()),
+            enforce_no_new_privs: true,
+            env_policy: SandboxEnvPolicy::default(),
+            resource_limits: ResourceLimits::default(),
+        }
+    }
+}
+
+/// 面向无 `CLONE_NEWUSER` 容器环境的 Linux Landlock + Seccomp 降级 [`ExecutionSandbox`]。
+#[derive(Debug, Clone)]
+pub struct LandlockSandbox {
+    guard: WorkspacePathGuard,
+    config: LandlockConfig,
+}
+
+impl LandlockSandbox {
+    /// 创建绑定到指定工作区根目录的 [`LandlockSandbox`]。
+    pub fn new(workspace_root: &Path, mut config: LandlockConfig) -> Result<Self, SandboxError> {
+        let guard = WorkspacePathGuard::new(workspace_root)?
+            .with_read_only_roots(config.extra_read_only_paths.clone());
+        if config.denied_read_paths.is_empty() {
+            config.denied_read_paths = default_denied_read_paths(guard.canonical_root());
+        }
+        Ok(Self { guard, config })
+    }
+
+    /// 导出结构化 Landlock + Seccomp 策略描述（便于审计日志、诊断与辅助执行器消费）。
+    pub fn build_policy_descriptor(&self, allow_network: bool) -> BTreeMap<String, Vec<String>> {
+        let mut map = BTreeMap::new();
+        let writable_paths = if self.config.read_only_workspace {
+            Vec::new()
+        } else {
+            let mut rw = vec![
+                self.guard.canonical_root().display().to_string(),
+                "/tmp".to_owned(),
+            ];
+            for p in &self.config.extra_writable_paths {
+                rw.push(p.display().to_string());
+            }
+            rw
+        };
+        let mut read_only_paths: Vec<String> = self
+            .config
+            .extra_read_only_paths
+            .iter()
+            .chain(self.config.protected_read_only_subpaths.iter())
+            .map(|p| {
+                if p.is_absolute() {
+                    p.display().to_string()
+                } else {
+                    self.guard.canonical_root().join(p).display().to_string()
+                }
+            })
+            .collect();
+        if self.config.read_only_workspace {
+            let ws = self.guard.canonical_root().display().to_string();
+            if !read_only_paths.contains(&ws) {
+                read_only_paths.push(ws);
+            }
+        }
+        let denied: Vec<String> = self
+            .config
+            .denied_read_paths
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+
+        map.insert("rw_paths".to_owned(), writable_paths);
+        map.insert("ro_paths".to_owned(), read_only_paths);
+        map.insert("denied_read_paths".to_owned(), denied);
+        map.insert(
+            "blocked_syscalls".to_owned(),
+            self.config.blocked_syscalls.clone(),
+        );
+        map.insert("allow_network".to_owned(), vec![allow_network.to_string()]);
+        map
+    }
+
+    /// 将策略描述序列化为紧凑 JSON 字符串（供外部 `MEDAL_LANDLOCK_HELPER` 消费）。
+    pub fn policy_descriptor_json(&self, allow_network: bool) -> String {
+        let desc = self.build_policy_descriptor(allow_network);
+        let mut out = String::from("{");
+        for (i, (k, vals)) in desc.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            push_json_string(&mut out, k);
+            out.push_str(":[");
+            for (j, v) in vals.iter().enumerate() {
+                if j > 0 {
+                    out.push(',');
+                }
+                push_json_string(&mut out, v);
+            }
+            out.push(']');
+        }
+        out.push('}');
+        out
+    }
+
+    fn build_command(&self, spec: &CommandSpec) -> Result<Command, SandboxError> {
+        let safe_cwd = self.guard.validate(&spec.cwd, PathAccess::Read)?;
+        let (program, args) = self
+            .config
+            .resource_limits
+            .wrap_command(&spec.program, &spec.args);
+        let mut cmd = if let Some(helper) = &self.config.helper_binary {
+            let mut c = Command::new(helper);
+            c.arg("--workspace")
+                .arg(self.guard.canonical_root())
+                .arg("--policy-json")
+                .arg(self.policy_descriptor_json(spec.allow_network))
+                .arg("--");
+            c.arg(&program).args(&args);
+            c
+        } else if self.config.enforce_no_new_privs && Path::new("/usr/bin/setpriv").is_file() {
+            let mut c = Command::new("/usr/bin/setpriv");
+            c.arg("--no-new-privs").arg("--").arg(&program).args(&args);
+            c
+        } else {
+            let mut c = Command::new(&program);
+            c.args(&args);
+            c
+        };
+
+        cmd.current_dir(safe_cwd);
+        apply_env_policy_for_network(
+            &mut cmd,
+            &self.config.env_policy,
+            &spec.env,
+            spec.allow_network,
+        );
+        Ok(cmd)
+    }
+}
+
+#[async_trait]
+impl ExecutionSandbox for LandlockSandbox {
+    fn validate_path(&self, path: &Path, access: PathAccess) -> Result<PathBuf, SandboxError> {
+        if self.config.read_only_workspace && access == PathAccess::Write {
+            return Err(SandboxError::ExecutionFailed {
+                message: "sandbox is configured in read-only workspace mode".to_owned(),
+            });
+        }
+        let resolved = self.guard.validate(path, access)?;
+        if access == PathAccess::Write {
+            for rel in &self.config.protected_read_only_subpaths {
+                let protected = if rel.is_absolute() {
+                    rel.clone()
+                } else {
+                    self.guard.canonical_root().join(rel)
+                };
+                if resolved == protected || resolved.starts_with(&protected) {
+                    return Err(SandboxError::PathOutsideWorkspace {
+                        path: path.to_path_buf(),
+                        workspace_root: self.guard.canonical_root().to_path_buf(),
+                    });
+                }
+            }
+        }
+        Ok(resolved)
+    }
+
+    fn open_file_read(&self, path: &Path) -> Result<(PathBuf, std::fs::File), SandboxError> {
+        self.guard.open_file_read(path)
+    }
+
+    fn write_file_atomic(&self, path: &Path, data: &[u8]) -> Result<PathBuf, SandboxError> {
+        let _ = self.validate_path(path, PathAccess::Write)?;
+        self.guard.write_file_atomic(path, data)
+    }
+
+    async fn exec(
+        &self,
+        spec: CommandSpec,
+        cancel: CancellationToken,
+    ) -> Result<CommandOutput, SandboxError> {
+        let cmd = self.build_command(&spec)?;
+        run_command(cmd, spec.timeout, cancel).await
+    }
+
+    async fn exec_streaming(
+        &self,
+        spec: CommandSpec,
+        cancel: CancellationToken,
+        on_chunk: Arc<dyn Fn(bool, &str) + Send + Sync>,
+    ) -> Result<CommandOutput, SandboxError> {
+        let cmd = self.build_command(&spec)?;
+        run_command_streaming(cmd, spec.timeout, cancel, Some(on_chunk)).await
+    }
+
+    async fn exec_with_io(
+        &self,
+        mut spec: CommandSpec,
+        io: ProcessIoOptions,
+        cancel: CancellationToken,
+        on_chunk: Option<Arc<dyn Fn(bool, &str) + Send + Sync>>,
+    ) -> Result<CommandOutput, SandboxError> {
+        if io.use_pty
+            && let Some((pty_prog, pty_args)) = wrap_command_in_pty(&spec.program, &spec.args)
+        {
+            spec.program = pty_prog;
+            spec.args = pty_args;
+        }
+        let cmd = self.build_command(&spec)?;
+        run_command_with_io(cmd, io, spec.timeout, cancel, on_chunk).await
+    }
+}
+
+fn push_json_string(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn landlock_policy_descriptor_contains_workspace_and_seccomp_syscalls() {
+        let ws = tempfile::tempdir().unwrap();
+        let sb = LandlockSandbox::new(ws.path(), LandlockConfig::default()).unwrap();
+        let desc = sb.build_policy_descriptor(false);
+        assert!(desc["blocked_syscalls"].iter().any(|s| s == "ptrace"));
+        assert!(desc["blocked_syscalls"].iter().any(|s| s == "bpf"));
+        assert_eq!(desc["allow_network"], vec!["false"]);
+        assert!(
+            desc["ro_paths"]
+                .iter()
+                .any(|p| Path::new(p).file_name() == Some(std::ffi::OsStr::new(".git")))
+        );
+    }
+
+    #[tokio::test]
+    async fn landlock_sandbox_enforces_path_guard_and_executes_safely() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join(".git")).unwrap();
+        let sb = LandlockSandbox::new(ws.path(), LandlockConfig::default()).unwrap();
+        assert!(
+            sb.validate_path(Path::new("../escape.txt"), PathAccess::Read)
+                .is_err()
+        );
+        assert!(
+            sb.validate_path(Path::new(".git/config"), PathAccess::Read)
+                .is_ok()
+        );
+        assert!(
+            sb.validate_path(Path::new(".git/config"), PathAccess::Write)
+                .is_err()
+        );
+        assert!(sb.policy_descriptor_json(false).contains("\"ptrace\""));
+        let out = sb
+            .exec_with_io(
+                CommandSpec {
+                    program: "cat".to_owned(),
+                    args: Vec::new(),
+                    cwd: PathBuf::from("."),
+                    env: BTreeMap::new(),
+                    timeout: Duration::from_secs(5),
+                    allow_network: false,
+                },
+                ProcessIoOptions {
+                    stdin: Some(b"landlock_ok".to_vec()),
+                    use_pty: false,
+                },
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.exit_code, Some(0));
+        assert_eq!(out.stdout, "landlock_ok");
+
+        // FD 级安全读写与受保护子路径/只读工作区校验
+        sb.write_file_atomic(Path::new("ok.txt"), b"fd-data")
+            .unwrap();
+        let (_, mut file) = sb.open_file_read(Path::new("ok.txt")).unwrap();
+        let mut content = String::new();
+        std::io::Read::read_to_string(&mut file, &mut content).unwrap();
+        assert_eq!(content, "fd-data");
+        assert!(
+            sb.write_file_atomic(Path::new(".git/config"), b"no")
+                .is_err()
+        );
+
+        let ro_sb = LandlockSandbox::new(
+            ws.path(),
+            LandlockConfig {
+                read_only_workspace: true,
+                ..LandlockConfig::default()
+            },
+        )
+        .unwrap();
+        assert!(ro_sb.open_file_read(Path::new("ok.txt")).is_ok());
+        assert!(ro_sb.write_file_atomic(Path::new("ro.txt"), b"no").is_err());
+        assert!(
+            ro_sb
+                .validate_path(Path::new("ro.txt"), PathAccess::Write)
+                .is_err()
+        );
+        assert!(ro_sb.build_policy_descriptor(false)["rw_paths"].is_empty());
+    }
+}

@@ -227,6 +227,11 @@ impl ProviderFormState {
             WireProtocol::OpenAiChat,
             WireProtocol::OpenAiResponses,
             WireProtocol::AnthropicMessages,
+            WireProtocol::GoogleGemini,
+            WireProtocol::AwsBedrock,
+            WireProtocol::GoogleVertex,
+            WireProtocol::AzureOpenAi,
+            WireProtocol::OllamaNative,
         ];
         let pos = list.iter().position(|p| *p == self.protocol).unwrap_or(0);
         let next = if forward {
@@ -984,6 +989,11 @@ impl AuthOverlayState {
                     WireProtocol::OpenAiChat => "OpenAI Chat",
                     WireProtocol::OpenAiResponses => "OpenAI Responses",
                     WireProtocol::AnthropicMessages => "Anthropic",
+                    WireProtocol::GoogleGemini => "Google Gemini",
+                    WireProtocol::AwsBedrock => "AWS Bedrock",
+                    WireProtocol::GoogleVertex => "Vertex AI",
+                    WireProtocol::AzureOpenAi => "Azure OpenAI",
+                    WireProtocol::OllamaNative => "Ollama Native",
                 };
                 render_box_row(
                     row,

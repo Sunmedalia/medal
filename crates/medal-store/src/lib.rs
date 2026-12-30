@@ -6,6 +6,7 @@
 //!   `sync_data`/目录 `fsync` 刷盘、跨进程 OS 文件锁、sidecar 元数据索引缓存与崩溃截断/尾部 `\0` 块恢复；
 //! - [`MemorySessionStore`]：面向单元测试、子代理或无磁盘场景的纯内存存储。
 
+mod blob;
 mod index;
 mod jsonl;
 mod memory;
@@ -14,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 
 use medal_protocol::{ContentBlock, EntryId, EntryPayload, SessionEntry, SessionId, SessionMeta};
 
+pub use blob::{DEFAULT_BLOB_OFFLOAD_THRESHOLD_BYTES, FileBlobStore, MemoryBlobStore, sha256_hex};
 pub use jsonl::JsonlSessionStore;
 pub use memory::MemorySessionStore;
 
@@ -147,6 +149,8 @@ pub(crate) fn extract_title_from_blocks(blocks: &[ContentBlock]) -> Option<Strin
 
 #[cfg(test)]
 mod tests {
+    use medal_protocol::{ContentBlock, EntryPayload};
+
     use super::*;
 
     #[test]

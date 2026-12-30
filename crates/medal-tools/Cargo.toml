@@ -9,6 +9,7 @@ description = "Standard Coding Agent TypedTool toolpack (FS, Edit, Glob, Grep, S
 
 [dependencies]
 async-trait.workspace = true
+base64.workspace = true
 globset.workspace = true
 ignore.workspace = true
 medal-core.workspace = true

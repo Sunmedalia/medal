@@ -7,8 +7,8 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use medal_core::{CommandOutput, SandboxError};
-use tokio::io::{AsyncRead, AsyncReadExt};
+use medal_core::{CommandOutput, ProcessIoOptions, SandboxError};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio_util::sync::CancellationToken;
@@ -110,6 +110,7 @@ impl ResourceLimits {
 struct ProcessGroupGuard {
     #[cfg(unix)]
     pgid: Option<u32>,
+    stdin_abort: Option<AbortHandle>,
     stdout_abort: Option<AbortHandle>,
     stderr_abort: Option<AbortHandle>,
 }
@@ -117,12 +118,14 @@ struct ProcessGroupGuard {
 impl ProcessGroupGuard {
     fn new(
         #[cfg_attr(not(unix), allow(unused_variables))] pgid: Option<u32>,
+        stdin_abort: Option<AbortHandle>,
         stdout_abort: AbortHandle,
         stderr_abort: AbortHandle,
     ) -> Self {
         Self {
             #[cfg(unix)]
             pgid,
+            stdin_abort,
             stdout_abort: Some(stdout_abort),
             stderr_abort: Some(stderr_abort),
         }
@@ -137,6 +140,7 @@ impl ProcessGroupGuard {
 
     fn disarm_all(&mut self) {
         self.disarm_pgid();
+        self.stdin_abort = None;
         self.stdout_abort = None;
         self.stderr_abort = None;
     }
@@ -144,6 +148,9 @@ impl ProcessGroupGuard {
 
 impl Drop for ProcessGroupGuard {
     fn drop(&mut self) {
+        if let Some(handle) = self.stdin_abort.take() {
+            handle.abort();
+        }
         if let Some(handle) = self.stdout_abort.take() {
             handle.abort();
         }
@@ -173,7 +180,18 @@ pub(crate) async fn run_command(
 
 /// 同 [`run_command`]，额外支持通过 `on_chunk` 在子进程运行期间实时流式回传 `stdout`/`stderr`。
 pub(crate) async fn run_command_streaming(
+    cmd: Command,
+    timeout: Duration,
+    cancel: CancellationToken,
+    on_chunk: Option<OutputChunkCallback>,
+) -> Result<CommandOutput, SandboxError> {
+    run_command_with_io(cmd, ProcessIoOptions::default(), timeout, cancel, on_chunk).await
+}
+
+/// 执行受控子进程并支持可选 `stdin` 字节写入（写入后自动关闭发送 EOF）与 PTY 提示。
+pub async fn run_command_with_io(
     mut cmd: Command,
+    io: ProcessIoOptions,
     timeout: Duration,
     cancel: CancellationToken,
     on_chunk: Option<OutputChunkCallback>,
@@ -187,8 +205,13 @@ pub(crate) async fn run_command_streaming(
     #[cfg(unix)]
     cmd.process_group(0);
 
+    let has_stdin = io.stdin.is_some();
     cmd.kill_on_drop(true)
-        .stdin(Stdio::null())
+        .stdin(if has_stdin {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -197,6 +220,8 @@ pub(crate) async fn run_command_streaming(
     })?;
     let pgid = child.id();
 
+    let stdin_task = spawn_stdin_writer(io.stdin, child.stdin.take());
+
     let is_streaming = on_chunk.is_some();
     let mut stdout_reader = spawn_pipe_reader(child.stdout.take(), false, on_chunk.clone());
     let mut stderr_reader = spawn_pipe_reader(child.stderr.take(), true, on_chunk);
@@ -204,12 +229,16 @@ pub(crate) async fn run_command_streaming(
     // 声明在 `child` 之后，确保 Future 被 Drop 时先执行 ProcessGroupGuard::drop（在 child 回收前清理 -PGID）
     let mut guard = ProcessGroupGuard::new(
         pgid,
+        stdin_task.as_ref().map(JoinHandle::abort_handle),
         stdout_reader.task.abort_handle(),
         stderr_reader.task.abort_handle(),
     );
 
-    let outcome = tokio::select! {
+    tokio::select! {
         () = cancel.cancelled() => {
+            if let Some(task) = stdin_task {
+                task.abort();
+            }
             terminate_child_tree(&mut child, &mut guard, &mut stdout_reader, &mut stderr_reader, is_streaming).await;
             if is_streaming {
                 // 流式后台任务在 SIGTERM 退出前可能刷出最后一批日志，短暂排空后回传
@@ -223,6 +252,9 @@ pub(crate) async fn run_command_streaming(
             Err(SandboxError::Cancelled)
         }
         () = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+            if let Some(task) = stdin_task {
+                task.abort();
+            }
             terminate_child_tree(&mut child, &mut guard, &mut stdout_reader, &mut stderr_reader, true).await;
             let stdout = collect_reader_bounded(stdout_reader, Duration::from_millis(300)).await;
             let stderr = collect_reader_bounded(stderr_reader, Duration::from_millis(300)).await;
@@ -235,6 +267,9 @@ pub(crate) async fn run_command_streaming(
             })
         }
         wait_res = child.wait() => {
+            if let Some(task) = stdin_task {
+                task.abort();
+            }
             let status = wait_res.map_err(|err| SandboxError::ExecutionFailed {
                 message: format!("failed waiting for subprocess: {err}"),
             })?;
@@ -267,9 +302,18 @@ pub(crate) async fn run_command_streaming(
                 PipeDrainOutcome::Cancelled => Err(SandboxError::Cancelled),
             }
         }
-    };
+    }
+}
 
-    outcome
+fn spawn_stdin_writer(
+    stdin: Option<Vec<u8>>,
+    child_stdin: Option<tokio::process::ChildStdin>,
+) -> Option<JoinHandle<()>> {
+    let (payload, mut child_stdin) = (stdin?, child_stdin?);
+    Some(tokio::spawn(async move {
+        let _ = child_stdin.write_all(&payload).await;
+        let _ = child_stdin.shutdown().await;
+    }))
 }
 
 enum PipeDrainOutcome {
@@ -456,6 +500,46 @@ async fn terminate_child_tree(
     guard.disarm_pgid();
     let _ = child.kill().await;
     let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
+}
+
+/// 使用操作系统自带 `/usr/bin/script` 以零 `unsafe` 构造 PTY 包装命令，消除长编译输出的全缓冲延迟。
+pub fn wrap_command_in_pty(program: &str, args: &[String]) -> Option<(String, Vec<String>)> {
+    #[cfg(target_os = "macos")]
+    {
+        if !std::path::Path::new("/usr/bin/script").is_file() {
+            return None;
+        }
+        let mut out = vec!["-q".to_owned(), "/dev/null".to_owned(), program.to_owned()];
+        out.extend(args.iter().cloned());
+        Some(("/usr/bin/script".to_owned(), out))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let script_bin = if std::path::Path::new("/usr/bin/script").is_file() {
+            "/usr/bin/script"
+        } else {
+            return None;
+        };
+        let mut quoted = shell_single_quote(program);
+        for arg in args {
+            quoted.push(' ');
+            quoted.push_str(&shell_single_quote(arg));
+        }
+        Some((
+            script_bin.to_owned(),
+            vec!["-qefc".to_owned(), quoted, "/dev/null".to_owned()],
+        ))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (program, args);
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 // 每条管道分别限制原始字节数，超过上限仍持续排空，避免子进程阻塞。
@@ -689,6 +773,44 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn run_command_with_io_pipes_stdin_and_supports_pty_wrapping() {
+        let cmd = Command::new("/bin/cat");
+        let out = run_command_with_io(
+            cmd,
+            ProcessIoOptions {
+                stdin: Some(b"hello-via-stdin\n".to_vec()),
+                use_pty: false,
+            },
+            Duration::from_secs(5),
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.exit_code, Some(0));
+        assert_eq!(out.stdout, "hello-via-stdin\n");
+
+        if let Some((prog, args)) =
+            wrap_command_in_pty("/bin/sh", &["-c".to_owned(), "printf pty_ok".to_owned()])
+        {
+            let mut pty_cmd = Command::new(prog);
+            pty_cmd.args(args);
+            let pty_out = run_command_with_io(
+                pty_cmd,
+                ProcessIoOptions::default(),
+                Duration::from_secs(5),
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(pty_out.exit_code, Some(0));
+            assert!(pty_out.stdout.contains("pty_ok"), "{:?}", pty_out.stdout);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn background_grandchild_holding_stdout_does_not_hang_after_child_exit() {
         // 经典挂起绕过用例：直接子进程立即退出，但后台孙进程 `sleep 3600 &` 仍持有 stdout/stderr FD
         let start = Instant::now();
@@ -870,6 +992,7 @@ mod tests {
         // 传入一个假想 PID，验证管道自然关闭时绝不会触发信号发送路径
         let mut guard = ProcessGroupGuard::new(
             Some(999_999),
+            None,
             stdout_reader.task.abort_handle(),
             stderr_reader.task.abort_handle(),
         );

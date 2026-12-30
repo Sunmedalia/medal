@@ -255,43 +255,16 @@ impl SessionState {
         Ok(())
     }
 
-    /// 沿当前活跃分支重算 `model` / `title` / `thinking` / `todos`，避免废弃分叉分支污染活跃元数据。
+    /// 沿当前活跃分支重算 `model` / `title` / `thinking` / `todos`，委托协议层权威实现消除漂移。
     fn recompute_active_branch_metadata(&mut self) {
         let Ok(branch) = self.active_branch() else {
             return;
         };
-        let mut model = None;
-        let mut title = None;
-        let mut thinking = None;
-        let mut todos = Vec::new();
-        for entry in branch {
-            match &entry.payload {
-                EntryPayload::SessionCreated {
-                    model: root_model, ..
-                } => {
-                    model = Some(root_model.clone());
-                }
-                EntryPayload::ModelChanged { current, .. } => {
-                    model = Some(current.clone());
-                }
-                EntryPayload::SessionRenamed { title: next_title } => {
-                    title = Some(next_title.clone());
-                }
-                EntryPayload::ThinkingChanged {
-                    thinking: next_thinking,
-                } => {
-                    thinking = Some(next_thinking.clone());
-                }
-                EntryPayload::TodoListUpdated { items } => {
-                    todos.clone_from(items);
-                }
-                _ => {}
-            }
-        }
-        self.model = model;
-        self.title = title;
-        self.thinking = thinking;
-        self.todos = todos;
+        let meta = medal_protocol::derive_active_branch_meta(branch);
+        self.model = meta.model;
+        self.title = meta.title;
+        self.thinking = meta.thinking;
+        self.todos = meta.todos;
     }
 
     /// 沿 `head -> parent_id -> root` 回溯并反序，返回当前活跃分支从根到 `HEAD` 的正序路径。
@@ -366,22 +339,8 @@ impl SessionState {
 }
 
 fn summarize_user_blocks(blocks: &[ContentBlock], max_chars: usize) -> String {
-    for block in blocks {
-        if let ContentBlock::Text { text } = block {
-            let normalized: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            if normalized.is_empty() {
-                continue;
-            }
-            let mut chars = normalized.chars();
-            let prefix: String = chars.by_ref().take(max_chars).collect();
-            return if chars.next().is_some() {
-                format!("{prefix}...")
-            } else {
-                prefix
-            };
-        }
-    }
-    "(non-text message)".to_owned()
+    medal_protocol::first_text_preview(blocks, max_chars)
+        .unwrap_or_else(|| "(non-text message)".to_owned())
 }
 
 #[cfg(test)]

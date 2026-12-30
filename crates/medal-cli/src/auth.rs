@@ -1,10 +1,12 @@
-//! 独立凭据文件 `~/.medal/auth.json` 管理（类 `pi` 交互式密钥存储、`0600` 权限与日志脱敏）。
+//! 独立凭据文件 `~/.medal/auth.json` 管理（`flock` 并发读写锁、`0600` 权限、日志脱敏与可选系统 Keychain 集成）。
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::fs::OpenOptions;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
+use fd_lock::RwLock as FdRwLock;
 use medal_provider::WireProtocol;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
@@ -12,6 +14,7 @@ use tempfile::NamedTempFile;
 use crate::error::CliError;
 
 const AUTH_STORE_VERSION: u32 = 1;
+const DEFAULT_KEYCHAIN_SERVICE: &str = "medal-cli";
 
 /// 存储在 `~/.medal/auth.json` 中的提供商凭据结构。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,7 +63,7 @@ impl AuthStore {
             return Ok(new_key.to_owned());
         }
         if let Some(existing) = self.get(provider_id) {
-            if !existing.key().trim().is_empty()
+            if existing.has_secret()
                 && existing.base_url().map(normalize) != base_url.map(normalize)
             {
                 return Err(CliError::Config(
@@ -68,7 +71,7 @@ impl AuthStore {
                         .into(),
                 ));
             }
-            return Ok(existing.key().to_owned());
+            return existing.resolve_secret();
         }
         if is_custom && base_url.is_some() {
             return Ok(String::new());
@@ -106,27 +109,71 @@ pub enum StoredCredential {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         protocol: Option<WireProtocol>,
     },
+    /// 系统钥匙串（macOS Keychain / Linux Secret Service）凭据引用，`auth.json` 不落盘明文密钥。
+    Keychain {
+        /// Keychain 服务名（默认 `"medal-cli"`）。
+        service: String,
+        /// Keychain 账户键名（通常为提供商 ID）。
+        account: String,
+        /// 可选绑定的自定义网关 Base URL。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_url: Option<String>,
+        /// 可选绑定的线协议类型。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        protocol: Option<WireProtocol>,
+    },
 }
 
 impl StoredCredential {
-    /// 返回存储的 API Key 原文切片。
+    /// 返回存储的 API Key 原文切片（对 [`StoredCredential::Keychain`] 返回空串，需调用 [`Self::resolve_secret`]）。
     pub fn key(&self) -> &str {
         match self {
             Self::ApiKey { key, .. } => key,
+            Self::Keychain { .. } => "",
+        }
+    }
+
+    /// 是否配置了非空密钥（`ApiKey` 非空或 `Keychain` 引用条目）。
+    pub fn has_secret(&self) -> bool {
+        match self {
+            Self::ApiKey { key, .. } => !key.trim().is_empty(),
+            Self::Keychain {
+                service, account, ..
+            } => !service.trim().is_empty() && !account.trim().is_empty(),
+        }
+    }
+
+    /// 返回适合 UI 展示的脱敏凭据摘要（`ApiKey` 返回掩码，`Keychain` 返回 `keychain:<account>`）。
+    pub fn display_mask(&self) -> String {
+        match self {
+            Self::ApiKey { key, .. } => mask_api_key(key),
+            Self::Keychain { account, .. } => format!("keychain:{account}"),
+        }
+    }
+
+    /// 解析实际密钥值：对 `ApiKey` 直接返回原文，对 `Keychain` 按需向系统钥匙串查询。
+    pub fn resolve_secret(&self) -> Result<String, CliError> {
+        match self {
+            Self::ApiKey { key, .. } => Ok(key.clone()),
+            Self::Keychain {
+                service, account, ..
+            } => load_keychain_secret(service, account)?.ok_or_else(|| {
+                CliError::Config(format!("keychain entry '{service}/{account}' not found"))
+            }),
         }
     }
 
     /// 返回可选绑定的网关 Base URL。
     pub fn base_url(&self) -> Option<&str> {
         match self {
-            Self::ApiKey { base_url, .. } => base_url.as_deref(),
+            Self::ApiKey { base_url, .. } | Self::Keychain { base_url, .. } => base_url.as_deref(),
         }
     }
 
     /// 返回可选绑定的线协议。
     pub const fn protocol(&self) -> Option<WireProtocol> {
         match self {
-            Self::ApiKey { protocol, .. } => *protocol,
+            Self::ApiKey { protocol, .. } | Self::Keychain { protocol, .. } => *protocol,
         }
     }
 }
@@ -139,6 +186,18 @@ impl fmt::Debug for StoredCredential {
             } => f
                 .debug_struct("ApiKey")
                 .field("key", &"[REDACTED]")
+                .field("base_url", base_url)
+                .field("protocol", protocol)
+                .finish(),
+            Self::Keychain {
+                service,
+                account,
+                base_url,
+                protocol,
+            } => f
+                .debug_struct("Keychain")
+                .field("service", service)
+                .field("account", account)
                 .field("base_url", base_url)
                 .field("protocol", protocol)
                 .finish(),
@@ -189,12 +248,42 @@ pub fn mask_api_key(key: &str) -> String {
     format!("{prefix}…{suffix}")
 }
 
-/// 宽松加载 `auth.json`：不存在时返回空存储且无错，损坏或无法读取时返回空存储并附带诊断信息。
+fn auth_lock_path(auth_path: &Path) -> PathBuf {
+    let parent = auth_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    parent.join(".auth.json.lock")
+}
+
+fn open_auth_lock_file(auth_path: &Path) -> std::io::Result<FdRwLock<std::fs::File>> {
+    let lock_path = auth_lock_path(auth_path);
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(FdRwLock::new(file))
+}
+
+/// 宽松加载 `auth.json`（带跨进程共享 `flock` 读锁）：不存在时返回空存储且无错，损坏时返回诊断信息。
 pub fn load_auth_store_lenient(path: &Path) -> (AuthStore, Option<String>) {
     // HOME 缺失或为相对路径时，.medal 位于不受信任的当前目录。
     if !path.is_absolute() {
         return (AuthStore::default(), None);
     }
+    if !path.exists() {
+        return (AuthStore::default(), None);
+    }
+    let mut lock_holder = open_auth_lock_file(path).ok();
+    let _shared_guard = lock_holder.as_mut().and_then(|l| l.read().ok());
+
     let raw = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(err) if err.kind() == ErrorKind::NotFound => return (AuthStore::default(), None),
@@ -229,7 +318,7 @@ pub fn load_auth_store_lenient(path: &Path) -> (AuthStore, Option<String>) {
     }
 }
 
-/// 以原子临时文件与 Unix `0600` 权限将凭据存储写入磁盘。
+/// 以排他 `flock` 写锁、原子临时文件与 Unix `0600` 权限将凭据存储写入磁盘。
 pub fn save_auth_store(path: &Path, store: &AuthStore) -> Result<(), CliError> {
     if !path.is_absolute() {
         return Err(CliError::Config(
@@ -249,6 +338,9 @@ pub fn save_auth_store(path: &Path, store: &AuthStore) -> Result<(), CliError> {
         let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
     }
 
+    let mut lock_file = open_auth_lock_file(path)?;
+    let _write_guard = lock_file.write()?;
+
     let mut payload = serde_json::to_string_pretty(store)
         .map_err(|err| CliError::Parse(format!("failed to serialize auth store: {err}")))?;
     payload.push('\n');
@@ -263,6 +355,180 @@ pub fn save_auth_store(path: &Path, store: &AuthStore) -> Result<(), CliError> {
     tmp.as_file().sync_all()?;
     tmp.persist(path).map_err(|err| CliError::Io(err.error))?;
     Ok(())
+}
+
+/// 检测当前宿主平台是否具备可用的系统钥匙串后端（macOS Keychain 或 Linux `secret-tool`）。
+pub fn system_keychain_available() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        Path::new("/usr/bin/security").is_file()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("secret-tool")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        false
+    }
+}
+
+/// 将指定提供商密钥存入系统钥匙串（macOS Keychain / Linux Secret Service），返回可落盘的引用条目。
+pub fn store_keychain_credential(
+    provider_id: &str,
+    secret: &str,
+    base_url: Option<String>,
+    protocol: Option<WireProtocol>,
+) -> Result<StoredCredential, CliError> {
+    let account = normalize_provider_id(provider_id);
+    if account.is_empty() {
+        return Err(CliError::Parse("provider_id must not be empty".to_owned()));
+    }
+    store_keychain_secret(DEFAULT_KEYCHAIN_SERVICE, &account, secret)?;
+    Ok(StoredCredential::Keychain {
+        service: DEFAULT_KEYCHAIN_SERVICE.to_owned(),
+        account,
+        base_url,
+        protocol,
+    })
+}
+
+/// 向操作系统钥匙串写入（或覆盖）一条通用密钥（零 `unsafe`；不通过命令行 argv 暴露明文密钥）。
+pub fn store_keychain_secret(service: &str, account: &str, secret: &str) -> Result<(), CliError> {
+    if [service, account, secret]
+        .iter()
+        .any(|s| s.contains('\n') || s.contains('\r') || s.contains('\0'))
+    {
+        return Err(CliError::Parse(
+            "keychain fields must not contain control newlines or NUL bytes".to_owned(),
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::Stdio;
+        // 通过 `/usr/bin/security -i` 的标准输入传递命令，避免 `-w <secret>` 暴露在 `ps` 进程参数中
+        let mut child = std::process::Command::new("/usr/bin/security")
+            .arg("-i")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let line = format_macos_security_add_cmd(service, account, secret);
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(line.as_bytes())?;
+        }
+        let output = child.wait_with_output()?;
+        if !output.status.success() {
+            return Err(CliError::Config(format!(
+                "macOS Keychain failed to store secret for '{service}/{account}'"
+            )));
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::process::Stdio;
+        let mut child = std::process::Command::new("secret-tool")
+            .args([
+                "store",
+                "--label",
+                &format!("medal ({account})"),
+                "service",
+                service,
+                "account",
+                account,
+            ])
+            .stdin(Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(secret.as_bytes())?;
+        }
+        let status = child.wait()?;
+        if !status.success() {
+            return Err(CliError::Config(format!(
+                "Linux Secret Service failed to store secret for '{service}/{account}'"
+            )));
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (service, account, secret);
+        Err(CliError::Config(
+            "system keychain is not supported on this platform".to_owned(),
+        ))
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn format_macos_security_add_cmd(service: &str, account: &str, secret: &str) -> String {
+    fn quote_arg(val: &str) -> String {
+        let escaped = val.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{escaped}\"")
+    }
+    format!(
+        "add-generic-password -U -s {} -a {} -w {}\n",
+        quote_arg(service),
+        quote_arg(account),
+        quote_arg(secret)
+    )
+}
+
+/// 从操作系统钥匙串读取一条通用密钥；若条目不存在返回 `Ok(None)`。
+pub fn load_keychain_secret(service: &str, account: &str) -> Result<Option<String>, CliError> {
+    #[cfg(target_os = "macos")]
+    {
+        let output = std::process::Command::new("/usr/bin/security")
+            .args(["find-generic-password", "-w", "-s", service, "-a", account])
+            .output()?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let val = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        Ok((!val.is_empty()).then_some(val))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let output = std::process::Command::new("secret-tool")
+            .args(["lookup", "service", service, "account", account])
+            .output()?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let val = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        Ok((!val.is_empty()).then_some(val))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (service, account);
+        Ok(None)
+    }
+}
+
+/// 从操作系统钥匙串删除指定条目。
+pub fn delete_keychain_secret(service: &str, account: &str) -> Result<(), CliError> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("/usr/bin/security")
+            .args(["delete-generic-password", "-s", service, "-a", account])
+            .status()?;
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("secret-tool")
+            .args(["clear", "service", service, "account", account])
+            .status()?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (service, account);
+        Ok(())
+    }
 }
 
 /// 检查 `auth.json` 文件权限是否安全（Unix 下不应开放给同组或其他用户）。
@@ -308,6 +574,10 @@ pub fn env_var_for_provider(provider_id: &str) -> String {
         "anthropic" => "ANTHROPIC_API_KEY".to_owned(),
         "openai" => "OPENAI_API_KEY".to_owned(),
         "deepseek" => "DEEPSEEK_API_KEY".to_owned(),
+        "google" | "gemini" => "GEMINI_API_KEY".to_owned(),
+        "azure" => "AZURE_OPENAI_API_KEY".to_owned(),
+        "google-vertex" | "vertex" => "GOOGLE_OAUTH_ACCESS_TOKEN".to_owned(),
+        "amazon-bedrock" | "bedrock" => "AWS_ACCESS_KEY_ID".to_owned(),
         other => format!("{}_API_KEY", other.replace('-', "_").to_ascii_uppercase()),
     }
 }
@@ -318,6 +588,10 @@ pub fn provider_endpoint_matches_official(provider_id: &str, endpoint: Option<&s
     match normalize_provider_id(provider_id).as_str() {
         "openai" => matches!(normalized, None | Some("https://api.openai.com/v1")),
         "anthropic" => matches!(normalized, None | Some("https://api.anthropic.com")),
+        "google" | "gemini" => matches!(
+            normalized,
+            None | Some("https://generativelanguage.googleapis.com")
+        ),
         "deepseek" => matches!(
             normalized,
             None | Some(
@@ -390,5 +664,34 @@ mod tests {
         ));
         repair_auth_permissions(&path).unwrap();
         assert_eq!(check_auth_permissions(&path), AuthPermStatus::Secure);
+    }
+
+    #[test]
+    fn keychain_credential_metadata_guard_and_macos_stdin_quoting_work() {
+        let mut store = AuthStore::new();
+        store.insert(
+            "openai",
+            StoredCredential::Keychain {
+                service: "medal-cli".to_owned(),
+                account: "openai".to_owned(),
+                base_url: Some("https://gw-a.example.com/v1".to_owned()),
+                protocol: Some(WireProtocol::OpenAiChat),
+            },
+        );
+        let cred = store.get("openai").unwrap();
+        assert!(cred.has_secret());
+        assert_eq!(cred.display_mask(), "keychain:openai");
+        // 修改 base_url 且未输入新密钥时，Keychain 凭据同样受防重绑定保护
+        assert!(
+            store
+                .key_for_update("openai", None, Some("https://gw-b.example.com/v1"), false)
+                .is_err()
+        );
+
+        let cmd = format_macos_security_add_cmd("medal-cli", "openai", "sk-\"secret\"\\1");
+        assert_eq!(
+            cmd,
+            "add-generic-password -U -s \"medal-cli\" -a \"openai\" -w \"sk-\\\"secret\\\"\\\\1\"\n"
+        );
     }
 }
