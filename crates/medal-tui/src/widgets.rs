@@ -8,7 +8,10 @@ use ratatui::widgets::Widget;
 
 use crate::composer::ComposerRenderCtx;
 use crate::fullscreen::status_bar_view_from_state;
-use crate::popup::{ActiveOverlay, escape_untrusted_text, render_help_overlay, render_picker_box};
+use crate::popup::{
+    ActiveOverlay, escape_untrusted_text, render_help_overlay, render_picker_box,
+    render_picker_box_with_empty,
+};
 use crate::state::{TuiState, TurnPhase};
 use crate::status_bar::{desired_status_bar_height, render_status_bar};
 use crate::wrap::{compact_model_display, truncate_line_to_width, truncate_str_to_width};
@@ -30,7 +33,8 @@ pub fn desired_viewport_height(state: &TuiState, screen_width: u16, screen_heigh
         let comp_max = (max_body_h / 2).clamp(3, 8);
         let comp_h = state.composer.desired_height(screen_width, comp_max);
         let pop_max = max_body_h.saturating_sub(comp_h);
-        let pop_h = state.autocomplete.desired_height().min(pop_max);
+        let raw_pop = state.autocomplete.desired_height().min(pop_max);
+        let pop_h = if raw_pop >= 3 { raw_pop } else { 0 };
         comp_h.saturating_add(pop_h)
     };
 
@@ -97,9 +101,10 @@ pub fn render_inline_viewport(
     } else {
         let cap = remaining_h.saturating_sub(status_h).saturating_sub(todo_h);
         let cmax = (max_body_h / 2).clamp(3, 8).min(cap);
-        let comp_h = state.composer.desired_height(area.width, cmax);
+        let comp_h = state.composer.desired_height(area.width, cmax).min(cap);
         let pop_max = cap.saturating_sub(comp_h);
-        let pop_h = state.autocomplete.desired_height().min(pop_max);
+        let raw_pop = state.autocomplete.desired_height().min(pop_max);
+        let pop_h = if raw_pop >= 3 { raw_pop } else { 0 };
         (comp_h.saturating_add(pop_h), cmax)
     };
 
@@ -168,7 +173,7 @@ pub(crate) fn push_streaming_thinking_lines(state: &TuiState, lines: &mut Vec<Li
         let dur = format_duration_tenths(dur_ms);
         if state.show_live_thinking {
             lines.push(Line::from(Span::styled(
-                format!("▾ Thinking ({dur} · {line_count} lines · Ctrl+T collapse)"),
+                format!("▾ Thinking ({dur} · {line_count} lines)"),
                 theme.thinking,
             )));
             let tail: Vec<&str> = state.turn.thinking_buf.lines().collect();
@@ -181,9 +186,7 @@ pub(crate) fn push_streaming_thinking_lines(state: &TuiState, lines: &mut Vec<Li
             }
         } else {
             lines.push(Line::from(Span::styled(
-                format!(
-                    "▸ Thinking ({dur} · {line_count} lines · Ctrl+T preview · Ctrl+O inspect)"
-                ),
+                format!("▸ Thinking ({dur} · {line_count} lines)"),
                 theme.thinking,
             )));
         }
@@ -229,16 +232,24 @@ pub(crate) fn push_streaming_tools_lines(state: &TuiState, lines: &mut Vec<Line<
             Span::styled(format!("  [{dur}]"), theme.tool_meta),
         ]));
         if !tool.progress_lines.is_empty() {
-            let shown_skip = tool
-                .progress_lines
-                .len()
-                .saturating_sub(MAX_INLINE_TOOL_PROGRESS_LINES);
-            if tool.total_progress_lines > MAX_INLINE_TOOL_PROGRESS_LINES {
-                let omitted = tool
-                    .total_progress_lines
-                    .saturating_sub(MAX_INLINE_TOOL_PROGRESS_LINES);
+            let expand_tools = state.is_fullscreen() && state.fullscreen.live_tools_expanded;
+            let shown_skip = if expand_tools {
+                0
+            } else {
+                tool.progress_lines
+                    .len()
+                    .saturating_sub(MAX_INLINE_TOOL_PROGRESS_LINES)
+            };
+            let shown_len = tool.progress_lines.len().saturating_sub(shown_skip);
+            if tool.total_progress_lines > shown_len {
+                let omitted = tool.total_progress_lines.saturating_sub(shown_len);
+                let hint = if state.is_fullscreen() && !expand_tools {
+                    " (click or Alt+E to expand)"
+                } else {
+                    ""
+                };
                 lines.push(Line::from(Span::styled(
-                    format!("    … +{omitted} earlier line(s) (Ctrl+O live)"),
+                    format!("    … +{omitted} earlier line(s){hint}"),
                     theme.dim,
                 )));
             }
@@ -437,7 +448,8 @@ pub(crate) fn render_active_area(
 
     let comp_h = state
         .composer
-        .desired_height(area.width, comp_max.min(area.height));
+        .desired_height(area.width, comp_max.min(area.height))
+        .min(area.height);
     let pop_h = state
         .autocomplete
         .desired_height()
@@ -461,6 +473,7 @@ pub(crate) fn render_active_area(
             busy: state.is_busy() || state.compacting,
             provider_ready: state.session.provider_ready,
             inline_hint: hint.as_deref(),
+            copy_notice: state.active_copy_notice(),
         },
     )
 }
@@ -479,15 +492,21 @@ fn render_overlay_area(
         }
         ActiveOverlay::UserQuestion(q) => q.render(area, buf, theme),
         ActiveOverlay::ModelPicker(mp) => {
-            let scope = if mp.ready_only || mp.discovered.is_some() {
-                "all"
+            let hint = if mp.discovered.is_some() {
+                " Enter select · Tab all ready · Ctrl+K login · F5 sync "
+            } else if mp.has_any_ready() {
+                " Enter select · Ctrl+K login · F5 sync · Esc close "
             } else {
-                "ready-only"
+                " Enter/Ctrl+K login · F5 sync · Esc close "
             };
-            let hint = format!(" Enter select · Tab {scope} · Ctrl+K key · F5 sync ");
+            let empty_msg = if mp.picker.filter.trim().is_empty() && !mp.has_any_ready() {
+                "No configured models — press Enter or Ctrl+K to /login"
+            } else {
+                "(no matching configured models)"
+            };
             let inner_w = usize::from(area.width).saturating_sub(4);
             let label_budget = (inner_w / 2).max(16).min(inner_w).saturating_sub(2);
-            render_picker_box(
+            render_picker_box_with_empty(
                 &mp.picker,
                 area,
                 buf,
@@ -503,7 +522,8 @@ fn render_overlay_area(
                         active,
                     )
                 },
-                &hint,
+                hint,
+                empty_msg,
             )
         }
         ActiveOverlay::SessionPicker(sp) => render_session_picker_overlay(sp, area, buf, theme),
@@ -597,5 +617,97 @@ fn format_bytes_compact(bytes: usize) -> String {
         format!("{:.1} KB", (bytes as f64) / 1024.0)
     } else {
         format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{ActiveToolState, TuiConfig, TuiSessionInfo};
+    use crate::status_bar::StatusBarConfig;
+    use medal_core::ThinkingMode;
+    use medal_protocol::{PolicyMode, SessionId, TokenUsage};
+    use medal_provider::WireProtocol;
+
+    #[test]
+    fn inline_short_viewport_guards_pop_h_and_fullscreen_expands_live_tools() {
+        let cfg = TuiConfig {
+            version: "0.0.3".to_owned(),
+            workspace_name: "medal".to_owned(),
+            workspace_path: "/tmp/medal".to_owned(),
+            sandbox_enabled: true,
+            read_only: false,
+            use_color: true,
+            initial_fullscreen: true,
+            mouse_scroll: true,
+            markdown_line_numbers: true,
+            status_bar: StatusBarConfig::default(),
+            memory_count: 0,
+            builtin_command_count: 32,
+            custom_command_count: 0,
+        };
+        let session = TuiSessionInfo {
+            session_id: SessionId::new(),
+            model_id: "claude-sonnet-5-6".to_owned(),
+            provider_id: "anthropic".to_owned(),
+            provider_ready: true,
+            api_key_status: "auth.json".to_owned(),
+            protocol: WireProtocol::AnthropicMessages,
+            thinking: ThinkingMode::Disabled,
+            effort: None,
+            policy_mode: PolicyMode::Standard,
+            context_utilization_percent: 0,
+            context_estimated_tokens: 0,
+            context_window: 200_000,
+            cumulative_usage: TokenUsage::default(),
+            estimated_cost_usd: None,
+            pricing: None,
+            git_branch: None,
+        };
+        let mut st = TuiState::new(cfg, session, Vec::new(), Vec::new(), 80);
+        st.handle_key(
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char('/'),
+                crossterm::event::KeyModifiers::NONE,
+            ),
+            80,
+            7,
+        );
+        let h = desired_viewport_height(&st, 80, 7);
+        assert!(h <= 7);
+
+        let area = Rect::new(0, 0, 40, 4);
+        let mut buf = Buffer::empty(area);
+        let cur = render_inline_viewport(&st, area, 7, &mut buf);
+        assert!(cur.is_some());
+
+        st.turn.active_tools.push(ActiveToolState {
+            call_id: "c1".to_owned(),
+            tool_name: "shell_exec".to_owned(),
+            header: "Bash(seq 1 5)".to_owned(),
+            input: None,
+            started_tick: 0,
+            started_ms: 0,
+            progress: None,
+            progress_lines: (1..=5).map(|i| format!("l{i}")).collect(),
+            total_progress_lines: 5,
+        });
+        st.fullscreen.live_tools_expanded = false;
+        let mut compact = Vec::new();
+        push_streaming_tools_lines(&st, &mut compact);
+        assert!(!compact.iter().any(|l| {
+            let s: String = l.spans.iter().map(|sp| sp.content.as_ref()).collect();
+            s.contains("l1")
+        }));
+
+        st.fullscreen.live_tools_expanded = true;
+        let mut expanded = Vec::new();
+        push_streaming_tools_lines(&st, &mut expanded);
+        let text: Vec<String> = expanded
+            .iter()
+            .map(|l| l.spans.iter().map(|sp| sp.content.as_ref()).collect())
+            .collect();
+        assert!(text.iter().any(|l| l.contains("l1")), "{text:?}");
+        assert!(text.iter().any(|l| l.contains("l5")), "{text:?}");
     }
 }

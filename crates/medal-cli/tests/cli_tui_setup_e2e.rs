@@ -639,5 +639,40 @@ async fn verify_gateway_isolation_logout_parse_and_ephemeral<S: medal_cli::rende
         saved_after_eph.and_then(|c| c.model).as_deref(),
         Some("qwen3-coder")
     );
+
+    // Non-TUI `/model` lists only authenticated models and REPL completion matches ready models
+    ctrl.save_provider_auth(
+        "openai".to_owned(),
+        Some("sk-openai-ready".to_owned()),
+        None,
+        None,
+        None,
+        false,
+    )
+    .await?;
+    let mut model_buf = Vec::new();
+    let mut model_sink = TerminalRenderer::new(&mut model_buf, Theme::new(false), None);
+    ctrl.execute_slash("model", "openai/gpt-6.3-astra", &mut model_sink)
+        .await?;
+    ctrl.execute_slash("model", "", &mut model_sink).await?;
+    let model_out = String::from_utf8(model_buf)?;
+    assert!(model_out.contains("openai/gpt-6.3-astra"), "{model_out}");
+    assert!(model_out.contains("my-gateway/qwen3-coder"), "{model_out}");
+    assert!(
+        !model_out.contains("deepseek/deepseek-flash"),
+        "{model_out}"
+    );
+    let ready_specs = ctrl.ready_model_specs();
+    assert!(ready_specs.iter().any(|s| s == "openai/gpt-6.3-astra"));
+    assert!(ready_specs.iter().any(|s| s == "my-gateway/qwen3-coder"));
+    assert!(!ready_specs.iter().any(|s| s == "deepseek/deepseek-flash"));
+    let comp_models = ctrl
+        .completion_state()
+        .read()
+        .map_err(|_| "poisoned completion lock")?
+        .model_ids
+        .clone();
+    assert!(comp_models.contains(&"gpt-6.3-astra".to_owned()));
+    assert!(!comp_models.contains(&"deepseek-flash".to_owned()));
     Ok(())
 }

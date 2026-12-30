@@ -55,6 +55,10 @@ pub struct SessionController {
     pub catalog: ModelCatalog,
     /// 当前会话的网关目录。刷新 models.dev 后按原始字段重新应用。
     discoveries: std::collections::BTreeMap<String, medal_provider::ProbeResult>,
+    /// 按提供商递增的模型发现防陈旧世代号（每次变更/注销凭据或重载配置时递增）。
+    discovery_generations: std::collections::BTreeMap<String, u64>,
+    /// 全局发现世代号（磁盘配置重载时递增）。
+    global_discovery_generation: u64,
     /// 统一切入并调度所有内建与自定义斜杠命令的注册表。
     pub registry: SlashCommandRegistry,
     /// 当前运行期实时策略模式。
@@ -126,12 +130,25 @@ impl SessionController {
     ) -> Self {
         let custom_commands = discover_custom_commands(&cfg.medal_home, &cfg.workspace_root);
         let registry = SlashCommandRegistry::build(custom_commands);
-        let model_ids = collect_model_ids(&catalog);
-        let completion = Arc::new(RwLock::new(CompletionSnapshot::build(
-            &registry,
-            model_ids,
-            cfg.workspace_root.clone(),
-        )));
+        let (model_ids, qualified_model_ids) = collect_ready_model_ids(
+            &cfg,
+            &catalog,
+            &auth_store,
+            global_cfg.as_ref(),
+            project_cfg.as_ref(),
+        );
+        let provider_ids = crate::tui_ops::collect_provider_ids_from_parts(
+            &catalog,
+            &auth_store,
+            global_cfg.as_ref(),
+            project_cfg
+                .as_ref()
+                .filter(|_| cfg.trust_project_config || cfg.explicit_config_path.is_some()),
+        );
+        let completion = Arc::new(RwLock::new(
+            CompletionSnapshot::build(&registry, model_ids, cfg.workspace_root.clone())
+                .with_dynamic_metadata(provider_ids, qualified_model_ids),
+        ));
         let policy_mode = cfg.policy_mode;
         let previous_non_plan_mode = (policy_mode != PolicyMode::Plan).then_some(policy_mode);
         let auth_path = default_auth_path(&cfg.medal_home);
@@ -144,6 +161,8 @@ impl SessionController {
             project_cfg,
             catalog,
             discoveries: std::collections::BTreeMap::new(),
+            discovery_generations: std::collections::BTreeMap::new(),
+            global_discovery_generation: 0,
             registry,
             policy_mode,
             previous_non_plan_mode,
@@ -169,10 +188,12 @@ impl SessionController {
         args: &str,
         renderer: &mut S,
     ) -> Result<CommandAction, CliError> {
+        let ready_models = self.ready_model_specs();
         let action = {
             let mut ctx = CommandExecContext {
                 cfg: &mut self.cfg,
                 catalog: &self.catalog,
+                ready_models,
                 registry: &self.registry,
                 handle: &self.wired.handle,
                 events: &mut self.wired.events,
@@ -629,20 +650,23 @@ impl SessionController {
         let final_key =
             auth.key_for_update(&pid, api_key.as_deref(), cleaned_url.as_deref(), is_custom)?;
 
+        let existing = auth.get(&pid);
         let changed_endpoint =
-            auth.get(&pid).and_then(StoredCredential::base_url) != cleaned_url.as_deref();
-        let protocol = protocol.or_else(|| auth.get(&pid).and_then(StoredCredential::protocol));
+            existing.and_then(StoredCredential::base_url) != cleaned_url.as_deref();
+        let next_protocol = protocol.or_else(|| existing.and_then(StoredCredential::protocol));
+        let changed_protocol = existing.and_then(StoredCredential::protocol) != next_protocol;
         auth.insert(
             &pid,
             StoredCredential::ApiKey {
                 key: final_key,
                 base_url: cleaned_url.clone(),
-                protocol,
+                protocol: next_protocol,
             },
         );
         save_auth_store(&self.auth_path, &auth)?;
         self.auth_store = auth;
-        if changed_endpoint && self.discoveries.remove(&pid).is_some() {
+        self.bump_discovery_generation(&pid);
+        if (changed_endpoint || changed_protocol) && self.discoveries.remove(&pid).is_some() {
             self.reload_catalog_from_cache();
         }
         self.startup_issues
@@ -820,6 +844,7 @@ impl SessionController {
                     .and_then(|e| e.max_compaction_trigger_tokens),
             });
         }
+        self.refresh_completion_snapshot();
         Ok(())
     }
 
@@ -833,6 +858,7 @@ impl SessionController {
         }
         save_auth_store(&self.auth_path, &auth)?;
         self.auth_store = auth;
+        self.bump_discovery_generation(&pid);
         if self.discoveries.remove(&pid).is_some() {
             self.reload_catalog_from_cache();
         }
@@ -1186,14 +1212,81 @@ impl SessionController {
         if trust_changed {
             self.previous_non_plan_mode = (mode != PolicyMode::Plan).then_some(mode);
         }
-        self.global_cfg = glob;
-        self.project_cfg = next_proj;
-        self.auth_store = auth;
-        self.startup_issues = issues;
+        self.apply_reloaded_disk_state(glob, next_proj, auth, issues);
         let (mem_count, _) = self.reload_memory().await;
         Ok(format!(
             "reloaded config, auth, and {mem_count} memory file(s) (trust_project={next_trust})"
         ))
+    }
+
+    fn apply_reloaded_disk_state(
+        &mut self,
+        glob: Option<FileConfig>,
+        next_proj: Option<FileConfig>,
+        auth: AuthStore,
+        issues: Vec<StartupIssue>,
+    ) {
+        self.global_cfg = glob;
+        self.project_cfg = next_proj;
+        self.auth_store = auth;
+        self.startup_issues = issues;
+        self.global_discovery_generation = self.global_discovery_generation.wrapping_add(1);
+        self.prune_stale_discoveries();
+        self.refresh_completion_snapshot();
+    }
+
+    /// 返回指定提供商当前的防陈旧发现世代号 `(全局世代, 提供商世代)`。
+    pub(crate) fn discovery_generation(&self, provider_id: &str) -> (u64, u64) {
+        let norm = normalize_provider_id(provider_id);
+        let p_gen = self.discovery_generations.get(&norm).copied().unwrap_or(0);
+        (self.global_discovery_generation, p_gen)
+    }
+
+    fn bump_discovery_generation(&mut self, provider_id: &str) {
+        let norm = normalize_provider_id(provider_id);
+        let entry = self.discovery_generations.entry(norm).or_insert(0);
+        *entry = entry.wrapping_add(1);
+    }
+
+    fn prune_stale_discoveries(&mut self) {
+        let stale: Vec<String> = self
+            .discoveries
+            .iter()
+            .filter(|(pid, probe)| {
+                let norm = normalize_provider_id(pid);
+                let saved = self.auth_store.get(&norm);
+                let is_active = normalize_provider_id(&self.cfg.catalog_entry.provider_id) == norm
+                    && (self.cfg.api_key.is_some()
+                        || matches!(self.cfg.api_key_source, ApiKeySource::KeylessLocalGateway));
+                let Some(cred) = saved else {
+                    return !is_active;
+                };
+                if let Some(first) = probe.discovered_models.first() {
+                    if let Some(saved_url) = cred.base_url()
+                        && first.base_url.as_deref().is_some_and(|u| {
+                            u.trim_end_matches('/') != saved_url.trim_end_matches('/')
+                        })
+                    {
+                        return true;
+                    }
+                    if let Some(saved_proto) = cred.protocol()
+                        && (cred.base_url().is_some()
+                            || !matches!(norm.as_str(), "anthropic" | "openai" | "deepseek"))
+                        && first.protocol != saved_proto
+                    {
+                        return true;
+                    }
+                }
+                false
+            })
+            .map(|(pid, _)| pid.clone())
+            .collect();
+        if !stale.is_empty() {
+            for pid in stale {
+                self.discoveries.remove(&pid);
+            }
+            self.reload_catalog_from_cache();
+        }
     }
 
     /// 仅保存已绑定网关的发现结果。模型列表更新时替换同一网关上次返回的条目。
@@ -1554,25 +1647,102 @@ impl SessionController {
             .await;
     }
 
+    /// 返回已完成登录或凭据配置的可用模型列表（`<provider>/<model>`）。
+    pub fn ready_model_specs(&self) -> Vec<String> {
+        let mut specs: Vec<String> = crate::tui_ops::collect_model_options_with_auth(self)
+            .into_iter()
+            .filter(|m| m.auth_ready)
+            .map(|m| format!("{}/{}", m.provider_id, m.model_id))
+            .collect();
+        specs.sort();
+        specs.dedup();
+        specs
+    }
+
     fn refresh_completion_snapshot(&self) {
-        let model_ids = collect_model_ids(&self.catalog);
+        let (model_ids, qualified_model_ids) = collect_ready_model_ids(
+            &self.cfg,
+            &self.catalog,
+            &self.auth_store,
+            self.global_cfg.as_ref(),
+            self.project_cfg.as_ref(),
+        );
+        let provider_ids = crate::tui_ops::collect_provider_ids(self);
         let next =
-            CompletionSnapshot::build(&self.registry, model_ids, self.cfg.workspace_root.clone());
+            CompletionSnapshot::build(&self.registry, model_ids, self.cfg.workspace_root.clone())
+                .with_dynamic_metadata(provider_ids, qualified_model_ids);
         if let Ok(mut guard) = self.completion.write() {
             *guard = next;
         }
     }
 }
 
-fn collect_model_ids(catalog: &ModelCatalog) -> Vec<String> {
-    let mut ids: Vec<String> = catalog
-        .list_entries(None)
-        .into_iter()
-        .map(|e| e.model_id.clone())
-        .collect();
+fn model_needs_provider_qualification(
+    options: &[medal_tui::ModelOption],
+    opt: &medal_tui::ModelOption,
+) -> bool {
+    let dup = options
+        .iter()
+        .filter(|other| other.model_id == opt.model_id)
+        .count()
+        > 1;
+    if dup {
+        return true;
+    }
+    if !matches!(
+        opt.provider_id.as_str(),
+        "anthropic" | "openai" | "deepseek"
+    ) {
+        return true;
+    }
+    let lower = opt.model_id.to_ascii_lowercase();
+    let inferred = if lower.starts_with("claude-") {
+        "anthropic"
+    } else if lower.starts_with("gpt-")
+        || lower.starts_with("o1")
+        || lower.starts_with("o3")
+        || lower.starts_with("o4")
+        || lower.starts_with("chatgpt-")
+    {
+        "openai"
+    } else if lower.starts_with("deepseek-") {
+        "deepseek"
+    } else {
+        return false;
+    };
+    opt.provider_id != inferred
+}
+
+fn collect_ready_model_ids(
+    cfg: &ResolvedConfig,
+    catalog: &ModelCatalog,
+    auth_store: &AuthStore,
+    global_cfg: Option<&FileConfig>,
+    project_cfg: Option<&FileConfig>,
+) -> (Vec<String>, Vec<String>) {
+    let options = crate::tui_ops::collect_model_options_from_parts(
+        cfg,
+        catalog,
+        auth_store,
+        global_cfg,
+        project_cfg,
+    );
+    let mut ids = Vec::new();
+    let mut qualified = Vec::new();
+    for m in options.iter().filter(|m| m.auth_ready) {
+        let q = format!("{}/{}", m.provider_id, m.model_id);
+        qualified.push(q.clone());
+        if model_needs_provider_qualification(&options, m) {
+            ids.push(q);
+        } else {
+            ids.push(m.model_id.clone());
+        }
+    }
     ids.sort();
     ids.dedup();
-    ids
+    qualified.sort();
+    qualified.dedup();
+    (ids, qualified)
 }
 
 fn pick_default_model_for_provider(catalog: &ModelCatalog, provider_id: &str) -> Option<String> {

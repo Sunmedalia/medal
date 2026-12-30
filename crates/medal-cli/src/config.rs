@@ -408,6 +408,8 @@ pub struct ResolvedConfig {
     pub catalog_entry: CatalogModelEntry,
     /// 命令行或环境指定的网关，热切换时仍优先于文件配置。
     pub cli_base_url: Option<String>,
+    /// 命令行显式指定的 `--provider`（用于限定 `--base-url` 的作用域）。
+    pub cli_provider: Option<String>,
     /// 是否强制整个进程的代理只读。
     pub read_only: bool,
     /// 热重载必须继续遵守本次启动的 CLI 安全选项。
@@ -686,8 +688,7 @@ pub fn resolve_config_with_auth(
 
     let (base_url, api_key, api_key_source) = resolve_endpoint_and_key(
         cli.base_url.as_deref(),
-        &proj,
-        &glob,
+        EndpointScope::new(&proj, &glob, catalog, true),
         custom_model.as_ref(),
         &mut catalog_entry,
         auth,
@@ -741,6 +742,7 @@ pub fn resolve_config_with_auth(
         },
         trust_project_config: cli.trust_project_config,
         cli_base_url: cli.base_url.clone(),
+        cli_provider: cli.provider.clone(),
         read_only,
         security,
         ephemeral: cli.ephemeral,
@@ -875,12 +877,8 @@ fn resolve_model_entry(
             .unwrap_or_else(|| "claude-sonnet-5-6".to_owned())
     });
 
-    let custom_model = proj
-        .models
-        .get(&model_id)
-        .or_else(|| glob.models.get(&model_id))
-        .filter(|model| model.matches_provider(provider_hint.as_deref()))
-        .cloned();
+    let custom_model =
+        lookup_custom_model(catalog, proj, glob, &model_id, provider_hint.as_deref()).cloned();
 
     let entry = build_effective_catalog_entry(
         catalog,
@@ -889,6 +887,132 @@ fn resolve_model_entry(
         custom_model.as_ref(),
     );
     (model_id, entry, custom_model)
+}
+
+/// 按提供商作用域匹配单个 `[models."<id>"]` 自定义配置（未指定 `provider` 时仅绑定到其规范提供商）。
+pub(crate) fn custom_matches_provider_scope(
+    catalog: &ModelCatalog,
+    file_cfg_provider: Option<&str>,
+    model_id: &str,
+    custom: &CustomModelConfig,
+    target_provider: Option<&str>,
+) -> bool {
+    let Some(target) = target_provider else {
+        return true;
+    };
+    let norm_target = normalize_provider_id(target);
+    if let Some(mine) = &custom.provider {
+        return normalize_provider_id(mine) == norm_target;
+    }
+    let canonical =
+        build_effective_catalog_entry(catalog, file_cfg_provider, model_id, Some(custom));
+    normalize_provider_id(&canonical.provider_id) == norm_target
+}
+
+/// 按 `trusted_proj > glob` 且先匹配提供商再回退的顺序查找自定义模型条目，避免同名异商条目互相遮蔽。
+pub(crate) fn lookup_custom_model<'a>(
+    catalog: &ModelCatalog,
+    proj: &'a FileConfig,
+    glob: &'a FileConfig,
+    model_id: &str,
+    provider: Option<&str>,
+) -> Option<&'a CustomModelConfig> {
+    proj.models
+        .get(model_id)
+        .filter(|m| {
+            custom_matches_provider_scope(catalog, proj.provider.as_deref(), model_id, m, provider)
+        })
+        .or_else(|| {
+            glob.models.get(model_id).filter(|m| {
+                custom_matches_provider_scope(
+                    catalog,
+                    glob.provider.as_deref(),
+                    model_id,
+                    m,
+                    provider,
+                )
+            })
+        })
+}
+
+fn file_config_target_provider(cfg: &FileConfig, catalog: &ModelCatalog) -> Option<String> {
+    if let Some(provider) = cfg
+        .provider
+        .as_deref()
+        .map(normalize_provider_id)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(provider);
+    }
+    let model = cfg
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let custom = cfg.models.get(model);
+    let canonical = build_effective_catalog_entry(catalog, None, model, custom);
+    Some(normalize_provider_id(&canonical.provider_id))
+}
+
+/// 判断配置文件顶层字段（`base_url` / `api_key_env`）是否适用于指定提供商。
+pub(crate) fn file_config_applies_to_provider(
+    cfg: &FileConfig,
+    target_provider: &str,
+    catalog: &ModelCatalog,
+    allow_unscoped: bool,
+) -> bool {
+    let norm_target = normalize_provider_id(target_provider);
+    match file_config_target_provider(cfg, catalog) {
+        Some(owner) => owner == norm_target,
+        None => allow_unscoped,
+    }
+}
+
+/// 按提供商作用域解析 `custom > proj > glob` `api_key_env` 优先级链。
+pub(crate) fn scoped_api_key_env(
+    proj: Option<&FileConfig>,
+    glob: Option<&FileConfig>,
+    custom: Option<&CustomModelConfig>,
+    target_provider: &str,
+    catalog: &ModelCatalog,
+    allow_unscoped_proj: bool,
+    allow_unscoped_glob: bool,
+) -> Option<String> {
+    custom
+        .and_then(|c| c.api_key_env.clone())
+        .or_else(|| {
+            proj.filter(|p| {
+                file_config_applies_to_provider(p, target_provider, catalog, allow_unscoped_proj)
+            })
+            .and_then(|p| p.api_key_env.clone())
+        })
+        .or_else(|| {
+            glob.filter(|g| {
+                file_config_applies_to_provider(g, target_provider, catalog, allow_unscoped_glob)
+            })
+            .and_then(|g| g.api_key_env.clone())
+        })
+}
+
+/// 按提供商作用域解析 `proj > glob` 顶层 `base_url` 覆盖。
+pub(crate) fn scoped_file_base_url(
+    proj: Option<&FileConfig>,
+    glob: Option<&FileConfig>,
+    target_provider: &str,
+    catalog: &ModelCatalog,
+    allow_unscoped_proj: bool,
+    allow_unscoped_glob: bool,
+) -> Option<String> {
+    proj.filter(|p| {
+        file_config_applies_to_provider(p, target_provider, catalog, allow_unscoped_proj)
+    })
+    .and_then(|p| p.base_url.clone())
+    .or_else(|| {
+        glob.filter(|g| {
+            file_config_applies_to_provider(g, target_provider, catalog, allow_unscoped_glob)
+        })
+        .and_then(|g| g.base_url.clone())
+    })
 }
 
 fn has_anthropic_default_credential(
@@ -962,21 +1086,98 @@ fn pick_configured_auth_default(
     None
 }
 
+#[derive(Clone, Copy)]
+struct EndpointScope<'a> {
+    proj: &'a FileConfig,
+    glob: &'a FileConfig,
+    catalog: &'a ModelCatalog,
+    allow_unscoped: bool,
+}
+
+impl<'a> EndpointScope<'a> {
+    const fn new(
+        proj: &'a FileConfig,
+        glob: &'a FileConfig,
+        catalog: &'a ModelCatalog,
+        allow_unscoped: bool,
+    ) -> Self {
+        Self {
+            proj,
+            glob,
+            catalog,
+            allow_unscoped,
+        }
+    }
+}
+
+/// 判断命令行 `--base-url` 是否应作用于指定提供商（已显式 `--provider` 时严格按其限定）。
+pub(crate) fn cli_base_url_applies_to_provider(
+    cli_base_url: Option<&str>,
+    cli_provider: Option<&str>,
+    active_provider: &str,
+    target_provider: &str,
+    has_saved_cred: bool,
+) -> bool {
+    let Some(base_url) = cli_base_url else {
+        return false;
+    };
+    let target = normalize_provider_id(target_provider);
+    if let Some(explicit_provider) = cli_provider {
+        return normalize_provider_id(explicit_provider) == target;
+    }
+    if target == normalize_provider_id(active_provider) {
+        return true;
+    }
+    !has_saved_cred && target == "openai" && medal_provider::is_local_or_lan_base_url(base_url)
+}
+
 fn resolve_endpoint_and_key(
     cli_base_url: Option<&str>,
-    proj: &FileConfig,
-    glob: &FileConfig,
+    scope: EndpointScope<'_>,
     custom_model: Option<&CustomModelConfig>,
     catalog_entry: &mut CatalogModelEntry,
     auth: &AuthStore,
     env_lookup: &impl Fn(&str) -> Option<String>,
 ) -> (Option<String>, Option<String>, ApiKeySource) {
     let saved_cred = auth.get(&catalog_entry.provider_id);
+    let catalog_default_base = catalog_entry.base_url.clone();
+    let saved_base = saved_cred
+        .and_then(crate::auth::StoredCredential::base_url)
+        .map(str::to_owned);
+    let scoped_file_base = scoped_file_base_url(
+        Some(scope.proj),
+        Some(scope.glob),
+        &catalog_entry.provider_id,
+        scope.catalog,
+        scope.allow_unscoped,
+        scope.allow_unscoped,
+    );
+    let base_url = cli_base_url
+        .map(str::to_owned)
+        .or(scoped_file_base)
+        .or_else(|| custom_model.and_then(|c| c.base_url.clone()))
+        .or(saved_base.clone())
+        .or(catalog_default_base.clone());
+    catalog_entry.base_url.clone_from(&base_url);
+
+    let endpoint_matches_saved = saved_cred.is_some_and(|cred| {
+        cred.base_url().map_or_else(
+            || {
+                base_url.as_deref().map(|u| u.trim_end_matches('/'))
+                    == catalog_default_base
+                        .as_deref()
+                        .map(|u| u.trim_end_matches('/'))
+            },
+            |url| {
+                base_url.as_deref().map(|u| u.trim_end_matches('/'))
+                    == Some(url.trim_end_matches('/'))
+            },
+        )
+    });
     if custom_model.and_then(|c| c.protocol).is_none()
+        && endpoint_matches_saved
         && let Some(saved_proto) = saved_cred.and_then(crate::auth::StoredCredential::protocol)
-        && (saved_cred
-            .and_then(crate::auth::StoredCredential::base_url)
-            .is_some()
+        && (saved_base.is_some()
             || !matches!(
                 catalog_entry.provider_id.as_str(),
                 "anthropic" | "openai" | "deepseek"
@@ -985,24 +1186,15 @@ fn resolve_endpoint_and_key(
         catalog_entry.protocol = saved_proto;
     }
 
-    let catalog_default_base = catalog_entry.base_url.clone();
-    let saved_base = saved_cred
-        .and_then(crate::auth::StoredCredential::base_url)
-        .map(str::to_owned);
-    let base_url = cli_base_url
-        .map(str::to_owned)
-        .or_else(|| proj.base_url.clone())
-        .or_else(|| glob.base_url.clone())
-        .or_else(|| custom_model.and_then(|c| c.base_url.clone()))
-        .or(saved_base)
-        .or(catalog_default_base.clone());
-    catalog_entry.base_url.clone_from(&base_url);
-
-    let configured_api_env = proj
-        .api_key_env
-        .clone()
-        .or_else(|| glob.api_key_env.clone())
-        .or_else(|| custom_model.and_then(|c| c.api_key_env.clone()));
+    let configured_api_env = scoped_api_key_env(
+        Some(scope.proj),
+        Some(scope.glob),
+        custom_model,
+        &catalog_entry.provider_id,
+        scope.catalog,
+        scope.allow_unscoped,
+        scope.allow_unscoped,
+    );
     let (api_key, source) = resolve_api_key_with_source(
         configured_api_env.as_deref(),
         catalog_entry,
@@ -1145,21 +1337,40 @@ pub(crate) fn resolve_live_target(
     let lookup_id = resolved_from_catalog.map_or(trimmed, |e| e.model_id.as_str());
     let provider_hint = provider.or_else(|| resolved_from_catalog.map(|e| e.provider_id.as_str()));
 
-    let custom_model = proj
-        .models
-        .get(trimmed)
-        .or_else(|| proj.models.get(lookup_id))
-        .or_else(|| glob.models.get(trimmed))
-        .or_else(|| glob.models.get(lookup_id))
-        .filter(|model| model.matches_provider(provider))
+    let lookup_provider = if provider.is_some() || trimmed.contains('/') {
+        provider_hint
+    } else {
+        provider
+    };
+    let custom_model = lookup_custom_model(catalog, &proj, &glob, trimmed, lookup_provider)
+        .or_else(|| {
+            (lookup_id != trimmed)
+                .then(|| lookup_custom_model(catalog, &proj, &glob, lookup_id, lookup_provider))
+                .flatten()
+        })
         .cloned();
     let mut entry =
         build_effective_catalog_entry(catalog, provider_hint, lookup_id, custom_model.as_ref());
     let model_id = entry.model_id.clone();
+    let same_provider = normalize_provider_id(&entry.provider_id)
+        == normalize_provider_id(&current.catalog_entry.provider_id);
+    let scoped_cli_base = current.cli_base_url.as_deref().filter(|_| {
+        cli_base_url_applies_to_provider(
+            current.cli_base_url.as_deref(),
+            current.cli_provider.as_deref(),
+            &current.catalog_entry.provider_id,
+            &entry.provider_id,
+            auth.get(&entry.provider_id).is_some(),
+        )
+    });
     let (base_url, api_key, api_key_source) = resolve_endpoint_and_key(
-        current.cli_base_url.as_deref(),
-        &proj,
-        &glob,
+        scoped_cli_base,
+        EndpointScope {
+            proj: &proj,
+            glob: &glob,
+            catalog,
+            allow_unscoped: same_provider,
+        },
         custom_model.as_ref(),
         &mut entry,
         auth,
@@ -1263,7 +1474,7 @@ impl SecurityOverrides {
     }
 }
 
-fn build_effective_catalog_entry(
+pub(crate) fn build_effective_catalog_entry(
     catalog: &ModelCatalog,
     provider_hint: Option<&str>,
     model_id: &str,
@@ -1446,12 +1657,7 @@ pub(crate) fn resolve_api_key_with_source(
 
     // 4. 非 Anthropic 协议且命中自定义/本地网关时允许无密钥运行。
     let is_keyless_gateway = entry.protocol != WireProtocol::AnthropicMessages
-        && endpoint.is_some_and(|ep| {
-            let is_local = medal_provider::is_loopback_base_url(ep);
-            let is_custom = !provider_endpoint_matches_official(&norm_provider, Some(ep))
-                && catalog_default_base.map(|d| d.trim_end_matches('/')) != Some(ep);
-            is_local || is_custom
-        });
+        && endpoint.is_some_and(medal_provider::is_local_or_lan_base_url);
     let source = if is_keyless_gateway {
         ApiKeySource::KeylessLocalGateway
     } else {

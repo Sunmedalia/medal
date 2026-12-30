@@ -232,18 +232,18 @@ impl StatusBarConfig {
                     StatusItemKind::Sandbox,
                     StatusItemKind::Model,
                     StatusItemKind::Effort,
-                ],
-                right: vec![
                     StatusItemKind::Context,
                     StatusItemKind::Tokens,
                     StatusItemKind::Cost,
                 ],
+                right: Vec::new(),
                 second_left: vec![
                     StatusItemKind::Workspace,
                     StatusItemKind::Git,
                     StatusItemKind::Session,
+                    StatusItemKind::ScreenMode,
                 ],
-                second_right: vec![StatusItemKind::ScreenMode],
+                second_right: Vec::new(),
                 context_style: ContextChartStyle::Bar,
                 context_bar_width: 8,
                 context_show_tokens: false,
@@ -258,18 +258,18 @@ impl StatusBarConfig {
                     StatusItemKind::Sandbox,
                     StatusItemKind::Model,
                     StatusItemKind::Effort,
-                ],
-                right: vec![
                     StatusItemKind::Context,
                     StatusItemKind::Tokens,
                     StatusItemKind::Cost,
                 ],
+                right: Vec::new(),
                 second_left: vec![
                     StatusItemKind::Workspace,
                     StatusItemKind::Git,
                     StatusItemKind::Session,
+                    StatusItemKind::ScreenMode,
                 ],
-                second_right: vec![StatusItemKind::ScreenMode],
+                second_right: Vec::new(),
                 context_style: ContextChartStyle::Bar,
                 context_bar_width: 10,
                 context_show_tokens: true,
@@ -279,10 +279,18 @@ impl StatusBarConfig {
             StatusBarPreset::Minimal => Self {
                 enabled: true,
                 layout: StatusBarLayout::SingleLine,
-                left: vec![StatusItemKind::Mode, StatusItemKind::Model],
-                right: vec![StatusItemKind::Context],
-                second_left: vec![StatusItemKind::Workspace, StatusItemKind::Git],
-                second_right: vec![StatusItemKind::ScreenMode],
+                left: vec![
+                    StatusItemKind::Mode,
+                    StatusItemKind::Model,
+                    StatusItemKind::Context,
+                ],
+                right: Vec::new(),
+                second_left: vec![
+                    StatusItemKind::Workspace,
+                    StatusItemKind::Git,
+                    StatusItemKind::ScreenMode,
+                ],
+                second_right: Vec::new(),
                 context_style: ContextChartStyle::Ring,
                 context_bar_width: 6,
                 context_show_tokens: false,
@@ -296,18 +304,18 @@ impl StatusBarConfig {
                     StatusItemKind::Mode,
                     StatusItemKind::Model,
                     StatusItemKind::Effort,
-                ],
-                right: vec![
                     StatusItemKind::Context,
                     StatusItemKind::Tokens,
                     StatusItemKind::Cost,
                 ],
+                right: Vec::new(),
                 second_left: vec![
                     StatusItemKind::Workspace,
                     StatusItemKind::Git,
                     StatusItemKind::Session,
+                    StatusItemKind::ScreenMode,
                 ],
-                second_right: vec![StatusItemKind::ScreenMode],
+                second_right: Vec::new(),
                 context_style: ContextChartStyle::Dots,
                 context_bar_width: 6,
                 context_show_tokens: false,
@@ -317,8 +325,10 @@ impl StatusBarConfig {
         }
     }
 
-    /// 识别当前配置所属的预设（如精确匹配）或返回 `None`（自定义）。
+    /// 识别当前配置所属的预设（兼容旧配置中拆分的 `right`/`second_right` 槽位）。
     pub fn matching_preset(&self) -> Option<StatusBarPreset> {
+        let row1 = merged_row_items(&self.left, &self.right);
+        let row2 = merged_row_items(&self.second_left, &self.second_right);
         [
             StatusBarPreset::Balanced,
             StatusBarPreset::Rich,
@@ -326,8 +336,34 @@ impl StatusBarConfig {
             StatusBarPreset::Compact,
         ]
         .into_iter()
-        .find(|&p| Self::from_preset(p) == *self)
+        .find(|&p| {
+            let preset = Self::from_preset(p);
+            let row2_matches = self.layout == StatusBarLayout::SingleLine
+                || row2 == merged_row_items(&preset.second_left, &preset.second_right);
+            self.enabled == preset.enabled
+                && self.layout == preset.layout
+                && row1 == merged_row_items(&preset.left, &preset.right)
+                && row2_matches
+                && self.context_style == preset.context_style
+                && self.context_bar_width == preset.context_bar_width
+                && self.context_show_tokens == preset.context_show_tokens
+                && self.effort_style == preset.effort_style
+                && self.tokens_style == preset.tokens_style
+        })
     }
+}
+
+pub(crate) fn merged_row_items(
+    left: &[StatusItemKind],
+    right: &[StatusItemKind],
+) -> Vec<StatusItemKind> {
+    let mut out = Vec::with_capacity(left.len().saturating_add(right.len()));
+    for &kind in left.iter().chain(right.iter()) {
+        if kind != StatusItemKind::Help && !out.contains(&kind) {
+            out.push(kind);
+        }
+    }
+    out
 }
 
 /// 供状态栏渲染器读取的只读快照视图（解耦纯渲染与完整状态机）。
@@ -536,147 +572,93 @@ fn render_status_row(
     is_preview: bool,
 ) {
     let w = usize::from(row_rect.width);
-    let max_right_budget = w.saturating_sub(14);
-    let right_model_budget = DEFAULT_MODEL_MAX_WIDTH.min(max_right_budget.max(12));
-    let mut right_blocks: Vec<Vec<Span<'static>>> = right_kinds
-        .iter()
-        .filter_map(|&k| format_status_item(k, cfg, view, theme, is_preview, right_model_budget))
-        .collect();
-
-    // 窄终端从右侧低优先级尾项开始退让，保证布局紧凑不挤压核心左侧字段。
-    while !right_blocks.is_empty() && blocks_display_width(&right_blocks) > max_right_budget {
-        right_blocks.pop();
+    if w == 0 {
+        return;
     }
+    let (mut line_spans, mut used, avail) = if w <= 8 {
+        (Vec::new(), 0usize, w)
+    } else {
+        (vec![Span::raw("  ")], 2usize, w.saturating_sub(2))
+    };
+    let merged = merged_row_items(left_kinds, right_kinds);
+    let model_budget = compute_row_model_budget(&merged, cfg, view, theme, is_preview, avail);
 
-    let right_line = build_right_status_line(right_blocks, theme);
-    let right_w = line_display_width(&right_line);
-    let left_budget = w.saturating_sub(right_w.saturating_add(1));
-    let left_model_budget =
-        compute_left_model_budget(left_kinds, cfg, view, theme, is_preview, left_budget);
-    let left_spans =
-        format_left_status_spans(left_kinds, cfg, view, theme, is_preview, left_model_budget);
-
-    let mut line = truncate_line_to_width(
-        &Line::from(left_spans),
-        u16::try_from(left_budget).unwrap_or(0),
-    );
-    let pad = w.saturating_sub(line_display_width(&line).saturating_add(right_w));
-    if pad > 0 {
-        line.spans.push(Span::raw(" ".repeat(pad)));
-    }
-    line.spans.extend(right_line.spans);
-    truncate_line_to_width(&line, row_rect.width).render(row_rect, buf);
-}
-
-fn build_right_status_line(
-    right_blocks: Vec<Vec<Span<'static>>>,
-    theme: &ThemePalette,
-) -> Line<'static> {
-    let mut right_spans = Vec::new();
-    for (idx, block) in right_blocks.into_iter().enumerate() {
-        if idx > 0 {
-            right_spans.push(Span::styled("  ", theme.dim));
+    let mut count = 0usize;
+    for kind in merged {
+        let Some(spans) = format_status_item(kind, cfg, view, theme, is_preview, model_budget)
+        else {
+            continue;
+        };
+        let block_w: usize = spans
+            .iter()
+            .map(|s| display_width(s.content.as_ref()))
+            .sum();
+        let needed = if count == 0 {
+            block_w
+        } else {
+            2usize.saturating_add(block_w)
+        };
+        if count > 0 && used.saturating_add(needed) > avail {
+            continue;
         }
-        right_spans.extend(block);
+        if count > 0 {
+            line_spans.push(Span::styled("  ", theme.dim));
+            used = used.saturating_add(2);
+        }
+        line_spans.extend(spans);
+        used = used.saturating_add(block_w);
+        count += 1;
     }
-    if !right_spans.is_empty() {
-        right_spans.push(Span::raw("  "));
+    if count == 0 {
+        return;
     }
-    Line::from(right_spans)
+
+    truncate_line_to_width(&Line::from(line_spans), row_rect.width).render(row_rect, buf);
 }
 
-fn compute_left_model_budget(
-    left_kinds: &[StatusItemKind],
+fn compute_row_model_budget(
+    kinds: &[StatusItemKind],
     cfg: &StatusBarConfig,
     view: &StatusBarView<'_>,
     theme: &ThemePalette,
     is_preview: bool,
-    left_budget: usize,
+    avail: usize,
 ) -> usize {
-    if !left_kinds.contains(&StatusItemKind::Model) {
+    let Some(model_pos) = kinds.iter().position(|&k| k == StatusItemKind::Model) else {
         return DEFAULT_MODEL_MAX_WIDTH;
-    }
-    let mut other_left_w = 0usize;
-    let mut before_model_w = 0usize;
-    let mut seen_model = false;
-    let mut visible_count = 0usize;
-    let mut seen_before = 0usize;
-    for &k in left_kinds {
+    };
+    let mut widths: Vec<(usize, usize)> = Vec::new();
+    for (idx, &k) in kinds.iter().enumerate() {
         if k == StatusItemKind::Model {
-            visible_count += 1;
-            if !seen_model {
-                seen_model = true;
-            }
             continue;
         }
         if let Some(spans) =
             format_status_item(k, cfg, view, theme, is_preview, DEFAULT_MODEL_MAX_WIDTH)
         {
-            visible_count += 1;
             let block_w: usize = spans
                 .iter()
                 .map(|s| display_width(s.content.as_ref()))
                 .sum();
-            other_left_w = other_left_w.saturating_add(block_w);
-            if !seen_model {
-                before_model_w = before_model_w.saturating_add(block_w);
-                seen_before += 1;
-            }
+            widths.push((idx, block_w));
         }
     }
-    other_left_w = other_left_w.saturating_add(visible_count.saturating_mul(2));
-    before_model_w = before_model_w.saturating_add(seen_before.saturating_add(1).saturating_mul(2));
-    let avail_all = left_budget.saturating_sub(other_left_w);
-    let avail_before = left_budget.saturating_sub(before_model_w);
-    if avail_all >= 8 {
-        DEFAULT_MODEL_MAX_WIDTH.min(avail_all)
-    } else {
-        DEFAULT_MODEL_MAX_WIDTH.min(avail_before.max(8))
-    }
-}
 
-fn format_left_status_spans(
-    left_kinds: &[StatusItemKind],
-    cfg: &StatusBarConfig,
-    view: &StatusBarView<'_>,
-    theme: &ThemePalette,
-    is_preview: bool,
-    model_max_width: usize,
-) -> Vec<Span<'static>> {
-    let mut left_spans = Vec::new();
-    for (idx, kind) in left_kinds
-        .iter()
-        .filter_map(|&k| format_status_item(k, cfg, view, theme, is_preview, model_max_width))
-        .enumerate()
-    {
-        if idx == 0 {
-            left_spans.push(Span::raw("  "));
-        } else {
-            left_spans.push(Span::styled("  ", theme.dim));
+    loop {
+        let non_model_sum: usize = widths.iter().map(|(_, w)| *w).sum();
+        let visible_blocks = widths.len().saturating_add(1);
+        let used_without_model = non_model_sum.saturating_add(visible_blocks.saturating_mul(2));
+        let rem = avail.saturating_sub(used_without_model);
+        if rem >= 8 {
+            return DEFAULT_MODEL_MAX_WIDTH.min(rem);
         }
-        left_spans.extend(kind);
+        if let Some((last_idx, _)) = widths.last().copied()
+            && last_idx > model_pos
+        {
+            widths.pop();
+            continue;
+        }
+        return DEFAULT_MODEL_MAX_WIDTH.min(rem.max(8));
     }
-    left_spans
-}
-
-fn line_display_width(line: &Line<'_>) -> usize {
-    line.spans
-        .iter()
-        .map(|s| display_width(s.content.as_ref()))
-        .sum()
-}
-
-fn blocks_display_width(blocks: &[Vec<Span<'static>>]) -> usize {
-    if blocks.is_empty() {
-        return 0;
-    }
-    let sep = blocks.len().saturating_sub(1) * 2;
-    let sum: usize = blocks
-        .iter()
-        .flat_map(|b| b.iter())
-        .map(|s| display_width(s.content.as_ref()))
-        .sum();
-    sum + sep + 2
 }
 
 fn format_status_item(
@@ -881,52 +863,81 @@ fn render_smooth_bar(
     spans
 }
 
-/// 渲染推理 Effort 图形指示（圆点、阶梯信号条或纯文本）。
+/// 将推理强度字符串解析为 `0..=5` 档位（`0=off`, `1=low`, `2=medium`, `3=high`, `4=xhigh`, `5=max`）。
+pub fn effort_level_from_str(raw: &str) -> usize {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" | "disabled" | "none" => 0,
+        "low" => 1,
+        "high" => 3,
+        "xhigh" | "x-high" => 4,
+        "max" => 5,
+        // medium / med / fallback
+        _ => 2,
+    }
+}
+
+/// 解析思考模式与强度文本为 `(档位 0..=5, 展示标签)`。
+pub fn effort_level_and_label(thinking: ThinkingMode, effort: Option<&str>) -> (usize, String) {
+    match thinking {
+        ThinkingMode::Disabled => (0, "off".to_owned()),
+        ThinkingMode::Budget { budget_tokens } => {
+            let lvl = if budget_tokens < 2_048 {
+                1
+            } else if budget_tokens < 8_192 {
+                2
+            } else if budget_tokens < 16_384 {
+                3
+            } else if budget_tokens < 32_768 {
+                4
+            } else {
+                5
+            };
+            (lvl, format!("b:{budget_tokens}"))
+        }
+        ThinkingMode::Adaptive { .. } => {
+            let text = effort.unwrap_or("medium");
+            (effort_level_from_str(text), text.to_owned())
+        }
+    }
+}
+
+/// 渲染推理 Effort 图形指示（按不同档位区分颜色、修饰符与图形徽标）。
 pub fn render_effort_widget(
     thinking: ThinkingMode,
     effort: Option<&str>,
     style: EffortChartStyle,
     theme: &ThemePalette,
 ) -> Vec<Span<'static>> {
-    let (level, label) = match thinking {
-        ThinkingMode::Disabled => (0usize, "off".to_owned()),
-        ThinkingMode::Budget { budget_tokens } => (3usize, format!("b:{budget_tokens}")),
-        ThinkingMode::Adaptive { .. } => {
-            let text = effort.unwrap_or("medium");
-            let lvl = match text.trim().to_ascii_lowercase().as_str() {
-                "off" | "disabled" => 0,
-                "low" => 1,
-                "high" => 3,
-                "xhigh" | "x-high" => 4,
-                "max" => 5,
-                // medium / med / fallback
-                _ => 2,
-            };
-            (lvl, text.to_owned())
-        }
-    };
+    let (level, label) = effort_level_and_label(thinking, effort);
+    let (icon, meter_style, label_style) = theme.effort_badge(level);
 
     match style {
-        EffortChartStyle::Dots => vec![
-            Span::styled("●".repeat(level), theme.accent),
-            Span::styled("○".repeat(5usize.saturating_sub(level)), theme.gauge_track),
-            Span::styled(format!(" {label}"), theme.dim),
-        ],
+        EffortChartStyle::Dots => {
+            let mut v = Vec::new();
+            if level > 0 {
+                v.push(Span::styled("●".repeat(level), meter_style));
+            }
+            if level < 5 {
+                v.push(Span::styled("○".repeat(5 - level), theme.gauge_track));
+            }
+            v.push(Span::styled(format!(" {label}"), label_style));
+            v
+        }
         EffortChartStyle::Bars => {
             const BARS: [&str; 5] = ["▁", "▂", "▃", "▄", "▅"];
             let mut v = Vec::new();
             let active: String = BARS[..level].concat();
             let rest: String = BARS[level..].concat();
             if !active.is_empty() {
-                v.push(Span::styled(active, theme.accent));
+                v.push(Span::styled(active, meter_style));
             }
             if !rest.is_empty() {
                 v.push(Span::styled(rest, theme.gauge_track));
             }
-            v.push(Span::styled(format!(" {label}"), theme.dim));
+            v.push(Span::styled(format!(" {label}"), label_style));
             v
         }
-        EffortChartStyle::Text => vec![Span::styled(label, theme.dim)],
+        EffortChartStyle::Text => vec![Span::styled(format!("{icon} {label}"), label_style)],
     }
 }
 
@@ -1319,5 +1330,149 @@ mod tests {
         view.model_id = "openai/gpt-5";
         let short_row = &render_row_text(&cfg, &view, 100, 1, false)[0];
         assert!(short_row.contains("openai/gpt-5"), "{short_row}");
+    }
+
+    #[test]
+    fn effort_levels_render_with_pairwise_distinct_styles_and_badges() {
+        let levels = ["off", "low", "medium", "high", "xhigh", "max"];
+        for color in [true, false] {
+            let theme = ThemePalette::adaptive(color);
+            for style in [
+                EffortChartStyle::Dots,
+                EffortChartStyle::Bars,
+                EffortChartStyle::Text,
+            ] {
+                let mut rendered = Vec::new();
+                for effort in levels {
+                    let mode = if effort == "off" {
+                        ThinkingMode::Disabled
+                    } else {
+                        ThinkingMode::Adaptive {
+                            display: medal_core::ThinkingDisplay::Summarized,
+                        }
+                    };
+                    let spans = render_effort_widget(mode, Some(effort), style, &theme);
+                    let label_span = spans.last().unwrap();
+                    let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+                    rendered.push((effort, text, label_span.style));
+                }
+
+                for i in 0..rendered.len() {
+                    for j in (i + 1)..rendered.len() {
+                        assert_ne!(
+                            rendered[i].1, rendered[j].1,
+                            "text must differ between {} and {} ({style:?})",
+                            rendered[i].0, rendered[j].0
+                        );
+                        if color {
+                            assert_ne!(
+                                rendered[i].2, rendered[j].2,
+                                "color style must differ between {} and {} ({style:?})",
+                                rendered[i].0, rendered[j].0
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Text 样式使用唯一几何徽标区分 6 档
+            let badges: Vec<String> = levels
+                .iter()
+                .map(|&e| {
+                    let mode = if e == "off" {
+                        ThinkingMode::Disabled
+                    } else {
+                        ThinkingMode::Adaptive {
+                            display: medal_core::ThinkingDisplay::Summarized,
+                        }
+                    };
+                    render_effort_widget(mode, Some(e), EffortChartStyle::Text, &theme)
+                        .into_iter()
+                        .map(|s| s.content.into_owned())
+                        .collect()
+                })
+                .collect();
+            for (expected, got) in ["◌ off", "◔ low", "◑ medium", "◕ high", "● xhigh", "✦ max"]
+                .iter()
+                .zip(&badges)
+            {
+                assert_eq!(got, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn items_flow_left_to_right_without_right_edge_gap_including_legacy_right_slot() {
+        let view = test_view();
+        let cfg = StatusBarConfig::default();
+        let row = render_row_text(&cfg, &view, 120, 1, false)[0].clone();
+
+        let effort_pos = row.find("high").expect("effort missing");
+        let ctx_pos = row.find("42%").expect("context missing");
+        let tok_pos = row.find("↑").expect("tokens missing");
+        let cost_pos = row.find("$0.042").expect("cost missing");
+
+        assert!(effort_pos < ctx_pos, "{row}");
+        assert!(ctx_pos < tok_pos, "{row}");
+        assert!(tok_pos < cost_pos, "{row}");
+        // Context 紧跟在 Effort 之后（双空格分隔），不再被推到最右端留出大段空白
+        assert!(row[effort_pos..ctx_pos].chars().count() < 20, "{row}");
+        assert!(display_width(&row) < 96, "expected trailing space: {row}");
+
+        // 旧配置中把 context/tokens/cost 放在 right 槽位时也按相同顺序靠左依次排列，且不重复
+        let legacy = StatusBarConfig {
+            left: vec![
+                StatusItemKind::Mode,
+                StatusItemKind::Sandbox,
+                StatusItemKind::Model,
+                StatusItemKind::Effort,
+            ],
+            right: vec![
+                StatusItemKind::Context,
+                StatusItemKind::Tokens,
+                StatusItemKind::Cost,
+            ],
+            ..StatusBarConfig::default()
+        };
+        assert_eq!(legacy.matching_preset(), Some(StatusBarPreset::Balanced));
+        let legacy_row = render_row_text(&legacy, &view, 120, 1, false)[0].clone();
+        assert_eq!(legacy_row, row);
+    }
+
+    #[test]
+    fn single_line_preset_narrow_eight_cols_overflow_continue_and_mono_effort() {
+        let mut sl = StatusBarConfig::from_preset(StatusBarPreset::Balanced);
+        sl.second_left.clear();
+        sl.second_right.push(StatusItemKind::Cost);
+        assert_eq!(sl.matching_preset(), Some(StatusBarPreset::Balanced));
+
+        // 宽度 8 时不留 2 格左边距；前置超宽项溢出后继续保留后续可放下的短项
+        let mut view = test_view();
+        view.git_branch = Some("feature/very-long-branch-name-for-overflow");
+        let narrow = StatusBarConfig {
+            left: vec![StatusItemKind::ScreenMode],
+            right: Vec::new(),
+            ..StatusBarConfig::default()
+        };
+        let mut view_fs = test_view();
+        view_fs.is_fullscreen = true;
+        let row8 = render_row_text(&narrow, &view_fs, 8, 1, false)[0].clone();
+        assert_eq!(row8, "FULL");
+
+        let overflow_cfg = StatusBarConfig {
+            left: vec![
+                StatusItemKind::Model,
+                StatusItemKind::Git,
+                StatusItemKind::Cost,
+            ],
+            right: Vec::new(),
+            ..StatusBarConfig::default()
+        };
+        let row36 = render_row_text(&overflow_cfg, &view, 36, 1, false)[0].clone();
+        assert!(!row36.contains("very-long-branch"), "{row36:?}");
+        assert!(row36.contains("$0.042"), "{row36:?}");
+
+        let mono = ThemePalette::adaptive(false);
+        assert_ne!(mono.effort_low, mono.effort_medium);
     }
 }

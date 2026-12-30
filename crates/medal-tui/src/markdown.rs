@@ -9,7 +9,10 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use crate::theme::ThemePalette;
-use crate::wrap::{display_width, truncate_str_to_width, wrap_line};
+use crate::wrap::{
+    VisualLineMeta, display_width, rewrap_visual_line_with_meta, truncate_str_to_width, wrap_line,
+    wrap_line_with_meta,
+};
 
 const STREAM_CODE_FENCE_CHUNK_LINES: usize = 12;
 const MAX_CODE_FRAME_WIDTH: u16 = 110;
@@ -96,7 +99,7 @@ fn prefix_fingerprint(full_md: &str, prefix_len: usize) -> u64 {
 }
 
 /// 增量流式 Markdown 渲染缓存：仅在块边界提交稳定行，每次流式增量只重排当前未定型尾段，
-/// 彻底消除 `/fullscreen` 与 `Ctrl+O` 实时视图中 O(N²) 全量重解析。
+/// 彻底消除 `/fullscreen` 实时视图中 O(N²) 全量重解析。
 #[derive(Debug, Default, Clone)]
 pub struct IncrementalMarkdownCache {
     width: u16,
@@ -109,7 +112,9 @@ pub struct IncrementalMarkdownCache {
     open_fence: Option<StreamingFence>,
     has_emitted_block: bool,
     committed_lines: Vec<Line<'static>>,
+    committed_meta: Vec<VisualLineMeta>,
     tail_lines: Vec<Line<'static>>,
+    tail_meta: Vec<VisualLineMeta>,
 }
 
 impl IncrementalMarkdownCache {
@@ -122,7 +127,9 @@ impl IncrementalMarkdownCache {
         self.open_fence = None;
         self.has_emitted_block = false;
         self.committed_lines.clear();
+        self.committed_meta.clear();
         self.tail_lines.clear();
+        self.tail_meta.clear();
     }
 
     /// 同步最新流式 Markdown 原文并按需增量推进已提交行与尾部预览行。
@@ -180,14 +187,14 @@ impl IncrementalMarkdownCache {
         theme: &ThemePalette,
         opts: MarkdownRenderOptions,
     ) {
-        let mut newly_committed = Vec::new();
+        let mut newly_committed: Vec<(Line<'static>, VisualLineMeta)> = Vec::new();
         loop {
             let remaining = &full_md[self.source_committed_bytes..];
             if remaining.is_empty() {
                 break;
             }
             if let Some(mut sf) = self.open_fence.take() {
-                let consumed = emit_open_fence_committed(
+                let consumed = emit_open_fence_committed_with_meta(
                     remaining,
                     &mut sf,
                     max_width,
@@ -210,10 +217,10 @@ impl IncrementalMarkdownCache {
             match scan_commit_step(remaining) {
                 CommitStep::CompleteBlock(rel_end) => {
                     let rendered =
-                        render_markdown_with_options(&remaining[..rel_end], max_width, theme, opts);
+                        render_markdown_with_meta(&remaining[..rel_end], max_width, theme, opts);
                     if !rendered.is_empty() {
                         if self.has_emitted_block {
-                            newly_committed.push(Line::default());
+                            newly_committed.push((Line::default(), VisualLineMeta::default()));
                         }
                         newly_committed.extend(rendered);
                         self.has_emitted_block = true;
@@ -226,14 +233,11 @@ impl IncrementalMarkdownCache {
                     fence,
                 } => {
                     if self.has_emitted_block {
-                        newly_committed.push(Line::default());
+                        newly_committed.push((Line::default(), VisualLineMeta::default()));
                     }
-                    newly_committed.push(render_code_fence_header(
-                        &fence.lang,
-                        None,
-                        0,
-                        max_width,
-                        theme,
+                    newly_committed.push((
+                        render_code_fence_header(&fence.lang, None, 0, max_width, theme),
+                        VisualLineMeta::default(),
                     ));
                     self.has_emitted_block = true;
                     self.source_committed_bytes =
@@ -244,9 +248,11 @@ impl IncrementalMarkdownCache {
             }
         }
 
-        for raw in newly_committed {
-            self.committed_lines
-                .extend(wrap_line(&raw, max_width, None, None));
+        for (raw, meta) in newly_committed {
+            for (line, m) in rewrap_visual_line_with_meta(raw, meta, max_width) {
+                self.committed_lines.push(line);
+                self.committed_meta.push(m);
+            }
         }
     }
 
@@ -258,22 +264,25 @@ impl IncrementalMarkdownCache {
         opts: MarkdownRenderOptions,
     ) {
         self.tail_lines.clear();
+        self.tail_meta.clear();
         let tail_src = &full_md[self.source_committed_bytes..];
         if tail_src.is_empty() {
             return;
         }
         let rendered_tail = if let Some(sf) = &self.open_fence {
-            render_open_fence_tail(tail_src, sf, max_width, theme, opts)
+            render_open_fence_tail_with_meta(tail_src, sf, max_width, theme, opts)
         } else {
-            let mut rows = render_markdown_with_options(tail_src, max_width, theme, opts);
+            let mut rows = render_markdown_with_meta(tail_src, max_width, theme, opts);
             if self.has_emitted_block && !rows.is_empty() {
-                rows.insert(0, Line::default());
+                rows.insert(0, (Line::default(), VisualLineMeta::default()));
             }
             rows
         };
-        for raw in rendered_tail {
-            self.tail_lines
-                .extend(wrap_line(&raw, max_width, None, None));
+        for (raw, meta) in rendered_tail {
+            for (line, m) in rewrap_visual_line_with_meta(raw, meta, max_width) {
+                self.tail_lines.push(line);
+                self.tail_meta.push(m);
+            }
         }
     }
 
@@ -282,9 +291,19 @@ impl IncrementalMarkdownCache {
         &self.committed_lines
     }
 
+    /// 返回已稳定定型行的软折与装饰槽元数据切片。
+    pub(crate) fn committed_meta(&self) -> &[VisualLineMeta] {
+        &self.committed_meta
+    }
+
     /// 返回当前活跃未定型尾段的折行渲染结果切片。
     pub fn tail_lines(&self) -> &[Line<'static>] {
         &self.tail_lines
+    }
+
+    /// 返回当前活跃未定型尾段的软折与装饰槽元数据切片。
+    pub(crate) fn tail_meta(&self) -> &[VisualLineMeta] {
+        &self.tail_meta
     }
 
     /// 返回当前流式 Markdown 渲染后的总视觉行数。
@@ -533,6 +552,21 @@ fn emit_open_fence_committed(
     opts: MarkdownRenderOptions,
     out: &mut Vec<Line<'static>>,
 ) -> usize {
+    let mut with_meta = Vec::new();
+    let consumed =
+        emit_open_fence_committed_with_meta(remaining, sf, max_width, theme, opts, &mut with_meta);
+    out.extend(with_meta.into_iter().map(|(l, _)| l));
+    consumed
+}
+
+fn emit_open_fence_committed_with_meta(
+    remaining: &str,
+    sf: &mut StreamingFence,
+    max_width: u16,
+    theme: &ThemePalette,
+    opts: MarkdownRenderOptions,
+    out: &mut Vec<(Line<'static>, VisualLineMeta)>,
+) -> usize {
     let lang_lower = sf.lang.to_ascii_lowercase();
     let mut consumed = 0usize;
     let mut closed = false;
@@ -543,7 +577,10 @@ fn emit_open_fence_committed(
         }
         consumed = consumed.saturating_add(raw_line.len());
         if is_fence_closer(raw_line, sf.fence_char, sf.fence_len) {
-            out.push(render_code_fence_footer(0, max_width, theme));
+            out.push((
+                render_code_fence_footer(0, max_width, theme),
+                VisualLineMeta::default(),
+            ));
             closed = true;
             break;
         }
@@ -551,7 +588,7 @@ fn emit_open_fence_committed(
         let gutter_w = opts
             .show_line_numbers
             .then(|| sf.line_no.to_string().len().max(3));
-        out.extend(render_code_fence_body_line(
+        out.extend(render_code_fence_body_line_with_meta(
             line_text,
             &lang_lower,
             Some(sf.line_no),
@@ -575,6 +612,19 @@ fn render_open_fence_tail(
     theme: &ThemePalette,
     opts: MarkdownRenderOptions,
 ) -> Vec<Line<'static>> {
+    render_open_fence_tail_with_meta(remaining, sf, max_width, theme, opts)
+        .into_iter()
+        .map(|(l, _)| l)
+        .collect()
+}
+
+fn render_open_fence_tail_with_meta(
+    remaining: &str,
+    sf: &StreamingFence,
+    max_width: u16,
+    theme: &ThemePalette,
+    opts: MarkdownRenderOptions,
+) -> Vec<(Line<'static>, VisualLineMeta)> {
     let lang_lower = sf.lang.to_ascii_lowercase();
     let mut out = Vec::new();
     let mut consumed = 0usize;
@@ -584,7 +634,10 @@ fn render_open_fence_tail(
     for raw_line in remaining.split_inclusive('\n') {
         consumed = consumed.saturating_add(raw_line.len());
         if raw_line.ends_with('\n') && is_fence_closer(raw_line, sf.fence_char, sf.fence_len) {
-            out.push(render_code_fence_footer(0, max_width, theme));
+            out.push((
+                render_code_fence_footer(0, max_width, theme),
+                VisualLineMeta::default(),
+            ));
             closed = true;
             break;
         }
@@ -592,7 +645,7 @@ fn render_open_fence_tail(
         let gutter_w = opts
             .show_line_numbers
             .then(|| next_no.to_string().len().max(3));
-        out.extend(render_code_fence_body_line(
+        out.extend(render_code_fence_body_line_with_meta(
             line_text,
             &lang_lower,
             Some(next_no),
@@ -604,9 +657,9 @@ fn render_open_fence_tail(
         next_no = next_no.saturating_add(1);
     }
     if closed && consumed < remaining.len() {
-        let rest = render_markdown_with_options(&remaining[consumed..], max_width, theme, opts);
+        let rest = render_markdown_with_meta(&remaining[consumed..], max_width, theme, opts);
         if !rest.is_empty() {
-            out.push(Line::default());
+            out.push((Line::default(), VisualLineMeta::default()));
             out.extend(rest);
         }
     }
@@ -773,6 +826,19 @@ pub fn render_markdown_with_options(
     theme: &ThemePalette,
     render_opts: MarkdownRenderOptions,
 ) -> Vec<Line<'static>> {
+    render_markdown_with_meta(input, width, theme, render_opts)
+        .into_iter()
+        .map(|(l, _)| l)
+        .collect()
+}
+
+/// 按自定义 [`MarkdownRenderOptions`] 渲染 Markdown 并附带软折与装饰槽元数据。
+pub(crate) fn render_markdown_with_meta(
+    input: &str,
+    width: u16,
+    theme: &ThemePalette,
+    render_opts: MarkdownRenderOptions,
+) -> Vec<(Line<'static>, VisualLineMeta)> {
     let max_width = width.max(8);
     let opts = Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
@@ -783,7 +849,7 @@ pub fn render_markdown_with_options(
     for event in parser {
         renderer.handle_event(event);
     }
-    renderer.finish()
+    renderer.finish_with_meta()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -866,7 +932,7 @@ struct MarkdownRenderer<'a> {
     max_width: u16,
     theme: &'a ThemePalette,
     render_opts: MarkdownRenderOptions,
-    out: Vec<Line<'static>>,
+    out: Vec<(Line<'static>, VisualLineMeta)>,
     cur_spans: Vec<Span<'static>>,
     style_stack: Vec<Style>,
     list_stack: Vec<Option<u64>>,
@@ -927,6 +993,10 @@ impl<'a> MarkdownRenderer<'a> {
         Some(Span::styled(format!("{indent}{bars}"), self.theme.quote))
     }
 
+    fn push_hard_line(&mut self, line: Line<'static>) {
+        self.out.push((line, VisualLineMeta::default()));
+    }
+
     fn flush_paragraph(&mut self) {
         if self.cur_spans.is_empty() {
             return;
@@ -934,21 +1004,32 @@ impl<'a> MarkdownRenderer<'a> {
         let line = Line::from(std::mem::take(&mut self.cur_spans));
         let list_depth = self.list_stack.len();
         if let Some(prefix) = self.quote_prefix() {
-            self.out.extend(wrap_line(
+            self.out.extend(wrap_line_with_meta(
                 &line,
                 self.max_width,
                 Some(prefix.clone()),
                 Some(&prefix),
+                false,
             ));
         } else if list_depth > 0 {
             let indent = "  ".repeat(list_depth.saturating_sub(1));
             let first = Span::styled(indent.clone(), self.theme.normal);
             let cont = Span::styled(format!("{indent}  "), self.theme.normal);
-            self.out
-                .extend(wrap_line(&line, self.max_width, Some(first), Some(&cont)));
+            self.out.extend(wrap_line_with_meta(
+                &line,
+                self.max_width,
+                Some(first),
+                Some(&cont),
+                false,
+            ));
         } else {
-            self.out
-                .extend(wrap_line(&line, self.max_width, None, None));
+            self.out.extend(wrap_line_with_meta(
+                &line,
+                self.max_width,
+                None,
+                None,
+                false,
+            ));
         }
     }
 
@@ -958,7 +1039,7 @@ impl<'a> MarkdownRenderer<'a> {
         let indent = "  ".repeat(self.list_stack.len().saturating_sub(1));
         let depth_bars = self.quote_stack.len().saturating_sub(1);
         let outer = "│ ".repeat(depth_bars);
-        self.out.push(Line::from(Span::styled(
+        self.push_hard_line(Line::from(Span::styled(
             format!("{indent}{outer}┃ {icon} {label}"),
             style,
         )));
@@ -1014,11 +1095,11 @@ impl<'a> MarkdownRenderer<'a> {
             Event::Rule => {
                 self.flush_paragraph();
                 let rule_w = usize::from(self.max_width.min(60));
-                self.out.push(Line::from(Span::styled(
+                self.push_hard_line(Line::from(Span::styled(
                     "─".repeat(rule_w),
                     self.theme.divider,
                 )));
-                self.out.push(Line::default());
+                self.push_hard_line(Line::default());
             }
             Event::Html(html) | Event::InlineHtml(html) => {
                 if let Some((_, code)) = &mut self.code_block {
@@ -1142,18 +1223,18 @@ impl<'a> MarkdownRenderer<'a> {
                 self.flush_paragraph();
                 if lvl == Some(HeadingLevel::H1) && self.heading_chars > 0 {
                     let rule_w = self.heading_chars.min(usize::from(self.max_width));
-                    self.out.push(Line::from(Span::styled(
+                    self.push_hard_line(Line::from(Span::styled(
                         "─".repeat(rule_w),
                         self.theme.divider,
                     )));
                 }
                 self.heading_chars = 0;
-                self.out.push(Line::default());
+                self.push_hard_line(Line::default());
             }
             TagEnd::Paragraph => {
                 self.flush_paragraph();
                 if self.list_stack.is_empty() && self.quote_stack.is_empty() {
-                    self.out.push(Line::default());
+                    self.push_hard_line(Line::default());
                 }
             }
             TagEnd::BlockQuote(_) => {
@@ -1161,13 +1242,13 @@ impl<'a> MarkdownRenderer<'a> {
                 self.style_stack.pop();
                 self.quote_stack.pop();
                 if self.quote_stack.is_empty() {
-                    self.out.push(Line::default());
+                    self.push_hard_line(Line::default());
                 }
             }
             TagEnd::CodeBlock => {
                 if let Some((lang, code)) = self.code_block.take() {
                     let indent = self.list_stack.len().saturating_mul(2);
-                    self.out.extend(render_fenced_code_block(
+                    self.out.extend(render_fenced_code_block_with_meta(
                         &lang,
                         &code,
                         indent,
@@ -1175,14 +1256,14 @@ impl<'a> MarkdownRenderer<'a> {
                         self.theme,
                         self.render_opts,
                     ));
-                    self.out.push(Line::default());
+                    self.push_hard_line(Line::default());
                 }
             }
             TagEnd::List(_) => {
                 self.flush_paragraph();
                 self.list_stack.pop();
                 if self.list_stack.is_empty() {
-                    self.out.push(Line::default());
+                    self.push_hard_line(Line::default());
                 }
             }
             TagEnd::Item => self.flush_paragraph(),
@@ -1220,8 +1301,10 @@ impl<'a> MarkdownRenderer<'a> {
             }
             TagEnd::Table => {
                 if let Some(tb) = self.table_state.take() {
-                    self.out.extend(tb.render(self.max_width, self.theme));
-                    self.out.push(Line::default());
+                    for line in tb.render(self.max_width, self.theme) {
+                        self.push_hard_line(line);
+                    }
+                    self.push_hard_line(Line::default());
                 }
             }
             _ => {}
@@ -1356,9 +1439,9 @@ impl<'a> MarkdownRenderer<'a> {
             .push(Span::styled(rendered, self.theme.code_inline));
     }
 
-    fn finish(mut self) -> Vec<Line<'static>> {
+    fn finish_with_meta(mut self) -> Vec<(Line<'static>, VisualLineMeta)> {
         self.flush_paragraph();
-        while self.out.last().is_some_and(|l| l.spans.is_empty()) {
+        while self.out.last().is_some_and(|(l, _)| l.spans.is_empty()) {
             self.out.pop();
         }
         self.out
@@ -1421,6 +1504,23 @@ fn render_code_fence_body_line(
     max_width: u16,
     theme: &ThemePalette,
 ) -> Vec<Line<'static>> {
+    render_code_fence_body_line_with_meta(
+        raw, lang_lower, line_no, gutter_w, indent, max_width, theme,
+    )
+    .into_iter()
+    .map(|(l, _)| l)
+    .collect()
+}
+
+fn render_code_fence_body_line_with_meta(
+    raw: &str,
+    lang_lower: &str,
+    line_no: Option<usize>,
+    gutter_w: Option<usize>,
+    indent: usize,
+    max_width: u16,
+    theme: &ThemePalette,
+) -> Vec<(Line<'static>, VisualLineMeta)> {
     let highlighted = highlight_code_line(raw, lang_lower, theme);
     let pad = " ".repeat(indent);
     let avail_w = max_width.saturating_sub(u16::try_from(indent).unwrap_or(u16::MAX));
@@ -1437,11 +1537,12 @@ fn render_code_fence_body_line(
             Span::styled(format!("{pad}│ "), theme.code_fence),
         )
     };
-    wrap_line(
+    wrap_line_with_meta(
         &highlighted,
         max_width.max(8),
         Some(first_pfx),
         Some(&cont_pfx),
+        true,
     )
 }
 
@@ -1454,14 +1555,14 @@ fn render_code_fence_footer(indent: usize, max_width: u16, theme: &ThemePalette)
     ))
 }
 
-fn render_fenced_code_block(
+fn render_fenced_code_block_with_meta(
     lang: &str,
     code: &str,
     indent: usize,
     max_width: u16,
     theme: &ThemePalette,
     opts: MarkdownRenderOptions,
-) -> Vec<Line<'static>> {
+) -> Vec<(Line<'static>, VisualLineMeta)> {
     let lang_lower = lang.to_ascii_lowercase();
     let raw_lines: Vec<&str> = code.trim_end_matches('\n').lines().collect();
     let body_lines = if raw_lines.is_empty() {
@@ -1475,16 +1576,13 @@ fn render_fenced_code_block(
         .then(|| line_count.to_string().len().max(2));
 
     let mut out = Vec::with_capacity(line_count + 2);
-    out.push(render_code_fence_header(
-        lang,
-        Some(line_count),
-        indent,
-        max_width,
-        theme,
+    out.push((
+        render_code_fence_header(lang, Some(line_count), indent, max_width, theme),
+        VisualLineMeta::default(),
     ));
 
     for (idx, raw) in body_lines.iter().enumerate() {
-        out.extend(render_code_fence_body_line(
+        out.extend(render_code_fence_body_line_with_meta(
             raw,
             &lang_lower,
             Some(idx + 1),
@@ -1495,7 +1593,10 @@ fn render_fenced_code_block(
         ));
     }
 
-    out.push(render_code_fence_footer(indent, max_width, theme));
+    out.push((
+        render_code_fence_footer(indent, max_width, theme),
+        VisualLineMeta::default(),
+    ));
     out
 }
 

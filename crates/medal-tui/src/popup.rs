@@ -1,4 +1,4 @@
-//! 自动补全浮窗（`/` 命令、参数与异步 `@file` 模糊索引）、交互选择器、审批面板与 `Ctrl+O` 全屏查看器。
+//! 自动补全浮窗（`/` 命令、参数与异步 `@file` 模糊索引）、交互选择器与审批面板。
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -24,7 +24,6 @@ use crate::overlay_settings::SettingsOverlayState;
 use crate::overlay_statusbar::StatusBarOverlayState;
 use crate::theme::ThemePalette;
 use crate::transcript::format_tool_header;
-pub use crate::viewer::{LiveTurnView, TranscriptViewerState, ViewerKeyOutcome};
 use crate::wrap::{
     display_width, strip_model_vendor, truncate_line_to_width, truncate_str_to_width, wrap_line,
 };
@@ -401,12 +400,32 @@ impl AutocompletePopup {
         kind: AutocompleteKind,
         compact_model_display: bool,
     ) {
+        let same_context = self.visible && self.kind == kind && self.replace_range == (start, end);
+        let prev_selected_key = same_context
+            .then(|| {
+                self.items
+                    .get(self.selected)
+                    .map(|it| it.replacement.clone())
+            })
+            .flatten();
+        let prev_navigated = same_context && self.navigated;
+        let prev_selected = self.selected;
+        let prev_scroll = self.scroll;
+
         self.items = items;
         self.replace_range = (start, end);
-        self.selected = 0;
-        self.scroll = 0;
         self.visible = !self.items.is_empty();
-        self.navigated = false;
+        if self.visible && same_context {
+            self.selected = prev_selected_key
+                .and_then(|key| self.items.iter().position(|it| it.replacement == key))
+                .unwrap_or_else(|| prev_selected.min(self.items.len() - 1));
+            self.scroll = prev_scroll.min(self.selected);
+            self.navigated = prev_navigated;
+        } else {
+            self.selected = 0;
+            self.scroll = 0;
+            self.navigated = false;
+        }
         self.kind = if self.visible {
             kind
         } else {
@@ -896,18 +915,64 @@ fn complete_command_names(commands: &[SlashCommandItem], needle: &str) -> Vec<Co
     scored.into_iter().take(40).map(|(_, it)| it).collect()
 }
 
+fn needs_model_provider_prefix(models: &[ModelOption], m: &ModelOption) -> bool {
+    let duplicate_id = models
+        .iter()
+        .filter(|other| other.model_id == m.model_id)
+        .count()
+        > 1;
+    if duplicate_id {
+        return true;
+    }
+    let lower = m.model_id.to_ascii_lowercase();
+    let inferred = if lower.starts_with("claude-") {
+        "anthropic"
+    } else if lower.starts_with("gpt-")
+        || lower.starts_with("o1")
+        || lower.starts_with("o3")
+        || lower.starts_with("o4")
+        || lower.starts_with("chatgpt-")
+    {
+        "openai"
+    } else if lower.starts_with("deepseek-") {
+        "deepseek"
+    } else {
+        return false;
+    };
+    m.provider_id != inferred
+}
+
 fn complete_model_ids(models: &[ModelOption], needle: &str) -> Vec<CompletionItem> {
+    let by_provider = needle.contains('/');
     let mut scored: Vec<(i32, CompletionItem)> = models
         .iter()
+        .filter(|m| m.auth_ready)
         .filter_map(|m| {
-            let (score, idxs) = fuzzy_score(&m.model_id, needle)?;
+            let qualified = format!("{}/{}", m.provider_id, m.model_id);
+            let match_target = if by_provider { &qualified } else { &m.model_id };
+            let (score, idxs) = fuzzy_score(match_target, needle)?;
+            let needs_prefix = by_provider || needs_model_provider_prefix(models, m);
+            let insertion = if needs_prefix {
+                qualified.clone()
+            } else {
+                m.model_id.clone()
+            };
+            let (display, display_idxs) = if !by_provider && needs_prefix {
+                let offset = m.provider_id.len() + 1;
+                (
+                    qualified.clone(),
+                    idxs.into_iter().map(|i| i + offset).collect(),
+                )
+            } else {
+                (insertion.clone(), idxs)
+            };
             Some((
                 score,
                 CompletionItem {
-                    display: m.model_id.clone(),
-                    replacement: m.model_id.clone(),
+                    display,
+                    replacement: insertion,
                     description: format!("{} · {}k ctx", m.provider_id, m.context_window / 1000),
-                    match_indices: idxs,
+                    match_indices: display_idxs,
                     append_space: false,
                     continues_input: false,
                 },
@@ -2248,12 +2313,30 @@ pub struct ModelPickerState {
 }
 
 impl ModelPickerState {
-    /// 构造模型选择器状态。
+    /// 构造模型选择器状态（默认仅展示已完成登录或已配置可用凭据的模型）。
     pub fn new(models: Vec<ModelOption>) -> Self {
-        Self {
+        let mut st = Self {
             picker: PickerState::new("Switch Model", models, false),
-            ready_only: false,
+            ready_only: true,
             discovered: None,
+        };
+        st.refilter();
+        st
+    }
+
+    /// 是否存在任意已完成登录或可用凭据配置的模型。
+    pub fn has_any_ready(&self) -> bool {
+        self.picker.items.iter().any(|m| m.auth_ready)
+    }
+
+    /// 高亮当前正在使用的 `(provider_id, model_id)`。
+    pub fn select_active(&mut self, provider_id: &str, model_id: &str) {
+        if let Some(pos) = self.picker.filtered.iter().position(|(index, _)| {
+            let m = &self.picker.items[*index];
+            m.provider_id == provider_id && m.model_id == model_id
+        }) {
+            self.picker.selected = pos;
+            self.picker.sync_scroll();
         }
     }
 
@@ -2269,6 +2352,7 @@ impl ModelPickerState {
             })
         {
             self.picker.selected = pos;
+            self.picker.sync_scroll();
         }
     }
 
@@ -2423,6 +2507,11 @@ impl QuickSelectOverlayState {
                 continue;
             };
             let is_sel = idx == self.selected;
+            let row_rect = Rect::new(area.x, y, area.width, 1);
+            if self.command_name == "effort" {
+                render_effort_quick_select_row(item, is_sel, inner_w, row_rect, buf, theme);
+                continue;
+            }
             let row_st = if is_sel {
                 theme.selection
             } else {
@@ -2450,7 +2539,7 @@ impl QuickSelectOverlayState {
                 Span::styled(desc, desc_st),
                 Span::styled("  ", theme.border_focus),
             ])
-            .render(Rect::new(area.x, y, area.width, 1), buf);
+            .render(row_rect, buf);
         }
         render_box_bottom_hints(
             area,
@@ -2461,6 +2550,76 @@ impl QuickSelectOverlayState {
         );
         None
     }
+}
+
+fn render_effort_quick_select_row(
+    item: &QuickSelectItem,
+    is_sel: bool,
+    inner_w: usize,
+    row_rect: Rect,
+    buf: &mut Buffer,
+    theme: &ThemePalette,
+) {
+    let level = crate::status_bar::effort_level_from_str(&item.value);
+    let (_icon, meter_style, label_style) = theme.effort_badge(level);
+    let row_st = if is_sel {
+        theme.selection
+    } else {
+        theme.normal
+    };
+    let mark = if item.is_active { "✓ " } else { "  " };
+    let mark_st = if item.is_active && !is_sel {
+        theme.success
+    } else {
+        row_st
+    };
+    let m_st = if is_sel { theme.selection } else { meter_style };
+    let track_st = if is_sel {
+        theme.selection
+    } else {
+        theme.gauge_track
+    };
+    let lbl_st = if is_sel { theme.selection } else { label_style };
+
+    let mut left_spans = vec![Span::styled(mark, mark_st)];
+    if level > 0 {
+        left_spans.push(Span::styled("●".repeat(level), m_st));
+    }
+    if level < 5 {
+        left_spans.push(Span::styled("○".repeat(5 - level), track_st));
+    }
+    left_spans.push(Span::styled(format!(" {}", item.label), lbl_st));
+
+    let left_budget = (inner_w / 2).max(12);
+    let left_line = truncate_line_to_width(
+        &Line::from(left_spans),
+        u16::try_from(left_budget).unwrap_or(u16::MAX),
+    );
+    let left_w: usize = left_line
+        .spans
+        .iter()
+        .map(|s| display_width(s.content.as_ref()))
+        .sum();
+    let desc = truncate_str_to_width(&item.description, inner_w.saturating_sub(left_w + 2));
+    let pad = inner_w
+        .saturating_sub(left_w)
+        .saturating_sub(display_width(&desc));
+    let desc_st = if is_sel {
+        theme.selection
+    } else if item.locked {
+        theme.warn
+    } else {
+        theme.dim
+    };
+
+    let mut spans = vec![Span::styled("  ", theme.border_focus)];
+    spans.extend(left_line.spans);
+    if pad > 0 {
+        spans.push(Span::styled(" ".repeat(pad), row_st));
+    }
+    spans.push(Span::styled(desc, desc_st));
+    spans.push(Span::styled("  ", theme.border_focus));
+    Line::from(spans).render(row_rect, buf);
 }
 
 /// 当前正在底部占位的交互式模态覆盖层。
@@ -2527,8 +2686,29 @@ pub fn render_picker_box<T>(
     area: Rect,
     buf: &mut Buffer,
     theme: &ThemePalette,
+    format_row: impl FnMut(&T) -> (String, String, bool),
+    footer_hint: &str,
+) -> Option<(u16, u16)> {
+    render_picker_box_with_empty(
+        picker,
+        area,
+        buf,
+        theme,
+        format_row,
+        footer_hint,
+        "(no matching items)",
+    )
+}
+
+/// 同 [`render_picker_box`]，允许自定义空状态引导文本。
+pub fn render_picker_box_with_empty<T>(
+    picker: &PickerState<T>,
+    area: Rect,
+    buf: &mut Buffer,
+    theme: &ThemePalette,
     mut format_row: impl FnMut(&T) -> (String, String, bool),
     footer_hint: &str,
+    empty_message: &str,
 ) -> Option<(u16, u16)> {
     if area.width < 16 || area.height < 4 {
         return None;
@@ -2548,7 +2728,7 @@ pub fn render_picker_box<T>(
     }
 
     if picker.filtered.is_empty() {
-        let msg = truncate_str_to_width("(no matching items)", inner_w);
+        let msg = truncate_str_to_width(empty_message, inner_w);
         let pad = inner_w.saturating_sub(display_width(&msg));
         Line::from(vec![
             Span::styled("  ", theme.border_focus),
@@ -2747,7 +2927,7 @@ pub fn render_help_overlay(
 
     let mut rows = vec![
         "Enter submit / steer  |  Alt+Enter queue / newline  |  Shift+Enter newline".to_owned(),
-        "Shift+Tab mode  |  Ctrl+P models  |  Ctrl+T thinking  |  Ctrl+O inspect / click expand"
+        "Shift+Tab mode  |  Ctrl+P models  |  Ctrl+T thinking  |  Alt+E/Click expand  |  Ctrl+Shift+C/Alt+C/Drag copy"
             .to_owned(),
         "Esc cancel/close  |  Esc Esc rewind  |  /login keys  |  /settings prefs  |  /doctor fix"
             .to_owned(),
@@ -2818,8 +2998,6 @@ pub fn render_help_overlay(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transcript::{TranscriptEntry, TranscriptLog};
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     #[test]
     fn fuzzy_matcher_ranks_prefix_and_segments_higher_and_tracks_indices() {
@@ -3005,88 +3183,6 @@ mod tests {
     }
 
     #[test]
-    fn transcript_viewer_wraps_long_lines_and_handles_narrowing_search_reverse_without_panic() {
-        let theme = ThemePalette::adaptive(false);
-        let mut log = TranscriptLog::new();
-        log.push(TranscriptEntry::LocalShell {
-            command: format!("echo {}", "alpha_long_token_".repeat(5)),
-            exit_code: Some(0),
-            notice: Some("beta_unique_hit".to_owned()),
-        });
-        log.push(TranscriptEntry::Notice {
-            text: "alpha one\nalpha two\nalpha three\nalpha four\nalpha five\nalpha six".to_owned(),
-            is_error: false,
-        });
-
-        let mut viewer = TranscriptViewerState::default();
-        viewer.open(log.entries());
-
-        let area = Rect::new(0, 0, 40, 10);
-        let mut buf = Buffer::empty(area);
-        viewer.render(area, &mut buf, &log, &theme);
-
-        // 先搜多命中词 "alpha" 并按 'n' 把 current_match 推进到 > 1
-        viewer.handle_key(
-            KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE),
-            &log,
-            10,
-        );
-        for c in "alpha".chars() {
-            viewer.handle_key(
-                KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
-                &log,
-                10,
-            );
-        }
-        viewer.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &log, 10);
-        viewer.render(area, &mut buf, &log, &theme);
-        for _ in 0..4 {
-            viewer.handle_key(
-                KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
-                &log,
-                10,
-            );
-        }
-        assert!(viewer.current_match > 1);
-
-        // 改搜仅 1 次命中的 "beta_unique_hit"，未重新 render 前直接按 'N' 也不得越界 panic
-        viewer.handle_key(
-            KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE),
-            &log,
-            10,
-        );
-        for c in "beta_unique_hit".chars() {
-            viewer.handle_key(
-                KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
-                &log,
-                10,
-            );
-        }
-        viewer.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &log, 10);
-        viewer.render(area, &mut buf, &log, &theme);
-        assert_eq!(viewer.search_matches.len(), 1);
-        viewer.handle_key(
-            KeyEvent::new(KeyCode::Char('N'), KeyModifiers::NONE),
-            &log,
-            10,
-        );
-        assert_eq!(viewer.current_match, 0);
-
-        // 长 LocalShell 命令折行后应完整出现在正文列中（排除右侧 1 列滚动条）而非被丢弃
-        viewer.scroll = 0;
-        viewer.search_query.clear();
-        let mut b = Buffer::empty(area);
-        viewer.render(area, &mut b, &log, &theme);
-        let mut unwrapped = String::new();
-        for y in 1..9 {
-            let row: String = (2..39).map(|x| b.cell((x, y)).unwrap().symbol()).collect();
-            unwrapped.push_str(row.trim_end());
-        }
-        assert!(unwrapped.contains("beta_unique_hit"));
-        assert_eq!(unwrapped.matches("alpha_long_token_").count(), 5);
-    }
-
-    #[test]
     fn autocomplete_matches_aliases_quotes_spaces_and_scrolls_short_terminal() {
         let theme = ThemePalette::adaptive(false);
         let cmds = vec![
@@ -3264,5 +3360,102 @@ mod tests {
             .collect();
         assert!(line_text.contains("deepseek-v4.1-flash"), "{line_text}");
         assert!(!line_text.contains("workbuddy-ai/"), "{line_text}");
+    }
+
+    #[test]
+    fn model_autocomplete_excludes_unauthenticated_models() {
+        let cmds = vec![SlashCommandItem {
+            name: "model".to_owned(),
+            aliases: vec!["m".to_owned()],
+            category: "Model".to_owned(),
+            arg_hint: Some("[model_id]".to_owned()),
+            summary: "Switch model".to_owned(),
+            completer: SlashCompleterKind::ModelId,
+        }];
+        let models = vec![
+            ModelOption {
+                provider_id: "anthropic".to_owned(),
+                model_id: "claude-sonnet-5-6".to_owned(),
+                display_name: "Sonnet".to_owned(),
+                protocol: WireProtocol::AnthropicMessages,
+                context_window: 1_000_000,
+                max_output_tokens: 128_000,
+                supports_thinking: true,
+                input_per_mtok: None,
+                output_per_mtok: None,
+                auth_ready: false,
+                auth_tag: Some("no key".to_owned()),
+            },
+            ModelOption {
+                provider_id: "my-gw".to_owned(),
+                model_id: "qwen3-coder".to_owned(),
+                display_name: "Qwen3 Coder".to_owned(),
+                protocol: WireProtocol::OpenAiChat,
+                context_window: 128_000,
+                max_output_tokens: 16_000,
+                supports_thinking: true,
+                input_per_mtok: None,
+                output_per_mtok: None,
+                auth_ready: true,
+                auth_tag: Some("auth.json".to_owned()),
+            },
+        ];
+        let files = FileIndex::default();
+        let mut popup = AutocompletePopup::default();
+        popup.recompute("/model ", 7, &cmds, &models, &[], &[], &files);
+        assert!(popup.visible);
+        assert_eq!(popup.items.len(), 1);
+        assert_eq!(popup.items[0].replacement, "qwen3-coder");
+
+        popup.recompute("/model my-gw/", 13, &cmds, &models, &[], &[], &files);
+        assert!(popup.visible);
+        assert_eq!(popup.items[0].replacement, "my-gw/qwen3-coder");
+    }
+
+    #[test]
+    fn effort_quick_select_renders_distinct_meters_and_styles() {
+        let theme = ThemePalette::adaptive(true);
+        let qs = QuickSelectOverlayState::new(
+            "Thinking Effort (/effort)",
+            "effort",
+            vec![
+                QuickSelectItem {
+                    value: "low".to_owned(),
+                    label: "low".to_owned(),
+                    description: "Low".to_owned(),
+                    is_active: false,
+                    locked: false,
+                },
+                QuickSelectItem {
+                    value: "high".to_owned(),
+                    label: "high".to_owned(),
+                    description: "High".to_owned(),
+                    is_active: true,
+                    locked: false,
+                },
+                QuickSelectItem {
+                    value: "max".to_owned(),
+                    label: "max".to_owned(),
+                    description: "Max".to_owned(),
+                    is_active: false,
+                    locked: false,
+                },
+            ],
+        );
+        let area = Rect::new(0, 0, 54, 5);
+        let mut buf = Buffer::empty(area);
+        qs.render(area, &mut buf, &theme);
+
+        let row_str = |y: u16| -> String {
+            (0..54)
+                .map(|x| buf.cell((x, y)).unwrap().symbol())
+                .collect()
+        };
+        assert!(row_str(1).contains("●○○○○ low"), "{}", row_str(1));
+        assert!(row_str(2).contains("✓ ●●●○○ high"), "{}", row_str(2));
+        assert!(row_str(3).contains("●●●●● max"), "{}", row_str(3));
+        // Unselected rows use per-level distinct dot colors
+        assert_eq!(buf.cell((4, 1)).unwrap().style().fg, theme.effort_low.fg);
+        assert_eq!(buf.cell((4, 3)).unwrap().style().fg, theme.effort_max.fg);
     }
 }

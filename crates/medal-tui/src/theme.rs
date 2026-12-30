@@ -100,6 +100,8 @@ pub struct ThemePalette {
     pub tool_meta: Style,
     /// 普通容器边框。
     pub border: Style,
+    /// 输入框柔和灰白细边框。
+    pub composer_border: Style,
     /// 激活态 / 弹窗边框。
     pub border_focus: Style,
     /// 本地 `!shell` 逃逸模式边框与提示符。
@@ -136,6 +138,18 @@ pub struct ThemePalette {
     pub token_out: Style,
     /// Token 指示：Prompt Cache 命中样式。
     pub token_cache: Style,
+    /// 推理强度：`off`。
+    pub effort_off: Style,
+    /// 推理强度：`low`。
+    pub effort_low: Style,
+    /// 推理强度：`medium`。
+    pub effort_medium: Style,
+    /// 推理强度：`high`。
+    pub effort_high: Style,
+    /// 推理强度：`xhigh`。
+    pub effort_xhigh: Style,
+    /// 推理强度：`max`。
+    pub effort_max: Style,
 }
 
 impl ThemePalette {
@@ -205,6 +219,7 @@ impl ThemePalette {
             tool_err: bold.patch(underline),
             tool_meta: dim,
             border: dim,
+            composer_border: dim,
             border_focus: bold,
             shell_accent: bold,
             selection: reversed,
@@ -223,6 +238,12 @@ impl ThemePalette {
             token_in: Style::default(),
             token_out: bold,
             token_cache: dim,
+            effort_off: dim,
+            effort_low: Style::default(),
+            effort_medium: Style::default().add_modifier(Modifier::ITALIC),
+            effort_high: bold,
+            effort_xhigh: bold.patch(underline),
+            effort_max: bold.patch(reversed),
         }
     }
 
@@ -280,6 +301,7 @@ impl ThemePalette {
             tool_err: fg(Color::Red),
             tool_meta: dim,
             border: dim,
+            composer_border: fg(Color::Gray).add_modifier(Modifier::DIM),
             border_focus: fg(Color::Cyan),
             shell_accent: fg_bold(Color::Yellow),
             selection: bold.add_modifier(Modifier::REVERSED),
@@ -298,6 +320,24 @@ impl ThemePalette {
             token_in: fg(Color::Cyan),
             token_out: fg(Color::Green),
             token_cache: fg(Color::Yellow),
+            effort_off: dim,
+            effort_low: fg(Color::Green),
+            effort_medium: fg(Color::Cyan),
+            effort_high: fg_bold(Color::Yellow),
+            effort_xhigh: fg_bold(Color::Magenta),
+            effort_max: fg_bold(Color::Red),
+        }
+    }
+
+    /// 返回指定推理强度档位（`0=off, 1=low, 2=medium, 3=high, 4=xhigh, 5=max`）的图标、度量条样式与标签样式。
+    pub const fn effort_badge(&self, level: usize) -> (&'static str, Style, Style) {
+        match level {
+            0 => ("◌", self.gauge_track, self.effort_off),
+            1 => ("◔", self.effort_low, self.effort_low),
+            2 => ("◑", self.effort_medium, self.effort_medium),
+            3 => ("◕", self.effort_high, self.effort_high),
+            4 => ("●", self.effort_xhigh, self.effort_xhigh),
+            _ => ("✦", self.effort_max, self.effort_max),
         }
     }
 
