@@ -218,6 +218,21 @@ impl SessionController {
                 let (count, _) = self.reload_memory().await;
                 format!("Saved load_project_memory = {enabled} ({count} file(s))")
             }
+            "theme" => {
+                let preset = medal_tui::ThemePreset::parse(trimmed).ok_or_else(|| {
+                    CliError::Parse(format!(
+                        "unknown theme preset '{trimmed}'; expected auto, dark, light, high_contrast, or truecolor"
+                    ))
+                })?;
+                let mut next_theme = self.cfg.tui_theme.clone();
+                next_theme.preset = preset;
+                let tui_entry = glob.tui.get_or_insert_with(Default::default);
+                tui_entry.theme = Some(next_theme.clone());
+                self.save_setting("tui", Some("theme"), &glob)?;
+                self.cfg.tui.theme = next_theme.clone();
+                self.cfg.tui_theme = next_theme;
+                format!("Saved tui.theme.preset = {}", preset.label())
+            }
             "fullscreen" | "mouse_scroll" | "markdown_line_numbers" => {
                 return self.apply_tui_setting(key, trimmed, &mut glob);
             }

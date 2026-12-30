@@ -278,7 +278,7 @@ impl UserQuestionOverlayState {
             " Question ".to_owned()
         };
         let mode_tag = req.multi_select.then_some(("multi-select", theme.info));
-        render_box_top(area, buf, &badge, mode_tag, theme.border_focus, theme.brand);
+        render_box_top(area, buf, &badge, mode_tag, theme.rule, theme.brand);
 
         let inner_w = usize::from(area.width).saturating_sub(4);
         let max_body = usize::from(area.height.saturating_sub(2));
@@ -367,7 +367,7 @@ impl UserQuestionOverlayState {
         } else {
             &[("↑/↓", "move"), ("Enter", "select"), ("Esc", "skip")]
         };
-        render_box_bottom_hints(area, buf, hints, theme.border_focus, theme);
+        render_box_bottom_hints(area, buf, hints, theme.rule, theme);
 
         cursor_pos
     }

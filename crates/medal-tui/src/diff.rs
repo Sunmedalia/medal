@@ -411,7 +411,7 @@ fn append_truncation_footer(
         lines.truncate(limit);
         let hidden = total_lines.saturating_sub(limit);
         lines.push(Line::from(Span::styled(
-            format!("  … +{hidden} more diff line(s) (/fs to expand)"),
+            format!("  … +{hidden} more diff line(s)"),
             theme.dim,
         )));
     }

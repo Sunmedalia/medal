@@ -358,12 +358,13 @@ fn tui_and_statusbar_toml_roundtrip_comment_preservation_and_cli_precedence() {
     let legacy_path = dir.path().join("legacy_help.toml");
     std::fs::write(
         &legacy_path,
-        "[tui.status_bar]\nright = [\"context\", \"tokens\", \"cost\", \"help\"]\n",
+        "[tui.status_bar]\nright = [\"model\", \"effort\", \"context\", \"tokens\", \"cost\", \"help\"]\n",
     )
     .unwrap();
     let legacy = load_toml_file(&legacy_path).unwrap().unwrap();
     let legacy_sb = legacy.tui.as_ref().unwrap().status_bar.as_ref().unwrap();
     assert_eq!(legacy_sb.matching_preset(), Some(StatusBarPreset::Balanced));
+    assert!(!legacy_sb.right.contains(&medal_tui::StatusItemKind::Help));
 
     // CLI `--fullscreen` overrides global `fullscreen = false`
     let auth = AuthStore::new();

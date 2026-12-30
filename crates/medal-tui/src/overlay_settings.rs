@@ -12,7 +12,7 @@ use crate::chrome::{
 };
 use crate::composer::SingleLineInput;
 use crate::state::TuiAction;
-use crate::theme::ThemePalette;
+use crate::theme::{ThemePalette, ThemePreset};
 use crate::wrap::{compact_model_display, display_width, truncate_str_to_width};
 
 const MAX_SETTINGS_ROWS: usize = 10;
@@ -55,6 +55,8 @@ pub struct SettingsSnapshot {
     pub mouse_scroll: bool,
     /// 是否在代码块左侧展示行号。
     pub markdown_line_numbers: bool,
+    /// 当前生效的终端配色主题预设。
+    pub theme_preset: ThemePreset,
     /// 设置写入的配置文件路径。
     pub config_path: String,
     /// 当前模型凭据来源摘要。
@@ -71,6 +73,7 @@ enum SettingItemKind {
     Sandbox,
     ProjectMemory,
     LiveThinking,
+    ThemePreset,
     FullscreenMode,
     MouseScroll,
     MarkdownLineNumbers,
@@ -131,6 +134,7 @@ impl SettingsOverlayState {
             SettingItemKind::BaseUrl,
             SettingItemKind::LiveThinking,
             SettingItemKind::Section("Interface & Appearance"),
+            SettingItemKind::ThemePreset,
             SettingItemKind::FullscreenMode,
             SettingItemKind::MouseScroll,
             SettingItemKind::MarkdownLineNumbers,
@@ -358,6 +362,17 @@ impl SettingsOverlayState {
                 self.snapshot.show_live_thinking = next;
                 update("show_live_thinking", next.to_string())
             }
+            SettingItemKind::ThemePreset => {
+                let choices = ["auto", "dark", "light", "high_contrast", "truecolor"];
+                let current = match self.snapshot.theme_preset {
+                    ThemePreset::Auto => "auto",
+                    ThemePreset::Dark => "dark",
+                    ThemePreset::Light => "light",
+                    ThemePreset::HighContrast => "high_contrast",
+                    ThemePreset::Truecolor => "truecolor",
+                };
+                update("theme", cycle_choice(&choices, current, forward).to_owned())
+            }
             SettingItemKind::FullscreenMode => {
                 let next = !self.snapshot.fullscreen;
                 self.snapshot.fullscreen = next;
@@ -402,9 +417,9 @@ impl SettingsOverlayState {
         render_box_top(
             area,
             buf,
-            " Settings ",
-            Some((&format!(" {} ", self.snapshot.config_path), theme.dim)),
-            theme.border_focus,
+            "Settings",
+            Some((&self.snapshot.config_path, theme.dim)),
+            theme.rule,
             theme.brand,
         );
 
@@ -478,8 +493,14 @@ impl SettingsOverlayState {
         };
 
         let left_budget = (inner_w / 2).max(16).min(inner_w);
-        let left_txt = truncate_str_to_width(&format!("  {label}"), left_budget);
-        let left_w = display_width(&left_txt);
+        let marker = if is_sel { "▸ " } else { "  " };
+        let marker_st = if is_sel {
+            theme.selection_marker
+        } else {
+            theme.dim
+        };
+        let left_label = truncate_str_to_width(label, left_budget.saturating_sub(2));
+        let left_w = 2 + display_width(&left_label);
         let right_budget = inner_w.saturating_sub(left_w).saturating_sub(2);
         let (right_spans, right_w) = if kind == SettingItemKind::Effort {
             let level = crate::status_bar::effort_level_from_str(&self.snapshot.effort);
@@ -525,11 +546,12 @@ impl SettingsOverlayState {
         let pad_mid = inner_w.saturating_sub(left_w).saturating_sub(right_w);
 
         let mut row_spans = vec![
-            Span::styled(left_txt, row_style),
+            Span::styled(marker, marker_st),
+            Span::styled(left_label, row_style),
             Span::styled(" ".repeat(pad_mid), row_style),
         ];
         row_spans.extend(right_spans);
-        render_box_row(row_rect, buf, theme.border_focus, row_spans);
+        render_box_row(row_rect, buf, theme.rule, row_spans);
 
         if let Some((edit_idx, _)) = &self.editing
             && *edit_idx == idx
@@ -573,7 +595,7 @@ impl SettingsOverlayState {
                 ("Esc", "close"),
             ]
         };
-        render_box_bottom_hints(area, buf, hints, theme.border_focus, theme);
+        render_box_bottom_hints(area, buf, hints, theme.rule, theme);
     }
 
     fn sandbox_label(&self) -> String {
@@ -650,6 +672,11 @@ impl SettingsOverlayState {
 
     fn secondary_row_label_and_value(&self, kind: SettingItemKind) -> (&'static str, String, bool) {
         match kind {
+            SettingItemKind::ThemePreset => (
+                "Color Theme",
+                self.snapshot.theme_preset.label().to_owned(),
+                false,
+            ),
             SettingItemKind::FullscreenMode => (
                 "Fullscreen Mode (/fs)",
                 on_off(self.snapshot.fullscreen),

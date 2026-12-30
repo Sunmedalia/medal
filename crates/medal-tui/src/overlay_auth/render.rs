@@ -38,8 +38,8 @@ impl AuthOverlayState {
         theme: &ThemePalette,
         tick_count: u64,
     ) -> (u16, u16) {
-        let title = " Connections ";
-        render_box_top(area, buf, title, None, theme.border_focus, theme.brand);
+        let title = "Connections";
+        render_box_top(area, buf, title, None, theme.rule, theme.brand);
 
         let inner_w = usize::from(area.width).saturating_sub(4);
         let filter_y = area.y.saturating_add(1);
@@ -93,7 +93,7 @@ impl AuthOverlayState {
                 ("Ctrl+X", "remove"),
                 ("Esc", "close"),
             ],
-            theme.border_focus,
+            theme.rule,
             theme,
         );
 
@@ -184,7 +184,7 @@ impl AuthOverlayState {
         } else {
             format!(" {} ", form.display_name)
         };
-        render_box_top(area, buf, &title, None, theme.border_focus, theme.brand);
+        render_box_top(area, buf, &title, None, theme.rule, theme.brand);
         let fields = form.fields_order();
         let status = form.form_error.is_some() || self.probe_status != AuthProbeStatus::Idle;
         let rows = area.height.saturating_sub(2 + u16::from(status)).max(1);
@@ -215,7 +215,7 @@ impl AuthOverlayState {
             area,
             buf,
             &[("Tab", "next"), ("Ctrl+S", "save"), ("Esc", "back")],
-            theme.border_focus,
+            theme.rule,
             theme,
         );
         cursor

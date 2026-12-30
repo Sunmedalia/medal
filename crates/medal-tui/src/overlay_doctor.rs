@@ -189,9 +189,9 @@ impl DoctorOverlayState {
         render_box_top(
             area,
             buf,
-            " Diagnostics ",
+            "Diagnostics",
             Some((&badge.0, badge.1)),
-            theme.border_focus,
+            theme.rule,
             theme.brand,
         );
 
@@ -245,6 +245,12 @@ impl DoctorOverlayState {
             theme.normal
         };
 
+        let sel_mark = if is_sel { "▸ " } else { "  " };
+        let sel_st = if is_sel {
+            theme.selection_marker
+        } else {
+            theme.dim
+        };
         let fix_tag = item
             .repair_label
             .as_deref()
@@ -253,14 +259,15 @@ impl DoctorOverlayState {
         let fix_w = display_width(&fix_tag);
         let title_part = format!("{:<15} ", item.title);
         let sum_budget = inner_w
-            .saturating_sub(4)
+            .saturating_sub(6)
             .saturating_sub(display_width(&title_part))
             .saturating_sub(fix_w);
         let sum_txt = truncate_str_to_width(&item.summary, sum_budget);
-        let used = 4 + display_width(&title_part) + display_width(&sum_txt) + fix_w;
+        let used = 6 + display_width(&title_part) + display_width(&sum_txt) + fix_w;
         let pad = inner_w.saturating_sub(used);
 
         let mut spans = vec![
+            Span::styled(sel_mark, sel_st),
             Span::styled(icon, if is_sel { theme.selection } else { icon_style }),
             Span::styled(title_part, row_style),
             Span::styled(sum_txt, row_style),
@@ -340,7 +347,7 @@ impl DoctorOverlayState {
                 ("r", "recheck"),
                 ("Esc", "close"),
             ],
-            theme.border_focus,
+            theme.rule,
             theme,
         );
     }

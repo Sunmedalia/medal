@@ -6,7 +6,7 @@ use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 
-use crate::chrome::{render_box_bottom_hints, render_box_top};
+use crate::chrome::{render_box_bottom_hints, render_box_top, render_hairline_rule};
 use crate::composer::SingleLineInput;
 use crate::theme::ThemePalette;
 use crate::wrap::{display_width, truncate_line_to_width, truncate_str_to_width};
@@ -301,14 +301,7 @@ impl QuickSelectOverlayState {
         if area.width < 18 || area.height < 4 {
             return None;
         }
-        render_box_top(
-            area,
-            buf,
-            &format!(" {} ", self.title),
-            None,
-            theme.border_focus,
-            theme.brand,
-        );
+        render_box_top(area, buf, &self.title, None, theme.rule, theme.brand);
         let inner_w = usize::from(area.width).saturating_sub(4);
         let visible = usize::from(area.height.saturating_sub(2));
         let mut eff_scroll = self.scroll;
@@ -345,10 +338,21 @@ impl QuickSelectOverlayState {
             } else {
                 theme.normal
             };
-            let mark = if item.is_active { "● " } else { "  " };
-            let left =
-                truncate_str_to_width(&format!("{mark}{}", item.label), (inner_w / 2).max(12));
-            let left_w = display_width(&left);
+            let sel_mark = if is_sel { "▸ " } else { "  " };
+            let sel_st = if is_sel {
+                theme.selection_marker
+            } else {
+                theme.dim
+            };
+            let mark = if item.is_active { "✓ " } else { "  " };
+            let mark_st = if item.is_active && !is_sel {
+                theme.success
+            } else {
+                row_st
+            };
+            let left_label =
+                truncate_str_to_width(&item.label, (inner_w / 2).max(12).saturating_sub(4));
+            let left_w = 4 + display_width(&left_label);
             let desc = truncate_str_to_width(&item.description, inner_w.saturating_sub(left_w + 2));
             let pad = inner_w
                 .saturating_sub(left_w)
@@ -361,11 +365,13 @@ impl QuickSelectOverlayState {
                 theme.dim
             };
             Line::from(vec![
-                Span::styled("  ", theme.border_focus),
-                Span::styled(left, row_st),
+                Span::raw("  "),
+                Span::styled(sel_mark, sel_st),
+                Span::styled(mark, mark_st),
+                Span::styled(left_label, row_st),
                 Span::styled(" ".repeat(pad), row_st),
                 Span::styled(desc, desc_st),
-                Span::styled("  ", theme.border_focus),
+                Span::raw("  "),
             ])
             .render(row_rect, buf);
         }
@@ -373,7 +379,7 @@ impl QuickSelectOverlayState {
             area,
             buf,
             &[("↑/↓", "move"), ("Enter", "apply"), ("Esc", "close")],
-            theme.border_focus,
+            theme.rule,
             theme,
         );
         None
@@ -409,7 +415,13 @@ fn render_effort_quick_select_row(
     };
     let lbl_st = if is_sel { theme.selection } else { label_style };
 
-    let mut left_spans = vec![Span::styled(mark, mark_st)];
+    let sel_mark = if is_sel { "▸ " } else { "  " };
+    let sel_st = if is_sel {
+        theme.selection_marker
+    } else {
+        theme.dim
+    };
+    let mut left_spans = vec![Span::styled(sel_mark, sel_st), Span::styled(mark, mark_st)];
     if level > 0 {
         left_spans.push(Span::styled("●".repeat(level), m_st));
     }
@@ -562,59 +574,58 @@ fn render_picker_chrome<T>(
     area: Rect,
     buf: &mut Buffer,
     theme: &ThemePalette,
-    box_w: usize,
+    _box_w: usize,
     inner_w: usize,
     footer_hint: &str,
 ) -> (u16, u16) {
-    let title = truncate_str_to_width(
-        &format!(" {} ({}) ", picker.title, picker.filtered.len()),
-        box_w.saturating_sub(2),
+    let count_badge = format!("{}", picker.filtered.len());
+    render_box_top(
+        area,
+        buf,
+        &picker.title,
+        Some((&count_badge, theme.dim)),
+        theme.rule,
+        theme.brand,
     );
-    let fill = box_w
-        .saturating_sub(2)
-        .saturating_sub(display_width(&title));
-    Line::from(vec![
-        Span::styled(" ", theme.border_focus),
-        Span::styled(title, theme.brand),
-        Span::styled(" ".repeat(fill), theme.border_focus),
-        Span::styled(" ", theme.border_focus),
-    ])
-    .render(Rect::new(area.x, area.y, area.width, 1), buf);
 
     let filter_y = area.y.saturating_add(1);
-    let filter_prefix = "Filter: ";
-    let filter_text =
-        truncate_str_to_width(&picker.filter, inner_w.saturating_sub(filter_prefix.len()));
-    let f_pad = inner_w
-        .saturating_sub(filter_prefix.len())
-        .saturating_sub(display_width(&filter_text));
+    let filter_prefix = "❯ ";
+    let prefix_w = display_width(filter_prefix);
+    let filter_budget = inner_w.saturating_sub(prefix_w);
+    let filter_text = truncate_str_to_width(&picker.filter, filter_budget);
+    let (display_span, used_w) = if picker.filter.is_empty() {
+        let ph = truncate_str_to_width("Type to filter…", filter_budget);
+        let w = display_width(&ph);
+        (Span::styled(ph, theme.dim), w)
+    } else {
+        let w = display_width(&filter_text);
+        (Span::styled(filter_text.clone(), theme.normal), w)
+    };
+    let f_pad = filter_budget.saturating_sub(used_w);
     Line::from(vec![
-        Span::styled("  ", theme.border_focus),
-        Span::styled(filter_prefix, theme.dim),
-        Span::styled(filter_text.clone(), theme.normal),
+        Span::raw("  "),
+        Span::styled(filter_prefix, theme.input_focus),
+        display_span,
         Span::raw(" ".repeat(f_pad)),
-        Span::styled("  ", theme.border_focus),
+        Span::raw("  "),
     ])
     .render(Rect::new(area.x, filter_y, area.width, 1), buf);
 
     let bottom_y = area.y.saturating_add(area.height.saturating_sub(1));
-    let clipped_hint = truncate_str_to_width(footer_hint, box_w.saturating_sub(4));
-    let b_fill = box_w
-        .saturating_sub(2)
-        .saturating_sub(display_width(&clipped_hint));
-    Line::from(vec![
-        Span::styled(" ", theme.border_focus),
-        Span::styled(clipped_hint, theme.dim),
-        Span::styled(" ".repeat(b_fill), theme.border_focus),
-        Span::styled(" ", theme.border_focus),
-    ])
-    .render(Rect::new(area.x, bottom_y, area.width, 1), buf);
+    let trimmed_hint = footer_hint.trim();
+    render_hairline_rule(
+        Rect::new(area.x, bottom_y, area.width, 1),
+        buf,
+        theme.rule,
+        (!trimmed_hint.is_empty()).then_some((trimmed_hint, theme.dim)),
+        None,
+    );
 
     let cursor_col = SingleLineInput::cursor_col(&picker.filter, picker.filter_cursor)
         .min(display_width(&filter_text));
     let cx = area
         .x
-        .saturating_add(2 + u16::try_from(filter_prefix.len()).unwrap_or(0))
+        .saturating_add(2 + u16::try_from(prefix_w).unwrap_or(0))
         .saturating_add(u16::try_from(cursor_col).unwrap_or(0));
     (cx, filter_y)
 }
@@ -631,6 +642,12 @@ fn render_picker_item_row(
     is_active: bool,
     idxs: &[usize],
 ) {
+    let sel_mark = if is_sel { "▸ " } else { "  " };
+    let sel_st = if is_sel {
+        theme.selection_marker
+    } else {
+        theme.dim
+    };
     let marker = if is_active { "✓ " } else { "  " };
     let base_style = if is_sel {
         theme.selection
@@ -644,9 +661,19 @@ fn render_picker_item_row(
     };
     let meta_style = if is_sel { theme.selection } else { theme.dim };
 
-    let left_budget = (inner_w / 2).max(16).min(inner_w);
+    let meta_w = display_width(right_meta);
+    let reserved_right = if meta_w > 0 {
+        meta_w.min(inner_w / 2).saturating_add(2)
+    } else {
+        0
+    };
+    let left_budget = inner_w
+        .saturating_sub(reserved_right)
+        .max((inner_w * 58 / 100).max(18))
+        .min(inner_w);
     let mut spans = vec![
-        Span::styled("  ", theme.border_focus),
+        Span::raw("  "),
+        Span::styled(sel_mark, sel_st),
         Span::styled(
             marker,
             if is_active && !is_sel {
@@ -661,9 +688,9 @@ fn render_picker_item_row(
         idxs,
         base_style,
         hl_style,
-        left_budget.saturating_sub(2),
+        left_budget.saturating_sub(4),
     );
-    let left_w: usize = 2 + left_spans
+    let left_w: usize = 4 + left_spans
         .iter()
         .map(|s| display_width(s.content.as_ref()))
         .sum::<usize>();
@@ -685,6 +712,6 @@ fn render_picker_item_row(
             spans.push(Span::styled(" ".repeat(pad), base_style));
         }
     }
-    spans.push(Span::styled("  ", theme.border_focus));
+    spans.push(Span::raw("  "));
     Line::from(spans).render(row_rect, buf);
 }

@@ -268,6 +268,12 @@ pub struct ThemePalette {
     pub key_hint: Style,
     /// 细分隔线样式。
     pub divider: Style,
+    /// 极简上下细线（`─`）分隔样式（用于输入框、欢迎卡与浮窗顶底边）。
+    pub rule: Style,
+    /// 列表选中行左侧箭头（`▸ `）样式。
+    pub selection_marker: Style,
+    /// 全屏卡片次要内联操作胶囊样式。
+    pub pill_muted: Style,
     /// 就绪状态徽标样式。
     pub badge_ok: Style,
     /// 告警状态徽标样式。
@@ -314,23 +320,26 @@ impl ThemePalette {
         match preset {
             ThemePreset::Auto => {
                 let is_light = detect_terminal_light_background().unwrap_or(false);
-                if is_light {
-                    let mut p = Self::light();
-                    p.preset = ThemePreset::Auto;
-                    p.truecolor = detect_truecolor();
-                    p
-                } else {
-                    let mut p = Self::dark();
-                    p.preset = ThemePreset::Auto;
-                    p.truecolor = detect_truecolor();
-                    p
-                }
+                let is_truecolor = detect_truecolor();
+                Self::resolve_auto(is_light, is_truecolor)
             }
             ThemePreset::Dark => Self::dark(),
             ThemePreset::Light => Self::light(),
             ThemePreset::HighContrast => Self::high_contrast(),
             ThemePreset::Truecolor => Self::truecolor_dark(),
         }
+    }
+
+    /// 按显式亮暗与 Truecolor 能力解析 `Auto` 主题调色板（便于确定性测试）。
+    pub fn resolve_auto(is_light: bool, is_truecolor: bool) -> Self {
+        let mut p = match (is_light, is_truecolor) {
+            (true, true) => Self::truecolor_light(),
+            (true, false) => Self::light(),
+            (false, true) => Self::truecolor_dark(),
+            (false, false) => Self::dark(),
+        };
+        p.preset = ThemePreset::Auto;
+        p
     }
 
     /// 按 `[tui.theme]` 配置构造调色板并应用自定义语义色覆写。
@@ -383,6 +392,10 @@ impl ThemePalette {
             self.table_header,
             self.diff_add,
             self.diff_del,
+            self.rule,
+            self.selection,
+            self.selection_marker,
+            self.pill_muted,
         ] {
             fnv_mix_style(&mut h, style);
         }

@@ -431,3 +431,120 @@ fn expand_config_serde_defaults_and_hydrate_thinking_and_model_changed() {
         TranscriptEntry::Notice { text, is_error: false } if text == "policy mode: Standard -> Plan"
     ));
 }
+
+#[test]
+fn wide_banner_renders_two_column_card() {
+    let theme = ThemePalette::resolve_auto(false, true);
+    let banner = BannerInfo {
+        version: "0.0.4".to_owned(),
+        model_id: "claude-sonnet-5-6".to_owned(),
+        provider_id: "anthropic".to_owned(),
+        api_key_status: "auth.json".to_owned(),
+        provider_ready: true,
+        protocol: WireProtocol::AnthropicMessages,
+        thinking: ThinkingMode::Adaptive {
+            display: medal_core::ThinkingDisplay::Summarized,
+        },
+        effort: Some("high".to_owned()),
+        policy_mode: PolicyMode::AutoEdit,
+        sandbox_enabled: true,
+        workspace: "/Volumes/l/medal".to_owned(),
+        git_branch: Some("main".to_owned()),
+        session_id: SessionId::new(),
+        memory_count: 2,
+        builtin_command_count: 32,
+        custom_command_count: 1,
+    };
+    let wide = render_banner(&banner, 90, &theme);
+    assert_eq!(wide.len(), 5);
+    let joined_wide: String = wide
+        .iter()
+        .map(std::string::ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(joined_wide.contains("claude-sonnet-5-6"), "{joined_wide}");
+    assert!(joined_wide.contains("high"), "{joined_wide}");
+    assert!(joined_wide.contains("2 memory"), "{joined_wide}");
+    assert!(joined_wide.contains("32+1 cmds"), "{joined_wide}");
+    assert!(joined_wide.contains("/model"), "{joined_wide}");
+    for line in &wide {
+        assert!(line.width() <= 90);
+    }
+}
+
+#[test]
+fn tool_headers_show_diff_stats_and_quiet_summaries() {
+    let theme = ThemePalette::resolve_auto(false, true);
+    let edit_entry = TranscriptEntry::ToolExecution {
+        call_id: "c_edit".to_owned(),
+        tool_name: "edit_file".to_owned(),
+        header_summary: "Edit(src/lib.rs)".to_owned(),
+        input: Some(json!({"path": "src/lib.rs"})),
+        output_preview: String::new(),
+        full_output: Some(
+            "--- src/lib.rs\n+++ src/lib.rs\n@@ -1,3 +1,4 @@\n ctx\n-old\n+new1\n+new2\n"
+                .to_owned(),
+        ),
+        spill_path: None,
+        original_output_bytes: None,
+        loaded_spill_output: None,
+        is_error: false,
+        duration_ms: 80,
+    };
+    let lines = render_entry_compact(&edit_entry, 80, &theme, false);
+    let header = lines[0].to_string();
+    assert!(header.contains("Edit(src/lib.rs)"), "{header}");
+    assert!(header.contains("+2"), "{header}");
+    assert!(header.contains("-1"), "{header}");
+    assert!(header.contains("0.08s"), "{header}");
+
+    // Turn summary hides raw Rust EndTurn debug name and uses clean typography
+    let summary_entry = TranscriptEntry::TurnSummary {
+        stop_reason: StopReason::EndTurn,
+        usage: TokenUsage {
+            input_tokens: 2_000,
+            cache_read_tokens: 8_000,
+            cache_write_tokens: 0,
+            output_tokens: 1_500,
+        },
+        duration_ms: 4_200,
+        estimated_cost_usd: Some(0.012),
+    };
+    let summary_text = render_entry_compact(&summary_entry, 80, &theme, false)[0].to_string();
+    assert!(!summary_text.contains("EndTurn"), "{summary_text}");
+    assert!(summary_text.contains("4.2s"), "{summary_text}");
+    assert!(summary_text.contains("80% cached"), "{summary_text}");
+
+    let max_tok_entry = TranscriptEntry::TurnSummary {
+        stop_reason: StopReason::MaxTokens,
+        usage: TokenUsage::default(),
+        duration_ms: 1_000,
+        estimated_cost_usd: None,
+    };
+    let max_tok_text = render_entry_compact(&max_tok_entry, 80, &theme, false)[0].to_string();
+    assert!(max_tok_text.contains("max tokens"), "{max_tok_text}");
+
+    // Semantic notice icons replace [medal]/[error] prefixes
+    let ok_notice = render_entry_compact(
+        &TranscriptEntry::Notice {
+            text: "Switched theme".to_owned(),
+            is_error: false,
+        },
+        80,
+        &theme,
+        false,
+    )[0]
+    .to_string();
+    assert!(ok_notice.contains("ℹ Switched theme"), "{ok_notice}");
+    let err_notice = render_entry_compact(
+        &TranscriptEntry::Notice {
+            text: "Failed to save".to_owned(),
+            is_error: true,
+        },
+        80,
+        &theme,
+        false,
+    )[0]
+    .to_string();
+    assert!(err_notice.contains("✗ Failed to save"), "{err_notice}");
+}

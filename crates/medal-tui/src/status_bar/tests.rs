@@ -184,7 +184,7 @@ fn high_cache_hit_token_bar_preserves_nonzero_uncached_and_help_is_omitted() {
     }
 
     let legacy_json = r#"{
-            "right": ["context", "tokens", "cost", "help"]
+            "right": ["model", "effort", "context", "tokens", "cost", "help"]
         }"#;
     let parsed: StatusBarConfig = serde_json::from_str(legacy_json).unwrap();
     assert_eq!(parsed.matching_preset(), Some(StatusBarPreset::Balanced));
@@ -357,42 +357,35 @@ fn effort_levels_render_with_pairwise_distinct_styles_and_badges() {
 }
 
 #[test]
-fn items_flow_left_to_right_without_right_edge_gap_including_legacy_right_slot() {
+fn items_split_cleanly_between_left_and_right_slots() {
     let view = test_view();
     let cfg = StatusBarConfig::default();
     let row = render_row_text(&cfg, &view, 120, 1, false)[0].clone();
 
+    let policy_pos = row.find("auto-edit").expect("mode missing");
+    let git_pos = row.find("main").expect("git missing");
+    let model_pos = row.find("claude-sonnet-5-6").expect("model missing");
     let effort_pos = row.find("high").expect("effort missing");
     let ctx_pos = row.find("42%").expect("context missing");
     let tok_pos = row.find("↑").expect("tokens missing");
     let cost_pos = row.find("$0.042").expect("cost missing");
 
+    assert!(policy_pos < git_pos, "{row}");
+    assert!(git_pos < model_pos, "{row}");
+    assert!(model_pos < effort_pos, "{row}");
     assert!(effort_pos < ctx_pos, "{row}");
     assert!(ctx_pos < tok_pos, "{row}");
     assert!(tok_pos < cost_pos, "{row}");
-    // Context 紧跟在 Effort 之后（双空格分隔），不再被推到最右端留出大段空白
-    assert!(row[effort_pos..ctx_pos].chars().count() < 20, "{row}");
-    assert!(display_width(&row) < 96, "expected trailing space: {row}");
-
-    // 旧配置中把 context/tokens/cost 放在 right 槽位时也按相同顺序靠左依次排列，且不重复
-    let legacy = StatusBarConfig {
-        left: vec![
-            StatusItemKind::Mode,
-            StatusItemKind::Sandbox,
-            StatusItemKind::BackgroundJobs,
-            StatusItemKind::Model,
-            StatusItemKind::Effort,
-        ],
-        right: vec![
-            StatusItemKind::Context,
-            StatusItemKind::Tokens,
-            StatusItemKind::Cost,
-        ],
-        ..StatusBarConfig::default()
-    };
-    assert_eq!(legacy.matching_preset(), Some(StatusBarPreset::Balanced));
-    let legacy_row = render_row_text(&legacy, &view, 120, 1, false)[0].clone();
-    assert_eq!(legacy_row, row);
+    // Right group aligns flush to right margin (within 4 cells of width 120)
+    assert!(
+        display_width(&row) >= 114,
+        "expected right-aligned group near right edge: {row}"
+    );
+    // Clear flexible gap separates left operational group from right telemetry group
+    assert!(
+        row[git_pos..model_pos].contains("   "),
+        "expected split gap between left and right groups: {row}"
+    );
 }
 
 #[test]

@@ -13,9 +13,11 @@ use serde_json::Value;
 use crate::diff::{looks_like_unified_diff, render_unified_diff_capped};
 use crate::markdown::{MarkdownRenderOptions, render_markdown_with_meta};
 use crate::popup::escape_untrusted_text;
+use crate::status_bar::effort_level_and_label;
 use crate::theme::ThemePalette;
 use crate::wrap::{
-    VisualLineMeta, display_width, truncate_str_to_width, wrap_line, wrap_line_with_meta,
+    VisualLineMeta, compact_model_display, display_width, truncate_line_to_width,
+    truncate_str_to_width, wrap_line, wrap_line_with_meta,
 };
 
 type MetaLine = (ratatui::text::Line<'static>, VisualLineMeta);
@@ -46,35 +48,208 @@ pub use model::*;
 pub(crate) use tools::format_bounded_pretty_json_with_limit;
 use tools::render_tool_execution_progressive;
 pub use tools::{format_shell_command_lines, format_tool_header};
-/// 两行终端勋章，使用单列字符，避免 emoji 在不同终端的宽度差异。
+/// 自适应高信息密度极简细线欢迎卡片（宽屏 ≥ 72 列为双栏卡片，窄屏自动折叠，使用单列字符避免终端宽窄差异）。
+#[allow(clippy::too_many_lines)]
 pub fn render_banner(
     info: &BannerInfo,
     width: u16,
     theme: &ThemePalette,
 ) -> Vec<ratatui::text::Line<'static>> {
     use ratatui::text::{Line, Span};
+
+    let w = usize::from(width.max(12));
     let workspace = std::path::Path::new(&info.workspace)
         .file_name()
         .and_then(|v| v.to_str())
+        .filter(|s| !s.is_empty())
         .unwrap_or(&info.workspace);
-    let branch = info
-        .git_branch
-        .as_deref()
-        .map_or_else(String::new, |b| format!("  ·  {b}"));
-    let rows = [
-        Line::from(vec![
-            Span::styled("  ╲ ╱  ", theme.accent),
-            Span::styled("medal", theme.bold),
-            Span::styled(format!("  v{}", info.version), theme.dim),
-        ]),
-        Line::from(vec![
-            Span::styled("   ◉   ", theme.warn),
-            Span::styled(format!("{workspace}{branch}"), theme.dim),
-        ]),
+    let (policy_lbl, policy_st) = theme.policy_badge(info.policy_mode);
+    let (_, effort_lbl) = effort_level_and_label(info.thinking, info.effort.as_deref());
+
+    // 窄屏紧凑折叠（< 72 列）
+    if w < 72 {
+        let model_tag = if info.provider_ready {
+            let short = compact_model_display(&info.model_id, w.saturating_sub(24).max(10));
+            if effort_lbl == "off" {
+                format!("  ·  {short}")
+            } else {
+                format!("  ·  {short} ({effort_lbl})")
+            }
+        } else {
+            "  ·  /login".to_owned()
+        };
+        let branch = info
+            .git_branch
+            .as_deref()
+            .filter(|b| !b.is_empty())
+            .map_or_else(String::new, |b| format!(" ({b})"));
+        let mut rows = vec![
+            Line::from(vec![
+                Span::styled("  ╲ ╱  ", theme.accent),
+                Span::styled("medal", theme.bold),
+                Span::styled(format!(" v{}", info.version), theme.dim),
+                Span::styled(
+                    model_tag,
+                    if info.provider_ready {
+                        theme.dim
+                    } else {
+                        theme.warn
+                    },
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled("   ◉   ", theme.warn),
+                Span::styled(format!("{workspace}{branch}  ·  "), theme.dim),
+                Span::styled(policy_lbl, policy_st),
+            ]),
+        ];
+        if w >= 36 {
+            rows.push(Line::from(Span::styled("─".repeat(w), theme.rule)));
+        }
+        return rows
+            .into_iter()
+            .map(|line| truncate_line_to_width(&line, width))
+            .collect();
+    }
+
+    // 宽屏双栏极简细线欢迎卡片（Claude Code / Codex 风格）
+    let card_w = w.min(104);
+    let left_col_w = (card_w.saturating_sub(3) * 54 / 100).max(34);
+    let right_col_w = card_w.saturating_sub(left_col_w + 3);
+
+    // 顶部细线：── ╲ ╱ medal v0.0.4 ───────────────────
+    let title_spans_w = display_width("── ")
+        + display_width("╲ ╱ ")
+        + display_width("medal")
+        + display_width(&format!(" v{} ", info.version));
+    let top_fill = card_w.saturating_sub(title_spans_w);
+    let top_line = Line::from(vec![
+        Span::styled("── ", theme.rule),
+        Span::styled("╲ ╱ ", theme.accent),
+        Span::styled("medal", theme.bold),
+        Span::styled(format!(" v{} ", info.version), theme.dim),
+        Span::styled("─".repeat(top_fill), theme.rule),
+    ]);
+
+    // Row 1 Left: ◉ <model> · <effort>  OR  ⚠ No provider · /login
+    let r1_left = if info.provider_ready {
+        let model_budget = left_col_w.saturating_sub(18).max(12);
+        let short_model = compact_model_display(&info.model_id, model_budget);
+        let mut s = vec![
+            Span::styled("  ◉  ", theme.warn),
+            Span::styled(short_model, theme.bold),
+        ];
+        if effort_lbl != "off" {
+            let (lvl, _) = effort_level_and_label(info.thinking, info.effort.as_deref());
+            let (_, _, eff_st) = theme.effort_badge(lvl);
+            s.push(Span::styled(" · ", theme.dim));
+            s.push(Span::styled(effort_lbl, eff_st));
+        }
+        s
+    } else {
+        vec![
+            Span::styled("  ⚠  ", theme.warn),
+            Span::styled("No provider connected", theme.warn),
+            Span::styled(" · ", theme.dim),
+            Span::styled("/login", theme.key_hint),
+        ]
+    };
+
+    // Row 2 Left: <workspace> (<branch>) · <policy>
+    let mut r2_left = vec![
+        Span::raw("     "),
+        Span::styled(
+            truncate_str_to_width(workspace, left_col_w.saturating_sub(24).max(10)),
+            theme.normal,
+        ),
     ];
-    rows.iter()
-        .map(|line| crate::wrap::truncate_line_to_width(line, width))
-        .collect()
+    if let Some(b) = info.git_branch.as_deref().filter(|b| !b.is_empty()) {
+        r2_left.push(Span::styled(
+            format!(" ({})", truncate_str_to_width(b, 16)),
+            theme.dim,
+        ));
+    }
+    r2_left.push(Span::styled(" · ", theme.dim));
+    r2_left.push(Span::styled(policy_lbl, policy_st));
+
+    // Row 3 Left: sandbox + memory + commands
+    let cmd_summary = if info.custom_command_count > 0 {
+        format!(
+            "{}+{} cmds",
+            info.builtin_command_count, info.custom_command_count
+        )
+    } else {
+        format!("{} cmds", info.builtin_command_count)
+    };
+    let mem_summary = if info.memory_count == 1 {
+        "1 memory".to_owned()
+    } else {
+        format!("{} memory", info.memory_count)
+    };
+    let (sb_lbl, sb_st) = if info.sandbox_enabled {
+        ("sandbox on", theme.dim)
+    } else {
+        ("sandbox off", theme.warn)
+    };
+    let r3_left = vec![
+        Span::raw("     "),
+        Span::styled(sb_lbl, sb_st),
+        Span::styled(format!(" · {mem_summary} · {cmd_summary}"), theme.dim),
+    ];
+
+    // Right column: high-signal shortcut hints
+    let r1_right = vec![
+        Span::styled("/model", theme.key_hint),
+        Span::styled(" switch  · ", theme.dim),
+        Span::styled("Shift+Tab", theme.key_hint),
+        Span::styled(" mode", theme.dim),
+    ];
+    let r2_right = vec![
+        Span::styled("@file", theme.key_hint),
+        Span::styled(" attach   · ", theme.dim),
+        Span::styled("!cmd", theme.key_hint),
+        Span::styled(" local shell", theme.dim),
+    ];
+    let r3_right = vec![
+        Span::styled("Ctrl+O", theme.key_hint),
+        Span::styled(" inspect · ", theme.dim),
+        Span::styled("/help", theme.key_hint),
+        Span::styled(" shortcuts", theme.dim),
+    ];
+
+    let merge_cols = |left: Vec<Span<'static>>, right: Vec<Span<'static>>| -> Line<'static> {
+        let l_clipped = truncate_line_to_width(
+            &Line::from(left),
+            u16::try_from(left_col_w).unwrap_or(u16::MAX),
+        );
+        let l_used: usize = l_clipped
+            .spans
+            .iter()
+            .map(|s| display_width(s.content.as_ref()))
+            .sum();
+        let l_pad = left_col_w.saturating_sub(l_used);
+        let r_clipped = truncate_line_to_width(
+            &Line::from(right),
+            u16::try_from(right_col_w).unwrap_or(u16::MAX),
+        );
+        let mut spans = l_clipped.spans;
+        if l_pad > 0 {
+            spans.push(Span::raw(" ".repeat(l_pad)));
+        }
+        spans.push(Span::styled(" │ ", theme.rule));
+        spans.extend(r_clipped.spans);
+        truncate_line_to_width(&Line::from(spans), width)
+    };
+
+    let bottom_line = Line::from(Span::styled("─".repeat(card_w), theme.rule));
+
+    vec![
+        truncate_line_to_width(&top_line, width),
+        merge_cols(r1_left, r1_right),
+        merge_cols(r2_left, r2_right),
+        merge_cols(r3_left, r3_right),
+        truncate_line_to_width(&bottom_line, width),
+    ]
 }
 
 /// 以紧凑模式将单条 [`TranscriptEntry`] 渲染为可刷入原生 Scrollback 的行序列。
@@ -327,11 +502,26 @@ fn render_user_message(
     }
     for att in attachments {
         let label = if att.is_dir {
-            format!("  📎 {}/", att.display_path)
+            format!("  ↳ @{}/", att.display_path)
         } else {
-            format!("  📎 {} ({} B)", att.display_path, att.bytes)
+            format!(
+                "  ↳ @{} ({})",
+                att.display_path,
+                format_attachment_bytes(att.bytes)
+            )
         };
         push_hard_line(out, Line::from(Span::styled(label, theme.dim)));
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn format_attachment_bytes(bytes: usize) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", (bytes as f64) / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", (bytes as f64) / 1024.0)
+    } else {
+        format!("{bytes} B")
     }
 }
 
@@ -618,14 +808,23 @@ fn render_notice(
     theme: &ThemePalette,
 ) {
     use ratatui::text::{Line, Span};
-    let prefix = if is_error { "[error] " } else { "[medal] " };
-    let style = if is_error { theme.error } else { theme.info };
-    let cont = Span::styled("  ", style);
-    for line in text.lines() {
+    let (icon, style) = if is_error {
+        ("✗ ", theme.error)
+    } else {
+        ("ℹ ", theme.info)
+    };
+    let cont = Span::raw("  ");
+    for (idx, line) in text.lines().enumerate() {
+        let first = if idx == 0 {
+            Span::styled(icon, style)
+        } else {
+            cont.clone()
+        };
+        let body_style = if is_error { theme.error } else { theme.dim };
         out.extend(wrap_line_with_meta(
-            &Line::from(Span::styled(format!("{prefix}{line}"), style)),
+            &Line::from(Span::styled(line.to_owned(), body_style)),
             width,
-            None,
+            Some(first),
             Some(&cont),
             false,
         ));
@@ -642,17 +841,43 @@ fn render_setup_card(
 ) {
     use ratatui::text::{Line, Span};
 
-    let mut spans = vec![Span::styled(format!("  {title}"), theme.warn)];
-    for (_, text) in items {
-        spans.push(Span::styled(format!("  {text}"), theme.dim));
-    }
-    if !hint.is_empty() {
-        spans.push(Span::styled(format!("  {hint}"), theme.dim));
-    }
     push_hard_line(
         out,
-        crate::wrap::truncate_line_to_width(&Line::from(spans), width),
+        truncate_line_to_width(
+            &Line::from(vec![
+                Span::styled("⚠ ", theme.warn),
+                Span::styled(title.to_owned(), theme.warn),
+            ]),
+            width,
+        ),
     );
+    let cont = Span::raw("    ");
+    for (label, text) in items {
+        let line = if label.trim().is_empty() {
+            Line::from(Span::styled(text.clone(), theme.dim))
+        } else {
+            Line::from(vec![
+                Span::styled(format!("{label}: "), theme.bold),
+                Span::styled(text.clone(), theme.dim),
+            ])
+        };
+        out.extend(wrap_line_with_meta(
+            &line,
+            width,
+            Some(Span::styled("  · ", theme.dim)),
+            Some(&cont),
+            false,
+        ));
+    }
+    if !hint.is_empty() {
+        out.extend(wrap_line_with_meta(
+            &Line::from(Span::styled(hint.to_owned(), theme.info)),
+            width,
+            Some(Span::styled("  ↳ ", theme.dim)),
+            Some(&cont),
+            false,
+        ));
+    }
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -663,6 +888,20 @@ fn format_compact_tokens(n: u64) -> String {
         format!("{:.1}k", (n as f64) / 1_000.0)
     } else {
         n.to_string()
+    }
+}
+
+fn stop_reason_tag(stop_reason: StopReason) -> Option<(&'static str, bool)> {
+    match stop_reason {
+        StopReason::MaxTokens => Some(("⚠ max tokens", true)),
+        StopReason::StopSequence => Some(("stop sequence", false)),
+        StopReason::Refusal => Some(("⚠ refusal", true)),
+        StopReason::PauseTurn => Some(("⏸ paused", false)),
+        StopReason::MaxSteps => Some(("⚠ max steps", true)),
+        StopReason::Failed => Some(("✗ failed", true)),
+        StopReason::Cancelled => Some(("⏸ interrupted", false)),
+        // EndTurn / ToolUse 等常规结束态不输出冗余标签
+        _ => None,
     }
 }
 
@@ -682,16 +921,33 @@ fn render_turn_summary(
         .checked_div(total_in)
         .unwrap_or(0);
     let dur = format_duration_tenths(duration_ms);
-    let mut summary = format!(
-        "── {stop_reason:?} · {dur} · in {} ({hit_pct}% cached) · out {}",
-        format_compact_tokens(total_in),
-        format_compact_tokens(usage.output_tokens)
-    );
+    let mut metrics = if usage.cache_read_tokens > 0 {
+        format!(
+            "{dur} · ↑{} ({hit_pct}% cached) ↓{}",
+            format_compact_tokens(total_in),
+            format_compact_tokens(usage.output_tokens)
+        )
+    } else {
+        format!(
+            "{dur} · ↑{} ↓{}",
+            format_compact_tokens(total_in),
+            format_compact_tokens(usage.output_tokens)
+        )
+    };
     if let Some(usd) = estimated_cost_usd {
-        let _ = write!(summary, " · ~${usd:.4}");
+        let _ = write!(metrics, " · ~${usd:.4}");
     }
-    summary.push_str(" ──");
-    push_hard_line(out, Line::from(Span::styled(summary, theme.dim)));
+
+    let mut spans = vec![Span::styled("  ", theme.dim)];
+    if let Some((tag, is_warn)) = stop_reason_tag(stop_reason) {
+        spans.push(Span::styled(
+            tag,
+            if is_warn { theme.warn } else { theme.dim },
+        ));
+        spans.push(Span::styled(" · ", theme.dim));
+    }
+    spans.push(Span::styled(metrics, theme.dim));
+    push_hard_line(out, Line::from(spans));
 }
 
 fn format_duration_tenths(duration_ms: u64) -> String {

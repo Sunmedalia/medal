@@ -292,3 +292,33 @@ fn format_cmd_truncation_badge(entry: &TranscriptEntry, tool_name: &str) -> Opti
         Some(format!("[+{chars}c]"))
     }
 }
+
+/// 快速统计 Unified Diff 输出中的新增/删除行数（跳过 `+++`/`---` 文件头），供工具卡片标题栏展示 `+N -M`。
+pub(super) fn count_unified_diff_stats(text: &str) -> Option<(usize, usize)> {
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    let mut saw_hunk = false;
+    for line in text.lines() {
+        if line.starts_with("@@ ") {
+            saw_hunk = true;
+            continue;
+        }
+        if !saw_hunk {
+            continue;
+        }
+        if line.starts_with("+++ ") || line.starts_with("--- ") || line.starts_with("diff --git") {
+            saw_hunk = false;
+            continue;
+        }
+        if line.starts_with('+') {
+            added = added.saturating_add(1);
+        } else if line.starts_with('-') {
+            removed = removed.saturating_add(1);
+        }
+    }
+    if added > 0 || removed > 0 {
+        Some((added, removed))
+    } else {
+        None
+    }
+}

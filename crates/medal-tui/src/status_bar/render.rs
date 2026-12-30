@@ -15,6 +15,8 @@ use super::widgets::{render_context_widget, render_effort_widget, render_tokens_
 use super::{StatusBarConfig, StatusBarLayout, StatusBarView, StatusItemKind, merged_row_items};
 
 const DEFAULT_MODEL_MAX_WIDTH: usize = 26;
+const ITEM_SEP: &str = " · ";
+const ITEM_SEP_W: usize = 3;
 
 /// 根据状态栏配置与当前交互状态计算应占终端行数（`0` / `1` / `2`）。
 pub fn desired_status_bar_height(
@@ -185,16 +187,30 @@ fn render_status_row(
     if w == 0 {
         return;
     }
-    let (mut line_spans, mut used, avail) = if w <= 8 {
-        (Vec::new(), 0usize, w)
-    } else {
-        (vec![Span::raw("  ")], 2usize, w.saturating_sub(2))
-    };
-    let merged = merged_row_items(left_kinds, right_kinds);
+    let outer_pad = if w <= 10 { 0usize } else { 2usize };
+    let avail = w.saturating_sub(outer_pad.saturating_mul(2));
+
+    // 去重并保持 left 优先于 right
+    let mut clean_left = Vec::with_capacity(left_kinds.len());
+    for &k in left_kinds {
+        if k != StatusItemKind::Help && !clean_left.contains(&k) {
+            clean_left.push(k);
+        }
+    }
+    let mut clean_right = Vec::with_capacity(right_kinds.len());
+    for &k in right_kinds {
+        if k != StatusItemKind::Help && !clean_left.contains(&k) && !clean_right.contains(&k) {
+            clean_right.push(k);
+        }
+    }
+
+    let merged = merged_row_items(&clean_left, &clean_right);
     let model_budget = compute_row_model_budget(&merged, cfg, view, theme, is_preview, avail);
 
-    let mut count = 0usize;
-    for kind in merged {
+    let mut left_spans: Vec<Span<'static>> = Vec::new();
+    let mut left_used = 0usize;
+    let mut left_count = 0usize;
+    for &kind in &clean_left {
         let Some(spans) = format_status_item(kind, cfg, view, theme, is_preview, model_budget)
         else {
             continue;
@@ -203,24 +219,70 @@ fn render_status_row(
             .iter()
             .map(|s| display_width(s.content.as_ref()))
             .sum();
-        let needed = if count == 0 {
+        let needed = if left_count == 0 {
             block_w
         } else {
-            2usize.saturating_add(block_w)
+            ITEM_SEP_W.saturating_add(block_w)
         };
-        if count > 0 && used.saturating_add(needed) > avail {
+        if left_count > 0 && left_used.saturating_add(needed) > avail {
             continue;
         }
-        if count > 0 {
-            line_spans.push(Span::styled("  ", theme.dim));
-            used = used.saturating_add(2);
+        if left_count > 0 {
+            left_spans.push(Span::styled(ITEM_SEP, theme.dim));
+            left_used = left_used.saturating_add(ITEM_SEP_W);
         }
-        line_spans.extend(spans);
-        used = used.saturating_add(block_w);
-        count += 1;
+        left_spans.extend(spans);
+        left_used = left_used.saturating_add(block_w);
+        left_count += 1;
     }
-    if count == 0 {
+
+    let min_gap = if left_count > 0 { 2usize } else { 0usize };
+    let right_avail = avail.saturating_sub(left_used).saturating_sub(min_gap);
+
+    let mut right_spans: Vec<Span<'static>> = Vec::new();
+    let mut right_used = 0usize;
+    let mut right_count = 0usize;
+    for &kind in &clean_right {
+        let Some(spans) = format_status_item(kind, cfg, view, theme, is_preview, model_budget)
+        else {
+            continue;
+        };
+        let block_w: usize = spans
+            .iter()
+            .map(|s| display_width(s.content.as_ref()))
+            .sum();
+        let needed = if right_count == 0 {
+            block_w
+        } else {
+            ITEM_SEP_W.saturating_add(block_w)
+        };
+        if right_used.saturating_add(needed) > right_avail {
+            continue;
+        }
+        if right_count > 0 {
+            right_spans.push(Span::styled(ITEM_SEP, theme.dim));
+            right_used = right_used.saturating_add(ITEM_SEP_W);
+        }
+        right_spans.extend(spans);
+        right_used = right_used.saturating_add(block_w);
+        right_count += 1;
+    }
+
+    if left_count == 0 && right_count == 0 {
         return;
+    }
+
+    let mut line_spans = Vec::new();
+    if outer_pad > 0 {
+        line_spans.push(Span::raw(" ".repeat(outer_pad)));
+    }
+    line_spans.extend(left_spans);
+    if right_count > 0 {
+        let gap = avail.saturating_sub(left_used).saturating_sub(right_used);
+        if gap > 0 {
+            line_spans.push(Span::raw(" ".repeat(gap)));
+        }
+        line_spans.extend(right_spans);
     }
 
     truncate_line_to_width(&Line::from(line_spans), row_rect.width).render(row_rect, buf);
@@ -253,12 +315,19 @@ fn compute_row_model_budget(
         }
     }
 
+    let desired_min = crate::wrap::strip_model_vendor(view.model_id)
+        .map_or_else(
+            || display_width(view.model_id),
+            |(_, short)| display_width(short),
+        )
+        .clamp(8, DEFAULT_MODEL_MAX_WIDTH);
     loop {
         let non_model_sum: usize = widths.iter().map(|(_, w)| *w).sum();
         let visible_blocks = widths.len().saturating_add(1);
-        let used_without_model = non_model_sum.saturating_add(visible_blocks.saturating_mul(2));
+        let used_without_model = non_model_sum
+            .saturating_add(visible_blocks.saturating_sub(1).saturating_mul(ITEM_SEP_W));
         let rem = avail.saturating_sub(used_without_model);
-        if rem >= 8 {
+        if rem >= desired_min {
             return DEFAULT_MODEL_MAX_WIDTH.min(rem);
         }
         if let Some((last_idx, _)) = widths.last().copied()

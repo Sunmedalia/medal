@@ -6,7 +6,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 
-use crate::chrome::render_key_hint_spans;
+use crate::chrome::render_box_bottom_hints;
 use crate::popup::escape_untrusted_text;
 use crate::theme::ThemePalette;
 use crate::transcript::TranscriptLog;
@@ -54,27 +54,28 @@ impl ToolInspectorOverlayState {
             .map_or(1, |p| p + 1);
         let total_exp = expandables.len().max(1);
 
-        // Row 0: Top title bar
+        // Row 0: Hairline top title bar preserving exact [Esc close] hit rect
         let title_y = area.y;
         let close_label = "[Esc close]";
         let close_w = display_width(close_label);
         let left_title = format_inspector_title(entry, pos, total_exp);
-        let avail_top = usize::from(area.width).saturating_sub(2);
-        let left_budget = avail_top.saturating_sub(close_w + 1);
+        let total_w = usize::from(area.width);
+        let left_budget = total_w.saturating_sub(close_w + 9);
         let clipped_left = truncate_str_to_width(&left_title, left_budget);
-        let pad_top = avail_top
-            .saturating_sub(display_width(&clipped_left))
-            .saturating_sub(close_w);
+        let left_seg = format!(" {clipped_left} ");
+        let left_seg_w = display_width(&left_seg);
+        let fill_mid = total_w.saturating_sub(2 + left_seg_w + 1 + close_w + 3);
         let close_x = area
             .x
-            .saturating_add(u16::try_from(1 + display_width(&clipped_left) + pad_top).unwrap_or(0));
+            .saturating_add(u16::try_from(2 + left_seg_w + fill_mid + 1).unwrap_or(0));
         rects.btn_close = Rect::new(close_x, title_y, u16::try_from(close_w).unwrap_or(0), 1);
         Line::from(vec![
-            Span::styled(" ", theme.border_focus),
-            Span::styled(clipped_left, theme.brand),
-            Span::styled(" ".repeat(pad_top), theme.border_focus),
+            Span::styled("──", theme.rule),
+            Span::styled(left_seg, theme.brand),
+            Span::styled("─".repeat(fill_mid), theme.rule),
+            Span::styled(" ", theme.dim),
             Span::styled(close_label, theme.dim),
-            Span::styled(" ", theme.border_focus),
+            Span::styled(" ──", theme.rule),
         ])
         .render(Rect::new(area.x, title_y, area.width, 1), buf);
 
@@ -123,12 +124,12 @@ impl ToolInspectorOverlayState {
 
         push_tab_text(&mut tab_spans, &mut cur_x, "  ".to_owned(), theme.dim);
         let cmd_style = if self.active_tab == InspectorTab::Command {
-            theme.selection
+            theme.accent
         } else {
             theme.dim
         };
         let out_style = if self.active_tab == InspectorTab::Output {
-            theme.selection
+            theme.accent
         } else {
             theme.dim
         };
@@ -255,9 +256,9 @@ impl ToolInspectorOverlayState {
                 let y = body_y.saturating_add(u16::try_from(row).unwrap_or(0));
                 let is_thumb = row >= thumb_top && row < thumb_top + thumb_h;
                 let (sym, st) = if is_thumb {
-                    ("┃", theme.accent)
+                    ("┃", theme.composer_border)
                 } else {
-                    ("│", theme.gauge_track)
+                    ("│", theme.rule)
                 };
                 if let Some(cell) = buf.cell_mut((sb_x, y)) {
                     cell.set_symbol(sym).set_style(st);
@@ -279,12 +280,7 @@ impl ToolInspectorOverlayState {
             hints.push(("l", "load spill"));
         }
         hints.push(("Esc", "close"));
-        let avail_bottom = usize::from(area.width).saturating_sub(2);
-        let hint_spans = render_key_hint_spans(&hints, theme, avail_bottom);
-        let mut bottom_spans = vec![Span::styled(" ", theme.border_focus)];
-        bottom_spans.extend(hint_spans);
-        truncate_line_to_width(&Line::from(bottom_spans), area.width)
-            .render(Rect::new(area.x, footer_y, area.width, 1), buf);
+        render_box_bottom_hints(area, buf, &hints, theme.rule, theme);
 
         rects.tab_command = clamp_hit_rect(rects.tab_command, area);
         rects.tab_output = clamp_hit_rect(rects.tab_output, area);

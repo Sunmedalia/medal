@@ -5,6 +5,7 @@ use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 
+use crate::chrome::{render_box_bottom_hints, render_box_top};
 use crate::theme::ThemePalette;
 use crate::wrap::{display_width, strip_model_vendor, truncate_str_to_width};
 
@@ -252,20 +253,21 @@ impl AutocompletePopup {
                 effective_scroll = self.selected + 1 - visible_rows;
             }
         }
-        let title = truncate_str_to_width(
-            &format!(" completions ({}/{}) ", self.selected + 1, self.items.len()),
-            box_w.saturating_sub(2),
+        let header_title = match self.kind {
+            AutocompleteKind::SlashCommand => "Commands",
+            AutocompleteKind::SlashArg => "Arguments",
+            AutocompleteKind::AtFile => "Files",
+            AutocompleteKind::None => "Completions",
+        };
+        let badge = format!("{}/{}", self.selected + 1, self.items.len());
+        render_box_top(
+            area,
+            buf,
+            header_title,
+            Some((&badge, theme.dim)),
+            theme.rule,
+            theme.brand,
         );
-        let fill = box_w
-            .saturating_sub(2)
-            .saturating_sub(display_width(&title));
-        Line::from(vec![
-            Span::styled(" ", theme.border_focus),
-            Span::styled(title, theme.info),
-            Span::styled(" ".repeat(fill), theme.border_focus),
-            Span::styled(" ", theme.border_focus),
-        ])
-        .render(Rect::new(area.x, area.y, area.width, 1), buf);
 
         for row in 0..visible_rows {
             let idx = effective_scroll + row;
@@ -286,17 +288,18 @@ impl AutocompletePopup {
             );
         }
 
-        let bottom_y = area.y.saturating_add(area.height.saturating_sub(1));
-        let hint = truncate_str_to_width(
-            " ↑/↓ move · Enter select · Tab complete · Esc dismiss ",
-            box_w,
+        render_box_bottom_hints(
+            area,
+            buf,
+            &[
+                ("↑/↓", "move"),
+                ("Enter", "select"),
+                ("Tab", "complete"),
+                ("Esc", "dismiss"),
+            ],
+            theme.rule,
+            theme,
         );
-        let fill_bot = box_w.saturating_sub(display_width(&hint));
-        Line::from(vec![
-            Span::styled(hint, theme.dim),
-            Span::styled(" ".repeat(fill_bot), theme.border_focus),
-        ])
-        .render(Rect::new(area.x, bottom_y, area.width, 1), buf);
     }
 
     fn render_item_row(
@@ -319,8 +322,14 @@ impl AutocompletePopup {
             theme.match_highlight
         };
         let desc_style = if is_sel { theme.selection } else { theme.dim };
+        let marker = if is_sel { "▸ " } else { "  " };
+        let marker_style = if is_sel {
+            theme.selection_marker
+        } else {
+            theme.dim
+        };
 
-        let left_budget = (inner_w / 2).max(16).min(inner_w);
+        let left_budget = (inner_w * 58 / 100).max(20).min(inner_w.saturating_sub(2));
         let mut shifted_indices: Option<Vec<usize>> = None;
         let mut display_text = item.display.as_str();
         if self.compact_model_display
@@ -342,12 +351,12 @@ impl AutocompletePopup {
             hl_style,
             left_budget,
         );
-        let left_w: usize = left_spans
+        let left_w: usize = 2 + left_spans
             .iter()
             .map(|s| display_width(s.content.as_ref()))
-            .sum();
+            .sum::<usize>();
 
-        let mut spans = vec![Span::styled("  ", theme.border_focus)];
+        let mut spans = vec![Span::raw("  "), Span::styled(marker, marker_style)];
         spans.append(&mut left_spans);
 
         let right_budget = inner_w.saturating_sub(left_w).saturating_sub(2);
@@ -366,7 +375,7 @@ impl AutocompletePopup {
                 spans.push(Span::styled(" ".repeat(pad), base_style));
             }
         }
-        spans.push(Span::styled("  ", theme.border_focus));
+        spans.push(Span::raw("  "));
         Line::from(spans).render(row_rect, buf);
     }
 }

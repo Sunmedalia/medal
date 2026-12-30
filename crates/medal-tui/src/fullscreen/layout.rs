@@ -1,8 +1,9 @@
 use super::{
     Buffer, Line, MarkdownRenderOptions, Rect, ScreenMode, Span, StatusBarView, TextSelection,
     ThemePalette, TuiState, VisualLineMeta, Widget, apply_selection_highlight,
-    desired_status_bar_height, display_width, has_active_todos, push_streaming_thinking_lines,
-    push_streaming_tool_call_lines, push_streaming_tools_lines_with_owners, render_active_area,
+    desired_status_bar_height, display_width, has_active_todos, has_status_strip,
+    push_streaming_thinking_lines, push_streaming_tool_call_lines,
+    push_streaming_tools_lines_with_owners, render_active_area, render_queue_strip,
     render_status_bar, render_status_strip, render_todo_strip, rewrap_visual_line_with_meta,
     truncate_line_to_width, truncate_str_to_width, wrap_line_with_meta,
 };
@@ -28,12 +29,8 @@ pub fn render_fullscreen_workspace(
         state.ctrl_c_armed(),
         state.esc_armed(),
     );
-    let status_h = u16::from(
-        state.is_busy()
-            || state.compacting
-            || !state.follow_up_queue.is_empty()
-            || state.bg_activity.is_some(),
-    );
+    let status_h = u16::from(has_status_strip(state));
+    let queue_h = u16::from(!state.follow_up_queue.is_empty());
     let todo_h = u16::from(has_active_todos(state));
 
     let max_dock_h = if state.overlay.is_some() {
@@ -44,6 +41,7 @@ pub fn render_fullscreen_workspace(
     let max_active_h = max_dock_h
         .saturating_sub(sb_h)
         .saturating_sub(status_h)
+        .saturating_sub(queue_h)
         .saturating_sub(todo_h)
         .max(1);
     let (active_h, comp_max) = if let Some(overlay) = &state.overlay {
@@ -67,11 +65,23 @@ pub fn render_fullscreen_workspace(
 
     let dock_h = todo_h
         .saturating_add(status_h)
+        .saturating_add(queue_h)
         .saturating_add(active_h)
         .saturating_add(sb_h);
     let pane_h = area.height.saturating_sub(dock_h);
 
     render_history_pane(state, area, pane_h, buf);
+
+    let scroll_below = if state.fullscreen.follow_tail {
+        None
+    } else {
+        let max_scroll = state
+            .fullscreen
+            .last_total_lines
+            .saturating_sub(state.fullscreen.last_pane_height);
+        let diff = max_scroll.saturating_sub(state.fullscreen.scroll);
+        (diff > 0).then_some(diff)
+    };
 
     let mut dock_y = area.y.saturating_add(pane_h);
     if todo_h > 0 {
@@ -82,11 +92,15 @@ pub fn render_fullscreen_workspace(
         render_status_strip(state, Rect::new(area.x, dock_y, area.width, 1), buf);
         dock_y = dock_y.saturating_add(1);
     }
+    if queue_h > 0 {
+        render_queue_strip(state, Rect::new(area.x, dock_y, area.width, 1), buf);
+        dock_y = dock_y.saturating_add(1);
+    }
 
     let cursor = if active_h > 0 {
         let active_rect = Rect::new(area.x, dock_y, area.width, active_h);
         dock_y = dock_y.saturating_add(active_h);
-        render_active_area(state, active_rect, comp_max, buf)
+        render_active_area(state, active_rect, comp_max, scroll_below, buf)
     } else {
         None
     };
@@ -308,9 +322,9 @@ pub(super) fn render_transcript_pane_indexed<'a>(
             let y = pane_rect.y.saturating_add(u16::try_from(row).unwrap_or(0));
             let is_thumb = row >= thumb_top && row < thumb_top + thumb_h;
             let (sym, st) = if is_thumb {
-                ("┃", theme.accent)
+                ("┃", theme.composer_border)
             } else {
-                ("│", theme.gauge_track)
+                ("│", theme.rule)
             };
             if let Some(cell) = buf.cell_mut((sb_x, y)) {
                 cell.set_symbol(sym).set_style(st);

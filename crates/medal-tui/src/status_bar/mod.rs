@@ -235,20 +235,17 @@ impl StatusBarConfig {
                     StatusItemKind::Mode,
                     StatusItemKind::Sandbox,
                     StatusItemKind::BackgroundJobs,
+                    StatusItemKind::Git,
+                ],
+                right: vec![
                     StatusItemKind::Model,
                     StatusItemKind::Effort,
                     StatusItemKind::Context,
                     StatusItemKind::Tokens,
                     StatusItemKind::Cost,
                 ],
-                right: Vec::new(),
-                second_left: vec![
-                    StatusItemKind::Workspace,
-                    StatusItemKind::Git,
-                    StatusItemKind::Session,
-                    StatusItemKind::ScreenMode,
-                ],
-                second_right: Vec::new(),
+                second_left: vec![StatusItemKind::Workspace, StatusItemKind::Session],
+                second_right: vec![StatusItemKind::ScreenMode],
                 context_style: ContextChartStyle::Bar,
                 context_bar_width: 8,
                 context_show_tokens: false,
@@ -262,20 +259,22 @@ impl StatusBarConfig {
                     StatusItemKind::Mode,
                     StatusItemKind::Sandbox,
                     StatusItemKind::BackgroundJobs,
+                ],
+                right: vec![
                     StatusItemKind::Model,
                     StatusItemKind::Effort,
                     StatusItemKind::Context,
-                    StatusItemKind::Tokens,
-                    StatusItemKind::Cost,
                 ],
-                right: Vec::new(),
                 second_left: vec![
                     StatusItemKind::Workspace,
                     StatusItemKind::Git,
                     StatusItemKind::Session,
+                ],
+                second_right: vec![
+                    StatusItemKind::Tokens,
+                    StatusItemKind::Cost,
                     StatusItemKind::ScreenMode,
                 ],
-                second_right: Vec::new(),
                 context_style: ContextChartStyle::Bar,
                 context_bar_width: 10,
                 context_show_tokens: true,
@@ -287,16 +286,12 @@ impl StatusBarConfig {
                 layout: StatusBarLayout::SingleLine,
                 left: vec![
                     StatusItemKind::Mode,
-                    StatusItemKind::Model,
-                    StatusItemKind::Context,
-                ],
-                right: Vec::new(),
-                second_left: vec![
                     StatusItemKind::Workspace,
                     StatusItemKind::Git,
-                    StatusItemKind::ScreenMode,
                 ],
-                second_right: Vec::new(),
+                right: vec![StatusItemKind::Model, StatusItemKind::Context],
+                second_left: vec![StatusItemKind::Session],
+                second_right: vec![StatusItemKind::ScreenMode],
                 context_style: ContextChartStyle::Ring,
                 context_bar_width: 6,
                 context_show_tokens: false,
@@ -306,22 +301,16 @@ impl StatusBarConfig {
             StatusBarPreset::Compact => Self {
                 enabled: true,
                 layout: StatusBarLayout::SingleLine,
-                left: vec![
-                    StatusItemKind::Mode,
+                left: vec![StatusItemKind::Mode, StatusItemKind::Workspace],
+                right: vec![
                     StatusItemKind::Model,
                     StatusItemKind::Effort,
                     StatusItemKind::Context,
                     StatusItemKind::Tokens,
                     StatusItemKind::Cost,
                 ],
-                right: Vec::new(),
-                second_left: vec![
-                    StatusItemKind::Workspace,
-                    StatusItemKind::Git,
-                    StatusItemKind::Session,
-                    StatusItemKind::ScreenMode,
-                ],
-                second_right: Vec::new(),
+                second_left: vec![StatusItemKind::Git, StatusItemKind::Session],
+                second_right: vec![StatusItemKind::ScreenMode],
                 context_style: ContextChartStyle::Dots,
                 context_bar_width: 6,
                 context_show_tokens: false,
@@ -331,10 +320,21 @@ impl StatusBarConfig {
         }
     }
 
-    /// 识别当前配置所属的预设（兼容旧配置中拆分的 `right`/`second_right` 槽位）。
+    /// 识别当前配置所属的预设（精确比对左右槽位，并自动过滤已弃用的 `Help` 项）。
     pub fn matching_preset(&self) -> Option<StatusBarPreset> {
-        let row1 = merged_row_items(&self.left, &self.right);
-        let row2 = merged_row_items(&self.second_left, &self.second_right);
+        let clean = |items: &[StatusItemKind]| -> Vec<StatusItemKind> {
+            let mut out = Vec::with_capacity(items.len());
+            for &k in items {
+                if k != StatusItemKind::Help && !out.contains(&k) {
+                    out.push(k);
+                }
+            }
+            out
+        };
+        let l1 = clean(&self.left);
+        let r1 = clean(&self.right);
+        let l2 = clean(&self.second_left);
+        let r2 = clean(&self.second_right);
         [
             StatusBarPreset::Balanced,
             StatusBarPreset::Rich,
@@ -345,10 +345,11 @@ impl StatusBarConfig {
         .find(|&p| {
             let preset = Self::from_preset(p);
             let row2_matches = self.layout == StatusBarLayout::SingleLine
-                || row2 == merged_row_items(&preset.second_left, &preset.second_right);
+                || (l2 == clean(&preset.second_left) && r2 == clean(&preset.second_right));
             self.enabled == preset.enabled
                 && self.layout == preset.layout
-                && row1 == merged_row_items(&preset.left, &preset.right)
+                && l1 == clean(&preset.left)
+                && r1 == clean(&preset.right)
                 && row2_matches
                 && self.context_style == preset.context_style
                 && self.context_bar_width == preset.context_bar_width

@@ -810,6 +810,7 @@ fn settings_and_doctor_overlays_work() {
             fullscreen: false,
             mouse_scroll: true,
             markdown_line_numbers: true,
+            theme_preset: crate::theme::ThemePreset::Auto,
             config_path: "~/.medal/config.toml".to_owned(),
             api_key_summary: "missing".to_owned(),
         }),
@@ -1530,6 +1531,7 @@ fn model_picker_and_settings_strip_long_vendor_prefix_but_preserve_switch_action
             fullscreen: false,
             mouse_scroll: true,
             markdown_line_numbers: true,
+            theme_preset: crate::theme::ThemePreset::Auto,
             config_path: "~/.medal/config.toml".to_owned(),
             api_key_summary: "configured".to_owned(),
         }),
@@ -2380,6 +2382,7 @@ fn settings_effort_row_renders_with_per_level_colors() {
         fullscreen: false,
         mouse_scroll: true,
         markdown_line_numbers: true,
+        theme_preset: crate::theme::ThemePreset::Auto,
         config_path: "~/.medal/config.toml".to_owned(),
         api_key_summary: "auth.json".to_owned(),
     };
