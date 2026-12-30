@@ -68,12 +68,14 @@
 - [x] 增量维护活跃路径，优化 ASCII 估算与无需换行的短文本。已评估逐条 Token 缓存，本阶段仅缓存完整状态摘要。
 - [x] 记录公共事件队列积压、取消分发与完成延迟。TUI 合并同轮相邻文本，保留审批和生命周期边界。继续使用按需状态查询与有序控制队列。
 
-### 第三阶段 · 存储与扩展
+### 第三阶段 · 存储与扩展（存储优化与离线验证已完成）
 
-- [ ] 将媒体解码与 Blob 文件操作移出异步执行线程。测量大附件的保存耗时及对其他会话的影响。
-- [ ] 评估合并更新可重建索引。保留 JSONL 主日志的持久化保证，覆盖进程退出、跨进程追加、索引过期、文件修复和分叉回退。
-- [ ] 跨会话检索需求明确后再评估 SQLite 辅助索引。以冷启动、检索、写入和重建成本作为选型依据。
-- [ ] 第二个客户端接入时，先用最小 ACP 或服务端适配器验证应用层复用，覆盖会话恢复、审批、取消和流式输出。
+基于 PR #19 合并后的 `492707c`。详见[存储基准、恢复规则和扩展条件](storage-performance.zh-CN.md)。
+
+- [x] 将大附件解码、Blob 存取与 Provider 请求体序列化移至阻塞线程池，测量保存耗时和其他会话的响应时间。
+- [x] 合并写入可重建索引，保留 JSONL 逐条同步。测试覆盖进程退出、跨进程追加、索引过期、文件修复和分叉回退。
+- [x] 离线对比 JSON 和 SQLite 的摘要打开、检索、更新和重建成本。跨会话检索范围明确后再决定是否引入 SQLite。
+- [x] 用无终端的进程内客户端验证会话恢复、审批、取消和流式输出。实际接入第二客户端时再选 ACP 或服务端协议。
 
 ## 当前约束
 
@@ -94,6 +96,8 @@ cargo test --locked -p medal-tui
 cargo test --locked -p medal-app
 cargo test --locked -p medal-core reconfiguration_is_atomic
 cargo test --locked -p medal-store combined_change_matches
+cargo test --locked -p medal-store --test storage_batch
+cargo test --locked -p medal-cli --test cli_e2e headless_client
 cargo test --locked -p medal-cli --test live_config_guardrails
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
