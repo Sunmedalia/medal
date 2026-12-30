@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -21,6 +21,12 @@ pub(crate) const MAX_BLOB_READ_BYTES: u64 = 20 * 1024 * 1024;
 #[derive(Debug, Clone)]
 pub struct FileBlobStore {
     root: PathBuf,
+}
+
+fn blob_io(err: &std::io::Error) -> StoreError {
+    StoreError::Io {
+        message: format!("failed to persist blob: {err}"),
+    }
 }
 
 impl FileBlobStore {
@@ -44,21 +50,14 @@ impl FileBlobStore {
         })?;
         let target = bucket.join(format!("{blob_id}.{ext}"));
         if !target.exists() {
-            let tmp = bucket.join(format!(".{blob_id}.{}.tmp", std::process::id()));
-            std::fs::write(&tmp, bytes).map_err(|err| StoreError::Io {
-                message: format!("failed to write blob '{}': {err}", tmp.display()),
-            })?;
-            match std::fs::rename(&tmp, &target) {
-                Ok(()) => {}
-                Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-                    let _ = std::fs::remove_file(&tmp);
-                }
-                Err(err) => {
-                    let _ = std::fs::remove_file(&tmp);
-                    return Err(StoreError::Io {
-                        message: format!("failed to persist blob '{}': {err}", target.display()),
-                    });
-                }
+            // 同一进程中并发写相同内容时，每个写入方必须拥有独立临时文件。
+            let mut tmp = tempfile::NamedTempFile::new_in(&bucket).map_err(|err| blob_io(&err))?;
+            tmp.write_all(bytes).map_err(|err| blob_io(&err))?;
+            tmp.as_file().sync_data().map_err(|err| blob_io(&err))?;
+            match tmp.persist_noclobber(&target) {
+                Ok(_) => crate::index::sync_dir_best_effort(&bucket),
+                Err(err) if err.error.kind() == ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(blob_io(&err.error)),
             }
         }
         Ok(MediaSource::BlobRef {

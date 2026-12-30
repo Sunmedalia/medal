@@ -341,55 +341,101 @@ pub(crate) fn persist_scanned_index(
     })
 }
 
-/// 在 `append()` 落盘后更新或失效对应会话的索引条目，避免下次 `list_sessions()` 全量重扫。
-pub(crate) fn update_index_after_append(
-    root_dir: &Path,
-    session_id: SessionId,
-    entry: &SessionEntry,
-    prev_stamp: Option<FileStamp>,
-    new_stamp: FileStamp,
-    repaired: bool,
-) -> std::io::Result<()> {
-    let mut lock = open_index_lock(root_dir)?;
-    with_write_lock(&mut lock, std::convert::identity, |_| {
-        let (mut index, state) = load_index_from_disk(root_dir);
-        let key = session_file_key(&session_id);
+/// 仅暂存摘要，每个会话最多一条。进程退出后文件指纹不符会触发单文件回放。
+#[derive(Debug, Default)]
+pub(crate) struct IndexBatch {
+    pending: BTreeMap<String, IndexedSession>,
+    writes: usize,
+}
 
-        if !repaired
-            && let Some(existing) = index.entries.get(&key)
-            && existing.stamp().is_strictly_ahead_of(new_stamp)
-        {
+impl IndexBatch {
+    const LIMIT: usize = 32;
+
+    pub(crate) fn record(
+        &mut self,
+        root_dir: &Path,
+        session_id: SessionId,
+        entry: &SessionEntry,
+        prev_stamp: Option<FileStamp>,
+        new_stamp: FileStamp,
+        repaired: bool,
+    ) -> std::io::Result<()> {
+        let key = session_file_key(&session_id);
+        let previous = self.pending.remove(&key);
+        if repaired || matches!(entry.payload, EntryPayload::BranchSwitched { .. }) {
+            // 修复可能使文件缩短，分叉则需要从活跃路径重新推导元数据。
+            return invalidate(root_dir, &key);
+        }
+        let updated = if prev_stamp.is_none() {
+            build_session_meta_with_head(session_id, std::slice::from_ref(entry))
+                .map(|(meta, head)| IndexedSession::new(new_stamp, head, meta))
+        } else {
+            // 不保留旧快照中的其他会话，避免覆盖并发进程的更新；若本地暂存基线已被其他进程推进，再尝试读取磁盘最新基线。
+            let previous = previous
+                .filter(|old| Some(old.stamp()) == prev_stamp)
+                .or_else(|| {
+                    load_index_from_disk(root_dir)
+                        .0
+                        .entries
+                        .remove(&key)
+                        .filter(|old| Some(old.stamp()) == prev_stamp)
+                });
+            previous.and_then(|old| apply_incremental_append(&old, entry, new_stamp))
+        };
+        if let Some(updated) = updated {
+            self.pending.insert(key, updated);
+            self.writes += 1;
+            // CLI 列表往往由另一实例读取，正常回复结束时就发布摘要。
+            let end_turn = matches!(
+                entry.payload,
+                EntryPayload::AssistantMessage {
+                    stop_reason: medal_protocol::StopReason::EndTurn,
+                    ..
+                }
+            );
+            if prev_stamp.is_none() || end_turn || self.writes >= Self::LIMIT {
+                self.flush(root_dir)?;
+            }
+        }
+        // 未命中的旧基线保持旧指纹，list_sessions 会按主日志重建。
+        Ok(())
+    }
+
+    pub(crate) fn flush(&mut self, root_dir: &Path) -> std::io::Result<()> {
+        if self.pending.is_empty() {
             return Ok(());
         }
-
-        let is_fresh_file = !repaired && prev_stamp.is_none_or(|stamp| stamp.size == 0);
-        if is_fresh_file {
-            if let Some((meta, head_entry_id)) =
-                build_session_meta_with_head(session_id, std::slice::from_ref(entry))
-            {
-                index
-                    .entries
-                    .insert(key, IndexedSession::new(new_stamp, head_entry_id, meta));
+        let pending = std::mem::take(&mut self.pending);
+        self.writes = 0;
+        let mut lock = open_index_lock(root_dir)?;
+        with_write_lock(&mut lock, std::convert::identity, |_| {
+            let (mut index, _) = load_index_from_disk(root_dir);
+            let mut changed = false;
+            for (key, updated) in pending {
+                // 延迟刷盘前复查文件，跳过其他进程已经追加、删除或修复的会话。
+                if std::fs::metadata(root_dir.join(&key))
+                    .is_ok_and(|m| FileStamp::from_metadata(&m) == updated.stamp())
+                    && index.entries.get(&key) != Some(&updated)
+                {
+                    index.entries.insert(key, updated);
+                    changed = true;
+                }
+            }
+            if changed {
                 write_index_atomic(root_dir, &index)?;
             }
-            return Ok(());
-        }
+            Ok(())
+        })
+    }
+}
 
-        if !repaired
-            && let Some(existing) = index.entries.get(&key)
-            && prev_stamp == Some(existing.stamp())
-            && let Some(updated) = apply_incremental_append(existing, entry, new_stamp)
-        {
-            index.entries.insert(key, updated);
-            write_index_atomic(root_dir, &index)?;
-            return Ok(());
-        }
-
-        // 发生分叉切换、尾部修复或本地缓存基线不一致时，移除旧条目，下次 list_sessions 仅重读该单文件。
-        if index.entries.remove(&key).is_some() && state == IndexLoadState::Valid {
+fn invalidate(root_dir: &Path, key: &str) -> std::io::Result<()> {
+    let mut lock = open_index_lock(root_dir)?;
+    with_write_lock(&mut lock, std::convert::identity, |_| {
+        let (mut index, _) = load_index_from_disk(root_dir);
+        if index.entries.remove(key).is_some() {
             write_index_atomic(root_dir, &index)?;
         }
-
         Ok(())
     })
 }
@@ -533,15 +579,16 @@ mod tests {
             mtime_nanos: 0,
             size: 512,
         };
-        update_index_after_append(
-            dir.path(),
-            sid,
-            &root,
-            Some(large_nul_stamp),
-            repaired_smaller_stamp,
-            true,
-        )
-        .unwrap();
+        IndexBatch::default()
+            .record(
+                dir.path(),
+                sid,
+                &root,
+                Some(large_nul_stamp),
+                repaired_smaller_stamp,
+                true,
+            )
+            .unwrap();
 
         let (after, state) = load_index_from_disk(dir.path());
         assert_eq!(state, IndexLoadState::Valid);
@@ -727,5 +774,100 @@ mod tests {
         };
         let after_off = apply_incremental_append(&after_think, &e_think_off, stamp4).unwrap();
         assert_eq!(after_off.meta.as_ref().unwrap().thinking_effort, None);
+    }
+
+    #[test]
+    fn record_falls_back_to_disk_baseline_when_pending_entry_is_stale() {
+        let dir = tempdir().unwrap();
+        let sid = SessionId::new();
+        let key = session_file_key(&sid);
+        let root = SessionEntry::new(
+            None,
+            100,
+            EntryPayload::SessionCreated {
+                model: "m1".to_owned(),
+                provider: None,
+                system_prompt: "sys".to_owned(),
+                workspace_root: None,
+                thinking: None,
+                policy_mode: None,
+            },
+        );
+        let e1 = SessionEntry::new(
+            Some(root.id),
+            200,
+            EntryPayload::SessionRenamed {
+                title: "from-pending".to_owned(),
+            },
+        );
+        let e2 = SessionEntry::new(
+            Some(e1.id),
+            300,
+            EntryPayload::SessionRenamed {
+                title: "from-other-process".to_owned(),
+            },
+        );
+        let e3 = SessionEntry::new(
+            Some(e2.id),
+            400,
+            EntryPayload::SessionRenamed {
+                title: "from-current-process".to_owned(),
+            },
+        );
+
+        let stamp0 = FileStamp {
+            mtime_secs: 1,
+            mtime_nanos: 0,
+            size: 100,
+        };
+        let stamp1 = FileStamp {
+            mtime_secs: 2,
+            mtime_nanos: 0,
+            size: 200,
+        };
+        let stamp2 = FileStamp {
+            mtime_secs: 3,
+            mtime_nanos: 0,
+            size: 300,
+        };
+        let stamp3 = FileStamp {
+            mtime_secs: 4,
+            mtime_nanos: 0,
+            size: 400,
+        };
+
+        let mut batch = IndexBatch::default();
+        batch
+            .record(dir.path(), sid, &root, None, stamp0, false)
+            .unwrap();
+        // 先在本地 pending 中缓存 stamp1，未刷盘。
+        let (meta0, head0) =
+            build_session_meta_with_head(sid, std::slice::from_ref(&root)).unwrap();
+        let idx1 =
+            apply_incremental_append(&IndexedSession::new(stamp0, head0, meta0), &e1, stamp1)
+                .unwrap();
+        batch.pending.insert(key.clone(), idx1.clone());
+
+        // 模拟另一进程将主日志与 index.json 推进到 stamp2。
+        let idx2 = apply_incremental_append(&idx1, &e2, stamp2).unwrap();
+        let mut disk = SessionIndex::default();
+        disk.entries.insert(key.clone(), idx2);
+        write_index_atomic(dir.path(), &disk).unwrap();
+
+        // 本进程紧接着在 stamp2 之后追加 e3，应命中磁盘基线 stamp2 而非直接放弃增量更新。
+        batch
+            .record(dir.path(), sid, &e3, Some(stamp2), stamp3, false)
+            .unwrap();
+        let pending = batch
+            .pending
+            .get(&key)
+            .expect("should keep updated pending entry");
+        assert_eq!(pending.stamp(), stamp3);
+        assert_eq!(pending.head_entry_id, Some(e3.id));
+        assert_eq!(
+            pending.meta.as_ref().and_then(|m| m.title.as_deref()),
+            Some("from-current-process")
+        );
+        assert_eq!(pending.meta.as_ref().map(|m| m.entry_count), Some(4));
     }
 }

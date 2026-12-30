@@ -176,7 +176,8 @@ impl ModelProvider for AzureOpenAiProvider {
         dialect.reasoning_style = ChatReasoningStyle::ReasoningEffort;
         dialect.reasoning_history = ReasoningHistoryPolicy::Drop;
         dialect.temperature_policy = TemperaturePolicy::OmitWhenReasoning;
-        let body = build_request_body(&request, &dialect);
+        let body =
+            crate::http::encode_request(move || build_request_body(&request, &dialect)).await?;
 
         let cred = self.config.credential.resolve().await?;
         let mut req_builder = self
@@ -191,7 +192,7 @@ impl ModelProvider for AzureOpenAiProvider {
         req_builder = apply_safe_extra_headers(req_builder, &self.config.extra_headers);
 
         let response = req_builder
-            .json(&body)
+            .body(body)
             .send()
             .await
             .map_err(map_reqwest_error)?;

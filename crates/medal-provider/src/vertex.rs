@@ -170,14 +170,14 @@ impl ModelProvider for VertexProvider {
             }
         };
 
-        let body = match publisher {
-            VertexPublisher::Google => {
-                build_gemini_body(&request, self.config.cached_content.as_deref())
-            }
+        let capabilities = self.config.capabilities.clone();
+        let cached_content = self.config.cached_content.clone();
+        let body = crate::http::encode_request(move || match publisher {
+            VertexPublisher::Google => build_gemini_body(&request, cached_content.as_deref()),
             VertexPublisher::Anthropic => {
                 let mut ant_cfg = AnthropicConfig::new("");
                 "vertex-2023-10-16".clone_into(&mut ant_cfg.api_version);
-                ant_cfg.capabilities = self.config.capabilities.clone();
+                ant_cfg.capabilities = capabilities;
                 let mut val = build_anthropic_body(&request, &ant_cfg);
                 if let Value::Object(map) = &mut val {
                     map.remove("model");
@@ -185,14 +185,15 @@ impl ModelProvider for VertexProvider {
                 }
                 val
             }
-        };
+        })
+        .await?;
 
         let response = self
             .client
             .post(url)
             .bearer_auth(token)
             .header("content-type", "application/json")
-            .json(&body)
+            .body(body)
             .send()
             .await
             .map_err(map_reqwest_error)?;

@@ -26,8 +26,8 @@ use tokio::sync::Mutex;
 
 use crate::blob::{DEFAULT_BLOB_OFFLOAD_THRESHOLD_BYTES, FileBlobStore};
 use crate::index::{
-    FileStamp, IndexLoadState, IndexedSession, SessionIndex, load_index_from_disk, lock_read_retry,
-    persist_scanned_index, session_file_key, sync_dir_best_effort, update_index_after_append,
+    FileStamp, IndexBatch, IndexLoadState, IndexedSession, SessionIndex, load_index_from_disk,
+    lock_read_retry, persist_scanned_index, session_file_key, sync_dir_best_effort,
     with_write_lock,
 };
 use crate::{build_session_meta_with_head, sort_sessions_desc};
@@ -39,7 +39,7 @@ pub struct JsonlSessionStore {
     recover_truncated_tail: bool,
     blob_store: Option<FileBlobStore>,
     session_locks: Mutex<HashMap<SessionId, Weak<Mutex<()>>>>,
-    index_lock: Mutex<()>,
+    index: Arc<std::sync::Mutex<IndexBatch>>,
     #[cfg(test)]
     parse_count: Arc<AtomicUsize>,
 }
@@ -52,7 +52,7 @@ impl JsonlSessionStore {
             recover_truncated_tail: true,
             blob_store: None,
             session_locks: Mutex::new(HashMap::new()),
-            index_lock: Mutex::new(()),
+            index: Arc::default(),
             #[cfg(test)]
             parse_count: Arc::new(AtomicUsize::new(0)),
         }
@@ -506,88 +506,70 @@ fn append_entry_blocking(
 #[async_trait]
 impl SessionStore for JsonlSessionStore {
     async fn append(&self, session_id: &SessionId, entry: &SessionEntry) -> Result<(), StoreError> {
-        let mut owned_entry = entry.clone();
-        let blob_store = self.blob_store();
-        match &mut owned_entry.payload {
-            EntryPayload::UserMessage { content }
-            | EntryPayload::AssistantMessage { content, .. } => {
-                let _ = blob_store
-                    .offload_content_blocks(content, DEFAULT_BLOB_OFFLOAD_THRESHOLD_BYTES)?;
-            }
-            EntryPayload::ToolResults { results, .. } => {
-                let _ = blob_store
-                    .offload_content_blocks(results, DEFAULT_BLOB_OFFLOAD_THRESHOLD_BYTES)?;
-            }
-            _ => {}
-        }
-
-        let mut serialized =
-            serde_json::to_string(&owned_entry).map_err(|err| StoreError::Serialization {
-                message: err.to_string(),
-            })?;
-        serialized.push('\n');
-
         let session_lock = self.lock_for(*session_id).await;
-        let _session_guard = session_lock.lock().await;
+        let session_guard = session_lock.lock_owned().await;
+        let blob_store = self.blob_store();
+        let mut owned_entry = entry.clone();
+        let index = Arc::clone(&self.index);
 
         let root_dir = self.root_dir.clone();
         let path = self.session_file_path(session_id);
         let sid = *session_id;
         let recover = self.recover_truncated_tail;
-        let payload_bytes = serialized.into_bytes();
         #[cfg(test)]
         let parse_count = Arc::clone(&self.parse_count);
 
-        let outcome = tokio::task::spawn_blocking(move || {
-            append_entry_blocking(
+        tokio::task::spawn_blocking(move || {
+            // 即使等待方被取消，也要将会话锁持有到真正完成写入。
+            let _guard = session_guard;
+            match &mut owned_entry.payload {
+                EntryPayload::UserMessage { content }
+                | EntryPayload::AssistantMessage { content, .. } => {
+                    let _ = blob_store
+                        .offload_content_blocks(content, DEFAULT_BLOB_OFFLOAD_THRESHOLD_BYTES)?;
+                }
+                EntryPayload::ToolResults { results, .. } => {
+                    let _ = blob_store
+                        .offload_content_blocks(results, DEFAULT_BLOB_OFFLOAD_THRESHOLD_BYTES)?;
+                }
+                _ => {}
+            }
+
+            let mut serialized =
+                serde_json::to_vec(&owned_entry).map_err(|err| StoreError::Serialization {
+                    message: err.to_string(),
+                })?;
+            serialized.push(b'\n');
+
+            let outcome = append_entry_blocking(
                 &root_dir,
                 &path,
                 &sid,
-                &payload_bytes,
+                &serialized,
                 recover,
                 #[cfg(test)]
                 &parse_count,
-            )
-        })
-        .await
-        .map_err(|err| StoreError::Io {
-            message: format!("blocking append task failed for session '{session_id}': {err}"),
-        })??;
-
-        // 维护 sidecar 索引新鲜度；JSONL 主日志已安全落盘，索引更新失败仅告警降级。
-        let _index_guard = self.index_lock.lock().await;
-        let root_dir = self.root_dir.clone();
-        let sid = *session_id;
-        match tokio::task::spawn_blocking(move || {
-            update_index_after_append(
+            )?;
+            // 主日志已 sync_data。可重建索引的失败不得让调用方重试已提交的记录。
+            let mut batch = index
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Err(err) = batch.record(
                 &root_dir,
                 sid,
                 &owned_entry,
                 outcome.prev_stamp,
                 outcome.new_stamp,
                 outcome.repaired,
-            )
+            ) {
+                tracing::warn!(session_id=%sid,error=%err,"failed to update session index");
+            }
+            Ok(())
         })
         .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => {
-                tracing::warn!(
-                    session_id = %session_id,
-                    error = %err,
-                    "failed to refresh sidecar session index after append"
-                );
-            }
-            Err(err) => {
-                tracing::warn!(
-                    session_id = %session_id,
-                    error = %err,
-                    "sidecar session index refresh task failed after append"
-                );
-            }
-        }
-
-        Ok(())
+        .map_err(|err| StoreError::Io {
+            message: format!("blocking append task failed for session '{session_id}': {err}"),
+        })?
     }
 
     async fn load_entries(&self, session_id: &SessionId) -> Result<Vec<SessionEntry>, StoreError> {
@@ -599,11 +581,21 @@ impl SessionStore for JsonlSessionStore {
     #[allow(clippy::too_many_lines)]
     async fn list_sessions(&self) -> Result<Vec<SessionMeta>, StoreError> {
         let root_dir = self.root_dir.clone();
-        let scan = tokio::task::spawn_blocking(move || scan_session_dir(&root_dir))
-            .await
-            .map_err(|err| StoreError::Io {
-                message: format!("blocking directory scan task failed: {err}"),
-            })??;
+        let index = Arc::clone(&self.index);
+        let scan = tokio::task::spawn_blocking(move || {
+            if let Err(err) = index
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .flush(&root_dir)
+            {
+                tracing::warn!(error=%err,"failed to flush session index before listing");
+            }
+            scan_session_dir(&root_dir)
+        })
+        .await
+        .map_err(|err| StoreError::Io {
+            message: format!("blocking directory scan task failed: {err}"),
+        })??;
 
         let Some((discovered, mut index, load_state)) = scan else {
             return Ok(Vec::new());
@@ -681,7 +673,6 @@ impl SessionStore for JsonlSessionStore {
         }
 
         if index_changed {
-            let _index_guard = self.index_lock.lock().await;
             let root_dir = self.root_dir.clone();
             match tokio::task::spawn_blocking(move || {
                 persist_scanned_index(&root_dir, index, &seen_keys)

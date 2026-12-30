@@ -404,7 +404,9 @@ impl ModelProvider for OpenAiProvider {
         request: ModelRequest,
     ) -> Result<BoxStream<'static, Result<ModelStreamEvent, ProviderError>>, ProviderError> {
         let url = crate::gateway::endpoint(&self.config.base_url, "chat/completions")?;
-        let body = build_request_body(&request, &self.config);
+        let config = self.config.clone();
+        let body =
+            crate::http::encode_request(move || build_request_body(&request, &config)).await?;
 
         let mut req_builder = self
             .client
@@ -425,7 +427,7 @@ impl ModelProvider for OpenAiProvider {
         req_builder = apply_safe_extra_headers(req_builder, &self.config.extra_headers);
 
         let response = req_builder
-            .json(&body)
+            .body(body)
             .send()
             .await
             .map_err(map_reqwest_error)?;

@@ -167,13 +167,13 @@ impl ModelProvider for BedrockProvider {
         };
 
         let active_region = if region.is_empty() {
-            self.config.region.as_str()
+            self.config.region.clone()
         } else {
-            region.as_str()
+            region
         };
         let (url_str, raw_path) = self
             .config
-            .converse_stream_url(&request.model, active_region);
+            .converse_stream_url(&request.model, &active_region);
         let parsed_url =
             url::Url::parse(&url_str).map_err(|err| ProviderError::InvalidRequest {
                 message: format!("invalid Bedrock URL: {err}"),
@@ -188,27 +188,33 @@ impl ModelProvider for BedrockProvider {
                 message: "Bedrock URL missing host".to_owned(),
             })?;
 
-        let body_val = build_converse_request_body(&request);
-        let body_bytes =
-            serde_json::to_vec(&body_val).map_err(|err| ProviderError::InvalidRequest {
-                message: format!("failed to serialize Bedrock request: {err}"),
-            })?;
-
-        let signed = sign_sigv4_headers(
-            &SigV4Params {
-                method: "POST",
-                host: &host,
-                canonical_uri: &raw_path,
-                canonical_query: "",
-                service: "bedrock",
-                region: active_region,
-                access_key_id: &access_key_id,
-                secret_access_key: &secret_access_key,
-                session_token: session_token.as_deref(),
-                payload: &body_bytes,
-            },
-            OffsetDateTime::now_utc(),
-        );
+        let (body_bytes, signed) =
+            tokio::task::spawn_blocking(move || {
+                let body_bytes = serde_json::to_vec(&build_converse_request_body(&request))
+                    .map_err(|err| ProviderError::InvalidRequest {
+                        message: format!("failed to encode provider request: {err}"),
+                    })?;
+                let signed = sign_sigv4_headers(
+                    &SigV4Params {
+                        method: "POST",
+                        host: &host,
+                        canonical_uri: &raw_path,
+                        canonical_query: "",
+                        service: "bedrock",
+                        region: &active_region,
+                        access_key_id: &access_key_id,
+                        secret_access_key: &secret_access_key,
+                        session_token: session_token.as_deref(),
+                        payload: &body_bytes,
+                    },
+                    OffsetDateTime::now_utc(),
+                );
+                Ok::<_, ProviderError>((body_bytes, signed))
+            })
+            .await
+            .map_err(|err| ProviderError::InvalidRequest {
+                message: format!("request preparation task failed: {err}"),
+            })??;
 
         let mut req_builder = self
             .client
