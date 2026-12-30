@@ -1,0 +1,714 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use medal_protocol::{
+    AgentEvent, ApprovalDecision, ContentBlock, ErrorCode, SessionId, ToolCall, ToolCallId,
+    ToolOutputBlock, ToolSpec, TurnId,
+};
+use serde_json::{Value, json};
+use tokio::sync::{RwLock, mpsc, watch};
+use tokio_util::sync::CancellationToken;
+
+use crate::error::{CoreError, ToolError};
+use crate::policy::PolicyEngine;
+use crate::ports::{
+    ExecutionSandbox, Hook, Tool, ToolContext, ToolHookAction, ToolHookContext, ToolOutput,
+    UserQuestionBroker,
+};
+use crate::tool::ToolRegistry;
+use crate::truncation::TruncationConfig;
+
+use super::budget::{
+    MAX_TOOL_INPUT_TOTAL_BYTES, summarize_tool_input, summarize_tool_input_bounded,
+};
+use super::{ApprovalBroker, MalformedInputMap, ToolCallOutcome, ToolPipeline};
+
+#[test]
+fn serialized_budget_includes_escaped_keys_values_and_markers() {
+    let escaped = "\x00\x08\x0c\n\t\r\\\"汉";
+    let text = escaped.repeat(3000);
+    let small = json!({"str": escaped, "nested": [1, false, null]});
+    assert_eq!(summarize_tool_input(&small), small);
+    for input in [
+        json!([text, text, text]),
+        json!({(text.clone()): true}),
+        json!({"a": [text, text], "b": text}),
+    ] {
+        let (summary, size) =
+            summarize_tool_input_bounded(&input, MAX_TOOL_INPUT_TOTAL_BYTES).unwrap();
+        assert_eq!(serde_json::to_vec(&summary).unwrap().len(), size);
+        assert!(size <= MAX_TOOL_INPUT_TOTAL_BYTES);
+    }
+
+    // 输入自带 `_truncated` 键时不得覆盖原值，且精确字节统计仍需一致
+    let collision = json!({
+        "_truncated": "keep",
+        "a": text,
+        "b": text,
+        "c": text,
+        "d": text,
+    });
+    let (summary, size) =
+        summarize_tool_input_bounded(&collision, MAX_TOOL_INPUT_TOTAL_BYTES).unwrap();
+    assert_eq!(summary["_truncated"], "keep");
+    assert!(summary.get("_truncated_1").is_some());
+    assert_eq!(serde_json::to_vec(&summary).unwrap().len(), size);
+    assert!(size <= MAX_TOOL_INPUT_TOTAL_BYTES);
+}
+
+#[test]
+fn summarize_tool_input_bounds_total_payload_across_large_arrays_and_objects() {
+    let big_items: Vec<Value> = (0..500)
+        .map(|i| Value::String(format!("entry-{i:04}-{}", "x".repeat(500))))
+        .collect();
+    let input = json!({ "items": big_items, "extra": "ignored-when-exhausted" });
+    let summarized = summarize_tool_input(&input);
+    let serialized = serde_json::to_string(&summarized).unwrap();
+    assert!(
+        serialized.len() <= MAX_TOOL_INPUT_TOTAL_BYTES,
+        "serialized size unexpectedly large: {}",
+        serialized.len()
+    );
+    assert!(serialized.contains("more items") || serialized.contains("_truncated"));
+}
+
+struct StubPipelineSandbox;
+
+#[async_trait::async_trait]
+impl ExecutionSandbox for StubPipelineSandbox {
+    fn validate_path(
+        &self,
+        path: &std::path::Path,
+        _access: crate::ports::PathAccess,
+    ) -> Result<PathBuf, crate::error::SandboxError> {
+        Ok(path.to_path_buf())
+    }
+
+    async fn exec(
+        &self,
+        _spec: crate::ports::CommandSpec,
+        _cancel: CancellationToken,
+    ) -> Result<crate::ports::CommandOutput, crate::error::SandboxError> {
+        Ok(crate::ports::CommandOutput {
+            exit_code: Some(0),
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: false,
+        })
+    }
+}
+
+struct LeakingProgressTool;
+
+#[async_trait::async_trait]
+impl Tool for LeakingProgressTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "leak_prog".to_owned(),
+            description: "leaks ProgressSender into background task".to_owned(),
+            input_schema: json!({"type": "object"}),
+            concurrency: medal_protocol::ConcurrencySafety::ReadOnlyParallel,
+            capability: medal_protocol::CapabilityKind::FsRead,
+        }
+    }
+
+    async fn execute(&self, ctx: ToolContext, _input: Value) -> Result<ToolOutput, ToolError> {
+        let leaked = ctx.progress.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            leaked.emit("too late");
+        });
+        ctx.progress.emit("starting");
+        Ok(ToolOutput::text("done"))
+    }
+}
+
+struct AskReadTool;
+
+#[async_trait::async_trait]
+impl Tool for AskReadTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "ask_read".to_owned(),
+            description: "read-only tool that requires approval".to_owned(),
+            input_schema: json!({"type": "object"}),
+            concurrency: medal_protocol::ConcurrencySafety::ReadOnlyParallel,
+            capability: medal_protocol::CapabilityKind::FsRead,
+        }
+    }
+
+    async fn execute(&self, _ctx: ToolContext, input: Value) -> Result<ToolOutput, ToolError> {
+        let tag = input["tag"].as_str().unwrap_or("ok");
+        Ok(ToolOutput::text(format!("read:{tag}")))
+    }
+}
+
+struct BlockingHook;
+
+#[async_trait::async_trait]
+impl Hook for BlockingHook {
+    fn name(&self) -> &'static str {
+        "blocking-hook"
+    }
+
+    async fn before_tool(&self, ctx: &ToolHookContext) -> Result<ToolHookAction, CoreError> {
+        if ctx.input.get("block").and_then(Value::as_bool) == Some(true) {
+            Ok(ToolHookAction::Block {
+                reason: "blocked by hook".to_owned(),
+            })
+        } else {
+            Ok(ToolHookAction::Continue)
+        }
+    }
+}
+
+fn make_test_pipeline(
+    registry: ToolRegistry,
+    policy: PolicyEngine,
+    hooks: Vec<Arc<dyn Hook>>,
+) -> (ToolPipeline, mpsc::Receiver<AgentEvent>) {
+    let (event_tx, event_rx) = mpsc::channel(64);
+    let (rev_tx, _rev_rx) = watch::channel(0_u64);
+    let pipeline = ToolPipeline {
+        session_id: SessionId::new(),
+        workspace_root: PathBuf::from("/tmp"),
+        is_subagent: false,
+        allow_user_questions: false,
+        sandbox_enabled: true,
+        default_tool_timeout: Duration::from_secs(5),
+        truncation: TruncationConfig::default(),
+        max_batch_inline_bytes: 96 * 1024,
+        registry: Arc::new(registry),
+        sandbox: Arc::new(StubPipelineSandbox),
+        policy: Arc::new(RwLock::new(policy)),
+        policy_revision: Arc::new(rev_tx),
+        hooks: Arc::new(hooks),
+        approvals: ApprovalBroker::new(),
+        questions: UserQuestionBroker::new(),
+        event_tx,
+    };
+    (pipeline, event_rx)
+}
+
+#[tokio::test]
+async fn leaked_progress_sender_does_not_hang_pipeline() {
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(LeakingProgressTool)).unwrap();
+    let (pipeline, _rx) = make_test_pipeline(reg, PolicyEngine::safe_defaults(), Vec::new());
+
+    let call = ToolCall {
+        id: ToolCallId::new("c_leak").unwrap(),
+        name: "leak_prog".to_owned(),
+        input: json!({}),
+    };
+    let (outcomes, err) = tokio::time::timeout(
+        Duration::from_secs(2),
+        pipeline.execute_batches(
+            TurnId::new(),
+            vec![call],
+            &MalformedInputMap::new(),
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect("pipeline must not hang when tool leaks ProgressSender");
+
+    assert!(err.is_none());
+    assert_eq!(outcomes.len(), 1);
+}
+
+#[tokio::test]
+async fn closed_event_channel_cancels_approval_instead_of_hanging() {
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(AskReadTool)).unwrap();
+    let mut policy = PolicyEngine::safe_defaults();
+    policy.prepend_policy(Arc::new(crate::policy::RulePolicy::new(vec![
+        crate::policy::PolicyRule {
+            id: "ask-all-read".to_owned(),
+            tool_pattern: Some("ask_read".to_owned()),
+            capability: None,
+            action: crate::policy::PolicyAction::Ask,
+            hard_deny: false,
+            reason: Some("confirm".to_owned()),
+        },
+    ])));
+
+    let (pipeline, event_rx) = make_test_pipeline(reg, policy, Vec::new());
+    drop(event_rx);
+
+    let call = ToolCall {
+        id: ToolCallId::new("c_closed").unwrap(),
+        name: "ask_read".to_owned(),
+        input: json!({}),
+    };
+    let (_outcomes, err) = tokio::time::timeout(
+        Duration::from_secs(2),
+        pipeline.execute_batches(
+            TurnId::new(),
+            vec![call],
+            &MalformedInputMap::new(),
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect("approval wait must not hang when event_rx is dropped");
+    assert!(matches!(err, Some(CoreError::Cancelled)));
+}
+
+#[tokio::test]
+async fn tool_started_and_finished_are_paired_across_all_early_error_paths() {
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(AskReadTool)).unwrap();
+    let mut policy = PolicyEngine::safe_defaults();
+    policy.prepend_policy(Arc::new(crate::policy::RulePolicy::new(vec![
+        crate::policy::PolicyRule {
+            id: "deny-ask-read".to_owned(),
+            tool_pattern: Some("ask_read".to_owned()),
+            capability: None,
+            action: crate::policy::PolicyAction::Deny,
+            hard_deny: false,
+            reason: Some("denied".to_owned()),
+        },
+    ])));
+    let (pipeline, mut event_rx) = make_test_pipeline(reg, policy, vec![Arc::new(BlockingHook)]);
+
+    let id_bad_json = ToolCallId::new("c1").unwrap();
+    let id_unknown = ToolCallId::new("c2").unwrap();
+    let id_hook = ToolCallId::new("c3").unwrap();
+    let id_policy = ToolCallId::new("c4").unwrap();
+    let mut malformed = MalformedInputMap::new();
+    malformed.insert(id_bad_json.clone(), "expected EOF".to_owned());
+
+    let calls = vec![
+        ToolCall {
+            id: id_bad_json.clone(),
+            name: "ask_read".to_owned(),
+            input: Value::String("{bad".to_owned()),
+        },
+        ToolCall {
+            id: id_unknown.clone(),
+            name: "no_such_tool".to_owned(),
+            input: json!({}),
+        },
+        ToolCall {
+            id: id_hook.clone(),
+            name: "ask_read".to_owned(),
+            input: json!({"block": true}),
+        },
+        ToolCall {
+            id: id_policy.clone(),
+            name: "ask_read".to_owned(),
+            input: json!({}),
+        },
+    ];
+
+    let (outcomes, err) = pipeline
+        .execute_batches(TurnId::new(), calls, &malformed, CancellationToken::new())
+        .await;
+    assert!(err.is_none());
+    assert_eq!(outcomes.len(), 4);
+    drop(pipeline);
+
+    let mut started = Vec::new();
+    let mut finished = Vec::new();
+    while let Some(evt) = event_rx.recv().await {
+        match evt {
+            AgentEvent::ToolStarted { call_id, .. } => started.push(call_id),
+            AgentEvent::ToolFinished { call_id, .. } => finished.push(call_id),
+            _ => {}
+        }
+    }
+    assert_eq!(started.len(), 4);
+    assert_eq!(finished.len(), 4);
+    for id in [id_bad_json, id_unknown, id_hook, id_policy] {
+        assert!(started.contains(&id), "missing ToolStarted for {id}");
+        assert!(finished.contains(&id), "missing ToolFinished for {id}");
+    }
+}
+
+#[tokio::test]
+async fn parallel_batch_approve_for_session_unblocks_sibling_waiting_asks() {
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(AskReadTool)).unwrap();
+    let mut policy = PolicyEngine::safe_defaults();
+    policy.prepend_policy(Arc::new(crate::policy::RulePolicy::new(vec![
+        crate::policy::PolicyRule {
+            id: "ask-all-read".to_owned(),
+            tool_pattern: Some("ask_read".to_owned()),
+            capability: None,
+            action: crate::policy::PolicyAction::Ask,
+            hard_deny: false,
+            reason: Some("confirm".to_owned()),
+        },
+    ])));
+
+    let (pipeline, mut event_rx) = make_test_pipeline(reg, policy, Vec::new());
+    let approvals = pipeline.approvals.clone();
+
+    let calls = vec![
+        ToolCall {
+            id: ToolCallId::new("p1").unwrap(),
+            name: "ask_read".to_owned(),
+            input: json!({"tag": "a"}),
+        },
+        ToolCall {
+            id: ToolCallId::new("p2").unwrap(),
+            name: "ask_read".to_owned(),
+            input: json!({"tag": "b"}),
+        },
+        ToolCall {
+            id: ToolCallId::new("p3").unwrap(),
+            name: "ask_read".to_owned(),
+            input: json!({"tag": "c"}),
+        },
+    ];
+
+    let exec_task = tokio::spawn(async move {
+        pipeline
+            .execute_batches(
+                TurnId::new(),
+                calls,
+                &MalformedInputMap::new(),
+                CancellationToken::new(),
+            )
+            .await
+    });
+
+    // 等待全部 3 个并行调用都挂起在 ApprovalRequested，然后只答复第 1 个 ApproveForSession
+    let mut first_id = None;
+    let mut ask_count = 0usize;
+    while ask_count < 3 {
+        let evt = tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if let AgentEvent::ApprovalRequested { call_id, .. } = evt {
+            if first_id.is_none() {
+                first_id = Some(call_id);
+            }
+            ask_count += 1;
+        }
+    }
+    assert!(
+        approvals
+            .resolve(&first_id.unwrap(), ApprovalDecision::ApproveForSession)
+            .await
+    );
+
+    let (outcomes, err) = tokio::time::timeout(Duration::from_secs(2), exec_task)
+        .await
+        .expect("sibling asks must unblock after ApproveForSession")
+        .unwrap();
+    assert!(err.is_none());
+    assert_eq!(outcomes.len(), 3);
+    let dump = format!("{outcomes:?}");
+    assert!(dump.contains("read:a"));
+    assert!(dump.contains("read:b"));
+    assert!(dump.contains("read:c"));
+}
+
+#[tokio::test]
+async fn wait_for_approval_rechecks_policy_revision_before_emitting_prompt() {
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(AskReadTool)).unwrap();
+    let mut policy = PolicyEngine::safe_defaults();
+    policy.prepend_policy(Arc::new(crate::policy::RulePolicy::new(vec![
+        crate::policy::PolicyRule {
+            id: "ask-all-read".to_owned(),
+            tool_pattern: Some("ask_read".to_owned()),
+            capability: None,
+            action: crate::policy::PolicyAction::Ask,
+            hard_deny: false,
+            reason: Some("confirm".to_owned()),
+        },
+    ])));
+
+    let (pipeline, mut event_rx) = make_test_pipeline(reg, policy, Vec::new());
+    let spec = AskReadTool.spec();
+    let call_id = ToolCallId::new("c_pre_rev").unwrap();
+
+    // 模拟初次评估 Ask 之后、尚未发射 ApprovalRequested 之前，兄弟并行任务已授予会话放行
+    let mut rev_rx = pipeline.policy_revision.subscribe();
+    let _ = rev_rx.borrow_and_update();
+    pipeline
+        .policy
+        .write()
+        .await
+        .approve_for_session("ask_read");
+    pipeline
+        .policy_revision
+        .send_modify(|rev| *rev = rev.wrapping_add(1));
+
+    let (record, blocked) = pipeline
+        .wait_for_approval(
+            TurnId::new(),
+            &call_id,
+            &spec,
+            &json!({"tag": "fast"}),
+            "confirm".to_owned(),
+            &mut rev_rx,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(record.is_none());
+    assert!(blocked.is_none());
+    assert!(
+        event_rx.try_recv().is_err(),
+        "must not emit spurious ApprovalRequested when policy revision already approved"
+    );
+}
+
+struct InternalFaultReadTool;
+
+#[async_trait::async_trait]
+impl Tool for InternalFaultReadTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "faulty_read".to_owned(),
+            description: "returns ToolError::Internal".to_owned(),
+            input_schema: json!({"type": "object"}),
+            concurrency: medal_protocol::ConcurrencySafety::ReadOnlyParallel,
+            capability: medal_protocol::CapabilityKind::FsRead,
+        }
+    }
+
+    async fn execute(&self, _ctx: ToolContext, _input: Value) -> Result<ToolOutput, ToolError> {
+        Err(ToolError::Internal {
+            message: "secret internal stack trace".to_owned(),
+        })
+    }
+}
+
+struct BulkReadTool(usize);
+
+#[async_trait::async_trait]
+impl Tool for BulkReadTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "bulk_read".to_owned(),
+            description: "emits large read output".to_owned(),
+            input_schema: json!({"type": "object"}),
+            concurrency: medal_protocol::ConcurrencySafety::ReadOnlyParallel,
+            capability: medal_protocol::CapabilityKind::FsRead,
+        }
+    }
+
+    async fn execute(&self, _ctx: ToolContext, input: Value) -> Result<ToolOutput, ToolError> {
+        let tag = input["tag"].as_str().unwrap_or("x");
+        let line = format!("{tag}:0123456789abcdef\n");
+        let reps = (self.0 / line.len()).max(1);
+        Ok(ToolOutput::text(line.repeat(reps)))
+    }
+}
+
+#[tokio::test]
+async fn internal_tool_error_is_isolated_without_cancelling_parallel_siblings() {
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(InternalFaultReadTool)).unwrap();
+    reg.register(Arc::new(AskReadTool)).unwrap();
+    let (pipeline, mut event_rx) =
+        make_test_pipeline(reg, PolicyEngine::safe_defaults(), Vec::new());
+
+    let calls = vec![
+        ToolCall {
+            id: ToolCallId::new("bad_1").unwrap(),
+            name: "faulty_read".to_owned(),
+            input: json!({}),
+        },
+        ToolCall {
+            id: ToolCallId::new("good_2").unwrap(),
+            name: "ask_read".to_owned(),
+            input: json!({"tag": "healthy_sibling"}),
+        },
+    ];
+
+    let (outcomes, failure) = pipeline
+        .execute_batches(
+            TurnId::new(),
+            calls,
+            &MalformedInputMap::new(),
+            CancellationToken::new(),
+        )
+        .await;
+
+    assert!(
+        failure.is_none(),
+        "internal tool error must be isolated, not fail the batch"
+    );
+    assert_eq!(outcomes.len(), 2);
+    let bad_dump = format!("{:?}", outcomes[0].result_block);
+    assert!(bad_dump.contains("is_error: true"));
+    assert!(!bad_dump.contains("secret internal stack trace"));
+    let good_dump = format!("{:?}", outcomes[1].result_block);
+    assert!(good_dump.contains("is_error: false"));
+    assert!(good_dump.contains("read:healthy_sibling"));
+
+    drop(pipeline);
+    let mut saw_recoverable_err = false;
+    while let Some(evt) = event_rx.recv().await {
+        if matches!(
+            evt,
+            AgentEvent::Error {
+                recoverable: true,
+                code: ErrorCode::Tool,
+                ..
+            }
+        ) {
+            saw_recoverable_err = true;
+        }
+    }
+    assert!(saw_recoverable_err);
+}
+
+#[tokio::test]
+async fn parallel_batch_enforces_aggregate_inline_budget_and_populates_spill_metadata() {
+    let spill = tempfile::tempdir().unwrap();
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(BulkReadTool(20_000))).unwrap();
+    let (mut pipeline, mut event_rx) =
+        make_test_pipeline(reg, PolicyEngine::safe_defaults(), Vec::new());
+    pipeline.truncation = TruncationConfig {
+        max_inline_bytes: 32 * 1024,
+        spill_dir: Some(spill.path().to_path_buf()),
+    };
+    pipeline.max_batch_inline_bytes = 24 * 1024; // 4 parallel calls -> 6 KiB each
+
+    let calls: Vec<ToolCall> = (0..4)
+        .map(|i| ToolCall {
+            id: ToolCallId::new(format!("b{i}")).unwrap(),
+            name: "bulk_read".to_owned(),
+            input: json!({"tag": format!("f{i}")}),
+        })
+        .collect();
+
+    let (outcomes, failure) = pipeline
+        .execute_batches(
+            TurnId::new(),
+            calls,
+            &MalformedInputMap::new(),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(failure.is_none());
+    assert_eq!(outcomes.len(), 4);
+
+    drop(pipeline);
+    let mut finished_spills = Vec::new();
+    while let Some(evt) = event_rx.recv().await {
+        if let AgentEvent::ToolFinished {
+            call_id,
+            spill_path,
+            original_output_bytes,
+            ..
+        } = evt
+        {
+            finished_spills.push((call_id, spill_path, original_output_bytes));
+        }
+    }
+    assert_eq!(finished_spills.len(), 4);
+    for (_, spill_path, orig) in finished_spills {
+        let path = spill_path.expect("expected spill_path on ToolFinished");
+        assert!(std::path::Path::new(&path).exists());
+        assert!(orig.unwrap_or(0) >= 19_000);
+    }
+}
+
+struct SizedReadTool;
+
+#[async_trait::async_trait]
+impl Tool for SizedReadTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "sized_read".to_owned(),
+            description: "returns exact-sized text payload".to_owned(),
+            input_schema: json!({"type": "object"}),
+            concurrency: medal_protocol::ConcurrencySafety::ReadOnlyParallel,
+            capability: medal_protocol::CapabilityKind::FsRead,
+        }
+    }
+
+    async fn execute(&self, _ctx: ToolContext, input: Value) -> Result<ToolOutput, ToolError> {
+        let bytes = usize::try_from(input["bytes"].as_u64().unwrap_or(200)).unwrap_or(200);
+        Ok(ToolOutput::text("x".repeat(bytes)))
+    }
+}
+
+fn outcome_inline_text_bytes(outcome: &ToolCallOutcome) -> usize {
+    let ContentBlock::ToolResult { content, .. } = &outcome.result_block else {
+        return 0;
+    };
+    content
+        .iter()
+        .filter_map(|b| match b {
+            ToolOutputBlock::Text { text } => Some(text.len()),
+            _ => None,
+        })
+        .sum()
+}
+
+#[tokio::test]
+async fn water_filling_preserves_large_output_alongside_small_siblings_and_caps_wide_batches() {
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(SizedReadTool)).unwrap();
+    let (mut pipeline, mut rx) = make_test_pipeline(reg, PolicyEngine::safe_defaults(), Vec::new());
+    let drain_task = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    pipeline.truncation = TruncationConfig {
+        max_inline_bytes: 32 * 1024,
+        spill_dir: None,
+    };
+    pipeline.max_batch_inline_bytes = 96 * 1024;
+
+    // (a) 7x200B + 1x28KiB = ~29.4KiB <= 96KiB -> 28KiB 输出必须 100% 完整保留无截断
+    let mut skewed_calls: Vec<ToolCall> = (0..7)
+        .map(|i| ToolCall {
+            id: ToolCallId::new(format!("small_{i}")).unwrap(),
+            name: "sized_read".to_owned(),
+            input: json!({"bytes": 200}),
+        })
+        .collect();
+    skewed_calls.push(ToolCall {
+        id: ToolCallId::new("big_one").unwrap(),
+        name: "sized_read".to_owned(),
+        input: json!({"bytes": 28 * 1024}),
+    });
+    let (skewed_outcomes, failure) = pipeline
+        .execute_batches(
+            TurnId::new(),
+            skewed_calls,
+            &MalformedInputMap::new(),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(failure.is_none());
+    assert_eq!(skewed_outcomes.len(), 8);
+    assert_eq!(outcome_inline_text_bytes(&skewed_outcomes[7]), 28 * 1024);
+    assert!(!format!("{:?}", skewed_outcomes[7].result_block).contains("TruncatedNotice"));
+
+    // (b) 30x6KiB = 180KiB > 96KiB -> 即使超过 24 路并发，总内联字节也必须严守 <= 96KiB
+    let wide_calls: Vec<ToolCall> = (0..30)
+        .map(|i| ToolCall {
+            id: ToolCallId::new(format!("wide_{i}")).unwrap(),
+            name: "sized_read".to_owned(),
+            input: json!({"bytes": 6 * 1024}),
+        })
+        .collect();
+    let (wide_outcomes, failure) = pipeline
+        .execute_batches(
+            TurnId::new(),
+            wide_calls,
+            &MalformedInputMap::new(),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(failure.is_none());
+    assert_eq!(wide_outcomes.len(), 30);
+    let total_bytes: usize = wide_outcomes.iter().map(outcome_inline_text_bytes).sum();
+    assert!(
+        total_bytes <= 96 * 1024,
+        "expected aggregate inline bytes <= 96KiB, got {total_bytes}"
+    );
+    drop(pipeline);
+    let _ = drain_task.await;
+}
