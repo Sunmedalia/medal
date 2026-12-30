@@ -408,4 +408,26 @@ fn expand_config_serde_defaults_and_hydrate_thinking_and_model_changed() {
         &hydrated[1],
         TranscriptEntry::Notice { text, is_error: false } if text == "model: a -> b"
     ));
+
+    let e3 = SessionEntry::new(
+        None,
+        3,
+        EntryPayload::ModelAndPolicyChanged {
+            previous: "b".to_owned(),
+            current: "b".to_owned(),
+            provider: Some("proxy".to_owned()),
+            previous_mode: medal_protocol::PolicyMode::Standard,
+            current_mode: medal_protocol::PolicyMode::Plan,
+        },
+    );
+    let hydrated_same = hydrate_from_entries(&[e3], None);
+    assert_eq!(hydrated_same.len(), 2);
+    assert!(matches!(
+        &hydrated_same[0],
+        TranscriptEntry::Notice { text, is_error: false } if text == "model: proxy/b"
+    ));
+    assert!(matches!(
+        &hydrated_same[1],
+        TranscriptEntry::Notice { text, is_error: false } if text == "policy mode: Standard -> Plan"
+    ));
 }

@@ -42,9 +42,20 @@ pub fn is_stale(
     let Some((url, protocol)) = first else {
         return false;
     };
-    if let (Some(saved), Some(actual)) = (cred.base_url(), url)
-        && actual.trim_end_matches('/') != saved.trim_end_matches('/')
-    {
+    let url_stale = match (cred.base_url(), url) {
+        (Some(saved), Some(actual)) => actual.trim_end_matches('/') != saved.trim_end_matches('/'),
+        (Some(_), None) => true,
+        (None, Some(_))
+            if matches!(
+                id.as_str(),
+                "openai" | "anthropic" | "deepseek" | "google" | "gemini"
+            ) =>
+        {
+            !crate::auth::provider_endpoint_matches_official(&id, url)
+        }
+        (None, _) => false,
+    };
+    if url_stale {
         return true;
     }
     cred.protocol().is_some_and(|saved| saved != protocol)
@@ -65,5 +76,64 @@ mod tests {
         versions.invalidate_all();
         assert_ne!(versions.current("openai"), start);
         assert_ne!(versions.current("anthropic"), start);
+    }
+
+    #[test]
+    fn is_stale_detects_official_and_custom_base_url_transitions() {
+        use crate::auth::StoredCredential;
+
+        let mut official_auth = AuthStore::new();
+        official_auth.insert(
+            "openai",
+            StoredCredential::ApiKey {
+                key: "sk-test".to_owned(),
+                base_url: None,
+                protocol: None,
+            },
+        );
+        // Official URL matches auth.base_url = None -> fresh
+        assert!(!is_stale(
+            &official_auth,
+            "openai",
+            Some("openai"),
+            Some((Some("https://api.openai.com/v1"), WireProtocol::OpenAiChat)),
+        ));
+        // Custom proxy discovery when auth reverted to official (base_url = None) -> stale
+        assert!(is_stale(
+            &official_auth,
+            "openai",
+            Some("openai"),
+            Some((
+                Some("https://proxy.example.com/v1"),
+                WireProtocol::OpenAiChat
+            )),
+        ));
+
+        let mut proxy_auth = AuthStore::new();
+        proxy_auth.insert(
+            "openai",
+            StoredCredential::ApiKey {
+                key: "sk-test".to_owned(),
+                base_url: Some("https://proxy.example.com/v1".to_owned()),
+                protocol: None,
+            },
+        );
+        // Saved custom base_url vs discovered None -> stale
+        assert!(is_stale(
+            &proxy_auth,
+            "openai",
+            Some("openai"),
+            Some((None, WireProtocol::OpenAiChat)),
+        ));
+        // Saved custom base_url vs matching discovered URL (trailing slash normalized) -> fresh
+        assert!(!is_stale(
+            &proxy_auth,
+            "openai",
+            Some("openai"),
+            Some((
+                Some("https://proxy.example.com/v1/"),
+                WireProtocol::OpenAiChat
+            )),
+        ));
     }
 }

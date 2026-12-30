@@ -88,11 +88,11 @@ fn resolve_auth_file_credential(
             },
         ));
     }
-    // 已明确保存无密钥的网关，不应再附加通用环境变量中的密钥。
-    if !cred.has_secret() && cred.base_url().is_some() {
+    // 已绑定自定义端点的记录（无密钥网关或读取失败的 Keychain 引用）不再回退到环境变量，防止密钥误发。
+    if cred.base_url().is_some() {
         return Some((
             None,
-            if protocol == WireProtocol::AnthropicMessages {
+            if cred.has_secret() || protocol == WireProtocol::AnthropicMessages {
                 ApiKeySource::Missing
             } else {
                 ApiKeySource::KeylessLocalGateway
@@ -256,5 +256,37 @@ pub fn summarize_model_auth_status(
         (false, Some("no base_url".to_owned()))
     } else {
         (ready, tag)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::StoredCredential;
+
+    #[test]
+    fn unreadable_keychain_entry_on_custom_endpoint_fails_closed() {
+        let mut auth = AuthStore::new();
+        auth.insert(
+            "mygateway",
+            StoredCredential::Keychain {
+                service: "medal-nonexistent-test-service".to_owned(),
+                account: "medal-nonexistent-test-account".to_owned(),
+                base_url: Some("https://gw.example.com/v1".to_owned()),
+                protocol: Some(WireProtocol::OpenAiChat),
+            },
+        );
+        let target = CredentialTarget {
+            provider_id: "mygateway",
+            base_url: Some("https://gw.example.com/v1"),
+            protocol: WireProtocol::OpenAiChat,
+            env_vars: &[],
+            local_or_lan: false,
+        };
+        let (key, source) = resolve_api_key_with_source(None, target, None, &auth, &|name| {
+            (name == "MEDAL_API_KEY").then(|| "sk-unrelated-fallback".to_owned())
+        });
+        assert_eq!(key, None);
+        assert_eq!(source, ApiKeySource::Missing);
     }
 }

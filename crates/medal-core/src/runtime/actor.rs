@@ -460,6 +460,7 @@ impl SessionActor {
 
     async fn flush_deferred_config_entries(&mut self) {
         if let Some((previous, current)) = self.pending_policy_mode.take()
+            && previous != current
             && let Err(err) = self
                 .journal
                 .append_payload(EntryPayload::PolicyModeChanged { previous, current })
@@ -818,9 +819,12 @@ impl SessionActor {
                         })
                         .await;
                 }
-                ActiveTask::Compaction(comp) => {
+                ActiveTask::Compaction(mut comp) => {
                     comp.token.cancel();
-                    let _ = comp.handle.await;
+                    let res = comp.handle.await;
+                    if let Some(reply) = comp.reply.take() {
+                        self.finish_compaction(res, Some(reply)).await;
+                    }
                 }
             }
         }

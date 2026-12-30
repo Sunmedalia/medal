@@ -18,9 +18,10 @@ def violations(packages):
         elif source == "medal-protocol":
             allowed = set()
         for dep in package["dependencies"]:
-            if "path" not in dep:
+            dep_path = dep.get("path")
+            if not dep_path:
                 continue
-            target = members.get(Path(dep["path"]).resolve())
+            target = members.get(Path(dep_path).resolve())
             if target is not None and target not in allowed:
                 yield f"{source} -> {target} ({dep['kind'] or 'normal'})"
 

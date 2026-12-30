@@ -1664,3 +1664,165 @@ async fn confirmed_compaction_returns_the_committed_checkpoint_only_to_its_calle
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn reconfigure_without_audit_entries_emits_no_policy_event_under_full_queue() {
+    let (handle, mut rx) = control_session(Arc::new(DeterministicCompactor)).await;
+    for n in 0..15 {
+        handle.rename_session(format!("queued-{n}")).await.unwrap();
+    }
+    handle.snapshot().await.unwrap();
+    assert_eq!(rx.capacity(), 0);
+
+    let spec = RuntimeReconfigSpec {
+        record_audit_entries: false,
+        policy: Some(PolicyEngine::safe_defaults().with_mode(PolicyMode::Plan)),
+        ..model_b_spec()
+    };
+    tokio::time::timeout(Duration::from_secs(2), handle.reconfigure(spec))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let snap = handle.snapshot().await.unwrap();
+    assert_eq!(snap.model, "model-b");
+    assert_eq!(snap.policy_mode, PolicyMode::Plan);
+    assert_eq!(rx.capacity(), 0);
+    assert!(matches!(
+        rx.recv().await,
+        Some(AgentEvent::SessionReady { .. })
+    ));
+    for n in 0..15 {
+        assert!(matches!(
+            rx.recv().await,
+            Some(AgentEvent::SessionRenamed { title }) if title == format!("queued-{n}")
+        ));
+    }
+    assert!(rx.is_empty());
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn start_compact_confirmed_enqueues_before_cancel_and_preserves_commit_on_shutdown() {
+    struct FinishBeforeShutdownCompactor {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl CompactionStrategy for FinishBeforeShutdownCompactor {
+        async fn compact(
+            &self,
+            _: CompactionRequest,
+            _: CancellationToken,
+        ) -> Result<crate::ports::CompactionResult, CoreError> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(crate::ports::CompactionResult {
+                summary: "committed before shutdown".to_owned(),
+                estimated_tokens: 42,
+                usage: TokenUsage::default(),
+            })
+        }
+    }
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (handle, mut rx) = control_session(Arc::new(FinishBeforeShutdownCompactor {
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    }))
+    .await;
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        handle.prompt("start").await.unwrap();
+        while !matches!(rx.recv().await.unwrap(), AgentEvent::TurnCompleted { .. }) {}
+
+        let pending = handle.start_compact_confirmed(None).await.unwrap();
+        entered.notified().await;
+        // Release compactor so it commits a checkpoint, then immediately send Shutdown.
+        release.notify_one();
+        handle.shutdown().await.unwrap();
+        let event = pending.wait().await.unwrap();
+        assert!(matches!(event, AgentEvent::ContextCompacted { .. }));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn deferred_policy_mode_toggle_back_skips_noop_audit_entry() {
+    struct GatedProvider {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl ModelProvider for GatedProvider {
+        fn capabilities(&self) -> ProviderCapabilities {
+            ProviderCapabilities::default()
+        }
+
+        async fn stream(
+            &self,
+            _request: ModelRequest,
+        ) -> Result<
+            crate::ports::BoxStream<'static, Result<ModelStreamEvent, ProviderError>>,
+            ProviderError,
+        > {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(Box::pin(stream::iter(vec![
+                Ok(ModelStreamEvent::TextDelta("done".to_owned())),
+                Ok(ModelStreamEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                }),
+            ])))
+        }
+    }
+
+    let store = Arc::new(MemStore(Mutex::new(BTreeMap::new())));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (handle, mut rx) = AgentRuntime::spawn_new(
+        RuntimeConfig::new("model-a", "sys", "."),
+        RuntimeDeps {
+            provider: Arc::new(GatedProvider {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            }),
+            store: Arc::clone(&store) as Arc<dyn SessionStore>,
+            sandbox: Arc::new(StubSandbox),
+            registry: Arc::new(ToolRegistry::new()),
+            policy: PolicyEngine::safe_defaults().with_mode(PolicyMode::Standard),
+            hooks: Vec::new(),
+            compactor: Arc::new(DeterministicCompactor),
+            estimator: Arc::new(HeuristicTokenEstimator),
+        },
+    )
+    .await
+    .unwrap();
+    let sid = handle.session_id();
+
+    handle.prompt("hello").await.unwrap();
+    entered.notified().await;
+    handle
+        .apply_setting(LiveSetting::PolicyMode(PolicyMode::Plan))
+        .await
+        .unwrap();
+    handle
+        .apply_setting(LiveSetting::PolicyMode(PolicyMode::Standard))
+        .await
+        .unwrap();
+    release.notify_one();
+    while !matches!(rx.recv().await.unwrap(), AgentEvent::TurnCompleted { .. }) {}
+
+    let entries = store.load_entries(&sid).await.unwrap();
+    assert!(
+        !entries
+            .iter()
+            .any(|e| matches!(e.payload, EntryPayload::PolicyModeChanged { .. })),
+        "toggling policy mode back to original mid-turn must not append a no-op audit entry"
+    );
+    handle.shutdown().await.unwrap();
+}

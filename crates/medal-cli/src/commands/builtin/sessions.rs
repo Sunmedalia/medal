@@ -296,7 +296,9 @@ pub(super) async fn handle_compact_cmd<S: CommandSink>(
     focus: Option<String>,
     ctx: &mut CommandExecContext<'_, S>,
 ) -> Result<(), CliError> {
-    let ack = ctx.handle.compact_confirmed(focus);
+    // 先确保 Compact 请求已进入命令队列，再监听 Ctrl-C，避免 Cancel 在背压下反超 Compact。
+    let pending = ctx.handle.start_compact_confirmed(focus).await?;
+    let ack = pending.wait();
     tokio::pin!(ack);
     let outcome = tokio::select! {
         biased;

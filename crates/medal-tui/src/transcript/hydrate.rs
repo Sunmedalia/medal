@@ -42,15 +42,27 @@ pub fn hydrate_from_entries(
                 is_error: false,
             }),
             EntryPayload::ModelChanged {
-                previous, current, ..
+                previous,
+                current,
+                provider,
             }
             | EntryPayload::ModelAndPolicyChanged {
-                previous, current, ..
+                previous,
+                current,
+                provider,
+                ..
             } => {
-                out.push(TranscriptEntry::Notice {
-                    text: format!("model: {previous} -> {current}"),
-                    is_error: false,
-                });
+                if previous != current {
+                    out.push(TranscriptEntry::Notice {
+                        text: format!("model: {previous} -> {current}"),
+                        is_error: false,
+                    });
+                } else if let Some(pid) = provider {
+                    out.push(TranscriptEntry::Notice {
+                        text: format!("model: {pid}/{current}"),
+                        is_error: false,
+                    });
+                }
                 if let EntryPayload::ModelAndPolicyChanged {
                     previous_mode,
                     current_mode,

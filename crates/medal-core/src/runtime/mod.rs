@@ -33,7 +33,7 @@ use compaction_plan::now_ms;
 pub use config::{
     ModelSwitchSpec, RuntimeConfig, RuntimeDeps, RuntimeReconfigSpec, SessionSnapshot,
 };
-pub use handle::{LiveSetting, SessionHandle};
+pub use handle::{LiveSetting, PendingCompaction, SessionHandle};
 
 // =============================================================================
 // 2. 会话运行时启动入口与 Actor 控制主循环

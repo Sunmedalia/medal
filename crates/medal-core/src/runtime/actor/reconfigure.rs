@@ -159,14 +159,16 @@ impl SessionActor {
         let policy_mode_change = self.prepare_policy(spec.policy.as_mut()).await;
 
         let mut events = Vec::new();
-        if model_changed && spec.record_audit_entries {
-            events.push(AgentEvent::ModelChanged {
-                previous: previous_model.clone(),
-                current: current_model.clone(),
-            });
-        }
-        if let Some((previous, current)) = policy_mode_change {
-            events.push(AgentEvent::PolicyModeChanged { previous, current });
+        if spec.record_audit_entries {
+            if model_changed {
+                events.push(AgentEvent::ModelChanged {
+                    previous: previous_model.clone(),
+                    current: current_model.clone(),
+                });
+            }
+            if let Some((previous, current)) = policy_mode_change {
+                events.push(AgentEvent::PolicyModeChanged { previous, current });
+            }
         }
         // 先保留全部通知容量，避免已提交却因前端等待确认而相互阻塞。
         let tx = self.event_tx.clone();

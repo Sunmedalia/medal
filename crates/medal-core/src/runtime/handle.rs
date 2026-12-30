@@ -19,6 +19,19 @@ pub struct SessionHandle {
     pub(super) cmd_tx: mpsc::Sender<ActorMessage>,
 }
 
+/// 已入队的手动压缩确认句柄，保证调用方在监听取消信号前请求已送达 Actor。
+#[derive(Debug)]
+pub struct PendingCompaction(oneshot::Receiver<Result<AgentEvent, CoreError>>);
+
+impl PendingCompaction {
+    /// 等待已提交的手动压缩完成并返回结果。
+    pub async fn wait(self) -> Result<AgentEvent, CoreError> {
+        self.0.await.map_err(|_| CoreError::Config {
+            message: "session runtime terminated before acknowledging request".to_owned(),
+        })?
+    }
+}
+
 /// 可在回合中即时生效的设置。回合中的审计记录延迟到工具结果之后追加。
 #[derive(Debug, Clone)]
 pub enum LiveSetting {
@@ -123,16 +136,33 @@ impl SessionHandle {
             .await
     }
 
+    /// 将手动压缩请求先入队到 Actor，再返回用于等待结果的句柄（避免取消信号在入队前反超）。
+    pub async fn start_compact_confirmed(
+        &self,
+        instructions: Option<String>,
+    ) -> Result<PendingCompaction, CoreError> {
+        let (reply, response) = oneshot::channel();
+        self.cmd_tx
+            .send(ActorMessage::Compact {
+                instructions,
+                reply,
+            })
+            .await
+            .map_err(|_| CoreError::Config {
+                message: "session runtime channel is closed".to_owned(),
+            })?;
+        Ok(PendingCompaction(response))
+    }
+
     /// 等待手动压缩完成。可通过另一个句柄调用 cancel 取消。
     pub async fn compact_confirmed(
         &self,
         instructions: Option<String>,
     ) -> Result<AgentEvent, CoreError> {
-        self.request(|reply| ActorMessage::Compact {
-            instructions,
-            reply,
-        })
-        .await
+        self.start_compact_confirmed(instructions)
+            .await?
+            .wait()
+            .await
     }
 
     /// 返回绑定的会话 ID。
