@@ -1210,6 +1210,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "medal-app"
+version = "0.0.4"
+dependencies = [
+ "fd-lock",
+ "medal-core",
+ "medal-protocol",
+ "ring",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
 name = "medal-cli"
 version = "0.0.4"
 dependencies = [
@@ -1217,9 +1232,9 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "crossterm",
- "fd-lock",
  "futures",
  "ignore",
+ "medal-app",
  "medal-core",
  "medal-protocol",
  "medal-provider",
@@ -1357,7 +1372,6 @@ dependencies = [
  "ignore",
  "medal-core",
  "medal-protocol",
- "medal-provider",
  "pulldown-cmark",
  "ratatui",
  "serde",

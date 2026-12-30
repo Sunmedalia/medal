@@ -104,7 +104,7 @@ fn scan_commands_dir(root: &Path, scope: CustomCommandScope, out: &mut Vec<Custo
         let Some(name) = command_name_from_rel_path(rel) else {
             continue;
         };
-        let Ok((raw, false)) = crate::input::read_text_prefix(&file_path, 256 * 1024) else {
+        let Ok((raw, false)) = crate::memory::read_text_prefix(&file_path, 256 * 1024) else {
             continue;
         };
         let (fm, body) = parse_markdown_command(&raw);
@@ -333,6 +333,90 @@ fn split_shell_words(raw: &str) -> Vec<String> {
         words.push(current);
     }
     words
+}
+
+use crate::error::AppError;
+use medal_protocol::{PolicyMode, ThinkingConfig};
+
+/// 自定义指令的运行计划。未信任的项目模板只能展开用户显式传入的附件。
+#[derive(Debug)]
+pub struct CommandPlan {
+    pub prompt: String,
+    pub notices: Vec<String>,
+    pub mode: Option<PolicyMode>,
+    pub thinking: Option<ThinkingConfig>,
+    pub model: Option<String>,
+}
+
+pub fn plan_command(
+    cmd: &CustomCommand,
+    args: &str,
+    trust_project: bool,
+    policy_mode: PolicyMode,
+    thinking: &ThinkingConfig,
+    expand: impl FnOnce(&str) -> String,
+) -> Result<CommandPlan, AppError> {
+    let mut notices = Vec::new();
+    let mut temp_mode: Option<PolicyMode> = None;
+    let mut temp_thinking: Option<ThinkingConfig> = None;
+    let trusted = cmd.scope == CustomCommandScope::User || trust_project;
+
+    if let Some(raw_mode) = &cmd.mode {
+        if trusted {
+            let parsed = crate::settings::parse_policy_mode(raw_mode)?;
+            if parsed != policy_mode {
+                temp_mode = Some(parsed);
+            }
+        } else {
+            notices.push(format!(
+                "ignoring mode '{raw_mode}' in untrusted project command '/{}' (pass --trust-project-config to enable)",
+                cmd.name
+            ));
+        }
+    }
+
+    if let Some(raw_effort) = &cmd.effort {
+        if trusted {
+            let parsed = crate::settings::parse_thinking_spec(raw_effort)?;
+            if &parsed != thinking || cmd.model.is_some() {
+                temp_thinking = Some(parsed);
+            }
+        } else {
+            tracing::warn!(
+                command = %cmd.name,
+                effort = %raw_effort,
+                "ignoring effort override in untrusted project custom command"
+            );
+            notices.push(format!(
+                "ignoring effort '{raw_effort}' in untrusted project command '/{}' (pass --trust-project-config to enable)",
+                cmd.name
+            ));
+        }
+    }
+
+    if let Some(raw_model) = &cmd.model
+        && !trusted
+    {
+        notices.push(format!(
+            "ignoring model override '{raw_model}' in untrusted project command '/{}'",
+            cmd.name
+        ));
+    }
+
+    let mut prompt = expand_command_template(&cmd.body, args);
+    let expanded = expand(if trusted { &prompt } else { args });
+    if trusted {
+        prompt = expanded;
+    } else if let Some(appendix) = expanded.strip_prefix(args.trim_end()) {
+        prompt.push_str(appendix);
+    }
+    Ok(CommandPlan {
+        prompt,
+        notices,
+        mode: temp_mode,
+        thinking: temp_thinking,
+        model: cmd.model.clone().filter(|_| trusted),
+    })
 }
 
 #[cfg(test)]

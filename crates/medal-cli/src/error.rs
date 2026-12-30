@@ -37,3 +37,17 @@ pub enum CliError {
     #[error("interrupted by user")]
     Interrupted,
 }
+
+impl From<medal_app::error::AppError> for CliError {
+    fn from(error: medal_app::error::AppError) -> Self {
+        use medal_app::error::AppError;
+        match error {
+            AppError::Config(e) => Self::Config(e),
+            AppError::Parse(e) => Self::Parse(e),
+            AppError::Io(e) => Self::Io(e),
+            AppError::State(e) => Self::State(e),
+            AppError::Core(e) => Self::Core(e),
+            AppError::Store(e) => Self::Store(e),
+        }
+    }
+}

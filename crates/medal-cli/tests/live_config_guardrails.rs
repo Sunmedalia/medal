@@ -808,3 +808,113 @@ async fn reload_propagates_guardrails_and_strict_read_before_edit_live() -> Test
     ctrl.wired.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn rejected_reload_keeps_editor_rules_and_published_configuration() -> TestResult {
+    let root = tempdir()?;
+    let mut ctrl = controller(root.path(), &["--no-sandbox", "--ephemeral"]).await?;
+    let tracker = ctrl.wired.file_tracker();
+    let initial = tracker.require_read_before_edit();
+    let mut next = ctrl.cfg.clone();
+    next.strict_read_before_edit = !initial;
+    ctrl.reconfigure_live(next).await?;
+    assert_eq!(tracker.require_read_before_edit(), !initial);
+    let mut rejected = ctrl.cfg.clone();
+    rejected.strict_read_before_edit = initial;
+    ctrl.wired.handle.shutdown().await?;
+    assert!(ctrl.reconfigure_live(rejected).await.is_err());
+    assert_eq!(tracker.require_read_before_edit(), !initial);
+    assert_eq!(ctrl.cfg.strict_read_before_edit, !initial);
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_controls_do_not_consume_earlier_events() -> TestResult {
+    use medal_protocol::{AgentEvent, ReasoningEffort, ThinkingConfig};
+    let root = tempdir()?;
+    let mut ctrl = controller(root.path(), &["--no-sandbox", "--ephemeral"]).await?;
+    let mut buf = Vec::new();
+    let mut sink = TerminalRenderer::new(&mut buf, Theme::new(false), None);
+    ctrl.wired.handle.set_policy_mode(PolicyMode::Plan).await?;
+    ctrl.wired
+        .handle
+        .set_thinking(ThinkingConfig::disabled())
+        .await?;
+    ctrl.set_policy_mode_live(PolicyMode::Standard, &mut sink)
+        .await?;
+    let desired = ThinkingConfig::adaptive(ReasoningEffort::High);
+    ctrl.set_thinking_live(desired.clone(), &mut sink).await?;
+    let snap = ctrl.wired.handle.snapshot().await?;
+    assert_eq!(snap.thinking, desired);
+    assert_eq!(ctrl.cfg.thinking, desired);
+    assert_eq!(ctrl.policy_mode, PolicyMode::Standard);
+    assert_eq!(ctrl.cfg.policy_mode, snap.policy_mode);
+    assert!(matches!(
+        ctrl.wired.events.try_recv()?,
+        AgentEvent::PolicyModeChanged {
+            current: PolicyMode::Plan,
+            ..
+        }
+    ));
+    assert!(
+        matches!(ctrl.wired.events.try_recv()?, AgentEvent::ThinkingChanged { thinking } if !thinking.is_enabled())
+    );
+    assert!(ctrl.wired.events.is_empty());
+    ctrl.wired.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn reconfigure_preserves_canonical_wire_model_id_for_provider_qualified_model() -> TestResult
+{
+    let root = tempdir()?;
+    let mut ctrl = controller(
+        root.path(),
+        &[
+            "--no-sandbox",
+            "--ephemeral",
+            "--model",
+            "openai/gpt-6.3-astra",
+        ],
+    )
+    .await?;
+    let canonical = ctrl.cfg.catalog_entry.model_id.clone();
+    assert_eq!(canonical, "gpt-6.3-astra");
+    assert_eq!(ctrl.cfg.model_id, "openai/gpt-6.3-astra");
+
+    let mut next = ctrl.cfg.clone();
+    next.max_tokens = 2048;
+    ctrl.reconfigure_live(next).await?;
+
+    let snap = ctrl.wired.handle.snapshot().await?;
+    assert_eq!(snap.model, "gpt-6.3-astra");
+    ctrl.wired.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejected_setting_and_trust_reload_do_not_persist_to_disk() -> TestResult {
+    let root = tempdir()?;
+    std::fs::write(root.path().join(".medal.toml"), "max_turn_steps = 9\n")?;
+    let mut ctrl = controller(root.path(), &["--no-sandbox", "--ephemeral"]).await?;
+    let config_path = ctrl.global_config_path.clone();
+    let trust_path = ctrl.cfg.medal_home.join("trusted_projects.json");
+
+    // Ephemeral trust reload must not write trusted_projects.json even on success.
+    ctrl.reload_from_disk(Some(true)).await?;
+    assert!(!trust_path.exists());
+
+    // After actor shutdown, settings and trust reload must fail without writing disk files.
+    ctrl.wired.handle.shutdown().await?;
+    let mut buf = Vec::new();
+    let mut sink = TerminalRenderer::new(&mut buf, Theme::new(false), None);
+    assert!(
+        ctrl.apply_and_save_setting("max_tokens", "2048", &mut sink)
+            .await
+            .is_err()
+    );
+    assert!(!config_path.exists());
+    assert!(ctrl.reload_from_disk(Some(true)).await.is_err());
+    assert!(!trust_path.exists());
+    Ok(())
+}

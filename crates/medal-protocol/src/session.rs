@@ -194,6 +194,20 @@ pub enum EntryPayload {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         provider: Option<String>,
     },
+    /// 模型或提供商与策略模式在同一次热重载中改变，作为单个提交回放。
+    ModelAndPolicyChanged {
+        /// 变更前的模型。
+        previous: String,
+        /// 生效的模型。
+        current: String,
+        /// 生效的提供商。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+        /// 变更前的模式。
+        previous_mode: PolicyMode,
+        /// 生效的模式。
+        current_mode: PolicyMode,
+    },
     /// 审计/调试用系统备注（默认不投影进模型上下文）。
     SystemNote {
         /// 备注文本。

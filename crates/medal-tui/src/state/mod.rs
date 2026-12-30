@@ -13,8 +13,8 @@ use std::collections::VecDeque;
 
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use medal_core::ThinkingMode;
+use medal_protocol::{ModelPricing, WireProtocol};
 use medal_protocol::{PolicyMode, SessionId, TodoItem, TokenUsage};
-use medal_provider::{ModelPricing, WireProtocol};
 
 use crate::composer::ComposerState;
 use crate::fullscreen::{FullscreenMouseOutcome, FullscreenState};

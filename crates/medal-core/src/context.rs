@@ -476,6 +476,7 @@ impl ContextProjector {
                     append_tool_results(&mut messages, effective_results);
                 }
                 EntryPayload::ModelChanged { .. }
+                | EntryPayload::ModelAndPolicyChanged { .. }
                 | EntryPayload::ToolResultsPruned { .. }
                 | EntryPayload::CompactionCheckpoint { .. }
                 | EntryPayload::ThinkingChanged { .. }

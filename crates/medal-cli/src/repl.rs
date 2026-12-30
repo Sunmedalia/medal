@@ -395,7 +395,9 @@ async fn handle_repl_line(
                         "this command is only available in rich interactive TUI mode (without --no-tui)",
                     )?;
                 }
-                Ok(_) => {}
+                Ok(_) => {
+                    drain_pending_repl_events(ctrl, renderer).await?;
+                }
                 Err(err) => {
                     renderer.write_notice(&format!("command error: {err}"))?;
                 }
@@ -413,6 +415,39 @@ async fn handle_repl_line(
         }
     }
     Ok(false)
+}
+
+async fn sync_ctrl_from_actor_snapshot(ctrl: &mut SessionController) {
+    if let Ok(snap) = ctrl.wired.handle.snapshot().await {
+        ctrl.policy_mode = snap.policy_mode;
+        ctrl.cfg.policy_mode = snap.policy_mode;
+        if snap.policy_mode != PolicyMode::Plan {
+            ctrl.previous_non_plan_mode = Some(snap.policy_mode);
+        }
+        ctrl.cfg.thinking = snap.thinking;
+    } else {
+        ctrl.cfg.policy_mode = ctrl.policy_mode;
+    }
+}
+
+async fn drain_pending_repl_events(
+    ctrl: &mut SessionController,
+    renderer: &mut TerminalRenderer<io::Stdout>,
+) -> Result<(), CliError> {
+    let mut saw_control = false;
+    while let Ok(evt) = ctrl.wired.events.try_recv() {
+        if matches!(
+            evt,
+            AgentEvent::PolicyModeChanged { .. } | AgentEvent::ThinkingChanged { .. }
+        ) {
+            saw_control = true;
+        }
+        renderer.render_event(&evt)?;
+    }
+    if saw_control {
+        sync_ctrl_from_actor_snapshot(ctrl).await;
+    }
+    Ok(())
 }
 
 async fn execute_shell_escape(
@@ -493,7 +528,7 @@ async fn submit_prompt_input(
             read_only,
         )
         .await?;
-        ctrl.cfg.policy_mode = ctrl.policy_mode;
+        sync_ctrl_from_actor_snapshot(ctrl).await;
         Ok(())
     }
     .await;

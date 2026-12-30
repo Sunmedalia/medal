@@ -1,0 +1,147 @@
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+/// TOML `[sandbox_policy]` 配置节（控制 Git 写入、Loopback、开发缓存与环境变量脱敏）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct SandboxPolicyConfig {
+    /// 是否允许写入 `.git` 目录（默认 `false`；即使为 `true` 仍硬保护 `.git/hooks` 与 `.git/config`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_git_write: Option<bool>,
+    /// 阻断外网时是否放行本地回环 `127.0.0.1` / `::1`（macOS Seatbelt 生效，默认 `true`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_loopback: Option<bool>,
+    /// 是否自动开放宿主机已存在的构建缓存目录可写（Cargo/Go/npm/XDG，默认 `true`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_dev_caches: Option<bool>,
+    /// 是否自动清洗子进程继承的常见敏感密钥环境变量（默认 `true`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scrub_secrets: Option<bool>,
+    /// 除工作区与系统临时目录外额外允许写入的宿主机目录。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub extra_writable_paths: Vec<PathBuf>,
+    /// 显式保留透传给沙箱子进程的环境变量名白名单。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pass_env: Vec<String>,
+    /// 额外要求在沙箱子进程中脱敏移除的环境变量名。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub extra_scrub_env: Vec<String>,
+    /// 受控网络白名单域名（例如 `["crates.io", "registry.npmjs.org", "pypi.org"]`），通过本地 CONNECT 代理过滤且阻断内网/元数据 IP。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub allowed_domains: Vec<String>,
+}
+
+/// 合并四级来源并受 `--sandbox read-only` 约束后的生效沙箱加固偏好。
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct SandboxPreferences {
+    /// 是否允许写入 `.git`（仍强制保护 `.git/hooks` 与 `.git/config`）。
+    pub allow_git_write: bool,
+    /// 阻断外网时是否允许访问本机回环（macOS Seatbelt 生效）。
+    pub allow_loopback: bool,
+    /// 是否将宿主机已存在的常见构建缓存目录加入可写白名单。
+    pub include_dev_caches: bool,
+    /// 是否自动脱敏常见敏感密钥环境变量。
+    pub scrub_secrets: bool,
+    /// 额外开放可写的宿主机目录。
+    pub extra_writable_paths: Vec<PathBuf>,
+    /// 允许透传给子进程的环境变量白名单。
+    pub pass_env: Vec<String>,
+    /// 额外要求脱敏移除的环境变量名。
+    pub extra_scrub_env: Vec<String>,
+    /// 受控网络域名白名单（配合本地过滤代理使用）。
+    pub allowed_domains: Vec<String>,
+}
+
+impl Default for SandboxPreferences {
+    fn default() -> Self {
+        Self {
+            allow_git_write: false,
+            allow_loopback: true,
+            include_dev_caches: true,
+            scrub_secrets: true,
+            extra_writable_paths: Vec::new(),
+            pass_env: Vec::new(),
+            extra_scrub_env: Vec::new(),
+            allowed_domains: Vec::new(),
+        }
+    }
+}
+
+impl SandboxPreferences {
+    /// 按 `CLI read-only > 已信任项目 .medal.toml > 全局 config.toml > 默认值` 合并 `[sandbox_policy]`。
+    pub fn merge(
+        read_only: bool,
+        proj: Option<&SandboxPolicyConfig>,
+        glob: Option<&SandboxPolicyConfig>,
+    ) -> Self {
+        let def = Self::default();
+        let mut extra_writable_paths = Vec::new();
+        if !read_only {
+            for p in glob
+                .into_iter()
+                .flat_map(|g| g.extra_writable_paths.iter())
+                .chain(proj.into_iter().flat_map(|p| p.extra_writable_paths.iter()))
+            {
+                if !extra_writable_paths.contains(p) {
+                    extra_writable_paths.push(p.clone());
+                }
+            }
+        }
+        let mut pass_env = Vec::new();
+        for name in glob
+            .into_iter()
+            .flat_map(|g| g.pass_env.iter())
+            .chain(proj.into_iter().flat_map(|p| p.pass_env.iter()))
+        {
+            if !pass_env.contains(name) {
+                pass_env.push(name.clone());
+            }
+        }
+        let mut extra_scrub_env = Vec::new();
+        for name in glob
+            .into_iter()
+            .flat_map(|g| g.extra_scrub_env.iter())
+            .chain(proj.into_iter().flat_map(|p| p.extra_scrub_env.iter()))
+        {
+            if !extra_scrub_env.contains(name) {
+                extra_scrub_env.push(name.clone());
+            }
+        }
+        let mut allowed_domains = Vec::new();
+        for domain in glob
+            .into_iter()
+            .flat_map(|g| g.allowed_domains.iter())
+            .chain(proj.into_iter().flat_map(|p| p.allowed_domains.iter()))
+        {
+            if !allowed_domains.contains(domain) {
+                allowed_domains.push(domain.clone());
+            }
+        }
+
+        Self {
+            allow_git_write: !read_only
+                && proj
+                    .and_then(|s| s.allow_git_write)
+                    .or_else(|| glob.and_then(|s| s.allow_git_write))
+                    .unwrap_or(def.allow_git_write),
+            allow_loopback: proj
+                .and_then(|s| s.allow_loopback)
+                .or_else(|| glob.and_then(|s| s.allow_loopback))
+                .unwrap_or(def.allow_loopback),
+            include_dev_caches: !read_only
+                && proj
+                    .and_then(|s| s.include_dev_caches)
+                    .or_else(|| glob.and_then(|s| s.include_dev_caches))
+                    .unwrap_or(def.include_dev_caches),
+            scrub_secrets: proj
+                .and_then(|s| s.scrub_secrets)
+                .or_else(|| glob.and_then(|s| s.scrub_secrets))
+                .unwrap_or(def.scrub_secrets),
+            extra_writable_paths,
+            pass_env,
+            extra_scrub_env,
+            allowed_domains,
+        }
+    }
+}

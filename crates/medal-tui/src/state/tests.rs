@@ -10,12 +10,12 @@ use crate::status_bar::StatusBarConfig;
 use crate::transcript::TranscriptEntry;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use medal_core::ThinkingMode;
+use medal_protocol::WireProtocol;
 use medal_protocol::{
     AgentEvent, ApprovalDecision, EntryId, PolicyMode, SessionId, StopReason, TodoItem, TokenUsage,
     TurnId, UserQuestionRequest,
 };
 use medal_protocol::{CapabilityKind, ToolCallId};
-use medal_provider::WireProtocol;
 use serde_json::json;
 
 use super::*;

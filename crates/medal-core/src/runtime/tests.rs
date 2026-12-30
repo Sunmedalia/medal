@@ -188,39 +188,7 @@ async fn reconfigure_swaps_same_model_without_model_changed_and_records_when_mod
     assert_eq!(got_text, "reloaded");
 
     // 2. 切换不同模型时写入 ModelChanged 并发射事件
-    handle
-        .reconfigure(RuntimeReconfigSpec {
-            model_id: "model-b".to_owned(),
-            provider_id: Some("openai".to_owned()),
-            provider: Arc::new(FixedProvider("b-reply")),
-            compactor: Arc::new(DeterministicCompactor),
-            budget: ContextBudget::default(),
-            max_tokens: 8192,
-            thinking: ThinkingConfig::disabled(),
-            cache_ttl: CacheTtl::Standard,
-            max_turn_steps: Some(20),
-            max_turn_duration: None,
-            max_provider_retries: None,
-            max_token_continuations: None,
-            max_todo_closure_nudges: None,
-            doom_loop_warn_threshold: None,
-            doom_loop_break_threshold: None,
-            no_progress_warn_threshold: None,
-            no_progress_break_threshold: None,
-            max_consecutive_error_steps: None,
-            synthesize_on_max_steps: None,
-            restore_mode_on_fork: None,
-            restore_bypass_modes_on_fork: None,
-            read_only_locked: None,
-            lock_model_on_fork: None,
-            lock_thinking_on_fork: None,
-            record_audit_entries: true,
-            registry: None,
-            sandbox: None,
-            policy: None,
-        })
-        .await
-        .unwrap();
+    handle.reconfigure(model_b_spec()).await.unwrap();
 
     assert!(matches!(
         events.recv().await,
@@ -964,7 +932,10 @@ async fn mid_turn_config_commands_do_not_interleave_tool_use_and_results() {
         ))
         .await
         .unwrap();
-    handle.rename_session("deferred title").await.unwrap();
+    assert_eq!(
+        handle.rename_confirmed("deferred title").await.unwrap(),
+        None
+    );
 
     release.notify_one();
     let mut saw_renamed = false;
@@ -1475,4 +1446,465 @@ async fn reconfigure_record_audit_entries_false_suppresses_spurious_model_change
     assert_eq!(snap.model, "gpt-6.3-astra");
     assert_eq!(snap.provider, None);
     let _ = handle.shutdown().await;
+}
+
+fn model_b_spec() -> RuntimeReconfigSpec {
+    RuntimeReconfigSpec {
+        model_id: "model-b".to_owned(),
+        provider_id: Some("openai".to_owned()),
+        provider: Arc::new(FixedProvider("b-reply")),
+        compactor: Arc::new(DeterministicCompactor),
+        budget: ContextBudget::default(),
+        max_tokens: 8192,
+        thinking: ThinkingConfig::disabled(),
+        cache_ttl: CacheTtl::Standard,
+        max_turn_steps: Some(20),
+        max_turn_duration: None,
+        max_provider_retries: None,
+        max_token_continuations: None,
+        max_todo_closure_nudges: None,
+        doom_loop_warn_threshold: None,
+        doom_loop_break_threshold: None,
+        no_progress_warn_threshold: None,
+        no_progress_break_threshold: None,
+        max_consecutive_error_steps: None,
+        synthesize_on_max_steps: None,
+        restore_mode_on_fork: None,
+        restore_bypass_modes_on_fork: None,
+        read_only_locked: None,
+        lock_model_on_fork: None,
+        lock_thinking_on_fork: None,
+        record_audit_entries: true,
+        registry: None,
+        sandbox: None,
+        policy: None,
+    }
+}
+
+#[tokio::test]
+async fn reconfiguration_is_atomic_and_does_not_wait_for_event_capacity() {
+    let store = Arc::new(MemStore(Mutex::new(BTreeMap::new())));
+    let mut cfg = RuntimeConfig::new("model-a", "sys", ".");
+    cfg.event_channel_capacity = 16;
+    let (handle, mut rx) = AgentRuntime::spawn_new(
+        cfg,
+        RuntimeDeps {
+            provider: Arc::new(FixedProvider("initial")),
+            store: Arc::clone(&store) as Arc<dyn SessionStore>,
+            sandbox: Arc::new(StubSandbox),
+            registry: Arc::new(ToolRegistry::new()),
+            policy: PolicyEngine::safe_defaults().with_mode(PolicyMode::Standard),
+            hooks: Vec::new(),
+            compactor: Arc::new(DeterministicCompactor),
+            estimator: Arc::new(HeuristicTokenEstimator),
+        },
+    )
+    .await
+    .unwrap();
+    let sid = handle.session_id();
+    // Leave only one slot for a two-event change. Snapshot acts as a command barrier.
+    for n in 0..14 {
+        handle.rename_session(format!("session-{n}")).await.unwrap();
+    }
+    let before = handle.snapshot().await.unwrap();
+    assert_eq!(rx.capacity(), 1);
+    let change = || RuntimeReconfigSpec {
+        policy: Some(PolicyEngine::safe_defaults().with_mode(PolicyMode::Plan)),
+        ..model_b_spec()
+    };
+    let result = tokio::time::timeout(Duration::from_secs(2), handle.reconfigure(change()))
+        .await
+        .unwrap();
+    assert!(result.is_err());
+    let after = handle.snapshot().await.unwrap();
+    assert_eq!(before.head_entry_id, after.head_entry_id);
+    assert_eq!(before.model, after.model);
+    assert_eq!(before.policy_mode, after.policy_mode);
+    let count = store.load_entries(&sid).await.unwrap().len();
+    let events = tokio::time::timeout(
+        Duration::from_secs(2),
+        handle.reconfigure_with_events(change()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(
+        events.as_slice(),
+        [
+            AgentEvent::ModelChanged { .. },
+            AgentEvent::PolicyModeChanged { .. }
+        ]
+    ));
+    assert_eq!(rx.capacity(), 1);
+    assert!(matches!(rx.try_recv(), Ok(AgentEvent::SessionReady { .. })));
+    let entries = store.load_entries(&sid).await.unwrap();
+    assert_eq!(entries.len(), count + 1);
+    assert!(matches!(
+        entries.last().unwrap().payload,
+        EntryPayload::ModelAndPolicyChanged { .. }
+    ));
+    let meta = medal_protocol::derive_active_branch_meta(&entries);
+    let live = handle.snapshot().await.unwrap();
+    assert_eq!(meta.model, Some(live.model));
+    assert_eq!(meta.provider, live.provider);
+    assert_eq!(meta.policy_mode, Some(PolicyMode::Plan));
+    let replay = SessionState::from_entries(sid, entries).unwrap();
+    assert_eq!(replay.policy_mode(), Some(live.policy_mode));
+    assert_eq!(replay.model(), Some("model-b"));
+    handle.shutdown().await.unwrap();
+}
+
+async fn control_session(
+    compactor: Arc<dyn CompactionStrategy>,
+) -> (SessionHandle, tokio::sync::mpsc::Receiver<AgentEvent>) {
+    let mut cfg = RuntimeConfig::new("model-a", "sys", ".");
+    cfg.event_channel_capacity = 16;
+    AgentRuntime::spawn_new(
+        cfg,
+        RuntimeDeps {
+            provider: Arc::new(FixedProvider("response")),
+            store: Arc::new(MemStore(Mutex::new(BTreeMap::new()))),
+            sandbox: Arc::new(StubSandbox),
+            registry: Arc::new(ToolRegistry::new()),
+            policy: PolicyEngine::safe_defaults(),
+            hooks: Vec::new(),
+            compactor,
+            estimator: Arc::new(HeuristicTokenEstimator),
+        },
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn confirmed_commands_preserve_full_event_queue_and_reject_after_shutdown() {
+    let (handle, mut rx) = control_session(Arc::new(DeterministicCompactor)).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let target = handle.active_branch().await.unwrap()[0].id;
+        for n in 0..15 {
+            handle.rename_session(format!("old-{n}")).await.unwrap();
+        }
+        handle.snapshot().await.unwrap();
+        assert_eq!(rx.capacity(), 0);
+        assert!(handle.rename_confirmed(" ").await.is_err());
+        assert_eq!(handle.rename_confirmed(" new ").await.unwrap().as_deref(), Some("new"));
+        assert_eq!(handle.clear_approvals_confirmed().await.unwrap(), 0);
+        let head = handle.fork_confirmed(target).await.unwrap();
+        assert_eq!(handle.snapshot().await.unwrap().head_entry_id, Some(head));
+        assert!(handle.compact_confirmed(None).await.is_err());
+        assert!(matches!(rx.recv().await, Some(AgentEvent::SessionReady {..})));
+        for n in 0..15 {
+            assert!(matches!(rx.recv().await, Some(AgentEvent::SessionRenamed {title}) if title == format!("old-{n}")));
+        }
+        assert!(rx.is_empty());
+        handle.shutdown().await.unwrap();
+        assert!(handle.clear_approvals_confirmed().await.is_err());
+    }).await.unwrap();
+}
+
+struct BlockingCompactor(Arc<tokio::sync::Notify>);
+
+#[async_trait]
+impl CompactionStrategy for BlockingCompactor {
+    async fn compact(
+        &self,
+        _: CompactionRequest,
+        cancel: CancellationToken,
+    ) -> Result<crate::ports::CompactionResult, CoreError> {
+        self.0.notify_one();
+        cancel.cancelled().await;
+        Err(CoreError::Cancelled)
+    }
+}
+
+#[tokio::test]
+async fn confirmed_compaction_routes_cancellation_and_shutdown_to_the_waiter() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let (handle, mut rx) = control_session(Arc::new(BlockingCompactor(entered.clone()))).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        handle.prompt("start").await.unwrap();
+        while !matches!(rx.recv().await.unwrap(), AgentEvent::TurnCompleted { .. }) {}
+        for shutdown in [false, true] {
+            let caller = handle.clone();
+            let pending = tokio::spawn(async move { caller.compact_confirmed(None).await });
+            entered.notified().await;
+            assert!(handle.compact_confirmed(None).await.is_err());
+            if shutdown {
+                handle.shutdown().await.unwrap();
+                assert!(pending.await.unwrap().is_err());
+            } else {
+                handle.cancel().await.unwrap();
+                assert!(matches!(pending.await.unwrap(), Err(CoreError::Cancelled)));
+            }
+            assert!(rx.is_empty());
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn confirmed_compaction_returns_the_committed_checkpoint_only_to_its_caller() {
+    let (handle, mut rx) = control_session(Arc::new(DeterministicCompactor)).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        handle.prompt("start").await.unwrap();
+        while !matches!(rx.recv().await.unwrap(), AgentEvent::TurnCompleted { .. }) {}
+        let AgentEvent::ContextCompacted { checkpoint_id, .. } =
+            handle.compact_confirmed(None).await.unwrap()
+        else {
+            panic!("expected a checkpoint");
+        };
+        assert_eq!(
+            handle.snapshot().await.unwrap().head_entry_id,
+            Some(checkpoint_id)
+        );
+        assert!(rx.is_empty());
+        handle.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn reconfigure_without_audit_entries_emits_no_policy_event_under_full_queue() {
+    let (handle, mut rx) = control_session(Arc::new(DeterministicCompactor)).await;
+    for n in 0..15 {
+        handle.rename_session(format!("queued-{n}")).await.unwrap();
+    }
+    handle.snapshot().await.unwrap();
+    assert_eq!(rx.capacity(), 0);
+
+    let spec = RuntimeReconfigSpec {
+        record_audit_entries: false,
+        policy: Some(PolicyEngine::safe_defaults().with_mode(PolicyMode::Plan)),
+        ..model_b_spec()
+    };
+    tokio::time::timeout(Duration::from_secs(2), handle.reconfigure(spec))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let snap = handle.snapshot().await.unwrap();
+    assert_eq!(snap.model, "model-b");
+    assert_eq!(snap.policy_mode, PolicyMode::Plan);
+    assert_eq!(rx.capacity(), 0);
+    assert!(matches!(
+        rx.recv().await,
+        Some(AgentEvent::SessionReady { .. })
+    ));
+    for n in 0..15 {
+        assert!(matches!(
+            rx.recv().await,
+            Some(AgentEvent::SessionRenamed { title }) if title == format!("queued-{n}")
+        ));
+    }
+    assert!(rx.is_empty());
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn start_compact_confirmed_enqueues_before_cancel_and_preserves_commit_on_shutdown() {
+    struct NotifyOnCheckpointStore {
+        inner: MemStore,
+        checkpoint_appended: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl SessionStore for NotifyOnCheckpointStore {
+        async fn append(
+            &self,
+            session_id: &SessionId,
+            entry: &SessionEntry,
+        ) -> Result<(), StoreError> {
+            self.inner.append(session_id, entry).await?;
+            if matches!(entry.payload, EntryPayload::CompactionCheckpoint { .. }) {
+                self.checkpoint_appended.notify_one();
+            }
+            Ok(())
+        }
+
+        async fn load_entries(
+            &self,
+            session_id: &SessionId,
+        ) -> Result<Vec<SessionEntry>, StoreError> {
+            self.inner.load_entries(session_id).await
+        }
+
+        async fn list_sessions(&self) -> Result<Vec<SessionMeta>, StoreError> {
+            self.inner.list_sessions().await
+        }
+    }
+
+    // 1. start_compact_confirmed enqueues Compact before an immediate cancel() can overtake it.
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let (handle, mut rx) = control_session(Arc::new(BlockingCompactor(entered.clone()))).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        handle.prompt("start").await.unwrap();
+        while !matches!(rx.recv().await.unwrap(), AgentEvent::TurnCompleted { .. }) {}
+
+        let pending = handle.start_compact_confirmed(None).await.unwrap();
+        handle.cancel().await.unwrap();
+        assert!(matches!(pending.wait().await, Err(CoreError::Cancelled)));
+        handle.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+
+    // 2. Once compaction has persisted its checkpoint, shutdown still delivers the committed event.
+    let checkpoint_appended = Arc::new(tokio::sync::Notify::new());
+    let store = Arc::new(NotifyOnCheckpointStore {
+        inner: MemStore(Mutex::new(BTreeMap::new())),
+        checkpoint_appended: Arc::clone(&checkpoint_appended),
+    });
+    let mut cfg = RuntimeConfig::new("model-a", "sys", ".");
+    cfg.event_channel_capacity = 16;
+    let (handle, mut rx) = AgentRuntime::spawn_new(
+        cfg,
+        RuntimeDeps {
+            provider: Arc::new(FixedProvider("response")),
+            store,
+            sandbox: Arc::new(StubSandbox),
+            registry: Arc::new(ToolRegistry::new()),
+            policy: PolicyEngine::safe_defaults(),
+            hooks: Vec::new(),
+            compactor: Arc::new(DeterministicCompactor),
+            estimator: Arc::new(HeuristicTokenEstimator),
+        },
+    )
+    .await
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        handle.prompt("start").await.unwrap();
+        while !matches!(rx.recv().await.unwrap(), AgentEvent::TurnCompleted { .. }) {}
+
+        let pending = handle.start_compact_confirmed(None).await.unwrap();
+        checkpoint_appended.notified().await;
+        handle.shutdown().await.unwrap();
+        let event = pending.wait().await.unwrap();
+        assert!(matches!(event, AgentEvent::ContextCompacted { .. }));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn switch_model_and_reconfigure_succeed_when_event_receiver_is_dropped() {
+    let (handle, rx) = control_session(Arc::new(DeterministicCompactor)).await;
+    drop(rx);
+
+    handle
+        .switch_model(ModelSwitchSpec {
+            model_id: "model-b".to_owned(),
+            provider_id: Some("prov-b".to_owned()),
+            provider: Arc::new(FixedProvider("b")),
+            compactor: Arc::new(DeterministicCompactor),
+            budget: ContextBudget::default(),
+            max_tokens: 4096,
+            thinking: ThinkingConfig::disabled(),
+            cache_ttl: CacheTtl::Standard,
+            registry: None,
+        })
+        .await
+        .unwrap();
+
+    let mut spec = model_b_spec();
+    spec.model_id = "model-c".to_owned();
+    spec.policy = Some(PolicyEngine::safe_defaults().with_mode(PolicyMode::Plan));
+    handle.reconfigure(spec).await.unwrap();
+
+    let snap = handle.snapshot().await.unwrap();
+    assert_eq!(snap.model, "model-c");
+    assert_eq!(snap.policy_mode, PolicyMode::Plan);
+    handle.shutdown().await.unwrap();
+
+    // Verify ModelAndPolicyChanged omits `provider: None` and deserializes without `provider`.
+    let payload = EntryPayload::ModelAndPolicyChanged {
+        previous: "model-a".to_owned(),
+        current: "model-b".to_owned(),
+        provider: None,
+        previous_mode: PolicyMode::Standard,
+        current_mode: PolicyMode::Plan,
+    };
+    let json = serde_json::to_string(&payload).unwrap();
+    assert!(!json.contains("provider"));
+    let roundtrip: EntryPayload = serde_json::from_str(&json).unwrap();
+    assert_eq!(roundtrip, payload);
+}
+
+#[tokio::test]
+async fn deferred_policy_mode_toggle_back_skips_noop_audit_entry() {
+    struct GatedProvider {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl ModelProvider for GatedProvider {
+        fn capabilities(&self) -> ProviderCapabilities {
+            ProviderCapabilities::default()
+        }
+
+        async fn stream(
+            &self,
+            _request: ModelRequest,
+        ) -> Result<
+            crate::ports::BoxStream<'static, Result<ModelStreamEvent, ProviderError>>,
+            ProviderError,
+        > {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(Box::pin(stream::iter(vec![
+                Ok(ModelStreamEvent::TextDelta("done".to_owned())),
+                Ok(ModelStreamEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                }),
+            ])))
+        }
+    }
+
+    let store = Arc::new(MemStore(Mutex::new(BTreeMap::new())));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (handle, mut rx) = AgentRuntime::spawn_new(
+        RuntimeConfig::new("model-a", "sys", "."),
+        RuntimeDeps {
+            provider: Arc::new(GatedProvider {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            }),
+            store: Arc::clone(&store) as Arc<dyn SessionStore>,
+            sandbox: Arc::new(StubSandbox),
+            registry: Arc::new(ToolRegistry::new()),
+            policy: PolicyEngine::safe_defaults().with_mode(PolicyMode::Standard),
+            hooks: Vec::new(),
+            compactor: Arc::new(DeterministicCompactor),
+            estimator: Arc::new(HeuristicTokenEstimator),
+        },
+    )
+    .await
+    .unwrap();
+    let sid = handle.session_id();
+
+    handle.prompt("hello").await.unwrap();
+    entered.notified().await;
+    handle
+        .apply_setting(LiveSetting::PolicyMode(PolicyMode::Plan))
+        .await
+        .unwrap();
+    handle
+        .apply_setting(LiveSetting::PolicyMode(PolicyMode::Standard))
+        .await
+        .unwrap();
+    release.notify_one();
+    while !matches!(rx.recv().await.unwrap(), AgentEvent::TurnCompleted { .. }) {}
+
+    let entries = store.load_entries(&sid).await.unwrap();
+    assert!(
+        !entries
+            .iter()
+            .any(|e| matches!(e.payload, EntryPayload::PolicyModeChanged { .. })),
+        "toggling policy mode back to original mid-turn must not append a no-op audit entry"
+    );
+    handle.shutdown().await.unwrap();
 }

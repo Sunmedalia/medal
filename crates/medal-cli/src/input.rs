@@ -930,28 +930,7 @@ pub fn extract_at_tokens(prompt: &str) -> Vec<String> {
 }
 
 // 读取时就限制内存，额外一个字节用于区分恰好达到上限与需要截断。
-pub(crate) fn read_text_prefix(path: &Path, cap: usize) -> std::io::Result<(String, bool)> {
-    use std::io::{Error, ErrorKind, Read};
-    let mut bytes = Vec::new();
-    let limit = u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1);
-    std::fs::File::open(path)?
-        .take(limit)
-        .read_to_end(&mut bytes)?;
-    let truncated = bytes.len() > cap;
-    bytes.truncate(cap);
-    if bytes.contains(&0) {
-        return Err(Error::new(ErrorKind::InvalidData, "binary file"));
-    }
-    let text = match std::str::from_utf8(&bytes) {
-        Ok(s) => s,
-        Err(e) if truncated && e.error_len().is_none() => {
-            std::str::from_utf8(&bytes[..e.valid_up_to()])
-                .map_err(|err| Error::new(ErrorKind::InvalidData, err))?
-        }
-        Err(e) => return Err(Error::new(ErrorKind::InvalidData, e)),
-    };
-    Ok((text.to_owned(), truncated))
-}
+pub(crate) use medal_app::memory::read_text_prefix;
 
 fn truncate_utf8_prefix(text: &str, max_bytes: usize) -> (String, bool) {
     let (prefix, cut) = medal_protocol::truncate_utf8_prefix(text, max_bytes);

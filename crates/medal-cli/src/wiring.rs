@@ -17,8 +17,8 @@ use medal_core::{
     subagent::DEFAULT_SUBAGENT_MAX_CONCURRENCY,
 };
 use medal_protocol::{
-    AgentEvent, CapabilityKind, ConcurrencySafety, EntryId, SessionEntry, SessionId, SessionMeta,
-    StopReason, TokenUsage, TurnId,
+    AgentEvent, CapabilityKind, ConcurrencySafety, EntryId, SessionId, StopReason, TokenUsage,
+    TurnId,
 };
 use medal_provider::{
     ModelCatalog, ProviderBuildOptions, UnconfiguredProvider,
@@ -826,7 +826,7 @@ pub async fn spawn_wired_session_with_options(
     };
 
     if let Some(target_entry) = fork {
-        head_entry_id = apply_initial_fork(&handle, &mut events, session_id, target_entry).await?;
+        head_entry_id = apply_initial_fork(&handle, session_id, target_entry).await?;
     }
 
     if resume.is_some() {
@@ -938,88 +938,21 @@ async fn build_runtime_bundle(
 
 async fn apply_initial_fork(
     handle: &SessionHandle,
-    events: &mut mpsc::Receiver<AgentEvent>,
     session_id: SessionId,
     target_entry: EntryId,
 ) -> Result<Option<EntryId>, CliError> {
-    handle.fork(target_entry).await?;
-    loop {
-        match events.recv().await {
-            Some(AgentEvent::SessionForked { new_head_id, .. }) => return Ok(Some(new_head_id)),
-            Some(AgentEvent::Error { message, .. }) => {
-                let _ = handle.shutdown().await;
-                return Err(CliError::Config(format!(
-                    "failed to fork session '{session_id}' at '{target_entry}': {message}"
-                )));
-            }
-            Some(_) => {}
-            None => {
-                return Err(CliError::Config(
-                    "session runtime exited unexpectedly while forking".to_owned(),
-                ));
-            }
+    match handle.fork_confirmed(target_entry).await {
+        Ok(head) => Ok(Some(head)),
+        Err(err) => {
+            let _ = handle.shutdown().await;
+            Err(CliError::Config(format!(
+                "failed to fork session '{session_id}' at '{target_entry}': {err}"
+            )))
         }
     }
 }
 
-/// 按完整 UUID 或唯一字符串前缀解析历史会话 ID。
-pub fn resolve_session_id_prefix(
-    metas: &[SessionMeta],
-    query: &str,
-) -> Result<SessionId, CliError> {
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
-        return Err(CliError::Parse("session id cannot be empty".into()));
-    }
-    if let Ok(exact) = trimmed.parse::<SessionId>() {
-        return Ok(exact);
-    }
-    let needle = trimmed.to_ascii_lowercase();
-    let matches: Vec<SessionId> = metas
-        .iter()
-        .filter(|m| m.id.to_string().to_ascii_lowercase().starts_with(&needle))
-        .map(|m| m.id)
-        .collect();
-
-    match matches.as_slice() {
-        [only] => Ok(*only),
-        [] => Err(CliError::Parse(format!(
-            "no session found matching '{trimmed}'"
-        ))),
-        many => Err(CliError::Parse(format!(
-            "ambiguous session prefix '{trimmed}' matched {} sessions",
-            many.len()
-        ))),
-    }
-}
-
-/// 按完整 UUID 或唯一字符串前缀解析当前活跃分支中的历史节点 [`EntryId`]。
-pub fn resolve_entry_id_prefix(branch: &[&SessionEntry], query: &str) -> Result<EntryId, CliError> {
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
-        return Err(CliError::Parse("entry id cannot be empty".into()));
-    }
-    if let Ok(exact) = trimmed.parse::<EntryId>() {
-        return Ok(exact);
-    }
-    let needle = trimmed.to_ascii_lowercase();
-    let matches: Vec<EntryId> = branch
-        .iter()
-        .filter(|e| e.id.to_string().to_ascii_lowercase().starts_with(&needle))
-        .map(|e| e.id)
-        .collect();
-
-    match matches.as_slice() {
-        [only] => Ok(*only),
-        [] => Err(CliError::Parse(format!(
-            "no entry found matching '{trimmed}' in active branch"
-        ))),
-        many => Err(CliError::Parse(format!(
-            "ambiguous entry prefix '{trimmed}' matched {} entries",
-            many.len()
-        ))),
-    }
-}
+pub use medal_app::history::{resolve_entry_id_prefix, resolve_session_id_prefix};
 
 #[cfg(test)]
 mod tests {

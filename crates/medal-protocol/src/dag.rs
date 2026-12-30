@@ -107,7 +107,16 @@ pub fn derive_active_branch_meta<'a>(
                 previous,
                 current,
                 provider,
+            }
+            | EntryPayload::ModelAndPolicyChanged {
+                previous,
+                current,
+                provider,
+                ..
             } => {
+                if let EntryPayload::ModelAndPolicyChanged { current_mode, .. } = &entry.payload {
+                    meta.policy_mode = Some(*current_mode);
+                }
                 meta.model = Some(current.clone());
                 if provider.is_some() {
                     meta.provider.clone_from(provider);

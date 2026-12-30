@@ -124,7 +124,8 @@ cargo run -p medal-cli -- models sync
 
 ```mermaid
 flowchart TB
-  CLI["Layer 4 · medal-cli (Composition Root, Config, Memory & Slash Commands)"]
+  CLI["Layer 4 · medal-cli (Composition Root, Config & Slash Commands)"]
+  APP["Layer 3 · medal-app (Session, Model, Memory & Command Services)"]
   TUI["Layer 3.5 · medal-tui (Inline Viewport, Streaming Markdown/Diff & Overlays)"]
   STORE["Layer 2 · medal-store (JSONL / Memory DAG)"]
   PROV["Layer 2 · medal-provider (Anthropic / Responses / Chat)"]
@@ -133,6 +134,10 @@ flowchart TB
   CORE["Layer 1 · medal-core (Functional Core & 6 Port Traits)"]
   PROTO["Layer 0 · medal-protocol (Zero-Runtime IR & Control Protocol)"]
 
+  CLI --> APP
+  APP --> CORE
+  APP --> PROTO
+  CLI --> PROTO
   CLI --> TUI
   CLI --> STORE
   CLI --> PROV
@@ -147,11 +152,11 @@ flowchart TB
   TUI --> PROTO
   STORE --> PROTO
   PROV --> PROTO
-  SBX --> PROTO
   TOOLS --> PROTO
   CORE --> PROTO
 ```
 
+- [应用层职责、控制面确认机制与本地迭代清单](docs/architecture-roadmap.zh-CN.md)
 - 可视化交互架构图：[docs/architecture.excalidraw](docs/architecture.excalidraw)
 - 中文深度架构研读：[docs/design.zh-CN.md](docs/design.zh-CN.md)
 - 英文架构规格文档：[docs/design.md](docs/design.md)

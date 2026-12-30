@@ -3,7 +3,7 @@
 use std::io::Write;
 
 use medal_core::{ContextBreakdown, ThinkingMode};
-use medal_protocol::{AgentEvent, PolicyMode, StopReason, TokenUsage};
+use medal_protocol::{AgentEvent, StopReason, TokenUsage};
 use medal_provider::ModelPricing;
 use serde_json::Value;
 
@@ -734,22 +734,7 @@ impl<W: Write> CommandSink for TerminalRenderer<W> {
     }
 }
 
-/// 格式化策略模式为人类可读小写标签。
-pub fn format_policy_mode(mode: PolicyMode) -> &'static str {
-    if mode == PolicyMode::Standard {
-        "standard"
-    } else if mode == PolicyMode::Plan {
-        "plan"
-    } else if mode == PolicyMode::AutoEdit {
-        "auto-edit"
-    } else if mode == PolicyMode::BypassApprovals {
-        "bypass-approvals"
-    } else if mode == PolicyMode::DangerouslyBypassAll {
-        "dangerously-bypass-all"
-    } else {
-        "custom"
-    }
-}
+pub use medal_app::settings::format_policy_mode;
 
 fn format_turn_summary(
     stop_reason: StopReason,

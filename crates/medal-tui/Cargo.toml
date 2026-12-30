@@ -13,7 +13,6 @@ crossterm.workspace = true
 ignore.workspace = true
 medal-core.workspace = true
 medal-protocol.workspace = true
-medal-provider.workspace = true
 pulldown-cmark.workspace = true
 ratatui.workspace = true
 serde.workspace = true
