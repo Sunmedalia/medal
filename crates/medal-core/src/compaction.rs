@@ -11,11 +11,11 @@ use medal_protocol::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::context::{HeuristicTokenEstimator, TokenEstimator};
+use crate::context::{HeuristicTokenEstimator, TokenEstimator, format_todos_summary};
 use crate::error::{CoreError, ProviderError};
 use crate::ports::{
     CacheTtl, CompactionCachePrefix, CompactionRequest, CompactionResult, CompactionStrategy,
-    ModelProvider, ModelRequest, ModelStreamEvent, ThinkingConfig,
+    ModelProvider, ModelRequest, ModelStreamEvent, ThinkingConfig, ThinkingMode,
 };
 
 const MAX_COMPACTION_RETRIES: usize = 2;
@@ -42,7 +42,7 @@ Do NOT call any tools. Output ONLY a concise structured summary using these sect
 - Unresolved errors, rejected approaches, and key design decisions
 
 ## Pending Work & Next Steps
-- Remaining work in priority order";
+- Remaining work in priority order and all active todo items (preserve exact IDs and statuses)";
 
 /// 零网络、确定性上下文压缩器：按预算提炼各轮核心事实，适用于离线环境与回放单测。
 #[derive(Debug, Clone, Copy, Default)]
@@ -77,10 +77,15 @@ impl CompactionStrategy for DeterministicCompactor {
 
         let mut prior_line: Option<String> = None;
         let mut tail_lines: Vec<String> = Vec::new();
+        let mut latest_todos: Option<String> = None;
 
         for (idx, entry) in request.entries.iter().enumerate() {
             if cancel.is_cancelled() {
                 return Err(CoreError::Cancelled);
+            }
+            if let EntryPayload::TodoListUpdated { items } = &entry.payload {
+                latest_todos = format_todos_summary(items);
+                continue;
             }
             if let Some(line) = summarize_entry_line(entry) {
                 if idx == 0 && matches!(entry.payload, EntryPayload::CompactionCheckpoint { .. }) {
@@ -96,6 +101,13 @@ impl CompactionStrategy for DeterministicCompactor {
         {
             header.push_str(&bounded);
             header.push('\n');
+        }
+        if let Some(todos) = latest_todos {
+            let todo_block = format!("Active Todos:\n{todos}");
+            if let Some(bounded) = fit_transcript_line(todo_block, max_tokens / 3, &estimator) {
+                header.push_str(&bounded);
+                header.push('\n');
+            }
         }
         let summary = append_recent_lines(
             header,
@@ -141,35 +153,50 @@ impl ModelCompactor {
         }
     }
 
+    #[expect(clippy::too_many_arguments, reason = "internal compaction helper")]
     async fn try_cache_warm_compaction(
         &self,
         model: &str,
         prefix: CompactionCachePrefix,
+        todos_note: Option<&str>,
         focus: &str,
         max_output: u32,
+        cap_max_out: u32,
         context_window: u64,
         cancel: &CancellationToken,
     ) -> Result<Option<(String, TokenUsage)>, (CoreError, TokenUsage)> {
         let mut messages = prefix.messages;
-        messages.push(Message::user_text(format!(
-            "{STRUCTURED_COMPACTION_GUIDANCE}{focus}"
-        )));
+        let mut prompt = format!("{STRUCTURED_COMPACTION_GUIDANCE}{focus}");
+        if let Some(todos) = todos_note {
+            prompt.push_str("\n\nActive todo list to preserve:\n");
+            prompt.push_str(todos);
+        }
+        messages.push(Message::user_text(prompt));
+
+        let effective_max_output =
+            if let ThinkingMode::Budget { budget_tokens } = prefix.thinking.mode {
+                max_output
+                    .max(budget_tokens.saturating_add(1_024))
+                    .min(cap_max_out)
+            } else {
+                max_output
+            };
 
         let warm_req = ModelRequest {
             model: model.to_owned(),
             system_prompt: prefix.system_prompt,
             messages,
             tools: prefix.tools,
-            max_tokens: max_output,
+            max_tokens: effective_max_output,
             temperature: None,
-            thinking: ThinkingConfig::disabled(),
+            thinking: prefix.thinking,
             enable_prompt_cache: true,
             cache_ttl: prefix.cache_ttl,
             cache_key: prefix.cache_key,
         };
 
         let est_input = self.estimator.estimate_request(&warm_req);
-        if est_input.saturating_add(u64::from(max_output)) > context_window {
+        if est_input.saturating_add(u64::from(effective_max_output)) > context_window {
             return Ok(None);
         }
 
@@ -291,6 +318,7 @@ impl CompactionStrategy for ModelCompactor {
             .map_or_else(String::new, |s| format!("\n\nFocus instructions: {s}"));
 
         let mut total_usage = TokenUsage::default();
+        let todos_note = extract_latest_todos(&request.entries);
 
         // 1. 优先尝试 Cache-Warm Fork 压缩（复用热缓存前缀，省费且无预截断信息损耗）
         if let Some(prefix) = request.cached_prefix {
@@ -298,8 +326,10 @@ impl CompactionStrategy for ModelCompactor {
                 .try_cache_warm_compaction(
                     &request.model,
                     prefix,
+                    todos_note.as_deref(),
                     &focus,
                     max_output,
+                    cap_max_out,
                     caps.context_window,
                     &cancel,
                 )
@@ -433,16 +463,41 @@ async fn sleep_compaction_backoff(
     attempt: usize,
     retry_after: Option<Duration>,
 ) -> Result<(), CoreError> {
-    let factor = 1_u32
-        .checked_shl(u32::try_from(attempt).unwrap_or(4))
-        .unwrap_or(16);
-    let delay = retry_after
-        .unwrap_or_else(|| COMPACTION_RETRY_BASE_DELAY.saturating_mul(factor))
-        .min(COMPACTION_MAX_RETRY_DELAY);
+    let delay = if let Some(explicit) = retry_after {
+        explicit.min(COMPACTION_MAX_RETRY_DELAY)
+    } else {
+        let factor = 1_u32
+            .checked_shl(u32::try_from(attempt).unwrap_or(4))
+            .unwrap_or(16);
+        let capped = COMPACTION_RETRY_BASE_DELAY
+            .saturating_mul(factor)
+            .min(COMPACTION_MAX_RETRY_DELAY);
+        apply_equal_jitter(capped)
+    };
     tokio::select! {
         () = cancel.cancelled() => Err(CoreError::Cancelled),
         () = tokio::time::sleep(delay) => Ok(()),
     }
+}
+
+pub(crate) fn apply_equal_jitter(capped: Duration) -> Duration {
+    let millis = u64::try_from(capped.as_millis()).unwrap_or(u64::MAX);
+    if millis <= 1 {
+        return capped;
+    }
+    let half = millis / 2;
+    let span = millis - half;
+    Duration::from_millis(half.saturating_add(fastrand::u64(0..=span)))
+}
+
+fn extract_latest_todos(entries: &[SessionEntry]) -> Option<String> {
+    entries
+        .iter()
+        .rev()
+        .find_map(|entry| match &entry.payload {
+            EntryPayload::TodoListUpdated { items } => Some(format_todos_summary(items)),
+            _ => None,
+        })?
 }
 
 fn summarize_entry_line(entry: &SessionEntry) -> Option<String> {
@@ -508,6 +563,7 @@ fn format_entries_for_model(
     cancel: &CancellationToken,
 ) -> Result<String, CoreError> {
     let mut prior_summary = None;
+    let mut latest_todos = None;
     let mut rendered_entries = Vec::new();
 
     for entry in entries {
@@ -518,6 +574,10 @@ fn format_entries_for_model(
             EntryPayload::UserMessage { content } => ("USER", content),
             EntryPayload::AssistantMessage { content, .. } => ("ASSISTANT", content),
             EntryPayload::ToolResults { results, .. } => ("TOOLS", results),
+            EntryPayload::TodoListUpdated { items } => {
+                latest_todos = format_todos_summary(items);
+                continue;
+            }
             EntryPayload::CompactionCheckpoint { summary, .. } => {
                 prior_summary = Some(format!("PRIOR_SUMMARY: {summary}"));
                 continue;
@@ -534,6 +594,13 @@ fn format_entries_for_model(
     if let Some(prior) = prior_summary {
         let prior = truncate_utf8_head_tail(&prior, 16_000);
         if let Some(bounded) = fit_transcript_line(prior, max_tokens / 3, estimator) {
+            header.push_str(&bounded);
+            header.push('\n');
+        }
+    }
+    if let Some(todos) = latest_todos {
+        let block = format!("ACTIVE_TODOS:\n{todos}");
+        if let Some(bounded) = fit_transcript_line(block, max_tokens / 4, estimator) {
             header.push_str(&bounded);
             header.push('\n');
         }
@@ -605,26 +672,34 @@ fn append_recent_lines(
     Ok(out)
 }
 
-// 同时受 UTF-8 边界和实际估算器约束。过短的截断可能仅剩角色名和省略标记。
+// 同时受 UTF-8 边界和实际估算器约束，允许在极窄预算下收缩至单个字符。
 fn fit_transcript_line(
     line: String,
     budget: u64,
     estimator: &dyn TokenEstimator,
 ) -> Option<String> {
+    if budget == 0 || line.is_empty() {
+        return None;
+    }
     if estimator.estimate_text(&line) <= budget {
         return Some(line);
     }
-    let mut low = 64;
+    let mut low = 1usize;
     let mut high = line.len();
     let mut best = None;
-    while low < high {
+    while low <= high {
         let mid = low + (high - low) / 2;
         let candidate = truncate_utf8_head_tail(&line, mid);
         if estimator.estimate_text(&candidate) <= budget {
-            best = Some(candidate);
-            low = mid + 1;
+            if !candidate.is_empty() {
+                best = Some(candidate);
+            }
+            low = mid.saturating_add(1);
         } else {
-            high = mid;
+            let Some(next_high) = mid.checked_sub(1) else {
+                break;
+            };
+            high = next_high;
         }
     }
     best
@@ -998,6 +1073,7 @@ mod tests {
             system_prompt: "MAIN_SYSTEM_PROMPT".to_owned(),
             tools: Vec::new(),
             messages: vec![Message::user_text("ship phase 2")],
+            thinking: ThinkingConfig::disabled(),
             cache_ttl: CacheTtl::Extended,
             cache_key: Some("medal-session-test".to_owned()),
         };
@@ -1046,6 +1122,7 @@ mod tests {
             system_prompt: "MAIN_SYSTEM_PROMPT".to_owned(),
             tools: Vec::new(),
             messages: vec![Message::user_text("ship phase 2")],
+            thinking: ThinkingConfig::disabled(),
             cache_ttl: CacheTtl::Extended,
             cache_key: Some("medal-session-test".to_owned()),
         };
@@ -1182,5 +1259,134 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn fit_transcript_line_handles_ultra_tight_budgets() {
+        let est = HeuristicTokenEstimator;
+        // 极窄预算（低于原 64 字节下界）应平滑收缩而非返回 None
+        let ascii =
+            fit_transcript_line("USER: hello world this is a long line".to_owned(), 4, &est)
+                .unwrap();
+        assert!(!ascii.is_empty());
+        assert!(est.estimate_text(&ascii) <= 4);
+
+        let cjk =
+            fit_transcript_line("你好世界这是一段很长的中文对话内容".to_owned(), 2, &est).unwrap();
+        assert!(!cjk.is_empty());
+        assert!(est.estimate_text(&cjk) <= 2);
+
+        assert!(fit_transcript_line("abc".to_owned(), 0, &est).is_none());
+    }
+
+    #[tokio::test]
+    async fn cache_warm_compaction_preserves_thinking_config_and_active_todos() {
+        use medal_protocol::{ReasoningEffort, TodoItem, TodoStatus};
+
+        let warm_provider = Arc::new(StubCompactionProvider {
+            caps: ProviderCapabilities {
+                context_window: 50_000,
+                max_output_tokens: 16_384,
+                ..ProviderCapabilities::default()
+            },
+            responses: Mutex::new(VecDeque::from([Ok(vec![
+                Ok(ModelStreamEvent::TextDelta(
+                    "## Pending Work & Next Steps\n- Keep todo T1".to_owned(),
+                )),
+                Ok(ModelStreamEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                }),
+            ])])),
+            captured_requests: Mutex::new(Vec::new()),
+        });
+
+        let u1 = SessionEntry::new(
+            None,
+            1,
+            EntryPayload::UserMessage {
+                content: vec![ContentBlock::text("work on tasks")],
+            },
+        );
+        let todo = SessionEntry::new(
+            Some(u1.id),
+            2,
+            EntryPayload::TodoListUpdated {
+                items: vec![
+                    TodoItem {
+                        id: "T1".to_owned(),
+                        content: "Fix lexer heredoc".to_owned(),
+                        status: TodoStatus::InProgress,
+                    },
+                    TodoItem {
+                        id: "T2".to_owned(),
+                        content: "Add regression tests".to_owned(),
+                        status: TodoStatus::Pending,
+                    },
+                ],
+            },
+        );
+        let active_thinking = ThinkingConfig::adaptive(ReasoningEffort::High);
+        let prefix = CompactionCachePrefix {
+            system_prompt: "SYS".to_owned(),
+            tools: Vec::new(),
+            messages: vec![Message::user_text("work on tasks")],
+            thinking: active_thinking.clone(),
+            cache_ttl: CacheTtl::Standard,
+            cache_key: Some("k1".to_owned()),
+        };
+
+        let compactor =
+            ModelCompactor::new(warm_provider.clone(), Arc::new(HeuristicTokenEstimator));
+        let _ = compactor
+            .compact(
+                CompactionRequest {
+                    session_id: SessionId::new(),
+                    model: "claude-sonnet-5-6".to_owned(),
+                    entries: vec![u1.clone(), todo.clone()],
+                    instructions: None,
+                    target_max_tokens: 2_048,
+                    cached_prefix: Some(prefix),
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        {
+            let captured = warm_provider.captured_requests.lock().unwrap();
+            assert_eq!(captured.len(), 1);
+            assert_eq!(captured[0].thinking, active_thinking);
+            let prompt_dump = format!("{:?}", captured[0].messages.last());
+            assert!(prompt_dump.contains("Fix lexer heredoc"));
+            assert!(prompt_dump.contains("Add regression tests"));
+        }
+
+        // DeterministicCompactor 与 Transcript 模式也必须保留活跃 todo
+        let det = DeterministicCompactor
+            .compact(
+                CompactionRequest {
+                    session_id: SessionId::new(),
+                    model: "m".to_owned(),
+                    entries: vec![u1.clone(), todo.clone()],
+                    instructions: None,
+                    target_max_tokens: 512,
+                    cached_prefix: None,
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(det.summary.contains("Fix lexer heredoc"));
+        assert!(det.summary.contains("Add regression tests"));
+
+        let transcript = format_entries_for_model(
+            &[u1, todo],
+            2_048,
+            &HeuristicTokenEstimator,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        assert!(transcript.contains("ACTIVE_TODOS:"));
+        assert!(transcript.contains("Fix lexer heredoc"));
     }
 }

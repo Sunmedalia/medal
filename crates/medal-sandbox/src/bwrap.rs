@@ -1,14 +1,19 @@
 //! Linux 原生 Bubblewrap（`bwrap`）OS 级进程沙箱实现（100% 安全 Rust，零 `unsafe`）。
 //!
-//! # 参考 `openai/codex`（`codex-rs/linux-sandbox`）的设计取舍
-//! - **整根只读 + 工作区可写 + 敏感子路径只读叠加**：先用 `--ro-bind / /` 锁死整个宿主
-//!   文件系统，再用 `--bind <ws> <ws>` 放开工作区写入，随后对工作区内部的 `.git` 等敏感
-//!   目录叠加 `--ro-bind`，防止子进程在可写工作区内篡改 Git hooks 或配置；
-//! - **彻底的命名空间隔离**：默认开启 PID 隔离（`--unshare-pid` + `--proc /proc`）、
-//!   父进程随葬（`--die-with-parent`）、新会话（`--new-session`），且在 `allow_network == false`
-//!   时通过 `--unshare-net` 创建孤立空网络命名空间，从内核层切断一切外连；
-//! - **为什么不直接使用 `CommandExt::pre_exec` 调 Landlock/Seccomp**：后者不仅引入 `unsafe`，
-//!   还要求严格 async-signal-safe，且 Landlock 无法在已授权可写目录内对 `.git` 单独“挖洞只读”。
+//! # 加固设计要点
+//! - **整根只读 + 隔离 `/tmp` tmpfs + 工作区受控挂载 + `.git` 只读/挂载点防重命名**：
+//!   先用 `--ro-bind / /` 锁死整个宿主文件系统，再用带 `--size` 限额的 `--tmpfs /tmp` 隔离临时目录
+//!   （不再把宿主 `/tmp` 直接 `--bind` 进沙箱），随后按 `read_only_workspace` 决定对工作区使用
+//!   `--ro-bind` 或 `--bind`，并对 `.git`（含 worktree/submodule `.git` 文件及指向的 `gitdir`/`commondir`）
+//!   叠加只读与挂载点固定保护（防止 Linux VFS 下 `mv .git .git_bak` 绕过 `.git/hooks` 只读挂载）；
+//!   注：若非 Git 工作区尚不存在 `.git`，Linux mount namespace 无法在不向宿主工作区落盘占位节点的前提下
+//!   挂载覆盖不存在的路径，因此非 Git 工作区的 `.git` 预植入由 `ProtectedPathPolicy` 在策略层纵深拦截；
+//! - **命名空间与能力收紧**：默认启用 `--unshare-pid` + `--proc /proc`、`--unshare-ipc`、`--unshare-uts`、
+//!   `--cap-drop ALL`、`--die-with-parent`、`--new-session`，且在 `allow_network == false` 时启用 `--unshare-net`；
+//! - **宿主控制面与凭据遮蔽**：遮蔽 `/run/user/$UID` / `$XDG_RUNTIME_DIR`、Docker/Podman/containerd/D-Bus
+//!   Unix 套接字（使用 `--ro-bind /dev/null`，不漏掉 socket 类型节点）与用户凭据目录（所有 `--tmpfs` 遮蔽均带 `--size` 限额）；
+//! - **环境变量防 `/proc/<pid>/cmdline` 泄露**：通过 `Command::env_clear().envs(&scrubbed)` 向 `bwrap` 继承传递
+//!   清洗后的环境与显式变量，避免用 `--setenv K V` 将敏感值暴露在命令行参数中。
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -18,14 +23,34 @@ use async_trait::async_trait;
 use medal_core::{CommandOutput, CommandSpec, ExecutionSandbox, PathAccess, SandboxError};
 use tokio_util::sync::CancellationToken;
 
-use crate::env::{SandboxEnvPolicy, canonicalize_or_parent, default_denied_read_paths};
+use crate::env::{
+    SandboxEnvPolicy, canonicalize_or_parent, default_denied_read_paths, resolve_git_worktree_info,
+};
 use crate::path_guard::WorkspacePathGuard;
+use crate::process::ResourceLimits;
 
 /// 显式覆盖 Linux `bwrap` / `medal-bwrap` 二进制路径的环境变量名。
 pub const BWRAP_PATH_ENV: &str = "MEDAL_BWRAP_PATH";
 
 /// 由 `medal` 安装脚本或 `medal sandbox install` 托管的静态 Bubblewrap 文件名。
 pub const MANAGED_BWRAP_FILENAME: &str = "medal-bwrap";
+
+/// 默认沙箱隔离 `/tmp` tmpfs 大小上限（256 MiB）。
+pub const DEFAULT_TMPFS_SIZE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// 默认敏感目录遮蔽 `--tmpfs` 大小上限（64 KiB，防止向遮蔽目录狂写耗尽宿主内存）。
+pub const DEFAULT_MASK_TMPFS_SIZE_BYTES: u64 = 64 * 1024;
+
+/// 默认需要遮蔽的常见 Linux 宿主控制面 Unix Socket（只读绑定挂载的 socket 仍允许 `connect()`，必须以 `/dev/null` 覆盖）。
+const DEFAULT_HOST_CONTROL_SOCKETS: &[&str] = &[
+    "/var/run/docker.sock",
+    "/run/docker.sock",
+    "/run/podman/podman.sock",
+    "/var/run/dbus/system_bus_socket",
+    "/run/dbus/system_bus_socket",
+    "/run/containerd/containerd.sock",
+    "/var/run/containerd/containerd.sock",
+];
 
 /// 解析到的 Linux Bubblewrap 可执行文件来源。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,20 +128,38 @@ pub fn managed_bwrap_path(medal_home: &Path) -> PathBuf {
 pub struct BubblewrapConfig {
     /// `bwrap` 可执行文件路径（默认 `"bwrap"`，由 `PATH` 解析或手动指定绝对路径）。
     pub bwrap_path: PathBuf,
-    /// 除工作区外额外开放挂载为可写的宿主机目录（默认包含 `/tmp` 等系统临时目录）。
+    /// 是否将工作区以只读方式（`--ro-bind`）挂载进沙箱（对应 `--sandbox read-only`）。
+    pub read_only_workspace: bool,
+    /// 是否使用隔离的 `--size <tmpfs_size_bytes> --tmpfs /tmp` 替代宿主 `/tmp` 绑定挂载（默认 `true`）。
+    pub isolate_tmp: bool,
+    /// 隔离 `/tmp` tmpfs 的字节大小上限（默认 256 MiB）。
+    pub tmpfs_size_bytes: u64,
+    /// 敏感目录 `--tmpfs` 遮蔽的字节大小上限（默认 64 KiB）。
+    pub mask_tmpfs_size_bytes: u64,
+    /// 除工作区与隔离 `/tmp` 外额外开放挂载为可写的宿主机目录（默认为空）。
     pub extra_writable_paths: Vec<PathBuf>,
     /// 工作区外允许工具只读访问的额外根目录（如会话工具截断输出落盘目录 `spill_dir`）。
     pub extra_read_only_paths: Vec<PathBuf>,
     /// 工作区内部重新以只读覆盖的敏感子路径（默认保护 `.git`）。
     pub protected_read_only_subpaths: Vec<PathBuf>,
-    /// 拒绝子进程读取的宿主机敏感路径（目录通过 `--tmpfs` 遮蔽，文件通过 `--ro-bind /dev/null` 遮蔽）。
+    /// 需要先用 `--bind` 固定为独立挂载点以阻止 `mv` 重命名绕过的目录（如 `allow_git_write = true` 时的 `.git`）。
+    pub protected_mountpoint_pins: Vec<PathBuf>,
+    /// 拒绝子进程读取的宿主机敏感路径（目录通过带 `--size` 的 `--tmpfs` 遮蔽，文件与 socket 通过 `--ro-bind /dev/null` 遮蔽）。
     pub denied_read_paths: Vec<PathBuf>,
-    /// 是否自动附加默认敏感凭据目录遮蔽清单（默认 `true`）。
+    /// 是否自动附加默认敏感凭据目录、`/run/user/$UID` 及宿主控制 socket 遮蔽清单（默认 `true`）。
     pub deny_default_secret_reads: bool,
     /// 子进程环境变量脱敏策略（默认移除常见 API Key 与凭据环境变量）。
     pub env_policy: SandboxEnvPolicy,
+    /// 子进程资源限额配置（Unix 上通过零 `unsafe` 的 POSIX `ulimit` 包装施加）。
+    pub resource_limits: ResourceLimits,
     /// 是否隔离 PID 命名空间并挂载独立 `/proc`。
     pub unshare_pid: bool,
+    /// 是否隔离 IPC 命名空间（`--unshare-ipc`，默认 `true`）。
+    pub unshare_ipc: bool,
+    /// 是否隔离 UTS 主机名命名空间（`--unshare-uts`，默认 `true`）。
+    pub unshare_uts: bool,
+    /// 是否丢弃全部 Linux Capabilities（`--cap-drop ALL`，默认 `true`）。
+    pub cap_drop_all: bool,
     /// 是否随父进程退出自动销毁沙箱子进程树。
     pub die_with_parent: bool,
     /// 是否创建独立终端会话（隔离 TIOCSTI 等终端控制注入）。
@@ -127,29 +170,64 @@ pub struct BubblewrapConfig {
 
 impl Default for BubblewrapConfig {
     fn default() -> Self {
-        let mut paths = vec![PathBuf::from("/tmp")];
-        let env_tmp = std::env::temp_dir();
-        if let Ok(canon) = std::fs::canonicalize(&env_tmp) {
-            if !paths.contains(&canon) {
-                paths.push(canon);
-            }
-        } else if !paths.contains(&env_tmp) {
-            paths.push(env_tmp);
-        }
         Self {
             bwrap_path: PathBuf::from("bwrap"),
-            extra_writable_paths: paths,
+            read_only_workspace: false,
+            isolate_tmp: true,
+            tmpfs_size_bytes: DEFAULT_TMPFS_SIZE_BYTES,
+            mask_tmpfs_size_bytes: DEFAULT_MASK_TMPFS_SIZE_BYTES,
+            extra_writable_paths: Vec::new(),
             extra_read_only_paths: Vec::new(),
             protected_read_only_subpaths: vec![PathBuf::from(".git")],
+            protected_mountpoint_pins: Vec::new(),
             denied_read_paths: Vec::new(),
             deny_default_secret_reads: true,
             env_policy: SandboxEnvPolicy::default(),
+            resource_limits: ResourceLimits::default(),
             unshare_pid: true,
+            unshare_ipc: true,
+            unshare_uts: true,
+            cap_drop_all: true,
             die_with_parent: true,
             new_session: true,
             allow_network_override: None,
         }
     }
+}
+
+/// 纯函数：生成 Linux 宿主运行时目录（`/run/user/$UID` / `$XDG_RUNTIME_DIR`）与控制面 Unix Socket 遮蔽清单，
+/// 自动跳过与 `workspace_root` 重叠的路径。
+pub fn default_linux_runtime_and_socket_masks(
+    workspace_root: &Path,
+    uid: Option<u32>,
+    xdg_runtime_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let canon_ws =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let mut candidates: Vec<PathBuf> = DEFAULT_HOST_CONTROL_SOCKETS
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+    if let Some(u) = uid {
+        candidates.push(PathBuf::from(format!("/run/user/{u}")));
+    }
+    if let Some(xdg) = xdg_runtime_dir
+        && xdg.is_absolute()
+    {
+        candidates.push(xdg.to_path_buf());
+    }
+
+    let mut out = Vec::new();
+    for raw in candidates {
+        let resolved = canonicalize_or_parent(&raw);
+        if resolved.starts_with(&canon_ws) || canon_ws.starts_with(&resolved) {
+            continue;
+        }
+        if !out.contains(&resolved) {
+            out.push(resolved);
+        }
+    }
+    out
 }
 
 /// 基于 Linux Bubblewrap（`bwrap`）的进程隔离沙箱（非 Linux 平台调用 `exec` 将返回 `Unsupported`）。
@@ -161,47 +239,118 @@ pub struct BubblewrapSandbox {
 
 impl BubblewrapSandbox {
     /// 构造绑定到指定工作区与配置的 [`BubblewrapSandbox`]。
+    #[allow(clippy::too_many_lines)]
     pub fn new(
         workspace_root: impl AsRef<Path>,
         mut config: BubblewrapConfig,
     ) -> Result<Self, SandboxError> {
         let guard = WorkspacePathGuard::new(workspace_root)?
             .with_read_only_roots(config.extra_read_only_paths.clone());
-        config.extra_writable_paths = config
-            .extra_writable_paths
-            .into_iter()
-            .map(|p| canonicalize_or_parent(&p))
-            .collect();
-        config.protected_read_only_subpaths = config
+        let canon_ws = guard.canonical_root().to_path_buf();
+
+        config.extra_writable_paths = if config.read_only_workspace {
+            Vec::new()
+        } else {
+            config
+                .extra_writable_paths
+                .into_iter()
+                .map(|p| canonicalize_or_parent(&p))
+                .collect()
+        };
+
+        let dot_git = canon_ws.join(".git");
+        let resolved_subpaths: Vec<PathBuf> = config
             .protected_read_only_subpaths
             .into_iter()
             .map(|p| {
-                let joined = if p.is_absolute() {
-                    p
-                } else {
-                    guard.canonical_root().join(p)
-                };
+                let joined = if p.is_absolute() { p } else { canon_ws.join(p) };
                 canonicalize_or_parent(&joined)
             })
             .collect();
+        let whole_git_protected = resolved_subpaths.iter().any(|p| p == &dot_git);
+        let partial_git_protected = resolved_subpaths
+            .iter()
+            .any(|p| p.starts_with(&dot_git) && p != &dot_git);
+        config.protected_read_only_subpaths = resolved_subpaths;
+
+        config.protected_mountpoint_pins = config
+            .protected_mountpoint_pins
+            .into_iter()
+            .map(|p| {
+                let joined = if p.is_absolute() { p } else { canon_ws.join(p) };
+                canonicalize_or_parent(&joined)
+            })
+            .collect();
+        // 当仅保护 `.git` 子路径（`allow_git_write = true`）且 `.git` 是目录时，
+        // 自动将 `.git` 加入挂载点固定清单，防止 `mv .git .git_bak` 绕过 `.git/hooks` 只读挂载。
+        if partial_git_protected
+            && !whole_git_protected
+            && !config.protected_mountpoint_pins.contains(&dot_git)
+        {
+            config.protected_mountpoint_pins.push(dot_git.clone());
+        }
+
+        // 处理 Git worktree / submodule 的 `.git` 普通文件：
+        // 1. 始终将 `.git` 文件本身加入只读保护，禁止篡改 `gitdir:` 指向；
+        // 2. 同步保护 `gitdir` 与关联 `commondir`（完整只读或 hooks/config 只读 + 挂载点固定）。
+        if let Some(wt) = resolve_git_worktree_info(&canon_ws) {
+            if !config
+                .protected_read_only_subpaths
+                .contains(&wt.dot_git_file)
+            {
+                config.protected_read_only_subpaths.push(wt.dot_git_file);
+            }
+            for git_target in std::iter::once(wt.gitdir).chain(wt.commondir) {
+                if whole_git_protected || !partial_git_protected {
+                    if !config.protected_read_only_subpaths.contains(&git_target) {
+                        config.protected_read_only_subpaths.push(git_target);
+                    }
+                } else {
+                    if !config.protected_mountpoint_pins.contains(&git_target) {
+                        config.protected_mountpoint_pins.push(git_target.clone());
+                    }
+                    for rel in ["hooks", "config", "config.worktree", "info/attributes"] {
+                        let sub = canonicalize_or_parent(&git_target.join(rel));
+                        if !config.protected_read_only_subpaths.contains(&sub) {
+                            config.protected_read_only_subpaths.push(sub);
+                        }
+                    }
+                }
+            }
+        }
+
         // 额外只读根目录（如位于 `/tmp` 下的 spill_dir）同步叠加 `--ro-bind`，
-        // 覆盖 `extra_writable_paths` 中的父级临时目录写权限。
+        // 使其在隔离 `/tmp` tmpfs 或可写目录之上仍清晰只读可见。
         for ro_root in guard.extra_read_only_roots() {
             if !config.protected_read_only_subpaths.contains(ro_root) {
                 config.protected_read_only_subpaths.push(ro_root.clone());
             }
         }
-        let canon_ws = guard.canonical_root();
+
         let mut denied_reads = Vec::new();
         let extra_denied = std::mem::take(&mut config.denied_read_paths);
-        let default_denied = if config.deny_default_secret_reads {
-            default_denied_read_paths(canon_ws)
+        let mut default_denied = if config.deny_default_secret_reads {
+            default_denied_read_paths(&canon_ws)
         } else {
             Vec::new()
         };
+        if config.deny_default_secret_reads {
+            #[cfg(unix)]
+            let uid = Some(rustix::process::getuid().as_raw());
+            #[cfg(not(unix))]
+            let uid = None;
+            let xdg_runtime = std::env::var_os("XDG_RUNTIME_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from);
+            default_denied.extend(default_linux_runtime_and_socket_masks(
+                &canon_ws,
+                uid,
+                xdg_runtime.as_deref(),
+            ));
+        }
         for raw in default_denied.into_iter().chain(extra_denied) {
             let resolved = canonicalize_or_parent(&raw);
-            if resolved.starts_with(canon_ws) || canon_ws.starts_with(&resolved) {
+            if resolved.starts_with(&canon_ws) || canon_ws.starts_with(&resolved) {
                 continue;
             }
             if !denied_reads.contains(&resolved) {
@@ -398,6 +547,10 @@ pub fn probe_bwrap_health(resolved: &ResolvedBwrap) -> BwrapHealth {
             "--unshare-pid",
             "--proc",
             "/proc",
+            "--unshare-ipc",
+            "--unshare-uts",
+            "--cap-drop",
+            "ALL",
             "--die-with-parent",
             "--new-session",
             "--",
@@ -484,8 +637,9 @@ fn classify_bwrap_probe_output(
 
 /// 纯函数：按安全分层顺序构造传给 `bwrap` 的 CLI 参数列表。
 ///
-/// 设计意图：挂载顺序即安全契约——必须先整根 `--ro-bind / /`，再 `--bind` 工作区，
-/// 最后对 `.git` 等敏感子目录叠加 `--ro-bind`，使内层只读保护覆盖外层工作区写权限。
+/// 设计意图：挂载顺序即安全契约——先整根 `--ro-bind / /`，再挂带 `--size` 限额的隔离 `--tmpfs /tmp`，
+/// 接着按 `read_only_workspace` 以 `--ro-bind` 或 `--bind` 挂载工作区，固定防重命名挂载点，
+/// 再对 `.git` 与只读白名单叠加 `--ro-bind`，最后叠加敏感目录/控制 socket 遮蔽。
 pub fn build_bwrap_args(
     workspace_root: &Path,
     cwd: &Path,
@@ -509,8 +663,9 @@ pub fn build_bwrap_args(
     )
 }
 
-/// 纯函数：在 [`build_bwrap_args`] 基础上叠加敏感目录 `--tmpfs` 遮蔽、敏感文件 `/dev/null` 遮蔽与 `--unsetenv` 脱敏。
-#[allow(clippy::too_many_arguments)]
+/// 纯函数：在 [`build_bwrap_args`] 基础上叠加敏感目录 `--size ... --tmpfs` 遮蔽、
+/// 敏感文件/socket `/dev/null` 遮蔽与 `--unsetenv` 脱敏（不再使用 `--setenv` 暴露敏感值于 `/proc/<pid>/cmdline`）。
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub fn build_bwrap_args_with_hardening(
     workspace_root: &Path,
     cwd: &Path,
@@ -524,9 +679,8 @@ pub fn build_bwrap_args_with_hardening(
     allow_network: bool,
 ) -> Vec<OsString> {
     let mut args = Vec::with_capacity(
-        32 + spec.args.len()
-            + spec.env.len() * 3
-            + denied_read_dirs.len() * 2
+        48 + spec.args.len()
+            + denied_read_dirs.len() * 4
             + denied_read_files.len() * 3
             + unset_env_keys.len() * 2,
     );
@@ -546,6 +700,15 @@ pub fn build_bwrap_args_with_hardening(
             OsString::from("/proc"),
         ]);
     }
+    if config.unshare_ipc {
+        args.push(OsString::from("--unshare-ipc"));
+    }
+    if config.unshare_uts {
+        args.push(OsString::from("--unshare-uts"));
+    }
+    if config.cap_drop_all {
+        args.extend([OsString::from("--cap-drop"), OsString::from("ALL")]);
+    }
     if !allow_network {
         args.push(OsString::from("--unshare-net"));
     }
@@ -556,15 +719,46 @@ pub fn build_bwrap_args_with_hardening(
         args.push(OsString::from("--new-session"));
     }
 
+    // 隔离 `/tmp` tmpfs 置于工作区与 `spill_dir` 之前，使位于 `/tmp` 下的工作区或只读 spill_dir 仍可叠加可见，
+    // 同时彻底隐藏宿主机 `/tmp` 中的其他文件。
+    if config.isolate_tmp {
+        args.extend([
+            OsString::from("--size"),
+            OsString::from(config.tmpfs_size_bytes.to_string()),
+            OsString::from("--tmpfs"),
+            OsString::from("/tmp"),
+        ]);
+    }
+
+    let ws_mount_flag = if config.read_only_workspace {
+        "--ro-bind"
+    } else {
+        "--bind"
+    };
     args.extend([
-        OsString::from("--bind"),
+        OsString::from(ws_mount_flag),
         workspace_root.as_os_str().to_os_string(),
         workspace_root.as_os_str().to_os_string(),
     ]);
 
-    for path in extra_writable {
-        let os = path.as_os_str().to_os_string();
-        args.extend([OsString::from("--bind"), os.clone(), os]);
+    if !config.read_only_workspace {
+        for path in extra_writable {
+            if config.isolate_tmp && path == Path::new("/tmp") {
+                continue;
+            }
+            let os = path.as_os_str().to_os_string();
+            args.extend([OsString::from("--bind"), os.clone(), os]);
+        }
+
+        // 在只读子路径叠加之前先固定独立挂载点（如 `.git`），Linux VFS 对挂载点执行 rename 会返回 EBUSY，
+        // 封堵 `allow_git_write = true` 下的 `mv .git .git_bak` 绕过。
+        for pin in &config.protected_mountpoint_pins {
+            if protected_read_only.contains(pin) {
+                continue;
+            }
+            let os = pin.as_os_str().to_os_string();
+            args.extend([OsString::from("--bind"), os.clone(), os]);
+        }
     }
 
     for ro_path in protected_read_only {
@@ -572,9 +766,15 @@ pub fn build_bwrap_args_with_hardening(
         args.extend([OsString::from("--ro-bind"), os.clone(), os]);
     }
 
-    // 敏感凭据遮蔽放在所有读写/只读挂载之后，确保即便紧邻缓存目录也绝对不可读。
+    // 敏感凭据与宿主运行时目录遮蔽放在所有读写/只读挂载之后，且全部携带 `--size` 内存限额。
+    let mask_size_str = config.mask_tmpfs_size_bytes.to_string();
     for dir in denied_read_dirs {
-        args.extend([OsString::from("--tmpfs"), dir.as_os_str().to_os_string()]);
+        args.extend([
+            OsString::from("--size"),
+            OsString::from(&mask_size_str),
+            OsString::from("--tmpfs"),
+            dir.as_os_str().to_os_string(),
+        ]);
     }
     for file in denied_read_files {
         args.extend([
@@ -590,17 +790,15 @@ pub fn build_bwrap_args_with_hardening(
         args.extend([OsString::from("--unsetenv"), OsString::from(key)]);
     }
 
-    for (k, v) in &spec.env {
-        args.extend([
-            OsString::from("--setenv"),
-            OsString::from(k),
-            OsString::from(v),
-        ]);
-    }
+    // 安全设计：不再通过 `--setenv K V` 传入 `spec.env`，避免敏感值出现在 `/proc/<pid>/cmdline`；
+    // 环境变量在 `build_bwrap_command` 中经 `Command::env_clear().envs(&scrubbed)` 由 `bwrap` 直接继承。
+    let (program, prog_args) = config
+        .resource_limits
+        .wrap_command(&spec.program, &spec.args);
 
     args.push(OsString::from("--"));
-    args.push(OsString::from(&spec.program));
-    for arg in &spec.args {
+    args.push(OsString::from(program));
+    for arg in prog_args {
         args.push(OsString::from(arg));
     }
 
@@ -610,7 +808,25 @@ pub fn build_bwrap_args_with_hardening(
 #[async_trait]
 impl ExecutionSandbox for BubblewrapSandbox {
     fn validate_path(&self, path: &Path, access: PathAccess) -> Result<PathBuf, SandboxError> {
+        if self.config.read_only_workspace && access == PathAccess::Write {
+            return Err(SandboxError::ExecutionFailed {
+                message: "sandbox is configured in read-only workspace mode".to_owned(),
+            });
+        }
         self.guard.validate(path, access)
+    }
+
+    fn open_file_read(&self, path: &Path) -> Result<(PathBuf, std::fs::File), SandboxError> {
+        self.guard.open_file_read(path)
+    }
+
+    fn write_file_atomic(&self, path: &Path, data: &[u8]) -> Result<PathBuf, SandboxError> {
+        if self.config.read_only_workspace {
+            return Err(SandboxError::ExecutionFailed {
+                message: "sandbox is configured in read-only workspace mode".to_owned(),
+            });
+        }
+        self.guard.write_file_atomic(path, data)
     }
 
     #[cfg(target_os = "linux")]
@@ -685,27 +901,42 @@ impl BubblewrapSandbox {
             .filter(|p| p.exists())
             .cloned()
             .collect();
+        // 过滤仅存在的挂载点固定目录（防 `mv .git .git_bak`）
+        let mut effective_cfg = self.config.clone();
+        effective_cfg.protected_mountpoint_pins = self
+            .config
+            .protected_mountpoint_pins
+            .iter()
+            .filter(|p| p.is_dir())
+            .cloned()
+            .collect();
+
         // Fail-Closed：若配置了 `.git/hooks` 或 `.git/config` 保护（allow_git_write=true），但宿主机 `.git`
-        // 目录中缺少对应挂载点（或为悬空软链接），回退保护整个 `.git` 防止绕过。
-        let git_dir = self.guard.canonical_root().join(".git");
-        if git_dir.is_dir() {
+        // 目录中缺少对应挂载点（或为悬空软链接），回退保护整个 `.git` 防止绕过；
+        // 若 `.git` 是普通文件（worktree/submodule），始终保证其只读挂载。
+        let git_path = self.guard.canonical_root().join(".git");
+        if git_path.is_dir() {
             let missing_git_guard = self
                 .config
                 .protected_read_only_subpaths
                 .iter()
-                .filter(|p| p.starts_with(&git_dir) && *p != &git_dir)
+                .filter(|p| p.starts_with(&git_path) && *p != &git_path)
                 .any(|p| !p.exists());
-            if missing_git_guard && !existing_protected.contains(&git_dir) {
-                existing_protected.push(git_dir);
+            if missing_git_guard && !existing_protected.contains(&git_path) {
+                existing_protected.push(git_path);
             }
+        } else if git_path.is_file() && !existing_protected.contains(&git_path) {
+            existing_protected.push(git_path);
         }
+
         let mut denied_dirs = Vec::new();
         let mut denied_files = Vec::new();
         for path in &self.config.denied_read_paths {
             if let Ok(meta) = std::fs::metadata(path) {
                 if meta.is_dir() {
                     denied_dirs.push(path.clone());
-                } else if meta.is_file() {
+                } else {
+                    // 涵盖普通文件、Unix Socket（docker.sock / dbus）、FIFO 等非目录节点
                     denied_files.push(path.clone());
                 }
             }
@@ -724,16 +955,19 @@ impl BubblewrapSandbox {
             &denied_dirs,
             &denied_files,
             &unset_env_keys,
-            &self.config,
+            &effective_cfg,
             spec,
             allow_network,
         );
 
         let mut cmd = tokio::process::Command::new(&self.config.bwrap_path);
         cmd.args(&args);
-        for key in &unset_env_keys {
-            cmd.env_remove(key);
-        }
+        crate::env::apply_scrubbed_env_clear_for_network(
+            &mut cmd,
+            &self.config.env_policy,
+            &spec.env,
+            allow_network,
+        );
         Ok(cmd)
     }
 }
@@ -754,13 +988,16 @@ mod tests {
     }
 
     #[test]
-    fn builds_bwrap_args_with_strict_mount_layering_and_network_isolation() {
+    fn builds_bwrap_args_with_strict_mount_layering_and_hardening_flags() {
         let ws = Path::new("/workspace/repo");
         let cwd = Path::new("/workspace/repo/src");
-        let extra = vec![PathBuf::from("/tmp")];
+        let extra = vec![
+            PathBuf::from("/tmp"),
+            PathBuf::from("/home/u/.cargo/registry"),
+        ];
         let protected = vec![PathBuf::from("/workspace/repo/.git")];
         let mut env = BTreeMap::new();
-        env.insert("FOO".to_owned(), "bar".to_owned());
+        env.insert("FOO".to_owned(), "super-secret-value".to_owned());
 
         let spec = CommandSpec {
             program: "/bin/sh".to_owned(),
@@ -778,6 +1015,16 @@ mod tests {
             .collect();
 
         let ro_root_pos = find_subsequence(&no_net, &["--ro-bind", "/", "/"]).unwrap();
+        let tmpfs_pos = find_subsequence(
+            &no_net,
+            &[
+                "--size",
+                &DEFAULT_TMPFS_SIZE_BYTES.to_string(),
+                "--tmpfs",
+                "/tmp",
+            ],
+        )
+        .unwrap();
         let bind_ws_pos =
             find_subsequence(&no_net, &["--bind", "/workspace/repo", "/workspace/repo"]).unwrap();
         let ro_git_pos = find_subsequence(
@@ -786,15 +1033,23 @@ mod tests {
         )
         .unwrap();
 
-        assert!(ro_root_pos < bind_ws_pos);
+        assert!(ro_root_pos < tmpfs_pos);
+        assert!(tmpfs_pos < bind_ws_pos);
         assert!(bind_ws_pos < ro_git_pos);
+        // 隔离 /tmp 启用时，绝不把宿主 /tmp --bind 进沙箱
+        assert!(find_subsequence(&no_net, &["--bind", "/tmp", "/tmp"]).is_none());
         assert!(no_net.contains(&"--unshare-net".to_owned()));
         assert!(no_net.contains(&"--unshare-pid".to_owned()));
+        assert!(no_net.contains(&"--unshare-ipc".to_owned()));
+        assert!(no_net.contains(&"--unshare-uts".to_owned()));
+        assert!(find_subsequence(&no_net, &["--cap-drop", "ALL"]).is_some());
         assert!(no_net.contains(&"--proc".to_owned()));
         assert!(no_net.contains(&"--die-with-parent".to_owned()));
         assert!(no_net.contains(&"--new-session".to_owned()));
         assert!(find_subsequence(&no_net, &["--chdir", "/workspace/repo/src"]).is_some());
-        assert!(find_subsequence(&no_net, &["--setenv", "FOO", "bar"]).is_some());
+        // 不再使用 --setenv 泄露敏感环境变量值到 /proc/<pid>/cmdline
+        assert!(!no_net.contains(&"--setenv".to_owned()));
+        assert!(!no_net.contains(&"super-secret-value".to_owned()));
         assert!(find_subsequence(&no_net, &["--", "/bin/sh", "-c", "cargo test"]).is_some());
 
         let with_net: Vec<String> =
@@ -806,7 +1061,162 @@ mod tests {
     }
 
     #[test]
-    fn extra_read_only_paths_are_mounted_ro_after_writable_tmp() {
+    fn read_only_workspace_mounts_workspace_ro_and_blocks_host_writes() {
+        let ws = tempdir().unwrap();
+        let cfg = BubblewrapConfig {
+            read_only_workspace: true,
+            ..BubblewrapConfig::default()
+        };
+        let sb = BubblewrapSandbox::new(ws.path(), cfg).unwrap();
+
+        assert!(sb.write_file_atomic(Path::new("x.txt"), b"nope").is_err());
+        assert!(
+            sb.validate_path(Path::new("x.txt"), PathAccess::Write)
+                .is_err()
+        );
+
+        let spec = CommandSpec {
+            program: "/bin/sh".to_owned(),
+            args: vec!["-c".to_owned(), "true".to_owned()],
+            cwd: sb.guard.canonical_root().to_path_buf(),
+            env: BTreeMap::new(),
+            timeout: Duration::from_secs(5),
+            allow_network: false,
+        };
+        let args: Vec<String> = build_bwrap_args(
+            sb.guard.canonical_root(),
+            sb.guard.canonical_root(),
+            &sb.config().extra_writable_paths,
+            &sb.config().protected_read_only_subpaths,
+            sb.config(),
+            &spec,
+            false,
+        )
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        let ws_str = sb.guard.canonical_root().to_string_lossy().into_owned();
+        assert!(find_subsequence(&args, &["--ro-bind", &ws_str, &ws_str]).is_some());
+        assert!(find_subsequence(&args, &["--bind", &ws_str, &ws_str]).is_none());
+    }
+
+    #[test]
+    fn git_worktree_file_and_mountpoint_pin_are_protected_in_bwrap_config() {
+        let tmp = tempdir().unwrap();
+        let main_git = tmp.path().join("main/.git");
+        let wt_gitdir = main_git.join("worktrees/branch1");
+        let wt_ws = tmp.path().join("wt_branch1");
+        std::fs::create_dir_all(&wt_gitdir).unwrap();
+        std::fs::create_dir_all(&wt_ws).unwrap();
+        std::fs::write(wt_gitdir.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            wt_ws.join(".git"),
+            format!("gitdir: {}\n", wt_gitdir.display()),
+        )
+        .unwrap();
+
+        // 即使 allow_git_write = true（仅保护 hooks/config），.git 文件本身必须只读且 gitdir/commondir 受保护
+        let cfg = BubblewrapConfig {
+            protected_read_only_subpaths: crate::env::protected_git_subpaths(true),
+            ..BubblewrapConfig::default()
+        };
+        let sb = BubblewrapSandbox::new(&wt_ws, cfg).unwrap();
+        let canon_dot_git = std::fs::canonicalize(wt_ws.join(".git")).unwrap();
+        let canon_gitdir = std::fs::canonicalize(&wt_gitdir).unwrap();
+        let canon_main_git = std::fs::canonicalize(&main_git).unwrap();
+
+        assert!(
+            sb.config()
+                .protected_read_only_subpaths
+                .contains(&canon_dot_git)
+        );
+        assert!(
+            sb.config()
+                .protected_read_only_subpaths
+                .contains(&canon_gitdir.join("hooks"))
+        );
+        assert!(
+            sb.config()
+                .protected_read_only_subpaths
+                .contains(&canon_main_git.join("hooks"))
+        );
+        assert!(
+            sb.config()
+                .protected_mountpoint_pins
+                .contains(&canon_gitdir)
+        );
+        assert!(
+            sb.config()
+                .protected_mountpoint_pins
+                .contains(&canon_main_git)
+        );
+
+        // 普通仓库 allow_git_write = true 时 .git 应被固定为独立 --bind 挂载点防 mv .git 绕过
+        let normal_ws = tempdir().unwrap();
+        std::fs::create_dir_all(normal_ws.path().join(".git/hooks")).unwrap();
+        std::fs::write(normal_ws.path().join(".git/config"), "[core]\n").unwrap();
+        let normal_sb = BubblewrapSandbox::new(
+            normal_ws.path(),
+            BubblewrapConfig {
+                protected_read_only_subpaths: crate::env::protected_git_subpaths(true),
+                ..BubblewrapConfig::default()
+            },
+        )
+        .unwrap();
+        let canon_normal_git = normal_sb.guard.canonical_root().join(".git");
+        assert!(
+            normal_sb
+                .config()
+                .protected_mountpoint_pins
+                .contains(&canon_normal_git)
+        );
+
+        let spec = CommandSpec {
+            program: "/bin/sh".to_owned(),
+            args: vec!["-c".to_owned(), "true".to_owned()],
+            cwd: normal_sb.guard.canonical_root().to_path_buf(),
+            env: BTreeMap::new(),
+            timeout: Duration::from_secs(5),
+            allow_network: false,
+        };
+        let args: Vec<String> = build_bwrap_args(
+            normal_sb.guard.canonical_root(),
+            normal_sb.guard.canonical_root(),
+            &normal_sb.config().extra_writable_paths,
+            &normal_sb.config().protected_read_only_subpaths,
+            normal_sb.config(),
+            &spec,
+            false,
+        )
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        let git_str = canon_normal_git.to_string_lossy().into_owned();
+        let hooks_str = canon_normal_git
+            .join("hooks")
+            .to_string_lossy()
+            .into_owned();
+        let pin_pos = find_subsequence(&args, &["--bind", &git_str, &git_str]).unwrap();
+        let ro_hooks_pos = find_subsequence(&args, &["--ro-bind", &hooks_str, &hooks_str]).unwrap();
+        assert!(pin_pos < ro_hooks_pos);
+    }
+
+    #[test]
+    fn default_linux_masks_cover_runtime_dir_and_control_sockets() {
+        let ws = Path::new("/workspace/repo");
+        let masks = default_linux_runtime_and_socket_masks(
+            ws,
+            Some(1000),
+            Some(Path::new("/run/user/1000")),
+        );
+        assert!(masks.contains(&PathBuf::from("/run/user/1000")));
+        assert!(masks.contains(&PathBuf::from("/run/docker.sock")));
+        assert!(masks.contains(&PathBuf::from("/run/podman/podman.sock")));
+        assert!(masks.contains(&PathBuf::from("/run/dbus/system_bus_socket")));
+    }
+
+    #[test]
+    fn extra_read_only_paths_are_mounted_ro_after_isolated_tmp() {
         let ws = tempdir().unwrap();
         let spill = tempdir().unwrap();
         let canon_spill = std::fs::canonicalize(spill.path()).unwrap();
@@ -1114,27 +1524,27 @@ mod tests {
     }
 
     #[test]
-    fn bwrap_hardening_masks_secret_dirs_files_and_unsets_env_after_rw_mounts() {
+    fn bwrap_hardening_masks_secret_dirs_with_size_cap_and_omits_setenv() {
         let ws = Path::new("/workspace/repo");
-        let extra = vec![
-            PathBuf::from("/tmp"),
-            PathBuf::from("/home/u/.cargo/registry"),
-        ];
+        let extra = vec![PathBuf::from("/home/u/.cargo/registry")];
         let protected = vec![
             PathBuf::from("/workspace/repo/.git/hooks"),
             PathBuf::from("/workspace/repo/.git/config"),
         ];
-        let denied_dirs = vec![PathBuf::from("/home/u/.ssh"), PathBuf::from("/home/u/.aws")];
+        let denied_dirs = vec![
+            PathBuf::from("/home/u/.ssh"),
+            PathBuf::from("/run/user/1000"),
+        ];
         let denied_files = vec![
             PathBuf::from("/home/u/.medal/auth.json"),
-            PathBuf::from("/home/u/.cargo/credentials.toml"),
+            PathBuf::from("/var/run/docker.sock"),
         ];
         let unset_env = vec![
             "ANTHROPIC_API_KEY".to_owned(),
             "AWS_SECRET_ACCESS_KEY".to_owned(),
         ];
         let mut env = BTreeMap::new();
-        env.insert("SAFE_VAR".to_owned(), "1".to_owned());
+        env.insert("SAFE_VAR".to_owned(), "secret-in-env".to_owned());
         let spec = CommandSpec {
             program: "/bin/sh".to_owned(),
             args: vec!["-c".to_owned(), "true".to_owned()],
@@ -1171,24 +1581,26 @@ mod tests {
             ],
         )
         .unwrap();
-        let ssh_pos = find_subsequence(&args, &["--tmpfs", "/home/u/.ssh"]).unwrap();
+        let mask_size = DEFAULT_MASK_TMPFS_SIZE_BYTES.to_string();
+        let ssh_pos =
+            find_subsequence(&args, &["--size", &mask_size, "--tmpfs", "/home/u/.ssh"]).unwrap();
+        let run_user_pos =
+            find_subsequence(&args, &["--size", &mask_size, "--tmpfs", "/run/user/1000"]).unwrap();
         let auth_pos = find_subsequence(
             &args,
             &["--ro-bind", "/dev/null", "/home/u/.medal/auth.json"],
         )
         .unwrap();
-        let cargo_cred_pos = find_subsequence(
-            &args,
-            &["--ro-bind", "/dev/null", "/home/u/.cargo/credentials.toml"],
-        )
-        .unwrap();
+        let docker_pos =
+            find_subsequence(&args, &["--ro-bind", "/dev/null", "/var/run/docker.sock"]).unwrap();
         assert!(ssh_pos > rw_pos);
+        assert!(run_user_pos > rw_pos);
         assert!(auth_pos > rw_pos);
-        assert!(cargo_cred_pos > rw_pos);
+        assert!(docker_pos > rw_pos);
 
-        let unset_pos = find_subsequence(&args, &["--unsetenv", "ANTHROPIC_API_KEY"]).unwrap();
-        let set_pos = find_subsequence(&args, &["--setenv", "SAFE_VAR", "1"]).unwrap();
-        assert!(unset_pos < set_pos);
+        assert!(find_subsequence(&args, &["--unsetenv", "ANTHROPIC_API_KEY"]).is_some());
+        assert!(!args.contains(&"--setenv".to_owned()));
+        assert!(!args.contains(&"secret-in-env".to_owned()));
     }
 
     #[cfg(not(target_os = "linux"))]

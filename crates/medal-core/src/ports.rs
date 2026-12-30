@@ -649,6 +649,37 @@ pub trait ExecutionSandbox: Send + Sync {
     /// 规范化解析 `path` 并校验其未通过 `..` 或符号链接逃逸出 Workspace 边界。
     fn validate_path(&self, path: &Path, access: PathAccess) -> Result<PathBuf, SandboxError>;
 
+    /// 以只读方式安全打开工作区边界内的普通文件，并返回规范路径与文件句柄。
+    ///
+    /// 默认实现先执行 [`ExecutionSandbox::validate_path`] 再打开文件；支持目录 FD 能力的
+    /// 具体沙箱实现应覆盖此方法，使用 `openat` + `O_NOFOLLOW` 消除符号链接 TOCTOU 竞争窗口。
+    fn open_file_read(&self, path: &Path) -> Result<(PathBuf, std::fs::File), SandboxError> {
+        let safe = self.validate_path(path, PathAccess::Read)?;
+        let file = std::fs::File::open(&safe).map_err(|err| SandboxError::ExecutionFailed {
+            message: format!("failed to open '{}' for reading: {err}", safe.display()),
+        })?;
+        Ok((safe, file))
+    }
+
+    /// 以原子替换方式向工作区边界内写入文件内容（支持自动创建缺失的父目录），返回规范路径。
+    ///
+    /// 具体沙箱实现应覆盖此方法，通过父目录 FD + `openat`/`O_NOFOLLOW` 消除符号链接 TOCTOU。
+    fn write_file_atomic(&self, path: &Path, data: &[u8]) -> Result<PathBuf, SandboxError> {
+        let safe = self.validate_path(path, PathAccess::Write)?;
+        if let Some(parent) = safe.parent() {
+            std::fs::create_dir_all(parent).map_err(|err| SandboxError::ExecutionFailed {
+                message: format!(
+                    "failed to create parent directory '{}': {err}",
+                    parent.display()
+                ),
+            })?;
+        }
+        std::fs::write(&safe, data).map_err(|err| SandboxError::ExecutionFailed {
+            message: format!("failed to write '{}': {err}", safe.display()),
+        })?;
+        Ok(safe)
+    }
+
     /// 在沙箱边界内执行子进程，并在 `cancel` 触发或超时时清理整个子进程树（杜绝僵尸进程）。
     async fn exec(
         &self,
@@ -787,7 +818,7 @@ pub trait Hook: Send + Sync {
 // 6. 上下文压缩策略端口（CompactionStrategy）
 // =============================================================================
 
-/// 供 Cache-Warm 压缩复用的热缓存前缀快照（与主对话请求共享 `system_prompt`、`tools` 与缓存键）。
+/// 供 Cache-Warm 压缩复用的热缓存前缀快照（与主对话请求共享 `system_prompt`、`tools`、`thinking` 与缓存键）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompactionCachePrefix {
     /// 与主请求完全一致的系统提示词。
@@ -796,6 +827,8 @@ pub struct CompactionCachePrefix {
     pub tools: Vec<ToolSpec>,
     /// 截至本次压缩覆盖边界、已在前序步骤写入厂商 Prompt Cache 的投影消息前缀。
     pub messages: Vec<Message>,
+    /// 与主请求保持一致的思考/推理配置，防止开启思考时热前缀无法命中缓存。
+    pub thinking: ThinkingConfig,
     /// 期望复用的 Prompt Cache TTL。
     pub cache_ttl: CacheTtl,
     /// 期望复用的 Prompt Cache 路由键。

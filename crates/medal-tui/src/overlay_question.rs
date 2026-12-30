@@ -10,6 +10,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 
 use crate::chrome::{render_box_bottom_hints, render_box_top};
+use crate::composer::SingleLineInput;
 use crate::popup::escape_untrusted_text;
 use crate::theme::ThemePalette;
 use crate::wrap::{display_width, truncate_line_to_width, truncate_str_to_width, wrap_line};
@@ -35,6 +36,7 @@ pub struct UserQuestionOverlayState {
     pub checked: BTreeSet<usize>,
     /// 自定义自由文本草稿。
     pub freeform_input: String,
+    freeform_cursor: usize,
     /// 当前是否处于自由文本编辑态。
     pub editing_freeform: bool,
 }
@@ -63,10 +65,32 @@ impl UserQuestionOverlayState {
         self.selected = 0;
         self.checked.clear();
         self.freeform_input.clear();
+        self.freeform_cursor = 0;
         self.editing_freeform = self
             .queue
             .front()
             .is_some_and(|q| q.request.options.is_empty());
+    }
+
+    /// 处理鼠标滚轮上下切换问题选项。
+    pub fn handle_mouse_scroll(&mut self, up: bool) -> bool {
+        if self.editing_freeform {
+            return false;
+        }
+        let Some(front) = self.queue.front() else {
+            return false;
+        };
+        let total_rows = Self::row_count(&front.request).max(1);
+        if up {
+            self.selected = if self.selected == 0 {
+                total_rows.saturating_sub(1)
+            } else {
+                self.selected.saturating_sub(1)
+            };
+        } else {
+            self.selected = (self.selected + 1) % total_rows;
+        }
+        true
     }
 
     fn row_count(req: &UserQuestionRequest) -> usize {
@@ -131,6 +155,7 @@ impl UserQuestionOverlayState {
             KeyCode::Char(c) if no_mod && self.selected == freeform_row && req.allow_freeform => {
                 self.editing_freeform = true;
                 self.freeform_input.push(c);
+                self.freeform_cursor = self.freeform_input.len();
             }
             _ => {}
         }
@@ -153,19 +178,14 @@ impl UserQuestionOverlayState {
                 }
             }
             KeyCode::Enter => self.pop_submitted(req),
-            KeyCode::Backspace => {
-                self.freeform_input.pop();
+            _ => {
+                let _ = SingleLineInput::edit_key(
+                    &mut self.freeform_input,
+                    &mut self.freeform_cursor,
+                    key,
+                );
                 None
             }
-            KeyCode::Char(c)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                self.freeform_input.push(c);
-                None
-            }
-            _ => None,
         }
     }
 

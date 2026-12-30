@@ -16,6 +16,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 
+use crate::composer::SingleLineInput;
 use crate::markdown::{IncrementalMarkdownCache, MarkdownRenderOptions};
 use crate::popup::escape_untrusted_text;
 use crate::state::TurnRuntimeState;
@@ -29,7 +30,7 @@ use crate::wrap::{display_width, truncate_line_to_width, truncate_str_to_width, 
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 /// `Ctrl+O` 检查器消费按键后的外部副作用指令。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ViewerKeyOutcome {
     /// 停留在检查器内并重绘。
     Continue,
@@ -37,6 +38,13 @@ pub enum ViewerKeyOutcome {
     Close,
     /// 在检查器内动态切换终端鼠标捕获（便于滚轮/点击与原生拖选复制自由切换）。
     ToggleMouseCapture(bool),
+    /// 将指定内容复制到系统剪贴板（由 `y` 复制回复 / `c` 复制代码块触发）。
+    CopyText {
+        /// 待复制纯文本。
+        text: String,
+        /// 简短来源标签（如 `"assistant reply"` / `"code block"`）。
+        label: String,
+    },
 }
 
 /// 渲染 `Ctrl+O` 实时区所需的活跃 Turn 只读快照。
@@ -69,10 +77,32 @@ struct ViewerLineCache {
     source_entry_count: usize,
     body_width: u16,
     use_color: bool,
+    is_light: bool,
     md_opts: MarkdownRenderOptions,
     filter: TranscriptFilter,
     entries: Vec<CachedViewerEntry>,
     total_lines: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+struct SearchMatchCacheKey {
+    query: String,
+    filter: TranscriptFilter,
+    history_rev: u64,
+    history_lines: usize,
+    live_len: usize,
+    live_fp: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct LiveThinkingCache {
+    source_bytes: usize,
+    tail_fp: u64,
+    width: u16,
+    use_color: bool,
+    is_light: bool,
+    line_count: usize,
+    wrapped_lines: Vec<Line<'static>>,
 }
 
 impl ViewerLineCache {
@@ -140,14 +170,22 @@ pub struct TranscriptViewerState {
     pub searching: bool,
     /// 搜索关键字。
     pub search_query: String,
+    /// 搜索框光标字节偏移。
+    search_cursor: usize,
     /// 搜索命中的全局渲染行号列表。
     pub search_matches: Vec<usize>,
     /// 当前跳到的匹配下标。
     pub current_match: usize,
+    /// 搜索匹配缓存签名（无变化时跳过全量扫描）。
+    search_cache_key: Option<SearchMatchCacheKey>,
+    /// 最近一次复制反馈提示（显示在底部状态栏）。
+    pub copy_feedback: Option<String>,
     /// 按条目增量渲染缓存。
     cache: Option<ViewerLineCache>,
     /// 实时流式 Markdown 增量缓存。
     live_md_cache: IncrementalMarkdownCache,
+    /// 实时展开态思考块折行缓存。
+    live_thinking_cache: LiveThinkingCache,
     /// 上一次渲染时 LIVE 区块的全局行区间 `[start, end)`。
     last_live_range: Option<(usize, usize)>,
     /// 上一次渲染的正文区可视高度。
@@ -176,10 +214,14 @@ impl Default for TranscriptViewerState {
             mouse_capture: false,
             searching: false,
             search_query: String::new(),
+            search_cursor: 0,
             search_matches: Vec::new(),
             current_match: 0,
+            search_cache_key: None,
+            copy_feedback: None,
             cache: None,
             live_md_cache: IncrementalMarkdownCache::default(),
+            live_thinking_cache: LiveThinkingCache::default(),
             last_live_range: None,
             last_content_height: 0,
             last_total_lines: 0,
@@ -244,12 +286,16 @@ impl TranscriptViewerState {
     pub fn invalidate_cache(&mut self) {
         self.cache = None;
         self.live_md_cache.clear();
+        self.live_thinking_cache = LiveThinkingCache::default();
+        self.search_cache_key = None;
         self.last_live_range = None;
     }
 
     /// 清空实时流式 Markdown 增量缓存（新 Turn 启动或流式段落盘时调用，防止跨步前缀复用）。
     pub fn invalidate_streaming_cache(&mut self) {
         self.live_md_cache.clear();
+        self.live_thinking_cache = LiveThinkingCache::default();
+        self.search_cache_key = None;
     }
 
     fn is_entry_expanded(&self, idx: usize) -> bool {
@@ -497,6 +543,7 @@ impl TranscriptViewerState {
             self.handle_search_key(key);
             return ViewerKeyOutcome::Continue;
         }
+        self.copy_feedback = None;
 
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let entries = transcript.entries();
@@ -510,10 +557,14 @@ impl TranscriptViewerState {
                 self.mouse_capture = !self.mouse_capture;
                 return ViewerKeyOutcome::ToggleMouseCapture(self.mouse_capture);
             }
+            KeyCode::Char('y') if !ctrl => return self.trigger_copy(entries, false),
+            KeyCode::Char('c') if !ctrl => return self.trigger_copy(entries, true),
             KeyCode::Char('/') => {
                 self.searching = true;
                 self.search_query.clear();
+                self.search_cursor = 0;
                 self.search_matches.clear();
+                self.search_cache_key = None;
                 self.current_match = 0;
                 self.pending_jump_to_match = false;
             }
@@ -646,7 +697,9 @@ impl TranscriptViewerState {
             KeyCode::Esc => {
                 self.searching = false;
                 self.search_query.clear();
+                self.search_cursor = 0;
                 self.search_matches.clear();
+                self.search_cache_key = None;
                 self.current_match = 0;
                 self.pending_jump_to_match = false;
             }
@@ -655,20 +708,70 @@ impl TranscriptViewerState {
                 self.current_match = 0;
                 self.pending_jump_to_match = true;
             }
-            KeyCode::Backspace => {
-                self.search_query.pop();
-                self.current_match = 0;
+            _ => {
+                let prev_q = self.search_query.clone();
+                if SingleLineInput::edit_key(&mut self.search_query, &mut self.search_cursor, key)
+                    && self.search_query != prev_q
+                {
+                    self.current_match = 0;
+                    self.search_cache_key = None;
+                }
             }
-            KeyCode::Char(c)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                self.search_query.push(c);
-                self.current_match = 0;
-            }
-            _ => {}
         }
+    }
+
+    fn trigger_copy(&mut self, entries: &[TranscriptEntry], code_only: bool) -> ViewerKeyOutcome {
+        if let Some((text, label)) = self.extract_copy_target(entries, code_only) {
+            self.copy_feedback = Some(format!("Copied {label}"));
+            ViewerKeyOutcome::CopyText { text, label }
+        } else {
+            self.copy_feedback = Some(if code_only {
+                "No code block found".to_owned()
+            } else {
+                "Nothing to copy".to_owned()
+            });
+            ViewerKeyOutcome::Continue
+        }
+    }
+
+    fn extract_copy_target(
+        &self,
+        entries: &[TranscriptEntry],
+        code_only: bool,
+    ) -> Option<(String, String)> {
+        if code_only {
+            if !self.focus_live
+                && let Some(TranscriptEntry::AssistantMarkdown { markdown }) =
+                    entries.get(self.focused_entry)
+                && let Some(code) = extract_last_fenced_code_block(markdown)
+            {
+                return Some((code, "code block".to_owned()));
+            }
+            for entry in entries.iter().rev() {
+                if let TranscriptEntry::AssistantMarkdown { markdown } = entry
+                    && let Some(code) = extract_last_fenced_code_block(markdown)
+                {
+                    return Some((code, "last code block".to_owned()));
+                }
+            }
+            return None;
+        }
+
+        if !self.focus_live
+            && let Some(entry) = entries.get(self.focused_entry)
+            && let Some((text, label)) = entry_copyable_text(entry)
+        {
+            return Some((text, label));
+        }
+
+        for entry in entries.iter().rev() {
+            if let TranscriptEntry::AssistantMarkdown { markdown } = entry
+                && !markdown.trim().is_empty()
+            {
+                return Some((markdown.clone(), "last assistant reply".to_owned()));
+            }
+        }
+        None
     }
 
     /// 兼容旧入口：渲染全屏 Transcript 详情视图（无实时 Turn）。
@@ -727,7 +830,6 @@ impl TranscriptViewerState {
         let history_lines = self.cache.as_ref().map_or(0, |c| c.total_lines);
 
         let live_lines = self.build_live_section_lines(live, body_w, theme, md_opts);
-        let live_plain: Vec<String> = live_lines.iter().map(plain_line_text).collect();
         self.last_live_range = (!live_lines.is_empty()).then_some((
             history_lines,
             history_lines.saturating_add(live_lines.len()),
@@ -750,7 +852,7 @@ impl TranscriptViewerState {
             area.height.saturating_sub(2),
         );
 
-        self.update_search_matches(&live_plain);
+        self.update_search_matches(transcript.revision(), &live_lines);
 
         if self.pending_scroll_to_focus {
             self.pending_scroll_to_focus = false;
@@ -789,6 +891,7 @@ impl TranscriptViewerState {
             c.transcript_revision == rev
                 && c.body_width == body_w
                 && c.use_color == theme.use_color
+                && c.is_light == theme.is_light
                 && c.md_opts == md_opts
                 && c.filter == self.filter
                 && c.source_entry_count <= entries.len()
@@ -811,6 +914,7 @@ impl TranscriptViewerState {
                 source_entry_count: entries.len(),
                 body_width: body_w,
                 use_color: theme.use_color,
+                is_light: theme.is_light,
                 md_opts,
                 filter: self.filter,
                 entries: cached,
@@ -894,8 +998,15 @@ impl TranscriptViewerState {
             Span::styled(format!("({dur})"), theme.dim),
         ]));
 
-        // 1. 实时 Thinking
-        append_live_thinking(&mut out, lv, body_w, self.live_expanded, theme);
+        // 1. 实时 Thinking（展开态复用折行缓存，避免 60fps 全量重排）
+        append_live_thinking(
+            &mut out,
+            lv,
+            body_w,
+            self.live_expanded,
+            theme,
+            &mut self.live_thinking_cache,
+        );
 
         // 2. 实时 Markdown 流式输出（增量缓存）
         let full_md = lv.turn.markdown.full_markdown();
@@ -913,31 +1024,55 @@ impl TranscriptViewerState {
         out
     }
 
-    fn update_search_matches(&mut self, live_plain: &[String]) {
+    fn update_search_matches(&mut self, history_rev: u64, live_lines: &[Line<'static>]) {
         if self.search_query.is_empty() {
-            self.search_matches.clear();
-            self.current_match = 0;
+            if !self.search_matches.is_empty() || self.search_cache_key.is_some() {
+                self.search_matches.clear();
+                self.search_cache_key = None;
+                self.current_match = 0;
+            }
             return;
         }
-        let needle = self.search_query.to_ascii_lowercase();
-        let mut matches = Vec::new();
-        let mut history_len = 0usize;
-        if let Some(cache) = &self.cache {
-            history_len = cache.total_lines;
-            for item in &cache.entries {
-                for (rel, plain) in item.plain_lines.iter().enumerate() {
-                    if plain.to_ascii_lowercase().contains(&needle) {
-                        matches.push(item.start_line.saturating_add(rel));
+
+        let history_len = self.cache.as_ref().map_or(0, |c| c.total_lines);
+        let live_fp = live_lines_fingerprint(live_lines);
+        let cache_hit = self.search_cache_key.as_ref().is_some_and(|k| {
+            k.query == self.search_query
+                && k.filter == self.filter
+                && k.history_rev == history_rev
+                && k.history_lines == history_len
+                && k.live_len == live_lines.len()
+                && k.live_fp == live_fp
+        });
+
+        if !cache_hit {
+            let needle = self.search_query.to_ascii_lowercase();
+            let mut matches = Vec::new();
+            if let Some(cache) = &self.cache {
+                for item in &cache.entries {
+                    for (rel, plain) in item.plain_lines.iter().enumerate() {
+                        if plain.to_ascii_lowercase().contains(&needle) {
+                            matches.push(item.start_line.saturating_add(rel));
+                        }
                     }
                 }
             }
-        }
-        for (rel, plain) in live_plain.iter().enumerate() {
-            if plain.to_ascii_lowercase().contains(&needle) {
-                matches.push(history_len.saturating_add(rel));
+            for (rel, line) in live_lines.iter().enumerate() {
+                if plain_line_text(line).to_ascii_lowercase().contains(&needle) {
+                    matches.push(history_len.saturating_add(rel));
+                }
             }
+            self.search_matches = matches;
+            self.search_cache_key = Some(SearchMatchCacheKey {
+                query: self.search_query.clone(),
+                filter: self.filter,
+                history_rev,
+                history_lines: history_len,
+                live_len: live_lines.len(),
+                live_fp,
+            });
         }
-        self.search_matches = matches;
+
         if self.current_match >= self.search_matches.len() {
             self.current_match = 0;
         }
@@ -1167,12 +1302,25 @@ impl TranscriptViewerState {
             ])
             .render(Rect::new(area.x, footer_y, area.width, 1), buf);
             let max_cx = area.x.saturating_add(area.width.saturating_sub(1));
+            let cursor_cols = SingleLineInput::cursor_col(&self.search_query, self.search_cursor);
             let cx = area
                 .x
                 .saturating_add(1)
-                .saturating_add(u16::try_from(display_width(&self.search_query)).unwrap_or(0))
+                .saturating_add(u16::try_from(cursor_cols).unwrap_or(0))
                 .min(max_cx);
             return Some((cx, footer_y));
+        }
+
+        if let Some(ref fb) = self.copy_feedback {
+            let msg = format!(" ✓ {fb} ");
+            let f_clipped = truncate_str_to_width(&msg, usize::from(area.width));
+            let f_pad = usize::from(area.width).saturating_sub(display_width(&f_clipped));
+            Line::from(vec![
+                Span::styled(f_clipped, theme.success),
+                Span::raw(" ".repeat(f_pad)),
+            ])
+            .render(Rect::new(area.x, footer_y, area.width, 1), buf);
+            return None;
         }
 
         let hits = if self.search_query.is_empty() {
@@ -1181,7 +1329,7 @@ impl TranscriptViewerState {
             format!(" ({} hits)", self.search_matches.len())
         };
         let footer = format!(
-            " ↑/↓ select · Enter/click toggle · o solo · E all · 1-4 filter · / search{hits} · m mouse · Esc/Ctrl+O back "
+            " ↑/↓ select · Enter toggle · y copy · c code · o solo · E all · 1-4 filter · / search{hits} · m mouse · Esc back "
         );
         let f_clipped = truncate_str_to_width(&footer, usize::from(area.width));
         let f_pad = usize::from(area.width).saturating_sub(display_width(&f_clipped));
@@ -1194,17 +1342,117 @@ impl TranscriptViewerState {
     }
 }
 
+fn fnv_tail_fp(text: &str) -> u64 {
+    let bytes = text.as_bytes();
+    let tail = if bytes.len() > 64 {
+        &bytes[bytes.len() - 64..]
+    } else {
+        bytes
+    };
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64 ^ (bytes.len() as u64);
+    for &b in tail {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+fn live_lines_fingerprint(lines: &[Line<'static>]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64 ^ (lines.len() as u64);
+    for line in lines.iter().rev().take(4) {
+        for span in &line.spans {
+            for &b in span.content.as_bytes() {
+                hash ^= u64::from(b);
+                hash = hash.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+    }
+    hash
+}
+
+/// 从 Markdown 文本中提取最后一个围栏代码块的正文（供 `c` 快捷键复制代码）。
+pub(crate) fn extract_last_fenced_code_block(markdown: &str) -> Option<String> {
+    let mut in_fence: Option<(char, usize)> = None;
+    let mut current = String::new();
+    let mut last_code: Option<String> = None;
+
+    for raw in markdown.lines() {
+        let trimmed = raw.trim_start();
+        if let Some((fc, flen)) = in_fence {
+            let count = trimmed.bytes().take_while(|&b| b == fc as u8).count();
+            if count >= flen && trimmed[count..].trim().is_empty() {
+                let code = current.trim_end_matches('\n').to_owned();
+                if !code.is_empty() {
+                    last_code = Some(code);
+                }
+                current.clear();
+                in_fence = None;
+            } else {
+                current.push_str(raw);
+                current.push('\n');
+            }
+        } else if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            let fc = trimmed.chars().next().unwrap_or('`');
+            let flen = trimmed.bytes().take_while(|&b| b == fc as u8).count();
+            in_fence = Some((fc, flen));
+            current.clear();
+        }
+    }
+    last_code
+}
+
+fn entry_copyable_text(entry: &TranscriptEntry) -> Option<(String, String)> {
+    match entry {
+        TranscriptEntry::AssistantMarkdown { markdown } if !markdown.trim().is_empty() => {
+            Some((markdown.clone(), "assistant reply".to_owned()))
+        }
+        TranscriptEntry::Thinking { text, .. } if !text.trim().is_empty() => {
+            Some((text.clone(), "thinking".to_owned()))
+        }
+        TranscriptEntry::ToolExecution {
+            full_output,
+            output_preview,
+            tool_name,
+            ..
+        } => {
+            let body = full_output.as_deref().unwrap_or(output_preview.as_str());
+            (!body.trim().is_empty()).then(|| (body.to_owned(), format!("{tool_name} output")))
+        }
+        TranscriptEntry::CommandReport { title, body, .. } if !body.trim().is_empty() => {
+            Some((body.clone(), title.clone()))
+        }
+        TranscriptEntry::UserMessage { text, .. } if !text.trim().is_empty() => {
+            Some((text.clone(), "user message".to_owned()))
+        }
+        _ => None,
+    }
+}
+
 fn append_live_thinking(
     out: &mut Vec<Line<'static>>,
     lv: LiveTurnView<'_>,
     body_w: u16,
     expanded: bool,
     theme: &ThemePalette,
+    cache: &mut LiveThinkingCache,
 ) {
     if lv.turn.thinking_buf.is_empty() {
+        if cache.source_bytes != 0 {
+            *cache = LiveThinkingCache::default();
+        }
         return;
     }
-    let line_count = lv.turn.thinking_buf.lines().count().max(1);
+    let fp = fnv_tail_fp(&lv.turn.thinking_buf);
+    let cache_valid = cache.source_bytes == lv.turn.thinking_buf.len()
+        && cache.tail_fp == fp
+        && cache.width == body_w
+        && cache.use_color == theme.use_color
+        && cache.is_light == theme.is_light;
+    let line_count = if cache_valid && cache.line_count > 0 {
+        cache.line_count
+    } else {
+        lv.turn.thinking_buf.lines().count().max(1)
+    };
     let think_ms = lv
         .turn
         .thinking_started_ms
@@ -1215,15 +1463,26 @@ fn append_live_thinking(
             format!("▾ Thinking ({think_dur} · {line_count} lines)"),
             theme.thinking,
         )));
-        let bar = Span::styled("  │ ", theme.dim);
-        for raw in lv.turn.thinking_buf.lines() {
-            out.extend(wrap_line(
-                &Line::from(Span::styled(raw.to_owned(), theme.thinking)),
-                body_w,
-                Some(bar.clone()),
-                Some(&bar),
-            ));
+        if !cache_valid || cache.wrapped_lines.is_empty() {
+            let bar = Span::styled("  │ ", theme.dim);
+            let mut wrapped = Vec::new();
+            for raw in lv.turn.thinking_buf.lines() {
+                wrapped.extend(wrap_line(
+                    &Line::from(Span::styled(raw.to_owned(), theme.thinking)),
+                    body_w,
+                    Some(bar.clone()),
+                    Some(&bar),
+                ));
+            }
+            cache.source_bytes = lv.turn.thinking_buf.len();
+            cache.tail_fp = fp;
+            cache.width = body_w;
+            cache.use_color = theme.use_color;
+            cache.is_light = theme.is_light;
+            cache.line_count = line_count;
+            cache.wrapped_lines = wrapped;
         }
+        out.extend(cache.wrapped_lines.iter().cloned());
     } else {
         out.push(Line::from(Span::styled(
             format!("▸ Thinking ({think_dur} · {line_count} lines)"),
@@ -1680,5 +1939,47 @@ mod tests {
         assert!(!viewer.searching);
         assert_eq!(viewer.search_query, "");
         assert_eq!(viewer.search_matches, [] as [usize; 0]);
+    }
+
+    #[test]
+    fn viewer_copy_shortcuts_extract_reply_and_code_block_with_feedback() {
+        let mut log = TranscriptLog::new();
+        log.push(TranscriptEntry::AssistantMarkdown {
+            markdown: "Here is code:\n```rust\nfn answer() -> u32 { 42 }\n```\nDone.".to_owned(),
+        });
+
+        let mut viewer = TranscriptViewerState::default();
+        viewer.open_for_current(log.entries(), None, false, false);
+
+        let y_out = viewer.handle_key_event(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            &log,
+            20,
+            false,
+        );
+        assert!(matches!(
+            y_out,
+            ViewerKeyOutcome::CopyText { ref text, .. } if text.contains("Here is code:")
+        ));
+        assert!(
+            viewer
+                .copy_feedback
+                .as_deref()
+                .is_some_and(|s| s.contains("Copied"))
+        );
+
+        let c_out = viewer.handle_key_event(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
+            &log,
+            20,
+            false,
+        );
+        assert_eq!(
+            c_out,
+            ViewerKeyOutcome::CopyText {
+                text: "fn answer() -> u32 { 42 }".to_owned(),
+                label: "code block".to_owned(),
+            }
+        );
     }
 }

@@ -85,7 +85,7 @@ pub fn render_inline_viewport(
     let todo_h = u16::from(remaining_h > status_h && has_active_todos(state));
 
     let max_body_h = screen_height.saturating_sub(footer_h).max(2);
-    let (active_h, comp_max) = if let Some(overlay) = &state.overlay {
+    let (active_h, comp_h, comp_max) = if let Some(overlay) = &state.overlay {
         let cap = remaining_h
             .saturating_sub(status_h)
             .saturating_sub(todo_h)
@@ -93,14 +93,14 @@ pub fn render_inline_viewport(
         let h = overlay
             .desired_height(area.width, cap, &state.theme)
             .min(cap);
-        (h, 0)
+        (h, 0, 0)
     } else {
         let cap = remaining_h.saturating_sub(status_h).saturating_sub(todo_h);
         let cmax = (max_body_h / 2).clamp(3, 8).min(cap);
-        let comp_h = state.composer.desired_height(area.width, cmax);
-        let pop_max = cap.saturating_sub(comp_h);
+        let ch = state.composer.desired_height(area.width, cmax);
+        let pop_max = cap.saturating_sub(ch);
         let pop_h = state.autocomplete.desired_height().min(pop_max);
-        (comp_h.saturating_add(pop_h), cmax)
+        (ch.saturating_add(pop_h), ch, cmax)
     };
 
     let tail_h = remaining_h
@@ -136,7 +136,7 @@ pub fn render_inline_viewport(
     let draw_active_h = active_h.min(remaining_h);
     if draw_active_h > 0 {
         let active_rect = Rect::new(area.x, y, area.width, draw_active_h);
-        cursor = render_active_area(state, active_rect, comp_max, buf);
+        cursor = render_active_area_with_height(state, active_rect, comp_h, comp_max, buf);
         y = y.saturating_add(draw_active_h);
     }
 
@@ -430,14 +430,29 @@ pub(crate) fn render_active_area(
     comp_max: u16,
     buf: &mut Buffer,
 ) -> Option<(u16, u16)> {
+    let comp_h = if state.overlay.is_some() {
+        0
+    } else {
+        state
+            .composer
+            .desired_height(area.width, comp_max.min(area.height))
+    };
+    render_active_area_with_height(state, area, comp_h, comp_max, buf)
+}
+
+pub(crate) fn render_active_area_with_height(
+    state: &TuiState,
+    area: Rect,
+    precomputed_comp_h: u16,
+    _comp_max: u16,
+    buf: &mut Buffer,
+) -> Option<(u16, u16)> {
     let theme = &state.theme;
     if let Some(overlay) = &state.overlay {
         return render_overlay_area(state, overlay, area, buf);
     }
 
-    let comp_h = state
-        .composer
-        .desired_height(area.width, comp_max.min(area.height));
+    let comp_h = precomputed_comp_h.min(area.height);
     let pop_h = state
         .autocomplete
         .desired_height()

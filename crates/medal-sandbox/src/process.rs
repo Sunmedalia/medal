@@ -1,23 +1,154 @@
-//! 跨平台子进程托管运行器：并发排空 `stdout`/`stderr` 防管道死锁，并支持进程组超时与取消强杀。
+//! 跨平台子进程托管运行器：并发排空 `stdout`/`stderr` 防管道死锁、安全进程组回收、
+//! RAII `Drop` 守卫与零 `unsafe` 资源限额包装。
 
 use std::collections::VecDeque;
+use std::fmt::Write as _;
 use std::process::Stdio;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use medal_core::{CommandOutput, SandboxError};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 /// 实时流式输出块回调签名：`(is_stderr, utf8_chunk)`。
 pub(crate) type OutputChunkCallback = Arc<dyn Fn(bool, &str) + Send + Sync>;
 
+/// 子进程资源限额配置（保持 `#![forbid(unsafe_code)]`，Unix 上通过 POSIX `ulimit` 外壳施加）。
+///
+/// 默认所有字段为 `None`（不限制），以免过紧的 `RLIMIT_AS` 误伤 Rust/Go/JVM/macOS 正常工具链；
+/// 可按需为高风险或无头执行场景显式收紧单文件写入大小、CPU 秒数、进程数或地址空间。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ResourceLimits {
+    /// 最大进程数（`RLIMIT_NPROC` / `ulimit -u`）。
+    pub max_processes: Option<u64>,
+    /// 单文件最大写入字节数（`RLIMIT_FSIZE` / `ulimit -f`，按 512 字节块向上取整）。
+    pub max_file_size_bytes: Option<u64>,
+    /// 最大 CPU 秒数（`RLIMIT_CPU` / `ulimit -t`）。
+    pub max_cpu_secs: Option<u64>,
+    /// 最大虚拟地址空间字节数（`RLIMIT_AS` / `ulimit -v`，按 1024 字节块向上取整）。
+    pub max_address_space_bytes: Option<u64>,
+}
+
+impl ResourceLimits {
+    /// 判断是否配置了任意一项资源限额。
+    pub const fn is_active(self) -> bool {
+        self.max_processes.is_some()
+            || self.max_file_size_bytes.is_some()
+            || self.max_cpu_secs.is_some()
+            || self.max_address_space_bytes.is_some()
+    }
+
+    /// 构造一组兼顾正常编译与防失控的安全默认限额预设（不设置 `RLIMIT_AS` 防误伤 macOS/Rust 工具链）。
+    pub const fn conservative() -> Self {
+        Self {
+            max_processes: Some(256),
+            max_file_size_bytes: Some(256 * 1024 * 1024),
+            max_cpu_secs: Some(300),
+            max_address_space_bytes: None,
+        }
+    }
+
+    /// 若配置了资源限额（且在 Unix 平台上），用零 `unsafe` 的 `/bin/sh -c 'ulimit ...; exec "$@"'`
+    /// 包装目标程序与参数；未启用限额时原样返回。
+    pub(crate) fn wrap_command(self, program: &str, args: &[String]) -> (String, Vec<String>) {
+        #[cfg(unix)]
+        if self.is_active() {
+            let mut script = String::new();
+            if let Some(bytes) = self.max_file_size_bytes {
+                let blocks = if bytes == 0 { 0 } else { bytes.div_ceil(512) };
+                let _ = write!(script, "ulimit -f {blocks}; ");
+            }
+            if let Some(secs) = self.max_cpu_secs {
+                let _ = write!(script, "ulimit -t {secs}; ");
+            }
+            if let Some(procs) = self.max_processes {
+                // 部分极简 /bin/sh（如旧版 dash）不支持 -u，失败时不阻断后续 exec
+                let _ = write!(script, "ulimit -u {procs} 2>/dev/null || true; ");
+            }
+            if let Some(as_bytes) = self.max_address_space_bytes {
+                let kib = if as_bytes == 0 {
+                    0
+                } else {
+                    as_bytes.div_ceil(1024)
+                };
+                let _ = write!(script, "ulimit -v {kib} 2>/dev/null || true; ");
+            }
+            script.push_str("exec \"$@\"");
+
+            let mut wrapped = Vec::with_capacity(args.len() + 4);
+            wrapped.push("-c".to_owned());
+            wrapped.push(script);
+            wrapped.push("medal-rlimit".to_owned());
+            wrapped.push(program.to_owned());
+            wrapped.extend(args.iter().cloned());
+            return ("/bin/sh".to_owned(), wrapped);
+        }
+
+        (program.to_owned(), args.to_vec())
+    }
+}
+
+/// RAII 进程组守卫：当执行 Future 被外部 `Drop` 或取消时，同步通过安全 `rustix::process::kill_process_group`
+/// 终止整个 `-PGID` 进程树并 abort 管道读取任务，杜绝孤儿孙进程与后台任务泄漏。
+struct ProcessGroupGuard {
+    #[cfg(unix)]
+    pgid: Option<u32>,
+    stdout_abort: Option<AbortHandle>,
+    stderr_abort: Option<AbortHandle>,
+}
+
+impl ProcessGroupGuard {
+    fn new(
+        #[cfg_attr(not(unix), allow(unused_variables))] pgid: Option<u32>,
+        stdout_abort: AbortHandle,
+        stderr_abort: AbortHandle,
+    ) -> Self {
+        Self {
+            #[cfg(unix)]
+            pgid,
+            stdout_abort: Some(stdout_abort),
+            stderr_abort: Some(stderr_abort),
+        }
+    }
+
+    fn disarm_pgid(&mut self) {
+        #[cfg(unix)]
+        {
+            self.pgid = None;
+        }
+    }
+
+    fn disarm_all(&mut self) {
+        self.disarm_pgid();
+        self.stdout_abort = None;
+        self.stderr_abort = None;
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.stdout_abort.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.stderr_abort.take() {
+            handle.abort();
+        }
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid.take() {
+            send_pgid_signal_sync(pgid, rustix::process::Signal::TERM);
+            send_pgid_signal_sync(pgid, rustix::process::Signal::KILL);
+        }
+    }
+}
+
 /// 执行预配置好的 [`Command`]，保证：
 /// 1. 在 Unix 上创建独立进程组（`process_group(0)`，零 `unsafe`）并开启 `kill_on_drop(true)`；
 /// 2. 并发读取 `stdout` 与 `stderr` 避免大输出塞满 OS 管道缓冲区引发死锁；
-/// 3. 在超时或 `cancel` 触发时强杀整个进程组并尽量保留超时前已采集的输出。
+/// 3. 在超时、取消、直接子进程退出后遗留孙进程（如 `sleep 3600 &`）或 Future 被丢弃时，
+///    安全清理整个 `-PGID` 进程组并保留超时前已采集的部分输出。
 pub(crate) async fn run_command(
     cmd: Command,
     timeout: Duration,
@@ -37,6 +168,8 @@ pub(crate) async fn run_command_streaming(
         return Err(SandboxError::Cancelled);
     }
 
+    let deadline = Instant::now() + timeout;
+
     #[cfg(unix)]
     cmd.process_group(0);
 
@@ -48,28 +181,38 @@ pub(crate) async fn run_command_streaming(
     let mut child = cmd.spawn().map_err(|err| SandboxError::ExecutionFailed {
         message: format!("failed to spawn subprocess: {err}"),
     })?;
+    let pgid = child.id();
 
     let is_streaming = on_chunk.is_some();
-    let stdout_task = spawn_pipe_reader(child.stdout.take(), false, on_chunk.clone());
-    let stderr_task = spawn_pipe_reader(child.stderr.take(), true, on_chunk);
+    let mut stdout_reader = spawn_pipe_reader(child.stdout.take(), false, on_chunk.clone());
+    let mut stderr_reader = spawn_pipe_reader(child.stderr.take(), true, on_chunk);
 
-    tokio::select! {
+    // 声明在 `child` 之后，确保 Future 被 Drop 时先执行 ProcessGroupGuard::drop（在 child 回收前清理 -PGID）
+    let mut guard = ProcessGroupGuard::new(
+        pgid,
+        stdout_reader.task.abort_handle(),
+        stderr_reader.task.abort_handle(),
+    );
+
+    let outcome = tokio::select! {
         () = cancel.cancelled() => {
-            terminate_child_tree(&mut child).await;
+            terminate_child_tree(&mut child, &mut guard, &mut stdout_reader, &mut stderr_reader, is_streaming).await;
             if is_streaming {
                 // 流式后台任务在 SIGTERM 退出前可能刷出最后一批日志，短暂排空后回传
-                let _ = collect_reader_bounded(stdout_task).await;
-                let _ = collect_reader_bounded(stderr_task).await;
+                let _ = collect_reader_bounded(stdout_reader, Duration::from_millis(200)).await;
+                let _ = collect_reader_bounded(stderr_reader, Duration::from_millis(200)).await;
             } else {
-                stdout_task.abort();
-                stderr_task.abort();
+                stdout_reader.abort();
+                stderr_reader.abort();
             }
+            guard.disarm_all();
             Err(SandboxError::Cancelled)
         }
-        () = tokio::time::sleep(timeout) => {
-            terminate_child_tree(&mut child).await;
-            let stdout = collect_reader_bounded(stdout_task).await;
-            let stderr = collect_reader_bounded(stderr_task).await;
+        () = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+            terminate_child_tree(&mut child, &mut guard, &mut stdout_reader, &mut stderr_reader, true).await;
+            let stdout = collect_reader_bounded(stdout_reader, Duration::from_millis(300)).await;
+            let stderr = collect_reader_bounded(stderr_reader, Duration::from_millis(300)).await;
+            guard.disarm_all();
             Ok(CommandOutput {
                 exit_code: None,
                 stdout,
@@ -81,51 +224,123 @@ pub(crate) async fn run_command_streaming(
             let status = wait_res.map_err(|err| SandboxError::ExecutionFailed {
                 message: format!("failed waiting for subprocess: {err}"),
             })?;
-            let stdout = collect_reader(stdout_task).await;
-            let stderr = collect_reader(stderr_task).await;
-            Ok(CommandOutput {
-                exit_code: status.code(),
-                stdout,
-                stderr,
-                timed_out: false,
-            })
+            // 直接子进程已退出并被回收：立即清理同进程组中残留的后台孙进程（例如 `sleep 3600 &`），
+            // 同步执行零 await 避免 PID 复用窗口，随后再解除 guard 的 pgid 信号责任。
+            #[cfg(unix)]
+            if let Some(pid) = pgid {
+                send_pgid_signal_sync(pid, rustix::process::Signal::TERM);
+                send_pgid_signal_sync(pid, rustix::process::Signal::KILL);
+            }
+            guard.disarm_pgid();
+
+            // 即使孙进程通过 setsid 脱离了进程组但仍持有 stdout/stderr FD，
+            // 也必须在剩余超时与 cancel 约束下排空管道，超时时保留已缓冲的部分输出。
+            let drain_res = drain_pipes_with_deadline(
+                stdout_reader,
+                stderr_reader,
+                deadline,
+                &cancel,
+            )
+            .await;
+            guard.disarm_all();
+            match drain_res {
+                PipeDrainOutcome::Completed { stdout, stderr } => Ok(CommandOutput {
+                    exit_code: status.code(),
+                    stdout,
+                    stderr,
+                    timed_out: false,
+                }),
+                PipeDrainOutcome::TimedOut { stdout, stderr } => Ok(CommandOutput {
+                    exit_code: None,
+                    stdout,
+                    stderr,
+                    timed_out: true,
+                }),
+                PipeDrainOutcome::Cancelled => Err(SandboxError::Cancelled),
+            }
+        }
+    };
+
+    outcome
+}
+
+enum PipeDrainOutcome {
+    Completed { stdout: String, stderr: String },
+    TimedOut { stdout: String, stderr: String },
+    Cancelled,
+}
+
+async fn drain_pipes_with_deadline(
+    mut stdout_reader: PipeReaderHandle,
+    mut stderr_reader: PipeReaderHandle,
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> PipeDrainOutcome {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let join_both = async {
+        let out = (&mut stdout_reader.task).await.ok();
+        let err = (&mut stderr_reader.task).await.ok();
+        (out, err)
+    };
+
+    tokio::select! {
+        () = cancel.cancelled() => {
+            stdout_reader.abort();
+            stderr_reader.abort();
+            PipeDrainOutcome::Cancelled
+        }
+        () = tokio::time::sleep(remaining) => {
+            let stdout = stdout_reader.abort_and_snapshot();
+            let stderr = stderr_reader.abort_and_snapshot();
+            PipeDrainOutcome::TimedOut { stdout, stderr }
+        }
+        (out_res, err_res) = join_both => {
+            let stdout = out_res.unwrap_or_else(|| stdout_reader.snapshot());
+            let stderr = err_res.unwrap_or_else(|| stderr_reader.snapshot());
+            PipeDrainOutcome::Completed { stdout, stderr }
         }
     }
 }
 
 #[cfg(unix)]
-async fn send_pgid_signal(pid: u32, signal: &str) {
-    let kill_bin = if std::path::Path::new("/bin/kill").is_file() {
-        "/bin/kill"
-    } else {
-        "kill"
+fn send_pgid_signal_sync(pid: u32, signal: rustix::process::Signal) {
+    let Ok(raw_pid) = i32::try_from(pid) else {
+        return;
     };
-    let group_arg = format!("-{pid}");
-    let _ = Command::new(kill_bin)
-        .args(["-s", signal, "--", &group_arg])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await;
+    let Some(typed_pid) = rustix::process::Pid::from_raw(raw_pid) else {
+        return;
+    };
+    let _ = rustix::process::kill_process_group(typed_pid, signal);
 }
 
-/// 终止子进程及其派生进程组（保持 `#![forbid(unsafe_code)]`，Unix 上使用 `/bin/kill` 清理负 PGID）。
-async fn terminate_child_tree(child: &mut Child) {
+/// 终止子进程及其派生进程组（保持 `#![forbid(unsafe_code)]`，使用安全 `rustix::process::kill_process_group`）。
+///
+/// 关键不变量：`SIGTERM` 与 `SIGKILL` 全部在 `child.wait()` 回收直接子进程 **之前** 发出，
+/// 因此内核保证该 PID/PGID 尚未释放，彻底消除回收后 PID 复用误杀风险。
+async fn terminate_child_tree(
+    child: &mut Child,
+    guard: &mut ProcessGroupGuard,
+    stdout_reader: &mut PipeReaderHandle,
+    stderr_reader: &mut PipeReaderHandle,
+    allow_grace_drain: bool,
+) {
     #[cfg(unix)]
     if let Some(pid) = child.id() {
-        send_pgid_signal(pid, "TERM").await;
-        if tokio::time::timeout(Duration::from_millis(100), child.wait())
-            .await
-            .is_ok()
-        {
-            // 即使直接子进程已退出，也向同一进程组补发 SIGKILL 清理残留孙进程
-            send_pgid_signal(pid, "KILL").await;
-            return;
+        send_pgid_signal_sync(pid, rustix::process::Signal::TERM);
+        if allow_grace_drain {
+            // 不调用 child.wait()（避免提前回收 PID），仅短暂等待管道随优雅退出关闭
+            let _ = tokio::time::timeout(Duration::from_millis(100), async {
+                while !stdout_reader.task.is_finished() || !stderr_reader.task.is_finished() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await;
         }
-        send_pgid_signal(pid, "KILL").await;
+        // 在 child 尚未被 wait() 回收前补发 SIGKILL 清理整个进程组（零 PID 复用竞态）
+        send_pgid_signal_sync(pid, rustix::process::Signal::KILL);
     }
 
+    guard.disarm_pgid();
     let _ = child.kill().await;
     let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
 }
@@ -133,23 +348,87 @@ async fn terminate_child_tree(child: &mut Child) {
 // 每条管道分别限制原始字节数，超过上限仍持续排空，避免子进程阻塞。
 const PIPE_LIMIT: usize = 1024 * 1024;
 
+struct PipeBuffer {
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    dropped: usize,
+}
+
+impl PipeBuffer {
+    fn new() -> Self {
+        Self {
+            head: Vec::new(),
+            tail: VecDeque::new(),
+            dropped: 0,
+        }
+    }
+
+    fn push(&mut self, incoming: &[u8]) {
+        let n = incoming.len();
+        let take = n.min(PIPE_LIMIT / 2 - self.head.len());
+        self.head.extend_from_slice(&incoming[..take]);
+        let excess = (self.tail.len() + n - take).saturating_sub(PIPE_LIMIT / 2);
+        self.tail.drain(..excess);
+        self.dropped = self.dropped.saturating_add(excess);
+        self.tail.extend(&incoming[take..n]);
+    }
+
+    fn render_snapshot(&self) -> String {
+        let mut head = self.head.clone();
+        let mut tail = self.tail.clone();
+        if self.dropped > 0 {
+            trim_incomplete_utf8_suffix(&mut head);
+            while tail.front().is_some_and(|&b| (b & 0xC0) == 0x80) {
+                tail.pop_front();
+            }
+            head.extend_from_slice(
+                format!("\n[pipe truncated: {} bytes omitted]\n", self.dropped).as_bytes(),
+            );
+        }
+        head.extend(tail);
+        String::from_utf8_lossy(&head).into_owned()
+    }
+}
+
+struct PipeReaderHandle {
+    task: JoinHandle<String>,
+    buffer: Arc<Mutex<PipeBuffer>>,
+}
+
+impl PipeReaderHandle {
+    fn abort(&self) {
+        self.task.abort();
+    }
+
+    fn snapshot(&self) -> String {
+        self.buffer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .render_snapshot()
+    }
+
+    fn abort_and_snapshot(self) -> String {
+        self.task.abort();
+        self.snapshot()
+    }
+}
+
 fn spawn_pipe_reader<R>(
     maybe_pipe: Option<R>,
     is_stderr: bool,
     on_chunk: Option<OutputChunkCallback>,
-) -> JoinHandle<String>
+) -> PipeReaderHandle
 where
     R: AsyncRead + Unpin + Send + 'static,
 {
-    tokio::spawn(async move {
+    let buffer = Arc::new(Mutex::new(PipeBuffer::new()));
+    let buf_clone = Arc::clone(&buffer);
+    let task = tokio::spawn(async move {
         let Some(mut pipe) = maybe_pipe else {
             return String::new();
         };
-        let mut head = Vec::new();
-        let mut tail = VecDeque::<u8>::new();
         let mut chunk = [0_u8; 8192];
         let mut pending_utf8 = Vec::new();
-        let mut dropped = 0_usize;
         while let Ok(n) = pipe.read(&mut chunk).await {
             if n == 0 {
                 break;
@@ -157,12 +436,10 @@ where
             if let Some(cb) = &on_chunk {
                 emit_utf8_stream_chunk(&mut pending_utf8, &chunk[..n], is_stderr, cb.as_ref());
             }
-            let take = n.min(PIPE_LIMIT / 2 - head.len());
-            head.extend_from_slice(&chunk[..take]);
-            let excess = (tail.len() + n - take).saturating_sub(PIPE_LIMIT / 2);
-            tail.drain(..excess);
-            dropped = dropped.saturating_add(excess);
-            tail.extend(&chunk[take..n]);
+            let mut guard = buf_clone
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.push(&chunk[..n]);
         }
         if let Some(cb) = &on_chunk
             && !pending_utf8.is_empty()
@@ -170,18 +447,12 @@ where
             let flushed = String::from_utf8_lossy(&pending_utf8);
             cb(is_stderr, &flushed);
         }
-        if dropped > 0 {
-            trim_incomplete_utf8_suffix(&mut head);
-            while tail.front().is_some_and(|&b| (b & 0xC0) == 0x80) {
-                tail.pop_front();
-            }
-            head.extend_from_slice(
-                format!("\n[pipe truncated: {dropped} bytes omitted]\n").as_bytes(),
-            );
-        }
-        head.extend(tail);
-        String::from_utf8_lossy(&head).into_owned()
-    })
+        buf_clone
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .render_snapshot()
+    });
+    PipeReaderHandle { task, buffer }
 }
 
 /// 将新读取字节增量解码并回调，缓存末尾不完整的 UTF-8 多字节尾缀避免跨块乱码。
@@ -242,17 +513,12 @@ fn trim_incomplete_utf8_suffix(buf: &mut Vec<u8>) {
     }
 }
 
-async fn collect_reader(task: JoinHandle<String>) -> String {
-    task.await.unwrap_or_default()
-}
-
-async fn collect_reader_bounded(mut task: JoinHandle<String>) -> String {
-    // 进程组已清理后管道写端应迅速关闭；仍保留短超时兜底防异常卡死
-    if let Ok(res) = tokio::time::timeout(Duration::from_millis(300), &mut task).await {
-        res.unwrap_or_default()
+async fn collect_reader_bounded(mut reader: PipeReaderHandle, wait: Duration) -> String {
+    // 进程组已清理后管道写端应迅速关闭；若超时仍未关闭，保留已缓冲的部分输出而非丢弃返回空串
+    if let Ok(res) = tokio::time::timeout(wait, &mut reader.task).await {
+        res.unwrap_or_else(|_| reader.snapshot())
     } else {
-        task.abort();
-        String::new()
+        reader.abort_and_snapshot()
     }
 }
 
@@ -266,6 +532,7 @@ mod tests {
         input[0] = b'A';
         input[3 * PIPE_LIMIT - 1] = b'Z';
         let output = spawn_pipe_reader(Some(std::io::Cursor::new(input)), false, None)
+            .task
             .await
             .unwrap();
         assert!(output.starts_with('A') && output.ends_with('Z'));
@@ -305,5 +572,132 @@ mod tests {
             "expected captured output before timeout, got: {:?}",
             out.stdout
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn background_grandchild_holding_stdout_does_not_hang_after_child_exit() {
+        // 经典挂起绕过用例：直接子进程立即退出，但后台孙进程 `sleep 3600 &` 仍持有 stdout/stderr FD
+        let start = Instant::now();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "printf 'hello-before-bg\\n'; sleep 3600 &"]);
+        let out = run_command(cmd, Duration::from_secs(5), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "command hung on background grandchild holding stdout"
+        );
+        assert_eq!(out.exit_code, Some(0));
+        assert!(!out.timed_out);
+        assert!(
+            out.stdout.contains("hello-before-bg"),
+            "expected partial output preserved, got: {:?}",
+            out.stdout
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancel_terminates_background_grandchild_quickly() {
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            trigger.cancel();
+        });
+
+        let start = Instant::now();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 3600 & wait"]);
+        let res = run_command(cmd, Duration::from_secs(30), cancel).await;
+        assert!(matches!(res, Err(SandboxError::Cancelled)));
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_future_kills_process_group_via_raii_guard() {
+        let marker = tempfile::tempdir().unwrap();
+        let pid_file = marker.path().join("child.pid");
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "sleep 3600 & echo $! > \"$1\"; wait",
+            "sh",
+            &pid_file.display().to_string(),
+        ]);
+
+        // 启动后短暂等待 pid 文件落盘，随后直接 Drop run_command Future
+        let fut = run_command(cmd, Duration::from_secs(30), CancellationToken::new());
+        let _ = tokio::time::timeout(Duration::from_millis(250), fut).await;
+
+        if let Ok(raw_pid) = std::fs::read_to_string(&pid_file)
+            && let Ok(grandchild_pid) = raw_pid.trim().parse::<i32>()
+            && let Some(typed) = rustix::process::Pid::from_raw(grandchild_pid)
+        {
+            // 给内核短暂时间完成 SIGKILL 清理
+            let mut dead = false;
+            for _ in 0..20 {
+                if rustix::process::test_kill_process(typed).is_err() {
+                    dead = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(
+                dead,
+                "grandchild PID {grandchild_pid} survived ProcessGroupGuard drop"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resource_limits_enforces_max_file_size() {
+        let ws = tempfile::tempdir().unwrap();
+        let target = ws.path().join("too_big.bin");
+        let limits = ResourceLimits {
+            max_file_size_bytes: Some(1024),
+            ..ResourceLimits::default()
+        };
+        let (prog, args) = limits.wrap_command(
+            "/bin/sh",
+            &[
+                "-c".to_owned(),
+                "dd if=/dev/zero of=\"$1\" bs=1024 count=64 2>/dev/null".to_owned(),
+                "sh".to_owned(),
+                target.display().to_string(),
+            ],
+        );
+        let mut cmd = Command::new(prog);
+        cmd.args(args);
+        let out = run_command(cmd, Duration::from_secs(5), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_ne!(out.exit_code, Some(0));
+        if let Ok(meta) = std::fs::metadata(&target) {
+            assert!(
+                meta.len() <= 2048,
+                "expected file size capped by RLIMIT_FSIZE, got {}",
+                meta.len()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_drain_timeout_preserves_already_buffered_partial_output() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut writer, reader) = tokio::io::duplex(4096);
+        let handle = spawn_pipe_reader(Some(reader), false, None);
+        writer.write_all(b"already-buffered-line\n").await.unwrap();
+        writer.flush().await.unwrap();
+        // 故意保持 writer 打开，模拟脱离 PGID 的孙进程永久持有管道写端
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let captured = collect_reader_bounded(handle, Duration::from_millis(50)).await;
+        drop(writer);
+        assert_eq!(captured, "already-buffered-line\n");
     }
 }

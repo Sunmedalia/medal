@@ -1,9 +1,11 @@
-//! 沙箱环境变量脱敏、敏感凭据路径拒读与开发缓存目录探测（100% 安全 Rust，零 `unsafe`）。
+//! 沙箱环境变量脱敏、敏感凭据路径拒读、Git Worktree 解析与开发缓存目录探测（100% 安全 Rust，零 `unsafe`）。
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
-/// 默认在沙箱子进程中清洗的常见密钥/凭据环境变量名。
+/// 默认在沙箱子进程中清洗的常见密钥/凭据/代理套接字环境变量名。
 pub const DEFAULT_SCRUBBED_ENV_VARS: &[&str] = &[
     // LLM 提供商与本工具密钥
     "ANTHROPIC_API_KEY",
@@ -25,7 +27,7 @@ pub const DEFAULT_SCRUBBED_ENV_VARS: &[&str] = &[
     "CEREBRAS_API_KEY",
     "AZURE_OPENAI_API_KEY",
     "MEDAL_API_KEY",
-    // 云厂商、代码托管与包仓库凭据
+    // 云厂商、代码托管、数据库与包仓库凭据
     "AWS_ACCESS_KEY_ID",
     "AWS_SECRET_ACCESS_KEY",
     "AWS_SESSION_TOKEN",
@@ -39,13 +41,30 @@ pub const DEFAULT_SCRUBBED_ENV_VARS: &[&str] = &[
     "DOCKER_PASSWORD",
     "HUGGING_FACE_HUB_TOKEN",
     "HF_TOKEN",
+    "DATABASE_URL",
+    // 本机凭据代理套接字（防止沙箱子进程借 SSH/GPG agent 越权签名或登录）
+    "SSH_AUTH_SOCK",
+    "GPG_AGENT_INFO",
 ];
 
-/// 按后缀保守识别的敏感密钥变量尾缀（不误伤常规构建变量）。
-const DEFAULT_SCRUBBED_ENV_SUFFIXES: &[&str] = &["_API_KEY", "_SECRET_KEY", "_SECRET_ACCESS_KEY"];
+/// 按后缀保守识别的敏感密钥变量尾缀（覆盖 `*_TOKEN`、`*_PASSWORD`、`*_PRIVATE_KEY`、`CARGO_REGISTRIES_*_TOKEN` 等）。
+const DEFAULT_SCRUBBED_ENV_SUFFIXES: &[&str] = &[
+    "_API_KEY",
+    "_SECRET_KEY",
+    "_SECRET_ACCESS_KEY",
+    "_TOKEN",
+    "_PASSWORD",
+    "_PRIVATE_KEY",
+];
 
 /// 当 `allow_network == false` 时需要剥离的代理环境变量（防通过本机 Loopback 代理逃逸联网）。
-const PROXY_ENV_VARS: &[&str] = &["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"];
+const PROXY_ENV_VARS: &[&str] = &[
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "SOCKS_PROXY",
+];
 
 /// 默认拒绝沙箱子进程读取的宿主机 `$HOME` 相对敏感路径（目录或单文件）。
 const DEFAULT_HOME_DENIED_READ_RELPATHS: &[&str] = &[
@@ -56,19 +75,41 @@ const DEFAULT_HOME_DENIED_READ_RELPATHS: &[&str] = &[
     ".docker/config.json",
     ".netrc",
     ".medal/auth.json",
+    ".medal/sessions",
+    ".medal/logs",
     ".config/gh/hosts.yml",
+    ".config/gcloud",
+    ".azure",
+    ".git-credentials",
+    ".pgpass",
+    ".zsh_history",
+    ".bash_history",
+    ".claude",
+    ".codex",
+    "Library/Keychains",
     ".npmrc",
     ".pypirc",
     ".cargo/credentials",
     ".cargo/credentials.toml",
 ];
 
+/// 解析工作区 `.git` 文件（Git worktree / submodule）后的目标路径信息。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GitWorktreeInfo {
+    /// 工作区根下的 `.git` 文件路径。
+    pub(crate) dot_git_file: PathBuf,
+    /// `gitdir:` 指向的规范化目录路径。
+    pub(crate) gitdir: PathBuf,
+    /// 若 `gitdir/commondir` 存在，解析后的公共 Git 目录路径（存放共享 `hooks`/`config`）。
+    pub(crate) commondir: Option<PathBuf>,
+}
+
 /// 控制沙箱子进程环境变量脱敏行为的策略配置。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SandboxEnvPolicy {
     /// 是否默认移除常见密钥环境变量（默认 `true`）。
     pub scrub_secrets: bool,
-    /// 显式保留透传给子进程的环境变量名白名单（优先级高于脱敏规则）。
+    /// 显式保留透传给子进程的环境变量名白名单（优先级高于脱敏规则，但不绕过无网模式下的代理剥离）。
     pub pass_through: Vec<String>,
     /// 额外要求移除的环境变量名（如当前会话自定义网关使用的 `api_key_env`）。
     pub extra_scrub: Vec<String>,
@@ -106,7 +147,13 @@ pub fn should_scrub_env_var(
 }
 
 /// 同 [`should_scrub_env_var`]，并在 `allow_network == false` 时额外移除代理环境变量，
-/// 防止本机 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` 结合 Loopback 放行绕过无网沙箱。
+/// 防止本机 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`SOCKS_PROXY` 结合 Loopback 放行绕过无网沙箱。
+///
+/// 优先级顺序：
+/// 1. 单次命令显式注入的 `explicit_env` 优先放行；
+/// 2. 无网模式（`allow_network == false`）下的代理变量强制剥离（不可被全局 `pass_through` 绕过）；
+/// 3. 全局 `policy.pass_through` 白名单；
+/// 4. `policy.extra_scrub` 与默认密钥/后缀脱敏规则。
 pub fn should_scrub_env_var_for_network(
     key: &str,
     policy: &SandboxEnvPolicy,
@@ -116,12 +163,12 @@ pub fn should_scrub_env_var_for_network(
     if explicit_env.contains_key(key) {
         return false;
     }
-    if policy.pass_through.iter().any(|allowed| allowed == key) {
-        return false;
-    }
     let upper = key.to_ascii_uppercase();
     if !allow_network && PROXY_ENV_VARS.contains(&upper.as_str()) {
         return true;
+    }
+    if policy.pass_through.iter().any(|allowed| allowed == key) {
+        return false;
     }
     // 即使关闭 `scrub_secrets`，仍严格尊重用户/会话显式传入的 `extra_scrub`（如当前活跃的 `api_key_env`）
     if policy
@@ -220,6 +267,45 @@ pub fn collect_current_scrubbed_env_keys_for_network(
     removed.into_iter().collect()
 }
 
+/// 纯函数：基于给定的宿主环境键值集合构造脱敏后的子进程环境表（供 `Command::env_clear().envs(...)` 使用，
+/// 避免把敏感环境值拼进 `bwrap --setenv` CLI 参数而泄露到 `/proc/<pid>/cmdline`）。
+pub(crate) fn build_scrubbed_env_from_iter(
+    inherited: impl IntoIterator<Item = (OsString, OsString)>,
+    policy: &SandboxEnvPolicy,
+    explicit_env: &BTreeMap<String, String>,
+    allow_network: bool,
+) -> Vec<(OsString, OsString)> {
+    let mut out = Vec::new();
+    for (k, v) in inherited {
+        if let Some(key_str) = k.to_str() {
+            if explicit_env.contains_key(key_str) {
+                continue;
+            }
+            if should_scrub_env_var_for_network(key_str, policy, explicit_env, allow_network) {
+                continue;
+            }
+        }
+        out.push((k, v));
+    }
+    for (k, v) in explicit_env {
+        out.push((OsString::from(k), OsString::from(v)));
+    }
+    out
+}
+
+/// 清空 `cmd` 继承环境并仅注入经脱敏后的宿主环境与 `explicit_env`。
+pub(crate) fn apply_scrubbed_env_clear_for_network(
+    cmd: &mut tokio::process::Command,
+    policy: &SandboxEnvPolicy,
+    explicit_env: &BTreeMap<String, String>,
+    allow_network: bool,
+) {
+    let scrubbed =
+        build_scrubbed_env_from_iter(std::env::vars_os(), policy, explicit_env, allow_network);
+    cmd.env_clear();
+    cmd.envs(scrubbed);
+}
+
 /// 将 [`SandboxEnvPolicy`] 应用到即将启动的子进程 [`tokio::process::Command`]，
 /// 先移除敏感继承变量，再应用 `explicit_env`。
 pub fn apply_env_policy(
@@ -261,6 +347,63 @@ pub fn protected_git_subpaths(allow_git_write: bool) -> Vec<PathBuf> {
     }
 }
 
+/// 若工作区根下的 `.git` 是一个普通文件（Git worktree / submodule），解析其 `gitdir:`
+/// 及关联的 `commondir`，供 Linux `bwrap` 与 macOS Seatbelt 同步保护指向的真实 Git 目录。
+pub(crate) fn resolve_git_worktree_info(workspace_root: &Path) -> Option<GitWorktreeInfo> {
+    let dot_git = workspace_root.join(".git");
+    let meta = std::fs::symlink_metadata(&dot_git).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(&dot_git).ok()?;
+    let mut raw = String::new();
+    let _ = file.take(8192).read_to_string(&mut raw).ok()?;
+    let gitdir_line = raw
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("gitdir:"))?;
+    let raw_gitdir = PathBuf::from(gitdir_line.trim());
+    if raw_gitdir.as_os_str().is_empty() {
+        return None;
+    }
+    let joined_gitdir = if raw_gitdir.is_absolute() {
+        raw_gitdir
+    } else {
+        workspace_root.join(raw_gitdir)
+    };
+    let gitdir = canonicalize_or_parent(&joined_gitdir);
+
+    let commondir = resolve_git_commondir(&gitdir);
+
+    Some(GitWorktreeInfo {
+        dot_git_file: canonicalize_or_parent(&dot_git),
+        gitdir,
+        commondir,
+    })
+}
+
+fn resolve_git_commondir(gitdir: &Path) -> Option<PathBuf> {
+    let common_file = gitdir.join("commondir");
+    let meta = std::fs::symlink_metadata(&common_file).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(&common_file).ok()?;
+    let mut raw = String::new();
+    let _ = file.take(4096).read_to_string(&mut raw).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let raw_common = PathBuf::from(trimmed);
+    let joined = if raw_common.is_absolute() {
+        raw_common
+    } else {
+        gitdir.join(raw_common)
+    };
+    let resolved = canonicalize_or_parent(&joined);
+    (resolved != gitdir).then_some(resolved)
+}
+
 /// 收集默认应拒绝沙箱子进程读取的宿主机敏感凭据路径（含环境变量重定向的凭据位置），
 /// 并自动排除与工作区重叠的条目。
 pub fn default_denied_read_paths(workspace_root: &Path) -> Vec<PathBuf> {
@@ -277,12 +420,17 @@ pub fn default_denied_read_paths(workspace_root: &Path) -> Vec<PathBuf> {
     }
     if let Some(xdg_cfg) = env_abs_path("XDG_CONFIG_HOME") {
         env_candidates.push(xdg_cfg.join("gh").join("hosts.yml"));
+        env_candidates.push(xdg_cfg.join("gcloud"));
     }
     for single_var in [
         "AWS_SHARED_CREDENTIALS_FILE",
         "AWS_CONFIG_FILE",
         "GNUPGHOME",
         "NPM_CONFIG_USERCONFIG",
+        "CLOUDSDK_CONFIG",
+        "AZURE_CONFIG_DIR",
+        "PGPASSFILE",
+        "HISTFILE",
     ] {
         if let Some(p) = env_abs_path(single_var) {
             env_candidates.push(p);
@@ -505,6 +653,12 @@ mod tests {
                 "STRIPE_SECRET_KEY",
                 "MY_GATEWAY_CRED",
                 "CARGO_TARGET_DIR",
+                "SSH_AUTH_SOCK",
+                "GPG_AGENT_INFO",
+                "DATABASE_URL",
+                "CARGO_REGISTRIES_INTERNAL_TOKEN",
+                "DB_PASSWORD",
+                "RSA_PRIVATE_KEY",
             ],
             &policy,
             &explicit,
@@ -513,19 +667,75 @@ mod tests {
             removed,
             vec![
                 "ANTHROPIC_API_KEY".to_owned(),
+                "CARGO_REGISTRIES_INTERNAL_TOKEN".to_owned(),
                 "CUSTOM_PROVIDER_API_KEY".to_owned(),
+                "DATABASE_URL".to_owned(),
+                "DB_PASSWORD".to_owned(),
+                "GPG_AGENT_INFO".to_owned(),
                 "MY_GATEWAY_CRED".to_owned(),
+                "RSA_PRIVATE_KEY".to_owned(),
+                "SSH_AUTH_SOCK".to_owned(),
                 "STRIPE_SECRET_KEY".to_owned(),
             ]
         );
 
         let disabled = SandboxEnvPolicy::disabled();
         let none_removed = collect_scrubbed_env_keys_from_iter(
-            ["ANTHROPIC_API_KEY", "AWS_SECRET_ACCESS_KEY"],
+            [
+                "ANTHROPIC_API_KEY",
+                "AWS_SECRET_ACCESS_KEY",
+                "SSH_AUTH_SOCK",
+            ],
             &disabled,
             &BTreeMap::new(),
         );
         assert_eq!(none_removed, [] as [String; 0]);
+    }
+
+    #[test]
+    fn offline_proxy_scrubbing_cannot_be_bypassed_by_pass_through() {
+        let policy = SandboxEnvPolicy {
+            scrub_secrets: true,
+            pass_through: vec![
+                "HTTP_PROXY".to_owned(),
+                "SOCKS_PROXY".to_owned(),
+                "ALL_PROXY".to_owned(),
+                "GITHUB_TOKEN".to_owned(),
+            ],
+            extra_scrub: Vec::new(),
+        };
+        let removed_offline = collect_scrubbed_env_keys_from_iter_for_network(
+            [
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "SOCKS_PROXY",
+                "ALL_PROXY",
+                "GITHUB_TOKEN",
+                "PATH",
+            ],
+            &policy,
+            &BTreeMap::new(),
+            false,
+        );
+        assert_eq!(
+            removed_offline,
+            vec![
+                "ALL_PROXY".to_owned(),
+                "HTTPS_PROXY".to_owned(),
+                "HTTP_PROXY".to_owned(),
+                "SOCKS_PROXY".to_owned(),
+            ]
+        );
+
+        // 显式单次命令注入仍可显式覆写
+        let mut explicit = BTreeMap::new();
+        explicit.insert("HTTP_PROXY".to_owned(), "http://127.0.0.1:8080".to_owned());
+        assert!(!should_scrub_env_var_for_network(
+            "HTTP_PROXY",
+            &policy,
+            &explicit,
+            false
+        ));
     }
 
     #[test]
@@ -538,10 +748,28 @@ mod tests {
 
         let denied = default_denied_read_paths_for_home(&home, &ws);
         let canon_home = std::fs::canonicalize(&home).unwrap();
-        assert!(denied.contains(&canon_home.join(".ssh")));
-        assert!(denied.contains(&canon_home.join(".aws")));
-        assert!(denied.contains(&canon_home.join(".medal/auth.json")));
-        assert!(denied.contains(&canon_home.join(".cargo/credentials.toml")));
+        for expected in [
+            ".ssh",
+            ".aws",
+            ".medal/auth.json",
+            ".medal/sessions",
+            ".medal/logs",
+            "Library/Keychains",
+            ".config/gcloud",
+            ".azure",
+            ".git-credentials",
+            ".pgpass",
+            ".zsh_history",
+            ".bash_history",
+            ".claude",
+            ".codex",
+            ".cargo/credentials.toml",
+        ] {
+            assert!(
+                denied.contains(&canon_home.join(expected)),
+                "missing denied read path: {expected}"
+            );
+        }
 
         // 若工作区恰好就是 HOME（常见隔离测试场景），不得阻断工作区内部路径
         let overlap = default_denied_read_paths_for_home(&home, &home);
@@ -558,6 +786,61 @@ mod tests {
                 PathBuf::from(".git/config"),
                 PathBuf::from(".git/config.worktree"),
                 PathBuf::from(".git/info/attributes"),
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_git_worktree_info_parses_gitdir_and_commondir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main_git = tmp.path().join("main_repo/.git");
+        let wt_gitdir = main_git.join("worktrees/feat");
+        let wt_ws = tmp.path().join("wt_feat");
+        std::fs::create_dir_all(&wt_gitdir).unwrap();
+        std::fs::create_dir_all(&wt_ws).unwrap();
+        std::fs::write(wt_gitdir.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            wt_ws.join(".git"),
+            format!("gitdir: {}\n", wt_gitdir.display()),
+        )
+        .unwrap();
+
+        let info = resolve_git_worktree_info(&wt_ws).unwrap();
+        assert_eq!(
+            info.dot_git_file,
+            std::fs::canonicalize(wt_ws.join(".git")).unwrap()
+        );
+        assert_eq!(info.gitdir, std::fs::canonicalize(&wt_gitdir).unwrap());
+        assert_eq!(
+            info.commondir,
+            Some(std::fs::canonicalize(&main_git).unwrap())
+        );
+    }
+
+    #[test]
+    fn build_scrubbed_env_removes_secrets_and_merges_explicit_env() {
+        let inherited = vec![
+            (OsString::from("PATH"), OsString::from("/usr/bin")),
+            (
+                OsString::from("ANTHROPIC_API_KEY"),
+                OsString::from("sk-secret"),
+            ),
+            (
+                OsString::from("SOCKS_PROXY"),
+                OsString::from("socks5://127.0.0.1:1080"),
+            ),
+            (OsString::from("MY_TOKEN"), OsString::from("tok-123")),
+        ];
+        let mut explicit = BTreeMap::new();
+        explicit.insert("EXPLICIT".to_owned(), "val".to_owned());
+
+        let result =
+            build_scrubbed_env_from_iter(inherited, &SandboxEnvPolicy::default(), &explicit, false);
+        assert_eq!(
+            result,
+            vec![
+                (OsString::from("PATH"), OsString::from("/usr/bin")),
+                (OsString::from("EXPLICIT"), OsString::from("val")),
             ]
         );
     }
@@ -600,7 +883,14 @@ mod tests {
 
         // allow_network = false 时自动剥离代理环境变量，allow_network = true 时保留
         let stripped_no_net = collect_scrubbed_env_keys_from_iter_for_network(
-            ["HTTP_PROXY", "https_proxy", "ALL_PROXY", "NO_PROXY", "PATH"],
+            [
+                "HTTP_PROXY",
+                "https_proxy",
+                "ALL_PROXY",
+                "SOCKS_PROXY",
+                "NO_PROXY",
+                "PATH",
+            ],
             &SandboxEnvPolicy::default(),
             &BTreeMap::new(),
             false,
@@ -611,11 +901,12 @@ mod tests {
                 "ALL_PROXY".to_owned(),
                 "HTTP_PROXY".to_owned(),
                 "NO_PROXY".to_owned(),
+                "SOCKS_PROXY".to_owned(),
                 "https_proxy".to_owned(),
             ]
         );
         let kept_with_net = collect_scrubbed_env_keys_from_iter_for_network(
-            ["HTTP_PROXY", "https_proxy", "PATH"],
+            ["HTTP_PROXY", "https_proxy", "SOCKS_PROXY", "PATH"],
             &SandboxEnvPolicy::default(),
             &BTreeMap::new(),
             true,

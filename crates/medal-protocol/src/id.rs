@@ -96,7 +96,7 @@ define_uuid_id!(
 
 /// 由 LLM 厂商分配的不透明工具调用关联 ID（如 `toolu_...` 或 `call_...`）。
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
+#[serde(try_from = "String", into = "String")]
 pub struct ToolCallId(String);
 
 impl ToolCallId {
@@ -116,6 +116,20 @@ impl ToolCallId {
     /// 借用底层字符串切片。
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+impl TryFrom<String> for ToolCallId {
+    type Error = IdParseError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<ToolCallId> for String {
+    fn from(value: ToolCallId) -> Self {
+        value.0
     }
 }
 
@@ -163,8 +177,14 @@ mod tests {
     #[test]
     fn tool_call_id_rejects_blank_values() {
         assert!(ToolCallId::new("   ").is_err());
+        assert!(serde_json::from_str::<ToolCallId>("\"\"").is_err());
+        assert!(serde_json::from_str::<ToolCallId>("\"   \"").is_err());
         let id = ToolCallId::new("toolu_01ABC").unwrap();
         assert_eq!(id.as_str(), "toolu_01ABC");
         assert_eq!(id.to_string(), "toolu_01ABC");
+        let encoded = serde_json::to_string(&id).unwrap();
+        assert_eq!(encoded, "\"toolu_01ABC\"");
+        let decoded: ToolCallId = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, id);
     }
 }

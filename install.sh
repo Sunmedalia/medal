@@ -171,15 +171,21 @@ need_cmd awk
 
 OS="$(uname -s)"
 ARCH="$(uname -m)"
+BWRAP_TARGET=""
 case "${OS}:${ARCH}" in
   Darwin:arm64|Darwin:aarch64)
     TARGET="aarch64-apple-darwin"
     ;;
   Linux:x86_64|Linux:amd64)
     TARGET="x86_64-unknown-linux-gnu"
+    BWRAP_TARGET="x86_64-unknown-linux-musl"
+    ;;
+  Linux:aarch64|Linux:arm64)
+    TARGET="aarch64-unknown-linux-gnu"
+    BWRAP_TARGET="aarch64-unknown-linux-musl"
     ;;
   *)
-    printf 'error: unsupported platform %s/%s (prebuilt binaries target Linux x86_64 and macOS ARM64)\n' "$OS" "$ARCH" >&2
+    printf 'error: unsupported platform %s/%s (prebuilt binaries target Linux x86_64, Linux ARM64, and macOS ARM64)\n' "$OS" "$ARCH" >&2
     printf 'You can build from source instead:\n  cargo install --git https://github.com/%s medal-cli\n' "$REPO" >&2
     exit 1
     ;;
@@ -241,7 +247,7 @@ if [ "$OS" = "Darwin" ]; then
     printf '\nwarning: /usr/bin/sandbox-exec was not found; pass --no-sandbox only for trusted workspaces.\n' >&2
   fi
 elif [ "$OS" = "Linux" ] && [ "$WANT_SANDBOX" = "1" ]; then
-  BWRAP_ASSET="medal-bwrap-${TAG}-x86_64-unknown-linux-musl"
+  BWRAP_ASSET="medal-bwrap-${TAG}-${BWRAP_TARGET}"
   if has_checksum_entry "${TMP_DIR}/SHA256SUMS.txt" "$BWRAP_ASSET"; then
     printf '==> Installing Linux sandbox %s (%s)\n' "$TAG" "$BWRAP_ASSET"
     download_file "${BASE_URL}/${BWRAP_ASSET}" "${TMP_DIR}/${BWRAP_ASSET}"

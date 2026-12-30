@@ -101,9 +101,9 @@ impl ProbeResult {
     }
 }
 
-/// 裸网关地址默认使用 /v1。保留显式版本、代理前缀和 DeepSeek 原生根路径。
+/// 裸网关地址默认使用 /v1。保留显式版本、代理前缀、query 参数和 DeepSeek 原生根路径。
 pub(crate) fn endpoint(base: &str, resource: &str) -> Result<Url, ProviderError> {
-    let mut url = Url::parse(base).map_err(|err| ProviderError::InvalidRequest {
+    let mut url = Url::parse(base.trim()).map_err(|err| ProviderError::InvalidRequest {
         message: format!("invalid gateway URL: {err}"),
     })?;
     let path = url.path().trim_end_matches('/');
@@ -113,6 +113,21 @@ pub(crate) fn endpoint(base: &str, resource: &str) -> Result<Url, ProviderError>
         path
     };
     url.set_path(&format!("{prefix}/{resource}"));
+    Ok(url)
+}
+
+/// 构造 Anthropic 端点 URL（`/v1/<resource>`），去重已有 `/v1` 并完整保留 `?query` 参数。
+pub(crate) fn anthropic_endpoint(base: &str, resource: &str) -> Result<Url, ProviderError> {
+    let mut url = Url::parse(base.trim()).map_err(|err| ProviderError::InvalidRequest {
+        message: format!("invalid Anthropic base URL: {err}"),
+    })?;
+    let path = url.path().trim_end_matches('/');
+    let full_path = if path.ends_with("/v1") {
+        format!("{path}/{resource}")
+    } else {
+        format!("{path}/v1/{resource}")
+    };
+    url.set_path(&full_path);
     Ok(url)
 }
 
@@ -177,17 +192,7 @@ fn apply_gateway_model_fields(seed: &CatalogModelEntry, model: &Value) -> Catalo
 }
 
 fn anthropic_models_url(base: &str) -> Result<Url, ProviderError> {
-    let mut url = Url::parse(base).map_err(|err| ProviderError::InvalidRequest {
-        message: format!("invalid Anthropic base URL: {err}"),
-    })?;
-    let path = url.path().trim_end_matches('/');
-    let full_path = if path.ends_with("/v1") {
-        format!("{path}/models")
-    } else {
-        format!("{path}/v1/models")
-    };
-    url.set_path(&full_path);
-    Ok(url)
+    anthropic_endpoint(base, "models")
 }
 
 async fn read_bounded_json(mut resp: reqwest::Response) -> Result<Value, String> {
@@ -489,7 +494,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn gateway_paths_preserve_custom_prefixes_and_native_deepseek() {
+    fn gateway_paths_preserve_custom_prefixes_query_params_and_native_deepseek() {
         for (base, expected) in [
             ("http://localhost:3425/", "/v1/responses"),
             ("http://localhost:3425/v1", "/v1/responses"),
@@ -498,6 +503,26 @@ mod tests {
         ] {
             assert_eq!(endpoint(base, "responses").unwrap().path(), expected);
         }
+
+        let with_query = endpoint(
+            "https://azure.example.com/openai/deployments/gpt5?api-version=2025-04-01",
+            "chat/completions",
+        )
+        .unwrap();
+        assert_eq!(
+            with_query.as_str(),
+            "https://azure.example.com/openai/deployments/gpt5/chat/completions?api-version=2025-04-01"
+        );
+
+        let ant_query = anthropic_endpoint(
+            "https://proxy.corp.internal/anthropic?tenant=acme&v=2",
+            "messages",
+        )
+        .unwrap();
+        assert_eq!(
+            ant_query.as_str(),
+            "https://proxy.corp.internal/anthropic/v1/messages?tenant=acme&v=2"
+        );
     }
 
     #[test]

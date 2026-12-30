@@ -73,6 +73,45 @@ fn restore_terminal_best_effort() {
     }
 }
 
+/// 根据终端键盘协议探测结果与宿主终端类型协商最安全的渐进式键盘增强标志。
+///
+/// - 在支持 Kitty 协议的原生终端（Kitty / `WezTerm` / Ghostty / iTerm2 / Warp）下启用
+///   `DISAMBIGUATE_ESCAPE_CODES | REPORT_ALTERNATE_KEYS` 以精准识别 `Shift+Enter` 与组合键；
+/// - 在 `tmux` 下仅请求保守的 `DISAMBIGUATE_ESCAPE_CODES`，避免 `REPORT_ALTERNATE_KEYS` 引发兼容性噪声；
+/// - 不支持时返回 `None` 安全降级（仍支持 `Alt+Enter` / `Ctrl+J`）。
+pub fn recommended_keyboard_enhancement_flags(
+    supports_kitty: bool,
+    term_program: Option<&str>,
+    in_tmux: bool,
+) -> Option<KeyboardEnhancementFlags> {
+    if supports_kitty {
+        return if in_tmux {
+            Some(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        } else {
+            Some(
+                KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                    | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS,
+            )
+        };
+    }
+    if !in_tmux
+        && matches!(
+            term_program,
+            Some("WezTerm" | "ghostty" | "kitty" | "WarpTerminal" | "iTerm.app")
+        )
+    {
+        return Some(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES);
+    }
+    None
+}
+
+fn negotiated_keyboard_enhancement_flags() -> Option<KeyboardEnhancementFlags> {
+    let supports_kitty = supports_keyboard_enhancement().unwrap_or(false);
+    let term_program = std::env::var("TERM_PROGRAM").ok();
+    let in_tmux = std::env::var_os("TMUX").is_some_and(|v| !v.is_empty());
+    recommended_keyboard_enhancement_flags(supports_kitty, term_program.as_deref(), in_tmux)
+}
+
 /// RAII 终端保护器：启用 Raw Mode、Bracketed Paste 与可选 Kitty 键盘增强，并在退出或 Panic 时自动还原。
 #[derive(Debug)]
 pub struct TerminalGuard {
@@ -89,12 +128,8 @@ impl TerminalGuard {
 
         let mut stdout = io::stdout();
         queue!(stdout, EnableBracketedPaste)?;
-        if supports_keyboard_enhancement().unwrap_or(false)
-            && queue!(
-                stdout,
-                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-            )
-            .is_ok()
+        if let Some(flags) = negotiated_keyboard_enhancement_flags()
+            && queue!(stdout, PushKeyboardEnhancementFlags(flags)).is_ok()
         {
             KEYBOARD_ENHANCED.store(true, Ordering::SeqCst);
         }
@@ -333,12 +368,8 @@ impl<W: Write> TerminalSurface for CrosstermSurface<W> {
         enable_raw_mode()?;
         RAW_MODE_ACTIVE.store(true, Ordering::SeqCst);
         queue!(self.out, EnableBracketedPaste)?;
-        if supports_keyboard_enhancement().unwrap_or(false)
-            && queue!(
-                self.out,
-                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-            )
-            .is_ok()
+        if let Some(flags) = negotiated_keyboard_enhancement_flags()
+            && queue!(self.out, PushKeyboardEnhancementFlags(flags)).is_ok()
         {
             KEYBOARD_ENHANCED.store(true, Ordering::SeqCst);
         }
@@ -536,6 +567,7 @@ pub struct InlineTerminal<S: TerminalSurface> {
     surface: S,
     viewport_area: Rect,
     screen_size: Size,
+    last_cursor_offset_y: u16,
     previous_buf: Buffer,
     current_buf: Buffer,
     dirty_all: bool,
@@ -568,6 +600,7 @@ impl<S: TerminalSurface> InlineTerminal<S> {
             surface,
             viewport_area: Rect::new(0, start_y, size.width, 0),
             screen_size: size,
+            last_cursor_offset_y: 0,
             previous_buf: Buffer::empty(Rect::ZERO),
             current_buf: Buffer::empty(Rect::ZERO),
             dirty_all: true,
@@ -588,19 +621,29 @@ impl<S: TerminalSurface> InlineTerminal<S> {
         self.screen_size
     }
 
-    /// 主动向终端查询并更新缓存的窗口尺寸，并在尺寸变化时同步收敛 Inline 视口边界。
+    /// 主动向终端查询并更新缓存的窗口尺寸；尺寸变化时在 Inline 模式下重新探测光标位置以抵消终端 reflow 错位。
     pub fn refresh_size(&mut self) -> Result<Size, TuiError> {
         let size = self.surface.size()?;
         if size != self.screen_size {
-            self.screen_size = size;
-            self.viewport_area.y = self
-                .viewport_area
-                .y
-                .min(self.screen_size.height.saturating_sub(1));
-            self.viewport_area.width = self.screen_size.width;
-            self.dirty_all = true;
+            self.reanchor_on_resize(size);
         }
         Ok(size)
+    }
+
+    fn reanchor_on_resize(&mut self, new_size: Size) {
+        self.screen_size = new_size;
+        let max_y = new_size.height.saturating_sub(1);
+        if self.alt_screen {
+            self.viewport_area.y = self.viewport_area.y.min(max_y);
+        } else {
+            let reanchored_y = self.surface.cursor_position().ok().map_or_else(
+                || self.viewport_area.y.min(max_y),
+                |pos| pos.y.saturating_sub(self.last_cursor_offset_y).min(max_y),
+            );
+            self.viewport_area.y = reanchored_y;
+        }
+        self.viewport_area.width = new_size.width;
+        self.dirty_all = true;
     }
 
     /// 返回当前底部动态视口的屏幕几何区域。
@@ -663,14 +706,8 @@ impl<S: TerminalSurface> InlineTerminal<S> {
                 self.dirty_all = true;
             }
         } else {
-            self.screen_size = new_size;
-            self.viewport_area.y = self
-                .viewport_area
-                .y
-                .min(self.screen_size.height.saturating_sub(1));
-            self.viewport_area.width = self.screen_size.width;
+            self.reanchor_on_resize(new_size);
             self.surface.clear_from(0, self.viewport_area.y)?;
-            self.dirty_all = true;
         }
 
         if !scrollback_lines.is_empty() {
@@ -709,6 +746,8 @@ impl<S: TerminalSurface> InlineTerminal<S> {
             .draw_cells(diff_cells.into_iter().map(|(x, y, c)| (x, y + offset_y, c)))?;
         std::mem::swap(&mut self.previous_buf, &mut self.current_buf);
 
+        self.last_cursor_offset_y =
+            relative_cursor.map_or(0, |(_, cy)| cy.min(target_h.saturating_sub(1)));
         let abs_cursor = relative_cursor.map(|(cx, cy)| {
             Position::new(
                 cx.min(self.screen_size.width.saturating_sub(1)),
@@ -727,9 +766,35 @@ impl<S: TerminalSurface> InlineTerminal<S> {
         if needed_bottom > bottom_limit {
             let overflow = needed_bottom.saturating_sub(bottom_limit);
             let bottom_y = bottom_limit.saturating_sub(1);
+            let old_y = self.viewport_area.y;
             self.surface.scroll_up_at_bottom(bottom_y, overflow)?;
-            self.viewport_area.y = self.viewport_area.y.saturating_sub(overflow);
-            self.dirty_all = true;
+            self.viewport_area.y = old_y.saturating_sub(overflow);
+            if !self.dirty_all
+                && old_y >= overflow
+                && old_h > 0
+                && self.previous_buf.area.width == self.screen_size.width
+            {
+                // 视口顶部行已随终端上滚平移至新位置，仅需清理底部新增行并扩展 previous_buf，避免整屏重绘
+                let keep_h = old_h.min(target_h).min(self.previous_buf.area.height);
+                if target_h > keep_h {
+                    self.surface
+                        .clear_from(0, self.viewport_area.y.saturating_add(keep_h))?;
+                }
+                let resized_area = Rect::new(0, 0, self.screen_size.width, target_h);
+                let mut resized = Buffer::empty(resized_area);
+                for y in 0..keep_h {
+                    for x in 0..self.screen_size.width {
+                        if let Some(src) = self.previous_buf.cell((x, y))
+                            && let Some(dst) = resized.cell_mut((x, y))
+                        {
+                            *dst = src.clone();
+                        }
+                    }
+                }
+                self.previous_buf = resized;
+            } else {
+                self.dirty_all = true;
+            }
         } else if target_h < old_h {
             self.surface
                 .clear_from(0, self.viewport_area.y.saturating_add(target_h))?;
@@ -1176,7 +1241,7 @@ mod tests {
     }
 
     #[test]
-    fn refresh_size_clamps_inline_viewport_on_shrink() {
+    fn refresh_size_clamps_inline_viewport_on_shrink_and_reprobes_reflow() {
         let mut surface = TestSurface::new(80, 24);
         surface.cursor_pos = Position::new(0, 20);
         let mut term = InlineTerminal::new(surface).unwrap();
@@ -1188,9 +1253,42 @@ mod tests {
         assert!(term.viewport_area().y < 10);
         term.sync_inline_frame(&[], 4, |area, buf| {
             Paragraph::new("ok").render(area, buf);
-            None
+            Some((2, 2))
         })
         .unwrap();
         assert!(term.viewport_area().y + term.viewport_area().height <= 10);
+
+        // 模拟终端变宽引发内容 reflow，光标上移至 y = 5（相对偏移为 2）-> 视口应重锚至 y = 3
+        term.surface.resize(120, 24);
+        term.surface.cursor_pos = Position::new(2, 5);
+        term.refresh_size().unwrap();
+        assert_eq!(term.viewport_area().y, 3);
+    }
+
+    #[test]
+    fn negotiates_keyboard_enhancement_flags_safely_across_terminals() {
+        assert_eq!(
+            recommended_keyboard_enhancement_flags(true, Some("kitty"), false),
+            Some(
+                KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                    | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
+            )
+        );
+        assert_eq!(
+            recommended_keyboard_enhancement_flags(true, Some("iTerm.app"), true),
+            Some(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        );
+        assert_eq!(
+            recommended_keyboard_enhancement_flags(false, Some("WarpTerminal"), false),
+            Some(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        );
+        assert_eq!(
+            recommended_keyboard_enhancement_flags(false, Some("Apple_Terminal"), false),
+            None
+        );
+        assert_eq!(
+            recommended_keyboard_enhancement_flags(false, Some("iTerm.app"), true),
+            None
+        );
     }
 }

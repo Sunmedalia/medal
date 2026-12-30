@@ -243,6 +243,8 @@ impl SubagentSpawner {
         child_projection.model_override = None;
         child_projection.system_prompt_override = None;
         child_projection.system_prompt_suffix = None;
+        child_projection.trailing_user_reminder = None;
+        child_projection.usage_anchor_after = None;
         child_projection.cache_key = None;
         if let Some(thinking) = spec.thinking_override {
             child_projection.thinking = thinking;
@@ -286,9 +288,8 @@ async fn drive_child_events(
     child_cancel: &CancellationToken,
     progress: &ProgressSender,
 ) -> Result<SubagentResult, CoreError> {
-    let mut all_text = String::new();
+    let mut prior_steps: Vec<String> = Vec::new();
     let mut step_text = String::new();
-    let mut need_step_separator = false;
     let mut last_error: Option<String> = None;
 
     loop {
@@ -306,20 +307,14 @@ async fn drive_child_events(
             maybe_evt = event_rx.recv() => {
                 match maybe_evt {
                     Some(AgentEvent::ModelTextDelta { delta, .. }) => {
-                        if need_step_separator {
-                            if !all_text.is_empty() && !all_text.ends_with('\n') && !delta.starts_with('\n') {
-                                all_text.push('\n');
-                            }
-                            need_step_separator = false;
-                        }
                         step_text.push_str(&delta);
-                        all_text.push_str(&delta);
                     }
                     Some(AgentEvent::ToolStarted { tool_name, .. }) => {
-                        step_text.clear();
-                        if !all_text.is_empty() {
-                            need_step_separator = true;
+                        let trimmed = step_text.trim();
+                        if !trimmed.is_empty() {
+                            prior_steps.push(trimmed.to_owned());
                         }
+                        step_text.clear();
                         progress.emit(format!("[subagent] running {tool_name}"));
                     }
                     Some(AgentEvent::ToolFinished { tool_name, is_error, .. }) => {
@@ -339,11 +334,7 @@ async fn drive_child_events(
                                 message: detail,
                             }));
                         }
-                        let final_text = if step_text.trim().is_empty() {
-                            all_text.trim().to_owned()
-                        } else {
-                            step_text.trim().to_owned()
-                        };
+                        let final_text = select_subagent_final_text(&prior_steps, &step_text);
                         return Ok(SubagentResult {
                             session_id: child_session_id,
                             final_text,
@@ -381,6 +372,30 @@ async fn drive_child_events(
     }
 }
 
+fn select_subagent_final_text(prior_steps: &[String], last_step: &str) -> String {
+    const SUBSTANTIVE_TEXT_CHARS: usize = 120;
+
+    let last = last_step.trim();
+    let prior = prior_steps.join("\n\n");
+    if last.is_empty() {
+        return prior;
+    }
+    if prior.is_empty() {
+        return last.to_owned();
+    }
+
+    let last_chars = last.chars().count();
+    let prior_chars = prior.chars().count();
+    let last_is_short_ack = last_chars < SUBSTANTIVE_TEXT_CHARS && prior_chars > last_chars;
+    let prior_is_substantive =
+        (prior_chars >= SUBSTANTIVE_TEXT_CHARS || prior.contains('\n')) && last_chars < prior_chars;
+    if last_is_short_ack || prior_is_substantive {
+        format!("{prior}\n\n{last}")
+    } else {
+        last.to_owned()
+    }
+}
+
 fn sanitize_subagent_error(raw: &str) -> String {
     let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut chars = collapsed.chars();
@@ -391,5 +406,31 @@ fn sanitize_subagent_error(raw: &str) -> String {
         "unknown failure".to_owned()
     } else {
         head
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_subagent_final_text_preserves_substantive_analysis_before_tiny_ack() {
+        let detailed = "Found 3 critical bugs:\n1. policy.rs consume_balanced_parens ignores nested quotes\n2. pipeline.rs hangs on leaked ProgressSender\n3. runtime.rs swallows triggering user message on overflow";
+        let combined = select_subagent_final_text(&[detailed.to_owned()], "Done.");
+        assert!(combined.contains("Found 3 critical bugs:"));
+        assert!(combined.contains("policy.rs consume_balanced_parens"));
+        assert!(combined.ends_with("Done."));
+
+        // 短过渡旁白 + 完整最终总结：仅保留最终总结
+        let final_report = "Complete audit report: checked all 12 files in crates/medal-core/src and verified all invariants hold with full test coverage across lexer, pipeline, compaction, and subagent.";
+        let only_final =
+            select_subagent_final_text(&["Let me check the files.".to_owned()], final_report);
+        assert_eq!(only_final, final_report);
+
+        // 末尾为空时回退前序文本
+        assert_eq!(
+            select_subagent_final_text(&["Analysis complete.".to_owned()], "   "),
+            "Analysis complete."
+        );
     }
 }

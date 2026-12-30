@@ -965,3 +965,742 @@ async fn background_shell_starts_polls_incrementally_and_stops_cleanly() -> Test
     assert_eq!(bg.active_count().await, 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn file_tracker_sha256_detects_same_mtime_same_len_and_persists_across_rebuilds() -> TestResult
+{
+    let dir = tempdir()?;
+    let root = std::fs::canonicalize(dir.path())?;
+    let sb: Arc<dyn ExecutionSandbox> = Arc::new(TestSandbox::new(&root)?);
+
+    let target = root.join("secret.txt");
+    std::fs::write(&target, "alpha-1111\n")?;
+    let orig_mtime = std::fs::metadata(&target)?.modified()?;
+
+    // 共享同一 Arc<FileReadTracker> 跨 CodingToolpack 重建保留快照
+    let shared_tracker = Arc::new(medal_tools::FileReadTracker::strict());
+    let mut reg1 = ToolRegistry::new();
+    let pack1 = CodingToolpack::new().with_shared_tracker(Arc::clone(&shared_tracker));
+    assert!(Arc::ptr_eq(&pack1.file_tracker(), &shared_tracker));
+    reg1.register_provider(&pack1).await?;
+
+    let read1 = reg1.get("read_file").ok_or("missing read_file")?;
+    let _ = read1
+        .execute(
+            make_ctx(&root, Arc::clone(&sb)),
+            json!({ "path": "secret.txt" }),
+        )
+        .await?;
+
+    // 模拟切换模型/热重载重建工具包，但复用同一个 shared_tracker
+    let mut reg2 = ToolRegistry::new();
+    let pack2 = CodingToolpack::new().with_shared_tracker(Arc::clone(&shared_tracker));
+    reg2.register_provider(&pack2).await?;
+    let edit2 = reg2.get("edit_file").ok_or("missing edit_file")?;
+
+    // 同长度、并手动回拨 mtime 到完全相同的值 -> SHA-256 必须检出外部篡改
+    std::fs::write(&target, "alpha-2222\n")?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&target)?
+        .set_modified(orig_mtime)?;
+
+    let stale_err = edit2
+        .execute(
+            make_ctx(&root, Arc::clone(&sb)),
+            json!({
+                "path": "secret.txt",
+                "old_text": "alpha-2222",
+                "new_text": "alpha-3333"
+            }),
+        )
+        .await
+        .err()
+        .ok_or("expected SHA-256 stale detection")?;
+    assert!(
+        stale_err.to_string().contains("changed on disk"),
+        "got: {stale_err}"
+    );
+
+    // 重新读取后允许编辑，编辑后 clear() 会清空快照使严格模式重新要求先读
+    let read2 = reg2.get("read_file").ok_or("missing read_file")?;
+    let _ = read2
+        .execute(
+            make_ctx(&root, Arc::clone(&sb)),
+            json!({ "path": "secret.txt" }),
+        )
+        .await?;
+    let ok = edit2
+        .execute(
+            make_ctx(&root, Arc::clone(&sb)),
+            json!({
+                "path": "secret.txt",
+                "old_text": "alpha-2222",
+                "new_text": "alpha-3333"
+            }),
+        )
+        .await?;
+    assert!(first_text(&ok).contains("applied 1 edit"));
+
+    shared_tracker.clear();
+    let unread_err = edit2
+        .execute(
+            make_ctx(&root, sb),
+            json!({
+                "path": "secret.txt",
+                "old_text": "alpha-3333",
+                "new_text": "alpha-4444"
+            }),
+        )
+        .await
+        .err()
+        .ok_or("expected unread error after clear")?;
+    assert!(unread_err.to_string().contains("has not been read"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn fs_read_bounds_tracker_ordering_default_lines_budget_and_early_stop() -> TestResult {
+    let dir = tempdir()?;
+    let root = std::fs::canonicalize(dir.path())?;
+    let sb: Arc<dyn ExecutionSandbox> = Arc::new(TestSandbox::new(&root)?);
+
+    let tracker = Arc::new(medal_tools::FileReadTracker::strict());
+    let mut reg = ToolRegistry::new();
+    let pack = CodingToolpack::new().with_shared_tracker(Arc::clone(&tracker));
+    reg.register_provider(&pack).await?;
+    let read_tool = reg.get("read_file").ok_or("missing read_file")?;
+    let edit_tool = reg.get("edit_file").ok_or("missing edit_file")?;
+
+    // 1. 越界 start_line 报错且绝不能记录进 FileReadTracker
+    std::fs::write(root.join("short.txt"), "line1\nline2\n")?;
+    let oob_err = read_tool
+        .execute(
+            make_ctx(&root, Arc::clone(&sb)),
+            json!({ "path": "short.txt", "start_line": 99 }),
+        )
+        .await
+        .err()
+        .ok_or("expected out-of-range error")?;
+    assert!(oob_err.to_string().contains("exceeds file length"));
+    assert!(tracker.is_empty());
+
+    let edit_err = edit_tool
+        .execute(
+            make_ctx(&root, Arc::clone(&sb)),
+            json!({ "path": "short.txt", "old_text": "line1", "new_text": "LINE1" }),
+        )
+        .await
+        .err()
+        .ok_or("expected strict unread error after failed read")?;
+    assert!(edit_err.to_string().contains("has not been read"));
+
+    // 2. 默认最多返回 250 行并给出 start_line=251 续读提示
+    let lines_400 = (1..=400)
+        .map(|i| format!("row-{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(root.join("lines400.txt"), format!("{lines_400}\n"))?;
+    let r250 = read_tool
+        .execute(
+            make_ctx(&root, Arc::clone(&sb)),
+            json!({ "path": "lines400.txt" }),
+        )
+        .await?;
+    let r250_txt = first_text(&r250);
+    assert!(r250_txt.contains("lines 1-250 of 400"), "got: {r250_txt}");
+    assert!(r250_txt.contains("start_line=251"));
+    assert!(!r250_txt.contains("row-251"));
+
+    // 3. 28 KiB 响应字节预算：单次正常读取不会撑爆 32 KiB spill 上限
+    let wide_line = "x".repeat(600);
+    let wide_content = (1..=100)
+        .map(|i| format!("{i:03}-{wide_line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(root.join("wide.txt"), format!("{wide_content}\n"))?;
+    let r_budget = read_tool
+        .execute(
+            make_ctx(&root, Arc::clone(&sb)),
+            json!({ "path": "wide.txt" }),
+        )
+        .await?;
+    let r_budget_txt = first_text(&r_budget);
+    assert!(r_budget_txt.len() < 32 * 1024);
+    assert!(r_budget_txt.contains("response budget"));
+    assert!(r_budget_txt.contains("pass start_line="));
+
+    // 4. 大文件（> 256 KiB）读前 10 行立即早停（标注 >10 lines）
+    let mut large = String::with_capacity(400 * 1024);
+    for i in 1..=4_000 {
+        use std::fmt::Write as _;
+        let _ = writeln!(large, "line-{i:05}-{}", "a".repeat(90));
+    }
+    std::fs::write(root.join("large.txt"), &large)?;
+    let r_early = read_tool
+        .execute(
+            make_ctx(&root, sb),
+            json!({ "path": "large.txt", "start_line": 1, "end_line": 10 }),
+        )
+        .await?;
+    let r_early_txt = first_text(&r_early);
+    assert!(
+        r_early_txt.contains("lines 1-10 of >10 lines"),
+        "got: {r_early_txt}"
+    );
+    assert!(r_early_txt.contains("start_line=11"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn fs_edit_preserves_crlf_on_tier1_exact_match_and_rejects_oversized_files() -> TestResult {
+    let dir = tempdir()?;
+    let root = std::fs::canonicalize(dir.path())?;
+    let sb: Arc<dyn ExecutionSandbox> = Arc::new(TestSandbox::new(&root)?);
+
+    let mut reg = ToolRegistry::new();
+    register_coding_tools(&mut reg, None).await?;
+    let edit_tool = reg.get("edit_file").ok_or("missing edit_file")?;
+    let multi_tool = reg.get("multi_edit").ok_or("missing multi_edit")?;
+
+    // Tier 1 精确匹配单行并替换为多行 LF 文本时，必须保留原文件 CRLF
+    std::fs::write(root.join("crlf.rs"), "fn alpha() {}\r\nfn beta() {}\r\n")?;
+    let out = edit_tool
+        .execute(
+            make_ctx(&root, Arc::clone(&sb)),
+            json!({
+                "path": "crlf.rs",
+                "old_text": "fn alpha() {}",
+                "new_text": "fn alpha() {\n    let x = 1;\n}"
+            }),
+        )
+        .await?;
+    assert!(!first_text(&out).contains("CRLF/LF"));
+    assert_eq!(
+        std::fs::read_to_string(root.join("crlf.rs"))?,
+        "fn alpha() {\r\n    let x = 1;\r\n}\r\nfn beta() {}\r\n"
+    );
+
+    // 超过 16 MiB 的大文件在读入内存前即被 edit_file 与 multi_edit 拒绝（使用稀疏文件避免磁盘开销）
+    let huge_path = root.join("huge.txt");
+    let huge_file = std::fs::File::create(&huge_path)?;
+    huge_file.set_len(17 * 1024 * 1024)?;
+    drop(huge_file);
+
+    let edit_oversized = edit_tool
+        .execute(
+            make_ctx(&root, Arc::clone(&sb)),
+            json!({ "path": "huge.txt", "old_text": "a", "new_text": "b" }),
+        )
+        .await
+        .err()
+        .ok_or("expected oversized file error")?;
+    assert!(edit_oversized.to_string().contains("too large"));
+
+    let multi_oversized = multi_tool
+        .execute(
+            make_ctx(&root, sb),
+            json!({
+                "path": "huge.txt",
+                "edits": [{ "old_text": "a", "new_text": "b" }]
+            }),
+        )
+        .await
+        .err()
+        .ok_or("expected oversized file error in multi_edit")?;
+    assert!(multi_oversized.to_string().contains("too large"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn todo_read_companion_tool_shares_store_and_supports_status_filter() -> TestResult {
+    let dir = tempdir()?;
+    let root = std::fs::canonicalize(dir.path())?;
+    let sb: Arc<dyn ExecutionSandbox> = Arc::new(TestSandbox::new(&root)?);
+
+    let store = Arc::new(medal_tools::TodoStore::new());
+    let mut reg = ToolRegistry::new();
+    let pack = CodingToolpack::new()
+        .with_todo_write(true)
+        .with_todo_store(Arc::clone(&store));
+    reg.register_provider(&pack).await?;
+
+    let write_tool = reg.get("todo_write").ok_or("missing todo_write")?;
+    let read_tool = reg.get("todo_read").ok_or("missing todo_read")?;
+    assert_eq!(
+        read_tool.spec().concurrency,
+        medal_protocol::ConcurrencySafety::ReadOnlyParallel
+    );
+    assert_eq!(
+        read_tool.spec().capability,
+        medal_protocol::CapabilityKind::Pure
+    );
+
+    // 初始为空
+    let empty_out = read_tool
+        .execute(make_ctx(&root, Arc::clone(&sb)), json!({}))
+        .await?;
+    assert!(first_text(&empty_out).contains("No todos"));
+
+    // 写入后通过 todo_read 读取全量及按状态过滤
+    let _ = write_tool
+        .execute(
+            make_ctx(&root, Arc::clone(&sb)),
+            json!({
+                "items": [
+                    {"id": "1", "content": "Audit tools", "status": "completed"},
+                    {"id": "2", "content": "Implement fixes", "status": "in_progress"},
+                    {"id": "3", "content": "Run clippy", "status": "pending"}
+                ]
+            }),
+        )
+        .await?;
+
+    let all_out = read_tool
+        .execute(make_ctx(&root, Arc::clone(&sb)), json!({}))
+        .await?;
+    let all_txt = first_text(&all_out);
+    assert!(all_txt.contains("3 total: 1 completed, 1 in_progress, 1 pending"));
+    assert!(all_txt.contains("[in_progress] (2) Implement fixes"));
+
+    let filtered = read_tool
+        .execute(make_ctx(&root, sb), json!({ "status": "pending" }))
+        .await?;
+    let filt_txt = first_text(&filtered);
+    assert!(filt_txt.contains("[pending] (3) Run clippy"));
+    assert!(!filt_txt.contains("Audit tools"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn parallel_grep_glob_and_list_dir_support_multiline_no_ignore_and_aligned_include()
+-> TestResult {
+    let dir = tempdir()?;
+    let root = std::fs::canonicalize(dir.path())?;
+    let sb: Arc<dyn ExecutionSandbox> = Arc::new(TestSandbox::new(&root)?);
+
+    std::fs::create_dir_all(root.join("crates/sub/src"))?;
+    std::fs::create_dir_all(root.join("ignored_dir"))?;
+    std::fs::create_dir_all(root.join(".git"))?;
+    std::fs::write(root.join(".gitignore"), "ignored_dir/\n")?;
+    std::fs::write(root.join(".git/config"), "hidden_secret_token\n")?;
+    std::fs::write(
+        root.join("crates/sub/src/lib.rs"),
+        "fn alpha() {\n    call_beta();\n}\n",
+    )?;
+    std::fs::write(
+        root.join("ignored_dir/secret.rs"),
+        "fn hidden_target() {}\n",
+    )?;
+
+    let mut reg = ToolRegistry::new();
+    register_coding_tools(&mut reg, None).await?;
+    let grep_tool = reg.get("grep").ok_or("missing grep")?;
+    let glob_tool = reg.get("glob").ok_or("missing glob")?;
+    let list_tool = reg.get("list_dir").ok_or("missing list_dir")?;
+
+    // 1. 拒绝空正则模式
+    let empty_err = grep_tool
+        .execute(make_ctx(&root, Arc::clone(&sb)), json!({ "pattern": "" }))
+        .await
+        .err()
+        .ok_or("expected empty pattern error")?;
+    assert!(matches!(empty_err, ToolError::InvalidInput { .. }));
+
+    // 2. multiline=true 跨行匹配
+    let multi = grep_tool
+        .execute(
+            make_ctx(&root, Arc::clone(&sb)),
+            json!({
+                "pattern": "fn alpha\\(\\) \\{\\n\\s+call_beta",
+                "multiline": true
+            }),
+        )
+        .await?;
+    let multi_txt = first_text(&multi);
+    assert!(multi_txt.contains("crates/sub/src/lib.rs:1: fn alpha() {"));
+    assert!(multi_txt.contains("crates/sub/src/lib.rs:2:     call_beta();"));
+
+    // 3. grep include 相对基准与 glob 一致（相对 path="crates/sub"）
+    let aligned = grep_tool
+        .execute(
+            make_ctx(&root, Arc::clone(&sb)),
+            json!({
+                "path": "crates/sub",
+                "pattern": "call_beta",
+                "include": "src/*.rs"
+            }),
+        )
+        .await?;
+    assert!(first_text(&aligned).contains("crates/sub/src/lib.rs:2:"));
+
+    // 4. no_ignore=true 在 grep / glob / list_dir 中均能搜出被 .gitignore 忽略的目录，且始终跳过 .git
+    let grep_no_ign = grep_tool
+        .execute(
+            make_ctx(&root, Arc::clone(&sb)),
+            json!({ "pattern": "hidden_target", "no_ignore": true }),
+        )
+        .await?;
+    assert!(first_text(&grep_no_ign).contains("ignored_dir/secret.rs:1:"));
+
+    let grep_git = grep_tool
+        .execute(
+            make_ctx(&root, Arc::clone(&sb)),
+            json!({ "pattern": "hidden_secret_token", "no_ignore": true }),
+        )
+        .await?;
+    assert_eq!(first_text(&grep_git), "no matches found");
+
+    let glob_no_ign = glob_tool
+        .execute(
+            make_ctx(&root, Arc::clone(&sb)),
+            json!({ "pattern": "**/*.rs", "no_ignore": true }),
+        )
+        .await?;
+    assert!(first_text(&glob_no_ign).contains("ignored_dir/secret.rs"));
+
+    let list_no_ign = list_tool
+        .execute(make_ctx(&root, sb), json!({ "no_ignore": true }))
+        .await?;
+    assert!(first_text(&list_no_ign).contains("ignored_dir/"));
+    assert!(!first_text(&list_no_ign).contains(".git/"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn shell_exec_injects_non_interactive_env_and_emits_multiline_progress() -> TestResult {
+    let dir = tempdir()?;
+    let root = std::fs::canonicalize(dir.path())?;
+    let sb: Arc<dyn ExecutionSandbox> = Arc::new(TestSandbox::new(&root)?);
+
+    let mut reg = ToolRegistry::new();
+    register_coding_tools(&mut reg, None).await?;
+    let shell = reg.get("shell_exec").ok_or("missing shell_exec")?;
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    let mut ctx = make_ctx(&root, sb);
+    ctx.progress = ProgressSender::new(tx);
+
+    let out = shell
+        .execute(
+            ctx,
+            json!({
+                "command": "printf 'line-a\\nline-b\\n%s|%s|%s|%s|%s\\n' \"$GIT_TERMINAL_PROMPT\" \"$PAGER\" \"$GIT_PAGER\" \"$PIP_NO_INPUT\" \"$CI\""
+            }),
+        )
+        .await?;
+    assert!(!out.is_error);
+    assert!(first_text(&out).contains("0|cat|cat|1|true"));
+
+    let mut seen_multiline = false;
+    while let Ok(msg) = rx.try_recv() {
+        if msg.contains('\n') {
+            seen_multiline = true;
+        }
+    }
+    assert!(
+        seen_multiline,
+        "expected multi-line rolling progress preview"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn background_shell_supports_peek_tail_filter_and_wait_for_pattern() -> TestResult {
+    let dir = tempdir()?;
+    let root = std::fs::canonicalize(dir.path())?;
+    let sb: Arc<dyn ExecutionSandbox> = Arc::new(TestSandbox::new(&root)?);
+
+    let bg = Arc::new(medal_tools::BackgroundShellManager::new());
+    let mut reg = ToolRegistry::new();
+    let pack = CodingToolpack::new().with_background_shell(Arc::clone(&bg));
+    reg.register_provider(&pack).await?;
+
+    let start_tool = reg.get("shell_bg_start").ok_or("missing shell_bg_start")?;
+    let poll_tool = reg.get("shell_bg_poll").ok_or("missing shell_bg_poll")?;
+
+    // 1. wait_for_pattern + peek + filter + tail_bytes
+    let _ = start_tool
+        .execute(
+            make_ctx(&root, Arc::clone(&sb)),
+            json!({
+                "command": "printf 'INFO boot\\n'; sleep 0.05; printf 'WARN slow\\nREADY port=8080\\n'; sleep 30"
+            }),
+        )
+        .await?;
+
+    let waited = poll_tool
+        .execute(
+            make_ctx(&root, Arc::clone(&sb)),
+            json!({
+                "job_id": "bg_1",
+                "wait_for_pattern": "READY port=\\d+",
+                "wait_ms": 3000,
+                "peek": true
+            }),
+        )
+        .await?;
+    let waited_txt = first_text(&waited);
+    assert!(
+        waited_txt.contains("pattern_matched: true"),
+        "got: {waited_txt}"
+    );
+    assert!(waited_txt.contains("READY port=8080"), "got: {waited_txt}");
+
+    // 因为上面使用了 peek=true，再次 filter 读取仍能看到未消费内容
+    let filtered = poll_tool
+        .execute(
+            make_ctx(&root, Arc::clone(&sb)),
+            json!({
+                "job_id": "bg_1",
+                "filter": "WARN|READY",
+                "peek": false
+            }),
+        )
+        .await?;
+    let filt_txt = first_text(&filtered);
+    let stdout_section = filt_txt
+        .split("--- stdout (new) ---")
+        .nth(1)
+        .ok_or("missing stdout section")?;
+    assert!(
+        stdout_section.contains("WARN slow"),
+        "got: {stdout_section}"
+    );
+    assert!(
+        stdout_section.contains("READY port=8080"),
+        "got: {stdout_section}"
+    );
+    assert!(
+        !stdout_section.contains("INFO boot"),
+        "got: {stdout_section}"
+    );
+
+    // tail_bytes 可在游标消费完后回看末尾字节
+    let tailed = poll_tool
+        .execute(
+            make_ctx(&root, Arc::clone(&sb)),
+            json!({
+                "job_id": "bg_1",
+                "tail_bytes": 16,
+                "peek": true
+            }),
+        )
+        .await?;
+    assert!(first_text(&tailed).contains("READY port=8080"));
+
+    // active_summary / running_count 反映运行中的任务
+    assert_eq!(bg.running_count().await, 1);
+    let summary = bg.active_summary().await;
+    assert_eq!(summary.len(), 1);
+    assert_eq!(summary[0].id, "bg_1");
+    assert!(summary[0].running);
+
+    bg.stop_all().await;
+    assert_eq!(bg.running_count().await, 0);
+    assert!(bg.active_summary().await.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn background_shell_freezes_elapsed_on_exit_and_supports_wait_for_exit() -> TestResult {
+    let dir = tempdir()?;
+    let root = std::fs::canonicalize(dir.path())?;
+    let sb: Arc<dyn ExecutionSandbox> = Arc::new(TestSandbox::new(&root)?);
+
+    let bg = Arc::new(medal_tools::BackgroundShellManager::new());
+    let mut reg = ToolRegistry::new();
+    let pack = CodingToolpack::new().with_background_shell(Arc::clone(&bg));
+    reg.register_provider(&pack).await?;
+
+    let start_tool = reg.get("shell_bg_start").ok_or("missing shell_bg_start")?;
+    let poll_tool = reg.get("shell_bg_poll").ok_or("missing shell_bg_poll")?;
+
+    let _ = start_tool
+        .execute(
+            make_ctx(&root, Arc::clone(&sb)),
+            json!({ "command": "sleep 0.05; printf 'done-fast\\n'" }),
+        )
+        .await?;
+    let exited = poll_tool
+        .execute(
+            make_ctx(&root, Arc::clone(&sb)),
+            json!({ "job_id": "bg_1", "wait_for_exit": true, "wait_ms": 3000 }),
+        )
+        .await?;
+    assert!(first_text(&exited).contains("status: exited(0)"));
+
+    let elapsed1 = bg
+        .list_summaries()
+        .await
+        .into_iter()
+        .find(|j| j.id == "bg_1")
+        .ok_or("missing bg_1 summary")?
+        .elapsed_ms;
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let elapsed2 = bg
+        .list_summaries()
+        .await
+        .into_iter()
+        .find(|j| j.id == "bg_1")
+        .ok_or("missing bg_1 summary")?
+        .elapsed_ms;
+    assert_eq!(
+        elapsed1, elapsed2,
+        "finished job elapsed_ms must freeze after completion"
+    );
+
+    // 并发 stop_all 清理多个活跃任务
+    let _ = start_tool
+        .execute(
+            make_ctx(&root, Arc::clone(&sb)),
+            json!({ "command": "sleep 30" }),
+        )
+        .await?;
+    let _ = start_tool
+        .execute(make_ctx(&root, sb), json!({ "command": "sleep 30" }))
+        .await?;
+    assert_eq!(bg.running_count().await, 2);
+
+    bg.stop_all().await;
+    assert_eq!(bg.running_count().await, 0);
+    assert!(bg.active_summary().await.is_empty());
+    Ok(())
+}
+
+struct SlowCancelSandbox {
+    root: PathBuf,
+    cancel_delay: std::time::Duration,
+    completed_stops: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait]
+impl ExecutionSandbox for SlowCancelSandbox {
+    fn validate_path(&self, path: &Path, _access: PathAccess) -> Result<PathBuf, SandboxError> {
+        Ok(self.root.join(path))
+    }
+
+    async fn exec(
+        &self,
+        spec: CommandSpec,
+        cancel: CancellationToken,
+    ) -> Result<CommandOutput, SandboxError> {
+        self.exec_streaming(spec, cancel, Arc::new(|_, _| {})).await
+    }
+
+    async fn exec_streaming(
+        &self,
+        _spec: CommandSpec,
+        cancel: CancellationToken,
+        _on_chunk: Arc<dyn Fn(bool, &str) + Send + Sync>,
+    ) -> Result<CommandOutput, SandboxError> {
+        cancel.cancelled().await;
+        tokio::time::sleep(self.cancel_delay).await;
+        self.completed_stops
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(SandboxError::Cancelled)
+    }
+}
+
+#[tokio::test]
+async fn background_shell_stop_all_reaps_slow_jobs_concurrently_within_window() -> TestResult {
+    let dir = tempdir()?;
+    let root = std::fs::canonicalize(dir.path())?;
+    let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sb: Arc<dyn ExecutionSandbox> = Arc::new(SlowCancelSandbox {
+        root: root.clone(),
+        cancel_delay: std::time::Duration::from_millis(600),
+        completed_stops: Arc::clone(&completed),
+    });
+
+    let bg = Arc::new(medal_tools::BackgroundShellManager::new());
+    let mut reg = ToolRegistry::new();
+    let pack = CodingToolpack::new().with_background_shell(Arc::clone(&bg));
+    reg.register_provider(&pack).await?;
+    let start_tool = reg.get("shell_bg_start").ok_or("missing shell_bg_start")?;
+
+    for i in 0..3 {
+        let _ = start_tool
+            .execute(
+                make_ctx(&root, Arc::clone(&sb)),
+                json!({ "command": format!("slow-job-{i}") }),
+            )
+            .await?;
+    }
+    assert_eq!(bg.running_count().await, 3);
+
+    // 3 个各耗时 600ms 的退出清理若串行需 1800ms（且旧 400ms 超时会全部截断）；
+    // 并发 stop_all 应在 ~600ms 左右完整回收全部 3 个任务。
+    let t0 = std::time::Instant::now();
+    bg.stop_all().await;
+    let elapsed = t0.elapsed();
+
+    assert_eq!(
+        completed.load(std::sync::atomic::Ordering::SeqCst),
+        3,
+        "all 3 slow jobs must be cleanly reaped"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_millis(1_400),
+        "stop_all should stop jobs concurrently, took {elapsed:?}"
+    );
+    assert_eq!(bg.running_count().await, 0);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn read_and_edit_reject_non_regular_fifo_files() -> TestResult {
+    let dir = tempdir()?;
+    let root = std::fs::canonicalize(dir.path())?;
+    let fifo = root.join("pipe.fifo");
+
+    let status = std::process::Command::new("mkfifo").arg(&fifo).status()?;
+    if !status.success() {
+        return Ok(());
+    }
+
+    let sb: Arc<dyn ExecutionSandbox> = Arc::new(TestSandbox::new(&root)?);
+    let mut reg = ToolRegistry::new();
+    register_coding_tools(&mut reg, None).await?;
+    let read_tool = reg.get("read_file").ok_or("missing read_file")?;
+    let edit_tool = reg.get("edit_file").ok_or("missing edit_file")?;
+
+    // 后台线程短暂打开写端使普通 File::open 立即返回，验证 fstat(!meta.is_file()) 拒绝 FIFO
+    let fifo_for_read = fifo.clone();
+    let writer1 = std::thread::spawn(move || {
+        let _ = std::fs::OpenOptions::new().write(true).open(&fifo_for_read);
+    });
+    let read_err = read_tool
+        .execute(
+            make_ctx(&root, Arc::clone(&sb)),
+            json!({ "path": "pipe.fifo" }),
+        )
+        .await
+        .err()
+        .ok_or("expected non-regular file error on read_file")?;
+    let _ = writer1.join();
+    assert!(
+        read_err.to_string().contains("not a regular file"),
+        "got: {read_err}"
+    );
+
+    let fifo_for_edit = fifo.clone();
+    let writer2 = std::thread::spawn(move || {
+        let _ = std::fs::OpenOptions::new().write(true).open(&fifo_for_edit);
+    });
+    let edit_err = edit_tool
+        .execute(
+            make_ctx(&root, sb),
+            json!({ "path": "pipe.fifo", "old_text": "a", "new_text": "b" }),
+        )
+        .await
+        .err()
+        .ok_or("expected non-regular file error on edit_file")?;
+    let _ = writer2.join();
+    assert!(
+        edit_err.to_string().contains("not a regular file"),
+        "got: {edit_err}"
+    );
+    Ok(())
+}

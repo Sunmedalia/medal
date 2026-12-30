@@ -16,7 +16,8 @@ use medal_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::anthropic::{AnthropicConfig, AnthropicProvider};
-use crate::openai::{OpenAiConfig, OpenAiProvider};
+use crate::catalog::{ProviderBuildOptions, uses_openai_modern_chat_dialect};
+use crate::openai::{MaxTokensField, OpenAiConfig, OpenAiProvider, SystemRole};
 use crate::openai_responses::{OpenAiResponsesConfig, OpenAiResponsesProvider};
 
 /// 底层承载模型的 LLM 线协议分类。
@@ -144,6 +145,21 @@ pub fn build_provider_from_preset(
     api_key: Option<String>,
     base_url_override: Option<String>,
 ) -> Result<Arc<dyn ModelProvider>, CoreError> {
+    build_provider_from_preset_with_options(
+        preset,
+        api_key,
+        base_url_override,
+        ProviderBuildOptions::default(),
+    )
+}
+
+/// 同 [`build_provider_from_preset`]，支持传入 [`ProviderBuildOptions`] 复用共享连接池与企业网络配置。
+pub fn build_provider_from_preset_with_options(
+    preset: &ModelPreset,
+    api_key: Option<String>,
+    base_url_override: Option<String>,
+    options: ProviderBuildOptions,
+) -> Result<Arc<dyn ModelProvider>, CoreError> {
     let base_url = base_url_override.unwrap_or_else(|| preset.default_base_url.to_owned());
 
     match preset.protocol {
@@ -154,9 +170,15 @@ pub fn build_provider_from_preset(
                     .ok_or_else(|| CoreError::Config {
                         message: format!("preset '{}' requires an Anthropic api_key", preset.id),
                     })?;
-            let mut cfg = AnthropicConfig::new(key).with_base_url(base_url);
+            let mut cfg = AnthropicConfig::new(key)
+                .with_base_url(base_url)
+                .with_http_config(&options.http);
             cfg.capabilities = preset.capabilities.clone();
-            Ok(Arc::new(AnthropicProvider::new(cfg)?))
+            let provider = match options.shared_client {
+                Some(client) => AnthropicProvider::with_client(cfg, client)?,
+                None => AnthropicProvider::new(cfg)?,
+            };
+            Ok(Arc::new(provider))
         }
         WireProtocol::OpenAiResponses => {
             let key =
@@ -165,9 +187,15 @@ pub fn build_provider_from_preset(
                     .ok_or_else(|| CoreError::Config {
                         message: format!("preset '{}' requires an OpenAI api_key", preset.id),
                     })?;
-            let mut cfg = OpenAiResponsesConfig::new(key).with_base_url(base_url);
+            let mut cfg = OpenAiResponsesConfig::new(key)
+                .with_base_url(base_url)
+                .with_http_config(&options.http);
             cfg.capabilities = preset.capabilities.clone();
-            Ok(Arc::new(OpenAiResponsesProvider::new(cfg)?))
+            let provider = match options.shared_client {
+                Some(client) => OpenAiResponsesProvider::with_client(cfg, client)?,
+                None => OpenAiResponsesProvider::new(cfg)?,
+            };
+            Ok(Arc::new(provider))
         }
         WireProtocol::OpenAiChat => {
             let key =
@@ -181,9 +209,28 @@ pub fn build_provider_from_preset(
             } else {
                 OpenAiConfig::new(key)
             }
-            .with_base_url(base_url);
+            .with_base_url(base_url)
+            .with_http_config(&options.http);
+            let inferred_provider =
+                if crate::http::is_openai_official_base_url(preset.default_base_url) {
+                    "openai"
+                } else {
+                    ""
+                };
+            if uses_openai_modern_chat_dialect(
+                inferred_provider,
+                preset.id,
+                preset.capabilities.supports_thinking,
+            ) {
+                cfg.max_tokens_field = MaxTokensField::MaxCompletionTokens;
+                cfg.system_role = SystemRole::Developer;
+            }
             cfg.capabilities = preset.capabilities.clone();
-            Ok(Arc::new(OpenAiProvider::new(cfg)?))
+            let provider = match options.shared_client {
+                Some(client) => OpenAiProvider::with_client(cfg, client)?,
+                None => OpenAiProvider::new(cfg)?,
+            };
+            Ok(Arc::new(provider))
         }
     }
 }

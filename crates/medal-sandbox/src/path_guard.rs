@@ -1,4 +1,4 @@
-//! 工作区路径边界守卫（[`WorkspacePathGuard`]），防止 `..` 穿越与符号链接越界逃逸。
+//! 工作区路径边界守卫（[`WorkspacePathGuard`]），防止 `..` 穿越、符号链接越界逃逸与 TOCTOU 竞争。
 
 use std::ffi::OsString;
 use std::io::ErrorKind;
@@ -12,6 +12,7 @@ const MAX_SYMLINK_DEPTH: usize = 32;
 ///
 /// 可选附加只读根目录白名单（如会话工具截断落盘目录 `spill_dir`），仅放行 [`PathAccess::Read`]，
 /// 任何 [`PathAccess::Write`] 仍严格收敛在工作区之内。
+/// 在 Unix 平台上提供基于目录文件描述符（`openat` + `O_NOFOLLOW`）的安全读写，消除符号链接 TOCTOU 窗口。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspacePathGuard {
     canonical_root: PathBuf,
@@ -34,10 +35,12 @@ impl WorkspacePathGuard {
     }
 
     /// 附加仅允许 [`PathAccess::Read`] 的额外受控根目录（如截断输出落盘目录 `spill_dir`）。
+    ///
+    /// 对尚未在磁盘创建的路径使用祖先规范化，确保 macOS `/var` -> `/private/var` 前缀一致。
     #[must_use]
     pub fn with_read_only_roots(mut self, roots: impl IntoIterator<Item = PathBuf>) -> Self {
         for root in roots {
-            let resolved = std::fs::canonicalize(&root).unwrap_or(root);
+            let resolved = crate::env::canonicalize_or_parent(&root);
             if resolved.is_absolute() && !self.extra_read_only_roots.contains(&resolved) {
                 self.extra_read_only_roots.push(resolved);
             }
@@ -68,6 +71,20 @@ impl WorkspacePathGuard {
         false
     }
 
+    fn find_containing_root(&self, resolved: &Path, access: PathAccess) -> Option<&Path> {
+        if resolved.starts_with(&self.canonical_root) {
+            return Some(&self.canonical_root);
+        }
+        if access == PathAccess::Read {
+            return self
+                .extra_read_only_roots
+                .iter()
+                .find(|root| resolved.starts_with(root))
+                .map(PathBuf::as_path);
+        }
+        None
+    }
+
     /// 校验并解析目标路径，确保其最终物理落点始终位于允许边界之内。
     ///
     /// - 若路径已存在：直接 `canonicalize` 并按 `access` 做边界前缀校验（封堵指向外部目录的软链接）；
@@ -80,6 +97,62 @@ impl WorkspacePathGuard {
             self.canonical_root.join(path)
         };
         self.validate_with_depth(&candidate, access, 0)
+    }
+
+    /// 通过目录 FD 逐级 `openat` + `O_NOFOLLOW` 安全打开允许边界内的普通文件，
+    /// 消除 `validate` 与 `File::open` 之间的符号链接 TOCTOU 竞争窗口，并拒绝 FIFO/设备文件。
+    pub fn open_file_read(&self, path: &Path) -> Result<(PathBuf, std::fs::File), SandboxError> {
+        let canonical = self.validate(path, PathAccess::Read)?;
+        #[cfg(unix)]
+        {
+            self.open_file_read_unix(canonical)
+        }
+        #[cfg(not(unix))]
+        {
+            let file =
+                std::fs::File::open(&canonical).map_err(|err| SandboxError::ExecutionFailed {
+                    message: format!(
+                        "failed to open '{}' for reading: {err}",
+                        canonical.display()
+                    ),
+                })?;
+            let meta = file
+                .metadata()
+                .map_err(|err| SandboxError::ExecutionFailed {
+                    message: format!("failed to stat '{}': {err}", canonical.display()),
+                })?;
+            if !meta.is_file() {
+                return Err(SandboxError::ExecutionFailed {
+                    message: format!("'{}' is not a regular file", canonical.display()),
+                });
+            }
+            Ok((canonical, file))
+        }
+    }
+
+    /// 通过父目录 FD 逐级 `openat` + `O_NOFOLLOW` + 同目录临时文件原子 `renameat` 写入工作区文件，
+    /// 消除写入前的符号链接 TOCTOU 竞争，并拒绝覆盖非普通文件（目录/FIFO/设备）。
+    pub fn write_file_atomic(&self, path: &Path, data: &[u8]) -> Result<PathBuf, SandboxError> {
+        let canonical = self.validate(path, PathAccess::Write)?;
+        #[cfg(unix)]
+        {
+            self.write_file_atomic_unix(canonical, data)
+        }
+        #[cfg(not(unix))]
+        {
+            if let Some(parent) = canonical.parent() {
+                std::fs::create_dir_all(parent).map_err(|err| SandboxError::ExecutionFailed {
+                    message: format!(
+                        "failed to create parent directory '{}': {err}",
+                        parent.display()
+                    ),
+                })?;
+            }
+            std::fs::write(&canonical, data).map_err(|err| SandboxError::ExecutionFailed {
+                message: format!("failed to write '{}': {err}", canonical.display()),
+            })?;
+            Ok(canonical)
+        }
     }
 
     fn validate_with_depth(
@@ -203,8 +276,316 @@ impl WorkspacePathGuard {
     }
 }
 
+#[cfg(unix)]
+mod unix_fd {
+    use std::ffi::OsStr;
+    use std::io::Write as _;
+    use std::path::{Component, Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use medal_core::{PathAccess, SandboxError};
+    use rustix::fd::OwnedFd;
+    use rustix::fs::{
+        AtFlags, FileType, Mode, OFlags, fcntl_setfl, mkdirat, open, openat, renameat, statat,
+        unlinkat,
+    };
+    use rustix::io::Errno;
+
+    use super::WorkspacePathGuard;
+
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    impl WorkspacePathGuard {
+        pub(super) fn open_file_read_unix(
+            &self,
+            canonical: PathBuf,
+        ) -> Result<(PathBuf, std::fs::File), SandboxError> {
+            let Some(root) = self.find_containing_root(&canonical, PathAccess::Read) else {
+                return Err(SandboxError::PathOutsideWorkspace {
+                    path: canonical,
+                    workspace_root: self.canonical_root.clone(),
+                });
+            };
+            let rel =
+                canonical
+                    .strip_prefix(root)
+                    .map_err(|_| SandboxError::PathOutsideWorkspace {
+                        path: canonical.clone(),
+                        workspace_root: self.canonical_root.clone(),
+                    })?;
+
+            let components = collect_normal_components(rel, &canonical, &self.canonical_root)?;
+            let Some((leaf, parents)) = components.split_last() else {
+                return Err(SandboxError::ExecutionFailed {
+                    message: format!(
+                        "'{}' is a directory, not a regular file",
+                        canonical.display()
+                    ),
+                });
+            };
+
+            let mut dir_fd = open_root_dir_fd(root, &canonical)?;
+            for seg in parents {
+                dir_fd = open_child_dir_nofollow(&dir_fd, seg, &canonical, &self.canonical_root)?;
+            }
+
+            // 附带 NONBLOCK 防止并发替换成 FIFO 命名管道导致 openat 永久阻塞
+            let file_fd = openat(
+                &dir_fd,
+                *leaf,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+                Mode::empty(),
+            )
+            .map_err(|err| map_openat_error(err, &canonical, &self.canonical_root, "reading"))?;
+
+            let file = std::fs::File::from(file_fd);
+            let meta = file
+                .metadata()
+                .map_err(|err| SandboxError::ExecutionFailed {
+                    message: format!("failed to stat '{}': {err}", canonical.display()),
+                })?;
+            if !meta.is_file() {
+                return Err(SandboxError::ExecutionFailed {
+                    message: format!("'{}' is not a regular file", canonical.display()),
+                });
+            }
+            // 对普通文件清除 NONBLOCK 标志保持标准阻塞语义
+            let _ = fcntl_setfl(&file, OFlags::empty());
+            Ok((canonical, file))
+        }
+
+        #[allow(clippy::too_many_lines)]
+        pub(super) fn write_file_atomic_unix(
+            &self,
+            canonical: PathBuf,
+            data: &[u8],
+        ) -> Result<PathBuf, SandboxError> {
+            let rel = canonical.strip_prefix(&self.canonical_root).map_err(|_| {
+                SandboxError::PathOutsideWorkspace {
+                    path: canonical.clone(),
+                    workspace_root: self.canonical_root.clone(),
+                }
+            })?;
+            let components = collect_normal_components(rel, &canonical, &self.canonical_root)?;
+            let Some((leaf, parents)) = components.split_last() else {
+                return Err(SandboxError::ExecutionFailed {
+                    message: format!("cannot overwrite workspace root '{}'", canonical.display()),
+                });
+            };
+
+            let mut dir_fd = open_root_dir_fd(&self.canonical_root, &canonical)?;
+            let dir_mode = Mode::RUSR
+                | Mode::WUSR
+                | Mode::XUSR
+                | Mode::RGRP
+                | Mode::XGRP
+                | Mode::ROTH
+                | Mode::XOTH;
+
+            for seg in parents {
+                match openat(
+                    &dir_fd,
+                    *seg,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                ) {
+                    Ok(next) => dir_fd = next,
+                    Err(Errno::NOENT) => {
+                        match mkdirat(&dir_fd, *seg, dir_mode) {
+                            Ok(()) | Err(Errno::EXIST) => {}
+                            Err(err) => {
+                                return Err(SandboxError::ExecutionFailed {
+                                    message: format!(
+                                        "failed to create directory for '{}': {err}",
+                                        canonical.display()
+                                    ),
+                                });
+                            }
+                        }
+                        dir_fd = open_child_dir_nofollow(
+                            &dir_fd,
+                            seg,
+                            &canonical,
+                            &self.canonical_root,
+                        )?;
+                    }
+                    Err(err) => {
+                        return Err(map_openat_error(
+                            err,
+                            &canonical,
+                            &self.canonical_root,
+                            "writing",
+                        ));
+                    }
+                }
+            }
+
+            // 校验目标路径当前并非软链接或非常规文件（FIFO/目录/设备），并继承已有权限位
+            let default_mode = Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::ROTH;
+            let file_mode = match statat(&dir_fd, *leaf, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(st) => {
+                    let ft = FileType::from_raw_mode(st.st_mode);
+                    if ft == FileType::Symlink {
+                        return Err(SandboxError::PathOutsideWorkspace {
+                            path: canonical,
+                            workspace_root: self.canonical_root.clone(),
+                        });
+                    }
+                    if ft != FileType::RegularFile {
+                        return Err(SandboxError::ExecutionFailed {
+                            message: format!(
+                                "refusing to overwrite non-regular file '{}'",
+                                canonical.display()
+                            ),
+                        });
+                    }
+                    Mode::from_raw_mode(st.st_mode & 0o777)
+                }
+                Err(Errno::NOENT) => default_mode,
+                Err(err) => {
+                    return Err(SandboxError::ExecutionFailed {
+                        message: format!("failed to inspect '{}': {err}", canonical.display()),
+                    });
+                }
+            };
+
+            let (tmp_name, mut tmp_file) =
+                create_unique_temp_in_dir(&dir_fd, file_mode, &canonical)?;
+
+            if let Err(err) = tmp_file.write_all(data) {
+                drop(tmp_file);
+                let _ = unlinkat(&dir_fd, tmp_name.as_str(), AtFlags::empty());
+                return Err(SandboxError::ExecutionFailed {
+                    message: format!(
+                        "failed to write temporary file for '{}': {err}",
+                        canonical.display()
+                    ),
+                });
+            }
+            drop(tmp_file);
+
+            if let Err(err) = renameat(&dir_fd, tmp_name.as_str(), &dir_fd, *leaf) {
+                let _ = unlinkat(&dir_fd, tmp_name.as_str(), AtFlags::empty());
+                return Err(SandboxError::ExecutionFailed {
+                    message: format!(
+                        "failed to atomically replace '{}': {err}",
+                        canonical.display()
+                    ),
+                });
+            }
+
+            Ok(canonical)
+        }
+    }
+
+    fn collect_normal_components<'a>(
+        rel: &'a Path,
+        canonical: &Path,
+        workspace_root: &Path,
+    ) -> Result<Vec<&'a OsStr>, SandboxError> {
+        let mut parts = Vec::new();
+        for comp in rel.components() {
+            match comp {
+                Component::Normal(seg) => parts.push(seg),
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(SandboxError::PathOutsideWorkspace {
+                        path: canonical.to_path_buf(),
+                        workspace_root: workspace_root.to_path_buf(),
+                    });
+                }
+            }
+        }
+        Ok(parts)
+    }
+
+    fn open_root_dir_fd(root: &Path, target: &Path) -> Result<OwnedFd, SandboxError> {
+        open(
+            root,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|err| SandboxError::ExecutionFailed {
+            message: format!(
+                "failed to open root directory '{}' for '{}': {err}",
+                root.display(),
+                target.display()
+            ),
+        })
+    }
+
+    fn open_child_dir_nofollow(
+        parent: &OwnedFd,
+        seg: &OsStr,
+        target: &Path,
+        workspace_root: &Path,
+    ) -> Result<OwnedFd, SandboxError> {
+        openat(
+            parent,
+            seg,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|err| map_openat_error(err, target, workspace_root, "traversing"))
+    }
+
+    fn map_openat_error(
+        err: Errno,
+        target: &Path,
+        workspace_root: &Path,
+        op: &str,
+    ) -> SandboxError {
+        if err == Errno::LOOP {
+            return SandboxError::PathOutsideWorkspace {
+                path: target.to_path_buf(),
+                workspace_root: workspace_root.to_path_buf(),
+            };
+        }
+        SandboxError::ExecutionFailed {
+            message: format!("failed {op} '{}': {err}", target.display()),
+        }
+    }
+
+    fn create_unique_temp_in_dir(
+        dir_fd: &OwnedFd,
+        mode: Mode,
+        target: &Path,
+    ) -> Result<(String, std::fs::File), SandboxError> {
+        let pid = std::process::id();
+        for _ in 0..32 {
+            let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let name = format!(".medal-atomic-{pid}-{seq}.tmp");
+            match openat(
+                dir_fd,
+                name.as_str(),
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                mode,
+            ) {
+                Ok(fd) => return Ok((name, std::fs::File::from(fd))),
+                Err(Errno::EXIST) => {}
+                Err(err) => {
+                    return Err(SandboxError::ExecutionFailed {
+                        message: format!(
+                            "failed to create temporary file for '{}': {err}",
+                            target.display()
+                        ),
+                    });
+                }
+            }
+        }
+        Err(SandboxError::ExecutionFailed {
+            message: format!(
+                "exhausted temporary filename attempts for '{}'",
+                target.display()
+            ),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::io::Read as _;
+
     use tempfile::tempdir;
 
     use super::*;
@@ -334,5 +715,155 @@ mod tests {
             guard.validate(&spill.path().join("new.txt"), PathAccess::Write),
             Err(SandboxError::PathOutsideWorkspace { .. })
         ));
+    }
+
+    #[test]
+    fn with_read_only_roots_canonicalizes_ancestor_for_nonexistent_spill_dir() {
+        let ws = tempdir().unwrap();
+        let parent = tempdir().unwrap();
+        let future_spill = parent.path().join("not-created-yet");
+
+        let guard = WorkspacePathGuard::new(ws.path())
+            .unwrap()
+            .with_read_only_roots([future_spill.clone()]);
+
+        // 随后创建目录并写入文件，即使 parent 位于 /var -> /private/var 软链接下也应命中
+        std::fs::create_dir_all(&future_spill).unwrap();
+        let spilled_file = future_spill.join("out.txt");
+        std::fs::write(&spilled_file, "hello").unwrap();
+
+        let (resolved, mut file) = guard.open_file_read(&spilled_file).unwrap();
+        assert_eq!(resolved, std::fs::canonicalize(&spilled_file).unwrap());
+        let mut buf = String::new();
+        file.read_to_string(&mut buf).unwrap();
+        assert_eq!(buf, "hello");
+    }
+
+    #[test]
+    fn fd_open_read_and_write_atomic_roundtrip_and_reject_outside() {
+        let ws = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let guard = WorkspacePathGuard::new(ws.path()).unwrap();
+
+        let written_path = guard
+            .write_file_atomic(Path::new("nested/dir/hello.txt"), b"v1")
+            .unwrap();
+        assert_eq!(
+            written_path,
+            guard.canonical_root().join("nested/dir/hello.txt")
+        );
+
+        let (_, mut file) = guard
+            .open_file_read(Path::new("nested/dir/hello.txt"))
+            .unwrap();
+        let mut content = String::new();
+        file.read_to_string(&mut content).unwrap();
+        assert_eq!(content, "v1");
+
+        // 覆盖写入原子生效且不残留临时文件
+        guard
+            .write_file_atomic(Path::new("nested/dir/hello.txt"), b"v2-updated")
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join("nested/dir/hello.txt")).unwrap(),
+            "v2-updated"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(ws.path().join("nested/dir"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(leftovers.len(), 1);
+
+        assert!(matches!(
+            guard.write_file_atomic(&outside.path().join("pwn.txt"), b"nope"),
+            Err(SandboxError::PathOutsideWorkspace { .. })
+        ));
+        assert!(matches!(
+            guard.open_file_read(&outside.path().join("pwn.txt")),
+            Err(SandboxError::PathOutsideWorkspace { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fd_open_read_rejects_fifo_and_directories_without_hanging() {
+        let ws = tempdir().unwrap();
+        let guard = WorkspacePathGuard::new(ws.path()).unwrap();
+
+        // 拒绝目录
+        std::fs::create_dir_all(ws.path().join("subdir")).unwrap();
+        assert!(guard.open_file_read(Path::new("subdir")).is_err());
+
+        // 拒绝 FIFO 命名管道且绝不阻塞挂起
+        let fifo = ws.path().join("hang.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        assert!(guard.open_file_read(Path::new("hang.fifo")).is_err());
+        assert!(
+            guard
+                .write_file_atomic(Path::new("hang.fifo"), b"x")
+                .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fd_open_read_and_write_atomic_resist_concurrent_symlink_swap_race() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let ws = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let outside_secret = outside.path().join("secret.txt");
+        std::fs::write(&outside_secret, "TOP_SECRET_OUTSIDE").unwrap();
+
+        let real_dir = ws.path().join("real_dir");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::fs::write(real_dir.join("target.txt"), "INSIDE_OK").unwrap();
+
+        let race_entry = ws.path().join("swap");
+        std::fs::create_dir_all(&race_entry).unwrap();
+        std::fs::write(race_entry.join("target.txt"), "INSIDE_OK").unwrap();
+
+        let guard = Arc::new(WorkspacePathGuard::new(ws.path()).unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let swap_path = race_entry.clone();
+        let outside_dir = outside.path().to_path_buf();
+        let backup_dir = ws.path().join("swap_backup");
+
+        // 攻击线程高频在合法目录与指向工作区外的符号链接之间切换
+        let attacker = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let _ = std::fs::rename(&swap_path, &backup_dir);
+                let _ = std::os::unix::fs::symlink(&outside_dir, &swap_path);
+                let _ = std::fs::remove_file(&swap_path);
+                let _ = std::fs::rename(&backup_dir, &swap_path);
+            }
+        });
+
+        for _ in 0..200 {
+            if let Ok((_, mut f)) = guard.open_file_read(Path::new("swap/target.txt")) {
+                let mut text = String::new();
+                let _ = f.read_to_string(&mut text);
+                assert_ne!(
+                    text, "TOP_SECRET_OUTSIDE",
+                    "TOCTOU race leaked outside secret!"
+                );
+            }
+            let _ = guard.write_file_atomic(Path::new("swap/write_probe.txt"), b"inside-write");
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = attacker.join();
+
+        assert!(
+            !outside.path().join("write_probe.txt").exists(),
+            "TOCTOU race escaped write outside workspace!"
+        );
     }
 }

@@ -14,13 +14,15 @@ use medal_core::{
 };
 use medal_protocol::{AgentEvent, EntryId, SessionEntry, SessionId, SessionMeta};
 use medal_provider::{
-    ModelCatalog, UnconfiguredProvider, build_provider_from_catalog_entry_with_keyless,
+    ModelCatalog, ProviderBuildOptions, UnconfiguredProvider,
+    build_provider_from_catalog_entry_with_options, build_shared_http_client, is_loopback_base_url,
 };
 use medal_sandbox::{
-    NoopSandbox, SandboxEnvPolicy, SandboxOptions, default_sandbox_for_platform_with_options,
+    NoopSandbox, ResourceLimits, SandboxEnvPolicy, SandboxOptions,
+    default_sandbox_for_platform_with_options,
 };
 use medal_store::{JsonlSessionStore, MemorySessionStore};
-use medal_tools::{BackgroundShellManager, CodingToolpack};
+use medal_tools::{BackgroundShellManager, CodingToolpack, FileReadTracker, TodoStore};
 use tempfile::TempDir;
 use tokio::sync::mpsc;
 
@@ -59,6 +61,12 @@ pub struct WiredSession {
     spill_dir: Option<Arc<TempDir>>,
     /// 会话级后台沙箱 Shell 管理器（退出或切换会话时统一清理进程组）。
     bg_shells: Arc<BackgroundShellManager>,
+    /// 会话级共享文件已读快照追踪器（跨 `/model`、沙箱重建与热重载持久化，防止静默重置）。
+    file_tracker: Arc<FileReadTracker>,
+    /// 会话级共享任务清单状态存储（跨热重载保持 `todo_write` / `todo_read` 一致）。
+    todo_store: Arc<TodoStore>,
+    /// 可跨主 Provider 与子代理模型解析器复用的共享 HTTP 连接池。
+    shared_http_client: Option<reqwest::Client>,
     /// 当前会话是否处于交互模式（用于 `/model`、`/new`、`/resume` 重装时保持一致）。
     interactive: bool,
 }
@@ -72,6 +80,56 @@ impl WiredSession {
     /// 返回当前会话共享的后台 Shell 管理器句柄。
     pub fn bg_shells(&self) -> Arc<BackgroundShellManager> {
         Arc::clone(&self.bg_shells)
+    }
+
+    /// 返回当前会话共享的后台 Shell 管理器句柄（语义别名，便于上层统一调用）。
+    pub fn bg_shell_manager(&self) -> Arc<BackgroundShellManager> {
+        Arc::clone(&self.bg_shells)
+    }
+
+    /// 返回当前会话共享的 [`FileReadTracker`] 句柄。
+    pub fn file_tracker(&self) -> Arc<FileReadTracker> {
+        Arc::clone(&self.file_tracker)
+    }
+
+    /// 清空当前会话的文件已读快照（适用于 `/rewind` 或 `/compact` 之后重置快照基线）。
+    pub fn clear_file_tracker(&self) {
+        self.file_tracker.clear();
+    }
+
+    /// 返回当前会话共享的 [`TodoStore`] 句柄。
+    pub fn todo_store(&self) -> Arc<TodoStore> {
+        Arc::clone(&self.todo_store)
+    }
+
+    /// 返回当前会话缓存的共享 [`reqwest::Client`] 连接池（如有）。
+    pub fn shared_http_client(&self) -> Option<reqwest::Client> {
+        self.shared_http_client.clone()
+    }
+
+    /// 在模型切换、沙箱切换或配置热重载时重建工具注册表与压缩器，同时完整保留本会话共享的
+    /// [`FileReadTracker`]、[`TodoStore`]、[`BackgroundShellManager`] 与 HTTP 连接池。
+    pub async fn rebuild_registry_and_compactor(
+        &self,
+        cfg: &ResolvedConfig,
+        provider: &Arc<dyn ModelProvider>,
+        sandbox: &Arc<dyn ExecutionSandbox>,
+        policy: &PolicyEngine,
+        opts: &SessionWiringOptions,
+    ) -> Result<(Arc<ToolRegistry>, Arc<dyn CompactionStrategy>), CliError> {
+        build_coding_registry_and_compactor_with_shared(
+            cfg,
+            provider,
+            sandbox,
+            policy,
+            self.spill_dir_path(),
+            Arc::clone(&self.bg_shells),
+            Arc::clone(&self.file_tracker),
+            Arc::clone(&self.todo_store),
+            self.shared_http_client.clone(),
+            opts,
+        )
+        .await
     }
 
     /// 当前会话是否启用了交互式能力（如 `ask_user`）。
@@ -95,14 +153,32 @@ impl fmt::Debug for WiredSession {
     }
 }
 
-/// 根据 [`ResolvedConfig`] 与 `models.dev` / 内置目录条目构建具体的 [`ModelProvider`]。
+/// 根据 [`ResolvedConfig`] 与 `models.dev` / 内置目录条目构建具体的 [`ModelProvider`]，
+/// 自动应用企业网络配置（自定义 CA / 代理 / 额外请求头 / API 版本 / 超时）。
 pub fn build_provider(cfg: &ResolvedConfig) -> Result<Arc<dyn ModelProvider>, CliError> {
+    build_provider_with_shared_client(cfg, None)
+}
+
+/// 同 [`build_provider`]，允许注入共享 [`reqwest::Client`] 连接池以跨模型与子代理复用连接。
+pub fn build_provider_with_shared_client(
+    cfg: &ResolvedConfig,
+    shared_client: Option<reqwest::Client>,
+) -> Result<Arc<dyn ModelProvider>, CliError> {
     let allow_keyless = matches!(cfg.api_key_source, ApiKeySource::KeylessLocalGateway);
-    Ok(build_provider_from_catalog_entry_with_keyless(
+    let http = cfg.http_client_config();
+    let client = match shared_client {
+        Some(existing) => existing,
+        None => build_shared_http_client(&http, cfg.base_url.as_deref())?,
+    };
+    let options = ProviderBuildOptions::new()
+        .with_allow_keyless(allow_keyless)
+        .with_http_config(http)
+        .with_shared_client(client);
+    Ok(build_provider_from_catalog_entry_with_options(
         &cfg.catalog_entry,
         cfg.api_key.clone(),
         cfg.base_url.clone(),
-        allow_keyless,
+        options,
     )?)
 }
 
@@ -166,6 +242,8 @@ pub fn build_sandbox_with_spill(
             allow_git_write: cfg.sandbox_prefs.allow_git_write && !cfg.read_only,
             allow_loopback: cfg.sandbox_prefs.allow_loopback,
             include_dev_caches: cfg.sandbox_prefs.include_dev_caches && !cfg.read_only,
+            read_only_workspace: cfg.read_only,
+            resource_limits: ResourceLimits::default(),
             env_policy,
         };
         Ok(default_sandbox_for_platform_with_options(
@@ -175,7 +253,9 @@ pub fn build_sandbox_with_spill(
     } else {
         Ok(Arc::new(
             NoopSandbox::with_read_only_roots(&cfg.workspace_root, read_only_roots)?
-                .with_env_policy(env_policy),
+                .with_env_policy(env_policy)
+                .with_read_only_workspace(cfg.read_only)
+                .with_resource_limits(ResourceLimits::default()),
         ))
     }
 }
@@ -219,36 +299,68 @@ pub fn build_policy_engine(cfg: &ResolvedConfig) -> PolicyEngine {
 struct CatalogSubagentModelResolver {
     base_cfg: ResolvedConfig,
     base_provider: Arc<dyn ModelProvider>,
+    shared_http_client: Option<reqwest::Client>,
     catalog: ModelCatalog,
     auth_store: AuthStore,
     global_cfg: Option<FileConfig>,
     project_cfg: Option<FileConfig>,
 }
 
+fn can_reuse_http_pool(base: &ResolvedConfig, target: &ResolvedConfig) -> bool {
+    let base_loopback = base.base_url.as_deref().is_some_and(is_loopback_base_url);
+    let target_loopback = target.base_url.as_deref().is_some_and(is_loopback_base_url);
+    base_loopback == target_loopback
+        && base.ca_cert_path == target.ca_cert_path
+        && base.proxy_url == target.proxy_url
+        && base.connect_timeout_secs == target.connect_timeout_secs
+        && base.idle_timeout_secs == target.idle_timeout_secs
+        && base.request_timeout_secs == target.request_timeout_secs
+}
+
 impl SubagentModelResolver for CatalogSubagentModelResolver {
     fn resolve(&self, model_spec: &str) -> Result<Option<SubagentResolvedModel>, CoreError> {
-        let Ok(target_cfg) = resolve_model_override_with_auth(
+        let trimmed = model_spec.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::Config {
+                message: "subagent model override must not be empty".to_owned(),
+            });
+        }
+
+        let target_cfg = resolve_model_override_with_auth(
             &self.base_cfg,
             self.global_cfg.as_ref(),
             self.project_cfg.as_ref(),
             &self.catalog,
-            model_spec,
+            trimmed,
             None,
             &self.auth_store,
             |k| std::env::var(k).ok(),
-        ) else {
-            return Ok(None);
-        };
+        )
+        .map_err(|err| CoreError::Config {
+            message: format!("failed to resolve subagent model '{trimmed}': {err}"),
+        })?;
 
         let same_endpoint = target_cfg.catalog_entry.provider_id
             == self.base_cfg.catalog_entry.provider_id
             && target_cfg.base_url == self.base_cfg.base_url
-            && target_cfg.api_key == self.base_cfg.api_key;
+            && target_cfg.api_key == self.base_cfg.api_key
+            && target_cfg.extra_headers == self.base_cfg.extra_headers
+            && target_cfg.api_version == self.base_cfg.api_version
+            && can_reuse_http_pool(&self.base_cfg, &target_cfg);
         let provider = if same_endpoint {
             Arc::clone(&self.base_provider)
         } else {
-            build_provider(&target_cfg).map_err(|err| CoreError::Config {
-                message: err.to_string(),
+            let reusable_client = self
+                .shared_http_client
+                .as_ref()
+                .filter(|_| can_reuse_http_pool(&self.base_cfg, &target_cfg))
+                .cloned();
+            build_provider_with_shared_client(&target_cfg, reusable_client).map_err(|err| {
+                CoreError::Config {
+                    message: format!(
+                        "failed to initialize provider for subagent model '{trimmed}': {err}"
+                    ),
+                }
             })?
         };
 
@@ -303,6 +415,38 @@ pub async fn build_coding_registry_and_compactor_with_options(
     bg_shells: Arc<BackgroundShellManager>,
     opts: &SessionWiringOptions,
 ) -> Result<(Arc<ToolRegistry>, Arc<dyn CompactionStrategy>), CliError> {
+    let shared_http_client =
+        build_shared_http_client(&cfg.http_client_config(), cfg.base_url.as_deref()).ok();
+    build_coding_registry_and_compactor_with_shared(
+        cfg,
+        provider,
+        sandbox,
+        policy,
+        spill_dir,
+        bg_shells,
+        Arc::new(FileReadTracker::new()),
+        Arc::new(TodoStore::new()),
+        shared_http_client,
+        opts,
+    )
+    .await
+}
+
+/// 完整参数化构造工具注册表与压缩策略，同时显式注入跨热重载共享的 [`FileReadTracker`]、
+/// [`TodoStore`] 与 [`reqwest::Client`] 连接池。
+#[allow(clippy::too_many_arguments)]
+pub async fn build_coding_registry_and_compactor_with_shared(
+    cfg: &ResolvedConfig,
+    provider: &Arc<dyn ModelProvider>,
+    sandbox: &Arc<dyn ExecutionSandbox>,
+    policy: &PolicyEngine,
+    spill_dir: Option<&Path>,
+    bg_shells: Arc<BackgroundShellManager>,
+    file_tracker: Arc<FileReadTracker>,
+    todo_store: Arc<TodoStore>,
+    shared_http_client: Option<reqwest::Client>,
+    opts: &SessionWiringOptions,
+) -> Result<(Arc<ToolRegistry>, Arc<dyn CompactionStrategy>), CliError> {
     let estimator: Arc<dyn TokenEstimator> = Arc::new(HeuristicTokenEstimator);
     let compactor: Arc<dyn CompactionStrategy> = Arc::new(ModelCompactor::new(
         Arc::clone(provider),
@@ -332,6 +476,7 @@ pub async fn build_coding_registry_and_compactor_with_options(
         Arc::new(CatalogSubagentModelResolver {
             base_cfg: cfg.clone(),
             base_provider: Arc::clone(provider),
+            shared_http_client,
             catalog: catalog.clone(),
             auth_store: opts.auth_store.clone().unwrap_or_default(),
             global_cfg: opts.global_cfg.clone(),
@@ -361,6 +506,8 @@ pub async fn build_coding_registry_and_compactor_with_options(
     .with_concurrency_limit(DEFAULT_SUBAGENT_MAX_CONCURRENCY);
 
     let parent_pack = CodingToolpack::new()
+        .with_shared_tracker(file_tracker)
+        .with_todo_store(todo_store)
         .with_subagent_spawner(spawner)
         .with_todo_write(true)
         .with_ask_user(opts.interactive)
@@ -402,8 +549,15 @@ pub async fn spawn_wired_session_with_options(
         ));
     }
 
-    let (mut runtime_cfg, deps, spill_dir, bg_shells) =
-        build_runtime_bundle(cfg, provider, opts).await?;
+    let RuntimeBundle {
+        mut runtime_cfg,
+        deps,
+        spill_dir,
+        bg_shells,
+        file_tracker,
+        todo_store,
+        shared_http_client,
+    } = build_runtime_bundle(cfg, provider, opts).await?;
     if resume.is_some() {
         match cfg.resume_prompt {
             ResumePrompt::Saved => {}
@@ -447,6 +601,9 @@ pub async fn spawn_wired_session_with_options(
         head_entry_id,
         spill_dir,
         bg_shells,
+        file_tracker,
+        todo_store,
+        shared_http_client,
         interactive: opts.interactive,
     })
 }
@@ -461,19 +618,21 @@ fn create_session_spill_dir() -> Option<Arc<TempDir>> {
     }
 }
 
+struct RuntimeBundle {
+    runtime_cfg: RuntimeConfig,
+    deps: RuntimeDeps,
+    spill_dir: Option<Arc<TempDir>>,
+    bg_shells: Arc<BackgroundShellManager>,
+    file_tracker: Arc<FileReadTracker>,
+    todo_store: Arc<TodoStore>,
+    shared_http_client: Option<reqwest::Client>,
+}
+
 async fn build_runtime_bundle(
     cfg: &ResolvedConfig,
     provider: Arc<dyn ModelProvider>,
     opts: &SessionWiringOptions,
-) -> Result<
-    (
-        RuntimeConfig,
-        RuntimeDeps,
-        Option<Arc<TempDir>>,
-        Arc<BackgroundShellManager>,
-    ),
-    CliError,
-> {
+) -> Result<RuntimeBundle, CliError> {
     let store: Arc<dyn SessionStore> = if cfg.ephemeral {
         Arc::new(MemorySessionStore::new())
     } else {
@@ -485,13 +644,20 @@ async fn build_runtime_bundle(
     let policy = build_policy_engine(cfg);
     let estimator: Arc<dyn TokenEstimator> = Arc::new(HeuristicTokenEstimator);
     let bg_shells = Arc::new(BackgroundShellManager::new());
-    let (registry, compactor) = build_coding_registry_and_compactor_with_options(
+    let file_tracker = Arc::new(FileReadTracker::new());
+    let todo_store = Arc::new(TodoStore::new());
+    let shared_http_client =
+        build_shared_http_client(&cfg.http_client_config(), cfg.base_url.as_deref()).ok();
+    let (registry, compactor) = build_coding_registry_and_compactor_with_shared(
         cfg,
         &provider,
         &sandbox,
         &policy,
         spill_path,
         Arc::clone(&bg_shells),
+        Arc::clone(&file_tracker),
+        Arc::clone(&todo_store),
+        shared_http_client.clone(),
         opts,
     )
     .await?;
@@ -534,7 +700,15 @@ async fn build_runtime_bundle(
         estimator,
     };
 
-    Ok((runtime_cfg, deps, spill_dir, bg_shells))
+    Ok(RuntimeBundle {
+        runtime_cfg,
+        deps,
+        spill_dir,
+        bg_shells,
+        file_tracker,
+        todo_store,
+        shared_http_client,
+    })
 }
 
 async fn apply_initial_fork(
@@ -619,5 +793,214 @@ pub fn resolve_entry_id_prefix(branch: &[&SessionEntry], query: &str) -> Result<
             "ambiguous entry prefix '{trimmed}' matched {} entries",
             many.len()
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+    use medal_core::{PathAccess, ToolContext};
+    use medal_protocol::{TodoItem, TodoStatus, ToolCallId, TurnId};
+    use serde_json::json;
+    use tempfile::tempdir;
+    use tokio_util::sync::CancellationToken;
+
+    use super::*;
+    use crate::cli::Cli;
+    use crate::config::resolve_config_with_auth;
+
+    #[tokio::test]
+    async fn file_read_tracker_and_todo_store_persist_across_session_rebuild() {
+        let ws = tempdir().unwrap();
+        let file_path = ws.path().join("hello.txt");
+        std::fs::write(&file_path, "hello world\n").unwrap();
+
+        let cli = Cli::parse_from([
+            "medal",
+            "-C",
+            ws.path().to_str().unwrap(),
+            "--ephemeral",
+            "--no-sandbox",
+        ]);
+        let cfg = resolve_config_with_auth(
+            &cli,
+            None,
+            None,
+            &ModelCatalog::builtin(),
+            false,
+            &AuthStore::default(),
+            |_| None,
+        )
+        .unwrap();
+        let (provider, _) = build_provider_for_interactive(&cfg).unwrap();
+        let opts = SessionWiringOptions {
+            interactive: false,
+            catalog: Some(ModelCatalog::builtin()),
+            auth_store: Some(AuthStore::default()),
+            global_cfg: None,
+            project_cfg: None,
+        };
+
+        let wired =
+            spawn_wired_session_with_options(&cfg, Arc::clone(&provider), None, None, &opts)
+                .await
+                .unwrap();
+
+        // Populate FileReadTracker and TodoStore prior to rebuild
+        let canon = std::fs::canonicalize(&file_path).unwrap();
+        let meta = std::fs::metadata(&canon).unwrap();
+        wired.file_tracker().record(&canon, &meta);
+        wired.todo_store().set(vec![TodoItem {
+            id: "t1".to_owned(),
+            content: "keep across rebuild".to_owned(),
+            status: TodoStatus::InProgress,
+        }]);
+
+        // Rebuild registry (simulating /model or sandbox hot reload)
+        let sandbox = build_sandbox_with_spill(&cfg, wired.spill_dir_path()).unwrap();
+        let policy = build_policy_engine(&cfg);
+        let (rebuilt_registry, _) = wired
+            .rebuild_registry_and_compactor(&cfg, &provider, &sandbox, &policy, &opts)
+            .await
+            .unwrap();
+
+        // Verify edit_file detects an external modification after rebuild (proving the tracker was NOT reset!)
+        std::fs::write(&file_path, "externally modified content!\n").unwrap();
+        let edit_tool = rebuilt_registry.get("edit_file").expect("edit_file");
+        let (prog_tx, _prog_rx) = mpsc::channel(4);
+        let ctx = ToolContext {
+            session_id: wired.session_id,
+            turn_id: TurnId::new(),
+            call_id: ToolCallId::new("c1").unwrap(),
+            workspace_root: cfg.workspace_root.clone(),
+            sandbox: Arc::clone(&sandbox),
+            cancel: CancellationToken::new(),
+            progress: medal_core::ProgressSender::new(prog_tx),
+            user_question: None,
+        };
+        let stale_err = edit_tool
+            .execute(
+                ctx,
+                json!({
+                    "path": "hello.txt",
+                    "old_text": "modified",
+                    "new_text": "medal"
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            stale_err.to_string().contains("modified")
+                || stale_err.to_string().contains("stale")
+                || stale_err.to_string().contains("changed"),
+            "expected stale-file rejection proving FileReadTracker survived rebuild, got: {stale_err}"
+        );
+
+        // Verify todo_read still sees items after rebuild
+        let todo_read = rebuilt_registry.get("todo_read").expect("todo_read");
+        let (prog_tx2, _prog_rx2) = mpsc::channel(4);
+        let ctx2 = ToolContext {
+            session_id: wired.session_id,
+            turn_id: TurnId::new(),
+            call_id: ToolCallId::new("c2").unwrap(),
+            workspace_root: cfg.workspace_root.clone(),
+            sandbox,
+            cancel: CancellationToken::new(),
+            progress: medal_core::ProgressSender::new(prog_tx2),
+            user_question: None,
+        };
+        let todo_out = todo_read.execute(ctx2, json!({})).await.unwrap();
+        let todo_text = format!("{:?}", todo_out.content);
+        assert!(todo_text.contains("keep across rebuild"));
+
+        // clear_file_tracker empties the tracker cleanly
+        assert_eq!(wired.file_tracker().len(), 1);
+        wired.clear_file_tracker();
+        assert!(wired.file_tracker().is_empty());
+
+        wired.shutdown().await;
+    }
+
+    #[test]
+    fn subagent_model_resolver_returns_actionable_error_instead_of_swallowing() {
+        let ws = tempdir().unwrap();
+        let cli = Cli::parse_from(["medal", "-C", ws.path().to_str().unwrap(), "--no-sandbox"]);
+        let base_cfg = resolve_config_with_auth(
+            &cli,
+            None,
+            None,
+            &ModelCatalog::builtin(),
+            false,
+            &AuthStore::default(),
+            |_| None,
+        )
+        .unwrap();
+        let (base_provider, _) = build_provider_for_interactive(&base_cfg).unwrap();
+
+        let resolver = CatalogSubagentModelResolver {
+            base_cfg,
+            base_provider,
+            shared_http_client: None,
+            catalog: ModelCatalog::builtin(),
+            auth_store: AuthStore::default(),
+            global_cfg: None,
+            project_cfg: None,
+        };
+
+        // Empty model spec -> explicit error
+        let empty_err = resolver.resolve("   ").unwrap_err();
+        assert!(empty_err.to_string().contains("must not be empty"));
+
+        // Explicit unknown model without base_url -> explicit actionable error (NOT Ok(None)!)
+        let unknown_err = resolver
+            .resolve("unknown-vendor/no-such-model")
+            .unwrap_err();
+        assert!(
+            unknown_err
+                .to_string()
+                .contains("failed to initialize provider for subagent model"),
+            "unexpected error: {unknown_err}"
+        );
+
+        // Cross-provider model without API key -> explicit actionable error
+        let unauth_err = resolver.resolve("openai/gpt-6.3-astra").unwrap_err();
+        assert!(
+            unauth_err.to_string().contains("API key")
+                || unauth_err
+                    .to_string()
+                    .contains("failed to initialize provider"),
+            "unexpected error: {unauth_err}"
+        );
+    }
+
+    #[test]
+    fn read_only_sandbox_mode_blocks_writes_at_sandbox_layer() {
+        let ws = tempdir().unwrap();
+        let cli = Cli::parse_from([
+            "medal",
+            "-C",
+            ws.path().to_str().unwrap(),
+            "--sandbox",
+            "read-only",
+        ]);
+        let mut cfg = resolve_config_with_auth(
+            &cli,
+            None,
+            None,
+            &ModelCatalog::builtin(),
+            false,
+            &AuthStore::default(),
+            |_| None,
+        )
+        .unwrap();
+        assert!(cfg.read_only);
+        // Disable OS binary dependency for portability while testing read_only_workspace wiring
+        cfg.sandbox_enabled = false;
+        let sb = build_sandbox_with_spill(&cfg, None).unwrap();
+        assert!(
+            sb.validate_path(Path::new("out.txt"), PathAccess::Write)
+                .is_err()
+        );
+        assert!(sb.write_file_atomic(Path::new("out.txt"), b"x").is_err());
     }
 }

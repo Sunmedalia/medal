@@ -22,12 +22,12 @@ use medal_protocol::{
     ToolCall, ToolCallId, ToolSpec, TurnId, UserQuestionResponse,
 };
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
+use tokio::sync::{Mutex, RwLock, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
-use crate::compaction::DeterministicCompactor;
+use crate::compaction::{DeterministicCompactor, apply_equal_jitter};
 use crate::context::{
     ContextBreakdown, ContextBudget, ContextProjector, ProjectionConfig, TokenEstimator,
     find_active_prune_watermark, plan_micro_compaction, project_messages_slice,
@@ -653,8 +653,13 @@ struct SessionActor {
     deps: RuntimeDeps,
     journal: SessionJournal,
     policy: Arc<RwLock<PolicyEngine>>,
+    policy_revision: Arc<watch::Sender<u64>>,
     thinking: Arc<RwLock<ThinkingConfig>>,
     initial_thinking: ThinkingConfig,
+    usage_anchor_after: Arc<RwLock<Option<EntryId>>>,
+    pending_policy_mode: Option<(PolicyMode, PolicyMode)>,
+    pending_thinking: Option<ThinkingConfig>,
+    pending_rename: Option<String>,
     hooks: Arc<Vec<Arc<dyn Hook>>>,
     approvals: ApprovalBroker,
     questions: UserQuestionBroker,
@@ -675,6 +680,7 @@ impl SessionActor {
     ) -> Self {
         let journal = SessionJournal::new(state, Arc::clone(&deps.store));
         let policy = Arc::new(RwLock::new(deps.policy.clone()));
+        let (policy_revision_tx, _policy_revision_rx) = watch::channel(0_u64);
         let initial_thinking = config.projection.thinking.clone();
         let thinking = Arc::new(RwLock::new(initial_thinking.clone()));
         let hooks = Arc::new(deps.hooks.clone());
@@ -683,8 +689,13 @@ impl SessionActor {
             deps,
             journal,
             policy,
+            policy_revision: Arc::new(policy_revision_tx),
             thinking,
             initial_thinking,
+            usage_anchor_after: Arc::new(RwLock::new(None)),
+            pending_policy_mode: None,
+            pending_thinking: None,
+            pending_rename: None,
             hooks,
             approvals: ApprovalBroker::new(),
             questions: UserQuestionBroker::new(),
@@ -741,7 +752,7 @@ impl SessionActor {
                             system_prompt,
                             reply,
                         }) => {
-                            let res = self.handle_update_system_prompt(system_prompt);
+                            let res = self.handle_update_system_prompt(system_prompt).await;
                             let _ = reply.send(res);
                         }
                         Some(ActorMessage::Snapshot { reply }) => {
@@ -792,6 +803,7 @@ impl SessionActor {
                 (TokenUsage::default(), StopReason::Failed)
             }
         };
+        self.flush_deferred_config_entries().await;
         let _ = self
             .event_tx
             .send(AgentEvent::TurnCompleted {
@@ -979,8 +991,94 @@ impl SessionActor {
         }
     }
 
-    async fn handle_set_policy_mode(&self, mode: PolicyMode) {
+    async fn invalidate_usage_anchor(&self) {
+        let head = self.journal.with_state(SessionState::head).await;
+        *self.usage_anchor_after.write().await = head;
+    }
+
+    async fn flush_deferred_config_entries(&mut self) {
+        if let Some((previous, current)) = self.pending_policy_mode.take()
+            && let Err(err) = self
+                .journal
+                .append_payload(EntryPayload::PolicyModeChanged { previous, current })
+                .await
+        {
+            self.emit_error(
+                None,
+                ErrorCode::Store,
+                format!("failed to persist deferred policy mode change: {err}"),
+                true,
+            )
+            .await;
+        }
+        if let Some(thinking) = self.pending_thinking.take()
+            && let Err(err) = self
+                .journal
+                .append_payload(EntryPayload::ThinkingChanged { thinking })
+                .await
+        {
+            self.emit_error(
+                None,
+                ErrorCode::Store,
+                format!("failed to persist deferred thinking config change: {err}"),
+                true,
+            )
+            .await;
+        }
+        if let Some(title) = self.pending_rename.take() {
+            match self
+                .journal
+                .append_payload(EntryPayload::SessionRenamed {
+                    title: title.clone(),
+                })
+                .await
+            {
+                Ok(_) => {
+                    let _ = self
+                        .event_tx
+                        .send(AgentEvent::SessionRenamed { title })
+                        .await;
+                }
+                Err(err) => {
+                    self.emit_error(
+                        None,
+                        ErrorCode::Store,
+                        format!("failed to persist deferred session title: {err}"),
+                        true,
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+
+    async fn handle_set_policy_mode(&mut self, mode: PolicyMode) {
+        if matches!(self.active_task, Some(ActiveTask::Compaction(_))) {
+            self.emit_busy_error("cannot change policy mode while compaction is active")
+                .await;
+            return;
+        }
+
         let previous = self.policy.read().await.mode();
+        if matches!(self.active_task, Some(ActiveTask::Turn(_))) {
+            self.policy.write().await.set_mode(mode);
+            self.policy_revision
+                .send_modify(|rev| *rev = rev.wrapping_add(1));
+            self.invalidate_usage_anchor().await;
+            match &mut self.pending_policy_mode {
+                Some((_, cur)) => *cur = mode,
+                None => self.pending_policy_mode = Some((previous, mode)),
+            }
+            let _ = self
+                .event_tx
+                .send(AgentEvent::PolicyModeChanged {
+                    previous,
+                    current: mode,
+                })
+                .await;
+            return;
+        }
+
         if let Err(err) = self
             .journal
             .append_payload(EntryPayload::PolicyModeChanged {
@@ -999,6 +1097,9 @@ impl SessionActor {
             return;
         }
         self.policy.write().await.set_mode(mode);
+        self.policy_revision
+            .send_modify(|rev| *rev = rev.wrapping_add(1));
+        self.invalidate_usage_anchor().await;
         let _ = self
             .event_tx
             .send(AgentEvent::PolicyModeChanged {
@@ -1009,6 +1110,24 @@ impl SessionActor {
     }
 
     async fn handle_set_thinking(&mut self, thinking: ThinkingConfig) {
+        if matches!(self.active_task, Some(ActiveTask::Compaction(_))) {
+            self.emit_busy_error("cannot change thinking config while compaction is active")
+                .await;
+            return;
+        }
+
+        if matches!(self.active_task, Some(ActiveTask::Turn(_))) {
+            self.config.projection.thinking = thinking.clone();
+            *self.thinking.write().await = thinking.clone();
+            self.invalidate_usage_anchor().await;
+            self.pending_thinking = Some(thinking.clone());
+            let _ = self
+                .event_tx
+                .send(AgentEvent::ThinkingChanged { thinking })
+                .await;
+            return;
+        }
+
         if let Err(err) = self
             .journal
             .append_payload(EntryPayload::ThinkingChanged {
@@ -1027,13 +1146,20 @@ impl SessionActor {
         }
         self.config.projection.thinking = thinking.clone();
         *self.thinking.write().await = thinking.clone();
+        self.invalidate_usage_anchor().await;
         let _ = self
             .event_tx
             .send(AgentEvent::ThinkingChanged { thinking })
             .await;
     }
 
-    async fn handle_rename_session(&self, title: String) {
+    async fn handle_rename_session(&mut self, title: String) {
+        if matches!(self.active_task, Some(ActiveTask::Compaction(_))) {
+            self.emit_busy_error("cannot rename session while compaction is active")
+                .await;
+            return;
+        }
+
         let trimmed = title.trim().to_owned();
         if trimmed.is_empty() {
             self.emit_error(
@@ -1045,6 +1171,13 @@ impl SessionActor {
             .await;
             return;
         }
+
+        if matches!(self.active_task, Some(ActiveTask::Turn(_))) {
+            // 运行中 Turn 期间延迟到 Turn 结束后再落盘，避免在 ToolUse/ToolResults 间插入无关节点
+            self.pending_rename = Some(trimmed);
+            return;
+        }
+
         if let Err(err) = self
             .journal
             .append_payload(EntryPayload::SessionRenamed {
@@ -1096,6 +1229,7 @@ impl SessionActor {
         if let Some(registry) = spec.registry {
             self.deps.registry = registry;
         }
+        self.invalidate_usage_anchor().await;
 
         let _ = self
             .event_tx
@@ -1172,6 +1306,7 @@ impl SessionActor {
             self.deps.sandbox = sandbox;
             self.config.sandbox_enabled = sandbox_enabled;
         }
+        self.invalidate_usage_anchor().await;
 
         if model_changed {
             let _ = self
@@ -1191,7 +1326,10 @@ impl SessionActor {
         Ok(())
     }
 
-    fn handle_update_system_prompt(&mut self, system_prompt: String) -> Result<(), CoreError> {
+    async fn handle_update_system_prompt(
+        &mut self,
+        system_prompt: String,
+    ) -> Result<(), CoreError> {
         if self.active_task.is_some() {
             return Err(CoreError::Config {
                 message: "cannot update system prompt while a task is active".to_owned(),
@@ -1202,6 +1340,7 @@ impl SessionActor {
         // 调用方已传入完整组合后的系统提示词（含 append_system_prompt 与 memory），
         // 清空残留 suffix 避免恢复会话（ResumePrompt::Append）重载记忆时重复拼接。
         self.config.projection.system_prompt_suffix = None;
+        self.invalidate_usage_anchor().await;
         Ok(())
     }
 
@@ -1218,6 +1357,7 @@ impl SessionActor {
         let tools = self.deps.registry.specs();
         let mut base_proj = self.config.projection.clone();
         base_proj.thinking = live_thinking.clone();
+        base_proj.usage_anchor_after = *self.usage_anchor_after.read().await;
         let effective_projection = effective_projection_for_mode(&base_proj, policy_mode);
         let snapshot = self
             .journal
@@ -1274,6 +1414,7 @@ impl SessionActor {
                     .unwrap_or_else(|| self.initial_thinking.clone());
                 *self.thinking.write().await = next_thinking.clone();
                 self.config.projection.thinking = next_thinking;
+                *self.usage_anchor_after.write().await = None;
                 let _ = self
                     .event_tx
                     .send(AgentEvent::SessionForked {
@@ -1326,6 +1467,7 @@ impl SessionActor {
                             (TokenUsage::default(), StopReason::Failed)
                         }
                     };
+                    self.flush_deferred_config_entries().await;
                     let _ = self
                         .event_tx
                         .send(AgentEvent::TurnCompleted {
@@ -1374,6 +1516,7 @@ struct TurnRunner {
     journal: SessionJournal,
     pipeline: ToolPipeline,
     thinking: Arc<RwLock<ThinkingConfig>>,
+    usage_anchor_after: Arc<RwLock<Option<EntryId>>>,
     hooks: Arc<Vec<Arc<dyn Hook>>>,
     steer_queue: Arc<Mutex<VecDeque<Vec<ContentBlock>>>>,
     event_tx: mpsc::Sender<AgentEvent>,
@@ -1393,6 +1536,7 @@ impl TurnRunner {
             registry: Arc::clone(&actor.deps.registry),
             sandbox: Arc::clone(&actor.deps.sandbox),
             policy: Arc::clone(&actor.policy),
+            policy_revision: Arc::clone(&actor.policy_revision),
             hooks: Arc::clone(&actor.hooks),
             approvals: actor.approvals.clone(),
             questions: actor.questions.clone(),
@@ -1407,6 +1551,7 @@ impl TurnRunner {
             journal: actor.journal.clone(),
             pipeline,
             thinking: Arc::clone(&actor.thinking),
+            usage_anchor_after: Arc::clone(&actor.usage_anchor_after),
             hooks: Arc::clone(&actor.hooks),
             steer_queue: Arc::clone(&actor.steer_queue),
             event_tx: actor.event_tx.clone(),
@@ -1654,6 +1799,7 @@ impl TurnRunner {
         true
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn run_single_step(
         &self,
         turn_id: TurnId,
@@ -1668,19 +1814,41 @@ impl TurnRunner {
                 self.emit_pruned_event(&pruned_entry).await;
                 projected = self.project_current().await?;
             }
-            if projected.needs_compaction
-                && let Some(cp) = self
+            if projected.needs_compaction {
+                match self
                     .compact_active_branch(
                         None,
                         CompactionMode::ProactiveKeepTail(turn_start),
                         true,
                         false,
                     )
-                    .await?
-            {
-                compaction_usage.accumulate(&checkpoint_usage(&cp));
-                self.emit_compacted_event(&cp).await;
-                projected = self.project_current().await?;
+                    .await
+                {
+                    Ok(Some(cp)) => {
+                        compaction_usage.accumulate(&checkpoint_usage(&cp));
+                        self.emit_compacted_event(&cp).await;
+                        projected = self.project_current().await?;
+                    }
+                    Ok(None) => {}
+                    Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "proactive compaction failed; continuing turn without compaction"
+                        );
+                        let _ = self
+                            .event_tx
+                            .send(AgentEvent::Error {
+                                turn_id: None,
+                                code: map_error_code(&err),
+                                message: format!(
+                                    "proactive compaction failed (continuing turn): {err}"
+                                ),
+                                recoverable: true,
+                            })
+                            .await;
+                    }
+                }
             }
         }
 
@@ -1693,19 +1861,50 @@ impl TurnRunner {
         {
             Ok(out) => out,
             Err(CoreError::Provider(ProviderError::ContextOverflow { .. })) => {
-                // 上游仍然报溢出时：强制执行一次全量紧急压缩（禁用热前缀并启用确定性兜底）后重试一次
+                // 上游仍然报溢出时：优先保留触发本步的新用户输入或最新工具结果，仅在保留尾部仍溢出时才回退全量压缩
+                let head_before = self.journal.with_state(SessionState::head).await;
+                let mut preserved_tail = false;
                 if let Some(cp) = self
-                    .compact_active_branch(None, CompactionMode::Full, false, true)
+                    .compact_active_branch(
+                        None,
+                        CompactionMode::OverflowPreserveTail(turn_start),
+                        false,
+                        true,
+                    )
                     .await?
                 {
+                    if let EntryPayload::CompactionCheckpoint { covers_up_to, .. } = cp.payload {
+                        preserved_tail = head_before.is_some_and(|h| covers_up_to != h);
+                    }
                     compaction_usage.accumulate(&checkpoint_usage(&cp));
                     self.emit_compacted_event(&cp).await;
                 }
                 let retry_projected = self.project_current().await?;
                 self.run_before_model_hooks(turn_id, &retry_projected.request)
                     .await?;
-                self.invoke_model_with_retry(turn_id, retry_projected.request)
-                    .await?
+                match self
+                    .invoke_model_with_retry(turn_id, retry_projected.request)
+                    .await
+                {
+                    Ok(out) => out,
+                    Err(CoreError::Provider(ProviderError::ContextOverflow { .. }))
+                        if preserved_tail =>
+                    {
+                        if let Some(cp) = self
+                            .compact_active_branch(None, CompactionMode::Full, false, true)
+                            .await?
+                        {
+                            compaction_usage.accumulate(&checkpoint_usage(&cp));
+                            self.emit_compacted_event(&cp).await;
+                        }
+                        let full_retry_projected = self.project_current().await?;
+                        self.run_before_model_hooks(turn_id, &full_retry_projected.request)
+                            .await?;
+                        self.invoke_model_with_retry(turn_id, full_retry_projected.request)
+                            .await?
+                    }
+                    Err(err) => return Err(err),
+                }
             }
             Err(err) => return Err(err),
         };
@@ -1727,6 +1926,7 @@ impl TurnRunner {
         let live_thinking = self.thinking.read().await.clone();
         let mut base_proj = self.config.projection.clone();
         base_proj.thinking = live_thinking;
+        base_proj.usage_anchor_after = *self.usage_anchor_after.read().await;
         let projection = effective_projection_for_mode(&base_proj, mode);
         self.journal
             .with_state(|state| {
@@ -1816,7 +2016,7 @@ impl TurnRunner {
                 .retry_base_delay
                 .saturating_mul(factor)
                 .min(max_delay);
-            apply_equal_jitter(capped, attempt)
+            apply_equal_jitter(capped)
         };
         tokio::select! {
             () = self.cancel.cancelled() => Err(CoreError::Cancelled),
@@ -1840,12 +2040,51 @@ impl TurnRunner {
                             message: "stream ended before Done".to_owned(),
                         }), acc.emitted_any_delta)),
                         Some(Err(err)) => return Err((CoreError::Provider(err), acc.emitted_any_delta)),
-                        Some(Ok(ModelStreamEvent::Done {stop_reason})) => {
-                            if acc.tool_map.values().any(|call| !call.ended)
-                                || (!acc.tool_map.is_empty() && stop_reason != StopReason::ToolUse) {
-                                return Err((CoreError::Provider(ProviderError::StreamCorrupted {
-                                    message: "stream ended with incomplete tool calls".to_owned(),
-                                }), acc.emitted_any_delta));
+                        Some(Ok(ModelStreamEvent::Done { stop_reason })) => {
+                            if !acc.tool_map.is_empty() {
+                                if stop_reason == StopReason::MaxTokens {
+                                    // 输出触及 max_tokens 截断：丢弃未闭合或 JSON 不完整的工具调用，
+                                    // 保留完整文本/思考与已完整闭合的工具调用，避免直接杀掉整个 Turn。
+                                    let dropped = acc.drop_incomplete_tool_calls();
+                                    if dropped > 0 {
+                                        tracing::warn!(
+                                            dropped,
+                                            remaining = acc.tool_map.len(),
+                                            "dropped truncated tool call(s) on StopReason::MaxTokens"
+                                        );
+                                        if acc.tool_map.is_empty()
+                                            && acc.text_buf.is_empty()
+                                            && acc.completed_thinking.is_empty()
+                                            && !acc.thinking_active
+                                        {
+                                            "[Response truncated at max_tokens before tool call completed]"
+                                                .clone_into(&mut acc.text_buf);
+                                        }
+                                    }
+                                    return Ok(acc.finalize(StopReason::MaxTokens));
+                                }
+
+                                let all_complete_valid = acc.all_tool_calls_complete_and_valid();
+                                if matches!(
+                                    stop_reason,
+                                    StopReason::EndTurn | StopReason::StopSequence
+                                ) && all_complete_valid
+                                {
+                                    // 兼容部分网关随完整 tool call 返回 finish_reason: "stop" 的行为
+                                    return Ok(acc.finalize(StopReason::ToolUse));
+                                }
+
+                                if acc.tool_map.values().any(|call| !call.ended)
+                                    || stop_reason != StopReason::ToolUse
+                                {
+                                    return Err((
+                                        CoreError::Provider(ProviderError::StreamCorrupted {
+                                            message: "stream ended with incomplete tool calls"
+                                                .to_owned(),
+                                        }),
+                                        acc.emitted_any_delta,
+                                    ));
+                                }
                             }
                             return Ok(acc.finalize(stop_reason));
                         }
@@ -1987,6 +2226,7 @@ impl TurnRunner {
             return None;
         }
         let mode = self.pipeline.policy.read().await.mode();
+        let live_thinking = self.thinking.read().await.clone();
         let proj = effective_projection_for_mode(&self.config.projection, mode);
         let system_prompt = self
             .journal
@@ -2000,6 +2240,7 @@ impl TurnRunner {
             system_prompt,
             tools: self.pipeline.registry.specs(),
             messages,
+            thinking: live_thinking,
             cache_ttl: proj.cache_ttl,
             cache_key,
         })
@@ -2104,6 +2345,7 @@ struct PendingToolCall {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CompactionMode {
     ProactiveKeepTail(EntryId),
+    OverflowPreserveTail(EntryId),
     Full,
 }
 
@@ -2123,8 +2365,8 @@ fn effective_projection_for_mode(base: &ProjectionConfig, mode: PolicyMode) -> P
         return base.clone();
     }
     let mut cfg = base.clone();
-    let suffix = match cfg
-        .system_prompt_suffix
+    let reminder = match cfg
+        .trailing_user_reminder
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -2133,7 +2375,7 @@ fn effective_projection_for_mode(base: &ProjectionConfig, mode: PolicyMode) -> P
         Some(existing) => format!("{existing}\n\n{PLAN_MODE_SYSTEM_GUIDANCE}"),
         None => PLAN_MODE_SYSTEM_GUIDANCE.to_owned(),
     };
-    cfg.system_prompt_suffix = Some(suffix);
+    cfg.trailing_user_reminder = Some(reminder);
     cfg
 }
 
@@ -2162,20 +2404,13 @@ const fn is_conversational(payload: &EntryPayload) -> bool {
 
 fn find_safe_proactive_cut(active_tail: &[&SessionEntry], turn_start: EntryId) -> Option<usize> {
     // 1. 若 turn_start 仍在活跃尾部中，优先跨轮切割；
-    //    若 turn_start 已被同轮先前的主动检查点覆盖，则整个 active_tail 均属于本轮，从 0 开始做步边界切割。
+    //    即使前一轮因中断遗留了无 ToolResults 的孤儿 ToolUse，turn_start 本身已是新的 UserMessage，
+    //    在 cut 处切割可安全将旧轮连同孤儿 ToolUse 一并压入摘要，避免主动压缩永久卡死。
     let intra_turn_start = if let Some(cut) = active_tail.iter().position(|e| e.id == turn_start) {
-        if let Some(previous) = active_tail[..cut]
+        if active_tail[..cut]
             .iter()
-            .rev()
-            .find(|e| is_conversational(&e.payload))
+            .any(|e| is_conversational(&e.payload))
         {
-            if let EntryPayload::AssistantMessage { content, .. } = &previous.payload
-                && content
-                    .iter()
-                    .any(|b| matches!(b, ContentBlock::ToolUse { .. }))
-            {
-                return None;
-            }
             return Some(cut);
         }
         cut
@@ -2198,6 +2433,43 @@ fn find_safe_proactive_cut(active_tail: &[&SessionEntry], turn_start: EntryId) -
     }
 
     None
+}
+
+fn find_safe_overflow_cut(active_tail: &[&SessionEntry], turn_start: EntryId) -> usize {
+    // 1. 存在跨轮历史时，保留触发溢出的整个当前轮（从 turn_start 起）
+    if let Some(cut) = active_tail.iter().position(|e| e.id == turn_start)
+        && active_tail[..cut]
+            .iter()
+            .any(|e| is_conversational(&e.payload))
+    {
+        return cut;
+    }
+
+    // 2. 单轮多步工具调用溢出时，至少保留最新一批触发溢出的 Assistant(ToolUse) + ToolResults
+    let tool_result_positions: Vec<usize> = active_tail
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, e)| matches!(e.payload, EntryPayload::ToolResults { .. }).then_some(idx))
+        .collect();
+    if tool_result_positions.len() >= 2 {
+        let cutoff_idx = tool_result_positions[tool_result_positions.len() - 2];
+        return cutoff_idx + 1;
+    }
+
+    // 3. 若尾部存在最新追加的 Steer / UserMessage，保留该触发消息
+    if let Some(last_user_idx) = active_tail
+        .iter()
+        .rposition(|e| matches!(e.payload, EntryPayload::UserMessage { .. }))
+        && last_user_idx > 0
+        && active_tail[..last_user_idx]
+            .iter()
+            .any(|e| is_conversational(&e.payload))
+    {
+        return last_user_idx;
+    }
+
+    // 4. 仅剩单条超大消息时才回退全量压缩，保证应急恢复仍可推进
+    active_tail.len()
 }
 
 fn plan_compaction(
@@ -2251,6 +2523,9 @@ fn plan_compaction(
 
     let prefix_len = match mode {
         CompactionMode::Full => active_tail.len(),
+        CompactionMode::OverflowPreserveTail(turn_start) => {
+            find_safe_overflow_cut(&active_tail, turn_start)
+        }
         CompactionMode::ProactiveKeepTail(turn_start) => {
             let Some(cut) = find_safe_proactive_cut(&active_tail, turn_start) else {
                 return Ok(None);
@@ -2426,6 +2701,30 @@ impl StreamAccumulator {
         }
     }
 
+    fn all_tool_calls_complete_and_valid(&self) -> bool {
+        !self.tool_map.is_empty()
+            && self.tool_map.values().all(|call| {
+                if !call.ended || call.name.trim().is_empty() {
+                    return false;
+                }
+                let trimmed = call.args_buf.trim();
+                trimmed.is_empty() || serde_json::from_str::<Value>(trimmed).is_ok()
+            })
+    }
+
+    fn drop_incomplete_tool_calls(&mut self) -> usize {
+        let before = self.tool_map.len();
+        self.tool_map.retain(|_, call| {
+            if !call.ended || call.name.trim().is_empty() {
+                return false;
+            }
+            let trimmed = call.args_buf.trim();
+            trimmed.is_empty() || serde_json::from_str::<Value>(trimmed).is_ok()
+        });
+        self.tool_order.retain(|id| self.tool_map.contains_key(id));
+        before.saturating_sub(self.tool_map.len())
+    }
+
     fn finalize(mut self, stop_reason: StopReason) -> ModelStepOutcome {
         self.flush_current_thinking();
         let mut assistant_blocks = self.completed_thinking;
@@ -2473,24 +2772,6 @@ impl StreamAccumulator {
             stop_reason,
         }
     }
-}
-
-fn apply_equal_jitter(capped: Duration, attempt: usize) -> Duration {
-    let millis = u64::try_from(capped.as_millis()).unwrap_or(u64::MAX);
-    if millis <= 1 {
-        return capped;
-    }
-    let half = millis / 2;
-    let span = millis - half;
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
-    let attempt_u64 = u64::try_from(attempt).unwrap_or(u64::MAX);
-    let mut z = nanos ^ attempt_u64.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^= z >> 31;
-    Duration::from_millis(half.saturating_add(z % (span + 1)))
 }
 
 fn now_ms() -> i64 {
@@ -2705,8 +2986,10 @@ mod tests {
         let _ = handle.shutdown().await;
     }
 
+    type CapturedRequests = Arc<Mutex<Vec<(String, Vec<Message>)>>>;
+
     struct CapturePromptProvider {
-        captured: Arc<Mutex<Vec<String>>>,
+        captured: CapturedRequests,
         reply: &'static str,
     }
 
@@ -2721,7 +3004,10 @@ mod tests {
             request: ModelRequest,
         ) -> Result<crate::BoxStream<'static, Result<ModelStreamEvent, ProviderError>>, ProviderError>
         {
-            self.captured.lock().await.push(request.system_prompt);
+            self.captured
+                .lock()
+                .await
+                .push((request.system_prompt, request.messages));
             Ok(Box::pin(futures::stream::iter(vec![
                 Ok(ModelStreamEvent::TextDelta(self.reply.to_owned())),
                 Ok(ModelStreamEvent::Done {
@@ -2844,9 +3130,13 @@ mod tests {
 
         let prompts = captured.lock().await;
         assert_eq!(prompts.len(), 1);
-        assert!(prompts[0].starts_with("reloaded-sys\n\nappended-once"));
-        assert_eq!(prompts[0].matches("appended-once").count(), 1);
-        assert!(prompts[0].contains("read-only Plan mode"));
+        assert_eq!(prompts[0].0, "reloaded-sys\n\nappended-once");
+        assert_eq!(prompts[0].0.matches("appended-once").count(), 1);
+        // Plan 模式通过尾部用户消息 <system_reminder> 注入指令，保持 system_prompt 字节稳定不击穿缓存
+        assert!(!prompts[0].0.contains("read-only Plan mode"));
+        let plan_msg_dump = format!("{:?}", prompts[0].1.last());
+        assert!(plan_msg_dump.contains("<system_reminder>"));
+        assert!(plan_msg_dump.contains("read-only Plan mode"));
 
         drop(prompts);
         handle.set_policy_mode(PolicyMode::Standard).await.unwrap();
@@ -2858,7 +3148,9 @@ mod tests {
             }
         }
         let prompts = captured.lock().await;
-        assert_eq!(prompts[1], "reloaded-sys\n\nappended-once");
+        assert_eq!(prompts[1].0, "reloaded-sys\n\nappended-once");
+        let std_msg_dump = format!("{:?}", prompts[1].1.last());
+        assert!(!std_msg_dump.contains("<system_reminder>"));
         let _ = handle.shutdown().await;
     }
 
@@ -2907,6 +3199,556 @@ mod tests {
             }
         }
         assert!(tool_ok);
+        let _ = handle.shutdown().await;
+    }
+
+    struct FailingCompactor;
+
+    #[async_trait]
+    impl CompactionStrategy for FailingCompactor {
+        async fn compact(
+            &self,
+            _request: CompactionRequest,
+            _cancel: CancellationToken,
+        ) -> Result<crate::ports::CompactionResult, CoreError> {
+            Err(CoreError::Provider(ProviderError::Transient {
+                status: Some(503),
+                message: "compactor upstream temporarily unavailable".to_owned(),
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn proactive_compaction_transient_error_degrades_gracefully_and_continues_turn() {
+        let store = Arc::new(MemStore(Mutex::new(BTreeMap::new())));
+        let deps = RuntimeDeps {
+            provider: Arc::new(FixedProvider("still healthy")),
+            store,
+            sandbox: Arc::new(StubSandbox),
+            registry: Arc::new(ToolRegistry::new()),
+            policy: PolicyEngine::safe_defaults(),
+            hooks: Vec::new(),
+            compactor: Arc::new(FailingCompactor),
+            estimator: Arc::new(HeuristicTokenEstimator),
+        };
+        let mut cfg = RuntimeConfig::new("model-a", "sys", ".");
+        cfg.budget = ContextBudget {
+            context_window: 240,
+            reserve_output_tokens: 40,
+            compaction_threshold_percent: 50, // trigger at 100 tokens
+            max_compaction_trigger_tokens: None,
+        };
+        let (handle, mut events) = AgentRuntime::spawn_new(cfg, deps).await.unwrap();
+        let _ = events.recv().await;
+
+        // Turn 1: 积累历史使 Turn 2 触发主动压缩
+        handle.prompt("hello ".repeat(80)).await.unwrap();
+        while let Some(evt) = events.recv().await {
+            if matches!(evt, AgentEvent::TurnCompleted { .. }) {
+                break;
+            }
+        }
+
+        // Turn 2: 主动压缩失败不应中止 Turn，应发出可恢复警告并继续完成回复
+        handle.prompt("second turn").await.unwrap();
+        let mut saw_warning = false;
+        let mut got_text = String::new();
+        let mut final_stop = None;
+        while let Some(evt) = events.recv().await {
+            match evt {
+                AgentEvent::Error {
+                    turn_id: None,
+                    recoverable: true,
+                    message,
+                    ..
+                } if message.contains("proactive compaction failed") => {
+                    saw_warning = true;
+                }
+                AgentEvent::ModelTextDelta { delta, .. } => got_text.push_str(&delta),
+                AgentEvent::TurnCompleted { stop_reason, .. } => {
+                    final_stop = Some(stop_reason);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_warning);
+        assert_eq!(got_text, "still healthy");
+        assert_eq!(final_stop, Some(StopReason::EndTurn));
+        let _ = handle.shutdown().await;
+    }
+
+    struct OverflowThenCaptureProvider {
+        step: std::sync::atomic::AtomicUsize,
+        captured: Mutex<Vec<ModelRequest>>,
+    }
+
+    #[async_trait]
+    impl ModelProvider for OverflowThenCaptureProvider {
+        fn capabilities(&self) -> ProviderCapabilities {
+            ProviderCapabilities::default()
+        }
+
+        async fn stream(
+            &self,
+            request: ModelRequest,
+        ) -> Result<crate::BoxStream<'static, Result<ModelStreamEvent, ProviderError>>, ProviderError>
+        {
+            self.captured.lock().await.push(request);
+            let n = self.step.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match n {
+                0 => Ok(Box::pin(stream::iter(vec![
+                    Ok(ModelStreamEvent::TextDelta("turn 1 ok".to_owned())),
+                    Ok(ModelStreamEvent::Done {
+                        stop_reason: StopReason::EndTurn,
+                    }),
+                ]))),
+                1 => Err(ProviderError::ContextOverflow {
+                    prompt_tokens: Some(250_000),
+                    limit: Some(200_000),
+                    message: "too long".to_owned(),
+                }),
+                _ => Ok(Box::pin(stream::iter(vec![
+                    Ok(ModelStreamEvent::TextDelta("turn 2 recovered".to_owned())),
+                    Ok(ModelStreamEvent::Done {
+                        stop_reason: StopReason::EndTurn,
+                    }),
+                ]))),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn overflow_compaction_preserves_triggering_newest_user_message() {
+        let store = Arc::new(MemStore(Mutex::new(BTreeMap::new())));
+        let provider = Arc::new(OverflowThenCaptureProvider {
+            step: std::sync::atomic::AtomicUsize::new(0),
+            captured: Mutex::new(Vec::new()),
+        });
+        let deps = RuntimeDeps {
+            provider: Arc::clone(&provider) as Arc<dyn ModelProvider>,
+            store,
+            sandbox: Arc::new(StubSandbox),
+            registry: Arc::new(ToolRegistry::new()),
+            policy: PolicyEngine::safe_defaults(),
+            hooks: Vec::new(),
+            compactor: Arc::new(DeterministicCompactor),
+            estimator: Arc::new(HeuristicTokenEstimator),
+        };
+        let (handle, mut events) =
+            AgentRuntime::spawn_new(RuntimeConfig::new("model-a", "sys", "."), deps)
+                .await
+                .unwrap();
+        let _ = events.recv().await;
+
+        handle.prompt("old turn context").await.unwrap();
+        while let Some(evt) = events.recv().await {
+            if matches!(evt, AgentEvent::TurnCompleted { .. }) {
+                break;
+            }
+        }
+
+        handle
+            .prompt("UNIQUE_TRIGGERING_USER_REQUEST_42")
+            .await
+            .unwrap();
+        while let Some(evt) = events.recv().await {
+            if matches!(evt, AgentEvent::TurnCompleted { .. }) {
+                break;
+            }
+        }
+
+        let captured = provider.captured.lock().await;
+        assert_eq!(captured.len(), 3);
+        let retry_msgs = &captured[2].messages;
+        assert!(retry_msgs.len() >= 2);
+        assert!(format!("{:?}", retry_msgs[0]).contains("Conversation Summary"));
+        assert_eq!(
+            retry_msgs.last(),
+            Some(&Message::user_text("UNIQUE_TRIGGERING_USER_REQUEST_42"))
+        );
+        let _ = handle.shutdown().await;
+    }
+
+    #[test]
+    fn find_safe_proactive_cut_does_not_deadlock_on_orphan_tool_use() {
+        let root = SessionEntry::new(
+            None,
+            10,
+            EntryPayload::SessionCreated {
+                model: "m".to_owned(),
+                system_prompt: "s".to_owned(),
+                workspace_root: None,
+            },
+        );
+        let u1 = SessionEntry::new(
+            Some(root.id),
+            20,
+            EntryPayload::UserMessage {
+                content: vec![ContentBlock::text("turn 1")],
+            },
+        );
+        // 模拟中断遗留的无 ToolResults 孤儿 ToolUse
+        let orphan_tool_use = SessionEntry::new(
+            Some(u1.id),
+            30,
+            EntryPayload::AssistantMessage {
+                turn_id: TurnId::new(),
+                content: vec![ContentBlock::ToolUse {
+                    id: ToolCallId::new("orphan_call").unwrap(),
+                    name: "read_file".to_owned(),
+                    input: json!({}),
+                }],
+                usage: TokenUsage::default(),
+                stop_reason: StopReason::ToolUse,
+            },
+        );
+        let u2 = SessionEntry::new(
+            Some(orphan_tool_use.id),
+            40,
+            EntryPayload::UserMessage {
+                content: vec![ContentBlock::text("turn 2")],
+            },
+        );
+        let tail = vec![&u1, &orphan_tool_use, &u2];
+        assert_eq!(find_safe_proactive_cut(&tail, u2.id), Some(2));
+    }
+
+    struct ScriptedStreamProvider {
+        responses: Mutex<VecDeque<Vec<Result<ModelStreamEvent, ProviderError>>>>,
+    }
+
+    #[async_trait]
+    impl ModelProvider for ScriptedStreamProvider {
+        fn capabilities(&self) -> ProviderCapabilities {
+            ProviderCapabilities::default()
+        }
+
+        async fn stream(
+            &self,
+            _request: ModelRequest,
+        ) -> Result<crate::BoxStream<'static, Result<ModelStreamEvent, ProviderError>>, ProviderError>
+        {
+            let items = self.responses.lock().await.pop_front().unwrap();
+            Ok(Box::pin(stream::iter(items)))
+        }
+    }
+
+    #[tokio::test]
+    async fn consume_model_stream_handles_max_tokens_partial_tool_call_gracefully() {
+        let store1 = Arc::new(MemStore(Mutex::new(BTreeMap::new())));
+        let p1 = Arc::new(ScriptedStreamProvider {
+            responses: Mutex::new(VecDeque::from([vec![
+                Ok(ModelStreamEvent::TextDelta("partial answer ".to_owned())),
+                Ok(ModelStreamEvent::ToolCallStart {
+                    id: ToolCallId::new("cut_call").unwrap(),
+                    name: "slow_tool".to_owned(),
+                }),
+                Ok(ModelStreamEvent::ToolCallArgsDelta {
+                    id: ToolCallId::new("cut_call").unwrap(),
+                    delta: "{\"path\":\"trunc".to_owned(),
+                }),
+                Ok(ModelStreamEvent::Done {
+                    stop_reason: StopReason::MaxTokens,
+                }),
+            ]])),
+        });
+        let mut reg1 = ToolRegistry::new();
+        reg1.register(Arc::new(SlowTool {
+            sleep: Duration::from_millis(1),
+            override_timeout: None,
+        }))
+        .unwrap();
+        let (handle1, mut rx1) = AgentRuntime::spawn_new(
+            RuntimeConfig::new("m", "s", "."),
+            RuntimeDeps {
+                provider: p1,
+                store: store1,
+                sandbox: Arc::new(StubSandbox),
+                registry: Arc::new(reg1),
+                policy: PolicyEngine::safe_defaults(),
+                hooks: Vec::new(),
+                compactor: Arc::new(DeterministicCompactor),
+                estimator: Arc::new(HeuristicTokenEstimator),
+            },
+        )
+        .await
+        .unwrap();
+        let _ = rx1.recv().await;
+        handle1.prompt("trigger max_tokens").await.unwrap();
+        let mut stop1 = None;
+        let mut saw_tool_started = false;
+        while let Some(evt) = rx1.recv().await {
+            match evt {
+                AgentEvent::ToolStarted { .. } => saw_tool_started = true,
+                AgentEvent::TurnCompleted { stop_reason, .. } => {
+                    stop1 = Some(stop_reason);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(stop1, Some(StopReason::MaxTokens));
+        assert!(!saw_tool_started);
+        let _ = handle1.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn consume_model_stream_normalizes_end_turn_with_complete_tool_calls() {
+        let store2 = Arc::new(MemStore(Mutex::new(BTreeMap::new())));
+        let p2 = Arc::new(ScriptedStreamProvider {
+            responses: Mutex::new(VecDeque::from([
+                vec![
+                    Ok(ModelStreamEvent::ToolCallStart {
+                        id: ToolCallId::new("ok_call").unwrap(),
+                        name: "slow_tool".to_owned(),
+                    }),
+                    Ok(ModelStreamEvent::ToolCallArgsDelta {
+                        id: ToolCallId::new("ok_call").unwrap(),
+                        delta: "{}".to_owned(),
+                    }),
+                    Ok(ModelStreamEvent::ToolCallEnd {
+                        id: ToolCallId::new("ok_call").unwrap(),
+                    }),
+                    Ok(ModelStreamEvent::Done {
+                        stop_reason: StopReason::EndTurn,
+                    }),
+                ],
+                vec![
+                    Ok(ModelStreamEvent::TextDelta("tool finished ok".to_owned())),
+                    Ok(ModelStreamEvent::Done {
+                        stop_reason: StopReason::EndTurn,
+                    }),
+                ],
+            ])),
+        });
+        let mut reg2 = ToolRegistry::new();
+        reg2.register(Arc::new(SlowTool {
+            sleep: Duration::from_millis(1),
+            override_timeout: None,
+        }))
+        .unwrap();
+        let (handle2, mut rx2) = AgentRuntime::spawn_new(
+            RuntimeConfig::new("m", "s", "."),
+            RuntimeDeps {
+                provider: p2,
+                store: store2,
+                sandbox: Arc::new(StubSandbox),
+                registry: Arc::new(reg2),
+                policy: PolicyEngine::safe_defaults(),
+                hooks: Vec::new(),
+                compactor: Arc::new(DeterministicCompactor),
+                estimator: Arc::new(HeuristicTokenEstimator),
+            },
+        )
+        .await
+        .unwrap();
+        let _ = rx2.recv().await;
+        handle2.prompt("gateway stop with tool").await.unwrap();
+        let mut executed = false;
+        let mut stop2 = None;
+        while let Some(evt) = rx2.recv().await {
+            match evt {
+                AgentEvent::ToolFinished {
+                    is_error: false,
+                    output_preview,
+                    ..
+                } if output_preview.contains("completed") => {
+                    executed = true;
+                }
+                AgentEvent::TurnCompleted { stop_reason, .. } => {
+                    stop2 = Some(stop_reason);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(executed);
+        assert_eq!(stop2, Some(StopReason::EndTurn));
+        let _ = handle2.shutdown().await;
+    }
+
+    #[test]
+    fn find_safe_overflow_cut_preserves_latest_tool_results_step() {
+        let t = TurnId::new();
+        let u1 = SessionEntry::new(
+            None,
+            10,
+            EntryPayload::UserMessage {
+                content: vec![ContentBlock::text("investigate")],
+            },
+        );
+        let a1 = SessionEntry::new(
+            Some(u1.id),
+            20,
+            EntryPayload::AssistantMessage {
+                turn_id: t,
+                content: vec![ContentBlock::ToolUse {
+                    id: ToolCallId::new("c1").unwrap(),
+                    name: "read".to_owned(),
+                    input: json!({}),
+                }],
+                usage: TokenUsage::default(),
+                stop_reason: StopReason::ToolUse,
+            },
+        );
+        let tr1 = SessionEntry::new(
+            Some(a1.id),
+            30,
+            EntryPayload::ToolResults {
+                turn_id: t,
+                results: vec![ContentBlock::tool_result_text(
+                    ToolCallId::new("c1").unwrap(),
+                    "step1",
+                    false,
+                )],
+                delegated_usage: TokenUsage::default(),
+            },
+        );
+        let a2 = SessionEntry::new(
+            Some(tr1.id),
+            40,
+            EntryPayload::AssistantMessage {
+                turn_id: t,
+                content: vec![ContentBlock::ToolUse {
+                    id: ToolCallId::new("c2").unwrap(),
+                    name: "read".to_owned(),
+                    input: json!({}),
+                }],
+                usage: TokenUsage::default(),
+                stop_reason: StopReason::ToolUse,
+            },
+        );
+        let tr2 = SessionEntry::new(
+            Some(a2.id),
+            50,
+            EntryPayload::ToolResults {
+                turn_id: t,
+                results: vec![ContentBlock::tool_result_text(
+                    ToolCallId::new("c2").unwrap(),
+                    "latest_result",
+                    false,
+                )],
+                delegated_usage: TokenUsage::default(),
+            },
+        );
+        let tail = vec![&u1, &a1, &tr1, &a2, &tr2];
+        // 应保留最新的 (a2, tr2) 对，只压缩 [u1, a1, tr1]
+        assert_eq!(find_safe_overflow_cut(&tail, u1.id), 3);
+    }
+
+    struct GateTool {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl crate::ports::Tool for GateTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "slow_tool".to_owned(),
+                description: "gate".to_owned(),
+                input_schema: json!({"type": "object"}),
+                concurrency: medal_protocol::ConcurrencySafety::ReadOnlyParallel,
+                capability: medal_protocol::CapabilityKind::FsRead,
+            }
+        }
+
+        async fn execute(
+            &self,
+            _ctx: crate::ports::ToolContext,
+            _input: Value,
+        ) -> Result<crate::ports::ToolOutput, crate::error::ToolError> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(crate::ports::ToolOutput::text("ok"))
+        }
+    }
+
+    #[tokio::test]
+    async fn mid_turn_config_commands_do_not_interleave_tool_use_and_results() {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+
+        let store = Arc::new(MemStore(Mutex::new(BTreeMap::new())));
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(GateTool {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        }))
+        .unwrap();
+        let (handle, mut events) = AgentRuntime::spawn_new(
+            RuntimeConfig::new("m", "s", "."),
+            RuntimeDeps {
+                provider: Arc::new(SingleToolCallProvider {
+                    called: std::sync::atomic::AtomicBool::new(false),
+                }),
+                store: Arc::clone(&store) as Arc<dyn SessionStore>,
+                sandbox: Arc::new(StubSandbox),
+                registry: Arc::new(reg),
+                policy: PolicyEngine::safe_defaults(),
+                hooks: Vec::new(),
+                compactor: Arc::new(DeterministicCompactor),
+                estimator: Arc::new(HeuristicTokenEstimator),
+            },
+        )
+        .await
+        .unwrap();
+        let sid = handle.session_id();
+        let _ = events.recv().await;
+
+        handle.prompt("start").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .unwrap();
+
+        handle.set_policy_mode(PolicyMode::AutoEdit).await.unwrap();
+        handle
+            .set_thinking(ThinkingConfig::adaptive(
+                medal_protocol::ReasoningEffort::High,
+            ))
+            .await
+            .unwrap();
+        handle.rename_session("deferred title").await.unwrap();
+
+        release.notify_one();
+        let mut saw_renamed = false;
+        while let Some(evt) = events.recv().await {
+            match evt {
+                AgentEvent::SessionRenamed { title } if title == "deferred title" => {
+                    saw_renamed = true;
+                }
+                AgentEvent::TurnCompleted { .. } => break,
+                _ => {}
+            }
+        }
+        assert!(saw_renamed);
+
+        // 验证 AssistantMessage(ToolUse) 紧邻 ToolResults，配置变更节点统一落在 Turn 尾部
+        let entries = store.load_entries(&sid).await.unwrap();
+        let asst_tool_pos = entries
+            .iter()
+            .position(|e| matches!(e.payload, EntryPayload::AssistantMessage { .. }))
+            .unwrap();
+        assert!(matches!(
+            entries[asst_tool_pos + 1].payload,
+            EntryPayload::ToolResults { .. }
+        ));
+        assert!(
+            entries
+                .iter()
+                .any(|e| matches!(e.payload, EntryPayload::PolicyModeChanged { .. }))
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|e| matches!(e.payload, EntryPayload::ThinkingChanged { .. }))
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|e| matches!(e.payload, EntryPayload::SessionRenamed { .. }))
+        );
         let _ = handle.shutdown().await;
     }
 }

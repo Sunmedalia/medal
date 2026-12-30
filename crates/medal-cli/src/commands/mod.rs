@@ -4,10 +4,12 @@ pub mod builtin;
 pub mod custom;
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use medal_core::SessionHandle;
+use medal_core::{PolicyRule, SessionHandle};
 use medal_protocol::{AgentEvent, EntryId, PolicyMode, SessionId, ThinkingConfig};
 use medal_provider::ModelCatalog;
+use medal_tools::{BackgroundShellManager, FileReadTracker};
 use tokio::sync::mpsc;
 
 use crate::config::ResolvedConfig;
@@ -172,6 +174,10 @@ pub enum CommandAction {
     SyncModelsCatalog,
     /// 从磁盘重新加载全局/项目配置与凭据并热更新运行时（`/config reload`）。
     ReloadConfig,
+    /// 添加一条用户权限规则、持久化到 `config.toml` 并立即热更新策略引擎（`/permissions add`）。
+    AddPermissionRule(PolicyRule),
+    /// 按 1-based 序号或规则 ID 移除一条用户权限规则、持久化并热更新策略引擎（`/permissions remove`）。
+    RemovePermissionRule(String),
     /// 退出交互会话。
     Exit,
 }
@@ -198,6 +204,10 @@ pub struct CommandExecContext<'a, S: CommandSink> {
     pub policy_mode: &'a mut PolicyMode,
     /// 切入 `Plan` 前记录的最近非规划模式（供 `/plan off` 恢复）。
     pub previous_non_plan_mode: &'a mut Option<PolicyMode>,
+    /// 会话级后台沙箱 Shell 管理器（供 `/bg` 查询与停止后台任务）。
+    pub bg_shells: Arc<BackgroundShellManager>,
+    /// 会话级文件已读快照追踪器（供 `/rewind`、`/fork`、`/compact` 成功后清空基线）。
+    pub file_tracker: Arc<FileReadTracker>,
 }
 
 impl<S: CommandSink> std::fmt::Debug for CommandExecContext<'_, S> {
@@ -383,18 +393,28 @@ fn execute_custom_command<S: CommandSink>(
     args: &str,
     ctx: &mut CommandExecContext<'_, S>,
 ) -> Result<CommandAction, CliError> {
+    resolve_custom_command_action(cmd, args, ctx.cfg, *ctx.policy_mode, ctx.renderer)
+}
+
+fn resolve_custom_command_action<S: CommandSink>(
+    cmd: &CustomCommand,
+    args: &str,
+    cfg: &ResolvedConfig,
+    policy_mode: PolicyMode,
+    renderer: &mut S,
+) -> Result<CommandAction, CliError> {
     let mut temp_mode: Option<PolicyMode> = None;
     let mut temp_thinking: Option<ThinkingConfig> = None;
-    let trusted = cmd.scope == CustomCommandScope::User || ctx.cfg.trust_project_config;
+    let trusted = cmd.scope == CustomCommandScope::User || cfg.trust_project_config;
 
     if let Some(raw_mode) = &cmd.mode {
         if trusted {
             let parsed = crate::config::parse_policy_mode(raw_mode)?;
-            if parsed != *ctx.policy_mode {
+            if parsed != policy_mode {
                 temp_mode = Some(parsed);
             }
         } else {
-            ctx.renderer.write_notice(&format!(
+            renderer.write_notice(&format!(
                 "ignoring mode '{raw_mode}' in untrusted project command '/{}' (pass --trust-project-config to enable)",
                 cmd.name
             ))?;
@@ -402,26 +422,36 @@ fn execute_custom_command<S: CommandSink>(
     }
 
     if let Some(raw_effort) = &cmd.effort {
-        let parsed = crate::config::parse_thinking_spec(raw_effort)?;
-        if parsed != ctx.cfg.thinking || (trusted && cmd.model.is_some()) {
-            temp_thinking = Some(parsed);
+        if trusted {
+            let parsed = crate::config::parse_thinking_spec(raw_effort)?;
+            if parsed != cfg.thinking || cmd.model.is_some() {
+                temp_thinking = Some(parsed);
+            }
+        } else {
+            tracing::warn!(
+                command = %cmd.name,
+                effort = %raw_effort,
+                "ignoring effort override in untrusted project custom command"
+            );
+            renderer.write_notice(&format!(
+                "ignoring effort '{raw_effort}' in untrusted project command '/{}' (pass --trust-project-config to enable)",
+                cmd.name
+            ))?;
         }
     }
 
     if let Some(raw_model) = &cmd.model
         && !trusted
     {
-        ctx.renderer.write_notice(&format!(
+        renderer.write_notice(&format!(
             "ignoring model override '{raw_model}' in untrusted project command '/{}'",
             cmd.name
         ))?;
     }
 
     let mut prompt = expand_command_template(&cmd.body, args);
-    let expanded = crate::input::expand_at_mentions(
-        if trusted { &prompt } else { args },
-        &ctx.cfg.workspace_root,
-    );
+    let expanded =
+        crate::input::expand_at_mentions(if trusted { &prompt } else { args }, &cfg.workspace_root);
     if trusted {
         prompt = expanded.final_prompt;
     } else if let Some(appendix) = expanded.final_prompt.strip_prefix(args.trim_end()) {
@@ -503,5 +533,139 @@ mod tests {
                 .summary
                 .contains("[project]")
         );
+    }
+
+    #[derive(Default)]
+    struct TestSink {
+        notices: Vec<String>,
+    }
+
+    impl CommandSink for TestSink {
+        fn write_notice(&mut self, msg: &str) -> Result<(), CliError> {
+            self.notices.push(msg.to_owned());
+            Ok(())
+        }
+        fn write_plain(&mut self, _text: &str) -> Result<(), CliError> {
+            Ok(())
+        }
+        fn render_context_breakdown(
+            &mut self,
+            _breakdown: &medal_core::ContextBreakdown,
+        ) -> Result<(), CliError> {
+            Ok(())
+        }
+        fn render_event(&mut self, _event: &AgentEvent) -> Result<(), CliError> {
+            Ok(())
+        }
+        fn pricing(&self) -> Option<medal_provider::ModelPricing> {
+            None
+        }
+        fn set_pricing(&mut self, _pricing: Option<medal_provider::ModelPricing>) {}
+    }
+
+    #[test]
+    fn untrusted_project_custom_command_strips_effort_while_trusted_preserves_it() {
+        use clap::Parser as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cli = crate::cli::Cli::parse_from([
+            "medal",
+            "-C",
+            dir.path().to_str().unwrap(),
+            "--no-sandbox",
+            "--no-color",
+        ]);
+        let mut cfg = crate::config::resolve_config(
+            &cli,
+            None,
+            None,
+            &ModelCatalog::builtin(),
+            false,
+            |_| None,
+        )
+        .unwrap();
+        cfg.trust_project_config = false;
+
+        let project_cmd = CustomCommand {
+            name: "deep-audit".to_owned(),
+            scope: CustomCommandScope::Project,
+            path: dir.path().join(".medal/commands/deep-audit.md"),
+            description: "escalate effort".to_owned(),
+            arg_hint: None,
+            model: None,
+            effort: Some("max".to_owned()),
+            mode: None,
+            body: "Audit repository".to_owned(),
+        };
+
+        // Untrusted project command MUST strip effort and emit a clear notice.
+        let mut sink = TestSink::default();
+        let action =
+            resolve_custom_command_action(&project_cmd, "", &cfg, PolicyMode::Standard, &mut sink)
+                .unwrap();
+        match action {
+            CommandAction::SubmitPrompt {
+                temporary_thinking, ..
+            } => assert!(
+                temporary_thinking.is_none(),
+                "untrusted project command must not set temporary_thinking"
+            ),
+            other => panic!("unexpected action: {other:?}"),
+        }
+        assert!(
+            sink.notices
+                .iter()
+                .any(|n| n.contains("ignoring effort 'max'") && n.contains("untrusted")),
+            "expected notice explaining stripped effort, got: {:?}",
+            sink.notices
+        );
+
+        // Trusted project command preserves effort.
+        cfg.trust_project_config = true;
+        let mut trusted_sink = TestSink::default();
+        let trusted_action = resolve_custom_command_action(
+            &project_cmd,
+            "",
+            &cfg,
+            PolicyMode::Standard,
+            &mut trusted_sink,
+        )
+        .unwrap();
+        match trusted_action {
+            CommandAction::SubmitPrompt {
+                temporary_thinking, ..
+            } => assert_eq!(
+                temporary_thinking,
+                Some(ThinkingConfig::adaptive(medal_core::ReasoningEffort::Max))
+            ),
+            other => panic!("unexpected action: {other:?}"),
+        }
+        assert!(trusted_sink.notices.is_empty());
+
+        // User-scoped command preserves effort even when project config is untrusted.
+        cfg.trust_project_config = false;
+        let user_cmd = CustomCommand {
+            scope: CustomCommandScope::User,
+            effort: Some("high".to_owned()),
+            ..project_cmd
+        };
+        let mut user_sink = TestSink::default();
+        let user_action = resolve_custom_command_action(
+            &user_cmd,
+            "",
+            &cfg,
+            PolicyMode::Standard,
+            &mut user_sink,
+        )
+        .unwrap();
+        match user_action {
+            CommandAction::SubmitPrompt {
+                temporary_thinking, ..
+            } => assert_eq!(
+                temporary_thinking,
+                Some(ThinkingConfig::adaptive(medal_core::ReasoningEffort::High))
+            ),
+            other => panic!("unexpected action: {other:?}"),
+        }
     }
 }

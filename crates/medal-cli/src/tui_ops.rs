@@ -17,7 +17,7 @@ use crate::catalog_cache::fetch_and_cache_catalog;
 use crate::config::{ApiKeySource, ResolvedConfig, resolve_api_key_with_source};
 use crate::controller::SessionController;
 use crate::doctor::{
-    DiagnosticSeverity, RepairActionKind, collect_diagnostics, execute_local_repair,
+    DiagnosticSeverity, RepairActionKind, collect_diagnostics_async, execute_local_repair,
 };
 use crate::error::CliError;
 use crate::tui_bridge::{
@@ -246,15 +246,16 @@ pub(crate) fn build_settings_snapshot(
     }
 }
 
-/// 将诊断引擎结果转换为 `/doctor` 浮窗渲染条目。
-pub(crate) fn build_doctor_items(ctrl: &SessionController) -> Vec<DoctorCheckItem> {
-    collect_diagnostics(
-        &ctrl.cfg,
-        &ctrl.auth_path,
-        &ctrl.global_config_path,
+/// 将诊断引擎结果转换为 `/doctor` 浮窗渲染条目（在阻塞线程池异步执行，避免阻塞 TUI 循环）。
+pub(crate) async fn build_doctor_items(ctrl: &SessionController) -> Vec<DoctorCheckItem> {
+    collect_diagnostics_async(
+        ctrl.cfg.clone(),
+        ctrl.auth_path.clone(),
+        ctrl.global_config_path.clone(),
         ctrl.registry.custom_command_count(),
-        &ctrl.startup_issues,
+        ctrl.startup_issues.clone(),
     )
+    .await
     .into_iter()
     .map(|c| DoctorCheckItem {
         id: c.id,
@@ -390,9 +391,9 @@ pub(crate) fn open_settings_overlay(ctx: &mut BridgeCtx) {
         .apply_tui_event(TuiEvent::OpenSettingsOverlay(snapshot), width);
 }
 
-pub(crate) fn open_doctor_overlay(ctx: &mut BridgeCtx) {
+pub(crate) async fn open_doctor_overlay(ctx: &mut BridgeCtx) {
     let width = current_terminal_width(&ctx.terminal);
-    let checks = build_doctor_items(&ctx.ctrl);
+    let checks = build_doctor_items(&ctx.ctrl).await;
     ctx.state
         .apply_tui_event(TuiEvent::OpenDoctorOverlay(checks), width);
 }
@@ -645,10 +646,22 @@ pub(crate) async fn handle_update_setting(
     if key == "show_live_thinking" {
         let expanded = value.trim().eq_ignore_ascii_case("true");
         ctx.state.show_live_thinking = expanded;
-        let msg = if expanded {
-            "Live thinking preview set to expanded".to_owned()
+        ctx.ctrl.cfg.show_live_thinking = expanded;
+        ctx.ctrl.cfg.tui.show_live_thinking = expanded;
+        let status_msg = if ctx.ctrl.cfg.ephemeral {
+            Some((
+                if expanded {
+                    "Live thinking preview set to expanded (--ephemeral)".to_owned()
+                } else {
+                    "Live thinking preview set to collapsed (--ephemeral)".to_owned()
+                },
+                false,
+            ))
         } else {
-            "Live thinking preview set to collapsed".to_owned()
+            match ctx.ctrl.save_show_live_thinking(expanded) {
+                Ok(()) => Some((format!("Saved tui.show_live_thinking = {expanded}"), false)),
+                Err(err) => Some((err.to_string(), true)),
+            }
         };
         ctx.state.apply_tui_event(
             TuiEvent::SettingsUpdated {
@@ -657,7 +670,7 @@ pub(crate) async fn handle_update_setting(
                     ctx.state.show_live_thinking,
                     ctx.state.is_fullscreen(),
                 ),
-                status_msg: Some((msg, false)),
+                status_msg,
             },
             width,
         );
@@ -759,6 +772,11 @@ fn sync_tui_setting_live(ctx: &mut BridgeCtx, key: &str, width: u16) -> Result<(
 }
 
 fn sync_tui_prefs_from_ctrl(ctx: &mut BridgeCtx, width: u16) {
+    ctx.state.show_live_thinking = ctx.ctrl.cfg.show_live_thinking;
+    ctx.state.apply_tui_event(
+        TuiEvent::ThemeUpdated(ctx.ctrl.cfg.tui_theme.clone()),
+        width,
+    );
     if ctx.state.status_bar != ctx.ctrl.cfg.tui.status_bar {
         ctx.state.apply_tui_event(
             TuiEvent::StatusBarConfigUpdated(Box::new(ctx.ctrl.cfg.tui.status_bar.clone())),
@@ -896,7 +914,7 @@ pub(crate) async fn handle_doctor_repair(ctx: &mut BridgeCtx, repair_id: &str) {
         handle_sync_models_catalog(ctx);
         ctx.state.apply_tui_event(
             TuiEvent::DoctorUpdated {
-                checks: build_doctor_items(&ctx.ctrl),
+                checks: build_doctor_items(&ctx.ctrl).await,
                 status_msg: Some((
                     "Started models.dev catalog sync in background".to_owned(),
                     false,
@@ -907,13 +925,13 @@ pub(crate) async fn handle_doctor_repair(ctx: &mut BridgeCtx, repair_id: &str) {
         return;
     }
     if repair_id == "install_linux_sandbox" {
-        handle_install_linux_sandbox(ctx);
+        handle_install_linux_sandbox(ctx).await;
         return;
     }
     if ctx.state.is_busy() || ctx.state.compacting {
         ctx.state.apply_tui_event(
             TuiEvent::DoctorUpdated {
-                checks: build_doctor_items(&ctx.ctrl),
+                checks: build_doctor_items(&ctx.ctrl).await,
                 status_msg: Some((
                     "Wait for the current task to finish before repairing".to_owned(),
                     true,
@@ -942,7 +960,7 @@ pub(crate) async fn handle_doctor_repair(ctx: &mut BridgeCtx, repair_id: &str) {
         };
         ctx.state.apply_tui_event(
             TuiEvent::DoctorUpdated {
-                checks: build_doctor_items(&ctx.ctrl),
+                checks: build_doctor_items(&ctx.ctrl).await,
                 status_msg: Some((msg, false)),
             },
             width,
@@ -950,20 +968,21 @@ pub(crate) async fn handle_doctor_repair(ctx: &mut BridgeCtx, repair_id: &str) {
         return;
     }
 
-    let checks = collect_diagnostics(
-        &ctx.ctrl.cfg,
-        &ctx.ctrl.auth_path,
-        &ctx.ctrl.global_config_path,
+    let checks = collect_diagnostics_async(
+        ctx.ctrl.cfg.clone(),
+        ctx.ctrl.auth_path.clone(),
+        ctx.ctrl.global_config_path.clone(),
         ctx.ctrl.registry.custom_command_count(),
-        &ctx.ctrl.startup_issues,
-    );
+        ctx.ctrl.startup_issues.clone(),
+    )
+    .await;
     let Some(repair) = checks
         .into_iter()
         .find_map(|c| c.repair.filter(|r| r.stable_id() == repair_id))
     else {
         ctx.state.apply_tui_event(
             TuiEvent::DoctorUpdated {
-                checks: build_doctor_items(&ctx.ctrl),
+                checks: build_doctor_items(&ctx.ctrl).await,
                 status_msg: Some((
                     format!("repair '{repair_id}' is no longer applicable"),
                     true,
@@ -983,7 +1002,7 @@ pub(crate) async fn handle_doctor_repair_all(ctx: &mut BridgeCtx) {
     if ctx.state.is_busy() || ctx.state.compacting {
         ctx.state.apply_tui_event(
             TuiEvent::DoctorUpdated {
-                checks: build_doctor_items(&ctx.ctrl),
+                checks: build_doctor_items(&ctx.ctrl).await,
                 status_msg: Some((
                     "Wait for the current task to finish before running repairs".to_owned(),
                     true,
@@ -993,13 +1012,14 @@ pub(crate) async fn handle_doctor_repair_all(ctx: &mut BridgeCtx) {
         );
         return;
     }
-    let checks = collect_diagnostics(
-        &ctx.ctrl.cfg,
-        &ctx.ctrl.auth_path,
-        &ctx.ctrl.global_config_path,
+    let checks = collect_diagnostics_async(
+        ctx.ctrl.cfg.clone(),
+        ctx.ctrl.auth_path.clone(),
+        ctx.ctrl.global_config_path.clone(),
         ctx.ctrl.registry.custom_command_count(),
-        &ctx.ctrl.startup_issues,
-    );
+        ctx.ctrl.startup_issues.clone(),
+    )
+    .await;
     let mut repaired = 0usize;
     let mut first_err: Option<CliError> = None;
     for c in checks {
@@ -1032,7 +1052,7 @@ pub(crate) async fn handle_refresh_doctor(ctx: &mut BridgeCtx) {
     if ctx.state.is_busy() || ctx.state.compacting {
         ctx.state.apply_tui_event(
             TuiEvent::DoctorUpdated {
-                checks: build_doctor_items(&ctx.ctrl),
+                checks: build_doctor_items(&ctx.ctrl).await,
                 status_msg: Some((
                     "Wait for the current task to finish before refreshing".to_owned(),
                     true,
@@ -1046,7 +1066,7 @@ pub(crate) async fn handle_refresh_doctor(ctx: &mut BridgeCtx) {
     refresh_all_ui_snapshots(ctx, None).await;
     ctx.state.apply_tui_event(
         TuiEvent::DoctorUpdated {
-            checks: build_doctor_items(&ctx.ctrl),
+            checks: build_doctor_items(&ctx.ctrl).await,
             status_msg: Some(("Rechecked environment diagnostics".to_owned(), false)),
         },
         width,
@@ -1079,7 +1099,7 @@ async fn apply_doctor_result(ctx: &mut BridgeCtx, res: Result<String, CliError>)
     };
     ctx.state.apply_tui_event(
         TuiEvent::DoctorUpdated {
-            checks: build_doctor_items(&ctx.ctrl),
+            checks: build_doctor_items(&ctx.ctrl).await,
             status_msg,
         },
         width,
@@ -1090,12 +1110,12 @@ pub(crate) fn handle_sync_models_catalog(ctx: &mut BridgeCtx) {
     sync_catalog(ctx, false);
 }
 
-fn handle_install_linux_sandbox(ctx: &mut BridgeCtx) {
+async fn handle_install_linux_sandbox(ctx: &mut BridgeCtx) {
     let width = current_terminal_width(&ctx.terminal);
     if ctx.sandbox_installing {
         ctx.state.apply_tui_event(
             TuiEvent::DoctorUpdated {
-                checks: build_doctor_items(&ctx.ctrl),
+                checks: build_doctor_items(&ctx.ctrl).await,
                 status_msg: Some((
                     "Linux sandbox install already in progress".to_owned(),
                     false,
@@ -1108,7 +1128,7 @@ fn handle_install_linux_sandbox(ctx: &mut BridgeCtx) {
     if !ctx.ctrl.cfg.medal_home.is_absolute() {
         ctx.state.apply_tui_event(
             TuiEvent::DoctorUpdated {
-                checks: build_doctor_items(&ctx.ctrl),
+                checks: build_doctor_items(&ctx.ctrl).await,
                 status_msg: Some((
                     "Set HOME to an absolute directory before installing medal-bwrap".to_owned(),
                     true,
@@ -1126,7 +1146,7 @@ fn handle_install_linux_sandbox(ctx: &mut BridgeCtx) {
     );
     ctx.state.apply_tui_event(
         TuiEvent::DoctorUpdated {
-            checks: build_doctor_items(&ctx.ctrl),
+            checks: build_doctor_items(&ctx.ctrl).await,
             status_msg: Some(("Downloading medal-bwrap in background…".to_owned(), false)),
         },
         width,
@@ -1295,9 +1315,10 @@ pub(crate) async fn handle_background_result(res: BackgroundResult, ctx: &mut Br
             };
             refresh_all_ui_snapshots(ctx, None).await;
             if matches!(&ctx.state.overlay, Some(ActiveOverlay::Doctor(_))) {
+                let checks = build_doctor_items(&ctx.ctrl).await;
                 ctx.state.apply_tui_event(
                     TuiEvent::DoctorUpdated {
-                        checks: build_doctor_items(&ctx.ctrl),
+                        checks,
                         status_msg: Some((text.clone(), is_error)),
                     },
                     width,
@@ -1330,10 +1351,9 @@ pub(crate) async fn handle_rename_session(ctx: &mut BridgeCtx, sid: SessionId, t
                 && let Ok(snap) = ctx.ctrl.wired.handle.snapshot().await
             {
                 let width = current_terminal_width(&ctx.terminal);
-                ctx.state.apply_tui_event(
-                    TuiEvent::SessionUpdated(build_session_info(&ctx.ctrl, &snap)),
-                    width,
-                );
+                let info = build_session_info(&ctx.ctrl, &snap).await;
+                ctx.state
+                    .apply_tui_event(TuiEvent::SessionUpdated(info), width);
             }
             (format!("Renamed session to '{title}'"), false)
         }
@@ -1382,10 +1402,9 @@ pub(crate) async fn refresh_all_ui_snapshots(ctx: &mut BridgeCtx, auth_notice: O
     if !(ctx.state.is_busy() || ctx.state.compacting)
         && let Ok(snap) = ctx.ctrl.wired.handle.snapshot().await
     {
-        ctx.state.apply_tui_event(
-            TuiEvent::SessionUpdated(build_session_info(&ctx.ctrl, &snap)),
-            width,
-        );
+        let info = build_session_info(&ctx.ctrl, &snap).await;
+        ctx.state
+            .apply_tui_event(TuiEvent::SessionUpdated(info), width);
     }
     match &ctx.state.overlay {
         Some(ActiveOverlay::Auth(_)) => {
@@ -1412,9 +1431,10 @@ pub(crate) async fn refresh_all_ui_snapshots(ctx: &mut BridgeCtx, auth_notice: O
             );
         }
         Some(ActiveOverlay::Doctor(_)) => {
+            let checks = build_doctor_items(&ctx.ctrl).await;
             ctx.state.apply_tui_event(
                 TuiEvent::DoctorUpdated {
-                    checks: build_doctor_items(&ctx.ctrl),
+                    checks,
                     status_msg: auth_notice.map(|m| (m, false)),
                 },
                 width,

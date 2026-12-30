@@ -186,7 +186,10 @@ pub fn collect_diagnostics(
     });
 
     // 2. OS Sandbox
-    checks.push(check_sandbox_diagnostic(cfg.sandbox_enabled));
+    checks.push(check_sandbox_diagnostic(
+        cfg.sandbox_enabled,
+        &cfg.workspace_root,
+    ));
 
     // HOME 缺失时，不能将工作目录下的 .medal 当成用户级配置或自动修复它。
     if global_config_path.is_absolute() && auth_path.is_absolute() {
@@ -206,6 +209,22 @@ pub fn collect_diagnostics(
             summary: "disabled because HOME is missing or relative".to_owned(),
             detail: "Set HOME to an absolute directory to use global config and auth.json."
                 .to_owned(),
+            repair: None,
+            safe_auto_fix: false,
+        });
+    }
+
+    // 4b. Unknown/suspicious config.toml keys
+    if !cfg.config_warnings.is_empty() {
+        checks.push(DiagnosticCheck {
+            id: "config_warnings".to_owned(),
+            title: "config warnings".to_owned(),
+            severity: DiagnosticSeverity::Warn,
+            summary: format!(
+                "{} unknown config key(s) detected",
+                cfg.config_warnings.len()
+            ),
+            detail: cfg.config_warnings.join("; "),
             repair: None,
             safe_auto_fix: false,
         });
@@ -276,6 +295,38 @@ pub fn collect_diagnostics(
     checks
 }
 
+/// 在后台阻塞线程池（`tokio::task::spawn_blocking`）中异步执行完整健康诊断，
+/// 避免全量会话 JSONL 校验、OS 沙箱活体探测与 Git 子进程阻塞 Tokio 运行时。
+pub async fn collect_diagnostics_async(
+    cfg: ResolvedConfig,
+    auth_path: PathBuf,
+    global_config_path: PathBuf,
+    custom_command_count: usize,
+    startup_issues: Vec<StartupIssue>,
+) -> Vec<DiagnosticCheck> {
+    tokio::task::spawn_blocking(move || {
+        collect_diagnostics(
+            &cfg,
+            &auth_path,
+            &global_config_path,
+            custom_command_count,
+            &startup_issues,
+        )
+    })
+    .await
+    .unwrap_or_else(|err| {
+        vec![DiagnosticCheck {
+            id: "doctor_internal".to_owned(),
+            title: "doctor runner".to_owned(),
+            severity: DiagnosticSeverity::Error,
+            summary: format!("diagnostics task failed: {err}"),
+            detail: "Background diagnostic worker panicked or was cancelled.".to_owned(),
+            repair: None,
+            safe_auto_fix: false,
+        }]
+    })
+}
+
 fn sandbox_check(
     severity: DiagnosticSeverity,
     summary: String,
@@ -293,9 +344,9 @@ fn sandbox_check(
     }
 }
 
-fn check_sandbox_diagnostic(enabled: bool) -> DiagnosticCheck {
+fn check_sandbox_diagnostic(enabled: bool, workspace_root: &Path) -> DiagnosticCheck {
     match std::env::consts::OS {
-        "macos" => check_macos_sandbox_diagnostic(enabled),
+        "macos" => check_macos_sandbox_diagnostic(enabled, workspace_root),
         "linux" => check_linux_sandbox_diagnostic(enabled),
         other => sandbox_check(
             if enabled {
@@ -314,39 +365,81 @@ fn check_sandbox_diagnostic(enabled: bool) -> DiagnosticCheck {
     }
 }
 
-fn check_macos_sandbox_diagnostic(enabled: bool) -> DiagnosticCheck {
-    if !Path::new("/usr/bin/sandbox-exec").is_file() {
-        return sandbox_check(
-            if enabled {
-                DiagnosticSeverity::Error
-            } else {
-                DiagnosticSeverity::Warn
-            },
-            "/usr/bin/sandbox-exec missing".to_owned(),
-            "Seatbelt binary missing; pass --no-sandbox only if workspace is trusted.".to_owned(),
-            None,
-        );
+fn check_macos_sandbox_diagnostic(enabled: bool, workspace_root: &Path) -> DiagnosticCheck {
+    #[cfg(target_os = "macos")]
+    {
+        let health = medal_sandbox::probe_seatbelt_health(workspace_root);
+        classify_macos_seatbelt_health(&health, enabled)
     }
-    if enabled {
-        sandbox_check(
-            DiagnosticSeverity::Ok,
-            "macOS Seatbelt (/usr/bin/sandbox-exec, built-in)".to_owned(),
-            "Built-in macOS Seatbelt process sandbox is available; no extra download required."
-                .to_owned(),
-            None,
-        )
-    } else {
-        sandbox_check(
-            DiagnosticSeverity::Warn,
-            "disabled (--no-sandbox / config); built-in Seatbelt available".to_owned(),
-            "OS process isolation is turned off; WorkspacePathGuard remains active. Built-in /usr/bin/sandbox-exec needs no download; enable sandbox in /settings.".to_owned(),
-            None,
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = workspace_root;
+        classify_macos_seatbelt_health(
+            &medal_sandbox::SeatbeltHealth::ExecutionFailed {
+                detail: "Seatbelt is only supported on macOS".to_owned(),
+            },
+            enabled,
         )
     }
 }
 
+/// 将 macOS Seatbelt 活体探测结果映射为结构化诊断条目（跨平台纯函数，便于单元测试覆盖全部变体）。
+pub fn classify_macos_seatbelt_health(
+    health: &medal_sandbox::SeatbeltHealth,
+    enabled: bool,
+) -> DiagnosticCheck {
+    let failure_sev = if enabled {
+        DiagnosticSeverity::Error
+    } else {
+        DiagnosticSeverity::Warn
+    };
+    match health {
+        medal_sandbox::SeatbeltHealth::Ready { binary } if enabled => sandbox_check(
+            DiagnosticSeverity::Ok,
+            format!("macOS Seatbelt ({}, verified ready)", binary.display()),
+            "Built-in macOS Seatbelt process sandbox verified ready; no extra download required."
+                .to_owned(),
+            None,
+        ),
+        medal_sandbox::SeatbeltHealth::Ready { binary } => sandbox_check(
+            DiagnosticSeverity::Warn,
+            format!(
+                "disabled (--no-sandbox / config); built-in Seatbelt ready ({})",
+                binary.display()
+            ),
+            "OS process isolation is turned off; WorkspacePathGuard remains active. Built-in /usr/bin/sandbox-exec verified ready; enable sandbox in /settings.".to_owned(),
+            None,
+        ),
+        medal_sandbox::SeatbeltHealth::Missing => sandbox_check(
+            failure_sev,
+            "/usr/bin/sandbox-exec missing".to_owned(),
+            "Seatbelt binary missing; pass --no-sandbox only if workspace is trusted.".to_owned(),
+            None,
+        ),
+        medal_sandbox::SeatbeltHealth::NestedOrRestricted { binary, stderr } => sandbox_check(
+            failure_sev,
+            format!(
+                "macOS Seatbelt nested or restricted ({})",
+                binary.display()
+            ),
+            format!(
+                "{stderr}. Nested sandboxes or restricted environments cannot apply Seatbelt profiles; run outside the outer sandbox or pass --no-sandbox only for trusted workspaces."
+            ),
+            None,
+        ),
+        medal_sandbox::SeatbeltHealth::ExecutionFailed { detail } => sandbox_check(
+            failure_sev,
+            "macOS Seatbelt probe failed".to_owned(),
+            format!(
+                "{detail}. Pass --no-sandbox only for trusted workspaces."
+            ),
+            None,
+        ),
+    }
+}
+
 fn check_linux_sandbox_diagnostic(enabled: bool) -> DiagnosticCheck {
-    let can_install_hosted = std::env::consts::ARCH == "x86_64";
+    let can_install_hosted = matches!(std::env::consts::ARCH, "x86_64" | "aarch64");
     let install_repair = can_install_hosted.then_some(RepairActionKind::InstallLinuxSandbox);
     let failure_sev = if enabled {
         DiagnosticSeverity::Error
@@ -1206,14 +1299,82 @@ mod tests {
             "Install medal-bwrap"
         );
 
-        let disabled = check_sandbox_diagnostic(false);
+        let ws = tempdir().unwrap();
+        let disabled = check_sandbox_diagnostic(false, ws.path());
         assert_eq!(disabled.id, "os_sandbox");
         assert!(matches!(
             disabled.severity,
             DiagnosticSeverity::Warn | DiagnosticSeverity::Error
         ));
 
-        let enabled = check_sandbox_diagnostic(true);
+        let enabled = check_sandbox_diagnostic(true, ws.path());
         assert_eq!(enabled.id, "os_sandbox");
+
+        // Verify all SeatbeltHealth variants map to clear diagnostics
+        let ready = classify_macos_seatbelt_health(
+            &medal_sandbox::SeatbeltHealth::Ready {
+                binary: PathBuf::from("/usr/bin/sandbox-exec"),
+            },
+            true,
+        );
+        assert_eq!(ready.severity, DiagnosticSeverity::Ok);
+        assert!(ready.summary.contains("verified ready"));
+
+        let missing = classify_macos_seatbelt_health(&medal_sandbox::SeatbeltHealth::Missing, true);
+        assert_eq!(missing.severity, DiagnosticSeverity::Error);
+        assert!(missing.summary.contains("missing"));
+
+        let nested = classify_macos_seatbelt_health(
+            &medal_sandbox::SeatbeltHealth::NestedOrRestricted {
+                binary: PathBuf::from("/usr/bin/sandbox-exec"),
+                stderr: "sandbox_apply: Operation not permitted".to_owned(),
+            },
+            true,
+        );
+        assert_eq!(nested.severity, DiagnosticSeverity::Error);
+        assert!(nested.summary.contains("nested or restricted"));
+        assert!(nested.detail.contains("Operation not permitted"));
+
+        let failed = classify_macos_seatbelt_health(
+            &medal_sandbox::SeatbeltHealth::ExecutionFailed {
+                detail: "spawn failed".to_owned(),
+            },
+            false,
+        );
+        assert_eq!(failed.severity, DiagnosticSeverity::Warn);
+        assert!(failed.summary.contains("probe failed"));
+    }
+
+    #[tokio::test]
+    async fn collect_diagnostics_async_offloads_to_blocking_pool_and_surfaces_config_warnings() {
+        let root = tempdir().unwrap();
+        let cli = Cli::parse_from(["medal", "-C", root.path().to_str().unwrap()]);
+        let mut cfg = resolve_config_with_auth(
+            &cli,
+            None,
+            None,
+            &ModelCatalog::builtin(),
+            false,
+            &AuthStore::default(),
+            |_| None,
+        )
+        .unwrap();
+        cfg.medal_home = root.path().to_path_buf();
+        cfg.config_warnings = vec!["unknown key 'max_turns' in config.toml".to_owned()];
+
+        let checks = collect_diagnostics_async(
+            cfg,
+            root.path().join("auth.json"),
+            root.path().join("config.toml"),
+            0,
+            Vec::new(),
+        )
+        .await;
+        let warn = checks
+            .iter()
+            .find(|c| c.id == "config_warnings")
+            .expect("config_warnings diagnostic");
+        assert_eq!(warn.severity, DiagnosticSeverity::Warn);
+        assert!(warn.detail.contains("max_turns"));
     }
 }

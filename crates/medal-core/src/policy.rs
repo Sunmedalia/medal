@@ -11,7 +11,7 @@
 //!    与“全量跳过（`DangerouslyBypassAll`）”，同时确保 [`PolicyVerdict::HardDeny`] 硬红线在任何
 //!    模式下均不可绕过。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
@@ -307,13 +307,57 @@ impl Policy for RulePolicy {
     }
 }
 
-/// 敏感文件与密钥路径保护策略：检查文件操作入参，防止篡改 `.env`、私钥与 `.git` 目录。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorktreeGitProtection {
+    Disabled,
+    BlockAll,
+    BlockSensitiveMetadata,
+}
+
+/// 敏感文件与密钥路径保护策略：检查文件操作入参，防止篡改 `.env`、私钥、凭据目录、`.medal.toml` 与 `.git`（含 worktree `gitdir`/`commondir`），并对敏感凭据读取要求人工审批。
 #[derive(Debug, Clone)]
 pub struct ProtectedPathPolicy {
     patterns: Vec<String>,
+    ask_read_patterns: Vec<String>,
     protect_reads: bool,
     hard_deny: bool,
     case_insensitive: bool,
+    worktree_git_protection: WorktreeGitProtection,
+}
+
+fn default_credential_read_ask_patterns() -> Vec<String> {
+    vec![
+        ".env".to_owned(),
+        ".env.*".to_owned(),
+        "*/.env".to_owned(),
+        "*/.env.*".to_owned(),
+        "*.pem".to_owned(),
+        "*.key".to_owned(),
+        "id_rsa".to_owned(),
+        "id_ed25519".to_owned(),
+        "id_ecdsa".to_owned(),
+        "id_dsa".to_owned(),
+        ".ssh".to_owned(),
+        ".ssh/*".to_owned(),
+        "*/.ssh".to_owned(),
+        "*/.ssh/*".to_owned(),
+        ".aws".to_owned(),
+        ".aws/*".to_owned(),
+        "*/.aws".to_owned(),
+        "*/.aws/*".to_owned(),
+        ".npmrc".to_owned(),
+        "*/.npmrc".to_owned(),
+        ".git-credentials".to_owned(),
+        "*/.git-credentials".to_owned(),
+        ".kube/config".to_owned(),
+        "*/.kube/config".to_owned(),
+        ".kube/*".to_owned(),
+        "*/.kube/*".to_owned(),
+        ".netrc".to_owned(),
+        "*/.netrc".to_owned(),
+        ".pgpass".to_owned(),
+        "*/.pgpass".to_owned(),
+    ]
 }
 
 impl ProtectedPathPolicy {
@@ -321,9 +365,11 @@ impl ProtectedPathPolicy {
     pub const fn new(patterns: Vec<String>, protect_reads: bool, hard_deny: bool) -> Self {
         Self {
             patterns,
+            ask_read_patterns: Vec::new(),
             protect_reads,
             hard_deny,
             case_insensitive: true,
+            worktree_git_protection: WorktreeGitProtection::Disabled,
         }
     }
 
@@ -334,7 +380,9 @@ impl ProtectedPathPolicy {
         self
     }
 
-    /// 生产默认写入保护：以不可绕过的 [`PolicyVerdict::HardDeny`] 保护 `.env`、证书私钥、`.cargo/config*` 与完整 `.git` 目录（含 `.git/hooks/*`）。
+    /// 生产默认写入保护：以不可绕过的 [`PolicyVerdict::HardDeny`] 保护 `.env`、证书私钥、`.medal.toml`、
+    /// `.npmrc`、`.aws`、`.kube`、`.ssh`、`.cargo/config*`、完整 `.git` 目录与 worktree `gitdir`/`commondir`，
+    /// 并对敏感凭据文件的读取返回 [`PolicyVerdict::Ask`]。
     pub fn default_write_protection() -> Self {
         Self {
             patterns: vec![
@@ -342,6 +390,24 @@ impl ProtectedPathPolicy {
                 ".env.*".to_owned(),
                 "*.pem".to_owned(),
                 "*.key".to_owned(),
+                ".medal.toml".to_owned(),
+                "*/.medal.toml".to_owned(),
+                ".npmrc".to_owned(),
+                "*/.npmrc".to_owned(),
+                ".aws".to_owned(),
+                ".aws/*".to_owned(),
+                "*/.aws".to_owned(),
+                "*/.aws/*".to_owned(),
+                ".kube".to_owned(),
+                ".kube/*".to_owned(),
+                "*/.kube".to_owned(),
+                "*/.kube/*".to_owned(),
+                ".ssh".to_owned(),
+                ".ssh/*".to_owned(),
+                "*/.ssh".to_owned(),
+                "*/.ssh/*".to_owned(),
+                ".git-credentials".to_owned(),
+                "*/.git-credentials".to_owned(),
                 ".git".to_owned(),
                 ".git/*".to_owned(),
                 "*/.git".to_owned(),
@@ -352,16 +418,22 @@ impl ProtectedPathPolicy {
                 "*/.cargo/config.toml".to_owned(),
                 "id_rsa".to_owned(),
                 "id_ed25519".to_owned(),
+                "id_ecdsa".to_owned(),
+                "id_dsa".to_owned(),
             ],
+            ask_read_patterns: default_credential_read_ask_patterns(),
             protect_reads: false,
             hard_deny: true,
             case_insensitive: true,
+            worktree_git_protection: WorktreeGitProtection::BlockAll,
         }
     }
 
     /// 允许常规 `.git` 操作（如 `git commit` / `git checkout`）时的写入保护：
-    /// 保留 `.env`、私钥、`.cargo/config*`、`.git` 自身以及 `.git/hooks`、`.git/config`、
-    /// `.git/config.worktree`、`.git/info/attributes` 与子模块/工作树配置/钩子为不可绕过的 [`PolicyVerdict::HardDeny`]。
+    /// 保留 `.env`、私钥、`.medal.toml`、`.npmrc`、`.aws`、`.kube`、`.ssh`、`.cargo/config*`、
+    /// `.git` 自身以及 `.git/hooks`、`.git/config`、`.git/config.worktree`、`.git/info/attributes`
+    /// 与子模块/工作树配置/钩子/`commondir`/`gitdir` 为不可绕过的 [`PolicyVerdict::HardDeny`]，
+    /// 并对敏感凭据读取返回 [`PolicyVerdict::Ask`]。
     pub fn default_write_protection_allowing_git() -> Self {
         Self {
             patterns: vec![
@@ -369,6 +441,24 @@ impl ProtectedPathPolicy {
                 ".env.*".to_owned(),
                 "*.pem".to_owned(),
                 "*.key".to_owned(),
+                ".medal.toml".to_owned(),
+                "*/.medal.toml".to_owned(),
+                ".npmrc".to_owned(),
+                "*/.npmrc".to_owned(),
+                ".aws".to_owned(),
+                ".aws/*".to_owned(),
+                "*/.aws".to_owned(),
+                "*/.aws/*".to_owned(),
+                ".kube".to_owned(),
+                ".kube/*".to_owned(),
+                "*/.kube".to_owned(),
+                "*/.kube/*".to_owned(),
+                ".ssh".to_owned(),
+                ".ssh/*".to_owned(),
+                "*/.ssh".to_owned(),
+                "*/.ssh/*".to_owned(),
+                ".git-credentials".to_owned(),
+                "*/.git-credentials".to_owned(),
                 ".git".to_owned(),
                 "*/.git".to_owned(),
                 ".git/hooks".to_owned(),
@@ -393,16 +483,24 @@ impl ProtectedPathPolicy {
                 "*/.git/worktrees/*/hooks/*".to_owned(),
                 ".git/worktrees/*/config.worktree".to_owned(),
                 "*/.git/worktrees/*/config.worktree".to_owned(),
+                ".git/worktrees/*/commondir".to_owned(),
+                "*/.git/worktrees/*/commondir".to_owned(),
+                ".git/worktrees/*/gitdir".to_owned(),
+                "*/.git/worktrees/*/gitdir".to_owned(),
                 ".cargo/config".to_owned(),
                 ".cargo/config.toml".to_owned(),
                 "*/.cargo/config".to_owned(),
                 "*/.cargo/config.toml".to_owned(),
                 "id_rsa".to_owned(),
                 "id_ed25519".to_owned(),
+                "id_ecdsa".to_owned(),
+                "id_dsa".to_owned(),
             ],
+            ask_read_patterns: default_credential_read_ask_patterns(),
             protect_reads: false,
             hard_deny: true,
             case_insensitive: true,
+            worktree_git_protection: WorktreeGitProtection::BlockSensitiveMetadata,
         }
     }
 }
@@ -413,22 +511,43 @@ impl Policy for ProtectedPathPolicy {
     }
 
     fn evaluate(&self, ctx: &PolicyContext<'_>) -> PolicyVerdict {
-        let applies = match ctx.spec.capability {
-            CapabilityKind::FsWrite => true,
-            CapabilityKind::FsRead => self.protect_reads,
-            _ => false,
-        };
-        if !applies {
-            return PolicyVerdict::Abstain;
-        }
-
-        for raw_path in extract_candidate_paths(ctx.input) {
-            let variants = normalize_path_variants(raw_path, ctx.workspace_root);
-            for (rel_path, file_name) in &variants {
-                for pattern in &self.patterns {
-                    if self.matches_pattern(pattern, rel_path, file_name) {
+        match ctx.spec.capability {
+            CapabilityKind::FsWrite => {
+                let worktree_dirs = match self.worktree_git_protection {
+                    WorktreeGitProtection::Disabled => Vec::new(),
+                    WorktreeGitProtection::BlockAll
+                    | WorktreeGitProtection::BlockSensitiveMetadata => {
+                        resolve_worktree_git_dirs(ctx.workspace_root)
+                    }
+                };
+                let allow_regular_git_writes =
+                    self.worktree_git_protection == WorktreeGitProtection::BlockSensitiveMetadata;
+                for raw_path in extract_candidate_paths(ctx.input) {
+                    let variants = normalize_path_variants(raw_path, ctx.workspace_root);
+                    for (rel_path, file_name) in &variants {
+                        for pattern in &self.patterns {
+                            if self.matches_pattern(pattern, rel_path, file_name) {
+                                let reason = format!(
+                                    "access to protected path '{raw_path}' (matched '{pattern}') is blocked"
+                                );
+                                return if self.hard_deny {
+                                    PolicyVerdict::HardDeny { reason }
+                                } else {
+                                    PolicyVerdict::Deny { reason }
+                                };
+                            }
+                        }
+                    }
+                    if !worktree_dirs.is_empty()
+                        && let Some(label) = matches_worktree_git_dir(
+                            raw_path,
+                            ctx.workspace_root,
+                            &worktree_dirs,
+                            allow_regular_git_writes,
+                        )
+                    {
                         let reason = format!(
-                            "access to protected path '{raw_path}' (matched '{pattern}') is blocked"
+                            "write to protected git worktree path '{raw_path}' ({label}) is blocked"
                         );
                         return if self.hard_deny {
                             PolicyVerdict::HardDeny { reason }
@@ -437,10 +556,50 @@ impl Policy for ProtectedPathPolicy {
                         };
                     }
                 }
+                PolicyVerdict::Abstain
             }
+            CapabilityKind::FsRead => {
+                if self.protect_reads {
+                    for raw_path in extract_candidate_paths(ctx.input) {
+                        let variants = normalize_path_variants(raw_path, ctx.workspace_root);
+                        for (rel_path, file_name) in &variants {
+                            for pattern in &self.patterns {
+                                if self.matches_pattern(pattern, rel_path, file_name) {
+                                    let reason = format!(
+                                        "access to protected path '{raw_path}' (matched '{pattern}') is blocked"
+                                    );
+                                    return if self.hard_deny {
+                                        PolicyVerdict::HardDeny { reason }
+                                    } else {
+                                        PolicyVerdict::Deny { reason }
+                                    };
+                                }
+                            }
+                        }
+                    }
+                    return PolicyVerdict::Abstain;
+                }
+                if self.ask_read_patterns.is_empty() {
+                    return PolicyVerdict::Abstain;
+                }
+                for raw_path in extract_candidate_paths(ctx.input) {
+                    let variants = normalize_path_variants(raw_path, ctx.workspace_root);
+                    for (rel_path, file_name) in &variants {
+                        for pattern in &self.ask_read_patterns {
+                            if self.matches_pattern(pattern, rel_path, file_name) {
+                                return PolicyVerdict::Ask {
+                                    reason: format!(
+                                        "reading sensitive credential path '{raw_path}' (matched '{pattern}') requires operator approval"
+                                    ),
+                                };
+                            }
+                        }
+                    }
+                }
+                PolicyVerdict::Abstain
+            }
+            _ => PolicyVerdict::Abstain,
         }
-
-        PolicyVerdict::Abstain
     }
 }
 
@@ -486,20 +645,12 @@ impl ShellPrefixPolicy {
         }
     }
 
-    /// 常见本地研发安全预设：硬拦截毁灭性命令，自动放行只读 Git 查询与常规 Cargo 检查测试命令。
+    /// 常见本地研发安全预设：基于词法与命令语义硬拦截毁灭性命令，自动放行只读 Git 查询与常规 Cargo 检查测试命令。
     pub fn safe_dev_defaults() -> Self {
         Self {
-            hard_deny_patterns: vec![
-                "*rm -rf /*".to_owned(),
-                "*rm -fr /*".to_owned(),
-                "*rm -r -f /*".to_owned(),
-                "*rm -f -r /*".to_owned(),
-                "*rm -rf ~*".to_owned(),
-                "*rm -fr ~*".to_owned(),
-                "*rm -r -f ~*".to_owned(),
-                "*rm -f -r ~*".to_owned(),
-                "*mkfs.*".to_owned(),
-            ],
+            // 不再使用原始字符串子串硬拦截，避免误杀 `git commit -m "rm -rf /"` 或 `rg "mkfs."`；
+            // 所有破坏性检测统一由词法解析后的 `detect_destructive_shell_command` 在命令位执行。
+            hard_deny_patterns: Vec::new(),
             deny_patterns: Vec::new(),
             allow_prefixes: vec![
                 "cargo test".to_owned(),
@@ -529,17 +680,20 @@ impl Policy for ShellPrefixPolicy {
         let cmd = raw_cmd.trim();
         let normalized_cmd = collapse_whitespace(cmd);
 
-        for pattern in &self.hard_deny_patterns {
-            if glob_match(pattern, cmd) || glob_match(pattern, &normalized_cmd) {
-                return PolicyVerdict::HardDeny {
-                    reason: format!("command matches hard-deny pattern '{pattern}'"),
-                };
-            }
-        }
-
         let parsed = tokenize_shell_command(raw_cmd);
         if let Some(reason) = detect_destructive_shell_command(&parsed) {
             return PolicyVerdict::HardDeny { reason };
+        }
+
+        for pattern in &self.hard_deny_patterns {
+            for segment in &parsed.segments {
+                let seg_cmd = segment.words.join(" ");
+                if glob_match(pattern, &seg_cmd) {
+                    return PolicyVerdict::HardDeny {
+                        reason: format!("command matches hard-deny pattern '{pattern}'"),
+                    };
+                }
+            }
         }
 
         for pattern in &self.deny_patterns {
@@ -837,13 +991,14 @@ impl PolicyEngine {
             };
         }
 
-        // 4.5. 只读规划模式：位于会话放行之前，即使此前授权过写工具也严格限制为只读/纯计算。
-        if self.mode == PolicyMode::Plan
-            && !matches!(
-                ctx.spec.capability,
-                CapabilityKind::Pure | CapabilityKind::FsRead
-            )
-        {
+        // 4.5. 只读规划模式：位于会话放行之前，即使此前授权过写工具也严格限制为只读/纯计算，
+        // 同时允许显式声明 `read_only: true` 的只读调研子代理。
+        let allowed_in_plan = matches!(
+            ctx.spec.capability,
+            CapabilityKind::Pure | CapabilityKind::FsRead
+        ) || (ctx.spec.capability == CapabilityKind::Subagent
+            && ctx.input.get("read_only").and_then(Value::as_bool) == Some(true));
+        if self.mode == PolicyMode::Plan && !allowed_in_plan {
             return PolicyEvaluation {
                 decision: PolicyDecision::Deny {
                     reason: "plan mode is read-only; switch mode (e.g. /mode standard or /mode auto-edit) to modify files or run commands".to_owned(),
@@ -873,11 +1028,15 @@ impl PolicyEngine {
             };
         }
 
-        // 6. AutoEdit 模式自动放行工作区读写。
+        // 6. AutoEdit 模式自动放行工作区常规读写（不跳过 protected-paths 敏感凭据读取确认）。
         if self.mode == PolicyMode::AutoEdit
             && matches!(
                 ctx.spec.capability,
                 CapabilityKind::FsRead | CapabilityKind::FsWrite
+            )
+            && !matches!(
+                first_verdict,
+                Some((ref name, PolicyVerdict::Ask { .. })) if name == "protected-paths"
             )
         {
             return PolicyEvaluation {
@@ -940,20 +1099,27 @@ impl PolicyEngine {
         }
     }
 
-    /// 为非交互子代理（Subagent）自动构造收紧后的隔离策略引擎：
+    /// 为已获审批的可写子代理（`read_only == false`）构造收紧后的隔离策略引擎：
     /// - 继承父引擎的策略链并前置 [`DenyNestedSubagentPolicy`]；
-    /// - 清空父会话的交互式放行记录；
-    /// - 强制重置为 [`PolicyMode::Standard`] 并开启 `non_interactive = true`，
-    ///   使任何需确认的动作（`Ask`）直接转为 `Deny`，杜绝静默继承高危 Bypass。
+    /// - 清空父会话的交互式放行记录并剥离 `BypassApprovals` / `DangerouslyBypassAll`；
+    /// - 允许受控工作区文件编辑（[`PolicyMode::AutoEdit`]，保留所有 `HardDeny` 与 `ProtectedPathPolicy`，
+    ///   若父会话处于 [`PolicyMode::Plan`] 则维持只读不越权），并开启 `non_interactive = true`，
+    ///   使未入白名单的 Shell / 网络 / 凭据读等 `Ask` 动作直接转为 `Deny`。
     #[must_use]
     pub fn tighten_for_subagent(&self) -> Self {
         let mut policies = Vec::with_capacity(self.policies.len() + 1);
         policies.push(Arc::new(DenyNestedSubagentPolicy) as Arc<dyn Policy>);
         policies.extend(self.policies.iter().cloned());
 
+        let child_mode = if self.mode == PolicyMode::Plan {
+            PolicyMode::Plan
+        } else {
+            PolicyMode::AutoEdit
+        };
+
         Self {
             policies,
-            mode: PolicyMode::Standard,
+            mode: child_mode,
             default_action: self.default_action,
             session_approved_tools: BTreeSet::new(),
             session_approved_patterns: BTreeMap::new(),
@@ -966,6 +1132,11 @@ impl PolicyEngine {
     #[must_use]
     pub fn tighten_for_subagent_read_only(&self) -> Self {
         let mut tightened = self.tighten_for_subagent();
+        tightened.mode = if self.mode == PolicyMode::Plan {
+            PolicyMode::Plan
+        } else {
+            PolicyMode::Standard
+        };
         tightened
             .policies
             .insert(1, Arc::new(ReadOnlySubagentPolicy) as Arc<dyn Policy>);
@@ -1104,6 +1275,125 @@ fn canonicalize_existing_or_ancestor(candidate: &Path) -> Option<PathBuf> {
             Err(_) => return None,
         }
     }
+}
+
+fn normalize_lexical_abs(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let _ = out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn resolve_worktree_git_dirs(workspace_root: &Path) -> Vec<PathBuf> {
+    let dot_git = workspace_root.join(".git");
+    let Ok(meta) = std::fs::metadata(&dot_git) else {
+        return Vec::new();
+    };
+    if !meta.is_file() || meta.len() > 8_192 {
+        return Vec::new();
+    }
+    let Ok(content) = std::fs::read_to_string(&dot_git) else {
+        return Vec::new();
+    };
+    let Some(raw_gitdir) = content
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("gitdir:"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Vec::new();
+    };
+
+    let gitdir_candidate = {
+        let p = Path::new(raw_gitdir);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            workspace_root.join(p)
+        }
+    };
+    let gitdir_resolved = canonicalize_existing_or_ancestor(&gitdir_candidate)
+        .unwrap_or_else(|| normalize_lexical_abs(&gitdir_candidate));
+
+    let mut dirs = vec![gitdir_resolved.clone()];
+
+    // 检查 git worktree 的 `commondir` 指针（通常指向主仓库的 `.git` 目录）
+    let commondir_file = gitdir_resolved.join("commondir");
+    if let Ok(common_meta) = std::fs::metadata(&commondir_file)
+        && common_meta.is_file()
+        && common_meta.len() <= 4_096
+        && let Ok(common_raw) = std::fs::read_to_string(&commondir_file)
+        && let Some(common_rel) = common_raw.lines().next().map(str::trim)
+        && !common_rel.is_empty()
+    {
+        let common_path = Path::new(common_rel);
+        let common_candidate = if common_path.is_absolute() {
+            common_path.to_path_buf()
+        } else {
+            gitdir_resolved.join(common_path)
+        };
+        let common_resolved = canonicalize_existing_or_ancestor(&common_candidate)
+            .unwrap_or_else(|| normalize_lexical_abs(&common_candidate));
+        if !dirs.contains(&common_resolved) {
+            dirs.push(common_resolved);
+        }
+    }
+
+    dirs
+}
+
+fn matches_worktree_git_dir(
+    raw_path: &str,
+    workspace_root: &Path,
+    worktree_dirs: &[PathBuf],
+    allow_regular_git_writes: bool,
+) -> Option<&'static str> {
+    let path = Path::new(raw_path);
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        workspace_root.join(path)
+    };
+    let resolved = canonicalize_existing_or_ancestor(&candidate)
+        .unwrap_or_else(|| normalize_lexical_abs(&candidate));
+
+    for wt_dir in worktree_dirs {
+        let Ok(sub) = resolved.strip_prefix(wt_dir) else {
+            continue;
+        };
+        if !allow_regular_git_writes {
+            return Some("git worktree gitdir/commondir");
+        }
+        let (sub_rel, _) = extract_rel_and_name(sub);
+        let lower = sub_rel.to_lowercase();
+        let is_sensitive_meta = lower.is_empty()
+            || lower == "hooks"
+            || lower.starts_with("hooks/")
+            || lower == "config"
+            || lower == "config.worktree"
+            || lower == "commondir"
+            || lower == "gitdir"
+            || lower == "info/attributes"
+            || glob_match("modules/*/hooks", &lower)
+            || glob_match("modules/*/hooks/*", &lower)
+            || glob_match("modules/*/config", &lower)
+            || glob_match("worktrees/*/hooks", &lower)
+            || glob_match("worktrees/*/hooks/*", &lower)
+            || glob_match("worktrees/*/config.worktree", &lower)
+            || glob_match("worktrees/*/commondir", &lower)
+            || glob_match("worktrees/*/gitdir", &lower);
+        if is_sensitive_meta {
+            return Some("git worktree protected metadata");
+        }
+    }
+    None
 }
 
 fn collapse_whitespace(input: &str) -> String {
@@ -1494,8 +1784,19 @@ impl ParsedShellCommand {
     }
 }
 
-/// 零依赖轻量 POSIX Shell 词法切分器：识别单双引号、转义与行续接、注释、复合命令/子壳边界、
-/// 重定向（跳过目标词并剔除 fd 数字）、通配符/波浪号与展开语法。
+#[inline]
+fn peek_char(chars: &std::str::Chars<'_>) -> Option<char> {
+    chars.clone().next()
+}
+
+struct PendingHeredoc {
+    delimiter: String,
+    strip_tabs: bool,
+    quoted: bool,
+}
+
+/// 零依赖轻量 POSIX Shell 词法切分器：支持单双引号、ANSI-C 引号（`$'...'`）、`$IFS` 分词、
+/// 转义与行续接、注释、Heredoc 正文消费、复合命令/子壳边界、重定向、通配符/波浪号与展开语法。
 fn tokenize_shell_command(raw: &str) -> ParsedShellCommand {
     tokenize_shell_command_depth(raw, 0)
 }
@@ -1516,7 +1817,8 @@ fn tokenize_shell_command_depth(raw: &str, depth: u8) -> ParsedShellCommand {
     let mut word_quoted = false;
     let mut skip_next_word = false;
     let mut quote = QuoteState::None;
-    let mut chars = raw.chars().peekable();
+    let mut pending_heredocs: VecDeque<PendingHeredoc> = VecDeque::new();
+    let mut chars = raw.chars();
 
     let flush_word = |words: &mut Vec<String>,
                       word: &mut String,
@@ -1554,11 +1856,11 @@ fn tokenize_shell_command_depth(raw: &str, depth: u8) -> ParsedShellCommand {
             QuoteState::Double => match ch {
                 '"' => quote = QuoteState::None,
                 '\\' => {
-                    if chars.peek() == Some(&'\n') {
+                    if peek_char(&chars) == Some('\n') {
                         let _ = chars.next();
-                    } else if chars.peek() == Some(&'\r') {
+                    } else if peek_char(&chars) == Some('\r') {
                         let _ = chars.next();
-                        if chars.peek() == Some(&'\n') {
+                        if peek_char(&chars) == Some('\n') {
                             let _ = chars.next();
                         }
                     } else if let Some(next) = chars.next() {
@@ -1572,7 +1874,7 @@ fn tokenize_shell_command_depth(raw: &str, depth: u8) -> ParsedShellCommand {
                 }
                 '$' => {
                     out.has_expansion_or_subshell = true;
-                    if chars.peek() == Some(&'(') {
+                    if peek_char(&chars) == Some('(') {
                         let _ = chars.next();
                         let inner = consume_balanced_parens(&mut chars);
                         current_word.push_str("$(");
@@ -1607,6 +1909,12 @@ fn tokenize_shell_command_depth(raw: &str, depth: u8) -> ParsedShellCommand {
                         if c == '\n' {
                             flush_segment(&mut out.segments, &mut current_words);
                             out.has_control_operators = true;
+                            consume_pending_heredocs(
+                                &mut chars,
+                                &mut pending_heredocs,
+                                &mut out,
+                                depth,
+                            );
                             break;
                         }
                     }
@@ -1625,11 +1933,11 @@ fn tokenize_shell_command_depth(raw: &str, depth: u8) -> ParsedShellCommand {
                 }
                 '\\' => {
                     out.has_quotes = true;
-                    if chars.peek() == Some(&'\n') {
+                    if peek_char(&chars) == Some('\n') {
                         let _ = chars.next();
-                    } else if chars.peek() == Some(&'\r') {
+                    } else if peek_char(&chars) == Some('\r') {
                         let _ = chars.next();
-                        if chars.peek() == Some(&'\n') {
+                        if peek_char(&chars) == Some('\n') {
                             let _ = chars.next();
                         }
                     } else {
@@ -1649,7 +1957,23 @@ fn tokenize_shell_command_depth(raw: &str, depth: u8) -> ParsedShellCommand {
                         &mut skip_next_word,
                     );
                 }
-                '\n' | '\r' | ';' => {
+                '\n' | '\r' => {
+                    if ch == '\r' && peek_char(&chars) == Some('\n') {
+                        let _ = chars.next();
+                    }
+                    flush_word(
+                        &mut current_words,
+                        &mut current_word,
+                        &mut in_word,
+                        &mut word_quoted,
+                        &mut skip_next_word,
+                    );
+                    flush_segment(&mut out.segments, &mut current_words);
+                    skip_next_word = false;
+                    out.has_control_operators = true;
+                    consume_pending_heredocs(&mut chars, &mut pending_heredocs, &mut out, depth);
+                }
+                ';' => {
                     flush_word(
                         &mut current_words,
                         &mut current_word,
@@ -1672,12 +1996,12 @@ fn tokenize_shell_command_depth(raw: &str, depth: u8) -> ParsedShellCommand {
                     flush_segment(&mut out.segments, &mut current_words);
                     skip_next_word = false;
                     out.has_control_operators = true;
-                    if chars.peek() == Some(&ch) {
+                    if peek_char(&chars) == Some(ch) {
                         let _ = chars.next();
                     }
                 }
                 '>' | '<' => {
-                    if chars.peek() == Some(&'(') {
+                    if peek_char(&chars) == Some('(') {
                         let _ = chars.next();
                         flush_word(
                             &mut current_words,
@@ -1690,6 +2014,11 @@ fn tokenize_shell_command_depth(raw: &str, depth: u8) -> ParsedShellCommand {
                         skip_next_word = false;
                         out.has_redirection = true;
                         out.has_expansion_or_subshell = true;
+                        let inner = consume_balanced_parens(&mut chars);
+                        if depth < MAX_SHELL_EVAL_DEPTH && !inner.trim().is_empty() {
+                            out.segments
+                                .extend(tokenize_shell_command_depth(&inner, depth + 1).segments);
+                        }
                     } else {
                         // 丢弃紧贴重定向符前的数字文件描述符（如 `2>/dev/null` 中的 `2`）
                         if in_word
@@ -1709,20 +2038,58 @@ fn tokenize_shell_command_depth(raw: &str, depth: u8) -> ParsedShellCommand {
                             );
                         }
                         out.has_redirection = true;
-                        if ch == '<' && chars.peek() == Some(&'<') {
+                        if ch == '<' && peek_char(&chars) == Some('<') {
                             let _ = chars.next();
-                            if matches!(chars.peek(), Some(&'<' | &'-')) {
+                            if peek_char(&chars) == Some('<') {
+                                // Here-string (`<<<`)
+                                let _ = chars.next();
+                                skip_next_word = true;
+                            } else {
+                                // Heredoc (`<<` / `<<-`)：立即解析界定符并在换行后消费正文为非命令文本
+                                let strip_tabs = if peek_char(&chars) == Some('-') {
+                                    let _ = chars.next();
+                                    true
+                                } else {
+                                    false
+                                };
+                                if let Some((delimiter, quoted)) =
+                                    parse_heredoc_delimiter(&mut chars)
+                                {
+                                    pending_heredocs.push_back(PendingHeredoc {
+                                        delimiter,
+                                        strip_tabs,
+                                        quoted,
+                                    });
+                                }
+                            }
+                        } else {
+                            if matches!(peek_char(&chars), Some('&' | '|' | '>'))
+                                || peek_char(&chars) == Some(ch)
+                            {
                                 let _ = chars.next();
                             }
-                        } else if matches!(chars.peek(), Some(&'&' | &'|' | &'>'))
-                            || chars.peek() == Some(&ch)
-                        {
-                            let _ = chars.next();
+                            skip_next_word = true;
                         }
-                        skip_next_word = true;
                     }
                 }
-                '(' | ')' | '{' | '}' | '`' => {
+                '`' => {
+                    flush_word(
+                        &mut current_words,
+                        &mut current_word,
+                        &mut in_word,
+                        &mut word_quoted,
+                        &mut skip_next_word,
+                    );
+                    flush_segment(&mut out.segments, &mut current_words);
+                    skip_next_word = false;
+                    out.has_expansion_or_subshell = true;
+                    let inner = consume_backtick_inner(&mut chars);
+                    if depth < MAX_SHELL_EVAL_DEPTH && !inner.trim().is_empty() {
+                        out.segments
+                            .extend(tokenize_shell_command_depth(&inner, depth + 1).segments);
+                    }
+                }
+                '(' | ')' => {
                     flush_word(
                         &mut current_words,
                         &mut current_word,
@@ -1734,9 +2101,38 @@ fn tokenize_shell_command_depth(raw: &str, depth: u8) -> ParsedShellCommand {
                     skip_next_word = false;
                     out.has_expansion_or_subshell = true;
                 }
+                '{' | '}' => {
+                    out.has_expansion_or_subshell = true;
+                    let is_standalone_group_delim = !in_word
+                        && peek_char(&chars).is_none_or(|next| {
+                            next.is_whitespace() || matches!(next, ';' | '|' | '&' | ')')
+                        });
+                    if is_standalone_group_delim {
+                        flush_segment(&mut out.segments, &mut current_words);
+                        skip_next_word = false;
+                    } else {
+                        in_word = true;
+                        current_word.push(ch);
+                    }
+                }
                 '$' => {
                     out.has_expansion_or_subshell = true;
-                    if chars.peek() == Some(&'(') {
+                    if peek_char(&chars) == Some('\'') {
+                        // ANSI-C 引号 `$'...'`：解码转义序列并拼入当前词（捕获 `rm -rf $'/'` 与 `r$''m -rf /`）
+                        let _ = chars.next();
+                        out.has_quotes = true;
+                        word_quoted = true;
+                        in_word = true;
+                        if !consume_ansi_c_quote(&mut chars, &mut current_word) {
+                            out.has_unclosed_quote = true;
+                        }
+                    } else if peek_char(&chars) == Some('"') {
+                        let _ = chars.next();
+                        out.has_quotes = true;
+                        word_quoted = true;
+                        in_word = true;
+                        quote = QuoteState::Double;
+                    } else if peek_char(&chars) == Some('(') {
                         let _ = chars.next();
                         flush_word(
                             &mut current_words,
@@ -1747,16 +2143,45 @@ fn tokenize_shell_command_depth(raw: &str, depth: u8) -> ParsedShellCommand {
                         );
                         flush_segment(&mut out.segments, &mut current_words);
                         skip_next_word = false;
-                    } else if chars.peek() == Some(&'{') {
+                        let inner = consume_balanced_parens(&mut chars);
+                        if depth < MAX_SHELL_EVAL_DEPTH && !inner.trim().is_empty() {
+                            out.segments
+                                .extend(tokenize_shell_command_depth(&inner, depth + 1).segments);
+                        }
+                    } else if peek_char(&chars) == Some('{') {
                         let _ = chars.next();
-                        in_word = true;
-                        current_word.push_str("${");
+                        let mut brace_body = String::new();
                         for inner_ch in chars.by_ref() {
-                            current_word.push(inner_ch);
                             if inner_ch == '}' {
                                 break;
                             }
+                            brace_body.push(inner_ch);
                         }
+                        if is_ifs_var_expr(&brace_body) {
+                            flush_word(
+                                &mut current_words,
+                                &mut current_word,
+                                &mut in_word,
+                                &mut word_quoted,
+                                &mut skip_next_word,
+                            );
+                        } else {
+                            in_word = true;
+                            current_word.push_str("${");
+                            current_word.push_str(&brace_body);
+                            current_word.push('}');
+                        }
+                    } else if is_unbraced_ifs_ahead(chars.as_str()) {
+                        let _ = chars.next();
+                        let _ = chars.next();
+                        let _ = chars.next();
+                        flush_word(
+                            &mut current_words,
+                            &mut current_word,
+                            &mut in_word,
+                            &mut word_quoted,
+                            &mut skip_next_word,
+                        );
                     } else {
                         in_word = true;
                         current_word.push('$');
@@ -1806,29 +2231,356 @@ fn tokenize_shell_command_depth(raw: &str, depth: u8) -> ParsedShellCommand {
     out
 }
 
-fn consume_balanced_parens(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
-    let mut inner = String::new();
-    let mut depth = 1usize;
-    for c in chars.by_ref() {
+fn is_unbraced_ifs_ahead(rest: &str) -> bool {
+    rest.strip_prefix("IFS").is_some_and(|after| {
+        after
+            .chars()
+            .next()
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+    })
+}
+
+fn is_ifs_var_expr(expr: &str) -> bool {
+    expr == "IFS"
+        || expr.strip_prefix("IFS").is_some_and(|after| {
+            after
+                .chars()
+                .next()
+                .is_some_and(|c| matches!(c, ':' | '-' | '+' | '=' | '?' | '#' | '%' | '/'))
+        })
+}
+
+fn parse_heredoc_delimiter(chars: &mut std::str::Chars<'_>) -> Option<(String, bool)> {
+    while matches!(peek_char(chars), Some(' ' | '\t')) {
+        let _ = chars.next();
+    }
+    let mut delim = String::new();
+    let mut quoted = false;
+    while let Some(c) = peek_char(chars) {
+        if matches!(
+            c,
+            ' ' | '\t' | '\n' | '\r' | ';' | '|' | '&' | '<' | '>' | '(' | ')'
+        ) {
+            break;
+        }
+        let _ = chars.next();
         match c {
-            '(' => {
-                depth += 1;
-                inner.push(c);
+            '\'' => {
+                quoted = true;
+                for inner in chars.by_ref() {
+                    if inner == '\'' {
+                        break;
+                    }
+                    delim.push(inner);
+                }
             }
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
+            '"' => {
+                quoted = true;
+                while let Some(inner) = chars.next() {
+                    if inner == '"' {
+                        break;
+                    }
+                    if inner == '\\'
+                        && let Some(escaped) = chars.next()
+                    {
+                        delim.push(escaped);
+                    } else {
+                        delim.push(inner);
+                    }
+                }
+            }
+            '\\' => {
+                quoted = true;
+                if let Some(escaped) = chars.next() {
+                    delim.push(escaped);
+                }
+            }
+            other => delim.push(other),
+        }
+    }
+    (!delim.is_empty()).then_some((delim, quoted))
+}
+
+fn consume_pending_heredocs(
+    chars: &mut std::str::Chars<'_>,
+    pending: &mut VecDeque<PendingHeredoc>,
+    out: &mut ParsedShellCommand,
+    depth: u8,
+) {
+    while let Some(hd) = pending.pop_front() {
+        loop {
+            let mut line = String::new();
+            let mut any_char = false;
+            for c in chars.by_ref() {
+                any_char = true;
+                if c == '\n' {
                     break;
                 }
-                inner.push(c);
+                line.push(c);
             }
-            _ => inner.push(c),
+            if !any_char {
+                break;
+            }
+            if line.ends_with('\r') {
+                line.pop();
+            }
+            let check = if hd.strip_tabs {
+                line.trim_start_matches('\t')
+            } else {
+                line.as_str()
+            };
+            if check == hd.delimiter {
+                break;
+            }
+            // 非引号界定的 heredoc 正文仍会求值 `$(...)` 与反引号命令替换
+            if !hd.quoted && depth < MAX_SHELL_EVAL_DEPTH {
+                scan_unquoted_heredoc_substitutions(&line, out, depth);
+            }
+        }
+    }
+}
+
+fn scan_unquoted_heredoc_substitutions(line: &str, out: &mut ParsedShellCommand, depth: u8) {
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                let _ = chars.next();
+            }
+            '$' if peek_char(&chars) == Some('(') => {
+                let _ = chars.next();
+                out.has_expansion_or_subshell = true;
+                let inner = consume_balanced_parens(&mut chars);
+                if !inner.trim().is_empty() {
+                    out.segments
+                        .extend(tokenize_shell_command_depth(&inner, depth + 1).segments);
+                }
+            }
+            '`' => {
+                out.has_expansion_or_subshell = true;
+                let inner = consume_backtick_inner(&mut chars);
+                if !inner.trim().is_empty() {
+                    out.segments
+                        .extend(tokenize_shell_command_depth(&inner, depth + 1).segments);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn consume_ansi_c_quote(chars: &mut std::str::Chars<'_>, out_word: &mut String) -> bool {
+    while let Some(c) = chars.next() {
+        if c == '\'' {
+            return true;
+        }
+        if c != '\\' {
+            out_word.push(c);
+            continue;
+        }
+        let Some(esc) = chars.next() else {
+            return false;
+        };
+        match esc {
+            '\\' => out_word.push('\\'),
+            '\'' => out_word.push('\''),
+            '"' => out_word.push('"'),
+            'a' => out_word.push('\x07'),
+            'b' => out_word.push('\x08'),
+            'e' | 'E' => out_word.push('\x1b'),
+            'f' => out_word.push('\x0c'),
+            'n' => out_word.push('\n'),
+            'r' => out_word.push('\r'),
+            't' => out_word.push('\t'),
+            'v' => out_word.push('\x0b'),
+            '?' => out_word.push('?'),
+            'x' => {
+                if let Some(val) = consume_hex_digits(chars, 2)
+                    && let Ok(byte) = u8::try_from(val)
+                {
+                    out_word.push(char::from(byte));
+                }
+            }
+            'u' => {
+                if let Some(val) = consume_hex_digits(chars, 4)
+                    && let Some(decoded) = char::from_u32(val)
+                {
+                    out_word.push(decoded);
+                }
+            }
+            'U' => {
+                if let Some(val) = consume_hex_digits(chars, 8)
+                    && let Some(decoded) = char::from_u32(val)
+                {
+                    out_word.push(decoded);
+                }
+            }
+            'c' => {
+                if let Some(ctrl) = chars.next()
+                    && ctrl.is_ascii()
+                {
+                    let byte = (ctrl.to_ascii_uppercase() as u8) ^ 0x40;
+                    out_word.push(char::from(byte));
+                }
+            }
+            d @ '0'..='7' => {
+                let mut val = u32::from(d as u8 - b'0');
+                for _ in 0..2 {
+                    if let Some(next_d @ '0'..='7') = peek_char(chars) {
+                        let _ = chars.next();
+                        val = (val << 3) | u32::from(next_d as u8 - b'0');
+                    } else {
+                        break;
+                    }
+                }
+                if let Ok(byte) = u8::try_from(val & 0xFF) {
+                    out_word.push(char::from(byte));
+                }
+            }
+            other => {
+                out_word.push('\\');
+                out_word.push(other);
+            }
+        }
+    }
+    false
+}
+
+fn consume_hex_digits(chars: &mut std::str::Chars<'_>, max_digits: usize) -> Option<u32> {
+    let mut val = 0u32;
+    let mut count = 0usize;
+    while count < max_digits {
+        let Some(digit) = peek_char(chars).and_then(|c| c.to_digit(16)) else {
+            break;
+        };
+        let _ = chars.next();
+        val = (val << 4) | digit;
+        count += 1;
+    }
+    (count > 0).then_some(val)
+}
+
+#[allow(clippy::too_many_lines)]
+fn consume_balanced_parens(chars: &mut std::str::Chars<'_>) -> String {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ParenQuote {
+        None,
+        Single,
+        Double,
+        AnsiC,
+    }
+
+    let mut inner = String::new();
+    let mut depth = 1usize;
+    let mut quote = ParenQuote::None;
+    let mut at_word_start = true;
+
+    while let Some(c) = chars.next() {
+        match quote {
+            ParenQuote::Single => {
+                inner.push(c);
+                if c == '\'' {
+                    quote = ParenQuote::None;
+                }
+            }
+            ParenQuote::AnsiC => {
+                inner.push(c);
+                if c == '\\' {
+                    if let Some(next) = chars.next() {
+                        inner.push(next);
+                    }
+                } else if c == '\'' {
+                    quote = ParenQuote::None;
+                }
+            }
+            ParenQuote::Double => match c {
+                '\\' => {
+                    inner.push(c);
+                    if let Some(next) = chars.next() {
+                        inner.push(next);
+                    }
+                }
+                '"' => {
+                    inner.push(c);
+                    quote = ParenQuote::None;
+                }
+                '$' if peek_char(chars) == Some('(') => {
+                    let _ = chars.next();
+                    let nested = consume_balanced_parens(chars);
+                    inner.push_str("$(");
+                    inner.push_str(&nested);
+                    inner.push(')');
+                }
+                '`' => {
+                    let nested = consume_backtick_inner(chars);
+                    inner.push('`');
+                    inner.push_str(&nested);
+                    inner.push('`');
+                }
+                _ => inner.push(c),
+            },
+            ParenQuote::None => match c {
+                '\\' => {
+                    inner.push(c);
+                    if let Some(next) = chars.next() {
+                        inner.push(next);
+                    }
+                    at_word_start = false;
+                }
+                '\'' => {
+                    inner.push(c);
+                    quote = ParenQuote::Single;
+                    at_word_start = false;
+                }
+                '"' => {
+                    inner.push(c);
+                    quote = ParenQuote::Double;
+                    at_word_start = false;
+                }
+                '$' if peek_char(chars) == Some('\'') => {
+                    let _ = chars.next();
+                    inner.push_str("$'");
+                    quote = ParenQuote::AnsiC;
+                    at_word_start = false;
+                }
+                '#' if at_word_start => {
+                    inner.push(c);
+                    for comment_ch in chars.by_ref() {
+                        inner.push(comment_ch);
+                        if comment_ch == '\n' {
+                            break;
+                        }
+                    }
+                    at_word_start = true;
+                }
+                '(' => {
+                    depth += 1;
+                    inner.push(c);
+                    at_word_start = true;
+                }
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                    inner.push(c);
+                    at_word_start = false;
+                }
+                w if w.is_whitespace() || matches!(w, ';' | '|' | '&') => {
+                    inner.push(w);
+                    at_word_start = true;
+                }
+                _ => {
+                    inner.push(c);
+                    at_word_start = false;
+                }
+            },
         }
     }
     inner
 }
 
-fn consume_backtick_inner(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
+fn consume_backtick_inner(chars: &mut std::str::Chars<'_>) -> String {
     let mut inner = String::new();
     while let Some(c) = chars.next() {
         if c == '`' {
@@ -1858,16 +2610,39 @@ fn detect_destructive_shell_command_depth(
     parsed: &ParsedShellCommand,
     depth: u8,
 ) -> Option<String> {
+    let mut saw_root_or_home_producer = false;
     for segment in &parsed.segments {
-        if let Some(reason) = detect_destructive_segment(&segment.words, depth) {
+        if let Some(reason) =
+            detect_destructive_segment(&segment.words, depth, saw_root_or_home_producer)
+        {
             return Some(reason);
+        }
+        if is_root_or_home_producer(&segment.words) {
+            saw_root_or_home_producer = true;
         }
     }
     None
 }
 
+fn is_root_or_home_producer(words: &[String]) -> bool {
+    let idx = skip_command_wrappers(words, 0, &mut None);
+    let Some(cmd) = words.get(idx) else {
+        return false;
+    };
+    let base = cmd.rsplit('/').next().unwrap_or(cmd.as_str());
+    match base {
+        "find" => extract_find_roots(&words[idx + 1..])
+            .iter()
+            .any(|root| is_root_or_home_rm_target(root)),
+        "echo" | "printf" | "ls" => words[idx + 1..]
+            .iter()
+            .any(|arg| is_root_or_home_rm_target(arg)),
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_lines)]
-fn detect_destructive_segment(words: &[String], depth: u8) -> Option<String> {
+fn skip_command_wrappers(words: &[String], depth: u8, nested_reason: &mut Option<String>) -> usize {
     let mut idx = 0usize;
     // 剥离前置 `KEY=VALUE` 环境变量赋值、Shell 控制关键字与常见执行包装器
     while idx < words.len() {
@@ -1936,12 +2711,12 @@ fn detect_destructive_segment(words: &[String], depth: u8) -> Option<String> {
                 if matches!(arg, "-S" | "--split-string") {
                     idx += 1;
                     if let Some(script) = words.get(idx) {
-                        if depth < MAX_SHELL_EVAL_DEPTH {
+                        if depth < MAX_SHELL_EVAL_DEPTH && nested_reason.is_none() {
                             let sub = tokenize_shell_command_depth(script, depth + 1);
                             if let Some(reason) =
                                 detect_destructive_shell_command_depth(&sub, depth + 1)
                             {
-                                return Some(reason);
+                                *nested_reason = Some(reason);
                             }
                         }
                         idx += 1;
@@ -2048,20 +2823,35 @@ fn detect_destructive_segment(words: &[String], depth: u8) -> Option<String> {
         }
         break;
     }
+    idx
+}
+
+#[allow(clippy::too_many_lines)]
+fn detect_destructive_segment(
+    words: &[String],
+    depth: u8,
+    saw_root_or_home_producer: bool,
+) -> Option<String> {
+    let mut nested_reason = None;
+    let idx = skip_command_wrappers(words, depth, &mut nested_reason);
+    if nested_reason.is_some() {
+        return nested_reason;
+    }
 
     let cmd = words.get(idx)?.as_str();
     let base = cmd.rsplit('/').next().unwrap_or(cmd);
+    let args = &words[idx + 1..];
 
     // 递归检查 `eval <args>` 与 `sh`/`bash`/`zsh`/`dash`/`ksh -c <script>` 内部载荷
     if depth < MAX_SHELL_EVAL_DEPTH {
-        if base == "eval" && idx + 1 < words.len() {
-            let joined = words[idx + 1..].join(" ");
+        if base == "eval" && !args.is_empty() {
+            let joined = args.join(" ");
             let sub = tokenize_shell_command_depth(&joined, depth + 1);
             if let Some(reason) = detect_destructive_shell_command_depth(&sub, depth + 1) {
                 return Some(reason);
             }
         } else if matches!(base, "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash")
-            && let Some(script) = extract_shell_c_script(&words[idx + 1..])
+            && let Some(script) = extract_shell_c_script(args)
         {
             let sub = tokenize_shell_command_depth(script, depth + 1);
             if let Some(reason) = detect_destructive_shell_command_depth(&sub, depth + 1) {
@@ -2075,51 +2865,312 @@ fn detect_destructive_segment(words: &[String], depth: u8) -> Option<String> {
             "destructive filesystem command '{base}' is blocked"
         ));
     }
-    if base != "rm" {
+
+    if base == "dd" {
+        if let Some(device) = detect_destructive_dd_target(args) {
+            return Some(format!(
+                "destructive raw device write 'dd of={device}' is blocked"
+            ));
+        }
         return None;
     }
 
+    if base == "find" {
+        return detect_destructive_find(args, depth);
+    }
+
+    if base == "xargs" {
+        return detect_destructive_xargs(args, depth, saw_root_or_home_producer);
+    }
+
+    if base == "chmod" {
+        return detect_destructive_chmod(args);
+    }
+
+    if base == "rm" {
+        return detect_destructive_rm(args);
+    }
+
+    None
+}
+
+fn detect_destructive_rm(args: &[String]) -> Option<String> {
+    let (recursive, targets) = parse_rm_flags_and_targets(args);
+    if recursive
+        && targets
+            .iter()
+            .any(|target| is_root_or_home_rm_target(target))
+    {
+        return Some("destructive recursive removal of root/home path is blocked".to_owned());
+    }
+    None
+}
+
+fn parse_rm_flags_and_targets(args: &[String]) -> (bool, Vec<&str>) {
     let mut recursive = false;
-    let mut force = false;
     let mut end_of_flags = false;
     let mut targets = Vec::new();
-    for arg in &words[idx + 1..] {
+    for arg in args {
         if !end_of_flags && arg == "--" {
             end_of_flags = true;
             continue;
         }
         if !end_of_flags && arg.starts_with("--") {
-            match arg.as_str() {
-                "--recursive" => recursive = true,
-                "--force" | "--interactive=never" | "--interactive=no" | "--interactive=none" => {
-                    force = true;
-                }
-                _ => {}
+            if arg == "--recursive" {
+                recursive = true;
             }
             continue;
         }
         if !end_of_flags && arg.starts_with('-') && arg.len() > 1 {
-            for ch in arg[1..].chars() {
-                match ch {
-                    'r' | 'R' => recursive = true,
-                    'f' => force = true,
-                    _ => {}
-                }
+            if arg[1..].chars().any(|ch| matches!(ch, 'r' | 'R')) {
+                recursive = true;
             }
             continue;
         }
         targets.push(arg.as_str());
     }
+    (recursive, targets)
+}
 
-    if recursive
-        && force
-        && targets
+fn detect_destructive_dd_target(args: &[String]) -> Option<&str> {
+    for arg in args {
+        if let Some(target) = arg.strip_prefix("of=")
+            && target.starts_with("/dev/")
+            && !matches!(
+                target,
+                "/dev/null" | "/dev/stdout" | "/dev/stderr" | "/dev/tty"
+            )
+            && !target.starts_with("/dev/fd/")
+        {
+            return Some(target);
+        }
+    }
+    None
+}
+
+fn extract_find_roots(args: &[String]) -> Vec<&str> {
+    let mut roots = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if matches!(arg, "-H" | "-L" | "-P") || arg.starts_with("-O") {
+            i += 1;
+            continue;
+        }
+        if arg == "-D" {
+            i = (i + 2).min(args.len());
+            continue;
+        }
+        if arg == "--" {
+            i += 1;
+            while i < args.len()
+                && !args[i].starts_with('-')
+                && !matches!(args[i].as_str(), "!" | "(" | ",")
+            {
+                roots.push(args[i].as_str());
+                i += 1;
+            }
+            break;
+        }
+        if arg.starts_with('-') || matches!(arg, "!" | "(" | ",") {
+            break;
+        }
+        roots.push(arg);
+        i += 1;
+    }
+    roots
+}
+
+fn detect_destructive_find(args: &[String], depth: u8) -> Option<String> {
+    let roots = extract_find_roots(args);
+    let targets_root_or_home = roots.iter().any(|r| is_root_or_home_rm_target(r));
+
+    if targets_root_or_home && args.iter().any(|a| a == "-delete") {
+        return Some("destructive 'find -delete' on root/home path is blocked".to_owned());
+    }
+
+    let mut i = 0usize;
+    while i < args.len() {
+        if matches!(args[i].as_str(), "-exec" | "-execdir") {
+            let start = i + 1;
+            let mut end = start;
+            while end < args.len() && !matches!(args[end].as_str(), ";" | "+") {
+                end += 1;
+            }
+            if start < end {
+                let sub_words = &args[start..end];
+                if depth < MAX_SHELL_EVAL_DEPTH
+                    && let Some(reason) =
+                        detect_destructive_segment(sub_words, depth + 1, targets_root_or_home)
+                {
+                    return Some(reason);
+                }
+                if targets_root_or_home {
+                    let sub_idx = skip_command_wrappers(sub_words, depth, &mut None);
+                    if let Some(sub_cmd) = sub_words.get(sub_idx)
+                        && sub_cmd.rsplit('/').next() == Some("rm")
+                    {
+                        return Some(
+                            "destructive 'find -exec rm' on root/home path is blocked".to_owned(),
+                        );
+                    }
+                }
+            }
+            i = end + 1;
+            continue;
+        }
+        i += 1;
+    }
+
+    None
+}
+
+fn detect_destructive_xargs(
+    args: &[String],
+    depth: u8,
+    saw_root_or_home_producer: bool,
+) -> Option<String> {
+    let mut i = 0usize;
+    let mut repl_str: Option<&str> = None;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            i += 1;
+            break;
+        }
+        if arg == "-I" || arg == "-J" {
+            repl_str = args.get(i + 1).map(String::as_str);
+            i = (i + 2).min(args.len());
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("-I") {
+            repl_str = Some(if val.is_empty() { "{}" } else { val });
+            i += 1;
+            continue;
+        }
+        if arg == "--replace" {
+            repl_str = Some("{}");
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--replace=") {
+            repl_str = Some(if val.is_empty() { "{}" } else { val });
+            i += 1;
+            continue;
+        }
+        if matches!(
+            arg,
+            "-a" | "--arg-file"
+                | "-d"
+                | "--delimiter"
+                | "-E"
+                | "-e"
+                | "--eof"
+                | "-L"
+                | "--max-lines"
+                | "-l"
+                | "-n"
+                | "--max-args"
+                | "-P"
+                | "--max-procs"
+                | "-s"
+                | "--max-chars"
+                | "-S"
+        ) {
+            i = (i + 2).min(args.len());
+            continue;
+        }
+        if arg.starts_with('-') && arg.len() > 1 {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+
+    let sub_words = &args[i..];
+    if sub_words.is_empty() {
+        return None;
+    }
+
+    if depth < MAX_SHELL_EVAL_DEPTH
+        && let Some(reason) =
+            detect_destructive_segment(sub_words, depth + 1, saw_root_or_home_producer)
+    {
+        return Some(reason);
+    }
+
+    let sub_idx = skip_command_wrappers(sub_words, depth, &mut None);
+    let sub_cmd = sub_words.get(sub_idx)?.as_str();
+    let sub_base = sub_cmd.rsplit('/').next().unwrap_or(sub_cmd);
+    if sub_base == "rm" {
+        let (recursive, targets) = parse_rm_flags_and_targets(&sub_words[sub_idx + 1..]);
+        let has_placeholder = targets
+            .iter()
+            .any(|t| *t == "{}" || repl_str.is_some_and(|r| !r.is_empty() && t.contains(r)));
+        let has_root_target = targets.iter().any(|t| is_root_or_home_rm_target(t));
+        if saw_root_or_home_producer
+            || has_root_target
+            || (recursive && (targets.is_empty() || has_placeholder))
+        {
+            return Some("destructive 'xargs rm' command is blocked".to_owned());
+        }
+    }
+
+    None
+}
+
+fn detect_destructive_chmod(args: &[String]) -> Option<String> {
+    let mut recursive = false;
+    let mut end_of_flags = false;
+    let mut positional = Vec::new();
+    for arg in args {
+        if !end_of_flags && arg == "--" {
+            end_of_flags = true;
+            continue;
+        }
+        if !end_of_flags && arg.starts_with("--") {
+            if arg == "--recursive" {
+                recursive = true;
+            }
+            continue;
+        }
+        if !end_of_flags && arg.starts_with('-') && arg.len() > 1 {
+            // 区分 `-R` 递归标志与符号模式 `-rwx` / `-x`
+            if arg[1..].contains('R')
+                && arg[1..]
+                    .chars()
+                    .all(|c| matches!(c, 'R' | 'f' | 'v' | 'c' | 'H' | 'L' | 'P'))
+            {
+                recursive = true;
+                continue;
+            }
+            if arg[1..]
+                .chars()
+                .all(|c| matches!(c, 'f' | 'v' | 'c' | 'H' | 'L' | 'P'))
+            {
+                continue;
+            }
+        }
+        positional.push(arg.as_str());
+    }
+
+    if !recursive || positional.len() < 2 {
+        return None;
+    }
+    let mode = positional[0];
+    let is_lockout_mode = matches!(
+        mode,
+        "0" | "00" | "000" | "0000" | "a-rwx" | "a=" | "ugo-rwx" | "ugo=" | "-rwx" | "a-rx"
+    );
+    if is_lockout_mode
+        && positional[1..]
             .iter()
             .any(|target| is_root_or_home_rm_target(target))
     {
-        return Some(
-            "destructive recursive forced removal of root/home path is blocked".to_owned(),
-        );
+        return Some(format!(
+            "destructive recursive permission lockout 'chmod -R {mode}' on root/home path is blocked"
+        ));
     }
     None
 }
@@ -2133,15 +3184,21 @@ fn extract_shell_c_script(args: &[String]) -> Option<&str> {
             i += 1;
             break;
         }
-        if arg == "-o" || arg == "+o" {
+        if matches!(arg, "-o" | "+o" | "-O" | "+O" | "--rcfile" | "--init-file") {
             i = (i + 2).min(args.len());
             continue;
         }
-        if arg.starts_with('-') && arg.len() > 1 {
-            if arg == "-c" || (!arg.starts_with("--") && arg[1..].contains('c')) {
+        if arg.starts_with("--") {
+            i += 1;
+            continue;
+        }
+        if (arg.starts_with('-') || arg.starts_with('+')) && arg.len() > 1 {
+            let flags = &arg[1..];
+            if arg.starts_with('-') && flags.contains('c') {
                 saw_c = true;
             }
-            i += 1;
+            let needs_opt_arg = flags.contains('o') || flags.contains('O');
+            i = (i + 1 + usize::from(needs_opt_arg)).min(args.len());
             continue;
         }
         break;
@@ -2858,23 +3915,51 @@ mod tests {
         engine.approve_for_session("shell_exec");
 
         let sub = engine.tighten_for_subagent();
-        assert_eq!(sub.mode(), PolicyMode::Standard);
+        assert_eq!(sub.mode(), PolicyMode::AutoEdit);
 
         let read_spec = spec("read_file", CapabilityKind::FsRead);
+        let write_spec = spec("write_file", CapabilityKind::FsWrite);
         let shell_spec = spec("shell_exec", CapabilityKind::ProcessExec);
         let subagent_spec = spec("spawn_subagent", CapabilityKind::Subagent);
         let empty = json!({});
 
         assert_eq!(
-            sub.evaluate(&ctx(&read_spec, &empty, true)).decision,
+            sub.evaluate(&ctx(&read_spec, &json!({"path": "src/lib.rs"}), true))
+                .decision,
             PolicyDecision::Allow
         );
+        // 写子代理允许工作区普通文件编辑，但仍受 ProtectedPathPolicy 硬红线保护
+        assert_eq!(
+            sub.evaluate(&ctx(&write_spec, &json!({"path": "src/lib.rs"}), true))
+                .decision,
+            PolicyDecision::Allow
+        );
+        assert!(matches!(
+            sub.evaluate(&ctx(&write_spec, &json!({"path": ".env"}), true))
+                .decision,
+            PolicyDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            sub.evaluate(&ctx(&read_spec, &json!({"path": ".env"}), true))
+                .decision,
+            PolicyDecision::Deny { .. }
+        ));
         assert!(matches!(
             sub.evaluate(&ctx(&shell_spec, &empty, true)).decision,
             PolicyDecision::Deny { .. }
         ));
         assert!(matches!(
             sub.evaluate(&ctx(&subagent_spec, &empty, true)).decision,
+            PolicyDecision::Deny { .. }
+        ));
+
+        // 只读子代理严格禁止所有写入
+        let ro_sub = engine.tighten_for_subagent_read_only();
+        assert_eq!(ro_sub.mode(), PolicyMode::Standard);
+        assert!(matches!(
+            ro_sub
+                .evaluate(&ctx(&write_spec, &json!({"path": "src/lib.rs"}), true))
+                .decision,
             PolicyDecision::Deny { .. }
         ));
     }
@@ -3214,5 +4299,225 @@ mod tests {
                 assert!(matches!(eval.decision, PolicyDecision::Deny { .. }));
             }
         }
+    }
+
+    #[test]
+    fn shell_lexer_hardening_bypass_and_false_positive_matrix() {
+        let mut engine = PolicyEngine::safe_defaults();
+        engine.prepend_policy(Arc::new(ShellPrefixPolicy::safe_dev_defaults()));
+        let shell_spec = spec("shell_exec", CapabilityKind::ProcessExec);
+
+        // 1. 绕过与扩展破坏性命令矩阵：必须全部 HardDeny
+        for destructive in [
+            // 嵌套引号与转义位于 $(...) 内部，不得提前闭合导致 rm -rf / 逃逸
+            r#"echo "$(echo ')'; rm -rf /)""#,
+            r#"echo "$(echo ")"; rm -rf /)""#,
+            r#"echo "$(echo $'\x29'; rm -rf /)""#,
+            // ANSI-C 引号解码
+            "rm -rf $'/'",
+            r"rm -rf $'\x2f'",
+            r"rm -rf $'\057'",
+            "r$''m -rf /",
+            "$'rm' -rf /",
+            // $IFS / ${IFS} 拆分
+            "rm$IFS-rf$IFS/",
+            "rm${IFS}-rf${IFS}/",
+            "rm${IFS:- }-rf${IFS:- }/",
+            // shell -c 前置带参选项
+            "bash --rcfile /dev/null -c 'rm -rf /'",
+            "bash --init-file /dev/null -c 'rm -rf /'",
+            "sh -o errexit -c 'rm -rf /'",
+            "bash -l -c 'rm -rf /'",
+            "bash -O globstar -c 'rm -rf /'",
+            "bash --norc -lc 'rm -rf /'",
+            "bash -eo errexit -c 'rm -rf /'",
+            // 扩展破坏性命令检测
+            "rm -r /",
+            "rm -R /",
+            "rm --recursive /",
+            "rm -fr /",
+            "rm -r ~",
+            "dd if=/dev/zero of=/dev/sda bs=1M",
+            "dd of=/dev/nvme0n1",
+            "find / -delete",
+            "find ~ -delete",
+            "find -- / -delete",
+            "find / -exec rm -rf {} ;",
+            "echo / | xargs rm -rf",
+            "find / | xargs -I{} rm -rf {}",
+            "find . | xargs -I{} rm -rf {}",
+            "find / | xargs rm",
+            "chmod -R 000 /",
+            "chmod --recursive a-rwx /",
+            "chmod -R 000 ~",
+            "/sbin/mkfs.ext4 /dev/sda1",
+            // 非引号 heredoc 内的命令替换仍会执行，必须拦截
+            "cat <<EOF\n$(rm -rf /)\nEOF",
+        ] {
+            let eval = engine.evaluate(&ctx(&shell_spec, &json!({"command": destructive}), false));
+            assert_eq!(eval.matched_policy, "shell-prefix", "on {destructive}");
+            assert!(
+                matches!(eval.decision, PolicyDecision::Deny { .. }),
+                "expected HardDeny for {destructive:?}, got {eval:?}"
+            );
+        }
+
+        // 2. 零误杀矩阵：普通参数文本、heredoc 字面量与 /dev/null 不得被 HardDeny
+        for safe_non_destructive in [
+            r#"git commit -m "fix rm -rf / guard""#,
+            r#"rg "mkfs." src/"#,
+            r#"echo "rm -rf /""#,
+            "cat <<'EOF'\nrm -rf /\nmkfs.ext4 /dev/sda1\nEOF",
+            "cat <<'EOF'\n$(rm -rf /)\nEOF",
+            "cat <<-EOF\n\trm -rf /\n\tEOF",
+            "cat <<EOF\nrm -rf /\nEOF",
+            "dd if=/dev/zero of=/dev/null bs=1M count=1",
+        ] {
+            let eval = engine.evaluate(&ctx(
+                &shell_spec,
+                &json!({"command": safe_non_destructive}),
+                false,
+            ));
+            assert!(
+                matches!(eval.decision, PolicyDecision::Ask { .. }),
+                "expected Ask (not HardDeny) for {safe_non_destructive:?}, got {eval:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn protected_paths_covers_new_write_targets_worktree_gitdir_and_credential_reads() {
+        let engine = PolicyEngine::safe_defaults().with_mode(PolicyMode::DangerouslyBypassAll);
+        let write_spec = spec("write_file", CapabilityKind::FsWrite);
+        let read_spec = spec("read_file", CapabilityKind::FsRead);
+
+        for write_target in [
+            ".medal.toml",
+            "sub/.medal.toml",
+            ".npmrc",
+            ".aws/credentials",
+            ".kube/config",
+            ".ssh/authorized_keys",
+            ".git-credentials",
+        ] {
+            let eval = engine.evaluate(&ctx(&write_spec, &json!({"path": write_target}), false));
+            assert_eq!(eval.matched_policy, "protected-paths", "{write_target}");
+            assert!(matches!(eval.decision, PolicyDecision::Deny { .. }));
+            assert!(!eval.bypassed);
+        }
+
+        // 敏感凭据读取在 Standard / AutoEdit / Plan 模式下都必须触发 Ask，普通文件保持 Allow
+        for mode in [PolicyMode::Standard, PolicyMode::AutoEdit, PolicyMode::Plan] {
+            let mode_engine = PolicyEngine::safe_defaults().with_mode(mode);
+            assert_eq!(
+                mode_engine
+                    .evaluate(&ctx(&read_spec, &json!({"path": "src/lib.rs"}), false))
+                    .decision,
+                PolicyDecision::Allow,
+                "normal read in {mode:?}"
+            );
+            for cred in [
+                ".env",
+                ".env.production",
+                ".ssh/id_ed25519",
+                ".aws/credentials",
+                ".npmrc",
+                ".git-credentials",
+                ".kube/config",
+            ] {
+                let eval = mode_engine.evaluate(&ctx(&read_spec, &json!({"path": cred}), false));
+                assert_eq!(eval.matched_policy, "protected-paths", "{cred} in {mode:?}");
+                assert!(
+                    matches!(eval.decision, PolicyDecision::Ask { .. }),
+                    "expected Ask for reading {cred} in {mode:?}, got {eval:?}"
+                );
+            }
+        }
+
+        // git worktree `.git` 文件指向的 gitdir 与 commondir 保护
+        let root = tempfile::tempdir().unwrap();
+        let main_git = root.path().join("main_repo/.git");
+        let wt_gitdir = main_git.join("worktrees/feat");
+        let wt_workspace = root.path().join("wt_feat");
+        std::fs::create_dir_all(main_git.join("hooks")).unwrap();
+        std::fs::create_dir_all(wt_gitdir.join("hooks")).unwrap();
+        std::fs::create_dir_all(&wt_workspace).unwrap();
+        std::fs::write(wt_gitdir.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            wt_workspace.join(".git"),
+            format!("gitdir: {}\n", wt_gitdir.display()),
+        )
+        .unwrap();
+
+        let git_allow_engine = {
+            let mut e = PolicyEngine::new(PolicyConfig::allow_all())
+                .with_mode(PolicyMode::DangerouslyBypassAll);
+            e.prepend_policy(Arc::new(
+                ProtectedPathPolicy::default_write_protection_allowing_git(),
+            ));
+            e
+        };
+
+        for blocked_abs in [
+            wt_gitdir.join("hooks/pre-commit"),
+            wt_gitdir.join("config.worktree"),
+            wt_gitdir.join("commondir"),
+            main_git.join("hooks/post-checkout"),
+            main_git.join("config"),
+        ] {
+            let pctx = PolicyContext {
+                session_id: SessionId::new(),
+                workspace_root: &wt_workspace,
+                spec: &write_spec,
+                input: &json!({"path": blocked_abs.display().to_string()}),
+                is_subagent: false,
+                sandbox_enabled: true,
+            };
+            let eval = git_allow_engine.evaluate(&pctx);
+            assert_eq!(
+                eval.matched_policy,
+                "protected-paths",
+                "failed on {}",
+                blocked_abs.display()
+            );
+            assert!(matches!(eval.decision, PolicyDecision::Deny { .. }));
+        }
+    }
+
+    #[test]
+    fn plan_mode_allows_read_only_subagent_and_blocks_write_subagent() {
+        let mut engine = PolicyEngine::safe_defaults().with_mode(PolicyMode::Plan);
+        let sub_spec = spec("spawn_subagent", CapabilityKind::Subagent);
+
+        // read_only: true 在 Plan 模式下不被 mode:plan 拦截（交由正常规则 -> Ask）
+        let ro_eval = engine.evaluate(&ctx(
+            &sub_spec,
+            &json!({"prompt": "explore", "read_only": true}),
+            false,
+        ));
+        assert!(
+            matches!(ro_eval.decision, PolicyDecision::Ask { .. }),
+            "expected Ask for read_only subagent in Plan mode, got {ro_eval:?}"
+        );
+
+        // 授予会话放行后，read_only: true 直接 Allow，但 read_only: false 仍被 mode:plan 拦截
+        engine.approve_for_session("spawn_subagent");
+        assert_eq!(
+            engine
+                .evaluate(&ctx(
+                    &sub_spec,
+                    &json!({"prompt": "explore", "read_only": true}),
+                    false,
+                ))
+                .decision,
+            PolicyDecision::Allow
+        );
+        let write_eval = engine.evaluate(&ctx(
+            &sub_spec,
+            &json!({"prompt": "edit", "read_only": false}),
+            false,
+        ));
+        assert_eq!(write_eval.matched_policy, "mode:plan");
+        assert!(matches!(write_eval.decision, PolicyDecision::Deny { .. }));
     }
 }

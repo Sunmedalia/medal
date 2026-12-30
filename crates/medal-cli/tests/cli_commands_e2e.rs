@@ -575,3 +575,229 @@ fn project_discovery_skips_external_symlinks() -> TestResult {
     );
     Ok(())
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn p0_p1_export_ephemeral_permissions_persist_bg_and_file_tracker_lifecycle() -> TestResult {
+    let root = tempdir()?;
+    let ws = root.path().join("repo");
+    let medal_home = root.path().join("medal_home");
+    std::fs::create_dir_all(&ws)?;
+    std::fs::create_dir_all(&medal_home)?;
+    std::fs::write(ws.join("notes.txt"), "hello tracked file\n")?;
+
+    // 1. --ephemeral 会话支持 /export 并包含 ToolResults Markdown
+    let eph_cli = Cli::parse_from([
+        "medal",
+        "-C",
+        ws.to_str().ok_or("non-utf8 ws")?,
+        "--ephemeral",
+        "--no-sandbox",
+        "--no-color",
+        "--model",
+        "claude-sonnet-5-6",
+    ]);
+    let eph_cfg = resolve_config(
+        &eph_cli,
+        None,
+        None,
+        &ModelCatalog::builtin(),
+        false,
+        |_| None,
+    )?;
+    let eph_provider = Arc::new(ScriptedProvider::new(vec![
+        tool_step("c_eph_read", "read_file", &json!({"path": "notes.txt"}))?,
+        text_step("read notes ok"),
+    ]));
+    let eph_wired = spawn_wired_session(&eph_cfg, eph_provider, None, None).await?;
+    let mut eph_ctrl = SessionController::new(
+        eph_wired,
+        eph_cfg.clone(),
+        None,
+        None,
+        ModelCatalog::builtin(),
+    );
+    let mut eph_out = Vec::new();
+    let mut eph_renderer = TerminalRenderer::new(
+        &mut eph_out,
+        Theme::new(false),
+        eph_cfg.catalog_entry.pricing,
+    );
+    eph_ctrl.wired.handle.prompt("read notes.txt").await?;
+    let _ = drive_turn_rendered(
+        &eph_ctrl.wired.handle,
+        &mut eph_ctrl.wired.events,
+        &mut eph_renderer,
+        ApprovalHandler::AutoApprove,
+        None,
+    )
+    .await?;
+    assert_eq!(
+        eph_ctrl
+            .execute_slash("export", "ephemeral-export.md", &mut eph_renderer)
+            .await?,
+        CommandAction::Continue
+    );
+    let eph_md = std::fs::read_to_string(ws.join("ephemeral-export.md"))?;
+    assert!(eph_md.contains("## Tool Results"), "{eph_md}");
+    assert!(eph_md.contains("c_eph_read"), "{eph_md}");
+    assert!(eph_md.contains("hello tracked file"), "{eph_md}");
+    eph_ctrl.wired.shutdown().await;
+
+    // 2. /permissions add & remove 持久化到 config.toml（保留注释）并实时生效；
+    //    /bg 查看与 stop-all；FileReadTracker 跨 /model 存活并在 /rewind 时清空。
+    let config_path = medal_home.join("config.toml");
+    std::fs::write(
+        &config_path,
+        "# keep my user comment\n[models.local-a]\nprotocol = \"open_ai_chat\"\nbase_url = \"http://127.0.0.1:19991/v1\"\n\n[models.local-b]\nprotocol = \"open_ai_chat\"\nbase_url = \"http://127.0.0.1:19992/v1\"\n",
+    )?;
+    let glob = medal_cli::config::load_toml_file(&config_path)?;
+    let sess_dir = root.path().join("sessions");
+    let cli = Cli::parse_from([
+        "medal",
+        "-C",
+        ws.to_str().ok_or("non-utf8 ws")?,
+        "--session-dir",
+        sess_dir.to_str().ok_or("non-utf8 sess")?,
+        "--no-sandbox",
+        "--no-color",
+        "--model",
+        "local-a",
+    ]);
+    let mut cfg = resolve_config(
+        &cli,
+        glob.clone(),
+        None,
+        &ModelCatalog::builtin(),
+        false,
+        |_| None,
+    )?;
+    cfg.medal_home = medal_home.clone();
+    cfg.cache_path = medal_home.join("cache/models.dev.json");
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        tool_step("c_read_track", "read_file", &json!({"path": "notes.txt"}))?,
+        tool_step(
+            "c_bg_start",
+            "shell_bg_start",
+            &json!({"command": "sleep 30"}),
+        )?,
+        text_step("read and started bg"),
+    ]));
+    let wired = spawn_wired_session(&cfg, provider, None, None).await?;
+    let tracker = wired.file_tracker();
+    let bg_mgr = wired.bg_shell_manager();
+    let mut ctrl = SessionController::with_auth_and_issues(
+        wired,
+        cfg.clone(),
+        glob,
+        None,
+        ModelCatalog::builtin(),
+        AuthStore::default(),
+        true,
+        Vec::new(),
+    );
+    let mut out_buf = Vec::new();
+    let mut renderer =
+        TerminalRenderer::new(&mut out_buf, Theme::new(false), cfg.catalog_entry.pricing);
+
+    ctrl.wired.handle.prompt("read and launch bg").await?;
+    let _ = drive_turn_rendered(
+        &ctrl.wired.handle,
+        &mut ctrl.wired.events,
+        &mut renderer,
+        ApprovalHandler::AutoApprove,
+        None,
+    )
+    .await?;
+
+    // FileReadTracker 已记录 notes.txt
+    assert_eq!(tracker.len(), 1);
+
+    // /bg 展示活跃后台任务，/bg stop-all 停止全部后台任务
+    assert_eq!(
+        ctrl.execute_slash("bg", "", &mut renderer).await?,
+        CommandAction::Continue
+    );
+    assert_eq!(bg_mgr.running_count().await, 1);
+    assert_eq!(
+        ctrl.execute_slash("bg", "stop-all", &mut renderer).await?,
+        CommandAction::Continue
+    );
+    assert_eq!(bg_mgr.running_count().await, 0);
+
+    // /model 热切换后 FileReadTracker 必须存活不被静默重置
+    assert_eq!(
+        ctrl.execute_slash("model", "local-b", &mut renderer)
+            .await?,
+        CommandAction::Continue
+    );
+    assert_eq!(
+        tracker.len(),
+        1,
+        "FileReadTracker must survive /model switch"
+    );
+
+    // /permissions add 持久化并保留注释，且实时反映到 /tools
+    assert_eq!(
+        ctrl.execute_slash(
+            "permissions",
+            "add deny process_exec shell_exec",
+            &mut renderer
+        )
+        .await?,
+        CommandAction::Continue
+    );
+    assert_eq!(ctrl.cfg.policy_rules.len(), 1);
+    let saved_after_add = std::fs::read_to_string(&config_path)?;
+    assert!(
+        saved_after_add.contains("# keep my user comment"),
+        "{saved_after_add}"
+    );
+    assert!(saved_after_add.contains("shell_exec"), "{saved_after_add}");
+    assert_eq!(
+        ctrl.execute_slash("tools", "", &mut renderer).await?,
+        CommandAction::Continue
+    );
+
+    // /permissions remove 1 移除规则并继续保留注释
+    assert_eq!(
+        ctrl.execute_slash("permissions", "remove 1", &mut renderer)
+            .await?,
+        CommandAction::Continue
+    );
+    assert!(ctrl.cfg.policy_rules.is_empty());
+    let saved_after_rm = std::fs::read_to_string(&config_path)?;
+    assert!(
+        saved_after_rm.contains("# keep my user comment"),
+        "{saved_after_rm}"
+    );
+    assert!(
+        !saved_after_rm.contains("[[policy_rules]]"),
+        "{saved_after_rm}"
+    );
+
+    // /rewind 成功后清空 FileReadTracker
+    assert_eq!(
+        ctrl.execute_slash("rewind", "last", &mut renderer).await?,
+        CommandAction::Continue
+    );
+    assert!(
+        tracker.is_empty(),
+        "FileReadTracker must be cleared after /rewind"
+    );
+
+    let out_text = String::from_utf8(out_buf)?;
+    assert!(
+        out_text.contains("Background shell jobs (1 total, 1 active)"),
+        "{out_text}"
+    );
+    assert!(
+        out_text.contains("stopped 1 running background shell job(s)"),
+        "{out_text}"
+    );
+    assert!(out_text.contains("policy=deny"), "{out_text}");
+
+    ctrl.wired.shutdown().await;
+    Ok(())
+}

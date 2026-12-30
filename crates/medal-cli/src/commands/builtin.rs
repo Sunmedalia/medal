@@ -1,16 +1,17 @@
 //! 25 个对标 Claude Code & Codex CLI 的内建斜杠命令实现及共享诊断/审查助手。
 
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command as StdCommand;
 use std::time::Duration;
 
-use medal_core::{PolicyContext, SessionState, SessionStore};
+use medal_core::{PolicyAction, PolicyContext, PolicyRule, SessionState, SessionStore};
 use medal_protocol::{
-    AgentEvent, ContentBlock, EntryId, EntryPayload, PolicyDecision, PolicyMode, SessionEntry,
-    TodoStatus,
+    AgentEvent, CapabilityKind, ContentBlock, EntryId, EntryPayload, PolicyDecision, PolicyMode,
+    SessionEntry, TodoStatus, ToolOutputBlock,
 };
 use medal_store::JsonlSessionStore;
+use medal_tools::BackgroundJobSummary;
 use tokio::sync::mpsc;
 
 use crate::commands::{
@@ -23,6 +24,23 @@ use crate::wiring::{build_policy_engine, resolve_entry_id_prefix, resolve_sessio
 
 const MAX_DIFF_PREVIEW_LINES: usize = 200;
 const MAX_REVIEW_DIFF_CHARS: usize = 48_000;
+const MAX_REVIEW_UNTRACKED_FILE_BYTES: usize = 32 * 1024;
+const MAX_REVIEW_UNTRACKED_TOTAL_BYTES: usize = 128 * 1024;
+const REVIEW_EXCLUDED_LOCKFILES: &[&str] = &[
+    "Cargo.lock",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "poetry.lock",
+    "uv.lock",
+    "go.sum",
+    "Gemfile.lock",
+    "composer.lock",
+    "Podfile.lock",
+    "bun.lockb",
+    "bun.lock",
+    "flake.lock",
+];
 
 /// 返回全部内建斜杠命令元信息定义（顺序无影响，注册表按字典序存储）。
 #[allow(clippy::too_many_lines)]
@@ -158,9 +176,9 @@ pub fn builtin_command_metas() -> Vec<CommandMeta> {
             "permissions",
             &["perms"],
             CommandCategory::ModelAndMode,
-            Some("[list | reset]"),
-            "Inspect active policy rules and reset session approvals",
-            "Usage: /permissions [list | reset]\nShows mode, configured rules, and session approvals; 'reset' clears session approvals.",
+            Some("[list | add <allow|ask|deny> <cap> [pat] | remove <idx|id> | reset]"),
+            "Inspect, add, remove, or reset permission policy rules",
+            "Usage: /permissions [list | add <allow|ask|deny> <capability> [pattern] | remove <index|id> | reset]\nShows mode, configured rules, and session approvals; add/remove persists rules to config.toml and updates the live engine.",
             ArgCompleterKind::PermissionsAction,
         ),
         meta(
@@ -209,12 +227,21 @@ pub fn builtin_command_metas() -> Vec<CommandMeta> {
             ArgCompleterKind::None,
         ),
         meta(
+            "bg",
+            &["jobs"],
+            CommandCategory::Workflow,
+            Some("[list | stop-all]"),
+            "List or stop background shell jobs",
+            "Usage: /bg [list | stop-all]\nShows active and recent background shell jobs in this session, or stops all running jobs.",
+            ArgCompleterKind::None,
+        ),
+        meta(
             "diff",
             &[],
             CommandCategory::Workflow,
-            Some("[--staged | <git-ref>]"),
+            Some("[--stat | --staged | --name-only | <ref>]"),
             "Preview git status and working tree diff (0 tokens)",
-            "Usage: /diff [--staged | <git-ref>]\nShows git status and diff locally without calling the model.",
+            "Usage: /diff [--stat|--shortstat|--numstat|--name-only|--name-status|--staged|--cached|--summary|--word-diff|-U<N>] [<ref>] [-- <path>...]\nShows git status and diff locally without calling the model.",
             ArgCompleterKind::FilePath,
         ),
         meta(
@@ -393,10 +420,7 @@ pub async fn execute_builtin<S: CommandSink>(
             Ok(CommandAction::Continue)
         }
         "plan" => handle_plan_cmd(trimmed_opt.as_deref(), ctx).await,
-        "permissions" => {
-            handle_permissions_cmd(trimmed_opt.as_deref(), ctx).await?;
-            Ok(CommandAction::Continue)
-        }
+        "permissions" => handle_permissions_cmd(trimmed_opt.as_deref(), ctx).await,
         "compact" => {
             handle_compact_cmd(trimmed_opt, ctx).await?;
             Ok(CommandAction::Continue)
@@ -417,6 +441,10 @@ pub async fn execute_builtin<S: CommandSink>(
             handle_todos_cmd(ctx).await?;
             Ok(CommandAction::Continue)
         }
+        "bg" => {
+            handle_bg_cmd(trimmed_opt.as_deref(), ctx).await?;
+            Ok(CommandAction::Continue)
+        }
         "diff" => {
             handle_diff_cmd(trimmed_opt.as_deref(), ctx)?;
             Ok(CommandAction::Continue)
@@ -429,7 +457,7 @@ pub async fn execute_builtin<S: CommandSink>(
             Ok(CommandAction::Continue)
         }
         "config" => handle_config_slash_cmd(trimmed_opt.as_deref(), ctx),
-        "doctor" => handle_doctor_slash_cmd(trimmed_opt.as_deref(), ctx),
+        "doctor" => handle_doctor_slash_cmd(trimmed_opt.as_deref(), ctx).await,
         "help" => {
             handle_help_cmd(trimmed_opt.as_deref(), ctx)?;
             Ok(CommandAction::Continue)
@@ -589,19 +617,12 @@ async fn handle_sessions_cmd<S: CommandSink>(
     Ok(())
 }
 
-// /rewind 和 /fork 只移动运行时 HEAD，下一次写入前磁盘末条仍属于旧分支。
+// 直接从活跃运行时读取当前分支条目，同时兼容持久化会话与 `--ephemeral` 内存会话，且始终与运行时 HEAD 对齐。
 async fn active_session_state<S: CommandSink>(
     ctx: &CommandExecContext<'_, S>,
 ) -> Result<SessionState, CliError> {
-    let head = ctx.handle.snapshot().await?.head_entry_id;
-    let entries = JsonlSessionStore::new(&ctx.cfg.session_dir)
-        .load_entries(&ctx.session_id)
-        .await?;
-    let mut state = SessionState::from_entries(ctx.session_id, entries)?;
-    if let Some(id) = head {
-        state.fork_to(id)?;
-    }
-    Ok(state)
+    let entries = ctx.handle.active_branch().await?;
+    Ok(SessionState::from_entries(ctx.session_id, entries)?)
 }
 
 async fn handle_fork_cmd<S: CommandSink>(
@@ -623,14 +644,10 @@ async fn handle_fork_cmd<S: CommandSink>(
 
     let target_entry: EntryId = if let Ok(exact) = query.parse::<EntryId>() {
         exact
-    } else if !ctx.cfg.ephemeral {
+    } else {
         let state = active_session_state(ctx).await?;
         let branch = state.active_branch()?;
         resolve_entry_id_prefix(&branch, query)?
-    } else {
-        return Err(CliError::Parse(format!(
-            "invalid entry id '{query}' (full UUID required in --ephemeral mode)"
-        )));
     };
 
     ctx.handle.fork(target_entry).await?;
@@ -641,6 +658,7 @@ async fn handle_fork_cmd<S: CommandSink>(
     .await?
     {
         *ctx.head_entry_id = Some(head);
+        ctx.file_tracker.clear();
     }
     Ok(())
 }
@@ -709,6 +727,7 @@ async fn handle_rewind_cmd<S: CommandSink>(
     .await?
     {
         *ctx.head_entry_id = Some(new_head);
+        ctx.file_tracker.clear();
         ctx.renderer.write_notice(&format!(
             "rewound before turn {} ('{}') -> head {new_head} (note: workspace files on disk are unchanged)",
             point.turn_index, point.preview
@@ -742,12 +761,6 @@ async fn handle_export_cmd<S: CommandSink>(
     arg: Option<&str>,
     ctx: &mut CommandExecContext<'_, S>,
 ) -> Result<(), CliError> {
-    if ctx.cfg.ephemeral {
-        ctx.renderer
-            .write_notice("export from --ephemeral memory store is not persisted on disk")?;
-        return Ok(());
-    }
-
     let mut as_json = false;
     let mut target_path: Option<PathBuf> = None;
     if let Some(raw) = arg {
@@ -819,6 +832,10 @@ pub fn render_export_content(
                 md.push_str("## Assistant\n\n");
                 append_blocks_markdown(&mut md, content);
             }
+            EntryPayload::ToolResults { results, .. } if !results.is_empty() => {
+                md.push_str("## Tool Results\n\n");
+                append_tool_results_markdown(&mut md, results);
+            }
             EntryPayload::CompactionCheckpoint { summary, .. } => {
                 md.push_str("## Compaction Checkpoint\n\n");
                 md.push_str(summary);
@@ -839,6 +856,20 @@ pub fn render_export_content(
     Ok(md)
 }
 
+fn markdown_code_fence(text: &str) -> String {
+    let mut max_run = 0usize;
+    let mut current_run = 0usize;
+    for ch in text.chars() {
+        if ch == '`' {
+            current_run += 1;
+            max_run = max_run.max(current_run);
+        } else {
+            current_run = 0;
+        }
+    }
+    "`".repeat(max_run.saturating_add(1).max(3))
+}
+
 fn append_blocks_markdown(out: &mut String, blocks: &[ContentBlock]) {
     for block in blocks {
         match block {
@@ -851,10 +882,57 @@ fn append_blocks_markdown(out: &mut String, blocks: &[ContentBlock]) {
                 out.push_str(text);
                 out.push_str("\n\n</details>\n\n");
             }
-            ContentBlock::ToolUse { name, input, .. } => {
-                let _ = writeln!(out, "- Tool call `{name}`: `{input}`\n");
+            ContentBlock::ToolUse {
+                id, name, input, ..
+            } => {
+                let _ = writeln!(out, "- Tool call `{name}` (`{id}`): `{input}`\n");
             }
             _ => {}
+        }
+    }
+}
+
+fn append_tool_results_markdown(out: &mut String, results: &[ContentBlock]) {
+    for block in results {
+        if let ContentBlock::ToolResult {
+            tool_use_id,
+            content,
+            is_error,
+        } = block
+        {
+            let badge = if *is_error { " [ERROR]" } else { "" };
+            let _ = writeln!(out, "### Tool Result `{tool_use_id}`{badge}\n");
+            if content.is_empty() {
+                out.push_str("_(empty output)_\n\n");
+                continue;
+            }
+            for item in content {
+                match item {
+                    ToolOutputBlock::Text { text } => {
+                        let body = text.trim_end_matches('\n');
+                        let fence = markdown_code_fence(body);
+                        let _ = writeln!(out, "{fence}text\n{body}\n{fence}\n");
+                    }
+                    ToolOutputBlock::TruncatedNotice {
+                        original_bytes,
+                        kept_bytes,
+                        spill_path,
+                    } => {
+                        if let Some(path) = spill_path {
+                            let _ = writeln!(
+                                out,
+                                "> Truncated: kept {kept_bytes} of {original_bytes} bytes (full output: `{path}`)\n"
+                            );
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "> Truncated: kept {kept_bytes} of {original_bytes} bytes\n"
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 }
@@ -1003,17 +1081,41 @@ async fn apply_policy_mode<S: CommandSink>(
 async fn handle_permissions_cmd<S: CommandSink>(
     arg: Option<&str>,
     ctx: &mut CommandExecContext<'_, S>,
-) -> Result<(), CliError> {
-    if let Some(sub) = arg
-        && matches!(sub.to_ascii_lowercase().as_str(), "reset" | "clear")
-    {
-        ctx.handle.clear_session_approvals().await?;
-        let _ = drain_local_ack(ctx.events, ctx.renderer, |evt| match evt {
-            AgentEvent::SessionApprovalsCleared { .. } => Some(()),
-            _ => None,
-        })
-        .await?;
-        return Ok(());
+) -> Result<CommandAction, CliError> {
+    if let Some(raw) = arg {
+        let mut parts = raw.splitn(2, char::is_whitespace);
+        let sub = parts.next().unwrap_or("").to_ascii_lowercase();
+        let rest = parts.next().map_or("", str::trim);
+        match sub.as_str() {
+            "reset" | "clear" => {
+                ctx.handle.clear_session_approvals().await?;
+                let _ = drain_local_ack(ctx.events, ctx.renderer, |evt| match evt {
+                    AgentEvent::SessionApprovalsCleared { .. } => Some(()),
+                    _ => None,
+                })
+                .await?;
+                return Ok(CommandAction::Continue);
+            }
+            "add" => {
+                let rule = parse_add_permission_rule(rest)?;
+                return Ok(CommandAction::AddPermissionRule(rule));
+            }
+            "remove" | "rm" | "del" | "delete" => {
+                let selector = rest.trim();
+                if selector.is_empty() {
+                    return Err(CliError::Parse(
+                        "usage: /permissions remove <index|rule_id>".to_owned(),
+                    ));
+                }
+                return Ok(CommandAction::RemovePermissionRule(selector.to_owned()));
+            }
+            "list" => {}
+            other => {
+                return Err(CliError::Parse(format!(
+                    "unknown /permissions subcommand '{other}'; expected list, add, remove, or reset"
+                )));
+            }
+        }
     }
 
     let snap = ctx.handle.snapshot().await?;
@@ -1044,16 +1146,101 @@ async fn handle_permissions_cmd<S: CommandSink>(
         "Configured custom rules: {}",
         ctx.cfg.policy_rules.len()
     );
-    for r in &ctx.cfg.policy_rules {
+    for (idx, r) in ctx.cfg.policy_rules.iter().enumerate() {
         let _ = writeln!(
             out,
-            "  - {} (tool={:?}, cap={:?}, action={:?}, hard_deny={})",
-            r.id, r.tool_pattern, r.capability, r.action, r.hard_deny
+            "  [{:>2}] {} (action={:?}, cap={:?}, tool={:?}, hard_deny={})",
+            idx + 1,
+            r.id,
+            r.action,
+            r.capability,
+            r.tool_pattern,
+            r.hard_deny
         );
     }
-    out.push_str("Tip: run '/permissions reset' to clear session approvals.");
+    out.push_str(
+        "Tip: /permissions add <allow|ask|deny> <capability> [pattern] | /permissions remove <index> | /permissions reset",
+    );
     ctx.renderer.write_plain(&out)?;
-    Ok(())
+    Ok(CommandAction::Continue)
+}
+
+fn parse_capability_kind(raw: &str) -> Result<Option<CapabilityKind>, CliError> {
+    match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+        "*" | "any" | "all" => Ok(None),
+        "pure" => Ok(Some(CapabilityKind::Pure)),
+        "fs_read" | "read" => Ok(Some(CapabilityKind::FsRead)),
+        "fs_write" | "write" => Ok(Some(CapabilityKind::FsWrite)),
+        "process_exec" | "shell" | "exec" => Ok(Some(CapabilityKind::ProcessExec)),
+        "network" | "net" => Ok(Some(CapabilityKind::Network)),
+        "mcp_external" | "mcp" => Ok(Some(CapabilityKind::McpExternal)),
+        "subagent" => Ok(Some(CapabilityKind::Subagent)),
+        other => Err(CliError::Parse(format!(
+            "unknown capability '{other}'; expected pure, fs_read, fs_write, process_exec, network, mcp_external, subagent, or *"
+        ))),
+    }
+}
+
+/// 解析 `/permissions add <allow|ask|deny|hard-deny> <capability> [pattern]` 参数为 [`PolicyRule`]。
+pub(crate) fn parse_add_permission_rule(raw: &str) -> Result<PolicyRule, CliError> {
+    let tokens: Vec<&str> = raw.split_whitespace().collect();
+    if tokens.len() < 2 || tokens.len() > 3 {
+        return Err(CliError::Parse(
+            "usage: /permissions add <allow|ask|deny|hard-deny> <capability> [tool_pattern]"
+                .to_owned(),
+        ));
+    }
+    let (action, hard_deny, action_slug) = match tokens[0].to_ascii_lowercase().as_str() {
+        "allow" => (PolicyAction::Allow, false, "allow"),
+        "ask" => (PolicyAction::Ask, false, "ask"),
+        "deny" => (PolicyAction::Deny, false, "deny"),
+        "hard-deny" | "hard_deny" => (PolicyAction::Deny, true, "hard-deny"),
+        other => {
+            return Err(CliError::Parse(format!(
+                "unknown permission action '{other}'; expected allow, ask, deny, or hard-deny"
+            )));
+        }
+    };
+    let capability = parse_capability_kind(tokens[1])?;
+    let tool_pattern = tokens
+        .get(2)
+        .copied()
+        .filter(|pat| !pat.is_empty() && *pat != "*")
+        .map(str::to_owned);
+    if capability.is_none() && tool_pattern.is_none() {
+        return Err(CliError::Parse(
+            "wildcard capability '*' requires an explicit tool pattern (e.g. 'shell_*')".to_owned(),
+        ));
+    }
+    let cap_slug = tokens[1]
+        .trim()
+        .to_ascii_lowercase()
+        .replace('_', "-")
+        .replace('*', "any");
+    let id = match &tool_pattern {
+        Some(pat) => {
+            let safe_pat: String = pat
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c.to_ascii_lowercase()
+                    } else {
+                        '-'
+                    }
+                })
+                .collect();
+            format!("user-{action_slug}-{cap_slug}-{safe_pat}")
+        }
+        None => format!("user-{action_slug}-{cap_slug}"),
+    };
+    Ok(PolicyRule {
+        id,
+        tool_pattern,
+        capability,
+        action,
+        hard_deny,
+        reason: Some("configured via /permissions".to_owned()),
+    })
 }
 
 async fn handle_compact_cmd<S: CommandSink>(
@@ -1076,6 +1263,7 @@ async fn handle_compact_cmd<S: CommandSink>(
     };
     if let Some(checkpoint) = result {
         *ctx.head_entry_id = Some(checkpoint);
+        ctx.file_tracker.clear();
     }
     Ok(())
 }
@@ -1135,7 +1323,8 @@ async fn handle_status_cmd<S: CommandSink>(
             p.estimate_cost_usd(usage)
         )
     });
-    let branch_part = current_git_branch(&ctx.cfg.workspace_root)
+    let branch_part = current_git_branch_async(ctx.cfg.workspace_root.clone())
+        .await
         .map_or_else(String::new, |b| format!(" | git={b}"));
     let title_part = snap
         .title
@@ -1191,20 +1380,180 @@ async fn handle_todos_cmd<S: CommandSink>(
     ctx.renderer.write_plain(out.trim_end())
 }
 
+async fn handle_bg_cmd<S: CommandSink>(
+    arg: Option<&str>,
+    ctx: &mut CommandExecContext<'_, S>,
+) -> Result<(), CliError> {
+    if let Some(raw) = arg {
+        let tokens: Vec<&str> = raw.split_whitespace().collect();
+        match tokens.as_slice() {
+            ["list"] => {}
+            ["stop-all" | "stop"] | ["stop", "all"] => {
+                let active_before = ctx.bg_shells.running_count().await;
+                ctx.bg_shells.stop_all().await;
+                if active_before == 0 {
+                    ctx.renderer
+                        .write_notice("no running background shell jobs to stop")?;
+                } else {
+                    ctx.renderer.write_notice(&format!(
+                        "stopped {active_before} running background shell job(s)"
+                    ))?;
+                }
+                return Ok(());
+            }
+            ["stop", id] => {
+                return Err(CliError::Parse(format!(
+                    "stopping single job '{id}' from /bg is not supported directly; use '/bg stop-all' or ask the agent to run shell_bg_stop"
+                )));
+            }
+            _ => {
+                return Err(CliError::Parse("usage: /bg [list | stop-all]".to_owned()));
+            }
+        }
+    }
+
+    let summaries = ctx.bg_shells.list_summaries().await;
+    if summaries.is_empty() {
+        ctx.renderer
+            .write_notice("no background shell jobs in this session")?;
+        return Ok(());
+    }
+    ctx.renderer.write_plain(&format_bg_jobs_report(&summaries))
+}
+
+fn format_bg_jobs_report(summaries: &[BackgroundJobSummary]) -> String {
+    let running = summaries.iter().filter(|j| j.running).count();
+    let mut out = format!(
+        "Background shell jobs ({} total, {running} active):\n",
+        summaries.len()
+    );
+    for job in summaries {
+        let marker = if job.running { "*" } else { " " };
+        let _ = writeln!(
+            out,
+            "  {marker} {} [{}] ({}ms, cwd={}): {}",
+            job.id, job.status, job.elapsed_ms, job.cwd, job.command
+        );
+    }
+    if running > 0 {
+        out.push_str("Tip: run '/bg stop-all' to terminate all running background jobs.");
+    }
+    out.trim_end().to_owned()
+}
+
+/// 校验并构造安全只读 `git diff` 参数列表：允许常用只读选项与相对路径/提交范围，严格拒绝危险标志。
+pub(crate) fn parse_safe_diff_args(arg: Option<&str>) -> Result<Vec<String>, CliError> {
+    let mut diff_args = vec!["diff".to_owned()];
+    let Some(raw) = arg.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(diff_args);
+    };
+
+    let mut after_double_dash = false;
+    for tok in raw.split_whitespace() {
+        if after_double_dash {
+            validate_safe_diff_pathspec(tok)?;
+            diff_args.push(tok.to_owned());
+            continue;
+        }
+        if tok == "--" {
+            after_double_dash = true;
+            diff_args.push("--".to_owned());
+            continue;
+        }
+        if tok.starts_with('-') {
+            if is_allowed_diff_flag(tok) {
+                diff_args.push(tok.to_owned());
+            } else {
+                return Err(CliError::Parse(format!(
+                    "unsupported or unsafe /diff option '{tok}'"
+                )));
+            }
+            continue;
+        }
+        validate_safe_diff_ref_or_path(tok)?;
+        diff_args.push(tok.to_owned());
+    }
+    Ok(diff_args)
+}
+
+fn is_allowed_diff_flag(tok: &str) -> bool {
+    if matches!(
+        tok,
+        "--stat"
+            | "--shortstat"
+            | "--numstat"
+            | "--name-only"
+            | "--name-status"
+            | "--staged"
+            | "--cached"
+            | "--summary"
+            | "--word-diff"
+            | "--no-color"
+    ) {
+        return true;
+    }
+    if let Some(mode) = tok.strip_prefix("--word-diff=") {
+        return matches!(mode, "color" | "plain" | "porcelain" | "none");
+    }
+    if let Some(n) = tok.strip_prefix("-U") {
+        return !n.is_empty()
+            && n.chars().all(|c| c.is_ascii_digit())
+            && n.parse::<usize>().is_ok();
+    }
+    if let Some(n) = tok.strip_prefix("--unified=") {
+        return !n.is_empty()
+            && n.chars().all(|c| c.is_ascii_digit())
+            && n.parse::<usize>().is_ok();
+    }
+    false
+}
+
+fn validate_safe_diff_pathspec(tok: &str) -> Result<(), CliError> {
+    if tok.is_empty() || tok.contains('\0') || tok.starts_with(":(") {
+        return Err(CliError::Parse(format!(
+            "unsafe /diff path argument '{tok}'"
+        )));
+    }
+    let has_unsafe_component = Path::new(tok).components().any(|c| {
+        matches!(
+            c,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    });
+    if has_unsafe_component {
+        return Err(CliError::Parse(format!(
+            "unsafe /diff path argument '{tok}' (only workspace-relative paths are allowed)"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_safe_diff_ref_or_path(tok: &str) -> Result<(), CliError> {
+    if tok.is_empty() || tok.contains('\0') || tok.starts_with(":(") || tok.starts_with('-') {
+        return Err(CliError::Parse(format!("unsafe /diff argument '{tok}'")));
+    }
+    let has_unsafe_component = Path::new(tok).components().any(|c| {
+        matches!(
+            c,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    });
+    if has_unsafe_component {
+        return Err(CliError::Parse(format!(
+            "unsafe /diff argument '{tok}' (absolute or parent-traversing paths are not allowed)"
+        )));
+    }
+    Ok(())
+}
+
 fn handle_diff_cmd<S: CommandSink>(
     arg: Option<&str>,
     ctx: &mut CommandExecContext<'_, S>,
 ) -> Result<(), CliError> {
     let ws = &ctx.cfg.workspace_root;
     let status = run_git_capture(ws, &["status", "--short"])?;
-    let diff_args: Vec<&str> = match arg {
-        Some("--staged" | "--cached") => vec!["diff", "--cached"],
-        Some(other) if other.starts_with('-') => {
-            return Err(CliError::Parse("unsupported /diff option".into()));
-        }
-        Some(other) => vec!["diff", other],
-        None => vec!["diff"],
-    };
+    let diff_args_owned = parse_safe_diff_args(arg)?;
+    let diff_args: Vec<&str> = diff_args_owned.iter().map(String::as_str).collect();
     let diff = run_git_capture(ws, &diff_args)?;
 
     if status.trim().is_empty() && diff.trim().is_empty() {
@@ -1287,6 +1636,121 @@ fn handle_review_cmd<S: CommandSink>(
     })
 }
 
+fn is_review_excluded_lockfile(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| REVIEW_EXCLUDED_LOCKFILES.contains(&name))
+}
+
+fn review_lockfile_pathspecs() -> Vec<String> {
+    let mut specs = Vec::with_capacity(1 + REVIEW_EXCLUDED_LOCKFILES.len() * 2);
+    specs.push(".".to_owned());
+    for lock in REVIEW_EXCLUDED_LOCKFILES {
+        specs.push(format!(":(exclude){lock}"));
+        specs.push(format!(":(exclude)*/{lock}"));
+    }
+    specs
+}
+
+fn run_git_review_capture(workspace_root: &Path, prefix: &[&str]) -> Result<String, CliError> {
+    let specs = review_lockfile_pathspecs();
+    let mut args: Vec<&str> = Vec::with_capacity(prefix.len() + 1 + specs.len());
+    args.extend_from_slice(prefix);
+    args.push("--");
+    args.extend(specs.iter().map(String::as_str));
+    run_git_capture(workspace_root, &args)
+}
+
+fn collect_untracked_review_section(workspace_root: &Path) -> Result<String, CliError> {
+    let output = StdCommand::new("git")
+        .args([
+            "--no-optional-locks",
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ])
+        .current_dir(workspace_root)
+        .output()
+        .map_err(|err| CliError::Config(format!("failed to invoke git: {err}")))?;
+    if !output.status.success() {
+        return Ok(String::new());
+    }
+
+    let mut out = String::new();
+    let mut total_bytes = 0usize;
+    let mut omitted_count = 0usize;
+
+    for raw_entry in output.stdout.split(|&b| b == 0) {
+        if raw_entry.is_empty() {
+            continue;
+        }
+        let Ok(rel) = std::str::from_utf8(raw_entry) else {
+            continue;
+        };
+        let rel_path = Path::new(rel);
+        if is_review_excluded_lockfile(rel_path) {
+            continue;
+        }
+        let full_path = workspace_root.join(rel_path);
+        let Ok(meta) = std::fs::symlink_metadata(&full_path) else {
+            continue;
+        };
+        if meta.is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let file_len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
+        if file_len > MAX_REVIEW_UNTRACKED_FILE_BYTES {
+            let _ = writeln!(
+                out,
+                "diff --git a/{rel} b/{rel}\nnew file (untracked)\n[skipped oversized untracked file: {file_len} bytes > {MAX_REVIEW_UNTRACKED_FILE_BYTES} bytes]\n"
+            );
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&full_path) else {
+            continue;
+        };
+        let is_binary = bytes.iter().take(8192).any(|&b| b == 0);
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            let _ = writeln!(
+                out,
+                "diff --git a/{rel} b/{rel}\nnew file (untracked)\n[skipped binary/non-UTF-8 untracked file]\n"
+            );
+            continue;
+        };
+        if is_binary {
+            let _ = writeln!(
+                out,
+                "diff --git a/{rel} b/{rel}\nnew file (untracked)\n[skipped binary untracked file]\n"
+            );
+            continue;
+        }
+        if total_bytes.saturating_add(bytes.len()) > MAX_REVIEW_UNTRACKED_TOTAL_BYTES {
+            omitted_count = omitted_count.saturating_add(1);
+            continue;
+        }
+        total_bytes = total_bytes.saturating_add(bytes.len());
+        let line_count = text.lines().count();
+        let _ = writeln!(out, "diff --git a/{rel} b/{rel}");
+        let _ = writeln!(out, "new file (untracked)");
+        let _ = writeln!(out, "--- /dev/null");
+        let _ = writeln!(out, "+++ b/{rel}");
+        let _ = writeln!(out, "@@ -0,0 +1,{line_count} @@");
+        for line in text.lines() {
+            let _ = writeln!(out, "+{line}");
+        }
+        out.push('\n');
+    }
+
+    if omitted_count > 0 {
+        let _ = writeln!(
+            out,
+            "... [{omitted_count} additional untracked file(s) omitted due to {MAX_REVIEW_UNTRACKED_TOTAL_BYTES}-byte review cap]"
+        );
+    }
+    Ok(out)
+}
+
 /// 收集 Git 变更并构造结构化代码审查提示词（供 `/review` 与 `medal review` 共用）。
 pub fn prepare_review_prompt(
     workspace_root: &Path,
@@ -1308,19 +1772,24 @@ pub fn prepare_review_prompt(
     let (scope_label, diff_text) = if let Some(sha) = commit {
         (
             format!("commit {sha}"),
-            run_git_capture(workspace_root, &["show", "--stat", "--patch", sha, "--"])?,
+            run_git_review_capture(workspace_root, &["show", "--stat", "--patch", sha])?,
         )
     } else if let Some(base_ref) = base {
         let range = format!("{base_ref}...HEAD");
         (
             format!("changes against base '{base_ref}'"),
-            run_git_capture(workspace_root, &["diff", &range, "--"])?,
+            run_git_review_capture(workspace_root, &["diff", &range])?,
         )
     } else {
         let status = run_git_capture(workspace_root, &["status", "--short"])?;
-        let unstaged = run_git_capture(workspace_root, &["diff"])?;
-        let staged = run_git_capture(workspace_root, &["diff", "--cached"])?;
-        if status.trim().is_empty() && unstaged.trim().is_empty() && staged.trim().is_empty() {
+        let unstaged = run_git_review_capture(workspace_root, &["diff"])?;
+        let staged = run_git_review_capture(workspace_root, &["diff", "--cached"])?;
+        let untracked = collect_untracked_review_section(workspace_root)?;
+        if status.trim().is_empty()
+            && unstaged.trim().is_empty()
+            && staged.trim().is_empty()
+            && untracked.trim().is_empty()
+        {
             if uncommitted {
                 return Err(CliError::Config(
                     "no uncommitted changes found in workspace".to_owned(),
@@ -1328,7 +1797,7 @@ pub fn prepare_review_prompt(
             }
             (
                 "latest commit HEAD".to_owned(),
-                run_git_capture(workspace_root, &["show", "--stat", "--patch", "HEAD"])?,
+                run_git_review_capture(workspace_root, &["show", "--stat", "--patch", "HEAD"])?,
             )
         } else {
             let mut combined = String::new();
@@ -1340,6 +1809,9 @@ pub fn prepare_review_prompt(
             }
             if !unstaged.trim().is_empty() {
                 let _ = writeln!(combined, "Unstaged diff:\n{}\n", unstaged.trim_end());
+            }
+            if !untracked.trim().is_empty() {
+                let _ = writeln!(combined, "Untracked new files:\n{}\n", untracked.trim_end());
             }
             ("uncommitted working tree changes".to_owned(), combined)
         }
@@ -1681,14 +2153,15 @@ fn handle_config_slash_cmd<S: CommandSink>(
     }
 }
 
-fn handle_doctor_slash_cmd<S: CommandSink>(
+async fn handle_doctor_slash_cmd<S: CommandSink>(
     arg: Option<&str>,
     ctx: &mut CommandExecContext<'_, S>,
 ) -> Result<CommandAction, CliError> {
     match arg.map(str::to_ascii_lowercase).as_deref() {
         Some("fix") => Ok(CommandAction::OpenDoctor { auto_fix: true }),
         None | Some("report") => {
-            let report = collect_doctor_report(ctx.cfg, ctx.registry.custom_command_count());
+            let report =
+                collect_doctor_report_async(ctx.cfg, ctx.registry.custom_command_count()).await;
             ctx.renderer.write_plain(&report)?;
             Ok(CommandAction::Continue)
         }
@@ -1847,6 +2320,24 @@ pub fn collect_doctor_report(cfg: &ResolvedConfig, custom_command_count: usize) 
     crate::doctor::format_diagnostics_report(&checks)
 }
 
+/// 在后台阻塞线程池中异步生成本地环境与配置健康诊断报告（避免阻塞 Tokio 运行时）。
+pub async fn collect_doctor_report_async(
+    cfg: &ResolvedConfig,
+    custom_command_count: usize,
+) -> String {
+    let auth_path = crate::auth::default_auth_path(&cfg.medal_home);
+    let global_cfg_path = crate::config::default_global_config_path();
+    let checks = crate::doctor::collect_diagnostics_async(
+        cfg.clone(),
+        auth_path,
+        global_cfg_path,
+        custom_command_count,
+        Vec::new(),
+    )
+    .await;
+    crate::doctor::format_diagnostics_report(&checks)
+}
+
 pub(crate) fn current_git_branch(workspace_root: &Path) -> Option<String> {
     let out = StdCommand::new("git")
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
@@ -1858,6 +2349,14 @@ pub(crate) fn current_git_branch(workspace_root: &Path) -> Option<String> {
     }
     let branch = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     (!branch.is_empty()).then_some(branch)
+}
+
+/// 在后台阻塞线程池中异步探测当前 Git 分支，避免同步子进程阻塞 TUI/Tokio 事件循环。
+pub(crate) async fn current_git_branch_async(workspace_root: PathBuf) -> Option<String> {
+    tokio::task::spawn_blocking(move || current_git_branch(&workspace_root))
+        .await
+        .ok()
+        .flatten()
 }
 
 fn run_git_capture(workspace_root: &Path, args: &[&str]) -> Result<String, CliError> {
@@ -1933,4 +2432,293 @@ where
     Err(CliError::Config(
         "session closed before control command acknowledged".to_owned(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use medal_protocol::{SessionId, StopReason, TokenUsage, ToolCallId, TurnId};
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[test]
+    fn render_export_markdown_includes_tool_results_and_truncation_badges() {
+        let sid = SessionId::new();
+        let e1 = SessionEntry::new(
+            None,
+            1_000,
+            EntryPayload::SessionCreated {
+                model: "claude-sonnet-5-6".to_owned(),
+                system_prompt: "sys".to_owned(),
+                workspace_root: Some("/tmp/demo".to_owned()),
+            },
+        );
+        let e2 = SessionEntry::new(
+            Some(e1.id),
+            2_000,
+            EntryPayload::UserMessage {
+                content: vec![ContentBlock::text("run tests")],
+            },
+        );
+        let turn_id = TurnId::new();
+        let call_ok = ToolCallId::new("call_ok").unwrap();
+        let call_err = ToolCallId::new("call_err").unwrap();
+        let e3 = SessionEntry::new(
+            Some(e2.id),
+            3_000,
+            EntryPayload::AssistantMessage {
+                turn_id,
+                content: vec![ContentBlock::ToolUse {
+                    id: call_ok.clone(),
+                    name: "shell_exec".to_owned(),
+                    input: serde_json::json!({"command": "cargo test"}),
+                }],
+                usage: TokenUsage::default(),
+                stop_reason: StopReason::ToolUse,
+            },
+        );
+        let e4 = SessionEntry::new(
+            Some(e3.id),
+            4_000,
+            EntryPayload::ToolResults {
+                turn_id,
+                results: vec![
+                    ContentBlock::ToolResult {
+                        tool_use_id: call_ok,
+                        content: vec![
+                            ToolOutputBlock::text("test result: ok.\n```nested```"),
+                            ToolOutputBlock::TruncatedNotice {
+                                original_bytes: 50_000,
+                                kept_bytes: 32_768,
+                                spill_path: Some("/tmp/spill-1.txt".to_owned()),
+                            },
+                        ],
+                        is_error: false,
+                    },
+                    ContentBlock::ToolResult {
+                        tool_use_id: call_err,
+                        content: vec![ToolOutputBlock::text("permission denied")],
+                        is_error: true,
+                    },
+                ],
+                delegated_usage: TokenUsage::default(),
+            },
+        );
+
+        let state = SessionState::from_entries(sid, vec![e1, e2, e3, e4]).unwrap();
+        let branch = state.active_branch().unwrap();
+        let md = render_export_content(&state, &branch, false).unwrap();
+
+        assert!(
+            md.contains("## Tool Results"),
+            "missing Tool Results heading:\n{md}"
+        );
+        assert!(md.contains("### Tool Result `call_ok`\n"), "{md}");
+        assert!(md.contains("test result: ok."), "{md}");
+        assert!(
+            md.contains("````text"),
+            "fence should expand past triple backticks:\n{md}"
+        );
+        assert!(
+            md.contains("Truncated: kept 32768 of 50000 bytes (full output: `/tmp/spill-1.txt`)"),
+            "{md}"
+        );
+        assert!(md.contains("### Tool Result `call_err` [ERROR]\n"), "{md}");
+        assert!(md.contains("permission denied"), "{md}");
+    }
+
+    #[test]
+    fn parse_safe_diff_args_allows_read_only_flags_and_blocks_dangerous_ones() {
+        assert_eq!(parse_safe_diff_args(None).unwrap(), vec!["diff"]);
+        assert_eq!(
+            parse_safe_diff_args(Some("--stat --staged --no-color -U5 --unified=3")).unwrap(),
+            vec![
+                "diff",
+                "--stat",
+                "--staged",
+                "--no-color",
+                "-U5",
+                "--unified=3"
+            ]
+        );
+        assert_eq!(
+            parse_safe_diff_args(Some(
+                "--shortstat --numstat --name-only --name-status --cached --summary --word-diff --word-diff=plain main..HEAD -- src/lib.rs"
+            ))
+            .unwrap(),
+            vec![
+                "diff",
+                "--shortstat",
+                "--numstat",
+                "--name-only",
+                "--name-status",
+                "--cached",
+                "--summary",
+                "--word-diff",
+                "--word-diff=plain",
+                "main..HEAD",
+                "--",
+                "src/lib.rs"
+            ]
+        );
+        assert_eq!(
+            parse_safe_diff_args(Some("HEAD~1")).unwrap(),
+            vec!["diff", "HEAD~1"]
+        );
+
+        for dangerous in [
+            "--ext-diff",
+            "--output=/tmp/pwn",
+            "--output /tmp/pwn",
+            "-c core.pager=sh",
+            "--exec-path=/tmp",
+            "--upload-pack=sh",
+            "--git-dir=/tmp",
+            "--work-tree=/",
+            "--textconv",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--no-index /etc/passwd /dev/null",
+            "--word-diff=evil",
+            "-Uabc",
+            "-- ../escape.rs",
+            "-- /etc/passwd",
+            "../escape.rs",
+        ] {
+            assert!(
+                parse_safe_diff_args(Some(dangerous)).is_err(),
+                "expected '{dangerous}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn prepare_review_prompt_excludes_lockfiles_and_includes_untracked_files() {
+        let dir = tempdir().unwrap();
+        let run_git = |args: &[&str]| {
+            let status = StdCommand::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+
+        std::fs::create_dir_all(dir.path().join("web")).unwrap();
+        std::fs::write(dir.path().join("src.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
+        std::fs::write(dir.path().join("Cargo.lock"), "v1-lock-content\n").unwrap();
+        std::fs::write(dir.path().join("web/package-lock.json"), "{ \"v\": 1 }\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "init"]);
+
+        // Modify tracked source + lockfiles + add untracked text, lockfile, binary, and oversized files.
+        std::fs::write(dir.path().join("src.rs"), "pub fn v() -> u32 { 2 }\n").unwrap();
+        std::fs::write(dir.path().join("Cargo.lock"), "SECRET_LOCK_NOISE_ROOT\n").unwrap();
+        std::fs::write(
+            dir.path().join("web/package-lock.json"),
+            "{ \"noise\": \"SECRET_LOCK_NOISE_NESTED\" }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("new_module.rs"),
+            "pub fn hello_untracked() -> &'static str { \"hi\" }\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("uv.lock"), "UNTRACKED_LOCK_NOISE\n").unwrap();
+        std::fs::write(dir.path().join("blob.bin"), [0u8, 1, 2, 3, 4]).unwrap();
+        std::fs::write(
+            dir.path().join("huge.txt"),
+            "x".repeat(MAX_REVIEW_UNTRACKED_FILE_BYTES + 100),
+        )
+        .unwrap();
+
+        let prompt = prepare_review_prompt(dir.path(), true, None, None, "").unwrap();
+        assert!(prompt.contains("pub fn v() -> u32 { 2 }"), "{prompt}");
+        assert!(
+            !prompt.contains("SECRET_LOCK_NOISE_ROOT"),
+            "root Cargo.lock diff should be excluded:\n{prompt}"
+        );
+        assert!(
+            !prompt.contains("SECRET_LOCK_NOISE_NESTED"),
+            "nested package-lock.json diff should be excluded:\n{prompt}"
+        );
+        assert!(
+            prompt.contains("hello_untracked"),
+            "untracked new_module.rs should be included:\n{prompt}"
+        );
+        assert!(
+            !prompt.contains("UNTRACKED_LOCK_NOISE"),
+            "untracked uv.lock should be excluded:\n{prompt}"
+        );
+        assert!(
+            prompt.contains("skipped binary") && prompt.contains("blob.bin"),
+            "binary untracked file should be noted and skipped:\n{prompt}"
+        );
+        assert!(
+            prompt.contains("skipped oversized untracked file") && prompt.contains("huge.txt"),
+            "oversized untracked file should be noted and skipped:\n{prompt}"
+        );
+    }
+
+    #[test]
+    fn parse_add_permission_rule_validates_actions_capabilities_and_patterns() {
+        let r1 = parse_add_permission_rule("allow fs_write write_file").unwrap();
+        assert_eq!(r1.action, PolicyAction::Allow);
+        assert_eq!(r1.capability, Some(CapabilityKind::FsWrite));
+        assert_eq!(r1.tool_pattern.as_deref(), Some("write_file"));
+        assert!(!r1.hard_deny);
+
+        let r2 = parse_add_permission_rule("deny process-exec").unwrap();
+        assert_eq!(r2.action, PolicyAction::Deny);
+        assert_eq!(r2.capability, Some(CapabilityKind::ProcessExec));
+        assert_eq!(r2.tool_pattern, None);
+        assert!(!r2.hard_deny);
+
+        let r3 = parse_add_permission_rule("hard-deny * shell_*").unwrap();
+        assert_eq!(r3.action, PolicyAction::Deny);
+        assert_eq!(r3.capability, None);
+        assert_eq!(r3.tool_pattern.as_deref(), Some("shell_*"));
+        assert!(r3.hard_deny);
+
+        assert!(parse_add_permission_rule("allow *").is_err());
+        assert!(parse_add_permission_rule("allow bogus_cap").is_err());
+        assert!(parse_add_permission_rule("nope fs_read").is_err());
+        assert!(parse_add_permission_rule("allow").is_err());
+    }
+
+    #[test]
+    fn format_bg_jobs_report_shows_active_and_completed_jobs() {
+        let summaries = vec![
+            BackgroundJobSummary {
+                id: "bg_1".to_owned(),
+                command: "cargo watch".to_owned(),
+                cwd: ".".to_owned(),
+                status: "running".to_owned(),
+                running: true,
+                elapsed_ms: 1500,
+            },
+            BackgroundJobSummary {
+                id: "bg_2".to_owned(),
+                command: "echo done".to_owned(),
+                cwd: ".".to_owned(),
+                status: "exited(0)".to_owned(),
+                running: false,
+                elapsed_ms: 42,
+            },
+        ];
+        let text = format_bg_jobs_report(&summaries);
+        assert!(text.contains("2 total, 1 active"), "{text}");
+        assert!(
+            text.contains("* bg_1 [running] (1500ms, cwd=.): cargo watch"),
+            "{text}"
+        );
+        assert!(
+            text.contains("  bg_2 [exited(0)] (42ms, cwd=.): echo done"),
+            "{text}"
+        );
+        assert!(text.contains("/bg stop-all"), "{text}");
+    }
 }

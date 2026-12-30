@@ -17,8 +17,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::anthropic::{AnthropicConfig, AnthropicProvider};
+use crate::http::{HttpClientConfig, MAX_MODELS_DEV_BODY_BYTES, read_bounded_text_strict};
 use crate::openai::{
-    ChatReasoningStyle, OpenAiConfig, OpenAiProvider, ReasoningHistoryPolicy, TemperaturePolicy,
+    ChatReasoningStyle, MaxTokensField, OpenAiConfig, OpenAiProvider, ReasoningHistoryPolicy,
+    SystemRole, TemperaturePolicy,
 };
 use crate::openai_responses::{OpenAiResponsesConfig, OpenAiResponsesProvider};
 use crate::preset::WireProtocol;
@@ -375,9 +377,67 @@ pub async fn fetch_models_dev_json(timeout: Duration) -> Result<String, CoreErro
         });
     }
 
-    resp.text().await.map_err(|err| CoreError::Config {
-        message: format!("failed to read {MODELS_DEV_API_URL} response body: {err}"),
-    })
+    read_bounded_text_strict(resp, MAX_MODELS_DEV_BODY_BYTES, MODELS_DEV_API_URL).await
+}
+
+/// 构造 [`ModelProvider`] 时的扩展选项：支持企业网络配置、共享连接池复用与无密钥内网网关。
+#[derive(Debug, Clone, Default)]
+pub struct ProviderBuildOptions {
+    /// 是否允许非回环自定义网关无 API Key 运行。
+    pub allow_keyless: bool,
+    /// 超时、额外请求头、可选 API 版本、私有 CA 与代理配置。
+    pub http: HttpClientConfig,
+    /// 可选共享 [`reqwest::Client`] 实例（用于跨模型/子代理复用底层 HTTP 连接池）。
+    pub shared_client: Option<reqwest::Client>,
+}
+
+impl ProviderBuildOptions {
+    /// 创建默认构造选项。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 链式设置是否允许无密钥运行。
+    #[must_use]
+    pub const fn with_allow_keyless(mut self, allow: bool) -> Self {
+        self.allow_keyless = allow;
+        self
+    }
+
+    /// 链式设置企业网络与超时配置。
+    #[must_use]
+    pub fn with_http_config(mut self, http: HttpClientConfig) -> Self {
+        self.http = http;
+        self
+    }
+
+    /// 链式注入共享 [`reqwest::Client`] 连接池。
+    #[must_use]
+    pub fn with_shared_client(mut self, client: reqwest::Client) -> Self {
+        self.shared_client = Some(client);
+        self
+    }
+}
+
+/// 判断模型在 OpenAI Chat Completions 协议下是否应启用现代方言（`max_completion_tokens` + `developer` 角色）。
+pub(crate) fn uses_openai_modern_chat_dialect(
+    provider_id: &str,
+    model_id: &str,
+    supports_thinking: bool,
+) -> bool {
+    let prov = provider_id.trim().to_ascii_lowercase();
+    let lower = model_id.trim().to_ascii_lowercase();
+    let is_openai = prov == "openai" || lower.starts_with("openai/");
+    if !is_openai {
+        return false;
+    }
+    let bare = lower.strip_prefix("openai/").unwrap_or(&lower);
+    supports_thinking
+        || bare.starts_with("o1")
+        || bare.starts_with("o3")
+        || bare.starts_with("o4")
+        || bare.starts_with("gpt-5")
+        || bare.starts_with("gpt-6")
 }
 
 /// 根据 [`CatalogModelEntry`] 与运行时覆盖项构造对应的 [`ModelProvider`] 实例。
@@ -396,6 +456,22 @@ pub fn build_provider_from_catalog_entry_with_keyless(
     api_key: Option<String>,
     base_url_override: Option<String>,
     allow_keyless: bool,
+) -> Result<Arc<dyn ModelProvider>, CoreError> {
+    build_provider_from_catalog_entry_with_options(
+        entry,
+        api_key,
+        base_url_override,
+        ProviderBuildOptions::new().with_allow_keyless(allow_keyless),
+    )
+}
+
+/// 同 [`build_provider_from_catalog_entry`]，额外支持传入 [`ProviderBuildOptions`]
+/// （企业 CA/代理/透传头/超时/API 版本以及跨子代理共享 [`reqwest::Client`] 连接池）。
+pub fn build_provider_from_catalog_entry_with_options(
+    entry: &CatalogModelEntry,
+    api_key: Option<String>,
+    base_url_override: Option<String>,
+    options: ProviderBuildOptions,
 ) -> Result<Arc<dyn ModelProvider>, CoreError> {
     // CLI 也会传入目录中的默认地址，只有实际覆写为与目录/内置不同的网关时才允许无密钥运行。
     let expected_base = entry
@@ -416,7 +492,7 @@ pub fn build_provider_from_catalog_entry_with_keyless(
         })?;
     let cleaned_key = api_key.filter(|k| !k.trim().is_empty());
     let keyless_ok =
-        allow_keyless || has_custom_base || crate::http::is_loopback_base_url(&base_url);
+        options.allow_keyless || has_custom_base || crate::http::is_loopback_base_url(&base_url);
 
     match entry.protocol {
         WireProtocol::AnthropicMessages => {
@@ -433,9 +509,14 @@ pub fn build_provider_from_catalog_entry_with_keyless(
             } else {
                 AnthropicConfig::new(key)
             }
-            .with_base_url(base_url);
+            .with_base_url(base_url)
+            .with_http_config(&options.http);
             cfg.capabilities = entry.capabilities.clone();
-            Ok(Arc::new(AnthropicProvider::new(cfg)?))
+            let provider = match options.shared_client {
+                Some(client) => AnthropicProvider::with_client(cfg, client)?,
+                None => AnthropicProvider::new(cfg)?,
+            };
+            Ok(Arc::new(provider))
         }
         WireProtocol::OpenAiResponses => {
             if !keyless_ok && cleaned_key.is_none() {
@@ -450,53 +531,81 @@ pub fn build_provider_from_catalog_entry_with_keyless(
                 .with_base_url(base_url)
                 .with_omit_temperature(
                     !entry.supports_temperature || entry.capabilities.supports_thinking,
-                );
+                )
+                .with_http_config(&options.http);
             cfg.api_key = if cfg.api_key.as_deref().is_some_and(str::is_empty) {
                 None
             } else {
                 cfg.api_key
             };
             cfg.capabilities = entry.capabilities.clone();
-            Ok(Arc::new(OpenAiResponsesProvider::new(cfg)?))
+            let provider = match options.shared_client {
+                Some(client) => OpenAiResponsesProvider::with_client(cfg, client)?,
+                None => OpenAiResponsesProvider::new(cfg)?,
+            };
+            Ok(Arc::new(provider))
         }
         WireProtocol::OpenAiChat => {
-            if !keyless_ok && cleaned_key.is_none() {
-                return Err(CoreError::Config {
-                    message: format!(
-                        "model '{}/{}' requires an API key",
-                        entry.provider_id, entry.model_id
-                    ),
-                });
-            }
-            // 代理地址和鉴权方式不应改变 DeepSeek 的线协议方言。
-            let mut cfg = match cleaned_key {
-                Some(key) if entry.provider_id == "deepseek" => OpenAiConfig::deepseek(key),
-                Some(key) => OpenAiConfig::new(key),
-                None => OpenAiConfig::local(&base_url),
-            }
-            .with_base_url(base_url);
-
-            cfg.reasoning_style = if !entry.capabilities.supports_thinking {
-                ChatReasoningStyle::None
-            } else if entry.provider_id == "deepseek" {
-                ChatReasoningStyle::DeepSeekThinking
-            } else {
-                ChatReasoningStyle::ReasoningEffort
-            };
-            cfg.reasoning_history = if entry.preserve_reasoning_content {
-                ReasoningHistoryPolicy::PreserveReasoningContent
-            } else {
-                ReasoningHistoryPolicy::Drop
-            };
-            cfg.temperature_policy = if entry.supports_temperature {
-                TemperaturePolicy::OmitWhenReasoning
-            } else {
-                TemperaturePolicy::AlwaysOmit
-            };
-            cfg.capabilities = entry.capabilities.clone();
-            Ok(Arc::new(OpenAiProvider::new(cfg)?))
+            build_openai_chat_provider(entry, cleaned_key, base_url, keyless_ok, options)
         }
     }
+}
+
+fn build_openai_chat_provider(
+    entry: &CatalogModelEntry,
+    cleaned_key: Option<String>,
+    base_url: String,
+    keyless_ok: bool,
+    options: ProviderBuildOptions,
+) -> Result<Arc<dyn ModelProvider>, CoreError> {
+    if !keyless_ok && cleaned_key.is_none() {
+        return Err(CoreError::Config {
+            message: format!(
+                "model '{}/{}' requires an API key",
+                entry.provider_id, entry.model_id
+            ),
+        });
+    }
+    // 代理地址和鉴权方式不应改变 DeepSeek 的线协议方言。
+    let mut cfg = match cleaned_key {
+        Some(key) if entry.provider_id == "deepseek" => OpenAiConfig::deepseek(key),
+        Some(key) => OpenAiConfig::new(key),
+        None => OpenAiConfig::local(&base_url),
+    }
+    .with_base_url(base_url)
+    .with_http_config(&options.http);
+
+    if uses_openai_modern_chat_dialect(
+        &entry.provider_id,
+        &entry.model_id,
+        entry.capabilities.supports_thinking,
+    ) {
+        cfg.max_tokens_field = MaxTokensField::MaxCompletionTokens;
+        cfg.system_role = SystemRole::Developer;
+    }
+    cfg.reasoning_style = if !entry.capabilities.supports_thinking {
+        ChatReasoningStyle::None
+    } else if entry.provider_id == "deepseek" {
+        ChatReasoningStyle::DeepSeekThinking
+    } else {
+        ChatReasoningStyle::ReasoningEffort
+    };
+    cfg.reasoning_history = if entry.preserve_reasoning_content {
+        ReasoningHistoryPolicy::PreserveReasoningContent
+    } else {
+        ReasoningHistoryPolicy::Drop
+    };
+    cfg.temperature_policy = if entry.supports_temperature {
+        TemperaturePolicy::OmitWhenReasoning
+    } else {
+        TemperaturePolicy::AlwaysOmit
+    };
+    cfg.capabilities = entry.capabilities.clone();
+    let provider = match options.shared_client {
+        Some(client) => OpenAiProvider::with_client(cfg, client)?,
+        None => OpenAiProvider::new(cfg)?,
+    };
+    Ok(Arc::new(provider))
 }
 
 fn parse_models_dev_entry(
@@ -791,5 +900,105 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn wires_openai_modern_chat_dialect_and_shared_client_options() {
+        use futures::StreamExt;
+        use medal_core::{CacheTtl, ModelRequest, ReasoningEffort, ThinkingConfig};
+        use medal_protocol::Message;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        assert!(uses_openai_modern_chat_dialect("openai", "o3-mini", true));
+        assert!(uses_openai_modern_chat_dialect("openai", "gpt-5", false));
+        assert!(uses_openai_modern_chat_dialect(
+            "openrouter",
+            "openai/o4-mini",
+            true
+        ));
+        assert!(!uses_openai_modern_chat_dialect("openai", "gpt-4o", false));
+        assert!(!uses_openai_modern_chat_dialect(
+            "deepseek",
+            "deepseek-flash",
+            true
+        ));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 8192];
+            let n = stream.read(&mut buf).await.unwrap();
+            let raw_req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let (head, body_str) = raw_req.split_once("\r\n\r\n").unwrap_or((&raw_req, ""));
+            assert!(
+                head.to_ascii_lowercase().contains("x-corp-trace: trace-42"),
+                "missing extra header: {head}"
+            );
+            let body: Value = serde_json::from_str(body_str).unwrap();
+            assert_eq!(body["messages"][0]["role"], "developer");
+            assert_eq!(body["max_completion_tokens"], 512);
+            assert!(body.get("max_tokens").is_none());
+            assert_eq!(body["reasoning_effort"], "high");
+
+            let sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                sse.len()
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+            stream.shutdown().await.unwrap();
+        });
+
+        let entry = CatalogModelEntry {
+            provider_id: "openai".to_owned(),
+            model_id: "o3-mini".to_owned(),
+            display_name: "o3-mini".to_owned(),
+            protocol: WireProtocol::OpenAiChat,
+            base_url: Some("https://api.openai.com/v1".to_owned()),
+            env_vars: vec!["OPENAI_API_KEY".to_owned()],
+            capabilities: ProviderCapabilities::default(),
+            preserve_reasoning_content: false,
+            supports_temperature: false,
+            pricing: None,
+            max_compaction_trigger_tokens: None,
+        };
+
+        let base = format!("http://{addr}/v1");
+        let http_cfg = HttpClientConfig::new()
+            .with_idle_timeout(Duration::from_secs(30))
+            .with_extra_header("X-Corp-Trace", "trace-42");
+        let shared = crate::http::build_shared_http_client(&http_cfg, Some(&base)).unwrap();
+        let provider = build_provider_from_catalog_entry_with_options(
+            &entry,
+            Some("sk-test".to_owned()),
+            Some(base),
+            ProviderBuildOptions::new()
+                .with_http_config(http_cfg)
+                .with_shared_client(shared),
+        )
+        .unwrap();
+
+        let req = ModelRequest {
+            model: "o3-mini".to_owned(),
+            system_prompt: "Be brief.".to_owned(),
+            messages: vec![Message::user_text("hi")],
+            tools: Vec::new(),
+            max_tokens: 512,
+            temperature: Some(0.5),
+            thinking: ThinkingConfig::adaptive(ReasoningEffort::XHigh),
+            enable_prompt_cache: false,
+            cache_ttl: CacheTtl::Standard,
+            cache_key: None,
+        };
+        let mut stream = provider.stream(req).await.unwrap();
+        let mut saw_ok = false;
+        while let Some(ev) = stream.next().await {
+            if matches!(ev.unwrap(), medal_core::ModelStreamEvent::TextDelta(ref s) if s == "ok") {
+                saw_ok = true;
+            }
+        }
+        assert!(saw_ok);
     }
 }

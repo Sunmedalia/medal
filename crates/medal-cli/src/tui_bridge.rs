@@ -27,7 +27,7 @@ const MAX_MOUSE_COALESCE: usize = 64;
 pub(crate) type TuiTerminal = InlineTerminal<CrosstermSurface<BufWriter<Stdout>>>;
 
 use crate::auth::AuthStore;
-use crate::commands::builtin::current_git_branch;
+use crate::commands::builtin::current_git_branch_async;
 use crate::commands::{ArgCompleterKind, CommandAction, SlashCommandRegistry};
 use crate::config::{FileConfig, ResolvedConfig, parse_policy_mode, parse_thinking_spec};
 use crate::controller::SessionController;
@@ -211,11 +211,13 @@ pub async fn run_tui_session(
 
     let mut state = TuiState::new(
         build_tui_config(&ctrl),
-        build_session_info(&ctrl, &snap),
+        build_session_info(&ctrl, &snap).await,
         collect_slash_items(&ctrl.registry),
         collect_model_options_with_auth(&ctrl),
         init_w,
     );
+    state.show_live_thinking = ctrl.cfg.show_live_thinking;
+    state.set_theme_config(&ctrl.cfg.tui_theme);
     state.apply_tui_event(
         TuiEvent::ProviderListUpdated(collect_provider_ids(&ctrl)),
         init_w,
@@ -397,25 +399,109 @@ async fn handle_agent_batch(
     first: AgentEvent,
     ctx: &mut BridgeCtx,
 ) -> Result<(bool, bool), CliError> {
-    let mut immediate = !is_streamable_agent_event(&first);
-    if handle_agent_event(first, ctx).await? {
-        return Ok((true, true));
-    }
+    let width = current_terminal_width(&ctx.terminal);
+    let mut batch = Vec::with_capacity(16);
+    batch.push(first);
     // 非阻塞合批排空已就绪的流式事件，把单帧重绘控制在 60fps 预算内
     for _ in 1..MAX_AGENT_EVENT_BATCH {
         let Ok(next_evt) = ctx.ctrl.wired.events.try_recv() else {
             break;
         };
-        if !is_streamable_agent_event(&next_evt) {
+        batch.push(next_evt);
+    }
+
+    let mut immediate = false;
+    let mut should_refresh_snap = false;
+    let mut is_forked = false;
+    let mut is_fatal_turn_end = false;
+    let mut should_sync_bg_jobs = false;
+
+    for evt in &batch {
+        if !is_streamable_agent_event(evt) {
             immediate = true;
         }
-        if handle_agent_event(next_evt, ctx).await? {
-            return Ok((true, true));
+        if matches!(
+            evt,
+            AgentEvent::TurnCompleted { .. }
+                | AgentEvent::ContextCompacted { .. }
+                | AgentEvent::ContextPruned { .. }
+                | AgentEvent::SessionForked { .. }
+                | AgentEvent::PolicyModeChanged { .. }
+                | AgentEvent::ThinkingChanged { .. }
+                | AgentEvent::ModelChanged { .. }
+        ) {
+            should_refresh_snap = true;
+        }
+        if matches!(evt, AgentEvent::SessionForked { .. }) {
+            is_forked = true;
+        }
+        if matches!(
+            evt,
+            AgentEvent::TurnCompleted { .. }
+                | AgentEvent::Error {
+                    recoverable: false,
+                    ..
+                }
+        ) {
+            is_fatal_turn_end = true;
+        }
+        if matches!(
+            evt,
+            AgentEvent::ToolFinished { .. }
+                | AgentEvent::TurnCompleted { .. }
+                | AgentEvent::Error {
+                    recoverable: false,
+                    ..
+                }
+        ) {
+            should_sync_bg_jobs = true;
+        }
+        sync_ctrl_from_agent_event(&mut ctx.ctrl, evt);
+    }
+
+    // 使用批处理接口，确保本批所有增量仅在批末单次刷新流式 Markdown。
+    let actions = ctx.state.apply_agent_batch(batch, width);
+
+    if is_fatal_turn_end {
+        ctx.restore_guard
+            .restore(&mut ctx.ctrl, &mut ctx.state, width)
+            .await?;
+    }
+
+    if is_forked {
+        sync_transcript_from_branch(ctx).await?;
+    }
+
+    // 在下一条排队消息开始之前应用本轮期间收到的模型元数据。
+    if ctx.gateway_refresh_pending && !ctx.state.is_busy() && !ctx.state.compacting {
+        tui_ops::refresh_catalog_ui(ctx).await;
+    }
+
+    if should_refresh_snap {
+        if !(ctx.state.is_busy() || ctx.state.compacting)
+            && let Ok(snap) = ctx.ctrl.wired.handle.snapshot().await
+        {
+            ctx.state
+                .apply_tui_event(TuiEvent::TodosUpdated(snap.todos.clone()), width);
+            let info = build_session_info(&ctx.ctrl, &snap).await;
+            ctx.state
+                .apply_tui_event(TuiEvent::SessionUpdated(info), width);
+        } else {
+            let branch = current_git_branch_async(ctx.ctrl.cfg.workspace_root.clone()).await;
+            ctx.state
+                .apply_tui_event(TuiEvent::GitBranchUpdated(branch), width);
         }
     }
-    Ok((false, immediate))
+
+    if should_sync_bg_jobs {
+        sync_background_jobs_status(ctx).await;
+    }
+
+    let quit = dispatch_actions(actions, ctx).await?;
+    Ok((quit, immediate || quit))
 }
 
+#[allow(clippy::too_many_lines)]
 async fn run_event_loop(
     ctx: &mut BridgeCtx,
     file_rx: &mut mpsc::Receiver<Vec<String>>,
@@ -424,6 +510,8 @@ async fn run_event_loop(
     let mut event_stream = EventStream::new();
     let mut ticker = tokio::time::interval(Duration::from_millis(80));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut bg_jobs_ticker = tokio::time::interval(Duration::from_secs(1));
+    bg_jobs_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut file_rx_open = true;
     let mut bg_rx_open = true;
 
@@ -433,6 +521,7 @@ async fn run_event_loop(
     loop {
         let animate = ctx.state.needs_animation_tick();
         let has_pending_frame = pacer.dirty;
+        let poll_bg_jobs = ctx.state.bg_job_count > 0;
         let mut needs_redraw = false;
         let mut immediate_redraw = false;
         let mut clock_stepped = false;
@@ -499,6 +588,12 @@ async fn run_event_loop(
                     immediate_redraw = true;
                 }
             }
+            _ = bg_jobs_ticker.tick(), if poll_bg_jobs => {
+                if sync_background_jobs_status(ctx).await {
+                    needs_redraw = true;
+                    immediate_redraw = true;
+                }
+            }
         }
 
         if clock_stepped && (animate || ctx.state.needs_animation_tick()) {
@@ -555,64 +650,24 @@ async fn handle_crossterm_event(
     }
 }
 
-async fn handle_agent_event(event: AgentEvent, ctx: &mut BridgeCtx) -> Result<bool, CliError> {
-    let width = current_terminal_width(&ctx.terminal);
-    let should_refresh_snap = matches!(
-        event,
-        AgentEvent::TurnCompleted { .. }
-            | AgentEvent::ContextCompacted { .. }
-            | AgentEvent::ContextPruned { .. }
-            | AgentEvent::SessionForked { .. }
-            | AgentEvent::PolicyModeChanged { .. }
-            | AgentEvent::ThinkingChanged { .. }
-            | AgentEvent::ModelChanged { .. }
-    );
-    let is_forked = matches!(event, AgentEvent::SessionForked { .. });
-    let is_fatal_turn_end = matches!(
-        event,
-        AgentEvent::TurnCompleted { .. }
-            | AgentEvent::Error {
-                recoverable: false,
-                ..
-            }
-    );
-
-    sync_ctrl_from_agent_event(&mut ctx.ctrl, &event);
-
-    let actions = ctx.state.apply_agent_event(event, width);
-
-    if is_fatal_turn_end {
-        ctx.restore_guard
-            .restore(&mut ctx.ctrl, &mut ctx.state, width)
-            .await?;
+pub(crate) async fn sync_background_jobs_status(ctx: &mut BridgeCtx) -> bool {
+    let mgr = ctx.ctrl.wired.bg_shell_manager();
+    let count = mgr.running_count().await;
+    let active = mgr.active_summary().await;
+    let effective_count = count.max(active.len());
+    // 传入 `summary: None`，让状态栏稳定渲染为紧凑的 `⚙ N bg` 徽章（count == 0 时自动隐藏）。
+    let changed = ctx.state.bg_job_count != effective_count || ctx.state.bg_jobs_summary.is_some();
+    if changed {
+        let width = current_terminal_width(&ctx.terminal);
+        ctx.state.apply_tui_event(
+            TuiEvent::BackgroundJobsUpdated {
+                count: effective_count,
+                summary: None,
+            },
+            width,
+        );
     }
-
-    if is_forked {
-        sync_transcript_from_branch(ctx).await?;
-    }
-
-    // 在下一条排队消息开始之前应用本轮期间收到的模型元数据。
-    if ctx.gateway_refresh_pending && !ctx.state.is_busy() && !ctx.state.compacting {
-        tui_ops::refresh_catalog_ui(ctx).await;
-    }
-
-    if should_refresh_snap {
-        if !(ctx.state.is_busy() || ctx.state.compacting)
-            && let Ok(snap) = ctx.ctrl.wired.handle.snapshot().await
-        {
-            ctx.state
-                .apply_tui_event(TuiEvent::TodosUpdated(snap.todos.clone()), width);
-            ctx.state.apply_tui_event(
-                TuiEvent::SessionUpdated(build_session_info(&ctx.ctrl, &snap)),
-                width,
-            );
-        }
-        let branch = current_git_branch(&ctx.ctrl.cfg.workspace_root);
-        ctx.state
-            .apply_tui_event(TuiEvent::GitBranchUpdated(branch), width);
-    }
-
-    dispatch_actions(actions, ctx).await
+    changed
 }
 
 pub(crate) fn apply_screen_actions(
@@ -788,7 +843,7 @@ async fn dispatch_overlay_or_session_action(
             let _ = tui_ops::handle_save_status_bar_config(ctx, *cfg);
         }
         TuiAction::OpenDoctor => {
-            tui_ops::open_doctor_overlay(ctx);
+            tui_ops::open_doctor_overlay(ctx).await;
         }
         TuiAction::DeleteSession(sid) => {
             tui_ops::handle_delete_session(ctx, sid).await;
@@ -799,9 +854,173 @@ async fn dispatch_overlay_or_session_action(
         TuiAction::ExportSession(sid) => {
             tui_ops::handle_export_session(ctx, sid).await;
         }
+        TuiAction::OpenExternalEditor { initial_text } => {
+            handle_open_external_editor(&initial_text, ctx).await?;
+        }
+        TuiAction::CopyToClipboard { text, label } => {
+            handle_copy_to_clipboard(text, &label, ctx).await;
+        }
         _ => {}
     }
     Ok(())
+}
+
+fn parse_editor_command(raw: &str) -> Option<(String, Vec<String>)> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escape = false;
+    let mut in_word = false;
+
+    for ch in raw.chars() {
+        if escape {
+            current.push(ch);
+            escape = false;
+            in_word = true;
+            continue;
+        }
+        if ch == '\\' && quote != Some('\'') {
+            escape = true;
+            in_word = true;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else {
+                current.push(ch);
+            }
+            in_word = true;
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            in_word = true;
+            continue;
+        }
+        if ch.is_whitespace() {
+            if in_word {
+                words.push(std::mem::take(&mut current));
+                in_word = false;
+            }
+        } else {
+            current.push(ch);
+            in_word = true;
+        }
+    }
+    if in_word {
+        words.push(current);
+    }
+    let mut iter = words.into_iter();
+    let program = iter.next()?;
+    Some((program, iter.collect()))
+}
+
+async fn handle_open_external_editor(
+    initial_text: &str,
+    ctx: &mut BridgeCtx,
+) -> Result<(), CliError> {
+    let editor_raw = std::env::var("VISUAL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("EDITOR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_else(|| "vi".to_owned());
+    let Some((program, editor_args)) = parse_editor_command(&editor_raw) else {
+        emit_slash_notice(ctx, "invalid $VISUAL/$EDITOR command", true);
+        return Ok(());
+    };
+
+    let mut tmp = tempfile::Builder::new()
+        .prefix("medal-prompt-")
+        .suffix(".md")
+        .tempfile()?;
+    tmp.write_all(initial_text.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    let tmp_path = tmp.path().to_path_buf();
+    let ws = ctx.ctrl.cfg.workspace_root.clone();
+
+    let status_res = ctx
+        .terminal
+        .suspend_for_external(|| {
+            let path = tmp_path.clone();
+            async move {
+                tokio::process::Command::new(&program)
+                    .args(&editor_args)
+                    .arg(&path)
+                    .current_dir(&ws)
+                    .status()
+                    .await
+            }
+        })
+        .await
+        .map_err(map_tui_err)?;
+
+    match status_res {
+        Ok(status) if status.success() => match std::fs::read_to_string(&tmp_path) {
+            Ok(edited) => {
+                let normalized = edited.replace("\r\n", "\n");
+                let cleaned = normalized.strip_suffix('\n').unwrap_or(&normalized);
+                ctx.state.composer.set_text(cleaned);
+                let msg = if cleaned.trim().is_empty() {
+                    "Cleared composer from external editor"
+                } else {
+                    "Loaded draft from external editor"
+                };
+                emit_slash_notice(ctx, msg, false);
+            }
+            Err(err) => {
+                emit_slash_notice(
+                    ctx,
+                    format!("failed to read edited draft from external editor: {err}"),
+                    true,
+                );
+            }
+        },
+        Ok(status) => {
+            let code = status
+                .code()
+                .map_or_else(|| "signal".to_owned(), |c| c.to_string());
+            emit_slash_notice(
+                ctx,
+                format!("external editor exited with status {code}; composer unchanged"),
+                true,
+            );
+        }
+        Err(err) => {
+            emit_slash_notice(
+                ctx,
+                format!("failed to launch external editor '{editor_raw}': {err}"),
+                true,
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn handle_copy_to_clipboard(text: String, label: &str, ctx: &mut BridgeCtx) {
+    let res = tokio::task::spawn_blocking(move || medal_tui::copy_to_clipboard(&text)).await;
+    match res {
+        Ok(Ok(medal_tui::ClipboardMethod::Native)) => {
+            emit_slash_notice(ctx, format!("Copied {label} to clipboard"), false);
+        }
+        Ok(Ok(medal_tui::ClipboardMethod::Osc52)) => {
+            emit_slash_notice(ctx, format!("Copied {label} to clipboard (OSC 52)"), false);
+        }
+        Ok(Err(err)) => {
+            emit_slash_notice(ctx, format!("Failed to copy {label}: {err}"), true);
+        }
+        Err(err) => {
+            emit_slash_notice(
+                ctx,
+                format!("Clipboard task failed for {label}: {err}"),
+                true,
+            );
+        }
+    }
 }
 
 async fn request_policy_mode_async(
@@ -886,7 +1105,7 @@ async fn handle_local_shell(command: &str, ctx: &mut BridgeCtx) -> Result<(), Cl
             w,
         );
     }
-    let branch = current_git_branch(&ctx.ctrl.cfg.workspace_root);
+    let branch = current_git_branch_async(ctx.ctrl.cfg.workspace_root.clone()).await;
     ctx.state.apply_tui_event(
         TuiEvent::GitBranchUpdated(branch),
         current_terminal_width(&ctx.terminal),
@@ -1036,7 +1255,7 @@ async fn handle_doctor_slash(trimmed: &str, ctx: &mut BridgeCtx) {
         );
         return;
     }
-    tui_ops::open_doctor_overlay(ctx);
+    tui_ops::open_doctor_overlay(ctx).await;
     if trimmed.eq_ignore_ascii_case("fix") {
         tui_ops::handle_doctor_repair_all(ctx).await;
     }
@@ -1329,7 +1548,7 @@ fn is_read_only_busy_safe_slash(canon: &str, trimmed: &str) -> bool {
         "config" => {
             sub.is_empty() || sub.eq_ignore_ascii_case("show") || sub.eq_ignore_ascii_case("path")
         }
-        "permissions" | "memory" => sub.is_empty() || sub.eq_ignore_ascii_case("list"),
+        "permissions" | "memory" | "bg" => sub.is_empty() || sub.eq_ignore_ascii_case("list"),
         "models" => !sub.eq_ignore_ascii_case("sync"),
         _ => false,
     }
@@ -1452,14 +1671,15 @@ async fn sync_state_after_slash_continue(
                 TuiEvent::ModelCatalogUpdated(collect_model_options_with_auth(&ctx.ctrl)),
                 width,
             );
+        } else if matches!(name, "bg" | "jobs") {
+            let _ = sync_background_jobs_status(ctx).await;
         }
         if !(ctx.state.is_busy() || ctx.state.compacting)
             && let Ok(snap) = ctx.ctrl.wired.handle.snapshot().await
         {
-            ctx.state.apply_tui_event(
-                TuiEvent::SessionUpdated(build_session_info(&ctx.ctrl, &snap)),
-                width,
-            );
+            let info = build_session_info(&ctx.ctrl, &snap).await;
+            ctx.state
+                .apply_tui_event(TuiEvent::SessionUpdated(info), width);
         }
         if !sink_actions.is_empty() && Box::pin(dispatch_actions(sink_actions, ctx)).await? {
             return Ok(true);
@@ -1691,7 +1911,7 @@ async fn sync_transcript_from_branch(ctx: &mut BridgeCtx) -> Result<(), CliError
 pub(crate) async fn sync_after_session_reset(ctx: &mut BridgeCtx) -> Result<(), CliError> {
     let width = current_terminal_width(&ctx.terminal);
     let snap = ctx.ctrl.wired.handle.snapshot().await?;
-    let info = build_session_info(&ctx.ctrl, &snap);
+    let info = build_session_info(&ctx.ctrl, &snap).await;
     let banner = BannerInfo {
         version: env!("CARGO_PKG_VERSION").to_owned(),
         model_id: info.model_id.clone(),
@@ -1724,14 +1944,17 @@ pub(crate) async fn sync_after_session_reset(ctx: &mut BridgeCtx) -> Result<(), 
         ctx.state
             .apply_tui_event(TuiEvent::TodosUpdated(snap.todos), width);
     }
+    let _ = sync_background_jobs_status(ctx).await;
     Ok(())
 }
 
 fn sync_ctrl_from_agent_event(ctrl: &mut SessionController, event: &AgentEvent) {
     if let AgentEvent::ContextCompacted { checkpoint_id, .. } = event {
         ctrl.wired.head_entry_id = Some(*checkpoint_id);
+        ctrl.wired.clear_file_tracker();
     } else if let AgentEvent::SessionForked { new_head_id, .. } = event {
         ctrl.wired.head_entry_id = Some(*new_head_id);
+        ctrl.wired.clear_file_tracker();
     } else if let AgentEvent::PolicyModeChanged { current, .. } = event {
         ctrl.policy_mode = *current;
         ctrl.cfg.policy_mode = *current;
@@ -1750,11 +1973,10 @@ pub(crate) fn flush_sink_to_state(
     width: u16,
 ) -> Vec<TuiAction> {
     let (tui_evts, agent_evts) = sink.drain();
-    let mut actions = Vec::new();
-    for ae in agent_evts {
-        sync_ctrl_from_agent_event(ctrl, &ae);
-        actions.extend(state.apply_agent_event(ae, width));
+    for ae in &agent_evts {
+        sync_ctrl_from_agent_event(ctrl, ae);
     }
+    let actions = state.apply_agent_batch(agent_evts, width);
     for te in tui_evts {
         state.apply_tui_event(te, width);
     }
@@ -1835,13 +2057,14 @@ fn build_tui_config(ctrl: &SessionController) -> TuiConfig {
     }
 }
 
-pub(crate) fn build_session_info(
+pub(crate) async fn build_session_info(
     ctrl: &SessionController,
     snap: &SessionSnapshot,
 ) -> TuiSessionInfo {
     let pricing = ctrl.cfg.catalog_entry.pricing;
     let estimated_cost_usd = pricing.map(|p| p.estimate_cost_usd(snap.cumulative_usage));
     let api_key_status = format_api_key_status(&ctrl.cfg);
+    let git_branch = current_git_branch_async(ctrl.cfg.workspace_root.clone()).await;
     TuiSessionInfo {
         session_id: snap.session_id,
         model_id: snap.model.clone(),
@@ -1858,7 +2081,7 @@ pub(crate) fn build_session_info(
         cumulative_usage: snap.cumulative_usage,
         estimated_cost_usd,
         pricing,
-        git_branch: current_git_branch(&ctrl.cfg.workspace_root),
+        git_branch,
     }
 }
 
@@ -2152,5 +2375,21 @@ mod tests {
         assert!(!is_streamable_agent_event(&AgentEvent::TurnStarted {
             turn_id: tid,
         }));
+    }
+
+    #[test]
+    fn parse_editor_command_splits_flags_and_quoted_paths() {
+        assert_eq!(
+            parse_editor_command("code --wait"),
+            Some(("code".to_owned(), vec!["--wait".to_owned()]))
+        );
+        assert_eq!(
+            parse_editor_command("\"/Applications/Sublime Text.app/subl\" -w"),
+            Some((
+                "/Applications/Sublime Text.app/subl".to_owned(),
+                vec!["-w".to_owned()]
+            ))
+        );
+        assert_eq!(parse_editor_command("   "), None);
     }
 }

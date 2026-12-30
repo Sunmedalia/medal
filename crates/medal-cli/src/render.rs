@@ -77,6 +77,126 @@ enum RenderSection {
     Text,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SanitizerState {
+    Normal,
+    AfterEsc,
+    InCsi,
+    InOsc,
+    InOscEsc,
+    InStringSeq,
+    InStringEsc,
+}
+
+/// 流式终端转义序列与危险控制字符消毒状态机（支持跨分片拦截 CSI/OSC/DCS/APC/BiDi 注入）。
+#[derive(Debug, Clone)]
+struct EscapeSanitizer {
+    state: SanitizerState,
+}
+
+impl EscapeSanitizer {
+    const fn new() -> Self {
+        Self {
+            state: SanitizerState::Normal,
+        }
+    }
+
+    const fn reset(&mut self) {
+        self.state = SanitizerState::Normal;
+    }
+
+    fn push_str(&mut self, input: &str) -> String {
+        let mut out = String::with_capacity(input.len());
+        for ch in input.chars() {
+            self.push_char(ch, &mut out);
+        }
+        out
+    }
+
+    fn push_char(&mut self, ch: char, out: &mut String) {
+        match self.state {
+            SanitizerState::Normal => match ch {
+                '\x1b' => self.state = SanitizerState::AfterEsc,
+                // 8-bit C1 序列入口
+                '\u{009B}' => self.state = SanitizerState::InCsi,
+                '\u{009D}' => self.state = SanitizerState::InOsc,
+                '\u{0090}' | '\u{0098}' | '\u{009E}' | '\u{009F}' => {
+                    self.state = SanitizerState::InStringSeq;
+                }
+                '\n' | '\t' => out.push(ch),
+                c if is_dangerous_control_or_bidi(c) => {}
+                c => out.push(c),
+            },
+            SanitizerState::AfterEsc => match ch {
+                '[' => self.state = SanitizerState::InCsi,
+                ']' => self.state = SanitizerState::InOsc,
+                'P' | 'X' | '^' | '_' => self.state = SanitizerState::InStringSeq,
+                // 2-byte / 3-byte ESC 序列中间字节（0x20..=0x2F），等待终结符
+                '\x20'..='\x2F' => {}
+                // 标准 ESC 终结字节（0x30..=0x7E）消耗后回到正文
+                '\x30'..='\x7E' => self.state = SanitizerState::Normal,
+                // 遇到新 ESC 则重新识别，其余直接回到正文并重新处理当前字符
+                '\x1b' => self.state = SanitizerState::AfterEsc,
+                other => {
+                    self.state = SanitizerState::Normal;
+                    self.push_char(other, out);
+                }
+            },
+            SanitizerState::InCsi => {
+                // CSI 参数字节 0x30..=0x3F、中间字节 0x20..=0x2F；终结字节 0x40..=0x7E 结束序列
+                if ('\x40'..='\x7E').contains(&ch) {
+                    self.state = SanitizerState::Normal;
+                } else if ch == '\x1b' {
+                    self.state = SanitizerState::AfterEsc;
+                } else if !('\x20'..='\x3F').contains(&ch) {
+                    self.state = SanitizerState::Normal;
+                    self.push_char(ch, out);
+                }
+            }
+            SanitizerState::InOsc => match ch {
+                '\x07' | '\u{009C}' => self.state = SanitizerState::Normal,
+                '\x1b' => self.state = SanitizerState::InOscEsc,
+                _ => {}
+            },
+            SanitizerState::InOscEsc | SanitizerState::InStringEsc => match ch {
+                '\\' => self.state = SanitizerState::Normal,
+                '\x1b' => self.state = SanitizerState::AfterEsc,
+                other => {
+                    self.state = SanitizerState::AfterEsc;
+                    self.push_char(other, out);
+                }
+            },
+            SanitizerState::InStringSeq => match ch {
+                '\x07' | '\u{009C}' => self.state = SanitizerState::Normal,
+                '\x1b' => self.state = SanitizerState::InStringEsc,
+                _ => {}
+            },
+        }
+    }
+}
+
+const fn is_dangerous_control_or_bidi(ch: char) -> bool {
+    matches!(
+        ch,
+        '\x00'..='\x08'
+            | '\x0B'..='\x1F'
+            | '\x7F'
+            | '\u{0080}'..='\u{009F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{061C}'
+    )
+}
+
+/// 清除不可信文本中的 ANSI/CSI/OSC/DCS/APC/PM/SOS 终端转义序列、危险 C0/C1 控制字符
+/// 与 Unicode `BiDi` 方向覆盖字符（Trojan Source），同时无损保留合法 UTF-8、CJK、`\n` 与 `\t`。
+pub fn sanitize_terminal_text(text: &str) -> String {
+    let mut sanitizer = EscapeSanitizer::new();
+    sanitizer.push_str(text)
+}
+
 /// 前端无关的命令与事件输出抽象（由经典 [`TerminalRenderer`] 与富终端 TUI 共同实现）。
 pub trait CommandSink {
     /// 渲染一条普通提示信息。
@@ -98,6 +218,7 @@ pub struct TerminalRenderer<W: Write> {
     out: W,
     theme: Theme,
     section: RenderSection,
+    stream_sanitizer: EscapeSanitizer,
     pricing: Option<ModelPricing>,
     total_session_usage: TokenUsage,
 }
@@ -120,6 +241,7 @@ impl<W: Write> TerminalRenderer<W> {
             out,
             theme,
             section: RenderSection::Idle,
+            stream_sanitizer: EscapeSanitizer::new(),
             pricing,
             total_session_usage: TokenUsage {
                 input_tokens: 0,
@@ -287,9 +409,10 @@ impl<W: Write> TerminalRenderer<W> {
             | AgentEvent::SessionForked { .. } => self.render_control_event(event)?,
             AgentEvent::Error { code, message, .. } => {
                 self.end_stream_section()?;
+                let safe_msg = sanitize_terminal_text(message);
                 writeln!(
                     self.out,
-                    "{} {message}",
+                    "{} {safe_msg}",
                     self.theme.red(&format!("[error:{code:?}]"))
                 )?;
                 self.out.flush()?;
@@ -332,7 +455,7 @@ impl<W: Write> TerminalRenderer<W> {
                 let active = items
                     .iter()
                     .find(|t| t.status == medal_protocol::TodoStatus::InProgress)
-                    .map(|t| format!(" · active: {}", t.content))
+                    .map(|t| format!(" · active: {}", sanitize_terminal_text(&t.content)))
                     .unwrap_or_default();
                 format!("[todos: {done}/{} done{active}]", items.len())
             }
@@ -348,10 +471,14 @@ impl<W: Write> TerminalRenderer<W> {
                 format!("[thinking effort: {desc}]")
             }
             AgentEvent::ModelChanged { previous, current } => {
-                format!("[model: {previous} -> {current}]")
+                format!(
+                    "[model: {} -> {}]",
+                    sanitize_terminal_text(previous),
+                    sanitize_terminal_text(current)
+                )
             }
             AgentEvent::SessionRenamed { title } => {
-                format!("[session title: {title}]")
+                format!("[session title: {}]", sanitize_terminal_text(title))
             }
             AgentEvent::SessionApprovalsCleared { cleared_count } => {
                 format!("[cleared {cleared_count} session tool approval(s)]")
@@ -372,8 +499,11 @@ impl<W: Write> TerminalRenderer<W> {
             write!(self.out, "{}", self.theme.dim("[thinking] "))?;
             self.section = RenderSection::Thinking;
         }
-        write!(self.out, "{}", self.theme.dim(delta))?;
-        self.out.flush()?;
+        let safe = self.stream_sanitizer.push_str(delta);
+        if !safe.is_empty() {
+            write!(self.out, "{}", self.theme.dim(&safe))?;
+            self.out.flush()?;
+        }
         Ok(())
     }
 
@@ -382,8 +512,11 @@ impl<W: Write> TerminalRenderer<W> {
             self.end_stream_section()?;
             self.section = RenderSection::Text;
         }
-        write!(self.out, "{delta}")?;
-        self.out.flush()?;
+        let safe = self.stream_sanitizer.push_str(delta);
+        if !safe.is_empty() {
+            write!(self.out, "{safe}")?;
+            self.out.flush()?;
+        }
         Ok(())
     }
 
@@ -391,16 +524,18 @@ impl<W: Write> TerminalRenderer<W> {
         match event {
             AgentEvent::ToolStarted { tool_name, .. } => {
                 self.end_stream_section()?;
+                let safe_name = sanitize_terminal_text(tool_name);
                 writeln!(
                     self.out,
                     "{} {}",
                     self.theme.cyan("[tool]"),
-                    self.theme.bold(tool_name),
+                    self.theme.bold(&safe_name),
                 )?;
                 self.out.flush()?;
             }
             AgentEvent::ToolProgress { message, .. } => {
-                writeln!(self.out, "  {}", self.theme.dim(&format!("... {message}")))?;
+                let safe_msg = sanitize_terminal_text(message);
+                writeln!(self.out, "  {}", self.theme.dim(&format!("... {safe_msg}")))?;
                 self.out.flush()?;
             }
             AgentEvent::ToolFinished {
@@ -415,12 +550,14 @@ impl<W: Write> TerminalRenderer<W> {
                 } else {
                     self.theme.green("[ok]")
                 };
-                let preview = if output_preview.trim().is_empty() {
+                let safe_name = sanitize_terminal_text(tool_name);
+                let safe_preview = sanitize_terminal_text(output_preview);
+                let preview = if safe_preview.trim().is_empty() {
                     String::new()
                 } else {
-                    format!(": {}", output_preview.trim())
+                    format!(": {}", safe_preview.trim())
                 };
-                writeln!(self.out, "{badge} {tool_name}{}", self.theme.dim(&preview))?;
+                writeln!(self.out, "{badge} {safe_name}{}", self.theme.dim(&preview))?;
                 self.out.flush()?;
             }
             AgentEvent::ApprovalRequested {
@@ -430,35 +567,39 @@ impl<W: Write> TerminalRenderer<W> {
                 ..
             } => {
                 self.end_stream_section()?;
-                let args = compact_json_preview(input, 140);
+                let safe_name = sanitize_terminal_text(tool_name);
+                let safe_reason = sanitize_terminal_text(reason);
+                let args = sanitize_terminal_text(&compact_json_preview(input, 140));
                 writeln!(
                     self.out,
                     "{} {} — {}",
                     self.theme.yellow("[approval]"),
-                    self.theme.bold(tool_name),
-                    reason
+                    self.theme.bold(&safe_name),
+                    safe_reason
                 )?;
                 writeln!(self.out, "  {}", self.theme.dim(&format!("args: {args}")))?;
                 self.out.flush()?;
             }
             AgentEvent::UserQuestionRequested { request, .. } => {
                 self.end_stream_section()?;
+                let safe_q = sanitize_terminal_text(&request.question);
                 writeln!(
                     self.out,
                     "{} {}",
                     self.theme.cyan("[question]"),
-                    self.theme.bold(&request.question)
+                    self.theme.bold(&safe_q)
                 )?;
                 for (idx, opt) in request.options.iter().enumerate() {
+                    let safe_label = sanitize_terminal_text(&opt.label);
                     let desc = opt
                         .description
                         .as_deref()
-                        .map_or_else(String::new, |d| format!(" — {d}"));
+                        .map_or_else(String::new, |d| format!(" — {}", sanitize_terminal_text(d)));
                     writeln!(
                         self.out,
                         "  {}. {}{}",
                         idx + 1,
-                        opt.label,
+                        safe_label,
                         self.theme.dim(&desc)
                     )?;
                 }
@@ -470,6 +611,7 @@ impl<W: Write> TerminalRenderer<W> {
     }
 
     fn end_stream_section(&mut self) -> Result<(), CliError> {
+        self.stream_sanitizer.reset();
         if self.section != RenderSection::Idle {
             writeln!(self.out)?;
             self.section = RenderSection::Idle;
@@ -615,5 +757,68 @@ mod tests {
         assert!(output_text.contains("All good."));
         assert!(output_text.contains("in=1000000 (cache=90%) out=10000"));
         assert!(output_text.contains("~$0.4800"));
+    }
+
+    #[test]
+    fn sanitizes_osc_csi_dcs_c0_and_bidi_while_preserving_utf8_and_whitespace() {
+        // OSC title injection (BEL & ST terminated), CSI cursor hijack, DCS/APC, C0, BiDi
+        let hostile = concat!(
+            "hello \x1b]0;PWNED TITLE\x07world\x1b]52;c;YWFh\x1b\\",
+            "\x1b[2J\x1b[H\x1b[31mred\x1b[0m",
+            "\x1bP1$q\x1b\\\x1b_apc\x1b\\",
+            "\x00\x07\x08\r\n\t中文测试 🚀 ",
+            "\u{202E}evil\u{202C}\u{2066}iso\u{2069}\u{200E}\u{200F}\u{061C}"
+        );
+        let cleaned = sanitize_terminal_text(hostile);
+        assert_eq!(cleaned, "hello worldred\n\t中文测试 🚀 eviliso");
+        assert!(!cleaned.contains('\x1b'));
+        assert!(!cleaned.contains('\x07'));
+        assert!(!cleaned.contains('\u{202E}'));
+        assert!(!cleaned.contains('\u{2066}'));
+        assert!(!cleaned.contains('\u{200F}'));
+        assert!(!cleaned.contains('\u{061C}'));
+    }
+
+    #[test]
+    fn terminal_renderer_sanitizes_split_streaming_escapes_and_tool_previews() {
+        let mut buf = Vec::new();
+        let mut renderer = TerminalRenderer::new(&mut buf, Theme::new(false), None);
+        let turn_id = TurnId::new();
+        let call_id = ToolCallId::new("c-sec").unwrap();
+
+        for evt in [
+            AgentEvent::ModelThinkingDelta {
+                turn_id,
+                delta: "think\x1b[31m_safe\u{202E}".to_owned(),
+            },
+            // Split OSC title injection across two text deltas
+            AgentEvent::ModelTextDelta {
+                turn_id,
+                delta: "prefix \x1b]0;evil".to_owned(),
+            },
+            AgentEvent::ModelTextDelta {
+                turn_id,
+                delta: "_title\x07suffix\n\t中文".to_owned(),
+            },
+            AgentEvent::ToolFinished {
+                turn_id,
+                call_id,
+                tool_name: "shell_exec".to_owned(),
+                is_error: false,
+                output_preview: "\x1b[2Jclean\u{2066}out\u{2069}".to_owned(),
+                output: None,
+            },
+        ] {
+            renderer.render_event(&evt).unwrap();
+        }
+
+        let output_text = String::from_utf8(buf).unwrap();
+        assert!(output_text.contains("[thinking] think_safe"));
+        assert!(output_text.contains("prefix suffix\n\t中文"));
+        assert!(output_text.contains("[ok] shell_exec: cleanout"));
+        assert!(!output_text.contains('\x1b'));
+        assert!(!output_text.contains("evil_title"));
+        assert!(!output_text.contains('\u{202E}'));
+        assert!(!output_text.contains('\u{2066}'));
     }
 }

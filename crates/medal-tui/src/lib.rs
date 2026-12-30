@@ -5,6 +5,7 @@
 //! - 所有 UI 状态演进与渲染均可经由 [`TestSurface`] 零真实 TTY 确定性验证。
 
 pub mod chrome;
+pub mod clipboard;
 pub mod composer;
 pub mod diff;
 pub mod error;
@@ -25,7 +26,8 @@ pub mod viewer;
 pub mod widgets;
 pub mod wrap;
 
-pub use composer::ComposerState;
+pub use clipboard::{ClipboardMethod, copy_to_clipboard, encode_osc52};
+pub use composer::{ComposerState, SingleLineInput};
 pub use error::TuiError;
 pub use fullscreen::{FullscreenState, render_fullscreen_workspace};
 pub use markdown::{
@@ -50,7 +52,7 @@ pub use status_bar::{
     StatusItemKind, TokenChartStyle,
 };
 pub use terminal::{CrosstermSurface, InlineTerminal, TerminalGuard, TerminalSurface, TestSurface};
-pub use theme::ThemePalette;
+pub use theme::{ThemeConfig, ThemePalette, ThemePreset};
 pub use transcript::{
     AttachmentSummary, BannerInfo, TranscriptEntry, TranscriptFilter, hydrate_from_entries,
 };

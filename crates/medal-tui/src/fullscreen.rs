@@ -32,6 +32,7 @@ struct CachedFsEntry {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 struct TranscriptLineCache {
     transcript_revision: u64,
     entry_count: usize,
@@ -39,6 +40,7 @@ struct TranscriptLineCache {
     show_live_thinking: bool,
     markdown_line_numbers: bool,
     use_color: bool,
+    is_light: bool,
     entries: Vec<CachedFsEntry>,
     total_lines: usize,
 }
@@ -220,6 +222,7 @@ impl FullscreenState {
                 && c.show_live_thinking == show_live_thinking
                 && c.markdown_line_numbers == markdown_line_numbers
                 && c.use_color == theme.use_color
+                && c.is_light == theme.is_light
                 && c.entry_count <= state_entries.len()
         });
         let md_opts = MarkdownRenderOptions {
@@ -250,6 +253,7 @@ impl FullscreenState {
                 show_live_thinking,
                 markdown_line_numbers,
                 use_color: theme.use_color,
+                is_light: theme.is_light,
                 entries,
                 total_lines: cursor,
             });
@@ -583,6 +587,8 @@ pub(crate) fn status_bar_view_from_state(state: &TuiState) -> StatusBarView<'_> 
         workspace_name: &state.config.workspace_name,
         git_branch: state.session.git_branch.as_deref(),
         session_id: state.session.session_id,
+        bg_job_count: state.bg_job_count,
+        bg_jobs_summary: state.bg_jobs_summary.as_deref(),
         is_fullscreen: matches!(state.screen_mode, ScreenMode::Fullscreen),
         ctrl_c_armed: state.ctrl_c_armed(),
         esc_armed: state.esc_armed(),
