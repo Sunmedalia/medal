@@ -22,6 +22,8 @@ use crate::http::{
 
 /// Ollama 本地默认基础 URL。
 pub const DEFAULT_OLLAMA_BASE_URL: &str = "http://127.0.0.1:11434";
+/// 单条 Ollama NDJSON 行最大缓冲上限（16 MiB，防畸形无换行流 OOM）。
+const MAX_NDJSON_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 /// [`OllamaProvider`] 配置。
 #[derive(Debug, Clone)]
@@ -321,10 +323,25 @@ fn append_ollama_message(msg: &Message, out: &mut Vec<Value>) {
         Role::Tool => {
             for block in &msg.content {
                 if let ContentBlock::ToolResult { content, .. } = block {
-                    out.push(json!({
-                        "role": "tool",
-                        "content": render_tool_output_text(content)
-                    }));
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("role".to_owned(), json!("tool"));
+                    obj.insert(
+                        "content".to_owned(),
+                        json!(render_tool_output_text(content)),
+                    );
+                    let images: Vec<Value> = content
+                        .iter()
+                        .filter_map(|item| match item {
+                            medal_protocol::ToolOutputBlock::Image { source, .. } => {
+                                resolve_media_to_base64(source).map(|b64| json!(b64))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    if !images.is_empty() {
+                        obj.insert("images".to_owned(), Value::Array(images));
+                    }
+                    out.push(Value::Object(obj));
                 }
             }
         }
@@ -458,6 +475,15 @@ where
                 }
                 match tokio::time::timeout(timeout, bytes.next()).await {
                     Ok(Some(Ok(chunk))) => {
+                        if line_buf.len().saturating_add(chunk.len()) > MAX_NDJSON_LINE_BYTES {
+                            done = true;
+                            queue.push_back(Err(ProviderError::StreamCorrupted {
+                                message: format!(
+                                    "Ollama NDJSON line exceeded {MAX_NDJSON_LINE_BYTES}-byte limit"
+                                ),
+                            }));
+                            continue;
+                        }
                         line_buf.extend_from_slice(&chunk);
                         while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
                             let raw_line: Vec<u8> = line_buf.drain(..=pos).collect();
@@ -567,5 +593,18 @@ mod tests {
                 stop_reason: StopReason::EndTurn
             }
         )));
+    }
+
+    #[tokio::test]
+    async fn ollama_ndjson_stream_rejects_unbounded_line_without_newline() {
+        let huge = Bytes::from(vec![b'a'; MAX_NDJSON_LINE_BYTES + 1]);
+        let byte_stream = stream::iter(vec![Ok(huge)]);
+        let mut out = drive_ndjson_stream(
+            byte_stream,
+            Duration::from_secs(5),
+            OllamaNdjsonParser::default(),
+        );
+        let first = out.next().await.expect("error item");
+        assert!(matches!(first, Err(ProviderError::StreamCorrupted { .. })));
     }
 }

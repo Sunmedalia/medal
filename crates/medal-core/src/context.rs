@@ -632,7 +632,7 @@ pub(crate) fn plan_micro_compaction(
                     is_error,
                 } = block
                 {
-                    let raw_bytes = tool_output_text_bytes(content);
+                    let raw_bytes = tool_output_payload_bytes(content);
                     if raw_bytes > MICRO_COMPACT_MIN_BYTES {
                         let stub = build_pruned_stub(
                             tool_use_id,
@@ -817,11 +817,18 @@ fn record_tool_call_hints(blocks: &[ContentBlock], hints: &mut HashMap<ToolCallI
     }
 }
 
-fn tool_output_text_bytes(blocks: &[ToolOutputBlock]) -> usize {
+fn tool_output_payload_bytes(blocks: &[ToolOutputBlock]) -> usize {
     blocks
         .iter()
         .map(|b| match b {
             ToolOutputBlock::Text { text } => text.len(),
+            ToolOutputBlock::Image { source, .. } => source.approx_byte_len(),
+            ToolOutputBlock::Resource { text, source, .. } => {
+                text.as_deref().map_or(0, str::len)
+                    + source
+                        .as_ref()
+                        .map_or(0, medal_protocol::MediaSource::approx_byte_len)
+            }
             _ => 0,
         })
         .sum()
@@ -868,7 +875,7 @@ fn prune_tool_result_blocks(
                 content,
                 is_error,
             } => {
-                let raw_bytes = tool_output_text_bytes(content);
+                let raw_bytes = tool_output_payload_bytes(content);
                 if raw_bytes > MICRO_COMPACT_MIN_BYTES {
                     let stub = build_pruned_stub(tool_use_id, content, *is_error, raw_bytes, hints);
                     ContentBlock::tool_result_text(tool_use_id.clone(), stub, *is_error)
@@ -1767,5 +1774,33 @@ mod tests {
             "stale pre-compaction usage must not inflate post-compaction estimate, got {}",
             projected.estimated_tokens
         );
+    }
+
+    #[test]
+    fn micro_compaction_prunes_oversized_multimodal_image_tool_results() {
+        let call_id = ToolCallId::new("call_img").unwrap();
+        let big_b64 = "A".repeat(8_192);
+        let blocks = vec![ContentBlock::ToolResult {
+            tool_use_id: call_id.clone(),
+            content: vec![
+                ToolOutputBlock::text("screenshot.png"),
+                ToolOutputBlock::image_base64("image/png", big_b64, Some("screenshot.png".into())),
+            ],
+            is_error: false,
+        }];
+        let mut hints = HashMap::new();
+        hints.insert(call_id, "read_file(screenshot.png)".to_owned());
+        let pruned = prune_tool_result_blocks(&blocks, &hints);
+        let ContentBlock::ToolResult { content, .. } = &pruned[0] else {
+            panic!("expected ToolResult");
+        };
+        assert_eq!(content.len(), 1);
+        match &content[0] {
+            ToolOutputBlock::Text { text } => {
+                assert!(text.contains("Tool result cleared"), "{text}");
+                assert!(text.contains("read_file(screenshot.png)"), "{text}");
+            }
+            other => panic!("expected pruned text stub, got {other:?}"),
+        }
     }
 }

@@ -1214,6 +1214,71 @@ mod tests {
         assert!(saw_done);
     }
 
+    #[test]
+    fn encodes_multimodal_images_pdfs_and_tool_result_images() {
+        let call_id = ToolCallId::new("call_mm").unwrap();
+        let req = ModelRequest {
+            model: "claude-sonnet-5-6".to_owned(),
+            system_prompt: String::new(),
+            messages: vec![
+                Message::new(
+                    Role::User,
+                    vec![
+                        ContentBlock::text("Check screenshot and PDF"),
+                        ContentBlock::image_base64("image/png", "iVBORw0KGgo="),
+                        ContentBlock::document_base64(
+                            "application/pdf",
+                            "JVBERi0xLjQ=",
+                            Some("spec.pdf".to_owned()),
+                            None,
+                        ),
+                    ],
+                ),
+                Message::assistant(vec![ContentBlock::ToolUse {
+                    id: call_id.clone(),
+                    name: "read_file".to_owned(),
+                    input: json!({"path": "chart.png"}),
+                }]),
+                Message::tool_results(vec![ContentBlock::ToolResult {
+                    tool_use_id: call_id,
+                    content: vec![
+                        medal_protocol::ToolOutputBlock::text("chart.png (image/png)"),
+                        medal_protocol::ToolOutputBlock::image_base64(
+                            "image/png",
+                            "iVBORw0KGgo=",
+                            Some("chart.png".to_owned()),
+                        ),
+                    ],
+                    is_error: false,
+                }]),
+            ],
+            tools: Vec::new(),
+            max_tokens: 1024,
+            temperature: None,
+            thinking: ThinkingConfig::disabled(),
+            enable_prompt_cache: false,
+            cache_ttl: CacheTtl::Standard,
+            cache_key: None,
+        };
+
+        let body = build_request_body(&req, &AnthropicConfig::new("sk-test"));
+        assert_eq!(body["messages"][0]["content"][1]["type"], "image");
+        assert_eq!(
+            body["messages"][0]["content"][1]["source"]["media_type"],
+            "image/png"
+        );
+        assert_eq!(body["messages"][0]["content"][2]["type"], "document");
+        assert_eq!(
+            body["messages"][0]["content"][2]["source"]["media_type"],
+            "application/pdf"
+        );
+        let tr_content = body["messages"][2]["content"][0]["content"]
+            .as_array()
+            .unwrap();
+        assert_eq!(tr_content[0]["type"], "text");
+        assert_eq!(tr_content[1]["type"], "image");
+    }
+
     struct StubSpecTool;
 
     #[async_trait]

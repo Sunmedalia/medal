@@ -16,7 +16,23 @@ use medal_core::{
     ProviderError, ReasoningEffort, ThinkingMode,
 };
 use medal_protocol::{ContentBlock, Message, Role, StopReason, TokenUsage, ToolCallId};
+use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use serde_json::{Value, json};
+
+const GEMINI_MODEL_ENCODE_SET: &AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'%')
+    .add(b'&')
+    .add(b'/')
+    .add(b':')
+    .add(b'<')
+    .add(b'>')
+    .add(b'?')
+    .add(b'\\')
+    .add(b'{')
+    .add(b'}');
 
 use crate::credentials::{CredentialProvider, ResolvedCredential, StaticCredential};
 use crate::http::{
@@ -126,10 +142,11 @@ impl ModelProvider for GeminiProvider {
         request: ModelRequest,
     ) -> Result<BoxStream<'static, Result<ModelStreamEvent, ProviderError>>, ProviderError> {
         let base = self.config.base_url.trim_end_matches('/');
-        let model_path = request
+        let raw_model = request
             .model
             .strip_prefix("models/")
             .unwrap_or(&request.model);
+        let model_path = utf8_percent_encode(raw_model, GEMINI_MODEL_ENCODE_SET);
         let url = format!("{base}/v1beta/models/{model_path}:streamGenerateContent?alt=sse");
         let body = build_request_body(&request, self.config.cached_content.as_deref());
 
@@ -290,16 +307,18 @@ fn encode_gemini_parts(
             ContentBlock::Thinking {
                 text, signature, ..
             } if !text.is_empty() || signature.is_some() => {
-                let mut obj = serde_json::Map::new();
-                obj.insert("thought".to_owned(), json!(true));
-                if !text.is_empty() {
-                    obj.insert("text".to_owned(), json!(text));
-                }
                 if let Some(sig) = signature {
-                    obj.insert("thoughtSignature".to_owned(), json!(sig));
                     pending_thought_sig = Some(sig.clone());
                 }
-                parts.push(Value::Object(obj));
+                if !text.is_empty() {
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("thought".to_owned(), json!(true));
+                    obj.insert("text".to_owned(), json!(text));
+                    if let Some(sig) = signature {
+                        obj.insert("thoughtSignature".to_owned(), json!(sig));
+                    }
+                    parts.push(Value::Object(obj));
+                }
             }
             ContentBlock::Image {
                 media_type, source, ..
@@ -406,6 +425,25 @@ impl GeminiSseParser {
             serde_json::from_str(trimmed).map_err(|err| ProviderError::StreamCorrupted {
                 message: format!("invalid Gemini SSE JSON: {err}"),
             })?;
+
+        if let Some(err_obj) = val.get("error") {
+            let msg = err_obj["message"]
+                .as_str()
+                .map_or_else(|| err_obj.to_string(), str::to_owned);
+            let code = err_obj["code"].as_u64();
+            return Err(match code {
+                Some(401 | 403) => ProviderError::Authentication { message: msg },
+                Some(429) => ProviderError::RateLimited {
+                    retry_after: None,
+                    message: msg,
+                },
+                Some(500..=599) => ProviderError::Transient {
+                    status: u16::try_from(code.unwrap_or(500)).ok(),
+                    message: msg,
+                },
+                _ => ProviderError::InvalidRequest { message: msg },
+            });
+        }
 
         let mut events = Vec::new();
         if let Some(usage) = val.get("usageMetadata") {
@@ -628,5 +666,32 @@ mod tests {
                 stop_reason: StopReason::ToolUse
             }]
         );
+
+        // 内联 SSE 错误帧必须向上返回显式 ProviderError 而非静默忽略
+        let mut err_parser = GeminiSseParser::default();
+        let err = err_parser
+            .feed(r#"{"error":{"code":429,"message":"quota exceeded"}}"#)
+            .unwrap_err();
+        assert!(matches!(err, ProviderError::RateLimited { .. }));
+
+        // 无文本纯 signature 的 Thinking 块不得发出空 thought part，应直接挂载到随后的 functionCall 上
+        let sig_only_parts = encode_gemini_parts(
+            &[
+                ContentBlock::Thinking {
+                    text: String::new(),
+                    signature: Some("sig_fc_only".to_owned()),
+                    redacted: false,
+                },
+                ContentBlock::ToolUse {
+                    id: ToolCallId::new("c2").unwrap(),
+                    name: "read_file".to_owned(),
+                    input: json!({"path":"lib.rs"}),
+                },
+            ],
+            &std::collections::HashMap::new(),
+        );
+        assert_eq!(sig_only_parts.len(), 1);
+        assert_eq!(sig_only_parts[0]["thoughtSignature"], "sig_fc_only");
+        assert_eq!(sig_only_parts[0]["functionCall"]["name"], "read_file");
     }
 }

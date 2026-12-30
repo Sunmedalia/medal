@@ -9,14 +9,23 @@
 //!   并直接连向已验证的 `SocketAddr` 消除 TOCTOU 重绑定窗口。
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use ipnet::{Ipv4Net, Ipv6Net};
-use medal_core::SandboxError;
+use medal_core::{
+    CommandOutput, CommandSpec, ExecutionSandbox, PathAccess, ProcessIoOptions, SandboxError,
+};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
+
+/// 单条代理请求行或 HTTP 头行最大允许字节数（16 KiB，防止恶意长行 OOM）。
+const MAX_PROXY_LINE_BYTES: usize = 16 * 1024;
 
 /// 常见开发构建包仓库的默认安全域名白名单建议集合。
 pub const DEFAULT_DEV_ALLOWED_DOMAINS: &[&str] = &[
@@ -174,9 +183,14 @@ fn is_blocked_ipv4(v4: Ipv4Addr) -> bool {
 
 fn is_blocked_ipv6(v6: Ipv6Addr) -> bool {
     const BLOCKED_V6: &[([u16; 8], u8)] = &[
-        ([0xfc00, 0, 0, 0, 0, 0, 0, 0], 7),       // Unique Local (ULA)
-        ([0xfe80, 0, 0, 0, 0, 0, 0, 0], 10),      // Link-local
+        ([0x0000, 0, 0, 0, 0, 0, 0, 0], 96), // Deprecated IPv4-compatible (::/96)
         ([0x0064, 0xff9b, 0, 0, 0, 0, 0, 0], 96), // NAT64
+        ([0x0100, 0, 0, 0, 0, 0, 0, 0], 64), // Discard-Only (RFC 6666)
+        ([0x2001, 0x0000, 0, 0, 0, 0, 0, 0], 32), // Teredo tunneling
+        ([0x2001, 0x0db8, 0, 0, 0, 0, 0, 0], 32), // Documentation
+        ([0x2002, 0, 0, 0, 0, 0, 0, 0], 16), // 6to4 (embeds IPv4)
+        ([0xfc00, 0, 0, 0, 0, 0, 0, 0], 7),  // Unique Local (ULA)
+        ([0xfe80, 0, 0, 0, 0, 0, 0, 0], 10), // Link-local
     ];
     if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
         return true;
@@ -265,22 +279,159 @@ impl LocalDomainProxy {
     }
 }
 
+/// 包装任意底层 [`ExecutionSandbox`]，按需惰性启动 [`LocalDomainProxy`] 并向无外网子进程注入受控代理环境变量。
+///
+/// 结合 macOS Seatbelt 的“阻断外网 + 仅放行 Loopback”能力，沙箱子进程无法直连外网或内网元数据 IP，
+/// 只能经本机白名单代理访问 `allowed_domains` 中的域名。
+pub struct DomainProxySandbox {
+    inner: Arc<dyn ExecutionSandbox>,
+    policy: DomainAllowlistPolicy,
+    proxy: OnceCell<LocalDomainProxy>,
+}
+
+impl fmt::Debug for DomainProxySandbox {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DomainProxySandbox")
+            .field("policy", &self.policy)
+            .field("proxy_started", &self.proxy.initialized())
+            .finish_non_exhaustive()
+    }
+}
+
+impl DomainProxySandbox {
+    /// 用受控域名白名单代理包装指定底层沙箱。
+    pub fn new(inner: Arc<dyn ExecutionSandbox>, policy: DomainAllowlistPolicy) -> Self {
+        Self {
+            inner,
+            policy,
+            proxy: OnceCell::new(),
+        }
+    }
+
+    /// 返回当前生效的域名白名单策略。
+    pub const fn policy(&self) -> &DomainAllowlistPolicy {
+        &self.policy
+    }
+
+    async fn prepare_spec(&self, mut spec: CommandSpec) -> Result<CommandSpec, SandboxError> {
+        if !spec.allow_network && !self.policy.allowed_domains.is_empty() {
+            let proxy = self
+                .proxy
+                .get_or_try_init(|| LocalDomainProxy::start(self.policy.clone()))
+                .await?;
+            for (k, v) in proxy.env_vars() {
+                spec.env.insert(k, v);
+            }
+        }
+        Ok(spec)
+    }
+}
+
+#[async_trait]
+impl ExecutionSandbox for DomainProxySandbox {
+    fn validate_path(&self, path: &Path, access: PathAccess) -> Result<PathBuf, SandboxError> {
+        self.inner.validate_path(path, access)
+    }
+
+    async fn exec(
+        &self,
+        spec: CommandSpec,
+        cancel: CancellationToken,
+    ) -> Result<CommandOutput, SandboxError> {
+        let spec = self.prepare_spec(spec).await?;
+        self.inner.exec(spec, cancel).await
+    }
+
+    async fn exec_streaming(
+        &self,
+        spec: CommandSpec,
+        cancel: CancellationToken,
+        on_chunk: Arc<dyn Fn(bool, &str) + Send + Sync>,
+    ) -> Result<CommandOutput, SandboxError> {
+        let spec = self.prepare_spec(spec).await?;
+        self.inner.exec_streaming(spec, cancel, on_chunk).await
+    }
+
+    async fn exec_with_io(
+        &self,
+        spec: CommandSpec,
+        io: ProcessIoOptions,
+        cancel: CancellationToken,
+        on_chunk: Option<Arc<dyn Fn(bool, &str) + Send + Sync>>,
+    ) -> Result<CommandOutput, SandboxError> {
+        let spec = self.prepare_spec(spec).await?;
+        self.inner.exec_with_io(spec, io, cancel, on_chunk).await
+    }
+}
+
+enum LineReadOutcome {
+    Eof,
+    Line(String),
+    TooLong,
+}
+
+async fn read_line_limited(
+    reader: &mut BufReader<TcpStream>,
+    max_bytes: usize,
+) -> std::io::Result<LineReadOutcome> {
+    let mut out = Vec::new();
+    loop {
+        let buf = reader.fill_buf().await?;
+        if buf.is_empty() {
+            return if out.is_empty() {
+                Ok(LineReadOutcome::Eof)
+            } else {
+                Ok(LineReadOutcome::Line(
+                    String::from_utf8_lossy(&out).into_owned(),
+                ))
+            };
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if out.len().saturating_add(take) > max_bytes {
+                reader.consume(take);
+                return Ok(LineReadOutcome::TooLong);
+            }
+            out.extend_from_slice(&buf[..take]);
+            reader.consume(take);
+            return Ok(LineReadOutcome::Line(
+                String::from_utf8_lossy(&out).into_owned(),
+            ));
+        }
+        if out.len().saturating_add(buf.len()) > max_bytes {
+            let n = buf.len();
+            reader.consume(n);
+            return Ok(LineReadOutcome::TooLong);
+        }
+        out.extend_from_slice(buf);
+        let n = buf.len();
+        reader.consume(n);
+    }
+}
+
 async fn handle_proxy_client(
     stream: TcpStream,
     policy: Arc<DomainAllowlistPolicy>,
 ) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream);
-    let mut request_line = String::new();
-    let n = reader.read_line(&mut request_line).await?;
-    if n == 0 {
-        return Ok(());
-    }
+    let request_line = match read_line_limited(&mut reader, MAX_PROXY_LINE_BYTES).await? {
+        LineReadOutcome::Eof => return Ok(()),
+        LineReadOutcome::TooLong => {
+            return send_error_response(reader.get_mut(), 431, "Request line too long").await;
+        }
+        LineReadOutcome::Line(line) => line,
+    };
 
     let mut header_lines = Vec::new();
     loop {
-        let mut line = String::new();
-        let read = reader.read_line(&mut line).await?;
-        if read == 0 || line == "\r\n" || line == "\n" {
+        let line = match read_line_limited(&mut reader, MAX_PROXY_LINE_BYTES).await? {
+            LineReadOutcome::Eof => break,
+            LineReadOutcome::TooLong => {
+                return send_error_response(reader.get_mut(), 431, "Request header too long").await;
+            }
+            LineReadOutcome::Line(l) => l,
+        };
+        if line == "\r\n" || line == "\n" {
             break;
         }
         if header_lines.len() >= 128 {
@@ -298,77 +449,134 @@ async fn handle_proxy_client(
     let version = parts[2];
 
     if method.eq_ignore_ascii_case("CONNECT") {
-        let Some((host, port)) = parse_authority(target, 443) else {
-            return send_error_response(reader.get_mut(), 400, "Invalid CONNECT authority").await;
-        };
-        let upstream_addr = match validate_and_resolve(&policy, &host, port).await {
-            Ok(addr) => addr,
-            Err(reason) => return send_error_response(reader.get_mut(), 403, &reason).await,
-        };
-        let mut upstream = match TcpStream::connect(upstream_addr).await {
-            Ok(s) => s,
-            Err(err) => {
-                return send_error_response(
-                    reader.get_mut(),
-                    502,
-                    &format!("Upstream connect failed: {err}"),
-                )
-                .await;
-            }
-        };
-        let mut client = reader.into_inner();
-        client
-            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            .await?;
-        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
-        Ok(())
+        handle_connect_tunnel(reader, target, &policy).await
     } else {
-        let Some((host, port, origin_path)) = parse_http_proxy_target(target) else {
-            return send_error_response(reader.get_mut(), 400, "Invalid HTTP proxy target URL")
-                .await;
-        };
-        let upstream_addr = match validate_and_resolve(&policy, &host, port).await {
-            Ok(addr) => addr,
-            Err(reason) => return send_error_response(reader.get_mut(), 403, &reason).await,
-        };
-        let mut upstream = match TcpStream::connect(upstream_addr).await {
-            Ok(s) => s,
-            Err(err) => {
+        handle_http_forward(reader, method, target, version, header_lines, &policy).await
+    }
+}
+
+async fn handle_connect_tunnel(
+    mut reader: BufReader<TcpStream>,
+    target: &str,
+    policy: &DomainAllowlistPolicy,
+) -> std::io::Result<()> {
+    let Some((host, port)) = parse_authority(target, 443) else {
+        return send_error_response(reader.get_mut(), 400, "Invalid CONNECT authority").await;
+    };
+    let upstream_addrs = match validate_and_resolve(policy, &host, port).await {
+        Ok(addrs) => addrs,
+        Err(reason) => return send_error_response(reader.get_mut(), 403, &reason).await,
+    };
+    let mut upstream = match connect_validated_addrs(&upstream_addrs).await {
+        Ok(s) => s,
+        Err(err) => {
+            return send_error_response(
+                reader.get_mut(),
+                502,
+                &format!("Upstream connect failed: {err}"),
+            )
+            .await;
+        }
+    };
+    let leftover = reader.buffer().to_vec();
+    let mut client = reader.into_inner();
+    client
+        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        .await?;
+    if !leftover.is_empty() {
+        upstream.write_all(&leftover).await?;
+    }
+    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    Ok(())
+}
+
+async fn handle_http_forward(
+    mut reader: BufReader<TcpStream>,
+    method: &str,
+    target: &str,
+    version: &str,
+    header_lines: Vec<String>,
+    policy: &DomainAllowlistPolicy,
+) -> std::io::Result<()> {
+    let Some((host, port, origin_path)) = parse_http_proxy_target(target) else {
+        return send_error_response(reader.get_mut(), 400, "Invalid HTTP proxy target URL").await;
+    };
+    // 防 Domain Fronting：若显式传入 Host 头，必须与已校验的目标域名一致
+    let norm_target_host = normalize_hostname(&host).unwrap_or_default();
+    for line in &header_lines {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("host")
+        {
+            let header_host = parse_authority(v.trim(), port)
+                .and_then(|(h, _)| normalize_hostname(&h))
+                .unwrap_or_default();
+            if header_host != norm_target_host {
                 return send_error_response(
                     reader.get_mut(),
-                    502,
-                    &format!("Upstream connect failed: {err}"),
+                    400,
+                    "Host header does not match proxy target URL",
                 )
                 .await;
             }
-        };
-
-        let mut head = format!("{method} {origin_path} {version}\r\n");
-        for line in header_lines {
-            let lower = line.to_ascii_lowercase();
-            if lower.starts_with("proxy-connection:") || lower.starts_with("proxy-authorization:") {
-                continue;
-            }
-            head.push_str(&line);
         }
-        head.push_str("\r\n");
-        upstream.write_all(head.as_bytes()).await?;
-        let mut client = reader.into_inner();
-        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
-        Ok(())
     }
+    let upstream_addrs = match validate_and_resolve(policy, &host, port).await {
+        Ok(addrs) => addrs,
+        Err(reason) => return send_error_response(reader.get_mut(), 403, &reason).await,
+    };
+    let mut upstream = match connect_validated_addrs(&upstream_addrs).await {
+        Ok(s) => s,
+        Err(err) => {
+            return send_error_response(
+                reader.get_mut(),
+                502,
+                &format!("Upstream connect failed: {err}"),
+            )
+            .await;
+        }
+    };
+
+    let host_header = if port == 80 {
+        norm_target_host
+    } else {
+        format!("{norm_target_host}:{port}")
+    };
+    let mut head =
+        format!("{method} {origin_path} {version}\r\nHost: {host_header}\r\nConnection: close\r\n");
+    for line in header_lines {
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("host:")
+            || lower.starts_with("connection:")
+            || lower.starts_with("keep-alive:")
+            || lower.starts_with("proxy-connection:")
+            || lower.starts_with("proxy-authorization:")
+        {
+            continue;
+        }
+        head.push_str(&line);
+    }
+    head.push_str("\r\n");
+    // 关键修复：把 BufReader 预读缓冲中残留的请求体字节与转发请求头合并一次写出，防止 POST/PUT 正文丢失或拆包
+    let leftover = reader.buffer();
+    let mut initial = Vec::with_capacity(head.len() + leftover.len());
+    initial.extend_from_slice(head.as_bytes());
+    initial.extend_from_slice(leftover);
+    upstream.write_all(&initial).await?;
+    let mut client = reader.into_inner();
+    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    Ok(())
 }
 
 async fn validate_and_resolve(
     policy: &DomainAllowlistPolicy,
     host: &str,
     port: u16,
-) -> Result<SocketAddr, String> {
+) -> Result<Vec<SocketAddr>, String> {
     policy.check_host_port(host, port)?;
     let addrs = tokio::net::lookup_host((host, port))
         .await
         .map_err(|err| format!("DNS resolution failed for '{host}': {err}"))?;
-    let mut selected: Option<SocketAddr> = None;
+    let mut validated = Vec::new();
     for addr in addrs {
         if policy.block_private_ips && is_blocked_ip(addr.ip()) {
             return Err(format!(
@@ -376,11 +584,30 @@ async fn validate_and_resolve(
                 addr.ip()
             ));
         }
-        if selected.is_none() {
-            selected = Some(addr);
+        validated.push(addr);
+    }
+    if validated.is_empty() {
+        Err(format!("no IP addresses resolved for '{host}'"))
+    } else {
+        Ok(validated)
+    }
+}
+
+/// 依次尝试已通过 SSRF 校验的候选地址（支持双栈 IPv6/IPv4 容错回退，绝不重新解析 DNS）。
+async fn connect_validated_addrs(addrs: &[SocketAddr]) -> std::io::Result<TcpStream> {
+    let mut last_err = None;
+    for &addr in addrs {
+        match TcpStream::connect(addr).await {
+            Ok(stream) => return Ok(stream),
+            Err(err) => last_err = Some(err),
         }
     }
-    selected.ok_or_else(|| format!("no IP addresses resolved for '{host}'"))
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            "no validated upstream address available",
+        )
+    }))
 }
 
 fn parse_authority(authority: &str, default_port: u16) -> Option<(String, u16)> {
@@ -469,10 +696,151 @@ mod tests {
         assert!(is_blocked_ip("::ffff:169.254.169.254".parse().unwrap()));
         assert!(is_blocked_ip("fe80::1".parse().unwrap()));
         assert!(is_blocked_ip("fd12:3456::1".parse().unwrap()));
+        assert!(is_blocked_ip("::127.0.0.1".parse().unwrap()));
+        assert!(is_blocked_ip("2002:a9fe:a9fe::1".parse().unwrap()));
 
         // 公网 IP 放行
         assert!(!is_blocked_ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
         assert!(!is_blocked_ip(IpAddr::V4(Ipv4Addr::new(140, 82, 114, 4))));
         assert!(!is_blocked_ip("2606:4700:4700::1111".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn local_domain_proxy_enforces_allowlist_ssrf_host_match_and_preserves_post_body() {
+        use tokio::io::AsyncReadExt;
+
+        // 1. 端到端测试：拒绝非白名单域名、169.254.169.254、Host 伪造与超长请求行
+        let strict_proxy = LocalDomainProxy::start(DomainAllowlistPolicy::from_domains(vec![
+            "crates.io".to_owned(),
+            "localhost".to_owned(),
+        ]))
+        .await
+        .unwrap();
+        let addr = strict_proxy.local_addr();
+
+        let send_raw = |payload: Vec<u8>| async move {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(&payload).await.unwrap();
+            let mut buf = Vec::new();
+            s.read_to_end(&mut buf).await.unwrap();
+            String::from_utf8_lossy(&buf).into_owned()
+        };
+
+        let resp_blocked = send_raw(
+            b"CONNECT evil.example.com:443 HTTP/1.1\r\nHost: evil.example.com:443\r\n\r\n".to_vec(),
+        )
+        .await;
+        assert!(resp_blocked.starts_with("HTTP/1.1 403"), "{resp_blocked}");
+
+        let resp_meta = send_raw(b"GET http://169.254.169.254/latest/meta-data/ HTTP/1.1\r\nHost: 169.254.169.254\r\n\r\n".to_vec()).await;
+        assert!(resp_meta.starts_with("HTTP/1.1 403"), "{resp_meta}");
+
+        // localhost 解析到 127.0.0.1，在 block_private_ips=true 时即便在域名白名单里也必须被解析后 SSRF 防线拦截
+        let resp_ssrf = send_raw(
+            b"GET http://localhost:80/secret HTTP/1.1\r\nHost: localhost\r\n\r\n".to_vec(),
+        )
+        .await;
+        assert!(resp_ssrf.starts_with("HTTP/1.1 403"), "{resp_ssrf}");
+
+        // Domain fronting: URL 为 crates.io 但 Host 头伪造为 attacker.com
+        let resp_front =
+            send_raw(b"GET http://crates.io/api HTTP/1.1\r\nHost: attacker.com\r\n\r\n".to_vec())
+                .await;
+        assert!(resp_front.starts_with("HTTP/1.1 400"), "{resp_front}");
+
+        // 超长请求行（> 16 KiB）必须返回 431 防止 OOM
+        let mut huge = b"GET http://crates.io/".to_vec();
+        huge.extend(std::iter::repeat_n(b'a', MAX_PROXY_LINE_BYTES + 64));
+        huge.extend_from_slice(b" HTTP/1.1\r\n\r\n");
+        let resp_431 = send_raw(huge).await;
+        assert!(resp_431.starts_with("HTTP/1.1 431"), "{resp_431}");
+    }
+
+    #[tokio::test]
+    async fn local_domain_proxy_preserves_post_body_and_injects_sandbox_env() {
+        use tokio::io::AsyncReadExt;
+
+        // 1. 验证 HTTP POST 请求体在单包发送（被 BufReader 预读）时不会丢失
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_port = upstream.local_addr().unwrap().port();
+        let up_task = tokio::spawn(async move {
+            let (mut s, _) = upstream.accept().await.unwrap();
+            let mut received = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !received.windows(18).any(|w| w == b"payload=hello-body") {
+                let n = s.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                received.extend_from_slice(&buf[..n]);
+            }
+            let req = String::from_utf8_lossy(&received).into_owned();
+            assert!(req.contains("POST /submit HTTP/1.1"), "{req}");
+            assert!(req.contains("payload=hello-body"), "POST body lost: {req}");
+            let body = "accepted";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            s.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let post_proxy = LocalDomainProxy::start(DomainAllowlistPolicy {
+            allowed_domains: vec!["localhost".to_owned()],
+            allowed_ports: vec![up_port],
+            block_private_ips: false,
+        })
+        .await
+        .unwrap();
+        let mut s = TcpStream::connect(post_proxy.local_addr()).await.unwrap();
+        let post_req = format!(
+            "POST http://localhost:{up_port}/submit HTTP/1.1\r\nHost: localhost:{up_port}\r\nContent-Length: 18\r\n\r\npayload=hello-body"
+        );
+        s.write_all(post_req.as_bytes()).await.unwrap();
+        let mut resp_buf = Vec::new();
+        s.read_to_end(&mut resp_buf).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp_buf);
+        assert!(
+            resp_str.contains("200 OK") && resp_str.contains("accepted"),
+            "{resp_str}"
+        );
+        up_task.await.unwrap();
+
+        // 3. 验证 DomainProxySandbox 自动向子进程注入 HTTP_PROXY / HTTPS_PROXY
+        let ws = tempfile::tempdir().unwrap();
+        let inner: Arc<dyn ExecutionSandbox> =
+            Arc::new(crate::NoopSandbox::new(ws.path()).unwrap());
+        let wrapped = DomainProxySandbox::new(
+            inner,
+            DomainAllowlistPolicy::from_domains(vec!["crates.io".to_owned()]),
+        );
+        let out = wrapped
+            .exec(
+                CommandSpec {
+                    program: "/bin/sh".to_owned(),
+                    args: vec![
+                        "-c".to_owned(),
+                        "printf '%s|%s' \"$HTTP_PROXY\" \"$HTTPS_PROXY\"".to_owned(),
+                    ],
+                    cwd: ws.path().to_path_buf(),
+                    env: BTreeMap::new(),
+                    timeout: std::time::Duration::from_secs(5),
+                    allow_network: false,
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.exit_code, Some(0));
+        assert!(
+            out.stdout.starts_with("http://127.0.0.1:"),
+            "{:?}",
+            out.stdout
+        );
+        assert!(
+            out.stdout.contains("|http://127.0.0.1:"),
+            "{:?}",
+            out.stdout
+        );
     }
 }

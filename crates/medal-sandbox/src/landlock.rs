@@ -16,13 +16,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use medal_core::{CommandOutput, CommandSpec, ExecutionSandbox, PathAccess, SandboxError};
+use medal_core::{
+    CommandOutput, CommandSpec, ExecutionSandbox, PathAccess, ProcessIoOptions, SandboxError,
+};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use crate::env::{SandboxEnvPolicy, apply_env_policy_for_network, default_denied_read_paths};
 use crate::path_guard::WorkspacePathGuard;
-use crate::process::{run_command, run_command_streaming};
+use crate::process::{
+    run_command, run_command_streaming, run_command_with_io, wrap_command_in_pty,
+};
 
 /// 可选外部 Landlock + Seccomp 辅助执行器路径环境变量。
 pub const LANDLOCK_HELPER_ENV: &str = "MEDAL_LANDLOCK_HELPER";
@@ -200,12 +204,36 @@ impl LandlockSandbox {
         map
     }
 
+    /// 将策略描述序列化为紧凑 JSON 字符串（供外部 `MEDAL_LANDLOCK_HELPER` 消费）。
+    pub fn policy_descriptor_json(&self, allow_network: bool) -> String {
+        let desc = self.build_policy_descriptor(allow_network);
+        let mut out = String::from("{");
+        for (i, (k, vals)) in desc.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            push_json_string(&mut out, k);
+            out.push_str(":[");
+            for (j, v) in vals.iter().enumerate() {
+                if j > 0 {
+                    out.push(',');
+                }
+                push_json_string(&mut out, v);
+            }
+            out.push(']');
+        }
+        out.push('}');
+        out
+    }
+
     fn build_command(&self, spec: &CommandSpec) -> Result<Command, SandboxError> {
         let safe_cwd = self.guard.validate(&spec.cwd, PathAccess::Read)?;
         let mut cmd = if let Some(helper) = &self.config.helper_binary {
             let mut c = Command::new(helper);
             c.arg("--workspace")
                 .arg(self.guard.canonical_root())
+                .arg("--policy-json")
+                .arg(self.policy_descriptor_json(spec.allow_network))
                 .arg("--");
             c.arg(&spec.program).args(&spec.args);
             c
@@ -236,7 +264,23 @@ impl LandlockSandbox {
 #[async_trait]
 impl ExecutionSandbox for LandlockSandbox {
     fn validate_path(&self, path: &Path, access: PathAccess) -> Result<PathBuf, SandboxError> {
-        self.guard.validate(path, access)
+        let resolved = self.guard.validate(path, access)?;
+        if access == PathAccess::Write {
+            for rel in &self.config.protected_read_only_subpaths {
+                let protected = if rel.is_absolute() {
+                    rel.clone()
+                } else {
+                    self.guard.canonical_root().join(rel)
+                };
+                if resolved == protected || resolved.starts_with(&protected) {
+                    return Err(SandboxError::PathOutsideWorkspace {
+                        path: path.to_path_buf(),
+                        workspace_root: self.guard.canonical_root().to_path_buf(),
+                    });
+                }
+            }
+        }
+        Ok(resolved)
     }
 
     async fn exec(
@@ -257,6 +301,42 @@ impl ExecutionSandbox for LandlockSandbox {
         let cmd = self.build_command(&spec)?;
         run_command_streaming(cmd, spec.timeout, cancel, Some(on_chunk)).await
     }
+
+    async fn exec_with_io(
+        &self,
+        mut spec: CommandSpec,
+        io: ProcessIoOptions,
+        cancel: CancellationToken,
+        on_chunk: Option<Arc<dyn Fn(bool, &str) + Send + Sync>>,
+    ) -> Result<CommandOutput, SandboxError> {
+        if io.use_pty
+            && let Some((pty_prog, pty_args)) = wrap_command_in_pty(&spec.program, &spec.args)
+        {
+            spec.program = pty_prog;
+            spec.args = pty_args;
+        }
+        let cmd = self.build_command(&spec)?;
+        run_command_with_io(cmd, io, spec.timeout, cancel, on_chunk).await
+    }
+}
+
+fn push_json_string(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
 }
 
 #[cfg(test)]
@@ -283,22 +363,37 @@ mod tests {
     #[tokio::test]
     async fn landlock_sandbox_enforces_path_guard_and_executes_safely() {
         let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join(".git")).unwrap();
         let sb = LandlockSandbox::new(ws.path(), LandlockConfig::default()).unwrap();
         assert!(
             sb.validate_path(Path::new("../escape.txt"), PathAccess::Read)
                 .is_err()
         );
+        assert!(
+            sb.validate_path(Path::new(".git/config"), PathAccess::Read)
+                .is_ok()
+        );
+        assert!(
+            sb.validate_path(Path::new(".git/config"), PathAccess::Write)
+                .is_err()
+        );
+        assert!(sb.policy_descriptor_json(false).contains("\"ptrace\""));
         let out = sb
-            .exec(
+            .exec_with_io(
                 CommandSpec {
-                    program: "sh".to_owned(),
-                    args: vec!["-c".to_owned(), "printf landlock_ok".to_owned()],
+                    program: "cat".to_owned(),
+                    args: Vec::new(),
                     cwd: PathBuf::from("."),
                     env: BTreeMap::new(),
                     timeout: Duration::from_secs(5),
                     allow_network: false,
                 },
+                ProcessIoOptions {
+                    stdin: Some(b"landlock_ok".to_vec()),
+                    use_pty: false,
+                },
                 CancellationToken::new(),
+                None,
             )
             .await
             .unwrap();

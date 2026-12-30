@@ -914,7 +914,7 @@ fn has_anthropic_default_credential(
 ) -> bool {
     if auth
         .get("anthropic")
-        .is_some_and(|c| !c.key().trim().is_empty())
+        .is_some_and(crate::auth::StoredCredential::has_secret)
     {
         return true;
     }
@@ -934,6 +934,8 @@ fn default_model_for_provider(
         "anthropic" => return Some("claude-sonnet-5-6".to_owned()),
         "openai" => return Some("gpt-6.3-astra".to_owned()),
         "deepseek" => return Some("deepseek-flash".to_owned()),
+        "google" | "gemini" => return Some("gemini-2.5-pro".to_owned()),
+        "ollama" => return Some("qwen3:32b".to_owned()),
         _ => {}
     }
     proj.models
@@ -957,14 +959,16 @@ fn pick_configured_auth_default(
     glob: &FileConfig,
 ) -> Option<(String, String)> {
     for core in ["openai", "deepseek"] {
-        if auth.get(core).is_some_and(|c| !c.key().trim().is_empty())
+        if auth
+            .get(core)
+            .is_some_and(crate::auth::StoredCredential::has_secret)
             && let Some(model) = default_model_for_provider(core, catalog, proj, glob)
         {
             return Some((core.to_owned(), model));
         }
     }
     for (pid, cred) in &auth.providers {
-        let key_empty = cred.key().trim().is_empty();
+        let key_empty = !cred.has_secret();
         if key_empty
             && (cred.base_url().is_none()
                 || pid == "anthropic"
@@ -1371,9 +1375,66 @@ fn infer_provider_from_model(model_id: &str) -> String {
         "openai".to_owned()
     } else if lower.contains("deepseek") {
         "deepseek".to_owned()
+    } else if lower.starts_with("gemini") {
+        "google".to_owned()
     } else {
         "openai-compatible".to_owned()
     }
+}
+
+fn resolve_auth_file_credential(
+    auth: &AuthStore,
+    norm_provider: &str,
+    endpoint: Option<&str>,
+    catalog_default_base: Option<&str>,
+    protocol: WireProtocol,
+) -> Option<(Option<String>, ApiKeySource)> {
+    let cred = auth.get(norm_provider)?;
+    let endpoint_allowed = match cred.base_url() {
+        Some(saved_url) => endpoint == Some(saved_url.trim_end_matches('/')),
+        None => match norm_provider {
+            "openai" | "anthropic" | "deepseek" | "google" | "gemini" => {
+                provider_endpoint_matches_official(norm_provider, endpoint)
+            }
+            _ => {
+                let default_trimmed = catalog_default_base.map(|url| url.trim_end_matches('/'));
+                endpoint.is_none() || endpoint == default_trimmed
+            }
+        },
+    };
+    if !endpoint_allowed {
+        return None;
+    }
+    let resolved_secret = cred
+        .resolve_secret()
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    if let Some(secret) = resolved_secret {
+        let masked = match cred {
+            crate::auth::StoredCredential::Keychain { .. } => cred.display_mask(),
+            crate::auth::StoredCredential::ApiKey { .. } => mask_api_key(&secret),
+        };
+        return Some((
+            Some(secret),
+            ApiKeySource::AuthFile {
+                provider_id: norm_provider.to_owned(),
+                masked,
+            },
+        ));
+    }
+    // 已明确保存无密钥的网关，不应再附加通用环境变量中的密钥。
+    if !cred.has_secret() && cred.base_url().is_some() {
+        return Some((
+            None,
+            if protocol == WireProtocol::AnthropicMessages {
+                ApiKeySource::Missing
+            } else {
+                ApiKeySource::KeylessLocalGateway
+            },
+        ));
+    }
+    None
 }
 
 pub(crate) fn resolve_api_key_with_source(
@@ -1401,66 +1462,63 @@ pub(crate) fn resolve_api_key_with_source(
         .map(|url| url.trim_end_matches('/'));
     let norm_provider = normalize_provider_id(&entry.provider_id);
 
-    // 1. 优先读取 ~/.medal/auth.json（方便在 TUI 中直接覆盖过期环境变量），并严格做端点隔离。
-    if let Some(cred) = auth.get(&norm_provider) {
-        let key_trimmed = cred.key().trim();
-        let endpoint_allowed = match cred.base_url() {
-            Some(saved_url) => endpoint == Some(saved_url.trim_end_matches('/')),
-            None => match norm_provider.as_str() {
-                "openai" | "anthropic" | "deepseek" => {
-                    provider_endpoint_matches_official(&norm_provider, endpoint)
-                }
-                _ => {
-                    let default_trimmed = catalog_default_base.map(|url| url.trim_end_matches('/'));
-                    endpoint.is_none() || endpoint == default_trimmed
-                }
-            },
-        };
-        // 已明确保存无密钥的网关，不应再附加通用环境变量中的密钥。
-        if endpoint_allowed && key_trimmed.is_empty() && cred.base_url().is_some() {
-            return (
-                None,
-                if entry.protocol == WireProtocol::AnthropicMessages {
-                    ApiKeySource::Missing
-                } else {
-                    ApiKeySource::KeylessLocalGateway
-                },
-            );
-        }
-        if endpoint_allowed && !key_trimmed.is_empty() {
-            return (
-                Some(key_trimmed.to_owned()),
-                ApiKeySource::AuthFile {
-                    provider_id: norm_provider,
-                    masked: mask_api_key(key_trimmed),
-                },
-            );
-        }
+    // 1. 优先读取 ~/.medal/auth.json（含系统 Keychain 引用，方便在 TUI 中直接覆盖过期环境变量），并严格做端点隔离。
+    if let Some(found) = resolve_auth_file_credential(
+        auth,
+        &norm_provider,
+        endpoint,
+        catalog_default_base,
+        entry.protocol,
+    ) {
+        return found;
     }
 
-    // 2. 官方密钥只用于对应提供商的官方地址，防止凭据泄露给第三方网关。
-    let official_var = match norm_provider.as_str() {
+    // 2. 云厂商原生异步凭据（AWS Bedrock SigV4 / Google Vertex ADC / 本地 Ollama）优先识别。
+    if entry.protocol == WireProtocol::OllamaNative {
+        return (None, ApiKeySource::KeylessLocalGateway);
+    }
+    if entry.protocol == WireProtocol::AwsBedrock {
+        let has_secret = env_lookup("AWS_SECRET_ACCESS_KEY").is_some_and(|v| !v.trim().is_empty());
+        if has_secret && let Some(found) = lookup("AWS_ACCESS_KEY_ID") {
+            return found;
+        }
+    }
+    if entry.protocol == WireProtocol::GoogleVertex
+        && let Some(found) =
+            lookup("GOOGLE_OAUTH_ACCESS_TOKEN").or_else(|| lookup("VERTEX_ACCESS_TOKEN"))
+    {
+        return found;
+    }
+
+    // 3. 官方密钥只用于对应提供商的官方地址，防止凭据泄露给第三方网关。
+    let official_vars: Vec<String> = match norm_provider.as_str() {
         "openai" if provider_endpoint_matches_official("openai", endpoint) => {
-            Some("OPENAI_API_KEY".to_owned())
+            vec!["OPENAI_API_KEY".to_owned()]
         }
         "anthropic" if provider_endpoint_matches_official("anthropic", endpoint) => {
-            Some("ANTHROPIC_API_KEY".to_owned())
+            vec!["ANTHROPIC_API_KEY".to_owned()]
         }
         "deepseek" if provider_endpoint_matches_official("deepseek", endpoint) => {
-            Some("DEEPSEEK_API_KEY".to_owned())
+            vec!["DEEPSEEK_API_KEY".to_owned()]
         }
-        "openai" | "anthropic" | "deepseek" => None,
+        "google" | "gemini" if provider_endpoint_matches_official(&norm_provider, endpoint) => {
+            vec!["GEMINI_API_KEY".to_owned(), "GOOGLE_API_KEY".to_owned()]
+        }
+        "openai" | "anthropic" | "deepseek" | "google" | "gemini" => Vec::new(),
         _ => {
             let name = crate::auth::env_var_for_provider(&norm_provider);
             let original = catalog_default_base.map(|url| url.trim_end_matches('/'));
-            (endpoint.is_some() && endpoint == original && entry.env_vars.contains(&name))
-                .then_some(name)
+            if endpoint.is_some() && endpoint == original && entry.env_vars.contains(&name) {
+                vec![name]
+            } else {
+                Vec::new()
+            }
         }
     };
-    // 3. 通用回退环境变量。
-    if let Some(found) = official_var
-        .as_deref()
-        .and_then(lookup)
+    // 4. 通用回退环境变量。
+    if let Some(found) = official_vars
+        .iter()
+        .find_map(|name| lookup(name))
         .or_else(|| lookup("MEDAL_API_KEY"))
     {
         return found;
@@ -2099,5 +2157,81 @@ mod tests {
             crate::wiring::build_provider(&resolved_official).is_err(),
             "official endpoint without API key must fail to build provider"
         );
+    }
+
+    #[test]
+    fn resolves_native_gemini_ollama_and_bedrock_credentials() {
+        let catalog = ModelCatalog::builtin();
+
+        // 1. Gemini 模型自动推断 google 提供商与 GEMINI_API_KEY
+        let cli_gem = Cli::parse_from(["medal", "--model", "gemini-2.5-pro"]);
+        let resolved_gem = resolve_config_with_auth(
+            &cli_gem,
+            None,
+            None,
+            &catalog,
+            false,
+            &AuthStore::default(),
+            |name| (name == "GEMINI_API_KEY").then(|| "AIza-test-gemini-key-12345".to_owned()),
+        )
+        .unwrap();
+        assert_eq!(
+            resolved_gem.catalog_entry.protocol,
+            WireProtocol::GoogleGemini
+        );
+        assert!(matches!(
+            resolved_gem.api_key_source,
+            ApiKeySource::EnvVar { ref var_name, .. } if var_name == "GEMINI_API_KEY"
+        ));
+
+        // 2. 原生 Ollama 默认无需 API Key 即可构建
+        let cli_ollama = Cli::parse_from(["medal", "--provider", "ollama", "--model", "qwen3:32b"]);
+        let resolved_ollama = resolve_config_with_auth(
+            &cli_ollama,
+            None,
+            None,
+            &catalog,
+            false,
+            &AuthStore::default(),
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(
+            resolved_ollama.catalog_entry.protocol,
+            WireProtocol::OllamaNative
+        );
+        assert_eq!(
+            resolved_ollama.api_key_source,
+            ApiKeySource::KeylessLocalGateway
+        );
+        assert!(crate::wiring::build_provider(&resolved_ollama).is_ok());
+
+        // 3. AWS Bedrock 识别 AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY
+        let cli_br = Cli::parse_from([
+            "medal",
+            "--provider",
+            "bedrock",
+            "--model",
+            "anthropic.claude-3-7-sonnet-20250219-v1:0",
+        ]);
+        let resolved_br = resolve_config_with_auth(
+            &cli_br,
+            None,
+            None,
+            &catalog,
+            false,
+            &AuthStore::default(),
+            |name| match name {
+                "AWS_ACCESS_KEY_ID" => Some("AKIAIOSFODNN7EXAMPLE".to_owned()),
+                "AWS_SECRET_ACCESS_KEY" => Some("wJalrXUtnFEMI/K7MDENG/bPxRfiCY".to_owned()),
+                _ => None,
+            },
+        )
+        .unwrap();
+        assert_eq!(resolved_br.catalog_entry.protocol, WireProtocol::AwsBedrock);
+        assert!(matches!(
+            resolved_br.api_key_source,
+            ApiKeySource::EnvVar { ref var_name, .. } if var_name == "AWS_ACCESS_KEY_ID"
+        ));
     }
 }

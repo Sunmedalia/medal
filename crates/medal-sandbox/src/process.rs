@@ -65,12 +65,15 @@ pub async fn run_command_with_io(
         message: format!("failed to spawn subprocess: {err}"),
     })?;
 
-    if let (Some(payload), Some(mut child_stdin)) = (io.stdin, child.stdin.take()) {
-        tokio::spawn(async move {
+    let stdin_task = if let (Some(payload), Some(mut child_stdin)) = (io.stdin, child.stdin.take())
+    {
+        Some(tokio::spawn(async move {
             let _ = child_stdin.write_all(&payload).await;
             let _ = child_stdin.shutdown().await;
-        });
-    }
+        }))
+    } else {
+        None
+    };
 
     let is_streaming = on_chunk.is_some();
     let stdout_task = spawn_pipe_reader(child.stdout.take(), false, on_chunk.clone());
@@ -78,6 +81,9 @@ pub async fn run_command_with_io(
 
     tokio::select! {
         () = cancel.cancelled() => {
+            if let Some(task) = stdin_task {
+                task.abort();
+            }
             terminate_child_tree(&mut child).await;
             if is_streaming {
                 // 流式后台任务在 SIGTERM 退出前可能刷出最后一批日志，短暂排空后回传
@@ -90,6 +96,9 @@ pub async fn run_command_with_io(
             Err(SandboxError::Cancelled)
         }
         () = tokio::time::sleep(timeout) => {
+            if let Some(task) = stdin_task {
+                task.abort();
+            }
             terminate_child_tree(&mut child).await;
             let stdout = collect_reader_bounded(stdout_task).await;
             let stderr = collect_reader_bounded(stderr_task).await;
@@ -101,6 +110,9 @@ pub async fn run_command_with_io(
             })
         }
         wait_res = child.wait() => {
+            if let Some(task) = stdin_task {
+                task.abort();
+            }
             let status = wait_res.map_err(|err| SandboxError::ExecutionFailed {
                 message: format!("failed waiting for subprocess: {err}"),
             })?;
@@ -368,5 +380,43 @@ mod tests {
             "expected captured output before timeout, got: {:?}",
             out.stdout
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_command_with_io_pipes_stdin_and_supports_pty_wrapping() {
+        let cmd = Command::new("/bin/cat");
+        let out = run_command_with_io(
+            cmd,
+            ProcessIoOptions {
+                stdin: Some(b"hello-via-stdin\n".to_vec()),
+                use_pty: false,
+            },
+            Duration::from_secs(5),
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.exit_code, Some(0));
+        assert_eq!(out.stdout, "hello-via-stdin\n");
+
+        if let Some((prog, args)) =
+            wrap_command_in_pty("/bin/sh", &["-c".to_owned(), "printf pty_ok".to_owned()])
+        {
+            let mut pty_cmd = Command::new(prog);
+            pty_cmd.args(args);
+            let pty_out = run_command_with_io(
+                pty_cmd,
+                ProcessIoOptions::default(),
+                Duration::from_secs(5),
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(pty_out.exit_code, Some(0));
+            assert!(pty_out.stdout.contains("pty_ok"), "{:?}", pty_out.stdout);
+        }
     }
 }

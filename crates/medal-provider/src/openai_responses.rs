@@ -961,6 +961,51 @@ mod tests {
         assert_eq!(parsed_args["_invalid_input"], "{broken");
     }
 
+    #[test]
+    fn encodes_multimodal_input_images_files_and_tool_outputs() {
+        let call_id = ToolCallId::new("call_resp_mm").unwrap();
+        let req = ModelRequest {
+            model: "gpt-6.3-astra".to_owned(),
+            system_prompt: String::new(),
+            messages: vec![
+                Message::new(
+                    Role::User,
+                    vec![
+                        ContentBlock::text("Inspect"),
+                        ContentBlock::image_base64("image/png", "iVBORw0KGgo="),
+                        ContentBlock::document_base64(
+                            "application/pdf",
+                            "JVBERi0=",
+                            Some("doc.pdf".to_owned()),
+                            None,
+                        ),
+                    ],
+                ),
+                Message::tool_results(vec![ContentBlock::ToolResult {
+                    tool_use_id: call_id,
+                    content: vec![
+                        medal_protocol::ToolOutputBlock::text("chart.png"),
+                        medal_protocol::ToolOutputBlock::image_base64("image/png", "AAAA", None),
+                    ],
+                    is_error: false,
+                }]),
+            ],
+            tools: Vec::new(),
+            max_tokens: 512,
+            temperature: None,
+            thinking: ThinkingConfig::disabled(),
+            enable_prompt_cache: false,
+            cache_ttl: CacheTtl::Standard,
+            cache_key: None,
+        };
+
+        let body = build_request_body(&req, &OpenAiResponsesConfig::new("sk-test"));
+        assert_eq!(body["input"][0]["content"][1]["type"], "input_image");
+        assert_eq!(body["input"][0]["content"][2]["type"], "input_file");
+        assert_eq!(body["input"][1]["type"], "function_call_output");
+        assert_eq!(body["input"][1]["output"][1]["type"], "input_image");
+    }
+
     struct StubSpecTool;
 
     #[async_trait]

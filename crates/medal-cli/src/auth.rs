@@ -63,7 +63,7 @@ impl AuthStore {
             return Ok(new_key.to_owned());
         }
         if let Some(existing) = self.get(provider_id) {
-            if !existing.key().trim().is_empty()
+            if existing.has_secret()
                 && existing.base_url().map(normalize) != base_url.map(normalize)
             {
                 return Err(CliError::Config(
@@ -71,7 +71,7 @@ impl AuthStore {
                         .into(),
                 ));
             }
-            return Ok(existing.key().to_owned());
+            return existing.resolve_secret();
         }
         if is_custom && base_url.is_some() {
             return Ok(String::new());
@@ -130,6 +130,24 @@ impl StoredCredential {
         match self {
             Self::ApiKey { key, .. } => key,
             Self::Keychain { .. } => "",
+        }
+    }
+
+    /// 是否配置了非空密钥（`ApiKey` 非空或 `Keychain` 引用条目）。
+    pub fn has_secret(&self) -> bool {
+        match self {
+            Self::ApiKey { key, .. } => !key.trim().is_empty(),
+            Self::Keychain {
+                service, account, ..
+            } => !service.trim().is_empty() && !account.trim().is_empty(),
+        }
+    }
+
+    /// 返回适合 UI 展示的脱敏凭据摘要（`ApiKey` 返回掩码，`Keychain` 返回 `keychain:<account>`）。
+    pub fn display_mask(&self) -> String {
+        match self {
+            Self::ApiKey { key, .. } => mask_api_key(key),
+            Self::Keychain { account, .. } => format!("keychain:{account}"),
         }
     }
 
@@ -378,23 +396,32 @@ pub fn store_keychain_credential(
     })
 }
 
-/// 向操作系统钥匙串写入（或覆盖）一条通用密钥（零 `unsafe`）。
+/// 向操作系统钥匙串写入（或覆盖）一条通用密钥（零 `unsafe`；不通过命令行 argv 暴露明文密钥）。
 pub fn store_keychain_secret(service: &str, account: &str, secret: &str) -> Result<(), CliError> {
+    if [service, account, secret]
+        .iter()
+        .any(|s| s.contains('\n') || s.contains('\r') || s.contains('\0'))
+    {
+        return Err(CliError::Parse(
+            "keychain fields must not contain control newlines or NUL bytes".to_owned(),
+        ));
+    }
     #[cfg(target_os = "macos")]
     {
-        let status = std::process::Command::new("/usr/bin/security")
-            .args([
-                "add-generic-password",
-                "-U",
-                "-s",
-                service,
-                "-a",
-                account,
-                "-w",
-                secret,
-            ])
-            .status()?;
-        if !status.success() {
+        use std::process::Stdio;
+        // 通过 `/usr/bin/security -i` 的标准输入传递命令，避免 `-w <secret>` 暴露在 `ps` 进程参数中
+        let mut child = std::process::Command::new("/usr/bin/security")
+            .arg("-i")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let line = format_macos_security_add_cmd(service, account, secret);
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(line.as_bytes())?;
+        }
+        let output = child.wait_with_output()?;
+        if !output.status.success() {
             return Err(CliError::Config(format!(
                 "macOS Keychain failed to store secret for '{service}/{account}'"
             )));
@@ -434,6 +461,20 @@ pub fn store_keychain_secret(service: &str, account: &str, secret: &str) -> Resu
             "system keychain is not supported on this platform".to_owned(),
         ))
     }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn format_macos_security_add_cmd(service: &str, account: &str, secret: &str) -> String {
+    fn quote_arg(val: &str) -> String {
+        let escaped = val.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{escaped}\"")
+    }
+    format!(
+        "add-generic-password -U -s {} -a {} -w {}\n",
+        quote_arg(service),
+        quote_arg(account),
+        quote_arg(secret)
+    )
 }
 
 /// 从操作系统钥匙串读取一条通用密钥；若条目不存在返回 `Ok(None)`。
@@ -623,5 +664,34 @@ mod tests {
         ));
         repair_auth_permissions(&path).unwrap();
         assert_eq!(check_auth_permissions(&path), AuthPermStatus::Secure);
+    }
+
+    #[test]
+    fn keychain_credential_metadata_guard_and_macos_stdin_quoting_work() {
+        let mut store = AuthStore::new();
+        store.insert(
+            "openai",
+            StoredCredential::Keychain {
+                service: "medal-cli".to_owned(),
+                account: "openai".to_owned(),
+                base_url: Some("https://gw-a.example.com/v1".to_owned()),
+                protocol: Some(WireProtocol::OpenAiChat),
+            },
+        );
+        let cred = store.get("openai").unwrap();
+        assert!(cred.has_secret());
+        assert_eq!(cred.display_mask(), "keychain:openai");
+        // 修改 base_url 且未输入新密钥时，Keychain 凭据同样受防重绑定保护
+        assert!(
+            store
+                .key_for_update("openai", None, Some("https://gw-b.example.com/v1"), false)
+                .is_err()
+        );
+
+        let cmd = format_macos_security_add_cmd("medal-cli", "openai", "sk-\"secret\"\\1");
+        assert_eq!(
+            cmd,
+            "add-generic-password -U -s \"medal-cli\" -a \"openai\" -w \"sk-\\\"secret\\\"\\\\1\"\n"
+        );
     }
 }

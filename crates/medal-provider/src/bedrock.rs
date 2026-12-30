@@ -419,6 +419,29 @@ pub(crate) fn build_converse_request_body(request: &ModelRequest) -> Value {
     Value::Object(root)
 }
 
+fn bedrock_image_format(media_type: &str) -> &'static str {
+    match media_type {
+        "image/jpeg" | "image/jpg" => "jpeg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        _ => "png",
+    }
+}
+
+fn encode_bedrock_image_block(
+    media_type: &str,
+    source: &medal_protocol::MediaSource,
+) -> Option<Value> {
+    resolve_media_to_base64(source).map(|data| {
+        json!({
+            "image": {
+                "format": bedrock_image_format(media_type),
+                "source": { "bytes": data }
+            }
+        })
+    })
+}
+
 fn encode_bedrock_messages(messages: &[Message]) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     for msg in messages {
@@ -435,19 +458,8 @@ fn encode_bedrock_messages(messages: &[Message]) -> Vec<Value> {
                 ContentBlock::Image {
                     media_type, source, ..
                 } => {
-                    if let Some(data) = resolve_media_to_base64(source) {
-                        let format = match media_type.as_str() {
-                            "image/jpeg" | "image/jpg" => "jpeg",
-                            "image/gif" => "gif",
-                            "image/webp" => "webp",
-                            _ => "png",
-                        };
-                        blocks.push(json!({
-                            "image": {
-                                "format": format,
-                                "source": { "bytes": data }
-                            }
-                        }));
+                    if let Some(img) = encode_bedrock_image_block(media_type, source) {
+                        blocks.push(img);
                     }
                 }
                 ContentBlock::Document {
@@ -485,10 +497,20 @@ fn encode_bedrock_messages(messages: &[Message]) -> Vec<Value> {
                     content,
                     is_error,
                 } => {
+                    let mut tr_blocks = vec![json!({ "text": render_tool_output_text(content) })];
+                    for item in content {
+                        if let medal_protocol::ToolOutputBlock::Image {
+                            media_type, source, ..
+                        } = item
+                            && let Some(img) = encode_bedrock_image_block(media_type, source)
+                        {
+                            tr_blocks.push(img);
+                        }
+                    }
                     blocks.push(json!({
                         "toolResult": {
                             "toolUseId": tool_use_id.as_str(),
-                            "content": [{ "text": render_tool_output_text(content) }],
+                            "content": tr_blocks,
                             "status": if *is_error { "error" } else { "success" }
                         }
                     }));
@@ -562,13 +584,37 @@ impl EventStreamDecoder {
                     message: format!("invalid AWS EventStream frame length: {total_len}"),
                 });
             }
+            let expected_prelude_crc =
+                u32::from_be_bytes([self.buf[8], self.buf[9], self.buf[10], self.buf[11]]);
+            let actual_prelude_crc = ieee_crc32(&self.buf[..8]);
+            if actual_prelude_crc != expected_prelude_crc {
+                return Err(ProviderError::StreamCorrupted {
+                    message: format!(
+                        "AWS EventStream prelude CRC32 mismatch (expected {expected_prelude_crc:#010x}, got {actual_prelude_crc:#010x})"
+                    ),
+                });
+            }
             if self.buf.len() < total_len {
                 break;
             }
             let frame_bytes: Vec<u8> = self.buf.drain(..total_len).collect();
+            let payload_end = total_len.saturating_sub(4);
+            let expected_msg_crc = u32::from_be_bytes([
+                frame_bytes[payload_end],
+                frame_bytes[payload_end + 1],
+                frame_bytes[payload_end + 2],
+                frame_bytes[payload_end + 3],
+            ]);
+            let actual_msg_crc = ieee_crc32(&frame_bytes[..payload_end]);
+            if actual_msg_crc != expected_msg_crc {
+                return Err(ProviderError::StreamCorrupted {
+                    message: format!(
+                        "AWS EventStream message CRC32 mismatch (expected {expected_msg_crc:#010x}, got {actual_msg_crc:#010x})"
+                    ),
+                });
+            }
             let headers_start = 12usize;
             let headers_end = headers_start.saturating_add(headers_len);
-            let payload_end = total_len.saturating_sub(4);
             if headers_end > payload_end {
                 return Err(ProviderError::StreamCorrupted {
                     message: "AWS EventStream headers exceed frame bounds".to_owned(),
@@ -580,6 +626,19 @@ impl EventStreamDecoder {
         }
         Ok(frames)
     }
+}
+
+/// 纯安全 Rust IEEE 802.3 CRC32 计算（用于 AWS EventStream prelude/message 帧校验）。
+fn ieee_crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFF_u32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
 }
 
 fn parse_eventstream_headers(raw: &[u8]) -> Result<BTreeMap<String, String>, ProviderError> {
@@ -838,10 +897,12 @@ mod tests {
         let mut frame = Vec::with_capacity(total_len);
         frame.extend_from_slice(&u32::try_from(total_len).unwrap().to_be_bytes());
         frame.extend_from_slice(&u32::try_from(headers.len()).unwrap().to_be_bytes());
-        frame.extend_from_slice(&0u32.to_be_bytes()); // prelude crc placeholder
+        let prelude_crc = ieee_crc32(&frame[..8]);
+        frame.extend_from_slice(&prelude_crc.to_be_bytes());
         frame.extend_from_slice(&headers);
         frame.extend_from_slice(payload);
-        frame.extend_from_slice(&0u32.to_be_bytes()); // msg crc placeholder
+        let msg_crc = ieee_crc32(&frame);
+        frame.extend_from_slice(&msg_crc.to_be_bytes());
         frame
     }
 
@@ -906,5 +967,18 @@ mod tests {
         assert!(out.contains(&ModelStreamEvent::Done {
             stop_reason: StopReason::EndTurn
         }));
+
+        // 篡改负载字节必须触发消息 CRC32 校验失败
+        let mut corrupted = build_test_frame(
+            "contentBlockDelta",
+            br#"{"contentBlockIndex":0,"delta":{"text":"Hi"}}"#,
+        );
+        let mid = corrupted.len() - 6;
+        corrupted[mid] ^= 0xFF;
+        let mut bad_dec = EventStreamDecoder::default();
+        assert!(matches!(
+            bad_dec.push(&corrupted),
+            Err(ProviderError::StreamCorrupted { .. })
+        ));
     }
 }

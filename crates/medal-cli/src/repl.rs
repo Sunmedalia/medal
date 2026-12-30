@@ -182,11 +182,21 @@ async fn drive_turn_generic<O: TurnEventOutput>(
 /// 以非交互单次运行模式提交一条提示词并等待其完成后优雅停机（兼容旧签名）。
 pub async fn run_oneshot<W: Write>(
     prompt: String,
+    wired: WiredSession,
+    renderer: &mut TerminalRenderer<W>,
+    approval: ApprovalHandler,
+) -> Result<StopReason, CliError> {
+    run_oneshot_blocks(vec![ContentBlock::text(prompt)], wired, renderer, approval).await
+}
+
+/// 以非交互单次运行模式提交多模态内容块列表（文本/图片/PDF）并等待其完成。
+pub async fn run_oneshot_blocks<W: Write>(
+    blocks: Vec<ContentBlock>,
     mut wired: WiredSession,
     renderer: &mut TerminalRenderer<W>,
     approval: ApprovalHandler,
 ) -> Result<StopReason, CliError> {
-    if let Err(err) = wired.handle.prompt(prompt).await {
+    if let Err(err) = wired.handle.prompt_blocks(blocks).await {
         wired.shutdown().await;
         return Err(err.into());
     }
@@ -200,14 +210,24 @@ pub async fn run_oneshot<W: Write>(
     }
 }
 
-/// 使用 [`HeadlessSink`] 执行单次无头运行并返回 `(StopReason, last_message_text)`。
+/// 使用 [`HeadlessSink`] 执行单次无头运行并返回 [`StopReason`]。
 pub async fn run_oneshot_with_sink<W: Write>(
     prompt: String,
+    wired: WiredSession,
+    sink: &mut HeadlessSink<W>,
+    approval: ApprovalHandler,
+) -> Result<StopReason, CliError> {
+    run_oneshot_blocks_with_sink(vec![ContentBlock::text(prompt)], wired, sink, approval).await
+}
+
+/// 使用 [`HeadlessSink`] 执行单次多模态无头运行并返回 [`StopReason`]。
+pub async fn run_oneshot_blocks_with_sink<W: Write>(
+    blocks: Vec<ContentBlock>,
     mut wired: WiredSession,
     sink: &mut HeadlessSink<W>,
     approval: ApprovalHandler,
 ) -> Result<StopReason, CliError> {
-    if let Err(err) = wired.handle.prompt(prompt).await {
+    if let Err(err) = wired.handle.prompt_blocks(blocks).await {
         wired.shutdown().await;
         return Err(err.into());
     }

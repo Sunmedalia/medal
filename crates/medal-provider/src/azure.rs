@@ -10,7 +10,39 @@ use medal_core::{
     BoxStream, CoreError, ModelProvider, ModelRequest, ModelStreamEvent, ProviderCapabilities,
     ProviderError,
 };
-use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
+
+/// RFC 3986 非保留字符集之外的全部字符做百分号编码（保留 `A-Z a-z 0-9 - . _ ~` 原样透传给 Azure）。
+const AZURE_PATH_QUERY_ENCODE_SET: &AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'!')
+    .add(b'"')
+    .add(b'#')
+    .add(b'$')
+    .add(b'%')
+    .add(b'&')
+    .add(b'\'')
+    .add(b'(')
+    .add(b')')
+    .add(b'*')
+    .add(b'+')
+    .add(b',')
+    .add(b'/')
+    .add(b':')
+    .add(b';')
+    .add(b'<')
+    .add(b'=')
+    .add(b'>')
+    .add(b'?')
+    .add(b'@')
+    .add(b'[')
+    .add(b'\\')
+    .add(b']')
+    .add(b'^')
+    .add(b'`')
+    .add(b'{')
+    .add(b'|')
+    .add(b'}');
 
 use crate::credentials::{CredentialProvider, ResolvedCredential, StaticCredential};
 use crate::http::{
@@ -90,8 +122,8 @@ impl AzureOpenAiConfig {
     pub fn chat_completions_url(&self, model: &str) -> String {
         let base = self.endpoint.trim_end_matches('/');
         let dep = self.deployment.as_deref().unwrap_or(model);
-        let encoded_dep = utf8_percent_encode(dep, NON_ALPHANUMERIC);
-        let encoded_ver = utf8_percent_encode(&self.api_version, NON_ALPHANUMERIC);
+        let encoded_dep = utf8_percent_encode(dep, AZURE_PATH_QUERY_ENCODE_SET);
+        let encoded_ver = utf8_percent_encode(&self.api_version, AZURE_PATH_QUERY_ENCODE_SET);
         format!(
             "{base}/openai/deployments/{encoded_dep}/chat/completions?api-version={encoded_ver}"
         )
@@ -194,7 +226,14 @@ mod tests {
                 .with_api_version("2025-04-01-preview");
         assert_eq!(
             cfg.chat_completions_url("ignored-model"),
-            "https://demo.openai.azure.com/openai/deployments/gpt%2D4o%2Dprod/chat/completions?api-version=2025%2D04%2D01%2Dpreview"
+            "https://demo.openai.azure.com/openai/deployments/gpt-4o-prod/chat/completions?api-version=2025-04-01-preview"
+        );
+        let escaped = AzureOpenAiConfig::with_api_key("https://demo.openai.azure.com", "k")
+            .with_deployment("team/gpt 4o")
+            .with_api_version("2025-04-01&evil=1");
+        assert_eq!(
+            escaped.chat_completions_url("ignored"),
+            "https://demo.openai.azure.com/openai/deployments/team%2Fgpt%204o/chat/completions?api-version=2025-04-01%26evil%3D1"
         );
         let dbg = format!("{cfg:?}");
         assert!(!dbg.contains("azure-secret-key"));

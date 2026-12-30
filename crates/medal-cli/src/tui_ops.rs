@@ -11,7 +11,7 @@ use medal_tui::{
 };
 
 use crate::auth::{
-    env_var_for_provider, mask_api_key, normalize_provider_id, provider_endpoint_matches_official,
+    env_var_for_provider, normalize_provider_id, provider_endpoint_matches_official,
 };
 use crate::catalog_cache::fetch_and_cache_catalog;
 use crate::config::{ApiKeySource, ResolvedConfig, resolve_api_key_with_source};
@@ -161,14 +161,14 @@ fn build_provider_auth_row(
 ) -> (bool, bool, bool, ProviderAuthItem) {
     let saved = ctrl.auth_store.get(&pid);
     let default_env_var = env_var_for_provider(&pid);
-    let has_saved_key = saved.is_some_and(|c| !c.key().trim().is_empty());
+    let has_saved_key = saved.is_some_and(crate::auth::StoredCredential::has_secret);
     let has_env_key = std::env::var(&default_env_var).is_ok_and(|v| !v.trim().is_empty());
     let saved_base_url = saved.and_then(|c| c.base_url().map(str::to_owned));
     let protocol = saved
         .and_then(crate::auth::StoredCredential::protocol)
         .unwrap_or(seed.protocol);
     let status_label = if let Some(cred) = saved {
-        let masked = mask_api_key(cred.key());
+        let masked = cred.display_mask();
         if masked.is_empty() && cred.base_url().is_some() {
             "keyless".to_owned()
         } else {
@@ -598,17 +598,19 @@ fn start_probe(
         .map(|k| k.trim().to_owned())
         .filter(|k| !k.is_empty())
         .or_else(|| {
-            // 仅在 saved base_url 匹配或官方直连端点匹配时使用已保存凭据。
+            // 仅在 saved base_url 匹配或官方直连端点匹配时使用已保存凭据（支持 Keychain 按需解析）。
             ctx.ctrl.auth_store.get(&norm).and_then(|cred| {
-                let k = cred.key().trim();
-                if k.is_empty() {
-                    return None;
-                }
                 let allowed = match cred.base_url() {
                     Some(u) => u.trim_end_matches('/') == endpoint_trimmed,
                     None => provider_endpoint_matches_official(&norm, Some(endpoint_trimmed)),
                 };
-                allowed.then(|| k.to_owned())
+                if !allowed {
+                    return None;
+                }
+                cred.resolve_secret()
+                    .ok()
+                    .map(|k| k.trim().to_owned())
+                    .filter(|k| !k.is_empty())
             })
         })
         .or_else(|| {

@@ -14,6 +14,8 @@ use ring::digest::{SHA256, digest};
 
 /// 默认超过该字节阈值（64 KiB）的内联 Base64 媒体会自动外置为 [`MediaSource::BlobRef`]。
 pub const DEFAULT_BLOB_OFFLOAD_THRESHOLD_BYTES: usize = 64 * 1024;
+/// 单个外置 Blob 允许读取的最大字节数（20 MiB，防止畸形或恶意引用 OOM）。
+pub(crate) const MAX_BLOB_READ_BYTES: u64 = 20 * 1024 * 1024;
 
 /// 基于本地文件系统的内容寻址多模态 Blob 存储。
 #[derive(Debug, Clone)]
@@ -77,30 +79,23 @@ impl FileBlobStore {
                     })
             }
             MediaSource::BlobRef { blob_id, path, .. } => {
+                if !is_valid_sha256_hex(blob_id) {
+                    return Err(StoreError::Serialization {
+                        message: format!("invalid blob_id digest '{blob_id}'"),
+                    });
+                }
                 if let Some(p) = path {
                     let candidate = Path::new(p);
-                    if candidate.is_file() {
-                        return std::fs::read(candidate).map_err(|err| StoreError::Io {
-                            message: format!(
-                                "failed to read blob '{}': {err}",
-                                candidate.display()
-                            ),
-                        });
+                    if let Ok(bytes) = read_verified_blob_file(candidate, blob_id) {
+                        return Ok(bytes);
                     }
                 }
-                if blob_id.len() >= 2 {
-                    let bucket = self.root.join(&blob_id[..2]);
-                    if let Ok(entries) = std::fs::read_dir(&bucket) {
-                        for entry in entries.flatten() {
-                            let name = entry.file_name();
-                            if name.to_string_lossy().starts_with(blob_id) {
-                                return std::fs::read(entry.path()).map_err(|err| StoreError::Io {
-                                    message: format!(
-                                        "failed to read blob '{}': {err}",
-                                        entry.path().display()
-                                    ),
-                                });
-                            }
+                let bucket = self.root.join(&blob_id[..2]);
+                if let Ok(entries) = std::fs::read_dir(&bucket) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        if name.to_string_lossy().starts_with(blob_id) {
+                            return read_verified_blob_file(&entry.path(), blob_id);
                         }
                     }
                 }
@@ -239,6 +234,49 @@ impl MemoryBlobStore {
     }
 }
 
+/// 判断字符串是否为合法的 64 位小写十六进制 SHA-256 摘要。
+pub(crate) fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn read_verified_blob_file(path: &Path, expected_blob_id: &str) -> Result<Vec<u8>, StoreError> {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    if !file_name.starts_with(expected_blob_id) {
+        return Err(StoreError::Serialization {
+            message: format!(
+                "blob path '{}' does not match content-addressed id '{expected_blob_id}'",
+                path.display()
+            ),
+        });
+    }
+    let meta = std::fs::metadata(path).map_err(|err| StoreError::Io {
+        message: format!("failed to stat blob '{}': {err}", path.display()),
+    })?;
+    if !meta.is_file() || meta.len() > MAX_BLOB_READ_BYTES {
+        return Err(StoreError::Io {
+            message: format!(
+                "blob '{}' is not a regular file within the {MAX_BLOB_READ_BYTES}-byte limit",
+                path.display()
+            ),
+        });
+    }
+    let bytes = std::fs::read(path).map_err(|err| StoreError::Io {
+        message: format!("failed to read blob '{}': {err}", path.display()),
+    })?;
+    if sha256_hex(&bytes) != expected_blob_id {
+        return Err(StoreError::Serialization {
+            message: format!(
+                "blob '{}' failed SHA-256 integrity verification",
+                path.display()
+            ),
+        });
+    }
+    Ok(bytes)
+}
+
 /// 计算字节切片的 lowercase 十六进制 SHA-256 摘要。
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let d = digest(&SHA256, bytes);
@@ -295,5 +333,15 @@ mod tests {
         // 内容寻址去重：相同字节写入产生同一个 blob_id
         let second = store.put_bytes(&payload, "image/png").unwrap();
         assert_eq!(second, *source);
+
+        // 安全防线：伪造路径或摘要不匹配的 BlobRef 必须被拒绝，杜绝任意文件读取
+        let secret = dir.path().join("secret.txt");
+        std::fs::write(&secret, b"top-secret").unwrap();
+        let tampered = MediaSource::BlobRef {
+            blob_id: "0".repeat(64),
+            byte_len: 10,
+            path: Some(secret.display().to_string()),
+        };
+        assert!(store.load_bytes(&tampered).is_err());
     }
 }

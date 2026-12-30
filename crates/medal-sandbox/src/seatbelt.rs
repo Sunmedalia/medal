@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use medal_core::{CommandOutput, CommandSpec, ExecutionSandbox, PathAccess, SandboxError};
+use medal_core::{
+    CommandOutput, CommandSpec, ExecutionSandbox, PathAccess, ProcessIoOptions, SandboxError,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::env::{SandboxEnvPolicy, canonicalize_or_parent, default_denied_read_paths};
@@ -299,6 +301,25 @@ impl ExecutionSandbox for SeatbeltSandbox {
         crate::process::run_command_streaming(cmd, spec.timeout, cancel, Some(on_chunk)).await
     }
 
+    #[cfg(target_os = "macos")]
+    async fn exec_with_io(
+        &self,
+        mut spec: CommandSpec,
+        io: ProcessIoOptions,
+        cancel: CancellationToken,
+        on_chunk: Option<Arc<dyn Fn(bool, &str) + Send + Sync>>,
+    ) -> Result<CommandOutput, SandboxError> {
+        if io.use_pty
+            && let Some((pty_prog, pty_args)) =
+                crate::process::wrap_command_in_pty(&spec.program, &spec.args)
+        {
+            spec.program = pty_prog;
+            spec.args = pty_args;
+        }
+        let cmd = self.build_seatbelt_command(&spec)?;
+        crate::process::run_command_with_io(cmd, io, spec.timeout, cancel, on_chunk).await
+    }
+
     #[cfg(not(target_os = "macos"))]
     async fn exec(
         &self,
@@ -316,6 +337,19 @@ impl ExecutionSandbox for SeatbeltSandbox {
         _spec: CommandSpec,
         _cancel: CancellationToken,
         _on_chunk: Arc<dyn Fn(bool, &str) + Send + Sync>,
+    ) -> Result<CommandOutput, SandboxError> {
+        Err(SandboxError::Unsupported {
+            message: "SeatbeltSandbox is only supported on macOS".to_owned(),
+        })
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    async fn exec_with_io(
+        &self,
+        _spec: CommandSpec,
+        _io: ProcessIoOptions,
+        _cancel: CancellationToken,
+        _on_chunk: Option<Arc<dyn Fn(bool, &str) + Send + Sync>>,
     ) -> Result<CommandOutput, SandboxError> {
         Err(SandboxError::Unsupported {
             message: "SeatbeltSandbox is only supported on macOS".to_owned(),

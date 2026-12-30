@@ -999,6 +999,68 @@ mod tests {
         assert_eq!(parsed_args["_invalid_input"], "{broken");
     }
 
+    #[test]
+    fn encodes_multimodal_user_images_pdfs_and_tool_result_images() {
+        let call_id = ToolCallId::new("call_oa_mm").unwrap();
+        let req = ModelRequest {
+            model: "gpt-4o".to_owned(),
+            system_prompt: String::new(),
+            messages: vec![
+                Message::new(
+                    Role::User,
+                    vec![
+                        ContentBlock::text("Inspect"),
+                        ContentBlock::image_base64("image/png", "iVBORw0KGgo="),
+                        ContentBlock::document_base64(
+                            "application/pdf",
+                            "JVBERi0=",
+                            Some("doc.pdf".to_owned()),
+                            None,
+                        ),
+                    ],
+                ),
+                Message::assistant(vec![ContentBlock::ToolUse {
+                    id: call_id.clone(),
+                    name: "read_file".to_owned(),
+                    input: json!({"path": "img.png"}),
+                }]),
+                Message::tool_results(vec![ContentBlock::ToolResult {
+                    tool_use_id: call_id,
+                    content: vec![
+                        medal_protocol::ToolOutputBlock::text("img.png"),
+                        medal_protocol::ToolOutputBlock::image_base64(
+                            "image/png",
+                            "AAAA",
+                            Some("img.png".to_owned()),
+                        ),
+                    ],
+                    is_error: false,
+                }]),
+            ],
+            tools: Vec::new(),
+            max_tokens: 512,
+            temperature: None,
+            thinking: ThinkingConfig::disabled(),
+            enable_prompt_cache: false,
+            cache_ttl: CacheTtl::Standard,
+            cache_key: None,
+        };
+
+        let body = build_request_body(&req, &OpenAiConfig::new("sk-test"));
+        assert_eq!(body["messages"][0]["content"][1]["type"], "image_url");
+        assert!(
+            body["messages"][0]["content"][1]["image_url"]["url"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/png;base64,")
+        );
+        assert_eq!(body["messages"][0]["content"][2]["type"], "file");
+        assert_eq!(body["messages"][2]["role"], "tool");
+        // 工具返回的图片应通过紧随其后的 user 视觉补丁消息送达模型
+        assert_eq!(body["messages"][3]["role"], "user");
+        assert_eq!(body["messages"][3]["content"][1]["type"], "image_url");
+    }
+
     struct StubSpecTool;
 
     #[async_trait]

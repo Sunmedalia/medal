@@ -4,13 +4,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use medal_core::{CommandOutput, CommandSpec, ExecutionSandbox, PathAccess, SandboxError};
+use medal_core::{
+    CommandOutput, CommandSpec, ExecutionSandbox, PathAccess, ProcessIoOptions, SandboxError,
+};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use crate::env::{SandboxEnvPolicy, apply_env_policy_for_network};
 use crate::path_guard::WorkspacePathGuard;
-use crate::process::{run_command, run_command_streaming};
+use crate::process::{
+    run_command, run_command_streaming, run_command_with_io, wrap_command_in_pty,
+};
 
 /// Windows 平台受支持的原生 Shell 类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -148,6 +152,23 @@ impl ExecutionSandbox for WindowsSandbox {
     ) -> Result<CommandOutput, SandboxError> {
         let cmd = self.build_command(&spec)?;
         run_command_streaming(cmd, spec.timeout, cancel, Some(on_chunk)).await
+    }
+
+    async fn exec_with_io(
+        &self,
+        mut spec: CommandSpec,
+        io: ProcessIoOptions,
+        cancel: CancellationToken,
+        on_chunk: Option<Arc<dyn Fn(bool, &str) + Send + Sync>>,
+    ) -> Result<CommandOutput, SandboxError> {
+        if io.use_pty
+            && let Some((pty_prog, pty_args)) = wrap_command_in_pty(&spec.program, &spec.args)
+        {
+            spec.program = pty_prog;
+            spec.args = pty_args;
+        }
+        let cmd = self.build_command(&spec)?;
+        run_command_with_io(cmd, io, spec.timeout, cancel, on_chunk).await
     }
 }
 

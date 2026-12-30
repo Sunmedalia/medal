@@ -42,8 +42,8 @@ pub use noop::NoopSandbox;
 pub use path_guard::WorkspacePathGuard;
 pub use process::{run_command_with_io, wrap_command_in_pty};
 pub use proxy::{
-    DEFAULT_DEV_ALLOWED_DOMAINS, DomainAllowlistPolicy, LocalDomainProxy, domain_rule_matches,
-    is_blocked_ip, normalize_hostname,
+    DEFAULT_DEV_ALLOWED_DOMAINS, DomainAllowlistPolicy, DomainProxySandbox, LocalDomainProxy,
+    domain_rule_matches, is_blocked_ip, normalize_hostname,
 };
 pub use seatbelt::{
     SeatbeltConfig, SeatbeltSandbox, build_seatbelt_profile, build_seatbelt_profile_full,
@@ -125,6 +125,69 @@ pub fn default_sandbox_for_platform_with_options(
     build_platform_sandbox(workspace_root, binary, options)
 }
 
+fn wrap_with_domain_proxy_if_configured(
+    inner: Arc<dyn ExecutionSandbox>,
+    allowed_domains: Vec<String>,
+) -> Arc<dyn ExecutionSandbox> {
+    if allowed_domains.is_empty() {
+        inner
+    } else {
+        Arc::new(DomainProxySandbox::new(
+            inner,
+            DomainAllowlistPolicy::from_domains(allowed_domains),
+        ))
+    }
+}
+
+fn build_fallback_sandbox(
+    workspace_root: &Path,
+    options: SandboxOptions,
+    unavailable: impl FnOnce() -> SandboxError,
+) -> Result<Arc<dyn ExecutionSandbox>, SandboxError> {
+    #[cfg(target_os = "linux")]
+    {
+        // Docker / K8s 等无 CLONE_NEWUSER 环境下自动降级到 Landlock + Seccomp 沙箱
+        let probe = probe_landlock_support();
+        if probe.is_usable() {
+            let allowed_domains = options.allowed_domains;
+            let protected_subpaths = protected_git_subpaths(options.allow_git_write);
+            let mut cfg = LandlockConfig {
+                extra_read_only_paths: options.read_only_roots,
+                protected_read_only_subpaths: protected_subpaths,
+                helper_binary: probe.helper_binary,
+                env_policy: options.env_policy,
+                ..LandlockConfig::default()
+            };
+            for p in &options.extra_writable_paths {
+                if let Some(norm) = normalize_extra_writable_path(p, workspace_root)
+                    && !cfg.extra_writable_paths.contains(&norm)
+                {
+                    cfg.extra_writable_paths.push(norm);
+                }
+            }
+            let inner: Arc<dyn ExecutionSandbox> =
+                Arc::new(LandlockSandbox::new(workspace_root, cfg)?);
+            return Ok(wrap_with_domain_proxy_if_configured(inner, allowed_domains));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let allowed_domains = options.allowed_domains;
+        let cfg = WindowsSandboxConfig {
+            extra_read_only_paths: options.read_only_roots,
+            protected_read_only_subpaths: protected_git_subpaths(options.allow_git_write),
+            env_policy: options.env_policy,
+            ..WindowsSandboxConfig::default()
+        };
+        let inner: Arc<dyn ExecutionSandbox> = Arc::new(WindowsSandbox::new(workspace_root, cfg)?);
+        return Ok(wrap_with_domain_proxy_if_configured(inner, allowed_domains));
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    let _ = (workspace_root, options);
+    #[allow(unreachable_code)]
+    Err(unavailable())
+}
+
 fn build_platform_sandbox(
     workspace_root: &Path,
     binary: Option<PathBuf>,
@@ -138,31 +201,9 @@ fn build_platform_sandbox(
         ),
     };
     let Some(path) = binary else {
-        #[cfg(target_os = "linux")]
-        {
-            // Docker / K8s 等无 CLONE_NEWUSER 环境下自动降级到 Landlock + Seccomp 沙箱
-            let probe = probe_landlock_support();
-            if probe.is_usable() {
-                let protected_subpaths = protected_git_subpaths(options.allow_git_write);
-                let mut cfg = LandlockConfig {
-                    extra_read_only_paths: options.read_only_roots,
-                    protected_read_only_subpaths: protected_subpaths,
-                    helper_binary: probe.helper_binary,
-                    env_policy: options.env_policy,
-                    ..LandlockConfig::default()
-                };
-                for p in &options.extra_writable_paths {
-                    if let Some(norm) = normalize_extra_writable_path(p, workspace_root)
-                        && !cfg.extra_writable_paths.contains(&norm)
-                    {
-                        cfg.extra_writable_paths.push(norm);
-                    }
-                }
-                return Ok(Arc::new(LandlockSandbox::new(workspace_root, cfg)?));
-            }
-        }
-        return Err(unavailable());
+        return build_fallback_sandbox(workspace_root, options, unavailable);
     };
+    let allowed_domains = options.allowed_domains;
     let protected_subpaths = protected_git_subpaths(options.allow_git_write);
     let dev_caches = if options.include_dev_caches {
         default_dev_cache_paths()
@@ -185,7 +226,8 @@ fn build_platform_sandbox(
                 } else {
                     Vec::new()
                 },
-                allow_loopback: options.allow_loopback,
+                // 配置了域名白名单代理时必须放行本地 Loopback，以便沙箱子进程仅经本机代理受控访问白名单域名
+                allow_loopback: options.allow_loopback || !allowed_domains.is_empty(),
                 env_policy: options.env_policy,
                 ..SeatbeltConfig::default()
             };
@@ -194,7 +236,9 @@ fn build_platform_sandbox(
                     cfg.extra_writable_paths.push(dir);
                 }
             }
-            Ok(Arc::new(SeatbeltSandbox::new(workspace_root, cfg)?))
+            let inner: Arc<dyn ExecutionSandbox> =
+                Arc::new(SeatbeltSandbox::new(workspace_root, cfg)?);
+            Ok(wrap_with_domain_proxy_if_configured(inner, allowed_domains))
         }
         "linux" => {
             let mut cfg = BubblewrapConfig {
@@ -209,7 +253,9 @@ fn build_platform_sandbox(
                     cfg.extra_writable_paths.push(dir);
                 }
             }
-            Ok(Arc::new(BubblewrapSandbox::new(workspace_root, cfg)?))
+            let inner: Arc<dyn ExecutionSandbox> =
+                Arc::new(BubblewrapSandbox::new(workspace_root, cfg)?);
+            Ok(wrap_with_domain_proxy_if_configured(inner, allowed_domains))
         }
         _ => Err(unavailable()),
     }

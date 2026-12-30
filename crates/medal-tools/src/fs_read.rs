@@ -97,8 +97,9 @@ impl TypedTool for ReadFileTool {
             });
         }
 
-        // 多模态格式（图片 / PDF / .ipynb）自动走结构化多模态读取通道
-        if args.start_line.is_none()
+        // 多模态格式（图片 / PDF / .ipynb）自动走结构化多模态读取通道（仅限普通文件，防止 FIFO 阻塞）
+        if meta.is_file()
+            && args.start_line.is_none()
             && args.end_line.is_none()
             && let Some(mm_output) =
                 crate::multimodal::try_read_multimodal_file(&safe_path, &args.path, meta.len())
