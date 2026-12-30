@@ -12,7 +12,7 @@ mod tests;
 
 use medal_core::RewindPoint;
 use medal_protocol::SessionId;
-use medal_provider::WireProtocol;
+use medal_protocol::WireProtocol;
 
 use crate::overlay_auth::AuthOverlayState;
 use crate::overlay_doctor::DoctorOverlayState;

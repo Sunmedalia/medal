@@ -32,6 +32,8 @@
 | 2 | `medal-sandbox` | Workspace path confinement, macOS built-in Seatbelt & Linux Bubblewrap (`bwrap` / hosted static `medal-bwrap`) discovery, health probing & `.git` RO protection, `NoopSandbox` |
 | 2 | `medal-mcp` *(Phase 2)* | MCP stdio / Streamable HTTP `ToolProvider` |
 | 3 | `medal-tools` | Coding toolpack (`read_file`, `write_file`, `edit_file`, `glob`, `grep`, `shell_exec`, `spawn_subagent`) via `TypedTool` |
+| 3 | `medal-app` | Runtime reconfiguration and request-specific confirmation of live settings |
+| 3 | `medal-tui` | Terminal input, rendering and transcript views |
 | 4 | `medal-cli` | Composition root: config loading, DI wiring, streaming REPL & one-shot CLI |
 
 ## 4. Rust Engineering Standards

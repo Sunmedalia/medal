@@ -1659,8 +1659,8 @@ mod tests {
     use crate::transcript::TranscriptEntry;
     use crate::{TuiAction, TuiConfig, TuiSessionInfo};
     use medal_core::ThinkingMode;
+    use medal_protocol::WireProtocol;
     use medal_protocol::{AgentEvent, PolicyMode, SessionId, TokenUsage, TurnId};
-    use medal_provider::WireProtocol;
 
     fn fullscreen_test_state_with(use_color: bool, git_branch: Option<&str>) -> TuiState {
         let cfg = TuiConfig {

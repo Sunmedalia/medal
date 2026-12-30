@@ -808,3 +808,58 @@ async fn reload_propagates_guardrails_and_strict_read_before_edit_live() -> Test
     ctrl.wired.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn rejected_reload_keeps_editor_rules_and_published_configuration() -> TestResult {
+    let root = tempdir()?;
+    let mut ctrl = controller(root.path(), &["--no-sandbox", "--ephemeral"]).await?;
+    let tracker = ctrl.wired.file_tracker();
+    let initial = tracker.require_read_before_edit();
+    let mut next = ctrl.cfg.clone();
+    next.strict_read_before_edit = !initial;
+    ctrl.reconfigure_live(next).await?;
+    assert_eq!(tracker.require_read_before_edit(), !initial);
+    let mut rejected = ctrl.cfg.clone();
+    rejected.strict_read_before_edit = initial;
+    ctrl.wired.handle.shutdown().await?;
+    assert!(ctrl.reconfigure_live(rejected).await.is_err());
+    assert_eq!(tracker.require_read_before_edit(), !initial);
+    assert_eq!(ctrl.cfg.strict_read_before_edit, !initial);
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_controls_do_not_consume_earlier_events() -> TestResult {
+    use medal_protocol::{AgentEvent, ReasoningEffort, ThinkingConfig};
+    let root = tempdir()?;
+    let mut ctrl = controller(root.path(), &["--no-sandbox", "--ephemeral"]).await?;
+    let mut buf = Vec::new();
+    let mut sink = TerminalRenderer::new(&mut buf, Theme::new(false), None);
+    ctrl.wired.handle.set_policy_mode(PolicyMode::Plan).await?;
+    ctrl.wired
+        .handle
+        .set_thinking(ThinkingConfig::disabled())
+        .await?;
+    ctrl.set_policy_mode_live(PolicyMode::Standard, &mut sink)
+        .await?;
+    let desired = ThinkingConfig::adaptive(ReasoningEffort::High);
+    ctrl.set_thinking_live(desired.clone(), &mut sink).await?;
+    let snap = ctrl.wired.handle.snapshot().await?;
+    assert_eq!(snap.thinking, desired);
+    assert_eq!(ctrl.cfg.thinking, desired);
+    assert_eq!(ctrl.policy_mode, PolicyMode::Standard);
+    assert_eq!(ctrl.cfg.policy_mode, snap.policy_mode);
+    assert!(matches!(
+        ctrl.wired.events.try_recv()?,
+        AgentEvent::PolicyModeChanged {
+            current: PolicyMode::Plan,
+            ..
+        }
+    ));
+    assert!(
+        matches!(ctrl.wired.events.try_recv()?, AgentEvent::ThinkingChanged { thinking } if !thinking.is_enabled())
+    );
+    assert!(ctrl.wired.events.is_empty());
+    ctrl.wired.shutdown().await;
+    Ok(())
+}

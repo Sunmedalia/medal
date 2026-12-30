@@ -23,6 +23,7 @@ crossterm.workspace = true
 fd-lock.workspace = true
 futures.workspace = true
 ignore.workspace = true
+medal-app.workspace = true
 medal-core.workspace = true
 medal-protocol.workspace = true
 medal-provider.workspace = true

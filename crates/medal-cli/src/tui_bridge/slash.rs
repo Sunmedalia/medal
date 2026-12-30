@@ -437,10 +437,8 @@ async fn handle_effort_slash(trimmed: &str, ctx: &mut BridgeCtx) -> Result<(), C
     match parse_thinking_spec(trimmed) {
         Ok(thinking) => {
             ctx.restore_guard.old_thinking = None;
-            ctx.ctrl.wired.handle.set_thinking(thinking.clone()).await?;
-            ctx.ctrl.cfg.thinking = thinking.clone();
-            ctx.state.session.thinking = thinking.mode;
-            ctx.state.session.effort = thinking.effort.map(|e| e.as_str().to_owned());
+            // ThinkingChanged 统一更新控制器和视图，避免失败时界面提前显示新设置。
+            ctx.ctrl.wired.handle.set_thinking(thinking).await?;
         }
         Err(err) => emit_slash_notice(ctx, err.to_string(), true),
     }

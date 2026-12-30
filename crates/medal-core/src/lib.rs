@@ -55,8 +55,8 @@ pub use ports::{
     TurnHookAction, UserQuestionBroker, UserQuestionHandle,
 };
 pub use runtime::{
-    AgentRuntime, ModelSwitchSpec, RuntimeConfig, RuntimeDeps, RuntimeReconfigSpec, SessionHandle,
-    SessionSnapshot,
+    AgentRuntime, LiveSetting, ModelSwitchSpec, RuntimeConfig, RuntimeDeps, RuntimeReconfigSpec,
+    SessionHandle, SessionSnapshot,
 };
 pub use scheduler::{ExecutionBatch, partition_tool_calls};
 pub use state::{RewindPoint, SessionState};

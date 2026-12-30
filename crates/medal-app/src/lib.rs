@@ -1,0 +1,6 @@
+//! 前端无关的会话应用服务。外层负责解析配置和装配具体适配器。
+mod reconfigure;
+pub use reconfigure::{ChangeKind, RuntimeServices};
+
+mod settings;
+pub use settings::{apply_policy_mode, apply_thinking};

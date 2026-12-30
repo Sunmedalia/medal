@@ -38,10 +38,13 @@
 
 ### 决策 3：严格依赖倒置（DIP）+ 无环 Workspace DAG
 
+[应用层与控制面](architecture-roadmap.zh-CN.md) 记录了热重载、同步确认与分叉恢复规则。应用层和终端层均直接依赖 Core 与 Protocol，具体适配器由 CLI 注入。
+
 ```text
 Layer 4（组合根）     : medal-cli  ──► 装配所有具体实现，驱动 SessionHandle
                            │
-Layer 2 & 3（外设层） : medal-provider | medal-store | medal-sandbox | medal-tools | medal-mcp
+Layer 3（应用与展示） : medal-app（会话控制） | medal-tui（终端交互与渲染）
+Layer 2 & 3（外设层） : medal-provider | medal-store | medal-sandbox | medal-tools
                            │  （彼此零依赖，全部向内实现 Port Traits，支持并行编译与随时替换）
                            ▼
 Layer 1（执行内核）   : medal-core（左：Imperative Shell 异步编排 ｜ 右：Functional Core 纯函数）

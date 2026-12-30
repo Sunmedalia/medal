@@ -13,7 +13,6 @@ use std::sync::Arc;
 use medal_core::{
     ContextBudget, CoreError, ModelProvider, ProviderCapabilities, ReasoningEffort, ThinkingConfig,
 };
-use serde::{Deserialize, Serialize};
 
 use crate::anthropic::{AnthropicConfig, AnthropicProvider};
 use crate::azure::{AzureOpenAiConfig, AzureOpenAiProvider};
@@ -25,27 +24,7 @@ use crate::openai::{MaxTokensField, OpenAiConfig, OpenAiProvider, SystemRole};
 use crate::openai_responses::{OpenAiResponsesConfig, OpenAiResponsesProvider};
 use crate::vertex::{VertexConfig, VertexProvider};
 
-/// 底层承载模型的 LLM 线协议分类。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WireProtocol {
-    /// Anthropic Messages API（`/v1/messages`）。
-    AnthropicMessages,
-    /// OpenAI Responses API（`/v1/responses`）。
-    OpenAiResponses,
-    /// OpenAI Chat Completions 及兼容生态（`/v1/chat/completions`）。
-    OpenAiChat,
-    /// 原生 Google Gemini API（`streamGenerateContent?alt=sse`，支持 `thoughtSignature` 与缓存）。
-    GoogleGemini,
-    /// 原生 AWS Bedrock Converse Stream API（AWS SigV4 签名 + 二进制 EventStream）。
-    AwsBedrock,
-    /// 原生 Google Cloud Vertex AI（Google ADC 短期令牌 + Gemini / Claude on Vertex）。
-    GoogleVertex,
-    /// 原生 Azure OpenAI Service（Deployment 路由 + `api-key` / Entra ID）。
-    AzureOpenAi,
-    /// 原生 Ollama API（`/api/chat` NDJSON + `options.num_ctx` + `/api/show` 自动探测窗口）。
-    OllamaNative,
-}
+pub use medal_protocol::WireProtocol;
 
 /// 将模型 ID、线协议、能力画像、成本敏感预算与默认思考配置捆绑的声明式预设。
 #[derive(Debug, Clone, PartialEq, Eq)]

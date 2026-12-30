@@ -1600,6 +1600,18 @@ pub(crate) fn summarize_entry(payload: &EntryPayload) -> String {
         EntryPayload::CompactionCheckpoint {
             estimated_tokens, ..
         } => format!("CompactionCheckpoint(~{estimated_tokens} tokens)"),
+        EntryPayload::ModelAndPolicyChanged {
+            previous,
+            current,
+            provider,
+            previous_mode,
+            current_mode,
+        } => {
+            format!(
+                "ModelAndPolicyChanged({previous} -> {}/{current}, {previous_mode:?} -> {current_mode:?})",
+                provider.as_deref().unwrap_or("?")
+            )
+        }
         EntryPayload::PolicyModeChanged { previous, current } => {
             format!("PolicyModeChanged({previous:?} -> {current:?})")
         }

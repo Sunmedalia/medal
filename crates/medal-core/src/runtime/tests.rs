@@ -188,39 +188,7 @@ async fn reconfigure_swaps_same_model_without_model_changed_and_records_when_mod
     assert_eq!(got_text, "reloaded");
 
     // 2. 切换不同模型时写入 ModelChanged 并发射事件
-    handle
-        .reconfigure(RuntimeReconfigSpec {
-            model_id: "model-b".to_owned(),
-            provider_id: Some("openai".to_owned()),
-            provider: Arc::new(FixedProvider("b-reply")),
-            compactor: Arc::new(DeterministicCompactor),
-            budget: ContextBudget::default(),
-            max_tokens: 8192,
-            thinking: ThinkingConfig::disabled(),
-            cache_ttl: CacheTtl::Standard,
-            max_turn_steps: Some(20),
-            max_turn_duration: None,
-            max_provider_retries: None,
-            max_token_continuations: None,
-            max_todo_closure_nudges: None,
-            doom_loop_warn_threshold: None,
-            doom_loop_break_threshold: None,
-            no_progress_warn_threshold: None,
-            no_progress_break_threshold: None,
-            max_consecutive_error_steps: None,
-            synthesize_on_max_steps: None,
-            restore_mode_on_fork: None,
-            restore_bypass_modes_on_fork: None,
-            read_only_locked: None,
-            lock_model_on_fork: None,
-            lock_thinking_on_fork: None,
-            record_audit_entries: true,
-            registry: None,
-            sandbox: None,
-            policy: None,
-        })
-        .await
-        .unwrap();
+    handle.reconfigure(model_b_spec()).await.unwrap();
 
     assert!(matches!(
         events.recv().await,
@@ -1475,4 +1443,110 @@ async fn reconfigure_record_audit_entries_false_suppresses_spurious_model_change
     assert_eq!(snap.model, "gpt-6.3-astra");
     assert_eq!(snap.provider, None);
     let _ = handle.shutdown().await;
+}
+
+fn model_b_spec() -> RuntimeReconfigSpec {
+    RuntimeReconfigSpec {
+        model_id: "model-b".to_owned(),
+        provider_id: Some("openai".to_owned()),
+        provider: Arc::new(FixedProvider("b-reply")),
+        compactor: Arc::new(DeterministicCompactor),
+        budget: ContextBudget::default(),
+        max_tokens: 8192,
+        thinking: ThinkingConfig::disabled(),
+        cache_ttl: CacheTtl::Standard,
+        max_turn_steps: Some(20),
+        max_turn_duration: None,
+        max_provider_retries: None,
+        max_token_continuations: None,
+        max_todo_closure_nudges: None,
+        doom_loop_warn_threshold: None,
+        doom_loop_break_threshold: None,
+        no_progress_warn_threshold: None,
+        no_progress_break_threshold: None,
+        max_consecutive_error_steps: None,
+        synthesize_on_max_steps: None,
+        restore_mode_on_fork: None,
+        restore_bypass_modes_on_fork: None,
+        read_only_locked: None,
+        lock_model_on_fork: None,
+        lock_thinking_on_fork: None,
+        record_audit_entries: true,
+        registry: None,
+        sandbox: None,
+        policy: None,
+    }
+}
+
+#[tokio::test]
+async fn reconfiguration_is_atomic_and_does_not_wait_for_event_capacity() {
+    let store = Arc::new(MemStore(Mutex::new(BTreeMap::new())));
+    let mut cfg = RuntimeConfig::new("model-a", "sys", ".");
+    cfg.event_channel_capacity = 16;
+    let (handle, mut rx) = AgentRuntime::spawn_new(
+        cfg,
+        RuntimeDeps {
+            provider: Arc::new(FixedProvider("initial")),
+            store: Arc::clone(&store) as Arc<dyn SessionStore>,
+            sandbox: Arc::new(StubSandbox),
+            registry: Arc::new(ToolRegistry::new()),
+            policy: PolicyEngine::safe_defaults().with_mode(PolicyMode::Standard),
+            hooks: Vec::new(),
+            compactor: Arc::new(DeterministicCompactor),
+            estimator: Arc::new(HeuristicTokenEstimator),
+        },
+    )
+    .await
+    .unwrap();
+    let sid = handle.session_id();
+    // Leave only one slot for a two-event change. Snapshot acts as a command barrier.
+    for n in 0..14 {
+        handle.rename_session(format!("session-{n}")).await.unwrap();
+    }
+    let before = handle.snapshot().await.unwrap();
+    assert_eq!(rx.capacity(), 1);
+    let change = || RuntimeReconfigSpec {
+        policy: Some(PolicyEngine::safe_defaults().with_mode(PolicyMode::Plan)),
+        ..model_b_spec()
+    };
+    let result = tokio::time::timeout(Duration::from_secs(2), handle.reconfigure(change()))
+        .await
+        .unwrap();
+    assert!(result.is_err());
+    let after = handle.snapshot().await.unwrap();
+    assert_eq!(before.head_entry_id, after.head_entry_id);
+    assert_eq!(before.model, after.model);
+    assert_eq!(before.policy_mode, after.policy_mode);
+    let count = store.load_entries(&sid).await.unwrap().len();
+    let events = tokio::time::timeout(
+        Duration::from_secs(2),
+        handle.reconfigure_with_events(change()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(
+        events.as_slice(),
+        [
+            AgentEvent::ModelChanged { .. },
+            AgentEvent::PolicyModeChanged { .. }
+        ]
+    ));
+    assert_eq!(rx.capacity(), 1);
+    assert!(matches!(rx.try_recv(), Ok(AgentEvent::SessionReady { .. })));
+    let entries = store.load_entries(&sid).await.unwrap();
+    assert_eq!(entries.len(), count + 1);
+    assert!(matches!(
+        entries.last().unwrap().payload,
+        EntryPayload::ModelAndPolicyChanged { .. }
+    ));
+    let meta = medal_protocol::derive_active_branch_meta(&entries);
+    let live = handle.snapshot().await.unwrap();
+    assert_eq!(meta.model, Some(live.model));
+    assert_eq!(meta.provider, live.provider);
+    assert_eq!(meta.policy_mode, Some(PolicyMode::Plan));
+    let replay = SessionState::from_entries(sid, entries).unwrap();
+    assert_eq!(replay.policy_mode(), Some(live.policy_mode));
+    assert_eq!(replay.model(), Some("model-b"));
+    handle.shutdown().await.unwrap();
 }

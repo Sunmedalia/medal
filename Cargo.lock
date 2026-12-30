@@ -1210,6 +1210,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "medal-app"
+version = "0.0.4"
+dependencies = [
+ "medal-core",
+ "medal-protocol",
+]
+
+[[package]]
 name = "medal-cli"
 version = "0.0.4"
 dependencies = [
@@ -1220,6 +1228,7 @@ dependencies = [
  "fd-lock",
  "futures",
  "ignore",
+ "medal-app",
  "medal-core",
  "medal-protocol",
  "medal-provider",
@@ -1357,7 +1366,6 @@ dependencies = [
  "ignore",
  "medal-core",
  "medal-protocol",
- "medal-provider",
  "pulldown-cmark",
  "ratatui",
  "serde",

@@ -6,7 +6,7 @@ use medal_core::{ContextBreakdown, RewindPoint};
 use medal_protocol::{
     ApprovalDecision, EntryId, PolicyMode, SessionId, TodoItem, ToolCallId, UserQuestionResponse,
 };
-use medal_provider::{ModelPricing, WireProtocol};
+use medal_protocol::{ModelPricing, WireProtocol};
 
 use crate::overlay_auth::{AuthOverlayState, AuthProbeStatus, ProviderAuthItem};
 use crate::overlay_doctor::{DoctorCheckItem, DoctorOverlayState};

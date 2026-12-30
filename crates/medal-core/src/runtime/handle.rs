@@ -3,8 +3,8 @@
 use std::fmt;
 
 use medal_protocol::{
-    Command, ContentBlock, EntryId, PolicyMode, SessionEntry, SessionId, ThinkingConfig,
-    ToolCallId, UserQuestionResponse,
+    AgentEvent, Command, ContentBlock, EntryId, PolicyMode, SessionEntry, SessionId,
+    ThinkingConfig, ToolCallId, UserQuestionResponse,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -19,7 +19,18 @@ pub struct SessionHandle {
     pub(super) cmd_tx: mpsc::Sender<ActorMessage>,
 }
 
+/// 可在回合中即时生效的设置。回合中的审计记录延迟到工具结果之后追加。
+#[derive(Debug, Clone)]
+pub enum LiveSetting {
+    PolicyMode(PolicyMode),
+    Thinking(ThinkingConfig),
+}
+
 pub(super) enum ActorMessage {
+    ApplySetting {
+        setting: LiveSetting,
+        reply: oneshot::Sender<Result<AgentEvent, CoreError>>,
+    },
     Command(Command),
     SwitchModel {
         spec: Box<ModelSwitchSpec>,
@@ -27,7 +38,8 @@ pub(super) enum ActorMessage {
     },
     Reconfigure {
         spec: Box<RuntimeReconfigSpec>,
-        reply: oneshot::Sender<Result<(), CoreError>>,
+        inline_events: bool,
+        reply: oneshot::Sender<Result<Vec<AgentEvent>, CoreError>>,
     },
     UpdateSystemPrompt {
         system_prompt: String,
@@ -50,6 +62,20 @@ impl fmt::Debug for SessionHandle {
 }
 
 impl SessionHandle {
+    /// 返回本次设置的确认事件，不向公共事件流重复投递。
+    pub async fn apply_setting(&self, setting: LiveSetting) -> Result<AgentEvent, CoreError> {
+        let (reply, response) = oneshot::channel();
+        self.cmd_tx
+            .send(ActorMessage::ApplySetting { setting, reply })
+            .await
+            .map_err(|_| CoreError::Config {
+                message: "session runtime channel is closed".to_owned(),
+            })?;
+        response.await.map_err(|_| CoreError::Config {
+            message: "session runtime terminated before acknowledging setting".to_owned(),
+        })?
+    }
+
     /// 返回绑定的会话 ID。
     pub const fn session_id(&self) -> SessionId {
         self.session_id
@@ -147,11 +173,28 @@ impl SessionHandle {
         })?
     }
 
-    /// 在空闲时热重载运行时 Provider、沙箱、策略与预算配置；仅在模型 ID 变更时记录 `ModelChanged`。
+    /// 在空闲时热重载运行时 Provider、沙箱、策略与预算配置。事件通道满时在提交前返回错误。
     pub async fn reconfigure(&self, spec: RuntimeReconfigSpec) -> Result<(), CoreError> {
+        self.submit_reconfiguration(spec, false).await.map(drop)
+    }
+
+    /// 将本次变更通知与确认一同返回，不写入事件队列，也不消费其他命令的事件。
+    pub async fn reconfigure_with_events(
+        &self,
+        spec: RuntimeReconfigSpec,
+    ) -> Result<Vec<AgentEvent>, CoreError> {
+        self.submit_reconfiguration(spec, true).await
+    }
+
+    async fn submit_reconfiguration(
+        &self,
+        spec: RuntimeReconfigSpec,
+        inline_events: bool,
+    ) -> Result<Vec<AgentEvent>, CoreError> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(ActorMessage::Reconfigure {
+                inline_events,
                 spec: Box::new(spec),
                 reply: tx,
             })

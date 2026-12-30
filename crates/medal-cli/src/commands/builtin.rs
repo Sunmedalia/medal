@@ -863,11 +863,28 @@ pub fn render_export_content(
                 previous,
                 current,
                 provider,
+            }
+            | EntryPayload::ModelAndPolicyChanged {
+                previous,
+                current,
+                provider,
+                ..
             } => {
                 if let Some(pid) = provider {
                     let _ = writeln!(md, "> Model changed: `{previous}` -> `{pid}/{current}`\n");
                 } else {
                     let _ = writeln!(md, "> Model changed: `{previous}` -> `{current}`\n");
+                }
+                if let EntryPayload::ModelAndPolicyChanged {
+                    previous_mode,
+                    current_mode,
+                    ..
+                } = &entry.payload
+                {
+                    let _ = writeln!(
+                        md,
+                        "> Mode changed: `{previous_mode:?}` -> `{current_mode:?}`\n"
+                    );
                 }
             }
             EntryPayload::PolicyModeChanged { previous, current } => {
@@ -1040,14 +1057,8 @@ async fn handle_effort_cmd<S: CommandSink>(
         return Ok(());
     };
     let thinking = parse_thinking_spec(raw)?;
-    ctx.handle.set_thinking(thinking).await?;
-    ctx.cfg.thinking = drain_local_ack(ctx.events, ctx.renderer, |evt| match evt {
-        AgentEvent::ThinkingChanged { thinking } => Some(thinking.clone()),
-        _ => None,
-    })
-    .await?
-    .ok_or_else(|| CliError::Config("thinking setting was not changed".into()))?;
-    Ok(())
+    let event = medal_app::apply_thinking(ctx.handle, thinking, &mut ctx.cfg.thinking).await?;
+    ctx.renderer.render_event(&event)
 }
 
 async fn handle_mode_cmd<S: CommandSink>(
@@ -1117,22 +1128,15 @@ async fn apply_policy_mode<S: CommandSink>(
             "cannot change mode under --sandbox read-only".into(),
         ));
     }
-    ctx.handle.set_policy_mode(target).await?;
-    if let Some(mode) = drain_local_ack(ctx.events, ctx.renderer, |evt| match evt {
-        AgentEvent::PolicyModeChanged { current, .. } => Some(*current),
-        _ => None,
-    })
-    .await?
-    {
-        if mode != PolicyMode::Plan {
-            *ctx.previous_non_plan_mode = Some(mode);
-        }
-        *ctx.policy_mode = mode;
-        ctx.cfg.policy_mode = mode;
-    } else {
-        return Err(CliError::Config("permission mode was not changed".into()));
-    }
-    Ok(())
+    let event = medal_app::apply_policy_mode(
+        ctx.handle,
+        target,
+        &mut ctx.cfg.policy_mode,
+        ctx.policy_mode,
+        ctx.previous_non_plan_mode,
+    )
+    .await?;
+    ctx.renderer.render_event(&event)
 }
 
 async fn handle_permissions_cmd<S: CommandSink>(

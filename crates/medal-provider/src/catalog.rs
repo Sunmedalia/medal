@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use medal_core::{ContextBudget, CoreError, ModelProvider, ProviderCapabilities};
+#[cfg(test)]
 use medal_protocol::TokenUsage;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -33,33 +34,7 @@ use crate::vertex::{VertexConfig, VertexProvider};
 /// `models.dev` 官方公开模型目录 JSON 地址。
 pub const MODELS_DEV_API_URL: &str = "https://models.dev/api.json";
 
-/// 按百万 Token（MTok）计价的模型成本表，用于基于 [`TokenUsage`] 估算费用。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
-pub struct ModelPricing {
-    /// 常规未缓存输入 Token 单价（USD / 1M tokens）。
-    pub input_per_mtok: f64,
-    /// 输出 Token 单价（USD / 1M tokens）。
-    pub output_per_mtok: f64,
-    /// Prompt Cache 读取单价（若厂商未提供，按常规输入单价折算）。
-    pub cache_read_per_mtok: Option<f64>,
-    /// Prompt Cache 写入单价（若厂商未提供，按常规输入单价折算）。
-    pub cache_write_per_mtok: Option<f64>,
-}
-
-impl ModelPricing {
-    /// 根据 [`TokenUsage`] 估算本次请求的费用（单位：美元 USD）。
-    #[allow(clippy::cast_precision_loss)]
-    pub fn estimate_cost_usd(&self, usage: TokenUsage) -> f64 {
-        const MTOK: f64 = 1_000_000.0;
-        let input_cost = (usage.input_tokens as f64 / MTOK) * self.input_per_mtok;
-        let output_cost = (usage.output_tokens as f64 / MTOK) * self.output_per_mtok;
-        let cache_read_rate = self.cache_read_per_mtok.unwrap_or(self.input_per_mtok);
-        let cache_write_rate = self.cache_write_per_mtok.unwrap_or(self.input_per_mtok);
-        let cache_read_cost = (usage.cache_read_tokens as f64 / MTOK) * cache_read_rate;
-        let cache_write_cost = (usage.cache_write_tokens as f64 / MTOK) * cache_write_rate;
-        input_cost + output_cost + cache_read_cost + cache_write_cost
-    }
-}
+pub use medal_protocol::ModelPricing;
 
 /// 目录中单个提供商名下某个模型的标准化元数据与协议方言提示。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

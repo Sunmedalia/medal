@@ -11,6 +11,8 @@ pub mod control;
 pub mod dag;
 pub mod id;
 pub mod message;
+pub mod model;
+pub use model::{ModelPricing, WireProtocol};
 pub mod policy;
 pub mod session;
 pub mod text;

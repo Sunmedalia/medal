@@ -1495,6 +1495,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn combined_change_matches_incremental_index_and_replay() {
+        use medal_protocol::PolicyMode;
+        let dir = tempdir().unwrap();
+        let store = JsonlSessionStore::new(dir.path());
+        let sid = SessionId::new();
+        let root = SessionEntry::new(
+            None,
+            100,
+            EntryPayload::SessionCreated {
+                model: "shared-model".into(),
+                provider: Some("old".into()),
+                system_prompt: "sys".into(),
+                workspace_root: None,
+                thinking: None,
+                policy_mode: Some(PolicyMode::Standard),
+            },
+        );
+        let change = SessionEntry::new(
+            Some(root.id),
+            200,
+            EntryPayload::ModelAndPolicyChanged {
+                previous: "shared-model".into(),
+                current: "shared-model".into(),
+                provider: Some("new".into()),
+                previous_mode: PolicyMode::Standard,
+                current_mode: PolicyMode::Plan,
+            },
+        );
+        store.append(&sid, &root).await.unwrap();
+        store.append(&sid, &change).await.unwrap();
+        store.reset_parse_count();
+        let indexed = store.list_sessions().await.unwrap();
+        assert_eq!(store.parse_count(), 0);
+        let entries = store.load_entries(&sid).await.unwrap();
+        assert_eq!(entries, vec![root, change]);
+        let meta = medal_protocol::build_session_meta(sid, &entries).unwrap();
+        assert_eq!(meta.provider.as_deref(), Some("new"));
+        assert_eq!(meta.policy_mode, Some(PolicyMode::Plan));
+        assert_eq!(indexed, vec![meta]);
+    }
+
+    #[tokio::test]
     async fn session_meta_tracks_latest_model_rename_and_workspace_root() {
         let dir = tempdir().unwrap();
         let store = JsonlSessionStore::new(dir.path());

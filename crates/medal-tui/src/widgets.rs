@@ -738,8 +738,8 @@ mod tests {
     use crate::state::{ActiveToolState, TuiConfig, TuiSessionInfo};
     use crate::status_bar::StatusBarConfig;
     use medal_core::ThinkingMode;
+    use medal_protocol::WireProtocol;
     use medal_protocol::{PolicyMode, SessionId, TokenUsage};
-    use medal_provider::WireProtocol;
 
     #[test]
     fn inline_short_viewport_guards_pop_h_and_fullscreen_expands_live_tools() {

@@ -239,7 +239,26 @@ impl SessionState {
             _ => None,
         };
 
-        match &entry.payload {
+        self.apply_metadata(&entry.payload);
+        let jumped_branch = self.head.is_some() && entry.parent_id != self.head;
+        let id = entry.id;
+        self.entries.insert(id, entry);
+        self.order.push(id);
+        if let Some(target_id) = branch_switch_target {
+            self.head = Some(target_id);
+            self.recompute_active_branch_metadata();
+        } else {
+            self.head = Some(id);
+            if jumped_branch {
+                // 兼容旧版无 BranchSwitched 节点的分叉日志：头指针跳转分支时同步重算活跃分支元数据
+                self.recompute_active_branch_metadata();
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_metadata(&mut self, payload: &EntryPayload) {
+        match payload {
             EntryPayload::SessionCreated {
                 model,
                 provider,
@@ -267,7 +286,16 @@ impl SessionState {
                 previous,
                 current,
                 provider,
+            }
+            | EntryPayload::ModelAndPolicyChanged {
+                previous,
+                current,
+                provider,
+                ..
             } => {
+                if let EntryPayload::ModelAndPolicyChanged { current_mode, .. } = payload {
+                    self.policy_mode = Some(*current_mode);
+                }
                 self.model = Some(current.clone());
                 if provider.is_some() {
                     self.provider.clone_from(provider);
@@ -298,22 +326,6 @@ impl SessionState {
             }
             _ => {}
         }
-
-        let jumped_branch = self.head.is_some() && entry.parent_id != self.head;
-        let id = entry.id;
-        self.entries.insert(id, entry);
-        self.order.push(id);
-        if let Some(target_id) = branch_switch_target {
-            self.head = Some(target_id);
-            self.recompute_active_branch_metadata();
-        } else {
-            self.head = Some(id);
-            if jumped_branch {
-                // 兼容旧版无 BranchSwitched 节点的分叉日志：头指针跳转分支时同步重算活跃分支元数据
-                self.recompute_active_branch_metadata();
-            }
-        }
-        Ok(())
     }
 
     /// 非破坏式分叉：将活跃分支指针 `head` 拨回到任意历史节点，并按新活跃分支重算元数据。
