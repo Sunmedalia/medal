@@ -1,0 +1,227 @@
+//! 异步会话外部控制句柄（[`SessionHandle`]）与 Actor 内部消息协议。
+
+use std::fmt;
+
+use medal_protocol::{
+    Command, ContentBlock, EntryId, PolicyMode, SessionEntry, SessionId, ThinkingConfig,
+    ToolCallId, UserQuestionResponse,
+};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::error::CoreError;
+
+use super::config::{ModelSwitchSpec, RuntimeReconfigSpec, SessionSnapshot};
+
+/// 供外层（CLI / TUI / SDK）驱动会话运行时的并发安全控制句柄。
+#[derive(Clone)]
+pub struct SessionHandle {
+    pub(super) session_id: SessionId,
+    pub(super) cmd_tx: mpsc::Sender<ActorMessage>,
+}
+
+pub(super) enum ActorMessage {
+    Command(Command),
+    SwitchModel {
+        spec: Box<ModelSwitchSpec>,
+        reply: oneshot::Sender<Result<(), CoreError>>,
+    },
+    Reconfigure {
+        spec: Box<RuntimeReconfigSpec>,
+        reply: oneshot::Sender<Result<(), CoreError>>,
+    },
+    UpdateSystemPrompt {
+        system_prompt: String,
+        reply: oneshot::Sender<Result<(), CoreError>>,
+    },
+    Snapshot {
+        reply: oneshot::Sender<Result<SessionSnapshot, CoreError>>,
+    },
+    ActiveBranch {
+        reply: oneshot::Sender<Result<Vec<SessionEntry>, CoreError>>,
+    },
+}
+
+impl fmt::Debug for SessionHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionHandle")
+            .field("session_id", &self.session_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SessionHandle {
+    /// 返回绑定的会话 ID。
+    pub const fn session_id(&self) -> SessionId {
+        self.session_id
+    }
+
+    /// 发送任意协议 [`Command`] 到会话运行时。
+    pub async fn send(&self, cmd: Command) -> Result<(), CoreError> {
+        self.cmd_tx
+            .send(ActorMessage::Command(cmd))
+            .await
+            .map_err(|_| CoreError::Config {
+                message: "session runtime channel is closed".to_owned(),
+            })
+    }
+
+    /// 发起一轮纯文本对话 Turn。
+    pub async fn prompt(&self, text: impl Into<String>) -> Result<(), CoreError> {
+        self.prompt_blocks(vec![ContentBlock::text(text)]).await
+    }
+
+    /// 使用多内容块发起一轮对话 Turn。
+    pub async fn prompt_blocks(&self, content: Vec<ContentBlock>) -> Result<(), CoreError> {
+        self.send(Command::Prompt { content }).await
+    }
+
+    /// 在 Turn 运行中途注入纠偏引导内容。
+    pub async fn steer(&self, text: impl Into<String>) -> Result<(), CoreError> {
+        self.send(Command::Steer {
+            content: vec![ContentBlock::text(text)],
+        })
+        .await
+    }
+
+    /// 取消当前正在运行的 Turn。
+    pub async fn cancel(&self) -> Result<(), CoreError> {
+        self.send(Command::Cancel).await
+    }
+
+    /// 回复挂起的人工审批请求。
+    pub async fn approve_tool(
+        &self,
+        call_id: ToolCallId,
+        decision: medal_protocol::ApprovalDecision,
+    ) -> Result<(), CoreError> {
+        self.send(Command::ApproveTool { call_id, decision }).await
+    }
+
+    /// 回复挂起的 `ask_user` 用户提问请求。
+    pub async fn answer_user_question(
+        &self,
+        call_id: ToolCallId,
+        response: UserQuestionResponse,
+    ) -> Result<(), CoreError> {
+        self.send(Command::AnswerUserQuestion { call_id, response })
+            .await
+    }
+
+    /// 运行中动态切换 [`PolicyMode`]（支持切入/退出 Bypass 或 `Plan` 模式并在会话日志审计留痕）。
+    pub async fn set_policy_mode(&self, mode: PolicyMode) -> Result<(), CoreError> {
+        self.send(Command::SetPolicyMode { mode }).await
+    }
+
+    /// 动态更新推理/思考配置（如 `/effort`）。
+    pub async fn set_thinking(&self, thinking: ThinkingConfig) -> Result<(), CoreError> {
+        self.send(Command::SetThinking { thinking }).await
+    }
+
+    /// 更新当前会话标题并写入事件日志（如 `/rename`）。
+    pub async fn rename_session(&self, title: impl Into<String>) -> Result<(), CoreError> {
+        self.send(Command::RenameSession {
+            title: title.into(),
+        })
+        .await
+    }
+
+    /// 清空当前会话已授予的工具级临时放行许可。
+    pub async fn clear_session_approvals(&self) -> Result<(), CoreError> {
+        self.send(Command::ClearSessionApprovals).await
+    }
+
+    /// 在空闲时热切换当前会话的底层模型与 Provider，并写入 `ModelChanged` 审计节点。
+    pub async fn switch_model(&self, spec: ModelSwitchSpec) -> Result<(), CoreError> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ActorMessage::SwitchModel {
+                spec: Box::new(spec),
+                reply: tx,
+            })
+            .await
+            .map_err(|_| CoreError::Config {
+                message: "session runtime channel is closed".to_owned(),
+            })?;
+        rx.await.map_err(|_| CoreError::Config {
+            message: "session runtime terminated before acknowledging model switch".to_owned(),
+        })?
+    }
+
+    /// 在空闲时热重载运行时 Provider、沙箱、策略与预算配置；仅在模型 ID 变更时记录 `ModelChanged`。
+    pub async fn reconfigure(&self, spec: RuntimeReconfigSpec) -> Result<(), CoreError> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ActorMessage::Reconfigure {
+                spec: Box::new(spec),
+                reply: tx,
+            })
+            .await
+            .map_err(|_| CoreError::Config {
+                message: "session runtime channel is closed".to_owned(),
+            })?;
+        rx.await.map_err(|_| CoreError::Config {
+            message: "session runtime terminated before acknowledging reconfiguration".to_owned(),
+        })?
+    }
+
+    /// 在空闲时热更新当前会话的系统提示词（用于 `/memory reload` 或 `/settings load_project_memory` 立即生效）。
+    pub async fn update_system_prompt(&self, system_prompt: String) -> Result<(), CoreError> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ActorMessage::UpdateSystemPrompt {
+                system_prompt,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| CoreError::Config {
+                message: "session runtime channel is closed".to_owned(),
+            })?;
+        rx.await.map_err(|_| CoreError::Config {
+            message: "session runtime terminated before acknowledging system prompt update"
+                .to_owned(),
+        })?
+    }
+
+    /// 获取当前运行时的只读全量状态快照（上下文拆解、工具表、策略模式与回退点）。
+    pub async fn snapshot(&self) -> Result<SessionSnapshot, CoreError> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ActorMessage::Snapshot { reply: tx })
+            .await
+            .map_err(|_| CoreError::Config {
+                message: "session runtime channel is closed".to_owned(),
+            })?;
+        rx.await.map_err(|_| CoreError::Config {
+            message: "session runtime terminated before returning snapshot".to_owned(),
+        })?
+    }
+
+    /// 返回当前活跃分支从根节点到 `HEAD` 的正序持久化条目列表（用于 TUI 会话重放）。
+    pub async fn active_branch(&self) -> Result<Vec<SessionEntry>, CoreError> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ActorMessage::ActiveBranch { reply: tx })
+            .await
+            .map_err(|_| CoreError::Config {
+                message: "session runtime channel is closed".to_owned(),
+            })?;
+        rx.await.map_err(|_| CoreError::Config {
+            message: "session runtime terminated before returning active branch".to_owned(),
+        })?
+    }
+
+    /// 在空闲时主动触发上下文压缩。
+    pub async fn compact(&self, instructions: Option<String>) -> Result<(), CoreError> {
+        self.send(Command::Compact { instructions }).await
+    }
+
+    /// 在空闲时将活跃分支 `HEAD` 无损切换至历史节点。
+    pub async fn fork(&self, from_entry_id: EntryId) -> Result<(), CoreError> {
+        self.send(Command::Fork { from_entry_id }).await
+    }
+
+    /// 优雅关闭会话运行时。
+    pub async fn shutdown(&self) -> Result<(), CoreError> {
+        self.send(Command::Shutdown).await
+    }
+}

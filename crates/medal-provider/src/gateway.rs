@@ -176,6 +176,106 @@ fn apply_gateway_model_fields(seed: &CatalogModelEntry, model: &Value) -> Catalo
     merged
 }
 
+fn gemini_models_url(base: &str) -> Result<Url, ProviderError> {
+    let mut url = Url::parse(base).map_err(|err| ProviderError::InvalidRequest {
+        message: format!("invalid Gemini base URL: {err}"),
+    })?;
+    let path = url.path().trim_end_matches('/');
+    url.set_path(&format!("{path}/v1beta/models"));
+    Ok(url)
+}
+
+fn ollama_tags_url(base: &str) -> Result<Url, ProviderError> {
+    let mut url = Url::parse(base).map_err(|err| ProviderError::InvalidRequest {
+        message: format!("invalid Ollama base URL: {err}"),
+    })?;
+    let path = url.path().trim_end_matches('/');
+    url.set_path(&format!("{path}/api/tags"));
+    Ok(url)
+}
+
+fn parse_gemini_discovered_models(
+    provider_id: &str,
+    base_url: &str,
+    data: &Value,
+) -> Vec<CatalogModelEntry> {
+    let Some(items) = data["models"].as_array() else {
+        return Vec::new();
+    };
+    let norm_provider = provider_id.trim().to_ascii_lowercase();
+    items
+        .iter()
+        .filter_map(|item| {
+            let raw_name = item["name"].as_str()?.trim();
+            let id = raw_name.strip_prefix("models/").unwrap_or(raw_name);
+            if id.is_empty() {
+                return None;
+            }
+            let display_name = item["displayName"].as_str().unwrap_or(id).to_owned();
+            let context_window = item["inputTokenLimit"].as_u64().unwrap_or(1_048_576);
+            let max_output_tokens = item["outputTokenLimit"].as_u64().unwrap_or(65_536);
+            Some(CatalogModelEntry {
+                provider_id: norm_provider.clone(),
+                model_id: id.to_owned(),
+                display_name,
+                protocol: WireProtocol::GoogleGemini,
+                base_url: Some(base_url.to_owned()),
+                env_vars: vec!["GEMINI_API_KEY".to_owned()],
+                capabilities: ProviderCapabilities {
+                    context_window,
+                    max_output_tokens,
+                    supports_thinking: true,
+                    supports_prompt_cache: true,
+                    supports_tool_use: true,
+                },
+                preserve_reasoning_content: false,
+                supports_temperature: true,
+                pricing: None,
+                max_compaction_trigger_tokens: None,
+            })
+        })
+        .collect()
+}
+
+fn parse_ollama_discovered_models(
+    provider_id: &str,
+    base_url: &str,
+    data: &Value,
+) -> Vec<CatalogModelEntry> {
+    let Some(items) = data["models"].as_array() else {
+        return Vec::new();
+    };
+    let norm_provider = provider_id.trim().to_ascii_lowercase();
+    items
+        .iter()
+        .filter_map(|item| {
+            let id = item["name"].as_str()?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            Some(CatalogModelEntry {
+                provider_id: norm_provider.clone(),
+                model_id: id.to_owned(),
+                display_name: id.to_owned(),
+                protocol: WireProtocol::OllamaNative,
+                base_url: Some(base_url.to_owned()),
+                env_vars: Vec::new(),
+                capabilities: ProviderCapabilities {
+                    context_window: 32_768,
+                    max_output_tokens: 8_192,
+                    supports_thinking: true,
+                    supports_prompt_cache: false,
+                    supports_tool_use: true,
+                },
+                preserve_reasoning_content: false,
+                supports_temperature: true,
+                pricing: None,
+                max_compaction_trigger_tokens: None,
+            })
+        })
+        .collect()
+}
+
 fn anthropic_models_url(base: &str) -> Result<Url, ProviderError> {
     let mut url = Url::parse(base).map_err(|err| ProviderError::InvalidRequest {
         message: format!("invalid Anthropic base URL: {err}"),
@@ -286,6 +386,7 @@ fn parse_anthropic_discovered_models(
 }
 
 /// 探测指定提供商或自定义网关的连通性与鉴权状态，并在支持时解析远端 `/models` 目录。
+#[allow(clippy::too_many_lines)]
 pub async fn probe_provider_connection(
     protocol: WireProtocol,
     provider_id: &str,
@@ -297,7 +398,13 @@ pub async fn probe_provider_connection(
 
     let url = match protocol {
         WireProtocol::AnthropicMessages => anthropic_models_url(base_url),
-        WireProtocol::OpenAiChat | WireProtocol::OpenAiResponses => endpoint(base_url, "models"),
+        WireProtocol::GoogleGemini => gemini_models_url(base_url),
+        WireProtocol::OllamaNative => ollama_tags_url(base_url),
+        WireProtocol::OpenAiChat
+        | WireProtocol::OpenAiResponses
+        | WireProtocol::AzureOpenAi
+        | WireProtocol::AwsBedrock
+        | WireProtocol::GoogleVertex => endpoint(base_url, "models"),
     };
     let url = match url {
         Ok(u) => u,
@@ -352,7 +459,25 @@ pub async fn probe_provider_connection(
                     }
                 }
             }
-            WireProtocol::OpenAiChat | WireProtocol::OpenAiResponses => {
+            WireProtocol::GoogleGemini => {
+                if let Some(key) = cleaned_key {
+                    req.header("x-goog-api-key", key)
+                } else {
+                    req
+                }
+            }
+            WireProtocol::AzureOpenAi => {
+                if let Some(key) = cleaned_key {
+                    req.header("api-key", key)
+                } else {
+                    req
+                }
+            }
+            WireProtocol::OllamaNative => req,
+            WireProtocol::OpenAiChat
+            | WireProtocol::OpenAiResponses
+            | WireProtocol::AwsBedrock
+            | WireProtocol::GoogleVertex => {
                 if let Some(key) = cleaned_key {
                     req.bearer_auth(key)
                 } else {
@@ -411,7 +536,17 @@ async fn handle_probe_response(
                     WireProtocol::AnthropicMessages => {
                         parse_anthropic_discovered_models(provider_id, base_url, &data)
                     }
-                    WireProtocol::OpenAiChat | WireProtocol::OpenAiResponses => {
+                    WireProtocol::GoogleGemini => {
+                        parse_gemini_discovered_models(provider_id, base_url, &data)
+                    }
+                    WireProtocol::OllamaNative => {
+                        parse_ollama_discovered_models(provider_id, base_url, &data)
+                    }
+                    WireProtocol::OpenAiChat
+                    | WireProtocol::OpenAiResponses
+                    | WireProtocol::AzureOpenAi
+                    | WireProtocol::AwsBedrock
+                    | WireProtocol::GoogleVertex => {
                         parse_openai_discovered_models(provider_id, protocol, base_url, &data)
                     }
                 };

@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use medal_protocol::{ToolCallId, ToolOutputBlock};
+use medal_protocol::{ToolCallId, ToolOutputBlock, ceil_char_boundary, floor_char_boundary};
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
 
@@ -185,28 +185,7 @@ fn snap_tail_to_line_boundary(text: &str, pos: usize) -> usize {
     }
 }
 
-// 自研 UTF-8 字符边界定位函数，兼顾 Rust 1.88 MSRV（不依赖高版本标准库专属方法）。
-fn floor_char_boundary(s: &str, idx: usize) -> usize {
-    if idx >= s.len() {
-        return s.len();
-    }
-    let mut pos = idx;
-    while pos > 0 && !s.is_char_boundary(pos) {
-        pos -= 1;
-    }
-    pos
-}
-
-fn ceil_char_boundary(s: &str, idx: usize) -> usize {
-    if idx >= s.len() {
-        return s.len();
-    }
-    let mut pos = idx;
-    while pos < s.len() && !s.is_char_boundary(pos) {
-        pos += 1;
-    }
-    pos
-}
+// UTF-8 字符边界定位统一委托 `medal_protocol::text`。
 
 async fn write_spill_file(dir: &Path, call_id: &ToolCallId, content: &str) -> Option<String> {
     if let Err(err) = fs::create_dir_all(dir).await {

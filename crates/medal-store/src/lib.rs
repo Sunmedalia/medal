@@ -6,13 +6,13 @@
 //!   `sync_data` 刷盘、按会话串行写入锁与崩溃截断尾行恢复；
 //! - [`MemorySessionStore`]：面向单元测试、子代理或无磁盘场景的纯内存存储。
 
+mod blob;
 mod jsonl;
 mod memory;
 
-use std::collections::{HashMap, HashSet};
+use medal_protocol::{SessionEntry, SessionId, SessionMeta};
 
-use medal_protocol::{ContentBlock, EntryId, EntryPayload, SessionEntry, SessionId, SessionMeta};
-
+pub use blob::{DEFAULT_BLOB_OFFLOAD_THRESHOLD_BYTES, FileBlobStore, MemoryBlobStore, sha256_hex};
 pub use jsonl::JsonlSessionStore;
 pub use memory::MemorySessionStore;
 
@@ -21,119 +21,18 @@ pub(crate) fn sort_sessions_desc(metas: &mut [SessionMeta]) {
     metas.sort_by_key(|meta| std::cmp::Reverse(meta.updated_at_ms));
 }
 
-/// 共享元数据提取辅助函数：从会话事件流的**当前活跃分支**汇总 [`SessionMeta`]，避免废弃分叉污染模型/标题。
+/// 共享元数据提取辅助函数：委托协议层权威实现，从当前活跃分支汇总 [`SessionMeta`]。
 pub(crate) fn build_session_meta(
     session_id: SessionId,
     entries: &[SessionEntry],
 ) -> Option<SessionMeta> {
-    let first = entries.first()?;
-    let last = entries.last()?;
-
-    let active_entries = extract_active_branch_entries(entries);
-    let source = if active_entries.is_empty() {
-        entries.iter().collect::<Vec<_>>()
-    } else {
-        active_entries
-    };
-
-    let mut initial_model = String::new();
-    let mut latest_model: Option<String> = None;
-    let mut workspace_root: Option<String> = None;
-    let mut explicit_title: Option<String> = None;
-    let mut first_user_title: Option<String> = None;
-
-    for entry in source {
-        match &entry.payload {
-            EntryPayload::SessionCreated {
-                model,
-                workspace_root: ws,
-                ..
-            } => {
-                initial_model.clone_from(model);
-                workspace_root.clone_from(ws);
-            }
-            EntryPayload::ModelChanged { current, .. } => {
-                latest_model = Some(current.clone());
-            }
-            EntryPayload::SessionRenamed { title } => {
-                explicit_title = Some(title.clone());
-            }
-            EntryPayload::UserMessage { content } if first_user_title.is_none() => {
-                first_user_title = extract_title_from_blocks(content);
-            }
-            _ => {}
-        }
-    }
-
-    Some(SessionMeta {
-        id: session_id,
-        title: explicit_title.or(first_user_title),
-        model: latest_model.unwrap_or(initial_model),
-        workspace_root,
-        created_at_ms: first.timestamp_ms,
-        updated_at_ms: last.timestamp_ms,
-        entry_count: entries.len(),
-    })
-}
-
-fn extract_active_branch_entries(entries: &[SessionEntry]) -> Vec<&SessionEntry> {
-    let mut by_id: HashMap<EntryId, &SessionEntry> = HashMap::with_capacity(entries.len());
-    let mut head: Option<EntryId> = None;
-
-    for entry in entries {
-        by_id.insert(entry.id, entry);
-        match &entry.payload {
-            EntryPayload::BranchSwitched { target_entry_id }
-                if by_id.contains_key(target_entry_id) =>
-            {
-                head = Some(*target_entry_id);
-            }
-            _ => {
-                head = Some(entry.id);
-            }
-        }
-    }
-
-    let Some(mut cursor) = head else {
-        return Vec::new();
-    };
-    let mut visited = HashSet::new();
-    let mut reversed = Vec::new();
-    while visited.insert(cursor) {
-        let Some(&entry) = by_id.get(&cursor) else {
-            break;
-        };
-        reversed.push(entry);
-        match entry.parent_id {
-            Some(parent) => cursor = parent,
-            None => break,
-        }
-    }
-    reversed.reverse();
-    reversed
-}
-
-fn extract_title_from_blocks(blocks: &[ContentBlock]) -> Option<String> {
-    for block in blocks {
-        if let ContentBlock::Text { text } = block {
-            let normalized: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            if normalized.is_empty() {
-                continue;
-            }
-            let mut chars = normalized.chars();
-            let prefix: String = chars.by_ref().take(60).collect();
-            return Some(if chars.next().is_some() {
-                format!("{prefix}...")
-            } else {
-                prefix
-            });
-        }
-    }
-    None
+    medal_protocol::build_session_meta(session_id, entries)
 }
 
 #[cfg(test)]
 mod tests {
+    use medal_protocol::{ContentBlock, EntryPayload};
+
     use super::*;
 
     #[test]

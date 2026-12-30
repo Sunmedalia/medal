@@ -17,11 +17,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::anthropic::{AnthropicConfig, AnthropicProvider};
+use crate::azure::{AzureOpenAiConfig, AzureOpenAiProvider};
+use crate::bedrock::{BedrockConfig, BedrockProvider};
+use crate::gemini::{DEFAULT_GEMINI_BASE_URL, GeminiConfig, GeminiProvider};
+use crate::ollama::{DEFAULT_OLLAMA_BASE_URL, OllamaConfig, OllamaProvider};
 use crate::openai::{
     ChatReasoningStyle, OpenAiConfig, OpenAiProvider, ReasoningHistoryPolicy, TemperaturePolicy,
 };
 use crate::openai_responses::{OpenAiResponsesConfig, OpenAiResponsesProvider};
 use crate::preset::WireProtocol;
+use crate::vertex::{VertexConfig, VertexProvider};
 
 /// `models.dev` 官方公开模型目录 JSON 地址。
 pub const MODELS_DEV_API_URL: &str = "https://models.dev/api.json";
@@ -391,6 +396,7 @@ pub fn build_provider_from_catalog_entry(
 
 /// 同 [`build_provider_from_catalog_entry`]，允许调用方传入已校验的 `allow_keyless` 标志
 /// （用于非回环内网自定义网关，避免上游覆写 `entry.base_url` 后误拒合法无密钥网关）。
+#[allow(clippy::too_many_lines)]
 pub fn build_provider_from_catalog_entry_with_keyless(
     entry: &CatalogModelEntry,
     api_key: Option<String>,
@@ -496,6 +502,55 @@ pub fn build_provider_from_catalog_entry_with_keyless(
             cfg.capabilities = entry.capabilities.clone();
             Ok(Arc::new(OpenAiProvider::new(cfg)?))
         }
+        WireProtocol::GoogleGemini => {
+            let key = cleaned_key.ok_or_else(|| CoreError::Config {
+                message: format!(
+                    "model '{}/{}' requires a Gemini API key",
+                    entry.provider_id, entry.model_id
+                ),
+            })?;
+            let mut cfg = GeminiConfig::new(key).with_base_url(base_url);
+            cfg.capabilities = entry.capabilities.clone();
+            Ok(Arc::new(GeminiProvider::new(cfg)?))
+        }
+        WireProtocol::AwsBedrock => {
+            let region = std::env::var("AWS_REGION")
+                .or_else(|_| std::env::var("AWS_DEFAULT_REGION"))
+                .unwrap_or_else(|_| "us-east-1".to_owned());
+            let mut cfg = BedrockConfig::from_env(region);
+            if has_custom_base {
+                cfg = cfg.with_endpoint(base_url);
+            }
+            cfg.capabilities = entry.capabilities.clone();
+            Ok(Arc::new(BedrockProvider::new(cfg)?))
+        }
+        WireProtocol::GoogleVertex => {
+            let project = std::env::var("GOOGLE_CLOUD_PROJECT")
+                .or_else(|_| std::env::var("VERTEX_PROJECT_ID"))
+                .unwrap_or_default();
+            let location = std::env::var("GOOGLE_CLOUD_LOCATION")
+                .or_else(|_| std::env::var("VERTEX_LOCATION"))
+                .unwrap_or_else(|_| "us-central1".to_owned());
+            let mut cfg = VertexConfig::new(project, location);
+            cfg.capabilities = entry.capabilities.clone();
+            Ok(Arc::new(VertexProvider::new(cfg)?))
+        }
+        WireProtocol::AzureOpenAi => {
+            let key = cleaned_key.ok_or_else(|| CoreError::Config {
+                message: format!(
+                    "model '{}/{}' requires an Azure OpenAI API key",
+                    entry.provider_id, entry.model_id
+                ),
+            })?;
+            let mut cfg = AzureOpenAiConfig::with_api_key(base_url, key);
+            cfg.capabilities = entry.capabilities.clone();
+            Ok(Arc::new(AzureOpenAiProvider::new(cfg)?))
+        }
+        WireProtocol::OllamaNative => {
+            let mut cfg = OllamaConfig::default().with_base_url(base_url);
+            cfg.capabilities = entry.capabilities.clone();
+            Ok(Arc::new(OllamaProvider::new(cfg)?))
+        }
     }
 }
 
@@ -596,6 +651,22 @@ fn parse_pricing(cost_val: Option<&Value>) -> Option<ModelPricing> {
 fn infer_wire_protocol(provider_id: &str, npm: &str, model_id: &str) -> WireProtocol {
     if provider_id == "anthropic" || npm.contains("anthropic") {
         WireProtocol::AnthropicMessages
+    } else if provider_id == "google" || provider_id == "gemini" || npm == "@ai-sdk/google" {
+        WireProtocol::GoogleGemini
+    } else if provider_id == "google-vertex"
+        || provider_id == "vertex"
+        || npm.contains("google-vertex")
+    {
+        WireProtocol::GoogleVertex
+    } else if provider_id == "amazon-bedrock"
+        || provider_id == "bedrock"
+        || npm.contains("amazon-bedrock")
+    {
+        WireProtocol::AwsBedrock
+    } else if provider_id == "azure" || npm == "@ai-sdk/azure" {
+        WireProtocol::AzureOpenAi
+    } else if provider_id == "ollama" {
+        WireProtocol::OllamaNative
     } else if provider_id == "openai" || npm == "@ai-sdk/openai" {
         let lower = model_id.to_ascii_lowercase();
         if lower.starts_with("gpt-6")
@@ -618,6 +689,10 @@ fn default_base_url_for_provider(provider_id: &str) -> Option<&'static str> {
         "anthropic" => Some("https://api.anthropic.com"),
         "openai" => Some("https://api.openai.com/v1"),
         "deepseek" => Some("https://api.deepseek.com"),
+        "google" | "gemini" => Some(DEFAULT_GEMINI_BASE_URL),
+        "amazon-bedrock" | "bedrock" => Some("https://bedrock-runtime.us-east-1.amazonaws.com"),
+        "google-vertex" | "vertex" => Some("https://us-central1-aiplatform.googleapis.com"),
+        "ollama" => Some(DEFAULT_OLLAMA_BASE_URL),
         _ => None,
     }
 }

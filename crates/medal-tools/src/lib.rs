@@ -23,6 +23,7 @@ pub mod fs_read;
 pub mod fs_write;
 pub mod glob_tool;
 pub mod grep_tool;
+pub mod multimodal;
 pub mod shell;
 pub mod shell_bg;
 pub mod subagent_tool;

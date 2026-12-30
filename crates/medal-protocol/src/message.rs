@@ -25,6 +25,44 @@ pub enum Role {
     Tool,
 }
 
+/// 多模态媒体数据来源：支持内联 Base64、外置内容寻址 Blob 引用（防 JSONL 膨胀）与远端 URL。
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "source_type", rename_all = "snake_case")]
+pub enum MediaSource {
+    /// 内联标准 Base64 编码字节数据（适合小图或即时传输）。
+    Base64 {
+        /// 标准 Base64 字符串（不含 `data:...;base64,` 前缀）。
+        data: String,
+    },
+    /// 外置内容寻址 Blob 引用，避免将数 MB 图片/PDF 重复写入 JSONL 会话日志。
+    BlobRef {
+        /// 内容哈希标识（通常为 SHA-256 十六进制串）。
+        blob_id: String,
+        /// 原始未编码字节长度（用于上下文 Token 估算与 UI 展示）。
+        byte_len: usize,
+        /// 可选本地落盘文件路径，供 Provider 适配器按需读取还原字节。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
+    /// 远端 HTTP(S) 媒体地址。
+    Url {
+        /// 完整 URL 字符串。
+        url: String,
+    },
+}
+
+impl MediaSource {
+    /// 估算原始未编码字节长度（用于 Token 估算与界面尺寸展示）。
+    pub fn approx_byte_len(&self) -> usize {
+        match self {
+            Self::Base64 { data } => (data.len() / 4).saturating_mul(3),
+            Self::BlobRef { byte_len, .. } => *byte_len,
+            Self::Url { url } => url.len(),
+        }
+    }
+}
+
 /// 工具结果中的结构化输出片段。
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +72,32 @@ pub enum ToolOutputBlock {
     Text {
         /// 工具输出正文。
         text: String,
+    },
+    /// 图片输出块（例如 `read_file` 读取截图或 `.ipynb` 单元格图表）。
+    Image {
+        /// MIME 类型（如 `"image/png"`、`"image/jpeg"`、`"image/webp"`、`"image/gif"`）。
+        media_type: String,
+        /// 图片字节来源（内联 Base64 或外置 Blob 引用）。
+        source: MediaSource,
+        /// 可选替代描述文本（用于纯文本降级与终端预览）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        alt_text: Option<String>,
+    },
+    /// 结构化文档/资源输出块（例如 PDF、Jupyter Notebook 等富媒体资源）。
+    Resource {
+        /// 资源标识或工作区相对路径。
+        uri: String,
+        /// MIME 类型（如 `"application/pdf"`、`"application/x-ipynb+json"`）。
+        media_type: String,
+        /// 可选资源标题。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        /// 可选结构化提取文本（供不支持原生二进制文档的模型消费）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        /// 可选原始二进制文档载荷（内联 Base64 或外置 Blob 引用）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<MediaSource>,
     },
     /// 当原始输出超过上下文安全上限并被截断/落盘时插入的提示块，防止单次大输出撑爆上下文窗口。
     TruncatedNotice {
@@ -52,11 +116,41 @@ impl ToolOutputBlock {
     pub fn text(text: impl Into<String>) -> Self {
         Self::Text { text: text.into() }
     }
+
+    /// 构造内联 Base64 图片工具输出块的快捷方法。
+    pub fn image_base64(
+        media_type: impl Into<String>,
+        data: impl Into<String>,
+        alt_text: Option<String>,
+    ) -> Self {
+        Self::Image {
+            media_type: media_type.into(),
+            source: MediaSource::Base64 { data: data.into() },
+            alt_text,
+        }
+    }
+
+    /// 构造结构化资源输出块的快捷方法。
+    pub fn resource(
+        uri: impl Into<String>,
+        media_type: impl Into<String>,
+        title: Option<String>,
+        text: Option<String>,
+        source: Option<MediaSource>,
+    ) -> Self {
+        Self::Resource {
+            uri: uri.into(),
+            media_type: media_type.into(),
+            title,
+            text,
+            source,
+        }
+    }
 }
 
-/// 标准内容块枚举，统一表达文本、带签名推理思考、工具调用与工具结果。
+/// 标准内容块枚举，统一表达文本、多模态图片/文档、带签名推理思考、工具调用与工具结果。
 ///
-/// 采用 `#[non_exhaustive]` 预留未来扩展（如图片、文件附件），避免破坏下游外部库匹配。
+/// 采用 `#[non_exhaustive]` 预留未来扩展，避免破坏下游外部库匹配。
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -65,6 +159,29 @@ pub enum ContentBlock {
     Text {
         /// UTF-8 文本正文。
         text: String,
+    },
+    /// 图片内容块（支持用户 `@screenshot.png`、剪贴板粘贴或工具多模态注入）。
+    Image {
+        /// MIME 类型（如 `"image/png"`、`"image/jpeg"`、`"image/webp"`、`"image/gif"`）。
+        media_type: String,
+        /// 图片数据来源（Base64 / 外置 `BlobRef` / URL）。
+        source: MediaSource,
+        /// 可选视觉解析细节档位（如 `"low"` / `"high"` / `"auto"`）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
+    /// 文档内容块（如 PDF、结构化 Notebook 或富媒体附件）。
+    Document {
+        /// MIME 类型（如 `"application/pdf"`）。
+        media_type: String,
+        /// 文档数据来源（Base64 / 外置 `BlobRef` / URL）。
+        source: MediaSource,
+        /// 可选文档标题或文件名。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        /// 可选提取出的纯文本内容（供仅支持文本的模型降级消费）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        extracted_text: Option<String>,
     },
     /// 模型推理 / 思考块，完整保留厂商加密签名以便后续轮次合法回传。
     Thinking {
@@ -102,6 +219,30 @@ impl ContentBlock {
     /// 构造 [`ContentBlock::Text`] 的快捷方法。
     pub fn text(text: impl Into<String>) -> Self {
         Self::Text { text: text.into() }
+    }
+
+    /// 构造内联 Base64 图片 [`ContentBlock::Image`] 的快捷方法。
+    pub fn image_base64(media_type: impl Into<String>, data: impl Into<String>) -> Self {
+        Self::Image {
+            media_type: media_type.into(),
+            source: MediaSource::Base64 { data: data.into() },
+            detail: None,
+        }
+    }
+
+    /// 构造文档 [`ContentBlock::Document`] 的快捷方法。
+    pub fn document_base64(
+        media_type: impl Into<String>,
+        data: impl Into<String>,
+        title: Option<String>,
+        extracted_text: Option<String>,
+    ) -> Self {
+        Self::Document {
+            media_type: media_type.into(),
+            source: MediaSource::Base64 { data: data.into() },
+            title,
+            extracted_text,
+        }
     }
 
     /// 构造包含单段文本的 [`ContentBlock::ToolResult`] 快捷方法。

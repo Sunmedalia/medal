@@ -382,14 +382,10 @@ async fn drive_child_events(
 }
 
 fn sanitize_subagent_error(raw: &str) -> String {
-    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut chars = collapsed.chars();
-    let head: String = chars.by_ref().take(MAX_PROPAGATED_ERROR_CHARS).collect();
-    if chars.next().is_some() {
-        format!("{head}...")
-    } else if head.is_empty() {
+    let preview = medal_protocol::collapse_whitespace_preview(raw, MAX_PROPAGATED_ERROR_CHARS);
+    if preview.is_empty() {
         "unknown failure".to_owned()
     } else {
-        head
+        preview
     }
 }

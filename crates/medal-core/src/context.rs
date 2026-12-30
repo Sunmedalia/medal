@@ -180,6 +180,23 @@ impl HeuristicTokenEstimator {
     fn estimate_block(self, block: &ContentBlock) -> u64 {
         match block {
             ContentBlock::Text { text } => self.estimate_text(text),
+            ContentBlock::Image { source, detail, .. } => {
+                estimate_image_tokens(source.approx_byte_len(), detail.as_deref())
+            }
+            ContentBlock::Document {
+                source,
+                title,
+                extracted_text,
+                ..
+            } => {
+                let title_tokens = title.as_deref().map_or(0, |t| self.estimate_text(t));
+                let body_tokens = if let Some(text) = extracted_text {
+                    self.estimate_text(text)
+                } else {
+                    ((source.approx_byte_len() as u64) / 6).clamp(256, 32_768)
+                };
+                body_tokens.saturating_add(title_tokens).saturating_add(16)
+            }
             ContentBlock::Thinking {
                 text, signature, ..
             } => {
@@ -202,6 +219,38 @@ impl HeuristicTokenEstimator {
                         ToolOutputBlock::Text { text } => {
                             sum = sum.saturating_add(self.estimate_text(text));
                         }
+                        ToolOutputBlock::Image {
+                            source, alt_text, ..
+                        } => {
+                            let alt = alt_text.as_deref().map_or(0, |t| self.estimate_text(t));
+                            sum = sum
+                                .saturating_add(estimate_image_tokens(
+                                    source.approx_byte_len(),
+                                    None,
+                                ))
+                                .saturating_add(alt);
+                        }
+                        ToolOutputBlock::Resource {
+                            uri,
+                            title,
+                            text,
+                            source,
+                            ..
+                        } => {
+                            let meta_tokens = self.estimate_text(uri).saturating_add(
+                                title.as_deref().map_or(0, |t| self.estimate_text(t)),
+                            );
+                            let payload_tokens = if let Some(t) = text {
+                                self.estimate_text(t)
+                            } else if let Some(src) = source {
+                                ((src.approx_byte_len() as u64) / 6).clamp(256, 32_768)
+                            } else {
+                                16
+                            };
+                            sum = sum
+                                .saturating_add(meta_tokens)
+                                .saturating_add(payload_tokens);
+                        }
                         ToolOutputBlock::TruncatedNotice { spill_path, .. } => {
                             let path_tokens =
                                 spill_path.as_deref().map_or(0, |p| self.estimate_text(p));
@@ -215,6 +264,17 @@ impl HeuristicTokenEstimator {
             _ => 0,
         }
     }
+}
+
+/// 按多模态视觉模型常见计费粒度估算单张图片的上下文 Token 占用。
+fn estimate_image_tokens(approx_bytes: usize, detail: Option<&str>) -> u64 {
+    if let Some(d) = detail
+        && d.eq_ignore_ascii_case("low")
+    {
+        return 256;
+    }
+    let scaled = (approx_bytes as u64) / 256;
+    scaled.clamp(1_024, 4_096)
 }
 
 /// 标记本次上下文 Token 估算的数据来源。
@@ -747,16 +807,7 @@ fn record_tool_call_hints(blocks: &[ContentBlock], hints: &mut HashMap<ToolCallI
                 .or_else(|| input.get("base_dir"))
                 .or_else(|| input.get("prompt"))
                 .and_then(serde_json::Value::as_str)
-                .map(|s| {
-                    let compact: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
-                    let mut chars = compact.chars();
-                    let head: String = chars.by_ref().take(60).collect();
-                    if chars.next().is_some() {
-                        format!("{head}...")
-                    } else {
-                        head
-                    }
-                });
+                .map(|s| medal_protocol::collapse_whitespace_preview(s, 60));
             let label = match arg_hint {
                 Some(arg) if !arg.is_empty() => format!("{name}({arg})"),
                 _ => name.clone(),

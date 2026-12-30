@@ -61,7 +61,7 @@ impl TypedTool for ReadFileTool {
     }
 
     fn description(&self) -> &'static str {
-        "Read UTF-8 text file contents with 1-based line numbers. Supports line ranges, truncates overly long single lines, and rejects binary files or directories (use list_dir for directories)."
+        "Read UTF-8 text files with 1-based line numbers, or inspect images (PNG/JPEG/GIF/WebP), PDF documents, and Jupyter notebooks (.ipynb). Supports line ranges for text files and rejects directories (use list_dir for directories)."
     }
 
     fn concurrency(&self) -> ConcurrencySafety {
@@ -95,6 +95,19 @@ impl TypedTool for ReadFileTool {
                     args.path
                 ),
             });
+        }
+
+        // 多模态格式（图片 / PDF / .ipynb）自动走结构化多模态读取通道
+        if args.start_line.is_none()
+            && args.end_line.is_none()
+            && let Some(mm_output) =
+                crate::multimodal::try_read_multimodal_file(&safe_path, &args.path, meta.len())
+                    .await?
+        {
+            if let Some(tracker) = &self.tracker {
+                tracker.record(&safe_path, &meta);
+            }
+            return Ok(mm_output);
         }
 
         let start = args.start_line.unwrap_or(1).max(1);

@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 
 use crate::http::{
     build_http_client_for_url, classify_http_error, drive_sse_stream, looks_like_context_overflow,
-    map_reqwest_error, normalize_tool_use_input, render_tool_output_text,
+    map_reqwest_error, normalize_tool_use_input, render_tool_output_text, resolve_media_to_base64,
 };
 
 /// Anthropic 请求鉴权头传输方式。
@@ -424,6 +424,28 @@ fn convert_message(
             ContentBlock::Text { text } if !text.is_empty() => {
                 blocks.push(json!({ "type": "text", "text": text }));
             }
+            ContentBlock::Image {
+                media_type, source, ..
+            } => {
+                if let Some(block) = encode_anthropic_image(media_type, source) {
+                    blocks.push(block);
+                }
+            }
+            ContentBlock::Document {
+                media_type,
+                source,
+                title,
+                extracted_text,
+            } => {
+                if let Some(block) = encode_anthropic_document(
+                    media_type,
+                    source,
+                    title.as_deref(),
+                    extracted_text.as_deref(),
+                ) {
+                    blocks.push(block);
+                }
+            }
             ContentBlock::Thinking {
                 text,
                 signature,
@@ -462,10 +484,11 @@ fn convert_message(
                 content,
                 is_error,
             } => {
+                let wire_content = encode_anthropic_tool_result_content(content);
                 blocks.push(json!({
                     "type": "tool_result",
                     "tool_use_id": tool_use_id.as_str(),
-                    "content": render_tool_output_text(content),
+                    "content": wire_content,
                     "is_error": is_error
                 }));
             }
@@ -474,6 +497,121 @@ fn convert_message(
     }
 
     (wire_role, blocks)
+}
+
+fn encode_anthropic_image(media_type: &str, source: &medal_protocol::MediaSource) -> Option<Value> {
+    match source {
+        medal_protocol::MediaSource::Url { url } => Some(json!({
+            "type": "image",
+            "source": { "type": "url", "url": url }
+        })),
+        other => resolve_media_to_base64(other).map(|data| {
+            json!({
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": media_type,
+                    "data": data
+                }
+            })
+        }),
+    }
+}
+
+fn encode_anthropic_document(
+    media_type: &str,
+    source: &medal_protocol::MediaSource,
+    title: Option<&str>,
+    extracted_text: Option<&str>,
+) -> Option<Value> {
+    if media_type.eq_ignore_ascii_case("application/pdf")
+        && let Some(data) = resolve_media_to_base64(source)
+    {
+        let mut obj = serde_json::Map::new();
+        obj.insert("type".to_owned(), json!("document"));
+        obj.insert(
+            "source".to_owned(),
+            json!({
+                "type": "base64",
+                "media_type": "application/pdf",
+                "data": data
+            }),
+        );
+        if let Some(t) = title {
+            obj.insert("title".to_owned(), json!(t));
+        }
+        return Some(Value::Object(obj));
+    }
+    extracted_text.map(|text| {
+        let heading = title.unwrap_or(media_type);
+        json!({ "type": "text", "text": format!("[Document: {heading}]\n{text}") })
+    })
+}
+
+fn encode_anthropic_tool_result_content(blocks: &[medal_protocol::ToolOutputBlock]) -> Value {
+    let has_media = blocks.iter().any(|b| {
+        matches!(
+            b,
+            medal_protocol::ToolOutputBlock::Image { .. }
+                | medal_protocol::ToolOutputBlock::Resource {
+                    source: Some(_),
+                    ..
+                }
+        )
+    });
+    if !has_media {
+        return json!(render_tool_output_text(blocks));
+    }
+    let mut parts = Vec::new();
+    for block in blocks {
+        match block {
+            medal_protocol::ToolOutputBlock::Text { text } if !text.is_empty() => {
+                parts.push(json!({ "type": "text", "text": text }));
+            }
+            medal_protocol::ToolOutputBlock::Image {
+                media_type, source, ..
+            } => {
+                if let Some(img) = encode_anthropic_image(media_type, source) {
+                    parts.push(img);
+                }
+            }
+            medal_protocol::ToolOutputBlock::Resource {
+                uri,
+                media_type,
+                title,
+                text,
+                source,
+            } => {
+                if let Some(src) = source
+                    && let Some(doc) = encode_anthropic_document(
+                        media_type,
+                        src,
+                        title.as_deref().or(Some(uri.as_str())),
+                        text.as_deref(),
+                    )
+                {
+                    parts.push(doc);
+                } else if let Some(body) = text {
+                    parts.push(json!({ "type": "text", "text": body }));
+                }
+            }
+            medal_protocol::ToolOutputBlock::TruncatedNotice {
+                original_bytes,
+                kept_bytes,
+                spill_path,
+            } => {
+                let notice =
+                    render_tool_output_text(&[medal_protocol::ToolOutputBlock::TruncatedNotice {
+                        original_bytes: *original_bytes,
+                        kept_bytes: *kept_bytes,
+                        spill_path: spill_path.clone(),
+                    }]);
+                parts.push(json!({ "type": "text", "text": notice }));
+            }
+            _ => {}
+        }
+    }
+    Value::Array(parts)
 }
 
 fn cache_control_value(ttl: CacheTtl) -> Value {

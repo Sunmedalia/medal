@@ -1,0 +1,632 @@
+//! 原生 Google Gemini API（`streamGenerateContent?alt=sse`）适配器。
+//!
+//! # 特性亮点
+//! - **原生 `thoughtSignature` 无损往返**：解析流式 `parts[].thoughtSignature` 存入
+//!   [`ContentBlock::Thinking::signature`]，并在多轮函数调用/追问时精确回传至对应模型 part；
+//! - **显式 Context Caching（`cachedContent`）**：支持挂载 Gemini 服务端缓存资源名；
+//! - **原生多模态**：通过 `inlineData` 传输图片与 PDF 文档，同时支持工具声明与函数结果回传。
+
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use medal_core::{
+    BoxStream, CoreError, ModelProvider, ModelRequest, ModelStreamEvent, ProviderCapabilities,
+    ProviderError, ReasoningEffort, ThinkingMode,
+};
+use medal_protocol::{ContentBlock, Message, Role, StopReason, TokenUsage, ToolCallId};
+use serde_json::{Value, json};
+
+use crate::credentials::{CredentialProvider, ResolvedCredential, StaticCredential};
+use crate::http::{
+    DEFAULT_SSE_IDLE_TIMEOUT, build_http_client_for_url, classify_http_error,
+    drive_sse_stream_with_options, map_reqwest_error, normalize_tool_use_input,
+    render_tool_output_text, resolve_media_to_base64,
+};
+
+/// Google Gemini 原生 API 默认基础地址。
+pub const DEFAULT_GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com";
+
+/// [`GeminiProvider`] 配置。
+#[derive(Clone)]
+pub struct GeminiConfig {
+    /// 异步凭据提供者（支持 API Key `x-goog-api-key` 或 OAuth Bearer）。
+    pub credential: Arc<dyn CredentialProvider>,
+    /// API 基础 URL（默认 `https://generativelanguage.googleapis.com`）。
+    pub base_url: String,
+    /// 可选显式 Gemini Context Caching 资源名称（如 `"cachedContents/abc123"`）。
+    pub cached_content: Option<String>,
+    /// 模型能力声明。
+    pub capabilities: ProviderCapabilities,
+    /// HTTP 连接超时。
+    pub connect_timeout: Duration,
+}
+
+impl fmt::Debug for GeminiConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GeminiConfig")
+            .field("credential", &self.credential.name())
+            .field("base_url", &self.base_url)
+            .field("cached_content", &self.cached_content)
+            .field("capabilities", &self.capabilities)
+            .field("connect_timeout", &self.connect_timeout)
+            .finish()
+    }
+}
+
+impl GeminiConfig {
+    /// 使用 Google AI Studio API Key 构造默认 Gemini 配置（1M 上下文窗口、原生思考与工具调用）。
+    pub fn new(api_key: impl Into<String>) -> Self {
+        Self {
+            credential: Arc::new(StaticCredential::header("x-goog-api-key", api_key)),
+            base_url: DEFAULT_GEMINI_BASE_URL.to_owned(),
+            cached_content: None,
+            capabilities: ProviderCapabilities {
+                context_window: 1_048_576,
+                max_output_tokens: 65_536,
+                supports_thinking: true,
+                supports_prompt_cache: true,
+                supports_tool_use: true,
+            },
+            connect_timeout: Duration::from_secs(30),
+        }
+    }
+
+    /// 覆盖 API Base URL。
+    #[must_use]
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url = base_url.into();
+        self
+    }
+
+    /// 配置显式 Gemini `cachedContent` 资源名称。
+    #[must_use]
+    pub fn with_cached_content(mut self, cached_content: impl Into<String>) -> Self {
+        self.cached_content = Some(cached_content.into());
+        self
+    }
+}
+
+/// 原生 Google Gemini `streamGenerateContent` 流式模型适配器。
+pub struct GeminiProvider {
+    config: GeminiConfig,
+    client: reqwest::Client,
+}
+
+impl fmt::Debug for GeminiProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GeminiProvider")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl GeminiProvider {
+    /// 创建 [`GeminiProvider`] 并初始化 HTTP 客户端。
+    pub fn new(config: GeminiConfig) -> Result<Self, CoreError> {
+        if config.base_url.trim().is_empty() {
+            return Err(CoreError::Config {
+                message: "gemini base_url must not be empty".to_owned(),
+            });
+        }
+        let client = build_http_client_for_url(config.connect_timeout, &config.base_url)?;
+        Ok(Self { config, client })
+    }
+}
+
+#[async_trait]
+impl ModelProvider for GeminiProvider {
+    fn capabilities(&self) -> ProviderCapabilities {
+        self.config.capabilities.clone()
+    }
+
+    async fn stream(
+        &self,
+        request: ModelRequest,
+    ) -> Result<BoxStream<'static, Result<ModelStreamEvent, ProviderError>>, ProviderError> {
+        let base = self.config.base_url.trim_end_matches('/');
+        let model_path = request
+            .model
+            .strip_prefix("models/")
+            .unwrap_or(&request.model);
+        let url = format!("{base}/v1beta/models/{model_path}:streamGenerateContent?alt=sse");
+        let body = build_request_body(&request, self.config.cached_content.as_deref());
+
+        let cred = self.config.credential.resolve().await?;
+        let mut req_builder = self
+            .client
+            .post(url)
+            .header("content-type", "application/json");
+        req_builder = match cred {
+            ResolvedCredential::Bearer(tok) => req_builder.bearer_auth(tok),
+            ResolvedCredential::Header { name, value } => req_builder.header(name, value),
+            _ => req_builder,
+        };
+
+        let response = req_builder
+            .json(&body)
+            .send()
+            .await
+            .map_err(|err| map_reqwest_error(&err))?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let headers = response.headers().clone();
+            let err_body = response.text().await.unwrap_or_default();
+            return Err(classify_http_error(status, &headers, &err_body));
+        }
+
+        Ok(drive_sse_stream_with_options(
+            response,
+            GeminiSseParser::default(),
+            DEFAULT_SSE_IDLE_TIMEOUT,
+            |parser, _evt, data| parser.feed(data),
+            GeminiSseParser::finish_on_eof,
+        ))
+    }
+}
+
+/// 将标准 [`ModelRequest`] 转换为 Google Gemini / Vertex AI `generateContent` JSON 请求体。
+pub(crate) fn build_request_body(request: &ModelRequest, cached_content: Option<&str>) -> Value {
+    let mut root = serde_json::Map::new();
+
+    if let Some(cache_name) = cached_content
+        && !cache_name.trim().is_empty()
+    {
+        root.insert("cachedContent".to_owned(), json!(cache_name.trim()));
+    } else if !request.system_prompt.is_empty() {
+        root.insert(
+            "systemInstruction".to_owned(),
+            json!({
+                "parts": [{ "text": request.system_prompt }]
+            }),
+        );
+    }
+
+    let contents = encode_gemini_contents(&request.messages);
+    root.insert("contents".to_owned(), Value::Array(contents));
+
+    if !request.tools.is_empty() {
+        let decls: Vec<Value> = request
+            .tools
+            .iter()
+            .map(|spec| {
+                json!({
+                    "name": spec.name,
+                    "description": spec.description,
+                    "parameters": spec.input_schema
+                })
+            })
+            .collect();
+        root.insert(
+            "tools".to_owned(),
+            json!([{ "functionDeclarations": decls }]),
+        );
+    }
+
+    let mut gen_cfg = serde_json::Map::new();
+    gen_cfg.insert("maxOutputTokens".to_owned(), json!(request.max_tokens));
+    if let Some(temp) = request.temperature {
+        gen_cfg.insert("temperature".to_owned(), json!(temp));
+    }
+
+    if request.thinking.is_enabled() {
+        let mut thinking_cfg = serde_json::Map::new();
+        thinking_cfg.insert("includeThoughts".to_owned(), json!(true));
+        match request.thinking.mode {
+            ThinkingMode::Budget { budget_tokens } => {
+                thinking_cfg.insert("thinkingBudget".to_owned(), json!(budget_tokens));
+            }
+            ThinkingMode::Adaptive { .. } => {
+                let budget = match request.thinking.effort {
+                    Some(ReasoningEffort::Low) => 2_048,
+                    Some(ReasoningEffort::Medium) | None => 8_192,
+                    Some(ReasoningEffort::High) => 16_384,
+                    Some(ReasoningEffort::XHigh | ReasoningEffort::Max) => 32_768,
+                };
+                thinking_cfg.insert("thinkingBudget".to_owned(), json!(budget));
+            }
+            ThinkingMode::Disabled => {}
+        }
+        gen_cfg.insert("thinkingConfig".to_owned(), Value::Object(thinking_cfg));
+    }
+    root.insert("generationConfig".to_owned(), Value::Object(gen_cfg));
+
+    Value::Object(root)
+}
+
+fn encode_gemini_contents(messages: &[Message]) -> Vec<Value> {
+    let mut tool_names: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for msg in messages {
+        for block in &msg.content {
+            if let ContentBlock::ToolUse { id, name, .. } = block {
+                tool_names.insert(id.as_str().to_owned(), name.clone());
+            }
+        }
+    }
+
+    let mut contents: Vec<Value> = Vec::new();
+    for msg in messages {
+        let wire_role = match msg.role {
+            Role::Assistant => "model",
+            Role::System | Role::User | Role::Tool => "user",
+        };
+        let parts = encode_gemini_parts(&msg.content, &tool_names);
+        if parts.is_empty() {
+            continue;
+        }
+        if let Some(last) = contents.last_mut()
+            && last["role"].as_str() == Some(wire_role)
+            && let Some(arr) = last["parts"].as_array_mut()
+        {
+            arr.extend(parts);
+        } else {
+            contents.push(json!({ "role": wire_role, "parts": parts }));
+        }
+    }
+    contents
+}
+
+#[allow(clippy::too_many_lines)]
+fn encode_gemini_parts(
+    blocks: &[ContentBlock],
+    tool_names: &std::collections::HashMap<String, String>,
+) -> Vec<Value> {
+    let mut parts = Vec::new();
+    let mut pending_thought_sig: Option<String> = None;
+
+    for block in blocks {
+        match block {
+            ContentBlock::Text { text } if !text.is_empty() => {
+                let mut obj = serde_json::Map::new();
+                obj.insert("text".to_owned(), json!(text));
+                if let Some(sig) = pending_thought_sig.take() {
+                    obj.insert("thoughtSignature".to_owned(), json!(sig));
+                }
+                parts.push(Value::Object(obj));
+            }
+            ContentBlock::Thinking {
+                text, signature, ..
+            } if !text.is_empty() || signature.is_some() => {
+                let mut obj = serde_json::Map::new();
+                obj.insert("thought".to_owned(), json!(true));
+                if !text.is_empty() {
+                    obj.insert("text".to_owned(), json!(text));
+                }
+                if let Some(sig) = signature {
+                    obj.insert("thoughtSignature".to_owned(), json!(sig));
+                    pending_thought_sig = Some(sig.clone());
+                }
+                parts.push(Value::Object(obj));
+            }
+            ContentBlock::Image {
+                media_type, source, ..
+            } => {
+                if let Some(data) = resolve_media_to_base64(source) {
+                    parts.push(json!({
+                        "inlineData": {
+                            "mimeType": media_type,
+                            "data": data
+                        }
+                    }));
+                }
+            }
+            ContentBlock::Document {
+                media_type,
+                source,
+                extracted_text,
+                title,
+            } => {
+                if let Some(data) = resolve_media_to_base64(source) {
+                    parts.push(json!({
+                        "inlineData": {
+                            "mimeType": media_type,
+                            "data": data
+                        }
+                    }));
+                } else if let Some(text) = extracted_text {
+                    let label = title.as_deref().unwrap_or(media_type.as_str());
+                    parts.push(json!({ "text": format!("[Document: {label}]\n{text}") }));
+                }
+            }
+            ContentBlock::ToolUse { id, name, input } => {
+                let wire_input = normalize_tool_use_input(input);
+                let mut obj = serde_json::Map::new();
+                obj.insert(
+                    "functionCall".to_owned(),
+                    json!({
+                        "id": id.as_str(),
+                        "name": name,
+                        "args": wire_input.as_ref()
+                    }),
+                );
+                if let Some(sig) = pending_thought_sig.take() {
+                    obj.insert("thoughtSignature".to_owned(), json!(sig));
+                }
+                parts.push(Value::Object(obj));
+            }
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+            } => {
+                let fn_name = tool_names
+                    .get(tool_use_id.as_str())
+                    .map_or("tool", String::as_str);
+                let response_obj = if *is_error {
+                    json!({ "error": render_tool_output_text(content) })
+                } else {
+                    json!({ "output": render_tool_output_text(content) })
+                };
+                parts.push(json!({
+                    "functionResponse": {
+                        "id": tool_use_id.as_str(),
+                        "name": fn_name,
+                        "response": response_obj
+                    }
+                }));
+                for item in content {
+                    if let medal_protocol::ToolOutputBlock::Image {
+                        media_type, source, ..
+                    } = item
+                        && let Some(data) = resolve_media_to_base64(source)
+                    {
+                        parts.push(json!({
+                            "inlineData": { "mimeType": media_type, "data": data }
+                        }));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    parts
+}
+
+/// 纯函数 Google Gemini SSE 解析器（兼容 Gemini API 与 Vertex AI Gemini）。
+#[derive(Debug, Default)]
+pub(crate) struct GeminiSseParser {
+    call_counter: usize,
+    saw_tool_call: bool,
+    last_stop_reason: Option<StopReason>,
+    last_usage: TokenUsage,
+    done_emitted: bool,
+}
+
+impl GeminiSseParser {
+    pub(crate) fn feed(&mut self, data: &str) -> Result<Vec<ModelStreamEvent>, ProviderError> {
+        let trimmed = data.trim();
+        if trimmed.is_empty() || trimmed == "[DONE]" {
+            return Ok(Vec::new());
+        }
+        let val: Value =
+            serde_json::from_str(trimmed).map_err(|err| ProviderError::StreamCorrupted {
+                message: format!("invalid Gemini SSE JSON: {err}"),
+            })?;
+
+        let mut events = Vec::new();
+        if let Some(usage) = val.get("usageMetadata") {
+            let input_total = usage["promptTokenCount"].as_u64().unwrap_or(0);
+            let cache_read = usage["cachedContentTokenCount"].as_u64().unwrap_or(0);
+            let output_tokens = usage["candidatesTokenCount"]
+                .as_u64()
+                .unwrap_or(0)
+                .saturating_add(usage["thoughtsTokenCount"].as_u64().unwrap_or(0));
+            let next_usage = TokenUsage {
+                input_tokens: input_total.saturating_sub(cache_read),
+                output_tokens,
+                cache_read_tokens: cache_read,
+                cache_write_tokens: 0,
+            };
+            let delta = TokenUsage {
+                input_tokens: next_usage
+                    .input_tokens
+                    .saturating_sub(self.last_usage.input_tokens),
+                output_tokens: next_usage
+                    .output_tokens
+                    .saturating_sub(self.last_usage.output_tokens),
+                cache_read_tokens: next_usage
+                    .cache_read_tokens
+                    .saturating_sub(self.last_usage.cache_read_tokens),
+                cache_write_tokens: 0,
+            };
+            if !delta.is_empty() {
+                self.last_usage = next_usage;
+                events.push(ModelStreamEvent::Usage(delta));
+            }
+        }
+
+        if let Some(candidate) = val["candidates"].as_array().and_then(|c| c.first()) {
+            if let Some(parts) = candidate["content"]["parts"].as_array() {
+                for part in parts {
+                    self.parse_part(part, &mut events)?;
+                }
+            }
+            if let Some(reason) = candidate["finishReason"].as_str() {
+                self.last_stop_reason = Some(map_gemini_finish_reason(reason, self.saw_tool_call));
+            }
+        }
+
+        Ok(events)
+    }
+
+    fn parse_part(
+        &mut self,
+        part: &Value,
+        events: &mut Vec<ModelStreamEvent>,
+    ) -> Result<(), ProviderError> {
+        let is_thought = part["thought"].as_bool().unwrap_or(false);
+        if let Some(text) = part["text"].as_str()
+            && !text.is_empty()
+        {
+            if is_thought {
+                events.push(ModelStreamEvent::ThinkingDelta(text.to_owned()));
+            } else {
+                events.push(ModelStreamEvent::TextDelta(text.to_owned()));
+            }
+        }
+        if let Some(sig) = part["thoughtSignature"].as_str()
+            && !sig.is_empty()
+        {
+            events.push(ModelStreamEvent::ThinkingSignature(sig.to_owned()));
+        }
+        if let Some(fc) = part.get("functionCall")
+            && let Some(name) = fc["name"].as_str()
+        {
+            self.call_counter += 1;
+            self.saw_tool_call = true;
+            let raw_id = fc["id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map_or_else(
+                    || format!("gemini_call_{}", self.call_counter),
+                    str::to_owned,
+                );
+            let call_id =
+                ToolCallId::new(raw_id).map_err(|err| ProviderError::StreamCorrupted {
+                    message: format!("invalid Gemini function call id: {err}"),
+                })?;
+            let args_str = fc
+                .get("args")
+                .map_or_else(|| "{}".to_owned(), Value::to_string);
+            events.push(ModelStreamEvent::ToolCallStart {
+                id: call_id.clone(),
+                name: name.to_owned(),
+            });
+            events.push(ModelStreamEvent::ToolCallArgsDelta {
+                id: call_id.clone(),
+                delta: args_str,
+            });
+            events.push(ModelStreamEvent::ToolCallEnd { id: call_id });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish_on_eof(&mut self) -> Vec<ModelStreamEvent> {
+        if self.done_emitted {
+            return Vec::new();
+        }
+        self.done_emitted = true;
+        let stop_reason = if self.saw_tool_call {
+            StopReason::ToolUse
+        } else {
+            self.last_stop_reason.unwrap_or(StopReason::EndTurn)
+        };
+        vec![ModelStreamEvent::Done { stop_reason }]
+    }
+}
+
+fn map_gemini_finish_reason(reason: &str, saw_tool_call: bool) -> StopReason {
+    if saw_tool_call {
+        return StopReason::ToolUse;
+    }
+    match reason {
+        "MAX_TOKENS" => StopReason::MaxTokens,
+        "SAFETY" | "RECITATION" | "PROHIBITED_CONTENT" | "BLOCKLIST" => StopReason::Refusal,
+        _ => StopReason::EndTurn,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use medal_core::{CacheTtl, ThinkingConfig};
+
+    use super::*;
+
+    #[test]
+    fn gemini_request_roundtrips_thought_signature_cache_and_multimodal() {
+        let call_id = ToolCallId::new("call_1").unwrap();
+        let req = ModelRequest {
+            model: "gemini-2.5-pro".to_owned(),
+            system_prompt: "Be concise.".to_owned(),
+            messages: vec![
+                Message::new(
+                    Role::User,
+                    vec![
+                        ContentBlock::text("Analyze this"),
+                        ContentBlock::image_base64("image/png", "iVBORw0KGgo="),
+                    ],
+                ),
+                Message::assistant(vec![
+                    ContentBlock::Thinking {
+                        text: "step 1".to_owned(),
+                        signature: Some("sig_gem_abc".to_owned()),
+                        redacted: false,
+                    },
+                    ContentBlock::ToolUse {
+                        id: call_id.clone(),
+                        name: "read_file".to_owned(),
+                        input: json!({ "path": "Cargo.toml" }),
+                    },
+                ]),
+                Message::tool_results(vec![ContentBlock::tool_result_text(
+                    call_id, "contents", false,
+                )]),
+            ],
+            tools: Vec::new(),
+            max_tokens: 4096,
+            temperature: Some(0.2),
+            thinking: ThinkingConfig::adaptive(ReasoningEffort::High),
+            enable_prompt_cache: true,
+            cache_ttl: CacheTtl::Standard,
+            cache_key: None,
+        };
+
+        let body = build_request_body(&req, Some("cachedContents/ctx-1"));
+        assert_eq!(body["cachedContent"], "cachedContents/ctx-1");
+        assert!(body.get("systemInstruction").is_none());
+        assert_eq!(
+            body["contents"][0]["parts"][1]["inlineData"]["mimeType"],
+            "image/png"
+        );
+        assert_eq!(
+            body["contents"][1]["parts"][0]["thoughtSignature"],
+            "sig_gem_abc"
+        );
+        assert_eq!(
+            body["contents"][1]["parts"][1]["thoughtSignature"],
+            "sig_gem_abc"
+        );
+        assert_eq!(
+            body["contents"][2]["parts"][0]["functionResponse"]["name"],
+            "read_file"
+        );
+    }
+
+    #[test]
+    fn gemini_sse_parser_extracts_thought_signature_tool_call_and_usage() {
+        let mut parser = GeminiSseParser::default();
+        let ev1 = parser
+            .feed(
+                r#"{"candidates":[{"content":{"parts":[{"thought":true,"text":"plan","thoughtSignature":"sig_99"},{"functionCall":{"name":"read_file","args":{"path":"a.rs"}}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":120,"cachedContentTokenCount":80,"candidatesTokenCount":25,"thoughtsTokenCount":15}}"#,
+            )
+            .unwrap();
+        assert!(
+            ev1.iter()
+                .any(|e| matches!(e, ModelStreamEvent::ThinkingDelta(t) if t == "plan"))
+        );
+        assert!(
+            ev1.iter()
+                .any(|e| matches!(e, ModelStreamEvent::ThinkingSignature(s) if s == "sig_99"))
+        );
+        assert!(ev1.iter().any(
+            |e| matches!(e, ModelStreamEvent::ToolCallStart { name, .. } if name == "read_file")
+        ));
+        assert!(ev1.iter().any(|e| matches!(
+            e,
+            ModelStreamEvent::Usage(u) if u.input_tokens == 40 && u.cache_read_tokens == 80 && u.output_tokens == 40
+        )));
+
+        let eof = parser.finish_on_eof();
+        assert_eq!(
+            eof,
+            vec![ModelStreamEvent::Done {
+                stop_reason: StopReason::ToolUse
+            }]
+        );
+    }
+}

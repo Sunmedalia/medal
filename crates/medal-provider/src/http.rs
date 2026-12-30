@@ -7,11 +7,13 @@ use std::net::IpAddr;
 use std::pin::Pin;
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::Bytes;
 use eventsource_stream::{Event as SseEvent, EventStreamError, Eventsource};
 use futures::{Stream, StreamExt, stream};
 use medal_core::{BoxStream, CoreError, ModelStreamEvent, ProviderError};
-use medal_protocol::{ContentBlock, ToolOutputBlock};
+use medal_protocol::{ContentBlock, MediaSource, ToolOutputBlock};
 use reqwest::StatusCode;
 use reqwest::header::HeaderMap;
 use serde_json::{Value, json};
@@ -159,6 +161,27 @@ pub(crate) fn looks_like_context_overflow(body: &str) -> bool {
         || lower.contains("exceeds the maximum")
 }
 
+/// 将 [`MediaSource`] 解析为标准 Base64 编码字符串（支持内联 Base64 与外置本地 `BlobRef`）。
+pub(crate) fn resolve_media_to_base64(source: &MediaSource) -> Option<String> {
+    match source {
+        MediaSource::Base64 { data } => Some(data.clone()),
+        MediaSource::BlobRef {
+            path: Some(path), ..
+        } => std::fs::read(path).ok().map(|bytes| BASE64.encode(bytes)),
+        _ => None,
+    }
+}
+
+/// 将 [`MediaSource`] 解析为 `data:<media_type>;base64,<data>` 或远端 URL（适用于 OpenAI 视觉接口）。
+pub(crate) fn resolve_media_to_data_url(media_type: &str, source: &MediaSource) -> Option<String> {
+    match source {
+        MediaSource::Url { url } => Some(url.clone()),
+        other => {
+            resolve_media_to_base64(other).map(|b64| format!("data:{media_type};base64,{b64}"))
+        }
+    }
+}
+
 /// 将 `ToolOutputBlock` 列表拼接为发往厂商的纯文本表示。
 pub(crate) fn render_tool_output_text(blocks: &[ToolOutputBlock]) -> String {
     let mut out = String::new();
@@ -169,6 +192,40 @@ pub(crate) fn render_tool_output_text(blocks: &[ToolOutputBlock]) -> String {
                     out.push('\n');
                 }
                 out.push_str(text);
+            }
+            ToolOutputBlock::Image {
+                media_type,
+                source,
+                alt_text,
+            } => {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                let kb = source.approx_byte_len().div_ceil(1024);
+                if let Some(alt) = alt_text {
+                    let _ = write!(out, "[image attached: {alt} ({media_type}, ~{kb} KiB)]");
+                } else {
+                    let _ = write!(out, "[image attached: {media_type}, ~{kb} KiB]");
+                }
+            }
+            ToolOutputBlock::Resource {
+                uri,
+                media_type,
+                title,
+                text,
+                ..
+            } => {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                let label = title.as_deref().unwrap_or(uri.as_str());
+                let _ = write!(out, "[resource: {label} ({media_type})]");
+                if let Some(body) = text
+                    && !body.trim().is_empty()
+                {
+                    out.push('\n');
+                    out.push_str(body);
+                }
             }
             ToolOutputBlock::TruncatedNotice {
                 original_bytes,

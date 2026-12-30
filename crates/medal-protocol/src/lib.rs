@@ -8,10 +8,12 @@
 //! - 让协议模型成为整个 Workspace 依赖图中最稳固的底层基石。
 
 pub mod control;
+pub mod dag;
 pub mod id;
 pub mod message;
 pub mod policy;
 pub mod session;
+pub mod text;
 pub mod thinking;
 pub mod tool;
 
@@ -21,9 +23,18 @@ pub const PROTOCOL_SCHEMA_VERSION: u16 = 1;
 pub use control::{
     AgentEvent, Command, ErrorCode, UserQuestionOption, UserQuestionRequest, UserQuestionResponse,
 };
+pub use dag::{
+    ActiveBranchMeta, build_session_meta, derive_active_branch_meta, extract_active_branch_entries,
+};
 pub use id::{EntryId, IdParseError, SessionId, ToolCallId, TurnId};
-pub use message::{ContentBlock, Message, Role, StopReason, TokenUsage, ToolOutputBlock};
+pub use message::{
+    ContentBlock, MediaSource, Message, Role, StopReason, TokenUsage, ToolOutputBlock,
+};
 pub use policy::{ApprovalDecision, PolicyDecision, PolicyMode};
 pub use session::{EntryPayload, SessionEntry, SessionMeta, TodoItem, TodoStatus};
+pub use text::{
+    ceil_char_boundary, collapse_whitespace_preview, first_text_preview, floor_char_boundary,
+    truncate_utf8_head_tail, truncate_utf8_prefix,
+};
 pub use thinking::{CacheTtl, ReasoningEffort, ThinkingConfig, ThinkingDisplay, ThinkingMode};
 pub use tool::{CapabilityKind, ConcurrencySafety, ToolCall, ToolSpec};

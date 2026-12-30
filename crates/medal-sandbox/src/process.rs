@@ -5,8 +5,8 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use medal_core::{CommandOutput, SandboxError};
-use tokio::io::{AsyncRead, AsyncReadExt};
+use medal_core::{CommandOutput, ProcessIoOptions, SandboxError};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -28,7 +28,18 @@ pub(crate) async fn run_command(
 
 /// 同 [`run_command`]，额外支持通过 `on_chunk` 在子进程运行期间实时流式回传 `stdout`/`stderr`。
 pub(crate) async fn run_command_streaming(
+    cmd: Command,
+    timeout: Duration,
+    cancel: CancellationToken,
+    on_chunk: Option<OutputChunkCallback>,
+) -> Result<CommandOutput, SandboxError> {
+    run_command_with_io(cmd, ProcessIoOptions::default(), timeout, cancel, on_chunk).await
+}
+
+/// 执行受控子进程并支持可选 `stdin` 字节写入（写入后自动关闭发送 EOF）与 PTY 提示。
+pub async fn run_command_with_io(
     mut cmd: Command,
+    io: ProcessIoOptions,
     timeout: Duration,
     cancel: CancellationToken,
     on_chunk: Option<OutputChunkCallback>,
@@ -40,14 +51,26 @@ pub(crate) async fn run_command_streaming(
     #[cfg(unix)]
     cmd.process_group(0);
 
+    let has_stdin = io.stdin.is_some();
     cmd.kill_on_drop(true)
-        .stdin(Stdio::null())
+        .stdin(if has_stdin {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
     let mut child = cmd.spawn().map_err(|err| SandboxError::ExecutionFailed {
         message: format!("failed to spawn subprocess: {err}"),
     })?;
+
+    if let (Some(payload), Some(mut child_stdin)) = (io.stdin, child.stdin.take()) {
+        tokio::spawn(async move {
+            let _ = child_stdin.write_all(&payload).await;
+            let _ = child_stdin.shutdown().await;
+        });
+    }
 
     let is_streaming = on_chunk.is_some();
     let stdout_task = spawn_pipe_reader(child.stdout.take(), false, on_chunk.clone());
@@ -128,6 +151,46 @@ async fn terminate_child_tree(child: &mut Child) {
 
     let _ = child.kill().await;
     let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
+}
+
+/// 使用操作系统自带 `/usr/bin/script` 以零 `unsafe` 构造 PTY 包装命令，消除长编译输出的全缓冲延迟。
+pub fn wrap_command_in_pty(program: &str, args: &[String]) -> Option<(String, Vec<String>)> {
+    #[cfg(target_os = "macos")]
+    {
+        if !std::path::Path::new("/usr/bin/script").is_file() {
+            return None;
+        }
+        let mut out = vec!["-q".to_owned(), "/dev/null".to_owned(), program.to_owned()];
+        out.extend(args.iter().cloned());
+        Some(("/usr/bin/script".to_owned(), out))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let script_bin = if std::path::Path::new("/usr/bin/script").is_file() {
+            "/usr/bin/script"
+        } else {
+            return None;
+        };
+        let mut quoted = shell_single_quote(program);
+        for arg in args {
+            quoted.push(' ');
+            quoted.push_str(&shell_single_quote(arg));
+        }
+        Some((
+            script_bin.to_owned(),
+            vec!["-qefc".to_owned(), quoted, "/dev/null".to_owned()],
+        ))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (program, args);
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 // 每条管道分别限制原始字节数，超过上限仍持续排空，避免子进程阻塞。

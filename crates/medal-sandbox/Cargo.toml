@@ -9,6 +9,7 @@ description = "Workspace path confinement and OS-level execution sandboxes (macO
 
 [dependencies]
 async-trait.workspace = true
+ipnet.workspace = true
 medal-core.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

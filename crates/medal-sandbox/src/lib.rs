@@ -12,10 +12,13 @@
 
 pub mod bwrap;
 pub mod env;
+pub mod landlock;
 pub mod noop;
 pub mod path_guard;
 pub mod process;
+pub mod proxy;
 pub mod seatbelt;
+pub mod windows;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -31,11 +34,23 @@ pub use env::{
     DEFAULT_SCRUBBED_ENV_VARS, SandboxEnvPolicy, default_denied_read_paths,
     default_dev_cache_paths, normalize_extra_writable_path, protected_git_subpaths,
 };
+pub use landlock::{
+    DEFAULT_BLOCKED_SECCOMP_SYSCALLS, LANDLOCK_HELPER_ENV, LandlockConfig, LandlockProbe,
+    LandlockSandbox, probe_landlock_support,
+};
 pub use noop::NoopSandbox;
 pub use path_guard::WorkspacePathGuard;
+pub use process::{run_command_with_io, wrap_command_in_pty};
+pub use proxy::{
+    DEFAULT_DEV_ALLOWED_DOMAINS, DomainAllowlistPolicy, LocalDomainProxy, domain_rule_matches,
+    is_blocked_ip, normalize_hostname,
+};
 pub use seatbelt::{
     SeatbeltConfig, SeatbeltSandbox, build_seatbelt_profile, build_seatbelt_profile_full,
     build_seatbelt_profile_with_options,
+};
+pub use windows::{
+    WindowsSandbox, WindowsSandboxConfig, WindowsShellKind, build_windows_shell_invocation,
 };
 
 /// 跨平台 OS 沙箱装配参数（统一控制只读白名单、可写缓存、Git 写保护、Loopback 与环境变量脱敏）。
@@ -53,6 +68,8 @@ pub struct SandboxOptions {
     pub include_dev_caches: bool,
     /// 子进程环境变量脱敏策略。
     pub env_policy: SandboxEnvPolicy,
+    /// 可选受控网络域名白名单（如 `crates.io`、`registry.npmjs.org`、`pypi.org`），配合 [`LocalDomainProxy`] 使用。
+    pub allowed_domains: Vec<String>,
 }
 
 impl Default for SandboxOptions {
@@ -64,6 +81,7 @@ impl Default for SandboxOptions {
             allow_loopback: true,
             include_dev_caches: true,
             env_policy: SandboxEnvPolicy::default(),
+            allowed_domains: Vec::new(),
         }
     }
 }
@@ -120,6 +138,29 @@ fn build_platform_sandbox(
         ),
     };
     let Some(path) = binary else {
+        #[cfg(target_os = "linux")]
+        {
+            // Docker / K8s 等无 CLONE_NEWUSER 环境下自动降级到 Landlock + Seccomp 沙箱
+            let probe = probe_landlock_support();
+            if probe.is_usable() {
+                let protected_subpaths = protected_git_subpaths(options.allow_git_write);
+                let mut cfg = LandlockConfig {
+                    extra_read_only_paths: options.read_only_roots,
+                    protected_read_only_subpaths: protected_subpaths,
+                    helper_binary: probe.helper_binary,
+                    env_policy: options.env_policy,
+                    ..LandlockConfig::default()
+                };
+                for p in &options.extra_writable_paths {
+                    if let Some(norm) = normalize_extra_writable_path(p, workspace_root)
+                        && !cfg.extra_writable_paths.contains(&norm)
+                    {
+                        cfg.extra_writable_paths.push(norm);
+                    }
+                }
+                return Ok(Arc::new(LandlockSandbox::new(workspace_root, cfg)?));
+            }
+        }
         return Err(unavailable());
     };
     let protected_subpaths = protected_git_subpaths(options.allow_git_write);

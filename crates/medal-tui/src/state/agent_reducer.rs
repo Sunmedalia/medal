@@ -1,0 +1,538 @@
+//! 异步 [`AgentEvent`] 到 TUI 视图与 Transcript 的纯函数归约器。
+
+use std::collections::VecDeque;
+
+use medal_protocol::{AgentEvent, StopReason, TokenUsage, ToolCallId, TurnId, UserQuestionRequest};
+use serde_json::Value;
+
+use crate::overlay_question::{PendingUserQuestion, UserQuestionOverlayState};
+use crate::popup::{ActiveOverlay, ApprovalOverlayState, PendingApproval};
+use crate::transcript::{TranscriptEntry, format_tool_header, render_entry_compact_with_opts};
+
+use super::events::TuiAction;
+use super::turn::{ActiveToolState, StreamingToolCallState, TurnRuntimeState};
+use super::{MAX_TOOL_PROGRESS_LINES, ScreenMode, TuiState};
+
+impl TuiState {
+    /// 消费来自运行时的 [`AgentEvent`]，推进流式展示并按需产出后续 [`TuiAction`]。
+    pub fn apply_agent_event(&mut self, event: AgentEvent, width: u16) -> Vec<TuiAction> {
+        let mut actions = Vec::new();
+        match event {
+            AgentEvent::TurnStarted { turn_id } => {
+                self.turn_pending = false;
+                self.fullscreen.invalidate_streaming_cache();
+                self.viewer.invalidate_streaming_cache();
+                self.turn = TurnRuntimeState {
+                    turn_id: Some(turn_id),
+                    started_tick: self.tick_count,
+                    started_ms: self.elapsed_ms,
+                    ..TurnRuntimeState::default()
+                };
+            }
+            AgentEvent::ModelThinkingDelta { delta, .. } => {
+                if self.turn.thinking_started_tick.is_none() {
+                    self.turn.thinking_started_tick = Some(self.tick_count);
+                    self.turn.thinking_started_ms = Some(self.elapsed_ms);
+                }
+                self.turn.thinking_bytes = self.turn.thinking_bytes.saturating_add(delta.len());
+                self.turn.thinking_buf.push_str(&delta);
+            }
+            AgentEvent::ModelTextDelta { delta, .. } => {
+                self.flush_pending_thinking(width);
+                self.turn.text_bytes = self.turn.text_bytes.saturating_add(delta.len());
+                self.turn.markdown.push_delta(&delta);
+                if self.emits_inline_scrollback() {
+                    let opts = self.md_opts();
+                    let committed =
+                        self.turn
+                            .markdown
+                            .take_committed_lines_with_opts(width, &self.theme, opts);
+                    self.pending_scrollback.extend(committed);
+                }
+            }
+            AgentEvent::ModelToolCallDelta {
+                call_id,
+                name,
+                args_delta,
+                ..
+            } => self.on_model_tool_call_delta(&call_id, name, &args_delta, width),
+            AgentEvent::ToolStarted {
+                call_id,
+                tool_name,
+                input,
+                ..
+            } => self.on_tool_started(&call_id, tool_name, input, width),
+            AgentEvent::ToolProgress {
+                call_id, message, ..
+            } => self.on_tool_progress(&call_id, &message),
+            AgentEvent::ToolFinished {
+                call_id,
+                tool_name,
+                is_error,
+                output_preview,
+                output,
+                ..
+            } => {
+                self.on_tool_finished(&call_id, tool_name, is_error, output_preview, output, width);
+            }
+            AgentEvent::ApprovalRequested {
+                turn_id,
+                call_id,
+                tool_name,
+                input,
+                capability,
+                reason,
+            } => self.on_approval_requested(
+                turn_id,
+                call_id,
+                tool_name,
+                input,
+                capability,
+                reason,
+                width,
+                &mut actions,
+            ),
+            AgentEvent::UserQuestionRequested {
+                turn_id,
+                call_id,
+                request,
+            } => self.on_user_question_requested(turn_id, call_id, request, &mut actions),
+            AgentEvent::TodoListUpdated { items } => {
+                self.todos = items;
+            }
+            AgentEvent::TurnCompleted {
+                usage, stop_reason, ..
+            } => self.on_turn_completed(usage, stop_reason, width, &mut actions),
+            other => self.apply_control_or_error_event(other, width),
+        }
+        actions
+    }
+
+    fn on_model_tool_call_delta(
+        &mut self,
+        call_id: &ToolCallId,
+        name: Option<String>,
+        args_delta: &str,
+        width: u16,
+    ) {
+        self.flush_pending_thinking(width);
+        let cid = call_id.to_string();
+        if let Some(existing) = self
+            .turn
+            .streaming_tool_calls
+            .iter_mut()
+            .find(|c| c.call_id == cid)
+        {
+            if existing.tool_name.is_empty()
+                && let Some(n) = name
+            {
+                existing.tool_name = n;
+            }
+            if !args_delta.is_empty() {
+                existing.append_args(args_delta);
+            }
+            return;
+        }
+        let mut st = StreamingToolCallState {
+            call_id: cid,
+            tool_name: name.unwrap_or_default(),
+            args_buf: String::new(),
+            args_bytes: 0,
+            started_ms: self.elapsed_ms,
+            preview_hint: None,
+            preview_finalized: false,
+        };
+        if !args_delta.is_empty() {
+            st.append_args(args_delta);
+        }
+        self.turn.streaming_tool_calls.push(st);
+    }
+
+    fn on_tool_started(
+        &mut self,
+        call_id: &ToolCallId,
+        tool_name: String,
+        input: Option<Value>,
+        width: u16,
+    ) {
+        self.flush_pending_thinking(width);
+        self.flush_pending_markdown(width);
+        let cid = call_id.to_string();
+        self.turn.streaming_tool_calls.retain(|c| c.call_id != cid);
+        let header = format_tool_header(&tool_name, input.as_ref());
+        self.turn.active_tools.push(ActiveToolState {
+            call_id: cid,
+            tool_name,
+            header,
+            input,
+            started_tick: self.tick_count,
+            started_ms: self.elapsed_ms,
+            progress: None,
+            progress_lines: VecDeque::new(),
+            total_progress_lines: 0,
+        });
+    }
+
+    fn on_tool_progress(&mut self, call_id: &ToolCallId, message: &str) {
+        let cid = call_id.to_string();
+        let Some(tool) = self.turn.active_tools.iter_mut().find(|t| t.call_id == cid) else {
+            return;
+        };
+        let mut latest = None;
+        for raw_line in message.lines() {
+            let trimmed = raw_line.trim_end();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if tool.progress_lines.len() >= MAX_TOOL_PROGRESS_LINES {
+                tool.progress_lines.pop_front();
+            }
+            tool.progress_lines.push_back(trimmed.to_owned());
+            tool.total_progress_lines = tool.total_progress_lines.saturating_add(1);
+            latest = Some(trimmed.to_owned());
+        }
+        if let Some(last) = latest {
+            tool.progress = Some(last);
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "dispatches queued tool approval request"
+    )]
+    fn on_approval_requested(
+        &mut self,
+        turn_id: TurnId,
+        call_id: ToolCallId,
+        tool_name: String,
+        input: Value,
+        capability: medal_protocol::CapabilityKind,
+        reason: String,
+        width: u16,
+        actions: &mut Vec<TuiAction>,
+    ) {
+        self.flush_pending_thinking(width);
+        self.flush_pending_markdown(width);
+        let cid = call_id.to_string();
+        self.turn.streaming_tool_calls.retain(|c| c.call_id != cid);
+        let req = PendingApproval {
+            turn_id,
+            call_id,
+            tool_name,
+            input,
+            capability,
+            reason,
+        };
+        if let Some(ActiveOverlay::Approval(app)) = &mut self.overlay {
+            app.push(req);
+        } else {
+            let interrupted_overlay = self.overlay.is_some();
+            let mut app = ApprovalOverlayState::default();
+            if interrupted_overlay {
+                app.selected = 3;
+                app.hotkeys_armed_after_tick = self.tick_count.saturating_add(4);
+            }
+            app.push(req);
+            self.overlay = Some(ActiveOverlay::Approval(app));
+            if interrupted_overlay {
+                self.push_notice(
+                    "approval requested (interrupted active overlay; press Esc/n or wait briefly to confirm)",
+                    false,
+                    width,
+                );
+            }
+        }
+        if self.is_fullscreen_transcript() {
+            let target = self.return_screen_mode;
+            self.screen_mode = target;
+            if target == ScreenMode::Inline {
+                actions.push(TuiAction::LeaveAltScreen);
+            } else if self.viewer.mouse_capture != self.mouse_scroll_enabled {
+                actions.push(TuiAction::SetMouseCapture(self.mouse_scroll_enabled));
+            }
+        }
+    }
+
+    fn on_user_question_requested(
+        &mut self,
+        turn_id: TurnId,
+        call_id: ToolCallId,
+        request: UserQuestionRequest,
+        actions: &mut Vec<TuiAction>,
+    ) {
+        let pending = PendingUserQuestion {
+            turn_id,
+            call_id,
+            request,
+        };
+        if let Some(ActiveOverlay::UserQuestion(q)) = &mut self.overlay {
+            q.push(pending);
+        } else {
+            let mut q = UserQuestionOverlayState::default();
+            q.push(pending);
+            self.overlay = Some(ActiveOverlay::UserQuestion(q));
+        }
+        if self.is_fullscreen_transcript() {
+            let target = self.return_screen_mode;
+            self.screen_mode = target;
+            if target == ScreenMode::Inline {
+                actions.push(TuiAction::LeaveAltScreen);
+            } else if self.viewer.mouse_capture != self.mouse_scroll_enabled {
+                actions.push(TuiAction::SetMouseCapture(self.mouse_scroll_enabled));
+            }
+        }
+    }
+
+    fn on_tool_finished(
+        &mut self,
+        call_id: &ToolCallId,
+        tool_name: String,
+        is_error: bool,
+        output_preview: String,
+        output: Option<String>,
+        width: u16,
+    ) {
+        // 拒绝/拦截/非法入参/未知工具可能跳过 ToolStarted 直达 ToolFinished：此处兜底落盘并清掉流式准备态
+        self.flush_pending_thinking(width);
+        self.flush_pending_markdown(width);
+        let cid = call_id.to_string();
+        self.turn.streaming_tool_calls.retain(|c| c.call_id != cid);
+        let removed = self
+            .turn
+            .active_tools
+            .iter()
+            .position(|t| t.call_id == cid)
+            .map(|idx| self.turn.active_tools.remove(idx));
+        let (header, input, duration_ms) = match removed {
+            Some(t) => (
+                t.header,
+                t.input,
+                self.elapsed_ms.saturating_sub(t.started_ms),
+            ),
+            None => (format_tool_header(&tool_name, None), None, 0),
+        };
+        self.push_transcript_and_scrollback(
+            TranscriptEntry::ToolExecution {
+                call_id: cid,
+                tool_name,
+                header_summary: header,
+                input,
+                output_preview,
+                full_output: output,
+                is_error,
+                duration_ms,
+            },
+            width,
+        );
+    }
+
+    fn on_turn_completed(
+        &mut self,
+        usage: TokenUsage,
+        stop_reason: StopReason,
+        width: u16,
+        actions: &mut Vec<TuiAction>,
+    ) {
+        self.flush_pending_thinking(width);
+        self.flush_pending_markdown(width);
+        let duration_ms = self.elapsed_ms.saturating_sub(self.turn.started_ms);
+        self.turn_pending = false;
+        self.turn.turn_id = None;
+        self.turn.streaming_tool_calls.clear();
+        self.turn.active_tools.clear();
+        self.steer_sent_count = 0;
+        if matches!(
+            self.overlay,
+            Some(ActiveOverlay::Approval(_) | ActiveOverlay::UserQuestion(_))
+        ) {
+            self.overlay = None;
+        }
+
+        self.session.cumulative_usage.accumulate(&usage);
+        let cost = self.session.pricing.map(|p| p.estimate_cost_usd(usage));
+        if let Some(p) = self.session.pricing {
+            self.session.estimated_cost_usd =
+                Some(p.estimate_cost_usd(self.session.cumulative_usage));
+        }
+
+        self.push_transcript_and_scrollback(
+            TranscriptEntry::TurnSummary {
+                stop_reason,
+                usage,
+                duration_ms,
+                estimated_cost_usd: cost,
+            },
+            width,
+        );
+
+        if matches!(
+            stop_reason,
+            StopReason::Cancelled | StopReason::Failed | StopReason::MaxSteps
+        ) {
+            self.follow_up_queue.clear();
+        } else if let Some(next_prompt) = self.follow_up_queue.pop_front() {
+            actions.push(TuiAction::SubmitPrompt(next_prompt));
+        }
+    }
+
+    fn apply_control_or_error_event(&mut self, event: AgentEvent, width: u16) {
+        match event {
+            AgentEvent::ContextCompacted {
+                checkpoint_id,
+                estimated_tokens,
+                ..
+            } => {
+                self.compacting = false;
+                self.push_notice(
+                    format!("compacted checkpoint {checkpoint_id} (~{estimated_tokens} tokens)"),
+                    false,
+                    width,
+                );
+            }
+            AgentEvent::ContextPruned {
+                pruned_count,
+                saved_bytes,
+                ..
+            } => {
+                let kb = saved_bytes / 1024;
+                self.push_notice(
+                    format!("pruned {pruned_count} stale tool output(s) (~{kb} KB freed)"),
+                    false,
+                    width,
+                );
+            }
+            AgentEvent::PolicyModeChanged { previous, current } => {
+                self.session.policy_mode = current;
+                self.push_notice(
+                    format!("policy mode: {previous:?} -> {current:?}"),
+                    false,
+                    width,
+                );
+            }
+            AgentEvent::ThinkingChanged { thinking } => {
+                self.session.thinking = thinking.mode;
+                self.session.effort = thinking.effort.map(|e| e.as_str().to_owned());
+                let desc = self.session.effort.as_deref().unwrap_or("disabled");
+                self.push_notice(format!("thinking effort: {desc}"), false, width);
+            }
+            AgentEvent::ModelChanged { previous, current } => {
+                self.session.model_id.clone_from(&current);
+                self.push_notice(format!("model: {previous} -> {current}"), false, width);
+            }
+            AgentEvent::SessionRenamed { title } => {
+                self.push_notice(format!("session title: {title}"), false, width);
+            }
+            AgentEvent::SessionApprovalsCleared { cleared_count } => {
+                self.push_notice(
+                    format!("cleared {cleared_count} session tool approval(s)"),
+                    false,
+                    width,
+                );
+            }
+            AgentEvent::SessionForked { new_head_id, .. } => {
+                self.push_notice(
+                    format!(
+                        "rewound/forked head -> {new_head_id} (workspace files on disk unchanged)"
+                    ),
+                    false,
+                    width,
+                );
+            }
+            AgentEvent::Error {
+                code,
+                message,
+                recoverable,
+                ..
+            } => {
+                self.compacting = false;
+                if !recoverable {
+                    self.turn_pending = false;
+                    self.turn.turn_id = None;
+                    self.turn.streaming_tool_calls.clear();
+                    self.turn.active_tools.clear();
+                    self.follow_up_queue.clear();
+                    if matches!(self.overlay, Some(ActiveOverlay::Approval(_))) {
+                        self.overlay = None;
+                    }
+                }
+                self.push_notice(format!("[error:{code:?}] {message}"), true, width);
+            }
+            _ => {}
+        }
+    }
+
+    fn flush_pending_thinking(&mut self, width: u16) {
+        if self.turn.thinking_buf.is_empty() {
+            return;
+        }
+        let text = std::mem::take(&mut self.turn.thinking_buf);
+        let started_ms = self
+            .turn
+            .thinking_started_ms
+            .take()
+            .unwrap_or(self.elapsed_ms);
+        let _ = self.turn.thinking_started_tick.take();
+        let duration_ms = self.elapsed_ms.saturating_sub(started_ms);
+        let line_count = text.lines().count().max(1);
+        let entry = TranscriptEntry::Thinking {
+            text,
+            duration_ms,
+            line_count,
+        };
+        let opts = self.md_opts();
+        let rendered = render_entry_compact_with_opts(
+            &entry,
+            width,
+            &self.theme,
+            self.show_live_thinking,
+            opts,
+        );
+        self.transcript.push(entry);
+        if self.emits_inline_scrollback() {
+            self.pending_scrollback.extend(rendered);
+        }
+    }
+
+    fn flush_pending_markdown(&mut self, width: u16) {
+        self.fullscreen.invalidate_streaming_cache();
+        self.viewer.invalidate_streaming_cache();
+        let opts = self.md_opts();
+        let (full, tail) = self
+            .turn
+            .markdown
+            .finish_with_opts(width, &self.theme, opts);
+        if !full.is_empty() {
+            self.transcript
+                .push(TranscriptEntry::AssistantMarkdown { markdown: full });
+            if self.emits_inline_scrollback() {
+                self.pending_scrollback.extend(tail);
+                self.pending_scrollback.push(ratatui::text::Line::default());
+            }
+        }
+    }
+
+    pub(super) fn push_notice(&mut self, text: impl Into<String>, is_error: bool, width: u16) {
+        self.push_transcript_and_scrollback(
+            TranscriptEntry::Notice {
+                text: text.into(),
+                is_error,
+            },
+            width,
+        );
+    }
+
+    pub(super) fn push_transcript_and_scrollback(&mut self, entry: TranscriptEntry, width: u16) {
+        let opts = self.md_opts();
+        let lines = render_entry_compact_with_opts(
+            &entry,
+            width,
+            &self.theme,
+            self.show_live_thinking,
+            opts,
+        );
+        self.transcript.push(entry);
+        if self.emits_inline_scrollback() {
+            self.pending_scrollback.extend(lines);
+        }
+    }
+}

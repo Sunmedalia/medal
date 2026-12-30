@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod catalog_cache;
 pub mod cli;
+pub mod clipboard;
 pub mod commands;
 pub mod config;
 pub mod controller;

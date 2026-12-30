@@ -106,6 +106,9 @@ pub struct SandboxPolicyConfig {
     /// 额外要求在沙箱子进程中脱敏移除的环境变量名。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub extra_scrub_env: Vec<String>,
+    /// 受控网络白名单域名（例如 `["crates.io", "registry.npmjs.org", "pypi.org"]`），通过本地 CONNECT 代理过滤且阻断内网/元数据 IP。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub allowed_domains: Vec<String>,
 }
 
 /// 合并四级来源并受 `--sandbox read-only` 约束后的生效沙箱加固偏好。
@@ -126,6 +129,8 @@ pub struct SandboxPreferences {
     pub pass_env: Vec<String>,
     /// 额外要求脱敏移除的环境变量名。
     pub extra_scrub_env: Vec<String>,
+    /// 受控网络域名白名单（配合本地过滤代理使用）。
+    pub allowed_domains: Vec<String>,
 }
 
 impl Default for SandboxPreferences {
@@ -138,6 +143,7 @@ impl Default for SandboxPreferences {
             extra_writable_paths: Vec::new(),
             pass_env: Vec::new(),
             extra_scrub_env: Vec::new(),
+            allowed_domains: Vec::new(),
         }
     }
 }
@@ -182,6 +188,16 @@ impl SandboxPreferences {
                 extra_scrub_env.push(name.clone());
             }
         }
+        let mut allowed_domains = Vec::new();
+        for domain in glob
+            .into_iter()
+            .flat_map(|g| g.allowed_domains.iter())
+            .chain(proj.into_iter().flat_map(|p| p.allowed_domains.iter()))
+        {
+            if !allowed_domains.contains(domain) {
+                allowed_domains.push(domain.clone());
+            }
+        }
 
         Self {
             allow_git_write: !read_only
@@ -205,6 +221,7 @@ impl SandboxPreferences {
             extra_writable_paths,
             pass_env,
             extra_scrub_env,
+            allowed_domains,
         }
     }
 }
@@ -1279,6 +1296,11 @@ fn build_effective_catalog_entry(
         );
         let protocol = match inferred_provider.as_str() {
             "anthropic" => WireProtocol::AnthropicMessages,
+            "google" | "gemini" => WireProtocol::GoogleGemini,
+            "amazon-bedrock" | "bedrock" => WireProtocol::AwsBedrock,
+            "google-vertex" | "vertex" => WireProtocol::GoogleVertex,
+            "azure" => WireProtocol::AzureOpenAi,
+            "ollama" => WireProtocol::OllamaNative,
             "openai" => {
                 if model_id.starts_with("gpt-6")
                     || model_id.starts_with("gpt-5")

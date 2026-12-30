@@ -4,13 +4,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use medal_core::{CommandOutput, CommandSpec, ExecutionSandbox, PathAccess, SandboxError};
+use medal_core::{
+    CommandOutput, CommandSpec, ExecutionSandbox, PathAccess, ProcessIoOptions, SandboxError,
+};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use crate::env::{SandboxEnvPolicy, apply_env_policy};
 use crate::path_guard::WorkspacePathGuard;
-use crate::process::{run_command, run_command_streaming};
+use crate::process::{
+    run_command, run_command_streaming, run_command_with_io, wrap_command_in_pty,
+};
 
 /// 保留 [`WorkspacePathGuard`] 路径防逃逸检查与子进程超时的轻量级沙箱（不调用 OS 级隔离）。
 #[derive(Debug, Clone)]
@@ -76,6 +80,30 @@ impl ExecutionSandbox for NoopSandbox {
         cmd.args(&spec.args).current_dir(safe_cwd);
         apply_env_policy(&mut cmd, &self.env_policy, &spec.env);
         run_command_streaming(cmd, spec.timeout, cancel, Some(on_chunk)).await
+    }
+
+    async fn exec_with_io(
+        &self,
+        spec: CommandSpec,
+        io: ProcessIoOptions,
+        cancel: CancellationToken,
+        on_chunk: Option<Arc<dyn Fn(bool, &str) + Send + Sync>>,
+    ) -> Result<CommandOutput, SandboxError> {
+        let safe_cwd = self.guard.validate(&spec.cwd, PathAccess::Read)?;
+        let mut cmd = if io.use_pty
+            && let Some((pty_prog, pty_args)) = wrap_command_in_pty(&spec.program, &spec.args)
+        {
+            let mut c = Command::new(pty_prog);
+            c.args(pty_args);
+            c
+        } else {
+            let mut c = Command::new(&spec.program);
+            c.args(&spec.args);
+            c
+        };
+        cmd.current_dir(safe_cwd);
+        apply_env_policy(&mut cmd, &self.env_policy, &spec.env);
+        run_command_with_io(cmd, io, spec.timeout, cancel, on_chunk).await
     }
 }
 

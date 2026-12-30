@@ -14,11 +14,12 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use medal_core::{SessionStore, StoreError};
-use medal_protocol::{SessionEntry, SessionId, SessionMeta};
+use medal_protocol::{EntryPayload, SessionEntry, SessionId, SessionMeta};
 use tokio::fs::{self, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 
+use crate::blob::{DEFAULT_BLOB_OFFLOAD_THRESHOLD_BYTES, FileBlobStore};
 use crate::{build_session_meta, sort_sessions_desc};
 
 /// 基于本地目录的只追加 JSONL [`SessionStore`] 实现。
@@ -49,6 +50,11 @@ impl JsonlSessionStore {
     /// 返回存储根目录路径。
     pub fn root_dir(&self) -> &std::path::Path {
         &self.root_dir
+    }
+
+    /// 返回关联的多模态外置 Blob 存储（`<root_dir>/blobs`）。
+    pub fn blob_store(&self) -> FileBlobStore {
+        FileBlobStore::new(self.root_dir.join("blobs"))
     }
 
     fn session_file_path(&self, session_id: &SessionId) -> PathBuf {
@@ -131,8 +137,23 @@ impl JsonlSessionStore {
 #[async_trait]
 impl SessionStore for JsonlSessionStore {
     async fn append(&self, session_id: &SessionId, entry: &SessionEntry) -> Result<(), StoreError> {
+        let mut owned_entry = entry.clone();
+        let blob_store = self.blob_store();
+        match &mut owned_entry.payload {
+            EntryPayload::UserMessage { content }
+            | EntryPayload::AssistantMessage { content, .. } => {
+                let _ = blob_store
+                    .offload_content_blocks(content, DEFAULT_BLOB_OFFLOAD_THRESHOLD_BYTES)?;
+            }
+            EntryPayload::ToolResults { results, .. } => {
+                let _ = blob_store
+                    .offload_content_blocks(results, DEFAULT_BLOB_OFFLOAD_THRESHOLD_BYTES)?;
+            }
+            _ => {}
+        }
+
         let mut serialized =
-            serde_json::to_string(entry).map_err(|err| StoreError::Serialization {
+            serde_json::to_string(&owned_entry).map_err(|err| StoreError::Serialization {
                 message: err.to_string(),
             })?;
         serialized.push('\n');

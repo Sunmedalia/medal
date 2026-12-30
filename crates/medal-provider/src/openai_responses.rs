@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use crate::http::{
     build_http_client_for_url, classify_http_error, drive_sse_stream, join_text_blocks,
     looks_like_context_overflow, map_reqwest_error, normalize_tool_use_input,
-    render_tool_output_text,
+    render_tool_output_text, resolve_media_to_data_url,
 };
 
 /// [`OpenAiResponsesProvider`] 连接与协议配置（自定义 `Debug` 自动脱敏密钥）。
@@ -279,6 +279,71 @@ pub(crate) fn build_request_body(request: &ModelRequest, config: &OpenAiResponse
     Value::Object(root)
 }
 
+fn append_responses_user_item(blocks: &[ContentBlock], items: &mut Vec<Value>) {
+    let has_media = blocks.iter().any(|b| {
+        matches!(
+            b,
+            ContentBlock::Image { .. } | ContentBlock::Document { .. }
+        )
+    });
+    if has_media {
+        let mut parts = Vec::new();
+        for block in blocks {
+            match block {
+                ContentBlock::Text { text } if !text.is_empty() => {
+                    parts.push(json!({ "type": "input_text", "text": text }));
+                }
+                ContentBlock::Image {
+                    media_type,
+                    source,
+                    detail,
+                } => {
+                    if let Some(url) = resolve_media_to_data_url(media_type, source) {
+                        let mut obj = serde_json::Map::new();
+                        obj.insert("type".to_owned(), json!("input_image"));
+                        obj.insert("image_url".to_owned(), json!(url));
+                        if let Some(d) = detail {
+                            obj.insert("detail".to_owned(), json!(d));
+                        }
+                        parts.push(Value::Object(obj));
+                    }
+                }
+                ContentBlock::Document {
+                    media_type,
+                    source,
+                    title,
+                    extracted_text,
+                } => {
+                    if media_type.eq_ignore_ascii_case("application/pdf")
+                        && let Some(data_url) = resolve_media_to_data_url(media_type, source)
+                    {
+                        parts.push(json!({
+                            "type": "input_file",
+                            "filename": title.as_deref().unwrap_or("document.pdf"),
+                            "file_data": data_url
+                        }));
+                    } else if let Some(text) = extracted_text {
+                        let label = title.as_deref().unwrap_or(media_type.as_str());
+                        parts.push(json!({
+                            "type": "input_text",
+                            "text": format!("[Document: {label}]\n{text}")
+                        }));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !parts.is_empty() {
+            items.push(json!({ "role": "user", "content": parts }));
+        }
+    } else {
+        let text = join_text_blocks(blocks);
+        if !text.is_empty() {
+            items.push(json!({ "role": "user", "content": text }));
+        }
+    }
+}
+
 fn build_input_items(messages: &[Message]) -> Vec<Value> {
     let mut items = Vec::new();
     for msg in messages {
@@ -289,32 +354,57 @@ fn build_input_items(messages: &[Message]) -> Vec<Value> {
                     items.push(json!({ "role": "developer", "content": text }));
                 }
             }
-            Role::User => {
-                let text = join_text_blocks(&msg.content);
-                if !text.is_empty() {
-                    items.push(json!({ "role": "user", "content": text }));
-                }
-            }
+            Role::User => append_responses_user_item(&msg.content, &mut items),
             Role::Assistant => append_assistant_items(msg, &mut items),
-            Role::Tool => {
-                for block in &msg.content {
-                    if let ContentBlock::ToolResult {
-                        tool_use_id,
-                        content,
-                        ..
-                    } = block
-                    {
-                        items.push(json!({
-                            "type": "function_call_output",
-                            "call_id": tool_use_id.as_str(),
-                            "output": render_tool_output_text(content)
-                        }));
-                    }
-                }
-            }
+            Role::Tool => append_responses_tool_items(&msg.content, &mut items),
         }
     }
     items
+}
+
+fn append_responses_tool_items(blocks: &[ContentBlock], items: &mut Vec<Value>) {
+    for block in blocks {
+        if let ContentBlock::ToolResult {
+            tool_use_id,
+            content,
+            ..
+        } = block
+        {
+            let has_media = content
+                .iter()
+                .any(|b| matches!(b, medal_protocol::ToolOutputBlock::Image { .. }));
+            if has_media {
+                let mut parts = Vec::new();
+                let text = render_tool_output_text(content);
+                if !text.is_empty() {
+                    parts.push(json!({ "type": "input_text", "text": text }));
+                }
+                for item in content {
+                    if let medal_protocol::ToolOutputBlock::Image {
+                        media_type, source, ..
+                    } = item
+                        && let Some(url) = resolve_media_to_data_url(media_type, source)
+                    {
+                        parts.push(json!({
+                            "type": "input_image",
+                            "image_url": url
+                        }));
+                    }
+                }
+                items.push(json!({
+                    "type": "function_call_output",
+                    "call_id": tool_use_id.as_str(),
+                    "output": parts
+                }));
+            } else {
+                items.push(json!({
+                    "type": "function_call_output",
+                    "call_id": tool_use_id.as_str(),
+                    "output": render_tool_output_text(content)
+                }));
+            }
+        }
+    }
 }
 
 fn append_assistant_items(msg: &Message, items: &mut Vec<Value>) {

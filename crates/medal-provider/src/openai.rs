@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use crate::http::{
     DEFAULT_SSE_IDLE_TIMEOUT, build_http_client_for_url, classify_http_error,
     drive_sse_stream_with_options, join_text_blocks, join_thinking_blocks, map_reqwest_error,
-    normalize_tool_use_input, render_tool_output_text,
+    normalize_tool_use_input, render_tool_output_text, resolve_media_to_data_url,
 };
 
 /// 发送系统提示词时使用的角色名。
@@ -421,6 +421,75 @@ pub(crate) fn build_request_body(request: &ModelRequest, config: &OpenAiConfig) 
     Value::Object(root)
 }
 
+fn append_openai_user_message(blocks: &[ContentBlock], wire_messages: &mut Vec<Value>) {
+    let has_media = blocks.iter().any(|b| {
+        matches!(
+            b,
+            ContentBlock::Image { .. } | ContentBlock::Document { .. }
+        )
+    });
+    if has_media {
+        let mut parts = Vec::new();
+        for block in blocks {
+            match block {
+                ContentBlock::Text { text } if !text.is_empty() => {
+                    parts.push(json!({ "type": "text", "text": text }));
+                }
+                ContentBlock::Image {
+                    media_type,
+                    source,
+                    detail,
+                } => {
+                    if let Some(url) = resolve_media_to_data_url(media_type, source) {
+                        let mut img = serde_json::Map::new();
+                        img.insert("url".to_owned(), json!(url));
+                        if let Some(d) = detail {
+                            img.insert("detail".to_owned(), json!(d));
+                        }
+                        parts.push(json!({
+                            "type": "image_url",
+                            "image_url": Value::Object(img)
+                        }));
+                    }
+                }
+                ContentBlock::Document {
+                    media_type,
+                    source,
+                    title,
+                    extracted_text,
+                } => {
+                    if media_type.eq_ignore_ascii_case("application/pdf")
+                        && let Some(data_url) = resolve_media_to_data_url(media_type, source)
+                    {
+                        parts.push(json!({
+                            "type": "file",
+                            "file": {
+                                "filename": title.as_deref().unwrap_or("document.pdf"),
+                                "file_data": data_url
+                            }
+                        }));
+                    } else if let Some(text) = extracted_text {
+                        let label = title.as_deref().unwrap_or(media_type.as_str());
+                        parts.push(json!({
+                            "type": "text",
+                            "text": format!("[Document: {label}]\n{text}")
+                        }));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !parts.is_empty() {
+            wire_messages.push(json!({ "role": "user", "content": parts }));
+        }
+    } else {
+        let text = join_text_blocks(blocks);
+        if !text.is_empty() {
+            wire_messages.push(json!({ "role": "user", "content": text }));
+        }
+    }
+}
+
 fn append_wire_message(
     msg: &medal_protocol::Message,
     config: &OpenAiConfig,
@@ -436,12 +505,7 @@ fn append_wire_message(
                 }));
             }
         }
-        Role::User => {
-            let text = join_text_blocks(&msg.content);
-            if !text.is_empty() {
-                wire_messages.push(json!({ "role": "user", "content": text }));
-            }
-        }
+        Role::User => append_openai_user_message(&msg.content, wire_messages),
         Role::Assistant => {
             let text = join_text_blocks(&msg.content);
             let tool_calls: Vec<Value> = msg
@@ -484,7 +548,9 @@ fn append_wire_message(
             wire_messages.push(Value::Object(obj));
         }
         Role::Tool => {
-            // OpenAI 协议要求每条 tool_result 作为一条独立 `"role": "tool"` 消息发送
+            // OpenAI 协议要求每条 tool_result 作为一条独立 `"role": "tool"` 消息发送；
+            // 若工具结果包含图片附件，随后追加一条含 image_url 的用户视觉补丁消息。
+            let mut deferred_media_parts = Vec::new();
             for block in &msg.content {
                 if let ContentBlock::ToolResult {
                     tool_use_id,
@@ -497,7 +563,26 @@ fn append_wire_message(
                         "tool_call_id": tool_use_id.as_str(),
                         "content": render_tool_output_text(content)
                     }));
+                    for item in content {
+                        if let medal_protocol::ToolOutputBlock::Image {
+                            media_type, source, ..
+                        } = item
+                            && let Some(url) = resolve_media_to_data_url(media_type, source)
+                        {
+                            deferred_media_parts.push(json!({
+                                "type": "image_url",
+                                "image_url": { "url": url }
+                            }));
+                        }
+                    }
                 }
+            }
+            if !deferred_media_parts.is_empty() {
+                deferred_media_parts.insert(
+                    0,
+                    json!({ "type": "text", "text": "Attached image(s) returned by tool output:" }),
+                );
+                wire_messages.push(json!({ "role": "user", "content": deferred_media_parts }));
             }
         }
     }

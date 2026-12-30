@@ -433,16 +433,13 @@ async fn sleep_compaction_backoff(
     attempt: usize,
     retry_after: Option<Duration>,
 ) -> Result<(), CoreError> {
-    let factor = 1_u32
-        .checked_shl(u32::try_from(attempt).unwrap_or(4))
-        .unwrap_or(16);
-    let delay = retry_after
-        .unwrap_or_else(|| COMPACTION_RETRY_BASE_DELAY.saturating_mul(factor))
-        .min(COMPACTION_MAX_RETRY_DELAY);
-    tokio::select! {
-        () = cancel.cancelled() => Err(CoreError::Cancelled),
-        () = tokio::time::sleep(delay) => Ok(()),
-    }
+    let backoff = crate::retry::RetryBackoff {
+        max_retries: MAX_COMPACTION_RETRIES,
+        base_delay: COMPACTION_RETRY_BASE_DELAY,
+        max_delay: COMPACTION_MAX_RETRY_DELAY,
+    };
+    backoff.sleep(cancel, attempt, retry_after).await?;
+    Ok(())
 }
 
 fn summarize_entry_line(entry: &SessionEntry) -> Option<String> {
@@ -494,7 +491,7 @@ fn summarize_entry_line(entry: &SessionEntry) -> Option<String> {
             }
         }
         EntryPayload::CompactionCheckpoint { summary, .. } => {
-            let excerpt = truncate_chars(summary, 160);
+            let excerpt = medal_protocol::collapse_whitespace_preview(summary, 160);
             Some(format!("- PriorSummary: {excerpt}"))
         }
         _ => None,
@@ -637,6 +634,31 @@ fn render_blocks(blocks: &[ContentBlock]) -> String {
             ContentBlock::Text { text } => {
                 parts.push(truncate_utf8_head_tail(text, MAX_TRANSCRIPT_TEXT_BYTES));
             }
+            ContentBlock::Image {
+                media_type, source, ..
+            } => {
+                parts.push(format!(
+                    "[image: {media_type}, {} bytes]",
+                    source.approx_byte_len()
+                ));
+            }
+            ContentBlock::Document {
+                media_type,
+                title,
+                extracted_text,
+                source,
+            } => {
+                let name = title.as_deref().unwrap_or(media_type.as_str());
+                if let Some(text) = extracted_text {
+                    let excerpt = truncate_utf8_head_tail(text, MAX_TRANSCRIPT_TEXT_BYTES / 2);
+                    parts.push(format!("[document {name}: {excerpt}]"));
+                } else {
+                    parts.push(format!(
+                        "[document {name} ({media_type}, {} bytes)]",
+                        source.approx_byte_len()
+                    ));
+                }
+            }
             ContentBlock::ToolUse { name, input, .. } => {
                 let args = truncate_utf8_head_tail(&input.to_string(), MAX_TRANSCRIPT_INPUT_BYTES);
                 parts.push(format!("[tool_use {name}: {args}]"));
@@ -680,80 +702,12 @@ fn render_blocks(blocks: &[ContentBlock]) -> String {
 }
 
 fn truncate_utf8_head_tail(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_owned();
-    }
-    let marker = "\n... [truncated] ...\n";
-    let budget = max_bytes.saturating_sub(marker.len());
-    if budget < 16 {
-        let mut end = max_bytes.min(text.len());
-        while end > 0 && !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        return text[..end].to_owned();
-    }
-    let head_target = (budget * 7) / 10;
-    let tail_target = budget.saturating_sub(head_target);
-
-    let mut head_end = head_target.min(text.len());
-    while head_end > 0 && !text.is_char_boundary(head_end) {
-        head_end -= 1;
-    }
-    let mut tail_start = text.len().saturating_sub(tail_target);
-    while tail_start < text.len() && !text.is_char_boundary(tail_start) {
-        tail_start += 1;
-    }
-    tail_start = tail_start.max(head_end);
-
-    format!("{}{}{}", &text[..head_end], marker, &text[tail_start..])
+    medal_protocol::truncate_utf8_head_tail(text, max_bytes, "\n... [truncated] ...\n")
 }
 
 fn first_text_excerpt(blocks: &[ContentBlock], max_chars: usize) -> String {
-    for block in blocks {
-        if let ContentBlock::Text { text } = block {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                return truncate_chars(trimmed, max_chars);
-            }
-        }
-    }
-    "(non-text content)".to_owned()
-}
-
-fn truncate_chars(input: &str, max_chars: usize) -> String {
-    let mut out = String::new();
-    let mut count = 0usize;
-    let mut need_space = false;
-    let mut truncated = false;
-
-    for ch in input.chars() {
-        if ch.is_whitespace() {
-            if !out.is_empty() {
-                need_space = true;
-            }
-            continue;
-        }
-        if need_space {
-            if count >= max_chars {
-                truncated = true;
-                break;
-            }
-            out.push(' ');
-            count += 1;
-            need_space = false;
-        }
-        if count >= max_chars {
-            truncated = true;
-            break;
-        }
-        out.push(ch);
-        count += 1;
-    }
-
-    if truncated {
-        out.push_str("...");
-    }
-    out
+    medal_protocol::first_text_preview(blocks, max_chars)
+        .unwrap_or_else(|| "(non-text content)".to_owned())
 }
 
 #[cfg(test)]

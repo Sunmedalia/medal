@@ -14,22 +14,39 @@
 //!   等开箱即用预设与预算建议。
 
 pub mod anthropic;
+pub mod azure;
+pub mod bedrock;
 pub mod catalog;
+pub mod credentials;
 pub mod gateway;
+pub mod gemini;
 pub mod http;
+pub mod ollama;
 pub mod openai;
 pub mod openai_responses;
 pub mod preset;
 pub mod unconfigured;
+pub mod vertex;
 
 pub use anthropic::{AnthropicAuth, AnthropicConfig, AnthropicProvider};
+pub use azure::{AzureOpenAiConfig, AzureOpenAiProvider, DEFAULT_AZURE_API_VERSION};
+pub use bedrock::{BedrockConfig, BedrockProvider, SigV4Params, sign_sigv4_headers};
 pub use catalog::{
     CatalogModelEntry, MODELS_DEV_API_URL, ModelCatalog, ModelPricing,
     build_provider_from_catalog_entry, build_provider_from_catalog_entry_with_keyless,
     fetch_models_dev_json,
 };
+pub use credentials::{
+    AwsEnvCredential, CredentialProvider, ExpiringToken, GoogleAdcCredential,
+    RefreshingBearerCredential, ResolvedCredential, StaticCredential,
+};
 pub use gateway::{ProbeResult, discover_gateway_model, probe_provider_connection};
+pub use gemini::{DEFAULT_GEMINI_BASE_URL, GeminiConfig, GeminiProvider};
 pub use http::is_loopback_base_url;
+pub use ollama::{
+    DEFAULT_OLLAMA_BASE_URL, OllamaConfig, OllamaProvider, parse_ollama_show_capabilities,
+    probe_ollama_model_capabilities,
+};
 pub use openai::{
     ChatReasoningStyle, MaxTokensField, OpenAiConfig, OpenAiProvider, ReasoningHistoryPolicy,
     SystemRole, TemperaturePolicy,
@@ -37,3 +54,4 @@ pub use openai::{
 pub use openai_responses::{OpenAiResponsesConfig, OpenAiResponsesProvider};
 pub use preset::{ModelPreset, WireProtocol, build_provider_from_preset};
 pub use unconfigured::UnconfiguredProvider;
+pub use vertex::{VertexConfig, VertexProvider, VertexPublisher};

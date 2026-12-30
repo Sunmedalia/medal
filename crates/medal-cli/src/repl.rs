@@ -5,8 +5,8 @@ use std::path::Path;
 
 use medal_core::SessionHandle;
 use medal_protocol::{
-    AgentEvent, ApprovalDecision, PolicyMode, StopReason, ThinkingConfig, UserQuestionRequest,
-    UserQuestionResponse,
+    AgentEvent, ApprovalDecision, ContentBlock, PolicyMode, StopReason, ThinkingConfig,
+    UserQuestionRequest, UserQuestionResponse,
 };
 use rustyline::config::CompletionType;
 use rustyline::error::ReadlineError;
@@ -48,6 +48,32 @@ enum ParsedApprovalReply {
     RetrySessionUnavailable,
 }
 
+/// 统一抽象 [`HeadlessSink`] 与 [`TerminalRenderer`] 的事件消费端口，消除双份 Turn 驱动循环。
+trait TurnEventOutput {
+    fn write_notice(&mut self, msg: &str) -> Result<(), CliError>;
+    fn handle_event(&mut self, evt: &AgentEvent) -> Result<(), CliError>;
+}
+
+impl<W: Write> TurnEventOutput for HeadlessSink<W> {
+    fn write_notice(&mut self, msg: &str) -> Result<(), CliError> {
+        self.write_notice(msg)
+    }
+
+    fn handle_event(&mut self, evt: &AgentEvent) -> Result<(), CliError> {
+        self.on_event(evt)
+    }
+}
+
+impl<W: Write> TurnEventOutput for TerminalRenderer<W> {
+    fn write_notice(&mut self, msg: &str) -> Result<(), CliError> {
+        self.write_notice(msg)
+    }
+
+    fn handle_event(&mut self, evt: &AgentEvent) -> Result<(), CliError> {
+        self.render_event(evt)
+    }
+}
+
 /// 驱动单个 Turn 的完整事件循环，支持 `Ctrl-C` 中断当前 Turn 而不退出整个 REPL。
 pub async fn drive_turn<W: Write>(
     handle: &SessionHandle,
@@ -66,80 +92,7 @@ pub async fn drive_turn_with_sink<W: Write>(
     approval: ApprovalHandler,
     on_auto_edit: Option<&mut PolicyMode>,
 ) -> Result<StopReason, CliError> {
-    drive_turn_inner(handle, events, sink, approval, on_auto_edit).await
-}
-
-async fn drive_turn_inner<W: Write>(
-    handle: &SessionHandle,
-    events: &mut mpsc::Receiver<AgentEvent>,
-    sink: &mut HeadlessSink<W>,
-    approval: ApprovalHandler,
-    mut on_auto_edit: Option<&mut PolicyMode>,
-) -> Result<StopReason, CliError> {
-    let mut cancel_sent = false;
-
-    loop {
-        tokio::select! {
-            ctrl = tokio::signal::ctrl_c(), if !cancel_sent => {
-                if ctrl.is_ok() {
-                    cancel_sent = true;
-                    let _ = sink.write_notice("cancelling current turn...");
-                    let _ = handle.cancel().await;
-                }
-            }
-            maybe_evt = events.recv() => {
-                let Some(evt) = maybe_evt else {
-                    return Err(CliError::Config(
-                        "session event channel closed before TurnCompleted".to_owned(),
-                    ));
-                };
-
-                sink.on_event(&evt)?;
-                match evt {
-                    AgentEvent::ApprovalRequested {
-                        call_id,
-                        tool_name,
-                        input,
-                        ..
-                    } => {
-                        match resolve_approval(approval, &tool_name, &input).await {
-                            InteractiveChoice::Decision(decision) => {
-                                handle.approve_tool(call_id, decision).await?;
-                            }
-                            InteractiveChoice::SwitchToAutoEditAndApprove => {
-                                handle.set_policy_mode(PolicyMode::AutoEdit).await?;
-                                handle
-                                    .approve_tool(call_id, ApprovalDecision::ApproveOnce)
-                                    .await?;
-                            }
-                        }
-                    }
-                    AgentEvent::UserQuestionRequested {
-                        call_id, request, ..
-                    } => {
-                        let response = resolve_user_question(approval, request).await;
-                        handle.answer_user_question(call_id, response).await?;
-                    }
-                    AgentEvent::PolicyModeChanged { current, .. } => {
-                        if let Some(mode_ref) = on_auto_edit.as_deref_mut() {
-                            *mode_ref = current;
-                        }
-                    }
-                    AgentEvent::TurnCompleted { stop_reason, .. } => {
-                        return Ok(stop_reason);
-                    }
-                    AgentEvent::Error {
-                        recoverable: false,
-                        message,
-                        ..
-                    } => {
-                        return Err(CliError::Config(message));
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
+    drive_turn_generic(handle, events, sink, approval, on_auto_edit).await
 }
 
 /// 在已装配的 [`TerminalRenderer`] 上驱动一轮交互/单次对话。
@@ -148,6 +101,16 @@ pub async fn drive_turn_rendered<W: Write>(
     events: &mut mpsc::Receiver<AgentEvent>,
     renderer: &mut TerminalRenderer<W>,
     approval: ApprovalHandler,
+    on_auto_edit: Option<&mut PolicyMode>,
+) -> Result<StopReason, CliError> {
+    drive_turn_generic(handle, events, renderer, approval, on_auto_edit).await
+}
+
+async fn drive_turn_generic<O: TurnEventOutput>(
+    handle: &SessionHandle,
+    events: &mut mpsc::Receiver<AgentEvent>,
+    output: &mut O,
+    approval: ApprovalHandler,
     mut on_auto_edit: Option<&mut PolicyMode>,
 ) -> Result<StopReason, CliError> {
     let mut cancel_sent = false;
@@ -157,7 +120,7 @@ pub async fn drive_turn_rendered<W: Write>(
             ctrl = tokio::signal::ctrl_c(), if !cancel_sent => {
                 if ctrl.is_ok() {
                     cancel_sent = true;
-                    let _ = renderer.write_notice("cancelling current turn...");
+                    let _ = output.write_notice("cancelling current turn...");
                     let _ = handle.cancel().await;
                 }
             }
@@ -168,7 +131,7 @@ pub async fn drive_turn_rendered<W: Write>(
                     ));
                 };
 
-                renderer.render_event(&evt)?;
+                output.handle_event(&evt)?;
                 match evt {
                     AgentEvent::ApprovalRequested {
                         call_id,
@@ -428,8 +391,8 @@ async fn submit_prompt_input(
     renderer: &mut TerminalRenderer<io::Stdout>,
 ) -> Result<(), CliError> {
     // 工作流在构造提示词时已展开用户参数，不再解析 Git diff、模板或附件本身。
-    let prompt = if label.is_some() {
-        raw.to_owned()
+    let content_blocks = if label.is_some() {
+        vec![ContentBlock::text(raw)]
     } else {
         let expanded = expand_at_mentions(raw, &ctrl.cfg.workspace_root);
         for warn in &expanded.warnings {
@@ -449,7 +412,7 @@ async fn submit_prompt_input(
                 .collect();
             renderer.write_notice(&format!("attached: {}", summary.join(", ")))?;
         }
-        expanded.final_prompt
+        expanded.into_content_blocks()
     };
     if let Some(lbl) = label {
         renderer.write_notice(&format!("running workflow '{lbl}'"))?;
@@ -471,7 +434,7 @@ async fn submit_prompt_input(
         if let Some(thinking) = temporary_thinking.clone() {
             ctrl.set_thinking_live(thinking, renderer).await?;
         }
-        ctrl.wired.handle.prompt(prompt).await?;
+        ctrl.wired.handle.prompt_blocks(content_blocks).await?;
         drive_turn_rendered(
             &ctrl.wired.handle,
             &mut ctrl.wired.events,

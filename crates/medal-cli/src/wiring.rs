@@ -167,6 +167,7 @@ pub fn build_sandbox_with_spill(
             allow_loopback: cfg.sandbox_prefs.allow_loopback,
             include_dev_caches: cfg.sandbox_prefs.include_dev_caches && !cfg.read_only,
             env_policy,
+            allowed_domains: cfg.sandbox_prefs.allowed_domains.clone(),
         };
         Ok(default_sandbox_for_platform_with_options(
             &cfg.workspace_root,
