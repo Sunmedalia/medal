@@ -865,3 +865,112 @@ async fn phase3_wiring_exposes_tools_runs_todos_and_cleans_up_bg_shells() -> Tes
     assert_eq!(bg_handle.active_count().await, 0);
     Ok(())
 }
+
+/// Minimal in-process client with no terminal renderer or REPL.
+async fn headless_turn(
+    handle: &medal_core::SessionHandle,
+    events: &mut tokio::sync::mpsc::Receiver<medal_protocol::AgentEvent>,
+    prompt: &str,
+    cancel_on_approval: bool,
+) -> TestResult<(Vec<String>, StopReason)> {
+    use medal_protocol::{AgentEvent, ApprovalDecision};
+    handle.prompt(prompt).await?;
+    let mut deltas = Vec::new();
+    let mut approvals = 0;
+    while let Some(event) = events.recv().await {
+        match event {
+            AgentEvent::ModelTextDelta { delta, .. } => deltas.push(delta),
+            AgentEvent::ApprovalRequested { call_id, .. } => {
+                approvals += 1;
+                if cancel_on_approval {
+                    handle.cancel().await?;
+                } else {
+                    handle
+                        .approve_tool(call_id, ApprovalDecision::ApproveOnce)
+                        .await?;
+                }
+            }
+            AgentEvent::TurnCompleted { stop_reason, .. } => {
+                assert_eq!(approvals, 1);
+                return Ok((deltas, stop_reason));
+            }
+            AgentEvent::Error { message, .. } => return Err(message.into()),
+            _ => {}
+        }
+    }
+    Err("event stream ended during turn".into())
+}
+
+#[tokio::test]
+async fn headless_client_resumes_streams_approves_and_cancels() -> TestResult {
+    use medal_app::sessions::Sessions;
+    let ws = tempdir()?;
+    let sessions = tempdir()?;
+    let mut cli = Cli::try_parse_from([
+        "medal",
+        "--no-sandbox",
+        "--mode",
+        "standard",
+        "--model",
+        "claude-sonnet-5-6",
+    ])?;
+    cli.workspace = ws.path().to_owned();
+    cli.session_dir = Some(sessions.path().to_owned());
+    let cfg = resolve_config(&cli, None, None, &ModelCatalog::builtin(), false, |_| None)?;
+    let mut text = text_step("done");
+    text.insert(0, Ok(ModelStreamEvent::TextDelta("write ".into())));
+    let provider = Arc::new(ScriptedCliProvider::new(vec![
+        single_tool_step(
+            "write1",
+            "write_file",
+            &json!({"path":"first.txt","content":"ok"}),
+        )?,
+        text,
+        single_tool_step(
+            "write2",
+            "write_file",
+            &json!({"path":"second.txt","content":"bad"}),
+        )?,
+    ]));
+    let store = JsonlSessionStore::new(sessions.path());
+    let mut wired = spawn_wired_session(&cfg, provider.clone(), None, None).await?;
+    let id = wired.session_id;
+    Sessions {
+        active: &wired.handle,
+        ephemeral: false,
+    }
+    .rename(&store, id, "headless")
+    .await?;
+    let timeout = std::time::Duration::from_secs(10);
+    let (deltas, reason) = tokio::time::timeout(
+        timeout,
+        headless_turn(&wired.handle, &mut wired.events, "first", false),
+    )
+    .await??;
+    assert_eq!(deltas, ["write ", "done"]);
+    assert_eq!(reason, StopReason::EndTurn);
+    assert_eq!(std::fs::read_to_string(ws.path().join("first.txt"))?, "ok");
+    wired.shutdown().await;
+    drop(wired);
+    let mut resumed = spawn_wired_session(&cfg, provider, Some(id), None).await?;
+    assert_eq!(
+        resumed.handle.status().await?.title.as_deref(),
+        Some("headless")
+    );
+    let history = Sessions {
+        active: &resumed.handle,
+        ephemeral: false,
+    }
+    .export(&store, id, true)
+    .await?;
+    assert!(history.contains("write done"));
+    let (_, reason) = tokio::time::timeout(
+        timeout,
+        headless_turn(&resumed.handle, &mut resumed.events, "second", true),
+    )
+    .await??;
+    assert_eq!(reason, StopReason::Cancelled);
+    assert!(!ws.path().join("second.txt").exists());
+    resumed.shutdown().await;
+    Ok(())
+}
