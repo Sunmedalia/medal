@@ -1,0 +1,600 @@
+//! Sidecar 会话元数据索引（`<root_dir>/index.json`）与原子持久化工具。
+//!
+//! 用于消除 `list_sessions()` 每次对全目录 `.jsonl` 文件执行 O(S × E) 全量反序列化的瓶颈：
+//! 按 `(mtime_secs, mtime_nanos, size)` 校验缓存命中，仅在未命中或变更时解析单个日志文件，
+//! 并通过临时文件 + `sync_all` + 原子 `rename` + 父目录 `fsync` 保证崩溃一致性。
+
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{File, Metadata, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::UNIX_EPOCH;
+
+use medal_protocol::{EntryId, EntryPayload, SessionEntry, SessionId, SessionMeta};
+use serde::{Deserialize, Serialize};
+
+use crate::{build_session_meta_with_head, extract_title_from_blocks};
+
+/// Sidecar 索引文件名。
+pub(crate) const INDEX_FILE_NAME: &str = "index.json";
+/// 保护 `index.json` 跨进程读-改-写的独立锁文件（不以 `.jsonl` 结尾）。
+const INDEX_LOCK_FILE_NAME: &str = ".index.lock";
+/// Sidecar 索引格式版本号。
+const INDEX_SCHEMA_VERSION: u16 = 1;
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// 用于校验 `.jsonl` 文件内容是否发生变化的轻量文件指纹 `(mtime_secs, mtime_nanos, size)`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    pub(crate) mtime_secs: i64,
+    pub(crate) mtime_nanos: u32,
+    pub(crate) size: u64,
+}
+
+impl FileStamp {
+    pub(crate) fn from_metadata(meta: &Metadata) -> Self {
+        let size = meta.len();
+        let (mtime_secs, mtime_nanos) = match meta.modified() {
+            Ok(modified) => match modified.duration_since(UNIX_EPOCH) {
+                Ok(dur) => (
+                    i64::try_from(dur.as_secs()).unwrap_or(i64::MAX),
+                    dur.subsec_nanos(),
+                ),
+                Err(err) => {
+                    let dur = err.duration();
+                    let secs = i64::try_from(dur.as_secs()).unwrap_or(i64::MAX);
+                    (-secs, dur.subsec_nanos())
+                }
+            },
+            Err(_) => (0, 0),
+        };
+        Self {
+            mtime_secs,
+            mtime_nanos,
+            size,
+        }
+    }
+
+    /// 判断 `self` 是否严格领先于 `other`（用于合并并发 `append()` 与 `list_sessions()` 的索引更新）。
+    ///
+    /// 只要修改时间严格更新（包含 NUL 尾部截断修复导致文件变小的场景），即视为领先。
+    pub(crate) fn is_strictly_ahead_of(self, other: Self) -> bool {
+        let self_time = (self.mtime_secs, self.mtime_nanos);
+        let other_time = (other.mtime_secs, other.mtime_nanos);
+        self_time > other_time || (self_time == other_time && self.size > other.size)
+    }
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(flag: &bool) -> bool {
+    !*flag
+}
+
+/// 单个会话在 `index.json` 中的缓存记录（同时支持损坏/不兼容文件的负缓存哨兵）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct IndexedSession {
+    pub(crate) mtime_secs: i64,
+    pub(crate) mtime_nanos: u32,
+    pub(crate) size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) head_entry_id: Option<EntryId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) meta: Option<SessionMeta>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) invalid: bool,
+}
+
+impl IndexedSession {
+    pub(crate) fn new(stamp: FileStamp, head_entry_id: Option<EntryId>, meta: SessionMeta) -> Self {
+        Self {
+            mtime_secs: stamp.mtime_secs,
+            mtime_nanos: stamp.mtime_nanos,
+            size: stamp.size,
+            head_entry_id,
+            meta: Some(meta),
+            invalid: false,
+        }
+    }
+
+    /// 构造损坏或 schema 不兼容会话文件的负缓存哨兵，文件指纹未变前免于重复解析。
+    pub(crate) fn invalid(stamp: FileStamp) -> Self {
+        Self {
+            mtime_secs: stamp.mtime_secs,
+            mtime_nanos: stamp.mtime_nanos,
+            size: stamp.size,
+            head_entry_id: None,
+            meta: None,
+            invalid: true,
+        }
+    }
+
+    pub(crate) fn stamp(&self) -> FileStamp {
+        FileStamp {
+            mtime_secs: self.mtime_secs,
+            mtime_nanos: self.mtime_nanos,
+            size: self.size,
+        }
+    }
+}
+
+/// 持久化到 `<root_dir>/index.json` 的目录级会话元数据索引。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SessionIndex {
+    pub(crate) version: u16,
+    pub(crate) entries: BTreeMap<String, IndexedSession>,
+}
+
+impl Default for SessionIndex {
+    fn default() -> Self {
+        Self {
+            version: INDEX_SCHEMA_VERSION,
+            entries: BTreeMap::new(),
+        }
+    }
+}
+
+/// 读取 `index.json` 时的初始健康状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IndexLoadState {
+    /// 磁盘存在且版本与 JSON 结构均合法。
+    Valid,
+    /// 索引文件尚不存在。
+    Missing,
+    /// 索引文件损坏或版本不兼容，需要重建覆写。
+    Corrupted,
+}
+
+/// 统一生成会话文件在 `index.json` 中的键名（`<session_id>.jsonl`）。
+pub(crate) fn session_file_key(session_id: &SessionId) -> String {
+    format!("{session_id}.jsonl")
+}
+
+/// 尽力而为地对父目录执行 `fsync`（在不支持目录 `sync_all` 的平台上静默降级）。
+pub(crate) fn sync_dir_best_effort(dir: &Path) {
+    match File::open(dir) {
+        Ok(dir_file) => {
+            if let Err(err) = dir_file.sync_all() {
+                tracing::debug!(
+                    dir = %dir.display(),
+                    error = %err,
+                    "best-effort parent directory fsync unsupported or failed"
+                );
+            }
+        }
+        Err(err) => {
+            tracing::debug!(
+                dir = %dir.display(),
+                error = %err,
+                "failed to open parent directory for best-effort fsync"
+            );
+        }
+    }
+}
+
+/// 带 `EINTR` 重试的独占 OS 文件锁执行辅助函数。
+pub(crate) fn with_write_lock<T, E>(
+    lock: &mut fd_lock::RwLock<File>,
+    map_lock_err: impl Fn(std::io::Error) -> E,
+    f: impl FnOnce(&mut File) -> Result<T, E>,
+) -> Result<T, E> {
+    loop {
+        match lock.write() {
+            Ok(mut guard) => return f(&mut guard),
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            Err(err) => return Err(map_lock_err(err)),
+        }
+    }
+}
+
+/// 带 `EINTR` 重试的共享 OS 文件锁获取辅助函数。
+pub(crate) fn lock_read_retry(
+    lock: &fd_lock::RwLock<File>,
+) -> std::io::Result<fd_lock::RwLockReadGuard<'_, File>> {
+    loop {
+        match lock.read() {
+            Ok(guard) => return Ok(guard),
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// 从磁盘加载 `index.json`；若缺失、损坏或版本不兼容则优雅回退为空索引。
+pub(crate) fn load_index_from_disk(root_dir: &Path) -> (SessionIndex, IndexLoadState) {
+    let path = root_dir.join(INDEX_FILE_NAME);
+    match std::fs::read(&path) {
+        Ok(bytes) => match serde_json::from_slice::<SessionIndex>(&bytes) {
+            Ok(index) if index.version == INDEX_SCHEMA_VERSION => (index, IndexLoadState::Valid),
+            Ok(index) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    version = index.version,
+                    expected = INDEX_SCHEMA_VERSION,
+                    "session index version mismatch; rebuilding index"
+                );
+                (SessionIndex::default(), IndexLoadState::Corrupted)
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "corrupted session index; rebuilding index"
+                );
+                (SessionIndex::default(), IndexLoadState::Corrupted)
+            }
+        },
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            (SessionIndex::default(), IndexLoadState::Missing)
+        }
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to read session index; rebuilding index"
+            );
+            (SessionIndex::default(), IndexLoadState::Corrupted)
+        }
+    }
+}
+
+fn open_index_lock(root_dir: &Path) -> std::io::Result<fd_lock::RwLock<File>> {
+    let lock_path = root_dir.join(INDEX_LOCK_FILE_NAME);
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)?;
+    Ok(fd_lock::RwLock::new(file))
+}
+
+/// 通过同目录唯一临时文件 + `sync_all` + 原子 `rename` + 父目录 `fsync` 写入 `index.json`。
+fn write_index_atomic(root_dir: &Path, index: &SessionIndex) -> std::io::Result<()> {
+    const MAX_TMP_ATTEMPTS: usize = 32;
+
+    let bytes = serde_json::to_vec(index)
+        .map_err(|err| std::io::Error::new(ErrorKind::InvalidData, err))?;
+
+    let pid = std::process::id();
+    let final_path = root_dir.join(INDEX_FILE_NAME);
+
+    let (tmp_path, mut tmp_file) = {
+        let mut created = None;
+        for _ in 0..MAX_TMP_ATTEMPTS {
+            let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = root_dir.join(format!(".{INDEX_FILE_NAME}.{pid}.{seq}.tmp"));
+            match OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    created = Some((candidate, file));
+                    break;
+                }
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(err),
+            }
+        }
+        created.ok_or_else(|| {
+            std::io::Error::new(
+                ErrorKind::AlreadyExists,
+                "exhausted unique temporary filename attempts for session index",
+            )
+        })?
+    };
+
+    let write_res = (|| -> std::io::Result<()> {
+        tmp_file.write_all(&bytes)?;
+        tmp_file.sync_all()?;
+        Ok(())
+    })();
+    drop(tmp_file);
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = std::fs::rename(&tmp_path, &final_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    sync_dir_best_effort(root_dir);
+    Ok(())
+}
+
+/// 在 OS 索引锁保护下持久化 `list_sessions()` 扫描结果，同时保留并发 `append()` 写入或新建的更新记录。
+pub(crate) fn persist_scanned_index(
+    root_dir: &Path,
+    mut scanned: SessionIndex,
+    seen_keys: &HashSet<String>,
+) -> std::io::Result<()> {
+    let mut lock = open_index_lock(root_dir)?;
+    with_write_lock(&mut lock, std::convert::identity, |_| {
+        let (on_disk, state) = load_index_from_disk(root_dir);
+        if state == IndexLoadState::Valid {
+            for (key, disk_entry) in on_disk.entries {
+                if !seen_keys.contains(&key) {
+                    // 仅当磁盘上该会话文件依然存在（说明是本次目录扫描之后并发新建的会话）时保留，
+                    // 避免并发新建会话被旧扫描结果驱逐；已删除文件正常丢弃。
+                    if root_dir.join(&key).exists() {
+                        scanned.entries.insert(key, disk_entry);
+                    }
+                    continue;
+                }
+                let keep_disk = scanned.entries.get(&key).is_some_and(|scanned_entry| {
+                    disk_entry
+                        .stamp()
+                        .is_strictly_ahead_of(scanned_entry.stamp())
+                });
+                if keep_disk {
+                    scanned.entries.insert(key, disk_entry);
+                }
+            }
+        }
+
+        write_index_atomic(root_dir, &scanned)
+    })
+}
+
+/// 在 `append()` 落盘后更新或失效对应会话的索引条目，避免下次 `list_sessions()` 全量重扫。
+pub(crate) fn update_index_after_append(
+    root_dir: &Path,
+    session_id: SessionId,
+    entry: &SessionEntry,
+    prev_stamp: Option<FileStamp>,
+    new_stamp: FileStamp,
+    repaired: bool,
+) -> std::io::Result<()> {
+    let mut lock = open_index_lock(root_dir)?;
+    with_write_lock(&mut lock, std::convert::identity, |_| {
+        let (mut index, state) = load_index_from_disk(root_dir);
+        let key = session_file_key(&session_id);
+
+        if !repaired
+            && let Some(existing) = index.entries.get(&key)
+            && existing.stamp().is_strictly_ahead_of(new_stamp)
+        {
+            return Ok(());
+        }
+
+        let is_fresh_file = !repaired && prev_stamp.is_none_or(|stamp| stamp.size == 0);
+        if is_fresh_file {
+            if let Some((meta, head_entry_id)) =
+                build_session_meta_with_head(session_id, std::slice::from_ref(entry))
+            {
+                index
+                    .entries
+                    .insert(key, IndexedSession::new(new_stamp, head_entry_id, meta));
+                write_index_atomic(root_dir, &index)?;
+            }
+            return Ok(());
+        }
+
+        if !repaired
+            && let Some(existing) = index.entries.get(&key)
+            && prev_stamp == Some(existing.stamp())
+            && let Some(updated) = apply_incremental_append(existing, entry, new_stamp)
+        {
+            index.entries.insert(key, updated);
+            write_index_atomic(root_dir, &index)?;
+            return Ok(());
+        }
+
+        // 发生分叉切换、尾部修复或本地缓存基线不一致时，移除旧条目，下次 list_sessions 仅重读该单文件。
+        if index.entries.remove(&key).is_some() && state == IndexLoadState::Valid {
+            write_index_atomic(root_dir, &index)?;
+        }
+
+        Ok(())
+    })
+}
+
+fn apply_incremental_append(
+    existing: &IndexedSession,
+    entry: &SessionEntry,
+    new_stamp: FileStamp,
+) -> Option<IndexedSession> {
+    if existing.invalid {
+        return None;
+    }
+    let existing_meta = existing.meta.as_ref()?;
+    if matches!(
+        entry.payload,
+        EntryPayload::BranchSwitched { .. } | EntryPayload::SessionCreated { .. }
+    ) {
+        return None;
+    }
+    if existing.head_entry_id.is_none() || entry.parent_id != existing.head_entry_id {
+        return None;
+    }
+
+    let mut meta = existing_meta.clone();
+    meta.updated_at_ms = entry.timestamp_ms;
+    meta.entry_count = meta.entry_count.saturating_add(1);
+
+    match &entry.payload {
+        EntryPayload::ModelChanged { current, .. } => {
+            meta.model.clone_from(current);
+        }
+        EntryPayload::SessionRenamed { title } => {
+            meta.title = Some(title.clone());
+        }
+        EntryPayload::UserMessage { content } if meta.title.is_none() => {
+            meta.title = extract_title_from_blocks(content);
+        }
+        _ => {}
+    }
+
+    Some(IndexedSession::new(new_stamp, Some(entry.id), meta))
+}
+
+#[cfg(test)]
+mod tests {
+    use medal_protocol::EntryPayload;
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[test]
+    fn file_stamp_treats_newer_mtime_as_ahead_even_when_size_shrinks() {
+        let older_larger = FileStamp {
+            mtime_secs: 100,
+            mtime_nanos: 0,
+            size: 4096,
+        };
+        let newer_smaller = FileStamp {
+            mtime_secs: 101,
+            mtime_nanos: 0,
+            size: 256,
+        };
+        assert!(newer_smaller.is_strictly_ahead_of(older_larger));
+        assert!(!older_larger.is_strictly_ahead_of(newer_smaller));
+
+        let same_time_larger = FileStamp {
+            mtime_secs: 100,
+            mtime_nanos: 500,
+            size: 512,
+        };
+        let same_time_smaller = FileStamp {
+            mtime_secs: 100,
+            mtime_nanos: 500,
+            size: 256,
+        };
+        assert!(same_time_larger.is_strictly_ahead_of(same_time_smaller));
+        assert!(!same_time_smaller.is_strictly_ahead_of(same_time_larger));
+    }
+
+    #[test]
+    fn update_index_after_append_invalidates_stale_entry_on_repair_despite_size_shrink() {
+        let dir = tempdir().unwrap();
+        let sid = SessionId::new();
+        let key = session_file_key(&sid);
+        let root = SessionEntry::new(
+            None,
+            1_000,
+            EntryPayload::SessionCreated {
+                model: "m1".to_owned(),
+                system_prompt: "sys".to_owned(),
+                workspace_root: None,
+            },
+        );
+        let (meta, head) = build_session_meta_with_head(sid, std::slice::from_ref(&root)).unwrap();
+        let large_nul_stamp = FileStamp {
+            mtime_secs: 200,
+            mtime_nanos: 0,
+            size: 8192,
+        };
+        let mut initial = SessionIndex::default();
+        initial.entries.insert(
+            key.clone(),
+            IndexedSession::new(large_nul_stamp, head, meta),
+        );
+        write_index_atomic(dir.path(), &initial).unwrap();
+
+        // 修复截断 NUL 尾后文件缩小且在同一时间戳内，repaired = true 仍必须使旧条目失效
+        let repaired_smaller_stamp = FileStamp {
+            mtime_secs: 200,
+            mtime_nanos: 0,
+            size: 512,
+        };
+        update_index_after_append(
+            dir.path(),
+            sid,
+            &root,
+            Some(large_nul_stamp),
+            repaired_smaller_stamp,
+            true,
+        )
+        .unwrap();
+
+        let (after, state) = load_index_from_disk(dir.path());
+        assert_eq!(state, IndexLoadState::Valid);
+        assert!(
+            !after.entries.contains_key(&key),
+            "repaired append must invalidate stale index entry even when size shrank at equal mtime"
+        );
+    }
+
+    #[test]
+    fn persist_scanned_index_preserves_concurrently_created_session_on_disk() {
+        let dir = tempdir().unwrap();
+        let existing_sid = SessionId::new();
+        let concurrent_sid = SessionId::new();
+        let existing_key = session_file_key(&existing_sid);
+        let concurrent_key = session_file_key(&concurrent_sid);
+
+        // 并发新建的会话文件与索引条目已经落盘，但不在旧扫描的 seen_keys 中
+        std::fs::write(dir.path().join(&concurrent_key), b"{}\n").unwrap();
+        let entry = SessionEntry::new(
+            None,
+            2_000,
+            EntryPayload::SessionCreated {
+                model: "m-concurrent".to_owned(),
+                system_prompt: "sys".to_owned(),
+                workspace_root: None,
+            },
+        );
+        let (meta, head) =
+            build_session_meta_with_head(concurrent_sid, std::slice::from_ref(&entry)).unwrap();
+        let mut on_disk = SessionIndex::default();
+        on_disk.entries.insert(
+            concurrent_key.clone(),
+            IndexedSession::new(
+                FileStamp {
+                    mtime_secs: 300,
+                    mtime_nanos: 0,
+                    size: 128,
+                },
+                head,
+                meta,
+            ),
+        );
+        // 同时放入一个已从磁盘删除的旧会话，验证它会被正常清理
+        let deleted_sid = SessionId::new();
+        let deleted_key = session_file_key(&deleted_sid);
+        let (del_meta, del_head) =
+            build_session_meta_with_head(deleted_sid, std::slice::from_ref(&entry)).unwrap();
+        on_disk.entries.insert(
+            deleted_key.clone(),
+            IndexedSession::new(
+                FileStamp {
+                    mtime_secs: 100,
+                    mtime_nanos: 0,
+                    size: 64,
+                },
+                del_head,
+                del_meta,
+            ),
+        );
+        write_index_atomic(dir.path(), &on_disk).unwrap();
+
+        let mut seen = HashSet::new();
+        seen.insert(existing_key);
+        persist_scanned_index(dir.path(), SessionIndex::default(), &seen).unwrap();
+
+        let (merged, state) = load_index_from_disk(dir.path());
+        assert_eq!(state, IndexLoadState::Valid);
+        assert!(merged.entries.contains_key(&concurrent_key));
+        assert!(!merged.entries.contains_key(&deleted_key));
+    }
+
+    #[test]
+    fn write_index_atomic_retries_when_tmp_name_already_exists() {
+        let dir = tempdir().unwrap();
+        let pid = std::process::id();
+        let next_seq = TMP_COUNTER.load(Ordering::Relaxed);
+        let colliding = dir
+            .path()
+            .join(format!(".{INDEX_FILE_NAME}.{pid}.{next_seq}.tmp"));
+        std::fs::write(&colliding, b"occupied").unwrap();
+
+        write_index_atomic(dir.path(), &SessionIndex::default()).unwrap();
+        let (_, state) = load_index_from_disk(dir.path());
+        assert_eq!(state, IndexLoadState::Valid);
+    }
+}

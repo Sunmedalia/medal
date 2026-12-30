@@ -1,5 +1,4 @@
 use super::events::requires_idle_runtime;
-use super::*;
 use crate::overlay_auth::ProviderAuthItem;
 use crate::overlay_doctor::DoctorCheckItem;
 use crate::overlay_settings::SettingsSnapshot;
@@ -12,14 +11,14 @@ use crate::transcript::TranscriptEntry;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use medal_core::ThinkingMode;
 use medal_protocol::{
-    AgentEvent, ApprovalDecision, PolicyMode, SessionId, StopReason, TodoItem, TokenUsage, TurnId,
-    UserQuestionRequest,
+    AgentEvent, ApprovalDecision, EntryId, PolicyMode, SessionId, StopReason, TodoItem, TokenUsage,
+    TurnId, UserQuestionRequest,
 };
-use medal_provider::WireProtocol;
-
 use medal_protocol::{CapabilityKind, ToolCallId};
+use medal_provider::WireProtocol;
 use serde_json::json;
 
+use super::*;
 use crate::popup::SlashCompleterKind;
 use crate::terminal::{InlineTerminal, TestSurface};
 use crate::widgets::{desired_viewport_height, render_inline_viewport};
@@ -186,22 +185,6 @@ fn keybindings_steer_followup_approval_and_fullscreen_viewer_work_end_to_end() {
         vec![TuiAction::SubmitPrompt("next task".to_owned())]
     );
     assert!(!state.needs_animation_tick());
-
-    // 6. Ctrl+O 进入和退出全屏 Alt-Screen 查看器（默认启用鼠标滚动/点击展开）
-    assert_eq!(
-        state.handle_key(
-            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
-            100,
-            30
-        ),
-        vec![TuiAction::EnterAltScreen, TuiAction::SetMouseCapture(true)]
-    );
-    assert!(state.is_alt_screen());
-    assert_eq!(
-        state.handle_key(key(KeyCode::Esc), 100, 30),
-        vec![TuiAction::LeaveAltScreen]
-    );
-    assert!(!state.is_alt_screen());
 }
 
 #[test]
@@ -219,7 +202,7 @@ fn idle_viewport_hides_slash_hints_until_slash_and_confirms_quit() {
     let _ = state.take_pending_scrollback();
     let mut term = InlineTerminal::new(TestSurface::new(100, 30)).unwrap();
     let desired = desired_viewport_height(&state, 100, 30);
-    assert_eq!(desired, 3);
+    assert_eq!(desired, 4);
     term.sync_inline_frame(&[], desired, |area, buf| {
         render_inline_viewport(&state, area, 30, buf)
     })
@@ -389,7 +372,7 @@ fn shell_approval_pages_show_command_tail_and_reset_for_next_request() {
         (
             "first",
             json!({"command": format!("echo {}\necho LAST", "界".repeat(40)),
-                "allow_network": true, "cwd": "src"}),
+            "allow_network": true, "cwd": "src"}),
         ),
         ("second", json!({"command": "echo ok"})),
     ] {
@@ -568,22 +551,19 @@ fn bidi_shell_escape_and_fallback_tool_paging_work() {
 }
 
 #[test]
-fn approval_exits_alt_screen_and_ignores_ctrl_letter_shortcuts() {
+fn approval_ignores_ctrl_letter_shortcuts_and_ctrl_o_stays_inline() {
     let mut state = test_state();
     let tid = TurnId::new();
     let cid = ToolCallId::new("c_alt").unwrap();
 
-    // Alt+Screen (`Ctrl+O`) 打开后若来了审批请求，必须自动切回 Inline
-    let enter_actions = state.handle_key(
+    // 已移除 Ctrl+O 全屏检查器，按 Ctrl+O 不会切换 Alt-Screen
+    let ctrl_o_actions = state.handle_key(
         KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
         100,
         30,
     );
-    assert_eq!(
-        enter_actions,
-        vec![TuiAction::EnterAltScreen, TuiAction::SetMouseCapture(true)]
-    );
-    assert!(state.is_alt_screen());
+    assert_eq!(ctrl_o_actions, Vec::new());
+    assert!(!state.is_alt_screen());
 
     let app_actions = state.apply_agent_event(
         AgentEvent::ApprovalRequested {
@@ -597,7 +577,7 @@ fn approval_exits_alt_screen_and_ignores_ctrl_letter_shortcuts() {
         100,
     );
     assert!(!state.is_alt_screen());
-    assert!(app_actions.contains(&TuiAction::LeaveAltScreen));
+    assert_eq!(app_actions, [] as [TuiAction; 0]);
     assert!(matches!(state.overlay, Some(ActiveOverlay::Approval(_))));
 
     // Ctrl/Alt 修饰单字母不得误触审批决策
@@ -687,7 +667,7 @@ fn keyless_onboarding_setup_card_and_auth_overlay_work() {
         render_inline_viewport(&state, area, 20, buf)
     })
     .unwrap();
-    let composer = term.surface().row_text(desired - 2);
+    let composer = term.surface().row_text(desired - 3);
     let footer = term.surface().row_text(desired - 1);
     assert!(composer.contains("Press Enter to connect"), "{composer}");
     assert!(footer.contains("No API key"), "{footer}");
@@ -789,8 +769,8 @@ fn auth_form_keeps_all_fields_visible_and_accepts_custom_url_and_key() {
     assert!(!narrow_term.surface().row_text(2).contains("secret"));
     let save = state.handle_key(key(KeyCode::Enter), 50, 24);
     assert!(matches!(save.as_slice(),[TuiAction::SaveProviderAuth {
-            base_url:Some(url),api_key:Some(k),is_custom:true,provider_id,..
-        }] if url=="https://gateway.invalid/v1" && k=="test-secret-value" && provider_id=="my-gateway"));
+        base_url:Some(url),api_key:Some(k),is_custom:true,provider_id,..
+    }] if url=="https://gateway.invalid/v1" && k=="test-secret-value" && provider_id=="my-gateway"));
     state.handle_key(key(KeyCode::Esc), 50, 24);
     state.handle_key(key(KeyCode::Esc), 50, 24);
     assert!(state.overlay.is_none());
@@ -904,6 +884,15 @@ fn upgraded_model_and_session_pickers_work() {
     });
 
     state.apply_tui_event(TuiEvent::OpenModelPicker, 80);
+    {
+        let Some(ActiveOverlay::ModelPicker(ref mp)) = state.overlay else {
+            panic!("expected model picker");
+        };
+        assert!(mp.ready_only);
+        assert_eq!(mp.picker.filtered.len(), 1);
+        assert_eq!(mp.picker.selected_item().unwrap().provider_id, "anthropic");
+    }
+    // Pressing Tab must not expose unauthenticated models in /model
     state.handle_key(key(KeyCode::Tab), 80, 24);
     let Some(ActiveOverlay::ModelPicker(ref mp)) = state.overlay else {
         panic!("expected model picker");
@@ -1210,7 +1199,7 @@ fn quick_select_fullscreen_mouse_ctrl_o_and_approval_preserve_mode() {
     state.handle_key(key(KeyCode::Esc), 80, 24);
     assert!(state.overlay.is_none());
 
-    // 2. Fullscreen entry, mouse scroll, Ctrl+O roundtrip back to Fullscreen, approval stays in Fullscreen
+    // 2. Fullscreen entry, mouse scroll, approval stays in Fullscreen
     let enter_fs = state.enter_fullscreen();
     assert_eq!(
         enter_fs,
@@ -1233,23 +1222,15 @@ fn quick_select_fullscreen_mouse_ctrl_o_and_approval_preserve_mode() {
     ));
     assert!(!state.fullscreen.follow_tail);
 
-    // Ctrl+O from Fullscreen stays in alt-screen and keeps mouse capture enabled; 'm' toggles it
-    let ctrl_o = state.handle_key(
-        KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
-        80,
-        24,
-    );
-    assert_eq!(ctrl_o, Vec::new());
-    assert!(state.is_fullscreen_transcript());
-    assert!(state.viewer.mouse_capture);
+    // Ctrl+O no longer switches into alt-screen viewer
     assert_eq!(
-        state.handle_key(key(KeyCode::Char('m')), 80, 24),
-        vec![TuiAction::SetMouseCapture(false)]
+        state.handle_key(
+            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+            80,
+            24,
+        ),
+        Vec::new()
     );
-    assert!(!state.viewer.mouse_capture);
-
-    let exit_o = state.handle_key(key(KeyCode::Esc), 80, 24);
-    assert_eq!(exit_o, vec![TuiAction::SetMouseCapture(true)]);
     assert!(state.is_fullscreen());
 
     // ApprovalRequested keeps ScreenMode::Fullscreen intact
@@ -1335,46 +1316,6 @@ fn non_navigated_trailing_space_slash_submits_empty_or_exact_args() {
             }]
         );
     }
-}
-
-#[test]
-fn ctrl_o_from_inline_keeps_concurrent_scrollback_events() {
-    let mut state = test_state();
-    let _ = state.take_pending_scrollback();
-    assert_eq!(
-        state.handle_key(
-            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
-            80,
-            24
-        ),
-        vec![TuiAction::EnterAltScreen, TuiAction::SetMouseCapture(true)]
-    );
-    assert!(state.is_fullscreen_transcript());
-    assert!(state.emits_inline_scrollback());
-
-    let tid = TurnId::new();
-    state.apply_agent_event(AgentEvent::TurnStarted { turn_id: tid }, 80);
-    state.apply_agent_event(
-        AgentEvent::ModelTextDelta {
-            turn_id: tid,
-            delta: "First block.\n\nSecond part".to_owned(),
-        },
-        80,
-    );
-    state.apply_tui_event(
-        TuiEvent::Notice {
-            text: "concurrent notice".to_owned(),
-            is_error: false,
-        },
-        80,
-    );
-    let text: String = state
-        .take_pending_scrollback()
-        .iter()
-        .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref()))
-        .collect();
-    assert!(text.contains("First block."));
-    assert!(text.contains("concurrent notice"));
 }
 
 #[test]
@@ -1874,40 +1815,14 @@ fn round1_review_regressions_clock_json_hint_and_mouse_restore() {
     // 2. partial JSON 跳过值内转义的 \"path\"，并在引号闭合后继续补全截断提示
     let mut call = StreamingToolCallState::new("c1".to_owned(), "edit_file".to_owned(), 0);
     call.append_args(
-            r#"{"old_text":"update \"path\" here","new_text":"not a path","path":"crates/medal-tui/src/"#,
-        );
+        r#"{"old_text":"update \"path\" here","new_text":"not a path","path":"crates/medal-tui/src/"#,
+    );
     assert_eq!(call.preview_hint.as_deref(), Some("crates/medal-tui/src/"));
     call.append_args(r#"state.rs"}"#);
     assert_eq!(
         call.preview_hint.as_deref(),
         Some("crates/medal-tui/src/state.rs")
     );
-
-    // 3. mouse_scroll_enabled=false 时在 Ctrl+O 中按 m 开启鼠标，若被审批打断回 /fullscreen 必须发 SetMouseCapture(false)
-    st.mouse_scroll_enabled = false;
-    st.screen_mode = ScreenMode::Fullscreen;
-    st.handle_key(
-        KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
-        80,
-        24,
-    );
-    assert_eq!(
-        st.handle_key(key(KeyCode::Char('m')), 80, 24),
-        vec![TuiAction::SetMouseCapture(true)]
-    );
-    let acts = st.apply_agent_event(
-        AgentEvent::ApprovalRequested {
-            turn_id: TurnId::new(),
-            call_id: ToolCallId::new("c_m").unwrap(),
-            tool_name: "shell_exec".to_owned(),
-            input: json!({"command": "ls"}),
-            capability: CapabilityKind::ProcessExec,
-            reason: "confirm".to_owned(),
-        },
-        80,
-    );
-    assert_eq!(acts, vec![TuiAction::SetMouseCapture(false)]);
-    assert!(st.is_fullscreen());
 }
 
 #[test]
@@ -1988,4 +1903,444 @@ fn denied_or_blocked_tool_clears_streaming_call_and_preserves_markdown_order() {
         80,
     );
     assert_eq!(st.turn.markdown.full_markdown(), "After block.");
+}
+
+#[test]
+fn tui_action_debug_redacts_api_keys_in_auth_and_probe_actions() {
+    let secret = "sk-live-very-secret-key-1234567890";
+    let save = TuiAction::SaveProviderAuth {
+        provider_id: "anthropic".to_owned(),
+        api_key: Some(secret.to_owned()),
+        base_url: Some("https://api.anthropic.com".to_owned()),
+        protocol: Some(WireProtocol::AnthropicMessages),
+        default_model: None,
+        is_custom: false,
+    };
+    let probe = TuiAction::TestProviderConnection {
+        provider_id: "openai".to_owned(),
+        api_key: Some(secret.to_owned()),
+        base_url: "https://api.openai.com/v1".to_owned(),
+        protocol: WireProtocol::OpenAiResponses,
+    };
+
+    let save_dbg = format!("{save:?}");
+    let probe_dbg = format!("{probe:?}");
+    assert!(save_dbg.contains("<redacted>"), "{save_dbg}");
+    assert!(!save_dbg.contains(secret), "secret leaked: {save_dbg}");
+    assert!(probe_dbg.contains("<redacted>"), "{probe_dbg}");
+    assert!(!probe_dbg.contains(secret), "secret leaked: {probe_dbg}");
+}
+
+#[test]
+fn fatal_agent_error_clears_user_question_overlay() {
+    let mut st = test_state();
+    let tid = TurnId::new();
+    let cid = ToolCallId::new("q1").unwrap();
+    st.apply_agent_event(
+        AgentEvent::UserQuestionRequested {
+            turn_id: tid,
+            call_id: cid,
+            request: UserQuestionRequest {
+                question: "Pick a target?".to_owned(),
+                options: Vec::new(),
+                multi_select: false,
+                allow_freeform: true,
+            },
+        },
+        80,
+    );
+    assert!(matches!(st.overlay, Some(ActiveOverlay::UserQuestion(_))));
+
+    // Recoverable error keeps the question open
+    st.apply_agent_event(
+        AgentEvent::Error {
+            turn_id: Some(tid),
+            code: medal_protocol::ErrorCode::Provider,
+            message: "retrying".to_owned(),
+            recoverable: true,
+        },
+        80,
+    );
+    assert!(matches!(st.overlay, Some(ActiveOverlay::UserQuestion(_))));
+
+    // Fatal error clears the orphaned UserQuestion overlay cleanly
+    st.apply_agent_event(
+        AgentEvent::Error {
+            turn_id: Some(tid),
+            code: medal_protocol::ErrorCode::Provider,
+            message: "fatal failure".to_owned(),
+            recoverable: false,
+        },
+        80,
+    );
+    assert!(st.overlay.is_none());
+}
+
+#[test]
+fn apply_agent_batch_defers_markdown_flush_to_single_batch_end_flush() {
+    let mut st = test_state();
+    let _ = st.take_pending_scrollback();
+    let tid = TurnId::new();
+
+    let mut events = vec![AgentEvent::TurnStarted { turn_id: tid }];
+    for i in 1..=20 {
+        events.push(AgentEvent::ModelTextDelta {
+            turn_id: tid,
+            delta: format!("Paragraph {i}.\n\n"),
+        });
+    }
+    assert_eq!(st.md_scrollback_flush_count, 0);
+    st.apply_agent_batch(events, 80);
+    assert_eq!(
+        st.md_scrollback_flush_count, 1,
+        "expected exactly 1 batch-end Markdown flush"
+    );
+    let flushed = st.take_pending_scrollback();
+    assert!(!flushed.is_empty());
+    assert_eq!(st.md_scrollback_flush_count, 1);
+
+    // Even calling apply_agent_event in a loop defers flush until take_pending_scrollback()
+    for i in 21..=35 {
+        st.apply_agent_event(
+            AgentEvent::ModelTextDelta {
+                turn_id: tid,
+                delta: format!("More {i}.\n\n"),
+            },
+            80,
+        );
+    }
+    assert_eq!(st.md_scrollback_flush_count, 1);
+    let flushed2 = st.take_pending_scrollback();
+    assert!(!flushed2.is_empty());
+    assert_eq!(st.md_scrollback_flush_count, 2);
+}
+
+#[test]
+fn ctrl_g_emits_expanded_paste_and_ctrl_y_does_not_emit_duplicate_notice() {
+    let mut st = test_state();
+    let _ = st.take_pending_scrollback();
+    let big = (1..=8)
+        .map(|i| format!("draft line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    st.composer.handle_paste(&big);
+    let acts = st.handle_key(
+        KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+        80,
+        24,
+    );
+    assert_eq!(
+        acts,
+        vec![TuiAction::OpenExternalEditor { initial_text: big }]
+    );
+
+    st.transcript.push(TranscriptEntry::AssistantMarkdown {
+        markdown: "Assistant reply".to_owned(),
+    });
+    let copy_acts = st.handle_key(
+        KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+        80,
+        24,
+    );
+    assert_eq!(
+        copy_acts,
+        vec![TuiAction::CopyToClipboard("Assistant reply".to_owned())]
+    );
+    assert_eq!(st.active_copy_notice(), Some("Copied last reply"));
+    assert!(
+        st.take_pending_scrollback().is_empty(),
+        "Ctrl+Y should surface the lightweight copy toast without spamming scrollback"
+    );
+
+    st.apply_tui_event(
+        TuiEvent::BackgroundJobsUpdated {
+            count: 2,
+            summary: Some("2 bg shells".to_owned()),
+        },
+        80,
+    );
+    assert_eq!(st.bg_job_count, 2);
+    assert_eq!(st.bg_jobs_summary.as_deref(), Some("2 bg shells"));
+}
+
+#[test]
+fn deferred_markdown_flushes_in_order_before_notices_fatal_errors_and_user_questions() {
+    // 1. Scrollback ordering: completed markdown paragraph flushes before subsequent notice in same batch
+    let mut st = test_state();
+    let _ = st.take_pending_scrollback();
+    let tid = TurnId::new();
+    st.apply_agent_batch(
+        [
+            AgentEvent::TurnStarted { turn_id: tid },
+            AgentEvent::ModelTextDelta {
+                turn_id: tid,
+                delta: "First paragraph before prune.\n\n".to_owned(),
+            },
+            AgentEvent::ContextPruned {
+                pruned_count: 1,
+                saved_bytes: 2048,
+                covers_up_to: EntryId::new(),
+            },
+        ],
+        80,
+    );
+    let lines: Vec<String> = st
+        .take_pending_scrollback()
+        .iter()
+        .map(std::string::ToString::to_string)
+        .collect();
+    let md_pos = lines
+        .iter()
+        .position(|l| l.contains("First paragraph before prune."))
+        .expect("markdown paragraph emitted");
+    let notice_pos = lines
+        .iter()
+        .position(|l| l.contains("pruned 1 stale"))
+        .expect("prune notice emitted");
+    assert!(
+        md_pos < notice_pos,
+        "markdown must precede later notice in scrollback: {lines:#?}"
+    );
+}
+
+#[test]
+fn fatal_error_and_user_question_flush_pending_thinking_and_markdown() {
+    // 1. Fatal error flushes pending thinking & partial markdown before resetting turn
+    let mut st_err = test_state();
+    let _ = st_err.take_pending_scrollback();
+    let tid2 = TurnId::new();
+    st_err.apply_agent_event(AgentEvent::TurnStarted { turn_id: tid2 }, 80);
+    st_err.apply_agent_event(
+        AgentEvent::ModelThinkingDelta {
+            turn_id: tid2,
+            delta: "reasoning before crash".to_owned(),
+        },
+        80,
+    );
+    st_err.apply_agent_event(
+        AgentEvent::ModelTextDelta {
+            turn_id: tid2,
+            delta: "partial answer before fatal error".to_owned(),
+        },
+        80,
+    );
+    st_err.apply_agent_event(
+        AgentEvent::Error {
+            turn_id: Some(tid2),
+            code: medal_protocol::ErrorCode::Provider,
+            message: "upstream disconnected".to_owned(),
+            recoverable: false,
+        },
+        80,
+    );
+    assert!(st_err.transcript.entries().iter().any(|e| matches!(
+        e,
+        TranscriptEntry::Thinking { text, .. } if text.contains("reasoning before crash")
+    )));
+    assert!(st_err.transcript.entries().iter().any(|e| matches!(
+        e,
+        TranscriptEntry::AssistantMarkdown { markdown } if markdown.contains("partial answer before fatal error")
+    )));
+    let err_lines: Vec<String> = st_err
+        .take_pending_scrollback()
+        .iter()
+        .map(std::string::ToString::to_string)
+        .collect();
+    let ans_pos = err_lines
+        .iter()
+        .position(|l| l.contains("partial answer before fatal error"))
+        .expect("partial answer flushed to scrollback");
+    let err_pos = err_lines
+        .iter()
+        .position(|l| l.contains("upstream disconnected"))
+        .expect("error notice emitted");
+    assert!(ans_pos < err_pos);
+
+    // 3. UserQuestionRequested flushes pending thinking & markdown before opening modal
+    let mut st_q = test_state();
+    let _ = st_q.take_pending_scrollback();
+    let tid3 = TurnId::new();
+    st_q.apply_agent_event(AgentEvent::TurnStarted { turn_id: tid3 }, 80);
+    st_q.apply_agent_event(
+        AgentEvent::ModelThinkingDelta {
+            turn_id: tid3,
+            delta: "need clarification".to_owned(),
+        },
+        80,
+    );
+    st_q.apply_agent_event(
+        AgentEvent::ModelTextDelta {
+            turn_id: tid3,
+            delta: "Let me ask a quick question.".to_owned(),
+        },
+        80,
+    );
+    st_q.apply_agent_event(
+        AgentEvent::UserQuestionRequested {
+            turn_id: tid3,
+            call_id: ToolCallId::new("ask-1").unwrap(),
+            request: UserQuestionRequest {
+                question: "Proceed?".to_owned(),
+                options: Vec::new(),
+                multi_select: false,
+                allow_freeform: true,
+            },
+        },
+        80,
+    );
+    assert!(matches!(st_q.overlay, Some(ActiveOverlay::UserQuestion(_))));
+    assert!(st_q.transcript.entries().iter().any(|e| matches!(
+        e,
+        TranscriptEntry::Thinking { text, .. } if text.contains("need clarification")
+    )));
+    assert!(st_q.transcript.entries().iter().any(|e| matches!(
+        e,
+        TranscriptEntry::AssistantMarkdown { markdown } if markdown.contains("Let me ask a quick question.")
+    )));
+}
+
+#[test]
+fn model_picker_guides_to_login_when_unauthenticated_and_widens_discovered_only_to_ready() {
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+
+    let mut st = test_state();
+    for m in &mut st.models {
+        m.auth_ready = false;
+        m.auth_tag = Some("no key".to_owned());
+    }
+    st.apply_tui_event(TuiEvent::OpenModelPicker, 64);
+    let h = desired_viewport_height(&st, 64, 20);
+    let area = Rect::new(0, 0, 64, h);
+    let mut buf = Buffer::empty(area);
+    render_inline_viewport(&st, area, 20, &mut buf);
+    let text: String = buf
+        .content()
+        .iter()
+        .map(ratatui::buffer::Cell::symbol)
+        .collect();
+    assert!(text.contains("/login"), "{text}");
+
+    // Enter on empty configured list opens /login
+    let act = st.handle_key(key(KeyCode::Enter), 64, 20);
+    assert_eq!(act, vec![TuiAction::OpenAuthForProvider(None)]);
+
+    // Discovered gateway picker Tab widens only to authenticated models
+    st.models = vec![
+        ModelOption {
+            provider_id: "anthropic".to_owned(),
+            model_id: "claude-sonnet-5-6".to_owned(),
+            display_name: "Sonnet".to_owned(),
+            protocol: WireProtocol::AnthropicMessages,
+            context_window: 1_000_000,
+            max_output_tokens: 128_000,
+            supports_thinking: true,
+            input_per_mtok: None,
+            output_per_mtok: None,
+            auth_ready: false,
+            auth_tag: None,
+        },
+        ModelOption {
+            provider_id: "openai".to_owned(),
+            model_id: "gpt-6.3-astra".to_owned(),
+            display_name: "Astra".to_owned(),
+            protocol: WireProtocol::OpenAiResponses,
+            context_window: 1_050_000,
+            max_output_tokens: 128_000,
+            supports_thinking: true,
+            input_per_mtok: None,
+            output_per_mtok: None,
+            auth_ready: true,
+            auth_tag: Some("auth.json".to_owned()),
+        },
+        ModelOption {
+            provider_id: "my-gw".to_owned(),
+            model_id: "qwen3-coder".to_owned(),
+            display_name: "Qwen3".to_owned(),
+            protocol: WireProtocol::OpenAiChat,
+            context_window: 128_000,
+            max_output_tokens: 16_000,
+            supports_thinking: true,
+            input_per_mtok: None,
+            output_per_mtok: None,
+            auth_ready: true,
+            auth_tag: Some("auth.json".to_owned()),
+        },
+    ];
+    let mut mp = ModelPickerState::new(st.models.clone());
+    mp.discovered = Some(("my-gw".to_owned(), ["qwen3-coder".to_owned()].into()));
+    mp.refilter();
+    assert_eq!(mp.picker.filtered.len(), 1);
+    st.overlay = Some(ActiveOverlay::ModelPicker(mp));
+    st.handle_key(key(KeyCode::Tab), 64, 20);
+    let Some(ActiveOverlay::ModelPicker(ref widened)) = st.overlay else {
+        panic!("expected model picker");
+    };
+    assert!(widened.discovered.is_none());
+    assert!(widened.ready_only);
+    assert_eq!(widened.picker.filtered.len(), 2);
+    assert!(
+        widened
+            .picker
+            .filtered
+            .iter()
+            .all(|(i, _)| widened.picker.items[*i].auth_ready)
+    );
+}
+
+#[test]
+fn settings_effort_row_renders_with_per_level_colors() {
+    use medal_core::CacheTtl;
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+
+    let mut st = test_state();
+    let make_snap = |effort: &str| SettingsSnapshot {
+        model_id: "claude-sonnet-5-6".to_owned(),
+        effort: effort.to_owned(),
+        policy_mode: PolicyMode::Standard,
+        cache_ttl: CacheTtl::Standard,
+        sandbox_enabled: true,
+        sandbox_locked: false,
+        read_only: false,
+        load_project_memory: true,
+        show_live_thinking: false,
+        max_tokens: 16_384,
+        max_turn_steps: 32,
+        base_url: None,
+        has_project_config: false,
+        trust_project_config: false,
+        fullscreen: false,
+        mouse_scroll: true,
+        markdown_line_numbers: true,
+        config_path: "~/.medal/config.toml".to_owned(),
+        api_key_summary: "auth.json".to_owned(),
+    };
+
+    let render_effort_cell_fg =
+        |st: &mut TuiState, effort: &str| -> (String, Option<ratatui::style::Color>) {
+            st.apply_tui_event(TuiEvent::OpenSettingsOverlay(make_snap(effort)), 80);
+            // Move selection away from Effort row (row index 2) so selection highlight doesn't override color
+            st.handle_key(key(KeyCode::Down), 80, 24);
+            st.handle_key(key(KeyCode::Down), 80, 24);
+            let h = desired_viewport_height(st, 80, 24);
+            let area = Rect::new(0, 0, 80, h);
+            let mut buf = Buffer::empty(area);
+            render_inline_viewport(st, area, 24, &mut buf);
+            // Row 0=top border, 1=Section, 2=ModelPicker, 3=Effort
+            let row_text: String = (0..80)
+                .map(|x| buf.cell((x, 3)).unwrap().symbol())
+                .collect();
+            let byte_idx = row_text.find(effort).expect("effort label missing");
+            let label_col = u16::try_from(row_text[..byte_idx].chars().count()).unwrap();
+            (row_text, buf.cell((label_col, 3)).unwrap().style().fg)
+        };
+
+    let (low_row, low_fg) = render_effort_cell_fg(&mut st, "low");
+    let (xhigh_row, xhigh_fg) = render_effort_cell_fg(&mut st, "xhigh");
+    assert!(low_row.contains("●○○○○ low"), "{low_row}");
+    assert!(xhigh_row.contains("●●●●○ xhigh"), "{xhigh_row}");
+    assert_eq!(low_fg, st.theme.effort_low.fg);
+    assert_eq!(xhigh_fg, st.theme.effort_xhigh.fg);
+    assert_ne!(low_fg, xhigh_fg);
 }

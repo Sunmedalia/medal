@@ -445,6 +445,7 @@ async fn oneshot_wiring_exercises_all_seven_tools_and_policy_guardrails() -> Tes
             "shell_bg_stop",
             "shell_exec",
             "spawn_subagent",
+            "todo_read",
             "todo_write",
             "write_file",
         ]
@@ -602,12 +603,11 @@ impl ModelProvider for SpillReadbackProvider {
                 vec![
                     Ok(ModelStreamEvent::ToolCallStart {
                         id: id.clone(),
-                        name: "read_file".to_owned(),
+                        name: "shell_exec".to_owned(),
                     }),
                     Ok(ModelStreamEvent::ToolCallArgsDelta {
                         id: id.clone(),
-                        delta: json!({"path": "big_log.txt", "start_line": 1, "end_line": 1500})
-                            .to_string(),
+                        delta: json!({"command": "cat big_log.txt"}).to_string(),
                     }),
                     Ok(ModelStreamEvent::ToolCallEnd { id }),
                     Ok(ModelStreamEvent::Done {

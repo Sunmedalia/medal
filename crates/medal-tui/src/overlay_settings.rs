@@ -10,6 +10,7 @@ use ratatui::text::Span;
 use crate::chrome::{
     render_box_blank_row, render_box_bottom_hints, render_box_row, render_box_top,
 };
+use crate::composer::SingleLineInput;
 use crate::state::TuiAction;
 use crate::theme::ThemePalette;
 use crate::wrap::{compact_model_display, display_width, truncate_str_to_width};
@@ -94,6 +95,7 @@ pub struct SettingsOverlayState {
     pub scroll: usize,
     /// 若正在内联编辑文本/数字项，保存编辑中的 `(kind, draft)`。
     pub editing: Option<(usize, String)>,
+    editing_cursor: usize,
     /// 最近一次保存或操作提示信息。
     pub status_msg: Option<(String, bool)>,
 }
@@ -106,6 +108,7 @@ impl SettingsOverlayState {
             selected: 1,
             scroll: 0,
             editing: None,
+            editing_cursor: 0,
             status_msg: None,
         }
     }
@@ -160,37 +163,40 @@ impl SettingsOverlayState {
     /// 处理终端粘贴（仅内联编辑态有效）。
     pub fn handle_paste(&mut self, raw: &str) {
         if let Some((_, ref mut draft)) = self.editing {
-            let cleaned: String = raw
-                .chars()
-                .filter(|c| !matches!(c, '\r' | '\n' | '\t'))
-                .collect();
-            draft.push_str(cleaned.trim());
+            SingleLineInput::paste_into(draft, &mut self.editing_cursor, raw);
         }
+    }
+
+    /// 处理鼠标滚轮上下滚动设置项。
+    pub fn handle_mouse_scroll(&mut self, up: bool) -> bool {
+        if self.editing.is_some() {
+            return false;
+        }
+        let rows = self.rows();
+        self.move_selection(&rows, !up);
+        true
     }
 
     /// 处理按键事件；返回 `(keep_open, actions)`。
     pub fn handle_key(&mut self, key: KeyEvent) -> (bool, Vec<TuiAction>) {
         if let Some((idx, ref mut draft)) = self.editing {
-            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-            let alt = key.modifiers.contains(KeyModifiers::ALT);
             match key.code {
                 KeyCode::Esc => {
                     self.editing = None;
+                    self.editing_cursor = 0;
                 }
                 KeyCode::Enter => {
                     let val = draft.trim().to_owned();
                     let kind = self.rows().get(idx).copied();
                     self.editing = None;
+                    self.editing_cursor = 0;
                     if let Some(k) = kind {
                         return (true, Self::commit_inline_value(k, val));
                     }
                 }
-                KeyCode::Char('u') if ctrl => draft.clear(),
-                KeyCode::Backspace => {
-                    draft.pop();
+                _ => {
+                    let _ = SingleLineInput::edit_key(draft, &mut self.editing_cursor, key);
                 }
-                KeyCode::Char(c) if !ctrl && !alt => draft.push(c),
-                _ => {}
             }
             return (true, Vec::new());
         }
@@ -267,18 +273,21 @@ impl SettingsOverlayState {
             SettingItemKind::OpenDoctor => (true, vec![TuiAction::OpenDoctor]),
             SettingItemKind::CustomizeStatusBar => (true, vec![TuiAction::OpenStatusBar]),
             SettingItemKind::MaxTokens => {
-                self.editing = Some((self.selected, self.snapshot.max_tokens.to_string()));
+                let s = self.snapshot.max_tokens.to_string();
+                self.editing_cursor = s.len();
+                self.editing = Some((self.selected, s));
                 (true, Vec::new())
             }
             SettingItemKind::MaxTurnSteps => {
-                self.editing = Some((self.selected, self.snapshot.max_turn_steps.to_string()));
+                let s = self.snapshot.max_turn_steps.to_string();
+                self.editing_cursor = s.len();
+                self.editing = Some((self.selected, s));
                 (true, Vec::new())
             }
             SettingItemKind::BaseUrl => {
-                self.editing = Some((
-                    self.selected,
-                    self.snapshot.base_url.clone().unwrap_or_default(),
-                ));
+                let s = self.snapshot.base_url.clone().unwrap_or_default();
+                self.editing_cursor = s.len();
+                self.editing = Some((self.selected, s));
                 (true, Vec::new())
             }
             other => self.activate_cycle_or_toggle(other, forward),
@@ -472,28 +481,55 @@ impl SettingsOverlayState {
         let left_txt = truncate_str_to_width(&format!("  {label}"), left_budget);
         let left_w = display_width(&left_txt);
         let right_budget = inner_w.saturating_sub(left_w).saturating_sub(2);
-        let right_txt = if kind == SettingItemKind::ModelPicker && right_budget >= 2 {
-            format!(
-                "{} ▸",
-                compact_model_display(&self.snapshot.model_id, right_budget.saturating_sub(2))
-            )
+        let (right_spans, right_w) = if kind == SettingItemKind::Effort {
+            let level = crate::status_bar::effort_level_from_str(&self.snapshot.effort);
+            let (icon, meter_style, label_style) = theme.effort_badge(level);
+            let m_st = if is_sel { theme.selection } else { meter_style };
+            let track_st = if is_sel {
+                theme.selection
+            } else {
+                theme.gauge_track
+            };
+            let lbl_st = if is_sel { theme.selection } else { label_style };
+            let full_w = 5usize.saturating_add(1 + display_width(&self.snapshot.effort));
+            if right_budget >= full_w && right_budget >= 12 {
+                let mut rs = Vec::new();
+                if level > 0 {
+                    rs.push(Span::styled("●".repeat(level), m_st));
+                }
+                if level < 5 {
+                    rs.push(Span::styled("○".repeat(5 - level), track_st));
+                }
+                rs.push(Span::styled(format!(" {}", self.snapshot.effort), lbl_st));
+                (rs, full_w)
+            } else {
+                let txt = truncate_str_to_width(
+                    &format!("{icon} {}", self.snapshot.effort),
+                    right_budget,
+                );
+                let w = display_width(&txt);
+                (vec![Span::styled(txt, lbl_st)], w)
+            }
         } else {
-            truncate_str_to_width(&value_display, right_budget)
+            let right_txt = if kind == SettingItemKind::ModelPicker && right_budget >= 2 {
+                format!(
+                    "{} ▸",
+                    compact_model_display(&self.snapshot.model_id, right_budget.saturating_sub(2))
+                )
+            } else {
+                truncate_str_to_width(&value_display, right_budget)
+            };
+            let w = display_width(&right_txt);
+            (vec![Span::styled(right_txt, val_style)], w)
         };
-        let pad_mid = inner_w
-            .saturating_sub(left_w)
-            .saturating_sub(display_width(&right_txt));
+        let pad_mid = inner_w.saturating_sub(left_w).saturating_sub(right_w);
 
-        render_box_row(
-            row_rect,
-            buf,
-            theme.border_focus,
-            vec![
-                Span::styled(left_txt, row_style),
-                Span::styled(" ".repeat(pad_mid), row_style),
-                Span::styled(right_txt.clone(), val_style),
-            ],
-        );
+        let mut row_spans = vec![
+            Span::styled(left_txt, row_style),
+            Span::styled(" ".repeat(pad_mid), row_style),
+        ];
+        row_spans.extend(right_spans);
+        render_box_row(row_rect, buf, theme.border_focus, row_spans);
 
         if let Some((edit_idx, _)) = &self.editing
             && *edit_idx == idx
@@ -501,9 +537,7 @@ impl SettingsOverlayState {
             let cx = row_rect
                 .x
                 .saturating_add(2)
-                .saturating_add(
-                    u16::try_from(left_w + pad_mid + display_width(&right_txt)).unwrap_or(0),
-                )
+                .saturating_add(u16::try_from(left_w + pad_mid + right_w).unwrap_or(0))
                 .min(row_rect.x.saturating_add(row_rect.width.saturating_sub(3)));
             return Some((cx, row_rect.y));
         }

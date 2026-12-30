@@ -1,9 +1,13 @@
-//! TUI 动作分发（屏幕切换、审批/提问回传、本地 Shell 快捷执行与后台异步任务触发）。
+//! TUI 动作分发（屏幕切换、审批/提问回传、剪贴板、外部编辑器与本地 Shell 快捷执行）。
+
+use std::io::Write;
+use std::time::Duration;
 
 use medal_protocol::{ApprovalDecision, PolicyMode};
 use medal_tui::{TuiAction, TuiEvent};
+use tokio::sync::mpsc;
 
-use crate::commands::builtin::current_git_branch;
+use crate::commands::builtin::current_git_branch_async;
 use crate::error::CliError;
 use crate::input::{expand_at_mentions, run_local_shell, run_local_shell_captured};
 use crate::tui_ops;
@@ -12,7 +16,7 @@ use super::session_ops::{
     fork_to_entry_live, submit_user_prompt, switch_model_live, switch_session_live,
     to_attachment_summaries,
 };
-use super::slash::handle_slash_command;
+use super::slash::{emit_slash_notice, handle_slash_command};
 use super::{BridgeCtx, current_terminal_width, map_tui_err};
 
 pub(crate) fn apply_screen_actions(
@@ -21,10 +25,7 @@ pub(crate) fn apply_screen_actions(
 ) -> Result<(), CliError> {
     for action in actions {
         match action {
-            TuiAction::EnterAltScreen => {
-                ctx.terminal.enter_alt_screen().map_err(map_tui_err)?;
-            }
-            TuiAction::LeaveAltScreen | TuiAction::LeaveFullscreen => {
+            TuiAction::LeaveFullscreen => {
                 ctx.terminal.leave_alt_screen().map_err(map_tui_err)?;
             }
             TuiAction::EnterFullscreen { mouse_capture } => {
@@ -52,11 +53,25 @@ pub(super) async fn dispatch_actions(
     for action in actions {
         match action {
             TuiAction::Quit => return Ok(true),
-            TuiAction::EnterAltScreen
-            | TuiAction::LeaveAltScreen
-            | TuiAction::EnterFullscreen { .. }
+            TuiAction::EnterFullscreen { .. }
             | TuiAction::LeaveFullscreen
             | TuiAction::SetMouseCapture(_) => apply_screen_actions(vec![action], ctx)?,
+            TuiAction::CopyToClipboard(text) => {
+                let _ = ctx.terminal.copy_to_clipboard(&text);
+                let ssh_conn = std::env::var("SSH_CONNECTION").ok();
+                let ssh_tty = std::env::var("SSH_TTY").ok();
+                let ssh_client = std::env::var("SSH_CLIENT").ok();
+                if !text.is_empty()
+                    && should_attempt_os_clipboard(
+                        ssh_conn.as_deref(),
+                        ssh_tty.as_deref(),
+                        ssh_client.as_deref(),
+                    )
+                    && let Some(tx) = &ctx.clipboard_tx
+                {
+                    let _ = tx.try_send(text);
+                }
+            }
             TuiAction::RedrawScreen => {
                 ctx.terminal
                     .reset_screen_for_redraw()
@@ -191,7 +206,7 @@ async fn dispatch_overlay_or_session_action(
             let _ = tui_ops::handle_save_status_bar_config(ctx, *cfg);
         }
         TuiAction::OpenDoctor => {
-            tui_ops::open_doctor_overlay(ctx);
+            tui_ops::open_doctor_overlay(ctx).await;
         }
         TuiAction::DeleteSession(sid) => {
             tui_ops::handle_delete_session(ctx, sid).await;
@@ -202,7 +217,145 @@ async fn dispatch_overlay_or_session_action(
         TuiAction::ExportSession(sid) => {
             tui_ops::handle_export_session(ctx, sid).await;
         }
+        TuiAction::OpenExternalEditor { initial_text } => {
+            handle_open_external_editor(&initial_text, ctx).await?;
+        }
         _ => {}
+    }
+    Ok(())
+}
+
+pub(super) fn parse_editor_command(raw: &str) -> Option<(String, Vec<String>)> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escape = false;
+    let mut in_word = false;
+
+    for ch in raw.chars() {
+        if escape {
+            current.push(ch);
+            escape = false;
+            in_word = true;
+            continue;
+        }
+        if ch == '\\' && quote != Some('\'') {
+            escape = true;
+            in_word = true;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else {
+                current.push(ch);
+            }
+            in_word = true;
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            in_word = true;
+            continue;
+        }
+        if ch.is_whitespace() {
+            if in_word {
+                words.push(std::mem::take(&mut current));
+                in_word = false;
+            }
+        } else {
+            current.push(ch);
+            in_word = true;
+        }
+    }
+    if in_word {
+        words.push(current);
+    }
+    let mut iter = words.into_iter();
+    let program = iter.next()?;
+    Some((program, iter.collect()))
+}
+
+async fn handle_open_external_editor(
+    initial_text: &str,
+    ctx: &mut BridgeCtx,
+) -> Result<(), CliError> {
+    let editor_raw = std::env::var("VISUAL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("EDITOR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_else(|| "vi".to_owned());
+    let Some((program, editor_args)) = parse_editor_command(&editor_raw) else {
+        emit_slash_notice(ctx, "invalid $VISUAL/$EDITOR command", true);
+        return Ok(());
+    };
+
+    let mut tmp = tempfile::Builder::new()
+        .prefix("medal-prompt-")
+        .suffix(".md")
+        .tempfile()?;
+    tmp.write_all(initial_text.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    let tmp_path = tmp.path().to_path_buf();
+    let ws = ctx.ctrl.cfg.workspace_root.clone();
+
+    let status_res = ctx
+        .suspend_for_external(|| {
+            let path = tmp_path.clone();
+            async move {
+                tokio::process::Command::new(&program)
+                    .args(&editor_args)
+                    .arg(&path)
+                    .current_dir(&ws)
+                    .status()
+                    .await
+            }
+        })
+        .await?;
+
+    match status_res {
+        Ok(status) if status.success() => match std::fs::read_to_string(&tmp_path) {
+            Ok(edited) => {
+                let normalized = edited.replace("\r\n", "\n");
+                let cleaned = normalized.strip_suffix('\n').unwrap_or(&normalized);
+                ctx.state.composer.set_text(cleaned);
+                ctx.state.refresh_autocomplete();
+                let msg = if cleaned.trim().is_empty() {
+                    "Cleared composer from external editor"
+                } else {
+                    "Loaded draft from external editor"
+                };
+                emit_slash_notice(ctx, msg, false);
+            }
+            Err(err) => {
+                emit_slash_notice(
+                    ctx,
+                    format!("failed to read edited draft from external editor: {err}"),
+                    true,
+                );
+            }
+        },
+        Ok(status) => {
+            let code = status
+                .code()
+                .map_or_else(|| "signal".to_owned(), |c| c.to_string());
+            emit_slash_notice(
+                ctx,
+                format!("external editor exited with status {code}; composer unchanged"),
+                true,
+            );
+        }
+        Err(err) => {
+            emit_slash_notice(
+                ctx,
+                format!("failed to launch external editor '{editor_raw}': {err}"),
+                true,
+            );
+        }
     }
     Ok(())
 }
@@ -259,10 +412,8 @@ async fn handle_local_shell(command: &str, ctx: &mut BridgeCtx) -> Result<(), Cl
         }
     } else {
         let exec_res = ctx
-            .terminal
             .suspend_for_external(|| async move { run_local_shell(&cmd_owned, &ws).await })
-            .await
-            .map_err(map_tui_err)?;
+            .await?;
         match exec_res {
             Ok(code) => (Some(code), None, None),
             Err(CliError::Interrupted) => (None, Some("local shell interrupted".to_owned()), None),
@@ -289,7 +440,7 @@ async fn handle_local_shell(command: &str, ctx: &mut BridgeCtx) -> Result<(), Cl
             w,
         );
     }
-    let branch = current_git_branch(&ctx.ctrl.cfg.workspace_root);
+    let branch = current_git_branch_async(ctx.ctrl.cfg.workspace_root.clone()).await;
     ctx.state.apply_tui_event(
         TuiEvent::GitBranchUpdated(branch),
         current_terminal_width(&ctx.terminal),
@@ -312,4 +463,149 @@ async fn handle_approval_response(
         .approve_tool(call_id, decision)
         .await?;
     Ok(())
+}
+
+pub(super) fn spawn_os_clipboard_worker() -> (mpsc::Sender<String>, tokio::task::JoinHandle<()>) {
+    let (clipboard_tx, mut clipboard_rx) = mpsc::channel::<String>(16);
+    let handle = tokio::spawn(async move {
+        while let Some(mut text) = clipboard_rx.recv().await {
+            while let Ok(newer) = clipboard_rx.try_recv() {
+                text = newer;
+            }
+            copy_to_os_clipboard(&text).await;
+        }
+    });
+    (clipboard_tx, handle)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ClipboardEncoding {
+    Utf8,
+    Utf16LeWithBom,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ClipboardCmd {
+    pub(super) bin: String,
+    pub(super) args: Vec<String>,
+    pub(super) encoding: ClipboardEncoding,
+}
+
+fn non_empty_env(val: Option<&str>) -> bool {
+    val.is_some_and(|s| !s.trim().is_empty())
+}
+
+pub(super) fn should_attempt_os_clipboard(
+    ssh_conn: Option<&str>,
+    ssh_tty: Option<&str>,
+    ssh_client: Option<&str>,
+) -> bool {
+    !non_empty_env(ssh_conn) && !non_empty_env(ssh_tty) && !non_empty_env(ssh_client)
+}
+
+pub(super) fn clipboard_candidates_for_env(
+    os: &str,
+    wayland_display: Option<&str>,
+    x11_display: Option<&str>,
+    is_wsl: bool,
+) -> Vec<ClipboardCmd> {
+    let utf8 = |bin: &str, args: &[&str]| ClipboardCmd {
+        bin: bin.to_owned(),
+        args: args.iter().map(|s| (*s).to_owned()).collect(),
+        encoding: ClipboardEncoding::Utf8,
+    };
+    match os {
+        "macos" => vec![utf8("pbcopy", &[])],
+        "windows" => vec![ClipboardCmd {
+            bin: "clip.exe".to_owned(),
+            args: Vec::new(),
+            encoding: ClipboardEncoding::Utf16LeWithBom,
+        }],
+        _ => {
+            let mut out = Vec::new();
+            if non_empty_env(wayland_display) {
+                out.push(utf8("wl-copy", &[]));
+            }
+            if non_empty_env(x11_display) {
+                out.push(utf8("xclip", &["-selection", "clipboard"]));
+                out.push(utf8("xsel", &["--clipboard", "--input"]));
+            }
+            if is_wsl {
+                out.push(ClipboardCmd {
+                    bin: "clip.exe".to_owned(),
+                    args: Vec::new(),
+                    encoding: ClipboardEncoding::Utf16LeWithBom,
+                });
+            }
+            out
+        }
+    }
+}
+
+pub(super) fn encode_clipboard_payload(text: &str, encoding: &ClipboardEncoding) -> Vec<u8> {
+    match encoding {
+        ClipboardEncoding::Utf8 => text.as_bytes().to_vec(),
+        ClipboardEncoding::Utf16LeWithBom => {
+            let mut bytes = vec![0xFF, 0xFE];
+            for unit in text.encode_utf16() {
+                bytes.extend_from_slice(&unit.to_le_bytes());
+            }
+            bytes
+        }
+    }
+}
+
+pub(super) async fn run_clipboard_candidates(candidates: &[ClipboardCmd], text: &str) -> bool {
+    use tokio::io::AsyncWriteExt;
+    use tokio::process::Command;
+
+    for cmd in candidates {
+        let Ok(mut child) = Command::new(&cmd.bin)
+            .args(&cmd.args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+        else {
+            continue;
+        };
+        let payload = encode_clipboard_payload(text, &cmd.encoding);
+        let write_ok = if let Some(mut stdin) = child.stdin.take() {
+            let wrote =
+                tokio::time::timeout(Duration::from_secs(2), stdin.write_all(&payload)).await;
+            let flushed = tokio::time::timeout(Duration::from_secs(1), stdin.shutdown()).await;
+            drop(stdin);
+            matches!(wrote, Ok(Ok(()))) && matches!(flushed, Ok(Ok(())))
+        } else {
+            false
+        };
+        if !write_ok {
+            let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
+            continue;
+        }
+        if let Ok(Ok(status)) = tokio::time::timeout(Duration::from_secs(2), child.wait()).await
+            && status.success()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+async fn copy_to_os_clipboard(text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    let wayland = std::env::var("WAYLAND_DISPLAY").ok();
+    let display = std::env::var("DISPLAY").ok();
+    let is_wsl = std::env::var("WSL_DISTRO_NAME").is_ok_and(|v| !v.trim().is_empty())
+        || std::env::var("WSL_INTEROP").is_ok_and(|v| !v.trim().is_empty());
+    let candidates = clipboard_candidates_for_env(
+        std::env::consts::OS,
+        wayland.as_deref(),
+        display.as_deref(),
+        is_wsl,
+    );
+    let _ = run_clipboard_candidates(&candidates, text).await;
 }

@@ -78,6 +78,8 @@ pub struct ApprovalOverlayState {
     pub editing_reason: bool,
     /// 用户输入的拒绝理由草稿。
     pub reason_input: String,
+    /// 拒绝理由光标字节偏移。
+    pub(crate) reason_cursor: usize,
     /// 在覆盖其他浮窗弹出审批时，防止正在输入中的快捷键瞬间误确认的解锁 tick 阈值。
     pub hotkeys_armed_after_tick: u64,
     /// 预览滚动顶行偏移（行数）。
@@ -101,6 +103,7 @@ impl ApprovalOverlayState {
         self.selected = 0;
         self.editing_reason = false;
         self.reason_input.clear();
+        self.reason_cursor = 0;
         self.hotkeys_armed_after_tick = 0;
         self.preview_scroll.set(0);
         self.preview_meta.set((0, 0));
@@ -891,7 +894,7 @@ pub(crate) fn escape_untrusted_text(line: &str) -> String {
     text
 }
 
-fn build_approval_preview_lines(
+pub(super) fn build_approval_preview_lines(
     req: &PendingApproval,
     width: u16,
     theme: &ThemePalette,
@@ -940,18 +943,82 @@ fn build_approval_preview_lines(
         return preview;
     }
 
-    let pretty = serde_json::to_string_pretty(&req.input).unwrap_or_else(|_| req.input.to_string());
+    let (pretty, truncated_bytes) =
+        format_bounded_json_preview(&req.input, MAX_APPROVAL_JSON_PREVIEW_BYTES);
     let mut out = Vec::new();
+    let mut hit_line_cap = false;
     for line in pretty.lines() {
         let safe = escape_untrusted_text(line);
-        out.extend(wrap_line(
+        let wrapped = wrap_line(
             &Line::from(Span::styled(format!("  {safe}"), theme.normal)),
             cols,
             None,
             None,
-        ));
+        );
+        if out.len().saturating_add(wrapped.len()) > MAX_APPROVAL_JSON_PREVIEW_LINES {
+            let room = MAX_APPROVAL_JSON_PREVIEW_LINES.saturating_sub(out.len());
+            out.extend(wrapped.into_iter().take(room));
+            hit_line_cap = true;
+            break;
+        }
+        out.extend(wrapped);
+    }
+    if truncated_bytes || hit_line_cap {
+        let note = if truncated_bytes {
+            "  … (JSON preview truncated at 16 KiB)"
+        } else {
+            "  … (JSON preview truncated at 200 lines)"
+        };
+        out.push(Line::from(Span::styled(note, theme.dim)));
     }
     out
+}
+
+const MAX_APPROVAL_JSON_PREVIEW_BYTES: usize = 16 * 1024;
+pub(super) const MAX_APPROVAL_JSON_PREVIEW_LINES: usize = 200;
+
+struct BoundedPreviewWriter {
+    buf: Vec<u8>,
+    limit: usize,
+    truncated: bool,
+}
+
+impl std::io::Write for BoundedPreviewWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len() >= self.limit {
+            self.truncated = true;
+            return Err(std::io::Error::other("preview byte cap reached"));
+        }
+        let room = self.limit.saturating_sub(self.buf.len());
+        if data.len() <= room {
+            self.buf.extend_from_slice(data);
+            Ok(data.len())
+        } else {
+            self.buf.extend_from_slice(&data[..room]);
+            self.truncated = true;
+            Err(std::io::Error::other("preview byte cap reached"))
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn format_bounded_json_preview(value: &Value, max_bytes: usize) -> (String, bool) {
+    let mut writer = BoundedPreviewWriter {
+        buf: Vec::with_capacity(max_bytes.min(4096)),
+        limit: max_bytes,
+        truncated: false,
+    };
+    let _ = serde_json::to_writer_pretty(&mut writer, value);
+    let mut valid_len = writer.buf.len();
+    while valid_len > 0 && std::str::from_utf8(&writer.buf[..valid_len]).is_err() {
+        valid_len -= 1;
+    }
+    writer.buf.truncate(valid_len);
+    let text = String::from_utf8(writer.buf).unwrap_or_default();
+    (text, writer.truncated)
 }
 
 fn build_shell_preview_lines(

@@ -97,7 +97,7 @@ mod tests;
 
 pub use engine::PolicyEngine;
 pub use glob::glob_match;
-pub use protected_path::ProtectedPathPolicy;
+pub use protected_path::{ProtectedPathPolicy, is_protected_credential_path};
 pub use rules::{
     DenyNestedSubagentPolicy, PolicyAction, PolicyConfig, PolicyRule, ReadOnlySubagentPolicy,
     RulePolicy,

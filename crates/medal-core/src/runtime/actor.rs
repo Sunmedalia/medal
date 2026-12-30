@@ -7,7 +7,7 @@ use medal_protocol::{
     AgentEvent, Command, ContentBlock, EntryId, EntryPayload, ErrorCode, PolicyMode, SessionEntry,
     StopReason, ThinkingConfig, TokenUsage, TurnId,
 };
-use tokio::sync::{Mutex, RwLock, mpsc};
+use tokio::sync::{Mutex, RwLock, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -55,8 +55,13 @@ pub(super) struct SessionActor {
     pub(super) deps: RuntimeDeps,
     pub(super) journal: SessionJournal,
     pub(super) policy: Arc<RwLock<PolicyEngine>>,
+    pub(super) policy_revision: Arc<watch::Sender<u64>>,
     pub(super) thinking: Arc<RwLock<ThinkingConfig>>,
     initial_thinking: ThinkingConfig,
+    pub(super) usage_anchor_after: Arc<RwLock<Option<EntryId>>>,
+    pending_policy_mode: Option<(PolicyMode, PolicyMode)>,
+    pending_thinking: Option<ThinkingConfig>,
+    pending_rename: Option<String>,
     pub(super) hooks: Arc<Vec<Arc<dyn Hook>>>,
     pub(super) approvals: ApprovalBroker,
     pub(super) questions: UserQuestionBroker,
@@ -75,8 +80,16 @@ impl SessionActor {
         cmd_rx: mpsc::Receiver<ActorMessage>,
         event_tx: mpsc::Sender<AgentEvent>,
     ) -> Self {
+        let initial_anchor_after = if config.projection.system_prompt_override.is_some()
+            || config.projection.system_prompt_suffix.is_some()
+        {
+            state.head()
+        } else {
+            None
+        };
         let journal = SessionJournal::new(state, Arc::clone(&deps.store));
         let policy = Arc::new(RwLock::new(deps.policy.clone()));
+        let (policy_revision_tx, _policy_revision_rx) = watch::channel(0_u64);
         let initial_thinking = config.projection.thinking.clone();
         let thinking = Arc::new(RwLock::new(initial_thinking.clone()));
         let hooks = Arc::new(deps.hooks.clone());
@@ -85,8 +98,13 @@ impl SessionActor {
             deps,
             journal,
             policy,
+            policy_revision: Arc::new(policy_revision_tx),
             thinking,
             initial_thinking,
+            usage_anchor_after: Arc::new(RwLock::new(initial_anchor_after)),
+            pending_policy_mode: None,
+            pending_thinking: None,
+            pending_rename: None,
             hooks,
             approvals: ApprovalBroker::new(),
             questions: UserQuestionBroker::new(),
@@ -143,7 +161,7 @@ impl SessionActor {
                             system_prompt,
                             reply,
                         }) => {
-                            let res = self.handle_update_system_prompt(system_prompt);
+                            let res = self.handle_update_system_prompt(system_prompt).await;
                             let _ = reply.send(res);
                         }
                         Some(ActorMessage::Snapshot { reply }) => {
@@ -194,6 +212,7 @@ impl SessionActor {
                 (TokenUsage::default(), StopReason::Failed)
             }
         };
+        self.flush_deferred_config_entries().await;
         let _ = self
             .event_tx
             .send(AgentEvent::TurnCompleted {
@@ -381,8 +400,94 @@ impl SessionActor {
         }
     }
 
-    async fn handle_set_policy_mode(&self, mode: PolicyMode) {
+    async fn invalidate_usage_anchor(&self) {
+        let head = self.journal.with_state(SessionState::head).await;
+        *self.usage_anchor_after.write().await = head;
+    }
+
+    async fn flush_deferred_config_entries(&mut self) {
+        if let Some((previous, current)) = self.pending_policy_mode.take()
+            && let Err(err) = self
+                .journal
+                .append_payload(EntryPayload::PolicyModeChanged { previous, current })
+                .await
+        {
+            self.emit_error(
+                None,
+                ErrorCode::Store,
+                format!("failed to persist deferred policy mode change: {err}"),
+                true,
+            )
+            .await;
+        }
+        if let Some(thinking) = self.pending_thinking.take()
+            && let Err(err) = self
+                .journal
+                .append_payload(EntryPayload::ThinkingChanged { thinking })
+                .await
+        {
+            self.emit_error(
+                None,
+                ErrorCode::Store,
+                format!("failed to persist deferred thinking config change: {err}"),
+                true,
+            )
+            .await;
+        }
+        if let Some(title) = self.pending_rename.take() {
+            match self
+                .journal
+                .append_payload(EntryPayload::SessionRenamed {
+                    title: title.clone(),
+                })
+                .await
+            {
+                Ok(_) => {
+                    let _ = self
+                        .event_tx
+                        .send(AgentEvent::SessionRenamed { title })
+                        .await;
+                }
+                Err(err) => {
+                    self.emit_error(
+                        None,
+                        ErrorCode::Store,
+                        format!("failed to persist deferred session title: {err}"),
+                        true,
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+
+    async fn handle_set_policy_mode(&mut self, mode: PolicyMode) {
+        if matches!(self.active_task, Some(ActiveTask::Compaction(_))) {
+            self.emit_busy_error("cannot change policy mode while compaction is active")
+                .await;
+            return;
+        }
+
         let previous = self.policy.read().await.mode();
+        if matches!(self.active_task, Some(ActiveTask::Turn(_))) {
+            self.policy.write().await.set_mode(mode);
+            self.policy_revision
+                .send_modify(|rev| *rev = rev.wrapping_add(1));
+            self.invalidate_usage_anchor().await;
+            match &mut self.pending_policy_mode {
+                Some((_, cur)) => *cur = mode,
+                None => self.pending_policy_mode = Some((previous, mode)),
+            }
+            let _ = self
+                .event_tx
+                .send(AgentEvent::PolicyModeChanged {
+                    previous,
+                    current: mode,
+                })
+                .await;
+            return;
+        }
+
         if let Err(err) = self
             .journal
             .append_payload(EntryPayload::PolicyModeChanged {
@@ -401,6 +506,9 @@ impl SessionActor {
             return;
         }
         self.policy.write().await.set_mode(mode);
+        self.policy_revision
+            .send_modify(|rev| *rev = rev.wrapping_add(1));
+        self.invalidate_usage_anchor().await;
         let _ = self
             .event_tx
             .send(AgentEvent::PolicyModeChanged {
@@ -411,6 +519,24 @@ impl SessionActor {
     }
 
     async fn handle_set_thinking(&mut self, thinking: ThinkingConfig) {
+        if matches!(self.active_task, Some(ActiveTask::Compaction(_))) {
+            self.emit_busy_error("cannot change thinking config while compaction is active")
+                .await;
+            return;
+        }
+
+        if matches!(self.active_task, Some(ActiveTask::Turn(_))) {
+            self.config.projection.thinking = thinking.clone();
+            *self.thinking.write().await = thinking.clone();
+            self.invalidate_usage_anchor().await;
+            self.pending_thinking = Some(thinking.clone());
+            let _ = self
+                .event_tx
+                .send(AgentEvent::ThinkingChanged { thinking })
+                .await;
+            return;
+        }
+
         if let Err(err) = self
             .journal
             .append_payload(EntryPayload::ThinkingChanged {
@@ -429,13 +555,20 @@ impl SessionActor {
         }
         self.config.projection.thinking = thinking.clone();
         *self.thinking.write().await = thinking.clone();
+        self.invalidate_usage_anchor().await;
         let _ = self
             .event_tx
             .send(AgentEvent::ThinkingChanged { thinking })
             .await;
     }
 
-    async fn handle_rename_session(&self, title: String) {
+    async fn handle_rename_session(&mut self, title: String) {
+        if matches!(self.active_task, Some(ActiveTask::Compaction(_))) {
+            self.emit_busy_error("cannot rename session while compaction is active")
+                .await;
+            return;
+        }
+
         let trimmed = title.trim().to_owned();
         if trimmed.is_empty() {
             self.emit_error(
@@ -447,6 +580,13 @@ impl SessionActor {
             .await;
             return;
         }
+
+        if matches!(self.active_task, Some(ActiveTask::Turn(_))) {
+            // 运行中 Turn 期间延迟到 Turn 结束后再落盘，避免在 ToolUse/ToolResults 间插入无关节点
+            self.pending_rename = Some(trimmed);
+            return;
+        }
+
         if let Err(err) = self
             .journal
             .append_payload(EntryPayload::SessionRenamed {
@@ -498,6 +638,7 @@ impl SessionActor {
         if let Some(registry) = spec.registry {
             self.deps.registry = registry;
         }
+        self.invalidate_usage_anchor().await;
 
         let _ = self
             .event_tx
@@ -574,6 +715,7 @@ impl SessionActor {
             self.deps.sandbox = sandbox;
             self.config.sandbox_enabled = sandbox_enabled;
         }
+        self.invalidate_usage_anchor().await;
 
         if model_changed {
             let _ = self
@@ -593,7 +735,10 @@ impl SessionActor {
         Ok(())
     }
 
-    fn handle_update_system_prompt(&mut self, system_prompt: String) -> Result<(), CoreError> {
+    async fn handle_update_system_prompt(
+        &mut self,
+        system_prompt: String,
+    ) -> Result<(), CoreError> {
         if self.active_task.is_some() {
             return Err(CoreError::Config {
                 message: "cannot update system prompt while a task is active".to_owned(),
@@ -604,6 +749,7 @@ impl SessionActor {
         // 调用方已传入完整组合后的系统提示词（含 append_system_prompt 与 memory），
         // 清空残留 suffix 避免恢复会话（ResumePrompt::Append）重载记忆时重复拼接。
         self.config.projection.system_prompt_suffix = None;
+        self.invalidate_usage_anchor().await;
         Ok(())
     }
 
@@ -620,6 +766,7 @@ impl SessionActor {
         let tools = self.deps.registry.specs();
         let mut base_proj = self.config.projection.clone();
         base_proj.thinking = live_thinking.clone();
+        base_proj.usage_anchor_after = *self.usage_anchor_after.read().await;
         let effective_projection = effective_projection_for_mode(&base_proj, policy_mode);
         let snapshot = self
             .journal
@@ -676,6 +823,14 @@ impl SessionActor {
                     .unwrap_or_else(|| self.initial_thinking.clone());
                 *self.thinking.write().await = next_thinking.clone();
                 self.config.projection.thinking = next_thinking;
+                let next_anchor_after = if self.config.projection.system_prompt_override.is_some()
+                    || self.config.projection.system_prompt_suffix.is_some()
+                {
+                    self.journal.with_state(SessionState::head).await
+                } else {
+                    None
+                };
+                *self.usage_anchor_after.write().await = next_anchor_after;
                 let _ = self
                     .event_tx
                     .send(AgentEvent::SessionForked {
@@ -728,6 +883,7 @@ impl SessionActor {
                             (TokenUsage::default(), StopReason::Failed)
                         }
                     };
+                    self.flush_deferred_config_entries().await;
                     let _ = self
                         .event_tx
                         .send(AgentEvent::TurnCompleted {

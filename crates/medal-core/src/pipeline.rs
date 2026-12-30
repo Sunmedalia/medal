@@ -23,7 +23,7 @@ use medal_protocol::{
     ToolCall, ToolCallId, ToolSpec, TurnId,
 };
 use serde_json::Value;
-use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
+use tokio::sync::{Mutex, RwLock, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
@@ -127,6 +127,7 @@ pub(crate) struct ToolPipeline {
     pub(crate) registry: Arc<ToolRegistry>,
     pub(crate) sandbox: Arc<dyn ExecutionSandbox>,
     pub(crate) policy: Arc<RwLock<PolicyEngine>>,
+    pub(crate) policy_revision: Arc<watch::Sender<u64>>,
     pub(crate) hooks: Arc<Vec<Arc<dyn Hook>>>,
     pub(crate) approvals: ApprovalBroker,
     pub(crate) questions: UserQuestionBroker,
@@ -217,6 +218,7 @@ impl ToolPipeline {
         (outcomes, failure)
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn execute_call(
         &self,
         turn_id: TurnId,
@@ -237,7 +239,14 @@ impl ToolPipeline {
                 let err_out =
                     ToolOutput::error(format!("invalid tool JSON arguments: {parse_err}"));
                 let outcome = self
-                    .finish_outcome(turn_id, &call.id, &call.name, err_out, None)
+                    .emit_started_and_finish(
+                        turn_id,
+                        &call.id,
+                        &call.name,
+                        &call.input,
+                        err_out,
+                        None,
+                    )
                     .await;
                 return CallExecution {
                     outcome,
@@ -249,7 +258,14 @@ impl ToolPipeline {
             let Some(tool) = self.registry.get(&call.name) else {
                 let err_out = ToolOutput::error(format!("unknown tool '{}'", call.name));
                 let outcome = self
-                    .finish_outcome(turn_id, &call.id, &call.name, err_out, None)
+                    .emit_started_and_finish(
+                        turn_id,
+                        &call.id,
+                        &call.name,
+                        &call.input,
+                        err_out,
+                        None,
+                    )
                     .await;
                 return CallExecution {
                     outcome,
@@ -266,7 +282,14 @@ impl ToolPipeline {
             {
                 Ok(Some(blocked_out)) => {
                     let outcome = self
-                        .finish_outcome(turn_id, &call.id, &spec.name, blocked_out, None)
+                        .emit_started_and_finish(
+                            turn_id,
+                            &call.id,
+                            &spec.name,
+                            &input,
+                            blocked_out,
+                            None,
+                        )
                         .await;
                     return CallExecution {
                         outcome,
@@ -297,7 +320,14 @@ impl ToolPipeline {
             };
             if let Some(denied_out) = policy_blocked {
                 let outcome = self
-                    .finish_outcome(turn_id, &call.id, &spec.name, denied_out, approval_record)
+                    .emit_started_and_finish(
+                        turn_id,
+                        &call.id,
+                        &spec.name,
+                        &input,
+                        denied_out,
+                        approval_record,
+                    )
                     .await;
                 return CallExecution {
                     outcome,
@@ -411,6 +441,23 @@ impl ToolPipeline {
         Ok(None)
     }
 
+    async fn evaluate_policy_snapshot(
+        &self,
+        spec: &ToolSpec,
+        input: &Value,
+    ) -> crate::policy::PolicyEvaluation {
+        let guard = self.policy.read().await;
+        let pctx = PolicyContext {
+            session_id: self.session_id,
+            workspace_root: &self.workspace_root,
+            spec,
+            input,
+            is_subagent: self.is_subagent,
+            sandbox_enabled: self.sandbox_enabled,
+        };
+        guard.evaluate(&pctx)
+    }
+
     async fn evaluate_policy_and_approve(
         &self,
         turn_id: TurnId,
@@ -419,20 +466,13 @@ impl ToolPipeline {
         input: &Value,
         cancel: &CancellationToken,
     ) -> Result<(Option<ApprovalRecord>, Option<ToolOutput>), CoreError> {
-        // 设计意图：仅在同步内存评估阶段短暂持有读锁，等待人工确认前必须彻底释放锁，
-        // 避免与动态 SetPolicyMode 或 ApproveForSession 写锁产生死锁。
-        let eval = {
-            let guard = self.policy.read().await;
-            let pctx = PolicyContext {
-                session_id: self.session_id,
-                workspace_root: &self.workspace_root,
-                spec,
-                input,
-                is_subagent: self.is_subagent,
-                sandbox_enabled: self.sandbox_enabled,
-            };
-            guard.evaluate(&pctx)
-        };
+        // 设计意图：先订阅策略版本号再短暂持有读锁评估，等待人工确认前彻底释放锁；
+        // 并行批次内任一兄弟任务授予 ApproveForSession / ApprovePatternForSession 时，
+        // 其余挂起等待的兄弟任务会立刻唤醒重评估并自动放行。
+        let mut rev_rx = self.policy_revision.subscribe();
+        let _ = rev_rx.borrow_and_update();
+
+        let eval = self.evaluate_policy_snapshot(spec, input).await;
 
         match eval.decision {
             PolicyDecision::Allow => {
@@ -453,70 +493,171 @@ impl ToolPipeline {
                 ))),
             )),
             PolicyDecision::Ask { reason } => {
-                // 严格先注册 oneshot 再发事件，彻底消除快速自动审批场景下的竞态丢消息
-                let rx = self.approvals.register(call_id.clone()).await;
-                let _ = self
-                    .event_tx
-                    .send(AgentEvent::ApprovalRequested {
-                        turn_id,
-                        call_id: call_id.clone(),
-                        tool_name: spec.name.clone(),
-                        input: input.clone(),
-                        capability: spec.capability,
-                        reason,
-                    })
-                    .await;
+                self.wait_for_approval(turn_id, call_id, spec, input, reason, &mut rev_rx, cancel)
+                    .await
+            }
+        }
+    }
 
-                let decision = tokio::select! {
-                    () = cancel.cancelled() => {
-                        self.approvals.remove(call_id).await;
-                        return Err(CoreError::Cancelled);
-                    }
-                    res = rx => match res {
-                        Ok(dec) => dec,
-                        Err(_) => return Err(CoreError::Cancelled),
-                    }
-                };
+    #[expect(clippy::too_many_arguments, reason = "internal approval helper")]
+    async fn wait_for_approval(
+        &self,
+        turn_id: TurnId,
+        call_id: &ToolCallId,
+        spec: &ToolSpec,
+        input: &Value,
+        mut reason: String,
+        rev_rx: &mut watch::Receiver<u64>,
+        cancel: &CancellationToken,
+    ) -> Result<(Option<ApprovalRecord>, Option<ToolOutput>), CoreError> {
+        // 注册并发送审批请求前再复核一次策略版本号，消除兄弟并行任务刚授予会话放行时的多余弹窗
+        if let Some(early) = self
+            .recheck_policy_revision(spec, input, &mut reason, rev_rx)
+            .await
+        {
+            return Ok(early);
+        }
 
-                let mut record = ApprovalRecord {
-                    turn_id,
-                    call_id: call_id.clone(),
-                    tool_name: spec.name.clone(),
-                    decision: decision.clone(),
-                };
+        // 严格先注册 oneshot 再发事件，彻底消除快速自动审批场景下的竞态丢消息
+        let mut rx = self.approvals.register(call_id.clone()).await;
+        if self
+            .event_tx
+            .send(AgentEvent::ApprovalRequested {
+                turn_id,
+                call_id: call_id.clone(),
+                tool_name: spec.name.clone(),
+                input: input.clone(),
+                capability: spec.capability,
+                reason,
+            })
+            .await
+            .is_err()
+        {
+            self.approvals.remove(call_id).await;
+            return Err(CoreError::Cancelled);
+        }
 
-                match decision {
-                    ApprovalDecision::ApproveOnce => Ok((Some(record), None)),
-                    ApprovalDecision::ApproveForSession => {
-                        self.policy.write().await.approve_for_session(&spec.name);
-                        Ok((Some(record), None))
+        let decision = loop {
+            tokio::select! {
+                () = cancel.cancelled() => {
+                    self.approvals.remove(call_id).await;
+                    return Err(CoreError::Cancelled);
+                }
+                res = &mut rx => match res {
+                    Ok(dec) => break dec,
+                    Err(_) => return Err(CoreError::Cancelled),
+                },
+                changed = rev_rx.changed() => {
+                    if changed.is_err() {
+                        continue;
                     }
-                    ApprovalDecision::ApprovePatternForSession { pattern } => {
-                        let accepted = self
-                            .policy
-                            .write()
-                            .await
-                            .approve_pattern_for_session(&spec.name, &pattern);
-                        if !accepted {
-                            tracing::warn!(
-                                tool = %spec.name,
-                                pattern = %pattern,
-                                "rejected unsafe session approval pattern; recording as ApproveOnce"
-                            );
-                            record.decision = ApprovalDecision::ApproveOnce;
+                    let re_eval = self.evaluate_policy_snapshot(spec, input).await;
+                    match re_eval.decision {
+                        PolicyDecision::Allow => {
+                            self.approvals.remove(call_id).await;
+                            return Ok((None, None));
                         }
-                        Ok((Some(record), None))
-                    }
-                    ApprovalDecision::Deny { reason } => {
-                        let msg = reason.unwrap_or_else(|| "denied by operator".to_owned());
-                        Ok((
-                            Some(record),
-                            Some(ToolOutput::error(format!("tool call denied: {msg}"))),
-                        ))
+                        PolicyDecision::Deny { reason } => {
+                            self.approvals.remove(call_id).await;
+                            return Ok((
+                                None,
+                                Some(ToolOutput::error(format!(
+                                    "denied by policy '{}': {reason}",
+                                    re_eval.matched_policy
+                                ))),
+                            ));
+                        }
+                        PolicyDecision::Ask { .. } => {}
                     }
                 }
             }
+        };
+
+        Ok(self
+            .apply_approval_decision(turn_id, call_id, spec, decision)
+            .await)
+    }
+
+    async fn apply_approval_decision(
+        &self,
+        turn_id: TurnId,
+        call_id: &ToolCallId,
+        spec: &ToolSpec,
+        decision: ApprovalDecision,
+    ) -> (Option<ApprovalRecord>, Option<ToolOutput>) {
+        let mut record = ApprovalRecord {
+            turn_id,
+            call_id: call_id.clone(),
+            tool_name: spec.name.clone(),
+            decision: decision.clone(),
+        };
+
+        match decision {
+            ApprovalDecision::ApproveOnce => (Some(record), None),
+            ApprovalDecision::ApproveForSession => {
+                self.policy.write().await.approve_for_session(&spec.name);
+                self.policy_revision
+                    .send_modify(|rev| *rev = rev.wrapping_add(1));
+                (Some(record), None)
+            }
+            ApprovalDecision::ApprovePatternForSession { pattern } => {
+                let accepted = self
+                    .policy
+                    .write()
+                    .await
+                    .approve_pattern_for_session(&spec.name, &pattern);
+                if accepted {
+                    self.policy_revision
+                        .send_modify(|rev| *rev = rev.wrapping_add(1));
+                } else {
+                    tracing::warn!(
+                        tool = %spec.name,
+                        pattern = %pattern,
+                        "rejected unsafe session approval pattern; recording as ApproveOnce"
+                    );
+                    record.decision = ApprovalDecision::ApproveOnce;
+                }
+                (Some(record), None)
+            }
+            ApprovalDecision::Deny { reason } => {
+                let msg = reason.unwrap_or_else(|| "denied by operator".to_owned());
+                (
+                    Some(record),
+                    Some(ToolOutput::error(format!("tool call denied: {msg}"))),
+                )
+            }
         }
+    }
+
+    async fn recheck_policy_revision(
+        &self,
+        spec: &ToolSpec,
+        input: &Value,
+        reason: &mut String,
+        rev_rx: &mut watch::Receiver<u64>,
+    ) -> Option<(Option<ApprovalRecord>, Option<ToolOutput>)> {
+        while rev_rx.has_changed().unwrap_or(false) {
+            let _ = rev_rx.borrow_and_update();
+            let re_eval = self.evaluate_policy_snapshot(spec, input).await;
+            match re_eval.decision {
+                PolicyDecision::Allow => return Some((None, None)),
+                PolicyDecision::Deny {
+                    reason: deny_reason,
+                } => {
+                    return Some((
+                        None,
+                        Some(ToolOutput::error(format!(
+                            "denied by policy '{}': {deny_reason}",
+                            re_eval.matched_policy
+                        ))),
+                    ));
+                }
+                PolicyDecision::Ask { reason: new_reason } => {
+                    *reason = new_reason;
+                }
+            }
+        }
+        None
     }
 
     async fn invoke_tool_with_progress(
@@ -595,16 +736,22 @@ impl ToolPipeline {
             }
         };
 
-        // `exec_fut` 已离开作用域释放 `tool_ctx`；若工具正常退出或超时优雅收尾则刷出进度消息
-        match timed_out_grace_ok {
-            Some(true) => {
-                let _ = tokio::time::timeout(Duration::from_millis(50), progress_task).await;
-            }
-            Some(false) => {
-                progress_task.abort();
-            }
-            None => {
-                let _ = progress_task.await;
+        // `exec_fut` 已离开作用域释放 `tool_ctx`；即使工具将 `ProgressSender` 克隆至后台任务，
+        // 也仅给予有限排空窗口并在超时后 `abort`，杜绝无限挂起。
+        if let Some(false) = timed_out_grace_ok {
+            progress_task.abort();
+        } else {
+            let drain_budget = if timed_out_grace_ok.is_some() {
+                Duration::from_millis(50)
+            } else {
+                Duration::from_millis(100)
+            };
+            let abort_handle = progress_task.abort_handle();
+            if tokio::time::timeout(drain_budget, progress_task)
+                .await
+                .is_err()
+            {
+                abort_handle.abort();
             }
         }
 
@@ -649,6 +796,29 @@ impl ToolPipeline {
             }
         }
         Ok(output)
+    }
+
+    async fn emit_started_and_finish(
+        &self,
+        turn_id: TurnId,
+        call_id: &ToolCallId,
+        tool_name: &str,
+        input: &Value,
+        output: ToolOutput,
+        approval_record: Option<ApprovalRecord>,
+    ) -> ToolCallOutcome {
+        let event_input = summarize_tool_input(input);
+        let _ = self
+            .event_tx
+            .send(AgentEvent::ToolStarted {
+                turn_id,
+                call_id: call_id.clone(),
+                tool_name: tool_name.to_owned(),
+                input: Some(event_input),
+            })
+            .await;
+        self.finish_outcome(turn_id, call_id, tool_name, output, approval_record)
+            .await
     }
 
     async fn finish_outcome(
@@ -858,5 +1028,392 @@ mod tests {
             serialized.len()
         );
         assert!(serialized.contains("more items") || serialized.contains("_truncated"));
+    }
+
+    struct StubPipelineSandbox;
+
+    #[async_trait::async_trait]
+    impl ExecutionSandbox for StubPipelineSandbox {
+        fn validate_path(
+            &self,
+            path: &std::path::Path,
+            _access: crate::ports::PathAccess,
+        ) -> Result<PathBuf, crate::error::SandboxError> {
+            Ok(path.to_path_buf())
+        }
+
+        async fn exec(
+            &self,
+            _spec: crate::ports::CommandSpec,
+            _cancel: CancellationToken,
+        ) -> Result<crate::ports::CommandOutput, crate::error::SandboxError> {
+            Ok(crate::ports::CommandOutput {
+                exit_code: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+                timed_out: false,
+            })
+        }
+    }
+
+    struct LeakingProgressTool;
+
+    #[async_trait::async_trait]
+    impl Tool for LeakingProgressTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "leak_prog".to_owned(),
+                description: "leaks ProgressSender into background task".to_owned(),
+                input_schema: json!({"type": "object"}),
+                concurrency: medal_protocol::ConcurrencySafety::ReadOnlyParallel,
+                capability: medal_protocol::CapabilityKind::FsRead,
+            }
+        }
+
+        async fn execute(&self, ctx: ToolContext, _input: Value) -> Result<ToolOutput, ToolError> {
+            let leaked = ctx.progress.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                leaked.emit("too late");
+            });
+            ctx.progress.emit("starting");
+            Ok(ToolOutput::text("done"))
+        }
+    }
+
+    struct AskReadTool;
+
+    #[async_trait::async_trait]
+    impl Tool for AskReadTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "ask_read".to_owned(),
+                description: "read-only tool that requires approval".to_owned(),
+                input_schema: json!({"type": "object"}),
+                concurrency: medal_protocol::ConcurrencySafety::ReadOnlyParallel,
+                capability: medal_protocol::CapabilityKind::FsRead,
+            }
+        }
+
+        async fn execute(&self, _ctx: ToolContext, input: Value) -> Result<ToolOutput, ToolError> {
+            let tag = input["tag"].as_str().unwrap_or("ok");
+            Ok(ToolOutput::text(format!("read:{tag}")))
+        }
+    }
+
+    struct BlockingHook;
+
+    #[async_trait::async_trait]
+    impl Hook for BlockingHook {
+        fn name(&self) -> &'static str {
+            "blocking-hook"
+        }
+
+        async fn before_tool(&self, ctx: &ToolHookContext) -> Result<ToolHookAction, CoreError> {
+            if ctx.input.get("block").and_then(Value::as_bool) == Some(true) {
+                Ok(ToolHookAction::Block {
+                    reason: "blocked by hook".to_owned(),
+                })
+            } else {
+                Ok(ToolHookAction::Continue)
+            }
+        }
+    }
+
+    fn make_test_pipeline(
+        registry: ToolRegistry,
+        policy: PolicyEngine,
+        hooks: Vec<Arc<dyn Hook>>,
+    ) -> (ToolPipeline, mpsc::Receiver<AgentEvent>) {
+        let (event_tx, event_rx) = mpsc::channel(64);
+        let (rev_tx, _rev_rx) = watch::channel(0_u64);
+        let pipeline = ToolPipeline {
+            session_id: SessionId::new(),
+            workspace_root: PathBuf::from("/tmp"),
+            is_subagent: false,
+            allow_user_questions: false,
+            sandbox_enabled: true,
+            default_tool_timeout: Duration::from_secs(5),
+            truncation: TruncationConfig::default(),
+            registry: Arc::new(registry),
+            sandbox: Arc::new(StubPipelineSandbox),
+            policy: Arc::new(RwLock::new(policy)),
+            policy_revision: Arc::new(rev_tx),
+            hooks: Arc::new(hooks),
+            approvals: ApprovalBroker::new(),
+            questions: UserQuestionBroker::new(),
+            event_tx,
+        };
+        (pipeline, event_rx)
+    }
+
+    #[tokio::test]
+    async fn leaked_progress_sender_does_not_hang_pipeline() {
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(LeakingProgressTool)).unwrap();
+        let (pipeline, _rx) = make_test_pipeline(reg, PolicyEngine::safe_defaults(), Vec::new());
+
+        let call = ToolCall {
+            id: ToolCallId::new("c_leak").unwrap(),
+            name: "leak_prog".to_owned(),
+            input: json!({}),
+        };
+        let (outcomes, err) = tokio::time::timeout(
+            Duration::from_secs(2),
+            pipeline.execute_batches(
+                TurnId::new(),
+                vec![call],
+                &MalformedInputMap::new(),
+                CancellationToken::new(),
+            ),
+        )
+        .await
+        .expect("pipeline must not hang when tool leaks ProgressSender");
+
+        assert!(err.is_none());
+        assert_eq!(outcomes.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn closed_event_channel_cancels_approval_instead_of_hanging() {
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(AskReadTool)).unwrap();
+        let mut policy = PolicyEngine::safe_defaults();
+        policy.prepend_policy(Arc::new(crate::policy::RulePolicy::new(vec![
+            crate::policy::PolicyRule {
+                id: "ask-all-read".to_owned(),
+                tool_pattern: Some("ask_read".to_owned()),
+                capability: None,
+                action: crate::policy::PolicyAction::Ask,
+                hard_deny: false,
+                reason: Some("confirm".to_owned()),
+            },
+        ])));
+
+        let (pipeline, event_rx) = make_test_pipeline(reg, policy, Vec::new());
+        drop(event_rx);
+
+        let call = ToolCall {
+            id: ToolCallId::new("c_closed").unwrap(),
+            name: "ask_read".to_owned(),
+            input: json!({}),
+        };
+        let (_outcomes, err) = tokio::time::timeout(
+            Duration::from_secs(2),
+            pipeline.execute_batches(
+                TurnId::new(),
+                vec![call],
+                &MalformedInputMap::new(),
+                CancellationToken::new(),
+            ),
+        )
+        .await
+        .expect("approval wait must not hang when event_rx is dropped");
+        assert!(matches!(err, Some(CoreError::Cancelled)));
+    }
+
+    #[tokio::test]
+    async fn tool_started_and_finished_are_paired_across_all_early_error_paths() {
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(AskReadTool)).unwrap();
+        let mut policy = PolicyEngine::safe_defaults();
+        policy.prepend_policy(Arc::new(crate::policy::RulePolicy::new(vec![
+            crate::policy::PolicyRule {
+                id: "deny-ask-read".to_owned(),
+                tool_pattern: Some("ask_read".to_owned()),
+                capability: None,
+                action: crate::policy::PolicyAction::Deny,
+                hard_deny: false,
+                reason: Some("denied".to_owned()),
+            },
+        ])));
+        let (pipeline, mut event_rx) =
+            make_test_pipeline(reg, policy, vec![Arc::new(BlockingHook)]);
+
+        let id_bad_json = ToolCallId::new("c1").unwrap();
+        let id_unknown = ToolCallId::new("c2").unwrap();
+        let id_hook = ToolCallId::new("c3").unwrap();
+        let id_policy = ToolCallId::new("c4").unwrap();
+        let mut malformed = MalformedInputMap::new();
+        malformed.insert(id_bad_json.clone(), "expected EOF".to_owned());
+
+        let calls = vec![
+            ToolCall {
+                id: id_bad_json.clone(),
+                name: "ask_read".to_owned(),
+                input: Value::String("{bad".to_owned()),
+            },
+            ToolCall {
+                id: id_unknown.clone(),
+                name: "no_such_tool".to_owned(),
+                input: json!({}),
+            },
+            ToolCall {
+                id: id_hook.clone(),
+                name: "ask_read".to_owned(),
+                input: json!({"block": true}),
+            },
+            ToolCall {
+                id: id_policy.clone(),
+                name: "ask_read".to_owned(),
+                input: json!({}),
+            },
+        ];
+
+        let (outcomes, err) = pipeline
+            .execute_batches(TurnId::new(), calls, &malformed, CancellationToken::new())
+            .await;
+        assert!(err.is_none());
+        assert_eq!(outcomes.len(), 4);
+        drop(pipeline);
+
+        let mut started = Vec::new();
+        let mut finished = Vec::new();
+        while let Some(evt) = event_rx.recv().await {
+            match evt {
+                AgentEvent::ToolStarted { call_id, .. } => started.push(call_id),
+                AgentEvent::ToolFinished { call_id, .. } => finished.push(call_id),
+                _ => {}
+            }
+        }
+        assert_eq!(started.len(), 4);
+        assert_eq!(finished.len(), 4);
+        for id in [id_bad_json, id_unknown, id_hook, id_policy] {
+            assert!(started.contains(&id), "missing ToolStarted for {id}");
+            assert!(finished.contains(&id), "missing ToolFinished for {id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn parallel_batch_approve_for_session_unblocks_sibling_waiting_asks() {
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(AskReadTool)).unwrap();
+        let mut policy = PolicyEngine::safe_defaults();
+        policy.prepend_policy(Arc::new(crate::policy::RulePolicy::new(vec![
+            crate::policy::PolicyRule {
+                id: "ask-all-read".to_owned(),
+                tool_pattern: Some("ask_read".to_owned()),
+                capability: None,
+                action: crate::policy::PolicyAction::Ask,
+                hard_deny: false,
+                reason: Some("confirm".to_owned()),
+            },
+        ])));
+
+        let (pipeline, mut event_rx) = make_test_pipeline(reg, policy, Vec::new());
+        let approvals = pipeline.approvals.clone();
+
+        let calls = vec![
+            ToolCall {
+                id: ToolCallId::new("p1").unwrap(),
+                name: "ask_read".to_owned(),
+                input: json!({"tag": "a"}),
+            },
+            ToolCall {
+                id: ToolCallId::new("p2").unwrap(),
+                name: "ask_read".to_owned(),
+                input: json!({"tag": "b"}),
+            },
+            ToolCall {
+                id: ToolCallId::new("p3").unwrap(),
+                name: "ask_read".to_owned(),
+                input: json!({"tag": "c"}),
+            },
+        ];
+
+        let exec_task = tokio::spawn(async move {
+            pipeline
+                .execute_batches(
+                    TurnId::new(),
+                    calls,
+                    &MalformedInputMap::new(),
+                    CancellationToken::new(),
+                )
+                .await
+        });
+
+        // 等待全部 3 个并行调用都挂起在 ApprovalRequested，然后只答复第 1 个 ApproveForSession
+        let mut first_id = None;
+        let mut ask_count = 0usize;
+        while ask_count < 3 {
+            let evt = tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let AgentEvent::ApprovalRequested { call_id, .. } = evt {
+                if first_id.is_none() {
+                    first_id = Some(call_id);
+                }
+                ask_count += 1;
+            }
+        }
+        assert!(
+            approvals
+                .resolve(&first_id.unwrap(), ApprovalDecision::ApproveForSession)
+                .await
+        );
+
+        let (outcomes, err) = tokio::time::timeout(Duration::from_secs(2), exec_task)
+            .await
+            .expect("sibling asks must unblock after ApproveForSession")
+            .unwrap();
+        assert!(err.is_none());
+        assert_eq!(outcomes.len(), 3);
+        let dump = format!("{outcomes:?}");
+        assert!(dump.contains("read:a"));
+        assert!(dump.contains("read:b"));
+        assert!(dump.contains("read:c"));
+    }
+
+    #[tokio::test]
+    async fn wait_for_approval_rechecks_policy_revision_before_emitting_prompt() {
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(AskReadTool)).unwrap();
+        let mut policy = PolicyEngine::safe_defaults();
+        policy.prepend_policy(Arc::new(crate::policy::RulePolicy::new(vec![
+            crate::policy::PolicyRule {
+                id: "ask-all-read".to_owned(),
+                tool_pattern: Some("ask_read".to_owned()),
+                capability: None,
+                action: crate::policy::PolicyAction::Ask,
+                hard_deny: false,
+                reason: Some("confirm".to_owned()),
+            },
+        ])));
+
+        let (pipeline, mut event_rx) = make_test_pipeline(reg, policy, Vec::new());
+        let spec = AskReadTool.spec();
+        let call_id = ToolCallId::new("c_pre_rev").unwrap();
+
+        // 模拟初次评估 Ask 之后、尚未发射 ApprovalRequested 之前，兄弟并行任务已授予会话放行
+        let mut rev_rx = pipeline.policy_revision.subscribe();
+        let _ = rev_rx.borrow_and_update();
+        pipeline
+            .policy
+            .write()
+            .await
+            .approve_for_session("ask_read");
+        pipeline
+            .policy_revision
+            .send_modify(|rev| *rev = rev.wrapping_add(1));
+
+        let (record, blocked) = pipeline
+            .wait_for_approval(
+                TurnId::new(),
+                &call_id,
+                &spec,
+                &json!({"tag": "fast"}),
+                "confirm".to_owned(),
+                &mut rev_rx,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(record.is_none());
+        assert!(blocked.is_none());
+        assert!(
+            event_rx.try_recv().is_err(),
+            "must not emit spurious ApprovalRequested when policy revision already approved"
+        );
     }
 }

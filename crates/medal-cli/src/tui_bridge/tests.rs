@@ -5,6 +5,7 @@ use medal_protocol::AgentEvent;
 use medal_provider::ModelCatalog;
 use medal_tui::TuiEvent;
 
+use super::actions::*;
 use super::session_ops::*;
 use super::slash::*;
 use super::*;
@@ -131,4 +132,73 @@ fn frame_pacer_throttles_streaming_deltas_and_allows_immediate_frames() {
     assert!(!is_streamable_agent_event(&AgentEvent::TurnStarted {
         turn_id: tid,
     }));
+}
+
+#[test]
+fn parse_editor_command_splits_flags_and_quoted_paths() {
+    assert_eq!(
+        parse_editor_command("code --wait"),
+        Some(("code".to_owned(), vec!["--wait".to_owned()]))
+    );
+    assert_eq!(
+        parse_editor_command("\"/Applications/Sublime Text.app/subl\" -w"),
+        Some((
+            "/Applications/Sublime Text.app/subl".to_owned(),
+            vec!["-w".to_owned()]
+        ))
+    );
+    assert_eq!(parse_editor_command("   "), None);
+}
+
+#[tokio::test]
+async fn clipboard_candidates_fallback_and_mouse_burst_classify() {
+    assert_eq!(
+        clipboard_candidates_for_env("linux", Some(""), Some(" "), false),
+        Vec::new()
+    );
+    let linux_all = clipboard_candidates_for_env("linux", Some("wayland-0"), Some(":0"), true);
+    assert_eq!(
+        linux_all.iter().map(|c| c.bin.as_str()).collect::<Vec<_>>(),
+        vec!["wl-copy", "xclip", "xsel", "clip.exe"]
+    );
+    assert_eq!(
+        encode_clipboard_payload("hi", &ClipboardEncoding::Utf16LeWithBom),
+        vec![0xFF, 0xFE, b'h', 0, b'i', 0]
+    );
+    assert!(!should_attempt_os_clipboard(None, None, Some("1.2.3.4")));
+    assert!(should_attempt_os_clipboard(None, Some(""), None));
+
+    assert_eq!(
+        classify_mouse_burst(&CrosstermEvent::Mouse(crossterm::event::MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 0,
+            row: 0,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        })),
+        MouseBurstKind::Moved
+    );
+    assert_eq!(
+        classify_mouse_burst(&CrosstermEvent::Mouse(crossterm::event::MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: 1,
+            row: 2,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        })),
+        MouseBurstKind::LeftDrag
+    );
+
+    let fallback = vec![
+        ClipboardCmd {
+            bin: "false".to_owned(),
+            args: Vec::new(),
+            encoding: ClipboardEncoding::Utf8,
+        },
+        ClipboardCmd {
+            bin: "cat".to_owned(),
+            args: Vec::new(),
+            encoding: ClipboardEncoding::Utf8,
+        },
+    ];
+    assert!(run_clipboard_candidates(&fallback, "copied").await);
+    assert!(!run_clipboard_candidates(&fallback[..1], "copied").await);
 }

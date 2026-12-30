@@ -17,7 +17,7 @@ pub struct StreamingToolCallState {
     pub call_id: String,
     /// 工具名称。
     pub tool_name: String,
-    /// 增量累积的原始 JSON 入参缓冲（受控上限 64KB，供 `Ctrl+O` 实时展开查看）。
+    /// 增量累积的原始 JSON 入参缓冲（受控上限 64KB）。
     pub args_buf: String,
     /// 已接收的累计参数字节数。
     pub args_bytes: usize,
@@ -128,7 +128,7 @@ pub struct ActiveToolState {
     pub started_ms: u64,
     /// 最新一条进度消息（向后兼容快速读取）。
     pub progress: Option<String>,
-    /// 实时进度多行环形缓冲（最多保留 200 行，供底部预览与 `Ctrl+O` 完整观测）。
+    /// 实时进度多行环形缓冲（最多保留 200 行）。
     pub progress_lines: VecDeque<String>,
     /// 本工具累计收到的进度行数。
     pub total_progress_lines: usize,

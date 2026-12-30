@@ -547,6 +547,7 @@ impl Tool for SpawnTool {
                     allowed_tools: Some(BTreeSet::from([
                         "read_only_probe".to_owned(),
                         "write_probe".to_owned(),
+                        "shell_probe".to_owned(),
                         "spawn_subagent".to_owned(),
                     ])),
                     max_steps: 4,

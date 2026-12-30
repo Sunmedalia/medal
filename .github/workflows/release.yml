@@ -23,80 +23,178 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
+      bwrap_version: ${{ steps.meta.outputs.bwrap_version }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          fetch-depth: 0
       - id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          TAG="${{ inputs.tag || github.ref_name }}"
-          VER="${TAG#v}"
-          CRATE_VER="$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)"
-          if [ -z "$TAG" ] || [ "$VER" = "$TAG" ]; then
-            echo "error: tag '$TAG' must start with 'v'" >&2
+          TAG="${INPUT_TAG:-${REF_NAME}}"
+          if ! printf '%s\n' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$'; then
+            echo "error: tag '$TAG' does not match semver tag pattern (vX.Y.Z)" >&2
             exit 1
           fi
+          if ! git rev-parse --verify "refs/tags/${TAG}" >/dev/null 2>&1; then
+            echo "error: git tag 'refs/tags/${TAG}' does not exist" >&2
+            exit 1
+          fi
+          VER="${TAG#v}"
+          CRATE_VER="$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)"
           if [ "$VER" != "$CRATE_VER" ]; then
             echo "error: tag version '$VER' does not match Cargo.toml version '$CRATE_VER'" >&2
             exit 1
           fi
+          BWRAP_VERSION="$(sh scripts/build-bwrap.sh --print-version)"
+          if ! printf '%s\n' "$BWRAP_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'; then
+            echo "error: invalid BWRAP_VERSION '$BWRAP_VERSION' from scripts/build-bwrap.sh" >&2
+            exit 1
+          fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "bwrap_version=$BWRAP_VERSION" >> "$GITHUB_OUTPUT"
       - run: |
           sh -n install.sh
           sh -n scripts/build-bwrap.sh
           shellcheck --shell=sh install.sh scripts/build-bwrap.sh
 
   build:
-    name: Build (x86_64-unknown-linux-gnu)
+    name: Build (${{ matrix.target }})
     needs: verify
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            glibc_version: "2.31"
+            runner: ubuntu-24.04
+            use_zigbuild: true
+          - target: aarch64-unknown-linux-gnu
+            glibc_version: "2.31"
+            runner: ubuntu-24.04-arm
+            use_zigbuild: true
+          - target: aarch64-apple-darwin
+            glibc_version: ""
+            runner: macos-15
+            use_zigbuild: false
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.verify.outputs.tag }}
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-unknown-linux-gnu
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --locked -p medal-cli --bin medal --target x86_64-unknown-linux-gnu
+        with:
+          shared-key: release-${{ matrix.target }}${{ matrix.glibc_version && format('-glibc-{0}', matrix.glibc_version) || '' }}
+      - name: Install Zig
+        if: matrix.use_zigbuild
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.1
+      - name: Install cargo-zigbuild
+        if: matrix.use_zigbuild
+        uses: taiki-e/install-action@cargo-zigbuild
+      - name: Build release binary (Linux, glibc <= ${{ matrix.glibc_version }})
+        if: matrix.use_zigbuild
+        env:
+          TARGET: ${{ matrix.target }}
+          GLIBC_VERSION: ${{ matrix.glibc_version }}
+        run: cargo zigbuild --release --locked -p medal-cli --bin medal --target "${TARGET}.${GLIBC_VERSION}"
+      - name: Build release binary (macOS)
+        if: ${{ !matrix.use_zigbuild }}
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo build --release --locked -p medal-cli --bin medal --target "${TARGET}"
       - name: Stage raw binary
         env:
           TAG: ${{ needs.verify.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+          USE_ZIGBUILD: ${{ matrix.use_zigbuild }}
+          GLIBC_VERSION: ${{ matrix.glibc_version }}
         run: |
           mkdir -p dist
-          cp target/x86_64-unknown-linux-gnu/release/medal "dist/medal-${TAG}-x86_64-unknown-linux-gnu"
-          chmod 755 "dist/medal-${TAG}-x86_64-unknown-linux-gnu"
+          cp "target/${TARGET}/release/medal" "dist/medal-${TAG}-${TARGET}"
+          chmod 755 "dist/medal-${TAG}-${TARGET}"
+          file "dist/medal-${TAG}-${TARGET}"
+          if [ "$USE_ZIGBUILD" = "true" ]; then
+            MAX_GLIBC="$(readelf --version-info "dist/medal-${TAG}-${TARGET}" | { grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' || true; } | sed 's/^GLIBC_//' | sort -V | tail -n 1)"
+            echo "Max required GLIBC version: ${MAX_GLIBC:-none}"
+            if [ -n "$MAX_GLIBC" ] && [ "$(printf '%s\n%s\n' "$GLIBC_VERSION" "$MAX_GLIBC" | sort -V | tail -n 1)" != "$GLIBC_VERSION" ]; then
+              echo "error: binary requires GLIBC_${MAX_GLIBC}, which exceeds maximum allowed GLIBC_${GLIBC_VERSION}" >&2
+              exit 1
+            fi
+          fi
+          "./dist/medal-${TAG}-${TARGET}" --version
       - uses: actions/upload-artifact@v4
         with:
-          name: medal-x86_64-unknown-linux-gnu
-          path: dist/medal-${{ needs.verify.outputs.tag }}-x86_64-unknown-linux-gnu
+          name: medal-${{ matrix.target }}
+          path: dist/medal-${{ needs.verify.outputs.tag }}-${{ matrix.target }}
           if-no-files-found: error
 
   build-bwrap:
-    name: Build static bwrap (x86_64-unknown-linux-musl)
+    name: Build static bwrap (${{ matrix.target }})
     needs: verify
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+            include_source: true
+          - arch: aarch64
+            target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+            include_source: false
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
-      - name: Build static bwrap and stage source tarball
+        with:
+          ref: refs/tags/${{ needs.verify.outputs.tag }}
+      - name: Build static bwrap
         env:
           TAG: ${{ needs.verify.outputs.tag }}
+          BWRAP_VERSION: ${{ needs.verify.outputs.bwrap_version }}
+          ARCH: ${{ matrix.arch }}
+          TARGET: ${{ matrix.target }}
+          INCLUDE_SOURCE: ${{ matrix.include_source }}
         run: |
           mkdir -p dist
-          docker run --rm \
+          set -- docker run --rm \
             -e "OUTPUT_UID=$(id -u)" \
             -e "OUTPUT_GID=$(id -g)" \
-            -v "${{ github.workspace }}:/work" \
+            -v "${GITHUB_WORKSPACE}:/work" \
             -w /work \
             alpine:3.21 \
             /bin/sh scripts/build-bwrap.sh \
               --in-container \
-              --output "dist/medal-bwrap-${TAG}-x86_64-unknown-linux-musl" \
-              --source-out "dist/bubblewrap-0.11.0.tar.xz"
-          file "dist/medal-bwrap-${TAG}-x86_64-unknown-linux-musl"
-          "./dist/medal-bwrap-${TAG}-x86_64-unknown-linux-musl" --version
+              --arch "${ARCH}" \
+              --version "${BWRAP_VERSION}" \
+              --output "dist/medal-bwrap-${TAG}-${TARGET}"
+          if [ "${INCLUDE_SOURCE}" = "true" ]; then
+            set -- "$@" --source-out "dist/bubblewrap-${BWRAP_VERSION}.tar.xz"
+          fi
+          "$@"
+          file "dist/medal-bwrap-${TAG}-${TARGET}"
+          "./dist/medal-bwrap-${TAG}-${TARGET}" --version
       - uses: actions/upload-artifact@v4
+        if: matrix.include_source
         with:
-          name: medal-bwrap-x86_64-unknown-linux-musl
+          name: medal-bwrap-${{ matrix.target }}
           path: |
-            dist/medal-bwrap-${{ needs.verify.outputs.tag }}-x86_64-unknown-linux-musl
-            dist/bubblewrap-0.11.0.tar.xz
+            dist/medal-bwrap-${{ needs.verify.outputs.tag }}-${{ matrix.target }}
+            dist/bubblewrap-${{ needs.verify.outputs.bwrap_version }}.tar.xz
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: ${{ !matrix.include_source }}
+        with:
+          name: medal-bwrap-${{ matrix.target }}
+          path: dist/medal-bwrap-${{ needs.verify.outputs.tag }}-${{ matrix.target }}
           if-no-files-found: error
 
   publish:
@@ -105,6 +203,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.verify.outputs.tag }}
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -112,25 +212,39 @@ jobs:
       - name: Generate checksums and release notes
         env:
           TAG: ${{ needs.verify.outputs.tag }}
+          BWRAP_VERSION: ${{ needs.verify.outputs.bwrap_version }}
         run: |
-          (cd dist && sha256sum medal-* bubblewrap-* > SHA256SUMS.txt)
-          cat <<'EOF' | sed "s|__TAG__|${TAG}|g" > release_notes.md
+          (
+            cd dist
+            LC_ALL=C sha256sum \
+              "medal-${TAG}-x86_64-unknown-linux-gnu" \
+              "medal-${TAG}-aarch64-unknown-linux-gnu" \
+              "medal-${TAG}-aarch64-apple-darwin" \
+              "medal-bwrap-${TAG}-x86_64-unknown-linux-musl" \
+              "medal-bwrap-${TAG}-aarch64-unknown-linux-musl" \
+              "bubblewrap-${BWRAP_VERSION}.tar.xz" \
+              > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+          cat <<'EOF' | sed "s|__TAG__|${TAG}|g; s|__BWRAP_VERSION__|${BWRAP_VERSION}|g" > release_notes.md
           ## medal __TAG__
 
-          ### 一键安装（Linux x64 & macOS ARM64）
+          ### 一键安装（Linux x86_64 / Linux ARM64 / macOS ARM64）
 
           ```sh
           curl -fsSL https://raw.githubusercontent.com/Sunmedalia/medal/main/install.sh | MEDAL_VERSION=__TAG__ sh
           ```
 
-          Linux x64 会自动安装零依赖静态沙箱 `medal-bwrap`（无需 `apt`）；macOS 直接使用系统内建 Seatbelt（`/usr/bin/sandbox-exec`），无需额外下载。
+          Linux（x86_64 & ARM64）会自动安装对应架构的零依赖静态沙箱 `medal-bwrap`（无需 `apt`）；macOS 直接使用系统内建 Seatbelt（`/usr/bin/sandbox-exec`），无需额外下载。
 
           ### 发布产物与校验
 
           - `medal-__TAG__-x86_64-unknown-linux-gnu` (Linux x86_64)
-          - `medal-bwrap-__TAG__-x86_64-unknown-linux-musl` (Linux x86_64 静态 Bubblewrap 沙箱，LGPL-2.0-or-later)
-          - `bubblewrap-0.11.0.tar.xz` (`medal-bwrap` 对应上游源码归档)
+          - `medal-__TAG__-aarch64-unknown-linux-gnu` (Linux ARM64)
           - `medal-__TAG__-aarch64-apple-darwin` (macOS Apple Silicon)
+          - `medal-bwrap-__TAG__-x86_64-unknown-linux-musl` (Linux x86_64 静态 Bubblewrap 沙箱，LGPL-2.0-or-later)
+          - `medal-bwrap-__TAG__-aarch64-unknown-linux-musl` (Linux ARM64 静态 Bubblewrap 沙箱，LGPL-2.0-or-later)
+          - `bubblewrap-__BWRAP_VERSION__.tar.xz` (`medal-bwrap` 对应上游源码归档)
           - `SHA256SUMS.txt`（`sha256sum -c SHA256SUMS.txt`）
 
           ### 核心特性摘要

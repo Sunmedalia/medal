@@ -22,8 +22,12 @@ pub struct CompletionSnapshot {
     pub commands: Vec<CommandMeta>,
     /// 所有命令名及别名（用于补全 `/cmd` 与 `/help <cmd>`）。
     pub all_names: Vec<String>,
-    /// 合并目录中的可用模型 ID 列表（用于 `/model <id>` 补全）。
+    /// 合并目录中的可用模型 ID 列表（无 `/` 补全时按冲突消除规则展示）。
     pub model_ids: Vec<String>,
+    /// 带 `<provider>/<model>` 全路径的可用模型列表（输入含 `/` 时使用）。
+    pub qualified_model_ids: Vec<String>,
+    /// 已注册或已登录的提供商 ID 列表（用于 `/logout <provider>` 等补全）。
+    pub provider_ids: Vec<String>,
     /// 当前工作区根目录（用于 `@path` 与文件参数补全）。
     pub workspace_root: PathBuf,
 }
@@ -38,9 +42,30 @@ impl CompletionSnapshot {
         Self {
             commands: registry.all_commands().into_iter().cloned().collect(),
             all_names: registry.all_names_and_aliases(),
+            qualified_model_ids: model_ids.clone(),
             model_ids,
+            provider_ids: vec![
+                "anthropic".to_owned(),
+                "openai".to_owned(),
+                "deepseek".to_owned(),
+                "openrouter".to_owned(),
+            ],
             workspace_root,
         }
+    }
+
+    /// 替换为动态收集到的提供商 ID 与全限定模型 ID 列表（包含自定义网关）。
+    #[must_use]
+    pub fn with_dynamic_metadata(
+        mut self,
+        provider_ids: Vec<String>,
+        qualified_model_ids: Vec<String>,
+    ) -> Self {
+        if !provider_ids.is_empty() {
+            self.provider_ids = provider_ids;
+        }
+        self.qualified_model_ids = qualified_model_ids;
+        self
     }
 }
 
@@ -243,10 +268,17 @@ fn complete_command_arg(snap: &CompletionSnapshot, cmd_raw: &str, arg_prefix: &s
             "dangerously-bypass-all",
         ],
         ArgCompleterKind::Effort => &["low", "medium", "high", "xhigh", "max", "off"],
-        ArgCompleterKind::PermissionsAction => &["list", "reset"],
+        ArgCompleterKind::PermissionsAction => &["list", "add", "remove", "reset"],
         ArgCompleterKind::MemoryAction => &["list", "reload"],
         ArgCompleterKind::ReviewFlag => &["--uncommitted", "--base", "--commit"],
-        ArgCompleterKind::ProviderId => &["anthropic", "openai", "deepseek", "openrouter"],
+        ArgCompleterKind::ProviderId => {
+            return snap
+                .provider_ids
+                .iter()
+                .filter(|p| p.to_ascii_lowercase().starts_with(&needle))
+                .map(simple_pair)
+                .collect();
+        }
         ArgCompleterKind::ModelsAction => &["list", "show", "sync"],
         ArgCompleterKind::ConfigAction => &["show", "path", "edit", "reload"],
         ArgCompleterKind::DoctorAction => &["report", "fix"],
@@ -264,15 +296,32 @@ fn complete_command_arg(snap: &CompletionSnapshot, cmd_raw: &str, arg_prefix: &s
                 .collect();
         }
         ArgCompleterKind::ModelId => {
-            return snap
-                .model_ids
+            let source = if needle.contains('/') {
+                &snap.qualified_model_ids
+            } else {
+                &snap.model_ids
+            };
+            let mut scored: Vec<(u8, &String)> = source
                 .iter()
-                .filter(|id| {
+                .filter_map(|id| {
                     let lower = id.to_ascii_lowercase();
-                    lower.starts_with(&needle) || lower.contains(&needle)
+                    if needle.is_empty() || lower.starts_with(&needle) {
+                        Some((0, id))
+                    } else if !needle.contains('/')
+                        && lower
+                            .split_once('/')
+                            .is_some_and(|(_, m)| m.starts_with(&needle))
+                    {
+                        Some((1, id))
+                    } else if lower.contains(&needle) {
+                        Some((2, id))
+                    } else {
+                        None
+                    }
                 })
-                .map(simple_pair)
                 .collect();
+            scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+            return scored.into_iter().map(|(_, id)| simple_pair(id)).collect();
         }
         ArgCompleterKind::PlanArg => {
             let mut choices: Vec<Pair> = ["off", "exit"]
@@ -410,5 +459,52 @@ mod tests {
         assert!(!is_multiline_incomplete("```rust\nfn a() {}\n```"));
         assert!(!is_multiline_incomplete("/compact\n"));
         assert_eq!(normalize_multiline_submission("a\\\nb"), "a\nb");
+    }
+
+    #[test]
+    fn helper_completes_qualified_provider_models_and_dynamic_providers() {
+        let dir = tempdir().unwrap();
+        let reg = SlashCommandRegistry::build(Vec::new());
+        let snap = CompletionSnapshot::build(
+            &reg,
+            vec![
+                "claude-sonnet-5-6".to_owned(),
+                "my-gw/qwen3-coder".to_owned(),
+                "my-gw/gpt-6.3-astra".to_owned(),
+            ],
+            dir.path().to_path_buf(),
+        )
+        .with_dynamic_metadata(
+            vec!["anthropic".to_owned(), "my-gw".to_owned()],
+            vec![
+                "anthropic/claude-sonnet-5-6".to_owned(),
+                "my-gw/gpt-6.3-astra".to_owned(),
+                "my-gw/qwen3-coder".to_owned(),
+            ],
+        );
+        let helper = MedalHelper::new(Arc::new(RwLock::new(snap)), false);
+        let history = DefaultHistory::new();
+        let ctx = Context::new(&history);
+
+        let (_, providers) = helper.complete("/logout my", 10, &ctx).unwrap();
+        assert_eq!(
+            providers
+                .iter()
+                .map(|p| p.replacement.as_str())
+                .collect::<Vec<_>>(),
+            vec!["my-gw"]
+        );
+
+        let (_, gw_models) = helper.complete("/model my-gw/", 13, &ctx).unwrap();
+        assert_eq!(
+            gw_models
+                .iter()
+                .map(|p| p.replacement.as_str())
+                .collect::<Vec<_>>(),
+            vec!["my-gw/gpt-6.3-astra", "my-gw/qwen3-coder"]
+        );
+
+        let (_, bare) = helper.complete("/model qwen", 11, &ctx).unwrap();
+        assert_eq!(bare[0].replacement, "my-gw/qwen3-coder");
     }
 }

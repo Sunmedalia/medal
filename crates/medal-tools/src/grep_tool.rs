@@ -1,10 +1,13 @@
-//! `grep` 工具：遵循 `.gitignore` 在工作区文件中执行正则/字面量代码检索，支持上下文行、多输出模式与单文件配额。
+//! `grep` 工具：基于并行目录遍历（`ignore::WalkBuilder::build_parallel`）与预编译 `globset` 在工作区文件中执行正则/字面量代码检索。
 
 use std::fmt::Write as _;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use ignore::WalkBuilder;
+use ignore::WalkState;
 use medal_core::{PathAccess, ToolContext, ToolError, ToolOutput, TypedTool};
 use medal_protocol::{CapabilityKind, ConcurrencySafety};
 use regex::{Regex, RegexBuilder};
@@ -12,15 +15,17 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::util::{
-    is_likely_binary, map_sandbox_err, match_include_filter, normalize_rel_path,
-    truncate_line_chars,
+    CompiledGlob, build_safe_walker, is_likely_binary, is_protected_credential_path,
+    map_sandbox_err, normalize_rel_path, truncate_line_chars,
 };
 
 const DEFAULT_MAX_MATCHES: usize = 100;
 const DEFAULT_MAX_MATCHES_PER_FILE_DIR: usize = 25;
 const MAX_CONTEXT_LINES: usize = 10;
 const MAX_SEARCHABLE_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const BINARY_SNIFF_BYTES: usize = 8 * 1024;
 const MAX_LINE_CHARS: usize = 2000;
+const MAX_WALKER_THREADS: usize = 8;
 
 /// Output presentation mode for `grep`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -38,15 +43,15 @@ pub enum GrepOutputMode {
 /// Strongly-typed arguments for `grep`.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GrepArgs {
-    /// Regular expression pattern (or literal string when `fixed_strings` is true).
+    /// Regular expression pattern (or literal string when `fixed_strings` is true). Must not be empty.
     pub pattern: String,
     /// Optional target directory or single file inside the workspace (default: ".").
     #[serde(default)]
     pub path: Option<String>,
-    /// Optional include glob filter (supports `{a,b}` braces, e.g. `"*.{rs,toml}"` or `"crates/**/*.rs"`).
+    /// Optional include glob filter relative to `path` (supports `{a,b}` braces, e.g. `"*.{rs,toml}"` or `"src/**/*.rs"`).
     #[serde(default)]
     pub include: Option<String>,
-    /// Optional exclude glob filter (supports `{a,b}` braces, e.g. `"*.lock"` or `"tests/**"`).
+    /// Optional exclude glob filter relative to `path` (supports `{a,b}` braces, e.g. `"*.lock"` or `"tests/**"`).
     #[serde(default)]
     pub exclude: Option<String>,
     /// Case-insensitive matching (default: false).
@@ -55,6 +60,12 @@ pub struct GrepArgs {
     /// Treat `pattern` as a literal fixed string instead of a regular expression (default: false).
     #[serde(default)]
     pub fixed_strings: Option<bool>,
+    /// Enable multiline matching so patterns (e.g. `\\n`, `\\s+`, `(?s)`) can match across line boundaries (default: false).
+    #[serde(default)]
+    pub multiline: Option<bool>,
+    /// Bypass `.gitignore` / `.ignore` rules while still skipping `.git` metadata (default: false).
+    #[serde(default)]
+    pub no_ignore: Option<bool>,
     /// Output format: `"content"` (default), `"files_with_matches"`, or `"count"`.
     #[serde(default)]
     pub output_mode: Option<GrepOutputMode>,
@@ -88,7 +99,7 @@ impl TypedTool for GrepTool {
     }
 
     fn description(&self) -> &'static str {
-        "Search workspace text files using a regular expression or fixed string (respects .gitignore). Supports context lines (-C/-A/-B), include/exclude globs, and content/files_with_matches/count output modes."
+        "Search workspace text files in parallel using a regular expression or fixed string (respects .gitignore by default). Supports multiline matching, no_ignore, context lines (-C/-A/-B), precompiled include/exclude globs, and content/files_with_matches/count output modes."
     }
 
     fn concurrency(&self) -> ConcurrencySafety {
@@ -104,6 +115,13 @@ impl TypedTool for GrepTool {
         ctx: ToolContext,
         args: Self::Args,
     ) -> Result<ToolOutput, ToolError> {
+        if args.pattern.is_empty() {
+            return Err(ToolError::InvalidInput {
+                message: "pattern must not be empty".to_owned(),
+            });
+        }
+
+        let multiline = args.multiline.unwrap_or(false);
         let raw_pattern = if args.fixed_strings.unwrap_or(false) {
             regex::escape(&args.pattern)
         } else {
@@ -111,10 +129,22 @@ impl TypedTool for GrepTool {
         };
         let regex = RegexBuilder::new(&raw_pattern)
             .case_insensitive(args.case_insensitive.unwrap_or(false))
+            .multi_line(multiline)
             .build()
             .map_err(|err| ToolError::InvalidInput {
                 message: format!("invalid regex pattern '{}': {err}", args.pattern),
             })?;
+
+        let include = args
+            .include
+            .as_deref()
+            .map(|f| CompiledGlob::compile_filter(f, "include"))
+            .transpose()?;
+        let exclude = args
+            .exclude
+            .as_deref()
+            .map(|f| CompiledGlob::compile_filter(f, "exclude"))
+            .transpose()?;
 
         let target_input = args.path.as_deref().unwrap_or(".");
         let safe_target = ctx
@@ -127,9 +157,11 @@ impl TypedTool for GrepTool {
         let base_ctx = args.context_lines.unwrap_or(0).min(MAX_CONTEXT_LINES);
         let limit = args.max_matches.unwrap_or(DEFAULT_MAX_MATCHES).max(1);
         let opts = SearchOptions {
-            include: args.include,
-            exclude: args.exclude,
+            include,
+            exclude,
             mode: args.output_mode.unwrap_or_default(),
+            multiline,
+            no_ignore: args.no_ignore.unwrap_or(false),
             before_ctx: args
                 .before_context
                 .unwrap_or(base_ctx)
@@ -182,20 +214,103 @@ impl TypedTool for GrepTool {
     }
 }
 
+#[derive(Clone)]
 struct SearchOptions {
-    include: Option<String>,
-    exclude: Option<String>,
+    include: Option<CompiledGlob>,
+    exclude: Option<CompiledGlob>,
     mode: GrepOutputMode,
+    multiline: bool,
+    no_ignore: bool,
     before_ctx: usize,
     after_ctx: usize,
     limit: usize,
     per_file_limit: Option<usize>,
 }
 
+impl SearchOptions {
+    fn keep_rel(&self, match_rel: &str) -> bool {
+        if let Some(inc) = &self.include
+            && !inc.is_match(match_rel)
+        {
+            return false;
+        }
+        if let Some(exc) = &self.exclude
+            && exc.is_match(match_rel)
+        {
+            return false;
+        }
+        true
+    }
+}
+
 struct SearchSummary {
     lines: Vec<String>,
     truncated: bool,
     skipped_oversized: usize,
+}
+
+struct FileSearchBatch {
+    path: PathBuf,
+    rel: String,
+    match_count: usize,
+    hit_truncated: bool,
+    lines: Vec<String>,
+}
+
+enum FileReadOutcome {
+    Text(String),
+    Oversized,
+    Skipped,
+}
+
+/// 流式嗅探前 8 KiB：若包含 NUL 字节或文件超 2 MiB 直接跳过，避免为二进制/大文件分配整文件内存。
+fn read_searchable_file(path: &Path) -> FileReadOutcome {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return FileReadOutcome::Skipped;
+    };
+    let Ok(meta) = file.metadata() else {
+        return FileReadOutcome::Skipped;
+    };
+    if !meta.is_file() {
+        return FileReadOutcome::Skipped;
+    }
+    if meta.len() > MAX_SEARCHABLE_FILE_BYTES {
+        return FileReadOutcome::Oversized;
+    }
+
+    let mut sniff = [0u8; BINARY_SNIFF_BYTES];
+    let mut sniff_len = 0usize;
+    while sniff_len < BINARY_SNIFF_BYTES {
+        match file.read(&mut sniff[sniff_len..]) {
+            Ok(0) => break,
+            Ok(n) => sniff_len += n,
+            Err(_) => return FileReadOutcome::Skipped,
+        }
+    }
+    if is_likely_binary(&sniff[..sniff_len]) {
+        return FileReadOutcome::Skipped;
+    }
+
+    let cap = usize::try_from(meta.len())
+        .unwrap_or(sniff_len)
+        .max(sniff_len)
+        .min(usize::try_from(MAX_SEARCHABLE_FILE_BYTES).unwrap_or(sniff_len));
+    let mut bytes = Vec::with_capacity(cap);
+    bytes.extend_from_slice(&sniff[..sniff_len]);
+
+    let remaining_limit = MAX_SEARCHABLE_FILE_BYTES.saturating_sub(sniff_len as u64);
+    let mut bounded = file.take(remaining_limit.saturating_add(1));
+    if bounded.read_to_end(&mut bytes).is_err() {
+        return FileReadOutcome::Skipped;
+    }
+    if (bytes.len() as u64) > MAX_SEARCHABLE_FILE_BYTES {
+        return FileReadOutcome::Oversized;
+    }
+
+    match String::from_utf8(bytes) {
+        Ok(s) => FileReadOutcome::Text(s),
+        Err(err) => FileReadOutcome::Text(String::from_utf8_lossy(err.as_bytes()).into_owned()),
+    }
 }
 
 fn search_path(
@@ -211,145 +326,318 @@ fn search_path(
         });
     }
 
-    let is_single_file = safe_target.is_file();
-    let files = collect_candidate_files(safe_target, workspace_root, opts, cancel)?;
-    let effective_per_file = if is_single_file {
+    if safe_target.is_file() {
+        return search_single_file_target(safe_target, workspace_root, regex, opts, cancel);
+    }
+
+    let effective_per_file = Some(
         opts.per_file_limit
-    } else {
-        Some(
-            opts.per_file_limit
-                .unwrap_or(DEFAULT_MAX_MATCHES_PER_FILE_DIR),
-        )
+            .unwrap_or(DEFAULT_MAX_MATCHES_PER_FILE_DIR),
+    );
+    let (collected, hit_limit, skipped_oversized) = walk_and_search_parallel(
+        safe_target,
+        workspace_root,
+        regex,
+        opts,
+        effective_per_file,
+        cancel,
+    )?;
+
+    Ok(assemble_parallel_batches(
+        collected,
+        hit_limit,
+        skipped_oversized,
+        regex,
+        opts,
+        effective_per_file,
+    ))
+}
+
+fn search_single_file_target(
+    safe_target: &Path,
+    workspace_root: &Path,
+    regex: &Regex,
+    opts: &SearchOptions,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<SearchSummary, ToolError> {
+    if cancel.is_cancelled() {
+        return Err(ToolError::Cancelled);
+    }
+    let rel = normalize_rel_path(safe_target, workspace_root);
+    if !opts.keep_rel(&rel) {
+        return Ok(SearchSummary {
+            lines: Vec::new(),
+            truncated: false,
+            skipped_oversized: 0,
+        });
+    }
+    let mut skipped_oversized = 0usize;
+    let Some(batch) = search_single_file(
+        safe_target,
+        &rel,
+        regex,
+        opts,
+        opts.limit,
+        opts.per_file_limit,
+        &mut skipped_oversized,
+    ) else {
+        return Ok(SearchSummary {
+            lines: Vec::new(),
+            truncated: false,
+            skipped_oversized,
+        });
     };
+    Ok(SearchSummary {
+        lines: batch.lines,
+        truncated: batch.hit_truncated,
+        skipped_oversized,
+    })
+}
+
+fn walk_and_search_parallel(
+    safe_target: &Path,
+    workspace_root: &Path,
+    regex: &Regex,
+    opts: &SearchOptions,
+    effective_per_file: Option<usize>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<(Vec<FileSearchBatch>, bool, usize), ToolError> {
+    let found_count = Arc::new(AtomicUsize::new(0));
+    let hit_limit = Arc::new(AtomicBool::new(false));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let skipped_oversized = Arc::new(AtomicUsize::new(0));
+    let batches: Arc<Mutex<Vec<FileSearchBatch>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let threads =
+        std::thread::available_parallelism().map_or(4, |n| n.get().min(MAX_WALKER_THREADS));
+    let walker = build_safe_walker(
+        safe_target,
+        workspace_root,
+        opts.no_ignore,
+        false,
+        None,
+        threads,
+    )
+    .build_parallel();
+    walker.run(|| {
+        let safe_target = safe_target.to_path_buf();
+        let workspace_root = workspace_root.to_path_buf();
+        let regex = regex.clone();
+        let opts = opts.clone();
+        let cancel = cancel.clone();
+        let found_count = Arc::clone(&found_count);
+        let hit_limit = Arc::clone(&hit_limit);
+        let cancelled = Arc::clone(&cancelled);
+        let skipped_oversized = Arc::clone(&skipped_oversized);
+        let batches = Arc::clone(&batches);
+
+        Box::new(move |entry_res| {
+            if cancel.is_cancelled() {
+                cancelled.store(true, Ordering::Relaxed);
+                return WalkState::Quit;
+            }
+            if found_count.load(Ordering::Relaxed) >= opts.limit {
+                hit_limit.store(true, Ordering::Relaxed);
+                return WalkState::Quit;
+            }
+            let Ok(entry) = entry_res else {
+                return WalkState::Continue;
+            };
+            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                return WalkState::Continue;
+            }
+            let path = entry.into_path();
+            let cred_rel = path
+                .strip_prefix(&workspace_root)
+                .or_else(|_| path.strip_prefix(&safe_target))
+                .unwrap_or(path.as_path());
+            if is_protected_credential_path(cred_rel) {
+                return WalkState::Continue;
+            }
+            // include/exclude 相对基准与 glob 对齐（相对搜索根 safe_target），输出路径相对 workspace_root
+            let match_rel = normalize_rel_path(&path, &safe_target);
+            if !opts.keep_rel(&match_rel) {
+                return WalkState::Continue;
+            }
+            let workspace_rel = normalize_rel_path(&path, &workspace_root);
+
+            let mut local_oversized = 0usize;
+            let batch = search_single_file(
+                &path,
+                &workspace_rel,
+                &regex,
+                &opts,
+                opts.limit,
+                effective_per_file,
+                &mut local_oversized,
+            );
+            if local_oversized > 0 {
+                skipped_oversized.fetch_add(local_oversized, Ordering::Relaxed);
+            }
+            if let Some(batch) = batch {
+                let added = batch.match_count;
+                if let Ok(mut guard) = batches.lock() {
+                    guard.push(batch);
+                }
+                let prev = found_count.fetch_add(added, Ordering::Relaxed);
+                if prev.saturating_add(added) >= opts.limit {
+                    hit_limit.store(true, Ordering::Relaxed);
+                    return WalkState::Quit;
+                }
+            }
+            WalkState::Continue
+        })
+    });
+
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(ToolError::Cancelled);
+    }
+
+    let collected = batches
+        .lock()
+        .map_or_else(|_| Vec::new(), |mut guard| std::mem::take(&mut *guard));
+    Ok((
+        collected,
+        hit_limit.load(Ordering::Relaxed),
+        skipped_oversized.load(Ordering::Relaxed),
+    ))
+}
+
+fn assemble_parallel_batches(
+    mut collected: Vec<FileSearchBatch>,
+    mut truncated: bool,
+    skipped_oversized: usize,
+    regex: &Regex,
+    opts: &SearchOptions,
+    effective_per_file: Option<usize>,
+) -> SearchSummary {
+    // 按相对路径稳定排序，保证并行检索结果与单线程一致且可复现
+    collected.sort_by(|a, b| a.rel.cmp(&b.rel));
 
     let mut out_lines = Vec::new();
     let mut total_count = 0usize;
-    let mut truncated = false;
-    let mut skipped_oversized = 0usize;
 
-    for (file_path, rel) in files {
-        if cancel.is_cancelled() {
-            return Err(ToolError::Cancelled);
+    for batch in collected {
+        if total_count >= opts.limit {
+            truncated = true;
+            break;
         }
-        if let Ok(meta) = std::fs::metadata(&file_path)
-            && meta.len() > MAX_SEARCHABLE_FILE_BYTES
-        {
-            skipped_oversized += 1;
-            continue;
+        let remaining = opts.limit.saturating_sub(total_count);
+        if batch.match_count <= remaining {
+            total_count += batch.match_count;
+            out_lines.extend(batch.lines);
+        } else {
+            // 仅在并行边界超出的单个文件上按剩余配额精准重裁，确保精确命中 max_matches
+            let mut dummy_oversized = 0usize;
+            if let Some(trimmed) = search_single_file(
+                &batch.path,
+                &batch.rel,
+                regex,
+                opts,
+                remaining,
+                effective_per_file,
+                &mut dummy_oversized,
+            ) {
+                out_lines.extend(trimmed.lines);
+            }
+            truncated = true;
+            break;
         }
-        let Ok(bytes) = std::fs::read(&file_path) else {
-            continue;
-        };
-        if is_likely_binary(&bytes) {
-            continue;
-        }
-        let text = String::from_utf8_lossy(&bytes);
+    }
 
-        match opts.mode {
-            GrepOutputMode::FilesWithMatches => {
-                if text.lines().any(|line| regex.is_match(line)) {
-                    out_lines.push(rel);
-                    total_count += 1;
-                    if total_count >= opts.limit {
-                        truncated = true;
-                        break;
-                    }
-                }
-            }
-            GrepOutputMode::Count => {
-                let count = text.lines().filter(|line| regex.is_match(line)).count();
-                if count > 0 {
-                    out_lines.push(format!("{rel}: {count}"));
-                    total_count += 1;
-                    if total_count >= opts.limit {
-                        truncated = true;
-                        break;
-                    }
-                }
-            }
-            GrepOutputMode::Content => {
-                let remaining = opts.limit.saturating_sub(total_count);
-                let (file_cap, capped_by_per_file) = match effective_per_file {
-                    Some(cap) if cap < remaining => (cap, true),
-                    _ => (remaining, false),
-                };
-                let matched_in_file = collect_content_matches(
-                    &rel,
+    SearchSummary {
+        lines: out_lines,
+        truncated,
+        skipped_oversized,
+    }
+}
+
+fn search_single_file(
+    file_path: &Path,
+    rel: &str,
+    regex: &Regex,
+    opts: &SearchOptions,
+    remaining: usize,
+    effective_per_file: Option<usize>,
+    skipped_oversized: &mut usize,
+) -> Option<FileSearchBatch> {
+    if remaining == 0 {
+        return None;
+    }
+    let text = match read_searchable_file(file_path) {
+        FileReadOutcome::Text(t) => t,
+        FileReadOutcome::Oversized => {
+            *skipped_oversized += 1;
+            return None;
+        }
+        FileReadOutcome::Skipped => return None,
+    };
+
+    match opts.mode {
+        GrepOutputMode::FilesWithMatches => {
+            let matched = if opts.multiline {
+                regex.is_match(&text)
+            } else {
+                text.lines().any(|line| regex.is_match(line))
+            };
+            matched.then(|| FileSearchBatch {
+                path: file_path.to_path_buf(),
+                rel: rel.to_owned(),
+                match_count: 1,
+                hit_truncated: false,
+                lines: vec![rel.to_owned()],
+            })
+        }
+        GrepOutputMode::Count => {
+            let count = if opts.multiline {
+                regex.find_iter(&text).count()
+            } else {
+                text.lines().filter(|line| regex.is_match(line)).count()
+            };
+            (count > 0).then(|| FileSearchBatch {
+                path: file_path.to_path_buf(),
+                rel: rel.to_owned(),
+                match_count: 1,
+                hit_truncated: false,
+                lines: vec![format!("{rel}: {count}")],
+            })
+        }
+        GrepOutputMode::Content => {
+            let (file_cap, capped_by_per_file) = match effective_per_file {
+                Some(cap) if cap < remaining => (cap, true),
+                _ => (remaining, false),
+            };
+            let mut lines = Vec::new();
+            let (matched_in_file, file_hit_truncated) = if opts.multiline {
+                collect_multiline_content_matches(
+                    rel,
                     &text,
                     regex,
                     opts,
                     file_cap,
                     capped_by_per_file,
-                    &mut out_lines,
-                );
-                total_count += matched_in_file;
-                if total_count >= opts.limit {
-                    truncated = true;
-                    break;
-                }
-            }
+                    &mut lines,
+                )
+            } else {
+                collect_content_matches(
+                    rel,
+                    &text,
+                    regex,
+                    opts,
+                    file_cap,
+                    capped_by_per_file,
+                    &mut lines,
+                )
+            };
+            (matched_in_file > 0).then(|| FileSearchBatch {
+                path: file_path.to_path_buf(),
+                rel: rel.to_owned(),
+                match_count: matched_in_file,
+                hit_truncated: !capped_by_per_file && file_hit_truncated,
+                lines,
+            })
         }
     }
-
-    Ok(SearchSummary {
-        lines: out_lines,
-        truncated,
-        skipped_oversized,
-    })
-}
-
-fn collect_candidate_files(
-    safe_target: &Path,
-    workspace_root: &Path,
-    opts: &SearchOptions,
-    cancel: &tokio_util::sync::CancellationToken,
-) -> Result<Vec<(PathBuf, String)>, ToolError> {
-    let mut files = Vec::new();
-    let keep = |rel: &str| -> bool {
-        if let Some(inc) = opts.include.as_deref()
-            && !match_include_filter(inc, rel)
-        {
-            return false;
-        }
-        if let Some(exc) = opts.exclude.as_deref()
-            && match_include_filter(exc, rel)
-        {
-            return false;
-        }
-        true
-    };
-
-    if safe_target.is_file() {
-        let rel = normalize_rel_path(safe_target, workspace_root);
-        if keep(&rel) {
-            files.push((safe_target.to_path_buf(), rel));
-        }
-        return Ok(files);
-    }
-
-    let walker = WalkBuilder::new(safe_target)
-        .hidden(false)
-        .git_ignore(true)
-        .git_global(false)
-        .require_git(false)
-        .filter_entry(|entry| entry.file_name() != ".git")
-        .build();
-
-    for entry in walker.flatten() {
-        if cancel.is_cancelled() {
-            return Err(ToolError::Cancelled);
-        }
-        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-            continue;
-        }
-        let path = entry.into_path();
-        let rel = normalize_rel_path(&path, workspace_root);
-        if keep(&rel) {
-            files.push((path, rel));
-        }
-    }
-    files.sort_by(|(_, a), (_, b)| a.cmp(b));
-    Ok(files)
 }
 
 fn collect_content_matches(
@@ -360,9 +648,9 @@ fn collect_content_matches(
     file_cap: usize,
     capped_by_per_file: bool,
     out: &mut Vec<String>,
-) -> usize {
+) -> (usize, bool) {
     if file_cap == 0 {
-        return 0;
+        return (0, false);
     }
     let lines: Vec<&str> = text.lines().collect();
     let mut match_indices = Vec::new();
@@ -378,19 +666,111 @@ fn collect_content_matches(
         }
     }
 
+    emit_matched_lines(
+        rel,
+        &lines,
+        &match_indices,
+        opts,
+        file_cap,
+        capped_by_per_file && file_hit_truncated,
+        out,
+    );
+    (match_indices.len(), file_hit_truncated)
+}
+
+fn collect_multiline_content_matches(
+    rel: &str,
+    text: &str,
+    regex: &Regex,
+    opts: &SearchOptions,
+    file_cap: usize,
+    capped_by_per_file: bool,
+    out: &mut Vec<String>,
+) -> (usize, bool) {
+    if file_cap == 0 || text.is_empty() {
+        return (0, false);
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() {
+        return (0, false);
+    }
+    let mut line_starts = Vec::with_capacity(lines.len());
+    line_starts.push(0usize);
+    for (idx, b) in text.bytes().enumerate() {
+        if b == b'\n' && idx + 1 < text.len() {
+            line_starts.push(idx + 1);
+        }
+    }
+
+    let mut match_indices = Vec::new();
+    let mut match_count = 0usize;
+    let mut file_hit_truncated = false;
+
+    for m in regex.find_iter(text) {
+        if match_count >= file_cap {
+            file_hit_truncated = true;
+            break;
+        }
+        match_count += 1;
+        let start_line = line_starts
+            .partition_point(|&off| off <= m.start())
+            .saturating_sub(1);
+        let end_byte = if m.end() > m.start() {
+            m.end() - 1
+        } else {
+            m.start()
+        };
+        let end_line = line_starts
+            .partition_point(|&off| off <= end_byte)
+            .saturating_sub(1)
+            .min(lines.len().saturating_sub(1));
+        for line_idx in start_line..=end_line {
+            if match_indices.last().copied() != Some(line_idx) {
+                match_indices.push(line_idx);
+            }
+        }
+    }
+
     if match_indices.is_empty() {
-        return 0;
+        return (0, false);
+    }
+    match_indices.sort_unstable();
+    match_indices.dedup();
+
+    emit_matched_lines(
+        rel,
+        &lines,
+        &match_indices,
+        opts,
+        file_cap,
+        capped_by_per_file && file_hit_truncated,
+        out,
+    );
+    (match_count, file_hit_truncated)
+}
+
+fn emit_matched_lines(
+    rel: &str,
+    lines: &[&str],
+    match_indices: &[usize],
+    opts: &SearchOptions,
+    file_cap: usize,
+    emit_per_file_note: bool,
+    out: &mut Vec<String>,
+) {
+    if match_indices.is_empty() {
+        return;
     }
 
     if opts.before_ctx == 0 && opts.after_ctx == 0 {
-        for &idx in &match_indices {
+        for &idx in match_indices {
             let trimmed = truncate_line_chars(lines[idx], MAX_LINE_CHARS);
             out.push(format!("{rel}:{}: {trimmed}", idx + 1));
         }
     } else {
         // 合并重叠的上下文窗口，避免重复输出同一行
         let mut ranges: Vec<(usize, usize)> = Vec::new();
-        for &idx in &match_indices {
+        for &idx in match_indices {
             let start = idx.saturating_sub(opts.before_ctx);
             let end = (idx + opts.after_ctx).min(lines.len().saturating_sub(1));
             if let Some(last) = ranges.last_mut()
@@ -419,11 +799,9 @@ fn collect_content_matches(
         }
     }
 
-    if file_hit_truncated && capped_by_per_file {
+    if emit_per_file_note {
         out.push(format!(
             "... ({rel}: more matches omitted beyond per-file cap {file_cap})"
         ));
     }
-
-    match_indices.len()
 }

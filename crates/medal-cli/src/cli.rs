@@ -321,6 +321,18 @@ pub enum CliCommand {
         #[command(subcommand)]
         action: Option<SandboxAction>,
     },
+    /// 检查并自动升级 `medal` 到指定或最新 GitHub Release（内置 SHA-256 校验与原子替换）。
+    Update {
+        /// 仅检查是否有新版本可用，不下载或替换当前二进制。
+        #[arg(long)]
+        check: bool,
+        /// 目标 Release 标签（默认 `latest`，例如 `v0.0.4`）。
+        #[arg(long, env = "MEDAL_VERSION", default_value = "latest")]
+        version: String,
+        /// GitHub 仓库（格式 `<owner>/<repo>`，默认 `Sunmedalia/medal`）。
+        #[arg(long, env = "MEDAL_REPO", default_value = "Sunmedalia/medal")]
+        repo: String,
+    },
 }
 
 /// `medal sandbox` 支持的子动作。
@@ -549,6 +561,27 @@ mod tests {
                     ..
                 })
             }) if version == "v0.0.3" && dir == PathBuf::from("/tmp/bin").as_path()
+        ));
+
+        let upd_check = Cli::try_parse_from(["medal", "update", "--check"]).unwrap();
+        assert!(!upd_check.will_use_tui());
+        assert!(matches!(
+            upd_check.command,
+            Some(CliCommand::Update {
+                check: true,
+                ref version,
+                ..
+            }) if version == "latest"
+        ));
+
+        let upd_ver = Cli::try_parse_from(["medal", "update", "--version", "v0.0.4"]).unwrap();
+        assert!(matches!(
+            upd_ver.command,
+            Some(CliCommand::Update {
+                check: false,
+                ref version,
+                ..
+            }) if version == "v0.0.4"
         ));
     }
 }

@@ -25,7 +25,7 @@ pub(super) struct StreamAccumulator {
     thinking_sig: Option<String>,
     redacted_thinking: bool,
     thinking_active: bool,
-    text_buf: String,
+    pub(super) text_buf: String,
     tool_order: Vec<ToolCallId>,
     pub(super) tool_map: BTreeMap<ToolCallId, PendingToolCall>,
     pub(super) usage: TokenUsage,
@@ -147,6 +147,30 @@ impl StreamAccumulator {
             }
             ModelStreamEvent::Done { .. } => {} // 由 consume_model_stream 处理
         }
+    }
+
+    pub(super) fn all_tool_calls_complete_and_valid(&self) -> bool {
+        !self.tool_map.is_empty()
+            && self.tool_map.values().all(|call| {
+                if !call.ended || call.name.trim().is_empty() {
+                    return false;
+                }
+                let trimmed = call.args_buf.trim();
+                trimmed.is_empty() || serde_json::from_str::<Value>(trimmed).is_ok()
+            })
+    }
+
+    pub(super) fn drop_incomplete_tool_calls(&mut self) -> usize {
+        let before = self.tool_map.len();
+        self.tool_map.retain(|_, call| {
+            if !call.ended || call.name.trim().is_empty() {
+                return false;
+            }
+            let trimmed = call.args_buf.trim();
+            trimmed.is_empty() || serde_json::from_str::<Value>(trimmed).is_ok()
+        });
+        self.tool_order.retain(|id| self.tool_map.contains_key(id));
+        before.saturating_sub(self.tool_map.len())
     }
 
     pub(super) fn finalize(mut self, stop_reason: StopReason) -> ModelStepOutcome {

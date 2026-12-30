@@ -333,6 +333,14 @@ impl ExecutionSandbox for DomainProxySandbox {
         self.inner.validate_path(path, access)
     }
 
+    fn open_file_read(&self, path: &Path) -> Result<(PathBuf, std::fs::File), SandboxError> {
+        self.inner.open_file_read(path)
+    }
+
+    fn write_file_atomic(&self, path: &Path, data: &[u8]) -> Result<PathBuf, SandboxError> {
+        self.inner.write_file_atomic(path, data)
+    }
+
     async fn exec(
         &self,
         spec: CommandSpec,

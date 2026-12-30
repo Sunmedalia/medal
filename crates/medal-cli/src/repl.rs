@@ -46,6 +46,7 @@ enum InteractiveChoice {
 enum ParsedApprovalReply {
     Choice(InteractiveChoice),
     RetrySessionUnavailable,
+    RetryAutoEditBlocked,
 }
 
 /// 统一抽象 [`HeadlessSink`] 与 [`TerminalRenderer`] 的事件消费端口，消除双份 Turn 驱动循环。
@@ -92,7 +93,7 @@ pub async fn drive_turn_with_sink<W: Write>(
     approval: ApprovalHandler,
     on_auto_edit: Option<&mut PolicyMode>,
 ) -> Result<StopReason, CliError> {
-    drive_turn_generic(handle, events, sink, approval, on_auto_edit).await
+    drive_turn_generic(handle, events, sink, approval, on_auto_edit, false).await
 }
 
 /// 在已装配的 [`TerminalRenderer`] 上驱动一轮交互/单次对话。
@@ -103,7 +104,7 @@ pub async fn drive_turn_rendered<W: Write>(
     approval: ApprovalHandler,
     on_auto_edit: Option<&mut PolicyMode>,
 ) -> Result<StopReason, CliError> {
-    drive_turn_generic(handle, events, renderer, approval, on_auto_edit).await
+    drive_turn_generic(handle, events, renderer, approval, on_auto_edit, false).await
 }
 
 async fn drive_turn_generic<O: TurnEventOutput>(
@@ -112,6 +113,7 @@ async fn drive_turn_generic<O: TurnEventOutput>(
     output: &mut O,
     approval: ApprovalHandler,
     mut on_auto_edit: Option<&mut PolicyMode>,
+    read_only: bool,
 ) -> Result<StopReason, CliError> {
     let mut cancel_sent = false;
 
@@ -139,9 +141,25 @@ async fn drive_turn_generic<O: TurnEventOutput>(
                         input,
                         ..
                     } => {
-                        match resolve_approval(approval, &tool_name, &input).await {
+                        match resolve_approval(approval, &tool_name, &input, read_only).await {
                             InteractiveChoice::Decision(decision) => {
                                 handle.approve_tool(call_id, decision).await?;
+                            }
+                            InteractiveChoice::SwitchToAutoEditAndApprove if read_only => {
+                                let _ = output.write_notice(
+                                    "cannot switch to auto-edit under --sandbox read-only",
+                                );
+                                handle
+                                    .approve_tool(
+                                        call_id,
+                                        ApprovalDecision::Deny {
+                                            reason: Some(
+                                                "auto-edit disabled by --sandbox read-only"
+                                                    .to_owned(),
+                                            ),
+                                        },
+                                    )
+                                    .await?;
                             }
                             InteractiveChoice::SwitchToAutoEditAndApprove => {
                                 handle.set_policy_mode(PolicyMode::AutoEdit).await?;
@@ -247,6 +265,17 @@ pub async fn run_repl(
     initial_prompt: Option<String>,
 ) -> Result<(), CliError> {
     let mut ctrl = SessionController::new(wired, cfg.clone(), global_cfg, project_cfg, catalog);
+    let result = run_repl_loop(&mut ctrl, cfg, initial_prompt).await;
+    // 无论正常退出、EOF 还是任意早期错误路径，都确保后台进程组与运行时优雅回收。
+    ctrl.wired.shutdown().await;
+    result
+}
+
+async fn run_repl_loop(
+    ctrl: &mut SessionController,
+    cfg: &ResolvedConfig,
+    initial_prompt: Option<String>,
+) -> Result<(), CliError> {
     let mut renderer = TerminalRenderer::new(
         io::stdout(),
         Theme::new(cfg.use_color),
@@ -261,16 +290,7 @@ pub async fn run_repl(
     if let Some(first_prompt) = initial_prompt
         && !first_prompt.trim().is_empty()
     {
-        submit_prompt_input(
-            &first_prompt,
-            None,
-            None,
-            None,
-            None,
-            &mut ctrl,
-            &mut renderer,
-        )
-        .await?;
+        submit_prompt_input(&first_prompt, None, None, None, None, ctrl, &mut renderer).await?;
     }
 
     let history_path = default_medal_home().join("history.txt");
@@ -288,40 +308,44 @@ pub async fn run_repl(
     }
     let mut editor = Some(ed);
 
-    loop {
-        let prompt_str = format!("medal({})> ", format_policy_mode(ctrl.policy_mode));
-        let Some(mut ed) = editor.take() else {
-            return Err(CliError::Config("readline editor unavailable".to_owned()));
-        };
+    let loop_res: Result<(), CliError> = async {
+        loop {
+            let prompt_str = format!("medal({})> ", format_policy_mode(ctrl.policy_mode));
+            let Some(mut ed) = editor.take() else {
+                return Err(CliError::Config("readline editor unavailable".to_owned()));
+            };
 
-        let (returned_ed, read_res) = tokio::task::spawn_blocking(move || {
-            let line = ed.readline(&prompt_str);
-            (ed, line)
-        })
-        .await
-        .map_err(|err| CliError::Config(format!("readline worker failed: {err}")))?;
-        editor = Some(returned_ed);
+            let (returned_ed, read_res) = tokio::task::spawn_blocking(move || {
+                let line = ed.readline(&prompt_str);
+                (ed, line)
+            })
+            .await
+            .map_err(|err| CliError::Config(format!("readline worker failed: {err}")))?;
+            editor = Some(returned_ed);
 
-        match read_res {
-            Ok(raw_line) => {
-                let normalized = normalize_multiline_submission(&raw_line);
-                if normalized.trim().is_empty() {
-                    continue;
+            match read_res {
+                Ok(raw_line) => {
+                    let normalized = normalize_multiline_submission(&raw_line);
+                    if normalized.trim().is_empty() {
+                        continue;
+                    }
+                    if let Some(ed) = editor.as_mut() {
+                        let _ = ed.add_history_entry(normalized.trim());
+                    }
+                    if handle_repl_line(&normalized, ctrl, &mut renderer).await? {
+                        break;
+                    }
                 }
-                if let Some(ed) = editor.as_mut() {
-                    let _ = ed.add_history_entry(normalized.trim());
+                Err(ReadlineError::Interrupted) => {
+                    renderer.write_notice("Ctrl-C at prompt (use /exit or Ctrl-D to quit)")?;
                 }
-                if handle_repl_line(&normalized, &mut ctrl, &mut renderer).await? {
-                    break;
-                }
+                Err(ReadlineError::Eof) => break,
+                Err(err) => return Err(CliError::Parse(err.to_string())),
             }
-            Err(ReadlineError::Interrupted) => {
-                renderer.write_notice("Ctrl-C at prompt (use /exit or Ctrl-D to quit)")?;
-            }
-            Err(ReadlineError::Eof) => break,
-            Err(err) => return Err(CliError::Parse(err.to_string())),
         }
+        Ok(())
     }
+    .await;
 
     if !cfg.ephemeral
         && let Some(ed) = editor.as_mut()
@@ -331,8 +355,7 @@ pub async fn run_repl(
             tracing::warn!(%err, "failed to save REPL history");
         }
     }
-    ctrl.wired.shutdown().await;
-    Ok(())
+    loop_res
 }
 
 async fn handle_repl_line(
@@ -455,12 +478,14 @@ async fn submit_prompt_input(
             ctrl.set_thinking_live(thinking, renderer).await?;
         }
         ctrl.wired.handle.prompt_blocks(content_blocks).await?;
-        drive_turn_rendered(
+        let read_only = ctrl.cfg.read_only;
+        drive_turn_generic(
             &ctrl.wired.handle,
             &mut ctrl.wired.events,
             renderer,
             ApprovalHandler::Interactive,
             Some(&mut ctrl.policy_mode),
+            read_only,
         )
         .await?;
         ctrl.cfg.policy_mode = ctrl.policy_mode;
@@ -493,6 +518,7 @@ async fn resolve_approval(
     handler: ApprovalHandler,
     tool_name: &str,
     input: &serde_json::Value,
+    read_only: bool,
 ) -> InteractiveChoice {
     match handler {
         ApprovalHandler::AutoApprove => InteractiveChoice::Decision(ApprovalDecision::ApproveOnce),
@@ -507,20 +533,28 @@ async fn resolve_approval(
             } else {
                 Some(ApprovalDecision::ApproveForSession)
             };
-            prompt_approval_stdin(session_decision).await
+            prompt_approval_stdin(session_decision, read_only).await
         }
     }
 }
 
-async fn prompt_approval_stdin(session_decision: Option<ApprovalDecision>) -> InteractiveChoice {
+async fn prompt_approval_stdin(
+    session_decision: Option<ApprovalDecision>,
+    read_only: bool,
+) -> InteractiveChoice {
     tokio::task::spawn_blocking(move || {
         let mut stderr = io::stderr();
+        let edit_part = if read_only { "" } else { " / [e] auto-edit" };
         let prompt = match &session_decision {
             Some(ApprovalDecision::ApprovePatternForSession { pattern }) => format!(
-                "  Approve tool? [y] once / [s] session ({pattern}) / [e] auto-edit / [N] deny (or 'n: reason'): "
+                "  Approve tool? [y] once / [s] session ({pattern}){edit_part} / [N] deny (or 'n: reason'): "
             ),
-            Some(_) => "  Approve tool? [y] once / [s] session / [e] auto-edit / [N] deny (or 'n: reason'): ".to_owned(),
-            None => "  Approve tool? [y] once / [e] auto-edit / [N] deny (or 'n: reason'; [s] unavailable for this shell command): ".to_owned(),
+            Some(_) => format!(
+                "  Approve tool? [y] once / [s] session{edit_part} / [N] deny (or 'n: reason'): "
+            ),
+            None => format!(
+                "  Approve tool? [y] once{edit_part} / [N] deny (or 'n: reason'; [s] unavailable for this shell command): "
+            ),
         };
 
         loop {
@@ -541,12 +575,19 @@ async fn prompt_approval_stdin(session_decision: Option<ApprovalDecision>) -> In
                 }
                 Ok(_) => {}
             }
-            match parse_approval_reply(&input, session_decision.as_ref()) {
+            match parse_approval_reply(&input, session_decision.as_ref(), read_only) {
                 ParsedApprovalReply::Choice(choice) => return choice,
                 ParsedApprovalReply::RetrySessionUnavailable => {
                     let _ = writeln!(
                         stderr,
-                        "  [s] session approval is unavailable for this shell command (compound, network, or unrestricted program); enter [y] once, [e] auto-edit, or [N] deny."
+                        "  [s] session approval is unavailable for this shell command (compound, network, or unrestricted program); enter [y] once{} or [N] deny.",
+                        if read_only { "" } else { ", [e] auto-edit," }
+                    );
+                }
+                ParsedApprovalReply::RetryAutoEditBlocked => {
+                    let _ = writeln!(
+                        stderr,
+                        "  warning: cannot switch to auto-edit under --sandbox read-only; enter [y] once or [N] deny."
                     );
                 }
             }
@@ -563,6 +604,7 @@ async fn prompt_approval_stdin(session_decision: Option<ApprovalDecision>) -> In
 fn parse_approval_reply(
     raw: &str,
     session_decision: Option<&ApprovalDecision>,
+    read_only: bool,
 ) -> ParsedApprovalReply {
     let trimmed = raw.trim();
     let lower = trimmed.to_ascii_lowercase();
@@ -577,7 +619,11 @@ fn parse_approval_reply(
             None => ParsedApprovalReply::RetrySessionUnavailable,
         },
         "e" | "edit" | "auto-edit" => {
-            ParsedApprovalReply::Choice(InteractiveChoice::SwitchToAutoEditAndApprove)
+            if read_only {
+                ParsedApprovalReply::RetryAutoEditBlocked
+            } else {
+                ParsedApprovalReply::Choice(InteractiveChoice::SwitchToAutoEditAndApprove)
+            }
         }
         _ => {
             let reason = trimmed
@@ -754,17 +800,37 @@ mod tests {
             pattern: "pytest *".to_owned(),
         };
         assert_eq!(
-            parse_approval_reply("s\n", Some(&scoped)),
+            parse_approval_reply("s\n", Some(&scoped), false),
             ParsedApprovalReply::Choice(InteractiveChoice::Decision(scoped))
         );
         // 禁用会话放行时，`s` 绝不静默批准，而是要求用户重新确认 y/n
         assert_eq!(
-            parse_approval_reply("s\n", None),
+            parse_approval_reply("s\n", None, false),
             ParsedApprovalReply::RetrySessionUnavailable
         );
         assert_eq!(
-            parse_approval_reply("y\n", None),
+            parse_approval_reply("y\n", None, false),
             ParsedApprovalReply::Choice(InteractiveChoice::Decision(ApprovalDecision::ApproveOnce))
+        );
+    }
+
+    #[test]
+    fn parse_approval_reply_blocks_auto_edit_when_read_only() {
+        assert_eq!(
+            parse_approval_reply("e\n", None, false),
+            ParsedApprovalReply::Choice(InteractiveChoice::SwitchToAutoEditAndApprove)
+        );
+        assert_eq!(
+            parse_approval_reply("e\n", None, true),
+            ParsedApprovalReply::RetryAutoEditBlocked
+        );
+        assert_eq!(
+            parse_approval_reply("auto-edit\n", None, true),
+            ParsedApprovalReply::RetryAutoEditBlocked
+        );
+        assert_eq!(
+            parse_approval_reply("edit\n", None, true),
+            ParsedApprovalReply::RetryAutoEditBlocked
         );
     }
 }

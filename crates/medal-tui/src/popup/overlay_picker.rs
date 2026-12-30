@@ -7,8 +7,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 
 use crate::chrome::{render_box_bottom_hints, render_box_top};
+use crate::composer::SingleLineInput;
 use crate::theme::ThemePalette;
-use crate::wrap::{display_width, truncate_str_to_width};
+use crate::wrap::{display_width, truncate_line_to_width, truncate_str_to_width};
 
 use super::fuzzy::{fuzzy_score, highlight_matched_str};
 use super::{MAX_POPUP_ROWS, ModelOption, SessionOption};
@@ -20,6 +21,8 @@ pub struct PickerState<T> {
     pub title: String,
     /// 实时过滤输入框文本。
     pub filter: String,
+    /// 过滤框光标字节偏移。
+    pub(crate) filter_cursor: usize,
     /// 原始候选项。
     pub items: Vec<T>,
     /// 过滤后的 `(原索引, 命中位置)` 列表。
@@ -39,6 +42,7 @@ impl<T> PickerState<T> {
         Self {
             title: title.into(),
             filter: String::new(),
+            filter_cursor: 0,
             items,
             filtered,
             selected: 0,
@@ -121,12 +125,30 @@ pub struct ModelPickerState {
 }
 
 impl ModelPickerState {
-    /// 构造模型选择器状态。
+    /// 构造模型选择器状态（默认仅展示已完成登录或已配置可用凭据的模型）。
     pub fn new(models: Vec<ModelOption>) -> Self {
-        Self {
+        let mut st = Self {
             picker: PickerState::new("Switch Model", models, false),
-            ready_only: false,
+            ready_only: true,
             discovered: None,
+        };
+        st.refilter();
+        st
+    }
+
+    /// 是否存在任意已完成登录或可用凭据配置的模型。
+    pub fn has_any_ready(&self) -> bool {
+        self.picker.items.iter().any(|m| m.auth_ready)
+    }
+
+    /// 高亮当前正在使用的 `(provider_id, model_id)`。
+    pub fn select_active(&mut self, provider_id: &str, model_id: &str) {
+        if let Some(pos) = self.picker.filtered.iter().position(|(index, _)| {
+            let m = &self.picker.items[*index];
+            m.provider_id == provider_id && m.model_id == model_id
+        }) {
+            self.picker.selected = pos;
+            self.picker.sync_scroll();
         }
     }
 
@@ -142,6 +164,7 @@ impl ModelPickerState {
             })
         {
             self.picker.selected = pos;
+            self.picker.sync_scroll();
         }
     }
 
@@ -171,6 +194,8 @@ pub struct SessionPickerState {
     pub workspace_path: String,
     /// 内联重命名草稿 `(session_id, draft_title)`。
     pub renaming: Option<(SessionId, String)>,
+    /// 内联重命名光标字节偏移。
+    pub(crate) renaming_cursor: usize,
     /// 等待删除二次确认的目标会话 ID。
     pub confirm_delete: Option<SessionId>,
     /// 底部提示消息。
@@ -184,6 +209,7 @@ impl SessionPickerState {
             picker: PickerState::new("Resume & Manage Sessions", sessions, false),
             workspace_path,
             renaming: None,
+            renaming_cursor: 0,
             confirm_delete: None,
             status_msg: None,
         };
@@ -257,6 +283,19 @@ impl QuickSelectOverlayState {
         }
     }
 
+    /// 处理鼠标滚轮上下滚动选中项。
+    pub fn handle_mouse_scroll(&mut self, up: bool) -> bool {
+        if self.items.is_empty() {
+            return false;
+        }
+        if up {
+            self.selected = self.selected.checked_sub(1).unwrap_or(self.items.len() - 1);
+        } else {
+            self.selected = (self.selected + 1) % self.items.len();
+        }
+        true
+    }
+
     /// 渲染快速选择器浮窗。
     pub fn render(&self, area: Rect, buf: &mut Buffer, theme: &ThemePalette) -> Option<(u16, u16)> {
         if area.width < 18 || area.height < 4 {
@@ -296,6 +335,11 @@ impl QuickSelectOverlayState {
                 continue;
             };
             let is_sel = idx == self.selected;
+            let row_rect = Rect::new(area.x, y, area.width, 1);
+            if self.command_name == "effort" {
+                render_effort_quick_select_row(item, is_sel, inner_w, row_rect, buf, theme);
+                continue;
+            }
             let row_st = if is_sel {
                 theme.selection
             } else {
@@ -323,7 +367,7 @@ impl QuickSelectOverlayState {
                 Span::styled(desc, desc_st),
                 Span::styled("  ", theme.border_focus),
             ])
-            .render(Rect::new(area.x, y, area.width, 1), buf);
+            .render(row_rect, buf);
         }
         render_box_bottom_hints(
             area,
@@ -334,6 +378,76 @@ impl QuickSelectOverlayState {
         );
         None
     }
+}
+
+fn render_effort_quick_select_row(
+    item: &QuickSelectItem,
+    is_sel: bool,
+    inner_w: usize,
+    row_rect: Rect,
+    buf: &mut Buffer,
+    theme: &ThemePalette,
+) {
+    let level = crate::status_bar::effort_level_from_str(&item.value);
+    let (_icon, meter_style, label_style) = theme.effort_badge(level);
+    let row_st = if is_sel {
+        theme.selection
+    } else {
+        theme.normal
+    };
+    let mark = if item.is_active { "✓ " } else { "  " };
+    let mark_st = if item.is_active && !is_sel {
+        theme.success
+    } else {
+        row_st
+    };
+    let m_st = if is_sel { theme.selection } else { meter_style };
+    let track_st = if is_sel {
+        theme.selection
+    } else {
+        theme.gauge_track
+    };
+    let lbl_st = if is_sel { theme.selection } else { label_style };
+
+    let mut left_spans = vec![Span::styled(mark, mark_st)];
+    if level > 0 {
+        left_spans.push(Span::styled("●".repeat(level), m_st));
+    }
+    if level < 5 {
+        left_spans.push(Span::styled("○".repeat(5 - level), track_st));
+    }
+    left_spans.push(Span::styled(format!(" {}", item.label), lbl_st));
+
+    let left_budget = (inner_w / 2).max(12);
+    let left_line = truncate_line_to_width(
+        &Line::from(left_spans),
+        u16::try_from(left_budget).unwrap_or(u16::MAX),
+    );
+    let left_w: usize = left_line
+        .spans
+        .iter()
+        .map(|s| display_width(s.content.as_ref()))
+        .sum();
+    let desc = truncate_str_to_width(&item.description, inner_w.saturating_sub(left_w + 2));
+    let pad = inner_w
+        .saturating_sub(left_w)
+        .saturating_sub(display_width(&desc));
+    let desc_st = if is_sel {
+        theme.selection
+    } else if item.locked {
+        theme.warn
+    } else {
+        theme.dim
+    };
+
+    let mut spans = vec![Span::styled("  ", theme.border_focus)];
+    spans.extend(left_line.spans);
+    if pad > 0 {
+        spans.push(Span::styled(" ".repeat(pad), row_st));
+    }
+    spans.push(Span::styled(desc, desc_st));
+    spans.push(Span::styled("  ", theme.border_focus));
+    Line::from(spans).render(row_rect, buf);
 }
 
 pub(super) fn picker_height(row_count: usize, max_height: u16) -> u16 {
@@ -348,8 +462,29 @@ pub fn render_picker_box<T>(
     area: Rect,
     buf: &mut Buffer,
     theme: &ThemePalette,
+    format_row: impl FnMut(&T) -> (String, String, bool),
+    footer_hint: &str,
+) -> Option<(u16, u16)> {
+    render_picker_box_with_empty(
+        picker,
+        area,
+        buf,
+        theme,
+        format_row,
+        footer_hint,
+        "(no matching items)",
+    )
+}
+
+/// 同 [`render_picker_box`]，允许自定义空状态引导文本。
+pub fn render_picker_box_with_empty<T>(
+    picker: &PickerState<T>,
+    area: Rect,
+    buf: &mut Buffer,
+    theme: &ThemePalette,
     mut format_row: impl FnMut(&T) -> (String, String, bool),
     footer_hint: &str,
+    empty_message: &str,
 ) -> Option<(u16, u16)> {
     if area.width < 16 || area.height < 4 {
         return None;
@@ -369,7 +504,7 @@ pub fn render_picker_box<T>(
     }
 
     if picker.filtered.is_empty() {
-        let msg = truncate_str_to_width("(no matching items)", inner_w);
+        let msg = truncate_str_to_width(empty_message, inner_w);
         let pad = inner_w.saturating_sub(display_width(&msg));
         Line::from(vec![
             Span::styled("  ", theme.border_focus),
@@ -475,10 +610,12 @@ fn render_picker_chrome<T>(
     ])
     .render(Rect::new(area.x, bottom_y, area.width, 1), buf);
 
+    let cursor_col = SingleLineInput::cursor_col(&picker.filter, picker.filter_cursor)
+        .min(display_width(&filter_text));
     let cx = area
         .x
         .saturating_add(2 + u16::try_from(filter_prefix.len()).unwrap_or(0))
-        .saturating_add(u16::try_from(display_width(&filter_text)).unwrap_or(0));
+        .saturating_add(u16::try_from(cursor_col).unwrap_or(0));
     (cx, filter_y)
 }
 

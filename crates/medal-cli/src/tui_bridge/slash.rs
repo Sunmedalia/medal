@@ -191,7 +191,7 @@ async fn handle_doctor_slash(trimmed: &str, ctx: &mut BridgeCtx) {
         );
         return;
     }
-    tui_ops::open_doctor_overlay(ctx);
+    tui_ops::open_doctor_overlay(ctx).await;
     if trimmed.eq_ignore_ascii_case("fix") {
         tui_ops::handle_doctor_repair_all(ctx).await;
     }
@@ -484,7 +484,7 @@ fn is_read_only_busy_safe_slash(canon: &str, trimmed: &str) -> bool {
         "config" => {
             sub.is_empty() || sub.eq_ignore_ascii_case("show") || sub.eq_ignore_ascii_case("path")
         }
-        "permissions" | "memory" => sub.is_empty() || sub.eq_ignore_ascii_case("list"),
+        "permissions" | "memory" | "bg" => sub.is_empty() || sub.eq_ignore_ascii_case("list"),
         "models" => !sub.eq_ignore_ascii_case("sync"),
         _ => false,
     }
@@ -607,14 +607,15 @@ async fn sync_state_after_slash_continue(
                 TuiEvent::ModelCatalogUpdated(collect_model_options_with_auth(&ctx.ctrl)),
                 width,
             );
+        } else if matches!(name, "bg" | "jobs") {
+            let _ = super::sync_background_jobs_status(ctx).await;
         }
         if !(ctx.state.is_busy() || ctx.state.compacting)
             && let Ok(snap) = ctx.ctrl.wired.handle.snapshot().await
         {
-            ctx.state.apply_tui_event(
-                TuiEvent::SessionUpdated(build_session_info(&ctx.ctrl, &snap)),
-                width,
-            );
+            let info = build_session_info(&ctx.ctrl, &snap).await;
+            ctx.state
+                .apply_tui_event(TuiEvent::SessionUpdated(info), width);
         }
         if !sink_actions.is_empty() && Box::pin(dispatch_actions(sink_actions, ctx)).await? {
             return Ok(true);

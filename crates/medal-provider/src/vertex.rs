@@ -17,8 +17,8 @@ use crate::anthropic::{
 use crate::credentials::{CredentialProvider, GoogleAdcCredential, ResolvedCredential};
 use crate::gemini::{GeminiSseParser, build_request_body as build_gemini_body};
 use crate::http::{
-    DEFAULT_SSE_IDLE_TIMEOUT, build_http_client_for_url, classify_http_error, drive_sse_stream,
-    drive_sse_stream_with_options, map_reqwest_error,
+    DEFAULT_SSE_IDLE_TIMEOUT, MAX_ERROR_BODY_BYTES, build_http_client_for_url, classify_http_error,
+    drive_sse_stream, drive_sse_stream_with_options, map_reqwest_error, read_bounded_text_lossy,
 };
 
 /// Vertex AI 模型发布商协议族。
@@ -176,6 +176,7 @@ impl ModelProvider for VertexProvider {
             }
             VertexPublisher::Anthropic => {
                 let mut ant_cfg = AnthropicConfig::new("");
+                "vertex-2023-10-16".clone_into(&mut ant_cfg.api_version);
                 ant_cfg.capabilities = self.config.capabilities.clone();
                 let mut val = build_anthropic_body(&request, &ant_cfg);
                 if let Value::Object(map) = &mut val {
@@ -194,12 +195,12 @@ impl ModelProvider for VertexProvider {
             .json(&body)
             .send()
             .await
-            .map_err(|err| map_reqwest_error(&err))?;
+            .map_err(map_reqwest_error)?;
 
         let status = response.status();
         if !status.is_success() {
             let headers = response.headers().clone();
-            let err_body = response.text().await.unwrap_or_default();
+            let err_body = read_bounded_text_lossy(response, MAX_ERROR_BODY_BYTES).await;
             return Err(classify_http_error(status, &headers, &err_body));
         }
 

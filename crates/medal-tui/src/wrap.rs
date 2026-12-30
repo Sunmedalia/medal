@@ -1,14 +1,38 @@
-//! 基于 `unicode-width` 的带样式折行与截断引擎（兼容 CJK 双宽字符、Emoji 与悬挂缩进）。
+//! 基于 `unicode-segmentation` 与 `unicode-width` 的字素聚类、词边界折行与截断引擎
+//! （兼容 CJK 双宽字符、Emoji/ZWJ 组合序列、悬挂缩进与软折行元数据）。
 
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use unicode_width::UnicodeWidthChar;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-/// 计算文本在终端中的显示列宽（制表符按 4 列计算）。
+/// 单条视觉行的软折行与左侧装饰槽元数据。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct VisualLineMeta {
+    /// 紧随其后的下一条视觉行是否由宽度自动软折产生（复制时应还原连接）。
+    pub soft_wrap_next: bool,
+    /// 行首属于装饰性槽位（如代码块行号或思考边框）的前缀 Span 数量。
+    pub gutter_spans: usize,
+    /// 行首装饰槽占用列宽。
+    pub gutter_width: usize,
+}
+
+/// 返回单个扩展字素簇在终端中的显示宽度（制表符按 4 列计算）。
+pub fn grapheme_display_width(grapheme: &str) -> usize {
+    if grapheme == "\t" {
+        4
+    } else if grapheme == "\n" || grapheme == "\r\n" || grapheme == "\r" {
+        0
+    } else {
+        UnicodeWidthStr::width(grapheme)
+    }
+}
+
+/// 计算文本在终端中的显示列宽（按扩展字素簇统计，制表符按 4 列计算）。
 pub fn display_width(text: &str) -> usize {
     let mut width = 0usize;
-    for ch in text.chars() {
-        width = width.saturating_add(char_display_width(ch));
+    for grapheme in text.graphemes(true) {
+        width = width.saturating_add(grapheme_display_width(grapheme));
     }
     width
 }
@@ -22,6 +46,281 @@ pub fn char_display_width(ch: char) -> usize {
     }
 }
 
+fn is_cjk_breakable(grapheme: &str) -> bool {
+    grapheme.chars().next().is_some_and(|ch| {
+        matches!(
+            ch as u32,
+            0x1100..=0x11FF
+                | 0x2E80..=0x2EFF
+                | 0x2F00..=0x2FDF
+                | 0x3000..=0x30FF
+                | 0x3130..=0x318F
+                | 0x3400..=0x4DBF
+                | 0x4E00..=0x9FFF
+                | 0xAC00..=0xD7AF
+                | 0xF900..=0xFAFF
+                | 0xFE30..=0xFE4F
+                | 0xFF00..=0xFFEF
+                | 0x20000..=0x2FA1F
+        )
+    })
+}
+
+#[derive(Clone)]
+struct StyledGrapheme<'a> {
+    text: &'a str,
+    width: usize,
+    style: Style,
+}
+
+enum WrapToken<'a> {
+    Newline,
+    Space(StyledGrapheme<'a>),
+    Word(Vec<StyledGrapheme<'a>>, usize),
+}
+
+fn tokenize_styled_line<'a>(line: &'a Line<'static>) -> Vec<WrapToken<'a>> {
+    let mut tokens = Vec::new();
+    let mut cur_word: Vec<StyledGrapheme<'a>> = Vec::new();
+    let mut cur_word_w = 0usize;
+
+    let flush_word = |tokens: &mut Vec<WrapToken<'a>>,
+                      word: &mut Vec<StyledGrapheme<'a>>,
+                      word_w: &mut usize| {
+        if !word.is_empty() {
+            tokens.push(WrapToken::Word(std::mem::take(word), *word_w));
+            *word_w = 0;
+        }
+    };
+
+    for span in &line.spans {
+        let style = line.style.patch(span.style);
+        for g in span.content.graphemes(true) {
+            if g == "\n" || g == "\r\n" {
+                flush_word(&mut tokens, &mut cur_word, &mut cur_word_w);
+                tokens.push(WrapToken::Newline);
+                continue;
+            }
+            let is_ws = g == "\t" || g.chars().all(char::is_whitespace);
+            let width = grapheme_display_width(g);
+            let is_cjk = is_cjk_breakable(g);
+            let sg = StyledGrapheme {
+                text: g,
+                width,
+                style,
+            };
+            if is_ws {
+                flush_word(&mut tokens, &mut cur_word, &mut cur_word_w);
+                tokens.push(WrapToken::Space(sg));
+            } else if is_cjk {
+                flush_word(&mut tokens, &mut cur_word, &mut cur_word_w);
+                tokens.push(WrapToken::Word(vec![sg], width));
+            } else {
+                cur_word_w = cur_word_w.saturating_add(width);
+                cur_word.push(sg);
+            }
+        }
+    }
+    flush_word(&mut tokens, &mut cur_word, &mut cur_word_w);
+    tokens
+}
+
+struct RowBuilder {
+    result: Vec<(Line<'static>, VisualLineMeta)>,
+    cur_spans: Vec<Span<'static>>,
+    cur_text: String,
+    cur_style: Style,
+    cur_width: usize,
+    cur_gutter: (usize, usize),
+    decorative_prefix: bool,
+    has_content_on_row: bool,
+    max_cols: usize,
+    cont_prefix: Option<Span<'static>>,
+    cont_prefix_width: usize,
+}
+
+impl RowBuilder {
+    fn new(
+        max_cols: usize,
+        first_prefix: Option<Span<'static>>,
+        cont_prefix: Option<&Span<'static>>,
+        decorative_prefix: bool,
+    ) -> Self {
+        let mut cur_spans = Vec::new();
+        let mut cur_width = 0usize;
+        let mut cur_gutter = (0usize, 0usize);
+        if let Some(prefix) = first_prefix {
+            cur_width = display_width(prefix.content.as_ref());
+            if decorative_prefix {
+                cur_gutter = (1, cur_width);
+            }
+            cur_spans.push(prefix);
+        }
+        let cont_prefix_width = cont_prefix.map_or(0, |s| display_width(s.content.as_ref()));
+        Self {
+            result: Vec::new(),
+            cur_spans,
+            cur_text: String::new(),
+            cur_style: Style::default(),
+            cur_width,
+            cur_gutter,
+            decorative_prefix,
+            has_content_on_row: false,
+            max_cols,
+            cont_prefix: cont_prefix.cloned(),
+            cont_prefix_width,
+        }
+    }
+
+    fn flush_segment(&mut self) {
+        if !self.cur_text.is_empty() {
+            self.cur_spans.push(Span::styled(
+                std::mem::take(&mut self.cur_text),
+                self.cur_style,
+            ));
+        }
+    }
+
+    fn newline(&mut self, force_cont_prefix: bool, soft_wrap: bool) {
+        self.flush_segment();
+        self.result.push((
+            Line::from(std::mem::take(&mut self.cur_spans)),
+            VisualLineMeta {
+                soft_wrap_next: soft_wrap,
+                gutter_spans: self.cur_gutter.0,
+                gutter_width: self.cur_gutter.1,
+            },
+        ));
+        self.cur_width = 0;
+        self.cur_gutter = (0, 0);
+        self.has_content_on_row = false;
+        if let Some(ref prefix) = self.cont_prefix
+            && (force_cont_prefix || self.cont_prefix_width < self.max_cols)
+        {
+            self.cur_width = self.cont_prefix_width;
+            if self.decorative_prefix {
+                self.cur_gutter = (1, self.cont_prefix_width);
+            }
+            self.cur_spans.push(prefix.clone());
+        }
+    }
+
+    fn push_grapheme(&mut self, sg: &StyledGrapheme<'_>) {
+        if sg.style != self.cur_style {
+            self.flush_segment();
+            self.cur_style = sg.style;
+        }
+        if sg.text == "\t" {
+            self.cur_text.push_str("    ");
+        } else {
+            self.cur_text.push_str(sg.text);
+        }
+        self.cur_width = self.cur_width.saturating_add(sg.width);
+        self.has_content_on_row = true;
+    }
+
+    fn finish(mut self) -> Vec<(Line<'static>, VisualLineMeta)> {
+        self.flush_segment();
+        if !self.cur_spans.is_empty() || self.result.is_empty() {
+            self.result.push((
+                Line::from(self.cur_spans),
+                VisualLineMeta {
+                    soft_wrap_next: false,
+                    gutter_spans: self.cur_gutter.0,
+                    gutter_width: self.cur_gutter.1,
+                },
+            ));
+        }
+        self.result
+    }
+}
+
+/// 将单条带样式 [`Line`] 按 `max_width` 进行词边界与字素簇安全折行，并输出软折行与装饰槽元数据。
+pub(crate) fn wrap_line_with_meta(
+    line: &Line<'static>,
+    max_width: u16,
+    first_prefix: Option<Span<'static>>,
+    cont_prefix: Option<&Span<'static>>,
+    decorative_prefix: bool,
+) -> Vec<(Line<'static>, VisualLineMeta)> {
+    let max_cols = usize::from(max_width.max(1));
+    let mut b = RowBuilder::new(max_cols, first_prefix, cont_prefix, decorative_prefix);
+    let tokens = tokenize_styled_line(line);
+
+    let cont_budget = if b.cont_prefix.is_some() && b.cont_prefix_width < max_cols {
+        max_cols.saturating_sub(b.cont_prefix_width)
+    } else {
+        max_cols
+    };
+
+    for token in tokens {
+        match token {
+            WrapToken::Newline => {
+                b.newline(true, false);
+            }
+            WrapToken::Space(sg) => {
+                if b.cur_width > 0 && b.cur_width.saturating_add(sg.width) > max_cols {
+                    // 正常列宽下空白触发软换行时不把空格孤立带到下一行行首；
+                    // 极窄宽度（max_cols == 1）下保留空白以保证逐格折行一致。
+                    if max_cols == 1 {
+                        b.newline(false, true);
+                        b.push_grapheme(&sg);
+                    } else {
+                        b.newline(false, true);
+                    }
+                } else {
+                    b.push_grapheme(&sg);
+                }
+            }
+            WrapToken::Word(graphemes, word_w) => {
+                // 若整词放在当前行会超宽，且当前行已有正文，并且整词在新行能够完整放下，则优先在词边界换行
+                if b.has_content_on_row
+                    && b.cur_width.saturating_add(word_w) > max_cols
+                    && word_w <= cont_budget
+                {
+                    b.newline(false, true);
+                }
+
+                for sg in &graphemes {
+                    if b.cur_width > 0 && b.cur_width.saturating_add(sg.width) > max_cols {
+                        b.newline(false, true);
+                    }
+                    b.push_grapheme(sg);
+                }
+            }
+        }
+    }
+
+    b.finish()
+}
+
+/// 若已渲染视觉行宽度超出 `max_width`，将其再折行并保留原有的装饰槽和软折尾标记。
+pub(crate) fn rewrap_visual_line_with_meta(
+    line: Line<'static>,
+    meta: VisualLineMeta,
+    max_width: u16,
+) -> Vec<(Line<'static>, VisualLineMeta)> {
+    let total_w: usize = line
+        .spans
+        .iter()
+        .map(|s| display_width(s.content.as_ref()))
+        .sum();
+    if total_w <= usize::from(max_width.max(1)) {
+        return vec![(line, meta)];
+    }
+    let mut wrapped = if meta.gutter_spans == 1 && !line.spans.is_empty() {
+        let first_prefix = line.spans[0].clone();
+        let body = Line::from(line.spans[1..].to_vec()).style(line.style);
+        wrap_line_with_meta(&body, max_width, Some(first_prefix), None, true)
+    } else {
+        wrap_line_with_meta(&line, max_width, None, None, false)
+    };
+    if let Some((_, last_meta)) = wrapped.last_mut() {
+        last_meta.soft_wrap_next = meta.soft_wrap_next;
+    }
+    wrapped
+}
+
 /// 将单条带样式 [`Line`] 按 `max_width` 折行，支持首行前缀与续行悬挂缩进。
 pub fn wrap_line(
     line: &Line<'static>,
@@ -29,77 +328,10 @@ pub fn wrap_line(
     first_prefix: Option<Span<'static>>,
     cont_prefix: Option<&Span<'static>>,
 ) -> Vec<Line<'static>> {
-    let max_cols = usize::from(max_width.max(1));
-    let mut result: Vec<Line<'static>> = Vec::new();
-    let mut cur_spans: Vec<Span<'static>> = Vec::new();
-    let mut cur_width = 0usize;
-
-    if let Some(prefix) = first_prefix {
-        cur_width = cur_width.saturating_add(display_width(prefix.content.as_ref()));
-        cur_spans.push(prefix);
-    }
-
-    let mut cur_text = String::new();
-    let mut cur_style = Style::default();
-
-    let flush_segment = |spans: &mut Vec<Span<'static>>, text: &mut String, style: Style| {
-        if !text.is_empty() {
-            spans.push(Span::styled(std::mem::take(text), style));
-        }
-    };
-
-    let cont_prefix_width = cont_prefix.map_or(0, |s| display_width(s.content.as_ref()));
-
-    for span in &line.spans {
-        let span_style = line.style.patch(span.style);
-        if span_style != cur_style {
-            flush_segment(&mut cur_spans, &mut cur_text, cur_style);
-            cur_style = span_style;
-        }
-
-        for ch in span.content.chars() {
-            if ch == '\n' {
-                flush_segment(&mut cur_spans, &mut cur_text, cur_style);
-                result.push(Line::from(std::mem::take(&mut cur_spans)));
-                cur_width = 0;
-                if let Some(prefix) = cont_prefix {
-                    cur_width = cont_prefix_width;
-                    cur_spans.push(prefix.clone());
-                }
-                continue;
-            }
-
-            let expanded = if ch == '\t' { "    " } else { "" };
-            let ch_w = char_display_width(ch);
-
-            // 若当前行已有内容且加上本字符会超宽，先换到下一行
-            if cur_width > 0 && cur_width.saturating_add(ch_w) > max_cols {
-                flush_segment(&mut cur_spans, &mut cur_text, cur_style);
-                result.push(Line::from(std::mem::take(&mut cur_spans)));
-                cur_width = 0;
-                if let Some(prefix) = cont_prefix {
-                    // 仅当续行前缀本身留得出字符空间时才附加，防止极窄终端死循环
-                    if cont_prefix_width < max_cols {
-                        cur_width = cont_prefix_width;
-                        cur_spans.push(prefix.clone());
-                    }
-                }
-            }
-
-            if expanded.is_empty() {
-                cur_text.push(ch);
-            } else {
-                cur_text.push_str(expanded);
-            }
-            cur_width = cur_width.saturating_add(ch_w);
-        }
-    }
-
-    flush_segment(&mut cur_spans, &mut cur_text, cur_style);
-    if !cur_spans.is_empty() || result.is_empty() {
-        result.push(Line::from(cur_spans));
-    }
-    result
+    wrap_line_with_meta(line, max_width, first_prefix, cont_prefix, false)
+        .into_iter()
+        .map(|(l, _)| l)
+        .collect()
 }
 
 /// 将多条带样式 [`Line`] 整体按 `max_width` 折行。
@@ -142,7 +374,7 @@ pub fn compact_model_display(model_id: &str, max_width: usize) -> String {
     compact_model_display_with_threshold(model_id, max_width, max_width)
 }
 
-/// 将单行文本按显示列宽安全截断并在超出时附带省略号。
+/// 将单行文本按显示列宽在字素边界安全截断并在超出时附带省略号。
 pub fn truncate_str_to_width(text: &str, max_width: usize) -> String {
     if display_width(text) <= max_width {
         if text.contains('\t') {
@@ -160,15 +392,15 @@ pub fn truncate_str_to_width(text: &str, max_width: usize) -> String {
     let budget = max_width.saturating_sub(1);
     let mut out = String::new();
     let mut width = 0usize;
-    for ch in text.chars() {
-        let w = char_display_width(ch);
+    for g in text.graphemes(true) {
+        let w = grapheme_display_width(g);
         if width.saturating_add(w) > budget {
             break;
         }
-        if ch == '\t' {
+        if g == "\t" {
             out.push_str("    ");
         } else {
-            out.push(ch);
+            out.push_str(g);
         }
         width = width.saturating_add(w);
     }
@@ -176,7 +408,7 @@ pub fn truncate_str_to_width(text: &str, max_width: usize) -> String {
     out
 }
 
-/// 将带样式的 [`Line`] 截断到指定宽度（超出时保留省略号）。
+/// 将带样式的 [`Line`] 在字素边界截断到指定宽度（超出时保留省略号）。
 pub fn truncate_line_to_width(line: &Line<'static>, max_width: u16) -> Line<'static> {
     let max_cols = usize::from(max_width);
     if max_cols == 0 {
@@ -209,18 +441,18 @@ pub fn truncate_line_to_width(line: &Line<'static>, max_width: u16) -> Line<'sta
         let style = line.style.patch(span.style);
         last_style = style;
         let mut piece = String::new();
-        for ch in span.content.chars() {
-            let w = char_display_width(ch);
+        for g in span.content.graphemes(true) {
+            let w = grapheme_display_width(g);
             if used.saturating_add(w) > budget {
                 if !piece.is_empty() {
                     spans.push(Span::styled(piece, style));
                 }
                 break 'outer;
             }
-            if ch == '\t' {
+            if g == "\t" {
                 piece.push_str("    ");
             } else {
-                piece.push(ch);
+                piece.push_str(g);
             }
             used = used.saturating_add(w);
         }
@@ -245,6 +477,35 @@ mod tests {
             let row_text: String = row.spans.iter().map(|s| s.content.as_ref()).collect();
             assert!(display_width(&row_text) <= 6, "overflow row: {row_text:?}");
         }
+    }
+
+    #[test]
+    fn wraps_english_words_on_word_boundaries_and_preserves_graphemes() {
+        let line = Line::from("alpha beta gamma");
+        let wrapped = wrap_line(&line, 11, None, None);
+        let rows: Vec<String> = wrapped
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert_eq!(rows.len(), 2, "rows: {rows:?}");
+        assert!(rows[0].trim_end() == "alpha beta", "row0: {:?}", rows[0]);
+        assert_eq!(rows[1], "gamma");
+
+        // ZWJ emoji cluster must never be split mid-cluster when truncating or wrapping
+        let family = "👨‍👩‍👧‍👦";
+        let txt = format!("hi {family} end");
+        let trunc = truncate_str_to_width(&txt, 5);
+        assert!(trunc.ends_with('…'));
+        assert!(!trunc.contains('\u{200d}'));
+
+        let combining = "cafe\u{0301} next";
+        let w = wrap_line(&Line::from(combining), 5, None, None);
+        let w_rows: Vec<String> = w
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert_eq!(w_rows[0].trim_end(), "cafe\u{0301}");
+        assert_eq!(w_rows[1], "next");
     }
 
     #[test]
@@ -292,5 +553,28 @@ mod tests {
             compact_model_display_with_threshold("claude-sonnet-4-5-20250929-thinking", 28, 60),
             "claude-sonnet-4-5-20250929-thinking"
         );
+    }
+
+    #[test]
+    fn handles_zwj_emoji_and_variation_selectors_by_grapheme() {
+        let family = "👨‍👩‍👧";
+        assert_eq!(display_width(family), UnicodeWidthStr::width(family));
+        assert_eq!(grapheme_display_width(family), display_width(family));
+
+        let line = Line::from(format!("{family}abc"));
+        let wrapped = wrap_line_with_meta(&line, 3, None, None, false);
+        assert!(wrapped.len() >= 2);
+        let first_text: String = wrapped[0]
+            .0
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(first_text, format!("{family}a"));
+        assert!(wrapped[0].1.soft_wrap_next);
+        assert!(!wrapped[1].1.soft_wrap_next);
+
+        let trunc = truncate_str_to_width(&format!("{family}abcd"), 3);
+        assert_eq!(trunc, format!("{family}…"));
     }
 }

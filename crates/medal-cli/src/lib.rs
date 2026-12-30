@@ -17,10 +17,13 @@ pub mod prompt;
 pub mod render;
 pub mod repl;
 pub mod sandbox_install;
+pub mod trust;
 pub mod tui_bridge;
 pub mod tui_ops;
+pub mod update;
 pub mod wiring;
 
+use std::ffi::OsStr;
 use std::io::{self, IsTerminal, Read};
 
 use medal_core::{SessionState, SessionStore};
@@ -42,9 +45,10 @@ use crate::commands::builtin::{
 };
 use crate::commands::discover_custom_commands;
 use crate::config::{
-    default_global_config_path, load_toml_file, load_toml_file_lenient, resolve_config_with_auth,
+    default_global_config_path, load_project_config_with_trust, load_toml_file,
+    load_toml_file_lenient, resolve_config_with_auth,
 };
-use crate::doctor::{StartupIssue, collect_diagnostics, format_diagnostics_report};
+use crate::doctor::{StartupIssue, collect_diagnostics_async, format_diagnostics_report};
 use crate::error::CliError;
 use crate::input::expand_at_mentions;
 use crate::output::{HeadlessSink, write_last_message_file};
@@ -56,11 +60,30 @@ use crate::wiring::{
     resolve_session_id_prefix, spawn_wired_session_with_options,
 };
 
+/// 按 <https://no-color.org/> 规范计算是否启用终端 ANSI 配色：空字符串 `NO_COLOR=""` 不禁用配色。
+pub fn should_use_color(
+    no_color_flag: bool,
+    no_color_env: Option<&OsStr>,
+    stdout_is_tty: bool,
+) -> bool {
+    !no_color_flag && no_color_env.is_none_or(OsStr::is_empty) && stdout_is_tty
+}
+
+/// 判断本次运行是否应注册需要交互式标准输入的工具（如 `ask_user`）。
+/// 非 TTY 管道输入运行 `medal`（即便未传 `-p`）也必须禁用 `ask_user`，防止抢占管道 stdin。
+pub const fn should_enable_interactive_tools(print_mode: bool, stdin_is_tty: bool) -> bool {
+    !print_mode && stdin_is_tty
+}
+
 /// CLI 应用统一主入口，供二进制 `main.rs` 与集成测试调用。
 #[allow(clippy::too_many_lines)]
 pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
-    let use_color =
-        !cli.no_color && std::env::var_os("NO_COLOR").is_none() && io::stdout().is_terminal();
+    let no_color_env = std::env::var_os("NO_COLOR");
+    let use_color = should_use_color(
+        cli.no_color,
+        no_color_env.as_deref(),
+        io::stdout().is_terminal(),
+    );
 
     if cli.ephemeral
         && (cli.resume.is_some()
@@ -74,14 +97,19 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
     let lenient = will_launch_tui(&cli)
         || matches!(
             cli.command,
-            Some(CliCommand::Doctor | CliCommand::Sandbox { .. })
+            Some(CliCommand::Doctor | CliCommand::Sandbox { .. } | CliCommand::Update { .. })
         );
+    let explicit_cli_trust_project_config = cli.trust_project_config;
     let LoadedConfigLayers {
         global_cfg,
         project_cfg,
+        project_trusted,
         auth_store,
         startup_issues,
     } = load_config_layers_with_issues(&cli, lenient)?;
+    if project_trusted && cli.config.is_none() {
+        cli.trust_project_config = true;
+    }
     let session_dir = config::resolve_session_dir(&cli, global_cfg.as_ref(), project_cfg.as_ref());
 
     let resume_id = resolve_initial_resume_id(&cli, &session_dir).await?;
@@ -110,6 +138,7 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
         use_color,
     )
     .await?;
+    resolved.explicit_cli_trust_project_config = explicit_cli_trust_project_config;
 
     match cli.command.take() {
         Some(CliCommand::Models { action }) => {
@@ -137,24 +166,33 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
         Some(CliCommand::Doctor) => {
             let custom_cmds =
                 discover_custom_commands(&resolved.medal_home, &resolved.workspace_root);
-            let checks = collect_diagnostics(
-                &resolved,
-                &default_auth_path(&resolved.medal_home),
-                &default_global_config_path(),
+            let checks = collect_diagnostics_async(
+                resolved.clone(),
+                default_auth_path(&resolved.medal_home),
+                default_global_config_path(),
                 custom_cmds.len(),
-                &startup_issues,
-            );
+                startup_issues,
+            )
+            .await;
             println!("{}", format_diagnostics_report(&checks));
             Ok(())
         }
         Some(CliCommand::Sandbox { action }) => {
             handle_sandbox_command(action.unwrap_or(SandboxAction::Status), &resolved).await
         }
+        Some(CliCommand::Update {
+            check,
+            version,
+            repo,
+        }) => handle_update_command(check, version, repo).await,
         Some(CliCommand::Run {
             prompt,
             auto_approve,
         }) => {
             let expanded = expand_at_mentions(&prompt.join(" "), &resolved.workspace_root);
+            for warn in &expanded.warnings {
+                eprintln!("warning: {warn}");
+            }
             let blocks = expanded.into_content_blocks();
             let fork_id = resolve_initial_fork(&resolved, resume_id, cli.fork.as_deref()).await?;
             let wiring_opts = make_wiring_options(
@@ -232,13 +270,19 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
             instructions,
         }) => {
             resolved.policy_mode = PolicyMode::Plan;
-            let review_prompt = prepare_review_prompt(
-                &resolved.workspace_root,
-                uncommitted,
-                base.as_deref(),
-                commit.as_deref(),
-                &instructions.join(" "),
-            )?;
+            let ws = resolved.workspace_root.clone();
+            let extra_joined = instructions.join(" ");
+            let review_prompt = tokio::task::spawn_blocking(move || {
+                prepare_review_prompt(
+                    &ws,
+                    uncommitted,
+                    base.as_deref(),
+                    commit.as_deref(),
+                    &extra_joined,
+                )
+            })
+            .await
+            .map_err(|err| CliError::Config(format!("review task failed: {err}")))??;
             let fork_id = resolve_initial_fork(&resolved, resume_id, cli.fork.as_deref()).await?;
             let wiring_opts = make_wiring_options(
                 false,
@@ -264,7 +308,7 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
             all,
             initial_prompt,
         }) => {
-            handle_resume_subcommand(
+            Box::pin(handle_resume_subcommand(
                 &cli,
                 &resolved,
                 global_cfg.as_ref(),
@@ -275,7 +319,7 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
                 last,
                 all,
                 initial_prompt,
-            )
+            ))
             .await
         }
         None => {
@@ -304,8 +348,10 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
                 let fork_id =
                     resolve_initial_fork(&resolved, resume_id, cli.fork.as_deref()).await?;
                 let initial = (!cli.prompt.is_empty()).then(|| cli.prompt.join(" "));
+                let interactive_tools =
+                    should_enable_interactive_tools(cli.print, io::stdin().is_terminal());
                 let wiring_opts = make_wiring_options(
-                    true,
+                    interactive_tools,
                     &catalog,
                     &auth_store,
                     global_cfg.as_ref(),
@@ -343,7 +389,15 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
                         &wiring_opts,
                     )
                     .await?;
-                    run_repl(&resolved, global_cfg, project_cfg, catalog, wired, initial).await
+                    Box::pin(run_repl(
+                        &resolved,
+                        global_cfg,
+                        project_cfg,
+                        catalog,
+                        wired,
+                        initial,
+                    ))
+                    .await
                 }
             }
         }
@@ -361,6 +415,7 @@ fn will_launch_tui(cli: &Cli) -> bool {
 struct LoadedConfigLayers {
     global_cfg: Option<config::FileConfig>,
     project_cfg: Option<config::FileConfig>,
+    project_trusted: bool,
     auth_store: AuthStore,
     startup_issues: Vec<StartupIssue>,
 }
@@ -404,6 +459,7 @@ fn load_config_layers_with_issues(
         return Ok(LoadedConfigLayers {
             global_cfg: None,
             project_cfg: Some(loaded),
+            project_trusted: false,
             auth_store,
             startup_issues: issues,
         });
@@ -427,14 +483,16 @@ fn load_config_layers_with_issues(
         None
     };
 
-    let proj = if cli.trust_project_config {
-        load_toml_file(&cli.workspace.join(".medal.toml"))?
-    } else {
-        None
-    };
+    let (proj, project_trusted) = load_project_config_with_trust(
+        &cli.workspace,
+        &medal_home,
+        cli.trust_project_config,
+        !cli.ephemeral,
+    )?;
     Ok(LoadedConfigLayers {
         global_cfg: glob,
         project_cfg: proj,
+        project_trusted,
         auth_store,
         startup_issues: issues,
     })
@@ -609,7 +667,7 @@ async fn handle_resume_subcommand(
             resume_cli.model = Some(m.to_owned());
         }
     }
-    let (resumed_cfg, resumed_catalog) = resolve_with_gateway(
+    let (mut resumed_cfg, resumed_catalog) = resolve_with_gateway(
         &resume_cli,
         global_cfg.cloned(),
         project_cfg.cloned(),
@@ -617,10 +675,11 @@ async fn handle_resume_subcommand(
         resolved.use_color,
     )
     .await?;
+    resumed_cfg.explicit_cli_trust_project_config = resolved.explicit_cli_trust_project_config;
     let fork_id = resolve_initial_fork(&resumed_cfg, Some(target_id), cli.fork.as_deref()).await?;
 
     let wiring_opts = make_wiring_options(
-        !cli.print,
+        should_enable_interactive_tools(cli.print, io::stdin().is_terminal()),
         &resumed_catalog,
         auth_store,
         global_cfg,
@@ -640,7 +699,7 @@ async fn handle_resume_subcommand(
         )
         .await;
     }
-    launch_resumed_interactive(
+    Box::pin(launch_resumed_interactive(
         cli,
         &resumed_cfg,
         global_cfg,
@@ -652,7 +711,7 @@ async fn handle_resume_subcommand(
         fork_id,
         &wiring_opts,
         initial_prompt,
-    )
+    ))
     .await
 }
 
@@ -702,14 +761,14 @@ async fn launch_resumed_interactive(
             wiring_opts,
         )
         .await?;
-        run_repl(
+        Box::pin(run_repl(
             resumed_cfg,
             global_cfg.cloned(),
             project_cfg.cloned(),
             resumed_catalog,
             wired,
             initial_prompt,
-        )
+        ))
         .await
     }
 }
@@ -804,6 +863,7 @@ async fn resolve_with_gateway(
             | CliCommand::Config { .. }
             | CliCommand::Doctor
             | CliCommand::Sandbox { .. }
+            | CliCommand::Update { .. }
             | CliCommand::Models {
                 action: Some(ModelsAction::Sync | ModelsAction::Show { .. }),
             },
@@ -1143,10 +1203,31 @@ fn print_sandbox_status(cfg: &config::ResolvedConfig) {
     );
     match std::env::consts::OS {
         "macos" => {
-            let exists = std::path::Path::new("/usr/bin/sandbox-exec").is_file();
-            println!(
-                "backend:          macOS Seatbelt (/usr/bin/sandbox-exec, built-in, available={exists})"
-            );
+            #[cfg(target_os = "macos")]
+            match medal_sandbox::probe_seatbelt_health(&cfg.workspace_root) {
+                medal_sandbox::SeatbeltHealth::Ready { binary } => {
+                    println!(
+                        "backend:          macOS Seatbelt ({}, built-in)",
+                        binary.display()
+                    );
+                    println!("health:           ready");
+                }
+                medal_sandbox::SeatbeltHealth::Missing => {
+                    println!("backend:          macOS Seatbelt (/usr/bin/sandbox-exec, missing)");
+                    println!("health:           missing");
+                }
+                medal_sandbox::SeatbeltHealth::NestedOrRestricted { binary, stderr } => {
+                    println!(
+                        "backend:          macOS Seatbelt ({}, built-in)",
+                        binary.display()
+                    );
+                    println!("health:           nested or restricted ({stderr})");
+                }
+                medal_sandbox::SeatbeltHealth::ExecutionFailed { detail } => {
+                    println!("backend:          macOS Seatbelt (/usr/bin/sandbox-exec, built-in)");
+                    println!("health:           failed ({detail})");
+                }
+            }
             println!("note:             no extra download required on macOS");
         }
         "linux" => {
@@ -1161,7 +1242,7 @@ fn print_sandbox_status(cfg: &config::ResolvedConfig) {
                 }
                 Ok(None) => {
                     println!("backend:          not found");
-                    if std::env::consts::ARCH == "x86_64" {
+                    if matches!(std::env::consts::ARCH, "x86_64" | "aarch64") {
                         println!(
                             "hint:             run 'medal sandbox install' (no apt/sudo required) or install system bubblewrap (bwrap)"
                         );
@@ -1242,6 +1323,47 @@ fn print_session_table(metas: &[SessionMeta], ws_str: &str, all: bool, limit: us
     }
 }
 
+async fn handle_update_command(check: bool, version: String, repo: String) -> Result<(), CliError> {
+    let outcome = update::run_self_update(&update::SelfUpdateOptions {
+        repo,
+        version,
+        check_only: check,
+        target_path: None,
+    })
+    .await?;
+
+    match outcome {
+        update::SelfUpdateOutcome::UpToDate {
+            current_version,
+            latest_tag,
+        } => {
+            println!("medal v{current_version} is already up to date ({latest_tag}).");
+        }
+        update::SelfUpdateOutcome::UpdateAvailable {
+            current_version,
+            latest_tag,
+            asset_name,
+        } => {
+            println!(
+                "Update available: v{current_version} -> {latest_tag} (asset: {asset_name}). Run 'medal update' to install."
+            );
+        }
+        update::SelfUpdateOutcome::Updated {
+            previous_version,
+            new_tag,
+            asset_name,
+            installed_path,
+            sha256,
+        } => {
+            println!(
+                "Updated medal v{previous_version} -> {new_tag} ({asset_name}) at {} (sha256={sha256})",
+                installed_path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn summarize_entry(payload: &EntryPayload) -> String {
     match payload {
         EntryPayload::SessionCreated { model, .. } => format!("SessionCreated({model})"),
@@ -1274,5 +1396,30 @@ pub(crate) fn summarize_entry(payload: &EntryPayload) -> String {
             ..
         } => format!("ApprovalRecorded({tool_name}: {decision:?})"),
         _ => "OtherEntry".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+
+    use super::*;
+
+    #[test]
+    fn no_color_empty_string_does_not_disable_color() {
+        assert!(should_use_color(false, None, true));
+        assert!(should_use_color(false, Some(OsStr::new("")), true));
+        assert!(!should_use_color(false, Some(OsStr::new("1")), true));
+        assert!(!should_use_color(false, Some(OsStr::new("true")), true));
+        assert!(!should_use_color(true, None, true));
+        assert!(!should_use_color(false, None, false));
+    }
+
+    #[test]
+    fn non_tty_stdin_disables_interactive_tools_even_without_print_flag() {
+        assert!(should_enable_interactive_tools(false, true));
+        assert!(!should_enable_interactive_tools(false, false));
+        assert!(!should_enable_interactive_tools(true, true));
+        assert!(!should_enable_interactive_tools(true, false));
     }
 }

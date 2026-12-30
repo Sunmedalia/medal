@@ -25,6 +25,7 @@ use crate::ports::{
     ModelRequest, ModelStreamEvent, TurnHookAction,
 };
 use crate::retry::RetryBackoff;
+use crate::state::SessionState;
 
 use super::actor::SessionActor;
 use super::compaction_plan::{
@@ -47,6 +48,7 @@ pub(super) struct TurnRunner {
     pub(super) journal: SessionJournal,
     pipeline: ToolPipeline,
     thinking: Arc<RwLock<ThinkingConfig>>,
+    usage_anchor_after: Arc<RwLock<Option<EntryId>>>,
     pub(super) hooks: Arc<Vec<Arc<dyn Hook>>>,
     pub(super) steer_queue: Arc<Mutex<VecDeque<Vec<ContentBlock>>>>,
     pub(super) event_tx: mpsc::Sender<AgentEvent>,
@@ -66,6 +68,7 @@ impl TurnRunner {
             registry: Arc::clone(&actor.deps.registry),
             sandbox: Arc::clone(&actor.deps.sandbox),
             policy: Arc::clone(&actor.policy),
+            policy_revision: Arc::clone(&actor.policy_revision),
             hooks: Arc::clone(&actor.hooks),
             approvals: actor.approvals.clone(),
             questions: actor.questions.clone(),
@@ -80,6 +83,7 @@ impl TurnRunner {
             journal: actor.journal.clone(),
             pipeline,
             thinking: Arc::clone(&actor.thinking),
+            usage_anchor_after: Arc::clone(&actor.usage_anchor_after),
             hooks: Arc::clone(&actor.hooks),
             steer_queue: Arc::clone(&actor.steer_queue),
             event_tx: actor.event_tx.clone(),
@@ -327,6 +331,7 @@ impl TurnRunner {
         true
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn run_single_step(
         &self,
         turn_id: TurnId,
@@ -341,19 +346,41 @@ impl TurnRunner {
                 self.emit_pruned_event(&pruned_entry).await;
                 projected = self.project_current().await?;
             }
-            if projected.needs_compaction
-                && let Some(cp) = self
+            if projected.needs_compaction {
+                match self
                     .compact_active_branch(
                         None,
                         CompactionMode::ProactiveKeepTail(turn_start),
                         true,
                         false,
                     )
-                    .await?
-            {
-                compaction_usage.accumulate(&checkpoint_usage(&cp));
-                self.emit_compacted_event(&cp).await;
-                projected = self.project_current().await?;
+                    .await
+                {
+                    Ok(Some(cp)) => {
+                        compaction_usage.accumulate(&checkpoint_usage(&cp));
+                        self.emit_compacted_event(&cp).await;
+                        projected = self.project_current().await?;
+                    }
+                    Ok(None) => {}
+                    Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "proactive compaction failed; continuing turn without compaction"
+                        );
+                        let _ = self
+                            .event_tx
+                            .send(AgentEvent::Error {
+                                turn_id: None,
+                                code: map_error_code(&err),
+                                message: format!(
+                                    "proactive compaction failed (continuing turn): {err}"
+                                ),
+                                recoverable: true,
+                            })
+                            .await;
+                    }
+                }
             }
         }
 
@@ -366,19 +393,50 @@ impl TurnRunner {
         {
             Ok(out) => out,
             Err(CoreError::Provider(ProviderError::ContextOverflow { .. })) => {
-                // 上游仍然报溢出时：强制执行一次全量紧急压缩（禁用热前缀并启用确定性兜底）后重试一次
+                // 上游仍然报溢出时：优先保留触发本步的新用户输入或最新工具结果，仅在保留尾部仍溢出时才回退全量压缩
+                let head_before = self.journal.with_state(SessionState::head).await;
+                let mut preserved_tail = false;
                 if let Some(cp) = self
-                    .compact_active_branch(None, CompactionMode::Full, false, true)
+                    .compact_active_branch(
+                        None,
+                        CompactionMode::OverflowPreserveTail(turn_start),
+                        false,
+                        true,
+                    )
                     .await?
                 {
+                    if let EntryPayload::CompactionCheckpoint { covers_up_to, .. } = cp.payload {
+                        preserved_tail = head_before.is_some_and(|h| covers_up_to != h);
+                    }
                     compaction_usage.accumulate(&checkpoint_usage(&cp));
                     self.emit_compacted_event(&cp).await;
                 }
                 let retry_projected = self.project_current().await?;
                 self.run_before_model_hooks(turn_id, &retry_projected.request)
                     .await?;
-                self.invoke_model_with_retry(turn_id, retry_projected.request)
-                    .await?
+                match self
+                    .invoke_model_with_retry(turn_id, retry_projected.request)
+                    .await
+                {
+                    Ok(out) => out,
+                    Err(CoreError::Provider(ProviderError::ContextOverflow { .. }))
+                        if preserved_tail =>
+                    {
+                        if let Some(cp) = self
+                            .compact_active_branch(None, CompactionMode::Full, false, true)
+                            .await?
+                        {
+                            compaction_usage.accumulate(&checkpoint_usage(&cp));
+                            self.emit_compacted_event(&cp).await;
+                        }
+                        let full_retry_projected = self.project_current().await?;
+                        self.run_before_model_hooks(turn_id, &full_retry_projected.request)
+                            .await?;
+                        self.invoke_model_with_retry(turn_id, full_retry_projected.request)
+                            .await?
+                    }
+                    Err(err) => return Err(err),
+                }
             }
             Err(err) => return Err(err),
         };
@@ -400,6 +458,7 @@ impl TurnRunner {
         let live_thinking = self.thinking.read().await.clone();
         let mut base_proj = self.config.projection.clone();
         base_proj.thinking = live_thinking;
+        base_proj.usage_anchor_after = *self.usage_anchor_after.read().await;
         let projection = effective_projection_for_mode(&base_proj, mode);
         self.journal
             .with_state(|state| {
@@ -502,12 +561,56 @@ impl TurnRunner {
                             message: "stream ended before Done".to_owned(),
                         }), acc.emitted_any_delta)),
                         Some(Err(err)) => return Err((CoreError::Provider(err), acc.emitted_any_delta)),
-                        Some(Ok(ModelStreamEvent::Done {stop_reason})) => {
-                            if acc.tool_map.values().any(|call| !call.ended)
-                                || (!acc.tool_map.is_empty() && stop_reason != StopReason::ToolUse) {
-                                return Err((CoreError::Provider(ProviderError::StreamCorrupted {
-                                    message: "stream ended with incomplete tool calls".to_owned(),
-                                }), acc.emitted_any_delta));
+                        Some(Ok(ModelStreamEvent::Done { stop_reason })) => {
+                            if !acc.tool_map.is_empty() {
+                                if stop_reason == StopReason::MaxTokens {
+                                    // 输出触及 max_tokens 截断：丢弃未闭合或 JSON 不完整的工具调用，
+                                    // 保留完整文本/思考与已完整闭合的工具调用，避免直接杀掉整个 Turn。
+                                    let dropped = acc.drop_incomplete_tool_calls();
+                                    if dropped > 0 {
+                                        tracing::warn!(
+                                            dropped,
+                                            remaining = acc.tool_map.len(),
+                                            "dropped truncated tool call(s) on StopReason::MaxTokens"
+                                        );
+                                        if acc.tool_map.is_empty() && acc.text_buf.trim().is_empty()
+                                        {
+                                            let notice = "[Response truncated at max_tokens before tool call completed]";
+                                            notice.clone_into(&mut acc.text_buf);
+                                            acc.emitted_any_delta = true;
+                                            let _ = self
+                                                .event_tx
+                                                .send(AgentEvent::ModelTextDelta {
+                                                    turn_id,
+                                                    delta: notice.to_owned(),
+                                                })
+                                                .await;
+                                        }
+                                    }
+                                    return Ok(acc.finalize(StopReason::MaxTokens));
+                                }
+
+                                let all_complete_valid = acc.all_tool_calls_complete_and_valid();
+                                if matches!(
+                                    stop_reason,
+                                    StopReason::EndTurn | StopReason::StopSequence
+                                ) && all_complete_valid
+                                {
+                                    // 兼容部分网关随完整 tool call 返回 finish_reason: "stop" 的行为
+                                    return Ok(acc.finalize(StopReason::ToolUse));
+                                }
+
+                                if acc.tool_map.values().any(|call| !call.ended)
+                                    || stop_reason != StopReason::ToolUse
+                                {
+                                    return Err((
+                                        CoreError::Provider(ProviderError::StreamCorrupted {
+                                            message: "stream ended with incomplete tool calls"
+                                                .to_owned(),
+                                        }),
+                                        acc.emitted_any_delta,
+                                    ));
+                                }
                             }
                             return Ok(acc.finalize(stop_reason));
                         }
@@ -649,6 +752,7 @@ impl TurnRunner {
             return None;
         }
         let mode = self.pipeline.policy.read().await.mode();
+        let live_thinking = self.thinking.read().await.clone();
         let proj = effective_projection_for_mode(&self.config.projection, mode);
         let system_prompt = self
             .journal
@@ -662,6 +766,7 @@ impl TurnRunner {
             system_prompt,
             tools: self.pipeline.registry.specs(),
             messages,
+            thinking: live_thinking,
             cache_ttl: proj.cache_ttl,
             cache_key,
         })

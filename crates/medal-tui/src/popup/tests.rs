@@ -1,15 +1,12 @@
 use super::fuzzy::highlight_matched_str;
+use super::overlay_approval::{MAX_APPROVAL_JSON_PREVIEW_LINES, build_approval_preview_lines};
 use super::overlay_picker::picker_height;
 use super::*;
 use crate::theme::ThemePalette;
 use crate::wrap::display_width;
 use medal_protocol::{CapabilityKind, ToolCallId, TurnId};
-use medal_provider::WireProtocol;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-
-use crate::transcript::{TranscriptEntry, TranscriptLog};
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 #[test]
 fn fuzzy_matcher_ranks_prefix_and_segments_higher_and_tracks_indices() {
@@ -195,88 +192,6 @@ fn help_overlay_only_styles_shortcut_header_rows_when_scrolled() {
 }
 
 #[test]
-fn transcript_viewer_wraps_long_lines_and_handles_narrowing_search_reverse_without_panic() {
-    let theme = ThemePalette::adaptive(false);
-    let mut log = TranscriptLog::new();
-    log.push(TranscriptEntry::LocalShell {
-        command: format!("echo {}", "alpha_long_token_".repeat(5)),
-        exit_code: Some(0),
-        notice: Some("beta_unique_hit".to_owned()),
-    });
-    log.push(TranscriptEntry::Notice {
-        text: "alpha one\nalpha two\nalpha three\nalpha four\nalpha five\nalpha six".to_owned(),
-        is_error: false,
-    });
-
-    let mut viewer = TranscriptViewerState::default();
-    viewer.open(log.entries());
-
-    let area = Rect::new(0, 0, 40, 10);
-    let mut buf = Buffer::empty(area);
-    viewer.render(area, &mut buf, &log, &theme);
-
-    // 先搜多命中词 "alpha" 并按 'n' 把 current_match 推进到 > 1
-    viewer.handle_key(
-        KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE),
-        &log,
-        10,
-    );
-    for c in "alpha".chars() {
-        viewer.handle_key(
-            KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
-            &log,
-            10,
-        );
-    }
-    viewer.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &log, 10);
-    viewer.render(area, &mut buf, &log, &theme);
-    for _ in 0..4 {
-        viewer.handle_key(
-            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
-            &log,
-            10,
-        );
-    }
-    assert!(viewer.current_match > 1);
-
-    // 改搜仅 1 次命中的 "beta_unique_hit"，未重新 render 前直接按 'N' 也不得越界 panic
-    viewer.handle_key(
-        KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE),
-        &log,
-        10,
-    );
-    for c in "beta_unique_hit".chars() {
-        viewer.handle_key(
-            KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
-            &log,
-            10,
-        );
-    }
-    viewer.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &log, 10);
-    viewer.render(area, &mut buf, &log, &theme);
-    assert_eq!(viewer.search_matches.len(), 1);
-    viewer.handle_key(
-        KeyEvent::new(KeyCode::Char('N'), KeyModifiers::NONE),
-        &log,
-        10,
-    );
-    assert_eq!(viewer.current_match, 0);
-
-    // 长 LocalShell 命令折行后应完整出现在正文列中（排除右侧 1 列滚动条）而非被丢弃
-    viewer.scroll = 0;
-    viewer.search_query.clear();
-    let mut b = Buffer::empty(area);
-    viewer.render(area, &mut b, &log, &theme);
-    let mut unwrapped = String::new();
-    for y in 1..9 {
-        let row: String = (2..39).map(|x| b.cell((x, y)).unwrap().symbol()).collect();
-        unwrapped.push_str(row.trim_end());
-    }
-    assert!(unwrapped.contains("beta_unique_hit"));
-    assert_eq!(unwrapped.matches("alpha_long_token_").count(), 5);
-}
-
-#[test]
 fn autocomplete_matches_aliases_quotes_spaces_and_scrolls_short_terminal() {
     let theme = ThemePalette::adaptive(false);
     let cmds = vec![
@@ -454,4 +369,135 @@ fn autocomplete_strips_vendor_prefix_on_narrow_width() {
         .collect();
     assert!(line_text.contains("deepseek-v4.1-flash"), "{line_text}");
     assert!(!line_text.contains("workbuddy-ai/"), "{line_text}");
+}
+
+#[test]
+fn generic_mcp_approval_json_preview_is_bounded() {
+    let theme = ThemePalette::adaptive(true);
+    let giant_payload = "x".repeat(128 * 1024);
+    let req = PendingApproval {
+        turn_id: TurnId::new(),
+        call_id: ToolCallId::new("mcp_giant").unwrap(),
+        tool_name: "mcp__server__giant_tool".to_owned(),
+        input: serde_json::json!({
+            "blob": giant_payload,
+            "items": (0..500).collect::<Vec<i32>>(),
+        }),
+        capability: CapabilityKind::Network,
+        reason: "MCP external call".to_owned(),
+    };
+    let preview = build_approval_preview_lines(&req, 80, &theme);
+    assert!(
+        preview.len() <= MAX_APPROVAL_JSON_PREVIEW_LINES + 1,
+        "preview was not bounded: {} lines",
+        preview.len()
+    );
+    let joined: String = preview
+        .iter()
+        .map(|l| {
+            l.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(joined.contains("truncated"), "missing truncation notice");
+}
+
+#[test]
+fn model_autocomplete_excludes_unauthenticated_models() {
+    let cmds = vec![SlashCommandItem {
+        name: "model".to_owned(),
+        aliases: vec!["m".to_owned()],
+        category: "Model".to_owned(),
+        arg_hint: Some("[model_id]".to_owned()),
+        summary: "Switch model".to_owned(),
+        completer: SlashCompleterKind::ModelId,
+    }];
+    let models = vec![
+        ModelOption {
+            provider_id: "anthropic".to_owned(),
+            model_id: "claude-sonnet-5-6".to_owned(),
+            display_name: "Sonnet".to_owned(),
+            protocol: WireProtocol::AnthropicMessages,
+            context_window: 1_000_000,
+            max_output_tokens: 128_000,
+            supports_thinking: true,
+            input_per_mtok: None,
+            output_per_mtok: None,
+            auth_ready: false,
+            auth_tag: Some("no key".to_owned()),
+        },
+        ModelOption {
+            provider_id: "my-gw".to_owned(),
+            model_id: "qwen3-coder".to_owned(),
+            display_name: "Qwen3 Coder".to_owned(),
+            protocol: WireProtocol::OpenAiChat,
+            context_window: 128_000,
+            max_output_tokens: 16_000,
+            supports_thinking: true,
+            input_per_mtok: None,
+            output_per_mtok: None,
+            auth_ready: true,
+            auth_tag: Some("auth.json".to_owned()),
+        },
+    ];
+    let files = FileIndex::default();
+    let mut popup = AutocompletePopup::default();
+    popup.recompute("/model ", 7, &cmds, &models, &[], &[], &files);
+    assert!(popup.visible);
+    assert_eq!(popup.items.len(), 1);
+    assert_eq!(popup.items[0].replacement, "qwen3-coder");
+
+    popup.recompute("/model my-gw/", 13, &cmds, &models, &[], &[], &files);
+    assert!(popup.visible);
+    assert_eq!(popup.items[0].replacement, "my-gw/qwen3-coder");
+}
+
+#[test]
+fn effort_quick_select_renders_distinct_meters_and_styles() {
+    let theme = ThemePalette::adaptive(true);
+    let qs = QuickSelectOverlayState::new(
+        "Thinking Effort (/effort)",
+        "effort",
+        vec![
+            QuickSelectItem {
+                value: "low".to_owned(),
+                label: "low".to_owned(),
+                description: "Low".to_owned(),
+                is_active: false,
+                locked: false,
+            },
+            QuickSelectItem {
+                value: "high".to_owned(),
+                label: "high".to_owned(),
+                description: "High".to_owned(),
+                is_active: true,
+                locked: false,
+            },
+            QuickSelectItem {
+                value: "max".to_owned(),
+                label: "max".to_owned(),
+                description: "Max".to_owned(),
+                is_active: false,
+                locked: false,
+            },
+        ],
+    );
+    let area = Rect::new(0, 0, 54, 5);
+    let mut buf = Buffer::empty(area);
+    qs.render(area, &mut buf, &theme);
+
+    let row_str = |y: u16| -> String {
+        (0..54)
+            .map(|x| buf.cell((x, y)).unwrap().symbol())
+            .collect()
+    };
+    assert!(row_str(1).contains("●○○○○ low"), "{}", row_str(1));
+    assert!(row_str(2).contains("✓ ●●●○○ high"), "{}", row_str(2));
+    assert!(row_str(3).contains("●●●●● max"), "{}", row_str(3));
+    // Unselected rows use per-level distinct dot colors
+    assert_eq!(buf.cell((4, 1)).unwrap().style().fg, theme.effort_low.fg);
+    assert_eq!(buf.cell((4, 3)).unwrap().style().fg, theme.effort_max.fg);
 }

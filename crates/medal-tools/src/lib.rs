@@ -7,7 +7,8 @@
 //!
 //! 内置强类型工具（全部基于 `TypedTool` + `schemars` 自动生成 Schema）：
 //! - 基础只读并发类（`ReadOnlyParallel`）：[`ReadFileTool`]（`read_file`）、[`ListDirTool`]（`list_dir`）、
-//!   [`GlobTool`]（`glob`）、[`GrepTool`]（`grep`）、[`ShellBgPollTool`]（`shell_bg_poll`）；
+//!   [`GlobTool`]（`glob`）、[`GrepTool`]（`grep`）、[`ShellBgPollTool`]（`shell_bg_poll`）、
+//!   [`TodoReadTool`]（`todo_read`）；
 //! - 变更/交互/串行屏障类（`MutatingSerial`）：[`WriteFileTool`]（`write_file`）、[`EditFileTool`]
 //!   （`edit_file`）、[`MultiEditTool`]（`multi_edit`）、[`ShellExecTool`]（`shell_exec`）、
 //!   [`ShellBgStartTool`]（`shell_bg_start`）、[`ShellBgStopTool`]（`shell_bg_stop`）、
@@ -36,7 +37,7 @@ use async_trait::async_trait;
 use medal_core::{CoreError, SubagentSpawner, Tool, ToolProvider, ToolRegistry, TypedToolAdapter};
 
 pub use ask_user::{AskUserArgs, AskUserOptionArg, AskUserTool};
-pub use file_tracker::FileReadTracker;
+pub use file_tracker::{FileReadTracker, compute_sha256};
 pub use fs_edit::{EditFileArgs, EditFileTool};
 pub use fs_list::{ListDirArgs, ListDirTool};
 pub use fs_multi_edit::{MultiEditArgs, MultiEditTool, SingleEdit};
@@ -46,17 +47,20 @@ pub use glob_tool::{GlobArgs, GlobTool};
 pub use grep_tool::{GrepArgs, GrepOutputMode, GrepTool};
 pub use shell::{ShellExecArgs, ShellExecTool, preferred_shell};
 pub use shell_bg::{
-    BackgroundShellManager, ShellBgPollArgs, ShellBgPollTool, ShellBgStartArgs, ShellBgStartTool,
-    ShellBgStopArgs, ShellBgStopTool,
+    BackgroundJobSummary, BackgroundShellManager, ShellBgPollArgs, ShellBgPollTool,
+    ShellBgStartArgs, ShellBgStartTool, ShellBgStopArgs, ShellBgStopTool,
 };
 pub use subagent_tool::{SpawnSubagentArgs, SpawnSubagentTool};
-pub use todo::{TodoItemArg, TodoStatusArg, TodoWriteArgs, TodoWriteTool};
+pub use todo::{
+    TodoItemArg, TodoReadArgs, TodoReadTool, TodoStatusArg, TodoStore, TodoWriteArgs, TodoWriteTool,
+};
 
 /// 实现 [`ToolProvider`] 的标准 Coding 工具包组合器。
 #[derive(Debug, Clone)]
 pub struct CodingToolpack {
     spawner: Option<SubagentSpawner>,
     tracker: Arc<FileReadTracker>,
+    todo_store: Arc<TodoStore>,
     include_todo_write: bool,
     include_ask_user: bool,
     bg_shells: Option<Arc<BackgroundShellManager>>,
@@ -74,17 +78,41 @@ impl CodingToolpack {
         Self {
             spawner: None,
             tracker: Arc::new(FileReadTracker::new()),
+            todo_store: Arc::new(TodoStore::new()),
             include_todo_write: false,
             include_ask_user: false,
             bg_shells: None,
         }
     }
 
-    /// 注入自定义 [`FileReadTracker`]（如开启严格 read-before-edit 模式）。
+    /// 注入自定义 [`FileReadTracker`]（如开启严格 read-before-edit 模式或跨热重载共享）。
     #[must_use]
     pub fn with_file_tracker(mut self, tracker: Arc<FileReadTracker>) -> Self {
         self.tracker = tracker;
         self
+    }
+
+    /// 注入会话共享 [`FileReadTracker`]（[`Self::with_file_tracker`] 的语义化别名，便于跨重建保留读快照）。
+    #[must_use]
+    pub fn with_shared_tracker(self, tracker: Arc<FileReadTracker>) -> Self {
+        self.with_file_tracker(tracker)
+    }
+
+    /// 获取当前工具包持有的共享 [`FileReadTracker`] 句柄。
+    pub fn file_tracker(&self) -> Arc<FileReadTracker> {
+        Arc::clone(&self.tracker)
+    }
+
+    /// 注入会话共享 [`TodoStore`]，便于宿主在 `/resume`、`/rewind` 或热重载间保持 `todo_read`/`todo_write` 一致。
+    #[must_use]
+    pub fn with_todo_store(mut self, store: Arc<TodoStore>) -> Self {
+        self.todo_store = store;
+        self
+    }
+
+    /// 获取当前工具包持有的共享 [`TodoStore`] 句柄。
+    pub fn todo_store(&self) -> Arc<TodoStore> {
+        Arc::clone(&self.todo_store)
     }
 
     /// 注入 [`SubagentSpawner`] 以同时暴露 `spawn_subagent` 工具。
@@ -94,7 +122,7 @@ impl CodingToolpack {
         self
     }
 
-    /// 控制是否暴露结构化任务进度工具 `todo_write`。
+    /// 控制是否暴露结构化任务进度工具 `todo_write` 与配套查询工具 `todo_read`。
     #[must_use]
     pub const fn with_todo_write(mut self, enabled: bool) -> Self {
         self.include_todo_write = enabled;
@@ -148,7 +176,12 @@ impl ToolProvider for CodingToolpack {
             ))?));
         }
         if self.include_todo_write {
-            tools.push(Arc::new(TypedToolAdapter::new(TodoWriteTool)?));
+            tools.push(Arc::new(TypedToolAdapter::new(TodoWriteTool::with_store(
+                Arc::clone(&self.todo_store),
+            ))?));
+            tools.push(Arc::new(TypedToolAdapter::new(TodoReadTool::new(
+                Arc::clone(&self.todo_store),
+            ))?));
         }
         if self.include_ask_user {
             tools.push(Arc::new(TypedToolAdapter::new(AskUserTool)?));

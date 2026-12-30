@@ -4,8 +4,9 @@ set -eu
 BWRAP_VERSION="${BWRAP_VERSION:-0.11.0}"
 BWRAP_SHA256="${BWRAP_SHA256:-988fd6b232dafa04b8b8198723efeaccdb3c6aa9c1c7936219d5791a8b7a8646}"
 BWRAP_URL="${BWRAP_URL:-}"
+BWRAP_ARCH="${BWRAP_ARCH:-}"
 ALPINE_IMAGE="${ALPINE_IMAGE:-alpine:3.21}"
-OUTPUT="dist/medal-bwrap-x86_64-unknown-linux-musl"
+OUTPUT=""
 SOURCE_OUT=""
 IN_CONTAINER=0
 TMP_DIR=""
@@ -14,14 +15,18 @@ usage() {
   cat <<'EOF'
 Usage: scripts/build-bwrap.sh [options]
 
-Build a fully static x86_64 Linux musl binary of Bubblewrap (bwrap) from pinned upstream source.
+Build a fully static Linux musl binary (x86_64 or aarch64) of Bubblewrap (bwrap)
+from pinned upstream source.
 
 Options:
+  --arch <arch>        Target Linux architecture: x86_64 or aarch64
+                       (default: $BWRAP_ARCH or auto-detected host architecture)
   --output <path>      Destination path for static bwrap binary
-                       (default: dist/medal-bwrap-x86_64-unknown-linux-musl)
+                       (default: dist/medal-bwrap-<arch>-unknown-linux-musl)
   --source-out <path>  Optional destination path to copy the verified upstream source tarball
   --version <ver>      Upstream Bubblewrap version (default: 0.11.0)
   --sha256 <hex>       Expected SHA-256 checksum of upstream source tarball
+  --print-version      Print the pinned default Bubblewrap version and exit
   --in-container       Run build directly in the current Alpine environment without Docker
   -h, --help           Show this help message
 EOF
@@ -29,6 +34,14 @@ EOF
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --arch)
+      if [ "$#" -lt 2 ]; then
+        printf 'error: %s requires a value\n' "$1" >&2
+        exit 1
+      fi
+      BWRAP_ARCH="$2"
+      shift 2
+      ;;
     --output)
       if [ "$#" -lt 2 ]; then
         printf 'error: %s requires a value\n' "$1" >&2
@@ -61,6 +74,10 @@ while [ "$#" -gt 0 ]; do
       BWRAP_SHA256="$2"
       shift 2
       ;;
+    --print-version)
+      printf '%s\n' "$BWRAP_VERSION"
+      exit 0
+      ;;
     --in-container)
       IN_CONTAINER=1
       shift
@@ -79,6 +96,44 @@ done
 
 if [ -z "$BWRAP_URL" ]; then
   BWRAP_URL="https://github.com/containers/bubblewrap/releases/download/v${BWRAP_VERSION}/bubblewrap-${BWRAP_VERSION}.tar.xz"
+fi
+
+normalize_arch() {
+  case "$1" in
+    x86_64|amd64)
+      printf 'x86_64'
+      ;;
+    aarch64|arm64)
+      printf 'aarch64'
+      ;;
+    *)
+      printf 'error: unsupported target architecture: %s (expected x86_64 or aarch64)\n' "$1" >&2
+      exit 1
+      ;;
+  esac
+}
+
+if [ -n "$BWRAP_ARCH" ]; then
+  TARGET_ARCH="$(normalize_arch "$BWRAP_ARCH")"
+else
+  TARGET_ARCH="$(normalize_arch "$(uname -m)")"
+fi
+
+case "$TARGET_ARCH" in
+  x86_64)
+    TARGET_TRIPLE="x86_64-unknown-linux-musl"
+    DOCKER_PLATFORM="linux/amd64"
+    ELF_MACHINE_PATTERN="X86-64"
+    ;;
+  aarch64)
+    TARGET_TRIPLE="aarch64-unknown-linux-musl"
+    DOCKER_PLATFORM="linux/arm64"
+    ELF_MACHINE_PATTERN="AArch64"
+    ;;
+esac
+
+if [ -z "$OUTPUT" ]; then
+  OUTPUT="dist/medal-bwrap-${TARGET_TRIPLE}"
 fi
 
 cleanup() {
@@ -111,6 +166,7 @@ if [ "$IN_CONTAINER" -eq 0 ] && [ ! -f /etc/alpine-release ]; then
   OUT_BASE="$(basename "$OUTPUT")"
 
   set -- docker run --rm \
+    --platform "$DOCKER_PLATFORM" \
     -e "OUTPUT_UID=$(id -u)" \
     -e "OUTPUT_GID=$(id -g)" \
     -v "${SCRIPT_DIR}:/work-scripts:ro" \
@@ -134,6 +190,7 @@ if [ "$IN_CONTAINER" -eq 0 ] && [ ! -f /etc/alpine-release ]; then
     "$ALPINE_IMAGE" \
     /bin/sh "/work-scripts/${SCRIPT_BASE}" \
     --in-container \
+    --arch "$TARGET_ARCH" \
     --output "/out/${OUT_BASE}" \
     --version "$BWRAP_VERSION" \
     --sha256 "$BWRAP_SHA256"
@@ -147,6 +204,13 @@ fi
 
 if [ ! -f /etc/alpine-release ]; then
   printf 'error: --in-container requires an Alpine Linux musl environment\n' >&2
+  exit 1
+fi
+
+CONTAINER_ARCH="$(normalize_arch "$(uname -m)")"
+if [ "$CONTAINER_ARCH" != "$TARGET_ARCH" ]; then
+  printf 'error: container architecture (%s) does not match requested target (%s); use Docker --platform %s\n' \
+    "$CONTAINER_ARCH" "$TARGET_ARCH" "$DOCKER_PLATFORM" >&2
   exit 1
 fi
 
@@ -212,6 +276,12 @@ meson compile -C "$BUILD_DIR"
 BUILT_BIN="${BUILD_DIR}/bwrap"
 if [ ! -f "$BUILT_BIN" ]; then
   printf 'error: built bwrap binary not found at %s\n' "$BUILT_BIN" >&2
+  exit 1
+fi
+
+if ! readelf -h "$BUILT_BIN" | grep -iq "Machine:.*${ELF_MACHINE_PATTERN}"; then
+  printf 'error: built bwrap binary architecture does not match %s\n' "$TARGET_ARCH" >&2
+  readelf -h "$BUILT_BIN" >&2
   exit 1
 fi
 

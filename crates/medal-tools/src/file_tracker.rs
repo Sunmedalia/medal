@@ -6,25 +6,45 @@ use std::sync::RwLock;
 use std::time::SystemTime;
 
 use medal_core::ToolError;
+use ring::digest;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ContentHash {
+    /// 参与 SHA-256 哈希的前缀字节数（完整读取或写后记录时等于文件总长度）。
+    bytes_hashed: usize,
+    /// SHA-256 摘要字节。
+    sha256: [u8; 32],
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileSnapshot {
     len: u64,
     modified: Option<SystemTime>,
+    content_hash: Option<ContentHash>,
 }
 
 impl FileSnapshot {
-    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+    fn from_metadata(meta: &std::fs::Metadata, content_hash: Option<ContentHash>) -> Self {
         Self {
             len: meta.len(),
             modified: meta.modified().ok(),
+            content_hash,
         }
     }
 }
 
+/// 计算给定字节切片的 SHA-256 摘要。
+pub fn compute_sha256(bytes: &[u8]) -> [u8; 32] {
+    let d = digest::digest(&digest::SHA256, bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(d.as_ref());
+    out
+}
+
 /// 线程安全的文件快照追踪器，由 [`crate::CodingToolpack`] 在读写工具之间共享。
 ///
-/// 默认模式下仅拦截“本会话已读/已写、但随后在磁盘上发生外部变更”的陈旧文件；
+/// 默认模式下仅拦截“本会话已读/已写、但随后在磁盘上发生外部变更”的陈旧文件（结合长度、
+/// `mtime` 与 SHA-256 内容哈希，即使同长度同 `mtime` 篡改也可检出）；
 /// 若通过 [`Self::strict`] 开启严格模式，则会进一步要求编辑前必须先读取过该文件。
 #[derive(Debug, Default)]
 pub struct FileReadTracker {
@@ -49,22 +69,69 @@ impl FileReadTracker {
         }
     }
 
-    /// 记录指定规范化路径的最新文件元数据快照。
+    /// 清空全部已记录的文件读取快照（供 `/rewind`、`/compact` 或会话切换时使旧快照失效）。
+    pub fn clear(&self) {
+        if let Ok(mut guard) = self.snapshots.write() {
+            guard.clear();
+        }
+    }
+
+    /// 返回当前已追踪的文件快照数量。
+    pub fn len(&self) -> usize {
+        self.snapshots.read().map_or(0, |guard| guard.len())
+    }
+
+    /// 返回当前是否未追踪任何文件快照。
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// 记录指定规范化路径的最新文件元数据快照（不含内容哈希，保持向后兼容）。
     pub fn record(&self, path: &Path, meta: &std::fs::Metadata) {
-        let snapshot = FileSnapshot::from_metadata(meta);
+        let snapshot = FileSnapshot::from_metadata(meta, None);
         if let Ok(mut guard) = self.snapshots.write() {
             guard.insert(path.to_path_buf(), snapshot);
         }
     }
 
-    /// 在修改已存在文件前校验其未在磁盘上发生未感知的外部变更。
+    /// 记录指定规范化路径的文件元数据与完整内容 SHA-256 快照。
+    pub fn record_with_content(&self, path: &Path, meta: &std::fs::Metadata, content: &[u8]) {
+        let hash = ContentHash {
+            bytes_hashed: content.len(),
+            sha256: compute_sha256(content),
+        };
+        let snapshot = FileSnapshot::from_metadata(meta, Some(hash));
+        if let Ok(mut guard) = self.snapshots.write() {
+            guard.insert(path.to_path_buf(), snapshot);
+        }
+    }
+
+    /// 记录指定规范化路径的文件元数据与流式计算得到的 SHA-256 前缀/全文摘要。
+    pub fn record_with_hash(
+        &self,
+        path: &Path,
+        meta: &std::fs::Metadata,
+        sha256: [u8; 32],
+        bytes_hashed: usize,
+    ) {
+        let hash = ContentHash {
+            bytes_hashed,
+            sha256,
+        };
+        let snapshot = FileSnapshot::from_metadata(meta, Some(hash));
+        if let Ok(mut guard) = self.snapshots.write() {
+            guard.insert(path.to_path_buf(), snapshot);
+        }
+    }
+
+    /// 在修改已存在文件前基于元数据校验其未在磁盘上发生未感知的外部变更。
     pub fn check_editable(
         &self,
         path: &Path,
         display_path: &str,
         current_meta: &std::fs::Metadata,
     ) -> Result<(), ToolError> {
-        let current = FileSnapshot::from_metadata(current_meta);
+        let current = FileSnapshot::from_metadata(current_meta, None);
         let saved = self
             .snapshots
             .read()
@@ -72,18 +139,78 @@ impl FileReadTracker {
             .and_then(|guard| guard.get(path).copied());
 
         match saved {
-            Some(prev) if prev != current => Err(ToolError::ExecutionFailed {
-                message: format!(
-                    "file '{display_path}' changed on disk since it was last read; call read_file again before editing"
-                ),
-            }),
-            None if self.require_read_before_edit => Err(ToolError::ExecutionFailed {
-                message: format!(
-                    "file '{display_path}' has not been read in this session; call read_file first before editing"
-                ),
-            }),
+            Some(prev) if prev.len != current.len || prev.modified != current.modified => {
+                Err(stale_error(display_path))
+            }
+            None if self.require_read_before_edit => Err(unread_error(display_path)),
             _ => Ok(()),
         }
+    }
+
+    /// 在修改已存在文件前结合元数据与当前文件字节内容（SHA-256）校验其未发生外部变更。
+    ///
+    /// 即使外部修改保持了完全相同的文件长度与 `mtime`（例如低分辨率文件系统或手动回拨时间戳），
+    /// 只要 SHA-256 摘要变化即会被拦截。
+    pub fn check_editable_with_content(
+        &self,
+        path: &Path,
+        display_path: &str,
+        current_meta: &std::fs::Metadata,
+        current_content: &[u8],
+    ) -> Result<(), ToolError> {
+        let current_len = current_meta.len();
+        let current_modified = current_meta.modified().ok();
+        let saved = self
+            .snapshots
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(path).copied());
+
+        match saved {
+            Some(prev) => {
+                if prev.len != current_len {
+                    return Err(stale_error(display_path));
+                }
+                if let Some(prev_hash) = prev.content_hash {
+                    if prev_hash.bytes_hashed > current_content.len() {
+                        return Err(stale_error(display_path));
+                    }
+                    let current_digest = compute_sha256(&current_content[..prev_hash.bytes_hashed]);
+                    if current_digest != prev_hash.sha256 {
+                        return Err(stale_error(display_path));
+                    }
+                    // 若上次仅哈希了文件前缀，则未覆盖尾部的变更仍需依赖 mtime 兜底
+                    if prev_hash.bytes_hashed < current_content.len()
+                        && prev.modified != current_modified
+                    {
+                        return Err(stale_error(display_path));
+                    }
+                    Ok(())
+                } else if prev.modified != current_modified {
+                    Err(stale_error(display_path))
+                } else {
+                    Ok(())
+                }
+            }
+            None if self.require_read_before_edit => Err(unread_error(display_path)),
+            None => Ok(()),
+        }
+    }
+}
+
+fn stale_error(display_path: &str) -> ToolError {
+    ToolError::ExecutionFailed {
+        message: format!(
+            "file '{display_path}' changed on disk since it was last read; call read_file again before editing"
+        ),
+    }
+}
+
+fn unread_error(display_path: &str) -> ToolError {
+    ToolError::ExecutionFailed {
+        message: format!(
+            "file '{display_path}' has not been read in this session; call read_file first before editing"
+        ),
     }
 }
 
@@ -130,5 +257,39 @@ mod tests {
         assert!(strict.check_editable(&file, "demo.txt", &meta2).is_err());
         strict.record(&file, &meta2);
         assert!(strict.check_editable(&file, "demo.txt", &meta2).is_ok());
+    }
+
+    #[test]
+    fn detects_same_len_same_mtime_content_change_and_supports_clear() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("hash.txt");
+        std::fs::write(&file, b"aaaa").unwrap();
+        let meta1 = std::fs::metadata(&file).unwrap();
+
+        let tracker = FileReadTracker::strict();
+        tracker.record_with_content(&file, &meta1, b"aaaa");
+        assert_eq!(tracker.len(), 1);
+        assert!(!tracker.is_empty());
+
+        // 相同内容 -> 放行
+        assert!(
+            tracker
+                .check_editable_with_content(&file, "hash.txt", &meta1, b"aaaa")
+                .is_ok()
+        );
+
+        // 完全相同的 meta（同 len、同 mtime）但内容已变 -> SHA-256 检出并拦截
+        let err = tracker
+            .check_editable_with_content(&file, "hash.txt", &meta1, b"bbbb")
+            .expect_err("same-len same-mtime modification must be rejected");
+        assert!(err.to_string().contains("changed on disk"));
+
+        // clear() 清空后，严格模式重新要求先读后改
+        tracker.clear();
+        assert!(tracker.is_empty());
+        let err = tracker
+            .check_editable_with_content(&file, "hash.txt", &meta1, b"aaaa")
+            .expect_err("cleared strict tracker must reject unread file");
+        assert!(err.to_string().contains("has not been read"));
     }
 }

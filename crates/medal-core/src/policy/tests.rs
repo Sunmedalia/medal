@@ -382,23 +382,51 @@ fn subagent_tightening_strips_bypass_and_blocks_ask_and_nested_subagents() {
     engine.approve_for_session("shell_exec");
 
     let sub = engine.tighten_for_subagent();
-    assert_eq!(sub.mode(), PolicyMode::Standard);
+    assert_eq!(sub.mode(), PolicyMode::AutoEdit);
 
     let read_spec = spec("read_file", CapabilityKind::FsRead);
+    let write_spec = spec("write_file", CapabilityKind::FsWrite);
     let shell_spec = spec("shell_exec", CapabilityKind::ProcessExec);
     let subagent_spec = spec("spawn_subagent", CapabilityKind::Subagent);
     let empty = json!({});
 
     assert_eq!(
-        sub.evaluate(&ctx(&read_spec, &empty, true)).decision,
+        sub.evaluate(&ctx(&read_spec, &json!({"path": "src/lib.rs"}), true))
+            .decision,
         PolicyDecision::Allow
     );
+    // 写子代理允许工作区普通文件编辑，但仍受 ProtectedPathPolicy 硬红线保护
+    assert_eq!(
+        sub.evaluate(&ctx(&write_spec, &json!({"path": "src/lib.rs"}), true))
+            .decision,
+        PolicyDecision::Allow
+    );
+    assert!(matches!(
+        sub.evaluate(&ctx(&write_spec, &json!({"path": ".env"}), true))
+            .decision,
+        PolicyDecision::Deny { .. }
+    ));
+    assert!(matches!(
+        sub.evaluate(&ctx(&read_spec, &json!({"path": ".env"}), true))
+            .decision,
+        PolicyDecision::Deny { .. }
+    ));
     assert!(matches!(
         sub.evaluate(&ctx(&shell_spec, &empty, true)).decision,
         PolicyDecision::Deny { .. }
     ));
     assert!(matches!(
         sub.evaluate(&ctx(&subagent_spec, &empty, true)).decision,
+        PolicyDecision::Deny { .. }
+    ));
+
+    // 只读子代理严格禁止所有写入
+    let ro_sub = engine.tighten_for_subagent_read_only();
+    assert_eq!(ro_sub.mode(), PolicyMode::Standard);
+    assert!(matches!(
+        ro_sub
+            .evaluate(&ctx(&write_spec, &json!({"path": "src/lib.rs"}), true))
+            .decision,
         PolicyDecision::Deny { .. }
     ));
 }
@@ -415,17 +443,39 @@ fn plan_mode_enforces_strict_readonly_even_with_session_approvals() {
     let shell_spec = spec("shell_exec", CapabilityKind::ProcessExec);
     let net_spec = spec("web_fetch", CapabilityKind::Network);
     let sub_spec = spec("spawn_subagent", CapabilityKind::Subagent);
+    let custom_sub_spec = spec("custom_subagent", CapabilityKind::Subagent);
     let empty = json!({});
 
     assert_eq!(
         engine.evaluate(&ctx(&read_spec, &empty, false)).decision,
         PolicyDecision::Allow
     );
-    for blocked in [&write_spec, &shell_spec, &net_spec, &sub_spec] {
+    for blocked in [&write_spec, &shell_spec, &net_spec] {
         let eval = engine.evaluate(&ctx(blocked, &empty, false));
         assert!(matches!(eval.decision, PolicyDecision::Deny { .. }));
         assert_eq!(eval.matched_policy, "mode:plan");
     }
+    // 非 spawn_subagent 的 Subagent 工具即使声明 read_only: true 也会被 Plan 模式拦截
+    let custom_sub_eval =
+        engine.evaluate(&ctx(&custom_sub_spec, &json!({"read_only": true}), false));
+    assert!(matches!(
+        custom_sub_eval.decision,
+        PolicyDecision::Deny { .. }
+    ));
+    assert_eq!(custom_sub_eval.matched_policy, "mode:plan");
+    // spawn_subagent 省略 read_only 时默认按只读处理（不命中 mode:plan，交由规则返回 Ask）
+    let omitted_ro_eval = engine.evaluate(&ctx(&sub_spec, &empty, false));
+    assert!(matches!(
+        omitted_ro_eval.decision,
+        PolicyDecision::Ask { .. }
+    ));
+    // spawn_subagent 显式 read_only: false 仍被 Plan 模式拦截
+    let writable_sub_eval = engine.evaluate(&ctx(&sub_spec, &json!({"read_only": false}), false));
+    assert!(matches!(
+        writable_sub_eval.decision,
+        PolicyDecision::Deny { .. }
+    ));
+    assert_eq!(writable_sub_eval.matched_policy, "mode:plan");
 
     engine.prepend_policy(Arc::new(RulePolicy::new(vec![PolicyRule {
         id: "ask-read".to_owned(),
@@ -736,5 +786,451 @@ fn adversarial_shell_lexer_and_scoped_approval_hardening() {
             assert_eq!(eval.matched_policy, "protected-paths", "failed on {path}");
             assert!(matches!(eval.decision, PolicyDecision::Deny { .. }));
         }
+    }
+}
+
+#[test]
+fn shell_lexer_hardening_bypass_and_false_positive_matrix() {
+    let mut engine = PolicyEngine::safe_defaults();
+    engine.prepend_policy(Arc::new(ShellPrefixPolicy::safe_dev_defaults()));
+    let shell_spec = spec("shell_exec", CapabilityKind::ProcessExec);
+
+    // 1. 绕过与扩展破坏性命令矩阵：必须全部 HardDeny
+    for destructive in [
+        // 嵌套引号与转义位于 $(...) 内部，不得提前闭合导致 rm -rf / 逃逸
+        r#"echo "$(echo ')'; rm -rf /)""#,
+        r#"echo "$(echo ")"; rm -rf /)""#,
+        r#"echo "$(echo $'\x29'; rm -rf /)""#,
+        // ANSI-C 引号解码
+        "rm -rf $'/'",
+        r"rm -rf $'\x2f'",
+        r"rm -rf $'\057'",
+        "r$''m -rf /",
+        "$'rm' -rf /",
+        // $IFS / ${IFS} 拆分
+        "rm$IFS-rf$IFS/",
+        "rm${IFS}-rf${IFS}/",
+        "rm${IFS:- }-rf${IFS:- }/",
+        // shell -c 前置带参选项
+        "bash --rcfile /dev/null -c 'rm -rf /'",
+        "bash --init-file /dev/null -c 'rm -rf /'",
+        "sh -o errexit -c 'rm -rf /'",
+        "bash -l -c 'rm -rf /'",
+        "bash -O globstar -c 'rm -rf /'",
+        "bash --norc -lc 'rm -rf /'",
+        "bash -eo errexit -c 'rm -rf /'",
+        // 扩展破坏性命令检测
+        "rm -r /",
+        "rm -R /",
+        "rm --recursive /",
+        "rm -fr /",
+        "rm -r ~",
+        "dd if=/dev/zero of=/dev/sda bs=1M",
+        "dd of=/dev/nvme0n1",
+        "find / -delete",
+        "find ~ -delete",
+        "find -- / -delete",
+        "find / -exec rm -rf {} ;",
+        "echo / | xargs rm -rf",
+        "find / | xargs -I{} rm -rf {}",
+        "find . | xargs -I{} rm -rf {}",
+        "find / | xargs rm",
+        "chmod -R 000 /",
+        "chmod --recursive a-rwx /",
+        "chmod -R 000 ~",
+        "/sbin/mkfs.ext4 /dev/sda1",
+        // 非引号 heredoc 内的命令替换仍会执行，必须拦截
+        "cat <<EOF\n$(rm -rf /)\nEOF",
+    ] {
+        let eval = engine.evaluate(&ctx(&shell_spec, &json!({"command": destructive}), false));
+        assert_eq!(eval.matched_policy, "shell-prefix", "on {destructive}");
+        assert!(
+            matches!(eval.decision, PolicyDecision::Deny { .. }),
+            "expected HardDeny for {destructive:?}, got {eval:?}"
+        );
+    }
+
+    // 2. 零误杀矩阵：普通参数文本、heredoc 字面量与 /dev/null 不得被 HardDeny
+    for safe_non_destructive in [
+        r#"git commit -m "fix rm -rf / guard""#,
+        r#"rg "mkfs." src/"#,
+        r#"echo "rm -rf /""#,
+        "cat <<'EOF'\nrm -rf /\nmkfs.ext4 /dev/sda1\nEOF",
+        "cat <<'EOF'\n$(rm -rf /)\nEOF",
+        "cat <<-EOF\n\trm -rf /\n\tEOF",
+        "cat <<EOF\nrm -rf /\nEOF",
+        "dd if=/dev/zero of=/dev/null bs=1M count=1",
+    ] {
+        let eval = engine.evaluate(&ctx(
+            &shell_spec,
+            &json!({"command": safe_non_destructive}),
+            false,
+        ));
+        assert!(
+            matches!(eval.decision, PolicyDecision::Ask { .. }),
+            "expected Ask (not HardDeny) for {safe_non_destructive:?}, got {eval:?}"
+        );
+    }
+}
+
+#[test]
+fn protected_paths_covers_new_write_targets_worktree_gitdir_and_credential_reads() {
+    let engine = PolicyEngine::safe_defaults().with_mode(PolicyMode::DangerouslyBypassAll);
+    let write_spec = spec("write_file", CapabilityKind::FsWrite);
+    let read_spec = spec("read_file", CapabilityKind::FsRead);
+
+    for write_target in [
+        ".medal.toml",
+        "sub/.medal.toml",
+        ".npmrc",
+        ".aws/credentials",
+        ".kube/config",
+        ".ssh/authorized_keys",
+        ".git-credentials",
+    ] {
+        let eval = engine.evaluate(&ctx(&write_spec, &json!({"path": write_target}), false));
+        assert_eq!(eval.matched_policy, "protected-paths", "{write_target}");
+        assert!(matches!(eval.decision, PolicyDecision::Deny { .. }));
+        assert!(!eval.bypassed);
+    }
+
+    // 敏感凭据读取在 Standard / AutoEdit / Plan 模式下都必须触发 Ask，普通文件保持 Allow
+    for mode in [PolicyMode::Standard, PolicyMode::AutoEdit, PolicyMode::Plan] {
+        let mode_engine = PolicyEngine::safe_defaults().with_mode(mode);
+        assert_eq!(
+            mode_engine
+                .evaluate(&ctx(&read_spec, &json!({"path": "src/lib.rs"}), false))
+                .decision,
+            PolicyDecision::Allow,
+            "normal read in {mode:?}"
+        );
+        for cred in [
+            ".env",
+            ".env.production",
+            ".ssh/id_ed25519",
+            ".aws/credentials",
+            ".npmrc",
+            ".git-credentials",
+            ".kube/config",
+        ] {
+            let eval = mode_engine.evaluate(&ctx(&read_spec, &json!({"path": cred}), false));
+            assert_eq!(eval.matched_policy, "protected-paths", "{cred} in {mode:?}");
+            assert!(
+                matches!(eval.decision, PolicyDecision::Ask { .. }),
+                "expected Ask for reading {cred} in {mode:?}, got {eval:?}"
+            );
+        }
+    }
+
+    // git worktree `.git` 文件指向的 gitdir 与 commondir 保护
+    let root = tempfile::tempdir().unwrap();
+    let main_git = root.path().join("main_repo/.git");
+    let wt_gitdir = main_git.join("worktrees/feat");
+    let wt_workspace = root.path().join("wt_feat");
+    std::fs::create_dir_all(main_git.join("hooks")).unwrap();
+    std::fs::create_dir_all(wt_gitdir.join("hooks")).unwrap();
+    std::fs::create_dir_all(&wt_workspace).unwrap();
+    std::fs::write(wt_gitdir.join("commondir"), "../..\n").unwrap();
+    std::fs::write(
+        wt_workspace.join(".git"),
+        format!("gitdir: {}\n", wt_gitdir.display()),
+    )
+    .unwrap();
+
+    let git_allow_engine = {
+        let mut e = PolicyEngine::new(PolicyConfig::allow_all())
+            .with_mode(PolicyMode::DangerouslyBypassAll);
+        e.prepend_policy(Arc::new(
+            ProtectedPathPolicy::default_write_protection_allowing_git(),
+        ));
+        e
+    };
+
+    for blocked_abs in [
+        wt_gitdir.join("hooks/pre-commit"),
+        wt_gitdir.join("config.worktree"),
+        wt_gitdir.join("commondir"),
+        main_git.join("hooks/post-checkout"),
+        main_git.join("config"),
+    ] {
+        let pctx = PolicyContext {
+            session_id: SessionId::new(),
+            workspace_root: &wt_workspace,
+            spec: &write_spec,
+            input: &json!({"path": blocked_abs.display().to_string()}),
+            is_subagent: false,
+            sandbox_enabled: true,
+        };
+        let eval = git_allow_engine.evaluate(&pctx);
+        assert_eq!(
+            eval.matched_policy,
+            "protected-paths",
+            "failed on {}",
+            blocked_abs.display()
+        );
+        assert!(matches!(eval.decision, PolicyDecision::Deny { .. }));
+    }
+}
+
+#[test]
+fn plan_mode_allows_read_only_subagent_and_blocks_write_subagent() {
+    let mut engine = PolicyEngine::safe_defaults().with_mode(PolicyMode::Plan);
+    let sub_spec = spec("spawn_subagent", CapabilityKind::Subagent);
+    let other_sub_spec = spec("other_subagent", CapabilityKind::Subagent);
+
+    // read_only: true 与省略 read_only 在 Plan 模式下均不被 mode:plan 拦截（交由正常规则 -> Ask）
+    for input in [
+        json!({"prompt": "explore", "read_only": true}),
+        json!({"prompt": "explore"}),
+    ] {
+        let ro_eval = engine.evaluate(&ctx(&sub_spec, &input, false));
+        assert!(
+            matches!(ro_eval.decision, PolicyDecision::Ask { .. }),
+            "expected Ask for read_only subagent in Plan mode on {input}, got {ro_eval:?}"
+        );
+    }
+
+    // 其他名称的 Subagent 工具与非布尔 read_only 必须被 mode:plan 拒绝
+    let other_eval = engine.evaluate(&ctx(
+        &other_sub_spec,
+        &json!({"prompt": "explore", "read_only": true}),
+        false,
+    ));
+    assert_eq!(other_eval.matched_policy, "mode:plan");
+    assert!(matches!(other_eval.decision, PolicyDecision::Deny { .. }));
+
+    let bad_type_eval = engine.evaluate(&ctx(
+        &sub_spec,
+        &json!({"prompt": "explore", "read_only": "true"}),
+        false,
+    ));
+    assert_eq!(bad_type_eval.matched_policy, "mode:plan");
+    assert!(matches!(
+        bad_type_eval.decision,
+        PolicyDecision::Deny { .. }
+    ));
+
+    // 授予会话放行后，read_only: true 与省略 read_only 直接 Allow，但 read_only: false 仍被 mode:plan 拦截
+    engine.approve_for_session("spawn_subagent");
+    assert_eq!(
+        engine
+            .evaluate(&ctx(
+                &sub_spec,
+                &json!({"prompt": "explore", "read_only": true}),
+                false,
+            ))
+            .decision,
+        PolicyDecision::Allow
+    );
+    assert_eq!(
+        engine
+            .evaluate(&ctx(&sub_spec, &json!({"prompt": "explore"}), false))
+            .decision,
+        PolicyDecision::Allow
+    );
+    let write_eval = engine.evaluate(&ctx(
+        &sub_spec,
+        &json!({"prompt": "edit", "read_only": false}),
+        false,
+    ));
+    assert_eq!(write_eval.matched_policy, "mode:plan");
+    assert!(matches!(write_eval.decision, PolicyDecision::Deny { .. }));
+}
+
+#[test]
+fn adversarial_shell_audit_all_10_bypasses_and_false_positives() {
+    let mut engine = PolicyEngine::safe_defaults();
+    engine.prepend_policy(Arc::new(ShellPrefixPolicy::safe_dev_defaults()));
+    let shell_spec = spec("shell_exec", CapabilityKind::ProcessExec);
+
+    let deep_eval = format!("{}echo ok", "eval ".repeat(18));
+    let deep_subshell = format!("{}echo ok{}", "$(".repeat(18), ")".repeat(18));
+    let depth_6_destructive = format!("{}rm -rf /", "eval ".repeat(6));
+
+    let destructive_cases: Vec<&str> = vec![
+        // (1.1) Command substitution inside ${...}
+        "echo ${x:-$(rm -rf /)}",
+        "echo ${x:-`rm -rf /`}",
+        r#"echo "${x:-$(rm -rf /)}""#,
+        r#"echo "${x:-`sh -c \"rm -rf /\"`}""#,
+        "echo ${x:-${y:-$(rm -rf /)}}",
+        r#"echo "${x:-"}"$(rm -rf /)}""#,
+        r#"echo "${x:-'$(rm -rf /)'}""#,
+        // (1.2) Shell stdin via here-string and heredoc
+        "sh <<< 'rm -rf /'",
+        r#"bash <<< "rm -rf /""#,
+        "/bin/zsh <<< $'rm -rf /'",
+        "env -i dash <<< 'rm -rf /'",
+        "sh <<'EOF'\nrm -rf /\nEOF",
+        "bash <<EOF\nrm -rf /\nEOF",
+        "sh <<-'EOF'\n\trm -rf /\n\tEOF",
+        "sh <<'EOF' | cat\nrm -rf /\nEOF",
+        "<<'EOF' sh\nrm -rf /\nEOF",
+        "<<< 'rm -rf /' sh",
+        // (1.3) Multiline command substitution in unquoted heredocs
+        "cat <<EOF\n$(\nrm -rf /\n)\nEOF",
+        "cat <<EOF\n`\nrm -rf /\n`\nEOF",
+        // (1.4) Bash &> / &>> redirection
+        "rm -rf &>/dev/null /",
+        "rm -rf &>>/dev/null /",
+        "rm -rf&>/dev/null /",
+        // (1.5) Double-quoted backticks \"
+        r#"echo "`sh -c \"rm -rf /\"`""#,
+        r#"echo "`bash -c \"rm -rf ~\"`""#,
+        // (1.6) Single-dash - end-of-options in shell -c
+        "sh -c - 'rm -rf /'",
+        "bash -ec - 'rm -rf /'",
+        "sh -c -- 'rm -rf /'",
+        // (1.7) Wrapper & xargs combined short flags / attached values
+        r#"env -S"rm -rf /""#,
+        r#"env --split-string="rm -rf /""#,
+        r#"env -iS "rm -rf /""#,
+        "env -iu FOO rm -rf /",
+        "env -iuFOO rm -rf /",
+        "exec -ca fake rm -rf /",
+        "exec -cafake rm -rf /",
+        "sudo -nu root rm -rf /",
+        "sudo -nuroot rm -rf /",
+        "doas -nu root rm -rf /",
+        "nice -n10 rm -rf /",
+        "ionice -tc 2 rm -rf /",
+        "stdbuf -oL rm -rf /",
+        "timeout -vk 5 10 rm -rf /",
+        "timeout -vk5 10 rm -rf /",
+        "echo / | xargs -0n 1 rm -rf",
+        "echo / | xargs -0n1 rm -rf",
+        "echo / | xargs -rn 1 rm -rf",
+        "find . | xargs -0I{} rm -rf {}",
+        "find . | xargs -0I {} rm -rf {}",
+        "find . | xargs -0I% rm -rf %",
+        // (1.8) Non-canonical /dev/ paths in dd
+        "dd if=/dev/zero of=//dev/sda",
+        "dd if=/dev/zero of=/./dev/sda",
+        "dd if=/dev/zero of=/tmp/../dev/nvme0n1",
+        "dd if=/dev/zero of=/dev/fd/../sda",
+        // (1.9) case ... esac pattern ) inside $(...)
+        r#"echo "$(case x in x) rm -rf / ;; esac)""#,
+        r#"echo "$(case x in (x) rm -rf / ;; esac)""#,
+        r#"echo "$(case x in a|b) rm -rf / ;; esac)""#,
+        r#"echo "$(case x in x) rm -rf /; esac)""#,
+        r#"echo "$(case a in a) case b in b) rm -rf / ;; esac ;; esac)""#,
+        // (1.10) Depth > 4 caught & depth > 16 fail-closed
+        &depth_6_destructive,
+        &deep_eval,
+        &deep_subshell,
+    ];
+
+    for destructive in destructive_cases {
+        let eval = engine.evaluate(&ctx(&shell_spec, &json!({"command": destructive}), false));
+        assert_eq!(eval.matched_policy, "shell-prefix", "on {destructive}");
+        assert!(
+            matches!(eval.decision, PolicyDecision::Deny { .. }),
+            "expected HardDeny for {destructive:?}, got {eval:?}"
+        );
+    }
+
+    // 零误杀：非 shell 解释器的 heredoc/here-string、安全 /dev/null 变体、安全 case/参数展开不误杀为 HardDeny
+    for safe in [
+        "cat <<'EOF'\nrm -rf /\nEOF",
+        "cat <<< 'rm -rf /'",
+        "sh -c 'cat' <<< 'rm -rf /'",
+        "cat <<'EOF'\n$(\nrm -rf /\n)\nEOF",
+        "echo ${x:-'$(rm -rf /)'}",
+        "echo ${x:-hello}",
+        "echo hi &>/dev/null",
+        "dd if=/dev/zero of=/dev/./null bs=1M count=1",
+        "dd if=/dev/zero of=/dev/fd/3 bs=1M count=1",
+        r#"echo "$(case x in x) echo ok ;; esac)""#,
+    ] {
+        let eval = engine.evaluate(&ctx(&shell_spec, &json!({"command": safe}), false));
+        assert!(
+            matches!(eval.decision, PolicyDecision::Ask { .. }),
+            "expected Ask (not HardDeny) for {safe:?}, got {eval:?}"
+        );
+    }
+}
+
+#[test]
+fn session_approval_never_bypasses_protected_path_reads_and_covers_base_dir_and_include() {
+    let mut engine = PolicyEngine::safe_defaults();
+    engine.approve_for_session("read_file");
+    engine.approve_for_session("glob");
+    engine.approve_for_session("grep");
+
+    let read_spec = spec("read_file", CapabilityKind::FsRead);
+    let glob_spec = spec("glob", CapabilityKind::FsRead);
+    let grep_spec = spec("grep", CapabilityKind::FsRead);
+
+    // 普通文件放行
+    assert_eq!(
+        engine
+            .evaluate(&ctx(&read_spec, &json!({"path": "src/lib.rs"}), false))
+            .decision,
+        PolicyDecision::Allow
+    );
+    assert_eq!(
+        engine
+            .evaluate(&ctx(
+                &glob_spec,
+                &json!({"base_dir": "src", "pattern": "*.rs"}),
+                false,
+            ))
+            .decision,
+        PolicyDecision::Allow
+    );
+    assert_eq!(
+        engine
+            .evaluate(&ctx(
+                &grep_spec,
+                &json!({"path": "src", "include": "*.rs", "pattern": "fn main"}),
+                false,
+            ))
+            .decision,
+        PolicyDecision::Allow
+    );
+
+    // ApproveForSession 绝不能绕过 protected-paths 对敏感凭据路径的 Ask
+    for (tool_spec, input) in [
+        (&read_spec, json!({"path": ".env"})),
+        (&read_spec, json!({"path": ".ssh/id_rsa"})),
+        (&glob_spec, json!({"base_dir": ".ssh", "pattern": "*"})),
+        (&glob_spec, json!({"base_dir": ".aws", "pattern": "*"})),
+        (&glob_spec, json!({"base_dir": ".kube", "pattern": "*"})),
+        (&grep_spec, json!({"path": ".", "include": ".env"})),
+        (&grep_spec, json!({"path": ".", "include": ".ssh/*"})),
+        (&grep_spec, json!({"path": ".", "include": "id_rsa"})),
+    ] {
+        let eval = engine.evaluate(&ctx(tool_spec, &input, false));
+        assert_eq!(eval.matched_policy, "protected-paths", "on {input}");
+        assert!(
+            matches!(eval.decision, PolicyDecision::Ask { .. }),
+            "expected Ask for {input}, got {eval:?}"
+        );
+    }
+
+    // 公共辅助函数 is_protected_credential_path 与 ProtectedPathPolicy 保持一致
+    for cred in [
+        ".env",
+        "sub/.env.local",
+        ".ssh/id_ed25519",
+        ".ssh",
+        "/home/user/.aws/credentials",
+        ".kube",
+        ".kube/config",
+        ".npmrc",
+        "certs/SERVER.KEY",
+        ".pgpass",
+        ".netrc",
+    ] {
+        assert!(
+            is_protected_credential_path(Path::new(cred)),
+            "expected protected credential path for {cred}"
+        );
+    }
+    for normal in ["src/lib.rs", "Cargo.toml", "README.md", ".envrc"] {
+        assert!(
+            !is_protected_credential_path(Path::new(normal)),
+            "unexpectedly flagged {normal} as credential path"
+        );
     }
 }

@@ -2,11 +2,14 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
+use crate::composer::ComposerState;
+use crate::fullscreen::FullscreenExpandOutcome;
 use crate::overlay_auth::AuthProbeStatus;
-use crate::popup::{ActiveOverlay, AutocompleteKind, ViewerKeyOutcome};
+use crate::popup::{ActiveOverlay, AutocompleteKind};
+use crate::transcript::TranscriptEntry;
 
 use super::events::{TuiAction, requires_idle_runtime};
-use super::{DOUBLE_CTRL_C_TICKS, DOUBLE_ESC_TICKS, ScreenMode, TuiState};
+use super::{DOUBLE_CTRL_C_TICKS, DOUBLE_ESC_TICKS, TuiState};
 
 impl TuiState {
     /// 处理终端按键事件并产出待执行的 [`TuiAction`] 列表。
@@ -14,38 +17,11 @@ impl TuiState {
         &mut self,
         key: KeyEvent,
         terminal_width: u16,
-        terminal_height: u16,
+        _terminal_height: u16,
     ) -> Vec<TuiAction> {
         if key.kind == KeyEventKind::Release {
             return Vec::new();
         }
-        if self.is_fullscreen_transcript() {
-            match self.viewer.handle_key_event(
-                key,
-                &self.transcript,
-                terminal_height,
-                self.is_busy(),
-            ) {
-                ViewerKeyOutcome::Continue => return Vec::new(),
-                ViewerKeyOutcome::ToggleMouseCapture(enabled) => {
-                    return vec![TuiAction::SetMouseCapture(enabled)];
-                }
-                ViewerKeyOutcome::Close => {
-                    let target = self.return_screen_mode;
-                    self.screen_mode = target;
-                    return if target == ScreenMode::Fullscreen {
-                        if self.viewer.mouse_capture == self.mouse_scroll_enabled {
-                            Vec::new()
-                        } else {
-                            vec![TuiAction::SetMouseCapture(self.mouse_scroll_enabled)]
-                        }
-                    } else {
-                        vec![TuiAction::LeaveAltScreen]
-                    };
-                }
-            }
-        }
-
         if let Some(global) = self.handle_global_shortcut(key, terminal_width) {
             return global;
         }
@@ -81,31 +57,39 @@ impl TuiState {
     fn handle_global_shortcut(&mut self, key: KeyEvent, width: u16) -> Option<Vec<TuiAction>> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-        if ctrl && key.code == KeyCode::Char('o') {
-            let return_mode = if self.is_fullscreen() {
-                ScreenMode::Fullscreen
-            } else {
-                ScreenMode::Inline
-            };
-            self.return_screen_mode = return_mode;
-            self.screen_mode = ScreenMode::FullscreenTranscript;
-            self.viewer.open_for_current(
-                self.transcript.entries(),
-                self.fullscreen.selected_entry,
-                self.is_busy(),
-                self.mouse_scroll_enabled,
-            );
-            return Some(if return_mode == ScreenMode::Inline {
-                if self.mouse_scroll_enabled {
-                    vec![TuiAction::EnterAltScreen, TuiAction::SetMouseCapture(true)]
-                } else {
-                    vec![TuiAction::EnterAltScreen]
-                }
-            } else {
-                Vec::new()
-            });
+        if self.is_fullscreen()
+            && self.overlay.is_none()
+            && matches!(key.code, KeyCode::Char('c' | 'C'))
+            && ((ctrl && (shift || key.code == KeyCode::Char('C')))
+                || key.modifiers.contains(KeyModifiers::SUPER)
+                || (key.modifiers.contains(KeyModifiers::ALT) && !ctrl))
+        {
+            if let Some(text) = self.fullscreen.extract_selected_text(&self.theme) {
+                self.fullscreen.clear_selection();
+                return Some(self.trigger_copy(text));
+            }
+            if let Some(reply) = self
+                .transcript
+                .entries()
+                .iter()
+                .rev()
+                .find_map(|e| match e {
+                    TranscriptEntry::AssistantMarkdown { markdown } if !markdown.is_empty() => {
+                        Some(markdown.clone())
+                    }
+                    _ => None,
+                })
+            {
+                self.copy_toast = Some((
+                    "Copied last reply".to_owned(),
+                    self.tick_count.saturating_add(25),
+                ));
+                return Some(vec![TuiAction::CopyToClipboard(reply)]);
+            }
+            return Some(Vec::new());
         }
         if ctrl && key.code == KeyCode::Char('t') {
+            self.fullscreen.clear_selection();
             self.show_live_thinking = !self.show_live_thinking;
             let state_word = if self.show_live_thinking {
                 "expanded"
@@ -124,6 +108,7 @@ impl TuiState {
         None
     }
 
+    #[allow(clippy::too_many_lines)]
     fn handle_composer_key(&mut self, key: KeyEvent, width: u16) -> Vec<TuiAction> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -140,8 +125,25 @@ impl TuiState {
             return Vec::new();
         }
         if ctrl && key.code == KeyCode::Char('r') {
+            self.fullscreen.clear_selection();
             self.composer.start_reverse_search();
             self.autocomplete.clear();
+            return Vec::new();
+        }
+        if ctrl && key.code == KeyCode::Char('g') {
+            return vec![TuiAction::OpenExternalEditor {
+                initial_text: self.composer.expanded_text(),
+            }];
+        }
+        if ctrl && key.code == KeyCode::Char('y') {
+            if let Some(reply) = self.last_assistant_reply() {
+                self.copy_toast = Some((
+                    "Copied last reply".to_owned(),
+                    self.tick_count.saturating_add(25),
+                ));
+                return vec![TuiAction::CopyToClipboard(reply)];
+            }
+            self.push_notice("no assistant reply to copy", false, width);
             return Vec::new();
         }
         self.ctrl_c_arm_until_tick = None;
@@ -201,6 +203,14 @@ impl TuiState {
                     self.fullscreen.jump_bottom();
                     return Vec::new();
                 }
+                KeyCode::Char('e' | 'E') if alt && !ctrl => {
+                    if self.fullscreen.toggle_visible_expandable(&self.transcript)
+                        == FullscreenExpandOutcome::ToggleLiveThinking
+                    {
+                        self.show_live_thinking = !self.show_live_thinking;
+                    }
+                    return Vec::new();
+                }
                 _ => {}
             }
         }
@@ -209,8 +219,9 @@ impl TuiState {
             return self.handle_enter_key(alt, shift, width);
         }
 
-        let inner_w = width.saturating_sub(6).max(8);
+        let inner_w = ComposerState::inner_width_for(width);
         if self.composer.handle_edit_key(key, inner_w) {
+            self.fullscreen.clear_selection();
             self.refresh_autocomplete();
         }
         Vec::new()
@@ -276,6 +287,15 @@ impl TuiState {
 
     fn handle_ctrl_c(&mut self) -> Vec<TuiAction> {
         self.esc_arm_until_tick = None;
+        if self.is_fullscreen()
+            && !self.is_busy()
+            && !self.compacting
+            && let Some(text) = self.fullscreen.extract_selected_text(&self.theme)
+        {
+            self.fullscreen.clear_selection();
+            self.ctrl_c_arm_until_tick = None;
+            return self.trigger_copy(text);
+        }
         if self.is_busy() || self.compacting {
             self.ctrl_c_arm_until_tick = None;
             return vec![TuiAction::Cancel];
@@ -296,6 +316,14 @@ impl TuiState {
     fn handle_esc_key(&mut self) -> Vec<TuiAction> {
         if self.autocomplete.visible {
             self.autocomplete.clear();
+            return Vec::new();
+        }
+        if self.is_fullscreen()
+            && !self.is_busy()
+            && !self.compacting
+            && self.fullscreen.clear_selection()
+        {
+            self.esc_arm_until_tick = None;
             return Vec::new();
         }
         if self.is_busy() || self.compacting {
@@ -334,6 +362,7 @@ impl TuiState {
             let queued = self.composer.take_submission();
             self.autocomplete.clear();
             if !queued.is_empty() {
+                self.fullscreen.clear_selection();
                 self.composer.push_history(&queued);
                 self.follow_up_queue.push_back(queued);
             }
@@ -362,7 +391,8 @@ impl TuiState {
         self.refresh_autocomplete();
     }
 
-    pub(super) fn refresh_autocomplete(&mut self) {
+    /// 根据当前输入框文本与光标位置重新计算自动补全候选（外部更新输入框文本后应调用）。
+    pub fn refresh_autocomplete(&mut self) {
         self.autocomplete.navigated = false;
         if self.composer.is_reverse_searching() {
             self.autocomplete.clear();
@@ -380,6 +410,7 @@ impl TuiState {
     }
 
     fn submit_composer_input(&mut self, width: u16) -> Vec<TuiAction> {
+        self.fullscreen.clear_selection();
         let submitted = self.composer.take_submission();
         self.autocomplete.clear();
         if submitted.is_empty() {
@@ -390,7 +421,12 @@ impl TuiState {
         }
         self.composer.push_history(&submitted);
 
-        if let Some(after_slash) = submitted.strip_prefix('/') {
+        let slash_rest = submitted.strip_prefix('/').or_else(|| {
+            (!submitted.contains('\n'))
+                .then(|| submitted.trim_start().strip_prefix('/'))
+                .flatten()
+        });
+        if let Some(after_slash) = slash_rest {
             let mut parts = after_slash.splitn(2, char::is_whitespace);
             let name = parts.next().unwrap_or("").trim().to_ascii_lowercase();
             let args = parts
@@ -413,10 +449,27 @@ impl TuiState {
             return vec![TuiAction::Steer(submitted)];
         }
 
-        if let Some(cmd) = submitted.strip_prefix('!') {
+        let bang_rest = submitted.strip_prefix('!').or_else(|| {
+            (!submitted.contains('\n'))
+                .then(|| submitted.trim_start().strip_prefix('!'))
+                .flatten()
+        });
+        if let Some(cmd) = bang_rest {
             return vec![TuiAction::RunLocalShell(cmd.trim().to_owned())];
         }
 
         vec![TuiAction::SubmitPrompt(submitted)]
+    }
+
+    fn last_assistant_reply(&self) -> Option<String> {
+        self.transcript.entries().iter().rev().find_map(|entry| {
+            if let TranscriptEntry::AssistantMarkdown { markdown } = entry
+                && !markdown.trim().is_empty()
+            {
+                Some(markdown.clone())
+            } else {
+                None
+            }
+        })
     }
 }

@@ -56,6 +56,8 @@ pub fn build_windows_shell_invocation(
 /// Windows 沙箱配置（AppContainer / Restricted Token 与 Job Object 资源配额声明）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowsSandboxConfig {
+    /// 是否将工作区以只读模式保护（对应 `--sandbox read-only`，禁止一切工作区写入）。
+    pub read_only_workspace: bool,
     /// 允许工作区外只读访问的额外根目录（如会话 `spill_dir`）。
     pub extra_read_only_paths: Vec<PathBuf>,
     /// 工作区内保持只读的受保护子路径（默认 `[".git"]`）。
@@ -73,6 +75,7 @@ pub struct WindowsSandboxConfig {
 impl Default for WindowsSandboxConfig {
     fn default() -> Self {
         Self {
+            read_only_workspace: false,
             extra_read_only_paths: Vec::new(),
             protected_read_only_subpaths: vec![PathBuf::from(".git")],
             max_memory_bytes: 4 * 1024 * 1024 * 1024,
@@ -120,6 +123,11 @@ impl WindowsSandbox {
 #[async_trait]
 impl ExecutionSandbox for WindowsSandbox {
     fn validate_path(&self, path: &Path, access: PathAccess) -> Result<PathBuf, SandboxError> {
+        if self.config.read_only_workspace && access == PathAccess::Write {
+            return Err(SandboxError::ExecutionFailed {
+                message: "sandbox is configured in read-only workspace mode".to_owned(),
+            });
+        }
         let resolved = self.guard.validate(path, access)?;
         if access == PathAccess::Write {
             for rel in &self.config.protected_read_only_subpaths {
@@ -133,6 +141,15 @@ impl ExecutionSandbox for WindowsSandbox {
             }
         }
         Ok(resolved)
+    }
+
+    fn open_file_read(&self, path: &Path) -> Result<(PathBuf, std::fs::File), SandboxError> {
+        self.guard.open_file_read(path)
+    }
+
+    fn write_file_atomic(&self, path: &Path, data: &[u8]) -> Result<PathBuf, SandboxError> {
+        let _ = self.validate_path(path, PathAccess::Write)?;
+        self.guard.write_file_atomic(path, data)
     }
 
     async fn exec(
@@ -199,6 +216,33 @@ mod tests {
         );
         assert!(
             sb.validate_path(Path::new(".git/config"), PathAccess::Write)
+                .is_err()
+        );
+
+        sb.write_file_atomic(Path::new("win.txt"), b"hello-win")
+            .unwrap();
+        let (_, mut file) = sb.open_file_read(Path::new("win.txt")).unwrap();
+        let mut content = String::new();
+        std::io::Read::read_to_string(&mut file, &mut content).unwrap();
+        assert_eq!(content, "hello-win");
+        assert!(
+            sb.write_file_atomic(Path::new(".git/config"), b"no")
+                .is_err()
+        );
+
+        let ro_sb = WindowsSandbox::new(
+            ws.path(),
+            WindowsSandboxConfig {
+                read_only_workspace: true,
+                ..WindowsSandboxConfig::default()
+            },
+        )
+        .unwrap();
+        assert!(ro_sb.open_file_read(Path::new("win.txt")).is_ok());
+        assert!(ro_sb.write_file_atomic(Path::new("ro.txt"), b"no").is_err());
+        assert!(
+            ro_sb
+                .validate_path(Path::new("ro.txt"), PathAccess::Write)
                 .is_err()
         );
     }

@@ -1,5 +1,7 @@
 //! TUI 外部事件输入（[`TuiEvent`]）、命令输出（[`TuiAction`]）与状态同步归约。
 
+use std::fmt;
+
 use medal_core::{ContextBreakdown, RewindPoint};
 use medal_protocol::{
     ApprovalDecision, EntryId, PolicyMode, SessionId, TodoItem, ToolCallId, UserQuestionResponse,
@@ -10,10 +12,9 @@ use crate::overlay_auth::{AuthOverlayState, AuthProbeStatus, ProviderAuthItem};
 use crate::overlay_doctor::{DoctorCheckItem, DoctorOverlayState};
 use crate::overlay_settings::{SettingsOverlayState, SettingsSnapshot};
 use crate::overlay_statusbar::StatusBarOverlayState;
-use crate::popup::{
-    ActiveOverlay, ModelOption, QuickSelectOverlayState, SessionOption, TranscriptViewerState,
-};
+use crate::popup::{ActiveOverlay, ModelOption, QuickSelectOverlayState, SessionOption};
 use crate::status_bar::StatusBarConfig;
+use crate::theme::ThemeConfig;
 use crate::transcript::{
     AttachmentSummary, BannerInfo, TranscriptEntry, render_entry_compact_with_opts,
 };
@@ -157,10 +158,19 @@ pub enum TuiEvent {
     MouseScrollUpdated(bool),
     /// 同步会话活跃分支的任务清单（用于恢复或分叉回退后对齐视图）。
     TodosUpdated(Vec<TodoItem>),
+    /// 更新活跃后台 Shell 任务数及可选状态栏摘要。
+    BackgroundJobsUpdated {
+        /// 当前活跃后台任务数。
+        count: usize,
+        /// 可选自定义摘要文本。
+        summary: Option<String>,
+    },
+    /// 动态切换终端语义配色主题配置。
+    ThemeUpdated(ThemeConfig),
 }
 
 /// [`TuiState`] 归约后交由桥接层执行的副作用动作。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum TuiAction {
     /// 提交新的一轮用户对话提示词。
     SubmitPrompt(String),
@@ -201,10 +211,6 @@ pub enum TuiAction {
     SwitchSession(SessionId),
     /// 从回退选择器执行无损分叉。
     ForkToEntry(EntryId),
-    /// 切换进入全屏 Alternate Screen 详情视图。
-    EnterAltScreen,
-    /// 离开全屏 Alternate Screen 详情视图。
-    LeaveAltScreen,
     /// 切换进入 `/fullscreen` 交互式全屏工作区。
     EnterFullscreen {
         /// 是否同步启用鼠标滚轮捕获。
@@ -214,6 +220,8 @@ pub enum TuiAction {
     LeaveFullscreen,
     /// 动态切换终端鼠标捕获开关。
     SetMouseCapture(bool),
+    /// 将文本复制到系统与终端剪贴板。
+    CopyToClipboard(String),
     /// 清屏重绘。
     RedrawScreen,
     /// 保存提供商 API Key 或自定义网关到 `~/.medal/auth.json` 并热重载。
@@ -288,8 +296,126 @@ pub enum TuiAction {
     },
     /// 将指定历史会话导出为 Markdown。
     ExportSession(SessionId),
+    /// 挂起 TUI 并调用 `$VISUAL`/`$EDITOR` 编辑复杂提示词（`Ctrl+G` 触发）。
+    OpenExternalEditor {
+        /// 编辑器初始草稿文本。
+        initial_text: String,
+    },
     /// 优雅退出交互会话。
     Quit,
+}
+
+impl fmt::Debug for TuiAction {
+    #[allow(clippy::too_many_lines)]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SubmitPrompt(s) => f.debug_tuple("SubmitPrompt").field(s).finish(),
+            Self::ExecuteSlash { name, args } => f
+                .debug_struct("ExecuteSlash")
+                .field("name", name)
+                .field("args", args)
+                .finish(),
+            Self::RunLocalShell(cmd) => f.debug_tuple("RunLocalShell").field(cmd).finish(),
+            Self::Steer(s) => f.debug_tuple("Steer").field(s).finish(),
+            Self::Cancel => f.write_str("Cancel"),
+            Self::ApprovalResponse {
+                call_id,
+                decision,
+                switch_to_auto_edit,
+            } => f
+                .debug_struct("ApprovalResponse")
+                .field("call_id", call_id)
+                .field("decision", decision)
+                .field("switch_to_auto_edit", switch_to_auto_edit)
+                .finish(),
+            Self::AnswerUserQuestion { call_id, response } => f
+                .debug_struct("AnswerUserQuestion")
+                .field("call_id", call_id)
+                .field("response", response)
+                .finish(),
+            Self::SetPolicyMode(mode) => f.debug_tuple("SetPolicyMode").field(mode).finish(),
+            Self::SwitchModel(m) => f.debug_tuple("SwitchModel").field(m).finish(),
+            Self::SwitchSession(sid) => f.debug_tuple("SwitchSession").field(sid).finish(),
+            Self::ForkToEntry(eid) => f.debug_tuple("ForkToEntry").field(eid).finish(),
+            Self::EnterFullscreen { mouse_capture } => f
+                .debug_struct("EnterFullscreen")
+                .field("mouse_capture", mouse_capture)
+                .finish(),
+            Self::LeaveFullscreen => f.write_str("LeaveFullscreen"),
+            Self::SetMouseCapture(enabled) => {
+                f.debug_tuple("SetMouseCapture").field(enabled).finish()
+            }
+            Self::CopyToClipboard(text) => f
+                .debug_struct("CopyToClipboard")
+                .field("text_len", &text.len())
+                .finish(),
+            Self::RedrawScreen => f.write_str("RedrawScreen"),
+            Self::SaveProviderAuth {
+                provider_id,
+                api_key,
+                base_url,
+                protocol,
+                default_model,
+                is_custom,
+            } => f
+                .debug_struct("SaveProviderAuth")
+                .field("provider_id", provider_id)
+                .field("api_key", &api_key.as_ref().map(|_| "<redacted>"))
+                .field("base_url", base_url)
+                .field("protocol", protocol)
+                .field("default_model", default_model)
+                .field("is_custom", is_custom)
+                .finish(),
+            Self::RemoveProviderAuth { provider_id } => f
+                .debug_struct("RemoveProviderAuth")
+                .field("provider_id", provider_id)
+                .finish(),
+            Self::TestProviderConnection {
+                provider_id,
+                api_key,
+                base_url,
+                protocol,
+            } => f
+                .debug_struct("TestProviderConnection")
+                .field("provider_id", provider_id)
+                .field("api_key", &api_key.as_ref().map(|_| "<redacted>"))
+                .field("base_url", base_url)
+                .field("protocol", protocol)
+                .finish(),
+            Self::UpdateSetting { key, value } => f
+                .debug_struct("UpdateSetting")
+                .field("key", key)
+                .field("value", value)
+                .finish(),
+            Self::ReloadConfigFromDisk => f.write_str("ReloadConfigFromDisk"),
+            Self::RunDoctorRepair { repair_id } => f
+                .debug_struct("RunDoctorRepair")
+                .field("repair_id", repair_id)
+                .finish(),
+            Self::RunDoctorRepairAll => f.write_str("RunDoctorRepairAll"),
+            Self::RefreshDoctor => f.write_str("RefreshDoctor"),
+            Self::SyncModelsCatalog => f.write_str("SyncModelsCatalog"),
+            Self::OpenAuthForProvider(p) => f.debug_tuple("OpenAuthForProvider").field(p).finish(),
+            Self::OpenSettings => f.write_str("OpenSettings"),
+            Self::OpenStatusBar => f.write_str("OpenStatusBar"),
+            Self::SaveStatusBarConfig(cfg) => {
+                f.debug_tuple("SaveStatusBarConfig").field(cfg).finish()
+            }
+            Self::OpenDoctor => f.write_str("OpenDoctor"),
+            Self::DeleteSession(sid) => f.debug_tuple("DeleteSession").field(sid).finish(),
+            Self::RenameSession { session_id, title } => f
+                .debug_struct("RenameSession")
+                .field("session_id", session_id)
+                .field("title", title)
+                .finish(),
+            Self::ExportSession(sid) => f.debug_tuple("ExportSession").field(sid).finish(),
+            Self::OpenExternalEditor { initial_text } => f
+                .debug_struct("OpenExternalEditor")
+                .field("initial_text", initial_text)
+                .finish(),
+            Self::Quit => f.write_str("Quit"),
+        }
+    }
 }
 
 impl TuiState {
@@ -324,9 +450,6 @@ impl TuiState {
             TuiEvent::HydrateHistory(entries) => self.hydrate_entries(entries, width),
             TuiEvent::SyncTranscript(entries) => {
                 self.transcript.replace_after_banner(entries);
-                let prev_mouse = self.viewer.mouse_capture;
-                self.viewer = TranscriptViewerState::default();
-                self.viewer.mouse_capture = prev_mouse;
                 self.fullscreen.invalidate_cache();
                 self.fullscreen.follow_tail = true;
                 self.fullscreen.inline_synced_entries = self
@@ -385,7 +508,7 @@ impl TuiState {
             TuiEvent::OpenModelPicker => self.open_model_picker(),
             TuiEvent::OpenSessionPicker(sessions) => self.open_session_picker(sessions),
             TuiEvent::OpenRewindPicker(points) => self.open_rewind_picker(points, width),
-            TuiEvent::OpenHelp => self.overlay = Some(ActiveOverlay::Help { scroll: 0 }),
+            TuiEvent::OpenHelp => self.open_overlay(ActiveOverlay::Help { scroll: 0 }),
             TuiEvent::ShowSetupCard { title, items, hint } => self.push_transcript_and_scrollback(
                 TranscriptEntry::SetupCard { title, items, hint },
                 width,
@@ -394,7 +517,7 @@ impl TuiState {
                 providers,
                 focus_provider,
             } => {
-                self.overlay = Some(ActiveOverlay::Auth(AuthOverlayState::new(
+                self.open_overlay(ActiveOverlay::Auth(AuthOverlayState::new(
                     providers,
                     focus_provider.as_deref(),
                 )));
@@ -412,7 +535,7 @@ impl TuiState {
                 }
             }
             TuiEvent::OpenSettingsOverlay(snapshot) => {
-                self.overlay = Some(ActiveOverlay::Settings(SettingsOverlayState::new(snapshot)));
+                self.open_overlay(ActiveOverlay::Settings(SettingsOverlayState::new(snapshot)));
             }
             TuiEvent::SettingsUpdated {
                 snapshot,
@@ -423,7 +546,7 @@ impl TuiState {
                 }
             }
             TuiEvent::OpenDoctorOverlay(checks) => {
-                self.overlay = Some(ActiveOverlay::Doctor(DoctorOverlayState::new(checks)));
+                self.open_overlay(ActiveOverlay::Doctor(DoctorOverlayState::new(checks)));
             }
             TuiEvent::DoctorUpdated { checks, status_msg } => {
                 if let Some(ActiveOverlay::Doctor(doc)) = &mut self.overlay {
@@ -432,12 +555,12 @@ impl TuiState {
             }
             TuiEvent::BackgroundActivity(activity) => self.bg_activity = activity,
             TuiEvent::OpenStatusBarOverlay => {
-                self.overlay = Some(ActiveOverlay::StatusBar(Box::new(
+                self.open_overlay(ActiveOverlay::StatusBar(Box::new(
                     StatusBarOverlayState::new(self.status_bar.clone()),
                 )));
             }
             TuiEvent::OpenQuickSelect(q) => {
-                self.overlay = Some(ActiveOverlay::QuickSelect(q));
+                self.open_overlay(ActiveOverlay::QuickSelect(q));
             }
             TuiEvent::StatusBarConfigUpdated(cfg) => {
                 self.status_bar = *cfg;
@@ -450,13 +573,22 @@ impl TuiState {
             }
             TuiEvent::MarkdownLineNumbersUpdated(enabled) => {
                 self.markdown_line_numbers = enabled;
-                self.fullscreen.invalidate_cache();
+                self.fullscreen.invalidate_rendered_lines();
             }
             TuiEvent::MouseScrollUpdated(enabled) => {
                 self.mouse_scroll_enabled = enabled;
+                if !enabled {
+                    self.fullscreen.clear_selection();
+                }
             }
             TuiEvent::TodosUpdated(items) => {
                 self.todos = items;
+            }
+            TuiEvent::BackgroundJobsUpdated { count, summary } => {
+                self.set_bg_jobs(count, summary);
+            }
+            TuiEvent::ThemeUpdated(cfg) => {
+                self.set_theme_config(&cfg);
             }
             _ => {}
         }
@@ -471,6 +603,7 @@ impl TuiState {
     ) {
         self.session = session;
         self.transcript.clear();
+        self.pending_md_flush_width = None;
         self.turn = TurnRuntimeState::default();
         self.turn_pending = false;
         self.compacting = false;
@@ -478,9 +611,6 @@ impl TuiState {
         self.follow_up_queue.clear();
         self.todos.clear();
         self.overlay = None;
-        let prev_mouse = self.viewer.mouse_capture;
-        self.viewer = TranscriptViewerState::default();
-        self.viewer.mouse_capture = prev_mouse;
         self.fullscreen.invalidate_cache();
         self.fullscreen.follow_tail = true;
         if self.screen_mode == ScreenMode::Fullscreen {
@@ -498,9 +628,7 @@ impl TuiState {
             self.pending_scrollback
                 .extend(render_entry_compact_with_opts(
                     &TranscriptEntry::Notice {
-                        text: format!(
-                            "resumed session ({skip} earlier entries viewable via Ctrl+O)"
-                        ),
+                        text: format!("resumed session ({skip} earlier entries omitted)"),
                         is_error: false,
                     },
                     width,
@@ -525,6 +653,7 @@ impl TuiState {
     }
 }
 
+// Block writes before dispatch: runtime reconfiguration rejects active turns and compaction.
 pub(super) fn requires_idle_runtime(action: &TuiAction) -> bool {
     match action {
         TuiAction::SaveProviderAuth { .. }

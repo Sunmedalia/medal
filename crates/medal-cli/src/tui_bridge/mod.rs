@@ -10,20 +10,22 @@ mod tests;
 use std::io::{self, BufWriter, Stdout};
 use std::time::{Duration, Instant};
 
-use crossterm::event::{Event as CrosstermEvent, EventStream, KeyEventKind, MouseEventKind};
-use futures::{FutureExt, StreamExt};
+use crossterm::event::{
+    Event as CrosstermEvent, EventStream, KeyEventKind, MouseButton, MouseEventKind,
+};
+use futures::StreamExt;
 use medal_core::ThinkingConfig;
 use medal_protocol::{AgentEvent, PolicyMode};
 use medal_provider::{ModelCatalog, ModelPricing};
 use medal_tui::{
-    CrosstermSurface, InlineTerminal, LiveTurnView, ScreenMode, TerminalGuard, TuiAction, TuiEvent,
-    TuiState, desired_viewport_height, hydrate_from_entries, render_fullscreen_workspace,
+    CrosstermSurface, InlineTerminal, ScreenMode, TerminalGuard, TuiAction, TuiEvent, TuiState,
+    desired_viewport_height, hydrate_from_entries, render_fullscreen_workspace,
     render_inline_viewport, spawn_workspace_indexer,
 };
 use tokio::sync::mpsc;
 
 use crate::auth::AuthStore;
-use crate::commands::builtin::current_git_branch;
+use crate::commands::builtin::current_git_branch_async;
 use crate::config::{FileConfig, ResolvedConfig};
 use crate::controller::SessionController;
 use crate::doctor::StartupIssue;
@@ -35,7 +37,7 @@ use crate::tui_ops::{
 use crate::wiring::WiredSession;
 
 pub(crate) use actions::apply_screen_actions;
-use actions::dispatch_actions;
+use actions::{dispatch_actions, spawn_os_clipboard_worker};
 pub(crate) use session_ops::{
     build_session_info, flush_sink_to_state, open_session_picker, save_history_lines,
 };
@@ -181,6 +183,7 @@ impl TurnRestoreGuard {
 pub(crate) struct BridgeCtx {
     pub(crate) ctrl: SessionController,
     pub(crate) terminal: TuiTerminal,
+    pub(crate) event_stream: Option<EventStream>,
     pub(crate) state: TuiState,
     restore_guard: TurnRestoreGuard,
     history_path: std::path::PathBuf,
@@ -189,6 +192,64 @@ pub(crate) struct BridgeCtx {
     pub(crate) catalog_syncing: bool,
     pub(crate) sandbox_installing: bool,
     pub(crate) gateway_refresh_pending: bool,
+    pub(crate) discovery_inflight:
+        std::collections::HashMap<String, ((u64, u64), String, medal_provider::WireProtocol)>,
+    pub(crate) clipboard_tx: Option<mpsc::Sender<String>>,
+}
+
+async fn build_initial_tui_state(
+    ctrl: &SessionController,
+    init_w: u16,
+    history_path: &std::path::Path,
+) -> Result<TuiState, CliError> {
+    let snap = ctrl.wired.handle.snapshot().await?;
+    let mut state = TuiState::new(
+        build_tui_config(ctrl),
+        build_session_info(ctrl, &snap).await,
+        collect_slash_items(&ctrl.registry),
+        collect_model_options_with_auth(ctrl),
+        init_w,
+    );
+    state.show_live_thinking = ctrl.cfg.show_live_thinking;
+    state.set_theme_config(&ctrl.cfg.tui_theme);
+    state.apply_tui_event(
+        TuiEvent::ProviderListUpdated(collect_provider_ids(ctrl)),
+        init_w,
+    );
+    if !snap.todos.is_empty() {
+        state.apply_tui_event(TuiEvent::TodosUpdated(snap.todos.clone()), init_w);
+    }
+    emit_initial_setup_card(ctrl, &mut state, init_w);
+    if !ctrl.cfg.ephemeral {
+        state.composer.set_history(load_history_lines(history_path));
+    }
+    if ctrl.wired.head_entry_id.is_some() {
+        let entries = ctrl.wired.handle.active_branch().await?;
+        let hydrated = hydrate_from_entries(&entries, ctrl.cfg.catalog_entry.pricing);
+        state.apply_tui_event(TuiEvent::HydrateHistory(hydrated), init_w);
+    }
+    Ok(state)
+}
+
+impl BridgeCtx {
+    /// 先销毁活跃 `EventStream` 再挂起终端运行外部子进程（`$EDITOR` / `!shell`），
+    /// 返回后再重建 `EventStream`，彻底消除后台 stdin 读取线程竞态。
+    pub(super) async fn suspend_for_external<F, Fut, T>(&mut self, f: F) -> Result<T, CliError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = T>,
+    {
+        let had_stream = self.event_stream.take().is_some();
+        let res = self
+            .terminal
+            .suspend_for_external(f)
+            .await
+            .map_err(map_tui_err);
+        if had_stream {
+            self.event_stream = Some(EventStream::new());
+        }
+        res
+    }
 }
 
 /// 启动富终端 Inline TUI 交互会话，统一驱动按键流、智能体事件流、异步索引与审批面板。
@@ -217,45 +278,19 @@ pub async fn run_tui_session(
         provider_ready,
         startup_issues,
     );
-    let snap = ctrl.wired.handle.snapshot().await?;
     let init_w = current_terminal_width(&terminal);
-
-    let mut state = TuiState::new(
-        build_tui_config(&ctrl),
-        build_session_info(&ctrl, &snap),
-        collect_slash_items(&ctrl.registry),
-        collect_model_options_with_auth(&ctrl),
-        init_w,
-    );
-    state.apply_tui_event(
-        TuiEvent::ProviderListUpdated(collect_provider_ids(&ctrl)),
-        init_w,
-    );
-    if !snap.todos.is_empty() {
-        state.apply_tui_event(TuiEvent::TodosUpdated(snap.todos.clone()), init_w);
-    }
-    emit_initial_setup_card(&ctrl, &mut state, init_w);
-
     let history_path = ctrl.cfg.medal_home.join("history.txt");
-    if !cfg.ephemeral {
-        state
-            .composer
-            .set_history(load_history_lines(&history_path));
-    }
-
-    if ctrl.wired.head_entry_id.is_some() {
-        let entries = ctrl.wired.handle.active_branch().await?;
-        let hydrated = hydrate_from_entries(&entries, ctrl.cfg.catalog_entry.pricing);
-        state.apply_tui_event(TuiEvent::HydrateHistory(hydrated), init_w);
-    }
+    let state = build_initial_tui_state(&ctrl, init_w, &history_path).await?;
 
     let (file_tx, mut file_rx) = mpsc::channel(4);
     spawn_workspace_indexer(ctrl.cfg.workspace_root.clone(), file_tx);
     let (bg_tx, mut bg_rx) = mpsc::channel(8);
+    let (clipboard_tx, clipboard_handle) = spawn_os_clipboard_worker();
 
     let mut ctx = Box::new(BridgeCtx {
         ctrl,
         terminal,
+        event_stream: None,
         state,
         restore_guard: TurnRestoreGuard::default(),
         history_path,
@@ -264,7 +299,10 @@ pub async fn run_tui_session(
         catalog_syncing: false,
         sandbox_installing: false,
         gateway_refresh_pending: false,
+        discovery_inflight: std::collections::HashMap::new(),
+        clipboard_tx: Some(clipboard_tx),
     });
+    tui_ops::spawn_saved_provider_discoveries(&mut ctx);
 
     let loop_res: Result<(), CliError> = async {
         if let Some(first) = initial_prompt
@@ -292,6 +330,8 @@ pub async fn run_tui_session(
             current_terminal_width(&ctx.terminal),
         )
         .await;
+    drop(ctx.clipboard_tx.take());
+    let _ = tokio::time::timeout(Duration::from_millis(500), clipboard_handle).await;
     if !ctx.ctrl.cfg.ephemeral
         && let Err(err) = save_history_lines(&ctx.history_path, ctx.state.composer.history())
     {
@@ -365,76 +405,258 @@ const fn is_streamable_agent_event(event: &AgentEvent) -> bool {
     )
 }
 
-async fn handle_crossterm_burst(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MouseBurstKind {
+    Moved,
+    Scroll,
+    LeftDrag,
+    Other,
+}
+
+pub(super) fn classify_mouse_burst(evt: &CrosstermEvent) -> MouseBurstKind {
+    let CrosstermEvent::Mouse(m) = evt else {
+        return MouseBurstKind::Other;
+    };
+    match m.kind {
+        MouseEventKind::Moved => MouseBurstKind::Moved,
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => MouseBurstKind::Scroll,
+        MouseEventKind::Drag(MouseButton::Left) => MouseBurstKind::LeftDrag,
+        _ => MouseBurstKind::Other,
+    }
+}
+
+fn pull_ready_crossterm_event() -> Result<Option<CrosstermEvent>, CliError> {
+    // 仅在事件已就绪时同步排空堆积事件，避免调用 EventStream::next().now_or_never()
+    // 残留后台未完成的 stdin 读取线程。
+    match crossterm::event::poll(Duration::ZERO) {
+        Ok(true) => crossterm::event::read().map(Some).map_err(CliError::Io),
+        Ok(false) => Ok(None),
+        Err(err) => Err(CliError::Io(err)),
+    }
+}
+
+async fn handle_scroll_burst(
     first: CrosstermEvent,
-    event_stream: &mut EventStream,
     ctx: &mut BridgeCtx,
-) -> Result<(bool, bool), CliError> {
-    let is_wheel = matches!(
-        first,
-        CrosstermEvent::Mouse(m)
-            if matches!(m.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown)
-    );
-    let (should_quit, mut drew) = handle_crossterm_event(first, ctx).await?;
-    if should_quit || !is_wheel {
-        return Ok((should_quit, drew));
+) -> Result<(bool, bool, bool), CliError> {
+    let (quit, mut drew) = handle_crossterm_event(first, ctx).await?;
+    if quit {
+        return Ok((true, drew, false));
     }
-    // 合并同一时刻堆积的滚轮惯性事件，彻底消除触控板快速滚动卡顿
+    let mut immediate = false;
     for _ in 0..MAX_MOUSE_COALESCE {
-        let extra = match event_stream.next().now_or_never() {
-            Some(Some(Ok(evt))) => evt,
-            Some(Some(Err(err))) => return Err(CliError::Io(err)),
-            Some(None) => return Ok((true, drew)),
-            None => break,
-        };
-        let still_wheel = matches!(
-            extra,
-            CrosstermEvent::Mouse(m)
-                if matches!(m.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown)
-        );
-        let (quit2, drew2) = handle_crossterm_event(extra, ctx).await?;
-        drew |= drew2;
-        if quit2 {
-            return Ok((true, drew));
-        }
-        if !still_wheel {
+        let Some(extra) = pull_ready_crossterm_event()? else {
             break;
+        };
+        let kind = classify_mouse_burst(&extra);
+        if kind == MouseBurstKind::Moved {
+            continue;
+        }
+        if kind == MouseBurstKind::Scroll {
+            let (q, d) = handle_crossterm_event(extra, ctx).await?;
+            drew |= d;
+            if q {
+                return Ok((true, drew, immediate));
+            }
+            continue;
+        }
+        let (q, d) = handle_crossterm_event(extra, ctx).await?;
+        drew |= d;
+        immediate |= d;
+        return Ok((q, drew, immediate));
+    }
+    Ok((false, drew, immediate))
+}
+
+async fn handle_left_drag_burst(
+    first: CrosstermEvent,
+    ctx: &mut BridgeCtx,
+) -> Result<(bool, bool, bool), CliError> {
+    let mut latest_drag = first;
+    let mut trailing: Option<CrosstermEvent> = None;
+    for _ in 0..MAX_MOUSE_COALESCE {
+        let Some(extra) = pull_ready_crossterm_event()? else {
+            break;
+        };
+        match classify_mouse_burst(&extra) {
+            MouseBurstKind::Moved => {}
+            MouseBurstKind::LeftDrag => latest_drag = extra,
+            MouseBurstKind::Scroll | MouseBurstKind::Other => {
+                trailing = Some(extra);
+                break;
+            }
         }
     }
-    Ok((false, drew))
+    let (mut quit, mut drew) = handle_crossterm_event(latest_drag, ctx).await?;
+    let mut immediate = false;
+    if !quit && let Some(next_evt) = trailing {
+        let (q, d) = handle_crossterm_event(next_evt, ctx).await?;
+        quit |= q;
+        drew |= d;
+        immediate |= d;
+    }
+    Ok((quit, drew, immediate))
+}
+
+async fn handle_crossterm_burst(
+    mut first: CrosstermEvent,
+    ctx: &mut BridgeCtx,
+) -> Result<(bool, bool, bool), CliError> {
+    if classify_mouse_burst(&first) == MouseBurstKind::Moved {
+        let mut found = None;
+        for _ in 0..MAX_MOUSE_COALESCE {
+            match pull_ready_crossterm_event()? {
+                Some(evt) if classify_mouse_burst(&evt) == MouseBurstKind::Moved => {}
+                Some(evt) => {
+                    found = Some(evt);
+                    break;
+                }
+                None => break,
+            }
+        }
+        let Some(next) = found else {
+            return Ok((false, false, false));
+        };
+        first = next;
+    }
+    match classify_mouse_burst(&first) {
+        MouseBurstKind::Moved => Ok((false, false, false)),
+        MouseBurstKind::Scroll => handle_scroll_burst(first, ctx).await,
+        MouseBurstKind::LeftDrag => handle_left_drag_burst(first, ctx).await,
+        MouseBurstKind::Other => {
+            let (quit, drew) = handle_crossterm_event(first, ctx).await?;
+            Ok((quit, drew, drew))
+        }
+    }
 }
 
 async fn handle_agent_batch(
     first: AgentEvent,
     ctx: &mut BridgeCtx,
 ) -> Result<(bool, bool), CliError> {
-    let mut immediate = !is_streamable_agent_event(&first);
-    if handle_agent_event(first, ctx).await? {
-        return Ok((true, true));
-    }
+    let width = current_terminal_width(&ctx.terminal);
+    let mut batch = Vec::with_capacity(16);
+    batch.push(first);
     // 非阻塞合批排空已就绪的流式事件，把单帧重绘控制在 60fps 预算内
     for _ in 1..MAX_AGENT_EVENT_BATCH {
         let Ok(next_evt) = ctx.ctrl.wired.events.try_recv() else {
             break;
         };
-        if !is_streamable_agent_event(&next_evt) {
+        batch.push(next_evt);
+    }
+
+    let mut immediate = false;
+    let mut should_refresh_snap = false;
+    let mut is_forked = false;
+    let mut is_fatal_turn_end = false;
+    let mut should_sync_bg_jobs = false;
+
+    for evt in &batch {
+        if !is_streamable_agent_event(evt) {
             immediate = true;
         }
-        if handle_agent_event(next_evt, ctx).await? {
-            return Ok((true, true));
+        if matches!(
+            evt,
+            AgentEvent::TurnCompleted { .. }
+                | AgentEvent::ContextCompacted { .. }
+                | AgentEvent::ContextPruned { .. }
+                | AgentEvent::SessionForked { .. }
+                | AgentEvent::PolicyModeChanged { .. }
+                | AgentEvent::ThinkingChanged { .. }
+                | AgentEvent::ModelChanged { .. }
+        ) {
+            should_refresh_snap = true;
+        }
+        if matches!(evt, AgentEvent::SessionForked { .. }) {
+            is_forked = true;
+        }
+        if matches!(
+            evt,
+            AgentEvent::TurnCompleted { .. }
+                | AgentEvent::Error {
+                    recoverable: false,
+                    ..
+                }
+        ) {
+            is_fatal_turn_end = true;
+        }
+        if matches!(
+            evt,
+            AgentEvent::ToolFinished { .. }
+                | AgentEvent::TurnCompleted { .. }
+                | AgentEvent::Error {
+                    recoverable: false,
+                    ..
+                }
+        ) {
+            should_sync_bg_jobs = true;
+        }
+        sync_ctrl_from_agent_event(&mut ctx.ctrl, evt);
+    }
+
+    // 使用批处理接口，确保本批所有增量仅在批末单次刷新流式 Markdown。
+    let actions = ctx.state.apply_agent_batch(batch, width);
+
+    if is_fatal_turn_end {
+        ctx.restore_guard
+            .restore(&mut ctx.ctrl, &mut ctx.state, width)
+            .await?;
+    }
+
+    if is_forked {
+        sync_transcript_from_branch(ctx).await?;
+    }
+
+    // 在下一条排队消息开始之前应用本轮期间收到的模型元数据。
+    if ctx.gateway_refresh_pending && !ctx.state.is_busy() && !ctx.state.compacting {
+        tui_ops::refresh_catalog_ui(ctx).await;
+    }
+
+    if should_refresh_snap {
+        if !(ctx.state.is_busy() || ctx.state.compacting)
+            && let Ok(snap) = ctx.ctrl.wired.handle.snapshot().await
+        {
+            ctx.state
+                .apply_tui_event(TuiEvent::TodosUpdated(snap.todos.clone()), width);
+            let info = build_session_info(&ctx.ctrl, &snap).await;
+            ctx.state
+                .apply_tui_event(TuiEvent::SessionUpdated(info), width);
+        } else {
+            let branch = current_git_branch_async(ctx.ctrl.cfg.workspace_root.clone()).await;
+            ctx.state
+                .apply_tui_event(TuiEvent::GitBranchUpdated(branch), width);
         }
     }
-    Ok((false, immediate))
+
+    if should_sync_bg_jobs {
+        sync_background_jobs_status(ctx).await;
+    }
+
+    let quit = dispatch_actions(actions, ctx).await?;
+    Ok((quit, immediate || quit))
 }
 
+enum LoopWake {
+    Crossterm(Option<io::Result<CrosstermEvent>>),
+    Agent(Option<AgentEvent>),
+    Files(Option<Vec<String>>),
+    Bg(Option<BackgroundResult>),
+    FrameTimer,
+    Tick,
+    BgJobsTick,
+}
+
+#[allow(clippy::too_many_lines)]
 async fn run_event_loop(
     ctx: &mut BridgeCtx,
     file_rx: &mut mpsc::Receiver<Vec<String>>,
     bg_rx: &mut mpsc::Receiver<BackgroundResult>,
 ) -> Result<(), CliError> {
-    let mut event_stream = EventStream::new();
+    ctx.event_stream = Some(EventStream::new());
     let mut ticker = tokio::time::interval(Duration::from_millis(80));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut bg_jobs_ticker = tokio::time::interval(Duration::from_secs(1));
+    bg_jobs_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut file_rx_open = true;
     let mut bg_rx_open = true;
 
@@ -444,28 +666,51 @@ async fn run_event_loop(
     loop {
         let animate = ctx.state.needs_animation_tick();
         let has_pending_frame = pacer.dirty;
+        let poll_bg_jobs = ctx.state.bg_job_count > 0;
         let mut needs_redraw = false;
         let mut immediate_redraw = false;
         let mut clock_stepped = false;
 
-        tokio::select! {
-            biased;
-            maybe_ct = event_stream.next() => {
+        let wake = {
+            let es = &mut ctx.event_stream;
+            let agent_rx = &mut ctx.ctrl.wired.events;
+            tokio::select! {
+                biased;
+                maybe_ct = async {
+                    match es.as_mut() {
+                        Some(stream) => stream.next().await,
+                        None => std::future::pending().await,
+                    }
+                } => LoopWake::Crossterm(maybe_ct),
+                maybe_agent = agent_rx.recv() => LoopWake::Agent(maybe_agent),
+                maybe_files = file_rx.recv(), if file_rx_open => LoopWake::Files(maybe_files),
+                maybe_bg = bg_rx.recv(), if bg_rx_open => LoopWake::Bg(maybe_bg),
+                () = &mut frame_timer, if has_pending_frame => LoopWake::FrameTimer,
+                _ = ticker.tick(), if animate => LoopWake::Tick,
+                _ = bg_jobs_ticker.tick(), if poll_bg_jobs => LoopWake::BgJobsTick,
+            }
+        };
+
+        match wake {
+            LoopWake::Crossterm(maybe_ct) => {
                 clock_stepped |= pacer.sync_clock(&mut ctx.state, Instant::now());
                 match maybe_ct {
                     Some(Ok(ct_evt)) => {
-                        let (quit, drew) = handle_crossterm_burst(ct_evt, &mut event_stream, ctx).await?;
+                        let (quit, drew, immediate) = handle_crossterm_burst(ct_evt, ctx).await?;
                         if quit {
                             break;
                         }
                         needs_redraw |= drew;
-                        immediate_redraw |= drew;
+                        immediate_redraw |= immediate;
                     }
-                    Some(Err(err)) => return Err(CliError::Io(err)),
+                    Some(Err(err)) => {
+                        ctx.event_stream = None;
+                        return Err(CliError::Io(err));
+                    }
                     None => break,
                 }
             }
-            maybe_agent = ctx.ctrl.wired.events.recv() => {
+            LoopWake::Agent(maybe_agent) => {
                 clock_stepped |= pacer.sync_clock(&mut ctx.state, Instant::now());
                 let Some(first_evt) = maybe_agent else {
                     break;
@@ -477,18 +722,19 @@ async fn run_event_loop(
                 needs_redraw = true;
                 immediate_redraw |= immediate;
             }
-            maybe_files = file_rx.recv(), if file_rx_open => {
+            LoopWake::Files(maybe_files) => {
                 clock_stepped |= pacer.sync_clock(&mut ctx.state, Instant::now());
                 if let Some(files) = maybe_files {
                     let w = current_terminal_width(&ctx.terminal);
-                    ctx.state.apply_tui_event(TuiEvent::FileIndexReady(files), w);
+                    ctx.state
+                        .apply_tui_event(TuiEvent::FileIndexReady(files), w);
                     needs_redraw = true;
                     immediate_redraw = true;
                 } else {
                     file_rx_open = false;
                 }
             }
-            maybe_bg = bg_rx.recv(), if bg_rx_open => {
+            LoopWake::Bg(maybe_bg) => {
                 clock_stepped |= pacer.sync_clock(&mut ctx.state, Instant::now());
                 if let Some(res) = maybe_bg {
                     tui_ops::handle_background_result(res, ctx).await;
@@ -498,14 +744,20 @@ async fn run_event_loop(
                     bg_rx_open = false;
                 }
             }
-            () = &mut frame_timer, if has_pending_frame => {
+            LoopWake::FrameTimer => {
                 clock_stepped |= pacer.sync_clock(&mut ctx.state, Instant::now());
                 needs_redraw = true;
                 immediate_redraw = true;
             }
-            _ = ticker.tick(), if animate => {
+            LoopWake::Tick => {
                 clock_stepped |= pacer.sync_clock(&mut ctx.state, Instant::now());
                 if pacer.dirty {
+                    needs_redraw = true;
+                    immediate_redraw = true;
+                }
+            }
+            LoopWake::BgJobsTick => {
+                if sync_background_jobs_status(ctx).await {
                     needs_redraw = true;
                     immediate_redraw = true;
                 }
@@ -529,6 +781,7 @@ async fn run_event_loop(
         }
     }
 
+    ctx.event_stream = None;
     Ok(())
 }
 
@@ -566,64 +819,24 @@ async fn handle_crossterm_event(
     }
 }
 
-async fn handle_agent_event(event: AgentEvent, ctx: &mut BridgeCtx) -> Result<bool, CliError> {
-    let width = current_terminal_width(&ctx.terminal);
-    let should_refresh_snap = matches!(
-        event,
-        AgentEvent::TurnCompleted { .. }
-            | AgentEvent::ContextCompacted { .. }
-            | AgentEvent::ContextPruned { .. }
-            | AgentEvent::SessionForked { .. }
-            | AgentEvent::PolicyModeChanged { .. }
-            | AgentEvent::ThinkingChanged { .. }
-            | AgentEvent::ModelChanged { .. }
-    );
-    let is_forked = matches!(event, AgentEvent::SessionForked { .. });
-    let is_fatal_turn_end = matches!(
-        event,
-        AgentEvent::TurnCompleted { .. }
-            | AgentEvent::Error {
-                recoverable: false,
-                ..
-            }
-    );
-
-    sync_ctrl_from_agent_event(&mut ctx.ctrl, &event);
-
-    let actions = ctx.state.apply_agent_event(event, width);
-
-    if is_fatal_turn_end {
-        ctx.restore_guard
-            .restore(&mut ctx.ctrl, &mut ctx.state, width)
-            .await?;
+pub(crate) async fn sync_background_jobs_status(ctx: &mut BridgeCtx) -> bool {
+    let mgr = ctx.ctrl.wired.bg_shell_manager();
+    let count = mgr.running_count().await;
+    let active = mgr.active_summary().await;
+    let effective_count = count.max(active.len());
+    // 传入 `summary: None`，让状态栏稳定渲染为紧凑的 `⚙ N bg` 徽章（count == 0 时自动隐藏）。
+    let changed = ctx.state.bg_job_count != effective_count || ctx.state.bg_jobs_summary.is_some();
+    if changed {
+        let width = current_terminal_width(&ctx.terminal);
+        ctx.state.apply_tui_event(
+            TuiEvent::BackgroundJobsUpdated {
+                count: effective_count,
+                summary: None,
+            },
+            width,
+        );
     }
-
-    if is_forked {
-        sync_transcript_from_branch(ctx).await?;
-    }
-
-    // 在下一条排队消息开始之前应用本轮期间收到的模型元数据。
-    if ctx.gateway_refresh_pending && !ctx.state.is_busy() && !ctx.state.compacting {
-        tui_ops::refresh_catalog_ui(ctx).await;
-    }
-
-    if should_refresh_snap {
-        if !(ctx.state.is_busy() || ctx.state.compacting)
-            && let Ok(snap) = ctx.ctrl.wired.handle.snapshot().await
-        {
-            ctx.state
-                .apply_tui_event(TuiEvent::TodosUpdated(snap.todos.clone()), width);
-            ctx.state.apply_tui_event(
-                TuiEvent::SessionUpdated(build_session_info(&ctx.ctrl, &snap)),
-                width,
-            );
-        }
-        let branch = current_git_branch(&ctx.ctrl.cfg.workspace_root);
-        ctx.state
-            .apply_tui_event(TuiEvent::GitBranchUpdated(branch), width);
-    }
-
-    dispatch_actions(actions, ctx).await
+    changed
 }
 
 pub(crate) fn current_terminal_width(terminal: &TuiTerminal) -> u16 {
@@ -631,35 +844,11 @@ pub(crate) fn current_terminal_width(terminal: &TuiTerminal) -> u16 {
 }
 
 fn render_current_frame(terminal: &mut TuiTerminal, state: &mut TuiState) -> Result<(), CliError> {
-    match state.screen_mode {
-        ScreenMode::Fullscreen => {
-            terminal
-                .draw_fullscreen(|area, buf| render_fullscreen_workspace(state, area, buf))
-                .map_err(map_tui_err)?;
-            return Ok(());
-        }
-        ScreenMode::FullscreenTranscript => {
-            let is_busy = state.is_busy();
-            let elapsed_ms = state.elapsed_ms;
-            let tick_count = state.tick_count;
-            let md_opts = state.md_opts();
-            let live = LiveTurnView {
-                is_busy,
-                elapsed_ms,
-                tick_count,
-                turn: &state.turn,
-            };
-            let theme = &state.theme;
-            let transcript = &state.transcript;
-            let viewer = &mut state.viewer;
-            terminal
-                .draw_fullscreen(|area, buf| {
-                    viewer.render_live(area, buf, transcript, Some(live), theme, md_opts)
-                })
-                .map_err(map_tui_err)?;
-            return Ok(());
-        }
-        ScreenMode::Inline => {}
+    if state.screen_mode == ScreenMode::Fullscreen {
+        terminal
+            .draw_fullscreen(|area, buf| render_fullscreen_workspace(state, area, buf))
+            .map_err(map_tui_err)?;
+        return Ok(());
     }
 
     let scrollback = state.take_pending_scrollback();

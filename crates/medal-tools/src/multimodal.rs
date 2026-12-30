@@ -8,6 +8,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use medal_core::{ToolError, ToolOutput};
 use medal_protocol::{MediaSource, ToolOutputBlock};
 use serde_json::Value;
+use tokio::io::AsyncReadExt as _;
 
 /// 单张图片允许读取的最大字节数（10 MiB）。
 pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
@@ -20,39 +21,94 @@ pub const MAX_IPYNB_BYTES: usize = 16 * 1024 * 1024;
 /// 单个 Notebook 最多提取的嵌入图片输出块数，防止上下文爆炸。
 const MAX_IPYNB_IMAGES: usize = 8;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MultimodalKind {
+    Image,
+    Pdf,
+    Ipynb,
+}
+
+pub(crate) fn classify_multimodal_path(path: &Path) -> Option<MultimodalKind> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("ipynb") => Some(MultimodalKind::Ipynb),
+        Some("pdf") => Some(MultimodalKind::Pdf),
+        Some("png" | "jpg" | "jpeg" | "gif" | "webp") => Some(MultimodalKind::Image),
+        _ => None,
+    }
+}
+
+/// 判断路径扩展名是否属于受支持的多模态格式（图片 / PDF / `.ipynb`）。
+pub fn is_multimodal_path(path: &Path) -> bool {
+    classify_multimodal_path(path).is_some()
+}
+
+/// 直接从已通过沙箱 FD 打开的 [`tokio::fs::File`] 按已识别多模态类型读取并解析，
+/// 消除二次按路径打开带来的 TOCTOU 竞争窗口，并返回原始字节供调用方记录 SHA-256 快照。
+pub(crate) async fn read_multimodal_from_file(
+    kind: MultimodalKind,
+    file: tokio::fs::File,
+    display_path: &str,
+    file_len: u64,
+) -> Result<(ToolOutput, Vec<u8>), ToolError> {
+    let (max_bytes, label) = match kind {
+        MultimodalKind::Image => (MAX_IMAGE_BYTES, "image"),
+        MultimodalKind::Pdf => (MAX_PDF_BYTES, "PDF"),
+        MultimodalKind::Ipynb => (MAX_IPYNB_BYTES, "notebook"),
+    };
+    if usize::try_from(file_len).unwrap_or(usize::MAX) > max_bytes {
+        return Err(ToolError::ExecutionFailed {
+            message: format!(
+                "{label} '{display_path}' is {file_len} bytes, exceeding the {max_bytes}-byte limit"
+            ),
+        });
+    }
+
+    let cap = usize::try_from(file_len).unwrap_or(0).min(1024 * 1024);
+    let mut bytes = Vec::with_capacity(cap);
+    let mut limited = file.take((max_bytes as u64).saturating_add(1));
+    limited
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|err| ToolError::ExecutionFailed {
+            message: format!("failed to read {label} '{display_path}': {err}"),
+        })?;
+    if bytes.len() > max_bytes {
+        return Err(ToolError::ExecutionFailed {
+            message: format!(
+                "{label} '{display_path}' exceeded the {max_bytes}-byte limit while reading"
+            ),
+        });
+    }
+
+    let output = match kind {
+        MultimodalKind::Image => decode_image_bytes(&bytes, display_path)?,
+        MultimodalKind::Pdf => decode_pdf_bytes(&bytes, display_path)?,
+        MultimodalKind::Ipynb => decode_ipynb_bytes(&bytes, display_path)?,
+    };
+    Ok((output, bytes))
+}
+
 /// 检测文件是否为受支持的多模态格式并按对应格式读取；普通文本文件返回 `Ok(None)`。
 pub async fn try_read_multimodal_file(
     safe_path: &Path,
     display_path: &str,
     file_len: u64,
 ) -> Result<Option<ToolOutput>, ToolError> {
-    let ext = safe_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase);
-
-    if matches!(ext.as_deref(), Some("ipynb")) {
-        return read_ipynb_file(safe_path, display_path, file_len)
+    let Some(kind) = classify_multimodal_path(safe_path) else {
+        return Ok(None);
+    };
+    let file =
+        tokio::fs::File::open(safe_path)
             .await
-            .map(Some);
-    }
-
-    if matches!(ext.as_deref(), Some("pdf")) {
-        return read_pdf_file(safe_path, display_path, file_len)
-            .await
-            .map(Some);
-    }
-
-    if matches!(
-        ext.as_deref(),
-        Some("png" | "jpg" | "jpeg" | "gif" | "webp")
-    ) {
-        return read_image_file(safe_path, display_path, file_len)
-            .await
-            .map(Some);
-    }
-
-    Ok(None)
+            .map_err(|err| ToolError::ExecutionFailed {
+                message: format!("failed to read '{display_path}': {err}"),
+            })?;
+    let (out, _) = read_multimodal_from_file(kind, file, display_path, file_len).await?;
+    Ok(Some(out))
 }
 
 /// 根据文件魔数识别图片 MIME 类型（防扩展名伪造）。
@@ -162,32 +218,16 @@ fn parse_webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
-async fn read_image_file(
-    path: &Path,
-    display_path: &str,
-    file_len: u64,
-) -> Result<ToolOutput, ToolError> {
-    if usize::try_from(file_len).unwrap_or(usize::MAX) > MAX_IMAGE_BYTES {
-        return Err(ToolError::ExecutionFailed {
-            message: format!(
-                "image '{display_path}' is {file_len} bytes, exceeding the {MAX_IMAGE_BYTES}-byte limit"
-            ),
-        });
-    }
-    let bytes = tokio::fs::read(path)
-        .await
-        .map_err(|err| ToolError::ExecutionFailed {
-            message: format!("failed to read image '{display_path}': {err}"),
-        })?;
-    let mime = detect_image_mime(&bytes).ok_or_else(|| ToolError::ExecutionFailed {
+fn decode_image_bytes(bytes: &[u8], display_path: &str) -> Result<ToolOutput, ToolError> {
+    let mime = detect_image_mime(bytes).ok_or_else(|| ToolError::ExecutionFailed {
         message: format!("'{display_path}' is not a valid PNG/JPEG/GIF/WebP image"),
     })?;
-    let dims = parse_image_dimensions(mime, &bytes)
+    let dims = parse_image_dimensions(mime, bytes)
         .map(|(w, h)| format!(", {w}x{h}"))
         .unwrap_or_default();
     let kb = bytes.len().div_ceil(1024);
     let summary = format!("{display_path} ({mime}{dims}, {kb} KiB)");
-    let b64 = BASE64.encode(&bytes);
+    let b64 = BASE64.encode(bytes);
     Ok(ToolOutput::blocks(vec![
         ToolOutputBlock::text(summary),
         ToolOutputBlock::image_base64(mime, b64, Some(display_path.to_owned())),
@@ -322,29 +362,13 @@ fn extract_pdf_literal_text(bytes: &[u8], max_bytes: usize) -> String {
     out
 }
 
-async fn read_pdf_file(
-    path: &Path,
-    display_path: &str,
-    file_len: u64,
-) -> Result<ToolOutput, ToolError> {
-    if usize::try_from(file_len).unwrap_or(usize::MAX) > MAX_PDF_BYTES {
-        return Err(ToolError::ExecutionFailed {
-            message: format!(
-                "PDF '{display_path}' is {file_len} bytes, exceeding the {MAX_PDF_BYTES}-byte limit"
-            ),
-        });
-    }
-    let bytes = tokio::fs::read(path)
-        .await
-        .map_err(|err| ToolError::ExecutionFailed {
-            message: format!("failed to read PDF '{display_path}': {err}"),
-        })?;
+fn decode_pdf_bytes(bytes: &[u8], display_path: &str) -> Result<ToolOutput, ToolError> {
     if !bytes.starts_with(b"%PDF-") {
         return Err(ToolError::ExecutionFailed {
             message: format!("'{display_path}' does not have a valid %PDF- header"),
         });
     }
-    let (header, extracted) = extract_pdf_summary(&bytes);
+    let (header, extracted) = extract_pdf_summary(bytes);
     let text_summary = if extracted.is_empty() {
         format!(
             "{display_path} ({header})\n[PDF text streams are compressed or image-only; native PDF payload attached when within size cap]"
@@ -354,7 +378,7 @@ async fn read_pdf_file(
     };
 
     let source = (bytes.len() <= MAX_PDF_INLINE_BYTES).then(|| MediaSource::Base64 {
-        data: BASE64.encode(&bytes),
+        data: BASE64.encode(bytes),
     });
 
     Ok(ToolOutput::blocks(vec![
@@ -484,24 +508,11 @@ fn join_json_string_lines(val: &Value) -> String {
     }
 }
 
-async fn read_ipynb_file(
-    path: &Path,
-    display_path: &str,
-    file_len: u64,
-) -> Result<ToolOutput, ToolError> {
-    if usize::try_from(file_len).unwrap_or(usize::MAX) > MAX_IPYNB_BYTES {
-        return Err(ToolError::ExecutionFailed {
-            message: format!(
-                "notebook '{display_path}' is {file_len} bytes, exceeding the {MAX_IPYNB_BYTES}-byte limit"
-            ),
-        });
-    }
-    let raw = tokio::fs::read_to_string(path)
-        .await
-        .map_err(|err| ToolError::ExecutionFailed {
-            message: format!("failed to read notebook '{display_path}': {err}"),
-        })?;
-    let (rendered, images) = parse_ipynb_notebook(&raw, display_path)?;
+fn decode_ipynb_bytes(bytes: &[u8], display_path: &str) -> Result<ToolOutput, ToolError> {
+    let raw = std::str::from_utf8(bytes).map_err(|err| ToolError::ExecutionFailed {
+        message: format!("failed to read notebook '{display_path}' as UTF-8: {err}"),
+    })?;
+    let (rendered, images) = parse_ipynb_notebook(raw, display_path)?;
     let mut blocks = vec![ToolOutputBlock::text(rendered)];
     for (mime, b64, alt) in images {
         blocks.push(ToolOutputBlock::image_base64(mime, b64, Some(alt)));

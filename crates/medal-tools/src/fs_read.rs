@@ -1,11 +1,13 @@
 //! `read_file` 工具：有界流式按行读取工作区内文本文件，防止巨型文件 OOM 并记录读取快照。
 
 use std::fmt::Write as _;
+use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use medal_core::{PathAccess, ToolContext, ToolError, ToolOutput, TypedTool};
+use medal_core::{ToolContext, ToolError, ToolOutput, TypedTool};
 use medal_protocol::{CapabilityKind, ConcurrencySafety};
+use ring::digest;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt as _, BufReader};
@@ -13,9 +15,14 @@ use tokio::io::{AsyncBufReadExt as _, BufReader};
 use crate::file_tracker::FileReadTracker;
 use crate::util::{is_likely_binary, map_sandbox_err, truncate_line_chars};
 
-const DEFAULT_MAX_LINES: usize = 1000;
+const DEFAULT_MAX_LINES: usize = 250;
 const MAX_EXPLICIT_LINES: usize = 2000;
 const MAX_READ_BYTES: usize = 16 * 1024 * 1024;
+/// 小于等于该阈值的文件顺带扫至 EOF，既返回精确总行数又记录全文 SHA-256；
+/// 大于该阈值的文件在收集完目标行区间后立即停止扫描，避免读前 50 行也要扫完数 MB。
+const FAST_FULL_SCAN_BYTES: u64 = 256 * 1024;
+/// 单次 `read_file` 响应正文预算（28 KiB），留出裕量避免常规读取频繁触发 32 KiB 溢写 spill。
+const DEFAULT_RESPONSE_BYTE_BUDGET: usize = 28 * 1024;
 const MAX_LINE_CHARS: usize = 2000;
 // 单行最大缓冲字节数：保证足以容纳至少 MAX_LINE_CHARS 个 4 字节 UTF-8 字符，同时杜绝无换行巨型单行 OOM。
 const MAX_LINE_BUFFER_BYTES: usize = MAX_LINE_CHARS * 4 + 16;
@@ -31,7 +38,7 @@ pub struct ReadFileArgs {
     /// Optional 1-indexed last line to return (inclusive).
     #[serde(default)]
     pub end_line: Option<usize>,
-    /// Maximum number of lines to return (default 1000, cap 2000).
+    /// Maximum number of lines to return (default 250, cap 2000).
     #[serde(default)]
     pub max_lines: Option<usize>,
 }
@@ -61,7 +68,7 @@ impl TypedTool for ReadFileTool {
     }
 
     fn description(&self) -> &'static str {
-        "Read UTF-8 text files with 1-based line numbers, or inspect images (PNG/JPEG/GIF/WebP), PDF documents, and Jupyter notebooks (.ipynb). Supports line ranges for text files and rejects directories (use list_dir for directories)."
+        "Read UTF-8 text files with 1-based line numbers (default up to 250 lines / 28 KiB per call), or inspect images (PNG/JPEG/GIF/WebP), PDF documents, and Jupyter notebooks (.ipynb). Supports line ranges, truncates overly long single lines, and rejects unsupported binary files, directories (use list_dir), or non-regular files."
     }
 
     fn concurrency(&self) -> ConcurrencySafety {
@@ -77,40 +84,6 @@ impl TypedTool for ReadFileTool {
         ctx: ToolContext,
         args: Self::Args,
     ) -> Result<ToolOutput, ToolError> {
-        let safe_path = ctx
-            .sandbox
-            .validate_path(std::path::Path::new(&args.path), PathAccess::Read)
-            .map_err(|err| map_sandbox_err(&err))?;
-
-        let meta =
-            tokio::fs::metadata(&safe_path)
-                .await
-                .map_err(|err| ToolError::ExecutionFailed {
-                    message: format!("failed to read '{}': {err}", args.path),
-                })?;
-        if meta.is_dir() {
-            return Err(ToolError::ExecutionFailed {
-                message: format!(
-                    "'{}' is a directory; use list_dir to inspect directory contents",
-                    args.path
-                ),
-            });
-        }
-
-        // 多模态格式（图片 / PDF / .ipynb）自动走结构化多模态读取通道（仅限普通文件，防止 FIFO 阻塞）
-        if meta.is_file()
-            && args.start_line.is_none()
-            && args.end_line.is_none()
-            && let Some(mm_output) =
-                crate::multimodal::try_read_multimodal_file(&safe_path, &args.path, meta.len())
-                    .await?
-        {
-            if let Some(tracker) = &self.tracker {
-                tracker.record(&safe_path, &meta);
-            }
-            return Ok(mm_output);
-        }
-
         let start = args.start_line.unwrap_or(1).max(1);
         let limit = match (args.max_lines, args.end_line) {
             (Some(m), _) => m.clamp(1, MAX_EXPLICIT_LINES),
@@ -127,14 +100,52 @@ impl TypedTool for ReadFileTool {
         }
         let target_end = requested_end.min(start.saturating_add(limit - 1));
 
-        let scanned =
-            stream_read_lines(&safe_path, &args.path, start, target_end, &ctx.cancel).await?;
+        let (safe_path, std_file, meta) =
+            open_regular_file(Arc::clone(&ctx.sandbox), args.path.clone()).await?;
 
-        if let Some(tracker) = &self.tracker {
-            tracker.record(&safe_path, &meta);
+        let tokio_file = tokio::fs::File::from_std(std_file);
+
+        // 多模态格式（图片 / PDF / .ipynb）复用已打开普通文件 FD 走结构化多模态通道（无二次 open TOCTOU）
+        if args.start_line.is_none()
+            && args.end_line.is_none()
+            && let Some(kind) = crate::multimodal::classify_multimodal_path(&safe_path)
+        {
+            let (mm_output, raw_bytes) = crate::multimodal::read_multimodal_from_file(
+                kind,
+                tokio_file,
+                &args.path,
+                meta.len(),
+            )
+            .await?;
+            if let Some(tracker) = &self.tracker {
+                tracker.record_with_content(&safe_path, &meta, &raw_bytes);
+            }
+            return Ok(mm_output);
         }
 
+        let scanned = stream_read_lines(
+            tokio_file,
+            meta.len(),
+            &args.path,
+            start,
+            target_end,
+            &ctx.cancel,
+        )
+        .await?;
+
+        // 越界校验必须在记录 FileReadTracker 之前执行，防止失败调用污染已读快照
         if scanned.total_lines == 0 {
+            if args.start_line.is_some_and(|s| s > 1) {
+                return Err(ToolError::ExecutionFailed {
+                    message: format!(
+                        "start_line {start} exceeds file length of 0 lines in '{}'",
+                        args.path
+                    ),
+                });
+            }
+            if let Some(tracker) = &self.tracker {
+                tracker.record_with_hash(&safe_path, &meta, scanned.sha256, scanned.bytes_hashed);
+            }
             return Ok(ToolOutput::text(format!(
                 "{} (empty file, 0 lines)",
                 args.path
@@ -142,74 +153,153 @@ impl TypedTool for ReadFileTool {
         }
 
         if start > scanned.total_lines {
-            return Err(ToolError::ExecutionFailed {
-                message: format!(
-                    "start_line {start} exceeds file length of {} lines in '{}'",
-                    scanned.total_lines, args.path
-                ),
-            });
-        }
-
-        let effective_end = start + scanned.selected.len().saturating_sub(1);
-        let crlf_tag = if scanned.has_crlf { ", CRLF" } else { "" };
-        let total_desc = if scanned.hit_byte_cap {
-            format!(
-                ">{} lines ({} bytes total)",
-                scanned.total_lines,
-                meta.len()
-            )
-        } else {
-            format!("{} lines", scanned.total_lines)
-        };
-
-        let mut out = format!(
-            "{} (lines {start}-{effective_end} of {total_desc}{crlf_tag}):\n",
-            args.path
-        );
-        for (idx, line) in scanned.selected.iter().enumerate() {
-            let line_no = start + idx;
-            let _ = writeln!(out, "{line_no:>4} | {line}");
-        }
-
-        if scanned.hit_byte_cap || effective_end < scanned.total_lines {
-            let remaining = if scanned.hit_byte_cap {
+            let message = if scanned.stop_reason == ScanStopReason::ByteCap {
                 format!(
-                    "... (more lines remain; pass start_line={} to continue)",
-                    effective_end + 1
+                    "start_line {start} exceeds the {} MiB scan limit (reached line {}) in '{}'",
+                    MAX_READ_BYTES / (1024 * 1024),
+                    scanned.total_lines,
+                    args.path
                 )
             } else {
                 format!(
-                    "... ({} more lines; pass start_line={} to continue)",
-                    scanned.total_lines - effective_end,
-                    effective_end + 1
+                    "start_line {start} exceeds file length of {} lines in '{}'",
+                    scanned.total_lines, args.path
                 )
             };
-            let _ = write!(out, "{remaining}");
+            return Err(ToolError::ExecutionFailed { message });
         }
 
-        Ok(ToolOutput::text(out.trim_end().to_owned()))
+        if let Some(tracker) = &self.tracker {
+            tracker.record_with_hash(&safe_path, &meta, scanned.sha256, scanned.bytes_hashed);
+        }
+
+        Ok(ToolOutput::text(format_read_output(
+            &args.path,
+            start,
+            meta.len(),
+            &scanned,
+        )))
     }
+}
+
+async fn open_regular_file(
+    sandbox: Arc<dyn medal_core::ExecutionSandbox>,
+    open_path: String,
+) -> Result<(std::path::PathBuf, std::fs::File, std::fs::Metadata), ToolError> {
+    // 仅打开一次文件并直接在已打开 FD 上获取 metadata（fstat），彻底消除 open 前后 TOCTOU
+    let (safe_path, std_file, meta) = tokio::task::spawn_blocking(move || {
+        let (safe, file) = sandbox
+            .open_file_read(Path::new(&open_path))
+            .map_err(|err| map_sandbox_err(&err))?;
+        let meta = file.metadata().map_err(|err| ToolError::ExecutionFailed {
+            message: format!("failed to read '{open_path}': {err}"),
+        })?;
+        if meta.is_dir() {
+            return Err(ToolError::ExecutionFailed {
+                message: format!(
+                    "'{open_path}' is a directory; use list_dir to inspect directory contents"
+                ),
+            });
+        }
+        if !meta.is_file() {
+            return Err(ToolError::ExecutionFailed {
+                message: format!(
+                    "'{open_path}' is not a regular file (e.g. FIFO, socket, or device)"
+                ),
+            });
+        }
+        Ok::<_, ToolError>((safe, file, meta))
+    })
+    .await
+    .map_err(|err| ToolError::Internal {
+        message: format!("read_file open task panicked: {err}"),
+    })??;
+    Ok((safe_path, std_file, meta))
+}
+
+fn format_read_output(
+    display_path: &str,
+    start: usize,
+    file_len: u64,
+    scanned: &ScannedFile,
+) -> String {
+    let effective_end = start + scanned.selected.len().saturating_sub(1);
+    let crlf_tag = if scanned.has_crlf { ", CRLF" } else { "" };
+    let incomplete_total = matches!(
+        scanned.stop_reason,
+        ScanStopReason::ByteCap
+            | ScanStopReason::EarlyAtTarget
+            | ScanStopReason::ResponseBudgetEarly
+    );
+    let total_desc = if incomplete_total {
+        format!(">{} lines ({file_len} bytes total)", scanned.total_lines)
+    } else {
+        format!("{} lines", scanned.total_lines)
+    };
+
+    let mut out =
+        format!("{display_path} (lines {start}-{effective_end} of {total_desc}{crlf_tag}):\n");
+    for (idx, line) in scanned.selected.iter().enumerate() {
+        let line_no = start + idx;
+        let _ = writeln!(out, "{line_no:>4} | {line}");
+    }
+
+    match scanned.stop_reason {
+        ScanStopReason::ResponseBudget | ScanStopReason::ResponseBudgetEarly => {
+            let _ = write!(
+                out,
+                "... (output truncated at {} KiB response budget; pass start_line={} to continue)",
+                DEFAULT_RESPONSE_BYTE_BUDGET / 1024,
+                effective_end + 1
+            );
+        }
+        ScanStopReason::ByteCap | ScanStopReason::EarlyAtTarget => {
+            let _ = write!(
+                out,
+                "... (more lines remain; pass start_line={} to continue)",
+                effective_end + 1
+            );
+        }
+        ScanStopReason::Complete if effective_end < scanned.total_lines => {
+            let _ = write!(
+                out,
+                "... ({} more lines; pass start_line={} to continue)",
+                scanned.total_lines - effective_end,
+                effective_end + 1
+            );
+        }
+        ScanStopReason::Complete => {}
+    }
+
+    out.trim_end().to_owned()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScanStopReason {
+    Complete,
+    ByteCap,
+    EarlyAtTarget,
+    ResponseBudget,
+    ResponseBudgetEarly,
 }
 
 struct ScannedFile {
     selected: Vec<String>,
     total_lines: usize,
     has_crlf: bool,
-    hit_byte_cap: bool,
+    stop_reason: ScanStopReason,
+    sha256: [u8; 32],
+    bytes_hashed: usize,
 }
 
 async fn stream_read_lines(
-    path: &std::path::Path,
+    file: tokio::fs::File,
+    file_len: u64,
     display_path: &str,
     start: usize,
     target_end: usize,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<ScannedFile, ToolError> {
-    let file = tokio::fs::File::open(path)
-        .await
-        .map_err(|err| ToolError::ExecutionFailed {
-            message: format!("failed to read '{display_path}': {err}"),
-        })?;
     let mut reader = BufReader::with_capacity(64 * 1024, file);
 
     // 仅嗅探首块缓冲，在未分配整文件前即可快速拦截二进制文件
@@ -229,13 +319,18 @@ async fn stream_read_lines(
     let mut raw_buf = Vec::with_capacity(256);
     let mut total_lines = 0usize;
     let mut total_bytes = 0usize;
+    let mut response_bytes = 0usize;
     let mut has_crlf = false;
-    let mut hit_byte_cap = false;
+    let mut hit_response_budget = false;
+    let mut stop_reason = ScanStopReason::Complete;
+    let mut hasher = digest::Context::new(&digest::SHA256);
+    let should_stop_early = file_len > FAST_FULL_SCAN_BYTES;
 
     while let Some(line_info) = read_bounded_line(
         &mut reader,
         &mut raw_buf,
         &mut total_bytes,
+        &mut hasher,
         display_path,
         cancel,
     )
@@ -246,38 +341,76 @@ async fn stream_read_lines(
             has_crlf = true;
         }
 
-        if total_lines >= start && total_lines <= target_end {
-            if line_info.byte_capped {
-                selected.push(format_byte_capped_line(&raw_buf, line_info.bytes_read));
+        if total_lines >= start && total_lines <= target_end && !hit_response_budget {
+            let formatted = if line_info.byte_capped {
+                format_byte_capped_line(&raw_buf, line_info.bytes_read)
             } else {
                 let line = String::from_utf8_lossy(&raw_buf);
-                selected.push(truncate_line_chars(&line, MAX_LINE_CHARS).into_owned());
+                truncate_line_chars(&line, MAX_LINE_CHARS).into_owned()
+            };
+            // 至少返回一行确保正向推进，超出 28 KiB 预算则截断并给出续读提示
+            let estimated_entry_bytes = formatted.len().saturating_add(12);
+            if !selected.is_empty()
+                && response_bytes.saturating_add(estimated_entry_bytes)
+                    > DEFAULT_RESPONSE_BYTE_BUDGET
+            {
+                hit_response_budget = true;
+            } else {
+                response_bytes = response_bytes.saturating_add(estimated_entry_bytes);
+                selected.push(formatted);
             }
         }
 
-        // 超过字节上限且目标行区间已收集完毕时立即停止扫描，避免扫描数百 MB 大文件；
-        // 仅在确认尚未到达 EOF 时标记 hit_byte_cap，避免最后一行恰好触达上限时误报。
-        if total_bytes >= MAX_READ_BYTES && total_lines >= target_end {
-            let remaining_buf =
-                reader
-                    .fill_buf()
-                    .await
-                    .map_err(|err| ToolError::ExecutionFailed {
-                        message: format!("failed to read '{display_path}': {err}"),
-                    })?;
-            if !remaining_buf.is_empty() {
-                hit_byte_cap = true;
+        // 无论 start_line 多大，累计扫描字节触及 MAX_READ_BYTES 一律立即停止，杜绝绕过字节上限
+        if total_bytes >= MAX_READ_BYTES {
+            if has_remaining_bytes(&mut reader, display_path).await? {
+                stop_reason = ScanStopReason::ByteCap;
+            }
+            break;
+        }
+
+        // 大文件一旦收集完目标行区间（或触及响应预算）即刻停扫，不再为了数行数扫描整文件
+        if should_stop_early && (total_lines >= target_end || hit_response_budget) {
+            if has_remaining_bytes(&mut reader, display_path).await? {
+                stop_reason = if hit_response_budget {
+                    ScanStopReason::ResponseBudgetEarly
+                } else {
+                    ScanStopReason::EarlyAtTarget
+                };
             }
             break;
         }
     }
 
+    if stop_reason == ScanStopReason::Complete && hit_response_budget {
+        stop_reason = ScanStopReason::ResponseBudget;
+    }
+
+    let final_digest = hasher.finish();
+    let mut sha256 = [0u8; 32];
+    sha256.copy_from_slice(final_digest.as_ref());
+
     Ok(ScannedFile {
         selected,
         total_lines,
         has_crlf,
-        hit_byte_cap,
+        stop_reason,
+        sha256,
+        bytes_hashed: total_bytes,
     })
+}
+
+async fn has_remaining_bytes(
+    reader: &mut BufReader<tokio::fs::File>,
+    display_path: &str,
+) -> Result<bool, ToolError> {
+    let remaining = reader
+        .fill_buf()
+        .await
+        .map_err(|err| ToolError::ExecutionFailed {
+            message: format!("failed to read '{display_path}': {err}"),
+        })?;
+    Ok(!remaining.is_empty())
 }
 
 struct BoundedLine {
@@ -290,6 +423,7 @@ async fn read_bounded_line(
     reader: &mut BufReader<tokio::fs::File>,
     raw_buf: &mut Vec<u8>,
     total_bytes: &mut usize,
+    hasher: &mut digest::Context,
     display_path: &str,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<Option<BoundedLine>, ToolError> {
@@ -303,6 +437,14 @@ async fn read_bounded_line(
         if cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
+        if *total_bytes >= MAX_READ_BYTES {
+            if line_bytes == 0 {
+                return Ok(None);
+            }
+            byte_capped = true;
+            break;
+        }
+
         let buf = reader
             .fill_buf()
             .await
@@ -316,9 +458,11 @@ async fn read_bounded_line(
             break;
         }
 
-        let nl_pos = buf.iter().position(|&b| b == b'\n');
-        let consume_len = nl_pos.map_or(buf.len(), |p| p + 1);
-        let chunk = &buf[..consume_len];
+        let max_remaining = MAX_READ_BYTES.saturating_sub(*total_bytes);
+        let limited = &buf[..buf.len().min(max_remaining)];
+        let nl_pos = limited.iter().position(|&b| b == b'\n');
+        let consume_len = nl_pos.map_or(limited.len(), |p| p + 1);
+        let chunk = &limited[..consume_len];
 
         if *total_bytes < 8 * 1024 {
             let sniff_len = (8 * 1024 - *total_bytes).min(chunk.len());
@@ -328,6 +472,8 @@ async fn read_bounded_line(
                 });
             }
         }
+
+        hasher.update(chunk);
 
         let content_end = nl_pos.unwrap_or(consume_len);
         if nl_pos.is_some() {

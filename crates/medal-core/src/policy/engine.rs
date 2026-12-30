@@ -199,6 +199,7 @@ impl PolicyEngine {
         eval
     }
 
+    #[allow(clippy::too_many_lines)]
     fn resolve_verdict(
         &self,
         ctx: &PolicyContext<'_>,
@@ -226,13 +227,20 @@ impl PolicyEngine {
             };
         }
 
-        // 4.5. 只读规划模式：位于会话放行之前，即使此前授权过写工具也严格限制为只读/纯计算。
-        if self.mode == PolicyMode::Plan
-            && !matches!(
-                ctx.spec.capability,
-                CapabilityKind::Pure | CapabilityKind::FsRead
-            )
-        {
+        // 4.5. 只读规划模式：位于会话放行之前，即使此前授权过写工具也严格限制为只读/纯计算，
+        // 同时仅允许 `spawn_subagent` 的只读调研调用（`read_only` 省略时按默认 `true` 处理，
+        // 显式 `false`、非布尔值或其他子代理工具一律拒绝）。
+        let is_read_only_spawn_subagent = ctx.spec.capability == CapabilityKind::Subagent
+            && ctx.spec.name == "spawn_subagent"
+            && ctx
+                .input
+                .get("read_only")
+                .is_none_or(|v| v.as_bool() == Some(true));
+        let allowed_in_plan = matches!(
+            ctx.spec.capability,
+            CapabilityKind::Pure | CapabilityKind::FsRead
+        ) || is_read_only_spawn_subagent;
+        if self.mode == PolicyMode::Plan && !allowed_in_plan {
             return PolicyEvaluation {
                 decision: PolicyDecision::Deny {
                     reason: "plan mode is read-only; switch mode (e.g. /mode standard or /mode auto-edit) to modify files or run commands".to_owned(),
@@ -242,32 +250,40 @@ impl PolicyEngine {
             };
         }
 
-        // 5. 会话级放行（工具级与细粒度模式级）。
-        if self.session_approved_tools.contains(&ctx.spec.name) {
-            return PolicyEvaluation {
-                decision: PolicyDecision::Allow,
-                matched_policy: "session-approval".to_owned(),
-                bypassed: false,
-            };
-        }
-        if let Some(patterns) = self.session_approved_patterns.get(&ctx.spec.name)
-            && patterns
-                .iter()
-                .any(|pattern| matches_session_approval_pattern(ctx, pattern))
-        {
-            return PolicyEvaluation {
-                decision: PolicyDecision::Allow,
-                matched_policy: "session-approval-pattern".to_owned(),
-                bypassed: false,
-            };
+        let is_protected_path_ask = matches!(
+            first_verdict,
+            Some((ref name, PolicyVerdict::Ask { .. })) if name == "protected-paths"
+        );
+
+        // 5. 会话级放行（工具级与细粒度模式级；绝不跳过 protected-paths 敏感凭据读取确认）。
+        if !is_protected_path_ask {
+            if self.session_approved_tools.contains(&ctx.spec.name) {
+                return PolicyEvaluation {
+                    decision: PolicyDecision::Allow,
+                    matched_policy: "session-approval".to_owned(),
+                    bypassed: false,
+                };
+            }
+            if let Some(patterns) = self.session_approved_patterns.get(&ctx.spec.name)
+                && patterns
+                    .iter()
+                    .any(|pattern| matches_session_approval_pattern(ctx, pattern))
+            {
+                return PolicyEvaluation {
+                    decision: PolicyDecision::Allow,
+                    matched_policy: "session-approval-pattern".to_owned(),
+                    bypassed: false,
+                };
+            }
         }
 
-        // 6. AutoEdit 模式自动放行工作区读写。
+        // 6. AutoEdit 模式自动放行工作区常规读写（不跳过 protected-paths 敏感凭据读取确认）。
         if self.mode == PolicyMode::AutoEdit
             && matches!(
                 ctx.spec.capability,
                 CapabilityKind::FsRead | CapabilityKind::FsWrite
             )
+            && !is_protected_path_ask
         {
             return PolicyEvaluation {
                 decision: PolicyDecision::Allow,
@@ -329,20 +345,27 @@ impl PolicyEngine {
         }
     }
 
-    /// 为非交互子代理（Subagent）自动构造收紧后的隔离策略引擎：
+    /// 为已获审批的可写子代理（`read_only == false`）构造收紧后的隔离策略引擎：
     /// - 继承父引擎的策略链并前置 [`DenyNestedSubagentPolicy`]；
-    /// - 清空父会话的交互式放行记录；
-    /// - 强制重置为 [`PolicyMode::Standard`] 并开启 `non_interactive = true`，
-    ///   使任何需确认的动作（`Ask`）直接转为 `Deny`，杜绝静默继承高危 Bypass。
+    /// - 清空父会话的交互式放行记录并剥离 `BypassApprovals` / `DangerouslyBypassAll`；
+    /// - 允许受控工作区文件编辑（[`PolicyMode::AutoEdit`]，保留所有 `HardDeny` 与 `ProtectedPathPolicy`，
+    ///   若父会话处于 [`PolicyMode::Plan`] 则维持只读不越权），并开启 `non_interactive = true`，
+    ///   使未入白名单的 Shell / 网络 / 凭据读等 `Ask` 动作直接转为 `Deny`。
     #[must_use]
     pub fn tighten_for_subagent(&self) -> Self {
         let mut policies = Vec::with_capacity(self.policies.len() + 1);
         policies.push(Arc::new(DenyNestedSubagentPolicy) as Arc<dyn Policy>);
         policies.extend(self.policies.iter().cloned());
 
+        let child_mode = if self.mode == PolicyMode::Plan {
+            PolicyMode::Plan
+        } else {
+            PolicyMode::AutoEdit
+        };
+
         Self {
             policies,
-            mode: PolicyMode::Standard,
+            mode: child_mode,
             default_action: self.default_action,
             session_approved_tools: BTreeSet::new(),
             session_approved_patterns: BTreeMap::new(),
@@ -355,6 +378,11 @@ impl PolicyEngine {
     #[must_use]
     pub fn tighten_for_subagent_read_only(&self) -> Self {
         let mut tightened = self.tighten_for_subagent();
+        tightened.mode = if self.mode == PolicyMode::Plan {
+            PolicyMode::Plan
+        } else {
+            PolicyMode::Standard
+        };
         tightened
             .policies
             .insert(1, Arc::new(ReadOnlySubagentPolicy) as Arc<dyn Policy>);

@@ -16,8 +16,9 @@ use medal_protocol::{ContentBlock, Message, Role, StopReason, TokenUsage, ToolCa
 use serde_json::{Value, json};
 
 use crate::http::{
-    DEFAULT_SSE_IDLE_TIMEOUT, build_http_client_for_url, classify_http_error, join_text_blocks,
-    map_reqwest_error, normalize_tool_use_input, render_tool_output_text, resolve_media_to_base64,
+    DEFAULT_SSE_IDLE_TIMEOUT, MAX_ERROR_BODY_BYTES, build_http_client_for_url, classify_http_error,
+    join_text_blocks, map_reqwest_error, normalize_tool_use_input, read_bounded_text_lossy,
+    render_tool_output_text, resolve_media_to_base64,
 };
 
 /// Ollama 本地默认基础 URL。
@@ -91,14 +92,14 @@ pub async fn probe_ollama_model_capabilities(
         .json(&json!({ "model": model }))
         .send()
         .await
-        .map_err(|err| map_reqwest_error(&err))?;
+        .map_err(map_reqwest_error)?;
     let status = resp.status();
     if !status.is_success() {
         let headers = resp.headers().clone();
-        let body = resp.text().await.unwrap_or_default();
+        let body = read_bounded_text_lossy(resp, MAX_ERROR_BODY_BYTES).await;
         return Err(classify_http_error(status, &headers, &body));
     }
-    let body: Value = resp.json().await.map_err(|err| map_reqwest_error(&err))?;
+    let body: Value = resp.json().await.map_err(map_reqwest_error)?;
     Ok(parse_ollama_show_capabilities(&body))
 }
 
@@ -181,18 +182,18 @@ impl ModelProvider for OllamaProvider {
             .json(&body)
             .send()
             .await
-            .map_err(|err| map_reqwest_error(&err))?;
+            .map_err(map_reqwest_error)?;
 
         let status = response.status();
         if !status.is_success() {
             let headers = response.headers().clone();
-            let err_body = response.text().await.unwrap_or_default();
+            let err_body = read_bounded_text_lossy(response, MAX_ERROR_BODY_BYTES).await;
             return Err(classify_http_error(status, &headers, &err_body));
         }
 
         let raw_bytes = response
             .bytes_stream()
-            .map(|res| res.map_err(|err| map_reqwest_error(&err)));
+            .map(|res| res.map_err(map_reqwest_error));
         Ok(drive_ndjson_stream(
             raw_bytes,
             DEFAULT_SSE_IDLE_TIMEOUT,

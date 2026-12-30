@@ -1,12 +1,14 @@
 //! 四级配置加载、合并与优先级解析（`CLI > 项目 .medal.toml > 全局 ~/.medal/config.toml > 模型目录/内置默认`）。
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use medal_core::{CacheTtl, ContextBudget, PolicyRule, ReasoningEffort, ThinkingConfig};
 use medal_protocol::PolicyMode;
-use medal_provider::{CatalogModelEntry, ModelCatalog, WireProtocol};
+use medal_provider::{CatalogModelEntry, HttpClientConfig, ModelCatalog, WireProtocol};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
@@ -19,9 +21,46 @@ use crate::error::CliError;
 use crate::memory::{MemoryFile, compose_system_prompt, discover_memory_files};
 pub use crate::prompt::DEFAULT_SYSTEM_PROMPT;
 use crate::prompt::compose_default_base_prompt;
+pub use crate::trust::{
+    default_trusted_projects_path, is_project_config_trusted, is_project_config_trusted_at,
+    project_config_sha256, record_project_config_trust, record_project_config_trust_at,
+    revoke_project_config_trust, revoke_project_config_trust_at,
+};
+
+fn redact_headers_map(headers: &BTreeMap<String, String>) -> BTreeMap<&str, &str> {
+    headers
+        .iter()
+        .map(|(k, v)| {
+            let lower = k.to_ascii_lowercase();
+            let sensitive = lower.contains("auth")
+                || lower.contains("key")
+                || lower.contains("token")
+                || lower.contains("secret")
+                || lower.contains("cookie")
+                || lower.contains("credential")
+                || lower.contains("password");
+            (
+                k.as_str(),
+                if sensitive { "<redacted>" } else { v.as_str() },
+            )
+        })
+        .collect()
+}
+
+fn redact_proxy_url(raw: &str) -> String {
+    match reqwest::Url::parse(raw.trim()) {
+        Ok(mut parsed) if !parsed.username().is_empty() || parsed.password().is_some() => {
+            let _ = parsed.set_username("<redacted>");
+            let _ = parsed.set_password(None);
+            parsed.to_string()
+        }
+        Ok(parsed) => parsed.to_string(),
+        Err(_) => "<invalid-url>".to_owned(),
+    }
+}
 
 /// 全局（`~/.medal/config.toml`）与工作区级（`<workspace>/.medal.toml`）共享的 TOML 配置文件结构。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FileConfig {
     /// 默认提供商标识（例如 `"anthropic"`、`"openai"`、`"deepseek"`）。
@@ -72,12 +111,71 @@ pub struct FileConfig {
     /// 附加的声明式权限策略规则（全局规则在先，项目规则追加在后）。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub policy_rules: Vec<PolicyRule>,
-    /// 交互式 TUI 界面、全屏模式与底部状态栏设置（`[tui]` / `[tui.status_bar]`）。
+    /// 额外透传的 HTTP 请求头（适用于企业网关鉴权/租户路由）。
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_headers: BTreeMap<String, String>,
+    /// 可选 API 版本覆盖（如 Anthropic `anthropic-version`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_version: Option<String>,
+    /// 可选企业私有根 CA 证书 PEM 文件路径。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ca_cert_path: Option<PathBuf>,
+    /// 可选显式 HTTP/HTTPS/SOCKS 代理地址。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy_url: Option<String>,
+    /// 可选 HTTP TCP/TLS 建连超时（秒）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connect_timeout_secs: Option<u64>,
+    /// 可选 SSE 流式空闲读超时（秒）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_secs: Option<u64>,
+    /// 可选单次 HTTP 请求总超时（秒）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_timeout_secs: Option<u64>,
+    /// 交互式 TUI 界面、主题、全屏模式与底部状态栏设置（`[tui]` / `[tui.status_bar]` / `[tui.theme]`）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tui: Option<TuiFileConfig>,
     /// 自定义模型覆盖映射（键为模型 ID，例如 `[models."my-local-qwen"]`）。
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub models: BTreeMap<String, CustomModelConfig>,
+    /// 解析该 TOML 文件时发现的未知配置键告警（不参与序列化）。
+    #[serde(skip)]
+    pub unknown_key_warnings: Vec<String>,
+}
+
+impl fmt::Debug for FileConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_headers = redact_headers_map(&self.extra_headers);
+        let redacted_proxy = self.proxy_url.as_deref().map(redact_proxy_url);
+        f.debug_struct("FileConfig")
+            .field("provider", &self.provider)
+            .field("model", &self.model)
+            .field("base_url", &self.base_url)
+            .field("api_key_env", &self.api_key_env)
+            .field("policy_mode", &self.policy_mode)
+            .field("effort", &self.effort)
+            .field("cache_ttl", &self.cache_ttl)
+            .field("sandbox", &self.sandbox)
+            .field("sandbox_policy", &self.sandbox_policy)
+            .field("session_dir", &self.session_dir)
+            .field("system_prompt", &self.system_prompt)
+            .field("append_system_prompt", &self.append_system_prompt)
+            .field("load_project_memory", &self.load_project_memory)
+            .field("max_tokens", &self.max_tokens)
+            .field("max_turn_steps", &self.max_turn_steps)
+            .field("policy_rules", &self.policy_rules)
+            .field("extra_headers", &redacted_headers)
+            .field("api_version", &self.api_version)
+            .field("ca_cert_path", &self.ca_cert_path)
+            .field("proxy_url", &redacted_proxy)
+            .field("connect_timeout_secs", &self.connect_timeout_secs)
+            .field("idle_timeout_secs", &self.idle_timeout_secs)
+            .field("request_timeout_secs", &self.request_timeout_secs)
+            .field("tui", &self.tui)
+            .field("models", &self.models)
+            .field("unknown_key_warnings", &self.unknown_key_warnings)
+            .finish()
+    }
 }
 
 /// TOML `[sandbox_policy]` 配置节（控制 Git 写入、Loopback、开发缓存与环境变量脱敏）。
@@ -226,7 +324,7 @@ impl SandboxPreferences {
     }
 }
 
-/// TOML `[tui]` 配置节（全屏启动、鼠标滚轮滚动、代码块行号与底部状态栏）。
+/// TOML `[tui]` 配置节（全屏启动、鼠标滚轮滚动、代码块行号、实时思考展开、配色主题与底部状态栏）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TuiFileConfig {
@@ -239,13 +337,20 @@ pub struct TuiFileConfig {
     /// 是否在 Markdown 代码围栏左侧显示行号（默认 `true`）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub markdown_line_numbers: Option<bool>,
+    /// 是否默认展开实时思考过程预览（默认 `false`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_live_thinking: Option<bool>,
     /// 自定义底部状态栏布局与图形图表配置（`[tui.status_bar]`）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status_bar: Option<medal_tui::StatusBarConfig>,
+    /// 自定义终端语义配色主题配置（`[tui.theme]`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<medal_tui::ThemeConfig>,
 }
 
-/// 合并四级来源后的生效 TUI 界面与状态栏偏好设置。
+/// 合并四级来源后的生效 TUI 界面、主题与状态栏偏好设置。
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct TuiPreferences {
     /// 是否默认进入 `/fullscreen` 交互式全屏工作区。
     pub fullscreen: bool,
@@ -253,8 +358,12 @@ pub struct TuiPreferences {
     pub mouse_scroll: bool,
     /// 是否在代码块左侧显示行号。
     pub markdown_line_numbers: bool,
+    /// 是否默认展开实时思考预览。
+    pub show_live_thinking: bool,
     /// 当前生效的底部状态栏配置。
     pub status_bar: medal_tui::StatusBarConfig,
+    /// 当前生效的终端配色主题配置。
+    pub theme: medal_tui::ThemeConfig,
 }
 
 impl Default for TuiPreferences {
@@ -263,7 +372,9 @@ impl Default for TuiPreferences {
             fullscreen: false,
             mouse_scroll: true,
             markdown_line_numbers: true,
+            show_live_thinking: false,
             status_bar: medal_tui::StatusBarConfig::default(),
+            theme: medal_tui::ThemeConfig::default(),
         }
     }
 }
@@ -290,16 +401,24 @@ impl TuiPreferences {
                 .and_then(|t| t.markdown_line_numbers)
                 .or_else(|| glob.and_then(|t| t.markdown_line_numbers))
                 .unwrap_or(def.markdown_line_numbers),
+            show_live_thinking: proj
+                .and_then(|t| t.show_live_thinking)
+                .or_else(|| glob.and_then(|t| t.show_live_thinking))
+                .unwrap_or(def.show_live_thinking),
             status_bar: proj
                 .and_then(|t| t.status_bar.clone())
                 .or_else(|| glob.and_then(|t| t.status_bar.clone()))
                 .unwrap_or(def.status_bar),
+            theme: proj
+                .and_then(|t| t.theme.clone())
+                .or_else(|| glob.and_then(|t| t.theme.clone()))
+                .unwrap_or(def.theme),
         }
     }
 }
 
-/// 用户在 TOML 中声明或覆写的自定义模型能力与线协议参数。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// 用户在 TOML 中声明或覆写的自定义模型能力、线协议与企业网络参数。
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CustomModelConfig {
     /// 可选提供商标识覆盖。
@@ -332,6 +451,59 @@ pub struct CustomModelConfig {
     /// 可选主动上下文压缩 Token 上限。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_compaction_trigger_tokens: Option<u64>,
+    /// 该模型专属的额外 HTTP 请求头（叠加在全局/项目 `extra_headers` 之上）。
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_headers: BTreeMap<String, String>,
+    /// 可选模型专属 API 版本覆盖。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_version: Option<String>,
+    /// 可选模型专属企业根 CA 证书 PEM 文件路径。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ca_cert_path: Option<PathBuf>,
+    /// 可选模型专属代理 URL。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy_url: Option<String>,
+    /// 可选模型专属建连超时（秒）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connect_timeout_secs: Option<u64>,
+    /// 可选模型专属流式空闲读超时（秒）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_secs: Option<u64>,
+    /// 可选模型专属总请求超时（秒）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_timeout_secs: Option<u64>,
+}
+
+impl fmt::Debug for CustomModelConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_headers = redact_headers_map(&self.extra_headers);
+        let redacted_proxy = self.proxy_url.as_deref().map(redact_proxy_url);
+        f.debug_struct("CustomModelConfig")
+            .field("provider", &self.provider)
+            .field("protocol", &self.protocol)
+            .field("base_url", &self.base_url)
+            .field("api_key_env", &self.api_key_env)
+            .field("context_window", &self.context_window)
+            .field("max_output_tokens", &self.max_output_tokens)
+            .field("supports_thinking", &self.supports_thinking)
+            .field("supports_temperature", &self.supports_temperature)
+            .field(
+                "preserve_reasoning_content",
+                &self.preserve_reasoning_content,
+            )
+            .field(
+                "max_compaction_trigger_tokens",
+                &self.max_compaction_trigger_tokens,
+            )
+            .field("extra_headers", &redacted_headers)
+            .field("api_version", &self.api_version)
+            .field("ca_cert_path", &self.ca_cert_path)
+            .field("proxy_url", &redacted_proxy)
+            .field("connect_timeout_secs", &self.connect_timeout_secs)
+            .field("idle_timeout_secs", &self.idle_timeout_secs)
+            .field("request_timeout_secs", &self.request_timeout_secs)
+            .finish()
+    }
 }
 
 impl CustomModelConfig {
@@ -389,8 +561,8 @@ pub enum ResumePrompt {
     Append,
 }
 
-/// 经四级优先级合并后的最终运行时确定性配置。
-#[derive(Debug, Clone)]
+/// 经四级优先级合并后的最终运行时确定性配置（手动实现 `Debug` 严格脱敏密钥、敏感头与代理凭据）。
+#[derive(Clone)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct ResolvedConfig {
     /// 规范化工作区根目录。
@@ -405,6 +577,8 @@ pub struct ResolvedConfig {
     pub explicit_config_path: Option<PathBuf>,
     /// 是否已显式信任项目级配置与提权声明。
     pub trust_project_config: bool,
+    /// 是否通过 CLI 显式传入了 `--trust-project-config`（区分持久化 SHA-256 信任，用于热重载防绕过）。
+    pub explicit_cli_trust_project_config: bool,
     /// 是否仅在内存中运行本次会话（不落盘到 JSONL）。
     pub ephemeral: bool,
     /// 是否启用项目记忆发现。
@@ -425,6 +599,8 @@ pub struct ResolvedConfig {
     pub catalog_entry: CatalogModelEntry,
     /// 命令行或环境指定的网关，热切换时仍优先于文件配置。
     pub cli_base_url: Option<String>,
+    /// 命令行显式指定的 `--provider`（用于限定 `--base-url` 的作用域）。
+    pub cli_provider: Option<String>,
     /// 是否强制整个进程的代理只读。
     pub read_only: bool,
     /// 热重载必须继续遵守本次启动的 CLI 安全选项。
@@ -435,6 +611,20 @@ pub struct ResolvedConfig {
     pub api_key: Option<String>,
     /// 生效 API Key 的来源说明（用于脱敏展示与诊断）。
     pub api_key_source: ApiKeySource,
+    /// 额外透传的 HTTP 请求头。
+    pub extra_headers: BTreeMap<String, String>,
+    /// 可选 API 版本覆盖（如 Anthropic `anthropic-version`）。
+    pub api_version: Option<String>,
+    /// 可选企业私有根 CA 证书 PEM 文件路径。
+    pub ca_cert_path: Option<PathBuf>,
+    /// 可选显式代理 URL。
+    pub proxy_url: Option<String>,
+    /// 可选 HTTP 建连超时（秒）。
+    pub connect_timeout_secs: Option<u64>,
+    /// 可选 SSE 流式空闲读超时（秒）。
+    pub idle_timeout_secs: Option<u64>,
+    /// 可选单次 HTTP 请求总超时（秒）。
+    pub request_timeout_secs: Option<u64>,
     /// 上下文窗口与压缩预算。
     pub budget: ContextBudget,
     /// 思考/推理配置。
@@ -457,23 +647,326 @@ pub struct ResolvedConfig {
     pub sandbox_prefs: SandboxPreferences,
     /// 是否输出 ANSI 彩色样式。
     pub use_color: bool,
-    /// 合并后的 TUI 全屏、滚动、行号与状态栏偏好设置。
+    /// 合并后的 TUI 全屏、滚动、行号、主题与状态栏偏好设置。
     pub tui: TuiPreferences,
+    /// 生效的 `[tui.theme]` 配色主题配置（与 `tui.theme` 同步）。
+    pub tui_theme: medal_tui::ThemeConfig,
+    /// 是否默认展开实时思考预览（与 `tui.show_live_thinking` 同步）。
+    pub show_live_thinking: bool,
+    /// 解析全局/项目 `config.toml` 时捕获的未知字段或拼写告警列表。
+    pub config_warnings: Vec<String>,
 }
 
-/// 从磁盘读取并解析 TOML 配置文件；当文件不存在时返回 `Ok(None)`。
+impl ResolvedConfig {
+    /// 将合并后的企业网络与超时配置转换为 [`HttpClientConfig`]，供主 Provider 与子代理连接池共用。
+    pub fn http_client_config(&self) -> HttpClientConfig {
+        let mut cfg = HttpClientConfig::new();
+        if let Some(secs) = self.connect_timeout_secs {
+            cfg = cfg.with_connect_timeout(Duration::from_secs(secs.max(1)));
+        }
+        if let Some(secs) = self.idle_timeout_secs {
+            cfg = cfg.with_idle_timeout(Duration::from_secs(secs.max(1)));
+        }
+        if let Some(secs) = self.request_timeout_secs {
+            cfg = cfg.with_request_timeout(Some(Duration::from_secs(secs.max(1))));
+        }
+        if !self.extra_headers.is_empty() {
+            cfg = cfg.with_extra_headers(self.extra_headers.clone());
+        }
+        if let Some(ref version) = self.api_version {
+            cfg = cfg.with_api_version(version.clone());
+        }
+        if let Some(ref ca) = self.ca_cert_path {
+            cfg = cfg.with_ca_cert_path(ca.clone());
+        }
+        if let Some(ref proxy) = self.proxy_url {
+            cfg = cfg.with_proxy_url(proxy.clone());
+        }
+        cfg
+    }
+}
+
+impl fmt::Debug for ResolvedConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_key = self.api_key.as_ref().map(|_| "<redacted>");
+        let redacted_headers = redact_headers_map(&self.extra_headers);
+        let redacted_proxy = self.proxy_url.as_deref().map(redact_proxy_url);
+        f.debug_struct("ResolvedConfig")
+            .field("workspace_root", &self.workspace_root)
+            .field("medal_home", &self.medal_home)
+            .field("session_dir", &self.session_dir)
+            .field("cache_path", &self.cache_path)
+            .field("explicit_config_path", &self.explicit_config_path)
+            .field("trust_project_config", &self.trust_project_config)
+            .field(
+                "explicit_cli_trust_project_config",
+                &self.explicit_cli_trust_project_config,
+            )
+            .field("ephemeral", &self.ephemeral)
+            .field("load_project_memory", &self.load_project_memory)
+            .field("memory_files", &self.memory_files)
+            .field(
+                "using_default_system_prompt",
+                &self.using_default_system_prompt,
+            )
+            .field("resume_prompt", &self.resume_prompt)
+            .field("model_id", &self.model_id)
+            .field("catalog_entry", &self.catalog_entry)
+            .field("cli_base_url", &self.cli_base_url)
+            .field("read_only", &self.read_only)
+            .field("base_url", &self.base_url)
+            .field("api_key", &redacted_key)
+            .field("api_key_source", &self.api_key_source)
+            .field("extra_headers", &redacted_headers)
+            .field("api_version", &self.api_version)
+            .field("ca_cert_path", &self.ca_cert_path)
+            .field("proxy_url", &redacted_proxy)
+            .field("connect_timeout_secs", &self.connect_timeout_secs)
+            .field("idle_timeout_secs", &self.idle_timeout_secs)
+            .field("request_timeout_secs", &self.request_timeout_secs)
+            .field("budget", &self.budget)
+            .field("thinking", &self.thinking)
+            .field("cache_ttl", &self.cache_ttl)
+            .field("policy_mode", &self.policy_mode)
+            .field("policy_rules", &self.policy_rules)
+            .field("max_tokens", &self.max_tokens)
+            .field("max_turn_steps", &self.max_turn_steps)
+            .field("sandbox_enabled", &self.sandbox_enabled)
+            .field("sandbox_prefs", &self.sandbox_prefs)
+            .field("use_color", &self.use_color)
+            .field("tui", &self.tui)
+            .field("tui_theme", &self.tui_theme)
+            .field("show_live_thinking", &self.show_live_thinking)
+            .field("config_warnings", &self.config_warnings)
+            .finish_non_exhaustive()
+    }
+}
+
+const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
+    "provider",
+    "model",
+    "base_url",
+    "api_key_env",
+    "policy_mode",
+    "effort",
+    "cache_ttl",
+    "sandbox",
+    "sandbox_policy",
+    "session_dir",
+    "system_prompt",
+    "append_system_prompt",
+    "load_project_memory",
+    "max_tokens",
+    "max_turn_steps",
+    "policy_rules",
+    "extra_headers",
+    "api_version",
+    "ca_cert_path",
+    "proxy_url",
+    "connect_timeout_secs",
+    "idle_timeout_secs",
+    "request_timeout_secs",
+    "tui",
+    "models",
+];
+
+const KNOWN_SANDBOX_POLICY_KEYS: &[&str] = &[
+    "allow_git_write",
+    "allow_loopback",
+    "include_dev_caches",
+    "scrub_secrets",
+    "extra_writable_paths",
+    "pass_env",
+    "extra_scrub_env",
+    "allowed_domains",
+];
+
+const KNOWN_TUI_KEYS: &[&str] = &[
+    "fullscreen",
+    "mouse_scroll",
+    "markdown_line_numbers",
+    "show_live_thinking",
+    "status_bar",
+    "theme",
+];
+
+const KNOWN_TUI_STATUS_BAR_KEYS: &[&str] = &[
+    "enabled",
+    "layout",
+    "left",
+    "right",
+    "second_left",
+    "second_right",
+    "context_style",
+    "context_bar_width",
+    "context_show_tokens",
+    "effort_style",
+    "tokens_style",
+];
+
+const KNOWN_TUI_THEME_KEYS: &[&str] = &[
+    "preset", "accent", "brand", "success", "warn", "error", "dim",
+];
+
+const KNOWN_CUSTOM_MODEL_KEYS: &[&str] = &[
+    "provider",
+    "protocol",
+    "base_url",
+    "api_key_env",
+    "context_window",
+    "max_output_tokens",
+    "supports_thinking",
+    "supports_temperature",
+    "preserve_reasoning_content",
+    "max_compaction_trigger_tokens",
+    "extra_headers",
+    "api_version",
+    "ca_cert_path",
+    "proxy_url",
+    "connect_timeout_secs",
+    "idle_timeout_secs",
+    "request_timeout_secs",
+];
+
+const KNOWN_POLICY_RULE_KEYS: &[&str] = &[
+    "id",
+    "tool_pattern",
+    "capability",
+    "action",
+    "hard_deny",
+    "reason",
+];
+
+fn typo_hint(full_key: &str) -> Option<&'static str> {
+    match full_key {
+        "max_turns" => Some("max_turn_steps"),
+        "mode" | "permission_mode" => Some("policy_mode"),
+        "thinking" | "reasoning_effort" => Some("effort"),
+        "headers" => Some("extra_headers"),
+        "proxy" => Some("proxy_url"),
+        "ca_cert" => Some("ca_cert_path"),
+        "tui.thinking" | "tui.live_thinking" => Some("tui.show_live_thinking"),
+        _ => None,
+    }
+}
+
+fn check_table_keys(
+    table: &toml::map::Map<String, toml::Value>,
+    section_prefix: &str,
+    known: &[&str],
+    source_label: &str,
+    warnings: &mut Vec<String>,
+) {
+    for key in table.keys() {
+        if !known.contains(&key.as_str()) {
+            let full = if section_prefix.is_empty() {
+                key.clone()
+            } else {
+                format!("{section_prefix}.{key}")
+            };
+            let hint = typo_hint(&full)
+                .map(|s| format!(" (did you mean '{s}'?)"))
+                .unwrap_or_default();
+            warnings.push(format!(
+                "unknown config key '{full}' in {source_label}{hint}"
+            ));
+        }
+    }
+}
+
+/// 检查 TOML 配置文本中的未知顶层及嵌套节键名，帮助捕获 `max_turns` 等拼写错误。
+pub fn detect_unknown_config_keys(raw: &str, source_label: &str) -> Vec<String> {
+    let Ok(toml::Value::Table(root)) = raw.parse::<toml::Value>() else {
+        return Vec::new();
+    };
+    let mut warnings = Vec::new();
+    check_table_keys(&root, "", KNOWN_TOP_LEVEL_KEYS, source_label, &mut warnings);
+
+    if let Some(toml::Value::Table(sbx)) = root.get("sandbox_policy") {
+        check_table_keys(
+            sbx,
+            "sandbox_policy",
+            KNOWN_SANDBOX_POLICY_KEYS,
+            source_label,
+            &mut warnings,
+        );
+    }
+
+    if let Some(toml::Value::Table(tui)) = root.get("tui") {
+        check_table_keys(tui, "tui", KNOWN_TUI_KEYS, source_label, &mut warnings);
+        if let Some(toml::Value::Table(sb)) = tui.get("status_bar") {
+            check_table_keys(
+                sb,
+                "tui.status_bar",
+                KNOWN_TUI_STATUS_BAR_KEYS,
+                source_label,
+                &mut warnings,
+            );
+        }
+        if let Some(toml::Value::Table(theme)) = tui.get("theme") {
+            check_table_keys(
+                theme,
+                "tui.theme",
+                KNOWN_TUI_THEME_KEYS,
+                source_label,
+                &mut warnings,
+            );
+        }
+    }
+
+    if let Some(toml::Value::Table(models)) = root.get("models") {
+        for (model_id, val) in models {
+            if let toml::Value::Table(model_tbl) = val {
+                check_table_keys(
+                    model_tbl,
+                    &format!("models.{model_id}"),
+                    KNOWN_CUSTOM_MODEL_KEYS,
+                    source_label,
+                    &mut warnings,
+                );
+            }
+        }
+    }
+
+    if let Some(toml::Value::Array(rules)) = root.get("policy_rules") {
+        for (idx, item) in rules.iter().enumerate() {
+            if let toml::Value::Table(rule_tbl) = item {
+                check_table_keys(
+                    rule_tbl,
+                    &format!("policy_rules[{idx}]"),
+                    KNOWN_POLICY_RULE_KEYS,
+                    source_label,
+                    &mut warnings,
+                );
+            }
+        }
+    }
+
+    warnings
+}
+
+fn parse_toml_str(path: &Path, raw: &str) -> Result<FileConfig, CliError> {
+    let mut parsed: FileConfig = toml::from_str(raw)
+        .map_err(|err| CliError::Parse(format!("failed to parse '{}': {err}", path.display())))?;
+    let warnings = detect_unknown_config_keys(raw, &path.display().to_string());
+    for warn in &warnings {
+        tracing::warn!("{warn}");
+    }
+    parsed.unknown_key_warnings = warnings;
+    Ok(parsed)
+}
+
+/// 从磁盘读取并解析 TOML 配置文件；当文件不存在时返回 `Ok(None)`，并检测未知配置键。
 pub fn load_toml_file(path: &Path) -> Result<Option<FileConfig>, CliError> {
     let raw = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(CliError::Io(err)),
     };
-    let parsed: FileConfig = toml::from_str(&raw)
-        .map_err(|err| CliError::Parse(format!("failed to parse '{}': {err}", path.display())))?;
-    Ok(Some(parsed))
+    parse_toml_str(path, &raw).map(Some)
 }
 
-/// 宽松读取并解析 TOML 配置文件（供交互式 TUI 启动时收集坏配置供 `/doctor` 修复）。
+/// 宽松读取并解析 TOML 配置文件（供交互式 TUI 启动时收集坏配置供 `/doctor` 修复），同时检测未知键。
 pub fn load_toml_file_lenient(path: &Path) -> (Option<FileConfig>, Option<String>) {
     let raw = match std::fs::read_to_string(path) {
         Ok(text) => text,
@@ -486,12 +979,96 @@ pub fn load_toml_file_lenient(path: &Path) -> (Option<FileConfig>, Option<String
         }
     };
     match toml::from_str::<FileConfig>(&raw) {
-        Ok(parsed) => (Some(parsed), None),
+        Ok(mut parsed) => {
+            let warnings = detect_unknown_config_keys(&raw, &path.display().to_string());
+            for warn in &warnings {
+                tracing::warn!("{warn}");
+            }
+            parsed.unknown_key_warnings = warnings;
+            (Some(parsed), None)
+        }
         Err(err) => (
             None,
             Some(format!("failed to parse '{}': {err}", path.display())),
         ),
     }
+}
+
+/// 结合持久化 SHA-256 信任存储加载工作区 `.medal.toml`：
+/// - `explicit_trust == true`（`--trust-project-config`）时加载 `.medal.toml`，并在 `persist_trust`
+///   允许时将摘要写入 `<medal_home>/trusted_projects.json`；
+/// - `explicit_trust == false` 时，仅当 `.medal.toml` 内容 SHA-256 与持久化记录一致才信任加载；
+///   任何内容变更都会使既有信任立即失效。
+pub fn load_project_config_with_trust(
+    workspace_root: &Path,
+    medal_home: &Path,
+    explicit_trust: bool,
+    persist_trust: bool,
+) -> Result<(Option<FileConfig>, bool), CliError> {
+    let proj_path = workspace_root.join(".medal.toml");
+    let raw_bytes = match std::fs::read(&proj_path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok((None, explicit_trust)),
+        Err(err) => return Err(CliError::Io(err)),
+    };
+
+    let trust_store_path = medal_home
+        .is_absolute()
+        .then(|| default_trusted_projects_path(medal_home));
+
+    if explicit_trust {
+        let raw_str = std::str::from_utf8(&raw_bytes).map_err(|err| {
+            CliError::Parse(format!(
+                "failed to read '{}' as UTF-8: {err}",
+                proj_path.display()
+            ))
+        })?;
+        let parsed = parse_toml_str(&proj_path, raw_str)?;
+        if persist_trust
+            && let Some(ref store_path) = trust_store_path
+            && let Err(err) = record_project_config_trust_at(store_path, workspace_root, &raw_bytes)
+        {
+            tracing::warn!(%err, path = %store_path.display(), "failed to persist project config trust");
+        }
+        return Ok((Some(parsed), true));
+    }
+
+    if let Some(ref store_path) = trust_store_path
+        && is_project_config_trusted_at(store_path, workspace_root, &raw_bytes)
+    {
+        let raw_str = std::str::from_utf8(&raw_bytes).map_err(|err| {
+            CliError::Parse(format!(
+                "failed to read '{}' as UTF-8: {err}",
+                proj_path.display()
+            ))
+        })?;
+        let parsed = parse_toml_str(&proj_path, raw_str)?;
+        return Ok((Some(parsed), true));
+    }
+
+    Ok((None, false))
+}
+
+/// 使用 `toml_edit` 无损持久化 `[tui].show_live_thinking`（保留用户注释与其它键）。
+pub fn persist_tui_setting_show_live_thinking(
+    config_path: &Path,
+    enabled: bool,
+) -> Result<FileConfig, CliError> {
+    let mut cfg = load_toml_file(config_path)?.unwrap_or_default();
+    let tui_entry = cfg.tui.get_or_insert_with(TuiFileConfig::default);
+    tui_entry.show_live_thinking = Some(enabled);
+    edit_config_field(config_path, "tui", Some("show_live_thinking"), &cfg)
+}
+
+/// 使用 `toml_edit` 无损持久化 `[tui.theme]`（保留用户注释与其它键）。
+pub fn persist_tui_theme(
+    config_path: &Path,
+    theme: &medal_tui::ThemeConfig,
+) -> Result<FileConfig, CliError> {
+    let mut cfg = load_toml_file(config_path)?.unwrap_or_default();
+    let tui_entry = cfg.tui.get_or_insert_with(TuiFileConfig::default);
+    tui_entry.theme = Some(theme.clone());
+    edit_config_field(config_path, "tui", Some("theme"), &cfg)
 }
 
 /// 以原子临时文件方式将 [`FileConfig`] 序列化并持久化为 TOML 配置文件。
@@ -668,6 +1245,7 @@ pub fn resolve_config(
 }
 
 /// 在 [`resolve_config`] 基础上注入 `~/.medal/auth.json` 凭据存储进行联合配置解析。
+#[allow(clippy::too_many_lines)]
 pub fn resolve_config_with_auth(
     cli: &Cli,
     global_cfg: Option<FileConfig>,
@@ -703,8 +1281,7 @@ pub fn resolve_config_with_auth(
 
     let (base_url, api_key, api_key_source) = resolve_endpoint_and_key(
         cli.base_url.as_deref(),
-        &proj,
-        &glob,
+        EndpointScope::new(&proj, &glob, catalog, true),
         custom_model.as_ref(),
         &mut catalog_entry,
         auth,
@@ -742,6 +1319,22 @@ pub fn resolve_config_with_auth(
         glob.sandbox_policy.as_ref(),
     );
     let tui = TuiPreferences::merge(cli.fullscreen, proj.tui.as_ref(), glob.tui.as_ref());
+    let tui_theme = tui.theme.clone();
+    let show_live_thinking = tui.show_live_thinking;
+
+    let provider_filter = Some(catalog_entry.provider_id.as_str());
+    let glob_model_net = glob
+        .models
+        .get(&model_id)
+        .filter(|m| m.matches_provider(provider_filter));
+    let proj_model_net = proj
+        .models
+        .get(&model_id)
+        .filter(|m| m.matches_provider(provider_filter));
+    let net = resolve_network_config(&glob, glob_model_net, &proj, proj_model_net);
+
+    let mut config_warnings = glob.unknown_key_warnings;
+    config_warnings.extend(proj.unknown_key_warnings);
 
     Ok(ResolvedConfig {
         workspace_root,
@@ -757,7 +1350,9 @@ pub fn resolve_config_with_auth(
             ResumePrompt::Saved
         },
         trust_project_config: cli.trust_project_config,
+        explicit_cli_trust_project_config: cli.trust_project_config,
         cli_base_url: cli.base_url.clone(),
+        cli_provider: cli.provider.clone(),
         read_only,
         security,
         ephemeral: cli.ephemeral,
@@ -771,6 +1366,13 @@ pub fn resolve_config_with_auth(
         base_url,
         api_key,
         api_key_source,
+        extra_headers: net.extra_headers,
+        api_version: net.api_version,
+        ca_cert_path: net.ca_cert_path,
+        proxy_url: net.proxy_url,
+        connect_timeout_secs: net.connect_timeout_secs,
+        idle_timeout_secs: net.idle_timeout_secs,
+        request_timeout_secs: net.request_timeout_secs,
         budget,
         thinking,
         cache_ttl,
@@ -783,7 +1385,81 @@ pub fn resolve_config_with_auth(
         sandbox_prefs,
         use_color,
         tui,
+        tui_theme,
+        show_live_thinking,
+        config_warnings,
     })
+}
+
+struct ResolvedNetworkConfig {
+    extra_headers: BTreeMap<String, String>,
+    api_version: Option<String>,
+    ca_cert_path: Option<PathBuf>,
+    proxy_url: Option<String>,
+    connect_timeout_secs: Option<u64>,
+    idle_timeout_secs: Option<u64>,
+    request_timeout_secs: Option<u64>,
+}
+
+fn resolve_network_config(
+    glob: &FileConfig,
+    glob_model: Option<&CustomModelConfig>,
+    proj: &FileConfig,
+    proj_model: Option<&CustomModelConfig>,
+) -> ResolvedNetworkConfig {
+    let mut extra_headers = glob.extra_headers.clone();
+    if let Some(m) = glob_model {
+        extra_headers.extend(m.extra_headers.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
+    extra_headers.extend(
+        proj.extra_headers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone())),
+    );
+    if let Some(m) = proj_model {
+        extra_headers.extend(m.extra_headers.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
+
+    let api_version = proj_model
+        .and_then(|m| m.api_version.clone())
+        .or_else(|| proj.api_version.clone())
+        .or_else(|| glob_model.and_then(|m| m.api_version.clone()))
+        .or_else(|| glob.api_version.clone());
+    let ca_cert_path = proj_model
+        .and_then(|m| m.ca_cert_path.clone())
+        .or_else(|| proj.ca_cert_path.clone())
+        .or_else(|| glob_model.and_then(|m| m.ca_cert_path.clone()))
+        .or_else(|| glob.ca_cert_path.clone());
+    let proxy_url = proj_model
+        .and_then(|m| m.proxy_url.clone())
+        .or_else(|| proj.proxy_url.clone())
+        .or_else(|| glob_model.and_then(|m| m.proxy_url.clone()))
+        .or_else(|| glob.proxy_url.clone());
+    let connect_timeout_secs = proj_model
+        .and_then(|m| m.connect_timeout_secs)
+        .or(proj.connect_timeout_secs)
+        .or_else(|| glob_model.and_then(|m| m.connect_timeout_secs))
+        .or(glob.connect_timeout_secs);
+    let idle_timeout_secs = proj_model
+        .and_then(|m| m.idle_timeout_secs)
+        .or(proj.idle_timeout_secs)
+        .or_else(|| glob_model.and_then(|m| m.idle_timeout_secs))
+        .or(glob.idle_timeout_secs);
+    let request_timeout_secs = proj_model
+        .and_then(|m| m.request_timeout_secs)
+        .or(proj.request_timeout_secs)
+        .or_else(|| glob_model.and_then(|m| m.request_timeout_secs))
+        .or(glob.request_timeout_secs);
+
+    ResolvedNetworkConfig {
+        extra_headers,
+        api_version,
+        ca_cert_path,
+        proxy_url,
+        connect_timeout_secs,
+        idle_timeout_secs,
+        request_timeout_secs,
+    }
 }
 
 fn resolve_max_tokens(
@@ -892,12 +1568,8 @@ fn resolve_model_entry(
             .unwrap_or_else(|| "claude-sonnet-5-6".to_owned())
     });
 
-    let custom_model = proj
-        .models
-        .get(&model_id)
-        .or_else(|| glob.models.get(&model_id))
-        .filter(|model| model.matches_provider(provider_hint.as_deref()))
-        .cloned();
+    let custom_model =
+        lookup_custom_model(catalog, proj, glob, &model_id, provider_hint.as_deref()).cloned();
 
     let entry = build_effective_catalog_entry(
         catalog,
@@ -906,6 +1578,132 @@ fn resolve_model_entry(
         custom_model.as_ref(),
     );
     (model_id, entry, custom_model)
+}
+
+/// 按提供商作用域匹配单个 `[models."<id>"]` 自定义配置（未指定 `provider` 时仅绑定到其规范提供商）。
+pub(crate) fn custom_matches_provider_scope(
+    catalog: &ModelCatalog,
+    file_cfg_provider: Option<&str>,
+    model_id: &str,
+    custom: &CustomModelConfig,
+    target_provider: Option<&str>,
+) -> bool {
+    let Some(target) = target_provider else {
+        return true;
+    };
+    let norm_target = normalize_provider_id(target);
+    if let Some(mine) = &custom.provider {
+        return normalize_provider_id(mine) == norm_target;
+    }
+    let canonical =
+        build_effective_catalog_entry(catalog, file_cfg_provider, model_id, Some(custom));
+    normalize_provider_id(&canonical.provider_id) == norm_target
+}
+
+/// 按 `trusted_proj > glob` 且先匹配提供商再回退的顺序查找自定义模型条目，避免同名异商条目互相遮蔽。
+pub(crate) fn lookup_custom_model<'a>(
+    catalog: &ModelCatalog,
+    proj: &'a FileConfig,
+    glob: &'a FileConfig,
+    model_id: &str,
+    provider: Option<&str>,
+) -> Option<&'a CustomModelConfig> {
+    proj.models
+        .get(model_id)
+        .filter(|m| {
+            custom_matches_provider_scope(catalog, proj.provider.as_deref(), model_id, m, provider)
+        })
+        .or_else(|| {
+            glob.models.get(model_id).filter(|m| {
+                custom_matches_provider_scope(
+                    catalog,
+                    glob.provider.as_deref(),
+                    model_id,
+                    m,
+                    provider,
+                )
+            })
+        })
+}
+
+fn file_config_target_provider(cfg: &FileConfig, catalog: &ModelCatalog) -> Option<String> {
+    if let Some(provider) = cfg
+        .provider
+        .as_deref()
+        .map(normalize_provider_id)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(provider);
+    }
+    let model = cfg
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let custom = cfg.models.get(model);
+    let canonical = build_effective_catalog_entry(catalog, None, model, custom);
+    Some(normalize_provider_id(&canonical.provider_id))
+}
+
+/// 判断配置文件顶层字段（`base_url` / `api_key_env`）是否适用于指定提供商。
+pub(crate) fn file_config_applies_to_provider(
+    cfg: &FileConfig,
+    target_provider: &str,
+    catalog: &ModelCatalog,
+    allow_unscoped: bool,
+) -> bool {
+    let norm_target = normalize_provider_id(target_provider);
+    match file_config_target_provider(cfg, catalog) {
+        Some(owner) => owner == norm_target,
+        None => allow_unscoped,
+    }
+}
+
+/// 按提供商作用域解析 `custom > proj > glob` `api_key_env` 优先级链。
+pub(crate) fn scoped_api_key_env(
+    proj: Option<&FileConfig>,
+    glob: Option<&FileConfig>,
+    custom: Option<&CustomModelConfig>,
+    target_provider: &str,
+    catalog: &ModelCatalog,
+    allow_unscoped_proj: bool,
+    allow_unscoped_glob: bool,
+) -> Option<String> {
+    custom
+        .and_then(|c| c.api_key_env.clone())
+        .or_else(|| {
+            proj.filter(|p| {
+                file_config_applies_to_provider(p, target_provider, catalog, allow_unscoped_proj)
+            })
+            .and_then(|p| p.api_key_env.clone())
+        })
+        .or_else(|| {
+            glob.filter(|g| {
+                file_config_applies_to_provider(g, target_provider, catalog, allow_unscoped_glob)
+            })
+            .and_then(|g| g.api_key_env.clone())
+        })
+}
+
+/// 按提供商作用域解析 `proj > glob` 顶层 `base_url` 覆盖。
+pub(crate) fn scoped_file_base_url(
+    proj: Option<&FileConfig>,
+    glob: Option<&FileConfig>,
+    target_provider: &str,
+    catalog: &ModelCatalog,
+    allow_unscoped_proj: bool,
+    allow_unscoped_glob: bool,
+) -> Option<String> {
+    proj.filter(|p| {
+        file_config_applies_to_provider(p, target_provider, catalog, allow_unscoped_proj)
+    })
+    .and_then(|p| p.base_url.clone())
+    .or_else(|| {
+        glob.filter(|g| {
+            file_config_applies_to_provider(g, target_provider, catalog, allow_unscoped_glob)
+        })
+        .and_then(|g| g.base_url.clone())
+    })
 }
 
 fn has_anthropic_default_credential(
@@ -983,21 +1781,98 @@ fn pick_configured_auth_default(
     None
 }
 
+#[derive(Clone, Copy)]
+struct EndpointScope<'a> {
+    proj: &'a FileConfig,
+    glob: &'a FileConfig,
+    catalog: &'a ModelCatalog,
+    allow_unscoped: bool,
+}
+
+impl<'a> EndpointScope<'a> {
+    const fn new(
+        proj: &'a FileConfig,
+        glob: &'a FileConfig,
+        catalog: &'a ModelCatalog,
+        allow_unscoped: bool,
+    ) -> Self {
+        Self {
+            proj,
+            glob,
+            catalog,
+            allow_unscoped,
+        }
+    }
+}
+
+/// 判断命令行 `--base-url` 是否应作用于指定提供商（已显式 `--provider` 时严格按其限定）。
+pub(crate) fn cli_base_url_applies_to_provider(
+    cli_base_url: Option<&str>,
+    cli_provider: Option<&str>,
+    active_provider: &str,
+    target_provider: &str,
+    has_saved_cred: bool,
+) -> bool {
+    let Some(base_url) = cli_base_url else {
+        return false;
+    };
+    let target = normalize_provider_id(target_provider);
+    if let Some(explicit_provider) = cli_provider {
+        return normalize_provider_id(explicit_provider) == target;
+    }
+    if target == normalize_provider_id(active_provider) {
+        return true;
+    }
+    !has_saved_cred && target == "openai" && medal_provider::is_local_or_lan_base_url(base_url)
+}
+
 fn resolve_endpoint_and_key(
     cli_base_url: Option<&str>,
-    proj: &FileConfig,
-    glob: &FileConfig,
+    scope: EndpointScope<'_>,
     custom_model: Option<&CustomModelConfig>,
     catalog_entry: &mut CatalogModelEntry,
     auth: &AuthStore,
     env_lookup: &impl Fn(&str) -> Option<String>,
 ) -> (Option<String>, Option<String>, ApiKeySource) {
     let saved_cred = auth.get(&catalog_entry.provider_id);
+    let catalog_default_base = catalog_entry.base_url.clone();
+    let saved_base = saved_cred
+        .and_then(crate::auth::StoredCredential::base_url)
+        .map(str::to_owned);
+    let scoped_file_base = scoped_file_base_url(
+        Some(scope.proj),
+        Some(scope.glob),
+        &catalog_entry.provider_id,
+        scope.catalog,
+        scope.allow_unscoped,
+        scope.allow_unscoped,
+    );
+    let base_url = cli_base_url
+        .map(str::to_owned)
+        .or(scoped_file_base)
+        .or_else(|| custom_model.and_then(|c| c.base_url.clone()))
+        .or(saved_base.clone())
+        .or(catalog_default_base.clone());
+    catalog_entry.base_url.clone_from(&base_url);
+
+    let endpoint_matches_saved = saved_cred.is_some_and(|cred| {
+        cred.base_url().map_or_else(
+            || {
+                base_url.as_deref().map(|u| u.trim_end_matches('/'))
+                    == catalog_default_base
+                        .as_deref()
+                        .map(|u| u.trim_end_matches('/'))
+            },
+            |url| {
+                base_url.as_deref().map(|u| u.trim_end_matches('/'))
+                    == Some(url.trim_end_matches('/'))
+            },
+        )
+    });
     if custom_model.and_then(|c| c.protocol).is_none()
+        && endpoint_matches_saved
         && let Some(saved_proto) = saved_cred.and_then(crate::auth::StoredCredential::protocol)
-        && (saved_cred
-            .and_then(crate::auth::StoredCredential::base_url)
-            .is_some()
+        && (saved_base.is_some()
             || !matches!(
                 catalog_entry.provider_id.as_str(),
                 "anthropic" | "openai" | "deepseek"
@@ -1006,24 +1881,15 @@ fn resolve_endpoint_and_key(
         catalog_entry.protocol = saved_proto;
     }
 
-    let catalog_default_base = catalog_entry.base_url.clone();
-    let saved_base = saved_cred
-        .and_then(crate::auth::StoredCredential::base_url)
-        .map(str::to_owned);
-    let base_url = cli_base_url
-        .map(str::to_owned)
-        .or_else(|| proj.base_url.clone())
-        .or_else(|| glob.base_url.clone())
-        .or_else(|| custom_model.and_then(|c| c.base_url.clone()))
-        .or(saved_base)
-        .or(catalog_default_base.clone());
-    catalog_entry.base_url.clone_from(&base_url);
-
-    let configured_api_env = proj
-        .api_key_env
-        .clone()
-        .or_else(|| glob.api_key_env.clone())
-        .or_else(|| custom_model.and_then(|c| c.api_key_env.clone()));
+    let configured_api_env = scoped_api_key_env(
+        Some(scope.proj),
+        Some(scope.glob),
+        custom_model,
+        &catalog_entry.provider_id,
+        scope.catalog,
+        scope.allow_unscoped,
+        scope.allow_unscoped,
+    );
     let (api_key, source) = resolve_api_key_with_source(
         configured_api_env.as_deref(),
         catalog_entry,
@@ -1137,7 +2003,7 @@ pub fn resolve_model_override_with_auth(
 }
 
 /// 切换模型时可由目录推断提供商。只更新凭据或设置时必须精确匹配当前提供商。
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) fn resolve_live_target(
     current: &ResolvedConfig,
     global_cfg: Option<&FileConfig>,
@@ -1166,21 +2032,40 @@ pub(crate) fn resolve_live_target(
     let lookup_id = resolved_from_catalog.map_or(trimmed, |e| e.model_id.as_str());
     let provider_hint = provider.or_else(|| resolved_from_catalog.map(|e| e.provider_id.as_str()));
 
-    let custom_model = proj
-        .models
-        .get(trimmed)
-        .or_else(|| proj.models.get(lookup_id))
-        .or_else(|| glob.models.get(trimmed))
-        .or_else(|| glob.models.get(lookup_id))
-        .filter(|model| model.matches_provider(provider))
+    let lookup_provider = if provider.is_some() || trimmed.contains('/') {
+        provider_hint
+    } else {
+        provider
+    };
+    let custom_model = lookup_custom_model(catalog, &proj, &glob, trimmed, lookup_provider)
+        .or_else(|| {
+            (lookup_id != trimmed)
+                .then(|| lookup_custom_model(catalog, &proj, &glob, lookup_id, lookup_provider))
+                .flatten()
+        })
         .cloned();
     let mut entry =
         build_effective_catalog_entry(catalog, provider_hint, lookup_id, custom_model.as_ref());
     let model_id = entry.model_id.clone();
+    let same_provider = normalize_provider_id(&entry.provider_id)
+        == normalize_provider_id(&current.catalog_entry.provider_id);
+    let scoped_cli_base = current.cli_base_url.as_deref().filter(|_| {
+        cli_base_url_applies_to_provider(
+            current.cli_base_url.as_deref(),
+            current.cli_provider.as_deref(),
+            &current.catalog_entry.provider_id,
+            &entry.provider_id,
+            auth.get(&entry.provider_id).is_some(),
+        )
+    });
     let (base_url, api_key, api_key_source) = resolve_endpoint_and_key(
-        current.cli_base_url.as_deref(),
-        &proj,
-        &glob,
+        scoped_cli_base,
+        EndpointScope {
+            proj: &proj,
+            glob: &glob,
+            catalog,
+            allow_unscoped: same_provider,
+        },
         custom_model.as_ref(),
         &mut entry,
         auth,
@@ -1214,12 +2099,32 @@ pub(crate) fn resolve_live_target(
         .unwrap_or_else(|| cap_max_out.min(16_384))
         .clamp(128, cap_max_out.max(128));
 
+    let provider_filter = Some(entry.provider_id.as_str());
+    let glob_model_net = glob
+        .models
+        .get(trimmed)
+        .or_else(|| glob.models.get(lookup_id))
+        .filter(|m| m.matches_provider(provider_filter));
+    let proj_model_net = proj
+        .models
+        .get(trimmed)
+        .or_else(|| proj.models.get(lookup_id))
+        .filter(|m| m.matches_provider(provider_filter));
+    let network = resolve_network_config(&glob, glob_model_net, &proj, proj_model_net);
+
     let mut next = current.clone();
     next.model_id = model_id;
     next.catalog_entry = entry;
     next.base_url = base_url;
     next.api_key = api_key;
     next.api_key_source = api_key_source;
+    next.extra_headers = network.extra_headers;
+    next.api_version = network.api_version;
+    next.ca_cert_path = network.ca_cert_path;
+    next.proxy_url = network.proxy_url;
+    next.connect_timeout_secs = network.connect_timeout_secs;
+    next.idle_timeout_secs = network.idle_timeout_secs;
+    next.request_timeout_secs = network.request_timeout_secs;
     next.budget = budget;
     next.thinking = thinking;
     next.max_tokens = max_tokens;
@@ -1284,7 +2189,7 @@ impl SecurityOverrides {
     }
 }
 
-fn build_effective_catalog_entry(
+pub(crate) fn build_effective_catalog_entry(
     catalog: &ModelCatalog,
     provider_hint: Option<&str>,
     model_id: &str,
@@ -1526,12 +2431,7 @@ pub(crate) fn resolve_api_key_with_source(
 
     // 4. 非 Anthropic 协议且命中自定义/本地网关时允许无密钥运行。
     let is_keyless_gateway = entry.protocol != WireProtocol::AnthropicMessages
-        && endpoint.is_some_and(|ep| {
-            let is_local = medal_provider::is_loopback_base_url(ep);
-            let is_custom = !provider_endpoint_matches_official(&norm_provider, Some(ep))
-                && catalog_default_base.map(|d| d.trim_end_matches('/')) != Some(ep);
-            is_local || is_custom
-        });
+        && endpoint.is_some_and(medal_provider::is_local_or_lan_base_url);
     let source = if is_keyless_gateway {
         ApiKeySource::KeylessLocalGateway
     } else {
@@ -1903,6 +2803,7 @@ mod tests {
                 mouse_scroll: Some(false),
                 markdown_line_numbers: Some(false),
                 status_bar: Some(sb.clone()),
+                ..TuiFileConfig::default()
             }),
             ..FileConfig::default()
         };
@@ -2233,5 +3134,254 @@ mod tests {
             resolved_br.api_key_source,
             ApiKeySource::EnvVar { ref var_name, .. } if var_name == "AWS_ACCESS_KEY_ID"
         ));
+    }
+
+    #[test]
+    fn debug_impl_redacts_api_key_sensitive_headers_and_proxy_credentials() {
+        let cli = Cli::parse_from(["medal", "--model", "claude-sonnet-5-6"]);
+        let mut glob = FileConfig {
+            proxy_url: Some(
+                "http://alice:super-secret-proxy-pass@proxy.corp.local:8080".to_owned(),
+            ),
+            ..FileConfig::default()
+        };
+        glob.extra_headers.insert(
+            "Authorization".to_owned(),
+            "Bearer top-secret-header-token".to_owned(),
+        );
+        glob.extra_headers
+            .insert("X-Tenant-Id".to_owned(), "team-platform".to_owned());
+
+        let env_map = HashMap::from([("ANTHROPIC_API_KEY", "sk-ant-live-secret-999999")]);
+        let resolved = resolve_config(
+            &cli,
+            Some(glob.clone()),
+            None,
+            &ModelCatalog::builtin(),
+            false,
+            |k| env_map.get(k).map(|v| (*v).to_owned()),
+        )
+        .unwrap();
+
+        let dbg_resolved = format!("{resolved:?}");
+        assert!(!dbg_resolved.contains("sk-ant-live-secret-999999"));
+        assert!(!dbg_resolved.contains("top-secret-header-token"));
+        assert!(!dbg_resolved.contains("super-secret-proxy-pass"));
+        assert!(dbg_resolved.contains("<redacted>"));
+        assert!(dbg_resolved.contains("team-platform"));
+
+        let dbg_file = format!("{glob:?}");
+        assert!(!dbg_file.contains("top-secret-header-token"));
+        assert!(!dbg_file.contains("super-secret-proxy-pass"));
+
+        // When api_key is absent, Debug prints None (not <redacted>)
+        let keyless =
+            resolve_config(&cli, None, None, &ModelCatalog::builtin(), false, |_| None).unwrap();
+        let dbg_keyless = format!("{keyless:?}");
+        assert!(dbg_keyless.contains("api_key: None"));
+    }
+
+    #[test]
+    fn detects_unknown_config_keys_and_surfaces_in_resolved_config() {
+        let dir = tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            r##"
+model = "claude-sonnet-5-6"
+max_turns = 20
+
+[tui]
+live_thinking = true
+
+[tui.theme]
+preset = "dark"
+bogus_color = "#ff00ff"
+
+[sandbox_policy]
+unknown_sbx_opt = true
+
+[models."my-model"]
+protocol = "open_ai_chat"
+extra_bad_field = 123
+"##,
+        )
+        .unwrap();
+
+        let loaded = load_toml_file(&cfg_path).unwrap().unwrap();
+        assert!(
+            loaded
+                .unknown_key_warnings
+                .iter()
+                .any(|w| w.contains("max_turns") && w.contains("max_turn_steps"))
+        );
+        assert!(
+            loaded
+                .unknown_key_warnings
+                .iter()
+                .any(|w| w.contains("tui.live_thinking"))
+        );
+        assert!(
+            loaded
+                .unknown_key_warnings
+                .iter()
+                .any(|w| w.contains("tui.theme.bogus_color"))
+        );
+        assert!(
+            loaded
+                .unknown_key_warnings
+                .iter()
+                .any(|w| w.contains("sandbox_policy.unknown_sbx_opt"))
+        );
+        assert!(
+            loaded
+                .unknown_key_warnings
+                .iter()
+                .any(|w| w.contains("models.my-model.extra_bad_field"))
+        );
+
+        let cli = Cli::parse_from(["medal"]);
+        let resolved = resolve_config(
+            &cli,
+            Some(loaded),
+            None,
+            &ModelCatalog::builtin(),
+            false,
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(resolved.config_warnings.len(), 5);
+    }
+
+    #[test]
+    fn merges_enterprise_network_config_and_builds_http_client_config() {
+        let raw = r#"
+model = "corp-llm"
+api_version = "2023-06-01"
+ca_cert_path = "/etc/ssl/corp-ca.pem"
+proxy_url = "http://proxy.internal:3128"
+connect_timeout_secs = 30
+idle_timeout_secs = 300
+request_timeout_secs = 900
+
+[extra_headers]
+X-Corp-Env = "prod"
+X-Override = "from-global"
+
+[models."corp-llm"]
+protocol = "open_ai_chat"
+base_url = "https://llm.internal/v1"
+idle_timeout_secs = 600
+
+[models."corp-llm".extra_headers]
+X-Override = "from-model"
+X-Model-Tag = "v2"
+"#;
+        let parsed: FileConfig = toml::from_str(raw).unwrap();
+        let cli = Cli::parse_from(["medal"]);
+        let resolved = resolve_config(
+            &cli,
+            Some(parsed),
+            None,
+            &ModelCatalog::builtin(),
+            false,
+            |_| None,
+        )
+        .unwrap();
+
+        let http = resolved.http_client_config();
+        assert_eq!(http.connect_timeout, Duration::from_secs(30));
+        assert_eq!(http.idle_timeout, Duration::from_secs(600));
+        assert_eq!(http.request_timeout, Some(Duration::from_secs(900)));
+        assert_eq!(http.api_version.as_deref(), Some("2023-06-01"));
+        assert_eq!(
+            http.ca_cert_path.as_deref(),
+            Some(Path::new("/etc/ssl/corp-ca.pem"))
+        );
+        assert_eq!(
+            http.proxy_url.as_deref(),
+            Some("http://proxy.internal:3128")
+        );
+        assert_eq!(
+            http.extra_headers.get("X-Corp-Env").map(String::as_str),
+            Some("prod")
+        );
+        assert_eq!(
+            http.extra_headers.get("X-Override").map(String::as_str),
+            Some("from-model")
+        );
+        assert_eq!(
+            http.extra_headers.get("X-Model-Tag").map(String::as_str),
+            Some("v2")
+        );
+    }
+
+    #[test]
+    fn tui_theme_and_show_live_thinking_parse_and_persist_preserving_comments() {
+        let dir = tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            "# user comment\n[tui]\nfullscreen = false\n[tui.theme]\npreset = \"light\"\naccent = \"#112233\"\n",
+        )
+        .unwrap();
+
+        let loaded = load_toml_file(&cfg_path).unwrap().unwrap();
+        assert!(loaded.unknown_key_warnings.is_empty());
+        let cli = Cli::parse_from(["medal"]);
+        let resolved = resolve_config(
+            &cli,
+            Some(loaded),
+            None,
+            &ModelCatalog::builtin(),
+            false,
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(resolved.tui_theme.preset, medal_tui::ThemePreset::Light);
+        assert_eq!(resolved.tui_theme.accent.as_deref(), Some("#112233"));
+        assert!(!resolved.show_live_thinking);
+
+        let updated = persist_tui_setting_show_live_thinking(&cfg_path, true).unwrap();
+        assert_eq!(
+            updated.tui.as_ref().and_then(|t| t.show_live_thinking),
+            Some(true)
+        );
+        let raw_after = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(raw_after.contains("# user comment"));
+        assert!(raw_after.contains("show_live_thinking = true"));
+        assert!(raw_after.contains("preset = \"light\""));
+    }
+
+    #[test]
+    fn project_config_trust_loader_persists_digest_and_invalidates_on_edit() {
+        let dir = tempdir().unwrap();
+        let home = dir.path().join("home");
+        let ws = dir.path().join("workspace");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        let proj_path = ws.join(".medal.toml");
+        std::fs::write(&proj_path, "model = \"deepseek-flash\"\n").unwrap();
+
+        // Untrusted initially
+        let (cfg0, trusted0) = load_project_config_with_trust(&ws, &home, false, true).unwrap();
+        assert!(cfg0.is_none());
+        assert!(!trusted0);
+
+        // Explicit trust records SHA-256 digest
+        let (cfg1, trusted1) = load_project_config_with_trust(&ws, &home, true, true).unwrap();
+        assert!(trusted1);
+        assert_eq!(cfg1.unwrap().model.as_deref(), Some("deepseek-flash"));
+
+        // Subsequent run without flag auto-trusts while SHA-256 matches
+        let (cfg2, trusted2) = load_project_config_with_trust(&ws, &home, false, true).unwrap();
+        assert!(trusted2);
+        assert_eq!(cfg2.unwrap().model.as_deref(), Some("deepseek-flash"));
+
+        // Editing .medal.toml invalidates trust immediately
+        std::fs::write(&proj_path, "model = \"deepseek-flash\"\nsandbox = false\n").unwrap();
+        let (cfg3, trusted3) = load_project_config_with_trust(&ws, &home, false, true).unwrap();
+        assert!(cfg3.is_none());
+        assert!(!trusted3);
     }
 }

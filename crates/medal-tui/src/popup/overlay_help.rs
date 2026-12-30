@@ -27,7 +27,7 @@ pub fn render_help_overlay(
 
     let mut rows = vec![
         "Enter submit / steer  |  Alt+Enter queue / newline  |  Shift+Enter newline".to_owned(),
-        "Shift+Tab mode  |  Ctrl+P models  |  Ctrl+T thinking  |  Ctrl+O inspect / click expand"
+        "Shift+Tab mode  |  Ctrl+P models  |  Ctrl+T thinking  |  Alt+E/Click expand  |  Ctrl+Shift+C/Alt+C/Drag copy"
             .to_owned(),
         "Esc cancel/close  |  Esc Esc rewind  |  /login keys  |  /settings prefs  |  /doctor fix"
             .to_owned(),

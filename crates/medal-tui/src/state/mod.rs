@@ -17,14 +17,13 @@ use medal_protocol::{PolicyMode, SessionId, TodoItem, TokenUsage};
 use medal_provider::{ModelPricing, WireProtocol};
 
 use crate::composer::ComposerState;
-use crate::fullscreen::FullscreenState;
+use crate::fullscreen::{FullscreenMouseOutcome, FullscreenState};
 use crate::markdown::MarkdownRenderOptions;
 use crate::popup::{
-    ActiveOverlay, AutocompletePopup, FileIndex, LiveTurnView, ModelOption, SessionOption,
-    SlashCommandItem, TranscriptViewerState,
+    ActiveOverlay, AutocompletePopup, FileIndex, ModelOption, SessionOption, SlashCommandItem,
 };
 use crate::status_bar::StatusBarConfig;
-use crate::theme::ThemePalette;
+use crate::theme::{ThemeConfig, ThemePalette};
 use crate::transcript::{
     BannerInfo, TranscriptEntry, TranscriptLog, render_entry_compact_with_opts,
 };
@@ -48,8 +47,6 @@ pub enum ScreenMode {
     Inline,
     /// `/fullscreen` 交互式全屏工作区模式（Alternate Screen + 可滚动对话区 + 底部停靠输入与状态栏）。
     Fullscreen,
-    /// `Ctrl+O` 全屏 Alternate Screen 历史与详情查看模式。
-    FullscreenTranscript,
 }
 
 /// 初始化 TUI 所需的静态环境配置。
@@ -149,14 +146,10 @@ pub struct TuiState {
     pub autocomplete: AutocompletePopup,
     /// 底部模态覆盖层（审批、选择器、帮助）。
     pub overlay: Option<ActiveOverlay>,
-    /// `Ctrl+O` 全屏详情查看器状态。
-    pub viewer: TranscriptViewerState,
     /// `/fullscreen` 交互式全屏工作区状态。
     pub fullscreen: FullscreenState,
-    /// 当前画面模式（Inline、全屏工作区或全屏详情查看）。
+    /// 当前画面模式（Inline 或 `/fullscreen` 全屏工作区）。
     pub screen_mode: ScreenMode,
-    /// 进入 `Ctrl+O` 详情查看器前所处的画面模式（关闭后恢复至此）。
-    return_screen_mode: ScreenMode,
     /// 自定义底部状态栏配置。
     pub status_bar: StatusBarConfig,
     /// 是否在代码块左侧展示行号。
@@ -165,6 +158,10 @@ pub struct TuiState {
     pub mouse_scroll_enabled: bool,
     /// 等待刷入原生 Scrollback 的渲染行队列。
     pending_scrollback: Vec<ratatui::text::Line<'static>>,
+    /// 批处理期间延迟刷新流式 Markdown 的目标列宽（在批末或 `take_pending_scrollback` 时单次提交）。
+    pending_md_flush_width: Option<u16>,
+    #[cfg(test)]
+    md_scrollback_flush_count: usize,
     /// 活跃 Turn 运行状态。
     pub turn: TurnRuntimeState,
     /// 已提交至运行时但尚未收到 `TurnStarted` 的并发占位标记。
@@ -175,6 +172,10 @@ pub struct TuiState {
     pub compacting_started_tick: u64,
     /// 后台非阻塞操作提示（如 `Syncing models.dev catalog...`）。
     pub bg_activity: Option<String>,
+    /// 当前活跃后台 Shell 任务数（供状态栏展示）。
+    pub bg_job_count: usize,
+    /// 可选后台 Shell 摘要文本（优先于 `bg_job_count` 在状态栏展示）。
+    pub bg_jobs_summary: Option<String>,
     /// 当前活跃分支上的结构化任务清单（由 `todo_write` 维护，驱动实时任务条）。
     pub todos: Vec<TodoItem>,
     /// 本轮已发出的运行中 Steer 次数。
@@ -190,6 +191,7 @@ pub struct TuiState {
     clock_rem_ms: u64,
     ctrl_c_arm_until_tick: Option<u64>,
     esc_arm_until_tick: Option<u64>,
+    copy_toast: Option<(String, u64)>,
 }
 
 impl TuiState {
@@ -223,19 +225,22 @@ impl TuiState {
             composer: ComposerState::new(),
             autocomplete: AutocompletePopup::default(),
             overlay: None,
-            viewer: TranscriptViewerState::default(),
             fullscreen: FullscreenState::default(),
             screen_mode,
-            return_screen_mode: ScreenMode::Inline,
             status_bar,
             markdown_line_numbers,
             mouse_scroll_enabled,
             pending_scrollback: Vec::new(),
+            pending_md_flush_width: None,
+            #[cfg(test)]
+            md_scrollback_flush_count: 0,
             turn: TurnRuntimeState::default(),
             turn_pending: false,
             compacting: false,
             compacting_started_tick: 0,
             bg_activity: None,
+            bg_job_count: 0,
+            bg_jobs_summary: None,
             todos: Vec::new(),
             steer_sent_count: 0,
             follow_up_queue: VecDeque::new(),
@@ -245,6 +250,7 @@ impl TuiState {
             clock_rem_ms: 0,
             ctrl_c_arm_until_tick: None,
             esc_arm_until_tick: None,
+            copy_toast: None,
         };
         let banner = BannerInfo {
             version: config.version,
@@ -282,8 +288,6 @@ impl TuiState {
 
     pub(crate) const fn emits_inline_scrollback(&self) -> bool {
         matches!(self.screen_mode, ScreenMode::Inline)
-            || (matches!(self.screen_mode, ScreenMode::FullscreenTranscript)
-                && matches!(self.return_screen_mode, ScreenMode::Inline))
     }
 
     /// 是否处于 `/fullscreen` 交互式全屏工作区模式。
@@ -291,17 +295,9 @@ impl TuiState {
         matches!(self.screen_mode, ScreenMode::Fullscreen)
     }
 
-    /// 是否处于 `Ctrl+O` 全屏历史与详情查看器模式。
-    pub const fn is_fullscreen_transcript(&self) -> bool {
-        matches!(self.screen_mode, ScreenMode::FullscreenTranscript)
-    }
-
-    /// 是否处于任一全屏 Alternate Screen 模式。
+    /// 是否处于全屏 Alternate Screen 模式。
     pub const fn is_alt_screen(&self) -> bool {
-        matches!(
-            self.screen_mode,
-            ScreenMode::Fullscreen | ScreenMode::FullscreenTranscript
-        )
+        matches!(self.screen_mode, ScreenMode::Fullscreen)
     }
 
     /// 从 Inline 切换进入 `/fullscreen` 交互式全屏工作区。
@@ -309,6 +305,7 @@ impl TuiState {
         if self.is_fullscreen() {
             return Vec::new();
         }
+        self.pending_md_flush_width = None;
         if self.pending_scrollback.is_empty() {
             self.fullscreen.inline_synced_entries = self.transcript.entries().len();
         } else {
@@ -341,9 +338,7 @@ impl TuiState {
             self.pending_scrollback
                 .extend(render_entry_compact_with_opts(
                     &TranscriptEntry::Notice {
-                        text: format!(
-                            "exited fullscreen ({skip} earlier entries omitted; press Ctrl+O to inspect)"
-                        ),
+                        text: format!("exited fullscreen ({skip} earlier entries omitted)"),
                         is_error: false,
                     },
                     width,
@@ -362,6 +357,7 @@ impl TuiState {
                     md_opts,
                 ));
         }
+        self.pending_md_flush_width = None;
         if !self.turn.markdown.full_markdown().is_empty() {
             let committed =
                 self.turn
@@ -369,25 +365,28 @@ impl TuiState {
                     .take_committed_lines_with_opts(width, &self.theme, md_opts);
             self.pending_scrollback.extend(committed);
         }
+        self.fullscreen.clear_selection();
         self.fullscreen.inline_synced_entries = entries.len();
         self.screen_mode = ScreenMode::Inline;
         vec![TuiAction::LeaveFullscreen]
+    }
+
+    /// 设置活跃后台 Shell 任务数量与可选状态栏摘要。
+    pub fn set_bg_jobs(&mut self, count: usize, summary: Option<String>) {
+        self.bg_job_count = count;
+        self.bg_jobs_summary = summary;
+    }
+
+    /// 按 [`ThemeConfig`] 动态切换配色调色板并失效所有渲染缓存。
+    pub fn set_theme_config(&mut self, cfg: &ThemeConfig) {
+        self.theme = ThemePalette::from_config(cfg, self.config.use_color);
+        self.fullscreen.invalidate_cache();
     }
 
     /// 标记新提示词已发出等待运行时启动 Turn，并锚定本轮起始墙钟防止闪现陈旧耗时。
     pub fn mark_turn_pending(&mut self) {
         self.turn_pending = true;
         self.turn.started_ms = self.elapsed_ms;
-    }
-
-    /// 返回供 `Ctrl+O` 检查器渲染实时流式区使用的只读视图快照。
-    pub fn live_turn_view(&self) -> LiveTurnView<'_> {
-        LiveTurnView {
-            is_busy: self.is_busy(),
-            elapsed_ms: self.elapsed_ms,
-            tick_count: self.tick_count,
-            turn: &self.turn,
-        }
     }
 
     /// 处理鼠标事件（滚轮与点击展开），触发重绘时返回 `true`。
@@ -402,16 +401,13 @@ impl TuiState {
         width: u16,
         _height: u16,
     ) -> (bool, Vec<TuiAction>) {
-        // 1. `Ctrl+O` 全屏检查器：支持滚轮与左键点击任意条目展开/折叠
-        if self.is_fullscreen_transcript() {
-            let changed = self.viewer.handle_mouse(mouse, &self.transcript);
-            return (changed, Vec::new());
-        }
-
-        // 2. 权限审批浮窗：仅在 /fullscreen 且开启鼠标捕获时响应滚轮与点击（Inline 视口坐标为相对坐标）
-        if matches!(self.overlay, Some(ActiveOverlay::Approval(_))) {
+        // 1. 模态浮窗：仅在 /fullscreen 且开启鼠标捕获时响应滚轮，审批浮窗额外支持选项点击（Inline 视口坐标为相对坐标）
+        if self.overlay.is_some() {
             if self.is_fullscreen() && self.mouse_scroll_enabled {
-                return self.handle_approval_mouse(mouse, width);
+                if matches!(self.overlay, Some(ActiveOverlay::Approval(_))) {
+                    return self.handle_approval_mouse(mouse, width);
+                }
+                return self.handle_overlay_mouse_scroll(mouse);
             }
             return (false, Vec::new());
         }
@@ -420,22 +416,17 @@ impl TuiState {
             return (false, Vec::new());
         }
 
-        match mouse.kind {
-            MouseEventKind::ScrollUp => {
-                self.fullscreen.scroll_up(3);
+        match self
+            .fullscreen
+            .handle_mouse(mouse, &self.transcript, &self.theme, self.elapsed_ms)
+        {
+            FullscreenMouseOutcome::None => (false, Vec::new()),
+            FullscreenMouseOutcome::Redraw => (true, Vec::new()),
+            FullscreenMouseOutcome::ToggleLiveThinking => {
+                self.show_live_thinking = !self.show_live_thinking;
                 (true, Vec::new())
             }
-            MouseEventKind::ScrollDown => {
-                self.fullscreen.scroll_down(3);
-                (true, Vec::new())
-            }
-            MouseEventKind::Down(MouseButton::Left) => {
-                let changed =
-                    self.fullscreen
-                        .handle_click(mouse.column, mouse.row, &self.transcript);
-                (changed, Vec::new())
-            }
-            _ => (false, Vec::new()),
+            FullscreenMouseOutcome::Copied(text) => (true, self.trigger_copy(text)),
         }
     }
 
@@ -474,6 +465,60 @@ impl TuiState {
         }
     }
 
+    fn handle_overlay_mouse_scroll(&mut self, mouse: MouseEvent) -> (bool, Vec<TuiAction>) {
+        let up = match mouse.kind {
+            MouseEventKind::ScrollUp => true,
+            MouseEventKind::ScrollDown => false,
+            _ => return (false, Vec::new()),
+        };
+        let Some(overlay) = &mut self.overlay else {
+            return (false, Vec::new());
+        };
+        let changed = match overlay {
+            ActiveOverlay::ModelPicker(mp) => {
+                if up {
+                    mp.picker.select_prev();
+                } else {
+                    mp.picker.select_next();
+                }
+                !mp.picker.filtered.is_empty()
+            }
+            ActiveOverlay::SessionPicker(sp) => {
+                if up {
+                    sp.picker.select_prev();
+                } else {
+                    sp.picker.select_next();
+                }
+                !sp.picker.filtered.is_empty()
+            }
+            ActiveOverlay::RewindPicker(p) => {
+                if up {
+                    p.select_prev();
+                } else {
+                    p.select_next();
+                }
+                !p.filtered.is_empty()
+            }
+            ActiveOverlay::Auth(auth) => auth.handle_mouse_scroll(up),
+            ActiveOverlay::Settings(settings) => settings.handle_mouse_scroll(up),
+            ActiveOverlay::StatusBar(sb) => sb.handle_mouse_scroll(up),
+            ActiveOverlay::Doctor(doctor) => doctor.handle_mouse_scroll(up),
+            ActiveOverlay::QuickSelect(q) => q.handle_mouse_scroll(up),
+            ActiveOverlay::UserQuestion(q) => q.handle_mouse_scroll(up),
+            ActiveOverlay::Help { scroll } => {
+                let prev = *scroll;
+                if up {
+                    *scroll = scroll.saturating_sub(3);
+                } else {
+                    *scroll = scroll.saturating_add(3);
+                }
+                *scroll != prev
+            }
+            ActiveOverlay::Approval(_) => false,
+        };
+        (changed, Vec::new())
+    }
+
     /// 是否需要后台 80ms 动画时钟（空闲时返回 `false`，保证零 CPU 占用）。
     pub const fn needs_animation_tick(&self) -> bool {
         self.is_busy()
@@ -482,6 +527,35 @@ impl TuiState {
             || matches!(&self.overlay, Some(ActiveOverlay::Auth(a)) if a.is_probing())
             || self.ctrl_c_arm_until_tick.is_some()
             || self.esc_arm_until_tick.is_some()
+            || self.copy_toast.is_some()
+    }
+
+    /// 返回当前尚未过期的剪贴板复制提示文本（供输入区顶部边框显示）。
+    pub fn active_copy_notice(&self) -> Option<&str> {
+        self.copy_toast
+            .as_ref()
+            .filter(|(_, until)| self.tick_count <= *until)
+            .map(|(msg, _)| msg.as_str())
+    }
+
+    pub(crate) fn trigger_copy(&mut self, text: String) -> Vec<TuiAction> {
+        let line_count = text.lines().count().max(1);
+        let label = if text.contains('\n') {
+            if line_count == 1 {
+                "Copied 1 line".to_owned()
+            } else {
+                format!("Copied {line_count} lines")
+            }
+        } else {
+            format!("Copied {} chars", text.chars().count())
+        };
+        self.copy_toast = Some((label, self.tick_count.saturating_add(25)));
+        vec![TuiAction::CopyToClipboard(text)]
+    }
+
+    pub(super) fn open_overlay(&mut self, overlay: ActiveOverlay) {
+        self.fullscreen.clear_selection();
+        self.overlay = Some(overlay);
     }
 
     /// 是否正处于双击 `Ctrl+C` 退出确认窗口内。
@@ -537,10 +611,38 @@ impl TuiState {
         {
             self.esc_arm_until_tick = None;
         }
+        if self
+            .copy_toast
+            .as_ref()
+            .is_some_and(|(_, until)| self.tick_count > *until)
+        {
+            self.copy_toast = None;
+        }
     }
 
-    /// 取出全部待写入原生 Scrollback 的渲染行。
+    /// 将批处理期间延迟累积的已定型 Markdown 行一次性刷入待写入 Scrollback 队列。
+    pub fn flush_streaming_markdown_scrollback(&mut self, width: u16) {
+        self.pending_md_flush_width = None;
+        if !self.emits_inline_scrollback() || self.turn.markdown.full_markdown().is_empty() {
+            return;
+        }
+        let opts = self.md_opts();
+        let committed = self
+            .turn
+            .markdown
+            .take_committed_lines_with_opts(width, &self.theme, opts);
+        #[cfg(test)]
+        {
+            self.md_scrollback_flush_count = self.md_scrollback_flush_count.saturating_add(1);
+        }
+        self.pending_scrollback.extend(committed);
+    }
+
+    /// 取出全部待写入原生 Scrollback 的渲染行（自动执行一次延迟流式 Markdown 批末刷新）。
     pub fn take_pending_scrollback(&mut self) -> Vec<ratatui::text::Line<'static>> {
+        if let Some(width) = self.pending_md_flush_width.take() {
+            self.flush_streaming_markdown_scrollback(width);
+        }
         if self.emits_inline_scrollback() {
             self.fullscreen.inline_synced_entries = self.transcript.entries().len();
         }
@@ -579,13 +681,11 @@ impl TuiState {
 
     /// 处理 Bracketed Paste 事件。
     pub fn handle_paste(&mut self, raw: &str) {
-        if self.is_fullscreen_transcript() {
-            return;
-        }
         if let Some(overlay) = &mut self.overlay {
             handle_overlay_paste(overlay, raw, &self.config.workspace_path);
             return;
         }
+        self.fullscreen.clear_selection();
         self.composer.handle_paste(raw);
         self.refresh_autocomplete();
     }

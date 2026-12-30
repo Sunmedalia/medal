@@ -1,4 +1,4 @@
-//! 自动补全浮窗（`/` 命令、参数与异步 `@file` 模糊索引）、交互选择器、审批面板与 `Ctrl+O` 全屏查看器。
+//! 自动补全浮窗（`/` 命令、参数与异步 `@file` 模糊索引）、交互选择器与审批面板。
 
 mod autocomplete;
 mod fuzzy;
@@ -20,7 +20,6 @@ use crate::overlay_question::UserQuestionOverlayState;
 use crate::overlay_settings::SettingsOverlayState;
 use crate::overlay_statusbar::StatusBarOverlayState;
 use crate::theme::ThemePalette;
-pub use crate::viewer::{LiveTurnView, TranscriptViewerState, ViewerKeyOutcome};
 
 pub use autocomplete::{AutocompleteKind, AutocompletePopup, CompletionItem};
 pub use fuzzy::fuzzy_score;
@@ -31,7 +30,7 @@ pub use overlay_help::render_help_overlay;
 use overlay_picker::picker_height;
 pub use overlay_picker::{
     ModelPickerState, PickerState, QuickSelectItem, QuickSelectOverlayState, SessionPickerState,
-    render_picker_box,
+    render_picker_box, render_picker_box_with_empty,
 };
 
 pub(crate) const MAX_POPUP_ROWS: usize = 8;

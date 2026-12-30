@@ -193,12 +193,32 @@ impl AutocompletePopup {
         kind: AutocompleteKind,
         compact_model_display: bool,
     ) {
+        let same_context = self.visible && self.kind == kind && self.replace_range == (start, end);
+        let prev_selected_key = same_context
+            .then(|| {
+                self.items
+                    .get(self.selected)
+                    .map(|it| it.replacement.clone())
+            })
+            .flatten();
+        let prev_navigated = same_context && self.navigated;
+        let prev_selected = self.selected;
+        let prev_scroll = self.scroll;
+
         self.items = items;
         self.replace_range = (start, end);
-        self.selected = 0;
-        self.scroll = 0;
         self.visible = !self.items.is_empty();
-        self.navigated = false;
+        if self.visible && same_context {
+            self.selected = prev_selected_key
+                .and_then(|key| self.items.iter().position(|it| it.replacement == key))
+                .unwrap_or_else(|| prev_selected.min(self.items.len() - 1));
+            self.scroll = prev_scroll.min(self.selected);
+            self.navigated = prev_navigated;
+        } else {
+            self.selected = 0;
+            self.scroll = 0;
+            self.navigated = false;
+        }
         self.kind = if self.visible {
             kind
         } else {
@@ -504,10 +524,12 @@ fn static_arg_candidates(completer: SlashCompleterKind, needle: &str) -> Vec<Com
             ],
             needle,
         ),
-        SlashCompleterKind::PermissionsAction => filter_static_choices(
+        SlashCompleterKind::PermissionsAction => filter_choices_with_cont(
             &[
-                ("list", "Inspect rules & session approvals"),
-                ("reset", "Clear session tool approvals"),
+                ("list", "Inspect rules & session approvals", false),
+                ("add", "Add a persistent permission rule", true),
+                ("remove", "Remove a persistent permission rule", true),
+                ("reset", "Clear session tool approvals", false),
             ],
             needle,
         ),
@@ -688,18 +710,64 @@ fn complete_command_names(commands: &[SlashCommandItem], needle: &str) -> Vec<Co
     scored.into_iter().take(40).map(|(_, it)| it).collect()
 }
 
+fn needs_model_provider_prefix(models: &[ModelOption], m: &ModelOption) -> bool {
+    let duplicate_id = models
+        .iter()
+        .filter(|other| other.model_id == m.model_id)
+        .count()
+        > 1;
+    if duplicate_id {
+        return true;
+    }
+    let lower = m.model_id.to_ascii_lowercase();
+    let inferred = if lower.starts_with("claude-") {
+        "anthropic"
+    } else if lower.starts_with("gpt-")
+        || lower.starts_with("o1")
+        || lower.starts_with("o3")
+        || lower.starts_with("o4")
+        || lower.starts_with("chatgpt-")
+    {
+        "openai"
+    } else if lower.starts_with("deepseek-") {
+        "deepseek"
+    } else {
+        return false;
+    };
+    m.provider_id != inferred
+}
+
 fn complete_model_ids(models: &[ModelOption], needle: &str) -> Vec<CompletionItem> {
+    let by_provider = needle.contains('/');
     let mut scored: Vec<(i32, CompletionItem)> = models
         .iter()
+        .filter(|m| m.auth_ready)
         .filter_map(|m| {
-            let (score, idxs) = fuzzy_score(&m.model_id, needle)?;
+            let qualified = format!("{}/{}", m.provider_id, m.model_id);
+            let match_target = if by_provider { &qualified } else { &m.model_id };
+            let (score, idxs) = fuzzy_score(match_target, needle)?;
+            let needs_prefix = by_provider || needs_model_provider_prefix(models, m);
+            let insertion = if needs_prefix {
+                qualified.clone()
+            } else {
+                m.model_id.clone()
+            };
+            let (display, display_idxs) = if !by_provider && needs_prefix {
+                let offset = m.provider_id.len() + 1;
+                (
+                    qualified.clone(),
+                    idxs.into_iter().map(|i| i + offset).collect(),
+                )
+            } else {
+                (insertion.clone(), idxs)
+            };
             Some((
                 score,
                 CompletionItem {
-                    display: m.model_id.clone(),
-                    replacement: m.model_id.clone(),
+                    display,
+                    replacement: insertion,
                     description: format!("{} · {}k ctx", m.provider_id, m.context_window / 1000),
-                    match_indices: idxs,
+                    match_indices: display_idxs,
                     append_space: false,
                     continues_input: false,
                 },

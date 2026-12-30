@@ -36,9 +36,9 @@ const GEMINI_MODEL_ENCODE_SET: &AsciiSet = &CONTROLS
 
 use crate::credentials::{CredentialProvider, ResolvedCredential, StaticCredential};
 use crate::http::{
-    DEFAULT_SSE_IDLE_TIMEOUT, build_http_client_for_url, classify_http_error,
+    DEFAULT_SSE_IDLE_TIMEOUT, MAX_ERROR_BODY_BYTES, build_http_client_for_url, classify_http_error,
     drive_sse_stream_with_options, map_reqwest_error, normalize_tool_use_input,
-    render_tool_output_text, resolve_media_to_base64,
+    read_bounded_text_lossy, render_tool_output_text, resolve_media_to_base64,
 };
 
 /// Google Gemini 原生 API 默认基础地址。
@@ -165,12 +165,12 @@ impl ModelProvider for GeminiProvider {
             .json(&body)
             .send()
             .await
-            .map_err(|err| map_reqwest_error(&err))?;
+            .map_err(map_reqwest_error)?;
 
         let status = response.status();
         if !status.is_success() {
             let headers = response.headers().clone();
-            let err_body = response.text().await.unwrap_or_default();
+            let err_body = read_bounded_text_lossy(response, MAX_ERROR_BODY_BYTES).await;
             return Err(classify_http_error(status, &headers, &err_body));
         }
 

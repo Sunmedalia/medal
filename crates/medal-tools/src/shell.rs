@@ -1,6 +1,6 @@
 //! `shell_exec` 工具：通过注入的 [`medal_core::ExecutionSandbox`] 受控执行 Shell 命令。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -20,6 +20,7 @@ const DEFAULT_TIMEOUT_SECS: u64 = 60;
 const MAX_TIMEOUT_SECS: u64 = 600;
 const PIPELINE_TIMEOUT_GRACE_SECS: u64 = 5;
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(100);
+const PROGRESS_PREVIEW_LINES: usize = 4;
 const MAX_PROGRESS_LINE_BYTES: usize = 240;
 const MAX_PARTIAL_BUF_BYTES: usize = 4096;
 
@@ -55,6 +56,30 @@ pub fn preferred_shell() -> &'static str {
     }
 }
 
+/// 注入非交互式默认环境变量（仅当宿主环境与目标 `env` 中均未设置时写入），
+/// 防止 `git`、`less`、`pip` 等命令因等待 TTY 交互输入而挂起。
+pub(crate) fn apply_non_interactive_env_defaults(env: &mut BTreeMap<String, String>) {
+    apply_non_interactive_env_defaults_with(env, |key| std::env::var_os(key).is_some());
+}
+
+fn apply_non_interactive_env_defaults_with(
+    env: &mut BTreeMap<String, String>,
+    is_set_in_host: impl Fn(&str) -> bool,
+) {
+    const DEFAULTS: [(&str, &str); 4] = [
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("PAGER", "cat"),
+        ("GIT_PAGER", "cat"),
+        ("PIP_NO_INPUT", "1"),
+    ];
+    for (key, value) in DEFAULTS {
+        if !is_set_in_host(key) {
+            env.entry(key.to_owned())
+                .or_insert_with(|| value.to_owned());
+        }
+    }
+}
+
 #[async_trait]
 impl TypedTool for ShellExecTool {
     type Args = ShellExecArgs;
@@ -64,7 +89,7 @@ impl TypedTool for ShellExecTool {
     }
 
     fn description(&self) -> &'static str {
-        "Execute a shell command inside the workspace sandbox with timeout and output capture. Prefer list_dir, glob, grep, read_file, edit_file, and multi_edit for file inspection and editing."
+        "Execute a shell command inside the workspace sandbox with timeout, non-interactive environment defaults, and output capture. Prefer list_dir, glob, grep, read_file, edit_file, and multi_edit for file inspection and editing."
     }
 
     fn concurrency(&self) -> ConcurrencySafety {
@@ -127,6 +152,9 @@ impl TypedTool for ShellExecTool {
             })
         });
 
+        let mut env = BTreeMap::new();
+        apply_non_interactive_env_defaults(&mut env);
+
         let output = ctx
             .sandbox
             .exec_streaming(
@@ -134,7 +162,7 @@ impl TypedTool for ShellExecTool {
                     program: preferred_shell().to_owned(),
                     args: vec!["-c".to_owned(), args.command],
                     cwd: safe_cwd,
-                    env: BTreeMap::new(),
+                    env,
                     timeout,
                     allow_network: args.allow_network.unwrap_or(false),
                 },
@@ -205,11 +233,48 @@ impl Drop for AbortOnDrop {
 struct ShellProgressState {
     stdout_buf: String,
     stderr_buf: String,
-    pending_line: Option<String>,
+    recent_lines: VecDeque<String>,
+    last_was_cr_overwrite: bool,
+    dirty: bool,
     last_emit: Option<Instant>,
 }
 
-/// 将 `shell_exec` 实时流式输出按行清洗并节流转发到 [`ProgressSender`]。
+impl ShellProgressState {
+    fn record_line(&mut self, line: String, is_cr_overwrite: bool) {
+        if self.last_was_cr_overwrite && !self.recent_lines.is_empty() {
+            let _ = self.recent_lines.pop_back();
+        }
+        self.recent_lines.push_back(line);
+        while self.recent_lines.len() > PROGRESS_PREVIEW_LINES {
+            let _ = self.recent_lines.pop_front();
+        }
+        self.last_was_cr_overwrite = is_cr_overwrite;
+        self.dirty = true;
+    }
+
+    fn take_preview_if_due(&mut self, now: Instant, interval: Duration) -> Option<String> {
+        if !self.dirty || self.recent_lines.is_empty() {
+            return None;
+        }
+        let due = self
+            .last_emit
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= interval);
+        if !due {
+            return None;
+        }
+        self.dirty = false;
+        self.last_emit = Some(now);
+        Some(
+            self.recent_lines
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    }
+}
+
+/// 将 `shell_exec` 实时流式输出清洗为多行滚动预览并节流转发到 [`ProgressSender`]。
 struct ShellProgressForwarder {
     progress: ProgressSender,
     interval: Duration,
@@ -234,73 +299,58 @@ impl ShellProgressForwarder {
             let Ok(mut st) = self.state.lock() else {
                 return;
             };
-            let latest = {
+            let updates = {
                 let buf = if is_stderr {
                     &mut st.stderr_buf
                 } else {
                     &mut st.stdout_buf
                 };
-                extract_latest_progress_line(buf, chunk)
+                extract_progress_updates(buf, chunk)
             };
-            if let Some(line) = latest {
-                st.pending_line = Some(line);
+            for (line, is_cr) in updates {
+                st.record_line(line, is_cr);
             }
-            let due = st
-                .last_emit
-                .is_none_or(|prev| now.saturating_duration_since(prev) >= self.interval);
-            if due {
-                let msg = st.pending_line.take();
-                if msg.is_some() {
-                    st.last_emit = Some(now);
-                }
-                msg
-            } else {
-                None
-            }
+            st.take_preview_if_due(now, self.interval)
         };
-        if let Some(line) = to_emit {
-            self.progress.emit(line);
+        if let Some(preview) = to_emit {
+            self.progress.emit(preview);
         }
     }
+
     fn flush_if_due(&self) {
         let now = Instant::now();
         let to_emit = {
             let Ok(mut st) = self.state.lock() else {
                 return;
             };
-            let due = st
-                .last_emit
-                .is_none_or(|prev| now.saturating_duration_since(prev) >= self.interval);
-            if due {
-                let msg = st.pending_line.take();
-                if msg.is_some() {
-                    st.last_emit = Some(now);
-                }
-                msg
-            } else {
-                None
-            }
+            st.take_preview_if_due(now, self.interval)
         };
-        if let Some(line) = to_emit {
-            self.progress.emit(line);
+        if let Some(preview) = to_emit {
+            self.progress.emit(preview);
         }
     }
 }
 
-fn extract_latest_progress_line(buf: &mut String, chunk: &str) -> Option<String> {
+/// 从增量输出中提取所有清洗后的非空进度行（以及末尾 `\r` 覆盖型进度条），
+/// 返回 `(cleaned_line, is_cr_overwrite)` 列表。
+fn extract_progress_updates(buf: &mut String, chunk: &str) -> Vec<(String, bool)> {
     buf.push_str(chunk);
-    let mut latest = None;
+    let mut updates = Vec::new();
 
-    // 逆向扫描最后一个完整换行，O(N) 一次 drain 避免高频小行下的 O(N²) memmove
+    // 一次 drain 所有已完结换行，避免高频小行下的 O(N²) memmove
     if let Some(last_nl) = buf.rfind('\n') {
-        latest = buf[..last_nl].rsplit('\n').find_map(sanitize_progress_line);
+        for raw_line in buf[..last_nl].split('\n') {
+            if let Some(cleaned) = sanitize_progress_line(raw_line) {
+                updates.push((cleaned, false));
+            }
+        }
         buf.drain(..=last_nl);
     }
 
     // 无论本块是否包含 `\n`，继续检查尾部未换行的 `\r` 覆盖型进度条（如 cargo/curl）
     if let Some(cr_pos) = buf.rfind('\r') {
         if let Some(cleaned) = sanitize_progress_line(&buf[..cr_pos]) {
-            latest = Some(cleaned);
+            updates.push((cleaned, true));
         }
         buf.drain(..=cr_pos);
     }
@@ -313,7 +363,13 @@ fn extract_latest_progress_line(buf: &mut String, chunk: &str) -> Option<String>
         buf.drain(..cut);
     }
 
-    latest
+    // 避免单次巨量刷屏块分配过多中间行，仅保留末尾滚动窗口所需行数
+    if updates.len() > PROGRESS_PREVIEW_LINES + 1 {
+        let drain_end = updates.len() - (PROGRESS_PREVIEW_LINES + 1);
+        updates.drain(..drain_end);
+    }
+
+    updates
 }
 
 fn sanitize_progress_line(raw: &str) -> Option<String> {
@@ -390,31 +446,57 @@ mod tests {
     use super::*;
 
     #[test]
-    fn progress_forwarder_extracts_lines_handles_cr_ansi_and_throttles() {
+    fn non_interactive_env_defaults_respect_existing_and_host_values_without_ci() {
+        let mut env = BTreeMap::new();
+        env.insert("PAGER".to_owned(), "less -R".to_owned());
+        apply_non_interactive_env_defaults_with(&mut env, |key| key == "GIT_PAGER");
+
+        assert_eq!(
+            env.get("GIT_TERMINAL_PROMPT").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(env.get("PAGER").map(String::as_str), Some("less -R"));
+        assert!(!env.contains_key("GIT_PAGER"));
+        assert_eq!(env.get("PIP_NO_INPUT").map(String::as_str), Some("1"));
+        assert!(!env.contains_key("CI"));
+    }
+
+    #[test]
+    fn progress_forwarder_emits_multiline_rolling_preview_handles_cr_ansi_and_throttles() {
         let (tx, mut rx) = mpsc::channel(16);
         let forwarder =
             ShellProgressForwarder::new(ProgressSender::new(tx), Duration::from_millis(20));
 
-        // 首条完整行立即可见
+        // 首块多行立即可见（多行滚动预览）
         forwarder.push_chunk(false, "step 1\nstep 2\n");
-        assert_eq!(rx.try_recv().ok().as_deref(), Some("step 2"));
+        assert_eq!(rx.try_recv().ok().as_deref(), Some("step 1\nstep 2"));
 
-        // 节流窗口内连续刷屏不会泛洪通道，但会保留最新待发项
+        // 节流窗口内连续刷屏不会泛洪通道，但会保留最后 4 行滚动窗口
         for i in 0..50 {
             forwarder.push_chunk(false, &format!("flood {i}\n"));
         }
         assert!(rx.try_recv().is_err());
 
-        // 尾沿刷新在窗口到期后补发最新滞留行
+        // 尾沿刷新在窗口到期后补发最近 4 行滚动预览
         std::thread::sleep(Duration::from_millis(25));
         forwarder.flush_if_due();
-        assert_eq!(rx.try_recv().ok().as_deref(), Some("flood 49"));
-
-        // 同块内 `\n` 后紧跟的 `\r` 进度条优先展示更新进度
-        let mut buf = String::new();
         assert_eq!(
-            extract_latest_progress_line(&mut buf, "Starting...\nDownloading 45%\r"),
-            Some("Downloading 45%".to_owned())
+            rx.try_recv().ok().as_deref(),
+            Some("flood 46\nflood 47\nflood 48\nflood 49")
+        );
+
+        // `\r` 进度条覆盖末行而不刷满整个预览窗口
+        std::thread::sleep(Duration::from_millis(25));
+        forwarder.push_chunk(false, "Downloading 45%\r");
+        assert_eq!(
+            rx.try_recv().ok().as_deref(),
+            Some("flood 47\nflood 48\nflood 49\nDownloading 45%")
+        );
+        std::thread::sleep(Duration::from_millis(25));
+        forwarder.push_chunk(false, "Downloading 90%\r");
+        assert_eq!(
+            rx.try_recv().ok().as_deref(),
+            Some("flood 47\nflood 48\nflood 49\nDownloading 90%")
         );
 
         // `\r\x1b[K` 与非 CSI ESC 序列（如 `\x1b(B`）清洗准确且长度严格不超上限

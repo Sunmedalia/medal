@@ -27,6 +27,9 @@ use ratatui::text::Line;
 use crate::error::TuiError;
 use crate::wrap::wrap_line;
 
+pub(crate) const MAX_OSC52_INPUT_BYTES: usize = 74_994;
+const BASE64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
 static RAW_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ALT_SCREEN_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MOUSE_CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -73,6 +76,45 @@ fn restore_terminal_best_effort() {
     }
 }
 
+/// 根据终端键盘协议探测结果与宿主终端类型协商最安全的渐进式键盘增强标志。
+///
+/// - 在支持 Kitty 协议的原生终端（Kitty / `WezTerm` / Ghostty / iTerm2 / Warp）下启用
+///   `DISAMBIGUATE_ESCAPE_CODES | REPORT_ALTERNATE_KEYS` 以精准识别 `Shift+Enter` 与组合键；
+/// - 在 `tmux` 下仅请求保守的 `DISAMBIGUATE_ESCAPE_CODES`，避免 `REPORT_ALTERNATE_KEYS` 引发兼容性噪声；
+/// - 不支持时返回 `None` 安全降级（仍支持 `Alt+Enter` / `Ctrl+J`）。
+pub fn recommended_keyboard_enhancement_flags(
+    supports_kitty: bool,
+    term_program: Option<&str>,
+    in_tmux: bool,
+) -> Option<KeyboardEnhancementFlags> {
+    if supports_kitty {
+        return if in_tmux {
+            Some(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        } else {
+            Some(
+                KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                    | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS,
+            )
+        };
+    }
+    if !in_tmux
+        && matches!(
+            term_program,
+            Some("WezTerm" | "ghostty" | "kitty" | "WarpTerminal" | "iTerm.app")
+        )
+    {
+        return Some(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES);
+    }
+    None
+}
+
+fn negotiated_keyboard_enhancement_flags() -> Option<KeyboardEnhancementFlags> {
+    let supports_kitty = supports_keyboard_enhancement().unwrap_or(false);
+    let term_program = std::env::var("TERM_PROGRAM").ok();
+    let in_tmux = std::env::var_os("TMUX").is_some_and(|v| !v.is_empty());
+    recommended_keyboard_enhancement_flags(supports_kitty, term_program.as_deref(), in_tmux)
+}
+
 /// RAII 终端保护器：启用 Raw Mode、Bracketed Paste 与可选 Kitty 键盘增强，并在退出或 Panic 时自动还原。
 #[derive(Debug)]
 pub struct TerminalGuard {
@@ -89,12 +131,8 @@ impl TerminalGuard {
 
         let mut stdout = io::stdout();
         queue!(stdout, EnableBracketedPaste)?;
-        if supports_keyboard_enhancement().unwrap_or(false)
-            && queue!(
-                stdout,
-                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-            )
-            .is_ok()
+        if let Some(flags) = negotiated_keyboard_enhancement_flags()
+            && queue!(stdout, PushKeyboardEnhancementFlags(flags)).is_ok()
         {
             KEYBOARD_ENHANCED.store(true, Ordering::SeqCst);
         }
@@ -151,12 +189,14 @@ pub trait TerminalSurface {
         I: Iterator<Item = (u16, u16, &'a Cell)>;
     /// 设置或隐藏硬件光标。
     fn set_cursor(&mut self, pos: Option<Position>) -> Result<(), TuiError>;
-    /// 切换到全屏 Alternate Screen（供 `/fullscreen` 或 `Ctrl+O` 使用）。
+    /// 切换到全屏 Alternate Screen（供 `/fullscreen` 使用）。
     fn enter_alt_screen(&mut self) -> Result<(), TuiError>;
     /// 离开全屏 Alternate Screen 并回到主屏 Inline 视口。
     fn leave_alt_screen(&mut self) -> Result<(), TuiError>;
     /// 启用或关闭终端鼠标滚轮事件捕获（`/fullscreen` 滚动用）。
     fn set_mouse_capture(&mut self, enabled: bool) -> Result<(), TuiError>;
+    /// 将选中文本通过终端剪贴板原语（如 OSC 52）写入剪贴板。
+    fn copy_to_clipboard(&mut self, text: &str) -> Result<(), TuiError>;
     /// 暂停 Raw Mode 与辅助键盘协议以便安全运行外部子进程（如 `!shell`）。
     fn suspend_raw(&mut self) -> Result<(), TuiError>;
     /// 从外部子进程恢复 Raw Mode 与辅助键盘协议。
@@ -308,6 +348,18 @@ impl<W: Write> TerminalSurface for CrosstermSurface<W> {
         Ok(())
     }
 
+    fn copy_to_clipboard(&mut self, text: &str) -> Result<(), TuiError> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let in_tmux = std::env::var("TMUX").is_ok_and(|v| !v.trim().is_empty());
+        let in_screen = std::env::var("STY").is_ok_and(|v| !v.trim().is_empty());
+        let seq = format_osc52_sequence(text, in_tmux, in_screen);
+        self.out.write_all(seq.as_bytes())?;
+        self.out.flush()?;
+        Ok(())
+    }
+
     fn suspend_raw(&mut self) -> Result<(), TuiError> {
         if MOUSE_CAPTURE_ACTIVE.swap(false, Ordering::SeqCst) {
             let _ = queue!(self.out, DisableMouseCapture);
@@ -333,12 +385,8 @@ impl<W: Write> TerminalSurface for CrosstermSurface<W> {
         enable_raw_mode()?;
         RAW_MODE_ACTIVE.store(true, Ordering::SeqCst);
         queue!(self.out, EnableBracketedPaste)?;
-        if supports_keyboard_enhancement().unwrap_or(false)
-            && queue!(
-                self.out,
-                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-            )
-            .is_ok()
+        if let Some(flags) = negotiated_keyboard_enhancement_flags()
+            && queue!(self.out, PushKeyboardEnhancementFlags(flags)).is_ok()
         {
             KEYBOARD_ENHANCED.store(true, Ordering::SeqCst);
         }
@@ -364,6 +412,10 @@ pub struct TestSurface {
     pub mouse_capture: bool,
     /// 同步帧计数（用于断言原子性）。
     pub sync_frames: usize,
+    /// `cursor_position` 查询次数（用于断言运行期不触发同步 stdin 光标查询）。
+    pub cursor_position_calls: usize,
+    /// 记录经由 `copy_to_clipboard` 写入剪贴板的文本历史。
+    pub clipboard_writes: Vec<String>,
 }
 
 impl TestSurface {
@@ -377,6 +429,8 @@ impl TestSurface {
             in_alt_screen: false,
             mouse_capture: false,
             sync_frames: 0,
+            cursor_position_calls: 0,
+            clipboard_writes: Vec::new(),
         }
     }
 
@@ -407,6 +461,7 @@ impl TerminalSurface for TestSurface {
     }
 
     fn cursor_position(&mut self) -> Result<Position, TuiError> {
+        self.cursor_position_calls = self.cursor_position_calls.saturating_add(1);
         Ok(self.cursor_pos)
     }
 
@@ -521,6 +576,13 @@ impl TerminalSurface for TestSurface {
         Ok(())
     }
 
+    fn copy_to_clipboard(&mut self, text: &str) -> Result<(), TuiError> {
+        if !text.is_empty() {
+            self.clipboard_writes.push(text.to_owned());
+        }
+        Ok(())
+    }
+
     fn suspend_raw(&mut self) -> Result<(), TuiError> {
         Ok(())
     }
@@ -536,6 +598,7 @@ pub struct InlineTerminal<S: TerminalSurface> {
     surface: S,
     viewport_area: Rect,
     screen_size: Size,
+    last_cursor_offset_y: u16,
     previous_buf: Buffer,
     current_buf: Buffer,
     dirty_all: bool,
@@ -568,6 +631,7 @@ impl<S: TerminalSurface> InlineTerminal<S> {
             surface,
             viewport_area: Rect::new(0, start_y, size.width, 0),
             screen_size: size,
+            last_cursor_offset_y: 0,
             previous_buf: Buffer::empty(Rect::ZERO),
             current_buf: Buffer::empty(Rect::ZERO),
             dirty_all: true,
@@ -588,19 +652,34 @@ impl<S: TerminalSurface> InlineTerminal<S> {
         self.screen_size
     }
 
-    /// 主动向终端查询并更新缓存的窗口尺寸，并在尺寸变化时同步收敛 Inline 视口边界。
+    /// 主动向终端查询并更新缓存的窗口尺寸；尺寸变化时在不读取 stdin 的前提下安全收敛视口锚点。
     pub fn refresh_size(&mut self) -> Result<Size, TuiError> {
         let size = self.surface.size()?;
         if size != self.screen_size {
-            self.screen_size = size;
-            self.viewport_area.y = self
-                .viewport_area
-                .y
-                .min(self.screen_size.height.saturating_sub(1));
-            self.viewport_area.width = self.screen_size.width;
-            self.dirty_all = true;
+            self.reanchor_on_resize(size);
         }
         Ok(size)
+    }
+
+    fn reanchor_on_resize(&mut self, new_size: Size) {
+        self.screen_size = new_size;
+        let max_y = new_size.height.saturating_sub(1);
+        // 严禁在 EventStream 活跃或 BeginSynchronizedUpdate 期间调用 cursor_position() 读 stdin；
+        // 直接按新终端高度将视口起行与缓存光标相对偏移收敛到合法边界内。
+        let clamped_h = self.viewport_area.height.min(new_size.height);
+        let max_top = if clamped_h > 0 {
+            new_size.height.saturating_sub(clamped_h)
+        } else {
+            max_y
+        };
+        self.viewport_area.y = self.viewport_area.y.min(max_top).min(max_y);
+        self.viewport_area.width = new_size.width;
+        self.viewport_area.height = clamped_h;
+        self.last_cursor_offset_y = self
+            .last_cursor_offset_y
+            .min(clamped_h.saturating_sub(1))
+            .min(max_y);
+        self.dirty_all = true;
     }
 
     /// 返回当前底部动态视口的屏幕几何区域。
@@ -663,14 +742,8 @@ impl<S: TerminalSurface> InlineTerminal<S> {
                 self.dirty_all = true;
             }
         } else {
-            self.screen_size = new_size;
-            self.viewport_area.y = self
-                .viewport_area
-                .y
-                .min(self.screen_size.height.saturating_sub(1));
-            self.viewport_area.width = self.screen_size.width;
+            self.reanchor_on_resize(new_size);
             self.surface.clear_from(0, self.viewport_area.y)?;
-            self.dirty_all = true;
         }
 
         if !scrollback_lines.is_empty() {
@@ -709,6 +782,11 @@ impl<S: TerminalSurface> InlineTerminal<S> {
             .draw_cells(diff_cells.into_iter().map(|(x, y, c)| (x, y + offset_y, c)))?;
         std::mem::swap(&mut self.previous_buf, &mut self.current_buf);
 
+        if let Some((_, cy)) = relative_cursor {
+            self.last_cursor_offset_y = cy.min(target_h.saturating_sub(1));
+        } else {
+            self.last_cursor_offset_y = self.last_cursor_offset_y.min(target_h.saturating_sub(1));
+        }
         let abs_cursor = relative_cursor.map(|(cx, cy)| {
             Position::new(
                 cx.min(self.screen_size.width.saturating_sub(1)),
@@ -727,9 +805,35 @@ impl<S: TerminalSurface> InlineTerminal<S> {
         if needed_bottom > bottom_limit {
             let overflow = needed_bottom.saturating_sub(bottom_limit);
             let bottom_y = bottom_limit.saturating_sub(1);
+            let old_y = self.viewport_area.y;
             self.surface.scroll_up_at_bottom(bottom_y, overflow)?;
-            self.viewport_area.y = self.viewport_area.y.saturating_sub(overflow);
-            self.dirty_all = true;
+            self.viewport_area.y = old_y.saturating_sub(overflow);
+            if !self.dirty_all
+                && old_y >= overflow
+                && old_h > 0
+                && self.previous_buf.area.width == self.screen_size.width
+            {
+                // 视口顶部行已随终端上滚平移至新位置，仅需清理底部新增行并扩展 previous_buf，避免整屏重绘
+                let keep_h = old_h.min(target_h).min(self.previous_buf.area.height);
+                if target_h > keep_h {
+                    self.surface
+                        .clear_from(0, self.viewport_area.y.saturating_add(keep_h))?;
+                }
+                let resized_area = Rect::new(0, 0, self.screen_size.width, target_h);
+                let mut resized = Buffer::empty(resized_area);
+                for y in 0..keep_h {
+                    for x in 0..self.screen_size.width {
+                        if let Some(src) = self.previous_buf.cell((x, y))
+                            && let Some(dst) = resized.cell_mut((x, y))
+                        {
+                            *dst = src.clone();
+                        }
+                    }
+                }
+                self.previous_buf = resized;
+            } else {
+                self.dirty_all = true;
+            }
         } else if target_h < old_h {
             self.surface
                 .clear_from(0, self.viewport_area.y.saturating_add(target_h))?;
@@ -771,7 +875,7 @@ impl<S: TerminalSurface> InlineTerminal<S> {
         Ok(())
     }
 
-    /// 进入全屏 Alternate Screen 模式（用于 `Ctrl+O` 详情与搜索视图）。
+    /// 进入全屏 Alternate Screen 模式（用于 `/fullscreen` 交互式全屏工作区）。
     pub fn enter_alt_screen(&mut self) -> Result<(), TuiError> {
         if !self.alt_screen {
             self.surface.enter_alt_screen()?;
@@ -800,6 +904,11 @@ impl<S: TerminalSurface> InlineTerminal<S> {
             self.mouse_capture = enabled;
         }
         Ok(())
+    }
+
+    /// 将文本通过底层终端表面（如 OSC 52）写入剪贴板。
+    pub fn copy_to_clipboard(&mut self, text: &str) -> Result<(), TuiError> {
+        self.surface.copy_to_clipboard(text)
     }
 
     /// 在全屏 Alternate Screen 模式下同步绘制整屏界面。
@@ -921,6 +1030,54 @@ impl<S: TerminalSurface> InlineTerminal<S> {
         }
         Ok(out)
     }
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+pub(crate) fn encode_base64(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    let mut i = 0usize;
+    while i + 3 <= bytes.len() {
+        let b0 = bytes[i];
+        let b1 = bytes[i + 1];
+        let b2 = bytes[i + 2];
+        out.push(char::from(BASE64_TABLE[usize::from(b0 >> 2)]));
+        out.push(char::from(
+            BASE64_TABLE[usize::from(((b0 & 0x03) << 4) | (b1 >> 4))],
+        ));
+        out.push(char::from(
+            BASE64_TABLE[usize::from(((b1 & 0x0f) << 2) | (b2 >> 6))],
+        ));
+        out.push(char::from(BASE64_TABLE[usize::from(b2 & 0x3f)]));
+        i += 3;
+    }
+    let rem = bytes.len() - i;
+    if rem == 1 {
+        let b0 = bytes[i];
+        out.push(char::from(BASE64_TABLE[usize::from(b0 >> 2)]));
+        out.push(char::from(BASE64_TABLE[usize::from((b0 & 0x03) << 4)]));
+        out.push('=');
+        out.push('=');
+    } else if rem == 2 {
+        let b0 = bytes[i];
+        let b1 = bytes[i + 1];
+        out.push(char::from(BASE64_TABLE[usize::from(b0 >> 2)]));
+        out.push(char::from(
+            BASE64_TABLE[usize::from(((b0 & 0x03) << 4) | (b1 >> 4))],
+        ));
+        out.push(char::from(BASE64_TABLE[usize::from((b1 & 0x0f) << 2)]));
+        out.push('=');
+    }
+    out
 }
 
 fn is_untrusted_terminal_control(ch: char) -> bool {
@@ -1047,6 +1204,28 @@ fn map_modifiers(m: Modifier) -> Attributes {
         attrs.set(Attribute::CrossedOut);
     }
     attrs
+}
+
+pub(crate) fn format_osc52_sequence(text: &str, in_tmux: bool, in_screen: bool) -> String {
+    let payload = truncate_utf8_bytes(text, MAX_OSC52_INPUT_BYTES);
+    let b64 = encode_base64(payload.as_bytes());
+    if in_tmux {
+        format!("\x1bPtmux;\x1b\x1b]52;c;{b64}\x07\x1b\\")
+    } else if in_screen {
+        // GNU screen 限制单段 DCS 字符串长度，按 <= 760 字节分片包装透传
+        let raw_osc = format!("\x1b]52;c;{b64}\x07");
+        let bytes = raw_osc.as_bytes();
+        let mut out = String::with_capacity(bytes.len() + (bytes.len() / 760 + 1) * 4);
+        for chunk in bytes.chunks(760) {
+            let s = std::str::from_utf8(chunk).unwrap_or("");
+            out.push_str("\x1bP");
+            out.push_str(s);
+            out.push_str("\x1b\\");
+        }
+        out
+    } else {
+        format!("\x1b]52;c;{b64}\x07")
+    }
 }
 
 #[cfg(test)]
@@ -1176,21 +1355,120 @@ mod tests {
     }
 
     #[test]
-    fn refresh_size_clamps_inline_viewport_on_shrink() {
+    fn refresh_size_and_sync_inline_frame_clamp_viewport_without_querying_stdin_cursor() {
         let mut surface = TestSurface::new(80, 24);
         surface.cursor_pos = Position::new(0, 20);
         let mut term = InlineTerminal::new(surface).unwrap();
         assert_eq!(term.viewport_area().y, 20);
+        assert_eq!(term.surface().cursor_position_calls, 1);
 
         term.surface.resize(80, 10);
         let new_sz = term.refresh_size().unwrap();
         assert_eq!(new_sz, Size::new(80, 10));
         assert!(term.viewport_area().y < 10);
+        assert_eq!(
+            term.surface().cursor_position_calls,
+            1,
+            "refresh_size must not call cursor_position() while EventStream is active"
+        );
+
         term.sync_inline_frame(&[], 4, |area, buf| {
             Paragraph::new("ok").render(area, buf);
-            None
+            Some((2, 2))
         })
         .unwrap();
         assert!(term.viewport_area().y + term.viewport_area().height <= 10);
+        assert_eq!(term.last_cursor_offset_y, 2);
+        assert_eq!(term.surface().cursor_position_calls, 1);
+
+        // 光标在流式输出期间隐藏时仍保持 last_cursor_offset_y 合理且不读 stdin
+        term.sync_inline_frame(&[], 4, |area, buf| {
+            Paragraph::new("streaming").render(area, buf);
+            None
+        })
+        .unwrap();
+        assert_eq!(term.last_cursor_offset_y, 2);
+
+        // 视口在 sync_inline_frame 内部遇到尺寸变更时同样不得调用 cursor_position()
+        term.surface.resize(120, 6);
+        term.sync_inline_frame(&[], 3, |area, buf| {
+            Paragraph::new("resized").render(area, buf);
+            None
+        })
+        .unwrap();
+        assert!(term.viewport_area().y + term.viewport_area().height <= 6);
+        assert_eq!(
+            term.surface().cursor_position_calls,
+            1,
+            "sync_inline_frame must never call cursor_position() inside begin_sync()"
+        );
+    }
+
+    #[test]
+    fn negotiates_keyboard_enhancement_flags_safely_across_terminals() {
+        assert_eq!(
+            recommended_keyboard_enhancement_flags(true, Some("kitty"), false),
+            Some(
+                KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                    | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
+            )
+        );
+        assert_eq!(
+            recommended_keyboard_enhancement_flags(true, Some("iTerm.app"), true),
+            Some(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        );
+        assert_eq!(
+            recommended_keyboard_enhancement_flags(false, Some("WarpTerminal"), false),
+            Some(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        );
+        assert_eq!(
+            recommended_keyboard_enhancement_flags(false, Some("Apple_Terminal"), false),
+            None
+        );
+        assert_eq!(
+            recommended_keyboard_enhancement_flags(false, Some("iTerm.app"), true),
+            None
+        );
+    }
+
+    #[test]
+    fn base64_and_clipboard_surface_encode_cleanly() {
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+        assert_eq!(encode_base64("你好".as_bytes()), "5L2g5aW9");
+
+        let mut ct = CrosstermSurface::new(Vec::new());
+        ct.copy_to_clipboard("hello").unwrap();
+        let seq = String::from_utf8(ct.out).unwrap();
+        assert!(seq.contains("]52;c;aGVsbG8="), "{seq:?}");
+
+        let mut ts = TestSurface::new(40, 10);
+        ts.copy_to_clipboard("copied line").unwrap();
+        assert_eq!(ts.clipboard_writes, vec!["copied line".to_owned()]);
+    }
+
+    #[test]
+    fn osc52_enforces_byte_cap_tmux_and_gnu_screen_chunking() {
+        let huge = "a".repeat(100_000);
+        let seq = format_osc52_sequence(&huge, false, false);
+        let b64 = seq
+            .strip_prefix("\x1b]52;c;")
+            .and_then(|s| s.strip_suffix('\x07'))
+            .unwrap();
+        assert!(b64.len() < 100_000, "b64 len={}", b64.len());
+
+        let tmux = format_osc52_sequence("hi", true, false);
+        assert!(tmux.starts_with("\x1bPtmux;\x1b\x1b]52;c;aGk=\x07\x1b\\"));
+
+        let medium = "x".repeat(2_000);
+        let screen = format_osc52_sequence(&medium, false, true);
+        let chunks: Vec<&str> = screen.split("\x1b\\").filter(|s| !s.is_empty()).collect();
+        assert!(chunks.len() > 1);
+        for chunk in chunks {
+            assert!(chunk.starts_with("\x1bP"));
+            assert!(chunk.len() <= 762);
+        }
     }
 }

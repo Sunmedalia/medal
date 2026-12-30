@@ -4,6 +4,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use medal_core::RewindPoint;
 use medal_protocol::{ApprovalDecision, PolicyMode};
 
+use crate::composer::SingleLineInput;
 use crate::overlay_question::UserQuestionOverlayState;
 use crate::popup::{
     ActiveOverlay, ApprovalOverlayState, ModelPickerState, PickerState, QuickSelectOverlayState,
@@ -32,14 +33,15 @@ impl TuiState {
     }
 
     pub(super) fn open_model_picker(&mut self) {
-        let picker = ModelPickerState::new(self.models.clone());
-        self.overlay = Some(ActiveOverlay::ModelPicker(picker));
+        let mut picker = ModelPickerState::new(self.models.clone());
+        picker.select_active(&self.session.provider_id, &self.session.model_id);
+        self.open_overlay(ActiveOverlay::ModelPicker(picker));
     }
 
     pub(super) fn open_session_picker(&mut self, sessions: Vec<SessionOption>) {
         self.sessions.clone_from(&sessions);
         let picker = SessionPickerState::new(sessions, self.config.workspace_path.clone());
-        self.overlay = Some(ActiveOverlay::SessionPicker(picker));
+        self.open_overlay(ActiveOverlay::SessionPicker(picker));
     }
 
     pub(super) fn open_rewind_picker(&mut self, mut points: Vec<RewindPoint>, width: u16) {
@@ -49,7 +51,7 @@ impl TuiState {
         }
         points.reverse();
         let picker = PickerState::new("Rewind Conversation", points, false);
-        self.overlay = Some(ActiveOverlay::RewindPicker(picker));
+        self.open_overlay(ActiveOverlay::RewindPicker(picker));
     }
 
     pub(super) fn handle_cycle_policy_mode(&mut self, width: u16) -> Vec<TuiAction> {
@@ -100,6 +102,7 @@ impl TuiState {
                     if let TuiAction::UpdateSetting { key: k, value: v } = act
                         && k == "show_live_thinking"
                     {
+                        self.fullscreen.clear_selection();
                         self.show_live_thinking = v == "true";
                     }
                 }
@@ -227,6 +230,7 @@ impl TuiState {
             KeyCode::Esc => {
                 app.editing_reason = false;
                 app.reason_input.clear();
+                app.reason_cursor = 0;
                 self.overlay = Some(ActiveOverlay::Approval(app));
             }
             KeyCode::Enter => {
@@ -249,19 +253,11 @@ impl TuiState {
                 app.page_preview(key.code == KeyCode::PageDown);
                 self.overlay = Some(ActiveOverlay::Approval(app));
             }
-            KeyCode::Backspace => {
-                app.reason_input.pop();
+            _ => {
+                let _ =
+                    SingleLineInput::edit_key(&mut app.reason_input, &mut app.reason_cursor, key);
                 self.overlay = Some(ActiveOverlay::Approval(app));
             }
-            KeyCode::Char(c)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                app.reason_input.push(c);
-                self.overlay = Some(ActiveOverlay::Approval(app));
-            }
-            _ => self.overlay = Some(ActiveOverlay::Approval(app)),
         }
         Vec::new()
     }
@@ -385,12 +381,9 @@ impl TuiState {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Esc => return Vec::new(),
-            KeyCode::Tab => {
-                if mp.discovered.take().is_some() {
-                    "Switch Model".clone_into(&mut mp.picker.title);
-                } else {
-                    mp.ready_only = !mp.ready_only;
-                }
+            KeyCode::Tab if mp.discovered.take().is_some() => {
+                "Switch Model".clone_into(&mut mp.picker.title);
+                mp.ready_only = true;
                 mp.refilter();
             }
             KeyCode::Char('k') if ctrl => {
@@ -404,30 +397,28 @@ impl TuiState {
             KeyCode::Up => mp.picker.select_prev(),
             KeyCode::Down => mp.picker.select_next(),
             KeyCode::Enter => {
-                return mp
-                    .picker
-                    .selected_item()
-                    .map(|m| {
-                        vec![TuiAction::SwitchModel(format!(
-                            "{}/{}",
-                            m.provider_id, m.model_id
-                        ))]
-                    })
-                    .unwrap_or_default();
+                if let Some(m) = mp.picker.selected_item() {
+                    return vec![TuiAction::SwitchModel(format!(
+                        "{}/{}",
+                        m.provider_id, m.model_id
+                    ))];
+                }
+                if !mp.has_any_ready() && mp.picker.filter.trim().is_empty() {
+                    return vec![TuiAction::OpenAuthForProvider(None)];
+                }
+                return Vec::new();
             }
-            KeyCode::Backspace => {
-                mp.picker.filter.pop();
-                mp.refilter();
+            _ => {
+                let prev = mp.picker.filter.clone();
+                if SingleLineInput::edit_key(
+                    &mut mp.picker.filter,
+                    &mut mp.picker.filter_cursor,
+                    key,
+                ) && mp.picker.filter != prev
+                {
+                    mp.refilter();
+                }
             }
-            KeyCode::Char(c)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                mp.picker.filter.push(c);
-                mp.refilter();
-            }
-            _ => {}
         }
         self.overlay = Some(ActiveOverlay::ModelPicker(mp));
         Vec::new()
@@ -443,9 +434,12 @@ impl TuiState {
 
         if let Some((sid, mut draft)) = sp.renaming.take() {
             match key.code {
-                KeyCode::Esc => {}
+                KeyCode::Esc => {
+                    sp.renaming_cursor = 0;
+                }
                 KeyCode::Enter => {
                     let title = draft.trim().to_owned();
+                    sp.renaming_cursor = 0;
                     self.overlay = Some(ActiveOverlay::SessionPicker(sp));
                     if !title.is_empty() {
                         return vec![TuiAction::RenameSession {
@@ -455,15 +449,8 @@ impl TuiState {
                     }
                     return Vec::new();
                 }
-                KeyCode::Backspace => {
-                    draft.pop();
-                    sp.renaming = Some((sid, draft));
-                }
-                KeyCode::Char(c) if !ctrl && !alt => {
-                    draft.push(c);
-                    sp.renaming = Some((sid, draft));
-                }
                 _ => {
+                    let _ = SingleLineInput::edit_key(&mut draft, &mut sp.renaming_cursor, key);
                     sp.renaming = Some((sid, draft));
                 }
             }
@@ -488,7 +475,9 @@ impl TuiState {
             }
             KeyCode::Char('r') if ctrl => {
                 if let Some(s) = sp.picker.selected_item() {
-                    sp.renaming = Some((s.id, s.title.clone().unwrap_or_default()));
+                    let init = s.title.clone().unwrap_or_default();
+                    sp.renaming_cursor = init.len();
+                    sp.renaming = Some((s.id, init));
                     sp.status_msg = None;
                 }
             }
@@ -517,15 +506,17 @@ impl TuiState {
                     .map(|s| vec![TuiAction::SwitchSession(s.id)])
                     .unwrap_or_default();
             }
-            KeyCode::Backspace => {
-                sp.picker.filter.pop();
-                sp.refilter();
+            _ => {
+                let prev = sp.picker.filter.clone();
+                if SingleLineInput::edit_key(
+                    &mut sp.picker.filter,
+                    &mut sp.picker.filter_cursor,
+                    key,
+                ) && sp.picker.filter != prev
+                {
+                    sp.refilter();
+                }
             }
-            KeyCode::Char(c) if !ctrl && !alt => {
-                sp.picker.filter.push(c);
-                sp.refilter();
-            }
-            _ => {}
         }
         self.overlay = Some(ActiveOverlay::SessionPicker(sp));
         Vec::new()
@@ -554,19 +545,14 @@ impl TuiState {
                 }
                 return Vec::new();
             }
-            KeyCode::Backspace => {
-                picker.filter.pop();
-                picker.refilter(|r| Some(format!("{} {}", r.turn_index, r.preview)));
+            _ => {
+                let prev = picker.filter.clone();
+                if SingleLineInput::edit_key(&mut picker.filter, &mut picker.filter_cursor, key)
+                    && picker.filter != prev
+                {
+                    picker.refilter(|r| Some(format!("{} {}", r.turn_index, r.preview)));
+                }
             }
-            KeyCode::Char(c)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                picker.filter.push(c);
-                picker.refilter(|r| Some(format!("{} {}", r.turn_index, r.preview)));
-            }
-            _ => {}
         }
         self.overlay = Some(ActiveOverlay::RewindPicker(picker));
         Vec::new()
@@ -574,32 +560,36 @@ impl TuiState {
 }
 
 pub(super) fn handle_overlay_paste(overlay: &mut ActiveOverlay, raw: &str, _ws: &str) {
-    let cleaned = raw.trim();
     match overlay {
         ActiveOverlay::Approval(app) => {
             if app.editing_reason {
-                app.reason_input.push_str(cleaned);
+                SingleLineInput::paste_into(&mut app.reason_input, &mut app.reason_cursor, raw);
             }
         }
         ActiveOverlay::UserQuestion(q) => {
             if q.editing_freeform {
-                q.freeform_input.push_str(cleaned);
+                let mut cur = q.freeform_input.len();
+                SingleLineInput::paste_into(&mut q.freeform_input, &mut cur, raw);
             }
         }
         ActiveOverlay::ModelPicker(mp) => {
-            mp.picker.filter.push_str(cleaned);
+            SingleLineInput::paste_into(&mut mp.picker.filter, &mut mp.picker.filter_cursor, raw);
             mp.refilter();
         }
         ActiveOverlay::SessionPicker(sp) => {
             if let Some((_, ref mut draft)) = sp.renaming {
-                draft.push_str(cleaned);
+                SingleLineInput::paste_into(draft, &mut sp.renaming_cursor, raw);
             } else {
-                sp.picker.filter.push_str(cleaned);
+                SingleLineInput::paste_into(
+                    &mut sp.picker.filter,
+                    &mut sp.picker.filter_cursor,
+                    raw,
+                );
                 sp.refilter();
             }
         }
         ActiveOverlay::RewindPicker(p) => {
-            p.filter.push_str(cleaned);
+            SingleLineInput::paste_into(&mut p.filter, &mut p.filter_cursor, raw);
             p.refilter(|r| Some(format!("{} {}", r.turn_index, r.preview)));
         }
         ActiveOverlay::Auth(auth) => auth.handle_paste(raw),

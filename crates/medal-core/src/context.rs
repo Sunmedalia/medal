@@ -11,8 +11,8 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use medal_protocol::{
-    ContentBlock, EntryId, EntryPayload, Message, Role, SessionEntry, ToolCallId, ToolOutputBlock,
-    ToolSpec,
+    ContentBlock, EntryId, EntryPayload, Message, Role, SessionEntry, TodoItem, TodoStatus,
+    ToolCallId, ToolOutputBlock, ToolSpec,
 };
 
 use crate::error::{CoreError, StateError};
@@ -306,6 +306,10 @@ pub struct ProjectionConfig {
     pub system_prompt_override: Option<String>,
     /// 仅追加到本次投影的系统指令，不改写会话根节点。
     pub system_prompt_suffix: Option<String>,
+    /// 注入到尾部投影用户消息的 `<system_reminder>` 提示（用于 `/plan` 等瞬态模式指令，保持 `system_prompt` 字节稳定不击穿 Prompt Cache）。
+    pub trailing_user_reminder: Option<String>,
+    /// 可选历史用量锚点失效边界：仅允许严格晚于此节点 ID 的 `AssistantMessage.usage` 作为估算锚点。
+    pub usage_anchor_after: Option<EntryId>,
     /// 单步最大生成 Token 数。
     pub max_tokens: u32,
     /// 可选采样温度。
@@ -326,6 +330,8 @@ impl Default for ProjectionConfig {
             model_override: None,
             system_prompt_override: None,
             system_prompt_suffix: None,
+            trailing_user_reminder: None,
+            usage_anchor_after: None,
             max_tokens: 8_192,
             temperature: None,
             thinking: ThinkingConfig::default(),
@@ -435,12 +441,12 @@ impl ContextProjector {
 
         let (start_idx, checkpoint_id, summary_text) = find_active_checkpoint_start(&branch);
         let (prune_end_idx, pruned_up_to) = find_active_prune_watermark(&branch, start_idx);
+        let anchor_min_idx = resolve_usage_anchor_min_idx(&branch, config);
 
         let mut messages = Vec::new();
         if let Some(summary) = summary_text {
-            messages.push(Message::user_text(format!(
-                "[Conversation Summary — prior context compacted]\n{summary}"
-            )));
+            let compacted_todos = find_latest_todos_in_slice(&branch[..start_idx]);
+            messages.push(build_compaction_summary_message(summary, compacted_todos));
         }
 
         let mut tool_call_hints: HashMap<ToolCallId, String> = HashMap::new();
@@ -458,7 +464,7 @@ impl ContextProjector {
                     let msg_idx = messages.len();
                     messages.push(Message::new(Role::Assistant, content.clone()));
                     let actual_input = usage.total_input_tokens();
-                    if actual_input > 0 {
+                    if actual_input > 0 && anchor_min_idx.is_none_or(|min_idx| idx > min_idx) {
                         usage_anchor = Some((msg_idx, actual_input));
                     }
                 }
@@ -472,15 +478,25 @@ impl ContextProjector {
                 }
                 EntryPayload::ModelChanged { .. }
                 | EntryPayload::ToolResultsPruned { .. }
-                | EntryPayload::CompactionCheckpoint { .. } => {
-                    // 模型切换、微压缩水位推进或检查点落盘均会改变上下文前缀，丢弃更早的用量锚点
+                | EntryPayload::CompactionCheckpoint { .. }
+                | EntryPayload::ThinkingChanged { .. }
+                | EntryPayload::PolicyModeChanged { .. } => {
+                    // 模型/思考/策略模式切换、微压缩水位推进或检查点落盘均会改变上下文开销，丢弃旧锚点
                     usage_anchor = None;
                 }
                 _ => {}
             }
         }
 
+        if state
+            .thinking()
+            .is_some_and(|saved| *saved != config.thinking)
+        {
+            usage_anchor = None;
+        }
+
         append_tool_results(&mut messages, Vec::new());
+        inject_trailing_user_reminder(&mut messages, config.trailing_user_reminder.as_deref());
         let message_count = messages.len();
         let cache_key = if config.enable_prompt_cache {
             config
@@ -684,9 +700,8 @@ pub(crate) fn project_messages_slice(
 
     let mut messages = Vec::new();
     if let Some(summary) = summary_text {
-        messages.push(Message::user_text(format!(
-            "[Conversation Summary — prior context compacted]\n{summary}"
-        )));
+        let compacted_todos = find_latest_todos_in_slice(&refs[..start_idx]);
+        messages.push(build_compaction_summary_message(summary, compacted_todos));
     }
 
     let mut tool_call_hints: HashMap<ToolCallId, String> = HashMap::new();
@@ -715,6 +730,79 @@ pub(crate) fn project_messages_slice(
 
     append_tool_results(&mut messages, Vec::new());
     messages
+}
+
+fn resolve_usage_anchor_min_idx(
+    branch: &[&SessionEntry],
+    config: &ProjectionConfig,
+) -> Option<usize> {
+    let has_prompt_override =
+        config.system_prompt_override.is_some() || config.system_prompt_suffix.is_some();
+    match config.usage_anchor_after {
+        Some(after_id) => Some(
+            branch
+                .iter()
+                .position(|e| e.id == after_id)
+                .unwrap_or(branch.len()),
+        ),
+        None if has_prompt_override => Some(branch.len()),
+        None => None,
+    }
+}
+
+fn inject_trailing_user_reminder(messages: &mut Vec<Message>, reminder: Option<&str>) {
+    let Some(reminder) = reminder.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let reminder_block =
+        ContentBlock::text(format!("<system_reminder>\n{reminder}\n</system_reminder>"));
+    match messages.last_mut() {
+        Some(last) if last.role == Role::User => {
+            // 始终作为独立 ContentBlock::Text 追加到尾部用户消息，绝不与前序文本块合并，
+            // 使 Anthropic 适配器能将 cache_control 断点精确落在 <system_reminder> 之前。
+            last.content.push(reminder_block);
+        }
+        Some(last) if last.role == Role::Tool => {
+            messages.push(Message::new(Role::User, vec![reminder_block]));
+        }
+        // 空对话或末尾为 Assistant（如空闲 /context 检视或 PauseTurn 续跑）时绝不追加幽灵用户消息
+        _ => {}
+    }
+}
+
+pub(crate) fn format_todos_summary(items: &[TodoItem]) -> Option<String> {
+    if items.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    for item in items {
+        let status = match item.status {
+            TodoStatus::Pending => "pending",
+            TodoStatus::InProgress => "in_progress",
+            TodoStatus::Completed => "completed",
+            TodoStatus::Cancelled => "cancelled",
+        };
+        let _ = writeln!(out, "- [{status}] ({}) {}", item.id, item.content);
+    }
+    Some(out.trim_end().to_owned())
+}
+
+fn find_latest_todos_in_slice<'a>(entries: &[&'a SessionEntry]) -> Option<&'a [TodoItem]> {
+    entries.iter().rev().find_map(|entry| match &entry.payload {
+        EntryPayload::TodoListUpdated { items } => Some(items.as_slice()),
+        _ => None,
+    })
+}
+
+fn build_compaction_summary_message(summary: &str, todos: Option<&[TodoItem]>) -> Message {
+    let mut body = format!("[Conversation Summary — prior context compacted]\n{summary}");
+    if let Some(items) = todos
+        && let Some(formatted) = format_todos_summary(items)
+    {
+        body.push_str("\n\n[Active Todo List]\n");
+        body.push_str(&formatted);
+    }
+    Message::user_text(body)
 }
 
 pub(crate) fn resolve_effective_system_prompt(
@@ -1802,5 +1890,458 @@ mod tests {
             }
             other => panic!("expected pruned text stub, got {other:?}"),
         }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn projector_preserves_active_todos_across_compaction_and_invalidates_anchor_on_config_changes()
+    {
+        use medal_protocol::{PolicyMode, ReasoningEffort, TodoItem, TodoStatus};
+
+        let mut state = SessionState::new(SessionId::new());
+        let root = SessionEntry::new(
+            None,
+            10,
+            EntryPayload::SessionCreated {
+                model: "claude-sonnet-5-6".to_owned(),
+                system_prompt: "BASE_SYS".to_owned(),
+                workspace_root: None,
+            },
+        );
+        let u1 = SessionEntry::new(
+            Some(root.id),
+            20,
+            EntryPayload::UserMessage {
+                content: vec![ContentBlock::text("implement p0 fixes")],
+            },
+        );
+        let todos = SessionEntry::new(
+            Some(u1.id),
+            25,
+            EntryPayload::TodoListUpdated {
+                items: vec![
+                    TodoItem {
+                        id: "1".to_owned(),
+                        content: "Harden shell lexer".to_owned(),
+                        status: TodoStatus::InProgress,
+                    },
+                    TodoItem {
+                        id: "2".to_owned(),
+                        content: "Preserve todos after compaction".to_owned(),
+                        status: TodoStatus::Pending,
+                    },
+                ],
+            },
+        );
+        let a1 = SessionEntry::new(
+            Some(todos.id),
+            30,
+            EntryPayload::AssistantMessage {
+                turn_id: TurnId::new(),
+                content: vec![ContentBlock::text("started")],
+                usage: TokenUsage {
+                    input_tokens: 1_500,
+                    output_tokens: 40,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                },
+                stop_reason: StopReason::EndTurn,
+            },
+        );
+        let cp = SessionEntry::new(
+            Some(a1.id),
+            40,
+            EntryPayload::CompactionCheckpoint {
+                summary: "Prior work summarized.".to_owned(),
+                covers_up_to: a1.id,
+                original_entry_count: 3,
+                estimated_tokens: 20,
+                usage: TokenUsage::default(),
+            },
+        );
+        let u2 = SessionEntry::new(
+            Some(cp.id),
+            50,
+            EntryPayload::UserMessage {
+                content: vec![ContentBlock::text("continue")],
+            },
+        );
+        let a2 = SessionEntry::new(
+            Some(u2.id),
+            60,
+            EntryPayload::AssistantMessage {
+                turn_id: TurnId::new(),
+                content: vec![ContentBlock::text("continuing")],
+                usage: TokenUsage {
+                    input_tokens: 1_200,
+                    output_tokens: 30,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                },
+                stop_reason: StopReason::EndTurn,
+            },
+        );
+        for e in [root, u1, todos, a1, cp, u2, a2.clone()] {
+            state.apply(e).unwrap();
+        }
+
+        // 1. 压缩后的首条合成摘要消息必须保留压缩前活跃 todos，且 trailing_user_reminder 不改写 system_prompt；
+        //    当对话以 Assistant 收尾时（空闲 /context 检视）不追加幽灵用户消息。
+        let cfg = ProjectionConfig {
+            trailing_user_reminder: Some("Plan reminder".to_owned()),
+            ..ProjectionConfig::default()
+        };
+        let proj = ContextProjector::project(
+            &state,
+            &ToolRegistry::new(),
+            &ContextBudget::default(),
+            &HeuristicTokenEstimator,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(proj.request.system_prompt, "BASE_SYS");
+        let summary_dump = format!("{:?}", proj.request.messages[0]);
+        assert!(summary_dump.contains("[Active Todo List]"));
+        assert!(summary_dump.contains("Harden shell lexer"));
+        assert!(summary_dump.contains("Preserve todos after compaction"));
+        assert_eq!(proj.request.messages.len(), 3);
+        assert_eq!(
+            proj.request.messages.last().map(|m| m.role),
+            Some(Role::Assistant)
+        );
+        assert!(!format!("{:?}", proj.request.messages.last()).contains("<system_reminder>"));
+        assert_eq!(proj.estimate_source, TokenEstimateSource::AnchoredUsage);
+
+        // inspect 同样不得因 trailing_user_reminder 虚增 active_message_count
+        let breakdown = ContextProjector::inspect(
+            &state,
+            &ToolRegistry::new(),
+            &ContextBudget::default(),
+            &HeuristicTokenEstimator,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(breakdown.active_message_count, 3);
+
+        // 2. usage_anchor_after 边界应使旧锚点失效
+        let cfg_invalidated = ProjectionConfig {
+            usage_anchor_after: Some(a2.id),
+            ..ProjectionConfig::default()
+        };
+        let proj_inv = ContextProjector::project(
+            &state,
+            &ToolRegistry::new(),
+            &ContextBudget::default(),
+            &HeuristicTokenEstimator,
+            &cfg_invalidated,
+        )
+        .unwrap();
+        assert_eq!(proj_inv.estimate_source, TokenEstimateSource::Heuristic);
+
+        // 3. ThinkingChanged 与 PolicyModeChanged 应使旧锚点失效
+        let mut state_thinking = state.clone();
+        state_thinking
+            .apply(SessionEntry::new(
+                state_thinking.head(),
+                70,
+                EntryPayload::ThinkingChanged {
+                    thinking: ThinkingConfig::adaptive(ReasoningEffort::High),
+                },
+            ))
+            .unwrap();
+        let proj_t = ContextProjector::project(
+            &state_thinking,
+            &ToolRegistry::new(),
+            &ContextBudget::default(),
+            &HeuristicTokenEstimator,
+            &ProjectionConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(proj_t.estimate_source, TokenEstimateSource::Heuristic);
+
+        let mut state_mode = state;
+        state_mode
+            .apply(SessionEntry::new(
+                state_mode.head(),
+                70,
+                EntryPayload::PolicyModeChanged {
+                    previous: PolicyMode::Standard,
+                    current: PolicyMode::Plan,
+                },
+            ))
+            .unwrap();
+        let proj_m = ContextProjector::project(
+            &state_mode,
+            &ToolRegistry::new(),
+            &ContextBudget::default(),
+            &HeuristicTokenEstimator,
+            &ProjectionConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(proj_m.estimate_source, TokenEstimateSource::Heuristic);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn trailing_user_reminder_emits_distinct_text_block_and_skips_trailing_assistant() {
+        let mut state = SessionState::new(SessionId::new());
+        let root = SessionEntry::new(
+            None,
+            10,
+            EntryPayload::SessionCreated {
+                model: "claude-sonnet-5-6".to_owned(),
+                system_prompt: "BASE".to_owned(),
+                workspace_root: None,
+            },
+        );
+        let u1 = SessionEntry::new(
+            Some(root.id),
+            20,
+            EntryPayload::UserMessage {
+                content: vec![ContentBlock::text("plan this feature")],
+            },
+        );
+        state.apply(root).unwrap();
+        state.apply(u1).unwrap();
+
+        let cfg = ProjectionConfig {
+            trailing_user_reminder: Some("Plan mode active".to_owned()),
+            ..ProjectionConfig::default()
+        };
+
+        // 末尾为 Role::User：独立追加第 2 个 ContentBlock::Text，不合并进原用户文本块
+        let proj_user = ContextProjector::project(
+            &state,
+            &ToolRegistry::new(),
+            &ContextBudget::default(),
+            &HeuristicTokenEstimator,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(proj_user.request.messages.len(), 1);
+        let user_msg = &proj_user.request.messages[0];
+        assert_eq!(user_msg.role, Role::User);
+        assert_eq!(user_msg.content.len(), 2);
+        assert_eq!(user_msg.content[0], ContentBlock::text("plan this feature"));
+        assert_eq!(
+            user_msg.content[1],
+            ContentBlock::text("<system_reminder>\nPlan mode active\n</system_reminder>")
+        );
+
+        // 末尾为 Role::Tool：追加独立 Role::User 提醒消息（便于多步工具循环保持 Plan 约束）
+        let call_id = ToolCallId::new("c_plan").unwrap();
+        let turn_id = TurnId::new();
+        state
+            .apply(SessionEntry::new(
+                state.head(),
+                30,
+                EntryPayload::AssistantMessage {
+                    turn_id,
+                    content: vec![ContentBlock::ToolUse {
+                        id: call_id.clone(),
+                        name: "read_file".to_owned(),
+                        input: serde_json::json!({"path": "src/lib.rs"}),
+                    }],
+                    usage: TokenUsage::default(),
+                    stop_reason: StopReason::ToolUse,
+                },
+            ))
+            .unwrap();
+        state
+            .apply(SessionEntry::new(
+                state.head(),
+                40,
+                EntryPayload::ToolResults {
+                    turn_id,
+                    results: vec![ContentBlock::tool_result_text(
+                        call_id,
+                        "fn main() {}",
+                        false,
+                    )],
+                    delegated_usage: TokenUsage::default(),
+                },
+            ))
+            .unwrap();
+        let proj_tool = ContextProjector::project(
+            &state,
+            &ToolRegistry::new(),
+            &ContextBudget::default(),
+            &HeuristicTokenEstimator,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(proj_tool.request.messages.len(), 4);
+        assert_eq!(proj_tool.request.messages[2].role, Role::Tool);
+        assert_eq!(proj_tool.request.messages[3].role, Role::User);
+        assert_eq!(
+            proj_tool.request.messages[3].content,
+            vec![ContentBlock::text(
+                "<system_reminder>\nPlan mode active\n</system_reminder>"
+            )]
+        );
+
+        // 末尾为 Role::Assistant：不追加幽灵用户消息，inspect 计数保持精确
+        state
+            .apply(SessionEntry::new(
+                state.head(),
+                50,
+                EntryPayload::AssistantMessage {
+                    turn_id,
+                    content: vec![ContentBlock::text("Here is the plan.")],
+                    usage: TokenUsage::default(),
+                    stop_reason: StopReason::EndTurn,
+                },
+            ))
+            .unwrap();
+        let breakdown_standard = ContextProjector::inspect(
+            &state,
+            &ToolRegistry::new(),
+            &ContextBudget::default(),
+            &HeuristicTokenEstimator,
+            &ProjectionConfig::default(),
+        )
+        .unwrap();
+        let breakdown_plan = ContextProjector::inspect(
+            &state,
+            &ToolRegistry::new(),
+            &ContextBudget::default(),
+            &HeuristicTokenEstimator,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(
+            breakdown_plan.active_message_count,
+            breakdown_standard.active_message_count
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn usage_anchor_fails_closed_on_missing_boundary_and_prompt_overrides() {
+        let mut state = SessionState::new(SessionId::new());
+        let root = SessionEntry::new(
+            None,
+            10,
+            EntryPayload::SessionCreated {
+                model: "claude-sonnet-5-6".to_owned(),
+                system_prompt: "BASE".to_owned(),
+                workspace_root: None,
+            },
+        );
+        let u1 = SessionEntry::new(
+            Some(root.id),
+            20,
+            EntryPayload::UserMessage {
+                content: vec![ContentBlock::text("question ".repeat(40))],
+            },
+        );
+        let a1 = SessionEntry::new(
+            Some(u1.id),
+            30,
+            EntryPayload::AssistantMessage {
+                turn_id: TurnId::new(),
+                content: vec![ContentBlock::text("answer")],
+                usage: TokenUsage {
+                    input_tokens: 1_200,
+                    output_tokens: 30,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                },
+                stop_reason: StopReason::EndTurn,
+            },
+        );
+        for e in [root, u1, a1.clone()] {
+            state.apply(e).unwrap();
+        }
+
+        // 基线：无 override 且无边界时使用 AnchoredUsage
+        let baseline = ContextProjector::project(
+            &state,
+            &ToolRegistry::new(),
+            &ContextBudget::default(),
+            &HeuristicTokenEstimator,
+            &ProjectionConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(baseline.estimate_source, TokenEstimateSource::AnchoredUsage);
+
+        // usage_anchor_after 指向不在当前分支的节点时必须 fail-closed 回退 Heuristic
+        let missing_id = EntryId::new();
+        let proj_missing = ContextProjector::project(
+            &state,
+            &ToolRegistry::new(),
+            &ContextBudget::default(),
+            &HeuristicTokenEstimator,
+            &ProjectionConfig {
+                usage_anchor_after: Some(missing_id),
+                ..ProjectionConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(proj_missing.estimate_source, TokenEstimateSource::Heuristic);
+
+        // system_prompt_override / system_prompt_suffix 生效且无新锚点时必须回退 Heuristic
+        for cfg in [
+            ProjectionConfig {
+                system_prompt_override: Some("OVERRIDE".to_owned()),
+                ..ProjectionConfig::default()
+            },
+            ProjectionConfig {
+                system_prompt_suffix: Some("EXTRA".to_owned()),
+                ..ProjectionConfig::default()
+            },
+        ] {
+            let proj = ContextProjector::project(
+                &state,
+                &ToolRegistry::new(),
+                &ContextBudget::default(),
+                &HeuristicTokenEstimator,
+                &cfg,
+            )
+            .unwrap();
+            assert_eq!(proj.estimate_source, TokenEstimateSource::Heuristic);
+        }
+
+        // 在 override 边界之后产生新的 AssistantMessage 后恢复 AnchoredUsage
+        let u2 = SessionEntry::new(
+            Some(a1.id),
+            40,
+            EntryPayload::UserMessage {
+                content: vec![ContentBlock::text("follow up")],
+            },
+        );
+        let a2 = SessionEntry::new(
+            Some(u2.id),
+            50,
+            EntryPayload::AssistantMessage {
+                turn_id: TurnId::new(),
+                content: vec![ContentBlock::text("new answer")],
+                usage: TokenUsage {
+                    input_tokens: 1_400,
+                    output_tokens: 20,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                },
+                stop_reason: StopReason::EndTurn,
+            },
+        );
+        state.apply(u2).unwrap();
+        state.apply(a2).unwrap();
+        let proj_reanchored = ContextProjector::project(
+            &state,
+            &ToolRegistry::new(),
+            &ContextBudget::default(),
+            &HeuristicTokenEstimator,
+            &ProjectionConfig {
+                system_prompt_override: Some("OVERRIDE".to_owned()),
+                usage_anchor_after: Some(a1.id),
+                ..ProjectionConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            proj_reanchored.estimate_source,
+            TokenEstimateSource::AnchoredUsage
+        );
     }
 }

@@ -7,10 +7,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
-use medal_core::{RuntimeReconfigSpec, SessionState, SessionStore};
+use medal_core::{CoreError, PolicyRule, RuntimeReconfigSpec, SessionState, SessionStore};
 use medal_protocol::{AgentEvent, EntryId, PolicyMode, SessionId, ThinkingConfig};
 use medal_provider::{
-    CatalogModelEntry, ModelCatalog, WireProtocol, gateway::discover_gateway_model,
+    CatalogModelEntry, ModelCatalog, UnconfiguredProvider, WireProtocol,
+    gateway::discover_gateway_model, is_loopback_base_url,
 };
 use medal_store::JsonlSessionStore;
 
@@ -19,16 +20,20 @@ use crate::auth::{
     save_auth_store,
 };
 use crate::catalog_cache::{load_merged_catalog, sync_models_dev_cache};
-use crate::commands::builtin::{collect_doctor_report, drain_local_ack, render_export_content};
+use crate::commands::builtin::{
+    collect_doctor_report_async, drain_local_ack, render_export_content,
+};
 use crate::commands::{
     CommandAction, CommandExecContext, SlashCommandRegistry, discover_custom_commands,
 };
 use crate::config::{
     ApiKeySource, CustomModelConfig, FileConfig, ResolvedConfig, SandboxPreferences,
-    TuiPreferences, edit_config_field, edit_config_fields, load_toml_file, load_toml_file_lenient,
-    parse_policy_mode, parse_thinking_spec, resolve_live_target, resolve_model_override_with_auth,
+    TuiPreferences, default_trusted_projects_path, edit_config_field, edit_config_fields,
+    load_project_config_with_trust, load_toml_file, load_toml_file_lenient, parse_policy_mode,
+    parse_thinking_spec, persist_tui_setting_show_live_thinking, resolve_live_target,
+    resolve_model_override_with_auth, revoke_project_config_trust_at,
 };
-use crate::doctor::{StartupIssue, collect_diagnostics, execute_local_repair};
+use crate::doctor::{StartupIssue, collect_diagnostics_async, execute_local_repair};
 use crate::editor::{CompletionSnapshot, SharedCompletionState};
 use crate::error::CliError;
 use crate::memory::{compose_system_prompt, discover_memory_files};
@@ -36,9 +41,8 @@ use crate::output::write_last_message_file;
 use crate::prompt::compose_default_base_prompt;
 use crate::render::CommandSink;
 use crate::wiring::{
-    SessionWiringOptions, WiredSession, build_coding_registry_and_compactor_with_options,
-    build_policy_engine, build_provider, build_provider_for_interactive, build_sandbox_with_spill,
-    spawn_wired_session_with_options,
+    SessionWiringOptions, WiredSession, build_policy_engine, build_provider_for_interactive,
+    build_provider_with_shared_client, build_sandbox_with_spill, spawn_wired_session_with_options,
 };
 
 /// 交互会话的统一前端无关控制器。
@@ -55,6 +59,10 @@ pub struct SessionController {
     pub catalog: ModelCatalog,
     /// 当前会话的网关目录。刷新 models.dev 后按原始字段重新应用。
     discoveries: std::collections::BTreeMap<String, medal_provider::ProbeResult>,
+    /// 按提供商递增的模型发现防陈旧世代号（每次变更/注销凭据或重载配置时递增）。
+    discovery_generations: std::collections::BTreeMap<String, u64>,
+    /// 全局发现世代号（磁盘配置重载时递增）。
+    global_discovery_generation: u64,
     /// 统一切入并调度所有内建与自定义斜杠命令的注册表。
     pub registry: SlashCommandRegistry,
     /// 当前运行期实时策略模式。
@@ -126,12 +134,25 @@ impl SessionController {
     ) -> Self {
         let custom_commands = discover_custom_commands(&cfg.medal_home, &cfg.workspace_root);
         let registry = SlashCommandRegistry::build(custom_commands);
-        let model_ids = collect_model_ids(&catalog);
-        let completion = Arc::new(RwLock::new(CompletionSnapshot::build(
-            &registry,
-            model_ids,
-            cfg.workspace_root.clone(),
-        )));
+        let (model_ids, qualified_model_ids) = collect_ready_model_ids(
+            &cfg,
+            &catalog,
+            &auth_store,
+            global_cfg.as_ref(),
+            project_cfg.as_ref(),
+        );
+        let provider_ids = crate::tui_ops::collect_provider_ids_from_parts(
+            &catalog,
+            &auth_store,
+            global_cfg.as_ref(),
+            project_cfg
+                .as_ref()
+                .filter(|_| cfg.trust_project_config || cfg.explicit_config_path.is_some()),
+        );
+        let completion = Arc::new(RwLock::new(
+            CompletionSnapshot::build(&registry, model_ids, cfg.workspace_root.clone())
+                .with_dynamic_metadata(provider_ids, qualified_model_ids),
+        ));
         let policy_mode = cfg.policy_mode;
         let previous_non_plan_mode = (policy_mode != PolicyMode::Plan).then_some(policy_mode);
         let auth_path = default_auth_path(&cfg.medal_home);
@@ -144,6 +165,8 @@ impl SessionController {
             project_cfg,
             catalog,
             discoveries: std::collections::BTreeMap::new(),
+            discovery_generations: std::collections::BTreeMap::new(),
+            global_discovery_generation: 0,
             registry,
             policy_mode,
             previous_non_plan_mode,
@@ -163,16 +186,21 @@ impl SessionController {
     }
 
     /// 调度执行一条斜杠命令并在控制器内部处理 `SwitchModel` / `SwitchSession` / `NewSession` / `ReloadMemory`。
+    #[allow(clippy::too_many_lines)]
     pub async fn execute_slash<S: CommandSink>(
         &mut self,
         name: &str,
         args: &str,
         renderer: &mut S,
     ) -> Result<CommandAction, CliError> {
+        let bg_shells = self.wired.bg_shell_manager();
+        let file_tracker = self.wired.file_tracker();
+        let ready_models = self.ready_model_specs();
         let action = {
             let mut ctx = CommandExecContext {
                 cfg: &mut self.cfg,
                 catalog: &self.catalog,
+                ready_models,
                 registry: &self.registry,
                 handle: &self.wired.handle,
                 events: &mut self.wired.events,
@@ -181,6 +209,8 @@ impl SessionController {
                 head_entry_id: &mut self.wired.head_entry_id,
                 policy_mode: &mut self.policy_mode,
                 previous_non_plan_mode: &mut self.previous_non_plan_mode,
+                bg_shells,
+                file_tracker,
             };
             self.registry.execute(name, args, &mut ctx).await?
         };
@@ -247,10 +277,22 @@ impl SessionController {
                 renderer.write_notice(&summary)?;
                 Ok(CommandAction::Continue)
             }
+            CommandAction::AddPermissionRule(rule) => {
+                let summary = self.add_permission_rule(rule).await?;
+                renderer.write_notice(&summary)?;
+                Ok(CommandAction::Continue)
+            }
+            CommandAction::RemovePermissionRule(selector) => {
+                let summary = self.remove_permission_rule(&selector).await?;
+                renderer.write_notice(&summary)?;
+                Ok(CommandAction::Continue)
+            }
             CommandAction::OpenDoctor { auto_fix: true } => {
                 let summary = self.run_safe_repairs_cli().await?;
                 renderer.write_notice(&summary)?;
-                let report = collect_doctor_report(&self.cfg, self.registry.custom_command_count());
+                let report =
+                    collect_doctor_report_async(&self.cfg, self.registry.custom_command_count())
+                        .await;
                 renderer.write_plain(&report)?;
                 Ok(CommandAction::Continue)
             }
@@ -259,14 +301,14 @@ impl SessionController {
             | CommandAction::SetFullscreen(_)
             | CommandAction::OpenStatusBar
             | CommandAction::OpenDoctor { auto_fix: false } => {
-                self.report_tui_only_or_doctor(&action, renderer)?;
+                self.report_tui_only_or_doctor(&action, renderer).await?;
                 Ok(CommandAction::Continue)
             }
             other => Ok(other),
         }
     }
 
-    fn report_tui_only_or_doctor<S: CommandSink>(
+    async fn report_tui_only_or_doctor<S: CommandSink>(
         &self,
         action: &CommandAction,
         renderer: &mut S,
@@ -283,7 +325,8 @@ impl SessionController {
             ),
             CommandAction::OpenDoctor { auto_fix: false } => {
                 let report =
-                    collect_doctor_report(&self.cfg, self.registry.custom_command_count());
+                    collect_doctor_report_async(&self.cfg, self.registry.custom_command_count())
+                        .await;
                 renderer.write_plain(&report)
             }
             _ => Ok(()),
@@ -394,6 +437,27 @@ impl SessionController {
         }
     }
 
+    fn reusable_http_client_for(&self, next_cfg: &ResolvedConfig) -> Option<reqwest::Client> {
+        let cur_loopback = self
+            .cfg
+            .base_url
+            .as_deref()
+            .is_some_and(is_loopback_base_url);
+        let next_loopback = next_cfg
+            .base_url
+            .as_deref()
+            .is_some_and(is_loopback_base_url);
+        let compatible = cur_loopback == next_loopback
+            && self.cfg.ca_cert_path == next_cfg.ca_cert_path
+            && self.cfg.proxy_url == next_cfg.proxy_url
+            && self.cfg.connect_timeout_secs == next_cfg.connect_timeout_secs
+            && self.cfg.idle_timeout_secs == next_cfg.idle_timeout_secs
+            && self.cfg.request_timeout_secs == next_cfg.request_timeout_secs;
+        compatible
+            .then(|| self.wired.shared_http_client())
+            .flatten()
+    }
+
     pub(crate) async fn install_model<S: CommandSink>(
         &mut self,
         mut next_cfg: ResolvedConfig,
@@ -401,15 +465,15 @@ impl SessionController {
     ) -> Result<(), CliError> {
         next_cfg.policy_mode = self.policy_mode;
         let spill_path = self.wired.spill_dir_path();
-        let bg_shells = self.wired.bg_shells();
         let opts = self.wiring_options();
-        let provider = build_provider(&next_cfg)?;
+        let shared_client = self.reusable_http_client_for(&next_cfg);
+        let provider = build_provider_with_shared_client(&next_cfg, shared_client)?;
         let sandbox = build_sandbox_with_spill(&next_cfg, spill_path)?;
         let policy = build_policy_engine(&next_cfg);
-        let (registry, compactor) = build_coding_registry_and_compactor_with_options(
-            &next_cfg, &provider, &sandbox, &policy, spill_path, bg_shells, &opts,
-        )
-        .await?;
+        let (registry, compactor) = self
+            .wired
+            .rebuild_registry_and_compactor(&next_cfg, &provider, &sandbox, &policy, &opts)
+            .await?;
 
         let model_changed = next_cfg.catalog_entry.model_id != self.cfg.model_id;
         self.wired
@@ -493,15 +557,16 @@ impl SessionController {
     ) -> Result<bool, CliError> {
         next_cfg.policy_mode = self.policy_mode;
         let spill_path = self.wired.spill_dir_path();
-        let bg_shells = self.wired.bg_shells();
         let opts = self.wiring_options();
-        let (provider, ready) = build_provider_for_interactive(&next_cfg)?;
+        let shared_client = self.reusable_http_client_for(&next_cfg);
+        let (provider, ready) =
+            build_provider_for_interactive_with_shared(&next_cfg, shared_client)?;
         let sandbox = build_sandbox_with_spill(&next_cfg, spill_path)?;
         let policy = build_policy_engine(&next_cfg);
-        let (registry, compactor) = build_coding_registry_and_compactor_with_options(
-            &next_cfg, &provider, &sandbox, &policy, spill_path, bg_shells, &opts,
-        )
-        .await?;
+        let (registry, compactor) = self
+            .wired
+            .rebuild_registry_and_compactor(&next_cfg, &provider, &sandbox, &policy, &opts)
+            .await?;
 
         let model_changed = next_cfg.catalog_entry.model_id != self.cfg.model_id;
         self.wired
@@ -547,15 +612,16 @@ impl SessionController {
             return Err(CliError::Config("sandbox is locked by CLI options".into()));
         }
         let spill_path = self.wired.spill_dir_path();
-        let bg_shells = self.wired.bg_shells();
         let opts = self.wiring_options();
-        let (provider, ready) = build_provider_for_interactive(&next_cfg)?;
+        let shared_client = self.reusable_http_client_for(&next_cfg);
+        let (provider, ready) =
+            build_provider_for_interactive_with_shared(&next_cfg, shared_client)?;
         let sandbox = build_sandbox_with_spill(&next_cfg, spill_path)?;
         let policy = build_policy_engine(&next_cfg);
-        let (registry, compactor) = build_coding_registry_and_compactor_with_options(
-            &next_cfg, &provider, &sandbox, &policy, spill_path, bg_shells, &opts,
-        )
-        .await?;
+        let (registry, compactor) = self
+            .wired
+            .rebuild_registry_and_compactor(&next_cfg, &provider, &sandbox, &policy, &opts)
+            .await?;
 
         self.wired
             .handle
@@ -629,20 +695,23 @@ impl SessionController {
         let final_key =
             auth.key_for_update(&pid, api_key.as_deref(), cleaned_url.as_deref(), is_custom)?;
 
+        let existing = auth.get(&pid);
         let changed_endpoint =
-            auth.get(&pid).and_then(StoredCredential::base_url) != cleaned_url.as_deref();
-        let protocol = protocol.or_else(|| auth.get(&pid).and_then(StoredCredential::protocol));
+            existing.and_then(StoredCredential::base_url) != cleaned_url.as_deref();
+        let next_protocol = protocol.or_else(|| existing.and_then(StoredCredential::protocol));
+        let changed_protocol = existing.and_then(StoredCredential::protocol) != next_protocol;
         auth.insert(
             &pid,
             StoredCredential::ApiKey {
                 key: final_key,
                 base_url: cleaned_url.clone(),
-                protocol,
+                protocol: next_protocol,
             },
         );
         save_auth_store(&self.auth_path, &auth)?;
         self.auth_store = auth;
-        if changed_endpoint && self.discoveries.remove(&pid).is_some() {
+        self.bump_discovery_generation(&pid);
+        if (changed_endpoint || changed_protocol) && self.discoveries.remove(&pid).is_some() {
             self.reload_catalog_from_cache();
         }
         self.startup_issues
@@ -820,6 +889,7 @@ impl SessionController {
                     .and_then(|e| e.max_compaction_trigger_tokens),
             });
         }
+        self.refresh_completion_snapshot();
         Ok(())
     }
 
@@ -833,6 +903,7 @@ impl SessionController {
         }
         save_auth_store(&self.auth_path, &auth)?;
         self.auth_store = auth;
+        self.bump_discovery_generation(&pid);
         if self.discoveries.remove(&pid).is_some() {
             self.reload_catalog_from_cache();
         }
@@ -899,6 +970,129 @@ impl SessionController {
         self.save_setting("tui", Some("status_bar"), &glob)?;
         self.cfg.tui.status_bar = sb;
         Ok(())
+    }
+
+    /// 使用 `toml_edit` 无损持久化 `[tui].show_live_thinking` 并同步更新运行期配置。
+    pub fn save_show_live_thinking(&mut self, enabled: bool) -> Result<(), CliError> {
+        let _ = self.writable_global_config()?;
+        let saved = persist_tui_setting_show_live_thinking(self.settings_path(), enabled)?;
+        if self.cfg.explicit_config_path.is_some() {
+            self.project_cfg = Some(saved);
+        } else {
+            self.global_cfg = Some(saved);
+        }
+        self.cfg.tui.show_live_thinking = enabled;
+        self.cfg.show_live_thinking = enabled;
+        Ok(())
+    }
+
+    /// 添加一条用户权限规则、使用 `toml_edit` 持久化到 `config.toml` 并立即热更新运行时策略引擎。
+    pub async fn add_permission_rule(&mut self, mut rule: PolicyRule) -> Result<String, CliError> {
+        if self.cfg.ephemeral {
+            rule.id = unique_rule_id(&rule.id, &self.cfg.policy_rules);
+            let rule_id = rule.id.clone();
+            let mut next_cfg = self.cfg.clone();
+            next_cfg.policy_mode = self.policy_mode;
+            next_cfg.policy_rules.push(rule);
+            self.reconfigure_live(next_cfg).await?;
+            return Ok(format!(
+                "added permission rule '{rule_id}' live (--ephemeral: not written to config.toml)"
+            ));
+        }
+
+        let mut target_cfg = self.writable_global_config()?;
+        let mut existing_ids: Vec<PolicyRule> = target_cfg.policy_rules.clone();
+        existing_ids.extend(self.cfg.policy_rules.iter().cloned());
+        rule.id = unique_rule_id(&rule.id, &existing_ids);
+        let rule_id = rule.id.clone();
+        target_cfg.policy_rules.push(rule);
+        self.save_setting("policy_rules", None, &target_cfg)?;
+
+        let mut next_cfg = self.cfg.clone();
+        next_cfg.policy_mode = self.policy_mode;
+        next_cfg.policy_rules = self.merged_policy_rules();
+        self.reconfigure_live(next_cfg).await?;
+        Ok(format!(
+            "added permission rule '{rule_id}' and saved to {}",
+            self.settings_path().display()
+        ))
+    }
+
+    /// 按 1-based 序号或规则 ID 移除一条用户权限规则、持久化到 `config.toml` 并立即热更新策略引擎。
+    pub async fn remove_permission_rule(&mut self, selector: &str) -> Result<String, CliError> {
+        let trimmed = selector.trim();
+        let target_rule = if let Ok(one_based) = trimmed.parse::<usize>() {
+            if one_based == 0 || one_based > self.cfg.policy_rules.len() {
+                return Err(CliError::Parse(format!(
+                    "rule index {one_based} out of range (1..={})",
+                    self.cfg.policy_rules.len()
+                )));
+            }
+            self.cfg.policy_rules[one_based - 1].clone()
+        } else {
+            self.cfg
+                .policy_rules
+                .iter()
+                .find(|r| r.id == trimmed)
+                .cloned()
+                .ok_or_else(|| CliError::Parse(format!("permission rule '{trimmed}' not found")))?
+        };
+
+        if self.cfg.ephemeral {
+            let mut next_cfg = self.cfg.clone();
+            next_cfg.policy_mode = self.policy_mode;
+            if let Some(pos) = next_cfg
+                .policy_rules
+                .iter()
+                .position(|r| r.id == target_rule.id)
+            {
+                next_cfg.policy_rules.remove(pos);
+            }
+            self.reconfigure_live(next_cfg).await?;
+            return Ok(format!(
+                "removed permission rule '{}' live (--ephemeral: config.toml unchanged)",
+                target_rule.id
+            ));
+        }
+
+        let mut target_cfg = self.writable_global_config()?;
+        let Some(pos) = target_cfg
+            .policy_rules
+            .iter()
+            .position(|r| r.id == target_rule.id)
+        else {
+            return Err(CliError::Config(format!(
+                "permission rule '{}' is defined in project .medal.toml, not in {}",
+                target_rule.id,
+                self.settings_path().display()
+            )));
+        };
+        target_cfg.policy_rules.remove(pos);
+        self.save_setting("policy_rules", None, &target_cfg)?;
+
+        let mut next_cfg = self.cfg.clone();
+        next_cfg.policy_mode = self.policy_mode;
+        next_cfg.policy_rules = self.merged_policy_rules();
+        self.reconfigure_live(next_cfg).await?;
+        Ok(format!(
+            "removed permission rule '{}' and updated {}",
+            target_rule.id,
+            self.settings_path().display()
+        ))
+    }
+
+    fn merged_policy_rules(&self) -> Vec<PolicyRule> {
+        let mut rules = self
+            .global_cfg
+            .as_ref()
+            .map(|g| g.policy_rules.clone())
+            .unwrap_or_default();
+        if (self.cfg.trust_project_config || self.cfg.explicit_config_path.is_some())
+            && let Some(proj) = self.project_cfg.as_ref()
+        {
+            rules.extend(proj.policy_rules.iter().cloned());
+        }
+        rules
     }
 
     /// 修改单条设置项并持久化到 `--config` 指定文件或全局配置，同时实时同步到运行时。
@@ -1091,6 +1285,7 @@ impl SessionController {
     }
 
     /// 从磁盘重新加载全局配置、`auth.json`、（可选）信任的 `.medal.toml`、记忆与自定义命令。
+    #[allow(clippy::too_many_lines)]
     pub async fn reload_from_disk(
         &mut self,
         trust_project: Option<bool>,
@@ -1128,23 +1323,50 @@ impl SessionController {
             });
         }
 
-        let next_trust = trust_project.unwrap_or(self.cfg.trust_project_config);
-        let next_proj = if self.cfg.explicit_config_path.is_some() {
-            if next_trust {
+        let mut next_explicit_cli_trust = self.cfg.explicit_cli_trust_project_config;
+        let (next_proj, next_trust) = if self.cfg.explicit_config_path.is_some() {
+            if trust_project == Some(true) || self.cfg.trust_project_config {
                 return Err(CliError::Config(
                     "cannot trust workspace config with --config".into(),
                 ));
             }
-            Some(self.config_for_edit()?)
-        } else if next_trust {
-            load_toml_file(&self.cfg.workspace_root.join(".medal.toml"))?
+            (Some(self.config_for_edit()?), false)
         } else {
-            None
+            match trust_project {
+                Some(true) => load_project_config_with_trust(
+                    &self.cfg.workspace_root,
+                    &self.cfg.medal_home,
+                    true,
+                    true,
+                )?,
+                Some(false) => {
+                    next_explicit_cli_trust = false;
+                    if self.cfg.medal_home.is_absolute() {
+                        let store_path = default_trusted_projects_path(&self.cfg.medal_home);
+                        if let Err(err) =
+                            revoke_project_config_trust_at(&store_path, &self.cfg.workspace_root)
+                        {
+                            tracing::warn!(%err, path = %store_path.display(), "failed to revoke project config trust");
+                        }
+                    }
+                    (None, false)
+                }
+                None => {
+                    let allow_explicit = self.cfg.explicit_cli_trust_project_config;
+                    load_project_config_with_trust(
+                        &self.cfg.workspace_root,
+                        &self.cfg.medal_home,
+                        allow_explicit,
+                        false,
+                    )?
+                }
+            }
         };
 
         // 先构造并安装完整快照。若沙箱或配置校验失败，界面不能提前显示为已撤销信任。
         let mut current = self.cfg.clone();
         current.trust_project_config = next_trust;
+        current.explicit_cli_trust_project_config = next_explicit_cli_trust;
         let mut next_cfg = resolve_live_target(
             &current,
             glob.as_ref(),
@@ -1182,18 +1404,95 @@ impl SessionController {
         );
         next_cfg.tui =
             TuiPreferences::merge(current.security.fullscreen, p.tui.as_ref(), g.tui.as_ref());
+        next_cfg.tui_theme = next_cfg.tui.theme.clone();
+        next_cfg.show_live_thinking = next_cfg.tui.show_live_thinking;
+        let mut config_warnings = glob
+            .as_ref()
+            .map(|cfg_g| cfg_g.unknown_key_warnings.clone())
+            .unwrap_or_default();
+        if let Some(cfg_p) = next_proj.as_ref() {
+            config_warnings.extend(cfg_p.unknown_key_warnings.iter().cloned());
+        }
+        next_cfg.config_warnings = config_warnings;
         self.reconfigure_live(next_cfg).await?;
         if trust_changed {
             self.previous_non_plan_mode = (mode != PolicyMode::Plan).then_some(mode);
         }
-        self.global_cfg = glob;
-        self.project_cfg = next_proj;
-        self.auth_store = auth;
-        self.startup_issues = issues;
+        self.apply_reloaded_disk_state(glob, next_proj, auth, issues);
         let (mem_count, _) = self.reload_memory().await;
         Ok(format!(
             "reloaded config, auth, and {mem_count} memory file(s) (trust_project={next_trust})"
         ))
+    }
+
+    fn apply_reloaded_disk_state(
+        &mut self,
+        glob: Option<FileConfig>,
+        next_proj: Option<FileConfig>,
+        auth: AuthStore,
+        issues: Vec<StartupIssue>,
+    ) {
+        self.global_cfg = glob;
+        self.project_cfg = next_proj;
+        self.auth_store = auth;
+        self.startup_issues = issues;
+        self.global_discovery_generation = self.global_discovery_generation.wrapping_add(1);
+        self.prune_stale_discoveries();
+        self.refresh_completion_snapshot();
+    }
+
+    /// 返回指定提供商当前的防陈旧发现世代号 `(全局世代, 提供商世代)`。
+    pub(crate) fn discovery_generation(&self, provider_id: &str) -> (u64, u64) {
+        let norm = normalize_provider_id(provider_id);
+        let p_gen = self.discovery_generations.get(&norm).copied().unwrap_or(0);
+        (self.global_discovery_generation, p_gen)
+    }
+
+    fn bump_discovery_generation(&mut self, provider_id: &str) {
+        let norm = normalize_provider_id(provider_id);
+        let entry = self.discovery_generations.entry(norm).or_insert(0);
+        *entry = entry.wrapping_add(1);
+    }
+
+    fn prune_stale_discoveries(&mut self) {
+        let stale: Vec<String> = self
+            .discoveries
+            .iter()
+            .filter(|(pid, probe)| {
+                let norm = normalize_provider_id(pid);
+                let saved = self.auth_store.get(&norm);
+                let is_active = normalize_provider_id(&self.cfg.catalog_entry.provider_id) == norm
+                    && (self.cfg.api_key.is_some()
+                        || matches!(self.cfg.api_key_source, ApiKeySource::KeylessLocalGateway));
+                let Some(cred) = saved else {
+                    return !is_active;
+                };
+                if let Some(first) = probe.discovered_models.first() {
+                    if let Some(saved_url) = cred.base_url()
+                        && first.base_url.as_deref().is_some_and(|u| {
+                            u.trim_end_matches('/') != saved_url.trim_end_matches('/')
+                        })
+                    {
+                        return true;
+                    }
+                    if let Some(saved_proto) = cred.protocol()
+                        && (cred.base_url().is_some()
+                            || !matches!(norm.as_str(), "anthropic" | "openai" | "deepseek"))
+                        && first.protocol != saved_proto
+                    {
+                        return true;
+                    }
+                }
+                false
+            })
+            .map(|(pid, _)| pid.clone())
+            .collect();
+        if !stale.is_empty() {
+            for pid in stale {
+                self.discoveries.remove(&pid);
+            }
+            self.reload_catalog_from_cache();
+        }
     }
 
     /// 仅保存已绑定网关的发现结果。模型列表更新时替换同一网关上次返回的条目。
@@ -1336,16 +1635,20 @@ impl SessionController {
         Ok(())
     }
 
-    /// 将任意持久化会话导出为工作区根目录下的 Markdown 文件并返回文件路径。
+    /// 将任意会话（含当前活跃 `--ephemeral` 会话）导出为工作区根目录下的 Markdown 文件并返回文件路径。
     pub async fn export_any_session(&self, sid: SessionId) -> Result<PathBuf, CliError> {
-        if self.cfg.ephemeral {
-            return Err(CliError::Config(
-                "cannot export in --ephemeral mode".to_owned(),
-            ));
-        }
-        let entries = JsonlSessionStore::new(&self.cfg.session_dir)
-            .load_entries(&sid)
-            .await?;
+        let entries = if sid == self.wired.session_id {
+            self.wired.handle.active_branch().await?
+        } else {
+            if self.cfg.ephemeral {
+                return Err(CliError::Config(
+                    "cannot export non-active sessions in --ephemeral mode".to_owned(),
+                ));
+            }
+            JsonlSessionStore::new(&self.cfg.session_dir)
+                .load_entries(&sid)
+                .await?
+        };
         let state = SessionState::from_entries(sid, entries)?;
         let branch = state.active_branch()?;
         let rendered = render_export_content(&state, &branch, false)?;
@@ -1360,13 +1663,14 @@ impl SessionController {
     }
 
     async fn run_safe_repairs_cli(&mut self) -> Result<String, CliError> {
-        let checks = collect_diagnostics(
-            &self.cfg,
-            &self.auth_path,
-            &self.global_config_path,
+        let checks = collect_diagnostics_async(
+            self.cfg.clone(),
+            self.auth_path.clone(),
+            self.global_config_path.clone(),
             self.registry.custom_command_count(),
-            &self.startup_issues,
-        );
+            self.startup_issues.clone(),
+        )
+        .await;
         let mut repaired = 0usize;
         for c in &checks {
             if c.safe_auto_fix
@@ -1554,25 +1858,102 @@ impl SessionController {
             .await;
     }
 
+    /// 返回已完成登录或凭据配置的可用模型列表（`<provider>/<model>`）。
+    pub fn ready_model_specs(&self) -> Vec<String> {
+        let mut specs: Vec<String> = crate::tui_ops::collect_model_options_with_auth(self)
+            .into_iter()
+            .filter(|m| m.auth_ready)
+            .map(|m| format!("{}/{}", m.provider_id, m.model_id))
+            .collect();
+        specs.sort();
+        specs.dedup();
+        specs
+    }
+
     fn refresh_completion_snapshot(&self) {
-        let model_ids = collect_model_ids(&self.catalog);
+        let (model_ids, qualified_model_ids) = collect_ready_model_ids(
+            &self.cfg,
+            &self.catalog,
+            &self.auth_store,
+            self.global_cfg.as_ref(),
+            self.project_cfg.as_ref(),
+        );
+        let provider_ids = crate::tui_ops::collect_provider_ids(self);
         let next =
-            CompletionSnapshot::build(&self.registry, model_ids, self.cfg.workspace_root.clone());
+            CompletionSnapshot::build(&self.registry, model_ids, self.cfg.workspace_root.clone())
+                .with_dynamic_metadata(provider_ids, qualified_model_ids);
         if let Ok(mut guard) = self.completion.write() {
             *guard = next;
         }
     }
 }
 
-fn collect_model_ids(catalog: &ModelCatalog) -> Vec<String> {
-    let mut ids: Vec<String> = catalog
-        .list_entries(None)
-        .into_iter()
-        .map(|e| e.model_id.clone())
-        .collect();
+fn model_needs_provider_qualification(
+    options: &[medal_tui::ModelOption],
+    opt: &medal_tui::ModelOption,
+) -> bool {
+    let dup = options
+        .iter()
+        .filter(|other| other.model_id == opt.model_id)
+        .count()
+        > 1;
+    if dup {
+        return true;
+    }
+    if !matches!(
+        opt.provider_id.as_str(),
+        "anthropic" | "openai" | "deepseek"
+    ) {
+        return true;
+    }
+    let lower = opt.model_id.to_ascii_lowercase();
+    let inferred = if lower.starts_with("claude-") {
+        "anthropic"
+    } else if lower.starts_with("gpt-")
+        || lower.starts_with("o1")
+        || lower.starts_with("o3")
+        || lower.starts_with("o4")
+        || lower.starts_with("chatgpt-")
+    {
+        "openai"
+    } else if lower.starts_with("deepseek-") {
+        "deepseek"
+    } else {
+        return false;
+    };
+    opt.provider_id != inferred
+}
+
+fn collect_ready_model_ids(
+    cfg: &ResolvedConfig,
+    catalog: &ModelCatalog,
+    auth_store: &AuthStore,
+    global_cfg: Option<&FileConfig>,
+    project_cfg: Option<&FileConfig>,
+) -> (Vec<String>, Vec<String>) {
+    let options = crate::tui_ops::collect_model_options_from_parts(
+        cfg,
+        catalog,
+        auth_store,
+        global_cfg,
+        project_cfg,
+    );
+    let mut ids = Vec::new();
+    let mut qualified = Vec::new();
+    for m in options.iter().filter(|m| m.auth_ready) {
+        let q = format!("{}/{}", m.provider_id, m.model_id);
+        qualified.push(q.clone());
+        if model_needs_provider_qualification(&options, m) {
+            ids.push(q);
+        } else {
+            ids.push(m.model_id.clone());
+        }
+    }
     ids.sort();
     ids.dedup();
-    ids
+    qualified.sort();
+    qualified.dedup();
+    (ids, qualified)
 }
 
 fn pick_default_model_for_provider(catalog: &ModelCatalog, provider_id: &str) -> Option<String> {
@@ -1585,6 +1966,51 @@ fn pick_default_model_for_provider(catalog: &ModelCatalog, provider_id: &str) ->
             .into_iter()
             .next()
             .map(|e| e.model_id.clone()),
+    }
+}
+
+fn build_provider_for_interactive_with_shared(
+    cfg: &ResolvedConfig,
+    shared_client: Option<reqwest::Client>,
+) -> Result<(Arc<dyn medal_core::ModelProvider>, bool), CliError> {
+    match build_provider_with_shared_client(cfg, shared_client) {
+        Ok(provider) => Ok((provider, true)),
+        Err(CliError::Core(CoreError::Config { message }))
+            if cfg.api_key.is_none()
+                || message.contains("requires an API key")
+                || message.contains("requires an OpenAI API key")
+                || message.contains("requires an explicit base_url") =>
+        {
+            Ok((
+                Arc::new(UnconfiguredProvider::new(
+                    &cfg.catalog_entry.provider_id,
+                    &cfg.model_id,
+                    cfg.catalog_entry.capabilities.clone(),
+                    message,
+                )),
+                false,
+            ))
+        }
+        Err(other) => Err(other),
+    }
+}
+
+fn unique_rule_id(base: &str, existing: &[PolicyRule]) -> String {
+    let base_clean = if base.trim().is_empty() {
+        "user-rule"
+    } else {
+        base.trim()
+    };
+    if !existing.iter().any(|r| r.id == base_clean) {
+        return base_clean.to_owned();
+    }
+    let mut seq = 2usize;
+    loop {
+        let candidate = format!("{base_clean}-{seq}");
+        if !existing.iter().any(|r| r.id == candidate) {
+            return candidate;
+        }
+        seq = seq.saturating_add(1);
     }
 }
 

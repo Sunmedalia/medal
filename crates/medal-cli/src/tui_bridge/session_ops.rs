@@ -11,7 +11,7 @@ use medal_tui::{
     hydrate_from_entries,
 };
 
-use crate::commands::builtin::current_git_branch;
+use crate::commands::builtin::current_git_branch_async;
 use crate::controller::SessionController;
 use crate::doctor::StartupIssue;
 use crate::error::CliError;
@@ -247,7 +247,7 @@ pub(super) async fn sync_transcript_from_branch(ctx: &mut BridgeCtx) -> Result<(
 pub(crate) async fn sync_after_session_reset(ctx: &mut BridgeCtx) -> Result<(), CliError> {
     let width = current_terminal_width(&ctx.terminal);
     let snap = ctx.ctrl.wired.handle.snapshot().await?;
-    let info = build_session_info(&ctx.ctrl, &snap);
+    let info = build_session_info(&ctx.ctrl, &snap).await;
     let banner = BannerInfo {
         version: env!("CARGO_PKG_VERSION").to_owned(),
         model_id: info.model_id.clone(),
@@ -280,14 +280,17 @@ pub(crate) async fn sync_after_session_reset(ctx: &mut BridgeCtx) -> Result<(), 
         ctx.state
             .apply_tui_event(TuiEvent::TodosUpdated(snap.todos), width);
     }
+    let _ = super::sync_background_jobs_status(ctx).await;
     Ok(())
 }
 
 pub(super) fn sync_ctrl_from_agent_event(ctrl: &mut SessionController, event: &AgentEvent) {
     if let AgentEvent::ContextCompacted { checkpoint_id, .. } = event {
         ctrl.wired.head_entry_id = Some(*checkpoint_id);
+        ctrl.wired.clear_file_tracker();
     } else if let AgentEvent::SessionForked { new_head_id, .. } = event {
         ctrl.wired.head_entry_id = Some(*new_head_id);
+        ctrl.wired.clear_file_tracker();
     } else if let AgentEvent::PolicyModeChanged { current, .. } = event {
         ctrl.policy_mode = *current;
         ctrl.cfg.policy_mode = *current;
@@ -306,11 +309,10 @@ pub(crate) fn flush_sink_to_state(
     width: u16,
 ) -> Vec<TuiAction> {
     let (tui_evts, agent_evts) = sink.drain();
-    let mut actions = Vec::new();
-    for ae in agent_evts {
-        sync_ctrl_from_agent_event(ctrl, &ae);
-        actions.extend(state.apply_agent_event(ae, width));
+    for ae in &agent_evts {
+        sync_ctrl_from_agent_event(ctrl, ae);
     }
+    let actions = state.apply_agent_batch(agent_evts, width);
     for te in tui_evts {
         state.apply_tui_event(te, width);
     }
@@ -344,13 +346,14 @@ pub(super) fn build_tui_config(ctrl: &SessionController) -> TuiConfig {
     }
 }
 
-pub(crate) fn build_session_info(
+pub(crate) async fn build_session_info(
     ctrl: &SessionController,
     snap: &SessionSnapshot,
 ) -> TuiSessionInfo {
     let pricing = ctrl.cfg.catalog_entry.pricing;
     let estimated_cost_usd = pricing.map(|p| p.estimate_cost_usd(snap.cumulative_usage));
     let api_key_status = format_api_key_status(&ctrl.cfg);
+    let git_branch = current_git_branch_async(ctrl.cfg.workspace_root.clone()).await;
     TuiSessionInfo {
         session_id: snap.session_id,
         model_id: snap.model.clone(),
@@ -367,7 +370,7 @@ pub(crate) fn build_session_info(
         cumulative_usage: snap.cumulative_usage,
         estimated_cost_usd,
         pricing,
-        git_branch: current_git_branch(&ctrl.cfg.workspace_root),
+        git_branch,
     }
 }
 

@@ -11,17 +11,34 @@ use crate::transcript::{TranscriptEntry, format_tool_header, render_entry_compac
 
 use super::events::TuiAction;
 use super::turn::{ActiveToolState, StreamingToolCallState, TurnRuntimeState};
-use super::{MAX_TOOL_PROGRESS_LINES, ScreenMode, TuiState};
+use super::{MAX_TOOL_PROGRESS_LINES, TuiState};
 
 impl TuiState {
+    /// 批量消费一组 [`AgentEvent`] 并在批末单次刷新流式 Markdown（避免逐 delta 高频重扫）。
+    pub fn apply_agent_batch(
+        &mut self,
+        events: impl IntoIterator<Item = AgentEvent>,
+        width: u16,
+    ) -> Vec<TuiAction> {
+        let mut actions = Vec::new();
+        for event in events {
+            actions.extend(self.apply_agent_event(event, width));
+        }
+        if let Some(flush_w) = self.pending_md_flush_width.take() {
+            self.flush_streaming_markdown_scrollback(flush_w);
+        }
+        actions
+    }
+
     /// 消费来自运行时的 [`AgentEvent`]，推进流式展示并按需产出后续 [`TuiAction`]。
     pub fn apply_agent_event(&mut self, event: AgentEvent, width: u16) -> Vec<TuiAction> {
         let mut actions = Vec::new();
         match event {
             AgentEvent::TurnStarted { turn_id } => {
                 self.turn_pending = false;
+                self.pending_md_flush_width = None;
+                self.fullscreen.live_tools_expanded = false;
                 self.fullscreen.invalidate_streaming_cache();
-                self.viewer.invalidate_streaming_cache();
                 self.turn = TurnRuntimeState {
                     turn_id: Some(turn_id),
                     started_tick: self.tick_count,
@@ -42,12 +59,8 @@ impl TuiState {
                 self.turn.text_bytes = self.turn.text_bytes.saturating_add(delta.len());
                 self.turn.markdown.push_delta(&delta);
                 if self.emits_inline_scrollback() {
-                    let opts = self.md_opts();
-                    let committed =
-                        self.turn
-                            .markdown
-                            .take_committed_lines_with_opts(width, &self.theme, opts);
-                    self.pending_scrollback.extend(committed);
+                    // 延迟到批末或取帧（take_pending_scrollback）时单次刷新，避免每帧最多 128 次重复扫描
+                    self.pending_md_flush_width = Some(width);
                 }
             }
             AgentEvent::ModelToolCallDelta {
@@ -83,20 +96,13 @@ impl TuiState {
                 capability,
                 reason,
             } => self.on_approval_requested(
-                turn_id,
-                call_id,
-                tool_name,
-                input,
-                capability,
-                reason,
-                width,
-                &mut actions,
+                turn_id, call_id, tool_name, input, capability, reason, width,
             ),
             AgentEvent::UserQuestionRequested {
                 turn_id,
                 call_id,
                 request,
-            } => self.on_user_question_requested(turn_id, call_id, request, &mut actions),
+            } => self.on_user_question_requested(turn_id, call_id, request, width),
             AgentEvent::TodoListUpdated { items } => {
                 self.todos = items;
             }
@@ -209,7 +215,6 @@ impl TuiState {
         capability: medal_protocol::CapabilityKind,
         reason: String,
         width: u16,
-        actions: &mut Vec<TuiAction>,
     ) {
         self.flush_pending_thinking(width);
         self.flush_pending_markdown(width);
@@ -233,22 +238,13 @@ impl TuiState {
                 app.hotkeys_armed_after_tick = self.tick_count.saturating_add(4);
             }
             app.push(req);
-            self.overlay = Some(ActiveOverlay::Approval(app));
+            self.open_overlay(ActiveOverlay::Approval(app));
             if interrupted_overlay {
                 self.push_notice(
                     "approval requested (interrupted active overlay; press Esc/n or wait briefly to confirm)",
                     false,
                     width,
                 );
-            }
-        }
-        if self.is_fullscreen_transcript() {
-            let target = self.return_screen_mode;
-            self.screen_mode = target;
-            if target == ScreenMode::Inline {
-                actions.push(TuiAction::LeaveAltScreen);
-            } else if self.viewer.mouse_capture != self.mouse_scroll_enabled {
-                actions.push(TuiAction::SetMouseCapture(self.mouse_scroll_enabled));
             }
         }
     }
@@ -258,8 +254,12 @@ impl TuiState {
         turn_id: TurnId,
         call_id: ToolCallId,
         request: UserQuestionRequest,
-        actions: &mut Vec<TuiAction>,
+        width: u16,
     ) {
+        self.flush_pending_thinking(width);
+        self.flush_pending_markdown(width);
+        let cid = call_id.to_string();
+        self.turn.streaming_tool_calls.retain(|c| c.call_id != cid);
         let pending = PendingUserQuestion {
             turn_id,
             call_id,
@@ -270,16 +270,7 @@ impl TuiState {
         } else {
             let mut q = UserQuestionOverlayState::default();
             q.push(pending);
-            self.overlay = Some(ActiveOverlay::UserQuestion(q));
-        }
-        if self.is_fullscreen_transcript() {
-            let target = self.return_screen_mode;
-            self.screen_mode = target;
-            if target == ScreenMode::Inline {
-                actions.push(TuiAction::LeaveAltScreen);
-            } else if self.viewer.mouse_capture != self.mouse_scroll_enabled {
-                actions.push(TuiAction::SetMouseCapture(self.mouse_scroll_enabled));
-            }
+            self.open_overlay(ActiveOverlay::UserQuestion(q));
         }
     }
 
@@ -446,12 +437,17 @@ impl TuiState {
             } => {
                 self.compacting = false;
                 if !recoverable {
+                    self.flush_pending_thinking(width);
+                    self.flush_pending_markdown(width);
                     self.turn_pending = false;
                     self.turn.turn_id = None;
                     self.turn.streaming_tool_calls.clear();
                     self.turn.active_tools.clear();
                     self.follow_up_queue.clear();
-                    if matches!(self.overlay, Some(ActiveOverlay::Approval(_))) {
+                    if matches!(
+                        self.overlay,
+                        Some(ActiveOverlay::Approval(_) | ActiveOverlay::UserQuestion(_))
+                    ) {
                         self.overlay = None;
                     }
                 }
@@ -465,6 +461,7 @@ impl TuiState {
         if self.turn.thinking_buf.is_empty() {
             return;
         }
+        self.fullscreen.clear_selection();
         let text = std::mem::take(&mut self.turn.thinking_buf);
         let started_ms = self
             .turn
@@ -479,34 +476,41 @@ impl TuiState {
             duration_ms,
             line_count,
         };
-        let opts = self.md_opts();
-        let rendered = render_entry_compact_with_opts(
-            &entry,
-            width,
-            &self.theme,
-            self.show_live_thinking,
-            opts,
-        );
-        self.transcript.push(entry);
         if self.emits_inline_scrollback() {
+            let opts = self.md_opts();
+            let rendered = render_entry_compact_with_opts(
+                &entry,
+                width,
+                &self.theme,
+                self.show_live_thinking,
+                opts,
+            );
             self.pending_scrollback.extend(rendered);
         }
+        self.transcript.push(entry);
     }
 
     fn flush_pending_markdown(&mut self, width: u16) {
+        self.pending_md_flush_width = None;
         self.fullscreen.invalidate_streaming_cache();
-        self.viewer.invalidate_streaming_cache();
-        let opts = self.md_opts();
-        let (full, tail) = self
-            .turn
-            .markdown
-            .finish_with_opts(width, &self.theme, opts);
-        if !full.is_empty() {
-            self.transcript
-                .push(TranscriptEntry::AssistantMarkdown { markdown: full });
-            if self.emits_inline_scrollback() {
+        if self.emits_inline_scrollback() {
+            let opts = self.md_opts();
+            let (full, tail) = self
+                .turn
+                .markdown
+                .finish_with_opts(width, &self.theme, opts);
+            if !full.is_empty() {
+                self.transcript
+                    .push(TranscriptEntry::AssistantMarkdown { markdown: full });
                 self.pending_scrollback.extend(tail);
                 self.pending_scrollback.push(ratatui::text::Line::default());
+            }
+        } else {
+            // Fullscreen 模式跳过冗余 Inline Markdown 渲染，直接无开销落盘原文
+            let full = self.turn.markdown.take_raw_and_clear();
+            if !full.is_empty() {
+                self.transcript
+                    .push(TranscriptEntry::AssistantMarkdown { markdown: full });
             }
         }
     }
@@ -522,17 +526,20 @@ impl TuiState {
     }
 
     pub(super) fn push_transcript_and_scrollback(&mut self, entry: TranscriptEntry, width: u16) {
-        let opts = self.md_opts();
-        let lines = render_entry_compact_with_opts(
-            &entry,
-            width,
-            &self.theme,
-            self.show_live_thinking,
-            opts,
-        );
-        self.transcript.push(entry);
+        if let Some(w) = self.pending_md_flush_width.take() {
+            self.flush_streaming_markdown_scrollback(w);
+        }
         if self.emits_inline_scrollback() {
+            let opts = self.md_opts();
+            let lines = render_entry_compact_with_opts(
+                &entry,
+                width,
+                &self.theme,
+                self.show_live_thinking,
+                opts,
+            );
             self.pending_scrollback.extend(lines);
         }
+        self.transcript.push(entry);
     }
 }

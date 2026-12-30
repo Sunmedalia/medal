@@ -2,9 +2,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use medal_protocol::{
-    ContentBlock, EntryId, EntryPayload, ErrorCode, PolicyMode, SessionEntry, TokenUsage,
-};
+use medal_protocol::{EntryId, EntryPayload, ErrorCode, PolicyMode, SessionEntry, TokenUsage};
 
 use crate::context::{ProjectionConfig, find_active_prune_watermark};
 use crate::error::{CoreError, ProviderError, StateError};
@@ -13,6 +11,7 @@ use crate::state::SessionState;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CompactionMode {
     ProactiveKeepTail(EntryId),
+    OverflowPreserveTail(EntryId),
     Full,
 }
 
@@ -35,8 +34,8 @@ pub(super) fn effective_projection_for_mode(
         return base.clone();
     }
     let mut cfg = base.clone();
-    let suffix = match cfg
-        .system_prompt_suffix
+    let reminder = match cfg
+        .trailing_user_reminder
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -45,7 +44,7 @@ pub(super) fn effective_projection_for_mode(
         Some(existing) => format!("{existing}\n\n{PLAN_MODE_SYSTEM_GUIDANCE}"),
         None => PLAN_MODE_SYSTEM_GUIDANCE.to_owned(),
     };
-    cfg.system_prompt_suffix = Some(suffix);
+    cfg.trailing_user_reminder = Some(reminder);
     cfg
 }
 
@@ -77,20 +76,13 @@ pub(super) fn find_safe_proactive_cut(
     turn_start: EntryId,
 ) -> Option<usize> {
     // 1. 若 turn_start 仍在活跃尾部中，优先跨轮切割；
-    //    若 turn_start 已被同轮先前的主动检查点覆盖，则整个 active_tail 均属于本轮，从 0 开始做步边界切割。
+    //    即使前一轮因中断遗留了无 ToolResults 的孤儿 ToolUse，turn_start 本身已是新的 UserMessage，
+    //    在 cut 处切割可安全将旧轮连同孤儿 ToolUse 一并压入摘要，避免主动压缩永久卡死。
     let intra_turn_start = if let Some(cut) = active_tail.iter().position(|e| e.id == turn_start) {
-        if let Some(previous) = active_tail[..cut]
+        if active_tail[..cut]
             .iter()
-            .rev()
-            .find(|e| is_conversational(&e.payload))
+            .any(|e| is_conversational(&e.payload))
         {
-            if let EntryPayload::AssistantMessage { content, .. } = &previous.payload
-                && content
-                    .iter()
-                    .any(|b| matches!(b, ContentBlock::ToolUse { .. }))
-            {
-                return None;
-            }
             return Some(cut);
         }
         cut
@@ -113,6 +105,43 @@ pub(super) fn find_safe_proactive_cut(
     }
 
     None
+}
+
+pub(super) fn find_safe_overflow_cut(active_tail: &[&SessionEntry], turn_start: EntryId) -> usize {
+    // 1. 存在跨轮历史时，保留触发溢出的整个当前轮（从 turn_start 起）
+    if let Some(cut) = active_tail.iter().position(|e| e.id == turn_start)
+        && active_tail[..cut]
+            .iter()
+            .any(|e| is_conversational(&e.payload))
+    {
+        return cut;
+    }
+
+    // 2. 单轮多步工具调用溢出时，至少保留最新一批触发溢出的 Assistant(ToolUse) + ToolResults
+    let tool_result_positions: Vec<usize> = active_tail
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, e)| matches!(e.payload, EntryPayload::ToolResults { .. }).then_some(idx))
+        .collect();
+    if tool_result_positions.len() >= 2 {
+        let cutoff_idx = tool_result_positions[tool_result_positions.len() - 2];
+        return cutoff_idx + 1;
+    }
+
+    // 3. 若尾部存在最新追加的 Steer / UserMessage，保留该触发消息
+    if let Some(last_user_idx) = active_tail
+        .iter()
+        .rposition(|e| matches!(e.payload, EntryPayload::UserMessage { .. }))
+        && last_user_idx > 0
+        && active_tail[..last_user_idx]
+            .iter()
+            .any(|e| is_conversational(&e.payload))
+    {
+        return last_user_idx;
+    }
+
+    // 4. 仅剩单条超大消息时才回退全量压缩，保证应急恢复仍可推进
+    active_tail.len()
 }
 
 pub(super) fn plan_compaction(
@@ -166,6 +195,9 @@ pub(super) fn plan_compaction(
 
     let prefix_len = match mode {
         CompactionMode::Full => active_tail.len(),
+        CompactionMode::OverflowPreserveTail(turn_start) => {
+            find_safe_overflow_cut(&active_tail, turn_start)
+        }
         CompactionMode::ProactiveKeepTail(turn_start) => {
             let Some(cut) = find_safe_proactive_cut(&active_tail, turn_start) else {
                 return Ok(None);

@@ -7,10 +7,10 @@ use crate::theme::ThemePalette;
 use crate::wrap::{display_width, wrap_line};
 
 pub(super) struct TableBuilder {
-    pub(super) alignments: Vec<Alignment>,
-    pub(super) rows: Vec<Vec<Vec<Span<'static>>>>,
-    pub(super) current_row: Vec<Vec<Span<'static>>>,
-    pub(super) current_cell: Vec<Span<'static>>,
+    alignments: Vec<Alignment>,
+    rows: Vec<Vec<Vec<Span<'static>>>>,
+    current_row: Vec<Vec<Span<'static>>>,
+    current_cell: Vec<Span<'static>>,
 }
 
 impl TableBuilder {

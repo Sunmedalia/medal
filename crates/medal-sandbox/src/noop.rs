@@ -10,17 +10,19 @@ use medal_core::{
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
-use crate::env::{SandboxEnvPolicy, apply_env_policy};
+use crate::env::{SandboxEnvPolicy, apply_env_policy_for_network};
 use crate::path_guard::WorkspacePathGuard;
 use crate::process::{
-    run_command, run_command_streaming, run_command_with_io, wrap_command_in_pty,
+    ResourceLimits, run_command, run_command_streaming, run_command_with_io, wrap_command_in_pty,
 };
 
-/// 保留 [`WorkspacePathGuard`] 路径防逃逸检查与子进程超时的轻量级沙箱（不调用 OS 级隔离）。
+/// 保留 [`WorkspacePathGuard`] 路径防逃逸检查（含目录 FD 防 TOCTOU）与子进程超时的轻量级沙箱（不调用 OS 级隔离）。
 #[derive(Debug, Clone)]
 pub struct NoopSandbox {
     guard: WorkspacePathGuard,
     env_policy: SandboxEnvPolicy,
+    resource_limits: ResourceLimits,
+    read_only_workspace: bool,
 }
 
 impl NoopSandbox {
@@ -29,6 +31,8 @@ impl NoopSandbox {
         Ok(Self {
             guard: WorkspacePathGuard::new(workspace_root)?,
             env_policy: SandboxEnvPolicy::default(),
+            resource_limits: ResourceLimits::default(),
+            read_only_workspace: false,
         })
     }
 
@@ -40,6 +44,8 @@ impl NoopSandbox {
         Ok(Self {
             guard: WorkspacePathGuard::new(workspace_root)?.with_read_only_roots(roots),
             env_policy: SandboxEnvPolicy::default(),
+            resource_limits: ResourceLimits::default(),
+            read_only_workspace: false,
         })
     }
 
@@ -49,12 +55,53 @@ impl NoopSandbox {
         self.env_policy = env_policy;
         self
     }
+
+    /// 配置子进程资源限额（Unix 上通过零 `unsafe` 的 POSIX `ulimit` 包装施加）。
+    #[must_use]
+    pub const fn with_resource_limits(mut self, resource_limits: ResourceLimits) -> Self {
+        self.resource_limits = resource_limits;
+        self
+    }
+
+    /// 将工作区标记为只读模式（拒绝写路径校验与 `write_file_atomic`）。
+    #[must_use]
+    pub const fn with_read_only_workspace(mut self, read_only: bool) -> Self {
+        self.read_only_workspace = read_only;
+        self
+    }
+
+    fn build_command(&self, spec: &CommandSpec) -> Result<Command, SandboxError> {
+        let safe_cwd = self.guard.validate(&spec.cwd, PathAccess::Read)?;
+        let (program, args) = self.resource_limits.wrap_command(&spec.program, &spec.args);
+        let mut cmd = Command::new(&program);
+        cmd.args(&args).current_dir(safe_cwd);
+        apply_env_policy_for_network(&mut cmd, &self.env_policy, &spec.env, spec.allow_network);
+        Ok(cmd)
+    }
 }
 
 #[async_trait]
 impl ExecutionSandbox for NoopSandbox {
     fn validate_path(&self, path: &Path, access: PathAccess) -> Result<PathBuf, SandboxError> {
+        if self.read_only_workspace && access == PathAccess::Write {
+            return Err(SandboxError::ExecutionFailed {
+                message: "sandbox is configured in read-only workspace mode".to_owned(),
+            });
+        }
         self.guard.validate(path, access)
+    }
+
+    fn open_file_read(&self, path: &Path) -> Result<(PathBuf, std::fs::File), SandboxError> {
+        self.guard.open_file_read(path)
+    }
+
+    fn write_file_atomic(&self, path: &Path, data: &[u8]) -> Result<PathBuf, SandboxError> {
+        if self.read_only_workspace {
+            return Err(SandboxError::ExecutionFailed {
+                message: "sandbox is configured in read-only workspace mode".to_owned(),
+            });
+        }
+        self.guard.write_file_atomic(path, data)
     }
 
     async fn exec(
@@ -62,10 +109,7 @@ impl ExecutionSandbox for NoopSandbox {
         spec: CommandSpec,
         cancel: CancellationToken,
     ) -> Result<CommandOutput, SandboxError> {
-        let safe_cwd = self.guard.validate(&spec.cwd, PathAccess::Read)?;
-        let mut cmd = Command::new(&spec.program);
-        cmd.args(&spec.args).current_dir(safe_cwd);
-        apply_env_policy(&mut cmd, &self.env_policy, &spec.env);
+        let cmd = self.build_command(&spec)?;
         run_command(cmd, spec.timeout, cancel).await
     }
 
@@ -75,34 +119,24 @@ impl ExecutionSandbox for NoopSandbox {
         cancel: CancellationToken,
         on_chunk: Arc<dyn Fn(bool, &str) + Send + Sync>,
     ) -> Result<CommandOutput, SandboxError> {
-        let safe_cwd = self.guard.validate(&spec.cwd, PathAccess::Read)?;
-        let mut cmd = Command::new(&spec.program);
-        cmd.args(&spec.args).current_dir(safe_cwd);
-        apply_env_policy(&mut cmd, &self.env_policy, &spec.env);
+        let cmd = self.build_command(&spec)?;
         run_command_streaming(cmd, spec.timeout, cancel, Some(on_chunk)).await
     }
 
     async fn exec_with_io(
         &self,
-        spec: CommandSpec,
+        mut spec: CommandSpec,
         io: ProcessIoOptions,
         cancel: CancellationToken,
         on_chunk: Option<Arc<dyn Fn(bool, &str) + Send + Sync>>,
     ) -> Result<CommandOutput, SandboxError> {
-        let safe_cwd = self.guard.validate(&spec.cwd, PathAccess::Read)?;
-        let mut cmd = if io.use_pty
+        if io.use_pty
             && let Some((pty_prog, pty_args)) = wrap_command_in_pty(&spec.program, &spec.args)
         {
-            let mut c = Command::new(pty_prog);
-            c.args(pty_args);
-            c
-        } else {
-            let mut c = Command::new(&spec.program);
-            c.args(&spec.args);
-            c
-        };
-        cmd.current_dir(safe_cwd);
-        apply_env_policy(&mut cmd, &self.env_policy, &spec.env);
+            spec.program = pty_prog;
+            spec.args = pty_args;
+        }
+        let cmd = self.build_command(&spec)?;
         run_command_with_io(cmd, io, spec.timeout, cancel, on_chunk).await
     }
 }
@@ -110,9 +144,12 @@ impl ExecutionSandbox for NoopSandbox {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::io::Read as _;
     use std::time::Duration;
 
     use tempfile::tempdir;
+
+    use crate::env::apply_env_policy;
 
     use super::*;
 
@@ -179,6 +216,27 @@ mod tests {
             )
             .await;
         assert!(matches!(cancelled, Err(SandboxError::Cancelled)));
+    }
+
+    #[test]
+    fn noop_delegates_fd_read_write_and_respects_read_only_workspace() {
+        let dir = tempdir().unwrap();
+        let sb = NoopSandbox::new(dir.path()).unwrap();
+        sb.write_file_atomic(Path::new("a.txt"), b"hello").unwrap();
+        let (_, mut f) = sb.open_file_read(Path::new("a.txt")).unwrap();
+        let mut s = String::new();
+        f.read_to_string(&mut s).unwrap();
+        assert_eq!(s, "hello");
+
+        let ro = NoopSandbox::new(dir.path())
+            .unwrap()
+            .with_read_only_workspace(true);
+        assert!(ro.open_file_read(Path::new("a.txt")).is_ok());
+        assert!(ro.write_file_atomic(Path::new("b.txt"), b"no").is_err());
+        assert!(
+            ro.validate_path(Path::new("b.txt"), PathAccess::Write)
+                .is_err()
+        );
     }
 
     #[tokio::test]

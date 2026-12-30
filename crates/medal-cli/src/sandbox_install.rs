@@ -16,6 +16,9 @@ pub const DEFAULT_RELEASE_REPO: &str = "Sunmedalia/medal";
 /// Linux `x86_64` 托管静态 Bubblewrap 目标三元组。
 pub const LINUX_X64_BWRAP_TARGET: &str = "x86_64-unknown-linux-musl";
 
+/// Linux `aarch64` (ARM64) 托管静态 Bubblewrap 目标三元组。
+pub const LINUX_ARM64_BWRAP_TARGET: &str = "aarch64-unknown-linux-musl";
+
 const MAX_CHECKSUM_BYTES: usize = 1024 * 1024;
 const MAX_BWRAP_BINARY_BYTES: usize = 16 * 1024 * 1024;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
@@ -48,10 +51,11 @@ pub struct SandboxInstallOutcome {
     pub reused_existing: bool,
 }
 
-/// 根据 Release 标签与 CPU 架构构造托管 `medal-bwrap` 资产文件名。
+/// 根据 Release 标签与 CPU 架构构造托管 `medal-bwrap` 资产文件名（支持 Linux `x86_64` 与 `aarch64`）。
 pub fn bwrap_asset_name(tag: &str, arch: &str) -> Option<String> {
     match arch {
         "x86_64" | "amd64" => Some(format!("medal-bwrap-{tag}-{LINUX_X64_BWRAP_TARGET}")),
+        "aarch64" | "arm64" => Some(format!("medal-bwrap-{tag}-{LINUX_ARM64_BWRAP_TARGET}")),
         _ => None,
     }
 }
@@ -337,11 +341,7 @@ pub async fn install_hosted_bwrap(
         });
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(DOWNLOAD_TIMEOUT)
-        .user_agent(concat!("medal/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|err| CliError::Config(format!("failed to initialize HTTP client: {err}")))?;
+    let client = build_release_http_client()?;
 
     let tag = if requested_version == "latest" {
         let latest_url = format!("https://github.com/{repo}/releases/latest");
@@ -368,7 +368,15 @@ pub async fn install_hosted_bwrap(
     .await
 }
 
-async fn resolve_latest_release_tag(
+pub(crate) fn build_release_http_client() -> Result<reqwest::Client, CliError> {
+    reqwest::Client::builder()
+        .timeout(DOWNLOAD_TIMEOUT)
+        .user_agent(concat!("medal/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|err| CliError::Config(format!("failed to initialize HTTP client: {err}")))
+}
+
+pub(crate) async fn resolve_latest_release_tag(
     client: &reqwest::Client,
     latest_url: &str,
 ) -> Result<String, CliError> {
@@ -393,6 +401,37 @@ async fn resolve_latest_release_tag(
             ))
         })?;
     normalize_release_tag(resolved_segment)
+}
+
+pub(crate) async fn download_verified_release_asset(
+    client: &reqwest::Client,
+    base_url: &str,
+    tag: &str,
+    asset_name: &str,
+    max_bytes: usize,
+    missing_hint: &str,
+) -> Result<(Vec<u8>, String), CliError> {
+    let base = base_url.trim_end_matches('/');
+    let checksum_url = format!("{base}/SHA256SUMS.txt");
+    let checksum_bytes = download_bounded_bytes(client, &checksum_url, MAX_CHECKSUM_BYTES).await?;
+    let checksum_text = String::from_utf8(checksum_bytes)
+        .map_err(|err| CliError::Parse(format!("SHA256SUMS.txt is not valid UTF-8: {err}")))?;
+
+    let expected_sha256 = parse_sha256_entry(&checksum_text, asset_name).ok_or_else(|| {
+        CliError::Config(format!(
+            "release '{tag}' does not include prebuilt '{asset_name}' in SHA256SUMS.txt; {missing_hint}"
+        ))
+    })?;
+
+    let bin_url = format!("{base}/{asset_name}");
+    let bin_bytes = download_bounded_bytes(client, &bin_url, max_bytes).await?;
+    let actual_sha256 = sha256_hex(&bin_bytes);
+    if actual_sha256 != expected_sha256 {
+        return Err(CliError::Config(format!(
+            "SHA-256 mismatch for '{asset_name}': expected {expected_sha256}, got {actual_sha256}"
+        )));
+    }
+    Ok((bin_bytes, actual_sha256))
 }
 
 async fn download_and_install_bwrap_from_base_url(
@@ -425,26 +464,15 @@ async fn download_and_install_bwrap_from_base_url(
         });
     }
 
-    let base = base_url.trim_end_matches('/');
-    let checksum_url = format!("{base}/SHA256SUMS.txt");
-    let checksum_bytes = download_bounded_bytes(client, &checksum_url, MAX_CHECKSUM_BYTES).await?;
-    let checksum_text = String::from_utf8(checksum_bytes)
-        .map_err(|err| CliError::Parse(format!("SHA256SUMS.txt is not valid UTF-8: {err}")))?;
-
-    let expected_sha256 = parse_sha256_entry(&checksum_text, asset_name).ok_or_else(|| {
-        CliError::Config(format!(
-            "release '{tag}' does not include prebuilt '{asset_name}' in SHA256SUMS.txt; try a newer --version, install system bubblewrap (bwrap), or build from source via scripts/build-bwrap.sh"
-        ))
-    })?;
-
-    let bin_url = format!("{base}/{asset_name}");
-    let bin_bytes = download_bounded_bytes(client, &bin_url, MAX_BWRAP_BINARY_BYTES).await?;
-    let actual_sha256 = sha256_hex(&bin_bytes);
-    if actual_sha256 != expected_sha256 {
-        return Err(CliError::Config(format!(
-            "SHA-256 mismatch for '{asset_name}': expected {expected_sha256}, got {actual_sha256}"
-        )));
-    }
+    let (bin_bytes, actual_sha256) = download_verified_release_asset(
+        client,
+        base_url,
+        tag,
+        asset_name,
+        MAX_BWRAP_BINARY_BYTES,
+        "try a newer --version, install system bubblewrap (bwrap), or build from source via scripts/build-bwrap.sh",
+    )
+    .await?;
 
     std::fs::create_dir_all(install_dir)?;
     let mut tmp = NamedTempFile::new_in(install_dir)?;
@@ -468,7 +496,7 @@ async fn download_and_install_bwrap_from_base_url(
     })
 }
 
-async fn download_bounded_bytes(
+pub(crate) async fn download_bounded_bytes(
     client: &reqwest::Client,
     url: &str,
     max_bytes: usize,
@@ -608,6 +636,20 @@ ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789 *medal-bwrap-v0
         assert_eq!(normalize_release_tag("v0.0.3").unwrap(), "v0.0.3");
         assert!(normalize_release_tag("../v0.0.3").is_err());
         assert!(normalize_release_tag("v0.0.3/bad").is_err());
+
+        assert_eq!(
+            bwrap_asset_name("v0.0.4", "x86_64").as_deref(),
+            Some("medal-bwrap-v0.0.4-x86_64-unknown-linux-musl")
+        );
+        assert_eq!(
+            bwrap_asset_name("v0.0.4", "aarch64").as_deref(),
+            Some("medal-bwrap-v0.0.4-aarch64-unknown-linux-musl")
+        );
+        assert_eq!(
+            bwrap_asset_name("v0.0.4", "arm64").as_deref(),
+            Some("medal-bwrap-v0.0.4-aarch64-unknown-linux-musl")
+        );
+        assert_eq!(bwrap_asset_name("v0.0.4", "riscv64"), None);
     }
 
     #[tokio::test]

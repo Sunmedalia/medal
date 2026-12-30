@@ -25,6 +25,7 @@ pub mod ollama;
 pub mod openai;
 pub mod openai_responses;
 pub mod preset;
+mod sse;
 pub mod unconfigured;
 pub mod vertex;
 
@@ -32,9 +33,9 @@ pub use anthropic::{AnthropicAuth, AnthropicConfig, AnthropicProvider};
 pub use azure::{AzureOpenAiConfig, AzureOpenAiProvider, DEFAULT_AZURE_API_VERSION};
 pub use bedrock::{BedrockConfig, BedrockProvider, SigV4Params, sign_sigv4_headers};
 pub use catalog::{
-    CatalogModelEntry, MODELS_DEV_API_URL, ModelCatalog, ModelPricing,
+    CatalogModelEntry, MODELS_DEV_API_URL, ModelCatalog, ModelPricing, ProviderBuildOptions,
     build_provider_from_catalog_entry, build_provider_from_catalog_entry_with_keyless,
-    fetch_models_dev_json,
+    build_provider_from_catalog_entry_with_options, fetch_models_dev_json,
 };
 pub use credentials::{
     AwsEnvCredential, CredentialProvider, ExpiringToken, GoogleAdcCredential,
@@ -42,7 +43,10 @@ pub use credentials::{
 };
 pub use gateway::{ProbeResult, discover_gateway_model, probe_provider_connection};
 pub use gemini::{DEFAULT_GEMINI_BASE_URL, GeminiConfig, GeminiProvider};
-pub use http::is_loopback_base_url;
+pub use http::{
+    DEFAULT_CONNECT_TIMEOUT, DEFAULT_SSE_IDLE_TIMEOUT, HttpClientConfig, build_shared_http_client,
+    is_local_or_lan_base_url, is_loopback_base_url,
+};
 pub use ollama::{
     DEFAULT_OLLAMA_BASE_URL, OllamaConfig, OllamaProvider, parse_ollama_show_capabilities,
     probe_ollama_model_capabilities,
@@ -52,6 +56,8 @@ pub use openai::{
     SystemRole, TemperaturePolicy,
 };
 pub use openai_responses::{OpenAiResponsesConfig, OpenAiResponsesProvider};
-pub use preset::{ModelPreset, WireProtocol, build_provider_from_preset};
+pub use preset::{
+    ModelPreset, WireProtocol, build_provider_from_preset, build_provider_from_preset_with_options,
+};
 pub use unconfigured::UnconfiguredProvider;
 pub use vertex::{VertexConfig, VertexProvider, VertexPublisher};
