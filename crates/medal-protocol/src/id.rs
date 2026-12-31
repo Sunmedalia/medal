@@ -84,6 +84,8 @@ macro_rules! define_uuid_id {
     };
 }
 
+define_uuid_id!(ApprovalId, "approval");
+
 define_uuid_id!(
     /// 单个 Agent 会话的全局唯一标识。
     SessionId,

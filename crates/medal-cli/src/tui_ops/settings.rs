@@ -26,6 +26,7 @@ pub(crate) fn build_settings_snapshot(
         ThinkingMode::Budget { .. } => "high".to_owned(),
     };
     SettingsSnapshot {
+        approver: ctrl.cfg.approval.label(),
         model_id: ctrl.cfg.model_id.clone(),
         effort,
         policy_mode: ctrl.policy_mode,

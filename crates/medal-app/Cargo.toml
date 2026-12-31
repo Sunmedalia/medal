@@ -19,8 +19,9 @@ tempfile.workspace = true
 tracing.workspace = true
 fd-lock.workspace = true
 
-[dev-dependencies]
 async-trait.workspace = true
+tokio.workspace = true
+futures.workspace = true
 
 [lints]
 workspace = true

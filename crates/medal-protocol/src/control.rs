@@ -341,6 +341,12 @@ pub enum AgentEvent {
         /// 新的会话标题。
         title: String,
     },
+    ApprovalReviewed {
+        turn_id: TurnId,
+        call_id: ToolCallId,
+        tool_name: String,
+        review: Box<crate::policy::ReviewAudit>,
+    },
     /// 当前会话的临时工具放行授权已清空。
     SessionApprovalsCleared {
         /// 本次清理的工具条目数量。

@@ -44,6 +44,10 @@ pub enum LiveSetting {
 pub(super) type Reply<T> = oneshot::Sender<Result<T, CoreError>>;
 
 pub(super) enum ActorMessage {
+    SetReviewer {
+        router: Option<crate::approval::ApprovalRouter>,
+        reply: Reply<()>,
+    },
     Fork {
         target: EntryId,
         reply: Reply<EntryId>,
@@ -110,6 +114,14 @@ impl fmt::Debug for SessionHandle {
 }
 
 impl SessionHandle {
+    /// Replace the reviewer between turns. Existing session grants are cleared.
+    pub async fn set_reviewer(
+        &self,
+        router: Option<crate::approval::ApprovalRouter>,
+    ) -> Result<(), CoreError> {
+        self.request(|reply| ActorMessage::SetReviewer { router, reply })
+            .await
+    }
     async fn request<T>(
         &self,
         build: impl FnOnce(Reply<T>) -> ActorMessage,

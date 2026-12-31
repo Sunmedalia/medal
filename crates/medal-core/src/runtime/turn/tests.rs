@@ -120,6 +120,8 @@ async fn execute_batches_bounded_short_circuits_synchronously_on_zero_duration()
             crate::ports::SessionWriteLock::noop(sid),
         ),
         pipeline: ToolPipeline {
+            user_intent: String::new(),
+            recent_tools: Vec::new(),
             session_id: sid,
             workspace_root: PathBuf::from("/tmp"),
             is_subagent: false,

@@ -421,6 +421,21 @@ impl BubblewrapSandbox {
 
 #[async_trait]
 impl ExecutionSandbox for BubblewrapSandbox {
+    fn review_permissions(&self) -> serde_json::Value {
+        let c = &self.config;
+        serde_json::json!({
+            "read_only_workspace": c.read_only_workspace,
+            "protected_paths": c.protected_read_only_subpaths,
+            "extra_writable_paths": c.extra_writable_paths,
+            "allow_read_paths": c.allow_read_paths,
+            "allow_unix_sockets": c.allow_unix_sockets,
+            "scrub_secrets": c.env_policy.scrub_secrets,
+            "pass_env": c.env_policy.pass_through,
+            "network": c.allow_network_override.unwrap_or(false),
+            "loopback": false,
+        })
+    }
+
     fn is_os_sandboxed(&self) -> bool {
         true
     }

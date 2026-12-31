@@ -516,3 +516,38 @@ impl SessionController {
         Ok(msg)
     }
 }
+
+impl SessionController {
+    pub(crate) async fn set_default_approver(
+        &mut self,
+        name: &str,
+        profile: Option<crate::reviewer::Reviewer>,
+    ) -> Result<(), CliError> {
+        let mut next = self.cfg.clone();
+        name.clone_into(&mut next.approval.provider);
+        if let Some(choice) = &profile {
+            next.approval.providers.insert(name.into(), choice.clone());
+        }
+        let router = crate::reviewer::build(&next, Some(&self.catalog), name)?;
+        if !next.ephemeral {
+            self.writable_global_config()?;
+        }
+        self.wired.handle.set_reviewer(router).await?;
+        self.cfg.approval = next.approval;
+        if next.ephemeral {
+            return Ok(());
+        }
+        let saved = crate::config::save_approver(self.settings_path(), name, profile.as_ref())
+            .map_err(|e| {
+                CliError::Config(format!(
+                    "Approver {name} active for this session, but saving failed: {e}"
+                ))
+            })?;
+        if self.cfg.explicit_config_path.is_some() {
+            self.project_cfg = Some(saved);
+        } else {
+            self.global_cfg = Some(saved);
+        }
+        Ok(())
+    }
+}

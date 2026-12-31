@@ -281,6 +281,7 @@ fn tui_reset_session_before_flush_preserves_resume_and_fallback_notices() {
 
     let sid = SessionId::new();
     let session_info = TuiSessionInfo {
+        approver: None,
         session_id: sid,
         model_id: "claude-sonnet-5-6".to_owned(),
         provider_id: "anthropic".to_owned(),
@@ -617,4 +618,58 @@ async fn fullscreen_slash_respects_ephemeral_and_invalid_config_errors() {
             .contains("fullscreen = true")
     );
     ctrl2.wired.shutdown().await;
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn selecting_pi_preserves_worker_and_other_approval_profiles() {
+    use crate::config::load_toml_file;
+    use crate::reviewer::Reviewer;
+    let root = tempdir().unwrap();
+    let path = root.path().join("config.toml");
+    std::fs::write(&path,"[approval]\ntimeout_secs = 25\n# keep my command\n[approval.providers.external]\ntype = 'command'\ncommand = '/usr/bin/false'\n").unwrap();
+    let args = [
+        "medal",
+        "--no-skills",
+        "--no-memory",
+        "--workspace",
+        root.path().to_str().unwrap(),
+    ];
+    let (mut ctrl, _state) =
+        build_fullscreen_test_session(&path, &args, load_toml_file(&path).unwrap()).await;
+    let original = ctrl.cfg.model_id.clone();
+    let profile = Reviewer::Pi {
+        provider: "example".into(),
+        model: "team/fast".into(),
+        command: Some("/usr/bin/false".into()),
+    };
+    ctrl.set_default_approver("tui-pi", Some(profile))
+        .await
+        .unwrap();
+    assert_eq!(ctrl.wired.handle.status().await.unwrap().model, original);
+    let saved = load_toml_file(&path).unwrap().unwrap().approval.unwrap();
+    assert_eq!(saved.provider, "tui-pi");
+    assert_eq!(saved.timeout_secs, 25);
+    assert!(
+        matches!(&saved.providers["tui-pi"],Reviewer::Pi{provider,model,..} if provider=="example"&&model=="team/fast")
+    );
+    assert!(saved.providers.contains_key("external"));
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("# keep my command")
+    );
+    ctrl.cfg.ephemeral = true;
+    ctrl.set_default_approver("human", None).await.unwrap();
+    assert_eq!(ctrl.cfg.approval.provider, "human");
+    assert_eq!(
+        load_toml_file(&path)
+            .unwrap()
+            .unwrap()
+            .approval
+            .unwrap()
+            .provider,
+        "tui-pi"
+    );
+    ctrl.wired.handle.shutdown().await.unwrap();
 }

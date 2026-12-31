@@ -1136,3 +1136,101 @@ async fn cross_process_cli_rename_and_delete_are_blocked_while_active_session_ru
     assert!(!sessions.path().join(format!("{sid}.jsonl")).exists());
     Ok(())
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn delegated_hook_approves_once_denies_and_persists_without_operator() -> TestResult {
+    use medal_protocol::policy::ReviewOutcome;
+    let ws = tempdir()?;
+    let sessions = tempdir()?;
+    let cli = Cli::parse_from([
+        "medal",
+        "--workspace",
+        ws.path().to_str().unwrap(),
+        "--session-dir",
+        sessions.path().to_str().unwrap(),
+        "--approver",
+        "guardian",
+        "--no-skills",
+    ]);
+    let settings = toml::from_str(
+        r#"
+[approval.providers.guardian]
+type="command"
+command="/bin/sh"
+args=["-c", '''
+read -r request
+id=$(printf '%s' "$request" | sed 's/.*"approval_id":"\([^"]*\)".*/\1/')
+case "$request" in
+    *"create only good"*good.txt*) answer=approve_once ;;
+    *) answer=deny ;;
+esac
+printf '{"version":1,"approval_id":"%s","decision":"%s","reason":"fixture"}' "$id" "$answer"
+''']
+"#,
+    )?;
+    let cfg = resolve_config(
+        &cli,
+        Some(settings),
+        None,
+        &ModelCatalog::builtin(),
+        false,
+        |_| None,
+    )?;
+    let worker = Arc::new(ScriptedCliProvider::new(vec![
+        single_tool_step(
+            "yes",
+            "shell_exec",
+            &json!({"command":"printf ok > good.txt"}),
+        )?,
+        single_tool_step(
+            "no",
+            "shell_exec",
+            &json!({"command":"printf no > bad.txt"}),
+        )?,
+        single_tool_step(
+            "limited",
+            "shell_exec",
+            &json!({"command":"printf ok > good.txt","allow_network":true}),
+        )?,
+        text_step("finished"),
+    ]));
+    let wired = spawn_wired_session(&cfg, worker, None, None).await?;
+    let id = wired.session_id;
+    let mut output = Vec::new();
+    let mut renderer =
+        TerminalRenderer::new(&mut output, Theme::new(false), cfg.catalog_entry.pricing);
+    assert_eq!(
+        run_oneshot(
+            "create only good".into(),
+            wired,
+            &mut renderer,
+            ApprovalHandler::DenyAll
+        )
+        .await?,
+        StopReason::EndTurn
+    );
+    assert_eq!(std::fs::read_to_string(ws.path().join("good.txt"))?, "ok");
+    assert!(!ws.path().join("bad.txt").exists());
+    let entries = JsonlSessionStore::new(sessions.path())
+        .load_entries(&id)
+        .await?;
+    let outcomes = entries
+        .iter()
+        .filter_map(|e| match &e.payload {
+            EntryPayload::ApprovalRecorded {
+                review: Some(a), ..
+            } => Some(a.outcome),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        outcomes,
+        [
+            ReviewOutcome::ApproveOnce,
+            ReviewOutcome::Deny,
+            ReviewOutcome::Restricted
+        ]
+    );
+    Ok(())
+}

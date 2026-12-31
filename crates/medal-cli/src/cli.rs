@@ -136,6 +136,10 @@ pub struct Cli {
     #[arg(long, visible_alias = "permission-mode", global = true, value_enum)]
     pub mode: Option<PolicyModeArg>,
 
+    /// Delegate policy Ask decisions to a configured reviewer (human disables delegation).
+    #[arg(long, global = true)]
+    pub approver: Option<String>,
+
     /// 推理/思考强度档位。
     #[arg(long, global = true, value_enum)]
     pub effort: Option<EffortArg>,

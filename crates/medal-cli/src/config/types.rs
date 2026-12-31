@@ -57,6 +57,8 @@ fn redact_proxy_url(raw: &str) -> String {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FileConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval: Option<crate::reviewer::ApprovalConfig>,
     /// 默认提供商标识（例如 `"anthropic"`、`"openai"`、`"deepseek"`）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
@@ -181,6 +183,7 @@ impl fmt::Debug for FileConfig {
         let redacted_headers = redact_headers_map(&self.extra_headers);
         let redacted_proxy = self.proxy_url.as_deref().map(redact_proxy_url);
         f.debug_struct("FileConfig")
+            .field("approval", &self.approval.as_ref().map(|a| &a.provider))
             .field("provider", &self.provider)
             .field("model", &self.model)
             .field("base_url", &self.base_url)
@@ -443,6 +446,7 @@ pub enum ResumePrompt {
 #[derive(Clone)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct ResolvedConfig {
+    pub approval: crate::reviewer::ApprovalConfig,
     /// 规范化工作区根目录。
     pub workspace_root: PathBuf,
     /// `medal` 全局状态根目录（默认 `~/.medal`）。
@@ -628,6 +632,7 @@ impl fmt::Debug for ResolvedConfig {
         let redacted_headers = redact_headers_map(&self.extra_headers);
         let redacted_proxy = self.proxy_url.as_deref().map(redact_proxy_url);
         f.debug_struct("ResolvedConfig")
+            .field("approval", &self.approval.provider)
             .field("workspace_root", &self.workspace_root)
             .field("medal_home", &self.medal_home)
             .field("session_dir", &self.session_dir)

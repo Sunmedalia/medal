@@ -285,6 +285,7 @@ async fn spawn_wired_session_inner(
     start: SessionStartMode,
     opts: &SessionWiringOptions,
 ) -> Result<WiredSession, CliError> {
+    let reviewer = crate::reviewer::build(cfg, opts.catalog.as_ref(), &cfg.approval.provider)?;
     let is_resume = !matches!(start, SessionStartMode::New);
     let active_provider = Arc::clone(&provider);
     let RuntimeBundle {
@@ -345,6 +346,12 @@ async fn spawn_wired_session_inner(
         }
     };
 
+    if reviewer.is_some()
+        && let Err(err) = handle.set_reviewer(reviewer).await
+    {
+        let _ = handle.shutdown().await;
+        return Err(err.into());
+    }
     let session_id = handle.session_id();
     let mut head_entry_id = match events.recv().await {
         Some(AgentEvent::SessionReady { head_entry_id, .. }) => head_entry_id,

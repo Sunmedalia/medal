@@ -1,0 +1,205 @@
+//! Reviewer selection is separate from the worker model and its credentials.
+use super::{BridgeCtx, current_terminal_width, slash::emit_slash_notice};
+use crate::{
+    controller::SessionController,
+    error::CliError,
+    reviewer::{Reviewer, pi},
+    tui_ops,
+};
+use medal_protocol::PolicyMode;
+use medal_tui::{QuickSelectItem, QuickSelectOverlayState, TuiEvent};
+
+const PI: &str = "tui-pi";
+const MEDAL: &str = "tui-medal";
+
+fn choices(ctrl: &SessionController) -> QuickSelectOverlayState {
+    let cfg = &ctrl.cfg.approval;
+    let locked = !ctrl.cfg.sandbox_enabled
+        || matches!(
+            ctrl.policy_mode,
+            PolicyMode::Yolo | PolicyMode::BypassApprovals
+        );
+    let mut items = vec![QuickSelectItem {
+        label: "Human".into(),
+        description: "Ask the operator".into(),
+        value: ":use human".into(),
+        is_active: cfg.provider == "human",
+        locked: false,
+    }];
+    for (key, label, desc) in [
+        (MEDAL, "Medal model", "Choose a separate reviewer"),
+        (PI, "Pi model", "Choose from pi --list-models"),
+    ] {
+        let description = cfg
+            .providers
+            .get(key)
+            .map_or_else(|| desc.to_owned(), Reviewer::description);
+        items.push(QuickSelectItem {
+            label: format!("{label} ▸"),
+            description: if locked {
+                "Requires sandbox + standard or auto-edit".into()
+            } else {
+                description
+            },
+            value: format!(":pick {key}"),
+            is_active: cfg.provider == key,
+            locked,
+        });
+    }
+    for (name, profile) in &cfg.providers {
+        if name == "human" || (matches!(name.as_str(), PI | MEDAL) && *name == cfg.provider) {
+            continue;
+        }
+        items.push(QuickSelectItem {
+            value: format!(":use {name}"),
+            label: name.clone(),
+            description: profile.description(),
+            is_active: cfg.provider == *name,
+            locked,
+        });
+    }
+    QuickSelectOverlayState::new(
+        if ctrl.cfg.ephemeral {
+            "Approver · this session"
+        } else {
+            "Approver · save as default"
+        },
+        "approver",
+        items,
+    )
+}
+
+fn pi_path(ctrl: &SessionController) -> Option<&std::path::Path> {
+    match ctrl.cfg.approval.providers.get(PI) {
+        Some(Reviewer::Pi { command, .. }) => command.as_deref(),
+        _ => None,
+    }
+}
+
+async fn model_choices(ctrl: &SessionController, source: &str) -> Result<TuiEvent, CliError> {
+    let (title, models) = match source {
+        PI => ("Pi", pi::models(&ctrl.cfg, pi_path(ctrl)).await?),
+        MEDAL => (
+            "Medal",
+            tui_ops::collect_model_options_with_auth(ctrl)
+                .into_iter()
+                .filter(|m| m.auth_ready)
+                .map(|m| (m.provider_id, m.model_id))
+                .collect(),
+        ),
+        _ => return Err(CliError::Config("unknown approval source".into())),
+    };
+    if models.is_empty() {
+        return Err(CliError::Config(
+            "No configured models. Use /login first.".into(),
+        ));
+    }
+    let current = ctrl.cfg.approval.providers.get(&ctrl.cfg.approval.provider);
+    let items = models
+        .into_iter()
+        .map(|(provider, model)| {
+            let is_active = match (source, current) {
+                (
+                    PI,
+                    Some(Reviewer::Pi {
+                        provider: p,
+                        model: m,
+                        ..
+                    }),
+                )
+                | (
+                    MEDAL,
+                    Some(Reviewer::Agent {
+                        provider: p,
+                        model: m,
+                        ..
+                    }),
+                ) => p == &provider && m == &model,
+                _ => false,
+            };
+            QuickSelectItem {
+                value: format!(":set {source} {provider} {model}"),
+                label: model,
+                description: provider,
+                is_active,
+                locked: false,
+            }
+        })
+        .collect();
+    Ok(TuiEvent::OpenApproverModels {
+        title: format!("{title} · Approval model"),
+        items,
+    })
+}
+
+fn profile(
+    ctrl: &SessionController,
+    source: &str,
+    provider: &str,
+    model: &str,
+) -> Result<Reviewer, CliError> {
+    let previous = ctrl.cfg.approval.providers.get(source);
+    match (source, previous) {
+        (PI, None | Some(Reviewer::Pi { .. })) => Ok(Reviewer::Pi {
+            command: Some(pi::executable(&ctrl.cfg, pi_path(ctrl))?),
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+        }),
+        (MEDAL, None | Some(Reviewer::Agent { .. })) => Ok(Reviewer::Agent {
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+            instructions_file: match previous {
+                Some(Reviewer::Agent {
+                    instructions_file, ..
+                }) => instructions_file.clone(),
+                _ => None,
+            },
+        }),
+        _ => Err(CliError::Config(format!(
+            "Cannot overwrite a different reviewer at '{source}'"
+        ))),
+    }
+}
+
+async fn select(ctx: &mut BridgeCtx, args: &str) -> Result<(), CliError> {
+    let width = current_terminal_width(&ctx.terminal);
+    if ctx.state.is_busy() || ctx.state.compacting {
+        return Err(CliError::Config("Change reviewer between turns".into()));
+    }
+    let parts = args.splitn(4, ' ').collect::<Vec<_>>();
+    let (name, choice) = match parts.as_slice() {
+        [""] => {
+            ctx.state
+                .apply_tui_event(TuiEvent::OpenQuickSelect(choices(&ctx.ctrl)), width);
+            return Ok(());
+        }
+        [":pick", source] => {
+            let event = model_choices(&ctx.ctrl, source).await?;
+            ctx.state.apply_tui_event(event, width);
+            return Ok(());
+        }
+        [":set", source, provider, model] => {
+            (*source, Some(profile(&ctx.ctrl, source, provider, model)?))
+        }
+        [":use", name] => (*name, None),
+        _ => return Err(CliError::Config("Invalid approver selection".into())),
+    };
+    let result = ctx.ctrl.set_default_approver(name, choice).await;
+    let current = &ctx.ctrl.cfg.approval.provider;
+    ctx.state.session.approver = (current != "human").then(|| current.clone());
+    result?;
+    let scope = if ctx.ctrl.cfg.ephemeral {
+        "session"
+    } else {
+        "saved"
+    };
+    let label = ctx.ctrl.cfg.approval.label();
+    emit_slash_notice(ctx, format!("Approver ({scope}): {label}"), false);
+    Ok(())
+}
+
+pub(super) async fn open(ctx: &mut BridgeCtx, args: &str) {
+    if let Err(err) = select(ctx, args).await {
+        emit_slash_notice(ctx, err.to_string(), true);
+    }
+}

@@ -365,6 +365,7 @@ impl StatusBarConfig {
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct StatusBarView<'a> {
+    pub approver: Option<&'a str>,
     /// 策略模式。
     pub policy_mode: PolicyMode,
     /// OS 沙箱开关。

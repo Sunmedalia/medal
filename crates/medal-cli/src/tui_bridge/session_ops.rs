@@ -382,6 +382,8 @@ pub(crate) async fn build_session_info(
     let api_key_status = format_api_key_status(&ctrl.cfg);
     let git_branch = current_git_branch_async(ctrl.cfg.workspace_root.clone()).await;
     TuiSessionInfo {
+        approver: (ctrl.cfg.approval.provider != "human")
+            .then(|| ctrl.cfg.approval.provider.clone()),
         session_id: snap.session_id,
         model_id: snap.model.clone(),
         provider_id: ctrl.cfg.catalog_entry.provider_id.clone(),

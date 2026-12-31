@@ -59,6 +59,8 @@ pub(super) struct TurnRunner {
 impl TurnRunner {
     pub(super) fn from_actor(actor: &SessionActor, cancel: CancellationToken) -> Self {
         let pipeline = ToolPipeline {
+            user_intent: String::new(),
+            recent_tools: Vec::new(),
             session_id: actor.journal.session_id,
             workspace_root: actor.config.workspace_root.clone(),
             is_subagent: actor.config.is_subagent,
@@ -95,10 +97,20 @@ impl TurnRunner {
     }
 
     pub(super) async fn execute(
-        self,
+        mut self,
         turn_id: TurnId,
         initial_prompt: Vec<ContentBlock>,
     ) -> (TokenUsage, StopReason) {
+        if self.pipeline.approvals.router.is_some() {
+            self.pipeline.user_intent = initial_prompt
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
         let session_id = self.journal.session_id;
         let span = tracing::info_span!("turn", session_id = %session_id, turn_id = %turn_id);
 
@@ -120,7 +132,7 @@ impl TurnRunner {
 
     #[allow(clippy::too_many_lines)]
     async fn run_loop(
-        &self,
+        &mut self,
         turn_id: TurnId,
         initial_prompt: Vec<ContentBlock>,
     ) -> (TokenUsage, StopReason) {
@@ -347,6 +359,11 @@ impl TurnRunner {
                 )
                 .await;
 
+            if self.pipeline.approvals.router.is_some() {
+                let recent = &mut self.pipeline.recent_tools;
+                recent.extend(executed_calls.iter().map(|call| call.name.clone()));
+                recent.drain(..recent.len().saturating_sub(8));
+            }
             let guardrail_verdict = doom_detector.observe_step(&executed_calls, &outcomes);
 
             // 单写者按确定性顺序持久化审批审计记录、ToolResults（含子代理用量汇总）与 TodoListUpdated
@@ -509,11 +526,19 @@ impl TurnRunner {
     }
 
     async fn append_steered_messages(
-        &self,
+        &mut self,
         turn_id: TurnId,
         steered: Vec<Vec<ContentBlock>>,
     ) -> bool {
         for content in steered {
+            if self.pipeline.approvals.router.is_some() {
+                for block in &content {
+                    if let ContentBlock::Text { text } = block {
+                        self.pipeline.user_intent.push('\n');
+                        self.pipeline.user_intent.push_str(text);
+                    }
+                }
+            }
             if let Err(err) = self
                 .journal
                 .append_payload(EntryPayload::UserMessage { content })
@@ -612,6 +637,7 @@ impl TurnRunner {
                         call_id: rec.call_id,
                         tool_name: rec.tool_name,
                         decision: rec.decision,
+                        review: rec.review,
                     })
                     .await?;
             }

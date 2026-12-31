@@ -52,6 +52,10 @@ async fn try_handle_tui_overlay_slash(
 
     match canon.as_str() {
         "exit" => return Ok(SlashIntercept::Exit),
+        "approver" if trimmed.is_empty() || trimmed.starts_with(':') => {
+            super::approver::open(ctx, trimmed).await;
+            return Ok(SlashIntercept::Handled);
+        }
         "paste-image" | "paste_image" => {
             handle_paste_image_slash(trimmed, ctx).await?;
             return Ok(SlashIntercept::Handled);

@@ -4,6 +4,7 @@ const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
     "base_url",
     "api_key_env",
     "policy_mode",
+    "approval",
     "effort",
     "cache_ttl",
     "sandbox",

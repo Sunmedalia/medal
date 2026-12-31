@@ -141,3 +141,49 @@ mod tests {
         }
     }
 }
+
+/// Delegated review metadata. The final operator decision may differ on fallback.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewAudit {
+    pub approval_id: crate::ApprovalId,
+    pub reviewer: String,
+    pub kind: ApprovalKind,
+    pub outcome: ReviewOutcome,
+    pub reason: String,
+    pub latency_ms: u64,
+    pub usage: crate::TokenUsage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalKind {
+    ToolCall,
+    NetworkAccess,
+    ProtectedPath,
+    SandboxOverride,
+    SandboxRetry,
+    SandboxBypass,
+    Restricted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewOutcome {
+    ApproveOnce,
+    Deny,
+    Escalate,
+    Timeout,
+    Error,
+    Restricted,
+    Stale,
+}
+
+impl std::fmt::Display for ReviewAudit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} · {:?} ({}ms) {}",
+            self.reviewer, self.outcome, self.latency_ms, self.reason
+        )
+    }
+}

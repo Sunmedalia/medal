@@ -18,6 +18,7 @@ pub mod prompt;
 pub mod render;
 pub mod repl;
 mod resume;
+pub mod reviewer;
 pub mod sandbox_install;
 pub use medal_app::skills;
 mod startup;

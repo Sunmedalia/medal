@@ -726,3 +726,65 @@ pub fn format_config_report(cfg: &ResolvedConfig) -> String {
     );
     out
 }
+
+pub(super) async fn handle_approver<S: CommandSink>(
+    arg: Option<&str>,
+    ctx: &mut CommandExecContext<'_, S>,
+) -> Result<CommandAction, CliError> {
+    if let Some(name) = arg {
+        let reviewer = crate::reviewer::build(ctx.cfg, Some(ctx.catalog), name)?;
+        ctx.handle.set_reviewer(reviewer).await?;
+        name.clone_into(&mut ctx.cfg.approval.provider);
+    }
+    let settings = &ctx.cfg.approval;
+    let names = std::iter::once("human")
+        .chain(settings.providers.keys().map(String::as_str))
+        .collect::<Vec<_>>()
+        .join(", ");
+    ctx.renderer.write_notice(&format!(
+        "Approver: {} · timeout {}s · available: {names}",
+        settings.provider, settings.timeout_secs
+    ))?;
+    Ok(CommandAction::Continue)
+}
+
+pub(super) async fn show_approvals<S: CommandSink>(
+    ctx: &mut CommandExecContext<'_, S>,
+) -> Result<CommandAction, CliError> {
+    let entries = ctx.handle.active_branch().await?;
+    let mut count = 0;
+    let mut usage = medal_protocol::TokenUsage::default();
+    for entry in entries.iter().rev() {
+        if let medal_protocol::EntryPayload::ApprovalRecorded {
+            tool_name,
+            decision,
+            review,
+            ..
+        } = &entry.payload
+        {
+            let source = review.as_ref().map_or_else(
+                || "operator".to_owned(),
+                |audit| {
+                    usage.accumulate(&audit.usage);
+                    audit.to_string()
+                },
+            );
+            let result = if matches!(decision, medal_protocol::ApprovalDecision::Deny { .. }) {
+                "denied"
+            } else {
+                "approved"
+            };
+            ctx.renderer
+                .write_plain(&format!("{tool_name} · {result} · {source}"))?;
+            count += 1;
+            if count == 50 {
+                break;
+            }
+        }
+    }
+    ctx.renderer.write_notice(&format!(
+        "{count} recent approvals · reviewer tokens: {} in, {} out",
+        usage.input_tokens, usage.output_tokens
+    ))?;
+    Ok(CommandAction::Continue)
+}

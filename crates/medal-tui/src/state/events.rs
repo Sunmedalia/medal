@@ -64,6 +64,10 @@ pub enum TuiEvent {
     ModelCatalogUpdated(Vec<ModelOption>),
     /// 打开交互式模型选择器。
     OpenModelPicker,
+    OpenApproverModels {
+        title: String,
+        items: Vec<crate::popup::QuickSelectItem>,
+    },
     /// 打开交互式会话选择器。
     OpenSessionPicker(Vec<SessionOption>),
     /// 打开交互式 DAG 回退选择器。
@@ -554,6 +558,16 @@ impl TuiState {
     #[allow(clippy::too_many_lines)]
     fn apply_overlay_or_meta_event(&mut self, event: TuiEvent, width: u16) {
         match event {
+            TuiEvent::OpenApproverModels { title, items } => {
+                let mut picker = crate::popup::PickerState::new(title, items, false);
+                picker.selected = picker
+                    .items
+                    .iter()
+                    .position(|item| item.is_active)
+                    .unwrap_or(0);
+                picker.sync_scroll();
+                self.open_overlay(ActiveOverlay::ApproverPicker(picker));
+            }
             TuiEvent::OpenModelPicker => self.open_model_picker(),
             TuiEvent::OpenSessionPicker(sessions) => self.open_session_picker(sessions),
             TuiEvent::OpenRewindPicker(points) => self.open_rewind_picker(points, width),

@@ -216,3 +216,46 @@ fn write_toml(path: &Path, body: &str) -> Result<(), CliError> {
     tmp.persist(path).map_err(|err| CliError::Io(err.error))?;
     Ok(())
 }
+
+/// Write only the selected name and its managed profile. Leave other hooks and comments intact.
+pub(crate) fn save_approver(
+    path: &Path,
+    name: &str,
+    profile: Option<&crate::reviewer::Reviewer>,
+) -> Result<FileConfig, CliError> {
+    use toml_edit::{DocumentMut, Item, Table};
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let mut doc = raw
+        .parse::<DocumentMut>()
+        .map_err(|e| CliError::Parse(e.to_string()))?;
+    let section = doc
+        .entry("approval")
+        .or_insert(Item::Table(Table::new()))
+        .as_table_like_mut()
+        .ok_or_else(|| CliError::Parse("expected an approval table".into()))?;
+    section.insert("provider", toml_edit::value(name));
+    if let Some(choice) = profile {
+        if section.get("providers").is_none() {
+            let mut profiles = Table::new();
+            profiles.set_implicit(true);
+            section.insert("providers", Item::Table(profiles));
+        }
+        let profiles = section
+            .get_mut("providers")
+            .and_then(Item::as_table_like_mut)
+            .ok_or_else(|| CliError::Parse("expected an approval.providers table".into()))?;
+        let entry = toml::to_string(choice)
+            .map_err(|e| CliError::Parse(e.to_string()))?
+            .parse::<DocumentMut>()
+            .map_err(|e| CliError::Parse(e.to_string()))?;
+        profiles.insert(name, Item::Table(entry.into_table()));
+    }
+    let body = doc.to_string();
+    let parsed = parse_toml_str(path, &body)?;
+    write_toml(path, &body)?;
+    Ok(parsed)
+}

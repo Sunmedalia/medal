@@ -450,6 +450,7 @@ impl<W: Write> TerminalRenderer<W> {
             | AgentEvent::ThinkingChanged { .. }
             | AgentEvent::ModelChanged { .. }
             | AgentEvent::SessionRenamed { .. }
+            | AgentEvent::ApprovalReviewed { .. }
             | AgentEvent::SessionApprovalsCleared { .. }
             | AgentEvent::SessionForked { .. } => self.render_control_event(event)?,
             AgentEvent::StepRetry {
@@ -568,6 +569,9 @@ impl<W: Write> TerminalRenderer<W> {
             AgentEvent::SessionRenamed { title } => {
                 format!("[session title: {}]", sanitize_terminal_text(title))
             }
+            AgentEvent::ApprovalReviewed {
+                tool_name, review, ..
+            } => format!("[{tool_name} · {review}]"),
             AgentEvent::SessionApprovalsCleared { cleared_count } => {
                 format!("[cleared {cleared_count} session tool approval(s)]")
             }

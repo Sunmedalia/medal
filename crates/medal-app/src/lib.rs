@@ -4,6 +4,7 @@ pub use reconfigure::{ChangeKind, RuntimeServices};
 
 pub mod settings;
 pub use settings::{apply_policy_mode, apply_thinking};
+pub mod approval;
 pub mod auth;
 pub mod credentials;
 pub mod custom;

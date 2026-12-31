@@ -21,6 +21,7 @@ const MAX_SETTINGS_ROWS: usize = 10;
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct SettingsSnapshot {
+    pub approver: String,
     /// 当前模型 ID。
     pub model_id: String,
     /// 当前推理深度（`"off"` / `"low"` / `"medium"` / `"high"` / `"xhigh"` / `"max"`）。
@@ -67,6 +68,7 @@ pub struct SettingsSnapshot {
 enum SettingItemKind {
     Section(&'static str),
     ModelPicker,
+    Approver,
     Effort,
     PolicyMode,
     CacheTtl,
@@ -141,6 +143,7 @@ impl SettingsOverlayState {
             SettingItemKind::CustomizeStatusBar,
             SettingItemKind::Section("Safety & Runtime"),
             SettingItemKind::PolicyMode,
+            SettingItemKind::Approver,
             SettingItemKind::Sandbox,
             SettingItemKind::MaxTurnSteps,
             SettingItemKind::ProjectMemory,
@@ -265,6 +268,13 @@ impl SettingsOverlayState {
     fn activate_row(&mut self, kind: SettingItemKind, forward: bool) -> (bool, Vec<TuiAction>) {
         match kind {
             SettingItemKind::Section(_) => (true, Vec::new()),
+            SettingItemKind::Approver => (
+                false,
+                vec![TuiAction::ExecuteSlash {
+                    name: "approver".into(),
+                    args: String::new(),
+                }],
+            ),
             SettingItemKind::ModelPicker => (
                 true,
                 vec![TuiAction::ExecuteSlash {
@@ -628,6 +638,9 @@ impl SettingsOverlayState {
                 false,
             ),
             SettingItemKind::Effort => ("Thinking Effort", self.snapshot.effort.clone(), false),
+            SettingItemKind::Approver => {
+                ("Approver", format!("{} ▸", self.snapshot.approver), false)
+            }
             SettingItemKind::PolicyMode => (
                 "Policy Mode",
                 if self.snapshot.read_only {
@@ -754,6 +767,7 @@ mod tests {
 
     fn sample_snapshot(theme_preset: ThemePreset) -> SettingsSnapshot {
         SettingsSnapshot {
+            approver: "human".into(),
             model_id: "claude-sonnet-5-6".to_owned(),
             effort: "high".to_owned(),
             policy_mode: PolicyMode::Standard,

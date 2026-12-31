@@ -1,0 +1,197 @@
+//! Delegated decisions only apply to a single, immutable policy Ask.
+use std::{path::Path, sync::Arc, time::Duration};
+
+use async_trait::async_trait;
+use medal_protocol::{
+    ApprovalId, CapabilityKind, SessionId, TokenUsage, ToolCallId, TurnId,
+    policy::{ApprovalKind, ReviewAudit, ReviewOutcome},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Debug, Serialize)]
+pub struct ApprovalRequest<'a> {
+    pub version: u8,
+    pub approval_id: ApprovalId,
+    pub session_id: SessionId,
+    pub turn_id: TurnId,
+    pub call_id: &'a ToolCallId,
+    pub kind: ApprovalKind,
+    pub recent_tools: &'a [String],
+    pub user_intent: &'a str,
+    pub workspace_root: &'a Path,
+    pub tool: ReviewTool<'a>,
+    pub policy: ReviewPolicy<'a>,
+    pub sandbox: SandboxSnapshot,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReviewTool<'a> {
+    pub name: &'a str,
+    pub input: &'a Value,
+    pub capability: CapabilityKind,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReviewPolicy<'a> {
+    pub decision: &'static str,
+    pub reason: &'a str,
+    pub matched_policy: &'a str,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct SandboxSnapshot {
+    pub enabled: bool,
+    pub read_only: bool,
+    pub permissions: Value,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewDecision {
+    ApproveOnce,
+    Deny,
+    Escalate,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewResponse {
+    pub version: u8,
+    pub approval_id: ApprovalId,
+    pub decision: ReviewDecision,
+    pub reason: String,
+    pub suggestion: Option<String>,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("reviewer failed or returned an invalid response")]
+pub struct ReviewError;
+
+#[async_trait]
+pub trait ApprovalProvider: Send + Sync {
+    fn name(&self) -> &str;
+    /// The runtime drops this future on cancellation, timeout or policy change.
+    async fn review(
+        &self,
+        request: &ApprovalRequest<'_>,
+    ) -> Result<(ReviewResponse, TokenUsage), ReviewError>;
+}
+
+#[derive(Clone)]
+pub struct ApprovalRouter {
+    pub provider: Arc<dyn ApprovalProvider>,
+    pub timeout: Duration,
+    pub human_fallback: Vec<ReviewOutcome>,
+}
+
+impl std::fmt::Debug for ApprovalRouter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApprovalRouter")
+            .field("name", &self.provider.name())
+            .finish_non_exhaustive()
+    }
+}
+
+fn sensitive(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "-----begin ",
+        "authorization:",
+        "bearer ",
+        "password=",
+        "api_key=",
+        "token=",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+        || lower
+            .split(|c: char| {
+                c.is_whitespace() || matches!(c, '\'' | '"' | ';' | '=' | '|' | '<' | '>' | '&')
+            })
+            .any(|word| {
+                !word.is_empty()
+                    && (crate::is_protected_credential_path(Path::new(word))
+                        || word.split_once("://").is_some_and(|(_, url)| {
+                            url.split('/').next().is_some_and(|host| host.contains('@'))
+                        })
+                        || (word.len() >= 16
+                            && ["sk-", "ghp_", "github_pat_", "akia"]
+                                .iter()
+                                .any(|marker| word.starts_with(marker))))
+            })
+}
+
+fn sensitive_input(value: &Value) -> bool {
+    match value {
+        Value::String(text) => sensitive(text),
+        Value::Array(items) => items.iter().any(sensitive_input),
+        Value::Object(fields) => fields.values().any(sensitive_input),
+        _ => false,
+    }
+}
+
+impl ApprovalRouter {
+    pub(crate) async fn route(&self, req: &ApprovalRequest<'_>) -> ReviewAudit {
+        let start = std::time::Instant::now();
+        let mut audit = ReviewAudit {
+            approval_id: req.approval_id,
+            reviewer: self.provider.name().to_owned(),
+            kind: req.kind,
+            outcome: ReviewOutcome::Restricted,
+            reason: "requires operator approval".into(),
+            latency_ms: 0,
+            usage: TokenUsage::default(),
+        };
+        if req.kind != ApprovalKind::ToolCall {
+            return audit;
+        }
+        let input = req.tool.input.to_string();
+        if req.user_intent.trim().is_empty()
+            || input.len() + req.user_intent.len() > 65536
+            || sensitive(req.user_intent)
+            || sensitive_input(req.tool.input)
+            || sensitive(req.policy.reason)
+        {
+            audit.reason = "sensitive, missing or oversized review context".into();
+            return audit;
+        }
+        let result = tokio::time::timeout(self.timeout, self.provider.review(req)).await;
+        audit.latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let (outcome, reason) = match result {
+            Err(_) => (ReviewOutcome::Timeout, "review timed out".into()),
+            Ok(Ok((response, usage)))
+                if response.version == 1
+                    && response.approval_id == req.approval_id
+                    && !response.reason.trim().is_empty()
+                    && response.reason.len() <= 2048
+                    && response.suggestion.as_ref().is_none_or(|s| s.len() <= 1024) =>
+            {
+                audit.usage = usage;
+                let mut reason = response.reason;
+                let outcome = match response.decision {
+                    ReviewDecision::ApproveOnce => ReviewOutcome::ApproveOnce,
+                    ReviewDecision::Deny => {
+                        if let Some(s) = response.suggestion {
+                            reason.push_str(" · ");
+                            reason.push_str(&s);
+                        }
+                        ReviewOutcome::Deny
+                    }
+                    ReviewDecision::Escalate => ReviewOutcome::Escalate,
+                };
+                reason.retain(|c| {
+                    !c.is_control() && !matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
+                });
+                (outcome, reason)
+            }
+            _ => (
+                ReviewOutcome::Error,
+                "invalid or unavailable reviewer".into(),
+            ),
+        };
+        audit.outcome = outcome;
+        audit.reason = reason;
+        audit
+    }
+}

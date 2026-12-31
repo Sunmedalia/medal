@@ -140,11 +140,31 @@ impl SessionActor {
         (next_mode != prev_mode).then_some((prev_mode, next_mode))
     }
 
+    fn validate_reviewer_config(&self, spec: &RuntimeReconfigSpec) -> Result<(), CoreError> {
+        if self.approvals.router.is_some()
+            && (spec.policy.as_ref().is_some_and(|policy| {
+                matches!(
+                    policy.mode(),
+                    PolicyMode::Yolo | PolicyMode::BypassApprovals
+                )
+            }) || spec
+                .sandbox
+                .as_ref()
+                .is_some_and(|(sandbox, enabled)| !enabled || !sandbox.is_os_sandboxed()))
+        {
+            return Err(CoreError::Config {
+                message: "switch to /approver human before disabling isolation or approvals".into(),
+            });
+        }
+        Ok(())
+    }
+
     pub(super) async fn handle_reconfigure(
         &mut self,
         mut spec: RuntimeReconfigSpec,
         inline_events: bool,
     ) -> Result<Vec<AgentEvent>, CoreError> {
+        self.validate_reviewer_config(&spec)?;
         if self.active_task.is_some() {
             return Err(CoreError::Config {
                 message: "cannot reconfigure runtime while a task is active".to_owned(),

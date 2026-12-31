@@ -235,6 +235,11 @@ pub trait ExecutionSandbox: Send + Sync {
         false
     }
 
+    /// Public sandbox boundaries used for delegated review. Never include credentials.
+    fn review_permissions(&self) -> serde_json::Value {
+        serde_json::Value::Null
+    }
+
     /// 规范化解析 `path` 并校验其未通过 `..` 或符号链接逃逸出 Workspace 边界。
     fn validate_path(&self, path: &Path, access: PathAccess) -> Result<PathBuf, SandboxError>;
 

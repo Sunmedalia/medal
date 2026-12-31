@@ -40,7 +40,7 @@ pub use medal_app::resume::{
 pub use medal_app::sandbox::{SandboxPolicyConfig, SandboxPreferences};
 pub use medal_app::settings::{parse_effort, parse_policy_mode, parse_thinking_spec};
 
-pub(crate) use files::{edit_config_field, edit_config_fields};
+pub(crate) use files::{edit_config_field, edit_config_fields, save_approver};
 pub use files::{
     load_project_config_with_trust, load_toml_file, load_toml_file_lenient,
     persist_tui_setting_show_live_thinking, persist_tui_theme, save_toml_file,

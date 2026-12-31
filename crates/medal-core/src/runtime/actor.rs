@@ -85,6 +85,35 @@ pub(super) struct SessionActor {
 }
 
 impl SessionActor {
+    async fn set_reviewer(
+        &mut self,
+        router: Option<crate::approval::ApprovalRouter>,
+    ) -> Result<(), CoreError> {
+        if self.active_task.is_some() || self.config.is_subagent {
+            return Err(CoreError::Config {
+                message: "reviewers can only change between top-level turns".into(),
+            });
+        }
+        let mut policy = self.policy.write().await;
+        if router.is_some()
+            && (!self.config.sandbox_enabled
+                || !self.deps.sandbox.is_os_sandboxed()
+                || matches!(
+                    policy.mode(),
+                    PolicyMode::Yolo | PolicyMode::BypassApprovals
+                ))
+        {
+            return Err(CoreError::Config {
+                message:
+                    "delegated approval requires OS isolation and standard, auto-edit or plan mode"
+                        .into(),
+            });
+        }
+        policy.clear_session_approvals();
+        self.approvals.router = router;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         journal: SessionJournal,
@@ -192,6 +221,9 @@ impl SessionActor {
                         }
                         Some(ActorMessage::AutoRename { title }) => {
                             self.handle_auto_rename(title).await;
+                        }
+                        Some(ActorMessage::SetReviewer {router, reply}) => {
+                            let _ = reply.send(self.set_reviewer(router).await);
                         }
                         Some(ActorMessage::ClearApprovals {reply}) => {
                             let _ = reply.send(Ok(self.policy.write().await.clear_session_approvals()));
@@ -632,6 +664,13 @@ impl SessionActor {
         let defer = matches!(self.active_task, Some(ActiveTask::Turn(_)));
         let event = match setting {
             LiveSetting::PolicyMode(mode) => {
+                if self.approvals.router.is_some()
+                    && matches!(mode, PolicyMode::Yolo | PolicyMode::BypassApprovals)
+                {
+                    return Err(CoreError::Config {
+                        message: "switch to /approver human before bypassing approvals".into(),
+                    });
+                }
                 if self.config.read_only_locked && mode != PolicyMode::Plan {
                     return Err(CoreError::Config {
                         message: "cannot change mode under --sandbox read-only".to_owned(),
@@ -860,6 +899,11 @@ impl SessionActor {
         {
             let next_mode = after_policy_mode.unwrap_or(self.initial_policy_mode);
             let allow_mode = match next_mode {
+                PolicyMode::BypassApprovals | PolicyMode::Yolo
+                    if self.approvals.router.is_some() =>
+                {
+                    false
+                }
                 PolicyMode::BypassApprovals => {
                     self.config.restore_bypass_modes_on_fork && self.config.sandbox_enabled
                 }
