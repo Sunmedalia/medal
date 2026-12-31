@@ -232,6 +232,15 @@ pub fn builtin_command_metas() -> Vec<CommandMeta> {
             ArgCompleterKind::MemoryAction,
         ),
         meta(
+            "skills",
+            &["skill"],
+            CommandCategory::Workflow,
+            Some("[list | show <name> | reload]"),
+            "List, inspect, or reload discovered Agent Skills",
+            "Usage: /skills [list | show <name> | reload]\nDiscovers SKILL.md from ~/.agents/skills, ~/.claude/skills, ~/.medal/skills and project equivalents. Invoke directly with /<skill-name> [args] or /skill:<name> [args].",
+            ArgCompleterKind::SkillAction,
+        ),
+        meta(
             "paste-image",
             &["paste_image"],
             CommandCategory::Workflow,

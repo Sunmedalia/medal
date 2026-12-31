@@ -183,3 +183,181 @@ pub(super) fn handle_memory_cmd<S: CommandSink>(
     ctx.renderer.write_plain(out.trim_end())?;
     Ok(CommandAction::Continue)
 }
+
+pub(super) fn handle_skills_cmd<S: CommandSink>(
+    arg: Option<&str>,
+    ctx: &mut CommandExecContext<'_, S>,
+) -> Result<CommandAction, CliError> {
+    if let Some(raw) = arg {
+        let mut parts = raw.split_whitespace();
+        let sub = parts.next().unwrap_or("");
+        if sub.eq_ignore_ascii_case("reload") {
+            if parts.next().is_some() {
+                return Err(CliError::Parse("usage: /skills reload".to_owned()));
+            }
+            return Ok(CommandAction::ReloadSkills);
+        }
+        if sub.eq_ignore_ascii_case("show") {
+            let Some(name) = parts.next() else {
+                return Err(CliError::Parse("usage: /skills show <name>".to_owned()));
+            };
+            if parts.next().is_some() {
+                return Err(CliError::Parse("usage: /skills show <name>".to_owned()));
+            }
+            let report = format_skill_detail(&ctx.cfg.skills, name)?;
+            ctx.renderer.write_plain(&report)?;
+            return Ok(CommandAction::Continue);
+        }
+        if !sub.eq_ignore_ascii_case("list") {
+            return Err(CliError::Parse(format!(
+                "unknown /skills subcommand '{sub}'; expected list, show <name>, or reload"
+            )));
+        }
+        if parts.next().is_some() {
+            return Err(CliError::Parse("usage: /skills list".to_owned()));
+        }
+    }
+
+    if !ctx.cfg.load_skills {
+        ctx.renderer
+            .write_notice("skills discovery is disabled (--no-skills or load_skills = false)")?;
+        return Ok(CommandAction::Continue);
+    }
+
+    if ctx.cfg.skills.is_empty() {
+        ctx.renderer.write_notice(
+            "no skills discovered (checked ~/.{agents,claude,medal}/skills/*/SKILL.md and repo .{agents,claude,medal}/skills/*/SKILL.md)",
+        )?;
+        return Ok(CommandAction::Continue);
+    }
+
+    ctx.renderer
+        .write_plain(&format_skills_list(&ctx.cfg.skills))?;
+    Ok(CommandAction::Continue)
+}
+
+/// 格式化已发现 Agent Skills 列表（供 `/skills list` 与 `medal skills list` 共用）。
+pub fn format_skills_list(skills: &[crate::skills::Skill]) -> String {
+    let mut out = format!("Discovered Agent Skills ({} total):\n", skills.len());
+    for skill in skills {
+        let mut flags = Vec::new();
+        if skill.disable_model_invocation {
+            flags.push("manual-only".to_owned());
+        }
+        if !skill.user_invocable {
+            flags.push("model-only".to_owned());
+        }
+        if !skill.bundled_files.is_empty() {
+            flags.push(format!("{} file(s)", skill.bundled_files.len()));
+        }
+        let flag_str = if flags.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", flags.join(", "))
+        };
+        let _ = writeln!(
+            out,
+            "  - {:<24} [{}]{flag_str}\n    {}",
+            skill.name,
+            skill.scope.label(),
+            skill.description
+        );
+    }
+    out.push_str(
+        "Tip: invoke via /<skill-name> [args] (or /skill:<name>), inspect with /skills show <name>, or rescan with /skills reload.",
+    );
+    out
+}
+
+/// 格式化单个 Skill 的完整元数据、附带文件与正文预览（供 `/skills show` 与 `medal skills show` 共用）。
+pub fn format_skill_detail(
+    skills: &[crate::skills::Skill],
+    name: &str,
+) -> Result<String, CliError> {
+    let raw_query = name.trim().trim_start_matches('/');
+    let stripped_query = raw_query
+        .get(..6)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("skill:"))
+        .map_or(raw_query, |_| &raw_query[6..]);
+    let Some(skill) = skills
+        .iter()
+        .find(|s| s.name.eq_ignore_ascii_case(raw_query))
+        .or_else(|| {
+            skills
+                .iter()
+                .find(|s| s.name.eq_ignore_ascii_case(stripped_query))
+        })
+    else {
+        return Err(CliError::Config(format!(
+            "skill '{stripped_query}' not found; run /skills to list discovered skills"
+        )));
+    };
+
+    let mut out = format!("Skill: {}\n", skill.name);
+    let _ = writeln!(out, "  Scope:          {}", skill.scope.label());
+    let _ = writeln!(out, "  Directory:      {}", skill.dir.display());
+    let _ = writeln!(out, "  SKILL.md:       {}", skill.path.display());
+    let _ = writeln!(
+        out,
+        "  Visibility:     model={}, user={}",
+        !skill.disable_model_invocation, skill.user_invocable
+    );
+    let _ = writeln!(
+        out,
+        "  Size:           {} bytes (~{} catalog tokens){}",
+        skill.bytes,
+        skill.estimated_tokens,
+        if skill.truncated { " [truncated]" } else { "" }
+    );
+    if let Some(hint) = &skill.argument_hint {
+        let _ = writeln!(out, "  Argument hint:  {hint}");
+    }
+    if let Some(license) = &skill.license {
+        let _ = writeln!(out, "  License:        {license}");
+    }
+    if let Some(compat) = &skill.compatibility {
+        let _ = writeln!(out, "  Compatibility:  {compat}");
+    }
+    if skill.model.is_some() || skill.effort.is_some() || skill.mode.is_some() {
+        let _ = writeln!(
+            out,
+            "  Overrides:      model={:?}, effort={:?}, mode={:?}",
+            skill.model, skill.effort, skill.mode
+        );
+    }
+    if !skill.shadowed_paths.is_empty() {
+        out.push_str("  Shadowed:\n");
+        for p in &skill.shadowed_paths {
+            let _ = writeln!(out, "    - {}", p.display());
+        }
+    }
+    if !skill.bundled_files.is_empty() {
+        let _ = writeln!(out, "  Bundled files ({}):", skill.bundled_files.len());
+        for rel in &skill.bundled_files {
+            let _ = writeln!(out, "    - {rel}");
+        }
+    }
+    let _ = writeln!(out, "\nDescription:\n  {}", skill.description);
+
+    match crate::skills::read_skill_body(skill) {
+        Ok((body, truncated)) => {
+            let preview_lines: Vec<&str> = body.lines().take(24).collect();
+            out.push_str("\nPreview (SKILL.md):\n");
+            for line in &preview_lines {
+                let _ = writeln!(out, "  {line}");
+            }
+            let total_lines = body.lines().count();
+            if total_lines > preview_lines.len() || truncated {
+                let _ = writeln!(
+                    out,
+                    "  ... ({total_lines} lines total; model loads full instructions via load_skill)"
+                );
+            }
+        }
+        Err(err) => {
+            let _ = writeln!(out, "\nPreview unavailable: {err}");
+        }
+    }
+
+    Ok(out.trim_end().to_owned())
+}

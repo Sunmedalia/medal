@@ -27,6 +27,7 @@ pub mod grep_tool;
 pub mod multimodal;
 pub mod shell;
 pub mod shell_bg;
+pub mod skill;
 pub mod subagent_tool;
 pub mod todo;
 mod util;
@@ -50,6 +51,7 @@ pub use shell_bg::{
     BackgroundJobSummary, BackgroundShellManager, ShellBgPollArgs, ShellBgPollTool,
     ShellBgStartArgs, ShellBgStartTool, ShellBgStopArgs, ShellBgStopTool,
 };
+pub use skill::{LoadSkillArgs, LoadSkillTool, SkillRecord, SkillStore};
 pub use subagent_tool::{SpawnSubagentArgs, SpawnSubagentTool};
 pub use todo::{
     TodoItemArg, TodoReadArgs, TodoReadTool, TodoStatusArg, TodoStore, TodoWriteArgs, TodoWriteTool,
@@ -64,6 +66,7 @@ pub struct CodingToolpack {
     include_todo_write: bool,
     include_ask_user: bool,
     bg_shells: Option<Arc<BackgroundShellManager>>,
+    skill_store: Option<Arc<SkillStore>>,
 }
 
 impl Default for CodingToolpack {
@@ -82,6 +85,7 @@ impl CodingToolpack {
             include_todo_write: false,
             include_ask_user: false,
             bg_shells: None,
+            skill_store: None,
         }
     }
 
@@ -142,6 +146,13 @@ impl CodingToolpack {
         self.bg_shells = Some(manager);
         self
     }
+
+    /// 注入会话共享 [`SkillStore`]；当存在模型可见 Skill 时暴露 `load_skill` 工具。
+    #[must_use]
+    pub fn with_skill_store(mut self, store: Arc<SkillStore>) -> Self {
+        self.skill_store = Some(store);
+        self
+    }
 }
 
 #[async_trait]
@@ -195,6 +206,13 @@ impl ToolProvider for CodingToolpack {
             ))?));
             tools.push(Arc::new(TypedToolAdapter::new(ShellBgStopTool::new(
                 Arc::clone(manager),
+            ))?));
+        }
+        if let Some(store) = &self.skill_store
+            && store.has_model_skills()
+        {
+            tools.push(Arc::new(TypedToolAdapter::new(LoadSkillTool::new(
+                Arc::clone(store),
             ))?));
         }
 

@@ -143,6 +143,7 @@ fn narrow_banner_expanded_error_tool_and_truncated_notice_work() {
         memory_count: 1,
         builtin_command_count: 29,
         custom_command_count: 2,
+        skill_count: 0,
     };
     let rendered = render_banner(&banner, 30, &theme);
     assert_eq!(rendered.len(), 3);
@@ -512,6 +513,7 @@ fn banner_limits_width_and_keeps_the_project_visible() {
         memory_count: 2,
         builtin_command_count: 32,
         custom_command_count: 1,
+        skill_count: 0,
     };
     let wide = render_banner(&banner, 90, &theme);
     assert_eq!(wide.len(), 7);
@@ -533,6 +535,16 @@ fn banner_limits_width_and_keeps_the_project_visible() {
     assert!(joined_wide.contains("/Volumes/l/medal"), "{joined_wide}");
     assert!(!joined_wide.contains("cmds"), "{joined_wide}");
     assert!(joined_wide.contains("/model"), "{joined_wide}");
+    let mut with_skills = banner.clone();
+    with_skills.skill_count = 2;
+    let rendered_skills = render_banner(&with_skills, 90, &theme);
+    assert!(
+        rendered_skills
+            .iter()
+            .any(|line| line.to_string().contains("2 skills")
+                && line.to_string().contains("/skills"))
+    );
+
     let mut long = banner;
     long.workspace = format!("/tmp/{}/项目", "路径".repeat(30));
     long.sandbox_enabled = false;

@@ -488,6 +488,7 @@ fn compute_arg_candidates(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn static_arg_candidates(completer: SlashCompleterKind, needle: &str) -> Vec<CompletionItem> {
     match completer {
         SlashCompleterKind::PolicyMode => filter_static_choices(
@@ -524,6 +525,14 @@ fn static_arg_candidates(completer: SlashCompleterKind, needle: &str) -> Vec<Com
             &[
                 ("list", "List discovered instruction files"),
                 ("reload", "Rescan memory & custom commands"),
+            ],
+            needle,
+        ),
+        SlashCompleterKind::SkillAction => filter_choices_with_cont(
+            &[
+                ("list", "List discovered Agent Skills", false),
+                ("show", "Inspect details of a skill", true),
+                ("reload", "Rescan skills, memory & custom commands", false),
             ],
             needle,
         ),

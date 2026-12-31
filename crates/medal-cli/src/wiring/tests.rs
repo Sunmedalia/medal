@@ -233,7 +233,7 @@ async fn subagent_file_tracker_pool_isolates_sessions_and_enforces_strict_mode()
     let sandbox = build_sandbox_with_spill(&cfg, None).unwrap();
 
     let pool = Arc::new(SubagentFileTrackerPool::new(true));
-    let reg = build_subagent_base_registry(Arc::clone(&pool)).unwrap();
+    let reg = build_subagent_base_registry(Arc::clone(&pool), None).unwrap();
     let read_tool = reg.get("read_file").expect("read_file");
     let edit_tool = reg.get("edit_file").expect("edit_file");
 

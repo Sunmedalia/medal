@@ -147,6 +147,8 @@ pub struct BannerInfo {
     pub builtin_command_count: usize,
     /// 已发现自定义命令数。
     pub custom_command_count: usize,
+    /// 已发现 Agent Skill 数量。
+    pub skill_count: usize,
 }
 
 /// 附着的工作区文件/目录胶囊摘要。

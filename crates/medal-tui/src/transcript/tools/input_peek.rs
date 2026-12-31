@@ -29,6 +29,17 @@ pub(super) fn render_tool_input_peek(
             render_edit_input_details(&mut raw_lines, input, has_output, width, theme);
         }
         "write_file" => render_write_input_details(&mut raw_lines, input, has_output, width, theme),
+        "load_skill" => {
+            if let Some(name) = input.get("name").and_then(Value::as_str) {
+                push_input_line(
+                    &mut raw_lines,
+                    &format!("skill: {name}"),
+                    theme.tool_meta,
+                    width,
+                    theme,
+                );
+            }
+        }
         _ => {
             if input.as_object().is_none_or(|m| !m.is_empty()) {
                 let (pretty, _) = format_bounded_pretty_json(input);

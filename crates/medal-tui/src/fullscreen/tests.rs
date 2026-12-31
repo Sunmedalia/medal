@@ -23,6 +23,7 @@ fn fullscreen_test_state_with(use_color: bool, git_branch: Option<&str>) -> TuiS
         memory_count: 1,
         builtin_command_count: 30,
         custom_command_count: 0,
+        skill_count: 0,
     };
     let sess = TuiSessionInfo {
         session_id: SessionId::new(),

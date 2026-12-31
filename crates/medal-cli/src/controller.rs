@@ -35,10 +35,11 @@ use crate::config::{
 use crate::doctor::{StartupIssue, collect_diagnostics_async, execute_local_repair};
 use crate::editor::{CompletionSnapshot, SharedCompletionState};
 use crate::error::CliError;
-use crate::memory::{compose_system_prompt, discover_memory_files};
+use crate::memory::{compose_system_prompt_with_skills, discover_memory_files};
 use crate::prompt::compose_default_base_prompt;
 use crate::render::CommandSink;
-use crate::wiring::{WiredSession, build_provider_with_shared_client};
+use crate::skills::discover_skills;
+use crate::wiring::{WiredSession, build_provider_with_shared_client, skill_records_from_skills};
 
 /// 交互会话的统一前端无关控制器。
 pub struct SessionController {
@@ -130,7 +131,7 @@ impl SessionController {
         startup_issues: Vec<StartupIssue>,
     ) -> Self {
         let custom_commands = discover_custom_commands(&cfg.medal_home, &cfg.workspace_root);
-        let registry = SlashCommandRegistry::build(custom_commands);
+        let registry = SlashCommandRegistry::build_with_skills(custom_commands, cfg.skills.clone());
         let (model_ids, qualified_model_ids) = collect_ready_model_ids(
             &cfg,
             &catalog,
@@ -257,7 +258,22 @@ impl SessionController {
                     "will apply to new sessions; /new to start one"
                 };
                 renderer.write_notice(&format!(
-                    "reloaded {count} memory file(s) and {} custom command(s) ({suffix})",
+                    "reloaded {count} memory file(s), {} skill(s), and {} custom command(s) ({suffix})",
+                    self.cfg.skills.len(),
+                    self.registry.custom_command_count()
+                ))?;
+                Ok(CommandAction::Continue)
+            }
+            CommandAction::ReloadSkills => {
+                let (mem_count, applied_live) = self.reload_memory().await;
+                let suffix = if applied_live {
+                    "applied to current session"
+                } else {
+                    "will apply to new sessions; /new to start one"
+                };
+                renderer.write_notice(&format!(
+                    "reloaded {} skill(s), {mem_count} memory file(s), and {} custom command(s) ({suffix})",
+                    self.cfg.skills.len(),
                     self.registry.custom_command_count()
                 ))?;
                 Ok(CommandAction::Continue)
@@ -438,33 +454,93 @@ impl SessionController {
         renderer.render_event(&event)
     }
 
-    /// 从磁盘重新加载记忆文件与自定义 Markdown 命令，并在会话空闲时立即热更新系统提示词。
+    /// 从磁盘重新加载记忆文件、跨生态 Agent Skills 与自定义 Markdown 命令，并在会话空闲时立即热更新系统提示词
+    /// （若外部 Skill 只读根或 `load_skill` 工具注册状态变化，同步热更新沙箱与工具注册表）。
     ///
     /// 返回 `(加载的记忆文件数, 是否已实时应用到当前会话)`。
     pub async fn reload_memory(&mut self) -> (usize, bool) {
-        if self.cfg.load_project_memory {
-            self.cfg.memory_files =
-                discover_memory_files(&self.cfg.medal_home, &self.cfg.workspace_root);
+        let next_memories = if self.cfg.load_project_memory {
+            discover_memory_files(&self.cfg.medal_home, &self.cfg.workspace_root)
         } else {
-            self.cfg.memory_files.clear();
-        }
-        if self.cfg.using_default_system_prompt {
-            self.cfg.base_system_prompt =
-                compose_default_base_prompt(&self.cfg.workspace_root, self.cfg.sandbox_enabled);
-        }
-        self.cfg.system_prompt = compose_system_prompt(
-            &self.cfg.base_system_prompt,
+            Vec::new()
+        };
+        let next_skills = if self.cfg.load_skills {
+            discover_skills(&self.cfg.medal_home, &self.cfg.workspace_root)
+        } else {
+            Vec::new()
+        };
+        let next_base_prompt = if self.cfg.using_default_system_prompt {
+            compose_default_base_prompt(&self.cfg.workspace_root, self.cfg.sandbox_enabled)
+        } else {
+            self.cfg.base_system_prompt.clone()
+        };
+        let next_system_prompt = compose_system_prompt_with_skills(
+            &next_base_prompt,
             self.cfg.append_system_prompt.as_deref(),
-            &self.cfg.memory_files,
+            &next_memories,
+            &next_skills,
         );
-        let applied_live = self
-            .wired
-            .handle
-            .update_system_prompt(self.cfg.system_prompt.clone())
+
+        let mut next_cfg = self.cfg.clone();
+        next_cfg.policy_mode = self.policy_mode;
+        next_cfg.memory_files = next_memories;
+        next_cfg.skills = next_skills;
+        next_cfg.base_system_prompt = next_base_prompt;
+        next_cfg.system_prompt = next_system_prompt;
+
+        let next_external_roots = next_cfg.external_skill_roots();
+        let next_records = if next_cfg.load_skills {
+            skill_records_from_skills(&next_cfg.skills)
+        } else {
+            Vec::new()
+        };
+        let next_has_model_skills =
+            next_cfg.load_skills && next_records.iter().any(|r| !r.disable_model_invocation);
+        let needs_runtime_reconfigure = next_external_roots.as_slice()
+            != self.wired.applied_external_skill_roots()
+            || next_has_model_skills != self.wired.has_load_skill_tool();
+
+        let applied_live = if needs_runtime_reconfigure {
+            let live_provider = self.wired.provider();
+            match Box::pin(self.commit_runtime(
+                next_cfg.clone(),
+                medal_app::ChangeKind::RestoreBranch,
+                live_provider,
+                self.provider_ready,
+            ))
             .await
-            .is_ok();
+            {
+                Ok(_) => self
+                    .wired
+                    .handle
+                    .update_system_prompt(self.cfg.system_prompt.clone())
+                    .await
+                    .is_ok(),
+                Err(err) => {
+                    // `commit_runtime` 失败时已自动回滚共享 SkillStore，并保留 `wired` 已生效基线以便下次重试；
+                    // 仅更新 `self.cfg` 供后续 `/new` 会话直接生效。
+                    tracing::warn!(%err, "failed to reconfigure runtime after skill reload; keeping live sandbox/tools unchanged until retry or /new");
+                    self.cfg = next_cfg;
+                    false
+                }
+            }
+        } else {
+            self.cfg = next_cfg;
+            let prompt_ok = self
+                .wired
+                .handle
+                .update_system_prompt(self.cfg.system_prompt.clone())
+                .await
+                .is_ok();
+            if prompt_ok {
+                self.wired.skill_store().set(next_records);
+            }
+            prompt_ok
+        };
+
         let custom_cmds = discover_custom_commands(&self.cfg.medal_home, &self.cfg.workspace_root);
-        self.registry = SlashCommandRegistry::build(custom_cmds);
+        self.registry =
+            SlashCommandRegistry::build_with_skills(custom_cmds, self.cfg.skills.clone());
         self.refresh_completion_snapshot();
         (self.cfg.memory_files.len(), applied_live)
     }
@@ -476,10 +552,11 @@ impl SessionController {
         }
         self.cfg.base_system_prompt =
             compose_default_base_prompt(&self.cfg.workspace_root, self.cfg.sandbox_enabled);
-        self.cfg.system_prompt = compose_system_prompt(
+        self.cfg.system_prompt = compose_system_prompt_with_skills(
             &self.cfg.base_system_prompt,
             self.cfg.append_system_prompt.as_deref(),
             &self.cfg.memory_files,
+            &self.cfg.skills,
         );
         let _ = self
             .wired

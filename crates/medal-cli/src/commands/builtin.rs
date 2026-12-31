@@ -19,7 +19,7 @@ pub use diagnostics::{collect_doctor_report, collect_doctor_report_async};
 pub(crate) use diagnostics::{current_git_branch, current_git_branch_async};
 pub use export::render_export_content;
 pub use settings::format_config_report;
-pub use workspace::prepare_review_prompt;
+pub use workspace::{format_skill_detail, format_skills_list, prepare_review_prompt};
 
 /// 分派执行内建斜杠命令。
 #[allow(clippy::too_many_lines)]
@@ -108,6 +108,7 @@ pub async fn execute_builtin<S: CommandSink>(
         "review" => workspace::handle_review_cmd(args, ctx).await,
         "init" => Ok(workspace::handle_init_cmd(trimmed_opt.as_deref(), ctx)),
         "memory" => workspace::handle_memory_cmd(trimmed_opt.as_deref(), ctx),
+        "skills" => workspace::handle_skills_cmd(trimmed_opt.as_deref(), ctx),
         "paste-image" => {
             ctx.renderer.write_notice(
                 "/paste-image attaches clipboard screenshots directly in interactive TUI; in REPL you can also reference local images via @screenshot.png",

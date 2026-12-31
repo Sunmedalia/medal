@@ -10,8 +10,9 @@ use crate::auth::AuthStore;
 use crate::catalog_cache::{default_catalog_cache_path, default_medal_home};
 use crate::cli::{Cli, SandboxModeArg};
 use crate::error::CliError;
-use crate::memory::{MemoryFile, compose_system_prompt, discover_memory_files};
+use crate::memory::{MemoryFile, compose_system_prompt_with_skills, discover_memory_files};
 use crate::prompt::compose_default_base_prompt;
+use crate::skills::{Skill, discover_skills};
 
 use super::model::{EndpointScope, resolve_endpoint_and_key, resolve_model_entry};
 use super::{
@@ -187,7 +188,10 @@ pub fn resolve_config_with_auth(
         session_dir,
         cache_path,
         explicit_config_path: cli.config.clone(),
-        resume_prompt: if cli.system_prompt.is_some() || !prompt_mem.load_project_memory {
+        resume_prompt: if cli.system_prompt.is_some()
+            || !prompt_mem.load_project_memory
+            || !prompt_mem.load_skills
+        {
             ResumePrompt::Replace
         } else if cli.append_system_prompt.is_some() {
             ResumePrompt::Append
@@ -203,6 +207,8 @@ pub fn resolve_config_with_auth(
         ephemeral: cli.ephemeral,
         load_project_memory: prompt_mem.load_project_memory,
         memory_files: prompt_mem.memory_files,
+        load_skills: prompt_mem.load_skills,
+        skills: prompt_mem.skills,
         base_system_prompt: prompt_mem.base_system_prompt,
         using_default_system_prompt: prompt_mem.using_default_system_prompt,
         append_system_prompt: prompt_mem.append_system_prompt,
@@ -345,6 +351,8 @@ pub(super) fn resolve_max_tokens(
 struct ResolvedPromptMemory {
     load_project_memory: bool,
     memory_files: Vec<MemoryFile>,
+    load_skills: bool,
+    skills: Vec<Skill>,
     base_system_prompt: String,
     using_default_system_prompt: bool,
     append_system_prompt: Option<String>,
@@ -382,14 +390,23 @@ fn resolve_system_prompt_and_memory(
     } else {
         Vec::new()
     };
-    let system_prompt = compose_system_prompt(
+    let load_skills = !cli.no_skills && proj.load_skills.or(glob.load_skills).unwrap_or(true);
+    let skills = if load_skills {
+        discover_skills(medal_home, workspace_root)
+    } else {
+        Vec::new()
+    };
+    let system_prompt = compose_system_prompt_with_skills(
         &base_system_prompt,
         append_system_prompt.as_deref(),
         &memory_files,
+        &skills,
     );
     ResolvedPromptMemory {
         load_project_memory,
         memory_files,
+        load_skills,
+        skills,
         base_system_prompt,
         using_default_system_prompt,
         append_system_prompt,

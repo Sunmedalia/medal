@@ -6,7 +6,7 @@ use crate::error::CliError;
 use crate::render::CommandSink;
 use crate::wiring::{
     SessionWiringOptions, build_policy_engine, build_provider_with_shared_client,
-    build_runtime_config, build_sandbox_with_spill,
+    build_runtime_config, build_sandbox_with_spill, skill_records_from_skills,
 };
 use medal_app::{ChangeKind, RuntimeServices};
 use medal_protocol::AgentEvent;
@@ -328,24 +328,53 @@ impl SessionController {
         opts: SessionWiringOptions,
     ) -> Result<Vec<AgentEvent>, CliError> {
         let spill_path = self.wired.spill_dir_path();
-        let sandbox = build_sandbox_with_spill(&next_cfg, spill_path)?;
-        let policy = build_policy_engine(&next_cfg);
-        let (registry, compactor) = self
-            .wired
-            .rebuild_registry_and_compactor(&next_cfg, &provider, &sandbox, &policy, &opts)
-            .await?;
-
-        let runtime = build_runtime_config(&next_cfg, spill_path, self.wired.is_interactive());
-        let services = RuntimeServices {
-            provider,
-            compactor,
-            registry,
-            sandbox,
-            policy,
+        let next_external_skill_roots = next_cfg.external_skill_roots();
+        let next_skill_records = if next_cfg.load_skills {
+            skill_records_from_skills(&next_cfg.skills)
+        } else {
+            Vec::new()
         };
-        let events = services.apply(&self.wired.handle, &runtime, kind).await?;
+        let next_load_skill_registered = next_cfg.load_skills
+            && next_skill_records
+                .iter()
+                .any(|r| !r.disable_model_invocation);
+
+        let prev_skill_records = self.wired.skill_store().list();
+        self.wired.skill_store().set(next_skill_records);
+
+        let commit_res: Result<Vec<AgentEvent>, CliError> = async {
+            let sandbox = build_sandbox_with_spill(&next_cfg, spill_path)?;
+            let policy = build_policy_engine(&next_cfg);
+            let (registry, compactor) = self
+                .wired
+                .rebuild_registry_and_compactor(&next_cfg, &provider, &sandbox, &policy, &opts)
+                .await?;
+
+            let runtime = build_runtime_config(&next_cfg, spill_path, self.wired.is_interactive());
+            let services = RuntimeServices {
+                provider: Arc::clone(&provider),
+                compactor,
+                registry,
+                sandbox,
+                policy,
+            };
+            Ok(services.apply(&self.wired.handle, &runtime, kind).await?)
+        }
+        .await;
+
+        let events = match commit_res {
+            Ok(events) => events,
+            Err(err) => {
+                // 运行时拒绝或重建失败时回滚共享 SkillStore，确保其始终与 live 沙箱/工具注册表一致。
+                self.wired.skill_store().set(prev_skill_records);
+                return Err(err);
+            }
+        };
 
         // Actor 拒绝变更时，当前工具和前端继续使用原配置。
+        self.wired.set_provider(provider);
+        self.wired
+            .record_skill_runtime_state(next_external_skill_roots, next_load_skill_registered);
         self.wired
             .file_tracker()
             .set_require_read_before_edit(next_cfg.strict_read_before_edit);

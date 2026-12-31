@@ -149,9 +149,55 @@ impl BubblewrapSandbox {
         workspace_root: impl AsRef<Path>,
         mut config: BubblewrapConfig,
     ) -> Result<Self, SandboxError> {
-        let guard = WorkspacePathGuard::new(workspace_root)?
-            .with_read_only_roots(config.extra_read_only_paths.clone());
-        let canon_ws = guard.canonical_root().to_path_buf();
+        let base_guard = WorkspacePathGuard::new(workspace_root)?;
+        let canon_ws = base_guard.canonical_root().to_path_buf();
+
+        let mut denied_reads = Vec::new();
+        let extra_denied = std::mem::take(&mut config.denied_read_paths);
+        let mut default_denied = if config.deny_default_secret_reads {
+            default_denied_read_paths(&canon_ws)
+        } else {
+            Vec::new()
+        };
+        if config.deny_default_secret_reads {
+            #[cfg(unix)]
+            let uid = Some(rustix::process::getuid().as_raw());
+            #[cfg(not(unix))]
+            let uid = None;
+            let xdg_runtime = std::env::var_os("XDG_RUNTIME_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from);
+            default_denied.extend(default_linux_runtime_and_socket_masks(
+                &canon_ws,
+                uid,
+                xdg_runtime.as_deref(),
+            ));
+        }
+        for raw in default_denied.into_iter().chain(extra_denied) {
+            let resolved = canonicalize_or_parent(&raw);
+            if resolved.starts_with(&canon_ws) || canon_ws.starts_with(&resolved) {
+                continue;
+            }
+            if !denied_reads.contains(&resolved) {
+                denied_reads.push(resolved);
+            }
+        }
+
+        // 仅将不包裹工作区且不等于/包裹任何敏感拒读目录的额外只读根加入 WorkspacePathGuard
+        // （保留 `~/.claude/skills/<name>` 供进程内只读访问，拦截 `$HOME`/`~/.claude`/`~/.medal`/`~/.ssh`）。
+        let safe_extra_ro: Vec<PathBuf> = config
+            .extra_read_only_paths
+            .iter()
+            .filter(|raw| {
+                let resolved = canonicalize_or_parent(raw);
+                !canon_ws.starts_with(&resolved)
+                    && !denied_reads
+                        .iter()
+                        .any(|denied| denied == &resolved || denied.starts_with(&resolved))
+            })
+            .cloned()
+            .collect();
+        let guard = base_guard.with_read_only_roots(safe_extra_ro);
 
         // 自动探测旧版 bwrap（如 Ubuntu 22.04 的 bwrap 0.6.1，无 `--size` 选项），
         // 避免所有命令因 `Unknown option --size` 失败。
@@ -281,44 +327,27 @@ impl BubblewrapSandbox {
             }
         }
 
-        // 额外只读根目录（如位于 `/tmp` 下的 spill_dir）同步叠加 `--ro-bind`，
-        // 使其在隔离 `/tmp` tmpfs 或可写目录之上仍清晰只读可见。
+        // 额外只读根目录（如位于 `/tmp` 下的 spill_dir 或外部 skill 目录）同步叠加 `--ro-bind`，
+        // 使其在隔离 `/tmp` tmpfs 或可写目录之上仍清晰只读可见；
+        // 若某外部只读根位于敏感拒读目录内（例如 `~/.claude/skills/<name>` 位于 `~/.claude` 下）
+        // 或包裹工作区/可写根目录（如 `/tmp` 本身），则仅保留在 `WorkspacePathGuard` 供进程内使用，不向子进程挂载。
         for ro_root in guard.extra_read_only_roots() {
+            if canon_ws.starts_with(ro_root)
+                || config
+                    .extra_writable_paths
+                    .iter()
+                    .any(|writable| writable.starts_with(ro_root))
+                || denied_reads
+                    .iter()
+                    .any(|denied| ro_root.starts_with(denied) || denied.starts_with(ro_root))
+            {
+                continue;
+            }
             if !config.protected_read_only_subpaths.contains(ro_root) {
                 config.protected_read_only_subpaths.push(ro_root.clone());
             }
         }
 
-        let mut denied_reads = Vec::new();
-        let extra_denied = std::mem::take(&mut config.denied_read_paths);
-        let mut default_denied = if config.deny_default_secret_reads {
-            default_denied_read_paths(&canon_ws)
-        } else {
-            Vec::new()
-        };
-        if config.deny_default_secret_reads {
-            #[cfg(unix)]
-            let uid = Some(rustix::process::getuid().as_raw());
-            #[cfg(not(unix))]
-            let uid = None;
-            let xdg_runtime = std::env::var_os("XDG_RUNTIME_DIR")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from);
-            default_denied.extend(default_linux_runtime_and_socket_masks(
-                &canon_ws,
-                uid,
-                xdg_runtime.as_deref(),
-            ));
-        }
-        for raw in default_denied.into_iter().chain(extra_denied) {
-            let resolved = canonicalize_or_parent(&raw);
-            if resolved.starts_with(&canon_ws) || canon_ws.starts_with(&resolved) {
-                continue;
-            }
-            if !denied_reads.contains(&resolved) {
-                denied_reads.push(resolved);
-            }
-        }
         config.denied_read_paths = denied_reads;
         Ok(Self { guard, config })
     }

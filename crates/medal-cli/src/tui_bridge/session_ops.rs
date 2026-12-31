@@ -266,6 +266,7 @@ pub(crate) async fn sync_after_session_reset(ctx: &mut BridgeCtx) -> Result<(), 
         memory_count: ctx.ctrl.cfg.memory_files.len(),
         builtin_command_count: ctx.ctrl.registry.builtin_command_count(),
         custom_command_count: ctx.ctrl.registry.custom_command_count(),
+        skill_count: ctx.ctrl.cfg.skills.len(),
     };
     let entries = ctx.ctrl.wired.handle.active_branch().await?;
     let history = hydrate_from_entries(&entries, ctx.ctrl.cfg.catalog_entry.pricing);
@@ -348,6 +349,7 @@ pub(super) fn build_tui_config(ctrl: &SessionController) -> TuiConfig {
         memory_count: ctrl.cfg.memory_files.len(),
         builtin_command_count: ctrl.registry.builtin_command_count(),
         custom_command_count: ctrl.registry.custom_command_count(),
+        skill_count: ctrl.cfg.skills.len(),
     }
 }
 

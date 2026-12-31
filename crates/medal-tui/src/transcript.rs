@@ -130,12 +130,7 @@ pub fn render_banner(
     } else {
         rows.push(Line::from(Span::styled(workspace.to_owned(), theme.dim)));
     }
-    if !info.sandbox_enabled {
-        rows.push(Line::from(vec![
-            Span::raw(" ".repeat(mark_width)),
-            Span::styled("sandbox off", theme.warn),
-        ]));
-    }
+    append_banner_status_rows(&mut rows, info, framed, mark_width, theme);
     if !framed {
         return rows
             .iter()
@@ -168,6 +163,36 @@ pub fn render_banner(
     lines.push(Line::from(Span::styled(format!("╰{edge}╯"), theme.rule)));
     lines.push(Line::default());
     lines
+}
+
+fn append_banner_status_rows(
+    rows: &mut Vec<ratatui::text::Line<'static>>,
+    info: &BannerInfo,
+    framed: bool,
+    mark_width: usize,
+    theme: &ThemePalette,
+) {
+    use ratatui::text::{Line, Span};
+
+    if framed && info.skill_count > 0 {
+        let summary = if info.skill_count == 1 {
+            "1 skill".to_owned()
+        } else {
+            format!("{} skills", info.skill_count)
+        };
+        rows.push(Line::from(vec![
+            Span::raw(" ".repeat(mark_width)),
+            Span::styled("skills      ", theme.dim),
+            Span::styled(summary, theme.normal),
+            Span::styled("  /skills", theme.dim),
+        ]));
+    }
+    if !info.sandbox_enabled {
+        rows.push(Line::from(vec![
+            Span::raw(" ".repeat(mark_width)),
+            Span::styled("sandbox off", theme.warn),
+        ]));
+    }
 }
 
 /// 以紧凑模式将单条 [`TranscriptEntry`] 渲染为可刷入原生 Scrollback 的行序列。

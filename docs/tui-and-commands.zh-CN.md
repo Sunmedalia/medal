@@ -38,15 +38,17 @@
 
 ---
 
-## 32 个内建斜杠命令
+## 35 个内建斜杠命令
 
 | 分类 | 命令 |
 | :--- | :--- |
 | **会话与分支** | `/new`（`/clear`）、`/resume`（`/r`）、`/sessions`（`/history`）、`/fork`、`/rewind`（`/undo`）、`/rename`、`/export` |
 | **模型与权限** | `/model`（`/m`）、`/models`、`/login`、`/logout`、`/effort`（`/thinking`）、`/mode`、`/plan [off \| <task>]`、`/permissions`（`/perms`） |
 | **上下文与账单** | `/compact [focus]`、`/context`（`/ctx`）、`/cost`（`/usage`）、`/status`、`/todos` |
-| **研发工作流** | `/diff`、`/review`、`/init`、`/memory [list \| reload]` |
+| **研发工作流** | `/diff`、`/review`、`/init`、`/memory [list \| reload]`、`/skills [list \| show <name> \| reload]`（`/skill`）、`/bg`（`/jobs`）、`/paste-image` |
 | **界面与诊断** | `/tools`、`/settings`、`/fullscreen`（`/fs`）、`/statusbar`、`/config`、`/doctor`、`/help [cmd]`（`/?`）、`/exit`（`/quit`、`/q`） |
+
+> 提示：已发现的可交互 Agent Skills 也会自动注册为 `/<skill-name> [args]`（与内建或自定义命令重名时保留显式命名空间 `/skill:<name> [args]`）。
 
 ---
 

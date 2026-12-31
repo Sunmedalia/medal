@@ -14,6 +14,7 @@ use crate::catalog_cache::{default_medal_home, default_session_dir};
 use crate::cli::{Cli, SandboxModeArg};
 use crate::error::CliError;
 use crate::memory::MemoryFile;
+use crate::skills::Skill;
 
 use super::{
     ApiKeySource, ResumeConfig, ResumeFileConfig, SandboxPolicyConfig, SandboxPreferences,
@@ -95,6 +96,9 @@ pub struct FileConfig {
     /// 是否自动发现 `MEDAL.md` / `AGENTS.md` / `CLAUDE.md`（默认 `true`）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub load_project_memory: Option<bool>,
+    /// 是否自动发现跨生态 Agent Skills（默认 `true`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub load_skills: Option<bool>,
     /// 单步最大生成 Token 数。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
@@ -190,6 +194,7 @@ impl fmt::Debug for FileConfig {
             .field("system_prompt", &self.system_prompt)
             .field("append_system_prompt", &self.append_system_prompt)
             .field("load_project_memory", &self.load_project_memory)
+            .field("load_skills", &self.load_skills)
             .field("max_tokens", &self.max_tokens)
             .field("max_turn_steps", &self.max_turn_steps)
             .field("max_subagent_steps", &self.max_subagent_steps)
@@ -458,6 +463,10 @@ pub struct ResolvedConfig {
     pub load_project_memory: bool,
     /// 已加载的项目与用户记忆文件清单。
     pub memory_files: Vec<MemoryFile>,
+    /// 是否启用跨生态 Agent Skills 发现。
+    pub load_skills: bool,
+    /// 已发现的用户与项目 Agent Skills 清单。
+    pub skills: Vec<Skill>,
     /// 拼接记忆文件之前的基础系统提示词（便于 `/memory reload` 重装）。
     pub base_system_prompt: String,
     /// 当前是否使用内置默认系统提示词（未显式覆盖 `--system-prompt` 或配置文件 `system_prompt`）。
@@ -565,6 +574,26 @@ pub struct ResolvedConfig {
 }
 
 impl ResolvedConfig {
+    /// 返回位于工作区根目录之外的已发现 Skill 物理目录（供沙箱注册为只读白名单，避免覆盖工作区写权限）。
+    pub fn external_skill_roots(&self) -> Vec<PathBuf> {
+        if !self.load_skills {
+            return Vec::new();
+        }
+        let canon_ws = std::fs::canonicalize(&self.workspace_root)
+            .unwrap_or_else(|_| self.workspace_root.clone());
+        let mut roots = Vec::new();
+        for skill in &self.skills {
+            if !skill.dir.starts_with(&canon_ws)
+                && !canon_ws.starts_with(&skill.dir)
+                && skill.dir.is_dir()
+                && !roots.contains(&skill.dir)
+            {
+                roots.push(skill.dir.clone());
+            }
+        }
+        roots
+    }
+
     /// 将合并后的企业网络与超时配置转换为 [`HttpClientConfig`]，供主 Provider 与子代理连接池共用。
     pub fn http_client_config(&self) -> HttpClientConfig {
         let mut cfg = HttpClientConfig::new();
@@ -612,6 +641,8 @@ impl fmt::Debug for ResolvedConfig {
             .field("ephemeral", &self.ephemeral)
             .field("load_project_memory", &self.load_project_memory)
             .field("memory_files", &self.memory_files)
+            .field("load_skills", &self.load_skills)
+            .field("skills", &self.skills)
             .field(
                 "using_default_system_prompt",
                 &self.using_default_system_prompt,
@@ -699,10 +730,12 @@ pub(crate) fn resolve_session_dir(
 }
 
 #[derive(Debug, Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct SecurityOverrides {
     pub(crate) sandbox: Option<bool>,
     mode: Option<PolicyMode>,
     pub(crate) fullscreen: bool,
+    pub(crate) no_skills: bool,
     cli_max_turn_steps: Option<usize>,
 }
 
@@ -729,6 +762,7 @@ impl SecurityOverrides {
             sandbox,
             mode,
             fullscreen: cli.fullscreen,
+            no_skills: cli.no_skills,
             cli_max_turn_steps: cli.max_turns,
         }
     }
