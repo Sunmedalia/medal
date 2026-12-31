@@ -544,7 +544,10 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(ro_sb.build_policy_descriptor(false)["allow_unix_sockets"].is_empty());
+        assert_eq!(
+            ro_sb.build_policy_descriptor(false)["allow_unix_sockets"],
+            Vec::<String>::new()
+        );
     }
 
     #[tokio::test]

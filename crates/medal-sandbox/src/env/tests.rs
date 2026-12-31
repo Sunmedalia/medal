@@ -433,10 +433,22 @@ fn bypass_env_scrubs_llm_keys_while_preserving_host_credentials_and_proxies() {
 #[test]
 fn expand_host_socket_paths_rejects_root_and_home_and_expands_symlinks() {
     let ws = tempfile::tempdir().unwrap();
-    assert!(expand_host_socket_paths(Path::new("/"), ws.path()).is_empty());
-    assert!(expand_host_socket_paths(Path::new("~"), ws.path()).is_empty());
-    assert!(expand_allow_read_paths(Path::new("/"), ws.path()).is_empty());
-    assert!(expand_allow_read_paths(Path::new("~"), ws.path()).is_empty());
+    assert_eq!(
+        expand_host_socket_paths(Path::new("/"), ws.path()),
+        Vec::<PathBuf>::new()
+    );
+    assert_eq!(
+        expand_host_socket_paths(Path::new("~"), ws.path()),
+        Vec::<PathBuf>::new()
+    );
+    assert_eq!(
+        expand_allow_read_paths(Path::new("/"), ws.path()),
+        Vec::<PathBuf>::new()
+    );
+    assert_eq!(
+        expand_allow_read_paths(Path::new("~"), ws.path()),
+        Vec::<PathBuf>::new()
+    );
 
     // 必须同时拒绝 $HOME 的祖先目录（如 /Users、/home），防止一次清空全部 $HOME 凭据拒读规则
     if let Some(home) = std::env::var_os("HOME")
@@ -487,7 +499,13 @@ fn expand_host_socket_paths_rejects_root_and_home_and_expands_symlinks() {
         // 指向 `/` 的符号链接必须整条拒绝，绝不保留未解引用路径
         let evil_link = dir.path().join("root.sock");
         std::os::unix::fs::symlink(Path::new("/"), &evil_link).unwrap();
-        assert!(expand_host_socket_paths(&evil_link, ws.path()).is_empty());
-        assert!(expand_allow_read_paths(&evil_link, ws.path()).is_empty());
+        assert_eq!(
+            expand_host_socket_paths(&evil_link, ws.path()),
+            Vec::<PathBuf>::new()
+        );
+        assert_eq!(
+            expand_allow_read_paths(&evil_link, ws.path()),
+            Vec::<PathBuf>::new()
+        );
     }
 }

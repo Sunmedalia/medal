@@ -1056,7 +1056,7 @@ fn bwrap_supports_allow_read_paths_and_allow_unix_sockets_and_ignores_sockets_in
         },
     )
     .unwrap();
-    assert!(ro_sb.config.allow_unix_sockets.is_empty());
+    assert_eq!(ro_sb.config.allow_unix_sockets, Vec::<PathBuf>::new());
 }
 
 #[test]

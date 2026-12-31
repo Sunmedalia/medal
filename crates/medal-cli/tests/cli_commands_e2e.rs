@@ -1194,7 +1194,10 @@ allow_unix_sockets = ["{}"]
     let status_text = String::from_utf8(out)?;
     assert!(status_text.contains("Effective OS sandbox boundaries:"));
     assert!(ctrl.cfg.sandbox_prefs.allow_git_write);
-    assert!(!ctrl.cfg.sandbox_prefs.extra_writable_paths.is_empty());
+    assert_ne!(
+        ctrl.cfg.sandbox_prefs.extra_writable_paths,
+        Vec::<std::path::PathBuf>::new()
+    );
 
     // 拒绝不安全的根目录 `/`
     let mut err_buf = Vec::new();
@@ -1214,7 +1217,10 @@ allow_unix_sockets = ["{}"]
             .await?;
     }
     assert!(!ctrl.cfg.sandbox_prefs.allow_git_write);
-    assert!(ctrl.cfg.sandbox_prefs.extra_writable_paths.is_empty());
+    assert_eq!(
+        ctrl.cfg.sandbox_prefs.extra_writable_paths,
+        Vec::<std::path::PathBuf>::new()
+    );
     assert_eq!(ctrl.cfg.sandbox_prefs.allow_read_paths, vec![extra_read]);
 
     ctrl.wired.shutdown().await;

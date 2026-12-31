@@ -881,7 +881,7 @@ fn seatbelt_profile_supports_allow_read_paths_and_allow_unix_sockets_and_blocks_
         },
     )
     .unwrap();
-    assert!(ro_sb.config.allow_unix_sockets.is_empty());
+    assert_eq!(ro_sb.config.allow_unix_sockets, Vec::<PathBuf>::new());
 }
 
 #[cfg(target_os = "macos")]
