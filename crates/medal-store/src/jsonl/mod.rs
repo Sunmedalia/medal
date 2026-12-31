@@ -7,7 +7,7 @@
 //! 2. **崩溃恢复（Truncated & NUL Tail Recovery）**：若进程在写最后一行半途崩溃或掉电留下
 //!    尾部 `\0` 零字节块，默认忽略最后一条不完整/含 `\0` 尾行并在下次追加时安全截断回最近合法换行边界；
 //!    若中间行损坏或 `schema_version` 不兼容则返回 [`StoreError::CorruptedLog`]；
-//! 3. **Sidecar 元数据索引与单文件容错**：`list_sessions()` 维护原子写入的 `index.json`，
+//! 3. **Sidecar 元数据索引与单文件容错**：`list_sessions()` 合并原子发布的快照和增量文件，快照为 `index.json`，
 //!    按 `(mtime_secs, mtime_nanos, size)` 命中缓存，且单个损坏或版本不兼容文件仅记录告警跳过，
 //!    不影响其他健康会话的展示；新建会话文件后对父目录执行尽力而为的 `fsync`。
 

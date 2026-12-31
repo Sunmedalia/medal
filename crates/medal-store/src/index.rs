@@ -1,12 +1,14 @@
-//! Sidecar 会话元数据索引（`<root_dir>/index.json`）与原子持久化工具。
+//! Sidecar 会话元数据索引（`<root_dir>/index.json`）、有界增量与原子持久化工具。
 //!
 //! 用于消除 `list_sessions()` 每次对全目录 `.jsonl` 文件执行 O(S × E) 全量反序列化的瓶颈：
 //! 按 `(mtime_secs, mtime_nanos, size)` 校验缓存命中，仅在未命中或变更时解析单个日志文件，
 //! 并通过临时文件 + `sync_all` + 原子 `rename` + 父目录 `fsync` 保证崩溃一致性。
 
+mod delta;
+
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{File, Metadata, OpenOptions};
-use std::io::{BufWriter, ErrorKind, Write};
+use std::io::{BufWriter, ErrorKind, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
@@ -18,7 +20,7 @@ use crate::{build_session_meta_with_head, extract_title_from_blocks};
 
 /// Sidecar 索引文件名。
 pub(crate) const INDEX_FILE_NAME: &str = "index.json";
-/// 保护 `index.json` 跨进程读-改-写的独立锁文件（不以 `.jsonl` 结尾）。
+/// 保护 `index.json` 及其增量跨进程读-改-写的独立锁文件（不以 `.jsonl` 结尾）。
 const INDEX_LOCK_FILE_NAME: &str = ".index.lock";
 /// Sidecar 索引格式版本号（v2 新增 `provider` / `policy_mode` / `thinking_effort` 索引字段）。
 const INDEX_SCHEMA_VERSION: u16 = 2;
@@ -26,7 +28,7 @@ const INDEX_SCHEMA_VERSION: u16 = 2;
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// 用于校验 `.jsonl` 文件内容是否发生变化的轻量文件指纹 `(mtime_secs, mtime_nanos, size)`。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct FileStamp {
     pub(crate) mtime_secs: i64,
     pub(crate) mtime_nanos: u32,
@@ -201,12 +203,31 @@ pub(crate) fn lock_read_retry(
     }
 }
 
+// 在同一个文件描述符上读取快照和指纹，避免并发 rename 时混用两个版本。
+fn read_snapshot(path: &Path) -> std::io::Result<(Vec<u8>, FileStamp)> {
+    let mut file = File::open(path)?;
+    let stamp = FileStamp::from_metadata(&file.metadata()?);
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok((bytes, stamp))
+}
+
 /// 从磁盘加载 `index.json`；若缺失、损坏或版本不兼容则优雅回退为空索引。
 pub(crate) fn load_index_from_disk(root_dir: &Path) -> (SessionIndex, IndexLoadState) {
+    let (mut index, state, stamp) = load_snapshot(root_dir);
+    if let Some(stamp) = stamp {
+        delta::overlay(root_dir, stamp, &mut index);
+    }
+    (index, state)
+}
+
+fn load_snapshot(root_dir: &Path) -> (SessionIndex, IndexLoadState, Option<FileStamp>) {
     let path = root_dir.join(INDEX_FILE_NAME);
-    match std::fs::read(&path) {
-        Ok(bytes) => match serde_json::from_slice::<SessionIndex>(&bytes) {
-            Ok(index) if index.version == INDEX_SCHEMA_VERSION => (index, IndexLoadState::Valid),
+    match read_snapshot(&path) {
+        Ok((bytes, stamp)) => match serde_json::from_slice::<SessionIndex>(&bytes) {
+            Ok(index) if index.version == INDEX_SCHEMA_VERSION => {
+                (index, IndexLoadState::Valid, Some(stamp))
+            }
             Ok(index) => {
                 tracing::warn!(
                     path = %path.display(),
@@ -214,7 +235,7 @@ pub(crate) fn load_index_from_disk(root_dir: &Path) -> (SessionIndex, IndexLoadS
                     expected = INDEX_SCHEMA_VERSION,
                     "session index version mismatch; rebuilding index"
                 );
-                (SessionIndex::default(), IndexLoadState::Corrupted)
+                (SessionIndex::default(), IndexLoadState::Corrupted, None)
             }
             Err(err) => {
                 tracing::warn!(
@@ -222,11 +243,11 @@ pub(crate) fn load_index_from_disk(root_dir: &Path) -> (SessionIndex, IndexLoadS
                     error = %err,
                     "corrupted session index; rebuilding index"
                 );
-                (SessionIndex::default(), IndexLoadState::Corrupted)
+                (SessionIndex::default(), IndexLoadState::Corrupted, None)
             }
         },
         Err(err) if err.kind() == ErrorKind::NotFound => {
-            (SessionIndex::default(), IndexLoadState::Missing)
+            (SessionIndex::default(), IndexLoadState::Missing, None)
         }
         Err(err) => {
             tracing::warn!(
@@ -234,7 +255,7 @@ pub(crate) fn load_index_from_disk(root_dir: &Path) -> (SessionIndex, IndexLoadS
                 error = %err,
                 "failed to read session index; rebuilding index"
             );
-            (SessionIndex::default(), IndexLoadState::Corrupted)
+            (SessionIndex::default(), IndexLoadState::Corrupted, None)
         }
     }
 }
@@ -252,16 +273,35 @@ fn open_index_lock(root_dir: &Path) -> std::io::Result<fd_lock::RwLock<File>> {
 
 /// 通过同目录唯一临时文件 + `sync_all` + 原子 `rename` + 父目录 `fsync` 写入 `index.json`。
 fn write_index_atomic(root_dir: &Path, index: &SessionIndex) -> std::io::Result<()> {
+    write_atomic(root_dir, INDEX_FILE_NAME, |file| {
+        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+        serde_json::to_writer(&mut writer, index)?;
+        writer.flush()
+    })?;
+    // 快照已同步并替换。即使清理前退出，旧增量的快照指纹也会失配。
+    if let Err(err) = std::fs::remove_file(root_dir.join(delta::FILE_NAME))
+        && err.kind() != ErrorKind::NotFound
+    {
+        tracing::warn!(error=%err, "failed to remove obsolete session index delta");
+    }
+    Ok(())
+}
+
+fn write_atomic(
+    root_dir: &Path,
+    name: &str,
+    write: impl FnOnce(&mut File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     const MAX_TMP_ATTEMPTS: usize = 32;
 
     let pid = std::process::id();
-    let final_path = root_dir.join(INDEX_FILE_NAME);
+    let final_path = root_dir.join(name);
 
     let (tmp_path, mut tmp_file) = {
         let mut created = None;
         for _ in 0..MAX_TMP_ATTEMPTS {
             let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let candidate = root_dir.join(format!(".{INDEX_FILE_NAME}.{pid}.{seq}.tmp"));
+            let candidate = root_dir.join(format!(".{name}.{pid}.{seq}.tmp"));
             match OpenOptions::new()
                 .create_new(true)
                 .write(true)
@@ -283,14 +323,7 @@ fn write_index_atomic(root_dir: &Path, index: &SessionIndex) -> std::io::Result<
         })?
     };
 
-    let write_res = (|| -> std::io::Result<()> {
-        let mut writer = BufWriter::with_capacity(64 * 1024, &mut tmp_file);
-        serde_json::to_writer(&mut writer, index)?;
-        writer.flush()?;
-        drop(writer);
-        tmp_file.sync_all()?;
-        Ok(())
-    })();
+    let write_res = write(&mut tmp_file).and_then(|()| tmp_file.sync_all());
     drop(tmp_file);
 
     if let Err(err) = write_res {
@@ -376,7 +409,10 @@ impl IndexBatch {
             let previous = previous
                 .filter(|old| Some(old.stamp()) == prev_stamp)
                 .or_else(|| {
-                    load_index_from_disk(root_dir)
+                    delta::lookup(root_dir, &key).filter(|old| Some(old.stamp()) == prev_stamp)
+                })
+                .or_else(|| {
+                    load_snapshot(root_dir)
                         .0
                         .entries
                         .remove(&key)
@@ -420,29 +456,19 @@ impl IndexBatch {
         if self.pending.is_empty() {
             return Ok(());
         }
-        let pending = std::mem::take(&mut self.pending);
+        let mut pending = std::mem::take(&mut self.pending);
         self.writes = 0;
         let mut lock = open_index_lock(root_dir)?;
         with_write_lock(&mut lock, std::convert::identity, |_| {
-            let (mut index, _) = load_index_from_disk(root_dir);
-            let mut changed = false;
-            let mut published_key = None;
-            for (key, updated) in pending {
-                // 延迟刷盘前复查文件，跳过其他进程已经追加、删除或修复的会话。
-                if std::fs::metadata(root_dir.join(&key))
+            // 延迟刷盘前复查文件，跳过其他进程已经追加、删除或修复的会话。
+            pending.retain(|key, updated| {
+                std::fs::metadata(root_dir.join(key))
                     .is_ok_and(|m| FileStamp::from_metadata(&m) == updated.stamp())
-                {
-                    published_key = Some(key.clone());
-                    if index.entries.get(&key) != Some(&updated) {
-                        index.entries.insert(key, updated);
-                        changed = true;
-                    }
-                }
+            });
+            if let Some(key) = pending.keys().next_back().cloned() {
+                let mut published = delta::publish(root_dir, pending)?;
+                self.published = published.entries.remove_entry(&key);
             }
-            if changed {
-                write_index_atomic(root_dir, &index)?;
-            }
-            self.published = published_key.and_then(|key| index.entries.remove_entry(&key));
             Ok(())
         })
     }
