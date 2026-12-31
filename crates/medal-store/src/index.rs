@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{File, Metadata, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{BufWriter, ErrorKind, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
@@ -254,9 +254,6 @@ fn open_index_lock(root_dir: &Path) -> std::io::Result<fd_lock::RwLock<File>> {
 fn write_index_atomic(root_dir: &Path, index: &SessionIndex) -> std::io::Result<()> {
     const MAX_TMP_ATTEMPTS: usize = 32;
 
-    let bytes = serde_json::to_vec(index)
-        .map_err(|err| std::io::Error::new(ErrorKind::InvalidData, err))?;
-
     let pid = std::process::id();
     let final_path = root_dir.join(INDEX_FILE_NAME);
 
@@ -287,7 +284,10 @@ fn write_index_atomic(root_dir: &Path, index: &SessionIndex) -> std::io::Result<
     };
 
     let write_res = (|| -> std::io::Result<()> {
-        tmp_file.write_all(&bytes)?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, &mut tmp_file);
+        serde_json::to_writer(&mut writer, index)?;
+        writer.flush()?;
+        drop(writer);
         tmp_file.sync_all()?;
         Ok(())
     })();
@@ -345,6 +345,8 @@ pub(crate) fn persist_scanned_index(
 #[derive(Debug, Default)]
 pub(crate) struct IndexBatch {
     pending: BTreeMap<String, IndexedSession>,
+    // 仅保留一个已成功发布的基线，不参与下次刷盘合并。
+    published: Option<(String, IndexedSession)>,
     writes: usize,
 }
 
@@ -361,7 +363,7 @@ impl IndexBatch {
         repaired: bool,
     ) -> std::io::Result<()> {
         let key = session_file_key(&session_id);
-        let previous = self.pending.remove(&key);
+        let previous = self.take_baseline(&key);
         if repaired || matches!(entry.payload, EntryPayload::BranchSwitched { .. }) {
             // 修复可能使文件缩短，分叉则需要从活跃路径重新推导元数据。
             return invalidate(root_dir, &key);
@@ -380,7 +382,7 @@ impl IndexBatch {
                         .remove(&key)
                         .filter(|old| Some(old.stamp()) == prev_stamp)
                 });
-            previous.and_then(|old| apply_incremental_append(&old, entry, new_stamp))
+            previous.and_then(|old| apply_incremental_append(old, entry, new_stamp))
         };
         if let Some(updated) = updated {
             self.pending.insert(key, updated);
@@ -401,9 +403,16 @@ impl IndexBatch {
         Ok(())
     }
 
+    fn take_baseline(&mut self, key: &str) -> Option<IndexedSession> {
+        let published = self.published.take_if(|(cached, _)| cached == key);
+        self.pending
+            .remove(key)
+            .or_else(|| published.map(|(_, entry)| entry))
+    }
+
     pub(crate) fn remove(&mut self, root_dir: &Path, session_id: SessionId) -> std::io::Result<()> {
         let key = session_file_key(&session_id);
-        self.pending.remove(&key);
+        self.take_baseline(&key);
         invalidate(root_dir, &key)
     }
 
@@ -417,19 +426,23 @@ impl IndexBatch {
         with_write_lock(&mut lock, std::convert::identity, |_| {
             let (mut index, _) = load_index_from_disk(root_dir);
             let mut changed = false;
+            let mut published_key = None;
             for (key, updated) in pending {
                 // 延迟刷盘前复查文件，跳过其他进程已经追加、删除或修复的会话。
                 if std::fs::metadata(root_dir.join(&key))
                     .is_ok_and(|m| FileStamp::from_metadata(&m) == updated.stamp())
-                    && index.entries.get(&key) != Some(&updated)
                 {
-                    index.entries.insert(key, updated);
-                    changed = true;
+                    published_key = Some(key.clone());
+                    if index.entries.get(&key) != Some(&updated) {
+                        index.entries.insert(key, updated);
+                        changed = true;
+                    }
                 }
             }
             if changed {
                 write_index_atomic(root_dir, &index)?;
             }
+            self.published = published_key.and_then(|key| index.entries.remove_entry(&key));
             Ok(())
         })
     }
@@ -447,14 +460,13 @@ fn invalidate(root_dir: &Path, key: &str) -> std::io::Result<()> {
 }
 
 fn apply_incremental_append(
-    existing: &IndexedSession,
+    existing: IndexedSession,
     entry: &SessionEntry,
     new_stamp: FileStamp,
 ) -> Option<IndexedSession> {
     if existing.invalid {
         return None;
     }
-    let existing_meta = existing.meta.as_ref()?;
     if matches!(
         entry.payload,
         EntryPayload::BranchSwitched { .. } | EntryPayload::SessionCreated { .. }
@@ -465,7 +477,7 @@ fn apply_incremental_append(
         return None;
     }
 
-    let mut meta = existing_meta.clone();
+    let mut meta = existing.meta?;
     meta.updated_at_ms = entry.timestamp_ms;
     meta.entry_count = meta.entry_count.saturating_add(1);
 
@@ -724,7 +736,7 @@ mod tests {
             mtime_nanos: 0,
             size: 200,
         };
-        let after_model = apply_incremental_append(&indexed, &e_model, stamp1).unwrap();
+        let after_model = apply_incremental_append(indexed, &e_model, stamp1).unwrap();
         let meta1 = after_model.meta.as_ref().unwrap();
         assert_eq!(meta1.model, "gpt-6.3-astra");
         assert_eq!(meta1.provider.as_deref(), Some("openai"));
@@ -742,7 +754,7 @@ mod tests {
             mtime_nanos: 0,
             size: 300,
         };
-        let after_policy = apply_incremental_append(&after_model, &e_policy, stamp2).unwrap();
+        let after_policy = apply_incremental_append(after_model, &e_policy, stamp2).unwrap();
         assert_eq!(
             after_policy.meta.as_ref().unwrap().policy_mode,
             Some(PolicyMode::AutoEdit)
@@ -760,7 +772,7 @@ mod tests {
             mtime_nanos: 0,
             size: 400,
         };
-        let after_think = apply_incremental_append(&after_policy, &e_think, stamp3).unwrap();
+        let after_think = apply_incremental_append(after_policy, &e_think, stamp3).unwrap();
         assert_eq!(
             after_think.meta.as_ref().unwrap().thinking_effort,
             Some(ReasoningEffort::XHigh)
@@ -778,8 +790,72 @@ mod tests {
             mtime_nanos: 0,
             size: 500,
         };
-        let after_off = apply_incremental_append(&after_think, &e_think_off, stamp4).unwrap();
+        let after_off = apply_incremental_append(after_think, &e_think_off, stamp4).unwrap();
         assert_eq!(after_off.meta.as_ref().unwrap().thinking_effort, None);
+    }
+
+    #[test]
+    fn published_baseline_survives_sidecar_loss_but_not_deletion_or_external_append() {
+        let dir = tempdir().unwrap();
+        let sid = SessionId::new();
+        let key = session_file_key(&sid);
+        let path = dir.path().join(&key);
+        let save = |data: &str| {
+            std::fs::write(&path, data).unwrap();
+            FileStamp::from_metadata(&std::fs::metadata(&path).unwrap())
+        };
+        let root = SessionEntry::new(
+            None,
+            1,
+            EntryPayload::SessionCreated {
+                model: "m".into(),
+                provider: None,
+                system_prompt: String::new(),
+                workspace_root: None,
+                thinking: None,
+                policy_mode: None,
+            },
+        );
+        let rename = |parent, title: &str| {
+            SessionEntry::new(
+                Some(parent),
+                2,
+                EntryPayload::SessionRenamed {
+                    title: title.into(),
+                },
+            )
+        };
+        let mut batch = IndexBatch::default();
+        let stamp = save("1");
+        batch
+            .record(dir.path(), sid, &root, None, stamp, false)
+            .unwrap();
+        std::fs::remove_file(dir.path().join(INDEX_FILE_NAME)).unwrap();
+        let local = rename(root.id, "local");
+        let next = save("12");
+        batch
+            .record(dir.path(), sid, &local, Some(stamp), next, false)
+            .unwrap();
+        assert_eq!(batch.pending[&key].head_entry_id, Some(local.id));
+        batch.flush(dir.path()).unwrap();
+
+        // 其他进程先推进主日志并发布新基线，本实例须丢弃旧缓存。
+        let other = rename(local.id, "other");
+        let advanced = save("123");
+        let mut external = IndexBatch::default();
+        external
+            .record(dir.path(), sid, &other, Some(next), advanced, false)
+            .unwrap();
+        external.flush(dir.path()).unwrap();
+        let last = rename(other.id, "last");
+        batch
+            .record(dir.path(), sid, &last, Some(advanced), save("1234"), false)
+            .unwrap();
+        assert_eq!(batch.pending[&key].meta.as_ref().unwrap().entry_count, 4);
+        batch.flush(dir.path()).unwrap();
+        assert!(batch.published.is_some());
+        batch.remove(dir.path(), sid).unwrap();
+        assert!(batch.published.is_none());
     }
 
     #[test]
@@ -849,13 +925,12 @@ mod tests {
         // 先在本地 pending 中缓存 stamp1，未刷盘。
         let (meta0, head0) =
             build_session_meta_with_head(sid, std::slice::from_ref(&root)).unwrap();
-        let idx1 =
-            apply_incremental_append(&IndexedSession::new(stamp0, head0, meta0), &e1, stamp1)
-                .unwrap();
+        let idx1 = apply_incremental_append(IndexedSession::new(stamp0, head0, meta0), &e1, stamp1)
+            .unwrap();
         batch.pending.insert(key.clone(), idx1.clone());
 
         // 模拟另一进程将主日志与 index.json 推进到 stamp2。
-        let idx2 = apply_incremental_append(&idx1, &e2, stamp2).unwrap();
+        let idx2 = apply_incremental_append(idx1, &e2, stamp2).unwrap();
         let mut disk = SessionIndex::default();
         disk.entries.insert(key.clone(), idx2);
         write_index_atomic(dir.path(), &disk).unwrap();

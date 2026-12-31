@@ -11,7 +11,7 @@ mod index;
 mod jsonl;
 mod memory;
 
-use medal_protocol::{ContentBlock, EntryId, SessionEntry, SessionId, SessionMeta};
+use medal_protocol::{ContentBlock, SessionEntry, SessionId, SessionMeta};
 
 pub use blob::{DEFAULT_BLOB_OFFLOAD_THRESHOLD_BYTES, FileBlobStore, MemoryBlobStore, sha256_hex};
 pub use jsonl::JsonlSessionStore;
@@ -30,16 +30,7 @@ pub(crate) fn build_session_meta(
     medal_protocol::build_session_meta(session_id, entries)
 }
 
-/// 从会话事件流的当前活跃分支提取 [`SessionMeta`] 以及活跃分支头节点 ID（用于增量更新 sidecar 索引）。
-pub(crate) fn build_session_meta_with_head(
-    session_id: SessionId,
-    entries: &[SessionEntry],
-) -> Option<(SessionMeta, Option<EntryId>)> {
-    let active_entries = medal_protocol::extract_active_branch_entries(entries);
-    let active_head = active_entries.last().map(|entry| entry.id);
-    let meta = medal_protocol::build_session_meta(session_id, entries)?;
-    Some((meta, active_head))
-}
+pub(crate) use medal_protocol::build_session_meta_with_head;
 
 pub(crate) fn extract_title_from_blocks(blocks: &[ContentBlock]) -> Option<String> {
     medal_protocol::first_text_preview(blocks, 60)
