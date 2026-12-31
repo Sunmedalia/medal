@@ -43,10 +43,10 @@ enum SlotPos {
 impl SlotPos {
     const fn badge(self) -> &'static str {
         match self {
-            Self::Row1Left => "R1-L",
-            Self::Row1Right => "R1-R",
-            Self::Row2Left => "R2-L",
-            Self::Row2Right => "R2-R",
+            Self::Row1Left => "R1-A",
+            Self::Row1Right => "R1-B",
+            Self::Row2Left => "R2-A",
+            Self::Row2Right => "R2-B",
         }
     }
 }
@@ -528,7 +528,7 @@ impl StatusBarOverlayState {
             buf,
             &[
                 ("Space/←/→", "toggle/style"),
-                ("Tab", "slot"),
+                ("Tab", "group"),
                 ("[/]", "order"),
                 ("p", "preset"),
                 ("R", "reset"),
@@ -654,7 +654,7 @@ impl StatusBarOverlayState {
                 match self.config.effort_style {
                     EffortChartStyle::Dots => "Dots (●●●○○)".to_owned(),
                     EffortChartStyle::Bars => "Bars (▁▂▃▄▅)".to_owned(),
-                    EffortChartStyle::Text => "Badge (◔ ◑ ◕ ● ✦)".to_owned(),
+                    EffortChartStyle::Text => "Text (low, medium, high…)".to_owned(),
                 },
                 true,
             ),
@@ -662,9 +662,9 @@ impl StatusBarOverlayState {
                 "Token Usage Style".to_owned(),
                 match self.config.tokens_style {
                     TokenChartStyle::Bar => "Stacked Bar (▓▓▓▒░)".to_owned(),
-                    TokenChartStyle::Compact => "Compact (↑in ↓out)".to_owned(),
+                    TokenChartStyle::Compact => "Compact (in/out)".to_owned(),
                     TokenChartStyle::Total => "Total (15.6k tok)".to_owned(),
-                    TokenChartStyle::Detailed => "Detailed (in/out + ⚡)".to_owned(),
+                    TokenChartStyle::Detailed => "Detailed (in/out + cache)".to_owned(),
                 },
                 true,
             ),
@@ -770,7 +770,7 @@ mod tests {
         st.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
         assert_eq!(st.config.context_style, ContextChartStyle::Dots);
 
-        // Navigate down to first module (Mode); in 2-row mode Tab cycles R1-L -> R1-R -> R2-L
+        // Navigate down to first module (Mode); in 2-row mode Tab cycles R1-A -> R1-B -> R2-A
         st.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
         st.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(st.config.layout, StatusBarLayout::TwoLine);

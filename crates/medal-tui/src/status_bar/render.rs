@@ -1,6 +1,6 @@
 //! 状态栏行布局计算、实时预览与各槽位条目渲染。
 
-use medal_protocol::TokenUsage;
+use medal_protocol::{PolicyMode, TokenUsage};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
@@ -12,11 +12,9 @@ use crate::wrap::{
 };
 
 use super::widgets::{render_context_widget, render_effort_widget, render_tokens_widget};
-use super::{StatusBarConfig, StatusBarLayout, StatusBarView, StatusItemKind, merged_row_items};
+use super::{StatusBarConfig, StatusBarLayout, StatusBarView, StatusItemKind};
 
 const DEFAULT_MODEL_MAX_WIDTH: usize = 26;
-const ITEM_SEP: &str = " · ";
-const ITEM_SEP_W: usize = 3;
 
 /// 根据状态栏配置与当前交互状态计算应占终端行数（`0` / `1` / `2`）。
 pub fn desired_status_bar_height(
@@ -66,8 +64,7 @@ pub fn render_status_bar(
     }
 
     render_status_row(
-        &cfg.left,
-        &cfg.right,
+        [&cfg.left, &cfg.right],
         cfg,
         view,
         Rect::new(area.x, area.y, area.width, 1),
@@ -78,8 +75,7 @@ pub fn render_status_bar(
 
     if cfg.layout == StatusBarLayout::TwoLine && area.height >= 2 {
         render_status_row(
-            &cfg.second_left,
-            &cfg.second_right,
+            [&cfg.second_left, &cfg.second_right],
             cfg,
             view,
             Rect::new(area.x, area.y.saturating_add(1), area.width, 1),
@@ -149,8 +145,7 @@ pub fn render_status_bar_preview(
     };
 
     render_status_row(
-        &cfg.left,
-        &cfg.right,
+        [&cfg.left, &cfg.right],
         cfg,
         &preview,
         Rect::new(area.x, area.y, area.width, 1),
@@ -160,8 +155,7 @@ pub fn render_status_bar_preview(
     );
     if cfg.layout == StatusBarLayout::TwoLine && area.height >= 2 {
         render_status_row(
-            &cfg.second_left,
-            &cfg.second_right,
+            [&cfg.second_left, &cfg.second_right],
             cfg,
             &preview,
             Rect::new(area.x, area.y.saturating_add(1), area.width, 1),
@@ -172,11 +166,8 @@ pub fn render_status_bar_preview(
     }
 }
 
-#[expect(clippy::too_many_arguments, reason = "internal status row compositor")]
-#[allow(clippy::too_many_lines)]
 fn render_status_row(
-    left_kinds: &[StatusItemKind],
-    right_kinds: &[StatusItemKind],
+    groups: [&[StatusItemKind]; 2],
     cfg: &StatusBarConfig,
     view: &StatusBarView<'_>,
     row_rect: Rect,
@@ -184,179 +175,145 @@ fn render_status_row(
     theme: &ThemePalette,
     is_preview: bool,
 ) {
-    let w = usize::from(row_rect.width);
-    if w == 0 {
-        return;
-    }
-    let outer_pad = if w <= 10 { 0usize } else { 2usize };
-    let avail = w.saturating_sub(outer_pad.saturating_mul(2));
+    let width = usize::from(row_rect.width);
+    let pad = if width <= 10 { 0 } else { 2 };
+    let available = width - pad * 2;
 
-    // 去重并保持 left 优先于 right
-    let mut clean_left = Vec::with_capacity(left_kinds.len());
-    for &k in left_kinds {
-        if k != StatusItemKind::Help && !clean_left.contains(&k) {
-            clean_left.push(k);
-        }
-    }
-    let mut clean_right = Vec::with_capacity(right_kinds.len());
-    for &k in right_kinds {
-        if k != StatusItemKind::Help && !clean_left.contains(&k) && !clean_right.contains(&k) {
-            clean_right.push(k);
-        }
-    }
-
-    let merged = merged_row_items(&clean_left, &clean_right);
-    let model_in_right = clean_right.contains(&StatusItemKind::Model);
-    let mut model_budget = compute_row_model_budget(
-        &merged,
-        !clean_left.is_empty() && !clean_right.is_empty(),
-        cfg,
-        view,
-        theme,
-        is_preview,
-        avail,
-    );
-
-    let mut left_spans: Vec<Span<'static>> = Vec::new();
-    let mut left_used = 0usize;
-    let mut left_count = 0usize;
-    for &kind in &clean_left {
-        let Some(spans) = format_status_item(kind, cfg, view, theme, is_preview, model_budget)
-        else {
+    // 保留旧配置中的分组顺序，两组从行首连续排布。
+    let mut items: Vec<StatusBlock> = Vec::new();
+    for &kind in groups.into_iter().flatten() {
+        if items.iter().any(|item| item.kind == kind) {
             continue;
-        };
-        let block_w: usize = spans
+        }
+        if let Some(spans) = format_status_item(kind, cfg, view, theme, is_preview) {
+            items.push(StatusBlock { kind, spans });
+        }
+    }
+
+    if items.len() > 1 {
+        items.retain(|item| item.kind != StatusItemKind::Git || item.width() <= available);
+    }
+    let mut used = row_width(&items);
+    if used > available
+        && view.provider_ready
+        && let Some(item) = items.iter_mut().find(|i| i.kind == StatusItemKind::Model)
+        && let Some((_, short)) = crate::wrap::strip_model_vendor(view.model_id)
+    {
+        item.spans = vec![Span::styled(
+            truncate_str_to_width(short, DEFAULT_MODEL_MAX_WIDTH),
+            theme.info,
+        )];
+        used = row_width(&items);
+    }
+    while used > available && items.len() > 1 {
+        let Some((idx, item)) = items
             .iter()
-            .map(|s| display_width(s.content.as_ref()))
-            .sum();
-        let needed = if left_count == 0 {
-            block_w
-        } else {
-            ITEM_SEP_W.saturating_add(block_w)
-        };
-        if left_count > 0 && left_used.saturating_add(needed) > avail {
-            continue;
-        }
-        if left_count > 0 {
-            left_spans.push(Span::styled(ITEM_SEP, theme.dim));
-            left_used = left_used.saturating_add(ITEM_SEP_W);
-        }
-        left_spans.extend(spans);
-        left_used = left_used.saturating_add(block_w);
-        left_count += 1;
-    }
-
-    let min_gap = if left_count > 0 { 2usize } else { 0usize };
-    let right_avail = avail.saturating_sub(left_used).saturating_sub(min_gap);
-    if model_in_right && right_avail >= 4 {
-        model_budget = model_budget.min(right_avail);
-    }
-
-    let mut right_spans: Vec<Span<'static>> = Vec::new();
-    let mut right_used = 0usize;
-    let mut right_count = 0usize;
-    for &kind in &clean_right {
-        let Some(spans) = format_status_item(kind, cfg, view, theme, is_preview, model_budget)
+            .enumerate()
+            .rev()
+            .min_by_key(|(_, item)| item.priority(view))
         else {
-            continue;
+            break;
         };
-        let block_w: usize = spans
-            .iter()
-            .map(|s| display_width(s.content.as_ref()))
-            .sum();
-        let needed = if right_count == 0 {
-            block_w
+        let excess = used - available;
+        // 先缩短模型名，再考虑隐藏上下文。不要为费用等次要字段挤压模型名。
+        if item.kind == StatusItemKind::Context
+            && view.provider_ready
+            && let Some(model) = items.iter().position(|i| i.kind == StatusItemKind::Model)
+        {
+            let budget = items[model].width().saturating_sub(excess);
+            if budget >= 8 {
+                items[model].spans = vec![Span::styled(
+                    compact_model_display(view.model_id, budget),
+                    theme.info,
+                )];
+                break;
+            }
+        }
+        let room = item.width().saturating_sub(excess);
+        if item.kind == StatusItemKind::Git && room >= 10 {
+            let branch = view.git_branch.unwrap_or_default();
+            items[idx].spans = vec![Span::styled(
+                format!("({})", truncate_str_to_width(branch, room - 2)),
+                theme.dim,
+            )];
+        } else if item.kind == StatusItemKind::Model && room >= 6 && view.provider_ready {
+            items[idx].spans = vec![Span::styled(
+                compact_model_display(view.model_id, room),
+                theme.info,
+            )];
         } else {
-            ITEM_SEP_W.saturating_add(block_w)
-        };
-        if (left_count > 0 || right_count > 0) && right_used.saturating_add(needed) > right_avail {
-            continue;
+            items.remove(idx);
         }
-        if right_count > 0 {
-            right_spans.push(Span::styled(ITEM_SEP, theme.dim));
-            right_used = right_used.saturating_add(ITEM_SEP_W);
-        }
-        right_spans.extend(spans);
-        right_used = right_used.saturating_add(block_w);
-        right_count += 1;
+        used = row_width(&items);
     }
 
-    if left_count == 0 && right_count == 0 {
-        return;
-    }
-
-    let mut line_spans = Vec::new();
-    if outer_pad > 0 {
-        line_spans.push(Span::raw(" ".repeat(outer_pad)));
-    }
-    line_spans.extend(left_spans);
-    if right_count > 0 {
-        let gap = avail.saturating_sub(left_used).saturating_sub(right_used);
-        if gap > 0 {
-            line_spans.push(Span::raw(" ".repeat(gap)));
+    let mut spans = vec![Span::raw(" ".repeat(pad))];
+    let mut prev = None;
+    for item in &items {
+        let sep = separator(prev, item);
+        if !sep.is_empty() {
+            spans.push(Span::styled(sep, theme.dim));
         }
-        line_spans.extend(right_spans);
+        spans.extend(item.spans.iter().cloned());
+        prev = Some(item);
     }
-
-    truncate_line_to_width(&Line::from(line_spans), row_rect.width).render(row_rect, buf);
+    truncate_line_to_width(&Line::from(spans), row_rect.width).render(row_rect, buf);
 }
 
-fn compute_row_model_budget(
-    kinds: &[StatusItemKind],
-    has_split_gap: bool,
-    cfg: &StatusBarConfig,
-    view: &StatusBarView<'_>,
-    theme: &ThemePalette,
-    is_preview: bool,
-    avail: usize,
-) -> usize {
-    let Some(model_pos) = kinds.iter().position(|&k| k == StatusItemKind::Model) else {
-        return DEFAULT_MODEL_MAX_WIDTH;
-    };
-    let mut widths: Vec<(usize, usize)> = Vec::new();
-    for (idx, &k) in kinds.iter().enumerate() {
-        if k == StatusItemKind::Model {
-            continue;
-        }
-        if let Some(spans) =
-            format_status_item(k, cfg, view, theme, is_preview, DEFAULT_MODEL_MAX_WIDTH)
-        {
-            let block_w: usize = spans
-                .iter()
-                .map(|s| display_width(s.content.as_ref()))
-                .sum();
-            widths.push((idx, block_w));
-        }
+struct StatusBlock {
+    kind: StatusItemKind,
+    spans: Vec<Span<'static>>,
+}
+
+impl StatusBlock {
+    fn width(&self) -> usize {
+        self.spans
+            .iter()
+            .map(|s| display_width(s.content.as_ref()))
+            .sum()
     }
 
-    let desired_min = crate::wrap::strip_model_vendor(view.model_id)
-        .map_or_else(
-            || display_width(view.model_id),
-            |(_, short)| display_width(short),
-        )
-        .clamp(8, DEFAULT_MODEL_MAX_WIDTH);
-    loop {
-        let non_model_sum: usize = widths.iter().map(|(_, w)| *w).sum();
-        let visible_blocks = widths.len().saturating_add(1);
-        let sep_count = visible_blocks.saturating_sub(1);
-        let sep_cols = if has_split_gap && sep_count > 0 {
-            sep_count.saturating_mul(ITEM_SEP_W).saturating_sub(1)
-        } else {
-            sep_count.saturating_mul(ITEM_SEP_W)
-        };
-        let used_without_model = non_model_sum.saturating_add(sep_cols);
-        let rem = avail.saturating_sub(used_without_model);
-        if rem >= desired_min {
-            return DEFAULT_MODEL_MAX_WIDTH.min(rem);
+    fn priority(&self, view: &StatusBarView<'_>) -> u8 {
+        use StatusItemKind as K;
+        match self.kind {
+            K::Sandbox => 12,
+            K::Mode if view.policy_mode != PolicyMode::Standard => 11,
+            K::Context if view.context_utilization_percent >= 85 => 10,
+            K::Model => 9,
+            K::Context => 8,
+            K::BackgroundJobs => 7,
+            K::Effort => 6,
+            K::Mode => 5,
+            K::Workspace => 4,
+            K::Git => 3,
+            K::Session | K::ScreenMode => 2,
+            K::Tokens => 1,
+            K::Cost | K::Help => 0,
         }
-        if let Some((last_idx, _)) = widths.last().copied()
-            && last_idx > model_pos
-        {
-            widths.pop();
-            continue;
-        }
-        return DEFAULT_MODEL_MAX_WIDTH.min(rem.max(8));
     }
+}
+
+fn separator(prev: Option<&StatusBlock>, item: &StatusBlock) -> &'static str {
+    let Some(prev) = prev else { return "" };
+    if matches!(
+        (prev.kind, item.kind),
+        (StatusItemKind::Model, StatusItemKind::Effort)
+            | (StatusItemKind::Workspace, StatusItemKind::Git)
+    ) {
+        " "
+    } else {
+        " · "
+    }
+}
+
+fn row_width(items: &[StatusBlock]) -> usize {
+    let mut prev = None;
+    let mut width = 0;
+    for item in items {
+        width += display_width(separator(prev, item)) + item.width();
+        prev = Some(item);
+    }
+    width
 }
 
 fn format_status_item(
@@ -365,7 +322,6 @@ fn format_status_item(
     view: &StatusBarView<'_>,
     theme: &ThemePalette,
     is_preview: bool,
-    model_max_width: usize,
 ) -> Option<Vec<Span<'static>>> {
     match kind {
         StatusItemKind::Mode => {
@@ -382,11 +338,11 @@ fn format_status_item(
         StatusItemKind::Model => {
             if view.provider_ready {
                 Some(vec![Span::styled(
-                    compact_model_display(view.model_id, model_max_width),
-                    theme.dim,
+                    compact_model_display(view.model_id, DEFAULT_MODEL_MAX_WIDTH),
+                    theme.info,
                 )])
             } else {
-                Some(vec![Span::styled("No API key", theme.warn)])
+                Some(vec![Span::styled("No API key", theme.dim)])
             }
         }
         StatusItemKind::Effort => {
@@ -421,13 +377,13 @@ fn format_status_item(
             .filter(|c| c.is_finite() && *c > 0.0)
             .map(|cost| vec![Span::styled(format!("${cost:.3}"), theme.dim)]),
         StatusItemKind::Workspace => Some(vec![Span::styled(
-            format!("⌂ {}", truncate_str_to_width(view.workspace_name, 18)),
-            theme.dim,
+            truncate_str_to_width(view.workspace_name, 18),
+            theme.normal,
         )]),
         StatusItemKind::Git => view
             .git_branch
             .filter(|b| !b.is_empty())
-            .map(|b| vec![Span::styled(format!("⎇ {b}"), theme.dim)]),
+            .map(|b| vec![Span::styled(format!("({b})"), theme.dim)]),
         StatusItemKind::Session => {
             let s = view.session_id.to_string();
             Some(vec![Span::styled(
@@ -446,14 +402,14 @@ fn format_status_item(
         StatusItemKind::BackgroundJobs => {
             if let Some(summary) = view.bg_jobs_summary.filter(|s| !s.trim().is_empty()) {
                 Some(vec![Span::styled(
-                    format!("⚙ {}", truncate_str_to_width(summary, 20)),
+                    truncate_str_to_width(summary, 20),
                     theme.info,
                 )])
             } else if view.bg_job_count > 0 {
                 let label = if view.bg_job_count == 1 {
-                    "⚙ 1 bg".to_owned()
+                    "1 job".to_owned()
                 } else {
-                    format!("⚙ {} bg", view.bg_job_count)
+                    format!("{} jobs", view.bg_job_count)
                 };
                 Some(vec![Span::styled(label, theme.info)])
             } else {

@@ -1,4 +1,4 @@
-//! 多行输入编辑器的视觉折行布局缓存、行内令牌高亮与极简上下细线（Claude Code / Pi 风格）渲染。
+//! 多行输入编辑器的视觉折行布局缓存、行内令牌高亮与输入区渲染。
 
 use medal_protocol::PolicyMode;
 use ratatui::buffer::Buffer;
@@ -8,7 +8,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::chrome::render_hairline_rule;
+use crate::chrome::{render_hairline_rule, render_hairline_with_label_rect};
 use crate::theme::ThemePalette;
 use crate::wrap::{display_width, grapheme_display_width};
 
@@ -70,7 +70,7 @@ impl ComposerState {
         }
     }
 
-    /// 渲染极简上下细线（无左右侧框）与模式感知着色的多行输入框，并返回相对视口起点的硬件光标位置。
+    /// 渲染多行输入框，并返回相对视口起点的硬件光标位置。
     pub fn render(
         &self,
         area: Rect,
@@ -78,25 +78,39 @@ impl ComposerState {
         theme: &ThemePalette,
         ctx: ComposerRenderCtx<'_>,
     ) -> Option<(u16, u16)> {
+        self.render_with_scroll_hint(area, buf, theme, ctx).0
+    }
+
+    /// 返回光标和当前帧可点击的剩余行数区域。
+    pub(crate) fn render_with_scroll_hint(
+        &self,
+        area: Rect,
+        buf: &mut Buffer,
+        theme: &ThemePalette,
+        ctx: ComposerRenderCtx<'_>,
+    ) -> (Option<(u16, u16)>, Rect) {
         if area.width < 4 || area.height == 0 {
-            return None;
+            return (None, Rect::ZERO);
+        }
+        let surface = theme.composer_surface();
+        if let Some(style) = surface {
+            buf.set_style(area, style);
         }
         if area.height < 3 || area.width < 7 {
-            return Some(self.render_borderless_compact(area, buf, theme, ctx));
+            return (
+                Some(self.render_borderless_compact(area, buf, theme, ctx)),
+                Rect::ZERO,
+            );
         }
-        let (rule_style, left_badge) =
-            composer_rule_style_and_badge(self.is_shell_mode(), ctx.policy_mode, theme);
         let inner_w = Self::inner_width_for(area.width);
         let layout = self.cached_visual_layout(inner_w);
 
-        render_composer_top_rule(
+        let scroll_hint = render_composer_top_rule(
             area,
             buf,
-            left_badge,
             layout.rows.len(),
             ctx.copy_notice,
             ctx.scroll_below,
-            rule_style,
             theme,
         );
 
@@ -132,17 +146,19 @@ impl ComposerState {
             )
         });
 
-        let bottom_y = area.y.saturating_add(area.height.saturating_sub(1));
-        render_hairline_rule(
-            Rect::new(area.x, bottom_y, area.width, 1),
-            buf,
-            rule_style,
-            None,
-            None,
-        );
+        if surface.is_none() {
+            let bottom_y = area.bottom() - 1;
+            render_hairline_rule(
+                Rect::new(area.x, bottom_y, area.width, 1),
+                buf,
+                theme.rule,
+                None,
+                None,
+            );
+        }
 
         if let Some(pos) = search_cursor {
-            return Some(pos);
+            return (Some(pos), scroll_hint);
         }
 
         let rel_row = layout.cursor_row.saturating_sub(scroll_row);
@@ -156,7 +172,7 @@ impl ComposerState {
             .saturating_add(2)
             .saturating_add(u16::try_from(layout.cursor_col).unwrap_or(0))
             .min(max_cx);
-        Some((cursor_x, cursor_y))
+        (Some((cursor_x, cursor_y)), scroll_hint)
     }
 
     fn render_borderless_compact(
@@ -175,7 +191,7 @@ impl ComposerState {
         } else {
             0
         };
-        let prompt_glyph = composer_prompt_glyph(self.is_shell_mode(), ctx.busy, theme);
+        let prompt_glyph = composer_prompt_glyph(self.is_shell_mode(), ctx, theme);
         if area.height == 1
             && let Some(rs) = &self.reverse_search
         {
@@ -202,7 +218,7 @@ impl ComposerState {
                 ));
             } else if visual_idx == 0 && self.text.is_empty() {
                 let placeholder = if let Some(msg) = ctx.copy_notice {
-                    format!("✓ {msg}")
+                    msg.to_owned()
                 } else {
                     composer_placeholder(ctx.busy, ctx.provider_ready).to_owned()
                 };
@@ -251,7 +267,7 @@ impl ComposerState {
         visible_rows: usize,
         scroll_row: usize,
     ) {
-        let prompt_glyph = composer_prompt_glyph(self.is_shell_mode(), ctx.busy, theme);
+        let prompt_glyph = composer_prompt_glyph(self.is_shell_mode(), ctx, theme);
 
         for idx in 0..visible_rows {
             let row_y = area
@@ -343,14 +359,27 @@ impl ComposerState {
     }
 }
 
-fn composer_prompt_glyph(shell_mode: bool, busy: bool, theme: &ThemePalette) -> Span<'static> {
-    if shell_mode {
-        Span::styled("! ", theme.shell_accent)
-    } else if busy {
-        Span::styled("↳ ", theme.accent)
-    } else {
-        Span::styled("❯ ", theme.user_bar)
-    }
+fn composer_prompt_glyph(
+    shell_mode: bool,
+    ctx: ComposerRenderCtx<'_>,
+    theme: &ThemePalette,
+) -> Span<'static> {
+    // 权限名称只在状态栏显示。绕过审批时，即使隐藏状态栏也保留提示色。
+    let style = match ctx.policy_mode {
+        PolicyMode::DangerouslyBypassAll => theme.error,
+        PolicyMode::BypassApprovals => theme.warn,
+        _ if shell_mode => theme.shell_accent,
+        _ if ctx.busy => theme.accent,
+        _ => theme.user_bar,
+    };
+    Span::styled(
+        if ctx.busy && !shell_mode {
+            "↳ "
+        } else {
+            "› "
+        },
+        style,
+    )
 }
 
 const fn composer_placeholder(busy: bool, provider_ready: bool) -> &'static str {
@@ -359,64 +388,46 @@ const fn composer_placeholder(busy: bool, provider_ready: bool) -> &'static str 
     } else if !provider_ready {
         "Press Enter to connect"
     } else {
-        "Ask anything…"
+        "Ask anything · / for commands"
     }
 }
 
-fn composer_rule_style_and_badge(
-    shell_mode: bool,
-    policy_mode: PolicyMode,
-    theme: &ThemePalette,
-) -> (Style, Option<(&'static str, Style)>) {
-    if shell_mode {
-        (
-            theme.shell_accent,
-            Some(("Local shell", theme.shell_accent)),
-        )
-    } else if policy_mode == PolicyMode::Plan {
-        (theme.warn, Some(("Plan mode", theme.warn)))
-    } else if policy_mode == PolicyMode::AutoEdit {
-        (theme.success, None)
-    } else if policy_mode == PolicyMode::BypassApprovals {
-        (theme.warn, None)
-    } else if policy_mode == PolicyMode::DangerouslyBypassAll {
-        (theme.error, Some(("YOLO bypass", theme.error)))
-    } else {
-        (theme.rule, None)
-    }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal composer top rule renderer"
-)]
 fn render_composer_top_rule(
     area: Rect,
     buf: &mut Buffer,
-    left_badge: Option<(&str, Style)>,
     visual_line_count: usize,
     copy_notice: Option<&str>,
     scroll_below: Option<usize>,
-    rule_style: Style,
     theme: &ThemePalette,
-) {
+) -> Rect {
+    let scroll_below = scroll_below.filter(|&n| n > 0 && copy_notice.is_none());
     let owned_right: Option<(String, Style)> = if let Some(msg) = copy_notice {
-        Some((format!("✓ {msg}"), theme.success))
-    } else if let Some(below) = scroll_below.filter(|&n| n > 0) {
+        Some((msg.to_owned(), theme.success))
+    } else if let Some(below) = scroll_below {
         Some((format!("↓ {below} lines · End"), theme.info))
     } else if visual_line_count > 1 {
         Some((format!("{visual_line_count} lines"), theme.dim))
     } else {
         None
     };
-    let right_ref = owned_right.as_ref().map(|(s, st)| (s.as_str(), *st));
-    render_hairline_rule(
-        Rect::new(area.x, area.y, area.width, 1),
-        buf,
-        rule_style,
-        left_badge,
-        right_ref,
-    );
+    let top = Rect::new(area.x, area.y, area.width, 1);
+    let label_rect = if theme.composer_surface().is_none() {
+        let right = owned_right.as_ref().map(|(s, st)| (s.as_str(), *st));
+        render_hairline_with_label_rect(top, buf, theme.rule, None, right)
+    } else if let Some((text, style)) = owned_right {
+        let label = Line::from(vec![Span::raw("  "), Span::styled(text, style)]);
+        let clipped = crate::wrap::truncate_line_to_width(&label, area.width);
+        let width = u16::try_from(clipped.width()).unwrap_or(area.width);
+        clipped.render(top, buf);
+        Rect::new(area.x + 2, area.y, width.saturating_sub(2), 1)
+    } else {
+        Rect::ZERO
+    };
+    if scroll_below.is_some() {
+        label_rect
+    } else {
+        Rect::ZERO
+    }
 }
 
 fn expand_tabs(text: &str) -> String {

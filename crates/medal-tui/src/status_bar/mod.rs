@@ -60,14 +60,14 @@ pub enum EffortChartStyle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TokenChartStyle {
-    /// 带缓存/输入/输出占比条状图（`↑12.4k ↓3.2k ▓▓▓▒░`）。
+    /// 带缓存/输入/输出占比条状图（`12.4k in 3.2k out ▓▓▓▒░`）。
     Bar,
-    /// 紧凑箭头摘要（默认，`↑12.4k ↓3.2k`）。
+    /// 紧凑用量摘要（默认，`12.4k in 3.2k out`）。
     #[default]
     Compact,
     /// 单值总量摘要（`15.6k tok`）。
     Total,
-    /// 详细数字与缓存命中率（`in:12.4k out:3.2k 68%⚡`）。
+    /// 详细数字与缓存命中率（`in:12.4k out:3.2k cache:68%`）。
     Detailed,
 }
 
@@ -97,7 +97,7 @@ pub enum StatusItemKind {
     Session,
     /// 当前画面模式徽标（`INLINE` / `FULL`）。
     ScreenMode,
-    /// 活跃后台 Shell 任务数量或摘要（如 `⚙ 2 bg`）。
+    /// 活跃后台 Shell 任务数量或摘要（如 `2 jobs`）。
     BackgroundJobs,
     /// 已弃用的 `/help` 快捷键提示（仅保留反序列化兼容，不再渲染或展示于配置界面）。
     Help,
@@ -143,7 +143,7 @@ impl StatusItemKind {
 /// 一键预设样式方案。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusBarPreset {
-    /// 均衡单行布局（条状上下文 + 圆点 Effort）。
+    /// 均衡单行布局（文字指标与 Token 总量）。
     Balanced,
     /// 丰富双行布局（含堆叠 Token 条、工作区、Git、会话 ID 与模式徽标）。
     Rich,
@@ -193,16 +193,16 @@ pub struct StatusBarConfig {
     pub enabled: bool,
     /// 单行或双行布局。
     pub layout: StatusBarLayout,
-    /// 第一行左侧模块列表（按渲染顺序）。
+    /// 第一行 A 组模块列表（按渲染顺序）。
     #[serde(deserialize_with = "deserialize_status_items")]
     pub left: Vec<StatusItemKind>,
-    /// 第一行右侧模块列表（按渲染顺序）。
+    /// 第一行 B 组模块列表（紧接 A 组）。
     #[serde(deserialize_with = "deserialize_status_items")]
     pub right: Vec<StatusItemKind>,
-    /// 第二行左侧模块列表（仅 `TwoLine` 生效）。
+    /// 第二行 A 组模块列表（仅 `TwoLine` 生效）。
     #[serde(deserialize_with = "deserialize_status_items")]
     pub second_left: Vec<StatusItemKind>,
-    /// 第二行右侧模块列表（仅 `TwoLine` 生效）。
+    /// 第二行 B 组模块列表（仅 `TwoLine` 生效）。
     #[serde(deserialize_with = "deserialize_status_items")]
     pub second_right: Vec<StatusItemKind>,
     /// 上下文窗口占用指示图样式。
@@ -235,6 +235,7 @@ impl StatusBarConfig {
                     StatusItemKind::Mode,
                     StatusItemKind::Sandbox,
                     StatusItemKind::BackgroundJobs,
+                    StatusItemKind::Workspace,
                     StatusItemKind::Git,
                 ],
                 right: vec![
@@ -244,13 +245,13 @@ impl StatusBarConfig {
                     StatusItemKind::Tokens,
                     StatusItemKind::Cost,
                 ],
-                second_left: vec![StatusItemKind::Workspace, StatusItemKind::Session],
+                second_left: vec![StatusItemKind::Session],
                 second_right: vec![StatusItemKind::ScreenMode],
-                context_style: ContextChartStyle::Bar,
+                context_style: ContextChartStyle::Text,
                 context_bar_width: 8,
                 context_show_tokens: false,
-                effort_style: EffortChartStyle::Dots,
-                tokens_style: TokenChartStyle::Compact,
+                effort_style: EffortChartStyle::Text,
+                tokens_style: TokenChartStyle::Total,
             },
             StatusBarPreset::Rich => Self {
                 enabled: true,
@@ -320,7 +321,7 @@ impl StatusBarConfig {
         }
     }
 
-    /// 识别当前配置所属的预设（精确比对左右槽位，并自动过滤已弃用的 `Help` 项）。
+    /// 识别当前配置所属的预设（精确比对各组顺序，并自动过滤已弃用的 `Help` 项）。
     pub fn matching_preset(&self) -> Option<StatusBarPreset> {
         let clean = |items: &[StatusItemKind]| -> Vec<StatusItemKind> {
             let mut out = Vec::with_capacity(items.len());
@@ -358,19 +359,6 @@ impl StatusBarConfig {
                 && self.tokens_style == preset.tokens_style
         })
     }
-}
-
-pub(crate) fn merged_row_items(
-    left: &[StatusItemKind],
-    right: &[StatusItemKind],
-) -> Vec<StatusItemKind> {
-    let mut out = Vec::with_capacity(left.len().saturating_add(right.len()));
-    for &kind in left.iter().chain(right.iter()) {
-        if kind != StatusItemKind::Help && !out.contains(&kind) {
-            out.push(kind);
-        }
-    }
-    out
 }
 
 /// 供状态栏渲染器读取的只读快照视图（解耦纯渲染与完整状态机）。

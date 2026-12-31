@@ -2,7 +2,6 @@
 
 mod hydrate;
 pub use hydrate::hydrate_from_entries;
-use std::fmt::Write as _;
 
 use medal_core::{ContextBreakdown, ThinkingMode};
 use medal_protocol::{ModelPricing, WireProtocol};
@@ -48,8 +47,27 @@ pub use model::*;
 pub(crate) use tools::format_bounded_pretty_json_with_limit;
 use tools::render_tool_execution_progressive;
 pub use tools::{format_shell_command_lines, format_tool_header};
-/// 自适应高信息密度极简细线欢迎卡片（宽屏 ≥ 72 列为双栏卡片，窄屏自动折叠，使用单列字符避免终端宽窄差异）。
-#[allow(clippy::too_many_lines)]
+
+/// 将绶带和奖章嵌入摘要原有的四行。反显箭头沿用终端背景色。
+fn medal_mark(theme: &ThemePalette) -> [ratatui::text::Line<'static>; 4] {
+    use ratatui::{
+        style::Modifier,
+        text::{Line, Span},
+    };
+
+    [
+        Line::from(Span::styled(" ▀█▄ ▄█▀   ", theme.info)),
+        Line::from(Span::styled("  ▄███▄    ", theme.brand)),
+        Line::from(vec![
+            Span::styled(" ███", theme.brand),
+            Span::styled("❯", theme.brand.add_modifier(Modifier::REVERSED)),
+            Span::styled("███   ", theme.brand),
+        ]),
+        Line::from(Span::styled("  ▀███▀    ", theme.brand)),
+    ]
+}
+
+/// 启动摘要。窄终端省去边框，目录过长时优先保留项目名。
 pub fn render_banner(
     info: &BannerInfo,
     width: u16,
@@ -57,207 +75,124 @@ pub fn render_banner(
 ) -> Vec<ratatui::text::Line<'static>> {
     use ratatui::text::{Line, Span};
 
-    let w = usize::from(width.max(12));
+    let framed = width >= 40;
+    let inner = if framed { width.min(64) - 6 } else { width };
+    let mark = (width >= 52).then(|| medal_mark(theme));
+    let mark_width = mark.as_ref().map_or(0, |lines| lines[0].width());
+    let text_width = usize::from(inner) - mark_width;
+    let budget = if framed { text_width - 12 } else { text_width };
+    let mut title = Vec::new();
+    if mark.is_none() {
+        title.push(Span::styled("❯ ", theme.brand));
+    }
+    title.push(Span::styled("medal", theme.bold));
+    title.push(Span::styled(format!(" v{}", info.version), theme.dim));
+    let mut rows = vec![Line::from(title)];
+    let mut model = Vec::new();
+    if framed {
+        rows.push(Line::default());
+        model.push(Span::styled("model       ", theme.dim));
+    }
+    if info.provider_ready {
+        let (_, effort) = effort_level_and_label(info.thinking, info.effort.as_deref());
+        model.push(Span::styled(
+            compact_model_display(&info.model_id, budget.min(26)),
+            theme.normal,
+        ));
+        if effort != "off"
+            && model.iter().map(Span::width).sum::<usize>() + 1 + display_width(&effort)
+                <= text_width
+        {
+            model.push(Span::styled(format!(" {effort}"), theme.dim));
+        }
+        if framed && model.iter().map(Span::width).sum::<usize>() + 8 <= text_width {
+            model.push(Span::styled("  /model", theme.dim));
+        }
+    } else {
+        model.push(Span::styled("/login", theme.accent));
+        model.push(Span::styled(" to connect", theme.dim));
+    }
     let workspace = std::path::Path::new(&info.workspace)
         .file_name()
         .and_then(|v| v.to_str())
-        .filter(|s| !s.is_empty())
         .unwrap_or(&info.workspace);
-    let (policy_lbl, policy_st) = theme.policy_badge(info.policy_mode);
-    let (_, effort_lbl) = effort_level_and_label(info.thinking, info.effort.as_deref());
-
-    // 窄屏紧凑折叠（< 72 列）
-    if w < 72 {
-        let model_tag = if info.provider_ready {
-            let short = compact_model_display(&info.model_id, w.saturating_sub(24).max(10));
-            if effort_lbl == "off" {
-                format!("  ·  {short}")
-            } else {
-                format!("  ·  {short} ({effort_lbl})")
-            }
+    rows.push(Line::from(model));
+    if framed {
+        let path = if display_width(&info.workspace) <= budget {
+            info.workspace.as_str()
         } else {
-            "  ·  /login".to_owned()
+            workspace
         };
-        let branch = info
-            .git_branch
-            .as_deref()
-            .filter(|b| !b.is_empty())
-            .map_or_else(String::new, |b| format!(" ({b})"));
-        let mut rows = vec![
-            Line::from(vec![
-                Span::styled("  ╲ ╱  ", theme.accent),
-                Span::styled("medal", theme.bold),
-                Span::styled(format!(" v{}", info.version), theme.dim),
-                Span::styled(
-                    model_tag,
-                    if info.provider_ready {
-                        theme.dim
-                    } else {
-                        theme.warn
-                    },
-                ),
-            ]),
-            Line::from(vec![
-                Span::styled("   ◉   ", theme.warn),
-                Span::styled(format!("{workspace}{branch}  ·  "), theme.dim),
-                Span::styled(policy_lbl, policy_st),
-            ]),
-        ];
-        if w >= 36 {
-            rows.push(Line::from(Span::styled("─".repeat(w), theme.rule)));
-        }
+        rows.push(Line::from(vec![
+            Span::styled("directory   ", theme.dim),
+            Span::styled(path.to_owned(), theme.normal),
+        ]));
+    } else {
+        rows.push(Line::from(Span::styled(workspace.to_owned(), theme.dim)));
+    }
+    append_banner_status_rows(&mut rows, info, framed, mark_width, theme);
+    if !framed {
         return rows
-            .into_iter()
-            .map(|line| truncate_line_to_width(&line, width))
+            .iter()
+            .map(|row| truncate_line_to_width(row, width))
             .collect();
     }
-
-    // 宽屏双栏极简细线欢迎卡片（Claude Code / Codex 风格）
-    let card_w = w.min(104);
-    let left_col_w = (card_w.saturating_sub(3) * 54 / 100).max(34);
-    let right_col_w = card_w.saturating_sub(left_col_w + 3);
-
-    // 顶部细线：── ╲ ╱ medal v0.0.4 ───────────────────
-    let title_spans_w = display_width("── ")
-        + display_width("╲ ╱ ")
-        + display_width("medal")
-        + display_width(&format!(" v{} ", info.version));
-    let top_fill = card_w.saturating_sub(title_spans_w);
-    let top_line = Line::from(vec![
-        Span::styled("── ", theme.rule),
-        Span::styled("╲ ╱ ", theme.accent),
-        Span::styled("medal", theme.bold),
-        Span::styled(format!(" v{} ", info.version), theme.dim),
-        Span::styled("─".repeat(top_fill), theme.rule),
-    ]);
-
-    // Row 1 Left: ◉ <model> · <effort>  OR  ⚠ No provider · /login
-    let r1_left = if info.provider_ready {
-        let model_budget = left_col_w.saturating_sub(18).max(12);
-        let short_model = compact_model_display(&info.model_id, model_budget);
-        let mut s = vec![
-            Span::styled("  ◉  ", theme.warn),
-            Span::styled(short_model, theme.bold),
-        ];
-        if effort_lbl != "off" {
-            let (lvl, _) = effort_level_and_label(info.thinking, info.effort.as_deref());
-            let (_, _, eff_st) = theme.effort_badge(lvl);
-            s.push(Span::styled(" · ", theme.dim));
-            s.push(Span::styled(effort_lbl, eff_st));
+    if let Some(mark) = mark {
+        for (row, mut prefix) in rows.iter_mut().zip(mark) {
+            prefix.spans.append(&mut row.spans);
+            *row = prefix;
         }
-        s
-    } else {
-        vec![
-            Span::styled("  ⚠  ", theme.warn),
-            Span::styled("No provider connected", theme.warn),
-            Span::styled(" · ", theme.dim),
-            Span::styled("/login", theme.key_hint),
-        ]
-    };
-
-    // Row 2 Left: <workspace> (<branch>) · <policy>
-    let mut r2_left = vec![
-        Span::raw("     "),
-        Span::styled(
-            truncate_str_to_width(workspace, left_col_w.saturating_sub(24).max(10)),
-            theme.normal,
-        ),
-    ];
-    if let Some(b) = info.git_branch.as_deref().filter(|b| !b.is_empty()) {
-        r2_left.push(Span::styled(
-            format!(" ({})", truncate_str_to_width(b, 16)),
-            theme.dim,
-        ));
     }
-    r2_left.push(Span::styled(" · ", theme.dim));
-    r2_left.push(Span::styled(policy_lbl, policy_st));
+    let content = rows
+        .iter()
+        .map(Line::width)
+        .max()
+        .unwrap_or(0)
+        .max(36)
+        .min(usize::from(inner));
+    let edge = "─".repeat(content + 4);
+    let mut lines = vec![Line::from(Span::styled(format!("╭{edge}╮"), theme.rule))];
+    for row in rows {
+        let row = truncate_line_to_width(&row, inner);
+        let padding = " ".repeat(content.saturating_sub(row.width()));
+        let mut spans = vec![Span::styled("│  ", theme.rule)];
+        spans.extend(row.spans);
+        spans.push(Span::styled(format!("{padding}  │"), theme.rule));
+        lines.push(Line::from(spans));
+    }
+    lines.push(Line::from(Span::styled(format!("╰{edge}╯"), theme.rule)));
+    lines.push(Line::default());
+    lines
+}
 
-    // Row 3 Left: sandbox + memory + commands
-    let cmd_summary = if info.custom_command_count > 0 {
-        format!(
-            "{}+{} cmds",
-            info.builtin_command_count, info.custom_command_count
-        )
-    } else {
-        format!("{} cmds", info.builtin_command_count)
-    };
-    let mem_summary = if info.memory_count == 1 {
-        "1 memory".to_owned()
-    } else {
-        format!("{} memory", info.memory_count)
-    };
-    let skill_summary = match info.skill_count {
-        0 => String::new(),
-        1 => " · 1 skill".to_owned(),
-        n => format!(" · {n} skills"),
-    };
-    let (sb_lbl, sb_st) = if info.sandbox_enabled {
-        ("sandbox on", theme.dim)
-    } else {
-        ("sandbox off", theme.warn)
-    };
-    let r3_left = vec![
-        Span::raw("     "),
-        Span::styled(sb_lbl, sb_st),
-        Span::styled(
-            format!(" · {mem_summary}{skill_summary} · {cmd_summary}"),
-            theme.dim,
-        ),
-    ];
+fn append_banner_status_rows(
+    rows: &mut Vec<ratatui::text::Line<'static>>,
+    info: &BannerInfo,
+    framed: bool,
+    mark_width: usize,
+    theme: &ThemePalette,
+) {
+    use ratatui::text::{Line, Span};
 
-    // Right column: high-signal shortcut hints
-    let r1_right = vec![
-        Span::styled("/model", theme.key_hint),
-        Span::styled(" switch  · ", theme.dim),
-        Span::styled("Shift+Tab", theme.key_hint),
-        Span::styled(" mode", theme.dim),
-    ];
-    let r2_right = vec![
-        Span::styled("@file", theme.key_hint),
-        Span::styled(" attach  · ", theme.dim),
-        Span::styled("!cmd", theme.key_hint),
-        Span::styled(" local shell", theme.dim),
-    ];
-    let r3_right = vec![
-        Span::styled("Ctrl+O", theme.key_hint),
-        Span::styled(" inspect · ", theme.dim),
-        Span::styled("/help", theme.key_hint),
-        Span::styled(" shortcuts", theme.dim),
-    ];
-
-    let merge_cols = |left: Vec<Span<'static>>, right: Vec<Span<'static>>| -> Line<'static> {
-        let l_clipped = truncate_line_to_width(
-            &Line::from(left),
-            u16::try_from(left_col_w).unwrap_or(u16::MAX),
-        );
-        let l_used: usize = l_clipped
-            .spans
-            .iter()
-            .map(|s| display_width(s.content.as_ref()))
-            .sum();
-        let l_pad = left_col_w.saturating_sub(l_used);
-        let r_clipped = truncate_line_to_width(
-            &Line::from(right),
-            u16::try_from(right_col_w).unwrap_or(u16::MAX),
-        );
-        let mut spans = l_clipped.spans;
-        if l_pad > 0 {
-            spans.push(Span::raw(" ".repeat(l_pad)));
-        }
-        spans.push(Span::styled(" │ ", theme.rule));
-        spans.extend(r_clipped.spans);
-        truncate_line_to_width(&Line::from(spans), width)
-    };
-
-    let bottom_line = Line::from(Span::styled("─".repeat(card_w), theme.rule));
-
-    vec![
-        truncate_line_to_width(&top_line, width),
-        merge_cols(r1_left, r1_right),
-        merge_cols(r2_left, r2_right),
-        merge_cols(r3_left, r3_right),
-        truncate_line_to_width(&bottom_line, width),
-    ]
+    if framed && info.skill_count > 0 {
+        let summary = if info.skill_count == 1 {
+            "1 skill".to_owned()
+        } else {
+            format!("{} skills", info.skill_count)
+        };
+        rows.push(Line::from(vec![
+            Span::raw(" ".repeat(mark_width)),
+            Span::styled("skills      ", theme.dim),
+            Span::styled(summary, theme.normal),
+            Span::styled("  /skills", theme.dim),
+        ]));
+    }
+    if !info.sandbox_enabled {
+        rows.push(Line::from(vec![
+            Span::raw(" ".repeat(mark_width)),
+            Span::styled("sandbox off", theme.warn),
+        ]));
+    }
 }
 
 /// 以紧凑模式将单条 [`TranscriptEntry`] 渲染为可刷入原生 Scrollback 的行序列。
@@ -402,6 +337,12 @@ pub(crate) fn render_entry_progressive(
         }
         TranscriptEntry::UserMessage { text, attachments } => {
             render_user_message(&mut out, text, attachments, w, theme);
+            // 整行着色，不向消息正文添加占位空格。条目间的空行保持默认底色。
+            if let Some(surface) = theme.composer_surface() {
+                for (line, _) in &mut out {
+                    line.style = surface;
+                }
+            }
         }
         TranscriptEntry::Thinking {
             text,
@@ -472,6 +413,7 @@ pub(crate) fn render_entry_progressive(
             *usage,
             *duration_ms,
             *estimated_cost_usd,
+            w,
             theme,
         ),
     }
@@ -490,10 +432,10 @@ fn render_user_message(
     theme: &ThemePalette,
 ) {
     use ratatui::text::{Line, Span};
-    let cont = Span::styled("▎  ", theme.user_bar);
+    let cont = Span::raw("  ");
     for (idx, raw_line) in text.lines().enumerate() {
         let prefix = if idx == 0 {
-            Span::styled("▎❯ ", theme.user_bar)
+            Span::styled("› ", theme.user_bar)
         } else {
             cont.clone()
         };
@@ -506,7 +448,7 @@ fn render_user_message(
         ));
     }
     if text.trim().is_empty() {
-        push_hard_line(out, Line::from(Span::styled("▎❯", theme.user_bar)));
+        push_hard_line(out, Line::from(Span::styled("›", theme.user_bar)));
     }
     for att in attachments {
         let label = if att.is_dir {
@@ -629,7 +571,7 @@ fn render_local_shell(
     if let Some(msg) = notice {
         push_hard_line(
             out,
-            Line::from(Span::styled(format!("  ⎿ {msg}"), theme.dim)),
+            Line::from(Span::styled(format!("  └ {msg}"), theme.dim)),
         );
     }
 }
@@ -661,8 +603,8 @@ fn render_command_report(
     push_span_col(
         &mut h_spans,
         &mut h_col,
-        format!("{marker}── {title} ──"),
-        theme.info,
+        format!("{marker}{title}"),
+        theme.bold,
     );
     if in_fullscreen && is_peek {
         push_span_col(&mut h_spans, &mut h_col, "  ".to_owned(), theme.dim);
@@ -852,10 +794,7 @@ fn render_setup_card(
     push_hard_line(
         out,
         truncate_line_to_width(
-            &Line::from(vec![
-                Span::styled("⚠ ", theme.warn),
-                Span::styled(title.to_owned(), theme.warn),
-            ]),
+            &Line::from(Span::styled(title.to_owned(), theme.warn)),
             width,
         ),
     );
@@ -889,7 +828,7 @@ fn render_setup_card(
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn format_compact_tokens(n: u64) -> String {
+pub(crate) fn format_compact_tokens(n: u64) -> String {
     if n >= 1_000_000 {
         format!("{:.1}M", (n as f64) / 1_000_000.0)
     } else if n >= 1_000 {
@@ -901,13 +840,13 @@ fn format_compact_tokens(n: u64) -> String {
 
 fn stop_reason_tag(stop_reason: StopReason) -> Option<(&'static str, bool)> {
     match stop_reason {
-        StopReason::MaxTokens => Some(("⚠ max tokens", true)),
+        StopReason::MaxTokens => Some(("max tokens", true)),
         StopReason::StopSequence => Some(("stop sequence", false)),
-        StopReason::Refusal => Some(("⚠ refusal", true)),
-        StopReason::PauseTurn => Some(("⏸ paused", false)),
-        StopReason::MaxSteps => Some(("⚠ max steps", true)),
-        StopReason::Failed => Some(("✗ failed", true)),
-        StopReason::Cancelled => Some(("⏸ interrupted", false)),
+        StopReason::Refusal => Some(("refusal", true)),
+        StopReason::PauseTurn => Some(("paused", false)),
+        StopReason::MaxSteps => Some(("max steps", true)),
+        StopReason::Failed => Some(("failed", true)),
+        StopReason::Cancelled => Some(("interrupted", false)),
         // EndTurn / ToolUse 等常规结束态不输出冗余标签
         _ => None,
     }
@@ -919,6 +858,7 @@ fn render_turn_summary(
     usage: TokenUsage,
     duration_ms: u64,
     estimated_cost_usd: Option<f64>,
+    width: u16,
     theme: &ThemePalette,
 ) {
     use ratatui::text::{Line, Span};
@@ -929,24 +869,7 @@ fn render_turn_summary(
         .checked_div(total_in)
         .unwrap_or(0);
     let dur = format_duration_tenths(duration_ms);
-    let mut metrics = if usage.cache_read_tokens > 0 {
-        format!(
-            "{dur} · ↑{} ({hit_pct}% cached) ↓{}",
-            format_compact_tokens(total_in),
-            format_compact_tokens(usage.output_tokens)
-        )
-    } else {
-        format!(
-            "{dur} · ↑{} ↓{}",
-            format_compact_tokens(total_in),
-            format_compact_tokens(usage.output_tokens)
-        )
-    };
-    if let Some(usd) = estimated_cost_usd {
-        let _ = write!(metrics, " · ~${usd:.4}");
-    }
-
-    let mut spans = vec![Span::styled("  ", theme.dim)];
+    let mut spans = vec![Span::styled("─ ", theme.rule)];
     if let Some((tag, is_warn)) = stop_reason_tag(stop_reason) {
         spans.push(Span::styled(
             tag,
@@ -954,11 +877,40 @@ fn render_turn_summary(
         ));
         spans.push(Span::styled(" · ", theme.dim));
     }
-    spans.push(Span::styled(metrics, theme.dim));
-    push_hard_line(out, Line::from(spans));
+    let elapsed = if width >= 30 && stop_reason == StopReason::EndTurn {
+        format!("Worked for {dur}")
+    } else {
+        dur
+    };
+    spans.push(Span::styled(elapsed, theme.dim));
+    let mut line = Line::from(spans);
+    let mut add_metric = |value: String| {
+        if line.width() + 3 + display_width(&value) <= usize::from(width) {
+            line.spans
+                .push(Span::styled(format!(" · {value}"), theme.dim));
+        }
+    };
+    if total_in > 0 || usage.output_tokens > 0 {
+        add_metric(format!(
+            "{} in / {} out",
+            format_compact_tokens(total_in),
+            format_compact_tokens(usage.output_tokens)
+        ));
+    }
+    if usage.cache_read_tokens > 0 {
+        add_metric(format!("{hit_pct}% cached"));
+    }
+    if let Some(usd) = estimated_cost_usd.filter(|v| v.is_finite() && *v > 0.0) {
+        let cost = format!("~${usd:.4}");
+        add_metric(cost.trim_end_matches('0').trim_end_matches('.').to_owned());
+    }
+    push_hard_line(out, truncate_line_to_width(&line, width));
 }
 
-fn format_duration_tenths(duration_ms: u64) -> String {
+pub(crate) fn format_duration_tenths(duration_ms: u64) -> String {
+    if duration_ms >= 60_000 {
+        return format!("{}m {:02}s", duration_ms / 60_000, duration_ms / 1000 % 60);
+    }
     let tenths = duration_ms / 100;
     format!("{}.{}s", tenths / 10, tenths % 10)
 }

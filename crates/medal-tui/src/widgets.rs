@@ -15,7 +15,7 @@ use crate::popup::{
 };
 use crate::state::{TuiState, TurnPhase};
 use crate::status_bar::{desired_status_bar_height, render_status_bar};
-use crate::transcript::format_shell_command_lines;
+use crate::transcript::{format_duration_tenths, format_shell_command_lines};
 use crate::wrap::{compact_model_display, truncate_line_to_width, truncate_str_to_width};
 
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -90,7 +90,7 @@ pub fn render_inline_viewport(
     );
 
     let max_body_h = screen_height.saturating_sub(footer_h).max(2);
-    let (active_h, comp_h, comp_max) = if let Some(overlay) = &state.overlay {
+    let (active_h, comp_h) = if let Some(overlay) = &state.overlay {
         let cap = remaining_h
             .saturating_sub(status_h)
             .saturating_sub(queue_h)
@@ -99,7 +99,7 @@ pub fn render_inline_viewport(
         let h = overlay
             .desired_height(area.width, cap, &state.theme)
             .min(cap);
-        (h, 0, 0)
+        (h, 0)
     } else {
         let cap = remaining_h
             .saturating_sub(status_h)
@@ -110,7 +110,7 @@ pub fn render_inline_viewport(
         let pop_max = cap.saturating_sub(ch);
         let raw_pop = state.autocomplete.desired_height().min(pop_max);
         let pop_h = if raw_pop >= 3 { raw_pop } else { 0 };
-        (ch.saturating_add(pop_h), ch, cmax)
+        (ch.saturating_add(pop_h), ch)
     };
 
     let tail_h = remaining_h
@@ -153,7 +153,7 @@ pub fn render_inline_viewport(
     let draw_active_h = active_h.min(remaining_h);
     if draw_active_h > 0 {
         let active_rect = Rect::new(area.x, y, area.width, draw_active_h);
-        cursor = render_active_area_with_height(state, active_rect, comp_h, comp_max, None, buf);
+        cursor = render_active_area(state, active_rect, comp_h, None, buf).0;
         y = y.saturating_add(draw_active_h);
     }
 
@@ -212,12 +212,12 @@ pub(crate) fn push_streaming_tool_call_lines(state: &TuiState, lines: &mut Vec<L
     for call in &state.turn.streaming_tool_calls {
         let elapsed_ms = state.elapsed_ms.saturating_sub(call.started_ms);
         let dur = format_duration_tenths(elapsed_ms);
-        let size_str = format_bytes_compact(call.args_bytes);
+
         let safe_header = escape_untrusted_text(&call.display_header());
         lines.push(Line::from(vec![
             Span::styled(format!("{spinner} "), theme.info),
             Span::styled(format!("Preparing {safe_header}"), theme.bold),
-            Span::styled(format!("  · {size_str} [{dur}]"), theme.tool_meta),
+            Span::styled(format!("  {dur}"), theme.tool_meta),
         ]));
     }
 }
@@ -264,7 +264,7 @@ pub(crate) fn push_streaming_tools_lines_with_owners(
             escape_untrusted_text(&tool.header),
             theme.bold,
         ));
-        header_spans.push(Span::styled(format!("  [{dur}]"), theme.tool_meta));
+        header_spans.push(Span::styled(format!("  {dur}"), theme.tool_meta));
         lines.push(Line::from(header_spans));
         row_owners.push((call_id.clone(), true));
 
@@ -346,7 +346,7 @@ pub(crate) fn push_streaming_tools_lines_with_owners(
                 row_owners.push((call_id.clone(), false));
             }
             for (idx, prog) in tool.progress_lines.iter().skip(shown_skip).enumerate() {
-                let pfx = if idx == 0 { "  ⎿ " } else { "    " };
+                let pfx = if idx == 0 { "  └ " } else { "    " };
                 lines.push(Line::from(vec![
                     Span::styled(pfx, theme.dim),
                     Span::styled(escape_untrusted_text(prog), theme.dim),
@@ -355,7 +355,7 @@ pub(crate) fn push_streaming_tools_lines_with_owners(
             }
         } else if let Some(prog) = &tool.progress {
             lines.push(Line::from(vec![
-                Span::styled("  ⎿ ", theme.dim),
+                Span::styled("  └ ", theme.dim),
                 Span::styled(escape_untrusted_text(prog), theme.dim),
             ]));
             row_owners.push((call_id.clone(), false));
@@ -473,113 +473,82 @@ pub(crate) fn render_status_strip(state: &TuiState, area: Rect, buf: &mut Buffer
     let theme = &state.theme;
     let spinner =
         SPINNER_FRAMES[usize::try_from(state.tick_count).unwrap_or(0) % SPINNER_FRAMES.len()];
-    let mut spans = Vec::new();
-
-    if state.compacting {
-        let elapsed_ms = state
+    let mut spans = vec![Span::styled(format!("  {spinner} "), theme.info)];
+    let (label, style, elapsed, action) = if state.compacting {
+        let elapsed = state
             .tick_count
             .saturating_sub(state.compacting_started_tick)
             .saturating_mul(80);
-        let dur = format_duration_tenths(elapsed_ms);
-        spans.push(Span::styled(format!("  {spinner} "), theme.info));
-        spans.push(Span::styled("Compacting context", theme.bold));
-        spans.push(Span::styled(format!("  ({dur} · "), theme.dim));
-        spans.push(Span::styled("Esc", theme.key_hint));
-        spans.push(Span::styled(" cancel)", theme.dim));
+        (
+            "Compacting context".to_owned(),
+            theme.bold,
+            elapsed,
+            "Esc cancel",
+        )
     } else if state.is_busy() {
-        if let Some(ref retry_msg) = state.turn.retry_status {
-            spans.push(Span::styled(format!("  {spinner} "), theme.warn));
-            spans.push(Span::styled(escape_untrusted_text(retry_msg), theme.warn));
-            spans.push(Span::styled("  (", theme.dim));
-            spans.push(Span::styled("Esc", theme.key_hint));
-            spans.push(Span::styled(" interrupt)", theme.dim));
+        let (label, style) = if let Some(msg) = &state.turn.retry_status {
+            (escape_untrusted_text(msg), theme.warn)
         } else {
-            let elapsed_ms = state.elapsed_ms.saturating_sub(state.turn.started_ms);
-            let dur = format_duration_tenths(elapsed_ms);
-            let (verb, detail) = match state.turn.phase(state.turn_pending) {
-                TurnPhase::Connecting | TurnPhase::Idle => ("Waiting for model".to_owned(), dur),
-                TurnPhase::Thinking => {
-                    let lines = state.turn.thinking_buf.lines().count().max(1);
-                    ("Thinking".to_owned(), format!("{dur} · {lines} lines"))
-                }
-                TurnPhase::Streaming => {
-                    let sz = format_bytes_compact(state.turn.text_bytes);
-                    ("Streaming".to_owned(), format!("{dur} · {sz}"))
-                }
-                TurnPhase::PreparingTool => {
-                    let total_b: usize = state
-                        .turn
-                        .streaming_tool_calls
-                        .iter()
-                        .map(|c| c.args_bytes)
-                        .sum();
-                    (
-                        "Preparing tool".to_owned(),
-                        format!("{dur} · {}", format_bytes_compact(total_b)),
-                    )
-                }
-                TurnPhase::RunningTools => {
-                    let n = state.turn.active_tools.len();
-                    let label = if n <= 1 {
-                        "Running tool".to_owned()
-                    } else {
-                        format!("Running {n} tools")
-                    };
-                    (label, dur)
-                }
+            let label = match state.turn.phase(state.turn_pending) {
+                TurnPhase::Connecting | TurnPhase::Idle => "Waiting for model",
+                TurnPhase::Thinking => "Thinking",
+                TurnPhase::Streaming => "Writing",
+                TurnPhase::PreparingTool | TurnPhase::RunningTools => "Working",
             };
-            spans.push(Span::styled(format!("  {spinner} "), theme.info));
-            spans.push(Span::styled(verb, theme.bold));
-            spans.push(Span::styled(format!("  ({detail} · "), theme.dim));
-            spans.push(Span::styled("Esc", theme.key_hint));
-            spans.push(Span::styled(" interrupt)", theme.dim));
-        }
-    } else if let Some(ref bg) = state.bg_activity {
-        spans.push(Span::styled(format!("  {spinner} "), theme.info));
+            (label.to_owned(), theme.bold)
+        };
+        (
+            label,
+            style,
+            state.elapsed_ms.saturating_sub(state.turn.started_ms),
+            "Esc interrupt",
+        )
+    } else if let Some(bg) = &state.bg_activity {
         spans.push(Span::styled(bg.clone(), theme.dim));
-    }
-
+        truncate_line_to_width(&Line::from(spans), area.width).render(area, buf);
+        return;
+    } else {
+        return;
+    };
+    spans.push(Span::styled(label, style));
+    spans.push(Span::styled(
+        format!(" · {}", format_duration_tenths(elapsed)),
+        theme.dim,
+    ));
     if state.steer_sent_count > 0 {
         spans.push(Span::styled(
-            format!("  · ↳ steer ×{}", state.steer_sent_count),
-            theme.accent,
+            format!(" · steer ×{}", state.steer_sent_count),
+            theme.dim,
         ));
     }
-
-    truncate_line_to_width(&Line::from(spans), area.width).render(area, buf);
+    let hint = if area.width < 38 { "Esc" } else { action };
+    let gap = u16::try_from(hint.len() + 4).unwrap_or(0);
+    let show_hint = area.width >= 18;
+    let body = if show_hint {
+        area.width.saturating_sub(gap)
+    } else {
+        area.width
+    };
+    truncate_line_to_width(&Line::from(spans), body).render(area, buf);
+    if show_hint {
+        Line::from(Span::styled(format!("{hint}  "), theme.dim))
+            .right_aligned()
+            .render(area, buf);
+    }
 }
 
 pub(crate) fn render_active_area(
     state: &TuiState,
     area: Rect,
-    comp_max: u16,
+    comp_h: u16,
     scroll_below: Option<usize>,
     buf: &mut Buffer,
-) -> Option<(u16, u16)> {
-    let comp_h = if state.overlay.is_some() {
-        0
-    } else {
-        state
-            .composer
-            .desired_height(area.width, comp_max.min(area.height))
-    };
-    render_active_area_with_height(state, area, comp_h, comp_max, scroll_below, buf)
-}
-
-pub(crate) fn render_active_area_with_height(
-    state: &TuiState,
-    area: Rect,
-    precomputed_comp_h: u16,
-    _comp_max: u16,
-    scroll_below: Option<usize>,
-    buf: &mut Buffer,
-) -> Option<(u16, u16)> {
+) -> (Option<(u16, u16)>, Rect) {
     let theme = &state.theme;
     if let Some(overlay) = &state.overlay {
-        return render_overlay_area(state, overlay, area, buf);
+        return (render_overlay_area(state, overlay, area, buf), Rect::ZERO);
     }
 
-    let comp_h = precomputed_comp_h.min(area.height);
     let raw_pop = state
         .autocomplete
         .desired_height()
@@ -596,7 +565,7 @@ pub(crate) fn render_active_area_with_height(
         area.height.saturating_sub(pop_h),
     );
     let hint = state.inline_slash_hint();
-    state.composer.render(
+    state.composer.render_with_scroll_hint(
         comp_rect,
         buf,
         theme,
@@ -740,22 +709,6 @@ fn render_session_picker_overlay(
 fn render_footer(state: &TuiState, area: Rect, buf: &mut Buffer) {
     let view = status_bar_view_from_state(state);
     render_status_bar(&state.status_bar, &view, area, buf, &state.theme);
-}
-
-fn format_duration_tenths(duration_ms: u64) -> String {
-    let tenths = duration_ms / 100;
-    format!("{}.{}s", tenths / 10, tenths % 10)
-}
-
-#[allow(clippy::cast_precision_loss)]
-fn format_bytes_compact(bytes: usize) -> String {
-    if bytes >= 1024 * 1024 {
-        format!("{:.1} MB", (bytes as f64) / (1024.0 * 1024.0))
-    } else if bytes >= 1024 {
-        format!("{:.1} KB", (bytes as f64) / 1024.0)
-    } else {
-        format!("{bytes} B")
-    }
 }
 
 #[cfg(test)]

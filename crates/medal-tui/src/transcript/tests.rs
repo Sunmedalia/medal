@@ -66,6 +66,64 @@ fn formats_smart_tool_headers_and_hydrates_entries() {
 }
 
 #[test]
+fn user_rows_share_the_composer_surface_without_padding_or_tinting_replies() {
+    use ratatui::{buffer::Buffer, layout::Rect, widgets::Widget};
+    let mut history = hydrate_from_entries(
+        &[SessionEntry::new(
+            None,
+            1,
+            EntryPayload::UserMessage {
+                content: vec![ContentBlock::text("先读一下这个文件，换行后继续。\n\nOK")],
+            },
+        )],
+        None,
+    );
+    let TranscriptEntry::UserMessage { attachments, .. } = &mut history[0] else {
+        panic!("expected a restored user message");
+    };
+    attachments.push(AttachmentSummary {
+        display_path: "src/long-folder/文件.rs".into(),
+        bytes: 80,
+        is_dir: false,
+    });
+    for light in [false, true] {
+        let theme = ThemePalette::resolve_auto(light, true);
+        let surface = theme.composer_surface().unwrap();
+        let mut rows = render_entry_compact(&history[0], 16, &theme, false);
+        assert_eq!(rows.pop().unwrap().style.bg, None);
+        assert!(rows.iter().any(|line| line.to_string().trim().is_empty()));
+        assert!(rows.iter().any(|line| line.to_string() == "  OK"));
+        let area = Rect::new(0, 0, 16, 1);
+        for row in rows {
+            assert_eq!(row.style, surface);
+            for line in wrap_line(&row, area.width, None, None) {
+                let mut buf = Buffer::empty(area);
+                line.render(area, &mut buf);
+                // 双宽字的第二格由 Ratatui 重置，终端实际只绘制字首单元格。
+                let mut col = 0;
+                while col < buf.content.len() {
+                    let cell = &buf.content[col];
+                    assert_eq!(cell.bg, surface.bg.unwrap(), "column {col}");
+                    col += display_width(cell.symbol()).max(1);
+                }
+            }
+        }
+        let reply = TranscriptEntry::AssistantMarkdown {
+            markdown: "OK".to_owned(),
+        };
+        let rows = render_entry_compact(&reply, 16, &theme, false);
+        assert!(rows.iter().all(|line| line.style.bg.is_none()));
+    }
+    for theme in [
+        ThemePalette::adaptive(false),
+        ThemePalette::resolve_auto(false, false),
+    ] {
+        let rows = render_entry_compact(&history[0], 16, &theme, false);
+        assert!(rows.iter().all(|line| line.style.bg.is_none()));
+    }
+}
+
+#[test]
 fn narrow_banner_expanded_error_tool_and_truncated_notice_work() {
     let theme = ThemePalette::adaptive(true);
     let banner = BannerInfo {
@@ -88,9 +146,9 @@ fn narrow_banner_expanded_error_tool_and_truncated_notice_work() {
         skill_count: 0,
     };
     let rendered = render_banner(&banner, 30, &theme);
-    assert_eq!(rendered.len(), 2);
+    assert_eq!(rendered.len(), 3);
     assert!(rendered[0].to_string().contains("medal"));
-    assert!(rendered[1].to_string().contains('◉'));
+    assert!(rendered[1].to_string().contains("/login"));
     for line in &rendered {
         assert!(line.width() <= 30);
         assert!(!line.to_string().contains(['╭', '│', '╰']));
@@ -351,7 +409,7 @@ fn progressive_stage0_shows_cmd_badge_and_never_stale_fs_hint_in_fullscreen() {
     assert!(fs_out_text.contains("[Inspect]"), "{fs_out_text}");
     assert!(!fs_out_text.contains("(/fs to expand)"), "{fs_out_text}");
 
-    // Inline Stage 0 truncated output shows (Ctrl+O inspect · /fs interactive)
+    // Inline Stage 0 truncated output shows Ctrl+O inspect
     let inline_out = render_entry_progressive(
         &out_entry,
         100,
@@ -369,7 +427,7 @@ fn progressive_stage0_shows_cmd_badge_and_never_stale_fs_hint_in_fullscreen() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        inline_out_text.contains("(Ctrl+O inspect · /fs interactive)"),
+        inline_out_text.contains("Ctrl+O inspect"),
         "{inline_out_text}"
     );
 }
@@ -434,7 +492,7 @@ fn expand_config_serde_defaults_and_hydrate_thinking_and_model_changed() {
 }
 
 #[test]
-fn wide_banner_renders_two_column_card() {
+fn banner_limits_width_and_keeps_the_project_visible() {
     let theme = ThemePalette::resolve_auto(false, true);
     let banner = BannerInfo {
         version: "0.0.4".to_owned(),
@@ -458,7 +516,15 @@ fn wide_banner_renders_two_column_card() {
         skill_count: 0,
     };
     let wide = render_banner(&banner, 90, &theme);
-    assert_eq!(wide.len(), 5);
+    assert_eq!(wide.len(), 7);
+    assert!(wide[1].to_string().contains("▀█▄ ▄█▀"));
+    assert!(wide[1].to_string().contains("medal v0.0.4"));
+    assert!(wide[3].to_string().contains("███❯███"));
+    for width in [24, 39, 40, 51] {
+        let rows = render_banner(&banner, width, &theme);
+        let title = &rows[usize::from(width >= 40)];
+        assert!(title.to_string().contains("❯ medal v0.0.4"));
+    }
     let joined_wide: String = wide
         .iter()
         .map(std::string::ToString::to_string)
@@ -466,11 +532,40 @@ fn wide_banner_renders_two_column_card() {
         .join("\n");
     assert!(joined_wide.contains("claude-sonnet-5-6"), "{joined_wide}");
     assert!(joined_wide.contains("high"), "{joined_wide}");
-    assert!(joined_wide.contains("2 memory"), "{joined_wide}");
-    assert!(joined_wide.contains("32+1 cmds"), "{joined_wide}");
+    assert!(joined_wide.contains("/Volumes/l/medal"), "{joined_wide}");
+    assert!(!joined_wide.contains("cmds"), "{joined_wide}");
     assert!(joined_wide.contains("/model"), "{joined_wide}");
-    for line in &wide {
-        assert!(line.width() <= 90);
+    let mut with_skills = banner.clone();
+    with_skills.skill_count = 2;
+    let rendered_skills = render_banner(&with_skills, 90, &theme);
+    assert!(
+        rendered_skills
+            .iter()
+            .any(|line| line.to_string().contains("2 skills")
+                && line.to_string().contains("/skills"))
+    );
+
+    let mut long = banner;
+    long.workspace = format!("/tmp/{}/项目", "路径".repeat(30));
+    long.sandbox_enabled = false;
+    for width in [12, 24, 39, 40, 51, 52, 60, 120] {
+        let rows = render_banner(&long, width, &theme);
+        assert!(
+            rows.iter()
+                .all(|line| line.width() <= usize::from(width.min(64)))
+        );
+        assert!(rows.iter().any(|line| line.to_string().contains("项目")));
+        assert!(
+            rows.iter()
+                .any(|line| line.to_string().contains("sandbox off"))
+        );
+        if width >= 40 {
+            assert!(
+                rows.iter()
+                    .filter(|row| row.width() > 0)
+                    .all(|row| row.width() == rows[0].width())
+            );
+        }
     }
 }
 
@@ -496,6 +591,17 @@ fn tool_headers_show_diff_stats_and_quiet_summaries() {
     let lines = render_entry_compact(&edit_entry, 80, &theme, false);
     let header = lines[0].to_string();
     assert!(header.contains("Edit(src/lib.rs)"), "{header}");
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.to_string().contains("--- src/lib.rs"))
+    );
+    let narrow = render_entry_compact(&edit_entry, 20, &theme, false);
+    assert!(
+        narrow
+            .iter()
+            .any(|line| line.to_string().contains("--- src/lib.rs"))
+    );
     assert!(header.contains("+2"), "{header}");
     assert!(header.contains("-1"), "{header}");
     assert!(header.contains("0.08s"), "{header}");
@@ -516,6 +622,9 @@ fn tool_headers_show_diff_stats_and_quiet_summaries() {
     assert!(!summary_text.contains("EndTurn"), "{summary_text}");
     assert!(summary_text.contains("4.2s"), "{summary_text}");
     assert!(summary_text.contains("80% cached"), "{summary_text}");
+    let short = render_entry_compact(&summary_entry, 24, &theme, false);
+    assert!(short[0].width() <= 24);
+    assert!(short[0].to_string().contains("4.2s"));
 
     let max_tok_entry = TranscriptEntry::TurnSummary {
         stop_reason: StopReason::MaxTokens,
