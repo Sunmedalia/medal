@@ -130,12 +130,12 @@ impl TypedTool for EditFileTool {
             &args.path,
         )?;
 
-        let updated_bytes = applied.updated.as_bytes().to_vec();
         let sandbox = Arc::clone(&ctx.sandbox);
         let write_path = args.path.clone();
-        let written_path = tokio::task::spawn_blocking(move || {
+        let (written_path, applied) = tokio::task::spawn_blocking(move || {
             sandbox
-                .write_file_atomic(Path::new(&write_path), &updated_bytes)
+                .write_file_atomic(Path::new(&write_path), applied.updated.as_bytes())
+                .map(|path| (path, applied))
                 .map_err(|err| map_sandbox_err(&err))
         })
         .await
@@ -172,6 +172,25 @@ pub(crate) fn apply_single_edit(
     replace_all: bool,
     display_path: &str,
 ) -> Result<AppliedEdit, ToolError> {
+    edit_into(
+        original,
+        old_text,
+        new_text,
+        replace_all,
+        display_path,
+        String::new(),
+    )
+}
+
+/// 批量编辑交替使用当前输入和上一步腾出的输出缓冲区。
+pub(crate) fn edit_into(
+    original: &str,
+    old_text: &str,
+    new_text: &str,
+    replace_all: bool,
+    display_path: &str,
+    mut output: String,
+) -> Result<AppliedEdit, ToolError> {
     if old_text.is_empty() {
         return Err(ToolError::InvalidInput {
             message: "old_text must not be empty".to_owned(),
@@ -182,131 +201,150 @@ pub(crate) fn apply_single_edit(
             message: "old_text and new_text are identical; no edit needed".to_owned(),
         });
     }
-
-    let orig_uses_crlf = original.contains("\r\n");
-
-    // Tier 1：原样精确子串匹配（在 CRLF 区间插入多行文本时自动保留 `\r\n`，防止破坏行尾风格）
-    let exact_offsets: Vec<usize> = original.match_indices(old_text).map(|(i, _)| i).collect();
-    if !exact_offsets.is_empty() {
-        return apply_exact_match(
+    output.clear();
+    let mut exact = original.match_indices(old_text);
+    if let Some((start, text)) = exact.next() {
+        let ranges = exact.map(|(i, text)| i..i + text.len());
+        return replace_ranges(
             original,
-            old_text,
+            (start..start + text.len(), ranges),
             new_text,
+            MatchTier::Exact,
             replace_all,
-            orig_uses_crlf,
-            &exact_offsets,
             display_path,
+            output,
         );
     }
 
-    // Tier 2：CRLF/LF 行尾归一化匹配（仅按匹配区间保留原换行风格，不全局改写混合行尾文件的未改动部分）
+    let orig_uses_crlf = original.contains("\r\n");
     if orig_uses_crlf || old_text.contains("\r\n") {
-        let (norm_orig, byte_map) = normalize_crlf_with_map(original);
-        let norm_old = old_text.replace("\r\n", "\n");
-        let norm_new = new_text.replace("\r\n", "\n");
-        let norm_offsets: Vec<usize> = norm_orig.match_indices(&norm_old).map(|(i, _)| i).collect();
-        if !norm_offsets.is_empty() {
-            if norm_old == norm_new {
+        let normalized = if orig_uses_crlf {
+            std::borrow::Cow::Owned(original.replace("\r\n", "\n"))
+        } else {
+            std::borrow::Cow::Borrowed(original)
+        };
+        let old = old_text.replace("\r\n", "\n");
+        let mut matches = normalized.match_indices(&old);
+        if let Some((start, text)) = matches.next() {
+            let new = new_text.replace("\r\n", "\n");
+            if old == new {
                 return Err(ToolError::InvalidInput {
                     message: "old_text and new_text only differ in line endings; no edit needed"
                         .to_owned(),
                 });
             }
-            if norm_offsets.len() > 1 && !replace_all {
-                return Err(ambiguity_error(&norm_orig, &norm_offsets, display_path));
-            }
-            let targets = if replace_all {
-                norm_offsets.as_slice()
-            } else {
-                &norm_offsets[..1]
-            };
-            let mut updated = String::with_capacity(original.len());
-            let mut prev_orig_end = 0usize;
-            for &norm_start in targets {
-                let norm_end = norm_start + norm_old.len();
-                let orig_start = byte_map[norm_start];
-                let orig_end = byte_map[norm_end];
-                updated.push_str(&original[prev_orig_end..orig_start]);
-                if region_uses_crlf(original, orig_start, orig_end) {
-                    updated.push_str(&norm_new.replace('\n', "\r\n"));
-                } else {
-                    updated.push_str(&norm_new);
+            // 匹配边界单调前进。只在越过 CRLF 时加回被省略的一个字节，
+            // 边界恰好位于归一化换行之前时仍指向原始 CR。
+            let mut breaks = original.match_indices("\r\n").peekable();
+            let mut removed = 0;
+            let mut source_offset = |pos: usize| {
+                while breaks.peek().is_some_and(|&(i, _)| i < pos + removed) {
+                    breaks.next();
+                    removed += 1;
                 }
-                prev_orig_end = orig_end;
-            }
-            updated.push_str(&original[prev_orig_end..]);
-            if updated == original {
-                return Err(ToolError::InvalidInput {
-                    message: "old_text and new_text produced no effective change".to_owned(),
-                });
-            }
-            return Ok(AppliedEdit {
-                updated,
-                replacements: targets.len(),
-                tier: MatchTier::LineEndingNormalized,
-            });
+                pos + removed
+            };
+            let first = source_offset(start)..source_offset(start + text.len());
+            let ranges = matches.map(|(i, text)| source_offset(i)..source_offset(i + text.len()));
+            return replace_ranges(
+                original,
+                (first, ranges),
+                &new,
+                MatchTier::LineEndingNormalized,
+                replace_all,
+                display_path,
+                output,
+            );
         }
     }
-
-    // Tier 3：仅在单点替换且唯一命中时，按行忽略行尾空白匹配
     if !replace_all
-        && let Some(res) = try_trailing_whitespace_match(
+        && let Some(edit) = try_trailing_whitespace_match(
             original,
             old_text,
             new_text,
             orig_uses_crlf,
             display_path,
+            output,
         )?
     {
-        return Ok(res);
+        return Ok(edit);
     }
-
     Err(not_found_error(original, old_text, display_path))
 }
 
-fn apply_exact_match(
+fn replace_ranges(
     original: &str,
-    old_text: &str,
+    (first, mut ranges): (
+        std::ops::Range<usize>,
+        impl Iterator<Item = std::ops::Range<usize>>,
+    ),
     new_text: &str,
+    tier: MatchTier,
     replace_all: bool,
-    orig_uses_crlf: bool,
-    exact_offsets: &[usize],
     display_path: &str,
+    mut updated: String,
 ) -> Result<AppliedEdit, ToolError> {
-    if exact_offsets.len() > 1 && !replace_all {
-        return Err(ambiguity_error(original, exact_offsets, display_path));
+    if !replace_all && let Some(second) = ranges.next() {
+        // 保留准确命中总数，但只为错误消息计算前十个行号。
+        let mut lines = Vec::with_capacity(10);
+        let mut pos = 0;
+        let mut line = 1;
+        let count = [first, second]
+            .into_iter()
+            .chain(ranges)
+            .inspect(|r| {
+                if lines.len() < 10 {
+                    line += original[pos..r.start]
+                        .bytes()
+                        .filter(|&b| b == b'\n')
+                        .count();
+                    lines.push(line.to_string());
+                    pos = r.start;
+                }
+            })
+            .count();
+        return Err(ambiguity_error(count, &lines, display_path, false));
     }
-    let targets = if replace_all {
-        exact_offsets
-    } else {
-        &exact_offsets[..1]
-    };
-    let should_auto_crlf = orig_uses_crlf
-        && !old_text.contains('\n')
-        && new_text.contains('\n')
-        && !new_text.contains("\r\n");
-    let updated = if should_auto_crlf {
-        let crlf_new = new_text.replace('\n', "\r\n");
-        let mut out = String::with_capacity(original.len());
-        let mut prev_end = 0usize;
-        for &start in targets {
-            let end = start + old_text.len();
-            out.push_str(&original[prev_end..start]);
-            if region_uses_crlf(original, start, end) {
-                out.push_str(&crlf_new);
-            } else {
-                out.push_str(new_text);
+    let auto = tier == MatchTier::LineEndingNormalized
+        || (!original[first.clone()].contains('\n') && !new_text.contains("\r\n"));
+    let crlf_new = (auto && new_text.contains('\n') && original.contains("\r\n"))
+        .then(|| new_text.replace('\n', "\r\n"));
+    let mut line_end = 0;
+    let mut crlf = false;
+    let mut prev = 0;
+    let mut replacements = 0;
+    updated.reserve(original.len());
+    for range in std::iter::once(first).chain(ranges) {
+        updated.push_str(&original[prev..range.start]);
+        if let Some(win) = &crlf_new {
+            let matched = &original[range.clone()];
+            if matched.contains('\n') {
+                crlf = matched.contains("\r\n");
+            } else if range.end > line_end {
+                // 单行内多次替换共用行尾位置，末行无换行则继承前一行。
+                let next = original[range.end..].find('\n').map(|i| range.end + i);
+                line_end = next.unwrap_or(original.len());
+                crlf = next
+                    .or_else(|| original[..range.start].rfind('\n'))
+                    .is_some_and(|i| i > 0 && original.as_bytes()[i - 1] == b'\r');
             }
-            prev_end = end;
+            updated.push_str(if crlf { win } else { new_text });
+        } else {
+            updated.push_str(new_text);
         }
-        out.push_str(&original[prev_end..]);
-        out
-    } else if replace_all {
-        original.replace(old_text, new_text)
-    } else {
-        original.replacen(old_text, new_text, 1)
-    };
+        prev = range.end;
+        replacements += 1;
+    }
+    updated.push_str(&original[prev..]);
+    finish_edit(original, updated, replacements, tier)
+}
 
+fn finish_edit(
+    original: &str,
+    updated: String,
+    replacements: usize,
+    tier: MatchTier,
+) -> Result<AppliedEdit, ToolError> {
     if updated == original {
         return Err(ToolError::InvalidInput {
             message: "old_text and new_text produced no effective change".to_owned(),
@@ -314,88 +352,17 @@ fn apply_exact_match(
     }
     Ok(AppliedEdit {
         updated,
-        replacements: targets.len(),
-        tier: MatchTier::Exact,
+        replacements,
+        tier,
     })
 }
 
-/// 判断 `original[start..end]` 所处行/片段是否采用 `\r\n` 行尾风格。
-fn region_uses_crlf(original: &str, start: usize, end: usize) -> bool {
-    let matched = &original[start..end];
-    if matched.contains("\r\n") {
-        return true;
+// KMP 的前缀回退只依赖模式行。正文按行流式读取，不建立全文件行表。
+fn advance_prefix(needle: &[&str], prefix: &[usize], mut matched: usize, line: &str) -> usize {
+    while matched > 0 && needle[matched] != line {
+        matched = prefix[matched - 1];
     }
-    if matched.contains('\n') {
-        return false;
-    }
-    let bytes = original.as_bytes();
-    // 单行匹配：查看当前行的终止换行符
-    if let Some(rel_nl) = original[end..].find('\n') {
-        let nl_pos = end + rel_nl;
-        return nl_pos > 0 && bytes[nl_pos - 1] == b'\r';
-    }
-    // 末行无换行符：查看前一行行尾风格
-    if let Some(prev_nl) = original[..start].rfind('\n') {
-        return prev_nl > 0 && bytes[prev_nl - 1] == b'\r';
-    }
-    original.contains("\r\n")
-}
-
-/// 将 `\r\n` 归一化为 `\n`，同时构建从归一化字节偏移映射回原串字节偏移的索引表（含末尾哨兵）。
-fn normalize_crlf_with_map(text: &str) -> (String, Vec<usize>) {
-    let mut norm = String::with_capacity(text.len());
-    let mut map = Vec::with_capacity(text.len() + 1);
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
-            map.push(i);
-            norm.push('\n');
-            i += 2;
-        } else {
-            let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
-            norm.push_str(&text[i..i + ch_len]);
-            for k in 0..ch_len {
-                map.push(i + k);
-            }
-            i += ch_len;
-        }
-    }
-    map.push(bytes.len());
-    (norm, map)
-}
-
-struct LineSpan<'a> {
-    start: usize,
-    content_end: usize,
-    full_end: usize,
-    trimmed_end: &'a str,
-}
-
-fn split_line_spans(text: &str) -> Vec<LineSpan<'_>> {
-    let mut spans = Vec::new();
-    let mut pos = 0usize;
-    let bytes = text.as_bytes();
-    while pos < bytes.len() {
-        let start = pos;
-        while pos < bytes.len() && bytes[pos] != b'\n' {
-            pos += 1;
-        }
-        let mut content_end = pos;
-        if pos < bytes.len() && bytes[pos] == b'\n' {
-            if content_end > start && bytes[content_end - 1] == b'\r' {
-                content_end -= 1;
-            }
-            pos += 1;
-        }
-        spans.push(LineSpan {
-            start,
-            content_end,
-            full_end: pos,
-            trimmed_end: text[start..content_end].trim_end(),
-        });
-    }
-    spans
+    matched + usize::from(needle[matched] == line)
 }
 
 fn try_trailing_whitespace_match(
@@ -404,103 +371,86 @@ fn try_trailing_whitespace_match(
     new_text: &str,
     orig_uses_crlf: bool,
     display_path: &str,
+    mut updated: String,
 ) -> Result<Option<AppliedEdit>, ToolError> {
-    let has_trailing_nl = old_text.ends_with('\n');
-    let needle_lines: Vec<&str> = old_text
-        .strip_suffix("\r\n")
-        .or_else(|| old_text.strip_suffix('\n'))
-        .unwrap_or(old_text)
-        .split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l).trim_end())
-        .collect();
-    if needle_lines.is_empty() {
+    let needle: Vec<_> = old_text.lines().map(str::trim_end).collect();
+    if needle.is_empty() {
         return Ok(None);
     }
-
-    let spans = split_line_spans(original);
-    if spans.len() < needle_lines.len() {
-        return Ok(None);
+    let mut prefix = vec![0; needle.len()];
+    for i in 1..needle.len() {
+        prefix[i] = advance_prefix(&needle, &prefix, prefix[i - 1], needle[i]);
     }
-
-    let mut matched_windows = Vec::new();
-    for win_start in 0..=(spans.len() - needle_lines.len()) {
-        let matched = needle_lines
-            .iter()
-            .enumerate()
-            .all(|(i, &needle)| spans[win_start + i].trimmed_end == needle);
-        if matched {
-            matched_windows.push(win_start);
-        }
-    }
-
-    match matched_windows.as_slice() {
-        [] => Ok(None),
-        [win_start] => {
-            let first = &spans[*win_start];
-            let last = &spans[*win_start + needle_lines.len() - 1];
-            let end_byte = if has_trailing_nl {
-                last.full_end
-            } else {
-                last.content_end
-            };
-            let matched_region = &original[first.start..last.full_end];
-            let region_is_crlf = matched_region.contains("\r\n")
-                || (!matched_region.contains('\n') && orig_uses_crlf);
-            let normalized_new = if region_is_crlf {
-                new_text.replace("\r\n", "\n").replace('\n', "\r\n")
-            } else {
-                new_text.replace("\r\n", "\n")
-            };
-            let mut updated = String::with_capacity(
-                original.len() - (end_byte - first.start) + normalized_new.len(),
-            );
-            updated.push_str(&original[..first.start]);
-            updated.push_str(&normalized_new);
-            updated.push_str(&original[end_byte..]);
-            if updated == original {
-                return Err(ToolError::InvalidInput {
-                    message: "old_text and new_text produced no effective change".to_owned(),
-                });
+    let mut matched = 0;
+    let mut count = 0;
+    let mut starts = Vec::new();
+    for (i, line) in original.lines().enumerate() {
+        matched = advance_prefix(&needle, &prefix, matched, line.trim_end());
+        if matched == needle.len() {
+            count += 1;
+            if starts.len() < 10 {
+                starts.push(i + 1 - matched);
             }
-            Ok(Some(AppliedEdit {
-                updated,
-                replacements: 1,
-                tier: MatchTier::TrailingWhitespaceNormalized,
-            }))
-        }
-        many => {
-            let lines: Vec<String> = many
-                .iter()
-                .take(10)
-                .map(|idx| (idx + 1).to_string())
-                .collect();
-            let suffix = if many.len() > 10 { ", ..." } else { "" };
-            Err(ToolError::ExecutionFailed {
-                message: format!(
-                    "old_text matched {} times in '{display_path}' (ignoring trailing whitespace) at lines {}{suffix}; provide more surrounding context",
-                    many.len(),
-                    lines.join(", ")
-                ),
-            })
+            matched = prefix[matched - 1]; // 重叠窗口也计入歧义诊断
         }
     }
+    if count == 0 {
+        return Ok(None);
+    }
+    if count > 1 {
+        let lines: Vec<_> = starts.iter().map(|&n| (n + 1).to_string()).collect();
+        return Err(ambiguity_error(count, &lines, display_path, true));
+    }
+    // 唯一匹配时再定位原始字节边界，保留未命中部分的混合换行。
+    let mut lines = original.split_inclusive('\n');
+    let start: usize = lines.by_ref().take(starts[0]).map(str::len).sum();
+    let len: usize = lines.take(needle.len()).map(str::len).sum();
+    let region = &original[start..start + len];
+    let body = if old_text.ends_with('\n') {
+        region
+    } else {
+        region
+            .strip_suffix("\r\n")
+            .or_else(|| region.strip_suffix('\n'))
+            .unwrap_or(region)
+    };
+    let mut new = new_text.replace("\r\n", "\n");
+    if region.contains("\r\n") || (!region.contains('\n') && orig_uses_crlf) {
+        new = new.replace('\n', "\r\n");
+    }
+    updated.reserve(original.len() - body.len() + new.len());
+    updated.push_str(&original[..start]);
+    updated.push_str(&new);
+    updated.push_str(&original[start + body.len()..]);
+    finish_edit(
+        original,
+        updated,
+        1,
+        MatchTier::TrailingWhitespaceNormalized,
+    )
+    .map(Some)
 }
 
-fn line_number_at(text: &str, byte_offset: usize) -> usize {
-    text[..byte_offset].bytes().filter(|&b| b == b'\n').count() + 1
-}
-
-fn ambiguity_error(text: &str, offsets: &[usize], display_path: &str) -> ToolError {
-    let lines: Vec<String> = offsets
-        .iter()
-        .take(10)
-        .map(|&off| line_number_at(text, off).to_string())
-        .collect();
-    let suffix = if offsets.len() > 10 { ", ..." } else { "" };
+fn ambiguity_error(
+    count: usize,
+    lines: &[String],
+    display_path: &str,
+    whitespace: bool,
+) -> ToolError {
+    let suffix = if count > 10 { ", ..." } else { "" };
+    let mode = if whitespace {
+        " (ignoring trailing whitespace)"
+    } else {
+        ""
+    };
+    let hint = if whitespace {
+        ""
+    } else {
+        " or set replace_all=true"
+    };
     ToolError::ExecutionFailed {
         message: format!(
-            "old_text matched {} times in '{display_path}' at lines {}{suffix}; provide more surrounding context or set replace_all=true",
-            offsets.len(),
+            "old_text matched {count} times in '{display_path}'{mode} at lines {}{suffix}; provide more surrounding context{hint}",
             lines.join(", ")
         ),
     }
@@ -630,6 +580,72 @@ mod tests {
         assert_eq!(
             explicit_mixed.updated,
             "win_part\r\nunix_part\nend\r\nrest\r\n"
+        );
+    }
+    #[test]
+    fn normalized_offsets_track_adjacent_matches_and_unicode() {
+        let result =
+            apply_single_edit("前\r\n🦀\r\n🦀\r\n末\n", "🦀\n", "中\n", true, "mixed").unwrap();
+        assert_eq!(result.tier, MatchTier::LineEndingNormalized);
+        assert_eq!(result.replacements, 2);
+        assert_eq!(result.updated, "前\r\n中\r\n中\r\n末\n");
+        let result = apply_single_edit("a\nb\n", "a\r\nb", "c\r\nd", false, "unix").unwrap();
+        assert_eq!(result.updated, "c\nd\n");
+    }
+
+    #[test]
+    fn exact_replace_all_reuses_line_end_but_respects_mixed_endings() {
+        let result = apply_single_edit("xx\nxx\r\nxx", "x", "a\nb", true, "mixed").unwrap();
+        assert_eq!(result.updated, "a\nba\nb\na\r\nba\r\nb\r\na\r\nba\r\nb");
+        assert_eq!(result.replacements, 6);
+    }
+
+    #[test]
+    fn ambiguity_counts_overlaps_and_limits_diagnostics() {
+        let error = apply_single_edit(&"x \n".repeat(14), "x\nx", "y", false, "f").unwrap_err();
+        let ToolError::ExecutionFailed { message } = error else {
+            unreachable!()
+        };
+        assert_eq!(
+            message,
+            "old_text matched 13 times in 'f' (ignoring trailing whitespace) at lines 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, ...; provide more surrounding context"
+        );
+        let error = apply_single_edit(&"xx\r\n".repeat(7), "x", "y", false, "f").unwrap_err();
+        let ToolError::ExecutionFailed { message } = error else {
+            unreachable!()
+        };
+        assert_eq!(
+            message,
+            "old_text matched 14 times in 'f' at lines 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, ...; provide more surrounding context or set replace_all=true"
+        );
+    }
+
+    #[test]
+    fn whitespace_match_falls_back_to_a_partial_prefix_and_reuses_output() {
+        let result = edit_into(
+            "a \na \na \nb \nend",
+            "a\na\nb",
+            "ok",
+            false,
+            "f",
+            "stale".repeat(20),
+        )
+        .unwrap();
+        assert_eq!(result.tier, MatchTier::TrailingWhitespaceNormalized);
+        assert_eq!(result.updated, "a \nok\nend");
+    }
+
+    #[test]
+    fn dense_replacements_and_repeated_prefixes() {
+        let original = "x".repeat(64_000) + "\r\n";
+        let edit = apply_single_edit(&original, "x", "y\nz", true, "dense").unwrap();
+        assert_eq!(edit.replacements, 64_000);
+        assert_eq!(edit.updated, "y\r\nz".repeat(64_000) + "\r\n");
+        let needle = "x\n".repeat(4_000) + "y";
+        let error = apply_single_edit(&"x \n".repeat(64_000), &needle, "new", false, "repeated")
+            .unwrap_err();
+        assert!(
+            matches!(error, ToolError::ExecutionFailed{message} if message.contains("not found"))
         );
     }
 }
