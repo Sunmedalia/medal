@@ -47,20 +47,18 @@ fn plan_micro_compaction_with_threshold(
     let (start_idx, _, _) = find_active_checkpoint_start(&branch);
     let (prev_prune_end, _) = find_active_prune_watermark(&branch, start_idx);
 
-    let tool_result_positions: Vec<usize> = branch
+    let Some(cutoff_idx) = branch
         .iter()
         .enumerate()
         .skip(start_idx)
+        .rev()
         .filter_map(|(idx, entry)| {
             matches!(entry.payload, EntryPayload::ToolResults { .. }).then_some(idx)
         })
-        .collect();
-
-    if tool_result_positions.len() <= keep_recent_batches {
+        .nth(keep_recent_batches)
+    else {
         return Ok(None);
-    }
-
-    let cutoff_idx = tool_result_positions[tool_result_positions.len() - keep_recent_batches - 1];
+    };
     if prev_prune_end.is_some_and(|prev| cutoff_idx <= prev) {
         return Ok(None);
     }

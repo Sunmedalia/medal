@@ -538,7 +538,7 @@ impl TurnRunner {
         allow_skip_empty: bool,
         step_cancel: &CancellationToken,
     ) -> Result<(ModelStepOutcome, TokenUsage), CoreError> {
-        let mut compaction_usage = self.maybe_proactive_compact(turn_start).await?;
+        let (prepared, mut compaction_usage) = self.prepare_step_request(turn_start).await?;
 
         let (outcome, overflow_usage) = self
             .invoke_with_overflow_recovery(
@@ -546,6 +546,7 @@ impl TurnRunner {
                 turn_start,
                 step_cancel,
                 can_continue_max_tokens,
+                prepared,
                 |req| {
                     apply_step_reminders(req, countdown_reminder, step_nudge);
                 },

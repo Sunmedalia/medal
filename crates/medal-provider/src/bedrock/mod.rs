@@ -124,6 +124,13 @@ impl ModelProvider for BedrockProvider {
         &self,
         request: ModelRequest,
     ) -> Result<BoxStream<'static, Result<ModelStreamEvent, ProviderError>>, ProviderError> {
+        self.stream_shared(Arc::new(request)).await
+    }
+
+    async fn stream_shared(
+        &self,
+        request: Arc<ModelRequest>,
+    ) -> Result<BoxStream<'static, Result<ModelStreamEvent, ProviderError>>, ProviderError> {
         let cred = self.config.credential.resolve().await?;
         let ResolvedCredential::AwsSigV4 {
             access_key_id,

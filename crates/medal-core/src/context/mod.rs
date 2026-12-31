@@ -203,7 +203,9 @@ impl ContextProjector {
                 }
                 EntryPayload::AssistantMessage { content, usage, .. } => {
                     append_tool_results(&mut messages, Vec::new());
-                    record_tool_call_hints(content, &mut tool_call_hints);
+                    if prune_end_idx.is_some_and(|end| idx <= end) {
+                        record_tool_call_hints(content, &mut tool_call_hints);
+                    }
                     let msg_idx = push_assistant_message(&mut messages, content.clone());
                     let actual_input = usage.total_input_tokens();
                     if actual_input > 0 && anchor_min_idx.is_none_or(|min_idx| idx > min_idx) {

@@ -2,6 +2,7 @@
 
 use futures::StreamExt;
 use medal_protocol::{AgentEvent, StopReason, TurnId};
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 use crate::context::{ContextProjector, ProjectedContext};
@@ -19,22 +20,20 @@ impl TurnRunner {
         turn_id: TurnId,
         step_cancel: &CancellationToken,
         can_continue_max_tokens: bool,
+        prepared: Option<ModelRequest>,
         decorate_request: &mut F,
     ) -> Result<ModelStepOutcome, CoreError>
     where
         F: FnMut(&mut ModelRequest),
     {
-        let mut projected = self.project_current().await?;
-        decorate_request(&mut projected.request);
-        self.run_before_model_hooks(turn_id, &projected.request)
-            .await?;
-        self.invoke_model_with_retry(
-            turn_id,
-            projected.request,
-            can_continue_max_tokens,
-            step_cancel,
-        )
-        .await
+        let mut request = match prepared {
+            Some(request) => request,
+            None => self.project_current().await?.request,
+        };
+        decorate_request(&mut request);
+        self.run_before_model_hooks(turn_id, &request).await?;
+        self.invoke_model_with_retry(turn_id, request, can_continue_max_tokens, step_cancel)
+            .await
     }
 
     pub(super) async fn project_current(&self) -> Result<ProjectedContext, CoreError> {
@@ -88,6 +87,7 @@ impl TurnRunner {
             base_delay: self.config.retry_base_delay,
             max_delay: self.config.max_retry_delay,
         };
+        let request = Arc::new(request);
         let mut attempt: u32 = 0;
 
         loop {
@@ -97,7 +97,7 @@ impl TurnRunner {
 
             let stream_res = tokio::select! {
                 () = step_cancel.cancelled() => return Err(CoreError::Cancelled),
-                res = self.provider.stream(request.clone()) => res,
+                res = self.provider.stream_shared(Arc::clone(&request)) => res,
             };
 
             let stream = match stream_res {
