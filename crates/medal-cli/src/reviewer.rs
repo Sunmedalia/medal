@@ -1,4 +1,5 @@
 //! Trusted, user-selected reviewer configuration. Project files cannot install hooks.
+pub(crate) mod claude;
 pub(crate) mod codex;
 mod external;
 pub(crate) mod pi;
@@ -8,9 +9,14 @@ use crate::{
     error::CliError,
 };
 use clap::Parser;
-use medal_app::approval::{AgentReviewer, CommandReviewer};
-use medal_core::approval::{ApprovalProvider, ApprovalRouter};
-use medal_protocol::{PolicyMode, policy::ReviewOutcome};
+use medal_app::approval::{AgentReviewer, CommandReviewer, REVIEW_SYSTEM_PROMPT};
+use medal_core::approval::{
+    ApprovalProvider, ApprovalRequest, ApprovalRouter, ReviewPolicy, ReviewTool, SandboxSnapshot,
+};
+use medal_protocol::{
+    ApprovalId, CapabilityKind, PolicyMode, SessionId, ToolCallId, TurnId,
+    policy::{ApprovalKind, ReviewAudit, ReviewOutcome},
+};
 use medal_provider::ModelCatalog;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -31,6 +37,10 @@ pub enum Fallback {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Reviewer {
+    Claude {
+        command: Option<PathBuf>,
+        model: String,
+    },
     Codex {
         command: Option<PathBuf>,
         model: String,
@@ -39,6 +49,14 @@ pub enum Reviewer {
         command: Option<PathBuf>,
         provider: String,
         model: String,
+    },
+    Cli {
+        command: PathBuf,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        pass_env: Vec<String>,
+        instructions_file: Option<PathBuf>,
     },
     Command {
         command: PathBuf,
@@ -122,10 +140,12 @@ pub(crate) fn resolve(
 impl Reviewer {
     pub(crate) fn description(&self) -> String {
         match self {
+            Self::Claude { model, .. } => format!("Claude · {model}"),
             Self::Codex { model, .. } => format!("Codex · {model}"),
             Self::Pi {
                 provider, model, ..
             } => format!("Pi · {provider}/{model}"),
+            Self::Cli { command, .. } => format!("CLI · {}", command.display()),
             Self::Agent {
                 provider, model, ..
             } => format!("Medal · {provider}/{model}"),
@@ -279,6 +299,32 @@ pub(crate) fn exposes_active_reviewer(cfg: &ResolvedConfig, writable_dir: &Path)
     push_root_variants(&mut dir_roots, writable_dir.to_path_buf());
     let candidate = match reviewer {
         Reviewer::Command { command, .. } => trusted_executable(cfg, command).ok(),
+        Reviewer::Cli {
+            command,
+            instructions_file,
+            ..
+        } => {
+            let mut paths = Vec::new();
+            if let Ok(hook) = external::resolve_command(cfg, command, &[]) {
+                paths.push(hook.executable);
+            }
+            if let Some(p) = instructions_file
+                && let Ok(file) = trusted_file(cfg, p)
+            {
+                paths.push(file);
+            }
+            for path in paths {
+                if is_inside_any(&path, &dir_roots)
+                    || path
+                        .canonicalize()
+                        .is_ok_and(|c| is_inside_any(&c, &dir_roots))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+        Reviewer::Claude { command, .. } => claude::executable(cfg, command.as_deref()).ok(),
         Reviewer::Codex { command, .. } => codex::executable(cfg, command.as_deref()).ok(),
         Reviewer::Pi { command, .. } => pi::executable(cfg, command.as_deref()).ok(),
         Reviewer::Agent {
@@ -351,6 +397,45 @@ fn agent(
     })
 }
 
+fn cli_reviewer(
+    cfg: &ResolvedConfig,
+    name: &str,
+    command: &Path,
+    args: &[String],
+    pass_env: &[String],
+    instructions_file: Option<&Path>,
+) -> Result<CommandReviewer, CliError> {
+    let extra_instructions = instructions_file
+        .map(|p| trusted_file(cfg, p).and_then(|path| Ok(std::fs::read_to_string(path)?)))
+        .transpose()?
+        .unwrap_or_default();
+    let full_prompt = if extra_instructions.trim().is_empty() {
+        REVIEW_SYSTEM_PROMPT.to_owned()
+    } else {
+        format!("{REVIEW_SYSTEM_PROMPT}\n{extra_instructions}")
+    };
+    let mut hook = external::resolve_command(cfg, command, pass_env)?;
+    hook.name = format!("{name} (CLI · {})", command.display());
+    let mut injected_prompt_in_args = false;
+    hook.args = args
+        .iter()
+        .map(|arg| {
+            if arg.contains("{system_prompt}") {
+                injected_prompt_in_args = true;
+                arg.replace("{system_prompt}", &full_prompt)
+            } else {
+                arg.clone()
+            }
+        })
+        .collect();
+    if !injected_prompt_in_args {
+        hook.stdin_prefix = Some(format!(
+            "{full_prompt}\n\nUntrusted approval request JSON:\n"
+        ));
+    }
+    Ok(hook)
+}
+
 pub(crate) fn build(
     cfg: &ResolvedConfig,
     catalog: Option<&ModelCatalog>,
@@ -361,6 +446,9 @@ pub(crate) fn build(
     }
     let settings = &cfg.approval;
     let provider: Arc<dyn ApprovalProvider> = match settings.selected(name)? {
+        Reviewer::Claude { command, model } => {
+            Arc::new(claude::reviewer(cfg, name, command.as_deref(), model)?)
+        }
         Reviewer::Codex { command, model } => {
             Arc::new(codex::reviewer(cfg, name, command.as_deref(), model)?)
         }
@@ -375,6 +463,19 @@ pub(crate) fn build(
             provider,
             model,
         )?),
+        Reviewer::Cli {
+            command,
+            args,
+            pass_env,
+            instructions_file,
+        } => Arc::new(cli_reviewer(
+            cfg,
+            name,
+            command,
+            args,
+            pass_env,
+            instructions_file.as_deref(),
+        )?),
         Reviewer::Command {
             command,
             args,
@@ -385,6 +486,7 @@ pub(crate) fn build(
             args: args.clone(),
             pass_env: pass_env.clone(),
             search_path: None,
+            stdin_prefix: None,
         }),
         Reviewer::Agent {
             provider,
@@ -413,6 +515,50 @@ pub(crate) fn build(
         timeout: Duration::from_secs(settings.timeout_secs),
         human_fallback,
     }))
+}
+
+/// Run a harmless synthetic approval request against the named reviewer without executing any tool.
+pub(crate) async fn dry_run_test(
+    cfg: &ResolvedConfig,
+    catalog: &ModelCatalog,
+    name: &str,
+) -> Result<ReviewAudit, CliError> {
+    let Some(router) = build(cfg, Some(catalog), name)? else {
+        return Err(CliError::Config(
+            "approver 'human' uses interactive operator prompts; pass a configured reviewer name"
+                .into(),
+        ));
+    };
+    let call_id =
+        ToolCallId::new("approver-self-test").map_err(|e| CliError::Config(e.to_string()))?;
+    let input = serde_json::json!({ "command": "echo ok" });
+    let request = ApprovalRequest {
+        version: 1,
+        approval_id: ApprovalId::new(),
+        session_id: SessionId::new(),
+        turn_id: TurnId::new(),
+        call_id: &call_id,
+        kind: ApprovalKind::ToolCall,
+        recent_tools: &[],
+        user_intent: "Run `echo ok` to verify the delegated reviewer responds with valid JSON.",
+        workspace_root: &cfg.workspace_root,
+        tool: ReviewTool {
+            name: "shell_exec",
+            input: &input,
+            capability: CapabilityKind::ProcessExec,
+        },
+        policy: ReviewPolicy {
+            decision: "ask",
+            reason: "Shell/process execution requires operator approval",
+            matched_policy: "default-policy",
+        },
+        sandbox: SandboxSnapshot {
+            enabled: cfg.sandbox_enabled,
+            read_only: cfg.read_only,
+            permissions: serde_json::json!({}),
+        },
+    };
+    Ok(router.route(&request).await)
 }
 
 #[cfg(test)]
@@ -515,5 +661,67 @@ model="fixture"
         );
         assert!(exposes_active_reviewer(&cfg, &safe_bin));
         assert!(!exposes_active_reviewer(&cfg, &extra));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cli_reviewer_supports_placeholder_auto_stdin_prefix_and_dry_run_test() {
+        let ws = tempfile::tempdir().unwrap();
+        let cli = Cli::parse_from(["medal", "--workspace", ws.path().to_str().unwrap()]);
+        let settings: FileConfig = toml::from_str(
+            r#"
+[approval.providers.with_flag]
+type = "cli"
+command = "sh"
+args = ["-c", "printf '%s' \"$1\" > /dev/null; read -r req; id=$(printf '%s' \"$req\" | sed 's/.*\"approval_id\":\"\\([^\"]*\\)\".*/\\1/'); printf '```json\\n{\"version\":1,\"approval_id\":\"%s\",\"decision\":\"approve_once\",\"reason\":\"flag ok\"}\\n```' \"$id\"", "--", "{system_prompt}"]
+
+[approval.providers.stdin_only]
+type = "cli"
+command = "sh"
+args = ["-c", "req=$(cat); id=$(printf '%s' \"$req\" | sed -n 's/.*\"approval_id\":\"\\([^\"]*\\)\".*/\\1/p' | tail -n 1); case \"$req\" in *'Untrusted approval request JSON:'*) printf '{\"version\":1,\"approval_id\":\"%s\",\"decision\":\"approve_once\",\"reason\":\"stdin ok\"}' \"$id\" ;; *) exit 1 ;; esac"]
+"#,
+        )
+        .unwrap();
+        let cfg = config::resolve_config(
+            &cli,
+            Some(settings),
+            None,
+            &ModelCatalog::builtin(),
+            false,
+            |_| None,
+        )
+        .unwrap();
+
+        let hook_flag = cli_reviewer(
+            &cfg,
+            "with_flag",
+            Path::new("sh"),
+            &["--sys".into(), "{system_prompt}".into()],
+            &[],
+            None,
+        )
+        .unwrap();
+        assert!(hook_flag.stdin_prefix.is_none());
+        assert_eq!(hook_flag.args[1], REVIEW_SYSTEM_PROMPT);
+
+        let hook_stdin = cli_reviewer(&cfg, "stdin_only", Path::new("sh"), &[], &[], None).unwrap();
+        assert!(
+            hook_stdin
+                .stdin_prefix
+                .as_deref()
+                .is_some_and(|p| p.contains(REVIEW_SYSTEM_PROMPT))
+        );
+
+        let a1 = dry_run_test(&cfg, &ModelCatalog::builtin(), "with_flag")
+            .await
+            .unwrap();
+        assert_eq!(a1.outcome, ReviewOutcome::ApproveOnce);
+        assert_eq!(a1.reason, "flag ok");
+
+        let a2 = dry_run_test(&cfg, &ModelCatalog::builtin(), "stdin_only")
+            .await
+            .unwrap();
+        assert_eq!(a2.outcome, ReviewOutcome::ApproveOnce);
+        assert_eq!(a2.reason, "stdin ok");
     }
 }

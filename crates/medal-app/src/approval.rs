@@ -31,6 +31,24 @@ async fn drain_bounded<R: tokio::io::AsyncRead + Unpin>(
     Ok(kept)
 }
 
+fn parse_review_response(raw: &str) -> Result<ReviewResponse, serde_json::Error> {
+    let trimmed = raw.trim();
+    if let Ok(parsed) = serde_json::from_str::<ReviewResponse>(trimmed) {
+        return Ok(parsed);
+    }
+    if let Some(rest) = trimmed.strip_prefix("```")
+        && let Some((fence_lang, body_and_end)) = rest.split_once('\n')
+        && fence_lang
+            .trim()
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        && let Some(inner) = body_and_end.trim_end().strip_suffix("```")
+    {
+        return serde_json::from_str::<ReviewResponse>(inner.trim());
+    }
+    serde_json::from_str::<ReviewResponse>(trimmed)
+}
+
 #[derive(Debug)]
 pub struct CommandReviewer {
     pub name: String,
@@ -38,6 +56,7 @@ pub struct CommandReviewer {
     pub args: Vec<String>,
     pub pass_env: Vec<String>,
     pub search_path: Option<std::ffi::OsString>,
+    pub stdin_prefix: Option<String>,
 }
 
 impl CommandReviewer {
@@ -75,10 +94,24 @@ impl ApprovalProvider for CommandReviewer {
         &self,
         request: &ApprovalRequest<'_>,
     ) -> Result<(ReviewResponse, TokenUsage), ReviewError> {
-        let mut data = serde_json::to_vec(request).map_err(|err| {
-            tracing::debug!(reviewer = %self.name, %err, "failed to serialize approval request");
-            ReviewError
-        })?;
+        let mut data = match &self.stdin_prefix {
+            Some(prefix) => {
+                let mut buf = prefix.as_bytes().to_vec();
+                serde_json::to_writer(&mut buf, request).map_err(|err| {
+                    tracing::debug!(
+                        reviewer = %self.name,
+                        %err,
+                        "failed to serialize approval request"
+                    );
+                    ReviewError
+                })?;
+                buf
+            }
+            None => serde_json::to_vec(request).map_err(|err| {
+                tracing::debug!(reviewer = %self.name, %err, "failed to serialize approval request");
+                ReviewError
+            })?,
+        };
         data.push(b'\n');
         let mut command = self.process()?;
         command.stderr(Stdio::piped());
@@ -121,7 +154,11 @@ impl ApprovalProvider for CommandReviewer {
             );
             return Err(ReviewError);
         }
-        let parsed = serde_json::from_slice(&reply).map_err(|err| {
+        let reply_str = std::str::from_utf8(&reply).map_err(|err| {
+            tracing::debug!(reviewer = %self.name, %err, "command reviewer returned non-UTF-8");
+            ReviewError
+        })?;
+        let parsed = parse_review_response(reply_str).map_err(|err| {
             tracing::debug!(
                 reviewer = %self.name,
                 %err,
@@ -198,7 +235,7 @@ impl ApprovalProvider for AgentReviewer {
                 ModelStreamEvent::Done {
                     stop_reason: StopReason::EndTurn,
                 } => {
-                    let parsed = serde_json::from_str(&raw).map_err(|err| {
+                    let parsed = parse_review_response(&raw).map_err(|err| {
                         tracing::debug!(
                             reviewer = %self.name,
                             %err,
@@ -303,5 +340,23 @@ mod tests {
         assert_eq!(response.approval_id, req.approval_id);
         assert!(matches!(response.decision, ReviewDecision::ApproveOnce));
         assert_eq!(usage.input_tokens, 17);
+    }
+
+    #[test]
+    fn parses_bare_and_fenced_json_but_rejects_prose_around_json() {
+        let id = ApprovalId::new();
+        let json = format!(
+            r#"{{"version":1,"approval_id":"{id}","decision":"approve_once","reason":"ok"}}"#
+        );
+        assert_eq!(parse_review_response(&json).unwrap().approval_id, id);
+        let fenced = format!("```json\n{json}\n```\n");
+        assert_eq!(parse_review_response(&fenced).unwrap().approval_id, id);
+        let plain_fenced = format!("```\n{json}\n```");
+        assert_eq!(
+            parse_review_response(&plain_fenced).unwrap().approval_id,
+            id
+        );
+        let with_prose = format!("Sure, here is the JSON:\n```json\n{json}\n```");
+        assert!(parse_review_response(&with_prose).is_err());
     }
 }

@@ -145,7 +145,7 @@ fn sanitize_review_text(text: &str) -> String {
 }
 
 impl ApprovalRouter {
-    pub(crate) async fn route(&self, req: &ApprovalRequest<'_>) -> ReviewAudit {
+    pub async fn route(&self, req: &ApprovalRequest<'_>) -> ReviewAudit {
         let start = std::time::Instant::now();
         let mut audit = ReviewAudit {
             approval_id: req.approval_id,

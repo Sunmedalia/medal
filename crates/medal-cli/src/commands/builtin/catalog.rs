@@ -145,9 +145,9 @@ pub fn builtin_command_metas() -> Vec<CommandMeta> {
             "approver",
             &[],
             CommandCategory::ModelAndMode,
-            Some("[human | name]"),
-            "Inspect or switch the active reviewer",
-            "Usage: /approver [human | name]",
+            Some("[human | name | test [name]]"),
+            "Inspect, switch or dry-run test a reviewer",
+            "Usage: /approver [human | name | test [name]]",
             ArgCompleterKind::None,
         ),
         meta(

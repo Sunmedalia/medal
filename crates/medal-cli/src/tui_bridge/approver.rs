@@ -3,15 +3,54 @@ use super::{BridgeCtx, current_terminal_width, slash::emit_slash_notice};
 use crate::{
     controller::SessionController,
     error::CliError,
-    reviewer::{Reviewer, codex, pi},
+    reviewer::{Reviewer, claude, codex, pi},
     tui_ops,
 };
 use medal_protocol::PolicyMode;
 use medal_tui::{QuickSelectItem, QuickSelectOverlayState, TuiEvent};
 
+const CLAUDE: &str = "tui-claude";
 const CODEX: &str = "tui-codex";
 const PI: &str = "tui-pi";
 const MEDAL: &str = "tui-medal";
+
+struct ManagedSource {
+    key: &'static str,
+    label: &'static str,
+    hint: &'static str,
+    title: &'static str,
+}
+
+const MANAGED_SOURCES: &[ManagedSource] = &[
+    ManagedSource {
+        key: MEDAL,
+        label: "Medal model",
+        hint: "Choose a separate reviewer",
+        title: "Medal",
+    },
+    ManagedSource {
+        key: PI,
+        label: "Pi model",
+        hint: "Choose from pi --list-models",
+        title: "Pi",
+    },
+    ManagedSource {
+        key: CODEX,
+        label: "Codex model",
+        hint: "Choose from codex debug models",
+        title: "Codex",
+    },
+    ManagedSource {
+        key: CLAUDE,
+        label: "Claude Code",
+        hint: "Choose haiku / sonnet / opus",
+        title: "Claude",
+    },
+];
+
+fn managed_source(key: &str) -> Option<&'static ManagedSource> {
+    MANAGED_SOURCES.iter().find(|s| s.key == key)
+}
 
 fn choices(ctrl: &SessionController) -> QuickSelectOverlayState {
     let cfg = &ctrl.cfg.approval;
@@ -27,30 +66,25 @@ fn choices(ctrl: &SessionController) -> QuickSelectOverlayState {
         is_active: cfg.provider == "human",
         locked: false,
     }];
-    for (key, label, desc) in [
-        (MEDAL, "Medal model", "Choose a separate reviewer"),
-        (PI, "Pi model", "Choose from pi --list-models"),
-        (CODEX, "Codex model", "Choose from codex debug models"),
-    ] {
+    for src in MANAGED_SOURCES {
         let description = cfg
             .providers
-            .get(key)
-            .map_or_else(|| desc.to_owned(), Reviewer::description);
+            .get(src.key)
+            .map_or_else(|| src.hint.to_owned(), Reviewer::description);
         items.push(QuickSelectItem {
-            label: format!("{label} ▸"),
+            label: format!("{} ▸", src.label),
             description: if locked {
                 "Requires sandbox + standard or auto-edit".into()
             } else {
                 description
             },
-            value: format!(":pick {key}"),
-            is_active: cfg.provider == key,
+            value: format!(":pick {}", src.key),
+            is_active: cfg.provider == src.key,
             locked,
         });
     }
     for (name, profile) in &cfg.providers {
-        if name == "human" || (matches!(name.as_str(), PI | MEDAL | CODEX) && *name == cfg.provider)
-        {
+        if name == "human" || (managed_source(name).is_some() && *name == cfg.provider) {
             continue;
         }
         items.push(QuickSelectItem {
@@ -75,7 +109,8 @@ fn choices(ctrl: &SessionController) -> QuickSelectOverlayState {
 fn cli_path<'a>(ctrl: &'a SessionController, source: &str) -> Option<&'a std::path::Path> {
     match (source, ctrl.cfg.approval.providers.get(source)) {
         (PI, Some(Reviewer::Pi { command, .. }))
-        | (CODEX, Some(Reviewer::Codex { command, .. })) => command.as_deref(),
+        | (CODEX, Some(Reviewer::Codex { command, .. }))
+        | (CLAUDE, Some(Reviewer::Claude { command, .. })) => command.as_deref(),
         _ => None,
     }
 }
@@ -85,12 +120,9 @@ fn build_model_choices_event(
     source: &str,
     models: Vec<(String, String)>,
 ) -> Result<TuiEvent, CliError> {
-    let title = match source {
-        CODEX => "Codex",
-        PI => "Pi",
-        MEDAL => "Medal",
-        _ => return Err(CliError::Config("unknown approval source".into())),
-    };
+    let title = managed_source(source)
+        .ok_or_else(|| CliError::Config("unknown approval source".into()))?
+        .title;
     if models.is_empty() {
         return Err(CliError::Config(
             "No configured models. Use /login first.".into(),
@@ -101,7 +133,8 @@ fn build_model_choices_event(
         .into_iter()
         .map(|(provider, model)| {
             let is_active = match (source, current) {
-                (CODEX, Some(Reviewer::Codex { model: m, .. })) => m == &model,
+                (CLAUDE, Some(Reviewer::Claude { model: m, .. }))
+                | (CODEX, Some(Reviewer::Codex { model: m, .. })) => m == &model,
                 (
                     PI,
                     Some(Reviewer::Pi {
@@ -136,11 +169,9 @@ fn build_model_choices_event(
 }
 
 fn spawn_external_models_lookup(ctx: &mut BridgeCtx, source: &str) -> Result<(), CliError> {
-    let label = match source {
-        CODEX => "Codex",
-        PI => "Pi",
-        _ => return Err(CliError::Config("unknown approval source".into())),
-    };
+    let label = managed_source(source)
+        .ok_or_else(|| CliError::Config("unknown approval source".into()))?
+        .title;
     let width = current_terminal_width(&ctx.terminal);
     ctx.approver_lookup_id = ctx.approver_lookup_id.wrapping_add(1);
     let request_id = ctx.approver_lookup_id;
@@ -204,6 +235,12 @@ fn profile(
 ) -> Result<Reviewer, CliError> {
     let previous = ctrl.cfg.approval.providers.get(source);
     match (source, previous) {
+        (CLAUDE, None | Some(Reviewer::Claude { .. })) if provider == "claude" => {
+            Ok(Reviewer::Claude {
+                command: Some(claude::executable(&ctrl.cfg, cli_path(ctrl, CLAUDE))?),
+                model: model.to_owned(),
+            })
+        }
         (CODEX, None | Some(Reviewer::Codex { .. })) if provider == "codex" => {
             Ok(Reviewer::Codex {
                 command: Some(codex::executable(&ctrl.cfg, cli_path(ctrl, CODEX))?),
@@ -250,6 +287,11 @@ async fn select(ctx: &mut BridgeCtx, args: &str) -> Result<(), CliError> {
                 .map(|m| (m.provider_id, m.model_id))
                 .collect();
             let event = build_model_choices_event(&ctx.ctrl, MEDAL, models)?;
+            ctx.state.apply_tui_event(event, width);
+            return Ok(());
+        }
+        [":pick", CLAUDE] => {
+            let event = build_model_choices_event(&ctx.ctrl, CLAUDE, claude::models())?;
             ctx.state.apply_tui_event(event, width);
             return Ok(());
         }

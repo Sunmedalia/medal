@@ -731,10 +731,24 @@ pub(super) async fn handle_approver<S: CommandSink>(
     arg: Option<&str>,
     ctx: &mut CommandExecContext<'_, S>,
 ) -> Result<CommandAction, CliError> {
-    if let Some(name) = arg {
-        let reviewer = crate::reviewer::build(ctx.cfg, Some(ctx.catalog), name)?;
+    if let Some(raw) = arg {
+        let mut parts = raw.split_whitespace();
+        if parts.next() == Some("test") {
+            let target = parts
+                .next()
+                .unwrap_or(ctx.cfg.approval.provider.as_str())
+                .to_owned();
+            if parts.next().is_some() {
+                return Err(CliError::Config("Usage: /approver test [name]".into()));
+            }
+            let audit = crate::reviewer::dry_run_test(ctx.cfg, ctx.catalog, &target).await?;
+            ctx.renderer
+                .write_notice(&format!("Approver test '{target}' · {audit}"))?;
+            return Ok(CommandAction::Continue);
+        }
+        let reviewer = crate::reviewer::build(ctx.cfg, Some(ctx.catalog), raw)?;
         ctx.handle.set_reviewer(reviewer).await?;
-        name.clone_into(&mut ctx.cfg.approval.provider);
+        raw.clone_into(&mut ctx.cfg.approval.provider);
     }
     let settings = &ctx.cfg.approval;
     let names = std::iter::once("human")
@@ -742,7 +756,7 @@ pub(super) async fn handle_approver<S: CommandSink>(
         .collect::<Vec<_>>()
         .join(", ");
     ctx.renderer.write_notice(&format!(
-        "Approver: {} · timeout {}s · available: {names}",
+        "Approver: {} · timeout {}s · available: {names} (tip: /approver test <name>)",
         settings.provider, settings.timeout_secs
     ))?;
     Ok(CommandAction::Continue)
