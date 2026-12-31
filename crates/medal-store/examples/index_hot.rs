@@ -69,10 +69,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         head = reply.id;
     }
+    let delta = dir.path().join("index.delta.json");
+    let published = if delta.exists() {
+        delta
+    } else {
+        dir.path().join("index.json")
+    };
+    let bytes = std::fs::metadata(published)?.len();
+    let sessions = JsonlSessionStore::new(dir.path()).list_sessions().await?;
+    assert_eq!(sessions.len(), count);
+    assert_eq!(sessions[0].id, id);
+    assert_eq!(sessions[0].entry_count, 25);
     first.sort_unstable();
     flush.sort_unstable();
     println!(
-        "sessions={count} first_p50_us={} flush_p50_us={}",
+        "sessions={count} first_p50_us={} flush_p50_us={} published_file_bytes={bytes}",
         first[5].as_micros(),
         flush[5].as_micros()
     );
