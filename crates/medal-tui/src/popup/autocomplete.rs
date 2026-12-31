@@ -11,7 +11,9 @@ use crate::wrap::{display_width, strip_model_vendor, truncate_str_to_width};
 
 use super::fuzzy::{fuzzy_score, highlight_matched_str};
 use super::indexer::FileIndex;
-use super::{MAX_POPUP_ROWS, ModelOption, SessionOption, SlashCommandItem, SlashCompleterKind};
+use super::{ModelOption, SessionOption, SlashCommandItem, SlashCompleterKind};
+
+const MAX_POPUP_ROWS: usize = 6;
 
 /// 单条自动补全候选。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,7 +176,7 @@ impl AutocompletePopup {
 
         if let Some((at_start, needle)) = find_at_prefix(prefix) {
             self.set_candidates(
-                complete_at_files(files, needle),
+                complete_file_items(files, needle, true),
                 at_start,
                 prefix.len(),
                 AutocompleteKind::AtFile,
@@ -322,14 +324,18 @@ impl AutocompletePopup {
             theme.match_highlight
         };
         let desc_style = if is_sel { theme.selection } else { theme.dim };
-        let marker = if is_sel { "▸ " } else { "  " };
+        let marker = if is_sel { "› " } else { "  " };
         let marker_style = if is_sel {
             theme.selection_marker
         } else {
             theme.dim
         };
 
-        let left_budget = (inner_w * 58 / 100).max(20).min(inner_w.saturating_sub(2));
+        let left_budget = if item.description.is_empty() {
+            inner_w.saturating_sub(2)
+        } else {
+            (inner_w * 58 / 100).max(20).min(inner_w.saturating_sub(2))
+        };
         let mut shifted_indices: Option<Vec<usize>> = None;
         let mut display_text = item.display.as_str();
         if self.compact_model_display
@@ -359,11 +365,16 @@ impl AutocompletePopup {
         let mut spans = vec![Span::raw("  "), Span::styled(marker, marker_style)];
         spans.append(&mut left_spans);
 
-        let right_budget = inner_w.saturating_sub(left_w).saturating_sub(2);
+        let gap = if self.kind == AutocompleteKind::SlashCommand && inner_w >= 32 {
+            18usize.saturating_sub(left_w).max(2)
+        } else {
+            2
+        };
+        let right_budget = inner_w.saturating_sub(left_w + gap);
         if right_budget > 4 && !item.description.is_empty() {
-            spans.push(Span::styled("  ", base_style));
+            spans.push(Span::styled(" ".repeat(gap), base_style));
             let desc = truncate_str_to_width(&item.description, right_budget);
-            let used = left_w + 2 + display_width(&desc);
+            let used = left_w + gap + display_width(&desc);
             spans.push(Span::styled(desc, desc_style));
             let pad = inner_w.saturating_sub(used);
             if pad > 0 {
@@ -384,11 +395,7 @@ fn complete_slash_commands(commands: &[SlashCommandItem], needle: &str) -> Vec<C
     let mut scored: Vec<(i32, CompletionItem)> = commands
         .iter()
         .filter_map(|cmd| {
-            let hint = cmd
-                .arg_hint
-                .as_deref()
-                .map_or_else(String::new, |h| format!(" {h}"));
-            let base_desc = format!("{hint} {}", cmd.summary).trim().to_owned();
+            let base_desc = &cmd.summary;
             if let Some((score, idxs)) = fuzzy_score(&cmd.name, needle) {
                 // 偏移 +1 跳过前导 '/'
                 let shifted = idxs.into_iter().map(|i| i + 1).collect();
@@ -397,7 +404,7 @@ fn complete_slash_commands(commands: &[SlashCommandItem], needle: &str) -> Vec<C
                     CompletionItem {
                         display: format!("/{}", cmd.name),
                         replacement: format!("/{}", cmd.name),
-                        description: base_desc,
+                        description: base_desc.clone(),
                         match_indices: shifted,
                         append_space: cmd.arg_hint.is_some(),
                         continues_input: false,
@@ -422,35 +429,6 @@ fn complete_slash_commands(commands: &[SlashCommandItem], needle: &str) -> Vec<C
                     match_indices: Vec::new(),
                     append_space: cmd.arg_hint.is_some(),
                     continues_input: false,
-                },
-            ))
-        })
-        .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.display.cmp(&b.1.display)));
-    scored.into_iter().take(60).map(|(_, it)| it).collect()
-}
-
-fn complete_at_files(files: &FileIndex, needle: &str) -> Vec<CompletionItem> {
-    let mut scored: Vec<(i32, CompletionItem)> = files
-        .files
-        .iter()
-        .filter_map(|path| {
-            let (score, idxs) = fuzzy_score(path, needle)?;
-            let shifted = idxs.into_iter().map(|i| i + 1).collect();
-            let replacement = if path.chars().any(char::is_whitespace) {
-                format!("@\"{path}\"")
-            } else {
-                format!("@{path}")
-            };
-            Some((
-                score,
-                CompletionItem {
-                    display: format!("@{path}"),
-                    replacement,
-                    description: if path.ends_with('/') { "dir" } else { "file" }.to_owned(),
-                    match_indices: shifted,
-                    append_space: !path.ends_with('/'),
-                    continues_input: true,
                 },
             ))
         })
@@ -501,10 +479,10 @@ fn compute_arg_candidates(
                 &[("off", "Exit Plan mode"), ("exit", "Exit Plan mode")],
                 &needle,
             );
-            out.extend(complete_file_items(files, &needle));
+            out.extend(complete_file_items(files, &needle, false));
             (out, false)
         }
-        SlashCompleterKind::FilePath => (complete_file_items(files, &needle), false),
+        SlashCompleterKind::FilePath => (complete_file_items(files, &needle, false), false),
         SlashCompleterKind::None => (Vec::new(), false),
         other => (static_arg_candidates(other, &needle), false),
     }
@@ -835,26 +813,49 @@ fn complete_session_ids(sessions: &[SessionOption], needle: &str) -> Vec<Complet
     scored.into_iter().map(|(_, _, it)| it).collect()
 }
 
-fn complete_file_items(files: &FileIndex, needle: &str) -> Vec<CompletionItem> {
-    let mut scored: Vec<(i32, CompletionItem)> = files
+fn complete_file_items(files: &FileIndex, needle: &str, mention: bool) -> Vec<CompletionItem> {
+    let mut scored: Vec<_> = files
         .files
         .iter()
         .filter_map(|path| {
-            let (score, idxs) = fuzzy_score(path, needle)?;
-            let is_dir = path.ends_with('/');
-            Some((
-                score,
-                CompletionItem {
-                    display: path.clone(),
-                    replacement: path.clone(),
-                    description: if is_dir { "dir" } else { "file" }.to_owned(),
-                    match_indices: idxs,
-                    append_space: false,
-                    continues_input: is_dir,
-                },
-            ))
+            // 空 @ 只列可见的顶层项。开始输入后在整个索引中模糊搜索。
+            if mention
+                && needle.is_empty()
+                && (path.starts_with('.') || path.trim_end_matches('/').contains('/'))
+            {
+                return None;
+            }
+            let (score, indices) = fuzzy_score(path, needle)?;
+            Some((score, path, indices))
         })
         .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.display.cmp(&b.1.display)));
-    scored.into_iter().take(40).map(|(_, it)| it).collect()
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    scored
+        .into_iter()
+        .take(if mention { 60 } else { 40 })
+        .map(|(_, path, mut indices)| {
+            let display = if mention {
+                for index in &mut indices {
+                    *index += 1;
+                }
+                format!("@{path}")
+            } else {
+                path.clone()
+            };
+            let replacement = if mention && path.chars().any(char::is_whitespace) {
+                format!("@\"{path}\"")
+            } else {
+                display.clone()
+            };
+            let is_dir = path.ends_with('/');
+            CompletionItem {
+                display,
+                replacement,
+                description: String::new(),
+                match_indices: indices,
+                append_space: mention && !is_dir,
+                continues_input: mention || is_dir,
+            }
+        })
+        .collect()
 }

@@ -318,6 +318,7 @@ impl<'a> RowBuilder<'a> {
 
     fn finish(
         mut self,
+        line_style: Style,
     ) -> (
         Vec<(Line<'static>, VisualLineMeta)>,
         Option<HitZoneTracker<'a>>,
@@ -332,6 +333,12 @@ impl<'a> RowBuilder<'a> {
                     gutter_width: self.cur_gutter.1,
                 },
             ));
+        }
+        // 字素样式只覆盖有文本的列，二次折行后还需保留整行背景。
+        if let Some(bg) = line_style.bg {
+            for (line, _) in &mut self.result {
+                line.style.bg = Some(bg);
+            }
         }
         (self.result, self.hit_tracker)
     }
@@ -369,7 +376,7 @@ fn wrap_line_internal<'a>(
             span.content.clone(),
             line.style.patch(span.style),
         ));
-        return b.finish();
+        return b.finish(line.style);
     }
     let tokens = tokenize_styled_line(line, start_col);
 
@@ -417,7 +424,7 @@ fn wrap_line_internal<'a>(
         }
     }
 
-    b.finish()
+    b.finish(line.style)
 }
 
 /// 将单条带样式 [`Line`] 按 `max_width` 进行词边界与字素簇安全折行，并输出软折行与装饰槽元数据。

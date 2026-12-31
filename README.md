@@ -6,7 +6,7 @@
 
 <p>
   <strong>基于 Rust Edition 2024 构建的生产级 AI Agent Harness（智能体运行时内核 + Coding Agent CLI）</strong><br/>
-  严格无环六边形架构 · 事件溯源 DAG 会话 · 三大 LLM 线协议 · OS 级安全沙箱 · 极简细线 Inline/Fullscreen TUI
+  严格无环六边形架构 · 事件溯源 DAG 会话 · 三大 LLM 线协议 · OS 级安全沙箱 · Inline/Fullscreen TUI
 </p>
 
 <p>
@@ -84,7 +84,7 @@ medal doctor
 
 ## 核心亮点
 
-- **极简细线富终端 TUI**：默认 Inline 原生滚动视口（自由选中复制，支持 `/fullscreen` 全屏工作区与原地展开）、Truecolor 亮暗自适应主题（`/settings` 实时切换）、模式感知细线输入框、左右分栏状态栏、Diff `+N -M` 变更统计、`@path` 附件、`!shell` 本地逃逸与 32 个内建斜杠命令。
+- **交互式终端 TUI**：默认 Inline 原生滚动视口（自由选中复制，支持 `/fullscreen` 全屏工作区与原地展开）、Truecolor 亮暗自适应主题（`/settings` 实时切换）、多行输入区、左对齐自适应状态栏、Diff `+N -M` 变更统计、`@path` 附件、`!shell` 本地逃逸与 32 个内建斜杠命令。
 - **事件溯源 DAG 会话**：只追加 JSONL 存储，原生支持崩溃恢复、任意节点 `/fork` 与 `/rewind`、上下文压缩投影与溢出自动重试。
 - **三大 LLM 线协议与开放目录**：支持 Anthropic（Adaptive Thinking + `1h` Cache TTL）、OpenAI Responses（加密推理态）与 OpenAI Chat（DeepSeek / OpenRouter / Ollama / vLLM 等自定义网关），自动同步 `models.dev` 元数据。
 - **OS 级沙箱与不可绕过安全红线**：macOS `Seatbelt` + Linux `bwrap`（`.git` 只读隔离）+ 路径防逃逸 + 分级策略审批链 + 全工作空间 `forbid(unsafe_code)`。

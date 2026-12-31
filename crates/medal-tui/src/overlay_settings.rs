@@ -504,7 +504,7 @@ impl SettingsOverlayState {
         let right_budget = inner_w.saturating_sub(left_w).saturating_sub(2);
         let (right_spans, right_w) = if kind == SettingItemKind::Effort {
             let level = crate::status_bar::effort_level_from_str(&self.snapshot.effort);
-            let (icon, meter_style, label_style) = theme.effort_badge(level);
+            let (_, meter_style, label_style) = theme.effort_badge(level);
             let m_st = if is_sel { theme.selection } else { meter_style };
             let track_st = if is_sel {
                 theme.selection
@@ -524,10 +524,7 @@ impl SettingsOverlayState {
                 rs.push(Span::styled(format!(" {}", self.snapshot.effort), lbl_st));
                 (rs, full_w)
             } else {
-                let txt = truncate_str_to_width(
-                    &format!("{icon} {}", self.snapshot.effort),
-                    right_budget,
-                );
+                let txt = truncate_str_to_width(&self.snapshot.effort, right_budget);
                 let w = display_width(&txt);
                 (vec![Span::styled(txt, lbl_st)], w)
             }

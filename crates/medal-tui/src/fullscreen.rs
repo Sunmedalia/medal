@@ -160,6 +160,7 @@ pub struct FullscreenState {
     /// 当前处于原地命令+进度预览态的单个运行中工具 ID 集合。
     pub expanded_live_tools: BTreeSet<ToolCallId>,
     last_pane_rect: Rect,
+    scroll_hint_rect: Rect,
     line_cache: Option<TranscriptLineCache>,
     streaming_cache: IncrementalMarkdownCache,
     last_thinking_lines: Vec<Line<'static>>,
@@ -183,6 +184,7 @@ impl Default for FullscreenState {
             inline_synced_entries: 0,
             expanded_live_tools: BTreeSet::new(),
             last_pane_rect: Rect::ZERO,
+            scroll_hint_rect: Rect::ZERO,
             line_cache: None,
             streaming_cache: IncrementalMarkdownCache::default(),
             last_thinking_lines: Vec::new(),
@@ -206,6 +208,7 @@ impl FullscreenState {
 
     /// 仅清空已缓存视觉行与选区，保留用户的条目展开状态（供切换行号等渲染偏好时调用）。
     pub fn invalidate_rendered_lines(&mut self) {
+        self.scroll_hint_rect = Rect::ZERO;
         self.line_cache = None;
         self.streaming_cache.clear();
         self.last_thinking_lines.clear();
@@ -305,6 +308,17 @@ impl FullscreenState {
     }
 
     fn handle_left_down(&mut self, mouse: MouseEvent) -> FullscreenMouseOutcome {
+        // 仅在此处按下时跳转，拖选历史后在提示上松开仍按原逻辑复制。
+        if !self.follow_tail
+            && self
+                .scroll_hint_rect
+                .contains((mouse.column, mouse.row).into())
+        {
+            self.clear_selection();
+            self.last_click = None;
+            self.jump_bottom();
+            return FullscreenMouseOutcome::Redraw;
+        }
         let pane = self.last_pane_rect;
         let in_pane = pane.width > 0
             && pane.height > 0

@@ -57,6 +57,7 @@ impl PendingApproval {
 struct ApprovalPreviewCache {
     call_id: ToolCallId,
     width: u16,
+    theme_key: u64,
     lines: Vec<Line<'static>>,
 }
 
@@ -150,18 +151,50 @@ impl ApprovalOverlayState {
     }
 
     fn ensure_preview_cache(&self, req: &PendingApproval, width: u16, theme: &ThemePalette) {
-        let hit = self
-            .preview_cache
-            .borrow()
-            .as_ref()
-            .is_some_and(|c| c.call_id == req.call_id && c.width == width);
+        let theme_key = theme.cache_key();
+        let hit = self.preview_cache.borrow().as_ref().is_some_and(|c| {
+            c.call_id == req.call_id && c.width == width && c.theme_key == theme_key
+        });
         if hit {
             return;
         }
-        let lines = build_approval_preview_lines(req, width, theme);
+        let cols = width.saturating_sub(4).max(1);
+        let mut lines = Vec::new();
+        if !matches!(
+            req.tool_name.as_str(),
+            "edit_file"
+                | "multi_edit"
+                | "write_file"
+                | "shell_exec"
+                | "shell_bg_start"
+                | "spawn_subagent"
+        ) {
+            lines.extend(crate::wrap::wrap_line(
+                &Line::from(ratatui::text::Span::styled(
+                    escape_untrusted_text(&req.tool_name),
+                    theme.bold,
+                )),
+                cols,
+                None,
+                None,
+            ));
+        }
+        lines.extend(build_approval_preview_lines(req, width, theme));
+        if !req.reason.trim().is_empty() {
+            lines.extend(crate::wrap::wrap_line(
+                &Line::styled(
+                    format!("Reason  {}", escape_untrusted_text(&req.reason)),
+                    theme.dim,
+                ),
+                cols,
+                None,
+                None,
+            ));
+        }
         *self.preview_cache.borrow_mut() = Some(ApprovalPreviewCache {
             call_id: req.call_id.clone(),
             width,
+            theme_key,
             lines,
         });
     }
@@ -185,23 +218,8 @@ impl ApprovalOverlayState {
             .borrow()
             .as_ref()
             .map_or(0, |c| c.lines.len());
-        if !self.editing_reason && max_height >= 11 {
-            if raw_preview == 0 {
-                // 顶栏(1) + 摘要(1) + 4个纵向选项(4) + 底提示(1) = 7
-                return 7u16.min(max_height);
-            }
-            // 顶栏(1) + 摘要(1) + 预览顶线(1) + 预览(<=10) + 预览底线(1) + 4个纵向选项(4) + 底提示(1)
-            let total = 9usize.saturating_add(raw_preview.min(10));
-            return u16::try_from(total)
-                .unwrap_or(max_height)
-                .clamp(11, max_height);
-        }
-        let preview_lines = raw_preview.min(6);
-        let chrome = if self.editing_reason { 6usize } else { 4usize };
-        let total = chrome.saturating_add(preview_lines);
-        let min_h = 7u16.min(max_height);
-        u16::try_from(total)
-            .unwrap_or(max_height)
-            .clamp(min_h, max_height)
+        // 标题、预览、留白、四个操作与底部提示。拒绝理由编辑沿用原高度。
+        let preview = u16::try_from(raw_preview.min(10)).unwrap_or(10);
+        (7 + preview).clamp(9, 17).min(max_height)
     }
 }

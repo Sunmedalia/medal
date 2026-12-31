@@ -46,14 +46,7 @@ pub(in crate::popup) fn build_approval_preview_lines(
         )
     {
         let mut out = Vec::new();
-        for mut line in build_edit_preview_diff(path, old, new, None, theme) {
-            for span in &mut line.spans {
-                if span.content.chars().any(is_untrusted_terminal_char) {
-                    span.content = escape_untrusted_text(span.content.as_ref()).into();
-                }
-            }
-            out.extend(wrap_line(&line, cols, None, None));
-        }
+        append_edit(&mut out, path, old, new, cols, theme);
         return out;
     }
 
@@ -162,26 +155,11 @@ fn build_shell_preview_lines(
     theme: &ThemePalette,
 ) -> Option<Vec<Line<'static>>> {
     let cmd = req.input.get("command").and_then(Value::as_str)?;
-    let network = req
-        .input
-        .get("allow_network")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let bg_tag = if req.tool_name == "shell_bg_start" {
-        " (background)"
-    } else {
-        ""
-    };
-    let mut out = wrap_line(
-        &Line::styled(format!("allow_network: {network}{bg_tag}"), theme.warn),
-        cols,
-        None,
-        None,
-    );
+    let mut out = Vec::new();
     if let Some(cwd) = req.input.get("cwd").and_then(Value::as_str) {
         let safe_cwd = escape_untrusted_text(&format!("{cwd:?}"));
         out.extend(wrap_line(
-            &Line::styled(format!("cwd: {safe_cwd}"), theme.dim),
+            &Line::styled(format!("Folder  {safe_cwd}"), theme.dim),
             cols,
             None,
             None,
@@ -189,12 +167,11 @@ fn build_shell_preview_lines(
     }
     for (idx, line) in cmd.split('\n').enumerate() {
         let prefix = if idx == 0 { "$ " } else { "| " };
-        let text = format!("{prefix}{}", escape_untrusted_text(line));
         out.extend(wrap_line(
-            &Line::styled(text, theme.shell_accent),
+            &Line::from(Span::styled(escape_untrusted_text(line), theme.normal)),
             cols,
-            None,
-            None,
+            Some(Span::styled(prefix, theme.dim)),
+            Some(&Span::raw("  ")),
         ));
     }
     Some(out)
@@ -242,7 +219,49 @@ fn build_subagent_preview_lines(
             None,
         ));
     }
+    if prompt.lines().nth(20).is_some() {
+        out.extend(wrap_line(
+            &Line::styled("… prompt truncated at 20 lines", theme.warn),
+            cols,
+            None,
+            None,
+        ));
+    }
     Some(out)
+}
+
+// 编辑预览的旧、新路径相同，只在变更上方显示一次完整路径。
+fn append_edit(
+    out: &mut Vec<Line<'static>>,
+    path: &str,
+    old: &str,
+    new: &str,
+    cols: u16,
+    theme: &ThemePalette,
+) {
+    out.extend(wrap_line(
+        &Line::from(Span::styled(escape_untrusted_text(path), theme.bold)),
+        cols,
+        None,
+        None,
+    ));
+    let diff = build_edit_preview_diff(path, old, new, None, theme);
+    if diff.is_empty() {
+        out.extend(wrap_line(
+            &Line::styled("No changes", theme.dim),
+            cols,
+            None,
+            None,
+        ));
+    }
+    for mut line in diff.into_iter().skip(2) {
+        for span in &mut line.spans {
+            if span.content.chars().any(is_untrusted_terminal_char) {
+                span.content = escape_untrusted_text(span.content.as_ref()).into();
+            }
+        }
+        out.extend(wrap_line(&line, cols, None, None));
+    }
 }
 
 fn build_multi_edit_preview_lines(
@@ -261,14 +280,7 @@ fn build_multi_edit_preview_lines(
             continue;
         };
         let label = format!("{path} [edit #{}/{}]", idx + 1, edits.len());
-        for mut line in build_edit_preview_diff(&label, old, new, None, theme) {
-            for span in &mut line.spans {
-                if span.content.chars().any(is_untrusted_terminal_char) {
-                    span.content = escape_untrusted_text(span.content.as_ref()).into();
-                }
-            }
-            out.extend(wrap_line(&line, cols, None, None));
-        }
+        append_edit(&mut out, &label, old, new, cols, theme);
     }
     (!out.is_empty()).then_some(out)
 }
@@ -297,7 +309,7 @@ fn build_write_file_preview_lines(
     );
     for (idx, raw) in content.lines().take(80).enumerate() {
         let safe = escape_untrusted_text(raw);
-        let line = Line::styled(format!("  +{:>3} | {safe}", idx + 1), theme.diff_add);
+        let line = Line::styled(format!("  {:>3} │ +{safe}", idx + 1), theme.diff_add);
         out.extend(wrap_line(&line, cols, None, None));
     }
     if total_lines > 80 {
