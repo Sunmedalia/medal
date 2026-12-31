@@ -652,30 +652,54 @@ fn collect_content_matches(
     if file_cap == 0 {
         return (0, false);
     }
-    let lines: Vec<&str> = text.lines().collect();
-    let mut match_indices = Vec::new();
-    let mut file_hit_truncated = false;
-
-    for (idx, line) in lines.iter().enumerate() {
-        if regex.is_match(line) {
-            if match_indices.len() >= file_cap {
-                file_hit_truncated = true;
-                break;
+    // 只缓存尚未输出的前文。第 cap + 1 次命中用于判定截断，仍需补齐上一次命中的后文。
+    let mut before = std::collections::VecDeque::with_capacity(opts.before_ctx);
+    let mut count = 0;
+    let mut truncated = false;
+    let mut after = 0;
+    let mut last_emitted = None;
+    for (idx, line) in text.lines().enumerate() {
+        if !truncated && regex.is_match(line) {
+            if count < file_cap {
+                if last_emitted.is_some_and(|last: usize| last + 1 < idx - before.len())
+                    && (opts.before_ctx != 0 || opts.after_ctx != 0)
+                {
+                    out.push("--".to_owned());
+                }
+                for (n, context) in before.drain(..) {
+                    let text = truncate_line_chars(context, MAX_LINE_CHARS);
+                    out.push(format!("{rel}-{}- {text}", n + 1));
+                }
+                let text = truncate_line_chars(line, MAX_LINE_CHARS);
+                out.push(format!("{rel}:{}: {text}", idx + 1));
+                last_emitted = Some(idx);
+                count += 1;
+                after = opts.after_ctx;
+                continue;
             }
-            match_indices.push(idx);
+            truncated = true;
+        }
+        if after > 0 {
+            let text = truncate_line_chars(line, MAX_LINE_CHARS);
+            out.push(format!("{rel}-{}- {text}", idx + 1));
+            last_emitted = Some(idx);
+            after -= 1;
+        } else if opts.before_ctx > 0 && count < file_cap {
+            if before.len() == opts.before_ctx {
+                before.pop_front();
+            }
+            before.push_back((idx, line));
+        }
+        if truncated && after == 0 {
+            break;
         }
     }
-
-    emit_matched_lines(
-        rel,
-        &lines,
-        &match_indices,
-        opts,
-        file_cap,
-        capped_by_per_file && file_hit_truncated,
-        out,
-    );
-    (match_indices.len(), file_hit_truncated)
+    if capped_by_per_file && truncated {
+        out.push(format!(
+            "... ({rel}: more matches omitted beyond per-file cap {file_cap})"
+        ));
+    }
+    (count, truncated)
 }
 
 fn collect_multiline_content_matches(
@@ -734,8 +758,7 @@ fn collect_multiline_content_matches(
     if match_indices.is_empty() {
         return (0, false);
     }
-    match_indices.sort_unstable();
-    match_indices.dedup();
+    // find_iter 按字节顺序返回不重叠的匹配，跨匹配的同一行已在 push 前去重。
 
     emit_matched_lines(
         rel,
@@ -803,5 +826,54 @@ fn emit_matched_lines(
         out.push(format!(
             "... ({rel}: more matches omitted beyond per-file cap {file_cap})"
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streaming_windows_match_indexed_output() {
+        let regex = Regex::new("中").unwrap();
+        let text = "a\r\n中\n中\n\n1\n2\n中\n3\n4\n5\n6\n中\n尾";
+        let lines: Vec<_> = text.lines().collect();
+        let hits = [1, 2, 6, 11];
+        for before_ctx in 0..=4 {
+            for after_ctx in 0..=4 {
+                for cap in 1..=5 {
+                    let opts = SearchOptions {
+                        include: None,
+                        exclude: None,
+                        mode: GrepOutputMode::Content,
+                        multiline: false,
+                        no_ignore: false,
+                        before_ctx,
+                        after_ctx,
+                        limit: 10,
+                        per_file_limit: Some(cap),
+                    };
+                    let mut expected = Vec::new();
+                    let mut actual = Vec::new();
+                    let count = cap.min(hits.len());
+                    emit_matched_lines(
+                        "p",
+                        &lines,
+                        &hits[..count],
+                        &opts,
+                        cap,
+                        cap < hits.len(),
+                        &mut expected,
+                    );
+                    let result =
+                        collect_content_matches("p", text, &regex, &opts, cap, true, &mut actual);
+                    assert_eq!(result, (count, cap < hits.len()));
+                    assert_eq!(
+                        actual, expected,
+                        "before={before_ctx}, after={after_ctx}, cap={cap}"
+                    );
+                }
+            }
+        }
     }
 }
