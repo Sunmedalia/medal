@@ -713,6 +713,7 @@ impl TuiState {
         width: u16,
     ) {
         self.session = session;
+        self.config.sandbox_enabled = banner.sandbox_enabled;
         self.transcript.clear();
         self.transcript_generation = self.transcript_generation.wrapping_add(1);
         self.pending_md_flush_width = None;

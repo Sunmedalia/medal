@@ -46,8 +46,6 @@ pub fn format_policy_mode(mode: PolicyMode) -> &'static str {
         "auto-edit"
     } else if mode == PolicyMode::BypassApprovals {
         "auto"
-    } else if mode == PolicyMode::DangerouslyBypassAll {
-        "sandbox-yolo"
     } else if mode == PolicyMode::Yolo {
         "yolo"
     } else {
@@ -64,12 +62,13 @@ pub fn parse_policy_mode(raw: &str) -> Result<PolicyMode, AppError> {
         "plan" | "readonly" | "read-only" => Ok(PolicyMode::Plan),
         "auto-edit" | "autoedit" | "accept-edits" => Ok(PolicyMode::AutoEdit),
         "auto" | "full-auto" | "bypass-approvals" | "bypass" => Ok(PolicyMode::BypassApprovals),
-        "sandbox-yolo" | "bypass-all" | "dangerously-bypass-all" | "dangerously" => {
-            Ok(PolicyMode::DangerouslyBypassAll)
-        }
-        "yolo" | "dangerously-bypass-approvals-and-sandbox" => Ok(PolicyMode::Yolo),
+        "yolo"
+        | "dangerously-bypass-approvals-and-sandbox"
+        | "dangerously-bypass-all"
+        | "bypass-all"
+        | "dangerously" => Ok(PolicyMode::Yolo),
         other => Err(AppError::Parse(format!(
-            "unknown policy mode '{other}'; expected standard, plan, auto-edit, auto, sandbox-yolo, or yolo"
+            "unknown policy mode '{other}'; expected standard, plan, auto-edit, auto, or yolo"
         ))),
     }
 }

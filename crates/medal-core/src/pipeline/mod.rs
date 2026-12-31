@@ -49,8 +49,10 @@ pub struct ToolCallOutcome {
     pub call_id: ToolCallId,
     /// 将写入 `EntryPayload::ToolResults` 并喂回模型的 [`ContentBlock::ToolResult`]。
     pub result_block: ContentBlock,
-    /// 若本次调用经过了人工审批，附带其审计记录。
+    /// 若本次调用经过了人工审批，附带其首次审批审计记录。
     pub approval_record: Option<ApprovalRecord>,
+    /// 若本次调用触发了原地沙箱重试二次审批，追加保留后续审批审计记录（绝不覆盖首次记录）。
+    pub extra_approval_records: Vec<ApprovalRecord>,
     /// 本次工具内部委派子代理产生的额外 Token 消耗。
     pub delegated_usage: TokenUsage,
     /// 本次工具产生的会话任务清单快照更新（如 `todo_write`）。
@@ -184,6 +186,7 @@ impl ToolPipeline {
                         tool_name,
                         output,
                         approval_record,
+                        extra_approval_records,
                         failure: err,
                     } => {
                         if let Some(err) = err
@@ -200,6 +203,7 @@ impl ToolPipeline {
                                 &tool_name,
                                 truncated,
                                 approval_record,
+                                extra_approval_records,
                             )
                             .await;
                         outcomes.push(outcome);

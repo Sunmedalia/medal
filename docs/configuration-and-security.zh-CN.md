@@ -24,13 +24,12 @@
 
 ### 凭据隔离、单次命令提权与细粒度策略
 
-- **权限模式与真 YOLO 模式**：提供 6 档清晰权限模式（均兼容历史别名）：
+- **权限模式与真 YOLO 模式**：提供 5 档清晰权限模式（均兼容历史别名）：
   - `plan`：只读规划与调研（OS 沙箱开启）；
   - `standard`（默认）：写入与 Shell 均走策略链与人工确认（OS 沙箱开启）；
   - `auto-edit`：自动放行工作区文件读写，Shell/网络/MCP 仍需确认（OS 沙箱开启）；
   - `auto`（别名 `full-auto` / `bypass-approvals`）：在 OS 沙箱内跳过 `Ask` 人工弹窗，保留 `Deny`/`HardDeny` 与沙箱越权确认；
-  - `sandbox-yolo`（别名 `bypass-all` / `dangerously-bypass-all`，对应 `--dangerously-skip-permissions`）：在 OS 沙箱内跳过 `Ask` 与软 `Deny`，保留 `HardDeny`；
-  - `yolo`（对标 Codex `--yolo` / `--dangerously-bypass-approvals-and-sandbox`）：跳过 `Ask` 与软 `Deny` 且**彻底解除 OS 进程沙箱限制**（仍保留内核级 `HardDeny` 防灾难误删红线）。交互会话中首次通过 `/yolo` 或 `/mode yolo` 开启时需要显式确认，退出 YOLO 时自动恢复原有模式与 OS 沙箱。
+  - `yolo`（对标 Codex `--yolo` / `--dangerously-bypass-approvals-and-sandbox`，兼容 `--dangerously-skip-permissions` 与历史旧名 `dangerously-bypass-all`）：跳过 `Ask` 与软 `Deny` 且**彻底解除 OS 进程沙箱限制**（仍保留内核级 `HardDeny` 防灾难误删红线）。交互会话中首次通过 `/yolo` 或 `/mode yolo` 开启时需要显式确认，退出 YOLO 时自动恢复原有模式与 OS 沙箱。
 - **按官方端点严格隔离**：各厂商 API Key 只会自动发送至对应官方端点；自建网关需在受信任配置中显式指定 `api_key_env`，且指定后不会回退到其他密钥（`MEDAL_API_KEY` 仅作未指定时的通用备用密钥，请仅用于可信端点）。
 - **只读沙箱锁定**：指定 `--sandbox read-only` 后即使同时传入 `--full-auto` 也会严格锁定为只读，会话中无法通过 `/mode`、`/plan off`、`/sandbox`、单次命令提权或 `!` 本地命令解除。
 - **单次细粒度提权与原地自动审批重试**：`shell_exec` / `shell_bg_start` 支持最小权限单次覆盖参数（`allow_network`、`allow_git_write`、`extra_writable_paths`、`allow_read_paths`、`allow_unix_sockets`）以及最终兜底的 `bypass_sandbox`。所有沙箱边界放宽请求均**始终触发人工确认**（不可被会话授权或 `--full-auto` 静默跳过）。当命令在 OS 沙箱内失败且命中高置信度沙箱拦截特征时，运行时会直接弹出 `[SANDBOX RETRY]` 审批（优先推荐最小权限放宽，例如仅联网、仅放开 `.git` 元数据或单个凭据路径），操作员批准后即原地重试，无需额外消耗一轮模型往返；脱沙箱执行期间仍保留核心 LLM API Key 脱敏与进程组超时回收。

@@ -18,7 +18,7 @@
    - External capabilities (`ModelProvider`, `Tool`, `ToolProvider`, `SessionStore`, `ExecutionSandbox`, `Hook`, `CompactionStrategy`) are defined as Port Traits in `medal-core`.
    - All tools (built-in, MCP remote, subagent) pass through one deterministic pipeline:
      `Schema Validation -> PreToolUse Hooks & Tracing -> PolicyEngine (Composable Policy Chain + PolicyMode Bypass) -> ExecutionSandbox -> Tool::execute -> Output Truncation/Spill -> PostToolUse Hooks`.
-   - `PolicyEngine` merges pluggable `Policy` implementations (`RulePolicy`, `ProtectedPathPolicy`, `ShellPrefixPolicy`, `DenyNestedSubagentPolicy`, or custom user policies) with `Abstain` / `HardDeny` semantics and graded `PolicyMode`s (`Standard`, `AutoEdit`, `BypassApprovals`, `DangerouslyBypassAll`) where `HardDeny` cannot be bypassed and `Command::SetPolicyMode` changes are audited in the session log.
+   - `PolicyEngine` merges pluggable `Policy` implementations (`RulePolicy`, `ProtectedPathPolicy`, `ShellPrefixPolicy`, `DenyNestedSubagentPolicy`, or custom user policies) with `Abstain` / `HardDeny` semantics and graded `PolicyMode`s (`Plan`, `Standard`, `AutoEdit`, `BypassApprovals`, `Yolo`) where `HardDeny` cannot be bypassed and `Command::SetPolicyMode` changes are audited in the session log.
    - `ToolScheduler` partitions tool calls into maximal contiguous runs of `ReadOnlyParallel` (concurrent `join_all`) separated by `MutatingSerial` barriers to preserve causal ordering.
 
 ## 3. Workspace Layering (Acyclic DAG)

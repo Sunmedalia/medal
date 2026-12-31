@@ -488,8 +488,6 @@ impl ThemePalette {
             ("auto-edit", self.accent)
         } else if mode == PolicyMode::BypassApprovals {
             ("auto", self.warn.add_modifier(Modifier::BOLD))
-        } else if mode == PolicyMode::DangerouslyBypassAll {
-            ("sandbox-yolo", self.warn.add_modifier(Modifier::BOLD))
         } else if mode == PolicyMode::Yolo {
             ("YOLO", self.error.add_modifier(Modifier::BOLD))
         } else {

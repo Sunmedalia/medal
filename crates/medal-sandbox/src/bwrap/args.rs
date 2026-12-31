@@ -11,7 +11,8 @@ use crate::env::canonicalize_or_parent;
 #[cfg(any(target_os = "linux", test))]
 use crate::env::{
     expand_allow_read_paths, expand_host_socket_paths, expand_protected_path, is_symlink,
-    normalize_extra_writable_path, protected_git_subpaths, resolve_git_worktree_info,
+    normalize_extra_writable_path, protected_git_subpaths, protected_workspace_control_subpaths,
+    resolve_git_worktree_info,
 };
 use crate::linux_helper::{
     LinuxSandboxExecPlan, SANDBOX_PROXY_UDS_MOUNT_PATH, SeccompNetworkMode, build_self_helper_args,
@@ -308,12 +309,23 @@ pub(crate) fn build_bwrap_args_with_hardening_and_bridge(
         }
     }
 
-    // 域名白名单代理桥接 Unix Socket（`--unshare-net` 模式下挂载到隔离 `/tmp/.medal-proxy.sock`）
-    if let Some(proxy_sock) = host_proxy_uds {
+    // 域名白名单代理桥接 Unix Socket：
+    // - `isolate_tmp == true` 时挂载到隔离 `/tmp/.medal-proxy.sock`；
+    // - `isolate_tmp == false` 时沿用宿主机私有临时路径本身，避免多命令并发冲突或只读 `/tmp` 挂载失败。
+    let proxy_uds_mount_target = host_proxy_uds.map(|proxy_sock| {
+        if config.isolate_tmp {
+            PathBuf::from(SANDBOX_PROXY_UDS_MOUNT_PATH)
+        } else {
+            proxy_sock.to_path_buf()
+        }
+    });
+    if let (Some(proxy_sock), Some(mount_target)) =
+        (host_proxy_uds, proxy_uds_mount_target.as_ref())
+    {
         args.extend([
             OsString::from("--ro-bind"),
             proxy_sock.as_os_str().to_os_string(),
-            OsString::from(SANDBOX_PROXY_UDS_MOUNT_PATH),
+            mount_target.as_os_str().to_os_string(),
         ]);
     }
 
@@ -351,7 +363,7 @@ pub(crate) fn build_bwrap_args_with_hardening_and_bridge(
             rw_paths: Vec::new(),
             ro_paths: Vec::new(),
             blocked_syscalls: config.blocked_syscalls.clone(),
-            proxy_uds_path: host_proxy_uds.map(|_| PathBuf::from(SANDBOX_PROXY_UDS_MOUNT_PATH)),
+            proxy_uds_path: proxy_uds_mount_target,
             inner_apply_only: host_proxy_uds.is_none(),
         };
         let helper_args = build_self_helper_args(&plan, &program, &prog_args)?;
@@ -426,15 +438,22 @@ impl BubblewrapSandbox {
         let canon_ws = self.guard.canonical_root();
         let dot_git = canon_ws.join(".git");
 
-        // Fail-Closed：在可写工作区下若 `.git` 本身是符号链接，Linux `bwrap` 挂载会跟随符号链接
-        // 而无法阻止在工作区目录内 `unlink .git` 后重建伪造 `.git`，因此直接拒绝执行。
-        if !self.config.read_only_workspace && is_symlink(&dot_git) {
-            return Err(SandboxError::ExecutionFailed {
-                message: format!(
-                    "refusing writable Bubblewrap execution because '{}' is a symbolic link (fail-closed)",
-                    dot_git.display()
-                ),
-            });
+        // Fail-Closed：在可写工作区下若 `.git`、`.medal` 或 `.medal.toml` 本身是符号链接，
+        // Linux `bwrap` 挂载会跟随符号链接而无法阻止在工作区目录内 `unlink` 后重建伪造节点，因此直接拒绝执行。
+        if !self.config.read_only_workspace {
+            for rel in
+                std::iter::once(PathBuf::from(".git")).chain(protected_workspace_control_subpaths())
+            {
+                let target = canon_ws.join(&rel);
+                if is_symlink(&target) {
+                    return Err(SandboxError::ExecutionFailed {
+                        message: format!(
+                            "refusing writable Bubblewrap execution because '{}' is a symbolic link (fail-closed)",
+                            target.display()
+                        ),
+                    });
+                }
+            }
         }
 
         // 合并单次命令细粒度沙箱覆盖（经过同一套严格路径校验）
@@ -463,14 +482,27 @@ impl BubblewrapSandbox {
                         message: "refusing unsafe per-command Unix socket path".to_owned(),
                     });
                 }
+                let mut matched_real_socket = false;
                 for sock in expanded {
                     if sock.starts_with(canon_ws) {
                         continue;
                     }
+                    // 必须先校验目标真实为 Unix Domain Socket，再豁免 denied_reads，
+                    // 防止传入 `~/.ssh` 或 `~/.medal/auth.json` 等非 socket 路径解除凭据遮蔽！
+                    if !is_host_unix_socket(&sock) {
+                        continue;
+                    }
+                    matched_real_socket = true;
                     effective_denied_reads.retain(|d| d != &sock);
                     if !effective_cfg.allow_unix_sockets.contains(&sock) {
                         effective_cfg.allow_unix_sockets.push(sock);
                     }
+                }
+                if !matched_real_socket {
+                    return Err(SandboxError::PathResolutionFailed {
+                        path: raw.clone(),
+                        message: "per-command allow_unix_sockets path must be an existing host Unix domain socket".to_owned(),
+                    });
                 }
             }
             if overrides.allow_git_write
@@ -624,13 +656,13 @@ impl BubblewrapSandbox {
     }
 }
 
-#[cfg(all(any(target_os = "linux", test), unix))]
-fn is_host_unix_socket(path: &Path) -> bool {
+#[cfg(unix)]
+pub(super) fn is_host_unix_socket(path: &Path) -> bool {
     use std::os::unix::fs::FileTypeExt as _;
     std::fs::metadata(path).is_ok_and(|meta| meta.file_type().is_socket())
 }
 
-#[cfg(all(any(target_os = "linux", test), not(unix)))]
-fn is_host_unix_socket(_path: &Path) -> bool {
+#[cfg(not(unix))]
+pub(super) fn is_host_unix_socket(_path: &Path) -> bool {
     false
 }

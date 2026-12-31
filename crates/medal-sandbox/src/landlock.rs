@@ -25,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 use crate::env::{
     SandboxEnvPolicy, apply_bypass_env_clear, apply_env_policy_for_network,
     default_denied_read_paths, default_protected_workspace_subpaths, expand_allow_read_paths,
-    expand_host_socket_paths, normalize_extra_writable_path,
+    expand_host_socket_paths, normalize_extra_writable_path, protected_git_subpaths,
 };
 use crate::linux_helper::{
     LinuxSandboxExecPlan, SeccompNetworkMode, build_self_helper_args, resolve_builtin_linux_helper,
@@ -80,10 +80,10 @@ pub struct LandlockProbe {
 }
 
 impl LandlockProbe {
-    /// 是否具备真正施加内核 Landlock/Seccomp 隔离的条件（严禁仅有 `setpriv` 时伪装可用）。
+    /// 是否具备真正施加内核 Landlock LSM + Seccomp 隔离的条件
+    /// （严禁仅有 `setpriv` 或仅有 Seccomp 无 Landlock 时伪装具备文件系统隔离）。
     pub const fn is_usable(&self) -> bool {
-        (self.landlock_enabled || self.seccomp_supported)
-            && (self.helper_binary.is_some() || self.builtin_helper_available)
+        self.landlock_enabled && (self.helper_binary.is_some() || self.builtin_helper_available)
     }
 }
 
@@ -367,7 +367,7 @@ impl LandlockSandbox {
         self.config.helper_binary.is_some() || self.config.builtin_helper_binary.is_some()
     }
 
-    /// 构造传给内置自派发执行器的 [`LinuxSandboxExecPlan`]（合并单次 `CommandSpec.sandbox_overrides`）。
+    /// 构造传给内置自派发执行器的 [`LinuxSandboxExecPlan`]（合并并校验单次 `CommandSpec.sandbox_overrides`）。
     pub fn build_exec_plan(
         &self,
         spec: &CommandSpec,
@@ -379,6 +379,24 @@ impl LandlockSandbox {
             });
         }
         let canon_ws = self.guard.canonical_root();
+        // 统一校验单次 allow_read_paths 与 allow_unix_sockets，拒绝 `/` / `$HOME` / `..` 等不安全路径
+        for raw in &spec.sandbox_overrides.allow_read_paths {
+            if expand_allow_read_paths(raw, canon_ws).is_empty() {
+                return Err(SandboxError::PathResolutionFailed {
+                    path: raw.clone(),
+                    message: "refusing unsafe per-command allow-read path".to_owned(),
+                });
+            }
+        }
+        for raw in &spec.sandbox_overrides.allow_unix_sockets {
+            if expand_host_socket_paths(raw, canon_ws).is_empty() {
+                return Err(SandboxError::PathResolutionFailed {
+                    path: raw.clone(),
+                    message: "refusing unsafe per-command Unix socket path".to_owned(),
+                });
+            }
+        }
+
         let mut rw_paths = if self.config.read_only_workspace {
             Vec::new()
         } else {
@@ -405,7 +423,8 @@ impl LandlockSandbox {
         rw_paths.sort();
         rw_paths.dedup();
 
-        let protected_ro_paths: Vec<PathBuf> = self
+        let dot_git = canon_ws.join(".git");
+        let mut protected_ro_paths: Vec<PathBuf> = self
             .config
             .protected_read_only_subpaths
             .iter()
@@ -417,19 +436,31 @@ impl LandlockSandbox {
                 }
             })
             .collect();
+        if spec.sandbox_overrides.allow_git_write && !self.config.read_only_workspace {
+            protected_ro_paths.retain(|p| p != &dot_git);
+            for rel in protected_git_subpaths(true) {
+                let sub = canon_ws.join(rel);
+                if !protected_ro_paths.contains(&sub) {
+                    protected_ro_paths.push(sub);
+                }
+            }
+        }
 
-        // 若启用了本地白名单代理（`local_proxy_port.is_some()`），纯 Landlock 模式下需允许 IPv4/IPv6
-        // 套接字创建以便连向 127.0.0.1:<port>；否则在无网模式下通过 Seccomp 拦截 AF_INET/AF_INET6/AF_PACKET。
-        let seccomp_network_mode =
-            if spec.allow_network || spec.sandbox_overrides.local_proxy_port.is_some() {
-                SeccompNetworkMode::AllowAll
-            } else {
-                SeccompNetworkMode::BlockAll
-            };
+        // 若启用了本地白名单代理（`local_proxy_port.is_some()`），纯 Landlock 模式下通过
+        // `ProxyPortOnly { port }` 由 Landlock ABI v4+ 锁死单端口 TCP 并由 Seccomp 拦截非 TCP 协议，
+        // 严禁退化为 `AllowAll` 全网放通。
+        let seccomp_network_mode = if spec.allow_network {
+            SeccompNetworkMode::AllowAll
+        } else if let Some(port) = spec.sandbox_overrides.local_proxy_port {
+            SeccompNetworkMode::ProxyPortOnly { port }
+        } else {
+            SeccompNetworkMode::BlockAll
+        };
 
         let probe = probe_landlock_support();
         Ok(LinuxSandboxExecPlan {
-            apply_landlock: probe.landlock_enabled,
+            // Fail-closed：在内核启用 LandlockSandbox 时始终强制施加 Landlock 文件系统约束
+            apply_landlock: true,
             apply_seccomp: probe.seccomp_supported || !self.config.blocked_syscalls.is_empty(),
             seccomp_network_mode,
             read_only_workspace: self.config.read_only_workspace,
@@ -439,6 +470,95 @@ impl LandlockSandbox {
             proxy_uds_path: None,
             inner_apply_only: true,
         })
+    }
+
+    fn policy_descriptor_json_for_spec(&self, spec: &CommandSpec) -> Result<String, SandboxError> {
+        let mut desc = self.build_policy_descriptor(spec.allow_network);
+        let canon_ws = self.guard.canonical_root();
+        let overrides = &spec.sandbox_overrides;
+        if !self.config.read_only_workspace {
+            if let Some(rw) = desc.get_mut("rw_paths") {
+                for raw in &overrides.extra_writable_paths {
+                    let norm = normalize_extra_writable_path(raw, canon_ws).ok_or_else(|| {
+                        SandboxError::PathResolutionFailed {
+                            path: raw.clone(),
+                            message: "refusing unsafe per-command writable path".to_owned(),
+                        }
+                    })?;
+                    let s = norm.display().to_string();
+                    if !rw.contains(&s) {
+                        rw.push(s);
+                    }
+                }
+            }
+            if let Some(socks) = desc.get_mut("allow_unix_sockets") {
+                for raw in &overrides.allow_unix_sockets {
+                    let expanded = expand_host_socket_paths(raw, canon_ws);
+                    if expanded.is_empty() {
+                        return Err(SandboxError::PathResolutionFailed {
+                            path: raw.clone(),
+                            message: "refusing unsafe per-command Unix socket path".to_owned(),
+                        });
+                    }
+                    for sock in expanded {
+                        let s = sock.display().to_string();
+                        if !socks.contains(&s) {
+                            socks.push(s);
+                        }
+                    }
+                }
+            }
+            if overrides.allow_git_write
+                && let Some(ro) = desc.get_mut("ro_paths")
+            {
+                let dot_git_str = canon_ws.join(".git").display().to_string();
+                ro.retain(|p| p != &dot_git_str);
+                for rel in protected_git_subpaths(true) {
+                    let s = canon_ws.join(rel).display().to_string();
+                    if !ro.contains(&s) {
+                        ro.push(s);
+                    }
+                }
+            }
+        }
+        if let Some(reads) = desc.get_mut("allow_read_paths") {
+            for raw in &overrides.allow_read_paths {
+                let expanded = expand_allow_read_paths(raw, canon_ws);
+                if expanded.is_empty() {
+                    return Err(SandboxError::PathResolutionFailed {
+                        path: raw.clone(),
+                        message: "refusing unsafe per-command allow-read path".to_owned(),
+                    });
+                }
+                for resolved in expanded {
+                    let s = resolved.display().to_string();
+                    if !reads.contains(&s) {
+                        reads.push(s);
+                    }
+                }
+            }
+        }
+        if let Some(port) = overrides.local_proxy_port {
+            desc.insert("local_proxy_port".to_owned(), vec![port.to_string()]);
+        }
+
+        let mut out = String::from("{");
+        for (i, (k, vals)) in desc.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            push_json_string(&mut out, k);
+            out.push_str(":[");
+            for (j, v) in vals.iter().enumerate() {
+                if j > 0 {
+                    out.push(',');
+                }
+                push_json_string(&mut out, v);
+            }
+            out.push(']');
+        }
+        out.push('}');
+        Ok(out)
     }
 
     fn build_command(&self, spec: &CommandSpec) -> Result<Command, SandboxError> {
@@ -465,11 +585,12 @@ impl LandlockSandbox {
             });
         }
         let mut cmd = if let Some(helper) = &self.config.helper_binary {
+            let policy_json = self.policy_descriptor_json_for_spec(spec)?;
             let mut c = Command::new(helper);
             c.arg("--workspace")
                 .arg(self.guard.canonical_root())
                 .arg("--policy-json")
-                .arg(self.policy_descriptor_json(spec.allow_network))
+                .arg(policy_json)
                 .arg("--");
             c.arg(&program).args(&args);
             c
@@ -796,6 +917,15 @@ mod tests {
         };
         assert!(!probe_no_helper.is_usable());
 
+        let probe_seccomp_only = LandlockProbe {
+            landlock_enabled: false,
+            seccomp_supported: true,
+            setpriv_available: true,
+            helper_binary: None,
+            builtin_helper_available: true,
+        };
+        assert!(!probe_seccomp_only.is_usable());
+
         let probe_builtin = LandlockProbe {
             builtin_helper_available: true,
             ..probe_no_helper
@@ -863,7 +993,8 @@ mod tests {
         let proxy_plan = with_builtin.build_exec_plan(&proxy_spec).unwrap();
         assert_eq!(
             proxy_plan.seccomp_network_mode,
-            SeccompNetworkMode::AllowAll
+            SeccompNetworkMode::ProxyPortOnly { port: 45_678 }
         );
+        assert!(proxy_plan.apply_landlock);
     }
 }

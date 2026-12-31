@@ -77,9 +77,11 @@ pub struct RuntimeConfig {
     pub synthesize_on_max_steps: bool,
     /// 是否向策略上下文声明已启用 OS 沙箱（默认 `true`）。
     pub sandbox_enabled: bool,
+    /// CLI 是否显式锁定了 OS 沙箱开启（如 `--sandbox` / `--full-auto`；为 `true` 时 `/fork` 绝不恢复 `PolicyMode::Yolo`）。
+    pub sandbox_locked_on: bool,
     /// `/fork` 或 `/rewind` 时是否从目标历史分支恢复策略模式（默认 `true`）。
     pub restore_mode_on_fork: bool,
-    /// `/fork` 或 `/rewind` 时是否允许恢复 `BypassApprovals` / `DangerouslyBypassAll` 高权限模式（默认 `true`）。
+    /// `/fork` 或 `/rewind` 时是否允许恢复 `BypassApprovals` / `Yolo` 高权限模式（默认 `true`）。
     pub restore_bypass_modes_on_fork: bool,
     /// 是否已将当前会话锁定为只读安全基线（为 `true` 时 `/fork` 绝不提权修改策略模式，默认 `false`）。
     pub read_only_locked: bool,
@@ -124,6 +126,7 @@ impl Default for RuntimeConfig {
             allow_user_questions: false,
             synthesize_on_max_steps: true,
             sandbox_enabled: true,
+            sandbox_locked_on: false,
             restore_mode_on_fork: true,
             restore_bypass_modes_on_fork: true,
             read_only_locked: false,

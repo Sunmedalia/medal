@@ -235,7 +235,8 @@ impl BubblewrapSandbox {
             {
                 continue;
             }
-            if config.allow_unix_sockets.contains(&resolved) {
+            if config.allow_unix_sockets.contains(&resolved) && args::is_host_unix_socket(&resolved)
+            {
                 continue;
             }
             if !denied_reads.contains(&resolved) {
@@ -600,7 +601,9 @@ impl BubblewrapSandbox {
             &prepared.effective_cfg,
             spec,
             allow_network,
-            proxy_bridge.as_ref().map(|b| b.socket_path()),
+            proxy_bridge
+                .as_ref()
+                .map(crate::linux_helper::HostProxyUdsBridge::socket_path),
         )?;
 
         let mut cmd = tokio::process::Command::new(&self.config.bwrap_path);

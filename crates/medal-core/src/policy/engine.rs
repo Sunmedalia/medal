@@ -206,22 +206,14 @@ impl PolicyEngine {
         first_deny: Option<(String, String)>,
         first_verdict: Option<(String, PolicyVerdict)>,
     ) -> PolicyEvaluation {
-        // 3. DangerouslyBypassAll / Yolo：跳过普通 Deny 与 Ask（HardDeny 已在步骤 1 拦截）。
-        if matches!(
-            self.mode,
-            PolicyMode::DangerouslyBypassAll | PolicyMode::Yolo
-        ) {
+        // 3. Yolo：跳过普通 Deny 与 Ask（HardDeny 已在步骤 1 拦截）。
+        if self.mode == PolicyMode::Yolo {
             let bypassed = first_deny.is_some()
                 || matches!(first_verdict, Some((_, PolicyVerdict::Ask { .. })))
                 || (first_verdict.is_none() && self.default_action != PolicyAction::Allow);
-            let matched_policy = if self.mode == PolicyMode::Yolo {
-                "mode:yolo"
-            } else {
-                "mode:dangerously_bypass_all"
-            };
             return PolicyEvaluation {
                 decision: PolicyDecision::Allow,
-                matched_policy: matched_policy.to_owned(),
+                matched_policy: "mode:yolo".to_owned(),
                 bypassed,
             };
         }
@@ -274,7 +266,7 @@ impl PolicyEngine {
         // 4.8. 单次命令请求绕过 OS 沙箱或放宽细粒度沙箱边界（如 docker pull / allow_git_write /
         // extra_writable_paths / allow_read_paths / allow_unix_sockets）：
         // 无论是否启用 OS 沙箱，绝不因会话授权、用户 Allow 规则或 `BypassApprovals` 自动放行，
-        // 必须由操作员逐次显式确认（仅 `DangerouslyBypassAll` 可跳过，而 `HardDeny` 已在步骤 1 拦死）。
+        // 必须由操作员逐次显式确认（仅 `Yolo` 可跳过，而 `HardDeny` 已在步骤 1 拦死）。
         if is_sandbox_bypass {
             let reason = format_sandbox_bypass_reason(ctx.input);
             return PolicyEvaluation {
@@ -384,7 +376,7 @@ impl PolicyEngine {
 
     /// 为已获审批的可写子代理（`read_only == false`）构造收紧后的隔离策略引擎：
     /// - 继承父引擎的策略链并前置 [`DenyNestedSubagentPolicy`]；
-    /// - 清空父会话的交互式放行记录并剥离 `BypassApprovals` / `DangerouslyBypassAll`；
+    /// - 清空父会话的交互式放行记录并剥离 `BypassApprovals` / `Yolo`；
     /// - 允许受控工作区文件编辑（[`PolicyMode::AutoEdit`]，保留所有 `HardDeny` 与 `ProtectedPathPolicy`，
     ///   若父会话处于 [`PolicyMode::Plan`] 则维持只读不越权），并开启 `non_interactive = true`，
     ///   使未入白名单的 Shell / 网络 / 凭据读等 `Ask` 动作直接转为 `Deny`。

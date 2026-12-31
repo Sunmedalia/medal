@@ -118,9 +118,9 @@ pub fn builtin_command_metas() -> Vec<CommandMeta> {
             "mode",
             &[],
             CommandCategory::ModelAndMode,
-            Some("[standard|plan|auto-edit|auto|sandbox-yolo|yolo]"),
+            Some("[standard|plan|auto-edit|auto|yolo]"),
             "Inspect or switch the active permission policy mode",
-            "Usage: /mode [standard|plan|auto-edit|auto|sandbox-yolo|yolo]\n  standard      Ask before workspace edits & shell (OS sandbox on)\n  plan          Strict read-only planning & research (OS sandbox on)\n  auto-edit     Auto-approve workspace edits; ask shell (OS sandbox on)\n  auto          Skip Ask prompts inside OS sandbox (aliases: bypass-approvals, full-auto)\n  sandbox-yolo  Skip Ask & soft Deny inside OS sandbox (aliases: bypass-all, dangerously-bypass-all)\n  yolo          True YOLO: disable OS sandbox & skip Ask/soft Deny (like Codex --yolo)",
+            "Usage: /mode [standard|plan|auto-edit|auto|yolo]\n  standard   Ask before workspace edits & shell (OS sandbox on)\n  plan       Strict read-only planning & research (OS sandbox on)\n  auto-edit  Auto-approve workspace edits; ask shell (OS sandbox on)\n  auto       Skip Ask prompts inside OS sandbox (aliases: bypass-approvals, full-auto)\n  yolo       True YOLO: disable OS sandbox & skip Ask/soft Deny (like Codex --yolo)",
             ArgCompleterKind::PolicyMode,
         ),
         meta(

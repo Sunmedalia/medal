@@ -69,7 +69,7 @@ pub struct FileConfig {
     /// 自定义读取 API Key 的环境变量名。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
-    /// 默认策略模式（支持 `"standard"` / `"plan"` / `"auto-edit"` / `"auto"` / `"sandbox-yolo"` / `"yolo"`，兼容历史旧名）。
+    /// 默认策略模式（支持 `"standard"` / `"plan"` / `"auto-edit"` / `"auto"` / `"yolo"`，兼容历史旧名）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub policy_mode: Option<String>,
     /// 默认推理思考深度（`"low"` / `"medium"` / `"high"` / `"xhigh"` / `"max"` / `"off"`）。
@@ -753,8 +753,6 @@ impl SecurityOverrides {
             Some(PolicyMode::Plan)
         } else if cli.yolo {
             Some(PolicyMode::Yolo)
-        } else if cli.dangerously_skip_permissions {
-            Some(PolicyMode::DangerouslyBypassAll)
         } else {
             cli.mode
                 .map(Into::into)

@@ -52,6 +52,7 @@ pub(super) fn interrupted_outcome(call_id: ToolCallId) -> ToolCallOutcome {
         ),
         call_id,
         approval_record: None,
+        extra_approval_records: Vec::new(),
         delegated_usage: TokenUsage::default(),
         todo_update: None,
     }

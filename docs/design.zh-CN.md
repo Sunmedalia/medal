@@ -90,7 +90,7 @@ Layer 0（纯协议层）   : medal-protocol（仅 serde/uuid/thiserror，零 to
 - **可组合 `Policy` 策略链与分级 Bypass（开闭原则 + Fail-Closed 红线）**：
   - **面向 `Policy` Trait 扩展**：任何新策略（如敏感路径 `ProtectedPathPolicy`、Shell 白名单/黑名单 `ShellPrefixPolicy`、成本限流或第三方企业鉴权）只需实现 `Policy`，不关心的工具返回 `PolicyVerdict::Abstain`，通过 `push_policy` / `prepend_policy` 即插即用。
   - **上下文感知 + 硬红线分层**：`PolicyContext` 传入完整工具入参 `input`、工作区与子代理标识；`PolicyVerdict::HardDeny` 将绝对安全红线（如 `.env` / 私钥写保护、`rm -rf /`、子代理套娃）与普通软 `Deny` 分开。
-  - **分级 `PolicyMode` 与审计留痕**：支持 `Standard`、`AutoEdit`（自动放行文件读写）、`BypassApprovals`（跳过 `Ask` 但保留软 `Deny` 与 `HardDeny`）、`DangerouslyBypassAll`（跳过 `Ask` 与软 `Deny`，但 `HardDeny` 仍不可绕过），并可通过 `Command::SetPolicyMode` 动态切换，写入 `EntryPayload::PolicyModeChanged` 审计日志。
+  - **分级 `PolicyMode` 与审计留痕**：支持 `Plan`、`Standard`、`AutoEdit`（自动放行文件读写）、`BypassApprovals`（`auto`，在沙箱内跳过 `Ask` 但保留软 `Deny` 与 `HardDeny`）、`Yolo`（关闭 OS 沙箱并跳过 `Ask` 与软 `Deny`，但 `HardDeny` 仍不可绕过），并可通过 `Command::SetPolicyMode` 动态切换，写入 `EntryPayload::PolicyModeChanged` 审计日志。
   - **Subagent 自动收紧（`tighten_for_subagent`）**：子代理继承策略链的同时重置 `PolicyMode::Standard`、清空会话级放行、前置 `DenyNestedSubagentPolicy`，并开启 `non_interactive` 把残留 `Ask` 全部转为 `Deny`。
 
 ---

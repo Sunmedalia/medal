@@ -172,7 +172,7 @@ pub enum EntryPayload {
         /// 切换到的目标历史节点 ID。
         target_entry_id: EntryId,
     },
-    /// 审计事件：记录策略模式（如切换为 `BypassApprovals` / `DangerouslyBypassAll`）的变更。
+    /// 审计事件：记录策略模式（如切换为 `BypassApprovals` / `Yolo`）的变更。
     PolicyModeChanged {
         /// 变更前的策略模式。
         previous: PolicyMode,
@@ -291,7 +291,7 @@ mod tests {
             1_700_000_002_000,
             EntryPayload::PolicyModeChanged {
                 previous: PolicyMode::Standard,
-                current: PolicyMode::DangerouslyBypassAll,
+                current: PolicyMode::Yolo,
             },
         );
         let mode_line = serde_json::to_string(&mode_entry).unwrap();

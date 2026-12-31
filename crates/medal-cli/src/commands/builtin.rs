@@ -70,7 +70,7 @@ pub async fn execute_builtin<S: CommandSink>(
         }
         "mode" => settings::handle_mode_cmd(trimmed_opt.as_deref(), ctx),
         "yolo" => settings::handle_yolo_cmd(trimmed_opt.as_deref()),
-        "plan" => settings::handle_plan_cmd(trimmed_opt.as_deref(), ctx).await,
+        "plan" => settings::handle_plan_cmd(trimmed_opt.as_deref(), ctx),
         "permissions" => settings::handle_permissions_cmd(trimmed_opt.as_deref(), ctx).await,
         "sandbox" => settings::handle_sandbox_cmd(trimmed_opt.as_deref(), ctx),
         "compact" => {

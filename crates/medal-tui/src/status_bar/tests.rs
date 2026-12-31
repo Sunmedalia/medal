@@ -467,7 +467,6 @@ fn mode_and_model_are_plain_text_without_branding() {
         (PolicyMode::Plan, "plan"),
         (PolicyMode::AutoEdit, "auto-edit"),
         (PolicyMode::BypassApprovals, "auto"),
-        (PolicyMode::DangerouslyBypassAll, "sandbox-yolo"),
         (PolicyMode::Yolo, "YOLO"),
     ] {
         view.policy_mode = mode;

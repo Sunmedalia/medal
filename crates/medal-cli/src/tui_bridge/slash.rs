@@ -356,11 +356,6 @@ async fn handle_mode_slash(trimmed: &str, ctx: &mut BridgeCtx) -> Result<(), Cli
                 "Skip Ask prompts inside OS sandbox (keep Deny)",
             ),
             (
-                PolicyMode::DangerouslyBypassAll,
-                "sandbox-yolo",
-                "Skip Ask & soft Deny inside OS sandbox (keep HardDeny)",
-            ),
-            (
                 PolicyMode::Yolo,
                 "yolo",
                 "No OS sandbox & no approvals (like Codex --yolo)",
@@ -488,7 +483,6 @@ async fn handle_yolo_slash(trimmed: &str, ctx: &mut BridgeCtx) -> Result<(), Cli
 
     match lower.as_str() {
         "confirm" => {
-            ctx.ctrl.yolo_confirmed = true;
             ctx.restore_guard.old_mode = None;
             apply_yolo_transition(true, ctx).await?;
         }
@@ -775,6 +769,7 @@ async fn sync_state_after_slash_continue(
     ctx: &mut BridgeCtx,
 ) -> Result<bool, CliError> {
     let width = current_terminal_width(&ctx.terminal);
+    ctx.state.config.sandbox_enabled = ctx.ctrl.cfg.sandbox_enabled;
     if ctx.ctrl.wired.head_entry_id != prev_head {
         sync_transcript_from_branch(ctx).await?;
     }

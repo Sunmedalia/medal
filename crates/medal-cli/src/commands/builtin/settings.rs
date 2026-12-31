@@ -99,7 +99,7 @@ pub(super) fn handle_mode_cmd<S: CommandSink>(
 ) -> Result<CommandAction, CliError> {
     let Some(raw) = arg else {
         ctx.renderer.write_notice(&format!(
-            "current policy mode: {} (options: standard | plan | auto-edit | auto | sandbox-yolo | yolo; OS sandbox={})",
+            "current policy mode: {} (options: standard | plan | auto-edit | auto | yolo; OS sandbox={})",
             format_policy_mode(*ctx.policy_mode),
             if ctx.cfg.sandbox_enabled { "on" } else { "off" }
         ))?;
@@ -124,7 +124,7 @@ pub(super) fn handle_yolo_cmd(arg: Option<&str>) -> Result<CommandAction, CliErr
     Ok(CommandAction::Yolo(cmd))
 }
 
-pub(super) async fn handle_plan_cmd<S: CommandSink>(
+pub(super) fn handle_plan_cmd<S: CommandSink>(
     arg: Option<&str>,
     ctx: &mut CommandExecContext<'_, S>,
 ) -> Result<CommandAction, CliError> {
@@ -138,9 +138,8 @@ pub(super) async fn handle_plan_cmd<S: CommandSink>(
             Ok(CommandAction::SetPolicyMode(restore))
         }
         Some(task) => {
-            if *ctx.policy_mode != PolicyMode::Plan {
-                apply_policy_mode(PolicyMode::Plan, ctx).await?;
-            }
+            // 模式切入由 SessionController::execute_slash 经 set_policy_mode_live 完成，
+            // 确保从 YOLO 进入 `/plan <task>` 时同步热恢复 OS 沙箱！
             let task = crate::input::expand_at_mentions(task, &ctx.cfg.workspace_root).final_prompt;
             Ok(CommandAction::SubmitPrompt {
                 prompt: format!(
@@ -161,26 +160,6 @@ pub(super) async fn handle_plan_cmd<S: CommandSink>(
             }
         }
     }
-}
-
-async fn apply_policy_mode<S: CommandSink>(
-    target: PolicyMode,
-    ctx: &mut CommandExecContext<'_, S>,
-) -> Result<(), CliError> {
-    if ctx.cfg.read_only && target != PolicyMode::Plan {
-        return Err(CliError::Config(
-            "cannot change mode under --sandbox read-only".into(),
-        ));
-    }
-    let event = medal_app::apply_policy_mode(
-        ctx.handle,
-        target,
-        &mut ctx.cfg.policy_mode,
-        ctx.policy_mode,
-        ctx.previous_non_plan_mode,
-    )
-    .await?;
-    ctx.renderer.render_event(&event)
 }
 
 pub(super) async fn handle_permissions_cmd<S: CommandSink>(

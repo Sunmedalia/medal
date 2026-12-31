@@ -31,6 +31,7 @@ pub(super) enum CallExecution {
         tool_name: String,
         output: ToolOutput,
         approval_record: Option<ApprovalRecord>,
+        extra_approval_records: Vec<ApprovalRecord>,
         failure: Option<CoreError>,
     },
 }
@@ -170,6 +171,7 @@ impl ToolPipeline {
     }
 
     #[expect(clippy::too_many_arguments, reason = "internal step decomposition")]
+    #[allow(clippy::too_many_lines)]
     async fn execute_approved_call(
         &self,
         turn_id: TurnId,
@@ -194,6 +196,7 @@ impl ToolPipeline {
             .await;
 
         let mut final_approval = approval_record;
+        let mut extra_approvals = Vec::new();
         let result = async {
             let mut raw = self
                 .invoke_tool_with_progress(
@@ -205,48 +208,83 @@ impl ToolPipeline {
                 )
                 .await?;
 
-            // Codex 风格原地自动审批重试（最多 1 次，严格尊重只读/子代理/策略红线）：
-            // 当命令在 OS 沙箱内失败且命中高置信度沙箱拦截时，向操作员请求最小权限升级并在同意后原地重跑。
+            // Codex 风格原地自动审批重试（最多 1 次，严格尊重只读/子代理/PreToolUse 钩子/策略红线）：
+            // 当命令在 OS 沙箱内失败且命中高置信度沙箱拦截时，先经 PreToolUse 钩子校验再向操作员
+            // 请求最小权限升级并在同意后原地重跑。
             if let Some(proposal) = raw.sandbox_retry.take()
                 && self.sandbox_enabled
                 && !self.read_only_locked
                 && !self.is_subagent
-                && let Some((retry_approval, approved)) = self
-                    .approve_sandbox_retry(turn_id, &call_id, &spec, &proposal, &cancel)
-                    .await?
             {
-                if let Some(rec) = retry_approval {
-                    final_approval = Some(rec);
-                }
-                if approved {
-                    effective_input = proposal.patched_input;
-                    let progress_msg = if proposal.is_bypass_sandbox {
-                        "Retrying command outside OS sandbox after operator approval…"
-                    } else {
-                        "Retrying command with approved sandbox permission escalation…"
-                    };
-                    let _ = self
-                        .event_tx
-                        .send(AgentEvent::ToolProgress {
-                            turn_id,
-                            call_id: call_id.clone(),
-                            message: progress_msg.to_owned(),
-                        })
-                        .await;
-                    raw = self
-                        .invoke_tool_with_progress(
-                            turn_id,
-                            &call_id,
-                            tool,
-                            effective_input.clone(),
-                            cancel.clone(),
-                        )
-                        .await?;
-                    raw.sandbox_retry = None;
-                } else {
-                    raw.content.push(ToolOutputBlock::text(
-                        "\n--- sandbox_retry ---\nOperator declined in-place sandbox escalation retry.",
-                    ));
+                let mut patched_input = proposal.patched_input;
+                match self
+                    .run_pre_hooks(turn_id, &call_id, &spec, &mut patched_input, &cancel)
+                    .await?
+                {
+                    Some(blocked_out) => {
+                        raw.content.push(ToolOutputBlock::text(format!(
+                            "\n--- sandbox_retry ---\nEscalated retry blocked by PreToolUse hook: {}",
+                            blocked_out.preview(200)
+                        )));
+                    }
+                    None => {
+                        if let Some(retry_approval) = self
+                            .approve_sandbox_retry(
+                                turn_id,
+                                &call_id,
+                                &spec,
+                                &patched_input,
+                                &proposal.reason,
+                                &cancel,
+                            )
+                            .await?
+                        {
+                            if let Some(rec) = retry_approval.record {
+                                if final_approval.is_none() {
+                                    final_approval = Some(rec);
+                                } else {
+                                    extra_approvals.push(rec);
+                                }
+                            }
+                            if retry_approval.approved {
+                                let first_delegated_usage = raw.delegated_usage;
+                                effective_input = patched_input;
+                                let progress_msg = if proposal.is_bypass_sandbox {
+                                    "Retrying command outside OS sandbox after operator approval…"
+                                } else {
+                                    "Retrying command with approved sandbox permission escalation…"
+                                };
+                                let _ = self
+                                    .event_tx
+                                    .send(AgentEvent::ToolProgress {
+                                        turn_id,
+                                        call_id: call_id.clone(),
+                                        message: progress_msg.to_owned(),
+                                    })
+                                    .await;
+                                raw = self
+                                    .invoke_tool_with_progress(
+                                        turn_id,
+                                        &call_id,
+                                        tool,
+                                        effective_input.clone(),
+                                        cancel.clone(),
+                                    )
+                                    .await?;
+                                raw.delegated_usage.accumulate(&first_delegated_usage);
+                                raw.sandbox_retry = None;
+                            } else {
+                                let decline_msg = match retry_approval.deny_reason {
+                                    Some(reason) if !reason.trim().is_empty() => format!(
+                                        "\n--- sandbox_retry ---\nOperator declined in-place sandbox escalation retry: {}",
+                                        reason.trim()
+                                    ),
+                                    _ => "\n--- sandbox_retry ---\nOperator declined in-place sandbox escalation retry.".to_owned(),
+                                };
+                                raw.content.push(ToolOutputBlock::text(decline_msg));
+                            }
+                        }
+                    }
                 }
             }
 
@@ -278,6 +316,7 @@ impl ToolPipeline {
             tool_name: spec.name,
             output,
             approval_record: final_approval,
+            extra_approval_records: extra_approvals,
             failure,
         }
     }
@@ -509,6 +548,7 @@ impl ToolPipeline {
             tool_name,
             output,
             approval_record,
+            extra_approval_records: Vec::new(),
             failure: None,
         }
     }
@@ -520,6 +560,7 @@ impl ToolPipeline {
         tool_name: &str,
         output: ToolOutput,
         approval_record: Option<ApprovalRecord>,
+        extra_approval_records: Vec<ApprovalRecord>,
     ) -> ToolCallOutcome {
         let preview = output.preview(200);
         let display_output = output.display_text(64 * 1024);
@@ -557,6 +598,7 @@ impl ToolPipeline {
                 is_error: output.is_error,
             },
             approval_record,
+            extra_approval_records,
             delegated_usage: output.delegated_usage,
             todo_update: output.todo_update,
         }

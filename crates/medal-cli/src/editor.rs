@@ -261,14 +261,7 @@ fn complete_command_arg(snap: &CompletionSnapshot, cmd_raw: &str, arg_prefix: &s
     let needle = arg_prefix.to_ascii_lowercase();
 
     let static_choices: &[&str] = match meta.completer {
-        ArgCompleterKind::PolicyMode => &[
-            "standard",
-            "plan",
-            "auto-edit",
-            "auto",
-            "sandbox-yolo",
-            "yolo",
-        ],
+        ArgCompleterKind::PolicyMode => &["standard", "plan", "auto-edit", "auto", "yolo"],
         ArgCompleterKind::YoloArg => &["on", "off", "status"],
         ArgCompleterKind::Effort => &["low", "medium", "high", "xhigh", "max", "off"],
         ArgCompleterKind::PermissionsAction => &["list", "add", "remove", "reset"],

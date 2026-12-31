@@ -874,7 +874,7 @@ async fn resume_restores_provider_model_effort_mode_todos_fork_and_handles_auth_
         5_000,
         EntryPayload::PolicyModeChanged {
             previous: PolicyMode::AutoEdit,
-            current: PolicyMode::DangerouslyBypassAll,
+            current: PolicyMode::Yolo,
         },
     );
     for entry in [&e1, &e2, &e3, &e4, &e5] {
@@ -912,7 +912,7 @@ async fn resume_restores_provider_model_effort_mode_todos_fork_and_handles_auth_
             system_prompt: "sys".to_owned(),
             workspace_root: Some(std::fs::canonicalize(&ws)?.display().to_string()),
             thinking: Some(ThinkingConfig::adaptive(ReasoningEffort::Low)),
-            policy_mode: Some(PolicyMode::DangerouslyBypassAll),
+            policy_mode: Some(PolicyMode::Yolo),
         },
     );
     store.append(&missing_auth_sid, &m1).await?;
@@ -974,8 +974,8 @@ async fn resume_restores_provider_model_effort_mode_todos_fork_and_handles_auth_
     assert_eq!(ctrl.cfg.model_id, "local-b");
     assert_eq!(ctrl.cfg.catalog_entry.provider_id, "local-gw-b");
     assert_eq!(ctrl.cfg.thinking, ThinkingConfig::disabled());
-    assert_eq!(ctrl.policy_mode, PolicyMode::DangerouslyBypassAll);
-    assert_eq!(ctrl.cfg.policy_mode, PolicyMode::DangerouslyBypassAll);
+    assert_eq!(ctrl.policy_mode, PolicyMode::Yolo);
+    assert_eq!(ctrl.cfg.policy_mode, PolicyMode::Yolo);
     assert_eq!(ctrl.wired.todo_store().get().len(), 1);
     assert_eq!(
         ctrl.wired.todo_store().get()[0].content,
@@ -1479,23 +1479,23 @@ async fn yolo_mode_confirmation_sandbox_toggle_and_rewind_restores_input_with_la
     std::fs::create_dir_all(&ws)?;
     let catalog = ModelCatalog::builtin();
 
-    // 1. CLI --yolo disables OS sandbox & sets PolicyMode::Yolo; --dangerously-skip-permissions keeps OS sandbox
+    // 1. CLI --yolo and --dangerously-skip-permissions both disable OS sandbox & set PolicyMode::Yolo
     let cli_yolo =
         Cli::try_parse_from(["medal", "-C", ws.to_str().unwrap(), "--yolo", "--no-color"])?;
     let cfg_yolo = resolve_config(&cli_yolo, None, None, &catalog, false, |_| None)?;
     assert_eq!(cfg_yolo.policy_mode, PolicyMode::Yolo);
     assert!(!cfg_yolo.sandbox_enabled);
 
-    let cli_sbx_yolo = Cli::try_parse_from([
+    let cli_skip_perms = Cli::try_parse_from([
         "medal",
         "-C",
         ws.to_str().unwrap(),
         "--dangerously-skip-permissions",
         "--no-color",
     ])?;
-    let cfg_sbx_yolo = resolve_config(&cli_sbx_yolo, None, None, &catalog, false, |_| None)?;
-    assert_eq!(cfg_sbx_yolo.policy_mode, PolicyMode::DangerouslyBypassAll);
-    assert!(cfg_sbx_yolo.sandbox_enabled);
+    let cfg_skip_perms = resolve_config(&cli_skip_perms, None, None, &catalog, false, |_| None)?;
+    assert_eq!(cfg_skip_perms.policy_mode, PolicyMode::Yolo);
+    assert!(!cfg_skip_perms.sandbox_enabled);
 
     let cli_ro_yolo = Cli::try_parse_from([
         "medal",
@@ -1562,7 +1562,7 @@ async fn yolo_mode_confirmation_sandbox_toggle_and_rewind_restores_input_with_la
     assert!(!ctrl.cfg.sandbox_enabled);
 
     // Still no session file on disk after mode switches without sending a message!
-    assert!(store.list_sessions().await?.is_empty());
+    assert_eq!(store.list_sessions().await?.len(), 0);
 
     // 4. Sending first message creates the disk session and /rewind last restores the full input
     let original_prompt = "line one of task\nline two with details";

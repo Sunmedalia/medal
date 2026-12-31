@@ -600,7 +600,11 @@ impl TurnRunner {
         let mut todo_updates = Vec::new();
 
         for outcome in outcomes {
-            if let Some(rec) = outcome.approval_record {
+            for rec in outcome
+                .approval_record
+                .into_iter()
+                .chain(outcome.extra_approval_records)
+            {
                 self.journal
                     .append_payload(EntryPayload::ApprovalRecorded {
                         turn_id: rec.turn_id,

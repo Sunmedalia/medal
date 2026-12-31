@@ -298,26 +298,107 @@ fn extract_dial_unix_socket_path(raw: &str) -> Option<String> {
     let idx = raw.to_ascii_lowercase().find("dial unix ")?;
     let rest = &raw[idx + "dial unix ".len()..];
     let token = rest
-        .split(|c: char| c.is_whitespace() || matches!(c, ':' | '\'' | '"' | ',' | ';'))
+        .split(|c: char| c.is_whitespace() || matches!(c, ':' | '\'' | '"' | ',' | ';' | ')' | ']'))
         .next()?
         .trim();
-    if token.starts_with('/') && token.len() > 1 {
+    if token.starts_with('/')
+        && token.len() > 1
+        && !Path::new(token)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
         Some(token.to_owned())
     } else {
         None
     }
 }
 
+/// 引号感知检测 Shell 命令是否包含链式/复合操作符或命令替换（避免原地重试对前置命令重复产生副作用）。
+fn is_compound_shell_command(command: &str) -> bool {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let bytes = command.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if !in_single && b == b'\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if !in_double && b == b'\'' {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if !in_single && b == b'"' {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double {
+            if matches!(b, b';' | b'|' | b'&' | b'\n' | b'\r' | b'`') {
+                return true;
+            }
+            if b == b'$' && bytes.get(i + 1) == Some(&b'(') {
+                return true;
+            }
+        } else if in_double && (b == b'`' || (b == b'$' && bytes.get(i + 1) == Some(&b'('))) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// 按词边界识别首个可执行命令是否为典型联网工具（避免 `hugo ` 误匹配 `"go "`）。
+fn command_uses_network_tool(command: &str) -> bool {
+    let mut tokens = command.split_whitespace();
+    let Some(first) = tokens.next() else {
+        return false;
+    };
+    let bin = Path::new(first)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(first)
+        .to_ascii_lowercase();
+    if matches!(
+        bin.as_str(),
+        "curl" | "wget" | "npm" | "pnpm" | "yarn" | "pip" | "pip3" | "uv" | "cargo" | "go" | "brew"
+    ) {
+        return true;
+    }
+    if bin == "git"
+        && let Some(sub) = tokens.next()
+    {
+        return matches!(
+            sub.to_ascii_lowercase().as_str(),
+            "fetch" | "pull" | "push" | "clone" | "ls-remote"
+        );
+    }
+    false
+}
+
 #[allow(clippy::too_many_lines)]
 fn diagnose_sandbox_denial(
     args: &ShellExecArgs,
-    stdout: &str,
+    _stdout: &str,
     stderr: &str,
     allow_network: bool,
 ) -> Option<SandboxDenialDiagnosis> {
-    let raw_combined = format!("{stdout}\n{stderr}");
-    let combined = raw_combined.to_ascii_lowercase();
-    let cmd_lower = args.command.to_ascii_lowercase();
+    // 仅基于 stderr 判断沙箱拦截特征，防止脚本/测试在 stdout 打印伪造错误信息诱发沙箱提权重试。
+    let combined = stderr.to_ascii_lowercase();
+    if combined.trim().is_empty() {
+        return None;
+    }
+    // 复合/链式命令禁止自动原地重跑（避免前置步骤重复产生副作用），仅保留诊断 hint 供模型拆分重试。
+    let allow_auto_retry = !is_compound_shell_command(&args.command);
 
     // 1. 宿主机容器/守护进程 Unix Socket 拦截（docker / podman / containerd / local DB socket）
     let is_container_daemon = combined.contains("docker.sock")
@@ -331,36 +412,42 @@ fn diagnose_sandbox_denial(
             || combined.contains("no such file or directory")
             || combined.contains("not a socket"));
     if is_container_daemon || is_generic_unix_dial {
-        let mut patched = args.clone();
-        let (reason, is_bypass) = if !is_container_daemon
-            && let Some(sock_path) = extract_dial_unix_socket_path(&raw_combined)
-            && !patched
-                .allow_unix_sockets
-                .as_ref()
-                .is_some_and(|list| list.contains(&sock_path))
-        {
-            patched
-                .allow_unix_sockets
-                .get_or_insert_with(Vec::new)
-                .push(sock_path.clone());
-            (
-                format!("allow host Unix socket '{sock_path}' inside OS sandbox and retry"),
-                false,
-            )
+        let retry_proposal = if allow_auto_retry {
+            let mut patched = args.clone();
+            let (reason, is_bypass) = if !is_container_daemon
+                && let Some(sock_path) = extract_dial_unix_socket_path(stderr)
+                && !patched
+                    .allow_unix_sockets
+                    .as_ref()
+                    .is_some_and(|list| list.contains(&sock_path))
+            {
+                patched
+                    .allow_unix_sockets
+                    .get_or_insert_with(Vec::new)
+                    .push(sock_path.clone());
+                (
+                    format!("allow host Unix socket '{sock_path}' inside OS sandbox and retry"),
+                    false,
+                )
+            } else {
+                patched.bypass_sandbox = Some(true);
+                patched.justification = Some(
+                    "Command needs host daemon Unix socket (e.g. Docker/Podman) blocked by OS sandbox"
+                        .to_owned(),
+                );
+                (
+                    "host daemon Unix socket blocked by OS sandbox; retry outside sandbox"
+                        .to_owned(),
+                    true,
+                )
+            };
+            build_retry_proposal(&patched, reason, is_bypass)
         } else {
-            patched.bypass_sandbox = Some(true);
-            patched.justification = Some(
-                "Command needs host daemon Unix socket (e.g. Docker/Podman) blocked by OS sandbox"
-                    .to_owned(),
-            );
-            (
-                "host daemon Unix socket blocked by OS sandbox; retry outside sandbox".to_owned(),
-                true,
-            )
+            None
         };
         return Some(SandboxDenialDiagnosis {
             hint: "Command appears blocked from connecting to a host Unix daemon socket (e.g. Docker/Podman). Host sockets and ~/.docker/config.json are blocked inside the OS sandbox. Retry with allow_unix_sockets or bypass_sandbox=true and a concise justification (requires operator approval), or ask the operator to allow the socket via `/sandbox allow-socket <path>`.",
-            retry_proposal: build_retry_proposal(&patched, reason, is_bypass),
+            retry_proposal,
         });
     }
 
@@ -376,63 +463,50 @@ fn diagnose_sandbox_denial(
             || combined.contains("eai_again")
             || combined.contains("enotfound")
             || (combined.contains("operation not permitted")
-                && (cmd_lower.contains("curl ")
-                    || cmd_lower.contains("wget ")
-                    || cmd_lower.contains("npm ")
-                    || cmd_lower.contains("pnpm ")
-                    || cmd_lower.contains("yarn ")
-                    || cmd_lower.contains("pip ")
-                    || cmd_lower.contains("uv ")
-                    || cmd_lower.contains("cargo ")
-                    || cmd_lower.contains("go ")
-                    || cmd_lower.contains("brew ")
-                    || cmd_lower.contains("git fetch")
-                    || cmd_lower.contains("git pull")
-                    || cmd_lower.contains("git push")
-                    || cmd_lower.contains("git clone")));
+                && command_uses_network_tool(&args.command));
         if net_err {
-            let mut patched = args.clone();
-            patched.allow_network = Some(true);
-            return Some(SandboxDenialDiagnosis {
-                hint: "Outbound network access is disabled by default in the OS sandbox (allow_network=false). Retry with allow_network=true if internet access is sufficient, or bypass_sandbox=true with a justification if host proxies, credentials, or daemons are also required.",
-                retry_proposal: build_retry_proposal(
+            let retry_proposal = if allow_auto_retry {
+                let mut patched = args.clone();
+                patched.allow_network = Some(true);
+                build_retry_proposal(
                     &patched,
                     "outbound network blocked by OS sandbox; retry with allow_network=true inside sandbox"
                         .to_owned(),
                     false,
-                ),
+                )
+            } else {
+                None
+            };
+            return Some(SandboxDenialDiagnosis {
+                hint: "Outbound network access is disabled by default in the OS sandbox (allow_network=false). Retry with allow_network=true if internet access is sufficient, or bypass_sandbox=true with a justification if host proxies, credentials, or daemons are also required.",
+                retry_proposal,
             });
         }
     }
 
-    // 3. `.git` 只读写保护拦截 → 最小权限原地升级：仅放宽 allow_git_write=true（hooks/config 仍锁死）
+    // 3. `.git` 只读写保护拦截 → 最小权限原地升级：仅放宽 allow_git_write=true（hooks/config 仍锁死）；
+    // 若已开启 allow_git_write 仍被拦（通常命中 hooks/config 保护），绝不自动提议 bypass_sandbox=true。
     if combined.contains(".git")
         && (combined.contains("operation not permitted")
             || combined.contains("read-only file system")
             || combined.contains("permission denied")
             || combined.contains("unable to create"))
     {
-        let mut patched = args.clone();
-        let (reason, is_bypass) = if patched.allow_git_write == Some(true) {
-            patched.bypass_sandbox = Some(true);
-            patched.justification = Some(
-                "Command still blocked on .git metadata even with allow_git_write=true".to_owned(),
-            );
-            (
-                ".git write still blocked inside OS sandbox; retry outside sandbox".to_owned(),
-                true,
-            )
-        } else {
+        let retry_proposal = if allow_auto_retry && args.allow_git_write != Some(true) {
+            let mut patched = args.clone();
             patched.allow_git_write = Some(true);
-            (
+            build_retry_proposal(
+                &patched,
                 "writing .git metadata blocked; retry with allow_git_write=true (hooks/config remain locked)"
                     .to_owned(),
                 false,
             )
+        } else {
+            None
         };
         return Some(SandboxDenialDiagnosis {
             hint: "Writing to `.git` is blocked by default in the OS sandbox. Retry with allow_git_write=true (keeps hooks/config locked), ask the operator to enable `/sandbox git-write on`, or retry with bypass_sandbox=true and a concise justification.",
-            retry_proposal: build_retry_proposal(&patched, reason, is_bypass),
+            retry_proposal,
         });
     }
 
@@ -459,55 +533,52 @@ fn diagnose_sandbox_denial(
                 || combined.contains("cannot open")
                 || combined.contains("failed")));
     if cred_blocked {
-        let mut patched = args.clone();
-        let (reason, is_bypass) = if !needs_keychain_or_agent
-            && let Some(cred_path) = extract_standalone_credential_path(&combined)
-            && !patched
-                .allow_read_paths
-                .as_ref()
-                .is_some_and(|list| list.iter().any(|p| p == cred_path))
-        {
-            patched
-                .allow_read_paths
-                .get_or_insert_with(Vec::new)
-                .push(cred_path.to_owned());
-            (
-                format!(
-                    "credential path '{cred_path}' blocked; retry with read-only exemption inside sandbox"
-                ),
-                false,
-            )
+        let retry_proposal = if allow_auto_retry {
+            let mut patched = args.clone();
+            let (reason, is_bypass) = if !needs_keychain_or_agent
+                && let Some(cred_path) = extract_standalone_credential_path(&combined)
+                && !patched
+                    .allow_read_paths
+                    .as_ref()
+                    .is_some_and(|list| list.iter().any(|p| p == cred_path))
+            {
+                patched
+                    .allow_read_paths
+                    .get_or_insert_with(Vec::new)
+                    .push(cred_path.to_owned());
+                (
+                    format!(
+                        "credential path '{cred_path}' blocked; retry with read-only exemption inside sandbox"
+                    ),
+                    false,
+                )
+            } else {
+                patched.bypass_sandbox = Some(true);
+                patched.justification = Some(
+                    "Command needs host credentials/SSH agent/Keychain protected by OS sandbox"
+                        .to_owned(),
+                );
+                (
+                    "host credentials/SSH/Keychain blocked by OS sandbox; retry outside sandbox"
+                        .to_owned(),
+                    true,
+                )
+            };
+            build_retry_proposal(&patched, reason, is_bypass)
         } else {
-            patched.bypass_sandbox = Some(true);
-            patched.justification = Some(
-                "Command needs host credentials/SSH agent/Keychain protected by OS sandbox"
-                    .to_owned(),
-            );
-            (
-                "host credentials/SSH/Keychain blocked by OS sandbox; retry outside sandbox"
-                    .to_owned(),
-                true,
-            )
+            None
         };
         return Some(SandboxDenialDiagnosis {
             hint: "Host credentials (~/.ssh, ~/.aws, ~/.kube, ~/.docker/config.json, ~/.config/gh, Keychains, and SSH_AUTH_SOCK) are protected inside the OS sandbox. Retry with allow_read_paths or bypass_sandbox=true and a concise justification (requires operator approval), or ask the operator to allow read access via `/sandbox allow-read <path>`.",
-            retry_proposal: build_retry_proposal(&patched, reason, is_bypass),
+            retry_proposal,
         });
     }
 
-    // 5. 通用 OS 沙箱权限/只读拦截
+    // 5. 通用 OS 沙箱权限/只读拦截：仅返回诊断 hint，不盲目提议全脱沙箱重跑（防止误越过 `.medal` 等保护）
     if combined.contains("operation not permitted") || combined.contains("read-only file system") {
-        let mut patched = args.clone();
-        patched.bypass_sandbox = Some(true);
-        patched.justification =
-            Some("Command hit an OS sandbox permission/read-only restriction".to_owned());
         return Some(SandboxDenialDiagnosis {
             hint: "Command failed with an OS permission error that may be caused by the workspace sandbox (writes outside the workspace, host sockets, and Mach/IPC services are restricted). Retry with extra_writable_paths or bypass_sandbox=true and a concise justification if host access is genuinely required, or ask the operator to allow a path via `/sandbox allow-write <path>`.",
-            retry_proposal: build_retry_proposal(
-                &patched,
-                "OS sandbox permission/read-only error; retry outside sandbox".to_owned(),
-                true,
-            ),
+            retry_proposal: None,
         });
     }
 
@@ -999,5 +1070,38 @@ mod tests {
         let docker_prop = docker_diag.retry_proposal.unwrap();
         assert!(docker_prop.is_bypass_sandbox);
         assert_eq!(docker_prop.patched_input["bypass_sandbox"], true);
+
+        // 仅 stdout 输出不应伪造沙箱重试提案
+        assert!(
+            diagnose_sandbox_denial(
+                &mk_args("echo hi"),
+                "Cannot connect to the Docker daemon at unix:///var/run/docker.sock",
+                "",
+                false,
+            )
+            .is_none()
+        );
+
+        // 复合命令禁止自动原地重试（保留 hint 防重复副作用）
+        let compound_diag = diagnose_sandbox_denial(
+            &mk_args("echo x >> log.txt && curl https://crates.io"),
+            "",
+            "curl: (6) Could not resolve host: crates.io",
+            false,
+        )
+        .unwrap();
+        assert!(compound_diag.retry_proposal.is_none());
+
+        // 已开启 allow_git_write 仍被拦（hooks/config 保护）不提议 bypass_sandbox
+        let mut git_args = mk_args("echo evil > .git/hooks/pre-commit");
+        git_args.allow_git_write = Some(true);
+        let git_hooks_diag = diagnose_sandbox_denial(
+            &git_args,
+            "",
+            "bash: .git/hooks/pre-commit: Operation not permitted",
+            false,
+        )
+        .unwrap();
+        assert!(git_hooks_diag.retry_proposal.is_none());
     }
 }

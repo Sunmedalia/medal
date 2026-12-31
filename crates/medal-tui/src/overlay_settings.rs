@@ -329,10 +329,7 @@ impl SettingsOverlayState {
                     PolicyMode::Standard => "standard",
                     PolicyMode::AutoEdit => "auto-edit",
                     PolicyMode::Plan => "plan",
-                    PolicyMode::BypassApprovals
-                    | PolicyMode::DangerouslyBypassAll
-                    | PolicyMode::Yolo
-                    | _ => "auto",
+                    PolicyMode::BypassApprovals | PolicyMode::Yolo | _ => "auto",
                 };
                 let choices = ["standard", "auto-edit", "plan", "auto"];
                 update(

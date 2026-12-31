@@ -24,9 +24,10 @@ use tokio_util::sync::CancellationToken;
 use crate::env::{
     PROTECTED_GIT_SUBPATH_RELS, SandboxEnvPolicy, canonicalize_or_parent,
     default_denied_read_paths, default_protected_workspace_subpaths, expand_allow_read_paths,
-    expand_host_socket_paths, expand_protected_path, is_symlink, normalize_extra_writable_path,
-    protected_git_subpaths, resolve_git_worktree_info,
+    expand_host_socket_paths, expand_protected_path, is_symlink, resolve_git_worktree_info,
 };
+#[cfg(any(target_os = "macos", test))]
+use crate::env::{normalize_extra_writable_path, protected_git_subpaths};
 use crate::path_guard::WorkspacePathGuard;
 use crate::process::ResourceLimits;
 
@@ -621,7 +622,11 @@ impl SeatbeltSandbox {
                         protected_no_unlink.push(dot_git);
                     }
                     for rel in protected_git_subpaths(true) {
-                        for sub in expand_protected_path(canon_ws, rel) {
+                        let expanded = expand_protected_path(canon_ws, rel);
+                        if expanded.len() > 1 && !protected_no_unlink.contains(&expanded[0]) {
+                            protected_no_unlink.push(expanded[0].clone());
+                        }
+                        for sub in expanded {
                             if !protected_ro.contains(&sub) {
                                 protected_ro.push(sub);
                             }

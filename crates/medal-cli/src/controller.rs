@@ -348,6 +348,26 @@ impl SessionController {
                 Ok(CommandAction::Continue)
             }
             CommandAction::Yolo(cmd) => self.handle_yolo_action(cmd, renderer).await,
+            CommandAction::SubmitPrompt {
+                prompt,
+                label,
+                temporary_mode,
+                temporary_thinking,
+                temporary_model,
+            } => {
+                // `/plan <task>` 经由 set_policy_mode_live 切入 Plan，确保从 YOLO 切换时同步热恢复 OS 沙箱
+                if label.as_deref() == Some("plan") && self.policy_mode != PolicyMode::Plan {
+                    self.set_policy_mode_live(PolicyMode::Plan, renderer)
+                        .await?;
+                }
+                Ok(CommandAction::SubmitPrompt {
+                    prompt,
+                    label,
+                    temporary_mode,
+                    temporary_thinking,
+                    temporary_model,
+                })
+            }
             CommandAction::OpenDoctor { auto_fix: true } => {
                 let summary = self.run_safe_repairs_cli().await?;
                 renderer.write_notice(&summary)?;
@@ -449,6 +469,20 @@ impl SessionController {
         }
         let _ = self.reload_from_disk(None).await;
         Ok(format!("ran {repaired} safe diagnostic repair(s)"))
+    }
+
+    /// 保存进入临时工作流模式前的 YOLO 恢复上下文（避免 `/review` 等临时切入 Plan 后覆盖 `mode_before_yolo`）。
+    pub(crate) const fn save_yolo_restore_state(&self) -> (Option<bool>, Option<PolicyMode>) {
+        (self.sandbox_before_yolo, self.mode_before_yolo)
+    }
+
+    /// 恢复临时工作流结束前的 YOLO 恢复上下文。
+    pub(crate) const fn restore_yolo_restore_state(
+        &mut self,
+        state: (Option<bool>, Option<PolicyMode>),
+    ) {
+        self.sandbox_before_yolo = state.0;
+        self.mode_before_yolo = state.1;
     }
 
     /// 校验当前会话是否允许开启真 YOLO 模式（`--sandbox read-only` 或 CLI 锁定沙箱开启时拒绝）。
@@ -590,7 +624,7 @@ impl SessionController {
             next.policy_mode = PolicyMode::Yolo;
             next.sandbox_enabled = false;
             let live_provider = self.wired.provider();
-            Box::pin(self.commit_runtime(
+            let events = Box::pin(self.commit_runtime(
                 next,
                 medal_app::ChangeKind::Reload,
                 live_provider,
@@ -601,6 +635,9 @@ impl SessionController {
             self.mode_before_yolo = Some(prev_mode);
             self.previous_non_plan_mode = Some(PolicyMode::Yolo);
             self.refresh_default_prompt_live().await;
+            for event in events {
+                renderer.render_event(&event)?;
+            }
             return Ok(());
         }
         if self.policy_mode == PolicyMode::Yolo {
@@ -611,7 +648,7 @@ impl SessionController {
             next.policy_mode = target;
             next.sandbox_enabled = restored_sandbox;
             let live_provider = self.wired.provider();
-            Box::pin(self.commit_runtime(
+            let events = Box::pin(self.commit_runtime(
                 next,
                 medal_app::ChangeKind::Reload,
                 live_provider,
@@ -625,6 +662,9 @@ impl SessionController {
                 self.previous_non_plan_mode = Some(target);
             }
             self.refresh_default_prompt_live().await;
+            for event in events {
+                renderer.render_event(&event)?;
+            }
             return Ok(());
         }
         let event = medal_app::apply_policy_mode(

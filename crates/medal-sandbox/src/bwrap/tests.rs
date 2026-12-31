@@ -976,6 +976,9 @@ fn bwrap_supports_allow_read_paths_and_allow_unix_sockets_and_ignores_sockets_in
     let sock_path = outside.path().join("docker.sock");
     std::fs::create_dir_all(&secret_dir).unwrap();
     std::fs::write(&allowed_file, b"{}").unwrap();
+    #[cfg(unix)]
+    let sock_listener = std::os::unix::net::UnixListener::bind(&sock_path).ok();
+    #[cfg(not(unix))]
     std::fs::write(&sock_path, b"").unwrap();
 
     let sb = BubblewrapSandbox::new(
@@ -994,8 +997,11 @@ fn bwrap_supports_allow_read_paths_and_allow_unix_sockets_and_ignores_sockets_in
     let canon_allowed = std::fs::canonicalize(&allowed_file).unwrap();
     let canon_sock = std::fs::canonicalize(&sock_path).unwrap();
 
-    // sock_path 被 allow_unix_sockets 放行后，不再保留在 denied_read_paths 中
-    assert!(!sb.config.denied_read_paths.contains(&canon_sock));
+    // 真实 Unix socket 被 allow_unix_sockets 放行后，不再保留在 denied_read_paths 中
+    #[cfg(unix)]
+    if sock_listener.is_some() {
+        assert!(!sb.config.denied_read_paths.contains(&canon_sock));
+    }
     assert!(sb.config.denied_read_paths.contains(&canon_secret));
 
     let spec = CommandSpec {

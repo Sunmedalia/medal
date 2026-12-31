@@ -383,13 +383,20 @@ fn build_seatbelt_profile_internal(
             profile.push_str("(allow network-inbound (local ip \"localhost:*\"))\n");
             profile.push_str("(allow network-outbound (remote ip \"localhost:*\"))\n");
         } else if let Some(port) = allowed_loopback_port {
-            // 受控域名白名单代理模式：仅放行指向本地代理精确单端口的出站 TCP 连接，
+            // 受控域名白名单代理模式：仅放行指向本地代理精确单端口的出站 TCP 连接与 TLS 证书信任评估，
             // 禁止监听端口、禁止入站连接、禁止访问宿主机其他本地服务端口。
             profile.push_str("(allow system-socket (socket-domain AF_INET))\n");
             profile.push_str("(allow system-socket (socket-domain AF_INET6))\n");
             let _ = writeln!(
                 profile,
                 "(allow network-outbound (remote ip \"localhost:{port}\"))"
+            );
+            profile.push_str(
+                "(allow mach-lookup\n\
+                     (global-name \"com.apple.TrustEvaluationAgent\")\n\
+                     (global-name \"com.apple.trustd\")\n\
+                     (global-name \"com.apple.trustd.agent\")\n\
+                 )\n",
             );
         }
     }

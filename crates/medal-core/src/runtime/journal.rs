@@ -3,6 +3,7 @@
 //! 当开启延迟落盘（`defer_session_persistence`）时，新会话初始处于内存缓冲态（不创建 `.jsonl` 或 `.lock`），
 //! 直到首条 [`EntryPayload::UserMessage`] 写入时才一次性获取写锁并按序刷盘。
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use medal_protocol::{EntryId, EntryPayload, SessionEntry, SessionId};
@@ -15,8 +16,18 @@ use crate::state::SessionState;
 use super::compaction_plan::now_ms;
 
 enum JournalPersistence {
-    Deferred { pending: Vec<SessionEntry> },
-    Persisted { lease: SessionWriteLock },
+    Deferred {
+        pending: VecDeque<SessionEntry>,
+    },
+    /// 首条缓冲记录开始落盘并已持有写锁，按序逐条弹出直至清空后切入 `Persisted`，
+    /// 防止中途 I/O 失败在重试时以相同 `EntryId` 重复写入破坏 JSONL 会话。
+    Flushing {
+        lease: SessionWriteLock,
+        pending: VecDeque<SessionEntry>,
+    },
+    Persisted {
+        lease: SessionWriteLock,
+    },
 }
 
 #[derive(Clone)]
@@ -55,7 +66,7 @@ impl SessionJournal {
             state: Arc::new(RwLock::new(state)),
             store,
             persistence: Arc::new(Mutex::new(JournalPersistence::Deferred {
-                pending: initial_entries,
+                pending: VecDeque::from(initial_entries),
             })),
         }
     }
@@ -69,7 +80,8 @@ impl SessionJournal {
         let parent_id = self.state.read().await.head();
         let entry = SessionEntry::new(parent_id, now_ms(), payload);
 
-        // 严格“先持久化，再更新内存状态”，若磁盘失败则内存保持干净不变
+        // 严格“先持久化，再更新内存状态”，若磁盘失败则内存保持干净不变；
+        // 延迟刷盘阶段逐条弹出已落盘条目并保留写锁，杜绝部分失败后重复写入相同 EntryId。
         match &mut *persistence {
             JournalPersistence::Persisted { lease } => {
                 self.store.append_locked(lease, &entry).await?;
@@ -77,13 +89,45 @@ impl SessionJournal {
             JournalPersistence::Deferred { pending } => {
                 if should_materialize {
                     let lease = self.store.acquire_write_lock(&self.session_id).await?;
-                    for buffered in pending.iter() {
-                        self.store.append_locked(&lease, buffered).await?;
+                    let drained = std::mem::take(pending);
+                    *persistence = JournalPersistence::Flushing {
+                        lease,
+                        pending: drained,
+                    };
+                    if let JournalPersistence::Flushing { lease, pending } = &mut *persistence {
+                        while let Some(buffered) = pending.front() {
+                            self.store.append_locked(lease, buffered).await?;
+                            pending.pop_front();
+                        }
+                        self.store.append_locked(lease, &entry).await?;
                     }
-                    self.store.append_locked(&lease, &entry).await?;
-                    *persistence = JournalPersistence::Persisted { lease };
+                    let prev = std::mem::replace(
+                        &mut *persistence,
+                        JournalPersistence::Deferred {
+                            pending: VecDeque::new(),
+                        },
+                    );
+                    if let JournalPersistence::Flushing { lease, .. } = prev {
+                        *persistence = JournalPersistence::Persisted { lease };
+                    }
                 } else {
-                    pending.push(entry.clone());
+                    pending.push_back(entry.clone());
+                }
+            }
+            JournalPersistence::Flushing { lease, pending } => {
+                while let Some(buffered) = pending.front() {
+                    self.store.append_locked(lease, buffered).await?;
+                    pending.pop_front();
+                }
+                self.store.append_locked(lease, &entry).await?;
+                let prev = std::mem::replace(
+                    &mut *persistence,
+                    JournalPersistence::Deferred {
+                        pending: VecDeque::new(),
+                    },
+                );
+                if let JournalPersistence::Flushing { lease, .. } = prev {
+                    *persistence = JournalPersistence::Persisted { lease };
                 }
             }
         }
@@ -107,7 +151,23 @@ impl SessionJournal {
                 self.store.append_locked(lease, &entry).await?;
             }
             JournalPersistence::Deferred { pending } => {
-                pending.push(entry.clone());
+                pending.push_back(entry.clone());
+            }
+            JournalPersistence::Flushing { lease, pending } => {
+                while let Some(buffered) = pending.front() {
+                    self.store.append_locked(lease, buffered).await?;
+                    pending.pop_front();
+                }
+                self.store.append_locked(lease, &entry).await?;
+                let prev = std::mem::replace(
+                    &mut *persistence,
+                    JournalPersistence::Deferred {
+                        pending: VecDeque::new(),
+                    },
+                );
+                if let JournalPersistence::Flushing { lease, .. } = prev {
+                    *persistence = JournalPersistence::Persisted { lease };
+                }
             }
         }
         self.state.write().await.apply(entry)?;

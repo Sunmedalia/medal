@@ -278,6 +278,7 @@ enum SessionStartMode {
     Prepared(Box<PreparedResume>),
 }
 
+#[allow(clippy::too_many_lines)]
 async fn spawn_wired_session_inner(
     cfg: &ResolvedConfig,
     provider: Arc<dyn ModelProvider>,
@@ -315,6 +316,7 @@ async fn spawn_wired_session_inner(
         runtime_cfg.restore_mode_on_fork = cfg.resume.restore_mode;
         runtime_cfg.lock_model_on_fork = !cfg.resume.restore_model;
         runtime_cfg.lock_thinking_on_fork = !cfg.resume.restore_effort;
+        runtime_cfg.sandbox_locked_on = cfg.security.sandbox == Some(true);
         // 首次打开新对话或 `/new` 不立即创建磁盘会话文件，待用户发出首条消息后再落盘。
         runtime_cfg.defer_session_persistence = !cfg.ephemeral;
         // 交互式持久化会话在首条消息后异步由 AI 总结生成简短会话标题（不干扰脚本/无头测试）。

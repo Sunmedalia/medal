@@ -456,7 +456,7 @@ fn automatic_truecolor_composer_keeps_a_single_surface_across_modes() {
             PolicyMode::Plan,
             PolicyMode::AutoEdit,
             PolicyMode::BypassApprovals,
-            PolicyMode::DangerouslyBypassAll,
+            PolicyMode::Yolo,
         ] {
             let mut buf = Buffer::empty(area);
             let mut comp = ComposerState::new();
@@ -485,7 +485,7 @@ fn automatic_truecolor_composer_keeps_a_single_surface_across_modes() {
             assert_eq!(buf[(51, 2)].bg, bg);
             assert!((0..area.width).all(|x| buf[(x, 0)].symbol() == " "));
             let prompt = match mode {
-                PolicyMode::DangerouslyBypassAll => theme.error,
+                PolicyMode::Yolo => theme.error,
                 PolicyMode::BypassApprovals => theme.warn,
                 _ => theme.user_bar,
             };

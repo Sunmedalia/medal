@@ -44,7 +44,7 @@ fn glob_matcher_handles_wildcards_without_backtracking_blowup() {
 
 #[test]
 fn protected_paths_blocks_git_hooks_case_variants_and_symlinks() {
-    let mut engine = PolicyEngine::safe_defaults().with_mode(PolicyMode::DangerouslyBypassAll);
+    let mut engine = PolicyEngine::safe_defaults().with_mode(PolicyMode::Yolo);
     let write_spec = spec("write_file", CapabilityKind::FsWrite);
 
     for raw in [
@@ -107,7 +107,7 @@ fn protected_paths_blocks_git_hooks_case_variants_and_symlinks() {
 
 #[test]
 fn protected_paths_blocks_dangling_symlinks_and_supports_git_write_variant() {
-    let engine = PolicyEngine::safe_defaults().with_mode(PolicyMode::DangerouslyBypassAll);
+    let engine = PolicyEngine::safe_defaults().with_mode(PolicyMode::Yolo);
     let write_spec = spec("write_file", CapabilityKind::FsWrite);
 
     #[cfg(unix)]
@@ -162,7 +162,7 @@ fn protected_paths_blocks_dangling_symlinks_and_supports_git_write_variant() {
 
     // 允许普通 .git 写入变体：放行 .git/COMMIT_EDITMSG，但仍硬拦截 .git/hooks 与 .git/config
     let mut git_write_engine =
-        PolicyEngine::new(PolicyConfig::allow_all()).with_mode(PolicyMode::DangerouslyBypassAll);
+        PolicyEngine::new(PolicyConfig::allow_all()).with_mode(PolicyMode::Yolo);
     git_write_engine.prepend_policy(Arc::new(
         ProtectedPathPolicy::default_write_protection_allowing_git(),
     ));
@@ -367,7 +367,7 @@ fn bypass_modes_respect_hard_deny_and_audit_flag() {
     ));
 
     // DangerouslyBypassAll：跳过软 Deny，但绝不能绕过 HardDeny（ProtectedPathPolicy）
-    engine.set_mode(PolicyMode::DangerouslyBypassAll);
+    engine.set_mode(PolicyMode::Yolo);
     let curl_eval = engine.evaluate(&ctx(&curl_spec, &empty, false));
     assert_eq!(curl_eval.decision, PolicyDecision::Allow);
     assert!(curl_eval.bypassed);
@@ -378,7 +378,7 @@ fn bypass_modes_respect_hard_deny_and_audit_flag() {
 
 #[test]
 fn subagent_tightening_strips_bypass_and_blocks_ask_and_nested_subagents() {
-    let mut engine = PolicyEngine::safe_defaults().with_mode(PolicyMode::DangerouslyBypassAll);
+    let mut engine = PolicyEngine::safe_defaults().with_mode(PolicyMode::Yolo);
     engine.approve_for_session("shell_exec");
 
     let sub = engine.tighten_for_subagent();
@@ -875,7 +875,7 @@ fn shell_lexer_hardening_bypass_and_false_positive_matrix() {
 
 #[test]
 fn protected_paths_covers_new_write_targets_worktree_gitdir_and_credential_reads() {
-    let engine = PolicyEngine::safe_defaults().with_mode(PolicyMode::DangerouslyBypassAll);
+    let engine = PolicyEngine::safe_defaults().with_mode(PolicyMode::Yolo);
     let write_spec = spec("write_file", CapabilityKind::FsWrite);
     let read_spec = spec("read_file", CapabilityKind::FsRead);
 
@@ -938,8 +938,7 @@ fn protected_paths_covers_new_write_targets_worktree_gitdir_and_credential_reads
     .unwrap();
 
     let git_allow_engine = {
-        let mut e = PolicyEngine::new(PolicyConfig::allow_all())
-            .with_mode(PolicyMode::DangerouslyBypassAll);
+        let mut e = PolicyEngine::new(PolicyConfig::allow_all()).with_mode(PolicyMode::Yolo);
         e.prepend_policy(Arc::new(
             ProtectedPathPolicy::default_write_protection_allowing_git(),
         ));
@@ -1303,7 +1302,7 @@ fn bypass_sandbox_requires_explicit_approval_and_cannot_be_silently_skipped() {
     ));
 
     // 3. 破坏性命令即便携带 bypass_sandbox=true 且处于 DangerouslyBypassAll 仍被 HardDeny 拦截
-    let mut yolo_engine = PolicyEngine::safe_defaults().with_mode(PolicyMode::DangerouslyBypassAll);
+    let mut yolo_engine = PolicyEngine::safe_defaults().with_mode(PolicyMode::Yolo);
     yolo_engine.prepend_policy(Arc::new(ShellPrefixPolicy::safe_dev_defaults()));
     let destructive = json!({
         "command": "rm -rf /",

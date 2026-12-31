@@ -112,7 +112,22 @@ impl SessionController {
         next_cfg.policy_rules = rules;
         let trust_changed = next_trust != self.cfg.trust_project_config;
         if trust_changed {
-            next_cfg.policy_mode = mode;
+            if mode == PolicyMode::Yolo && !self.yolo_confirmed {
+                // 信任 `.medal.toml` 时绝不静默跳过首次 YOLO 确认并关闭 OS 沙箱
+                next_cfg.policy_mode = PolicyMode::Standard;
+                next_cfg.config_warnings.push(
+                    "project config requests policy_mode = \"yolo\", which was clamped to 'standard' (run /yolo to confirm disabling the OS sandbox)"
+                        .to_owned(),
+                );
+            } else if mode == PolicyMode::Yolo && current.security.sandbox == Some(true) {
+                next_cfg.policy_mode = PolicyMode::Standard;
+                next_cfg.config_warnings.push(
+                    "project config requests policy_mode = \"yolo\", which conflicts with CLI --sandbox/--full-auto and was clamped to 'standard'"
+                        .to_owned(),
+                );
+            } else {
+                next_cfg.policy_mode = mode;
+            }
         }
         next_cfg.sandbox_enabled = if next_cfg.policy_mode == PolicyMode::Yolo && !current.read_only
         {

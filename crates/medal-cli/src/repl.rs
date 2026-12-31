@@ -421,8 +421,12 @@ async fn handle_repl_line(
                 }
                 Ok(CommandAction::ConfirmAndEnableYolo) => {
                     if confirm_yolo_stdin().await {
-                        ctrl.enable_yolo_live(renderer).await?;
-                        drain_pending_repl_events(ctrl, renderer).await?;
+                        match ctrl.enable_yolo_live(renderer).await {
+                            Ok(()) => drain_pending_repl_events(ctrl, renderer).await?,
+                            Err(err) => {
+                                renderer.write_notice(&format!("command error: {err}"))?;
+                            }
+                        }
                     } else {
                         renderer.write_notice("YOLO mode cancelled")?;
                     }
@@ -538,8 +542,16 @@ async fn submit_prompt_input(
         renderer.write_notice(&format!("running workflow '{lbl}'"))?;
     }
 
+    if temporary_mode == Some(PolicyMode::Yolo) && !ctrl.yolo_confirmed {
+        renderer.write_notice(
+            "command/skill requires YOLO mode; run /yolo first to confirm disabling the OS sandbox",
+        )?;
+        return Ok(());
+    }
+
     let old_mode = ctrl.policy_mode;
     let old_non_plan = ctrl.previous_non_plan_mode;
+    let old_yolo_restore = ctrl.save_yolo_restore_state();
     let old_thinking = ctrl.cfg.thinking.clone();
     let old_cfg = temporary_model.map(|_| ctrl.cfg.clone());
     let mut switched = false;
@@ -576,6 +588,7 @@ async fn submit_prompt_input(
             ctrl.set_policy_mode_live(old_mode, renderer).await?;
         }
         ctrl.previous_non_plan_mode = old_non_plan;
+        ctrl.restore_yolo_restore_state(old_yolo_restore);
     }
     if switched && let Some(cfg) = old_cfg {
         ctrl.install_model(cfg, renderer).await?;
@@ -601,7 +614,7 @@ async fn resolve_approval(
         ApprovalHandler::AutoApprove if sandbox_escalation => {
             InteractiveChoice::Decision(ApprovalDecision::Deny {
                 reason: Some(
-                    "sandbox bypass or escalation requires interactive confirmation or --dangerously-skip-permissions"
+                    "sandbox bypass or escalation requires interactive confirmation or --yolo"
                         .to_owned(),
                 ),
             })

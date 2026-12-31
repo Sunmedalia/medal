@@ -69,7 +69,9 @@ pub(super) struct SessionActor {
     pending_policy_mode: Option<(PolicyMode, PolicyMode)>,
     pending_thinking: Option<ThinkingConfig>,
     pending_rename: Option<String>,
+    pending_auto_rename: Option<String>,
     auto_title_triggered: bool,
+    auto_title_cancel: Option<CancellationToken>,
     self_cmd_tx: mpsc::WeakSender<ActorMessage>,
     pub(super) hooks: Arc<Vec<Arc<dyn Hook>>>,
     pub(super) approvals: ApprovalBroker,
@@ -119,7 +121,9 @@ impl SessionActor {
             pending_policy_mode: None,
             pending_thinking: None,
             pending_rename: None,
+            pending_auto_rename: None,
             auto_title_triggered: false,
+            auto_title_cancel: None,
             self_cmd_tx,
             hooks,
             approvals: ApprovalBroker::new(),
@@ -571,6 +575,40 @@ impl SessionActor {
                 }
             }
         }
+        // 回合结束后检查：若首轮未成功落盘任何 UserMessage（例如被 before_turn 钩子阻断），
+        // 丢弃自动标题并复位 auto_title_triggered，以便下次真正首轮消息仍能生成标题。
+        let (has_title, has_user_msg) = self
+            .journal
+            .with_state(|state| {
+                (
+                    state.title().is_some(),
+                    state.rewind_points().is_ok_and(|pts| !pts.is_empty()),
+                )
+            })
+            .await;
+        if !has_user_msg {
+            self.pending_auto_rename = None;
+            if let Some(tok) = self.auto_title_cancel.take() {
+                tok.cancel();
+            }
+            self.auto_title_triggered = false;
+        } else if !has_title
+            && let Some(title) = self.pending_auto_rename.take()
+            && self
+                .journal
+                .append_payload(EntryPayload::SessionRenamed {
+                    title: title.clone(),
+                })
+                .await
+                .is_ok()
+        {
+            let evt = AgentEvent::SessionRenamed { title };
+            if non_blocking_events {
+                let _ = self.event_tx.try_send(evt);
+            } else {
+                let _ = self.event_tx.send(evt).await;
+            }
+        }
     }
 
     async fn publish_setting(&mut self, setting: LiveSetting) {
@@ -652,6 +690,12 @@ impl SessionActor {
                 message: "session title must not be empty".into(),
             });
         }
+        // 用户显式手动重命名始终优先于任何在途或待落盘的 AI 自动标题
+        self.pending_auto_rename = None;
+        if let Some(tok) = self.auto_title_cancel.take() {
+            tok.cancel();
+        }
+        self.auto_title_triggered = true;
         if matches!(self.active_task, Some(ActiveTask::Turn(_))) {
             // 不在 ToolUse 与 ToolResults 之间插入标题节点。
             self.pending_rename = Some(title);
@@ -819,8 +863,8 @@ impl SessionActor {
                 PolicyMode::BypassApprovals => {
                     self.config.restore_bypass_modes_on_fork && self.config.sandbox_enabled
                 }
-                PolicyMode::DangerouslyBypassAll | PolicyMode::Yolo => {
-                    self.config.restore_bypass_modes_on_fork
+                PolicyMode::Yolo => {
+                    self.config.restore_bypass_modes_on_fork && !self.config.sandbox_locked_on
                 }
                 _ => true,
             };
@@ -839,6 +883,19 @@ impl SessionActor {
             None
         };
         *self.usage_anchor_after.write().await = next_anchor_after;
+        // 分叉/回退后取消在途自动标题，避免已放弃轮次的旧标题延迟覆写到新分支；
+        // 若回退后当前分支尚无任何用户消息，则允许下一轮首条消息重新生成 AI 标题。
+        self.pending_auto_rename = None;
+        if let Some(tok) = self.auto_title_cancel.take() {
+            tok.cancel();
+        }
+        let has_user_msg_after_fork = self
+            .journal
+            .with_state(|s| s.rewind_points().is_ok_and(|pts| !pts.is_empty()))
+            .await;
+        if !has_user_msg_after_fork {
+            self.auto_title_triggered = false;
+        }
         Ok(new_head_id)
     }
 
@@ -847,18 +904,23 @@ impl SessionActor {
         if title.is_empty() || self.pending_rename.is_some() {
             return;
         }
-        let already_titled = self
+        let (already_titled, has_user_msg) = self
             .journal
-            .with_state(|state| state.title().is_some())
+            .with_state(|state| {
+                (
+                    state.title().is_some(),
+                    state.rewind_points().is_ok_and(|pts| !pts.is_empty()),
+                )
+            })
             .await;
         if already_titled {
             return;
         }
         if matches!(self.active_task, Some(ActiveTask::Turn(_))) {
-            self.pending_rename = Some(title);
+            self.pending_auto_rename = Some(title);
             return;
         }
-        if matches!(self.active_task, Some(ActiveTask::Compaction(_))) {
+        if !has_user_msg || matches!(self.active_task, Some(ActiveTask::Compaction(_))) {
             return;
         }
         if self
@@ -869,7 +931,10 @@ impl SessionActor {
             .await
             .is_ok()
         {
-            let _ = self.event_tx.try_send(AgentEvent::SessionRenamed { title });
+            let _ = self
+                .event_tx
+                .send(AgentEvent::SessionRenamed { title })
+                .await;
         }
     }
 
@@ -891,12 +956,14 @@ impl SessionActor {
             return;
         };
         self.auto_title_triggered = true;
+        let title_cancel = self.session_token.child_token();
+        self.auto_title_cancel = Some(title_cancel.clone());
         spawn_auto_title_task(
             Arc::clone(&self.deps.provider),
             self.config.model.clone(),
             seed,
             self.self_cmd_tx.clone(),
-            self.session_token.child_token(),
+            title_cancel,
         );
     }
 

@@ -72,9 +72,11 @@ impl NoopSandbox {
 
     fn build_command(&self, spec: &CommandSpec) -> Result<Command, SandboxError> {
         let safe_cwd = self.guard.validate(&spec.cwd, PathAccess::Read)?;
-        if spec.bypass_sandbox && self.read_only_workspace {
+        if (spec.bypass_sandbox || spec.sandbox_overrides.has_user_overrides())
+            && self.read_only_workspace
+        {
             return Err(SandboxError::ExecutionFailed {
-                message: "sandbox bypass is disabled in read-only workspace mode".to_owned(),
+                message: "sandbox escalation is disabled in read-only workspace mode".to_owned(),
             });
         }
         let (program, args) = self.resource_limits.wrap_command(&spec.program, &spec.args);

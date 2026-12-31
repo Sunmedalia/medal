@@ -497,7 +497,6 @@ fn static_arg_candidates(completer: SlashCompleterKind, needle: &str) -> Vec<Com
                 ("plan", "Read-only planning mode (sandboxed)"),
                 ("auto-edit", "Auto-approve workspace edits (sandboxed)"),
                 ("auto", "Skip Ask prompts inside OS sandbox"),
-                ("sandbox-yolo", "Skip Ask & soft Deny inside OS sandbox"),
                 ("yolo", "No OS sandbox & no approvals (Codex --yolo)"),
             ],
             needle,

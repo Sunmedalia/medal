@@ -5,7 +5,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use medal_protocol::{
-    AgentEvent, ApprovalDecision, PolicyDecision, PolicyMode, ToolCallId, ToolSpec, TurnId,
+    AgentEvent, ApprovalDecision, ApprovalOptions, PolicyDecision, PolicyMode, ToolCallId,
+    ToolSpec, TurnId,
 };
 use serde_json::Value;
 use tokio::sync::{Mutex, oneshot, watch};
@@ -13,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::CoreError;
 use crate::policy::{PolicyContext, PolicyEvaluation};
-use crate::ports::{SandboxRetryProposal, ToolOutput};
+use crate::ports::ToolOutput;
 
 use super::ToolPipeline;
 
@@ -77,6 +78,13 @@ pub struct ApprovalRecord {
     pub tool_name: String,
     /// 最终审批决议。
     pub decision: ApprovalDecision,
+}
+
+/// 原地沙箱权限升级重试的审批结论。
+pub(super) struct SandboxRetryApproval {
+    pub(super) record: Option<ApprovalRecord>,
+    pub(super) approved: bool,
+    pub(super) deny_reason: Option<String>,
 }
 
 impl ToolPipeline {
@@ -267,19 +275,23 @@ impl ToolPipeline {
         }
     }
 
-    /// 评估并对单次 OS 沙箱失败后的原地最小权限升级重试进行显式审批。
+    /// 评估并对单次 OS 沙箱失败后的原地最小权限升级重试进行显式一次性审批。
     ///
     /// 返回 `Ok(None)` 表示策略直接拒绝重试（如 `Plan` / `HardDeny` / `Deny`），调用方应原样保留首次失败输出；
-    /// 返回 `Ok(Some((record, approved)))` 表示已产出审批结论（仅 `DangerouslyBypassAll` 可跳过弹窗，
-    /// 包括 `BypassApprovals` 在内的其余所有模式均要求操作员显式确认，绝不静默升级沙箱权限）。
+    /// 返回 `Ok(Some(SandboxRetryApproval))` 表示已产出审批结论：
+    /// - 仅 `PolicyMode::Yolo` 可跳过弹窗；
+    /// - 其余所有模式（含 `BypassApprovals`）均强制单次人工确认，禁止 `policy_revision` 静默放行，
+    ///   禁止覆盖 `[SANDBOX RETRY]` 原因前缀，且禁用 `allow_auto_edit` 与任何会话级放行选项。
+    #[allow(clippy::too_many_lines)]
     pub(super) async fn approve_sandbox_retry(
         &self,
         turn_id: TurnId,
         call_id: &ToolCallId,
         spec: &ToolSpec,
-        proposal: &SandboxRetryProposal,
+        patched_input: &Value,
+        proposal_reason: &str,
         cancel: &CancellationToken,
-    ) -> Result<Option<(Option<ApprovalRecord>, bool)>, CoreError> {
+    ) -> Result<Option<SandboxRetryApproval>, CoreError> {
         let mut rev_rx = self.policy_revision.subscribe();
         let _ = rev_rx.borrow_and_update();
 
@@ -290,7 +302,7 @@ impl ToolPipeline {
                 session_id: self.session_id,
                 workspace_root: &self.workspace_root,
                 spec,
-                input: &proposal.patched_input,
+                input: patched_input,
                 is_subagent: self.is_subagent,
                 sandbox_enabled: self.sandbox_enabled,
             };
@@ -301,25 +313,109 @@ impl ToolPipeline {
             return Ok(None);
         }
 
-        if matches!(mode, PolicyMode::DangerouslyBypassAll | PolicyMode::Yolo)
-            && eval.decision == PolicyDecision::Allow
-        {
-            return Ok(Some((None, true)));
+        if mode == PolicyMode::Yolo && eval.decision == PolicyDecision::Allow {
+            return Ok(Some(SandboxRetryApproval {
+                record: None,
+                approved: true,
+                deny_reason: None,
+            }));
         }
 
-        let reason = format!("[SANDBOX RETRY] {}", proposal.reason);
-        let (record, blocked) = self
-            .wait_for_approval(
+        let reason = format!("[SANDBOX RETRY] {proposal_reason}");
+        let mut rx = self.approvals.register(call_id.clone()).await;
+        let options = ApprovalOptions {
+            session_decision: None,
+            session_scope: None,
+            allow_auto_edit: false,
+        };
+        if self
+            .event_tx
+            .send(AgentEvent::ApprovalRequested {
                 turn_id,
-                call_id,
-                spec,
-                &proposal.patched_input,
+                call_id: call_id.clone(),
+                tool_name: spec.name.clone(),
+                input: patched_input.clone(),
+                capability: spec.capability,
                 reason,
-                &mut rev_rx,
-                cancel,
-            )
-            .await?;
-        Ok(Some((record, blocked.is_none())))
+                options,
+            })
+            .await
+            .is_err()
+        {
+            self.approvals.remove(call_id).await;
+            return Err(CoreError::Cancelled);
+        }
+
+        let decision = loop {
+            tokio::select! {
+                () = cancel.cancelled() => {
+                    self.approvals.remove(call_id).await;
+                    return Err(CoreError::Cancelled);
+                }
+                res = &mut rx => match res {
+                    Ok(dec) => break dec,
+                    Err(_) => return Err(CoreError::Cancelled),
+                },
+                changed = rev_rx.changed() => {
+                    if changed.is_err() {
+                        continue;
+                    }
+                    let (cur_mode, re_eval) = {
+                        let guard = self.policy.read().await;
+                        let m = guard.mode();
+                        let pctx = PolicyContext {
+                            session_id: self.session_id,
+                            workspace_root: &self.workspace_root,
+                            spec,
+                            input: patched_input,
+                            is_subagent: self.is_subagent,
+                            sandbox_enabled: self.sandbox_enabled,
+                        };
+                        (m, guard.evaluate(&pctx))
+                    };
+                    if matches!(re_eval.decision, PolicyDecision::Deny { .. }) {
+                        self.approvals.remove(call_id).await;
+                        return Ok(None);
+                    }
+                    if cur_mode == PolicyMode::Yolo && re_eval.decision == PolicyDecision::Allow {
+                        self.approvals.remove(call_id).await;
+                        return Ok(Some(SandboxRetryApproval {
+                            record: None,
+                            approved: true,
+                            deny_reason: None,
+                        }));
+                    }
+                }
+            }
+        };
+
+        // 原地沙箱升级重试严禁沉淀为会话级放行，任何 ApproveForSession/Pattern 均收敛为 ApproveOnce
+        match decision {
+            ApprovalDecision::ApproveOnce
+            | ApprovalDecision::ApproveForSession
+            | ApprovalDecision::ApprovePatternForSession { .. } => Ok(Some(SandboxRetryApproval {
+                record: Some(ApprovalRecord {
+                    turn_id,
+                    call_id: call_id.clone(),
+                    tool_name: spec.name.clone(),
+                    decision: ApprovalDecision::ApproveOnce,
+                }),
+                approved: true,
+                deny_reason: None,
+            })),
+            ApprovalDecision::Deny { reason } => Ok(Some(SandboxRetryApproval {
+                record: Some(ApprovalRecord {
+                    turn_id,
+                    call_id: call_id.clone(),
+                    tool_name: spec.name.clone(),
+                    decision: ApprovalDecision::Deny {
+                        reason: reason.clone(),
+                    },
+                }),
+                approved: false,
+                deny_reason: reason,
+            })),
+        }
     }
 
     async fn recheck_policy_revision(

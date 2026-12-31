@@ -430,11 +430,7 @@ fn read_only_sandbox_stays_read_only_across_mode_changes() -> TestResult {
     assert_eq!(cfg.policy_mode, PolicyMode::Plan);
     let mut engine = build_policy_engine(&cfg);
     engine.approve_for_session("write_file");
-    for mode in [
-        PolicyMode::Plan,
-        PolicyMode::AutoEdit,
-        PolicyMode::DangerouslyBypassAll,
-    ] {
+    for mode in [PolicyMode::Plan, PolicyMode::AutoEdit, PolicyMode::Yolo] {
         engine.set_mode(mode);
         let result = engine.evaluate(&PolicyContext {
             session_id: SessionId::new(),

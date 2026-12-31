@@ -455,10 +455,24 @@ fn extract_user_raw_input(blocks: &[ContentBlock]) -> String {
     let mut parts = Vec::new();
     for block in blocks {
         if let ContentBlock::Text { text } = block {
-            parts.push(text.as_str());
+            parts.push(strip_attached_workspace_context(text));
         }
     }
     parts.join("\n")
+}
+
+/// 剥离 `@path` 展开后追加的末尾 `<attached_workspace_context>...</attached_workspace_context>` 区块，
+/// 避免 `/rewind` 将数十 KiB 展开附件内容灌入输入框并在重新提交时重复展开。
+fn strip_attached_workspace_context(text: &str) -> &str {
+    const OPEN: &str = "\n\n<attached_workspace_context>\n";
+    const CLOSE: &str = "</attached_workspace_context>";
+    let trimmed_end = text.trim_end();
+    if trimmed_end.ends_with(CLOSE)
+        && let Some(idx) = trimmed_end.rfind(OPEN)
+    {
+        return &trimmed_end[..idx];
+    }
+    text
 }
 
 #[cfg(test)]

@@ -68,7 +68,10 @@ pub(super) fn spawn_auto_title_task(
             return;
         }
         if let Some(tx) = cmd_tx.upgrade() {
-            let _ = tx.try_send(ActorMessage::AutoRename { title });
+            tokio::select! {
+                () = cancel.cancelled() => {}
+                _ = tx.send(ActorMessage::AutoRename { title }) => {}
+            }
         }
     });
 }
@@ -78,10 +81,11 @@ async fn generate_title(
     model: String,
     seed_prompt: String,
 ) -> Option<String> {
+    let wrapped_seed = format!("<user_message>\n{seed_prompt}\n</user_message>");
     let req = ModelRequest {
         model,
         system_prompt: AUTO_TITLE_SYSTEM_PROMPT.to_owned(),
-        messages: vec![Message::user_text(seed_prompt)],
+        messages: vec![Message::user_text(wrapped_seed)],
         tools: Vec::new(),
         max_tokens: 64,
         temperature: None,
@@ -101,16 +105,21 @@ async fn generate_title(
                     break;
                 }
             }
-            Ok(ModelStreamEvent::Done { .. }) | Err(_) => break,
+            Ok(ModelStreamEvent::Done { .. }) => break,
+            Err(_) => return None,
             Ok(_) => {}
         }
     }
     sanitize_generated_title(&raw)
 }
 
-/// 清洗模型返回的会话标题（取首个非空行、去 Markdown/引号/常见前缀与尾标点，按字符安全截断）。
+/// 清洗模型返回的会话标题（剥离 ANSI/控制/双向覆盖字符、取首个非空行、去 Markdown/引号/常见前缀与尾标点，按字符安全截断）。
 pub(crate) fn sanitize_generated_title(raw: &str) -> Option<String> {
-    let first_line = raw.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let cleaned_raw = strip_terminal_and_bidi_controls(raw);
+    let first_line = cleaned_raw
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
     let mut s = first_line;
 
     loop {
@@ -186,6 +195,56 @@ fn strip_matching_wrappers(mut s: &str) -> &str {
     s
 }
 
+fn strip_terminal_and_bidi_controls(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                // CSI: ESC [ ... final_byte (0x40..=0x7E)
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                // OSC: ESC ] ... (BEL or ESC \)
+                Some(']') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                // 其他双字节 ESC 序列
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if matches!(
+            ch,
+            '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        ) {
+            continue;
+        }
+        if ch.is_control() && !matches!(ch, '\n' | '\r' | '\t') {
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn truncate_chars(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
         return text.to_owned();
@@ -216,6 +275,10 @@ mod tests {
             Some("实现延迟会话持久化".to_owned())
         );
         assert_eq!(sanitize_generated_title("   \n  \"\"  "), None);
+        assert_eq!(
+            sanitize_generated_title("\x1b[31mFix\x1b[0m \u{202E}Sandbox\x07"),
+            Some("Fix Sandbox".to_owned())
+        );
 
         let long = "a".repeat(80);
         let cleaned = sanitize_generated_title(&long).unwrap();

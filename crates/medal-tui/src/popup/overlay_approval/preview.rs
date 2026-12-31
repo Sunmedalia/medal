@@ -149,6 +149,7 @@ fn format_bounded_json_preview(value: &Value, max_bytes: usize) -> (String, bool
     (text, writer.truncated)
 }
 
+#[allow(clippy::too_many_lines)]
 fn build_shell_preview_lines(
     req: &PendingApproval,
     cols: u16,
@@ -176,11 +177,27 @@ fn build_shell_preview_lines(
             None,
             None,
         ));
-    } else if req.reason.starts_with("[SANDBOX RETRY]") {
+    }
+    if req.reason.starts_with("[SANDBOX RETRY]") {
         let safe_reason =
             escape_untrusted_text(req.reason.trim_start_matches("[SANDBOX RETRY]").trim());
         out.extend(wrap_line(
             &Line::styled(format!("↻ Sandbox retry: {safe_reason}"), theme.warn),
+            cols,
+            None,
+            None,
+        ));
+    }
+    if !bypass
+        && req.input.get("allow_network").and_then(Value::as_bool) == Some(true)
+        && (medal_core::has_sandbox_overrides(&req.input)
+            || req.reason.starts_with("[SANDBOX RETRY]"))
+    {
+        out.extend(wrap_line(
+            &Line::styled(
+                "Network outbound access requested (allow_network=true)",
+                theme.warn,
+            ),
             cols,
             None,
             None,
