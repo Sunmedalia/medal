@@ -1,0 +1,109 @@
+# 安全模型、网关接入与配置参考
+
+本文档详细介绍 `medal` 的 OS 级沙箱机制、凭据隔离边界、配置文件结构、自定义网关与 `models.dev` 目录同步以及运行时行为细则。
+
+---
+
+## OS 级安全沙箱
+
+`medal` 默认启用 OS 级进程沙箱，并结合路径防逃逸（`WorkspacePathGuard`）与分级策略链（`PolicyMode`）构成不可绕过的安全红线：
+
+- **macOS**：直接使用系统内建的 `/usr/bin/sandbox-exec`（Seatbelt），无需额外下载安装。
+- **Linux**：使用 Bubblewrap（`bwrap` 或仓库托管静态 `medal-bwrap`），默认对 `.git` 实施只读隔离。
+  - 通过 `install.sh` 在 Linux 安装时会自动落盘 `medal-bwrap`；
+  - 通过 `cargo install` 安装或缺少系统 `bwrap` 时，可运行 `medal sandbox install`（或在 TUI `/doctor` 中一键安装）将静态 `medal-bwrap` 安装至 `~/.medal/bin/medal-bwrap`。
+- **Linux `bwrap` 探测优先级与 Ubuntu 24.04+ AppArmor 兼容**：
+  1. `MEDAL_BWRAP_PATH`
+  2. 系统 `/usr/bin/bwrap` / `/bin/bwrap`
+  3. `PATH` 中的 `bwrap`
+  4. 与 `medal` 同目录的 `medal-bwrap`
+  5. `~/.medal/bin/medal-bwrap`
+  6. `PATH` 中的 `medal-bwrap`
+
+  优先选用系统 `/usr/bin/bwrap` 以兼容默认开启 `apparmor_restrict_unprivileged_userns=1` 的 Ubuntu 24.04+。若缺少可用沙箱后端，会话将拒绝启动；仅当你完全信任工作区且明确接受不受 OS 约束时，才应显式传入 `--no-sandbox` 或 `--sandbox danger-full-access`。
+
+### 凭据隔离与只读保护
+
+- **按官方端点严格隔离**：各厂商 API Key 只会自动发送至对应官方端点；自建网关需在受信任配置中显式指定 `api_key_env`，且指定后不会回退到其他密钥（`MEDAL_API_KEY` 仅作未指定时的通用备用密钥，请仅用于可信端点）。
+- **只读沙箱锁定**：指定 `--sandbox read-only` 后即使同时传入 `--full-auto` 也会严格锁定为只读，会话中无法通过 `/mode`、`/plan off` 或 `!` 本地命令解除。
+
+---
+
+## 自定义网关与 `models.dev` 目录同步
+
+### 在 TUI 中配置提供商或自定义网关
+
+在 TUI 中输入 `/login custom`（或在未配置密钥时按 `Enter`），选择 **Custom gateway**：
+
+1. 输入 Base URL，按 `Tab` 粘贴 API Key，再按 `Enter` 保存；
+2. Medal 会立即向该网关请求模型列表，选中模型后按 `Enter` 即可使用；
+3. 默认线协议为 OpenAI Chat；如需切换协议或手填模型 ID，用 `Tab` 移动焦点、左右键选择协议，最后按 `Ctrl+S` 保存。
+
+### 通过命令行直连 OpenAI 兼容网关
+
+可直接传入网关根地址；Chat Completions 和 Responses 会自动补全 `/v1`，已包含 `/v1`、自定义路径前缀以及 DeepSeek 官方根路径均原样保留：
+
+```bash
+medal --base-url http://127.0.0.1:3425 --model workbuddy-ai/deepseek-v4.1-flash models list
+medal --base-url http://127.0.0.1:3425 --model workbuddy-ai/deepseek-v4.1-flash run "Summarize this project"
+```
+
+### `models.dev` 公开目录同步
+
+打开 `/login` 面板时，若本地模型目录缺失、损坏或已超过 24 小时，Medal 会在后台从 [models.dev](https://models.dev/) 下载公开目录。API Key 只用于对应提供商，目录请求不携带任何密钥。模型的上下文长度、输出限制、能力与价格优先采用显式配置与网关返回值，缺失项由目录补齐；离线时自动使用本地缓存与内置预设。
+
+手动刷新 `~/.medal/cache/models.dev.json`：
+
+```bash
+medal models sync
+```
+
+---
+
+## 配置文件与优先级
+
+配置文件位于全局 `~/.medal/config.toml` 或工作区 `<workspace>/.medal.toml`。
+
+- **项目配置信任机制**：默认忽略工作区 `.medal.toml`；确认内容可信后，通过 `medal --trust-project-config` 在本次运行启用项目配置与项目级自定义命令覆盖（`--config <path>` 仅加载显式指定的配置文件）。
+- **TUI 设置写盘规则**：在 TUI 中通过 `/settings` 或 `/statusbar` 修改配置时，使用 `toml_edit` 无损持久化至 `~/.medal/config.toml`（保留注释与其他键）；若启动时传入 `--config <path>` 则只写入该文件；`--ephemeral` 模式下仅内存生效不写盘。通过 `--full-auto`、`--sandbox` 或 `--no-sandbox` 指定的沙箱状态在本次会话中锁定。
+- **凭据存储**：`/login` 将密钥保存到 `~/.medal/auth.json`（要求 `HOME` 为绝对路径）。更换网关地址时请重新输入密钥或先 `/logout <provider>` 移除旧凭据；若凭据文件损坏，可先用 `/doctor` 备份并修复。
+
+配置生效优先级（由高到低）：
+
+**CLI 参数 > 已信任项目 `.medal.toml` > 全局 `~/.medal/config.toml` > `models.dev` 缓存 > 内置预设**
+
+### 配置示例
+
+```toml
+model = "claude-sonnet-5-6"
+policy_mode = "auto-edit"
+effort = "medium"
+cache_ttl = "extended"
+sandbox = true
+
+[tui]
+fullscreen = false
+mouse_scroll = true
+markdown_line_numbers = true
+
+[tui.theme]
+preset = "auto" # auto | dark | light | high_contrast | truecolor
+
+[models."my-local-qwen"]
+protocol = "open_ai_chat"
+base_url = "http://127.0.0.1:11434/v1"
+context_window = 128000
+max_output_tokens = 16384
+supports_thinking = true
+preserve_reasoning_content = true
+```
+
+---
+
+## 运行时行为细则
+
+1. **退出码与 `-o` 输出**：`medal run` / `medal exec` / `medal -p` 在鉴权失败、模型流提前结束、耗尽 `max_turn_steps` 或运行时错误时返回非零退出码；指定 `-o` 时仅在本轮成功后写入最后一条回复，失败时保留原文件。手动 `/compact` 支持 `Ctrl+C` 取消。
+2. **默认免审批与 Shell 输出上限**：默认策略仅对只读 Git 查询和常见参数白名单内的 Cargo 测试/检查命令免审批，含引号、变量、重定向或未知参数一律走常规审批流程。Shell `stdout`/`stderr` 各保留最多 1 MiB 原始输出，超限保留首尾并标注省略字节数。
+3. **网关 `/models` 发现与输出上限**：使用 `--base-url` 且模型未收录于本地目录时，启动前会向同一网关的 `/models` 发起最多 3 秒的一次性元数据查询以获取上下文长度、输出上限与参考单价（网关报价仅作费用估算）。每次请求默认最多生成 `16,384` Token（受模型 `max_output_tokens` 约束），可通过受信任配置中的 `max_tokens` 调整。
+4. **会话恢复与 `--ephemeral`**：`/resume last` 选择当前工作区中最近的其他会话；`--ephemeral` 不写会话日志也不读写历史文件，不可用于恢复。恢复默认沿用最近模型与已保存系统提示词；可通过 `--system-prompt` / `--append-system-prompt` / `--no-memory` 在本次运行覆盖。权限由本次启动配置决定，工具被取消后会记录为错误结果。
+5. **项目记忆与自定义命令**：按 `~/.medal/{MEDAL,AGENTS}.md` → Git 仓库根逐级向下至工作区的 `{MEDAL,AGENTS,AGENTS.override,CLAUDE}.md` 自动发现注入（单文件 32 KiB、总量 64 KiB 上限，`--no-memory` 可关闭）。扫描 `~/.medal/commands/**/*.md` 与 `<workspace>/.medal/commands/**/*.md` 映射为 `/dir:name` 自定义命令（单文件最大 256 KiB，支持 `$ARGUMENTS` / `$1`..`$9` / `${1:-default}`）。管道输入和 `review` 的 git diff 中的 `@path` 按原文保留，不做附件展开。
