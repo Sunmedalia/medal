@@ -1147,7 +1147,7 @@ async fn recent_sessions_match_stable_full_sort_with_ties_and_limits() {
     assert_eq!(only, [sorted[1].clone()]);
     let (total, empty) = store.recent_sessions(5, |_| false).await.unwrap();
     assert_eq!(total, sorted.len());
-    assert!(empty.is_empty());
+    assert_eq!(empty, []);
     assert_eq!(store.parse_count(), 0);
 }
 
@@ -1170,13 +1170,7 @@ async fn prefix_scan_skips_unrelated_logs_and_never_prunes_the_snapshot() {
         .await
         .unwrap();
     store.reset_parse_count();
-    assert!(
-        store
-            .session_ids_by_prefix("FFFF")
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert_eq!(store.session_ids_by_prefix("FFFF").await.unwrap(), []);
     assert_eq!(store.parse_count(), 0);
     assert_eq!(store.session_ids_by_prefix("ABCDA").await.unwrap(), [a]);
     assert_eq!(store.parse_count(), 1);

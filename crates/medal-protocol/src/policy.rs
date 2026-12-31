@@ -98,50 +98,6 @@ impl Default for ApprovalOptions {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn policy_mode_defaults_to_standard_and_round_trips() {
-        assert_eq!(PolicyMode::default(), PolicyMode::Standard);
-
-        for mode in [
-            PolicyMode::Standard,
-            PolicyMode::Plan,
-            PolicyMode::AutoEdit,
-            PolicyMode::BypassApprovals,
-            PolicyMode::Yolo,
-        ] {
-            let encoded = serde_json::to_string(&mode).unwrap();
-            let decoded: PolicyMode = serde_json::from_str(&encoded).unwrap();
-            assert_eq!(mode, decoded);
-        }
-
-        // 历史 JSONL 兼容："dangerously_bypass_all" 反序列化为 PolicyMode::Yolo
-        let legacy: PolicyMode = serde_json::from_str(r#""dangerously_bypass_all""#).unwrap();
-        assert_eq!(legacy, PolicyMode::Yolo);
-    }
-
-    #[test]
-    fn approval_decision_pattern_variant_round_trips_cleanly() {
-        for decision in [
-            ApprovalDecision::ApproveOnce,
-            ApprovalDecision::ApproveForSession,
-            ApprovalDecision::ApprovePatternForSession {
-                pattern: "cargo test *".to_owned(),
-            },
-            ApprovalDecision::Deny {
-                reason: Some("nope".to_owned()),
-            },
-        ] {
-            let encoded = serde_json::to_string(&decision).unwrap();
-            let decoded: ApprovalDecision = serde_json::from_str(&encoded).unwrap();
-            assert_eq!(decision, decoded);
-        }
-    }
-}
-
 /// Delegated review metadata. The final operator decision may differ on fallback.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewAudit {
@@ -185,5 +141,49 @@ impl std::fmt::Display for ReviewAudit {
             "{} · {:?} ({}ms) {}",
             self.reviewer, self.outcome, self.latency_ms, self.reason
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn policy_mode_defaults_to_standard_and_round_trips() {
+        assert_eq!(PolicyMode::default(), PolicyMode::Standard);
+
+        for mode in [
+            PolicyMode::Standard,
+            PolicyMode::Plan,
+            PolicyMode::AutoEdit,
+            PolicyMode::BypassApprovals,
+            PolicyMode::Yolo,
+        ] {
+            let encoded = serde_json::to_string(&mode).unwrap();
+            let decoded: PolicyMode = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(mode, decoded);
+        }
+
+        // 历史 JSONL 兼容："dangerously_bypass_all" 反序列化为 PolicyMode::Yolo
+        let legacy: PolicyMode = serde_json::from_str(r#""dangerously_bypass_all""#).unwrap();
+        assert_eq!(legacy, PolicyMode::Yolo);
+    }
+
+    #[test]
+    fn approval_decision_pattern_variant_round_trips_cleanly() {
+        for decision in [
+            ApprovalDecision::ApproveOnce,
+            ApprovalDecision::ApproveForSession,
+            ApprovalDecision::ApprovePatternForSession {
+                pattern: "cargo test *".to_owned(),
+            },
+            ApprovalDecision::Deny {
+                reason: Some("nope".to_owned()),
+            },
+        ] {
+            let encoded = serde_json::to_string(&decision).unwrap();
+            let decoded: ApprovalDecision = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decision, decoded);
+        }
     }
 }

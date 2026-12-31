@@ -173,7 +173,7 @@ mod tests {
             request: ModelRequest,
         ) -> Result<BoxStream<'static, Result<ModelStreamEvent, ProviderError>>, ProviderError>
         {
-            assert!(request.tools.is_empty());
+            assert_eq!(request.tools, []);
             assert!(!request.enable_prompt_cache);
             assert!(request.system_prompt.contains("fixture instructions"));
             assert_eq!(request.messages.len(), 1);
