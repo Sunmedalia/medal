@@ -282,8 +282,7 @@ pub fn discover_skills_with_home(
 
 fn is_same_as_known_root(candidate: &Path, known_canon_roots: &[PathBuf]) -> bool {
     std::fs::canonicalize(candidate)
-        .ok()
-        .is_some_and(|canon| known_canon_roots.iter().any(|p| p == &canon))
+        .is_ok_and(|canon| known_canon_roots.iter().any(|p| p == &canon))
 }
 
 fn scan_skills_root(
@@ -498,10 +497,7 @@ pub fn parse_skill_markdown(raw: &str) -> (SkillFrontmatter, String) {
 }
 
 fn split_yaml_frontmatter(normalized: &str) -> Option<(&str, &str)> {
-    let (first_line, rest) = match normalized.find('\n') {
-        Some(idx) => (&normalized[..idx], &normalized[idx + 1..]),
-        None => return None,
-    };
+    let (first_line, rest) = normalized.split_once('\n')?;
     if first_line.trim_end_matches([' ', '\t']) != "---" {
         return None;
     }
