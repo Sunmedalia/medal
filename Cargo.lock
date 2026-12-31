@@ -1242,7 +1242,7 @@ dependencies = [
 
 [[package]]
 name = "medal-app"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "async-trait",
  "fd-lock",
@@ -1258,7 +1258,7 @@ dependencies = [
 
 [[package]]
 name = "medal-cli"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1292,7 +1292,7 @@ dependencies = [
 
 [[package]]
 name = "medal-core"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "async-trait",
  "fastrand",
@@ -1310,7 +1310,7 @@ dependencies = [
 
 [[package]]
 name = "medal-protocol"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "serde",
  "serde_json",
@@ -1320,7 +1320,7 @@ dependencies = [
 
 [[package]]
 name = "medal-provider"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1343,7 +1343,7 @@ dependencies = [
 
 [[package]]
 name = "medal-sandbox"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "async-trait",
  "ipnet",
@@ -1361,7 +1361,7 @@ dependencies = [
 
 [[package]]
 name = "medal-store"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1381,7 +1381,7 @@ dependencies = [
 
 [[package]]
 name = "medal-tools"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1403,7 +1403,7 @@ dependencies = [
 
 [[package]]
 name = "medal-tui"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "base64 0.22.1",
  "crossterm",

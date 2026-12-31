@@ -39,7 +39,7 @@
 
 ```text
 ╭────────────────────────────────────────────────────────╮
-│  ▀█▄ ▄█▀  medal v0.0.7                                 │
+│  ▀█▄ ▄█▀  medal v0.0.8                                 │
 │   ▀███▀                                                │
 │  ███❯███  model       claude-sonnet-5-6 high  /model   │
 │   ▀███▀   directory   /path/to/medal                   │
