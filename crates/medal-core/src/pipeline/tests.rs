@@ -450,6 +450,7 @@ async fn wait_for_approval_rechecks_policy_revision_before_emitting_prompt() {
             &spec,
             &json!({"tag": "fast"}),
             "confirm".to_owned(),
+            "always-ask".to_owned(),
             &mut rev_rx,
             &CancellationToken::new(),
         )

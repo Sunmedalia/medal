@@ -1,7 +1,7 @@
 //! 富终端 TUI 组合根桥接层：连接 [`medal_tui`] 纯状态机与 [`SessionController`] 运行时。
 
 mod actions;
-mod approver;
+pub(crate) mod approver;
 mod session_ops;
 mod slash;
 
@@ -194,6 +194,7 @@ pub(crate) struct BridgeCtx {
     history_path: std::path::PathBuf,
     pub(crate) bg_tx: mpsc::Sender<BackgroundResult>,
     pub(crate) probe_id: u64,
+    pub(crate) approver_lookup_id: u64,
     pub(crate) catalog_syncing: bool,
     pub(crate) sandbox_installing: bool,
     pub(crate) gateway_refresh_pending: bool,
@@ -313,6 +314,7 @@ pub async fn run_tui_session(
         history_path,
         bg_tx,
         probe_id: 0,
+        approver_lookup_id: 0,
         catalog_syncing: false,
         sandbox_installing: false,
         gateway_refresh_pending: false,

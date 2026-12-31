@@ -691,3 +691,145 @@ async fn selecting_pi_then_codex_preserves_worker_and_other_approval_profiles() 
     );
     ctrl.wired.handle.shutdown().await.unwrap();
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn seed_bypass_session_with_approvals(
+    sessions_dir: &std::path::Path,
+    workspace_root: &std::path::Path,
+    model: &str,
+    provider: &str,
+) -> medal_protocol::SessionId {
+    use medal_core::SessionStore;
+    use medal_protocol::{
+        ApprovalDecision, EntryPayload, PolicyMode, SessionEntry, SessionId, ToolCallId, TurnId,
+    };
+
+    let store = medal_store::JsonlSessionStore::new(sessions_dir);
+    let sid = SessionId::new();
+    let e1 = SessionEntry::new(
+        None,
+        1_000,
+        EntryPayload::SessionCreated {
+            model: model.to_owned(),
+            provider: Some(provider.to_owned()),
+            system_prompt: String::new(),
+            workspace_root: Some(workspace_root.display().to_string()),
+            policy_mode: Some(PolicyMode::Standard),
+            thinking: None,
+        },
+    );
+    let e2 = SessionEntry::new(
+        Some(e1.id),
+        2_000,
+        EntryPayload::PolicyModeChanged {
+            previous: PolicyMode::Standard,
+            current: PolicyMode::BypassApprovals,
+        },
+    );
+    let e3 = SessionEntry::new(
+        Some(e2.id),
+        3_000,
+        EntryPayload::ApprovalRecorded {
+            turn_id: TurnId::new(),
+            call_id: ToolCallId::new("c1").unwrap(),
+            tool_name: "shell_exec".into(),
+            decision: ApprovalDecision::ApproveOnce,
+            review: None,
+        },
+    );
+    let e4 = SessionEntry::new(
+        Some(e3.id),
+        4_000,
+        EntryPayload::ApprovalRecorded {
+            turn_id: TurnId::new(),
+            call_id: ToolCallId::new("c2").unwrap(),
+            tool_name: "write_file".into(),
+            decision: ApprovalDecision::Deny { reason: None },
+            review: None,
+        },
+    );
+    for entry in [&e1, &e2, &e3, &e4] {
+        store.append(&sid, entry).await.unwrap();
+    }
+    sid
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn approver_blocks_yolo_confirmation_reloads_from_disk_and_clamps_bypass_resume() {
+    use crate::config::load_toml_file;
+    use crate::reviewer::Reviewer;
+    use medal_protocol::PolicyMode;
+
+    let root = tempdir().unwrap();
+    let cfg_path = root.path().join("config.toml");
+    let sessions_dir = root.path().join("sessions");
+    std::fs::write(
+        &cfg_path,
+        "[approval]\ntimeout_secs = 20\n[approval.providers.ext]\ntype = 'command'\ncommand = '/usr/bin/false'\n",
+    )
+    .unwrap();
+    let args = [
+        "medal",
+        "--no-skills",
+        "--no-memory",
+        "--workspace",
+        root.path().to_str().unwrap(),
+        "--session-dir",
+        sessions_dir.to_str().unwrap(),
+    ];
+    let (mut ctrl, _state) =
+        build_fullscreen_test_session(&cfg_path, &args, load_toml_file(&cfg_path).unwrap()).await;
+
+    // 1. Activating an approver blocks YOLO before yolo_confirmed can be flipped.
+    ctrl.set_default_approver("ext", None).await.unwrap();
+    assert!(ctrl.validate_can_enable_yolo().is_err());
+    let mut sink = TuiCommandSink::new(None, "/yolo", false);
+    assert!(ctrl.enable_yolo_live(&mut sink).await.is_err());
+    assert!(!ctrl.yolo_confirmed);
+
+    // 2. Editing [approval] on disk and calling reload_from_disk refreshes active approval settings.
+    std::fs::write(
+        &cfg_path,
+        "[approval]\nprovider = 'ext'\ntimeout_secs = 45\n[approval.providers.ext]\ntype = 'command'\ncommand = '/usr/bin/false'\n[approval.providers.ext2]\ntype = 'command'\ncommand = '/usr/bin/true'\n",
+    )
+    .unwrap();
+    ctrl.reload_from_disk(None).await.unwrap();
+    assert_eq!(ctrl.cfg.approval.timeout_secs, 45);
+    assert!(ctrl.cfg.approval.providers.contains_key("ext2"));
+
+    // 3. Resuming a session that saved BypassApprovals clamps to Standard instead of failing set_reviewer.
+    let sid = seed_bypass_session_with_approvals(
+        &sessions_dir,
+        root.path(),
+        &ctrl.cfg.model_id,
+        &ctrl.cfg.catalog_entry.provider_id,
+    )
+    .await;
+    let mut resume_sink = TuiCommandSink::new(None, "/resume", false);
+    ctrl.switch_session(sid, None, &mut resume_sink)
+        .await
+        .unwrap();
+    assert_eq!(ctrl.policy_mode, PolicyMode::Standard);
+
+    // 4. /approvals emits a single CommandReport card rather than one per approval record.
+    let mut approvals_sink = TuiCommandSink::new(None, "/approvals", false);
+    ctrl.execute_slash("approvals", "", &mut approvals_sink)
+        .await
+        .unwrap();
+    let (tui_evts, _) = approvals_sink.drain();
+    let reports: Vec<&str> = tui_evts
+        .iter()
+        .filter_map(|e| match e {
+            TuiEvent::CommandReport { body, .. } => Some(body.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reports.len(), 1);
+    assert!(reports[0].contains("shell_exec") && reports[0].contains("write_file"));
+    assert!(matches!(
+        ctrl.cfg.approval.providers.get("ext"),
+        Some(Reviewer::Command { .. })
+    ));
+    ctrl.wired.shutdown().await;
+}

@@ -272,8 +272,17 @@ impl ToolPipeline {
                 ))),
             )),
             PolicyDecision::Ask { reason } => {
-                self.wait_for_approval(turn_id, call_id, spec, input, reason, &mut rev_rx, cancel)
-                    .await
+                self.wait_for_approval(
+                    turn_id,
+                    call_id,
+                    spec,
+                    input,
+                    reason,
+                    eval.matched_policy,
+                    &mut rev_rx,
+                    cancel,
+                )
+                .await
             }
         }
     }
@@ -286,26 +295,26 @@ impl ToolPipeline {
         spec: &ToolSpec,
         input: &Value,
         mut reason: String,
+        mut matched_policy: String,
         rev_rx: &mut watch::Receiver<u64>,
         cancel: &CancellationToken,
     ) -> Result<(Option<ApprovalRecord>, Option<ToolOutput>), CoreError> {
         // 注册并发送审批请求前再复核一次策略版本号，消除兄弟并行任务刚授予会话放行时的多余弹窗
         if let Some(early) = self
-            .recheck_policy_revision(spec, input, &mut reason, rev_rx)
+            .recheck_policy_revision(spec, input, &mut reason, &mut matched_policy, rev_rx)
             .await
         {
             return Ok(early);
         }
 
         let review = if self.approvals.router.is_some() {
-            let eval = self.evaluate_policy_snapshot(spec, input).await;
             self.delegate(
                 turn_id,
                 call_id,
                 spec,
                 input,
                 &reason,
-                &eval.matched_policy,
+                &matched_policy,
                 false,
                 rev_rx,
                 cancel,
@@ -623,6 +632,7 @@ impl ToolPipeline {
         spec: &ToolSpec,
         input: &Value,
         reason: &mut String,
+        matched_policy: &mut String,
         rev_rx: &mut watch::Receiver<u64>,
     ) -> Option<(Option<ApprovalRecord>, Option<ToolOutput>)> {
         while rev_rx.has_changed().unwrap_or(false) {
@@ -643,6 +653,7 @@ impl ToolPipeline {
                 }
                 PolicyDecision::Ask { reason: new_reason } => {
                     *reason = new_reason;
+                    *matched_policy = re_eval.matched_policy;
                 }
             }
         }

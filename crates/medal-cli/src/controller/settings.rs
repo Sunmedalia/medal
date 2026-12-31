@@ -186,6 +186,13 @@ impl SessionController {
                         raw_path.display()
                     ))
                 })?;
+                if crate::reviewer::exposes_active_reviewer(&self.cfg, &normalized) {
+                    return Err(CliError::Config(format!(
+                        "refusing to allow sandbox writes to '{}' while active approver '{}' resides under it (switch to /approver human first)",
+                        normalized.display(),
+                        self.cfg.approval.provider
+                    )));
+                }
                 if !next
                     .sandbox_prefs
                     .extra_writable_paths

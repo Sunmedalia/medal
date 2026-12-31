@@ -131,6 +131,19 @@ fn sensitive_input(value: &Value) -> bool {
     }
 }
 
+fn sanitize_review_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '\n' | '\r' | '\t') {
+            out.push(' ');
+        } else if !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        {
+            out.push(c);
+        }
+    }
+    out.trim().to_owned()
+}
+
 impl ApprovalRouter {
     pub(crate) async fn route(&self, req: &ApprovalRequest<'_>) -> ReviewAudit {
         let start = std::time::Instant::now();
@@ -163,27 +176,35 @@ impl ApprovalRouter {
             Ok(Ok((response, usage)))
                 if response.version == 1
                     && response.approval_id == req.approval_id
-                    && !response.reason.trim().is_empty()
                     && response.reason.len() <= 2048
                     && response.suggestion.as_ref().is_none_or(|s| s.len() <= 1024) =>
             {
-                audit.usage = usage;
-                let mut reason = response.reason;
-                let outcome = match response.decision {
-                    ReviewDecision::ApproveOnce => ReviewOutcome::ApproveOnce,
-                    ReviewDecision::Deny => {
-                        if let Some(s) = response.suggestion {
-                            reason.push_str(" · ");
-                            reason.push_str(&s);
+                let mut reason = sanitize_review_text(&response.reason);
+                if reason.is_empty() {
+                    (
+                        ReviewOutcome::Error,
+                        "invalid or unavailable reviewer".into(),
+                    )
+                } else {
+                    audit.usage = usage;
+                    let outcome = match response.decision {
+                        ReviewDecision::ApproveOnce => ReviewOutcome::ApproveOnce,
+                        ReviewDecision::Deny => {
+                            if let Some(s) = response
+                                .suggestion
+                                .as_deref()
+                                .map(sanitize_review_text)
+                                .filter(|s| !s.is_empty())
+                            {
+                                reason.push_str(" · ");
+                                reason.push_str(&s);
+                            }
+                            ReviewOutcome::Deny
                         }
-                        ReviewOutcome::Deny
-                    }
-                    ReviewDecision::Escalate => ReviewOutcome::Escalate,
-                };
-                reason.retain(|c| {
-                    !c.is_control() && !matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
-                });
-                (outcome, reason)
+                        ReviewDecision::Escalate => ReviewOutcome::Escalate,
+                    };
+                    (outcome, reason)
+                }
             }
             _ => (
                 ReviewOutcome::Error,
@@ -193,5 +214,99 @@ impl ApprovalRouter {
         audit.outcome = outcome;
         audit.reason = reason;
         audit
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct StaticProvider {
+        decision: ReviewDecision,
+        reason: String,
+        suggestion: Option<String>,
+    }
+
+    #[async_trait]
+    impl ApprovalProvider for StaticProvider {
+        fn name(&self) -> &'static str {
+            "static"
+        }
+
+        async fn review(
+            &self,
+            request: &ApprovalRequest<'_>,
+        ) -> Result<(ReviewResponse, TokenUsage), ReviewError> {
+            Ok((
+                ReviewResponse {
+                    version: 1,
+                    approval_id: request.approval_id,
+                    decision: self.decision,
+                    reason: self.reason.clone(),
+                    suggestion: self.suggestion.clone(),
+                },
+                TokenUsage {
+                    input_tokens: 5,
+                    ..Default::default()
+                },
+            ))
+        }
+    }
+
+    fn sample_request<'a>(call_id: &'a ToolCallId, input: &'a Value) -> ApprovalRequest<'a> {
+        ApprovalRequest {
+            version: 1,
+            approval_id: ApprovalId::new(),
+            session_id: SessionId::new(),
+            turn_id: TurnId::new(),
+            call_id,
+            kind: ApprovalKind::ToolCall,
+            recent_tools: &[],
+            user_intent: "run tests",
+            workspace_root: Path::new("/work"),
+            tool: ReviewTool {
+                name: "shell_exec",
+                input,
+                capability: CapabilityKind::ProcessExec,
+            },
+            policy: ReviewPolicy {
+                decision: "ask",
+                reason: "shell",
+                matched_policy: "default-policy",
+            },
+            sandbox: SandboxSnapshot::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn control_or_bidi_only_reason_fails_closed_and_multiline_normalizes() {
+        let call_id = ToolCallId::new("c1").unwrap();
+        let input = serde_json::json!({"command": "cargo test"});
+
+        let bad_router = ApprovalRouter {
+            provider: Arc::new(StaticProvider {
+                decision: ReviewDecision::ApproveOnce,
+                reason: "\u{0007}\u{202e}".into(),
+                suggestion: None,
+            }),
+            timeout: Duration::from_secs(1),
+            human_fallback: vec![],
+        };
+        let bad = bad_router.route(&sample_request(&call_id, &input)).await;
+        assert_eq!(bad.outcome, ReviewOutcome::Error);
+        assert_eq!(bad.usage.input_tokens, 0);
+
+        let deny_router = ApprovalRouter {
+            provider: Arc::new(StaticProvider {
+                decision: ReviewDecision::Deny,
+                reason: "line1\nline2".into(),
+                suggestion: Some("   \u{202e}  ".into()),
+            }),
+            timeout: Duration::from_secs(1),
+            human_fallback: vec![],
+        };
+        let denied = deny_router.route(&sample_request(&call_id, &input)).await;
+        assert_eq!(denied.outcome, ReviewOutcome::Deny);
+        assert_eq!(denied.reason, "line1 line2");
     }
 }

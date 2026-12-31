@@ -28,7 +28,7 @@ pub enum Fallback {
     Human,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Reviewer {
     Codex {
@@ -54,7 +54,7 @@ pub enum Reviewer {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ApprovalConfig {
     pub provider: String,
@@ -163,7 +163,49 @@ impl ApprovalConfig {
     }
 }
 
-fn trusted_path(cfg: &ResolvedConfig, path: &Path) -> Result<PathBuf, CliError> {
+fn push_root_variants(roots: &mut Vec<PathBuf>, path: PathBuf) {
+    if let Ok(canon) = path.canonicalize()
+        && !roots.contains(&canon)
+    {
+        roots.push(canon);
+    }
+    if !roots.contains(&path) {
+        roots.push(path);
+    }
+}
+
+pub(super) fn writable_roots(cfg: &ResolvedConfig) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    push_root_variants(&mut roots, cfg.workspace_root.clone());
+    for raw in &cfg.sandbox_prefs.extra_writable_paths {
+        if let Some(norm) = medal_sandbox::normalize_extra_writable_path(raw, &cfg.workspace_root) {
+            push_root_variants(&mut roots, norm);
+        } else if raw.is_absolute() {
+            push_root_variants(&mut roots, raw.clone());
+        }
+    }
+    if !cfg.read_only {
+        for tmp in [
+            PathBuf::from("/tmp"),
+            PathBuf::from("/private/tmp"),
+            std::env::temp_dir(),
+        ] {
+            push_root_variants(&mut roots, tmp);
+        }
+        if cfg.sandbox_prefs.include_dev_caches {
+            for cache in medal_sandbox::default_dev_cache_paths() {
+                push_root_variants(&mut roots, cache);
+            }
+        }
+    }
+    roots
+}
+
+pub(super) fn is_inside_any(path: &Path, roots: &[PathBuf]) -> bool {
+    roots.iter().any(|root| path.starts_with(root))
+}
+
+fn expand_reviewer_path(path: &Path) -> Result<PathBuf, CliError> {
     let expanded = if let Ok(relative) = path.strip_prefix("~") {
         PathBuf::from(
             std::env::var_os("HOME").ok_or_else(|| CliError::Config("HOME is unset".into()))?,
@@ -175,20 +217,87 @@ fn trusted_path(cfg: &ResolvedConfig, path: &Path) -> Result<PathBuf, CliError> 
     if !expanded.is_absolute() {
         return Err(CliError::Config("reviewer paths must be absolute".into()));
     }
+    Ok(expanded)
+}
+
+fn trusted_file(cfg: &ResolvedConfig, path: &Path) -> Result<PathBuf, CliError> {
+    let expanded = expand_reviewer_path(path)?;
+    let parent_real = expanded
+        .parent()
+        .ok_or_else(|| CliError::Config("reviewer path has no parent directory".into()))?
+        .canonicalize()?;
     let real = expanded.canonicalize()?;
-    if !real.is_file()
-        || real.starts_with(&cfg.workspace_root)
-        || cfg
-            .sandbox_prefs
-            .extra_writable_paths
-            .iter()
-            .any(|p| p.canonicalize().is_ok_and(|p| real.starts_with(p)))
-    {
+    let roots = writable_roots(cfg);
+    if !real.is_file() || is_inside_any(&real, &roots) || is_inside_any(&parent_real, &roots) {
         return Err(CliError::Config(
             "reviewer must be a trusted file outside writable workspace paths".into(),
         ));
     }
     Ok(real)
+}
+
+pub(super) fn trusted_executable(cfg: &ResolvedConfig, path: &Path) -> Result<PathBuf, CliError> {
+    let expanded = expand_reviewer_path(path)?;
+    let parent_real = expanded
+        .parent()
+        .ok_or_else(|| CliError::Config("reviewer path has no parent directory".into()))?
+        .canonicalize()?;
+    let file_name = expanded
+        .file_name()
+        .ok_or_else(|| CliError::Config("reviewer path has no file name".into()))?;
+    let preserved = parent_real.join(file_name);
+    let real = expanded.canonicalize()?;
+    let meta = std::fs::metadata(&real)?;
+    #[cfg(unix)]
+    let executable = {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && (meta.permissions().mode() & 0o111 != 0)
+    };
+    #[cfg(not(unix))]
+    let executable = meta.is_file();
+    let roots = writable_roots(cfg);
+    if !executable
+        || is_inside_any(&real, &roots)
+        || is_inside_any(&parent_real, &roots)
+        || is_inside_any(&preserved, &roots)
+    {
+        return Err(CliError::Config(
+            "reviewer must be a trusted executable outside writable workspace paths".into(),
+        ));
+    }
+    Ok(preserved)
+}
+
+pub(crate) fn exposes_active_reviewer(cfg: &ResolvedConfig, writable_dir: &Path) -> bool {
+    if cfg.approval.provider == "human" {
+        return false;
+    }
+    let Some(reviewer) = cfg.approval.providers.get(&cfg.approval.provider) else {
+        return false;
+    };
+    let mut dir_roots = Vec::new();
+    push_root_variants(&mut dir_roots, writable_dir.to_path_buf());
+    let candidate = match reviewer {
+        Reviewer::Command { command, .. } => trusted_executable(cfg, command).ok(),
+        Reviewer::Codex { command, .. } => codex::executable(cfg, command.as_deref()).ok(),
+        Reviewer::Pi { command, .. } => pi::executable(cfg, command.as_deref()).ok(),
+        Reviewer::Agent {
+            instructions_file: Some(path),
+            ..
+        } => trusted_file(cfg, path).ok(),
+        Reviewer::Agent {
+            instructions_file: None,
+            ..
+        } => None,
+    };
+    let Some(path) = candidate else {
+        return false;
+    };
+    let mut paths = vec![path.clone()];
+    if let Ok(canon) = path.canonicalize() {
+        paths.push(canon);
+    }
+    paths.iter().any(|p| is_inside_any(p, &dir_roots))
 }
 
 fn agent(
@@ -199,8 +308,13 @@ fn agent(
     model: &str,
     instructions_file: Option<&Path>,
 ) -> Result<AgentReviewer, CliError> {
+    if !external::valid_id(provider) || !external::valid_id(model) {
+        return Err(CliError::Config(
+            "invalid Medal reviewer model or provider".into(),
+        ));
+    }
     let instructions = instructions_file
-        .map(|p| trusted_path(cfg, p).and_then(|path| Ok(std::fs::read_to_string(path)?)))
+        .map(|p| trusted_file(cfg, p).and_then(|path| Ok(std::fs::read_to_string(path)?)))
         .transpose()?
         .unwrap_or_default();
     // Resolve the reviewer independently, without the worker's project endpoint or headers.
@@ -214,8 +328,16 @@ fn agent(
     trusted.sandbox = None;
     let (auth, _) =
         crate::auth::load_auth_store_lenient(&crate::auth::default_auth_path(&cfg.medal_home));
-    let mut cli = Cli::try_parse_from(["medal", "--provider", provider, "--model", model])
-        .map_err(|e| CliError::Config(e.to_string()))?;
+    let mut cli = Cli::try_parse_from([
+        "medal",
+        "--no-memory",
+        "--no-skills",
+        "--provider",
+        provider,
+        "--model",
+        model,
+    ])
+    .map_err(|e| CliError::Config(e.to_string()))?;
     cli.workspace.clone_from(&cfg.workspace_root);
     let target =
         config::resolve_config_with_auth(&cli, Some(trusted), None, catalog, false, &auth, |k| {
@@ -259,7 +381,7 @@ pub(crate) fn build(
             pass_env,
         } => Arc::new(CommandReviewer {
             name: name.to_owned(),
-            executable: trusted_path(cfg, command)?,
+            executable: trusted_executable(cfg, command)?,
             args: args.clone(),
             pass_env: pass_env.clone(),
             search_path: None,
@@ -335,5 +457,63 @@ model="fixture"
             resolve(&cli, &cfg, &empty, mode, true).unwrap().provider,
             "human"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trusted_executable_enforces_exec_bits_writable_roots_and_preserves_shims() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let root = tempfile::tempdir().unwrap();
+        let ws = root.path().join("ws");
+        let extra = root.path().join("extra");
+        let safe_bin = root.path().join("safe-bin");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&extra).unwrap();
+        std::fs::create_dir_all(&safe_bin).unwrap();
+
+        let non_exec = safe_bin.join("not-exec");
+        std::fs::write(&non_exec, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let target = safe_bin.join("real-shim");
+        std::fs::write(&target, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let shim = safe_bin.join("codex");
+        symlink(&target, &shim).unwrap();
+
+        let extra_exec = extra.join("hook");
+        std::fs::write(&extra_exec, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&extra_exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cli = Cli::parse_from(["medal", "--workspace", ws.to_str().unwrap()]);
+        let mut cfg =
+            config::resolve_config(&cli, None, None, &ModelCatalog::builtin(), false, |_| None)
+                .unwrap();
+
+        // In writable mode, anything under temp_dir (/tmp) is writable and rejected.
+        assert!(trusted_executable(&cfg, &shim).is_err());
+
+        // Under read-only mode, temp_dir is not writable; verify exec bit, normalized extra_writable_paths, and shim argv0 preservation.
+        cfg.read_only = true;
+        cfg.sandbox_prefs.extra_writable_paths.push(extra.clone());
+        assert!(trusted_executable(&cfg, &non_exec).is_err());
+        assert!(trusted_executable(&cfg, &extra_exec).is_err());
+
+        let resolved = trusted_executable(&cfg, &shim).unwrap();
+        assert_eq!(resolved.file_name().and_then(|s| s.to_str()), Some("codex"));
+        assert!(!external::valid_id("bad\u{202e}id"));
+
+        cfg.approval.provider = "shim".into();
+        cfg.approval.providers.insert(
+            "shim".into(),
+            Reviewer::Command {
+                command: shim,
+                args: vec![],
+                pass_env: vec![],
+            },
+        );
+        assert!(exposes_active_reviewer(&cfg, &safe_bin));
+        assert!(!exposes_active_reviewer(&cfg, &extra));
     }
 }

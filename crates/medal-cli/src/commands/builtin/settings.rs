@@ -754,6 +754,7 @@ pub(super) async fn show_approvals<S: CommandSink>(
     let entries = ctx.handle.active_branch().await?;
     let mut count = 0;
     let mut usage = medal_protocol::TokenUsage::default();
+    let mut out = String::new();
     for entry in entries.iter().rev() {
         if let medal_protocol::EntryPayload::ApprovalRecorded {
             tool_name,
@@ -774,13 +775,18 @@ pub(super) async fn show_approvals<S: CommandSink>(
             } else {
                 "approved"
             };
-            ctx.renderer
-                .write_plain(&format!("{tool_name} · {result} · {source}"))?;
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            let _ = write!(out, "{tool_name} · {result} · {source}");
             count += 1;
             if count == 50 {
                 break;
             }
         }
+    }
+    if !out.is_empty() {
+        ctx.renderer.write_plain(&out)?;
     }
     ctx.renderer.write_notice(&format!(
         "{count} recent approvals · reviewer tokens: {} in, {} out",

@@ -571,7 +571,10 @@ impl<W: Write> TerminalRenderer<W> {
             }
             AgentEvent::ApprovalReviewed {
                 tool_name, review, ..
-            } => format!("[{tool_name} · {review}]"),
+            } => format!(
+                "[{}]",
+                sanitize_terminal_text(&format!("{tool_name} · {review}"))
+            ),
             AgentEvent::SessionApprovalsCleared { cleared_count } => {
                 format!("[cleared {cleared_count} session tool approval(s)]")
             }

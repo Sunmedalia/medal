@@ -69,6 +69,12 @@ pub(crate) enum BackgroundResult {
         transcript_generation: u64,
         result: Result<String, String>,
     },
+    /// 后台外部审批器（Codex / Pi）模型目录查询完成。
+    ApproverModelsLoaded {
+        request_id: u64,
+        source: String,
+        result: Result<Vec<(String, String)>, String>,
+    },
 }
 
 pub(crate) async fn refresh_catalog_ui(ctx: &mut BridgeCtx) {
@@ -191,6 +197,13 @@ pub(crate) async fn handle_background_result(res: BackgroundResult, ctx: &mut Br
                 },
                 width,
             );
+        }
+        BackgroundResult::ApproverModelsLoaded {
+            request_id,
+            source,
+            result,
+        } => {
+            crate::tui_bridge::approver::finish_models_lookup(ctx, request_id, &source, result);
         }
     }
 }

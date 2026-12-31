@@ -485,7 +485,7 @@ impl SessionController {
         self.mode_before_yolo = state.1;
     }
 
-    /// 校验当前会话是否允许开启真 YOLO 模式（`--sandbox read-only` 或 CLI 锁定沙箱开启时拒绝）。
+    /// 校验当前会话是否允许开启真 YOLO 模式（`--sandbox read-only`、CLI 锁定沙箱或启用委托审批时拒绝）。
     pub fn validate_can_enable_yolo(&self) -> Result<(), CliError> {
         if self.cfg.read_only {
             return Err(CliError::Config(
@@ -496,6 +496,11 @@ impl SessionController {
             return Err(CliError::Config(
                 "cannot enable YOLO mode because OS sandbox is locked by CLI (--sandbox / --full-auto)"
                     .to_owned(),
+            ));
+        }
+        if self.cfg.approval.provider != "human" {
+            return Err(CliError::Config(
+                "switch to /approver human before enabling YOLO mode".to_owned(),
             ));
         }
         Ok(())

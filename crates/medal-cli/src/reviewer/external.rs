@@ -1,5 +1,5 @@
 //! Resolve local reviewer CLIs outside writable paths, with a minimal environment.
-use super::{CliError, ResolvedConfig, trusted_path};
+use super::{CliError, ResolvedConfig, is_inside_any, trusted_executable, writable_roots};
 use medal_app::approval::CommandReviewer;
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::io::AsyncReadExt;
@@ -10,25 +10,19 @@ pub(super) fn command(
     binary: &str,
     config_env: &str,
 ) -> Result<CommandReviewer, CliError> {
+    let roots = writable_roots(cfg);
     let paths = std::env::var_os("PATH").unwrap_or_default();
     let dirs = std::env::split_paths(&paths)
         .filter(|path| path.is_absolute())
         .filter_map(|path| path.canonicalize().ok())
-        .filter(|path| {
-            !path.starts_with(&cfg.workspace_root)
-                && !cfg
-                    .sandbox_prefs
-                    .extra_writable_paths
-                    .iter()
-                    .any(|p| p.canonicalize().is_ok_and(|p| path.starts_with(p)))
-        })
+        .filter(|path| !is_inside_any(path, &roots))
         .collect::<Vec<_>>();
     let executable = if let Some(path) = command {
-        trusted_path(cfg, path)?
+        trusted_executable(cfg, path)?
     } else {
         dirs.iter()
             .map(|dir| dir.join(binary))
-            .find_map(|p| trusted_path(cfg, &p).ok())
+            .find_map(|p| trusted_executable(cfg, &p).ok())
             .ok_or_else(|| CliError::Config(format!(
                 "{binary} not found outside the workspace. Install {binary} or set the absolute command in your approval profile."
             )))?
@@ -47,7 +41,11 @@ pub(super) fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && !id.starts_with('-')
         && id.len() <= 256
-        && !id.chars().any(|c| c.is_control() || c.is_whitespace())
+        && !id.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
 }
 
 pub(super) async fn catalog(hook: &CommandReviewer, args: &[&str]) -> Result<Vec<u8>, CliError> {

@@ -80,21 +80,15 @@ fn cli_path<'a>(ctrl: &'a SessionController, source: &str) -> Option<&'a std::pa
     }
 }
 
-async fn model_choices(ctrl: &SessionController, source: &str) -> Result<TuiEvent, CliError> {
-    let (title, models) = match source {
-        CODEX => (
-            "Codex",
-            codex::models(&ctrl.cfg, cli_path(ctrl, CODEX)).await?,
-        ),
-        PI => ("Pi", pi::models(&ctrl.cfg, cli_path(ctrl, PI)).await?),
-        MEDAL => (
-            "Medal",
-            tui_ops::collect_model_options_with_auth(ctrl)
-                .into_iter()
-                .filter(|m| m.auth_ready)
-                .map(|m| (m.provider_id, m.model_id))
-                .collect(),
-        ),
+fn build_model_choices_event(
+    ctrl: &SessionController,
+    source: &str,
+    models: Vec<(String, String)>,
+) -> Result<TuiEvent, CliError> {
+    let title = match source {
+        CODEX => "Codex",
+        PI => "Pi",
+        MEDAL => "Medal",
         _ => return Err(CliError::Config("unknown approval source".into())),
     };
     if models.is_empty() {
@@ -139,6 +133,67 @@ async fn model_choices(ctrl: &SessionController, source: &str) -> Result<TuiEven
         title: format!("{title} · Approval model"),
         items,
     })
+}
+
+fn spawn_external_models_lookup(ctx: &mut BridgeCtx, source: &str) -> Result<(), CliError> {
+    let label = match source {
+        CODEX => "Codex",
+        PI => "Pi",
+        _ => return Err(CliError::Config("unknown approval source".into())),
+    };
+    let width = current_terminal_width(&ctx.terminal);
+    ctx.approver_lookup_id = ctx.approver_lookup_id.wrapping_add(1);
+    let request_id = ctx.approver_lookup_id;
+    let cfg = ctx.ctrl.cfg.clone();
+    let command = cli_path(&ctx.ctrl, source).map(std::path::Path::to_path_buf);
+    let source_owned = source.to_owned();
+    let tx = ctx.bg_tx.clone();
+    ctx.state.apply_tui_event(
+        TuiEvent::BackgroundActivity(Some(format!("Loading {label} models..."))),
+        width,
+    );
+    tokio::spawn(async move {
+        let res = match source_owned.as_str() {
+            CODEX => codex::models(&cfg, command.as_deref()).await,
+            PI => pi::models(&cfg, command.as_deref()).await,
+            _ => Err(CliError::Config("unknown approval source".into())),
+        }
+        .map_err(|e| e.to_string());
+        let _ = tx
+            .send(tui_ops::BackgroundResult::ApproverModelsLoaded {
+                request_id,
+                source: source_owned,
+                result: res,
+            })
+            .await;
+    });
+    Ok(())
+}
+
+pub(crate) fn finish_models_lookup(
+    ctx: &mut BridgeCtx,
+    request_id: u64,
+    source: &str,
+    result: Result<Vec<(String, String)>, String>,
+) {
+    if request_id != ctx.approver_lookup_id {
+        return;
+    }
+    let width = current_terminal_width(&ctx.terminal);
+    ctx.state
+        .apply_tui_event(TuiEvent::BackgroundActivity(None), width);
+    match result {
+        Ok(models) => {
+            if ctx.state.is_busy() || ctx.state.compacting || ctx.state.overlay.is_some() {
+                return;
+            }
+            match build_model_choices_event(&ctx.ctrl, source, models) {
+                Ok(event) => ctx.state.apply_tui_event(event, width),
+                Err(err) => emit_slash_notice(ctx, err.to_string(), true),
+            }
+        }
+        Err(err) => emit_slash_notice(ctx, err, true),
+    }
 }
 
 fn profile(
@@ -188,11 +243,21 @@ async fn select(ctx: &mut BridgeCtx, args: &str) -> Result<(), CliError> {
                 .apply_tui_event(TuiEvent::OpenQuickSelect(choices(&ctx.ctrl)), width);
             return Ok(());
         }
-        [":pick", source] => {
-            let event = model_choices(&ctx.ctrl, source).await?;
+        [":pick", MEDAL] => {
+            let models = tui_ops::collect_model_options_with_auth(&ctx.ctrl)
+                .into_iter()
+                .filter(|m| m.auth_ready)
+                .map(|m| (m.provider_id, m.model_id))
+                .collect();
+            let event = build_model_choices_event(&ctx.ctrl, MEDAL, models)?;
             ctx.state.apply_tui_event(event, width);
             return Ok(());
         }
+        [":pick", source @ (CODEX | PI)] => {
+            spawn_external_models_lookup(ctx, source)?;
+            return Ok(());
+        }
+        [":pick", _] => return Err(CliError::Config("unknown approval source".into())),
         [":set", source, provider, model] => {
             (*source, Some(profile(&ctx.ctrl, source, provider, model)?))
         }

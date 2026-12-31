@@ -10,6 +10,26 @@ use std::{path::PathBuf, process::Stdio, sync::Arc};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const LIMIT: usize = 8192;
+const STDERR_LOG_LIMIT: usize = 1024;
+
+async fn drain_bounded<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    max_keep: usize,
+) -> std::io::Result<Vec<u8>> {
+    let mut kept = Vec::new();
+    let mut buf = [0_u8; 1024];
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        if kept.len() < max_keep {
+            let take = (max_keep - kept.len()).min(n);
+            kept.extend_from_slice(&buf[..take]);
+        }
+    }
+    Ok(kept)
+}
 
 #[derive(Debug)]
 pub struct CommandReviewer {
@@ -55,16 +75,24 @@ impl ApprovalProvider for CommandReviewer {
         &self,
         request: &ApprovalRequest<'_>,
     ) -> Result<(ReviewResponse, TokenUsage), ReviewError> {
-        let mut data = serde_json::to_vec(request).map_err(|_| ReviewError)?;
+        let mut data = serde_json::to_vec(request).map_err(|err| {
+            tracing::debug!(reviewer = %self.name, %err, "failed to serialize approval request");
+            ReviewError
+        })?;
         data.push(b'\n');
         let mut command = self.process()?;
-        let mut child = command.spawn().map_err(|_| ReviewError)?;
+        command.stderr(Stdio::piped());
+        let mut child = command.spawn().map_err(|err| {
+            tracing::debug!(reviewer = %self.name, %err, "failed to spawn command reviewer");
+            ReviewError
+        })?;
         let mut stdin = child.stdin.take().ok_or(ReviewError)?;
         let mut stdout = child
             .stdout
             .take()
             .ok_or(ReviewError)?
             .take(LIMIT as u64 + 1);
+        let stderr = child.stderr.take().ok_or(ReviewError)?;
         let mut reply = Vec::new();
         let write = async move {
             stdin.write_all(&data).await?;
@@ -77,15 +105,32 @@ impl ApprovalProvider for CommandReviewer {
             }
             Ok(())
         };
-        let ((), (), status) =
-            tokio::try_join!(write, read, child.wait()).map_err(|_| ReviewError)?;
+        let read_err = drain_bounded(stderr, STDERR_LOG_LIMIT);
+        let ((), (), stderr_bytes, status) = tokio::try_join!(write, read, read_err, child.wait())
+            .map_err(|err| {
+                tracing::debug!(reviewer = %self.name, %err, "command reviewer I/O failed");
+                ReviewError
+            })?;
         if !status.success() {
+            let stderr_preview = String::from_utf8_lossy(&stderr_bytes);
+            tracing::debug!(
+                reviewer = %self.name,
+                status = ?status.code(),
+                stderr = %stderr_preview.trim(),
+                "command reviewer exited unsuccessfully"
+            );
             return Err(ReviewError);
         }
-        Ok((
-            serde_json::from_slice(&reply).map_err(|_| ReviewError)?,
-            TokenUsage::default(),
-        ))
+        let parsed = serde_json::from_slice(&reply).map_err(|err| {
+            tracing::debug!(
+                reviewer = %self.name,
+                %err,
+                bytes = reply.len(),
+                "command reviewer returned invalid JSON"
+            );
+            ReviewError
+        })?;
+        Ok((parsed, TokenUsage::default()))
     }
 }
 
@@ -116,7 +161,10 @@ impl ApprovalProvider for AgentReviewer {
         &self,
         request: &ApprovalRequest<'_>,
     ) -> Result<(ReviewResponse, TokenUsage), ReviewError> {
-        let data = serde_json::to_string(request).map_err(|_| ReviewError)?;
+        let data = serde_json::to_string(request).map_err(|err| {
+            tracing::debug!(reviewer = %self.name, %err, "failed to serialize approval request");
+            ReviewError
+        })?;
         let req = ModelRequest {
             model: self.model.clone(),
             system_prompt: format!("{REVIEW_SYSTEM_PROMPT}\n{}", self.instructions),
@@ -129,11 +177,17 @@ impl ApprovalProvider for AgentReviewer {
             cache_ttl: CacheTtl::Standard,
             cache_key: None,
         };
-        let mut stream = self.provider.stream(req).await.map_err(|_| ReviewError)?;
+        let mut stream = self.provider.stream(req).await.map_err(|err| {
+            tracing::debug!(reviewer = %self.name, %err, "agent reviewer stream failed to start");
+            ReviewError
+        })?;
         let mut usage = TokenUsage::default();
         let mut raw = String::new();
         while let Some(event) = stream.next().await {
-            match event.map_err(|_| ReviewError)? {
+            match event.map_err(|err| {
+                tracing::debug!(reviewer = %self.name, %err, "agent reviewer stream error");
+                ReviewError
+            })? {
                 ModelStreamEvent::TextDelta(delta) if raw.len() + delta.len() <= LIMIT => {
                     raw.push_str(&delta);
                 }
@@ -143,10 +197,29 @@ impl ApprovalProvider for AgentReviewer {
                 | ModelStreamEvent::RedactedThinking => (),
                 ModelStreamEvent::Done {
                     stop_reason: StopReason::EndTurn,
-                } => return Ok((serde_json::from_str(&raw).map_err(|_| ReviewError)?, usage)),
-                _ => return Err(ReviewError),
+                } => {
+                    let parsed = serde_json::from_str(&raw).map_err(|err| {
+                        tracing::debug!(
+                            reviewer = %self.name,
+                            %err,
+                            bytes = raw.len(),
+                            "agent reviewer returned invalid JSON"
+                        );
+                        ReviewError
+                    })?;
+                    return Ok((parsed, usage));
+                }
+                other => {
+                    tracing::debug!(
+                        reviewer = %self.name,
+                        event = ?other,
+                        "agent reviewer terminated with unexpected stream event"
+                    );
+                    return Err(ReviewError);
+                }
             }
         }
+        tracing::debug!(reviewer = %self.name, "agent reviewer stream ended before Done");
         Err(ReviewError)
     }
 }
