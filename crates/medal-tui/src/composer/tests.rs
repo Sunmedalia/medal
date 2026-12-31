@@ -1,4 +1,5 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use medal_protocol::PolicyMode;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
@@ -161,47 +162,37 @@ fn renders_composer_with_ime_cursor_and_shell_styling() {
         ComposerRenderCtx {
             busy: false,
             provider_ready: true,
+            policy_mode: PolicyMode::Standard,
             inline_hint: None,
             copy_notice: None,
+            scroll_below: None,
         },
     );
-    assert_eq!(cursor, Some((15, 1)));
-    assert_eq!(buf.cell((0, 0)).unwrap().symbol(), "╭");
-    assert_eq!(buf.cell((49, 0)).unwrap().symbol(), "╮");
-    assert_eq!(buf.cell((0, 1)).unwrap().symbol(), "│");
-    assert_eq!(buf.cell((49, 1)).unwrap().symbol(), "│");
-    assert_eq!(buf.cell((0, 2)).unwrap().symbol(), "╰");
-    assert_eq!(buf.cell((49, 2)).unwrap().symbol(), "╯");
-    assert_eq!(
-        buf.cell((0, 0)).unwrap().style().fg,
-        theme.composer_border.fg
-    );
-    assert!(
-        buf.cell((0, 0))
-            .unwrap()
-            .style()
-            .add_modifier
-            .contains(ratatui::style::Modifier::DIM)
-    );
-    assert_eq!(
-        buf.cell((49, 1)).unwrap().style().fg,
-        theme.composer_border.fg
-    );
-    assert_eq!(
-        buf.cell((0, 2)).unwrap().style().fg,
-        theme.composer_border.fg
-    );
+    // Borderless sides: 2-col prompt ("! ") + 11 chars ("!git status") => x = 13
+    assert_eq!(cursor, Some((13, 1)));
+    assert_eq!(buf.cell((0, 0)).unwrap().symbol(), "─");
+    assert_eq!(buf.cell((49, 0)).unwrap().symbol(), "─");
+    assert_eq!(buf.cell((0, 1)).unwrap().symbol(), "!");
+    assert_eq!(buf.cell((49, 1)).unwrap().symbol(), " ");
+    assert_eq!(buf.cell((0, 2)).unwrap().symbol(), "─");
+    assert_eq!(buf.cell((49, 2)).unwrap().symbol(), "─");
+    assert_eq!(buf.cell((0, 0)).unwrap().style().fg, theme.shell_accent.fg);
+    assert_eq!(buf.cell((0, 2)).unwrap().style().fg, theme.shell_accent.fg);
+    let top_row: String = (0..50)
+        .map(|x| buf.cell((x, 0)).unwrap().symbol())
+        .collect();
+    assert!(top_row.contains("Local shell"), "{top_row}");
 }
 
 #[test]
-fn renders_subtle_border_for_multiline_and_reverse_search() {
+fn renders_subtle_hairline_for_multiline_plan_scroll_and_reverse_search() {
     for color in [true, false] {
         let theme = ThemePalette::adaptive(color);
         let mut comp = ComposerState::new();
         comp.set_text("line1\nline2");
-        let h = comp.desired_height(30, 6);
+        let h = comp.desired_height(36, 6);
         assert_eq!(h, 4);
-        let area = Rect::new(0, 0, 30, h);
+        let area = Rect::new(0, 0, 36, h);
         let mut buf = Buffer::empty(area);
         let cursor = comp.render(
             area,
@@ -210,28 +201,31 @@ fn renders_subtle_border_for_multiline_and_reverse_search() {
             ComposerRenderCtx {
                 busy: false,
                 provider_ready: true,
+                policy_mode: PolicyMode::Plan,
                 inline_hint: None,
                 copy_notice: None,
+                scroll_below: Some(12),
             },
         );
         assert!(cursor.is_some());
-        assert_eq!(buf.cell((0, 0)).unwrap().symbol(), "╭");
-        assert_eq!(buf.cell((29, 0)).unwrap().symbol(), "╮");
-        assert_eq!(buf.cell((0, h - 1)).unwrap().symbol(), "╰");
-        assert_eq!(buf.cell((29, h - 1)).unwrap().symbol(), "╯");
+        assert_eq!(buf.cell((0, 0)).unwrap().symbol(), "─");
+        assert_eq!(buf.cell((35, 0)).unwrap().symbol(), "─");
+        assert_eq!(buf.cell((0, h - 1)).unwrap().symbol(), "─");
+        assert_eq!(buf.cell((35, h - 1)).unwrap().symbol(), "─");
         for y in 1..h - 1 {
-            assert_eq!(buf.cell((0, y)).unwrap().symbol(), "│");
-            assert_eq!(buf.cell((29, y)).unwrap().symbol(), "│");
+            assert_ne!(buf.cell((0, y)).unwrap().symbol(), "│");
+            assert_ne!(buf.cell((35, y)).unwrap().symbol(), "│");
         }
-        let top_row: String = (0..30)
+        let top_row: String = (0..36)
             .map(|x| buf.cell((x, 0)).unwrap().symbol())
             .collect();
-        assert!(top_row.contains("2 lines"), "{top_row}");
+        assert!(top_row.contains("Plan mode"), "{top_row}");
+        assert!(top_row.contains("↓ 12 lines"), "{top_row}");
 
         comp.set_history(vec!["git status".to_owned()]);
         comp.start_reverse_search();
-        let sh = comp.desired_height(30, 6);
-        let s_area = Rect::new(0, 0, 30, sh);
+        let sh = comp.desired_height(36, 6);
+        let s_area = Rect::new(0, 0, 36, sh);
         let mut s_buf = Buffer::empty(s_area);
         let s_cursor = comp.render(
             s_area,
@@ -240,20 +234,24 @@ fn renders_subtle_border_for_multiline_and_reverse_search() {
             ComposerRenderCtx {
                 busy: false,
                 provider_ready: true,
+                policy_mode: PolicyMode::Standard,
                 inline_hint: None,
                 copy_notice: None,
+                scroll_below: None,
             },
         );
         assert!(s_cursor.is_some());
-        assert_eq!(s_buf.cell((0, sh - 2)).unwrap().symbol(), "│");
-        assert_eq!(s_buf.cell((29, sh - 2)).unwrap().symbol(), "│");
-        assert_eq!(s_buf.cell((0, sh - 1)).unwrap().symbol(), "╰");
-        assert_eq!(s_buf.cell((29, sh - 1)).unwrap().symbol(), "╯");
+        assert_eq!(s_buf.cell((0, sh - 1)).unwrap().symbol(), "─");
+        assert_eq!(s_buf.cell((35, sh - 1)).unwrap().symbol(), "─");
+        let search_row: String = (0..36)
+            .map(|x| s_buf.cell((x, sh - 2)).unwrap().symbol())
+            .collect();
+        assert!(search_row.contains("reverse-i-search"), "{search_row}");
     }
 }
 
 #[test]
-fn preserves_right_border_with_tabs_and_pasted_backslashes() {
+fn preserves_clean_hairline_with_tabs_and_pasted_backslashes() {
     let theme = ThemePalette::adaptive(false);
     let mut comp = ComposerState::new();
     comp.set_text("a\tbcdefghijklmnop");
@@ -267,21 +265,19 @@ fn preserves_right_border_with_tabs_and_pasted_backslashes() {
         ComposerRenderCtx {
             busy: false,
             provider_ready: true,
+            policy_mode: PolicyMode::Standard,
             inline_hint: None,
             copy_notice: None,
+            scroll_below: None,
         },
     );
     assert!(cursor.is_some());
-    assert_eq!(buf.cell((0, 0)).unwrap().symbol(), "╭");
-    assert_eq!(buf.cell((19, 0)).unwrap().symbol(), "╮");
-    assert_eq!(buf.cell((0, h - 1)).unwrap().symbol(), "╰");
-    assert_eq!(buf.cell((19, h - 1)).unwrap().symbol(), "╯");
+    assert_eq!(buf.cell((0, 0)).unwrap().symbol(), "─");
+    assert_eq!(buf.cell((19, 0)).unwrap().symbol(), "─");
+    assert_eq!(buf.cell((0, h - 1)).unwrap().symbol(), "─");
+    assert_eq!(buf.cell((19, h - 1)).unwrap().symbol(), "─");
     for y in 1..h.saturating_sub(1) {
-        assert_eq!(
-            buf.cell((19, y)).unwrap().symbol(),
-            "│",
-            "right border missing on row {y}"
-        );
+        assert_ne!(buf.cell((19, y)).unwrap().symbol(), "│");
     }
 
     // 粘贴代码中的行尾反斜杠必须原样保留
@@ -357,8 +353,10 @@ fn narrow_terminal_inner_width_is_consistent_across_height_and_render() {
             ComposerRenderCtx {
                 busy: false,
                 provider_ready: true,
+                policy_mode: PolicyMode::Standard,
                 inline_hint: None,
                 copy_notice: None,
+                scroll_below: None,
             },
         );
         assert!(cursor.is_some());
@@ -386,8 +384,10 @@ fn borderless_compact_fallback_and_narrow_copy_notice_work() {
         ComposerRenderCtx {
             busy: false,
             provider_ready: true,
+            policy_mode: PolicyMode::Standard,
             inline_hint: None,
             copy_notice: None,
+            scroll_below: None,
         },
     );
     assert_eq!(cur1, Some((7, 0)));
@@ -402,12 +402,45 @@ fn borderless_compact_fallback_and_narrow_copy_notice_work() {
         ComposerRenderCtx {
             busy: false,
             provider_ready: true,
+            policy_mode: PolicyMode::Standard,
             inline_hint: None,
             copy_notice: Some("Copied 123456 chars"),
+            scroll_below: None,
         },
     );
     let top_row: String = (0..14)
         .map(|x| buf2.cell((x, 0)).unwrap().symbol())
         .collect();
     assert!(top_row.contains("✓"), "{top_row:?}");
+
+    // Oversized reverse-i-search query clamps hardware cursor strictly inside area width
+    comp.set_history(vec!["echo very long command".to_owned()]);
+    comp.start_reverse_search();
+    for ch in "very_long_search_query_exceeding_width".chars() {
+        comp.handle_reverse_search_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    let area3 = Rect::new(0, 0, 20, 4);
+    let mut buf3 = Buffer::empty(area3);
+    let cur3 = comp.render(
+        area3,
+        &mut buf3,
+        &theme,
+        ComposerRenderCtx {
+            busy: false,
+            provider_ready: true,
+            policy_mode: PolicyMode::Standard,
+            inline_hint: None,
+            copy_notice: None,
+            scroll_below: None,
+        },
+    );
+    let (cx, cy) = cur3.expect("reverse search cursor");
+    assert!(
+        cx < area3.x + area3.width,
+        "cursor x={cx} overflowed {area3:?}"
+    );
+    assert!(
+        cy < area3.y + area3.height,
+        "cursor y={cy} overflowed {area3:?}"
+    );
 }

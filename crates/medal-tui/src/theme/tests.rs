@@ -62,3 +62,30 @@ fn parse_color_spec_rejects_multibyte_six_byte_hex_without_panicking() {
         Some(Color::Rgb(0xff, 0x88, 0x00))
     );
 }
+
+#[test]
+fn resolve_auto_selects_truecolor_and_ansi_variants_cleanly() {
+    let dark_tc = ThemePalette::resolve_auto(false, true);
+    let light_tc = ThemePalette::resolve_auto(true, true);
+    let dark_ansi = ThemePalette::resolve_auto(false, false);
+    let light_ansi = ThemePalette::resolve_auto(true, false);
+
+    assert_eq!(dark_tc.preset, ThemePreset::Auto);
+    assert!(dark_tc.truecolor);
+    assert!(!dark_tc.is_light);
+    assert!(dark_tc.selection.bg.is_some());
+
+    assert_eq!(light_tc.preset, ThemePreset::Auto);
+    assert!(light_tc.truecolor);
+    assert!(light_tc.is_light);
+    assert!(light_tc.selection.bg.is_some());
+
+    assert!(!dark_ansi.truecolor);
+    assert!(!dark_ansi.is_light);
+    assert!(!light_ansi.truecolor);
+    assert!(light_ansi.is_light);
+
+    assert_ne!(dark_tc.cache_key(), light_tc.cache_key());
+    assert_ne!(dark_tc.cache_key(), dark_ansi.cache_key());
+    assert_ne!(light_tc.cache_key(), light_ansi.cache_key());
+}

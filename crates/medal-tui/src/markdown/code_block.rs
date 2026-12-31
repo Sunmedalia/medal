@@ -156,7 +156,14 @@ pub(super) fn render_code_fence_header(
     max_width: u16,
     theme: &ThemePalette,
 ) -> Line<'static> {
-    let frame_w = usize::from(max_width.clamp(8, MAX_CODE_FRAME_WIDTH)).saturating_sub(indent);
+    let capped = max_width.clamp(8, MAX_CODE_FRAME_WIDTH);
+    let frame_w = usize::from(capped).saturating_sub(indent);
+    if frame_w == 0 {
+        return crate::wrap::truncate_line_to_width(
+            &Line::from(Span::raw(" ".repeat(indent))),
+            capped,
+        );
+    }
     let name = if lang.is_empty() { "code" } else { lang };
     let count_tag = line_count.map_or_else(String::new, |n| {
         if n == 1 {
@@ -165,14 +172,35 @@ pub(super) fn render_code_fence_header(
             format!(" · {n} lines")
         }
     });
-    let header_label = truncate_str_to_width(&format!("╭─ {name}{count_tag} "), frame_w);
-    let fill_len = frame_w.saturating_sub(display_width(&header_label));
     let pad = " ".repeat(indent);
-    Line::from(vec![
+    let prefix = "╭─ ";
+    let prefix_w = display_width(prefix);
+    let label_budget = frame_w.saturating_sub(prefix_w.saturating_add(1));
+    let clipped_lang = truncate_str_to_width(name, label_budget);
+    let lang_w = display_width(&clipped_lang);
+    let count_budget = label_budget.saturating_sub(lang_w);
+    let clipped_count = if count_budget >= 4 && !count_tag.is_empty() {
+        truncate_str_to_width(&count_tag, count_budget)
+    } else {
+        String::new()
+    };
+    let count_w = display_width(&clipped_count);
+    let used = prefix_w + lang_w + count_w + 1;
+    let fill_len = frame_w.saturating_sub(used);
+
+    let mut spans = vec![
         Span::raw(pad),
-        Span::styled(header_label, theme.code_lang),
-        Span::styled("─".repeat(fill_len), theme.code_fence),
-    ])
+        Span::styled(prefix, theme.code_fence),
+        Span::styled(clipped_lang, theme.code_lang),
+    ];
+    if !clipped_count.is_empty() {
+        spans.push(Span::styled(clipped_count, theme.dim));
+    }
+    spans.push(Span::styled(" ", theme.code_fence));
+    if fill_len > 0 {
+        spans.push(Span::styled("─".repeat(fill_len), theme.code_fence));
+    }
+    crate::wrap::truncate_line_to_width(&Line::from(spans), capped)
 }
 
 pub(super) fn render_code_fence_body_line(

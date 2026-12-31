@@ -42,17 +42,14 @@ pub fn desired_viewport_height(state: &TuiState, screen_width: u16, screen_heigh
         comp_h.saturating_add(pop_h)
     };
 
-    let status_h = u16::from(
-        state.is_busy()
-            || state.compacting
-            || !state.follow_up_queue.is_empty()
-            || state.bg_activity.is_some(),
-    );
+    let status_h = u16::from(has_status_strip(state));
+    let queue_h = u16::from(!state.follow_up_queue.is_empty());
     let todo_h = u16::from(has_active_todos(state));
     let tail_budget = screen_height
         .saturating_sub(footer_h)
         .saturating_sub(active_h)
         .saturating_sub(status_h)
+        .saturating_sub(queue_h)
         .saturating_sub(todo_h)
         .min((screen_height / 3).max(2));
     let tail_count = streaming_tail_line_count(state, screen_width);
@@ -63,6 +60,7 @@ pub fn desired_viewport_height(state: &TuiState, screen_width: u16, screen_heigh
     tail_h
         .saturating_add(todo_h)
         .saturating_add(status_h)
+        .saturating_add(queue_h)
         .saturating_add(active_h)
         .saturating_add(footer_h)
         .clamp(1, screen_height)
@@ -79,23 +77,23 @@ pub fn render_inline_viewport(
         return None;
     }
 
-    let footer_h = footer_height(state).min(area.height);
+    let footer_h = footer_height(state).min(area.height.saturating_sub(1));
     let mut remaining_h = area.height.saturating_sub(footer_h);
     let mut y = area.y;
 
-    let status_h = u16::from(
-        remaining_h > 0
-            && (state.is_busy()
-                || state.compacting
-                || !state.follow_up_queue.is_empty()
-                || state.bg_activity.is_some()),
+    // 至少保留 1 行给活跃输入区或模态浮窗，避免极矮终端被辅助状态条挤占至 0 行
+    let status_h = u16::from(remaining_h > 1 && has_status_strip(state));
+    let queue_h =
+        u16::from(remaining_h > status_h.saturating_add(1) && !state.follow_up_queue.is_empty());
+    let todo_h = u16::from(
+        remaining_h > status_h.saturating_add(queue_h).saturating_add(1) && has_active_todos(state),
     );
-    let todo_h = u16::from(remaining_h > status_h && has_active_todos(state));
 
     let max_body_h = screen_height.saturating_sub(footer_h).max(2);
     let (active_h, comp_h, comp_max) = if let Some(overlay) = &state.overlay {
         let cap = remaining_h
             .saturating_sub(status_h)
+            .saturating_sub(queue_h)
             .saturating_sub(todo_h)
             .max(1);
         let h = overlay
@@ -103,7 +101,10 @@ pub fn render_inline_viewport(
             .min(cap);
         (h, 0, 0)
     } else {
-        let cap = remaining_h.saturating_sub(status_h).saturating_sub(todo_h);
+        let cap = remaining_h
+            .saturating_sub(status_h)
+            .saturating_sub(queue_h)
+            .saturating_sub(todo_h);
         let cmax = (max_body_h / 2).clamp(3, 8).min(cap);
         let ch = state.composer.desired_height(area.width, cmax).min(cap);
         let pop_max = cap.saturating_sub(ch);
@@ -115,6 +116,7 @@ pub fn render_inline_viewport(
     let tail_h = remaining_h
         .saturating_sub(todo_h)
         .saturating_sub(status_h)
+        .saturating_sub(queue_h)
         .saturating_sub(active_h);
 
     if tail_h > 0 {
@@ -141,11 +143,17 @@ pub fn render_inline_viewport(
         remaining_h = remaining_h.saturating_sub(1);
     }
 
+    if queue_h > 0 && remaining_h > 0 {
+        render_queue_strip(state, Rect::new(area.x, y, area.width, 1), buf);
+        y = y.saturating_add(1);
+        remaining_h = remaining_h.saturating_sub(1);
+    }
+
     let mut cursor = None;
     let draw_active_h = active_h.min(remaining_h);
     if draw_active_h > 0 {
         let active_rect = Rect::new(area.x, y, area.width, draw_active_h);
-        cursor = render_active_area_with_height(state, active_rect, comp_h, comp_max, buf);
+        cursor = render_active_area_with_height(state, active_rect, comp_h, comp_max, None, buf);
         y = y.saturating_add(draw_active_h);
     }
 
@@ -386,6 +394,11 @@ pub(crate) fn build_streaming_tail_lines(state: &TuiState, width: u16) -> Vec<Li
     lines
 }
 
+/// 当存在活跃 Turn、压缩、或后台同步活动时返回 `true`。
+pub(crate) const fn has_status_strip(state: &TuiState) -> bool {
+    state.is_busy() || state.compacting || state.bg_activity.is_some()
+}
+
 /// 当会话存在未完成的任务（`Pending` 或 `InProgress`）时返回 `true`。
 pub(crate) fn has_active_todos(state: &TuiState) -> bool {
     state
@@ -409,7 +422,7 @@ pub(crate) fn render_todo_strip(state: &TuiState, area: Rect, buf: &mut Buffer) 
         .find(|t| t.status == TodoStatus::InProgress)
         .or_else(|| state.todos.iter().find(|t| t.status == TodoStatus::Pending));
     let mut spans = vec![
-        Span::styled("☑ ", theme.accent),
+        Span::styled("  ☑ ", theme.accent),
         Span::styled(format!("Tasks {done}/{total}"), theme.bold),
     ];
     if let Some(item) = active {
@@ -420,10 +433,39 @@ pub(crate) fn render_todo_strip(state: &TuiState, area: Rect, buf: &mut Buffer) 
         };
         let safe_content = escape_untrusted_text(&item.content);
         let label =
-            truncate_str_to_width(&safe_content, usize::from(area.width).saturating_sub(26));
-        spans.push(Span::styled(format!("  {icon} {label}"), theme.info));
+            truncate_str_to_width(&safe_content, usize::from(area.width).saturating_sub(28));
+        spans.push(Span::styled(" · ", theme.dim));
+        spans.push(Span::styled(format!("{icon} {label}"), theme.normal));
     }
-    spans.push(Span::styled("  (/todos)", theme.dim));
+    spans.push(Span::styled("  /todos", theme.dim));
+    truncate_line_to_width(&Line::from(spans), area.width).render(area, buf);
+}
+
+/// 在输入区上方渲染独立的待发送排队消息条（不挤占主活跃状态行）。
+pub(crate) fn render_queue_strip(state: &TuiState, area: Rect, buf: &mut Buffer) {
+    if state.follow_up_queue.is_empty() {
+        return;
+    }
+    let theme = &state.theme;
+    let count = state.follow_up_queue.len();
+    let preview = state
+        .follow_up_queue
+        .front()
+        .map_or("", |s| s.lines().next().unwrap_or(""));
+    let safe_preview = escape_untrusted_text(preview);
+    let prefix = if count == 1 {
+        "  ↳ Queued: ".to_owned()
+    } else {
+        format!("  ↳ Queued ({count}): ")
+    };
+    let budget = usize::from(area.width)
+        .saturating_sub(crate::wrap::display_width(&prefix))
+        .max(8);
+    let clipped = truncate_str_to_width(&safe_preview, budget);
+    let spans = vec![
+        Span::styled(prefix, theme.warn),
+        Span::styled(clipped, theme.dim),
+    ];
     truncate_line_to_width(&Line::from(spans), area.width).render(area, buf);
 }
 
@@ -439,92 +481,68 @@ pub(crate) fn render_status_strip(state: &TuiState, area: Rect, buf: &mut Buffer
             .saturating_sub(state.compacting_started_tick)
             .saturating_mul(80);
         let dur = format_duration_tenths(elapsed_ms);
-        spans.push(Span::styled(
-            format!("{spinner} Compacting context ({dur} · Esc to cancel)"),
-            theme.info,
-        ));
+        spans.push(Span::styled(format!("  {spinner} "), theme.info));
+        spans.push(Span::styled("Compacting context", theme.bold));
+        spans.push(Span::styled(format!("  ({dur} · "), theme.dim));
+        spans.push(Span::styled("Esc", theme.key_hint));
+        spans.push(Span::styled(" cancel)", theme.dim));
     } else if state.is_busy() {
         if let Some(ref retry_msg) = state.turn.retry_status {
-            spans.push(Span::styled(
-                format!(
-                    "{spinner} {} (Esc interrupt)",
-                    escape_untrusted_text(retry_msg)
-                ),
-                theme.warn,
-            ));
+            spans.push(Span::styled(format!("  {spinner} "), theme.warn));
+            spans.push(Span::styled(escape_untrusted_text(retry_msg), theme.warn));
+            spans.push(Span::styled("  (", theme.dim));
+            spans.push(Span::styled("Esc", theme.key_hint));
+            spans.push(Span::styled(" interrupt)", theme.dim));
         } else {
             let elapsed_ms = state.elapsed_ms.saturating_sub(state.turn.started_ms);
             let dur = format_duration_tenths(elapsed_ms);
-            let status_label = match state.turn.phase(state.turn_pending) {
-                TurnPhase::Connecting | TurnPhase::Idle => {
-                    format!("{spinner} Waiting for model ({dur} · Esc interrupt)")
-                }
+            let (verb, detail) = match state.turn.phase(state.turn_pending) {
+                TurnPhase::Connecting | TurnPhase::Idle => ("Waiting for model".to_owned(), dur),
                 TurnPhase::Thinking => {
                     let lines = state.turn.thinking_buf.lines().count().max(1);
-                    format!("{spinner} Thinking ({dur} · {lines} lines · Esc interrupt)")
+                    ("Thinking".to_owned(), format!("{dur} · {lines} lines"))
                 }
                 TurnPhase::Streaming => {
                     let sz = format_bytes_compact(state.turn.text_bytes);
-                    format!("{spinner} Streaming ({dur} · {sz} · Esc interrupt)")
+                    ("Streaming".to_owned(), format!("{dur} · {sz}"))
                 }
                 TurnPhase::PreparingTool => {
-                    let label =
-                        escape_untrusted_text(&state.turn.streaming_tool_calls.last().map_or_else(
-                            || "tool".to_owned(),
-                            crate::state::StreamingToolCallState::display_header,
-                        ));
                     let total_b: usize = state
                         .turn
                         .streaming_tool_calls
                         .iter()
                         .map(|c| c.args_bytes)
                         .sum();
-                    format!(
-                        "{spinner} Preparing {label} ({dur} · {} · Esc interrupt)",
-                        format_bytes_compact(total_b)
+                    (
+                        "Preparing tool".to_owned(),
+                        format!("{dur} · {}", format_bytes_compact(total_b)),
                     )
                 }
                 TurnPhase::RunningTools => {
                     let n = state.turn.active_tools.len();
-                    if n == 1 {
-                        let h = escape_untrusted_text(
-                            state
-                                .turn
-                                .active_tools
-                                .first()
-                                .map_or("tool", |t| t.header.as_str()),
-                        );
-                        format!("{spinner} Running {h} ({dur} · Esc interrupt)")
+                    let label = if n <= 1 {
+                        "Running tool".to_owned()
                     } else {
-                        format!("{spinner} Running {n} tools ({dur} · Esc interrupt)")
-                    }
+                        format!("Running {n} tools")
+                    };
+                    (label, dur)
                 }
             };
-            spans.push(Span::styled(status_label, theme.info));
+            spans.push(Span::styled(format!("  {spinner} "), theme.info));
+            spans.push(Span::styled(verb, theme.bold));
+            spans.push(Span::styled(format!("  ({detail} · "), theme.dim));
+            spans.push(Span::styled("Esc", theme.key_hint));
+            spans.push(Span::styled(" interrupt)", theme.dim));
         }
     } else if let Some(ref bg) = state.bg_activity {
-        spans.push(Span::styled(format!("{spinner} {bg}"), theme.info));
+        spans.push(Span::styled(format!("  {spinner} "), theme.info));
+        spans.push(Span::styled(bg.clone(), theme.dim));
     }
 
     if state.steer_sent_count > 0 {
         spans.push(Span::styled(
-            format!("  ↳ Steer x{}", state.steer_sent_count),
+            format!("  · ↳ steer ×{}", state.steer_sent_count),
             theme.accent,
-        ));
-    }
-
-    if !state.follow_up_queue.is_empty() {
-        let preview = state
-            .follow_up_queue
-            .front()
-            .map_or("", |s| s.lines().next().unwrap_or(""));
-        spans.push(Span::styled(
-            format!(
-                "  ⏳ Queued ({}): {}",
-                state.follow_up_queue.len(),
-                truncate_str_to_width(preview, 24)
-            ),
-            theme.warn,
         ));
     }
 
@@ -535,6 +553,7 @@ pub(crate) fn render_active_area(
     state: &TuiState,
     area: Rect,
     comp_max: u16,
+    scroll_below: Option<usize>,
     buf: &mut Buffer,
 ) -> Option<(u16, u16)> {
     let comp_h = if state.overlay.is_some() {
@@ -544,7 +563,7 @@ pub(crate) fn render_active_area(
             .composer
             .desired_height(area.width, comp_max.min(area.height))
     };
-    render_active_area_with_height(state, area, comp_h, comp_max, buf)
+    render_active_area_with_height(state, area, comp_h, comp_max, scroll_below, buf)
 }
 
 pub(crate) fn render_active_area_with_height(
@@ -552,6 +571,7 @@ pub(crate) fn render_active_area_with_height(
     area: Rect,
     precomputed_comp_h: u16,
     _comp_max: u16,
+    scroll_below: Option<usize>,
     buf: &mut Buffer,
 ) -> Option<(u16, u16)> {
     let theme = &state.theme;
@@ -583,8 +603,10 @@ pub(crate) fn render_active_area_with_height(
         ComposerRenderCtx {
             busy: state.is_busy() || state.compacting,
             provider_ready: state.session.provider_ready,
+            policy_mode: state.session.policy_mode,
             inline_hint: hint.as_deref(),
             copy_notice: state.active_copy_notice(),
+            scroll_below,
         },
     )
 }
@@ -616,7 +638,11 @@ fn render_overlay_area(
                 "(no matching configured models)"
             };
             let inner_w = usize::from(area.width).saturating_sub(4);
-            let label_budget = (inner_w / 2).max(16).min(inner_w).saturating_sub(2);
+            let label_budget = inner_w
+                .saturating_sub(18)
+                .max((inner_w * 58 / 100).max(20))
+                .min(inner_w)
+                .saturating_sub(4);
             render_picker_box_with_empty(
                 &mp.picker,
                 area,
@@ -824,5 +850,80 @@ mod tests {
         assert!(text.iter().any(|l| l.contains("echo done")), "{text:?}");
         assert!(text.iter().any(|l| l.contains("l1")), "{text:?}");
         assert!(text.iter().any(|l| l.contains("l5")), "{text:?}");
+    }
+
+    #[test]
+    fn queue_strip_renders_and_short_viewport_always_preserves_composer() {
+        let cfg = TuiConfig {
+            version: "0.0.4".to_owned(),
+            workspace_name: "medal".to_owned(),
+            workspace_path: "/tmp/medal".to_owned(),
+            sandbox_enabled: true,
+            read_only: false,
+            use_color: true,
+            initial_fullscreen: false,
+            mouse_scroll: true,
+            markdown_line_numbers: true,
+            status_bar: StatusBarConfig::default(),
+            memory_count: 0,
+            builtin_command_count: 32,
+            custom_command_count: 0,
+        };
+        let session = TuiSessionInfo {
+            session_id: SessionId::new(),
+            model_id: "claude-sonnet-5-6".to_owned(),
+            provider_id: "anthropic".to_owned(),
+            provider_ready: true,
+            api_key_status: "auth.json".to_owned(),
+            protocol: WireProtocol::AnthropicMessages,
+            thinking: ThinkingMode::Disabled,
+            effort: None,
+            policy_mode: PolicyMode::Standard,
+            context_utilization_percent: 20,
+            context_estimated_tokens: 40_000,
+            context_window: 200_000,
+            cumulative_usage: TokenUsage::default(),
+            estimated_cost_usd: None,
+            pricing: None,
+            git_branch: None,
+        };
+        let mut st = TuiState::new(cfg, session, Vec::new(), Vec::new(), 80);
+        st.turn_pending = true;
+        st.todos.push(medal_protocol::TodoItem {
+            id: "1".to_owned(),
+            content: "Audit layout".to_owned(),
+            status: TodoStatus::InProgress,
+        });
+        st.follow_up_queue
+            .push_back("next \x1b[31mtask\x1b[0m\nsecond line".to_owned());
+        st.follow_up_queue.push_back("another task".to_owned());
+
+        let q_area = Rect::new(0, 0, 50, 1);
+        let mut q_buf = Buffer::empty(q_area);
+        render_queue_strip(&st, q_area, &mut q_buf);
+        let q_row: String = (0..50)
+            .map(|x| q_buf.cell((x, 0)).unwrap().symbol())
+            .collect();
+        assert!(q_row.contains("Queued (2):"), "{q_row}");
+        assert!(!q_row.contains('\x1b'), "{q_row:?}");
+
+        // Even at height 4 with footer + todo + status + queue all active, composer still renders and gets cursor
+        let tiny_area = Rect::new(0, 0, 48, 4);
+        let mut tiny_buf = Buffer::empty(tiny_area);
+        let cur = render_inline_viewport(&st, tiny_area, 4, &mut tiny_buf);
+        assert!(
+            cur.is_some(),
+            "composer must not be starved on short viewport"
+        );
+
+        // Even at height 2 with TwoLine status bar (footer_h = 2), composer keeps 1 row and cursor
+        st.status_bar.layout = crate::status_bar::StatusBarLayout::TwoLine;
+        let ultra_tiny = Rect::new(0, 0, 48, 2);
+        let mut ultra_buf = Buffer::empty(ultra_tiny);
+        let cur2 = render_inline_viewport(&st, ultra_tiny, 2, &mut ultra_buf);
+        assert!(
+            cur2.is_some(),
+            "composer must not be starved when area.height <= footer_h"
+        );
     }
 }

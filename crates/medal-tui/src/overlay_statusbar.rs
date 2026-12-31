@@ -11,7 +11,7 @@ use crate::chrome::{
 use crate::state::TuiAction;
 use crate::status_bar::{
     ContextChartStyle, EffortChartStyle, StatusBarConfig, StatusBarLayout, StatusBarPreset,
-    StatusBarView, StatusItemKind, TokenChartStyle, merged_row_items, render_status_bar_preview,
+    StatusBarView, StatusItemKind, TokenChartStyle, render_status_bar_preview,
 };
 use crate::theme::ThemePalette;
 use crate::wrap::{display_width, truncate_str_to_width};
@@ -34,24 +34,40 @@ enum SbRowKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SlotPos {
-    Row1,
-    Row2,
+    Row1Left,
+    Row1Right,
+    Row2Left,
+    Row2Right,
 }
 
 impl SlotPos {
     const fn badge(self) -> &'static str {
         match self {
-            Self::Row1 => "R1",
-            Self::Row2 => "R2",
+            Self::Row1Left => "R1-L",
+            Self::Row1Right => "R1-R",
+            Self::Row2Left => "R2-L",
+            Self::Row2Right => "R2-R",
         }
     }
 }
 
-fn normalize_statusbar_config(config: &mut StatusBarConfig) {
-    config.left = merged_row_items(&config.left, &config.right);
-    config.right.clear();
-    config.second_left = merged_row_items(&config.second_left, &config.second_right);
-    config.second_right.clear();
+fn sanitize_statusbar_config(config: &mut StatusBarConfig) {
+    let mut seen = Vec::new();
+    for slot in [
+        &mut config.left,
+        &mut config.right,
+        &mut config.second_left,
+        &mut config.second_right,
+    ] {
+        slot.retain(|&k| {
+            if k == StatusItemKind::Help || seen.contains(&k) {
+                false
+            } else {
+                seen.push(k);
+                true
+            }
+        });
+    }
 }
 
 /// `/statusbar` 交互式配置器状态机（含顶部实时图形预览与模块自定义）。
@@ -70,7 +86,7 @@ pub struct StatusBarOverlayState {
 impl StatusBarOverlayState {
     /// 基于当前配置构造状态栏自定义浮窗。
     pub fn new(mut config: StatusBarConfig) -> Self {
-        normalize_statusbar_config(&mut config);
+        sanitize_statusbar_config(&mut config);
         Self {
             config,
             selected: 1,
@@ -85,7 +101,7 @@ impl StatusBarOverlayState {
         mut config: StatusBarConfig,
         status_msg: Option<(String, bool)>,
     ) {
-        normalize_statusbar_config(&mut config);
+        sanitize_statusbar_config(&mut config);
         self.config = config;
         if let Some(msg) = status_msg {
             self.status_msg = Some(msg);
@@ -201,15 +217,9 @@ impl StatusBarOverlayState {
             SbRowKind::Section(_) => return (true, Vec::new()),
             SbRowKind::Preset => return self.cycle_preset(forward),
             SbRowKind::Layout => {
-                normalize_statusbar_config(&mut self.config);
+                sanitize_statusbar_config(&mut self.config);
                 self.config.layout = match self.config.layout {
-                    StatusBarLayout::SingleLine => {
-                        let top_row_items = self.config.left.clone();
-                        self.config
-                            .second_left
-                            .retain(|x| !top_row_items.contains(x));
-                        StatusBarLayout::TwoLine
-                    }
+                    StatusBarLayout::SingleLine => StatusBarLayout::TwoLine,
                     StatusBarLayout::TwoLine => StatusBarLayout::SingleLine,
                 };
             }
@@ -314,18 +324,13 @@ impl StatusBarOverlayState {
         let Some(&SbRowKind::Module(item)) = rows.get(self.selected) else {
             return (true, Vec::new());
         };
-        normalize_statusbar_config(&mut self.config);
+        sanitize_statusbar_config(&mut self.config);
         let cur = self.find_visible_item_slot(item);
-        if self.config.layout == StatusBarLayout::SingleLine && cur == Some(SlotPos::Row1) {
-            self.status_msg = Some((
-                "Single-line layout uses Row 1 (switch layout to 2 rows for Row 2)".to_owned(),
-                false,
-            ));
-            return (true, Vec::new());
-        }
-        let next_slot = match cur {
-            Some(SlotPos::Row1) if self.config.layout == StatusBarLayout::TwoLine => SlotPos::Row2,
-            _ => SlotPos::Row1,
+        let next_slot = match (self.config.layout, cur) {
+            (_, Some(SlotPos::Row1Left)) => SlotPos::Row1Right,
+            (StatusBarLayout::TwoLine, Some(SlotPos::Row1Right)) => SlotPos::Row2Left,
+            (StatusBarLayout::TwoLine, Some(SlotPos::Row2Left)) => SlotPos::Row2Right,
+            _ => SlotPos::Row1Left,
         };
         self.remove_item_from_all_slots(item);
         self.slot_mut(next_slot).push(item);
@@ -372,24 +377,32 @@ impl StatusBarOverlayState {
     }
 
     fn find_visible_item_slot(&self, item: StatusItemKind) -> Option<SlotPos> {
-        if self.config.left.contains(&item) || self.config.right.contains(&item) {
-            Some(SlotPos::Row1)
-        } else if self.config.layout == StatusBarLayout::TwoLine
-            && (self.config.second_left.contains(&item) || self.config.second_right.contains(&item))
-        {
-            Some(SlotPos::Row2)
+        if self.config.left.contains(&item) {
+            Some(SlotPos::Row1Left)
+        } else if self.config.right.contains(&item) {
+            Some(SlotPos::Row1Right)
+        } else if self.config.layout == StatusBarLayout::TwoLine {
+            if self.config.second_left.contains(&item) {
+                Some(SlotPos::Row2Left)
+            } else if self.config.second_right.contains(&item) {
+                Some(SlotPos::Row2Right)
+            } else {
+                None
+            }
         } else {
             None
         }
     }
 
     fn find_item_slot(&self, item: StatusItemKind) -> Option<SlotPos> {
-        if self.config.left.contains(&item) || self.config.right.contains(&item) {
-            Some(SlotPos::Row1)
-        } else if self.config.second_left.contains(&item)
-            || self.config.second_right.contains(&item)
-        {
-            Some(SlotPos::Row2)
+        if self.config.left.contains(&item) {
+            Some(SlotPos::Row1Left)
+        } else if self.config.right.contains(&item) {
+            Some(SlotPos::Row1Right)
+        } else if self.config.second_left.contains(&item) {
+            Some(SlotPos::Row2Left)
+        } else if self.config.second_right.contains(&item) {
+            Some(SlotPos::Row2Right)
         } else {
             None
         }
@@ -404,23 +417,30 @@ impl StatusBarOverlayState {
 
     fn push_item_to_default_slot(&mut self, item: StatusItemKind) {
         let target = match item {
-            StatusItemKind::Workspace
-            | StatusItemKind::Git
-            | StatusItemKind::Session
-            | StatusItemKind::ScreenMode
+            StatusItemKind::Model
+            | StatusItemKind::Effort
+            | StatusItemKind::Context
+            | StatusItemKind::Tokens
+            | StatusItemKind::Cost => SlotPos::Row1Right,
+            StatusItemKind::Workspace | StatusItemKind::Git | StatusItemKind::Session
                 if self.config.layout == StatusBarLayout::TwoLine =>
             {
-                SlotPos::Row2
+                SlotPos::Row2Left
             }
-            _ => SlotPos::Row1,
+            StatusItemKind::ScreenMode if self.config.layout == StatusBarLayout::TwoLine => {
+                SlotPos::Row2Right
+            }
+            _ => SlotPos::Row1Left,
         };
         self.slot_mut(target).push(item);
     }
 
     fn slot_mut(&mut self, slot: SlotPos) -> &mut Vec<StatusItemKind> {
         match slot {
-            SlotPos::Row1 => &mut self.config.left,
-            SlotPos::Row2 => &mut self.config.second_left,
+            SlotPos::Row1Left => &mut self.config.left,
+            SlotPos::Row1Right => &mut self.config.right,
+            SlotPos::Row2Left => &mut self.config.second_left,
+            SlotPos::Row2Right => &mut self.config.second_right,
         }
     }
 
@@ -438,9 +458,9 @@ impl StatusBarOverlayState {
         render_box_top(
             area,
             buf,
-            " Customize Status Bar ",
-            Some((" Preview & Layout ", theme.dim)),
-            theme.border_focus,
+            "Customize Status Bar",
+            Some(("Preview & Layout", theme.dim)),
+            theme.rule,
             theme.brand,
         );
 
@@ -508,13 +528,13 @@ impl StatusBarOverlayState {
             buf,
             &[
                 ("Space/←/→", "toggle/style"),
-                ("Tab", "row"),
+                ("Tab", "slot"),
                 ("[/]", "order"),
                 ("p", "preset"),
                 ("R", "reset"),
                 ("Esc", "close"),
             ],
-            theme.border_focus,
+            theme.rule,
             theme,
         );
         None
@@ -559,8 +579,14 @@ impl StatusBarOverlayState {
         };
 
         let left_budget = (inner_w * 3 / 5).min(inner_w.saturating_sub(8)).max(8);
-        let left_txt = truncate_str_to_width(&format!("  {label}"), left_budget);
-        let left_w = display_width(&left_txt);
+        let marker = if is_sel { "▸ " } else { "  " };
+        let marker_style = if is_sel {
+            theme.selection_marker
+        } else {
+            row_style
+        };
+        let label_txt = truncate_str_to_width(&label, left_budget.saturating_sub(2));
+        let left_w = 2 + display_width(&label_txt);
         let right_budget = inner_w.saturating_sub(left_w).saturating_sub(2);
         let right_txt = truncate_str_to_width(&value, right_budget);
         let pad = inner_w
@@ -570,9 +596,10 @@ impl StatusBarOverlayState {
         render_box_row(
             row_rect,
             buf,
-            theme.border_focus,
+            theme.rule,
             vec![
-                Span::styled(left_txt, row_style),
+                Span::styled(marker, marker_style),
+                Span::styled(label_txt, row_style),
                 Span::styled(" ".repeat(pad), row_style),
                 Span::styled(right_txt, val_style),
             ],
@@ -743,7 +770,7 @@ mod tests {
         st.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
         assert_eq!(st.config.context_style, ContextChartStyle::Dots);
 
-        // Navigate down to first module (Mode); in 2-row mode Tab moves it to Row 2, and in 1-row mode [/] reorders within Row 1
+        // Navigate down to first module (Mode); in 2-row mode Tab cycles R1-L -> R1-R -> R2-L
         st.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
         st.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(st.config.layout, StatusBarLayout::TwoLine);
@@ -755,8 +782,16 @@ mod tests {
             tab_acts.as_slice(),
             [TuiAction::SaveStatusBarConfig(_)]
         ));
-        assert!(st.config.second_left.contains(&StatusItemKind::Mode));
+        assert!(st.config.right.contains(&StatusItemKind::Mode));
         assert!(!st.config.left.contains(&StatusItemKind::Mode));
+
+        let (_, tab_acts2) = st.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(matches!(
+            tab_acts2.as_slice(),
+            [TuiAction::SaveStatusBarConfig(_)]
+        ));
+        assert!(st.config.second_left.contains(&StatusItemKind::Mode));
+        assert!(!st.config.right.contains(&StatusItemKind::Mode));
 
         let (_, ord_acts) = st.handle_key(KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE));
         assert!(matches!(

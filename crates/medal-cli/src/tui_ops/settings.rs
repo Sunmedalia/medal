@@ -48,6 +48,7 @@ pub(crate) fn build_settings_snapshot(
         fullscreen: is_fullscreen,
         mouse_scroll: ctrl.cfg.tui.mouse_scroll,
         markdown_line_numbers: ctrl.cfg.tui.markdown_line_numbers,
+        theme_preset: ctrl.cfg.tui_theme.preset,
         config_path: ctrl.settings_path().display().to_string(),
         api_key_summary: format_api_key_status(&ctrl.cfg),
     }
@@ -107,7 +108,11 @@ pub(crate) async fn handle_update_setting(
     if (ctx.state.is_busy() || ctx.state.compacting)
         && !matches!(
             key.as_str(),
-            "fullscreen" | "mouse_scroll" | "markdown_line_numbers" | "load_project_memory"
+            "theme"
+                | "fullscreen"
+                | "mouse_scroll"
+                | "markdown_line_numbers"
+                | "load_project_memory"
         )
     {
         ctx.state.apply_tui_event(
@@ -169,6 +174,12 @@ pub(crate) async fn handle_update_setting(
 
 fn sync_tui_setting_live(ctx: &mut BridgeCtx, key: &str, width: u16) -> Result<(), CliError> {
     match key {
+        "theme" => {
+            ctx.state.apply_tui_event(
+                TuiEvent::ThemeUpdated(ctx.ctrl.cfg.tui_theme.clone()),
+                width,
+            );
+        }
         "fullscreen" => {
             let acts = if ctx.ctrl.cfg.tui.fullscreen {
                 ctx.state.enter_fullscreen()

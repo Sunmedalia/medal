@@ -93,15 +93,15 @@ fn fullscreen_workspace_renders_banner_scrollbar_live_tail_and_scrolls() {
         let area = Rect::new(0, 0, 80, 20);
         let mut idle_buf = Buffer::empty(area);
         render_fullscreen_workspace(&mut st, area, &mut idle_buf);
-        let top_two = buf_text(&idle_buf, Rect::new(0, 0, 80, 2));
-        assert!(top_two.contains("╲ ╱"), "{top_two}");
-        assert!(top_two.contains("medal"), "{top_two}");
-        assert!(top_two.contains('◉'), "{top_two}");
-        assert!(top_two.contains("main"), "{top_two}");
-        assert!(!top_two.contains("◆ medal"), "{top_two}");
-        assert!(!top_two.contains("LIVE"), "{top_two}");
-        assert!(!top_two.contains("/fs exit"), "{top_two}");
-        assert!(!top_two.contains("claude-sonnet-5-6"), "{top_two}");
+        let top_five = buf_text(&idle_buf, Rect::new(0, 0, 80, 5));
+        assert!(top_five.contains("╲ ╱"), "{top_five}");
+        assert!(top_five.contains("medal"), "{top_five}");
+        assert!(top_five.contains('◉'), "{top_five}");
+        assert!(top_five.contains("main"), "{top_five}");
+        assert!(top_five.contains("claude-sonnet-5-6"), "{top_five}");
+        assert!(!top_five.contains("◆ medal"), "{top_five}");
+        assert!(!top_five.contains("LIVE"), "{top_five}");
+        assert!(!top_five.contains("/fs exit"), "{top_five}");
 
         for idx in 0..24 {
             st.transcript.push(TranscriptEntry::AssistantMarkdown {
@@ -147,6 +147,10 @@ fn fullscreen_workspace_renders_banner_scrollbar_live_tail_and_scrolls() {
         let scrolled_view = buf_text(&scrolled_buf, area);
         assert!(scrolled_view.contains("Section"), "{scrolled_view}");
         assert!(!scrolled_view.contains("Streaming live answer..."));
+        assert!(
+            scrolled_view.contains("↓ ") && scrolled_view.contains("End"),
+            "missing unpinned scroll indicator: {scrolled_view}"
+        );
 
         // Jump to top shows 2-line banner at row 0; jump to bottom restores follow_tail
         st.fullscreen.jump_top();
@@ -267,19 +271,15 @@ fn fullscreen_omits_top_header_bar_and_keeps_compacted_model_in_status_bar() {
     let mut buf = Buffer::empty(area);
     render_fullscreen_workspace(&mut st, area, &mut buf);
 
-    let top_two = buf_text(&buf, Rect::new(0, 0, 100, 2));
-    assert!(top_two.contains("╲ ╱"), "{top_two}");
-    assert!(top_two.contains("medal"), "{top_two}");
-    assert!(top_two.contains('◉'), "{top_two}");
-    assert!(
-        top_two.contains("feat/tui-fullscreen-statusbar-slash-ux"),
-        "{top_two}"
-    );
-    assert!(!top_two.contains("◆ medal"), "{top_two}");
-    assert!(!top_two.contains("LIVE"), "{top_two}");
-    assert!(!top_two.contains("/fs exit"), "{top_two}");
-    assert!(!top_two.contains("deepseek-v4.1-flash"), "{top_two}");
-    assert!(!top_two.contains("workbuddy-ai/"), "{top_two}");
+    let top_five = buf_text(&buf, Rect::new(0, 0, 100, 5));
+    assert!(top_five.contains("╲ ╱"), "{top_five}");
+    assert!(top_five.contains("medal"), "{top_five}");
+    assert!(top_five.contains('◉'), "{top_five}");
+    assert!(top_five.contains("feat/tui-fullsc"), "{top_five}");
+    assert!(!top_five.contains("◆ medal"), "{top_five}");
+    assert!(!top_five.contains("LIVE"), "{top_five}");
+    assert!(!top_five.contains("/fs exit"), "{top_five}");
+    assert!(!top_five.contains("workbuddy-ai/"), "{top_five}");
 
     let bottom_row = buf_text(&buf, Rect::new(0, 11, 100, 1));
     assert!(bottom_row.contains("deepseek-v4.1-flash"), "{bottom_row}");
@@ -973,7 +973,7 @@ fn progressive_click_flow_peek_step_cap_safe_body_copy_and_drawer() {
         duration_ms: 250,
     });
 
-    let area = Rect::new(0, 0, 100, 45);
+    let area = Rect::new(0, 0, 100, 48);
     let mut buf = Buffer::empty(area);
     render_fullscreen_workspace(&mut st, area, &mut buf);
     let stage0 = buf_text(&buf, area);
@@ -982,7 +982,7 @@ fn progressive_click_flow_peek_step_cap_safe_body_copy_and_drawer() {
 
     // 1. Click card (Collapsed -> Peek(24))
     let (px, py) = find_substring_cell(&buf, area, "[Peek +24]").expect("peek pill");
-    assert!(send_click(&mut st, px + 1, py, 100, 45).0);
+    assert!(send_click(&mut st, px + 1, py, 100, 48).0);
     assert_eq!(
         st.fullscreen.expanded_entries.get(&1).copied(),
         Some(ToolExpandLevel::Peek { output_limit: 24 })
@@ -999,7 +999,7 @@ fn progressive_click_flow_peek_step_cap_safe_body_copy_and_drawer() {
     // 2. Clicking a body line inside Peek does NOT collapse
     let (bx, by) = find_substring_cell(&peek_buf, area, "out_line_005").expect("body line");
     st.advance_clock(600);
-    let (changed, acts) = send_click(&mut st, bx + 2, by, 100, 45);
+    let (changed, acts) = send_click(&mut st, bx + 2, by, 100, 48);
     assert!(!changed);
     assert_eq!(acts, Vec::new());
     assert_eq!(
@@ -1010,7 +1010,7 @@ fn progressive_click_flow_peek_step_cap_safe_body_copy_and_drawer() {
     // 3. Click [Copy cmd] copies the EXACT raw command (not multi-line formatted)
     let (cx, cy) = find_substring_cell(&peek_buf, area, "[Copy cmd]").expect("copy cmd pill");
     st.advance_clock(600);
-    let (_, copy_acts) = send_click(&mut st, cx + 2, cy, 100, 45);
+    let (_, copy_acts) = send_click(&mut st, cx + 2, cy, 100, 48);
     assert_eq!(copy_acts, vec![TuiAction::CopyToClipboard(raw_cmd)]);
     assert!(
         st.active_copy_notice()

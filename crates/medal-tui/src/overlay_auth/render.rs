@@ -38,22 +38,28 @@ impl AuthOverlayState {
         theme: &ThemePalette,
         tick_count: u64,
     ) -> (u16, u16) {
-        let title = " Connections ";
-        render_box_top(area, buf, title, None, theme.border_focus, theme.brand);
+        let title = "Connections";
+        render_box_top(area, buf, title, None, theme.rule, theme.brand);
 
         let inner_w = usize::from(area.width).saturating_sub(4);
         let filter_y = area.y.saturating_add(1);
-        let filter_pfx = "Filter: ";
-        let filter_txt =
-            truncate_str_to_width(&self.filter, inner_w.saturating_sub(filter_pfx.len()));
+        let filter_pfx = "❯ ";
+        let pfx_w = display_width(filter_pfx);
+        let filter_budget = inner_w.saturating_sub(pfx_w);
+        let filter_txt = truncate_str_to_width(&self.filter, filter_budget);
+        let display_span = if self.filter.is_empty() {
+            Span::styled(
+                truncate_str_to_width("Type to filter…", filter_budget),
+                theme.dim,
+            )
+        } else {
+            Span::styled(filter_txt.clone(), theme.normal)
+        };
         render_box_row(
             Rect::new(area.x, filter_y, area.width, 1),
             buf,
-            theme.border_focus,
-            vec![
-                Span::styled(filter_pfx, theme.dim),
-                Span::styled(filter_txt.clone(), theme.normal),
-            ],
+            theme.rule,
+            vec![Span::styled(filter_pfx, theme.input_focus), display_span],
         );
 
         let has_status_row =
@@ -93,13 +99,13 @@ impl AuthOverlayState {
                 ("Ctrl+X", "remove"),
                 ("Esc", "close"),
             ],
-            theme.border_focus,
+            theme.rule,
             theme,
         );
 
         let cx = area
             .x
-            .saturating_add(2 + u16::try_from(filter_pfx.len()).unwrap_or(0))
+            .saturating_add(2 + u16::try_from(pfx_w).unwrap_or(0))
             .saturating_add(u16::try_from(display_width(&filter_txt)).unwrap_or(0));
         (cx, filter_y)
     }
@@ -147,11 +153,18 @@ impl AuthOverlayState {
         } else {
             format!("{}{}", item.provider_id, active_tag)
         };
+        let sel_mark = if is_sel { "▸ " } else { "  " };
+        let sel_st = if is_sel {
+            theme.selection_marker
+        } else {
+            theme.dim
+        };
         let left_budget = (inner_w / 2).max(16).min(inner_w);
-        let left_clipped = truncate_str_to_width(&left, left_budget.saturating_sub(2));
-        let left_w = 2 + display_width(&left_clipped);
+        let left_clipped = truncate_str_to_width(&left, left_budget.saturating_sub(4));
+        let left_w = 4 + display_width(&left_clipped);
 
         let mut spans = vec![
+            Span::styled(sel_mark, sel_st),
             Span::styled(icon, if is_sel { theme.selection } else { icon_style }),
             Span::styled(left_clipped, row_style),
         ];
@@ -184,7 +197,7 @@ impl AuthOverlayState {
         } else {
             format!(" {} ", form.display_name)
         };
-        render_box_top(area, buf, &title, None, theme.border_focus, theme.brand);
+        render_box_top(area, buf, &title, None, theme.rule, theme.brand);
         let fields = form.fields_order();
         let status = form.form_error.is_some() || self.probe_status != AuthProbeStatus::Idle;
         let rows = area.height.saturating_sub(2 + u16::from(status)).max(1);
@@ -215,7 +228,7 @@ impl AuthOverlayState {
             area,
             buf,
             &[("Tab", "next"), ("Ctrl+S", "save"), ("Esc", "back")],
-            theme.border_focus,
+            theme.rule,
             theme,
         );
         cursor

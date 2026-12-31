@@ -278,7 +278,7 @@ impl UserQuestionOverlayState {
             " Question ".to_owned()
         };
         let mode_tag = req.multi_select.then_some(("multi-select", theme.info));
-        render_box_top(area, buf, &badge, mode_tag, theme.border_focus, theme.brand);
+        render_box_top(area, buf, &badge, mode_tag, theme.rule, theme.brand);
 
         let inner_w = usize::from(area.width).saturating_sub(4);
         let max_body = usize::from(area.height.saturating_sub(2));
@@ -367,7 +367,7 @@ impl UserQuestionOverlayState {
         } else {
             &[("↑/↓", "move"), ("Enter", "select"), ("Esc", "skip")]
         };
-        render_box_bottom_hints(area, buf, hints, theme.border_focus, theme);
+        render_box_bottom_hints(area, buf, hints, theme.rule, theme);
 
         cursor_pos
     }
@@ -463,7 +463,7 @@ fn render_bordered_row(
     inner_w: usize,
     line: &Line<'static>,
     buf: &mut Buffer,
-    theme: &ThemePalette,
+    _theme: &ThemePalette,
 ) {
     let y = area
         .y
@@ -475,13 +475,13 @@ fn render_bordered_row(
         .iter()
         .map(|s| display_width(s.content.as_ref()))
         .sum();
-    let mut spans = vec![Span::styled("│ ", theme.border_focus)];
+    let mut spans = vec![Span::raw("  ")];
     spans.extend(clipped.spans);
     let pad = inner_w.saturating_sub(used);
     if pad > 0 {
         spans.push(Span::raw(" ".repeat(pad)));
     }
-    spans.push(Span::styled(" │", theme.border_focus));
+    spans.push(Span::raw("  "));
     Line::from(spans).render(Rect::new(area.x, y, area.width, 1), buf);
 }
 

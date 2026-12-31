@@ -16,6 +16,7 @@ impl ThemePalette {
             self.border_focus = Style::default().fg(c);
             self.key_hint = bold_c;
             self.input_focus = bold_c;
+            self.selection_marker = bold_c;
         }
         if let Some(c) = cfg.success.as_deref().and_then(parse_color_spec) {
             self.success = Style::default().fg(c);
@@ -41,6 +42,8 @@ impl ThemePalette {
             self.tool_meta = dim;
             self.border = dim;
             self.divider = dim;
+            self.rule = dim;
+            self.pill_muted = dim;
             self.gauge_track = dim;
             self.code_gutter = dim;
             self.code_fence = dim;
@@ -116,6 +119,9 @@ impl ThemePalette {
             ctx_danger: bold.patch(reversed),
             key_hint: bold,
             divider: dim,
+            rule: dim,
+            selection_marker: bold,
+            pill_muted: dim,
             badge_ok: bold,
             badge_warn: bold.patch(underline),
             badge_err: bold.patch(reversed),
@@ -203,6 +209,9 @@ impl ThemePalette {
             ctx_danger: fg_bold(Color::Red),
             key_hint: cyan_bold,
             divider: dim,
+            rule: dim,
+            selection_marker: cyan_bold,
+            pill_muted: fg(Color::Gray),
             badge_ok: fg_bold(Color::Green),
             badge_warn: fg_bold(Color::Yellow),
             badge_err: fg_bold(Color::Red),
@@ -290,6 +299,9 @@ impl ThemePalette {
             ctx_danger: fg_bold(Color::Red),
             key_hint: blue_bold,
             divider: dim,
+            rule: dim,
+            selection_marker: blue_bold,
+            pill_muted: dim,
             badge_ok: fg_bold(Color::Green),
             badge_warn: fg_bold(Color::Magenta),
             badge_err: fg_bold(Color::Red),
@@ -377,6 +389,9 @@ impl ThemePalette {
             ctx_danger: fg_bold(Color::LightRed).add_modifier(Modifier::REVERSED),
             key_hint: bright_cyan,
             divider: gray,
+            rule: gray,
+            selection_marker: bright_cyan,
+            pill_muted: gray,
             badge_ok: fg_bold(Color::LightGreen),
             badge_warn: fg_bold(Color::LightYellow),
             badge_err: fg_bold(Color::LightRed),
@@ -395,6 +410,7 @@ impl ThemePalette {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(super) fn truecolor_dark() -> Self {
         let rgb = |r: u8, g: u8, b: u8| Style::default().fg(Color::Rgb(r, g, b));
         let rgb_bold = |r: u8, g: u8, b: u8| {
@@ -402,7 +418,8 @@ impl ThemePalette {
                 .fg(Color::Rgb(r, g, b))
                 .add_modifier(Modifier::BOLD)
         };
-        let dim = rgb(122, 134, 154);
+        let dim = rgb(118, 128, 146);
+        let rule = rgb(68, 76, 92);
         let bold = Style::default().add_modifier(Modifier::BOLD);
         let sky = rgb_bold(125, 207, 255);
         let green = rgb(158, 206, 106);
@@ -431,7 +448,7 @@ impl ThemePalette {
             heading_2: blue.add_modifier(Modifier::BOLD),
             heading_3: purple.add_modifier(Modifier::BOLD),
             code_inline: rgb(115, 218, 202),
-            code_fence: dim,
+            code_fence: rule,
             code_lang: amber.add_modifier(Modifier::BOLD),
             code_keyword: purple.add_modifier(Modifier::BOLD),
             code_string: green,
@@ -447,7 +464,7 @@ impl ThemePalette {
             callout_important: purple.add_modifier(Modifier::BOLD),
             callout_warn: amber.add_modifier(Modifier::BOLD),
             callout_caution: red.add_modifier(Modifier::BOLD),
-            table_border: dim,
+            table_border: rule,
             table_header: sky,
             link_url: dim,
             list_bullet: rgb(125, 207, 255),
@@ -464,11 +481,14 @@ impl ThemePalette {
             tool_ok: green,
             tool_err: red,
             tool_meta: dim,
-            border: dim,
-            composer_border: rgb(148, 158, 178),
+            border: rule,
+            composer_border: rgb(92, 102, 122),
             border_focus: rgb(125, 207, 255),
             shell_accent: amber.add_modifier(Modifier::BOLD),
-            selection: bold.add_modifier(Modifier::REVERSED),
+            selection: Style::default()
+                .fg(Color::Rgb(236, 240, 248))
+                .bg(Color::Rgb(42, 48, 60))
+                .add_modifier(Modifier::BOLD),
             match_highlight: amber
                 .add_modifier(Modifier::BOLD)
                 .add_modifier(Modifier::UNDERLINED),
@@ -476,13 +496,16 @@ impl ThemePalette {
             ctx_warn: amber,
             ctx_danger: red.add_modifier(Modifier::BOLD),
             key_hint: sky,
-            divider: dim,
+            divider: rule,
+            rule,
+            selection_marker: sky,
+            pill_muted: rgb(142, 152, 172),
             badge_ok: green.add_modifier(Modifier::BOLD),
             badge_warn: amber.add_modifier(Modifier::BOLD),
             badge_err: red.add_modifier(Modifier::BOLD),
             input_focus: sky,
             card_title: blue.add_modifier(Modifier::BOLD),
-            gauge_track: dim,
+            gauge_track: rule,
             token_in: rgb(125, 207, 255),
             token_out: green,
             token_cache: amber,
@@ -492,6 +515,116 @@ impl ThemePalette {
             effort_high: amber,
             effort_xhigh: purple,
             effort_max: red.add_modifier(Modifier::BOLD),
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn truecolor_light() -> Self {
+        let rgb = |r: u8, g: u8, b: u8| Style::default().fg(Color::Rgb(r, g, b));
+        let rgb_bold = |r: u8, g: u8, b: u8| {
+            Style::default()
+                .fg(Color::Rgb(r, g, b))
+                .add_modifier(Modifier::BOLD)
+        };
+        let dim = rgb(100, 110, 128);
+        let rule = rgb(196, 204, 218);
+        let bold = Style::default().add_modifier(Modifier::BOLD);
+        let indigo = rgb_bold(37, 99, 235);
+        let emerald = rgb(22, 128, 61);
+        let rose = rgb(190, 24, 60);
+        let ochre = rgb(180, 98, 12);
+        let violet = rgb(124, 58, 237);
+        let teal = rgb(15, 118, 130);
+        Self {
+            use_color: true,
+            preset: ThemePreset::Light,
+            is_light: true,
+            truecolor: true,
+            brand: indigo,
+            accent: indigo,
+            normal: Style::default(),
+            dim,
+            bold,
+            info: rgb(37, 99, 235),
+            success: emerald,
+            warn: ochre,
+            error: rose.add_modifier(Modifier::BOLD),
+            user_bar: indigo,
+            user_text: bold,
+            thinking: dim.add_modifier(Modifier::ITALIC),
+            heading_1: indigo.add_modifier(Modifier::UNDERLINED),
+            heading_2: teal.add_modifier(Modifier::BOLD),
+            heading_3: violet.add_modifier(Modifier::BOLD),
+            code_inline: teal,
+            code_fence: rule,
+            code_lang: ochre.add_modifier(Modifier::BOLD),
+            code_keyword: violet.add_modifier(Modifier::BOLD),
+            code_string: emerald,
+            code_comment: dim.add_modifier(Modifier::ITALIC),
+            code_number: ochre,
+            code_type: teal,
+            code_gutter: dim,
+            code_fn: indigo,
+            code_attr: ochre,
+            quote: dim.add_modifier(Modifier::ITALIC),
+            callout_note: indigo,
+            callout_tip: emerald.add_modifier(Modifier::BOLD),
+            callout_important: violet.add_modifier(Modifier::BOLD),
+            callout_warn: ochre.add_modifier(Modifier::BOLD),
+            callout_caution: rose.add_modifier(Modifier::BOLD),
+            table_border: rule,
+            table_header: indigo,
+            link_url: dim,
+            list_bullet: rgb(37, 99, 235),
+            diff_add: emerald,
+            diff_add_inline: emerald
+                .bg(Color::Rgb(218, 245, 224))
+                .add_modifier(Modifier::BOLD),
+            diff_del: rose,
+            diff_del_inline: rose
+                .bg(Color::Rgb(252, 224, 230))
+                .add_modifier(Modifier::BOLD),
+            diff_hunk: indigo,
+            diff_header: bold,
+            diff_ctx: dim,
+            tool_running: rgb(37, 99, 235),
+            tool_ok: emerald,
+            tool_err: rose,
+            tool_meta: dim,
+            border: rule,
+            composer_border: rgb(164, 174, 192),
+            border_focus: rgb(37, 99, 235),
+            shell_accent: ochre.add_modifier(Modifier::BOLD),
+            selection: Style::default()
+                .fg(Color::Rgb(24, 30, 42))
+                .bg(Color::Rgb(228, 235, 248))
+                .add_modifier(Modifier::BOLD),
+            match_highlight: ochre
+                .add_modifier(Modifier::BOLD)
+                .add_modifier(Modifier::UNDERLINED),
+            ctx_ok: emerald,
+            ctx_warn: ochre,
+            ctx_danger: rose.add_modifier(Modifier::BOLD),
+            key_hint: indigo,
+            divider: rule,
+            rule,
+            selection_marker: indigo,
+            pill_muted: rgb(88, 98, 118),
+            badge_ok: emerald.add_modifier(Modifier::BOLD),
+            badge_warn: ochre.add_modifier(Modifier::BOLD),
+            badge_err: rose.add_modifier(Modifier::BOLD),
+            input_focus: indigo,
+            card_title: indigo,
+            gauge_track: rule,
+            token_in: rgb(37, 99, 235),
+            token_out: emerald,
+            token_cache: ochre,
+            effort_off: dim,
+            effort_low: emerald,
+            effort_medium: teal,
+            effort_high: ochre,
+            effort_xhigh: violet,
+            effort_max: rose.add_modifier(Modifier::BOLD),
         }
     }
 }

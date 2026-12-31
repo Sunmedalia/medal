@@ -1,11 +1,14 @@
-//! 多行输入编辑器的视觉折行布局缓存、行内令牌高亮与 Ratatui 边框/正文渲染。
+//! 多行输入编辑器的视觉折行布局缓存、行内令牌高亮与极简上下细线（Claude Code / Pi 风格）渲染。
 
+use medal_protocol::PolicyMode;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::chrome::render_hairline_rule;
 use crate::theme::ThemePalette;
 use crate::wrap::{display_width, grapheme_display_width};
 
@@ -52,13 +55,9 @@ impl ComposerState {
         layout
     }
 
-    /// 计算多行输入框所需的动态高度（包含上下边框与可选搜索行，复用内部视觉布局缓存）。
+    /// 计算多行输入框所需的动态高度（包含上下细线与可选搜索行，复用内部视觉布局缓存）。
     pub fn desired_height(&self, total_width: u16, max_height: u16) -> u16 {
-        let inner_w = if max_height < 3 {
-            total_width.saturating_sub(2).max(1)
-        } else {
-            Self::inner_width_for(total_width)
-        };
+        let inner_w = Self::inner_width_for(total_width);
         let layout = self.cached_visual_layout(inner_w);
         let extra = u16::from(self.reverse_search.is_some());
         let rows = u16::try_from(layout.rows.len()).unwrap_or(u16::MAX);
@@ -71,7 +70,7 @@ impl ComposerState {
         }
     }
 
-    /// 渲染带柔和灰白圆角细边框与上下文高亮的多行输入框（极矮终端自动退化为无边框模式），并返回相对视口起点的硬件光标位置。
+    /// 渲染极简上下细线（无左右侧框）与模式感知着色的多行输入框，并返回相对视口起点的硬件光标位置。
     pub fn render(
         &self,
         area: Rect,
@@ -85,19 +84,19 @@ impl ComposerState {
         if area.height < 3 || area.width < 7 {
             return Some(self.render_borderless_compact(area, buf, theme, ctx));
         }
-        let border_style = theme.composer_border;
-        let box_w = usize::from(area.width);
+        let (rule_style, left_badge) =
+            composer_rule_style_and_badge(self.is_shell_mode(), ctx.policy_mode, theme);
         let inner_w = Self::inner_width_for(area.width);
         let layout = self.cached_visual_layout(inner_w);
 
-        render_composer_top_border(
+        render_composer_top_rule(
             area,
             buf,
-            box_w,
-            self.is_shell_mode(),
+            left_badge,
             layout.rows.len(),
             ctx.copy_notice,
-            border_style,
+            ctx.scroll_below,
+            rule_style,
             theme,
         );
 
@@ -114,7 +113,6 @@ impl ComposerState {
             buf,
             theme,
             ctx,
-            border_style,
             inner_w,
             &layout,
             visible_rows,
@@ -131,17 +129,17 @@ impl ComposerState {
                 Rect::new(area.x, search_y, area.width, 1),
                 buf,
                 theme,
-                border_style,
-                box_w,
             )
         });
 
         let bottom_y = area.y.saturating_add(area.height.saturating_sub(1));
-        Line::from(Span::styled(
-            format!("╰{}╯", "─".repeat(box_w.saturating_sub(2))),
-            border_style,
-        ))
-        .render(Rect::new(area.x, bottom_y, area.width, 1), buf);
+        render_hairline_rule(
+            Rect::new(area.x, bottom_y, area.width, 1),
+            buf,
+            rule_style,
+            None,
+            None,
+        );
 
         if let Some(pos) = search_cursor {
             return Some(pos);
@@ -152,10 +150,10 @@ impl ComposerState {
             .y
             .saturating_add(1)
             .saturating_add(u16::try_from(rel_row).unwrap_or(0));
-        let max_cx = area.x.saturating_add(area.width.saturating_sub(2));
+        let max_cx = area.x.saturating_add(area.width.saturating_sub(1));
         let cursor_x = area
             .x
-            .saturating_add(4)
+            .saturating_add(2)
             .saturating_add(u16::try_from(layout.cursor_col).unwrap_or(0))
             .min(max_cx);
         Some((cursor_x, cursor_y))
@@ -168,7 +166,7 @@ impl ComposerState {
         theme: &ThemePalette,
         ctx: ComposerRenderCtx<'_>,
     ) -> (u16, u16) {
-        let inner_w = area.width.saturating_sub(2).max(1);
+        let inner_w = Self::inner_width_for(area.width);
         let layout = compute_visual_layout(&self.text, self.cursor, inner_w);
         let search_rows = usize::from(self.reverse_search.is_some() && area.height >= 2);
         let visible_rows = usize::from(area.height).saturating_sub(search_rows);
@@ -177,24 +175,11 @@ impl ComposerState {
         } else {
             0
         };
-        let prompt_glyph = if self.is_shell_mode() {
-            Span::styled("! ", theme.shell_accent)
-        } else if ctx.busy {
-            Span::styled("↳ ", theme.accent)
-        } else {
-            Span::styled("❯ ", theme.user_bar)
-        };
+        let prompt_glyph = composer_prompt_glyph(self.is_shell_mode(), ctx.busy, theme);
         if area.height == 1
             && let Some(rs) = &self.reverse_search
         {
-            return self.render_reverse_search_row(
-                rs,
-                area,
-                buf,
-                theme,
-                theme.composer_border,
-                usize::from(area.width),
-            );
+            return self.render_reverse_search_row(rs, area, buf, theme);
         }
         for idx in 0..visible_rows {
             let row_y = area.y.saturating_add(u16::try_from(idx).unwrap_or(0));
@@ -218,12 +203,8 @@ impl ComposerState {
             } else if visual_idx == 0 && self.text.is_empty() {
                 let placeholder = if let Some(msg) = ctx.copy_notice {
                     format!("✓ {msg}")
-                } else if ctx.busy {
-                    "Steer this turn…".to_owned()
-                } else if !ctx.provider_ready {
-                    "Press Enter to connect".to_owned()
                 } else {
-                    "Message medal…".to_owned()
+                    composer_placeholder(ctx.busy, ctx.provider_ready).to_owned()
                 };
                 let clipped =
                     crate::wrap::truncate_str_to_width(&placeholder, usize::from(inner_w));
@@ -242,8 +223,6 @@ impl ComposerState {
                 Rect::new(area.x, sy, area.width, 1),
                 buf,
                 theme,
-                theme.composer_border,
-                usize::from(area.width),
             );
         }
         let rel_row = layout.cursor_row.saturating_sub(scroll_row);
@@ -267,19 +246,12 @@ impl ComposerState {
         buf: &mut Buffer,
         theme: &ThemePalette,
         ctx: ComposerRenderCtx<'_>,
-        border_style: ratatui::style::Style,
         inner_w: u16,
         layout: &VisualLayout,
         visible_rows: usize,
         scroll_row: usize,
     ) {
-        let prompt_glyph = if self.is_shell_mode() {
-            Span::styled("! ", theme.shell_accent)
-        } else if ctx.busy {
-            Span::styled("↳ ", theme.accent)
-        } else {
-            Span::styled("❯ ", theme.user_bar)
-        };
+        let prompt_glyph = composer_prompt_glyph(self.is_shell_mode(), ctx.busy, theme);
 
         for idx in 0..visible_rows {
             let row_y = area
@@ -293,7 +265,7 @@ impl ComposerState {
                 Span::raw("  ")
             };
 
-            let mut spans = vec![Span::styled("│ ", border_style), pfx];
+            let mut spans = vec![pfx];
             let mut content_w = 0usize;
 
             if let Some(vrow) = layout.rows.get(visual_idx)
@@ -320,13 +292,7 @@ impl ComposerState {
                     }
                 }
             } else if visual_idx == 0 && self.text.is_empty() {
-                let placeholder = if ctx.busy {
-                    "Steer this turn…"
-                } else if !ctx.provider_ready {
-                    "Press Enter to connect"
-                } else {
-                    "Message medal…"
-                };
+                let placeholder = composer_placeholder(ctx.busy, ctx.provider_ready);
                 let clipped = crate::wrap::truncate_str_to_width(placeholder, usize::from(inner_w));
                 content_w = display_width(&clipped);
                 spans.push(Span::styled(clipped, theme.dim));
@@ -336,7 +302,6 @@ impl ComposerState {
             if pad > 0 {
                 spans.push(Span::raw(" ".repeat(pad)));
             }
-            spans.push(Span::styled(" │", border_style));
             Line::from(spans).render(Rect::new(area.x, row_y, area.width, 1), buf);
         }
     }
@@ -347,104 +312,111 @@ impl ComposerState {
         row_rect: Rect,
         buf: &mut Buffer,
         theme: &ThemePalette,
-        border_style: ratatui::style::Style,
-        box_w: usize,
     ) -> (u16, u16) {
         let preview = rs
             .matches
             .get(rs.selected)
             .and_then(|&idx| self.history.get(idx))
             .map_or("(no match)", |s| s.lines().next().unwrap_or(""));
-        let inner_search_w = box_w.saturating_sub(4);
+        let inner_search_w = usize::from(row_rect.width).saturating_sub(2);
         let msg = crate::wrap::truncate_str_to_width(
             &format!("(reverse-i-search)`{}`: {preview}", rs.query),
             inner_search_w,
         );
         let pad = inner_search_w.saturating_sub(display_width(&msg));
         Line::from(vec![
-            Span::styled("│ ", border_style),
+            Span::raw("  "),
             Span::styled(msg, theme.info),
             Span::raw(" ".repeat(pad)),
-            Span::styled(" │", border_style),
         ])
         .render(row_rect, buf);
 
         let query_prefix = format!("(reverse-i-search)`{}", rs.query);
         let query_w = display_width(&query_prefix).min(inner_search_w);
+        let max_cx = row_rect.x.saturating_add(row_rect.width.saturating_sub(1));
         let cx = row_rect
             .x
             .saturating_add(2)
-            .saturating_add(u16::try_from(query_w).unwrap_or(0));
+            .saturating_add(u16::try_from(query_w).unwrap_or(0))
+            .min(max_cx);
         (cx, row_rect.y)
+    }
+}
+
+fn composer_prompt_glyph(shell_mode: bool, busy: bool, theme: &ThemePalette) -> Span<'static> {
+    if shell_mode {
+        Span::styled("! ", theme.shell_accent)
+    } else if busy {
+        Span::styled("↳ ", theme.accent)
+    } else {
+        Span::styled("❯ ", theme.user_bar)
+    }
+}
+
+const fn composer_placeholder(busy: bool, provider_ready: bool) -> &'static str {
+    if busy {
+        "Type to steer · Alt+Enter to queue…"
+    } else if !provider_ready {
+        "Press Enter to connect"
+    } else {
+        "Ask anything…"
+    }
+}
+
+fn composer_rule_style_and_badge(
+    shell_mode: bool,
+    policy_mode: PolicyMode,
+    theme: &ThemePalette,
+) -> (Style, Option<(&'static str, Style)>) {
+    if shell_mode {
+        (
+            theme.shell_accent,
+            Some(("Local shell", theme.shell_accent)),
+        )
+    } else if policy_mode == PolicyMode::Plan {
+        (theme.warn, Some(("Plan mode", theme.warn)))
+    } else if policy_mode == PolicyMode::AutoEdit {
+        (theme.success, None)
+    } else if policy_mode == PolicyMode::BypassApprovals {
+        (theme.warn, None)
+    } else if policy_mode == PolicyMode::DangerouslyBypassAll {
+        (theme.error, Some(("YOLO bypass", theme.error)))
+    } else {
+        (theme.rule, None)
     }
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal composer top border renderer"
+    reason = "internal composer top rule renderer"
 )]
-fn render_composer_top_border(
+fn render_composer_top_rule(
     area: Rect,
     buf: &mut Buffer,
-    box_w: usize,
-    shell_mode: bool,
+    left_badge: Option<(&str, Style)>,
     visual_line_count: usize,
     copy_notice: Option<&str>,
-    border_style: ratatui::style::Style,
+    scroll_below: Option<usize>,
+    rule_style: Style,
     theme: &ThemePalette,
 ) {
-    let avail = box_w.saturating_sub(2);
-    let (raw_right, right_style) = if let Some(msg) = copy_notice {
-        (format!(" ✓ {msg} "), theme.success)
+    let owned_right: Option<(String, Style)> = if let Some(msg) = copy_notice {
+        Some((format!("✓ {msg}"), theme.success))
+    } else if let Some(below) = scroll_below.filter(|&n| n > 0) {
+        Some((format!("↓ {below} lines · End"), theme.info))
     } else if visual_line_count > 1 {
-        (format!(" {visual_line_count} lines "), theme.dim)
+        Some((format!("{visual_line_count} lines"), theme.dim))
     } else {
-        (String::new(), theme.dim)
+        None
     };
-    let (right_tag, show_right) = if raw_right.is_empty() {
-        (String::new(), false)
-    } else if copy_notice.is_some() && avail >= 6 {
-        let budget = avail.saturating_sub(2);
-        let clipped = crate::wrap::truncate_str_to_width(&raw_right, budget);
-        let w = display_width(&clipped);
-        (clipped, w > 0 && avail > w + 1)
-    } else {
-        let rw = display_width(&raw_right);
-        let show = avail > rw + 4;
-        (raw_right, show)
-    };
-    let right_w = display_width(&right_tag);
-    let right_suffix_w = if show_right { right_w + 1 } else { 0 };
-
-    let left_budget = avail.saturating_sub(right_suffix_w).saturating_sub(2);
-    let left_tag = if shell_mode && left_budget >= 5 {
-        crate::wrap::truncate_str_to_width(" Local shell ", left_budget)
-    } else {
-        String::new()
-    };
-    let left_used = if left_tag.is_empty() {
-        0
-    } else {
-        1 + display_width(&left_tag)
-    };
-    let mid_dashes = avail
-        .saturating_sub(left_used)
-        .saturating_sub(right_suffix_w);
-
-    let mut spans = vec![Span::styled("╭", border_style)];
-    if !left_tag.is_empty() {
-        spans.push(Span::styled("─", border_style));
-        spans.push(Span::styled(left_tag, theme.dim));
-    }
-    if mid_dashes > 0 {
-        spans.push(Span::styled("─".repeat(mid_dashes), border_style));
-    }
-    if show_right {
-        spans.push(Span::styled(right_tag, right_style));
-        spans.push(Span::styled("─", border_style));
-    }
-    spans.push(Span::styled("╮", border_style));
-    Line::from(spans).render(Rect::new(area.x, area.y, area.width, 1), buf);
+    let right_ref = owned_right.as_ref().map(|(s, st)| (s.as_str(), *st));
+    render_hairline_rule(
+        Rect::new(area.x, area.y, area.width, 1),
+        buf,
+        rule_style,
+        left_badge,
+        right_ref,
+    );
 }
 
 fn expand_tabs(text: &str) -> String {

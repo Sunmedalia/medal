@@ -20,9 +20,9 @@ use crate::transcript::{
     render_entry_progressive,
 };
 use crate::widgets::{
-    has_active_todos, push_streaming_thinking_lines, push_streaming_tool_call_lines,
-    push_streaming_tools_lines_with_owners, render_active_area, render_status_strip,
-    render_todo_strip,
+    has_active_todos, has_status_strip, push_streaming_thinking_lines,
+    push_streaming_tool_call_lines, push_streaming_tools_lines_with_owners, render_active_area,
+    render_queue_strip, render_status_strip, render_todo_strip,
 };
 use crate::wrap::{
     VisualLineMeta, display_width, grapheme_display_width, rewrap_visual_line_with_hit_zones,

@@ -8,7 +8,9 @@ use super::super::{
     truncate_str_to_width, wrap_line_with_meta,
 };
 use super::input_peek::render_tool_input_peek;
-use super::{format_cmd_truncation_badge, format_spill_bytes, tool_verb_label};
+use super::{
+    count_unified_diff_stats, format_cmd_truncation_badge, format_spill_bytes, tool_verb_label,
+};
 
 #[expect(
     clippy::too_many_arguments,
@@ -117,10 +119,29 @@ fn render_tool_stage0_collapsed(
         ("● ", theme.tool_ok)
     };
     let timing = if duration_ms > 0 {
-        format!("  [{}]", format_duration_hundredths(duration_ms))
+        format!("  {}", format_duration_hundredths(duration_ms))
     } else {
         String::new()
     };
+    let diff_stats = effective_output
+        .filter(|full| {
+            matches!(tool_name, "edit_file" | "multi_edit" | "write_file")
+                || looks_like_unified_diff(full)
+        })
+        .and_then(count_unified_diff_stats);
+    let diff_stats_w = diff_stats.map_or(0, |(a, r)| {
+        let mut w = 2usize;
+        if a > 0 {
+            w = w.saturating_add(display_width(&format!("+{a}")));
+        }
+        if a > 0 && r > 0 {
+            w = w.saturating_add(1);
+        }
+        if r > 0 {
+            w = w.saturating_add(display_width(&format!("-{r}")));
+        }
+        w
+    });
     let cmd_truncated = entry.is_command_truncated();
     let header_line_idx = out.len();
     let mut spans = Vec::new();
@@ -136,12 +157,14 @@ fn render_tool_stage0_collapsed(
         .flatten();
     let suffix_w = if in_fullscreen && cmd_truncated {
         let badge_w = cmd_badge.as_deref().map_or(0, |b| display_width(b) + 1);
-        display_width(&timing) + badge_w + display_width(" [Expand] [Inspect]")
+        diff_stats_w + display_width(&timing) + badge_w + display_width(" [Expand] [Inspect]")
     } else if !in_fullscreen && cmd_truncated {
         let chars = entry.command_summary_stats().map_or(0, |(_, c)| c);
-        display_width(&timing) + display_width(&format!(" [+{chars}c · Ctrl+O inspect]"))
+        diff_stats_w
+            + display_width(&timing)
+            + display_width(&format!(" [+{chars}c · Ctrl+O inspect]"))
     } else {
-        display_width(&timing)
+        diff_stats_w + display_width(&timing)
     };
     let summary_budget = usize::from(width)
         .saturating_sub(cur_col.saturating_add(suffix_w))
@@ -153,6 +176,28 @@ fn render_tool_stage0_collapsed(
         push_span_col(&mut spans, &mut cur_col, format!("({rest}"), theme.bold);
     } else {
         push_span_col(&mut spans, &mut cur_col, fitted_summary, theme.bold);
+    }
+    if let Some((added, removed)) = diff_stats {
+        push_span_col(&mut spans, &mut cur_col, "  ".to_owned(), theme.dim);
+        if added > 0 {
+            push_span_col(
+                &mut spans,
+                &mut cur_col,
+                format!("+{added}"),
+                theme.diff_add,
+            );
+        }
+        if added > 0 && removed > 0 {
+            push_span_col(&mut spans, &mut cur_col, " ".to_owned(), theme.dim);
+        }
+        if removed > 0 {
+            push_span_col(
+                &mut spans,
+                &mut cur_col,
+                format!("-{removed}"),
+                theme.diff_del,
+            );
+        }
     }
     if !timing.is_empty() {
         push_span_col(&mut spans, &mut cur_col, timing, theme.tool_meta);
@@ -456,7 +501,7 @@ fn render_tool_stage1_peek(
         &mut header_spans,
         &mut cur_col,
         "[Collapse]".to_owned(),
-        theme.dim,
+        theme.pill_muted,
         EntryClickAction::ToggleCollapse,
         header_line_idx,
         hit_zones,
@@ -596,7 +641,7 @@ fn render_tool_stage1_peek(
         &mut f_spans,
         &mut f_col,
         "[Collapse]".to_owned(),
-        theme.dim,
+        theme.pill_muted,
         EntryClickAction::ToggleCollapse,
         footer_line_idx,
         hit_zones,

@@ -151,6 +151,9 @@ impl SessionController {
             let trust = parse_bool_setting(value)?;
             return self.reload_from_disk(Some(trust)).await;
         }
+        if key == "theme" {
+            return self.apply_theme_setting(value.trim());
+        }
 
         let mut glob = self.writable_global_config()?;
         let trimmed = value.trim();
@@ -228,6 +231,30 @@ impl SessionController {
             }
         };
         Ok(msg)
+    }
+
+    fn apply_theme_setting(&mut self, trimmed: &str) -> Result<String, CliError> {
+        let preset = medal_tui::ThemePreset::parse(trimmed).ok_or_else(|| {
+            CliError::Parse(format!(
+                "unknown theme preset '{trimmed}'; expected auto, dark, light, high_contrast, or truecolor"
+            ))
+        })?;
+        if self.cfg.ephemeral {
+            self.cfg.tui.theme.preset = preset;
+            self.cfg.tui_theme.preset = preset;
+            return Ok(format!(
+                "Switched theme to {} (--ephemeral: config.toml unchanged)",
+                preset.label()
+            ));
+        }
+        let mut glob = self.writable_global_config()?;
+        let tui_entry = glob.tui.get_or_insert_with(Default::default);
+        let theme_entry = tui_entry.theme.get_or_insert_with(Default::default);
+        theme_entry.preset = preset;
+        self.save_setting("tui", Some("theme"), &glob)?;
+        self.cfg.tui.theme.preset = preset;
+        self.cfg.tui_theme.preset = preset;
+        Ok(format!("Saved tui.theme.preset = {}", preset.label()))
     }
 
     fn apply_tui_setting(

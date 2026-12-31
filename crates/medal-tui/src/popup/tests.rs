@@ -138,8 +138,9 @@ fn picker_box_sizes_exact_rows_scrolls_short_terminals_and_aligns_highlights() {
         |m| (m.model_id.clone(), m.provider_id.clone(), false),
         " hint ",
     );
-    // 选中行（row 2）不应因为复合 key 的前缀偏移把 highlight 错标，且紧接着就是快捷键提示（row 3）
-    assert_eq!(buf.cell((2, 3)).unwrap().symbol(), "h");
+    // 选中行（row 2）不应因为复合 key 的前缀偏移把 highlight 错标，且底栏为细线 + 快捷键提示（row 3）
+    assert_eq!(buf.cell((0, 3)).unwrap().symbol(), "─");
+    assert_eq!(buf.cell((3, 3)).unwrap().symbol(), "h");
 
     // 矮终端下即使 selected > visible_rows，选中项仍能滚动进入可见窗口
     let mut full_picker = PickerState::new("Switch Model", picker.items.clone(), false);
@@ -180,15 +181,19 @@ fn help_overlay_only_styles_shortcut_header_rows_when_scrolled() {
     let area = Rect::new(0, 0, 80, 6);
     let mut un_scrolled = Buffer::empty(area);
     render_help_overlay(0, &cmds, area, &mut un_scrolled, &theme);
-    assert_eq!(un_scrolled.cell((2, 1)).unwrap().style().fg, theme.info.fg);
+    assert_eq!(
+        un_scrolled.cell((2, 1)).unwrap().style().fg,
+        theme.card_title.fg
+    );
+    assert_eq!(
+        un_scrolled.cell((2, 2)).unwrap().style().fg,
+        theme.key_hint.fg
+    );
 
     let mut buf = Buffer::empty(area);
-    render_help_overlay(4, &cmds, area, &mut buf, &theme);
-    assert_ne!(buf.cell((2, 1)).unwrap().style().fg, theme.info.fg);
-    assert_eq!(
-        buf.cell((2, 1)).unwrap().style().fg,
-        Some(ratatui::style::Color::Reset)
-    );
+    render_help_overlay(6, &cmds, area, &mut buf, &theme);
+    assert_eq!(buf.cell((2, 1)).unwrap().symbol(), "/");
+    assert_eq!(buf.cell((2, 1)).unwrap().style().fg, theme.accent.fg);
 }
 
 #[test]
@@ -274,7 +279,7 @@ fn autocomplete_matches_aliases_quotes_spaces_and_scrolls_short_terminal() {
     let area = Rect::new(0, 0, 40, 5);
     let mut buf = Buffer::empty(area);
     popup.render(area, &mut buf, &theme);
-    assert_eq!(buf.cell((39, 0)).unwrap().symbol(), " ");
+    assert_eq!(buf.cell((39, 0)).unwrap().symbol(), "─");
     let rows: String = (1..4)
         .map(|y| {
             (0..40)
@@ -499,7 +504,7 @@ fn effort_quick_select_renders_distinct_meters_and_styles() {
     assert!(row_str(1).contains("●○○○○ low"), "{}", row_str(1));
     assert!(row_str(2).contains("✓ ●●●○○ high"), "{}", row_str(2));
     assert!(row_str(3).contains("●●●●● max"), "{}", row_str(3));
-    // Unselected rows use per-level distinct dot colors
-    assert_eq!(buf.cell((4, 1)).unwrap().style().fg, theme.effort_low.fg);
-    assert_eq!(buf.cell((4, 3)).unwrap().style().fg, theme.effort_max.fg);
+    // Unselected rows use per-level distinct dot colors (2 pad + 2 sel_mark + 2 active_mark = col 6)
+    assert_eq!(buf.cell((6, 1)).unwrap().style().fg, theme.effort_low.fg);
+    assert_eq!(buf.cell((6, 3)).unwrap().style().fg, theme.effort_max.fg);
 }

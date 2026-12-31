@@ -10,6 +10,8 @@ mod text_ops;
 
 use std::cell::RefCell;
 
+use medal_protocol::PolicyMode;
+
 use render::CachedVisualLayout;
 
 pub use text_ops::{SingleLineInput, next_grapheme_boundary, prev_grapheme_boundary};
@@ -43,10 +45,14 @@ pub struct ComposerRenderCtx<'a> {
     pub busy: bool,
     /// 当前模型的 Provider 凭据是否已配置就绪。
     pub provider_ready: bool,
+    /// 当前权限策略模式（驱动细线微妙着色与 Plan/YOLO 标签）。
+    pub policy_mode: PolicyMode,
     /// 当前斜杠命令内联参数提示（灰字占位，如 `"[focus]"`）。
     pub inline_hint: Option<&'a str>,
-    /// 临时复制反馈提示（显示在输入区顶部边框右侧）。
+    /// 临时复制反馈提示（显示在输入区顶部细线右侧）。
     pub copy_notice: Option<&'a str>,
+    /// 全屏模式下未贴底时下方剩余行数（在顶细线右侧提示 `↓ N lines · End`）。
+    pub scroll_below: Option<usize>,
 }
 
 /// 多行交互输入编辑器状态机。
@@ -91,9 +97,9 @@ impl ComposerState {
         }
     }
 
-    /// 计算输入区域可用正文列宽（与 `desired_height`、`render` 及按键移动统一对齐）。
+    /// 计算输入区域可用正文列宽（无左右竖框，仅预留左侧 2 列提示符，与 `desired_height`、`render` 及按键移动统一对齐）。
     pub const fn inner_width_for(total_width: u16) -> u16 {
-        let w = total_width.saturating_sub(6);
+        let w = total_width.saturating_sub(2);
         if w < 1 { 1 } else { w }
     }
 
