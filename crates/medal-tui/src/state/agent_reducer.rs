@@ -48,13 +48,7 @@ impl TuiState {
                 self.on_model_tool_call_dropped(&call_id);
             }
             AgentEvent::ModelThinkingDelta { delta, .. } => {
-                self.turn.retry_status = None;
-                if self.turn.thinking_started_tick.is_none() {
-                    self.turn.thinking_started_tick = Some(self.tick_count);
-                    self.turn.thinking_started_ms = Some(self.elapsed_ms);
-                }
-                self.turn.thinking_bytes = self.turn.thinking_bytes.saturating_add(delta.len());
-                self.turn.thinking_buf.push_str(&delta);
+                self.append_thinking(&delta);
             }
             AgentEvent::ModelTextDelta { delta, .. } => {
                 self.turn.retry_status = None;
@@ -251,22 +245,14 @@ impl TuiState {
             if existing.tool_name.is_empty()
                 && let Some(n) = name
             {
-                existing.tool_name = n;
+                existing.set_tool_name(n);
             }
             if !args_delta.is_empty() {
                 existing.append_args(args_delta);
             }
             return;
         }
-        let mut st = StreamingToolCallState {
-            call_id: cid,
-            tool_name: name.unwrap_or_default(),
-            args_buf: String::new(),
-            args_bytes: 0,
-            started_ms: self.elapsed_ms,
-            preview_hint: None,
-            preview_finalized: false,
-        };
+        let mut st = StreamingToolCallState::new(cid, name.unwrap_or_default(), self.elapsed_ms);
         if !args_delta.is_empty() {
             st.append_args(args_delta);
         }
@@ -593,11 +579,34 @@ impl TuiState {
         }
     }
 
+    fn append_thinking(&mut self, delta: &str) {
+        self.turn.retry_status = None;
+        if self.turn.thinking_started_tick.is_none() {
+            self.turn.thinking_started_tick = Some(self.tick_count);
+            self.turn.thinking_started_ms = Some(self.elapsed_ms);
+        }
+        self.turn.thinking_bytes = self.turn.thinking_bytes.saturating_add(delta.len());
+        if self.turn.thinking_buf.is_empty() {
+            self.thinking_newlines = 0;
+        }
+        self.thinking_newlines += delta.bytes().filter(|&b| b == b'\n').count();
+        self.turn.thinking_buf.push_str(delta);
+    }
+
+    pub(crate) fn thinking_line_count(&self) -> usize {
+        let text = &self.turn.thinking_buf;
+        if text.is_empty() {
+            return 0;
+        }
+        self.thinking_newlines + usize::from(!text.ends_with('\n'))
+    }
+
     fn flush_pending_thinking(&mut self, width: u16) {
         if self.turn.thinking_buf.is_empty() {
             return;
         }
         self.fullscreen.clear_selection();
+        let line_count = self.thinking_line_count();
         let text = std::mem::take(&mut self.turn.thinking_buf);
         let started_ms = self
             .turn
@@ -606,7 +615,6 @@ impl TuiState {
             .unwrap_or(self.elapsed_ms);
         let _ = self.turn.thinking_started_tick.take();
         let duration_ms = self.elapsed_ms.saturating_sub(started_ms);
-        let line_count = text.lines().count().max(1);
         let entry = TranscriptEntry::Thinking {
             text,
             duration_ms,

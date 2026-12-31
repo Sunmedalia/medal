@@ -25,8 +25,7 @@ pub struct StreamingToolCallState {
     pub started_ms: u64,
     /// 从半成品 JSON 中增量提取的关键字段摘要（如 `path` / `command` / `pattern`）。
     pub preview_hint: Option<String>,
-    /// `preview_hint` 对应的 JSON 字符串值是否已见到闭合引号（未闭合前持续增量刷新）。
-    pub(super) preview_finalized: bool,
+    scanner: PreviewScanner,
 }
 
 impl StreamingToolCallState {
@@ -39,14 +38,15 @@ impl StreamingToolCallState {
             args_bytes: 0,
             started_ms,
             preview_hint: None,
-            preview_finalized: false,
+            scanner: PreviewScanner::default(),
         }
     }
 
     /// 追加新的 JSON 入参片段并增量提取可读目标摘要。
     pub fn append_args(&mut self, delta: &str) {
         self.args_bytes = self.args_bytes.saturating_add(delta.len());
-        if self.args_buf.len() < MAX_STREAMING_TOOL_ARGS_BYTES {
+        let start = self.args_buf.len();
+        if start < MAX_STREAMING_TOOL_ARGS_BYTES {
             let room = MAX_STREAMING_TOOL_ARGS_BYTES - self.args_buf.len();
             if delta.len() <= room {
                 self.args_buf.push_str(delta);
@@ -58,12 +58,25 @@ impl StreamingToolCallState {
                 self.args_buf.push_str(&delta[..end]);
             }
         }
-        if !self.preview_finalized
-            && let Some((hint, closed)) =
-                extract_tool_call_preview_hint(&self.tool_name, &self.args_buf)
+        self.update_preview(start);
+    }
+
+    // 某些提供商在参数片段后才发出工具名。此时按正确的字段优先级重放已有前缀一次。
+    pub(super) fn set_tool_name(&mut self, name: String) {
+        self.tool_name = name;
+        self.scanner = PreviewScanner::default();
+        self.preview_hint = None;
+        self.update_preview(0);
+    }
+
+    fn update_preview(&mut self, start: usize) {
+        if start < self.args_buf.len()
+            && self.scanner.best_rank != Some(0)
+            && let Some(hint) =
+                self.scanner
+                    .scan(&self.args_buf, start, preview_keys(&self.tool_name))
         {
             self.preview_hint = Some(hint);
-            self.preview_finalized = closed;
         }
     }
 
@@ -195,8 +208,8 @@ impl TurnRuntimeState {
     }
 }
 
-fn extract_tool_call_preview_hint(tool_name: &str, raw_json: &str) -> Option<(String, bool)> {
-    let keys: &[&str] = match tool_name {
+fn preview_keys(tool_name: &str) -> &'static [&'static str] {
+    match tool_name {
         "read_file" | "list_dir" | "edit_file" | "multi_edit" | "write_file" => &["path"],
         "shell_exec" | "shell_bg_start" => &["command"],
         "shell_bg_poll" | "shell_bg_stop" => &["job_id"],
@@ -204,67 +217,96 @@ fn extract_tool_call_preview_hint(tool_name: &str, raw_json: &str) -> Option<(St
         "ask_user" => &["question"],
         "spawn_subagent" => &["task", "prompt"],
         _ => &["path", "command", "pattern", "query", "url"],
-    };
-    for &key in keys {
-        if let Some((val, closed)) = extract_partial_json_string_field(raw_json, key) {
-            let single = medal_protocol::collapse_whitespace_preview(&val, 128);
-            if !single.is_empty() {
-                return Some((single, closed));
-            }
-        }
     }
-    None
 }
 
-fn extract_partial_json_string_field(raw: &str, key: &str) -> Option<(String, bool)> {
-    let pattern = format!("\"{key}\"");
-    let mut offset = 0usize;
-    while let Some(rel) = raw.get(offset..)?.find(&pattern) {
-        let pos = offset + rel;
-        offset = pos + pattern.len();
-        // 跳过出现在先前字符串值内部被反斜杠转义的 `\"key\"`
-        let backslashes = raw[..pos].bytes().rev().take_while(|&b| b == b'\\').count();
-        if backslashes % 2 == 1 {
-            continue;
-        }
-        // 紧随键名之后（仅允许空白）必须直接是冒号 `:`，避免误跨到后续字段
-        let Some(after_colon) = raw
-            .get(pos + pattern.len()..)
-            .map(str::trim_start)
-            .and_then(|s| s.strip_prefix(':'))
-        else {
-            continue;
-        };
-        let Some(body) = after_colon.trim_start().strip_prefix('"') else {
-            continue;
-        };
+// 只识别预览所需的字符串字段，保留跨分片的引号和转义状态。
+// 不解析工具输入或改变发给运行时的参数。
+#[derive(Debug, Clone, Default)]
+struct PreviewScanner {
+    phase: PreviewPhase,
+    // 保留已闭合字段的优先级，避免分片顺序影响 grep 等多字段工具的摘要。
+    best_rank: Option<usize>,
+    escaped: bool,
+    value: String,
+}
 
-        let mut out = String::new();
-        let mut chars = body.chars();
-        let mut closed = false;
-        while let Some(ch) = chars.next() {
-            match ch {
-                '"' => {
-                    closed = true;
-                    break;
+#[derive(Debug, Clone, Copy, Default)]
+enum PreviewPhase {
+    #[default]
+    Outside,
+    Quoted(usize),
+    Colon(usize),
+    OpeningQuote(usize),
+    Value(usize),
+}
+
+impl PreviewScanner {
+    fn scan(&mut self, raw: &str, start: usize, keys: &[&str]) -> Option<String> {
+        use PreviewPhase::{Colon, OpeningQuote, Outside, Quoted, Value};
+        let mut best = None;
+        for (offset, ch) in raw[start..].char_indices() {
+            let i = start + offset;
+            match self.phase {
+                Quoted(from) => {
+                    if self.escaped {
+                        self.escaped = false;
+                    } else if ch == '\\' {
+                        self.escaped = true;
+                    } else if ch == '"' {
+                        self.phase = keys
+                            .iter()
+                            .position(|&key| Some(key) == raw.get(from..i))
+                            .map_or(Outside, Colon);
+                    }
                 }
-                '\\' => match chars.next() {
-                    Some('n' | 't') => out.push(' '),
-                    Some('r') => {}
-                    Some(esc) => out.push(esc),
-                    None => break,
-                },
-                other => out.push(other),
-            }
-            if out.len() >= 96 {
-                break;
+                Colon(rank) if ch == ':' => self.phase = OpeningQuote(rank),
+                OpeningQuote(rank) if ch == '"' => {
+                    self.value.clear();
+                    self.phase = Value(rank);
+                }
+                Colon(_) | OpeningQuote(_) if ch.is_whitespace() => {}
+                Value(rank) => {
+                    if !self.escaped && ch == '"' {
+                        if rank < self.best_rank.unwrap_or(keys.len())
+                            && !self.value.trim().is_empty()
+                        {
+                            best = Some(medal_protocol::collapse_whitespace_preview(
+                                &self.value,
+                                128,
+                            ));
+                            self.best_rank = Some(rank);
+                            if rank == 0 {
+                                break;
+                            }
+                        }
+                        self.phase = Outside;
+                    } else if !self.escaped && ch == '\\' {
+                        self.escaped = true;
+                    } else {
+                        let escaped = std::mem::take(&mut self.escaped);
+                        if self.value.len() < 96 {
+                            match (escaped, ch) {
+                                (true, 'n' | 't') => self.value.push(' '),
+                                (true, 'r') => {}
+                                _ => self.value.push(ch),
+                            }
+                        }
+                    }
+                }
+                _ => self.phase = if ch == '"' { Quoted(i + 1) } else { Outside },
             }
         }
-        // 只有在字段值已闭合或足够长时返回；未闭合时允许调用方继续增量刷新
-        if closed || out.len() >= 16 {
-            return Some((out, closed));
+        if let Value(rank) = self.phase
+            && rank < self.best_rank.unwrap_or(keys.len())
+            && self.value.len() >= 16
+            && !self.value.trim().is_empty()
+        {
+            return Some(medal_protocol::collapse_whitespace_preview(
+                &self.value,
+                128,
+            ));
         }
-        return None;
+        best
     }
-    None
 }
