@@ -111,6 +111,10 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
         resolved.read_only = true;
         resolved.policy_mode = PolicyMode::Plan;
         resolved.explicit_cli_mode = true;
+        // 避免 `medal --yolo review` 或配置文件 `policy_mode = "yolo"` 导致只读 review 运行在 NoopSandbox 上
+        if resolved.security.sandbox != Some(false) {
+            resolved.sandbox_enabled = true;
+        }
     }
 
     let resume_id = if matches!(cli.command, Some(CliCommand::Resume { .. })) {
@@ -621,6 +625,7 @@ pub(crate) fn make_wiring_options(
 ) -> SessionWiringOptions {
     SessionWiringOptions {
         interactive,
+        auto_title: interactive,
         catalog: Some(catalog.clone()),
         auth_store: Some(auth_store.clone()),
         global_cfg: global_cfg.cloned(),

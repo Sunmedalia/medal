@@ -15,10 +15,17 @@ pub enum PolicyModeArg {
     Plan,
     /// 自动编辑模式：工作区内文件读写自动放行，Shell 与高危能力仍需确认。
     AutoEdit,
-    /// 跳过人工弹窗模式：自动放行 `Ask`，但严格保留 `Deny` 与 `HardDeny`。
+    /// 沙箱内自动审批模式（`auto`，兼容 `bypass-approvals`）：自动放行 `Ask`，严格保留 `Deny` 与 `HardDeny`。
+    #[value(name = "auto", alias = "bypass-approvals", alias = "full-auto")]
     BypassApprovals,
-    /// 全量 Bypass 模式：跳过 `Ask` 与软 `Deny`，仅保留不可绕过的 `HardDeny` 红线。
-    DangerouslyBypassAll,
+    /// 真 YOLO 模式（`yolo`，对标 Codex `--yolo`）：跳过 `Ask` 与软 `Deny` 且关闭 OS 进程沙箱（保留内核级 `HardDeny`）。
+    #[value(
+        name = "yolo",
+        alias = "bypass-all",
+        alias = "dangerously-bypass-all",
+        alias = "dangerously-bypass-approvals-and-sandbox"
+    )]
+    Yolo,
 }
 
 impl From<PolicyModeArg> for PolicyMode {
@@ -28,7 +35,7 @@ impl From<PolicyModeArg> for PolicyMode {
             PolicyModeArg::Plan => Self::Plan,
             PolicyModeArg::AutoEdit => Self::AutoEdit,
             PolicyModeArg::BypassApprovals => Self::BypassApprovals,
-            PolicyModeArg::DangerouslyBypassAll => Self::DangerouslyBypassAll,
+            PolicyModeArg::Yolo => Self::Yolo,
         }
     }
 }
@@ -145,9 +152,14 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub full_auto: bool,
 
-    /// 跳过人工确认与软拒绝（`DangerouslyBypassAll`，仍强制执行 `HardDeny` 红线）。
-    #[arg(long, visible_alias = "yolo", global = true)]
-    pub dangerously_skip_permissions: bool,
+    /// Codex 风格真 YOLO 预设：关闭 OS 进程沙箱并跳过人工确认与软拒绝（`PolicyMode::Yolo`，仍保留内核级 `HardDeny` 红线）。
+    #[arg(
+        long,
+        visible_alias = "dangerously-bypass-approvals-and-sandbox",
+        alias = "dangerously-skip-permissions",
+        global = true
+    )]
+    pub yolo: bool,
 
     /// Claude 风格非交互打印模式：执行单轮提示词后退出（支持管道输入）。
     #[arg(short = 'p', long, global = true)]
@@ -457,6 +469,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn parses_positional_prompts_aliases_and_subcommands_cleanly() {
         use clap::CommandFactory;
         Cli::command().debug_assert();
@@ -535,8 +548,22 @@ mod tests {
         ));
 
         let yolo = Cli::try_parse_from(["medal", "--yolo", "--permission-mode", "plan"]).unwrap();
-        assert!(yolo.dangerously_skip_permissions);
+        assert!(yolo.yolo);
         assert_eq!(yolo.mode, Some(PolicyModeArg::Plan));
+
+        let codex_yolo =
+            Cli::try_parse_from(["medal", "--dangerously-bypass-approvals-and-sandbox"]).unwrap();
+        assert!(codex_yolo.yolo);
+
+        let claude_yolo = Cli::try_parse_from(["medal", "--dangerously-skip-permissions"]).unwrap();
+        assert!(claude_yolo.yolo);
+
+        let legacy_yolo_mode =
+            Cli::try_parse_from(["medal", "--mode", "dangerously-bypass-all"]).unwrap();
+        assert_eq!(legacy_yolo_mode.mode, Some(PolicyModeArg::Yolo));
+
+        let legacy_bypass = Cli::try_parse_from(["medal", "--mode", "bypass-approvals"]).unwrap();
+        assert_eq!(legacy_bypass.mode, Some(PolicyModeArg::BypassApprovals));
 
         let cont = Cli::try_parse_from(["medal", "-c"]).unwrap();
         assert!(cont.continue_session);

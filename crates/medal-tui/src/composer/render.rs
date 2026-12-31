@@ -366,7 +366,7 @@ fn composer_prompt_glyph(
 ) -> Span<'static> {
     // 权限名称只在状态栏显示。绕过审批时，即使隐藏状态栏也保留提示色。
     let style = match ctx.policy_mode {
-        PolicyMode::DangerouslyBypassAll => theme.error,
+        PolicyMode::Yolo => theme.error,
         PolicyMode::BypassApprovals => theme.warn,
         _ if shell_mode => theme.shell_accent,
         _ if ctx.busy => theme.accent,

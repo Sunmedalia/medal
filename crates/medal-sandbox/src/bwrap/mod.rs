@@ -31,9 +31,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::env::{
     PROTECTED_GIT_SUBPATH_RELS, SandboxEnvPolicy, canonicalize_or_parent,
-    default_denied_read_paths, expand_allow_read_paths, expand_host_socket_paths,
-    expand_protected_path, is_symlink, resolve_git_worktree_info,
+    default_denied_read_paths, default_protected_workspace_subpaths, expand_allow_read_paths,
+    expand_host_socket_paths, expand_protected_path, is_symlink, resolve_git_worktree_info,
 };
+use crate::landlock::DEFAULT_BLOCKED_SECCOMP_SYSCALLS;
+use crate::linux_helper::resolve_builtin_linux_helper;
 use crate::path_guard::WorkspacePathGuard;
 use crate::process::ResourceLimits;
 
@@ -110,6 +112,12 @@ pub struct BubblewrapConfig {
     pub new_session: bool,
     /// 若设置为 `Some(bool)`，将强制覆盖单次命令请求的网络开关。
     pub allow_network_override: Option<bool>,
+    /// 是否在 `bwrap` 命名空间内部叠加内置 Seccomp-BPF 系统调用过滤（默认 `true`，仅当存在内置自派发执行器时启用）。
+    pub apply_seccomp: bool,
+    /// Seccomp-BPF 阻断的高危系统调用名称列表。
+    pub blocked_syscalls: Vec<String>,
+    /// 内置单二进制自派发执行器路径（用于 `bwrap` 内 Seccomp-BPF 与 `--unshare-net` 代理桥接）。
+    pub builtin_helper_binary: Option<PathBuf>,
 }
 
 impl Default for BubblewrapConfig {
@@ -123,7 +131,7 @@ impl Default for BubblewrapConfig {
             mask_tmpfs_size_bytes: DEFAULT_MASK_TMPFS_SIZE_BYTES,
             extra_writable_paths: Vec::new(),
             extra_read_only_paths: Vec::new(),
-            protected_read_only_subpaths: vec![PathBuf::from(".git")],
+            protected_read_only_subpaths: default_protected_workspace_subpaths(false),
             protected_mountpoint_pins: Vec::new(),
             denied_read_paths: Vec::new(),
             allow_read_paths: Vec::new(),
@@ -138,6 +146,12 @@ impl Default for BubblewrapConfig {
             die_with_parent: true,
             new_session: true,
             allow_network_override: None,
+            apply_seccomp: true,
+            blocked_syscalls: DEFAULT_BLOCKED_SECCOMP_SYSCALLS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            builtin_helper_binary: resolve_builtin_linux_helper(),
         }
     }
 }
@@ -221,7 +235,8 @@ impl BubblewrapSandbox {
             {
                 continue;
             }
-            if config.allow_unix_sockets.contains(&resolved) {
+            if config.allow_unix_sockets.contains(&resolved) && args::is_host_unix_socket(&resolved)
+            {
                 continue;
             }
             if !denied_reads.contains(&resolved) {
@@ -438,7 +453,7 @@ impl ExecutionSandbox for BubblewrapSandbox {
         spec: CommandSpec,
         cancel: CancellationToken,
     ) -> Result<CommandOutput, SandboxError> {
-        let cmd = self.build_bwrap_command(&spec)?;
+        let (cmd, _proxy_bridge) = self.build_bwrap_command(&spec)?;
         crate::process::run_command(cmd, spec.timeout, cancel).await
     }
 
@@ -449,7 +464,7 @@ impl ExecutionSandbox for BubblewrapSandbox {
         cancel: CancellationToken,
         on_chunk: Arc<dyn Fn(bool, &str) + Send + Sync>,
     ) -> Result<CommandOutput, SandboxError> {
-        let cmd = self.build_bwrap_command(&spec)?;
+        let (cmd, _proxy_bridge) = self.build_bwrap_command(&spec)?;
         crate::process::run_command_streaming(cmd, spec.timeout, cancel, Some(on_chunk)).await
     }
 
@@ -468,7 +483,7 @@ impl ExecutionSandbox for BubblewrapSandbox {
             spec.program = pty_prog;
             spec.args = pty_args;
         }
-        let cmd = self.build_bwrap_command(&spec)?;
+        let (cmd, _proxy_bridge) = self.build_bwrap_command(&spec)?;
         crate::process::run_command_with_io(cmd, io, spec.timeout, cancel, on_chunk).await
     }
 
@@ -511,10 +526,17 @@ impl ExecutionSandbox for BubblewrapSandbox {
 
 #[cfg(target_os = "linux")]
 impl BubblewrapSandbox {
+    #[allow(clippy::too_many_lines)]
     fn build_bwrap_command(
         &self,
         spec: &CommandSpec,
-    ) -> Result<tokio::process::Command, SandboxError> {
+    ) -> Result<
+        (
+            tokio::process::Command,
+            Option<crate::linux_helper::HostProxyUdsBridge>,
+        ),
+        SandboxError,
+    > {
         let safe_cwd = self.guard.validate(&spec.cwd, PathAccess::Read)?;
         if spec.bypass_sandbox {
             if self.config.read_only_workspace {
@@ -529,7 +551,7 @@ impl BubblewrapSandbox {
             let mut cmd = tokio::process::Command::new(&program);
             cmd.args(&prog_args).current_dir(safe_cwd);
             crate::env::apply_bypass_env_clear(&mut cmd, &self.config.env_policy, &spec.env);
-            return Ok(cmd);
+            return Ok((cmd, None));
         }
 
         let allow_network = self
@@ -537,11 +559,11 @@ impl BubblewrapSandbox {
             .allow_network_override
             .unwrap_or(spec.allow_network);
 
-        let prepared = self.prepare_bwrap_mounts()?;
+        let prepared = self.prepare_bwrap_mounts_for_spec(spec)?;
 
         let mut denied_dirs = Vec::new();
         let mut denied_files = Vec::new();
-        for path in &self.config.denied_read_paths {
+        for path in &prepared.effective_denied_reads {
             if let Ok(meta) = std::fs::metadata(path) {
                 if meta.is_dir() {
                     denied_dirs.push(path.clone());
@@ -557,7 +579,18 @@ impl BubblewrapSandbox {
             allow_network,
         );
 
-        let args = build_bwrap_args_with_hardening(
+        let proxy_bridge = if !allow_network
+            && let Some(host_proxy_port) = spec.sandbox_overrides.local_proxy_port
+            && prepared.effective_cfg.builtin_helper_binary.is_some()
+        {
+            Some(crate::linux_helper::HostProxyUdsBridge::start(
+                host_proxy_port,
+            )?)
+        } else {
+            None
+        };
+
+        let args = args::build_bwrap_args_with_hardening_and_bridge(
             self.guard.canonical_root(),
             &safe_cwd,
             &prepared.existing_extra,
@@ -568,7 +601,10 @@ impl BubblewrapSandbox {
             &prepared.effective_cfg,
             spec,
             allow_network,
-        );
+            proxy_bridge
+                .as_ref()
+                .map(crate::linux_helper::HostProxyUdsBridge::socket_path),
+        )?;
 
         let mut cmd = tokio::process::Command::new(&self.config.bwrap_path);
         cmd.args(&args);
@@ -578,6 +614,6 @@ impl BubblewrapSandbox {
             &spec.env,
             allow_network,
         );
-        Ok(cmd)
+        Ok((cmd, proxy_bridge))
     }
 }

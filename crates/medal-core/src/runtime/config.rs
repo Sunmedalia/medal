@@ -77,9 +77,11 @@ pub struct RuntimeConfig {
     pub synthesize_on_max_steps: bool,
     /// 是否向策略上下文声明已启用 OS 沙箱（默认 `true`）。
     pub sandbox_enabled: bool,
+    /// CLI 是否显式锁定了 OS 沙箱开启（如 `--sandbox` / `--full-auto`；为 `true` 时 `/fork` 绝不恢复 `PolicyMode::Yolo`）。
+    pub sandbox_locked_on: bool,
     /// `/fork` 或 `/rewind` 时是否从目标历史分支恢复策略模式（默认 `true`）。
     pub restore_mode_on_fork: bool,
-    /// `/fork` 或 `/rewind` 时是否允许恢复 `BypassApprovals` / `DangerouslyBypassAll` 高权限模式（默认 `true`）。
+    /// `/fork` 或 `/rewind` 时是否允许恢复 `BypassApprovals` / `Yolo` 高权限模式（默认 `true`）。
     pub restore_bypass_modes_on_fork: bool,
     /// 是否已将当前会话锁定为只读安全基线（为 `true` 时 `/fork` 绝不提权修改策略模式，默认 `false`）。
     pub read_only_locked: bool,
@@ -87,6 +89,10 @@ pub struct RuntimeConfig {
     pub lock_model_on_fork: bool,
     /// `/fork` 或 `/rewind` 时是否锁定当前思考配置不随历史分支回退（默认 `false`）。
     pub lock_thinking_on_fork: bool,
+    /// 新建会话时是否延迟落盘（默认 `false`；设为 `true` 时打开新对话不创建会话文件与锁，直到发送首条用户消息才持久化）。
+    pub defer_session_persistence: bool,
+    /// 是否在首条用户消息提交后异步调用模型生成简短会话标题（默认 `false`，交互式 CLI 启用）。
+    pub auto_title: bool,
 }
 
 impl Default for RuntimeConfig {
@@ -120,11 +126,14 @@ impl Default for RuntimeConfig {
             allow_user_questions: false,
             synthesize_on_max_steps: true,
             sandbox_enabled: true,
+            sandbox_locked_on: false,
             restore_mode_on_fork: true,
             restore_bypass_modes_on_fork: true,
             read_only_locked: false,
             lock_model_on_fork: false,
             lock_thinking_on_fork: false,
+            defer_session_persistence: false,
+            auto_title: false,
         }
     }
 }

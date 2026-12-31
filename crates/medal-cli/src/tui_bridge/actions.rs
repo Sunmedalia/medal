@@ -127,7 +127,10 @@ pub(super) async fn dispatch_actions(
             TuiAction::SetPolicyMode(target) => request_policy_mode_async(target, ctx).await?,
             TuiAction::SwitchModel(spec) => switch_model_live(&spec, ctx).await?,
             TuiAction::SwitchSession(sid) => switch_session_live(sid, None, ctx).await?,
-            TuiAction::ForkToEntry(entry_id) => fork_to_entry_live(entry_id, ctx).await?,
+            TuiAction::ForkToEntry {
+                entry_id,
+                restored_input,
+            } => fork_to_entry_live(entry_id, restored_input, ctx).await?,
             other => dispatch_overlay_or_session_action(other, ctx).await?,
         }
     }
@@ -461,6 +464,27 @@ pub(super) async fn request_policy_mode_async(
             },
             width,
         );
+        return Ok(());
+    }
+    if target == PolicyMode::Yolo || ctx.ctrl.policy_mode == PolicyMode::Yolo {
+        if ctx.state.is_busy() || ctx.state.compacting {
+            emit_slash_notice(
+                ctx,
+                "cannot toggle YOLO mode while a turn is running — wait or press Esc",
+                true,
+            );
+            return Ok(());
+        }
+        let mut sink =
+            super::TuiCommandSink::new(ctx.ctrl.cfg.catalog_entry.pricing, "/mode", false);
+        match ctx.ctrl.set_policy_mode_live(target, &mut sink).await {
+            Ok(()) => {
+                tui_ops::refresh_all_ui_snapshots(ctx, None).await;
+            }
+            Err(err) => {
+                emit_slash_notice(ctx, err.to_string(), true);
+            }
+        }
         return Ok(());
     }
     ctx.ctrl.wired.handle.set_policy_mode(target).await?;

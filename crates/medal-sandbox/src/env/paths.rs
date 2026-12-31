@@ -49,6 +49,19 @@ pub(crate) struct GitWorktreeInfo {
 pub(crate) const PROTECTED_GIT_SUBPATH_RELS: &[&str] =
     &["hooks", "config", "config.worktree", "info"];
 
+/// 工作区内始终强制只读保护的 Agent 控制目录与项目配置文件（对应 Codex 的 `.codex` / `.agents`）。
+pub fn protected_workspace_control_subpaths() -> Vec<PathBuf> {
+    vec![PathBuf::from(".medal"), PathBuf::from(".medal.toml")]
+}
+
+/// 根据 `allow_git_write` 返回工作区内默认需要保持 OS 级只读保护的子路径集合
+/// （涵盖 Git 元数据/hooks 及 `.medal` / `.medal.toml` 控制面）。
+pub fn default_protected_workspace_subpaths(allow_git_write: bool) -> Vec<PathBuf> {
+    let mut out = protected_git_subpaths(allow_git_write);
+    out.extend(protected_workspace_control_subpaths());
+    out
+}
+
 /// 根据 `allow_git_write` 返回工作区内需要保持只读保护的 Git 子路径集合。
 ///
 /// - `false`（默认）：保护整个 `.git` 目录；
@@ -456,11 +469,26 @@ fn expand_user_or_workspace_path(
     workspace_root: &Path,
     home: Option<&Path>,
 ) -> Option<PathBuf> {
+    if raw.as_os_str().is_empty()
+        || raw
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
     if let Some(raw_str) = raw.to_str() {
         if raw_str == "~" {
             return None;
         } else if let Some(rest) = raw_str.strip_prefix("~/") {
-            return Some(home?.join(rest));
+            let rest_path = Path::new(rest);
+            if rest.is_empty()
+                || rest_path
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return None;
+            }
+            return Some(home?.join(rest_path));
         }
     }
     if raw.is_absolute() {
@@ -468,6 +496,28 @@ fn expand_user_or_workspace_path(
     } else {
         Some(workspace_root.join(raw))
     }
+}
+
+fn lexically_normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(
+                    out.components().next_back(),
+                    None | Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    out.pop();
+                }
+            }
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    out
 }
 
 fn is_root_or_home_ancestor(path: &Path, canon_home: Option<&Path>) -> bool {
@@ -492,18 +542,22 @@ fn overlaps_workspace(path: &Path, canon_workspace: &Path) -> bool {
     path.starts_with(canon_workspace) || canon_workspace.starts_with(path)
 }
 
-/// 尽量规范化目标路径；若路径尚不存在则规范化最近的已存在祖先并回拼尾部，
-/// 确保 macOS `/var` -> `/private/var` 等符号链接前缀能被 SBPL 精确命中。
+/// 尽量规范化目标路径；若路径尚不存在则先做词法归一化并规范化最近的已存在祖先再回拼尾部，
+/// 确保 macOS `/var` -> `/private/var` 等符号链接前缀与含 `..` 的不存在路径均被安全规范化。
 pub(crate) fn canonicalize_or_parent(path: &Path) -> PathBuf {
     if let Ok(canon) = std::fs::canonicalize(path) {
         return canon;
     }
-    let mut cursor = path.to_path_buf();
+    let normalized = lexically_normalize_path(path);
+    if let Ok(canon) = std::fs::canonicalize(&normalized) {
+        return canon;
+    }
+    let mut cursor = normalized.clone();
     let mut trailing = Vec::new();
     while let Some(name) = cursor.file_name() {
         trailing.push(name.to_os_string());
         if !cursor.pop() {
-            return path.to_path_buf();
+            return normalized;
         }
         if let Ok(mut canon) = std::fs::canonicalize(&cursor) {
             for seg in trailing.into_iter().rev() {
@@ -512,5 +566,5 @@ pub(crate) fn canonicalize_or_parent(path: &Path) -> PathBuf {
             return canon;
         }
     }
-    path.to_path_buf()
+    normalized
 }

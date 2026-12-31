@@ -493,11 +493,19 @@ fn static_arg_candidates(completer: SlashCompleterKind, needle: &str) -> Vec<Com
     match completer {
         SlashCompleterKind::PolicyMode => filter_static_choices(
             &[
-                ("standard", "Ask on write & shell"),
-                ("plan", "Read-only planning mode"),
-                ("auto-edit", "Auto-approve workspace edits"),
-                ("bypass-approvals", "Skip Ask prompts (keep Deny)"),
-                ("dangerously-bypass-all", "Skip soft Deny (keep HardDeny)"),
+                ("standard", "Ask on write & shell (sandboxed)"),
+                ("plan", "Read-only planning mode (sandboxed)"),
+                ("auto-edit", "Auto-approve workspace edits (sandboxed)"),
+                ("auto", "Skip Ask prompts inside OS sandbox"),
+                ("yolo", "No OS sandbox & no approvals (Codex --yolo)"),
+            ],
+            needle,
+        ),
+        SlashCompleterKind::YoloArg => filter_static_choices(
+            &[
+                ("on", "Enable unrestricted YOLO mode (no OS sandbox)"),
+                ("off", "Disable YOLO mode and restore OS sandbox"),
+                ("status", "Show current YOLO & OS sandbox status"),
             ],
             needle,
         ),

@@ -52,6 +52,8 @@ pub enum SlashCompleterKind {
     SessionId,
     /// 补全 `/plan` 参数。
     PlanArg,
+    /// 补全 `/yolo` 子动作。
+    YoloArg,
     /// 补全 `/permissions` 子动作。
     PermissionsAction,
     /// 补全 `/sandbox` 子动作。

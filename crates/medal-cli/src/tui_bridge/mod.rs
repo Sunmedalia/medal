@@ -136,6 +136,7 @@ pub(super) struct TurnRestoreGuard {
     pub(super) active: bool,
     pub(super) old_mode: Option<PolicyMode>,
     pub(super) old_non_plan: Option<PolicyMode>,
+    pub(super) old_yolo_restore: Option<(Option<bool>, Option<PolicyMode>)>,
     pub(super) old_thinking: Option<ThinkingConfig>,
     pub(super) old_cfg: Option<ResolvedConfig>,
     pub(super) switched_model: bool,
@@ -159,6 +160,9 @@ impl TurnRestoreGuard {
                     ctrl.set_policy_mode_live(old_mode, &mut sink).await?;
                 }
                 ctrl.previous_non_plan_mode = self.old_non_plan.take();
+                if let Some(yolo_state) = self.old_yolo_restore.take() {
+                    ctrl.restore_yolo_restore_state(yolo_state);
+                }
             }
 
             if self.switched_model
@@ -545,6 +549,7 @@ async fn handle_crossterm_burst(
 async fn sync_fork_state_to_tui(ctx: &mut BridgeCtx, width: u16) -> Result<(), CliError> {
     match ctx.ctrl.sync_after_fork_with_warnings().await {
         Ok((_, warnings)) => {
+            ctx.state.config.sandbox_enabled = ctx.ctrl.cfg.sandbox_enabled;
             ctx.state.apply_tui_event(
                 TuiEvent::PricingUpdated(ctx.ctrl.cfg.catalog_entry.pricing),
                 width,

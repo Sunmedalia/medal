@@ -20,6 +20,7 @@ fn tool_output_preview_normalizes_whitespace_and_truncates_utf8_cleanly() {
         is_error: false,
         delegated_usage: TokenUsage::default(),
         todo_update: None,
+        sandbox_retry: None,
     };
     assert_eq!(spaced.preview(11), "hello world...");
     assert_eq!(spaced.preview(5), "hello...");
@@ -47,6 +48,7 @@ fn tool_output_display_text_preserves_lines_and_truncates_utf8_safely() {
         is_error: false,
         delegated_usage: TokenUsage::default(),
         todo_update: None,
+        sandbox_retry: None,
     };
     let full = multi.display_text(1024).unwrap();
     assert!(full.contains("line 1\nline 2"));

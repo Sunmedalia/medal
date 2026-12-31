@@ -664,6 +664,10 @@ impl<W: Write> TerminalRenderer<W> {
                     .unwrap_or(false);
                 let badge = if bypass {
                     self.theme.red("[approval · OUTSIDE SANDBOX]")
+                } else if reason.starts_with("[SANDBOX RETRY]") {
+                    self.theme.yellow("[approval · SANDBOX RETRY]")
+                } else if medal_core::has_sandbox_overrides(input) {
+                    self.theme.yellow("[approval · SANDBOX OVERRIDE]")
                 } else {
                     self.theme.yellow("[approval]")
                 };

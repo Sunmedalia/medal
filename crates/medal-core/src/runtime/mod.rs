@@ -16,10 +16,13 @@ mod guardrails;
 mod handle;
 mod journal;
 mod stream;
+mod title;
 mod turn;
 
 #[cfg(test)]
 mod tests;
+
+use std::sync::Arc;
 
 use medal_protocol::{AgentEvent, EntryPayload, SessionEntry, SessionId, ThinkingConfig};
 use tokio::sync::mpsc;
@@ -30,6 +33,7 @@ use crate::state::SessionState;
 
 use actor::SessionActor;
 use compaction_plan::now_ms;
+use journal::SessionJournal;
 
 pub use config::{
     ModelSwitchSpec, RuntimeConfig, RuntimeDeps, RuntimeReconfigSpec, SessionSnapshot,
@@ -90,13 +94,15 @@ impl PreparedSession {
 pub struct AgentRuntime;
 
 impl AgentRuntime {
-    /// 初始化一个全新会话，获取会话级独占写入租约、持久化 `SessionCreated` 根节点并启动后台 Actor。
+    /// 初始化一个全新会话并启动后台 Actor。
+    ///
+    /// 当 `config.defer_session_persistence == true` 时，仅在内存中初始化 `SessionCreated` 根节点，
+    /// 直到发送首条用户消息时才获取写锁并落盘；否则立即获取写锁并持久化 `SessionCreated`。
     pub async fn spawn_new(
         config: RuntimeConfig,
         deps: RuntimeDeps,
     ) -> Result<(SessionHandle, mpsc::Receiver<AgentEvent>), CoreError> {
         let session_id = SessionId::new();
-        let write_lock = deps.store.acquire_write_lock(&session_id).await?;
         let mut state = SessionState::new(session_id);
         let initial_thinking = config.projection.thinking.clone();
         let root = SessionEntry::new(
@@ -111,10 +117,17 @@ impl AgentRuntime {
                 policy_mode: Some(deps.policy.mode()),
             },
         );
-        deps.store.append_locked(&write_lock, &root).await?;
-        state.apply(root)?;
+        let journal = if config.defer_session_persistence {
+            state.apply(root.clone())?;
+            SessionJournal::new_deferred(state, Arc::clone(&deps.store), vec![root])
+        } else {
+            let write_lock = deps.store.acquire_write_lock(&session_id).await?;
+            deps.store.append_locked(&write_lock, &root).await?;
+            state.apply(root)?;
+            SessionJournal::new(state, Arc::clone(&deps.store), write_lock)
+        };
 
-        Self::spawn_actor(state, write_lock, config, deps, initial_thinking).await
+        Self::spawn_actor_with_journal(journal, config, deps, initial_thinking).await
     }
 
     /// 获取目标会话的独占写入租约并单次读取/回放其持久化日志，产出可复用的 [`PreparedSession`]。
@@ -177,18 +190,18 @@ impl AgentRuntime {
             config.projection.thinking = saved_thinking;
         }
 
-        Self::spawn_actor(state, write_lock, config, deps, initial_thinking).await
+        let journal = SessionJournal::new(state, Arc::clone(&deps.store), write_lock);
+        Self::spawn_actor_with_journal(journal, config, deps, initial_thinking).await
     }
 
-    async fn spawn_actor(
-        state: SessionState,
-        write_lock: SessionWriteLock,
+    async fn spawn_actor_with_journal(
+        journal: SessionJournal,
         config: RuntimeConfig,
         deps: RuntimeDeps,
         initial_thinking: ThinkingConfig,
     ) -> Result<(SessionHandle, mpsc::Receiver<AgentEvent>), CoreError> {
-        let session_id = state.session_id();
-        let head_entry_id = state.head();
+        let session_id = journal.session_id;
+        let head_entry_id = journal.with_state(SessionState::head).await;
 
         let (cmd_tx, cmd_rx) = mpsc::channel(config.command_channel_capacity.max(8));
         let (event_tx, event_rx) = mpsc::channel(config.event_channel_capacity.max(16));
@@ -202,11 +215,12 @@ impl AgentRuntime {
             .await;
 
         let actor = SessionActor::new(
-            state,
-            write_lock,
+            journal,
+            head_entry_id,
             config,
             deps,
             initial_thinking,
+            cmd_tx.downgrade(),
             cmd_rx,
             event_tx,
         );

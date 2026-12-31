@@ -96,9 +96,10 @@ impl Policy for ShellPrefixPolicy {
             }
         }
 
-        // 显式请求联网或绕过 OS 沙箱时绝不因安全命令前缀而跳过人工审批
+        // 显式请求联网、放宽细粒度沙箱边界或绕过 OS 沙箱时绝不因安全命令前缀而跳过人工审批
         if ctx.input.get("allow_network").and_then(Value::as_bool) == Some(true)
             || ctx.input.get("bypass_sandbox").and_then(Value::as_bool) == Some(true)
+            || super::has_sandbox_overrides(ctx.input)
         {
             return PolicyVerdict::Abstain;
         }

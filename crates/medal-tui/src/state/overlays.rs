@@ -562,7 +562,12 @@ impl TuiState {
             KeyCode::Enter => {
                 if let Some(rp) = picker.selected_item() {
                     if let Some(parent_id) = rp.parent_entry_id {
-                        return vec![TuiAction::ForkToEntry(parent_id)];
+                        let restored_input =
+                            (!rp.raw_input.trim().is_empty()).then(|| rp.raw_input.clone());
+                        return vec![TuiAction::ForkToEntry {
+                            entry_id: parent_id,
+                            restored_input,
+                        }];
                     }
                     self.push_notice(
                         "cannot rewind past session root; use /new to start fresh",

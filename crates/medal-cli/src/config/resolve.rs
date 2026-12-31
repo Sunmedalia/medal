@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use medal_core::ThinkingConfig;
+use medal_protocol::PolicyMode;
 use medal_provider::{CatalogModelEntry, ModelCatalog};
 
 use crate::auth::AuthStore;
@@ -58,8 +59,18 @@ pub fn resolve_config_with_auth(
         && (cli.no_sandbox || matches!(cli.sandbox, Some(SandboxModeArg::DangerFullAccess)))
     {
         return Err(CliError::Config(
-            "--full-auto requires OS sandbox; use --dangerously-skip-permissions explicitly if running without sandbox"
+            "--full-auto requires OS sandbox; use --yolo explicitly if running without sandbox"
                 .to_owned(),
+        ));
+    }
+    if cli.yolo && matches!(cli.sandbox, Some(SandboxModeArg::ReadOnly)) {
+        return Err(CliError::Config(
+            "--yolo cannot be combined with --sandbox read-only".to_owned(),
+        ));
+    }
+    if cli.yolo && cli.full_auto {
+        return Err(CliError::Config(
+            "--yolo disables the OS sandbox and cannot be combined with --full-auto".to_owned(),
         ));
     }
 
@@ -93,8 +104,18 @@ pub fn resolve_config_with_auth(
     let security = SecurityOverrides::from_cli(cli);
     let (policy_mode, policy_rules) = security.policy(&proj, &glob)?;
 
-    let sandbox_enabled = security.sandbox_enabled(&proj, &glob);
     let read_only = matches!(cli.sandbox, Some(SandboxModeArg::ReadOnly));
+    if policy_mode == PolicyMode::Yolo && security.sandbox == Some(true) {
+        return Err(CliError::Config(
+            "yolo mode disables the OS sandbox and conflicts with --sandbox / --full-auto; use --mode auto to bypass Ask prompts inside the OS sandbox"
+                .to_owned(),
+        ));
+    }
+    let sandbox_enabled = if policy_mode == PolicyMode::Yolo && !read_only {
+        false
+    } else {
+        security.sandbox_enabled(&proj, &glob)
+    };
     let sandbox_prefs = SandboxPreferences::merge(
         read_only,
         proj.sandbox_policy.as_ref(),
@@ -163,8 +184,7 @@ pub fn resolve_config_with_auth(
     let explicit_cli_model = cli.model.is_some();
     let explicit_cli_provider = cli.provider.is_some();
     let explicit_cli_effort = cli.effort.is_some();
-    let explicit_cli_mode =
-        read_only || cli.dangerously_skip_permissions || cli.mode.is_some() || cli.full_auto;
+    let explicit_cli_mode = read_only || cli.yolo || cli.mode.is_some() || cli.full_auto;
     let tui = TuiPreferences::merge(cli.fullscreen, proj.tui.as_ref(), glob.tui.as_ref());
     let tui_theme = tui.theme.clone();
     let tui_expand = tui.expand.clone();

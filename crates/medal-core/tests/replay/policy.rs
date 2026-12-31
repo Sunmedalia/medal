@@ -166,9 +166,7 @@ async fn policy_modes_bypass_and_unbypassable_hard_deny() -> TestResult {
             .any(|e| matches!(e, AgentEvent::ApprovalRequested { .. }))
     );
 
-    handle
-        .set_policy_mode(PolicyMode::DangerouslyBypassAll)
-        .await?;
+    handle.set_policy_mode(PolicyMode::Yolo).await?;
     handle.prompt("phase 2").await?;
     let evts2 = drain_until_turn_done(&mut rx).await?;
     assert_eq!(
@@ -190,10 +188,7 @@ async fn policy_modes_bypass_and_unbypassable_hard_deny() -> TestResult {
         .collect();
     assert_eq!(
         mode_changes,
-        vec![
-            PolicyMode::BypassApprovals,
-            PolicyMode::DangerouslyBypassAll
-        ]
+        vec![PolicyMode::BypassApprovals, PolicyMode::Yolo]
     );
 
     handle.shutdown().await?;

@@ -319,6 +319,7 @@ impl DomainProxySandbox {
                 .proxy
                 .get_or_try_init(|| LocalDomainProxy::start(self.policy.clone()))
                 .await?;
+            spec.sandbox_overrides.local_proxy_port = Some(proxy.local_addr().port());
             for (k, v) in proxy.env_vars() {
                 spec.env.insert(k, v);
             }
@@ -839,6 +840,7 @@ mod tests {
                     timeout: std::time::Duration::from_secs(5),
                     allow_network: false,
                     bypass_sandbox: false,
+                    sandbox_overrides: medal_core::CommandSandboxOverrides::default(),
                 },
                 CancellationToken::new(),
             )

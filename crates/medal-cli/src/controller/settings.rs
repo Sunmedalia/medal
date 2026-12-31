@@ -317,6 +317,12 @@ impl SessionController {
                     ));
                 }
                 let enabled = parse_bool_setting(trimmed)?;
+                if self.policy_mode == medal_protocol::PolicyMode::Yolo && enabled {
+                    return Err(CliError::Config(
+                        "cannot enable OS sandbox while in YOLO mode — run /yolo off first"
+                            .to_owned(),
+                    ));
+                }
                 let mut next = self.cfg.clone();
                 next.sandbox_enabled = enabled;
                 self.reconfigure_live(next).await?;

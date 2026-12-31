@@ -30,7 +30,7 @@
 | `Ctrl+O` | 打开 Stage 2 双标签工具详情抽屉（支持搜索、换行切换、复制与溢写文件懒加载） |
 | `Ctrl+Shift+C` / `Alt+C` / 鼠标拖拽 | 在 `/fullscreen` 下复制选中文本（或最近回复）；支持双/三击选词选行、滚轮滚动。点击输入区的 `↓ N lines · End` 或按 `Alt+End` 可回到底部并跟随新输出 |
 | `/fullscreen`（`/fs`） | 切换交互式全屏工作区（再输入 `/fs` 或通过 `/settings` 切回 Inline 模式） |
-| `Esc` / `Esc ×2` | 关闭浮窗或优雅取消运行中 Turn/压缩；空闲时双击 `Esc` 打开 DAG 回退（`/rewind`）选择器 |
+| `Esc` / `Esc ×2` | 关闭浮窗或优雅取消运行中 Turn/压缩；空闲时双击 `Esc` 打开 DAG 回退（`/rewind`）选择器（回退后自动在输入框保留原输入以便编辑重发） |
 | `Ctrl+R` / `Ctrl+L` / `Ctrl+C ×2` / `Ctrl+D` | 历史反向搜索 / 清屏重绘 / 双击退出 / 空输入退出 |
 | `Tab` | 模糊补全 `/commands`（含别名）、命令参数与 `@path` 工作区文件（带空格自动补全为 `@"path with spaces"`） |
 | `@<path>` / `@"path with spaces"` | 经 `WorkspacePathGuard` 校验后附着工作区文件或目录清单（遵循 `.gitignore`，受大小限制） |
@@ -38,12 +38,12 @@
 
 ---
 
-## 36 个内建斜杠命令
+## 37 个内建斜杠命令
 
 | 分类 | 命令 |
 | :--- | :--- |
 | **会话与分支** | `/new`（`/clear`）、`/resume`（`/r`）、`/sessions`（`/history`）、`/fork`、`/rewind`（`/undo`）、`/rename`、`/export` |
-| **模型与权限** | `/model`（`/m`）、`/models`、`/login`、`/logout`、`/effort`（`/thinking`）、`/mode`、`/plan [off \| <task>]`、`/permissions`（`/perms`）、`/sandbox`（`/sbx`） |
+| **模型与权限** | `/model`（`/m`）、`/models`、`/login`、`/logout`、`/effort`（`/thinking`）、`/mode`、`/plan [off \| <task>]`、`/yolo [on \| off \| status]`、`/permissions`（`/perms`）、`/sandbox`（`/sbx`） |
 | **上下文与账单** | `/compact [focus]`、`/context`（`/ctx`）、`/cost`（`/usage`）、`/status`、`/todos` |
 | **研发工作流** | `/diff`、`/review`、`/init`、`/memory [list \| reload]`、`/skills [list \| show <name> \| reload]`（`/skill`）、`/bg`（`/jobs`）、`/paste-image` |
 | **界面与诊断** | `/tools`、`/settings`、`/fullscreen`（`/fs`）、`/statusbar`、`/config`、`/doctor`、`/help [cmd]`（`/?`）、`/exit`（`/quit`、`/q`） |

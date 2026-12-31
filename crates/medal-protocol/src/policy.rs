@@ -21,12 +21,14 @@ pub enum PolicyMode {
     /// 自动编辑模式：自动放行工作区内的文件读写（`FsRead` / `FsWrite`），
     /// 仍受 `Deny` / `HardDeny` 约束，Shell、网络与 MCP 等高危能力继续走审批链。
     AutoEdit,
-    /// 软 Bypass 模式：跳过所有 `Ask` 人工确认弹窗（适合在 OS 沙箱保护下无人值守执行），
-    /// 但策略链产出的 `Deny` 与 `HardDeny` 规则依然严格拦截。
+    /// 自动审批模式（`auto` / 兼容别名 `bypass-approvals`）：在 OS 沙箱保护下跳过所有 `Ask` 人工确认弹窗，
+    /// 但策略链产出的 `Deny`、`HardDeny` 与沙箱越权/重试审批依然严格拦截。
     BypassApprovals,
-    /// 全量 Bypass 模式（对应 `--dangerously-skip-permissions`）：跳过所有 `Ask` 与普通 `Deny`，
-    /// 仅保留不可绕过的 `HardDeny` 硬红线约束，并在会话日志审计留痕。
-    DangerouslyBypassAll,
+    /// 真 YOLO 模式（`yolo`，对标 Codex `--yolo` / `--dangerously-bypass-approvals-and-sandbox`）：
+    /// 跳过所有 `Ask` 与普通软 `Deny`，且彻底解除 OS 进程沙箱限制（仍保留内核级 `HardDeny` 灾难防误删红线）。
+    /// 历史 JSONL 中的 `"dangerously_bypass_all"` 通过 serde 别名无缝兼容反序列化为本模式。
+    #[serde(alias = "dangerously_bypass_all")]
+    Yolo,
 }
 
 /// 策略引擎在工具执行前给出的判定结果。
@@ -109,12 +111,16 @@ mod tests {
             PolicyMode::Plan,
             PolicyMode::AutoEdit,
             PolicyMode::BypassApprovals,
-            PolicyMode::DangerouslyBypassAll,
+            PolicyMode::Yolo,
         ] {
             let encoded = serde_json::to_string(&mode).unwrap();
             let decoded: PolicyMode = serde_json::from_str(&encoded).unwrap();
             assert_eq!(mode, decoded);
         }
+
+        // 历史 JSONL 兼容："dangerously_bypass_all" 反序列化为 PolicyMode::Yolo
+        let legacy: PolicyMode = serde_json::from_str(r#""dangerously_bypass_all""#).unwrap();
+        assert_eq!(legacy, PolicyMode::Yolo);
     }
 
     #[test]

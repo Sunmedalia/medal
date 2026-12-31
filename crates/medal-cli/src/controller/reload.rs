@@ -108,13 +108,33 @@ impl SessionController {
         let empty = FileConfig::default();
         let g = glob.as_ref().unwrap_or(&empty);
         let p = next_proj.as_ref().unwrap_or(&empty);
-        next_cfg.sandbox_enabled = current.security.sandbox_enabled(p, g);
         let (mode, rules) = current.security.policy(p, g)?;
         next_cfg.policy_rules = rules;
         let trust_changed = next_trust != self.cfg.trust_project_config;
         if trust_changed {
-            next_cfg.policy_mode = mode;
+            if mode == PolicyMode::Yolo && !self.yolo_confirmed {
+                // 信任 `.medal.toml` 时绝不静默跳过首次 YOLO 确认并关闭 OS 沙箱
+                next_cfg.policy_mode = PolicyMode::Standard;
+                next_cfg.config_warnings.push(
+                    "project config requests policy_mode = \"yolo\", which was clamped to 'standard' (run /yolo to confirm disabling the OS sandbox)"
+                        .to_owned(),
+                );
+            } else if mode == PolicyMode::Yolo && current.security.sandbox == Some(true) {
+                next_cfg.policy_mode = PolicyMode::Standard;
+                next_cfg.config_warnings.push(
+                    "project config requests policy_mode = \"yolo\", which conflicts with CLI --sandbox/--full-auto and was clamped to 'standard'"
+                        .to_owned(),
+                );
+            } else {
+                next_cfg.policy_mode = mode;
+            }
         }
+        next_cfg.sandbox_enabled = if next_cfg.policy_mode == PolicyMode::Yolo && !current.read_only
+        {
+            false
+        } else {
+            current.security.sandbox_enabled(p, g)
+        };
         if let Some(ttl) = p.cache_ttl.or(g.cache_ttl) {
             next_cfg.cache_ttl = ttl;
         }
@@ -202,6 +222,7 @@ impl SessionController {
         let candidate_catalog = self.candidate_catalog_for_reload(&next_cfg, &auth);
         let candidate_opts = SessionWiringOptions {
             interactive: self.wired.is_interactive(),
+            auto_title: self.wired.is_auto_title_enabled(),
             catalog: Some(candidate_catalog),
             auth_store: Some(auth.clone()),
             global_cfg: glob.clone(),

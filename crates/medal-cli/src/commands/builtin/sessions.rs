@@ -191,12 +191,12 @@ async fn fork_and_refresh<S: CommandSink>(
 pub(super) async fn handle_rewind_cmd<S: CommandSink>(
     arg: Option<&str>,
     ctx: &mut CommandExecContext<'_, S>,
-) -> Result<(), CliError> {
+) -> Result<CommandAction, CliError> {
     let points = ctx.handle.rewind_points().await?;
     if points.is_empty() {
         ctx.renderer
             .write_notice("no user turns in active branch to rewind")?;
-        return Ok(());
+        return Ok(CommandAction::Continue);
     }
 
     let Some(sub) = arg else {
@@ -208,7 +208,7 @@ pub(super) async fn handle_rewind_cmd<S: CommandSink>(
                 rp.turn_index, rp.user_entry_id, rp.preview
             ))?;
         }
-        return Ok(());
+        return Ok(CommandAction::Continue);
     };
 
     if sub.eq_ignore_ascii_case("list") {
@@ -218,7 +218,7 @@ pub(super) async fn handle_rewind_cmd<S: CommandSink>(
                 rp.turn_index, rp.user_entry_id, rp.preview
             ))?;
         }
-        return Ok(());
+        return Ok(CommandAction::Continue);
     }
 
     let chosen = if sub.eq_ignore_ascii_case("last") {
@@ -233,13 +233,13 @@ pub(super) async fn handle_rewind_cmd<S: CommandSink>(
     let Some(point) = chosen else {
         ctx.renderer
             .write_notice(&format!("rewind target '{sub}' not found"))?;
-        return Ok(());
+        return Ok(CommandAction::Continue);
     };
 
     let Some(parent_id) = point.parent_entry_id else {
         ctx.renderer
             .write_notice("cannot rewind past session root; use /new to start fresh")?;
-        return Ok(());
+        return Ok(CommandAction::Continue);
     };
 
     let new_head = fork_and_refresh(ctx, parent_id).await?;
@@ -247,7 +247,8 @@ pub(super) async fn handle_rewind_cmd<S: CommandSink>(
             "rewound before turn {} ('{}') -> head {new_head} (note: workspace files on disk are unchanged)",
             point.turn_index, point.preview
         ))?;
-    Ok(())
+    let restored_input = (!point.raw_input.trim().is_empty()).then(|| point.raw_input.clone());
+    Ok(CommandAction::Rewound { restored_input })
 }
 
 pub(super) async fn handle_rename_cmd<S: CommandSink>(

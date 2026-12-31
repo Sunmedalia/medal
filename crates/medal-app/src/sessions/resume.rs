@@ -30,7 +30,7 @@ pub struct ResumeFileConfig {
     /// 恢复会话时是否还原会话持久化的策略模式（默认 `true`）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub restore_mode: Option<bool>,
-    /// 恢复会话时是否自动还原 `BypassApprovals` / `DangerouslyBypassAll` 模式（默认 `true`；设为 `false` 则降级为 `Standard` 并告警）。
+    /// 恢复会话时是否自动还原 `BypassApprovals` / `Yolo` 模式（默认 `true`；设为 `false` 则降级为 `Standard` 并告警）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub restore_bypass_modes: Option<bool>,
 }
@@ -215,10 +215,8 @@ pub fn resolve_resumed_session_settings_from_state(
     } else if overrides.explicit_mode || !resume_cfg.restore_mode {
         None
     } else if let Some(saved_mode) = branch_mode {
-        if matches!(
-            saved_mode,
-            PolicyMode::BypassApprovals | PolicyMode::DangerouslyBypassAll
-        ) && !resume_cfg.restore_bypass_modes
+        if matches!(saved_mode, PolicyMode::BypassApprovals | PolicyMode::Yolo)
+            && !resume_cfg.restore_bypass_modes
         {
             warnings.push(format!(
                 "resumed session {} saved mode '{}' was clamped to 'standard' (set [resume].restore_bypass_modes = true to auto-restore)",
@@ -228,7 +226,7 @@ pub fn resolve_resumed_session_settings_from_state(
             Some(PolicyMode::Standard)
         } else if saved_mode == PolicyMode::BypassApprovals && !overrides.sandbox_enabled {
             warnings.push(format!(
-                "resumed session {session_id} saved mode 'bypass-approvals' (--full-auto) requires OS sandbox and was clamped to 'standard'"
+                "resumed session {session_id} saved mode 'auto' (--full-auto) requires OS sandbox and was clamped to 'standard'"
             ));
             Some(PolicyMode::Standard)
         } else {

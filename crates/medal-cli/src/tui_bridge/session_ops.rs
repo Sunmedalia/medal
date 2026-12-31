@@ -68,12 +68,24 @@ pub(super) async fn submit_user_prompt(
         expanded.into_content_blocks()
     };
 
+    if temporary_mode == Some(PolicyMode::Yolo) && !ctx.ctrl.yolo_confirmed {
+        ctx.state.apply_tui_event(
+            TuiEvent::Notice {
+                text: "command/skill requires YOLO mode; run /yolo first to confirm disabling the OS sandbox".to_owned(),
+                is_error: true,
+            },
+            width,
+        );
+        return Ok(());
+    }
+
     ctx.restore_guard = TurnRestoreGuard {
         active: temporary_mode.is_some()
             || temporary_thinking.is_some()
             || temporary_model.is_some(),
         old_mode: temporary_mode.map(|_| ctx.ctrl.policy_mode),
         old_non_plan: ctx.ctrl.previous_non_plan_mode,
+        old_yolo_restore: temporary_mode.map(|_| ctx.ctrl.save_yolo_restore_state()),
         old_thinking: temporary_thinking
             .as_ref()
             .map(|_| ctx.ctrl.cfg.thinking.clone()),
@@ -222,6 +234,7 @@ pub(super) async fn switch_session_live(
 
 pub(super) async fn fork_to_entry_live(
     entry_id: EntryId,
+    restored_input: Option<String>,
     ctx: &mut BridgeCtx,
 ) -> Result<(), CliError> {
     if ctx.state.is_busy() || ctx.state.compacting {
@@ -233,6 +246,12 @@ pub(super) async fn fork_to_entry_live(
         return Ok(());
     }
     ctx.ctrl.wired.handle.fork(entry_id).await?;
+    if let Some(text) = restored_input
+        && !text.trim().is_empty()
+    {
+        ctx.state.composer.set_text(&text);
+        ctx.state.refresh_autocomplete();
+    }
     Ok(())
 }
 
@@ -318,6 +337,7 @@ pub(crate) fn flush_sink_to_state(
     for ae in &agent_evts {
         sync_ctrl_from_agent_event(ctrl, ae);
     }
+    state.config.sandbox_enabled = ctrl.cfg.sandbox_enabled;
     let actions = state.apply_agent_batch(agent_evts, width);
     for te in tui_evts {
         state.apply_tui_event(te, width);

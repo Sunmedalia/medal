@@ -14,6 +14,7 @@
 pub mod bwrap;
 pub mod env;
 pub mod landlock;
+pub mod linux_helper;
 pub mod noop;
 pub mod path_guard;
 pub mod process;
@@ -35,12 +36,19 @@ pub use bwrap::{
 pub use env::{
     DEFAULT_LLM_API_KEY_ENV_VARS, DEFAULT_SCRUBBED_ENV_VARS, SandboxEnvPolicy,
     apply_bypass_env_clear, default_denied_read_paths, default_dev_cache_paths,
-    expand_allow_read_paths, expand_host_socket_paths, normalize_extra_writable_path,
-    protected_git_subpaths,
+    default_protected_workspace_subpaths, expand_allow_read_paths, expand_host_socket_paths,
+    normalize_extra_writable_path, protected_git_subpaths, protected_workspace_control_subpaths,
 };
 pub use landlock::{
     DEFAULT_BLOCKED_SECCOMP_SYSCALLS, LANDLOCK_HELPER_ENV, LandlockConfig, LandlockProbe,
     LandlockSandbox, probe_landlock_support,
+};
+pub use linux_helper::{
+    LINUX_SANDBOX_HELPER_ARG, LinuxSandboxExecPlan, SANDBOX_PROXY_UDS_MOUNT_PATH,
+    SeccompNetworkMode, build_self_helper_args, current_exe_supports_linux_helper,
+    is_linux_sandbox_helper_invocation, maybe_run_linux_sandbox_helper_from_env,
+    parse_helper_invocation, register_current_exe_as_linux_helper, resolve_builtin_linux_helper,
+    run_linux_sandbox_helper,
 };
 pub use noop::NoopSandbox;
 pub use path_guard::WorkspacePathGuard;
@@ -50,9 +58,10 @@ pub use proxy::{
     domain_rule_matches, is_blocked_ip, normalize_hostname,
 };
 pub use seatbelt::{
-    SEATBELT_BINARY_PATH, SeatbeltConfig, SeatbeltHealth, SeatbeltSandbox, build_seatbelt_profile,
-    build_seatbelt_profile_full, build_seatbelt_profile_with_options, probe_seatbelt_health,
-    try_build_seatbelt_profile, try_build_seatbelt_profile_with_overrides,
+    SEATBELT_BINARY_PATH, SeatbeltConfig, SeatbeltHealth, SeatbeltProfileSpec, SeatbeltSandbox,
+    build_seatbelt_profile, build_seatbelt_profile_full, build_seatbelt_profile_with_options,
+    probe_seatbelt_health, try_build_seatbelt_profile, try_build_seatbelt_profile_spec,
+    try_build_seatbelt_profile_with_overrides,
 };
 pub use windows::{
     WindowsSandbox, WindowsSandboxConfig, WindowsShellKind, build_windows_shell_invocation,
@@ -152,7 +161,8 @@ fn build_fallback_sandbox(
         if probe.is_usable() {
             let allowed_domains = options.allowed_domains;
             let effective_allow_git_write = options.allow_git_write && !options.read_only_workspace;
-            let protected_subpaths = protected_git_subpaths(effective_allow_git_write);
+            let protected_subpaths =
+                default_protected_workspace_subpaths(effective_allow_git_write);
             let mut cfg = LandlockConfig {
                 read_only_workspace: options.read_only_workspace,
                 extra_read_only_paths: options.read_only_roots,
@@ -189,7 +199,9 @@ fn build_fallback_sandbox(
         let cfg = WindowsSandboxConfig {
             read_only_workspace: options.read_only_workspace,
             extra_read_only_paths: options.read_only_roots,
-            protected_read_only_subpaths: protected_git_subpaths(effective_allow_git_write),
+            protected_read_only_subpaths: default_protected_workspace_subpaths(
+                effective_allow_git_write,
+            ),
             env_policy: options.env_policy,
             ..WindowsSandboxConfig::default()
         };
@@ -219,7 +231,7 @@ fn build_platform_sandbox(
     };
     let allowed_domains = options.allowed_domains;
     let effective_allow_git_write = options.allow_git_write && !options.read_only_workspace;
-    let protected_subpaths = protected_git_subpaths(effective_allow_git_write);
+    let protected_subpaths = default_protected_workspace_subpaths(effective_allow_git_write);
     let dev_caches = if options.include_dev_caches && !options.read_only_workspace {
         default_dev_cache_paths()
     } else {
@@ -258,8 +270,9 @@ fn build_platform_sandbox(
                 } else {
                     options.allow_unix_sockets
                 },
-                // 配置了域名白名单代理时必须放行本地 Loopback，以便沙箱子进程仅经本机代理受控访问白名单域名
-                allow_loopback: options.allow_loopback || !allowed_domains.is_empty(),
+                // 配置了域名白名单代理时由 DomainProxySandbox 向单次 CommandSpec 注入精确端口
+                // `local_proxy_port`，Seatbelt 仅放行该精确回环端口，不再宽泛放行整个 `localhost:*`。
+                allow_loopback: options.allow_loopback,
                 env_policy: options.env_policy,
                 resource_limits: options.resource_limits,
                 ..default_seatbelt

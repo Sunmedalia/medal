@@ -8,7 +8,7 @@
 //! 2. **完整上下文感知**：[`PolicyContext`] 传入工具入参 `input`、工作区根目录、沙箱启用状态
 //!    与子代理标识，使策略能够精确检查具体参数（例如保护 `.env` 或放行 `cargo test`）；
 //! 3. **分级 Bypass 与不可绕过硬红线**：配合 [`medal_protocol::PolicyMode`] 区分“跳过人工弹窗（`BypassApprovals`）”
-//!    与“全量跳过（`DangerouslyBypassAll`）”，同时确保 [`PolicyVerdict::HardDeny`] 硬红线在任何
+//!    与“全量跳过（`Yolo`）”，同时确保 [`PolicyVerdict::HardDeny`] 硬红线在任何
 //!    模式下均不可绕过。
 
 use std::path::Path;
@@ -52,12 +52,12 @@ pub enum PolicyVerdict {
         /// 向操作员展示的审批理由。
         reason: String,
     },
-    /// 常规策略拒绝（在 `DangerouslyBypassAll` 模式下允许被 Bypass）。
+    /// 常规策略拒绝（在 `Yolo` 模式下允许被 Bypass）。
     Deny {
         /// 拒绝说明。
         reason: String,
     },
-    /// 硬红线拒绝（即便开启 `DangerouslyBypassAll` 或授予会话放行也绝不妥协）。
+    /// 硬红线拒绝（即便开启 `Yolo` 或授予会话放行也绝不妥协）。
     HardDeny {
         /// 硬性禁止说明。
         reason: String,
@@ -95,7 +95,7 @@ mod shell_policy;
 #[cfg(test)]
 mod tests;
 
-pub use engine::PolicyEngine;
+pub use engine::{PolicyEngine, has_sandbox_overrides};
 pub use glob::glob_match;
 pub use protected_path::{ProtectedPathPolicy, is_protected_credential_path};
 pub use rules::{

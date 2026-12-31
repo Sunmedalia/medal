@@ -467,14 +467,14 @@ async fn resume_with_initial_fork_cannot_escalate_policy_under_read_only_cli_mod
         2_000,
         EntryPayload::PolicyModeChanged {
             previous: PolicyMode::Standard,
-            current: PolicyMode::DangerouslyBypassAll,
+            current: PolicyMode::Yolo,
         },
     );
     let e3 = SessionEntry::new(
         Some(e2.id),
         3_000,
         EntryPayload::PolicyModeChanged {
-            previous: PolicyMode::DangerouslyBypassAll,
+            previous: PolicyMode::Yolo,
             current: PolicyMode::Standard,
         },
     );
@@ -732,15 +732,12 @@ async fn switch_session_resets_previous_non_plan_mode_and_does_not_leak_outgoing
     assert_eq!(ctrl.policy_mode, PolicyMode::Standard);
     let baseline_thinking = ctrl.cfg.thinking.clone();
 
-    ctrl.set_policy_mode_live(PolicyMode::DangerouslyBypassAll, &mut sink)
+    ctrl.set_policy_mode_live(PolicyMode::Yolo, &mut sink)
         .await?;
     ctrl.set_thinking_live(ThinkingConfig::adaptive(ReasoningEffort::XHigh), &mut sink)
         .await?;
-    assert_eq!(ctrl.policy_mode, PolicyMode::DangerouslyBypassAll);
-    assert_eq!(
-        ctrl.previous_non_plan_mode,
-        Some(PolicyMode::DangerouslyBypassAll)
-    );
+    assert_eq!(ctrl.policy_mode, PolicyMode::Yolo);
+    assert_eq!(ctrl.previous_non_plan_mode, Some(PolicyMode::Yolo));
 
     // 1. Switch from DangerouslyBypassAll -> Plan session: previous_non_plan_mode MUST reset to None,
     //    so `/plan off` restores Standard (NOT DangerouslyBypassAll!).
@@ -751,7 +748,7 @@ async fn switch_session_resets_previous_non_plan_mode_and_does_not_leak_outgoing
     assert_eq!(ctrl.policy_mode, PolicyMode::Standard);
 
     // Escalate again, then switch to legacy session (policy_mode: None, thinking: None)
-    ctrl.set_policy_mode_live(PolicyMode::DangerouslyBypassAll, &mut sink)
+    ctrl.set_policy_mode_live(PolicyMode::Yolo, &mut sink)
         .await?;
     ctrl.set_thinking_live(ThinkingConfig::adaptive(ReasoningEffort::XHigh), &mut sink)
         .await?;

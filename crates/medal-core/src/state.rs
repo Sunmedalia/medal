@@ -27,6 +27,8 @@ pub struct RewindPoint {
     pub parent_entry_id: Option<EntryId>,
     /// 单行人类可读预览摘要。
     pub preview: String,
+    /// 该轮原始完整用户输入文本（保留换行，供 `/rewind` 后回填到输入框以便编辑重发）。
+    pub raw_input: String,
     /// 该轮记录的时间戳（UTC Unix 毫秒）。
     pub timestamp_ms: i64,
 }
@@ -434,6 +436,7 @@ impl SessionState {
                     user_entry_id: entry.id,
                     parent_entry_id: entry.parent_id,
                     preview: summarize_user_blocks(content, 80),
+                    raw_input: extract_user_raw_input(content),
                     timestamp_ms: entry.timestamp_ms,
                 });
             }
@@ -446,6 +449,30 @@ impl SessionState {
 fn summarize_user_blocks(blocks: &[ContentBlock], max_chars: usize) -> String {
     medal_protocol::first_text_preview(blocks, max_chars)
         .unwrap_or_else(|| "(non-text message)".to_owned())
+}
+
+fn extract_user_raw_input(blocks: &[ContentBlock]) -> String {
+    let mut parts = Vec::new();
+    for block in blocks {
+        if let ContentBlock::Text { text } = block {
+            parts.push(strip_attached_workspace_context(text));
+        }
+    }
+    parts.join("\n")
+}
+
+/// 剥离 `@path` 展开后追加的末尾 `<attached_workspace_context>...</attached_workspace_context>` 区块，
+/// 避免 `/rewind` 将数十 KiB 展开附件内容灌入输入框并在重新提交时重复展开。
+fn strip_attached_workspace_context(text: &str) -> &str {
+    const OPEN: &str = "\n\n<attached_workspace_context>\n";
+    const CLOSE: &str = "</attached_workspace_context>";
+    let trimmed_end = text.trim_end();
+    if trimmed_end.ends_with(CLOSE)
+        && let Some(idx) = trimmed_end.rfind(OPEN)
+    {
+        return &trimmed_end[..idx];
+    }
+    text
 }
 
 #[cfg(test)]

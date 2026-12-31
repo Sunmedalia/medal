@@ -45,9 +45,9 @@ pub fn format_policy_mode(mode: PolicyMode) -> &'static str {
     } else if mode == PolicyMode::AutoEdit {
         "auto-edit"
     } else if mode == PolicyMode::BypassApprovals {
-        "bypass-approvals"
-    } else if mode == PolicyMode::DangerouslyBypassAll {
-        "dangerously-bypass-all"
+        "auto"
+    } else if mode == PolicyMode::Yolo {
+        "yolo"
     } else {
         "custom"
     }
@@ -55,16 +55,20 @@ pub fn format_policy_mode(mode: PolicyMode) -> &'static str {
 
 use crate::error::AppError;
 use medal_core::ReasoningEffort;
-/// 解析策略模式字符串（同时兼容短横线与下划线写法）。
+/// 解析策略模式字符串（同时兼容短横线、下划线与历史旧名）。
 pub fn parse_policy_mode(raw: &str) -> Result<PolicyMode, AppError> {
     match raw.trim().to_ascii_lowercase().replace('_', "-").as_str() {
         "standard" | "default" => Ok(PolicyMode::Standard),
         "plan" | "readonly" | "read-only" => Ok(PolicyMode::Plan),
         "auto-edit" | "autoedit" | "accept-edits" => Ok(PolicyMode::AutoEdit),
-        "bypass-approvals" | "bypass" => Ok(PolicyMode::BypassApprovals),
-        "dangerously-bypass-all" | "dangerously" | "yolo" => Ok(PolicyMode::DangerouslyBypassAll),
+        "auto" | "full-auto" | "bypass-approvals" | "bypass" => Ok(PolicyMode::BypassApprovals),
+        "yolo"
+        | "dangerously-bypass-approvals-and-sandbox"
+        | "dangerously-bypass-all"
+        | "bypass-all"
+        | "dangerously" => Ok(PolicyMode::Yolo),
         other => Err(AppError::Parse(format!(
-            "unknown policy mode '{other}'; expected standard, plan, auto-edit, bypass-approvals, or dangerously-bypass-all"
+            "unknown policy mode '{other}'; expected standard, plan, auto-edit, auto, or yolo"
         ))),
     }
 }

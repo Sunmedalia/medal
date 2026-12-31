@@ -86,8 +86,28 @@ fn select_log_target(cli: &Cli) -> LogTarget {
     }
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    // 借鉴 OpenAI Codex arg0/自派发模式：在启动 Tokio 异步线程池之前同步拦截内置 Linux 沙箱入口，
+    // 彻底避免多线程进程中施加 Landlock/Seccomp 或 `exec` 的安全隐患。
+    if let Some(code) = medal_sandbox::maybe_run_linux_sandbox_helper_from_env() {
+        return code;
+    }
+    medal_sandbox::register_current_exe_as_linux_helper();
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("medal error: failed to start async runtime: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    runtime.block_on(async_main())
+}
+
+async fn async_main() -> ExitCode {
     let cli = Cli::parse();
 
     let filter = EnvFilter::try_from_default_env()

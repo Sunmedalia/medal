@@ -200,6 +200,15 @@ fn is_sandbox_bypass_request(req: &PendingApproval) -> bool {
         .unwrap_or(false)
 }
 
+fn is_sandbox_override_request(req: &PendingApproval) -> bool {
+    medal_core::has_sandbox_overrides(&req.input)
+}
+
+fn is_sandbox_retry_request(req: &PendingApproval) -> bool {
+    req.reason.starts_with("[SANDBOX RETRY]")
+}
+
+#[allow(clippy::too_many_lines)]
 fn render_header(
     req: &PendingApproval,
     count: usize,
@@ -209,6 +218,8 @@ fn render_header(
 ) {
     let shell = matches!(req.tool_name.as_str(), "shell_exec" | "shell_bg_start");
     let bypass = is_sandbox_bypass_request(req);
+    let override_req = is_sandbox_override_request(req);
+    let retry_req = is_sandbox_retry_request(req);
     let network = bypass
         || req.capability == CapabilityKind::Network
         || req
@@ -218,9 +229,13 @@ fn render_header(
             == Some(true);
     let compact = rect.width < 48;
     let title = match req.tool_name.as_str() {
+        "shell_exec" if bypass && retry_req => "Retry OUTSIDE SANDBOX?",
         "shell_exec" if bypass && compact => "Run OUTSIDE SANDBOX?",
         "shell_exec" if bypass => "Run command OUTSIDE SANDBOX?",
         "shell_bg_start" if bypass => "Run in background OUTSIDE SANDBOX?",
+        "shell_exec" if retry_req => "Retry command with escalated sandbox?",
+        "shell_exec" if override_req => "Run command with sandbox override?",
+        "shell_bg_start" if override_req => "Run in background with sandbox override?",
         "shell_exec" if compact => "Run command?",
         "shell_exec" => "Run this command?",
         "shell_bg_start" => "Run in background?",
@@ -242,6 +257,17 @@ fn render_header(
                 "OUTSIDE SANDBOX"
             },
             theme.error,
+        ))
+    } else if retry_req {
+        Some((if compact { "RETRY" } else { "SANDBOX RETRY" }, theme.warn))
+    } else if override_req {
+        Some((
+            if compact {
+                "OVERRIDE"
+            } else {
+                "SANDBOX OVERRIDE"
+            },
+            theme.warn,
         ))
     } else if network {
         Some((
@@ -314,6 +340,8 @@ fn choices(req: &PendingApproval, read_only: bool, scope: Option<String>) -> [Ch
     let detail = if !session {
         if is_sandbox_bypass_request(req) {
             "Disabled outside sandbox".to_owned()
+        } else if is_sandbox_override_request(req) || is_sandbox_retry_request(req) {
+            "Disabled for sandbox override".to_owned()
         } else {
             "Unavailable".to_owned()
         }

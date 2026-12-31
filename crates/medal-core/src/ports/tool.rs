@@ -200,6 +200,17 @@ impl fmt::Debug for ToolContext {
     }
 }
 
+/// 工具在 OS 沙箱内执行失败且高度疑似被沙箱策略拦截时，附带的最小权限原地升级重试建议。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxRetryProposal {
+    /// 展示给操作员的拦截原因与建议升级说明。
+    pub reason: String,
+    /// 应用了最小权限补丁的完整工具 JSON 入参（用于原地二次审批与重试）。
+    pub patched_input: Value,
+    /// 是否升级为完全脱沙箱执行（`bypass_sandbox: true`）。
+    pub is_bypass_sandbox: bool,
+}
+
 /// [`Tool::execute`] 返回的结构化执行结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolOutput {
@@ -211,6 +222,8 @@ pub struct ToolOutput {
     pub delegated_usage: TokenUsage,
     /// 可选会话级结构化任务清单更新（由运行时单写者落盘 `TodoListUpdated` 并广播事件）。
     pub todo_update: Option<Vec<TodoItem>>,
+    /// 若在 OS 沙箱内执行失败且疑似由沙箱拦截引起，附带原地最小权限升级重试建议。
+    pub sandbox_retry: Option<SandboxRetryProposal>,
 }
 
 impl ToolOutput {
@@ -221,6 +234,7 @@ impl ToolOutput {
             is_error: false,
             delegated_usage: TokenUsage::default(),
             todo_update: None,
+            sandbox_retry: None,
         }
     }
 
@@ -231,6 +245,7 @@ impl ToolOutput {
             is_error: false,
             delegated_usage: TokenUsage::default(),
             todo_update: None,
+            sandbox_retry: None,
         }
     }
 
@@ -241,6 +256,7 @@ impl ToolOutput {
             is_error: true,
             delegated_usage: TokenUsage::default(),
             todo_update: None,
+            sandbox_retry: None,
         }
     }
 
@@ -255,6 +271,13 @@ impl ToolOutput {
     #[must_use]
     pub fn with_todo_update(mut self, items: Vec<TodoItem>) -> Self {
         self.todo_update = Some(items);
+        self
+    }
+
+    /// 附加 OS 沙箱拦截后的原地最小权限升级重试建议。
+    #[must_use]
+    pub fn with_sandbox_retry(mut self, proposal: SandboxRetryProposal) -> Self {
+        self.sandbox_retry = Some(proposal);
         self
     }
 

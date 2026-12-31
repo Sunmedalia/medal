@@ -138,19 +138,22 @@ async fn drive_turn_generic<O: TurnEventOutput>(
                     AgentEvent::ApprovalRequested {
                         call_id,
                         input,
+                        reason,
                         options,
                         ..
                     } => {
-                        let bypass_sandbox = input
+                        let requires_interactive_escalation = input
                             .get("bypass_sandbox")
                             .and_then(serde_json::Value::as_bool)
-                            .unwrap_or(false);
+                            .unwrap_or(false)
+                            || medal_core::has_sandbox_overrides(&input)
+                            || reason.starts_with("[SANDBOX RETRY]");
                         let effective_read_only = read_only || !options.allow_auto_edit;
                         match resolve_approval(
                             approval,
                             &options,
                             effective_read_only,
-                            bypass_sandbox,
+                            requires_interactive_escalation,
                         )
                         .await
                         {
@@ -326,6 +329,7 @@ async fn run_repl_loop(
         let _ = ed.load_history(&history_path);
     }
     let mut editor = Some(ed);
+    let mut next_initial_input: Option<String> = None;
 
     let loop_res: Result<(), CliError> = async {
         loop {
@@ -333,9 +337,13 @@ async fn run_repl_loop(
             let Some(mut ed) = editor.take() else {
                 return Err(CliError::Config("readline editor unavailable".to_owned()));
             };
+            let initial_draft = next_initial_input.take();
 
             let (returned_ed, read_res) = tokio::task::spawn_blocking(move || {
-                let line = ed.readline(&prompt_str);
+                let line = match initial_draft {
+                    Some(draft) => ed.readline_with_initial(&prompt_str, (&draft, "")),
+                    None => ed.readline(&prompt_str),
+                };
                 (ed, line)
             })
             .await
@@ -351,7 +359,9 @@ async fn run_repl_loop(
                     if let Some(ed) = editor.as_mut() {
                         let _ = ed.add_history_entry(normalized.trim());
                     }
-                    if handle_repl_line(&normalized, ctrl, &mut renderer).await? {
+                    if handle_repl_line(&normalized, ctrl, &mut renderer, &mut next_initial_input)
+                        .await?
+                    {
                         break;
                     }
                 }
@@ -381,11 +391,16 @@ async fn handle_repl_line(
     normalized: &str,
     ctrl: &mut SessionController,
     renderer: &mut TerminalRenderer<io::Stdout>,
+    next_initial_input: &mut Option<String>,
 ) -> Result<bool, CliError> {
     match parse_user_input(normalized) {
         ParsedInput::Slash { name, args } => {
             match ctrl.execute_slash(&name, &args, renderer).await {
                 Ok(CommandAction::Exit) => return Ok(true),
+                Ok(CommandAction::Rewound { restored_input }) => {
+                    *next_initial_input = restored_input;
+                    drain_pending_repl_events(ctrl, renderer).await?;
+                }
                 Ok(CommandAction::SubmitPrompt {
                     prompt,
                     label,
@@ -403,6 +418,18 @@ async fn handle_repl_line(
                         renderer,
                     )
                     .await?;
+                }
+                Ok(CommandAction::ConfirmAndEnableYolo) => {
+                    if confirm_yolo_stdin().await {
+                        match ctrl.enable_yolo_live(renderer).await {
+                            Ok(()) => drain_pending_repl_events(ctrl, renderer).await?,
+                            Err(err) => {
+                                renderer.write_notice(&format!("command error: {err}"))?;
+                            }
+                        }
+                    } else {
+                        renderer.write_notice("YOLO mode cancelled")?;
+                    }
                 }
                 Ok(CommandAction::SetFullscreen(_) | CommandAction::OpenStatusBar) => {
                     renderer.write_notice(
@@ -515,8 +542,16 @@ async fn submit_prompt_input(
         renderer.write_notice(&format!("running workflow '{lbl}'"))?;
     }
 
+    if temporary_mode == Some(PolicyMode::Yolo) && !ctrl.yolo_confirmed {
+        renderer.write_notice(
+            "command/skill requires YOLO mode; run /yolo first to confirm disabling the OS sandbox",
+        )?;
+        return Ok(());
+    }
+
     let old_mode = ctrl.policy_mode;
     let old_non_plan = ctrl.previous_non_plan_mode;
+    let old_yolo_restore = ctrl.save_yolo_restore_state();
     let old_thinking = ctrl.cfg.thinking.clone();
     let old_cfg = temporary_model.map(|_| ctrl.cfg.clone());
     let mut switched = false;
@@ -553,6 +588,7 @@ async fn submit_prompt_input(
             ctrl.set_policy_mode_live(old_mode, renderer).await?;
         }
         ctrl.previous_non_plan_mode = old_non_plan;
+        ctrl.restore_yolo_restore_state(old_yolo_restore);
     }
     if switched && let Some(cfg) = old_cfg {
         ctrl.install_model(cfg, renderer).await?;
@@ -572,13 +608,13 @@ async fn resolve_approval(
     handler: ApprovalHandler,
     options: &ApprovalOptions,
     read_only: bool,
-    bypass_sandbox: bool,
+    sandbox_escalation: bool,
 ) -> InteractiveChoice {
     match handler {
-        ApprovalHandler::AutoApprove if bypass_sandbox => {
+        ApprovalHandler::AutoApprove if sandbox_escalation => {
             InteractiveChoice::Decision(ApprovalDecision::Deny {
                 reason: Some(
-                    "sandbox bypass requires interactive confirmation or --dangerously-skip-permissions"
+                    "sandbox bypass or escalation requires interactive confirmation or --yolo"
                         .to_owned(),
                 ),
             })
@@ -592,6 +628,25 @@ async fn resolve_approval(
             prompt_approval_stdin(options.session_decision.clone(), effective_read_only).await
         }
     }
+}
+
+async fn confirm_yolo_stdin() -> bool {
+    tokio::task::spawn_blocking(|| {
+        let mut stderr = io::stderr();
+        let _ = writeln!(
+            stderr,
+            "  ⚠ YOLO mode disables the OS sandbox and bypasses all approval prompts (like Codex --yolo)."
+        );
+        let _ = write!(stderr, "  Enable YOLO mode for this session? [y/N]: ");
+        let _ = stderr.flush();
+        let mut input = String::new();
+        match io::stdin().read_line(&mut input) {
+            Ok(0) | Err(_) => false,
+            Ok(_) => matches!(input.trim().to_ascii_lowercase().as_str(), "y" | "yes"),
+        }
+    })
+    .await
+    .unwrap_or(false)
 }
 
 async fn prompt_approval_stdin(

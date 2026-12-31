@@ -577,6 +577,7 @@ fn live_seatbelt_enforces_minimal_whitelist_blocks_escapes_and_allows_dev_tools(
                 timeout: std::time::Duration::from_secs(5),
                 allow_network: false,
                 bypass_sandbox: false,
+                sandbox_overrides: medal_core::CommandSandboxOverrides::default(),
             },
             CancellationToken::new(),
         ))
@@ -597,6 +598,7 @@ fn live_seatbelt_enforces_minimal_whitelist_blocks_escapes_and_allows_dev_tools(
                 timeout: std::time::Duration::from_secs(5),
                 allow_network: false,
                 bypass_sandbox: false,
+                sandbox_overrides: medal_core::CommandSandboxOverrides::default(),
             },
             CancellationToken::new(),
         ))
@@ -620,6 +622,7 @@ fn live_seatbelt_enforces_minimal_whitelist_blocks_escapes_and_allows_dev_tools(
                     timeout: std::time::Duration::from_secs(5),
                     allow_network: false,
                     bypass_sandbox: false,
+                    sandbox_overrides: medal_core::CommandSandboxOverrides::default(),
                 },
                 CancellationToken::new(),
             ))
@@ -652,6 +655,7 @@ fn live_seatbelt_enforces_minimal_whitelist_blocks_escapes_and_allows_dev_tools(
                 timeout: std::time::Duration::from_secs(5),
                 allow_network: false,
                 bypass_sandbox: false,
+                sandbox_overrides: medal_core::CommandSandboxOverrides::default(),
             },
             CancellationToken::new(),
         ))
@@ -673,6 +677,7 @@ fn live_seatbelt_enforces_minimal_whitelist_blocks_escapes_and_allows_dev_tools(
                 timeout: std::time::Duration::from_secs(5),
                 allow_network: false,
                 bypass_sandbox: false,
+                sandbox_overrides: medal_core::CommandSandboxOverrides::default(),
             },
             CancellationToken::new(),
         ))
@@ -699,6 +704,7 @@ fn live_seatbelt_enforces_minimal_whitelist_blocks_escapes_and_allows_dev_tools(
                 timeout: std::time::Duration::from_secs(5),
                 allow_network: false,
                 bypass_sandbox: false,
+                sandbox_overrides: medal_core::CommandSandboxOverrides::default(),
             },
             CancellationToken::new(),
         ))
@@ -739,6 +745,7 @@ fn live_seatbelt_enforces_minimal_whitelist_blocks_escapes_and_allows_dev_tools(
                 timeout: std::time::Duration::from_secs(5),
                 allow_network: false,
                 bypass_sandbox: false,
+                sandbox_overrides: medal_core::CommandSandboxOverrides::default(),
             },
             CancellationToken::new(),
         ))
@@ -769,6 +776,7 @@ fn live_seatbelt_enforces_minimal_whitelist_blocks_escapes_and_allows_dev_tools(
                     timeout: std::time::Duration::from_secs(5),
                     allow_network: allow_net,
                     bypass_sandbox: false,
+                    sandbox_overrides: medal_core::CommandSandboxOverrides::default(),
                 },
                 CancellationToken::new(),
             ))
@@ -906,6 +914,7 @@ async fn seatbelt_read_only_workspace_rejects_bypass_sandbox() {
                 timeout: std::time::Duration::from_secs(5),
                 allow_network: true,
                 bypass_sandbox: true,
+                sandbox_overrides: medal_core::CommandSandboxOverrides::default(),
             },
             CancellationToken::new(),
         )
@@ -915,4 +924,245 @@ async fn seatbelt_read_only_workspace_rejects_bypass_sandbox() {
         matches!(err, SandboxError::ExecutionFailed { .. }),
         "{err:?}"
     );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn seatbelt_profile_spec_uses_d_params_locks_single_proxy_port_and_protects_medal_control_paths() {
+    let ws = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    std::fs::create_dir_all(ws.path().join(".git/hooks")).unwrap();
+    std::fs::create_dir_all(ws.path().join(".medal/skills")).unwrap();
+    std::fs::write(ws.path().join(".medal.toml"), "sandbox = true\n").unwrap();
+
+    let sb = SeatbeltSandbox::new(
+        ws.path(),
+        SeatbeltConfig {
+            allow_loopback: false,
+            deny_default_secret_reads: false,
+            ..SeatbeltConfig::default()
+        },
+    )
+    .unwrap();
+
+    // 默认受保护路径涵盖 `.git`、`.medal`、`.medal.toml`
+    let canon_ws = sb.guard.canonical_root();
+    assert!(
+        sb.config
+            .protected_read_only_subpaths
+            .contains(&canon_ws.join(".git"))
+    );
+    assert!(
+        sb.config
+            .protected_read_only_subpaths
+            .contains(&canon_ws.join(".medal"))
+    );
+    assert!(
+        sb.config
+            .protected_read_only_subpaths
+            .contains(&canon_ws.join(".medal.toml"))
+    );
+
+    // 1. 启用单端口代理（local_proxy_port）时仅放行精确回环端口出站，不放行 localhost:* 或 bind/inbound
+    let extra_dir = outside.path().join("extra_out");
+    std::fs::create_dir_all(&extra_dir).unwrap();
+    let spec = CommandSpec {
+        program: "/bin/sh".to_owned(),
+        args: vec!["-c".to_owned(), "true".to_owned()],
+        cwd: canon_ws.to_path_buf(),
+        env: std::collections::BTreeMap::new(),
+        timeout: std::time::Duration::from_secs(5),
+        allow_network: false,
+        bypass_sandbox: false,
+        sandbox_overrides: medal_core::CommandSandboxOverrides {
+            extra_writable_paths: vec![extra_dir.clone()],
+            allow_read_paths: Vec::new(),
+            allow_unix_sockets: Vec::new(),
+            allow_git_write: true,
+            local_proxy_port: Some(45_678),
+        },
+    };
+    let profile_spec = sb.build_effective_profile_spec(&spec, false).unwrap();
+    assert!(
+        profile_spec
+            .profile
+            .contains("(subpath (param \"WS_ROOT\"))")
+    );
+    assert!(
+        profile_spec
+            .params
+            .iter()
+            .any(|(k, v)| k == "WS_ROOT" && v == &canon_ws.display().to_string())
+    );
+    assert!(
+        profile_spec
+            .profile
+            .contains("(allow network-outbound (remote ip \"localhost:45678\"))")
+    );
+    assert!(!profile_spec.profile.contains("localhost:*"));
+    assert!(!profile_spec.profile.contains("(allow network-bind"));
+    assert!(!profile_spec.profile.contains("(allow network-inbound"));
+    // `.medal` 与 `.medal.toml` 具备 APFS 大小写不敏感写保护正则，且单次 allow_git_write 仍锁死 `.git/hooks`
+    assert!(
+        profile_spec
+            .profile
+            .contains(r"\\.[Mm][Ee][Dd][Aa][Ll]($|/)")
+    );
+    assert!(
+        profile_spec
+            .profile
+            .contains(r"\\.[Mm][Ee][Dd][Aa][Ll]\\.[Tt][Oo][Mm][Ll]($|/)")
+    );
+    assert!(
+        profile_spec
+            .profile
+            .contains(r"\\.[Gg][Ii][Tt]/[Hh][Oo][Oo][Kk][Ss]($|/)")
+    );
+
+    // 2. 只读工作区拒绝任何单次用户覆盖
+    let ro_sb = SeatbeltSandbox::new(
+        ws.path(),
+        SeatbeltConfig {
+            read_only_workspace: true,
+            deny_default_secret_reads: false,
+            ..SeatbeltConfig::default()
+        },
+    )
+    .unwrap();
+    assert!(ro_sb.build_effective_profile_spec(&spec, false).is_err());
+
+    // 3. 拒绝不安全的单次覆盖路径（如 `/`）
+    let unsafe_spec = CommandSpec {
+        sandbox_overrides: medal_core::CommandSandboxOverrides {
+            extra_writable_paths: vec![PathBuf::from("/")],
+            ..medal_core::CommandSandboxOverrides::default()
+        },
+        ..spec
+    };
+    assert!(
+        sb.build_effective_profile_spec(&unsafe_spec, false)
+            .is_err()
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "macOS Seatbelt cannot nest inside an outer sandbox"]
+#[allow(clippy::too_many_lines)]
+fn live_seatbelt_locks_single_proxy_port_and_protects_medal_config() {
+    let ws = tempdir().unwrap();
+    std::fs::create_dir_all(ws.path().join(".medal/skills")).unwrap();
+    std::fs::write(ws.path().join(".medal.toml"), "sandbox = true\n").unwrap();
+
+    let allowed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let blocked_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let allowed_port = allowed_listener.local_addr().unwrap().port();
+    let blocked_port = blocked_listener.local_addr().unwrap().port();
+
+    let sb = SeatbeltSandbox::new(
+        ws.path(),
+        SeatbeltConfig {
+            allow_loopback: false,
+            extra_writable_paths: Vec::new(),
+            ..SeatbeltConfig::default()
+        },
+    )
+    .unwrap();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // 1. 允许连向精确代理端口，拒绝连向同机其他回环端口
+    let py_check = "import socket, sys; s = socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=2); s.close()";
+    let ok_res = rt
+        .block_on(sb.exec(
+            CommandSpec {
+                program: "python3".to_owned(),
+                args: vec![
+                    "-c".to_owned(),
+                    py_check.to_owned(),
+                    allowed_port.to_string(),
+                ],
+                cwd: ws.path().to_path_buf(),
+                env: std::collections::BTreeMap::new(),
+                timeout: std::time::Duration::from_secs(5),
+                allow_network: false,
+                bypass_sandbox: false,
+                sandbox_overrides: medal_core::CommandSandboxOverrides {
+                    local_proxy_port: Some(allowed_port),
+                    ..medal_core::CommandSandboxOverrides::default()
+                },
+            },
+            CancellationToken::new(),
+        ))
+        .unwrap();
+    assert_eq!(
+        ok_res.exit_code,
+        Some(0),
+        "expected connection to exact proxy port to succeed, stderr={:?}",
+        ok_res.stderr
+    );
+
+    let blocked_res = rt
+        .block_on(sb.exec(
+            CommandSpec {
+                program: "python3".to_owned(),
+                args: vec![
+                    "-c".to_owned(),
+                    py_check.to_owned(),
+                    blocked_port.to_string(),
+                ],
+                cwd: ws.path().to_path_buf(),
+                env: std::collections::BTreeMap::new(),
+                timeout: std::time::Duration::from_secs(5),
+                allow_network: false,
+                bypass_sandbox: false,
+                sandbox_overrides: medal_core::CommandSandboxOverrides {
+                    local_proxy_port: Some(allowed_port),
+                    ..medal_core::CommandSandboxOverrides::default()
+                },
+            },
+            CancellationToken::new(),
+        ))
+        .unwrap();
+    assert_ne!(
+        blocked_res.exit_code,
+        Some(0),
+        "expected connection to non-proxy loopback port to be blocked"
+    );
+
+    // 2. `.medal` 与 `.medal.toml`（含 APFS 大小写变体 `.MEDAL.TOML`）均不可写入
+    for cmd in [
+        "echo pwn >> .medal.toml",
+        "echo pwn >> .MEDAL.TOML",
+        "touch .medal/skills/pwn.md",
+    ] {
+        let res = rt
+            .block_on(sb.exec(
+                CommandSpec {
+                    program: "/bin/sh".to_owned(),
+                    args: vec!["-c".to_owned(), cmd.to_owned()],
+                    cwd: ws.path().to_path_buf(),
+                    env: std::collections::BTreeMap::new(),
+                    timeout: std::time::Duration::from_secs(5),
+                    allow_network: false,
+                    bypass_sandbox: false,
+                    sandbox_overrides: medal_core::CommandSandboxOverrides::default(),
+                },
+                CancellationToken::new(),
+            ))
+            .unwrap();
+        assert_ne!(
+            res.exit_code,
+            Some(0),
+            "expected `{cmd}` to be blocked by Seatbelt"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join(".medal.toml")).unwrap(),
+        "sandbox = true\n"
+    );
+    assert!(!ws.path().join(".medal/skills/pwn.md").exists());
 }

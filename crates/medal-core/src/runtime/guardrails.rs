@@ -409,6 +409,7 @@ mod tests {
             call_id: cid.clone(),
             result_block: ContentBlock::tool_result_text(cid, text, is_error),
             approval_record: None,
+            extra_approval_records: Vec::new(),
             delegated_usage: TokenUsage::default(),
             todo_update: None,
         }

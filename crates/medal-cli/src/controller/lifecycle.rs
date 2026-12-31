@@ -65,9 +65,15 @@ impl SessionController {
         let mut warnings = Vec::new();
         let mut target_policy_mode = self.baseline_policy_mode;
         let current_is_ready = self.provider_ready && build_provider(&self.cfg).is_ok();
+        let non_yolo_sandbox_enabled = if self.policy_mode == PolicyMode::Yolo {
+            self.sandbox_before_yolo
+                .unwrap_or_else(|| self.cfg.security.sandbox != Some(false))
+        } else {
+            self.cfg.sandbox_enabled
+        };
         let overrides = ResumeCliOverrides {
             read_only: self.cfg.read_only,
-            sandbox_enabled: self.cfg.sandbox_enabled,
+            sandbox_enabled: non_yolo_sandbox_enabled,
             ..ResumeCliOverrides::default()
         };
         let store = JsonlSessionStore::new(&self.cfg.session_dir);
@@ -160,8 +166,22 @@ impl SessionController {
 
         if self.cfg.read_only {
             target_policy_mode = PolicyMode::Plan;
+        } else if target_policy_mode == PolicyMode::Yolo && self.cfg.security.sandbox == Some(true)
+        {
+            warnings.push(
+                "resumed session saved mode 'yolo' conflicts with CLI --sandbox/--full-auto and was clamped to 'standard'"
+                    .to_owned(),
+            );
+            target_policy_mode = PolicyMode::Standard;
         }
         next_cfg.policy_mode = target_policy_mode;
+        if target_policy_mode == PolicyMode::Yolo && !self.cfg.read_only {
+            next_cfg.sandbox_enabled = false;
+        } else if self.policy_mode == PolicyMode::Yolo && target_policy_mode != PolicyMode::Yolo {
+            next_cfg.sandbox_enabled = self
+                .sandbox_before_yolo
+                .unwrap_or_else(|| self.cfg.security.sandbox != Some(false));
+        }
         next_cfg.explicit_cli_model = false;
         next_cfg.explicit_cli_provider = false;
         next_cfg.explicit_cli_effort = false;
@@ -202,6 +222,12 @@ impl SessionController {
         self.wired = next;
         self.session_generation = self.session_generation.saturating_add(1);
         self.policy_mode = next_cfg.policy_mode;
+        if self.policy_mode == PolicyMode::Yolo {
+            self.yolo_confirmed = true;
+        } else {
+            self.sandbox_before_yolo = None;
+            self.mode_before_yolo = None;
+        }
         self.previous_non_plan_mode =
             (self.policy_mode != PolicyMode::Plan).then_some(self.policy_mode);
         self.cfg = next_cfg;
@@ -236,19 +262,50 @@ impl SessionController {
         Box::pin(self.sync_after_fork_inner()).await
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn sync_after_fork_inner(
         &mut self,
     ) -> Result<(medal_core::SessionSnapshot, Vec<String>), CliError> {
-        let snap = self.wired.handle.snapshot().await?;
+        let prev_mode = self.policy_mode;
+        let prev_sandbox = self.cfg.sandbox_enabled;
+        let mut snap = self.wired.handle.snapshot().await?;
+        let mut warnings = Vec::new();
         self.wired.head_entry_id = snap.head_entry_id;
         self.wired.todo_store().set(snap.todos.clone());
         self.cfg.thinking = snap.thinking.clone();
+
+        // 若回退分支保存了 YOLO 但当前进程锁定只读或 CLI 锁定了 OS 沙箱，强制钳制回安全模式
+        if snap.policy_mode == PolicyMode::Yolo
+            && (self.cfg.read_only || self.cfg.security.sandbox == Some(true))
+        {
+            let clamped = if self.cfg.read_only {
+                PolicyMode::Plan
+            } else {
+                PolicyMode::Standard
+            };
+            warnings.push(format!(
+                "rewound branch mode 'yolo' conflicts with CLI sandbox lock and was clamped to '{}'",
+                format_policy_mode(clamped)
+            ));
+            let _ = self.wired.handle.set_policy_mode(clamped).await;
+            snap.policy_mode = clamped;
+        }
+
+        let desired_sandbox = if snap.policy_mode == PolicyMode::Yolo && !self.cfg.read_only {
+            false
+        } else if prev_mode == PolicyMode::Yolo && snap.policy_mode != PolicyMode::Yolo {
+            self.sandbox_before_yolo
+                .unwrap_or_else(|| self.cfg.security.sandbox != Some(false))
+        } else {
+            prev_sandbox
+        };
+        let sandbox_changed = desired_sandbox != prev_sandbox;
+
         self.cfg.policy_mode = snap.policy_mode;
         self.policy_mode = snap.policy_mode;
         self.previous_non_plan_mode =
             (snap.policy_mode != PolicyMode::Plan).then_some(snap.policy_mode);
 
-        let mut warnings = Vec::new();
         // Actor 已按启动参数处理模型锁，历史分支中的 provider 不能覆盖运行时选择。
         let effective_provider = snap.provider.clone();
         let provider_changed = effective_provider.as_deref().is_some_and(|p| {
@@ -263,6 +320,7 @@ impl SessionController {
                 Ok(mut target_cfg) => {
                     target_cfg.thinking = snap.thinking.clone();
                     target_cfg.policy_mode = snap.policy_mode;
+                    target_cfg.sandbox_enabled = desired_sandbox;
                     match self.reconfigure_live_with_options(target_cfg, false).await {
                         Ok(()) => {
                             if !self.provider_ready {
@@ -295,6 +353,31 @@ impl SessionController {
                     warnings.push(warn);
                 }
             }
+        } else if sandbox_changed {
+            // 跨越 YOLO 边界时即使模型未变，也必须热切换 live ExecutionSandbox（恢复或关闭 OS 沙箱）
+            let mut target_cfg = self.cfg.clone();
+            target_cfg.policy_mode = snap.policy_mode;
+            target_cfg.sandbox_enabled = desired_sandbox;
+            let live_provider = self.wired.provider();
+            Box::pin(self.commit_runtime(
+                target_cfg,
+                medal_app::ChangeKind::RestoreBranch,
+                live_provider,
+                self.provider_ready,
+            ))
+            .await?;
+            self.refresh_default_prompt_live().await;
+        }
+
+        if self.policy_mode == PolicyMode::Yolo {
+            self.yolo_confirmed = true;
+            if prev_mode != PolicyMode::Yolo {
+                self.sandbox_before_yolo = Some(prev_sandbox);
+                self.mode_before_yolo = Some(prev_mode);
+            }
+        } else if prev_mode == PolicyMode::Yolo {
+            self.sandbox_before_yolo = None;
+            self.mode_before_yolo = None;
         }
         self.refresh_completion_snapshot();
         Ok((snap, warnings))

@@ -106,7 +106,7 @@ async fn subagent_tightens_policy_and_isolates_tools() -> TestResult {
         text_reply("parent received child summary"),
     ]));
     let store = Arc::new(InMemoryStore::default());
-    let policy = PolicyEngine::safe_defaults().with_mode(PolicyMode::DangerouslyBypassAll);
+    let policy = PolicyEngine::safe_defaults().with_mode(PolicyMode::Yolo);
     // 先构建带 spawn_subagent 注册的子注册表，确保子代理真正走进策略引擎而不是停在“未知工具”
     let inner_spawner = build_spawner(
         Arc::clone(&shared_provider) as Arc<dyn ModelProvider>,
@@ -177,7 +177,7 @@ async fn subagent_cascades_parent_cancellation() -> TestResult {
         tool_call_events(vec![("ch_blk", "read_only_probe", json!({}))])?,
     ]));
     let store = Arc::new(InMemoryStore::default());
-    let policy = PolicyEngine::safe_defaults().with_mode(PolicyMode::DangerouslyBypassAll);
+    let policy = PolicyEngine::safe_defaults().with_mode(PolicyMode::Yolo);
     let spawner = build_spawner(
         Arc::clone(&provider) as Arc<dyn ModelProvider>,
         Arc::clone(&store) as Arc<dyn SessionStore>,

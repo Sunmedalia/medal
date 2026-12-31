@@ -5,6 +5,18 @@ use std::path::{Path, PathBuf};
 
 use medal_core::SandboxError;
 
+/// 参数化 macOS Seatbelt SBPL 策略规格（借鉴 Codex `sandbox-exec -D KEY=VALUE` 机制）。
+///
+/// 所有字面量/子树路径均经 `-D PARAM=VALUE` 绑定为 `(param "...")`，避免路径拼接转义风险；
+/// 同时保留 APFS 大小写不敏感正则规则（`(regex #"...")`）以阻断 `.GIT`/`HOOKS`/`.MEDAL` 绕过。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeatbeltProfileSpec {
+    /// 传给 `/usr/bin/sandbox-exec -p` 的 SBPL 策略正文。
+    pub profile: String,
+    /// 传给 `/usr/bin/sandbox-exec -D KEY=VALUE` 的参数键值对。
+    pub params: Vec<(String, String)>,
+}
+
 /// 纯函数：构造 macOS `sandbox-exec` 使用的 SBPL 策略字符串（非 UTF-8 路径 fail-closed 返回 deny-all 策略）。
 pub fn build_seatbelt_profile(
     workspace_root: &Path,
@@ -98,7 +110,7 @@ pub fn try_build_seatbelt_profile(
 
 /// 同 [`try_build_seatbelt_profile`]，额外支持 `allow_read_paths`（从默认敏感拒读中精细豁免）与
 /// `allow_unix_sockets`（显式放行指定宿主机 Unix Domain Socket 出站连接，如 `docker.sock` 或 `PostgreSQL` socket）。
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub fn try_build_seatbelt_profile_with_overrides(
     workspace_root: &Path,
     extra_writable: &[PathBuf],
@@ -111,6 +123,77 @@ pub fn try_build_seatbelt_profile_with_overrides(
     allow_loopback: bool,
     read_only_workspace: bool,
 ) -> Result<String, SandboxError> {
+    build_seatbelt_profile_internal(
+        workspace_root,
+        extra_writable,
+        protected_read_only,
+        protected_no_unlink,
+        denied_read_paths,
+        allow_read_paths,
+        allow_unix_sockets,
+        allow_network,
+        allow_loopback,
+        None,
+        read_only_workspace,
+        false,
+    )
+    .map(|spec| spec.profile)
+}
+
+/// 可失败纯函数：构造带 `-D KEY=VALUE` 参数化的 [`SeatbeltProfileSpec`]，并支持按单端口锁死本地代理回环。
+///
+/// - `allow_network == false && allow_loopback == false && allowed_loopback_port == Some(port)` 时，
+///   仅放行 `(remote ip "localhost:<port>")` 单向出站连接到白名单代理端口，绝不开放整个 `localhost:*`
+///   或 `network-bind`/`network-inbound`。
+#[allow(clippy::too_many_arguments)]
+pub fn try_build_seatbelt_profile_spec(
+    workspace_root: &Path,
+    extra_writable: &[PathBuf],
+    protected_read_only: &[PathBuf],
+    protected_no_unlink: &[PathBuf],
+    denied_read_paths: &[PathBuf],
+    allow_read_paths: &[PathBuf],
+    allow_unix_sockets: &[PathBuf],
+    allow_network: bool,
+    allow_loopback: bool,
+    allowed_loopback_port: Option<u16>,
+    read_only_workspace: bool,
+) -> Result<SeatbeltProfileSpec, SandboxError> {
+    build_seatbelt_profile_internal(
+        workspace_root,
+        extra_writable,
+        protected_read_only,
+        protected_no_unlink,
+        denied_read_paths,
+        allow_read_paths,
+        allow_unix_sockets,
+        allow_network,
+        allow_loopback,
+        allowed_loopback_port,
+        read_only_workspace,
+        true,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::fn_params_excessive_bools
+)]
+fn build_seatbelt_profile_internal(
+    workspace_root: &Path,
+    extra_writable: &[PathBuf],
+    protected_read_only: &[PathBuf],
+    protected_no_unlink: &[PathBuf],
+    denied_read_paths: &[PathBuf],
+    allow_read_paths: &[PathBuf],
+    allow_unix_sockets: &[PathBuf],
+    allow_network: bool,
+    allow_loopback: bool,
+    allowed_loopback_port: Option<u16>,
+    read_only_workspace: bool,
+    use_params: bool,
+) -> Result<SeatbeltProfileSpec, SandboxError> {
     let ws_str = ensure_utf8_path(workspace_root)?;
     let extra_strs = ensure_utf8_paths(extra_writable)?;
     let protected_strs = ensure_utf8_paths(protected_read_only)?;
@@ -118,6 +201,52 @@ pub fn try_build_seatbelt_profile_with_overrides(
     let denied_read_strs = ensure_utf8_paths(denied_read_paths)?;
     let allow_read_strs = ensure_utf8_paths(allow_read_paths)?;
     let allow_socket_strs = ensure_utf8_paths(allow_unix_sockets)?;
+
+    let mut params: Vec<(String, String)> = Vec::new();
+    let mut bind_path_expr = |key: String, raw: &str| -> String {
+        if use_params {
+            params.push((key.clone(), raw.to_owned()));
+            format!("(param \"{key}\")")
+        } else {
+            format!("\"{}\"", escape_sbpl(raw))
+        }
+    };
+
+    let ws_expr = bind_path_expr("WS_ROOT".to_owned(), ws_str);
+    let extra_exprs: Vec<String> = extra_strs
+        .iter()
+        .enumerate()
+        .map(|(i, s)| bind_path_expr(format!("RW_{i}"), s))
+        .collect();
+    let protected_exprs: Vec<String> = protected_strs
+        .iter()
+        .enumerate()
+        .map(|(i, s)| bind_path_expr(format!("RO_{i}"), s))
+        .collect();
+    let no_unlink_exprs: Vec<String> = no_unlink_strs
+        .iter()
+        .enumerate()
+        .map(|(i, s)| bind_path_expr(format!("NO_UNLINK_{i}"), s))
+        .collect();
+    let denied_read_exprs: Vec<String> = denied_read_strs
+        .iter()
+        .enumerate()
+        .map(|(i, s)| bind_path_expr(format!("DENY_READ_{i}"), s))
+        .collect();
+    let allow_read_exprs: Vec<String> = allow_read_strs
+        .iter()
+        .enumerate()
+        .map(|(i, s)| bind_path_expr(format!("ALLOW_READ_{i}"), s))
+        .collect();
+    let allow_socket_exprs: Vec<String> = if read_only_workspace {
+        Vec::new()
+    } else {
+        allow_socket_strs
+            .iter()
+            .enumerate()
+            .map(|(i, s)| bind_path_expr(format!("SOCK_{i}"), s))
+            .collect()
+    };
 
     let mut profile = String::from(
         "(version 1)\n\
@@ -151,10 +280,10 @@ pub fn try_build_seatbelt_profile_with_overrides(
     profile.push_str("    (literal \"/dev/zero\")\n");
     profile.push_str("    (literal \"/dev/dtracehelper\")\n");
     if !read_only_workspace {
-        let _ = writeln!(profile, "    (subpath \"{}\")", escape_sbpl(ws_str));
+        let _ = writeln!(profile, "    (subpath {ws_expr})");
     }
-    for path_str in &extra_strs {
-        let _ = writeln!(profile, "    (subpath \"{}\")", escape_sbpl(path_str));
+    for expr in &extra_exprs {
+        let _ = writeln!(profile, "    (subpath {expr})");
     }
     profile.push_str(")\n");
     // 放行 `/dev/fd` 写数据，确保 `/dev/stderr`、`/dev/stdout` 与进程替换 `>(...)` 正常工作
@@ -166,12 +295,16 @@ pub fn try_build_seatbelt_profile_with_overrides(
     if read_only_workspace || !protected_strs.is_empty() || !denied_read_strs.is_empty() {
         profile.push_str("(deny file-write*\n");
         if read_only_workspace {
-            let _ = writeln!(profile, "    (subpath \"{}\")", escape_sbpl(ws_str));
+            let _ = writeln!(profile, "    (subpath {ws_expr})");
             let ws_re = case_insensitive_subpath_regex(ws_str);
             let _ = writeln!(profile, "    (regex #\"{}\")", escape_sbpl(&ws_re));
         }
-        for path_str in protected_strs.iter().chain(denied_read_strs.iter()) {
-            let _ = writeln!(profile, "    (subpath \"{}\")", escape_sbpl(path_str));
+        for (expr, path_str) in protected_exprs
+            .iter()
+            .zip(protected_strs.iter())
+            .chain(denied_read_exprs.iter().zip(denied_read_strs.iter()))
+        {
+            let _ = writeln!(profile, "    (subpath {expr})");
             let re = case_insensitive_subpath_regex(path_str);
             let _ = writeln!(profile, "    (regex #\"{}\")", escape_sbpl(&re));
         }
@@ -189,8 +322,8 @@ pub fn try_build_seatbelt_profile_with_overrides(
             "file-write-mode",
         ] {
             let _ = writeln!(profile, "(deny {op}");
-            for path_str in &no_unlink_strs {
-                let _ = writeln!(profile, "    (literal \"{}\")", escape_sbpl(path_str));
+            for (expr, path_str) in no_unlink_exprs.iter().zip(no_unlink_strs.iter()) {
+                let _ = writeln!(profile, "    (literal {expr})");
                 let re = case_insensitive_literal_regex(path_str);
                 let _ = writeln!(profile, "    (regex #\"{}\")", escape_sbpl(&re));
             }
@@ -200,8 +333,8 @@ pub fn try_build_seatbelt_profile_with_overrides(
 
     if !denied_read_strs.is_empty() {
         profile.push_str("(deny file-read*\n");
-        for path_str in &denied_read_strs {
-            let _ = writeln!(profile, "    (subpath \"{}\")", escape_sbpl(path_str));
+        for (expr, path_str) in denied_read_exprs.iter().zip(denied_read_strs.iter()) {
+            let _ = writeln!(profile, "    (subpath {expr})");
             let re = case_insensitive_subpath_regex(path_str);
             let _ = writeln!(profile, "    (regex #\"{}\")", escape_sbpl(&re));
         }
@@ -211,8 +344,8 @@ pub fn try_build_seatbelt_profile_with_overrides(
     if !allow_read_strs.is_empty() {
         // 后置 allow 覆盖前序 deny，实现从默认拒读目录中精细放行子路径（如 `~/.docker/config.json` 或 `~/.kube`）。
         profile.push_str("(allow file-read*\n");
-        for path_str in &allow_read_strs {
-            let _ = writeln!(profile, "    (subpath \"{}\")", escape_sbpl(path_str));
+        for (expr, path_str) in allow_read_exprs.iter().zip(allow_read_strs.iter()) {
+            let _ = writeln!(profile, "    (subpath {expr})");
             let re = case_insensitive_subpath_regex(path_str);
             let _ = writeln!(profile, "    (regex #\"{}\")", escape_sbpl(&re));
         }
@@ -249,19 +382,35 @@ pub fn try_build_seatbelt_profile_with_overrides(
             profile.push_str("(allow network-bind (local ip \"localhost:*\"))\n");
             profile.push_str("(allow network-inbound (local ip \"localhost:*\"))\n");
             profile.push_str("(allow network-outbound (remote ip \"localhost:*\"))\n");
+        } else if let Some(port) = allowed_loopback_port {
+            // 受控域名白名单代理模式：仅放行指向本地代理精确单端口的出站 TCP 连接与 TLS 证书信任评估，
+            // 禁止监听端口、禁止入站连接、禁止访问宿主机其他本地服务端口。
+            profile.push_str("(allow system-socket (socket-domain AF_INET))\n");
+            profile.push_str("(allow system-socket (socket-domain AF_INET6))\n");
+            let _ = writeln!(
+                profile,
+                "(allow network-outbound (remote ip \"localhost:{port}\"))"
+            );
+            profile.push_str(
+                "(allow mach-lookup\n\
+                     (global-name \"com.apple.TrustEvaluationAgent\")\n\
+                     (global-name \"com.apple.trustd\")\n\
+                     (global-name \"com.apple.trustd.agent\")\n\
+                 )\n",
+            );
         }
     }
 
-    if !allow_socket_strs.is_empty() && !read_only_workspace {
+    if !allow_socket_exprs.is_empty() && !read_only_workspace {
         // 仅放行用户显式配置的宿主机 Unix Domain Socket（置于 network deny 之后使其按需生效）。
         profile.push_str("(allow network-outbound\n");
-        for sock_str in &allow_socket_strs {
-            let _ = writeln!(profile, "    (literal \"{}\")", escape_sbpl(sock_str));
+        for expr in &allow_socket_exprs {
+            let _ = writeln!(profile, "    (literal {expr})");
         }
         profile.push_str(")\n");
     }
 
-    Ok(profile)
+    Ok(SeatbeltProfileSpec { profile, params })
 }
 
 pub(super) fn ensure_utf8_path(path: &Path) -> Result<&str, SandboxError> {

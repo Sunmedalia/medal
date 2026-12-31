@@ -222,8 +222,13 @@ pub enum TuiAction {
     SwitchModel(String),
     /// 从会话选择器切换历史会话。
     SwitchSession(SessionId),
-    /// 从回退选择器执行无损分叉。
-    ForkToEntry(EntryId),
+    /// 从回退选择器执行无损分叉，并可选将原用户输入回填到输入框以便编辑重发。
+    ForkToEntry {
+        /// 回退目标父节点 ID。
+        entry_id: EntryId,
+        /// 需要回填到输入框的原用户输入文本。
+        restored_input: Option<String>,
+    },
     /// 切换进入 `/fullscreen` 交互式全屏工作区。
     EnterFullscreen {
         /// 是否同步启用鼠标滚轮捕获。
@@ -358,7 +363,14 @@ impl fmt::Debug for TuiAction {
             Self::SetPolicyMode(mode) => f.debug_tuple("SetPolicyMode").field(mode).finish(),
             Self::SwitchModel(m) => f.debug_tuple("SwitchModel").field(m).finish(),
             Self::SwitchSession(sid) => f.debug_tuple("SwitchSession").field(sid).finish(),
-            Self::ForkToEntry(eid) => f.debug_tuple("ForkToEntry").field(eid).finish(),
+            Self::ForkToEntry {
+                entry_id,
+                restored_input,
+            } => f
+                .debug_struct("ForkToEntry")
+                .field("entry_id", entry_id)
+                .field("has_restored_input", &restored_input.is_some())
+                .finish(),
             Self::EnterFullscreen { mouse_capture } => f
                 .debug_struct("EnterFullscreen")
                 .field("mouse_capture", mouse_capture)
@@ -701,6 +713,7 @@ impl TuiState {
         width: u16,
     ) {
         self.session = session;
+        self.config.sandbox_enabled = banner.sandbox_enabled;
         self.transcript.clear();
         self.transcript_generation = self.transcript_generation.wrapping_add(1);
         self.pending_md_flush_width = None;
@@ -763,7 +776,7 @@ pub(super) fn requires_idle_runtime(action: &TuiAction) -> bool {
         | TuiAction::RefreshDoctor
         | TuiAction::SwitchModel(_)
         | TuiAction::SwitchSession(_)
-        | TuiAction::ForkToEntry(_) => true,
+        | TuiAction::ForkToEntry { .. } => true,
         TuiAction::RunDoctorRepair { repair_id } => {
             !repair_id.starts_with("configure_credentials:") && repair_id != "sync_catalog_cache"
         }

@@ -201,7 +201,19 @@ pub(crate) async fn apply_startup_resume_settings_with_env(
     }
 
     if let Some(saved_mode) = prepared.settings.policy_mode {
-        next_cfg.policy_mode = saved_mode;
+        if saved_mode == medal_protocol::PolicyMode::Yolo && next_cfg.security.sandbox == Some(true)
+        {
+            warnings.push(
+                "resumed session saved mode 'yolo' conflicts with CLI --sandbox/--full-auto and was clamped to 'standard'"
+                    .to_owned(),
+            );
+            next_cfg.policy_mode = medal_protocol::PolicyMode::Standard;
+        } else {
+            next_cfg.policy_mode = saved_mode;
+        }
+    }
+    if next_cfg.policy_mode == medal_protocol::PolicyMode::Yolo && !next_cfg.read_only {
+        next_cfg.sandbox_enabled = false;
     }
 
     Ok((next_cfg, prepared, warnings))

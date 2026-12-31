@@ -72,6 +72,8 @@ pub enum ArgCompleterKind {
     SessionId,
     /// 补全策略模式开闭或工作区路径。
     PlanArg,
+    /// 补全 `/yolo` 子动作（`on` / `off` / `status`）。
+    YoloArg,
     /// 补全权限管理子动作（`list` / `reset`）。
     PermissionsAction,
     /// 补全 `/sandbox` 子动作（`status` / `git-write` / `allow-write` / `allow-read` / `allow-socket` / `reset`）。
@@ -132,6 +134,19 @@ pub enum SandboxPolicyUpdate {
     AllowSocket(std::path::PathBuf),
     /// 将当前会话的沙箱策略覆盖重置回磁盘配置基线。
     Reset,
+}
+
+/// `/yolo` 命令解析出的动作意图。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum YoloCommand {
+    /// 切换 YOLO 开关（当前关闭则尝试开启，当前开启则关闭并恢复原模式与沙箱）。
+    Toggle,
+    /// 显式开启 YOLO 模式（首次开启需二次确认）。
+    On,
+    /// 显式关闭 YOLO 模式并恢复先前的模式与 OS 沙箱。
+    Off,
+    /// 查看当前 YOLO 与 OS 沙箱状态。
+    Status,
 }
 
 /// 命令执行后通知前端调度器采取的下一步动作。
@@ -204,6 +219,17 @@ pub enum CommandAction {
     RemovePermissionRule(String),
     /// 热更新当前会话的 OS 沙箱细粒度策略（`/sandbox ...`）。
     UpdateSandboxPolicy(SandboxPolicyUpdate),
+    /// 切换运行期权限策略模式（支持进入/退出真 YOLO 时联动热切 OS 沙箱）。
+    SetPolicyMode(PolicyMode),
+    /// 执行 `/yolo` 命令（开关/查询）。
+    Yolo(YoloCommand),
+    /// 首次开启真 YOLO 前需要前端执行二次确认（REPL 走终端 y/N，TUI 走确认弹窗）。
+    ConfirmAndEnableYolo,
+    /// `/rewind` 回退成功，附带被回退轮次的原始用户输入以便前端回填输入框。
+    Rewound {
+        /// 需要回填到输入框的原用户输入文本。
+        restored_input: Option<String>,
+    },
     /// 退出交互会话。
     Exit,
 }
