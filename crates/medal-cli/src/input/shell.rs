@@ -110,6 +110,7 @@ pub async fn run_local_shell_captured_with_cancel(
         timeout: Duration::from_secs(60 * 60 * 24),
         allow_network: true,
         bypass_sandbox: false,
+        sandbox_overrides: medal_core::CommandSandboxOverrides::default(),
     };
 
     match sandbox.exec(spec, cancel).await {

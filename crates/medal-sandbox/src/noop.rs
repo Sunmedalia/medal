@@ -177,6 +177,7 @@ mod tests {
                     timeout: Duration::from_secs(5),
                     allow_network: false,
                     bypass_sandbox: false,
+                    sandbox_overrides: medal_core::CommandSandboxOverrides::default(),
                 },
                 CancellationToken::new(),
             )
@@ -198,6 +199,7 @@ mod tests {
                     timeout: Duration::from_millis(80),
                     allow_network: false,
                     bypass_sandbox: false,
+                    sandbox_overrides: medal_core::CommandSandboxOverrides::default(),
                 },
                 CancellationToken::new(),
             )
@@ -223,6 +225,7 @@ mod tests {
                     timeout: Duration::from_secs(5),
                     allow_network: false,
                     bypass_sandbox: false,
+                    sandbox_overrides: medal_core::CommandSandboxOverrides::default(),
                 },
                 cancel,
             )

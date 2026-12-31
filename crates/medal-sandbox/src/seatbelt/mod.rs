@@ -23,8 +23,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::env::{
     PROTECTED_GIT_SUBPATH_RELS, SandboxEnvPolicy, canonicalize_or_parent,
-    default_denied_read_paths, expand_allow_read_paths, expand_host_socket_paths,
-    expand_protected_path, is_symlink, resolve_git_worktree_info,
+    default_denied_read_paths, default_protected_workspace_subpaths, expand_allow_read_paths,
+    expand_host_socket_paths, expand_protected_path, is_symlink, normalize_extra_writable_path,
+    protected_git_subpaths, resolve_git_worktree_info,
 };
 use crate::path_guard::WorkspacePathGuard;
 use crate::process::ResourceLimits;
@@ -32,8 +33,9 @@ use crate::process::ResourceLimits;
 use profile::ensure_utf8_path;
 
 pub use profile::{
-    build_seatbelt_profile, build_seatbelt_profile_full, build_seatbelt_profile_with_options,
-    try_build_seatbelt_profile, try_build_seatbelt_profile_with_overrides,
+    SeatbeltProfileSpec, build_seatbelt_profile, build_seatbelt_profile_full,
+    build_seatbelt_profile_with_options, try_build_seatbelt_profile,
+    try_build_seatbelt_profile_spec, try_build_seatbelt_profile_with_overrides,
 };
 
 /// macOS 内置 Seatbelt 执行器路径。
@@ -110,7 +112,7 @@ impl Default for SeatbeltConfig {
             read_only_workspace: false,
             extra_writable_paths: paths,
             extra_read_only_paths: Vec::new(),
-            protected_read_only_subpaths: vec![PathBuf::from(".git")],
+            protected_read_only_subpaths: default_protected_workspace_subpaths(false),
             protected_no_unlink_paths: Vec::new(),
             denied_read_paths: Vec::new(),
             allow_read_paths: Vec::new(),
@@ -558,6 +560,110 @@ impl ExecutionSandbox for SeatbeltSandbox {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+impl SeatbeltSandbox {
+    /// 将单次 `CommandSpec.sandbox_overrides` 与会话基线安全合并并编译为参数化 [`SeatbeltProfileSpec`]。
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn build_effective_profile_spec(
+        &self,
+        spec: &CommandSpec,
+        allow_network: bool,
+    ) -> Result<SeatbeltProfileSpec, SandboxError> {
+        let overrides = &spec.sandbox_overrides;
+        if overrides.has_user_overrides() && self.config.read_only_workspace {
+            return Err(SandboxError::ExecutionFailed {
+                message: "per-command sandbox overrides are disabled in read-only workspace mode"
+                    .to_owned(),
+            });
+        }
+
+        let canon_ws = self.guard.canonical_root();
+        let mut extra_writable = self.config.extra_writable_paths.clone();
+        let mut allow_read = self.config.allow_read_paths.clone();
+        let mut allow_sockets = self.config.allow_unix_sockets.clone();
+        let mut protected_ro = self.config.protected_read_only_subpaths.clone();
+        let mut protected_no_unlink = self.config.protected_no_unlink_paths.clone();
+        let mut denied_reads = self.config.denied_read_paths.clone();
+
+        if !self.config.read_only_workspace {
+            for raw in &overrides.extra_writable_paths {
+                let normalized =
+                    normalize_extra_writable_path(raw, canon_ws).ok_or_else(|| {
+                        SandboxError::PathResolutionFailed {
+                            path: raw.clone(),
+                            message: "refusing unsafe per-command writable path (must not be '/', $HOME, or an ancestor of $HOME)".to_owned(),
+                        }
+                    })?;
+                if !extra_writable.contains(&normalized) {
+                    extra_writable.push(normalized);
+                }
+            }
+            for raw in &overrides.allow_unix_sockets {
+                let expanded = expand_host_socket_paths(raw, canon_ws);
+                if expanded.is_empty() {
+                    return Err(SandboxError::PathResolutionFailed {
+                        path: raw.clone(),
+                        message: "refusing unsafe per-command Unix socket path".to_owned(),
+                    });
+                }
+                for sock in expanded {
+                    if !allow_sockets.contains(&sock) {
+                        allow_sockets.push(sock);
+                    }
+                }
+            }
+            if overrides.allow_git_write {
+                let dot_git = canon_ws.join(".git");
+                // 若 `.git` 不是符号链接，则仅放宽 `.git` 整体锁定并强制保留 hooks/config/info 只读及 `.git` no-unlink
+                if !is_symlink(&dot_git) && resolve_git_worktree_info(canon_ws).is_none() {
+                    protected_ro.retain(|p| p != &dot_git);
+                    if !protected_no_unlink.contains(&dot_git) {
+                        protected_no_unlink.push(dot_git);
+                    }
+                    for rel in protected_git_subpaths(true) {
+                        for sub in expand_protected_path(canon_ws, rel) {
+                            if !protected_ro.contains(&sub) {
+                                protected_ro.push(sub);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for raw in &overrides.allow_read_paths {
+            let expanded = expand_allow_read_paths(raw, canon_ws);
+            if expanded.is_empty() {
+                return Err(SandboxError::PathResolutionFailed {
+                    path: raw.clone(),
+                    message: "refusing unsafe per-command allow-read path".to_owned(),
+                });
+            }
+            for resolved in expanded {
+                denied_reads
+                    .retain(|denied| !(*denied == resolved || denied.starts_with(&resolved)));
+                if !allow_read.contains(&resolved) {
+                    allow_read.push(resolved);
+                }
+            }
+        }
+
+        try_build_seatbelt_profile_spec(
+            canon_ws,
+            &extra_writable,
+            &protected_ro,
+            &protected_no_unlink,
+            &denied_reads,
+            &allow_read,
+            &allow_sockets,
+            allow_network,
+            self.config.allow_loopback,
+            overrides.local_proxy_port,
+            self.config.read_only_workspace,
+        )
+    }
+}
+
 #[cfg(target_os = "macos")]
 impl SeatbeltSandbox {
     fn build_seatbelt_command(
@@ -586,22 +692,14 @@ impl SeatbeltSandbox {
             .config
             .allow_network_override
             .unwrap_or(spec.allow_network);
-        let profile = try_build_seatbelt_profile_with_overrides(
-            self.guard.canonical_root(),
-            &self.config.extra_writable_paths,
-            &self.config.protected_read_only_subpaths,
-            &self.config.protected_no_unlink_paths,
-            &self.config.denied_read_paths,
-            &self.config.allow_read_paths,
-            &self.config.allow_unix_sockets,
-            allow_network,
-            self.config.allow_loopback,
-            self.config.read_only_workspace,
-        )?;
+        let profile_spec = self.build_effective_profile_spec(spec, allow_network)?;
 
         let mut cmd = tokio::process::Command::new(SEATBELT_BINARY_PATH);
+        for (key, value) in &profile_spec.params {
+            cmd.arg("-D").arg(format!("{key}={value}"));
+        }
         cmd.arg("-p")
-            .arg(&profile)
+            .arg(&profile_spec.profile)
             .arg("--")
             .arg(&program)
             .args(&prog_args)

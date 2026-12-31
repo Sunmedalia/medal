@@ -44,10 +44,7 @@ pub async fn execute_builtin<S: CommandSink>(
             sessions::handle_fork_cmd(trimmed_opt.as_deref(), ctx).await?;
             Ok(CommandAction::Continue)
         }
-        "rewind" => {
-            sessions::handle_rewind_cmd(trimmed_opt.as_deref(), ctx).await?;
-            Ok(CommandAction::Continue)
-        }
+        "rewind" => sessions::handle_rewind_cmd(trimmed_opt.as_deref(), ctx).await,
         "rename" => {
             sessions::handle_rename_cmd(trimmed_opt.as_deref(), ctx).await?;
             Ok(CommandAction::Continue)
@@ -71,10 +68,8 @@ pub async fn execute_builtin<S: CommandSink>(
             settings::handle_effort_cmd(trimmed_opt.as_deref(), ctx).await?;
             Ok(CommandAction::Continue)
         }
-        "mode" => {
-            settings::handle_mode_cmd(trimmed_opt.as_deref(), ctx).await?;
-            Ok(CommandAction::Continue)
-        }
+        "mode" => settings::handle_mode_cmd(trimmed_opt.as_deref(), ctx),
+        "yolo" => settings::handle_yolo_cmd(trimmed_opt.as_deref()),
         "plan" => settings::handle_plan_cmd(trimmed_opt.as_deref(), ctx).await,
         "permissions" => settings::handle_permissions_cmd(trimmed_opt.as_deref(), ctx).await,
         "sandbox" => settings::handle_sandbox_cmd(trimmed_opt.as_deref(), ctx),

@@ -45,6 +45,7 @@ async fn file_read_tracker_and_todo_store_persist_across_session_rebuild() {
     let (provider, _) = build_provider_for_interactive(&cfg).unwrap();
     let opts = SessionWiringOptions {
         interactive: false,
+        auto_title: false,
         catalog: Some(ModelCatalog::builtin()),
         auth_store: Some(AuthStore::default()),
         global_cfg: None,

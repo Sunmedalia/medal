@@ -87,6 +87,10 @@ pub struct RuntimeConfig {
     pub lock_model_on_fork: bool,
     /// `/fork` 或 `/rewind` 时是否锁定当前思考配置不随历史分支回退（默认 `false`）。
     pub lock_thinking_on_fork: bool,
+    /// 新建会话时是否延迟落盘（默认 `false`；设为 `true` 时打开新对话不创建会话文件与锁，直到发送首条用户消息才持久化）。
+    pub defer_session_persistence: bool,
+    /// 是否在首条用户消息提交后异步调用模型生成简短会话标题（默认 `false`，交互式 CLI 启用）。
+    pub auto_title: bool,
 }
 
 impl Default for RuntimeConfig {
@@ -125,6 +129,8 @@ impl Default for RuntimeConfig {
             read_only_locked: false,
             lock_model_on_fork: false,
             lock_thinking_on_fork: false,
+            defer_session_persistence: false,
+            auto_title: false,
         }
     }
 }

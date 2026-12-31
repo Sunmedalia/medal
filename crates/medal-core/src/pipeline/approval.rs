@@ -4,14 +4,16 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
-use medal_protocol::{AgentEvent, ApprovalDecision, PolicyDecision, ToolCallId, ToolSpec, TurnId};
+use medal_protocol::{
+    AgentEvent, ApprovalDecision, PolicyDecision, PolicyMode, ToolCallId, ToolSpec, TurnId,
+};
 use serde_json::Value;
 use tokio::sync::{Mutex, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::CoreError;
 use crate::policy::{PolicyContext, PolicyEvaluation};
-use crate::ports::ToolOutput;
+use crate::ports::{SandboxRetryProposal, ToolOutput};
 
 use super::ToolPipeline;
 
@@ -263,6 +265,61 @@ impl ToolPipeline {
                 )
             }
         }
+    }
+
+    /// 评估并对单次 OS 沙箱失败后的原地最小权限升级重试进行显式审批。
+    ///
+    /// 返回 `Ok(None)` 表示策略直接拒绝重试（如 `Plan` / `HardDeny` / `Deny`），调用方应原样保留首次失败输出；
+    /// 返回 `Ok(Some((record, approved)))` 表示已产出审批结论（仅 `DangerouslyBypassAll` 可跳过弹窗，
+    /// 包括 `BypassApprovals` 在内的其余所有模式均要求操作员显式确认，绝不静默升级沙箱权限）。
+    pub(super) async fn approve_sandbox_retry(
+        &self,
+        turn_id: TurnId,
+        call_id: &ToolCallId,
+        spec: &ToolSpec,
+        proposal: &SandboxRetryProposal,
+        cancel: &CancellationToken,
+    ) -> Result<Option<(Option<ApprovalRecord>, bool)>, CoreError> {
+        let mut rev_rx = self.policy_revision.subscribe();
+        let _ = rev_rx.borrow_and_update();
+
+        let (mode, eval) = {
+            let guard = self.policy.read().await;
+            let mode = guard.mode();
+            let pctx = PolicyContext {
+                session_id: self.session_id,
+                workspace_root: &self.workspace_root,
+                spec,
+                input: &proposal.patched_input,
+                is_subagent: self.is_subagent,
+                sandbox_enabled: self.sandbox_enabled,
+            };
+            (mode, guard.evaluate(&pctx))
+        };
+
+        if matches!(eval.decision, PolicyDecision::Deny { .. }) {
+            return Ok(None);
+        }
+
+        if matches!(mode, PolicyMode::DangerouslyBypassAll | PolicyMode::Yolo)
+            && eval.decision == PolicyDecision::Allow
+        {
+            return Ok(Some((None, true)));
+        }
+
+        let reason = format!("[SANDBOX RETRY] {}", proposal.reason);
+        let (record, blocked) = self
+            .wait_for_approval(
+                turn_id,
+                call_id,
+                spec,
+                &proposal.patched_input,
+                reason,
+                &mut rev_rx,
+                cancel,
+            )
+            .await?;
+        Ok(Some((record, blocked.is_none())))
     }
 
     async fn recheck_policy_revision(

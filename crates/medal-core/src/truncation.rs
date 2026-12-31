@@ -85,6 +85,7 @@ pub async fn truncate_tool_output(
         is_error: output.is_error,
         delegated_usage: output.delegated_usage,
         todo_update: output.todo_update,
+        sandbox_retry: output.sandbox_retry,
     }
 }
 
@@ -319,6 +320,7 @@ mod tests {
             is_error: false,
             delegated_usage: medal_protocol::TokenUsage::default(),
             todo_update: None,
+            sandbox_retry: None,
         };
         let out2 = ToolOutput::text("B".repeat(300));
 

@@ -222,6 +222,7 @@ pub(super) async fn switch_session_live(
 
 pub(super) async fn fork_to_entry_live(
     entry_id: EntryId,
+    restored_input: Option<String>,
     ctx: &mut BridgeCtx,
 ) -> Result<(), CliError> {
     if ctx.state.is_busy() || ctx.state.compacting {
@@ -233,6 +234,12 @@ pub(super) async fn fork_to_entry_live(
         return Ok(());
     }
     ctx.ctrl.wired.handle.fork(entry_id).await?;
+    if let Some(text) = restored_input
+        && !text.trim().is_empty()
+    {
+        ctx.state.composer.set_text(&text);
+        ctx.state.refresh_autocomplete();
+    }
     Ok(())
 }
 

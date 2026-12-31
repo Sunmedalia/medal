@@ -10,7 +10,10 @@ use medal_core::{
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
-use crate::env::{SandboxEnvPolicy, apply_bypass_env_clear, apply_env_policy_for_network};
+use crate::env::{
+    SandboxEnvPolicy, apply_bypass_env_clear, apply_env_policy_for_network,
+    default_protected_workspace_subpaths,
+};
 use crate::path_guard::WorkspacePathGuard;
 use crate::process::{
     run_command, run_command_streaming, run_command_with_io, wrap_command_in_pty,
@@ -77,7 +80,7 @@ impl Default for WindowsSandboxConfig {
         Self {
             read_only_workspace: false,
             extra_read_only_paths: Vec::new(),
-            protected_read_only_subpaths: vec![PathBuf::from(".git")],
+            protected_read_only_subpaths: default_protected_workspace_subpaths(false),
             max_memory_bytes: 4 * 1024 * 1024 * 1024,
             max_processes: 64,
             default_shell: WindowsShellKind::PowerShellCore,
@@ -108,9 +111,11 @@ impl WindowsSandbox {
 
     fn build_command(&self, spec: &CommandSpec) -> Result<Command, SandboxError> {
         let safe_cwd = self.guard.validate(&spec.cwd, PathAccess::Read)?;
-        if spec.bypass_sandbox && self.config.read_only_workspace {
+        if (spec.bypass_sandbox || spec.sandbox_overrides.has_user_overrides())
+            && self.config.read_only_workspace
+        {
             return Err(SandboxError::ExecutionFailed {
-                message: "sandbox bypass is disabled in read-only workspace mode".to_owned(),
+                message: "sandbox escalation is disabled in read-only workspace mode".to_owned(),
             });
         }
         let mut cmd = Command::new(&spec.program);

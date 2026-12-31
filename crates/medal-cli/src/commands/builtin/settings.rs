@@ -1,6 +1,7 @@
 use crate::commands::CommandAction;
 use crate::commands::CommandExecContext;
 use crate::commands::SandboxPolicyUpdate;
+use crate::commands::YoloCommand;
 use crate::config::ResolvedConfig;
 use crate::config::parse_policy_mode;
 use crate::config::parse_thinking_spec;
@@ -92,19 +93,35 @@ pub(super) async fn handle_effort_cmd<S: CommandSink>(
     ctx.renderer.render_event(&event)
 }
 
-pub(super) async fn handle_mode_cmd<S: CommandSink>(
+pub(super) fn handle_mode_cmd<S: CommandSink>(
     arg: Option<&str>,
     ctx: &mut CommandExecContext<'_, S>,
-) -> Result<(), CliError> {
+) -> Result<CommandAction, CliError> {
     let Some(raw) = arg else {
         ctx.renderer.write_notice(&format!(
-            "current policy mode: {} (options: standard | plan | auto-edit | bypass-approvals | dangerously-bypass-all)",
-            format_policy_mode(*ctx.policy_mode)
+            "current policy mode: {} (options: standard | plan | auto-edit | auto | sandbox-yolo | yolo; OS sandbox={})",
+            format_policy_mode(*ctx.policy_mode),
+            if ctx.cfg.sandbox_enabled { "on" } else { "off" }
         ))?;
-        return Ok(());
+        return Ok(CommandAction::Continue);
     };
     let target = parse_policy_mode(raw)?;
-    apply_policy_mode(target, ctx).await
+    Ok(CommandAction::SetPolicyMode(target))
+}
+
+pub(super) fn handle_yolo_cmd(arg: Option<&str>) -> Result<CommandAction, CliError> {
+    let cmd = match arg.map(str::to_ascii_lowercase).as_deref() {
+        None | Some("toggle") => YoloCommand::Toggle,
+        Some("on" | "enable" | "true" | "1") => YoloCommand::On,
+        Some("off" | "disable" | "false" | "0") => YoloCommand::Off,
+        Some("status" | "show") => YoloCommand::Status,
+        Some(other) => {
+            return Err(CliError::Parse(format!(
+                "unknown /yolo option '{other}'; expected on, off, or status"
+            )));
+        }
+    };
+    Ok(CommandAction::Yolo(cmd))
 }
 
 pub(super) async fn handle_plan_cmd<S: CommandSink>(
@@ -118,8 +135,7 @@ pub(super) async fn handle_plan_cmd<S: CommandSink>(
                 return Ok(CommandAction::Continue);
             }
             let restore = (*ctx.previous_non_plan_mode).unwrap_or(PolicyMode::Standard);
-            apply_policy_mode(restore, ctx).await?;
-            Ok(CommandAction::Continue)
+            Ok(CommandAction::SetPolicyMode(restore))
         }
         Some(task) => {
             if *ctx.policy_mode != PolicyMode::Plan {
@@ -139,11 +155,10 @@ pub(super) async fn handle_plan_cmd<S: CommandSink>(
         None => {
             if *ctx.policy_mode == PolicyMode::Plan {
                 let restore = (*ctx.previous_non_plan_mode).unwrap_or(PolicyMode::Standard);
-                apply_policy_mode(restore, ctx).await?;
+                Ok(CommandAction::SetPolicyMode(restore))
             } else {
-                apply_policy_mode(PolicyMode::Plan, ctx).await?;
+                Ok(CommandAction::SetPolicyMode(PolicyMode::Plan))
             }
-            Ok(CommandAction::Continue)
         }
     }
 }

@@ -253,6 +253,7 @@ fn find_command_meta<'a>(snap: &'a CompletionSnapshot, query: &str) -> Option<&'
         .find(|m| m.name == key || m.aliases.iter().any(|a| a == &key))
 }
 
+#[allow(clippy::too_many_lines)]
 fn complete_command_arg(snap: &CompletionSnapshot, cmd_raw: &str, arg_prefix: &str) -> Vec<Pair> {
     let Some(meta) = find_command_meta(snap, cmd_raw) else {
         return Vec::new();
@@ -264,9 +265,11 @@ fn complete_command_arg(snap: &CompletionSnapshot, cmd_raw: &str, arg_prefix: &s
             "standard",
             "plan",
             "auto-edit",
-            "bypass-approvals",
-            "dangerously-bypass-all",
+            "auto",
+            "sandbox-yolo",
+            "yolo",
         ],
+        ArgCompleterKind::YoloArg => &["on", "off", "status"],
         ArgCompleterKind::Effort => &["low", "medium", "high", "xhigh", "max", "off"],
         ArgCompleterKind::PermissionsAction => &["list", "add", "remove", "reset"],
         ArgCompleterKind::SandboxAction => &[

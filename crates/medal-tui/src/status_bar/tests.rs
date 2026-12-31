@@ -466,8 +466,9 @@ fn mode_and_model_are_plain_text_without_branding() {
     for (mode, name) in [
         (PolicyMode::Plan, "plan"),
         (PolicyMode::AutoEdit, "auto-edit"),
-        (PolicyMode::BypassApprovals, "bypass-approvals"),
-        (PolicyMode::DangerouslyBypassAll, "yolo-bypass"),
+        (PolicyMode::BypassApprovals, "auto"),
+        (PolicyMode::DangerouslyBypassAll, "sandbox-yolo"),
+        (PolicyMode::Yolo, "YOLO"),
     ] {
         view.policy_mode = mode;
         let row = &render_row_text(&cfg, &view, 80, 1, true)[0];
@@ -517,10 +518,10 @@ fn responsive_row_preserves_context_and_safety_before_telemetry() {
         "{narrow}"
     );
     view.sandbox_enabled = false;
-    view.policy_mode = PolicyMode::DangerouslyBypassAll;
+    view.policy_mode = PolicyMode::Yolo;
     let warning = &render_row_text(&cfg, &view, 36, 1, false)[0];
     assert!(
-        warning.contains("sandbox off") && warning.contains("yolo-bypass"),
+        warning.contains("sandbox off") && warning.contains("YOLO"),
         "{warning}"
     );
 }

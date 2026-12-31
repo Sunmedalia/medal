@@ -37,6 +37,7 @@ pub(super) fn emit_slash_notice(ctx: &mut BridgeCtx, text: impl Into<String>, is
     );
 }
 
+#[allow(clippy::too_many_lines)]
 async fn try_handle_tui_overlay_slash(
     name: &str,
     trimmed: &str,
@@ -65,6 +66,10 @@ async fn try_handle_tui_overlay_slash(
         }
         "mode" => {
             handle_mode_slash(trimmed, ctx).await?;
+            return Ok(SlashIntercept::Handled);
+        }
+        "yolo" => {
+            handle_yolo_slash(trimmed, ctx).await?;
             return Ok(SlashIntercept::Handled);
         }
         "effort" => {
@@ -328,31 +333,37 @@ async fn handle_mode_slash(trimmed: &str, ctx: &mut BridgeCtx) -> Result<(), Cli
     let width = current_terminal_width(&ctx.terminal);
     if trimmed.is_empty() {
         let ro = ctx.ctrl.cfg.read_only;
+        let sbx_locked_on = ctx.ctrl.cfg.security.sandbox == Some(true);
         let items = [
             (
                 PolicyMode::Standard,
                 "standard",
-                "Ask before workspace writes & shell",
+                "Ask before workspace writes & shell (sandboxed)",
             ),
             (
                 PolicyMode::Plan,
                 "plan",
-                "Strict read-only planning & research",
+                "Strict read-only planning & research (sandboxed)",
             ),
             (
                 PolicyMode::AutoEdit,
                 "auto-edit",
-                "Auto-approve workspace edits; ask shell",
+                "Auto-approve workspace edits; ask shell (sandboxed)",
             ),
             (
                 PolicyMode::BypassApprovals,
-                "bypass-approvals",
-                "Skip Ask prompts (keep Deny rules)",
+                "auto",
+                "Skip Ask prompts inside OS sandbox (keep Deny)",
             ),
             (
                 PolicyMode::DangerouslyBypassAll,
-                "dangerously-bypass-all",
-                "Skip soft Deny rules (keep HardDeny)",
+                "sandbox-yolo",
+                "Skip Ask & soft Deny inside OS sandbox (keep HardDeny)",
+            ),
+            (
+                PolicyMode::Yolo,
+                "yolo",
+                "No OS sandbox & no approvals (like Codex --yolo)",
             ),
         ]
         .into_iter()
@@ -361,7 +372,7 @@ async fn handle_mode_slash(trimmed: &str, ctx: &mut BridgeCtx) -> Result<(), Cli
             label: value.to_owned(),
             description: desc.to_owned(),
             is_active: ctx.ctrl.policy_mode == mode,
-            locked: ro && mode != PolicyMode::Plan,
+            locked: (ro && mode != PolicyMode::Plan) || (sbx_locked_on && mode == PolicyMode::Yolo),
         })
         .collect();
         ctx.state.apply_tui_event(
@@ -383,12 +394,167 @@ async fn handle_mode_slash(trimmed: &str, ctx: &mut BridgeCtx) -> Result<(), Cli
                     format!("policy mode already {}", format_policy_mode(target)),
                     false,
                 );
+            } else if target == PolicyMode::Yolo && !ctx.ctrl.yolo_confirmed {
+                open_yolo_confirm_overlay(ctx);
             } else {
                 ctx.restore_guard.old_mode = None;
                 request_policy_mode_async(target, ctx).await?;
             }
         }
         Err(err) => emit_slash_notice(ctx, err.to_string(), true),
+    }
+    Ok(())
+}
+
+fn open_yolo_confirm_overlay(ctx: &mut BridgeCtx) {
+    if ctx.state.is_busy() || ctx.state.compacting {
+        emit_slash_notice(
+            ctx,
+            "cannot toggle YOLO mode while a turn is running — wait or press Esc",
+            true,
+        );
+        return;
+    }
+    if let Err(err) = ctx.ctrl.validate_can_enable_yolo() {
+        emit_slash_notice(ctx, err.to_string(), true);
+        return;
+    }
+    let width = current_terminal_width(&ctx.terminal);
+    let items = vec![
+        QuickSelectItem {
+            value: "cancel".to_owned(),
+            label: "Cancel (stay protected)".to_owned(),
+            description: "Keep current mode & OS sandbox".to_owned(),
+            is_active: true,
+            locked: false,
+        },
+        QuickSelectItem {
+            value: "confirm".to_owned(),
+            label: "Enable YOLO Mode".to_owned(),
+            description: "Disable OS sandbox & bypass all approvals (Codex --yolo)".to_owned(),
+            is_active: false,
+            locked: false,
+        },
+    ];
+    ctx.state.apply_tui_event(
+        TuiEvent::OpenQuickSelect(QuickSelectOverlayState::new(
+            "⚠ Enable YOLO Mode? (Disables OS Sandbox & Approvals)",
+            "yolo",
+            items,
+        )),
+        width,
+    );
+}
+
+async fn handle_yolo_slash(trimmed: &str, ctx: &mut BridgeCtx) -> Result<(), CliError> {
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "cancel" => {
+            emit_slash_notice(ctx, "YOLO mode cancelled", false);
+            return Ok(());
+        }
+        "status" | "show" => {
+            let state = if ctx.ctrl.policy_mode == PolicyMode::Yolo {
+                "ON"
+            } else {
+                "OFF"
+            };
+            let sbx = if ctx.ctrl.cfg.sandbox_enabled {
+                "on"
+            } else {
+                "off"
+            };
+            emit_slash_notice(
+                ctx,
+                format!(
+                    "YOLO mode: {state} (mode={}, OS sandbox={sbx})",
+                    format_policy_mode(ctx.ctrl.policy_mode)
+                ),
+                false,
+            );
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    if ctx.state.is_busy() || ctx.state.compacting {
+        emit_slash_notice(
+            ctx,
+            "cannot toggle YOLO mode while a turn is running — wait or press Esc",
+            true,
+        );
+        return Ok(());
+    }
+
+    match lower.as_str() {
+        "confirm" => {
+            ctx.ctrl.yolo_confirmed = true;
+            ctx.restore_guard.old_mode = None;
+            apply_yolo_transition(true, ctx).await?;
+        }
+        "" | "toggle" => {
+            if ctx.ctrl.policy_mode == PolicyMode::Yolo {
+                ctx.restore_guard.old_mode = None;
+                apply_yolo_transition(false, ctx).await?;
+            } else if !ctx.ctrl.yolo_confirmed {
+                open_yolo_confirm_overlay(ctx);
+            } else {
+                ctx.restore_guard.old_mode = None;
+                apply_yolo_transition(true, ctx).await?;
+            }
+        }
+        "on" | "enable" | "true" | "1" => {
+            if ctx.ctrl.policy_mode == PolicyMode::Yolo {
+                emit_slash_notice(
+                    ctx,
+                    "YOLO mode is already active (OS sandbox disabled)",
+                    false,
+                );
+            } else if !ctx.ctrl.yolo_confirmed {
+                open_yolo_confirm_overlay(ctx);
+            } else {
+                ctx.restore_guard.old_mode = None;
+                apply_yolo_transition(true, ctx).await?;
+            }
+        }
+        "off" | "disable" | "false" | "0" => {
+            if ctx.ctrl.policy_mode == PolicyMode::Yolo {
+                ctx.restore_guard.old_mode = None;
+                apply_yolo_transition(false, ctx).await?;
+            } else {
+                emit_slash_notice(ctx, "YOLO mode is already off", false);
+            }
+        }
+        other => {
+            emit_slash_notice(
+                ctx,
+                format!("unknown /yolo option '{other}'; expected on, off, or status"),
+                true,
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn apply_yolo_transition(enable: bool, ctx: &mut BridgeCtx) -> Result<(), CliError> {
+    let width = current_terminal_width(&ctx.terminal);
+    let mut sink = TuiCommandSink::new(ctx.ctrl.cfg.catalog_entry.pricing, "/yolo", false);
+    let res = if enable {
+        ctx.ctrl.enable_yolo_live(&mut sink).await
+    } else {
+        ctx.ctrl.disable_yolo_live(&mut sink).await
+    };
+    let sink_actions = flush_sink_to_state(&mut sink, &mut ctx.state, &mut ctx.ctrl, width);
+    match res {
+        Ok(()) => {
+            tui_ops::refresh_all_ui_snapshots(ctx, None).await;
+            if !sink_actions.is_empty() {
+                let _ = Box::pin(dispatch_actions(sink_actions, ctx)).await?;
+            }
+        }
+        Err(err) => {
+            emit_slash_notice(ctx, err.to_string(), true);
+        }
     }
     Ok(())
 }
@@ -540,6 +706,9 @@ pub(super) async fn handle_slash_command(
 
     match action_res {
         Ok(CommandAction::Exit) => return Ok(true),
+        Ok(CommandAction::ConfirmAndEnableYolo) => {
+            open_yolo_confirm_overlay(ctx);
+        }
         Ok(CommandAction::SubmitPrompt {
             prompt,
             label,
@@ -559,6 +728,20 @@ pub(super) async fn handle_slash_command(
                 ctx,
             )
             .await?;
+        }
+        Ok(CommandAction::Rewound { restored_input }) => {
+            if let Some(text) = restored_input
+                && !text.trim().is_empty()
+            {
+                ctx.state.composer.set_text(&text);
+                ctx.state.refresh_autocomplete();
+            }
+            if !session_reset
+                && sync_state_after_slash_continue(&canon, trimmed, prev_head, sink_actions, ctx)
+                    .await?
+            {
+                return Ok(true);
+            }
         }
         Ok(_) => {
             if !session_reset
@@ -649,6 +832,7 @@ const fn map_completer(kind: ArgCompleterKind) -> SlashCompleterKind {
         ArgCompleterKind::ModelId => SlashCompleterKind::ModelId,
         ArgCompleterKind::SessionId => SlashCompleterKind::SessionId,
         ArgCompleterKind::PlanArg => SlashCompleterKind::PlanArg,
+        ArgCompleterKind::YoloArg => SlashCompleterKind::YoloArg,
         ArgCompleterKind::PermissionsAction => SlashCompleterKind::PermissionsAction,
         ArgCompleterKind::SandboxAction => SlashCompleterKind::SandboxAction,
         ArgCompleterKind::MemoryAction => SlashCompleterKind::MemoryAction,

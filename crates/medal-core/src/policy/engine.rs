@@ -206,14 +206,22 @@ impl PolicyEngine {
         first_deny: Option<(String, String)>,
         first_verdict: Option<(String, PolicyVerdict)>,
     ) -> PolicyEvaluation {
-        // 3. DangerouslyBypassAll：跳过普通 Deny 与 Ask（HardDeny 已在步骤 1 拦截）。
-        if self.mode == PolicyMode::DangerouslyBypassAll {
+        // 3. DangerouslyBypassAll / Yolo：跳过普通 Deny 与 Ask（HardDeny 已在步骤 1 拦截）。
+        if matches!(
+            self.mode,
+            PolicyMode::DangerouslyBypassAll | PolicyMode::Yolo
+        ) {
             let bypassed = first_deny.is_some()
                 || matches!(first_verdict, Some((_, PolicyVerdict::Ask { .. })))
                 || (first_verdict.is_none() && self.default_action != PolicyAction::Allow);
+            let matched_policy = if self.mode == PolicyMode::Yolo {
+                "mode:yolo"
+            } else {
+                "mode:dangerously_bypass_all"
+            };
             return PolicyEvaluation {
                 decision: PolicyDecision::Allow,
-                matched_policy: "mode:dangerously_bypass_all".to_owned(),
+                matched_policy: matched_policy.to_owned(),
                 bypassed,
             };
         }
@@ -260,8 +268,11 @@ impl PolicyEngine {
                 .get("bypass_sandbox")
                 .and_then(serde_json::Value::as_bool)
                 == Some(true);
+        let is_sandbox_override =
+            ctx.spec.capability == CapabilityKind::ProcessExec && has_sandbox_overrides(ctx.input);
 
-        // 4.8. 单次命令请求绕过 OS 沙箱或放宽环境凭据脱敏（如 docker pull / kubectl / git push）：
+        // 4.8. 单次命令请求绕过 OS 沙箱或放宽细粒度沙箱边界（如 docker pull / allow_git_write /
+        // extra_writable_paths / allow_read_paths / allow_unix_sockets）：
         // 无论是否启用 OS 沙箱，绝不因会话授权、用户 Allow 规则或 `BypassApprovals` 自动放行，
         // 必须由操作员逐次显式确认（仅 `DangerouslyBypassAll` 可跳过，而 `HardDeny` 已在步骤 1 拦死）。
         if is_sandbox_bypass {
@@ -272,9 +283,17 @@ impl PolicyEngine {
                 bypassed: false,
             };
         }
+        if is_sandbox_override {
+            let reason = format_sandbox_override_reason(ctx.input);
+            return PolicyEvaluation {
+                decision: PolicyDecision::Ask { reason },
+                matched_policy: "sandbox-override".to_owned(),
+                bypassed: false,
+            };
+        }
 
-        // 5. 会话级放行（工具级与细粒度模式级；绝不跳过 protected-paths 敏感凭据读取与沙箱绕过确认）。
-        if !is_protected_path_ask && !is_sandbox_bypass {
+        // 5. 会话级放行（工具级与细粒度模式级；绝不跳过 protected-paths 敏感凭据读取与沙箱提权确认）。
+        if !is_protected_path_ask && !is_sandbox_bypass && !is_sandbox_override {
             if self.session_approved_tools.contains(&ctx.spec.name) {
                 return PolicyEvaluation {
                     decision: PolicyDecision::Allow,
@@ -408,6 +427,24 @@ impl PolicyEngine {
     }
 }
 
+/// 判断工具入参是否包含单次细粒度 OS 沙箱边界放宽（仍保持在 OS 沙箱内，但需明确人工确认）。
+pub fn has_sandbox_overrides(input: &serde_json::Value) -> bool {
+    let git_write = input
+        .get("allow_git_write")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true);
+    let has_non_empty_array = |key: &str| {
+        input
+            .get(key)
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|arr| !arr.is_empty())
+    };
+    git_write
+        || has_non_empty_array("extra_writable_paths")
+        || has_non_empty_array("allow_read_paths")
+        || has_non_empty_array("allow_unix_sockets")
+}
+
 fn format_sandbox_bypass_reason(input: &serde_json::Value) -> String {
     let justification = input
         .get("justification")
@@ -417,5 +454,47 @@ fn format_sandbox_bypass_reason(input: &serde_json::Value) -> String {
     match justification {
         Some(why) => format!("[OUTSIDE SANDBOX] {why}"),
         None => "[OUTSIDE SANDBOX] Command requests running outside the OS sandbox".to_owned(),
+    }
+}
+
+fn format_sandbox_override_reason(input: &serde_json::Value) -> String {
+    let mut parts = Vec::new();
+    if input
+        .get("allow_git_write")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        parts.push("git-write (hooks/config locked)".to_owned());
+    }
+    for (key, label) in [
+        ("extra_writable_paths", "write"),
+        ("allow_read_paths", "read"),
+        ("allow_unix_sockets", "socket"),
+    ] {
+        if let Some(arr) = input.get(key).and_then(serde_json::Value::as_array) {
+            let items: Vec<&str> = arr
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !items.is_empty() {
+                parts.push(format!("{label}={}", items.join(", ")));
+            }
+        }
+    }
+    let summary = if parts.is_empty() {
+        "custom sandbox permission override".to_owned()
+    } else {
+        parts.join("; ")
+    };
+    let justification = input
+        .get("justification")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match justification {
+        Some(why) => format!("[SANDBOX OVERRIDE] {summary} — {why}"),
+        None => format!("[SANDBOX OVERRIDE] Command requests temporary sandbox scope: {summary}"),
     }
 }

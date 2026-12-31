@@ -15,13 +15,14 @@ use crate::context::ContextProjector;
 use crate::error::CoreError;
 use crate::pipeline::ApprovalBroker;
 use crate::policy::PolicyEngine;
-use crate::ports::{Hook, SessionWriteLock, UserQuestionBroker};
+use crate::ports::{Hook, UserQuestionBroker};
 use crate::state::SessionState;
 
 use super::compaction_plan::{CompactionMode, effective_projection_for_mode, map_error_code};
 use super::config::{RuntimeConfig, RuntimeDeps, SessionSnapshot};
 use super::handle::{ActorMessage, LiveSetting, Reply};
 use super::journal::SessionJournal;
+use super::title::{extract_title_seed, spawn_auto_title_task};
 use super::turn::TurnRunner;
 
 mod reconfigure;
@@ -68,6 +69,8 @@ pub(super) struct SessionActor {
     pending_policy_mode: Option<(PolicyMode, PolicyMode)>,
     pending_thinking: Option<ThinkingConfig>,
     pending_rename: Option<String>,
+    auto_title_triggered: bool,
+    self_cmd_tx: mpsc::WeakSender<ActorMessage>,
     pub(super) hooks: Arc<Vec<Arc<dyn Hook>>>,
     pub(super) approvals: ApprovalBroker,
     pub(super) questions: UserQuestionBroker,
@@ -80,23 +83,24 @@ pub(super) struct SessionActor {
 }
 
 impl SessionActor {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
-        state: SessionState,
-        write_lock: SessionWriteLock,
+        journal: SessionJournal,
+        initial_head: Option<EntryId>,
         config: RuntimeConfig,
         deps: RuntimeDeps,
         initial_thinking: ThinkingConfig,
+        self_cmd_tx: mpsc::WeakSender<ActorMessage>,
         cmd_rx: mpsc::Receiver<ActorMessage>,
         event_tx: mpsc::Sender<AgentEvent>,
     ) -> Self {
         let initial_anchor_after = if config.projection.system_prompt_override.is_some()
             || config.projection.system_prompt_suffix.is_some()
         {
-            state.head()
+            initial_head
         } else {
             None
         };
-        let journal = SessionJournal::new(state, Arc::clone(&deps.store), write_lock);
         let initial_policy_mode = deps.policy.mode();
         let policy = Arc::new(RwLock::new(deps.policy.clone()));
         let (policy_revision_tx, _policy_revision_rx) = watch::channel(0_u64);
@@ -115,6 +119,8 @@ impl SessionActor {
             pending_policy_mode: None,
             pending_thinking: None,
             pending_rename: None,
+            auto_title_triggered: false,
+            self_cmd_tx,
             hooks,
             approvals: ApprovalBroker::new(),
             questions: UserQuestionBroker::new(),
@@ -179,6 +185,9 @@ impl SessionActor {
                         }
                         Some(ActorMessage::Rename {title, reply}) => {
                             let _ = reply.send(self.handle_rename_session(title).await);
+                        }
+                        Some(ActorMessage::AutoRename { title }) => {
+                            self.handle_auto_rename(title).await;
                         }
                         Some(ActorMessage::ClearApprovals {reply}) => {
                             let _ = reply.send(Ok(self.policy.write().await.clear_session_approvals()));
@@ -810,7 +819,9 @@ impl SessionActor {
                 PolicyMode::BypassApprovals => {
                     self.config.restore_bypass_modes_on_fork && self.config.sandbox_enabled
                 }
-                PolicyMode::DangerouslyBypassAll => self.config.restore_bypass_modes_on_fork,
+                PolicyMode::DangerouslyBypassAll | PolicyMode::Yolo => {
+                    self.config.restore_bypass_modes_on_fork
+                }
                 _ => true,
             };
             if allow_mode {
@@ -831,8 +842,67 @@ impl SessionActor {
         Ok(new_head_id)
     }
 
+    async fn handle_auto_rename(&mut self, title: String) {
+        let title = title.trim().to_owned();
+        if title.is_empty() || self.pending_rename.is_some() {
+            return;
+        }
+        let already_titled = self
+            .journal
+            .with_state(|state| state.title().is_some())
+            .await;
+        if already_titled {
+            return;
+        }
+        if matches!(self.active_task, Some(ActiveTask::Turn(_))) {
+            self.pending_rename = Some(title);
+            return;
+        }
+        if matches!(self.active_task, Some(ActiveTask::Compaction(_))) {
+            return;
+        }
+        if self
+            .journal
+            .append_payload(EntryPayload::SessionRenamed {
+                title: title.clone(),
+            })
+            .await
+            .is_ok()
+        {
+            let _ = self.event_tx.try_send(AgentEvent::SessionRenamed { title });
+        }
+    }
+
+    async fn maybe_spawn_auto_title(&mut self, initial_prompt: &[ContentBlock]) {
+        if !self.config.auto_title || self.auto_title_triggered || self.pending_rename.is_some() {
+            return;
+        }
+        let should_generate = self
+            .journal
+            .with_state(|state| {
+                state.title().is_none() && state.rewind_points().is_ok_and(|pts| pts.is_empty())
+            })
+            .await;
+        if !should_generate {
+            self.auto_title_triggered = true;
+            return;
+        }
+        let Some(seed) = extract_title_seed(initial_prompt) else {
+            return;
+        };
+        self.auto_title_triggered = true;
+        spawn_auto_title_task(
+            Arc::clone(&self.deps.provider),
+            self.config.model.clone(),
+            seed,
+            self.self_cmd_tx.clone(),
+            self.session_token.child_token(),
+        );
+    }
+
     async fn start_turn(&mut self, initial_prompt: Vec<ContentBlock>) {
         self.steer_queue.lock().await.clear();
+        self.maybe_spawn_auto_title(&initial_prompt).await;
 
         let turn_token = self.session_token.child_token();
         let runner = TurnRunner::from_actor(self, turn_token.clone());

@@ -44,6 +44,8 @@ pub use tools::{
 pub struct SessionWiringOptions {
     /// 是否为交互式 TUI / REPL 会话（开启时注册 `ask_user` 并允许向用户提问）。
     pub interactive: bool,
+    /// 是否在新会话首条消息后后台异步调用 AI 生成简短会话标题（默认 `false`，避免干扰脚本测试）。
+    pub auto_title: bool,
     /// 可选模型目录，用于子代理按 `model` 参数路由至轻快模型。
     pub catalog: Option<ModelCatalog>,
     /// 可选已保存凭据存储，用于子代理跨提供商安全解析密钥。
@@ -84,6 +86,8 @@ pub struct WiredSession {
     shared_http_client: Option<reqwest::Client>,
     /// 当前会话是否处于交互模式（用于 `/model`、`/new`、`/resume` 重装时保持一致）。
     interactive: bool,
+    /// 是否在新建会话首条消息后开启 AI 异步标题生成（供 `/new` 继承）。
+    auto_title: bool,
 }
 
 impl WiredSession {
@@ -189,6 +193,11 @@ impl WiredSession {
     /// 当前会话是否启用了交互式能力（如 `ask_user`）。
     pub const fn is_interactive(&self) -> bool {
         self.interactive
+    }
+
+    /// 当前会话是否启用了 AI 异步会话标题生成。
+    pub const fn is_auto_title_enabled(&self) -> bool {
+        self.auto_title
     }
 
     /// 优雅终止所有后台沙箱进程组并关闭运行时 Actor。
@@ -306,6 +315,10 @@ async fn spawn_wired_session_inner(
         runtime_cfg.restore_mode_on_fork = cfg.resume.restore_mode;
         runtime_cfg.lock_model_on_fork = !cfg.resume.restore_model;
         runtime_cfg.lock_thinking_on_fork = !cfg.resume.restore_effort;
+        // 首次打开新对话或 `/new` 不立即创建磁盘会话文件，待用户发出首条消息后再落盘。
+        runtime_cfg.defer_session_persistence = !cfg.ephemeral;
+        // 交互式持久化会话在首条消息后异步由 AI 总结生成简短会话标题（不干扰脚本/无头测试）。
+        runtime_cfg.auto_title = opts.auto_title && !cfg.ephemeral;
     }
 
     let (fork, prehydrated_todos, (handle, mut events)) = match start {
@@ -376,6 +389,7 @@ async fn spawn_wired_session_inner(
         provider: active_provider,
         shared_http_client,
         interactive: opts.interactive,
+        auto_title: opts.auto_title,
     })
 }
 

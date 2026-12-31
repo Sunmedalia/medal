@@ -108,13 +108,18 @@ impl SessionController {
         let empty = FileConfig::default();
         let g = glob.as_ref().unwrap_or(&empty);
         let p = next_proj.as_ref().unwrap_or(&empty);
-        next_cfg.sandbox_enabled = current.security.sandbox_enabled(p, g);
         let (mode, rules) = current.security.policy(p, g)?;
         next_cfg.policy_rules = rules;
         let trust_changed = next_trust != self.cfg.trust_project_config;
         if trust_changed {
             next_cfg.policy_mode = mode;
         }
+        next_cfg.sandbox_enabled = if next_cfg.policy_mode == PolicyMode::Yolo && !current.read_only
+        {
+            false
+        } else {
+            current.security.sandbox_enabled(p, g)
+        };
         if let Some(ttl) = p.cache_ttl.or(g.cache_ttl) {
             next_cfg.cache_ttl = ttl;
         }
@@ -202,6 +207,7 @@ impl SessionController {
         let candidate_catalog = self.candidate_catalog_for_reload(&next_cfg, &auth);
         let candidate_opts = SessionWiringOptions {
             interactive: self.wired.is_interactive(),
+            auto_title: self.wired.is_auto_title_enabled(),
             catalog: Some(candidate_catalog),
             auth_store: Some(auth.clone()),
             global_cfg: glob.clone(),

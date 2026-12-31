@@ -50,6 +50,7 @@ pub fn suggest_session_approval_scope(tool_name: &str, input: &Value) -> Option<
     }
     if input.get("allow_network").and_then(Value::as_bool) == Some(true)
         || input.get("bypass_sandbox").and_then(Value::as_bool) == Some(true)
+        || super::has_sandbox_overrides(input)
     {
         return None;
     }
@@ -323,6 +324,7 @@ pub(super) fn matches_session_approval_pattern(ctx: &PolicyContext<'_>, pattern:
     }
     if ctx.input.get("allow_network").and_then(Value::as_bool) == Some(true)
         || ctx.input.get("bypass_sandbox").and_then(Value::as_bool) == Some(true)
+        || super::has_sandbox_overrides(ctx.input)
     {
         return false;
     }

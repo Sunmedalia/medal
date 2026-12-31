@@ -176,6 +176,44 @@ fn build_shell_preview_lines(
             None,
             None,
         ));
+    } else if req.reason.starts_with("[SANDBOX RETRY]") {
+        let safe_reason =
+            escape_untrusted_text(req.reason.trim_start_matches("[SANDBOX RETRY]").trim());
+        out.extend(wrap_line(
+            &Line::styled(format!("↻ Sandbox retry: {safe_reason}"), theme.warn),
+            cols,
+            None,
+            None,
+        ));
+    }
+    if req.input.get("allow_git_write").and_then(Value::as_bool) == Some(true) {
+        out.extend(wrap_line(
+            &Line::styled("Scope   .git write (hooks/config locked)", theme.warn),
+            cols,
+            None,
+            None,
+        ));
+    }
+    for (key, label) in [
+        ("extra_writable_paths", "Write  "),
+        ("allow_read_paths", "Read   "),
+        ("allow_unix_sockets", "Socket "),
+    ] {
+        if let Some(arr) = req.input.get(key).and_then(Value::as_array) {
+            let items: Vec<String> = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(escape_untrusted_text)
+                .collect();
+            if !items.is_empty() {
+                out.extend(wrap_line(
+                    &Line::styled(format!("{label} {}", items.join(", ")), theme.warn),
+                    cols,
+                    None,
+                    None,
+                ));
+            }
+        }
     }
     if let Some(justification) = req
         .input

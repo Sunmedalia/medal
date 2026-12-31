@@ -15,8 +15,8 @@ pub(crate) use paths::{
 };
 pub use paths::{
     default_denied_read_paths, default_denied_read_paths_for_home, default_dev_cache_paths,
-    expand_allow_read_paths, expand_host_socket_paths, normalize_extra_writable_path,
-    protected_git_subpaths,
+    default_protected_workspace_subpaths, expand_allow_read_paths, expand_host_socket_paths,
+    normalize_extra_writable_path, protected_git_subpaths, protected_workspace_control_subpaths,
 };
 
 /// 仅涵盖 LLM 提供商与 `medal` 自身密钥的环境变量子集（即便用户审批绕过 OS 沙箱也持续脱敏，防第三方脚本窃取模型密钥）。

@@ -24,7 +24,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::env::{
     SandboxEnvPolicy, apply_bypass_env_clear, apply_env_policy_for_network,
-    default_denied_read_paths, expand_allow_read_paths, expand_host_socket_paths,
+    default_denied_read_paths, default_protected_workspace_subpaths, expand_allow_read_paths,
+    expand_host_socket_paths, normalize_extra_writable_path,
+};
+use crate::linux_helper::{
+    LinuxSandboxExecPlan, SeccompNetworkMode, build_self_helper_args, resolve_builtin_linux_helper,
 };
 use crate::path_guard::WorkspacePathGuard;
 use crate::process::{
@@ -46,6 +50,9 @@ pub const DEFAULT_BLOCKED_SECCOMP_SYSCALLS: &[&str] = &[
     "kexec_load",
     "kexec_file_load",
     "bpf",
+    "io_uring_setup",
+    "io_uring_enter",
+    "io_uring_register",
     "userfaultfd",
     "perf_event_open",
     "init_module",
@@ -58,6 +65,7 @@ pub const DEFAULT_BLOCKED_SECCOMP_SYSCALLS: &[&str] = &[
 
 /// Linux 内核 Landlock / Seccomp 运行环境探测结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct LandlockProbe {
     /// 内核是否已加载 `landlock` LSM。
     pub landlock_enabled: bool,
@@ -67,12 +75,15 @@ pub struct LandlockProbe {
     pub setpriv_available: bool,
     /// 是否检测到用户配置的外部 Landlock 辅助执行器。
     pub helper_binary: Option<PathBuf>,
+    /// 是否存在可用的内置自派发执行器（当前 `medal` 二进制）。
+    pub builtin_helper_available: bool,
 }
 
 impl LandlockProbe {
-    /// 是否具备启用 Landlock + Seccomp 降级沙箱的基本内核条件。
+    /// 是否具备真正施加内核 Landlock/Seccomp 隔离的条件（严禁仅有 `setpriv` 时伪装可用）。
     pub const fn is_usable(&self) -> bool {
-        self.landlock_enabled || self.seccomp_supported
+        (self.landlock_enabled || self.seccomp_supported)
+            && (self.helper_binary.is_some() || self.builtin_helper_available)
     }
 }
 
@@ -89,11 +100,13 @@ pub fn probe_landlock_support() -> LandlockProbe {
         let helper_binary = std::env::var_os(LANDLOCK_HELPER_ENV)
             .map(PathBuf::from)
             .filter(|p| p.is_file());
+        let builtin_helper_available = resolve_builtin_linux_helper().is_some();
         LandlockProbe {
             landlock_enabled,
             seccomp_supported,
             setpriv_available,
             helper_binary,
+            builtin_helper_available,
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -103,6 +116,7 @@ pub fn probe_landlock_support() -> LandlockProbe {
             seccomp_supported: false,
             setpriv_available: false,
             helper_binary: None,
+            builtin_helper_available: false,
         }
     }
 }
@@ -126,8 +140,10 @@ pub struct LandlockConfig {
     pub allow_unix_sockets: Vec<PathBuf>,
     /// Seccomp 阻断系统调用列表。
     pub blocked_syscalls: Vec<String>,
-    /// 可选外部 Landlock 辅助执行器路径。
+    /// 可选外部 Landlock 辅助执行器路径（优先于内置自派发执行器）。
     pub helper_binary: Option<PathBuf>,
+    /// 内置自派发 `medal` 二进制路径（由 [`resolve_builtin_linux_helper`] 自动填充）。
+    pub builtin_helper_binary: Option<PathBuf>,
     /// 是否使用 `setpriv --no-new-privs` 禁止子进程通过 setuid/capabilities 提权。
     pub enforce_no_new_privs: bool,
     /// 子进程环境变量脱敏策略。
@@ -142,7 +158,7 @@ impl Default for LandlockConfig {
             read_only_workspace: false,
             extra_read_only_paths: Vec::new(),
             extra_writable_paths: Vec::new(),
-            protected_read_only_subpaths: vec![PathBuf::from(".git")],
+            protected_read_only_subpaths: default_protected_workspace_subpaths(false),
             denied_read_paths: Vec::new(),
             allow_read_paths: Vec::new(),
             allow_unix_sockets: Vec::new(),
@@ -153,6 +169,7 @@ impl Default for LandlockConfig {
             helper_binary: std::env::var_os(LANDLOCK_HELPER_ENV)
                 .map(PathBuf::from)
                 .filter(|p| p.is_file()),
+            builtin_helper_binary: resolve_builtin_linux_helper(),
             enforce_no_new_privs: true,
             env_policy: SandboxEnvPolicy::default(),
             resource_limits: ResourceLimits::default(),
@@ -345,6 +362,85 @@ impl LandlockSandbox {
         out
     }
 
+    /// 是否具备真实的内核 Landlock + Seccomp 执行器（外部 helper 或内置单二进制自派发）。
+    pub const fn has_kernel_enforcer(&self) -> bool {
+        self.config.helper_binary.is_some() || self.config.builtin_helper_binary.is_some()
+    }
+
+    /// 构造传给内置自派发执行器的 [`LinuxSandboxExecPlan`]（合并单次 `CommandSpec.sandbox_overrides`）。
+    pub fn build_exec_plan(
+        &self,
+        spec: &CommandSpec,
+    ) -> Result<LinuxSandboxExecPlan, SandboxError> {
+        if spec.sandbox_overrides.has_user_overrides() && self.config.read_only_workspace {
+            return Err(SandboxError::ExecutionFailed {
+                message: "per-command sandbox overrides are disabled in read-only workspace mode"
+                    .to_owned(),
+            });
+        }
+        let canon_ws = self.guard.canonical_root();
+        let mut rw_paths = if self.config.read_only_workspace {
+            Vec::new()
+        } else {
+            let mut rw = vec![canon_ws.to_path_buf(), PathBuf::from("/tmp")];
+            for p in &self.config.extra_writable_paths {
+                let norm = crate::env::canonicalize_or_parent(p);
+                if !rw.contains(&norm) {
+                    rw.push(norm);
+                }
+            }
+            for raw in &spec.sandbox_overrides.extra_writable_paths {
+                let norm = normalize_extra_writable_path(raw, canon_ws).ok_or_else(|| {
+                    SandboxError::PathResolutionFailed {
+                        path: raw.clone(),
+                        message: "refusing unsafe per-command writable path".to_owned(),
+                    }
+                })?;
+                if !rw.contains(&norm) {
+                    rw.push(norm);
+                }
+            }
+            rw
+        };
+        rw_paths.sort();
+        rw_paths.dedup();
+
+        let protected_ro_paths: Vec<PathBuf> = self
+            .config
+            .protected_read_only_subpaths
+            .iter()
+            .map(|p| {
+                if p.is_absolute() {
+                    p.clone()
+                } else {
+                    canon_ws.join(p)
+                }
+            })
+            .collect();
+
+        // 若启用了本地白名单代理（`local_proxy_port.is_some()`），纯 Landlock 模式下需允许 IPv4/IPv6
+        // 套接字创建以便连向 127.0.0.1:<port>；否则在无网模式下通过 Seccomp 拦截 AF_INET/AF_INET6/AF_PACKET。
+        let seccomp_network_mode =
+            if spec.allow_network || spec.sandbox_overrides.local_proxy_port.is_some() {
+                SeccompNetworkMode::AllowAll
+            } else {
+                SeccompNetworkMode::BlockAll
+            };
+
+        let probe = probe_landlock_support();
+        Ok(LinuxSandboxExecPlan {
+            apply_landlock: probe.landlock_enabled,
+            apply_seccomp: probe.seccomp_supported || !self.config.blocked_syscalls.is_empty(),
+            seccomp_network_mode,
+            read_only_workspace: self.config.read_only_workspace,
+            rw_paths,
+            ro_paths: protected_ro_paths,
+            blocked_syscalls: self.config.blocked_syscalls.clone(),
+            proxy_uds_path: None,
+            inner_apply_only: true,
+        })
+    }
+
     fn build_command(&self, spec: &CommandSpec) -> Result<Command, SandboxError> {
         let safe_cwd = self.guard.validate(&spec.cwd, PathAccess::Read)?;
         let (program, args) = self
@@ -362,6 +458,12 @@ impl LandlockSandbox {
             apply_bypass_env_clear(&mut cmd, &self.config.env_policy, &spec.env);
             return Ok(cmd);
         }
+        if spec.sandbox_overrides.has_user_overrides() && self.config.read_only_workspace {
+            return Err(SandboxError::ExecutionFailed {
+                message: "per-command sandbox overrides are disabled in read-only workspace mode"
+                    .to_owned(),
+            });
+        }
         let mut cmd = if let Some(helper) = &self.config.helper_binary {
             let mut c = Command::new(helper);
             c.arg("--workspace")
@@ -370,6 +472,12 @@ impl LandlockSandbox {
                 .arg(self.policy_descriptor_json(spec.allow_network))
                 .arg("--");
             c.arg(&program).args(&args);
+            c
+        } else if let Some(builtin) = &self.config.builtin_helper_binary {
+            let plan = self.build_exec_plan(spec)?;
+            let helper_args = build_self_helper_args(&plan, &program, &args)?;
+            let mut c = Command::new(builtin);
+            c.args(helper_args);
             c
         } else if self.config.enforce_no_new_privs && Path::new("/usr/bin/setpriv").is_file() {
             let mut c = Command::new("/usr/bin/setpriv");
@@ -394,8 +502,10 @@ impl LandlockSandbox {
 
 #[async_trait]
 impl ExecutionSandbox for LandlockSandbox {
+    /// 仅当已配置外部 helper 或内置单二进制自派发执行器（真实施加 Landlock + Seccomp 内核规则）时返回 `true`，
+    /// 杜绝仅有 `setpriv --no-new-privs` 时制造“已启用 OS 沙箱”的假象。
     fn is_os_sandboxed(&self) -> bool {
-        true
+        self.has_kernel_enforcer()
     }
 
     fn validate_path(&self, path: &Path, access: PathAccess) -> Result<PathBuf, SandboxError> {
@@ -578,6 +688,7 @@ mod tests {
                     timeout: Duration::from_secs(5),
                     allow_network: false,
                     bypass_sandbox: false,
+                    sandbox_overrides: medal_core::CommandSandboxOverrides::default(),
                 },
                 ProcessIoOptions {
                     stdin: Some(b"landlock_ok".to_vec()),
@@ -671,5 +782,88 @@ mod tests {
         assert!(!desc["ro_paths"].contains(&canon_skill));
         assert!(!desc["ro_paths"].contains(&canon_repo));
         assert!(!desc["ro_paths"].contains(&canon_writable_parent));
+    }
+
+    #[test]
+    fn landlock_probe_and_sandbox_require_real_kernel_enforcer() {
+        // 仅有 setpriv --no-new-privs 而无真实 helper 时绝不能宣称可用
+        let probe_no_helper = LandlockProbe {
+            landlock_enabled: true,
+            seccomp_supported: true,
+            setpriv_available: true,
+            helper_binary: None,
+            builtin_helper_available: false,
+        };
+        assert!(!probe_no_helper.is_usable());
+
+        let probe_builtin = LandlockProbe {
+            builtin_helper_available: true,
+            ..probe_no_helper
+        };
+        assert!(probe_builtin.is_usable());
+
+        let ws = tempfile::tempdir().unwrap();
+        let without_enforcer = LandlockSandbox::new(
+            ws.path(),
+            LandlockConfig {
+                helper_binary: None,
+                builtin_helper_binary: None,
+                ..LandlockConfig::default()
+            },
+        )
+        .unwrap();
+        assert!(!without_enforcer.is_os_sandboxed());
+
+        let with_builtin = LandlockSandbox::new(
+            ws.path(),
+            LandlockConfig {
+                helper_binary: None,
+                builtin_helper_binary: Some(PathBuf::from("/usr/local/bin/medal")),
+                ..LandlockConfig::default()
+            },
+        )
+        .unwrap();
+        assert!(with_builtin.is_os_sandboxed());
+
+        let offline_spec = CommandSpec {
+            program: "/bin/sh".to_owned(),
+            args: vec!["-c".to_owned(), "true".to_owned()],
+            cwd: ws.path().to_path_buf(),
+            env: BTreeMap::new(),
+            timeout: Duration::from_secs(5),
+            allow_network: false,
+            bypass_sandbox: false,
+            sandbox_overrides: medal_core::CommandSandboxOverrides::default(),
+        };
+        let offline_plan = with_builtin.build_exec_plan(&offline_spec).unwrap();
+        assert_eq!(
+            offline_plan.seccomp_network_mode,
+            SeccompNetworkMode::BlockAll
+        );
+        assert!(
+            offline_plan
+                .blocked_syscalls
+                .iter()
+                .any(|s| s == "io_uring_setup")
+        );
+        assert!(
+            offline_plan
+                .ro_paths
+                .iter()
+                .any(|p| p.ends_with(".medal.toml"))
+        );
+
+        let proxy_spec = CommandSpec {
+            sandbox_overrides: medal_core::CommandSandboxOverrides {
+                local_proxy_port: Some(45_678),
+                ..medal_core::CommandSandboxOverrides::default()
+            },
+            ..offline_spec
+        };
+        let proxy_plan = with_builtin.build_exec_plan(&proxy_spec).unwrap();
+        assert_eq!(
+            proxy_plan.seccomp_network_mode,
+            SeccompNetworkMode::AllowAll
+        );
     }
 }

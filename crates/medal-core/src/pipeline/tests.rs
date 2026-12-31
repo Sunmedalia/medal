@@ -873,3 +873,186 @@ async fn approval_requested_carries_core_computed_options_and_scope() {
     assert_eq!(write_opts.session_scope, None);
     assert!(write_opts.allow_auto_edit);
 }
+
+struct EscalatingShellTool {
+    attempts: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl Tool for EscalatingShellTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "shell_exec".to_owned(),
+            description: "mock shell tool that simulates sandbox denial then succeeds on retry"
+                .to_owned(),
+            input_schema: json!({"type": "object"}),
+            capability: medal_protocol::CapabilityKind::ProcessExec,
+            concurrency: medal_protocol::ConcurrencySafety::MutatingSerial,
+        }
+    }
+
+    async fn execute(&self, _ctx: ToolContext, input: Value) -> Result<ToolOutput, ToolError> {
+        self.attempts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if input.get("allow_network").and_then(Value::as_bool) == Some(true) {
+            return Ok(ToolOutput::text("exit_code: 0\n--- stdout ---\nfetched ok"));
+        }
+        let mut patched = input;
+        patched["allow_network"] = Value::Bool(true);
+        Ok(
+            ToolOutput::error("exit_code: 6\n--- stderr ---\nCould not resolve host: crates.io")
+                .with_sandbox_retry(crate::ports::SandboxRetryProposal {
+                    reason: "outbound network blocked; retry with allow_network=true".to_owned(),
+                    patched_input: patched,
+                    is_bypass_sandbox: false,
+                }),
+        )
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn sandbox_denial_triggers_in_place_approval_retry_and_respects_denial_and_locks() {
+    // 1. 即使在 BypassApprovals 模式下，沙箱原地重试也必须弹出 [SANDBOX RETRY] 审批，批准后原地重试成功
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(EscalatingShellTool {
+        attempts: Arc::clone(&attempts),
+    }))
+    .unwrap();
+    let policy =
+        PolicyEngine::safe_defaults().with_mode(medal_protocol::PolicyMode::BypassApprovals);
+    let (pipeline, mut rx) = make_test_pipeline(reg, policy, Vec::new());
+    let approvals = pipeline.approvals.clone();
+
+    let driver = tokio::spawn(async move {
+        let mut saw_retry_prompt = false;
+        while let Some(evt) = rx.recv().await {
+            if let AgentEvent::ApprovalRequested {
+                call_id,
+                reason,
+                input,
+                options,
+                ..
+            } = evt
+            {
+                assert!(reason.starts_with("[SANDBOX RETRY]"), "{reason}");
+                assert_eq!(input["allow_network"], true);
+                assert_eq!(options.session_decision, None);
+                saw_retry_prompt = true;
+                let _ = approvals
+                    .resolve(&call_id, ApprovalDecision::ApproveOnce)
+                    .await;
+            }
+        }
+        saw_retry_prompt
+    });
+
+    let call = ToolCall {
+        id: ToolCallId::new("c_retry_ok").unwrap(),
+        name: "shell_exec".to_owned(),
+        input: json!({"command": "curl https://crates.io"}),
+    };
+    let (outcomes, err) = pipeline
+        .execute_batches(
+            TurnId::new(),
+            vec![call],
+            &MalformedInputMap::new(),
+            CancellationToken::new(),
+        )
+        .await;
+    drop(pipeline);
+    assert!(err.is_none());
+    assert!(driver.await.unwrap(), "expected [SANDBOX RETRY] prompt");
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let dump = format!("{:?}", outcomes[0].result_block);
+    assert!(dump.contains("is_error: false"), "{dump}");
+    assert!(dump.contains("fetched ok"), "{dump}");
+    assert!(outcomes[0].approval_record.is_some());
+
+    // 2. 操作员拒绝原地重试时，不重跑工具，且保留首次失败原始 stderr + 拒绝说明
+    let attempts2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut reg2 = ToolRegistry::new();
+    reg2.register(Arc::new(EscalatingShellTool {
+        attempts: Arc::clone(&attempts2),
+    }))
+    .unwrap();
+    let policy2 =
+        PolicyEngine::safe_defaults().with_mode(medal_protocol::PolicyMode::BypassApprovals);
+    let (pipeline2, mut rx2) = make_test_pipeline(reg2, policy2, Vec::new());
+    let approvals2 = pipeline2.approvals.clone();
+    let driver2 = tokio::spawn(async move {
+        while let Some(evt) = rx2.recv().await {
+            if let AgentEvent::ApprovalRequested { call_id, .. } = evt {
+                let _ = approvals2
+                    .resolve(
+                        &call_id,
+                        ApprovalDecision::Deny {
+                            reason: Some("keep offline".to_owned()),
+                        },
+                    )
+                    .await;
+            }
+        }
+    });
+    let call2 = ToolCall {
+        id: ToolCallId::new("c_retry_deny").unwrap(),
+        name: "shell_exec".to_owned(),
+        input: json!({"command": "curl https://crates.io"}),
+    };
+    let (outcomes2, err2) = pipeline2
+        .execute_batches(
+            TurnId::new(),
+            vec![call2],
+            &MalformedInputMap::new(),
+            CancellationToken::new(),
+        )
+        .await;
+    drop(pipeline2);
+    driver2.await.unwrap();
+    assert!(err2.is_none());
+    assert_eq!(attempts2.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let dump2 = format!("{:?}", outcomes2[0].result_block);
+    assert!(dump2.contains("Could not resolve host"), "{dump2}");
+    assert!(
+        dump2.contains("declined in-place sandbox escalation"),
+        "{dump2}"
+    );
+
+    // 3. read_only_locked 或 is_subagent 绝不发起原地升级重试
+    for (ro, sub) in [(true, false), (false, true)] {
+        let attempts3 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut reg3 = ToolRegistry::new();
+        reg3.register(Arc::new(EscalatingShellTool {
+            attempts: Arc::clone(&attempts3),
+        }))
+        .unwrap();
+        let policy3 =
+            PolicyEngine::safe_defaults().with_mode(medal_protocol::PolicyMode::BypassApprovals);
+        let (mut pipeline3, mut rx3) = make_test_pipeline(reg3, policy3, Vec::new());
+        pipeline3.read_only_locked = ro;
+        pipeline3.is_subagent = sub;
+        let call3 = ToolCall {
+            id: ToolCallId::new("c_retry_locked").unwrap(),
+            name: "shell_exec".to_owned(),
+            input: json!({"command": "curl https://crates.io"}),
+        };
+        let (_, err3) = pipeline3
+            .execute_batches(
+                TurnId::new(),
+                vec![call3],
+                &MalformedInputMap::new(),
+                CancellationToken::new(),
+            )
+            .await;
+        drop(pipeline3);
+        assert!(err3.is_none());
+        assert_eq!(attempts3.load(std::sync::atomic::Ordering::SeqCst), 1);
+        while let Some(evt) = rx3.recv().await {
+            assert!(
+                !matches!(evt, AgentEvent::ApprovalRequested { .. }),
+                "must not request retry approval when read_only={ro} is_subagent={sub}"
+            );
+        }
+    }
+}

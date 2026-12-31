@@ -32,6 +32,7 @@ fn builds_bwrap_args_with_strict_mount_layering_and_hardening_flags() {
         timeout: Duration::from_secs(30),
         allow_network: false,
         bypass_sandbox: false,
+        sandbox_overrides: medal_core::CommandSandboxOverrides::default(),
     };
     let cfg = BubblewrapConfig::default();
 
@@ -108,6 +109,7 @@ fn read_only_workspace_mounts_workspace_ro_and_blocks_host_writes() {
         timeout: Duration::from_secs(5),
         allow_network: false,
         bypass_sandbox: false,
+        sandbox_overrides: medal_core::CommandSandboxOverrides::default(),
     };
     let args: Vec<String> = build_bwrap_args(
         sb.guard.canonical_root(),
@@ -187,6 +189,7 @@ fn git_worktree_file_and_mountpoint_pin_are_protected_in_bwrap_config() {
         timeout: Duration::from_secs(5),
         allow_network: false,
         bypass_sandbox: false,
+        sandbox_overrides: medal_core::CommandSandboxOverrides::default(),
     };
     let wt_prepared = sb.prepare_bwrap_mounts().unwrap();
     let wt_args: Vec<String> = build_bwrap_args(
@@ -250,6 +253,7 @@ fn git_worktree_file_and_mountpoint_pin_are_protected_in_bwrap_config() {
         timeout: Duration::from_secs(5),
         allow_network: false,
         bypass_sandbox: false,
+        sandbox_overrides: medal_core::CommandSandboxOverrides::default(),
     };
     let args: Vec<String> = build_bwrap_args(
         normal_sb.guard.canonical_root(),
@@ -353,6 +357,7 @@ fn bwrap_pins_nested_writable_parent_directories_and_detects_old_bwrap_without_s
         timeout: Duration::from_secs(5),
         allow_network: false,
         bypass_sandbox: false,
+        sandbox_overrides: medal_core::CommandSandboxOverrides::default(),
     };
     let cfg = BubblewrapConfig::default();
     let args: Vec<String> = build_bwrap_args(ws, ws, &[], &protected, &cfg, &spec, false)
@@ -478,6 +483,7 @@ fn extra_read_only_paths_are_mounted_ro_after_isolated_tmp() {
         timeout: Duration::from_secs(5),
         allow_network: false,
         bypass_sandbox: false,
+        sandbox_overrides: medal_core::CommandSandboxOverrides::default(),
     };
     let args: Vec<String> = build_bwrap_args(
         sb.guard.canonical_root(),
@@ -789,6 +795,7 @@ fn bwrap_hardening_masks_secret_dirs_with_size_cap_and_omits_setenv() {
         timeout: Duration::from_secs(5),
         allow_network: false,
         bypass_sandbox: false,
+        sandbox_overrides: medal_core::CommandSandboxOverrides::default(),
     };
     let cfg = BubblewrapConfig::default();
 
@@ -855,6 +862,7 @@ async fn bubblewrap_exec_returns_unsupported_off_linux() {
                 timeout: Duration::from_secs(5),
                 allow_network: false,
                 bypass_sandbox: false,
+                sandbox_overrides: medal_core::CommandSandboxOverrides::default(),
             },
             CancellationToken::new(),
         )
@@ -947,6 +955,7 @@ async fn live_bwrap_blocks_outside_writes_and_protects_git() {
                 timeout: Duration::from_secs(5),
                 allow_network: false,
                 bypass_sandbox: false,
+                sandbox_overrides: medal_core::CommandSandboxOverrides::default(),
             },
             CancellationToken::new(),
         )
@@ -997,6 +1006,7 @@ fn bwrap_supports_allow_read_paths_and_allow_unix_sockets_and_ignores_sockets_in
         timeout: Duration::from_secs(5),
         allow_network: false,
         bypass_sandbox: false,
+        sandbox_overrides: medal_core::CommandSandboxOverrides::default(),
     };
     let args: Vec<String> = build_bwrap_args_with_hardening(
         sb.guard.canonical_root(),
@@ -1119,4 +1129,125 @@ fn bwrap_prepare_mounts_filters_non_sockets_and_workspace_paths() {
             );
         }
     }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn bwrap_wraps_builtin_seccomp_helper_and_mounts_proxy_uds_bridge_after_tmpfs() {
+    let ws = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    let extra_dir = outside.path().join("extra");
+    std::fs::create_dir_all(&extra_dir).unwrap();
+    std::fs::create_dir_all(ws.path().join(".git/hooks")).unwrap();
+    std::fs::create_dir_all(ws.path().join(".git/info")).unwrap();
+    std::fs::write(ws.path().join(".git/config"), "[core]\n").unwrap();
+    std::fs::create_dir_all(ws.path().join(".medal")).unwrap();
+    std::fs::write(ws.path().join(".medal.toml"), "sandbox = true\n").unwrap();
+
+    let mut cfg = BubblewrapConfig {
+        builtin_helper_binary: Some(PathBuf::from("/usr/local/bin/medal")),
+        deny_default_secret_reads: false,
+        ..BubblewrapConfig::default()
+    };
+    let sb = BubblewrapSandbox::new(ws.path(), cfg.clone()).unwrap();
+    let canon_ws = sb.guard.canonical_root();
+
+    // 默认保护 `.git`、`.medal`、`.medal.toml`
+    assert!(
+        sb.config
+            .protected_read_only_subpaths
+            .contains(&canon_ws.join(".medal"))
+    );
+    assert!(
+        sb.config
+            .protected_read_only_subpaths
+            .contains(&canon_ws.join(".medal.toml"))
+    );
+
+    let spec = CommandSpec {
+        program: "/bin/sh".to_owned(),
+        args: vec!["-c".to_owned(), "cargo fetch".to_owned()],
+        cwd: canon_ws.to_path_buf(),
+        env: BTreeMap::new(),
+        timeout: Duration::from_secs(10),
+        allow_network: false,
+        bypass_sandbox: false,
+        sandbox_overrides: medal_core::CommandSandboxOverrides {
+            extra_writable_paths: vec![extra_dir.clone()],
+            allow_git_write: true,
+            local_proxy_port: Some(41_234),
+            ..medal_core::CommandSandboxOverrides::default()
+        },
+    };
+    let prepared = sb.prepare_bwrap_mounts_for_spec(&spec).unwrap();
+    let canon_extra = std::fs::canonicalize(&extra_dir).unwrap();
+    assert!(prepared.existing_extra.contains(&canon_extra));
+    assert!(
+        prepared
+            .effective_cfg
+            .protected_mountpoint_pins
+            .contains(&canon_ws.join(".git"))
+    );
+
+    cfg.builtin_helper_binary = Some(PathBuf::from("/usr/local/bin/medal"));
+    let host_sock = Path::new("/tmp/medal-proxy-bridge-test/proxy.sock");
+    let raw_args = super::args::build_bwrap_args_with_hardening_and_bridge(
+        canon_ws,
+        canon_ws,
+        &prepared.existing_extra,
+        &prepared.existing_protected,
+        &[],
+        &[],
+        &[],
+        &prepared.effective_cfg,
+        &spec,
+        false,
+        Some(host_sock),
+    )
+    .unwrap();
+    let args: Vec<String> = raw_args
+        .iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+
+    assert!(args.contains(&"--unshare-net".to_owned()));
+    let tmpfs_pos = find_subsequence(&args, &["--tmpfs", "/tmp"]).unwrap();
+    let proxy_sock_pos = find_subsequence(
+        &args,
+        &[
+            "--ro-bind",
+            "/tmp/medal-proxy-bridge-test/proxy.sock",
+            crate::linux_helper::SANDBOX_PROXY_UDS_MOUNT_PATH,
+        ],
+    )
+    .unwrap();
+    assert!(proxy_sock_pos > tmpfs_pos);
+
+    let sep_pos = args.iter().position(|a| a == "--").unwrap();
+    assert_eq!(args[sep_pos + 1], "/usr/local/bin/medal");
+    assert_eq!(
+        args[sep_pos + 2],
+        crate::linux_helper::LINUX_SANDBOX_HELPER_ARG
+    );
+    let helper_argv = &raw_args[sep_pos + 1..];
+    let (plan, target_prog, target_args) =
+        crate::linux_helper::parse_helper_invocation(helper_argv).unwrap();
+    assert!(plan.apply_seccomp);
+    assert!(!plan.apply_landlock);
+    assert_eq!(
+        plan.proxy_uds_path,
+        Some(PathBuf::from(
+            crate::linux_helper::SANDBOX_PROXY_UDS_MOUNT_PATH
+        ))
+    );
+    assert!(!plan.inner_apply_only);
+    assert!(plan.blocked_syscalls.iter().any(|s| s == "io_uring_setup"));
+    assert_eq!(target_prog, std::ffi::OsString::from("/bin/sh"));
+    assert_eq!(
+        target_args,
+        vec![
+            std::ffi::OsString::from("-c"),
+            std::ffi::OsString::from("cargo fetch")
+        ]
+    );
 }

@@ -217,7 +217,7 @@ pub fn resolve_resumed_session_settings_from_state(
     } else if let Some(saved_mode) = branch_mode {
         if matches!(
             saved_mode,
-            PolicyMode::BypassApprovals | PolicyMode::DangerouslyBypassAll
+            PolicyMode::BypassApprovals | PolicyMode::DangerouslyBypassAll | PolicyMode::Yolo
         ) && !resume_cfg.restore_bypass_modes
         {
             warnings.push(format!(
@@ -228,7 +228,7 @@ pub fn resolve_resumed_session_settings_from_state(
             Some(PolicyMode::Standard)
         } else if saved_mode == PolicyMode::BypassApprovals && !overrides.sandbox_enabled {
             warnings.push(format!(
-                "resumed session {session_id} saved mode 'bypass-approvals' (--full-auto) requires OS sandbox and was clamped to 'standard'"
+                "resumed session {session_id} saved mode 'auto' (--full-auto) requires OS sandbox and was clamped to 'standard'"
             ));
             Some(PolicyMode::Standard)
         } else {

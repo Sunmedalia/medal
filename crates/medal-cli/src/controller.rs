@@ -23,7 +23,7 @@ use crate::auth::{
 use crate::catalog_cache::{load_merged_catalog, sync_models_dev_cache};
 use crate::commands::builtin::collect_doctor_report_async;
 use crate::commands::{
-    CommandAction, CommandExecContext, SandboxPolicyUpdate, SlashCommandRegistry,
+    CommandAction, CommandExecContext, SandboxPolicyUpdate, SlashCommandRegistry, YoloCommand,
     discover_custom_commands,
 };
 use crate::config::{
@@ -38,7 +38,7 @@ use crate::editor::{CompletionSnapshot, SharedCompletionState};
 use crate::error::CliError;
 use crate::memory::{compose_system_prompt_with_skills, discover_memory_files};
 use crate::prompt::compose_default_base_prompt_with_prefs;
-use crate::render::CommandSink;
+use crate::render::{CommandSink, format_policy_mode};
 use crate::skills::discover_skills;
 use crate::wiring::{WiredSession, build_provider_with_shared_client, skill_records_from_skills};
 
@@ -64,6 +64,12 @@ pub struct SessionController {
     pub policy_mode: PolicyMode,
     /// 切入 `Plan` 前记住的非规划模式（便于 `/plan off` 精准恢复）。
     pub previous_non_plan_mode: Option<PolicyMode>,
+    /// 本会话是否已完成首次开启真 YOLO 模式的显式确认（CLI `--yolo` 启动默认已确认）。
+    pub yolo_confirmed: bool,
+    /// 进入真 YOLO 模式前的 OS 沙箱开关状态（退出 YOLO 时恢复）。
+    sandbox_before_yolo: Option<bool>,
+    /// 进入真 YOLO 模式前的策略模式（`/yolo off` 或再次 `/yolo` 时恢复）。
+    mode_before_yolo: Option<PolicyMode>,
     /// 启动或最近一次 `/reload` 解析的基线策略模式（切换至未记录模式的旧会话时作为干净回退）。
     baseline_policy_mode: PolicyMode,
     /// 启动或最近一次 `/reload` 解析的基线思考配置（切换至未记录思考的旧会话时作为干净回退）。
@@ -154,6 +160,7 @@ impl SessionController {
         ));
         let policy_mode = cfg.policy_mode;
         let previous_non_plan_mode = (policy_mode != PolicyMode::Plan).then_some(policy_mode);
+        let yolo_confirmed = policy_mode == PolicyMode::Yolo;
         let baseline_policy_mode = policy_mode;
         let baseline_thinking = cfg.thinking.clone();
         let auth_path = default_auth_path(&cfg.medal_home);
@@ -170,6 +177,9 @@ impl SessionController {
             registry,
             policy_mode,
             previous_non_plan_mode,
+            yolo_confirmed,
+            sandbox_before_yolo: None,
+            mode_before_yolo: None,
             baseline_policy_mode,
             baseline_thinking,
             completion,
@@ -216,7 +226,12 @@ impl SessionController {
             };
             self.registry.execute(name, args, &mut ctx).await?
         };
-        if self.wired.head_entry_id != prev_head && matches!(action, CommandAction::Continue) {
+        if self.wired.head_entry_id != prev_head
+            && matches!(
+                action,
+                CommandAction::Continue | CommandAction::Rewound { .. }
+            )
+        {
             match self.sync_after_fork_with_warnings().await {
                 Ok((_, warnings)) => {
                     renderer.set_pricing(self.cfg.catalog_entry.pricing);
@@ -324,6 +339,15 @@ impl SessionController {
                 renderer.write_notice(&summary)?;
                 Ok(CommandAction::Continue)
             }
+            CommandAction::SetPolicyMode(target) => {
+                if target == PolicyMode::Yolo && !self.yolo_confirmed {
+                    self.validate_can_enable_yolo()?;
+                    return Ok(CommandAction::ConfirmAndEnableYolo);
+                }
+                self.set_policy_mode_live(target, renderer).await?;
+                Ok(CommandAction::Continue)
+            }
+            CommandAction::Yolo(cmd) => self.handle_yolo_action(cmd, renderer).await,
             CommandAction::OpenDoctor { auto_fix: true } => {
                 let summary = self.run_safe_repairs_cli().await?;
                 renderer.write_notice(&summary)?;
@@ -427,7 +451,116 @@ impl SessionController {
         Ok(format!("ran {repaired} safe diagnostic repair(s)"))
     }
 
-    /// 运行期动态切换策略模式（供工具审批快捷键 `[e] auto-edit` 与临时模式恢复复用）。
+    /// 校验当前会话是否允许开启真 YOLO 模式（`--sandbox read-only` 或 CLI 锁定沙箱开启时拒绝）。
+    pub fn validate_can_enable_yolo(&self) -> Result<(), CliError> {
+        if self.cfg.read_only {
+            return Err(CliError::Config(
+                "cannot enable YOLO mode under --sandbox read-only".to_owned(),
+            ));
+        }
+        if self.cfg.security.sandbox == Some(true) {
+            return Err(CliError::Config(
+                "cannot enable YOLO mode because OS sandbox is locked by CLI (--sandbox / --full-auto)"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn handle_yolo_action<S: CommandSink>(
+        &mut self,
+        cmd: YoloCommand,
+        renderer: &mut S,
+    ) -> Result<CommandAction, CliError> {
+        match cmd {
+            YoloCommand::Status => {
+                let state = if self.policy_mode == PolicyMode::Yolo {
+                    "ON"
+                } else {
+                    "OFF"
+                };
+                let sbx = if self.cfg.sandbox_enabled {
+                    "on"
+                } else {
+                    "off"
+                };
+                renderer.write_notice(&format!(
+                    "YOLO mode: {state} (mode={}, OS sandbox={sbx})",
+                    format_policy_mode(self.policy_mode)
+                ))?;
+                Ok(CommandAction::Continue)
+            }
+            YoloCommand::Off => {
+                if self.policy_mode == PolicyMode::Yolo {
+                    self.disable_yolo_live(renderer).await?;
+                } else {
+                    renderer.write_notice("YOLO mode is already off")?;
+                }
+                Ok(CommandAction::Continue)
+            }
+            YoloCommand::On => {
+                if self.policy_mode == PolicyMode::Yolo {
+                    renderer.write_notice("YOLO mode is already active (OS sandbox disabled)")?;
+                    return Ok(CommandAction::Continue);
+                }
+                self.validate_can_enable_yolo()?;
+                if !self.yolo_confirmed {
+                    return Ok(CommandAction::ConfirmAndEnableYolo);
+                }
+                self.enable_yolo_live(renderer).await?;
+                Ok(CommandAction::Continue)
+            }
+            YoloCommand::Toggle => {
+                if self.policy_mode == PolicyMode::Yolo {
+                    self.disable_yolo_live(renderer).await?;
+                    return Ok(CommandAction::Continue);
+                }
+                self.validate_can_enable_yolo()?;
+                if !self.yolo_confirmed {
+                    return Ok(CommandAction::ConfirmAndEnableYolo);
+                }
+                self.enable_yolo_live(renderer).await?;
+                Ok(CommandAction::Continue)
+            }
+        }
+    }
+
+    /// 确认后立即开启真 YOLO 模式（关闭 OS 沙箱并跳过审批与软拒绝）。
+    pub async fn enable_yolo_live<S: CommandSink>(
+        &mut self,
+        renderer: &mut S,
+    ) -> Result<(), CliError> {
+        self.validate_can_enable_yolo()?;
+        self.yolo_confirmed = true;
+        self.set_policy_mode_live(PolicyMode::Yolo, renderer)
+            .await?;
+        renderer.write_notice(
+            "YOLO mode enabled: OS sandbox disabled, approvals & soft denies bypassed (run /yolo off to restore)",
+        )
+    }
+
+    /// 退出真 YOLO 模式，恢复先前的权限策略模式与 OS 沙箱状态。
+    pub async fn disable_yolo_live<S: CommandSink>(
+        &mut self,
+        renderer: &mut S,
+    ) -> Result<(), CliError> {
+        let restore = self.mode_before_yolo.take().unwrap_or(PolicyMode::Standard);
+        self.set_policy_mode_live(restore, renderer).await?;
+        let sbx = if self.cfg.sandbox_enabled {
+            "on"
+        } else {
+            "off"
+        };
+        renderer.write_notice(&format!(
+            "YOLO mode disabled: restored '{}' (OS sandbox={sbx})",
+            format_policy_mode(self.policy_mode)
+        ))
+    }
+
+    /// 运行期动态切换策略模式（供工具审批快捷键 `[e] auto-edit`、`/mode`、`/yolo` 与临时模式恢复复用）。
+    ///
+    /// 进入 `PolicyMode::Yolo` 时同步热关闭 OS 进程沙箱（`NoopSandbox`）；退出 `PolicyMode::Yolo` 时
+    /// 自动恢复先前的 OS 沙箱配置，并刷新默认系统提示词中的 `<workspace_context>`。
     pub async fn set_policy_mode_live<S: CommandSink>(
         &mut self,
         target: PolicyMode,
@@ -437,6 +570,62 @@ impl SessionController {
             return Err(CliError::Config(
                 "cannot change mode under --sandbox read-only".into(),
             ));
+        }
+        if target == PolicyMode::Yolo {
+            if self.policy_mode == PolicyMode::Yolo && !self.cfg.sandbox_enabled {
+                let event = medal_app::apply_policy_mode(
+                    &self.wired.handle,
+                    target,
+                    &mut self.cfg.policy_mode,
+                    &mut self.policy_mode,
+                    &mut self.previous_non_plan_mode,
+                )
+                .await?;
+                return renderer.render_event(&event);
+            }
+            self.validate_can_enable_yolo()?;
+            let prev_mode = self.policy_mode;
+            let prev_sandbox = self.cfg.sandbox_enabled;
+            let mut next = self.cfg.clone();
+            next.policy_mode = PolicyMode::Yolo;
+            next.sandbox_enabled = false;
+            let live_provider = self.wired.provider();
+            Box::pin(self.commit_runtime(
+                next,
+                medal_app::ChangeKind::Reload,
+                live_provider,
+                self.provider_ready,
+            ))
+            .await?;
+            self.sandbox_before_yolo = Some(prev_sandbox);
+            self.mode_before_yolo = Some(prev_mode);
+            self.previous_non_plan_mode = Some(PolicyMode::Yolo);
+            self.refresh_default_prompt_live().await;
+            return Ok(());
+        }
+        if self.policy_mode == PolicyMode::Yolo {
+            let restored_sandbox = self
+                .sandbox_before_yolo
+                .unwrap_or_else(|| self.cfg.security.sandbox != Some(false));
+            let mut next = self.cfg.clone();
+            next.policy_mode = target;
+            next.sandbox_enabled = restored_sandbox;
+            let live_provider = self.wired.provider();
+            Box::pin(self.commit_runtime(
+                next,
+                medal_app::ChangeKind::Reload,
+                live_provider,
+                self.provider_ready,
+            ))
+            .await?;
+            self.sandbox_before_yolo = None;
+            if target == PolicyMode::Plan {
+                self.previous_non_plan_mode = Some(PolicyMode::Yolo);
+            } else {
+                self.previous_non_plan_mode = Some(target);
+            }
+            self.refresh_default_prompt_live().await;
+            return Ok(());
         }
         let event = medal_app::apply_policy_mode(
             &self.wired.handle,

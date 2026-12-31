@@ -1,12 +1,14 @@
 //! 后台沙箱 Shell 的强类型工具定义（`shell_bg_start` / `shell_bg_poll` / `shell_bg_stop`）。
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use medal_core::{CommandSpec, PathAccess, ToolContext, ToolError, ToolOutput, TypedTool};
+use medal_core::{
+    CommandSandboxOverrides, CommandSpec, PathAccess, ToolContext, ToolError, ToolOutput, TypedTool,
+};
 use medal_protocol::{CapabilityKind, ConcurrencySafety};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -38,6 +40,18 @@ pub struct ShellBgStartArgs {
     /// Allow outbound network access when supported by sandbox policy (default: false).
     #[serde(default)]
     pub allow_network: Option<bool>,
+    /// Temporarily allow writing `.git` metadata for this job only (hooks/config stay read-only; requires explicit operator approval).
+    #[serde(default)]
+    pub allow_git_write: Option<bool>,
+    /// Temporarily allow writing to additional host directories for this job only while staying inside the OS sandbox.
+    #[serde(default)]
+    pub extra_writable_paths: Option<Vec<String>>,
+    /// Temporarily exempt specific host paths from the default secret read-deny list for this job only.
+    #[serde(default)]
+    pub allow_read_paths: Option<Vec<String>>,
+    /// Temporarily allow connecting to specific host Unix domain sockets for this job only.
+    #[serde(default)]
+    pub allow_unix_sockets: Option<Vec<String>>,
     /// Request running this background job outside the OS sandbox (default: false; always requires explicit operator approval and is disabled in read-only mode).
     #[serde(default)]
     pub bypass_sandbox: Option<bool>,
@@ -106,6 +120,28 @@ impl TypedTool for ShellBgStartTool {
         apply_non_interactive_env_defaults(&mut env);
         let bypass_sandbox = args.bypass_sandbox.unwrap_or(false);
         let allow_network = bypass_sandbox || args.allow_network.unwrap_or(false);
+        let sandbox_overrides = CommandSandboxOverrides {
+            extra_writable_paths: args
+                .extra_writable_paths
+                .unwrap_or_default()
+                .into_iter()
+                .map(PathBuf::from)
+                .collect(),
+            allow_read_paths: args
+                .allow_read_paths
+                .unwrap_or_default()
+                .into_iter()
+                .map(PathBuf::from)
+                .collect(),
+            allow_unix_sockets: args
+                .allow_unix_sockets
+                .unwrap_or_default()
+                .into_iter()
+                .map(PathBuf::from)
+                .collect(),
+            allow_git_write: args.allow_git_write.unwrap_or(false),
+            local_proxy_port: None,
+        };
         let spec = CommandSpec {
             program: preferred_shell().to_owned(),
             args: vec!["-c".to_owned(), command.clone()],
@@ -114,6 +150,7 @@ impl TypedTool for ShellBgStartTool {
             timeout: Duration::from_secs(timeout_secs),
             allow_network,
             bypass_sandbox,
+            sandbox_overrides,
         };
 
         let job_id = self

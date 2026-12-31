@@ -457,6 +457,7 @@ impl Hook for GuardHook {
                 is_error: output.is_error,
                 delegated_usage: output.delegated_usage,
                 todo_update: output.todo_update.clone(),
+                sandbox_retry: output.sandbox_retry.clone(),
             }))
         } else {
             Ok(PostToolHookAction::Continue)

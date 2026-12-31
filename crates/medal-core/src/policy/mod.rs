@@ -95,7 +95,7 @@ mod shell_policy;
 #[cfg(test)]
 mod tests;
 
-pub use engine::PolicyEngine;
+pub use engine::{PolicyEngine, has_sandbox_overrides};
 pub use glob::glob_match;
 pub use protected_path::{ProtectedPathPolicy, is_protected_credential_path};
 pub use rules::{

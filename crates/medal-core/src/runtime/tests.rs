@@ -2136,3 +2136,175 @@ async fn repeated_status_skips_projection_only_for_stable_estimators() {
         handle.shutdown().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn deferred_session_persistence_waits_for_first_user_message() {
+    let store = Arc::new(MemStore(Mutex::new(BTreeMap::new())));
+    let mut cfg = RuntimeConfig::new("claude-sonnet-5-6", "sys", ".");
+    cfg.defer_session_persistence = true;
+
+    let (handle, mut rx) = AgentRuntime::spawn_new(
+        cfg,
+        RuntimeDeps {
+            provider: Arc::new(FixedProvider("hello back")),
+            store: Arc::clone(&store) as Arc<dyn SessionStore>,
+            sandbox: Arc::new(StubSandbox),
+            registry: Arc::new(ToolRegistry::new()),
+            policy: PolicyEngine::safe_defaults(),
+            hooks: Vec::new(),
+            compactor: Arc::new(DeterministicCompactor),
+            estimator: Arc::new(HeuristicTokenEstimator),
+        },
+    )
+    .await
+    .unwrap();
+    let sid = handle.session_id();
+    let _ = rx.recv().await; // SessionReady
+
+    // 仅打开新会话与修改模式，不应在存储层创建任何会话记录
+    handle.set_policy_mode(PolicyMode::AutoEdit).await.unwrap();
+    let _ = rx.recv().await;
+    assert!(store.0.lock().await.is_empty());
+
+    // 发送首条用户消息后，应一次性按序刷盘 SessionCreated -> PolicyModeChanged -> UserMessage
+    handle.prompt("first user question").await.unwrap();
+    while let Some(evt) = rx.recv().await {
+        if matches!(evt, AgentEvent::TurnCompleted { .. }) {
+            break;
+        }
+    }
+
+    let entries = store.load_entries(&sid).await.unwrap();
+    assert!(matches!(
+        entries[0].payload,
+        EntryPayload::SessionCreated { .. }
+    ));
+    assert!(matches!(
+        entries[1].payload,
+        EntryPayload::PolicyModeChanged {
+            current: PolicyMode::AutoEdit,
+            ..
+        }
+    ));
+    assert!(matches!(
+        entries[2].payload,
+        EntryPayload::UserMessage { .. }
+    ));
+
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn auto_title_generates_session_title_and_respects_manual_rename() {
+    struct TitleAwareProvider;
+
+    #[async_trait]
+    impl ModelProvider for TitleAwareProvider {
+        fn capabilities(&self) -> ProviderCapabilities {
+            ProviderCapabilities::default()
+        }
+
+        async fn stream(
+            &self,
+            request: ModelRequest,
+        ) -> Result<
+            crate::ports::BoxStream<'static, Result<ModelStreamEvent, ProviderError>>,
+            ProviderError,
+        > {
+            let reply = if request
+                .system_prompt
+                .contains("Generate a concise, descriptive title")
+            {
+                "Title: \"优化沙箱与 YOLO 模式。\"".to_owned()
+            } else {
+                "done".to_owned()
+            };
+            Ok(Box::pin(futures::stream::iter(vec![
+                Ok(ModelStreamEvent::TextDelta(reply)),
+                Ok(ModelStreamEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                }),
+            ])))
+        }
+    }
+
+    // 1. 开启 auto_title：首条消息后异步生成并持久化清洗后的 AI 标题
+    let store = Arc::new(MemStore(Mutex::new(BTreeMap::new())));
+    let mut cfg = RuntimeConfig::new("claude-sonnet-5-6", "sys", ".");
+    cfg.auto_title = true;
+    let (handle, mut rx) = AgentRuntime::spawn_new(
+        cfg,
+        RuntimeDeps {
+            provider: Arc::new(TitleAwareProvider),
+            store: Arc::clone(&store) as Arc<dyn SessionStore>,
+            sandbox: Arc::new(StubSandbox),
+            registry: Arc::new(ToolRegistry::new()),
+            policy: PolicyEngine::safe_defaults(),
+            hooks: Vec::new(),
+            compactor: Arc::new(DeterministicCompactor),
+            estimator: Arc::new(HeuristicTokenEstimator),
+        },
+    )
+    .await
+    .unwrap();
+    let sid = handle.session_id();
+    let _ = rx.recv().await; // SessionReady
+
+    handle.prompt("帮我优化沙箱权限和 yolo 模式").await.unwrap();
+    let mut saw_title = None;
+    let mut turn_done = false;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !(turn_done && saw_title.is_some()) {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        if let Ok(Some(evt)) = tokio::time::timeout(remaining, rx.recv()).await {
+            match evt {
+                AgentEvent::SessionRenamed { title } => saw_title = Some(title),
+                AgentEvent::TurnCompleted { .. } => turn_done = true,
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(saw_title.as_deref(), Some("优化沙箱与 YOLO 模式"));
+    let entries = store.load_entries(&sid).await.unwrap();
+    let meta = medal_protocol::build_session_meta(sid, &entries).unwrap();
+    assert_eq!(meta.title.as_deref(), Some("优化沙箱与 YOLO 模式"));
+    handle.shutdown().await.unwrap();
+
+    // 2. 用户已手动 /rename 时，AI 自动标题绝不能覆盖手动标题
+    let store2 = Arc::new(MemStore(Mutex::new(BTreeMap::new())));
+    let mut cfg2 = RuntimeConfig::new("claude-sonnet-5-6", "sys", ".");
+    cfg2.auto_title = true;
+    let (h2, mut rx2) = AgentRuntime::spawn_new(
+        cfg2,
+        RuntimeDeps {
+            provider: Arc::new(TitleAwareProvider),
+            store: Arc::clone(&store2) as Arc<dyn SessionStore>,
+            sandbox: Arc::new(StubSandbox),
+            registry: Arc::new(ToolRegistry::new()),
+            policy: PolicyEngine::safe_defaults(),
+            hooks: Vec::new(),
+            compactor: Arc::new(DeterministicCompactor),
+            estimator: Arc::new(HeuristicTokenEstimator),
+        },
+    )
+    .await
+    .unwrap();
+    let _ = rx2.recv().await;
+    h2.rename_confirmed("Manual Custom Title").await.unwrap();
+    h2.prompt("帮我优化沙箱权限和 yolo 模式").await.unwrap();
+    while let Some(evt) = rx2.recv().await {
+        if matches!(evt, AgentEvent::TurnCompleted { .. }) {
+            break;
+        }
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(
+        h2.status().await.unwrap().title.as_deref(),
+        Some("Manual Custom Title")
+    );
+    h2.shutdown().await.unwrap();
+}

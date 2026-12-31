@@ -160,8 +160,22 @@ impl SessionController {
 
         if self.cfg.read_only {
             target_policy_mode = PolicyMode::Plan;
+        } else if target_policy_mode == PolicyMode::Yolo && self.cfg.security.sandbox == Some(true)
+        {
+            warnings.push(
+                "resumed session saved mode 'yolo' conflicts with CLI --sandbox/--full-auto and was clamped to 'standard'"
+                    .to_owned(),
+            );
+            target_policy_mode = PolicyMode::Standard;
         }
         next_cfg.policy_mode = target_policy_mode;
+        if target_policy_mode == PolicyMode::Yolo && !self.cfg.read_only {
+            next_cfg.sandbox_enabled = false;
+        } else if self.policy_mode == PolicyMode::Yolo && target_policy_mode != PolicyMode::Yolo {
+            next_cfg.sandbox_enabled = self
+                .sandbox_before_yolo
+                .unwrap_or_else(|| self.cfg.security.sandbox != Some(false));
+        }
         next_cfg.explicit_cli_model = false;
         next_cfg.explicit_cli_provider = false;
         next_cfg.explicit_cli_effort = false;
@@ -202,6 +216,9 @@ impl SessionController {
         self.wired = next;
         self.session_generation = self.session_generation.saturating_add(1);
         self.policy_mode = next_cfg.policy_mode;
+        if self.policy_mode == PolicyMode::Yolo {
+            self.yolo_confirmed = true;
+        }
         self.previous_non_plan_mode =
             (self.policy_mode != PolicyMode::Plan).then_some(self.policy_mode);
         self.cfg = next_cfg;

@@ -128,6 +128,7 @@ impl SessionController {
     pub(super) fn wiring_options(&self) -> SessionWiringOptions {
         SessionWiringOptions {
             interactive: self.wired.is_interactive(),
+            auto_title: self.wired.is_auto_title_enabled(),
             catalog: Some(self.catalog.clone()),
             auth_store: Some(self.auth_store.clone()),
             global_cfg: self.global_cfg.clone(),

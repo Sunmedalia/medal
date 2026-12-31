@@ -49,6 +49,19 @@ pub(crate) struct GitWorktreeInfo {
 pub(crate) const PROTECTED_GIT_SUBPATH_RELS: &[&str] =
     &["hooks", "config", "config.worktree", "info"];
 
+/// 工作区内始终强制只读保护的 Agent 控制目录与项目配置文件（对应 Codex 的 `.codex` / `.agents`）。
+pub fn protected_workspace_control_subpaths() -> Vec<PathBuf> {
+    vec![PathBuf::from(".medal"), PathBuf::from(".medal.toml")]
+}
+
+/// 根据 `allow_git_write` 返回工作区内默认需要保持 OS 级只读保护的子路径集合
+/// （涵盖 Git 元数据/hooks 及 `.medal` / `.medal.toml` 控制面）。
+pub fn default_protected_workspace_subpaths(allow_git_write: bool) -> Vec<PathBuf> {
+    let mut out = protected_git_subpaths(allow_git_write);
+    out.extend(protected_workspace_control_subpaths());
+    out
+}
+
 /// 根据 `allow_git_write` 返回工作区内需要保持只读保护的 Git 子路径集合。
 ///
 /// - `false`（默认）：保护整个 `.git` 目录；

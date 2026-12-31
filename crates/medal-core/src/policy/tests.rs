@@ -1324,3 +1324,94 @@ fn bypass_sandbox_requires_explicit_approval_and_cannot_be_silently_skipped() {
         None
     );
 }
+
+#[test]
+fn fine_grained_sandbox_overrides_require_explicit_approval_and_never_auto_scope() {
+    let shell_spec = spec("shell_exec", CapabilityKind::ProcessExec);
+    let override_inputs = [
+        json!({
+            "command": "git status",
+            "allow_git_write": true
+        }),
+        json!({
+            "command": "cargo test",
+            "extra_writable_paths": ["/opt/cache"]
+        }),
+        json!({
+            "command": "kubectl get pods",
+            "allow_read_paths": ["~/.kube"]
+        }),
+        json!({
+            "command": "psql",
+            "allow_unix_sockets": ["/tmp/.s.PGSQL.5432"]
+        }),
+    ];
+
+    for mode in [
+        PolicyMode::Standard,
+        PolicyMode::AutoEdit,
+        PolicyMode::BypassApprovals,
+    ] {
+        let mut engine = PolicyEngine::new(PolicyConfig::allow_all()).with_mode(mode);
+        engine.prepend_policy(Arc::new(ShellPrefixPolicy::safe_dev_defaults()));
+        engine.approve_for_session("shell_exec");
+        assert!(engine.approve_pattern_for_session("shell_exec", "git status *"));
+        assert!(engine.approve_pattern_for_session("shell_exec", "cargo test *"));
+
+        for input in &override_inputs {
+            assert!(crate::policy::has_sandbox_overrides(input));
+            let eval = engine.evaluate(&ctx(&shell_spec, input, false));
+            assert_eq!(eval.matched_policy, "sandbox-override");
+            assert!(!eval.bypassed);
+            match eval.decision {
+                PolicyDecision::Ask { reason } => {
+                    assert!(reason.contains("[SANDBOX OVERRIDE]"), "{reason}");
+                }
+                other => panic!("expected Ask for sandbox override in {mode:?}, got {other:?}"),
+            }
+            assert_eq!(suggest_session_approval_scope("shell_exec", input), None);
+        }
+    }
+
+    // Plan 模式与子代理严格拒绝单次沙箱放宽
+    let plan_engine = PolicyEngine::safe_defaults().with_mode(PolicyMode::Plan);
+    let subagent_engine = PolicyEngine::safe_defaults().tighten_for_subagent();
+    for input in &override_inputs {
+        assert!(matches!(
+            plan_engine
+                .evaluate(&ctx(&shell_spec, input, false))
+                .decision,
+            PolicyDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            subagent_engine
+                .evaluate(&ctx(&shell_spec, input, true))
+                .decision,
+            PolicyDecision::Deny { .. }
+        ));
+    }
+}
+
+#[test]
+fn yolo_mode_bypasses_ask_soft_deny_and_overrides_but_keeps_hard_deny_and_subagent_tightening() {
+    let shell_spec = spec("shell_exec", CapabilityKind::ProcessExec);
+    let mut engine = PolicyEngine::safe_defaults().with_mode(PolicyMode::Yolo);
+    engine.prepend_policy(Arc::new(ShellPrefixPolicy::safe_dev_defaults()));
+
+    let override_input = json!({
+        "command": "git commit -m test",
+        "allow_git_write": true
+    });
+    let eval = engine.evaluate(&ctx(&shell_spec, &override_input, false));
+    assert_eq!(eval.decision, PolicyDecision::Allow);
+    assert_eq!(eval.matched_policy, "mode:yolo");
+
+    // 灾难级毁灭命令在 Yolo 下仍受 HardDeny 红线拦截
+    let destructive = json!({ "command": "rm -rf /" });
+    let hard = engine.evaluate(&ctx(&shell_spec, &destructive, false));
+    assert!(matches!(hard.decision, PolicyDecision::Deny { .. }));
+
+    // 子代理必须剥离 Yolo 模式
+    let child = engine.tighten_for_subagent();
+    assert_eq!(child.mode(), PolicyMode::AutoEdit);
+}

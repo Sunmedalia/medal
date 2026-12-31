@@ -342,7 +342,9 @@ async fn slash_commands_plan_rewind_rename_custom_cmds_and_at_mentions_work_e2e(
 
     assert_eq!(
         ctrl.execute_slash("rewind", "last", &mut renderer).await?,
-        CommandAction::Continue
+        CommandAction::Rewound {
+            restored_input: Some("Inspect lib.rs for lib.rs security".to_owned()),
+        }
     );
     assert_eq!(
         ctrl.execute_slash("export", "transcript.json --json", &mut renderer)
@@ -782,10 +784,12 @@ async fn p0_p1_export_ephemeral_permissions_persist_bg_and_file_tracker_lifecycl
         "{saved_after_rm}"
     );
 
-    // /rewind 成功后清空 FileReadTracker
+    // /rewind 成功后清空 FileReadTracker 并返回被回退轮次的原始用户输入
     assert_eq!(
         ctrl.execute_slash("rewind", "last", &mut renderer).await?,
-        CommandAction::Continue
+        CommandAction::Rewound {
+            restored_input: Some("read and launch bg".to_owned()),
+        }
     );
     assert!(
         tracker.is_empty(),
@@ -1461,6 +1465,129 @@ async fn agent_skills_zero_to_external_hot_reload_preserves_policy_mode_and_sand
     assert!(out_text.contains("[ok] load_skill"));
     assert!(out_text.contains("[ok] read_file"));
     assert!(out_text.contains("applied to current session"));
+
+    ctrl.wired.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn yolo_mode_confirmation_sandbox_toggle_and_rewind_restores_input_with_lazy_session()
+-> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let ws = tmp.path().join("ws");
+    let session_dir = tmp.path().join("sessions");
+    std::fs::create_dir_all(&ws)?;
+    let catalog = ModelCatalog::builtin();
+
+    // 1. CLI --yolo disables OS sandbox & sets PolicyMode::Yolo; --dangerously-skip-permissions keeps OS sandbox
+    let cli_yolo =
+        Cli::try_parse_from(["medal", "-C", ws.to_str().unwrap(), "--yolo", "--no-color"])?;
+    let cfg_yolo = resolve_config(&cli_yolo, None, None, &catalog, false, |_| None)?;
+    assert_eq!(cfg_yolo.policy_mode, PolicyMode::Yolo);
+    assert!(!cfg_yolo.sandbox_enabled);
+
+    let cli_sbx_yolo = Cli::try_parse_from([
+        "medal",
+        "-C",
+        ws.to_str().unwrap(),
+        "--dangerously-skip-permissions",
+        "--no-color",
+    ])?;
+    let cfg_sbx_yolo = resolve_config(&cli_sbx_yolo, None, None, &catalog, false, |_| None)?;
+    assert_eq!(cfg_sbx_yolo.policy_mode, PolicyMode::DangerouslyBypassAll);
+    assert!(cfg_sbx_yolo.sandbox_enabled);
+
+    let cli_ro_yolo = Cli::try_parse_from([
+        "medal",
+        "-C",
+        ws.to_str().unwrap(),
+        "--sandbox",
+        "read-only",
+        "--yolo",
+    ])?;
+    assert!(resolve_config(&cli_ro_yolo, None, None, &catalog, false, |_| None).is_err());
+
+    // 2. Opening a fresh session does NOT persist anything on disk until first user message
+    let cli = Cli::try_parse_from([
+        "medal",
+        "-C",
+        ws.to_str().unwrap(),
+        "--session-dir",
+        session_dir.to_str().unwrap(),
+        "--no-color",
+    ])?;
+    let cfg = resolve_config(&cli, None, None, &catalog, false, |_| None)?;
+    assert!(cfg.sandbox_enabled);
+    assert_eq!(cfg.policy_mode, PolicyMode::Standard);
+
+    let provider = Arc::new(ScriptedProvider::new(vec![text_step("first reply")]));
+    let wired = spawn_wired_session(&cfg, Arc::clone(&provider) as _, None, None).await?;
+    let mut ctrl = SessionController::new(wired, cfg, None, None, catalog);
+
+    let store = JsonlSessionStore::new(&session_dir);
+    assert!(
+        store.list_sessions().await?.is_empty(),
+        "brand new session must not write disk file before first message"
+    );
+
+    // 3. First /yolo requires confirmation; confirming disables OS sandbox; /yolo off restores OS sandbox
+    let mut out = Vec::new();
+    let mut renderer = TerminalRenderer::new(&mut out, Theme::new(false), None);
+    assert_eq!(
+        ctrl.execute_slash("yolo", "", &mut renderer).await?,
+        CommandAction::ConfirmAndEnableYolo
+    );
+    assert_eq!(ctrl.policy_mode, PolicyMode::Standard);
+    assert!(ctrl.cfg.sandbox_enabled);
+
+    ctrl.enable_yolo_live(&mut renderer).await?;
+    assert!(ctrl.yolo_confirmed);
+    assert_eq!(ctrl.policy_mode, PolicyMode::Yolo);
+    assert!(!ctrl.cfg.sandbox_enabled);
+
+    // Toggling off restores Standard + OS sandbox
+    assert_eq!(
+        ctrl.execute_slash("yolo", "off", &mut renderer).await?,
+        CommandAction::Continue
+    );
+    assert_eq!(ctrl.policy_mode, PolicyMode::Standard);
+    assert!(ctrl.cfg.sandbox_enabled);
+
+    // Second /yolo toggles immediately without re-prompting
+    assert_eq!(
+        ctrl.execute_slash("yolo", "", &mut renderer).await?,
+        CommandAction::Continue
+    );
+    assert_eq!(ctrl.policy_mode, PolicyMode::Yolo);
+    assert!(!ctrl.cfg.sandbox_enabled);
+
+    // Still no session file on disk after mode switches without sending a message!
+    assert!(store.list_sessions().await?.is_empty());
+
+    // 4. Sending first message creates the disk session and /rewind last restores the full input
+    let original_prompt = "line one of task\nline two with details";
+    ctrl.wired.handle.prompt(original_prompt).await?;
+    let stop = drive_turn_rendered(
+        &ctrl.wired.handle,
+        &mut ctrl.wired.events,
+        &mut renderer,
+        ApprovalHandler::AutoApprove,
+        None,
+    )
+    .await?;
+    assert_eq!(stop, StopReason::EndTurn);
+
+    let saved = store.list_sessions().await?;
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].id, ctrl.wired.session_id);
+
+    let rewind_act = ctrl.execute_slash("rewind", "last", &mut renderer).await?;
+    assert_eq!(
+        rewind_act,
+        CommandAction::Rewound {
+            restored_input: Some(original_prompt.to_owned()),
+        }
+    );
 
     ctrl.wired.shutdown().await;
     Ok(())

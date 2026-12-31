@@ -9,7 +9,13 @@ use medal_core::SandboxError;
 
 use crate::env::canonicalize_or_parent;
 #[cfg(any(target_os = "linux", test))]
-use crate::env::{expand_protected_path, is_symlink, resolve_git_worktree_info};
+use crate::env::{
+    expand_allow_read_paths, expand_host_socket_paths, expand_protected_path, is_symlink,
+    normalize_extra_writable_path, protected_git_subpaths, resolve_git_worktree_info,
+};
+use crate::linux_helper::{
+    LinuxSandboxExecPlan, SANDBOX_PROXY_UDS_MOUNT_PATH, SeccompNetworkMode, build_self_helper_args,
+};
 
 use super::BubblewrapConfig;
 #[cfg(any(target_os = "linux", test))]
@@ -91,7 +97,7 @@ pub fn build_bwrap_args(
 
 /// 纯函数：在 [`build_bwrap_args`] 基础上叠加敏感目录 `--size ... --tmpfs` 遮蔽、
 /// 敏感文件/socket `/dev/null` 遮蔽与 `--unsetenv` 脱敏（不再使用 `--setenv` 暴露敏感值于 `/proc/<pid>/cmdline`）。
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub fn build_bwrap_args_with_hardening(
     workspace_root: &Path,
     cwd: &Path,
@@ -104,6 +110,40 @@ pub fn build_bwrap_args_with_hardening(
     spec: &CommandSpec,
     allow_network: bool,
 ) -> Vec<OsString> {
+    build_bwrap_args_with_hardening_and_bridge(
+        workspace_root,
+        cwd,
+        extra_writable,
+        protected_read_only,
+        denied_read_dirs,
+        denied_read_files,
+        unset_env_keys,
+        config,
+        spec,
+        allow_network,
+        None,
+    )
+    .unwrap_or_default()
+}
+
+/// 纯函数：完整版 `bwrap` 参数构造器，额外支持：
+/// - `host_proxy_uds`：在 `--unshare-net` 隔离网络命名空间中以只读绑定宿主机代理桥接 Unix Socket
+///   （`/tmp/.medal-proxy.sock`），并自动通过内置自派发执行器完成隔离回环代理转发；
+/// - `config.apply_seccomp` + `config.builtin_helper_binary`：在 `bwrap` 命名空间内叠加 Seccomp-BPF 纵深过滤。
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(crate) fn build_bwrap_args_with_hardening_and_bridge(
+    workspace_root: &Path,
+    cwd: &Path,
+    extra_writable: &[PathBuf],
+    protected_read_only: &[PathBuf],
+    denied_read_dirs: &[PathBuf],
+    denied_read_files: &[PathBuf],
+    unset_env_keys: &[String],
+    config: &BubblewrapConfig,
+    spec: &CommandSpec,
+    allow_network: bool,
+    host_proxy_uds: Option<&Path>,
+) -> Result<Vec<OsString>, medal_core::SandboxError> {
     let mut args = Vec::with_capacity(
         48 + spec.args.len()
             + denied_read_dirs.len() * 4
@@ -268,6 +308,27 @@ pub fn build_bwrap_args_with_hardening(
         }
     }
 
+    // 域名白名单代理桥接 Unix Socket（`--unshare-net` 模式下挂载到隔离 `/tmp/.medal-proxy.sock`）
+    if let Some(proxy_sock) = host_proxy_uds {
+        args.extend([
+            OsString::from("--ro-bind"),
+            proxy_sock.as_os_str().to_os_string(),
+            OsString::from(SANDBOX_PROXY_UDS_MOUNT_PATH),
+        ]);
+    }
+
+    let use_helper = config.builtin_helper_binary.as_ref().filter(|_| {
+        host_proxy_uds.is_some() || (config.apply_seccomp && !config.blocked_syscalls.is_empty())
+    });
+    // 若内置自派发二进制恰好位于 `/tmp` 下，在 `--tmpfs /tmp` 之后重新只读绑定确保沙箱内可执行
+    if let Some(helper_bin) = use_helper
+        && config.isolate_tmp
+        && helper_bin.starts_with("/tmp")
+    {
+        let os = helper_bin.as_os_str().to_os_string();
+        args.extend([OsString::from("--ro-bind"), os.clone(), os]);
+    }
+
     args.extend([OsString::from("--chdir"), cwd.as_os_str().to_os_string()]);
 
     for key in unset_env_keys {
@@ -281,12 +342,29 @@ pub fn build_bwrap_args_with_hardening(
         .wrap_command(&spec.program, &spec.args);
 
     args.push(OsString::from("--"));
-    args.push(OsString::from(program));
-    for arg in prog_args {
-        args.push(OsString::from(arg));
+    if let Some(helper_bin) = use_helper {
+        let plan = LinuxSandboxExecPlan {
+            apply_landlock: false,
+            apply_seccomp: config.apply_seccomp && !config.blocked_syscalls.is_empty(),
+            seccomp_network_mode: SeccompNetworkMode::AllowAll,
+            read_only_workspace: config.read_only_workspace,
+            rw_paths: Vec::new(),
+            ro_paths: Vec::new(),
+            blocked_syscalls: config.blocked_syscalls.clone(),
+            proxy_uds_path: host_proxy_uds.map(|_| PathBuf::from(SANDBOX_PROXY_UDS_MOUNT_PATH)),
+            inner_apply_only: host_proxy_uds.is_none(),
+        };
+        let helper_args = build_self_helper_args(&plan, &program, &prog_args)?;
+        args.push(helper_bin.as_os_str().to_os_string());
+        args.extend(helper_args);
+    } else {
+        args.push(OsString::from(program));
+        for arg in prog_args {
+            args.push(OsString::from(arg));
+        }
     }
 
-    args
+    Ok(args)
 }
 
 pub(super) fn is_strictly_within_any_writable(
@@ -311,13 +389,40 @@ pub(super) fn is_strictly_within_any_writable(
 pub(super) struct PreparedBwrapMounts {
     pub(super) existing_extra: Vec<PathBuf>,
     pub(super) existing_protected: Vec<PathBuf>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(super) effective_denied_reads: Vec<PathBuf>,
     pub(super) effective_cfg: BubblewrapConfig,
 }
 
 #[cfg(any(target_os = "linux", test))]
 impl BubblewrapSandbox {
-    #[allow(clippy::too_many_lines)]
+    #[cfg(test)]
     pub(super) fn prepare_bwrap_mounts(&self) -> Result<PreparedBwrapMounts, SandboxError> {
+        let dummy = CommandSpec {
+            program: String::new(),
+            args: Vec::new(),
+            cwd: self.guard.canonical_root().to_path_buf(),
+            env: std::collections::BTreeMap::new(),
+            timeout: std::time::Duration::from_secs(1),
+            allow_network: false,
+            bypass_sandbox: false,
+            sandbox_overrides: medal_core::CommandSandboxOverrides::default(),
+        };
+        self.prepare_bwrap_mounts_for_spec(&dummy)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn prepare_bwrap_mounts_for_spec(
+        &self,
+        spec: &CommandSpec,
+    ) -> Result<PreparedBwrapMounts, SandboxError> {
+        let overrides = &spec.sandbox_overrides;
+        if overrides.has_user_overrides() && self.config.read_only_workspace {
+            return Err(SandboxError::ExecutionFailed {
+                message: "per-command sandbox overrides are disabled in read-only workspace mode"
+                    .to_owned(),
+            });
+        }
         let canon_ws = self.guard.canonical_root();
         let dot_git = canon_ws.join(".git");
 
@@ -332,22 +437,87 @@ impl BubblewrapSandbox {
             });
         }
 
-        // bwrap 要求传入的 --bind / --ro-bind 源路径在宿主机真实存在，预先过滤缺失条目避免误失败
-        let existing_extra: Vec<PathBuf> = self
-            .config
-            .extra_writable_paths
-            .iter()
-            .filter(|p| p.exists())
-            .cloned()
-            .collect();
-        let mut existing_protected: Vec<PathBuf> = self
-            .config
-            .protected_read_only_subpaths
-            .iter()
-            .filter(|p| p.exists())
-            .cloned()
-            .collect();
+        // 合并单次命令细粒度沙箱覆盖（经过同一套严格路径校验）
+        let mut merged_extra = self.config.extra_writable_paths.clone();
+        let mut merged_protected = self.config.protected_read_only_subpaths.clone();
         let mut effective_cfg = self.config.clone();
+        let mut effective_denied_reads = self.config.denied_read_paths.clone();
+
+        if !self.config.read_only_workspace {
+            for raw in &overrides.extra_writable_paths {
+                let norm = normalize_extra_writable_path(raw, canon_ws).ok_or_else(|| {
+                    SandboxError::PathResolutionFailed {
+                        path: raw.clone(),
+                        message: "refusing unsafe per-command writable path".to_owned(),
+                    }
+                })?;
+                if !merged_extra.contains(&norm) {
+                    merged_extra.push(norm);
+                }
+            }
+            for raw in &overrides.allow_unix_sockets {
+                let expanded = expand_host_socket_paths(raw, canon_ws);
+                if expanded.is_empty() {
+                    return Err(SandboxError::PathResolutionFailed {
+                        path: raw.clone(),
+                        message: "refusing unsafe per-command Unix socket path".to_owned(),
+                    });
+                }
+                for sock in expanded {
+                    if sock.starts_with(canon_ws) {
+                        continue;
+                    }
+                    effective_denied_reads.retain(|d| d != &sock);
+                    if !effective_cfg.allow_unix_sockets.contains(&sock) {
+                        effective_cfg.allow_unix_sockets.push(sock);
+                    }
+                }
+            }
+            if overrides.allow_git_write
+                && dot_git.is_dir()
+                && !is_symlink(&dot_git)
+                && resolve_git_worktree_info(canon_ws).is_none()
+            {
+                merged_protected.retain(|p| p != &dot_git);
+                if !effective_cfg.protected_mountpoint_pins.contains(&dot_git) {
+                    effective_cfg
+                        .protected_mountpoint_pins
+                        .push(dot_git.clone());
+                }
+                for rel in protected_git_subpaths(true) {
+                    for sub in expand_protected_path(canon_ws, rel) {
+                        if !merged_protected.contains(&sub) {
+                            merged_protected.push(sub);
+                        }
+                    }
+                }
+            }
+        }
+        for raw in &overrides.allow_read_paths {
+            let expanded = expand_allow_read_paths(raw, canon_ws);
+            if expanded.is_empty() {
+                return Err(SandboxError::PathResolutionFailed {
+                    path: raw.clone(),
+                    message: "refusing unsafe per-command allow-read path".to_owned(),
+                });
+            }
+            for resolved in expanded {
+                effective_denied_reads
+                    .retain(|denied| !(*denied == resolved || denied.starts_with(&resolved)));
+                if !effective_cfg.allow_read_paths.contains(&resolved) {
+                    effective_cfg.allow_read_paths.push(resolved);
+                }
+            }
+        }
+
+        // bwrap 要求传入的 --bind / --ro-bind 源路径在宿主机真实存在，预先过滤缺失条目避免误失败
+        let existing_extra: Vec<PathBuf> =
+            merged_extra.into_iter().filter(|p| p.exists()).collect();
+        let mut existing_protected: Vec<PathBuf> = merged_protected
+            .iter()
+            .filter(|p| p.exists())
+            .cloned()
+            .collect();
         // 过滤掉宿主机上尚不存在的 allow_read_paths，避免 bwrap --ro-bind 因 ENOENT 报错；
         // 对 allow_unix_sockets 额外要求宿主机节点真实为 Unix Domain Socket 且不位于工作区或受保护只读路径内。
         effective_cfg.allow_read_paths.retain(|p| p.exists());
@@ -358,22 +528,16 @@ impl BubblewrapSandbox {
                     .any(|prot| p == prot || p.starts_with(prot))
                 && is_host_unix_socket(p)
         });
-        effective_cfg.protected_mountpoint_pins = self
-            .config
-            .protected_mountpoint_pins
-            .iter()
-            .filter(|p| {
-                p.is_dir()
-                    && !is_symlink(p)
-                    && is_strictly_within_any_writable(
-                        p,
-                        canon_ws,
-                        &existing_extra,
-                        self.config.isolate_tmp,
-                    )
-            })
-            .cloned()
-            .collect();
+        effective_cfg.protected_mountpoint_pins.retain(|p| {
+            p.is_dir()
+                && !is_symlink(p)
+                && is_strictly_within_any_writable(
+                    p,
+                    canon_ws,
+                    &existing_extra,
+                    self.config.isolate_tmp,
+                )
+        });
 
         // 收集所有需要执行 fail-closed 完整性校验的 Git 目录目标（覆盖标准 `.git` 与所有已 pin 的 Git 目录）。
         let mut git_dir_targets: Vec<PathBuf> = Vec::new();
@@ -400,9 +564,7 @@ impl BubblewrapSandbox {
             }
         }
         for pin in &effective_cfg.protected_mountpoint_pins {
-            let has_protected_children = self
-                .config
-                .protected_read_only_subpaths
+            let has_protected_children = merged_protected
                 .iter()
                 .any(|p| p.starts_with(pin) && p != pin);
             if has_protected_children && !git_dir_targets.contains(pin) {
@@ -428,9 +590,7 @@ impl BubblewrapSandbox {
             }
             let worktree_cfg_path = git_dir.join("config.worktree");
             let worktree_cfg_required = crate::env::git_config_enables_worktree_config(&git_dir);
-            let fail_closed_needed = self
-                .config
-                .protected_read_only_subpaths
+            let fail_closed_needed = merged_protected
                 .iter()
                 .filter(|p| p.starts_with(&git_dir) && *p != &git_dir)
                 .any(|p| {
@@ -458,6 +618,7 @@ impl BubblewrapSandbox {
         Ok(PreparedBwrapMounts {
             existing_extra,
             existing_protected,
+            effective_denied_reads,
             effective_cfg,
         })
     }

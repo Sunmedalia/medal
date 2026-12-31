@@ -43,17 +43,17 @@ pub use pipeline::{ApprovalBroker, ApprovalRecord, ToolCallOutcome};
 pub use policy::{
     DenyNestedSubagentPolicy, Policy, PolicyAction, PolicyConfig, PolicyContext, PolicyEngine,
     PolicyEvaluation, PolicyRule, PolicyVerdict, ProtectedPathPolicy, ReadOnlySubagentPolicy,
-    RulePolicy, ShellPrefixPolicy, compute_approval_options, glob_match,
+    RulePolicy, ShellPrefixPolicy, compute_approval_options, glob_match, has_sandbox_overrides,
     is_protected_credential_path, suggest_session_approval_scope,
 };
 pub use ports::{
-    BoxStream, CacheTtl, CommandOutput, CommandSpec, CompactionCachePrefix, CompactionRequest,
-    CompactionResult, CompactionStrategy, ExecutionSandbox, Hook, ModelProvider, ModelRequest,
-    ModelStreamEvent, PathAccess, PostToolHookAction, ProcessIoOptions, ProgressSender,
-    ProviderCapabilities, ReasoningEffort, SessionStore, SessionWriteGuard, SessionWriteLock,
-    ThinkingConfig, ThinkingDisplay, ThinkingMode, Tool, ToolContext, ToolHookAction,
-    ToolHookContext, ToolOutput, ToolProvider, TurnHookAction, UserQuestionBroker,
-    UserQuestionHandle,
+    BoxStream, CacheTtl, CommandOutput, CommandSandboxOverrides, CommandSpec,
+    CompactionCachePrefix, CompactionRequest, CompactionResult, CompactionStrategy,
+    ExecutionSandbox, Hook, ModelProvider, ModelRequest, ModelStreamEvent, PathAccess,
+    PostToolHookAction, ProcessIoOptions, ProgressSender, ProviderCapabilities, ReasoningEffort,
+    SandboxRetryProposal, SessionStore, SessionWriteGuard, SessionWriteLock, ThinkingConfig,
+    ThinkingDisplay, ThinkingMode, Tool, ToolContext, ToolHookAction, ToolHookContext, ToolOutput,
+    ToolProvider, TurnHookAction, UserQuestionBroker, UserQuestionHandle,
 };
 pub use runtime::{
     AgentRuntime, LiveSetting, ModelSwitchSpec, PendingCompaction, PreparedSession, RuntimeConfig,

@@ -36,8 +36,8 @@ use crate::error::{CoreError, SandboxError, StoreError};
 
 pub use model::{ModelProvider, ModelRequest, ModelStreamEvent, ProviderCapabilities};
 pub use tool::{
-    ProgressSender, Tool, ToolContext, ToolOutput, ToolProvider, UserQuestionBroker,
-    UserQuestionHandle,
+    ProgressSender, SandboxRetryProposal, Tool, ToolContext, ToolOutput, ToolProvider,
+    UserQuestionBroker, UserQuestionHandle,
 };
 
 /// 跨异步 Port Trait 使用的 dyn-compatible 堆装箱流类型别名。
@@ -143,6 +143,33 @@ pub enum PathAccess {
     Write,
 }
 
+/// 单次命令的细粒度沙箱权限覆盖（保持子进程留在 OS 沙箱内，避免非黑即白的整条命令脱沙箱）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommandSandboxOverrides {
+    /// 仅针对本次命令额外允许写入的宿主机目录（只读工作区模式下禁止）。
+    pub extra_writable_paths: Vec<PathBuf>,
+    /// 仅针对本次命令从默认敏感拒读清单豁免的只读路径。
+    pub allow_read_paths: Vec<PathBuf>,
+    /// 仅针对本次命令允许连接的宿主机 Unix Domain Socket（只读工作区模式下禁止）。
+    pub allow_unix_sockets: Vec<PathBuf>,
+    /// 仅针对本次命令允许写入 `.git` 元数据（仍强制锁定 `.git/hooks`/`config`/`info`；只读工作区模式下禁止）。
+    pub allow_git_write: bool,
+    /// 受控域名白名单代理绑定的本机回环端口（由 `DomainProxySandbox` 自动注入）：
+    /// - macOS Seatbelt 仅放行指向该精确单端口的 `(remote ip "localhost:<port>")`，不再开放整个 `localhost:*`；
+    /// - Linux `BubblewrapSandbox` 在 `--unshare-net` 隔离网络命名空间内通过 UDS 隧道桥接到该端口。
+    pub local_proxy_port: Option<u16>,
+}
+
+impl CommandSandboxOverrides {
+    /// 是否包含任何请求放宽的单次沙箱边界（不含内部注入的 `local_proxy_port`）。
+    pub fn has_user_overrides(&self) -> bool {
+        self.allow_git_write
+            || !self.extra_writable_paths.is_empty()
+            || !self.allow_read_paths.is_empty()
+            || !self.allow_unix_sockets.is_empty()
+    }
+}
+
 /// 交给 [`ExecutionSandbox::exec`] 在受限环境中启动子进程的声明式规格。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandSpec {
@@ -160,6 +187,8 @@ pub struct CommandSpec {
     pub allow_network: bool,
     /// 是否经人工审批后针对本条命令临时绕过 OS 沙箱执行（仍保留工作区 `cwd` 校验、超时强杀与核心 LLM 密钥脱敏）。
     pub bypass_sandbox: bool,
+    /// 针对本条命令的细粒度沙箱边界扩展与受控本地代理端口。
+    pub sandbox_overrides: CommandSandboxOverrides,
 }
 
 /// 沙箱内子进程执行完毕后捕获的输出结果。

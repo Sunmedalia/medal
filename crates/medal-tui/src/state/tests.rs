@@ -2935,3 +2935,31 @@ fn model_tool_call_dropped_and_model_step_reset_clean_partial_state() {
         "{reset_notice}"
     );
 }
+
+#[test]
+fn rewind_picker_emits_fork_with_restored_multiline_raw_input() {
+    let mut st = test_state();
+    let parent = medal_protocol::EntryId::new();
+    let user_entry = medal_protocol::EntryId::new();
+    let raw = "first line of prompt\nsecond line with details".to_owned();
+    let points = vec![medal_core::RewindPoint {
+        turn_index: 1,
+        user_entry_id: user_entry,
+        parent_entry_id: Some(parent),
+        preview: "first line of prompt second line with details".to_owned(),
+        raw_input: raw.clone(),
+        timestamp_ms: 1000,
+    }];
+
+    st.apply_tui_event(TuiEvent::OpenRewindPicker(points), 80);
+    assert!(matches!(st.overlay, Some(ActiveOverlay::RewindPicker(_))));
+
+    let acts = st.handle_key(key(KeyCode::Enter), 80, 24);
+    assert_eq!(
+        acts,
+        vec![TuiAction::ForkToEntry {
+            entry_id: parent,
+            restored_input: Some(raw),
+        }]
+    );
+}

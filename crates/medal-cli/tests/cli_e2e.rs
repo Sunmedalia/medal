@@ -1004,13 +1004,33 @@ async fn cross_process_cli_rename_and_delete_are_blocked_while_active_session_ru
     let mut active = spawn_wired_session(&cfg, provider.clone(), None, None).await?;
     let sid = active.session_id;
 
-    // 活跃进程 A 设置初始标题 "before"
+    // 活跃进程 A 设置初始标题 "before"（延迟落盘：未发首条消息前磁盘不生成会话文件）
     Sessions {
         active: &active.handle,
         ephemeral: false,
     }
     .rename(&store, sid, "before")
     .await?;
+    assert!(!sessions.path().join(format!("{sid}.jsonl")).exists());
+
+    // 发出首条消息后会话落盘并持有独占写锁
+    let timeout = std::time::Duration::from_secs(10);
+    let mut render_buf = Vec::new();
+    let mut renderer = TerminalRenderer::new(&mut render_buf, Theme::new(false), None);
+    active.handle.prompt("start chat").await?;
+    let first_reason = tokio::time::timeout(
+        timeout,
+        drive_turn_rendered(
+            &active.handle,
+            &mut active.events,
+            &mut renderer,
+            ApprovalHandler::AutoApprove,
+            None,
+        ),
+    )
+    .await??;
+    assert_eq!(first_reason, StopReason::EndTurn);
+    assert!(sessions.path().join(format!("{sid}.jsonl")).exists());
 
     let bin = env!("CARGO_BIN_EXE_medal");
     let run_cli_subproc = |args: &[&str]| -> std::io::Result<std::process::Output> {
@@ -1072,9 +1092,6 @@ async fn cross_process_cli_rename_and_delete_are_blocked_while_active_session_ru
     assert!(String::from_utf8_lossy(&export_ok.stdout).contains("# before"));
 
     // 4. 进程 A 继续对话并正常退出：标题保持 "before"，重启恢复无任何 UnknownParent 或分叉异常
-    let timeout = std::time::Duration::from_secs(10);
-    let mut render_buf = Vec::new();
-    let mut renderer = TerminalRenderer::new(&mut render_buf, Theme::new(false), None);
     active.handle.prompt("continue chat").await?;
     let reason = tokio::time::timeout(
         timeout,
@@ -1094,7 +1111,7 @@ async fn cross_process_cli_rename_and_delete_are_blocked_while_active_session_ru
     let entries = store.load_entries(&sid).await?;
     let rebuilt = medal_core::SessionState::from_entries(sid, entries)?;
     assert_eq!(rebuilt.title(), Some("before"));
-    assert_eq!(rebuilt.len(), 4);
+    assert_eq!(rebuilt.len(), 6);
 
     // 5. 进程 A 退出释放写锁后，外部 CLI 子进程重命名、恢复验证、删除均正常成功
     let rename_ok = run_cli_subproc(&["sessions", "rename", &sid_str, "outside"])?;

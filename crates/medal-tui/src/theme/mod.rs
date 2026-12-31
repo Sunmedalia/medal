@@ -487,9 +487,11 @@ impl ThemePalette {
         } else if mode == PolicyMode::AutoEdit {
             ("auto-edit", self.accent)
         } else if mode == PolicyMode::BypassApprovals {
-            ("bypass-approvals", self.warn.add_modifier(Modifier::BOLD))
+            ("auto", self.warn.add_modifier(Modifier::BOLD))
         } else if mode == PolicyMode::DangerouslyBypassAll {
-            ("yolo-bypass", self.error)
+            ("sandbox-yolo", self.warn.add_modifier(Modifier::BOLD))
+        } else if mode == PolicyMode::Yolo {
+            ("YOLO", self.error.add_modifier(Modifier::BOLD))
         } else {
             ("custom", self.dim)
         }

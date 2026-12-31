@@ -52,6 +52,9 @@ pub(super) enum ActorMessage {
         title: String,
         reply: Reply<Option<String>>,
     },
+    AutoRename {
+        title: String,
+    },
     ClearApprovals {
         reply: Reply<usize>,
     },

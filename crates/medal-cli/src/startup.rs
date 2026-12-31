@@ -621,6 +621,7 @@ pub(crate) fn make_wiring_options(
 ) -> SessionWiringOptions {
     SessionWiringOptions {
         interactive,
+        auto_title: interactive,
         catalog: Some(catalog.clone()),
         auth_store: Some(auth_store.clone()),
         global_cfg: global_cfg.cloned(),
