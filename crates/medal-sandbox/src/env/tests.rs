@@ -374,3 +374,79 @@ fn env_policy_handles_lowercase_secrets_extra_scrub_and_proxy_stripping() {
     let rel = normalize_extra_writable_path(Path::new("build/cache"), ws.path()).unwrap();
     assert!(rel.ends_with("build/cache"));
 }
+
+#[test]
+fn bypass_env_scrubs_llm_keys_while_preserving_host_credentials_and_proxies() {
+    let inherited = vec![
+        (OsString::from("PATH"), OsString::from("/usr/bin")),
+        (
+            OsString::from("ANTHROPIC_API_KEY"),
+            OsString::from("sk-ant-secret"),
+        ),
+        (
+            OsString::from("OPENAI_API_KEY"),
+            OsString::from("sk-openai-secret"),
+        ),
+        (
+            OsString::from("MEDAL_API_KEY"),
+            OsString::from("sk-medal-secret"),
+        ),
+        (
+            OsString::from("CUSTOM_LLM_KEY"),
+            OsString::from("sk-custom-secret"),
+        ),
+        (
+            OsString::from("SSH_AUTH_SOCK"),
+            OsString::from("/tmp/ssh-agent.sock"),
+        ),
+        (
+            OsString::from("DOCKER_PASSWORD"),
+            OsString::from("docker-pass"),
+        ),
+        (OsString::from("GH_TOKEN"), OsString::from("ghp_123456")),
+        (
+            OsString::from("HTTP_PROXY"),
+            OsString::from("http://127.0.0.1:7890"),
+        ),
+    ];
+    let policy = SandboxEnvPolicy {
+        scrub_secrets: true,
+        pass_through: Vec::new(),
+        extra_scrub: vec!["CUSTOM_LLM_KEY".to_owned()],
+    };
+    let out = build_bypass_env_from_iter(inherited, &policy, &BTreeMap::new());
+    let keys: Vec<String> = out
+        .iter()
+        .map(|(k, _)| k.to_string_lossy().into_owned())
+        .collect();
+    assert!(keys.contains(&"PATH".to_owned()));
+    assert!(keys.contains(&"SSH_AUTH_SOCK".to_owned()));
+    assert!(keys.contains(&"DOCKER_PASSWORD".to_owned()));
+    assert!(keys.contains(&"GH_TOKEN".to_owned()));
+    assert!(keys.contains(&"HTTP_PROXY".to_owned()));
+    assert!(!keys.contains(&"ANTHROPIC_API_KEY".to_owned()));
+    assert!(!keys.contains(&"OPENAI_API_KEY".to_owned()));
+    assert!(!keys.contains(&"MEDAL_API_KEY".to_owned()));
+    assert!(!keys.contains(&"CUSTOM_LLM_KEY".to_owned()));
+}
+
+#[test]
+fn expand_host_socket_paths_rejects_root_and_home_and_expands_symlinks() {
+    let ws = tempfile::tempdir().unwrap();
+    assert!(expand_host_socket_paths(Path::new("/"), ws.path()).is_empty());
+    assert!(expand_host_socket_paths(Path::new("~"), ws.path()).is_empty());
+
+    #[cfg(unix)]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real-docker.sock");
+        std::fs::write(&target, b"").unwrap();
+        let link = dir.path().join("docker.sock");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let expanded = expand_host_socket_paths(&link, ws.path());
+        assert_eq!(expanded.len(), 2, "expected link + target: {expanded:?}");
+        assert!(expanded.iter().any(|p| p.ends_with("docker.sock")));
+        assert!(expanded.iter().any(|p| p.ends_with("real-docker.sock")));
+    }
+}

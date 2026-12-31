@@ -20,6 +20,12 @@ pub struct SandboxPolicyConfig {
     /// 除工作区与系统临时目录外额外允许写入的宿主机目录。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub extra_writable_paths: Vec<PathBuf>,
+    /// 从默认敏感拒读清单中显式豁免允许只读访问的宿主机路径（如 `~/.kube`、`~/.docker/config.json`）。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub allow_read_paths: Vec<PathBuf>,
+    /// 显式允许出站连接的宿主机 Unix Domain Socket 路径（如 `/var/run/docker.sock`、`/tmp/.s.PGSQL.5432`；在只读模式下被忽略）。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub allow_unix_sockets: Vec<PathBuf>,
     /// 显式保留透传给沙箱子进程的环境变量名白名单。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub pass_env: Vec<String>,
@@ -45,6 +51,10 @@ pub struct SandboxPreferences {
     pub scrub_secrets: bool,
     /// 额外开放可写的宿主机目录。
     pub extra_writable_paths: Vec<PathBuf>,
+    /// 从默认敏感拒读清单中显式豁免允许只读访问的宿主机路径。
+    pub allow_read_paths: Vec<PathBuf>,
+    /// 显式允许连接的宿主机 Unix Domain Socket 路径（只读模式下始终为空）。
+    pub allow_unix_sockets: Vec<PathBuf>,
     /// 允许透传给子进程的环境变量白名单。
     pub pass_env: Vec<String>,
     /// 额外要求脱敏移除的环境变量名。
@@ -61,6 +71,8 @@ impl Default for SandboxPreferences {
             include_dev_caches: true,
             scrub_secrets: true,
             extra_writable_paths: Vec::new(),
+            allow_read_paths: Vec::new(),
+            allow_unix_sockets: Vec::new(),
             pass_env: Vec::new(),
             extra_scrub_env: Vec::new(),
             allowed_domains: Vec::new(),
@@ -85,6 +97,28 @@ impl SandboxPreferences {
             {
                 if !extra_writable_paths.contains(p) {
                     extra_writable_paths.push(p.clone());
+                }
+            }
+        }
+        let mut allow_read_paths = Vec::new();
+        for p in glob
+            .into_iter()
+            .flat_map(|g| g.allow_read_paths.iter())
+            .chain(proj.into_iter().flat_map(|p| p.allow_read_paths.iter()))
+        {
+            if !allow_read_paths.contains(p) {
+                allow_read_paths.push(p.clone());
+            }
+        }
+        let mut allow_unix_sockets = Vec::new();
+        if !read_only {
+            for p in glob
+                .into_iter()
+                .flat_map(|g| g.allow_unix_sockets.iter())
+                .chain(proj.into_iter().flat_map(|p| p.allow_unix_sockets.iter()))
+            {
+                if !allow_unix_sockets.contains(p) {
+                    allow_unix_sockets.push(p.clone());
                 }
             }
         }
@@ -139,9 +173,39 @@ impl SandboxPreferences {
                 .or_else(|| glob.and_then(|s| s.scrub_secrets))
                 .unwrap_or(def.scrub_secrets),
             extra_writable_paths,
+            allow_read_paths,
+            allow_unix_sockets,
             pass_env,
             extra_scrub_env,
             allowed_domains,
+        }
+    }
+
+    /// 生成供系统提示词 `<workspace_context>` 消费的简洁确定性沙箱边界摘要（保持会话内字节稳定以命中 Prompt Cache）。
+    pub fn prompt_boundary_summary(&self, read_only: bool) -> String {
+        let net_desc = if self.allowed_domains.is_empty() {
+            "off by default"
+        } else {
+            "allowlist proxy by default"
+        };
+        let git_desc = if self.allow_git_write && !read_only {
+            "allowed (hooks/config locked)"
+        } else {
+            "read-only"
+        };
+        let sock_desc = if !self.allow_unix_sockets.is_empty() && !read_only {
+            "explicitly configured only"
+        } else {
+            "blocked"
+        };
+        if read_only {
+            format!(
+                "read-only workspace; network={net_desc}, git_write=read-only, host_sockets=blocked, bypass_sandbox=disabled"
+            )
+        } else {
+            format!(
+                "network={net_desc}, git_write={git_desc}, host_sockets={sock_desc}; use allow_network=true for internet or bypass_sandbox=true with justification for host daemons/credentials"
+            )
         }
     }
 }

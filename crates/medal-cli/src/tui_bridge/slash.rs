@@ -483,6 +483,9 @@ fn is_read_only_busy_safe_slash(canon: &str, trimmed: &str) -> bool {
             sub.is_empty() || sub.eq_ignore_ascii_case("show") || sub.eq_ignore_ascii_case("path")
         }
         "permissions" | "memory" | "bg" => sub.is_empty() || sub.eq_ignore_ascii_case("list"),
+        "sandbox" => {
+            sub.is_empty() || sub.eq_ignore_ascii_case("status") || sub.eq_ignore_ascii_case("show")
+        }
         "models" => !sub.eq_ignore_ascii_case("sync"),
         _ => false,
     }
@@ -643,6 +646,7 @@ const fn map_completer(kind: ArgCompleterKind) -> SlashCompleterKind {
         ArgCompleterKind::SessionId => SlashCompleterKind::SessionId,
         ArgCompleterKind::PlanArg => SlashCompleterKind::PlanArg,
         ArgCompleterKind::PermissionsAction => SlashCompleterKind::PermissionsAction,
+        ArgCompleterKind::SandboxAction => SlashCompleterKind::SandboxAction,
         ArgCompleterKind::MemoryAction => SlashCompleterKind::MemoryAction,
         ArgCompleterKind::ReviewFlag => SlashCompleterKind::ReviewFlag,
         ArgCompleterKind::FilePath => SlashCompleterKind::FilePath,

@@ -249,6 +249,24 @@ pub fn build_bwrap_args_with_hardening(
         ]);
     }
 
+    // 显式放行的只读路径若位于被 `--tmpfs` 遮蔽的敏感目录或 `/tmp` 内，在遮蔽之后叠加 `--ro-bind` 使其可见
+    for allowed in &config.allow_read_paths {
+        let under_masked_dir = denied_read_dirs.iter().any(|d| allowed.starts_with(d))
+            || (config.isolate_tmp && allowed.starts_with("/tmp"));
+        if under_masked_dir {
+            let os = allowed.as_os_str().to_os_string();
+            args.extend([OsString::from("--ro-bind"), os.clone(), os]);
+        }
+    }
+
+    // 显式放行的宿主机 Unix Socket（置于遮蔽与隔离 `/tmp` 之后，确保即使位于 `/tmp` 或 `/run/user/$UID` 下也能连接）
+    if !config.read_only_workspace {
+        for sock in &config.allow_unix_sockets {
+            let os = sock.as_os_str().to_os_string();
+            args.extend([OsString::from("--bind"), os.clone(), os]);
+        }
+    }
+
     args.extend([OsString::from("--chdir"), cwd.as_os_str().to_os_string()]);
 
     for key in unset_env_keys {
@@ -329,6 +347,9 @@ impl BubblewrapSandbox {
             .cloned()
             .collect();
         let mut effective_cfg = self.config.clone();
+        // 过滤掉宿主机上尚不存在的 allow_read_paths / allow_unix_sockets，避免 bwrap --ro-bind/--bind 因 ENOENT 报错
+        effective_cfg.allow_read_paths.retain(|p| p.exists());
+        effective_cfg.allow_unix_sockets.retain(|p| p.exists());
         effective_cfg.protected_mountpoint_pins = self
             .config
             .protected_mountpoint_pins

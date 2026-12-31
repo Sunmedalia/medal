@@ -314,7 +314,7 @@ impl DomainProxySandbox {
     }
 
     async fn prepare_spec(&self, mut spec: CommandSpec) -> Result<CommandSpec, SandboxError> {
-        if !spec.allow_network && !self.policy.allowed_domains.is_empty() {
+        if !spec.bypass_sandbox && !spec.allow_network && !self.policy.allowed_domains.is_empty() {
             let proxy = self
                 .proxy
                 .get_or_try_init(|| LocalDomainProxy::start(self.policy.clone()))
@@ -329,6 +329,10 @@ impl DomainProxySandbox {
 
 #[async_trait]
 impl ExecutionSandbox for DomainProxySandbox {
+    fn is_os_sandboxed(&self) -> bool {
+        self.inner.is_os_sandboxed()
+    }
+
     fn validate_path(&self, path: &Path, access: PathAccess) -> Result<PathBuf, SandboxError> {
         self.inner.validate_path(path, access)
     }
@@ -834,6 +838,7 @@ mod tests {
                     env: BTreeMap::new(),
                     timeout: std::time::Duration::from_secs(5),
                     allow_network: false,
+                    bypass_sandbox: false,
                 },
                 CancellationToken::new(),
             )

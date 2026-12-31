@@ -23,7 +23,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::env::{
     PROTECTED_GIT_SUBPATH_RELS, SandboxEnvPolicy, canonicalize_or_parent,
-    default_denied_read_paths, expand_protected_path, is_symlink, resolve_git_worktree_info,
+    default_denied_read_paths, expand_host_socket_paths, expand_protected_path, is_symlink,
+    normalize_extra_writable_path, resolve_git_worktree_info,
 };
 use crate::path_guard::WorkspacePathGuard;
 use crate::process::ResourceLimits;
@@ -32,7 +33,7 @@ use profile::ensure_utf8_path;
 
 pub use profile::{
     build_seatbelt_profile, build_seatbelt_profile_full, build_seatbelt_profile_with_options,
-    try_build_seatbelt_profile,
+    try_build_seatbelt_profile, try_build_seatbelt_profile_with_overrides,
 };
 
 /// macOS 内置 Seatbelt 执行器路径。
@@ -78,6 +79,10 @@ pub struct SeatbeltConfig {
     pub protected_no_unlink_paths: Vec<PathBuf>,
     /// 拒绝子进程读取与写入的宿主机敏感路径（如 `~/.ssh`、`~/.aws`、`~/.medal/auth.json`）。
     pub denied_read_paths: Vec<PathBuf>,
+    /// 从默认敏感拒读清单中显式豁免允许只读访问的路径（如 `~/.kube`、`~/.docker/config.json`）。
+    pub allow_read_paths: Vec<PathBuf>,
+    /// 显式允许出站连接的宿主机 Unix Domain Socket 路径（如 `/var/run/docker.sock`、`/tmp/.s.PGSQL.5432`；只读工作区模式下忽略）。
+    pub allow_unix_sockets: Vec<PathBuf>,
     /// 是否自动附加默认敏感凭据目录拒读清单（默认 `true`）。
     pub deny_default_secret_reads: bool,
     /// 在阻断外网（`allow_network == false`）时是否允许访问本地回环地址 `localhost:*`（默认 `false`）。
@@ -108,6 +113,8 @@ impl Default for SeatbeltConfig {
             protected_read_only_subpaths: vec![PathBuf::from(".git")],
             protected_no_unlink_paths: Vec::new(),
             denied_read_paths: Vec::new(),
+            allow_read_paths: Vec::new(),
+            allow_unix_sockets: Vec::new(),
             deny_default_secret_reads: true,
             allow_loopback: false,
             env_policy: SandboxEnvPolicy::default(),
@@ -251,7 +258,32 @@ impl SeatbeltSandbox {
             }
         }
 
-        // 合并默认与自定义的敏感凭据拒读路径，并排除与工作区重叠的条目避免自锁。
+        // 规范化用户显式放行的只读路径与 Unix Socket 路径（只读工作区模式禁用 Unix Socket 放行）
+        let mut normalized_allow_reads = Vec::new();
+        for raw in std::mem::take(&mut config.allow_read_paths) {
+            if let Some(resolved) = normalize_extra_writable_path(&raw, &canon_ws)
+                && !normalized_allow_reads.contains(&resolved)
+            {
+                normalized_allow_reads.push(resolved);
+            }
+        }
+        config.allow_read_paths = normalized_allow_reads;
+
+        let mut normalized_sockets = Vec::new();
+        if config.read_only_workspace {
+            config.allow_unix_sockets.clear();
+        } else {
+            for raw in std::mem::take(&mut config.allow_unix_sockets) {
+                for sock in expand_host_socket_paths(&raw, &canon_ws) {
+                    if !normalized_sockets.contains(&sock) {
+                        normalized_sockets.push(sock);
+                    }
+                }
+            }
+        }
+        config.allow_unix_sockets = normalized_sockets;
+
+        // 合并默认与自定义的敏感凭据拒读路径，排除与工作区重叠或被 allow_read_paths 显式豁免的条目。
         let mut denied_reads = Vec::new();
         let extra_denied = std::mem::take(&mut config.denied_read_paths);
         let default_denied = if config.deny_default_secret_reads {
@@ -262,6 +294,13 @@ impl SeatbeltSandbox {
         for raw in default_denied.into_iter().chain(extra_denied) {
             let resolved = canonicalize_or_parent(&raw);
             if resolved.starts_with(&canon_ws) || canon_ws.starts_with(&resolved) {
+                continue;
+            }
+            if config
+                .allow_read_paths
+                .iter()
+                .any(|allowed| resolved == *allowed || resolved.starts_with(allowed))
+            {
                 continue;
             }
             if !denied_reads.contains(&resolved) {
@@ -277,6 +316,8 @@ impl SeatbeltSandbox {
             .chain(config.protected_read_only_subpaths.iter())
             .chain(config.protected_no_unlink_paths.iter())
             .chain(config.denied_read_paths.iter())
+            .chain(config.allow_read_paths.iter())
+            .chain(config.allow_unix_sockets.iter())
         {
             ensure_utf8_path(path)?;
         }
@@ -386,6 +427,10 @@ fn classify_seatbelt_probe_output(binary: &Path, success: bool, stderr: &str) ->
 
 #[async_trait]
 impl ExecutionSandbox for SeatbeltSandbox {
+    fn is_os_sandboxed(&self) -> bool {
+        true
+    }
+
     fn validate_path(&self, path: &Path, access: PathAccess) -> Result<PathBuf, SandboxError> {
         if self.config.read_only_workspace && access == PathAccess::Write {
             return Err(SandboxError::ExecutionFailed {
@@ -492,25 +537,39 @@ impl SeatbeltSandbox {
         spec: &CommandSpec,
     ) -> Result<tokio::process::Command, SandboxError> {
         let safe_cwd = self.guard.validate(&spec.cwd, PathAccess::Read)?;
+        let (program, prog_args) = self
+            .config
+            .resource_limits
+            .wrap_command(&spec.program, &spec.args);
+
+        if spec.bypass_sandbox {
+            if self.config.read_only_workspace {
+                return Err(SandboxError::ExecutionFailed {
+                    message: "sandbox bypass is disabled in read-only workspace mode".to_owned(),
+                });
+            }
+            let mut cmd = tokio::process::Command::new(&program);
+            cmd.args(&prog_args).current_dir(safe_cwd);
+            crate::env::apply_bypass_env_clear(&mut cmd, &self.config.env_policy, &spec.env);
+            return Ok(cmd);
+        }
+
         let allow_network = self
             .config
             .allow_network_override
             .unwrap_or(spec.allow_network);
-        let profile = try_build_seatbelt_profile(
+        let profile = try_build_seatbelt_profile_with_overrides(
             self.guard.canonical_root(),
             &self.config.extra_writable_paths,
             &self.config.protected_read_only_subpaths,
             &self.config.protected_no_unlink_paths,
             &self.config.denied_read_paths,
+            &self.config.allow_read_paths,
+            &self.config.allow_unix_sockets,
             allow_network,
             self.config.allow_loopback,
             self.config.read_only_workspace,
         )?;
-
-        let (program, prog_args) = self
-            .config
-            .resource_limits
-            .wrap_command(&spec.program, &spec.args);
 
         let mut cmd = tokio::process::Command::new(SEATBELT_BINARY_PATH);
         cmd.arg("-p")

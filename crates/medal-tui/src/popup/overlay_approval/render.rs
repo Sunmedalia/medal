@@ -197,6 +197,7 @@ impl ApprovalOverlayState {
                 auto_edit_locked,
                 session_enabled,
                 session_scope,
+                is_sandbox_bypass_request(req),
                 Rect::new(area.x, cur_y, area.width, opts_rows),
                 inner_w,
                 rail,
@@ -291,13 +292,23 @@ impl ApprovalOverlayState {
     }
 }
 
+fn is_sandbox_bypass_request(req: &PendingApproval) -> bool {
+    req.input
+        .get("bypass_sandbox")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
 fn approval_risk_style(req: &PendingApproval, theme: &ThemePalette) -> Style {
     let allow_net = req
         .input
         .get("allow_network")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    if allow_net || matches!(req.capability, CapabilityKind::Network) {
+    if is_sandbox_bypass_request(req)
+        || allow_net
+        || matches!(req.capability, CapabilityKind::Network)
+    {
         theme.error
     } else if matches!(req.capability, CapabilityKind::ProcessExec) {
         theme.warn
@@ -323,6 +334,7 @@ fn render_approval_header_row(
     } else {
         String::new()
     };
+    let bypass_sandbox = is_sandbox_bypass_request(req);
     let allow_net = req
         .input
         .get("allow_network")
@@ -330,13 +342,19 @@ fn render_approval_header_row(
         .unwrap_or(false);
     let cap_label = if hotkeys_locked {
         format!("{:?} · unlocking…", req.capability)
+    } else if bypass_sandbox {
+        format!("{:?} · OUTSIDE SANDBOX", req.capability)
     } else if allow_net {
         format!("{:?} · NET", req.capability)
     } else {
         format!("{:?}", req.capability)
     };
     let cap_w = display_width(&cap_label);
-    let title = format!("⚠ Approval Required{queue_badge}");
+    let title = if bypass_sandbox {
+        format!("⚠ OUTSIDE SANDBOX Approval{queue_badge}")
+    } else {
+        format!("⚠ Approval Required{queue_badge}")
+    };
     let title_budget = inner_w.saturating_sub(cap_w.saturating_add(2)).max(12);
     let clipped_title = truncate_str_to_width(&title, title_budget);
     let used = display_width(&clipped_title);
@@ -346,7 +364,11 @@ fn render_approval_header_row(
         spans.push(Span::raw(" ".repeat(gap)));
         spans.push(Span::styled(
             cap_label,
-            if allow_net { theme.error } else { theme.dim },
+            if bypass_sandbox || allow_net {
+                theme.error
+            } else {
+                theme.dim
+            },
         ));
     }
     Line::from(spans).render(row_rect, buf);
@@ -485,6 +507,7 @@ fn render_approval_options_vertical(
     read_only: bool,
     session_enabled: bool,
     session_scope: Option<&str>,
+    bypass_sandbox: bool,
     rect: Rect,
     inner_w: usize,
     rail: &Span<'static>,
@@ -492,7 +515,11 @@ fn render_approval_options_vertical(
     theme: &ThemePalette,
 ) -> [Rect; 4] {
     let session_desc = if !session_enabled {
-        "Unavailable for compound/network shell".to_owned()
+        if bypass_sandbox {
+            "Disabled for unsandboxed commands".to_owned()
+        } else {
+            "Unavailable for compound/network shell".to_owned()
+        }
     } else if let Some(scope) = session_scope {
         format!(
             "Approve \"{}\" in this session",

@@ -162,22 +162,55 @@ fn build_shell_preview_lines(
     theme: &ThemePalette,
 ) -> Option<Vec<Line<'static>>> {
     let cmd = req.input.get("command").and_then(Value::as_str)?;
-    let network = req
+    let bypass = req
         .input
-        .get("allow_network")
+        .get("bypass_sandbox")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let network = bypass
+        || req
+            .input
+            .get("allow_network")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
     let bg_tag = if req.tool_name == "shell_bg_start" {
         " (background)"
     } else {
         ""
     };
-    let mut out = wrap_line(
+    let mut out = Vec::new();
+    if bypass {
+        out.extend(wrap_line(
+            &Line::styled(
+                format!("⚠ OUTSIDE SANDBOX (OS sandbox bypassed for this command){bg_tag}"),
+                theme.error,
+            ),
+            cols,
+            None,
+            None,
+        ));
+    }
+    if let Some(justification) = req
+        .input
+        .get("justification")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let safe_why = escape_untrusted_text(justification);
+        out.extend(wrap_line(
+            &Line::styled(format!("justification: {safe_why}"), theme.warn),
+            cols,
+            None,
+            None,
+        ));
+    }
+    out.extend(wrap_line(
         &Line::styled(format!("allow_network: {network}{bg_tag}"), theme.warn),
         cols,
         None,
         None,
-    );
+    ));
     if let Some(cwd) = req.input.get("cwd").and_then(Value::as_str) {
         let safe_cwd = escape_untrusted_text(&format!("{cwd:?}"));
         out.extend(wrap_line(

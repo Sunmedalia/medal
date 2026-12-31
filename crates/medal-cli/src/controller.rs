@@ -23,7 +23,8 @@ use crate::auth::{
 use crate::catalog_cache::{load_merged_catalog, sync_models_dev_cache};
 use crate::commands::builtin::collect_doctor_report_async;
 use crate::commands::{
-    CommandAction, CommandExecContext, SlashCommandRegistry, discover_custom_commands,
+    CommandAction, CommandExecContext, SandboxPolicyUpdate, SlashCommandRegistry,
+    discover_custom_commands,
 };
 use crate::config::{
     ApiKeySource, CustomModelConfig, FileConfig, ResolvedConfig, ResumeConfig, SandboxPreferences,
@@ -36,7 +37,7 @@ use crate::doctor::{StartupIssue, collect_diagnostics_async, execute_local_repai
 use crate::editor::{CompletionSnapshot, SharedCompletionState};
 use crate::error::CliError;
 use crate::memory::{compose_system_prompt, discover_memory_files};
-use crate::prompt::compose_default_base_prompt;
+use crate::prompt::compose_default_base_prompt_with_prefs;
 use crate::render::CommandSink;
 use crate::wiring::{WiredSession, build_provider_with_shared_client};
 
@@ -302,6 +303,11 @@ impl SessionController {
                 renderer.write_notice(&summary)?;
                 Ok(CommandAction::Continue)
             }
+            CommandAction::UpdateSandboxPolicy(update) => {
+                let summary = self.apply_sandbox_policy_update(update).await?;
+                renderer.write_notice(&summary)?;
+                Ok(CommandAction::Continue)
+            }
             CommandAction::OpenDoctor { auto_fix: true } => {
                 let summary = self.run_safe_repairs_cli().await?;
                 renderer.write_notice(&summary)?;
@@ -449,8 +455,12 @@ impl SessionController {
             self.cfg.memory_files.clear();
         }
         if self.cfg.using_default_system_prompt {
-            self.cfg.base_system_prompt =
-                compose_default_base_prompt(&self.cfg.workspace_root, self.cfg.sandbox_enabled);
+            self.cfg.base_system_prompt = compose_default_base_prompt_with_prefs(
+                &self.cfg.workspace_root,
+                self.cfg.sandbox_enabled,
+                &self.cfg.sandbox_prefs,
+                self.cfg.read_only,
+            );
         }
         self.cfg.system_prompt = compose_system_prompt(
             &self.cfg.base_system_prompt,
@@ -474,8 +484,12 @@ impl SessionController {
         if !self.cfg.using_default_system_prompt {
             return;
         }
-        self.cfg.base_system_prompt =
-            compose_default_base_prompt(&self.cfg.workspace_root, self.cfg.sandbox_enabled);
+        self.cfg.base_system_prompt = compose_default_base_prompt_with_prefs(
+            &self.cfg.workspace_root,
+            self.cfg.sandbox_enabled,
+            &self.cfg.sandbox_prefs,
+            self.cfg.read_only,
+        );
         self.cfg.system_prompt = compose_system_prompt(
             &self.cfg.base_system_prompt,
             self.cfg.append_system_prompt.as_deref(),

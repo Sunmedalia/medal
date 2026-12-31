@@ -38,6 +38,12 @@ pub struct ShellExecArgs {
     /// Allow outbound network access when supported by sandbox policy (default: false).
     #[serde(default)]
     pub allow_network: Option<bool>,
+    /// Request running this single command outside the OS sandbox (default: false; always requires explicit operator approval and is disabled in read-only mode). Use only when the command genuinely needs host daemons (Docker/Podman), host credentials/Keychain/SSH, or writes outside the workspace (e.g. brew/rustup).
+    #[serde(default)]
+    pub bypass_sandbox: Option<bool>,
+    /// Concise reason shown to the operator when requesting `bypass_sandbox: true` or `allow_network: true`.
+    #[serde(default)]
+    pub justification: Option<String>,
 }
 
 /// 串行沙箱 Shell 执行工具（`shell_exec`）。
@@ -89,7 +95,7 @@ impl TypedTool for ShellExecTool {
     }
 
     fn description(&self) -> &'static str {
-        "Execute a shell command inside the workspace sandbox with timeout, non-interactive environment defaults, and output capture. Prefer list_dir, glob, grep, read_file, edit_file, and multi_edit for file inspection and editing."
+        "Execute a shell command inside the workspace OS sandbox with timeout, non-interactive environment defaults, and output capture. By default, outbound network, host Unix sockets (e.g. Docker), host credentials (~/.ssh, ~/.kube, ~/.docker/config.json, Keychain), and writes outside the workspace or to .git are blocked. Pass allow_network=true for internet access, or bypass_sandbox=true with a concise justification (requires explicit operator approval) only when a command genuinely needs host daemons, credentials, or system-wide installs. Prefer list_dir, glob, grep, read_file, edit_file, and multi_edit for file inspection and editing."
     }
 
     fn concurrency(&self) -> ConcurrencySafety {
@@ -154,17 +160,22 @@ impl TypedTool for ShellExecTool {
 
         let mut env = BTreeMap::new();
         apply_non_interactive_env_defaults(&mut env);
+        let bypass_sandbox = args.bypass_sandbox.unwrap_or(false);
+        let allow_network = bypass_sandbox || args.allow_network.unwrap_or(false);
+        let raw_command = args.command;
+        let is_os_sandboxed = ctx.sandbox.is_os_sandboxed();
 
         let output = ctx
             .sandbox
             .exec_streaming(
                 CommandSpec {
                     program: preferred_shell().to_owned(),
-                    args: vec!["-c".to_owned(), args.command],
+                    args: vec!["-c".to_owned(), raw_command.clone()],
                     cwd: safe_cwd,
                     env,
                     timeout,
-                    allow_network: args.allow_network.unwrap_or(false),
+                    allow_network,
+                    bypass_sandbox,
                 },
                 ctx.cancel,
                 on_chunk,
@@ -181,14 +192,131 @@ impl TypedTool for ShellExecTool {
             )));
         }
 
-        let formatted = format_command_output(output.exit_code, &output.stdout, &output.stderr);
+        let mut formatted = format_command_output(output.exit_code, &output.stdout, &output.stderr);
         if output.exit_code == Some(0) {
             Ok(ToolOutput::text(formatted))
         } else {
+            // 当命令在 OS 沙箱内失败且命中典型沙箱拦截特征时，追加结构化诊断提示减少盲目重试
+            if is_os_sandboxed
+                && !bypass_sandbox
+                && let Some(hint) = detect_sandbox_denial_hint(
+                    &raw_command,
+                    &output.stdout,
+                    &output.stderr,
+                    allow_network,
+                )
+            {
+                let _ = write!(formatted, "\n--- sandbox_hint ---\n{hint}");
+            }
             // 非零退出码属于模型可感知/可自纠错的失败输出，保留完整 stdout/stderr
             Ok(ToolOutput::error(formatted))
         }
     }
+}
+
+/// 启发式识别 OS 沙箱内命令失败是否疑似由沙箱限制引起，返回供模型自纠错的结构化建议。
+pub(crate) fn detect_sandbox_denial_hint(
+    command: &str,
+    stdout: &str,
+    stderr: &str,
+    allow_network: bool,
+) -> Option<&'static str> {
+    let combined = format!("{stdout}\n{stderr}").to_ascii_lowercase();
+    let cmd_lower = command.to_ascii_lowercase();
+
+    // 1. 宿主机容器/守护进程 Unix Socket 拦截（docker / podman / containerd / local DB socket）
+    let mentions_daemon_socket = combined.contains("docker.sock")
+        || combined.contains("podman.sock")
+        || combined.contains("containerd.sock")
+        || combined.contains("cannot connect to the docker daemon")
+        || combined.contains("is the docker daemon running")
+        || (combined.contains("dial unix")
+            && (combined.contains("operation not permitted")
+                || combined.contains("permission denied")
+                || combined.contains("no such file or directory")
+                || combined.contains("not a socket")));
+    if mentions_daemon_socket {
+        return Some(
+            "Command appears blocked from connecting to a host Unix daemon socket (e.g. Docker/Podman). Host sockets and ~/.docker/config.json are blocked inside the OS sandbox. Retry with bypass_sandbox=true and a concise justification (requires operator approval), or ask the operator to allow the socket via `/sandbox allow-socket <path>`.",
+        );
+    }
+
+    // 2. 无外网模式下的典型 DNS / 建连失败
+    if !allow_network {
+        let net_err = combined.contains("could not resolve host")
+            || combined.contains("temporary failure in name resolution")
+            || combined.contains("nodename nor servname provided")
+            || combined.contains("name or service not known")
+            || combined.contains("network is unreachable")
+            || combined.contains("no route to host")
+            || combined.contains("failed to lookup address information")
+            || combined.contains("eai_again")
+            || combined.contains("enotfound")
+            || (combined.contains("operation not permitted")
+                && (cmd_lower.contains("curl ")
+                    || cmd_lower.contains("wget ")
+                    || cmd_lower.contains("npm ")
+                    || cmd_lower.contains("pnpm ")
+                    || cmd_lower.contains("yarn ")
+                    || cmd_lower.contains("pip ")
+                    || cmd_lower.contains("uv ")
+                    || cmd_lower.contains("cargo ")
+                    || cmd_lower.contains("go ")
+                    || cmd_lower.contains("brew ")
+                    || cmd_lower.contains("git fetch")
+                    || cmd_lower.contains("git pull")
+                    || cmd_lower.contains("git push")
+                    || cmd_lower.contains("git clone")));
+        if net_err {
+            return Some(
+                "Outbound network access is disabled by default in the OS sandbox (allow_network=false). Retry with allow_network=true if internet access is sufficient, or bypass_sandbox=true with a justification if host proxies, credentials, or daemons are also required.",
+            );
+        }
+    }
+
+    // 3. `.git` 只读写保护拦截
+    if combined.contains(".git")
+        && (combined.contains("operation not permitted")
+            || combined.contains("read-only file system")
+            || combined.contains("permission denied")
+            || combined.contains("unable to create"))
+    {
+        return Some(
+            "Writing to `.git` is blocked by default in the OS sandbox. Ask the operator to enable git writes via `/sandbox git-write on`, or retry with bypass_sandbox=true and a concise justification.",
+        );
+    }
+
+    // 4. 宿主机敏感凭据 / SSH / Keychain 拦截
+    let cred_blocked = combined.contains("permission denied (publickey)")
+        || combined.contains("docker-credential-osxkeychain")
+        || combined.contains("errsec")
+        || ((combined.contains(".ssh")
+            || combined.contains(".aws")
+            || combined.contains(".kube")
+            || combined.contains(".config/gh")
+            || combined.contains(".docker/config.json")
+            || combined.contains(".npmrc")
+            || combined.contains(".pypirc")
+            || combined.contains("keychain"))
+            && (combined.contains("operation not permitted")
+                || combined.contains("permission denied")
+                || combined.contains("no such file or directory")
+                || combined.contains("cannot open")
+                || combined.contains("failed")));
+    if cred_blocked {
+        return Some(
+            "Host credentials (~/.ssh, ~/.aws, ~/.kube, ~/.docker/config.json, ~/.config/gh, Keychains, and SSH_AUTH_SOCK) are protected inside the OS sandbox. Retry with bypass_sandbox=true and a concise justification (requires operator approval), or ask the operator to allow read access via `/sandbox allow-read <path>`.",
+        );
+    }
+
+    // 5. 通用 OS 沙箱权限/只读拦截
+    if combined.contains("operation not permitted") || combined.contains("read-only file system") {
+        return Some(
+            "Command failed with an OS permission error that may be caused by the workspace sandbox (writes outside the workspace, host sockets, and Mach/IPC services are restricted). Retry with bypass_sandbox=true and a concise justification if host access is genuinely required, or ask the operator to allow a path via `/sandbox allow-write <path>`.",
+        );
+    }
+
+    None
 }
 
 fn format_timeout_output(timeout: Duration, stdout: &str, stderr: &str) -> String {
@@ -512,5 +640,67 @@ mod tests {
         let truncated = sanitize_progress_line(&long).unwrap();
         assert!(truncated.len() <= MAX_PROGRESS_LINE_BYTES);
         assert!(truncated.ends_with('…'));
+    }
+
+    #[test]
+    fn detect_sandbox_denial_hint_classifies_common_restrictions_without_false_positives() {
+        let docker_hint = detect_sandbox_denial_hint(
+            "docker pull alpine:3.20",
+            "",
+            "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?",
+            false,
+        )
+        .expect("expected docker socket hint");
+        assert!(docker_hint.contains("bypass_sandbox=true"));
+        assert!(docker_hint.contains("/sandbox allow-socket"));
+
+        let net_hint = detect_sandbox_denial_hint(
+            "curl https://crates.io",
+            "",
+            "curl: (6) Could not resolve host: crates.io",
+            false,
+        )
+        .expect("expected network hint");
+        assert!(net_hint.contains("allow_network=true"));
+
+        // allow_network=true 时不应再误提示开启 allow_network
+        assert!(
+            detect_sandbox_denial_hint(
+                "curl https://nonexistent.invalid",
+                "",
+                "curl: (6) Could not resolve host: nonexistent.invalid",
+                true,
+            )
+            .is_none()
+        );
+
+        let git_hint = detect_sandbox_denial_hint(
+            "git commit -m test",
+            "",
+            "fatal: Unable to create '/repo/.git/index.lock': Operation not permitted",
+            false,
+        )
+        .expect("expected git-write hint");
+        assert!(git_hint.contains("/sandbox git-write on"));
+
+        let cred_hint = detect_sandbox_denial_hint(
+            "git push origin main",
+            "",
+            "git@github.com: Permission denied (publickey).",
+            true,
+        )
+        .expect("expected credentials hint");
+        assert!(cred_hint.contains("/sandbox allow-read"));
+
+        // 普通编译或单测失败不应产生误报提示
+        assert!(
+            detect_sandbox_denial_hint(
+                "cargo test",
+                "",
+                "error[E0308]: mismatched types\n  --> src/lib.rs:10:5",
+                false,
+            )
+            .is_none()
+        );
     }
 }

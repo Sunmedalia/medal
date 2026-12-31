@@ -324,15 +324,42 @@ pub fn default_dev_cache_paths() -> Vec<PathBuf> {
     let xdg_base =
         env_abs_path("XDG_CACHE_HOME").or_else(|| home.as_ref().map(|h| h.join(".cache")));
     if let Some(ref cache_root) = xdg_base {
-        for sub in ["go-build", "pip", "uv", "sccache", "pnpm", "yarn"] {
+        for sub in [
+            "go-build",
+            "pip",
+            "uv",
+            "sccache",
+            "ccache",
+            "pnpm",
+            "yarn",
+            "bazel",
+            "ms-playwright",
+            "deno",
+            "huggingface",
+        ] {
             candidates.push(cache_root.join(sub));
         }
+    }
+    if let Some(ref h) = home {
+        // Java / Kotlin / Bun 独立构建与依赖缓存子目录（不开放 ~/.m2 或 ~/.gradle 根目录以保护 settings.xml / gradle.properties）
+        candidates.push(h.join(".m2").join("repository"));
+        candidates.push(h.join(".gradle").join("caches"));
+        candidates.push(h.join(".bun").join("install").join("cache"));
     }
     #[cfg(target_os = "macos")]
     if let Some(ref h) = home {
         let mac_caches = h.join("Library").join("Caches");
         for sub in [
-            "go-build", "pip", "uv", "sccache", "pnpm", "Yarn", "Homebrew",
+            "go-build",
+            "pip",
+            "uv",
+            "sccache",
+            "ccache",
+            "pnpm",
+            "Yarn",
+            "Homebrew",
+            "ms-playwright",
+            "deno",
         ] {
             candidates.push(mac_caches.join(sub));
         }
@@ -397,6 +424,58 @@ pub fn normalize_extra_writable_path(raw: &Path, workspace_root: &Path) -> Optio
         return None;
     }
     Some(resolved)
+}
+
+/// 规范化并展开用户显式放行的宿主机 Unix Socket 路径（如 `/var/run/docker.sock`、`~/.orbstack/run/docker.sock`）：
+/// 展开 `~/` 并拒绝 `/` 与 `$HOME`；若路径本身或其父目录包含符号链接（如 macOS `/var` -> `/private/var`
+/// 以及 `/var/run/docker.sock` -> `~/.docker/run/docker.sock`），同时返回规范父路径与最终解引用目标路径，
+/// 确保 macOS Seatbelt `(literal ...)` 与 Linux `bwrap` 均能精确命中。
+pub fn expand_host_socket_paths(raw: &Path, workspace_root: &Path) -> Vec<PathBuf> {
+    let home = current_absolute_home();
+    let expanded = if let Some(raw_str) = raw.to_str() {
+        if raw_str == "~" {
+            return Vec::new();
+        } else if let Some(rest) = raw_str.strip_prefix("~/") {
+            let Some(ref h) = home else {
+                return Vec::new();
+            };
+            h.join(rest)
+        } else if raw.is_absolute() {
+            raw.to_path_buf()
+        } else {
+            workspace_root.join(raw)
+        }
+    } else if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        workspace_root.join(raw)
+    };
+
+    let canon_home = home.as_deref().map(canonicalize_or_parent);
+    let mut candidates = Vec::new();
+
+    // 保留仅规范化父目录后的字面路径（处理 `/var/run/docker.sock` -> `/private/var/run/docker.sock`）
+    if let (Some(parent), Some(name)) = (expanded.parent(), expanded.file_name()) {
+        let parent_resolved = canonicalize_or_parent(parent);
+        let unfollowed = parent_resolved.join(name);
+        candidates.push(unfollowed);
+    }
+    let resolved = canonicalize_or_parent(&expanded);
+    candidates.push(resolved);
+
+    let mut out = Vec::new();
+    for path in candidates {
+        if path.parent().is_none() {
+            continue;
+        }
+        if canon_home.as_deref() == Some(path.as_path()) {
+            continue;
+        }
+        if !out.contains(&path) {
+            out.push(path);
+        }
+    }
+    out
 }
 
 fn current_absolute_home() -> Option<PathBuf> {

@@ -269,6 +269,14 @@ fn complete_command_arg(snap: &CompletionSnapshot, cmd_raw: &str, arg_prefix: &s
         ],
         ArgCompleterKind::Effort => &["low", "medium", "high", "xhigh", "max", "off"],
         ArgCompleterKind::PermissionsAction => &["list", "add", "remove", "reset"],
+        ArgCompleterKind::SandboxAction => &[
+            "status",
+            "git-write",
+            "allow-write",
+            "allow-read",
+            "allow-socket",
+            "reset",
+        ],
         ArgCompleterKind::MemoryAction => &["list", "reload"],
         ArgCompleterKind::ReviewFlag => &["--uncommitted", "--base", "--commit"],
         ArgCompleterKind::ProviderId => {

@@ -518,6 +518,7 @@ fn live_seatbelt_enforces_minimal_whitelist_blocks_escapes_and_allows_dev_tools(
                 env: std::collections::BTreeMap::new(),
                 timeout: std::time::Duration::from_secs(5),
                 allow_network: false,
+                bypass_sandbox: false,
             },
             CancellationToken::new(),
         ))
@@ -537,6 +538,7 @@ fn live_seatbelt_enforces_minimal_whitelist_blocks_escapes_and_allows_dev_tools(
                 env: std::collections::BTreeMap::new(),
                 timeout: std::time::Duration::from_secs(5),
                 allow_network: false,
+                bypass_sandbox: false,
             },
             CancellationToken::new(),
         ))
@@ -559,6 +561,7 @@ fn live_seatbelt_enforces_minimal_whitelist_blocks_escapes_and_allows_dev_tools(
                     env: std::collections::BTreeMap::new(),
                     timeout: std::time::Duration::from_secs(5),
                     allow_network: false,
+                    bypass_sandbox: false,
                 },
                 CancellationToken::new(),
             ))
@@ -590,6 +593,7 @@ fn live_seatbelt_enforces_minimal_whitelist_blocks_escapes_and_allows_dev_tools(
                 env: std::collections::BTreeMap::new(),
                 timeout: std::time::Duration::from_secs(5),
                 allow_network: false,
+                bypass_sandbox: false,
             },
             CancellationToken::new(),
         ))
@@ -610,6 +614,7 @@ fn live_seatbelt_enforces_minimal_whitelist_blocks_escapes_and_allows_dev_tools(
                 env: std::collections::BTreeMap::new(),
                 timeout: std::time::Duration::from_secs(5),
                 allow_network: false,
+                bypass_sandbox: false,
             },
             CancellationToken::new(),
         ))
@@ -635,6 +640,7 @@ fn live_seatbelt_enforces_minimal_whitelist_blocks_escapes_and_allows_dev_tools(
                 env: std::collections::BTreeMap::new(),
                 timeout: std::time::Duration::from_secs(5),
                 allow_network: false,
+                bypass_sandbox: false,
             },
             CancellationToken::new(),
         ))
@@ -674,6 +680,7 @@ fn live_seatbelt_enforces_minimal_whitelist_blocks_escapes_and_allows_dev_tools(
                 env: std::collections::BTreeMap::new(),
                 timeout: std::time::Duration::from_secs(5),
                 allow_network: false,
+                bypass_sandbox: false,
             },
             CancellationToken::new(),
         ))
@@ -703,6 +710,7 @@ fn live_seatbelt_enforces_minimal_whitelist_blocks_escapes_and_allows_dev_tools(
                     env: std::collections::BTreeMap::new(),
                     timeout: std::time::Duration::from_secs(5),
                     allow_network: allow_net,
+                    bypass_sandbox: false,
                 },
                 CancellationToken::new(),
             ))
@@ -714,4 +722,101 @@ fn live_seatbelt_enforces_minimal_whitelist_blocks_escapes_and_allows_dev_tools(
             unix_connect.stderr
         );
     }
+}
+
+#[test]
+fn seatbelt_profile_supports_allow_read_paths_and_allow_unix_sockets_and_blocks_in_read_only() {
+    let ws = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    let secret_dir = outside.path().join("secrets");
+    let allowed_file = secret_dir.join("config.json");
+    let sock_path = outside.path().join("docker.sock");
+    std::fs::create_dir_all(&secret_dir).unwrap();
+    std::fs::write(&allowed_file, b"{}").unwrap();
+
+    let cfg = SeatbeltConfig {
+        denied_read_paths: vec![secret_dir.clone()],
+        allow_read_paths: vec![allowed_file.clone()],
+        allow_unix_sockets: vec![sock_path.clone()],
+        deny_default_secret_reads: false,
+        ..SeatbeltConfig::default()
+    };
+    let sb = SeatbeltSandbox::new(ws.path(), cfg).unwrap();
+    assert!(sb.is_os_sandboxed());
+    let profile = try_build_seatbelt_profile_with_overrides(
+        sb.guard.canonical_root(),
+        &sb.config.extra_writable_paths,
+        &sb.config.protected_read_only_subpaths,
+        &sb.config.protected_no_unlink_paths,
+        &sb.config.denied_read_paths,
+        &sb.config.allow_read_paths,
+        &sb.config.allow_unix_sockets,
+        false,
+        false,
+        false,
+    )
+    .unwrap();
+
+    let canon_allowed = std::fs::canonicalize(&allowed_file).unwrap();
+    let canon_sock_dir = std::fs::canonicalize(outside.path()).unwrap();
+    let expected_sock = canon_sock_dir.join("docker.sock");
+    let deny_idx = profile.find("(deny file-read*").unwrap();
+    let allow_read_rule = format!(
+        "(allow file-read*\n    (subpath \"{}\")",
+        canon_allowed.display()
+    );
+    let allow_read_idx = profile
+        .find(&allow_read_rule)
+        .expect("expected post-deny allow file-read* override");
+    assert!(allow_read_idx > deny_idx);
+    assert!(
+        profile.contains(&format!("(literal \"{}\")", expected_sock.display())),
+        "expected allowed unix socket literal in profile:\n{profile}"
+    );
+
+    // read_only_workspace 必须忽略 allow_unix_sockets，防止借宿主守护进程绕过只读边界
+    let ro_sb = SeatbeltSandbox::new(
+        ws.path(),
+        SeatbeltConfig {
+            read_only_workspace: true,
+            allow_unix_sockets: vec![sock_path],
+            deny_default_secret_reads: false,
+            ..SeatbeltConfig::default()
+        },
+    )
+    .unwrap();
+    assert!(ro_sb.config.allow_unix_sockets.is_empty());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn seatbelt_read_only_workspace_rejects_bypass_sandbox() {
+    let ws = tempdir().unwrap();
+    let ro_sb = SeatbeltSandbox::new(
+        ws.path(),
+        SeatbeltConfig {
+            read_only_workspace: true,
+            ..SeatbeltConfig::default()
+        },
+    )
+    .unwrap();
+    let err = ro_sb
+        .exec(
+            CommandSpec {
+                program: "/bin/sh".to_owned(),
+                args: vec!["-c".to_owned(), "true".to_owned()],
+                cwd: ws.path().to_path_buf(),
+                env: std::collections::BTreeMap::new(),
+                timeout: std::time::Duration::from_secs(5),
+                allow_network: true,
+                bypass_sandbox: true,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, SandboxError::ExecutionFailed { .. }),
+        "{err:?}"
+    );
 }

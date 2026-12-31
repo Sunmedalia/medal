@@ -1,5 +1,6 @@
 use crate::commands::CommandAction;
 use crate::commands::CommandExecContext;
+use crate::commands::SandboxPolicyUpdate;
 use crate::config::ResolvedConfig;
 use crate::config::parse_policy_mode;
 use crate::config::parse_thinking_spec;
@@ -253,6 +254,179 @@ pub(super) async fn handle_permissions_cmd<S: CommandSink>(
 
 pub(crate) use medal_app::permissions::parse_add_permission_rule;
 
+pub(super) fn handle_sandbox_cmd<S: CommandSink>(
+    arg: Option<&str>,
+    ctx: &mut CommandExecContext<'_, S>,
+) -> Result<CommandAction, CliError> {
+    if let Some(raw) = arg {
+        let mut parts = raw.splitn(2, char::is_whitespace);
+        let sub = parts.next().unwrap_or("").to_ascii_lowercase();
+        let rest = parts.next().map_or("", str::trim);
+        match sub.as_str() {
+            "" | "status" | "show" => {}
+            "git-write" | "git_write" => {
+                let enabled = match rest.to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" | "yes" => true,
+                    "off" | "false" | "0" | "no" => false,
+                    _ => {
+                        return Err(CliError::Parse(
+                            "usage: /sandbox git-write <on|off>".to_owned(),
+                        ));
+                    }
+                };
+                return Ok(CommandAction::UpdateSandboxPolicy(
+                    SandboxPolicyUpdate::SetGitWrite(enabled),
+                ));
+            }
+            "allow-write" | "allow_write" => {
+                if rest.is_empty() {
+                    return Err(CliError::Parse(
+                        "usage: /sandbox allow-write <path>".to_owned(),
+                    ));
+                }
+                return Ok(CommandAction::UpdateSandboxPolicy(
+                    SandboxPolicyUpdate::AllowWrite(std::path::PathBuf::from(rest)),
+                ));
+            }
+            "allow-read" | "allow_read" => {
+                if rest.is_empty() {
+                    return Err(CliError::Parse(
+                        "usage: /sandbox allow-read <path>".to_owned(),
+                    ));
+                }
+                return Ok(CommandAction::UpdateSandboxPolicy(
+                    SandboxPolicyUpdate::AllowRead(std::path::PathBuf::from(rest)),
+                ));
+            }
+            "allow-socket" | "allow_socket" => {
+                if rest.is_empty() {
+                    return Err(CliError::Parse(
+                        "usage: /sandbox allow-socket <path> (e.g. /var/run/docker.sock)"
+                            .to_owned(),
+                    ));
+                }
+                return Ok(CommandAction::UpdateSandboxPolicy(
+                    SandboxPolicyUpdate::AllowSocket(std::path::PathBuf::from(rest)),
+                ));
+            }
+            "reset" => {
+                return Ok(CommandAction::UpdateSandboxPolicy(
+                    SandboxPolicyUpdate::Reset,
+                ));
+            }
+            other => {
+                return Err(CliError::Parse(format!(
+                    "unknown /sandbox subcommand '{other}'; expected status, git-write, allow-write, allow-read, allow-socket, or reset"
+                )));
+            }
+        }
+    }
+
+    let report = format_sandbox_report(ctx.cfg);
+    ctx.renderer.write_plain(&report)?;
+    Ok(CommandAction::Continue)
+}
+
+/// 格式化当前会话生效的 OS 沙箱边界报告（供 `/sandbox` 展示）。
+pub fn format_sandbox_report(cfg: &ResolvedConfig) -> String {
+    let backend = if !cfg.sandbox_enabled {
+        "disabled (NoopSandbox · path guard only)"
+    } else if cfg.read_only {
+        match std::env::consts::OS {
+            "macos" => "enabled (macOS Seatbelt · read-only locked)",
+            "linux" => "enabled (Linux Bubblewrap/Landlock · read-only locked)",
+            "windows" => "enabled (WindowsSandbox · read-only locked)",
+            _ => "enabled (read-only locked)",
+        }
+    } else {
+        match std::env::consts::OS {
+            "macos" => "enabled (macOS Seatbelt)",
+            "linux" => "enabled (Linux Bubblewrap/Landlock)",
+            "windows" => "enabled (WindowsSandbox)",
+            _ => "enabled",
+        }
+    };
+    let fmt_paths = |paths: &[std::path::PathBuf]| -> String {
+        if paths.is_empty() {
+            "(none)".to_owned()
+        } else {
+            paths
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    };
+    let fmt_strs = |items: &[String]| -> String {
+        if items.is_empty() {
+            "(none)".to_owned()
+        } else {
+            items.join(", ")
+        }
+    };
+
+    let mut out = String::from("Effective OS sandbox boundaries:\n");
+    let _ = writeln!(out, "  status:            {backend}");
+    let _ = writeln!(out, "  workspace_root:    {}", cfg.workspace_root.display());
+    let _ = writeln!(
+        out,
+        "  git_write:         {} (hooks/config always read-only)",
+        cfg.sandbox_prefs.allow_git_write && !cfg.read_only
+    );
+    let _ = writeln!(
+        out,
+        "  network_default:   {}",
+        if !cfg.sandbox_prefs.allowed_domains.is_empty() {
+            format!(
+                "allowlist proxy ({})",
+                fmt_strs(&cfg.sandbox_prefs.allowed_domains)
+            )
+        } else if cfg.sandbox_prefs.allow_loopback {
+            "off (loopback allowed; per-command allow_network=true asks approval)".to_owned()
+        } else {
+            "off (per-command allow_network=true asks approval)".to_owned()
+        }
+    );
+    let _ = writeln!(
+        out,
+        "  dev_caches:        {}",
+        cfg.sandbox_prefs.include_dev_caches && !cfg.read_only
+    );
+    let _ = writeln!(
+        out,
+        "  scrub_secrets:     {}",
+        cfg.sandbox_prefs.scrub_secrets
+    );
+    let _ = writeln!(
+        out,
+        "  extra_writable:    {}",
+        fmt_paths(&cfg.sandbox_prefs.extra_writable_paths)
+    );
+    let _ = writeln!(
+        out,
+        "  allow_read_paths:  {}",
+        fmt_paths(&cfg.sandbox_prefs.allow_read_paths)
+    );
+    let _ = writeln!(
+        out,
+        "  allow_sockets:     {}",
+        fmt_paths(&cfg.sandbox_prefs.allow_unix_sockets)
+    );
+    let _ = writeln!(
+        out,
+        "  per_cmd_bypass:    {}",
+        if cfg.read_only {
+            "disabled (--sandbox read-only)"
+        } else {
+            "allowed with explicit [OUTSIDE SANDBOX] approval"
+        }
+    );
+    out.push_str(
+        "Tip: /sandbox git-write on|off | allow-write <path> | allow-read <path> | allow-socket <path> | reset",
+    );
+    out
+}
+
 pub(super) fn handle_models_slash_cmd<S: CommandSink>(
     arg: Option<&str>,
     ctx: &mut CommandExecContext<'_, S>,
@@ -438,6 +612,7 @@ pub(super) fn handle_statusbar_cmd<S: CommandSink>(
 }
 
 /// 格式化脱敏后的生效配置总览（供 `/config` 与 `medal config show` 共用）。
+#[allow(clippy::too_many_lines)]
 pub fn format_config_report(cfg: &ResolvedConfig) -> String {
     let mut out = String::from("Effective medal configuration:\n");
     let _ = writeln!(
@@ -483,14 +658,25 @@ pub fn format_config_report(cfg: &ResolvedConfig) -> String {
         cfg.sandbox_prefs.include_dev_caches,
         cfg.sandbox_prefs.scrub_secrets
     );
-    if !cfg.sandbox_prefs.extra_writable_paths.is_empty() {
-        let paths: Vec<String> = cfg
-            .sandbox_prefs
-            .extra_writable_paths
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect();
-        let _ = writeln!(out, "  sandbox_writable:   {}", paths.join(", "));
+    for (label, list) in [
+        (
+            "sandbox_writable:  ",
+            &cfg.sandbox_prefs.extra_writable_paths,
+        ),
+        ("sandbox_allow_read:", &cfg.sandbox_prefs.allow_read_paths),
+        ("sandbox_sockets:   ", &cfg.sandbox_prefs.allow_unix_sockets),
+    ] {
+        if !list.is_empty() {
+            let paths: Vec<String> = list.iter().map(|p| p.display().to_string()).collect();
+            let _ = writeln!(out, "  {label} {}", paths.join(", "));
+        }
+    }
+    if !cfg.sandbox_prefs.allowed_domains.is_empty() {
+        let _ = writeln!(
+            out,
+            "  sandbox_domains:    {}",
+            cfg.sandbox_prefs.allowed_domains.join(", ")
+        );
     }
     if !cfg.sandbox_prefs.pass_env.is_empty() {
         let _ = writeln!(

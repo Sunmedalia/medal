@@ -1126,3 +1126,97 @@ peek_output_max_lines = 180
     ctrl.wired.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn slash_sandbox_updates_policy_live_and_config_accepts_new_sandbox_keys() -> TestResult {
+    let dir = tempdir()?;
+    let extra_write = dir.path().join("extra-cache");
+    let extra_read = dir.path().join("kube-cfg");
+    let sock_file = dir.path().join("fake-docker.sock");
+    std::fs::create_dir_all(&extra_write)?;
+    std::fs::write(&extra_read, "apiVersion: v1\n")?;
+    std::fs::write(&sock_file, "")?;
+
+    let cfg_path = dir.path().join("medal.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+[sandbox_policy]
+allow_git_write = false
+allow_read_paths = ["{}"]
+allow_unix_sockets = ["{}"]
+"#,
+            extra_read.display(),
+            sock_file.display()
+        ),
+    )?;
+
+    let cli = Cli::parse_from([
+        "medal",
+        "-C",
+        dir.path().to_str().ok_or("utf8")?,
+        "--config",
+        cfg_path.to_str().ok_or("utf8")?,
+        "--ephemeral",
+        "--no-sandbox",
+    ]);
+    let catalog = ModelCatalog::builtin();
+    let file_cfg = medal_cli::config::load_toml_file(&cfg_path)?;
+    let cfg = resolve_config(&cli, None, file_cfg.clone(), &catalog, false, |k| {
+        (k == "ANTHROPIC_API_KEY").then(|| "sk-test-sbx".to_owned())
+    })?;
+    assert_eq!(cfg.config_warnings, Vec::<String>::new());
+    assert_eq!(cfg.sandbox_prefs.allow_read_paths, vec![extra_read.clone()]);
+    assert_eq!(
+        cfg.sandbox_prefs.allow_unix_sockets,
+        vec![sock_file.clone()]
+    );
+
+    let provider = Arc::new(ScriptedProvider::new(vec![]));
+    let wired = spawn_wired_session(&cfg, provider, None, None).await?;
+    let mut ctrl = SessionController::new(wired, cfg, None, file_cfg, catalog);
+
+    let mut out = Vec::new();
+    {
+        let mut renderer = TerminalRenderer::new(&mut out, Theme::new(false), None);
+        ctrl.execute_slash("sandbox", "status", &mut renderer)
+            .await?;
+        ctrl.execute_slash("sandbox", "git-write on", &mut renderer)
+            .await?;
+        ctrl.execute_slash(
+            "sandbox",
+            &format!("allow-write {}", extra_write.display()),
+            &mut renderer,
+        )
+        .await?;
+    }
+    let status_text = String::from_utf8(out)?;
+    assert!(status_text.contains("Effective OS sandbox boundaries:"));
+    assert!(ctrl.cfg.sandbox_prefs.allow_git_write);
+    assert!(!ctrl.cfg.sandbox_prefs.extra_writable_paths.is_empty());
+
+    // 拒绝不安全的根目录 `/`
+    let mut err_buf = Vec::new();
+    let err = {
+        let mut renderer = TerminalRenderer::new(&mut err_buf, Theme::new(false), None);
+        ctrl.execute_slash("sandbox", "allow-write /", &mut renderer)
+            .await
+            .unwrap_err()
+    };
+    assert!(err.to_string().contains("refusing unsafe writable path"));
+
+    // `/sandbox reset` 恢复至磁盘配置基线
+    let mut reset_buf = Vec::new();
+    {
+        let mut renderer = TerminalRenderer::new(&mut reset_buf, Theme::new(false), None);
+        ctrl.execute_slash("sandbox", "reset", &mut renderer)
+            .await?;
+    }
+    assert!(!ctrl.cfg.sandbox_prefs.allow_git_write);
+    assert!(ctrl.cfg.sandbox_prefs.extra_writable_paths.is_empty());
+    assert_eq!(ctrl.cfg.sandbox_prefs.allow_read_paths, vec![extra_read]);
+
+    ctrl.wired.shutdown().await;
+    Ok(())
+}

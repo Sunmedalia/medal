@@ -22,7 +22,10 @@ use medal_core::{
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
-use crate::env::{SandboxEnvPolicy, apply_env_policy_for_network, default_denied_read_paths};
+use crate::env::{
+    SandboxEnvPolicy, apply_bypass_env_clear, apply_env_policy_for_network,
+    default_denied_read_paths, normalize_extra_writable_path,
+};
 use crate::path_guard::WorkspacePathGuard;
 use crate::process::{
     ResourceLimits, run_command, run_command_streaming, run_command_with_io, wrap_command_in_pty,
@@ -117,6 +120,8 @@ pub struct LandlockConfig {
     pub protected_read_only_subpaths: Vec<PathBuf>,
     /// 拒读的宿主机敏感路径。
     pub denied_read_paths: Vec<PathBuf>,
+    /// 从默认敏感拒读清单中显式豁免允许只读访问的路径。
+    pub allow_read_paths: Vec<PathBuf>,
     /// Seccomp 阻断系统调用列表。
     pub blocked_syscalls: Vec<String>,
     /// 可选外部 Landlock 辅助执行器路径。
@@ -137,6 +142,7 @@ impl Default for LandlockConfig {
             extra_writable_paths: Vec::new(),
             protected_read_only_subpaths: vec![PathBuf::from(".git")],
             denied_read_paths: Vec::new(),
+            allow_read_paths: Vec::new(),
             blocked_syscalls: DEFAULT_BLOCKED_SECCOMP_SYSCALLS
                 .iter()
                 .map(|s| (*s).to_owned())
@@ -163,9 +169,21 @@ impl LandlockSandbox {
     pub fn new(workspace_root: &Path, mut config: LandlockConfig) -> Result<Self, SandboxError> {
         let guard = WorkspacePathGuard::new(workspace_root)?
             .with_read_only_roots(config.extra_read_only_paths.clone());
+        let canon_ws = guard.canonical_root().to_path_buf();
+        let allow_reads: Vec<PathBuf> = std::mem::take(&mut config.allow_read_paths)
+            .into_iter()
+            .filter_map(|p| normalize_extra_writable_path(&p, &canon_ws))
+            .collect();
+        config.allow_read_paths = allow_reads;
         if config.denied_read_paths.is_empty() {
-            config.denied_read_paths = default_denied_read_paths(guard.canonical_root());
+            config.denied_read_paths = default_denied_read_paths(&canon_ws);
         }
+        config.denied_read_paths.retain(|denied| {
+            !config
+                .allow_read_paths
+                .iter()
+                .any(|allowed| denied == allowed || denied.starts_with(allowed))
+        });
         Ok(Self { guard, config })
     }
 
@@ -249,6 +267,17 @@ impl LandlockSandbox {
             .config
             .resource_limits
             .wrap_command(&spec.program, &spec.args);
+        if spec.bypass_sandbox {
+            if self.config.read_only_workspace {
+                return Err(SandboxError::ExecutionFailed {
+                    message: "sandbox bypass is disabled in read-only workspace mode".to_owned(),
+                });
+            }
+            let mut cmd = Command::new(&program);
+            cmd.args(&args).current_dir(safe_cwd);
+            apply_bypass_env_clear(&mut cmd, &self.config.env_policy, &spec.env);
+            return Ok(cmd);
+        }
         let mut cmd = if let Some(helper) = &self.config.helper_binary {
             let mut c = Command::new(helper);
             c.arg("--workspace")
@@ -281,6 +310,10 @@ impl LandlockSandbox {
 
 #[async_trait]
 impl ExecutionSandbox for LandlockSandbox {
+    fn is_os_sandboxed(&self) -> bool {
+        true
+    }
+
     fn validate_path(&self, path: &Path, access: PathAccess) -> Result<PathBuf, SandboxError> {
         if self.config.read_only_workspace && access == PathAccess::Write {
             return Err(SandboxError::ExecutionFailed {
@@ -419,6 +452,7 @@ mod tests {
                     env: BTreeMap::new(),
                     timeout: Duration::from_secs(5),
                     allow_network: false,
+                    bypass_sandbox: false,
                 },
                 ProcessIoOptions {
                     stdin: Some(b"landlock_ok".to_vec()),

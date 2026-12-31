@@ -10,7 +10,7 @@ use medal_core::{
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
-use crate::env::{SandboxEnvPolicy, apply_env_policy_for_network};
+use crate::env::{SandboxEnvPolicy, apply_bypass_env_clear, apply_env_policy_for_network};
 use crate::path_guard::WorkspacePathGuard;
 use crate::process::{
     run_command, run_command_streaming, run_command_with_io, wrap_command_in_pty,
@@ -108,20 +108,33 @@ impl WindowsSandbox {
 
     fn build_command(&self, spec: &CommandSpec) -> Result<Command, SandboxError> {
         let safe_cwd = self.guard.validate(&spec.cwd, PathAccess::Read)?;
+        if spec.bypass_sandbox && self.config.read_only_workspace {
+            return Err(SandboxError::ExecutionFailed {
+                message: "sandbox bypass is disabled in read-only workspace mode".to_owned(),
+            });
+        }
         let mut cmd = Command::new(&spec.program);
         cmd.args(&spec.args).current_dir(safe_cwd);
-        apply_env_policy_for_network(
-            &mut cmd,
-            &self.config.env_policy,
-            &spec.env,
-            spec.allow_network,
-        );
+        if spec.bypass_sandbox {
+            apply_bypass_env_clear(&mut cmd, &self.config.env_policy, &spec.env);
+        } else {
+            apply_env_policy_for_network(
+                &mut cmd,
+                &self.config.env_policy,
+                &spec.env,
+                spec.allow_network,
+            );
+        }
         Ok(cmd)
     }
 }
 
 #[async_trait]
 impl ExecutionSandbox for WindowsSandbox {
+    fn is_os_sandboxed(&self) -> bool {
+        true
+    }
+
     fn validate_path(&self, path: &Path, access: PathAccess) -> Result<PathBuf, SandboxError> {
         if self.config.read_only_workspace && access == PathAccess::Write {
             return Err(SandboxError::ExecutionFailed {

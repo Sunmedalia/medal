@@ -31,7 +31,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::env::{
     PROTECTED_GIT_SUBPATH_RELS, SandboxEnvPolicy, canonicalize_or_parent,
-    default_denied_read_paths, expand_protected_path, is_symlink, resolve_git_worktree_info,
+    default_denied_read_paths, expand_host_socket_paths, expand_protected_path, is_symlink,
+    normalize_extra_writable_path, resolve_git_worktree_info,
 };
 use crate::path_guard::WorkspacePathGuard;
 use crate::process::ResourceLimits;
@@ -85,6 +86,10 @@ pub struct BubblewrapConfig {
     pub protected_mountpoint_pins: Vec<PathBuf>,
     /// 拒绝子进程读取的宿主机敏感路径（目录通过带 `--size` 的 `--tmpfs` 遮蔽，文件与 socket 通过 `--ro-bind /dev/null` 遮蔽）。
     pub denied_read_paths: Vec<PathBuf>,
+    /// 从默认敏感拒读清单中显式豁免允许只读访问的路径（如 `~/.kube`、`~/.docker/config.json`）。
+    pub allow_read_paths: Vec<PathBuf>,
+    /// 显式允许挂载并连接的宿主机 Unix Domain Socket 路径（如 `/var/run/docker.sock`；只读工作区模式下忽略）。
+    pub allow_unix_sockets: Vec<PathBuf>,
     /// 是否自动附加默认敏感凭据目录、`/run/user/$UID` 及宿主控制 socket 遮蔽清单（默认 `true`）。
     pub deny_default_secret_reads: bool,
     /// 子进程环境变量脱敏策略（默认移除常见 API Key 与凭据环境变量）。
@@ -121,6 +126,8 @@ impl Default for BubblewrapConfig {
             protected_read_only_subpaths: vec![PathBuf::from(".git")],
             protected_mountpoint_pins: Vec::new(),
             denied_read_paths: Vec::new(),
+            allow_read_paths: Vec::new(),
+            allow_unix_sockets: Vec::new(),
             deny_default_secret_reads: true,
             env_policy: SandboxEnvPolicy::default(),
             resource_limits: ResourceLimits::default(),
@@ -289,6 +296,31 @@ impl BubblewrapSandbox {
             }
         }
 
+        // 规范化用户显式放行的只读路径与 Unix Socket 路径（只读工作区模式禁用 Unix Socket 放行）
+        let mut normalized_allow_reads = Vec::new();
+        for raw in std::mem::take(&mut config.allow_read_paths) {
+            if let Some(resolved) = normalize_extra_writable_path(&raw, &canon_ws)
+                && !normalized_allow_reads.contains(&resolved)
+            {
+                normalized_allow_reads.push(resolved);
+            }
+        }
+        config.allow_read_paths = normalized_allow_reads;
+
+        let mut normalized_sockets = Vec::new();
+        if config.read_only_workspace {
+            config.allow_unix_sockets.clear();
+        } else {
+            for raw in std::mem::take(&mut config.allow_unix_sockets) {
+                for sock in expand_host_socket_paths(&raw, &canon_ws) {
+                    if !normalized_sockets.contains(&sock) {
+                        normalized_sockets.push(sock);
+                    }
+                }
+            }
+        }
+        config.allow_unix_sockets = normalized_sockets;
+
         let mut denied_reads = Vec::new();
         let extra_denied = std::mem::take(&mut config.denied_read_paths);
         let mut default_denied = if config.deny_default_secret_reads {
@@ -315,6 +347,16 @@ impl BubblewrapSandbox {
             if resolved.starts_with(&canon_ws) || canon_ws.starts_with(&resolved) {
                 continue;
             }
+            if config
+                .allow_read_paths
+                .iter()
+                .any(|allowed| resolved == *allowed || resolved.starts_with(allowed))
+            {
+                continue;
+            }
+            if config.allow_unix_sockets.contains(&resolved) {
+                continue;
+            }
             if !denied_reads.contains(&resolved) {
                 denied_reads.push(resolved);
             }
@@ -331,6 +373,10 @@ impl BubblewrapSandbox {
 
 #[async_trait]
 impl ExecutionSandbox for BubblewrapSandbox {
+    fn is_os_sandboxed(&self) -> bool {
+        true
+    }
+
     fn validate_path(&self, path: &Path, access: PathAccess) -> Result<PathBuf, SandboxError> {
         if self.config.read_only_workspace && access == PathAccess::Write {
             return Err(SandboxError::ExecutionFailed {
@@ -437,6 +483,22 @@ impl BubblewrapSandbox {
         spec: &CommandSpec,
     ) -> Result<tokio::process::Command, SandboxError> {
         let safe_cwd = self.guard.validate(&spec.cwd, PathAccess::Read)?;
+        if spec.bypass_sandbox {
+            if self.config.read_only_workspace {
+                return Err(SandboxError::ExecutionFailed {
+                    message: "sandbox bypass is disabled in read-only workspace mode".to_owned(),
+                });
+            }
+            let (program, prog_args) = self
+                .config
+                .resource_limits
+                .wrap_command(&spec.program, &spec.args);
+            let mut cmd = tokio::process::Command::new(&program);
+            cmd.args(&prog_args).current_dir(safe_cwd);
+            crate::env::apply_bypass_env_clear(&mut cmd, &self.config.env_policy, &spec.env);
+            return Ok(cmd);
+        }
+
         let allow_network = self
             .config
             .allow_network_override
