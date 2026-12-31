@@ -1,6 +1,6 @@
 use super::{
-    CliError, FileConfig, PolicyRule, SessionController, StartupIssue, ThinkingConfig,
-    parse_bool_setting, parse_policy_mode, parse_thinking_spec,
+    CliError, FileConfig, PolicyRule, SandboxPolicyUpdate, SandboxPreferences, SessionController,
+    StartupIssue, ThinkingConfig, parse_bool_setting, parse_policy_mode, parse_thinking_spec,
     persist_tui_setting_show_live_thinking, resolve_live_target, select_rule, unique_rule_id,
 };
 use crate::render::CommandSink;
@@ -123,6 +123,118 @@ impl SessionController {
             target_rule.id,
             self.settings_path().display()
         ))
+    }
+
+    /// 在当前会话内实时更新 OS 沙箱细粒度策略（`/sandbox ...`），不静默削弱全局 `config.toml`。
+    #[allow(clippy::too_many_lines)]
+    pub async fn apply_sandbox_policy_update(
+        &mut self,
+        update: SandboxPolicyUpdate,
+    ) -> Result<String, CliError> {
+        let mut next = self.cfg.clone();
+        next.policy_mode = self.policy_mode;
+        let msg = match update {
+            SandboxPolicyUpdate::SetGitWrite(enabled) => {
+                if self.cfg.read_only && enabled {
+                    return Err(CliError::Config(
+                        "cannot enable .git writes under --sandbox read-only".to_owned(),
+                    ));
+                }
+                next.sandbox_prefs.allow_git_write = enabled;
+                if enabled {
+                    "enabled .git writes for this session (hooks/config remain locked; configure [sandbox_policy].allow_git_write to persist)".to_owned()
+                } else {
+                    "locked .git read-only for this session".to_owned()
+                }
+            }
+            SandboxPolicyUpdate::AllowWrite(raw_path) => {
+                if self.cfg.read_only {
+                    return Err(CliError::Config(
+                        "cannot add writable paths under --sandbox read-only".to_owned(),
+                    ));
+                }
+                let normalized = medal_sandbox::normalize_extra_writable_path(
+                    &raw_path,
+                    &self.cfg.workspace_root,
+                )
+                .ok_or_else(|| {
+                    CliError::Config(format!(
+                        "refusing unsafe writable path '{}' (must not be '/', $HOME, or an ancestor of $HOME)",
+                        raw_path.display()
+                    ))
+                })?;
+                if !next
+                    .sandbox_prefs
+                    .extra_writable_paths
+                    .contains(&normalized)
+                {
+                    next.sandbox_prefs
+                        .extra_writable_paths
+                        .push(normalized.clone());
+                }
+                format!(
+                    "allowed sandbox writes to '{}' for this session (add to [sandbox_policy].extra_writable_paths to persist)",
+                    normalized.display()
+                )
+            }
+            SandboxPolicyUpdate::AllowRead(raw_path) => {
+                let expanded =
+                    medal_sandbox::expand_allow_read_paths(&raw_path, &self.cfg.workspace_root);
+                let Some(primary) = expanded.into_iter().next() else {
+                    return Err(CliError::Config(format!(
+                        "refusing unsafe allow-read path '{}' (must not be '/', $HOME, or an ancestor of $HOME)",
+                        raw_path.display()
+                    )));
+                };
+                if !next.sandbox_prefs.allow_read_paths.contains(&primary) {
+                    next.sandbox_prefs.allow_read_paths.push(primary.clone());
+                }
+                format!(
+                    "exempted '{}' from sandbox secret read-deny for this session (add to [sandbox_policy].allow_read_paths to persist)",
+                    primary.display()
+                )
+            }
+            SandboxPolicyUpdate::AllowSocket(raw_path) => {
+                if self.cfg.read_only {
+                    return Err(CliError::Config(
+                        "cannot allow host Unix sockets under --sandbox read-only".to_owned(),
+                    ));
+                }
+                let expanded =
+                    medal_sandbox::expand_host_socket_paths(&raw_path, &self.cfg.workspace_root);
+                if expanded.is_empty() {
+                    return Err(CliError::Config(format!(
+                        "refusing unsafe Unix socket path '{}' (must not be '/', $HOME, or an ancestor of $HOME)",
+                        raw_path.display()
+                    )));
+                }
+                let display_path = expanded[0].display().to_string();
+                if !next.sandbox_prefs.allow_unix_sockets.contains(&raw_path) {
+                    next.sandbox_prefs.allow_unix_sockets.push(raw_path);
+                }
+                format!(
+                    "warning: allowed host Unix socket '{display_path}' for this session (host daemons like docker.sock can bypass sandbox boundaries; add to [sandbox_policy].allow_unix_sockets to persist)"
+                )
+            }
+            SandboxPolicyUpdate::Reset => {
+                let trusted_proj = (self.cfg.trust_project_config
+                    || self.cfg.explicit_config_path.is_some())
+                .then_some(self.project_cfg.as_ref())
+                .flatten()
+                .and_then(|p| p.sandbox_policy.as_ref());
+                let glob = self
+                    .global_cfg
+                    .as_ref()
+                    .and_then(|g| g.sandbox_policy.as_ref());
+                next.sandbox_prefs =
+                    SandboxPreferences::merge(self.cfg.read_only, trusted_proj, glob);
+                "reset session sandbox policy overrides back to config defaults".to_owned()
+            }
+        };
+
+        self.reconfigure_live(next).await?;
+        self.refresh_default_prompt_live().await;
+        Ok(msg)
     }
 
     fn merged_policy_rules_with(&self, edited: &FileConfig) -> Vec<PolicyRule> {

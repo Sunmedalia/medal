@@ -10,7 +10,7 @@ use medal_core::{
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
-use crate::env::{SandboxEnvPolicy, apply_env_policy_for_network};
+use crate::env::{SandboxEnvPolicy, apply_bypass_env_clear, apply_env_policy_for_network};
 use crate::path_guard::WorkspacePathGuard;
 use crate::process::{
     run_command, run_command_streaming, run_command_with_io, wrap_command_in_pty,
@@ -108,20 +108,35 @@ impl WindowsSandbox {
 
     fn build_command(&self, spec: &CommandSpec) -> Result<Command, SandboxError> {
         let safe_cwd = self.guard.validate(&spec.cwd, PathAccess::Read)?;
+        if spec.bypass_sandbox && self.config.read_only_workspace {
+            return Err(SandboxError::ExecutionFailed {
+                message: "sandbox bypass is disabled in read-only workspace mode".to_owned(),
+            });
+        }
         let mut cmd = Command::new(&spec.program);
         cmd.args(&spec.args).current_dir(safe_cwd);
-        apply_env_policy_for_network(
-            &mut cmd,
-            &self.config.env_policy,
-            &spec.env,
-            spec.allow_network,
-        );
+        if spec.bypass_sandbox {
+            apply_bypass_env_clear(&mut cmd, &self.config.env_policy, &spec.env);
+        } else {
+            apply_env_policy_for_network(
+                &mut cmd,
+                &self.config.env_policy,
+                &spec.env,
+                spec.allow_network,
+            );
+        }
         Ok(cmd)
     }
 }
 
 #[async_trait]
 impl ExecutionSandbox for WindowsSandbox {
+    /// 当前 Windows 适配器仅提供路径防逃逸护栏与环境变量脱敏，尚未接入 AppContainer/Job Object 进程隔离，
+    /// 因此返回 `false`，避免普通 Windows 权限错误被误判为 OS 沙箱拦截。
+    fn is_os_sandboxed(&self) -> bool {
+        false
+    }
+
     fn validate_path(&self, path: &Path, access: PathAccess) -> Result<PathBuf, SandboxError> {
         if self.config.read_only_workspace && access == PathAccess::Write {
             return Err(SandboxError::ExecutionFailed {
@@ -210,6 +225,7 @@ mod tests {
         let ws = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(ws.path().join(".git")).unwrap();
         let sb = WindowsSandbox::new(ws.path(), WindowsSandboxConfig::default()).unwrap();
+        assert!(!sb.is_os_sandboxed());
         assert!(
             sb.validate_path(Path::new(".git/config"), PathAccess::Read)
                 .is_ok()

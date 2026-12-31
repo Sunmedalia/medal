@@ -22,10 +22,12 @@
 
   优先选用系统 `/usr/bin/bwrap` 以兼容默认开启 `apparmor_restrict_unprivileged_userns=1` 的 Ubuntu 24.04+。若缺少可用沙箱后端，会话将拒绝启动；仅当你完全信任工作区且明确接受不受 OS 约束时，才应显式传入 `--no-sandbox` 或 `--sandbox danger-full-access`。
 
-### 凭据隔离与只读保护
+### 凭据隔离、单次命令提权与细粒度策略
 
 - **按官方端点严格隔离**：各厂商 API Key 只会自动发送至对应官方端点；自建网关需在受信任配置中显式指定 `api_key_env`，且指定后不会回退到其他密钥（`MEDAL_API_KEY` 仅作未指定时的通用备用密钥，请仅用于可信端点）。
-- **只读沙箱锁定**：指定 `--sandbox read-only` 后即使同时传入 `--full-auto` 也会严格锁定为只读，会话中无法通过 `/mode`、`/plan off` 或 `!` 本地命令解除。
+- **只读沙箱锁定**：指定 `--sandbox read-only` 后即使同时传入 `--full-auto` 也会严格锁定为只读，会话中无法通过 `/mode`、`/plan off`、`/sandbox`、单次命令提权或 `!` 本地命令解除。
+- **单次命令受控提权（`bypass_sandbox`）**：`docker pull`、`kubectl`、`git push`、`brew install` 等需要访问宿主机 Unix Socket 守护进程、Keychain/SSH 凭据或工作区外目录的命令，可由模型在 `shell_exec` / `shell_bg_start` 中附带 `bypass_sandbox = true` 与 `justification` 发起单次提权请求。该请求在开启 OS 沙箱时**始终弹出 `[OUTSIDE SANDBOX]` 高风险人工确认**（不可通过会话级授权或 `--full-auto` 跳过），且脱沙箱执行期间仍保留核心 LLM API Key 脱敏与进程组超时回收。
+- **会话内 `/sandbox` 与 `[sandbox_policy]` 细粒度配置**：在交互会话中可通过 `/sandbox [status | git-write <on|off> | allow-write <path> | allow-read <path> | allow-socket <path> | reset]` 实时调整当前会话的沙箱边界（不改写全局配置）；如需持久化，可在 `~/.medal/config.toml` 或已信任 `.medal.toml` 的 `[sandbox_policy]` 节配置 `allow_git_write`、`extra_writable_paths`、`allow_read_paths`、`allow_unix_sockets`、`allowed_domains` 等字段。
 
 ---
 

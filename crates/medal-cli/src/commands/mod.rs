@@ -74,6 +74,8 @@ pub enum ArgCompleterKind {
     PlanArg,
     /// 补全权限管理子动作（`list` / `reset`）。
     PermissionsAction,
+    /// 补全 `/sandbox` 子动作（`status` / `git-write` / `allow-write` / `allow-read` / `allow-socket` / `reset`）。
+    SandboxAction,
     /// 补全记忆管理子动作（`list` / `reload`）。
     MemoryAction,
     /// 补全 Skill 管理子动作（`list` / `show` / `reload`）。
@@ -115,6 +117,21 @@ pub struct CommandMeta {
     pub usage: String,
     /// 参数动态补全策略。
     pub completer: ArgCompleterKind,
+}
+
+/// `/sandbox` 命令发起的会话级 OS 沙箱策略热更新请求。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SandboxPolicyUpdate {
+    /// 开关当前会话的 `.git` 写权限（仍硬保护 `.git/hooks` 与 `.git/config`）。
+    SetGitWrite(bool),
+    /// 为当前会话追加一条额外可写宿主机目录。
+    AllowWrite(std::path::PathBuf),
+    /// 为当前会话从敏感凭据拒读清单中豁免一条只读路径。
+    AllowRead(std::path::PathBuf),
+    /// 为当前会话显式放行一条宿主机 Unix Domain Socket（如 `/var/run/docker.sock`）。
+    AllowSocket(std::path::PathBuf),
+    /// 将当前会话的沙箱策略覆盖重置回磁盘配置基线。
+    Reset,
 }
 
 /// 命令执行后通知前端调度器采取的下一步动作。
@@ -185,6 +202,8 @@ pub enum CommandAction {
     AddPermissionRule(PolicyRule),
     /// 按 1-based 序号或规则 ID 移除一条用户权限规则、持久化并热更新策略引擎（`/permissions remove`）。
     RemovePermissionRule(String),
+    /// 热更新当前会话的 OS 沙箱细粒度策略（`/sandbox ...`）。
+    UpdateSandboxPolicy(SandboxPolicyUpdate),
     /// 退出交互会话。
     Exit,
 }

@@ -18,7 +18,7 @@ pub use catalog::builtin_command_metas;
 pub use diagnostics::{collect_doctor_report, collect_doctor_report_async};
 pub(crate) use diagnostics::{current_git_branch, current_git_branch_async};
 pub use export::render_export_content;
-pub use settings::format_config_report;
+pub use settings::{format_config_report, format_sandbox_report};
 pub use workspace::{format_skill_detail, format_skills_list, prepare_review_prompt};
 
 /// 分派执行内建斜杠命令。
@@ -77,6 +77,7 @@ pub async fn execute_builtin<S: CommandSink>(
         }
         "plan" => settings::handle_plan_cmd(trimmed_opt.as_deref(), ctx).await,
         "permissions" => settings::handle_permissions_cmd(trimmed_opt.as_deref(), ctx).await,
+        "sandbox" => settings::handle_sandbox_cmd(trimmed_opt.as_deref(), ctx),
         "compact" => {
             sessions::handle_compact_cmd(trimmed_opt, ctx).await?;
             Ok(CommandAction::Continue)

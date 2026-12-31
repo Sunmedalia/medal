@@ -33,8 +33,10 @@ pub use bwrap::{
     find_bwrap_binary, managed_bwrap_path, probe_bwrap_health, resolve_bwrap_binary,
 };
 pub use env::{
-    DEFAULT_SCRUBBED_ENV_VARS, SandboxEnvPolicy, default_denied_read_paths,
-    default_dev_cache_paths, normalize_extra_writable_path, protected_git_subpaths,
+    DEFAULT_LLM_API_KEY_ENV_VARS, DEFAULT_SCRUBBED_ENV_VARS, SandboxEnvPolicy,
+    apply_bypass_env_clear, default_denied_read_paths, default_dev_cache_paths,
+    expand_allow_read_paths, expand_host_socket_paths, normalize_extra_writable_path,
+    protected_git_subpaths,
 };
 pub use landlock::{
     DEFAULT_BLOCKED_SECCOMP_SYSCALLS, LANDLOCK_HELPER_ENV, LandlockConfig, LandlockProbe,
@@ -50,7 +52,7 @@ pub use proxy::{
 pub use seatbelt::{
     SEATBELT_BINARY_PATH, SeatbeltConfig, SeatbeltHealth, SeatbeltSandbox, build_seatbelt_profile,
     build_seatbelt_profile_full, build_seatbelt_profile_with_options, probe_seatbelt_health,
-    try_build_seatbelt_profile,
+    try_build_seatbelt_profile, try_build_seatbelt_profile_with_overrides,
 };
 pub use windows::{
     WindowsSandbox, WindowsSandboxConfig, WindowsShellKind, build_windows_shell_invocation,
@@ -64,6 +66,10 @@ pub struct SandboxOptions {
     pub read_only_roots: Vec<PathBuf>,
     /// 除工作区与受控临时目录外额外允许写入的目录（在 `read_only_workspace == true` 时被忽略）。
     pub extra_writable_paths: Vec<PathBuf>,
+    /// 从默认敏感拒读清单中显式豁免允许只读访问的路径（如 `~/.kube`、`~/.docker/config.json`）。
+    pub allow_read_paths: Vec<PathBuf>,
+    /// 显式允许出站连接的宿主机 Unix Domain Socket 路径（如 `/var/run/docker.sock`；只读工作区模式下忽略）。
+    pub allow_unix_sockets: Vec<PathBuf>,
     /// 是否允许写入 `.git` 目录（默认 `false`；即便为 `true` 仍硬保护 `.git/hooks`、`.git/config` 与 worktree `.git` 文件）。
     pub allow_git_write: bool,
     /// 在阻断外网（`allow_network == false`）时是否允许访问本地回环地址（默认 `false`；
@@ -151,6 +157,12 @@ fn build_fallback_sandbox(
                 read_only_workspace: options.read_only_workspace,
                 extra_read_only_paths: options.read_only_roots,
                 protected_read_only_subpaths: protected_subpaths,
+                allow_read_paths: options.allow_read_paths,
+                allow_unix_sockets: if options.read_only_workspace {
+                    Vec::new()
+                } else {
+                    options.allow_unix_sockets
+                },
                 helper_binary: probe.helper_binary,
                 env_policy: options.env_policy,
                 resource_limits: options.resource_limits,
@@ -240,6 +252,12 @@ fn build_platform_sandbox(
                 } else {
                     Vec::new()
                 },
+                allow_read_paths: options.allow_read_paths,
+                allow_unix_sockets: if options.read_only_workspace {
+                    Vec::new()
+                } else {
+                    options.allow_unix_sockets
+                },
                 // 配置了域名白名单代理时必须放行本地 Loopback，以便沙箱子进程仅经本机代理受控访问白名单域名
                 allow_loopback: options.allow_loopback || !allowed_domains.is_empty(),
                 env_policy: options.env_policy,
@@ -265,6 +283,12 @@ fn build_platform_sandbox(
                     vec![PathBuf::from(".git")]
                 } else {
                     Vec::new()
+                },
+                allow_read_paths: options.allow_read_paths,
+                allow_unix_sockets: if options.read_only_workspace {
+                    Vec::new()
+                } else {
+                    options.allow_unix_sockets
                 },
                 env_policy: options.env_policy,
                 resource_limits: options.resource_limits,

@@ -521,6 +521,33 @@ fn static_arg_candidates(completer: SlashCompleterKind, needle: &str) -> Vec<Com
             ],
             needle,
         ),
+        SlashCompleterKind::SandboxAction => filter_choices_with_cont(
+            &[
+                ("status", "Inspect active OS sandbox boundaries", false),
+                ("git-write", "Toggle .git write access (on|off)", true),
+                (
+                    "allow-write",
+                    "Allow writes to an extra host directory",
+                    true,
+                ),
+                (
+                    "allow-read",
+                    "Exempt a host path from secret read-deny",
+                    true,
+                ),
+                (
+                    "allow-socket",
+                    "Allow connecting to a host Unix socket",
+                    true,
+                ),
+                (
+                    "reset",
+                    "Reset runtime sandbox overrides to defaults",
+                    false,
+                ),
+            ],
+            needle,
+        ),
         SlashCompleterKind::MemoryAction => filter_static_choices(
             &[
                 ("list", "List discovered instruction files"),

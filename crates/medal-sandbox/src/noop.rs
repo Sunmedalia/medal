@@ -10,7 +10,7 @@ use medal_core::{
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
-use crate::env::{SandboxEnvPolicy, apply_env_policy_for_network};
+use crate::env::{SandboxEnvPolicy, apply_bypass_env_clear, apply_env_policy_for_network};
 use crate::path_guard::WorkspacePathGuard;
 use crate::process::{
     ResourceLimits, run_command, run_command_streaming, run_command_with_io, wrap_command_in_pty,
@@ -72,10 +72,19 @@ impl NoopSandbox {
 
     fn build_command(&self, spec: &CommandSpec) -> Result<Command, SandboxError> {
         let safe_cwd = self.guard.validate(&spec.cwd, PathAccess::Read)?;
+        if spec.bypass_sandbox && self.read_only_workspace {
+            return Err(SandboxError::ExecutionFailed {
+                message: "sandbox bypass is disabled in read-only workspace mode".to_owned(),
+            });
+        }
         let (program, args) = self.resource_limits.wrap_command(&spec.program, &spec.args);
         let mut cmd = Command::new(&program);
         cmd.args(&args).current_dir(safe_cwd);
-        apply_env_policy_for_network(&mut cmd, &self.env_policy, &spec.env, spec.allow_network);
+        if spec.bypass_sandbox {
+            apply_bypass_env_clear(&mut cmd, &self.env_policy, &spec.env);
+        } else {
+            apply_env_policy_for_network(&mut cmd, &self.env_policy, &spec.env, spec.allow_network);
+        }
         Ok(cmd)
     }
 }
@@ -167,6 +176,7 @@ mod tests {
                     env: BTreeMap::new(),
                     timeout: Duration::from_secs(5),
                     allow_network: false,
+                    bypass_sandbox: false,
                 },
                 CancellationToken::new(),
             )
@@ -187,6 +197,7 @@ mod tests {
                     env: BTreeMap::new(),
                     timeout: Duration::from_millis(80),
                     allow_network: false,
+                    bypass_sandbox: false,
                 },
                 CancellationToken::new(),
             )
@@ -211,6 +222,7 @@ mod tests {
                     env: BTreeMap::new(),
                     timeout: Duration::from_secs(5),
                     allow_network: false,
+                    bypass_sandbox: false,
                 },
                 cancel,
             )

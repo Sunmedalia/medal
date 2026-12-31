@@ -71,7 +71,7 @@ pub fn build_seatbelt_profile_full(
 /// - 遇任何非 UTF-8 路径立即返回 `Err(SandboxError::PathResolutionFailed)`（fail-closed）；
 /// - 显式支持 `read_only_workspace` 在 OS 层彻底禁止工作区写入；
 /// - 对所有只读/拒读/禁止 unlink 保护路径自动生成 APFS 大小写不敏感正则规则。
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub fn try_build_seatbelt_profile(
     workspace_root: &Path,
     extra_writable: &[PathBuf],
@@ -82,11 +82,42 @@ pub fn try_build_seatbelt_profile(
     allow_loopback: bool,
     read_only_workspace: bool,
 ) -> Result<String, SandboxError> {
+    try_build_seatbelt_profile_with_overrides(
+        workspace_root,
+        extra_writable,
+        protected_read_only,
+        protected_no_unlink,
+        denied_read_paths,
+        &[],
+        &[],
+        allow_network,
+        allow_loopback,
+        read_only_workspace,
+    )
+}
+
+/// 同 [`try_build_seatbelt_profile`]，额外支持 `allow_read_paths`（从默认敏感拒读中精细豁免）与
+/// `allow_unix_sockets`（显式放行指定宿主机 Unix Domain Socket 出站连接，如 `docker.sock` 或 `PostgreSQL` socket）。
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn try_build_seatbelt_profile_with_overrides(
+    workspace_root: &Path,
+    extra_writable: &[PathBuf],
+    protected_read_only: &[PathBuf],
+    protected_no_unlink: &[PathBuf],
+    denied_read_paths: &[PathBuf],
+    allow_read_paths: &[PathBuf],
+    allow_unix_sockets: &[PathBuf],
+    allow_network: bool,
+    allow_loopback: bool,
+    read_only_workspace: bool,
+) -> Result<String, SandboxError> {
     let ws_str = ensure_utf8_path(workspace_root)?;
     let extra_strs = ensure_utf8_paths(extra_writable)?;
     let protected_strs = ensure_utf8_paths(protected_read_only)?;
     let no_unlink_strs = ensure_utf8_paths(protected_no_unlink)?;
     let denied_read_strs = ensure_utf8_paths(denied_read_paths)?;
+    let allow_read_strs = ensure_utf8_paths(allow_read_paths)?;
+    let allow_socket_strs = ensure_utf8_paths(allow_unix_sockets)?;
 
     let mut profile = String::from(
         "(version 1)\n\
@@ -177,6 +208,17 @@ pub fn try_build_seatbelt_profile(
         profile.push_str(")\n");
     }
 
+    if !allow_read_strs.is_empty() {
+        // 后置 allow 覆盖前序 deny，实现从默认拒读目录中精细放行子路径（如 `~/.docker/config.json` 或 `~/.kube`）。
+        profile.push_str("(allow file-read*\n");
+        for path_str in &allow_read_strs {
+            let _ = writeln!(profile, "    (subpath \"{}\")", escape_sbpl(path_str));
+            let re = case_insensitive_subpath_regex(path_str);
+            let _ = writeln!(profile, "    (regex #\"{}\")", escape_sbpl(&re));
+        }
+        profile.push_str(")\n");
+    }
+
     if allow_network {
         // 仅放行 IP 网络与系统 DNS 解析套接字，严禁使用宽泛 `(allow network*)` 防止连接宿主机
         // SSH_AUTH_SOCK 等 Unix Domain Socket 逃逸。
@@ -208,6 +250,15 @@ pub fn try_build_seatbelt_profile(
             profile.push_str("(allow network-inbound (local ip \"localhost:*\"))\n");
             profile.push_str("(allow network-outbound (remote ip \"localhost:*\"))\n");
         }
+    }
+
+    if !allow_socket_strs.is_empty() && !read_only_workspace {
+        // 仅放行用户显式配置的宿主机 Unix Domain Socket（置于 network deny 之后使其按需生效）。
+        profile.push_str("(allow network-outbound\n");
+        for sock_str in &allow_socket_strs {
+            let _ = writeln!(profile, "    (literal \"{}\")", escape_sbpl(sock_str));
+        }
+        profile.push_str(")\n");
     }
 
     Ok(profile)

@@ -658,10 +658,18 @@ impl<W: Write> TerminalRenderer<W> {
                 let safe_name = sanitize_terminal_text(tool_name);
                 let safe_reason = sanitize_terminal_text(reason);
                 let args = sanitize_terminal_text(&compact_json_preview(input, 140));
+                let bypass = input
+                    .get("bypass_sandbox")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let badge = if bypass {
+                    self.theme.red("[approval · OUTSIDE SANDBOX]")
+                } else {
+                    self.theme.yellow("[approval]")
+                };
                 writeln!(
                     self.out,
-                    "{} {} — {}",
-                    self.theme.yellow("[approval]"),
+                    "{badge} {} — {}",
                     self.theme.bold(&safe_name),
                     safe_reason
                 )?;

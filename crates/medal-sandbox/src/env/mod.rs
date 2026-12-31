@@ -15,8 +15,32 @@ pub(crate) use paths::{
 };
 pub use paths::{
     default_denied_read_paths, default_denied_read_paths_for_home, default_dev_cache_paths,
-    normalize_extra_writable_path, protected_git_subpaths,
+    expand_allow_read_paths, expand_host_socket_paths, normalize_extra_writable_path,
+    protected_git_subpaths,
 };
+
+/// 仅涵盖 LLM 提供商与 `medal` 自身密钥的环境变量子集（即便用户审批绕过 OS 沙箱也持续脱敏，防第三方脚本窃取模型密钥）。
+pub const DEFAULT_LLM_API_KEY_ENV_VARS: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "OPENAI_API_KEY",
+    "OPENAI_ADMIN_KEY",
+    "DEEPSEEK_API_KEY",
+    "OPENROUTER_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_API_TOKEN",
+    "XAI_API_KEY",
+    "GROQ_API_KEY",
+    "MISTRAL_API_KEY",
+    "COHERE_API_KEY",
+    "PERPLEXITY_API_KEY",
+    "TOGETHER_API_KEY",
+    "FIREWORKS_API_KEY",
+    "CEREBRAS_API_KEY",
+    "AZURE_OPENAI_API_KEY",
+    "MEDAL_API_KEY",
+];
 
 /// 默认在沙箱子进程中清洗的常见密钥/凭据/代理套接字环境变量名。
 pub const DEFAULT_SCRUBBED_ENV_VARS: &[&str] = &[
@@ -287,6 +311,67 @@ pub(crate) fn apply_scrubbed_env_clear_for_network(
         build_scrubbed_env_from_iter(std::env::vars_os(), policy, explicit_env, allow_network);
     cmd.env_clear();
     cmd.envs(scrubbed);
+}
+
+/// 面向人工审批放行的单次脱沙箱命令（`bypass_sandbox == true`）：
+/// 保留宿主机工作凭据与代理（如 `SSH_AUTH_SOCK`/`DOCKER_PASSWORD`/`GH_TOKEN`/`HTTP_PROXY`），
+/// 但继续脱敏核心 LLM 提供商 API Key 及会话 `extra_scrub`（如当前活跃 `api_key_env`），防止模型密钥外泄。
+pub fn apply_bypass_env_clear(
+    cmd: &mut tokio::process::Command,
+    policy: &SandboxEnvPolicy,
+    explicit_env: &BTreeMap<String, String>,
+) {
+    let scrubbed = build_bypass_env_from_iter(std::env::vars_os(), policy, explicit_env);
+    cmd.env_clear();
+    cmd.envs(scrubbed);
+}
+
+pub(crate) fn should_scrub_env_var_on_bypass(
+    key: &str,
+    policy: &SandboxEnvPolicy,
+    explicit_env: &BTreeMap<String, String>,
+) -> bool {
+    if explicit_env.contains_key(key) {
+        return false;
+    }
+    if policy.pass_through.iter().any(|allowed| allowed == key) {
+        return false;
+    }
+    if policy
+        .extra_scrub
+        .iter()
+        .any(|extra| extra == key || extra.eq_ignore_ascii_case(key))
+    {
+        return true;
+    }
+    if !policy.scrub_secrets {
+        return false;
+    }
+    let upper = key.to_ascii_uppercase();
+    DEFAULT_LLM_API_KEY_ENV_VARS.contains(&upper.as_str())
+}
+
+pub(crate) fn build_bypass_env_from_iter(
+    inherited: impl IntoIterator<Item = (OsString, OsString)>,
+    policy: &SandboxEnvPolicy,
+    explicit_env: &BTreeMap<String, String>,
+) -> Vec<(OsString, OsString)> {
+    let mut out = Vec::new();
+    for (k, v) in inherited {
+        if let Some(key_str) = k.to_str() {
+            if explicit_env.contains_key(key_str) {
+                continue;
+            }
+            if should_scrub_env_var_on_bypass(key_str, policy, explicit_env) {
+                continue;
+            }
+        }
+        out.push((k, v));
+    }
+    for (k, v) in explicit_env {
+        out.push((OsString::from(k), OsString::from(v)));
+    }
+    out
 }
 
 /// 将 [`SandboxEnvPolicy`] 应用到即将启动的子进程 [`tokio::process::Command`]，

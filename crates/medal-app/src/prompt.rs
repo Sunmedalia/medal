@@ -39,12 +39,24 @@ pub struct WorkspaceEnvironment {
     pub git_branch: Option<String>,
     /// 沙箱启用状态描述。
     pub sandbox_label: &'static str,
+    /// 可选沙箱策略边界摘要（如默认断网、`.git` 只读、宿主 socket 阻断及提权说明）。
+    pub sandbox_policy_summary: Option<String>,
 }
 
 /// 采集工作区环境上下文（纯文件系统读取、零外部子进程调用，确保快速且不阻塞启动）。
 pub fn collect_workspace_environment(
     workspace_root: &Path,
     sandbox_enabled: bool,
+    shell: &'static str,
+) -> WorkspaceEnvironment {
+    collect_workspace_environment_with_sandbox(workspace_root, sandbox_enabled, None, shell)
+}
+
+/// 同 [`collect_workspace_environment`]，附加生效沙箱边界摘要供模型感知。
+pub fn collect_workspace_environment_with_sandbox(
+    workspace_root: &Path,
+    sandbox_enabled: bool,
+    sandbox_policy_summary: Option<String>,
     shell: &'static str,
 ) -> WorkspaceEnvironment {
     let canonical_ws =
@@ -67,6 +79,7 @@ pub fn collect_workspace_environment(
         shell,
         date: current_utc_date(),
         sandbox_label,
+        sandbox_policy_summary: sandbox_enabled.then_some(sandbox_policy_summary).flatten(),
     }
 }
 
@@ -85,7 +98,14 @@ pub fn format_workspace_context(env: &WorkspaceEnvironment) -> String {
             let _ = writeln!(out, "git_branch: none");
         }
     }
-    let _ = writeln!(out, "sandbox: {}", env.sandbox_label);
+    match &env.sandbox_policy_summary {
+        Some(summary) if !summary.is_empty() => {
+            let _ = writeln!(out, "sandbox: {} ({summary})", env.sandbox_label);
+        }
+        _ => {
+            let _ = writeln!(out, "sandbox: {}", env.sandbox_label);
+        }
+    }
     out.push_str("</workspace_context>");
     out
 }
@@ -96,7 +116,22 @@ pub fn compose_default_base_prompt(
     sandbox_enabled: bool,
     shell: &'static str,
 ) -> String {
-    let env = collect_workspace_environment(workspace_root, sandbox_enabled, shell);
+    compose_default_base_prompt_with_sandbox(workspace_root, sandbox_enabled, None, shell)
+}
+
+/// 同 [`compose_default_base_prompt`]，附带生效沙箱边界摘要。
+pub fn compose_default_base_prompt_with_sandbox(
+    workspace_root: &Path,
+    sandbox_enabled: bool,
+    sandbox_policy_summary: Option<String>,
+    shell: &'static str,
+) -> String {
+    let env = collect_workspace_environment_with_sandbox(
+        workspace_root,
+        sandbox_enabled,
+        sandbox_policy_summary,
+        shell,
+    );
     format!(
         "{DEFAULT_SYSTEM_PROMPT}\n\n{}",
         format_workspace_context(&env)

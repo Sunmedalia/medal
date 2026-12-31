@@ -136,10 +136,24 @@ async fn drive_turn_generic<O: TurnEventOutput>(
                 output.handle_event(&evt)?;
                 match evt {
                     AgentEvent::ApprovalRequested {
-                        call_id, options, ..
+                        call_id,
+                        input,
+                        options,
+                        ..
                     } => {
+                        let bypass_sandbox = input
+                            .get("bypass_sandbox")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false);
                         let effective_read_only = read_only || !options.allow_auto_edit;
-                        match resolve_approval(approval, &options, effective_read_only).await {
+                        match resolve_approval(
+                            approval,
+                            &options,
+                            effective_read_only,
+                            bypass_sandbox,
+                        )
+                        .await
+                        {
                             InteractiveChoice::Decision(decision) => {
                                 handle.approve_tool(call_id, decision).await?;
                             }
@@ -558,8 +572,17 @@ async fn resolve_approval(
     handler: ApprovalHandler,
     options: &ApprovalOptions,
     read_only: bool,
+    bypass_sandbox: bool,
 ) -> InteractiveChoice {
     match handler {
+        ApprovalHandler::AutoApprove if bypass_sandbox => {
+            InteractiveChoice::Decision(ApprovalDecision::Deny {
+                reason: Some(
+                    "sandbox bypass requires interactive confirmation or --dangerously-skip-permissions"
+                        .to_owned(),
+                ),
+            })
+        }
         ApprovalHandler::AutoApprove => InteractiveChoice::Decision(ApprovalDecision::ApproveOnce),
         ApprovalHandler::DenyAll => InteractiveChoice::Decision(ApprovalDecision::Deny {
             reason: Some("denied by non-interactive policy".to_owned()),
@@ -865,5 +888,25 @@ mod tests {
             parse_approval_reply("edit\n", None, true),
             ParsedApprovalReply::RetryAutoEditBlocked
         );
+    }
+
+    #[tokio::test]
+    async fn auto_approve_denies_bypass_sandbox_requests() {
+        let opts = ApprovalOptions::default();
+        assert_eq!(
+            resolve_approval(ApprovalHandler::AutoApprove, &opts, false, false).await,
+            InteractiveChoice::Decision(ApprovalDecision::ApproveOnce)
+        );
+        match resolve_approval(ApprovalHandler::AutoApprove, &opts, false, true).await {
+            InteractiveChoice::Decision(ApprovalDecision::Deny { reason }) => {
+                assert!(
+                    reason
+                        .as_deref()
+                        .is_some_and(|r| r.contains("sandbox bypass")),
+                    "unexpected deny reason: {reason:?}"
+                );
+            }
+            other => panic!("expected AutoApprove to deny bypass_sandbox, got {other:?}"),
+        }
     }
 }

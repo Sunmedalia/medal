@@ -52,6 +52,8 @@ const KNOWN_SANDBOX_POLICY_KEYS: &[&str] = &[
     "include_dev_caches",
     "scrub_secrets",
     "extra_writable_paths",
+    "allow_read_paths",
+    "allow_unix_sockets",
     "pass_env",
     "extra_scrub_env",
     "allowed_domains",

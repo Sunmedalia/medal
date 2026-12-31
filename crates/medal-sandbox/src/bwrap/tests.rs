@@ -31,6 +31,7 @@ fn builds_bwrap_args_with_strict_mount_layering_and_hardening_flags() {
         env,
         timeout: Duration::from_secs(30),
         allow_network: false,
+        bypass_sandbox: false,
     };
     let cfg = BubblewrapConfig::default();
 
@@ -106,6 +107,7 @@ fn read_only_workspace_mounts_workspace_ro_and_blocks_host_writes() {
         env: BTreeMap::new(),
         timeout: Duration::from_secs(5),
         allow_network: false,
+        bypass_sandbox: false,
     };
     let args: Vec<String> = build_bwrap_args(
         sb.guard.canonical_root(),
@@ -184,6 +186,7 @@ fn git_worktree_file_and_mountpoint_pin_are_protected_in_bwrap_config() {
         env: BTreeMap::new(),
         timeout: Duration::from_secs(5),
         allow_network: false,
+        bypass_sandbox: false,
     };
     let wt_prepared = sb.prepare_bwrap_mounts().unwrap();
     let wt_args: Vec<String> = build_bwrap_args(
@@ -246,6 +249,7 @@ fn git_worktree_file_and_mountpoint_pin_are_protected_in_bwrap_config() {
         env: BTreeMap::new(),
         timeout: Duration::from_secs(5),
         allow_network: false,
+        bypass_sandbox: false,
     };
     let args: Vec<String> = build_bwrap_args(
         normal_sb.guard.canonical_root(),
@@ -348,6 +352,7 @@ fn bwrap_pins_nested_writable_parent_directories_and_detects_old_bwrap_without_s
         env: BTreeMap::new(),
         timeout: Duration::from_secs(5),
         allow_network: false,
+        bypass_sandbox: false,
     };
     let cfg = BubblewrapConfig::default();
     let args: Vec<String> = build_bwrap_args(ws, ws, &[], &protected, &cfg, &spec, false)
@@ -472,6 +477,7 @@ fn extra_read_only_paths_are_mounted_ro_after_isolated_tmp() {
         env: BTreeMap::new(),
         timeout: Duration::from_secs(5),
         allow_network: false,
+        bypass_sandbox: false,
     };
     let args: Vec<String> = build_bwrap_args(
         sb.guard.canonical_root(),
@@ -782,6 +788,7 @@ fn bwrap_hardening_masks_secret_dirs_with_size_cap_and_omits_setenv() {
         env,
         timeout: Duration::from_secs(5),
         allow_network: false,
+        bypass_sandbox: false,
     };
     let cfg = BubblewrapConfig::default();
 
@@ -847,6 +854,7 @@ async fn bubblewrap_exec_returns_unsupported_off_linux() {
                 env: BTreeMap::new(),
                 timeout: Duration::from_secs(5),
                 allow_network: false,
+                bypass_sandbox: false,
             },
             CancellationToken::new(),
         )
@@ -938,6 +946,7 @@ async fn live_bwrap_blocks_outside_writes_and_protects_git() {
                 env: BTreeMap::new(),
                 timeout: Duration::from_secs(5),
                 allow_network: false,
+                bypass_sandbox: false,
             },
             CancellationToken::new(),
         )
@@ -947,4 +956,167 @@ async fn live_bwrap_blocks_outside_writes_and_protects_git() {
     assert!(!outside.path().join("blocked.txt").exists());
     assert!(!ws.path().join(".git/hook").exists());
     assert_ne!(out.exit_code, Some(0));
+}
+
+#[test]
+fn bwrap_supports_allow_read_paths_and_allow_unix_sockets_and_ignores_sockets_in_read_only() {
+    let ws = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    let secret_dir = outside.path().join("secrets");
+    let allowed_file = secret_dir.join("config.json");
+    let sock_path = outside.path().join("docker.sock");
+    std::fs::create_dir_all(&secret_dir).unwrap();
+    std::fs::write(&allowed_file, b"{}").unwrap();
+    std::fs::write(&sock_path, b"").unwrap();
+
+    let sb = BubblewrapSandbox::new(
+        ws.path(),
+        BubblewrapConfig {
+            denied_read_paths: vec![secret_dir.clone(), sock_path.clone()],
+            allow_read_paths: vec![allowed_file.clone()],
+            allow_unix_sockets: vec![sock_path.clone()],
+            deny_default_secret_reads: false,
+            ..BubblewrapConfig::default()
+        },
+    )
+    .unwrap();
+    assert!(sb.is_os_sandboxed());
+    let canon_secret = std::fs::canonicalize(&secret_dir).unwrap();
+    let canon_allowed = std::fs::canonicalize(&allowed_file).unwrap();
+    let canon_sock = std::fs::canonicalize(&sock_path).unwrap();
+
+    // sock_path 被 allow_unix_sockets 放行后，不再保留在 denied_read_paths 中
+    assert!(!sb.config.denied_read_paths.contains(&canon_sock));
+    assert!(sb.config.denied_read_paths.contains(&canon_secret));
+
+    let spec = CommandSpec {
+        program: "/bin/sh".to_owned(),
+        args: vec!["-c".to_owned(), "true".to_owned()],
+        cwd: sb.guard.canonical_root().to_path_buf(),
+        env: BTreeMap::new(),
+        timeout: Duration::from_secs(5),
+        allow_network: false,
+        bypass_sandbox: false,
+    };
+    let args: Vec<String> = build_bwrap_args_with_hardening(
+        sb.guard.canonical_root(),
+        sb.guard.canonical_root(),
+        &[],
+        &[],
+        std::slice::from_ref(&canon_secret),
+        &[],
+        &[],
+        &sb.config,
+        &spec,
+        false,
+    )
+    .into_iter()
+    .map(|a| a.to_string_lossy().into_owned())
+    .collect();
+
+    let tmpfs_pos = args
+        .windows(2)
+        .position(|w| w[0] == "--tmpfs" && w[1] == canon_secret.display().to_string())
+        .expect("secret dir should be tmpfs masked");
+    let ro_rebind_pos = args
+        .windows(3)
+        .position(|w| {
+            w[0] == "--ro-bind"
+                && w[1] == canon_allowed.display().to_string()
+                && w[2] == canon_allowed.display().to_string()
+        })
+        .expect("allowed file inside masked dir should be re-mounted read-only");
+    let sock_bind_pos = args
+        .windows(3)
+        .position(|w| {
+            w[0] == "--ro-bind"
+                && w[1] == canon_sock.display().to_string()
+                && w[2] == canon_sock.display().to_string()
+        })
+        .expect("allowed unix socket should be read-only bind-mounted");
+    assert!(ro_rebind_pos > tmpfs_pos);
+    assert!(sock_bind_pos > tmpfs_pos);
+    assert!(
+        !args.windows(3).any(|w| {
+            w[0] == "--bind"
+                && w[1] == canon_sock.display().to_string()
+                && w[2] == canon_sock.display().to_string()
+        }),
+        "allow_unix_sockets must never use writable --bind"
+    );
+
+    // read_only_workspace 忽略 allow_unix_sockets
+    let ro_sb = BubblewrapSandbox::new(
+        ws.path(),
+        BubblewrapConfig {
+            read_only_workspace: true,
+            allow_unix_sockets: vec![sock_path],
+            deny_default_secret_reads: false,
+            ..BubblewrapConfig::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(ro_sb.config.allow_unix_sockets, Vec::<PathBuf>::new());
+}
+
+#[test]
+fn bwrap_prepare_mounts_filters_non_sockets_and_workspace_paths() {
+    let ws = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    let regular_file = outside.path().join("fake.sock");
+    let non_socket_dir = outside.path().join("not-a-socket-dir");
+    std::fs::create_dir_all(ws.path().join(".git/hooks")).unwrap();
+    std::fs::write(&regular_file, b"").unwrap();
+    std::fs::create_dir_all(&non_socket_dir).unwrap();
+
+    let hardened_sb = BubblewrapSandbox::new(
+        ws.path(),
+        BubblewrapConfig {
+            allow_unix_sockets: vec![regular_file, non_socket_dir, PathBuf::from(".git/hooks")],
+            deny_default_secret_reads: false,
+            ..BubblewrapConfig::default()
+        },
+    )
+    .unwrap();
+    // 工作区内路径在构造期即被剔除，绝不覆盖 `.git/hooks` 只读保护
+    assert!(
+        !hardened_sb
+            .config
+            .allow_unix_sockets
+            .iter()
+            .any(|p| p.ends_with(".git/hooks"))
+    );
+    let prepared = hardened_sb.prepare_bwrap_mounts().unwrap();
+    assert!(
+        prepared.effective_cfg.allow_unix_sockets.is_empty(),
+        "regular files and directories must be filtered out of allow_unix_sockets: {:?}",
+        prepared.effective_cfg.allow_unix_sockets
+    );
+
+    // 真实 Unix Domain Socket 在 prepare_bwrap_mounts 中被保留
+    #[cfg(unix)]
+    {
+        let real_sock = outside.path().join("real.sock");
+        if let Ok(_listener) = std::os::unix::net::UnixListener::bind(&real_sock) {
+            let sock_sb = BubblewrapSandbox::new(
+                ws.path(),
+                BubblewrapConfig {
+                    allow_unix_sockets: vec![real_sock.clone()],
+                    deny_default_secret_reads: false,
+                    ..BubblewrapConfig::default()
+                },
+            )
+            .unwrap();
+            let sock_prepared = sock_sb.prepare_bwrap_mounts().unwrap();
+            let canon_real = std::fs::canonicalize(&real_sock).unwrap();
+            assert!(
+                sock_prepared
+                    .effective_cfg
+                    .allow_unix_sockets
+                    .contains(&canon_real),
+                "real unix socket should be retained: {:?}",
+                sock_prepared.effective_cfg.allow_unix_sockets
+            );
+        }
+    }
 }

@@ -158,6 +158,8 @@ pub struct CommandSpec {
     pub timeout: Duration,
     /// 当 OS 沙箱支持网络隔离时，是否允许出站网络访问。
     pub allow_network: bool,
+    /// 是否经人工审批后针对本条命令临时绕过 OS 沙箱执行（仍保留工作区 `cwd` 校验、超时强杀与核心 LLM 密钥脱敏）。
+    pub bypass_sandbox: bool,
 }
 
 /// 沙箱内子进程执行完毕后捕获的输出结果。
@@ -185,6 +187,14 @@ pub struct ProcessIoOptions {
 /// 抽象工作区路径防逃逸与 OS 级进程沙箱（如 macOS Seatbelt / Linux Landlock）的核心端口。
 #[async_trait]
 pub trait ExecutionSandbox: Send + Sync {
+    /// 当前沙箱实例是否启用了真实的操作系统级进程隔离（如 macOS Seatbelt / Linux `bwrap`）。
+    ///
+    /// 默认返回 `false`（如 `NoopSandbox`）；真实 OS 沙箱适配器应覆盖为 `true`，供工具在命令
+    /// 失败时附带精准的沙箱拦截诊断提示。
+    fn is_os_sandboxed(&self) -> bool {
+        false
+    }
+
     /// 规范化解析 `path` 并校验其未通过 `..` 或符号链接逃逸出 Workspace 边界。
     fn validate_path(&self, path: &Path, access: PathAccess) -> Result<PathBuf, SandboxError>;
 

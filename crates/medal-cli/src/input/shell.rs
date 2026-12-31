@@ -109,6 +109,7 @@ pub async fn run_local_shell_captured_with_cancel(
         env: BTreeMap::new(),
         timeout: Duration::from_secs(60 * 60 * 24),
         allow_network: true,
+        bypass_sandbox: false,
     };
 
     match sandbox.exec(spec, cancel).await {

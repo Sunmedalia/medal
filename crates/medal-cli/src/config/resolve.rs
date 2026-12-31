@@ -11,7 +11,7 @@ use crate::catalog_cache::{default_catalog_cache_path, default_medal_home};
 use crate::cli::{Cli, SandboxModeArg};
 use crate::error::CliError;
 use crate::memory::{MemoryFile, compose_system_prompt_with_skills, discover_memory_files};
-use crate::prompt::compose_default_base_prompt;
+use crate::prompt::compose_default_base_prompt_with_prefs;
 use crate::skills::{Skill, discover_skills};
 
 use super::model::{EndpointScope, resolve_endpoint_and_key, resolve_model_entry};
@@ -94,6 +94,12 @@ pub fn resolve_config_with_auth(
     let (policy_mode, policy_rules) = security.policy(&proj, &glob)?;
 
     let sandbox_enabled = security.sandbox_enabled(&proj, &glob);
+    let read_only = matches!(cli.sandbox, Some(SandboxModeArg::ReadOnly));
+    let sandbox_prefs = SandboxPreferences::merge(
+        read_only,
+        proj.sandbox_policy.as_ref(),
+        glob.sandbox_policy.as_ref(),
+    );
     let prompt_mem = resolve_system_prompt_and_memory(
         cli,
         &proj,
@@ -101,6 +107,8 @@ pub fn resolve_config_with_auth(
         &medal_home,
         &workspace_root,
         sandbox_enabled,
+        &sandbox_prefs,
+        read_only,
     );
 
     let max_tokens = resolve_max_tokens(&catalog_entry, &proj, &glob);
@@ -152,17 +160,11 @@ pub fn resolve_config_with_auth(
         .or(glob.strict_read_before_edit)
         .unwrap_or(true);
     let resume = ResumeConfig::merge(proj.resume.as_ref(), glob.resume.as_ref());
-    let read_only = matches!(cli.sandbox, Some(SandboxModeArg::ReadOnly));
     let explicit_cli_model = cli.model.is_some();
     let explicit_cli_provider = cli.provider.is_some();
     let explicit_cli_effort = cli.effort.is_some();
     let explicit_cli_mode =
         read_only || cli.dangerously_skip_permissions || cli.mode.is_some() || cli.full_auto;
-    let sandbox_prefs = SandboxPreferences::merge(
-        read_only,
-        proj.sandbox_policy.as_ref(),
-        glob.sandbox_policy.as_ref(),
-    );
     let tui = TuiPreferences::merge(cli.fullscreen, proj.tui.as_ref(), glob.tui.as_ref());
     let tui_theme = tui.theme.clone();
     let tui_expand = tui.expand.clone();
@@ -359,6 +361,7 @@ struct ResolvedPromptMemory {
     system_prompt: String,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_system_prompt_and_memory(
     cli: &Cli,
     proj: &FileConfig,
@@ -366,6 +369,8 @@ fn resolve_system_prompt_and_memory(
     medal_home: &Path,
     workspace_root: &Path,
     sandbox_enabled: bool,
+    sandbox_prefs: &SandboxPreferences,
+    read_only: bool,
 ) -> ResolvedPromptMemory {
     let custom_system_prompt = cli
         .system_prompt
@@ -373,8 +378,14 @@ fn resolve_system_prompt_and_memory(
         .or_else(|| proj.system_prompt.clone())
         .or_else(|| glob.system_prompt.clone());
     let using_default_system_prompt = custom_system_prompt.is_none();
-    let base_system_prompt = custom_system_prompt
-        .unwrap_or_else(|| compose_default_base_prompt(workspace_root, sandbox_enabled));
+    let base_system_prompt = custom_system_prompt.unwrap_or_else(|| {
+        compose_default_base_prompt_with_prefs(
+            workspace_root,
+            sandbox_enabled,
+            sandbox_prefs,
+            read_only,
+        )
+    });
     let append_system_prompt = cli
         .append_system_prompt
         .clone()

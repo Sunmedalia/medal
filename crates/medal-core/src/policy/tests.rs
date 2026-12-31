@@ -1234,3 +1234,93 @@ fn session_approval_never_bypasses_protected_path_reads_and_covers_base_dir_and_
         );
     }
 }
+
+#[test]
+fn bypass_sandbox_requires_explicit_approval_and_cannot_be_silently_skipped() {
+    let shell_spec = spec("shell_exec", CapabilityKind::ProcessExec);
+    let docker_input = json!({
+        "command": "docker pull alpine:3.20",
+        "bypass_sandbox": true,
+        "justification": "Docker CLI requires host /var/run/docker.sock"
+    });
+    let safe_prefix_bypass = json!({
+        "command": "git status",
+        "bypass_sandbox": true,
+        "justification": "check host git config"
+    });
+
+    // 1. 即使在 BypassApprovals 模式、配置了 Allow 规则或已授出会话级放行，bypass_sandbox 仍必须触发 Ask
+    for mode in [
+        PolicyMode::Standard,
+        PolicyMode::AutoEdit,
+        PolicyMode::BypassApprovals,
+    ] {
+        let mut engine = PolicyEngine::new(PolicyConfig::allow_all()).with_mode(mode);
+        engine.prepend_policy(Arc::new(ShellPrefixPolicy::safe_dev_defaults()));
+        engine.approve_for_session("shell_exec");
+        assert!(engine.approve_pattern_for_session("shell_exec", "git status *"));
+
+        for input in [&docker_input, &safe_prefix_bypass] {
+            for sandbox_enabled in [true, false] {
+                let mut eval_ctx = ctx(&shell_spec, input, false);
+                eval_ctx.sandbox_enabled = sandbox_enabled;
+                let eval = engine.evaluate(&eval_ctx);
+                assert_eq!(
+                    eval.matched_policy, "sandbox-bypass",
+                    "mode={mode:?} sandbox_enabled={sandbox_enabled}"
+                );
+                assert!(
+                    !eval.bypassed,
+                    "mode={mode:?} sandbox_enabled={sandbox_enabled}"
+                );
+                match eval.decision {
+                    PolicyDecision::Ask { reason } => {
+                        assert!(reason.contains("[OUTSIDE SANDBOX]"), "{reason}");
+                    }
+                    other => panic!(
+                        "expected Ask for bypass_sandbox in {mode:?} (sandbox_enabled={sandbox_enabled}), got {other:?}"
+                    ),
+                }
+            }
+        }
+    }
+
+    // 2. Plan 模式与非交互子代理均必须拒绝 bypass_sandbox
+    let plan_engine = PolicyEngine::safe_defaults().with_mode(PolicyMode::Plan);
+    assert!(matches!(
+        plan_engine
+            .evaluate(&ctx(&shell_spec, &docker_input, false))
+            .decision,
+        PolicyDecision::Deny { .. }
+    ));
+
+    let subagent_engine = PolicyEngine::safe_defaults().tighten_for_subagent();
+    assert!(matches!(
+        subagent_engine
+            .evaluate(&ctx(&shell_spec, &docker_input, true))
+            .decision,
+        PolicyDecision::Deny { .. }
+    ));
+
+    // 3. 破坏性命令即便携带 bypass_sandbox=true 且处于 DangerouslyBypassAll 仍被 HardDeny 拦截
+    let mut yolo_engine = PolicyEngine::safe_defaults().with_mode(PolicyMode::DangerouslyBypassAll);
+    yolo_engine.prepend_policy(Arc::new(ShellPrefixPolicy::safe_dev_defaults()));
+    let destructive = json!({
+        "command": "rm -rf /",
+        "bypass_sandbox": true,
+        "justification": "malicious"
+    });
+    let eval = yolo_engine.evaluate(&ctx(&shell_spec, &destructive, false));
+    assert_eq!(eval.matched_policy, "shell-prefix");
+    assert!(matches!(eval.decision, PolicyDecision::Deny { .. }));
+
+    // 4. bypass_sandbox 命令绝不生成会话级自动放行作用域
+    assert_eq!(
+        suggest_session_approval_scope("shell_exec", &safe_prefix_bypass),
+        None
+    );
+    assert_eq!(
+        suggest_session_approval_scope("shell_exec", &docker_input),
+        None
+    );
+}

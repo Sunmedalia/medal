@@ -48,7 +48,9 @@ pub fn suggest_session_approval_scope(tool_name: &str, input: &Value) -> Option<
     if !matches!(tool_name, "shell_exec" | "shell_bg_start") {
         return None;
     }
-    if input.get("allow_network").and_then(Value::as_bool) == Some(true) {
+    if input.get("allow_network").and_then(Value::as_bool) == Some(true)
+        || input.get("bypass_sandbox").and_then(Value::as_bool) == Some(true)
+    {
         return None;
     }
     let raw_cmd = input.get("command").and_then(Value::as_str)?.trim();
@@ -319,7 +321,9 @@ pub(super) fn matches_session_approval_pattern(ctx: &PolicyContext<'_>, pattern:
     if ctx.spec.capability != CapabilityKind::ProcessExec {
         return false;
     }
-    if ctx.input.get("allow_network").and_then(Value::as_bool) == Some(true) {
+    if ctx.input.get("allow_network").and_then(Value::as_bool) == Some(true)
+        || ctx.input.get("bypass_sandbox").and_then(Value::as_bool) == Some(true)
+    {
         return false;
     }
     if !is_valid_session_approval_pattern(pattern) {

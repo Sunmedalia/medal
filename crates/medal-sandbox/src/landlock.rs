@@ -22,7 +22,10 @@ use medal_core::{
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
-use crate::env::{SandboxEnvPolicy, apply_env_policy_for_network, default_denied_read_paths};
+use crate::env::{
+    SandboxEnvPolicy, apply_bypass_env_clear, apply_env_policy_for_network,
+    default_denied_read_paths, expand_allow_read_paths, expand_host_socket_paths,
+};
 use crate::path_guard::WorkspacePathGuard;
 use crate::process::{
     ResourceLimits, run_command, run_command_streaming, run_command_with_io, wrap_command_in_pty,
@@ -117,6 +120,10 @@ pub struct LandlockConfig {
     pub protected_read_only_subpaths: Vec<PathBuf>,
     /// 拒读的宿主机敏感路径。
     pub denied_read_paths: Vec<PathBuf>,
+    /// 从默认敏感拒读清单中显式豁免允许只读访问的路径。
+    pub allow_read_paths: Vec<PathBuf>,
+    /// 显式允许连接的宿主机 Unix Domain Socket 路径（只读工作区模式下忽略）。
+    pub allow_unix_sockets: Vec<PathBuf>,
     /// Seccomp 阻断系统调用列表。
     pub blocked_syscalls: Vec<String>,
     /// 可选外部 Landlock 辅助执行器路径。
@@ -137,6 +144,8 @@ impl Default for LandlockConfig {
             extra_writable_paths: Vec::new(),
             protected_read_only_subpaths: vec![PathBuf::from(".git")],
             denied_read_paths: Vec::new(),
+            allow_read_paths: Vec::new(),
+            allow_unix_sockets: Vec::new(),
             blocked_syscalls: DEFAULT_BLOCKED_SECCOMP_SYSCALLS
                 .iter()
                 .map(|s| (*s).to_owned())
@@ -163,9 +172,41 @@ impl LandlockSandbox {
     pub fn new(workspace_root: &Path, mut config: LandlockConfig) -> Result<Self, SandboxError> {
         let base_guard = WorkspacePathGuard::new(workspace_root)?;
         let canon_ws = base_guard.canonical_root().to_path_buf();
+        let mut allow_reads = Vec::new();
+        for raw in std::mem::take(&mut config.allow_read_paths) {
+            for resolved in expand_allow_read_paths(&raw, &canon_ws) {
+                if !allow_reads.contains(&resolved) {
+                    allow_reads.push(resolved);
+                }
+            }
+        }
+        config.allow_read_paths = allow_reads;
+
+        let mut allow_sockets = Vec::new();
+        if config.read_only_workspace {
+            config.allow_unix_sockets.clear();
+        } else {
+            for raw in std::mem::take(&mut config.allow_unix_sockets) {
+                for sock in expand_host_socket_paths(&raw, &canon_ws) {
+                    if !allow_sockets.contains(&sock) {
+                        allow_sockets.push(sock);
+                    }
+                }
+            }
+        }
+        config.allow_unix_sockets = allow_sockets;
+
         if config.denied_read_paths.is_empty() {
             config.denied_read_paths = default_denied_read_paths(&canon_ws);
         }
+        config.denied_read_paths.retain(|denied| {
+            let resolved = crate::env::canonicalize_or_parent(denied);
+            !config
+                .allow_read_paths
+                .iter()
+                .any(|allowed| resolved == *allowed || resolved.starts_with(allowed))
+                && !config.allow_unix_sockets.contains(&resolved)
+        });
         let resolved_denied: Vec<PathBuf> = config
             .denied_read_paths
             .iter()
@@ -253,10 +294,27 @@ impl LandlockSandbox {
             .iter()
             .map(|p| p.display().to_string())
             .collect();
+        let allow_reads: Vec<String> = self
+            .config
+            .allow_read_paths
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        let allow_sockets: Vec<String> = if self.config.read_only_workspace {
+            Vec::new()
+        } else {
+            self.config
+                .allow_unix_sockets
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect()
+        };
 
         map.insert("rw_paths".to_owned(), writable_paths);
         map.insert("ro_paths".to_owned(), read_only_paths);
         map.insert("denied_read_paths".to_owned(), denied);
+        map.insert("allow_read_paths".to_owned(), allow_reads);
+        map.insert("allow_unix_sockets".to_owned(), allow_sockets);
         map.insert(
             "blocked_syscalls".to_owned(),
             self.config.blocked_syscalls.clone(),
@@ -293,6 +351,17 @@ impl LandlockSandbox {
             .config
             .resource_limits
             .wrap_command(&spec.program, &spec.args);
+        if spec.bypass_sandbox {
+            if self.config.read_only_workspace {
+                return Err(SandboxError::ExecutionFailed {
+                    message: "sandbox bypass is disabled in read-only workspace mode".to_owned(),
+                });
+            }
+            let mut cmd = Command::new(&program);
+            cmd.args(&args).current_dir(safe_cwd);
+            apply_bypass_env_clear(&mut cmd, &self.config.env_policy, &spec.env);
+            return Ok(cmd);
+        }
         let mut cmd = if let Some(helper) = &self.config.helper_binary {
             let mut c = Command::new(helper);
             c.arg("--workspace")
@@ -325,6 +394,10 @@ impl LandlockSandbox {
 
 #[async_trait]
 impl ExecutionSandbox for LandlockSandbox {
+    fn is_os_sandboxed(&self) -> bool {
+        true
+    }
+
     fn validate_path(&self, path: &Path, access: PathAccess) -> Result<PathBuf, SandboxError> {
         if self.config.read_only_workspace && access == PathAccess::Write {
             return Err(SandboxError::ExecutionFailed {
@@ -424,7 +497,23 @@ mod tests {
     #[test]
     fn landlock_policy_descriptor_contains_workspace_and_seccomp_syscalls() {
         let ws = tempfile::tempdir().unwrap();
-        let sb = LandlockSandbox::new(ws.path(), LandlockConfig::default()).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret_dir = outside.path().join("secrets");
+        let allowed_file = secret_dir.join("config.json");
+        let sock_path = outside.path().join("docker.sock");
+        std::fs::create_dir_all(&secret_dir).unwrap();
+        std::fs::write(&allowed_file, b"{}").unwrap();
+
+        let sb = LandlockSandbox::new(
+            ws.path(),
+            LandlockConfig {
+                denied_read_paths: vec![secret_dir],
+                allow_read_paths: vec![allowed_file.clone()],
+                allow_unix_sockets: vec![sock_path.clone()],
+                ..LandlockConfig::default()
+            },
+        )
+        .unwrap();
         let desc = sb.build_policy_descriptor(false);
         assert!(desc["blocked_syscalls"].iter().any(|s| s == "ptrace"));
         assert!(desc["blocked_syscalls"].iter().any(|s| s == "bpf"));
@@ -433,6 +522,31 @@ mod tests {
             desc["ro_paths"]
                 .iter()
                 .any(|p| Path::new(p).file_name() == Some(std::ffi::OsStr::new(".git")))
+        );
+        let canon_allowed = std::fs::canonicalize(&allowed_file).unwrap();
+        assert!(
+            desc["allow_read_paths"]
+                .iter()
+                .any(|p| p == &canon_allowed.display().to_string())
+        );
+        assert!(
+            desc["allow_unix_sockets"]
+                .iter()
+                .any(|p| p.ends_with("docker.sock"))
+        );
+
+        let ro_sb = LandlockSandbox::new(
+            ws.path(),
+            LandlockConfig {
+                read_only_workspace: true,
+                allow_unix_sockets: vec![sock_path],
+                ..LandlockConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            ro_sb.build_policy_descriptor(false)["allow_unix_sockets"],
+            Vec::<String>::new()
         );
     }
 
@@ -463,6 +577,7 @@ mod tests {
                     env: BTreeMap::new(),
                     timeout: Duration::from_secs(5),
                     allow_network: false,
+                    bypass_sandbox: false,
                 },
                 ProcessIoOptions {
                     stdin: Some(b"landlock_ok".to_vec()),

@@ -254,9 +254,27 @@ impl PolicyEngine {
             first_verdict,
             Some((ref name, PolicyVerdict::Ask { .. })) if name == "protected-paths"
         );
+        let is_sandbox_bypass = ctx.spec.capability == CapabilityKind::ProcessExec
+            && ctx
+                .input
+                .get("bypass_sandbox")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true);
 
-        // 5. 会话级放行（工具级与细粒度模式级；绝不跳过 protected-paths 敏感凭据读取确认）。
-        if !is_protected_path_ask {
+        // 4.8. 单次命令请求绕过 OS 沙箱或放宽环境凭据脱敏（如 docker pull / kubectl / git push）：
+        // 无论是否启用 OS 沙箱，绝不因会话授权、用户 Allow 规则或 `BypassApprovals` 自动放行，
+        // 必须由操作员逐次显式确认（仅 `DangerouslyBypassAll` 可跳过，而 `HardDeny` 已在步骤 1 拦死）。
+        if is_sandbox_bypass {
+            let reason = format_sandbox_bypass_reason(ctx.input);
+            return PolicyEvaluation {
+                decision: PolicyDecision::Ask { reason },
+                matched_policy: "sandbox-bypass".to_owned(),
+                bypassed: false,
+            };
+        }
+
+        // 5. 会话级放行（工具级与细粒度模式级；绝不跳过 protected-paths 敏感凭据读取与沙箱绕过确认）。
+        if !is_protected_path_ask && !is_sandbox_bypass {
             if self.session_approved_tools.contains(&ctx.spec.name) {
                 return PolicyEvaluation {
                     decision: PolicyDecision::Allow,
@@ -387,5 +405,17 @@ impl PolicyEngine {
             .policies
             .insert(1, Arc::new(ReadOnlySubagentPolicy) as Arc<dyn Policy>);
         tightened
+    }
+}
+
+fn format_sandbox_bypass_reason(input: &serde_json::Value) -> String {
+    let justification = input
+        .get("justification")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match justification {
+        Some(why) => format!("[OUTSIDE SANDBOX] {why}"),
+        None => "[OUTSIDE SANDBOX] Command requests running outside the OS sandbox".to_owned(),
     }
 }

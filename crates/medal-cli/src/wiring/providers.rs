@@ -108,6 +108,12 @@ pub fn build_sandbox_with_spill(
             } else {
                 cfg.sandbox_prefs.extra_writable_paths.clone()
             },
+            allow_read_paths: cfg.sandbox_prefs.allow_read_paths.clone(),
+            allow_unix_sockets: if cfg.read_only {
+                Vec::new()
+            } else {
+                cfg.sandbox_prefs.allow_unix_sockets.clone()
+            },
             allow_git_write: cfg.sandbox_prefs.allow_git_write && !cfg.read_only,
             allow_loopback: cfg.sandbox_prefs.allow_loopback,
             include_dev_caches: cfg.sandbox_prefs.include_dev_caches && !cfg.read_only,

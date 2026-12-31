@@ -193,6 +193,13 @@ impl ApprovalOverlayState {
     }
 }
 
+fn is_sandbox_bypass_request(req: &PendingApproval) -> bool {
+    req.input
+        .get("bypass_sandbox")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
 fn render_header(
     req: &PendingApproval,
     count: usize,
@@ -201,7 +208,9 @@ fn render_header(
     theme: &ThemePalette,
 ) {
     let shell = matches!(req.tool_name.as_str(), "shell_exec" | "shell_bg_start");
-    let network = req.capability == CapabilityKind::Network
+    let bypass = is_sandbox_bypass_request(req);
+    let network = bypass
+        || req.capability == CapabilityKind::Network
         || req
             .input
             .get("allow_network")
@@ -209,6 +218,9 @@ fn render_header(
             == Some(true);
     let compact = rect.width < 48;
     let title = match req.tool_name.as_str() {
+        "shell_exec" if bypass && compact => "Run OUTSIDE SANDBOX?",
+        "shell_exec" if bypass => "Run command OUTSIDE SANDBOX?",
+        "shell_bg_start" if bypass => "Run in background OUTSIDE SANDBOX?",
         "shell_exec" if compact => "Run command?",
         "shell_exec" => "Run this command?",
         "shell_bg_start" => "Run in background?",
@@ -222,7 +234,16 @@ fn render_header(
     } else {
         String::new()
     };
-    let badge = if network {
+    let badge = if bypass {
+        Some((
+            if compact {
+                "NO SANDBOX"
+            } else {
+                "OUTSIDE SANDBOX"
+            },
+            theme.error,
+        ))
+    } else if network {
         Some((
             if compact {
                 "+ Net"
@@ -249,25 +270,31 @@ fn render_header(
             _ => None,
         }
     };
+    let title_style = if bypass { theme.error } else { theme.bold };
     if rect.width < 32 || (rect.width < 40 && count > 1) {
-        let text = if network {
+        let text = if bypass {
+            format!("OUTSIDE SANDBOX · {title}{queue}")
+        } else if network {
             format!("+ Net · {title}{queue}")
         } else if shell && rect.width >= 28 {
             format!("{title}{queue} · No net")
         } else {
             format!("{title}{queue}")
         };
-        truncate_line_to_width(
-            &Line::styled(text, if network { theme.warn } else { theme.bold }),
-            rect.width,
-        )
-        .render(rect, buf);
+        let style = if bypass {
+            theme.error
+        } else if network {
+            theme.warn
+        } else {
+            theme.bold
+        };
+        truncate_line_to_width(&Line::styled(text, style), rect.width).render(rect, buf);
     } else {
         render_hairline_rule(
             rect,
             buf,
             theme.rule,
-            Some((&format!("{title}{queue}"), theme.bold)),
+            Some((&format!("{title}{queue}"), title_style)),
             badge,
         );
     }
@@ -285,7 +312,11 @@ fn choices(req: &PendingApproval, read_only: bool, scope: Option<String>) -> [Ch
     let session = req.session_approval_decision().is_some();
     let auto = req.allows_auto_edit(read_only);
     let detail = if !session {
-        "Unavailable".to_owned()
+        if is_sandbox_bypass_request(req) {
+            "Disabled outside sandbox".to_owned()
+        } else {
+            "Unavailable".to_owned()
+        }
     } else if req.session_scope_pattern().is_some() {
         scope.unwrap_or_default()
     } else {

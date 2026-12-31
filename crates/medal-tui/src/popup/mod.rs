@@ -54,6 +54,8 @@ pub enum SlashCompleterKind {
     PlanArg,
     /// 补全 `/permissions` 子动作。
     PermissionsAction,
+    /// 补全 `/sandbox` 子动作。
+    SandboxAction,
     /// 补全 `/memory` 子动作。
     MemoryAction,
     /// 补全 `/skills` 子动作。

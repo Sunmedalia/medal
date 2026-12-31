@@ -142,6 +142,17 @@ pub fn builtin_command_metas() -> Vec<CommandMeta> {
             ArgCompleterKind::PermissionsAction,
         ),
         meta(
+            "sandbox",
+            &["sbx"],
+            CommandCategory::ModelAndMode,
+            Some(
+                "[status | git-write <on|off> | allow-write <path> | allow-read <path> | allow-socket <path> | reset]",
+            ),
+            "Inspect or live-adjust OS sandbox boundaries for this session",
+            "Usage: /sandbox [status | git-write <on|off> | allow-write <path> | allow-read <path> | allow-socket <path> | reset]\nInspects active OS sandbox boundaries or adjusts session-scoped permissions live (without weakening global config.toml).",
+            ArgCompleterKind::SandboxAction,
+        ),
+        meta(
             "compact",
             &[],
             CommandCategory::ContextAndCost,

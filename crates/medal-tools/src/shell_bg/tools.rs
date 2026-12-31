@@ -38,6 +38,12 @@ pub struct ShellBgStartArgs {
     /// Allow outbound network access when supported by sandbox policy (default: false).
     #[serde(default)]
     pub allow_network: Option<bool>,
+    /// Request running this background job outside the OS sandbox (default: false; always requires explicit operator approval and is disabled in read-only mode).
+    #[serde(default)]
+    pub bypass_sandbox: Option<bool>,
+    /// Concise reason shown to the operator when requesting `bypass_sandbox: true` or `allow_network: true`.
+    #[serde(default)]
+    pub justification: Option<String>,
 }
 
 /// 启动后台沙箱 Shell 任务的工具（`shell_bg_start`）。
@@ -62,7 +68,7 @@ impl TypedTool for ShellBgStartTool {
     }
 
     fn description(&self) -> &'static str {
-        "Start a long-running shell command in the background inside the workspace sandbox (e.g., dev server, file watcher, long build). Returns a job_id for use with shell_bg_poll and shell_bg_stop."
+        "Start a long-running shell command in the background inside the workspace OS sandbox (e.g., dev server, file watcher, long build). Pass allow_network=true for internet access, or bypass_sandbox=true with a justification (requires explicit operator approval) only when host daemons or credentials are needed. Returns a job_id for use with shell_bg_poll and shell_bg_stop."
     }
 
     fn concurrency(&self) -> ConcurrencySafety {
@@ -98,13 +104,16 @@ impl TypedTool for ShellBgStartTool {
             .clamp(5, MAX_BG_TIMEOUT_SECS);
         let mut env = BTreeMap::new();
         apply_non_interactive_env_defaults(&mut env);
+        let bypass_sandbox = args.bypass_sandbox.unwrap_or(false);
+        let allow_network = bypass_sandbox || args.allow_network.unwrap_or(false);
         let spec = CommandSpec {
             program: preferred_shell().to_owned(),
             args: vec!["-c".to_owned(), command.clone()],
             cwd: safe_cwd,
             env,
             timeout: Duration::from_secs(timeout_secs),
-            allow_network: args.allow_network.unwrap_or(false),
+            allow_network,
+            bypass_sandbox,
         };
 
         let job_id = self
