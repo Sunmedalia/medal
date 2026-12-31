@@ -38,13 +38,16 @@
 ---
 
 ```text
-  ╲ ╱  medal  v0.0.4
-   ◉   medal · main
+── ╲ ╱ medal v0.0.5 ──────────────────────────────────────────────────────────────
+  ◉  claude-sonnet-5-6 · high             │ /model switch  · Shift+Tab mode
+     medal (main) · standard              │ @file attach  · !cmd local shell
+     sandbox on · 2 memory · 32 cmds      │ Ctrl+O inspect · /help shortcuts
+──────────────────────────────────────────────────────────────────────────────────
 
-  ╭────────────────────────────────────────────────╮
-  │ ❯ Message medal…                               │
-  ╰────────────────────────────────────────────────╯
-  standard  claude-sonnet-5-6  [●○○○  med]  12% ctx  /help
+──────────────────────────────────────────────────────────────────────────────────
+❯ Ask anything…
+──────────────────────────────────────────────────────────────────────────────────
+  standard · ⎇ main               claude-sonnet-5-6 · ●●●○○ high · ███▎░░░░ 12%
 ```
 
 ---
@@ -65,7 +68,7 @@ curl -fsSL https://raw.githubusercontent.com/Sunmedalia/medal/main/install.sh | 
 
 ```bash
 # 安装指定版本、自定义目录或仅补充安装 Linux 沙箱
-curl -fsSL https://raw.githubusercontent.com/Sunmedalia/medal/main/install.sh | MEDAL_VERSION=v0.0.4 sh
+curl -fsSL https://raw.githubusercontent.com/Sunmedalia/medal/main/install.sh | MEDAL_VERSION=v0.0.5 sh
 curl -fsSL https://raw.githubusercontent.com/Sunmedalia/medal/main/install.sh | sh -s -- --dir /usr/local/bin
 curl -fsSL https://raw.githubusercontent.com/Sunmedalia/medal/main/install.sh | sh -s -- --sandbox-only
 ```
