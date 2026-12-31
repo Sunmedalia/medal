@@ -1065,3 +1065,43 @@ async fn child_append_refuses_to_recreate_deleted_session_file() {
     assert!(matches!(err, StoreError::SessionNotFound(id) if id == sid));
     assert!(!store.session_file_path(&sid).exists());
 }
+
+#[tokio::test]
+async fn large_log_streams_long_records_and_repairs_only_the_tail() {
+    let dir = tempdir().unwrap();
+    let sid = SessionId::new();
+    let store = JsonlSessionStore::new(dir.path());
+    let path = store.session_file_path(&sid);
+    let first = SessionEntry::new(
+        None,
+        1,
+        EntryPayload::UserMessage {
+            content: vec![ContentBlock::text("中".repeat(400_000))],
+        },
+    );
+    let second = SessionEntry::new(
+        Some(first.id),
+        2,
+        EntryPayload::UserMessage {
+            content: vec![ContentBlock::text("ok")],
+        },
+    );
+    let mut raw = serde_json::to_vec(&first).unwrap();
+    raw.extend_from_slice(b"\r\n\n{\"schema_version\":");
+    fs::write(&path, &raw).await.unwrap();
+    assert_eq!(
+        store.load_entries(&sid).await.unwrap(),
+        std::slice::from_ref(&first)
+    );
+    assert_eq!(fs::read(&path).await.unwrap(), raw);
+    let strict = JsonlSessionStore::new(dir.path()).with_recover_truncated_tail(false);
+    assert!(matches!(
+        strict.load_entries(&sid).await,
+        Err(StoreError::CorruptedLog { line: 3, .. })
+    ));
+    store.append(&sid, &second).await.unwrap();
+    assert_eq!(
+        strict.load_entries(&sid).await.unwrap(),
+        vec![first, second]
+    );
+}
