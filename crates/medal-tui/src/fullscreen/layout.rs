@@ -1,4 +1,4 @@
-use super::prompt_rail::ScrollbarGeometry;
+use super::prompt_rail::{PromptRailState, ScrollbarGeometry};
 use super::{
     Buffer, Line, MarkdownRenderOptions, Rect, ScreenMode, Span, StatusBarView, TextSelection,
     ThemePalette, TuiState, VisualLineMeta, Widget, apply_selection_highlight,
@@ -17,6 +17,10 @@ pub fn render_fullscreen_workspace(
 ) -> Option<(u16, u16)> {
     state.fullscreen.scroll_hint_rect = Rect::ZERO;
     if area.width < 12 || area.height < 6 {
+        state.fullscreen.last_pane_rect = Rect::ZERO;
+        state.fullscreen.scrollbar_geom = None;
+        state.fullscreen.scrollbar_drag = None;
+        state.fullscreen.prompt_rail.close();
         if area.width > 0 && area.height > 0 {
             let msg = truncate_str_to_width("terminal too small", usize::from(area.width));
             Line::from(Span::styled(msg, state.theme.dim))
@@ -225,8 +229,25 @@ fn render_history_pane(state: &mut TuiState, area: Rect, pane_h: u16, buf: &mut 
     state.fullscreen.scrollbar_geom = if has_sb && pane_h > 0 {
         ScrollbarGeometry::compute(pane_rect, total_rows, scroll)
     } else {
+        state.fullscreen.scrollbar_drag = None;
         None
     };
+
+    if state.fullscreen.prompt_rail.open {
+        if pane_h == 0 || !PromptRailState::can_fit(pane_rect) {
+            state.fullscreen.prompt_rail.close();
+        } else {
+            state.fullscreen.prompt_rail.sync_entries(
+                state.fullscreen.line_cache.as_ref(),
+                &state.transcript,
+                scroll,
+                pane_rows,
+            );
+            if state.fullscreen.prompt_rail.entries.is_empty() {
+                state.fullscreen.prompt_rail.close();
+            }
+        }
+    }
 
     if pane_h > 0 {
         let selection = state.fullscreen.selection;
@@ -251,22 +272,10 @@ fn render_history_pane(state: &mut TuiState, area: Rect, pane_h: u16, buf: &mut 
         );
 
         if state.fullscreen.prompt_rail.open {
-            state.fullscreen.prompt_rail.sync_entries(
-                state.fullscreen.line_cache.as_ref(),
-                &state.transcript,
-                scroll,
-                pane_rows,
-            );
-            if state.fullscreen.prompt_rail.entries.is_empty() {
-                state.fullscreen.prompt_rail.close();
-            } else {
-                state.fullscreen.prompt_rail.render(
-                    pane_rect,
-                    &state.transcript,
-                    &state.theme,
-                    buf,
-                );
-            }
+            state
+                .fullscreen
+                .prompt_rail
+                .render(pane_rect, &state.transcript, &state.theme, buf);
         }
     }
     state.fullscreen.last_total_lines = total_rows;

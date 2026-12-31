@@ -180,8 +180,57 @@ pub(super) struct PromptRailState {
 }
 
 impl PromptRailState {
+    pub(super) const fn can_fit(pane_rect: Rect) -> bool {
+        pane_rect.width >= MIN_PANE_WIDTH_FOR_RAIL && pane_rect.height >= MIN_PANE_HEIGHT_FOR_RAIL
+    }
+
     pub(super) const fn is_scrubbing(&self) -> bool {
         !matches!(self.scrub, RailScrubState::Idle)
+    }
+
+    pub(super) fn preview_hover_contains(&self, col: u16, row: u16) -> bool {
+        if self.preview_rect.width == 0 || self.preview_rect.height == 0 {
+            return false;
+        }
+        let in_preview = self.preview_rect.contains((col, row).into());
+        let in_bridge = self.rail_rect.width > 0
+            && row >= self.preview_rect.y
+            && row < self.preview_rect.bottom()
+            && col >= self.preview_rect.right()
+            && col < self.rail_rect.x;
+        in_preview || in_bridge
+    }
+
+    /// 滚轮或点击溢出箭头滚动导览栏后，尽量将悬停项保持在指针所在行（或可见窗口边界内）。
+    pub(super) fn sync_hover_after_rail_scroll(&mut self, pointer_row: u16, scrolled_up: bool) {
+        if self.entries.is_empty() {
+            self.hovered_idx = None;
+            return;
+        }
+        let cap = self.visible_capacity().max(1);
+        let top = self.rail_scroll;
+        let bot = top
+            .saturating_add(cap.saturating_sub(1))
+            .min(self.entries.len().saturating_sub(1));
+        if self.has_overflow_arrows {
+            let list_y = self.rail_rect.y.saturating_add(1);
+            let list_end = self.rail_rect.bottom().saturating_sub(1);
+            if pointer_row >= list_y && pointer_row < list_end {
+                let offset = usize::from(pointer_row.saturating_sub(list_y));
+                self.hovered_idx = Some(top.saturating_add(offset).min(bot));
+                return;
+            }
+        } else if self.rail_rect.height > 0
+            && pointer_row >= self.rail_rect.y
+            && pointer_row < self.rail_rect.bottom()
+        {
+            let offset = usize::from(pointer_row.saturating_sub(self.rail_rect.y));
+            self.hovered_idx = Some(top.saturating_add(offset).min(bot));
+            return;
+        }
+        if !self.hovered_idx.is_some_and(|h| h >= top && h <= bot) {
+            self.hovered_idx = Some(if scrolled_up { top } else { bot });
+        }
     }
 
     pub(super) fn close(&mut self) -> bool {
@@ -311,11 +360,7 @@ impl PromptRailState {
         self.preview_rect = Rect::ZERO;
         self.has_overflow_arrows = false;
 
-        if !self.open
-            || self.entries.is_empty()
-            || pane_rect.width < MIN_PANE_WIDTH_FOR_RAIL
-            || pane_rect.height < MIN_PANE_HEIGHT_FOR_RAIL
-        {
+        if !self.open || self.entries.is_empty() || !Self::can_fit(pane_rect) {
             return;
         }
 

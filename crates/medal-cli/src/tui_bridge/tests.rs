@@ -551,7 +551,7 @@ async fn fullscreen_slash_persists_across_restarts() {
     let (acts, notice, is_error) =
         apply_fullscreen_slash_command("on", &mut ctrl4, &mut state4, 100);
     assert!(!is_error, "{notice}");
-    assert!(acts.is_empty());
+    assert_eq!(acts, [] as [TuiAction; 0]);
     assert!(notice.contains("saved"), "{notice}");
     assert!(
         std::fs::read_to_string(&cfg_path)

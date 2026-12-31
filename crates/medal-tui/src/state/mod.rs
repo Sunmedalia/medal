@@ -654,6 +654,7 @@ impl TuiState {
 
     pub(super) fn open_overlay(&mut self, overlay: ActiveOverlay) {
         self.fullscreen.clear_selection();
+        self.fullscreen.close_prompt_rail();
         self.overlay = Some(overlay);
     }
 

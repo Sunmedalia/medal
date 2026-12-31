@@ -628,6 +628,7 @@ impl TuiState {
                 self.mouse_scroll_enabled = enabled;
                 if !enabled {
                     self.fullscreen.clear_selection();
+                    self.fullscreen.close_prompt_rail();
                 }
             }
             TuiEvent::TodosUpdated(items) => {

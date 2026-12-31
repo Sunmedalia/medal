@@ -331,7 +331,10 @@ impl FullscreenState {
             }
             return FullscreenMouseOutcome::None;
         }
-        if self.prompt_rail.preview_rect.contains(pos) {
+        if self
+            .prompt_rail
+            .preview_hover_contains(mouse.column, mouse.row)
+        {
             return FullscreenMouseOutcome::None;
         }
         if self.prompt_rail.hovered_idx.take().is_some() {
@@ -351,12 +354,7 @@ impl FullscreenState {
                 .contains((mouse.column, mouse.row).into())
         {
             if self.prompt_rail.scroll_rail(up, 2) {
-                let cap = self.prompt_rail.visible_capacity().max(1);
-                let top = self.prompt_rail.rail_scroll;
-                let bot = top
-                    .saturating_add(cap.saturating_sub(1))
-                    .min(self.prompt_rail.entries.len().saturating_sub(1));
-                self.prompt_rail.hovered_idx = Some(if up { top } else { bot });
+                self.prompt_rail.sync_hover_after_rail_scroll(mouse.row, up);
                 return FullscreenMouseOutcome::Redraw;
             }
             return FullscreenMouseOutcome::None;
@@ -481,22 +479,30 @@ impl FullscreenState {
         if self.prompt_rail.rail_rect.contains(pos) {
             self.clear_selection();
             self.last_click = None;
+            if self.prompt_rail.has_overflow_arrows {
+                if mouse.row == self.prompt_rail.rail_rect.y {
+                    self.prompt_rail.last_rail_click = None;
+                    if self.prompt_rail.scroll_rail(true, 3) {
+                        self.prompt_rail
+                            .sync_hover_after_rail_scroll(mouse.row, true);
+                    }
+                    return FullscreenMouseOutcome::Redraw;
+                }
+                if mouse.row == self.prompt_rail.rail_rect.bottom().saturating_sub(1) {
+                    self.prompt_rail.last_rail_click = None;
+                    if self.prompt_rail.scroll_rail(false, 3) {
+                        self.prompt_rail
+                            .sync_hover_after_rail_scroll(mouse.row, false);
+                    }
+                    return FullscreenMouseOutcome::Redraw;
+                }
+            }
             if let Some((prev_ms, prev_row)) = self.prompt_rail.last_rail_click
                 && elapsed_ms.saturating_sub(prev_ms) <= DOUBLE_CLICK_MS
                 && prev_row.abs_diff(mouse.row) <= 1
             {
                 self.prompt_rail.close();
                 return FullscreenMouseOutcome::Redraw;
-            }
-            if self.prompt_rail.has_overflow_arrows {
-                if mouse.row == self.prompt_rail.rail_rect.y {
-                    self.prompt_rail.scroll_rail(true, 3);
-                    return FullscreenMouseOutcome::Redraw;
-                }
-                if mouse.row == self.prompt_rail.rail_rect.bottom().saturating_sub(1) {
-                    self.prompt_rail.scroll_rail(false, 3);
-                    return FullscreenMouseOutcome::Redraw;
-                }
             }
             self.prompt_rail.scrub = RailScrubState::Pressed;
             self.prompt_rail.hovered_idx = self.prompt_rail.slot_at_row_clamped(mouse.row);
