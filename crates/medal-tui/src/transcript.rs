@@ -649,20 +649,21 @@ fn render_command_report(
         extend_hard_lines(out, diff_lines);
         (hidden, total)
     } else {
-        let lines: Vec<&str> = body.lines().collect();
-        let total = lines.len();
-        let shown = total.min(limit);
+        let mut lines = body.lines();
+        let mut shown = 0;
         let pad = Span::raw("  ");
-        for line in lines.iter().take(shown) {
+        for line in lines.by_ref().take(limit) {
+            shown += 1;
             out.extend(wrap_line_with_meta(
-                &Line::from(Span::styled((*line).to_owned(), theme.normal)),
+                &Line::from(Span::styled(line.to_owned(), theme.normal)),
                 width,
                 Some(pad.clone()),
                 Some(&pad),
                 false,
             ));
         }
-        (total.saturating_sub(shown), total)
+        let hidden = lines.count();
+        (hidden, shown + hidden)
     };
 
     if hidden > 0 {

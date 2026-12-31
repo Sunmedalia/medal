@@ -5,7 +5,7 @@
 //! `model` / `title` / `thinking` / `todos` 与 [`SessionMeta`]。将算法沉淀到协议层后，
 //! 彻底消除了两处独立实现之间的语义漂移。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::id::{EntryId, SessionId};
 use crate::policy::PolicyMode;
@@ -60,12 +60,9 @@ pub fn extract_active_branch_entries(entries: &[SessionEntry]) -> Vec<&SessionEn
     let Some(mut cursor) = head else {
         return Vec::new();
     };
-    let mut visited = HashSet::new();
+    // 回溯时消费节点，再次遇到同一 ID 即终止，无需额外的 visited 集合。
     let mut reversed = Vec::new();
-    while visited.insert(cursor) {
-        let Some(&entry) = by_id.get(&cursor) else {
-            break;
-        };
+    while let Some(entry) = by_id.remove(&cursor) {
         reversed.push(entry);
         match entry.parent_id {
             Some(parent) => cursor = parent,
@@ -148,10 +145,19 @@ pub fn derive_active_branch_meta<'a>(
 
 /// 从完整会话事件流构建 [`SessionMeta`]（基于活跃分支，隔离废弃分叉污染）。
 pub fn build_session_meta(session_id: SessionId, entries: &[SessionEntry]) -> Option<SessionMeta> {
+    build_session_meta_with_head(session_id, entries).map(|(meta, _)| meta)
+}
+
+/// 同一次活跃分支回溯中提取会话摘要和头节点，供增量索引校验后续事件的父节点。
+pub fn build_session_meta_with_head(
+    session_id: SessionId,
+    entries: &[SessionEntry],
+) -> Option<(SessionMeta, Option<EntryId>)> {
     let first = entries.first()?;
     let last = entries.last()?;
 
     let active_entries = extract_active_branch_entries(entries);
+    let head = active_entries.last().map(|entry| entry.id);
     let meta = if active_entries.is_empty() {
         derive_active_branch_meta(entries.iter())
     } else {
@@ -164,7 +170,7 @@ pub fn build_session_meta(session_id: SessionId, entries: &[SessionEntry]) -> Op
         .filter(|t| t.is_enabled())
         .and_then(|t| t.effort);
 
-    Some(SessionMeta {
+    let summary = SessionMeta {
         id: session_id,
         title: meta.title.or(meta.first_user_title),
         model: meta.model.unwrap_or_default(),
@@ -175,7 +181,8 @@ pub fn build_session_meta(session_id: SessionId, entries: &[SessionEntry]) -> Op
         created_at_ms: first.timestamp_ms,
         updated_at_ms: last.timestamp_ms,
         entry_count: entries.len(),
-    })
+    };
+    Some((summary, head))
 }
 
 #[cfg(test)]
@@ -229,6 +236,10 @@ mod tests {
         );
 
         let all = [root, abandoned, switched, thinking, user];
+        let (switched_meta, head) = build_session_meta_with_head(sid, &all[..3]).unwrap();
+        assert_eq!(head, Some(all[0].id));
+        assert_eq!(switched_meta.title, None);
+        assert_eq!(switched_meta.entry_count, 3);
         let active = extract_active_branch_entries(&all);
         let branch_meta = derive_active_branch_meta(active);
         assert_eq!(branch_meta.model.as_deref(), Some("claude-sonnet-5-6"));
@@ -242,5 +253,21 @@ mod tests {
         let session_meta = build_session_meta(sid, &all).unwrap();
         assert_eq!(session_meta.title.as_deref(), Some("active prompt"));
         assert_eq!(session_meta.entry_count, 5);
+    }
+
+    #[test]
+    fn cyclic_parents_are_visited_only_once() {
+        let mut a = SessionEntry::new(None, 1, EntryPayload::SessionRenamed { title: "a".into() });
+        let b = SessionEntry::new(
+            Some(a.id),
+            2,
+            EntryPayload::SessionRenamed { title: "b".into() },
+        );
+        a.parent_id = Some(b.id);
+        let entries = [a, b];
+        assert_eq!(
+            extract_active_branch_entries(&entries),
+            [&entries[0], &entries[1]]
+        );
     }
 }

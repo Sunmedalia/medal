@@ -563,20 +563,20 @@ fn render_tool_stage1_peek(
             remaining_output_lines = hidden;
             extend_hard_lines(out, diff_lines);
         } else {
-            let lines: Vec<&str> = full.lines().collect();
-            total_output_lines = lines.len();
-            let shown = total_output_lines.min(output_limit);
-            remaining_output_lines = total_output_lines.saturating_sub(shown);
-            for (idx, line) in lines.iter().take(shown).enumerate() {
+            let mut lines = full.lines();
+            for (idx, line) in lines.by_ref().take(output_limit).enumerate() {
+                total_output_lines += 1;
                 let pfx = if idx == 0 { "  └ " } else { "    " };
                 out.extend(wrap_line_with_meta(
-                    &Line::from(Span::styled((*line).to_owned(), err_or_dim)),
+                    &Line::from(Span::styled(line.to_owned(), err_or_dim)),
                     width,
                     Some(Span::styled(pfx, theme.dim)),
                     Some(&cont),
                     false,
                 ));
             }
+            remaining_output_lines = lines.count();
+            total_output_lines += remaining_output_lines;
         }
     } else if !output_preview.trim().is_empty() {
         total_output_lines = 1;

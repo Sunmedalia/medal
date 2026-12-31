@@ -210,23 +210,21 @@ pub(crate) fn render_unified_diff_capped(
     max_lines: Option<usize>,
     theme: &ThemePalette,
 ) -> (Vec<Line<'static>>, usize) {
-    let raw_lines: Vec<&str> = text.lines().collect();
-    if !raw_lines.iter().any(|l| parse_hunk_header(l).is_some()) {
-        return render_plain_diff_lines_capped(&raw_lines, max_lines, theme);
-    }
-
-    let total_lines = raw_lines.len();
+    let (total_lines, max_no) = diff_stats(text);
+    let Some(max_no) = max_no else {
+        return render_plain_diff_lines_capped(text, total_lines, max_lines, theme);
+    };
     let limit = max_lines.unwrap_or(total_lines);
-    let gutter_w = estimate_max_hunk_line(&raw_lines).to_string().len().max(2);
+    let gutter_w = max_no.to_string().len().max(2);
     let mut rendered: Vec<Line<'static>> = Vec::with_capacity(limit.min(total_lines) + 1);
     let mut old_ln: Option<usize> = None;
     let mut new_ln: Option<usize> = None;
     let mut old_rem = 0usize;
     let mut new_rem = 0usize;
-    let mut idx = 0usize;
+    let mut lines = text.lines().peekable();
 
-    while idx < raw_lines.len() && rendered.len() < limit {
-        let raw = raw_lines[idx];
+    while rendered.len() < limit {
+        let Some(raw) = lines.next() else { break };
         let in_hunk = old_ln.is_some() && (old_rem > 0 || new_rem > 0);
 
         if raw.starts_with("diff --git")
@@ -242,7 +240,6 @@ pub(crate) fn render_unified_diff_capped(
                 format!("  {}", expand_tabs(raw)),
                 theme.diff_header,
             )));
-            idx += 1;
             continue;
         }
         if let Some((o, o_cnt, n, n_cnt)) = parse_hunk_header(raw) {
@@ -254,7 +251,6 @@ pub(crate) fn render_unified_diff_capped(
                 format!("  {}", expand_tabs(raw)),
                 theme.diff_hunk,
             )));
-            idx += 1;
             continue;
         }
 
@@ -262,25 +258,27 @@ pub(crate) fn render_unified_diff_capped(
             && (old_rem > 0 || !is_file_header_line(raw))
             && let (Some(o_start), Some(n_start)) = (old_ln, new_ln)
         {
-            let del_start = idx;
-            while idx < raw_lines.len()
-                && raw_lines[idx].starts_with('-')
-                && (old_rem > 0 || !is_file_header_line(raw_lines[idx]))
+            // 可见删除行的配对新增行可能远在折叠区。越过整个删除段，
+            // 但两侧只保留可见行或计算其词级高亮所需的前缀。
+            let budget = limit - rendered.len();
+            let mut del_body = vec![&raw[1..]];
+            old_rem = old_rem.saturating_sub(1);
+            while let Some(line) =
+                lines.next_if(|l| l.starts_with('-') && (old_rem > 0 || !is_file_header_line(l)))
             {
                 old_rem = old_rem.saturating_sub(1);
-                idx += 1;
+                if del_body.len() < budget {
+                    del_body.push(&line[1..]);
+                }
             }
-            let del_body: Vec<&str> = raw_lines[del_start..idx].iter().map(|s| &s[1..]).collect();
-            let add_start = idx;
-            while idx < raw_lines.len()
-                && raw_lines[idx].starts_with('+')
-                && (new_rem > 0 || !is_file_header_line(raw_lines[idx]))
+            let mut add_body = Vec::new();
+            while add_body.len() < budget
+                && let Some(line) = lines
+                    .next_if(|l| l.starts_with('+') && (new_rem > 0 || !is_file_header_line(l)))
             {
                 new_rem = new_rem.saturating_sub(1);
-                idx += 1;
+                add_body.push(&line[1..]);
             }
-            let add_body: Vec<&str> = raw_lines[add_start..idx].iter().map(|s| &s[1..]).collect();
-            let remaining_budget = max_lines.map(|lim| lim.saturating_sub(rendered.len()));
             append_paired_diff_block(
                 &del_body,
                 &add_body,
@@ -288,14 +286,11 @@ pub(crate) fn render_unified_diff_capped(
                 n_start,
                 gutter_w,
                 theme,
-                remaining_budget,
+                Some(budget),
                 &mut rendered,
             );
             old_ln = Some(o_start.saturating_add(del_body.len()));
             new_ln = Some(n_start.saturating_add(add_body.len()));
-            if idx == del_start {
-                idx += 1;
-            }
             continue;
         }
 
@@ -325,15 +320,10 @@ pub(crate) fn render_unified_diff_capped(
                 theme.diff_ctx,
             )));
         }
-        idx += 1;
     }
 
-    if total_lines > limit {
-        rendered.truncate(limit);
-        (rendered, total_lines.saturating_sub(limit))
-    } else {
-        (rendered, 0)
-    }
+    let hidden = total_lines - rendered.len();
+    (rendered, hidden)
 }
 
 /// 将 Unified Diff 文本渲染为带语法着色、双栏行号与行内词级高亮的 [`Line`] 列表（支持可选最大显示行数折叠）。
@@ -342,22 +332,22 @@ pub fn render_unified_diff(
     max_lines: Option<usize>,
     theme: &ThemePalette,
 ) -> Vec<Line<'static>> {
-    let total_lines = text.lines().count();
-    let (rendered, _) = render_unified_diff_capped(text, max_lines, theme);
+    let (rendered, hidden) = render_unified_diff_capped(text, max_lines, theme);
+    let total_lines = rendered.len() + hidden;
     append_truncation_footer(rendered, total_lines, max_lines, theme)
 }
 
 fn render_plain_diff_lines_capped(
-    raw_lines: &[&str],
+    text: &str,
+    total: usize,
     max_lines: Option<usize>,
     theme: &ThemePalette,
 ) -> (Vec<Line<'static>>, usize) {
-    let total = raw_lines.len();
     let limit = max_lines.unwrap_or(total);
     let shown = total.min(limit);
 
     let mut out = Vec::with_capacity(shown);
-    for raw in raw_lines.iter().take(shown) {
+    for raw in text.lines().take(shown) {
         let style = if is_file_header_line(raw) {
             theme.diff_header
         } else if raw.starts_with("@@") {
@@ -376,14 +366,19 @@ fn render_plain_diff_lines_capped(
     (out, total.saturating_sub(shown))
 }
 
-fn estimate_max_hunk_line(raw_lines: &[&str]) -> usize {
+/// 合并行数、hunk 检测和行号宽度统计，避免缓存整份输入的行切片。
+fn diff_stats(text: &str) -> (usize, Option<usize>) {
+    let mut total = 0;
+    let mut has_hunk = false;
     let mut max_no = 1usize;
     let mut old_ln = 0usize;
     let mut new_ln = 0usize;
     let mut old_rem = 0usize;
     let mut new_rem = 0usize;
-    for raw in raw_lines {
+    for raw in text.lines() {
+        total += 1;
         if let Some((o, o_cnt, n, n_cnt)) = parse_hunk_header(raw) {
+            has_hunk = true;
             old_ln = o;
             new_ln = n;
             old_rem = o_cnt;
@@ -405,7 +400,7 @@ fn estimate_max_hunk_line(raw_lines: &[&str]) -> usize {
         }
         max_no = max_no.max(old_ln).max(new_ln);
     }
-    max_no
+    (total, has_hunk.then_some(max_no))
 }
 
 fn append_truncation_footer(
@@ -510,10 +505,12 @@ pub fn build_edit_preview_diff(
                 } => {
                     let old_body: Vec<&str> = diff.old_slices()[old_index..old_index + old_len]
                         .iter()
+                        .take(limit - out.len())
                         .map(|s| s.trim_end_matches(['\r', '\n']))
                         .collect();
                     let new_body: Vec<&str> = diff.new_slices()[new_index..new_index + new_len]
                         .iter()
+                        .take(limit - out.len())
                         .map(|s| s.trim_end_matches(['\r', '\n']))
                         .collect();
                     let remaining_budget = max_lines.map(|lim| lim.saturating_sub(out.len()));
@@ -561,6 +558,30 @@ pub fn build_edit_preview_diff(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capped_diff_preserves_styles_and_counts_across_block_boundaries() {
+        let theme = ThemePalette::adaptive(true);
+        let large = format!(
+            "--- a\n+++ b\n@@ -1,4096 +1,2 @@\n{}+new value\n+second\n",
+            "-old value\n".repeat(4096)
+        );
+        for text in [
+            "",
+            "plain\r\n+one\r\n-two",
+            "@@ -1,3 +1,4 @@\n--- a\n-old\n+++ b\n+new\n+extra\n tail\n@@ -999 +999 @@\n-a\n+b\n",
+            &large,
+        ] {
+            let (full, hidden) = render_unified_diff_capped(text, None, &theme);
+            assert_eq!(hidden, 0);
+            assert_eq!(full.len(), text.lines().count());
+            for limit in 0..=14 {
+                let (shown, hidden) = render_unified_diff_capped(text, Some(limit), &theme);
+                assert_eq!(shown, full[..limit.min(full.len())]);
+                assert_eq!(shown.len() + hidden, full.len());
+            }
+        }
+    }
 
     #[test]
     fn renders_colored_diff_and_truncates_with_hint() {

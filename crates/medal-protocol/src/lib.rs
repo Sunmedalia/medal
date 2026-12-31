@@ -26,7 +26,8 @@ pub use control::{
     AgentEvent, Command, ErrorCode, UserQuestionOption, UserQuestionRequest, UserQuestionResponse,
 };
 pub use dag::{
-    ActiveBranchMeta, build_session_meta, derive_active_branch_meta, extract_active_branch_entries,
+    ActiveBranchMeta, build_session_meta, build_session_meta_with_head, derive_active_branch_meta,
+    extract_active_branch_entries,
 };
 pub use id::{EntryId, IdParseError, SessionId, ToolCallId, TurnId};
 pub use message::{

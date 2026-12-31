@@ -82,3 +82,31 @@ CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
 | 逐行读取 | 19.58 / 19.26 | 70.7 / 70.7 |
 
 该样本未模拟冷盘、并发写入或单条超大附件，不能据此推断这些场景的延迟。
+
+## 同一会话连续交互与折叠 Diff
+
+[会话基准](../crates/medal-store/examples/index_hot.rs) 在临时目录中建立真实 JSONL 和索引，使用同一个存储实例连续写入用户消息和结束回合的助手消息。分别测量两次追加，计时包含主日志同步，排除初始化。后一次还包括索引刷盘。每次刷盘最多保留一个已验证的会话摘要作为下次追加的基线。文件指纹变更时回退到磁盘索引，增量更新仍校验父节点。发布时始终在锁内重新读入索引并合并，因此整份索引的读写仍随会话数增长。序列化使用 64 KiB 写缓冲，保留原子替换和同步步骤。
+
+[折叠预览基准](../crates/medal-tui/examples/capped_diff.rs) 使用一个连续替换块，删除和新增各 50 万行，只显示前 12 行及折叠提示。预览仍扫描输入以确定隐藏行数和行号宽度，配对高亮需要越过删除段。行引用的临时空间从随总行数增长降至随显示上限增长。峰值 RSS 覆盖整个基准进程，包含已构造的输入和多次渲染，不代表单次分配量。此处测量已有 Diff 的显示，不含生成 Diff 的时间。
+
+```sh
+CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+  cargo build --release --locked -p medal-store -p medal-tui \
+  --example index_hot --example capped_diff
+target/release/examples/index_hot 1000
+target/release/examples/index_hot 5000
+/usr/bin/time -l target/release/examples/capped_diff
+```
+
+macOS，Rust 1.95.0。基线为 `22788dd` 加同一套基准程序，两个版本使用独立构建目录。编译和测试结束后按旧、新、新、旧、旧、新运行。各进程预热一次，测量 11 次，下表取三个进程各自 P50 的中位数，RSS 取三个进程峰值的中位数。文件系统缓存可能命中，同步延迟会随设备负载波动。
+
+| 项目 | 基线 | 优化后 |
+|---|---:|---:|
+| 1,000 个会话，回合首条追加 | 4.77 ms | 3.13 ms |
+| 1,000 个会话，回合结束追加并发布索引 | 13.29 ms | 15.05 ms |
+| 5,000 个会话，回合首条追加 | 5.86 ms | 2.95 ms |
+| 5,000 个会话，回合结束追加并发布索引 | 15.69 ms | 15.15 ms |
+| 折叠 Diff 渲染 | 43.58 ms | 31.66 ms |
+| 折叠 Diff 进程峰值 RSS | 207.8 MiB | 6.9 MiB |
+
+1,000 个会话的结束追加在首轮对比中变慢。随后按旧、新、新、旧、旧、新、新、旧单独复测该规模，合并全部七对运行后，首条追加为 4.63 / 3.77 ms，结束追加为 13.19 / 12.97 ms。完整发布的耗时波动较大，暂不能认为这一环节有稳定提速。

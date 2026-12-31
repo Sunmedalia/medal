@@ -42,21 +42,36 @@ pub async fn truncate_tool_output(
     call_id: &ToolCallId,
     config: &TruncationConfig,
 ) -> ToolOutput {
-    let mut combined = String::new();
+    // 先按原有的换行拼接规则计长，未超限时不分配合并字符串。
+    let mut original_bytes = 0;
     for block in &output.content {
         if let ToolOutputBlock::Text { text } = block {
-            if !combined.is_empty() {
-                combined.push('\n');
-            }
-            combined.push_str(text);
+            original_bytes += usize::from(original_bytes > 0) + text.len();
         }
     }
-
-    let original_bytes = combined.len();
     if original_bytes <= config.max_inline_bytes {
         return output;
     }
 
+    // 单文本块（包括大型 diff）直接移动；多块只为余下的内容扩容一次。
+    let mut combined = String::new();
+    let mut non_text_blocks = Vec::new();
+    for block in output.content {
+        match block {
+            ToolOutputBlock::Text { text } if combined.is_empty() => {
+                combined = text;
+                if !combined.is_empty() {
+                    combined.reserve_exact(original_bytes - combined.len());
+                }
+            }
+            ToolOutputBlock::Text { text } => {
+                combined.push('\n');
+                combined.push_str(&text);
+            }
+            other => non_text_blocks.push(other),
+        }
+    }
+    debug_assert_eq!(combined.len(), original_bytes);
     let kept_text = slice_head_and_tail(&combined, config.max_inline_bytes);
     let kept_bytes = kept_text.len();
 
@@ -65,12 +80,7 @@ pub async fn truncate_tool_output(
         None => None,
     };
 
-    let non_text_blocks: Vec<ToolOutputBlock> = output
-        .content
-        .into_iter()
-        .filter(|block| !matches!(block, ToolOutputBlock::Text { .. }))
-        .collect();
-
+    drop(combined);
     let mut content = Vec::with_capacity(2 + non_text_blocks.len());
     content.push(ToolOutputBlock::Text { text: kept_text });
     content.push(ToolOutputBlock::TruncatedNotice {
@@ -257,6 +267,33 @@ mod tests {
         let out = ToolOutput::text("hello world");
         let res = truncate_tool_output(out.clone(), &call_id, &TruncationConfig::default()).await;
         assert_eq!(res, out);
+    }
+
+    #[tokio::test]
+    async fn multiple_blocks_preserve_empty_text_separators_and_exact_limit() {
+        let dir = tempdir().unwrap();
+        let id = ToolCallId::new("multi").unwrap();
+        let mut out = ToolOutput::text("");
+        out.content
+            .extend(["甲", "", "b", ""].map(ToolOutputBlock::text));
+        let expected = "甲\n\nb\n";
+        let mut config = TruncationConfig {
+            max_inline_bytes: expected.len(),
+            spill_dir: Some(dir.path().to_owned()),
+        };
+        assert_eq!(truncate_tool_output(out.clone(), &id, &config).await, out);
+        config.max_inline_bytes -= 1;
+        let result = truncate_tool_output(out, &id, &config).await;
+        let ToolOutputBlock::TruncatedNotice {
+            original_bytes,
+            spill_path: Some(path),
+            ..
+        } = &result.content[1]
+        else {
+            panic!("missing spill notice");
+        };
+        assert_eq!(*original_bytes, expected.len());
+        assert_eq!(tokio::fs::read_to_string(path).await.unwrap(), expected);
     }
 
     #[tokio::test]
