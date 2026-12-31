@@ -1,4 +1,6 @@
 //! Trusted, user-selected reviewer configuration. Project files cannot install hooks.
+pub(crate) mod codex;
+mod external;
 pub(crate) mod pi;
 use crate::{
     cli::{Cli, CliCommand},
@@ -29,6 +31,10 @@ pub enum Fallback {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Reviewer {
+    Codex {
+        command: Option<PathBuf>,
+        model: String,
+    },
     Pi {
         command: Option<PathBuf>,
         provider: String,
@@ -116,6 +122,7 @@ pub(crate) fn resolve(
 impl Reviewer {
     pub(crate) fn description(&self) -> String {
         match self {
+            Self::Codex { model, .. } => format!("Codex · {model}"),
             Self::Pi {
                 provider, model, ..
             } => format!("Pi · {provider}/{model}"),
@@ -232,6 +239,9 @@ pub(crate) fn build(
     }
     let settings = &cfg.approval;
     let provider: Arc<dyn ApprovalProvider> = match settings.selected(name)? {
+        Reviewer::Codex { command, model } => {
+            Arc::new(codex::reviewer(cfg, name, command.as_deref(), model)?)
+        }
         Reviewer::Pi {
             command,
             provider,

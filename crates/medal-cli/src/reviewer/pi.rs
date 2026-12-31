@@ -1,11 +1,10 @@
 //! Pi owns its catalog and credentials. Do not load workspace resources or tools.
-use super::{CliError, ResolvedConfig, trusted_path};
-use medal_app::approval::{CommandReviewer, REVIEW_SYSTEM_PROMPT};
-use std::{
-    path::{Path, PathBuf},
-    process::Stdio,
-    time::Duration,
+use super::{
+    CliError, ResolvedConfig,
+    external::{self, valid_id},
 };
+use medal_app::approval::{CommandReviewer, REVIEW_SYSTEM_PROMPT};
+use std::path::{Path, PathBuf};
 
 const FLAGS: &[&str] = &[
     "--offline",
@@ -21,37 +20,9 @@ const FLAGS: &[&str] = &[
 ];
 
 fn base(cfg: &ResolvedConfig, command: Option<&Path>) -> Result<CommandReviewer, CliError> {
-    let paths = std::env::var_os("PATH").unwrap_or_default();
-    let dirs = std::env::split_paths(&paths)
-        .filter(|path| path.is_absolute())
-        .filter_map(|path| path.canonicalize().ok())
-        .filter(|path| {
-            !path.starts_with(&cfg.workspace_root)
-                && !cfg
-                    .sandbox_prefs
-                    .extra_writable_paths
-                    .iter()
-                    .any(|p| p.canonicalize().is_ok_and(|p| path.starts_with(p)))
-        })
-        .collect::<Vec<_>>();
-    let executable = if let Some(path) = command {
-        trusted_path(cfg, path)?
-    } else {
-        dirs.iter()
-            .map(|dir| dir.join("pi"))
-            .find_map(|p| trusted_path(cfg, &p).ok())
-            .ok_or_else(|| CliError::Config(
-                "Pi not found outside the workspace. Install pi or set the absolute command in your approval profile.".into()
-            ))?
-    };
-    let search_path = std::env::join_paths(dirs).map_err(|e| CliError::Config(e.to_string()))?;
-    Ok(CommandReviewer {
-        name: "pi".into(),
-        executable,
-        args: FLAGS.iter().map(|s| (*s).to_owned()).collect(),
-        pass_env: vec!["HOME".into(), "PI_CODING_AGENT_DIR".into()],
-        search_path: Some(search_path),
-    })
+    let mut hook = external::command(cfg, command, "pi", "PI_CODING_AGENT_DIR")?;
+    hook.args.extend(FLAGS.iter().map(|s| (*s).to_owned()));
+    Ok(hook)
 }
 
 pub(super) fn reviewer(
@@ -84,13 +55,6 @@ pub(super) fn reviewer(
     Ok(hook)
 }
 
-fn valid_id(id: &str) -> bool {
-    !id.is_empty()
-        && !id.starts_with('-')
-        && id.len() <= 256
-        && !id.chars().any(|c| c.is_control() || c.is_whitespace())
-}
-
 fn parse_models(raw: &str) -> Vec<(String, String)> {
     raw.lines()
         .filter_map(|line| {
@@ -121,15 +85,9 @@ pub(crate) async fn models(
     command: Option<&Path>,
 ) -> Result<Vec<(String, String)>, CliError> {
     let hook = base(cfg, command)?;
-    let mut process = hook
-        .process()
-        .map_err(|e| CliError::Config(e.to_string()))?;
-    process.arg("--list-models").stdin(Stdio::null());
-    let output = tokio::time::timeout(Duration::from_secs(6), process.output())
-        .await
-        .map_err(|_| CliError::Config("Pi model lookup timed out".into()))??;
-    let models = parse_models(&String::from_utf8_lossy(&output.stdout));
-    if !output.status.success() || models.is_empty() {
+    let bytes = external::catalog(&hook, &["--list-models"]).await?;
+    let models = parse_models(&String::from_utf8_lossy(&bytes));
+    if models.is_empty() {
         return Err(CliError::Config(
             "Pi returned no usable models. Check pi --list-models and pi auth login.".into(),
         ));

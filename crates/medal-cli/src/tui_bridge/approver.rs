@@ -3,12 +3,13 @@ use super::{BridgeCtx, current_terminal_width, slash::emit_slash_notice};
 use crate::{
     controller::SessionController,
     error::CliError,
-    reviewer::{Reviewer, pi},
+    reviewer::{Reviewer, codex, pi},
     tui_ops,
 };
 use medal_protocol::PolicyMode;
 use medal_tui::{QuickSelectItem, QuickSelectOverlayState, TuiEvent};
 
+const CODEX: &str = "tui-codex";
 const PI: &str = "tui-pi";
 const MEDAL: &str = "tui-medal";
 
@@ -29,6 +30,7 @@ fn choices(ctrl: &SessionController) -> QuickSelectOverlayState {
     for (key, label, desc) in [
         (MEDAL, "Medal model", "Choose a separate reviewer"),
         (PI, "Pi model", "Choose from pi --list-models"),
+        (CODEX, "Codex model", "Choose from codex debug models"),
     ] {
         let description = cfg
             .providers
@@ -47,7 +49,8 @@ fn choices(ctrl: &SessionController) -> QuickSelectOverlayState {
         });
     }
     for (name, profile) in &cfg.providers {
-        if name == "human" || (matches!(name.as_str(), PI | MEDAL) && *name == cfg.provider) {
+        if name == "human" || (matches!(name.as_str(), PI | MEDAL | CODEX) && *name == cfg.provider)
+        {
             continue;
         }
         items.push(QuickSelectItem {
@@ -69,16 +72,21 @@ fn choices(ctrl: &SessionController) -> QuickSelectOverlayState {
     )
 }
 
-fn pi_path(ctrl: &SessionController) -> Option<&std::path::Path> {
-    match ctrl.cfg.approval.providers.get(PI) {
-        Some(Reviewer::Pi { command, .. }) => command.as_deref(),
+fn cli_path<'a>(ctrl: &'a SessionController, source: &str) -> Option<&'a std::path::Path> {
+    match (source, ctrl.cfg.approval.providers.get(source)) {
+        (PI, Some(Reviewer::Pi { command, .. }))
+        | (CODEX, Some(Reviewer::Codex { command, .. })) => command.as_deref(),
         _ => None,
     }
 }
 
 async fn model_choices(ctrl: &SessionController, source: &str) -> Result<TuiEvent, CliError> {
     let (title, models) = match source {
-        PI => ("Pi", pi::models(&ctrl.cfg, pi_path(ctrl)).await?),
+        CODEX => (
+            "Codex",
+            codex::models(&ctrl.cfg, cli_path(ctrl, CODEX)).await?,
+        ),
+        PI => ("Pi", pi::models(&ctrl.cfg, cli_path(ctrl, PI)).await?),
         MEDAL => (
             "Medal",
             tui_ops::collect_model_options_with_auth(ctrl)
@@ -99,6 +107,7 @@ async fn model_choices(ctrl: &SessionController, source: &str) -> Result<TuiEven
         .into_iter()
         .map(|(provider, model)| {
             let is_active = match (source, current) {
+                (CODEX, Some(Reviewer::Codex { model: m, .. })) => m == &model,
                 (
                     PI,
                     Some(Reviewer::Pi {
@@ -140,8 +149,14 @@ fn profile(
 ) -> Result<Reviewer, CliError> {
     let previous = ctrl.cfg.approval.providers.get(source);
     match (source, previous) {
+        (CODEX, None | Some(Reviewer::Codex { .. })) if provider == "codex" => {
+            Ok(Reviewer::Codex {
+                command: Some(codex::executable(&ctrl.cfg, cli_path(ctrl, CODEX))?),
+                model: model.to_owned(),
+            })
+        }
         (PI, None | Some(Reviewer::Pi { .. })) => Ok(Reviewer::Pi {
-            command: Some(pi::executable(&ctrl.cfg, pi_path(ctrl))?),
+            command: Some(pi::executable(&ctrl.cfg, cli_path(ctrl, PI))?),
             provider: provider.to_owned(),
             model: model.to_owned(),
         }),

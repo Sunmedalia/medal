@@ -9,9 +9,29 @@ Medal 默认使用原有人工审批流程。要让另一个模型逐次判断�
 - **Human** 恢复人工审批。
 - **Medal model** 从 Medal 中已配置的模型选择一个独立审批模型，使用用户级凭据与网关。
 - **Pi model** 调用本机 `pi --list-models` 获取目录，使用 Pi 自己的登录状态。输入提供商或模型名进行模糊搜索。列表中的模型可能受额度和服务状态限制。
+- **Codex model** 调用本机 `codex debug models` 列出可见模型，使用 Codex 自己的登录状态。输入模型名搜索。
 - 已配置的命名审批器也会出现在菜单里，可以直接选择。
 
-选择后立即生效，执行模型保持不变。默认保存至 `~/.medal/config.toml`，显式指定 `--config` 时保存到该文件，`--ephemeral` 仅更改当前会话。图形菜单管理 `tui-medal` 和 `tui-pi` 两个配置名。直接输入带名字的 `/approver <name>` 只切换当前会话。
+选择后立即生效，执行模型保持不变。默认保存至 `~/.medal/config.toml`，显式指定 `--config` 时保存到该文件，`--ephemeral` 仅更改当前会话。图形菜单管理 `tui-medal`、`tui-pi` 和 `tui-codex`。直接输入带名字的 `/approver <name>` 只切换当前会话。
+
+## 用 Codex 进行审批
+
+运行 `codex login status` 确认已登录，再从 `/approver → Codex model` 选择模型。也可手动设置，示例中的模型名请替换为本机 `codex debug models` 返回的可用 slug。
+
+```toml
+[approval]
+provider = "tui-codex"
+timeout_secs = 30
+
+[approval.providers.tui-codex]
+type = "codex"
+model = "example-model"
+# command = "/absolute/path/to/codex"
+```
+
+每次审批启动独立的 `codex exec`，通过 stdin 发送请求。审批进程使用只读沙箱和临时会话，忽略用户配置与规则，禁用 Shell 工具、联网搜索、插件、Hooks 和子代理。它继承 HOME、CODEX_HOME 和过滤后的 PATH，审批上下文会发送给所选模型服务。Medal 不统计此进程的模型用量。
+
+已验证 Codex CLI 0.180.0。若模型不可用、CLI 不支持所需参数或回复格式异常，默认拒绝。用 `/approvals` 查看结果，必要时以 `--approver human` 恢复人工审批。
 
 ## 用 Pi 进行审批
 
