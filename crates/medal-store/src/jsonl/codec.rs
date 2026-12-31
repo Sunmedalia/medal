@@ -8,8 +8,8 @@ use medal_core::StoreError;
 use medal_protocol::{PROTOCOL_SCHEMA_VERSION, SessionEntry, SessionId};
 
 use crate::index::{
-    FileStamp, IndexLoadState, SessionIndex, load_index_from_disk, lock_read_retry,
-    session_file_key, sync_dir_best_effort, with_write_lock,
+    FileStamp, INDEX_FILE_NAME, IndexLoadState, SessionIndex, load_index_from_disk,
+    lock_read_retry, session_file_key, sync_dir_best_effort, with_write_lock,
 };
 
 // 小日志在持锁期间只复制快照；大日志在读锁内逐行解析，避免整份原文与对象同时驻留。
@@ -77,6 +77,7 @@ pub(super) fn load_entries_blocking(
 
 pub(super) fn scan_session_dir(
     root_dir: &Path,
+    prefix: Option<&str>,
 ) -> Result<Option<(Vec<DiscoveredSessionFile>, SessionIndex, IndexLoadState)>, StoreError> {
     let entries = match std::fs::read_dir(root_dir) {
         Ok(rd) => rd,
@@ -91,29 +92,37 @@ pub(super) fn scan_session_dir(
         }
     };
 
-    let (index, load_state) = load_index_from_disk(root_dir);
     let mut discovered = Vec::new();
 
     for entry_res in entries {
         let dir_entry = entry_res.map_err(|err| StoreError::Io {
             message: format!("failed to read directory entry: {err}"),
         })?;
-        let path = dir_entry.path();
-        if path.extension().and_then(|s| s.to_str()) != Some("jsonl") {
+        let Ok(name) = dir_entry.file_name().into_string() else {
             continue;
-        }
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        };
+        let Some(stem) = name.strip_suffix(".jsonl") else {
             continue;
         };
         let Ok(session_id) = stem.parse::<SessionId>() else {
             continue;
         };
-        let meta = match std::fs::metadata(&path) {
+        if prefix.is_some_and(|p| !session_id.matches_prefix(p)) {
+            continue;
+        }
+        // 保留原有跟随符号链接的行为，普通文件不必拼接完整路径。
+        let meta = match dir_entry.metadata().and_then(|meta| {
+            if meta.is_symlink() {
+                std::fs::metadata(dir_entry.path())
+            } else {
+                Ok(meta)
+            }
+        }) {
             Ok(meta) => meta,
             Err(err) if err.kind() == ErrorKind::NotFound => continue,
             Err(err) => {
                 tracing::warn!(
-                    path = %path.display(),
+                    path = %dir_entry.path().display(),
                     error = %err,
                     "skipping unreadable session file metadata during list_sessions"
                 );
@@ -125,11 +134,31 @@ pub(super) fn scan_session_dir(
         }
         discovered.push(DiscoveredSessionFile {
             session_id,
-            key: session_file_key(&session_id),
+            key: if stem.len() == 36 && !stem.bytes().any(|b| b.is_ascii_uppercase()) {
+                name
+            } else {
+                session_file_key(&session_id)
+            },
             stamp: FileStamp::from_metadata(&meta),
         });
     }
 
+    if prefix.is_some() && discovered.is_empty() {
+        return Ok(None);
+    }
+    // 单个小日志比完整大索引便宜，仍走带锁的日志校验，不凭文件名判断可用性。
+    if prefix.is_some()
+        && let [file] = discovered.as_slice()
+        && file.stamp.size <= 64 * 1024
+        && std::fs::metadata(root_dir.join(INDEX_FILE_NAME)).is_ok_and(|m| m.len() >= 1024 * 1024)
+    {
+        return Ok(Some((
+            discovered,
+            SessionIndex::default(),
+            IndexLoadState::Missing,
+        )));
+    }
+    let (index, load_state) = load_index_from_disk(root_dir);
     Ok(Some((discovered, index, load_state)))
 }
 

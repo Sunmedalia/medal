@@ -44,6 +44,14 @@ macro_rules! define_uuid_id {
                 Self(uuid)
             }
 
+            /// 按显示时的带连字符 UUID 匹配前缀，忽略 ASCII 大小写。
+            #[must_use]
+            pub fn matches_prefix(self, prefix: &str) -> bool {
+                self.0.hyphenated().encode_lower(&mut [0; 36])
+                    .get(..prefix.len())
+                    .is_some_and(|part| part.eq_ignore_ascii_case(prefix))
+            }
+
             /// 获取底层 [`Uuid`] 值。
             pub const fn as_uuid(self) -> Uuid {
                 self.0
