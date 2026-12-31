@@ -192,12 +192,18 @@ pub(super) fn handle_skills_cmd<S: CommandSink>(
         let mut parts = raw.split_whitespace();
         let sub = parts.next().unwrap_or("");
         if sub.eq_ignore_ascii_case("reload") {
+            if parts.next().is_some() {
+                return Err(CliError::Parse("usage: /skills reload".to_owned()));
+            }
             return Ok(CommandAction::ReloadSkills);
         }
         if sub.eq_ignore_ascii_case("show") {
             let Some(name) = parts.next() else {
                 return Err(CliError::Parse("usage: /skills show <name>".to_owned()));
             };
+            if parts.next().is_some() {
+                return Err(CliError::Parse("usage: /skills show <name>".to_owned()));
+            }
             let report = format_skill_detail(&ctx.cfg.skills, name)?;
             ctx.renderer.write_plain(&report)?;
             return Ok(CommandAction::Continue);
@@ -206,6 +212,9 @@ pub(super) fn handle_skills_cmd<S: CommandSink>(
             return Err(CliError::Parse(format!(
                 "unknown /skills subcommand '{sub}'; expected list, show <name>, or reload"
             )));
+        }
+        if parts.next().is_some() {
+            return Err(CliError::Parse("usage: /skills list".to_owned()));
         }
     }
 

@@ -489,17 +489,18 @@ impl SessionController {
         next_cfg.system_prompt = next_system_prompt;
 
         let next_external_roots = next_cfg.external_skill_roots();
-        let next_records = skill_records_from_skills(&next_cfg.skills);
+        let next_records = if next_cfg.load_skills {
+            skill_records_from_skills(&next_cfg.skills)
+        } else {
+            Vec::new()
+        };
         let next_has_model_skills =
             next_cfg.load_skills && next_records.iter().any(|r| !r.disable_model_invocation);
         let needs_runtime_reconfigure = next_external_roots.as_slice()
             != self.wired.applied_external_skill_roots()
             || next_has_model_skills != self.wired.has_load_skill_tool();
 
-        let prev_records = self.wired.skill_store().list();
-        self.wired.skill_store().set(next_records);
-
-        let runtime_reconfigure_ok = if needs_runtime_reconfigure {
+        let applied_live = if needs_runtime_reconfigure {
             let live_provider = self.wired.provider();
             match Box::pin(self.commit_runtime(
                 next_cfg.clone(),
@@ -509,12 +510,15 @@ impl SessionController {
             ))
             .await
             {
-                Ok(_) => true,
+                Ok(_) => self
+                    .wired
+                    .handle
+                    .update_system_prompt(self.cfg.system_prompt.clone())
+                    .await
+                    .is_ok(),
                 Err(err) => {
-                    // 运行时拒绝或重建失败时回滚共享 SkillStore，防止 live 工具尝试打开未入白名单的外部路径，
-                    // 同时保留 `wired` 中的已生效基线以便下次 `/skills reload` 自动重试；
-                    // `self.cfg` 仍更新为新配置，供后续 `/new` 会话直接生效。
-                    self.wired.skill_store().set(prev_records);
+                    // `commit_runtime` 失败时已自动回滚共享 SkillStore，并保留 `wired` 已生效基线以便下次重试；
+                    // 仅更新 `self.cfg` 供后续 `/new` 会话直接生效。
                     tracing::warn!(%err, "failed to reconfigure runtime after skill reload; keeping live sandbox/tools unchanged until retry or /new");
                     self.cfg = next_cfg;
                     false
@@ -522,15 +526,17 @@ impl SessionController {
             }
         } else {
             self.cfg = next_cfg;
-            true
-        };
-        let applied_live = runtime_reconfigure_ok
-            && self
+            let prompt_ok = self
                 .wired
                 .handle
                 .update_system_prompt(self.cfg.system_prompt.clone())
                 .await
                 .is_ok();
+            if prompt_ok {
+                self.wired.skill_store().set(next_records);
+            }
+            prompt_ok
+        };
 
         let custom_cmds = discover_custom_commands(&self.cfg.medal_home, &self.cfg.workspace_root);
         self.registry =

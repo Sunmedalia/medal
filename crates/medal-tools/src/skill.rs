@@ -146,6 +146,10 @@ impl TypedTool for LoadSkillTool {
         ctx: ToolContext,
         args: Self::Args,
     ) -> Result<ToolOutput, ToolError> {
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+
         let requested = args.name.trim();
         if requested.is_empty() {
             return Err(ToolError::InvalidInput {
@@ -175,12 +179,22 @@ impl TypedTool for LoadSkillTool {
         }
 
         let sandbox = Arc::clone(&ctx.sandbox);
+        let skill_dir = record.dir.clone();
         let skill_path = record.skill_md_path.clone();
+        let skill_name = record.name.clone();
         let (raw_text, truncated) = tokio::task::spawn_blocking(move || {
-            let (_, mut file) = sandbox
+            let (opened_path, mut file) = sandbox
                 .open_file_read(&skill_path)
                 .map_err(|err| map_sandbox_err(&err))?;
-            read_utf8_prefix(&mut file, MAX_SKILL_READ_BYTES, &skill_path)
+            let canon_dir = std::fs::canonicalize(&skill_dir).unwrap_or(skill_dir);
+            if !opened_path.starts_with(&canon_dir) {
+                return Err(ToolError::ExecutionFailed {
+                    message: format!(
+                        "skill '{skill_name}' SKILL.md resolved outside its skill directory"
+                    ),
+                });
+            }
+            read_utf8_prefix(&mut file, MAX_SKILL_READ_BYTES, &opened_path)
         })
         .await
         .map_err(|err| ToolError::Internal {
@@ -456,5 +470,60 @@ mod tests {
             strip_yaml_frontmatter("---\n---\n# Title\n---\nFooter"),
             "# Title\n---\nFooter"
         );
+    }
+
+    #[tokio::test]
+    async fn load_skill_respects_cancellation_and_rejects_symlink_escape_to_workspace_file() {
+        let ws = tempdir().unwrap();
+        let skill_dir = ws.path().join(".medal/skills/demo");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        let other_file = ws.path().join("secret.txt");
+        std::fs::write(&other_file, "workspace secret").unwrap();
+        let md_path = skill_dir.join("SKILL.md");
+        std::fs::write(&md_path, "safe body").unwrap();
+
+        let store = Arc::new(SkillStore::with_records(vec![SkillRecord {
+            name: "demo".to_owned(),
+            scope_label: "project:medal".to_owned(),
+            description: "demo".to_owned(),
+            dir: std::fs::canonicalize(&skill_dir).unwrap(),
+            skill_md_path: std::fs::canonicalize(&md_path).unwrap(),
+            bundled_files: Vec::new(),
+            disable_model_invocation: false,
+        }]));
+        let tool = LoadSkillTool::new(store);
+
+        let cancelled_ctx = make_ctx(ws.path(), None);
+        cancelled_ctx.cancel.cancel();
+        let cancel_err = tool
+            .execute_typed(
+                cancelled_ctx,
+                LoadSkillArgs {
+                    name: "demo".to_owned(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(cancel_err, ToolError::Cancelled));
+
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&md_path).unwrap();
+            std::os::unix::fs::symlink(&other_file, &md_path).unwrap();
+            let swap_err = tool
+                .execute_typed(
+                    make_ctx(ws.path(), None),
+                    LoadSkillArgs {
+                        name: "demo".to_owned(),
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                swap_err
+                    .to_string()
+                    .contains("resolved outside its skill directory")
+            );
+        }
     }
 }

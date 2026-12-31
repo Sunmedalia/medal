@@ -576,6 +576,9 @@ pub struct ResolvedConfig {
 impl ResolvedConfig {
     /// 返回位于工作区根目录之外的已发现 Skill 物理目录（供沙箱注册为只读白名单，避免覆盖工作区写权限）。
     pub fn external_skill_roots(&self) -> Vec<PathBuf> {
+        if !self.load_skills {
+            return Vec::new();
+        }
         let canon_ws = std::fs::canonicalize(&self.workspace_root)
             .unwrap_or_else(|_| self.workspace_root.clone());
         let mut roots = Vec::new();
