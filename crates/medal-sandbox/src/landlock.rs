@@ -170,9 +170,8 @@ pub struct LandlockSandbox {
 impl LandlockSandbox {
     /// 创建绑定到指定工作区根目录的 [`LandlockSandbox`]。
     pub fn new(workspace_root: &Path, mut config: LandlockConfig) -> Result<Self, SandboxError> {
-        let guard = WorkspacePathGuard::new(workspace_root)?
-            .with_read_only_roots(config.extra_read_only_paths.clone());
-        let canon_ws = guard.canonical_root().to_path_buf();
+        let base_guard = WorkspacePathGuard::new(workspace_root)?;
+        let canon_ws = base_guard.canonical_root().to_path_buf();
         let mut allow_reads = Vec::new();
         for raw in std::mem::take(&mut config.allow_read_paths) {
             for resolved in expand_allow_read_paths(&raw, &canon_ws) {
@@ -201,40 +200,85 @@ impl LandlockSandbox {
             config.denied_read_paths = default_denied_read_paths(&canon_ws);
         }
         config.denied_read_paths.retain(|denied| {
+            let resolved = crate::env::canonicalize_or_parent(denied);
             !config
                 .allow_read_paths
                 .iter()
-                .any(|allowed| denied == allowed || denied.starts_with(allowed))
-                && !config.allow_unix_sockets.contains(denied)
+                .any(|allowed| resolved == *allowed || resolved.starts_with(allowed))
+                && !config.allow_unix_sockets.contains(&resolved)
         });
+        let resolved_denied: Vec<PathBuf> = config
+            .denied_read_paths
+            .iter()
+            .map(|p| crate::env::canonicalize_or_parent(p))
+            .collect();
+        let safe_extra_ro: Vec<PathBuf> = config
+            .extra_read_only_paths
+            .iter()
+            .filter(|raw| {
+                let resolved = crate::env::canonicalize_or_parent(raw);
+                !canon_ws.starts_with(&resolved)
+                    && !resolved_denied
+                        .iter()
+                        .any(|denied| denied == &resolved || denied.starts_with(&resolved))
+            })
+            .cloned()
+            .collect();
+        let guard = base_guard.with_read_only_roots(safe_extra_ro);
         Ok(Self { guard, config })
     }
 
     /// 导出结构化 Landlock + Seccomp 策略描述（便于审计日志、诊断与辅助执行器消费）。
     pub fn build_policy_descriptor(&self, allow_network: bool) -> BTreeMap<String, Vec<String>> {
         let mut map = BTreeMap::new();
-        let writable_paths = if self.config.read_only_workspace {
+        let canon_ws = self.guard.canonical_root();
+        let mut writable_roots: Vec<PathBuf> = if self.config.read_only_workspace {
             Vec::new()
         } else {
             let mut rw = vec![
-                self.guard.canonical_root().display().to_string(),
-                "/tmp".to_owned(),
+                canon_ws.to_path_buf(),
+                crate::env::canonicalize_or_parent(Path::new("/tmp")),
             ];
+            for p in &self.config.extra_writable_paths {
+                rw.push(crate::env::canonicalize_or_parent(p));
+            }
+            rw
+        };
+        let writable_paths = if self.config.read_only_workspace {
+            Vec::new()
+        } else {
+            let mut rw = vec![canon_ws.display().to_string(), "/tmp".to_owned()];
             for p in &self.config.extra_writable_paths {
                 rw.push(p.display().to_string());
             }
             rw
         };
-        let mut read_only_paths: Vec<String> = self
+        if !self.config.read_only_workspace {
+            writable_roots.push(PathBuf::from("/tmp"));
+        }
+        let resolved_denied: Vec<PathBuf> = self
             .config
-            .extra_read_only_paths
+            .denied_read_paths
             .iter()
+            .map(|p| crate::env::canonicalize_or_parent(p))
+            .collect();
+        let mut read_only_paths: Vec<String> = self
+            .guard
+            .extra_read_only_roots()
+            .iter()
+            .filter(|ro_root| {
+                !canon_ws.starts_with(ro_root)
+                    && !writable_roots.iter().any(|w| w.starts_with(ro_root))
+                    && !resolved_denied
+                        .iter()
+                        .any(|denied| ro_root.starts_with(denied) || denied.starts_with(ro_root))
+            })
             .chain(self.config.protected_read_only_subpaths.iter())
             .map(|p| {
                 if p.is_absolute() {
                     p.display().to_string()
                 } else {
-                    self.guard.canonical_root().join(p).display().to_string()
+                    canon_ws.join(p).display().to_string()
                 }
             })
             .collect();
@@ -572,5 +616,57 @@ mod tests {
                 .is_err()
         );
         assert_eq!(ro_sb.build_policy_descriptor(false)["rw_paths"].len(), 0);
+    }
+
+    #[test]
+    fn landlock_policy_skips_extra_ro_paths_inside_denied_or_enclosing_ws() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let ws = repo.join("sub");
+        let fake_home = tmp.path().join("fake_home");
+        let fake_claude = fake_home.join(".claude");
+        let skill_dir = fake_claude.join("skills/my-skill");
+        let writable_parent = tmp.path().join("writable_root");
+        let writable_child = writable_parent.join("cache");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::create_dir_all(&writable_child).unwrap();
+        let skill_md = skill_dir.join("SKILL.md");
+        let cred_file = fake_claude.join("credentials.json");
+        std::fs::write(&skill_md, "body").unwrap();
+        std::fs::write(&cred_file, "secret").unwrap();
+
+        let sb = LandlockSandbox::new(
+            &ws,
+            LandlockConfig {
+                extra_writable_paths: vec![writable_child],
+                extra_read_only_paths: vec![
+                    skill_dir.clone(),
+                    fake_claude.clone(),
+                    fake_home,
+                    repo.clone(),
+                    writable_parent.clone(),
+                ],
+                denied_read_paths: vec![fake_claude],
+                ..LandlockConfig::default()
+            },
+        )
+        .unwrap();
+
+        assert!(sb.open_file_read(&skill_md).is_ok());
+        assert!(sb.open_file_read(&cred_file).is_err());
+        let desc = sb.build_policy_descriptor(false);
+        let canon_skill = std::fs::canonicalize(&skill_dir)
+            .unwrap()
+            .display()
+            .to_string();
+        let canon_repo = std::fs::canonicalize(&repo).unwrap().display().to_string();
+        let canon_writable_parent = std::fs::canonicalize(&writable_parent)
+            .unwrap()
+            .display()
+            .to_string();
+        assert!(!desc["ro_paths"].contains(&canon_skill));
+        assert!(!desc["ro_paths"].contains(&canon_repo));
+        assert!(!desc["ro_paths"].contains(&canon_writable_parent));
     }
 }

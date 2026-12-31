@@ -45,7 +45,7 @@ pub struct ComposerRenderCtx<'a> {
     pub busy: bool,
     /// 当前模型的 Provider 凭据是否已配置就绪。
     pub provider_ready: bool,
-    /// 当前权限策略模式（驱动细线微妙着色与 Plan/YOLO 标签）。
+    /// 当前权限策略模式，用于在绕过审批时给输入提示符着色。
     pub policy_mode: PolicyMode,
     /// 当前斜杠命令内联参数提示（灰字占位，如 `"[focus]"`）。
     pub inline_hint: Option<&'a str>,

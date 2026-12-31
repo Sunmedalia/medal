@@ -312,6 +312,7 @@ fn tui_reset_session_before_flush_preserves_resume_and_fallback_notices() {
         memory_count: 0,
         builtin_command_count: 1,
         custom_command_count: 0,
+        skill_count: 0,
     };
     let mut state = TuiState::new(tui_cfg, session_info.clone(), Vec::new(), Vec::new(), 100);
     let mut sink = TuiCommandSink::new(None, "resume", false);
@@ -336,6 +337,7 @@ fn tui_reset_session_before_flush_preserves_resume_and_fallback_notices() {
         memory_count: 0,
         builtin_command_count: 1,
         custom_command_count: 0,
+        skill_count: 0,
     };
     state.apply_tui_event(
         TuiEvent::ResetSession {

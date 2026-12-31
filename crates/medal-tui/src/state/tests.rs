@@ -38,6 +38,7 @@ fn test_state() -> TuiState {
         memory_count: 1,
         builtin_command_count: 29,
         custom_command_count: 0,
+        skill_count: 0,
     };
     let sess = TuiSessionInfo {
         session_id: SessionId::new(),
@@ -198,7 +199,7 @@ fn read_only_sandbox_blocks_mode_cycling_and_auto_edit_approval() {
 }
 
 #[test]
-fn idle_viewport_hides_slash_hints_until_slash_and_confirms_quit() {
+fn idle_viewport_hints_at_commands_and_confirms_quit() {
     let mut state = test_state();
     let _ = state.take_pending_scrollback();
     let mut term = InlineTerminal::new(TestSurface::new(100, 30)).unwrap();
@@ -212,7 +213,7 @@ fn idle_viewport_hides_slash_hints_until_slash_and_confirms_quit() {
         .map(|y| term.surface().row_text(y))
         .collect::<String>();
     assert!(!idle.contains("/help"));
-    assert_eq!(idle.matches('/').count(), 0);
+    assert!(idle.contains("/ for commands"));
     state.handle_key(key(KeyCode::Char('/')), 100, 30);
     assert!(state.autocomplete.visible);
     assert!(
@@ -405,8 +406,8 @@ fn shell_approval_pages_show_command_tail_and_reset_for_next_request() {
             .collect::<String>()
     };
     let first = render(&state);
-    assert!(first.contains("allow_network: true"));
-    assert!(first.contains("cwd: \"src\""));
+    assert!(first.contains("+ Net") && first.contains("1/2"));
+    assert!(first.contains("Folder  \"src\""));
     assert!(first.contains("PgUp/PgDn"));
     assert!(!first.contains("LAST"));
     assert_eq!(state.handle_key(key(KeyCode::PageDown), 32, 20), Vec::new());
@@ -416,7 +417,7 @@ fn shell_approval_pages_show_command_tail_and_reset_for_next_request() {
     state.handle_key(key(KeyCode::PageDown), 32, 20);
     state.handle_key(key(KeyCode::Char('n')), 32, 20);
     let second = render(&state);
-    assert!(second.contains("allow_network: false"));
+    assert!(second.contains("No net"));
     assert!(second.contains("$ echo ok"));
 }
 
@@ -478,7 +479,8 @@ fn edit_and_reason_paging_and_zero_preview_height_work() {
     let before_reason_pgup = render(&state, 8);
     state.handle_key(key(KeyCode::PageUp), 44, 20);
     assert_ne!(render(&state, 8), before_reason_pgup);
-    let zero_preview = render(&state, 6);
+    assert!(render(&state, 6).contains("PgUp/PgDn"));
+    let zero_preview = render(&state, 2);
     assert!(!zero_preview.contains("PgUp/PgDn"));
 }
 
@@ -2358,7 +2360,7 @@ fn model_picker_guides_to_login_when_unauthenticated_and_widens_discovered_only_
 }
 
 #[test]
-fn settings_effort_row_renders_with_per_level_colors() {
+fn settings_effort_row_uses_stable_color_and_distinct_levels_in_auto() {
     use medal_core::CacheTtl;
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
@@ -2412,7 +2414,7 @@ fn settings_effort_row_renders_with_per_level_colors() {
     assert!(xhigh_row.contains("●●●●○ xhigh"), "{xhigh_row}");
     assert_eq!(low_fg, st.theme.effort_low.fg);
     assert_eq!(xhigh_fg, st.theme.effort_xhigh.fg);
-    assert_ne!(low_fg, xhigh_fg);
+    assert_eq!(low_fg, xhigh_fg);
 }
 
 #[test]

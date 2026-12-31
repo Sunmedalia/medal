@@ -7,7 +7,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use crate::theme::ThemePalette;
-use crate::wrap::{VisualLineMeta, display_width, truncate_str_to_width, wrap_line_with_meta};
+use crate::wrap::{VisualLineMeta, truncate_str_to_width, wrap_line_with_meta};
 
 use super::MarkdownRenderOptions;
 use super::code_block::render_fenced_code_block_with_meta;
@@ -78,13 +78,13 @@ impl CalloutKind {
         Some((kind, rest))
     }
 
-    const fn header_badge(self) -> (&'static str, &'static str) {
+    const fn label(self) -> &'static str {
         match self {
-            Self::Note => ("ℹ", "NOTE"),
-            Self::Tip => ("✦", "TIP"),
-            Self::Important => ("⚑", "IMPORTANT"),
-            Self::Warning => ("⚠", "WARNING"),
-            Self::Caution => ("✖", "CAUTION"),
+            Self::Note => "NOTE",
+            Self::Tip => "TIP",
+            Self::Important => "IMPORTANT",
+            Self::Warning => "WARNING",
+            Self::Caution => "CAUTION",
         }
     }
 
@@ -122,9 +122,6 @@ struct MarkdownRenderer<'a> {
     quote_stack: Vec<BlockquoteFrame>,
     code_block: Option<(String, String)>,
     table_state: Option<TableBuilder>,
-    pending_heading: Option<HeadingLevel>,
-    active_heading: Option<HeadingLevel>,
-    heading_chars: usize,
     need_list_prefix: bool,
     link_stack: Vec<LinkState>,
     image_stack: Vec<LinkState>,
@@ -143,9 +140,6 @@ impl<'a> MarkdownRenderer<'a> {
             quote_stack: Vec::new(),
             code_block: None,
             table_state: None,
-            pending_heading: None,
-            active_heading: None,
-            heading_chars: 0,
             need_list_prefix: false,
             link_stack: Vec::new(),
             image_stack: Vec::new(),
@@ -197,7 +191,17 @@ impl<'a> MarkdownRenderer<'a> {
         } else if list_depth > 0 {
             let indent = "  ".repeat(list_depth.saturating_sub(1));
             let first = Span::styled(indent.clone(), self.theme.normal);
-            let cont = Span::styled(format!("{indent}  "), self.theme.normal);
+            // 有序列表的续行跟随实际序号宽度，避免 10. 之后向左错位。
+            let marker_width = self
+                .list_stack
+                .last()
+                .copied()
+                .flatten()
+                .map_or(2, |next| next.saturating_sub(1).to_string().len() + 2);
+            let cont = Span::styled(
+                format!("{indent}{}", " ".repeat(marker_width)),
+                self.theme.normal,
+            );
             self.out.extend(wrap_line_with_meta(
                 &line,
                 self.max_width,
@@ -217,29 +221,15 @@ impl<'a> MarkdownRenderer<'a> {
     }
 
     fn emit_callout_header(&mut self, kind: CalloutKind) {
-        let (icon, label) = kind.header_badge();
+        let label = kind.label();
         let style = kind.style(self.theme);
         let indent = "  ".repeat(self.list_stack.len().saturating_sub(1));
         let depth_bars = self.quote_stack.len().saturating_sub(1);
         let outer = "│ ".repeat(depth_bars);
         self.push_hard_line(Line::from(Span::styled(
-            format!("{indent}{outer}┃ {icon} {label}"),
+            format!("{indent}{outer}┃ {label}"),
             style,
         )));
-    }
-
-    fn ensure_heading_prefix(&mut self) {
-        if let Some(lvl) = self.pending_heading.take() {
-            let glyph = match lvl {
-                HeadingLevel::H1 => "▌ ",
-                HeadingLevel::H2 => "◆ ",
-                HeadingLevel::H3 => "▸ ",
-                _ => "· ",
-            };
-            self.cur_spans
-                .push(Span::styled(glyph, self.current_style()));
-            self.heading_chars = self.heading_chars.saturating_add(display_width(glyph));
-        }
     }
 
     fn handle_event(&mut self, event: Event<'_>) {
@@ -302,9 +292,6 @@ impl<'a> MarkdownRenderer<'a> {
         match tag {
             Tag::Heading { level, .. } => {
                 self.flush_paragraph();
-                self.pending_heading = Some(level);
-                self.active_heading = Some(level);
-                self.heading_chars = 0;
                 let h_style = match level {
                     HeadingLevel::H1 => self.theme.heading_1,
                     HeadingLevel::H2 => self.theme.heading_2,
@@ -401,17 +388,7 @@ impl<'a> MarkdownRenderer<'a> {
         match tag_end {
             TagEnd::Heading(_) => {
                 self.style_stack.pop();
-                self.pending_heading = None;
-                let lvl = self.active_heading.take();
                 self.flush_paragraph();
-                if lvl == Some(HeadingLevel::H1) && self.heading_chars > 0 {
-                    let rule_w = self.heading_chars.min(usize::from(self.max_width));
-                    self.push_hard_line(Line::from(Span::styled(
-                        "─".repeat(rule_w),
-                        self.theme.divider,
-                    )));
-                }
-                self.heading_chars = 0;
                 self.push_hard_line(Line::default());
             }
             TagEnd::Paragraph => {
@@ -503,10 +480,6 @@ impl<'a> MarkdownRenderer<'a> {
             self.need_list_prefix = false;
             push_list_bullet(&mut self.cur_spans, &mut self.list_stack, self.theme);
         }
-        self.ensure_heading_prefix();
-        if self.active_heading.is_some() {
-            self.heading_chars = self.heading_chars.saturating_add(display_width(&text));
-        }
         self.cur_spans.push(Span::styled(text, style));
     }
 
@@ -581,16 +554,7 @@ impl<'a> MarkdownRenderer<'a> {
             }
         }
 
-        if self.need_list_prefix {
-            self.need_list_prefix = false;
-            push_list_bullet(&mut self.cur_spans, &mut self.list_stack, self.theme);
-        }
-        self.ensure_heading_prefix();
-        if self.active_heading.is_some() {
-            self.heading_chars = self.heading_chars.saturating_add(display_width(text_slice));
-        }
-        self.cur_spans
-            .push(Span::styled(text_slice.to_owned(), self.current_style()));
+        self.push_inline_token(text_slice.to_owned(), self.current_style());
     }
 
     fn on_code(&mut self, code: &str) {
@@ -606,20 +570,7 @@ impl<'a> MarkdownRenderer<'a> {
         } else {
             format!("`{code}`")
         };
-        if let Some(tb) = &mut self.table_state {
-            tb.push_span(Span::styled(rendered, self.theme.code_inline));
-            return;
-        }
-        if self.need_list_prefix {
-            self.need_list_prefix = false;
-            push_list_bullet(&mut self.cur_spans, &mut self.list_stack, self.theme);
-        }
-        self.ensure_heading_prefix();
-        if self.active_heading.is_some() {
-            self.heading_chars = self.heading_chars.saturating_add(display_width(&rendered));
-        }
-        self.cur_spans
-            .push(Span::styled(rendered, self.theme.code_inline));
+        self.push_inline_token(rendered, self.theme.code_inline);
     }
 
     fn finish_with_meta(mut self) -> Vec<(Line<'static>, VisualLineMeta)> {

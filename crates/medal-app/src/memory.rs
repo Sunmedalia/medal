@@ -121,6 +121,16 @@ pub fn discover_memory_files(medal_home: &Path, workspace_root: &Path) -> Vec<Me
 
 /// 将基础提示词、可选追加指令与记忆文件确定性地组合为最终系统提示词。
 pub fn compose_system_prompt(base: &str, append: Option<&str>, memories: &[MemoryFile]) -> String {
+    compose_system_prompt_with_skills(base, append, memories, &[])
+}
+
+/// 将基础提示词、可选追加指令、记忆文件与 `<available_skills>` 目录确定性地组合为最终系统提示词。
+pub fn compose_system_prompt_with_skills(
+    base: &str,
+    append: Option<&str>,
+    memories: &[MemoryFile],
+    skills: &[crate::skills::Skill],
+) -> String {
     let mut out = base.trim_end().to_owned();
     if let Some(extra) = append.map(str::trim).filter(|s| !s.is_empty()) {
         if !out.is_empty() {
@@ -148,10 +158,18 @@ pub fn compose_system_prompt(base: &str, append: Option<&str>, memories: &[Memor
         }
     }
 
+    let skills_catalog = crate::skills::format_skills_catalog(skills);
+    if !skills_catalog.is_empty() {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(&skills_catalog);
+    }
+
     out
 }
 
-fn project_search_dirs(workspace_root: &Path) -> Vec<PathBuf> {
+pub(crate) fn project_search_dirs(workspace_root: &Path) -> Vec<PathBuf> {
     let ws = std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
     let Some(git_root) = find_git_root(&ws) else {
         return vec![ws];
@@ -170,7 +188,7 @@ fn project_search_dirs(workspace_root: &Path) -> Vec<PathBuf> {
     chain
 }
 
-fn find_git_root(start: &Path) -> Option<PathBuf> {
+pub(crate) fn find_git_root(start: &Path) -> Option<PathBuf> {
     let mut cursor: Option<&Path> = Some(start);
     while let Some(dir) = cursor {
         if dir.join(".git").exists() {

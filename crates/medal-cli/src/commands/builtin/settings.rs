@@ -716,6 +716,12 @@ pub fn format_config_report(cfg: &ResolvedConfig) -> String {
         cfg.memory_files.len(),
         cfg.load_project_memory
     );
+    let _ = writeln!(
+        out,
+        "  skills:             {} discovered (enabled={})",
+        cfg.skills.len(),
+        cfg.load_skills
+    );
     let _ = write!(
         out,
         "  tui:                fullscreen={}, mouse_scroll={}, line_numbers={}, status_bar={:?}",

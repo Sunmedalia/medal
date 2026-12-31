@@ -198,6 +198,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub no_memory: bool,
 
+    /// 禁用跨生态 Agent Skills 自动发现（`.medal/skills` / `.claude/skills` / `.agents/skills`）。
+    #[arg(long, global = true)]
+    pub no_skills: bool,
+
     /// 使用纯内存临时会话存储，不写入磁盘 JSONL（对标 Codex CLI `--ephemeral`）。
     #[arg(long, global = true)]
     pub ephemeral: bool,
@@ -316,6 +320,12 @@ pub enum CliCommand {
         #[command(subcommand)]
         action: Option<ConfigAction>,
     },
+    /// 查看已发现的用户级与项目级 Agent Skills（`.medal/skills`、`.claude/skills`、`.agents/skills`）。
+    Skills {
+        /// Skills 管理子动作（省略时默认执行 `list`）。
+        #[command(subcommand)]
+        action: Option<SkillsAction>,
+    },
     /// 检查当前运行环境、OS 沙箱、凭据、目录缓存与 Git 仓库健康状态。
     Doctor,
     /// 检查当前平台的 OS 沙箱后端状态，或在 Linux 上免 `apt` 安装托管静态 `medal-bwrap`。
@@ -428,6 +438,18 @@ pub enum ConfigAction {
     Show,
     /// 打印全局/项目配置文件、缓存及会话存储路径。
     Path,
+}
+
+/// `medal skills` 支持的子动作。
+#[derive(Debug, Clone, Subcommand)]
+pub enum SkillsAction {
+    /// 列出已发现的全部 Agent Skills、作用域、可见性与附带文件统计。
+    List,
+    /// 查看单个 Skill 的元数据、目录路径、附带文件与正文预览。
+    Show {
+        /// 目标 Skill 名称。
+        name: String,
+    },
 }
 
 #[cfg(test)]
@@ -597,6 +619,22 @@ mod tests {
                 ref version,
                 ..
             }) if version == "v0.0.4"
+        ));
+
+        let no_skills = Cli::try_parse_from(["medal", "--no-skills", "skills"]).unwrap();
+        assert!(no_skills.no_skills);
+        assert!(matches!(
+            no_skills.command,
+            Some(CliCommand::Skills { action: None })
+        ));
+
+        let show_skill =
+            Cli::try_parse_from(["medal", "skills", "show", "pdf-processing"]).unwrap();
+        assert!(matches!(
+            show_skill.command,
+            Some(CliCommand::Skills {
+                action: Some(SkillsAction::Show { ref name })
+            }) if name == "pdf-processing"
         ));
     }
 }

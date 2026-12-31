@@ -58,6 +58,8 @@ pub enum SlashCompleterKind {
     SandboxAction,
     /// 补全 `/memory` 子动作。
     MemoryAction,
+    /// 补全 `/skills` 子动作。
+    SkillAction,
     /// 补全 `/review` 选项。
     ReviewFlag,
     /// 补全工作区相对路径。

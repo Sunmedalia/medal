@@ -284,16 +284,17 @@ pub fn collect_diagnostics(
     // 10. Project .medal.toml
     checks.push(check_project_config_diagnostic(cfg));
 
-    // 11. Memory & custom commands
+    // 11. Memory, skills & custom commands
     checks.push(DiagnosticCheck {
         id: "memory_commands".to_owned(),
         title: "memory & cmds".to_owned(),
         severity: DiagnosticSeverity::Info,
         summary: format!(
-            "memory files: {} | custom commands: {custom_command_count}",
-            cfg.memory_files.len()
+            "memory files: {} | skills: {} | custom commands: {custom_command_count}",
+            cfg.memory_files.len(),
+            cfg.skills.len(),
         ),
-        detail: "Discovers ~/.medal/{MEDAL,AGENTS}.md and workspace instruction files; run /memory reload to rescan.".to_owned(),
+        detail: "Discovers ~/.medal/{MEDAL,AGENTS}.md, workspace instructions, and cross-ecosystem skills; run /memory reload or /skills reload to rescan.".to_owned(),
         repair: Some(RepairActionKind::ReloadMemory),
         safe_auto_fix: false,
     });

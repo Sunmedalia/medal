@@ -144,17 +144,17 @@ See [medal docs](https://example.com/docs) and:\n\
 
     let lines = render_markdown(md, 54, &theme);
     let joined = lines_to_text(&lines).join("\n");
-    assert!(joined.contains("▌ Core Heading"), "{joined}");
+    assert!(joined.lines().any(|l| l == "Core Heading"), "{joined}");
     assert!(!joined.contains("`Core`"), "{joined}");
     assert!(joined.contains("fn"), "{joined}");
     assert!(!joined.contains("`fn`"), "{joined}");
     assert!(joined.contains("───"), "{joined}");
-    assert!(joined.contains("◆ Sub Section"), "{joined}");
+    assert!(joined.lines().any(|l| l == "Sub Section"), "{joined}");
     assert!(joined.contains("╭─"), "{joined}");
     assert!(joined.contains("╰─"), "{joined}");
     assert!(joined.contains("multiple"), "{joined}");
     assert!(joined.contains("data"), "{joined}");
-    assert!(joined.contains("┃ ⚠ WARNING"), "{joined}");
+    assert!(joined.contains("┃ WARNING"), "{joined}");
     assert!(joined.contains("┃ Keep sandbox enabled."), "{joined}");
     assert!(
         joined.contains("medal docs (https://example.com/docs)"),
@@ -164,7 +164,7 @@ See [medal docs](https://example.com/docs) and:\n\
     assert!(joined.contains("◦ level two"), "{joined}");
     assert!(joined.contains("▪ level three"), "{joined}");
     assert!(joined.contains("╭─ sql · 1 line"), "{joined}");
-    assert!(joined.contains(" 1 │ SELECT"), "{joined}");
+    assert!(joined.contains("│  1  SELECT"), "{joined}");
 
     let no_nums = render_markdown_with_options(
         "```rust\nlet x: &'a str = \"hi\";\n```",
@@ -176,7 +176,7 @@ See [medal docs](https://example.com/docs) and:\n\
     );
     let no_num_txt = lines_to_text(&no_nums).join("\n");
     assert!(no_num_txt.contains("│ let x:"));
-    assert!(!no_num_txt.contains(" 1 │"));
+    assert!(!no_num_txt.contains("│  1  "));
 }
 
 #[test]
@@ -538,4 +538,19 @@ fn syntect_respects_truecolor_flag_and_caches_invalidate_on_theme_override() {
     cache.sync("[docs](https://example.com)", 60, &custom, opts);
     let after = cache.tail_lines().to_vec();
     assert_ne!(before, after);
+}
+
+#[test]
+fn ordered_list_wrap_aligns_under_two_digit_items() {
+    let lines = render_markdown(
+        "10. 中文内容混合 English words and numbers",
+        16,
+        &ThemePalette::adaptive(true),
+    );
+    assert!(lines.len() > 1);
+    assert!(lines[0].to_string().starts_with("10. "));
+    for line in &lines[1..] {
+        assert!(line.to_string().starts_with("    "), "{line}");
+        assert!(line.width() <= 16);
+    }
 }

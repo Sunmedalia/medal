@@ -278,6 +278,7 @@ fn complete_command_arg(snap: &CompletionSnapshot, cmd_raw: &str, arg_prefix: &s
             "reset",
         ],
         ArgCompleterKind::MemoryAction => &["list", "reload"],
+        ArgCompleterKind::SkillAction => &["list", "show", "reload"],
         ArgCompleterKind::ReviewFlag => &["--uncommitted", "--base", "--commit"],
         ArgCompleterKind::ProviderId => {
             return snap

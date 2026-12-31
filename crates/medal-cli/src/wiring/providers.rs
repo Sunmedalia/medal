@@ -77,12 +77,17 @@ pub fn build_sandbox(cfg: &ResolvedConfig) -> Result<Arc<dyn ExecutionSandbox>, 
     build_sandbox_with_spill(cfg, None)
 }
 
-/// 同 [`build_sandbox`]，可选将截断落盘目录注册为仅限只读的路径白名单。
+/// 同 [`build_sandbox`]，可选将截断落盘目录与外部 Skill 目录注册为仅限只读的路径白名单。
 pub fn build_sandbox_with_spill(
     cfg: &ResolvedConfig,
     spill_dir: Option<&Path>,
 ) -> Result<Arc<dyn ExecutionSandbox>, CliError> {
-    let read_only_roots: Vec<PathBuf> = spill_dir.into_iter().map(Path::to_path_buf).collect();
+    let mut read_only_roots: Vec<PathBuf> = spill_dir.into_iter().map(Path::to_path_buf).collect();
+    for skill_root in cfg.external_skill_roots() {
+        if !read_only_roots.contains(&skill_root) {
+            read_only_roots.push(skill_root);
+        }
+    }
     let mut extra_scrub = cfg.sandbox_prefs.extra_scrub_env.clone();
     if let ApiKeySource::EnvVar { var_name, .. } = &cfg.api_key_source
         && !extra_scrub.contains(var_name)

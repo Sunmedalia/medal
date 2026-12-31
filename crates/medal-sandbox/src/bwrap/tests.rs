@@ -862,6 +862,59 @@ async fn bubblewrap_exec_returns_unsupported_off_linux() {
     assert!(matches!(res, Err(SandboxError::Unsupported { .. })));
 }
 
+#[test]
+fn extra_read_only_paths_inside_denied_dirs_stay_in_guard_only() {
+    let tmp = tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    let fake_home = tmp.path().join("fake_home");
+    let fake_claude = fake_home.join(".claude");
+    let skill_dir = fake_claude.join("skills/my-skill");
+    let cache_dir = tmp.path().join("writable_root/cache");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let skill_md = skill_dir.join("SKILL.md");
+    let cred_file = fake_claude.join("credentials.json");
+    std::fs::write(&skill_md, "skill body").unwrap();
+    std::fs::write(&cred_file, "secret").unwrap();
+
+    let sb = BubblewrapSandbox::new(
+        &ws,
+        BubblewrapConfig {
+            extra_writable_paths: vec![cache_dir.clone()],
+            extra_read_only_paths: vec![
+                skill_dir.clone(),
+                fake_claude.clone(),
+                fake_home.clone(),
+                tmp.path().join("writable_root"),
+            ],
+            denied_read_paths: vec![fake_claude.clone()],
+            deny_default_secret_reads: false,
+            ..BubblewrapConfig::default()
+        },
+    )
+    .unwrap();
+
+    let canon_skill = std::fs::canonicalize(&skill_dir).unwrap();
+    let canon_writable_parent = std::fs::canonicalize(tmp.path().join("writable_root")).unwrap();
+    // 进程内 WorkspacePathGuard 放行具体 skill 子目录，但拒绝等于或包裹 denied_read_paths 的根目录。
+    assert!(sb.open_file_read(&skill_md).is_ok());
+    assert!(sb.open_file_read(&cred_file).is_err());
+    // 子进程挂载清单不得对落入 denied_read_paths 内的子路径或包裹可写目录的父路径叠加 `--ro-bind`。
+    assert!(
+        !sb.config()
+            .protected_read_only_subpaths
+            .contains(&canon_skill),
+        "skill dir inside denied_read_paths should not be added to bwrap protected_read_only_subpaths"
+    );
+    assert!(
+        !sb.config()
+            .protected_read_only_subpaths
+            .contains(&canon_writable_parent),
+        "extra_read_only_path enclosing an extra_writable_path should not be added to bwrap protected_read_only_subpaths"
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires bwrap and unprivileged user namespaces"]

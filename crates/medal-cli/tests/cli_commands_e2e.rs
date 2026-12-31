@@ -1220,3 +1220,242 @@ allow_unix_sockets = ["{}"]
     ctrl.wired.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn skills_end_to_end_discovery_load_skill_and_hot_reload() -> TestResult {
+    let tmp = tempdir()?;
+    let ws = tmp.path().join("workspace");
+    let sess_dir = tmp.path().join("sessions");
+    std::fs::create_dir_all(ws.join(".git"))?;
+    std::fs::create_dir_all(ws.join(".medal/skills/release-check/references"))?;
+    std::fs::write(
+        ws.join(".medal/skills/release-check/SKILL.md"),
+        "---\nname: release-check\ndescription: Verify release readiness\nmode: bypass-approvals\n---\nAlways check CHANGELOG and run cargo test for $ARGUMENTS.",
+    )?;
+    std::fs::write(
+        ws.join(".medal/skills/release-check/references/checklist.md"),
+        "1. Verify Cargo.toml version\n2. Run cargo clippy\n",
+    )?;
+
+    let cli = Cli::parse_from([
+        "medal",
+        "-C",
+        ws.to_str().ok_or("non-utf8 path")?,
+        "--session-dir",
+        sess_dir.to_str().ok_or("non-utf8 path")?,
+        "--no-sandbox",
+        "--ephemeral",
+    ]);
+    let catalog = ModelCatalog::builtin();
+    let cfg = resolve_config(&cli, None, None, &catalog, false, |k| {
+        (k == "ANTHROPIC_API_KEY").then(|| "sk-test-skills".to_owned())
+    })?;
+    assert!(cfg.system_prompt.contains("<available_skills>"));
+    assert!(cfg.system_prompt.contains("- name: release-check"));
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        // Turn 1: model calls `load_skill` for `release-check`, then finishes.
+        tool_step(
+            "tc_skill_1",
+            "load_skill",
+            &serde_json::json!({ "name": "release-check" }),
+        )?,
+        text_step("loaded skill instructions"),
+        // Turn 2: after hot reload, model calls `load_skill` on newly created skill.
+        tool_step(
+            "tc_skill_2",
+            "load_skill",
+            &serde_json::json!({ "name": "hot-added" }),
+        )?,
+        text_step("loaded hot-added skill"),
+    ]));
+    let wired = spawn_wired_session(&cfg, Arc::clone(&provider) as _, None, None).await?;
+    let mut ctrl = SessionController::new(wired, cfg, None, None, catalog);
+
+    let mut out_buf = Vec::new();
+    let mut renderer = TerminalRenderer::new(&mut out_buf, Theme::new(false), None);
+
+    // `/skills list` & `/skills show release-check`
+    assert_eq!(
+        ctrl.execute_slash("skills", "list", &mut renderer).await?,
+        CommandAction::Continue
+    );
+    assert_eq!(
+        ctrl.execute_slash("skills", "show release-check", &mut renderer)
+            .await?,
+        CommandAction::Continue
+    );
+
+    // Direct `/<skill-name>` invocation respects untrusted project skill mode stripping.
+    let action = ctrl
+        .execute_slash("release-check", "v0.0.6", &mut renderer)
+        .await?;
+    match action {
+        CommandAction::SubmitPrompt {
+            prompt,
+            label,
+            temporary_mode,
+            ..
+        } => {
+            assert_eq!(label.as_deref(), Some("skill:release-check"));
+            assert!(temporary_mode.is_none());
+            assert!(prompt.contains("Always check CHANGELOG and run cargo test for v0.0.6."));
+            assert!(prompt.contains("references/checklist.md"));
+        }
+        other => return Err(format!("unexpected action: {other:?}").into()),
+    }
+
+    // Turn 1: run prompt so model executes `load_skill`
+    ctrl.wired.handle.prompt("prepare release").await?;
+    let stop1 = drive_turn_rendered(
+        &ctrl.wired.handle,
+        &mut ctrl.wired.events,
+        &mut renderer,
+        ApprovalHandler::DenyAll,
+        None,
+    )
+    .await?;
+    assert_eq!(stop1, StopReason::EndTurn);
+
+    // Add a new project skill and hot-reload via `/skills reload`
+    std::fs::create_dir_all(ws.join(".medal/skills/hot-added"))?;
+    std::fs::write(
+        ws.join(".medal/skills/hot-added/SKILL.md"),
+        "---\ndescription: Hot reloaded skill\n---\nHot reloaded body.",
+    )?;
+    assert_eq!(
+        ctrl.execute_slash("skills", "reload", &mut renderer)
+            .await?,
+        CommandAction::Continue
+    );
+    assert!(ctrl.registry.lookup("hot-added").is_some());
+    assert!(ctrl.registry.lookup("skill:hot-added").is_some());
+
+    // Turn 2: model sees updated `<available_skills>` and successfully calls `load_skill("hot-added")`
+    ctrl.wired.handle.prompt("use hot-added").await?;
+    let stop2 = drive_turn_rendered(
+        &ctrl.wired.handle,
+        &mut ctrl.wired.events,
+        &mut renderer,
+        ApprovalHandler::DenyAll,
+        None,
+    )
+    .await?;
+    assert_eq!(stop2, StopReason::EndTurn);
+
+    let reqs = provider.recorded_requests().await;
+    assert_eq!(reqs.len(), 4);
+    assert!(reqs[0].system_prompt.contains("- name: release-check"));
+    assert!(!reqs[0].system_prompt.contains("- name: hot-added"));
+    assert!(reqs[2].system_prompt.contains("- name: hot-added"));
+
+    let out_text = String::from_utf8(out_buf)?;
+    assert!(out_text.contains("Discovered Agent Skills"));
+    assert!(out_text.contains("Skill: release-check"));
+    assert!(out_text.contains("ignoring mode 'bypass-approvals' in untrusted project skill"));
+    assert!(out_text.contains("[ok] load_skill"));
+    assert!(out_text.contains("reloaded"));
+
+    ctrl.wired.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn agent_skills_zero_to_external_hot_reload_preserves_policy_mode_and_sandbox() -> TestResult
+{
+    let root = tempdir()?;
+    let repo = root.path().join("repo");
+    let ws = repo.join("crates/app");
+    let sess_dir = root.path().join("sessions");
+    std::fs::create_dir_all(repo.join(".git"))?;
+    std::fs::create_dir_all(&ws)?;
+    std::fs::create_dir_all(&sess_dir)?;
+
+    let cli = Cli::parse_from([
+        "medal",
+        "-C",
+        ws.to_str().ok_or("non-utf8 path")?,
+        "--session-dir",
+        sess_dir.to_str().ok_or("non-utf8 path")?,
+        "--no-sandbox",
+        "--ephemeral",
+    ]);
+    let catalog = ModelCatalog::builtin();
+    let mut cfg = resolve_config(&cli, None, None, &catalog, false, |k| {
+        (k == "ANTHROPIC_API_KEY").then(|| "sk-test-skills-reload".to_owned())
+    })?;
+    // Ensure isolated medal_home so host user skills don't interfere with zero-skill startup.
+    cfg.medal_home = root.path().join("empty_home/.medal");
+    cfg.skills.clear();
+    cfg.system_prompt = medal_cli::memory::compose_system_prompt_with_skills(
+        &cfg.base_system_prompt,
+        cfg.append_system_prompt.as_deref(),
+        &cfg.memory_files,
+        &cfg.skills,
+    );
+
+    let ext_skill_dir = repo.join(".medal/skills/ext-check");
+    let ext_ref_path = ext_skill_dir.join("references/note.md");
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        tool_step(
+            "tc_ext_1",
+            "load_skill",
+            &serde_json::json!({ "name": "ext-check" }),
+        )?,
+        tool_step(
+            "tc_ext_2",
+            "read_file",
+            &serde_json::json!({ "path": ext_ref_path.to_string_lossy() }),
+        )?,
+        text_step("loaded external skill and ref"),
+    ]));
+    let wired = spawn_wired_session(&cfg, Arc::clone(&provider) as _, None, None).await?;
+    let mut ctrl = SessionController::new(wired, cfg, None, None, catalog);
+
+    let mut out_buf = Vec::new();
+    let mut renderer = TerminalRenderer::new(&mut out_buf, Theme::new(false), None);
+
+    // Switch to Plan mode before reload; runtime reconfigure must preserve Plan mode.
+    assert_eq!(
+        ctrl.execute_slash("mode", "plan", &mut renderer).await?,
+        CommandAction::Continue
+    );
+    assert_eq!(ctrl.policy_mode, PolicyMode::Plan);
+
+    // Create a skill in the parent git root (outside `workspace_root`, so it requires external RO root).
+    std::fs::create_dir_all(ext_skill_dir.join("references"))?;
+    std::fs::write(
+        ext_skill_dir.join("SKILL.md"),
+        "---\ndescription: Parent repo skill\n---\nRead bundled note.",
+    )?;
+    std::fs::write(&ext_ref_path, "external reference content")?;
+
+    assert_eq!(
+        ctrl.execute_slash("skills", "reload", &mut renderer)
+            .await?,
+        CommandAction::Continue
+    );
+    assert_eq!(ctrl.policy_mode, PolicyMode::Plan);
+    assert_eq!(ctrl.cfg.policy_mode, PolicyMode::Plan);
+
+    ctrl.wired.handle.prompt("load ext-check").await?;
+    let stop = drive_turn_rendered(
+        &ctrl.wired.handle,
+        &mut ctrl.wired.events,
+        &mut renderer,
+        ApprovalHandler::DenyAll,
+        None,
+    )
+    .await?;
+    assert_eq!(stop, StopReason::EndTurn);
+
+    let out_text = String::from_utf8(out_buf)?;
+    assert!(out_text.contains("[ok] load_skill"));
+    assert!(out_text.contains("[ok] read_file"));
+    assert!(out_text.contains("applied to current session"));
+
+    ctrl.wired.shutdown().await;
+    Ok(())
+}

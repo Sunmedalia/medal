@@ -9,7 +9,7 @@ use super::highlight::FenceHighlighter;
 use super::stream::{StreamingFence, is_fence_closer};
 use super::{MarkdownRenderOptions, render_markdown_with_meta};
 
-const MAX_CODE_FRAME_WIDTH: u16 = 110;
+const MAX_CODE_FRAME_WIDTH: u16 = 48;
 const MIN_WIDTH_FOR_LINE_NUMBERS: u16 = 28;
 
 pub(super) fn ensure_fence_highlighter(sf: &mut StreamingFence, theme: &ThemePalette) {
@@ -178,27 +178,13 @@ pub(super) fn render_code_fence_header(
     let label_budget = frame_w.saturating_sub(prefix_w.saturating_add(1));
     let clipped_lang = truncate_str_to_width(name, label_budget);
     let lang_w = display_width(&clipped_lang);
-    let count_budget = label_budget.saturating_sub(lang_w);
-    let clipped_count = if count_budget >= 4 && !count_tag.is_empty() {
-        truncate_str_to_width(&count_tag, count_budget)
-    } else {
-        String::new()
-    };
-    let count_w = display_width(&clipped_count);
-    let used = prefix_w + lang_w + count_w + 1;
-    let fill_len = frame_w.saturating_sub(used);
-
     let mut spans = vec![
         Span::raw(pad),
         Span::styled(prefix, theme.code_fence),
         Span::styled(clipped_lang, theme.code_lang),
     ];
-    if !clipped_count.is_empty() {
-        spans.push(Span::styled(clipped_count, theme.dim));
-    }
-    spans.push(Span::styled(" ", theme.code_fence));
-    if fill_len > 0 {
-        spans.push(Span::styled("─".repeat(fill_len), theme.code_fence));
+    if lang_w + display_width(&count_tag) <= label_budget {
+        spans.push(Span::styled(count_tag, theme.dim));
     }
     crate::wrap::truncate_line_to_width(&Line::from(spans), capped)
 }
@@ -239,8 +225,8 @@ fn render_code_fence_body_line_with_meta(
         && avail_w >= MIN_WIDTH_FOR_LINE_NUMBERS
     {
         (
-            Span::styled(format!("{pad}│ {num:>gw$} │ "), theme.code_gutter),
-            Span::styled(format!("{pad}│ {} │ ", " ".repeat(gw)), theme.code_gutter),
+            Span::styled(format!("{pad}│{num:>gw$}  "), theme.code_gutter),
+            Span::styled(format!("{pad}│{}  ", " ".repeat(gw)), theme.code_gutter),
         )
     } else {
         (
@@ -263,7 +249,7 @@ pub(super) fn render_code_fence_footer(
     theme: &ThemePalette,
 ) -> Line<'static> {
     let frame_w = usize::from(max_width.clamp(8, MAX_CODE_FRAME_WIDTH)).saturating_sub(indent);
-    let bottom_w = frame_w.saturating_sub(1);
+    let bottom_w = frame_w.saturating_sub(1).min(3);
     Line::from(Span::styled(
         format!("{}╰{}", " ".repeat(indent), "─".repeat(bottom_w)),
         theme.code_fence,
@@ -286,9 +272,7 @@ pub(super) fn render_fenced_code_block_with_meta(
         raw_lines
     };
     let line_count = body_lines.len();
-    let gutter_w = opts
-        .show_line_numbers
-        .then(|| line_count.to_string().len().max(2));
+    let gutter_w = opts.show_line_numbers.then_some(3);
 
     let mut out = Vec::with_capacity(line_count + 2);
     out.push((

@@ -98,10 +98,11 @@ pub(crate) async fn handle_doctor_repair(ctx: &mut BridgeCtx, repair_id: &str) {
     if repair_id == "reload_memory" {
         let (count, applied_live) = ctx.ctrl.reload_memory().await;
         refresh_all_ui_snapshots(ctx, None).await;
+        let skill_count = ctx.ctrl.cfg.skills.len();
         let msg = if applied_live {
-            format!("Reloaded {count} memory file(s) (applied live)")
+            format!("Reloaded {count} memory file(s) and {skill_count} skill(s) (applied live)")
         } else {
-            format!("Reloaded {count} memory file(s)")
+            format!("Reloaded {count} memory file(s) and {skill_count} skill(s)")
         };
         ctx.state.apply_tui_event(
             TuiEvent::DoctorUpdated {

@@ -12,6 +12,7 @@ const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
     "system_prompt",
     "append_system_prompt",
     "load_project_memory",
+    "load_skills",
     "max_tokens",
     "max_turn_steps",
     "max_subagent_steps",

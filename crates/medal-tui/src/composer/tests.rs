@@ -150,7 +150,7 @@ fn moves_vertically_across_cjk_wrapped_lines_and_browses_history() {
 
 #[test]
 fn renders_composer_with_ime_cursor_and_shell_styling() {
-    let theme = ThemePalette::adaptive(true);
+    let theme = ThemePalette::resolve_auto(false, false);
     let mut comp = ComposerState::new();
     comp.set_text("!git status");
     let area = Rect::new(0, 0, 50, 3);
@@ -172,22 +172,23 @@ fn renders_composer_with_ime_cursor_and_shell_styling() {
     assert_eq!(cursor, Some((13, 1)));
     assert_eq!(buf.cell((0, 0)).unwrap().symbol(), "─");
     assert_eq!(buf.cell((49, 0)).unwrap().symbol(), "─");
-    assert_eq!(buf.cell((0, 1)).unwrap().symbol(), "!");
+    assert_eq!(buf.cell((0, 1)).unwrap().symbol(), "›");
+    assert_eq!(buf[(2, 1)].symbol(), "!");
     assert_eq!(buf.cell((49, 1)).unwrap().symbol(), " ");
     assert_eq!(buf.cell((0, 2)).unwrap().symbol(), "─");
     assert_eq!(buf.cell((49, 2)).unwrap().symbol(), "─");
-    assert_eq!(buf.cell((0, 0)).unwrap().style().fg, theme.shell_accent.fg);
-    assert_eq!(buf.cell((0, 2)).unwrap().style().fg, theme.shell_accent.fg);
+    assert_eq!(buf.cell((0, 0)).unwrap().style().fg, theme.rule.fg);
+    assert_eq!(buf.cell((0, 2)).unwrap().style().fg, theme.rule.fg);
     let top_row: String = (0..50)
         .map(|x| buf.cell((x, 0)).unwrap().symbol())
         .collect();
-    assert!(top_row.contains("Local shell"), "{top_row}");
+    assert_eq!(top_row, "─".repeat(50));
 }
 
 #[test]
 fn renders_subtle_hairline_for_multiline_plan_scroll_and_reverse_search() {
     for color in [true, false] {
-        let theme = ThemePalette::adaptive(color);
+        let theme = ThemePalette::from_preset(crate::theme::ThemePreset::Dark, color);
         let mut comp = ComposerState::new();
         comp.set_text("line1\nline2");
         let h = comp.desired_height(36, 6);
@@ -219,7 +220,7 @@ fn renders_subtle_hairline_for_multiline_plan_scroll_and_reverse_search() {
         let top_row: String = (0..36)
             .map(|x| buf.cell((x, 0)).unwrap().symbol())
             .collect();
-        assert!(top_row.contains("Plan mode"), "{top_row}");
+        assert!(!top_row.contains("Plan mode"), "{top_row}");
         assert!(top_row.contains("↓ 12 lines"), "{top_row}");
 
         comp.set_history(vec!["git status".to_owned()]);
@@ -391,7 +392,7 @@ fn borderless_compact_fallback_and_narrow_copy_notice_work() {
         },
     );
     assert_eq!(cur1, Some((7, 0)));
-    assert_eq!(buf1.cell((0, 0)).unwrap().symbol(), "❯");
+    assert_eq!(buf1.cell((0, 0)).unwrap().symbol(), "›");
 
     let area2 = Rect::new(0, 0, 14, 3);
     let mut buf2 = Buffer::empty(area2);
@@ -411,7 +412,7 @@ fn borderless_compact_fallback_and_narrow_copy_notice_work() {
     let top_row: String = (0..14)
         .map(|x| buf2.cell((x, 0)).unwrap().symbol())
         .collect();
-    assert!(top_row.contains("✓"), "{top_row:?}");
+    assert!(top_row.contains("Copied"), "{top_row:?}");
 
     // Oversized reverse-i-search query clamps hardware cursor strictly inside area width
     comp.set_history(vec!["echo very long command".to_owned()]);
@@ -443,4 +444,52 @@ fn borderless_compact_fallback_and_narrow_copy_notice_work() {
         cy < area3.y + area3.height,
         "cursor y={cy} overflowed {area3:?}"
     );
+}
+
+#[test]
+fn automatic_truecolor_composer_keeps_a_single_surface_across_modes() {
+    for light in [false, true] {
+        let theme = ThemePalette::resolve_auto(light, true);
+        let area = Rect::new(0, 0, 52, 3);
+        for mode in [
+            PolicyMode::Standard,
+            PolicyMode::Plan,
+            PolicyMode::AutoEdit,
+            PolicyMode::BypassApprovals,
+            PolicyMode::DangerouslyBypassAll,
+        ] {
+            let mut buf = Buffer::empty(area);
+            let mut comp = ComposerState::new();
+            comp.set_text("你好");
+            let cursor = comp.render(
+                area,
+                &mut buf,
+                &theme,
+                ComposerRenderCtx {
+                    busy: false,
+                    provider_ready: true,
+                    policy_mode: mode,
+                    inline_hint: None,
+                    copy_notice: None,
+                    scroll_below: None,
+                },
+            );
+            assert_eq!(cursor, Some((6, 1)));
+            let bg = theme.composer_surface().unwrap().bg.unwrap();
+            assert!(
+                buf.content
+                    .iter()
+                    .filter(|c| c.symbol() != " ")
+                    .all(|c| c.bg == bg)
+            );
+            assert_eq!(buf[(51, 2)].bg, bg);
+            assert!((0..area.width).all(|x| buf[(x, 0)].symbol() == " "));
+            let prompt = match mode {
+                PolicyMode::DangerouslyBypassAll => theme.error,
+                PolicyMode::BypassApprovals => theme.warn,
+                _ => theme.user_bar,
+            };
+            assert_eq!(buf[(0, 1)].fg, prompt.fg.unwrap());
+        }
+    }
 }

@@ -418,6 +418,64 @@ fn extra_read_only_paths_are_carved_out_in_seatbelt_profile() {
 }
 
 #[test]
+fn extra_read_only_paths_inside_denied_or_enclosing_ws_stay_out_of_protected_subpaths() {
+    let tmp = tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let ws = repo.join("sub");
+    let fake_home = tmp.path().join("fake_home");
+    let fake_claude = fake_home.join(".claude");
+    let skill_dir = fake_claude.join("skills/my-skill");
+    let writable_parent = tmp.path().join("writable_root");
+    let writable_child = writable_parent.join("cache");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::create_dir_all(&writable_child).unwrap();
+    let skill_md = skill_dir.join("SKILL.md");
+    let cred_file = fake_claude.join("credentials.json");
+    std::fs::write(&skill_md, "skill body").unwrap();
+    std::fs::write(&cred_file, "secret").unwrap();
+
+    let sb = SeatbeltSandbox::new(
+        &ws,
+        SeatbeltConfig {
+            extra_writable_paths: vec![writable_child],
+            extra_read_only_paths: vec![
+                skill_dir.clone(),
+                fake_claude.clone(),
+                fake_home,
+                repo.clone(),
+                writable_parent.clone(),
+            ],
+            denied_read_paths: vec![fake_claude],
+            deny_default_secret_reads: false,
+            ..SeatbeltConfig::default()
+        },
+    )
+    .unwrap();
+
+    let canon_skill = std::fs::canonicalize(&skill_dir).unwrap();
+    let canon_repo = std::fs::canonicalize(&repo).unwrap();
+    let canon_writable_parent = std::fs::canonicalize(&writable_parent).unwrap();
+    assert!(sb.open_file_read(&skill_md).is_ok());
+    assert!(sb.open_file_read(&cred_file).is_err());
+    assert!(
+        !sb.config()
+            .protected_read_only_subpaths
+            .contains(&canon_skill)
+    );
+    assert!(
+        !sb.config()
+            .protected_read_only_subpaths
+            .contains(&canon_repo)
+    );
+    assert!(
+        !sb.config()
+            .protected_read_only_subpaths
+            .contains(&canon_writable_parent)
+    );
+}
+
+#[test]
 fn seatbelt_hardening_denies_secret_reads_and_allows_loopback_without_external_net() {
     let ws = Path::new("/tmp/ws");
     let extra = vec![PathBuf::from("/private/tmp")];

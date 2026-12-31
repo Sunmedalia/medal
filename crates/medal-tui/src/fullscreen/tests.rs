@@ -23,6 +23,7 @@ fn fullscreen_test_state_with(use_color: bool, git_branch: Option<&str>) -> TuiS
         memory_count: 1,
         builtin_command_count: 30,
         custom_command_count: 0,
+        skill_count: 0,
     };
     let sess = TuiSessionInfo {
         session_id: SessionId::new(),
@@ -94,10 +95,10 @@ fn fullscreen_workspace_renders_banner_scrollbar_live_tail_and_scrolls() {
         let mut idle_buf = Buffer::empty(area);
         render_fullscreen_workspace(&mut st, area, &mut idle_buf);
         let top_five = buf_text(&idle_buf, Rect::new(0, 0, 80, 5));
-        assert!(top_five.contains("╲ ╱"), "{top_five}");
+        assert!(top_five.contains("medal v"), "{top_five}");
         assert!(top_five.contains("medal"), "{top_five}");
-        assert!(top_five.contains('◉'), "{top_five}");
-        assert!(top_five.contains("main"), "{top_five}");
+        assert!(top_five.contains("directory"), "{top_five}");
+        assert!(buf_text(&idle_buf, area).contains("main"), "{top_five}");
         assert!(top_five.contains("claude-sonnet-5-6"), "{top_five}");
         assert!(!top_five.contains("◆ medal"), "{top_five}");
         assert!(!top_five.contains("LIVE"), "{top_five}");
@@ -152,14 +153,14 @@ fn fullscreen_workspace_renders_banner_scrollbar_live_tail_and_scrolls() {
             "missing unpinned scroll indicator: {scrolled_view}"
         );
 
-        // Jump to top shows 2-line banner at row 0; jump to bottom restores follow_tail
+        // Jump to top shows banner at row 0; jump to bottom restores follow_tail
         st.fullscreen.jump_top();
         assert_eq!(st.fullscreen.scroll, 0);
         let mut top_buf = Buffer::empty(area);
         render_fullscreen_workspace(&mut st, area, &mut top_buf);
         let jumped_top = buf_text(&top_buf, Rect::new(0, 0, 80, 2));
-        assert!(jumped_top.contains("╲ ╱"), "{jumped_top}");
-        assert!(jumped_top.contains('◉'), "{jumped_top}");
+        assert!(jumped_top.contains("medal v"), "{jumped_top}");
+        assert!(jumped_top.contains("medal"), "{jumped_top}");
 
         st.fullscreen.jump_bottom();
         assert!(st.fullscreen.follow_tail);
@@ -224,8 +225,8 @@ fn fullscreen_renders_approval_overlay_on_compact_terminal() {
     let mut buf = Buffer::empty(area);
     render_fullscreen_workspace(&mut st, area, &mut buf);
     let rendered = buf_text(&buf, area);
-    assert!(rendered.contains("Approval Required"), "{rendered}");
-    assert!(rendered.contains("Bash(echo small)"), "{rendered}");
+    assert!(rendered.contains("Run this command?"), "{rendered}");
+    assert!(rendered.contains("$ echo small"), "{rendered}");
     assert!(rendered.contains("[y]"), "{rendered}");
 }
 
@@ -272,10 +273,13 @@ fn fullscreen_omits_top_header_bar_and_keeps_compacted_model_in_status_bar() {
     render_fullscreen_workspace(&mut st, area, &mut buf);
 
     let top_five = buf_text(&buf, Rect::new(0, 0, 100, 5));
-    assert!(top_five.contains("╲ ╱"), "{top_five}");
+    assert!(top_five.contains("medal v"), "{top_five}");
     assert!(top_five.contains("medal"), "{top_five}");
-    assert!(top_five.contains('◉'), "{top_five}");
-    assert!(top_five.contains("feat/tui-fullsc"), "{top_five}");
+    assert!(top_five.contains("directory"), "{top_five}");
+    assert!(
+        buf_text(&buf, area).contains("feat/tui-fullsc"),
+        "{top_five}"
+    );
     assert!(!top_five.contains("◆ medal"), "{top_five}");
     assert!(!top_five.contains("LIVE"), "{top_five}");
     assert!(!top_five.contains("/fs exit"), "{top_five}");
@@ -313,6 +317,68 @@ fn send_click(st: &mut TuiState, col: u16, row: u16, w: u16, h: u16) -> (bool, V
 }
 
 #[test]
+fn clicking_visible_scroll_hint_resumes_following_without_changing_the_draft() {
+    for (truecolor, width) in [(true, 80), (false, 80), (true, 14), (false, 14)] {
+        let mut st = fullscreen_test_state(true);
+        st.theme = ThemePalette::resolve_auto(false, truecolor);
+        st.composer.set_text("draft\nsecond");
+        let area = Rect::new(0, 0, width, 18);
+        let render = |st: &mut TuiState| {
+            let mut buf = Buffer::empty(area);
+            render_fullscreen_workspace(st, area, &mut buf);
+            buf
+        };
+        for i in 0..30 {
+            st.transcript.push(TranscriptEntry::AssistantMarkdown {
+                markdown: format!("message {i}"),
+            });
+        }
+        render(&mut st);
+        st.fullscreen.scroll_up(12);
+        let buf = render(&mut st);
+        let hint = st.fullscreen.scroll_hint_rect;
+        let label = buf_text(&buf, hint);
+        if width == 80 {
+            assert_eq!(label, "↓ 12 lines · End");
+        } else {
+            assert!(label.starts_with("↓ 12") && label.ends_with('…'), "{label}");
+        }
+
+        let click = |st: &mut TuiState, x, y| send_click(st, x, y, width, area.height);
+        click(&mut st, hint.x - 1, hint.y);
+        click(&mut st, hint.x, hint.y + 1);
+        assert!(!st.fullscreen.follow_tail);
+        let (changed, actions) = click(&mut st, hint.right() - 1, hint.y);
+        assert!(changed && actions.is_empty());
+        assert!(st.fullscreen.follow_tail);
+        assert_eq!(st.composer.text(), "draft\nsecond");
+        assert_eq!(
+            st.fullscreen.scroll,
+            st.fullscreen.last_total_lines - st.fullscreen.last_pane_height
+        );
+
+        st.transcript.push(TranscriptEntry::AssistantMarkdown {
+            markdown: "latest".to_owned(),
+        });
+        let buf = render(&mut st);
+        assert!(buf_text(&buf, area).contains("latest"));
+        assert_eq!(st.fullscreen.scroll_hint_rect, Rect::ZERO);
+
+        st.fullscreen.scroll_up(12);
+        render(&mut st);
+        st.trigger_copy("sample".to_owned());
+        render(&mut st);
+        assert_eq!(st.fullscreen.scroll_hint_rect, Rect::ZERO);
+        click(&mut st, hint.x, hint.y);
+        assert!(!st.fullscreen.follow_tail);
+        st.advance_clock(2_500);
+        render(&mut st);
+        click(&mut st, hint.x, hint.y);
+        assert!(st.fullscreen.follow_tail);
+    }
+}
+
+#[test]
 fn fullscreen_click_toggles_expandable_entry_and_ctrl_o_opens_drawer() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use serde_json::json;
@@ -347,7 +413,9 @@ fn fullscreen_click_toggles_expandable_entry_and_ctrl_o_opens_drawer() {
     render_fullscreen_workspace(&mut st, area, &mut expanded_buf);
     let after = buf_text(&expanded_buf, area);
     assert!(after.contains("--full-clicked-arg"), "{after}");
-    assert!(after.contains("l8-expanded-tail"), "{after}");
+    st.fullscreen.jump_bottom();
+    render_fullscreen_workspace(&mut st, area, &mut expanded_buf);
+    assert!(buf_text(&expanded_buf, area).contains("l8-expanded-tail"));
 
     // Ctrl+O 打开底部停靠 Stage 2 ToolInspector 抽屉，且保持在 /fullscreen
     assert_eq!(
@@ -500,7 +568,7 @@ fn fullscreen_drag_select_copies_clean_text_strips_code_gutter_and_handles_cjk()
     let mut toast_buf = Buffer::empty(area);
     render_fullscreen_workspace(&mut st, area, &mut toast_buf);
     let toast_text = buf_text(&toast_buf, area);
-    assert!(toast_text.contains("✓ Copied"), "{toast_text}");
+    assert!(toast_text.contains("Copied"), "{toast_text}");
     assert!(st.advance_clock(2_500));
     assert!(st.active_copy_notice().is_none());
 }

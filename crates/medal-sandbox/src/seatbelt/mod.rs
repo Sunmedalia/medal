@@ -138,10 +138,75 @@ impl SeatbeltSandbox {
         workspace_root: impl AsRef<Path>,
         mut config: SeatbeltConfig,
     ) -> Result<Self, SandboxError> {
-        let guard = WorkspacePathGuard::new(workspace_root)?
-            .with_read_only_roots(config.extra_read_only_paths.clone());
-        let canon_ws = guard.canonical_root().to_path_buf();
+        let base_guard = WorkspacePathGuard::new(workspace_root)?;
+        let canon_ws = base_guard.canonical_root().to_path_buf();
         ensure_utf8_path(&canon_ws)?;
+
+        // 规范化用户显式放行的只读路径与 Unix Socket 路径（只读工作区模式禁用 Unix Socket 放行）
+        let mut normalized_allow_reads = Vec::new();
+        for raw in std::mem::take(&mut config.allow_read_paths) {
+            for resolved in expand_allow_read_paths(&raw, &canon_ws) {
+                if !normalized_allow_reads.contains(&resolved) {
+                    normalized_allow_reads.push(resolved);
+                }
+            }
+        }
+        config.allow_read_paths = normalized_allow_reads;
+
+        let mut normalized_sockets = Vec::new();
+        if config.read_only_workspace {
+            config.allow_unix_sockets.clear();
+        } else {
+            for raw in std::mem::take(&mut config.allow_unix_sockets) {
+                for sock in expand_host_socket_paths(&raw, &canon_ws) {
+                    if !normalized_sockets.contains(&sock) {
+                        normalized_sockets.push(sock);
+                    }
+                }
+            }
+        }
+        config.allow_unix_sockets = normalized_sockets;
+
+        // 合并默认与自定义的敏感凭据拒读路径，排除与工作区重叠或被 allow_read_paths 显式豁免的条目。
+        let mut denied_reads = Vec::new();
+        let extra_denied = std::mem::take(&mut config.denied_read_paths);
+        let default_denied = if config.deny_default_secret_reads {
+            default_denied_read_paths(&canon_ws)
+        } else {
+            Vec::new()
+        };
+        for raw in default_denied.into_iter().chain(extra_denied) {
+            let resolved = canonicalize_or_parent(&raw);
+            if resolved.starts_with(&canon_ws) || canon_ws.starts_with(&resolved) {
+                continue;
+            }
+            if config
+                .allow_read_paths
+                .iter()
+                .any(|allowed| resolved == *allowed || resolved.starts_with(allowed))
+            {
+                continue;
+            }
+            if !denied_reads.contains(&resolved) {
+                denied_reads.push(resolved);
+            }
+        }
+
+        // 仅将不包裹工作区且不等于/包裹任何敏感拒读目录的额外只读根加入 WorkspacePathGuard
+        // （例如 `~/.claude/skills/<name>` 仍可被进程内只读访问，而 `$HOME`/`~/.claude`/`~/.medal`/`~/.ssh` 均被拦截）。
+        let safe_extra_ro: Vec<PathBuf> = config
+            .extra_read_only_paths
+            .iter()
+            .filter(|raw| {
+                let resolved = canonicalize_or_parent(raw);
+                !canon_ws.starts_with(&resolved)
+                    && !denied_reads
+                        .iter()
+                        .any(|denied| denied == &resolved || denied.starts_with(&resolved))
+            })
+            .cloned()
+            .collect();
+        let guard = base_guard.with_read_only_roots(safe_extra_ro);
 
         // 只读工作区模式下不默认开放宿主机 /tmp / /private/tmp / $TMPDIR 写入；
         // 可写模式下规范化并去重 extra_writable_paths（消除 /tmp 与 /private/tmp 重复条目）。
@@ -250,61 +315,24 @@ impl SeatbeltSandbox {
             }
         }
 
-        // 额外只读根目录（如位于系统临时目录下的 spill_dir）同步加入 OS 级只读保护，
-        // 覆盖 extra_writable_paths 中的父级临时目录写权限。
+        // 额外只读根目录（如位于系统临时目录下的 spill_dir 或外部 skill 目录）同步加入 OS 级只读保护，
+        // 覆盖 extra_writable_paths 中的父级临时目录写权限；
+        // 若落入敏感拒读目录内（如 `~/.claude/skills/<name>`）或包裹工作区/可写根目录（如 `/tmp` 本身），
+        // 则仅保留在 `WorkspacePathGuard` 中供进程内只读打开，不追加到 SBPL 只读覆盖列表。
         for ro_root in guard.extra_read_only_roots() {
-            if !config.protected_read_only_subpaths.contains(ro_root) {
-                config.protected_read_only_subpaths.push(ro_root.clone());
-            }
-        }
-
-        // 规范化用户显式放行的只读路径与 Unix Socket 路径（只读工作区模式禁用 Unix Socket 放行）
-        let mut normalized_allow_reads = Vec::new();
-        for raw in std::mem::take(&mut config.allow_read_paths) {
-            for resolved in expand_allow_read_paths(&raw, &canon_ws) {
-                if !normalized_allow_reads.contains(&resolved) {
-                    normalized_allow_reads.push(resolved);
-                }
-            }
-        }
-        config.allow_read_paths = normalized_allow_reads;
-
-        let mut normalized_sockets = Vec::new();
-        if config.read_only_workspace {
-            config.allow_unix_sockets.clear();
-        } else {
-            for raw in std::mem::take(&mut config.allow_unix_sockets) {
-                for sock in expand_host_socket_paths(&raw, &canon_ws) {
-                    if !normalized_sockets.contains(&sock) {
-                        normalized_sockets.push(sock);
-                    }
-                }
-            }
-        }
-        config.allow_unix_sockets = normalized_sockets;
-
-        // 合并默认与自定义的敏感凭据拒读路径，排除与工作区重叠或被 allow_read_paths 显式豁免的条目。
-        let mut denied_reads = Vec::new();
-        let extra_denied = std::mem::take(&mut config.denied_read_paths);
-        let default_denied = if config.deny_default_secret_reads {
-            default_denied_read_paths(&canon_ws)
-        } else {
-            Vec::new()
-        };
-        for raw in default_denied.into_iter().chain(extra_denied) {
-            let resolved = canonicalize_or_parent(&raw);
-            if resolved.starts_with(&canon_ws) || canon_ws.starts_with(&resolved) {
-                continue;
-            }
-            if config
-                .allow_read_paths
-                .iter()
-                .any(|allowed| resolved == *allowed || resolved.starts_with(allowed))
+            if canon_ws.starts_with(ro_root)
+                || config
+                    .extra_writable_paths
+                    .iter()
+                    .any(|writable| writable.starts_with(ro_root))
+                || denied_reads
+                    .iter()
+                    .any(|denied| ro_root.starts_with(denied) || denied.starts_with(ro_root))
             {
                 continue;
             }
-            if !denied_reads.contains(&resolved) {
-                denied_reads.push(resolved);
+            if !config.protected_read_only_subpaths.contains(ro_root) {
+                config.protected_read_only_subpaths.push(ro_root.clone());
             }
         }
         config.denied_read_paths = denied_reads;

@@ -39,6 +39,31 @@ fn scrollback_and_cells_filter_untrusted_controls() {
 }
 
 #[test]
+fn inline_scrollback_fills_the_user_background_before_text_and_resets_it() {
+    let theme = crate::theme::ThemePalette::resolve_auto(false, true);
+    let line = Line::raw("用户消息").style(theme.composer_surface().unwrap());
+    let mut rows = crate::wrap::wrap_line(&line, 6, None, None);
+    assert_eq!(rows.len(), 2);
+    rows.push(Line::raw("reply"));
+    let mut surface = CrosstermSurface::new(Vec::new());
+    surface.emit_scrollback_lines(0, &rows).unwrap();
+    let mut fill = Vec::new();
+    queue!(
+        fill,
+        SetBackgroundColor(map_color(line.style.bg.unwrap())),
+        Clear(ClearType::CurrentLine)
+    )
+    .unwrap();
+    let output = String::from_utf8(surface.out).unwrap();
+    let fill = String::from_utf8(fill).unwrap();
+    assert_eq!(output.matches(&fill).count(), 2);
+    assert!(
+        output.ends_with(&format!("息{ResetColor}\r\nreply{ResetColor}\r\n")),
+        "{output:?}"
+    );
+}
+
+#[test]
 fn inline_terminal_grows_shrinks_and_pushes_scrollback_cleanly() {
     let surface = TestSurface::new(40, 10);
     let mut term = InlineTerminal::new(surface).unwrap();
