@@ -1047,7 +1047,7 @@ mod tests {
         assert_eq!(skills[0].name, "linked-skill");
         assert_eq!(skills[0].scope, SkillScope::UserClaude);
         // Same canonical SKILL.md should not record itself as shadowed.
-        assert!(skills[0].shadowed_paths.is_empty());
+        assert_eq!(skills[0].shadowed_paths, Vec::<PathBuf>::new());
     }
 
     #[test]
@@ -1070,7 +1070,7 @@ mod tests {
         assert!(s.disable_model_invocation);
         assert!(s.user_invocable);
         assert_eq!(s.description, "Folded summary line two");
-        assert!(format_skills_catalog(&skills).is_empty());
+        assert_eq!(format_skills_catalog(&skills), "");
 
         let untrusted = plan_skill_invocation(
             s,
@@ -1099,7 +1099,7 @@ mod tests {
         assert_eq!(trusted.mode, Some(PolicyMode::BypassApprovals));
         assert!(trusted.thinking.is_some());
         assert_eq!(trusted.model.as_deref(), Some("claude-opus-5-6"));
-        assert!(trusted.notices.is_empty());
+        assert_eq!(trusted.notices, Vec::<String>::new());
     }
 
     #[test]
