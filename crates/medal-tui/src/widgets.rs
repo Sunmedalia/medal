@@ -77,7 +77,7 @@ pub fn render_inline_viewport(
         return None;
     }
 
-    let footer_h = footer_height(state).min(area.height);
+    let footer_h = footer_height(state).min(area.height.saturating_sub(1));
     let mut remaining_h = area.height.saturating_sub(footer_h);
     let mut y = area.y;
 
@@ -914,6 +914,16 @@ mod tests {
         assert!(
             cur.is_some(),
             "composer must not be starved on short viewport"
+        );
+
+        // Even at height 2 with TwoLine status bar (footer_h = 2), composer keeps 1 row and cursor
+        st.status_bar.layout = crate::status_bar::StatusBarLayout::TwoLine;
+        let ultra_tiny = Rect::new(0, 0, 48, 2);
+        let mut ultra_buf = Buffer::empty(ultra_tiny);
+        let cur2 = render_inline_viewport(&st, ultra_tiny, 2, &mut ultra_buf);
+        assert!(
+            cur2.is_some(),
+            "composer must not be starved when area.height <= footer_h"
         );
     }
 }

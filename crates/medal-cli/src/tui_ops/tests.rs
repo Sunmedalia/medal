@@ -453,8 +453,13 @@ async fn apply_theme_setting_preserves_custom_overrides_blocks_project_leak_and_
     assert!(disk_raw.contains("accent = \"#123456\""), "{disk_raw}");
     assert!(!disk_raw.contains("#abcdef"), "{disk_raw}");
 
-    // Ephemeral mode updates in-memory preset only and does not touch disk
+    // Ephemeral mode updates in-memory preset even when global config has syntax errors
     ctrl.cfg.ephemeral = true;
+    ctrl.startup_issues
+        .push(crate::doctor::StartupIssue::InvalidGlobalConfig {
+            path: cfg_path.clone(),
+            error: "broken toml".to_owned(),
+        });
     let eph_msg = ctrl
         .apply_and_save_setting("theme", "truecolor", &mut sink)
         .await

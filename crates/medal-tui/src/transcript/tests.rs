@@ -547,22 +547,29 @@ fn tool_headers_show_diff_stats_and_quiet_summaries() {
     )[0]
     .to_string();
     assert!(err_notice.contains("✗ Failed to save"), "{err_notice}");
+}
 
-    // Unified diff hunk containing "--- note" and "+++ count" must count all changes accurately
+#[test]
+fn unified_diff_stats_respects_hunk_boundaries_and_blank_context_lines() {
+    let theme = ThemePalette::resolve_auto(false, true);
     let tricky_diff = "\
 --- a/query.sql
 +++ b/query.sql
-@@ -1,3 +1,3 @@
+@@ -1,4 +1,4 @@
  SELECT 1;
+
 --- old comment
 -SELECT 2;
 +++ new marker
 +SELECT 3;
+--- trailing separator
+- not a diff line
 --- a/other.rs
 +++ b/other.rs
 @@ -1,1 +1,2 @@
  keep
 +added_in_second
++ spurious trailing note
 ";
     let tricky_entry = TranscriptEntry::ToolExecution {
         call_id: "c_tricky".to_owned(),

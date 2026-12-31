@@ -9,7 +9,7 @@ use crate::theme::ThemePalette;
 /// 超过该字节长度的修改行跳过 `similar::TextDiff::from_words`，回退至整行样式以避免 CPU `DoS`。
 const MAX_WORD_DIFF_LINE_BYTES: usize = 512;
 
-pub(crate) fn is_file_header_line(raw: &str) -> bool {
+fn is_file_header_line(raw: &str) -> bool {
     raw.starts_with("--- ")
         || raw.starts_with("---\t")
         || raw.starts_with("+++ ")
@@ -229,7 +229,11 @@ pub(crate) fn render_unified_diff_capped(
         let raw = raw_lines[idx];
         let in_hunk = old_ln.is_some() && (old_rem > 0 || new_rem > 0);
 
-        if raw.starts_with("diff --git") || (!in_hunk && is_file_header_line(raw)) {
+        if raw.starts_with("diff --git")
+            || (!in_hunk && is_file_header_line(raw))
+            || (old_rem == 0 && (raw.starts_with("--- ") || raw.starts_with("---\t")))
+            || (new_rem == 0 && (raw.starts_with("+++ ") || raw.starts_with("+++\t")))
+        {
             old_ln = None;
             new_ln = None;
             old_rem = 0;
@@ -255,6 +259,7 @@ pub(crate) fn render_unified_diff_capped(
         }
 
         if raw.starts_with('-')
+            && (old_rem > 0 || !is_file_header_line(raw))
             && let (Some(o_start), Some(n_start)) = (old_ln, new_ln)
         {
             let del_start = idx;
@@ -288,6 +293,9 @@ pub(crate) fn render_unified_diff_capped(
             );
             old_ln = Some(o_start.saturating_add(del_body.len()));
             new_ln = Some(n_start.saturating_add(add_body.len()));
+            if idx == del_start {
+                idx += 1;
+            }
             continue;
         }
 
@@ -300,7 +308,7 @@ pub(crate) fn render_unified_diff_capped(
             ]));
             new_ln = Some(n.saturating_add(1));
             new_rem = new_rem.saturating_sub(1);
-        } else if raw.starts_with(' ')
+        } else if (raw.starts_with(' ') || (in_hunk && raw.is_empty()))
             && let (Some(o), Some(n)) = (old_ln, new_ln)
         {
             rendered.push(Line::from(vec![

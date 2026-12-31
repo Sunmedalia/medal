@@ -293,9 +293,9 @@ fn format_cmd_truncation_badge(entry: &TranscriptEntry, tool_name: &str) -> Opti
     }
 }
 
-/// 快速统计 Unified Diff 输出中的新增/删除行数（按 hunk 计数器精准区分正文中的 `---`/`+++` 行与文件头），供工具卡片标题栏展示 `+N -M`。
+/// 快速统计 Unified Diff 输出中的新增/删除行数（按 hunk 计数器精准区分正文、空上下文行与 hunk 外部文本），供工具卡片标题栏展示 `+N -M`。
 pub(super) fn count_unified_diff_stats(text: &str) -> Option<(usize, usize)> {
-    use crate::diff::{is_file_header_line, parse_hunk_header};
+    use crate::diff::parse_hunk_header;
 
     let mut added = 0usize;
     let mut removed = 0usize;
@@ -319,17 +319,17 @@ pub(super) fn count_unified_diff_stats(text: &str) -> Option<(usize, usize)> {
         if !in_hunk {
             continue;
         }
-        if old_rem == 0 && new_rem == 0 && is_file_header_line(line) {
+        if old_rem == 0 && new_rem == 0 {
             in_hunk = false;
             continue;
         }
-        if line.starts_with('+') && (new_rem > 0 || !is_file_header_line(line)) {
+        if line.starts_with('+') && new_rem > 0 {
             added = added.saturating_add(1);
             new_rem = new_rem.saturating_sub(1);
-        } else if line.starts_with('-') && (old_rem > 0 || !is_file_header_line(line)) {
+        } else if line.starts_with('-') && old_rem > 0 {
             removed = removed.saturating_add(1);
             old_rem = old_rem.saturating_sub(1);
-        } else if line.starts_with(' ') {
+        } else if line.starts_with(' ') || line.is_empty() {
             old_rem = old_rem.saturating_sub(1);
             new_rem = new_rem.saturating_sub(1);
         }
