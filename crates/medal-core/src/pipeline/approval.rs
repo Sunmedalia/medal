@@ -36,14 +36,8 @@ fn stale_review(req: &ApprovalRequest<'_>, router: &ApprovalRouter) -> ReviewAud
 }
 
 fn classify(spec: &ToolSpec, input: &Value, policy: &str, retry: bool) -> ApprovalKind {
-    if retry {
-        return ApprovalKind::SandboxRetry;
-    }
     if input["bypass_sandbox"] == true {
         return ApprovalKind::SandboxBypass;
-    }
-    if input["allow_network"] == true || spec.capability == CapabilityKind::Network {
-        return ApprovalKind::NetworkAccess;
     }
     if crate::has_sandbox_overrides(input) {
         return ApprovalKind::SandboxOverride;
@@ -51,7 +45,24 @@ fn classify(spec: &ToolSpec, input: &Value, policy: &str, retry: bool) -> Approv
     if policy == "protected-paths" {
         return ApprovalKind::ProtectedPath;
     }
+    if retry {
+        return if matches!(
+            (spec.capability, spec.name.as_str()),
+            (CapabilityKind::ProcessExec, "shell_exec" | "shell_bg_start")
+        ) && input["allow_network"] == true
+        {
+            ApprovalKind::NetworkAccess
+        } else {
+            ApprovalKind::SandboxRetry
+        };
+    }
     match (spec.capability, spec.name.as_str()) {
+        (CapabilityKind::Network, _) => ApprovalKind::NetworkAccess,
+        (CapabilityKind::ProcessExec, "shell_exec" | "shell_bg_start")
+            if input["allow_network"] == true =>
+        {
+            ApprovalKind::NetworkAccess
+        }
         (CapabilityKind::ProcessExec, "shell_exec" | "shell_bg_start")
         | (CapabilityKind::FsWrite, "write_file" | "edit_file" | "multi_edit") => {
             ApprovalKind::ToolCall
@@ -512,22 +523,35 @@ impl ToolPipeline {
                 cancel,
             )
             .await?;
-        if let Some(ApprovalDecision::Deny { reason }) =
-            review.as_deref().and_then(|a| self.delegated_decision(a))
-        {
-            return Ok(Some(SandboxRetryApproval {
-                record: Some(ApprovalRecord {
-                    turn_id,
-                    call_id: call_id.clone(),
-                    tool_name: spec.name.clone(),
-                    review,
-                    decision: ApprovalDecision::Deny {
-                        reason: reason.clone(),
-                    },
-                }),
-                approved: false,
-                deny_reason: reason,
-            }));
+        if let Some(decision) = review.as_deref().and_then(|a| self.delegated_decision(a)) {
+            return match decision {
+                ApprovalDecision::ApproveOnce => Ok(Some(SandboxRetryApproval {
+                    record: Some(ApprovalRecord {
+                        turn_id,
+                        call_id: call_id.clone(),
+                        tool_name: spec.name.clone(),
+                        review,
+                        decision: ApprovalDecision::ApproveOnce,
+                    }),
+                    approved: true,
+                    deny_reason: None,
+                })),
+                ApprovalDecision::Deny { reason } => Ok(Some(SandboxRetryApproval {
+                    record: Some(ApprovalRecord {
+                        turn_id,
+                        call_id: call_id.clone(),
+                        tool_name: spec.name.clone(),
+                        review,
+                        decision: ApprovalDecision::Deny {
+                            reason: reason.clone(),
+                        },
+                    }),
+                    approved: false,
+                    deny_reason: reason,
+                })),
+                ApprovalDecision::ApproveForSession
+                | ApprovalDecision::ApprovePatternForSession { .. } => Ok(None),
+            };
         }
         let mut rx = self.approvals.register(call_id.clone()).await;
         let options = ApprovalOptions {

@@ -156,7 +156,10 @@ impl ApprovalRouter {
             latency_ms: 0,
             usage: TokenUsage::default(),
         };
-        if req.kind != ApprovalKind::ToolCall {
+        if !matches!(
+            req.kind,
+            ApprovalKind::ToolCall | ApprovalKind::NetworkAccess
+        ) {
             return audit;
         }
         let input = req.tool.input.to_string();

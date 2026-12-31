@@ -1189,9 +1189,14 @@ printf '{"version":1,"approval_id":"%s","decision":"%s","reason":"fixture"}' "$i
             &json!({"command":"printf no > bad.txt"}),
         )?,
         single_tool_step(
-            "limited",
+            "net",
             "shell_exec",
             &json!({"command":"printf ok > good.txt","allow_network":true}),
+        )?,
+        single_tool_step(
+            "limited",
+            "shell_exec",
+            &json!({"command":"printf ok > good.txt","allow_git_write":true}),
         )?,
         text_step("finished"),
     ]));
@@ -1229,6 +1234,7 @@ printf '{"version":1,"approval_id":"%s","decision":"%s","reason":"fixture"}' "$i
         [
             ReviewOutcome::ApproveOnce,
             ReviewOutcome::Deny,
+            ReviewOutcome::ApproveOnce,
             ReviewOutcome::Restricted
         ]
     );

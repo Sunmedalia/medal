@@ -1082,7 +1082,10 @@ mod delegated {
             &self,
             request: &ApprovalRequest<'_>,
         ) -> Result<(ReviewResponse, TokenUsage), ReviewError> {
-            assert_eq!(request.kind, ApprovalKind::ToolCall);
+            assert!(matches!(
+                request.kind,
+                ApprovalKind::ToolCall | ApprovalKind::NetworkAccess
+            ));
             let command = request.tool.input["command"].as_str().unwrap();
             if command == "wait" {
                 std::future::pending::<()>().await;
@@ -1097,6 +1100,9 @@ mod delegated {
                     version: 1,
                     decision: match command {
                         "deny" => ReviewDecision::Deny,
+                        "deny_net" if request.kind == ApprovalKind::NetworkAccess => {
+                            ReviewDecision::Deny
+                        }
                         "unsure" => ReviewDecision::Escalate,
                         _ => ReviewDecision::ApproveOnce,
                     },
@@ -1143,6 +1149,18 @@ mod delegated {
             (json!({"command":"unsure"}), ReviewOutcome::Escalate),
             (
                 json!({"command":"build","allow_network":true}),
+                ReviewOutcome::ApproveOnce,
+            ),
+            (
+                json!({"command":"deny_net","allow_network":true}),
+                ReviewOutcome::Deny,
+            ),
+            (
+                json!({"command":"build","allow_network":true,"allow_git_write":true}),
+                ReviewOutcome::Restricted,
+            ),
+            (
+                json!({"command":"build","allow_network":true,"bypass_sandbox":true}),
                 ReviewOutcome::Restricted,
             ),
             (
@@ -1184,15 +1202,17 @@ mod delegated {
                 attempts: attempts.clone(),
             }))
             .unwrap();
-        let call = ToolCall {
-            id: ToolCallId::new("retry").unwrap(),
+
+        // Network-only retry requires a fresh approval and respects reviewer denial.
+        let denied_call = ToolCall {
+            id: ToolCallId::new("retry-deny").unwrap(),
             name: "shell_exec".into(),
-            input: json!({"command":"build"}),
+            input: json!({"command":"deny_net"}),
         };
         let (results, error) = p
             .execute_batches(
                 TurnId::new(),
-                vec![call],
+                vec![denied_call],
                 &MalformedInputMap::new(),
                 CancellationToken::new(),
             )
@@ -1211,8 +1231,39 @@ mod delegated {
             .as_ref()
             .unwrap();
         assert_ne!(first.approval_id, retry.approval_id);
-        assert_eq!(retry.kind, ApprovalKind::SandboxRetry);
-        assert_eq!(retry.outcome, ReviewOutcome::Restricted);
+        assert_eq!(retry.kind, ApprovalKind::NetworkAccess);
+        assert_eq!(retry.outcome, ReviewOutcome::Deny);
+
+        // When reviewer approves the fresh NetworkAccess retry, execution proceeds once.
+        let allowed_call = ToolCall {
+            id: ToolCallId::new("retry-allow").unwrap(),
+            name: "shell_exec".into(),
+            input: json!({"command":"build"}),
+        };
+        let (results, error) = p
+            .execute_batches(
+                TurnId::new(),
+                vec![allowed_call],
+                &MalformedInputMap::new(),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(error.is_none());
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        let first = results[0]
+            .approval_record
+            .as_ref()
+            .unwrap()
+            .review
+            .as_ref()
+            .unwrap();
+        let retry = results[0].extra_approval_records[0]
+            .review
+            .as_ref()
+            .unwrap();
+        assert_ne!(first.approval_id, retry.approval_id);
+        assert_eq!(retry.kind, ApprovalKind::NetworkAccess);
+        assert_eq!(retry.outcome, ReviewOutcome::ApproveOnce);
     }
 
     #[tokio::test]
