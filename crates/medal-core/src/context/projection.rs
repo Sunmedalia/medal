@@ -55,7 +55,9 @@ pub(crate) fn project_messages_slice(
             }
             EntryPayload::AssistantMessage { content, .. } => {
                 append_tool_results(&mut messages, Vec::new());
-                record_tool_call_hints(content, &mut tool_call_hints);
+                if prune_end_idx.is_some_and(|end| idx <= end) {
+                    record_tool_call_hints(content, &mut tool_call_hints);
+                }
                 let _ = push_assistant_message(&mut messages, content.clone());
             }
             EntryPayload::ToolResults { results, .. } => {

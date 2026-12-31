@@ -168,6 +168,13 @@ impl ModelProvider for AzureOpenAiProvider {
         &self,
         request: ModelRequest,
     ) -> Result<BoxStream<'static, Result<ModelStreamEvent, ProviderError>>, ProviderError> {
+        self.stream_shared(Arc::new(request)).await
+    }
+
+    async fn stream_shared(
+        &self,
+        request: Arc<ModelRequest>,
+    ) -> Result<BoxStream<'static, Result<ModelStreamEvent, ProviderError>>, ProviderError> {
         let url = self.config.chat_completions_url(&request.model);
         let mut dialect = OpenAiConfig::new("");
         dialect.capabilities = self.config.capabilities.clone();

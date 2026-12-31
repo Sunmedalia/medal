@@ -75,3 +75,16 @@ cargo test --locked -p medal-core --lib status_
 cargo test --locked -p medal-cli --lib adjacent_delta_merging
 cargo test --locked -p medal-tui --lib short_line_matches
 ```
+
+### 频繁回退回归测试
+
+单次分叉场景无法反映反复回退对恢复时间的影响。可单独运行以下命令，保持原有九组 CSV 场景不变。
+
+```sh
+cargo build --release --locked -p medal-cli --example long_session
+for n in 2000 4000 8000; do
+    target/release/examples/long_session "$n" rewind 21
+done
+```
+
+从日志下标 10 开始，每隔 10 条记录将 HEAD 回退一个节点。观察输出中 `restore` 和 `replay` 两行，最后两列为 P50、P95 纳秒耗时。`restore` 包含本地 JSONL 加载，`replay` 在计时前加载同一份记录，只测内存重建。批量回放按日志顺序校验节点、更新索引并累计所有分支的用量，遇到分叉时延迟到最后重建一次活跃路径。在线追加仍在每次切换后立即更新。比较不同版本时需使用同一份基准程序。

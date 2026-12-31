@@ -83,6 +83,15 @@ fn decodes_fragmented_eventstream_and_parses_converse_events() {
     let mut decoder = EventStreamDecoder::default();
     let mut parser = BedrockConverseParser::default();
     let mut out = Vec::new();
+    let mut batched = EventStreamDecoder::default();
+    assert_eq!(
+        batched.push(&combined[..combined.len() - 1]).unwrap().len(),
+        2
+    );
+    assert_eq!(
+        batched.push(&combined[combined.len() - 1..]).unwrap().len(),
+        1
+    );
     // 按 7 字节任意切片输入验证流式重装配
     for chunk in combined.chunks(7) {
         for frame in decoder.push(chunk).unwrap() {

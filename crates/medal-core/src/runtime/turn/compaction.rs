@@ -21,57 +21,57 @@ use super::super::stream::ModelStepOutcome;
 use super::TurnRunner;
 
 impl TurnRunner {
-    pub(super) async fn maybe_proactive_compact(
+    pub(super) async fn prepare_step_request(
         &self,
         turn_start: EntryId,
-    ) -> Result<TokenUsage, CoreError> {
+    ) -> Result<(Option<ModelRequest>, TokenUsage), CoreError> {
         let mut compaction_usage = TokenUsage::default();
-        let mut projected = self.project_current().await?;
+        let projected = self.project_current().await?;
 
-        // 两级主动上下文管理：先尝试零 LLM 费用的粘性微压缩，仍超阈值时再触发 Cache-Warm 结构化摘要压缩
-        if projected.needs_compaction {
-            if let Some(pruned_entry) = self.try_micro_compact().await? {
-                self.emit_pruned_event(&pruned_entry).await;
-                projected = self.project_current().await?;
-            }
-            if projected.needs_compaction {
-                match self
-                    .compact_active_branch(
-                        None,
-                        CompactionMode::ProactiveKeepTail(turn_start),
-                        true,
-                        false,
-                    )
-                    .await
-                {
-                    Ok(Some(cp)) => {
-                        compaction_usage.accumulate(&checkpoint_usage(&cp));
-                        self.emit_compacted_event(&cp).await;
-                    }
-                    Ok(None) => {}
-                    Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
-                    Err(err) => {
-                        tracing::warn!(
-                            error = %err,
-                            "proactive compaction failed; continuing turn without compaction"
-                        );
-                        let _ = self
-                            .event_tx
-                            .send(AgentEvent::Error {
-                                turn_id: None,
-                                code: map_error_code(&err),
-                                message: format!(
-                                    "proactive compaction failed (continuing turn): {err}"
-                                ),
-                                recoverable: true,
-                            })
-                            .await;
-                    }
-                }
+        // 投影后无异步间隔，直接交给本步首次调用。压缩及溢出恢复后必须读取最新状态。
+        if !projected.needs_compaction {
+            return Ok((Some(projected.request), compaction_usage));
+        }
+        drop(projected);
+        if let Some(pruned_entry) = self.try_micro_compact().await? {
+            self.emit_pruned_event(&pruned_entry).await;
+            let pruned = self.project_current().await?;
+            if !pruned.needs_compaction {
+                return Ok((Some(pruned.request), compaction_usage));
             }
         }
-
-        Ok(compaction_usage)
+        match self
+            .compact_active_branch(
+                None,
+                CompactionMode::ProactiveKeepTail(turn_start),
+                true,
+                false,
+            )
+            .await
+        {
+            Ok(Some(cp)) => {
+                compaction_usage.accumulate(&checkpoint_usage(&cp));
+                self.emit_compacted_event(&cp).await;
+            }
+            Ok(None) => {}
+            Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "proactive compaction failed; continuing turn without compaction"
+                );
+                let _ = self
+                    .event_tx
+                    .send(AgentEvent::Error {
+                        turn_id: None,
+                        code: map_error_code(&err),
+                        message: format!("proactive compaction failed (continuing turn): {err}"),
+                        recoverable: true,
+                    })
+                    .await;
+            }
+        }
+        Ok((None, compaction_usage))
     }
 
     pub(super) async fn invoke_with_overflow_recovery<F>(
@@ -80,6 +80,7 @@ impl TurnRunner {
         turn_start: EntryId,
         step_cancel: &CancellationToken,
         can_continue_max_tokens: bool,
+        prepared: Option<ModelRequest>,
         mut decorate_request: F,
     ) -> Result<(ModelStepOutcome, TokenUsage), CoreError>
     where
@@ -91,6 +92,7 @@ impl TurnRunner {
                 turn_id,
                 step_cancel,
                 can_continue_max_tokens,
+                prepared,
                 &mut decorate_request,
             )
             .await
@@ -118,6 +120,7 @@ impl TurnRunner {
                     turn_id,
                     step_cancel,
                     can_continue_max_tokens,
+                    None,
                     &mut decorate_request,
                 )
                 .await
@@ -136,6 +139,7 @@ impl TurnRunner {
                     turn_id,
                     step_cancel,
                     can_continue_max_tokens,
+                    None,
                     &mut decorate_request,
                 )
                 .await
@@ -158,6 +162,7 @@ impl TurnRunner {
                     turn_id,
                     step_cancel,
                     can_continue_max_tokens,
+                    None,
                     &mut decorate_request,
                 )
                 .await?;

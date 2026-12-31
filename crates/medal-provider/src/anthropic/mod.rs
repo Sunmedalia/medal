@@ -363,9 +363,15 @@ impl ModelProvider for AnthropicProvider {
         &self,
         request: ModelRequest,
     ) -> Result<BoxStream<'static, Result<ModelStreamEvent, ProviderError>>, ProviderError> {
+        self.stream_shared(Arc::new(request)).await
+    }
+
+    async fn stream_shared(
+        &self,
+        request: Arc<ModelRequest>,
+    ) -> Result<BoxStream<'static, Result<ModelStreamEvent, ProviderError>>, ProviderError> {
         let url = crate::gateway::anthropic_endpoint(&self.config.base_url, "messages")?;
 
-        let request = Arc::new(request);
         let prepare = |cfg: &AnthropicConfig| {
             let request = Arc::clone(&request);
             let config = cfg.clone();

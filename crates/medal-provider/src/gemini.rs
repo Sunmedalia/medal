@@ -258,6 +258,13 @@ impl ModelProvider for GeminiProvider {
         &self,
         request: ModelRequest,
     ) -> Result<BoxStream<'static, Result<ModelStreamEvent, ProviderError>>, ProviderError> {
+        self.stream_shared(Arc::new(request)).await
+    }
+
+    async fn stream_shared(
+        &self,
+        request: Arc<ModelRequest>,
+    ) -> Result<BoxStream<'static, Result<ModelStreamEvent, ProviderError>>, ProviderError> {
         let base = self.config.base_url.trim_end_matches('/');
         let raw_model = request
             .model

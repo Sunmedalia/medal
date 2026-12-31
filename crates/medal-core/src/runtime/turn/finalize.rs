@@ -102,6 +102,7 @@ impl TurnRunner {
             turn_start,
             &synthesis_cancel,
             false,
+            None,
             |req| {
                 // 保留既有 tools 规格以维持 Prompt Cache 前缀稳定并兼容 Anthropic 对历史 tool_use 的校验；
                 // 若末尾已是 User 消息（如 ToolResults）则合并为同一条 User 消息避免连续 User 角色冲突。

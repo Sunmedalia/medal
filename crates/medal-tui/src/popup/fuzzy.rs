@@ -7,45 +7,49 @@ use crate::wrap::display_width;
 
 /// 模糊子序列打分器：优先前缀匹配、路径边界与文件名匹配，并返回命中字符下标。
 pub fn fuzzy_score(haystack: &str, needle: &str) -> Option<(i32, Vec<usize>)> {
-    if needle.is_empty() {
-        return Some((0, Vec::new()));
-    }
-    let hay_chars: Vec<char> = haystack.chars().collect();
-    let needle_chars: Vec<char> = needle.to_ascii_lowercase().chars().collect();
-    let mut positions = Vec::with_capacity(needle_chars.len());
-    let mut score = 0i32;
-    let mut h_idx = 0usize;
-    let mut prev_match: Option<usize> = None;
-
-    for &nc in &needle_chars {
-        let mut found = None;
-        while h_idx < hay_chars.len() {
-            let hc = hay_chars[h_idx].to_ascii_lowercase();
-            if hc == nc {
-                found = Some(h_idx);
-                h_idx += 1;
-                break;
-            }
-            h_idx += 1;
-        }
-        let pos = found?;
-        positions.push(pos);
-        score += 10;
-        if pos == 0 {
-            score += 20;
-        }
-        if prev_match.is_some_and(|p| p + 1 == pos) {
-            score += 15;
-        }
-        if pos > 0 && matches!(hay_chars[pos - 1], '/' | '_' | '-' | ':' | '.') {
-            score += 12;
-        }
-        prev_match = Some(pos);
-    }
-
-    // 较短候选在相同命中分下排名更靠前
-    score -= i32::try_from(hay_chars.len().min(200)).unwrap_or(200);
+    let mut positions = Vec::new();
+    let score = score_matches(haystack, needle, |idx| positions.push(idx))?;
     Some((score, positions))
+}
+
+// 补全筛选阶段只需要分数。字符位置由最终入选的候选再计算。
+pub(super) fn score_matches(
+    haystack: &str,
+    needle: &str,
+    mut record: impl FnMut(usize),
+) -> Option<i32> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    let mut chars = haystack.chars().enumerate();
+    let mut score = 0;
+    let mut prev_match = None;
+    let mut prev_char = None;
+    for wanted in needle.chars() {
+        loop {
+            let (pos, ch) = chars.next()?;
+            let previous = prev_char.replace(ch);
+            if !ch.eq_ignore_ascii_case(&wanted) {
+                continue;
+            }
+            record(pos);
+            score += 10;
+            if pos == 0 {
+                score += 20;
+            }
+            if prev_match.is_some_and(|p| p + 1 == pos) {
+                score += 15;
+            }
+            if matches!(previous, Some('/' | '_' | '-' | ':' | '.')) {
+                score += 12;
+            }
+            prev_match = Some(pos);
+            break;
+        }
+    }
+    let consumed = prev_match? + 1;
+    let penalty = consumed.min(200) + chars.take(200usize.saturating_sub(consumed)).count();
+    Some(score - i32::try_from(penalty).unwrap_or(200))
 }
 
 pub(super) fn highlight_matched_str(

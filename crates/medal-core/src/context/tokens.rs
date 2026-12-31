@@ -55,6 +55,28 @@ impl ContextBudget {
 
 /// 可插拔的 Token 估算端口（默认提供轻量启发式估算，未来可替换为精确 BPE Tokenizer）。
 pub trait TokenEstimator: Send + Sync {
+    /// 估算锚点尾部或状态栏分项。默认构造与历史版本一致的空白请求，便于自定义估算器兼容。
+    fn estimate_parts(
+        &self,
+        system_prompt: &str,
+        tools: &[ToolSpec],
+        messages: &[Message],
+        max_tokens: u32,
+    ) -> u64 {
+        self.estimate_request(&ModelRequest {
+            model: String::new(),
+            system_prompt: system_prompt.to_owned(),
+            messages: messages.to_vec(),
+            tools: tools.to_vec(),
+            max_tokens,
+            temperature: None,
+            thinking: ThinkingConfig::disabled(),
+            enable_prompt_cache: false,
+            cache_ttl: CacheTtl::Standard,
+            cache_key: None,
+        })
+    }
+
     /// 只有对相同请求始终给出相同结果的估算器才允许复用状态栏统计。
     fn cacheable(&self) -> bool {
         false
@@ -99,15 +121,28 @@ impl TokenEstimator for HeuristicTokenEstimator {
     }
 
     fn estimate_request(&self, request: &ModelRequest) -> u64 {
-        let mut total = self
-            .estimate_text(&request.system_prompt)
-            .saturating_add(16);
+        self.estimate_parts(
+            &request.system_prompt,
+            &request.tools,
+            &request.messages,
+            request.max_tokens,
+        )
+    }
 
-        for tool in &request.tools {
+    fn estimate_parts(
+        &self,
+        system_prompt: &str,
+        tools: &[ToolSpec],
+        messages: &[Message],
+        _max_tokens: u32,
+    ) -> u64 {
+        let mut total = self.estimate_text(system_prompt).saturating_add(16);
+
+        for tool in tools {
             total = total.saturating_add(self.estimate_tool_spec(tool));
         }
 
-        for msg in &request.messages {
+        for msg in messages {
             // 每条消息角色/结构包装的固定 Token 开销
             total = total.saturating_add(6);
             for block in &msg.content {
@@ -301,22 +336,13 @@ pub(super) fn estimate_request_with_anchor(
         return (heuristic_total, TokenEstimateSource::Heuristic);
     }
 
-    // 仅克隆锚点之后的尾部消息（通常仅 1-2 条）来测算增量，避免深拷贝海量历史前缀、系统提示词和工具列表
-    let empty_shell = |messages: Vec<Message>| ModelRequest {
-        model: String::new(),
-        system_prompt: String::new(),
-        messages,
-        tools: Vec::new(),
-        max_tokens: request.max_tokens,
-        temperature: None,
-        thinking: ThinkingConfig::disabled(),
-        enable_prompt_cache: false,
-        cache_ttl: CacheTtl::Standard,
-        cache_key: None,
-    };
-    let base_overhead = estimator.estimate_request(&empty_shell(Vec::new()));
-    let suffix_est =
-        estimator.estimate_request(&empty_shell(request.messages[anchor_msg_idx..].to_vec()));
+    let base_overhead = estimator.estimate_parts("", &[], &[], request.max_tokens);
+    let suffix_est = estimator.estimate_parts(
+        "",
+        &[],
+        &request.messages[anchor_msg_idx..],
+        request.max_tokens,
+    );
     let delta_after_anchor = suffix_est.saturating_sub(base_overhead);
     let heuristic_prefix = heuristic_total.saturating_sub(delta_after_anchor);
     // 防御异常兼容网关或测试桩返回缺失 cached_tokens 的极小数值（低于启发式一半时安全回退启发式）
@@ -333,28 +359,13 @@ pub(super) fn estimate_prefix_breakdown(
     has_checkpoint: bool,
     estimator: &dyn TokenEstimator,
 ) -> (u64, u64, u64) {
-    // 使用轻量空消息骨架测量系统提示词与工具规格，避免深拷贝海量消息正文
-    let base_shell = |tools: Vec<ToolSpec>, messages: Vec<Message>| ModelRequest {
-        model: String::new(),
-        system_prompt: request.system_prompt.clone(),
-        messages,
-        tools,
-        max_tokens: request.max_tokens,
-        temperature: None,
-        thinking: ThinkingConfig::disabled(),
-        enable_prompt_cache: false,
-        cache_ttl: CacheTtl::Standard,
-        cache_key: None,
+    let measure = |tools: &[ToolSpec], messages: &[Message]| {
+        estimator.estimate_parts(&request.system_prompt, tools, messages, request.max_tokens)
     };
-
-    let sys_tokens = estimator.estimate_request(&base_shell(Vec::new(), Vec::new()));
-    let sys_and_tools = estimator.estimate_request(&base_shell(request.tools.clone(), Vec::new()));
-    let tools_tokens = sys_and_tools.saturating_sub(sys_tokens);
-
+    let sys_tokens = measure(&[], &[]);
+    let tools_tokens = measure(&request.tools, &[]).saturating_sub(sys_tokens);
     let summary_tokens = if has_checkpoint && !request.messages.is_empty() {
-        let with_summary =
-            estimator.estimate_request(&base_shell(Vec::new(), vec![request.messages[0].clone()]));
-        with_summary.saturating_sub(sys_tokens)
+        measure(&[], &request.messages[..1]).saturating_sub(sys_tokens)
     } else {
         0
     };

@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::fmt::{self, Write as _};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -172,6 +173,13 @@ impl ModelProvider for OllamaProvider {
     async fn stream(
         &self,
         request: ModelRequest,
+    ) -> Result<BoxStream<'static, Result<ModelStreamEvent, ProviderError>>, ProviderError> {
+        self.stream_shared(Arc::new(request)).await
+    }
+
+    async fn stream_shared(
+        &self,
+        request: Arc<ModelRequest>,
     ) -> Result<BoxStream<'static, Result<ModelStreamEvent, ProviderError>>, ProviderError> {
         let url = format!("{}/api/chat", self.config.base_url.trim_end_matches('/'));
         let config = self.config.clone();
@@ -478,20 +486,24 @@ where
                 }
                 match tokio::time::timeout(timeout, bytes.next()).await {
                     Ok(Some(Ok(chunk))) => {
-                        if line_buf.len().saturating_add(chunk.len()) > MAX_NDJSON_LINE_BYTES {
-                            done = true;
-                            queue.push_back(Err(ProviderError::StreamCorrupted {
-                                message: format!(
-                                    "Ollama NDJSON line exceeded {MAX_NDJSON_LINE_BYTES}-byte limit"
-                                ),
-                            }));
-                            continue;
-                        }
-                        line_buf.extend_from_slice(&chunk);
-                        while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
-                            let raw_line: Vec<u8> = line_buf.drain(..=pos).collect();
-                            let line = String::from_utf8_lossy(&raw_line);
-                            match parser.feed_line(&line) {
+                        // 只扫描本次收到的字节，残行跨分片累计。按单行限制长度，保留 EOF 尾行。
+                        for part in chunk.split_inclusive(|&b| b == b'\n') {
+                            if line_buf.len().saturating_add(part.len()) > MAX_NDJSON_LINE_BYTES {
+                                done = true;
+                                queue.push_back(Err(ProviderError::StreamCorrupted {
+                                    message: format!(
+                                        "Ollama NDJSON line exceeded {MAX_NDJSON_LINE_BYTES}-byte limit"
+                                    ),
+                                }));
+                                break;
+                            }
+                            line_buf.extend_from_slice(part);
+                            if part.last() != Some(&b'\n') {
+                                continue;
+                            }
+                            let events = parser.feed_line(&String::from_utf8_lossy(&line_buf));
+                            line_buf.clear();
+                            match events {
                                 Ok(evts) => queue.extend(evts.into_iter().map(Ok)),
                                 Err(err) => {
                                     done = true;
@@ -596,6 +608,29 @@ mod tests {
                 stop_reason: StopReason::EndTurn
             }
         )));
+    }
+
+    #[tokio::test]
+    async fn ndjson_handles_split_utf8_multiple_lines_and_unterminated_tail() {
+        let input = Bytes::from_static("{\"message\":{\"content\":\"中\"}}\r\n\n{\"message\":{\"content\":\"b\"}}\n{\"done\":true}".as_bytes());
+        let split = input.iter().position(|&b| b >= 0x80).unwrap() + 1;
+        let chunks = stream::iter([Ok(input.slice(..split)), Ok(input.slice(split..))]);
+        let mut out = drive_ndjson_stream(
+            chunks,
+            Duration::from_secs(1),
+            OllamaNdjsonParser::default(),
+        );
+        for text in ["中", "b"] {
+            assert_eq!(
+                out.next().await.unwrap().unwrap(),
+                ModelStreamEvent::TextDelta(text.into())
+            );
+        }
+        assert!(matches!(
+            out.next().await,
+            Some(Ok(ModelStreamEvent::Done { .. }))
+        ));
+        assert!(out.next().await.is_none());
     }
 
     #[tokio::test]

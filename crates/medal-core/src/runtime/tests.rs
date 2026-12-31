@@ -2099,6 +2099,40 @@ async fn full_stream_queue_allows_cancel_dispatch_before_ordered_completion() {
 }
 
 #[tokio::test]
+async fn ordinary_step_projects_history_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct CountRequests(AtomicUsize);
+    impl crate::TokenEstimator for CountRequests {
+        fn estimate_request(&self, request: &ModelRequest) -> u64 {
+            if !request.messages.is_empty() {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+            HeuristicTokenEstimator.estimate_request(request)
+        }
+        fn estimate_text(&self, text: &str) -> u64 {
+            HeuristicTokenEstimator.estimate_text(text)
+        }
+    }
+    let counter = Arc::new(CountRequests(AtomicUsize::new(0)));
+    let (handle, mut rx) =
+        control_session_with_estimator(Arc::new(DeterministicCompactor), counter.clone()).await;
+    handle.prompt("test").await.unwrap();
+    let completed = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(event) = rx.recv().await {
+            if matches!(event, AgentEvent::TurnCompleted { .. }) {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap();
+    assert!(completed);
+    assert_eq!(counter.0.load(Ordering::Relaxed), 1);
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn repeated_status_skips_projection_only_for_stable_estimators() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     struct CountingEstimator {

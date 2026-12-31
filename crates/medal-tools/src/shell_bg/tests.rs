@@ -24,8 +24,9 @@ fn stream_ring_supports_peek_tail_and_oversized_chunk_direct_trim() {
     // 超大单块直接裁至 BG_STREAM_BUFFER_BYTES 尾部而不超限
     let huge = format!("{}{}", "x".repeat(BG_STREAM_BUFFER_BYTES + 100), "TAIL");
     ring.push(&huge);
-    assert!(ring.buf.len() <= BG_STREAM_BUFFER_BYTES);
-    assert!(ring.buf.ends_with("TAIL"));
+    let (kept, _) = ring.read_output(usize::MAX, None, true);
+    assert_eq!(kept.len(), BG_STREAM_BUFFER_BYTES);
+    assert!(kept.ends_with("TAIL"));
 }
 
 #[test]
@@ -48,4 +49,20 @@ fn stream_ring_extract_scan_slice_is_incremental_with_overlap() {
     let second = ring.extract_scan_slice(&mut scan_pos, None);
     assert!(second.contains("READY port=8080"));
     assert!(second.len() <= PATTERN_SCAN_OVERLAP_BYTES + 32);
+}
+
+#[test]
+fn ring_preserves_utf8_across_wrap_and_eviction() {
+    let mut ring = StreamRing::default();
+    ring.push("中");
+    ring.push(&"a".repeat(BG_STREAM_BUFFER_BYTES - 5));
+    ring.push("🦀"); // 物理环尾在 emoji 内，淘汰时跳过整个首字符
+    let (prefix, dropped) = ring.read_output(BG_STREAM_BUFFER_BYTES - 2, None, false);
+    assert_eq!(dropped, 3);
+    assert_eq!(prefix, "a".repeat(BG_STREAM_BUFFER_BYTES - 5));
+    assert_eq!(ring.read_output(3, None, false).0, "");
+    assert_eq!(ring.read_output(3, Some(3), true).0, "");
+    assert_eq!(ring.extract_scan_slice(&mut None, None), "🦀");
+    assert_eq!(ring.read_output(4, None, false), ("🦀".into(), 0));
+    assert!(!ring.has_unread());
 }

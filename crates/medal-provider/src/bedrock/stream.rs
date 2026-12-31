@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::pin::Pin;
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures::{Stream, StreamExt, stream};
 use medal_core::{BoxStream, ModelStreamEvent, ProviderError};
 use medal_protocol::{StopReason, TokenUsage, ToolCallId};
@@ -18,7 +18,7 @@ pub(super) struct EventStreamFrame {
 /// 增量 AWS EventStream 二进制帧解码器（纯安全 Rust，支持任意 TCP 分片）。
 #[derive(Debug, Default)]
 pub(super) struct EventStreamDecoder {
-    buf: Vec<u8>,
+    buf: BytesMut,
 }
 
 impl EventStreamDecoder {
@@ -48,7 +48,7 @@ impl EventStreamDecoder {
             if self.buf.len() < total_len {
                 break;
             }
-            let frame_bytes: Vec<u8> = self.buf.drain(..total_len).collect();
+            let frame_bytes = self.buf.split_to(total_len);
             let payload_end = total_len.saturating_sub(4);
             let expected_msg_crc = u32::from_be_bytes([
                 frame_bytes[payload_end],

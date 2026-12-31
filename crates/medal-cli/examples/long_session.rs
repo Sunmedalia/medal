@@ -51,6 +51,10 @@ fn fixture(n: usize, shape: &str) -> Result<Vec<SessionEntry>> {
             EntryPayload::BranchSwitched {
                 target_entry_id: entries[n / 4].id,
             }
+        } else if shape == "rewind" && i % 10 == 0 {
+            EntryPayload::BranchSwitched {
+                target_entry_id: entries[i - 2].id,
+            }
         } else if shape == "compact" && i == n * 4 / 5 {
             EntryPayload::CompactionCheckpoint {
                 summary: "Earlier work summarized".into(),
@@ -130,15 +134,21 @@ fn first_frame(entries: &[SessionEntry]) -> Buffer {
     buf
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result {
+fn parse_args() -> Result<(usize, String, usize)> {
     let mut args = std::env::args().skip(1);
     let n: usize = args.next().ok_or("size")?.parse()?;
-    let shape = args.next().ok_or("linear|fork|compact")?;
+    let shape = args.next().ok_or("linear|fork|rewind|compact")?;
     let samples: usize = args.next().unwrap_or_else(|| "21".into()).parse()?;
-    if n < 10 || !matches!(shape.as_str(), "linear" | "fork" | "compact") || samples == 0 {
+    if n < 10 || !matches!(shape.as_str(), "linear" | "fork" | "rewind" | "compact") || samples == 0
+    {
         return Err("invalid benchmark arguments".into());
     }
+    Ok((n, shape, samples))
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result {
+    let (n, shape, samples) = parse_args()?;
     let dir = tempfile::tempdir()?;
     let root = dir.path();
     let id = SessionId::new();
@@ -219,6 +229,14 @@ async fn main() -> Result {
         "restore",
         SessionState::from_entries(id, store.load_entries(&id).await?)?
     );
+    if shape == "rewind" {
+        let mut replay_entries;
+        measure!(
+            "replay",
+            SessionState::from_entries(id, replay_entries)?,
+            setup = replay_entries = store.load_entries(&id).await?
+        );
+    }
     measure!("frame", first_frame(&branch));
     measure!("append", handle.rename_confirmed("benchmark").await?);
     measure!(

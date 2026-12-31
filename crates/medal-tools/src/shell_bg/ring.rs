@@ -1,5 +1,6 @@
 //! 后台 Shell 有界环形输出缓冲、条件等待循环、行过滤与轮询报告格式化。
 
+use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::sync::Mutex as StdMutex;
 use std::time::{Duration, Instant};
@@ -44,7 +45,7 @@ pub(super) struct StreamRing {
     /// 环形缓冲起始对应的全局单调字节偏移。
     base_offset: usize,
     /// 当前保存在缓冲中的有效字节（按 UTF-8 字符边界裁齐，严格有界于 `BG_STREAM_BUFFER_BYTES`）。
-    pub(super) buf: String,
+    buf: VecDeque<u8>,
     /// 消费者上次 `poll` 读取到的全局偏移。
     cursor: usize,
 }
@@ -63,7 +64,7 @@ impl StreamRing {
             let skipped = self.buf.len().saturating_add(keep_from);
             self.base_offset = self.base_offset.saturating_add(skipped);
             self.buf.clear();
-            self.buf.push_str(&text[keep_from..]);
+            self.buf.extend(&text.as_bytes()[keep_from..]);
             return;
         }
 
@@ -71,13 +72,13 @@ impl StreamRing {
         if projected > BG_STREAM_BUFFER_BYTES {
             let excess = projected - BG_STREAM_BUFFER_BYTES;
             let mut drop_at = excess.min(self.buf.len());
-            while drop_at < self.buf.len() && !self.buf.is_char_boundary(drop_at) {
+            while drop_at < self.buf.len() && !self.is_boundary(drop_at) {
                 drop_at += 1;
             }
             self.buf.drain(..drop_at);
             self.base_offset = self.base_offset.saturating_add(drop_at);
         }
-        self.buf.push_str(text);
+        self.buf.extend(text.as_bytes());
     }
 
     fn end_offset(&self) -> usize {
@@ -88,15 +89,29 @@ impl StreamRing {
         self.end_offset() > self.cursor
     }
 
-    fn tail_slice(&self, tail_bytes: usize) -> &str {
-        if self.buf.is_empty() || tail_bytes == 0 {
-            return "";
-        }
-        let mut start = self.buf.len().saturating_sub(tail_bytes);
-        while start < self.buf.len() && !self.buf.is_char_boundary(start) {
+    // 只写入合法 UTF-8。物理环尾可能位于字符内部，读出时先拼接两个字节片段再解码。
+    fn is_boundary(&self, i: usize) -> bool {
+        self.buf.get(i).is_none_or(|b| b & 0xc0 != 0x80)
+    }
+
+    fn copy_range(&self, start: usize, end: usize) -> String {
+        let (a, b) = self.buf.as_slices();
+        let mut bytes = Vec::with_capacity(end - start);
+        bytes.extend_from_slice(&a[start.min(a.len())..end.min(a.len())]);
+        bytes.extend_from_slice(&b[start.saturating_sub(a.len())..end.saturating_sub(a.len())]);
+        String::from_utf8(bytes)
+            .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
+    }
+
+    fn suffix(&self, mut start: usize) -> String {
+        while !self.is_boundary(start) {
             start += 1;
         }
-        &self.buf[start..]
+        self.copy_range(start.min(self.buf.len()), self.buf.len())
+    }
+
+    fn tail_slice(&self, tail_bytes: usize) -> String {
+        self.suffix(self.buf.len().saturating_sub(tail_bytes))
     }
 
     /// 拷贝待扫描的增量输出片段（带小幅前向重叠窗口以覆盖跨块拆分的模式），
@@ -112,7 +127,7 @@ impl StreamRing {
         }
         if let Some(tail) = tail_bytes {
             *scan_pos = Some(end);
-            return self.tail_slice(tail).to_owned();
+            return self.tail_slice(tail);
         }
         let unread_start = self.cursor.max(self.base_offset);
         let global_start = match *scan_pos {
@@ -122,15 +137,7 @@ impl StreamRing {
             None => unread_start,
         };
         *scan_pos = Some(end);
-        let mut rel_start = global_start.saturating_sub(self.base_offset);
-        while rel_start < self.buf.len() && !self.buf.is_char_boundary(rel_start) {
-            rel_start += 1;
-        }
-        if rel_start >= self.buf.len() {
-            String::new()
-        } else {
-            self.buf[rel_start..].to_owned()
-        }
+        self.suffix(global_start.saturating_sub(self.base_offset))
     }
 
     /// 读取输出：支持 `tail_bytes` 读尾缀与 `peek` 不推进游标，返回 `(text, dropped_bytes)`。
@@ -142,7 +149,7 @@ impl StreamRing {
     ) -> (String, usize) {
         if let Some(tail) = tail_bytes {
             let effective = tail.min(max_bytes);
-            let chunk = self.tail_slice(effective).to_owned();
+            let chunk = self.tail_slice(effective);
             if !peek {
                 self.cursor = self.base_offset.saturating_add(self.buf.len());
             }
@@ -164,12 +171,11 @@ impl StreamRing {
         if rel_start >= self.buf.len() {
             return (String::new(), dropped);
         }
-        let available = &self.buf[rel_start..];
-        let mut take_end = available.len().min(max_bytes);
-        while take_end > 0 && !available.is_char_boundary(take_end) {
+        let mut take_end = (self.buf.len() - rel_start).min(max_bytes);
+        while take_end > 0 && !self.is_boundary(rel_start + take_end) {
             take_end -= 1;
         }
-        let chunk = available[..take_end].to_owned();
+        let chunk = self.copy_range(rel_start, rel_start + take_end);
         if !peek {
             self.cursor = effective_cursor.saturating_add(take_end);
         }

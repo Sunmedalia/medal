@@ -5,6 +5,7 @@ use medal_protocol::{
     CacheTtl, Message, StopReason, ThinkingConfig, TokenUsage, ToolCallId, ToolSpec,
 };
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 use super::BoxStream;
 use crate::error::ProviderError;
@@ -150,4 +151,12 @@ pub trait ModelProvider: Send + Sync {
         &self,
         request: ModelRequest,
     ) -> Result<BoxStream<'static, Result<ModelStreamEvent, ProviderError>>, ProviderError>;
+
+    /// 允许重试和请求编码共享同一份不可变消息。默认兼容仅实现 stream 的第三方适配器。
+    async fn stream_shared(
+        &self,
+        request: Arc<ModelRequest>,
+    ) -> Result<BoxStream<'static, Result<ModelStreamEvent, ProviderError>>, ProviderError> {
+        self.stream(Arc::unwrap_or_clone(request)).await
+    }
 }
