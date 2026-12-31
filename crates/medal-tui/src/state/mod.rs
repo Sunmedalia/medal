@@ -379,6 +379,7 @@ impl TuiState {
             self.pending_scrollback.extend(committed);
         }
         self.fullscreen.clear_selection();
+        self.fullscreen.close_prompt_rail();
         self.fullscreen.inline_synced_entries = entries.len();
         self.screen_mode = ScreenMode::Inline;
         vec![TuiAction::LeaveFullscreen]
@@ -434,6 +435,14 @@ impl TuiState {
         self.turn.started_ms = self.elapsed_ms;
     }
 
+    /// 当前状态是否需要接收 `MouseEventKind::Moved` 悬停事件（仅在展开侧边输入导览栏时为 `true`）。
+    pub fn wants_mouse_move(&self) -> bool {
+        self.is_fullscreen()
+            && self.overlay.is_none()
+            && self.mouse_scroll_enabled
+            && self.fullscreen.wants_mouse_move()
+    }
+
     /// 处理鼠标事件（滚轮与点击展开），触发重绘时返回 `true`。
     pub fn handle_mouse(&mut self, mouse: MouseEvent, width: u16, height: u16) -> bool {
         self.handle_mouse_with_actions(mouse, width, height).0
@@ -483,6 +492,10 @@ impl TuiState {
             }
             FullscreenMouseOutcome::OpenInspector(entry_idx) => {
                 self.open_tool_inspector(entry_idx);
+                (true, Vec::new())
+            }
+            FullscreenMouseOutcome::Toast(msg) => {
+                self.copy_toast = Some((msg, self.tick_count.saturating_add(25)));
                 (true, Vec::new())
             }
         }

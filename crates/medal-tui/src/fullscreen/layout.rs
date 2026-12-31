@@ -1,3 +1,4 @@
+use super::prompt_rail::ScrollbarGeometry;
 use super::{
     Buffer, Line, MarkdownRenderOptions, Rect, ScreenMode, Span, StatusBarView, TextSelection,
     ThemePalette, TuiState, VisualLineMeta, Widget, apply_selection_highlight,
@@ -221,9 +222,16 @@ fn render_history_pane(state: &mut TuiState, area: Rect, pane_h: u16, buf: &mut 
     };
     let pane_rect = Rect::new(area.x, area.y, area.width, pane_h);
     state.fullscreen.last_pane_rect = Rect::new(area.x, area.y, body_w, pane_h);
+    state.fullscreen.scrollbar_geom = if has_sb && pane_h > 0 {
+        ScrollbarGeometry::compute(pane_rect, total_rows, scroll)
+    } else {
+        None
+    };
 
     if pane_h > 0 {
         let selection = state.fullscreen.selection;
+        let show_scrollbar = has_sb && !state.fullscreen.prompt_rail.open;
+        let dragging_sb = state.fullscreen.scrollbar_drag.is_some();
         render_transcript_pane_indexed(
             total_rows,
             |global_row| {
@@ -235,11 +243,31 @@ fn render_history_pane(state: &mut TuiState, area: Rect, pane_h: u16, buf: &mut 
             scroll,
             body_w,
             pane_rect,
-            has_sb,
+            show_scrollbar,
+            dragging_sb,
             selection,
             &state.theme,
             buf,
         );
+
+        if state.fullscreen.prompt_rail.open {
+            state.fullscreen.prompt_rail.sync_entries(
+                state.fullscreen.line_cache.as_ref(),
+                &state.transcript,
+                scroll,
+                pane_rows,
+            );
+            if state.fullscreen.prompt_rail.entries.is_empty() {
+                state.fullscreen.prompt_rail.close();
+            } else {
+                state.fullscreen.prompt_rail.render(
+                    pane_rect,
+                    &state.transcript,
+                    &state.theme,
+                    buf,
+                );
+            }
+        }
     }
     state.fullscreen.last_total_lines = total_rows;
     state.fullscreen.last_pane_height = pane_rows;
@@ -279,12 +307,12 @@ pub(super) fn render_transcript_pane_indexed<'a>(
     body_w: u16,
     pane_rect: Rect,
     has_scrollbar: bool,
+    dragging_scrollbar: bool,
     selection: Option<TextSelection>,
     theme: &ThemePalette,
     buf: &mut Buffer,
 ) {
     let pane_rows = usize::from(pane_rect.height);
-    let max_scroll = total_rows.saturating_sub(pane_rows);
     let norm_sel = selection.map(TextSelection::normalized);
     for row in 0..pane_rows {
         let global_row = scroll.saturating_add(row);
@@ -311,26 +339,23 @@ pub(super) fn render_transcript_pane_indexed<'a>(
         }
     }
 
-    if has_scrollbar && pane_rows > 0 && total_rows > pane_rows {
-        let sb_x = pane_rect
-            .x
-            .saturating_add(pane_rect.width.saturating_sub(1));
-        let thumb_h = (pane_rows.saturating_mul(pane_rows) / total_rows.max(1)).clamp(1, pane_rows);
-        let track_avail = pane_rows.saturating_sub(thumb_h);
-        let thumb_top = scroll
-            .min(max_scroll)
-            .saturating_mul(track_avail)
-            .checked_div(max_scroll)
-            .unwrap_or(0);
-        for row in 0..pane_rows {
-            let y = pane_rect.y.saturating_add(u16::try_from(row).unwrap_or(0));
-            let is_thumb = row >= thumb_top && row < thumb_top + thumb_h;
-            let (sym, st) = if is_thumb {
-                ("┃", theme.composer_border)
+    if has_scrollbar
+        && let Some(geom) = ScrollbarGeometry::compute(pane_rect, total_rows, scroll)
+        && geom.is_scrollable()
+    {
+        let thumb_style = if dragging_scrollbar {
+            theme.accent
+        } else {
+            theme.composer_border
+        };
+        for row in 0..geom.pane_rows {
+            let y = geom.rect.y.saturating_add(u16::try_from(row).unwrap_or(0));
+            let (sym, st) = if geom.hits_thumb(row) {
+                ("┃", thumb_style)
             } else {
                 ("│", theme.rule)
             };
-            if let Some(cell) = buf.cell_mut((sb_x, y)) {
+            if let Some(cell) = buf.cell_mut((geom.rect.x, y)) {
                 cell.set_symbol(sym).set_style(st);
             }
         }

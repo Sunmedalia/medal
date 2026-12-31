@@ -45,6 +45,16 @@ impl FullscreenState {
         self.follow_tail = true;
         self.scroll = self.last_total_lines.saturating_sub(self.last_pane_height);
     }
+
+    /// 精确滚动至指定视觉行偏移，自动钳制范围并同步贴底标志。
+    pub fn scroll_to(&mut self, target: usize) {
+        let max_s = self.last_total_lines.saturating_sub(self.last_pane_height);
+        self.scroll = target.min(max_s);
+        self.follow_tail = self.scroll >= max_s;
+        if self.follow_tail {
+            self.scroll_hint_rect = ratatui::layout::Rect::ZERO;
+        }
+    }
 }
 
 #[test]

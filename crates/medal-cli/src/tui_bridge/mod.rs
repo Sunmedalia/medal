@@ -514,11 +514,42 @@ async fn handle_left_drag_burst(
     Ok((quit, drew, immediate))
 }
 
+async fn handle_mouse_move_burst(
+    first: CrosstermEvent,
+    ctx: &mut BridgeCtx,
+) -> Result<(bool, bool, bool), CliError> {
+    let mut latest_move = first;
+    let mut trailing: Option<CrosstermEvent> = None;
+    for _ in 0..MAX_MOUSE_COALESCE {
+        let Some(extra) = pull_ready_crossterm_event()? else {
+            break;
+        };
+        if classify_mouse_burst(&extra) == MouseBurstKind::Moved {
+            latest_move = extra;
+        } else {
+            trailing = Some(extra);
+            break;
+        }
+    }
+    let (mut quit, mut drew) = handle_crossterm_event(latest_move, ctx).await?;
+    let mut immediate = false;
+    if !quit && let Some(next_evt) = trailing {
+        let (q, d) = handle_crossterm_event(next_evt, ctx).await?;
+        quit |= q;
+        drew |= d;
+        immediate |= d;
+    }
+    Ok((quit, drew, immediate))
+}
+
 async fn handle_crossterm_burst(
     mut first: CrosstermEvent,
     ctx: &mut BridgeCtx,
 ) -> Result<(bool, bool, bool), CliError> {
     if classify_mouse_burst(&first) == MouseBurstKind::Moved {
+        if ctx.state.wants_mouse_move() {
+            return handle_mouse_move_burst(first, ctx).await;
+        }
         let mut found = None;
         for _ in 0..MAX_MOUSE_COALESCE {
             match pull_ready_crossterm_event()? {

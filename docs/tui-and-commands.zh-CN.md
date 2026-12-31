@@ -28,8 +28,8 @@
 | `Shift+Tab` | 循环切换策略模式（`standard` → `auto-edit` → `plan`）；`--sandbox read-only` 下锁定只读 |
 | `Ctrl+P` / `Ctrl+T` / `Alt+E` | 模糊切换模型 / 切换实时 Thinking 预览 / 在 `/fullscreen` 下用键盘展开或折叠可见条目 |
 | `Ctrl+O` | 打开 Stage 2 双标签工具详情抽屉（支持搜索、换行切换、复制与溢写文件懒加载） |
-| `Ctrl+Shift+C` / `Alt+C` / 鼠标拖拽 | 在 `/fullscreen` 下复制选中文本（或最近回复）；支持双/三击选词选行、滚轮滚动。点击输入区的 `↓ N lines · End` 或按 `Alt+End` 可回到底部并跟随新输出 |
-| `/fullscreen`（`/fs`） | 切换交互式全屏工作区（再输入 `/fs` 或通过 `/settings` 切回 Inline 模式） |
+| `Ctrl+Shift+C` / `Alt+C` / 鼠标拖拽 | 在 `/fullscreen` 下复制选中文本（或最近回复）；支持双/三击选词选行、滚轮滚动、点击/拖拽右侧滚动条定位；**双击右侧滚动条**可展开输入横条导览栏（悬停/滑动预览对应用户输入，点击精准跳转，`Esc` 或再次双击收起）。点击输入区的 `↓ N lines · End` 或按 `Alt+End` 可回到底部并跟随新输出 |
+| `/fullscreen`（`/fs`） | 切换交互式全屏工作区并记忆状态到 `config.toml`，后续启动自动沿用（再输入 `/fs` 或通过 `/settings` 切回 Inline 模式） |
 | `Esc` / `Esc ×2` | 关闭浮窗或优雅取消运行中 Turn/压缩；空闲时双击 `Esc` 打开 DAG 回退（`/rewind`）选择器（回退后自动在输入框保留原输入以便编辑重发） |
 | `Ctrl+R` / `Ctrl+L` / `Ctrl+C ×2` / `Ctrl+D` | 历史反向搜索 / 清屏重绘 / 双击退出 / 空输入退出 |
 | `Tab` | 模糊补全 `/commands`（含别名）、命令参数与 `@path` 工作区文件（带空格自动补全为 `@"path with spaces"`） |
