@@ -33,6 +33,29 @@ impl SessionController {
         Ok(())
     }
 
+    /// 返回当前配置文件中已持久化的 `[tui].fullscreen` 偏好值。
+    pub(crate) fn persisted_fullscreen(&self) -> Option<bool> {
+        let cfg = if self.cfg.explicit_config_path.is_some() {
+            self.project_cfg.as_ref()
+        } else {
+            self.global_cfg.as_ref()
+        };
+        cfg.and_then(|c| c.tui.as_ref()).and_then(|t| t.fullscreen)
+    }
+
+    /// 使用 `toml_edit` 无损持久化 `[tui].fullscreen` 并同步更新运行期配置。
+    pub fn save_fullscreen(&mut self, enabled: bool) -> Result<(), CliError> {
+        self.cfg.tui.fullscreen = enabled;
+        if self.cfg.ephemeral {
+            return Ok(());
+        }
+        let mut glob = self.writable_global_config()?;
+        let tui_entry = glob.tui.get_or_insert_with(Default::default);
+        tui_entry.fullscreen = Some(enabled);
+        self.save_setting("tui", Some("fullscreen"), &glob)?;
+        Ok(())
+    }
+
     /// 使用 `toml_edit` 无损持久化 `[tui].show_live_thinking` 并同步更新运行期配置。
     pub fn save_show_live_thinking(&mut self, enabled: bool) -> Result<(), CliError> {
         let _ = self.writable_global_config()?;
@@ -266,6 +289,9 @@ impl SessionController {
         if key == "theme" {
             return self.apply_theme_setting(value.trim());
         }
+        if matches!(key, "fullscreen" | "mouse_scroll" | "markdown_line_numbers") {
+            return self.apply_tui_setting(key, value.trim());
+        }
 
         let mut glob = self.writable_global_config()?;
         let trimmed = value.trim();
@@ -339,9 +365,6 @@ impl SessionController {
                 let (count, _) = self.reload_memory().await;
                 format!("Saved load_project_memory = {enabled} ({count} file(s))")
             }
-            "fullscreen" | "mouse_scroll" | "markdown_line_numbers" => {
-                return self.apply_tui_setting(key, trimmed, &mut glob);
-            }
             other => {
                 return self
                     .apply_numeric_or_endpoint_setting(other, trimmed, &mut glob)
@@ -375,13 +398,20 @@ impl SessionController {
         Ok(format!("Saved tui.theme.preset = {}", preset.label()))
     }
 
-    fn apply_tui_setting(
-        &mut self,
-        key: &str,
-        trimmed: &str,
-        glob: &mut FileConfig,
-    ) -> Result<String, CliError> {
+    fn apply_tui_setting(&mut self, key: &str, trimmed: &str) -> Result<String, CliError> {
         let enabled = parse_bool_setting(trimmed)?;
+        if self.cfg.ephemeral {
+            match key {
+                "fullscreen" => self.cfg.tui.fullscreen = enabled,
+                "mouse_scroll" => self.cfg.tui.mouse_scroll = enabled,
+                "markdown_line_numbers" => self.cfg.tui.markdown_line_numbers = enabled,
+                other => return Err(CliError::Parse(format!("unknown setting '{other}'"))),
+            }
+            return Ok(format!(
+                "Set tui.{key} = {enabled} (--ephemeral: config.toml unchanged)"
+            ));
+        }
+        let mut glob = self.writable_global_config()?;
         let tui_entry = glob.tui.get_or_insert_with(Default::default);
         match key {
             "fullscreen" => tui_entry.fullscreen = Some(enabled),
@@ -389,7 +419,7 @@ impl SessionController {
             "markdown_line_numbers" => tui_entry.markdown_line_numbers = Some(enabled),
             other => return Err(CliError::Parse(format!("unknown setting '{other}'"))),
         }
-        self.save_setting("tui", Some(key), glob)?;
+        self.save_setting("tui", Some(key), &glob)?;
         match key {
             "fullscreen" => self.cfg.tui.fullscreen = enabled,
             "mouse_scroll" => self.cfg.tui.mouse_scroll = enabled,

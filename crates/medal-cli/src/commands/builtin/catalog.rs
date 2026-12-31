@@ -293,7 +293,7 @@ pub fn builtin_command_metas() -> Vec<CommandMeta> {
             CommandCategory::Diagnostics,
             Some("[toggle | on | off]"),
             "Toggle interactive full-screen workspace with scrollable transcript",
-            "Usage: /fullscreen [toggle | on | off]\nSwitches between Inline scrollback viewport and Alternate Screen workspace (aliases: /fs).",
+            "Usage: /fullscreen [toggle | on | off]\nSwitches between Inline scrollback viewport and Alternate Screen workspace and remembers the choice in config.toml (aliases: /fs).",
             ArgCompleterKind::FullscreenArg,
         ),
         meta(
