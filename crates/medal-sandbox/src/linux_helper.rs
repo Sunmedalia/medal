@@ -461,6 +461,7 @@ mod linux_impl {
         ExitCode::from(127)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn run_with_netns_proxy_relay(
         plan: &LinuxSandboxExecPlan,
         uds_path: &Path,
@@ -488,12 +489,9 @@ mod linux_impl {
         let active_conns = Arc::new(AtomicUsize::new(0));
         std::thread::spawn(move || {
             loop {
-                let tcp_read = match listener.accept() {
-                    Ok((stream, _)) => stream,
-                    Err(_) => {
-                        std::thread::sleep(Duration::from_millis(10));
-                        continue;
-                    }
+                let Ok((tcp_read, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
                 };
                 if active_conns.fetch_add(1, Ordering::AcqRel) >= MAX_RELAY_CONNS {
                     active_conns.fetch_sub(1, Ordering::AcqRel);
@@ -882,7 +880,7 @@ mod linux_impl {
                 "io_uring_register" => Some(427),
                 _ => None,
             },
-            _ => None,
+            TargetArch::riscv64 => None,
         }
     }
 }
