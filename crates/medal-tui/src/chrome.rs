@@ -17,14 +17,25 @@ pub fn render_hairline_rule(
     left: Option<(&str, Style)>,
     right: Option<(&str, Style)>,
 ) {
+    render_hairline_with_label_rect(area, buf, rule_style, left, right);
+}
+
+/// 返回右侧标签实际绘制的文本区域，包含窄屏截断后的省略号。
+pub(crate) fn render_hairline_with_label_rect(
+    area: Rect,
+    buf: &mut Buffer,
+    rule_style: Style,
+    left: Option<(&str, Style)>,
+    right: Option<(&str, Style)>,
+) -> Rect {
     if area.width == 0 || area.height == 0 {
-        return;
+        return Rect::ZERO;
     }
     let total_w = usize::from(area.width);
     if total_w < 6 {
         Line::from(Span::styled("─".repeat(total_w), rule_style))
             .render(Rect::new(area.x, area.y, area.width, 1), buf);
-        return;
+        return Rect::ZERO;
     }
 
     let has_left = left.is_some_and(|(raw, _)| !raw.trim().is_empty());
@@ -79,12 +90,17 @@ pub fn render_hairline_rule(
         spans.push(Span::styled("─".repeat(fill), rule_style));
     }
 
-    if let Some((r_text, r_style, _)) = right_seg {
+    let mut label_rect = Rect::ZERO;
+    if let Some((r_text, r_style, width)) = right_seg {
+        // 两侧留白和末尾两格细线不属于文字的点击范围。
+        let width = u16::try_from(width - 2).unwrap_or_default();
+        label_rect = Rect::new(area.right() - 3 - width, area.y, width, 1);
         spans.push(Span::styled(r_text, r_style));
         spans.push(Span::styled("──", rule_style));
     }
 
     Line::from(spans).render(Rect::new(area.x, area.y, area.width, 1), buf);
+    label_rect
 }
 
 /// 绘制带标题和可选右侧徽标的极简细线顶栏（`── Title ────────── badge ──`）。

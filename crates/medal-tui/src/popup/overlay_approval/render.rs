@@ -1,4 +1,4 @@
-//! 工具调用人工审批浮窗的 Ratatui 渲染辅助。
+//! 权限确认面板。标题与操作固定，命令、变更和请求原因共用分页区域。
 
 use medal_protocol::CapabilityKind;
 use ratatui::buffer::Buffer;
@@ -6,17 +6,16 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
-use serde_json::Value;
+use unicode_segmentation::UnicodeSegmentation;
 
-use crate::chrome::render_key_hint_spans;
+use crate::chrome::{render_hairline_rule, render_key_hint_spans};
 use crate::theme::ThemePalette;
-use crate::transcript::format_tool_header;
-use crate::wrap::{display_width, truncate_line_to_width, truncate_str_to_width};
+use crate::wrap::{display_width, truncate_line_to_width, wrap_line};
 
 use super::{ApprovalOverlayState, PendingApproval, escape_untrusted_text};
 
 impl ApprovalOverlayState {
-    /// 渲染审批卡片并返回（当输入拒绝理由时）硬件光标相对坐标。
+    /// 渲染审批卡片，返回拒绝理由的光标位置。
     pub fn render(
         &self,
         area: Rect,
@@ -27,7 +26,7 @@ impl ApprovalOverlayState {
         self.render_with_lock(area, buf, theme, read_only, false)
     }
 
-    /// 渲染审批卡片并展示热键安全解锁保护提示。
+    /// 快捷键保护期间仍然允许拒绝，隐藏其余操作的鼠标命中区。
     pub fn render_with_lock(
         &self,
         area: Rect,
@@ -36,648 +35,413 @@ impl ApprovalOverlayState {
         read_only: bool,
         hotkeys_locked: bool,
     ) -> Option<(u16, u16)> {
-        let req = self.front()?;
         self.last_option_rects.set([Rect::ZERO; 4]);
-        if area.width < 16 || area.height < 3 {
+        self.preview_meta.set((0, 0));
+        let req = self.front()?;
+        if area.is_empty() {
             return None;
         }
-        if area.height < 6 {
-            self.preview_meta.set((0, 0));
-            render_compact_approval(req, area, buf, theme, read_only);
+        let row = |y| Rect::new(area.x, y, area.width, 1);
+        render_header(req, self.queue.len(), row(area.y), buf, theme);
+        if area.height == 1 || area.width < 8 {
             return None;
         }
+        let inset = |y| Rect::new(area.x + 2, y, area.width - 4, 1);
+        let vertical = !self.editing_reason && area.height >= 9;
+        let actions = if vertical { 4 } else { 1 };
+        let footer = u16::from(area.height >= 4);
+        let action_y = area.bottom() - footer - actions;
+        let scope = req.session_scope_pattern().map(escape_untrusted_text);
+        let show_scope = req.session_approval_decision().is_some()
+            && scope.as_ref().is_some_and(|s| {
+                !vertical || area.width < 40 || display_width(s) + 30 > usize::from(area.width)
+            });
 
-        let risk_style = approval_risk_style(req, theme);
-        let rail = Span::styled("▎ ", risk_style);
-        let inner_w = usize::from(area.width).saturating_sub(2);
-        self.ensure_preview_cache(req, area.width, theme);
-        let preview_empty = self
-            .preview_cache
-            .borrow()
-            .as_ref()
-            .is_none_or(|c| c.lines.is_empty());
-        let vertical_opts =
-            !self.editing_reason && (area.height >= 11 || (preview_empty && area.height >= 7));
-
-        // 1. 顶栏：风险图标 + 队列进度 + 能力/联网徽标
-        render_approval_header_row(
-            req,
-            self.queue.len(),
-            hotkeys_locked,
-            Rect::new(area.x, area.y, area.width, 1),
-            inner_w,
-            &rail,
-            risk_style,
-            buf,
-            theme,
-        );
-
-        // 2. 目标摘要与原因行
-        render_approval_target_row(
-            req,
-            Rect::new(area.x, area.y.saturating_add(1), area.width, 1),
-            inner_w,
-            &rail,
-            buf,
-            theme,
-        );
-
-        let (opts_rows, footer_rows, reason_rows) = if self.editing_reason {
-            (1u16, 1u16, 2u16)
-        } else if vertical_opts {
-            (4u16, 1u16, 0u16)
-        } else {
-            (1u16, 1u16, 0u16)
-        };
-        let fixed_chrome = 2u16
-            .saturating_add(opts_rows)
-            .saturating_add(footer_rows)
-            .saturating_add(reason_rows);
-        let raw_middle = usize::from(area.height.saturating_sub(fixed_chrome));
-
-        // 大屏且有充裕中间区时绘制上下柔和细分隔线；矮终端不浪费行高
-        let use_hairlines = vertical_opts && raw_middle >= 3;
-        let avail_preview = if use_hairlines {
-            raw_middle.saturating_sub(2)
-        } else {
-            raw_middle
-        };
-
-        // 3. 预览滚动区
-        let (preview_total, preview_start, preview_end) = self.render_preview_section(
-            req,
-            area,
-            inner_w,
-            &rail,
-            use_hairlines,
-            avail_preview,
-            buf,
-            theme,
-        );
-
-        // 4. 可选拒绝理由输入行与操作选项区
-        let (cursor_pos, opt_rects) = self.render_action_section(
-            req,
-            area,
-            inner_w,
-            &rail,
-            vertical_opts,
-            opts_rows,
-            footer_rows,
-            reason_rows,
-            read_only,
-            buf,
-            theme,
-        );
-        self.last_option_rects.set(opt_rects);
-
-        // 5. 底部快捷键提示行（超屏预览时显式展示页/行位置与 PgUp/PgDn）
-        let bottom_y = area.y.saturating_add(area.height.saturating_sub(1));
-        render_approval_footer_row(
-            Rect::new(area.x, bottom_y, area.width, 1),
-            self.editing_reason,
-            preview_total,
-            preview_start,
-            preview_end,
-            buf,
-            theme,
-        );
-
-        cursor_pos
-    }
-
-    #[expect(clippy::too_many_arguments, reason = "internal approval action helper")]
-    fn render_action_section(
-        &self,
-        req: &PendingApproval,
-        area: Rect,
-        inner_w: usize,
-        rail: &Span<'static>,
-        vertical_opts: bool,
-        opts_rows: u16,
-        footer_rows: u16,
-        reason_rows: u16,
-        read_only: bool,
-        buf: &mut Buffer,
-        theme: &ThemePalette,
-    ) -> (Option<(u16, u16)>, [Rect; 4]) {
-        let session_enabled = req.session_approval_decision().is_some();
-        let session_scope = req.session_scope_pattern();
-        let auto_edit_locked = !req.allows_auto_edit(read_only);
-        let mut cur_y = area
-            .y
-            .saturating_add(area.height)
-            .saturating_sub(footer_rows)
-            .saturating_sub(opts_rows)
-            .saturating_sub(reason_rows);
-        let cursor_pos = self.editing_reason.then(|| {
-            render_approval_hairline(
-                Rect::new(area.x, cur_y, area.width, 1),
-                inner_w,
-                rail,
-                "",
-                buf,
-                theme,
-            );
-            cur_y = cur_y.saturating_add(1);
-            let pos = render_deny_reason_row(
-                &self.reason_input,
-                Rect::new(area.x, cur_y, area.width, 1),
-                inner_w,
-                rail,
-                buf,
-                theme,
-            );
-            cur_y = cur_y.saturating_add(1);
-            pos
-        });
-        let opt_rects = if vertical_opts {
-            render_approval_options_vertical(
-                self.selected,
-                auto_edit_locked,
-                session_enabled,
-                session_scope,
-                Rect::new(area.x, cur_y, area.width, opts_rows),
-                inner_w,
-                rail,
-                buf,
-                theme,
-            )
-        } else {
-            render_approval_options_row(
-                self.selected,
-                auto_edit_locked,
-                session_enabled,
-                session_scope,
-                Rect::new(area.x, cur_y, area.width, 1),
-                inner_w,
-                rail,
-                buf,
-                theme,
-            )
-        };
-        (cursor_pos, opt_rects)
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal approval preview helper"
-    )]
-    fn render_preview_section(
-        &self,
-        req: &PendingApproval,
-        area: Rect,
-        inner_w: usize,
-        rail: &Span<'static>,
-        use_hairlines: bool,
-        avail_preview: usize,
-        buf: &mut Buffer,
-        theme: &ThemePalette,
-    ) -> (usize, usize, usize) {
-        if avail_preview == 0 {
-            self.preview_meta.set((0, 0));
-            return (0, 0, 0);
-        }
         self.ensure_preview_cache(req, area.width, theme);
         let cache = self.preview_cache.borrow();
-        let preview = cache.as_ref().map_or(&[][..], |c| c.lines.as_slice());
-        let total = preview.len();
-        let max_s = total.saturating_sub(avail_preview);
-        let start = self.preview_scroll.get().min(max_s);
+        let preview = &cache.as_ref()?.lines;
+        let scope_rows = if show_scope {
+            wrap_line(
+                &Line::styled(
+                    format!("Session  {}", scope.as_deref().unwrap_or_default()),
+                    theme.dim,
+                ),
+                area.width - 4,
+                None,
+                None,
+            )
+        } else {
+            Vec::new()
+        };
+        let total = preview.len() + scope_rows.len();
+        let room = action_y - area.y - 1;
+        let gap = u16::from(room > 1 && usize::from(room) > total);
+        let visible = usize::from(room - gap);
+        let start = self.preview_scroll.get().min(total.saturating_sub(visible));
         self.preview_scroll.set(start);
-        self.preview_meta.set((total, avail_preview));
-        let end = start.saturating_add(avail_preview).min(total);
+        self.preview_meta.set((total, visible));
+        let end = (start + visible).min(total);
+        for (i, line) in preview
+            .iter()
+            .chain(&scope_rows)
+            .skip(start)
+            .take(visible)
+            .enumerate()
+        {
+            let rect = inset(area.y + 1 + u16::try_from(i).unwrap_or(0));
+            truncate_line_to_width(line, rect.width).render(rect, buf);
+        }
 
-        let mut cur_y = area.y.saturating_add(2);
-        if use_hairlines {
-            let badge = if total > avail_preview {
-                format!(" {}-{}/{} ", start + 1, end, total)
+        let cursor = if self.editing_reason {
+            Some(self.render_reason(inset(action_y), buf, theme))
+        } else {
+            let choices = choices(req, read_only, scope.filter(|_| !show_scope));
+            let mut rects = [Rect::ZERO; 4];
+            if vertical {
+                for (idx, choice) in choices.iter().enumerate() {
+                    let rect = inset(action_y + u16::try_from(idx).unwrap_or(0));
+                    let active = choice.enabled && (!hotkeys_locked || idx == 3);
+                    choice.render(rect, buf, theme, idx == self.selected, active);
+                    if active {
+                        rects[idx] = rect;
+                    }
+                }
             } else {
-                String::new()
-            };
-            render_approval_hairline(
-                Rect::new(area.x, cur_y, area.width, 1),
-                inner_w,
-                rail,
-                &badge,
+                rects = render_compact(
+                    &choices,
+                    self.selected,
+                    hotkeys_locked,
+                    row(action_y),
+                    buf,
+                    theme,
+                );
+            }
+            self.last_option_rects.set(rects);
+            None
+        };
+        if footer > 0 {
+            let range =
+                (total > visible && visible > 0).then(|| format!("{}-{end}/{total}", start + 1));
+            self.render_footer(
+                row(area.bottom() - 1),
                 buf,
                 theme,
-            );
-            cur_y = cur_y.saturating_add(1);
-        }
-        for row in 0..avail_preview {
-            let y = cur_y.saturating_add(u16::try_from(row).unwrap_or(0));
-            render_approval_preview_row(
-                Rect::new(area.x, y, area.width, 1),
-                inner_w,
-                rail,
-                preview.get(start + row),
-                buf,
-                theme,
+                hotkeys_locked,
+                range.as_deref(),
             );
         }
-        if use_hairlines {
-            let bot_sep_y = cur_y.saturating_add(u16::try_from(avail_preview).unwrap_or(0));
-            render_approval_hairline(
-                Rect::new(area.x, bot_sep_y, area.width, 1),
-                inner_w,
-                rail,
-                "",
-                buf,
-                theme,
-            );
+        cursor
+    }
+
+    fn render_footer(
+        &self,
+        rect: Rect,
+        buf: &mut Buffer,
+        theme: &ThemePalette,
+        locked: bool,
+        range: Option<&str>,
+    ) {
+        let mut hints = Vec::new();
+        if let Some(range) = range.filter(|_| !locked || self.editing_reason) {
+            hints.push(("PgUp/PgDn", range));
         }
-        (total, start, end)
+        if self.editing_reason {
+            hints.extend([("Enter", "deny"), ("Esc", "back")]);
+        } else if locked {
+            hints.extend([("Unlocking…", ""), ("Esc", "deny")]);
+        }
+        if !self.editing_reason && !locked {
+            hints.extend([
+                ("Enter", "confirm"),
+                ("Esc", "deny"),
+                ("r", "reason"),
+                ("↑/↓", "move"),
+            ]);
+        }
+        let spans = render_key_hint_spans(&hints, theme, usize::from(rect.width));
+        Line::from(spans).render(rect, buf);
+    }
+
+    fn render_reason(&self, rect: Rect, buf: &mut Buffer, theme: &ThemePalette) -> (u16, u16) {
+        let prefix = if rect.width >= 22 {
+            "Deny reason › "
+        } else {
+            "› "
+        };
+        let budget = usize::from(rect.width).saturating_sub(display_width(prefix) + 1);
+        let cursor = medal_protocol::floor_char_boundary(
+            &self.reason_input,
+            self.reason_cursor.min(self.reason_input.len()),
+        );
+        let mut start = cursor;
+        let mut before = 0;
+        for (idx, g) in self.reason_input[..cursor].grapheme_indices(true).rev() {
+            let w = display_width(g);
+            if before + w > budget {
+                break;
+            }
+            before += w;
+            start = idx;
+        }
+        let line = Line::from(vec![
+            Span::styled(prefix, theme.bold),
+            Span::styled(self.reason_input[start..].to_owned(), theme.normal),
+        ]);
+        line.render(rect, buf);
+        let col = u16::try_from(display_width(prefix) + before).unwrap_or(0);
+        (rect.x + col.min(rect.width - 1), rect.y)
     }
 }
 
-fn approval_risk_style(req: &PendingApproval, theme: &ThemePalette) -> Style {
-    let allow_net = req
-        .input
-        .get("allow_network")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    if allow_net || matches!(req.capability, CapabilityKind::Network) {
-        theme.error
-    } else if matches!(req.capability, CapabilityKind::ProcessExec) {
-        theme.warn
-    } else {
-        theme.info
-    }
-}
-
-#[expect(clippy::too_many_arguments, reason = "internal approval header helper")]
-fn render_approval_header_row(
+fn render_header(
     req: &PendingApproval,
-    queue_len: usize,
-    hotkeys_locked: bool,
-    row_rect: Rect,
-    inner_w: usize,
-    rail: &Span<'static>,
-    risk_style: Style,
+    count: usize,
+    rect: Rect,
     buf: &mut Buffer,
     theme: &ThemePalette,
 ) {
-    let queue_badge = if queue_len > 1 {
-        format!(" (1/{queue_len})")
+    let shell = matches!(req.tool_name.as_str(), "shell_exec" | "shell_bg_start");
+    let network = req.capability == CapabilityKind::Network
+        || req
+            .input
+            .get("allow_network")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+    let compact = rect.width < 48;
+    let title = match req.tool_name.as_str() {
+        "shell_exec" if compact => "Run command?",
+        "shell_exec" => "Run this command?",
+        "shell_bg_start" => "Run in background?",
+        "edit_file" | "multi_edit" => "Apply these changes?",
+        "write_file" => "Write this file?",
+        "spawn_subagent" => "Start a subagent?",
+        _ => "Allow this tool?",
+    };
+    let queue = if count > 1 {
+        format!("  1/{count}")
     } else {
         String::new()
     };
-    let allow_net = req
-        .input
-        .get("allow_network")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let cap_label = if hotkeys_locked {
-        format!("{:?} · unlocking…", req.capability)
-    } else if allow_net {
-        format!("{:?} · NET", req.capability)
+    let badge = if network {
+        Some((
+            if compact {
+                "+ Net"
+            } else {
+                "Network requested"
+            },
+            theme.warn,
+        ))
+    } else if shell {
+        Some((
+            if compact {
+                "No net"
+            } else {
+                "No network requested"
+            },
+            theme.dim,
+        ))
     } else {
-        format!("{:?}", req.capability)
+        match req.capability {
+            CapabilityKind::FsRead => Some(("File read", theme.dim)),
+            CapabilityKind::FsWrite => Some(("File write", theme.dim)),
+            CapabilityKind::McpExternal => Some(("External tool", theme.warn)),
+            CapabilityKind::ProcessExec => Some(("Run process", theme.warn)),
+            _ => None,
+        }
     };
-    let cap_w = display_width(&cap_label);
-    let title = format!("⚠ Approval Required{queue_badge}");
-    let title_budget = inner_w.saturating_sub(cap_w.saturating_add(2)).max(12);
-    let clipped_title = truncate_str_to_width(&title, title_budget);
-    let used = display_width(&clipped_title);
-    let mut spans = vec![rail.clone(), Span::styled(clipped_title, risk_style)];
-    if used.saturating_add(cap_w).saturating_add(1) <= inner_w {
-        let gap = inner_w.saturating_sub(used).saturating_sub(cap_w);
-        spans.push(Span::raw(" ".repeat(gap)));
-        spans.push(Span::styled(
-            cap_label,
-            if allow_net { theme.error } else { theme.dim },
-        ));
-    }
-    Line::from(spans).render(row_rect, buf);
-}
-
-fn render_approval_target_row(
-    req: &PendingApproval,
-    row_rect: Rect,
-    inner_w: usize,
-    rail: &Span<'static>,
-    buf: &mut Buffer,
-    theme: &ThemePalette,
-) {
-    let header = escape_untrusted_text(&format_tool_header(&req.tool_name, Some(&req.input)));
-    let reason = escape_untrusted_text(&req.reason);
-    let mut content_spans = Vec::new();
-    if let Some((verb, rest)) = header.split_once('(') {
-        content_spans.push(Span::styled(verb.to_owned(), theme.accent));
-        content_spans.push(Span::styled(format!("({rest}"), theme.bold));
-    } else {
-        content_spans.push(Span::styled(header, theme.bold));
-    }
-    if !reason.trim().is_empty() {
-        content_spans.push(Span::styled(format!("  {reason}"), theme.dim));
-    }
-    let clipped = truncate_line_to_width(
-        &Line::from(content_spans),
-        u16::try_from(inner_w).unwrap_or(u16::MAX),
-    );
-    let mut spans = vec![rail.clone()];
-    spans.extend(clipped.spans);
-    Line::from(spans).render(row_rect, buf);
-}
-
-fn render_approval_hairline(
-    row_rect: Rect,
-    inner_w: usize,
-    rail: &Span<'static>,
-    badge: &str,
-    buf: &mut Buffer,
-    theme: &ThemePalette,
-) {
-    let bw = display_width(badge);
-    let left_len = inner_w.saturating_sub(bw).saturating_sub(3);
-    let right_len = inner_w.saturating_sub(left_len).saturating_sub(bw);
-    let mut spans = vec![
-        rail.clone(),
-        Span::styled("─".repeat(left_len), theme.divider),
-    ];
-    if !badge.is_empty() {
-        spans.push(Span::styled(badge.to_owned(), theme.dim));
-    }
-    if right_len > 0 {
-        spans.push(Span::styled("─".repeat(right_len), theme.divider));
-    }
-    Line::from(spans).render(row_rect, buf);
-}
-
-fn render_approval_preview_row(
-    row_rect: Rect,
-    inner_w: usize,
-    rail: &Span<'static>,
-    line_opt: Option<&Line<'static>>,
-    buf: &mut Buffer,
-    theme: &ThemePalette,
-) {
-    let mut spans = vec![rail.clone(), Span::styled("│ ", theme.divider)];
-    let content_w = inner_w.saturating_sub(2);
-    if let Some(line) = line_opt {
-        let clipped = truncate_line_to_width(line, u16::try_from(content_w).unwrap_or(u16::MAX));
-        spans.extend(clipped.spans);
-    }
-    Line::from(spans).render(row_rect, buf);
-}
-
-fn render_compact_approval(
-    req: &PendingApproval,
-    area: Rect,
-    buf: &mut Buffer,
-    theme: &ThemePalette,
-    read_only: bool,
-) {
-    let w = usize::from(area.width);
-    let header = escape_untrusted_text(&format_tool_header(&req.tool_name, Some(&req.input)));
-    let row0 = truncate_str_to_width(&format!("▎ ⚠ Approval Required: {header}"), w);
-    Line::from(Span::styled(row0, theme.warn))
-        .render(Rect::new(area.x, area.y, area.width, 1), buf);
-    let session_enabled = req.session_approval_decision().is_some();
-    let auto_edit_enabled = req.allows_auto_edit(read_only);
-    let actions = match (session_enabled, auto_edit_enabled) {
-        (true, true) => "  [y] once  [s] sess  [e] auto  [n] deny ",
-        (true, false) => "  [y] once  [s] session  [n] deny ",
-        (false, true) => "  [y] once  [e] auto  [n] deny ",
-        (false, false) => "  [y] once  [n] deny ",
-    };
-    Line::from(Span::styled(truncate_str_to_width(actions, w), theme.bold)).render(
-        Rect::new(area.x, area.y.saturating_add(1), area.width, 1),
-        buf,
-    );
-}
-
-fn render_deny_reason_row(
-    reason: &str,
-    row_rect: Rect,
-    inner_w: usize,
-    rail: &Span<'static>,
-    buf: &mut Buffer,
-    theme: &ThemePalette,
-) -> (u16, u16) {
-    let prefix = "Deny reason › ";
-    let clipped_val = truncate_str_to_width(reason, inner_w.saturating_sub(display_width(prefix)));
-    let pad = inner_w
-        .saturating_sub(display_width(prefix))
-        .saturating_sub(display_width(&clipped_val));
-    Line::from(vec![
-        rail.clone(),
-        Span::styled(prefix, theme.error),
-        Span::styled(clipped_val.clone(), theme.normal),
-        Span::raw(" ".repeat(pad)),
-    ])
-    .render(row_rect, buf);
-    let cx = row_rect
-        .x
-        .saturating_add(2)
-        .saturating_add(u16::try_from(display_width(prefix)).unwrap_or(0))
-        .saturating_add(u16::try_from(display_width(&clipped_val)).unwrap_or(0));
-    (cx, row_rect.y)
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal vertical options renderer"
-)]
-fn render_approval_options_vertical(
-    selected: usize,
-    read_only: bool,
-    session_enabled: bool,
-    session_scope: Option<&str>,
-    rect: Rect,
-    inner_w: usize,
-    rail: &Span<'static>,
-    buf: &mut Buffer,
-    theme: &ThemePalette,
-) -> [Rect; 4] {
-    let session_desc = if !session_enabled {
-        "Unavailable for compound/network shell".to_owned()
-    } else if let Some(scope) = session_scope {
-        format!(
-            "Approve \"{}\" in this session",
-            truncate_str_to_width(scope, 28)
+    if rect.width < 32 || (rect.width < 40 && count > 1) {
+        let text = if network {
+            format!("+ Net · {title}{queue}")
+        } else if shell && rect.width >= 28 {
+            format!("{title}{queue} · No net")
+        } else {
+            format!("{title}{queue}")
+        };
+        truncate_line_to_width(
+            &Line::styled(text, if network { theme.warn } else { theme.bold }),
+            rect.width,
         )
+        .render(rect, buf);
     } else {
-        "Approve this tool for the rest of the session".to_owned()
-    };
-    let auto_desc = if read_only {
-        "Locked by --sandbox read-only"
-    } else {
-        "Approve & auto-allow workspace file edits"
-    };
-    let rows_data: [(&str, &str, &str, bool); 4] = [
-        ("[y]", "Allow once", "Run this tool call once", true),
-        ("[s]", "Allow for session", &session_desc, session_enabled),
-        ("[e]", "Auto-Edit mode", auto_desc, !read_only),
-        ("[n]", "Deny", "Reject call (press r to add reason)", true),
-    ];
-
-    let mut rects = [Rect::ZERO; 4];
-    for (idx, (keycap, label, desc, enabled)) in rows_data.iter().enumerate() {
-        let y = rect.y.saturating_add(u16::try_from(idx).unwrap_or(0));
-        let row_r = Rect::new(rect.x, y, rect.width, 1);
-        rects[idx] = row_r;
-
-        let is_sel = idx == selected;
-        let marker = if is_sel { "▸ " } else { "  " };
-        let key_style = if !enabled {
-            theme.dim
-        } else if is_sel {
-            theme.selection
-        } else {
-            theme.key_hint
-        };
-        let label_style = if !enabled {
-            theme.dim
-        } else if is_sel {
-            theme.selection
-        } else {
-            theme.normal
-        };
-        let desc_style = if is_sel && *enabled {
-            theme.selection
-        } else {
-            theme.dim
-        };
-
-        let left_text = format!("{marker}{keycap} {label}");
-        let left_col_w = 24usize.min(inner_w / 2).max(display_width(&left_text));
-        let pad_mid = left_col_w
-            .saturating_sub(display_width(&left_text))
-            .saturating_add(2);
-        let desc_budget = inner_w
-            .saturating_sub(display_width(&left_text))
-            .saturating_sub(pad_mid);
-        let clipped_desc = truncate_str_to_width(desc, desc_budget);
-        let used = display_width(&left_text)
-            .saturating_add(pad_mid)
-            .saturating_add(display_width(&clipped_desc));
-        let pad_end = inner_w.saturating_sub(used);
-
-        let mut spans = vec![
-            rail.clone(),
-            Span::styled(marker, label_style),
-            Span::styled((*keycap).to_owned(), key_style),
-            Span::styled(format!(" {label}"), label_style),
-            Span::styled(" ".repeat(pad_mid), label_style),
-        ];
-        if desc_budget > 0 {
-            spans.push(Span::styled(clipped_desc, desc_style));
-        }
-        if pad_end > 0 {
-            spans.push(Span::styled(" ".repeat(pad_end), label_style));
-        }
-        truncate_line_to_width(&Line::from(spans), rect.width).render(row_r, buf);
+        render_hairline_rule(
+            rect,
+            buf,
+            theme.rule,
+            Some((&format!("{title}{queue}"), theme.bold)),
+            badge,
+        );
     }
-    rects
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal horizontal options renderer"
-)]
-fn render_approval_options_row(
+struct Choice {
+    key: &'static str,
+    label: &'static str,
+    short: &'static str,
+    detail: String,
+    enabled: bool,
+}
+
+fn choices(req: &PendingApproval, read_only: bool, scope: Option<String>) -> [Choice; 4] {
+    let session = req.session_approval_decision().is_some();
+    let auto = req.allows_auto_edit(read_only);
+    let detail = if !session {
+        "Unavailable".to_owned()
+    } else if req.session_scope_pattern().is_some() {
+        scope.unwrap_or_default()
+    } else {
+        format!("All calls to {}", escape_untrusted_text(&req.tool_name))
+    };
+    [
+        Choice {
+            key: "y",
+            label: "Allow once",
+            short: "Once",
+            detail: String::new(),
+            enabled: true,
+        },
+        Choice {
+            key: "s",
+            label: "Allow for session",
+            short: "Session",
+            detail,
+            enabled: session,
+        },
+        Choice {
+            key: "e",
+            label: "Allow + Auto-Edit",
+            short: "Auto-Edit",
+            detail: if auto {
+                "Also allow future workspace edits"
+            } else if read_only {
+                "Read-only sandbox"
+            } else {
+                "Unavailable"
+            }
+            .to_owned(),
+            enabled: auto,
+        },
+        Choice {
+            key: "n",
+            label: "Deny",
+            short: "Deny",
+            detail: String::new(),
+            enabled: true,
+        },
+    ]
+}
+
+impl Choice {
+    fn render(
+        &self,
+        rect: Rect,
+        buf: &mut Buffer,
+        theme: &ThemePalette,
+        selected: bool,
+        active: bool,
+    ) {
+        let style = choice_style(theme, active, selected);
+        let marker = if selected { "› " } else { "  " };
+        let key = if active {
+            format!("[{}]", self.key)
+        } else {
+            " — ".to_owned()
+        };
+        let label = if !self.enabled && rect.width < 40 {
+            if self.key == "s" {
+                "Session locked"
+            } else {
+                "Auto-Edit locked"
+            }
+        } else if rect.width >= 24 {
+            self.label
+        } else {
+            self.short
+        };
+        let mut spans = vec![Span::styled(format!("{marker}{key} {label}"), style)];
+        if !self.detail.is_empty() && rect.width >= 36 && (self.enabled || rect.width >= 40) {
+            let gap = 26usize.saturating_sub(spans[0].width());
+            let detail = if self.enabled && self.key == "e" && rect.width < 59 {
+                "Future edits"
+            } else {
+                &self.detail
+            };
+            spans.push(Span::styled(
+                format!("{}{detail}", " ".repeat(gap)),
+                if selected && active { style } else { theme.dim },
+            ));
+        }
+        if selected && active {
+            buf.set_style(rect, style);
+        }
+        truncate_line_to_width(&Line::from(spans), rect.width).render(rect, buf);
+    }
+}
+
+fn choice_style(theme: &ThemePalette, active: bool, selected: bool) -> Style {
+    if !active {
+        theme.dim
+    } else if selected {
+        theme.selection
+    } else {
+        theme.normal
+    }
+}
+
+fn render_compact(
+    choices: &[Choice; 4],
     selected: usize,
-    read_only: bool,
-    session_enabled: bool,
-    session_scope: Option<&str>,
-    row_rect: Rect,
-    inner_w: usize,
-    rail: &Span<'static>,
+    locked: bool,
+    rect: Rect,
     buf: &mut Buffer,
     theme: &ThemePalette,
 ) -> [Rect; 4] {
-    let scoped_session_label = session_scope.map(|scope| {
-        let short = truncate_str_to_width(scope, 22);
-        format!("[s] Session ({short})")
-    });
-    let full_session_label = scoped_session_label.as_deref().unwrap_or("[s] Session");
-    let full_options = [
-        ("[y] Once", true),
-        (full_session_label, session_enabled),
-        ("[e] Auto-Edit", !read_only),
-        ("[n] Deny  [r] Reason", true),
-    ];
-    let compact_options = [
-        ("[y]Once", true),
-        ("[s]Sess", session_enabled),
-        ("[e]Auto", !read_only),
-        ("[n]/[r]", true),
-    ];
-    let mini_options = [
-        ("[y]", true),
-        ("[s]", session_enabled),
-        ("[e]", !read_only),
-        ("[n]/[r]", true),
-    ];
-    let options_width = |opts: &[(&str, bool); 4], sep_w: usize| -> usize {
-        opts.iter().map(|(l, _)| display_width(l)).sum::<usize>() + sep_w * 3
-    };
-    let (options, sep) = if options_width(&full_options, 2) <= inner_w {
-        (full_options, "  ")
-    } else if options_width(&compact_options, 1) <= inner_w {
-        (compact_options, " ")
-    } else {
-        (mini_options, " ")
-    };
-
     let mut rects = [Rect::ZERO; 4];
-    let max_x = row_rect.x.saturating_add(row_rect.width);
-    let mut cursor_x = row_rect.x.saturating_add(2);
-    let sep_w = u16::try_from(display_width(sep)).unwrap_or(1);
-    let mut inner_spans = Vec::new();
-    for (idx, (label, enabled)) in options.iter().enumerate() {
-        if idx > 0 {
-            inner_spans.push(Span::raw(sep));
-            cursor_x = cursor_x.saturating_add(sep_w);
-        }
-        let w = u16::try_from(display_width(label)).unwrap_or(0);
-        if cursor_x < max_x {
-            let clipped_w = w.min(max_x.saturating_sub(cursor_x));
-            rects[idx] = Rect::new(cursor_x, row_rect.y, clipped_w, 1);
-        }
-        cursor_x = cursor_x.saturating_add(w);
-        let style = if !enabled {
-            theme.dim
-        } else if idx == selected {
-            theme.selection
-        } else {
-            theme.normal
+    let full_width: usize = choices.iter().map(|c| c.short.len() + 6).sum();
+    if usize::from(rect.width) < full_width {
+        let Some(choice) = choices.get(selected) else {
+            return rects;
         };
-        inner_spans.push(Span::styled((*label).to_owned(), style));
+        let active = choice.enabled && (!locked || selected == 3);
+        let key = if active {
+            format!("[{}]", choice.key)
+        } else {
+            " — ".to_owned()
+        };
+        let label = if rect.width >= 29 {
+            choice.label
+        } else {
+            choice.short
+        };
+        let line = Line::from(vec![
+            Span::styled("↑↓ ", theme.dim),
+            Span::styled(format!("{key} {label}"), choice_style(theme, active, true)),
+        ]);
+        truncate_line_to_width(&line, rect.width).render(rect, buf);
+        if active {
+            rects[selected] = Rect::new(
+                rect.x + 3,
+                rect.y,
+                (rect.width - 3).min(u16::try_from(label.len() + 4).unwrap_or(0)),
+                1,
+            );
+        }
+        return rects;
     }
-    let inner_line = truncate_line_to_width(
-        &Line::from(inner_spans),
-        u16::try_from(inner_w).unwrap_or(u16::MAX),
-    );
-    let mut opt_spans = vec![rail.clone()];
-    opt_spans.extend(inner_line.spans);
-    Line::from(opt_spans).render(row_rect, buf);
+    let mut x = rect.x + 1;
+    for (idx, c) in choices.iter().enumerate() {
+        let active = c.enabled && (!locked || idx == 3);
+        let label = if active {
+            format!("[{}] {}", c.key, c.short)
+        } else {
+            format!(" —  {}", c.short)
+        };
+        let width = u16::try_from(display_width(&label)).unwrap_or(0);
+        let target = Rect::new(x, rect.y, width, 1);
+        Line::styled(label, choice_style(theme, active, idx == selected)).render(target, buf);
+        if active {
+            rects[idx] = target;
+        }
+        x = x.saturating_add(width + 2);
+    }
     rects
-}
-
-fn render_approval_footer_row(
-    row_rect: Rect,
-    editing_reason: bool,
-    preview_total: usize,
-    preview_start: usize,
-    preview_end: usize,
-    buf: &mut Buffer,
-    theme: &ThemePalette,
-) {
-    let has_more = preview_total > 0 && (preview_start > 0 || preview_end < preview_total);
-    let range_str;
-    let mut hints: Vec<(&str, &str)> = Vec::new();
-    if has_more {
-        range_str = format!("{}-{}/{preview_total}", preview_start + 1, preview_end);
-        hints.push(("PgUp/PgDn", range_str.as_str()));
-    }
-    if editing_reason {
-        hints.extend([("Enter", "deny"), ("Esc", "back")]);
-    } else {
-        hints.extend([("↑/↓", "move"), ("Enter", "confirm"), ("r", "reason")]);
-    }
-    let spans = render_key_hint_spans(&hints, theme, usize::from(row_rect.width));
-    Line::from(spans).render(row_rect, buf);
 }

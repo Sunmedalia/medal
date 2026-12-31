@@ -20,8 +20,8 @@ use crossterm::style::{
     SetForegroundColor,
 };
 use crossterm::terminal::{
-    EnableLineWrap, EndSynchronizedUpdate, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
-    supports_keyboard_enhancement,
+    Clear, ClearType, EnableLineWrap, EndSynchronizedUpdate, LeaveAlternateScreen,
+    disable_raw_mode, enable_raw_mode, supports_keyboard_enhancement,
 };
 use ratatui::buffer::Cell;
 use ratatui::layout::{Position, Size};
@@ -284,6 +284,15 @@ fn write_terminal_text(out: &mut impl Write, text: &str) -> io::Result<bool> {
 
 fn write_styled_line<W: Write>(out: &mut W, line: &Line<'static>) -> io::Result<()> {
     let mut active = Style::default();
+    if let Some(bg) = line.style.bg {
+        // 原生回滚区先铺整行底色，再写正文，避免补空格影响复制或覆盖末列。
+        queue!(
+            out,
+            SetBackgroundColor(map_color(bg)),
+            Clear(ClearType::CurrentLine)
+        )?;
+        active = active.bg(bg);
+    }
     for span in &line.spans {
         let target = line.style.patch(span.style);
         if target != active {

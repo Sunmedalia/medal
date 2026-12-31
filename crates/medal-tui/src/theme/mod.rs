@@ -339,7 +339,83 @@ impl ThemePalette {
             (false, false) => Self::dark(),
         };
         p.preset = ThemePreset::Auto;
+        // 蓝色引导阅读，青绿标出代码与正常状态，暖金用于品牌。
+        let accent = match (is_light, is_truecolor) {
+            (true, true) => Color::Rgb(44, 90, 139),
+            (false, true) => Color::Rgb(158, 190, 220),
+            (true, false) => Color::Blue,
+            (false, false) => Color::Cyan,
+        };
+        if is_truecolor && !is_light {
+            p.dim = p.normal.fg(Color::Rgb(150, 158, 169));
+            p.diff_add = p.normal.fg(Color::Rgb(151, 193, 164));
+            p.diff_del = p.normal.fg(Color::Rgb(219, 151, 155));
+            p.diff_add_inline = p.diff_add_inline.patch(p.diff_add);
+            p.diff_del_inline = p.diff_del_inline.patch(p.diff_del);
+        }
+        p.accent = p.bold.fg(accent);
+        p.info = p.normal.fg(accent);
+        p.brand = p.bold.fg(match (is_light, is_truecolor) {
+            (true, true) => Color::Rgb(161, 99, 18),
+            (false, true) => Color::Rgb(241, 190, 101),
+            (true, false) => Color::Blue,
+            (false, false) => Color::Yellow,
+        });
+        let mint = p.normal.fg(match (is_light, is_truecolor) {
+            (true, true) => Color::Rgb(17, 111, 98),
+            (false, true) => Color::Rgb(135, 203, 184),
+            (_, false) => Color::Green,
+        });
+        p.border_focus = p.rule;
+        p.card_title = p.bold.fg(Color::Reset);
+        p.key_hint = p.normal.fg(Color::Reset);
+        p.selection_marker = p.accent;
+        p.match_highlight = p.accent;
+        p.input_focus = p.accent;
+        p.shell_accent = p.accent;
+        p.user_bar = p.accent;
+        p.heading_1 = p.accent;
+        p.heading_2 = p.accent;
+        p.heading_3 = p.bold;
+        p.list_bullet = p.info;
+        p.code_inline = mint;
+        p.code_lang = p.normal.fg(match (is_light, is_truecolor) {
+            (true, true) => Color::Rgb(107, 79, 149),
+            (false, true) => Color::Rgb(191, 174, 221),
+            (_, false) => Color::Magenta,
+        });
+        p.code_gutter = p.dim;
+        p.diff_header = p.dim;
+        p.diff_hunk = p.dim;
+        p.tool_running = p.info;
+        p.tool_ok = mint;
+        p.ctx_ok = mint;
+        p.token_in = p.dim;
+        p.token_out = p.dim;
+        p.token_cache = p.dim;
+        p.effort_off = p.dim;
+        p.effort_low = p.dim;
+        p.effort_medium = p.dim;
+        p.effort_high = p.dim;
+        p.effort_xhigh = p.dim;
+        p.effort_max = p.dim;
         p
+    }
+
+    /// 真彩自动主题使用有明确前景色的输入区，避免终端默认前景与底色相同。
+    pub(crate) fn composer_surface(&self) -> Option<Style> {
+        if self.preset != ThemePreset::Auto || !self.truecolor {
+            return None;
+        }
+        Some(if self.is_light {
+            Style::default()
+                .fg(Color::Rgb(32, 36, 42))
+                .bg(Color::Rgb(239, 241, 244))
+        } else {
+            Style::default()
+                .fg(Color::Rgb(232, 234, 237))
+                .bg(Color::Rgb(38, 41, 46))
+        })
     }
 
     /// 按 `[tui.theme]` 配置构造调色板并应用自定义语义色覆写。
@@ -360,7 +436,7 @@ impl ThemePalette {
             2 => ("◑", self.effort_medium, self.effort_medium),
             3 => ("◕", self.effort_high, self.effort_high),
             4 => ("●", self.effort_xhigh, self.effort_xhigh),
-            _ => ("✦", self.effort_max, self.effort_max),
+            _ => ("●", self.effort_max, self.effort_max),
         }
     }
 
@@ -405,18 +481,15 @@ impl ThemePalette {
     /// 返回指定 [`PolicyMode`] 在状态栏中的徽标文本与对应语义样式。
     pub fn policy_badge(&self, mode: PolicyMode) -> (&'static str, Style) {
         if mode == PolicyMode::Standard {
-            ("standard", self.info)
+            ("standard", self.dim)
         } else if mode == PolicyMode::Plan {
-            ("⏸ plan", self.warn.add_modifier(Modifier::BOLD))
+            ("plan", self.accent)
         } else if mode == PolicyMode::AutoEdit {
-            ("⏵⏵ auto-edit", self.success.add_modifier(Modifier::BOLD))
+            ("auto-edit", self.accent)
         } else if mode == PolicyMode::BypassApprovals {
-            (
-                "⚡ bypass-approvals",
-                self.warn.add_modifier(Modifier::BOLD),
-            )
+            ("bypass-approvals", self.warn.add_modifier(Modifier::BOLD))
         } else if mode == PolicyMode::DangerouslyBypassAll {
-            ("⚠ yolo-bypass", self.error)
+            ("yolo-bypass", self.error)
         } else {
             ("custom", self.dim)
         }

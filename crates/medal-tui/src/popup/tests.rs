@@ -51,7 +51,12 @@ fn autocomplete_matches_slash_commands_args_and_at_paths() {
         auth_tag: Some("env".to_owned()),
     }];
     let files = FileIndex {
-        files: vec!["src/main.rs".to_owned(), "Cargo.toml".to_owned()],
+        files: vec![
+            ".github/".to_owned(),
+            "src/".to_owned(),
+            "src/main.rs".to_owned(),
+            "Cargo.toml".to_owned(),
+        ],
         ready: true,
     };
 
@@ -63,6 +68,18 @@ fn autocomplete_matches_slash_commands_args_and_at_paths() {
     pop.recompute("/model son", 10, &cmds, &models, &[], &[], &files);
     assert!(pop.visible);
     assert_eq!(pop.items[0].replacement, "claude-sonnet-5-6");
+
+    pop.recompute("@", 1, &cmds, &models, &[], &[], &files);
+    assert_eq!(
+        pop.items
+            .iter()
+            .map(|i| i.display.as_str())
+            .collect::<Vec<_>>(),
+        ["@Cargo.toml", "@src/"]
+    );
+    pop.recompute("@.git", 5, &cmds, &models, &[], &[], &files);
+    assert_eq!(pop.items[0].display, "@.github/");
+    assert!(!pop.items[0].append_space);
 
     pop.recompute("read @src/ma", 12, &cmds, &models, &[], &[], &files);
     assert!(pop.visible);
@@ -293,7 +310,7 @@ fn autocomplete_matches_aliases_quotes_spaces_and_scrolls_short_terminal() {
 #[test]
 fn approval_overlay_renders_narrow_and_tall_layouts_with_click_targets() {
     let theme = ThemePalette::adaptive(false);
-    // 50 列窄屏渲染现代左侧竖条审批卡片，完整展示标题、命令与操作栏且不溢出
+    // 审批卡片只显示一次命令，无彩色侧栏
     let mut app = ApprovalOverlayState::default();
     app.push(PendingApproval {
         turn_id: TurnId::new(),
@@ -308,15 +325,16 @@ fn approval_overlay_renders_narrow_and_tall_layouts_with_click_targets() {
     let mut app_buf = Buffer::empty(app_area);
     app.render(app_area, &mut app_buf, &theme, false);
     for y in 0..8 {
-        assert_eq!(app_buf.cell((0, y)).unwrap().symbol(), "▎");
+        assert_ne!(app_buf.cell((0, y)).unwrap().symbol(), "▎");
     }
     let app_text: String = app_buf
         .content()
         .iter()
         .map(ratatui::buffer::Cell::symbol)
         .collect();
-    assert!(app_text.contains("Approval Required"), "{app_text}");
+    assert!(app_text.contains("Run this command?"), "{app_text}");
     assert!(app_text.contains("$ echo ok"), "{app_text}");
+    assert_eq!(app_text.matches("echo ok").count(), 1);
     assert!(app_text.contains("[y]"), "{app_text}");
 
     // 高终端下渲染纵向带说明选项列表，并支持精确命中点击区域
@@ -330,7 +348,7 @@ fn approval_overlay_renders_narrow_and_tall_layouts_with_click_targets() {
         .collect();
     assert!(tall_text.contains("Allow once"), "{tall_text}");
     assert!(tall_text.contains("Allow for session"), "{tall_text}");
-    assert!(tall_text.contains("Auto-Edit mode"), "{tall_text}");
+    assert!(tall_text.contains("Allow + Auto-Edit"), "{tall_text}");
     assert_eq!(app.hit_test_option(4, 8), Some(0));
     assert_eq!(app.hit_test_option(4, 11), Some(3));
 }
@@ -507,4 +525,78 @@ fn effort_quick_select_renders_distinct_meters_and_styles() {
     // Unselected rows use per-level distinct dot colors (2 pad + 2 sel_mark + 2 active_mark = col 6)
     assert_eq!(buf.cell((6, 1)).unwrap().style().fg, theme.effort_low.fg);
     assert_eq!(buf.cell((6, 3)).unwrap().style().fg, theme.effort_max.fg);
+}
+
+#[test]
+fn approval_lock_and_read_only_do_not_expose_click_targets() {
+    let theme = ThemePalette::resolve_auto(false, true);
+    let mut app = ApprovalOverlayState::default();
+    let input = serde_json::json!({"command":"cargo fetch","allow_network":true});
+    app.push(PendingApproval {
+        turn_id: TurnId::new(),
+        call_id: ToolCallId::new("net").unwrap(),
+        tool_name: "shell_exec".to_owned(),
+        capability: CapabilityKind::ProcessExec,
+        options: medal_core::compute_approval_options("shell_exec", &input, false),
+        input,
+        reason: "Download missing dependencies".to_owned(),
+    });
+    let area = Rect::new(4, 5, 80, 11);
+    let mut buf = Buffer::empty(area);
+    app.render_with_lock(area, &mut buf, &theme, true, true);
+    let text: String = buf
+        .content
+        .iter()
+        .map(ratatui::buffer::Cell::symbol)
+        .collect();
+    assert!(text.contains("Network requested") && text.contains("Unlocking"));
+    let y = area.bottom() - 5;
+    for row in y..y + 3 {
+        assert_eq!(app.hit_test_option(9, row), None);
+    }
+    assert_eq!(app.hit_test_option(9, y + 3), Some(3));
+    app.render(area, &mut Buffer::empty(area), &theme, true);
+    assert_eq!(app.hit_test_option(9, y), Some(0));
+    assert_eq!(app.hit_test_option(9, y + 1), None);
+    assert_eq!(app.hit_test_option(9, y + 2), None);
+    app.render(Rect::ZERO, &mut Buffer::empty(Rect::ZERO), &theme, true);
+    assert_eq!(app.hit_test_option(9, y), None);
+}
+
+#[test]
+fn approval_reason_cursor_tracks_cjk_and_scrolling_at_nonzero_origin() {
+    let theme = ThemePalette::adaptive(false);
+    let mut app = ApprovalOverlayState::default();
+    app.push(PendingApproval {
+        turn_id: TurnId::new(),
+        call_id: ToolCallId::new("external").unwrap(),
+        tool_name: "mcp__docs".to_owned(),
+        capability: CapabilityKind::McpExternal,
+        options: medal_protocol::ApprovalOptions::default(),
+        input: serde_json::json!({}),
+        reason: "check".to_owned(),
+    });
+    app.editing_reason = true;
+    app.reason_input = "先检查这个文件是否包含敏感信息".to_owned();
+    let area = Rect::new(3, 4, 32, 9);
+    let mut buf = Buffer::empty(area);
+    app.reason_cursor = "先".len();
+    let (x, y) = app.render(area, &mut buf, &theme, false).unwrap();
+    assert_eq!(buf[(x, y)].symbol(), "检");
+    assert!(
+        buf.content
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect::<String>()
+            .contains("mcp__docs")
+    );
+    app.reason_cursor = app.reason_input.len();
+    for width in [12, 24, 32, 60] {
+        let area = Rect::new(3, 4, width, 7);
+        let mut buf = Buffer::empty(area);
+        let (x, y) = app.render(area, &mut buf, &theme, false).unwrap();
+        assert!(x < area.right() && y < area.bottom());
+        assert_eq!(buf[(x - 2, y)].symbol(), "息");
+        assert_eq!(app.hit_test_option(x, y), None);
+    }
 }

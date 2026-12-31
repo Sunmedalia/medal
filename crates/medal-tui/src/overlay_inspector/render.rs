@@ -349,10 +349,7 @@ impl ToolInspectorOverlayState {
     ) -> Rect {
         if self.loading_spill {
             truncate_line_to_width(
-                &Line::from(Span::styled(
-                    "  ⏳ Loading full spilled output…",
-                    theme.info,
-                )),
+                &Line::from(Span::styled("  Loading full spilled output…", theme.info)),
                 area.width,
             )
             .render(Rect::new(area.x, y, area.width, 1), buf);
@@ -362,7 +359,7 @@ impl ToolInspectorOverlayState {
             || "Output truncated on disk".to_owned(),
             |b| format!("Output truncated ({})", format_bytes_human(b)),
         );
-        let lead = format!("  ⚠ {size_note}  ");
+        let lead = format!("  {size_note}  ");
         let btn = "[l Load full spilled output]";
         let btn_x = area
             .x

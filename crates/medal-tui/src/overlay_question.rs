@@ -433,7 +433,7 @@ fn format_freeform_row(
     theme: &ThemePalette,
 ) -> (Line<'static>, usize) {
     let prefix = if editing {
-        "✎ Answer: "
+        "  Answer: "
     } else if is_sel {
         "▸ Custom: "
     } else {

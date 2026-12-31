@@ -41,6 +41,7 @@ impl FullscreenState {
 
     /// 跳转至对话末尾并恢复实时贴底。
     pub fn jump_bottom(&mut self) {
+        self.scroll_hint_rect = ratatui::layout::Rect::ZERO;
         self.follow_tail = true;
         self.scroll = self.last_total_lines.saturating_sub(self.last_pane_height);
     }

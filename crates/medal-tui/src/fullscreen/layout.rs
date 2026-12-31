@@ -14,6 +14,7 @@ pub fn render_fullscreen_workspace(
     area: Rect,
     buf: &mut Buffer,
 ) -> Option<(u16, u16)> {
+    state.fullscreen.scroll_hint_rect = Rect::ZERO;
     if area.width < 12 || area.height < 6 {
         if area.width > 0 && area.height > 0 {
             let msg = truncate_str_to_width("terminal too small", usize::from(area.width));
@@ -44,7 +45,7 @@ pub fn render_fullscreen_workspace(
         .saturating_sub(queue_h)
         .saturating_sub(todo_h)
         .max(1);
-    let (active_h, comp_max) = if let Some(overlay) = &state.overlay {
+    let (active_h, comp_h) = if let Some(overlay) = &state.overlay {
         (
             overlay
                 .desired_height(area.width, max_active_h, &state.theme)
@@ -60,7 +61,7 @@ pub fn render_fullscreen_workspace(
         let pop_max = max_active_h.saturating_sub(comp_h);
         let raw_pop = state.autocomplete.desired_height().min(pop_max);
         let pop_h = if raw_pop >= 3 { raw_pop } else { 0 };
-        (comp_h.saturating_add(pop_h).min(max_active_h), cmax)
+        (comp_h.saturating_add(pop_h).min(max_active_h), comp_h)
     };
 
     let dock_h = todo_h
@@ -100,7 +101,10 @@ pub fn render_fullscreen_workspace(
     let cursor = if active_h > 0 {
         let active_rect = Rect::new(area.x, dock_y, area.width, active_h);
         dock_y = dock_y.saturating_add(active_h);
-        render_active_area(state, active_rect, comp_max, scroll_below, buf)
+        let (cursor, scroll_hint) =
+            render_active_area(state, active_rect, comp_h, scroll_below, buf);
+        state.fullscreen.scroll_hint_rect = scroll_hint;
+        cursor
     } else {
         None
     };

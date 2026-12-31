@@ -5,7 +5,7 @@ use medal_protocol::TokenUsage;
 use ratatui::text::Span;
 
 use crate::theme::ThemePalette;
-use crate::transcript::allocate_stacked_cells;
+use crate::transcript::{allocate_stacked_cells, format_compact_tokens as compact_tokens};
 
 use super::{ContextChartStyle, EffortChartStyle, StatusBarConfig, TokenChartStyle};
 
@@ -169,7 +169,7 @@ pub fn render_effort_widget(
     theme: &ThemePalette,
 ) -> Vec<Span<'static>> {
     let (level, label) = effort_level_and_label(thinking, effort);
-    let (icon, meter_style, label_style) = theme.effort_badge(level);
+    let (_, meter_style, label_style) = theme.effort_badge(level);
 
     match style {
         EffortChartStyle::Dots => {
@@ -197,7 +197,7 @@ pub fn render_effort_widget(
             v.push(Span::styled(format!(" {label}"), label_style));
             v
         }
-        EffortChartStyle::Text => vec![Span::styled(format!("{icon} {label}"), label_style)],
+        EffortChartStyle::Text => vec![Span::styled(label, label_style)],
     }
 }
 
@@ -213,62 +213,37 @@ pub fn render_tokens_widget(
     if total == 0 {
         return None;
     }
-    let hit_pct = usage
-        .cache_read_tokens
-        .saturating_mul(100)
-        .checked_div(total_in)
-        .unwrap_or(0);
-
-    let spans = match style {
-        TokenChartStyle::Bar => {
-            let mut v = vec![Span::styled(
-                format!(
-                    "↑{} ↓{} ",
-                    compact_tokens(total_in),
-                    compact_tokens(total_out)
-                ),
-                theme.dim,
-            )];
-            v.extend(render_token_stacked_bar(usage, 6, theme));
-            v
-        }
-        TokenChartStyle::Compact => {
-            let text = if usage.cache_read_tokens > 0 {
-                format!(
-                    "↑{} ↓{} ({hit_pct}%⚡)",
-                    compact_tokens(total_in),
-                    compact_tokens(total_out)
-                )
-            } else {
-                format!(
-                    "↑{} ↓{}",
-                    compact_tokens(total_in),
-                    compact_tokens(total_out)
-                )
-            };
-            vec![Span::styled(text, theme.dim)]
-        }
-        TokenChartStyle::Total => vec![Span::styled(
+    if style == TokenChartStyle::Total {
+        return Some(vec![Span::styled(
             format!("{} tok", compact_tokens(total)),
             theme.dim,
-        )],
-        TokenChartStyle::Detailed => {
-            let text = if usage.cache_read_tokens > 0 {
-                format!(
-                    "in:{} out:{} {hit_pct}%⚡",
-                    compact_tokens(total_in),
-                    compact_tokens(total_out)
-                )
-            } else {
-                format!(
-                    "in:{} out:{}",
-                    compact_tokens(total_in),
-                    compact_tokens(total_out)
-                )
-            };
-            vec![Span::styled(text, theme.dim)]
-        }
+        )]);
+    }
+
+    let input = compact_tokens(total_in);
+    let output = compact_tokens(total_out);
+    let label = if style == TokenChartStyle::Detailed {
+        format!("in:{input} out:{output}")
+    } else {
+        format!("{input} in {output} out")
     };
+    let mut spans = vec![Span::styled(label, theme.dim)];
+    if style == TokenChartStyle::Bar {
+        spans.push(Span::raw(" "));
+        spans.extend(render_token_stacked_bar(usage, 6, theme));
+    } else if usage.cache_read_tokens > 0 {
+        let hit_pct = usage
+            .cache_read_tokens
+            .saturating_mul(100)
+            .checked_div(total_in)
+            .unwrap_or(0);
+        let cache = if style == TokenChartStyle::Detailed {
+            format!(" cache:{hit_pct}%")
+        } else {
+            format!(" ({hit_pct}% cached)")
+        };
+        spans.push(Span::styled(cache, theme.dim));
+    }
     Some(spans)
 }
 
@@ -297,15 +272,4 @@ pub(super) fn render_token_stacked_bar(
         spans.push(Span::styled("░".repeat(rem), theme.gauge_track));
     }
     spans
-}
-
-#[allow(clippy::cast_precision_loss)]
-fn compact_tokens(n: u64) -> String {
-    if n >= 1_000_000 {
-        format!("{:.1}M", (n as f64) / 1_000_000.0)
-    } else if n >= 1_000 {
-        format!("{:.1}k", (n as f64) / 1_000.0)
-    } else {
-        n.to_string()
-    }
 }

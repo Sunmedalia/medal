@@ -116,7 +116,7 @@ fn render_tool_stage0_collapsed(
     let (dot, dot_style) = if is_error {
         ("✗ ", theme.tool_err)
     } else {
-        ("● ", theme.tool_ok)
+        ("• ", theme.tool_ok)
     };
     let timing = if duration_ms > 0 {
         format!("  {}", format_duration_hundredths(duration_ms))
@@ -171,9 +171,10 @@ fn render_tool_stage0_collapsed(
         .max(12);
     let fitted_summary = truncate_str_to_width(header_summary, summary_budget);
 
+    let fitted_header_visible = fitted_summary == header_summary;
     if let Some((verb, rest)) = fitted_summary.split_once('(') {
         push_span_col(&mut spans, &mut cur_col, verb.to_owned(), theme.accent);
-        push_span_col(&mut spans, &mut cur_col, format!("({rest}"), theme.bold);
+        push_span_col(&mut spans, &mut cur_col, format!("({rest}"), theme.normal);
     } else {
         push_span_col(&mut spans, &mut cur_col, fitted_summary, theme.bold);
     }
@@ -245,7 +246,26 @@ fn render_tool_stage0_collapsed(
         if matches!(tool_name, "edit_file" | "multi_edit") || looks_like_unified_diff(full) {
             let (diff_lines, hidden) =
                 render_unified_diff_capped(full, Some(MAX_INLINE_DIFF_LINES), theme);
-            extend_hard_lines(out, diff_lines);
+            // 文件名已在工具标题中出现。仅在路径完全一致时省略重复的文件头。
+            let mut raw = full.lines();
+            let path = header_summary
+                .split_once('(')
+                .and_then(|(_, rest)| rest.strip_suffix(')'));
+            let repeated_path = fitted_header_visible
+                && path.is_some_and(|path| {
+                    !path.is_empty()
+                        && raw.next().and_then(|l| l.strip_prefix("--- ")) == Some(path)
+                        && raw.next().and_then(|l| l.strip_prefix("+++ ")) == Some(path)
+                        && raw
+                            .next()
+                            .is_some_and(|l| crate::diff::parse_hunk_header(l).is_some())
+                });
+            for line in diff_lines
+                .into_iter()
+                .skip(if repeated_path { 2 } else { 0 })
+            {
+                push_hard_line(out, line);
+            }
             if hidden > 0 || is_spilled {
                 push_stage0_truncation_footer(
                     out,
@@ -261,19 +281,22 @@ fn render_tool_stage0_collapsed(
             }
             return;
         }
-        let lines: Vec<&str> = full.lines().collect();
-        let shown = lines.len().min(MAX_INLINE_TOOL_OUTPUT_LINES);
-        for (idx, line) in lines.iter().take(shown).enumerate() {
-            let pfx = if idx == 0 { "  ⎿ " } else { "    " };
+        let mut lines = full.lines();
+        for (idx, line) in lines
+            .by_ref()
+            .take(MAX_INLINE_TOOL_OUTPUT_LINES)
+            .enumerate()
+        {
+            let pfx = if idx == 0 { "  └ " } else { "    " };
             out.extend(wrap_line_with_meta(
-                &Line::from(Span::styled((*line).to_owned(), err_or_dim)),
+                &Line::from(Span::styled(line.to_owned(), err_or_dim)),
                 width,
                 Some(Span::styled(pfx, theme.dim)),
                 Some(&cont),
                 false,
             ));
         }
-        let hidden = lines.len().saturating_sub(shown);
+        let hidden = lines.count();
         if hidden > 0 || is_spilled {
             push_stage0_truncation_footer(
                 out,
@@ -291,7 +314,7 @@ fn render_tool_stage0_collapsed(
         out.extend(wrap_line_with_meta(
             &Line::from(Span::styled(output_preview.to_owned(), err_or_dim)),
             width,
-            Some(Span::styled("  ⎿ ", theme.dim)),
+            Some(Span::styled("  └ ", theme.dim)),
             Some(&cont),
             false,
         ));
@@ -312,6 +335,11 @@ fn push_stage0_truncation_footer(
 ) {
     use ratatui::text::{Line, Span};
 
+    let unit = if hidden == 1 {
+        unit.replace("(s)", "")
+    } else {
+        unit.replace("(s)", "s")
+    };
     let spill_tag = if is_spilled {
         original_output_bytes.map_or_else(
             || " · spilled".to_owned(),
@@ -353,9 +381,9 @@ fn push_stage0_truncation_footer(
         push_hard_line(out, Line::from(spans));
     } else {
         let msg = if hidden > 0 {
-            format!("    … +{hidden} more {unit}{spill_tag} (Ctrl+O inspect · /fs interactive)")
+            format!("    … +{hidden} {unit}{spill_tag} · Ctrl+O inspect")
         } else {
-            format!("    … output truncated{spill_tag} (Ctrl+O inspect · /fs interactive)")
+            format!("    … output truncated{spill_tag} · Ctrl+O inspect")
         };
         push_hard_line(out, Line::from(Span::styled(msg, theme.dim)));
     }
@@ -386,7 +414,7 @@ fn render_tool_stage1_peek(
     let (dot, dot_style) = if is_error {
         ("✗ ", theme.tool_err)
     } else {
-        ("● ", theme.tool_ok)
+        ("• ", theme.tool_ok)
     };
     let status_word = if is_error { "error" } else { "ok" };
     let status_style = if is_error {
@@ -540,7 +568,7 @@ fn render_tool_stage1_peek(
             let shown = total_output_lines.min(output_limit);
             remaining_output_lines = total_output_lines.saturating_sub(shown);
             for (idx, line) in lines.iter().take(shown).enumerate() {
-                let pfx = if idx == 0 { "  ⎿ " } else { "    " };
+                let pfx = if idx == 0 { "  └ " } else { "    " };
                 out.extend(wrap_line_with_meta(
                     &Line::from(Span::styled((*line).to_owned(), err_or_dim)),
                     width,
@@ -555,7 +583,7 @@ fn render_tool_stage1_peek(
         out.extend(wrap_line_with_meta(
             &Line::from(Span::styled(output_preview.to_owned(), err_or_dim)),
             width,
-            Some(Span::styled("  ⎿ ", theme.dim)),
+            Some(Span::styled("  └ ", theme.dim)),
             Some(&cont),
             false,
         ));

@@ -144,7 +144,7 @@ fn disabled_status_bar_still_shows_double_tap_prompts_and_preview_notice() {
 }
 
 #[test]
-fn narrow_width_prunes_right_before_left_and_ignores_non_finite_cost() {
+fn narrow_width_prunes_low_priority_items_and_ignores_non_finite_cost() {
     let cfg = StatusBarConfig {
         left: vec![StatusItemKind::Workspace],
         right: vec![
@@ -156,7 +156,7 @@ fn narrow_width_prunes_right_before_left_and_ignores_non_finite_cost() {
     };
     let mut view = test_view();
     view.estimated_cost_usd = Some(f64::INFINITY);
-    let row = &render_row_text(&cfg, &view, 32, 1, false)[0];
+    let row = &render_row_text(&cfg, &view, 26, 1, false)[0];
     assert!(row.contains("medal"), "{row}");
     assert!(row.contains("42%"), "{row}");
     assert!(!row.contains("INLINE"), "{row}");
@@ -234,17 +234,17 @@ fn git_branch_renders_in_full_without_18_char_truncation() {
         ..StatusBarConfig::default()
     };
     let single_row = &render_row_text(&single_cfg, &view, 140, 1, false)[0];
-    assert!(single_row.contains(&format!("⎇ {branch}")), "{single_row}");
-    assert!(single_row.contains("⌂ medal"), "{single_row}");
+    assert!(single_row.contains(&format!("({branch})")), "{single_row}");
+    assert!(single_row.contains("medal"), "{single_row}");
     assert!(!single_row.contains("/help"), "{single_row}");
 
     let rich_cfg = StatusBarConfig::from_preset(StatusBarPreset::Rich);
     let rich_rows = render_row_text(&rich_cfg, &view, 100, 2, false);
     assert!(
-        rich_rows[1].contains(&format!("⎇ {branch}")),
+        rich_rows[1].contains(&format!("({branch})")),
         "{rich_rows:?}"
     );
-    assert!(rich_rows[1].contains("⌂ medal"), "{rich_rows:?}");
+    assert!(rich_rows[1].contains("medal"), "{rich_rows:?}");
     assert!(!rich_rows.join("\n").contains("/help"), "{rich_rows:?}");
 
     let narrow_row = &render_row_text(&single_cfg, &view, 40, 1, false)[0];
@@ -291,7 +291,7 @@ fn long_vendor_prefixed_model_strips_vendor_to_preserve_model_and_effort() {
 fn effort_levels_render_with_pairwise_distinct_styles_and_badges() {
     let levels = ["off", "low", "medium", "high", "xhigh", "max"];
     for color in [true, false] {
-        let theme = ThemePalette::adaptive(color);
+        let theme = ThemePalette::from_preset(crate::theme::ThemePreset::Dark, color);
         for style in [
             EffortChartStyle::Dots,
             EffortChartStyle::Bars,
@@ -330,7 +330,7 @@ fn effort_levels_render_with_pairwise_distinct_styles_and_badges() {
             }
         }
 
-        // Text 样式使用唯一几何徽标区分 6 档
+        // 文字模式不再添加额外图标
         let badges: Vec<String> = levels
             .iter()
             .map(|&e| {
@@ -347,57 +347,62 @@ fn effort_levels_render_with_pairwise_distinct_styles_and_badges() {
                     .collect()
             })
             .collect();
-        for (expected, got) in ["◌ off", "◔ low", "◑ medium", "◕ high", "● xhigh", "✦ max"]
-            .iter()
-            .zip(&badges)
-        {
+        for (expected, got) in levels.iter().zip(&badges) {
             assert_eq!(got, expected);
         }
     }
 }
 
 #[test]
-fn items_split_cleanly_between_left_and_right_slots() {
+fn items_flow_from_the_left_without_expanding_gaps_on_wide_terminals() {
     let view = test_view();
     let cfg = StatusBarConfig::default();
-    let row = render_row_text(&cfg, &view, 120, 1, false)[0].clone();
+    for width in [120, 200] {
+        let row = &render_row_text(&cfg, &view, width, 1, false)[0];
+        assert_eq!(
+            row,
+            "  auto-edit · medal (main) · claude-sonnet-5-6 high · 42% ctx · 15.6k tok · $0.042"
+        );
+    }
 
-    let policy_pos = row.find("auto-edit").expect("mode missing");
-    let git_pos = row.find("main").expect("git missing");
-    let model_pos = row.find("claude-sonnet-5-6").expect("model missing");
-    let effort_pos = row.find("high").expect("effort missing");
-    let ctx_pos = row.find("42%").expect("context missing");
-    let tok_pos = row.find("↑").expect("tokens missing");
-    let cost_pos = row.find("$0.042").expect("cost missing");
-
-    assert!(policy_pos < git_pos, "{row}");
-    assert!(git_pos < model_pos, "{row}");
-    assert!(model_pos < effort_pos, "{row}");
-    assert!(effort_pos < ctx_pos, "{row}");
-    assert!(ctx_pos < tok_pos, "{row}");
-    assert!(tok_pos < cost_pos, "{row}");
-    // Right group aligns flush to right margin (within 4 cells of width 120)
-    assert!(
-        display_width(&row) >= 114,
-        "expected right-aligned group near right edge: {row}"
-    );
-    // Clear flexible gap separates left operational group from right telemetry group
-    assert!(
-        row[git_pos..model_pos].contains("   "),
-        "expected split gap between left and right groups: {row}"
-    );
-
-    // Right-only row on narrow terminal still renders truncated first item instead of vanishing blank
     let right_only = StatusBarConfig {
         left: Vec::new(),
         right: vec![StatusItemKind::Model],
         ..StatusBarConfig::default()
     };
+    assert_eq!(
+        render_row_text(&right_only, &view, 120, 1, false)[0],
+        "  claude-sonnet-5-6"
+    );
     let narrow_right = &render_row_text(&right_only, &view, 12, 1, false)[0];
     assert!(
         !narrow_right.trim().is_empty(),
         "right-only narrow bar must not vanish blank"
     );
+}
+
+#[test]
+fn two_line_preview_and_live_bar_share_the_same_continuous_order() {
+    use StatusItemKind as K;
+    let view = test_view();
+    let cfg = StatusBarConfig {
+        layout: StatusBarLayout::TwoLine,
+        left: vec![K::Model],
+        right: vec![K::Effort, K::Context],
+        second_left: vec![K::Workspace],
+        second_right: vec![K::Git, K::Tokens, K::Cost],
+        ..StatusBarConfig::default()
+    };
+    let rows = render_row_text(&cfg, &view, 120, 2, true);
+    assert_eq!(rows[0], "  claude-sonnet-5-6 high · 42% ctx");
+    assert_eq!(rows[1], "  medal (main) · 15.6k tok · $0.042");
+    let area = Rect::new(0, 0, 120, 2);
+    let theme = ThemePalette::adaptive(true);
+    let mut live = Buffer::empty(area);
+    let mut preview = Buffer::empty(area);
+    render_status_bar(&cfg, &view, area, &mut live, &theme);
+    render_status_bar_preview(&cfg, &view, area, &mut preview, &theme);
+    assert_eq!(preview, live);
 }
 
 #[test]
@@ -435,4 +440,87 @@ fn single_line_preset_narrow_eight_cols_overflow_continue_and_mono_effort() {
 
     let mono = ThemePalette::adaptive(false);
     assert_ne!(mono.effort_low, mono.effort_medium);
+}
+
+#[test]
+fn mode_and_model_are_plain_text_without_branding() {
+    let mut view = test_view();
+    view.policy_mode = PolicyMode::Standard;
+    view.workspace_name = "studio";
+    let wide = &render_row_text(&StatusBarConfig::default(), &view, 120, 1, true)[0];
+    assert!(wide.contains("standard · studio (main)"), "{wide}");
+    assert!(wide.contains("claude-sonnet-5-6"), "{wide}");
+    assert!(!wide.contains("medal") && !wide.contains('❯'), "{wide}");
+
+    let cfg = StatusBarConfig {
+        left: vec![StatusItemKind::Mode],
+        right: vec![StatusItemKind::Model],
+        ..StatusBarConfig::default()
+    };
+    let width = u16::try_from(display_width("  standard · claude-sonnet-5-6  ")).unwrap();
+    let tight = &render_row_text(&cfg, &view, width, 1, false)[0];
+    assert_eq!(tight.trim(), "standard · claude-sonnet-5-6");
+    view.provider_ready = false;
+    let offline = &render_row_text(&cfg, &view, 80, 1, true)[0];
+    assert_eq!(offline.trim(), "standard · No API key");
+    for (mode, name) in [
+        (PolicyMode::Plan, "plan"),
+        (PolicyMode::AutoEdit, "auto-edit"),
+        (PolicyMode::BypassApprovals, "bypass-approvals"),
+        (PolicyMode::DangerouslyBypassAll, "yolo-bypass"),
+    ] {
+        view.policy_mode = mode;
+        let row = &render_row_text(&cfg, &view, 80, 1, true)[0];
+        assert_eq!(row.trim(), format!("{name} · No API key"));
+    }
+}
+
+#[test]
+fn token_usage_names_the_cache_rate_in_plain_text() {
+    let view = test_view();
+    for (style, expected) in [
+        (TokenChartStyle::Compact, "12.4k in 3.2k out (67% cached)"),
+        (TokenChartStyle::Detailed, "in:12.4k out:3.2k cache:67%"),
+    ] {
+        let cfg = StatusBarConfig {
+            left: vec![StatusItemKind::Tokens],
+            right: Vec::new(),
+            tokens_style: style,
+            ..StatusBarConfig::default()
+        };
+        assert_eq!(
+            render_row_text(&cfg, &view, 80, 1, true)[0].trim(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn responsive_row_preserves_context_and_safety_before_telemetry() {
+    let cfg = StatusBarConfig::default();
+    let mut view = test_view();
+    view.policy_mode = PolicyMode::Standard;
+    view.workspace_name = "项目";
+    view.git_branch = Some("feature/中文分支");
+    let wide = &render_row_text(&cfg, &view, 120, 1, true)[0];
+    assert!(wide.contains("claude-sonnet-5-6 high"), "{wide}");
+    for w in [30, 36, 48, 60] {
+        let row = &render_row_text(&cfg, &view, w, 1, true)[0];
+        assert!(row.contains("claude") && row.contains("42% ctx"), "{row}");
+    }
+    view.context_utilization_percent = 95;
+    assert!(render_row_text(&cfg, &view, 16, 1, false)[0].contains("95% ctx"));
+    view.policy_mode = PolicyMode::AutoEdit;
+    let narrow = &render_row_text(&cfg, &view, 30, 1, false)[0];
+    assert!(
+        narrow.contains("auto-edit") && narrow.contains("95% ctx"),
+        "{narrow}"
+    );
+    view.sandbox_enabled = false;
+    view.policy_mode = PolicyMode::DangerouslyBypassAll;
+    let warning = &render_row_text(&cfg, &view, 36, 1, false)[0];
+    assert!(
+        warning.contains("sandbox off") && warning.contains("yolo-bypass"),
+        "{warning}"
+    );
 }
