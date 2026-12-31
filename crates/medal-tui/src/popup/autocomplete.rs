@@ -4,12 +4,14 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 
 use crate::chrome::{render_box_bottom_hints, render_box_top};
 use crate::theme::ThemePalette;
 use crate::wrap::{display_width, strip_model_vendor, truncate_str_to_width};
 
-use super::fuzzy::{fuzzy_score, highlight_matched_str};
+use super::fuzzy::{fuzzy_score, highlight_matched_str, score_matches};
 use super::indexer::FileIndex;
 use super::{ModelOption, SessionOption, SlashCommandItem, SlashCompleterKind};
 
@@ -859,26 +861,33 @@ fn complete_session_ids(sessions: &[SessionOption], needle: &str) -> Vec<Complet
 }
 
 fn complete_file_items(files: &FileIndex, needle: &str, mention: bool) -> Vec<CompletionItem> {
-    let mut scored: Vec<_> = files
-        .files
-        .iter()
-        .filter_map(|path| {
-            // 空 @ 只列可见的顶层项。开始输入后在整个索引中模糊搜索。
-            if mention
-                && needle.is_empty()
-                && (path.starts_with('.') || path.trim_end_matches('/').contains('/'))
-            {
-                return None;
-            }
-            let (score, indices) = fuzzy_score(path, needle)?;
-            Some((score, path, indices))
-        })
-        .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-    scored
+    let limit = if mention { 60 } else { 40 };
+    // 堆顶是当前最差候选。按得分降序、路径升序保留前 limit 项。
+    let mut best = BinaryHeap::with_capacity(limit);
+    for path in &files.files {
+        if mention
+            && needle.is_empty()
+            && (path.starts_with('.') || path.trim_end_matches('/').contains('/'))
+        {
+            continue;
+        }
+        let Some(score) = score_matches(path, needle, |_| {}) else {
+            continue;
+        };
+        let key = (Reverse(score), path);
+        if best.len() < limit {
+            best.push(key);
+        } else if let Some(mut worst) = best.peek_mut()
+            && key < *worst
+        {
+            *worst = key;
+        }
+    }
+    best.into_sorted_vec()
         .into_iter()
-        .take(if mention { 60 } else { 40 })
-        .map(|(_, path, mut indices)| {
+        .map(|(_, path)| {
+            let mut indices = Vec::new();
+            score_matches(path, needle, |index| indices.push(index));
             let display = if mention {
                 for index in &mut indices {
                     *index += 1;
@@ -903,4 +912,27 @@ fn complete_file_items(files: &FileIndex, needle: &str, mention: bool) -> Vec<Co
             }
         })
         .collect()
+}
+
+#[test]
+fn top_files_keep_order_and_unicode_highlights() {
+    let files = FileIndex {
+        files: (0..150).rev().map(|i| format!("目录/Ab {i}.rs")).collect(),
+        ready: true,
+    };
+    for (mention, limit) in [(true, 60), (false, 40)] {
+        let actual = complete_file_items(&files, "录a", mention);
+        let mut expected = files.files.clone();
+        expected.sort_by_key(|path| (path.len(), path.clone()));
+        assert_eq!(actual.len(), limit);
+        for (item, path) in actual.iter().zip(expected) {
+            if mention {
+                assert_eq!(item.display, format!("@{path}"));
+                assert_eq!(item.match_indices, [2, 4]);
+            } else {
+                assert_eq!(item.display, path);
+                assert_eq!(item.match_indices, [1, 3]);
+            }
+        }
+    }
 }
