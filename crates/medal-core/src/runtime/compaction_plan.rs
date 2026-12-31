@@ -95,19 +95,23 @@ pub(super) fn find_safe_proactive_cut(
 
     // 2. 长单轮步边界切割（Turn 1 或紧接上次压缩后的长多步工具循环）：
     //    至少累积 3 批完整 ToolResults 时，保留最近 2 批工作记忆，将更早步骤压入检查点。
-    let tool_result_positions: Vec<usize> = active_tail
+    cut_before_recent_batches(active_tail, intra_turn_start, MIN_KEEP_RECENT_TOOL_STEPS)
+}
+
+fn cut_before_recent_batches(
+    entries: &[&SessionEntry],
+    start: usize,
+    keep: usize,
+) -> Option<usize> {
+    entries
         .iter()
         .enumerate()
-        .skip(intra_turn_start)
-        .filter_map(|(idx, e)| matches!(e.payload, EntryPayload::ToolResults { .. }).then_some(idx))
-        .collect();
-    if tool_result_positions.len() > MIN_KEEP_RECENT_TOOL_STEPS {
-        let cutoff_idx =
-            tool_result_positions[tool_result_positions.len() - MIN_KEEP_RECENT_TOOL_STEPS - 1];
-        return Some(cutoff_idx + 1);
-    }
-
-    None
+        .skip(start)
+        .rev()
+        .filter_map(|(idx, entry)| {
+            matches!(entry.payload, EntryPayload::ToolResults { .. }).then_some(idx + 1)
+        })
+        .nth(keep)
 }
 
 pub(super) fn find_safe_overflow_cut(
@@ -125,14 +129,8 @@ pub(super) fn find_safe_overflow_cut(
     }
 
     // 2. 单轮多步工具调用溢出时，至少保留最新一批触发溢出的 Assistant(ToolUse) + ToolResults
-    let tool_result_positions: Vec<usize> = active_tail
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, e)| matches!(e.payload, EntryPayload::ToolResults { .. }).then_some(idx))
-        .collect();
-    if tool_result_positions.len() >= 2 {
-        let cutoff_idx = tool_result_positions[tool_result_positions.len() - 2];
-        return Some(cutoff_idx + 1);
+    if let Some(cut) = cut_before_recent_batches(active_tail, 0, 1) {
+        return Some(cut);
     }
 
     // 3. 若尾部存在最新追加的 Steer / UserMessage，保留该触发消息
