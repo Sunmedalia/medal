@@ -203,6 +203,7 @@ pub(crate) async fn refresh_all_ui_snapshots(ctx: &mut BridgeCtx, auth_notice: O
     ctx.state.config.memory_count = ctx.ctrl.cfg.memory_files.len();
     ctx.state.config.builtin_command_count = ctx.ctrl.registry.builtin_command_count();
     ctx.state.config.custom_command_count = ctx.ctrl.registry.custom_command_count();
+    ctx.state.config.skill_count = ctx.ctrl.cfg.skills.len();
     ctx.state.apply_tui_event(
         TuiEvent::ProviderListUpdated(collect_provider_ids(&ctx.ctrl)),
         width,

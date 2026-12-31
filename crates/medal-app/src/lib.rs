@@ -17,6 +17,7 @@ pub mod prompt;
 pub mod review;
 pub mod sandbox;
 pub mod sessions;
+pub mod skills;
 pub mod trust;
 
 pub use sessions::{history, resume};

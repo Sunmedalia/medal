@@ -80,6 +80,8 @@ pub struct TuiConfig {
     pub builtin_command_count: usize,
     /// 自定义 Markdown 命令数。
     pub custom_command_count: usize,
+    /// 已发现 Agent Skill 数量。
+    pub skill_count: usize,
 }
 
 /// 运行期会动态变化的会话状态快照。
@@ -276,6 +278,7 @@ impl TuiState {
             memory_count: config.memory_count,
             builtin_command_count: config.builtin_command_count,
             custom_command_count: config.custom_command_count,
+            skill_count: config.skill_count,
         };
         state.push_transcript_and_scrollback(TranscriptEntry::Banner(banner), initial_width);
         state

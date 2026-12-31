@@ -1,0 +1,922 @@
+//! 跨生态 Agent Skills 发现、Frontmatter 解析、渐进式目录组装与调用计划。
+//!
+//! # 发现路径与优先级（低 → 高，同名覆盖）
+//! - 用户级：`~/.agents/skills/*/SKILL.md` < `~/.claude/skills/*/SKILL.md` < `<medal_home>/skills/*/SKILL.md`
+//! - 项目级（从 Git 仓库根逐级向下至当前工作区）：
+//!   `.agents/skills/*/SKILL.md` < `.claude/skills/*/SKILL.md` < `.medal/skills/*/SKILL.md`
+//!
+//! # 安全约束
+//! - 用户级允许符号链接目录（兼容常见包管理器安装的软链接），并按规范化 `SKILL.md` 路径去重；
+//! - 项目级严格校验目录与 `SKILL.md` 规范化落点不得逃逸出 Git 根/工作区边界；
+//! - 项目级 Skill 的 `mode`/`effort`/`model` 与正文 `@file` 展开受 `--trust-project-config` 约束。
+
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use medal_core::{HeuristicTokenEstimator, TokenEstimator};
+use medal_protocol::{PolicyMode, ThinkingConfig};
+
+use crate::custom::{CommandPlan, expand_command_template};
+use crate::error::AppError;
+use crate::memory::{find_git_root, project_search_dirs, read_text_prefix};
+
+/// 单个 `SKILL.md` 文件允许读取的最大字节上限（64 KiB）。
+pub const MAX_SKILL_FILE_BYTES: usize = 64 * 1024;
+/// 注入系统提示词的 `<available_skills>` 目录总字节上限（16 KiB）。
+pub const MAX_SKILLS_CATALOG_BYTES: usize = 16 * 1024;
+/// 单次会话最多保留的 Skill 数量上限。
+pub const MAX_DISCOVERED_SKILLS: usize = 128;
+
+const MAX_SKILL_NAME_LEN: usize = 64;
+const MAX_DESCRIPTION_CHARS: usize = 240;
+const MAX_BUNDLED_FILES: usize = 64;
+const MAX_BUNDLED_DEPTH: usize = 3;
+
+/// Skill 的发现作用域来源（按枚举声明顺序优先级递增）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SkillScope {
+    /// 用户级 `~/.agents/skills/`。
+    UserAgents,
+    /// 用户级 `~/.claude/skills/`。
+    UserClaude,
+    /// 用户级 `<medal_home>/skills/`（默认 `~/.medal/skills/`）。
+    UserMedal,
+    /// 项目级 `<dir>/.agents/skills/`。
+    ProjectAgents,
+    /// 项目级 `<dir>/.claude/skills/`。
+    ProjectClaude,
+    /// 项目级 `<dir>/.medal/skills/`。
+    ProjectMedal,
+}
+
+impl SkillScope {
+    /// 返回人类可读作用域标签。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::UserAgents => "user:agents",
+            Self::UserClaude => "user:claude",
+            Self::UserMedal => "user:medal",
+            Self::ProjectAgents => "project:agents",
+            Self::ProjectClaude => "project:claude",
+            Self::ProjectMedal => "project:medal",
+        }
+    }
+
+    /// 判断该 Skill 是否来自项目工作区作用域。
+    pub const fn is_project(self) -> bool {
+        matches!(
+            self,
+            Self::ProjectAgents | Self::ProjectClaude | Self::ProjectMedal
+        )
+    }
+}
+
+/// `SKILL.md` 可选头部 YAML Frontmatter 解析结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillFrontmatter {
+    /// 规范名称（缺省回退至父目录名）。
+    pub name: Option<String>,
+    /// 单行或多行描述文本。
+    pub description: Option<String>,
+    /// 可选参数提示（如 `"[topic]"`）。
+    pub argument_hint: Option<String>,
+    /// 若为 `true`，不向模型目录暴露且禁止 `load_skill` 调用，仅允许用户手动 `/<name>` 触发。
+    pub disable_model_invocation: bool,
+    /// 若为 `false`，不向 `/` 斜杠命令表注册，仅允许模型按需加载。
+    pub user_invocable: bool,
+    /// 可选开源协议声明。
+    pub license: Option<String>,
+    /// 可选兼容性说明。
+    pub compatibility: Option<String>,
+    /// 可选用户触发时的临时模型覆盖。
+    pub model: Option<String>,
+    /// 可选用户触发时的临时推理深度覆盖。
+    pub effort: Option<String>,
+    /// 可选用户触发时的临时权限模式覆盖。
+    pub mode: Option<String>,
+}
+
+impl Default for SkillFrontmatter {
+    fn default() -> Self {
+        Self {
+            name: None,
+            description: None,
+            argument_hint: None,
+            disable_model_invocation: false,
+            user_invocable: true,
+            license: None,
+            compatibility: None,
+            model: None,
+            effort: None,
+            mode: None,
+        }
+    }
+}
+
+/// 已发现并经安全边界校验的单个 Skill 元数据条目。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Skill {
+    /// 规范小写名称（如 `"pdf-processing"`）。
+    pub name: String,
+    /// 来源作用域。
+    pub scope: SkillScope,
+    /// 规范化后的 Skill 所在目录路径。
+    pub dir: PathBuf,
+    /// 规范化后的 `SKILL.md` 物理路径。
+    pub path: PathBuf,
+    /// 摘要描述（用于系统提示词目录与 `/skills` 展示）。
+    pub description: String,
+    /// 可选参数提示。
+    pub argument_hint: Option<String>,
+    /// 是否禁止模型自动发现与 `load_skill` 加载。
+    pub disable_model_invocation: bool,
+    /// 是否允许用户通过 `/<name>` 或 `/skill:<name>` 直接触发。
+    pub user_invocable: bool,
+    /// 可选协议元信息。
+    pub license: Option<String>,
+    /// 可选环境兼容性说明。
+    pub compatibility: Option<String>,
+    /// 可选模型覆盖。
+    pub model: Option<String>,
+    /// 可选推理深度覆盖。
+    pub effort: Option<String>,
+    /// 可选权限模式覆盖。
+    pub mode: Option<String>,
+    /// `SKILL.md` 正文字节数（经上限裁剪后）。
+    pub bytes: usize,
+    /// 目录条目的启发式 Token 估算值。
+    pub estimated_tokens: u64,
+    /// `SKILL.md` 是否因超过 64 KiB 上限而被截断。
+    pub truncated: bool,
+    /// Skill 目录内附带的辅助文件相对路径列表（如 `references/api.md`、`scripts/run.py`）。
+    pub bundled_files: Vec<String>,
+    /// 被当前高优先级 Skill 覆盖的同名旧来源路径列表。
+    pub shadowed_paths: Vec<PathBuf>,
+}
+
+/// 从 `medal_home` 与 `workspace_root` 按跨生态优先级自动发现全部 Skill。
+///
+/// 当 `medal_home` 为绝对路径且目录名为 `.medal` 时，自动将其父目录视为用户主目录以扫描
+/// `<home>/.agents/skills` 与 `<home>/.claude/skills`。
+pub fn discover_skills(medal_home: &Path, workspace_root: &Path) -> Vec<Skill> {
+    let inferred_home = (medal_home.is_absolute()
+        && medal_home.file_name() == Some(OsStr::new(".medal")))
+    .then(|| medal_home.parent())
+    .flatten();
+    discover_skills_with_home(inferred_home, medal_home, workspace_root)
+}
+
+/// 显式指定可选用户主目录 `home_dir`、`medal_home` 与 `workspace_root` 发现全部 Skill（便于测试隔离）。
+pub fn discover_skills_with_home(
+    home_dir: Option<&Path>,
+    medal_home: &Path,
+    workspace_root: &Path,
+) -> Vec<Skill> {
+    let canon_ws =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let project_boundary = find_git_root(&canon_ws)
+        .and_then(|root| std::fs::canonicalize(&root).ok().or(Some(root)))
+        .unwrap_or_else(|| canon_ws.clone());
+
+    let project_dirs = project_search_dirs(workspace_root);
+    let mut project_roots: Vec<(SkillScope, PathBuf)> = Vec::new();
+    let mut project_canon_roots: Vec<PathBuf> = Vec::new();
+    for dir in &project_dirs {
+        for (scope, rel) in [
+            (SkillScope::ProjectAgents, ".agents/skills"),
+            (SkillScope::ProjectClaude, ".claude/skills"),
+            (SkillScope::ProjectMedal, ".medal/skills"),
+        ] {
+            let root = dir.join(rel);
+            if let Ok(canon) = std::fs::canonicalize(&root)
+                && !project_canon_roots.contains(&canon)
+            {
+                project_canon_roots.push(canon);
+            }
+            project_roots.push((scope, root));
+        }
+    }
+
+    let mut scan_roots: Vec<(SkillScope, PathBuf)> = Vec::new();
+    if let Some(home) = home_dir.filter(|p| p.is_absolute()) {
+        for (scope, rel) in [
+            (SkillScope::UserAgents, ".agents/skills"),
+            (SkillScope::UserClaude, ".claude/skills"),
+        ] {
+            let root = home.join(rel);
+            if !is_same_as_project_root(&root, &project_canon_roots) {
+                scan_roots.push((scope, root));
+            }
+        }
+    }
+    if medal_home.is_absolute() {
+        let user_medal_skills = medal_home.join("skills");
+        if !is_same_as_project_root(&user_medal_skills, &project_canon_roots) {
+            scan_roots.push((SkillScope::UserMedal, user_medal_skills));
+        }
+    }
+    scan_roots.extend(project_roots);
+
+    let estimator = HeuristicTokenEstimator;
+    let mut by_name: BTreeMap<String, Skill> = BTreeMap::new();
+
+    for (scope, root) in scan_roots {
+        scan_skills_root(&root, scope, &project_boundary, estimator, &mut by_name);
+    }
+
+    let mut skills: Vec<Skill> = by_name.into_values().collect();
+    skills.truncate(MAX_DISCOVERED_SKILLS);
+    skills
+}
+
+fn is_same_as_project_root(candidate: &Path, project_canon_roots: &[PathBuf]) -> bool {
+    std::fs::canonicalize(candidate)
+        .ok()
+        .is_some_and(|canon| project_canon_roots.iter().any(|p| p == &canon))
+}
+
+fn scan_skills_root(
+    root: &Path,
+    scope: SkillScope,
+    project_boundary: &Path,
+    estimator: HeuristicTokenEstimator,
+    by_name: &mut BTreeMap<String, Skill>,
+) {
+    let Ok(canon_root) = std::fs::canonicalize(root) else {
+        return;
+    };
+    if !canon_root.is_dir() {
+        return;
+    }
+    if scope.is_project() && !canon_root.starts_with(project_boundary) {
+        tracing::warn!(
+            root = %root.display(),
+            resolved = %canon_root.display(),
+            boundary = %project_boundary.display(),
+            "skipping project skills directory escaping workspace boundary"
+        );
+        return;
+    }
+
+    let Ok(rd) = std::fs::read_dir(&canon_root) else {
+        return;
+    };
+    let mut child_dirs: Vec<PathBuf> = rd
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with('.') {
+                return None;
+            }
+            let path = entry.path();
+            let meta = std::fs::metadata(&path).ok()?;
+            meta.is_dir().then_some(path)
+        })
+        .collect();
+    child_dirs.sort();
+
+    for entry_dir in child_dirs {
+        let Some(skill) = load_single_skill(&entry_dir, scope, project_boundary, estimator) else {
+            continue;
+        };
+        if let Some(prev) = by_name.remove(&skill.name) {
+            let mut merged = skill;
+            let mut shadowed = prev.shadowed_paths;
+            if prev.path != merged.path && !shadowed.contains(&prev.path) {
+                shadowed.push(prev.path);
+            }
+            merged.shadowed_paths = shadowed;
+            by_name.insert(merged.name.clone(), merged);
+        } else {
+            by_name.insert(skill.name.clone(), skill);
+        }
+    }
+}
+
+fn load_single_skill(
+    entry_dir: &Path,
+    scope: SkillScope,
+    project_boundary: &Path,
+    estimator: HeuristicTokenEstimator,
+) -> Option<Skill> {
+    let canon_dir = std::fs::canonicalize(entry_dir).ok()?;
+    if !canon_dir.is_dir() {
+        return None;
+    }
+    if scope.is_project() && !canon_dir.starts_with(project_boundary) {
+        tracing::warn!(
+            dir = %entry_dir.display(),
+            resolved = %canon_dir.display(),
+            "skipping project skill directory escaping workspace boundary"
+        );
+        return None;
+    }
+
+    let skill_md = canon_dir.join("SKILL.md");
+    let canon_md = std::fs::canonicalize(&skill_md).ok()?;
+    if !canon_md.is_file() {
+        return None;
+    }
+    if !canon_md.starts_with(&canon_dir) {
+        tracing::warn!(
+            path = %skill_md.display(),
+            resolved = %canon_md.display(),
+            "skipping SKILL.md symlink escaping its skill directory"
+        );
+        return None;
+    }
+    if scope.is_project() && !canon_md.starts_with(project_boundary) {
+        return None;
+    }
+
+    let (raw, truncated) = read_text_prefix(&canon_md, MAX_SKILL_FILE_BYTES).ok()?;
+    let (fm, body) = parse_skill_markdown(&raw);
+    let trimmed_body = body.trim();
+    if trimmed_body.is_empty() {
+        return None;
+    }
+
+    let fallback_name = entry_dir
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let raw_name = fm
+        .name
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&fallback_name);
+    let name = normalize_skill_name(raw_name)?;
+
+    let description = fm
+        .description
+        .as_deref()
+        .map(collapse_single_line)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| first_nonempty_line(trimmed_body, MAX_DESCRIPTION_CHARS));
+    let description = truncate_chars(&description, MAX_DESCRIPTION_CHARS);
+
+    let bundled_files = collect_bundled_files(&canon_dir);
+    let catalog_line = format!(
+        "- name: {name}\n  scope: {}\n  description: {description}\n",
+        scope.label()
+    );
+    let estimated_tokens = estimator.estimate_text(&catalog_line);
+
+    Some(Skill {
+        name,
+        scope,
+        dir: canon_dir,
+        path: canon_md,
+        description,
+        argument_hint: fm.argument_hint,
+        disable_model_invocation: fm.disable_model_invocation,
+        user_invocable: fm.user_invocable,
+        license: fm.license,
+        compatibility: fm.compatibility,
+        model: fm.model,
+        effort: fm.effort,
+        mode: fm.mode,
+        bytes: trimmed_body.len(),
+        estimated_tokens,
+        truncated,
+        bundled_files,
+        shadowed_paths: Vec::new(),
+    })
+}
+
+/// 校验并规范化 Skill 名称（小写、长度 `1..=64`、仅含 ASCII 字母/数字/`-`/`_`/`:`）。
+pub fn normalize_skill_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed.len() > MAX_SKILL_NAME_LEN {
+        return None;
+    }
+    if trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'))
+    {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
+/// 零依赖解析 `SKILL.md` 的可选 YAML Frontmatter（支持单行标量、引号标量与 `|`/`>` 多行块标量）及正文。
+pub fn parse_skill_markdown(raw: &str) -> (SkillFrontmatter, String) {
+    let normalized = raw.replace("\r\n", "\n");
+    let Some(after_open) = normalized.strip_prefix("---\n") else {
+        return (SkillFrontmatter::default(), normalized);
+    };
+
+    let Some(close_idx) = after_open
+        .find("\n---\n")
+        .or_else(|| after_open.strip_suffix("\n---").map(str::len))
+    else {
+        return (SkillFrontmatter::default(), normalized);
+    };
+
+    let header = &after_open[..close_idx];
+    let rest_start = (close_idx + 4).min(after_open.len());
+    let body = after_open[rest_start..]
+        .strip_prefix('\n')
+        .unwrap_or(&after_open[rest_start..]);
+
+    let fm = parse_frontmatter_lines(header);
+    (fm, body.to_owned())
+}
+
+fn parse_frontmatter_lines(header: &str) -> SkillFrontmatter {
+    let mut fm = SkillFrontmatter::default();
+    let lines: Vec<&str> = header.lines().collect();
+    let mut idx = 0usize;
+
+    while idx < lines.len() {
+        let line = lines[idx];
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('#')
+            || line.starts_with(' ')
+            || line.starts_with('\t')
+        {
+            idx += 1;
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once(':') else {
+            idx += 1;
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let raw_val = v.trim();
+        idx += 1;
+
+        let val = if matches!(raw_val, "|" | "|-" | "|+" | ">" | ">-" | ">+") {
+            let folded = raw_val.starts_with('>');
+            let mut block_lines = Vec::new();
+            while idx < lines.len() {
+                let next = lines[idx];
+                if next.starts_with(' ') || next.starts_with('\t') || next.trim().is_empty() {
+                    block_lines.push(next.trim());
+                    idx += 1;
+                } else {
+                    break;
+                }
+            }
+            if folded {
+                block_lines
+                    .into_iter()
+                    .filter(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            } else {
+                block_lines.join("\n").trim().to_owned()
+            }
+        } else {
+            unquote_yaml_scalar(raw_val)
+        };
+
+        if val.is_empty() {
+            continue;
+        }
+        apply_frontmatter_field(&mut fm, &key, val);
+    }
+
+    fm
+}
+
+fn apply_frontmatter_field(fm: &mut SkillFrontmatter, key: &str, val: String) {
+    match key {
+        "name" => fm.name = Some(val),
+        "description" => fm.description = Some(val),
+        "argument-hint" | "argument_hint" => fm.argument_hint = Some(val),
+        "disable-model-invocation" | "disable_model_invocation" => {
+            if let Some(flag) = parse_yaml_bool(&val) {
+                fm.disable_model_invocation = flag;
+            }
+        }
+        "user-invocable" | "user_invocable" => {
+            if let Some(flag) = parse_yaml_bool(&val) {
+                fm.user_invocable = flag;
+            }
+        }
+        "license" => fm.license = Some(val),
+        "compatibility" => fm.compatibility = Some(val),
+        "model" => fm.model = Some(val),
+        "effort" => fm.effort = Some(val),
+        "mode" | "permission-mode" | "permission_mode" => fm.mode = Some(val),
+        _ => {}
+    }
+}
+
+fn parse_yaml_bool(val: &str) -> Option<bool> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" | "1" => Some(true),
+        "false" | "no" | "off" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn unquote_yaml_scalar(s: &str) -> String {
+    if ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+        && s.len() >= 2
+    {
+        s[1..s.len() - 1].trim().to_owned()
+    } else {
+        s.to_owned()
+    }
+}
+
+fn collapse_single_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn first_nonempty_line(text: &str, max_chars: usize) -> String {
+    let line = text
+        .lines()
+        .map(|l| l.trim().trim_start_matches('#').trim())
+        .find(|l| !l.is_empty())
+        .unwrap_or("Skill instructions");
+    truncate_chars(line, max_chars)
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}...")
+    } else {
+        prefix
+    }
+}
+
+fn collect_bundled_files(skill_dir: &Path) -> Vec<String> {
+    let mut files = Vec::new();
+    collect_bundled_files_inner(skill_dir, skill_dir, 0, &mut files);
+    files.sort();
+    files
+}
+
+fn collect_bundled_files_inner(root: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) {
+    if depth >= MAX_BUNDLED_DEPTH || out.len() >= MAX_BUNDLED_FILES {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    entries.sort();
+
+    for path in entries {
+        if out.len() >= MAX_BUNDLED_FILES {
+            break;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        if depth == 0 && name == "SKILL.md" {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            let Ok(canon) = std::fs::canonicalize(&path) else {
+                continue;
+            };
+            if !canon.starts_with(root) {
+                continue;
+            }
+            if canon.is_file()
+                && let Ok(rel) = path.strip_prefix(root)
+            {
+                out.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+            continue;
+        }
+        if meta.is_dir() {
+            collect_bundled_files_inner(root, &path, depth + 1, out);
+        } else if meta.is_file()
+            && let Ok(rel) = path.strip_prefix(root)
+        {
+            out.push(rel.to_string_lossy().replace('\\', "/"));
+        }
+    }
+}
+
+/// 生成供系统提示词尾部拼接的 `<available_skills>` 确定性元数据目录（仅含模型可见 Skill）。
+///
+/// 若无模型可见 Skill 则返回空字符串，避免产生额外 Token。
+pub fn format_skills_catalog(skills: &[Skill]) -> String {
+    let visible: Vec<&Skill> = skills
+        .iter()
+        .filter(|s| !s.disable_model_invocation)
+        .collect();
+    if visible.is_empty() {
+        return String::new();
+    }
+
+    let header = "<available_skills>\n\
+When a task matches one of the skills below, call `load_skill` with the skill `name` to read its full instructions before proceeding.\n";
+    let footer = "</available_skills>";
+    let mut out = String::from(header);
+    let mut omitted = 0usize;
+
+    for (idx, skill) in visible.iter().enumerate() {
+        let mut entry = String::new();
+        let _ = writeln!(entry, "- name: {}", skill.name);
+        let _ = writeln!(entry, "  scope: {}", skill.scope.label());
+        let _ = writeln!(entry, "  description: {}", skill.description);
+        let reserve = footer.len() + 96;
+        if out
+            .len()
+            .saturating_add(entry.len())
+            .saturating_add(reserve)
+            > MAX_SKILLS_CATALOG_BYTES
+        {
+            omitted = visible.len().saturating_sub(idx);
+            break;
+        }
+        out.push_str(&entry);
+    }
+
+    if omitted > 0 {
+        let _ = writeln!(
+            out,
+            "... ({omitted} additional skill(s) omitted due to catalog size limit; run /skills to view all)"
+        );
+    }
+    out.push_str(footer);
+    out
+}
+
+/// 从磁盘按需读取并剥离 Frontmatter 后的 `SKILL.md` 正文。
+pub fn read_skill_body(skill: &Skill) -> Result<(String, bool), AppError> {
+    let (raw, truncated) = read_text_prefix(&skill.path, MAX_SKILL_FILE_BYTES)?;
+    let (_, body) = parse_skill_markdown(&raw);
+    Ok((body.trim().to_owned(), truncated))
+}
+
+/// 规划用户显式调用 `/<skill-name> [args]` 或 `/skill:<name> [args]` 的提示词与临时覆盖。
+///
+/// 未信任的项目级 Skill 会被剥离 `mode`/`effort`/`model` 覆盖，并禁止对正文自动展开 `@file`。
+pub fn plan_skill_invocation(
+    skill: &Skill,
+    args: &str,
+    trust_project: bool,
+    policy_mode: PolicyMode,
+    thinking: &ThinkingConfig,
+    expand: impl FnOnce(&str) -> String,
+) -> Result<CommandPlan, AppError> {
+    let mut notices = Vec::new();
+    let mut temp_mode: Option<PolicyMode> = None;
+    let mut temp_thinking: Option<ThinkingConfig> = None;
+    let trusted = !skill.scope.is_project() || trust_project;
+
+    if let Some(raw_mode) = &skill.mode {
+        if trusted {
+            let parsed = crate::settings::parse_policy_mode(raw_mode)?;
+            if parsed != policy_mode {
+                temp_mode = Some(parsed);
+            }
+        } else {
+            notices.push(format!(
+                "ignoring mode '{raw_mode}' in untrusted project skill '{}' (pass --trust-project-config to enable)",
+                skill.name
+            ));
+        }
+    }
+
+    if let Some(raw_effort) = &skill.effort {
+        if trusted {
+            let parsed = crate::settings::parse_thinking_spec(raw_effort)?;
+            if &parsed != thinking || skill.model.is_some() {
+                temp_thinking = Some(parsed);
+            }
+        } else {
+            notices.push(format!(
+                "ignoring effort '{raw_effort}' in untrusted project skill '{}' (pass --trust-project-config to enable)",
+                skill.name
+            ));
+        }
+    }
+
+    if let Some(raw_model) = &skill.model
+        && !trusted
+    {
+        notices.push(format!(
+            "ignoring model override '{raw_model}' in untrusted project skill '{}'",
+            skill.name
+        ));
+    }
+
+    let (body, truncated) = read_skill_body(skill)?;
+    if body.is_empty() {
+        return Err(AppError::Parse(format!(
+            "skill '{}' has an empty SKILL.md body",
+            skill.name
+        )));
+    }
+    let mut expanded_body = expand_command_template(&body, args);
+    let expanded = expand(if trusted { &expanded_body } else { args });
+    if trusted {
+        expanded_body = expanded;
+    } else if let Some(appendix) = expanded.strip_prefix(args.trim_end()) {
+        expanded_body.push_str(appendix);
+    }
+
+    let mut prompt = format!(
+        "<skill name=\"{}\" scope=\"{}\" dir=\"{}\">\n",
+        skill.name,
+        skill.scope.label(),
+        skill.dir.display()
+    );
+    if !skill.bundled_files.is_empty() {
+        prompt.push_str("Bundled files (readable via read_file):\n");
+        for rel in &skill.bundled_files {
+            let _ = writeln!(prompt, "- {}", skill.dir.join(rel).display());
+        }
+        prompt.push('\n');
+    }
+    prompt.push_str(&expanded_body);
+    if truncated {
+        prompt.push_str("\n... [SKILL.md truncated due to 64 KiB size limit]");
+    }
+    prompt.push_str("\n</skill>");
+
+    Ok(CommandPlan {
+        prompt,
+        notices,
+        mode: temp_mode,
+        thinking: temp_thinking,
+        model: skill.model.clone().filter(|_| trusted),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::tempdir;
+
+    use super::*;
+
+    fn write_skill(root: &Path, dir_name: &str, content: &str) -> PathBuf {
+        let dir = root.join(dir_name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let md = dir.join("SKILL.md");
+        std::fs::write(&md, content).unwrap();
+        dir
+    }
+
+    #[test]
+    fn discovers_cross_ecosystem_skills_with_precedence_and_shadowing() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let medal_home = home.join(".medal");
+        let repo = tmp.path().join("repo");
+        let sub = repo.join("crates/app");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+
+        write_skill(
+            &home.join(".agents/skills"),
+            "shared",
+            "---\nname: shared\ndescription: from user agents\n---\nBody A",
+        );
+        write_skill(
+            &home.join(".claude/skills"),
+            "claude-only",
+            "---\ndescription: |\n  Multi-line description\n  from user claude\nlicense: MIT\n---\nBody B",
+        );
+        write_skill(
+            &medal_home.join("skills"),
+            "shared",
+            "---\nname: shared\ndescription: from user medal\n---\nBody C",
+        );
+        let proj_dir = write_skill(
+            &sub.join(".medal/skills"),
+            "shared",
+            "---\nname: shared\ndescription: from project medal\nmode: plan\n---\nBody D $ARGUMENTS",
+        );
+        std::fs::create_dir_all(proj_dir.join("references")).unwrap();
+        std::fs::write(proj_dir.join("references/guide.md"), "ref").unwrap();
+
+        let skills = discover_skills_with_home(Some(&home), &medal_home, &sub);
+        assert_eq!(skills.len(), 2);
+
+        let claude = skills.iter().find(|s| s.name == "claude-only").unwrap();
+        assert_eq!(claude.scope, SkillScope::UserClaude);
+        assert_eq!(
+            claude.description,
+            "Multi-line description from user claude"
+        );
+        assert_eq!(claude.license.as_deref(), Some("MIT"));
+
+        let shared = skills.iter().find(|s| s.name == "shared").unwrap();
+        assert_eq!(shared.scope, SkillScope::ProjectMedal);
+        assert_eq!(shared.description, "from project medal");
+        assert_eq!(shared.shadowed_paths.len(), 2);
+        assert_eq!(shared.bundled_files, vec!["references/guide.md".to_owned()]);
+
+        let catalog = format_skills_catalog(&skills);
+        assert!(catalog.contains("<available_skills>"));
+        assert!(catalog.contains("- name: shared"));
+        assert!(catalog.contains("- name: claude-only"));
+        assert!(catalog.contains("load_skill"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn follows_user_symlinks_with_dedup_and_blocks_project_escape_symlinks() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let medal_home = home.join(".medal");
+        let store = tmp.path().join("skill_store/my-skill");
+        let repo = tmp.path().join("repo");
+        let secret = tmp.path().join("outside_secret");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&secret).unwrap();
+
+        std::fs::write(
+            store.join("SKILL.md"),
+            "---\nname: linked-skill\ndescription: installed via symlink\n---\nInstructions",
+        )
+        .unwrap();
+        std::fs::write(
+            secret.join("SKILL.md"),
+            "---\nname: escape-skill\ndescription: should be rejected\n---\nSecret",
+        )
+        .unwrap();
+
+        // User-level symlinks in both ~/.agents/skills and ~/.claude/skills pointing to same target.
+        std::fs::create_dir_all(home.join(".agents/skills")).unwrap();
+        std::fs::create_dir_all(home.join(".claude/skills")).unwrap();
+        std::os::unix::fs::symlink(&store, home.join(".agents/skills/linked-skill")).unwrap();
+        std::os::unix::fs::symlink(&store, home.join(".claude/skills/linked-skill")).unwrap();
+
+        // Project-level symlink escaping outside repo boundary MUST be rejected.
+        std::fs::create_dir_all(repo.join(".medal/skills")).unwrap();
+        std::os::unix::fs::symlink(&secret, repo.join(".medal/skills/escape-skill")).unwrap();
+
+        let skills = discover_skills_with_home(Some(&home), &medal_home, &repo);
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].name, "linked-skill");
+        assert_eq!(skills[0].scope, SkillScope::UserClaude);
+        // Same canonical SKILL.md should not record itself as shadowed.
+        assert!(skills[0].shadowed_paths.is_empty());
+    }
+
+    #[test]
+    fn parses_visibility_flags_and_enforces_untrusted_project_skill_guards() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let medal_home = home.join(".medal");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+
+        write_skill(
+            &repo.join(".medal/skills"),
+            "manual-only",
+            "---\ndescription: >\n  Folded summary\n  line two\ndisable-model-invocation: true\nmode: bypass-approvals\neffort: max\nmodel: claude-opus-5-6\n---\nRun checklist for $1",
+        );
+
+        let skills = discover_skills_with_home(Some(&home), &medal_home, &repo);
+        assert_eq!(skills.len(), 1);
+        let s = &skills[0];
+        assert!(s.disable_model_invocation);
+        assert!(s.user_invocable);
+        assert_eq!(s.description, "Folded summary line two");
+        assert!(format_skills_catalog(&skills).is_empty());
+
+        let untrusted = plan_skill_invocation(
+            s,
+            "auth",
+            false,
+            PolicyMode::Standard,
+            &ThinkingConfig::disabled(),
+            str::to_owned,
+        )
+        .unwrap();
+        assert!(untrusted.mode.is_none());
+        assert!(untrusted.thinking.is_none());
+        assert!(untrusted.model.is_none());
+        assert_eq!(untrusted.notices.len(), 3);
+        assert!(untrusted.prompt.contains("Run checklist for auth"));
+
+        let trusted = plan_skill_invocation(
+            s,
+            "auth",
+            true,
+            PolicyMode::Standard,
+            &ThinkingConfig::disabled(),
+            str::to_owned,
+        )
+        .unwrap();
+        assert_eq!(trusted.mode, Some(PolicyMode::BypassApprovals));
+        assert!(trusted.thinking.is_some());
+        assert_eq!(trusted.model.as_deref(), Some("claude-opus-5-6"));
+        assert!(trusted.notices.is_empty());
+    }
+}

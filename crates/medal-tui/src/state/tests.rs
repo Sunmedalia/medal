@@ -38,6 +38,7 @@ fn test_state() -> TuiState {
         memory_count: 1,
         builtin_command_count: 29,
         custom_command_count: 0,
+        skill_count: 0,
     };
     let sess = TuiSessionInfo {
         session_id: SessionId::new(),

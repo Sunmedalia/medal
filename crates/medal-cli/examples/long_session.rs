@@ -94,6 +94,7 @@ fn frame_state(use_color: bool, git_branch: Option<&str>) -> TuiState {
         memory_count: 1,
         builtin_command_count: 30,
         custom_command_count: 0,
+        skill_count: 0,
     };
     let sess = TuiSessionInfo {
         session_id: SessionId::new(),

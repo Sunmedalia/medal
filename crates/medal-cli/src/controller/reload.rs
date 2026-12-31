@@ -164,6 +164,8 @@ impl SessionController {
             .strict_read_before_edit
             .or(g.strict_read_before_edit)
             .unwrap_or(true);
+        next_cfg.load_skills =
+            !current.security.no_skills && p.load_skills.or(g.load_skills).unwrap_or(true);
         next_cfg.resume = ResumeConfig::merge(p.resume.as_ref(), g.resume.as_ref());
         next_cfg.sandbox_prefs = SandboxPreferences::merge(
             current.read_only,
@@ -232,7 +234,8 @@ impl SessionController {
         self.apply_reloaded_disk_state(glob, next_proj, auth, issues);
         let (mem_count, _) = self.reload_memory().await;
         Ok(format!(
-            "reloaded config, auth, and {mem_count} memory file(s) (trust_project={next_trust})"
+            "reloaded config, auth, {mem_count} memory file(s), and {} skill(s) (trust_project={next_trust})",
+            self.cfg.skills.len()
         ))
     }
 

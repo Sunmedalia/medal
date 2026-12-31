@@ -8,13 +8,37 @@ use medal_store::JsonlSessionStore;
 
 use crate::auth::default_auth_path;
 use crate::catalog_cache::sync_models_dev_cache;
-use crate::cli::{ConfigAction, ModelsAction, SandboxAction, SessionsAction};
-use crate::commands::builtin::format_config_report;
+use crate::cli::{ConfigAction, ModelsAction, SandboxAction, SessionsAction, SkillsAction};
+use crate::commands::builtin::{format_config_report, format_skill_detail, format_skills_list};
 use crate::config::{self, default_global_config_path};
 use crate::error::CliError;
 use crate::resume::summarize_entry;
 use crate::sandbox_install;
 use crate::update;
+
+pub(crate) fn handle_skills_command(
+    action: SkillsAction,
+    cfg: &config::ResolvedConfig,
+) -> Result<(), CliError> {
+    match action {
+        SkillsAction::List => {
+            if !cfg.load_skills {
+                println!("Skills discovery is disabled (--no-skills or load_skills = false).");
+            } else if cfg.skills.is_empty() {
+                println!(
+                    "No skills discovered (checked ~/.{{agents,claude,medal}}/skills/*/SKILL.md and repo .{{agents,claude,medal}}/skills/*/SKILL.md)."
+                );
+            } else {
+                println!("{}", format_skills_list(&cfg.skills));
+            }
+            Ok(())
+        }
+        SkillsAction::Show { name } => {
+            println!("{}", format_skill_detail(&cfg.skills, &name)?);
+            Ok(())
+        }
+    }
+}
 
 pub(crate) async fn handle_models_command(
     action: ModelsAction,

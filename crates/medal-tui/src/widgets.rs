@@ -783,6 +783,7 @@ mod tests {
             memory_count: 0,
             builtin_command_count: 32,
             custom_command_count: 0,
+            skill_count: 0,
         };
         let session = TuiSessionInfo {
             session_id: SessionId::new(),
@@ -868,6 +869,7 @@ mod tests {
             memory_count: 0,
             builtin_command_count: 32,
             custom_command_count: 0,
+            skill_count: 0,
         };
         let session = TuiSessionInfo {
             session_id: SessionId::new(),

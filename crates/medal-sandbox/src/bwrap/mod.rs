@@ -281,14 +281,6 @@ impl BubblewrapSandbox {
             }
         }
 
-        // 额外只读根目录（如位于 `/tmp` 下的 spill_dir）同步叠加 `--ro-bind`，
-        // 使其在隔离 `/tmp` tmpfs 或可写目录之上仍清晰只读可见。
-        for ro_root in guard.extra_read_only_roots() {
-            if !config.protected_read_only_subpaths.contains(ro_root) {
-                config.protected_read_only_subpaths.push(ro_root.clone());
-            }
-        }
-
         let mut denied_reads = Vec::new();
         let extra_denied = std::mem::take(&mut config.denied_read_paths);
         let mut default_denied = if config.deny_default_secret_reads {
@@ -319,6 +311,23 @@ impl BubblewrapSandbox {
                 denied_reads.push(resolved);
             }
         }
+
+        // 额外只读根目录（如位于 `/tmp` 下的 spill_dir 或外部 skill 目录）同步叠加 `--ro-bind`，
+        // 使其在隔离 `/tmp` tmpfs 或可写目录之上仍清晰只读可见；
+        // 若某外部只读根位于敏感拒读目录内（例如 `~/.claude/skills/<name>` 位于 `~/.claude` 下），
+        // 则仅保留在 `WorkspacePathGuard` 供进程内 `read_file`/`load_skill` 使用，不向子进程挂载。
+        for ro_root in guard.extra_read_only_roots() {
+            if denied_reads
+                .iter()
+                .any(|denied| ro_root.starts_with(denied))
+            {
+                continue;
+            }
+            if !config.protected_read_only_subpaths.contains(ro_root) {
+                config.protected_read_only_subpaths.push(ro_root.clone());
+            }
+        }
+
         config.denied_read_paths = denied_reads;
         Ok(Self { guard, config })
     }

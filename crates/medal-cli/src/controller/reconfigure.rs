@@ -336,6 +336,7 @@ impl SessionController {
             .await?;
 
         let runtime = build_runtime_config(&next_cfg, spill_path, self.wired.is_interactive());
+        let next_provider = Arc::clone(&provider);
         let services = RuntimeServices {
             provider,
             compactor,
@@ -346,6 +347,7 @@ impl SessionController {
         let events = services.apply(&self.wired.handle, &runtime, kind).await?;
 
         // Actor 拒绝变更时，当前工具和前端继续使用原配置。
+        self.wired.set_provider(next_provider);
         self.wired
             .file_tracker()
             .set_require_read_before_edit(next_cfg.strict_read_before_edit);

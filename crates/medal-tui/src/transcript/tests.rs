@@ -85,6 +85,7 @@ fn narrow_banner_expanded_error_tool_and_truncated_notice_work() {
         memory_count: 1,
         builtin_command_count: 29,
         custom_command_count: 2,
+        skill_count: 0,
     };
     let rendered = render_banner(&banner, 30, &theme);
     assert_eq!(rendered.len(), 2);
@@ -454,6 +455,7 @@ fn wide_banner_renders_two_column_card() {
         memory_count: 2,
         builtin_command_count: 32,
         custom_command_count: 1,
+        skill_count: 0,
     };
     let wide = render_banner(&banner, 90, &theme);
     assert_eq!(wide.len(), 5);

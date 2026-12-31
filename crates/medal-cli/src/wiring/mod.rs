@@ -19,7 +19,7 @@ use medal_core::{
 use medal_protocol::{AgentEvent, EntryId, SessionId};
 use medal_provider::{ModelCatalog, build_shared_http_client};
 use medal_store::{JsonlSessionStore, MemorySessionStore};
-use medal_tools::{BackgroundShellManager, FileReadTracker, TodoStore};
+use medal_tools::{BackgroundShellManager, FileReadTracker, SkillStore, TodoStore};
 use tempfile::TempDir;
 use tokio::sync::mpsc;
 
@@ -32,6 +32,7 @@ pub use providers::{
     build_policy_engine, build_provider, build_provider_for_interactive,
     build_provider_with_shared_client, build_sandbox, build_sandbox_with_spill,
 };
+pub(crate) use tools::skill_records_from_skills;
 pub use tools::{
     build_coding_registry_and_compactor, build_coding_registry_and_compactor_with_options,
     build_coding_registry_and_compactor_with_shared,
@@ -71,6 +72,10 @@ pub struct WiredSession {
     file_tracker: Arc<FileReadTracker>,
     /// 会话级共享任务清单状态存储（跨热重载保持 `todo_write` / `todo_read` 一致）。
     todo_store: Arc<TodoStore>,
+    /// 会话级共享 Skill 只读元数据存储（跨 `/skills reload` 与热重载保持 `load_skill` 一致）。
+    skill_store: Arc<SkillStore>,
+    /// 当前活跃会话绑定的模型提供者句柄（供仅变更沙箱/工具/提示词的轻量重载复用）。
+    provider: Arc<dyn ModelProvider>,
     /// 可跨主 Provider 与子代理模型解析器复用的共享 HTTP 连接池。
     shared_http_client: Option<reqwest::Client>,
     /// 当前会话是否处于交互模式（用于 `/model`、`/new`、`/resume` 重装时保持一致）。
@@ -113,6 +118,20 @@ impl WiredSession {
         Arc::clone(&self.todo_store)
     }
 
+    /// 返回当前会话共享的 [`SkillStore`] 句柄。
+    pub fn skill_store(&self) -> Arc<SkillStore> {
+        Arc::clone(&self.skill_store)
+    }
+
+    /// 返回当前活跃会话绑定的 [`ModelProvider`] 句柄。
+    pub fn provider(&self) -> Arc<dyn ModelProvider> {
+        Arc::clone(&self.provider)
+    }
+
+    pub(crate) fn set_provider(&mut self, provider: Arc<dyn ModelProvider>) {
+        self.provider = provider;
+    }
+
     /// 返回当前会话缓存的共享 [`reqwest::Client`] 连接池（如有）。
     pub fn shared_http_client(&self) -> Option<reqwest::Client> {
         self.shared_http_client.clone()
@@ -137,6 +156,7 @@ impl WiredSession {
             Arc::clone(&self.bg_shells),
             Arc::clone(&self.file_tracker),
             Arc::clone(&self.todo_store),
+            Arc::clone(&self.skill_store),
             self.shared_http_client.clone(),
             opts,
         )
@@ -233,6 +253,7 @@ async fn spawn_wired_session_inner(
     opts: &SessionWiringOptions,
 ) -> Result<WiredSession, CliError> {
     let is_resume = !matches!(start, SessionStartMode::New);
+    let active_provider = Arc::clone(&provider);
     let RuntimeBundle {
         mut runtime_cfg,
         deps,
@@ -240,6 +261,7 @@ async fn spawn_wired_session_inner(
         bg_shells,
         file_tracker,
         todo_store,
+        skill_store,
         shared_http_client,
     } = build_runtime_bundle(cfg, provider, opts).await?;
     if is_resume {
@@ -323,6 +345,8 @@ async fn spawn_wired_session_inner(
         bg_shells,
         file_tracker,
         todo_store,
+        skill_store,
+        provider: active_provider,
         shared_http_client,
         interactive: opts.interactive,
     })
@@ -345,6 +369,7 @@ struct RuntimeBundle {
     bg_shells: Arc<BackgroundShellManager>,
     file_tracker: Arc<FileReadTracker>,
     todo_store: Arc<TodoStore>,
+    skill_store: Arc<SkillStore>,
     shared_http_client: Option<reqwest::Client>,
 }
 
@@ -370,6 +395,9 @@ async fn build_runtime_bundle(
         FileReadTracker::new()
     });
     let todo_store = Arc::new(TodoStore::new());
+    let skill_store = Arc::new(SkillStore::with_records(skill_records_from_skills(
+        &cfg.skills,
+    )));
     let shared_http_client =
         build_shared_http_client(&cfg.http_client_config(), cfg.base_url.as_deref()).ok();
     let (registry, compactor) = build_coding_registry_and_compactor_with_shared(
@@ -381,6 +409,7 @@ async fn build_runtime_bundle(
         Arc::clone(&bg_shells),
         Arc::clone(&file_tracker),
         Arc::clone(&todo_store),
+        Arc::clone(&skill_store),
         shared_http_client.clone(),
         opts,
     )
@@ -406,6 +435,7 @@ async fn build_runtime_bundle(
         bg_shells,
         file_tracker,
         todo_store,
+        skill_store,
         shared_http_client,
     })
 }

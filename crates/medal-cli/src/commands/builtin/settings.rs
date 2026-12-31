@@ -438,6 +438,7 @@ pub(super) fn handle_statusbar_cmd<S: CommandSink>(
 }
 
 /// 格式化脱敏后的生效配置总览（供 `/config` 与 `medal config show` 共用）。
+#[allow(clippy::too_many_lines)]
 pub fn format_config_report(cfg: &ResolvedConfig) -> String {
     let mut out = String::from("Effective medal configuration:\n");
     let _ = writeln!(
@@ -529,6 +530,12 @@ pub fn format_config_report(cfg: &ResolvedConfig) -> String {
         "  memory_files:       {} loaded (enabled={})",
         cfg.memory_files.len(),
         cfg.load_project_memory
+    );
+    let _ = writeln!(
+        out,
+        "  skills:             {} discovered (enabled={})",
+        cfg.skills.len(),
+        cfg.load_skills
     );
     let _ = write!(
         out,

@@ -186,6 +186,11 @@ pub fn render_banner(
     } else {
         format!("{} memory", info.memory_count)
     };
+    let skill_summary = match info.skill_count {
+        0 => String::new(),
+        1 => " · 1 skill".to_owned(),
+        n => format!(" · {n} skills"),
+    };
     let (sb_lbl, sb_st) = if info.sandbox_enabled {
         ("sandbox on", theme.dim)
     } else {
@@ -194,7 +199,10 @@ pub fn render_banner(
     let r3_left = vec![
         Span::raw("     "),
         Span::styled(sb_lbl, sb_st),
-        Span::styled(format!(" · {mem_summary} · {cmd_summary}"), theme.dim),
+        Span::styled(
+            format!(" · {mem_summary}{skill_summary} · {cmd_summary}"),
+            theme.dim,
+        ),
     ];
 
     // Right column: high-signal shortcut hints

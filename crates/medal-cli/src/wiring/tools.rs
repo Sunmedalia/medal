@@ -19,7 +19,8 @@ use medal_provider::{ModelCatalog, build_shared_http_client};
 use medal_store::MemorySessionStore;
 use medal_tools::{
     BackgroundShellManager, CodingToolpack, EditFileTool, FileReadTracker, GlobTool, GrepTool,
-    ListDirTool, MultiEditTool, ReadFileTool, ShellExecTool, TodoStore, WriteFileTool,
+    ListDirTool, LoadSkillTool, MultiEditTool, ReadFileTool, ShellExecTool, SkillRecord,
+    SkillStore, TodoStore, WriteFileTool,
 };
 use serde_json::Value;
 
@@ -96,6 +97,22 @@ impl SubagentModelResolver for CatalogSubagentModelResolver {
     }
 }
 
+/// 将 `medal_app::skills::Skill` 列表转换为供 `medal-tools` 使用的 [`SkillRecord`] 列表。
+pub(crate) fn skill_records_from_skills(skills: &[crate::skills::Skill]) -> Vec<SkillRecord> {
+    skills
+        .iter()
+        .map(|s| SkillRecord {
+            name: s.name.clone(),
+            scope_label: s.scope.label().to_owned(),
+            description: s.description.clone(),
+            dir: s.dir.clone(),
+            skill_md_path: s.path.clone(),
+            bundled_files: s.bundled_files.clone(),
+            disable_model_invocation: s.disable_model_invocation,
+        })
+        .collect()
+}
+
 /// 为指定模型配置构造对应的 `CodingToolpack` 工具注册表与 `CompactionStrategy`（供启动与热切换共用）。
 pub async fn build_coding_registry_and_compactor(
     cfg: &ResolvedConfig,
@@ -145,6 +162,9 @@ pub async fn build_coding_registry_and_compactor_with_options(
     } else {
         FileReadTracker::new()
     });
+    let skill_store = Arc::new(SkillStore::with_records(skill_records_from_skills(
+        &cfg.skills,
+    )));
     build_coding_registry_and_compactor_with_shared(
         cfg,
         provider,
@@ -154,6 +174,7 @@ pub async fn build_coding_registry_and_compactor_with_options(
         bg_shells,
         file_tracker,
         Arc::new(TodoStore::new()),
+        skill_store,
         shared_http_client,
         opts,
     )
@@ -287,6 +308,7 @@ where
 
 pub(super) fn build_subagent_base_registry(
     pool: Arc<SubagentFileTrackerPool>,
+    skill_store: Option<Arc<SkillStore>>,
 ) -> Result<ToolRegistry, CoreError> {
     let mut reg = ToolRegistry::new();
     reg.register_typed(ScopedSubagentFileTool::new(
@@ -309,6 +331,11 @@ pub(super) fn build_subagent_base_registry(
     reg.register_typed(GlobTool)?;
     reg.register_typed(GrepTool)?;
     reg.register_typed(ShellExecTool)?;
+    if let Some(store) = skill_store
+        && store.has_model_skills()
+    {
+        reg.register_typed(LoadSkillTool::new(store))?;
+    }
     Ok(reg)
 }
 
@@ -375,6 +402,7 @@ pub async fn build_coding_registry_and_compactor_with_shared(
     bg_shells: Arc<BackgroundShellManager>,
     file_tracker: Arc<FileReadTracker>,
     todo_store: Arc<TodoStore>,
+    skill_store: Arc<SkillStore>,
     shared_http_client: Option<reqwest::Client>,
     opts: &SessionWiringOptions,
 ) -> Result<(Arc<ToolRegistry>, Arc<dyn CompactionStrategy>), CliError> {
@@ -384,10 +412,13 @@ pub async fn build_coding_registry_and_compactor_with_shared(
         Arc::clone(&estimator),
     ));
 
-    // 子代理仅使用基础 8 工具、独立内存存储与按子会话隔离的 FileReadTracker，
+    // 子代理仅使用基础 8 工具（及存在模型可见 Skill 时的只读 `load_skill`）、独立内存存储与按子会话隔离的 FileReadTracker，
     // 杜绝历史污染、套娃派生、后台进程泄漏、交互挂起与跨子代理文件快照污染。
     let subagent_tracker_pool = Arc::new(SubagentFileTrackerPool::new(cfg.strict_read_before_edit));
-    let base_registry = build_subagent_base_registry(Arc::clone(&subagent_tracker_pool))?;
+    let base_registry = build_subagent_base_registry(
+        Arc::clone(&subagent_tracker_pool),
+        cfg.load_skills.then(|| Arc::clone(&skill_store)),
+    )?;
     let subagent_store: Arc<dyn SessionStore> = Arc::new(MemorySessionStore::new());
     let rt_cfg = build_runtime_config(cfg, spill_dir, opts.interactive);
 
@@ -440,13 +471,16 @@ pub async fn build_coding_registry_and_compactor_with_shared(
     .with_runtime_guardrails(&rt_cfg)
     .with_concurrency_limit(DEFAULT_SUBAGENT_MAX_CONCURRENCY);
 
-    let parent_pack = CodingToolpack::new()
+    let mut parent_pack = CodingToolpack::new()
         .with_shared_tracker(file_tracker)
         .with_todo_store(todo_store)
         .with_subagent_spawner(spawner)
         .with_todo_write(true)
         .with_ask_user(opts.interactive)
         .with_background_shell(bg_shells);
+    if cfg.load_skills {
+        parent_pack = parent_pack.with_skill_store(skill_store);
+    }
 
     let mut parent_registry = ToolRegistry::new();
     parent_registry.register_provider(&parent_pack).await?;

@@ -14,6 +14,7 @@ use medal_tools::{BackgroundShellManager, FileReadTracker};
 use crate::config::ResolvedConfig;
 use crate::error::CliError;
 use crate::render::CommandSink;
+use crate::skills::Skill;
 
 pub use custom::{
     CommandFrontmatter, CustomCommand, CustomCommandScope, discover_custom_commands,
@@ -35,6 +36,8 @@ pub enum CommandCategory {
     Diagnostics,
     /// 用户或工作区 `.medal/commands/` 发现的自定义 Markdown 命令。
     Custom,
+    /// 跨生态发现的可交互 Agent Skills（`/<skill-name>` 与 `/skill:<name>`）。
+    Skill,
 }
 
 impl CommandCategory {
@@ -47,6 +50,7 @@ impl CommandCategory {
             Self::Workflow => "Coding Workflows",
             Self::Diagnostics => "Diagnostics & General",
             Self::Custom => "Custom Commands",
+            Self::Skill => "Skills",
         }
     }
 }
@@ -72,6 +76,8 @@ pub enum ArgCompleterKind {
     PermissionsAction,
     /// 补全记忆管理子动作（`list` / `reload`）。
     MemoryAction,
+    /// 补全 Skill 管理子动作（`list` / `show` / `reload`）。
+    SkillAction,
     /// 补全代码审查参数（`--uncommitted` / `--base` / `--commit`）。
     ReviewFlag,
     /// 补全文件/目录相对路径（用于 `/diff` / `/export`）。
@@ -146,8 +152,10 @@ pub enum CommandAction {
         /// 可选同步切换的模型。
         model_override: Option<String>,
     },
-    /// 重新扫描项目记忆文件与自定义 Markdown 命令。
+    /// 重新扫描项目记忆文件、Skills 与自定义 Markdown 命令。
     ReloadMemory,
+    /// 重新扫描跨生态 Agent Skills（并同步刷新沙箱白名单、工具注册表与系统提示词）。
+    ReloadSkills,
     /// 打开凭据/网关交互配置面板（`/login`）。
     OpenAuth {
         /// 可选预先聚焦的提供商标识。
@@ -222,6 +230,7 @@ impl<S: CommandSink> std::fmt::Debug for CommandExecContext<'_, S> {
 enum RegisteredTarget {
     Builtin,
     Custom(CustomCommand),
+    Skill(Skill),
 }
 
 #[derive(Debug, Clone)]
@@ -230,21 +239,28 @@ struct RegisteredEntry {
     target: RegisteredTarget,
 }
 
-/// 统一管理所有内建斜杠命令与自定义 Markdown 命令的确定性注册表。
+/// 统一管理所有内建斜杠命令、自定义 Markdown 命令与可交互 Agent Skills 的确定性注册表。
 #[derive(Debug, Clone)]
 pub struct SlashCommandRegistry {
     primary: BTreeMap<String, RegisteredEntry>,
     aliases: BTreeMap<String, String>,
     custom_count: usize,
+    skill_count: usize,
 }
 
 impl SlashCommandRegistry {
     /// 注册全部内建命令并叠加已发现的用户/项目自定义命令。
     pub fn build(custom_commands: Vec<CustomCommand>) -> Self {
+        Self::build_with_skills(custom_commands, Vec::new())
+    }
+
+    /// 注册全部内建命令、自定义命令以及可交互调用的 Agent Skills。
+    pub fn build_with_skills(custom_commands: Vec<CustomCommand>, skills: Vec<Skill>) -> Self {
         let mut reg = Self {
             primary: BTreeMap::new(),
             aliases: BTreeMap::new(),
             custom_count: 0,
+            skill_count: 0,
         };
 
         for meta in builtin::builtin_command_metas() {
@@ -253,6 +269,12 @@ impl SlashCommandRegistry {
 
         for cmd in custom_commands {
             reg.register_custom(cmd);
+        }
+
+        for skill in skills {
+            if skill.user_invocable {
+                reg.register_skill(skill);
+            }
         }
 
         reg
@@ -312,12 +334,49 @@ impl SlashCommandRegistry {
                         cmd.scope == CustomCommandScope::Project
                             && prev.scope == CustomCommandScope::User
                     }
-                    RegisteredTarget::Builtin => false,
+                    RegisteredTarget::Builtin | RegisteredTarget::Skill(_) => false,
                 },
             };
             if can_bind_bare {
                 self.insert_primary(meta_for(cmd.name.clone()), RegisteredTarget::Custom(cmd));
             }
+        }
+    }
+
+    fn register_skill(&mut self, skill: Skill) {
+        self.skill_count = self.skill_count.saturating_add(1);
+        let scoped_name = format!("skill:{}", skill.name);
+        let meta_for = |name: String| CommandMeta {
+            name,
+            aliases: Vec::new(),
+            category: CommandCategory::Skill,
+            arg_hint: skill.argument_hint.clone(),
+            summary: format!("[{}] {}", skill.scope.label(), skill.description),
+            usage: format!(
+                "Agent Skill ({})\nSource: {}\nUsage: /{} [args] (or /skill:{} [args])\n\n{}",
+                skill.scope.label(),
+                skill.path.display(),
+                skill.name,
+                skill.name,
+                skill.description
+            ),
+            completer: ArgCompleterKind::None,
+        };
+
+        // 总是提供显式命名空间入口 `/skill:<name>`，防止与内建或自定义命令同名时无法访问。
+        self.insert_primary(
+            meta_for(scoped_name),
+            RegisteredTarget::Skill(skill.clone()),
+        );
+
+        let is_collision = self.primary.contains_key(&skill.name)
+            || self.aliases.contains_key(&skill.name)
+            || skill.name.starts_with("user:")
+            || skill.name.starts_with("project:")
+            || skill.name.starts_with("skill:");
+
+        if !is_collision {
+            self.insert_primary(meta_for(skill.name.clone()), RegisteredTarget::Skill(skill));
         }
     }
 
@@ -332,6 +391,11 @@ impl SlashCommandRegistry {
     /// 返回已注册的自定义 Markdown 命令总数。
     pub const fn custom_command_count(&self) -> usize {
         self.custom_count
+    }
+
+    /// 返回已注册的可交互 Skill 命令总数。
+    pub const fn skill_command_count(&self) -> usize {
+        self.skill_count
     }
 
     /// 按命令名或别名解析出规范主命令元信息。
@@ -383,6 +447,7 @@ impl SlashCommandRegistry {
                 builtin::execute_builtin(&entry.meta.name, args, ctx).await
             }
             RegisteredTarget::Custom(custom_cmd) => execute_custom_command(custom_cmd, args, ctx),
+            RegisteredTarget::Skill(skill) => execute_skill_command(skill, args, ctx),
         }
     }
 }
@@ -393,6 +458,31 @@ fn execute_custom_command<S: CommandSink>(
     ctx: &mut CommandExecContext<'_, S>,
 ) -> Result<CommandAction, CliError> {
     resolve_custom_command_action(cmd, args, ctx.cfg, *ctx.policy_mode, ctx.renderer)
+}
+
+fn execute_skill_command<S: CommandSink>(
+    skill: &Skill,
+    args: &str,
+    ctx: &mut CommandExecContext<'_, S>,
+) -> Result<CommandAction, CliError> {
+    let plan = crate::skills::plan_skill_invocation(
+        skill,
+        args,
+        ctx.cfg.trust_project_config,
+        *ctx.policy_mode,
+        &ctx.cfg.thinking,
+        |text| crate::input::expand_at_mentions(text, &ctx.cfg.workspace_root).final_prompt,
+    )?;
+    for notice in plan.notices {
+        ctx.renderer.write_notice(&notice)?;
+    }
+    Ok(CommandAction::SubmitPrompt {
+        prompt: plan.prompt,
+        label: Some(format!("skill:{}", skill.name)),
+        temporary_mode: plan.mode,
+        temporary_thinking: plan.thinking,
+        temporary_model: plan.model,
+    })
 }
 
 fn resolve_custom_command_action<S: CommandSink>(
@@ -614,14 +704,95 @@ mod tests {
             &mut user_sink,
         )
         .unwrap();
-        match user_action {
+        assert_eq!(
+            user_action,
             CommandAction::SubmitPrompt {
-                temporary_thinking, ..
-            } => assert_eq!(
-                temporary_thinking,
-                Some(ThinkingConfig::adaptive(medal_core::ReasoningEffort::High))
-            ),
-            other => panic!("unexpected action: {other:?}"),
-        }
+                prompt: "Audit repository".to_owned(),
+                label: Some("/deep-audit".to_owned()),
+                temporary_mode: None,
+                temporary_thinking: Some(ThinkingConfig::adaptive(
+                    medal_core::ReasoningEffort::High
+                )),
+                temporary_model: None,
+            }
+        );
+    }
+
+    #[test]
+    fn registry_registers_skills_below_builtins_and_custom_commands() {
+        let customs = vec![CustomCommand {
+            name: "audit".to_owned(),
+            scope: CustomCommandScope::Project,
+            path: PathBuf::from("/tmp/p/audit.md"),
+            description: "custom audit".to_owned(),
+            arg_hint: None,
+            model: None,
+            effort: None,
+            mode: None,
+            body: "custom audit".to_owned(),
+        }];
+
+        let make_skill = |name: &str, user_invocable: bool| Skill {
+            name: name.to_owned(),
+            scope: crate::skills::SkillScope::UserMedal,
+            dir: PathBuf::from(format!("/tmp/skills/{name}")),
+            path: PathBuf::from(format!("/tmp/skills/{name}/SKILL.md")),
+            description: format!("skill {name}"),
+            argument_hint: Some("[args]".to_owned()),
+            disable_model_invocation: false,
+            user_invocable,
+            license: None,
+            compatibility: None,
+            model: None,
+            effort: None,
+            mode: None,
+            bytes: 32,
+            estimated_tokens: 10,
+            truncated: false,
+            bundled_files: Vec::new(),
+            shadowed_paths: Vec::new(),
+        };
+
+        let skills = vec![
+            make_skill("review", true),     // collides with builtin /review
+            make_skill("audit", true),      // collides with custom /audit
+            make_skill("pdf-helper", true), // bare + /skill:pdf-helper
+            make_skill("hidden", false),    // user_invocable = false
+        ];
+
+        let reg = SlashCommandRegistry::build_with_skills(customs, skills);
+        assert_eq!(reg.skill_command_count(), 3);
+
+        // Builtin and custom commands keep bare names; colliding skills stay reachable via /skill:<name>.
+        assert_eq!(
+            reg.lookup("review").unwrap().category,
+            CommandCategory::Workflow
+        );
+        assert_eq!(
+            reg.lookup("skill:review").unwrap().category,
+            CommandCategory::Skill
+        );
+        assert_eq!(
+            reg.lookup("audit").unwrap().category,
+            CommandCategory::Custom
+        );
+        assert_eq!(
+            reg.lookup("skill:audit").unwrap().category,
+            CommandCategory::Skill
+        );
+
+        // Non-colliding skill gets both bare and namespaced forms.
+        assert_eq!(
+            reg.lookup("pdf-helper").unwrap().category,
+            CommandCategory::Skill
+        );
+        assert_eq!(
+            reg.lookup("skill:pdf-helper").unwrap().category,
+            CommandCategory::Skill
+        );
+
+        // user_invocable = false is excluded from slash registry.
+        assert!(reg.lookup("hidden").is_none());
+        assert!(reg.lookup("skill:hidden").is_none());
     }
 }

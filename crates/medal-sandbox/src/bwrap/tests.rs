@@ -854,6 +854,40 @@ async fn bubblewrap_exec_returns_unsupported_off_linux() {
     assert!(matches!(res, Err(SandboxError::Unsupported { .. })));
 }
 
+#[test]
+fn extra_read_only_paths_inside_denied_dirs_stay_in_guard_only() {
+    let tmp = tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    let fake_claude = tmp.path().join("fake_home/.claude");
+    let skill_dir = fake_claude.join("skills/my-skill");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    let skill_md = skill_dir.join("SKILL.md");
+    std::fs::write(&skill_md, "skill body").unwrap();
+
+    let sb = BubblewrapSandbox::new(
+        &ws,
+        BubblewrapConfig {
+            extra_read_only_paths: vec![skill_dir.clone()],
+            denied_read_paths: vec![fake_claude.clone()],
+            deny_default_secret_reads: false,
+            ..BubblewrapConfig::default()
+        },
+    )
+    .unwrap();
+
+    let canon_skill = std::fs::canonicalize(&skill_dir).unwrap();
+    // 进程内 WorkspacePathGuard 仍放行对具体 skill 目录的只读打开。
+    assert!(sb.open_file_read(&skill_md).is_ok());
+    // 但 bwrap 子进程挂载清单不得对落入 denied_read_paths 内的子路径叠加 `--ro-bind`。
+    assert!(
+        !sb.config()
+            .protected_read_only_subpaths
+            .contains(&canon_skill),
+        "skill dir inside denied_read_paths should not be added to bwrap protected_read_only_subpaths"
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires bwrap and unprivileged user namespaces"]
