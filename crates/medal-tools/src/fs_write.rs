@@ -9,10 +9,9 @@ use medal_core::{PathAccess, ToolContext, ToolError, ToolOutput, TypedTool};
 use medal_protocol::{CapabilityKind, ConcurrencySafety};
 use schemars::JsonSchema;
 use serde::Deserialize;
-use similar::TextDiff;
 
 use crate::file_tracker::FileReadTracker;
-use crate::util::{MAX_EDIT_FILE_BYTES, is_likely_binary, map_sandbox_err};
+use crate::util::{MAX_EDIT_FILE_BYTES, is_likely_binary, map_sandbox_err, with_unified_diff};
 
 const MAX_DIFF_PREVIEW_BYTES: u64 = 1024 * 1024;
 
@@ -101,13 +100,14 @@ impl TypedTool for WriteFileTool {
 
         let byte_len = args.content.len();
         let line_count = args.content.lines().count();
-        let payload = args.content.as_bytes().to_vec();
+        let content = args.content;
         let sandbox = Arc::clone(&ctx.sandbox);
         let write_path = args.path.clone();
 
-        let written_path = tokio::task::spawn_blocking(move || {
+        let (written_path, content) = tokio::task::spawn_blocking(move || {
             sandbox
-                .write_file_atomic(Path::new(&write_path), &payload)
+                .write_file_atomic(Path::new(&write_path), content.as_bytes())
+                .map(|path| (path, content))
                 .map_err(|err| map_sandbox_err(&err))
         })
         .await
@@ -118,12 +118,12 @@ impl TypedTool for WriteFileTool {
         if let Some(tracker) = &self.tracker
             && let Ok(new_meta) = tokio::fs::metadata(&written_path).await
         {
-            tracker.record_with_content(&written_path, &new_meta, args.content.as_bytes());
+            tracker.record_with_content(&written_path, &new_meta, content.as_bytes());
         }
 
         Ok(ToolOutput::text(format_write_result(
             &args.path,
-            &args.content,
+            &content,
             byte_len,
             line_count,
             previous_text.as_deref(),
@@ -210,14 +210,9 @@ fn format_write_result(
                 "wrote {byte_len} bytes ({line_count} lines) to '{display_path}' (content unchanged)"
             );
         }
-        let diff = TextDiff::from_lines(old_text, content)
-            .unified_diff()
-            .context_radius(3)
-            .header(display_path, display_path)
-            .to_string();
-        return format!(
-            "overwrote '{display_path}' ({byte_len} bytes, {line_count} lines):\n{diff}"
-        );
+        let summary =
+            format!("overwrote '{display_path}' ({byte_len} bytes, {line_count} lines):\n");
+        return with_unified_diff(summary, display_path, old_text, content);
     }
     format!("wrote {byte_len} bytes ({line_count} lines) to '{display_path}'")
 }

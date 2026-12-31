@@ -9,10 +9,11 @@ use medal_core::{PathAccess, ToolContext, ToolError, ToolOutput, TypedTool};
 use medal_protocol::{CapabilityKind, ConcurrencySafety};
 use schemars::JsonSchema;
 use serde::Deserialize;
-use similar::TextDiff;
 
 use crate::file_tracker::FileReadTracker;
-use crate::util::{MAX_EDIT_FILE_BYTES, map_sandbox_err, read_regular_file_bounded};
+use crate::util::{
+    MAX_EDIT_FILE_BYTES, map_sandbox_err, read_regular_file_bounded, with_unified_diff,
+};
 
 /// Strongly-typed arguments for `edit_file`.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -149,17 +150,17 @@ impl TypedTool for EditFileTool {
             tracker.record_with_content(&written_path, &new_meta, applied.updated.as_bytes());
         }
 
-        let diff = TextDiff::from_lines(&original, &applied.updated)
-            .unified_diff()
-            .context_radius(3)
-            .header(&args.path, &args.path)
-            .to_string();
-
-        Ok(ToolOutput::text(format!(
-            "applied {} edit(s) to '{}'{}:\n{diff}",
+        let summary = format!(
+            "applied {} edit(s) to '{}'{}:\n",
             applied.replacements,
             args.path,
             applied.tier.note()
+        );
+        Ok(ToolOutput::text(with_unified_diff(
+            summary,
+            &args.path,
+            &original,
+            &applied.updated,
         )))
     }
 }

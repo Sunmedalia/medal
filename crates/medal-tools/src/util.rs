@@ -1,6 +1,7 @@
 //! 跨工具共享的路径解析、二进制嗅探、预编译 Glob 匹配、行截断与错误映射辅助模块。
 
 use std::borrow::Cow;
+use std::fmt::Write as _;
 use std::io::Read as _;
 use std::path::Path;
 
@@ -9,6 +10,18 @@ use medal_core::{SandboxError, ToolError};
 
 /// `edit_file` / `multi_edit` / `write_file` 读取单文件的最大字节上限（16 MiB），防止巨型文件 OOM。
 pub(crate) const MAX_EDIT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// 直接追加到工具摘要，避免先构造独立的完整 diff 再复制一遍。
+pub(crate) fn with_unified_diff(mut summary: String, path: &str, old: &str, new: &str) -> String {
+    let diff = similar::TextDiff::from_lines(old, new);
+    // 写入 String 不会产生 I/O 错误。
+    let _ = write!(
+        summary,
+        "{}",
+        diff.unified_diff().context_radius(3).header(path, path)
+    );
+    summary
+}
 
 /// 将 [`SandboxError`] 精准映射为工具层语义（越界 -> `SandboxViolation`，取消 -> `Cancelled`）。
 pub(crate) fn map_sandbox_err(err: &SandboxError) -> ToolError {

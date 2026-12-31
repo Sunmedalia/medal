@@ -8,11 +8,12 @@ use medal_core::{PathAccess, ToolContext, ToolError, ToolOutput, TypedTool};
 use medal_protocol::{CapabilityKind, ConcurrencySafety};
 use schemars::JsonSchema;
 use serde::Deserialize;
-use similar::TextDiff;
 
 use crate::file_tracker::FileReadTracker;
 use crate::fs_edit::{MatchTier, edit_into};
-use crate::util::{MAX_EDIT_FILE_BYTES, map_sandbox_err, read_regular_file_bounded};
+use crate::util::{
+    MAX_EDIT_FILE_BYTES, map_sandbox_err, read_regular_file_bounded, with_unified_diff,
+};
 
 /// A single replacement step inside [`MultiEditArgs`].
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -159,21 +160,18 @@ impl TypedTool for MultiEditTool {
             tracker.record_with_content(&written_path, &new_meta, working.as_bytes());
         }
 
-        let diff = TextDiff::from_lines(&original, &working)
-            .unified_diff()
-            .context_radius(3)
-            .header(&args.path, &args.path)
-            .to_string();
-
         let fallback_note = if used_fallback {
             " (with line-ending/trailing-whitespace normalization)"
         } else {
             ""
         };
-        Ok(ToolOutput::text(format!(
-            "applied {} edit step(s) ({total_replacements} replacement(s)) to '{}'{fallback_note}:\n{diff}",
+        let summary = format!(
+            "applied {} edit step(s) ({total_replacements} replacement(s)) to '{}'{fallback_note}:\n",
             args.edits.len(),
             args.path
+        );
+        Ok(ToolOutput::text(with_unified_diff(
+            summary, &args.path, &original, &working,
         )))
     }
 }
