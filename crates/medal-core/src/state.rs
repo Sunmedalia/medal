@@ -109,8 +109,13 @@ impl SessionState {
         state.entries.reserve_exact(count);
         state.positions.reserve(count);
         state.active.reserve_exact(count);
+        // 中间状态不可见。含分叉的日志只在最后沿 HEAD 回溯一次，避免反复重建相同前缀。
+        let mut needs_rebuild = false;
         for entry in entries {
-            state.apply(entry)?;
+            needs_rebuild |= state.append_entry(entry)?;
+        }
+        if needs_rebuild {
+            state.recompute_active_branch_metadata();
         }
         Ok(state)
     }
@@ -217,6 +222,14 @@ impl SessionState {
     /// - 拒绝指向未知 `parent_id` 的孤儿节点；
     /// - 成功后将 `head` 推进至新节点并同步更新元数据与累计 Token。
     pub fn apply(&mut self, entry: SessionEntry) -> Result<(), StateError> {
+        if self.append_entry(entry)? {
+            self.recompute_active_branch_metadata();
+        }
+        Ok(())
+    }
+
+    // 显式切换和旧版日志的父节点跳转均需重建活跃路径。调用者在对外暴露状态前完成重建。
+    fn append_entry(&mut self, entry: SessionEntry) -> Result<bool, StateError> {
         if self.positions.contains_key(&entry.id) {
             return Err(StateError::DuplicateEntry(entry.id));
         }
@@ -252,19 +265,12 @@ impl SessionState {
         let index = self.entries.len();
         self.positions.insert(id, index);
         self.entries.push(entry);
-        if let Some(target_id) = branch_switch_target {
-            self.head = Some(target_id);
-            self.recompute_active_branch_metadata();
-        } else {
-            self.head = Some(id);
-            if jumped_branch {
-                // 兼容旧版无 BranchSwitched 节点的分叉日志：头指针跳转分支时同步重算活跃分支元数据
-                self.recompute_active_branch_metadata();
-            } else {
-                self.active.push(index);
-            }
+        self.head = Some(branch_switch_target.unwrap_or(id));
+        let rebuild = branch_switch_target.is_some() || jumped_branch;
+        if !rebuild {
+            self.active.push(index);
         }
-        Ok(())
+        Ok(rebuild)
     }
 
     fn apply_metadata(&mut self, payload: &EntryPayload) {
@@ -469,6 +475,47 @@ mod tests {
 
     fn mk_entry(parent: Option<EntryId>, ts: i64, payload: EntryPayload) -> SessionEntry {
         SessionEntry::new(parent, ts, payload)
+    }
+
+    #[test]
+    fn batch_replay_matches_online_state_across_repeated_switches() {
+        let sid = SessionId::new();
+        let mut online = SessionState::new(sid);
+        let mut entries: Vec<SessionEntry> = Vec::new();
+        for i in 0..128 {
+            let previous = online.head();
+            let payload = match i % 4 {
+                0 => EntryPayload::SessionRenamed {
+                    title: format!("branch {i}"),
+                },
+                1 => EntryPayload::AssistantMessage {
+                    turn_id: TurnId::new(),
+                    content: vec![],
+                    usage: TokenUsage {
+                        input_tokens: 1,
+                        ..TokenUsage::default()
+                    },
+                    stop_reason: StopReason::EndTurn,
+                },
+                2 => EntryPayload::BranchSwitched {
+                    target_entry_id: entries[i / 2].id,
+                },
+                _ => EntryPayload::UserMessage {
+                    content: vec![ContentBlock::text("test")],
+                },
+            };
+            let entry = mk_entry(previous, 100, payload);
+            online.apply(entry.clone()).unwrap();
+            entries.push(entry);
+            let restored = SessionState::from_entries(sid, entries.clone()).unwrap();
+            assert_eq!(restored.head(), online.head());
+            assert_eq!(restored.title(), online.title());
+            assert_eq!(
+                restored.active_branch().unwrap(),
+                online.active_branch().unwrap()
+            );
+            assert_eq!(restored.cumulative_usage(), online.cumulative_usage());
+        }
     }
 
     #[test]
