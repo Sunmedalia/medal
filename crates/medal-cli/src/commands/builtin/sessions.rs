@@ -3,10 +3,8 @@ use crate::commands::CommandExecContext;
 use crate::error::CliError;
 use crate::render::CommandSink;
 use crate::wiring::resolve_entry_id_prefix;
-use crate::wiring::resolve_session_id_prefix;
 use medal_app::sessions::{Sessions, history as session_history};
 use medal_core::SessionState;
-use medal_core::SessionStore;
 use medal_protocol::AgentEvent;
 use medal_protocol::EntryId;
 use medal_store::JsonlSessionStore;
@@ -22,14 +20,14 @@ pub(super) async fn handle_resume_cmd<S: CommandSink>(
         return Ok(CommandAction::Continue);
     }
     let store = JsonlSessionStore::new(&ctx.cfg.session_dir);
-    let metas = store.list_sessions().await?;
     let Some(query) = arg else {
+        let (_, metas) = store.recent_sessions(8, |_| true).await?;
         if metas.is_empty() {
             ctx.renderer.write_notice("no saved sessions found")?;
         } else {
             ctx.renderer
                 .write_notice("usage: /resume <session_id|prefix|last> (recent sessions below):")?;
-            for m in metas.iter().take(8) {
+            for m in &metas {
                 let title = m.title.as_deref().unwrap_or("(untitled)");
                 ctx.renderer
                     .write_plain(&format!("  {} | {} | {}", m.id, m.model, title))?;
@@ -40,10 +38,18 @@ pub(super) async fn handle_resume_cmd<S: CommandSink>(
 
     let target = if query.eq_ignore_ascii_case("last") {
         let ws_str = ctx.cfg.workspace_root.display().to_string();
-        session_history::find_last_session_id(&metas, &ws_str, false, Some(ctx.session_id))
+        let (_, recent) = store
+            .recent_sessions(
+                1,
+                session_history::resume_filter(&ws_str, false, Some(ctx.session_id)),
+            )
+            .await?;
+        recent
+            .first()
+            .map(|m| m.id)
             .ok_or_else(|| CliError::Config("no saved sessions found to resume".to_owned()))?
     } else {
-        resolve_session_id_prefix(&metas, query)?
+        session_history::resolve_session_id(&store, query).await?
     };
 
     Ok(CommandAction::SwitchSession {
@@ -57,7 +63,6 @@ pub(super) async fn handle_sessions_cmd<S: CommandSink>(
     ctx: &mut CommandExecContext<'_, S>,
 ) -> Result<(), CliError> {
     let store = JsonlSessionStore::new(&ctx.cfg.session_dir);
-    let metas = store.list_sessions().await?;
 
     if let Some(raw) = arg {
         let mut parts = raw.splitn(2, char::is_whitespace);
@@ -106,11 +111,6 @@ pub(super) async fn handle_sessions_cmd<S: CommandSink>(
         }
     }
 
-    if metas.is_empty() {
-        ctx.renderer.write_notice("no saved sessions found")?;
-        return Ok(());
-    }
-
     let (show_all, limit) = match arg {
         Some(a) if a.eq_ignore_ascii_case("all") => (true, 25),
         Some(a) => (true, a.parse::<usize>().unwrap_or(10).clamp(1, 100)),
@@ -118,7 +118,13 @@ pub(super) async fn handle_sessions_cmd<S: CommandSink>(
     };
 
     let ws_str = ctx.cfg.workspace_root.display().to_string();
-    let filtered = session_history::filter_sessions(&metas, &ws_str, show_all, limit);
+    let (total, filtered) = store
+        .recent_sessions(limit, session_history::list_filter(&ws_str, show_all))
+        .await?;
+    if total == 0 {
+        ctx.renderer.write_notice("no saved sessions found")?;
+        return Ok(());
+    }
 
     if filtered.is_empty() {
         ctx.renderer

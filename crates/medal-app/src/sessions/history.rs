@@ -48,21 +48,27 @@ pub fn resolve_session_id_prefix(
     if let Ok(exact) = trimmed.parse::<SessionId>() {
         return Ok(exact);
     }
-    let needle = trimmed.to_ascii_lowercase();
-    let matches: Vec<SessionId> = metas
-        .iter()
-        .filter(|m| m.id.to_string().to_ascii_lowercase().starts_with(&needle))
-        .map(|m| m.id)
-        .collect();
+    unique_session_id(
+        trimmed,
+        metas
+            .iter()
+            .map(|m| m.id)
+            .filter(|id| id.matches_prefix(trimmed)),
+    )
+}
 
-    match matches.as_slice() {
-        [only] => Ok(*only),
-        [] => Err(AppError::Parse(format!(
+fn unique_session_id(
+    trimmed: &str,
+    mut matches: impl Iterator<Item = SessionId>,
+) -> Result<SessionId, AppError> {
+    match (matches.next(), matches.count()) {
+        (Some(only), 0) => Ok(only),
+        (None, _) => Err(AppError::Parse(format!(
             "no session found matching '{trimmed}'"
         ))),
-        many => Err(AppError::Parse(format!(
+        (Some(_), more) => Err(AppError::Parse(format!(
             "ambiguous session prefix '{trimmed}' matched {} sessions",
-            many.len()
+            more + 1
         ))),
     }
 }
@@ -79,8 +85,8 @@ pub async fn resolve_session_id(
     if let Ok(exact) = trimmed.parse::<SessionId>() {
         return Ok(exact);
     }
-    let metas = store.list_sessions().await?;
-    resolve_session_id_prefix(&metas, trimmed)
+    let ids = store.session_ids_by_prefix(trimmed).await?;
+    unique_session_id(trimmed, ids.into_iter())
 }
 
 /// 按完整 UUID 或唯一字符串前缀解析当前活跃分支中的历史节点 [`EntryId`]。
@@ -92,22 +98,40 @@ pub fn resolve_entry_id_prefix(branch: &[&SessionEntry], query: &str) -> Result<
     if let Ok(exact) = trimmed.parse::<EntryId>() {
         return Ok(exact);
     }
-    let needle = trimmed.to_ascii_lowercase();
-    let matches: Vec<EntryId> = branch
+    let mut matches = branch
         .iter()
-        .filter(|e| e.id.to_string().to_ascii_lowercase().starts_with(&needle))
         .map(|e| e.id)
-        .collect();
-
-    match matches.as_slice() {
-        [only] => Ok(*only),
-        [] => Err(AppError::Parse(format!(
+        .filter(|id| id.matches_prefix(trimmed));
+    match (matches.next(), matches.count()) {
+        (Some(only), 0) => Ok(only),
+        (None, _) => Err(AppError::Parse(format!(
             "no entry found matching '{trimmed}' in active branch"
         ))),
-        many => Err(AppError::Parse(format!(
+        (Some(_), more) => Err(AppError::Parse(format!(
             "ambiguous entry prefix '{trimmed}' matched {} entries",
-            many.len()
+            more + 1
         ))),
+    }
+}
+
+/// 列表保留未绑定工作区的历史会话。
+pub fn list_filter(workspace_root: &str, include_all: bool) -> impl Fn(&SessionMeta) -> bool + '_ {
+    move |m| {
+        include_all
+            || m.workspace_root.is_none()
+            || m.workspace_root.as_deref() == Some(workspace_root)
+    }
+}
+
+/// 自动恢复仅匹配指定工作区，可排除当前会话。
+pub fn resume_filter(
+    workspace_root: &str,
+    include_all: bool,
+    exclude_id: Option<SessionId>,
+) -> impl Fn(&SessionMeta) -> bool + '_ {
+    move |m| {
+        exclude_id != Some(m.id)
+            && (include_all || m.workspace_root.as_deref() == Some(workspace_root))
     }
 }
 
@@ -118,15 +142,8 @@ pub fn filter_sessions<'a>(
     include_all: bool,
     limit: usize,
 ) -> Vec<&'a SessionMeta> {
-    metas
-        .iter()
-        .filter(|m| {
-            include_all
-                || m.workspace_root.is_none()
-                || m.workspace_root.as_deref() == Some(workspace_root)
-        })
-        .take(limit)
-        .collect()
+    let matches = list_filter(workspace_root, include_all);
+    metas.iter().filter(|m| matches(m)).take(limit).collect()
 }
 
 /// 查找最近一次匹配工作区条件的会话 ID（可选排除当前活跃会话 ID）。
@@ -136,13 +153,8 @@ pub fn find_last_session_id(
     include_all: bool,
     exclude_id: Option<SessionId>,
 ) -> Option<SessionId> {
-    metas
-        .iter()
-        .find(|m| {
-            exclude_id != Some(m.id)
-                && (include_all || m.workspace_root.as_deref() == Some(workspace_root))
-        })
-        .map(|m| m.id)
+    let matches = resume_filter(workspace_root, include_all, exclude_id);
+    metas.iter().find(|m| matches(m)).map(|m| m.id)
 }
 
 /// 只读加载指定历史会话（允许在其他进程活跃写入时安全查看）。
@@ -221,4 +233,53 @@ pub async fn delete_session_by_query(
     let sid = resolve_session_id(store, query).await?;
     delete_persisted_session(store, sid).await?;
     Ok(sid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefix_and_workspace_queries_keep_their_distinct_rules() {
+        let meta = |id: &str, workspace_root: Option<&str>| SessionMeta {
+            id: id.parse().unwrap(),
+            title: None,
+            model: "test".into(),
+            provider: None,
+            workspace_root: workspace_root.map(str::to_owned),
+            policy_mode: None,
+            thinking_effort: None,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            entry_count: 1,
+        };
+        let sessions = [
+            meta("aaaa1111-0000-7000-8000-000000000000", None),
+            meta("aaaa2222-0000-7000-8000-000000000000", Some("/a")),
+            meta("aaaa3333-0000-7000-8000-000000000000", Some("/b")),
+        ];
+        assert_eq!(
+            resolve_session_id_prefix(&sessions, " AAaa1 ").unwrap(),
+            sessions[0].id
+        );
+        let err = resolve_session_id_prefix(&sessions, "AAAA").unwrap_err();
+        assert!(err.to_string().contains("matched 3 sessions"));
+        assert!(resolve_session_id_prefix(&sessions, "不存在").is_err());
+        assert_eq!(
+            filter_sessions(&sessions, "/a", false, 3),
+            [&sessions[0], &sessions[1]]
+        );
+        assert_eq!(
+            find_last_session_id(&sessions, "/a", false, None),
+            Some(sessions[1].id)
+        );
+        assert_eq!(
+            find_last_session_id(&sessions, "/a", false, Some(sessions[1].id)),
+            None
+        );
+        assert_eq!(
+            find_last_session_id(&sessions, "/a", true, Some(sessions[0].id)),
+            Some(sessions[1].id)
+        );
+    }
 }

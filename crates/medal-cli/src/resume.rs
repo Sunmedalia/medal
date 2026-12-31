@@ -6,7 +6,6 @@ use medal_app::sessions::{
     history as session_history,
     resume::{PreparedResume, prepare_resume_session},
 };
-use medal_core::SessionStore;
 use medal_protocol::{EntryPayload, SessionId};
 use medal_provider::{ModelCatalog, WireProtocol, gateway::discover_gateway_model};
 use medal_store::JsonlSessionStore;
@@ -25,7 +24,7 @@ use crate::subcommands::print_session_table;
 use crate::tui_bridge::run_tui_session;
 use crate::wiring::{
     SessionWiringOptions, build_provider, build_provider_for_interactive,
-    resolve_session_id_prefix, spawn_wired_session_prepared,
+    spawn_wired_session_prepared,
 };
 
 pub(crate) async fn resolve_initial_resume_id(
@@ -34,10 +33,12 @@ pub(crate) async fn resolve_initial_resume_id(
 ) -> Result<Option<SessionId>, CliError> {
     if cli.continue_session {
         let store = JsonlSessionStore::new(session_dir);
-        let metas = store.list_sessions().await?;
         let ws = std::fs::canonicalize(&cli.workspace).unwrap_or_else(|_| cli.workspace.clone());
         let ws_str = ws.display().to_string();
-        let found = session_history::find_last_session_id(&metas, &ws_str, false, None)
+        let (_, recent) = store
+            .recent_sessions(1, session_history::resume_filter(&ws_str, false, None))
+            .await?;
+        let found = recent.first().map(|m| m.id)
             .ok_or_else(|| {
                 CliError::Config(format!(
                     "no previous session found for workspace '{ws_str}' (use 'medal sessions list --all' or 'medal resume --last --all')"
@@ -234,27 +235,31 @@ pub(crate) async fn handle_resume_subcommand(
     initial_prompt: Option<String>,
 ) -> Result<(), CliError> {
     let store = JsonlSessionStore::new(&resolved.session_dir);
-    let metas = store.list_sessions().await?;
-    if metas.is_empty() {
-        if last || session_query.is_some() {
-            return Err(CliError::Config("no saved sessions found to resume".into()));
-        }
-        println!("No sessions found in {}", resolved.session_dir.display());
-        return Ok(());
-    }
-
     let ws_str = resolved.workspace_root.display().to_string();
     let target_id = if let Some(query) = session_query {
-        resolve_session_id_prefix(&metas, query)?
+        session_history::resolve_session_id(&store, query).await?
     } else if last {
-        session_history::find_last_session_id(&metas, &ws_str, all, None).ok_or_else(|| {
+        let (total, recent) = store
+            .recent_sessions(1, session_history::resume_filter(&ws_str, all, None))
+            .await?;
+        if total == 0 {
+            return Err(CliError::Config("no saved sessions found to resume".into()));
+        }
+        recent.first().map(|m| m.id).ok_or_else(|| {
             CliError::Config(format!(
                 "no recent session found for workspace '{ws_str}' (pass --all to search globally)"
             ))
         })?
     } else {
+        let (total, recent) = store
+            .recent_sessions(15, session_history::list_filter(&ws_str, all))
+            .await?;
+        if total == 0 {
+            println!("No sessions found in {}", resolved.session_dir.display());
+            return Ok(());
+        }
         println!("Recent sessions (pass 'medal resume <id|prefix>' or 'medal resume --last'):");
-        print_session_table(&metas, &ws_str, all, 15);
+        print_session_table(&recent, &ws_str);
         return Ok(());
     };
 

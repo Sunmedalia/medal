@@ -35,8 +35,8 @@ use self::lock::{
 };
 use crate::blob::{DEFAULT_BLOB_OFFLOAD_THRESHOLD_BYTES, FileBlobStore};
 use crate::index::{
-    FileStamp, IndexBatch, IndexLoadState, IndexedSession, persist_scanned_index, session_file_key,
-    sync_dir_best_effort,
+    FileStamp, IndexBatch, IndexLoadState, IndexedSession, SessionIndex, persist_scanned_index,
+    session_file_key, sync_dir_best_effort,
 };
 use crate::{build_session_meta_with_head, sort_sessions_desc};
 
@@ -300,8 +300,39 @@ impl SessionStore for JsonlSessionStore {
             .map(|(entries, _)| entries)
     }
 
-    #[allow(clippy::too_many_lines)]
     async fn list_sessions(&self) -> Result<Vec<SessionMeta>, StoreError> {
+        let mut metas = self.scan_metas(None).await?;
+        sort_sessions_desc(&mut metas);
+        Ok(metas)
+    }
+
+    async fn session_ids_by_prefix(&self, prefix: &str) -> Result<Vec<SessionId>, StoreError> {
+        Ok(self
+            .scan_metas(Some(prefix.to_owned()))
+            .await?
+            .into_iter()
+            .map(|m| m.id)
+            .collect())
+    }
+}
+
+impl JsonlSessionStore {
+    /// 返回全部有效会话数和满足条件的最近若干条摘要。更新时间相同时保留完整列表的顺序。
+    pub async fn recent_sessions(
+        &self,
+        limit: usize,
+        matches: impl Fn(&SessionMeta) -> bool + Send,
+    ) -> Result<(usize, Vec<SessionMeta>), StoreError> {
+        let mut metas = self.scan_metas(None).await?;
+        let total = metas.len();
+        metas.retain(matches);
+        keep_recent(&mut metas, limit);
+        metas.shrink_to_fit();
+        Ok((total, metas))
+    }
+
+    async fn scan_metas(&self, prefix: Option<String>) -> Result<Vec<SessionMeta>, StoreError> {
+        let partial = prefix.is_some();
         let root_dir = self.root_dir.clone();
         let index = Arc::clone(&self.index);
         let scan = tokio::task::spawn_blocking(move || {
@@ -312,7 +343,7 @@ impl SessionStore for JsonlSessionStore {
             {
                 tracing::warn!(error=%err,"failed to flush session index before listing");
             }
-            scan_session_dir(&root_dir)
+            scan_session_dir(&root_dir, prefix.as_deref())
         })
         .await
         .map_err(|err| StoreError::Io {
@@ -323,103 +354,126 @@ impl SessionStore for JsonlSessionStore {
             return Ok(Vec::new());
         };
 
-        let mut metas = Vec::with_capacity(discovered.len());
-        let mut seen_keys = HashSet::with_capacity(discovered.len());
-        let mut index_changed = matches!(load_state, IndexLoadState::Corrupted);
-
+        // 按目录顺序移出命中的记录。剩下的索引项即本次未发现的文件。
+        let mut records = Vec::with_capacity(discovered.len());
+        let mut skipped = Vec::new();
+        let mut changed = load_state == IndexLoadState::Corrupted;
         for file in discovered {
-            seen_keys.insert(file.key.clone());
-
-            if let Some(cached) = index.entries.get(&file.key)
-                && cached.stamp() == file.stamp
+            let cached = index.entries.remove(&file.key);
+            let was_indexed = cached.is_some();
+            if let Some(entry) = cached
+                && entry.stamp() == file.stamp
+                && (entry.invalid || entry.meta.as_ref().is_some_and(|m| m.id == file.session_id))
             {
-                if cached.invalid {
-                    continue;
-                }
-                if let Some(meta) = &cached.meta
-                    && meta.id == file.session_id
-                {
-                    metas.push(meta.clone());
-                    continue;
-                }
+                records.push((file.key, entry));
+                continue;
             }
 
-            match self.load_entries_with_stamp(&file.session_id).await {
-                Ok((entries, exact_stamp)) => {
-                    if let Some((meta, head_entry_id)) =
-                        build_session_meta_with_head(file.session_id, &entries)
-                    {
-                        index.entries.insert(
-                            file.key,
-                            IndexedSession::new(exact_stamp, head_entry_id, meta.clone()),
-                        );
-                        index_changed = true;
-                        metas.push(meta);
-                    } else if index.entries.remove(&file.key).is_some() {
-                        index_changed = true;
-                    }
-                }
-                Err(StoreError::SessionNotFound(_)) => {
-                    if index.entries.remove(&file.key).is_some() {
-                        index_changed = true;
-                    }
-                }
+            changed |= was_indexed;
+            let entry = match self.load_entries_with_stamp(&file.session_id).await {
+                Ok((entries, stamp)) => build_session_meta_with_head(file.session_id, &entries)
+                    .map(|(meta, head)| IndexedSession::new(stamp, head, meta)),
+                Err(StoreError::SessionNotFound(_)) => None,
                 Err(err @ StoreError::CorruptedLog { .. }) => {
-                    tracing::warn!(
-                        session_id = %file.session_id,
-                        error = %err,
-                        "skipping corrupted or incompatible session file during list_sessions"
-                    );
-                    index
-                        .entries
-                        .insert(file.key, IndexedSession::invalid(file.stamp));
-                    index_changed = true;
+                    tracing::warn!(session_id=%file.session_id, error=%err,
+                        "skipping corrupted or incompatible session file during list_sessions");
+                    Some(IndexedSession::invalid(file.stamp))
                 }
                 Err(err) => {
-                    tracing::warn!(
-                        session_id = %file.session_id,
-                        error = %err,
-                        "skipping unreadable session file during list_sessions"
-                    );
-                    if index.entries.remove(&file.key).is_some() {
-                        index_changed = true;
-                    }
+                    tracing::warn!(session_id=%file.session_id, error=%err,
+                        "skipping unreadable session file during list_sessions");
+                    None
                 }
+            };
+            if let Some(entry) = entry {
+                changed = true;
+                records.push((file.key, entry));
+            } else {
+                skipped.push(file.key);
             }
         }
 
-        let before_prune = index.entries.len();
-        index.entries.retain(|key, _| seen_keys.contains(key));
-        if index.entries.len() != before_prune {
-            index_changed = true;
+        // 前缀查询不代表完整目录，不能以此清理其他会话。全命中时直接移动摘要。
+        if partial || (!changed && index.entries.is_empty()) {
+            return Ok(records
+                .into_iter()
+                .filter_map(|(_, entry)| if entry.invalid { None } else { entry.meta })
+                .collect());
         }
 
-        if index_changed {
-            let root_dir = self.root_dir.clone();
-            match tokio::task::spawn_blocking(move || {
-                persist_scanned_index(&root_dir, index, &seen_keys)
-            })
-            .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    tracing::warn!(
-                        dir = %self.root_dir.display(),
-                        error = %err,
-                        "failed to persist sidecar session index"
-                    );
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        dir = %self.root_dir.display(),
-                        error = %err,
-                        "sidecar session index persistence task failed"
-                    );
-                }
-            }
-        }
-
-        sort_sessions_desc(&mut metas);
+        let metas = records
+            .iter()
+            .filter(|(_, entry)| !entry.invalid)
+            .filter_map(|(_, entry)| entry.meta.clone())
+            .collect();
+        let seen_keys: HashSet<_> = records
+            .iter()
+            .map(|(key, _)| key.clone())
+            .chain(skipped)
+            .collect();
+        let index = SessionIndex {
+            entries: records.into_iter().collect(),
+            ..SessionIndex::default()
+        };
+        self.persist_scan(index, seen_keys).await;
         Ok(metas)
     }
+
+    async fn persist_scan(&self, index: SessionIndex, seen_keys: HashSet<String>) {
+        let root_dir = self.root_dir.clone();
+        match tokio::task::spawn_blocking(move || {
+            persist_scanned_index(&root_dir, index, &seen_keys)
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    dir = %self.root_dir.display(),
+                    error = %err,
+                    "failed to persist sidecar session index"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    dir = %self.root_dir.display(),
+                    error = %err,
+                    "sidecar session index persistence task failed"
+                );
+            }
+        }
+    }
+}
+
+// 用扫描序号打破时间戳平局。只对小键做线性选择，保留前 K 条后再稳定排序。
+fn keep_recent(metas: &mut Vec<SessionMeta>, limit: usize) {
+    if limit == 0 {
+        metas.clear();
+        return;
+    }
+    if limit == 1
+        && let Some((first, _)) = metas
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, m)| std::cmp::Reverse(m.updated_at_ms))
+    {
+        metas.swap(0, first);
+        metas.truncate(1);
+        return;
+    }
+    if limit < metas.len() {
+        let mut ranks: Vec<_> = metas
+            .iter()
+            .enumerate()
+            .map(|(i, meta)| (std::cmp::Reverse(meta.updated_at_ms), i))
+            .collect();
+        let cutoff = *ranks.select_nth_unstable(limit - 1).1;
+        let mut i = 0;
+        metas.retain(|meta| {
+            let keep = (std::cmp::Reverse(meta.updated_at_ms), i) <= cutoff;
+            i += 1;
+            keep
+        });
+    }
+    sort_sessions_desc(metas);
 }

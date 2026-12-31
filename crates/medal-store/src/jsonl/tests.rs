@@ -1105,3 +1105,92 @@ async fn large_log_streams_long_records_and_repairs_only_the_tail() {
         vec![first, second]
     );
 }
+
+fn list_root(timestamp: i64) -> SessionEntry {
+    SessionEntry::new(
+        None,
+        timestamp,
+        EntryPayload::SessionCreated {
+            model: "test".into(),
+            provider: None,
+            system_prompt: String::new(),
+            workspace_root: None,
+            thinking: None,
+            policy_mode: None,
+        },
+    )
+}
+
+#[tokio::test]
+async fn recent_sessions_match_stable_full_sort_with_ties_and_limits() {
+    let dir = tempdir().unwrap();
+    let store = JsonlSessionStore::new(dir.path());
+    for timestamp in [2, 3, 1, 2, 7, 3, 2, 3, i64::MIN, i64::MAX] {
+        store
+            .append(&SessionId::new(), &list_root(timestamp))
+            .await
+            .unwrap();
+    }
+    let unsorted = store.scan_metas(None).await.unwrap();
+    let mut sorted = unsorted.clone();
+    crate::sort_sessions_desc(&mut sorted);
+    for limit in 0..=sorted.len() + 1 {
+        let mut actual = unsorted.clone();
+        super::keep_recent(&mut actual, limit);
+        assert_eq!(actual, sorted[..limit.min(sorted.len())]);
+    }
+    let (total, only) = store
+        .recent_sessions(1, |m| m.updated_at_ms <= 7)
+        .await
+        .unwrap();
+    assert_eq!(total, sorted.len());
+    assert_eq!(only, [sorted[1].clone()]);
+    let (total, empty) = store.recent_sessions(5, |_| false).await.unwrap();
+    assert_eq!(total, sorted.len());
+    assert!(empty.is_empty());
+    assert_eq!(store.parse_count(), 0);
+}
+
+#[tokio::test]
+async fn prefix_scan_skips_unrelated_logs_and_never_prunes_the_snapshot() {
+    let dir = tempdir().unwrap();
+    let store = JsonlSessionStore::new(dir.path());
+    let a = "abcdaaaa-0000-7000-8000-000000000000".parse().unwrap();
+    let b = "abcdbbbb-0000-7000-8000-000000000000".parse().unwrap();
+    let other = "bbbbbbbb-0000-7000-8000-000000000000".parse().unwrap();
+    store.append(&other, &list_root(1)).await.unwrap();
+    let path = dir.path().join(INDEX_FILE_NAME);
+    let before = fs::read(&path).await.unwrap();
+    let mut bytes = serde_json::to_vec(&list_root(2)).unwrap();
+    bytes.push(b'\n');
+    fs::write(store.session_file_path(&a), &bytes)
+        .await
+        .unwrap();
+    fs::write(store.session_file_path(&b), b"bad\nbad\n")
+        .await
+        .unwrap();
+    store.reset_parse_count();
+    assert!(
+        store
+            .session_ids_by_prefix("FFFF")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(store.parse_count(), 0);
+    assert_eq!(store.session_ids_by_prefix("ABCDA").await.unwrap(), [a]);
+    assert_eq!(store.parse_count(), 1);
+    assert_eq!(store.session_ids_by_prefix("aBcD").await.unwrap(), [a]);
+    assert_eq!(store.parse_count(), 3);
+    assert_eq!(fs::read(&path).await.unwrap(), before);
+    assert_eq!(store.list_sessions().await.unwrap().len(), 2);
+    store.reset_parse_count();
+    assert_eq!(store.session_ids_by_prefix("abcd").await.unwrap(), [a]);
+    assert_eq!(store.parse_count(), 0);
+    let mut padded = fs::read(&path).await.unwrap();
+    padded.resize(1024 * 1024, b' ');
+    fs::write(&path, &padded).await.unwrap();
+    assert_eq!(store.session_ids_by_prefix("abcdaaaa-").await.unwrap(), [a]);
+    assert_eq!(store.parse_count(), 1);
+    assert_eq!(fs::read(&path).await.unwrap(), padded);
+}

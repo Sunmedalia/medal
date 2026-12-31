@@ -122,6 +122,17 @@ pub trait SessionStore: Send + Sync {
     /// 列举存储中全部已知会话的摘要信息。
     async fn list_sessions(&self) -> Result<Vec<SessionMeta>, StoreError>;
 
+    /// 返回与显示形式的 ID 前缀匹配的可列举会话，忽略 ASCII 大小写，不保证顺序。
+    async fn session_ids_by_prefix(&self, prefix: &str) -> Result<Vec<SessionId>, StoreError> {
+        Ok(self
+            .list_sessions()
+            .await?
+            .into_iter()
+            .map(|m| m.id)
+            .filter(|id| id.matches_prefix(prefix))
+            .collect())
+    }
+
     /// 删除指定持久化会话（须在无活跃写入方占用时执行，否则返回 [`StoreError::SessionBusy`]）。
     async fn delete_session(&self, session_id: &SessionId) -> Result<(), StoreError> {
         Err(StoreError::Io {
