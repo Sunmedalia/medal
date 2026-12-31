@@ -159,7 +159,7 @@ impl SessionController {
                 )
                 .ok_or_else(|| {
                     CliError::Config(format!(
-                        "refusing unsafe writable path '{}' (must not be '/' or $HOME)",
+                        "refusing unsafe writable path '{}' (must not be '/', $HOME, or an ancestor of $HOME)",
                         raw_path.display()
                     ))
                 })?;
@@ -178,22 +178,20 @@ impl SessionController {
                 )
             }
             SandboxPolicyUpdate::AllowRead(raw_path) => {
-                let normalized = medal_sandbox::normalize_extra_writable_path(
-                    &raw_path,
-                    &self.cfg.workspace_root,
-                )
-                .ok_or_else(|| {
-                    CliError::Config(format!(
-                        "refusing unsafe allow-read path '{}' (must not be '/' or $HOME)",
+                let expanded =
+                    medal_sandbox::expand_allow_read_paths(&raw_path, &self.cfg.workspace_root);
+                let Some(primary) = expanded.into_iter().next() else {
+                    return Err(CliError::Config(format!(
+                        "refusing unsafe allow-read path '{}' (must not be '/', $HOME, or an ancestor of $HOME)",
                         raw_path.display()
-                    ))
-                })?;
-                if !next.sandbox_prefs.allow_read_paths.contains(&normalized) {
-                    next.sandbox_prefs.allow_read_paths.push(normalized.clone());
+                    )));
+                };
+                if !next.sandbox_prefs.allow_read_paths.contains(&primary) {
+                    next.sandbox_prefs.allow_read_paths.push(primary.clone());
                 }
                 format!(
                     "exempted '{}' from sandbox secret read-deny for this session (add to [sandbox_policy].allow_read_paths to persist)",
-                    normalized.display()
+                    primary.display()
                 )
             }
             SandboxPolicyUpdate::AllowSocket(raw_path) => {
@@ -206,7 +204,7 @@ impl SessionController {
                     medal_sandbox::expand_host_socket_paths(&raw_path, &self.cfg.workspace_root);
                 if expanded.is_empty() {
                     return Err(CliError::Config(format!(
-                        "refusing unsafe Unix socket path '{}' (must not be '/' or $HOME)",
+                        "refusing unsafe Unix socket path '{}' (must not be '/', $HOME, or an ancestor of $HOME)",
                         raw_path.display()
                     )));
                 }

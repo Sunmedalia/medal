@@ -976,13 +976,21 @@ fn bwrap_supports_allow_read_paths_and_allow_unix_sockets_and_ignores_sockets_in
     let sock_bind_pos = args
         .windows(3)
         .position(|w| {
-            w[0] == "--bind"
+            w[0] == "--ro-bind"
                 && w[1] == canon_sock.display().to_string()
                 && w[2] == canon_sock.display().to_string()
         })
-        .expect("allowed unix socket should be bind-mounted");
+        .expect("allowed unix socket should be read-only bind-mounted");
     assert!(ro_rebind_pos > tmpfs_pos);
     assert!(sock_bind_pos > tmpfs_pos);
+    assert!(
+        !args.windows(3).any(|w| {
+            w[0] == "--bind"
+                && w[1] == canon_sock.display().to_string()
+                && w[2] == canon_sock.display().to_string()
+        }),
+        "allow_unix_sockets must never use writable --bind"
+    );
 
     // read_only_workspace 忽略 allow_unix_sockets
     let ro_sb = BubblewrapSandbox::new(
@@ -996,4 +1004,66 @@ fn bwrap_supports_allow_read_paths_and_allow_unix_sockets_and_ignores_sockets_in
     )
     .unwrap();
     assert!(ro_sb.config.allow_unix_sockets.is_empty());
+}
+
+#[test]
+fn bwrap_prepare_mounts_filters_non_sockets_and_workspace_paths() {
+    let ws = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    let regular_file = outside.path().join("fake.sock");
+    let non_socket_dir = outside.path().join("not-a-socket-dir");
+    std::fs::create_dir_all(ws.path().join(".git/hooks")).unwrap();
+    std::fs::write(&regular_file, b"").unwrap();
+    std::fs::create_dir_all(&non_socket_dir).unwrap();
+
+    let hardened_sb = BubblewrapSandbox::new(
+        ws.path(),
+        BubblewrapConfig {
+            allow_unix_sockets: vec![regular_file, non_socket_dir, PathBuf::from(".git/hooks")],
+            deny_default_secret_reads: false,
+            ..BubblewrapConfig::default()
+        },
+    )
+    .unwrap();
+    // 工作区内路径在构造期即被剔除，绝不覆盖 `.git/hooks` 只读保护
+    assert!(
+        !hardened_sb
+            .config
+            .allow_unix_sockets
+            .iter()
+            .any(|p| p.ends_with(".git/hooks"))
+    );
+    let prepared = hardened_sb.prepare_bwrap_mounts().unwrap();
+    assert!(
+        prepared.effective_cfg.allow_unix_sockets.is_empty(),
+        "regular files and directories must be filtered out of allow_unix_sockets: {:?}",
+        prepared.effective_cfg.allow_unix_sockets
+    );
+
+    // 真实 Unix Domain Socket 在 prepare_bwrap_mounts 中被保留
+    #[cfg(unix)]
+    {
+        let real_sock = outside.path().join("real.sock");
+        if let Ok(_listener) = std::os::unix::net::UnixListener::bind(&real_sock) {
+            let sock_sb = BubblewrapSandbox::new(
+                ws.path(),
+                BubblewrapConfig {
+                    allow_unix_sockets: vec![real_sock.clone()],
+                    deny_default_secret_reads: false,
+                    ..BubblewrapConfig::default()
+                },
+            )
+            .unwrap();
+            let sock_prepared = sock_sb.prepare_bwrap_mounts().unwrap();
+            let canon_real = std::fs::canonicalize(&real_sock).unwrap();
+            assert!(
+                sock_prepared
+                    .effective_cfg
+                    .allow_unix_sockets
+                    .contains(&canon_real),
+                "real unix socket should be retained: {:?}",
+                sock_prepared.effective_cfg.allow_unix_sockets
+            );
+        }
+    }
 }

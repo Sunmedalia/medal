@@ -259,11 +259,12 @@ pub fn build_bwrap_args_with_hardening(
         }
     }
 
-    // 显式放行的宿主机 Unix Socket（置于遮蔽与隔离 `/tmp` 之后，确保即使位于 `/tmp` 或 `/run/user/$UID` 下也能连接）
+    // 显式放行的宿主机 Unix Socket（置于遮蔽与隔离 `/tmp` 之后，确保即使位于 `/tmp` 或 `/run/user/$UID` 下也能连接；
+    // 使用 `--ro-bind` 即可在 Linux 下执行 `connect()`，避免误将宿主机目录或文件暴露为可写挂载）。
     if !config.read_only_workspace {
         for sock in &config.allow_unix_sockets {
             let os = sock.as_os_str().to_os_string();
-            args.extend([OsString::from("--bind"), os.clone(), os]);
+            args.extend([OsString::from("--ro-bind"), os.clone(), os]);
         }
     }
 
@@ -347,9 +348,16 @@ impl BubblewrapSandbox {
             .cloned()
             .collect();
         let mut effective_cfg = self.config.clone();
-        // 过滤掉宿主机上尚不存在的 allow_read_paths / allow_unix_sockets，避免 bwrap --ro-bind/--bind 因 ENOENT 报错
+        // 过滤掉宿主机上尚不存在的 allow_read_paths，避免 bwrap --ro-bind 因 ENOENT 报错；
+        // 对 allow_unix_sockets 额外要求宿主机节点真实为 Unix Domain Socket 且不位于工作区或受保护只读路径内。
         effective_cfg.allow_read_paths.retain(|p| p.exists());
-        effective_cfg.allow_unix_sockets.retain(|p| p.exists());
+        effective_cfg.allow_unix_sockets.retain(|p| {
+            !p.starts_with(canon_ws)
+                && !existing_protected
+                    .iter()
+                    .any(|prot| p == prot || p.starts_with(prot))
+                && is_host_unix_socket(p)
+        });
         effective_cfg.protected_mountpoint_pins = self
             .config
             .protected_mountpoint_pins
@@ -453,4 +461,15 @@ impl BubblewrapSandbox {
             effective_cfg,
         })
     }
+}
+
+#[cfg(all(any(target_os = "linux", test), unix))]
+fn is_host_unix_socket(path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt as _;
+    std::fs::metadata(path).is_ok_and(|meta| meta.file_type().is_socket())
+}
+
+#[cfg(all(any(target_os = "linux", test), not(unix)))]
+fn is_host_unix_socket(_path: &Path) -> bool {
+    false
 }

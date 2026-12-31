@@ -1261,14 +1261,26 @@ fn bypass_sandbox_requires_explicit_approval_and_cannot_be_silently_skipped() {
         assert!(engine.approve_pattern_for_session("shell_exec", "git status *"));
 
         for input in [&docker_input, &safe_prefix_bypass] {
-            let eval = engine.evaluate(&ctx(&shell_spec, input, false));
-            assert_eq!(eval.matched_policy, "sandbox-bypass", "mode={mode:?}");
-            assert!(!eval.bypassed, "mode={mode:?}");
-            match eval.decision {
-                PolicyDecision::Ask { reason } => {
-                    assert!(reason.contains("[OUTSIDE SANDBOX]"), "{reason}");
+            for sandbox_enabled in [true, false] {
+                let mut eval_ctx = ctx(&shell_spec, input, false);
+                eval_ctx.sandbox_enabled = sandbox_enabled;
+                let eval = engine.evaluate(&eval_ctx);
+                assert_eq!(
+                    eval.matched_policy, "sandbox-bypass",
+                    "mode={mode:?} sandbox_enabled={sandbox_enabled}"
+                );
+                assert!(
+                    !eval.bypassed,
+                    "mode={mode:?} sandbox_enabled={sandbox_enabled}"
+                );
+                match eval.decision {
+                    PolicyDecision::Ask { reason } => {
+                        assert!(reason.contains("[OUTSIDE SANDBOX]"), "{reason}");
+                    }
+                    other => panic!(
+                        "expected Ask for bypass_sandbox in {mode:?} (sandbox_enabled={sandbox_enabled}), got {other:?}"
+                    ),
                 }
-                other => panic!("expected Ask for bypass_sandbox in {mode:?}, got {other:?}"),
             }
         }
     }

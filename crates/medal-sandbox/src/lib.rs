@@ -35,7 +35,8 @@ pub use bwrap::{
 pub use env::{
     DEFAULT_LLM_API_KEY_ENV_VARS, DEFAULT_SCRUBBED_ENV_VARS, SandboxEnvPolicy,
     apply_bypass_env_clear, default_denied_read_paths, default_dev_cache_paths,
-    expand_host_socket_paths, normalize_extra_writable_path, protected_git_subpaths,
+    expand_allow_read_paths, expand_host_socket_paths, normalize_extra_writable_path,
+    protected_git_subpaths,
 };
 pub use landlock::{
     DEFAULT_BLOCKED_SECCOMP_SYSCALLS, LANDLOCK_HELPER_ENV, LandlockConfig, LandlockProbe,
@@ -157,6 +158,11 @@ fn build_fallback_sandbox(
                 extra_read_only_paths: options.read_only_roots,
                 protected_read_only_subpaths: protected_subpaths,
                 allow_read_paths: options.allow_read_paths,
+                allow_unix_sockets: if options.read_only_workspace {
+                    Vec::new()
+                } else {
+                    options.allow_unix_sockets
+                },
                 helper_binary: probe.helper_binary,
                 env_policy: options.env_policy,
                 resource_limits: options.resource_limits,

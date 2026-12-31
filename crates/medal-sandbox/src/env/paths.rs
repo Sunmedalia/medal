@@ -397,85 +397,81 @@ pub fn default_dev_cache_paths() -> Vec<PathBuf> {
 }
 
 /// 规范化用户配置的额外可写目录：展开 `~/`、相对路径基于 `workspace_root` 解析，
-/// 并拒绝文件系统根 `/` 或 `$HOME` 本身。
+/// 并拒绝文件系统根 `/`、`$HOME` 本身以及 `$HOME` 的任意祖先目录（如 `/Users`、`/home`）。
 pub fn normalize_extra_writable_path(raw: &Path, workspace_root: &Path) -> Option<PathBuf> {
     let home = current_absolute_home();
-    let expanded = if let Some(raw_str) = raw.to_str() {
-        if raw_str == "~" {
-            return None;
-        } else if let Some(rest) = raw_str.strip_prefix("~/") {
-            home.as_ref()?.join(rest)
-        } else if raw.is_absolute() {
-            raw.to_path_buf()
-        } else {
-            workspace_root.join(raw)
-        }
-    } else if raw.is_absolute() {
-        raw.to_path_buf()
-    } else {
-        workspace_root.join(raw)
-    };
-
+    let expanded = expand_user_or_workspace_path(raw, workspace_root, home.as_deref())?;
+    let canon_home = home.as_deref().map(canonicalize_or_parent);
     let resolved = canonicalize_or_parent(&expanded);
-    resolved.parent()?;
-    if let Some(h) = home.as_deref().map(canonicalize_or_parent)
-        && resolved == h
-    {
+    if is_root_or_home_ancestor(&resolved, canon_home.as_deref()) {
         return None;
     }
     Some(resolved)
 }
 
+/// 规范化并展开用户显式放行的只读豁免路径（如 `~/.kube`、`~/.ssh/config`）：
+/// 展开 `~/` 并拒绝 `/`、`$HOME` 及其祖先目录；若目标本身为符号链接，同时返回规范父目录拼接的未解引用路径
+/// 与最终解引用目标路径，确保 Seatbelt 与 `bwrap` 对受拒读目录内的软链接豁免也能正确命中。
+pub fn expand_allow_read_paths(raw: &Path, workspace_root: &Path) -> Vec<PathBuf> {
+    expand_host_override_paths(raw, workspace_root)
+}
+
 /// 规范化并展开用户显式放行的宿主机 Unix Socket 路径（如 `/var/run/docker.sock`、`~/.orbstack/run/docker.sock`）：
-/// 展开 `~/` 并拒绝 `/` 与 `$HOME`；若路径本身或其父目录包含符号链接（如 macOS `/var` -> `/private/var`
+/// 展开 `~/` 并拒绝 `/`、`$HOME` 及其祖先目录；若路径本身或其父目录包含符号链接（如 macOS `/var` -> `/private/var`
 /// 以及 `/var/run/docker.sock` -> `~/.docker/run/docker.sock`），同时返回规范父路径与最终解引用目标路径，
 /// 确保 macOS Seatbelt `(literal ...)` 与 Linux `bwrap` 均能精确命中。
 pub fn expand_host_socket_paths(raw: &Path, workspace_root: &Path) -> Vec<PathBuf> {
+    expand_host_override_paths(raw, workspace_root)
+}
+
+fn expand_host_override_paths(raw: &Path, workspace_root: &Path) -> Vec<PathBuf> {
     let home = current_absolute_home();
-    let expanded = if let Some(raw_str) = raw.to_str() {
-        if raw_str == "~" {
-            return Vec::new();
-        } else if let Some(rest) = raw_str.strip_prefix("~/") {
-            let Some(ref h) = home else {
-                return Vec::new();
-            };
-            h.join(rest)
-        } else if raw.is_absolute() {
-            raw.to_path_buf()
-        } else {
-            workspace_root.join(raw)
-        }
-    } else if raw.is_absolute() {
-        raw.to_path_buf()
-    } else {
-        workspace_root.join(raw)
+    let Some(expanded) = expand_user_or_workspace_path(raw, workspace_root, home.as_deref()) else {
+        return Vec::new();
     };
-
     let canon_home = home.as_deref().map(canonicalize_or_parent);
-    let mut candidates = Vec::new();
-
-    // 保留仅规范化父目录后的字面路径（处理 `/var/run/docker.sock` -> `/private/var/run/docker.sock`）
-    if let (Some(parent), Some(name)) = (expanded.parent(), expanded.file_name()) {
-        let parent_resolved = canonicalize_or_parent(parent);
-        let unfollowed = parent_resolved.join(name);
-        candidates.push(unfollowed);
-    }
     let resolved = canonicalize_or_parent(&expanded);
-    candidates.push(resolved);
+    // 若最终解析目标命中 `/`、`$HOME` 或 `$HOME` 祖先，直接拒绝整条路径，绝不保留指向危险目标的未解引用路径。
+    if is_root_or_home_ancestor(&resolved, canon_home.as_deref()) {
+        return Vec::new();
+    }
 
     let mut out = Vec::new();
-    for path in candidates {
-        if path.parent().is_none() {
-            continue;
-        }
-        if canon_home.as_deref() == Some(path.as_path()) {
-            continue;
-        }
-        if !out.contains(&path) {
-            out.push(path);
+    // 保留仅规范化父目录后的字面路径（处理 `/var/run/docker.sock` -> `/private/var/run/docker.sock`
+    // 以及敏感拒读目录内的软链接，如 `~/.ssh/config -> ~/.dotfiles/ssh/config`）
+    if let (Some(parent), Some(name)) = (expanded.parent(), expanded.file_name()) {
+        let unfollowed = canonicalize_or_parent(parent).join(name);
+        if !is_root_or_home_ancestor(&unfollowed, canon_home.as_deref()) {
+            out.push(unfollowed);
         }
     }
+    if !out.contains(&resolved) {
+        out.push(resolved);
+    }
     out
+}
+
+fn expand_user_or_workspace_path(
+    raw: &Path,
+    workspace_root: &Path,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(raw_str) = raw.to_str() {
+        if raw_str == "~" {
+            return None;
+        } else if let Some(rest) = raw_str.strip_prefix("~/") {
+            return Some(home?.join(rest));
+        }
+    }
+    if raw.is_absolute() {
+        Some(raw.to_path_buf())
+    } else {
+        Some(workspace_root.join(raw))
+    }
+}
+
+fn is_root_or_home_ancestor(path: &Path, canon_home: Option<&Path>) -> bool {
+    path.parent().is_none() || canon_home.is_some_and(|h| h == path || h.starts_with(path))
 }
 
 fn current_absolute_home() -> Option<PathBuf> {

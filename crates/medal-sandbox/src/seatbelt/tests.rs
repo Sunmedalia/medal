@@ -774,6 +774,44 @@ fn seatbelt_profile_supports_allow_read_paths_and_allow_unix_sockets_and_blocks_
         "expected allowed unix socket literal in profile:\n{profile}"
     );
 
+    // 敏感拒读目录内的软链接在 allow_read_paths 中同时放行未解引用路径与目标路径
+    #[cfg(unix)]
+    {
+        let target_cfg = outside.path().join("dotfiles-ssh-config");
+        std::fs::write(&target_cfg, b"Host *\n").unwrap();
+        let link_cfg = secret_dir.join("ssh-config-link");
+        std::os::unix::fs::symlink(&target_cfg, &link_cfg).unwrap();
+
+        let sym_sb = SeatbeltSandbox::new(
+            ws.path(),
+            SeatbeltConfig {
+                denied_read_paths: vec![secret_dir.clone()],
+                allow_read_paths: vec![link_cfg.clone()],
+                deny_default_secret_reads: false,
+                ..SeatbeltConfig::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            sym_sb
+                .config
+                .allow_read_paths
+                .iter()
+                .any(|p| p.ends_with("ssh-config-link")),
+            "expected unfollowed symlink in allow_read_paths: {:?}",
+            sym_sb.config.allow_read_paths
+        );
+        assert!(
+            sym_sb
+                .config
+                .allow_read_paths
+                .iter()
+                .any(|p| p.ends_with("dotfiles-ssh-config")),
+            "expected symlink target in allow_read_paths: {:?}",
+            sym_sb.config.allow_read_paths
+        );
+    }
+
     // read_only_workspace 必须忽略 allow_unix_sockets，防止借宿主守护进程绕过只读边界
     let ro_sb = SeatbeltSandbox::new(
         ws.path(),

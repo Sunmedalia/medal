@@ -261,10 +261,10 @@ impl PolicyEngine {
                 .and_then(serde_json::Value::as_bool)
                 == Some(true);
 
-        // 4.8. 单次命令请求绕过 OS 沙箱（如 docker pull / kubectl / git push）：
-        // 在启用 OS 沙箱时绝不因会话授权、用户 Allow 规则或 `BypassApprovals` 自动放行，
+        // 4.8. 单次命令请求绕过 OS 沙箱或放宽环境凭据脱敏（如 docker pull / kubectl / git push）：
+        // 无论是否启用 OS 沙箱，绝不因会话授权、用户 Allow 规则或 `BypassApprovals` 自动放行，
         // 必须由操作员逐次显式确认（仅 `DangerouslyBypassAll` 可跳过，而 `HardDeny` 已在步骤 1 拦死）。
-        if is_sandbox_bypass && ctx.sandbox_enabled {
+        if is_sandbox_bypass {
             let reason = format_sandbox_bypass_reason(ctx.input);
             return PolicyEvaluation {
                 decision: PolicyDecision::Ask { reason },

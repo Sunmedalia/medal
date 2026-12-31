@@ -31,8 +31,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::env::{
     PROTECTED_GIT_SUBPATH_RELS, SandboxEnvPolicy, canonicalize_or_parent,
-    default_denied_read_paths, expand_host_socket_paths, expand_protected_path, is_symlink,
-    normalize_extra_writable_path, resolve_git_worktree_info,
+    default_denied_read_paths, expand_allow_read_paths, expand_host_socket_paths,
+    expand_protected_path, is_symlink, resolve_git_worktree_info,
 };
 use crate::path_guard::WorkspacePathGuard;
 use crate::process::ResourceLimits;
@@ -299,10 +299,10 @@ impl BubblewrapSandbox {
         // 规范化用户显式放行的只读路径与 Unix Socket 路径（只读工作区模式禁用 Unix Socket 放行）
         let mut normalized_allow_reads = Vec::new();
         for raw in std::mem::take(&mut config.allow_read_paths) {
-            if let Some(resolved) = normalize_extra_writable_path(&raw, &canon_ws)
-                && !normalized_allow_reads.contains(&resolved)
-            {
-                normalized_allow_reads.push(resolved);
+            for resolved in expand_allow_read_paths(&raw, &canon_ws) {
+                if !normalized_allow_reads.contains(&resolved) {
+                    normalized_allow_reads.push(resolved);
+                }
             }
         }
         config.allow_read_paths = normalized_allow_reads;
@@ -313,6 +313,10 @@ impl BubblewrapSandbox {
         } else {
             for raw in std::mem::take(&mut config.allow_unix_sockets) {
                 for sock in expand_host_socket_paths(&raw, &canon_ws) {
+                    // 禁止把工作区内路径（尤其是 `.git/hooks`）经 `allow_unix_sockets` 重挂覆盖只读保护
+                    if sock.starts_with(&canon_ws) {
+                        continue;
+                    }
                     if !normalized_sockets.contains(&sock) {
                         normalized_sockets.push(sock);
                     }

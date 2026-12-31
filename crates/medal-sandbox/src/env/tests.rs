@@ -435,6 +435,32 @@ fn expand_host_socket_paths_rejects_root_and_home_and_expands_symlinks() {
     let ws = tempfile::tempdir().unwrap();
     assert!(expand_host_socket_paths(Path::new("/"), ws.path()).is_empty());
     assert!(expand_host_socket_paths(Path::new("~"), ws.path()).is_empty());
+    assert!(expand_allow_read_paths(Path::new("/"), ws.path()).is_empty());
+    assert!(expand_allow_read_paths(Path::new("~"), ws.path()).is_empty());
+
+    // 必须同时拒绝 $HOME 的祖先目录（如 /Users、/home），防止一次清空全部 $HOME 凭据拒读规则
+    if let Some(home) = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        && let Some(ancestor) = home.parent()
+    {
+        assert!(
+            normalize_extra_writable_path(ancestor, ws.path()).is_none(),
+            "ancestor of $HOME must be rejected: {}",
+            ancestor.display()
+        );
+        assert!(
+            expand_allow_read_paths(ancestor, ws.path()).is_empty(),
+            "ancestor of $HOME must be rejected for allow_read: {}",
+            ancestor.display()
+        );
+        assert!(
+            expand_host_socket_paths(ancestor, ws.path()).is_empty(),
+            "ancestor of $HOME must be rejected for allow_socket: {}",
+            ancestor.display()
+        );
+    }
 
     #[cfg(unix)]
     {
@@ -448,5 +474,20 @@ fn expand_host_socket_paths_rejects_root_and_home_and_expands_symlinks() {
         assert_eq!(expanded.len(), 2, "expected link + target: {expanded:?}");
         assert!(expanded.iter().any(|p| p.ends_with("docker.sock")));
         assert!(expanded.iter().any(|p| p.ends_with("real-docker.sock")));
+
+        let allow_reads = expand_allow_read_paths(&link, ws.path());
+        assert_eq!(
+            allow_reads.len(),
+            2,
+            "expected link + target: {allow_reads:?}"
+        );
+        assert!(allow_reads.iter().any(|p| p.ends_with("docker.sock")));
+        assert!(allow_reads.iter().any(|p| p.ends_with("real-docker.sock")));
+
+        // 指向 `/` 的符号链接必须整条拒绝，绝不保留未解引用路径
+        let evil_link = dir.path().join("root.sock");
+        std::os::unix::fs::symlink(Path::new("/"), &evil_link).unwrap();
+        assert!(expand_host_socket_paths(&evil_link, ws.path()).is_empty());
+        assert!(expand_allow_read_paths(&evil_link, ws.path()).is_empty());
     }
 }
