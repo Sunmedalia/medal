@@ -1,7 +1,6 @@
 //! CLI 辅助子命令实现：`models`、`sessions`、`config`、`sandbox`、`update`。
 
 use medal_app::sessions::{export as session_export, history as session_history};
-use medal_core::SessionStore;
 use medal_protocol::SessionMeta;
 use medal_provider::ModelCatalog;
 use medal_store::JsonlSessionStore;
@@ -126,12 +125,14 @@ pub(crate) async fn handle_sessions_command(
 
     match action {
         SessionsAction::List { all, limit } => {
-            let sessions = store.list_sessions().await?;
-            if sessions.is_empty() {
+            let (total, sessions) = store
+                .recent_sessions(limit, session_history::list_filter(&ws_str, all))
+                .await?;
+            if total == 0 {
                 println!("No sessions found in {}", cfg.session_dir.display());
                 return Ok(());
             }
-            print_session_table(&sessions, &ws_str, all, limit);
+            print_session_table(&sessions, &ws_str);
             Ok(())
         }
         SessionsAction::Show { session_id } => {
@@ -420,9 +421,8 @@ fn print_bwrap_health(resolved: &medal_sandbox::ResolvedBwrap) {
     }
 }
 
-pub(crate) fn print_session_table(metas: &[SessionMeta], ws_str: &str, all: bool, limit: usize) {
-    let filtered = session_history::filter_sessions(metas, ws_str, all, limit);
-    if filtered.is_empty() {
+pub(crate) fn print_session_table(metas: &[SessionMeta], ws_str: &str) {
+    if metas.is_empty() {
         println!("No matching sessions for workspace '{ws_str}' (pass --all to view all)");
         return;
     }
@@ -430,7 +430,7 @@ pub(crate) fn print_session_table(metas: &[SessionMeta], ws_str: &str, all: bool
         "{:<38} {:<22} {:<8} TITLE",
         "SESSION_ID", "MODEL", "ENTRIES"
     );
-    for meta in filtered {
+    for meta in metas {
         let title = meta.title.as_deref().unwrap_or("(untitled)");
         println!(
             "{:<38} {:<22} {:<8} {}",
