@@ -11,7 +11,7 @@ use serde::Deserialize;
 use similar::TextDiff;
 
 use crate::file_tracker::FileReadTracker;
-use crate::fs_edit::{MatchTier, apply_single_edit};
+use crate::fs_edit::{MatchTier, edit_into};
 use crate::util::{MAX_EDIT_FILE_BYTES, map_sandbox_err, read_regular_file_bounded};
 
 /// A single replacement step inside [`MultiEditArgs`].
@@ -108,17 +108,19 @@ impl TypedTool for MultiEditTool {
             message: format!("failed to read '{}' as UTF-8 for editing: {err}", args.path),
         })?;
 
-        let mut working = original.clone();
+        let mut working = String::new();
+        let mut spare = String::new();
         let mut total_replacements = 0usize;
         let mut used_fallback = false;
 
         for (idx, edit) in args.edits.iter().enumerate() {
-            let applied = apply_single_edit(
-                &working,
+            let applied = edit_into(
+                if idx == 0 { &original } else { &working },
                 &edit.old_text,
                 &edit.new_text,
                 edit.replace_all.unwrap_or(false),
                 &args.path,
+                spare,
             )
             .map_err(|err| match err {
                 ToolError::InvalidInput { message } => ToolError::InvalidInput {
@@ -130,19 +132,20 @@ impl TypedTool for MultiEditTool {
                 other => other,
             })?;
 
-            working = applied.updated;
+            spare = std::mem::replace(&mut working, applied.updated);
             total_replacements += applied.replacements;
             if applied.tier != MatchTier::Exact {
                 used_fallback = true;
             }
         }
 
-        let updated_bytes = working.as_bytes().to_vec();
+        drop(spare);
         let sandbox = Arc::clone(&ctx.sandbox);
         let write_path = args.path.clone();
-        let written_path = tokio::task::spawn_blocking(move || {
+        let (written_path, working) = tokio::task::spawn_blocking(move || {
             sandbox
-                .write_file_atomic(Path::new(&write_path), &updated_bytes)
+                .write_file_atomic(Path::new(&write_path), working.as_bytes())
+                .map(|path| (path, working))
                 .map_err(|err| map_sandbox_err(&err))
         })
         .await

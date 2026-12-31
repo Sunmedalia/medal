@@ -2963,3 +2963,81 @@ fn rewind_picker_emits_fork_with_restored_multiline_raw_input() {
         }]
     );
 }
+
+#[test]
+fn incremental_thinking_matches_lines_across_deltas_and_resets() {
+    let mut state = test_state();
+    let turn_id = TurnId::new();
+    state.show_live_thinking = true;
+    state.apply_agent_event(AgentEvent::TurnStarted { turn_id }, 80);
+    for delta in ["", "中\r", "\n", "\n2\n3", "\n4\n5\n6\n7\n8\n9\n", "尾"] {
+        state.apply_agent_event(
+            AgentEvent::ModelThinkingDelta {
+                turn_id,
+                delta: delta.into(),
+            },
+            80,
+        );
+        assert_eq!(
+            state.thinking_line_count(),
+            state.turn.thinking_buf.lines().count()
+        );
+    }
+    let mut rows = Vec::new();
+    crate::widgets::push_streaming_thinking_lines(&state, &mut rows);
+    assert_eq!(rows.len(), 9);
+    assert_eq!(rows[1].spans[1].content, "3");
+    assert_eq!(rows[8].spans[1].content, "尾");
+    state.apply_agent_event(
+        AgentEvent::ModelStepReset {
+            turn_id,
+            reason: "retry".into(),
+        },
+        80,
+    );
+    assert_eq!(state.thinking_line_count(), 0);
+    state.apply_agent_event(
+        AgentEvent::ModelThinkingDelta {
+            turn_id,
+            delta: "new".into(),
+        },
+        80,
+    );
+    assert_eq!(state.thinking_line_count(), 1);
+    state.apply_agent_event(
+        AgentEvent::ModelTextDelta {
+            turn_id,
+            delta: "answer".into(),
+        },
+        80,
+    );
+    assert_eq!(state.thinking_line_count(), 0);
+    assert!(
+        state
+            .transcript
+            .entries()
+            .iter()
+            .any(|entry| matches!(entry, TranscriptEntry::Thinking { line_count: 1, .. }))
+    );
+}
+
+#[test]
+fn preview_scanner_handles_late_names_and_every_character_boundary() {
+    let raw = r#"{"text":"ignore \"path\":\"wrong\"","path" : "测试/\"file\"\\src.rs"}"#;
+    for (i, _) in raw.char_indices() {
+        let mut call = StreamingToolCallState::new("id".into(), "edit_file".into(), 0);
+        call.append_args(&raw[..i]);
+        call.append_args(&raw[i..]);
+        assert_eq!(call.preview_hint.as_deref(), Some(r#"测试/"file"\src.rs"#));
+    }
+    let mut call = StreamingToolCallState::new("id".into(), String::new(), 0);
+    call.append_args(r#"{"path":"wrong","command":"echo "#);
+    call.set_tool_name("shell_exec".into());
+    call.append_args(r#"hello"}"#);
+    assert_eq!(call.preview_hint.as_deref(), Some("echo hello"));
+    let mut call = StreamingToolCallState::new("id".into(), "grep".into(), 0);
+    call.append_args(r#"{"path":"src","#);
+    assert_eq!(call.preview_hint.as_deref(), Some("src"));
+    call.append_args(r#""pattern":"needle"}"#);
+    assert_eq!(call.preview_hint.as_deref(), Some("needle"));
+}

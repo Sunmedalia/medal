@@ -177,7 +177,7 @@ fn footer_height(state: &TuiState) -> u16 {
 pub(crate) fn push_streaming_thinking_lines(state: &TuiState, lines: &mut Vec<Line<'static>>) {
     let theme = &state.theme;
     if !state.turn.thinking_buf.is_empty() {
-        let line_count = state.turn.thinking_buf.lines().count().max(1);
+        let line_count = state.thinking_line_count();
         let dur_ms = state
             .turn
             .thinking_started_ms
@@ -188,14 +188,14 @@ pub(crate) fn push_streaming_thinking_lines(state: &TuiState, lines: &mut Vec<Li
                 format!("▾ Thinking ({dur} · {line_count} lines)"),
                 theme.thinking,
             )));
-            let tail: Vec<&str> = state.turn.thinking_buf.lines().collect();
-            let skip = tail.len().saturating_sub(8);
-            for raw in tail.into_iter().skip(skip) {
+            let start = lines.len();
+            for raw in state.turn.thinking_buf.lines().rev().take(8) {
                 lines.push(Line::from(vec![
                     Span::styled("  │ ", theme.dim),
                     Span::styled(raw.to_owned(), theme.thinking),
                 ]));
             }
+            lines[start..].reverse();
         } else {
             lines.push(Line::from(Span::styled(
                 format!("▸ Thinking ({dur} · {line_count} lines)"),

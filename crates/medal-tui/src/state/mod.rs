@@ -171,6 +171,7 @@ pub struct TuiState {
     md_scrollback_flush_count: usize,
     /// 活跃 Turn 运行状态。
     pub turn: TurnRuntimeState,
+    thinking_newlines: usize,
     /// 已提交至运行时但尚未收到 `TurnStarted` 的并发占位标记。
     pub turn_pending: bool,
     /// 是否正在执行手动上下文压缩。
@@ -244,6 +245,7 @@ impl TuiState {
             #[cfg(test)]
             md_scrollback_flush_count: 0,
             turn: TurnRuntimeState::default(),
+            thinking_newlines: 0,
             turn_pending: false,
             compacting: false,
             compacting_started_tick: 0,

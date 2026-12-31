@@ -1,5 +1,5 @@
 use std::fs::OpenOptions;
-use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -11,6 +11,10 @@ use crate::index::{
     FileStamp, IndexLoadState, SessionIndex, load_index_from_disk, lock_read_retry,
     session_file_key, sync_dir_best_effort, with_write_lock,
 };
+
+// 小日志在持锁期间只复制快照；大日志在读锁内逐行解析，避免整份原文与对象同时驻留。
+const SNAPSHOT_LIMIT: u64 = 1024 * 1024;
+const READ_BUFFER: usize = 64 * 1024;
 
 pub(super) struct DiscoveredSessionFile {
     pub(super) session_id: SessionId,
@@ -51,21 +55,23 @@ pub(super) fn load_entries_blocking(
     })?;
     let stamp = FileStamp::from_metadata(&meta);
 
-    let mut raw = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-    (&*guard)
-        .read_to_end(&mut raw)
-        .map_err(|err| StoreError::Io {
-            message: format!("failed to read '{}': {err}", path.display()),
-        })?;
-    drop(guard);
-
-    let (entries, _) = parse_jsonl_bytes(
-        session_id,
-        &raw,
-        recover_truncated_tail,
-        #[cfg(test)]
-        parse_count,
-    )?;
+    #[cfg(test)]
+    parse_count.fetch_add(1, Ordering::Relaxed);
+    let mut entries = Vec::new();
+    let collect = |entry| entries.push(entry);
+    if meta.len() <= SNAPSHOT_LIMIT {
+        let mut raw = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+        (&*guard)
+            .read_to_end(&mut raw)
+            .map_err(|err| StoreError::Io {
+                message: format!("failed to read '{}': {err}", path.display()),
+            })?;
+        drop(guard);
+        parse_jsonl(session_id, raw.as_slice(), recover_truncated_tail, collect)?;
+    } else {
+        let reader = BufReader::with_capacity(READ_BUFFER, &*guard);
+        parse_jsonl(session_id, reader, recover_truncated_tail, collect)?;
+    }
     Ok((entries, stamp))
 }
 
@@ -184,20 +190,28 @@ fn classify_nul_tail(line: &[u8], line_num: usize) -> Result<NulTailKind, StoreE
     }
 }
 
-/// 返回可恢复的记录及完整前缀字节数。按字节分行，允许断电发生在 UTF-8 字符内部或留下尾部 `\0` 块。
-fn parse_jsonl_bytes(
+/// 按字节逐行验证并返回可恢复前缀的字节数。尾部修复不保留已解析的历史。
+fn parse_jsonl(
     session_id: &SessionId,
-    raw: &[u8],
+    mut reader: impl BufRead,
     recover_truncated_tail: bool,
-    #[cfg(test)] parse_count: &AtomicUsize,
-) -> Result<(Vec<SessionEntry>, usize), StoreError> {
-    #[cfg(test)]
-    parse_count.fetch_add(1, Ordering::Relaxed);
-
-    let mut entries = Vec::new();
-    let mut offset = 0;
-    for (idx, line) in raw.split_inclusive(|b| *b == b'\n').enumerate() {
-        let line_num = idx + 1;
+    mut consume: impl FnMut(SessionEntry),
+) -> Result<u64, StoreError> {
+    let mut offset = 0u64;
+    let mut buffer = Vec::new();
+    let mut line_num = 0;
+    loop {
+        buffer.clear();
+        let len = reader
+            .read_until(b'\n', &mut buffer)
+            .map_err(|err| StoreError::Io {
+                message: format!("failed to read session '{session_id}': {err}"),
+            })?;
+        if len == 0 {
+            break;
+        }
+        line_num += 1;
+        let line = buffer.as_slice();
         if !line.iter().all(u8::is_ascii_whitespace) {
             match serde_json::from_slice::<SessionEntry>(line) {
                 Ok(entry) => {
@@ -210,7 +224,7 @@ fn parse_jsonl_bytes(
                             ),
                         });
                     }
-                    entries.push(entry);
+                    consume(entry);
                 }
                 Err(err) if recover_truncated_tail && !line.ends_with(b"\n") => {
                     if err.is_eof() {
@@ -232,8 +246,8 @@ fn parse_jsonl_bytes(
                                 line = line_num,
                                 "recovered complete trailing JSONL record before NUL tail block"
                             );
-                            entries.push(*entry);
-                            offset += valid_prefix_len;
+                            consume(*entry);
+                            offset += valid_prefix_len as u64;
                             break;
                         }
                         NulTailKind::Discardable => {
@@ -261,9 +275,9 @@ fn parse_jsonl_bytes(
                 }
             }
         }
-        offset += line.len();
+        offset += len as u64;
     }
-    Ok((entries, offset))
+    Ok(offset)
 }
 
 /// 在同一会话独占 OS 写锁下修复尾部。正常路径只检查最后一个字节，纯读取永不修改日志。
@@ -276,7 +290,8 @@ fn prepare_append_sync(
     let io_error = |err: std::io::Error| StoreError::Io {
         message: format!("failed to prepare session '{session_id}' for append: {err}"),
     };
-    if file.metadata().map_err(io_error)?.len() == 0 {
+    let file_len = file.metadata().map_err(io_error)?.len();
+    if file_len == 0 {
         return Ok(false);
     }
     file.seek(SeekFrom::End(-1)).map_err(io_error)?;
@@ -287,20 +302,22 @@ fn prepare_append_sync(
     }
 
     file.rewind().map_err(io_error)?;
-    let mut raw = Vec::new();
-    file.read_to_end(&mut raw).map_err(io_error)?;
-    let (_, valid_len) = parse_jsonl_bytes(
+    #[cfg(test)]
+    parse_count.fetch_add(1, Ordering::Relaxed);
+    let valid_len = parse_jsonl(
         session_id,
-        &raw,
+        BufReader::with_capacity(READ_BUFFER, &mut *file),
         recover_truncated_tail,
-        #[cfg(test)]
-        parse_count,
+        drop,
     )?;
-    if valid_len < raw.len() {
-        file.set_len(valid_len as u64).map_err(io_error)?;
+    if valid_len < file_len {
+        file.set_len(valid_len).map_err(io_error)?;
     }
-    file.seek(SeekFrom::End(0)).map_err(io_error)?;
-    if valid_len > 0 && raw[valid_len - 1] != b'\n' {
+    if valid_len > 0 {
+        file.seek(SeekFrom::End(-1)).map_err(io_error)?;
+        file.read_exact(&mut last_byte).map_err(io_error)?;
+    }
+    if valid_len > 0 && last_byte[0] != b'\n' {
         // 最后一条 JSON 完整写入（含裁去尾部 NUL 后恢复的记录）仅缺换行符时补齐 `\n`。
         file.write_all(b"\n").map_err(io_error)?;
     }
