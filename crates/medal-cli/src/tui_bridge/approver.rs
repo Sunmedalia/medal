@@ -3,13 +3,12 @@ use super::{BridgeCtx, current_terminal_width, slash::emit_slash_notice};
 use crate::{
     controller::SessionController,
     error::CliError,
-    reviewer::{Reviewer, claude, codex, pi},
+    reviewer::{Reviewer, codex, pi},
     tui_ops,
 };
 use medal_protocol::PolicyMode;
 use medal_tui::{QuickSelectItem, QuickSelectOverlayState, TuiEvent};
 
-const CLAUDE: &str = "tui-claude";
 const CODEX: &str = "tui-codex";
 const PI: &str = "tui-pi";
 const MEDAL: &str = "tui-medal";
@@ -39,12 +38,6 @@ const MANAGED_SOURCES: &[ManagedSource] = &[
         label: "Codex model",
         hint: "Choose from codex debug models",
         title: "Codex",
-    },
-    ManagedSource {
-        key: CLAUDE,
-        label: "Claude Code",
-        hint: "Choose haiku / sonnet / opus",
-        title: "Claude",
     },
 ];
 
@@ -109,8 +102,7 @@ fn choices(ctrl: &SessionController) -> QuickSelectOverlayState {
 fn cli_path<'a>(ctrl: &'a SessionController, source: &str) -> Option<&'a std::path::Path> {
     match (source, ctrl.cfg.approval.providers.get(source)) {
         (PI, Some(Reviewer::Pi { command, .. }))
-        | (CODEX, Some(Reviewer::Codex { command, .. }))
-        | (CLAUDE, Some(Reviewer::Claude { command, .. })) => command.as_deref(),
+        | (CODEX, Some(Reviewer::Codex { command, .. })) => command.as_deref(),
         _ => None,
     }
 }
@@ -133,8 +125,7 @@ fn build_model_choices_event(
         .into_iter()
         .map(|(provider, model)| {
             let is_active = match (source, current) {
-                (CLAUDE, Some(Reviewer::Claude { model: m, .. }))
-                | (CODEX, Some(Reviewer::Codex { model: m, .. })) => m == &model,
+                (CODEX, Some(Reviewer::Codex { model: m, .. })) => m == &model,
                 (
                     PI,
                     Some(Reviewer::Pi {
@@ -235,12 +226,6 @@ fn profile(
 ) -> Result<Reviewer, CliError> {
     let previous = ctrl.cfg.approval.providers.get(source);
     match (source, previous) {
-        (CLAUDE, None | Some(Reviewer::Claude { .. })) if provider == "claude" => {
-            Ok(Reviewer::Claude {
-                command: Some(claude::executable(&ctrl.cfg, cli_path(ctrl, CLAUDE))?),
-                model: model.to_owned(),
-            })
-        }
         (CODEX, None | Some(Reviewer::Codex { .. })) if provider == "codex" => {
             Ok(Reviewer::Codex {
                 command: Some(codex::executable(&ctrl.cfg, cli_path(ctrl, CODEX))?),
@@ -287,11 +272,6 @@ async fn select(ctx: &mut BridgeCtx, args: &str) -> Result<(), CliError> {
                 .map(|m| (m.provider_id, m.model_id))
                 .collect();
             let event = build_model_choices_event(&ctx.ctrl, MEDAL, models)?;
-            ctx.state.apply_tui_event(event, width);
-            return Ok(());
-        }
-        [":pick", CLAUDE] => {
-            let event = build_model_choices_event(&ctx.ctrl, CLAUDE, claude::models())?;
             ctx.state.apply_tui_event(event, width);
             return Ok(());
         }

@@ -10,14 +10,20 @@ Medal 默认使用原有人工审批流程。要让另一个模型逐次判断�
 - **Medal model** 从 Medal 中已配置的模型选择一个独立审批模型，使用用户级凭据与网关。
 - **Pi model** 调用本机 `pi --list-models` 获取目录，使用 Pi 自己的登录状态。输入提供商或模型名进行模糊搜索。列表中的模型可能受额度和服务状态限制。
 - **Codex model** 调用本机 `codex debug models` 列出可见模型，使用 Codex 自己的登录状态。输入模型名搜索。
-- **Claude Code** 直接选择 `haiku` / `sonnet` / `opus`，以只读无工具模式调用本机 `claude --print`，复用 Claude Code 自己的登录状态。
 - 已配置的命名审批器（含 `type = "cli"` 和 `type = "command"`）也会出现在菜单里，可以直接选择。
 
-选择后立即生效，执行模型保持不变。默认保存至 `~/.medal/config.toml`，显式指定 `--config` 时保存到该文件，`--ephemeral` 仅更改当前会话。图形菜单管理 `tui-medal`、`tui-pi`、`tui-codex` 和 `tui-claude`。直接输入带名字的 `/approver <name>` 只切换当前会话，输入 `/approver test [name]` 可以立即对任意审批器做一次无副作用的连通性干跑测试。
+选择后立即生效，执行模型保持不变。默认保存至 `~/.medal/config.toml`，显式指定 `--config` 时保存到该文件，`--ephemeral` 仅更改当前会话。图形菜单管理 `tui-medal`、`tui-pi` 和 `tui-codex`。直接输入带名字的 `/approver <name>` 只切换当前会话，输入 `/approver test [name]` 可以立即对任意审批器做一次无副作用的连通性干跑测试。
 
-## 3 行配置接入任意其他 Agent CLI（推荐：`type = "cli"`）
+## 接入任意其他 Agent（让 Medal 帮你配，或 3 行配置）
 
-想接入 **Gemini CLI、OpenCode、Ollama、Aider 或任意支持 stdin 的外部 Agent**，不需要自己写包装脚本，也不需要手动复制审批提示词。在 `~/.medal/config.toml` 中添加一个 `type = "cli"` 条目即可：
+Medal 内置了自描述的 `medal approver` 命令（`schema` / `test` / `add` / `list` / `remove`）和通用零脚本 `type = "cli"` 类型。你可以直接告诉 Medal（例如“帮我把本机的 claude / opencode / gemini 接入审批器”），Medal 会按以下步骤准确完成，无需内置固定预设：
+
+1. 运行 `medal approver schema` 获取准确配置规范，并检查目标 CLI 的 `--help` 确认本机版本的非交互与禁用工具参数；
+2. 运行 `medal approver test --command <cli> --arg ...` 无副作用干跑测试，若参数或输出有误会直接返回退出码、stderr 与 stdout 预览用于修正；
+3. 验证通过后通过 `medal approver add <name> --command <cli> --arg ...` 原子写入 `~/.medal/config.toml`（不覆盖其他配置和注释，可加 `--dry-run` 仅预览 TOML，或加 `--use` 设为默认）；
+4. 在当前会话运行 `/config reload` 和 `/approver <name>` 立即生效（自定义审批器也会自动出现在 `/approver` 菜单里）。
+
+手动配置 `type = "cli"` 时同样只需 3 行：
 
 - `command` 可以直接写命令名（自动在工作区外的 `PATH` 中查找），也可以写绝对路径。
 - Medal 会自动注入内置的审批系统提示词和 JSON 输出约束，并且兼容返回被 ` ```json ... ``` ` 包裹的响应：
@@ -25,49 +31,19 @@ Medal 默认使用原有人工审批流程。要让另一个模型逐次判断�
   - 若 `args` 中不含 `{system_prompt}`，Medal 会自动在 stdin 的 JSON 前附带内置审批提示词，适合没有 `--system-prompt` 参数的 CLI。
 - 默认安全传递 `HOME` 与过滤后的 `PATH`（排除了工作区及可写目录）；如需额外环境变量，可通过 `pass_env` 显式放行。
 
-以下是常见 Agent 的现成模板（按本机实际 CLI 参数微调即可）：
-
 ```toml
-# 1. Claude Code（也支持直接用内置 type = "claude" 或在 /approver 菜单里选）
-[approval.providers.claude-haiku]
-type = "claude"
-model = "haiku"
-# command = "/opt/homebrew/bin/claude"
-
-# 2. Gemini CLI（示例）
-[approval.providers.gemini]
+# 示例：支持 --system-prompt 的 CLI（如 Claude Code）
+[approval.providers.claude]
 type = "cli"
-command = "gemini"
-args = ["-p", ""]
-# pass_env = ["GEMINI_API_KEY"]
+command = "claude"
+args = ["--print", "--no-session-persistence", "--tools", "", "--disable-slash-commands", "--strict-mcp-config", "--setting-sources", "", "--permission-mode", "dontAsk", "--system-prompt", "{system_prompt}", "--model", "haiku"]
 
-# 3. OpenCode（示例）
+# 示例：仅从 stdin 读取提示词的 CLI（如 OpenCode / Ollama）
 [approval.providers.opencode]
 type = "cli"
 command = "opencode"
 args = ["run", "--standalone", "--model", "openai/gpt-5.4-mini"]
-
-# 4. 本地 Ollama（示例，无需 API Key）
-[approval.providers.local-qwen]
-type = "cli"
-command = "ollama"
-args = ["run", "qwen2.5-coder:7b"]
 ```
-
-保存后在 Medal 里执行 `/config reload`（或重启），再运行测试与启用：
-
-```text
-/approver test gemini
-/approver gemini
-```
-
-配置好之后，所有自定义条目也会自动出现在 `/approver` 交互菜单中。
-
-## 用 Claude Code 进行审批
-
-确认本机已登录 Claude Code（`claude auth status`），即可直接从 `/approver → Claude Code` 选择 `haiku`、`sonnet` 或 `opus`，或手动在 `~/.medal/config.toml` 配置 `type = "claude"`（模型可填别名或完整模型 ID）。
-
-每次审批启动独立的 `claude --print --no-session-persistence --tools "" --disable-slash-commands --strict-mcp-config --setting-sources "" --permission-mode dontAsk --permission-prompts none`，禁用工具、斜杠命令、MCP、Hooks 与项目配置，并通过 `--system-prompt` 与 stdin 隔离非可信 JSON 请求。继承 `HOME`、`CLAUDE_CONFIG_DIR` 与过滤后的 `PATH`。
 
 ## 用 Codex 进行审批
 

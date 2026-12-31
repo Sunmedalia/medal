@@ -10,8 +10,8 @@ use medal_provider::{ModelCatalog, WireProtocol, gateway::discover_gateway_model
 use crate::auth::{AuthStore, default_auth_path, load_auth_store_lenient};
 use crate::catalog_cache::{default_catalog_cache_path, default_medal_home, load_merged_catalog};
 use crate::cli::{
-    Cli, CliCommand, ConfigAction, ModelsAction, OutputFormatArg, SandboxAction, SessionsAction,
-    SkillsAction,
+    ApproverAction, Cli, CliCommand, ConfigAction, ModelsAction, OutputFormatArg, SandboxAction,
+    SessionsAction, SkillsAction,
 };
 use crate::commands::builtin::prepare_review_prompt;
 use crate::commands::discover_custom_commands;
@@ -29,8 +29,8 @@ use crate::resume::{
     apply_startup_resume_settings, handle_resume_subcommand, resolve_initial_resume_id,
 };
 use crate::subcommands::{
-    handle_config_command, handle_models_command, handle_sandbox_command, handle_sessions_command,
-    handle_skills_command, handle_update_command,
+    handle_approver_command, handle_config_command, handle_models_command, handle_sandbox_command,
+    handle_sessions_command, handle_skills_command, handle_update_command,
 };
 use crate::tui_bridge::run_tui_session;
 use crate::wiring::{
@@ -176,6 +176,10 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
         Some(CliCommand::Config { action }) => {
             handle_config_command(action.unwrap_or(ConfigAction::Show), &resolved);
             Ok(())
+        }
+        Some(CliCommand::Approver { action }) => {
+            handle_approver_command(action.unwrap_or(ApproverAction::List), &resolved, &catalog)
+                .await
         }
         Some(CliCommand::Skills { action }) => {
             handle_skills_command(action.unwrap_or(SkillsAction::List), &resolved)

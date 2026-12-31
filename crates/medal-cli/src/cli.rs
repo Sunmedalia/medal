@@ -336,6 +336,12 @@ pub enum CliCommand {
         #[command(subcommand)]
         action: Option<ConfigAction>,
     },
+    /// 查看、校验、测试或添加外部 Agent 委托审批器配置。
+    Approver {
+        /// 审批器管理子动作（省略时默认执行 `list`）。
+        #[command(subcommand)]
+        action: Option<ApproverAction>,
+    },
     /// 查看已发现的用户级与项目级 Agent Skills（`.medal/skills`、`.claude/skills`、`.agents/skills`）。
     Skills {
         /// Skills 管理子动作（省略时默认执行 `list`）。
@@ -454,6 +460,60 @@ pub enum ConfigAction {
     Show,
     /// 打印全局/项目配置文件、缓存及会话存储路径。
     Path,
+}
+
+/// `medal approver` 支持的子动作。
+#[derive(Debug, Clone, Subcommand)]
+pub enum ApproverAction {
+    /// 列出当前生效的审批器与已配置的命名审批器。
+    List,
+    /// 输出完整的 `[approval]` 配置规范、占位符规则与验证流程（供用户或 Agent 准确生成配置）。
+    Schema,
+    /// 校验并写入一个通用 `type = "cli"` 外部 Agent 审批器配置到用户配置（保留注释）。
+    Add {
+        /// 审批器名称（仅允许 ASCII 字母、数字、`_`、`-`、`.`，不能为 `human`）。
+        name: String,
+        /// 外部 Agent CLI 命令名（自动在工作区外 PATH 查找）或绝对路径。
+        #[arg(long)]
+        command: PathBuf,
+        /// 传给目标 CLI 的参数（可重复多次；包含 `{system_prompt}` 时自动替换为内置审批提示词）。
+        #[arg(long = "arg", allow_hyphen_values = true)]
+        args: Vec<String>,
+        /// 需要额外透传的环境变量名（可重复多次；`HOME` 与过滤后的 `PATH` 默认已安全传递）。
+        #[arg(long = "pass-env")]
+        pass_env: Vec<String>,
+        /// 可选的额外审批指令文件路径（必须位于工作区与可写目录之外）。
+        #[arg(long)]
+        instructions_file: Option<PathBuf>,
+        /// 保存后同时设为默认审批器（写入 `approval.provider = "<name>"`）。
+        #[arg(long = "use")]
+        set_default: bool,
+        /// 仅校验并打印将生成的 TOML 片段，不修改磁盘文件。
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// 无副作用干跑测试指定已配置审批器，或直接测试未落盘的 `--command`/`--arg` 候选参数。
+    Test {
+        /// 已配置的审批器名称（省略且未传 `--command` 时测试当前生效审批器）。
+        name: Option<String>,
+        /// 直接测试未落盘的外部 CLI 命令（不修改配置文件）。
+        #[arg(long)]
+        command: Option<PathBuf>,
+        /// 配合 `--command` 传入的参数列表（可重复多次，支持 `{system_prompt}`）。
+        #[arg(long = "arg", allow_hyphen_values = true)]
+        args: Vec<String>,
+        /// 配合 `--command` 透传的环境变量名（可重复多次）。
+        #[arg(long = "pass-env")]
+        pass_env: Vec<String>,
+        /// 配合 `--command` 附加的额外指令文件。
+        #[arg(long)]
+        instructions_file: Option<PathBuf>,
+    },
+    /// 从用户配置中移除指定命名审批器（若其为当前默认审批器则恢复为 `human`）。
+    Remove {
+        /// 要移除的审批器名称。
+        name: String,
+    },
 }
 
 /// `medal skills` 支持的子动作。

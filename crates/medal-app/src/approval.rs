@@ -82,6 +82,77 @@ impl CommandReviewer {
         }
         Ok(command)
     }
+
+    /// Execute the reviewer and return a detailed diagnostic message on failure (for self-tests).
+    pub async fn review_verbose(
+        &self,
+        request: &ApprovalRequest<'_>,
+    ) -> Result<(ReviewResponse, TokenUsage), String> {
+        let mut data = match &self.stdin_prefix {
+            Some(prefix) => {
+                let mut buf = prefix.as_bytes().to_vec();
+                serde_json::to_writer(&mut buf, request)
+                    .map_err(|err| format!("failed to serialize approval request: {err}"))?;
+                buf
+            }
+            None => serde_json::to_vec(request)
+                .map_err(|err| format!("failed to serialize approval request: {err}"))?,
+        };
+        data.push(b'\n');
+        let mut command = self
+            .process()
+            .map_err(|_| "invalid reviewer executable path".to_owned())?;
+        command.stderr(Stdio::piped());
+        let mut child = command
+            .spawn()
+            .map_err(|err| format!("failed to spawn '{}': {err}", self.executable.display()))?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "missing child stdin pipe".to_owned())?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "missing child stdout pipe".to_owned())?
+            .take(LIMIT as u64 + 1);
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| "missing child stderr pipe".to_owned())?;
+        let mut reply = Vec::new();
+        let write = async move {
+            stdin.write_all(&data).await?;
+            stdin.shutdown().await
+        };
+        let read = async {
+            stdout.read_to_end(&mut reply).await?;
+            if reply.len() > LIMIT {
+                return Err(std::io::Error::other(format!(
+                    "stdout exceeded {LIMIT} byte limit"
+                )));
+            }
+            Ok(())
+        };
+        let read_err = drain_bounded(stderr, STDERR_LOG_LIMIT);
+        let ((), (), stderr_bytes, status) = tokio::try_join!(write, read, read_err, child.wait())
+            .map_err(|err| format!("reviewer I/O failed: {err}"))?;
+        if !status.success() {
+            let stderr_preview = String::from_utf8_lossy(&stderr_bytes);
+            let trimmed = stderr_preview.trim();
+            return Err(if trimmed.is_empty() {
+                format!("exited with status {status}")
+            } else {
+                format!("exited with status {status}; stderr: {trimmed}")
+            });
+        }
+        let reply_str = std::str::from_utf8(&reply)
+            .map_err(|err| format!("stdout was not valid UTF-8: {err}"))?;
+        let parsed = parse_review_response(reply_str).map_err(|err| {
+            let preview: String = reply_str.trim().chars().take(240).collect();
+            format!("invalid JSON response ({err}); stdout preview: {preview:?}")
+        })?;
+        Ok((parsed, TokenUsage::default()))
+    }
 }
 
 #[async_trait]
@@ -94,80 +165,10 @@ impl ApprovalProvider for CommandReviewer {
         &self,
         request: &ApprovalRequest<'_>,
     ) -> Result<(ReviewResponse, TokenUsage), ReviewError> {
-        let mut data = match &self.stdin_prefix {
-            Some(prefix) => {
-                let mut buf = prefix.as_bytes().to_vec();
-                serde_json::to_writer(&mut buf, request).map_err(|err| {
-                    tracing::debug!(
-                        reviewer = %self.name,
-                        %err,
-                        "failed to serialize approval request"
-                    );
-                    ReviewError
-                })?;
-                buf
-            }
-            None => serde_json::to_vec(request).map_err(|err| {
-                tracing::debug!(reviewer = %self.name, %err, "failed to serialize approval request");
-                ReviewError
-            })?,
-        };
-        data.push(b'\n');
-        let mut command = self.process()?;
-        command.stderr(Stdio::piped());
-        let mut child = command.spawn().map_err(|err| {
-            tracing::debug!(reviewer = %self.name, %err, "failed to spawn command reviewer");
+        self.review_verbose(request).await.map_err(|detail| {
+            tracing::debug!(reviewer = %self.name, %detail, "command reviewer failed");
             ReviewError
-        })?;
-        let mut stdin = child.stdin.take().ok_or(ReviewError)?;
-        let mut stdout = child
-            .stdout
-            .take()
-            .ok_or(ReviewError)?
-            .take(LIMIT as u64 + 1);
-        let stderr = child.stderr.take().ok_or(ReviewError)?;
-        let mut reply = Vec::new();
-        let write = async move {
-            stdin.write_all(&data).await?;
-            stdin.shutdown().await
-        };
-        let read = async {
-            stdout.read_to_end(&mut reply).await?;
-            if reply.len() > LIMIT {
-                return Err(std::io::Error::other("oversized reply"));
-            }
-            Ok(())
-        };
-        let read_err = drain_bounded(stderr, STDERR_LOG_LIMIT);
-        let ((), (), stderr_bytes, status) = tokio::try_join!(write, read, read_err, child.wait())
-            .map_err(|err| {
-                tracing::debug!(reviewer = %self.name, %err, "command reviewer I/O failed");
-                ReviewError
-            })?;
-        if !status.success() {
-            let stderr_preview = String::from_utf8_lossy(&stderr_bytes);
-            tracing::debug!(
-                reviewer = %self.name,
-                status = ?status.code(),
-                stderr = %stderr_preview.trim(),
-                "command reviewer exited unsuccessfully"
-            );
-            return Err(ReviewError);
-        }
-        let reply_str = std::str::from_utf8(&reply).map_err(|err| {
-            tracing::debug!(reviewer = %self.name, %err, "command reviewer returned non-UTF-8");
-            ReviewError
-        })?;
-        let parsed = parse_review_response(reply_str).map_err(|err| {
-            tracing::debug!(
-                reviewer = %self.name,
-                %err,
-                bytes = reply.len(),
-                "command reviewer returned invalid JSON"
-            );
-            ReviewError
-        })?;
-        Ok((parsed, TokenUsage::default()))
+        })
     }
 }
 

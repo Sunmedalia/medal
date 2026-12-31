@@ -741,9 +741,10 @@ pub(super) async fn handle_approver<S: CommandSink>(
             if parts.next().is_some() {
                 return Err(CliError::Config("Usage: /approver test [name]".into()));
             }
-            let audit = crate::reviewer::dry_run_test(ctx.cfg, ctx.catalog, &target).await?;
+            let summary =
+                crate::reviewer::dry_run_saved_verbose(ctx.cfg, ctx.catalog, &target).await?;
             ctx.renderer
-                .write_notice(&format!("Approver test '{target}' · {audit}"))?;
+                .write_notice(&format!("Approver test '{target}' · {summary}"))?;
             return Ok(CommandAction::Continue);
         }
         let reviewer = crate::reviewer::build(ctx.cfg, Some(ctx.catalog), raw)?;

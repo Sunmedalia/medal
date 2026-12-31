@@ -7,7 +7,9 @@ use medal_store::JsonlSessionStore;
 
 use crate::auth::default_auth_path;
 use crate::catalog_cache::sync_models_dev_cache;
-use crate::cli::{ConfigAction, ModelsAction, SandboxAction, SessionsAction, SkillsAction};
+use crate::cli::{
+    ApproverAction, ConfigAction, ModelsAction, SandboxAction, SessionsAction, SkillsAction,
+};
 use crate::commands::builtin::{format_config_report, format_skill_detail, format_skills_list};
 use crate::config::{self, default_global_config_path};
 use crate::error::CliError;
@@ -482,4 +484,127 @@ pub(crate) async fn handle_update_command(
         }
     }
     Ok(())
+}
+
+fn print_approver_list(cfg: &config::ResolvedConfig, config_path: &std::path::Path) {
+    let s = &cfg.approval;
+    println!("Active approver:  {}", s.label());
+    println!("Config file:      {}", config_path.display());
+    println!(
+        "Policy:           timeout={}s, on_timeout={:?}, on_error={:?}, on_escalate={:?}, on_restricted={:?}",
+        s.timeout_secs, s.on_timeout, s.on_error, s.on_escalate, s.on_restricted
+    );
+    if s.providers.is_empty() {
+        println!("Profiles:         (none; run 'medal approver schema' to add one)");
+    } else {
+        println!("Profiles:");
+        for (name, reviewer) in &s.providers {
+            let marker = if s.provider == *name { "*" } else { " " };
+            println!("  {marker} {name:<18} {}", reviewer.description());
+        }
+    }
+}
+
+pub(crate) async fn handle_approver_command(
+    action: ApproverAction,
+    cfg: &config::ResolvedConfig,
+    catalog: &ModelCatalog,
+) -> Result<(), CliError> {
+    let config_path = cfg
+        .explicit_config_path
+        .clone()
+        .unwrap_or_else(default_global_config_path);
+    match action {
+        ApproverAction::List => {
+            print_approver_list(cfg, &config_path);
+            Ok(())
+        }
+        ApproverAction::Schema => {
+            print!("{}", crate::reviewer::approver_schema_text(&config_path));
+            Ok(())
+        }
+        ApproverAction::Add {
+            name,
+            command,
+            args,
+            pass_env,
+            instructions_file,
+            set_default,
+            dry_run,
+        } => {
+            let profile = crate::reviewer::build_validated_cli_profile(
+                cfg,
+                &name,
+                command,
+                args,
+                pass_env,
+                instructions_file,
+            )?;
+            let toml_body = toml::to_string(&profile)
+                .map_err(|e| CliError::Parse(format!("failed to serialize profile: {e}")))?;
+            if dry_run {
+                println!("[approval.providers.{name}]\n{toml_body}");
+                if set_default {
+                    println!("[approval]\nprovider = {name:?}");
+                }
+                return Ok(());
+            }
+            config::upsert_approver_profile(&config_path, &name, Some(&profile), set_default)?;
+            println!(
+                "Saved approver '{name}' ({}) to {}{}",
+                profile.description(),
+                config_path.display(),
+                if set_default {
+                    " and set as default"
+                } else {
+                    ""
+                }
+            );
+            println!("Verify with: medal approver test {name}");
+            Ok(())
+        }
+        ApproverAction::Test {
+            name,
+            command,
+            args,
+            pass_env,
+            instructions_file,
+        } => {
+            if let Some(cmd) = command {
+                let label = name.as_deref().unwrap_or("candidate");
+                let (resp, latency_ms) = crate::reviewer::dry_run_test_cli_verbose(
+                    cfg,
+                    label,
+                    &cmd,
+                    &args,
+                    &pass_env,
+                    instructions_file.as_deref(),
+                )
+                .await?;
+                println!(
+                    "OK · {} · {:?} ({latency_ms}ms) {}",
+                    cmd.display(),
+                    resp.decision,
+                    resp.reason
+                );
+                return Ok(());
+            }
+            let target = name.unwrap_or_else(|| cfg.approval.provider.clone());
+            let summary = crate::reviewer::dry_run_saved_verbose(cfg, catalog, &target).await?;
+            println!("OK · {summary}");
+            Ok(())
+        }
+        ApproverAction::Remove { name } => {
+            crate::reviewer::validate_profile_name(&name)?;
+            if config::remove_approver_profile(&config_path, &name)? {
+                println!("Removed approver '{name}' from {}", config_path.display());
+            } else {
+                println!(
+                    "Approver '{name}' was not found in {}",
+                    config_path.display()
+                );
+            }
+            Ok(())
+        }
+    }
 }
