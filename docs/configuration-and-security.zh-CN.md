@@ -73,7 +73,7 @@ medal models sync
 配置文件位于全局 `~/.medal/config.toml` 或工作区 `<workspace>/.medal.toml`。
 
 - **项目配置信任机制**：默认忽略工作区 `.medal.toml`；确认内容可信后，通过 `medal --trust-project-config` 在本次运行启用项目配置与项目级自定义命令覆盖（`--config <path>` 仅加载显式指定的配置文件）。
-- **TUI 设置写盘规则**：在 TUI 中通过 `/settings` 或 `/statusbar` 修改配置时，使用 `toml_edit` 无损持久化至 `~/.medal/config.toml`（保留注释与其他键）；若启动时传入 `--config <path>` 则只写入该文件；`--ephemeral` 模式下仅内存生效不写盘。通过 `--full-auto`、`--sandbox` 或 `--no-sandbox` 指定的沙箱状态在本次会话中锁定。
+- **TUI 设置写盘规则**：在 TUI 中通过 `/settings`、`/fullscreen`（`/fs`）或 `/statusbar` 修改配置时，使用 `toml_edit` 无损持久化至 `~/.medal/config.toml`（保留注释与其他键）；若启动时传入 `--config <path>` 则只写入该文件；`--ephemeral` 模式下仅内存生效不写盘。通过 `--full-auto`、`--sandbox` 或 `--no-sandbox` 指定的沙箱状态在本次会话中锁定。
 - **凭据存储**：`/login` 将密钥保存到 `~/.medal/auth.json`（要求 `HOME` 为绝对路径）。更换网关地址时请重新输入密钥或先 `/logout <provider>` 移除旧凭据；若凭据文件损坏，可先用 `/doctor` 备份并修复。
 
 配置生效优先级（由高到低）：

@@ -421,3 +421,200 @@ fn adjacent_delta_merging_preserves_turn_approval_and_lifecycle_boundaries() {
         ]
     );
 }
+
+fn build_fullscreen_test_session<'a>(
+    cfg_path: &'a Path,
+    args: &'a [&'a str],
+    initial_global: Option<crate::config::FileConfig>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = (SessionController, TuiState)> + 'a>> {
+    Box::pin(async move {
+        use clap::Parser;
+
+        use crate::auth::AuthStore;
+        use crate::cli::Cli;
+        use crate::config::resolve_config_with_auth;
+
+        let cli = Cli::parse_from(args);
+        let catalog = ModelCatalog::builtin();
+        let auth = AuthStore::new();
+        let cfg = resolve_config_with_auth(
+            &cli,
+            initial_global.clone(),
+            None,
+            &catalog,
+            false,
+            &auth,
+            |_| None,
+        )
+        .unwrap();
+        let wired = crate::wiring::spawn_wired_session_with_options(
+            &cfg,
+            crate::wiring::build_provider_for_interactive(&cfg)
+                .unwrap()
+                .0,
+            None,
+            None,
+            &crate::wiring::SessionWiringOptions::default(),
+        )
+        .await
+        .unwrap();
+        let mut ctrl = SessionController::with_auth_and_issues(
+            wired,
+            cfg,
+            initial_global,
+            None,
+            catalog,
+            auth,
+            true,
+            Vec::new(),
+        );
+        ctrl.global_config_path = cfg_path.to_path_buf();
+        let snap = ctrl.wired.handle.status().await.unwrap();
+        let state = TuiState::new(
+            build_tui_config(&ctrl),
+            build_session_info(&ctrl, &snap).await,
+            Vec::new(),
+            Vec::new(),
+            100,
+        );
+        (ctrl, state)
+    })
+}
+
+#[tokio::test]
+async fn fullscreen_slash_persists_across_restarts() {
+    use crate::config::load_toml_file;
+
+    let tmp = tempdir().unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    std::fs::write(&cfg_path, "# user comment\n[tui]\nmouse_scroll = true\n").unwrap();
+
+    // 1. Initial launch starts inline; `/fullscreen` enters fullscreen and saves to config.toml
+    let initial_global = load_toml_file(&cfg_path).unwrap();
+    let (mut ctrl, mut state) =
+        build_fullscreen_test_session(&cfg_path, &["medal", "--no-sandbox"], initial_global).await;
+    assert!(!state.is_fullscreen());
+    assert!(!ctrl.cfg.tui.fullscreen);
+
+    let (acts, notice, is_error) = apply_fullscreen_slash_command("", &mut ctrl, &mut state, 100);
+    assert!(!is_error, "{notice}");
+    assert!(notice.contains("saved"), "{notice}");
+    assert_eq!(
+        acts,
+        vec![TuiAction::EnterFullscreen {
+            mouse_capture: true
+        }]
+    );
+    assert!(state.is_fullscreen());
+    assert!(ctrl.cfg.tui.fullscreen);
+    let raw = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(raw.contains("# user comment"), "{raw}");
+    assert!(raw.contains("fullscreen = true"), "{raw}");
+    assert!(raw.contains("mouse_scroll = true"), "{raw}");
+    ctrl.wired.shutdown().await;
+
+    // 2. Subsequent launch without `--fullscreen` automatically starts in fullscreen
+    let reloaded = load_toml_file(&cfg_path).unwrap();
+    let (mut ctrl2, mut state2) =
+        build_fullscreen_test_session(&cfg_path, &["medal", "--no-sandbox"], reloaded).await;
+    assert!(ctrl2.cfg.tui.fullscreen);
+    assert!(state2.is_fullscreen());
+
+    // 3. `/fullscreen off` leaves fullscreen and persists `fullscreen = false`
+    let (acts, notice, is_error) =
+        apply_fullscreen_slash_command("off", &mut ctrl2, &mut state2, 100);
+    assert!(!is_error, "{notice}");
+    assert_eq!(acts, vec![TuiAction::LeaveFullscreen]);
+    assert!(!state2.is_fullscreen());
+    assert!(!ctrl2.cfg.tui.fullscreen);
+    let raw_off = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(raw_off.contains("fullscreen = false"), "{raw_off}");
+    ctrl2.wired.shutdown().await;
+
+    // 4. Subsequent launch after `/fullscreen off` starts inline again
+    let reloaded_off = load_toml_file(&cfg_path).unwrap();
+    let (ctrl3, state3) =
+        build_fullscreen_test_session(&cfg_path, &["medal", "--no-sandbox"], reloaded_off.clone())
+            .await;
+    assert!(!ctrl3.cfg.tui.fullscreen);
+    assert!(!state3.is_fullscreen());
+    ctrl3.wired.shutdown().await;
+
+    // 5. Started via CLI `--fullscreen` while disk has `fullscreen = false`: explicit `/fs on` saves
+    let (mut ctrl4, mut state4) = build_fullscreen_test_session(
+        &cfg_path,
+        &["medal", "--no-sandbox", "--fullscreen"],
+        reloaded_off,
+    )
+    .await;
+    assert!(state4.is_fullscreen());
+    let (acts, notice, is_error) =
+        apply_fullscreen_slash_command("on", &mut ctrl4, &mut state4, 100);
+    assert!(!is_error, "{notice}");
+    assert_eq!(acts, [] as [TuiAction; 0]);
+    assert!(notice.contains("saved"), "{notice}");
+    assert!(
+        std::fs::read_to_string(&cfg_path)
+            .unwrap()
+            .contains("fullscreen = true")
+    );
+    ctrl4.wired.shutdown().await;
+}
+
+#[tokio::test]
+async fn fullscreen_slash_respects_ephemeral_and_invalid_config_errors() {
+    use crate::config::load_toml_file;
+    use crate::doctor::StartupIssue;
+
+    let tmp = tempdir().unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    std::fs::write(&cfg_path, "[tui]\nfullscreen = true\n").unwrap();
+
+    // 1. `--ephemeral` toggles live without modifying config.toml
+    let reloaded_on = load_toml_file(&cfg_path).unwrap();
+    let (mut ctrl, mut state) = build_fullscreen_test_session(
+        &cfg_path,
+        &["medal", "--no-sandbox", "--ephemeral"],
+        reloaded_on,
+    )
+    .await;
+    assert!(state.is_fullscreen());
+    let (acts, notice, is_error) =
+        apply_fullscreen_slash_command("off", &mut ctrl, &mut state, 100);
+    assert!(!is_error, "{notice}");
+    assert!(notice.contains("--ephemeral"), "{notice}");
+    assert_eq!(acts, vec![TuiAction::LeaveFullscreen]);
+    assert!(!state.is_fullscreen());
+    assert!(!ctrl.cfg.tui.fullscreen);
+    assert!(
+        std::fs::read_to_string(&cfg_path)
+            .unwrap()
+            .contains("fullscreen = true")
+    );
+    ctrl.wired.shutdown().await;
+
+    // 2. Invalid global config still switches fullscreen live and reports save failure
+    let reloaded_for_err = load_toml_file(&cfg_path).unwrap();
+    let (mut ctrl2, mut state2) =
+        build_fullscreen_test_session(&cfg_path, &["medal", "--no-sandbox"], reloaded_for_err)
+            .await;
+    ctrl2
+        .startup_issues
+        .push(StartupIssue::InvalidGlobalConfig {
+            path: cfg_path.clone(),
+            error: "broken toml".to_owned(),
+        });
+    let (acts, notice, is_error) =
+        apply_fullscreen_slash_command("off", &mut ctrl2, &mut state2, 100);
+    assert!(is_error, "{notice}");
+    assert!(notice.contains("not saved"), "{notice}");
+    assert_eq!(acts, vec![TuiAction::LeaveFullscreen]);
+    assert!(!state2.is_fullscreen());
+    assert!(!ctrl2.cfg.tui.fullscreen);
+    assert!(
+        std::fs::read_to_string(&cfg_path)
+            .unwrap()
+            .contains("fullscreen = true")
+    );
+    ctrl2.wired.shutdown().await;
+}

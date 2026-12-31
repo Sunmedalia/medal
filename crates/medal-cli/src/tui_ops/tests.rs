@@ -466,9 +466,19 @@ async fn apply_theme_setting_preserves_custom_overrides_blocks_project_leak_and_
         .unwrap();
     assert!(eph_msg.contains("--ephemeral"), "{eph_msg}");
     assert_eq!(ctrl.cfg.tui_theme.preset, ThemePreset::Truecolor);
+    let eph_fs_msg = ctrl
+        .apply_and_save_setting("fullscreen", "true", &mut sink)
+        .await
+        .unwrap();
+    assert!(eph_fs_msg.contains("--ephemeral"), "{eph_fs_msg}");
+    assert!(ctrl.cfg.tui.fullscreen);
     let disk_after_eph = std::fs::read_to_string(&cfg_path).unwrap();
     assert!(
         disk_after_eph.contains("preset = \"light\""),
+        "{disk_after_eph}"
+    );
+    assert!(
+        disk_after_eph.contains("fullscreen = false"),
         "{disk_after_eph}"
     );
 }

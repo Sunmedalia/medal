@@ -324,6 +324,10 @@ impl TuiState {
             self.autocomplete.clear();
             return Vec::new();
         }
+        if self.is_fullscreen() && self.fullscreen.close_prompt_rail() {
+            self.esc_arm_until_tick = None;
+            return Vec::new();
+        }
         if self.is_fullscreen()
             && !self.is_busy()
             && !self.compacting

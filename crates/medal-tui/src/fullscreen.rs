@@ -33,6 +33,7 @@ use crate::wrap::{
 const DOUBLE_CLICK_MS: u64 = 450;
 
 mod layout;
+mod prompt_rail;
 mod scroll;
 mod selection;
 #[cfg(test)]
@@ -41,6 +42,7 @@ pub use layout::render_fullscreen_workspace;
 #[cfg(test)]
 use layout::render_transcript_pane_indexed;
 pub(crate) use layout::status_bar_view_from_state;
+use prompt_rail::{PromptRailState, RailScrubState, ScrollbarDragState, ScrollbarGeometry};
 use selection::apply_selection_highlight;
 pub use selection::{TextPoint, TextSelection};
 /// `/fullscreen` 历史对话区处理鼠标交互后的状态归约结果。
@@ -63,6 +65,8 @@ pub enum FullscreenMouseOutcome {
     },
     /// 点击了 `[Inspect]` / `[Open Drawer]` 胶囊，需打开 Stage 2 `ToolInspector` 聚焦指定条目。
     OpenInspector(usize),
+    /// 显示简短的状态轻提示（如空会话双击滚动条时提示暂无用户输入）。
+    Toast(String),
 }
 
 /// `/fullscreen` 下键盘 `Alt+E` 展开/收起可见条目的归约结果。
@@ -134,6 +138,15 @@ impl TranscriptLineCache {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ScrollbarClickRecord {
+    elapsed_ms: u64,
+    row: u16,
+    pre_scroll: usize,
+    pre_follow_tail: bool,
+    clicked_track: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PointerPressState {
     anchor: TextPoint,
     dragged: bool,
@@ -161,6 +174,10 @@ pub struct FullscreenState {
     pub expanded_live_tools: BTreeSet<ToolCallId>,
     last_pane_rect: Rect,
     scroll_hint_rect: Rect,
+    scrollbar_geom: Option<ScrollbarGeometry>,
+    scrollbar_drag: Option<ScrollbarDragState>,
+    last_scrollbar_click: Option<ScrollbarClickRecord>,
+    prompt_rail: PromptRailState,
     line_cache: Option<TranscriptLineCache>,
     streaming_cache: IncrementalMarkdownCache,
     last_thinking_lines: Vec<Line<'static>>,
@@ -185,6 +202,10 @@ impl Default for FullscreenState {
             expanded_live_tools: BTreeSet::new(),
             last_pane_rect: Rect::ZERO,
             scroll_hint_rect: Rect::ZERO,
+            scrollbar_geom: None,
+            scrollbar_drag: None,
+            last_scrollbar_click: None,
+            prompt_rail: PromptRailState::default(),
             line_cache: None,
             streaming_cache: IncrementalMarkdownCache::default(),
             last_thinking_lines: Vec::new(),
@@ -199,16 +220,36 @@ impl Default for FullscreenState {
 }
 
 impl FullscreenState {
+    /// 当前侧边输入横条导览栏是否处于展开状态。
+    pub const fn is_prompt_rail_open(&self) -> bool {
+        self.prompt_rail.open
+    }
+
+    /// 是否需要接收终端 `MouseEventKind::Moved` 悬停移动事件。
+    pub const fn wants_mouse_move(&self) -> bool {
+        self.prompt_rail.open
+    }
+
+    /// 收起侧边输入横条导览栏；若原本处于展开态则返回 `true`。
+    pub fn close_prompt_rail(&mut self) -> bool {
+        self.prompt_rail.close()
+    }
+
     /// 清空已缓存的历史视觉行与选区（例如会话切换或 `/rewind` 后调用）。
     pub fn invalidate_cache(&mut self) {
         self.expanded_entries.clear();
         self.expanded_live_tools.clear();
+        self.prompt_rail.close();
         self.invalidate_rendered_lines();
     }
 
     /// 仅清空已缓存视觉行与选区，保留用户的条目展开状态（供切换行号等渲染偏好时调用）。
     pub fn invalidate_rendered_lines(&mut self) {
         self.scroll_hint_rect = Rect::ZERO;
+        self.scrollbar_geom = None;
+        self.scrollbar_drag = None;
+        self.last_scrollbar_click = None;
+        self.prompt_rail.reset_transient();
         self.line_cache = None;
         self.streaming_cache.clear();
         self.last_thinking_lines.clear();
@@ -265,9 +306,10 @@ impl FullscreenState {
         elapsed_ms: u64,
     ) -> FullscreenMouseOutcome {
         match mouse.kind {
+            MouseEventKind::Moved => self.handle_mouse_move(mouse),
             MouseEventKind::ScrollUp => self.handle_wheel_scroll(mouse, true),
             MouseEventKind::ScrollDown => self.handle_wheel_scroll(mouse, false),
-            MouseEventKind::Down(MouseButton::Left) => self.handle_left_down(mouse),
+            MouseEventKind::Down(MouseButton::Left) => self.handle_left_down(mouse, elapsed_ms),
             MouseEventKind::Drag(MouseButton::Left) => self.handle_left_drag(mouse),
             MouseEventKind::Up(MouseButton::Left) => {
                 self.handle_left_up(mouse, transcript, theme, expand_cfg, elapsed_ms)
@@ -276,8 +318,47 @@ impl FullscreenState {
         }
     }
 
+    fn handle_mouse_move(&mut self, mouse: MouseEvent) -> FullscreenMouseOutcome {
+        if !self.prompt_rail.open {
+            return FullscreenMouseOutcome::None;
+        }
+        let pos = (mouse.column, mouse.row).into();
+        if self.prompt_rail.rail_rect.contains(pos) {
+            let next = self.prompt_rail.slot_at_row(mouse.row);
+            if next != self.prompt_rail.hovered_idx {
+                self.prompt_rail.hovered_idx = next;
+                return FullscreenMouseOutcome::Redraw;
+            }
+            return FullscreenMouseOutcome::None;
+        }
+        if self
+            .prompt_rail
+            .preview_hover_contains(mouse.column, mouse.row)
+        {
+            return FullscreenMouseOutcome::None;
+        }
+        if self.prompt_rail.hovered_idx.take().is_some() {
+            FullscreenMouseOutcome::Redraw
+        } else {
+            FullscreenMouseOutcome::None
+        }
+    }
+
     fn handle_wheel_scroll(&mut self, mouse: MouseEvent, up: bool) -> FullscreenMouseOutcome {
         self.last_click = None;
+        self.last_scrollbar_click = None;
+        if self.prompt_rail.open
+            && self
+                .prompt_rail
+                .rail_rect
+                .contains((mouse.column, mouse.row).into())
+        {
+            if self.prompt_rail.scroll_rail(up, 2) {
+                self.prompt_rail.sync_hover_after_rail_scroll(mouse.row, up);
+                return FullscreenMouseOutcome::Redraw;
+            }
+            return FullscreenMouseOutcome::None;
+        }
         if up {
             self.scroll_up(3);
         } else {
@@ -307,7 +388,7 @@ impl FullscreenState {
         FullscreenMouseOutcome::Redraw
     }
 
-    fn handle_left_down(&mut self, mouse: MouseEvent) -> FullscreenMouseOutcome {
+    fn handle_left_down(&mut self, mouse: MouseEvent, elapsed_ms: u64) -> FullscreenMouseOutcome {
         // 仅在此处按下时跳转，拖选历史后在提示上松开仍按原逻辑复制。
         if !self.follow_tail
             && self
@@ -316,9 +397,19 @@ impl FullscreenState {
         {
             self.clear_selection();
             self.last_click = None;
+            self.last_scrollbar_click = None;
             self.jump_bottom();
             return FullscreenMouseOutcome::Redraw;
         }
+        if self.prompt_rail.open {
+            return self.handle_prompt_rail_left_down(mouse, elapsed_ms);
+        }
+        if let Some(geom) = self.scrollbar_geom
+            && geom.contains(mouse.column, mouse.row)
+        {
+            return self.handle_scrollbar_left_down(geom, mouse.row);
+        }
+        self.last_scrollbar_click = None;
         let pane = self.last_pane_rect;
         let in_pane = pane.width > 0
             && pane.height > 0
@@ -347,7 +438,163 @@ impl FullscreenState {
         }
     }
 
+    fn handle_scrollbar_left_down(
+        &mut self,
+        geom: ScrollbarGeometry,
+        row: u16,
+    ) -> FullscreenMouseOutcome {
+        self.clear_selection();
+        self.last_click = None;
+        let pre_click_scroll = self.scroll;
+        let pre_click_follow_tail = self.follow_tail;
+        let rel_row = geom.rel_row_clamped(row);
+        let (grab_offset, clicked_track) = if geom.is_scrollable() {
+            if geom.hits_thumb(rel_row) {
+                (rel_row.saturating_sub(geom.thumb_top), false)
+            } else {
+                let target = geom.scroll_for_track_click(rel_row);
+                self.scroll_to(target);
+                (geom.thumb_h / 2, true)
+            }
+        } else {
+            (0, false)
+        };
+        self.scrollbar_drag = Some(ScrollbarDragState {
+            grab_offset,
+            dragged: false,
+            clicked_track,
+            pre_click_scroll,
+            pre_click_follow_tail,
+            press_row: row,
+        });
+        FullscreenMouseOutcome::Redraw
+    }
+
+    fn handle_prompt_rail_left_down(
+        &mut self,
+        mouse: MouseEvent,
+        elapsed_ms: u64,
+    ) -> FullscreenMouseOutcome {
+        let pos = (mouse.column, mouse.row).into();
+        if self.prompt_rail.rail_rect.contains(pos) {
+            self.clear_selection();
+            self.last_click = None;
+            if self.prompt_rail.has_overflow_arrows {
+                if mouse.row == self.prompt_rail.rail_rect.y {
+                    self.prompt_rail.last_rail_click = None;
+                    if self.prompt_rail.scroll_rail(true, 3) {
+                        self.prompt_rail
+                            .sync_hover_after_rail_scroll(mouse.row, true);
+                    }
+                    return FullscreenMouseOutcome::Redraw;
+                }
+                if mouse.row == self.prompt_rail.rail_rect.bottom().saturating_sub(1) {
+                    self.prompt_rail.last_rail_click = None;
+                    if self.prompt_rail.scroll_rail(false, 3) {
+                        self.prompt_rail
+                            .sync_hover_after_rail_scroll(mouse.row, false);
+                    }
+                    return FullscreenMouseOutcome::Redraw;
+                }
+            }
+            if let Some((prev_ms, prev_row)) = self.prompt_rail.last_rail_click
+                && elapsed_ms.saturating_sub(prev_ms) <= DOUBLE_CLICK_MS
+                && prev_row.abs_diff(mouse.row) <= 1
+            {
+                self.prompt_rail.close();
+                return FullscreenMouseOutcome::Redraw;
+            }
+            self.prompt_rail.scrub = RailScrubState::Pressed;
+            self.prompt_rail.hovered_idx = self.prompt_rail.slot_at_row_clamped(mouse.row);
+            return FullscreenMouseOutcome::Redraw;
+        }
+        if self.prompt_rail.preview_rect.contains(pos) {
+            self.prompt_rail.last_rail_click = None;
+            if let Some(idx) = self.prompt_rail.hovered_idx
+                && let Some(entry) = self.prompt_rail.entries.get(idx).copied()
+            {
+                self.scroll_to(entry.start_line);
+                return FullscreenMouseOutcome::Redraw;
+            }
+            return FullscreenMouseOutcome::None;
+        }
+        self.prompt_rail.close();
+        FullscreenMouseOutcome::Redraw
+    }
+
+    fn open_prompt_rail(&mut self, transcript: &TranscriptLog) -> FullscreenMouseOutcome {
+        self.prompt_rail.sync_entries(
+            self.line_cache.as_ref(),
+            transcript,
+            self.scroll,
+            self.last_pane_height,
+        );
+        if self.prompt_rail.entries.is_empty() {
+            return FullscreenMouseOutcome::Toast("No user prompts yet".to_owned());
+        }
+        self.prompt_rail.open = true;
+        self.prompt_rail.scrub = RailScrubState::Idle;
+        self.prompt_rail.last_rail_click = None;
+        let initial = self
+            .prompt_rail
+            .active_idx
+            .unwrap_or_else(|| self.prompt_rail.entries.len().saturating_sub(1));
+        self.prompt_rail.hovered_idx = Some(initial);
+        let approx_cap = self.last_pane_height.saturating_sub(2).max(1);
+        self.prompt_rail.ensure_index_visible(initial, approx_cap);
+        FullscreenMouseOutcome::Redraw
+    }
+
+    fn handle_prompt_rail_drag(&mut self, mouse: MouseEvent) -> FullscreenMouseOutcome {
+        if self.prompt_rail.has_overflow_arrows {
+            if mouse.row <= self.prompt_rail.rail_rect.y && self.prompt_rail.scroll_rail(true, 1) {
+                self.prompt_rail.hovered_idx = Some(self.prompt_rail.rail_scroll);
+                self.prompt_rail.scrub = RailScrubState::Dragged;
+                return FullscreenMouseOutcome::Redraw;
+            }
+            if mouse.row >= self.prompt_rail.rail_rect.bottom().saturating_sub(1)
+                && self.prompt_rail.scroll_rail(false, 1)
+            {
+                let cap = self.prompt_rail.visible_capacity().max(1);
+                let bot = self
+                    .prompt_rail
+                    .rail_scroll
+                    .saturating_add(cap.saturating_sub(1))
+                    .min(self.prompt_rail.entries.len().saturating_sub(1));
+                self.prompt_rail.hovered_idx = Some(bot);
+                self.prompt_rail.scrub = RailScrubState::Dragged;
+                return FullscreenMouseOutcome::Redraw;
+            }
+        }
+        let next = self.prompt_rail.slot_at_row_clamped(mouse.row);
+        if next != self.prompt_rail.hovered_idx {
+            self.prompt_rail.hovered_idx = next;
+            self.prompt_rail.scrub = RailScrubState::Dragged;
+            return FullscreenMouseOutcome::Redraw;
+        }
+        FullscreenMouseOutcome::None
+    }
+
     fn handle_left_drag(&mut self, mouse: MouseEvent) -> FullscreenMouseOutcome {
+        if self.prompt_rail.open && self.prompt_rail.is_scrubbing() {
+            return self.handle_prompt_rail_drag(mouse);
+        }
+        if let Some(mut drag) = self.scrollbar_drag {
+            let Some(geom) = self.scrollbar_geom else {
+                return FullscreenMouseOutcome::None;
+            };
+            if !geom.is_scrollable() {
+                return FullscreenMouseOutcome::None;
+            }
+            let rel_row = geom.rel_row_clamped(mouse.row);
+            let target = geom.scroll_for_thumb_drag(rel_row, drag.grab_offset);
+            if mouse.row != drag.press_row || target != self.scroll {
+                drag.dragged = true;
+            }
+            self.scrollbar_drag = Some(drag);
+            self.scroll_to(target);
+            return FullscreenMouseOutcome::Redraw;
+        }
         let Some(mut press) = self.press else {
             return FullscreenMouseOutcome::None;
         };
@@ -397,6 +644,42 @@ impl FullscreenState {
         expand_cfg: &ExpandConfig,
         elapsed_ms: u64,
     ) -> FullscreenMouseOutcome {
+        if self.prompt_rail.open && self.prompt_rail.is_scrubbing() {
+            let was_scrubbed = self.prompt_rail.scrub == RailScrubState::Dragged;
+            self.prompt_rail.scrub = RailScrubState::Idle;
+            self.prompt_rail.last_rail_click = (!was_scrubbed).then_some((elapsed_ms, mouse.row));
+            if let Some(idx) = self.prompt_rail.hovered_idx
+                && let Some(entry) = self.prompt_rail.entries.get(idx).copied()
+            {
+                self.scroll_to(entry.start_line);
+            }
+            return FullscreenMouseOutcome::Redraw;
+        }
+        if let Some(drag) = self.scrollbar_drag.take() {
+            if drag.dragged {
+                self.last_scrollbar_click = None;
+                return FullscreenMouseOutcome::Redraw;
+            }
+            if let Some(prev) = self.last_scrollbar_click
+                && elapsed_ms.saturating_sub(prev.elapsed_ms) <= DOUBLE_CLICK_MS
+                && prev.row.abs_diff(mouse.row) <= 1
+            {
+                self.last_scrollbar_click = None;
+                if prev.clicked_track || drag.clicked_track {
+                    self.scroll = prev.pre_scroll;
+                    self.follow_tail = prev.pre_follow_tail;
+                }
+                return self.open_prompt_rail(transcript);
+            }
+            self.last_scrollbar_click = Some(ScrollbarClickRecord {
+                elapsed_ms,
+                row: mouse.row,
+                pre_scroll: drag.pre_click_scroll,
+                pre_follow_tail: drag.pre_click_follow_tail,
+                clicked_track: drag.clicked_track,
+            });
+            return FullscreenMouseOutcome::Redraw;
+        }
         let Some(press) = self.press.take() else {
             return FullscreenMouseOutcome::None;
         };
@@ -943,6 +1226,7 @@ fn render_transcript_pane(
         body_w,
         pane_rect,
         has_scrollbar,
+        false,
         None,
         theme,
         buf,

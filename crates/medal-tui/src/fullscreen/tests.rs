@@ -1371,3 +1371,474 @@ fn layout_handles_empty_and_narrow_viewports_at_an_offset() {
         }
     }
 }
+
+fn populated_prompt_state(prompt_count: usize) -> TuiState {
+    let mut st = fullscreen_test_state(true);
+    for i in 1..=prompt_count {
+        st.transcript.push(TranscriptEntry::UserMessage {
+            text: format!("Prompt #{i}: 中文输入内容测试 line-{i}"),
+            attachments: if i == 2 {
+                vec![crate::transcript::AttachmentSummary {
+                    display_path: "src/fullscreen.rs".to_owned(),
+                    is_dir: false,
+                    bytes: 1024,
+                }]
+            } else {
+                Vec::new()
+            },
+        });
+        st.transcript.push(TranscriptEntry::AssistantMarkdown {
+            markdown: format!("Reply #{i}\n\n{}\n", "detail line\n".repeat(6)),
+        });
+    }
+    st
+}
+
+#[test]
+fn scrollbar_click_and_drag_scroll_transcript_smoothly() {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+    let mut st = populated_prompt_state(6);
+    let area = Rect::new(0, 0, 80, 22);
+    let mut buf = Buffer::empty(area);
+    render_fullscreen_workspace(&mut st, area, &mut buf);
+
+    let geom = st.fullscreen.scrollbar_geom.expect("scrollbar geometry");
+    assert!(geom.is_scrollable());
+    let sb_x = geom.rect.x;
+    let max_scroll = geom.max_scroll;
+    assert_eq!(st.fullscreen.scroll, max_scroll);
+    assert!(st.fullscreen.follow_tail);
+
+    // Click top of scrollbar track -> jumps to top (scroll == 0)
+    let (changed, _) = send_click(&mut st, sb_x, geom.rect.y, 80, 22);
+    assert!(changed);
+    assert_eq!(st.fullscreen.scroll, 0);
+    assert!(!st.fullscreen.follow_tail);
+
+    // Re-render to sync thumb at top, then press thumb and drag down to bottom
+    st.advance_clock(600);
+    render_fullscreen_workspace(&mut st, area, &mut buf);
+    let geom_top = st.fullscreen.scrollbar_geom.expect("top geom");
+    let thumb_y = geom_top.rect.y + u16::try_from(geom_top.thumb_top).unwrap();
+    let mid_y = geom_top.rect.y + geom_top.rect.height / 2;
+    let bot_y = geom_top.rect.bottom().saturating_sub(1);
+
+    st.handle_mouse_with_actions(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: sb_x,
+            row: thumb_y,
+            modifiers: KeyModifiers::NONE,
+        },
+        80,
+        22,
+    );
+    st.handle_mouse_with_actions(
+        MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: sb_x,
+            row: mid_y,
+            modifiers: KeyModifiers::NONE,
+        },
+        80,
+        22,
+    );
+    assert!(st.fullscreen.scroll > 0 && st.fullscreen.scroll < max_scroll);
+    st.handle_mouse_with_actions(
+        MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: sb_x,
+            row: bot_y,
+            modifiers: KeyModifiers::NONE,
+        },
+        80,
+        22,
+    );
+    assert_eq!(st.fullscreen.scroll, max_scroll);
+    assert!(st.fullscreen.follow_tail);
+    st.handle_mouse_with_actions(
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: sb_x,
+            row: bot_y,
+            modifiers: KeyModifiers::NONE,
+        },
+        80,
+        22,
+    );
+    assert!(!st.fullscreen.is_prompt_rail_open());
+}
+
+#[test]
+fn double_click_scrollbar_opens_prompt_rail_with_hover_preview_and_click_jump() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+
+    let mut st = populated_prompt_state(4);
+    let area = Rect::new(0, 0, 80, 24);
+    let mut buf = Buffer::empty(area);
+    render_fullscreen_workspace(&mut st, area, &mut buf);
+
+    let geom = st.fullscreen.scrollbar_geom.expect("scrollbar");
+    let sb_x = geom.rect.x;
+    let initial_scroll = st.fullscreen.scroll;
+    assert!(!st.wants_mouse_move());
+
+    // Double-click track top: restores pre-click scroll and opens Prompt Rail
+    send_click(&mut st, sb_x, geom.rect.y, 80, 24);
+    st.advance_clock(120);
+    render_fullscreen_workspace(&mut st, area, &mut buf);
+    send_click(&mut st, sb_x, geom.rect.y, 80, 24);
+
+    assert!(st.fullscreen.is_prompt_rail_open());
+    assert!(st.wants_mouse_move());
+    assert_eq!(st.fullscreen.scroll, initial_scroll);
+
+    let mut buf_rail = Buffer::empty(area);
+    render_fullscreen_workspace(&mut st, area, &mut buf_rail);
+    assert_eq!(st.fullscreen.prompt_rail.entries.len(), 4);
+    assert_eq!(st.fullscreen.prompt_rail.slots.len(), 4);
+
+    // Hover over a different bar first, then hover over 2nd prompt bar -> shows preview card #2 & attachment
+    let slot1 = st.fullscreen.prompt_rail.slots[0];
+    let slot2 = st.fullscreen.prompt_rail.slots[1];
+    let rail_x = st.fullscreen.prompt_rail.rail_rect.x + 2;
+    st.handle_mouse_with_actions(
+        MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: rail_x,
+            row: slot1.bar_y,
+            modifiers: KeyModifiers::NONE,
+        },
+        80,
+        24,
+    );
+    assert_eq!(st.fullscreen.prompt_rail.hovered_idx, Some(0));
+
+    let (moved_changed, _) = st.handle_mouse_with_actions(
+        MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: rail_x,
+            row: slot2.bar_y,
+            modifiers: KeyModifiers::NONE,
+        },
+        80,
+        24,
+    );
+    assert!(moved_changed);
+    assert_eq!(st.fullscreen.prompt_rail.hovered_idx, Some(1));
+    assert_eq!(st.fullscreen.scroll, initial_scroll);
+
+    let mut buf_preview = Buffer::empty(area);
+    render_fullscreen_workspace(&mut st, area, &mut buf_preview);
+    let rendered = buf_text(&buf_preview, area);
+    assert!(rendered.contains("#2 / 4"), "{rendered}");
+    assert!(rendered.contains("Prompt #2"), "{rendered}");
+    assert!(rendered.contains("src/fullscreen.rs"), "{rendered}");
+    assert!(rendered.contains("▸━━━"), "{rendered}");
+
+    // Click 1st prompt bar -> jumps transcript to prompt #1's start_line and keeps rail open
+    let target_line = st.fullscreen.prompt_rail.entries[0].start_line;
+    st.advance_clock(600);
+    send_click(&mut st, rail_x, slot1.bar_y, 80, 24);
+    assert_eq!(st.fullscreen.scroll, target_line);
+    assert!(st.fullscreen.is_prompt_rail_open());
+
+    // Esc closes the prompt rail and restores wants_mouse_move() == false
+    st.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 80, 24);
+    assert!(!st.fullscreen.is_prompt_rail_open());
+    assert!(!st.wants_mouse_move());
+}
+
+#[test]
+fn prompt_rail_handles_scrub_overflow_wheel_empty_session_and_double_click_close() {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+    // 1. Empty session (0 user prompts) shows toast instead of opening empty rail
+    let mut empty_st = fullscreen_test_state(true);
+    let area = Rect::new(0, 0, 80, 18);
+    let mut buf = Buffer::empty(area);
+    render_fullscreen_workspace(&mut empty_st, area, &mut buf);
+    let sb_x = empty_st.fullscreen.scrollbar_geom.expect("geom").rect.x;
+    send_click(&mut empty_st, sb_x, 2, 80, 18);
+    empty_st.advance_clock(100);
+    send_click(&mut empty_st, sb_x, 2, 80, 18);
+    assert!(!empty_st.fullscreen.is_prompt_rail_open());
+    assert!(
+        empty_st
+            .active_copy_notice()
+            .is_some_and(|m| m.contains("No user prompts"))
+    );
+
+    // 2. Many prompts (> viewport height): overflow indicators + wheel + drag scrub + double-click close
+    let mut st = populated_prompt_state(24);
+    render_fullscreen_workspace(&mut st, area, &mut buf);
+    let sb_x = st.fullscreen.scrollbar_geom.expect("geom").rect.x;
+    send_click(&mut st, sb_x, 1, 80, 18);
+    st.advance_clock(100);
+    render_fullscreen_workspace(&mut st, area, &mut buf);
+    send_click(&mut st, sb_x, 1, 80, 18);
+    assert!(st.fullscreen.is_prompt_rail_open());
+
+    let mut buf_many = Buffer::empty(area);
+    render_fullscreen_workspace(&mut st, area, &mut buf_many);
+    assert!(st.fullscreen.prompt_rail.has_overflow_arrows);
+    let rail_rect = st.fullscreen.prompt_rail.rail_rect;
+    let prev_rail_scroll = st.fullscreen.prompt_rail.rail_scroll;
+
+    // Wheel up on rail scrolls the rail itself
+    let (scrolled, _) = st.handle_mouse_with_actions(
+        MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: rail_rect.x + 2,
+            row: rail_rect.y + 3,
+            modifiers: KeyModifiers::NONE,
+        },
+        80,
+        18,
+    );
+    assert!(scrolled);
+    assert!(st.fullscreen.prompt_rail.rail_scroll < prev_rail_scroll);
+
+    // Drag scrub down along rail updates hovered_idx and jumps on release
+    render_fullscreen_workspace(&mut st, area, &mut buf_many);
+    let s0 = st.fullscreen.prompt_rail.slots[0];
+    let s2 = st.fullscreen.prompt_rail.slots[2];
+    st.handle_mouse_with_actions(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rail_rect.x + 2,
+            row: s0.bar_y,
+            modifiers: KeyModifiers::NONE,
+        },
+        80,
+        18,
+    );
+    st.handle_mouse_with_actions(
+        MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: rail_rect.x + 2,
+            row: s2.bar_y,
+            modifiers: KeyModifiers::NONE,
+        },
+        80,
+        18,
+    );
+    assert_eq!(st.fullscreen.prompt_rail.hovered_idx, Some(s2.prompt_idx));
+    st.handle_mouse_with_actions(
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: rail_rect.x + 2,
+            row: s2.bar_y,
+            modifiers: KeyModifiers::NONE,
+        },
+        80,
+        18,
+    );
+    assert_eq!(
+        st.fullscreen.scroll,
+        st.fullscreen.prompt_rail.entries[s2.prompt_idx].start_line
+    );
+
+    // Double-click rail closes it
+    st.advance_clock(600);
+    send_click(&mut st, rail_rect.x + 2, s2.bar_y, 80, 18);
+    st.advance_clock(100);
+    send_click(&mut st, rail_rect.x + 2, s2.bar_y, 80, 18);
+    assert!(!st.fullscreen.is_prompt_rail_open());
+}
+
+#[test]
+fn prompt_rail_preview_bridge_keeps_hover_and_allows_click_jump() {
+    use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
+
+    let mut st = populated_prompt_state(5);
+    let area = Rect::new(0, 0, 80, 24);
+    let mut buf = Buffer::empty(area);
+    render_fullscreen_workspace(&mut st, area, &mut buf);
+
+    let sb_x = st.fullscreen.scrollbar_geom.expect("scrollbar").rect.x;
+    send_click(&mut st, sb_x, 1, 80, 24);
+    st.advance_clock(100);
+    render_fullscreen_workspace(&mut st, area, &mut buf);
+    send_click(&mut st, sb_x, 1, 80, 24);
+    assert!(st.fullscreen.is_prompt_rail_open());
+
+    render_fullscreen_workspace(&mut st, area, &mut buf);
+    let slot2 = st.fullscreen.prompt_rail.slots[1];
+    let rail_rect = st.fullscreen.prompt_rail.rail_rect;
+    st.handle_mouse_with_actions(
+        MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: rail_rect.x + 2,
+            row: slot2.bar_y,
+            modifiers: KeyModifiers::NONE,
+        },
+        80,
+        24,
+    );
+    assert_eq!(st.fullscreen.prompt_rail.hovered_idx, Some(1));
+    render_fullscreen_workspace(&mut st, area, &mut buf);
+
+    let preview_rect = st.fullscreen.prompt_rail.preview_rect;
+    assert!(preview_rect.width > 0);
+    assert!(preview_rect.right() < rail_rect.x);
+
+    // Crossing the 1-column gap between rail and preview card preserves hover
+    let gap_col = preview_rect.right();
+    let card_mid_y = preview_rect.y + preview_rect.height / 2;
+    let (gap_changed, _) = st.handle_mouse_with_actions(
+        MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: gap_col,
+            row: card_mid_y,
+            modifiers: KeyModifiers::NONE,
+        },
+        80,
+        24,
+    );
+    assert!(!gap_changed);
+    assert_eq!(st.fullscreen.prompt_rail.hovered_idx, Some(1));
+
+    // Moving onto the preview card and clicking jumps to prompt #2
+    st.handle_mouse_with_actions(
+        MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: preview_rect.x + 2,
+            row: card_mid_y,
+            modifiers: KeyModifiers::NONE,
+        },
+        80,
+        24,
+    );
+    assert_eq!(st.fullscreen.prompt_rail.hovered_idx, Some(1));
+    let target_line = st.fullscreen.prompt_rail.entries[1].start_line;
+    send_click(&mut st, preview_rect.x + 2, card_mid_y, 80, 24);
+    assert_eq!(st.fullscreen.scroll, target_line);
+    assert!(st.fullscreen.is_prompt_rail_open());
+
+    // Moving away into transcript clears hover
+    let (left_changed, _) = st.handle_mouse_with_actions(
+        MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 1,
+            row: card_mid_y,
+            modifiers: KeyModifiers::NONE,
+        },
+        80,
+        24,
+    );
+    assert!(left_changed);
+    assert_eq!(st.fullscreen.prompt_rail.hovered_idx, None);
+}
+
+#[test]
+fn prompt_rail_overflow_arrow_clicks_preserve_rail_and_wheel_tracks_pointer() {
+    use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
+
+    let mut st = populated_prompt_state(24);
+    let area = Rect::new(0, 0, 80, 18);
+    let mut buf = Buffer::empty(area);
+    render_fullscreen_workspace(&mut st, area, &mut buf);
+
+    let sb_x = st.fullscreen.scrollbar_geom.expect("scrollbar").rect.x;
+    send_click(&mut st, sb_x, 1, 80, 18);
+    st.advance_clock(100);
+    render_fullscreen_workspace(&mut st, area, &mut buf);
+    send_click(&mut st, sb_x, 1, 80, 18);
+    assert!(st.fullscreen.is_prompt_rail_open());
+
+    render_fullscreen_workspace(&mut st, area, &mut buf);
+    assert!(st.fullscreen.prompt_rail.has_overflow_arrows);
+    let rail_rect = st.fullscreen.prompt_rail.rail_rect;
+    let pointer_row = rail_rect.y + 3; // offset 2 inside list_y..list_end
+
+    // Wheel up keeps hovered_idx anchored under the pointer row rather than jumping to top
+    let (scrolled, _) = st.handle_mouse_with_actions(
+        MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: rail_rect.x + 2,
+            row: pointer_row,
+            modifiers: KeyModifiers::NONE,
+        },
+        80,
+        18,
+    );
+    assert!(scrolled);
+    assert_eq!(
+        st.fullscreen.prompt_rail.hovered_idx,
+        Some(st.fullscreen.prompt_rail.rail_scroll + 2)
+    );
+
+    // Click top visible bar, then quickly click the adjacent up arrow: must scroll, not close
+    render_fullscreen_workspace(&mut st, area, &mut buf);
+    let top_bar_row = rail_rect.y + 1;
+    let scroll_before = st.fullscreen.prompt_rail.rail_scroll;
+    send_click(&mut st, rail_rect.x + 2, top_bar_row, 80, 18);
+    st.advance_clock(100);
+    send_click(&mut st, rail_rect.x + 2, rail_rect.y, 80, 18);
+    assert!(st.fullscreen.is_prompt_rail_open());
+    assert!(st.fullscreen.prompt_rail.rail_scroll < scroll_before);
+    let cap = st.fullscreen.prompt_rail.visible_capacity().max(1);
+    let top = st.fullscreen.prompt_rail.rail_scroll;
+    let bot = top
+        .saturating_add(cap.saturating_sub(1))
+        .min(st.fullscreen.prompt_rail.entries.len().saturating_sub(1));
+    assert!(
+        st.fullscreen
+            .prompt_rail
+            .hovered_idx
+            .is_some_and(|h| h >= top && h <= bot)
+    );
+}
+
+#[test]
+fn prompt_rail_closes_on_overlay_mouse_disable_and_narrow_resize() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let mut st = populated_prompt_state(5);
+    let area = Rect::new(0, 0, 80, 22);
+    let mut buf = Buffer::empty(area);
+
+    let open_rail = |st: &mut TuiState, buf: &mut Buffer| {
+        render_fullscreen_workspace(st, area, buf);
+        let sb_x = st.fullscreen.scrollbar_geom.expect("scrollbar").rect.x;
+        st.advance_clock(600);
+        send_click(st, sb_x, 1, 80, 22);
+        st.advance_clock(100);
+        render_fullscreen_workspace(st, area, buf);
+        send_click(st, sb_x, 1, 80, 22);
+        assert!(st.fullscreen.is_prompt_rail_open());
+    };
+
+    // 1. Opening an overlay closes the prompt rail
+    open_rail(&mut st, &mut buf);
+    st.apply_tui_event(crate::TuiEvent::OpenHelp, 80);
+    assert!(!st.fullscreen.is_prompt_rail_open());
+    assert!(!st.wants_mouse_move());
+    st.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 80, 22);
+
+    // 2. Disabling mouse_scroll closes the prompt rail
+    open_rail(&mut st, &mut buf);
+    st.apply_tui_event(crate::TuiEvent::MouseScrollUpdated(false), 80);
+    assert!(!st.fullscreen.is_prompt_rail_open());
+    assert!(!st.wants_mouse_move());
+    st.apply_tui_event(crate::TuiEvent::MouseScrollUpdated(true), 80);
+
+    // 3. Narrow resize (has_sb=true, width < MIN_PANE_WIDTH_FOR_RAIL) closes rail and restores scrollbar
+    open_rail(&mut st, &mut buf);
+    let narrow = Rect::new(0, 0, 18, 22);
+    let mut narrow_buf = Buffer::empty(narrow);
+    render_fullscreen_workspace(&mut st, narrow, &mut narrow_buf);
+    assert!(!st.fullscreen.is_prompt_rail_open());
+    assert!(!st.wants_mouse_move());
+    assert!(st.fullscreen.scrollbar_geom.is_some());
+
+    // 4. Tiny viewport early return clears rail and scrollbar geometry
+    open_rail(&mut st, &mut buf);
+    let tiny = Rect::new(0, 0, 10, 5);
+    let mut tiny_buf = Buffer::empty(tiny);
+    render_fullscreen_workspace(&mut st, tiny, &mut tiny_buf);
+    assert!(!st.fullscreen.is_prompt_rail_open());
+    assert!(st.fullscreen.scrollbar_geom.is_none());
+}

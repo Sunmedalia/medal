@@ -248,48 +248,102 @@ async fn handle_idle_only_overlay_slash(
     Ok(true)
 }
 
-fn handle_fullscreen_slash(trimmed: &str, ctx: &mut BridgeCtx) -> Result<(), CliError> {
-    let width = current_terminal_width(&ctx.terminal);
+pub(super) fn apply_fullscreen_slash_command(
+    trimmed: &str,
+    ctrl: &mut crate::controller::SessionController,
+    state: &mut medal_tui::TuiState,
+    width: u16,
+) -> (Vec<TuiAction>, String, bool) {
     let target = match trimmed.to_ascii_lowercase().as_str() {
-        "" | "toggle" => !ctx.state.is_fullscreen(),
+        "" | "toggle" => !state.is_fullscreen(),
         "on" | "true" | "1" => true,
         "off" | "false" | "0" => false,
         other => {
-            emit_slash_notice(
-                ctx,
+            return (
+                Vec::new(),
                 format!("unknown /fullscreen option '{other}'; expected on, off, or toggle"),
                 true,
             );
-            return Ok(());
         }
     };
-    if target == ctx.state.is_fullscreen() {
-        emit_slash_notice(
-            ctx,
+    if target == state.is_fullscreen() {
+        if !ctrl.cfg.ephemeral && ctrl.persisted_fullscreen().unwrap_or(false) != target {
+            return match ctrl.save_fullscreen(target) {
+                Ok(()) => (
+                    Vec::new(),
+                    if target {
+                        "already in fullscreen workspace (saved; /fs off to return inline)"
+                            .to_owned()
+                    } else {
+                        "already in inline scrollback mode (saved)".to_owned()
+                    },
+                    false,
+                ),
+                Err(err) => (
+                    Vec::new(),
+                    if target {
+                        format!("already in fullscreen workspace (not saved: {err})")
+                    } else {
+                        format!("already in inline scrollback mode (not saved: {err})")
+                    },
+                    true,
+                ),
+            };
+        }
+        return (
+            Vec::new(),
             if target {
-                "already in fullscreen workspace (/fs off to return inline)"
+                "already in fullscreen workspace (/fs off to return inline)".to_owned()
             } else {
-                "already in inline scrollback mode"
+                "already in inline scrollback mode".to_owned()
             },
             false,
         );
-        return Ok(());
     }
     let acts = if target {
-        ctx.state.enter_fullscreen()
+        state.enter_fullscreen()
     } else {
-        ctx.state.leave_fullscreen(width)
+        state.leave_fullscreen(width)
     };
+    let (notice, is_error) = if ctrl.cfg.ephemeral {
+        let _ = ctrl.save_fullscreen(target);
+        (
+            if target {
+                "entered fullscreen workspace (--ephemeral; /fs off to return inline)".to_owned()
+            } else {
+                "returned to inline scrollback mode (--ephemeral)".to_owned()
+            },
+            false,
+        )
+    } else {
+        match ctrl.save_fullscreen(target) {
+            Ok(()) => (
+                if target {
+                    "entered fullscreen workspace (saved; /fs off to return inline)".to_owned()
+                } else {
+                    "returned to inline scrollback mode (saved)".to_owned()
+                },
+                false,
+            ),
+            Err(err) => (
+                if target {
+                    format!("entered fullscreen workspace (not saved: {err})")
+                } else {
+                    format!("returned to inline scrollback mode (not saved: {err})")
+                },
+                true,
+            ),
+        }
+    };
+    (acts, notice, is_error)
+}
+
+fn handle_fullscreen_slash(trimmed: &str, ctx: &mut BridgeCtx) -> Result<(), CliError> {
+    let width = current_terminal_width(&ctx.terminal);
+    let (acts, notice, is_error) =
+        apply_fullscreen_slash_command(trimmed, &mut ctx.ctrl, &mut ctx.state, width);
     apply_screen_actions(acts, ctx)?;
-    emit_slash_notice(
-        ctx,
-        if target {
-            "entered fullscreen workspace (/fs off to return inline)"
-        } else {
-            "returned to inline scrollback mode"
-        },
-        false,
-    );
+    emit_slash_notice(ctx, notice, is_error);
     Ok(())
 }
 
