@@ -184,16 +184,29 @@ impl LandlockSandbox {
             }
             rw
         };
-        let mut read_only_paths: Vec<String> = self
+        let canon_ws = self.guard.canonical_root();
+        let resolved_denied: Vec<PathBuf> = self
             .config
-            .extra_read_only_paths
+            .denied_read_paths
             .iter()
+            .map(|p| crate::env::canonicalize_or_parent(p))
+            .collect();
+        let mut read_only_paths: Vec<String> = self
+            .guard
+            .extra_read_only_roots()
+            .iter()
+            .filter(|ro_root| {
+                !canon_ws.starts_with(ro_root)
+                    && !resolved_denied
+                        .iter()
+                        .any(|denied| ro_root.starts_with(denied))
+            })
             .chain(self.config.protected_read_only_subpaths.iter())
             .map(|p| {
                 if p.is_absolute() {
                     p.display().to_string()
                 } else {
-                    self.guard.canonical_root().join(p).display().to_string()
+                    canon_ws.join(p).display().to_string()
                 }
             })
             .collect();
@@ -460,5 +473,38 @@ mod tests {
                 .is_err()
         );
         assert_eq!(ro_sb.build_policy_descriptor(false)["rw_paths"].len(), 0);
+    }
+
+    #[test]
+    fn landlock_policy_skips_extra_ro_paths_inside_denied_or_enclosing_ws() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let ws = repo.join("sub");
+        let fake_claude = tmp.path().join("fake_home/.claude");
+        let skill_dir = fake_claude.join("skills/my-skill");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        let skill_md = skill_dir.join("SKILL.md");
+        std::fs::write(&skill_md, "body").unwrap();
+
+        let sb = LandlockSandbox::new(
+            &ws,
+            LandlockConfig {
+                extra_read_only_paths: vec![skill_dir.clone(), repo.clone()],
+                denied_read_paths: vec![fake_claude.clone()],
+                ..LandlockConfig::default()
+            },
+        )
+        .unwrap();
+
+        assert!(sb.open_file_read(&skill_md).is_ok());
+        let desc = sb.build_policy_descriptor(false);
+        let canon_skill = std::fs::canonicalize(&skill_dir)
+            .unwrap()
+            .display()
+            .to_string();
+        let canon_repo = std::fs::canonicalize(&repo).unwrap().display().to_string();
+        assert!(!desc["ro_paths"].contains(&canon_skill));
+        assert!(!desc["ro_paths"].contains(&canon_repo));
     }
 }

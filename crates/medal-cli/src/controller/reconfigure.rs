@@ -328,6 +328,9 @@ impl SessionController {
         opts: SessionWiringOptions,
     ) -> Result<Vec<AgentEvent>, CliError> {
         let spill_path = self.wired.spill_dir_path();
+        let next_external_skill_roots = next_cfg.external_skill_roots();
+        let next_load_skill_registered =
+            next_cfg.load_skills && self.wired.skill_store().has_model_skills();
         let sandbox = build_sandbox_with_spill(&next_cfg, spill_path)?;
         let policy = build_policy_engine(&next_cfg);
         let (registry, compactor) = self
@@ -348,6 +351,8 @@ impl SessionController {
 
         // Actor 拒绝变更时，当前工具和前端继续使用原配置。
         self.wired.set_provider(next_provider);
+        self.wired
+            .record_skill_runtime_state(next_external_skill_roots, next_load_skill_registered);
         self.wired
             .file_tracker()
             .set_require_read_before_edit(next_cfg.strict_read_before_edit);

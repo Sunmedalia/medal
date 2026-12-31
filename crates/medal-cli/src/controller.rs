@@ -459,9 +459,6 @@ impl SessionController {
     ///
     /// 返回 `(加载的记忆文件数, 是否已实时应用到当前会话)`。
     pub async fn reload_memory(&mut self) -> (usize, bool) {
-        let prev_external_roots = self.cfg.external_skill_roots();
-        let prev_has_model_skills = self.wired.skill_store().has_model_skills();
-
         let next_memories = if self.cfg.load_project_memory {
             discover_memory_files(&self.cfg.medal_home, &self.cfg.workspace_root)
         } else {
@@ -485,6 +482,7 @@ impl SessionController {
         );
 
         let mut next_cfg = self.cfg.clone();
+        next_cfg.policy_mode = self.policy_mode;
         next_cfg.memory_files = next_memories;
         next_cfg.skills = next_skills;
         next_cfg.base_system_prompt = next_base_prompt;
@@ -494,13 +492,16 @@ impl SessionController {
         let next_records = skill_records_from_skills(&next_cfg.skills);
         let next_has_model_skills =
             next_cfg.load_skills && next_records.iter().any(|r| !r.disable_model_invocation);
+        let needs_runtime_reconfigure = next_external_roots.as_slice()
+            != self.wired.applied_external_skill_roots()
+            || next_has_model_skills != self.wired.has_load_skill_tool();
+
+        let prev_records = self.wired.skill_store().list();
         self.wired.skill_store().set(next_records);
 
-        let needs_runtime_reconfigure = next_external_roots != prev_external_roots
-            || next_has_model_skills != prev_has_model_skills;
-        if needs_runtime_reconfigure {
+        let runtime_reconfigure_ok = if needs_runtime_reconfigure {
             let live_provider = self.wired.provider();
-            if let Err(err) = Box::pin(self.commit_runtime(
+            match Box::pin(self.commit_runtime(
                 next_cfg.clone(),
                 medal_app::ChangeKind::RestoreBranch,
                 live_provider,
@@ -508,18 +509,28 @@ impl SessionController {
             ))
             .await
             {
-                tracing::warn!(%err, "failed to reconfigure runtime after skill reload; falling back to prompt update");
-                self.cfg = next_cfg;
+                Ok(_) => true,
+                Err(err) => {
+                    // 运行时拒绝或重建失败时回滚共享 SkillStore，防止 live 工具尝试打开未入白名单的外部路径，
+                    // 同时保留 `wired` 中的已生效基线以便下次 `/skills reload` 自动重试；
+                    // `self.cfg` 仍更新为新配置，供后续 `/new` 会话直接生效。
+                    self.wired.skill_store().set(prev_records);
+                    tracing::warn!(%err, "failed to reconfigure runtime after skill reload; keeping live sandbox/tools unchanged until retry or /new");
+                    self.cfg = next_cfg;
+                    false
+                }
             }
         } else {
             self.cfg = next_cfg;
-        }
-        let applied_live = self
-            .wired
-            .handle
-            .update_system_prompt(self.cfg.system_prompt.clone())
-            .await
-            .is_ok();
+            true
+        };
+        let applied_live = runtime_reconfigure_ok
+            && self
+                .wired
+                .handle
+                .update_system_prompt(self.cfg.system_prompt.clone())
+                .await
+                .is_ok();
 
         let custom_cmds = discover_custom_commands(&self.cfg.medal_home, &self.cfg.workspace_root);
         self.registry =

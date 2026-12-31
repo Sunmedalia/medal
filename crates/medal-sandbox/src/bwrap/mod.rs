@@ -314,12 +314,13 @@ impl BubblewrapSandbox {
 
         // 额外只读根目录（如位于 `/tmp` 下的 spill_dir 或外部 skill 目录）同步叠加 `--ro-bind`，
         // 使其在隔离 `/tmp` tmpfs 或可写目录之上仍清晰只读可见；
-        // 若某外部只读根位于敏感拒读目录内（例如 `~/.claude/skills/<name>` 位于 `~/.claude` 下），
-        // 则仅保留在 `WorkspacePathGuard` 供进程内 `read_file`/`load_skill` 使用，不向子进程挂载。
+        // 若某外部只读根位于敏感拒读目录内（例如 `~/.claude/skills/<name>` 位于 `~/.claude` 下）
+        // 或为工作区祖先目录（防止覆盖工作区可写挂载），则仅保留在 `WorkspacePathGuard` 供进程内使用，不向子进程挂载。
         for ro_root in guard.extra_read_only_roots() {
-            if denied_reads
-                .iter()
-                .any(|denied| ro_root.starts_with(denied))
+            if canon_ws.starts_with(ro_root)
+                || denied_reads
+                    .iter()
+                    .any(|denied| ro_root.starts_with(denied))
             {
                 continue;
             }

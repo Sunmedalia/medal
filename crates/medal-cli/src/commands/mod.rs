@@ -346,6 +346,19 @@ impl SlashCommandRegistry {
     fn register_skill(&mut self, skill: Skill) {
         self.skill_count = self.skill_count.saturating_add(1);
         let scoped_name = format!("skill:{}", skill.name);
+        let is_collision = self.primary.contains_key(&skill.name)
+            || self.aliases.contains_key(&skill.name)
+            || skill.name.starts_with("user:")
+            || skill.name.starts_with("project:")
+            || skill.name.starts_with("skill:");
+        let usage_line = if is_collision {
+            format!("Usage: /skill:{} [args]", skill.name)
+        } else {
+            format!(
+                "Usage: /{} [args] (or /skill:{} [args])",
+                skill.name, skill.name
+            )
+        };
         let meta_for = |name: String| CommandMeta {
             name,
             aliases: Vec::new(),
@@ -353,11 +366,9 @@ impl SlashCommandRegistry {
             arg_hint: skill.argument_hint.clone(),
             summary: format!("[{}] {}", skill.scope.label(), skill.description),
             usage: format!(
-                "Agent Skill ({})\nSource: {}\nUsage: /{} [args] (or /skill:{} [args])\n\n{}",
+                "Agent Skill ({})\nSource: {}\n{usage_line}\n\n{}",
                 skill.scope.label(),
                 skill.path.display(),
-                skill.name,
-                skill.name,
                 skill.description
             ),
             completer: ArgCompleterKind::None,
@@ -368,12 +379,6 @@ impl SlashCommandRegistry {
             meta_for(scoped_name),
             RegisteredTarget::Skill(skill.clone()),
         );
-
-        let is_collision = self.primary.contains_key(&skill.name)
-            || self.aliases.contains_key(&skill.name)
-            || skill.name.starts_with("user:")
-            || skill.name.starts_with("project:")
-            || skill.name.starts_with("skill:");
 
         if !is_collision {
             self.insert_primary(meta_for(skill.name.clone()), RegisteredTarget::Skill(skill));
@@ -772,6 +777,18 @@ mod tests {
             reg.lookup("skill:review").unwrap().category,
             CommandCategory::Skill
         );
+        assert!(
+            reg.lookup("skill:review")
+                .unwrap()
+                .usage
+                .contains("Usage: /skill:review [args]")
+        );
+        assert!(
+            !reg.lookup("skill:review")
+                .unwrap()
+                .usage
+                .contains("Usage: /review")
+        );
         assert_eq!(
             reg.lookup("audit").unwrap().category,
             CommandCategory::Custom
@@ -794,5 +811,11 @@ mod tests {
         // user_invocable = false is excluded from slash registry.
         assert!(reg.lookup("hidden").is_none());
         assert!(reg.lookup("skill:hidden").is_none());
+
+        // format_skill_detail handles case-insensitive `SKILL:` prefix without over-stripping.
+        let detail =
+            builtin::format_skill_detail(&[make_skill("pdf-helper", true)], "/SKILL:pdf-helper")
+                .unwrap();
+        assert!(detail.contains("Skill: pdf-helper"));
     }
 }

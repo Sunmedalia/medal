@@ -7,7 +7,7 @@ mod tools;
 mod tests;
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use medal_app::sessions::resume::PreparedResume;
@@ -74,6 +74,10 @@ pub struct WiredSession {
     todo_store: Arc<TodoStore>,
     /// 会话级共享 Skill 只读元数据存储（跨 `/skills reload` 与热重载保持 `load_skill` 一致）。
     skill_store: Arc<SkillStore>,
+    /// 当前运行时沙箱中实际挂载的外部 Skill 只读根目录快照（仅在会话启动或 `commit_runtime` 成功后更新）。
+    applied_external_skill_roots: Vec<PathBuf>,
+    /// 当前运行时工具注册表中是否已实际注册 `load_skill` 工具。
+    load_skill_registered: bool,
     /// 当前活跃会话绑定的模型提供者句柄（供仅变更沙箱/工具/提示词的轻量重载复用）。
     provider: Arc<dyn ModelProvider>,
     /// 可跨主 Provider 与子代理模型解析器复用的共享 HTTP 连接池。
@@ -121,6 +125,25 @@ impl WiredSession {
     /// 返回当前会话共享的 [`SkillStore`] 句柄。
     pub fn skill_store(&self) -> Arc<SkillStore> {
         Arc::clone(&self.skill_store)
+    }
+
+    /// 返回当前运行时沙箱实际应用的外部 Skill 只读根目录列表。
+    pub(crate) fn applied_external_skill_roots(&self) -> &[PathBuf] {
+        &self.applied_external_skill_roots
+    }
+
+    /// 返回当前运行时工具注册表是否已实际注册 `load_skill` 工具。
+    pub(crate) const fn has_load_skill_tool(&self) -> bool {
+        self.load_skill_registered
+    }
+
+    pub(crate) fn record_skill_runtime_state(
+        &mut self,
+        external_roots: Vec<PathBuf>,
+        load_skill_registered: bool,
+    ) {
+        self.applied_external_skill_roots = external_roots;
+        self.load_skill_registered = load_skill_registered;
     }
 
     /// 返回当前活跃会话绑定的 [`ModelProvider`] 句柄。
@@ -336,6 +359,8 @@ async fn spawn_wired_session_inner(
         }
     }
 
+    let applied_external_skill_roots = cfg.external_skill_roots();
+    let load_skill_registered = cfg.load_skills && skill_store.has_model_skills();
     Ok(WiredSession {
         handle,
         events,
@@ -346,6 +371,8 @@ async fn spawn_wired_session_inner(
         file_tracker,
         todo_store,
         skill_store,
+        applied_external_skill_roots,
+        load_skill_registered,
         provider: active_provider,
         shared_http_client,
         interactive: opts.interactive,

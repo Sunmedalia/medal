@@ -418,6 +418,44 @@ fn extra_read_only_paths_are_carved_out_in_seatbelt_profile() {
 }
 
 #[test]
+fn extra_read_only_paths_inside_denied_or_enclosing_ws_stay_out_of_protected_subpaths() {
+    let tmp = tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let ws = repo.join("sub");
+    let fake_claude = tmp.path().join("fake_home/.claude");
+    let skill_dir = fake_claude.join("skills/my-skill");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    let skill_md = skill_dir.join("SKILL.md");
+    std::fs::write(&skill_md, "skill body").unwrap();
+
+    let sb = SeatbeltSandbox::new(
+        &ws,
+        SeatbeltConfig {
+            extra_read_only_paths: vec![skill_dir.clone(), repo.clone()],
+            denied_read_paths: vec![fake_claude.clone()],
+            deny_default_secret_reads: false,
+            ..SeatbeltConfig::default()
+        },
+    )
+    .unwrap();
+
+    let canon_skill = std::fs::canonicalize(&skill_dir).unwrap();
+    let canon_repo = std::fs::canonicalize(&repo).unwrap();
+    assert!(sb.open_file_read(&skill_md).is_ok());
+    assert!(
+        !sb.config()
+            .protected_read_only_subpaths
+            .contains(&canon_skill)
+    );
+    assert!(
+        !sb.config()
+            .protected_read_only_subpaths
+            .contains(&canon_repo)
+    );
+}
+
+#[test]
 fn seatbelt_hardening_denies_secret_reads_and_allows_loopback_without_external_net() {
     let ws = Path::new("/tmp/ws");
     let extra = vec![PathBuf::from("/private/tmp")];

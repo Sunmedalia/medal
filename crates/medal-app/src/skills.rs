@@ -223,7 +223,14 @@ pub fn discover_skills_with_home(
     let mut by_name: BTreeMap<String, Skill> = BTreeMap::new();
 
     for (scope, root) in scan_roots {
-        scan_skills_root(&root, scope, &project_boundary, estimator, &mut by_name);
+        scan_skills_root(
+            &root,
+            scope,
+            &canon_ws,
+            &project_boundary,
+            estimator,
+            &mut by_name,
+        );
     }
 
     let mut skills: Vec<Skill> = by_name.into_values().collect();
@@ -240,6 +247,7 @@ fn is_same_as_project_root(candidate: &Path, project_canon_roots: &[PathBuf]) ->
 fn scan_skills_root(
     root: &Path,
     scope: SkillScope,
+    canon_ws: &Path,
     project_boundary: &Path,
     estimator: HeuristicTokenEstimator,
     by_name: &mut BTreeMap<String, Skill>,
@@ -278,7 +286,9 @@ fn scan_skills_root(
     child_dirs.sort();
 
     for entry_dir in child_dirs {
-        let Some(skill) = load_single_skill(&entry_dir, scope, project_boundary, estimator) else {
+        let Some(skill) =
+            load_single_skill(&entry_dir, scope, canon_ws, project_boundary, estimator)
+        else {
             continue;
         };
         if let Some(prev) = by_name.remove(&skill.name) {
@@ -298,20 +308,39 @@ fn scan_skills_root(
 fn load_single_skill(
     entry_dir: &Path,
     scope: SkillScope,
+    canon_ws: &Path,
     project_boundary: &Path,
     estimator: HeuristicTokenEstimator,
 ) -> Option<Skill> {
     let canon_dir = std::fs::canonicalize(entry_dir).ok()?;
-    if !canon_dir.is_dir() {
+    if !canon_dir.is_dir() || canon_dir.parent().is_none() {
         return None;
     }
-    if scope.is_project() && !canon_dir.starts_with(project_boundary) {
+    // 禁止 Skill 目录解析为工作区自身或工作区祖先目录（防止外置只读白名单反向锁死整个工作区写权限或暴露父级目录）。
+    if canon_ws.starts_with(&canon_dir) {
         tracing::warn!(
             dir = %entry_dir.display(),
             resolved = %canon_dir.display(),
-            "skipping project skill directory escaping workspace boundary"
+            workspace = %canon_ws.display(),
+            "skipping skill directory that encloses workspace root"
         );
         return None;
+    }
+    if scope.is_project() {
+        let dot_git = project_boundary.join(".git");
+        let inside_git = canon_dir == dot_git
+            || canon_dir.starts_with(&dot_git)
+            || canon_dir
+                .components()
+                .any(|c| c.as_os_str() == OsStr::new(".git"));
+        if !canon_dir.starts_with(project_boundary) || canon_dir == project_boundary || inside_git {
+            tracing::warn!(
+                dir = %entry_dir.display(),
+                resolved = %canon_dir.display(),
+                "skipping project skill directory escaping or targeting repository root/.git"
+            );
+            return None;
+        }
     }
 
     let skill_md = canon_dir.join("SKILL.md");
@@ -402,28 +431,52 @@ pub fn normalize_skill_name(raw: &str) -> Option<String> {
     }
 }
 
-/// 零依赖解析 `SKILL.md` 的可选 YAML Frontmatter（支持单行标量、引号标量与 `|`/`>` 多行块标量）及正文。
+/// 零依赖解析 `SKILL.md` 的可选 YAML Frontmatter（支持单行标量、引号标量、行内注释与 `|`/`>` 多行块标量）及正文。
 pub fn parse_skill_markdown(raw: &str) -> (SkillFrontmatter, String) {
-    let normalized = raw.replace("\r\n", "\n");
-    let Some(after_open) = normalized.strip_prefix("---\n") else {
+    let normalized = raw
+        .strip_prefix('\u{feff}')
+        .unwrap_or(raw)
+        .replace("\r\n", "\n");
+    let Some((header, body)) = split_yaml_frontmatter(&normalized) else {
         return (SkillFrontmatter::default(), normalized);
     };
-
-    let Some(close_idx) = after_open
-        .find("\n---\n")
-        .or_else(|| after_open.strip_suffix("\n---").map(str::len))
-    else {
-        return (SkillFrontmatter::default(), normalized);
-    };
-
-    let header = &after_open[..close_idx];
-    let rest_start = (close_idx + 4).min(after_open.len());
-    let body = after_open[rest_start..]
-        .strip_prefix('\n')
-        .unwrap_or(&after_open[rest_start..]);
 
     let fm = parse_frontmatter_lines(header);
     (fm, body.to_owned())
+}
+
+fn split_yaml_frontmatter(normalized: &str) -> Option<(&str, &str)> {
+    let (first_line, rest) = match normalized.find('\n') {
+        Some(idx) => (&normalized[..idx], &normalized[idx + 1..]),
+        None => return None,
+    };
+    if first_line.trim_end_matches([' ', '\t']) != "---" {
+        return None;
+    }
+
+    let mut offset = 0usize;
+    while offset <= rest.len() {
+        let slice = &rest[offset..];
+        let (line, next_offset) = match slice.find('\n') {
+            Some(idx) => (&slice[..idx], offset + idx + 1),
+            None => (slice, rest.len() + 1),
+        };
+        let trimmed_end = line.trim_end_matches([' ', '\t']);
+        if trimmed_end == "---" || trimmed_end == "..." {
+            let header = rest[..offset].strip_suffix('\n').unwrap_or(&rest[..offset]);
+            let body = if next_offset <= rest.len() {
+                &rest[next_offset..]
+            } else {
+                ""
+            };
+            return Some((header, body));
+        }
+        if next_offset > rest.len() {
+            break;
+        }
+        offset = next_offset;
+    }
+    None
 }
 
 fn parse_frontmatter_lines(header: &str) -> SkillFrontmatter {
@@ -450,7 +503,7 @@ fn parse_frontmatter_lines(header: &str) -> SkillFrontmatter {
         let raw_val = v.trim();
         idx += 1;
 
-        let val = if matches!(raw_val, "|" | "|-" | "|+" | ">" | ">-" | ">+") {
+        let val = if is_block_scalar_indicator(raw_val) {
             let folded = raw_val.starts_with('>');
             let mut block_lines = Vec::new();
             while idx < lines.len() {
@@ -516,14 +569,75 @@ fn parse_yaml_bool(val: &str) -> Option<bool> {
     }
 }
 
-fn unquote_yaml_scalar(s: &str) -> String {
-    if ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
-        && s.len() >= 2
-    {
-        s[1..s.len() - 1].trim().to_owned()
-    } else {
-        s.to_owned()
+fn is_block_scalar_indicator(raw: &str) -> bool {
+    let head = strip_unquoted_yaml_comment(raw);
+    matches!(head, "|" | "|-" | "|+" | ">" | ">-" | ">+")
+}
+
+fn strip_unquoted_yaml_comment(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'#' && (idx == 0 || bytes[idx - 1].is_ascii_whitespace()) {
+            return s[..idx].trim_end();
+        }
     }
+    s.trim_end()
+}
+
+fn unquote_yaml_scalar(s: &str) -> String {
+    let trimmed = s.trim();
+    if let Some(rest) = trimmed.strip_prefix('"')
+        && let Some(end) = find_closing_double_quote(rest)
+    {
+        let trailing = rest[end + 1..].trim();
+        if trailing.is_empty() || trailing.starts_with('#') {
+            return rest[..end].trim().to_owned();
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix('\'')
+        && let Some((content, trailing)) = parse_single_quoted_yaml(rest)
+    {
+        let trailing = trailing.trim();
+        if trailing.is_empty() || trailing.starts_with('#') {
+            return content.trim().to_owned();
+        }
+    }
+    strip_unquoted_yaml_comment(trimmed).trim().to_owned()
+}
+
+fn find_closing_double_quote(s: &str) -> Option<usize> {
+    let mut escaped = false;
+    for (idx, ch) in s.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn parse_single_quoted_yaml(s: &str) -> Option<(String, &str)> {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        if ch == '\'' {
+            if let Some(&(_, '\'')) = chars.peek() {
+                chars.next();
+                out.push('\'');
+                continue;
+            }
+            return Some((out, &s[idx + 1..]));
+        }
+        out.push(ch);
+    }
+    None
 }
 
 fn collapse_single_line(text: &str) -> String {
@@ -652,9 +766,18 @@ When a task matches one of the skills below, call `load_skill` with the skill `n
     out
 }
 
-/// 从磁盘按需读取并剥离 Frontmatter 后的 `SKILL.md` 正文。
+/// 从磁盘按需读取并剥离 Frontmatter 后的 `SKILL.md` 正文（复核物理落点不越出 Skill 目录）。
 pub fn read_skill_body(skill: &Skill) -> Result<(String, bool), AppError> {
-    let (raw, truncated) = read_text_prefix(&skill.path, MAX_SKILL_FILE_BYTES)?;
+    let canon_dir = std::fs::canonicalize(&skill.dir)?;
+    let canon_md = std::fs::canonicalize(&skill.path)?;
+    if !canon_md.is_file() || !canon_md.starts_with(&canon_dir) {
+        return Err(AppError::Config(format!(
+            "skill '{}' SKILL.md escapes its skill directory '{}'",
+            skill.name,
+            canon_dir.display()
+        )));
+    }
+    let (raw, truncated) = read_text_prefix(&canon_md, MAX_SKILL_FILE_BYTES)?;
     let (_, body) = parse_skill_markdown(&raw);
     Ok((body.trim().to_owned(), truncated))
 }
@@ -918,5 +1041,65 @@ mod tests {
         assert!(trusted.thinking.is_some());
         assert_eq!(trusted.model.as_deref(), Some("claude-opus-5-6"));
         assert!(trusted.notices.is_empty());
+    }
+
+    #[test]
+    fn parses_frontmatter_with_bom_trailing_spaces_empty_block_and_inline_comments() {
+        let bom_raw = "\u{feff}---   \nname: bom-skill # comment\ndescription: \"Keep # inside quotes\"\ndisable-model-invocation: true # manual only\nuser-invocable: false # internal\n---  \n# Body\n---\nSection 2";
+        let (fm, body) = parse_skill_markdown(bom_raw);
+        assert_eq!(fm.name.as_deref(), Some("bom-skill"));
+        assert_eq!(fm.description.as_deref(), Some("Keep # inside quotes"));
+        assert!(fm.disable_model_invocation);
+        assert!(!fm.user_invocable);
+        assert_eq!(body, "# Body\n---\nSection 2");
+
+        // Empty frontmatter must not swallow body content before a horizontal rule.
+        let empty_fm = "---\n---\n# Title\n---\nFooter";
+        let (fm2, body2) = parse_skill_markdown(empty_fm);
+        assert_eq!(fm2, SkillFrontmatter::default());
+        assert_eq!(body2, "# Title\n---\nFooter");
+
+        // Single-quoted YAML scalar with escaped '' and trailing comment.
+        let sq_raw = "---\ndescription: 'Don''t skip # checks' # trailing\n---\nBody";
+        let (fm3, _) = parse_skill_markdown(sq_raw);
+        assert_eq!(fm3.description.as_deref(), Some("Don't skip # checks"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_project_symlinks_targeting_repo_root_or_dot_git_and_post_discovery_swap() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let medal_home = home.join(".medal");
+        let repo = tmp.path().join("repo");
+        let sub = repo.join("crates/app");
+        let outside = tmp.path().join("outside.txt");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(&outside, "secret").unwrap();
+        std::fs::write(repo.join("SKILL.md"), "repo root body").unwrap();
+        std::fs::write(repo.join(".git/SKILL.md"), "dot git body").unwrap();
+
+        std::fs::create_dir_all(sub.join(".medal/skills")).unwrap();
+        // Symlink to repo root (ancestor of workspace) must be rejected.
+        std::os::unix::fs::symlink(&repo, sub.join(".medal/skills/ancestor")).unwrap();
+        // Symlink to .git must be rejected.
+        std::os::unix::fs::symlink(repo.join(".git"), sub.join(".medal/skills/dotgit")).unwrap();
+
+        let valid_dir = write_skill(
+            &sub.join(".medal/skills"),
+            "valid",
+            "---\ndescription: valid skill\n---\nSafe body",
+        );
+
+        let skills = discover_skills_with_home(Some(&home), &medal_home, &sub);
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].name, "valid");
+
+        // Post-discovery swap of SKILL.md to an escaping symlink must be blocked by read_skill_body.
+        let md_path = valid_dir.join("SKILL.md");
+        std::fs::remove_file(&md_path).unwrap();
+        std::os::unix::fs::symlink(&outside, &md_path).unwrap();
+        assert!(read_skill_body(&skills[0]).is_err());
     }
 }

@@ -265,13 +265,22 @@ pub fn format_skill_detail(
     skills: &[crate::skills::Skill],
     name: &str,
 ) -> Result<String, CliError> {
-    let query = name
-        .trim()
-        .trim_start_matches('/')
-        .trim_start_matches("skill:");
-    let Some(skill) = skills.iter().find(|s| s.name.eq_ignore_ascii_case(query)) else {
+    let raw_query = name.trim().trim_start_matches('/');
+    let stripped_query = raw_query
+        .get(..6)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("skill:"))
+        .map_or(raw_query, |_| &raw_query[6..]);
+    let Some(skill) = skills
+        .iter()
+        .find(|s| s.name.eq_ignore_ascii_case(raw_query))
+        .or_else(|| {
+            skills
+                .iter()
+                .find(|s| s.name.eq_ignore_ascii_case(stripped_query))
+        })
+    else {
         return Err(CliError::Config(format!(
-            "skill '{query}' not found; run /skills to list discovered skills"
+            "skill '{stripped_query}' not found; run /skills to list discovered skills"
         )));
     };
 
@@ -321,18 +330,23 @@ pub fn format_skill_detail(
     }
     let _ = writeln!(out, "\nDescription:\n  {}", skill.description);
 
-    if let Ok((body, truncated)) = crate::skills::read_skill_body(skill) {
-        let preview_lines: Vec<&str> = body.lines().take(24).collect();
-        out.push_str("\nPreview (SKILL.md):\n");
-        for line in &preview_lines {
-            let _ = writeln!(out, "  {line}");
+    match crate::skills::read_skill_body(skill) {
+        Ok((body, truncated)) => {
+            let preview_lines: Vec<&str> = body.lines().take(24).collect();
+            out.push_str("\nPreview (SKILL.md):\n");
+            for line in &preview_lines {
+                let _ = writeln!(out, "  {line}");
+            }
+            let total_lines = body.lines().count();
+            if total_lines > preview_lines.len() || truncated {
+                let _ = writeln!(
+                    out,
+                    "  ... ({total_lines} lines total; model loads full instructions via load_skill)"
+                );
+            }
         }
-        let total_lines = body.lines().count();
-        if total_lines > preview_lines.len() || truncated {
-            let _ = writeln!(
-                out,
-                "  ... ({total_lines} lines total; model loads full instructions via load_skill)"
-            );
+        Err(err) => {
+            let _ = writeln!(out, "\nPreview unavailable: {err}");
         }
     }
 

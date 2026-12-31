@@ -255,21 +255,37 @@ fn read_utf8_prefix(
 }
 
 fn strip_yaml_frontmatter(raw: &str) -> String {
-    let normalized = raw.replace("\r\n", "\n");
-    let Some(after_open) = normalized.strip_prefix("---\n") else {
+    let normalized = raw
+        .strip_prefix('\u{feff}')
+        .unwrap_or(raw)
+        .replace("\r\n", "\n");
+    let Some((first_line, rest)) = normalized.split_once('\n') else {
         return normalized;
     };
-    let Some(close_idx) = after_open
-        .find("\n---\n")
-        .or_else(|| after_open.strip_suffix("\n---").map(str::len))
-    else {
+    if first_line.trim_end_matches([' ', '\t']) != "---" {
         return normalized;
-    };
-    let rest_start = (close_idx + 4).min(after_open.len());
-    let body = after_open[rest_start..]
-        .strip_prefix('\n')
-        .unwrap_or(&after_open[rest_start..]);
-    body.to_owned()
+    }
+    let mut offset = 0usize;
+    while offset <= rest.len() {
+        let slice = &rest[offset..];
+        let (line, next_offset) = match slice.find('\n') {
+            Some(idx) => (&slice[..idx], offset + idx + 1),
+            None => (slice, rest.len() + 1),
+        };
+        let trimmed_end = line.trim_end_matches([' ', '\t']);
+        if trimmed_end == "---" || trimmed_end == "..." {
+            return if next_offset <= rest.len() {
+                rest[next_offset..].to_owned()
+            } else {
+                String::new()
+            };
+        }
+        if next_offset > rest.len() {
+            break;
+        }
+        offset = next_offset;
+    }
+    normalized
 }
 
 #[cfg(test)]
@@ -428,5 +444,17 @@ mod tests {
         assert!(msg.contains("unknown skill 'missing'"));
         assert!(msg.contains("demo"));
         assert!(!msg.contains("manual"));
+    }
+
+    #[test]
+    fn strip_yaml_frontmatter_handles_bom_trailing_spaces_and_empty_block() {
+        assert_eq!(
+            strip_yaml_frontmatter("\u{feff}---  \nname: demo\n--- \nBody\n---\nMore"),
+            "Body\n---\nMore"
+        );
+        assert_eq!(
+            strip_yaml_frontmatter("---\n---\n# Title\n---\nFooter"),
+            "# Title\n---\nFooter"
+        );
     }
 }

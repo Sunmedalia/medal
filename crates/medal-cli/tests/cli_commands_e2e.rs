@@ -1266,3 +1266,102 @@ async fn skills_end_to_end_discovery_load_skill_and_hot_reload() -> TestResult {
     ctrl.wired.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn agent_skills_zero_to_external_hot_reload_preserves_policy_mode_and_sandbox() -> TestResult
+{
+    let root = tempdir()?;
+    let repo = root.path().join("repo");
+    let ws = repo.join("crates/app");
+    let sess_dir = root.path().join("sessions");
+    std::fs::create_dir_all(repo.join(".git"))?;
+    std::fs::create_dir_all(&ws)?;
+    std::fs::create_dir_all(&sess_dir)?;
+
+    let cli = Cli::parse_from([
+        "medal",
+        "-C",
+        ws.to_str().ok_or("non-utf8 path")?,
+        "--session-dir",
+        sess_dir.to_str().ok_or("non-utf8 path")?,
+        "--no-sandbox",
+        "--ephemeral",
+    ]);
+    let catalog = ModelCatalog::builtin();
+    let mut cfg = resolve_config(&cli, None, None, &catalog, false, |k| {
+        (k == "ANTHROPIC_API_KEY").then(|| "sk-test-skills-reload".to_owned())
+    })?;
+    // Ensure isolated medal_home so host user skills don't interfere with zero-skill startup.
+    cfg.medal_home = root.path().join("empty_home/.medal");
+    cfg.skills.clear();
+    cfg.system_prompt = medal_cli::memory::compose_system_prompt_with_skills(
+        &cfg.base_system_prompt,
+        cfg.append_system_prompt.as_deref(),
+        &cfg.memory_files,
+        &cfg.skills,
+    );
+
+    let ext_skill_dir = repo.join(".medal/skills/ext-check");
+    let ext_ref_path = ext_skill_dir.join("references/note.md");
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        tool_step(
+            "tc_ext_1",
+            "load_skill",
+            &serde_json::json!({ "name": "ext-check" }),
+        )?,
+        tool_step(
+            "tc_ext_2",
+            "read_file",
+            &serde_json::json!({ "path": ext_ref_path.to_string_lossy() }),
+        )?,
+        text_step("loaded external skill and ref"),
+    ]));
+    let wired = spawn_wired_session(&cfg, Arc::clone(&provider) as _, None, None).await?;
+    let mut ctrl = SessionController::new(wired, cfg, None, None, catalog);
+
+    let mut out_buf = Vec::new();
+    let mut renderer = TerminalRenderer::new(&mut out_buf, Theme::new(false), None);
+
+    // Switch to Plan mode before reload; runtime reconfigure must preserve Plan mode.
+    assert_eq!(
+        ctrl.execute_slash("mode", "plan", &mut renderer).await?,
+        CommandAction::Continue
+    );
+    assert_eq!(ctrl.policy_mode, PolicyMode::Plan);
+
+    // Create a skill in the parent git root (outside `workspace_root`, so it requires external RO root).
+    std::fs::create_dir_all(ext_skill_dir.join("references"))?;
+    std::fs::write(
+        ext_skill_dir.join("SKILL.md"),
+        "---\ndescription: Parent repo skill\n---\nRead bundled note.",
+    )?;
+    std::fs::write(&ext_ref_path, "external reference content")?;
+
+    assert_eq!(
+        ctrl.execute_slash("skills", "reload", &mut renderer)
+            .await?,
+        CommandAction::Continue
+    );
+    assert_eq!(ctrl.policy_mode, PolicyMode::Plan);
+    assert_eq!(ctrl.cfg.policy_mode, PolicyMode::Plan);
+
+    ctrl.wired.handle.prompt("load ext-check").await?;
+    let stop = drive_turn_rendered(
+        &ctrl.wired.handle,
+        &mut ctrl.wired.events,
+        &mut renderer,
+        ApprovalHandler::DenyAll,
+        None,
+    )
+    .await?;
+    assert_eq!(stop, StopReason::EndTurn);
+
+    let out_text = String::from_utf8(out_buf)?;
+    assert!(out_text.contains("[ok] load_skill"));
+    assert!(out_text.contains("[ok] read_file"));
+    assert!(out_text.contains("applied to current session"));
+
+    ctrl.wired.shutdown().await;
+    Ok(())
+}

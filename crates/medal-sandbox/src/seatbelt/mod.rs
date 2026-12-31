@@ -243,14 +243,6 @@ impl SeatbeltSandbox {
             }
         }
 
-        // 额外只读根目录（如位于系统临时目录下的 spill_dir）同步加入 OS 级只读保护，
-        // 覆盖 extra_writable_paths 中的父级临时目录写权限。
-        for ro_root in guard.extra_read_only_roots() {
-            if !config.protected_read_only_subpaths.contains(ro_root) {
-                config.protected_read_only_subpaths.push(ro_root.clone());
-            }
-        }
-
         // 合并默认与自定义的敏感凭据拒读路径，并排除与工作区重叠的条目避免自锁。
         let mut denied_reads = Vec::new();
         let extra_denied = std::mem::take(&mut config.denied_read_paths);
@@ -266,6 +258,23 @@ impl SeatbeltSandbox {
             }
             if !denied_reads.contains(&resolved) {
                 denied_reads.push(resolved);
+            }
+        }
+
+        // 额外只读根目录（如位于系统临时目录下的 spill_dir 或外部 skill 目录）同步加入 OS 级只读保护，
+        // 覆盖 extra_writable_paths 中的父级临时目录写权限；
+        // 若落入敏感拒读目录内（如 `~/.claude/skills/<name>`）或为工作区祖先目录（防止锁死工作区写权限），
+        // 则仅保留在 `WorkspacePathGuard` 中供进程内只读打开，不追加到 SBPL 只读覆盖列表。
+        for ro_root in guard.extra_read_only_roots() {
+            if canon_ws.starts_with(ro_root)
+                || denied_reads
+                    .iter()
+                    .any(|denied| ro_root.starts_with(denied))
+            {
+                continue;
+            }
+            if !config.protected_read_only_subpaths.contains(ro_root) {
+                config.protected_read_only_subpaths.push(ro_root.clone());
             }
         }
         config.denied_read_paths = denied_reads;

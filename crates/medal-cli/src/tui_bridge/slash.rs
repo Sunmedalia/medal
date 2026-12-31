@@ -559,7 +559,7 @@ pub(super) async fn handle_slash_command(
         }
         Ok(_) => {
             if !session_reset
-                && sync_state_after_slash_continue(name, trimmed, prev_head, sink_actions, ctx)
+                && sync_state_after_slash_continue(&canon, trimmed, prev_head, sink_actions, ctx)
                     .await?
             {
                 return Ok(true);
@@ -592,13 +592,13 @@ async fn sync_state_after_slash_continue(
     if ctx.ctrl.wired.head_entry_id != prev_head {
         sync_transcript_from_branch(ctx).await?;
     }
-    if matches!(name, "memory" | "skills" | "skill") && trimmed.eq_ignore_ascii_case("reload") {
+    if matches!(name, "memory" | "skills") && trimmed.eq_ignore_ascii_case("reload") {
         ctx.state.commands = collect_slash_items(&ctx.ctrl.registry);
         ctx.state.config.memory_count = ctx.ctrl.cfg.memory_files.len();
         ctx.state.config.builtin_command_count = ctx.ctrl.registry.builtin_command_count();
         ctx.state.config.custom_command_count = ctx.ctrl.registry.custom_command_count();
         ctx.state.config.skill_count = ctx.ctrl.cfg.skills.len();
-    } else if matches!(name, "model" | "m" | "models" | "config" | "logout") {
+    } else if matches!(name, "model" | "models" | "config" | "logout") {
         tui_ops::refresh_all_ui_snapshots(ctx, None).await;
     } else if matches!(name, "doctor") {
         ctx.state.apply_tui_event(
