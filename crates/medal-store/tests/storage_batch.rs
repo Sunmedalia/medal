@@ -159,17 +159,10 @@ async fn concurrent_identical_blobs_are_readable_and_bad_media_never_appends() -
     Ok(())
 }
 
-#[tokio::test]
-async fn completed_response_publishes_summary_for_other_instances() -> Result {
-    let dir = tempfile::tempdir()?;
-    let store = JsonlSessionStore::new(dir.path());
-    let (id, root) = create(&store).await?;
-    let index = dir.path().join("index.json");
-    let original = std::fs::read(&index)?;
-    let head = rename(&store, id, &root, "ready").await?;
+async fn finish_turn(store: &JsonlSessionStore, id: SessionId, head: &SessionEntry) -> Result {
     let response = SessionEntry::new(
         Some(head.id),
-        2,
+        head.timestamp_ms + 1,
         EntryPayload::AssistantMessage {
             turn_id: medal_protocol::TurnId::new(),
             content: vec![],
@@ -178,6 +171,18 @@ async fn completed_response_publishes_summary_for_other_instances() -> Result {
         },
     );
     store.append(&id, &response).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn completed_response_publishes_summary_for_other_instances() -> Result {
+    let dir = tempfile::tempdir()?;
+    let store = JsonlSessionStore::new(dir.path());
+    let (id, root) = create(&store).await?;
+    let index = dir.path().join("index.json");
+    let original = std::fs::read(&index)?;
+    let head = rename(&store, id, &root, "ready").await?;
+    finish_turn(&store, id, &head).await?;
     let published = std::fs::read(&index)?;
     assert_ne!(published, original);
     let list = JsonlSessionStore::new(dir.path()).list_sessions().await?;
@@ -201,5 +206,140 @@ async fn index_write_failure_does_not_fail_committed_append() -> Result {
         Some("committed")
     );
     assert!(index.is_file());
+    Ok(())
+}
+
+// Valid JSON whitespace exercises the large snapshot path without thousands of fsyncs.
+fn large_snapshot(dir: &std::path::Path) -> Result<Vec<u8>> {
+    let mut bytes = br#"{"version":2,"entries":{}}"#.to_vec();
+    bytes.resize(256 * 1024, b' ');
+    std::fs::write(dir.join("index.json"), &bytes)?;
+    Ok(bytes)
+}
+
+#[tokio::test]
+async fn large_index_merges_concurrent_publications_across_processes() -> Result {
+    const CHILD: &str = "MEDAL_TEST_INDEX_DELTA_DIR";
+    if let Some(path) = std::env::var_os(CHILD) {
+        create(&JsonlSessionStore::new(path)).await?;
+        std::process::exit(0);
+    }
+    let dir = tempfile::tempdir()?;
+    let original = large_snapshot(dir.path())?;
+    let mut children = Vec::new();
+    for _ in 0..4 {
+        children.push(
+            std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "large_index_merges_concurrent_publications_across_processes",
+                ])
+                .env(CHILD, dir.path())
+                .spawn()?,
+        );
+    }
+    for mut child in children {
+        assert!(child.wait()?.success());
+    }
+    let store = JsonlSessionStore::new(dir.path());
+    let sessions = store.list_sessions().await?;
+    assert_eq!(sessions.len(), 4);
+    // A missed publication would trigger log replay and rewrite the snapshot.
+    let index = dir.path().join("index.json");
+    let delta = dir.path().join("index.delta.json");
+    assert_eq!(std::fs::read(&index)?, original);
+    assert!(std::fs::metadata(&delta)?.len() <= 64 * 1024);
+    store.delete_session(&sessions[0].id).await?;
+    assert!(!delta.exists());
+    let checkpoint = std::fs::read(&index)?;
+    let remaining = JsonlSessionStore::new(dir.path()).list_sessions().await?;
+    assert_eq!(remaining.len(), 3);
+    assert!(remaining.iter().all(|m| m.id != sessions[0].id));
+    assert_eq!(std::fs::read(&index)?, checkpoint);
+    Ok(())
+}
+
+#[tokio::test]
+async fn delta_coalesces_repeated_updates_and_checkpoints_on_overflow() -> Result {
+    let dir = tempfile::tempdir()?;
+    let original = large_snapshot(dir.path())?;
+    let index = dir.path().join("index.json");
+    let delta = dir.path().join("index.delta.json");
+    let store = JsonlSessionStore::new(dir.path());
+    let (a, mut head) = create(&store).await?;
+    let (b, root) = create(&store).await?;
+    for i in 0..3 {
+        let next = JsonlSessionStore::new(dir.path());
+        let title = format!("turn-{i}");
+        head = rename(&next, a, &head, &title).await?;
+        let metas = next.list_sessions().await?;
+        assert_eq!(metas[0].title.as_ref(), Some(&title));
+        assert_eq!(std::fs::read(&index)?, original);
+        let value: serde_json::Value = serde_json::from_slice(&std::fs::read(&delta)?)?;
+        assert_eq!(
+            value["index"]["entries"]
+                .as_object()
+                .ok_or("missing entries")?
+                .len(),
+            2
+        );
+    }
+    let title = "x".repeat(64 * 1024);
+    let renamed = rename(&store, b, &root, &title).await?;
+    finish_turn(&store, b, &renamed).await?;
+    assert!(!delta.exists());
+    let checkpoint = std::fs::read(&index)?;
+    assert_ne!(checkpoint, original);
+    let metas = store.list_sessions().await?;
+    assert_eq!(metas.len(), 2);
+    assert_eq!(metas[0].title.as_deref(), Some("turn-2"));
+    assert_eq!(metas[1].title.as_ref(), Some(&title));
+    assert_eq!(
+        JsonlSessionStore::new(dir.path()).list_sessions().await?,
+        metas
+    );
+    assert_eq!(std::fs::read(&index)?, checkpoint);
+    Ok(())
+}
+
+#[tokio::test]
+async fn damaged_or_obsolete_delta_replays_the_primary_log() -> Result {
+    for failure in [
+        "missing",
+        "partial",
+        "oversized",
+        "snapshot-replaced",
+        "write-error",
+    ] {
+        let dir = tempfile::tempdir()?;
+        let mut original = large_snapshot(dir.path())?;
+        let index = dir.path().join("index.json");
+        let delta = dir.path().join("index.delta.json");
+        if failure == "write-error" {
+            std::fs::create_dir(&delta)?;
+        }
+        let store = JsonlSessionStore::new(dir.path());
+        let (id, root) = create(&store).await?;
+        assert_eq!(store.load_entries(&id).await?, [root]);
+        match failure {
+            "missing" => std::fs::remove_file(&delta)?,
+            "partial" => std::fs::write(&delta, b"{")?,
+            "oversized" => {
+                let mut bytes = std::fs::read(&delta)?;
+                bytes.resize(64 * 1024 + 1, b' ');
+                std::fs::write(&delta, bytes)?;
+            }
+            "snapshot-replaced" => {
+                original.push(b' ');
+                std::fs::write(&index, &original)?;
+            }
+            _ => std::fs::remove_dir(&delta)?,
+        }
+        let list = JsonlSessionStore::new(dir.path()).list_sessions().await?;
+        assert_eq!(list.len(), 1, "{failure}");
+        assert_eq!(list[0].id, id);
+        assert_ne!(std::fs::read(&index)?, original, "{failure}");
+        assert!(!delta.exists());
+    }
     Ok(())
 }
