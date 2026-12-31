@@ -21,7 +21,7 @@ curl -fsSL https://raw.githubusercontent.com/Sunmedalia/medal/main/install.sh | 
 
 ```bash
 # 安装指定版本
-curl -fsSL https://raw.githubusercontent.com/Sunmedalia/medal/main/install.sh | MEDAL_VERSION=v0.0.6 sh
+curl -fsSL https://raw.githubusercontent.com/Sunmedalia/medal/main/install.sh | MEDAL_VERSION=v0.0.7 sh
 
 # 安装到自定义目录
 curl -fsSL https://raw.githubusercontent.com/Sunmedalia/medal/main/install.sh | sh -s -- --dir /usr/local/bin
