@@ -110,3 +110,26 @@ done
 ```sh
 cargo run --release --locked -p medal-core --example project_tail
 ```
+
+## 活跃分支用户轮次查询
+
+自动标题在回合结束和分支切换时需要判断当前分支是否有用户消息。
+`SessionState` 在追加时更新一个计数器，重建活跃分支时同步重算，包含压缩覆盖的轮次。
+这样查询只读取一个 `usize`，无需创建每轮的预览和原始输入字符串。
+显式请求回退列表时仍会构造这些内容。
+
+在 Apple M4、macOS 27.0、Rust 1.101.0 上，用同一个 release 程序比较两条查询路径。
+每组 10,000 条记录，预热一次，测量 31 次。RSS 是包含完整快照、投影和渲染在内的整个进程峰值。
+
+| 历史 | 构造回退列表后计数 P50 / P95（毫秒） | 直接计数 P95（纳秒） | 峰值 RSS（MiB） |
+| --- | ---: | ---: | ---: |
+| 线性 | 1.228 / 1.353 | 42 | 54.6 |
+| 每 10 条回退一次 | 1.007 / 1.077 | 42 | 50.4 |
+
+直接计数的 P50 低于单次计时精度，P95 也接近计时器分辨率。这组数据只衡量计数路径，不能推算完整回合加速比或进程内存降幅。
+
+```sh
+cargo build --release --locked -p medal-cli --example long_session
+/usr/bin/time -l target/release/examples/long_session 10000 linear 31
+/usr/bin/time -l target/release/examples/long_session 10000 rewind 31
+```
