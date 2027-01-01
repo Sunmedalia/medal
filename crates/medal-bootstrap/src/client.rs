@@ -1,15 +1,13 @@
 //! In-process client with the same production adapters as the terminal.
+pub use crate::wiring::commit_runtime;
 use crate::{
     auth::{AuthStore, normalize_provider_id},
     config::{FileConfig, ResolvedConfig, resolve_live_target, resolve_model_override_with_auth},
     error::CliError,
-    wiring::{
-        SessionWiringOptions, WiredSession, build_policy_engine, build_provider,
-        build_runtime_config, build_sandbox_with_spill, skill_records_from_skills,
-    },
+    wiring::{ProviderUpdate, RuntimeChange, SessionWiringOptions, WiredSession},
 };
 use medal_app::{
-    AppSession, ChangeKind, RuntimeServices, SessionHost,
+    AppSession, ChangeKind, SessionHost,
     settings::{PolicyChange, PolicyConstraints},
     workspace::{Operation, Report},
 };
@@ -118,83 +116,6 @@ pub fn plan_policy_change(
     .plan(current, target, cfg.sandbox_enabled, sandbox_before_yolo)?)
 }
 
-pub async fn commit_runtime(
-    wired: &mut WiredSession,
-    prev_cfg: &ResolvedConfig,
-    next_cfg: &ResolvedConfig,
-    kind: ChangeKind,
-    provider: Arc<dyn ModelProvider>,
-    opts: &SessionWiringOptions,
-) -> Result<Vec<AgentEvent>, CliError> {
-    let spill_path = wired.spill_dir_path();
-    let next_external_skill_roots = next_cfg.external_skill_roots();
-    let next_skill_records = if next_cfg.load_skills {
-        skill_records_from_skills(&next_cfg.skills)
-    } else {
-        Vec::new()
-    };
-    let next_load_skill_registered = next_cfg.load_skills
-        && next_skill_records
-            .iter()
-            .any(|r| !r.disable_model_invocation);
-
-    let prev_skill_records = wired.skill_store().list();
-    wired.skill_store().set(next_skill_records);
-
-    let commit_res: Result<Vec<AgentEvent>, CliError> = async {
-        let should_update_reviewer = next_cfg.approval != prev_cfg.approval
-            || (next_cfg.approval.provider != "human"
-                && (kind == ChangeKind::Reload
-                    || next_cfg.sandbox_prefs != prev_cfg.sandbox_prefs
-                    || next_cfg.read_only != prev_cfg.read_only
-                    || next_cfg.sandbox_enabled != prev_cfg.sandbox_enabled));
-        let reviewer = if should_update_reviewer {
-            Some(crate::reviewer::build(
-                next_cfg,
-                opts.catalog.as_ref(),
-                &next_cfg.approval.provider,
-            )?)
-        } else {
-            None
-        };
-        let sandbox = build_sandbox_with_spill(next_cfg, spill_path)?;
-        let policy = build_policy_engine(next_cfg);
-        let (registry, compactor) = wired
-            .rebuild_registry_and_compactor(next_cfg, &provider, &sandbox, &policy, opts)
-            .await?;
-
-        let runtime = build_runtime_config(next_cfg, spill_path, wired.is_interactive());
-        let services = RuntimeServices {
-            provider: Arc::clone(&provider),
-            compactor,
-            registry,
-            sandbox,
-            policy,
-            reviewer,
-        };
-        Ok(services.apply(&wired.handle, &runtime, kind).await?)
-    }
-    .await;
-
-    let events = match commit_res {
-        Ok(events) => events,
-        Err(err) => {
-            // 运行时拒绝或重建失败时回滚共享 SkillStore，确保其始终与 live 沙箱/工具注册表一致。
-            wired.skill_store().set(prev_skill_records);
-            return Err(err);
-        }
-    };
-
-    // Actor 拒绝变更时，当前工具和前端继续使用原配置。
-    wired.set_provider(provider);
-    wired.record_skill_runtime_state(next_external_skill_roots, next_load_skill_registered);
-    wired
-        .file_tracker()
-        .set_require_read_before_edit(next_cfg.strict_read_before_edit);
-
-    Ok(events)
-}
-
 pub type Client = AppSession<NativeHost>;
 
 /// Production launch bundle. The optional provider is for custom transports and offline tests.
@@ -300,18 +221,15 @@ impl SessionHost for NativeHost {
             let mut next = self.launch.config.clone();
             next.policy_mode = mode;
             next.sandbox_enabled = sandbox_enabled;
-            let provider = self.wired.provider();
-            let events = commit_runtime(
+            let update = RuntimeChange::new(next, ChangeKind::SelectModel, ProviderUpdate::Keep);
+            let events = Box::pin(update.apply(
                 &mut self.wired,
-                &self.launch.config,
-                &next,
-                ChangeKind::SelectModel,
-                provider,
+                &mut self.launch.config,
                 &self.launch.options,
-            )
-            .await?;
+            ))
+            .await?
+            .events;
             self.sandbox_before_yolo = sandbox_before_yolo;
-            self.launch.config = next;
             let event = events
                 .into_iter()
                 .find(|e| matches!(e, AgentEvent::PolicyModeChanged { .. }))
@@ -343,10 +261,11 @@ impl SessionHost for NativeHost {
         let status = self.handle().branch_state().await?;
         let opts = &mut self.launch.options;
         let cfg = &mut self.launch.config;
-        cfg.policy_mode = status.policy_mode;
-        cfg.thinking = status.thinking;
-        let mut next = resolve_model(
-            cfg,
+        let mut base = cfg.clone();
+        base.policy_mode = status.policy_mode;
+        base.thinking = status.thinking;
+        let next = resolve_model(
+            &base,
             opts.global_cfg.as_ref(),
             opts.project_cfg.as_ref(),
             opts.catalog.get_or_insert_with(ModelCatalog::builtin),
@@ -355,20 +274,14 @@ impl SessionHost for NativeHost {
             model,
         )
         .await?;
-        next.explicit_cli_model = false;
-        next.explicit_cli_provider = false;
-        let provider = build_provider(&next)?;
-        let events = commit_runtime(
-            &mut self.wired,
-            cfg,
-            &next,
+        let update = RuntimeChange::new(
+            next,
             ChangeKind::SelectModel,
-            provider,
-            opts,
-        )
-        .await?;
-        *cfg = next;
-        Ok(events)
+            ProviderUpdate::RequireConfigured,
+        );
+        Ok(Box::pin(update.apply(&mut self.wired, cfg, opts))
+            .await?
+            .events)
     }
     async fn after_rewind(&mut self) -> Result<(), CliError> {
         let result = crate::branch::sync(

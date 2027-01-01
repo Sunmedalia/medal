@@ -36,13 +36,10 @@ use crate::config::{
 use crate::doctor::{StartupIssue, collect_diagnostics_async, execute_local_repair};
 use crate::editor::{CompletionSnapshot, SharedCompletionState};
 use crate::error::CliError;
-use crate::memory::{compose_system_prompt_with_skills, discover_memory_files};
-use crate::prompt::compose_default_base_prompt_with_prefs;
 use crate::render::{CommandSink, format_policy_mode};
-use crate::skills::discover_skills;
-use crate::wiring::{
-    WiredSession, build_provider_for_interactive_with_shared, skill_records_from_skills,
-};
+use crate::wiring::WiredSession;
+use medal_bootstrap::prompt::refresh_context;
+use medal_bootstrap::wiring::{ProviderUpdate, RuntimeChange};
 
 /// 交互会话的统一前端无关控制器。
 pub struct SessionController {
@@ -80,6 +77,8 @@ pub struct SessionController {
     pub completion: SharedCompletionState,
     /// 每次 `/new` 或 `/resume` 切换底层会话实例时递增的代际号（供 TUI 精确识别同 ID 重载）。
     pub session_generation: u64,
+    /// If a live memory refresh was refused, retry this preference on /new.
+    pending_memory_reload: Option<bool>,
     /// `~/.medal/auth.json` 持久化凭据存储快照。
     pub auth_store: AuthStore,
     /// `auth.json` 磁盘路径。
@@ -186,6 +185,7 @@ impl SessionController {
             baseline_thinking,
             completion,
             session_generation: 0,
+            pending_memory_reload: None,
             auth_store,
             auth_path,
             global_config_path,
@@ -610,14 +610,9 @@ impl SessionController {
             let mut next = self.cfg.clone();
             next.policy_mode = target;
             next.sandbox_enabled = sandbox_enabled;
-            let live_provider = self.wired.provider();
-            let events = Box::pin(self.commit_runtime(
-                next,
-                medal_app::ChangeKind::Reload,
-                live_provider,
-                self.provider_ready,
-            ))
-            .await?;
+            let change =
+                RuntimeChange::new(next, medal_app::ChangeKind::Reload, ProviderUpdate::Keep);
+            let events = Box::pin(self.apply_runtime(change, self.wiring_options())).await?;
             self.sandbox_before_yolo = sandbox_before_yolo;
             if target != PolicyMode::Yolo {
                 self.mode_before_yolo = None;
@@ -629,7 +624,6 @@ impl SessionController {
             } else {
                 target
             });
-            self.refresh_default_prompt_live().await;
             for event in events {
                 renderer.render_event(&event)?;
             }
@@ -662,107 +656,52 @@ impl SessionController {
     ///
     /// 返回 `(加载的记忆文件数, 是否已实时应用到当前会话)`。
     pub async fn reload_memory(&mut self) -> (usize, bool) {
-        let next_memories = if self.cfg.load_project_memory {
-            discover_memory_files(&self.cfg.medal_home, &self.cfg.workspace_root)
-        } else {
-            Vec::new()
-        };
-        let next_skills = if self.cfg.load_skills {
-            discover_skills(&self.cfg.medal_home, &self.cfg.workspace_root)
-        } else {
-            Vec::new()
-        };
-        let next_base_prompt = if self.cfg.using_default_system_prompt {
-            compose_default_base_prompt_with_prefs(
-                &self.cfg.workspace_root,
-                self.cfg.sandbox_enabled,
-                &self.cfg.sandbox_prefs,
-                self.cfg.read_only,
-            )
-        } else {
-            self.cfg.base_system_prompt.clone()
-        };
-        let next_system_prompt = compose_system_prompt_with_skills(
-            &next_base_prompt,
-            self.cfg.append_system_prompt.as_deref(),
-            &next_memories,
-            &next_skills,
-        );
-
-        let mut next_cfg = self.cfg.clone();
-        next_cfg.policy_mode = self.policy_mode;
-        next_cfg.memory_files = next_memories;
-        next_cfg.skills = next_skills;
-        next_cfg.base_system_prompt = next_base_prompt;
-        next_cfg.system_prompt = next_system_prompt;
-
-        let next_external_roots = next_cfg.external_skill_roots();
-        let next_records = if next_cfg.load_skills {
-            skill_records_from_skills(&next_cfg.skills)
-        } else {
-            Vec::new()
-        };
-        let next_has_model_skills =
-            next_cfg.load_skills && next_records.iter().any(|r| !r.disable_model_invocation);
-        let needs_runtime_reconfigure = next_external_roots.as_slice()
-            != self.wired.applied_external_skill_roots()
-            || next_has_model_skills != self.wired.has_load_skill_tool();
-
-        let applied_live = if needs_runtime_reconfigure {
-            let live_provider = self.wired.provider();
-            match Box::pin(self.commit_runtime(
-                next_cfg.clone(),
-                medal_app::ChangeKind::RestoreBranch,
-                live_provider,
-                self.provider_ready,
-            ))
-            .await
-            {
-                Ok(_) => self
-                    .wired
-                    .handle
-                    .update_system_prompt(self.cfg.system_prompt.clone())
-                    .await
-                    .is_ok(),
-                Err(err) => {
-                    // `commit_runtime` 失败时已自动回滚共享 SkillStore，并保留 `wired` 已生效基线以便下次重试；
-                    // 仅更新 `self.cfg` 供后续 `/new` 会话直接生效。
-                    tracing::warn!(%err, "failed to reconfigure runtime after skill reload; keeping live sandbox/tools unchanged until retry or /new");
-                    self.cfg = next_cfg;
-                    false
-                }
-            }
-        } else {
-            self.cfg = next_cfg;
-            let prompt_ok = self
-                .wired
-                .handle
-                .update_system_prompt(self.cfg.system_prompt.clone())
-                .await
-                .is_ok();
-            if prompt_ok {
-                self.wired.skill_store().set(next_records);
-            }
-            prompt_ok
-        };
-
-        let custom_cmds = discover_custom_commands(&self.cfg.medal_home, &self.cfg.workspace_root);
-        self.registry =
-            SlashCommandRegistry::build_with_skills(custom_cmds, self.cfg.skills.clone());
-        self.refresh_completion_snapshot();
-        (self.cfg.memory_files.len(), applied_live)
+        self.reload_memory_with(
+            self.pending_memory_reload
+                .unwrap_or(self.cfg.load_project_memory),
+        )
+        .await
     }
 
-    /// 沙箱开关等环境元信息变更后，若仍在使用内置默认提示词则实时同步 `<workspace_context>`。
-    async fn refresh_default_prompt_live(&mut self) {
-        if !medal_bootstrap::prompt::rebuild_default_system_prompt(&mut self.cfg) {
-            return;
+    async fn reload_memory_with(&mut self, enabled: bool) -> (usize, bool) {
+        let mut next = self.cfg.clone();
+        next.load_project_memory = enabled;
+        next.policy_mode = self.policy_mode;
+        refresh_context(&mut next);
+        let count = next.memory_files.len();
+        let result = if next.skills == self.cfg.skills {
+            // A memory-only change needs no new provider or tool registry.
+            self.wired
+                .handle
+                .update_system_prompt(next.system_prompt.clone())
+                .await
+                .map(|()| self.cfg = next)
+                .map_err(CliError::from)
+        } else {
+            let change = RuntimeChange::new(
+                next,
+                medal_app::ChangeKind::RestoreBranch,
+                ProviderUpdate::Keep,
+            )
+            .with_prompt_refresh();
+            Box::pin(self.apply_runtime(change, self.wiring_options()))
+                .await
+                .map(drop)
+        };
+        if let Err(err) = result {
+            tracing::warn!(%err, "live memory refresh refused; retry on /new");
+            self.pending_memory_reload = Some(enabled);
+            return (count, false);
         }
-        let _ = self
-            .wired
-            .handle
-            .update_system_prompt(self.cfg.system_prompt.clone())
-            .await;
+        self.publish_commands();
+        (count, true)
+    }
+
+    fn publish_commands(&mut self) {
+        self.pending_memory_reload = None;
+        let commands = discover_custom_commands(&self.cfg.medal_home, &self.cfg.workspace_root);
+        self.registry = SlashCommandRegistry::build_with_skills(commands, self.cfg.skills.clone());
+        self.refresh_completion_snapshot();
     }
 
     /// 返回已完成登录或凭据配置的可用模型列表（`<provider>/<model>`）。

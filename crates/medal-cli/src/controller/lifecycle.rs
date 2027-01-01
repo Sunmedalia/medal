@@ -19,6 +19,10 @@ impl SessionController {
             self.cfg.clone()
         };
         cfg.policy_mode = self.policy_mode;
+        if let Some(enabled) = self.pending_memory_reload {
+            cfg.load_project_memory = enabled;
+            medal_bootstrap::prompt::refresh_context(&mut cfg);
+        }
         self.replace_session(cfg, None, renderer).await
     }
 
@@ -73,7 +77,11 @@ impl SessionController {
             self.previous_non_plan_mode =
                 (self.policy_mode != PolicyMode::Plan).then_some(self.policy_mode);
         }
-        self.refresh_completion_snapshot();
+        if target.is_none() && self.pending_memory_reload.is_some() {
+            self.publish_commands();
+        } else {
+            self.refresh_completion_snapshot();
+        }
         if let Some(old) = retired {
             old.shutdown().await;
         }

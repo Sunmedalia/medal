@@ -2,6 +2,8 @@
 
 mod providers;
 mod tools;
+mod update;
+pub use update::{AppliedChange, ProviderUpdate, RuntimeChange, commit_runtime};
 
 #[cfg(test)]
 mod tests;
@@ -127,7 +129,7 @@ impl WiredSession {
         Arc::clone(&self.todo_store)
     }
 
-    /// 返回当前会话共享的 [`SkillStore`] 句柄。
+    /// 当前工具注册表的技能快照。技能重载后重新获取以读取新一代记录。
     pub fn skill_store(&self) -> Arc<SkillStore> {
         Arc::clone(&self.skill_store)
     }

@@ -243,14 +243,10 @@ async fn install(
         next.catalog_entry.capabilities.supports_thinking,
     );
     next.sandbox_enabled = plan.sandbox_enabled;
-    let refresh_prompt = plan.sandbox_changed && rebuild_default_system_prompt(&mut next);
-    commit_runtime(wired, cfg, &next, ChangeKind::RestoreBranch, provider, opts).await?;
-    if refresh_prompt {
-        wired
-            .handle
-            .update_system_prompt(next.system_prompt.clone())
-            .await?;
+    if plan.sandbox_changed {
+        rebuild_default_system_prompt(&mut next);
     }
+    commit_runtime(wired, cfg, &next, ChangeKind::RestoreBranch, provider, opts).await?;
     *cfg = next;
     Ok(ready)
 }

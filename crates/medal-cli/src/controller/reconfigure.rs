@@ -1,13 +1,13 @@
 //! 解析模型选择、装配适配器并在运行时确认后发布配置。
-use super::{SessionController, build_provider_for_interactive_with_shared};
+use super::SessionController;
 use crate::config::ResolvedConfig;
 use crate::error::CliError;
 use crate::render::CommandSink;
-use crate::wiring::{SessionWiringOptions, build_provider_with_shared_client};
+use crate::wiring::SessionWiringOptions;
 use medal_app::ChangeKind;
+use medal_bootstrap::wiring::{ProviderUpdate, RuntimeChange};
 use medal_protocol::AgentEvent;
 use medal_provider::ModelCatalog;
-use std::sync::Arc;
 
 impl SessionController {
     /// 在运行期空闲时热切换模型与 `ModelProvider`，并同步更新价格、工具子代理与补全目录。
@@ -53,13 +53,6 @@ impl SessionController {
             global_cfg: self.global_cfg.clone(),
             project_cfg: self.project_cfg.clone(),
         }
-    }
-
-    pub(super) fn reusable_http_client_for(
-        &self,
-        next_cfg: &ResolvedConfig,
-    ) -> Option<reqwest::Client> {
-        self.wired.reusable_http_client_for(&self.cfg, next_cfg)
     }
 
     pub(crate) async fn install_model<S: CommandSink>(
@@ -126,11 +119,13 @@ impl SessionController {
         allow_placeholder: bool,
     ) -> Result<bool, CliError> {
         next_cfg.policy_mode = self.policy_mode;
-        next_cfg.explicit_cli_model = false;
-        next_cfg.explicit_cli_provider = false;
-        let events =
-            Box::pin(self.apply_runtime(next_cfg, ChangeKind::SelectModel, allow_placeholder))
-                .await?;
+        let provider = if allow_placeholder {
+            ProviderUpdate::AllowPlaceholder
+        } else {
+            ProviderUpdate::RequireConfigured
+        };
+        let change = RuntimeChange::new(next_cfg, ChangeKind::SelectModel, provider);
+        let events = Box::pin(self.apply_runtime(change, self.wiring_options())).await?;
         renderer.set_pricing(self.cfg.catalog_entry.pricing);
         for event in events {
             renderer.render_event(&event)?;
@@ -155,93 +150,23 @@ impl SessionController {
         } else {
             ChangeKind::RestoreBranch
         };
-        let opts = self.wiring_options();
-        Box::pin(self.apply_runtime_with_options(next_cfg, kind, true, opts))
+        let change = RuntimeChange::new(next_cfg, kind, ProviderUpdate::AllowPlaceholder);
+        Box::pin(self.apply_runtime(change, self.wiring_options()))
             .await
             .map(drop)
     }
 
-    pub(super) async fn reconfigure_live_with_wiring(
+    pub(super) async fn apply_runtime(
         &mut self,
-        next_cfg: ResolvedConfig,
-        opts: SessionWiringOptions,
-    ) -> Result<(), CliError> {
-        Box::pin(self.apply_runtime_with_options(next_cfg, ChangeKind::Reload, true, opts))
-            .await
-            .map(drop)
-    }
-
-    async fn apply_runtime(
-        &mut self,
-        next_cfg: ResolvedConfig,
-        kind: ChangeKind,
-        allow_placeholder: bool,
-    ) -> Result<Vec<AgentEvent>, CliError> {
-        let opts = self.wiring_options();
-        Box::pin(self.apply_runtime_with_options(next_cfg, kind, allow_placeholder, opts)).await
-    }
-
-    async fn apply_runtime_with_options(
-        &mut self,
-        next_cfg: ResolvedConfig,
-        kind: ChangeKind,
-        allow_placeholder: bool,
+        change: RuntimeChange,
         opts: SessionWiringOptions,
     ) -> Result<Vec<AgentEvent>, CliError> {
-        if self
-            .cfg
-            .security
-            .sandbox
-            .is_some_and(|locked| locked != next_cfg.sandbox_enabled)
-        {
-            return Err(CliError::Config("sandbox is locked by CLI options".into()));
+        let applied = Box::pin(change.apply(&mut self.wired, &mut self.cfg, &opts)).await?;
+        self.policy_mode = self.cfg.policy_mode;
+        if let Some(ready) = applied.provider_ready {
+            self.provider_ready = ready;
         }
-        let shared_client = self.reusable_http_client_for(&next_cfg);
-        let (provider, ready) = if allow_placeholder {
-            build_provider_for_interactive_with_shared(&next_cfg, shared_client)?
-        } else {
-            (
-                build_provider_with_shared_client(&next_cfg, shared_client)?,
-                true,
-            )
-        };
-        self.commit_runtime_with_options(next_cfg, kind, provider, ready, opts)
-            .await
-    }
-
-    pub(super) async fn commit_runtime(
-        &mut self,
-        next_cfg: ResolvedConfig,
-        kind: ChangeKind,
-        provider: Arc<dyn medal_core::ModelProvider>,
-        ready: bool,
-    ) -> Result<Vec<AgentEvent>, CliError> {
-        let opts = self.wiring_options();
-        self.commit_runtime_with_options(next_cfg, kind, provider, ready, opts)
-            .await
-    }
-
-    async fn commit_runtime_with_options(
-        &mut self,
-        next_cfg: ResolvedConfig,
-        kind: ChangeKind,
-        provider: Arc<dyn medal_core::ModelProvider>,
-        ready: bool,
-        opts: SessionWiringOptions,
-    ) -> Result<Vec<AgentEvent>, CliError> {
-        let events = medal_bootstrap::client::commit_runtime(
-            &mut self.wired,
-            &self.cfg,
-            &next_cfg,
-            kind,
-            provider,
-            &opts,
-        )
-        .await?;
-        self.policy_mode = next_cfg.policy_mode;
-        self.cfg = next_cfg;
-        self.provider_ready = ready;
         self.refresh_completion_snapshot();
-        Ok(events)
+        Ok(applied.events)
     }
 }

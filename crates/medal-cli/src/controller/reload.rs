@@ -5,7 +5,7 @@ use super::{
     parse_thinking_spec, record_project_config_trust_at, resolve_live_target,
     revoke_project_config_trust_at,
 };
-use crate::wiring::SessionWiringOptions;
+use crate::wiring::{ProviderUpdate, RuntimeChange, SessionWiringOptions};
 
 impl SessionController {
     /// 从磁盘重新加载全局配置、`auth.json`、（可选）信任的 `.medal.toml`、记忆与自定义命令。
@@ -266,8 +266,17 @@ impl SessionController {
             global_cfg: glob.clone(),
             project_cfg: next_proj.clone(),
         };
-        self.reconfigure_live_with_wiring(next_cfg, candidate_opts)
-            .await?;
+        if let Some(enabled) = self.pending_memory_reload {
+            next_cfg.load_project_memory = enabled;
+        }
+        medal_bootstrap::prompt::refresh_context(&mut next_cfg);
+        let change = RuntimeChange::new(
+            next_cfg,
+            medal_app::ChangeKind::Reload,
+            ProviderUpdate::AllowPlaceholder,
+        )
+        .with_prompt_refresh();
+        Box::pin(self.apply_runtime(change, candidate_opts)).await?;
         if !self.cfg.ephemeral && self.cfg.medal_home.is_absolute() {
             let store_path = default_trusted_projects_path(&self.cfg.medal_home);
             if let Some(raw_bytes) = pending_trust_bytes
@@ -291,7 +300,8 @@ impl SessionController {
             self.previous_non_plan_mode = (mode != PolicyMode::Plan).then_some(mode);
         }
         self.apply_reloaded_disk_state(glob, next_proj, auth, issues);
-        let (mem_count, _) = self.reload_memory().await;
+        self.publish_commands();
+        let mem_count = self.cfg.memory_files.len();
         Ok(format!(
             "reloaded config, auth, {mem_count} memory file(s), and {} skill(s) (trust_project={next_trust})",
             self.cfg.skills.len()

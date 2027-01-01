@@ -282,7 +282,6 @@ impl SessionController {
         };
 
         self.reconfigure_live(next).await?;
-        self.refresh_default_prompt_live().await;
         Ok(msg)
     }
 
@@ -380,15 +379,13 @@ impl SessionController {
                 self.reconfigure_live(next).await?;
                 glob.sandbox = Some(enabled);
                 self.save_setting(key, None, &glob)?;
-                self.refresh_default_prompt_live().await;
                 format!("Saved sandbox = {enabled}")
             }
             "load_project_memory" => {
                 let enabled = parse_bool_setting(trimmed)?;
                 glob.load_project_memory = Some(enabled);
                 self.save_setting(key, None, &glob)?;
-                self.cfg.load_project_memory = enabled;
-                let (count, _) = self.reload_memory().await;
+                let (count, _) = self.reload_memory_with(enabled).await;
                 format!("Saved load_project_memory = {enabled} ({count} file(s))")
             }
             other => {

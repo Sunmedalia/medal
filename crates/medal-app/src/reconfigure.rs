@@ -43,6 +43,17 @@ impl RuntimeServices {
         cfg: &RuntimeConfig,
         kind: ChangeKind,
     ) -> Result<Vec<AgentEvent>, CoreError> {
+        self.apply_with_prompt(handle, cfg, kind, None).await
+    }
+
+    /// An explicit prompt replaces the live prompt only if Core accepts the entire change.
+    pub async fn apply_with_prompt(
+        self,
+        handle: &SessionHandle,
+        cfg: &RuntimeConfig,
+        kind: ChangeKind,
+        system_prompt: Option<String>,
+    ) -> Result<Vec<AgentEvent>, CoreError> {
         let Self {
             provider,
             compactor,
@@ -52,48 +63,18 @@ impl RuntimeServices {
             reviewer,
         } = self;
         let record_audit_entries = kind != ChangeKind::RestoreBranch;
-        let model_id = cfg
-            .projection
-            .model_override
-            .clone()
-            .unwrap_or_else(|| cfg.model.clone());
-        let spec = RuntimeReconfigSpec {
-            model_id,
-            provider_id: cfg.provider.clone(),
-            provider,
-            compactor,
-            budget: cfg.budget,
-            max_tokens: cfg.projection.max_tokens,
-            thinking: cfg.projection.thinking.clone(),
-            cache_ttl: cfg.projection.cache_ttl,
-            max_turn_steps: cfg.max_turn_steps,
-            max_turn_duration: None,
-            max_provider_retries: None,
-            max_token_continuations: None,
-            max_todo_closure_nudges: None,
-            doom_loop_warn_threshold: None,
-            doom_loop_break_threshold: None,
-            no_progress_warn_threshold: None,
-            no_progress_break_threshold: None,
-            max_consecutive_error_steps: None,
-            synthesize_on_max_steps: None,
-            restore_mode_on_fork: None,
-            restore_bypass_modes_on_fork: None,
-            read_only_locked: None,
-            lock_model_on_fork: None,
-            lock_thinking_on_fork: None,
-            record_audit_entries,
-            registry: Some(registry),
-            sandbox: Some((sandbox, cfg.sandbox_enabled)),
-            policy: Some(policy),
-            reviewer,
-        }
-        .with_runtime_config(cfg);
-        if kind == ChangeKind::SelectModel {
-            handle.reconfigure_with_events(spec).await
-        } else {
-            handle.reconfigure(spec).await?;
-            Ok(Vec::new())
-        }
+        let mut spec = RuntimeReconfigSpec::from_config(cfg, provider, compactor)
+            .with_record_audit_entries(record_audit_entries);
+        spec.registry = Some(registry);
+        spec.sandbox = Some((sandbox, cfg.sandbox_enabled));
+        spec.policy = Some(policy);
+        spec.reviewer = reviewer;
+        let delivery = match kind {
+            ChangeKind::SelectModel => medal_core::ReconfigureEvents::Inline,
+            ChangeKind::Reload | ChangeKind::RestoreBranch => medal_core::ReconfigureEvents::Stream,
+        };
+        handle
+            .apply_runtime_update(spec, delivery, system_prompt)
+            .await
     }
 }
