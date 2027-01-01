@@ -276,8 +276,7 @@ impl SessionController {
         allow_placeholder: bool,
     ) -> Result<Vec<AgentEvent>, CliError> {
         let opts = self.wiring_options();
-        self.apply_runtime_with_options(next_cfg, kind, allow_placeholder, opts)
-            .await
+        Box::pin(self.apply_runtime_with_options(next_cfg, kind, allow_placeholder, opts)).await
     }
 
     async fn apply_runtime_with_options(
@@ -344,6 +343,22 @@ impl SessionController {
         self.wired.skill_store().set(next_skill_records);
 
         let commit_res: Result<Vec<AgentEvent>, CliError> = async {
+            let should_update_reviewer = next_cfg.approval != self.cfg.approval
+                || (next_cfg.approval.provider != "human"
+                    && (kind == ChangeKind::Reload
+                        || next_cfg.sandbox_prefs != self.cfg.sandbox_prefs
+                        || next_cfg.read_only != self.cfg.read_only
+                        || next_cfg.sandbox_enabled != self.cfg.sandbox_enabled));
+            let reviewer = if should_update_reviewer {
+                let catalog = opts.catalog.as_ref().unwrap_or(&self.catalog);
+                Some(crate::reviewer::build(
+                    &next_cfg,
+                    Some(catalog),
+                    &next_cfg.approval.provider,
+                )?)
+            } else {
+                None
+            };
             let sandbox = build_sandbox_with_spill(&next_cfg, spill_path)?;
             let policy = build_policy_engine(&next_cfg);
             let (registry, compactor) = self
@@ -358,6 +373,7 @@ impl SessionController {
                 registry,
                 sandbox,
                 policy,
+                reviewer,
             };
             Ok(services.apply(&self.wired.handle, &runtime, kind).await?)
         }

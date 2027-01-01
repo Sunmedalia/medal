@@ -633,6 +633,14 @@ fn render_overlay_area(
             )
         }
         ActiveOverlay::SessionPicker(sp) => render_session_picker_overlay(sp, area, buf, theme),
+        ActiveOverlay::ApproverPicker(picker) => render_picker_box(
+            picker,
+            area,
+            buf,
+            theme,
+            |item| (item.label.clone(), item.description.clone(), item.is_active),
+            " Type to filter · Enter set approver · Esc cancel ",
+        ),
         ActiveOverlay::RewindPicker(picker) => render_picker_box(
             picker,
             area,
@@ -644,7 +652,7 @@ fn render_overlay_area(
                 let label = format!("Turn {:>2}: {}", rp.turn_index, rp.preview);
                 (label, short.to_owned(), false)
             },
-            " ↑/↓ select · Enter rewind before turn · Esc close ",
+            " Enter chat only · Tab files & diff · Esc close ",
         ),
         ActiveOverlay::Auth(auth) => auth.render(area, buf, theme, state.tick_count),
         ActiveOverlay::Settings(settings) => settings.render(area, buf, theme),
@@ -739,6 +747,7 @@ mod tests {
             skill_count: 0,
         };
         let session = TuiSessionInfo {
+            approver: None,
             session_id: SessionId::new(),
             model_id: "claude-sonnet-5-6".to_owned(),
             provider_id: "anthropic".to_owned(),
@@ -825,6 +834,7 @@ mod tests {
             skill_count: 0,
         };
         let session = TuiSessionInfo {
+            approver: None,
             session_id: SessionId::new(),
             model_id: "claude-sonnet-5-6".to_owned(),
             provider_id: "anthropic".to_owned(),

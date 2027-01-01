@@ -133,6 +133,8 @@ pub enum EntryPayload {
         tool_name: String,
         /// 最终审批决议。
         decision: ApprovalDecision,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        review: Option<Box<crate::policy::ReviewAudit>>,
     },
     /// 只追加压缩检查点：将活跃分支上截至 `covers_up_to` 的历史浓缩为摘要。
     ///

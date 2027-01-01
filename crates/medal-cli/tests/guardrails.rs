@@ -157,7 +157,7 @@ fn request(
     child: &mut Child,
 ) -> Result<(TcpStream, String, Vec<u8>), Box<dyn Error>> {
     server.set_nonblocking(true)?;
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
     let stream = loop {
         match server.accept() {
             Ok((stream, _)) => break stream,
@@ -627,15 +627,23 @@ fn resume_applies_system_prompt_flags_for_this_invocation_only() -> TestResult {
     let ws = tempdir()?;
     let server = TcpListener::bind("127.0.0.1:0")?;
     let url = format!("http://{}/v1", server.local_addr()?);
+    let skills = medal_cli::skills::format_skills_catalog(&medal_cli::skills::builtin_skills());
+    let with_skills = |base: &str| {
+        if skills.is_empty() {
+            base.to_owned()
+        } else {
+            format!("{base}\n\n{skills}")
+        }
+    };
     for (args, expected) in [
-        (vec!["--system-prompt", "original"], "original"),
+        (vec!["--system-prompt", "original"], with_skills("original")),
         (
             vec!["--continue", "--system-prompt", "replacement"],
-            "replacement",
+            with_skills("replacement"),
         ),
         (
             vec!["--continue", "--append-system-prompt", "extra"],
-            "original\n\nextra",
+            format!("{}\n\nextra", with_skills("original")),
         ),
         (
             vec![
@@ -645,9 +653,9 @@ fn resume_applies_system_prompt_flags_for_this_invocation_only() -> TestResult {
                 "--append-system-prompt",
                 "extra",
             ],
-            "replacement\n\nextra",
+            with_skills("replacement\n\nextra"),
         ),
-        (vec!["--continue"], "original"),
+        (vec!["--continue"], with_skills("original")),
     ] {
         let mut child = isolated_cli(ws.path())
             .args(["--base-url", &url, "-m", "deepseek-flash"])
@@ -759,5 +767,222 @@ fn untrusted_project_sandbox_policy_is_ignored_and_read_only_locks_git_write() -
         sandbox_enabled: true,
     });
     assert!(matches!(msg_eval.decision, PolicyDecision::Ask { .. }));
+    Ok(())
+}
+
+#[test]
+fn incomplete_turn_keeps_previous_file_and_reports_stop_reason() -> TestResult {
+    let ws = tempdir()?;
+    std::fs::write(
+        ws.path().join("local.toml"),
+        "max_token_continuations = 0\n",
+    )?;
+    std::fs::write(ws.path().join("last.txt"), "previous")?;
+    let server = TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}/v1", server.local_addr()?);
+    for (mode, finish, expected) in [
+        ("-p", "length", "max_tokens"),
+        ("exec", "content_filter", "refusal"),
+        ("run", "length", "max_tokens"),
+    ] {
+        let mut cmd = isolated_cli(ws.path());
+        cmd.args([
+            "--config",
+            "local.toml",
+            "--base-url",
+            &url,
+            "-m",
+            "deepseek-flash",
+        ]);
+        if mode != "run" {
+            cmd.args(["--output-format", "json", "-o", "last.txt"]);
+        }
+        let mut child = cmd.args([mode, "hello"]).spawn()?;
+        let (stream, _, _) = request(&server, &mut child)?;
+        respond(stream, "200 OK", &OK_REPLY.replace("stop", finish))?;
+        let output = child.wait_with_output()?;
+        assert!(!output.status.success());
+        if mode != "run" {
+            let summary: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+            assert_eq!(summary["stop_reason"], expected);
+            assert_eq!(summary["text"], "ack");
+        }
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join("last.txt"))?,
+            "previous"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn approver_management_skips_gateway_and_model_test_reports_http_error() -> TestResult {
+    let ws = tempdir()?;
+    let server = TcpListener::bind("127.0.0.1:0")?;
+    std::fs::write(
+        ws.path().join("local.toml"),
+        format!(
+            r#"
+model = "mock-worker"
+provider = "openai"
+base_url = "http://{}/v1"
+[approval]
+provider = "missing"
+[approval.providers.guard]
+type = "agent"
+provider = "openai"
+model = "mock-worker"
+"#,
+            server.local_addr()?
+        ),
+    )?;
+    let command = || {
+        let mut cmd = isolated_cli(ws.path());
+        cmd.env("OPENAI_API_KEY", "test")
+            .args(["--config", "local.toml", "approver"]);
+        cmd
+    };
+    for action in ["list", "schema"] {
+        let output = command().arg(action).output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let doctor = isolated_cli(ws.path())
+        .args(["--config", "local.toml", "doctor"])
+        .output()?;
+    assert!(doctor.status.success());
+    assert!(String::from_utf8(doctor.stdout)?.contains("unknown approver"));
+    // The first connection must be the synthetic review, never worker model discovery.
+    let mut child = command().args(["test", "guard"]).spawn()?;
+    let (stream, first, _) = request(&server, &mut child)?;
+    assert!(first.starts_with("POST /v1/chat/completions "), "{first}");
+    respond(stream, "400 Bad Request", "bad request")?;
+    let output = child.wait_with_output()?;
+    assert!(!output.status.success());
+    assert!(!output.stdout.starts_with(b"OK"));
+    assert!(String::from_utf8(output.stderr)?.contains("approver test failed"));
+    assert!(command().args(["remove", "missing"]).status()?.success());
+    let cfg: FileConfig = toml::from_str(&std::fs::read_to_string(ws.path().join("local.toml"))?)?;
+    assert_eq!(cfg.approval.ok_or("missing approval")?.provider, "human");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn dotted_approver_preview_matches_saved_config_and_does_not_write() -> TestResult {
+    let ws = tempdir()?;
+    let path = ws.path().join(".medal/config.toml");
+    let args = [
+        "approver",
+        "add",
+        "team.guard",
+        "--command",
+        "/bin/echo",
+        "--use",
+    ];
+    let output = isolated_cli(ws.path())
+        .args(args)
+        .arg("--dry-run")
+        .output()?;
+    assert!(output.status.success());
+    assert!(!path.exists());
+    let preview = String::from_utf8(output.stdout)?;
+    let cfg: FileConfig = toml::from_str(&preview)?;
+    let approval = cfg.approval.ok_or("missing approval")?;
+    assert_eq!(approval.provider, "team.guard");
+    assert!(approval.providers.contains_key("team.guard"));
+    assert!(isolated_cli(ws.path()).args(args).status()?.success());
+    assert_eq!(preview, std::fs::read_to_string(path)?);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn approver_add_remove_reject_relative_home_and_agent_ignores_medal_base_url() -> TestResult {
+    let ws = tempdir()?;
+    // 1. Relative HOME must refuse mutating approver add/remove without writing ./.medal/config.toml.
+    for args in [
+        vec!["approver", "add", "rel", "--command", "/bin/echo"],
+        vec!["approver", "remove", "rel"],
+    ] {
+        let mut cmd = isolated_cli(ws.path());
+        cmd.env("HOME", "relative-home").args(&args);
+        let output = cmd.output()?;
+        assert!(!output.status.success(), "expected failure for {args:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("absolute HOME"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!ws.path().join(".medal/config.toml").exists());
+        assert!(!ws.path().join("relative-home/.medal/config.toml").exists());
+    }
+
+    // 2. MEDAL_BASE_URL set for the worker must NOT hijack an independent Agent reviewer.
+    let reviewer_server = TcpListener::bind("127.0.0.1:0")?;
+    let hijack_server = TcpListener::bind("127.0.0.1:0")?;
+    let reviewer_url = format!("http://{}/v1", reviewer_server.local_addr()?);
+    let hijack_url = format!("http://{}/v1", hijack_server.local_addr()?);
+    std::fs::write(
+        ws.path().join("local.toml"),
+        format!(
+            r#"
+[models."guard-model"]
+provider = "openai"
+protocol = "open_ai_chat"
+base_url = "{reviewer_url}"
+
+[approval.providers.guard]
+type = "agent"
+provider = "openai"
+model = "guard-model"
+"#
+        ),
+    )?;
+    let mut cmd = isolated_cli(ws.path());
+    cmd.env("OPENAI_API_KEY", "test-reviewer-key")
+        .env("MEDAL_BASE_URL", &hijack_url)
+        .args(["--config", "local.toml", "approver", "test", "guard"]);
+    let mut child = cmd.spawn()?;
+    let (stream, first, body) = match request(&reviewer_server, &mut child) {
+        Ok(req) => req,
+        Err(err) => {
+            let mut stderr = String::new();
+            if let Some(mut pipe) = child.stderr.take() {
+                let _ = pipe.read_to_string(&mut stderr);
+            }
+            return Err(format!("{err}; stderr={stderr:?}").into());
+        }
+    };
+    assert!(first.starts_with("POST /v1/chat/completions "), "{first}");
+    let req_json: serde_json::Value = serde_json::from_slice(&body)?;
+    let user_msg = req_json["messages"][1]["content"]
+        .as_str()
+        .ok_or("missing user message")?;
+    let approval_req: serde_json::Value = serde_json::from_str(user_msg)?;
+    let approval_id = approval_req["approval_id"]
+        .as_str()
+        .ok_or("missing approval_id")?;
+    let reply_content = serde_json::json!({
+        "version": 1,
+        "approval_id": approval_id,
+        "decision": "approve_once",
+        "reason": "verified isolated endpoint"
+    })
+    .to_string();
+    let sse = OK_REPLY.replace(
+        r#""content":"ack""#,
+        &format!(r#""content":{}"#, serde_json::to_string(&reply_content)?),
+    );
+    respond(stream, "200 OK", &sse)?;
+    let output = child.wait_with_output()?;
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     Ok(())
 }

@@ -109,6 +109,7 @@ pub(crate) fn skill_records_from_skills(skills: &[crate::skills::Skill]) -> Vec<
             skill_md_path: s.path.clone(),
             bundled_files: s.bundled_files.clone(),
             disable_model_invocation: s.disable_model_invocation,
+            inline_content: s.builtin_content.map(str::to_owned),
         })
         .collect()
 }

@@ -326,7 +326,11 @@ fn format_status_item(
     match kind {
         StatusItemKind::Mode => {
             let (mode, style) = theme.policy_badge(view.policy_mode);
-            Some(vec![Span::styled(mode, style)])
+            let label = view.approver.map_or_else(
+                || mode.to_owned(),
+                |name| format!("{mode} · reviewer {name}"),
+            );
+            Some(vec![Span::styled(label, style)])
         }
         StatusItemKind::Sandbox => {
             if view.sandbox_enabled {

@@ -85,6 +85,7 @@ impl TuiState {
             ActiveOverlay::Approval(app) => self.handle_approval_overlay_key(app, key, width),
             ActiveOverlay::UserQuestion(q) => self.handle_user_question_overlay_key(q, key),
             ActiveOverlay::ModelPicker(mp) => self.handle_model_picker_key(mp, key),
+            ActiveOverlay::ApproverPicker(p) => self.handle_approver_picker(p, key),
             ActiveOverlay::SessionPicker(sp) => self.handle_session_picker_key(sp, key),
             ActiveOverlay::RewindPicker(picker) => {
                 self.handle_rewind_picker_key(picker, key, width)
@@ -221,6 +222,9 @@ impl TuiState {
                 let Some(item) = q.items.get(q.selected).cloned() else {
                     return Vec::new();
                 };
+                if q.command_name == "rewind" && item.value.is_empty() {
+                    return Vec::new();
+                }
                 if item.locked {
                     self.push_notice(
                         format!("{} is locked: {}", item.label, item.description),
@@ -400,6 +404,33 @@ impl TuiState {
         }]
     }
 
+    fn handle_approver_picker(
+        &mut self,
+        mut picker: PickerState<crate::popup::QuickSelectItem>,
+        key: KeyEvent,
+    ) -> Vec<TuiAction> {
+        match key.code {
+            KeyCode::Esc => return Vec::new(),
+            KeyCode::Up => picker.select_prev(),
+            KeyCode::Down => picker.select_next(),
+            KeyCode::Enter => {
+                if let Some(item) = picker.selected_item().filter(|item| !item.locked) {
+                    return vec![TuiAction::ExecuteSlash {
+                        name: "approver".into(),
+                        args: item.value.clone(),
+                    }];
+                }
+            }
+            _ => {
+                if SingleLineInput::edit_key(&mut picker.filter, &mut picker.filter_cursor, key) {
+                    picker.refilter(|item| Some(format!("{} {}", item.description, item.label)));
+                }
+            }
+        }
+        self.overlay = Some(ActiveOverlay::ApproverPicker(picker));
+        Vec::new()
+    }
+
     fn handle_model_picker_key(
         &mut self,
         mut mp: ModelPickerState,
@@ -559,6 +590,14 @@ impl TuiState {
             KeyCode::Esc => return Vec::new(),
             KeyCode::Up => picker.select_prev(),
             KeyCode::Down => picker.select_next(),
+            KeyCode::Tab => {
+                if let Some(rp) = picker.selected_item() {
+                    return vec![TuiAction::ExecuteSlash {
+                        name: "changes".into(),
+                        args: format!(":list {}", rp.turn_index),
+                    }];
+                }
+            }
             KeyCode::Enter => {
                 if let Some(rp) = picker.selected_item() {
                     if let Some(parent_id) = rp.parent_entry_id {
@@ -624,6 +663,10 @@ pub(super) fn handle_overlay_paste(
                 );
                 sp.refilter();
             }
+        }
+        ActiveOverlay::ApproverPicker(p) => {
+            SingleLineInput::paste_into(&mut p.filter, &mut p.filter_cursor, raw);
+            p.refilter(|item| Some(format!("{} {}", item.description, item.label)));
         }
         ActiveOverlay::RewindPicker(p) => {
             SingleLineInput::paste_into(&mut p.filter, &mut p.filter_cursor, raw);

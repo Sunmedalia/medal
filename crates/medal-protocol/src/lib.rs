@@ -29,7 +29,7 @@ pub use dag::{
     ActiveBranchMeta, build_session_meta, build_session_meta_with_head, derive_active_branch_meta,
     extract_active_branch_entries,
 };
-pub use id::{EntryId, IdParseError, SessionId, ToolCallId, TurnId};
+pub use id::{ApprovalId, EntryId, IdParseError, SessionId, ToolCallId, TurnId};
 pub use message::{
     ContentBlock, MediaSource, Message, Role, StopReason, TokenUsage, ToolOutputBlock,
 };

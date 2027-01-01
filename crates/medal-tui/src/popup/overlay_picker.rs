@@ -80,7 +80,7 @@ impl<T> PickerState<T> {
             .and_then(|(idx, _)| self.items.get(*idx))
     }
 
-    fn sync_scroll(&mut self) {
+    pub(crate) fn sync_scroll(&mut self) {
         if self.selected < self.scroll {
             self.scroll = self.selected;
         } else if self.selected >= self.scroll + MAX_POPUP_ROWS {

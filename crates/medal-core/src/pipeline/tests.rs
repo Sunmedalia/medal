@@ -171,6 +171,8 @@ fn make_test_pipeline(
     let (event_tx, event_rx) = mpsc::channel(64);
     let (rev_tx, _rev_rx) = watch::channel(0_u64);
     let pipeline = ToolPipeline {
+        user_intent: String::new(),
+        recent_tools: Vec::new(),
         session_id: SessionId::new(),
         workspace_root: PathBuf::from("/tmp"),
         is_subagent: false,
@@ -448,6 +450,7 @@ async fn wait_for_approval_rechecks_policy_revision_before_emitting_prompt() {
             &spec,
             &json!({"tag": "fast"}),
             "confirm".to_owned(),
+            "always-ask".to_owned(),
             &mut rev_rx,
             &CancellationToken::new(),
         )
@@ -1054,5 +1057,237 @@ async fn sandbox_denial_triggers_in_place_approval_retry_and_respects_denial_and
                 "must not request retry approval when read_only={ro} is_subagent={sub}"
             );
         }
+    }
+}
+
+mod delegated {
+    use super::*;
+    use crate::approval::{
+        ApprovalProvider, ApprovalRequest, ApprovalRouter, ReviewDecision, ReviewError,
+        ReviewResponse,
+    };
+    use medal_protocol::{
+        ApprovalId, TokenUsage,
+        policy::{ApprovalKind, ReviewOutcome},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Fixture;
+    #[async_trait::async_trait]
+    impl ApprovalProvider for Fixture {
+        fn name(&self) -> &'static str {
+            "fixture"
+        }
+        async fn review(
+            &self,
+            request: &ApprovalRequest<'_>,
+        ) -> Result<(ReviewResponse, TokenUsage), ReviewError> {
+            assert!(matches!(
+                request.kind,
+                ApprovalKind::ToolCall | ApprovalKind::NetworkAccess
+            ));
+            let command = request.tool.input["command"].as_str().unwrap();
+            if command == "wait" {
+                std::future::pending::<()>().await;
+            }
+            Ok((
+                ReviewResponse {
+                    approval_id: if command == "wrong" {
+                        ApprovalId::new()
+                    } else {
+                        request.approval_id
+                    },
+                    version: 1,
+                    decision: match command {
+                        "deny" => ReviewDecision::Deny,
+                        "deny_net" if request.kind == ApprovalKind::NetworkAccess => {
+                            ReviewDecision::Deny
+                        }
+                        "unsure" => ReviewDecision::Escalate,
+                        _ => ReviewDecision::ApproveOnce,
+                    },
+                    reason: "fixture".into(),
+                    suggestion: None,
+                },
+                TokenUsage::default(),
+            ))
+        }
+    }
+
+    fn setup() -> (ToolPipeline, mpsc::Receiver<AgentEvent>) {
+        let (mut p, rx) =
+            make_test_pipeline(ToolRegistry::new(), PolicyEngine::safe_defaults(), vec![]);
+        p.user_intent = "build the project".into();
+        p.approvals.router = Some(ApprovalRouter {
+            provider: Arc::new(Fixture),
+            timeout: Duration::from_millis(100),
+            human_fallback: vec![],
+        });
+        (p, rx)
+    }
+
+    fn shell() -> ToolSpec {
+        NamedTestTool {
+            name: "shell_exec",
+            capability: medal_protocol::CapabilityKind::ProcessExec,
+        }
+        .spec()
+    }
+
+    #[tokio::test]
+    async fn only_matching_single_use_decisions_execute() {
+        let (p, mut rx) = setup();
+        let spec = shell();
+        let cancel = CancellationToken::new();
+        let id = ToolCallId::new("repeat").unwrap();
+        let mut ids = std::collections::HashSet::new();
+        for (input, expected) in [
+            (json!({"command":"build"}), ReviewOutcome::ApproveOnce),
+            (json!({"command":"deny"}), ReviewOutcome::Deny),
+            (json!({"command":"wrong"}), ReviewOutcome::Error),
+            (json!({"command":"wait"}), ReviewOutcome::Timeout),
+            (json!({"command":"unsure"}), ReviewOutcome::Escalate),
+            (
+                json!({"command":"build","allow_network":true}),
+                ReviewOutcome::ApproveOnce,
+            ),
+            (
+                json!({"command":"deny_net","allow_network":true}),
+                ReviewOutcome::Deny,
+            ),
+            (
+                json!({"command":"build","allow_network":true,"allow_git_write":true}),
+                ReviewOutcome::Restricted,
+            ),
+            (
+                json!({"command":"build","allow_network":true,"bypass_sandbox":true}),
+                ReviewOutcome::Restricted,
+            ),
+            (
+                json!({"command":"build","allow_git_write":true}),
+                ReviewOutcome::Restricted,
+            ),
+            (
+                json!({"command":"build","bypass_sandbox":true}),
+                ReviewOutcome::Restricted,
+            ),
+            (
+                json!({"command":"echo token=abc"}),
+                ReviewOutcome::Restricted,
+            ),
+        ] {
+            let (record, blocked) = p
+                .evaluate_policy_and_approve(TurnId::new(), &id, &spec, &input, &cancel)
+                .await
+                .unwrap();
+            assert_eq!(blocked.is_none(), expected == ReviewOutcome::ApproveOnce);
+            let audit = record.unwrap().review.unwrap();
+            assert_eq!(audit.outcome, expected);
+            assert!(ids.insert(audit.approval_id));
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(AgentEvent::ApprovalReviewed { .. })
+            ));
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn retry_never_consumes_first_approval() {
+        let (mut p, _rx) = setup();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        Arc::get_mut(&mut p.registry)
+            .unwrap()
+            .register(Arc::new(EscalatingShellTool {
+                attempts: attempts.clone(),
+            }))
+            .unwrap();
+
+        // Network-only retry requires a fresh approval and respects reviewer denial.
+        let denied_call = ToolCall {
+            id: ToolCallId::new("retry-deny").unwrap(),
+            name: "shell_exec".into(),
+            input: json!({"command":"deny_net"}),
+        };
+        let (results, error) = p
+            .execute_batches(
+                TurnId::new(),
+                vec![denied_call],
+                &MalformedInputMap::new(),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(error.is_none());
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        let first = results[0]
+            .approval_record
+            .as_ref()
+            .unwrap()
+            .review
+            .as_ref()
+            .unwrap();
+        let retry = results[0].extra_approval_records[0]
+            .review
+            .as_ref()
+            .unwrap();
+        assert_ne!(first.approval_id, retry.approval_id);
+        assert_eq!(retry.kind, ApprovalKind::NetworkAccess);
+        assert_eq!(retry.outcome, ReviewOutcome::Deny);
+
+        // When reviewer approves the fresh NetworkAccess retry, execution proceeds once.
+        let allowed_call = ToolCall {
+            id: ToolCallId::new("retry-allow").unwrap(),
+            name: "shell_exec".into(),
+            input: json!({"command":"build"}),
+        };
+        let (results, error) = p
+            .execute_batches(
+                TurnId::new(),
+                vec![allowed_call],
+                &MalformedInputMap::new(),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(error.is_none());
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        let first = results[0]
+            .approval_record
+            .as_ref()
+            .unwrap()
+            .review
+            .as_ref()
+            .unwrap();
+        let retry = results[0].extra_approval_records[0]
+            .review
+            .as_ref()
+            .unwrap();
+        assert_ne!(first.approval_id, retry.approval_id);
+        assert_eq!(retry.kind, ApprovalKind::NetworkAccess);
+        assert_eq!(retry.outcome, ReviewOutcome::ApproveOnce);
+    }
+
+    #[tokio::test]
+    async fn stale_or_cancelled_approval_cannot_execute() {
+        let (p, _rx) = setup();
+        let spec = shell();
+        let cancel = CancellationToken::new();
+        let id = ToolCallId::new("wait").unwrap();
+        let input = json!({"command":"wait"});
+        let review = || p.evaluate_policy_and_approve(TurnId::new(), &id, &spec, &input, &cancel);
+        let (result, ()) = tokio::join!(review(), async {
+            tokio::task::yield_now().await;
+            p.policy_revision.send_modify(|r| *r += 1);
+        });
+        let (record, blocked) = result.unwrap();
+        assert!(blocked.is_some());
+        assert_eq!(
+            record.unwrap().review.unwrap().outcome,
+            ReviewOutcome::Stale
+        );
+        let (result, ()) = tokio::join!(review(), async {
+            tokio::task::yield_now().await;
+            cancel.cancel();
+        });
+        assert!(matches!(result, Err(CoreError::Cancelled)));
     }
 }

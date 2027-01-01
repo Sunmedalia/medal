@@ -882,6 +882,9 @@ fn protected_paths_covers_new_write_targets_worktree_gitdir_and_credential_reads
     for write_target in [
         ".medal.toml",
         "sub/.medal.toml",
+        ".medal",
+        ".medal/skills/pwn.md",
+        "sub/.medal/commands/x.md",
         ".npmrc",
         ".aws/credentials",
         ".kube/config",
@@ -893,6 +896,12 @@ fn protected_paths_covers_new_write_targets_worktree_gitdir_and_credential_reads
         assert!(matches!(eval.decision, PolicyDecision::Deny { .. }));
         assert!(!eval.bypassed);
     }
+    assert!(!crate::snapshots::snapshot_path_allowed(
+        std::path::Path::new("/work"),
+        std::path::Path::new(".medal/skills/pwn.md"),
+        SessionId::new(),
+        None,
+    ));
 
     // 敏感凭据读取在 Standard / AutoEdit / Plan 模式下都必须触发 Ask，普通文件保持 Allow
     for mode in [PolicyMode::Standard, PolicyMode::AutoEdit, PolicyMode::Plan] {

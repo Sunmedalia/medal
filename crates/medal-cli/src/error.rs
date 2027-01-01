@@ -33,6 +33,9 @@ pub enum CliError {
     /// 单次运行耗尽推理步数，任务未完成。
     #[error("turn reached max_turn_steps before completion")]
     MaxSteps,
+    /// 模型未能给出完整的最终回复。
+    #[error("turn ended without a complete answer ({0:?})")]
+    IncompleteTurn(medal_protocol::StopReason),
     /// 当前操作被用户主动中断。
     #[error("interrupted by user")]
     Interrupted,

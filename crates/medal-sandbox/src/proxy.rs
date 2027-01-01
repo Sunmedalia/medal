@@ -330,6 +330,12 @@ impl DomainProxySandbox {
 
 #[async_trait]
 impl ExecutionSandbox for DomainProxySandbox {
+    fn review_permissions(&self) -> serde_json::Value {
+        let mut permissions = self.inner.review_permissions();
+        permissions["allowed_domains"] = serde_json::json!(self.policy.allowed_domains);
+        permissions
+    }
+
     fn is_os_sandboxed(&self) -> bool {
         self.inner.is_os_sandboxed()
     }

@@ -286,6 +286,7 @@ fn render_history_pane(state: &mut TuiState, area: Rect, pane_h: u16, buf: &mut 
 
 pub(crate) fn status_bar_view_from_state(state: &TuiState) -> StatusBarView<'_> {
     StatusBarView {
+        approver: state.session.approver.as_deref(),
         policy_mode: state.session.policy_mode,
         sandbox_enabled: state.config.sandbox_enabled,
         model_id: &state.session.model_id,

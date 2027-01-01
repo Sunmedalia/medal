@@ -100,9 +100,15 @@ pub fn build_sandbox_with_spill(
         extra_scrub,
     };
 
+    let mut denied_read_paths = Vec::new();
+    if !cfg.ephemeral {
+        denied_read_paths.push(cfg.session_dir.clone());
+    }
+
     if cfg.sandbox_enabled {
         let options = SandboxOptions {
             read_only_roots,
+            denied_read_paths,
             extra_writable_paths: if cfg.read_only {
                 Vec::new()
             } else {

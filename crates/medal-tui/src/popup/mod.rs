@@ -129,6 +129,7 @@ pub enum ActiveOverlay {
     UserQuestion(UserQuestionOverlayState),
     /// 模型交互模糊选择器（`Ctrl+P` / `/model`）。
     ModelPicker(ModelPickerState),
+    ApproverPicker(PickerState<QuickSelectItem>),
     /// 会话恢复与管理选择器（`/resume`）。
     SessionPicker(SessionPickerState),
     /// 非破坏式 DAG 回退选择器（`Esc Esc` / `/rewind`）。
@@ -160,6 +161,7 @@ impl ActiveOverlay {
             Self::UserQuestion(q) => q.desired_height(width, max_height),
             Self::ModelPicker(m) => picker_height(m.picker.filtered.len(), max_height),
             Self::SessionPicker(s) => picker_height(s.picker.filtered.len(), max_height),
+            Self::ApproverPicker(p) => picker_height(p.filtered.len(), max_height),
             Self::RewindPicker(p) => picker_height(p.filtered.len(), max_height),
             Self::Auth(a) => a.desired_height(max_height),
             Self::Settings(s) => s.desired_height(max_height),

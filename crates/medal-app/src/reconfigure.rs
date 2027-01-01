@@ -24,6 +24,7 @@ pub struct RuntimeServices {
     pub registry: Arc<ToolRegistry>,
     pub sandbox: Arc<dyn ExecutionSandbox>,
     pub policy: PolicyEngine,
+    pub reviewer: Option<Option<medal_core::approval::ApprovalRouter>>,
 }
 
 impl std::fmt::Debug for RuntimeServices {
@@ -48,6 +49,7 @@ impl RuntimeServices {
             registry,
             sandbox,
             policy,
+            reviewer,
         } = self;
         let record_audit_entries = kind != ChangeKind::RestoreBranch;
         let model_id = cfg
@@ -84,6 +86,7 @@ impl RuntimeServices {
             registry: Some(registry),
             sandbox: Some((sandbox, cfg.sandbox_enabled)),
             policy: Some(policy),
+            reviewer,
         }
         .with_runtime_config(cfg);
         if kind == ChangeKind::SelectModel {

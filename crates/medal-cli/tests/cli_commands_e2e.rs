@@ -1592,3 +1592,334 @@ async fn yolo_mode_confirmation_sandbox_toggle_and_rewind_restores_input_with_la
     ctrl.wired.shutdown().await;
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn workspace_snapshots_survive_resume_and_only_restore_selected_branch() -> TestResult {
+    let root = tempdir()?;
+    let ws = root.path().join("work");
+    let sessions = root.path().join("sessions");
+    std::fs::create_dir(&ws)?;
+    let edited = ws.join("a.txt");
+    let created = ws.join("z.txt");
+    std::fs::write(&edited, "old\r\n")?;
+    let cli = Cli::try_parse_from([
+        "medal",
+        "-C",
+        ws.to_str().unwrap(),
+        "--session-dir",
+        sessions.to_str().unwrap(),
+        "--no-sandbox",
+        "--no-memory",
+        "--no-skills",
+    ])?;
+    let cfg = resolve_config(&cli, None, None, &ModelCatalog::builtin(), false, |_| None)?;
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        tool_step("r", "read_file", &json!({"path":"a.txt"}))?,
+        tool_step(
+            "e",
+            "edit_file",
+            &json!({"path":"a.txt","old_text":"old","new_text":"first"}),
+        )?,
+        text_step("one"),
+        tool_step(
+            "m",
+            "multi_edit",
+            &json!({"path":"a.txt","edits":[{"old_text":"first","new_text":"second"}]}),
+        )?,
+        tool_step(
+            "w",
+            "write_file",
+            &json!({"path":"z.txt","content":"brand new"}),
+        )?,
+        text_step("two"),
+    ]));
+    let mut wired = spawn_wired_session(&cfg, provider.clone(), None, None).await?;
+    let mut renderer = TerminalRenderer::new(Vec::new(), Theme::new(false), None);
+    for prompt in ["first", "second"] {
+        wired.handle.prompt(prompt).await?;
+        let stop = drive_turn_rendered(
+            &wired.handle,
+            &mut wired.events,
+            &mut renderer,
+            ApprovalHandler::AutoApprove,
+            None,
+        )
+        .await?;
+        assert_eq!(stop, StopReason::EndTurn);
+    }
+    assert_eq!(std::fs::read_to_string(&edited)?, "second\r\n");
+    assert_eq!(std::fs::read_to_string(&created)?, "brand new");
+    let sid = wired.session_id;
+    wired.shutdown().await;
+    let wired = spawn_wired_session(&cfg, provider, Some(sid), None).await?;
+    let mut ctrl = SessionController::with_auth_and_issues(
+        wired,
+        cfg,
+        None,
+        None,
+        ModelCatalog::builtin(),
+        AuthStore::default(),
+        true,
+        Vec::new(),
+    );
+    let mut output = Vec::new();
+    let mut view = TerminalRenderer::new(&mut output, Theme::new(false), None);
+    ctrl.execute_slash("changes", "list", &mut view).await?;
+    ctrl.execute_slash("changes", "diff 1", &mut view).await?;
+    let text = String::from_utf8(output)?;
+    assert!(
+        text.contains("a.txt")
+            && text.contains("z.txt")
+            && text.contains("-old")
+            && text.contains("+second"),
+        "{text}"
+    );
+    ctrl.execute_slash("rewind", "last files", &mut renderer)
+        .await?;
+    assert_eq!(std::fs::read_to_string(&edited)?, "second\r\n");
+    std::fs::write(&created, "user edit")?;
+    let err = ctrl
+        .execute_slash("rewind", "last both --confirm", &mut renderer)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("conflict"));
+    assert_eq!(ctrl.wired.handle.rewind_points().await?.len(), 2);
+    assert_eq!(std::fs::read_to_string(&edited)?, "second\r\n");
+    assert_eq!(std::fs::read_to_string(&created)?, "user edit");
+    std::fs::write(&created, "brand new")?;
+    let digest = medal_store::sha256_hex(b"brand new");
+    let blob = sessions
+        .join(format!("{sid}.snapshots"))
+        .join(&digest[..2])
+        .join(format!("{digest}.bin"));
+    std::fs::write(&blob, "corrupt")?;
+    let err = ctrl
+        .execute_slash("rewind", "last both --confirm", &mut renderer)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("integrity"));
+    assert_eq!(std::fs::read_to_string(&edited)?, "second\r\n");
+    assert_eq!(ctrl.wired.handle.rewind_points().await?.len(), 2);
+    std::fs::write(&blob, "brand new")?;
+    ctrl.execute_slash("changes", "restore 2 --confirm", &mut renderer)
+        .await?;
+    assert!(!created.exists());
+    assert_eq!(ctrl.wired.handle.rewind_points().await?.len(), 2);
+    // Matching a historical intermediate version alone does not prove that Medal restored it.
+    std::fs::write(&edited, "first\r\n")?;
+    assert!(
+        ctrl.execute_slash("rewind", "1 files --confirm", &mut renderer)
+            .await
+            .is_err()
+    );
+    std::fs::write(&edited, "second\r\n")?;
+    ctrl.execute_slash("rewind", "2 files --confirm", &mut renderer)
+        .await?;
+    assert_eq!(std::fs::read_to_string(&edited)?, "first\r\n");
+    let mut partial = Vec::new();
+    let mut view = TerminalRenderer::new(&mut partial, Theme::new(false), None);
+    ctrl.execute_slash("changes", "diff 1", &mut view).await?;
+    assert!(String::from_utf8(partial)?.contains("+first"));
+    let action = ctrl
+        .execute_slash("rewind", "2 both --confirm", &mut renderer)
+        .await?;
+    assert_eq!(
+        action,
+        CommandAction::Rewound {
+            restored_input: Some("second".into())
+        }
+    );
+    assert_eq!(ctrl.wired.handle.rewind_points().await?.len(), 1);
+    assert_eq!(std::fs::read_to_string(&edited)?, "first\r\n");
+    ctrl.execute_slash("rewind", "1 files --confirm", &mut renderer)
+        .await?;
+    assert_eq!(std::fs::read_to_string(&edited)?, "old\r\n");
+    assert_eq!(ctrl.wired.handle.rewind_points().await?.len(), 1);
+    ctrl.wired.shutdown().await;
+    let dir = sessions.join(format!("{sid}.snapshots"));
+    assert!(dir.is_dir());
+    JsonlSessionStore::new(&sessions)
+        .delete_session(&sid)
+        .await?;
+    assert!(!dir.exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ephemeral_snapshots_respect_read_only_and_require_confirmation() -> TestResult {
+    let root = tempdir()?;
+    let sessions = root.path().join("sessions");
+    let file = root.path().join("new.txt");
+    let cli = Cli::try_parse_from([
+        "medal",
+        "-C",
+        root.path().to_str().unwrap(),
+        "--ephemeral",
+        "--session-dir",
+        sessions.to_str().unwrap(),
+        "--no-sandbox",
+        "--no-memory",
+        "--no-skills",
+    ])?;
+    let catalog = ModelCatalog::builtin();
+    let cfg = resolve_config(&cli, None, None, &catalog, false, |_| None)?;
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        tool_step(
+            "create",
+            "write_file",
+            &json!({"path":"new.txt","content":"content"}),
+        )?,
+        text_step("done"),
+    ]));
+    let mut wired = spawn_wired_session(&cfg, provider, None, None).await?;
+    let mut renderer = TerminalRenderer::new(Vec::new(), Theme::new(false), None);
+    wired.handle.prompt("create file").await?;
+    drive_turn_rendered(
+        &wired.handle,
+        &mut wired.events,
+        &mut renderer,
+        ApprovalHandler::AutoApprove,
+        None,
+    )
+    .await?;
+    let mut ctrl = SessionController::new(wired, cfg, None, None, catalog);
+    assert!(
+        ctrl.execute_slash("changes", "restore 1", &mut renderer)
+            .await
+            .is_err()
+    );
+    ctrl.policy_mode = PolicyMode::Plan;
+    ctrl.execute_slash("changes", "diff 1", &mut renderer)
+        .await?;
+    let restore = "restore 1 --confirm";
+    assert!(
+        ctrl.execute_slash("changes", restore, &mut renderer)
+            .await
+            .is_err()
+    );
+    ctrl.policy_mode = PolicyMode::Standard;
+    ctrl.cfg.read_only = true;
+    assert!(
+        ctrl.execute_slash("changes", restore, &mut renderer)
+            .await
+            .is_err()
+    );
+    assert_eq!(std::fs::read_to_string(&file)?, "content");
+    ctrl.cfg.read_only = false;
+    ctrl.execute_slash("changes", restore, &mut renderer)
+        .await?;
+    assert!(!file.exists());
+    assert!(
+        !sessions
+            .join(format!("{}.snapshots", ctrl.wired.session_id))
+            .exists()
+    );
+    ctrl.wired.shutdown().await;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn file_only_rewind_followed_by_chat_rewind_and_owner_readonly_preflight() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempdir()?;
+    let ws = root.path().join("work");
+    let sessions = root.path().join("sessions");
+    std::fs::create_dir(&ws)?;
+    let target = ws.join("a.txt");
+    let sibling = ws.join("b.txt");
+    std::fs::write(&target, "v0\n")?;
+    std::fs::write(&sibling, "s0\n")?;
+
+    let cli = Cli::try_parse_from([
+        "medal",
+        "-C",
+        ws.to_str().unwrap(),
+        "--session-dir",
+        sessions.to_str().unwrap(),
+        "--no-sandbox",
+        "--no-memory",
+        "--no-skills",
+    ])?;
+    let catalog = ModelCatalog::builtin();
+    let cfg = resolve_config(&cli, None, None, &catalog, false, |_| None)?;
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        tool_step("r_a", "read_file", &json!({"path": "a.txt"}))?,
+        tool_step("r_b", "read_file", &json!({"path": "b.txt"}))?,
+        tool_step(
+            "t1_a",
+            "write_file",
+            &json!({"path": "a.txt", "content": "v1\n"}),
+        )?,
+        tool_step(
+            "t1_b",
+            "write_file",
+            &json!({"path": "b.txt", "content": "s1\n"}),
+        )?,
+        text_step("t1"),
+        tool_step(
+            "t2_a",
+            "write_file",
+            &json!({"path": "a.txt", "content": "v2\n"}),
+        )?,
+        text_step("t2"),
+        tool_step(
+            "t3_a",
+            "write_file",
+            &json!({"path": "a.txt", "content": "v3\n"}),
+        )?,
+        text_step("t3"),
+    ]));
+    let mut wired = spawn_wired_session(&cfg, provider, None, None).await?;
+    let mut renderer = TerminalRenderer::new(Vec::new(), Theme::new(false), None);
+    for prompt in ["t1", "t2", "t3"] {
+        wired.handle.prompt(prompt).await?;
+        let stop = drive_turn_rendered(
+            &wired.handle,
+            &mut wired.events,
+            &mut renderer,
+            ApprovalHandler::AutoApprove,
+            None,
+        )
+        .await?;
+        assert_eq!(stop, StopReason::EndTurn);
+    }
+    assert_eq!(std::fs::read_to_string(&target)?, "v3\n");
+    let mut ctrl = SessionController::new(wired, cfg, None, None, catalog);
+
+    // 1. File-only rewind to before Turn 2 restores a.txt -> v1.
+    ctrl.execute_slash("rewind", "2 files --confirm", &mut renderer)
+        .await?;
+    assert_eq!(std::fs::read_to_string(&target)?, "v1\n");
+
+    // 2. Chat-only rewind to before Turn 3 drops Turn 3's call from the active branch.
+    // Turn 2's snapshot record must still carry restored_to so a.txt stays Ready, not Conflict.
+    ctrl.execute_slash("rewind", "3", &mut renderer).await?;
+    assert_eq!(ctrl.wired.handle.rewind_points().await?.len(), 2);
+
+    // 3. Owner-readonly file (0o464: group-writable, owner read-only) must be caught as Conflict
+    // during preflight so b.txt is NOT modified partially before failing.
+    std::fs::set_permissions(&sibling, std::fs::Permissions::from_mode(0o464))?;
+    let err = ctrl
+        .execute_slash("rewind", "1 files --confirm", &mut renderer)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("conflict"),
+        "expected preflight conflict for 0o464 file, got: {err}"
+    );
+    assert_eq!(std::fs::read_to_string(&target)?, "v1\n");
+
+    // Restore owner write permission on b.txt, then full rewind to Turn 1 succeeds cleanly!
+    std::fs::set_permissions(&sibling, std::fs::Permissions::from_mode(0o644))?;
+    ctrl.execute_slash("rewind", "1 files --confirm", &mut renderer)
+        .await?;
+    assert_eq!(std::fs::read_to_string(&target)?, "v0\n");
+    assert_eq!(std::fs::read_to_string(&sibling)?, "s0\n");
+    ctrl.wired.shutdown().await;
+    Ok(())
+}

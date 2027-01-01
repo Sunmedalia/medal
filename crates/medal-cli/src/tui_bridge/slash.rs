@@ -52,6 +52,14 @@ async fn try_handle_tui_overlay_slash(
 
     match canon.as_str() {
         "exit" => return Ok(SlashIntercept::Exit),
+        "changes" if trimmed.is_empty() || trimmed.starts_with(':') => {
+            super::changes::show(ctx, trimmed).await;
+            return Ok(SlashIntercept::Handled);
+        }
+        "approver" if trimmed.is_empty() || trimmed.starts_with(':') => {
+            super::approver::open(ctx, trimmed).await;
+            return Ok(SlashIntercept::Handled);
+        }
         "paste-image" | "paste_image" => {
             handle_paste_image_slash(trimmed, ctx).await?;
             return Ok(SlashIntercept::Handled);
@@ -388,6 +396,7 @@ async fn handle_mode_slash(trimmed: &str, ctx: &mut BridgeCtx) -> Result<(), Cli
     if trimmed.is_empty() {
         let ro = ctx.ctrl.cfg.read_only;
         let sbx_locked_on = ctx.ctrl.cfg.security.sandbox == Some(true);
+        let has_approver = ctx.ctrl.cfg.approval.provider != "human";
         let items = [
             (
                 PolicyMode::Standard,
@@ -416,12 +425,23 @@ async fn handle_mode_slash(trimmed: &str, ctx: &mut BridgeCtx) -> Result<(), Cli
             ),
         ]
         .into_iter()
-        .map(|(mode, value, desc)| QuickSelectItem {
-            value: value.to_owned(),
-            label: value.to_owned(),
-            description: desc.to_owned(),
-            is_active: ctx.ctrl.policy_mode == mode,
-            locked: (ro && mode != PolicyMode::Plan) || (sbx_locked_on && mode == PolicyMode::Yolo),
+        .map(|(mode, value, desc)| {
+            let locked_by_approver =
+                has_approver && matches!(mode, PolicyMode::BypassApprovals | PolicyMode::Yolo);
+            let locked = (ro && mode != PolicyMode::Plan)
+                || (sbx_locked_on && mode == PolicyMode::Yolo)
+                || locked_by_approver;
+            QuickSelectItem {
+                value: value.to_owned(),
+                label: value.to_owned(),
+                description: if locked_by_approver {
+                    "Switch /approver human first".to_owned()
+                } else {
+                    desc.to_owned()
+                },
+                is_active: ctx.ctrl.policy_mode == mode,
+                locked,
+            }
         })
         .collect();
         ctx.state.apply_tui_event(
@@ -739,7 +759,7 @@ pub(super) async fn handle_slash_command(
 
     let prev_gen = ctx.ctrl.session_generation;
     let prev_head = ctx.ctrl.wired.head_entry_id;
-    let is_diff = name == "diff";
+    let is_diff = name == "diff" || (canon == "changes" && trimmed.starts_with("diff "));
     let mut sink = TuiCommandSink::new(
         ctx.ctrl.cfg.catalog_entry.pricing,
         format!("/{name}"),

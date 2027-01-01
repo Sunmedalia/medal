@@ -533,6 +533,11 @@ impl TuiState {
             AgentEvent::SessionRenamed { title } => {
                 self.push_notice(format!("session title: {title}"), false, width);
             }
+            AgentEvent::ApprovalReviewed {
+                tool_name, review, ..
+            } => {
+                self.push_notice(format!("{tool_name} · {review}"), false, width);
+            }
             AgentEvent::SessionApprovalsCleared { cleared_count } => {
                 self.push_notice(
                     format!("cleared {cleared_count} session tool approval(s)"),

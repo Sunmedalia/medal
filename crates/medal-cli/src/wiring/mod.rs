@@ -285,6 +285,7 @@ async fn spawn_wired_session_inner(
     start: SessionStartMode,
     opts: &SessionWiringOptions,
 ) -> Result<WiredSession, CliError> {
+    let reviewer = crate::reviewer::build(cfg, opts.catalog.as_ref(), &cfg.approval.provider)?;
     let is_resume = !matches!(start, SessionStartMode::New);
     let active_provider = Arc::clone(&provider);
     let RuntimeBundle {
@@ -345,6 +346,12 @@ async fn spawn_wired_session_inner(
         }
     };
 
+    if reviewer.is_some()
+        && let Err(err) = handle.set_reviewer(reviewer).await
+    {
+        let _ = handle.shutdown().await;
+        return Err(err.into());
+    }
     let session_id = handle.session_id();
     let mut head_entry_id = match events.recv().await {
         Some(AgentEvent::SessionReady { head_entry_id, .. }) => head_entry_id,
@@ -432,11 +439,17 @@ async fn build_runtime_bundle(
     let policy = build_policy_engine(cfg);
     let estimator: Arc<dyn TokenEstimator> = Arc::new(HeuristicTokenEstimator);
     let bg_shells = Arc::new(BackgroundShellManager::new());
-    let file_tracker = Arc::new(if cfg.strict_read_before_edit {
-        FileReadTracker::strict()
-    } else {
-        FileReadTracker::new()
-    });
+    let history = medal_store::snapshots::WorkspaceSnapshots::new(
+        (!cfg.ephemeral).then(|| cfg.session_dir.clone()),
+    );
+    let file_tracker = Arc::new(
+        (if cfg.strict_read_before_edit {
+            FileReadTracker::strict()
+        } else {
+            FileReadTracker::new()
+        })
+        .with_history(Arc::new(history)),
+    );
     let todo_store = Arc::new(TodoStore::new());
     let skill_store = Arc::new(SkillStore::with_records(skill_records_from_skills(
         &cfg.skills,

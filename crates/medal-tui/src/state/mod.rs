@@ -87,6 +87,7 @@ pub struct TuiConfig {
 /// 运行期会动态变化的会话状态快照。
 #[derive(Debug, Clone)]
 pub struct TuiSessionInfo {
+    pub approver: Option<String>,
     /// 当前会话 ID。
     pub session_id: SessionId,
     /// 当前模型 ID。
@@ -580,6 +581,14 @@ impl TuiState {
                     sp.picker.select_next();
                 }
                 !sp.picker.filtered.is_empty()
+            }
+            ActiveOverlay::ApproverPicker(p) => {
+                if up {
+                    p.select_prev();
+                } else {
+                    p.select_next();
+                }
+                !p.filtered.is_empty()
             }
             ActiveOverlay::RewindPicker(p) => {
                 if up {

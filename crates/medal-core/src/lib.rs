@@ -19,6 +19,7 @@
 //! - [`runtime`]：顶层 `select!` 无死锁 [`AgentRuntime`] Actor、[`SessionHandle`] 与 Turn 推理循环；
 //! - [`subagent`]：权限收紧、工具裁剪与级联取消的隔离子代理原语 [`SubagentSpawner`]。
 
+pub mod approval;
 pub mod compaction;
 pub mod context;
 pub mod error;
@@ -28,6 +29,7 @@ pub mod ports;
 pub(crate) mod retry;
 pub mod runtime;
 pub mod scheduler;
+pub mod snapshots;
 pub mod state;
 pub mod subagent;
 pub mod tool;

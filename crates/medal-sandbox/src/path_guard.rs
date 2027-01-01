@@ -136,7 +136,7 @@ impl WorkspacePathGuard {
         let canonical = self.validate(path, PathAccess::Write)?;
         #[cfg(unix)]
         {
-            self.write_file_atomic_unix(canonical, data)
+            self.write_file_atomic_unix(canonical, Some(data), None)
         }
         #[cfg(not(unix))]
         {
@@ -152,6 +152,34 @@ impl WorkspacePathGuard {
                 message: format!("failed to write '{}': {err}", canonical.display()),
             })?;
             Ok(canonical)
+        }
+    }
+
+    /// Restore a canonical workspace file only while its content still matches the recorded edit.
+    /// A missing preimage means remove the file created by that edit, never its parent directories.
+    pub fn restore_checked(
+        &self,
+        path: &Path,
+        expected: &[u8],
+        before: Option<&[u8]>,
+    ) -> Result<(), SandboxError> {
+        let canonical = self.validate(path, PathAccess::Write)?;
+        if canonical != self.canonical_root.join(path) {
+            return Err(SandboxError::ExecutionFailed {
+                message: format!("refusing redirected path '{}'", path.display()),
+            });
+        }
+        #[cfg(unix)]
+        {
+            self.write_file_atomic_unix(canonical, before, Some(expected))
+                .map(|_| ())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (expected, before);
+            Err(SandboxError::ExecutionFailed {
+                message: "checked restore requires Unix directory handles".into(),
+            })
         }
     }
 
@@ -358,7 +386,8 @@ mod unix_fd {
         pub(super) fn write_file_atomic_unix(
             &self,
             canonical: PathBuf,
-            data: &[u8],
+            data: Option<&[u8]>,
+            expected: Option<&[u8]>,
         ) -> Result<PathBuf, SandboxError> {
             let rel = canonical.strip_prefix(&self.canonical_root).map_err(|_| {
                 SandboxError::PathOutsideWorkspace {
@@ -390,7 +419,7 @@ mod unix_fd {
                     Mode::empty(),
                 ) {
                     Ok(next) => dir_fd = next,
-                    Err(Errno::NOENT) => {
+                    Err(Errno::NOENT) if expected.is_none() => {
                         match mkdirat(&dir_fd, *seg, dir_mode) {
                             Ok(()) | Err(Errno::EXIST) => {}
                             Err(err) => {
@@ -457,6 +486,19 @@ mod unix_fd {
                 }
             };
 
+            let verify = || {
+                if let Some(expected) = expected {
+                    verify_contents(&dir_fd, leaf, &canonical, expected)?;
+                }
+                Ok::<_, SandboxError>(())
+            };
+            let Some(data) = data else {
+                verify()?;
+                unlinkat(&dir_fd, *leaf, AtFlags::empty()).map_err(|err| {
+                    map_openat_error(err, &canonical, &self.canonical_root, "removing")
+                })?;
+                return Ok(canonical);
+            };
             let create_mode = existing_mode.unwrap_or(default_mode);
             let (tmp_name, mut tmp_file) =
                 create_unique_temp_in_dir(&dir_fd, create_mode, &canonical)?;
@@ -486,6 +528,10 @@ mod unix_fd {
             }
             drop(tmp_file);
 
+            if let Err(err) = verify() {
+                let _ = unlinkat(&dir_fd, tmp_name.as_str(), AtFlags::empty());
+                return Err(err);
+            }
             if let Err(err) = renameat(&dir_fd, tmp_name.as_str(), &dir_fd, *leaf) {
                 let _ = unlinkat(&dir_fd, tmp_name.as_str(), AtFlags::empty());
                 return Err(SandboxError::ExecutionFailed {
@@ -498,6 +544,42 @@ mod unix_fd {
 
             Ok(canonical)
         }
+    }
+
+    fn verify_contents(
+        dir: &OwnedFd,
+        leaf: &OsStr,
+        path: &Path,
+        expected: &[u8],
+    ) -> Result<(), SandboxError> {
+        use std::io::Read as _;
+        let conflict = || SandboxError::ExecutionFailed {
+            message: format!("file changed before restore: {}", path.display()),
+        };
+        let fd = openat(
+            dir,
+            leaf,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .map_err(|_| conflict())?;
+        let mut file = std::fs::File::from(fd);
+        let meta = file.metadata().map_err(|_| conflict())?;
+        if !meta.is_file() || meta.len() != expected.len() as u64 {
+            return Err(conflict());
+        }
+        let mut buf = [0u8; 8192];
+        for chunk in expected.chunks(buf.len()) {
+            file.read_exact(&mut buf[..chunk.len()])
+                .map_err(|_| conflict())?;
+            if &buf[..chunk.len()] != chunk {
+                return Err(conflict());
+            }
+        }
+        if file.read(&mut buf).map_err(|_| conflict())? != 0 {
+            return Err(conflict());
+        }
+        Ok(())
     }
 
     fn collect_normal_components<'a>(
@@ -611,6 +693,37 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn checked_restore_rejects_redirects_and_stale_contents_and_preserves_modes() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempdir().unwrap();
+        let guard = WorkspacePathGuard::new(dir.path()).unwrap();
+        let target = dir.path().join("run");
+        let rel = Path::new("run");
+        std::fs::write(&target, b"abcd").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o751)).unwrap();
+        symlink("run", dir.path().join("alias")).unwrap();
+        assert!(
+            guard
+                .restore_checked(Path::new("alias"), b"abcd", None)
+                .is_err()
+        );
+        for original in [Some(&b"old"[..]), None] {
+            assert!(guard.restore_checked(rel, b"abce", original).is_err());
+            assert_eq!(std::fs::read(&target).unwrap(), b"abcd");
+        }
+        guard.restore_checked(rel, b"abcd", Some(b"")).unwrap();
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o751
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"");
+        guard.restore_checked(rel, b"", None).unwrap();
+        assert!(!target.exists());
+        assert!(guard.restore_checked(rel, b"", Some(b"old")).is_err());
+    }
 
     #[test]
     fn blocks_parent_traversal_and_allows_nested_nonexistent_writes() {

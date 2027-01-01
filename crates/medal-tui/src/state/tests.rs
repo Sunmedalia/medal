@@ -41,6 +41,7 @@ fn test_state() -> TuiState {
         skill_count: 0,
     };
     let sess = TuiSessionInfo {
+        approver: None,
         session_id: SessionId::new(),
         model_id: "claude-sonnet-5-6".to_owned(),
         provider_id: "anthropic".to_owned(),
@@ -795,6 +796,7 @@ fn settings_and_doctor_overlays_work() {
     state.config.read_only = true;
     state.apply_tui_event(
         TuiEvent::OpenSettingsOverlay(SettingsSnapshot {
+            approver: "human".into(),
             model_id: "claude-sonnet-5-6".to_owned(),
             effort: "medium".to_owned(),
             policy_mode: PolicyMode::Plan,
@@ -1516,6 +1518,7 @@ fn model_picker_and_settings_strip_long_vendor_prefix_but_preserve_switch_action
 
     state.apply_tui_event(
         TuiEvent::OpenSettingsOverlay(SettingsSnapshot {
+            approver: "human".into(),
             model_id: "workbuddy-ai/deepseek-v4.1-flash".to_owned(),
             effort: "medium".to_owned(),
             policy_mode: PolicyMode::Standard,
@@ -2367,6 +2370,7 @@ fn settings_effort_row_uses_stable_color_and_distinct_levels_in_auto() {
 
     let mut st = test_state();
     let make_snap = |effort: &str| SettingsSnapshot {
+        approver: "human".into(),
         model_id: "claude-sonnet-5-6".to_owned(),
         effort: effort.to_owned(),
         policy_mode: PolicyMode::Standard,
@@ -2951,6 +2955,14 @@ fn rewind_picker_emits_fork_with_restored_multiline_raw_input() {
         timestamp_ms: 1000,
     }];
 
+    st.apply_tui_event(TuiEvent::OpenRewindPicker(points.clone()), 80);
+    assert_eq!(
+        st.handle_key(key(KeyCode::Tab), 80, 24),
+        vec![TuiAction::ExecuteSlash {
+            name: "changes".into(),
+            args: ":list 1".into()
+        }]
+    );
     st.apply_tui_event(TuiEvent::OpenRewindPicker(points), 80);
     assert!(matches!(st.overlay, Some(ActiveOverlay::RewindPicker(_))));
 
@@ -3040,4 +3052,37 @@ fn preview_scanner_handles_late_names_and_every_character_boundary() {
     assert_eq!(call.preview_hint.as_deref(), Some("src"));
     call.append_args(r#""pattern":"needle"}"#);
     assert_eq!(call.preview_hint.as_deref(), Some("needle"));
+}
+
+#[test]
+fn approver_picker_filters_without_switching_worker() {
+    let mut state = test_state();
+    let original = state.session.model_id.clone();
+    let items = ["first", "team/second"]
+        .into_iter()
+        .map(|name| crate::popup::QuickSelectItem {
+            value: format!(":set tui-medal fixture {name}"),
+            label: name.to_owned(),
+            description: "fixture".into(),
+            is_active: false,
+            locked: false,
+        })
+        .collect();
+    state.apply_tui_event(
+        TuiEvent::OpenApproverModels {
+            title: "Medal · Approval model".into(),
+            items,
+        },
+        100,
+    );
+    state.handle_key(key(KeyCode::Char('s')), 100, 24);
+    assert_eq!(
+        state.handle_key(key(KeyCode::Enter), 100, 24),
+        vec![TuiAction::ExecuteSlash {
+            name: "approver".into(),
+            args: ":set tui-medal fixture team/second".into()
+        }]
+    );
+    assert_eq!(state.session.model_id, original);
+    assert!(state.overlay.is_none());
 }

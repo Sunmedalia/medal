@@ -21,6 +21,7 @@ impl SessionController {
             } else {
                 (None, None)
             };
+        let has_glob_err = glob_err.is_some();
         if let Some(err) = glob_err {
             issues.push(StartupIssue::InvalidGlobalConfig {
                 path: self.global_config_path.clone(),
@@ -220,6 +221,43 @@ impl SessionController {
         }
         next_cfg.config_warnings = config_warnings;
         let candidate_catalog = self.candidate_catalog_for_reload(&next_cfg, &auth);
+        if self.cfg.explicit_config_path.is_none() && has_glob_err {
+            next_cfg.approval = self.cfg.approval.clone();
+            next_cfg.config_warnings.push(
+                "kept active approval configuration because global config.toml could not be parsed"
+                    .to_owned(),
+            );
+        } else {
+            let trusted_for_approval = if self.cfg.explicit_config_path.is_some() {
+                p
+            } else {
+                g
+            };
+            let mut next_approval = trusted_for_approval.approval.clone().unwrap_or_default();
+            if let Some(ref cli_approver) = self.cfg.explicit_cli_approver {
+                next_approval.provider.clone_from(cli_approver);
+            }
+            if next_approval.provider != "human"
+                && (!next_cfg.sandbox_enabled
+                    || matches!(
+                        next_cfg.policy_mode,
+                        PolicyMode::Yolo | PolicyMode::BypassApprovals
+                    ))
+            {
+                if self.cfg.approval.provider == "human" {
+                    next_cfg.config_warnings.push(format!(
+                        "reloaded default approver '{}' conflicts with current mode/sandbox and remains disabled (human)",
+                        next_approval.provider
+                    ));
+                    next_approval.provider = "human".into();
+                } else {
+                    return Err(CliError::Config(
+                        "switch to /approver human before disabling isolation or approvals".into(),
+                    ));
+                }
+            }
+            next_cfg.approval = next_approval;
+        }
         let candidate_opts = SessionWiringOptions {
             interactive: self.wired.is_interactive(),
             auto_title: self.wired.is_auto_title_enabled(),

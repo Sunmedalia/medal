@@ -57,6 +57,8 @@ fn redact_proxy_url(raw: &str) -> String {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FileConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval: Option<crate::reviewer::ApprovalConfig>,
     /// 默认提供商标识（例如 `"anthropic"`、`"openai"`、`"deepseek"`）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
@@ -181,6 +183,7 @@ impl fmt::Debug for FileConfig {
         let redacted_headers = redact_headers_map(&self.extra_headers);
         let redacted_proxy = self.proxy_url.as_deref().map(redact_proxy_url);
         f.debug_struct("FileConfig")
+            .field("approval", &self.approval.as_ref().map(|a| &a.provider))
             .field("provider", &self.provider)
             .field("model", &self.model)
             .field("base_url", &self.base_url)
@@ -443,6 +446,7 @@ pub enum ResumePrompt {
 #[derive(Clone)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct ResolvedConfig {
+    pub approval: crate::reviewer::ApprovalConfig,
     /// 规范化工作区根目录。
     pub workspace_root: PathBuf,
     /// `medal` 全局状态根目录（默认 `~/.medal`）。
@@ -555,6 +559,8 @@ pub struct ResolvedConfig {
     pub explicit_cli_effort: bool,
     /// 本次启动是否通过 CLI 显式指定了 `--mode` / `--permission-mode` / `--full-auto` / `--yolo` / `--sandbox read-only`。
     pub explicit_cli_mode: bool,
+    /// 本次启动是否通过 CLI 显式指定了 `--approver`。
+    pub explicit_cli_approver: Option<String>,
     /// 是否启用 OS 级沙箱。
     pub sandbox_enabled: bool,
     /// 合并后的 OS 沙箱细粒度加固与实用化偏好设置。
@@ -583,6 +589,9 @@ impl ResolvedConfig {
             .unwrap_or_else(|_| self.workspace_root.clone());
         let mut roots = Vec::new();
         for skill in &self.skills {
+            if skill.builtin_content.is_some() {
+                continue;
+            }
             if !skill.dir.starts_with(&canon_ws)
                 && !canon_ws.starts_with(&skill.dir)
                 && skill.dir.is_dir()
@@ -628,6 +637,7 @@ impl fmt::Debug for ResolvedConfig {
         let redacted_headers = redact_headers_map(&self.extra_headers);
         let redacted_proxy = self.proxy_url.as_deref().map(redact_proxy_url);
         f.debug_struct("ResolvedConfig")
+            .field("approval", &self.approval.provider)
             .field("workspace_root", &self.workspace_root)
             .field("medal_home", &self.medal_home)
             .field("session_dir", &self.session_dir)
@@ -688,6 +698,7 @@ impl fmt::Debug for ResolvedConfig {
             .field("explicit_cli_provider", &self.explicit_cli_provider)
             .field("explicit_cli_effort", &self.explicit_cli_effort)
             .field("explicit_cli_mode", &self.explicit_cli_mode)
+            .field("explicit_cli_approver", &self.explicit_cli_approver)
             .field("sandbox_enabled", &self.sandbox_enabled)
             .field("sandbox_prefs", &self.sandbox_prefs)
             .field("use_color", &self.use_color)

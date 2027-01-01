@@ -17,6 +17,59 @@ use crate::policy::{PolicyContext, PolicyEvaluation};
 use crate::ports::ToolOutput;
 
 use super::ToolPipeline;
+use crate::approval::{ApprovalRequest, ApprovalRouter, ReviewPolicy, ReviewTool, SandboxSnapshot};
+use medal_protocol::{
+    CapabilityKind,
+    policy::{ApprovalKind, ReviewAudit, ReviewOutcome},
+};
+
+fn stale_review(req: &ApprovalRequest<'_>, router: &ApprovalRouter) -> ReviewAudit {
+    ReviewAudit {
+        approval_id: req.approval_id,
+        reviewer: router.provider.name().to_owned(),
+        kind: req.kind,
+        outcome: ReviewOutcome::Stale,
+        reason: "policy changed during review".into(),
+        latency_ms: 0,
+        usage: medal_protocol::TokenUsage::default(),
+    }
+}
+
+fn classify(spec: &ToolSpec, input: &Value, policy: &str, retry: bool) -> ApprovalKind {
+    if input["bypass_sandbox"] == true {
+        return ApprovalKind::SandboxBypass;
+    }
+    if crate::has_sandbox_overrides(input) {
+        return ApprovalKind::SandboxOverride;
+    }
+    if policy == "protected-paths" {
+        return ApprovalKind::ProtectedPath;
+    }
+    if retry {
+        return if matches!(
+            (spec.capability, spec.name.as_str()),
+            (CapabilityKind::ProcessExec, "shell_exec" | "shell_bg_start")
+        ) && input["allow_network"] == true
+        {
+            ApprovalKind::NetworkAccess
+        } else {
+            ApprovalKind::SandboxRetry
+        };
+    }
+    match (spec.capability, spec.name.as_str()) {
+        (CapabilityKind::Network, _) => ApprovalKind::NetworkAccess,
+        (CapabilityKind::ProcessExec, "shell_exec" | "shell_bg_start")
+            if input["allow_network"] == true =>
+        {
+            ApprovalKind::NetworkAccess
+        }
+        (CapabilityKind::ProcessExec, "shell_exec" | "shell_bg_start")
+        | (CapabilityKind::FsWrite, "write_file" | "edit_file" | "multi_edit") => {
+            ApprovalKind::ToolCall
+        }
+        _ => ApprovalKind::Restricted,
+    }
+}
 
 /// 无死锁人工审批协调器：关联等待确认的工具调用 `ToolCallId` 与唤醒用 `oneshot::Sender`。
 ///
@@ -25,6 +78,7 @@ use super::ToolPipeline;
 /// 因等待工具完成而无法读取审批指令。
 #[derive(Clone, Default)]
 pub struct ApprovalBroker {
+    pub(crate) router: Option<ApprovalRouter>,
     pending: Arc<Mutex<HashMap<ToolCallId, oneshot::Sender<ApprovalDecision>>>>,
 }
 
@@ -70,6 +124,7 @@ impl ApprovalBroker {
 /// 由工具管线捕获的审批审计记录，交给 Actor / Turn 循环单写者顺序写入会话 DAG。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalRecord {
+    pub review: Option<Box<ReviewAudit>>,
     /// 所属 Turn ID。
     pub turn_id: TurnId,
     /// 工具调用 ID。
@@ -88,6 +143,98 @@ pub(super) struct SandboxRetryApproval {
 }
 
 impl ToolPipeline {
+    #[allow(clippy::too_many_arguments)]
+    async fn delegate(
+        &self,
+        turn_id: TurnId,
+        call_id: &ToolCallId,
+        spec: &ToolSpec,
+        input: &Value,
+        reason: &str,
+        matched_policy: &str,
+        retry: bool,
+        revision: &mut watch::Receiver<u64>,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Box<ReviewAudit>>, CoreError> {
+        let Some(router) = &self.approvals.router else {
+            return Ok(None);
+        };
+        let kind = classify(spec, input, matched_policy, retry);
+        let request = ApprovalRequest {
+            version: 1,
+            approval_id: medal_protocol::ApprovalId::new(),
+            session_id: self.session_id,
+            turn_id,
+            call_id,
+            kind,
+            user_intent: &self.user_intent,
+            recent_tools: &self.recent_tools,
+            workspace_root: &self.workspace_root,
+            tool: ReviewTool {
+                name: &spec.name,
+                input,
+                capability: spec.capability,
+            },
+            policy: ReviewPolicy {
+                decision: "ask",
+                reason,
+                matched_policy,
+            },
+            sandbox: SandboxSnapshot {
+                enabled: self.sandbox.is_os_sandboxed(),
+                read_only: self.read_only_locked,
+                permissions: self.sandbox.review_permissions(),
+            },
+        };
+        let mut audit = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(CoreError::Cancelled),
+            _ = revision.changed() => stale_review(&request, router),
+            result = router.route(&request) => result,
+        };
+        let permit = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(CoreError::Cancelled),
+            result = self.event_tx.reserve() => result.map_err(|_|CoreError::Cancelled)?,
+        };
+        // The actor may have changed the mode while the provider or event queue was busy.
+        if revision.has_changed().unwrap_or(true) {
+            audit = stale_review(&request, router);
+        }
+        let review = Box::new(audit);
+        permit.send(AgentEvent::ApprovalReviewed {
+            turn_id,
+            call_id: call_id.clone(),
+            tool_name: spec.name.clone(),
+            review: review.clone(),
+        });
+        Ok(Some(review))
+    }
+
+    fn delegated_decision(&self, review: &ReviewAudit) -> Option<ApprovalDecision> {
+        if review.outcome == ReviewOutcome::ApproveOnce {
+            return Some(ApprovalDecision::ApproveOnce);
+        }
+        if matches!(
+            review.outcome,
+            ReviewOutcome::Escalate
+                | ReviewOutcome::Error
+                | ReviewOutcome::Timeout
+                | ReviewOutcome::Restricted
+        ) && self
+            .approvals
+            .router
+            .as_ref()?
+            .human_fallback
+            .contains(&review.outcome)
+        {
+            return None;
+        }
+        Some(ApprovalDecision::Deny {
+            reason: Some(format!("reviewer {}: {}", review.reviewer, review.reason)),
+        })
+    }
+
     async fn evaluate_policy_snapshot(&self, spec: &ToolSpec, input: &Value) -> PolicyEvaluation {
         let guard = self.policy.read().await;
         let pctx = PolicyContext {
@@ -136,8 +283,17 @@ impl ToolPipeline {
                 ))),
             )),
             PolicyDecision::Ask { reason } => {
-                self.wait_for_approval(turn_id, call_id, spec, input, reason, &mut rev_rx, cancel)
-                    .await
+                self.wait_for_approval(
+                    turn_id,
+                    call_id,
+                    spec,
+                    input,
+                    reason,
+                    eval.matched_policy,
+                    &mut rev_rx,
+                    cancel,
+                )
+                .await
             }
         }
     }
@@ -150,15 +306,42 @@ impl ToolPipeline {
         spec: &ToolSpec,
         input: &Value,
         mut reason: String,
+        mut matched_policy: String,
         rev_rx: &mut watch::Receiver<u64>,
         cancel: &CancellationToken,
     ) -> Result<(Option<ApprovalRecord>, Option<ToolOutput>), CoreError> {
         // 注册并发送审批请求前再复核一次策略版本号，消除兄弟并行任务刚授予会话放行时的多余弹窗
         if let Some(early) = self
-            .recheck_policy_revision(spec, input, &mut reason, rev_rx)
+            .recheck_policy_revision(spec, input, &mut reason, &mut matched_policy, rev_rx)
             .await
         {
             return Ok(early);
+        }
+
+        let review = if self.approvals.router.is_some() {
+            self.delegate(
+                turn_id,
+                call_id,
+                spec,
+                input,
+                &reason,
+                &matched_policy,
+                false,
+                rev_rx,
+                cancel,
+            )
+            .await?
+        } else {
+            None
+        };
+        if let Some(decision) = review.as_deref().and_then(|a| self.delegated_decision(a)) {
+            let (mut record, output) = self
+                .apply_approval_decision(turn_id, call_id, spec, decision)
+                .await;
+            if let Some(r) = &mut record {
+                r.review = review;
+            }
+            return Ok((record, output));
         }
 
         // 严格先注册 oneshot 再发事件，彻底消除快速自动审批场景下的竞态丢消息
@@ -219,9 +402,13 @@ impl ToolPipeline {
             }
         };
 
-        Ok(self
+        let (mut record, output) = self
             .apply_approval_decision(turn_id, call_id, spec, decision)
-            .await)
+            .await;
+        if let Some(r) = &mut record {
+            r.review = review;
+        }
+        Ok((record, output))
     }
 
     async fn apply_approval_decision(
@@ -232,6 +419,7 @@ impl ToolPipeline {
         decision: ApprovalDecision,
     ) -> (Option<ApprovalRecord>, Option<ToolOutput>) {
         let mut record = ApprovalRecord {
+            review: None,
             turn_id,
             call_id: call_id.clone(),
             tool_name: spec.name.clone(),
@@ -322,6 +510,49 @@ impl ToolPipeline {
         }
 
         let reason = format!("[SANDBOX RETRY] {proposal_reason}");
+        let review = self
+            .delegate(
+                turn_id,
+                call_id,
+                spec,
+                patched_input,
+                &reason,
+                &eval.matched_policy,
+                true,
+                &mut rev_rx,
+                cancel,
+            )
+            .await?;
+        if let Some(decision) = review.as_deref().and_then(|a| self.delegated_decision(a)) {
+            return match decision {
+                ApprovalDecision::ApproveOnce => Ok(Some(SandboxRetryApproval {
+                    record: Some(ApprovalRecord {
+                        turn_id,
+                        call_id: call_id.clone(),
+                        tool_name: spec.name.clone(),
+                        review,
+                        decision: ApprovalDecision::ApproveOnce,
+                    }),
+                    approved: true,
+                    deny_reason: None,
+                })),
+                ApprovalDecision::Deny { reason } => Ok(Some(SandboxRetryApproval {
+                    record: Some(ApprovalRecord {
+                        turn_id,
+                        call_id: call_id.clone(),
+                        tool_name: spec.name.clone(),
+                        review,
+                        decision: ApprovalDecision::Deny {
+                            reason: reason.clone(),
+                        },
+                    }),
+                    approved: false,
+                    deny_reason: reason,
+                })),
+                ApprovalDecision::ApproveForSession
+                | ApprovalDecision::ApprovePatternForSession { .. } => Ok(None),
+            };
+        }
         let mut rx = self.approvals.register(call_id.clone()).await;
         let options = ApprovalOptions {
             session_decision: None,
@@ -395,6 +626,7 @@ impl ToolPipeline {
             | ApprovalDecision::ApproveForSession
             | ApprovalDecision::ApprovePatternForSession { .. } => Ok(Some(SandboxRetryApproval {
                 record: Some(ApprovalRecord {
+                    review,
                     turn_id,
                     call_id: call_id.clone(),
                     tool_name: spec.name.clone(),
@@ -405,6 +637,7 @@ impl ToolPipeline {
             })),
             ApprovalDecision::Deny { reason } => Ok(Some(SandboxRetryApproval {
                 record: Some(ApprovalRecord {
+                    review,
                     turn_id,
                     call_id: call_id.clone(),
                     tool_name: spec.name.clone(),
@@ -423,6 +656,7 @@ impl ToolPipeline {
         spec: &ToolSpec,
         input: &Value,
         reason: &mut String,
+        matched_policy: &mut String,
         rev_rx: &mut watch::Receiver<u64>,
     ) -> Option<(Option<ApprovalRecord>, Option<ToolOutput>)> {
         while rev_rx.has_changed().unwrap_or(false) {
@@ -443,6 +677,7 @@ impl ToolPipeline {
                 }
                 PolicyDecision::Ask { reason: new_reason } => {
                     *reason = new_reason;
+                    *matched_policy = re_eval.matched_policy;
                 }
             }
         }

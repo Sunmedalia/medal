@@ -18,22 +18,31 @@ pub use medal_app::paths::{default_catalog_cache_path, default_medal_home, defau
 ///
 /// 若缓存文件缺失或损坏，记录警告并静默回退到内置目录，绝不阻塞启动。
 pub fn load_merged_catalog(cache_path: &Path) -> ModelCatalog {
-    let mut catalog = ModelCatalog::builtin();
-    let Ok(raw) = std::fs::read_to_string(cache_path) else {
-        return catalog;
-    };
+    load_catalog_with_diagnostic(cache_path).0
+}
 
+/// 复用同一次读取与解析的结果供启动诊断和模型解析使用。
+pub(crate) fn load_catalog_with_diagnostic(cache_path: &Path) -> (ModelCatalog, Option<String>) {
+    let mut catalog = ModelCatalog::builtin();
+    let raw = match std::fs::read_to_string(cache_path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return (catalog, None),
+        Err(err) => return (catalog, Some(err.to_string())),
+    };
     match ModelCatalog::from_models_dev_json(&raw) {
-        Ok(overlay) => catalog.merge_overlay(overlay),
+        Ok(overlay) => {
+            catalog.merge_overlay(overlay);
+            (catalog, None)
+        }
         Err(err) => {
             tracing::warn!(
                 path = %cache_path.display(),
                 error = %err,
                 "ignoring corrupted cached models.dev catalog and falling back to builtins"
             );
+            (catalog, Some(err.to_string()))
         }
     }
-    catalog
 }
 
 /// 显式从 `https://models.dev/api.json` 拉取最新目录，校验合法后通过临时文件原子落盘。
@@ -72,7 +81,8 @@ mod tests {
 
         // 损坏缓存应回退至内置目录而不崩溃
         std::fs::write(&cache, "not-valid-json{{{").unwrap();
-        let fallback = load_merged_catalog(&cache);
+        let (fallback, diagnostic) = load_catalog_with_diagnostic(&cache);
+        assert!(diagnostic.is_some());
         assert!(fallback.lookup(None, "claude-sonnet-5-6").is_some());
 
         // 合法缓存应成功覆盖并补充新模型
@@ -92,7 +102,8 @@ mod tests {
             }
         }"#;
         std::fs::write(&cache, valid).unwrap();
-        let merged = load_merged_catalog(&cache);
+        let (merged, diagnostic) = load_catalog_with_diagnostic(&cache);
+        assert!(diagnostic.is_none());
         assert!(merged.lookup(Some("custom"), "custom-coder-1").is_some());
         assert!(merged.lookup(None, "gpt-6.3-astra").is_some());
     }

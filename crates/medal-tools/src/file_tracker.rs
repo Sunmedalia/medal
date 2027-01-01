@@ -1,9 +1,10 @@
 //! 会话内文件读取快照追踪器（[`FileReadTracker`]），用于在编辑/覆写前检测文件是否在磁盘上被外部篡改。
 
+use medal_core::{ToolContext, snapshots::SnapshotStore};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::SystemTime;
 
 use medal_core::ToolError;
@@ -49,14 +50,44 @@ pub fn compute_sha256(bytes: &[u8]) -> [u8; 32] {
 /// 若通过 [`Self::strict`] 开启严格模式，则会进一步要求编辑前必须先读取过该文件。
 #[derive(Debug, Default)]
 pub struct FileReadTracker {
+    history: Option<Arc<dyn SnapshotStore>>,
     snapshots: RwLock<HashMap<PathBuf, FileSnapshot>>,
     require_read_before_edit: AtomicBool,
 }
 
 impl FileReadTracker {
+    #[must_use]
+    pub fn with_history(mut self, store: Arc<dyn SnapshotStore>) -> Self {
+        self.history = Some(store);
+        self
+    }
+
+    pub fn history(&self) -> Option<Arc<dyn SnapshotStore>> {
+        self.history.clone()
+    }
+
+    /// Run in the same blocking task as the atomic write. A failed capture leaves the target intact.
+    pub(crate) fn capture(
+        &self,
+        ctx: &ToolContext,
+        path: &Path,
+        before: Option<&[u8]>,
+        after: &[u8],
+    ) -> Result<(), ToolError> {
+        if let Some(store) = &self.history {
+            store
+                .capture(ctx, path, before, after)
+                .map_err(|err| ToolError::ExecutionFailed {
+                    message: err.to_string(),
+                })?;
+        }
+        Ok(())
+    }
+
     /// 构造默认追踪器（开启陈旧变更检测，不强制首次编辑前必须调用 `read_file`）。
     pub fn new() -> Self {
         Self {
+            history: None,
             snapshots: RwLock::new(HashMap::new()),
             require_read_before_edit: AtomicBool::new(false),
         }
@@ -65,6 +96,7 @@ impl FileReadTracker {
     /// 构造严格模式追踪器（同时要求修改已存在文件前必须先在本会话中读取过）。
     pub fn strict() -> Self {
         Self {
+            history: None,
             snapshots: RwLock::new(HashMap::new()),
             require_read_before_edit: AtomicBool::new(true),
         }

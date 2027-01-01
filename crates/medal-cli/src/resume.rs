@@ -209,6 +209,18 @@ pub(crate) async fn apply_startup_resume_settings_with_env(
                     .to_owned(),
             );
             next_cfg.policy_mode = medal_protocol::PolicyMode::Standard;
+        } else if next_cfg.approval.provider != "human"
+            && matches!(
+                saved_mode,
+                medal_protocol::PolicyMode::Yolo | medal_protocol::PolicyMode::BypassApprovals
+            )
+        {
+            warnings.push(format!(
+                "resumed session saved mode '{}' conflicts with delegated approver '{}' and was clamped to 'standard'",
+                crate::render::format_policy_mode(saved_mode),
+                next_cfg.approval.provider
+            ));
+            next_cfg.policy_mode = medal_protocol::PolicyMode::Standard;
         } else {
             next_cfg.policy_mode = saved_mode;
         }

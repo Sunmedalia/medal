@@ -186,6 +186,32 @@ impl SessionController {
                         raw_path.display()
                     ))
                 })?;
+                if crate::reviewer::exposes_active_reviewer(&self.cfg, &normalized) {
+                    return Err(CliError::Config(format!(
+                        "refusing to allow sandbox writes to '{}' while active approver '{}' resides under it (switch to /approver human first)",
+                        normalized.display(),
+                        self.cfg.approval.provider
+                    )));
+                }
+                if !self.cfg.ephemeral {
+                    let sess_canon = self
+                        .cfg
+                        .session_dir
+                        .canonicalize()
+                        .unwrap_or_else(|_| self.cfg.session_dir.clone());
+                    let norm_canon = normalized
+                        .canonicalize()
+                        .unwrap_or_else(|_| normalized.clone());
+                    if sess_canon.starts_with(&norm_canon)
+                        || self.cfg.session_dir.starts_with(&normalized)
+                    {
+                        return Err(CliError::Config(format!(
+                            "refusing to allow sandbox writes to '{}' because it contains session storage '{}'",
+                            normalized.display(),
+                            self.cfg.session_dir.display()
+                        )));
+                    }
+                }
                 if !next
                     .sandbox_prefs
                     .extra_writable_paths
@@ -514,5 +540,41 @@ impl SessionController {
             other => return Err(CliError::Parse(format!("unknown setting '{other}'"))),
         };
         Ok(msg)
+    }
+}
+
+impl SessionController {
+    pub(crate) async fn set_default_approver(
+        &mut self,
+        name: &str,
+        profile: Option<crate::reviewer::Reviewer>,
+    ) -> Result<(), CliError> {
+        let mut next = self.cfg.clone();
+        name.clone_into(&mut next.approval.provider);
+        if let Some(choice) = &profile {
+            next.approval.providers.insert(name.into(), choice.clone());
+        }
+        let router = crate::reviewer::build(&next, Some(&self.catalog), name)?;
+        if !next.ephemeral {
+            self.writable_global_config()?;
+        }
+        self.wired.handle.set_reviewer(router).await?;
+        self.cfg.approval = next.approval;
+        self.cfg.explicit_cli_approver = None;
+        if next.ephemeral {
+            return Ok(());
+        }
+        let saved = crate::config::save_approver(self.settings_path(), name, profile.as_ref())
+            .map_err(|e| {
+                CliError::Config(format!(
+                    "Approver {name} active for this session, but saving failed: {e}"
+                ))
+            })?;
+        if self.cfg.explicit_config_path.is_some() {
+            self.project_cfg = Some(saved);
+        } else {
+            self.global_cfg = Some(saved);
+        }
+        Ok(())
     }
 }

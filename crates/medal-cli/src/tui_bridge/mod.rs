@@ -1,6 +1,8 @@
 //! 富终端 TUI 组合根桥接层：连接 [`medal_tui`] 纯状态机与 [`SessionController`] 运行时。
 
 mod actions;
+mod approver;
+mod changes;
 mod session_ops;
 mod slash;
 

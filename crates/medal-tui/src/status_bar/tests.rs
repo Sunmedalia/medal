@@ -9,6 +9,7 @@ use super::*;
 
 fn test_view() -> StatusBarView<'static> {
     StatusBarView {
+        approver: None,
         policy_mode: PolicyMode::AutoEdit,
         sandbox_enabled: true,
         model_id: "claude-sonnet-5-6",

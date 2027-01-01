@@ -2,6 +2,7 @@
 
 pub use medal_app::auth;
 pub mod catalog_cache;
+mod changes;
 pub mod cli;
 pub mod clipboard;
 pub mod commands;
@@ -18,6 +19,7 @@ pub mod prompt;
 pub mod render;
 pub mod repl;
 mod resume;
+pub mod reviewer;
 pub mod sandbox_install;
 pub use medal_app::skills;
 mod startup;

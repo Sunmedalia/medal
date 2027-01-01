@@ -10,6 +10,7 @@ mod blob;
 mod index;
 mod jsonl;
 mod memory;
+pub mod snapshots;
 
 use medal_protocol::{ContentBlock, SessionEntry, SessionId, SessionMeta};
 

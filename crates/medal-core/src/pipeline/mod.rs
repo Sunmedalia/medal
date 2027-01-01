@@ -63,6 +63,8 @@ pub struct ToolCallOutcome {
 #[derive(Clone)]
 #[allow(clippy::struct_excessive_bools)]
 pub(crate) struct ToolPipeline {
+    pub(crate) recent_tools: Vec<String>,
+    pub(crate) user_intent: String,
     pub(crate) session_id: SessionId,
     pub(crate) workspace_root: PathBuf,
     pub(crate) is_subagent: bool,

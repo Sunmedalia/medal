@@ -73,6 +73,8 @@ pub use windows::{
 pub struct SandboxOptions {
     /// 工作区外允许工具只读访问的额外根目录（如会话 `spill_dir`）。
     pub read_only_roots: Vec<PathBuf>,
+    /// 额外拒绝沙箱子进程读写的宿主机路径（如自定义 `session_dir`）。
+    pub denied_read_paths: Vec<PathBuf>,
     /// 除工作区与受控临时目录外额外允许写入的目录（在 `read_only_workspace == true` 时被忽略）。
     pub extra_writable_paths: Vec<PathBuf>,
     /// 从默认敏感拒读清单中显式豁免允许只读访问的路径（如 `~/.kube`、`~/.docker/config.json`）。
@@ -167,6 +169,7 @@ fn build_fallback_sandbox(
                 read_only_workspace: options.read_only_workspace,
                 extra_read_only_paths: options.read_only_roots,
                 protected_read_only_subpaths: protected_subpaths,
+                denied_read_paths: options.denied_read_paths,
                 allow_read_paths: options.allow_read_paths,
                 allow_unix_sockets: if options.read_only_workspace {
                     Vec::new()
@@ -264,6 +267,7 @@ fn build_platform_sandbox(
                 } else {
                     Vec::new()
                 },
+                denied_read_paths: options.denied_read_paths,
                 allow_read_paths: options.allow_read_paths,
                 allow_unix_sockets: if options.read_only_workspace {
                     Vec::new()
@@ -297,6 +301,7 @@ fn build_platform_sandbox(
                 } else {
                     Vec::new()
                 },
+                denied_read_paths: options.denied_read_paths,
                 allow_read_paths: options.allow_read_paths,
                 allow_unix_sockets: if options.read_only_workspace {
                     Vec::new()

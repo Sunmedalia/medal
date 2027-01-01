@@ -101,6 +101,7 @@ fn frame_state(use_color: bool, git_branch: Option<&str>) -> TuiState {
         skill_count: 0,
     };
     let sess = TuiSessionInfo {
+        approver: None,
         session_id: SessionId::new(),
         model_id: "claude-sonnet-5-6".to_owned(),
         provider_id: "anthropic".to_owned(),

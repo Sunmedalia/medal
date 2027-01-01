@@ -178,9 +178,14 @@ impl SeatbeltSandbox {
         } else {
             Vec::new()
         };
-        for raw in default_denied.into_iter().chain(extra_denied) {
+        for (is_explicit, raw) in default_denied
+            .into_iter()
+            .map(|p| (false, p))
+            .chain(extra_denied.into_iter().map(|p| (true, p)))
+        {
             let resolved = canonicalize_or_parent(&raw);
-            if resolved.starts_with(&canon_ws) || canon_ws.starts_with(&resolved) {
+            if canon_ws.starts_with(&resolved) || (!is_explicit && resolved.starts_with(&canon_ws))
+            {
                 continue;
             }
             if config
@@ -458,6 +463,21 @@ fn classify_seatbelt_probe_output(binary: &Path, success: bool, stderr: &str) ->
 
 #[async_trait]
 impl ExecutionSandbox for SeatbeltSandbox {
+    fn review_permissions(&self) -> serde_json::Value {
+        let c = &self.config;
+        serde_json::json!({
+            "read_only_workspace": c.read_only_workspace,
+            "protected_paths": c.protected_read_only_subpaths,
+            "extra_writable_paths": c.extra_writable_paths,
+            "allow_read_paths": c.allow_read_paths,
+            "allow_unix_sockets": c.allow_unix_sockets,
+            "scrub_secrets": c.env_policy.scrub_secrets,
+            "pass_env": c.env_policy.pass_through,
+            "network": c.allow_network_override.unwrap_or(false),
+            "loopback": c.allow_loopback,
+        })
+    }
+
     fn is_os_sandboxed(&self) -> bool {
         true
     }

@@ -173,6 +173,18 @@ impl SessionController {
                     .to_owned(),
             );
             target_policy_mode = PolicyMode::Standard;
+        } else if next_cfg.approval.provider != "human"
+            && matches!(
+                target_policy_mode,
+                PolicyMode::Yolo | PolicyMode::BypassApprovals
+            )
+        {
+            warnings.push(format!(
+                "resumed session saved mode '{}' conflicts with delegated approver '{}' and was clamped to 'standard'",
+                format_policy_mode(target_policy_mode),
+                next_cfg.approval.provider
+            ));
+            target_policy_mode = PolicyMode::Standard;
         }
         next_cfg.policy_mode = target_policy_mode;
         if target_policy_mode == PolicyMode::Yolo && !self.cfg.read_only {

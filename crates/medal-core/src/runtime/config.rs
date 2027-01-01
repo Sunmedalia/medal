@@ -322,6 +322,8 @@ pub struct RuntimeReconfigSpec {
     pub sandbox: Option<(Arc<dyn ExecutionSandbox>, bool)>,
     /// 可选替换权限策略引擎（保留既有会话级工具放行集合）。
     pub policy: Option<PolicyEngine>,
+    /// 可选原子替换委托审批路由器（`Some(None)` 切回人工审批，`None` 保持现值）。
+    pub reviewer: Option<Option<crate::approval::ApprovalRouter>>,
 }
 
 impl RuntimeReconfigSpec {
