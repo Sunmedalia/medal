@@ -361,7 +361,7 @@ async fn slash_commands_plan_rewind_rename_custom_cmds_and_at_mentions_work_e2e(
     assert_eq!(ctrl.cfg.model_id, "claude-sonnet-5-6");
     assert_eq!(snap.rewind_points.len(), 2);
     let (synced, warnings) = ctrl.sync_after_fork_with_warnings().await?;
-    assert!(warnings.is_empty());
+    assert_eq!(warnings, Vec::<String>::new());
     assert_eq!(synced.head_entry_id, snap.head_entry_id);
     assert_eq!(synced.rewind_points, snap.rewind_points);
     assert_eq!(ctrl.cfg.thinking, synced.thinking);

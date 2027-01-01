@@ -855,7 +855,12 @@ async fn branch_sync_handles_unavailable_provider_without_retaining_stale_adapte
             )
             .await?;
             assert_eq!(result.provider_ready, Some(false));
-            assert!(!result.warnings.is_empty());
+            assert!(
+                result
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("/login") && warning.contains("/model"))
+            );
             assert_eq!(result.sandbox_before_yolo, Some(true));
             assert!(!cfg.sandbox_enabled);
             assert_eq!(cfg.model_id, state.model);
