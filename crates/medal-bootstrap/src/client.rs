@@ -11,6 +11,7 @@ use crate::{
 };
 use medal_app::{
     AppSession, ChangeKind, RuntimeServices, SessionHost,
+    settings::{PolicyChange, PolicyConstraints},
     workspace::{Operation, Report},
 };
 use medal_core::{ModelProvider, SessionHandle};
@@ -101,6 +102,21 @@ pub async fn resolve_model(
     }
 
     Ok(next_cfg)
+}
+
+/// Bind resolved launch restrictions to the shared live mode transition.
+pub fn plan_policy_change(
+    cfg: &ResolvedConfig,
+    current: medal_protocol::PolicyMode,
+    target: medal_protocol::PolicyMode,
+    sandbox_before_yolo: Option<bool>,
+) -> Result<PolicyChange, CliError> {
+    Ok(PolicyConstraints {
+        read_only: cfg.read_only,
+        sandbox_lock: cfg.security.sandbox,
+        approver: &cfg.approval.provider,
+    }
+    .plan(current, target, cfg.sandbox_enabled, sandbox_before_yolo)?)
 }
 
 pub async fn commit_runtime(
@@ -282,59 +298,19 @@ impl SessionHost for NativeHost {
         &mut self,
         mode: medal_protocol::PolicyMode,
     ) -> Result<AgentEvent, CliError> {
-        use medal_protocol::PolicyMode;
         let prev_mode = self.handle().tool_policy().await?.policy_mode;
-        if self.launch.config.read_only && mode != PolicyMode::Plan {
-            return Err(CliError::Config(
-                "cannot change mode under --sandbox read-only".into(),
-            ));
-        }
-        if mode == PolicyMode::Yolo {
-            if self.launch.config.security.sandbox == Some(true) {
-                return Err(CliError::Config(
-                    "cannot enable YOLO mode because OS sandbox is locked by launch options".into(),
-                ));
-            }
-            if self.launch.config.approval.provider != "human" {
-                return Err(CliError::Config(
-                    "switch to human approver before enabling YOLO mode".into(),
-                ));
-            }
-            if prev_mode != PolicyMode::Yolo || self.launch.config.sandbox_enabled {
-                let prev_sandbox = self.launch.config.sandbox_enabled;
-                let mut next = self.launch.config.clone();
-                next.policy_mode = PolicyMode::Yolo;
-                next.sandbox_enabled = false;
-                let provider = self.wired.provider();
-                let events = commit_runtime(
-                    &mut self.wired,
-                    &self.launch.config,
-                    &next,
-                    ChangeKind::SelectModel,
-                    provider,
-                    &self.launch.options,
-                )
-                .await?;
-                if prev_mode != PolicyMode::Yolo {
-                    self.sandbox_before_yolo = Some(prev_sandbox);
-                }
-                self.launch.config = next;
-                let event = events
-                    .into_iter()
-                    .find(|e| matches!(e, AgentEvent::PolicyModeChanged { .. }))
-                    .unwrap_or(AgentEvent::PolicyModeChanged {
-                        previous: prev_mode,
-                        current: mode,
-                    });
-                return Ok(event);
-            }
-        } else if prev_mode == PolicyMode::Yolo {
-            let restored_sandbox = self
-                .sandbox_before_yolo
-                .unwrap_or_else(|| self.launch.config.security.sandbox != Some(false));
+        if let PolicyChange::Reconfigure {
+            sandbox_enabled,
+            sandbox_before_yolo,
+        } = plan_policy_change(
+            &self.launch.config,
+            prev_mode,
+            mode,
+            self.sandbox_before_yolo,
+        )? {
             let mut next = self.launch.config.clone();
             next.policy_mode = mode;
-            next.sandbox_enabled = restored_sandbox;
+            next.sandbox_enabled = sandbox_enabled;
             let provider = self.wired.provider();
             let events = commit_runtime(
                 &mut self.wired,
@@ -345,7 +321,7 @@ impl SessionHost for NativeHost {
                 &self.launch.options,
             )
             .await?;
-            self.sandbox_before_yolo = None;
+            self.sandbox_before_yolo = sandbox_before_yolo;
             self.launch.config = next;
             let event = events
                 .into_iter()
@@ -362,6 +338,17 @@ impl SessionHost for NativeHost {
             .await?;
         self.launch.config.policy_mode = mode;
         Ok(event)
+    }
+    async fn set_thinking(
+        &mut self,
+        thinking: medal_protocol::ThinkingConfig,
+    ) -> Result<AgentEvent, medal_app::error::AppError> {
+        Ok(medal_app::apply_thinking(
+            &self.wired.handle,
+            thinking,
+            &mut self.launch.config.thinking,
+        )
+        .await?)
     }
     async fn select_model(&mut self, model: &str) -> Result<Vec<AgentEvent>, CliError> {
         let status = self.handle().status().await?;

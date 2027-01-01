@@ -1,6 +1,70 @@
 //! 同步命令从专属应答更新本地状态，公共事件流仍由前端的事件循环消费。
-use medal_core::{CoreError, LiveSetting, SessionHandle};
+use crate::error::AppError;
+use medal_core::{CoreError, LiveSetting, ReasoningEffort, SessionHandle};
 use medal_protocol::{AgentEvent, PolicyMode, ThinkingConfig};
+
+/// Runtime changes that cross the YOLO boundary must replace the sandbox together
+/// with the policy. Publish the saved sandbox state only after actor acknowledgement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PolicyChange {
+    InPlace,
+    Reconfigure {
+        sandbox_enabled: bool,
+        sandbox_before_yolo: Option<bool>,
+    },
+}
+
+/// Launch restrictions shared by interactive and embedded clients.
+#[derive(Clone, Copy, Debug)]
+pub struct PolicyConstraints<'a> {
+    pub read_only: bool,
+    pub sandbox_lock: Option<bool>,
+    pub approver: &'a str,
+}
+
+impl PolicyConstraints<'_> {
+    pub fn plan(
+        self,
+        current: PolicyMode,
+        target: PolicyMode,
+        sandbox_enabled: bool,
+        sandbox_before_yolo: Option<bool>,
+    ) -> Result<PolicyChange, AppError> {
+        if self.read_only && target != PolicyMode::Plan {
+            return Err(AppError::Config(
+                "cannot change mode under --sandbox read-only".into(),
+            ));
+        }
+        if target == PolicyMode::Yolo && self.sandbox_lock == Some(true) {
+            return Err(AppError::Config(
+                "cannot enable YOLO mode because OS sandbox is locked by launch options".into(),
+            ));
+        }
+        if self.approver != "human"
+            && matches!(target, PolicyMode::Yolo | PolicyMode::BypassApprovals)
+        {
+            return Err(AppError::Config(
+                "switch to a human approver before bypassing approvals".into(),
+            ));
+        }
+        match (current, target) {
+            (PolicyMode::Yolo, PolicyMode::Yolo) if !sandbox_enabled => Ok(PolicyChange::InPlace),
+            (_, PolicyMode::Yolo) => Ok(PolicyChange::Reconfigure {
+                sandbox_enabled: false,
+                sandbox_before_yolo: if current == PolicyMode::Yolo {
+                    sandbox_before_yolo.or(Some(sandbox_enabled))
+                } else {
+                    Some(sandbox_enabled)
+                },
+            }),
+            (PolicyMode::Yolo, _) => Ok(PolicyChange::Reconfigure {
+                sandbox_enabled: self.sandbox_lock.or(sandbox_before_yolo).unwrap_or(true),
+                sandbox_before_yolo: None,
+            }),
+            _ => Ok(PolicyChange::InPlace),
+        }
+    }
+}
 
 /// 确认后同步运行模式和配置值，保留退出 Plan 时应恢复的最近模式。
 pub async fn apply_policy_mode(
@@ -53,8 +117,6 @@ pub fn format_policy_mode(mode: PolicyMode) -> &'static str {
     }
 }
 
-use crate::error::AppError;
-use medal_core::ReasoningEffort;
 /// 解析策略模式字符串（同时兼容短横线、下划线与历史旧名）。
 pub fn parse_policy_mode(raw: &str) -> Result<PolicyMode, AppError> {
     match raw.trim().to_ascii_lowercase().replace('_', "-").as_str() {
@@ -112,4 +174,76 @@ pub fn model_thinking(
     } else {
         ReasoningEffort::Medium
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PolicyChange, PolicyConstraints, PolicyMode};
+
+    const HUMAN: PolicyConstraints<'static> = PolicyConstraints {
+        read_only: false,
+        sandbox_lock: None,
+        approver: "human",
+    };
+
+    #[test]
+    fn yolo_round_trip_preserves_sandbox_and_honors_launch_locks() {
+        use PolicyMode::{Plan, Standard, Yolo};
+        for enabled in [true, false] {
+            assert_eq!(
+                HUMAN.plan(Standard, Yolo, enabled, None).unwrap(),
+                PolicyChange::Reconfigure {
+                    sandbox_enabled: false,
+                    sandbox_before_yolo: Some(enabled),
+                }
+            );
+            assert_eq!(
+                HUMAN.plan(Yolo, Yolo, false, Some(enabled)).unwrap(),
+                PolicyChange::InPlace
+            );
+            assert_eq!(
+                HUMAN.plan(Yolo, Plan, false, Some(enabled)).unwrap(),
+                PolicyChange::Reconfigure {
+                    sandbox_enabled: enabled,
+                    sandbox_before_yolo: None,
+                }
+            );
+            let locked = PolicyConstraints {
+                sandbox_lock: Some(enabled),
+                ..HUMAN
+            };
+            assert_eq!(
+                locked.plan(Yolo, Standard, false, Some(!enabled)).unwrap(),
+                PolicyChange::Reconfigure {
+                    sandbox_enabled: enabled,
+                    sandbox_before_yolo: None,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn live_policy_checks_apply_before_reconfiguration_or_repeated_requests() {
+        use PolicyMode::{BypassApprovals, Plan, Standard, Yolo};
+        let delegated = PolicyConstraints {
+            approver: "reviewer",
+            ..HUMAN
+        };
+        let read_only = PolicyConstraints {
+            read_only: true,
+            ..HUMAN
+        };
+        let locked = PolicyConstraints {
+            sandbox_lock: Some(true),
+            ..HUMAN
+        };
+        for current in [Standard, Yolo] {
+            for target in [Yolo, BypassApprovals] {
+                assert!(delegated.plan(current, target, true, None).is_err());
+            }
+            assert!(read_only.plan(current, Standard, true, None).is_err());
+            assert!(locked.plan(current, Yolo, false, None).is_err());
+            assert!(read_only.plan(current, Plan, true, None).is_ok());
+        }
+    }
 }

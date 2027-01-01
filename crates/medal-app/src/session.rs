@@ -21,6 +21,13 @@ pub trait SessionHost: Sized + Send + Sync {
     fn events(&mut self) -> &mut mpsc::Receiver<AgentEvent>;
     async fn inspect(&self, from: usize, op: Operation) -> Result<Report, Self::Error>;
     async fn set_policy_mode(&mut self, mode: PolicyMode) -> Result<AgentEvent, Self::Error>;
+    /// Hosts that rebuild runtime dependencies also retain the acknowledged thinking setting.
+    async fn set_thinking(&mut self, thinking: ThinkingConfig) -> Result<AgentEvent, AppError> {
+        Ok(self
+            .handle()
+            .apply_setting(LiveSetting::Thinking(thinking))
+            .await?)
+    }
     async fn select_model(&mut self, model: &str) -> Result<Vec<AgentEvent>, Self::Error>;
     async fn after_rewind(&mut self) -> Result<(), Self::Error>;
     async fn close(&self);
@@ -103,10 +110,7 @@ impl<H: SessionHost> AppSession<H> {
         self.host.set_policy_mode(mode).await
     }
     pub async fn set_thinking(&mut self, thinking: ThinkingConfig) -> Result<AgentEvent, AppError> {
-        Ok(self
-            .handle()
-            .apply_setting(LiveSetting::Thinking(thinking))
-            .await?)
+        self.host.set_thinking(thinking).await
     }
     pub async fn switch_model(&mut self, model: &str) -> Result<Vec<AgentEvent>, H::Error> {
         self.host.select_model(model).await

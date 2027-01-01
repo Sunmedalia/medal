@@ -269,6 +269,12 @@ async fn settings_are_confirmed_and_invalid_switch_preserves_active_model() -> T
         .set_thinking(medal_core::ThinkingConfig::disabled())
         .await?;
     assert!(!client.snapshot().await?.thinking.is_enabled());
+    for mode in [PolicyMode::Yolo, PolicyMode::Yolo, PolicyMode::Standard] {
+        client.set_policy_mode(mode).await?;
+        let status = client.status().await?;
+        assert_eq!(status.policy_mode, mode);
+        assert!(!status.thinking.is_enabled());
+    }
     assert!(client.switch_model("").await.is_err());
     assert_eq!(client.status().await?.model, original);
     client.switch_model("gpt-6.3-astra").await?;
