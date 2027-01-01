@@ -55,6 +55,16 @@ pub fn resolve_config_with_auth(
     auth: &AuthStore,
     env_lookup: impl Fn(&str) -> Option<String>,
 ) -> Result<ResolvedConfig, CliError> {
+    if cli.no_sandbox && cli.sandbox.is_some() {
+        return Err(CliError::Config(
+            "--no-sandbox cannot be combined with --sandbox".to_owned(),
+        ));
+    }
+    if cli.config.is_some() && cli.trust_project_config {
+        return Err(CliError::Config(
+            "--config cannot be combined with --trust-project-config".to_owned(),
+        ));
+    }
     if cli.full_auto
         && (cli.no_sandbox || matches!(cli.sandbox, Some(SandboxMode::DangerFullAccess)))
     {
@@ -273,6 +283,7 @@ pub fn resolve_config_with_auth(
         explicit_cli_provider,
         explicit_cli_effort,
         explicit_cli_mode,
+        explicit_cli_approver: cli.approver.clone(),
         sandbox_enabled,
         sandbox_prefs,
         use_color,

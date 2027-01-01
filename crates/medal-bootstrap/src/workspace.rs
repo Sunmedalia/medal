@@ -32,6 +32,18 @@ impl WorkspaceFiles for Files {
         medal_tools::with_unified_diff(summary, path, old, new)
     }
 }
+fn is_read_only_for_restore(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o200 == 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.permissions().readonly()
+    }
+}
+
 fn current(guard: &WorkspacePathGuard, path: &Path) -> Result<Option<String>, CliError> {
     let full = guard.canonical_root().join(path);
     if guard.validate(path, PathAccess::Write)? != full {
@@ -40,7 +52,7 @@ fn current(guard: &WorkspacePathGuard, path: &Path) -> Result<Option<String>, Cl
     match full.symlink_metadata() {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
-        Ok(meta) if !meta.is_file() || meta.permissions().readonly() => {
+        Ok(meta) if !meta.is_file() || is_read_only_for_restore(&meta) => {
             return Err(CliError::Config("not a writable file".into()));
         }
         Ok(_) => {}
@@ -69,7 +81,12 @@ pub async fn inspect(
 
     let mut policy = crate::wiring::build_policy_engine(cfg);
     policy.set_mode(mode);
-    let guard = Files(WorkspacePathGuard::new(&cfg.workspace_root)?);
+    let root = cfg.workspace_root.clone();
+    let guard = Files(
+        tokio::task::spawn_blocking(move || WorkspacePathGuard::new(&root))
+            .await
+            .map_err(|e| CliError::Config(e.to_string()))??,
+    );
     let result =
         medal_app::workspace::inspect(handle, store, guard, policy, cfg.read_only, from, op).await;
     if matches!(op, Operation::Restore(_)) {

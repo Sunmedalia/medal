@@ -154,17 +154,18 @@ fn restore(
                     path.display()
                 ))
             })?;
-        let (turn, call) = &change.latest_call;
         let target = change.edit.before.clone().map(|hash| (change.first, hash));
-        store
-            .record_restore(sid, *turn, call, target)
-            .map_err(|err| {
-                AppError::Config(format!(
-                    "restored {} file(s) but could not record progress for {}: {err}",
-                    n + 1,
-                    path.display()
-                ))
-            })?;
+        for (turn, call) in change.calls.iter().rev() {
+            store
+                .record_restore(sid, *turn, call, target.clone())
+                .map_err(|err| {
+                    AppError::Config(format!(
+                        "restored {} file(s) but could not record progress for {}: {err}",
+                        n + 1,
+                        path.display()
+                    ))
+                })?;
+        }
     }
     Ok(batch.len())
 }

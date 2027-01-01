@@ -294,55 +294,60 @@ pub fn exposes_active_reviewer(cfg: &ResolvedConfig, writable_dir: &Path) -> boo
         return false;
     }
     let Some(reviewer) = cfg.approval.providers.get(&cfg.approval.provider) else {
-        return false;
+        return true;
     };
     let mut dir_roots = Vec::new();
     push_root_variants(&mut dir_roots, writable_dir.to_path_buf());
-    let candidate = match reviewer {
-        Reviewer::LegacyPi { .. } | Reviewer::LegacyCodex { .. } => return false,
-        Reviewer::Command { command, .. } => trusted_executable(cfg, command).ok(),
+    let paths: Vec<PathBuf> = match reviewer {
+        Reviewer::LegacyPi { .. } | Reviewer::LegacyCodex { .. } => return true,
+        Reviewer::Command { command, .. } => {
+            let Ok(exe) = trusted_executable(cfg, command) else {
+                return true;
+            };
+            vec![exe]
+        }
         Reviewer::Cli {
             command,
             instructions_file,
             ..
         } => {
-            let mut paths = Vec::new();
-            if let Ok(hook) = external::resolve_command(cfg, command, &[]) {
-                paths.push(hook.executable);
-            }
-            if let Some(p) = instructions_file
-                && let Ok(file) = trusted_file(cfg, p)
-            {
+            let Ok(hook) = external::resolve_command(cfg, command, &[]) else {
+                return true;
+            };
+            let mut paths = vec![hook.executable];
+            if let Some(p) = instructions_file {
+                let Ok(file) = trusted_file(cfg, p) else {
+                    return true;
+                };
                 paths.push(file);
             }
-            for path in paths {
-                if is_inside_any(&path, &dir_roots)
-                    || path
-                        .canonicalize()
-                        .is_ok_and(|c| is_inside_any(&c, &dir_roots))
-                {
-                    return true;
-                }
-            }
-            return false;
+            paths
         }
         Reviewer::Agent {
             instructions_file: Some(path),
             ..
-        } => trusted_file(cfg, path).ok(),
+        } => {
+            let Ok(file) = trusted_file(cfg, path) else {
+                return true;
+            };
+            vec![file]
+        }
         Reviewer::Agent {
             instructions_file: None,
             ..
-        } => None,
+        } => return false,
     };
-    let Some(path) = candidate else {
-        return false;
-    };
-    let mut paths = vec![path.clone()];
-    if let Ok(canon) = path.canonicalize() {
-        paths.push(canon);
+    for path in paths {
+        if is_inside_any(&path, &dir_roots) {
+            return true;
+        }
+        match path.canonicalize() {
+            Ok(c) if is_inside_any(&c, &dir_roots) => return true,
+            Ok(_) => {}
+            Err(_) => return true,
+        }
     }
-    paths.iter().any(|p| is_inside_any(p, &dir_roots))
+    false
 }
 
 fn agent(
@@ -373,6 +378,8 @@ fn agent(
     trusted.sandbox = None;
     let (auth, _) =
         crate::auth::load_auth_store_lenient(&crate::auth::default_auth_path(&cfg.medal_home));
+    // Construct LaunchOptions directly (never parsing process env MEDAL_BASE_URL) so the worker's
+    // gateway override cannot redirect the independent reviewer or leak its API key.
     let cli = LaunchOptions {
         provider: Some(provider.to_owned()),
         model: Some(model.to_owned()),
@@ -947,6 +954,20 @@ model="fixture"
         );
         assert!(exposes_active_reviewer(&cfg, &safe_bin));
         assert!(!exposes_active_reviewer(&cfg, &extra));
+
+        // Fail closed when the active reviewer profile is missing or its binary cannot be resolved.
+        cfg.approval.provider = "missing-profile".into();
+        assert!(exposes_active_reviewer(&cfg, &extra));
+        cfg.approval.provider = "broken-cmd".into();
+        cfg.approval.providers.insert(
+            "broken-cmd".into(),
+            Reviewer::Command {
+                command: safe_bin.join("does-not-exist"),
+                args: vec![],
+                pass_env: vec![],
+            },
+        );
+        assert!(exposes_active_reviewer(&cfg, &extra));
     }
 
     #[cfg(unix)]

@@ -195,8 +195,7 @@ impl SessionController {
         allow_placeholder: bool,
     ) -> Result<Vec<AgentEvent>, CliError> {
         let opts = self.wiring_options();
-        self.apply_runtime_with_options(next_cfg, kind, allow_placeholder, opts)
-            .await
+        Box::pin(self.apply_runtime_with_options(next_cfg, kind, allow_placeholder, opts)).await
     }
 
     async fn apply_runtime_with_options(
@@ -249,6 +248,7 @@ impl SessionController {
     ) -> Result<Vec<AgentEvent>, CliError> {
         let events = medal_bootstrap::client::commit_runtime(
             &mut self.wired,
+            &self.cfg,
             &next_cfg,
             kind,
             provider,

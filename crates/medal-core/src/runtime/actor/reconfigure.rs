@@ -140,17 +140,28 @@ impl SessionActor {
         (next_mode != prev_mode).then_some((prev_mode, next_mode))
     }
 
-    fn validate_reviewer_config(&self, spec: &RuntimeReconfigSpec) -> Result<(), CoreError> {
-        if self.approvals.router.is_some()
-            && (spec.policy.as_ref().is_some_and(|policy| {
-                matches!(
-                    policy.mode(),
-                    PolicyMode::Yolo | PolicyMode::BypassApprovals
-                )
-            }) || spec
-                .sandbox
-                .as_ref()
-                .is_some_and(|(sandbox, enabled)| !enabled || !sandbox.is_os_sandboxed()))
+    async fn validate_reviewer_config(&self, spec: &RuntimeReconfigSpec) -> Result<(), CoreError> {
+        if spec.reviewer.as_ref().is_some_and(Option::is_some) && self.config.is_subagent {
+            return Err(CoreError::Config {
+                message: "reviewers can only change between top-level turns".into(),
+            });
+        }
+        let next_has_reviewer = spec
+            .reviewer
+            .as_ref()
+            .map_or(self.approvals.router.is_some(), Option::is_some);
+        if !next_has_reviewer {
+            return Ok(());
+        }
+        let next_mode = match &spec.policy {
+            Some(policy) => policy.mode(),
+            None => self.policy.read().await.mode(),
+        };
+        let next_os_sandboxed = match &spec.sandbox {
+            Some((sandbox, enabled)) => *enabled && sandbox.is_os_sandboxed(),
+            None => self.config.sandbox_enabled && self.deps.sandbox.is_os_sandboxed(),
+        };
+        if matches!(next_mode, PolicyMode::Yolo | PolicyMode::BypassApprovals) || !next_os_sandboxed
         {
             return Err(CoreError::Config {
                 message: "switch to /approver human before disabling isolation or approvals".into(),
@@ -159,12 +170,21 @@ impl SessionActor {
         Ok(())
     }
 
+    async fn apply_reviewer(&mut self, router: Option<crate::approval::ApprovalRouter>) {
+        let changed = router.as_ref().map(|r| r.provider.name())
+            != self.approvals.router.as_ref().map(|r| r.provider.name());
+        if changed {
+            self.policy.write().await.clear_session_approvals();
+        }
+        self.approvals.router = router;
+    }
+
     pub(super) async fn handle_reconfigure(
         &mut self,
         mut spec: RuntimeReconfigSpec,
         inline_events: bool,
     ) -> Result<Vec<AgentEvent>, CoreError> {
-        self.validate_reviewer_config(&spec)?;
+        self.validate_reviewer_config(&spec).await?;
         if self.active_task.is_some() {
             return Err(CoreError::Config {
                 message: "cannot reconfigure runtime while a task is active".to_owned(),
@@ -255,6 +275,9 @@ impl SessionActor {
         if let Some((sandbox, sandbox_enabled)) = spec.sandbox {
             self.deps.sandbox = sandbox;
             self.config.sandbox_enabled = sandbox_enabled;
+        }
+        if let Some(router) = spec.reviewer {
+            self.apply_reviewer(router).await;
         }
         self.invalidate_usage_anchor().await;
 

@@ -20,6 +20,7 @@ pub trait SessionHost: Sized + Send + Sync {
     fn handle(&self) -> &SessionHandle;
     fn events(&mut self) -> &mut mpsc::Receiver<AgentEvent>;
     async fn inspect(&self, from: usize, op: Operation) -> Result<Report, Self::Error>;
+    async fn set_policy_mode(&mut self, mode: PolicyMode) -> Result<AgentEvent, Self::Error>;
     async fn select_model(&mut self, model: &str) -> Result<Vec<AgentEvent>, Self::Error>;
     async fn after_rewind(&mut self) -> Result<(), Self::Error>;
     async fn close(&self);
@@ -98,11 +99,8 @@ impl<H: SessionHost> AppSession<H> {
     pub async fn snapshot(&self) -> Result<SessionSnapshot, AppError> {
         Ok(self.handle().snapshot().await?)
     }
-    pub async fn set_policy_mode(&mut self, mode: PolicyMode) -> Result<AgentEvent, AppError> {
-        Ok(self
-            .handle()
-            .apply_setting(LiveSetting::PolicyMode(mode))
-            .await?)
+    pub async fn set_policy_mode(&mut self, mode: PolicyMode) -> Result<AgentEvent, H::Error> {
+        self.host.set_policy_mode(mode).await
     }
     pub async fn set_thinking(&mut self, thinking: ThinkingConfig) -> Result<AgentEvent, AppError> {
         Ok(self

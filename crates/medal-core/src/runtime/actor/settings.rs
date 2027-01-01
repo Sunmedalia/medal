@@ -164,6 +164,12 @@ impl SessionActor {
                         message: "cannot change mode under --sandbox read-only".to_owned(),
                     });
                 }
+                if self.config.sandbox_locked_on && mode == PolicyMode::Yolo {
+                    return Err(CoreError::Config {
+                        message: "cannot enable YOLO mode because OS sandbox is locked on"
+                            .to_owned(),
+                    });
+                }
                 let previous = self.policy.read().await.mode();
                 if defer {
                     match &mut self.pending_policy_mode {

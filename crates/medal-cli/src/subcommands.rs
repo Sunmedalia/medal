@@ -505,6 +505,19 @@ fn print_approver_list(cfg: &config::ResolvedConfig, config_path: &std::path::Pa
     }
 }
 
+fn require_writable_approver_config(
+    cfg: &config::ResolvedConfig,
+    config_path: &std::path::Path,
+) -> Result<(), CliError> {
+    if cfg.explicit_config_path.is_none() && !config_path.is_absolute() {
+        return Err(CliError::Config(
+            "editing global approver settings requires an absolute HOME (or pass --config <path>)"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) async fn handle_approver_command(
     action: ApproverAction,
     cfg: &config::ResolvedConfig,
@@ -547,6 +560,7 @@ pub(crate) async fn handle_approver_command(
                 );
                 return Ok(());
             }
+            require_writable_approver_config(cfg, &config_path)?;
             config::upsert_approver_profile(&config_path, &name, Some(&profile), set_default)?;
             println!(
                 "Saved approver '{name}' ({}) to {}{}",
@@ -594,6 +608,7 @@ pub(crate) async fn handle_approver_command(
         }
         ApproverAction::Remove { name } => {
             crate::reviewer::validate_profile_name(&name)?;
+            require_writable_approver_config(cfg, &config_path)?;
             if config::remove_approver_profile(&config_path, &name)? {
                 println!("Removed approver '{name}' from {}", config_path.display());
             } else {

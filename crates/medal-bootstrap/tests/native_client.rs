@@ -276,3 +276,95 @@ async fn settings_are_confirmed_and_invalid_switch_preserves_active_model() -> T
     client.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn launch_conflicts_sandbox_lock_and_yolo_resume_boundaries_hold() -> TestResult {
+    let ws = tempdir()?;
+    let dir = tempdir()?;
+    let catalog = ModelCatalog::builtin();
+
+    // 1. Conflicting LaunchOptions must be rejected without clap.
+    let mut bad_sandbox = LaunchOptions::new(ws.path());
+    bad_sandbox.sandbox = Some(medal_bootstrap::SandboxMode::ReadOnly);
+    bad_sandbox.no_sandbox = true;
+    assert!(resolve_config(&bad_sandbox, None, None, &catalog, false, |_| None).is_err());
+
+    let mut bad_cfg = LaunchOptions::new(ws.path());
+    bad_cfg.config = Some(ws.path().join("explicit.toml"));
+    bad_cfg.trust_project_config = true;
+    assert!(resolve_config(&bad_cfg, None, None, &catalog, false, |_| None).is_err());
+
+    // 2. Sandbox-locked Client rejects PolicyMode::Yolo both via Client and direct actor handle.
+    let mut locked_opts = LaunchOptions::new(ws.path());
+    locked_opts.session_dir = Some(dir.path().to_path_buf());
+    locked_opts.sandbox = Some(medal_bootstrap::SandboxMode::WorkspaceWrite);
+    locked_opts.no_memory = true;
+    locked_opts.no_skills = true;
+    let locked_cfg = resolve_config(&locked_opts, None, None, &catalog, false, |_| None)?;
+    if medal_bootstrap::wiring::build_sandbox_with_spill(&locked_cfg, None).is_ok() {
+        let mut launch_locked = Launch::new(locked_cfg);
+        launch_locked.provider = Some(Arc::new(ScriptedProvider::new(vec![])));
+        let mut client = Client::new_session(launch_locked).await?;
+        assert!(client.set_policy_mode(PolicyMode::Yolo).await.is_err());
+        assert!(
+            client
+                .handle()
+                .apply_setting(medal_core::LiveSetting::PolicyMode(PolicyMode::Yolo))
+                .await
+                .is_err()
+        );
+        assert_eq!(client.status().await?.policy_mode, PolicyMode::Standard);
+        client.shutdown().await;
+    }
+
+    // 3. Resuming a Standard session under a default-YOLO global config restores sandbox_enabled.
+    let mut std_launch = launch(
+        ws.path(),
+        dir.path(),
+        Arc::new(ScriptedProvider::new(vec![text_step("hello")])),
+    )?;
+    std_launch.options.catalog = Some(catalog.clone());
+    let mut std_client = Client::new_session(std_launch).await?;
+    let sid = std_client.handle().session_id();
+    assert_eq!(turn(&mut std_client, None).await?.0, "hello");
+    std_client.shutdown().await;
+
+    let yolo_global = medal_bootstrap::config::FileConfig {
+        policy_mode: Some("yolo".into()),
+        ..Default::default()
+    };
+    let mut yolo_opts = LaunchOptions::new(ws.path());
+    yolo_opts.session_dir = Some(dir.path().to_path_buf());
+    yolo_opts.no_memory = true;
+    yolo_opts.no_skills = true;
+    let yolo_cfg = resolve_config(
+        &yolo_opts,
+        Some(yolo_global.clone()),
+        None,
+        &catalog,
+        false,
+        |_| None,
+    )?;
+    assert_eq!(yolo_cfg.policy_mode, PolicyMode::Yolo);
+    assert!(!yolo_cfg.sandbox_enabled);
+    let mut mut_catalog = catalog.clone();
+    let (resumed_cfg, _prepared, _warnings) =
+        medal_bootstrap::resume::apply_startup_resume_settings(
+            &yolo_cfg,
+            None,
+            Some(&yolo_global),
+            None,
+            &mut mut_catalog,
+            &medal_bootstrap::auth::AuthStore::default(),
+            sid,
+            None,
+            true,
+        )
+        .await?;
+    assert_eq!(resumed_cfg.policy_mode, PolicyMode::Standard);
+    assert!(
+        resumed_cfg.sandbox_enabled,
+        "leaving default-YOLO on resume must restore OS sandbox"
+    );
+    Ok(())
+}

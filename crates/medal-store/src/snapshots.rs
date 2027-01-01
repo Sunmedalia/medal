@@ -1,6 +1,6 @@
 //! Session-private snapshot blobs and atomically published per-call references.
 use crate::{
-    FileBlobStore, MemoryBlobStore,
+    FileBlobStore,
     blob::{is_valid_sha256_hex, read_verified_blob_file},
     sha256_hex,
 };
@@ -17,11 +17,20 @@ use std::{
     sync::Mutex,
 };
 
+/// Aggregate memory budget for in-memory (`--ephemeral`) snapshot blobs.
+pub const MAX_VOLATILE_SNAPSHOT_BYTES: usize = 128 * 1024 * 1024;
+
+#[derive(Debug, Default)]
+struct VolatileBlobs {
+    blobs: HashMap<String, Vec<u8>>,
+    total_bytes: usize,
+}
+
 #[derive(Debug, Default)]
 pub struct WorkspaceSnapshots {
     root: Option<PathBuf>,
     volatile: Mutex<HashMap<(SessionId, String), FileEdit>>,
-    blobs: MemoryBlobStore,
+    blobs: Mutex<VolatileBlobs>,
 }
 
 fn error(e: impl std::fmt::Display) -> StoreError {
@@ -94,7 +103,17 @@ impl WorkspaceSnapshots {
             }
             FileBlobStore::new(dir).put_bytes(bytes, "application/octet-stream")?
         } else {
-            self.blobs.put_bytes(bytes)
+            let hash = sha256_hex(bytes);
+            let mut store = self.blobs.lock().map_err(error)?;
+            if !store.blobs.contains_key(&hash) {
+                let next_total = store.total_bytes.saturating_add(bytes.len());
+                if next_total > MAX_VOLATILE_SNAPSHOT_BYTES {
+                    return Err(error("in-memory snapshot storage exceeds 128 MiB limit"));
+                }
+                store.blobs.insert(hash.clone(), bytes.to_vec());
+                store.total_bytes = next_total;
+            }
+            return Ok(hash);
         };
         match source {
             MediaSource::BlobRef { blob_id, .. } => Ok(blob_id),
@@ -206,8 +225,39 @@ impl SnapshotStore for WorkspaceSnapshots {
             read_verified_blob_file(&Self::blob_path(&dir, hash)?, hash)
         } else {
             self.blobs
-                .get_bytes(hash)
+                .lock()
+                .map_err(error)?
+                .blobs
+                .get(hash)
+                .cloned()
                 .ok_or_else(|| error("missing in-memory blob"))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn volatile_snapshots_enforce_aggregate_memory_cap_with_dedup() {
+        let store = WorkspaceSnapshots::new(None);
+        let sid = SessionId::new();
+        let chunk = vec![b'a'; 16 * 1024 * 1024];
+        // Identical content deduplicates without consuming extra budget.
+        let first = store.put(None, &chunk).unwrap();
+        let dup = store.put(None, &chunk).unwrap();
+        assert_eq!(first, dup);
+        assert_eq!(store.contents(sid, &first).unwrap().len(), chunk.len());
+
+        // Fill up to the 128 MiB cap (8 unique 16 MiB blobs total).
+        for byte in 1_u8..8 {
+            let unique = vec![byte; 16 * 1024 * 1024];
+            store.put(None, &unique).unwrap();
+        }
+        // The 9th unique 16 MiB blob exceeds 128 MiB and must be rejected cleanly.
+        let overflow = vec![9_u8; 16 * 1024 * 1024];
+        let err = store.put(None, &overflow).unwrap_err();
+        assert!(err.to_string().contains("128 MiB"), "{err}");
     }
 }

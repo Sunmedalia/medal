@@ -282,6 +282,14 @@ pub async fn reload_wired_session(
     if current.session_id != state.session_id() {
         return Err(CliError::Config("reload session mismatch".into()));
     }
+    if let Some(target) = fork
+        && state.get(target).is_none()
+    {
+        return Err(CliError::Config(format!(
+            "fork target entry '{target}' not found in session '{}'",
+            state.session_id()
+        )));
+    }
     spawn_wired_session_inner(
         cfg,
         provider,
@@ -334,6 +342,7 @@ async fn spawn_wired_session_inner(
         skill_store,
         shared_http_client,
     } = build_runtime_bundle(cfg, provider, opts).await?;
+    runtime_cfg.sandbox_locked_on = cfg.security.sandbox == Some(true);
     if is_resume {
         match cfg.resume_prompt {
             ResumePrompt::Saved => {}
@@ -353,12 +362,36 @@ async fn spawn_wired_session_inner(
         runtime_cfg.restore_mode_on_fork = cfg.resume.restore_mode;
         runtime_cfg.lock_model_on_fork = !cfg.resume.restore_model;
         runtime_cfg.lock_thinking_on_fork = !cfg.resume.restore_effort;
-        runtime_cfg.sandbox_locked_on = cfg.security.sandbox == Some(true);
         // 首次打开新对话或 `/new` 不立即创建磁盘会话文件，待用户发出首条消息后再落盘。
         runtime_cfg.defer_session_persistence = !cfg.ephemeral;
         // 交互式持久化会话在首条消息后异步由 AI 总结生成简短会话标题（不干扰脚本/无头测试）。
         runtime_cfg.auto_title = opts.auto_title && !cfg.ephemeral;
     }
+
+    // Pre-validate reviewer/sandbox compatibility before taking over an existing actor's lease.
+    if reviewer.is_some()
+        && (runtime_cfg.is_subagent
+            || !runtime_cfg.sandbox_enabled
+            || !deps.sandbox.is_os_sandboxed()
+            || matches!(
+                deps.policy.mode(),
+                medal_protocol::PolicyMode::Yolo | medal_protocol::PolicyMode::BypassApprovals
+            ))
+    {
+        return Err(CliError::Config(
+            "delegated approval requires OS isolation and standard, auto-edit or plan mode".into(),
+        ));
+    }
+    let is_reload = matches!(start, SessionStartMode::Reload { .. });
+    let wrap_reload_err = |err: CliError| {
+        if is_reload {
+            CliError::Config(format!(
+                "previous session closed during reload; resume this session: {err}"
+            ))
+        } else {
+            err
+        }
+    };
 
     let (fork, prehydrated_todos, (handle, mut events)) = match start {
         SessionStartMode::New => (
@@ -402,7 +435,7 @@ async fn spawn_wired_session_inner(
         && let Err(err) = handle.set_reviewer(reviewer).await
     {
         let _ = handle.shutdown().await;
-        return Err(err.into());
+        return Err(wrap_reload_err(err.into()));
     }
     let session_id = handle.session_id();
     let mut head_entry_id = match events.recv().await {
@@ -410,14 +443,16 @@ async fn spawn_wired_session_inner(
         other => {
             bg_shells.stop_all().await;
             let _ = handle.shutdown().await;
-            return Err(CliError::Config(format!(
+            return Err(wrap_reload_err(CliError::Config(format!(
                 "expected SessionReady event on startup, got {other:?}"
-            )));
+            ))));
         }
     };
 
     if let Some(target_entry) = fork {
-        head_entry_id = apply_initial_fork(&handle, session_id, target_entry).await?;
+        head_entry_id = apply_initial_fork(&handle, session_id, target_entry)
+            .await
+            .map_err(wrap_reload_err)?;
     }
 
     if let Some(todos) = prehydrated_todos {

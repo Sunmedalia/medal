@@ -237,6 +237,10 @@ mod tests {
                         medal_protocol::TurnId::new(),
                         medal_protocol::ToolCallId::new("test").unwrap(),
                     ),
+                    calls: vec![(
+                        medal_protocol::TurnId::new(),
+                        medal_protocol::ToolCallId::new("test").unwrap(),
+                    )],
                     first: 2,
                     last: 2,
                     count: 1,

@@ -559,6 +559,8 @@ pub struct ResolvedConfig {
     pub explicit_cli_effort: bool,
     /// 本次启动是否通过 CLI 显式指定了 `--mode` / `--permission-mode` / `--full-auto` / `--yolo` / `--sandbox read-only`。
     pub explicit_cli_mode: bool,
+    /// 本次启动是否通过 CLI 显式指定了 `--approver`。
+    pub explicit_cli_approver: Option<String>,
     /// 是否启用 OS 级沙箱。
     pub sandbox_enabled: bool,
     /// 合并后的 OS 沙箱细粒度加固与实用化偏好设置。
@@ -696,6 +698,7 @@ impl fmt::Debug for ResolvedConfig {
             .field("explicit_cli_provider", &self.explicit_cli_provider)
             .field("explicit_cli_effort", &self.explicit_cli_effort)
             .field("explicit_cli_mode", &self.explicit_cli_mode)
+            .field("explicit_cli_approver", &self.explicit_cli_approver)
             .field("sandbox_enabled", &self.sandbox_enabled)
             .field("sandbox_prefs", &self.sandbox_prefs)
             .field("use_color", &self.use_color)

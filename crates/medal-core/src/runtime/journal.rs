@@ -52,7 +52,10 @@ impl SessionJournal {
                 message: "session changed during reload; retry".into(),
             });
         }
-        if !matches!(*persistence, JournalPersistence::Persisted { .. }) {
+        if !matches!(
+            &*persistence,
+            JournalPersistence::Persisted { lease } if lease.session_id() == state.session_id()
+        ) {
             return Err(CoreError::Config {
                 message: "session is not fully persisted".into(),
             });

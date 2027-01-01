@@ -178,9 +178,14 @@ impl SeatbeltSandbox {
         } else {
             Vec::new()
         };
-        for raw in default_denied.into_iter().chain(extra_denied) {
+        for (is_explicit, raw) in default_denied
+            .into_iter()
+            .map(|p| (false, p))
+            .chain(extra_denied.into_iter().map(|p| (true, p)))
+        {
             let resolved = canonicalize_or_parent(&raw);
-            if resolved.starts_with(&canon_ws) || canon_ws.starts_with(&resolved) {
+            if canon_ws.starts_with(&resolved) || (!is_explicit && resolved.starts_with(&canon_ws))
+            {
                 continue;
             }
             if config

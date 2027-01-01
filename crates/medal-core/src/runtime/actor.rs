@@ -141,23 +141,30 @@ impl SessionActor {
     pub(super) async fn run(mut self) {
         let mut cancellation = None;
         let mut shutdown_reply = None;
+        let mut handoff_reply = None;
         loop {
             tokio::select! {
                 maybe_msg = self.cmd_rx.recv() => {
                     match maybe_msg {
-                        Some(ActorMessage::Handoff {head,entries,reply}) => {
-                            if reply.is_closed(){continue;}
-                            if self.active_task.is_some(){
-                                let _=reply.send(Err(CoreError::Config{message:"cannot reload a busy session".into()}));
+                        Some(ActorMessage::Handoff { head, entries, reply }) => {
+                            if reply.is_closed() {
                                 continue;
                             }
-                            match self.journal.handoff(head,entries).await {
-                                Ok(prepared)=>{
+                            if self.active_task.is_some() {
+                                let _ = reply.send(Err(CoreError::Config {
+                                    message: "cannot reload a busy session".into(),
+                                }));
+                                continue;
+                            }
+                            match self.journal.handoff(head, entries).await {
+                                Ok(prepared) => {
                                     self.shutdown_active_task().await;
-                                    let _=reply.send(Ok(prepared));
+                                    handoff_reply = Some((reply, prepared));
                                     break;
                                 }
-                                Err(err)=>{let _=reply.send(Err(err));}
+                                Err(err) => {
+                                    let _ = reply.send(Err(err));
+                                }
                             }
                         }
                         Some(ActorMessage::Shutdown { reply }) => {
@@ -231,9 +238,12 @@ impl SessionActor {
                             let res = self.build_snapshot().await;
                             let _ = reply.send(res);
                         }
-                        Some(ActorMessage::ActiveBranch { require_idle,reply }) => {
-                            if require_idle && self.active_task.is_some(){
-                                let _=reply.send(Err(CoreError::Config{message:"cannot restore files during an active task".into()}));
+                        Some(ActorMessage::ActiveBranch { require_idle, reply }) => {
+                            if require_idle && self.active_task.is_some() {
+                                let _ = reply.send(Err(CoreError::Config {
+                                    message: "cannot read active branch while a task is active"
+                                        .into(),
+                                }));
                                 continue;
                             }
                             let res = self
@@ -266,8 +276,11 @@ impl SessionActor {
                 }
             }
         }
-        // 在回复 shutdown 确认前先彻底释放 Actor 与 SessionJournal，保证会话写锁已归还。
+        // 在回复 shutdown / handoff 确认前先彻底释放 Actor 与 SessionJournal，保证通道和资源已关闭。
         drop(self);
+        if let Some((reply, prepared)) = handoff_reply {
+            let _ = reply.send(Ok(prepared));
+        }
         if let Some(reply) = shutdown_reply {
             let _ = reply.send(());
         }

@@ -158,6 +158,15 @@ pub async fn apply_startup_resume_settings_with_env(
     }
     if next_cfg.policy_mode == medal_protocol::PolicyMode::Yolo && !next_cfg.read_only {
         next_cfg.sandbox_enabled = false;
+    } else if base_cfg.policy_mode == medal_protocol::PolicyMode::Yolo
+        && next_cfg.policy_mode != medal_protocol::PolicyMode::Yolo
+    {
+        let empty = crate::config::FileConfig::default();
+        let proj_ref = project_cfg
+            .filter(|_| next_cfg.trust_project_config || next_cfg.explicit_config_path.is_some())
+            .unwrap_or(&empty);
+        let glob_ref = global_cfg.unwrap_or(&empty);
+        next_cfg.sandbox_enabled = next_cfg.security.sandbox_enabled(proj_ref, glob_ref);
     }
 
     Ok((next_cfg, prepared, warnings))

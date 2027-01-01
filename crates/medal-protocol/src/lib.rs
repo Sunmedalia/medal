@@ -14,6 +14,7 @@ pub mod message;
 pub mod model;
 pub use model::{ModelPricing, WireProtocol};
 pub mod policy;
+pub mod preferences;
 pub mod session;
 pub mod text;
 pub mod thinking;
@@ -41,4 +42,3 @@ pub use text::{
 };
 pub use thinking::{CacheTtl, ReasoningEffort, ThinkingConfig, ThinkingDisplay, ThinkingMode};
 pub use tool::{CapabilityKind, ConcurrencySafety, ToolCall, ToolSpec};
-pub mod preferences;

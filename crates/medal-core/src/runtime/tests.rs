@@ -162,6 +162,7 @@ async fn reconfigure_swaps_same_model_without_model_changed_and_records_when_mod
             registry: None,
             sandbox: Some((Arc::new(StubSandbox), true)),
             policy: None,
+            reviewer: None,
         })
         .await
         .unwrap();
@@ -1432,6 +1433,7 @@ async fn reconfigure_record_audit_entries_false_suppresses_spurious_model_change
             registry: None,
             sandbox: None,
             policy: None,
+            reviewer: None,
         })
         .await
         .unwrap();
@@ -1478,6 +1480,7 @@ fn model_b_spec() -> RuntimeReconfigSpec {
         registry: None,
         sandbox: None,
         policy: None,
+        reviewer: None,
     }
 }
 
