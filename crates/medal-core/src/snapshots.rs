@@ -28,8 +28,102 @@ pub struct FileEdit {
     pub restored_to: Option<(usize, String)>,
 }
 
+/// Minimal branch projection for workspace queries. No message bodies, arguments or outputs.
+#[derive(Debug, Default)]
+pub struct ToolHistory {
+    pub head: Option<medal_protocol::EntryId>,
+    pub turns: Vec<(medal_protocol::EntryId, Option<medal_protocol::EntryId>)>,
+    pub calls: Vec<SuccessfulCall>,
+}
+
+#[derive(Debug)]
+pub struct SuccessfulCall {
+    pub turn: usize,
+    pub turn_id: TurnId,
+    pub call_id: ToolCallId,
+    pub name: String,
+}
+
+impl ToolHistory {
+    pub fn project<'a>(branch: impl IntoIterator<Item = &'a medal_protocol::SessionEntry>) -> Self {
+        use medal_protocol::{ContentBlock, EntryPayload};
+        let mut pending = std::collections::HashMap::new();
+        let mut history = Self::default();
+        for entry in branch {
+            history.head = Some(entry.id);
+            match &entry.payload {
+                EntryPayload::UserMessage { .. } => history.turns.push((entry.id, entry.parent_id)),
+                EntryPayload::AssistantMessage {
+                    turn_id, content, ..
+                } => {
+                    for block in content {
+                        if let ContentBlock::ToolUse { id, name, .. } = block {
+                            pending.insert((*turn_id, id), name);
+                        }
+                    }
+                }
+                EntryPayload::ToolResults {
+                    turn_id, results, ..
+                } => {
+                    for result in results {
+                        if let ContentBlock::ToolResult {
+                            tool_use_id,
+                            is_error: false,
+                            ..
+                        } = result
+                            && let Some(name) = pending.remove(&(*turn_id, tool_use_id))
+                        {
+                            history.calls.push(SuccessfulCall {
+                                turn: history.turns.len(),
+                                turn_id: *turn_id,
+                                call_id: tool_use_id.clone(),
+                                name: name.clone(),
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        history
+    }
+}
+
+/// Durable cursor for a confirmed restore. Paths and bytes always come from verified
+/// snapshots, never from this record. A cursor equal to total means files are done.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreProgress {
+    pub head: medal_protocol::EntryId,
+    pub from: usize,
+    pub index: Option<usize>,
+    pub target: Option<medal_protocol::EntryId>,
+    pub plan: [u8; 32],
+    pub next: usize,
+    pub total: usize,
+}
+
+impl RestoreProgress {
+    /// A crash after publishing the fork may have left its checkpoint behind.
+    pub fn committed_at(&self, head: Option<medal_protocol::EntryId>) -> bool {
+        self.target.is_some() && self.target == head && self.next == self.total
+    }
+}
+
 /// Synchronous operations run on the blocking pool, including the pre-write capture.
 pub trait SnapshotStore: Debug + Send + Sync {
+    /// Legacy stores without a journal keep their original best-effort behavior.
+    fn pending_restore(&self, _sid: SessionId) -> Result<Option<RestoreProgress>, StoreError> {
+        Ok(None)
+    }
+    fn save_restore(
+        &self,
+        _sid: SessionId,
+        _progress: Option<&RestoreProgress>,
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
+
     fn capture(
         &self,
         ctx: &ToolContext,

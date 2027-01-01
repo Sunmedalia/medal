@@ -137,6 +137,32 @@ impl SessionActor {
         }
     }
 
+    async fn workspace_history(
+        &mut self,
+        reply: Reply<(crate::snapshots::ToolHistory, PolicyMode)>,
+        reservation: Option<tokio::sync::oneshot::Receiver<super::handle::WorkspaceCommit>>,
+    ) {
+        if reservation.is_some() && self.active_task.is_some() {
+            let _ = reply.send(Err(CoreError::Config {
+                message: "cannot restore files while a task is active".into(),
+            }));
+            return;
+        }
+        let history = self
+            .journal
+            .with_state(|state| crate::snapshots::ToolHistory::project(state.active_entries()))
+            .await;
+        let mode = self.policy.read().await.mode();
+        // Only writers reserve the idle actor. Dropping either end releases it on failure.
+        if reply.send(Ok((history, mode))).is_ok()
+            && let Some(finish) = reservation
+            && let Ok(commit) = finish.await
+        {
+            let _ = commit.reply.send(self.handle_fork(commit.target).await);
+            let _ = commit.released.await;
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     pub(super) async fn run(mut self) {
         let mut cancellation = None;
@@ -237,6 +263,9 @@ impl SessionActor {
                         Some(ActorMessage::Snapshot { reply }) => {
                             let res = self.build_snapshot().await;
                             let _ = reply.send(res);
+                        }
+                        Some(ActorMessage::ToolHistory { reply, reservation }) => {
+                            self.workspace_history(reply, reservation).await;
                         }
                         Some(ActorMessage::ActiveBranch { require_idle, reply }) => {
                             if require_idle && self.active_task.is_some() {

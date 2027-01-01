@@ -108,6 +108,20 @@ impl SessionController {
                 prepared_other = Some(prepared);
                 clone_settings
             };
+            let head = prepared_same
+                .as_ref()
+                .and_then(|(state, _)| state.head())
+                .or_else(|| {
+                    prepared_other
+                        .as_ref()
+                        .and_then(|p| p.session.state().head())
+                });
+            if let Some(note) =
+                medal_bootstrap::workspace::recovery_notice(&self.cfg.session_dir, session_id, head)
+                    .await
+            {
+                warnings.push(note);
+            }
             warnings.extend(resumed.warnings);
 
             if let Some(ref saved_model) = resumed.model {

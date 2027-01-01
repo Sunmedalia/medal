@@ -196,11 +196,18 @@ async fn open(ctx: &mut BridgeCtx, args: &str) -> Result<(), CliError> {
         Operation::List,
     )
     .await?;
+    if let Some(progress) = &report.pending {
+        emit_slash_notice(
+            ctx,
+            medal_bootstrap::workspace::restore_notice(progress),
+            false,
+        );
+    }
     let overlay = menu(
         &report,
         from,
         &action,
-        ctrl.cfg.read_only || ctrl.policy_mode == medal_protocol::PolicyMode::Plan,
+        ctx.ctrl.cfg.read_only || ctx.ctrl.policy_mode == medal_protocol::PolicyMode::Plan,
     )?;
     let width = current_terminal_width(&ctx.terminal);
     ctx.state

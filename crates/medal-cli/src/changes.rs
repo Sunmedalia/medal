@@ -38,7 +38,7 @@ pub(crate) async fn inspect(
     cfg: &ResolvedConfig,
     mode: PolicyMode,
     handle: &SessionHandle,
-    tracker: &FileReadTracker,
+    tracker: &std::sync::Arc<FileReadTracker>,
     from: usize,
     op: Operation,
 ) -> Result<Report, CliError> {

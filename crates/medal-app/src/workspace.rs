@@ -1,13 +1,13 @@
 //! Workspace history, preflight checks and bounded restore.
 use crate::{
-    changes::{Change, collect},
+    changes::{Change, collect_history},
     error::AppError,
 };
 use medal_core::{
     PolicyEngine, SessionHandle,
-    snapshots::{SnapshotStore, snapshot_path_allowed},
+    snapshots::{RestoreProgress, SnapshotStore, ToolHistory, snapshot_path_allowed},
 };
-use medal_protocol::{PolicyMode, SessionId};
+use medal_protocol::{EntryId, PolicyMode, SessionId};
 use std::{path::Path, sync::Arc};
 
 /// Checked filesystem operations supplied by the host. Revalidate bytes at replacement time.
@@ -40,6 +40,7 @@ pub struct Report {
     pub missing: usize,
     pub diff: Option<String>,
     pub restored: usize,
+    pub pending: Option<RestoreProgress>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -47,6 +48,13 @@ pub enum Operation {
     List,
     Diff(usize),
     Restore(Option<usize>),
+    /// A confirmed file restore followed by a checked fork before the selected user message.
+    Rewind {
+        user: EntryId,
+        parent: EntryId,
+    },
+    /// Forget only the interrupted operation, without changing files or chat.
+    Forget,
 }
 
 fn status(guard: &dyn WorkspaceFiles, change: &mut Change) -> Status {
@@ -102,75 +110,10 @@ fn preview(
     Ok(out)
 }
 
-fn restore(
-    guard: &dyn WorkspaceFiles,
-    store: &dyn SnapshotStore,
-    sid: SessionId,
-    rows: &[Row],
-    policy: &medal_core::PolicyEngine,
-) -> Result<usize, AppError> {
-    // Preflight the entire requested range, including blob integrity, before touching a file.
-    let mut batch = Vec::new();
-    let mut bytes = 0;
-    for row in rows {
-        let edit = &row.change.edit;
-        match row.status {
-            Status::Conflict => {
-                return Err(AppError::Config(format!(
-                    "restore conflict: {} · no files changed",
-                    edit.path.display()
-                )));
-            }
-            Status::Restored => continue,
-            Status::Ready => {}
-        }
-        if !snapshot_path_allowed(guard.canonical_root(), &edit.path, sid, Some(policy)) {
-            return Err(AppError::Config(format!(
-                "restore denied by current policy: {}",
-                edit.path.display()
-            )));
-        }
-        let before = edit
-            .before
-            .as_ref()
-            .map(|id| store.contents(sid, id))
-            .transpose()?;
-        let after = store.contents(sid, &edit.after)?;
-        bytes += before.as_ref().map_or(0, Vec::len) + after.len();
-        if bytes > 64 * 1024 * 1024 {
-            return Err(AppError::Config(
-                "restore exceeds 64 MiB · restore individual files instead".into(),
-            ));
-        }
-        batch.push((&row.change, before, after));
-    }
-    for (n, (change, before, after)) in batch.iter().enumerate() {
-        let path = &change.edit.path;
-        guard
-            .restore_checked(path, after, before.as_deref())
-            .map_err(|e| {
-                AppError::Config(format!(
-                    "restore stopped after {n} file(s); {}: {e}",
-                    path.display()
-                ))
-            })?;
-        let target = change.edit.before.clone().map(|hash| (change.first, hash));
-        for (turn, call) in change.calls.iter().rev() {
-            store
-                .record_restore(sid, *turn, call, target.clone())
-                .map_err(|err| {
-                    AppError::Config(format!(
-                        "restored {} file(s) but could not record progress for {}: {err}",
-                        n + 1,
-                        path.display()
-                    ))
-                })?;
-        }
-    }
-    Ok(batch.len())
-}
+mod recovery;
 
-/// Execute file operations off the async executor. The caller retains the session event stream.
+/// Read-only queries copy only successful tool identities. A restore retains the actor's
+/// writer lease across preflight, blocking I/O, and the optional branch switch.
 pub async fn inspect(
     handle: &SessionHandle,
     store: Arc<dyn SnapshotStore>,
@@ -183,39 +126,117 @@ pub async fn inspect(
     if from == 0 {
         return Err(AppError::Parse("expected a positive turn".into()));
     }
-    if matches!(op, Operation::Restore(_))
-        && (read_only
-            || policy.mode() == PolicyMode::Plan
-            || handle.tool_policy().await?.policy_mode == PolicyMode::Plan)
-    {
-        return Err(AppError::Config(
-            "file restore is disabled in read-only or plan mode".into(),
-        ));
-    }
     let sid = handle.session_id();
-    let branch = if matches!(op, Operation::Restore(_)) {
-        handle.idle_branch().await?
-    } else {
-        handle.active_branch().await?
+    let context = Inspection {
+        sid,
+        guard,
+        store: store.clone(),
+        policy,
+        from,
+        op,
     };
-    tokio::task::spawn_blocking(move || {
-        let root = guard.canonical_root();
-        let set = collect(store.as_ref(), sid, root, &branch, from)?;
-        // File numbers are relative to this range. Do not read every file in the workspace
-        // when only a single diff or restore was requested.
-        let files = match op {
-            Operation::Diff(i) | Operation::Restore(Some(i)) => {
-                let selected = i
-                    .checked_sub(1)
-                    .and_then(|idx| set.files.into_iter().nth(idx))
-                    .ok_or_else(|| {
-                        AppError::Parse(format!("unknown change #{i} · use /changes"))
-                    })?;
-                vec![selected]
+    if matches!(op, Operation::List | Operation::Diff(_)) {
+        let history = handle.tool_history().await?;
+        return tokio::task::spawn_blocking(move || context.execute(&history))
+            .await
+            .map_err(|e| AppError::Config(e.to_string()))?;
+    }
+    let target = if let Operation::Rewind { parent, .. } = op {
+        Some(parent)
+    } else {
+        None
+    };
+    handle
+        .update_workspace(
+            target,
+            move |history, mode| {
+                if read_only
+                    || context.policy.mode() == PolicyMode::Plan
+                    || mode == PolicyMode::Plan
+                {
+                    return Err(AppError::Config(
+                        "file restore is disabled in read-only or plan mode".into(),
+                    ));
+                }
+                context.execute(&history)
+            },
+            move || {
+                if let Err(err) = store.save_restore(sid, None) {
+                    tracing::warn!(%err,"rewind committed; checkpoint cleanup pending");
+                }
+            },
+        )
+        .await
+}
+
+struct Inspection<G> {
+    sid: SessionId,
+    guard: G,
+    store: Arc<dyn SnapshotStore>,
+    policy: PolicyEngine,
+    from: usize,
+    op: Operation,
+}
+
+impl<G: WorkspaceFiles> Inspection<G> {
+    fn execute(self, history: &ToolHistory) -> Result<Report, AppError> {
+        let Self {
+            sid,
+            guard,
+            store,
+            policy,
+            from,
+            op,
+        } = self;
+        if matches!(op, Operation::Forget) {
+            store.save_restore(sid, None)?;
+            return Ok(Report::default());
+        }
+        let target = if let Operation::Rewind { user, parent } = op {
+            if history.turns.get(from - 1) != Some(&(user, Some(parent))) {
+                return Err(AppError::Config(
+                    "rewind point changed; refresh and retry".into(),
+                ));
             }
-            Operation::List | Operation::Restore(None) => set.files,
+            Some(parent)
+        } else {
+            None
         };
-        let rows: Vec<_> = files
+        let pending = store.pending_restore(sid).map_err(|e| {
+            AppError::Config(format!(
+                "{e}; inspect the session or forget the recovery record"
+            ))
+        })?;
+        let pending = pending.filter(|progress| !progress.committed_at(history.head));
+        let set = collect_history(store.as_ref(), sid, guard.canonical_root(), history, from)?;
+        let index = match op {
+            Operation::Diff(i) | Operation::Restore(Some(i)) => Some(i),
+            _ => None,
+        };
+        let files = if let Some(i) = index {
+            let selected = i
+                .checked_sub(1)
+                .and_then(|idx| set.files.into_iter().nth(idx))
+                .ok_or_else(|| AppError::Parse(format!("unknown change #{i} · use /changes")))?;
+            vec![selected]
+        } else {
+            set.files
+        };
+        let write = matches!(op, Operation::Restore(_) | Operation::Rewind { .. });
+        let mut progress = None;
+        if write {
+            if set.missing > 0 && index.is_none() {
+                return Err(AppError::Config(
+                    "missing snapshots · restore individual files instead".into(),
+                ));
+            }
+            let head = history
+                .head
+                .ok_or_else(|| AppError::Config("missing session head".into()))?;
+            let plan = recovery::plan(&files, head, from, index, target)?;
+            progress = Some(recovery::validate(plan, pending.as_ref())?);
+        }
+        let rows = files
             .into_iter()
             .map(|mut change| Row {
                 status: status(&guard, &mut change),
@@ -225,26 +246,19 @@ pub async fn inspect(
         let mut report = Report {
             rows,
             missing: set.missing,
+            pending,
             ..Report::default()
         };
-        match op {
-            Operation::List => {}
-            Operation::Diff(_) => {
-                if let Some(row) = report.rows.first() {
-                    report.diff = Some(preview(&guard, store.as_ref(), sid, &row.change)?);
-                }
-            }
-            Operation::Restore(index) => {
-                if report.missing > 0 && index.is_none() {
-                    return Err(AppError::Config(
-                        "missing snapshots · restore individual files instead".into(),
-                    ));
-                }
-                report.restored = restore(&guard, store.as_ref(), sid, &report.rows, &policy)?;
-            }
+        if matches!(op, Operation::Diff(_))
+            && let Some(row) = report.rows.first()
+        {
+            report.diff = Some(preview(&guard, store.as_ref(), sid, &row.change)?);
+        }
+        if let Some(progress) = progress {
+            report.restored =
+                recovery::restore(&guard, store.as_ref(), sid, &report, &policy, progress)?;
+            report.pending = None;
         }
         Ok(report)
-    })
-    .await
-    .map_err(|e| AppError::Config(e.to_string()))?
+    }
 }

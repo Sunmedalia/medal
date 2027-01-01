@@ -127,16 +127,28 @@ impl<H: SessionHost> AppSession<H> {
         point: &RewindPoint,
         restore_files: bool,
     ) -> Result<EntryId, H::Error> {
-        let handle = self.handle().clone();
-        let result = rewind(&handle, point, async {
-            if restore_files {
-                self.restore(point.turn_index, None).await?;
-            }
-            Ok::<_, H::Error>(())
-        })
-        .await?;
+        let parent = point
+            .parent_entry_id
+            .ok_or_else(|| AppError::Config("cannot rewind past session root".into()))?;
+        if restore_files {
+            self.host
+                .inspect(
+                    point.turn_index,
+                    Operation::Rewind {
+                        user: point.user_entry_id,
+                        parent,
+                    },
+                )
+                .await?;
+        } else {
+            rewind(self.handle(), point, async { Ok::<_, H::Error>(()) }).await?;
+        }
         self.host.after_rewind().await?;
-        Ok(result.0)
+        Ok(parent)
+    }
+    /// Abandon an interrupted restore after confirmation. Does not undo completed writes.
+    pub async fn forget_restore(&mut self) -> Result<(), H::Error> {
+        self.host.inspect(1, Operation::Forget).await.map(drop)
     }
     pub async fn shutdown(self) {
         self.host.close().await;

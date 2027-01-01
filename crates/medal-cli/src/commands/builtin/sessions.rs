@@ -207,6 +207,9 @@ fn print_changes<S: CommandSink>(report: &Report, sink: &mut S) -> Result<(), Cl
         "Session changes · {} files · built-in edits only (excludes shell and subagents)",
         report.rows.len()
     ))?;
+    if let Some(progress) = &report.pending {
+        sink.write_notice(&medal_bootstrap::workspace::restore_notice(progress))?;
+    }
     if report.missing > 0 {
         sink.write_notice(&format!("{} writes without snapshots", report.missing))?;
     }
@@ -234,6 +237,7 @@ pub(super) async fn handle_changes_cmd<S: CommandSink>(
     };
     let (op, from) = match parts.as_slice() {
         [] | ["list"] => (Operation::List, 1),
+        ["forget", "--confirm"] => (Operation::Forget, 1),
         [turn] => (Operation::List, number(turn)?),
         ["diff", i] => (Operation::Diff(number(i)?), 1),
         ["diff", i, turn] => (Operation::Diff(number(i)?), number(turn)?),
@@ -241,7 +245,7 @@ pub(super) async fn handle_changes_cmd<S: CommandSink>(
         ["restore", i, turn, "--confirm"] => (Operation::Restore(Some(number(i)?)), number(turn)?),
         _ => {
             return Err(CliError::Parse(
-                "Usage: /changes [turn] | diff <n> [turn] | restore <n> [turn] --confirm".into(),
+                "Usage: /changes [turn] | diff <n> [turn] | restore <n> [turn] --confirm | forget --confirm".into(),
             ));
         }
     };
@@ -259,7 +263,10 @@ pub(super) async fn handle_changes_cmd<S: CommandSink>(
         Operation::Diff(_) => ctx
             .renderer
             .write_plain(report.diff.as_deref().unwrap_or_default())?,
-        Operation::Restore(_) => ctx.renderer.write_notice(&format!(
+        Operation::Forget => ctx
+            .renderer
+            .write_notice("Restore checkpoint removed · files and chat unchanged")?,
+        Operation::Restore(_) | Operation::Rewind { .. } => ctx.renderer.write_notice(&format!(
             "Restored {} file(s) · conversation unchanged",
             report.restored
         ))?,
@@ -340,39 +347,41 @@ pub(super) async fn handle_rewind_cmd<S: CommandSink>(
         ))?;
         return Ok(CommandAction::Continue);
     }
-    let restore = async {
-        if scope == "chat" {
-            return Ok::<_, CliError>(None);
-        }
-        inspect(
+    let parent = point
+        .parent_entry_id
+        .ok_or_else(|| CliError::Config("cannot rewind past session root".into()))?;
+    if scope == "chat" {
+        medal_app::session::rewind(ctx.handle, point, async { Ok::<_, CliError>(()) }).await?;
+    } else {
+        let op = if scope == "both" {
+            Operation::Rewind {
+                user: point.user_entry_id,
+                parent,
+            }
+        } else {
+            Operation::Restore(None)
+        };
+        let report = inspect(
             ctx.cfg,
             *ctx.policy_mode,
             ctx.handle,
             &ctx.file_tracker,
             point.turn_index,
-            Operation::Restore(None),
+            op,
         )
-        .await
-        .map(Some)
-    };
-    let (new_head, report) = if scope == "files" {
-        (None, restore.await?)
-    } else {
-        let Some(parent) = point.parent_entry_id else {
-            return Err(CliError::Config("cannot rewind past session root".into()));
-        };
-        let (head, report) = medal_app::session::rewind(ctx.handle, point, restore).await?;
-        (Some(publish_fork(ctx, parent, head)?), report)
-    };
-    if let Some(report) = report {
+        .await?;
+        if scope == "both" {
+            *ctx.head_entry_id = Some(parent);
+        }
         ctx.renderer.write_notice(&format!(
             "Restored {} file(s) · shell and subagent edits excluded",
             report.restored
         ))?;
+        if scope == "files" {
+            return Ok(CommandAction::Continue);
+        }
     }
-    let Some(new_head) = new_head else {
-        return Ok(CommandAction::Continue);
-    };
+    let new_head = publish_fork(ctx, parent, parent)?;
     let note = if scope == "chat" {
         " (note: workspace files on disk are unchanged)"
     } else {

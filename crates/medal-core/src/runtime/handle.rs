@@ -44,6 +44,10 @@ pub enum LiveSetting {
 pub(super) type Reply<T> = oneshot::Sender<Result<T, CoreError>>;
 
 pub(super) enum ActorMessage {
+    ToolHistory {
+        reply: Reply<(crate::snapshots::ToolHistory, PolicyMode)>,
+        reservation: Option<oneshot::Receiver<WorkspaceCommit>>,
+    },
     Handoff {
         head: Option<EntryId>,
         entries: usize,
@@ -111,6 +115,12 @@ pub(super) enum ActorMessage {
     },
 }
 
+pub(super) struct WorkspaceCommit {
+    pub target: EntryId,
+    pub reply: Reply<EntryId>,
+    pub released: oneshot::Receiver<()>,
+}
+
 impl fmt::Debug for SessionHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SessionHandle")
@@ -120,6 +130,68 @@ impl fmt::Debug for SessionHandle {
 }
 
 impl SessionHandle {
+    /// Read only turn boundaries and successful call identities.
+    pub async fn tool_history(&self) -> Result<crate::snapshots::ToolHistory, CoreError> {
+        self.request(|reply| ActorMessage::ToolHistory {
+            reply,
+            reservation: None,
+        })
+        .await
+        .map(|(history, _)| history)
+    }
+
+    /// Serialize an idle workspace write and optional branch switch with commands, including
+    /// shutdown and lease handoff. Callbacks run on the blocking pool and must not call the actor.
+    /// The reservation travels with blocking work even if the awaiting client is dropped.
+    pub async fn update_workspace<T, E>(
+        &self,
+        target: Option<EntryId>,
+        work: impl FnOnce(crate::snapshots::ToolHistory, PolicyMode) -> Result<T, E> + Send + 'static,
+        after_fork: impl FnOnce() + Send + 'static,
+    ) -> Result<T, E>
+    where
+        T: Send + 'static,
+        E: From<CoreError> + Send + 'static,
+    {
+        let (finish, reservation) = oneshot::channel();
+        let (history, mode) = self
+            .request(|reply| ActorMessage::ToolHistory {
+                reply,
+                reservation: Some(reservation),
+            })
+            .await?;
+        let (output, finish) = tokio::task::spawn_blocking(move || (work(history, mode), finish))
+            .await
+            .map_err(|e| CoreError::Config {
+                message: e.to_string(),
+            })?;
+        let output = output?;
+        if let Some(target) = target {
+            let (reply, ack) = oneshot::channel();
+            let (release, released) = oneshot::channel();
+            let closed = || CoreError::Config {
+                message: "session closed during workspace rewind".into(),
+            };
+            finish
+                .send(WorkspaceCommit {
+                    target,
+                    reply,
+                    released,
+                })
+                .map_err(|_| closed())?;
+            ack.await.map_err(|_| closed())??;
+            if let Err(err) = tokio::task::spawn_blocking(move || {
+                after_fork();
+                drop(release);
+            })
+            .await
+            {
+                tracing::warn!(%err,"workspace rewind committed but cleanup failed");
+            }
+        }
+        Ok(output)
+    }
+
     /// Replace the reviewer between turns. Existing session grants are cleared.
     pub async fn set_reviewer(
         &self,

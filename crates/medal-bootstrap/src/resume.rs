@@ -68,6 +68,15 @@ pub async fn apply_startup_resume_settings_with_env(
 
     let mut next_cfg = base_cfg.clone();
     let mut warnings = prepared.settings.warnings.clone();
+    if let Some(note) = crate::workspace::recovery_notice(
+        &base_cfg.session_dir,
+        session_id,
+        prepared.session.state().head(),
+    )
+    .await
+    {
+        warnings.push(note);
+    }
     let base_ready = build_provider(base_cfg).is_ok();
 
     if let Some(ref saved_model) = prepared.settings.model {

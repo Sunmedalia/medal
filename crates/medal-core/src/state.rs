@@ -400,7 +400,9 @@ impl SessionState {
         self.todos = meta.todos;
     }
 
-    fn active_entries(&self) -> impl DoubleEndedIterator<Item = &SessionEntry> + ExactSizeIterator {
+    pub(crate) fn active_entries(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = &SessionEntry> + ExactSizeIterator {
         self.active.iter().map(|&i| &self.entries[i])
     }
 

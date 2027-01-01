@@ -368,3 +368,151 @@ async fn launch_conflicts_sandbox_lock_and_yolo_resume_boundaries_hold() -> Test
     );
     Ok(())
 }
+
+/// Fail after the actual replacement, before the app can publish any per-call metadata.
+struct InterruptedFiles(medal_sandbox::WorkspacePathGuard);
+
+impl medal_app::workspace::WorkspaceFiles for InterruptedFiles {
+    fn canonical_root(&self) -> &std::path::Path {
+        self.0.canonical_root()
+    }
+    fn current(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<Option<String>, medal_app::error::AppError> {
+        Ok(Some(medal_store::sha256_hex(&std::fs::read(
+            self.canonical_root().join(path),
+        )?)))
+    }
+    fn restore_checked(
+        &self,
+        path: &std::path::Path,
+        expected: &[u8],
+        before: Option<&[u8]>,
+    ) -> Result<(), medal_app::error::AppError> {
+        self.0
+            .restore_checked(path, expected, before)
+            .map_err(|e| medal_app::error::AppError::Config(e.to_string()))?;
+        Err(medal_app::error::AppError::Config(
+            "injected interruption".into(),
+        ))
+    }
+    fn diff(&self, summary: String, _: &str, _: &str, _: &str) -> String {
+        summary
+    }
+}
+
+#[tokio::test]
+async fn interrupted_rewind_reopens_without_writes_and_requires_matching_confirmation() -> TestResult
+{
+    use medal_app::workspace::{Operation, inspect};
+    use medal_store::snapshots::WorkspaceSnapshots;
+    let ws = tempdir()?;
+    let dir = tempdir()?;
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        single_tool_step("one", "write_file", &json!({"path":"a","content":"one"}))?,
+        single_tool_step("two", "write_file", &json!({"path":"b","content":"two"}))?,
+        text_step("finished"),
+    ]));
+    let start = || launch(ws.path(), dir.path(), provider.clone());
+    let mut client = Client::new_session(start()?).await?;
+    turn(&mut client, Some(ApprovalDecision::ApproveOnce)).await?;
+    let sid = client.handle().session_id();
+    let point = client.handle().rewind_points().await?.remove(0);
+    let head = client.status().await?.head_entry_id;
+    let files = InterruptedFiles(medal_sandbox::WorkspacePathGuard::new(ws.path())?);
+    let store = WorkspaceSnapshots::new(Some(dir.path().to_owned()));
+    let policy = medal_bootstrap::wiring::build_policy_engine(&start()?.config);
+    let op = Operation::Rewind {
+        user: point.user_entry_id,
+        parent: point.parent_entry_id.ok_or("missing parent")?,
+    };
+    let err = inspect(
+        client.handle(),
+        Arc::new(store),
+        files,
+        policy,
+        false,
+        1,
+        op,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("injected interruption"), "{err}");
+    assert_eq!(client.status().await?.head_entry_id, head);
+    client.shutdown().await;
+
+    let mut client = Client::resume(start()?, sid).await?;
+    assert!(
+        client
+            .host()
+            .warnings
+            .iter()
+            .any(|s| s.contains("/rewind 1 both --confirm"))
+    );
+    let a = ws.path().join("a");
+    let b = ws.path().join("b");
+    assert!(!a.exists());
+    assert_eq!(std::fs::read_to_string(&b)?, "two");
+    let pending = client.changes(1).await?.pending.ok_or("missing progress")?;
+    assert_eq!(pending.total, 2);
+    assert_eq!(pending.head, head.ok_or("missing head")?);
+    assert!(client.restore(1, None).await.is_err());
+    assert!(client.restore(1, Some(2)).await.is_err());
+    std::fs::write(&b, "external")?;
+    assert!(client.rewind(&point, true).await.is_err());
+    assert_eq!(std::fs::read_to_string(&b)?, "external");
+    assert_eq!(client.status().await?.head_entry_id, head);
+    std::fs::write(&b, "two")?;
+    assert_eq!(
+        Some(client.rewind(&point, true).await?),
+        point.parent_entry_id
+    );
+    assert!(!a.exists() && !b.exists());
+    assert!(client.changes(1).await?.pending.is_none());
+    assert!(client.rewind(&point, true).await.is_err());
+    client.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelling_client_still_serializes_blocking_workspace_writes() -> TestResult {
+    use tokio::time::{Duration, timeout};
+    let ws = tempdir()?;
+    let dir = tempdir()?;
+    let client = Client::new_session(launch(
+        ws.path(),
+        dir.path(),
+        Arc::new(ScriptedProvider::new(vec![])),
+    )?)
+    .await?;
+    let handle = client.handle().clone();
+    let (started, wait) = tokio::sync::oneshot::channel();
+    let (release, finish) = std::sync::mpsc::channel();
+    let task = tokio::spawn(async move {
+        handle
+            .update_workspace::<(), medal_core::CoreError>(
+                None,
+                move |_, _| {
+                    let _ = started.send(());
+                    let _ = finish.recv_timeout(Duration::from_secs(5));
+                    Ok(())
+                },
+                || {},
+            )
+            .await
+    });
+    timeout(Duration::from_secs(5), wait).await??;
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    let mut status = Box::pin(client.status());
+    assert!(
+        timeout(Duration::from_millis(30), &mut status)
+            .await
+            .is_err()
+    );
+    release.send(())?;
+    timeout(Duration::from_secs(5), status).await??;
+    client.shutdown().await;
+    Ok(())
+}
