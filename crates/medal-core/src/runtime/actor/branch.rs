@@ -172,13 +172,7 @@ impl SessionActor {
         if let Some(tok) = self.auto_title_cancel.take() {
             tok.cancel();
         }
-        let has_user_msg_after_fork = self
-            .journal
-            .with_state(|s| {
-                s.active_entries()
-                    .any(|e| matches!(e.payload, medal_protocol::EntryPayload::UserMessage { .. }))
-            })
-            .await;
+        let has_user_msg_after_fork = self.journal.with_state(|s| s.user_turn_count() != 0).await;
         if !has_user_msg_after_fork {
             self.auto_title_triggered = false;
         }

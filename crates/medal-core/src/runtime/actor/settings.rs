@@ -107,12 +107,7 @@ impl SessionActor {
         // 丢弃自动标题并复位 auto_title_triggered，以便下次真正首轮消息仍能生成标题。
         let (has_title, has_user_msg) = self
             .journal
-            .with_state(|state| {
-                (
-                    state.title().is_some(),
-                    state.rewind_points().is_ok_and(|pts| !pts.is_empty()),
-                )
-            })
+            .with_state(|state| (state.title().is_some(), state.user_turn_count() != 0))
             .await;
         if !has_user_msg {
             self.pending_auto_rename = None;

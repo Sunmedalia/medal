@@ -44,12 +44,7 @@ impl SessionActor {
         }
         let (already_titled, has_user_msg) = self
             .journal
-            .with_state(|state| {
-                (
-                    state.title().is_some(),
-                    state.rewind_points().is_ok_and(|pts| !pts.is_empty()),
-                )
-            })
+            .with_state(|state| (state.title().is_some(), state.user_turn_count() != 0))
             .await;
         if already_titled {
             return;
@@ -82,9 +77,7 @@ impl SessionActor {
         }
         let should_generate = self
             .journal
-            .with_state(|state| {
-                state.title().is_none() && state.rewind_points().is_ok_and(|pts| pts.is_empty())
-            })
+            .with_state(|state| state.title().is_none() && state.user_turn_count() == 0)
             .await;
         if !should_generate {
             self.auto_title_triggered = true;

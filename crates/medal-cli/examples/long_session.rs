@@ -202,6 +202,10 @@ async fn main() -> Result {
             );
         }};
     }
+    measure!("count_via_rewind_points", state.rewind_points()?.len());
+    measure!("active_turn_count", black_box(&state).user_turn_count());
+    measure!("branch_state", handle.branch_state().await?);
+    measure!("policy_mode", handle.policy_mode().await?);
     measure!("snapshot", handle.snapshot().await?);
     measure!("status", handle.status().await?);
     measure!(
