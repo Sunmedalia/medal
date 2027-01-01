@@ -10,7 +10,7 @@ use medal_sandbox::WorkspacePathGuard;
 use medal_tools::FileReadTracker;
 use std::{io::Read, path::Path};
 
-struct Files(WorkspacePathGuard);
+struct Files(WorkspacePathGuard, std::sync::Arc<FileReadTracker>);
 impl WorkspaceFiles for Files {
     fn canonical_root(&self) -> &Path {
         self.0.canonical_root()
@@ -24,6 +24,7 @@ impl WorkspaceFiles for Files {
         expected: &[u8],
         before: Option<&[u8]>,
     ) -> Result<(), AppError> {
+        self.1.clear();
         self.0
             .restore_checked(path, expected, before)
             .map_err(|e| AppError::Config(e.to_string()))
@@ -71,7 +72,7 @@ pub async fn inspect(
     cfg: &ResolvedConfig,
     mode: PolicyMode,
     handle: &SessionHandle,
-    tracker: &FileReadTracker,
+    tracker: &std::sync::Arc<FileReadTracker>,
     from: usize,
     op: Operation,
 ) -> Result<Report, CliError> {
@@ -86,11 +87,42 @@ pub async fn inspect(
         tokio::task::spawn_blocking(move || WorkspacePathGuard::new(&root))
             .await
             .map_err(|e| CliError::Config(e.to_string()))??,
+        tracker.clone(),
     );
-    let result =
-        medal_app::workspace::inspect(handle, store, guard, policy, cfg.read_only, from, op).await;
-    if matches!(op, Operation::Restore(_)) {
-        tracker.clear();
+    medal_app::workspace::inspect(handle, store, guard, policy, cfg.read_only, from, op)
+        .await
+        .map_err(Into::into)
+}
+
+/// On resume, only report an interrupted operation. No workspace write is implicit.
+pub async fn recovery_notice(dir: &Path, state: &medal_core::SessionState) -> Option<String> {
+    use medal_core::snapshots::SnapshotStore;
+    let sid = state.session_id();
+    let store = medal_store::snapshots::WorkspaceSnapshots::new(Some(dir.to_owned()));
+    match tokio::task::spawn_blocking(move || store.pending_restore(sid)).await {
+        Ok(Ok(None)) => None,
+        Ok(Ok(Some(progress))) if progress.committed_in(|id| state.is_active_entry(id)) => None,
+        Ok(Ok(Some(progress))) => Some(restore_notice(&progress)),
+        _ => Some(
+            "Cannot read restore checkpoint. Inspect your files before using /changes forget --confirm."
+                .into(),
+        ),
     }
-    result.map_err(Into::into)
+}
+
+pub fn restore_notice(progress: &medal_core::snapshots::RestoreProgress) -> String {
+    let from = progress.from;
+    let retry = if let Some(i) = progress.index {
+        format!("/changes restore {i} {from} --confirm")
+    } else {
+        let scope = if progress.target.is_some() {
+            "both"
+        } else {
+            "files"
+        };
+        format!("/rewind {from} {scope} --confirm")
+    };
+    format!(
+        "Interrupted restore. Review /changes {from} before retrying {retry}. /changes forget --confirm removes only the checkpoint."
+    )
 }

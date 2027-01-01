@@ -415,7 +415,9 @@ impl SessionState {
         self.todos = meta.todos;
     }
 
-    fn active_entries(&self) -> impl DoubleEndedIterator<Item = &SessionEntry> + ExactSizeIterator {
+    pub(crate) fn active_entries(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = &SessionEntry> + ExactSizeIterator {
         self.active.iter().map(|&i| &self.entries[i])
     }
 
@@ -426,6 +428,11 @@ impl SessionState {
     /// 返回从根至 HEAD 的活跃路径，保留原接口以兼容已有调用方。
     pub fn active_branch(&self) -> Result<Vec<&SessionEntry>, StateError> {
         Ok(self.active_entries().collect())
+    }
+
+    /// 若 `id` 位于当前活跃分支上则返回 `true`。
+    pub fn is_active_entry(&self, id: EntryId) -> bool {
+        self.active_position(id).is_some()
     }
 
     /// 父节点必须先于子节点落盘，故只需在当前分支上二分，不能直接使用全局日志下标。

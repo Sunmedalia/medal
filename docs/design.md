@@ -55,9 +55,21 @@ Resolve `LaunchOptions` with the catalog, trusted configuration and credential s
 then pass a `Launch` to `Client::new_session` or `Client::resume`. Supply the same catalog,
 configuration layers and auth store in the wiring options for subsequent switches.
 Each client owns a single event receiver. Drain it during turns, respond to approvals and
-questions, serialize restore operations with new turns, and call `shutdown` before dropping
+questions, confirm file restores with the user and call `shutdown` before dropping
 the session. Switching to another session increments the generation only after readiness.
 The [native client test](../crates/medal-bootstrap/tests/native_client.rs) exercises this contract.
+
+The CLI and native client use `PreparedSwitch` to prepare a session switch. A same-ID
+reload requires a persisted session in the same directory and workspace. A failed
+preparation leaves the current actor and generation intact.
+
+Workspace previews project turn boundaries and successful tool calls. The idle actor
+serializes a confirmed restore with turns and session handoffs. Disk sessions record
+progress in `<session-id>.snapshots/restore-v1.json`. Each replacement is checked individually.
+A batch can partially succeed. Opening a session only reports pending work. Review
+`changes`, then confirm the same selection to retry, or use `forget_restore` to discard
+the checkpoint without modifying files or chat. Joint rewind moves HEAD only after
+the restored files have been rechecked.
 
 The actor dispatches messages and task completion. Dedicated modules manage settings,
 titles, branch snapshots and task lifecycle. The turn loop owns ordering and delegates

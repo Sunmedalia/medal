@@ -26,7 +26,7 @@
   - **恶果**：丢失原始审计记录；无法重放历史；无法从某个中间节点“分叉（Fork）”探索另一种方案；每次滑动裁剪头部都会破坏 LLM 的 Prompt Cache 前缀。
 - **`medal` 的解法**：
   - **事实层（[`SessionState`](../crates/medal-core/src/state.rs)）**：采用只追加（Append-Only）的树形事件日志 DAG。每条 `SessionEntry` 携带 `id` 和 `parent_id`，**永不原地修改**。切换分支只需把 `head` 指针拨回任意历史节点（`fork_to`）。
-  - **视图层（[`ContextProjector`](../crates/medal-core/src/context/mod.rs)）** 之前的压缩历史保留在 DAG。每次投影按活跃分支最新检查点的 `covers_up_to` 定位保留范围，只收集该范围的条目引用。滑动压缩时，检查点写入之前仍可能有需要保留的消息。摘要中的任务列表取覆盖范围内最后一次更新。主请求和压缩缓存前缀共用消息构建逻辑。参见[长会话基准](long-session-performance.zh-CN.md)。
+  - **视图层（[`ContextProjector`](../crates/medal-core/src/context/mod.rs)）**：之前的压缩历史保留在 DAG。每次投影按活跃分支最新检查点的 `covers_up_to` 定位保留范围，只收集该范围的条目引用。滑动压缩时，检查点写入之前仍可能有需要保留的消息。摘要中的任务列表取覆盖范围内最后一次更新。主请求和压缩缓存前缀共用消息构建逻辑。参见[长会话基准](long-session-performance.zh-CN.md)。
 
 ### 决策 2：协议驱动控制面（`Command` / `AgentEvent` 双向解耦）
 
@@ -191,6 +191,7 @@ cargo doc --workspace --no-deps --open
 默认入口为 `medal_bootstrap::client::Client`，由 `medal_app::AppSession<NativeHost>` 提供。调用方将工作区和显式选项交给 `LaunchOptions`，通过 `resolve_config_with_auth` 合并受信的配置、模型目录与凭据。构造 `Launch` 时将同一组配置、目录和凭据传入装配选项，供恢复及选模复用。参见[独立客户端测试](../crates/medal-bootstrap/tests/native_client.rs)。
 
 - 一个实例持有一个事件接收端。运行回合时持续消费事件并处理审批和提问，退出时调用 `shutdown`。切换到另一会话成功后代际号递增，界面应丢弃旧代际的异步结果。
-- 文件恢复前向用户展示预览并取得确认。客户端应串行调度恢复和新回合。联合回退先恢复文件再切换分支，整批预检通过后逐文件执行。中途出错时已经完成的写入保留。
-- 终端重载同一持久会话时，先装配依赖，再由空闲 Actor 核对分支头和日志长度，直接移交状态及写锁。交接成功会终止旧 Actor，后续启动失败时需重新恢复磁盘会话。
+- 文件恢复前向用户展示预览并取得确认。Actor 将恢复与新回合、写锁交接串行执行。联合回退先整批预检，再逐文件写入，复核成功后切换分支。中途出错时已经完成的写入保留。
+- 持久会话在 `<session-id>.snapshots/restore-v1.json` 记录进度。重新打开会话只提示中断，客户端可通过 `changes` 查看进度，确认原选择后重试，或调用 `forget_restore` 清除进度并保留文件和对话。
+- 终端和原生客户端通过 `PreparedSwitch` 准备会话切换。重载同一持久会话时，保持会话目录和工作区不变，先装配依赖，再由空闲 Actor 核对分支头和日志长度，直接移交状态及写锁。交接成功会终止旧 Actor，后续启动失败时需重新恢复磁盘会话。
 - Core 的 Actor 主循环负责消息与任务完成顺序，生命周期、实时设置、分支、标题分别处理。回合主循环保留工具执行、审计落盘和用户纠偏顺序，续写和恢复计数由 `TurnProgress` 管理。

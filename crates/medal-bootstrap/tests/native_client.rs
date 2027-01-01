@@ -195,8 +195,19 @@ async fn independent_client_preserves_history_and_checks_restore_before_rewind()
     assert_eq!(std::fs::read_to_string(&path)?, "ok");
     assert_eq!(client.changes(1).await?.rows.len(), 1);
     assert!(client.preview_restore(1, 1).await?.diff.is_some());
-    assert!(client.switch_session(start()?, Some(id)).await.is_err());
+    let mut invalid = start()?;
+    invalid.config.session_dir = ws.path().join("other");
+    let previous = client.handle().clone();
+    let before = client.status().await?.head_entry_id;
+    assert!(client.switch_session(invalid, Some(id)).await.is_err());
     assert_eq!(client.generation(), 0);
+    assert_eq!(previous.status().await?.head_entry_id, before);
+    client.switch_session(start()?, Some(id)).await?;
+    assert_eq!(client.generation(), 1);
+    assert_eq!(client.handle().session_id(), id);
+    assert_eq!(client.status().await?.head_entry_id, before);
+    assert!(previous.status().await.is_err());
+    assert_eq!(client.changes(1).await?.rows.len(), 1);
     assert!(client.handle().handoff(None, 0).await.is_err());
     let status = client.status().await?;
     let prepared = client
@@ -372,5 +383,360 @@ async fn launch_conflicts_sandbox_lock_and_yolo_resume_boundaries_hold() -> Test
         resumed_cfg.sandbox_enabled,
         "leaving default-YOLO on resume must restore OS sandbox"
     );
+    Ok(())
+}
+
+/// Fail after the actual replacement, before the app can publish any per-call metadata.
+struct InterruptedFiles(medal_sandbox::WorkspacePathGuard);
+
+impl medal_app::workspace::WorkspaceFiles for InterruptedFiles {
+    fn canonical_root(&self) -> &std::path::Path {
+        self.0.canonical_root()
+    }
+    fn current(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<Option<String>, medal_app::error::AppError> {
+        Ok(Some(medal_store::sha256_hex(&std::fs::read(
+            self.canonical_root().join(path),
+        )?)))
+    }
+    fn restore_checked(
+        &self,
+        path: &std::path::Path,
+        expected: &[u8],
+        before: Option<&[u8]>,
+    ) -> Result<(), medal_app::error::AppError> {
+        self.0
+            .restore_checked(path, expected, before)
+            .map_err(|e| medal_app::error::AppError::Config(e.to_string()))?;
+        Err(medal_app::error::AppError::Config(
+            "injected interruption".into(),
+        ))
+    }
+    fn diff(&self, summary: String, _: &str, _: &str, _: &str) -> String {
+        summary
+    }
+}
+
+#[tokio::test]
+async fn interrupted_rewind_reopens_without_writes_and_requires_matching_confirmation() -> TestResult
+{
+    use medal_app::workspace::{Operation, inspect};
+    use medal_store::snapshots::WorkspaceSnapshots;
+    let ws = tempdir()?;
+    let dir = tempdir()?;
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        single_tool_step("one", "write_file", &json!({"path":"a","content":"one"}))?,
+        single_tool_step("two", "write_file", &json!({"path":"b","content":"two"}))?,
+        text_step("finished"),
+    ]));
+    let start = || launch(ws.path(), dir.path(), provider.clone());
+    let mut client = Client::new_session(start()?).await?;
+    turn(&mut client, Some(ApprovalDecision::ApproveOnce)).await?;
+    let sid = client.handle().session_id();
+    let point = client.handle().rewind_points().await?.remove(0);
+    let head = client.status().await?.head_entry_id;
+    let files = InterruptedFiles(medal_sandbox::WorkspacePathGuard::new(ws.path())?);
+    let store = WorkspaceSnapshots::new(Some(dir.path().to_owned()));
+    let policy = medal_bootstrap::wiring::build_policy_engine(&start()?.config);
+    let op = Operation::Rewind {
+        user: point.user_entry_id,
+        parent: point.parent_entry_id.ok_or("missing parent")?,
+    };
+    let err = inspect(
+        client.handle(),
+        Arc::new(store),
+        files,
+        policy,
+        false,
+        1,
+        op,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("injected interruption"), "{err}");
+    assert_eq!(client.status().await?.head_entry_id, head);
+    client.shutdown().await;
+
+    let mut client = Client::resume(start()?, sid).await?;
+    assert!(
+        client
+            .host()
+            .warnings
+            .iter()
+            .any(|s| s.contains("/rewind 1 both --confirm"))
+    );
+    let a = ws.path().join("a");
+    let b = ws.path().join("b");
+    assert!(!a.exists());
+    assert_eq!(std::fs::read_to_string(&b)?, "two");
+    let pending = client.changes(1).await?.pending.ok_or("missing progress")?;
+    assert_eq!(pending.total, 2);
+    assert_eq!(pending.head, head.ok_or("missing head")?);
+    assert!(client.restore(1, None).await.is_err());
+    assert!(client.restore(1, Some(2)).await.is_err());
+    std::fs::write(&b, "external")?;
+    assert!(client.rewind(&point, true).await.is_err());
+    assert_eq!(std::fs::read_to_string(&b)?, "external");
+    assert_eq!(client.status().await?.head_entry_id, head);
+    std::fs::write(&b, "two")?;
+    assert_eq!(
+        Some(client.rewind(&point, true).await?),
+        point.parent_entry_id
+    );
+    assert!(!a.exists() && !b.exists());
+    assert!(client.changes(1).await?.pending.is_none());
+    assert!(client.rewind(&point, true).await.is_err());
+    client.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelling_client_still_serializes_blocking_workspace_writes() -> TestResult {
+    use tokio::time::{Duration, timeout};
+    let ws = tempdir()?;
+    let dir = tempdir()?;
+    let client = Client::new_session(launch(
+        ws.path(),
+        dir.path(),
+        Arc::new(ScriptedProvider::new(vec![])),
+    )?)
+    .await?;
+    let handle = client.handle().clone();
+    let (started, wait) = tokio::sync::oneshot::channel();
+    let (release, finish) = std::sync::mpsc::channel();
+    let task = tokio::spawn(async move {
+        handle
+            .update_workspace::<(), medal_core::CoreError>(
+                None,
+                move |_, _| {
+                    let _ = started.send(());
+                    let _ = finish.recv_timeout(Duration::from_secs(5));
+                    Ok(())
+                },
+                || {},
+            )
+            .await
+    });
+    timeout(Duration::from_secs(5), wait).await??;
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    let mut status = Box::pin(client.status());
+    assert!(
+        timeout(Duration::from_millis(30), &mut status)
+            .await
+            .is_err()
+    );
+    release.send(())?;
+    timeout(Duration::from_secs(5), status).await??;
+    client.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn busy_switch_keeps_current_writer_until_the_destination_is_ready() -> TestResult {
+    let ws = tempdir()?;
+    let dir = tempdir()?;
+    let start = || {
+        launch(
+            ws.path(),
+            dir.path(),
+            Arc::new(ScriptedProvider::new(vec![])),
+        )
+    };
+    let mut current = Client::new_session(start()?).await?;
+    let mut other = Client::new_session(start()?).await?;
+    turn(&mut current, None).await?;
+    turn(&mut other, None).await?;
+    let old = current.handle().clone();
+    let target = other.handle().session_id();
+    let store = JsonlSessionStore::new(dir.path());
+    assert!(
+        current
+            .switch_session(start()?, Some(target))
+            .await
+            .is_err()
+    );
+    assert_eq!(current.generation(), 0);
+    assert_eq!(current.handle().session_id(), old.session_id());
+    old.status().await?;
+    assert!(matches!(
+        store.acquire_write_lock(&old.session_id()).await,
+        Err(medal_core::StoreError::SessionBusy { .. })
+    ));
+    other.shutdown().await;
+    current.switch_session(start()?, Some(target)).await?;
+    assert_eq!(current.generation(), 1);
+    assert_eq!(current.handle().session_id(), target);
+    assert!(old.status().await.is_err());
+    drop(store.acquire_write_lock(&old.session_id()).await?);
+    assert!(matches!(
+        store.acquire_write_lock(&target).await,
+        Err(medal_core::StoreError::SessionBusy { .. })
+    ));
+    current.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn committed_checkpoint_does_not_resurface_after_new_turns() -> TestResult {
+    use medal_core::snapshots::{RestoreProgress, SnapshotStore};
+    use medal_store::snapshots::WorkspaceSnapshots;
+    let ws = tempdir()?;
+    let dir = tempdir()?;
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        single_tool_step("t1", "write_file", &json!({"path":"a","content":"one"}))?,
+        text_step("done1"),
+        single_tool_step("t2", "write_file", &json!({"path":"b","content":"two"}))?,
+        text_step("done2"),
+    ]));
+    let start = || launch(ws.path(), dir.path(), provider.clone());
+    let mut client = Client::new_session(start()?).await?;
+    turn(&mut client, Some(ApprovalDecision::ApproveOnce)).await?;
+    let sid = client.handle().session_id();
+    let old_head = client
+        .status()
+        .await?
+        .head_entry_id
+        .ok_or("missing old head")?;
+    let point = client.handle().rewind_points().await?.remove(0);
+    let target = client.rewind(&point, true).await?;
+    // Simulate a crash right after the fork committed, before restore-v1.json was deleted.
+    let snapshots = WorkspaceSnapshots::new(Some(dir.path().to_owned()));
+    snapshots.save_restore(
+        sid,
+        Some(&RestoreProgress {
+            head: old_head,
+            from: 1,
+            index: None,
+            target: Some(target),
+            plan: [7; 32],
+            next: 1,
+            total: 1,
+        }),
+    )?;
+    client.shutdown().await;
+
+    let mut client = Client::resume(start()?, sid).await?;
+    assert!(
+        client.host().warnings.is_empty(),
+        "{:?}",
+        client.host().warnings
+    );
+    assert!(client.changes(1).await?.pending.is_none());
+    // Advance the session past the fork target with a new turn.
+    turn(&mut client, Some(ApprovalDecision::ApproveOnce)).await?;
+    client.shutdown().await;
+
+    let mut client = Client::resume(start()?, sid).await?;
+    assert!(
+        client.host().warnings.is_empty(),
+        "{:?}",
+        client.host().warnings
+    );
+    assert!(client.changes(1).await?.pending.is_none());
+    let next_point = client.handle().rewind_points().await?.remove(0);
+    client.rewind(&next_point, true).await?;
+    assert!(!ws.path().join("b").exists());
+    assert!(snapshots.pending_restore(sid)?.is_none());
+    client.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelling_client_during_rewind_commit_still_runs_after_fork_cleanup() -> TestResult {
+    use tokio::time::{Duration, timeout};
+    let ws = tempdir()?;
+    let dir = tempdir()?;
+    let provider = Arc::new(ScriptedProvider::new(vec![text_step("hello")]));
+    let mut client = Client::new_session(launch(ws.path(), dir.path(), provider)?).await?;
+    turn(&mut client, None).await?;
+    let parent = client
+        .handle()
+        .rewind_points()
+        .await?
+        .remove(0)
+        .parent_entry_id
+        .ok_or("missing parent")?;
+    let handle = client.handle().clone();
+    let (cleanup_started, wait_cleanup) = tokio::sync::oneshot::channel();
+    let (release_cleanup, finish_cleanup) = std::sync::mpsc::channel();
+    let cleaned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cleaned_flag = cleaned.clone();
+    let task = tokio::spawn(async move {
+        handle
+            .update_workspace::<(), medal_core::CoreError>(
+                Some(parent),
+                move |_, _| Ok(()),
+                move || {
+                    let _ = cleanup_started.send(());
+                    let _ = finish_cleanup.recv_timeout(Duration::from_secs(5));
+                    cleaned_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                },
+            )
+            .await
+    });
+    timeout(Duration::from_secs(5), wait_cleanup).await??;
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    let mut status = Box::pin(client.status());
+    assert!(
+        timeout(Duration::from_millis(30), &mut status)
+            .await
+            .is_err()
+    );
+    release_cleanup.send(())?;
+    let snap = timeout(Duration::from_secs(5), status).await??;
+    assert_eq!(snap.head_entry_id, Some(parent));
+    assert!(cleaned.load(std::sync::atomic::Ordering::SeqCst));
+    client.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn forget_restore_works_in_plan_mode_and_is_blocked_in_read_only_mode() -> TestResult {
+    use medal_core::snapshots::{RestoreProgress, SnapshotStore};
+    use medal_store::snapshots::WorkspaceSnapshots;
+    let ws = tempdir()?;
+    let dir = tempdir()?;
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        single_tool_step("t1", "write_file", &json!({"path":"a","content":"one"}))?,
+        text_step("done"),
+    ]));
+    let start = || launch(ws.path(), dir.path(), provider.clone());
+    let mut client = Client::new_session(start()?).await?;
+    turn(&mut client, Some(ApprovalDecision::ApproveOnce)).await?;
+    let sid = client.handle().session_id();
+    let head = client.status().await?.head_entry_id.ok_or("missing head")?;
+    let snapshots = WorkspaceSnapshots::new(Some(dir.path().to_owned()));
+    let checkpoint = RestoreProgress {
+        head,
+        from: 1,
+        index: None,
+        target: None,
+        plan: [1; 32],
+        next: 0,
+        total: 1,
+    };
+    snapshots.save_restore(sid, Some(&checkpoint))?;
+
+    // Plan mode blocks file restore, but allows forgetting only the checkpoint.
+    client.set_policy_mode(PolicyMode::Plan).await?;
+    assert!(client.restore(1, None).await.is_err());
+    client.forget_restore().await?;
+    assert!(snapshots.pending_restore(sid)?.is_none());
+    client.shutdown().await;
+
+    // Read-only mode blocks forgetting the checkpoint as well.
+    snapshots.save_restore(sid, Some(&checkpoint))?;
+    let mut ro = start()?;
+    ro.config.read_only = true;
+    ro.config.policy_mode = PolicyMode::Plan;
+    let mut client = Client::resume(ro, sid).await?;
+    let err = client.forget_restore().await.unwrap_err();
+    assert!(err.to_string().contains("read-only"), "{err}");
+    assert_eq!(snapshots.pending_restore(sid)?, Some(checkpoint));
+    client.shutdown().await;
     Ok(())
 }

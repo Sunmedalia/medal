@@ -5,14 +5,10 @@ use crate::config::{ApiKeySource, ResumeCliOverrides};
 use crate::error::CliError;
 use crate::render::{CommandSink, format_policy_mode};
 use crate::wiring::{
-    build_provider, build_provider_for_interactive, spawn_wired_session_prepared,
-    spawn_wired_session_with_options,
+    build_provider, build_provider_for_interactive, spawn_wired_session_with_options,
 };
 use medal_app::ChangeKind;
-use medal_app::sessions::resume::{
-    PreparedResume, prepare_resume_session_with_entry, resolve_resumed_session_settings_from_state,
-};
-use medal_core::{SessionState, SessionStore};
+use medal_app::resume::PreparedSwitch;
 use medal_protocol::{EntryId, PolicyMode, SessionId};
 use medal_provider::UnconfiguredProvider;
 use medal_store::JsonlSessionStore;
@@ -76,39 +72,30 @@ impl SessionController {
             sandbox_enabled: non_yolo_sandbox_enabled,
             ..ResumeCliOverrides::default()
         };
-        let store = JsonlSessionStore::new(&self.cfg.session_dir);
-        let reloading_current = session_id == self.wired.session_id;
-        let mut prepared_other: Option<PreparedResume> = None;
-        let mut prepared_same: Option<(SessionState, medal_app::sessions::ResumedSessionSettings)> =
-            None;
-
-        if !self.cfg.ephemeral {
-            let resumed = if reloading_current {
-                let entries = store.load_entries(&session_id).await?;
-                let state = SessionState::from_entries(session_id, entries)?;
-                let settings = resolve_resumed_session_settings_from_state(
-                    &state,
-                    fork_entry,
-                    &self.cfg.resume,
-                    overrides,
-                )?;
-                let clone_settings = settings.clone();
-                prepared_same = Some((state, settings));
-                clone_settings
-            } else {
-                let prepared = prepare_resume_session_with_entry(
-                    &store,
+        let prepared = if self.cfg.ephemeral {
+            None
+        } else {
+            Some(
+                PreparedSwitch::prepare(
+                    &JsonlSessionStore::new(&self.cfg.session_dir),
+                    Some(self.wired.session_id),
                     session_id,
                     fork_entry,
                     &self.cfg.resume,
                     overrides,
                 )
-                .await?;
-                let clone_settings = prepared.settings.clone();
-                prepared_other = Some(prepared);
-                clone_settings
-            };
-            warnings.extend(resumed.warnings);
+                .await?,
+            )
+        };
+        if let Some(switch) = &prepared {
+            let resumed = switch.settings();
+            if let Some(note) =
+                medal_bootstrap::workspace::recovery_notice(&self.cfg.session_dir, switch.state())
+                    .await
+            {
+                warnings.push(note);
+            }
+            warnings.extend_from_slice(&resumed.warnings);
 
             if let Some(ref saved_model) = resumed.model {
                 // 当历史会话未记录 provider（legacy 日志）时，始终重新按规范提供商解析，
@@ -150,6 +137,7 @@ impl SessionController {
 
             let desired_thinking = resumed
                 .thinking
+                .clone()
                 .unwrap_or_else(|| self.baseline_thinking.clone());
             next_cfg.thinking = medal_app::resume::compatible_thinking(
                 desired_thinking,
@@ -185,34 +173,29 @@ impl SessionController {
         )?;
         let opts = self.wiring_options();
 
-        let next = if let Some(prepared) = prepared_other {
-            let spawned =
-                spawn_wired_session_prepared(&next_cfg, provider, prepared, &opts).await?;
-            self.wired.shutdown().await;
-            spawned
-        } else if let Some((state, settings)) = prepared_same {
-            medal_bootstrap::wiring::reload_wired_session(
+        let reloading = matches!(prepared, Some(PreparedSwitch::Reload { .. }));
+        let next = if let Some(switch) = prepared {
+            medal_bootstrap::wiring::spawn_session_switch(
                 &next_cfg,
                 provider,
-                &self.wired,
-                &state,
-                settings,
-                fork_entry,
+                Some(&self.wired),
+                switch,
                 &opts,
             )
             .await?
         } else {
-            let spawned = spawn_wired_session_with_options(
+            spawn_wired_session_with_options(
                 &next_cfg,
                 provider,
                 Some(session_id),
                 fork_entry,
                 &opts,
             )
-            .await?;
-            self.wired.shutdown().await;
-            spawned
+            .await?
         };
+        if !reloading {
+            self.wired.shutdown().await;
+        }
         self.wired = next;
         self.session_generation = self.session_generation.saturating_add(1);
         self.policy_mode = next_cfg.policy_mode;

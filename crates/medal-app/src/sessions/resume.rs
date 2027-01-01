@@ -152,6 +152,59 @@ pub struct PreparedResume {
     pub settings: ResumedSessionSettings,
 }
 
+/// A different session needs a new lease. For a reload, keep the existing actor's
+/// lease until its HEAD and entry count are rechecked at handoff.
+#[derive(Debug)]
+pub enum PreparedSwitch {
+    Resume(Box<PreparedResume>),
+    Reload {
+        state: Box<SessionState>,
+        settings: Box<ResumedSessionSettings>,
+        fork: Option<EntryId>,
+    },
+}
+
+impl PreparedSwitch {
+    pub async fn prepare(
+        store: &dyn SessionStore,
+        current: Option<SessionId>,
+        requested: SessionId,
+        fork: Option<EntryId>,
+        config: &ResumeConfig,
+        overrides: ResumeCliOverrides,
+    ) -> Result<Self, AppError> {
+        if current != Some(requested) {
+            let prepared =
+                prepare_resume_session_with_entry(store, requested, fork, config, overrides)
+                    .await?;
+            return Ok(Self::Resume(Box::new(prepared)));
+        }
+        let entries = store.load_entries(&requested).await?;
+        let state = SessionState::from_entries(requested, entries)?;
+        let settings =
+            resolve_resumed_session_settings_from_state(&state, fork, config, overrides)?;
+        Ok(Self::Reload {
+            state: Box::new(state),
+            settings: Box::new(settings),
+            fork,
+        })
+    }
+
+    pub fn state(&self) -> &SessionState {
+        match self {
+            Self::Resume(prepared) => prepared.session.state(),
+            Self::Reload { state, .. } => state,
+        }
+    }
+
+    pub fn settings(&self) -> &ResumedSessionSettings {
+        match self {
+            Self::Resume(prepared) => &prepared.settings,
+            Self::Reload { settings, .. } => settings,
+        }
+    }
+}
+
 impl PreparedResume {
     /// 返回目标会话 ID。
     pub const fn session_id(&self) -> SessionId {

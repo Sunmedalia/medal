@@ -6,7 +6,9 @@ use crate::{
 };
 use medal_core::{
     StoreError, ToolContext,
-    snapshots::{FileEdit, MAX_SNAPSHOT_BYTES, SnapshotStore, snapshot_path_allowed},
+    snapshots::{
+        FileEdit, MAX_SNAPSHOT_BYTES, RestoreProgress, SnapshotStore, snapshot_path_allowed,
+    },
 };
 use medal_protocol::{MediaSource, SessionId, ToolCallId, TurnId};
 use std::{
@@ -31,6 +33,7 @@ pub struct WorkspaceSnapshots {
     root: Option<PathBuf>,
     volatile: Mutex<HashMap<(SessionId, String), FileEdit>>,
     blobs: Mutex<VolatileBlobs>,
+    progress: Mutex<HashMap<SessionId, RestoreProgress>>,
 }
 
 fn error(e: impl std::fmt::Display) -> StoreError {
@@ -67,7 +70,12 @@ impl WorkspaceSnapshots {
         Ok(Some(dir))
     }
 
-    fn publish(dir: &Path, id: &str, edit: &FileEdit, replace: bool) -> Result<(), StoreError> {
+    fn publish(
+        dir: &Path,
+        id: &str,
+        edit: &impl serde::Serialize,
+        replace: bool,
+    ) -> Result<(), StoreError> {
         let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(error)?;
         serde_json::to_writer(&mut tmp, edit).map_err(error)?;
         tmp.as_file().sync_data().map_err(error)?;
@@ -122,7 +130,53 @@ impl WorkspaceSnapshots {
     }
 }
 
+const PROGRESS_FILE: &str = "restore-v1.json";
+
 impl SnapshotStore for WorkspaceSnapshots {
+    fn pending_restore(&self, sid: SessionId) -> Result<Option<RestoreProgress>, StoreError> {
+        let Some(dir) = self.dir(sid)? else {
+            return Ok(self.progress.lock().map_err(error)?.get(&sid).cloned());
+        };
+        let path = dir.join(PROGRESS_FILE);
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(error(e)),
+            Ok(m) if !m.is_file() || m.len() > 4096 => {
+                return Err(error("invalid restore checkpoint"));
+            }
+            Ok(_) => {}
+        }
+        serde_json::from_slice(&fs::read(path).map_err(error)?)
+            .map(Some)
+            .map_err(error)
+    }
+
+    fn save_restore(
+        &self,
+        sid: SessionId,
+        progress: Option<&RestoreProgress>,
+    ) -> Result<(), StoreError> {
+        if let Some(dir) = self.dir(sid)? {
+            if let Some(state) = progress {
+                // The snapshot directory must already exist for a nonempty operation.
+                return Self::publish(&dir, PROGRESS_FILE, state, true);
+            }
+            match fs::remove_file(dir.join(PROGRESS_FILE)) {
+                Ok(()) => crate::index::sync_dir_best_effort(&dir),
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(error(e)),
+            }
+        } else {
+            let mut entries = self.progress.lock().map_err(error)?;
+            if let Some(state) = progress {
+                entries.insert(sid, state.clone());
+            } else {
+                entries.remove(&sid);
+            }
+        }
+        Ok(())
+    }
+
     fn capture(
         &self,
         ctx: &ToolContext,
@@ -238,6 +292,50 @@ impl SnapshotStore for WorkspaceSnapshots {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoints_survive_reopen_and_corrupt_records_can_be_forgotten() {
+        let root = tempfile::tempdir().unwrap();
+        let sid = SessionId::new();
+        let dir = directory(root.path(), sid);
+        fs::create_dir(&dir).unwrap();
+        let open = || WorkspaceSnapshots::new(Some(root.path().to_owned()));
+        let cursor = RestoreProgress {
+            head: medal_protocol::EntryId::new(),
+            from: 1,
+            index: None,
+            target: Some(medal_protocol::EntryId::new()),
+            plan: [42; 32],
+            next: 1,
+            total: 2,
+        };
+        open().save_restore(sid, Some(&cursor)).unwrap();
+        assert_eq!(open().pending_restore(sid).unwrap(), Some(cursor.clone()));
+        assert!(open().pending_restore(SessionId::new()).unwrap().is_none());
+        assert!(!cursor.committed_at(cursor.target));
+        let target = cursor.target.unwrap();
+        let later = medal_protocol::EntryId::new();
+        assert!(!cursor.committed_in(|id| id == target || id == later));
+        let mut done = cursor;
+        done.next = done.total;
+        assert!(done.committed_at(done.target));
+        assert!(!done.committed_at(Some(done.head)));
+        assert!(done.committed_in(|id| id == target || id == later));
+        assert!(!done.committed_in(|id| id == target || id == done.head));
+        let path = dir.join(PROGRESS_FILE);
+        for bad in [b"{".to_vec(), vec![b' '; 4097]] {
+            fs::write(&path, bad).unwrap();
+            assert!(open().pending_restore(sid).is_err());
+            open().save_restore(sid, None).unwrap();
+            assert!(open().pending_restore(sid).unwrap().is_none());
+        }
+        let memory = WorkspaceSnapshots::new(None);
+        memory.save_restore(sid, Some(&done)).unwrap();
+        assert_eq!(memory.pending_restore(sid).unwrap(), Some(done));
+        memory.save_restore(sid, None).unwrap();
+        assert!(memory.pending_restore(sid).unwrap().is_none());
+        assert!(!path.exists());
+    }
 
     #[test]
     fn volatile_snapshots_enforce_aggregate_memory_cap_with_dedup() {

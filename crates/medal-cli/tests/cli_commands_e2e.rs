@@ -1676,6 +1676,24 @@ async fn workspace_snapshots_survive_resume_and_only_restore_selected_branch() -
             && text.contains("+second"),
         "{text}"
     );
+    let checkpoint = sessions.join(format!("{sid}.snapshots/restore-v1.json"));
+    std::fs::write(&checkpoint, b"{")?;
+    let err = ctrl
+        .execute_slash("changes", "forget", &mut renderer)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("/changes forget --confirm"));
+    assert!(checkpoint.exists());
+    assert!(
+        ctrl.execute_slash("rewind", "last both --confirm", &mut renderer)
+            .await
+            .is_err()
+    );
+    ctrl.execute_slash("changes", "forget --confirm", &mut renderer)
+        .await?;
+    assert!(!checkpoint.exists());
+    assert_eq!(ctrl.wired.handle.rewind_points().await?.len(), 2);
+    assert_eq!(std::fs::read_to_string(&created)?, "brand new");
     ctrl.execute_slash("rewind", "last files", &mut renderer)
         .await?;
     assert_eq!(std::fs::read_to_string(&edited)?, "second\r\n");
