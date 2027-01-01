@@ -3,6 +3,73 @@ use super::{
     TurnRunner,
 };
 impl TurnRunner {
+    pub(super) async fn run_tool_step(
+        &mut self,
+        turn_id: TurnId,
+        started: tokio::time::Instant,
+        step: super::CompletedStep,
+        progress: &mut super::TurnProgress,
+        detector: &mut super::DoomLoopDetector,
+        total_usage: &mut TokenUsage,
+    ) -> super::StepAction {
+        use super::{ErrorCode, StepAction, StopReason, map_error_code};
+        let remaining = self
+            .config
+            .max_turn_duration
+            .map(|limit| limit.saturating_sub(started.elapsed()));
+        let tool_cancel = self.cancel.child_token();
+        let (outcomes, failure, timed_out) = self
+            .execute_batches_bounded(
+                turn_id,
+                step.tool_calls.clone(),
+                &step.malformed_inputs,
+                &tool_cancel,
+                remaining,
+            )
+            .await;
+        if self.pipeline.approvals.router.is_some() {
+            let recent = &mut self.pipeline.recent_tools;
+            recent.extend(step.tool_calls.iter().map(|call| call.name.clone()));
+            recent.drain(..recent.len().saturating_sub(8));
+        }
+        let verdict = detector.observe_step(&step.tool_calls, &outcomes);
+
+        // Even an interrupted batch must close every ToolUse before a new user message.
+        let delegated = match self.persist_tool_outcomes(turn_id, outcomes).await {
+            Ok(usage) => usage,
+            Err(err) => {
+                self.emit_turn_error(turn_id, ErrorCode::Store, err.to_string())
+                    .await;
+                return StepAction::Stop(StopReason::Failed);
+            }
+        };
+        total_usage.accumulate(&delegated);
+        if timed_out && !self.cancel.is_cancelled() {
+            return StepAction::TimeLimit;
+        }
+        if let Some(err) = failure {
+            if matches!(err, CoreError::Cancelled) {
+                return StepAction::Stop(StopReason::Cancelled);
+            }
+            self.emit_turn_error(turn_id, map_error_code(&err), err.to_string())
+                .await;
+            return StepAction::Stop(StopReason::Failed);
+        }
+        if self.cancel.is_cancelled() {
+            return StepAction::Stop(StopReason::Cancelled);
+        }
+        let steered = self.drain_steer_messages().await;
+        if !self.append_steered_messages(turn_id, steered).await {
+            return StepAction::Stop(StopReason::Failed);
+        }
+        progress.after_tools(
+            step.stop_reason,
+            &step.dropped_truncated_tools,
+            self.config.max_token_continuations,
+            verdict,
+        )
+    }
+
     pub(super) async fn execute_batches_bounded(
         &self,
         turn_id: TurnId,

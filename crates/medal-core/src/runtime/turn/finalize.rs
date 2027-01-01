@@ -11,7 +11,7 @@ use medal_protocol::{
 use crate::error::{CoreError, ProviderError};
 use crate::ports::{ModelRequest, TurnHookAction};
 
-use super::TurnRunner;
+use super::{StepAction, TurnRunner};
 
 impl TurnRunner {
     pub(super) async fn run_before_turn_hooks(&self, turn_id: TurnId) -> bool {
@@ -51,6 +51,44 @@ impl TurnRunner {
         }
     }
 
+    pub(super) async fn finalize_step(
+        &self,
+        turn_id: TurnId,
+        turn_start: EntryId,
+        usage: TokenUsage,
+        action: StepAction,
+    ) -> Option<(TokenUsage, StopReason)> {
+        Some(match action {
+            StepAction::Continue => return None,
+            StepAction::Stop(reason) => (usage, reason),
+            StepAction::TimeLimit => {
+                self.finish_with_budget_exhausted(
+                    turn_id,
+                    turn_start,
+                    usage,
+                    "Time budget exhausted.",
+                )
+                .await
+            }
+            StepAction::Truncated => {
+                self.finish_with_synthesis(
+                    turn_id,
+                    turn_start,
+                    usage,
+                    "Max-tokens tool-call truncation limit exhausted.",
+                    StopReason::MaxTokens,
+                )
+                .await
+            }
+            StepAction::Guardrail(diagnostic) => {
+                let _ = self
+                    .emit_and_persist_notice(turn_id, &diagnostic, StopReason::EndTurn)
+                    .await;
+                (usage, StopReason::EndTurn)
+            }
+        })
+    }
+
     pub(super) async fn finish_with_budget_exhausted(
         &self,
         turn_id: TurnId,
@@ -68,7 +106,7 @@ impl TurnRunner {
         .await
     }
 
-    pub(super) async fn finish_with_synthesis(
+    async fn finish_with_synthesis(
         &self,
         turn_id: TurnId,
         turn_start: EntryId,

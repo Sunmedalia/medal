@@ -37,6 +37,17 @@
 | 4 | `medal-bootstrap` | Launch options, default adapters, reviewer construction and in-process client |
 | 5 | `medal-cli` | Terminal arguments, presentation, streaming REPL and one-shot commands |
 
+### Turn execution and live settings
+
+`TurnProgress` checks the step and time budgets before each request. The model step
+writes assistant blocks to the journal. Tool execution persists approval records and
+paired results before processing queued user input, even when a batch is cancelled.
+The finalizer handles budget exhaustion and guardrail stops.
+
+The CLI and native client consult `medal_app::settings::PolicyConstraints` before
+changing modes. Transitions into or out of YOLO replace the sandbox and policy
+together. Clients update their saved settings after the actor acknowledges the change.
+
 ### Embedding a client
 
 `medal_bootstrap::client::Client` specializes `medal_app::AppSession<NativeHost>`.

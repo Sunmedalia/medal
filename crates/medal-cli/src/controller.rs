@@ -487,22 +487,12 @@ impl SessionController {
 
     /// 校验当前会话是否允许开启真 YOLO 模式（`--sandbox read-only`、CLI 锁定沙箱或启用委托审批时拒绝）。
     pub fn validate_can_enable_yolo(&self) -> Result<(), CliError> {
-        if self.cfg.read_only {
-            return Err(CliError::Config(
-                "cannot enable YOLO mode under --sandbox read-only".to_owned(),
-            ));
-        }
-        if self.cfg.security.sandbox == Some(true) {
-            return Err(CliError::Config(
-                "cannot enable YOLO mode because OS sandbox is locked by CLI (--sandbox / --full-auto)"
-                    .to_owned(),
-            ));
-        }
-        if self.cfg.approval.provider != "human" {
-            return Err(CliError::Config(
-                "switch to /approver human before enabling YOLO mode".to_owned(),
-            ));
-        }
+        medal_bootstrap::client::plan_policy_change(
+            &self.cfg,
+            self.policy_mode,
+            PolicyMode::Yolo,
+            self.sandbox_before_yolo,
+        )?;
         Ok(())
     }
 
@@ -570,9 +560,9 @@ impl SessionController {
         renderer: &mut S,
     ) -> Result<(), CliError> {
         self.validate_can_enable_yolo()?;
-        self.yolo_confirmed = true;
         self.set_policy_mode_live(PolicyMode::Yolo, renderer)
             .await?;
+        self.yolo_confirmed = true;
         renderer.write_notice(
             "YOLO mode enabled: OS sandbox disabled, approvals & soft denies bypassed (run /yolo off to restore)",
         )
@@ -583,7 +573,7 @@ impl SessionController {
         &mut self,
         renderer: &mut S,
     ) -> Result<(), CliError> {
-        let restore = self.mode_before_yolo.take().unwrap_or(PolicyMode::Standard);
+        let restore = self.mode_before_yolo.unwrap_or(PolicyMode::Standard);
         self.set_policy_mode_live(restore, renderer).await?;
         let sbx = if self.cfg.sandbox_enabled {
             "on"
@@ -605,53 +595,19 @@ impl SessionController {
         target: PolicyMode,
         renderer: &mut S,
     ) -> Result<(), CliError> {
-        if self.cfg.read_only && target != PolicyMode::Plan {
-            return Err(CliError::Config(
-                "cannot change mode under --sandbox read-only".into(),
-            ));
-        }
-        if target == PolicyMode::Yolo {
-            if self.policy_mode == PolicyMode::Yolo && !self.cfg.sandbox_enabled {
-                let event = medal_app::apply_policy_mode(
-                    &self.wired.handle,
-                    target,
-                    &mut self.cfg.policy_mode,
-                    &mut self.policy_mode,
-                    &mut self.previous_non_plan_mode,
-                )
-                .await?;
-                return renderer.render_event(&event);
-            }
-            self.validate_can_enable_yolo()?;
-            let prev_mode = self.policy_mode;
-            let prev_sandbox = self.cfg.sandbox_enabled;
-            let mut next = self.cfg.clone();
-            next.policy_mode = PolicyMode::Yolo;
-            next.sandbox_enabled = false;
-            let live_provider = self.wired.provider();
-            let events = Box::pin(self.commit_runtime(
-                next,
-                medal_app::ChangeKind::Reload,
-                live_provider,
-                self.provider_ready,
-            ))
-            .await?;
-            self.sandbox_before_yolo = Some(prev_sandbox);
-            self.mode_before_yolo = Some(prev_mode);
-            self.previous_non_plan_mode = Some(PolicyMode::Yolo);
-            self.refresh_default_prompt_live().await;
-            for event in events {
-                renderer.render_event(&event)?;
-            }
-            return Ok(());
-        }
-        if self.policy_mode == PolicyMode::Yolo {
-            let restored_sandbox = self
-                .sandbox_before_yolo
-                .unwrap_or_else(|| self.cfg.security.sandbox != Some(false));
+        let previous = self.policy_mode;
+        if let medal_app::settings::PolicyChange::Reconfigure {
+            sandbox_enabled,
+            sandbox_before_yolo,
+        } = medal_bootstrap::client::plan_policy_change(
+            &self.cfg,
+            previous,
+            target,
+            self.sandbox_before_yolo,
+        )? {
             let mut next = self.cfg.clone();
             next.policy_mode = target;
-            next.sandbox_enabled = restored_sandbox;
+            next.sandbox_enabled = sandbox_enabled;
             let live_provider = self.wired.provider();
             let events = Box::pin(self.commit_runtime(
                 next,
@@ -660,12 +616,17 @@ impl SessionController {
                 self.provider_ready,
             ))
             .await?;
-            self.sandbox_before_yolo = None;
-            if target == PolicyMode::Plan {
-                self.previous_non_plan_mode = Some(PolicyMode::Yolo);
-            } else {
-                self.previous_non_plan_mode = Some(target);
+            self.sandbox_before_yolo = sandbox_before_yolo;
+            if target != PolicyMode::Yolo {
+                self.mode_before_yolo = None;
+            } else if previous != PolicyMode::Yolo {
+                self.mode_before_yolo = Some(previous);
             }
+            self.previous_non_plan_mode = Some(if target == PolicyMode::Plan {
+                previous
+            } else {
+                target
+            });
             self.refresh_default_prompt_live().await;
             for event in events {
                 renderer.render_event(&event)?;

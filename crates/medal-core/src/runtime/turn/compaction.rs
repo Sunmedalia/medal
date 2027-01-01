@@ -187,7 +187,7 @@ impl TurnRunner {
 
         let entry = self
             .journal
-            .append_payload(EntryPayload::ToolResultsPruned {
+            .append_checkpoint(EntryPayload::ToolResultsPruned {
                 covers_up_to: plan.covers_up_to,
                 pruned_count: plan.pruned_count,
                 saved_bytes: plan.saved_bytes,
@@ -203,7 +203,7 @@ impl TurnRunner {
 
         let entry = self
             .journal
-            .append_payload(EntryPayload::ToolResultsPruned {
+            .append_checkpoint(EntryPayload::ToolResultsPruned {
                 covers_up_to: plan.covers_up_to,
                 pruned_count: plan.pruned_count,
                 saved_bytes: plan.saved_bytes,
@@ -273,29 +273,34 @@ impl TurnRunner {
             cached_prefix,
         };
 
+        // Only emergency recovery needs a second owned request. Its deterministic
+        // fallback never consumes a cache prefix.
+        let fallback = emergency_deterministic_fallback.then(|| CompactionRequest {
+            cached_prefix: None,
+            entries: compaction_req.entries.clone(),
+            model: compaction_req.model.clone(),
+            instructions: compaction_req.instructions.clone(),
+            ..compaction_req
+        });
         let result = match self
             .compactor
-            .compact(compaction_req.clone(), self.cancel.clone())
+            .compact(compaction_req, self.cancel.clone())
             .await
         {
             Ok(res) => res,
             Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
-            Err(err) if emergency_deterministic_fallback => {
+            Err(err) => {
+                let Some(request) = fallback else {
+                    return Err(err);
+                };
                 tracing::warn!(
                     error = %err,
                     "emergency model compaction failed; falling back to DeterministicCompactor"
                 );
                 DeterministicCompactor
-                    .compact(
-                        CompactionRequest {
-                            cached_prefix: None,
-                            ..compaction_req
-                        },
-                        self.cancel.clone(),
-                    )
+                    .compact(request, self.cancel.clone())
                     .await?
             }
-            Err(err) => return Err(err),
         };
 
         if self.cancel.is_cancelled() {
@@ -303,7 +308,7 @@ impl TurnRunner {
         }
         let entry = self
             .journal
-            .append_payload(EntryPayload::CompactionCheckpoint {
+            .append_checkpoint(EntryPayload::CompactionCheckpoint {
                 summary: result.summary,
                 covers_up_to: plan.covers_up_to,
                 original_entry_count: plan.original_entry_count,

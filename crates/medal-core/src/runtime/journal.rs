@@ -106,10 +106,23 @@ impl SessionJournal {
         }
     }
 
-    pub(super) async fn append_payload(
+    pub(super) async fn append_payload(&self, payload: EntryPayload) -> Result<EntryId, CoreError> {
+        self.append(payload, |entry| entry.id).await
+    }
+
+    /// Compaction events also need the committed checkpoint metadata.
+    pub(super) async fn append_checkpoint(
         &self,
         payload: EntryPayload,
     ) -> Result<SessionEntry, CoreError> {
+        self.append(payload, Clone::clone).await
+    }
+
+    async fn append<T>(
+        &self,
+        payload: EntryPayload,
+        receipt: impl FnOnce(&SessionEntry) -> T,
+    ) -> Result<T, CoreError> {
         let mut persistence = self.persistence.lock().await;
         let should_materialize = matches!(payload, EntryPayload::UserMessage { .. });
         let parent_id = self.state.read().await.head();
@@ -166,8 +179,9 @@ impl SessionJournal {
                 }
             }
         }
-        self.state.write().await.apply(entry.clone())?;
-        Ok(entry)
+        let result = receipt(&entry);
+        self.state.write().await.apply(entry)?;
+        Ok(result)
     }
 
     pub(super) async fn fork_to(&self, target_entry_id: EntryId) -> Result<EntryId, CoreError> {

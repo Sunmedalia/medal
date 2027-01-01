@@ -11,7 +11,7 @@ use crate::error::CoreError;
 use crate::state::SessionState;
 
 use super::MicroCompactionPlan;
-use super::projection::find_active_checkpoint_start;
+use super::projection::ActiveWindow;
 
 /// 粘性微压缩折叠单个工具输出的最小字节门槛（低于此值的小结果保持原样，避免丢失精炼 Diff 或短输出）。
 pub(crate) const MICRO_COMPACT_MIN_BYTES: usize = 2_048;
@@ -39,18 +39,12 @@ fn plan_micro_compaction_with_threshold(
     keep_recent_batches: usize,
     min_saved_bytes: usize,
 ) -> Result<Option<MicroCompactionPlan>, CoreError> {
-    let branch = state.active_branch()?;
-    if branch.is_empty() {
-        return Ok(None);
-    }
-
-    let (start_idx, _, _) = find_active_checkpoint_start(&branch);
-    let (prev_prune_end, _) = find_active_prune_watermark(&branch, start_idx);
+    let branch = ActiveWindow::new(state)?.entries;
+    let (prev_prune_end, _) = find_active_prune_watermark(&branch, 0);
 
     let Some(cutoff_idx) = branch
         .iter()
         .enumerate()
-        .skip(start_idx)
         .rev()
         .filter_map(|(idx, entry)| {
             matches!(entry.payload, EntryPayload::ToolResults { .. }).then_some(idx)
@@ -63,13 +57,9 @@ fn plan_micro_compaction_with_threshold(
         return Ok(None);
     }
 
-    let scan_from = prev_prune_end.map_or(start_idx, |prev| prev + 1);
+    let scan_from = prev_prune_end.map_or(0, |prev| prev + 1);
     let mut tool_call_hints: HashMap<ToolCallId, String> = HashMap::new();
-    for entry in branch
-        .iter()
-        .skip(start_idx)
-        .take(cutoff_idx + 1 - start_idx)
-    {
+    for entry in branch.iter().take(cutoff_idx + 1) {
         if let EntryPayload::AssistantMessage { content, .. } = &entry.payload {
             record_tool_call_hints(content, &mut tool_call_hints);
         }
