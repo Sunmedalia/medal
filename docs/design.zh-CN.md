@@ -26,7 +26,7 @@
   - **恶果**：丢失原始审计记录；无法重放历史；无法从某个中间节点“分叉（Fork）”探索另一种方案；每次滑动裁剪头部都会破坏 LLM 的 Prompt Cache 前缀。
 - **`medal` 的解法**：
   - **事实层（[`SessionState`](../crates/medal-core/src/state.rs)）**：采用只追加（Append-Only）的树形事件日志 DAG。每条 `SessionEntry` 携带 `id` 和 `parent_id`，**永不原地修改**。切换分支只需把 `head` 指针拨回任意历史节点（`fork_to`）。
-  - **视图层（[`ContextProjector`](../crates/medal-core/src/context.rs)）**：每次调用模型前，从当前活跃分支（`active_branch`）投影出 `ModelRequest`。触发压缩时，**不是删改旧节点**，而是追加一条 `CompactionCheckpoint { summary, covers_up_to }`。投影从最新检查点开始向后拼接——既保留全部历史可供回放和分叉，又保证 System Prompt + 工具定义 + 压缩前缀在多轮对话中**字节级稳定**，最大化命中 Anthropic / OpenAI 的 Prompt Cache。
+  - **视图层（[`ContextProjector`](../crates/medal-core/src/context/mod.rs)）** 之前的压缩历史保留在 DAG。每次投影按活跃分支最新检查点的 `covers_up_to` 定位保留范围，只收集该范围的条目引用。滑动压缩时，检查点写入之前仍可能有需要保留的消息。摘要中的任务列表取覆盖范围内最后一次更新。主请求和压缩缓存前缀共用消息构建逻辑。参见[长会话基准](long-session-performance.zh-CN.md)。
 
 ### 决策 2：协议驱动控制面（`Command` / `AgentEvent` 双向解耦）
 
