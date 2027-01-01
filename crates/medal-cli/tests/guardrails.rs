@@ -650,7 +650,7 @@ fn resume_applies_system_prompt_flags_for_this_invocation_only() -> TestResult {
         (vec!["--continue"], "original"),
     ] {
         let mut child = isolated_cli(ws.path())
-            .args(["--base-url", &url, "-m", "deepseek-flash"])
+            .args(["--base-url", &url, "-m", "deepseek-flash", "--no-skills"])
             .args(args)
             .args(["run", "test"])
             .spawn()?;
