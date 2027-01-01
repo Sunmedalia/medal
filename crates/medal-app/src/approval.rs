@@ -121,8 +121,17 @@ impl CommandReviewer {
             .ok_or_else(|| "missing child stderr pipe".to_owned())?;
         let mut reply = Vec::new();
         let write = async move {
-            stdin.write_all(&data).await?;
-            stdin.shutdown().await
+            if let Err(err) = stdin.write_all(&data).await
+                && err.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                return Err(err);
+            }
+            if let Err(err) = stdin.shutdown().await
+                && err.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                return Err(err);
+            }
+            Ok(())
         };
         let read = async {
             stdout.read_to_end(&mut reply).await?;
