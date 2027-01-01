@@ -2388,3 +2388,87 @@ async fn handoff_rejects_another_session_and_a_second_visit_to_the_same_head() {
     assert_eq!(prepared.state().revision(), current);
     assert!(handle.status().await.is_err());
 }
+
+#[tokio::test]
+async fn runtime_update_preserves_launch_locks_and_commits_prompt_with_model() {
+    let store = Arc::new(MemStore(Mutex::new(BTreeMap::new())));
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let provider = Arc::new(CapturePromptProvider {
+        captured: Arc::clone(&captured),
+        reply: "ok",
+    });
+    let mut cfg = RuntimeConfig::new("model-a", "original", ".");
+    cfg.read_only_locked = true;
+    cfg.sandbox_locked_on = true;
+    cfg.projection.system_prompt_suffix = Some("saved suffix".into());
+    let (handle, mut rx) = AgentRuntime::spawn_new(
+        cfg,
+        RuntimeDeps {
+            provider: provider.clone(),
+            store: store.clone(),
+            sandbox: Arc::new(StubSandbox),
+            registry: Arc::new(ToolRegistry::new()),
+            policy: PolicyEngine::safe_defaults().with_mode(PolicyMode::Plan),
+            hooks: Vec::new(),
+            compactor: Arc::new(DeterministicCompactor),
+            estimator: Arc::new(HeuristicTokenEstimator),
+        },
+    )
+    .await
+    .unwrap();
+    let id = handle.session_id();
+    let before = handle.branch_state().await.unwrap();
+    let count = store.load_entries(&id).await.unwrap().len();
+    for invalid in [
+        RuntimeReconfigSpec {
+            read_only_locked: Some(false),
+            ..model_b_spec()
+        },
+        RuntimeReconfigSpec {
+            policy: Some(PolicyEngine::safe_defaults().with_mode(PolicyMode::Standard)),
+            ..model_b_spec()
+        },
+        RuntimeReconfigSpec {
+            sandbox: Some((Arc::new(StubSandbox), false)),
+            ..model_b_spec()
+        },
+    ] {
+        assert!(
+            handle
+                .apply_runtime_update(invalid, ReconfigureEvents::Inline, Some("rejected".into()))
+                .await
+                .is_err()
+        );
+        assert_eq!(handle.branch_state().await.unwrap(), before);
+        assert_eq!(store.load_entries(&id).await.unwrap().len(), count);
+    }
+    for prompt in ["first", "second"] {
+        handle.prompt(prompt).await.unwrap();
+        while let Some(event) = rx.recv().await {
+            if matches!(event, AgentEvent::TurnCompleted { .. }) {
+                break;
+            }
+        }
+        if prompt == "first" {
+            let spec = RuntimeReconfigSpec {
+                provider: provider.clone(),
+                ..model_b_spec()
+            };
+            let events = handle
+                .apply_runtime_update(spec, ReconfigureEvents::Inline, Some("replacement".into()))
+                .await
+                .unwrap();
+            assert!(matches!(
+                events.as_slice(),
+                [AgentEvent::ModelChanged { .. }]
+            ));
+        }
+    }
+    let prompts = captured.lock().await;
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[0].0.contains("original"));
+    assert!(prompts[0].0.contains("saved suffix"));
+    assert_eq!(prompts[1].0, "replacement");
+    assert_eq!(handle.branch_state().await.unwrap().model, "model-b");
+    handle.shutdown().await.unwrap();
+}

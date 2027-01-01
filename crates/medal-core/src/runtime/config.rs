@@ -327,6 +327,52 @@ pub struct RuntimeReconfigSpec {
 }
 
 impl RuntimeReconfigSpec {
+    /// Project all live limits and model settings from a resolved runtime config.
+    /// Optional adapters stay installed unless the caller supplies replacements.
+    pub fn from_config(
+        cfg: &RuntimeConfig,
+        provider: Arc<dyn ModelProvider>,
+        compactor: Arc<dyn CompactionStrategy>,
+    ) -> Self {
+        let model_id = cfg
+            .projection
+            .model_override
+            .clone()
+            .unwrap_or_else(|| cfg.model.clone());
+        Self {
+            model_id,
+            provider_id: cfg.provider.clone(),
+            provider,
+            compactor,
+            budget: cfg.budget,
+            max_tokens: cfg.projection.max_tokens,
+            thinking: cfg.projection.thinking.clone(),
+            cache_ttl: cfg.projection.cache_ttl,
+            max_turn_steps: cfg.max_turn_steps,
+            max_turn_duration: None,
+            max_provider_retries: None,
+            max_token_continuations: None,
+            max_todo_closure_nudges: None,
+            doom_loop_warn_threshold: None,
+            doom_loop_break_threshold: None,
+            no_progress_warn_threshold: None,
+            no_progress_break_threshold: None,
+            max_consecutive_error_steps: None,
+            synthesize_on_max_steps: None,
+            restore_mode_on_fork: None,
+            restore_bypass_modes_on_fork: None,
+            read_only_locked: None,
+            lock_model_on_fork: None,
+            lock_thinking_on_fork: None,
+            record_audit_entries: true,
+            registry: None,
+            sandbox: None,
+            policy: None,
+            reviewer: None,
+        }
+        .with_runtime_config(cfg)
+    }
+
     /// 附带 Provider 标识的链式构建辅助方法。
     #[must_use]
     pub fn with_provider_id(mut self, provider_id: Option<String>) -> Self {
