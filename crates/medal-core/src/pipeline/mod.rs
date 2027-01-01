@@ -99,7 +99,6 @@ pub(crate) type MalformedInputMap = HashMap<ToolCallId, String>;
 
 impl ToolPipeline {
     /// 按 [`partition_tool_calls`] 划分的因果批次执行整组工具调用。
-    #[allow(clippy::too_many_lines)]
     pub(crate) async fn execute_batches(
         &self,
         turn_id: TurnId,
@@ -116,103 +115,128 @@ impl ToolPipeline {
                 ExecutionBatch::Serial(call) => vec![call],
                 ExecutionBatch::Parallel(calls) => calls,
             };
-            let results = join_all(calls.into_iter().map(|call| {
-                let token = batch_cancel.clone();
-                async move {
-                    if token.is_cancelled() {
-                        return CallExecution::Finished {
-                            outcome: interrupted_outcome(call.id),
-                            failure: Some(CoreError::Cancelled),
-                        };
-                    }
-                    let pre_err = malformed_inputs.get(&call.id).cloned();
-                    let exec = self
-                        .execute_call(turn_id, call, pre_err, token.clone())
-                        .await;
-                    let is_cancelled = match &exec {
-                        CallExecution::Finished { failure, .. }
-                        | CallExecution::PendingFinish { failure, .. } => {
-                            matches!(failure, Some(CoreError::Cancelled))
-                        }
+            let results = self
+                .run_batch(turn_id, calls, malformed_inputs, &batch_cancel)
+                .await;
+            let truncation = self.batch_truncation_config(&results);
+            self.finalize_batch(turn_id, results, &truncation, &mut outcomes, &mut failure)
+                .await;
+        }
+        (outcomes, failure)
+    }
+
+    async fn run_batch(
+        &self,
+        turn_id: TurnId,
+        calls: Vec<ToolCall>,
+        malformed_inputs: &MalformedInputMap,
+        batch_cancel: &CancellationToken,
+    ) -> Vec<CallExecution> {
+        join_all(calls.into_iter().map(|call| {
+            let token = batch_cancel.clone();
+            async move {
+                if token.is_cancelled() {
+                    return CallExecution::Finished {
+                        outcome: interrupted_outcome(call.id),
+                        failure: Some(CoreError::Cancelled),
                     };
-                    if is_cancelled {
-                        token.cancel();
-                    }
-                    exec
                 }
-            }))
-            .await;
+                let pre_err = malformed_inputs.get(&call.id).cloned();
+                let exec = self
+                    .execute_call(turn_id, call, pre_err, token.clone())
+                    .await;
+                let is_cancelled = match &exec {
+                    CallExecution::Finished { failure, .. }
+                    | CallExecution::PendingFinish { failure, .. } => {
+                        matches!(failure, Some(CoreError::Cancelled))
+                    }
+                };
+                if is_cancelled {
+                    token.cancel();
+                }
+                exec
+            }
+        }))
+        .await
+    }
 
-            // 先按单调用上限统计各调用的内联字节，仅当并行批次总字节超过 max_batch_inline_bytes 时
-            // 启用水位填充算法，保护小输出不被误伤同时严守任意并发度下的批次总预算上限。
-            let capped_sizes: Vec<usize> = results
-                .iter()
-                .filter_map(|exec| match exec {
-                    CallExecution::PendingFinish { output, .. } => {
-                        Some(inline_text_bytes(output).min(self.truncation.max_inline_bytes))
-                    }
-                    CallExecution::Finished { .. } => None,
-                })
-                .collect();
-            let total_inline: usize = capped_sizes.iter().copied().sum();
-            let effective_cap = if capped_sizes.len() > 1
-                && self.max_batch_inline_bytes > 0
-                && total_inline > self.max_batch_inline_bytes
-            {
-                let water_level = compute_water_level(&capped_sizes, self.max_batch_inline_bytes);
-                self.truncation.max_inline_bytes.min(water_level)
-            } else {
-                self.truncation.max_inline_bytes
-            };
-            let effective_truncation = TruncationConfig {
-                max_inline_bytes: effective_cap,
-                spill_dir: self.truncation.spill_dir.clone(),
-            };
+    fn batch_truncation_config(&self, results: &[CallExecution]) -> TruncationConfig {
+        // 先按单调用上限统计各调用的内联字节，仅当并行批次总字节超过 max_batch_inline_bytes 时
+        // 启用水位填充算法，保护小输出不被误伤同时严守任意并发度下的批次总预算上限。
+        let capped_sizes: Vec<usize> = results
+            .iter()
+            .filter_map(|exec| match exec {
+                CallExecution::PendingFinish { output, .. } => {
+                    Some(inline_text_bytes(output).min(self.truncation.max_inline_bytes))
+                }
+                CallExecution::Finished { .. } => None,
+            })
+            .collect();
+        let total_inline: usize = capped_sizes.iter().copied().sum();
+        let effective_cap = if capped_sizes.len() > 1
+            && self.max_batch_inline_bytes > 0
+            && total_inline > self.max_batch_inline_bytes
+        {
+            let water_level = compute_water_level(&capped_sizes, self.max_batch_inline_bytes);
+            self.truncation.max_inline_bytes.min(water_level)
+        } else {
+            self.truncation.max_inline_bytes
+        };
+        TruncationConfig {
+            max_inline_bytes: effective_cap,
+            spill_dir: self.truncation.spill_dir.clone(),
+        }
+    }
 
-            for exec in results {
-                match exec {
-                    CallExecution::Finished {
-                        outcome,
-                        failure: err,
-                    } => {
-                        if let Some(err) = err
-                            && matches!(failure, None | Some(CoreError::Cancelled))
-                        {
-                            // 兄弟任务的级联取消不能掩盖最初的执行错误。
-                            failure = Some(err);
-                        }
-                        outcomes.push(outcome);
-                    }
-                    CallExecution::PendingFinish {
-                        call_id,
-                        tool_name,
-                        output,
-                        approval_record,
-                        extra_approval_records,
-                        failure: err,
-                    } => {
-                        if let Some(err) = err
-                            && matches!(failure, None | Some(CoreError::Cancelled))
-                        {
-                            failure = Some(err);
-                        }
-                        let truncated =
-                            truncate_tool_output(output, &call_id, &effective_truncation).await;
-                        let outcome = self
-                            .finish_outcome(
-                                turn_id,
-                                &call_id,
-                                &tool_name,
-                                truncated,
-                                approval_record,
-                                extra_approval_records,
-                            )
-                            .await;
-                        outcomes.push(outcome);
-                    }
+    async fn finalize_batch(
+        &self,
+        turn_id: TurnId,
+        results: Vec<CallExecution>,
+        truncation: &TruncationConfig,
+        outcomes: &mut Vec<ToolCallOutcome>,
+        failure: &mut Option<CoreError>,
+    ) {
+        for exec in results {
+            match exec {
+                CallExecution::Finished {
+                    outcome,
+                    failure: err,
+                } => {
+                    record_first_non_cancel_failure(failure, err);
+                    outcomes.push(outcome);
+                }
+                CallExecution::PendingFinish {
+                    call_id,
+                    tool_name,
+                    output,
+                    approval_record,
+                    extra_approval_records,
+                    failure: err,
+                } => {
+                    record_first_non_cancel_failure(failure, err);
+                    let truncated = truncate_tool_output(output, &call_id, truncation).await;
+                    let outcome = self
+                        .finish_outcome(
+                            turn_id,
+                            &call_id,
+                            &tool_name,
+                            truncated,
+                            approval_record,
+                            extra_approval_records,
+                        )
+                        .await;
+                    outcomes.push(outcome);
                 }
             }
         }
-        (outcomes, failure)
+    }
+}
+
+fn record_first_non_cancel_failure(slot: &mut Option<CoreError>, err: Option<CoreError>) {
+    if let Some(err) = err
+        && matches!(slot, None | Some(CoreError::Cancelled))
+    {
+        // 兄弟任务的级联取消不能掩盖最初的执行错误。
+        *slot = Some(err);
     }
 }

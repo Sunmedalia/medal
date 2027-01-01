@@ -13,11 +13,11 @@ use tracing::Instrument;
 
 use crate::error::{CoreError, ToolError};
 use crate::ports::{
-    PostToolHookAction, ProgressSender, Tool, ToolContext, ToolHookAction, ToolHookContext,
-    ToolOutput, UserQuestionHandle,
+    PostToolHookAction, ProgressSender, SandboxRetryProposal, Tool, ToolContext, ToolHookAction,
+    ToolHookContext, ToolOutput, UserQuestionHandle,
 };
 
-use super::approval::ApprovalRecord;
+use super::approval::{ApprovalRecord, ApprovalSubject};
 use super::budget::{interrupted_outcome, summarize_tool_input};
 use super::{ToolCallOutcome, ToolPipeline};
 
@@ -36,8 +36,36 @@ pub(super) enum CallExecution {
     },
 }
 
+enum AuthorizedCall {
+    Ready {
+        tool: Arc<dyn Tool>,
+        spec: ToolSpec,
+        input: Value,
+        approval_record: Option<ApprovalRecord>,
+    },
+    ShortCircuit(CallExecution),
+}
+
+struct ApprovedCall {
+    turn_id: TurnId,
+    call_id: ToolCallId,
+    tool: Arc<dyn Tool>,
+    spec: ToolSpec,
+    input: Value,
+    approval_record: Option<ApprovalRecord>,
+}
+
+struct EscalationContext<'a> {
+    turn_id: TurnId,
+    call_id: &'a ToolCallId,
+    spec: &'a ToolSpec,
+    raw: &'a mut ToolOutput,
+    effective_input: &'a mut Value,
+    final_approval: &'a mut Option<ApprovalRecord>,
+    extra_approvals: &'a mut Vec<ApprovalRecord>,
+}
+
 impl ToolPipeline {
-    #[allow(clippy::too_many_lines)]
     pub(super) async fn execute_call(
         &self,
         turn_id: TurnId,
@@ -54,134 +82,184 @@ impl ToolPipeline {
         );
 
         async move {
-            if let Some(parse_err) = malformed_reason {
-                let err_out =
-                    ToolOutput::error(format!("invalid tool JSON arguments: {parse_err}"));
-                return self
-                    .emit_started_and_pending(
-                        turn_id,
-                        call.id,
-                        call.name,
-                        &call.input,
-                        err_out,
-                        None,
-                    )
-                    .await;
-            }
-
-            // 步骤 1：查找工具（未找到则以模型可自纠错错误返回）
-            let Some(tool) = self.registry.get(&call.name) else {
-                let err_out = ToolOutput::error(format!("unknown tool '{}'", call.name));
-                return self
-                    .emit_started_and_pending(
-                        turn_id,
-                        call.id,
-                        call.name,
-                        &call.input,
-                        err_out,
-                        None,
-                    )
-                    .await;
-            };
-            let spec = tool.spec();
-
-            // 步骤 2：PreToolUse 钩子（可改写参数或提前阻断，并响应取消信号）
-            let mut input = call.input;
+            let call_id = call.id.clone();
             match self
-                .run_pre_hooks(turn_id, &call.id, &spec, &mut input, &cancel)
+                .resolve_and_authorize_call(turn_id, call, malformed_reason, &cancel)
                 .await
             {
-                Ok(Some(blocked_out)) => {
-                    return self
-                        .emit_started_and_pending(
+                AuthorizedCall::ShortCircuit(exec) => exec,
+                AuthorizedCall::Ready {
+                    tool,
+                    spec,
+                    input,
+                    approval_record,
+                } => {
+                    self.execute_approved_call(
+                        ApprovedCall {
                             turn_id,
-                            call.id,
-                            spec.name,
-                            &input,
-                            blocked_out,
-                            None,
-                        )
-                        .await;
-                }
-                Ok(None) => {}
-                Err(CoreError::Cancelled) => {
-                    return CallExecution::Finished {
-                        outcome: interrupted_outcome(call.id),
-                        failure: Some(CoreError::Cancelled),
-                    };
-                }
-                Err(err) => {
-                    // 单个工具的前置钩子异常隔离为该 call_id 的错误结果，绝不取消健康兄弟工具或中止 Turn。
-                    self.emit_recoverable_tool_error(turn_id, &err).await;
-                    return self
-                        .emit_started_and_pending(
-                            turn_id,
-                            call.id,
-                            spec.name,
-                            &input,
-                            ToolOutput::error(
-                                "Tool hook failed. Verify side effects before retrying.",
-                            ),
-                            None,
-                        )
-                        .await;
-                }
-            }
-
-            // 步骤 3：PolicyEngine 策略评估与必要时的人工审批挂起
-            let (approval_record, policy_blocked) = match self
-                .evaluate_policy_and_approve(turn_id, &call.id, &spec, &input, &cancel)
-                .await
-            {
-                Ok(res) => res,
-                Err(err) => {
-                    return CallExecution::Finished {
-                        outcome: interrupted_outcome(call.id),
-                        failure: Some(err),
-                    };
-                }
-            };
-            if let Some(denied_out) = policy_blocked {
-                return self
-                    .emit_started_and_pending(
-                        turn_id,
-                        call.id,
-                        spec.name,
-                        &input,
-                        denied_out,
-                        approval_record,
+                            call_id,
+                            tool,
+                            spec,
+                            input,
+                            approval_record,
+                        },
+                        cancel,
                     )
-                    .await;
+                    .await
+                }
             }
-
-            // 步骤 4-6：发射 ToolStarted、受控执行与后置脱敏钩子（截断落盘与 ToolFinished 交由批次水位收口）
-            self.execute_approved_call(
-                turn_id,
-                call.id,
-                tool.as_ref(),
-                spec,
-                input,
-                approval_record,
-                cancel,
-            )
-            .await
         }
         .instrument(span)
         .await
     }
 
-    #[expect(clippy::too_many_arguments, reason = "internal step decomposition")]
-    #[allow(clippy::too_many_lines)]
-    async fn execute_approved_call(
+    async fn resolve_and_authorize_call(
         &self,
         turn_id: TurnId,
-        call_id: ToolCallId,
-        tool: &dyn Tool,
-        spec: ToolSpec,
-        input: Value,
-        approval_record: Option<ApprovalRecord>,
+        call: ToolCall,
+        malformed_reason: Option<String>,
+        cancel: &CancellationToken,
+    ) -> AuthorizedCall {
+        if let Some(parse_err) = malformed_reason {
+            let err_out = ToolOutput::error(format!("invalid tool JSON arguments: {parse_err}"));
+            return AuthorizedCall::ShortCircuit(
+                self.emit_started_and_pending(
+                    turn_id,
+                    call.id,
+                    call.name,
+                    &call.input,
+                    err_out,
+                    None,
+                )
+                .await,
+            );
+        }
+
+        // 步骤 1：查找工具（未找到则以模型可自纠错错误返回）
+        let Some(tool) = self.registry.get(&call.name) else {
+            let err_out = ToolOutput::error(format!("unknown tool '{}'", call.name));
+            return AuthorizedCall::ShortCircuit(
+                self.emit_started_and_pending(
+                    turn_id,
+                    call.id,
+                    call.name,
+                    &call.input,
+                    err_out,
+                    None,
+                )
+                .await,
+            );
+        };
+        let spec = tool.spec();
+
+        // 步骤 2：PreToolUse 钩子（可改写参数或提前阻断，并响应取消信号）
+        let mut input = call.input;
+        if let Some(early) = self
+            .apply_pre_hooks_or_short_circuit(turn_id, &call.id, &spec, &mut input, cancel)
+            .await
+        {
+            return AuthorizedCall::ShortCircuit(early);
+        }
+
+        // 步骤 3：PolicyEngine 策略评估与必要时的人工审批挂起
+        let subject = ApprovalSubject {
+            turn_id,
+            call_id: &call.id,
+            spec: &spec,
+            input: &input,
+        };
+        let (approval_record, policy_blocked) =
+            match self.evaluate_policy_and_approve(&subject, cancel).await {
+                Ok(res) => res,
+                Err(err) => {
+                    return AuthorizedCall::ShortCircuit(CallExecution::Finished {
+                        outcome: interrupted_outcome(call.id),
+                        failure: Some(err),
+                    });
+                }
+            };
+        if let Some(denied_out) = policy_blocked {
+            return AuthorizedCall::ShortCircuit(
+                self.emit_started_and_pending(
+                    turn_id,
+                    call.id,
+                    spec.name,
+                    &input,
+                    denied_out,
+                    approval_record,
+                )
+                .await,
+            );
+        }
+
+        AuthorizedCall::Ready {
+            tool,
+            spec,
+            input,
+            approval_record,
+        }
+    }
+
+    async fn apply_pre_hooks_or_short_circuit(
+        &self,
+        turn_id: TurnId,
+        call_id: &ToolCallId,
+        spec: &ToolSpec,
+        input: &mut Value,
+        cancel: &CancellationToken,
+    ) -> Option<CallExecution> {
+        match self
+            .run_pre_hooks(turn_id, call_id, spec, input, cancel)
+            .await
+        {
+            Ok(Some(blocked_out)) => Some(
+                self.emit_started_and_pending(
+                    turn_id,
+                    call_id.clone(),
+                    spec.name.clone(),
+                    input,
+                    blocked_out,
+                    None,
+                )
+                .await,
+            ),
+            Ok(None) => None,
+            Err(CoreError::Cancelled) => Some(CallExecution::Finished {
+                outcome: interrupted_outcome(call_id.clone()),
+                failure: Some(CoreError::Cancelled),
+            }),
+            Err(err) => {
+                // 单个工具的前置钩子异常隔离为该 call_id 的错误结果，绝不取消健康兄弟工具或中止 Turn。
+                self.emit_recoverable_tool_error(turn_id, &err).await;
+                Some(
+                    self.emit_started_and_pending(
+                        turn_id,
+                        call_id.clone(),
+                        spec.name.clone(),
+                        input,
+                        ToolOutput::error("Tool hook failed. Verify side effects before retrying."),
+                        None,
+                    )
+                    .await,
+                )
+            }
+        }
+    }
+
+    async fn execute_approved_call(
+        &self,
+        approved: ApprovedCall,
         cancel: CancellationToken,
     ) -> CallExecution {
+        let ApprovedCall {
+            turn_id,
+            call_id,
+            tool,
+            spec,
+            input,
+            approval_record,
+        } = approved;
+
         // 自此处起无论执行成功、取消、内部出错还是后置钩子失败，均补齐 ToolFinished 并保留 approval_record。
         let mut effective_input = input;
         let event_input = summarize_tool_input(&effective_input);
@@ -202,90 +280,28 @@ impl ToolPipeline {
                 .invoke_tool_with_progress(
                     turn_id,
                     &call_id,
-                    tool,
+                    tool.as_ref(),
                     effective_input.clone(),
                     cancel.clone(),
                 )
                 .await?;
 
-            // Codex 风格原地自动审批重试（最多 1 次，严格尊重只读/子代理/PreToolUse 钩子/策略红线）：
-            // 当命令在 OS 沙箱内失败且命中高置信度沙箱拦截时，先经 PreToolUse 钩子校验再向操作员
-            // 请求最小权限升级并在同意后原地重跑。
             if let Some(proposal) = raw.sandbox_retry.take()
                 && self.sandbox_enabled
                 && !self.read_only_locked
                 && !self.is_subagent
             {
-                let mut patched_input = proposal.patched_input;
-                match self
-                    .run_pre_hooks(turn_id, &call_id, &spec, &mut patched_input, &cancel)
-                    .await?
-                {
-                    Some(blocked_out) => {
-                        raw.content.push(ToolOutputBlock::text(format!(
-                            "\n--- sandbox_retry ---\nEscalated retry blocked by PreToolUse hook: {}",
-                            blocked_out.preview(200)
-                        )));
-                    }
-                    None => {
-                        if let Some(retry_approval) = self
-                            .approve_sandbox_retry(
-                                turn_id,
-                                &call_id,
-                                &spec,
-                                &patched_input,
-                                &proposal.reason,
-                                &cancel,
-                            )
-                            .await?
-                        {
-                            if let Some(rec) = retry_approval.record {
-                                if final_approval.is_none() {
-                                    final_approval = Some(rec);
-                                } else {
-                                    extra_approvals.push(rec);
-                                }
-                            }
-                            if retry_approval.approved {
-                                let first_delegated_usage = raw.delegated_usage;
-                                effective_input = patched_input;
-                                let progress_msg = if proposal.is_bypass_sandbox {
-                                    "Retrying command outside OS sandbox after operator approval…"
-                                } else {
-                                    "Retrying command with approved sandbox permission escalation…"
-                                };
-                                let _ = self
-                                    .event_tx
-                                    .send(AgentEvent::ToolProgress {
-                                        turn_id,
-                                        call_id: call_id.clone(),
-                                        message: progress_msg.to_owned(),
-                                    })
-                                    .await;
-                                raw = self
-                                    .invoke_tool_with_progress(
-                                        turn_id,
-                                        &call_id,
-                                        tool,
-                                        effective_input.clone(),
-                                        cancel.clone(),
-                                    )
-                                    .await?;
-                                raw.delegated_usage.accumulate(&first_delegated_usage);
-                                raw.sandbox_retry = None;
-                            } else {
-                                let decline_msg = match retry_approval.deny_reason {
-                                    Some(reason) if !reason.trim().is_empty() => format!(
-                                        "\n--- sandbox_retry ---\nOperator declined in-place sandbox escalation retry: {}",
-                                        reason.trim()
-                                    ),
-                                    _ => "\n--- sandbox_retry ---\nOperator declined in-place sandbox escalation retry.".to_owned(),
-                                };
-                                raw.content.push(ToolOutputBlock::text(decline_msg));
-                            }
-                        }
-                    }
-                }
+                let mut ctx = EscalationContext {
+                    turn_id,
+                    call_id: &call_id,
+                    spec: &spec,
+                    raw: &mut raw,
+                    effective_input: &mut effective_input,
+                    final_approval: &mut final_approval,
+                    extra_approvals: &mut extra_approvals,
+                };
+                self.run_sandbox_escalation_retry(tool.as_ref(), proposal, &mut ctx, &cancel)
+                    .await?;
             }
 
             self.run_post_hooks(turn_id, &call_id, &spec, &effective_input, raw, &cancel)
@@ -319,6 +335,98 @@ impl ToolPipeline {
             extra_approval_records: extra_approvals,
             failure,
         }
+    }
+
+    /// Codex 风格原地自动审批重试（最多 1 次，严格尊重只读/子代理/`PreToolUse` 钩子/策略红线）：
+    /// 当命令在 OS 沙箱内失败且命中高置信度沙箱拦截时，先经 `PreToolUse` 钩子校验再向操作员
+    /// 请求最小权限升级并在同意后原地重跑。
+    async fn run_sandbox_escalation_retry(
+        &self,
+        tool: &dyn Tool,
+        proposal: SandboxRetryProposal,
+        ctx: &mut EscalationContext<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<(), CoreError> {
+        let mut patched_input = proposal.patched_input;
+        if let Some(blocked_out) = self
+            .run_pre_hooks(
+                ctx.turn_id,
+                ctx.call_id,
+                ctx.spec,
+                &mut patched_input,
+                cancel,
+            )
+            .await?
+        {
+            ctx.raw.content.push(ToolOutputBlock::text(format!(
+                "\n--- sandbox_retry ---\nEscalated retry blocked by PreToolUse hook: {}",
+                blocked_out.preview(200)
+            )));
+            return Ok(());
+        }
+
+        let subject = ApprovalSubject {
+            turn_id: ctx.turn_id,
+            call_id: ctx.call_id,
+            spec: ctx.spec,
+            input: &patched_input,
+        };
+        let Some(retry_approval) = self
+            .approve_sandbox_retry(&subject, &proposal.reason, cancel)
+            .await?
+        else {
+            return Ok(());
+        };
+        if let Some(rec) = retry_approval.record {
+            if ctx.final_approval.is_none() {
+                *ctx.final_approval = Some(rec);
+            } else {
+                ctx.extra_approvals.push(rec);
+            }
+        }
+        if !retry_approval.approved {
+            let decline_msg = match retry_approval.deny_reason {
+                Some(reason) if !reason.trim().is_empty() => format!(
+                    "\n--- sandbox_retry ---\nOperator declined in-place sandbox escalation retry: {}",
+                    reason.trim()
+                ),
+                _ => {
+                    "\n--- sandbox_retry ---\nOperator declined in-place sandbox escalation retry."
+                        .to_owned()
+                }
+            };
+            ctx.raw.content.push(ToolOutputBlock::text(decline_msg));
+            return Ok(());
+        }
+
+        let first_delegated_usage = ctx.raw.delegated_usage;
+        *ctx.effective_input = patched_input;
+        let progress_msg = if proposal.is_bypass_sandbox {
+            "Retrying command outside OS sandbox after operator approval…"
+        } else {
+            "Retrying command with approved sandbox permission escalation…"
+        };
+        let _ = self
+            .event_tx
+            .send(AgentEvent::ToolProgress {
+                turn_id: ctx.turn_id,
+                call_id: ctx.call_id.clone(),
+                message: progress_msg.to_owned(),
+            })
+            .await;
+        let mut retried = self
+            .invoke_tool_with_progress(
+                ctx.turn_id,
+                ctx.call_id,
+                tool,
+                ctx.effective_input.clone(),
+                cancel.clone(),
+            )
+            .await?;
+        retried.delegated_usage.accumulate(&first_delegated_usage);
+        retried.sandbox_retry = None;
+        *ctx.raw = retried;
+        Ok(())
     }
 
     async fn emit_recoverable_tool_error(&self, turn_id: TurnId, err: &CoreError) {
