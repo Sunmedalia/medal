@@ -1,8 +1,9 @@
 use super::{
-    AgentEvent, ApprovalDecision, ApprovalKind, ApprovalRequest, ApprovalRouter, CancellationToken,
-    CapabilityKind, CoreError, ReviewAudit, ReviewOutcome, ReviewPolicy, ReviewTool,
-    SandboxSnapshot, ToolCallId, ToolPipeline, ToolSpec, TurnId, Value, watch,
+    AgentEvent, ApprovalDecision, ApprovalKind, ApprovalRequest, ApprovalRouter, ApprovalSubject,
+    CancellationToken, CapabilityKind, CoreError, ReviewAudit, ReviewOutcome, ReviewPolicy,
+    ReviewTool, SandboxSnapshot, ToolPipeline, ToolSpec, Value, watch,
 };
+
 fn stale_review(req: &ApprovalRequest<'_>, router: &ApprovalRouter) -> ReviewAudit {
     ReviewAudit {
         approval_id: req.approval_id,
@@ -52,13 +53,9 @@ fn classify(spec: &ToolSpec, input: &Value, policy: &str, retry: bool) -> Approv
 }
 
 impl ToolPipeline {
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn delegate(
         &self,
-        turn_id: TurnId,
-        call_id: &ToolCallId,
-        spec: &ToolSpec,
-        input: &Value,
+        subject: &ApprovalSubject<'_>,
         reason: &str,
         matched_policy: &str,
         retry: bool,
@@ -68,21 +65,21 @@ impl ToolPipeline {
         let Some(router) = &self.approvals.router else {
             return Ok(None);
         };
-        let kind = classify(spec, input, matched_policy, retry);
+        let kind = classify(subject.spec, subject.input, matched_policy, retry);
         let request = ApprovalRequest {
             version: 1,
             approval_id: medal_protocol::ApprovalId::new(),
             session_id: self.session_id,
-            turn_id,
-            call_id,
+            turn_id: subject.turn_id,
+            call_id: subject.call_id,
             kind,
             user_intent: &self.user_intent,
             recent_tools: &self.recent_tools,
             workspace_root: &self.workspace_root,
             tool: ReviewTool {
-                name: &spec.name,
-                input,
-                capability: spec.capability,
+                name: &subject.spec.name,
+                input: subject.input,
+                capability: subject.spec.capability,
             },
             policy: ReviewPolicy {
                 decision: "ask",
@@ -104,7 +101,7 @@ impl ToolPipeline {
         let permit = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(CoreError::Cancelled),
-            result = self.event_tx.reserve() => result.map_err(|_|CoreError::Cancelled)?,
+            result = self.event_tx.reserve() => result.map_err(|_| CoreError::Cancelled)?,
         };
         // The actor may have changed the mode while the provider or event queue was busy.
         if revision.has_changed().unwrap_or(true) {
@@ -112,9 +109,9 @@ impl ToolPipeline {
         }
         let review = Box::new(audit);
         permit.send(AgentEvent::ApprovalReviewed {
-            turn_id,
-            call_id: call_id.clone(),
-            tool_name: spec.name.clone(),
+            turn_id: subject.turn_id,
+            call_id: subject.call_id.clone(),
+            tool_name: subject.spec.name.clone(),
             review: review.clone(),
         });
         Ok(Some(review))
@@ -142,5 +139,80 @@ impl ToolPipeline {
         Some(ApprovalDecision::Deny {
             reason: Some(format!("reviewer {}: {}", review.reviewer, review.reason)),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn spec(name: &str, capability: CapabilityKind) -> ToolSpec {
+        ToolSpec {
+            name: name.to_owned(),
+            description: String::new(),
+            input_schema: json!({}),
+            capability,
+            concurrency: medal_protocol::ConcurrencySafety::MutatingSerial,
+        }
+    }
+
+    #[test]
+    fn classify_maps_sandbox_network_protected_and_tool_calls() {
+        let shell = spec("shell_exec", CapabilityKind::ProcessExec);
+        assert_eq!(
+            classify(&shell, &json!({"bypass_sandbox": true}), "default", false),
+            ApprovalKind::SandboxBypass
+        );
+        assert_eq!(
+            classify(
+                &shell,
+                &json!({"extra_writable_paths": ["/tmp"]}),
+                "default",
+                false
+            ),
+            ApprovalKind::SandboxOverride
+        );
+        assert_eq!(
+            classify(
+                &shell,
+                &json!({"command": "cat .env"}),
+                "protected-paths",
+                false
+            ),
+            ApprovalKind::ProtectedPath
+        );
+        assert_eq!(
+            classify(&shell, &json!({"allow_network": true}), "default", true),
+            ApprovalKind::NetworkAccess
+        );
+        assert_eq!(
+            classify(&shell, &json!({"command": "cargo test"}), "default", true),
+            ApprovalKind::SandboxRetry
+        );
+        assert_eq!(
+            classify(&shell, &json!({"allow_network": true}), "default", false),
+            ApprovalKind::NetworkAccess
+        );
+        assert_eq!(
+            classify(&shell, &json!({"command": "ls"}), "default", false),
+            ApprovalKind::ToolCall
+        );
+
+        let fetch = spec("web_fetch", CapabilityKind::Network);
+        assert_eq!(
+            classify(&fetch, &json!({}), "default", false),
+            ApprovalKind::NetworkAccess
+        );
+        let edit = spec("edit_file", CapabilityKind::FsWrite);
+        assert_eq!(
+            classify(&edit, &json!({}), "default", false),
+            ApprovalKind::ToolCall
+        );
+        let custom = spec("custom_tool", CapabilityKind::McpExternal);
+        assert_eq!(
+            classify(&custom, &json!({}), "default", false),
+            ApprovalKind::Restricted
+        );
     }
 }

@@ -84,6 +84,12 @@ pub(super) struct SessionActor {
     cached_status: Option<status::CachedStatus>,
 }
 
+enum ActorExit {
+    Stop,
+    Shutdown(tokio::sync::oneshot::Sender<()>),
+    Handoff(Reply<super::PreparedSession>, Box<super::PreparedSession>),
+}
+
 impl SessionActor {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
@@ -173,151 +179,13 @@ impl SessionActor {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
     pub(super) async fn run(mut self) {
         let mut cancellation = None;
-        let mut shutdown_reply = None;
-        let mut handoff_reply = None;
-        loop {
+        let exit = loop {
             tokio::select! {
                 maybe_msg = self.cmd_rx.recv() => {
-                    match maybe_msg {
-                        Some(ActorMessage::Handoff { revision, reply }) => {
-                            if reply.is_closed() {
-                                continue;
-                            }
-                            if self.active_task.is_some() {
-                                let _ = reply.send(Err(CoreError::Config {
-                                    message: "cannot reload a busy session".into(),
-                                }));
-                                continue;
-                            }
-                            match self.journal.handoff(revision).await {
-                                Ok(prepared) => {
-                                    self.shutdown_active_task().await;
-                                    handoff_reply = Some((reply, prepared));
-                                    break;
-                                }
-                                Err(err) => {
-                                    let _ = reply.send(Err(err));
-                                }
-                            }
-                        }
-                        Some(ActorMessage::Shutdown { reply }) => {
-                            self.shutdown_active_task().await;
-                            shutdown_reply = Some(reply);
-                            break;
-                        }
-                        Some(ActorMessage::Command(Command::Shutdown)) | None => {
-                            self.shutdown_active_task().await;
-                            break;
-                        }
-                        Some(ActorMessage::Cancel(requested)) => {
-                            if self.active_task.is_some() {
-                                cancellation.get_or_insert(requested);
-                            }
-                            self.cancel_active_task(requested).await;
-                        }
-                        Some(ActorMessage::Command(cmd)) => {
-                            self.handle_command(cmd).await;
-                        }
-                        Some(ActorMessage::Fork {target, reply}) => {
-                            let _ = reply.send(self.handle_fork(target).await);
-                        }
-                        Some(ActorMessage::Rename {title, reply}) => {
-                            let _ = reply.send(self.handle_rename_session(title).await);
-                        }
-                        Some(ActorMessage::AutoRename { title }) => {
-                            self.handle_auto_rename(title).await;
-                        }
-                        Some(ActorMessage::SetReviewer {router, reply}) => {
-                            if reply.is_closed() {
-                                continue;
-                            }
-                            let _ = reply.send(self.set_reviewer(router).await);
-                        }
-                        Some(ActorMessage::ClearApprovals {reply}) => {
-                            let _ = reply.send(Ok(self.policy.write().await.clear_session_approvals()));
-                        }
-                        Some(ActorMessage::Compact {instructions, reply}) => {
-                            if self.active_task.is_some() {
-                                let _ = reply.send(Err(CoreError::Config {message: "cannot compact session while a task is active".into()}));
-                            } else {
-                                self.start_manual_compact(instructions, Some(reply));
-                            }
-                        }
-                        Some(ActorMessage::ApplySetting { setting, reply }) => {
-                            if reply.is_closed() {
-                                continue;
-                            }
-                            let _ = reply.send(self.apply_setting(setting).await);
-                        }
-                        Some(ActorMessage::SwitchModel { spec, reply }) => {
-                            if reply.is_closed() {
-                                continue;
-                            }
-                            let res = self.handle_switch_model(*spec).await;
-                            let _ = reply.send(res);
-                        }
-                        Some(ActorMessage::Reconfigure { spec, delivery, system_prompt, reply }) => {
-                            // A queued candidate can be abandoned up to the start of the commit.
-                            if reply.is_closed() {
-                                continue;
-                            }
-                            let res = self.handle_reconfigure(*spec, delivery, system_prompt).await;
-                            let _ = reply.send(res);
-                        }
-                        Some(ActorMessage::UpdateSystemPrompt {
-                            system_prompt,
-                            reply,
-                        }) => {
-                            if reply.is_closed() {
-                                continue;
-                            }
-                            let res = self.handle_update_system_prompt(system_prompt).await;
-                            let _ = reply.send(res);
-                        }
-                        Some(ActorMessage::RewindPoints { reply }) => {
-                            let _ = reply.send(self.journal.with_state(SessionState::rewind_points).await.map_err(CoreError::State));
-                        }
-                        Some(ActorMessage::BranchState { reply }) => {
-                            let _ = reply.send(Ok(self.branch_state().await));
-                        }
-                        Some(ActorMessage::PolicyMode { reply }) => {
-                            let _ = reply.send(Ok(self.policy.read().await.mode()));
-                        }
-                        Some(ActorMessage::ToolPolicy { reply }) => {
-                            let _ = reply.send(Ok(self.tool_policy().await));
-                        }
-                        Some(ActorMessage::Status { reply }) => {
-                            let _ = reply.send(self.build_status().await);
-                        }
-                        Some(ActorMessage::Snapshot { reply }) => {
-                            let res = self.build_snapshot().await;
-                            let _ = reply.send(res);
-                        }
-                        Some(ActorMessage::ToolHistory { reply, reservation }) => {
-                            self.workspace_history(reply, reservation).await;
-                        }
-                        Some(ActorMessage::ActiveBranch { require_idle, reply }) => {
-                            if require_idle && self.active_task.is_some() {
-                                let _ = reply.send(Err(CoreError::Config {
-                                    message: "cannot read active branch while a task is active"
-                                        .into(),
-                                }));
-                                continue;
-                            }
-                            let res = self
-                                .journal
-                                .with_state(|state| {
-                                    state
-                                        .active_branch()
-                                        .map(|branch| branch.into_iter().cloned().collect())
-                                        .map_err(CoreError::State)
-                                })
-                                .await;
-                            let _ = reply.send(res);
-                        }
+                    if let Some(exit) = self.dispatch_message(maybe_msg, &mut cancellation).await {
+                        break exit;
                     }
                 }
                 completed = Self::wait_active_task(self.active_task.as_mut()), if self.active_task.is_some() => {
@@ -336,14 +204,198 @@ impl SessionActor {
                     }
                 }
             }
-        }
+        };
         // 在回复 shutdown / handoff 确认前先彻底释放 Actor 与 SessionJournal，保证通道和资源已关闭。
         drop(self);
-        if let Some((reply, prepared)) = handoff_reply {
-            let _ = reply.send(Ok(prepared));
+        match exit {
+            ActorExit::Stop => {}
+            ActorExit::Handoff(reply, prepared) => {
+                let _ = reply.send(Ok(*prepared));
+            }
+            ActorExit::Shutdown(reply) => {
+                let _ = reply.send(());
+            }
         }
-        if let Some(reply) = shutdown_reply {
-            let _ = reply.send(());
+    }
+
+    async fn dispatch_message(
+        &mut self,
+        maybe_msg: Option<ActorMessage>,
+        cancellation: &mut Option<std::time::Instant>,
+    ) -> Option<ActorExit> {
+        let Some(msg) = maybe_msg else {
+            self.shutdown_active_task().await;
+            return Some(ActorExit::Stop);
+        };
+        match msg {
+            ActorMessage::Handoff { revision, reply } => {
+                if reply.is_closed() {
+                    return None;
+                }
+                if self.active_task.is_some() {
+                    let _ = reply.send(Err(CoreError::Config {
+                        message: "cannot reload a busy session".into(),
+                    }));
+                    return None;
+                }
+                match self.journal.handoff(revision).await {
+                    Ok(prepared) => {
+                        self.shutdown_active_task().await;
+                        return Some(ActorExit::Handoff(reply, Box::new(prepared)));
+                    }
+                    Err(err) => {
+                        let _ = reply.send(Err(err));
+                    }
+                }
+            }
+            ActorMessage::Shutdown { reply } => {
+                self.shutdown_active_task().await;
+                return Some(ActorExit::Shutdown(reply));
+            }
+            ActorMessage::Command(Command::Shutdown) => {
+                self.shutdown_active_task().await;
+                return Some(ActorExit::Stop);
+            }
+            ActorMessage::Cancel(requested) => {
+                if self.active_task.is_some() {
+                    cancellation.get_or_insert(requested);
+                }
+                self.cancel_active_task(requested).await;
+            }
+            ActorMessage::Command(cmd) => self.handle_command(cmd).await,
+            other => self.dispatch_control(other).await,
+        }
+        None
+    }
+
+    async fn dispatch_control(&mut self, msg: ActorMessage) {
+        match msg {
+            ActorMessage::Fork { target, reply } => {
+                let _ = reply.send(self.handle_fork(target).await);
+            }
+            ActorMessage::Rename { title, reply } => {
+                let _ = reply.send(self.handle_rename_session(title).await);
+            }
+            ActorMessage::AutoRename { title } => self.handle_auto_rename(title).await,
+            ActorMessage::SetReviewer { router, reply } => {
+                if !reply.is_closed() {
+                    let _ = reply.send(self.set_reviewer(router).await);
+                }
+            }
+            ActorMessage::ClearApprovals { reply } => {
+                let _ = reply.send(Ok(self.policy.write().await.clear_session_approvals()));
+            }
+            ActorMessage::Compact {
+                instructions,
+                reply,
+            } => {
+                if self.active_task.is_some() {
+                    let _ = reply.send(Err(CoreError::Config {
+                        message: "cannot compact session while a task is active".into(),
+                    }));
+                } else {
+                    self.start_manual_compact(instructions, Some(reply));
+                }
+            }
+            ActorMessage::ApplySetting { setting, reply } => {
+                if !reply.is_closed() {
+                    let _ = reply.send(self.apply_setting(setting).await);
+                }
+            }
+            ActorMessage::SwitchModel { spec, reply } => {
+                if !reply.is_closed() {
+                    let _ = reply.send(self.handle_switch_model(*spec).await);
+                }
+            }
+            ActorMessage::Reconfigure {
+                spec,
+                delivery,
+                system_prompt,
+                reply,
+            } => {
+                // A queued candidate can be abandoned up to the start of the commit.
+                if !reply.is_closed() {
+                    let _ = reply.send(
+                        self.handle_reconfigure(*spec, delivery, system_prompt)
+                            .await,
+                    );
+                }
+            }
+            ActorMessage::UpdateSystemPrompt {
+                system_prompt,
+                reply,
+            } => {
+                if !reply.is_closed() {
+                    let _ = reply.send(self.handle_update_system_prompt(system_prompt).await);
+                }
+            }
+            query => self.dispatch_query(query).await,
+        }
+    }
+
+    async fn dispatch_query(&mut self, msg: ActorMessage) {
+        match msg {
+            ActorMessage::RewindPoints { reply } => {
+                let _ = reply.send(
+                    self.journal
+                        .with_state(SessionState::rewind_points)
+                        .await
+                        .map_err(CoreError::State),
+                );
+            }
+            ActorMessage::BranchState { reply } => {
+                let _ = reply.send(Ok(self.branch_state().await));
+            }
+            ActorMessage::PolicyMode { reply } => {
+                let _ = reply.send(Ok(self.policy.read().await.mode()));
+            }
+            ActorMessage::ToolPolicy { reply } => {
+                let _ = reply.send(Ok(self.tool_policy().await));
+            }
+            ActorMessage::Status { reply } => {
+                let _ = reply.send(self.build_status().await);
+            }
+            ActorMessage::Snapshot { reply } => {
+                let _ = reply.send(self.build_snapshot().await);
+            }
+            ActorMessage::ToolHistory { reply, reservation } => {
+                self.workspace_history(reply, reservation).await;
+            }
+            ActorMessage::ActiveBranch {
+                require_idle,
+                reply,
+            } => {
+                if require_idle && self.active_task.is_some() {
+                    let _ = reply.send(Err(CoreError::Config {
+                        message: "cannot read active branch while a task is active".into(),
+                    }));
+                    return;
+                }
+                let res = self
+                    .journal
+                    .with_state(|state| {
+                        state
+                            .active_branch()
+                            .map(|branch| branch.into_iter().cloned().collect())
+                            .map_err(CoreError::State)
+                    })
+                    .await;
+                let _ = reply.send(res);
+            }
+            ActorMessage::Handoff { .. }
+            | ActorMessage::Shutdown { .. }
+            | ActorMessage::Cancel(_)
+            | ActorMessage::Command(_)
+            | ActorMessage::Fork { .. }
+            | ActorMessage::Rename { .. }
+            | ActorMessage::AutoRename { .. }
+            | ActorMessage::SetReviewer { .. }
+            | ActorMessage::ClearApprovals { .. }
+            | ActorMessage::Compact { .. }
+            | ActorMessage::ApplySetting { .. }
+            | ActorMessage::SwitchModel { .. }
+            | ActorMessage::Reconfigure { .. }
+            | ActorMessage::UpdateSystemPrompt { .. } => {}
         }
     }
 

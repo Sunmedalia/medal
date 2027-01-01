@@ -87,6 +87,14 @@ pub struct ApprovalRecord {
     pub decision: ApprovalDecision,
 }
 
+/// 待审批工具调用的不可变上下文，避免多层内部函数重复传递四元组。
+pub(super) struct ApprovalSubject<'a> {
+    pub(super) turn_id: TurnId,
+    pub(super) call_id: &'a ToolCallId,
+    pub(super) spec: &'a ToolSpec,
+    pub(super) input: &'a Value,
+}
+
 /// 原地沙箱权限升级重试的审批结论。
 pub(super) struct SandboxRetryApproval {
     pub(super) record: Option<ApprovalRecord>,
@@ -94,9 +102,63 @@ pub(super) struct SandboxRetryApproval {
     pub(super) deny_reason: Option<String>,
 }
 
+impl SandboxRetryApproval {
+    fn from_decision(
+        subject: &ApprovalSubject<'_>,
+        review: Option<Box<ReviewAudit>>,
+        decision: ApprovalDecision,
+        allow_session_downgrade: bool,
+    ) -> Option<Self> {
+        match decision {
+            ApprovalDecision::ApproveOnce => Some(Self::approved_record(subject, review)),
+            ApprovalDecision::ApproveForSession
+            | ApprovalDecision::ApprovePatternForSession { .. }
+                if allow_session_downgrade =>
+            {
+                // 原地沙箱升级重试严禁沉淀为会话级放行，任何会话级授权均收敛为 ApproveOnce。
+                Some(Self::approved_record(subject, review))
+            }
+            ApprovalDecision::ApproveForSession
+            | ApprovalDecision::ApprovePatternForSession { .. } => None,
+            ApprovalDecision::Deny { reason } => Some(Self {
+                record: Some(ApprovalRecord {
+                    review,
+                    turn_id: subject.turn_id,
+                    call_id: subject.call_id.clone(),
+                    tool_name: subject.spec.name.clone(),
+                    decision: ApprovalDecision::Deny {
+                        reason: reason.clone(),
+                    },
+                }),
+                approved: false,
+                deny_reason: reason,
+            }),
+        }
+    }
+
+    fn approved_record(subject: &ApprovalSubject<'_>, review: Option<Box<ReviewAudit>>) -> Self {
+        Self {
+            record: Some(ApprovalRecord {
+                review,
+                turn_id: subject.turn_id,
+                call_id: subject.call_id.clone(),
+                tool_name: subject.spec.name.clone(),
+                decision: ApprovalDecision::ApproveOnce,
+            }),
+            approved: true,
+            deny_reason: None,
+        }
+    }
+}
+
 impl ToolPipeline {
-    async fn evaluate_policy_snapshot(&self, spec: &ToolSpec, input: &Value) -> PolicyEvaluation {
+    async fn evaluate_policy_with_mode(
+        &self,
+        spec: &ToolSpec,
+        input: &Value,
+    ) -> (PolicyMode, PolicyEvaluation) {
         let guard = self.policy.read().await;
+        let mode = guard.mode();
         let pctx = PolicyContext {
             session_id: self.session_id,
             workspace_root: &self.workspace_root,
@@ -105,15 +167,44 @@ impl ToolPipeline {
             is_subagent: self.is_subagent,
             sandbox_enabled: self.sandbox_enabled,
         };
-        guard.evaluate(&pctx)
+        (mode, guard.evaluate(&pctx))
+    }
+
+    async fn evaluate_policy_snapshot(&self, spec: &ToolSpec, input: &Value) -> PolicyEvaluation {
+        self.evaluate_policy_with_mode(spec, input).await.1
+    }
+
+    async fn request_human_approval(
+        &self,
+        subject: &ApprovalSubject<'_>,
+        reason: String,
+        options: ApprovalOptions,
+    ) -> Result<oneshot::Receiver<ApprovalDecision>, CoreError> {
+        // 严格先注册 oneshot 再发事件，彻底消除快速自动审批场景下的竞态丢消息。
+        let rx = self.approvals.register(subject.call_id.clone()).await;
+        if self
+            .event_tx
+            .send(AgentEvent::ApprovalRequested {
+                turn_id: subject.turn_id,
+                call_id: subject.call_id.clone(),
+                tool_name: subject.spec.name.clone(),
+                input: subject.input.clone(),
+                capability: subject.spec.capability,
+                reason,
+                options,
+            })
+            .await
+            .is_err()
+        {
+            self.approvals.remove(subject.call_id).await;
+            return Err(CoreError::Cancelled);
+        }
+        Ok(rx)
     }
 
     pub(super) async fn evaluate_policy_and_approve(
         &self,
-        turn_id: TurnId,
-        call_id: &ToolCallId,
-        spec: &ToolSpec,
-        input: &Value,
+        subject: &ApprovalSubject<'_>,
         cancel: &CancellationToken,
     ) -> Result<(Option<ApprovalRecord>, Option<ToolOutput>), CoreError> {
         // 设计意图：先订阅策略版本号再短暂持有读锁评估，等待人工确认前彻底释放锁；
@@ -122,14 +213,16 @@ impl ToolPipeline {
         let mut rev_rx = self.policy_revision.subscribe();
         let _ = rev_rx.borrow_and_update();
 
-        let eval = self.evaluate_policy_snapshot(spec, input).await;
+        let eval = self
+            .evaluate_policy_snapshot(subject.spec, subject.input)
+            .await;
 
         match eval.decision {
             PolicyDecision::Allow => {
                 if eval.bypassed {
                     tracing::info!(
                         policy = %eval.matched_policy,
-                        tool = %spec.name,
+                        tool = %subject.spec.name,
                         "tool call allowed via policy bypass mode"
                     );
                 }
@@ -143,93 +236,51 @@ impl ToolPipeline {
                 ))),
             )),
             PolicyDecision::Ask { reason } => {
-                self.wait_for_approval(
-                    turn_id,
-                    call_id,
-                    spec,
-                    input,
-                    reason,
-                    eval.matched_policy,
-                    &mut rev_rx,
-                    cancel,
-                )
-                .await
+                self.wait_for_approval(subject, reason, eval.matched_policy, &mut rev_rx, cancel)
+                    .await
             }
         }
     }
 
-    #[expect(clippy::too_many_arguments, reason = "internal approval helper")]
     pub(super) async fn wait_for_approval(
         &self,
-        turn_id: TurnId,
-        call_id: &ToolCallId,
-        spec: &ToolSpec,
-        input: &Value,
+        subject: &ApprovalSubject<'_>,
         mut reason: String,
         mut matched_policy: String,
         rev_rx: &mut watch::Receiver<u64>,
         cancel: &CancellationToken,
     ) -> Result<(Option<ApprovalRecord>, Option<ToolOutput>), CoreError> {
-        // 注册并发送审批请求前再复核一次策略版本号，消除兄弟并行任务刚授予会话放行时的多余弹窗
+        // 注册并发送审批请求前再复核一次策略版本号，消除兄弟并行任务刚授予会话放行时的多余弹窗。
         if let Some(early) = self
-            .recheck_policy_revision(spec, input, &mut reason, &mut matched_policy, rev_rx)
+            .recheck_policy_revision(subject, &mut reason, &mut matched_policy, rev_rx)
             .await
         {
             return Ok(early);
         }
 
         let review = if self.approvals.router.is_some() {
-            self.delegate(
-                turn_id,
-                call_id,
-                spec,
-                input,
-                &reason,
-                &matched_policy,
-                false,
-                rev_rx,
-                cancel,
-            )
-            .await?
+            self.delegate(subject, &reason, &matched_policy, false, rev_rx, cancel)
+                .await?
         } else {
             None
         };
         if let Some(decision) = review.as_deref().and_then(|a| self.delegated_decision(a)) {
-            let (mut record, output) = self
-                .apply_approval_decision(turn_id, call_id, spec, decision)
-                .await;
-            if let Some(r) = &mut record {
-                r.review = review;
-            }
-            return Ok((record, output));
+            return Ok(self.finalize_approval(subject, decision, review).await);
         }
 
-        // 严格先注册 oneshot 再发事件，彻底消除快速自动审批场景下的竞态丢消息
-        let mut rx = self.approvals.register(call_id.clone()).await;
-        let options =
-            crate::policy::compute_approval_options(&spec.name, input, self.read_only_locked);
-        if self
-            .event_tx
-            .send(AgentEvent::ApprovalRequested {
-                turn_id,
-                call_id: call_id.clone(),
-                tool_name: spec.name.clone(),
-                input: input.clone(),
-                capability: spec.capability,
-                reason,
-                options,
-            })
-            .await
-            .is_err()
-        {
-            self.approvals.remove(call_id).await;
-            return Err(CoreError::Cancelled);
-        }
+        let options = crate::policy::compute_approval_options(
+            &subject.spec.name,
+            subject.input,
+            self.read_only_locked,
+        );
+        let mut rx = self
+            .request_human_approval(subject, reason, options)
+            .await?;
 
         let decision = loop {
             tokio::select! {
                 () = cancel.cancelled() => {
-                    self.approvals.remove(call_id).await;
+                    self.approvals.remove(subject.call_id).await;
                     return Err(CoreError::Cancelled);
                 }
                 res = &mut rx => match res {
@@ -240,14 +291,16 @@ impl ToolPipeline {
                     if changed.is_err() {
                         continue;
                     }
-                    let re_eval = self.evaluate_policy_snapshot(spec, input).await;
+                    let re_eval = self
+                        .evaluate_policy_snapshot(subject.spec, subject.input)
+                        .await;
                     match re_eval.decision {
                         PolicyDecision::Allow => {
-                            self.approvals.remove(call_id).await;
+                            self.approvals.remove(subject.call_id).await;
                             return Ok((None, None));
                         }
                         PolicyDecision::Deny { reason } => {
-                            self.approvals.remove(call_id).await;
+                            self.approvals.remove(subject.call_id).await;
                             return Ok((
                                 None,
                                 Some(ToolOutput::error(format!(
@@ -262,34 +315,42 @@ impl ToolPipeline {
             }
         };
 
-        let (mut record, output) = self
-            .apply_approval_decision(turn_id, call_id, spec, decision)
-            .await;
+        Ok(self.finalize_approval(subject, decision, review).await)
+    }
+
+    async fn finalize_approval(
+        &self,
+        subject: &ApprovalSubject<'_>,
+        decision: ApprovalDecision,
+        review: Option<Box<ReviewAudit>>,
+    ) -> (Option<ApprovalRecord>, Option<ToolOutput>) {
+        let (mut record, output) = self.apply_approval_decision(subject, decision).await;
         if let Some(r) = &mut record {
             r.review = review;
         }
-        Ok((record, output))
+        (record, output)
     }
 
     async fn apply_approval_decision(
         &self,
-        turn_id: TurnId,
-        call_id: &ToolCallId,
-        spec: &ToolSpec,
+        subject: &ApprovalSubject<'_>,
         decision: ApprovalDecision,
     ) -> (Option<ApprovalRecord>, Option<ToolOutput>) {
         let mut record = ApprovalRecord {
             review: None,
-            turn_id,
-            call_id: call_id.clone(),
-            tool_name: spec.name.clone(),
+            turn_id: subject.turn_id,
+            call_id: subject.call_id.clone(),
+            tool_name: subject.spec.name.clone(),
             decision: decision.clone(),
         };
 
         match decision {
             ApprovalDecision::ApproveOnce => (Some(record), None),
             ApprovalDecision::ApproveForSession => {
-                self.policy.write().await.approve_for_session(&spec.name);
+                self.policy
+                    .write()
+                    .await
+                    .approve_for_session(&subject.spec.name);
                 self.policy_revision
                     .send_modify(|rev| *rev = rev.wrapping_add(1));
                 (Some(record), None)
@@ -299,13 +360,13 @@ impl ToolPipeline {
                     .policy
                     .write()
                     .await
-                    .approve_pattern_for_session(&spec.name, &pattern);
+                    .approve_pattern_for_session(&subject.spec.name, &pattern);
                 if accepted {
                     self.policy_revision
                         .send_modify(|rev| *rev = rev.wrapping_add(1));
                 } else {
                     tracing::warn!(
-                        tool = %spec.name,
+                        tool = %subject.spec.name,
                         pattern = %pattern,
                         "rejected unsafe session approval pattern; recording as ApproveOnce"
                     );
@@ -330,37 +391,21 @@ impl ToolPipeline {
     /// - 仅 `PolicyMode::Yolo` 可跳过弹窗；
     /// - 其余所有模式（含 `BypassApprovals`）均强制单次人工确认，禁止 `policy_revision` 静默放行，
     ///   禁止覆盖 `[SANDBOX RETRY]` 原因前缀，且禁用 `allow_auto_edit` 与任何会话级放行选项。
-    #[allow(clippy::too_many_lines)]
     pub(super) async fn approve_sandbox_retry(
         &self,
-        turn_id: TurnId,
-        call_id: &ToolCallId,
-        spec: &ToolSpec,
-        patched_input: &Value,
+        subject: &ApprovalSubject<'_>,
         proposal_reason: &str,
         cancel: &CancellationToken,
     ) -> Result<Option<SandboxRetryApproval>, CoreError> {
         let mut rev_rx = self.policy_revision.subscribe();
         let _ = rev_rx.borrow_and_update();
 
-        let (mode, eval) = {
-            let guard = self.policy.read().await;
-            let mode = guard.mode();
-            let pctx = PolicyContext {
-                session_id: self.session_id,
-                workspace_root: &self.workspace_root,
-                spec,
-                input: patched_input,
-                is_subagent: self.is_subagent,
-                sandbox_enabled: self.sandbox_enabled,
-            };
-            (mode, guard.evaluate(&pctx))
-        };
-
+        let (mode, eval) = self
+            .evaluate_policy_with_mode(subject.spec, subject.input)
+            .await;
         if matches!(eval.decision, PolicyDecision::Deny { .. }) {
             return Ok(None);
         }
-
         if mode == PolicyMode::Yolo && eval.decision == PolicyDecision::Allow {
             return Ok(Some(SandboxRetryApproval {
                 record: None,
@@ -372,10 +417,7 @@ impl ToolPipeline {
         let reason = format!("[SANDBOX RETRY] {proposal_reason}");
         let review = self
             .delegate(
-                turn_id,
-                call_id,
-                spec,
-                patched_input,
+                subject,
                 &reason,
                 &eval.matched_policy,
                 true,
@@ -384,144 +426,84 @@ impl ToolPipeline {
             )
             .await?;
         if let Some(decision) = review.as_deref().and_then(|a| self.delegated_decision(a)) {
-            return match decision {
-                ApprovalDecision::ApproveOnce => Ok(Some(SandboxRetryApproval {
-                    record: Some(ApprovalRecord {
-                        turn_id,
-                        call_id: call_id.clone(),
-                        tool_name: spec.name.clone(),
-                        review,
-                        decision: ApprovalDecision::ApproveOnce,
-                    }),
-                    approved: true,
-                    deny_reason: None,
-                })),
-                ApprovalDecision::Deny { reason } => Ok(Some(SandboxRetryApproval {
-                    record: Some(ApprovalRecord {
-                        turn_id,
-                        call_id: call_id.clone(),
-                        tool_name: spec.name.clone(),
-                        review,
-                        decision: ApprovalDecision::Deny {
-                            reason: reason.clone(),
-                        },
-                    }),
-                    approved: false,
-                    deny_reason: reason,
-                })),
-                ApprovalDecision::ApproveForSession
-                | ApprovalDecision::ApprovePatternForSession { .. } => Ok(None),
-            };
+            return Ok(SandboxRetryApproval::from_decision(
+                subject, review, decision, false,
+            ));
         }
-        let mut rx = self.approvals.register(call_id.clone()).await;
+
         let options = ApprovalOptions {
             session_decision: None,
             session_scope: None,
             allow_auto_edit: false,
         };
-        if self
-            .event_tx
-            .send(AgentEvent::ApprovalRequested {
-                turn_id,
-                call_id: call_id.clone(),
-                tool_name: spec.name.clone(),
-                input: patched_input.clone(),
-                capability: spec.capability,
-                reason,
-                options,
-            })
-            .await
-            .is_err()
+        let mut rx = self
+            .request_human_approval(subject, reason, options)
+            .await?;
+        let decision = match self
+            .await_sandbox_retry_decision(subject, &mut rx, &mut rev_rx, cancel)
+            .await?
         {
-            self.approvals.remove(call_id).await;
-            return Err(CoreError::Cancelled);
-        }
+            RetryWait::Decision(decision) => decision,
+            RetryWait::PolicyResolved(outcome) => return Ok(outcome),
+        };
+        Ok(SandboxRetryApproval::from_decision(
+            subject, review, decision, true,
+        ))
+    }
 
-        let decision = loop {
+    async fn await_sandbox_retry_decision(
+        &self,
+        subject: &ApprovalSubject<'_>,
+        rx: &mut oneshot::Receiver<ApprovalDecision>,
+        rev_rx: &mut watch::Receiver<u64>,
+        cancel: &CancellationToken,
+    ) -> Result<RetryWait, CoreError> {
+        loop {
             tokio::select! {
                 () = cancel.cancelled() => {
-                    self.approvals.remove(call_id).await;
+                    self.approvals.remove(subject.call_id).await;
                     return Err(CoreError::Cancelled);
                 }
-                res = &mut rx => match res {
-                    Ok(dec) => break dec,
+                res = &mut *rx => match res {
+                    Ok(dec) => return Ok(RetryWait::Decision(dec)),
                     Err(_) => return Err(CoreError::Cancelled),
                 },
                 changed = rev_rx.changed() => {
                     if changed.is_err() {
                         continue;
                     }
-                    let (cur_mode, re_eval) = {
-                        let guard = self.policy.read().await;
-                        let m = guard.mode();
-                        let pctx = PolicyContext {
-                            session_id: self.session_id,
-                            workspace_root: &self.workspace_root,
-                            spec,
-                            input: patched_input,
-                            is_subagent: self.is_subagent,
-                            sandbox_enabled: self.sandbox_enabled,
-                        };
-                        (m, guard.evaluate(&pctx))
-                    };
+                    let (cur_mode, re_eval) = self
+                        .evaluate_policy_with_mode(subject.spec, subject.input)
+                        .await;
                     if matches!(re_eval.decision, PolicyDecision::Deny { .. }) {
-                        self.approvals.remove(call_id).await;
-                        return Ok(None);
+                        self.approvals.remove(subject.call_id).await;
+                        return Ok(RetryWait::PolicyResolved(None));
                     }
                     if cur_mode == PolicyMode::Yolo && re_eval.decision == PolicyDecision::Allow {
-                        self.approvals.remove(call_id).await;
-                        return Ok(Some(SandboxRetryApproval {
+                        self.approvals.remove(subject.call_id).await;
+                        return Ok(RetryWait::PolicyResolved(Some(SandboxRetryApproval {
                             record: None,
                             approved: true,
                             deny_reason: None,
-                        }));
+                        })));
                     }
                 }
             }
-        };
-
-        // 原地沙箱升级重试严禁沉淀为会话级放行，任何 ApproveForSession/Pattern 均收敛为 ApproveOnce
-        match decision {
-            ApprovalDecision::ApproveOnce
-            | ApprovalDecision::ApproveForSession
-            | ApprovalDecision::ApprovePatternForSession { .. } => Ok(Some(SandboxRetryApproval {
-                record: Some(ApprovalRecord {
-                    review,
-                    turn_id,
-                    call_id: call_id.clone(),
-                    tool_name: spec.name.clone(),
-                    decision: ApprovalDecision::ApproveOnce,
-                }),
-                approved: true,
-                deny_reason: None,
-            })),
-            ApprovalDecision::Deny { reason } => Ok(Some(SandboxRetryApproval {
-                record: Some(ApprovalRecord {
-                    review,
-                    turn_id,
-                    call_id: call_id.clone(),
-                    tool_name: spec.name.clone(),
-                    decision: ApprovalDecision::Deny {
-                        reason: reason.clone(),
-                    },
-                }),
-                approved: false,
-                deny_reason: reason,
-            })),
         }
     }
 
     async fn recheck_policy_revision(
         &self,
-        spec: &ToolSpec,
-        input: &Value,
+        subject: &ApprovalSubject<'_>,
         reason: &mut String,
         matched_policy: &mut String,
         rev_rx: &mut watch::Receiver<u64>,
     ) -> Option<(Option<ApprovalRecord>, Option<ToolOutput>)> {
         while rev_rx.has_changed().unwrap_or(false) {
             let _ = rev_rx.borrow_and_update();
-            let re_eval = self.evaluate_policy_snapshot(spec, input).await;
+            let re_eval = self
+                .evaluate_policy_snapshot(subject.spec, subject.input)
+                .await;
             match re_eval.decision {
                 PolicyDecision::Allow => return Some((None, None)),
                 PolicyDecision::Deny {
@@ -545,4 +527,71 @@ impl ToolPipeline {
     }
 }
 
+enum RetryWait {
+    Decision(ApprovalDecision),
+    PolicyResolved(Option<SandboxRetryApproval>),
+}
+
 mod delegation;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn sandbox_retry_approval_never_persists_session_scope() {
+        let spec = ToolSpec {
+            name: "shell_exec".to_owned(),
+            description: String::new(),
+            input_schema: json!({}),
+            concurrency: medal_protocol::ConcurrencySafety::MutatingSerial,
+            capability: CapabilityKind::ProcessExec,
+        };
+        let call_id = ToolCallId::new("retry-1").unwrap();
+        let input = json!({"command": "cargo test"});
+        let subject = ApprovalSubject {
+            turn_id: TurnId::new(),
+            call_id: &call_id,
+            spec: &spec,
+            input: &input,
+        };
+
+        // Human ApproveForSession downgrades to ApproveOnce when allowed.
+        let downgraded = SandboxRetryApproval::from_decision(
+            &subject,
+            None,
+            ApprovalDecision::ApproveForSession,
+            true,
+        )
+        .unwrap();
+        assert!(downgraded.approved);
+        assert_eq!(
+            downgraded.record.unwrap().decision,
+            ApprovalDecision::ApproveOnce
+        );
+
+        // Delegated session-level decisions are rejected (None) rather than downgraded.
+        assert!(
+            SandboxRetryApproval::from_decision(
+                &subject,
+                None,
+                ApprovalDecision::ApproveForSession,
+                false,
+            )
+            .is_none()
+        );
+
+        let denied = SandboxRetryApproval::from_decision(
+            &subject,
+            None,
+            ApprovalDecision::Deny {
+                reason: Some("nope".into()),
+            },
+            true,
+        )
+        .unwrap();
+        assert!(!denied.approved);
+        assert_eq!(denied.deny_reason.as_deref(), Some("nope"));
+    }
+}

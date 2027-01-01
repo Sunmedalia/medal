@@ -443,12 +443,16 @@ async fn wait_for_approval_rechecks_policy_revision_before_emitting_prompt() {
         .policy_revision
         .send_modify(|rev| *rev = rev.wrapping_add(1));
 
+    let input = json!({"tag": "fast"});
+    let subject = super::approval::ApprovalSubject {
+        turn_id: TurnId::new(),
+        call_id: &call_id,
+        spec: &spec,
+        input: &input,
+    };
     let (record, blocked) = pipeline
         .wait_for_approval(
-            TurnId::new(),
-            &call_id,
-            &spec,
-            &json!({"tag": "fast"}),
+            &subject,
             "confirm".to_owned(),
             "always-ask".to_owned(),
             &mut rev_rx,
@@ -1176,8 +1180,14 @@ mod delegated {
                 ReviewOutcome::Restricted,
             ),
         ] {
+            let subject = super::super::approval::ApprovalSubject {
+                turn_id: TurnId::new(),
+                call_id: &id,
+                spec: &spec,
+                input: &input,
+            };
             let (record, blocked) = p
-                .evaluate_policy_and_approve(TurnId::new(), &id, &spec, &input, &cancel)
+                .evaluate_policy_and_approve(&subject, &cancel)
                 .await
                 .unwrap();
             assert_eq!(blocked.is_none(), expected == ReviewOutcome::ApproveOnce);
@@ -1273,7 +1283,15 @@ mod delegated {
         let cancel = CancellationToken::new();
         let id = ToolCallId::new("wait").unwrap();
         let input = json!({"command":"wait"});
-        let review = || p.evaluate_policy_and_approve(TurnId::new(), &id, &spec, &input, &cancel);
+        let review = || async {
+            let subject = super::super::approval::ApprovalSubject {
+                turn_id: TurnId::new(),
+                call_id: &id,
+                spec: &spec,
+                input: &input,
+            };
+            p.evaluate_policy_and_approve(&subject, &cancel).await
+        };
         let (result, ()) = tokio::join!(review(), async {
             tokio::task::yield_now().await;
             p.policy_revision.send_modify(|r| *r += 1);
