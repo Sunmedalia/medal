@@ -60,9 +60,14 @@ synchronous control updates whose caller has cancelled are skipped.
 Resolve `LaunchOptions` with the catalog, trusted configuration and credential sources,
 then pass a `Launch` to `Client::new_session` or `Client::resume`. Supply the same catalog,
 configuration layers and auth store in the wiring options for subsequent switches.
-Clients can reload disk configuration and project trust via `reload_config` and refresh
-memory files and skills via `refresh_context`; both share `medal_bootstrap::reload` with
-the CLI and persist `trusted_projects.json` only after Core commits the runtime update.
+Clients can reload disk configuration and project trust via `reload_config`, refresh
+memory files and skills via `refresh_context`, manage permission rules and session
+sandbox boundaries via `add_permission_rule` / `remove_permission_rule` /
+`update_sandbox_policy`, and save or revoke provider credentials via
+`save_provider_auth` / `remove_provider_auth`. These operations share
+`medal_bootstrap::{reload, settings, accounts}` with the CLI: `trusted_projects.json`
+and `config.toml` edits persist only after Core commits the runtime update, and removing
+active credentials immediately replaces the live provider with an unconfigured placeholder.
 Each client owns a single event receiver. Drain it during turns, respond to approvals and
 questions, confirm file restores with the user and call `shutdown` before dropping
 the session. Switching to another session increments the generation only after readiness.

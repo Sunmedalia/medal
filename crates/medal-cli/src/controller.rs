@@ -1,6 +1,5 @@
 //! REPL 与 TUI 共享会话控制器。业务提交交给 medal-app，适配器和终端由 CLI 装配。
 
-use medal_app::permissions::{select_rule, unique_rule_id};
 mod accounts;
 mod catalog;
 mod lifecycle;
@@ -13,13 +12,10 @@ use std::sync::{Arc, RwLock};
 
 use medal_core::PolicyRule;
 use medal_protocol::{PolicyMode, SessionId, ThinkingConfig};
-use medal_provider::{CatalogModelEntry, ModelCatalog, WireProtocol};
+use medal_provider::{ModelCatalog, WireProtocol};
 use medal_store::JsonlSessionStore;
 
-use crate::auth::{
-    AuthStore, StoredCredential, default_auth_path, load_auth_store_lenient, normalize_provider_id,
-    save_auth_store,
-};
+use crate::auth::{AuthStore, default_auth_path, load_auth_store_lenient};
 use crate::catalog_cache::{load_merged_catalog, sync_models_dev_cache};
 use crate::commands::builtin::collect_doctor_report_async;
 use crate::commands::{
@@ -27,8 +23,7 @@ use crate::commands::{
     discover_custom_commands,
 };
 use crate::config::{
-    ApiKeySource, CustomModelConfig, FileConfig, ResolvedConfig, SandboxPreferences,
-    edit_config_field, edit_config_fields, load_toml_file, parse_policy_mode, parse_thinking_spec,
+    ApiKeySource, FileConfig, ResolvedConfig, parse_policy_mode, parse_thinking_spec,
     persist_tui_setting_show_live_thinking, resolve_live_target,
 };
 use crate::doctor::{StartupIssue, collect_diagnostics_async, execute_local_repair};
@@ -738,19 +733,6 @@ fn collect_ready_model_ids(
         project_cfg,
     );
     medal_app::models::completion_ids(&options)
-}
-
-fn pick_default_model_for_provider(catalog: &ModelCatalog, provider_id: &str) -> Option<String> {
-    match provider_id {
-        "anthropic" => Some("claude-sonnet-5-6".to_owned()),
-        "openai" => Some("gpt-6.3-astra".to_owned()),
-        "deepseek" => Some("deepseek-flash".to_owned()),
-        other => catalog
-            .list_entries(Some(other))
-            .into_iter()
-            .next()
-            .map(|e| e.model_id.clone()),
-    }
 }
 
 fn parse_bool_setting(raw: &str) -> Result<bool, CliError> {
