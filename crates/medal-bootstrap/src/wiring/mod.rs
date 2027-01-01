@@ -32,7 +32,7 @@ pub use providers::{
     build_policy_engine, build_provider, build_provider_for_interactive,
     build_provider_with_shared_client, build_sandbox, build_sandbox_with_spill,
 };
-pub(crate) use tools::skill_records_from_skills;
+pub use tools::skill_records_from_skills;
 pub use tools::{
     build_coding_registry_and_compactor, build_coding_registry_and_compactor_with_options,
     build_coding_registry_and_compactor_with_shared,
@@ -132,16 +132,16 @@ impl WiredSession {
     }
 
     /// 返回当前运行时沙箱实际应用的外部 Skill 只读根目录列表。
-    pub(crate) fn applied_external_skill_roots(&self) -> &[PathBuf] {
+    pub fn applied_external_skill_roots(&self) -> &[PathBuf] {
         &self.applied_external_skill_roots
     }
 
     /// 返回当前运行时工具注册表是否已实际注册 `load_skill` 工具。
-    pub(crate) const fn has_load_skill_tool(&self) -> bool {
+    pub const fn has_load_skill_tool(&self) -> bool {
         self.load_skill_registered
     }
 
-    pub(crate) fn record_skill_runtime_state(
+    pub fn record_skill_runtime_state(
         &mut self,
         external_roots: Vec<PathBuf>,
         load_skill_registered: bool,
@@ -155,7 +155,7 @@ impl WiredSession {
         Arc::clone(&self.provider)
     }
 
-    pub(crate) fn set_provider(&mut self, provider: Arc<dyn ModelProvider>) {
+    pub fn set_provider(&mut self, provider: Arc<dyn ModelProvider>) {
         self.provider = provider;
     }
 
@@ -269,7 +269,51 @@ pub async fn spawn_wired_session_prepared(
     .await
 }
 
+/// Resolve adapters before taking over the existing actor's lease.
+pub async fn reload_wired_session(
+    cfg: &ResolvedConfig,
+    provider: Arc<dyn ModelProvider>,
+    current: &WiredSession,
+    state: &medal_core::SessionState,
+    settings: medal_app::resume::ResumedSessionSettings,
+    fork: Option<EntryId>,
+    opts: &SessionWiringOptions,
+) -> Result<WiredSession, CliError> {
+    if current.session_id != state.session_id() {
+        return Err(CliError::Config("reload session mismatch".into()));
+    }
+    if let Some(target) = fork
+        && state.get(target).is_none()
+    {
+        return Err(CliError::Config(format!(
+            "fork target entry '{target}' not found in session '{}'",
+            state.session_id()
+        )));
+    }
+    spawn_wired_session_inner(
+        cfg,
+        provider,
+        SessionStartMode::Reload {
+            handle: current.handle.clone(),
+            shells: current.bg_shells(),
+            head: state.head(),
+            entries: state.len(),
+            settings: Box::new(settings),
+            fork,
+        },
+        opts,
+    )
+    .await
+}
 enum SessionStartMode {
+    Reload {
+        handle: SessionHandle,
+        shells: Arc<BackgroundShellManager>,
+        head: Option<EntryId>,
+        entries: usize,
+        settings: Box<medal_app::resume::ResumedSessionSettings>,
+        fork: Option<EntryId>,
+    },
     New,
     ResumeId {
         session_id: SessionId,
@@ -298,6 +342,7 @@ async fn spawn_wired_session_inner(
         skill_store,
         shared_http_client,
     } = build_runtime_bundle(cfg, provider, opts).await?;
+    runtime_cfg.sandbox_locked_on = cfg.security.sandbox == Some(true);
     if is_resume {
         match cfg.resume_prompt {
             ResumePrompt::Saved => {}
@@ -317,12 +362,36 @@ async fn spawn_wired_session_inner(
         runtime_cfg.restore_mode_on_fork = cfg.resume.restore_mode;
         runtime_cfg.lock_model_on_fork = !cfg.resume.restore_model;
         runtime_cfg.lock_thinking_on_fork = !cfg.resume.restore_effort;
-        runtime_cfg.sandbox_locked_on = cfg.security.sandbox == Some(true);
         // 首次打开新对话或 `/new` 不立即创建磁盘会话文件，待用户发出首条消息后再落盘。
         runtime_cfg.defer_session_persistence = !cfg.ephemeral;
         // 交互式持久化会话在首条消息后异步由 AI 总结生成简短会话标题（不干扰脚本/无头测试）。
         runtime_cfg.auto_title = opts.auto_title && !cfg.ephemeral;
     }
+
+    // Pre-validate reviewer/sandbox compatibility before taking over an existing actor's lease.
+    if reviewer.is_some()
+        && (runtime_cfg.is_subagent
+            || !runtime_cfg.sandbox_enabled
+            || !deps.sandbox.is_os_sandboxed()
+            || matches!(
+                deps.policy.mode(),
+                medal_protocol::PolicyMode::Yolo | medal_protocol::PolicyMode::BypassApprovals
+            ))
+    {
+        return Err(CliError::Config(
+            "delegated approval requires OS isolation and standard, auto-edit or plan mode".into(),
+        ));
+    }
+    let is_reload = matches!(start, SessionStartMode::Reload { .. });
+    let wrap_reload_err = |err: CliError| {
+        if is_reload {
+            CliError::Config(format!(
+                "previous session closed during reload; resume this session: {err}"
+            ))
+        } else {
+            err
+        }
+    };
 
     let (fork, prehydrated_todos, (handle, mut events)) = match start {
         SessionStartMode::New => (
@@ -335,6 +404,22 @@ async fn spawn_wired_session_inner(
             None,
             AgentRuntime::resume(session_id, runtime_cfg, deps).await?,
         ),
+        SessionStartMode::Reload {
+            handle,
+            shells,
+            head,
+            entries,
+            settings,
+            fork,
+        } => {
+            let prepared = handle.handoff(head, entries).await?;
+            shells.stop_all().await;
+            (
+                fork,
+                Some(settings.todos),
+                AgentRuntime::resume_prepared(prepared, runtime_cfg, deps).await?,
+            )
+        }
         SessionStartMode::Prepared(prepared) => {
             let PreparedResume {
                 session,
@@ -350,7 +435,7 @@ async fn spawn_wired_session_inner(
         && let Err(err) = handle.set_reviewer(reviewer).await
     {
         let _ = handle.shutdown().await;
-        return Err(err.into());
+        return Err(wrap_reload_err(err.into()));
     }
     let session_id = handle.session_id();
     let mut head_entry_id = match events.recv().await {
@@ -358,14 +443,16 @@ async fn spawn_wired_session_inner(
         other => {
             bg_shells.stop_all().await;
             let _ = handle.shutdown().await;
-            return Err(CliError::Config(format!(
+            return Err(wrap_reload_err(CliError::Config(format!(
                 "expected SessionReady event on startup, got {other:?}"
-            )));
+            ))));
         }
     };
 
     if let Some(target_entry) = fork {
-        head_entry_id = apply_initial_fork(&handle, session_id, target_entry).await?;
+        head_entry_id = apply_initial_fork(&handle, session_id, target_entry)
+            .await
+            .map_err(wrap_reload_err)?;
     }
 
     if let Some(todos) = prehydrated_todos {

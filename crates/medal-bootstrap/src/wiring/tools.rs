@@ -98,7 +98,7 @@ impl SubagentModelResolver for CatalogSubagentModelResolver {
 }
 
 /// 将 `medal_app::skills::Skill` 列表转换为供 `medal-tools` 使用的 [`SkillRecord`] 列表。
-pub(crate) fn skill_records_from_skills(skills: &[crate::skills::Skill]) -> Vec<SkillRecord> {
+pub fn skill_records_from_skills(skills: &[crate::skills::Skill]) -> Vec<SkillRecord> {
     skills
         .iter()
         .map(|s| SkillRecord {

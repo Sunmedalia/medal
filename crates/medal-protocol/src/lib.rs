@@ -14,6 +14,7 @@ pub mod message;
 pub mod model;
 pub use model::{ModelPricing, WireProtocol};
 pub mod policy;
+pub mod preferences;
 pub mod session;
 pub mod text;
 pub mod thinking;

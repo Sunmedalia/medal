@@ -7,78 +7,8 @@ mod tests;
 
 use medal_protocol::PolicyMode;
 use ratatui::style::{Color, Modifier, Style};
-use serde::{Deserialize, Serialize};
 
-/// 内置终端配色主题预设（可序列化至 `~/.medal/config.toml` `[tui.theme]`）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ThemePreset {
-    /// 自动根据终端 `COLORFGBG` / `COLORTERM` 探测亮暗与真彩能力。
-    #[default]
-    Auto,
-    /// 深色背景终端优化主题。
-    Dark,
-    /// 浅色背景终端优化主题（深蓝/深青/暗绿/暗红提升对比度）。
-    Light,
-    /// 高对比度无障碍主题（粗体强调 + 明亮语义色）。
-    HighContrast,
-    /// 24-bit Truecolor 柔和现代配色主题。
-    Truecolor,
-}
-
-impl ThemePreset {
-    /// 全部内置预设枚举（供配置面板与命令行补全）。
-    pub const ALL: [Self; 5] = [
-        Self::Auto,
-        Self::Dark,
-        Self::Light,
-        Self::HighContrast,
-        Self::Truecolor,
-    ];
-
-    /// 从字符串解析主题预设名。
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "auto" | "default" => Some(Self::Auto),
-            "dark" => Some(Self::Dark),
-            "light" => Some(Self::Light),
-            "high_contrast" | "high-contrast" | "hc" => Some(Self::HighContrast),
-            "truecolor" | "true_color" | "true-color" | "24bit" => Some(Self::Truecolor),
-            _ => None,
-        }
-    }
-
-    /// 返回面向界面的可读预设名称。
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Auto => "Auto",
-            Self::Dark => "Dark",
-            Self::Light => "Light",
-            Self::HighContrast => "High Contrast",
-            Self::Truecolor => "Truecolor",
-        }
-    }
-}
-
-/// `[tui.theme]` 可序列化自定义配色配置。
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ThemeConfig {
-    /// 基础预设方案。
-    pub preset: ThemePreset,
-    /// 可选主强调色覆写（支持 `#RRGGBB` 或 ANSI 颜色名）。
-    pub accent: Option<String>,
-    /// 可选品牌主色覆写。
-    pub brand: Option<String>,
-    /// 可选成功语义色覆写。
-    pub success: Option<String>,
-    /// 可选告警语义色覆写。
-    pub warn: Option<String>,
-    /// 可选错误语义色覆写。
-    pub error: Option<String>,
-    /// 可选弱化次要文本色覆写。
-    pub dim: Option<String>,
-}
+pub use medal_protocol::preferences::{ThemeConfig, ThemePreset};
 
 /// 解析 `COLORFGBG` 环境变量值（如 `"0;15"` 或 `"15;default;0"`），返回是否为浅色背景。
 ///

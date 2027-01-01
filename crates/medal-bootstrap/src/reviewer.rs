@@ -1,11 +1,11 @@
 //! Trusted, user-selected reviewer configuration. Project files cannot install hooks.
 mod external;
 use crate::{
-    cli::{Cli, CliCommand},
+    LaunchOptions,
     config::{self, FileConfig, ResolvedConfig},
     error::CliError,
 };
-use clap::Parser;
+
 use medal_app::approval::{AgentReviewer, CommandReviewer, REVIEW_SYSTEM_PROMPT};
 use medal_core::approval::{
     ApprovalProvider, ApprovalRequest, ApprovalRouter, ReviewPolicy, ReviewTool, SandboxSnapshot,
@@ -94,8 +94,8 @@ impl Default for ApprovalConfig {
     }
 }
 
-pub(crate) fn resolve(
-    cli: &Cli,
+pub fn resolve(
+    cli: &LaunchOptions,
     global: &FileConfig,
     project: &FileConfig,
     mode: PolicyMode,
@@ -111,26 +111,14 @@ pub(crate) fn resolve(
         settings.provider.clone_from(name);
     }
     // Configuration and diagnostics must remain available to repair a dangling default.
-    if cli.is_session_execution() {
-        let auto_approve = matches!(
-            cli.command,
-            Some(
-                CliCommand::Exec {
-                    auto_approve: true,
-                    ..
-                } | CliCommand::Run {
-                    auto_approve: true,
-                    ..
-                }
-            )
-        );
-        settings.validate_active(mode, sandbox, auto_approve)?;
+    if !cli.diagnostics_only {
+        settings.validate_active(mode, sandbox, cli.auto_approve)?;
     }
     Ok(settings)
 }
 
 impl Reviewer {
-    pub(crate) fn description(&self) -> String {
+    pub fn description(&self) -> String {
         match self {
             Self::Cli { command, .. } => format!("CLI · {}", command.display()),
             Self::Agent {
@@ -144,7 +132,7 @@ impl Reviewer {
 }
 
 impl ApprovalConfig {
-    pub(crate) fn validate_active(
+    pub fn validate_active(
         &self,
         mode: PolicyMode,
         sandbox: bool,
@@ -163,7 +151,7 @@ impl ApprovalConfig {
         Ok(())
     }
 
-    pub(crate) fn label(&self) -> String {
+    pub fn label(&self) -> String {
         match self.providers.get(&self.provider) {
             Some(r) if self.provider != "human" => {
                 format!("{} · {}", self.provider, r.description())
@@ -301,7 +289,7 @@ pub(super) fn trusted_executable(cfg: &ResolvedConfig, path: &Path) -> Result<Pa
     Ok(preserved)
 }
 
-pub(crate) fn exposes_active_reviewer(cfg: &ResolvedConfig, writable_dir: &Path) -> bool {
+pub fn exposes_active_reviewer(cfg: &ResolvedConfig, writable_dir: &Path) -> bool {
     if cfg.approval.provider == "human" {
         return false;
     }
@@ -390,19 +378,15 @@ fn agent(
     trusted.sandbox = None;
     let (auth, _) =
         crate::auth::load_auth_store_lenient(&crate::auth::default_auth_path(&cfg.medal_home));
-    let mut cli = Cli::try_parse_from([
-        "medal",
-        "--no-memory",
-        "--no-skills",
-        "--provider",
-        provider,
-        "--model",
-        model,
-    ])
-    .map_err(|e| CliError::Config(e.to_string()))?;
-    // Prevent worker MEDAL_BASE_URL from redirecting the independent reviewer or leaking its key.
-    cli.base_url = None;
-    cli.workspace.clone_from(&cfg.workspace_root);
+    // Construct LaunchOptions directly (never parsing process env MEDAL_BASE_URL) so the worker's
+    // gateway override cannot redirect the independent reviewer or leak its API key.
+    let cli = LaunchOptions {
+        provider: Some(provider.to_owned()),
+        model: Some(model.to_owned()),
+        no_memory: true,
+        no_skills: true,
+        ..LaunchOptions::new(cfg.workspace_root.clone())
+    };
     let target =
         config::resolve_config_with_auth(&cli, Some(trusted), None, catalog, false, &auth, |k| {
             std::env::var(k).ok()
@@ -465,7 +449,7 @@ fn retired_profile(name: &str) -> CliError {
     ))
 }
 
-pub(crate) fn build(
+pub fn build(
     cfg: &ResolvedConfig,
     catalog: Option<&ModelCatalog>,
     name: &str,
@@ -532,7 +516,7 @@ pub(crate) fn build(
     }))
 }
 
-pub(crate) fn validate_profile_name(name: &str) -> Result<(), CliError> {
+pub fn validate_profile_name(name: &str) -> Result<(), CliError> {
     if name == "human" {
         return Err(CliError::Config(
             "'human' is reserved for operator approval".into(),
@@ -550,7 +534,7 @@ pub(crate) fn validate_profile_name(name: &str) -> Result<(), CliError> {
     Ok(())
 }
 
-pub(crate) fn build_validated_cli_profile(
+pub fn build_validated_cli_profile(
     cfg: &ResolvedConfig,
     name: &str,
     command: PathBuf,
@@ -610,7 +594,7 @@ fn synthetic_test_request<'a>(
 }
 
 /// Run a harmless synthetic approval request against the named reviewer without executing any tool.
-pub(crate) async fn dry_run_test(
+pub async fn dry_run_test(
     cfg: &ResolvedConfig,
     catalog: &ModelCatalog,
     name: &str,
@@ -636,7 +620,7 @@ pub(crate) async fn dry_run_test(
 }
 
 /// Dry-run an ad-hoc CLI candidate without modifying config, returning verbose diagnostics on error.
-pub(crate) async fn dry_run_test_cli_verbose(
+pub async fn dry_run_test_cli_verbose(
     cfg: &ResolvedConfig,
     name: &str,
     command: &Path,
@@ -648,7 +632,7 @@ pub(crate) async fn dry_run_test_cli_verbose(
     dry_run_command_hook_verbose(cfg, &hook).await
 }
 
-pub(crate) async fn dry_run_saved_verbose(
+pub async fn dry_run_saved_verbose(
     cfg: &ResolvedConfig,
     catalog: &ModelCatalog,
     name: &str,
@@ -732,7 +716,7 @@ async fn dry_run_command_hook_verbose(
     Ok((resp, latency_ms))
 }
 
-pub(crate) fn approver_schema_text(config_path: &Path) -> String {
+pub fn approver_schema_text(config_path: &Path) -> String {
     format!(
         r#"Medal Delegated Approver Schema
 Config file: {config_path} (project .medal.toml cannot define [approval])
@@ -799,7 +783,11 @@ mod tests {
         "#,
         )
         .unwrap();
-        let cli = Cli::parse_from(["medal", "--no-memory", "--no-skills"]);
+        let cli = LaunchOptions {
+            no_memory: true,
+            no_skills: true,
+            ..LaunchOptions::new(".")
+        };
         let cfg = config::resolve_config(
             &cli,
             Some(settings),
@@ -822,7 +810,11 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn cli_self_test_rejects_invalid_responses_and_accepts_denials() {
-        let cli = Cli::parse_from(["medal", "--no-memory", "--no-skills"]);
+        let cli = LaunchOptions {
+            no_memory: true,
+            no_skills: true,
+            ..LaunchOptions::new(".")
+        };
         let cfg =
             config::resolve_config(&cli, None, None, &ModelCatalog::builtin(), false, |_| None)
                 .unwrap();
@@ -865,7 +857,10 @@ model="fixture"
         )
         .unwrap();
         let empty = FileConfig::default();
-        let cli = Cli::parse_from(["medal", "--trust-project-config"]);
+        let cli = LaunchOptions {
+            trust_project_config: true,
+            ..LaunchOptions::new(".")
+        };
         let mode = PolicyMode::Standard;
         assert_eq!(
             resolve(&cli, &empty, &cfg, mode, true).unwrap().provider,
@@ -878,14 +873,23 @@ model="fixture"
         assert!(resolve(&cli, &cfg, &empty, PolicyMode::Yolo, false).is_err());
         assert!(resolve(&cli, &cfg, &empty, PolicyMode::BypassApprovals, true).is_err());
         assert!(resolve(&cli, &cfg, &empty, mode, false).is_err());
-        let auto = Cli::parse_from(["medal", "exec", "--auto-approve", "task"]);
+        let auto = LaunchOptions {
+            auto_approve: true,
+            ..LaunchOptions::new(".")
+        };
         assert!(resolve(&auto, &cfg, &empty, mode, true).is_err());
-        let cli = Cli::parse_from(["medal", "--config", "trusted.toml"]);
+        let cli = LaunchOptions {
+            config: Some("trusted.toml".into()),
+            ..LaunchOptions::new(".")
+        };
         assert_eq!(
             resolve(&cli, &empty, &cfg, mode, true).unwrap().provider,
             "guard"
         );
-        let cli = Cli::parse_from(["medal", "--approver", "human"]);
+        let cli = LaunchOptions {
+            approver: Some("human".into()),
+            ..LaunchOptions::new(".")
+        };
         assert_eq!(
             resolve(&cli, &cfg, &empty, mode, true).unwrap().provider,
             "human"
@@ -919,7 +923,9 @@ model="fixture"
         std::fs::write(&extra_exec, "#!/bin/sh\n").unwrap();
         std::fs::set_permissions(&extra_exec, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let cli = Cli::parse_from(["medal", "--workspace", ws.to_str().unwrap()]);
+        let cli = LaunchOptions {
+            ..LaunchOptions::new(ws)
+        };
         let mut cfg =
             config::resolve_config(&cli, None, None, &ModelCatalog::builtin(), false, |_| None)
                 .unwrap();
@@ -968,7 +974,9 @@ model="fixture"
     #[tokio::test]
     async fn cli_reviewer_supports_placeholder_auto_stdin_prefix_and_dry_run_test() {
         let ws = tempfile::tempdir().unwrap();
-        let cli = Cli::parse_from(["medal", "--workspace", ws.path().to_str().unwrap()]);
+        let cli = LaunchOptions {
+            ..LaunchOptions::new(ws.path())
+        };
         let settings: FileConfig = toml::from_str(
             r#"
 [approval.providers.with_flag]
@@ -1040,7 +1048,9 @@ args = ["-c", "req=$(cat); id=$(printf '%s' \"$req\" | sed -n 's/.*\"approval_id
     #[tokio::test]
     async fn approver_cli_add_remove_and_verbose_errors() {
         let ws = tempfile::tempdir().unwrap();
-        let cli = Cli::parse_from(["medal", "--workspace", ws.path().to_str().unwrap()]);
+        let cli = LaunchOptions {
+            ..LaunchOptions::new(ws.path())
+        };
         let cfg =
             config::resolve_config(&cli, None, None, &ModelCatalog::builtin(), false, |_| None)
                 .unwrap();
@@ -1059,32 +1069,6 @@ args = ["-c", "req=$(cat); id=$(printf '%s' \"$req\" | sed -n 's/.*\"approval_id
         .await
         .unwrap_err();
         assert!(err.to_string().contains("unknown option --nope"));
-
-        let parsed = Cli::try_parse_from([
-            "medal",
-            "approver",
-            "add",
-            "my-cli",
-            "--command",
-            "sh",
-            "--arg",
-            "--print",
-            "--arg",
-            "",
-            "--use",
-        ])
-        .unwrap();
-        assert!(matches!(
-            parsed.command,
-            Some(CliCommand::Approver {
-                action: Some(crate::cli::ApproverAction::Add {
-                    ref name,
-                    ref args,
-                    set_default: true,
-                    ..
-                })
-            }) if name == "my-cli" && args == &["--print", ""]
-        ));
 
         let cfg_file = ws.path().join("config.toml");
         std::fs::write(

@@ -124,7 +124,7 @@ pub fn persist_tui_setting_show_live_thinking(
 /// 使用 `toml_edit` 无损持久化 `[tui.theme]`（保留用户注释与其它键）。
 pub fn persist_tui_theme(
     config_path: &Path,
-    theme: &medal_tui::ThemeConfig,
+    theme: &medal_protocol::preferences::ThemeConfig,
 ) -> Result<FileConfig, CliError> {
     let mut cfg = load_toml_file(config_path)?.unwrap_or_default();
     let tui_entry = cfg.tui.get_or_insert_with(TuiFileConfig::default);
@@ -140,7 +140,7 @@ pub fn save_toml_file(path: &Path, cfg: &FileConfig) -> Result<(), CliError> {
 }
 
 /// 仅替换被编辑的字段，保留用户注释、未知字段及其它模型。
-pub(crate) fn edit_config_field(
+pub fn edit_config_field(
     path: &Path,
     key: &str,
     subkey: Option<&str>,
@@ -150,7 +150,7 @@ pub(crate) fn edit_config_field(
 }
 
 /// 在单个原子写盘周期内批量更新或移除多个配置字段，避免拆写产生半截状态。
-pub(crate) fn edit_config_fields(
+pub fn edit_config_fields(
     path: &Path,
     edits: &[(&str, Option<&str>)],
     cfg: &FileConfig,
@@ -218,7 +218,7 @@ fn write_toml(path: &Path, body: &str) -> Result<(), CliError> {
 }
 
 /// Write only the selected name and its managed profile. Leave other hooks and comments intact.
-pub(crate) fn save_approver(
+pub fn save_approver(
     path: &Path,
     name: &str,
     profile: Option<&crate::reviewer::Reviewer>,
@@ -227,7 +227,7 @@ pub(crate) fn save_approver(
 }
 
 /// Add or update an approval profile in `[approval.providers.<name>]`, optionally selecting it as active.
-pub(crate) fn upsert_approver_profile(
+pub fn upsert_approver_profile(
     path: &Path,
     name: &str,
     profile: Option<&crate::reviewer::Reviewer>,
@@ -245,7 +245,7 @@ pub(crate) fn upsert_approver_profile(
 }
 
 /// Render only the requested changes when raw is empty, without exposing other user settings.
-pub(crate) fn render_approver_config(
+pub fn render_approver_config(
     raw: &str,
     name: &str,
     profile: Option<&crate::reviewer::Reviewer>,
@@ -283,7 +283,7 @@ pub(crate) fn render_approver_config(
 }
 
 /// Remove `[approval.providers.<name>]` from config, resetting `approval.provider` to `"human"` if active.
-pub(crate) fn remove_approver_profile(path: &Path, name: &str) -> Result<bool, CliError> {
+pub fn remove_approver_profile(path: &Path, name: &str) -> Result<bool, CliError> {
     use toml_edit::{DocumentMut, Item};
     let raw = match std::fs::read_to_string(path) {
         Ok(raw) => raw,

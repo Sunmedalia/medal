@@ -14,7 +14,9 @@ def violations(packages):
         if source == "medal-cli":
             continue
         allowed = {"medal-core", "medal-protocol"}
-        if source == "medal-core":
+        if source == "medal-bootstrap":
+            allowed.update({"medal-app", "medal-provider", "medal-store", "medal-tools", "medal-sandbox"})
+        elif source == "medal-core":
             allowed = {"medal-protocol"}
         elif source == "medal-protocol":
             allowed = set()

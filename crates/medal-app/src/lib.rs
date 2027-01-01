@@ -23,3 +23,6 @@ pub mod skills;
 pub mod trust;
 
 pub use sessions::{history, resume};
+pub mod session;
+pub mod workspace;
+pub use session::{AppSession, SessionHost};

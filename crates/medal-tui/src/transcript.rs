@@ -6,7 +6,6 @@ pub use hydrate::hydrate_from_entries;
 use medal_core::{ContextBreakdown, ThinkingMode};
 use medal_protocol::{ModelPricing, WireProtocol};
 use medal_protocol::{PolicyMode, SessionId, StopReason, TokenUsage};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::diff::{looks_like_unified_diff, render_unified_diff_capped};

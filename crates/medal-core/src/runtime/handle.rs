@@ -44,6 +44,11 @@ pub enum LiveSetting {
 pub(super) type Reply<T> = oneshot::Sender<Result<T, CoreError>>;
 
 pub(super) enum ActorMessage {
+    Handoff {
+        head: Option<EntryId>,
+        entries: usize,
+        reply: Reply<super::PreparedSession>,
+    },
     SetReviewer {
         router: Option<crate::approval::ApprovalRouter>,
         reply: Reply<()>,
@@ -98,6 +103,7 @@ pub(super) enum ActorMessage {
         reply: oneshot::Sender<Result<SessionSnapshot, CoreError>>,
     },
     ActiveBranch {
+        require_idle: bool,
         reply: oneshot::Sender<Result<Vec<SessionEntry>, CoreError>>,
     },
     Shutdown {
@@ -121,6 +127,20 @@ impl SessionHandle {
     ) -> Result<(), CoreError> {
         self.request(|reply| ActorMessage::SetReviewer { router, reply })
             .await
+    }
+    /// Stop an idle persisted actor and transfer its exclusive lease without unlocking.
+    /// A stale projection or a busy actor leaves the current session running.
+    pub async fn handoff(
+        &self,
+        head: Option<EntryId>,
+        entries: usize,
+    ) -> Result<super::PreparedSession, CoreError> {
+        self.request(|reply| ActorMessage::Handoff {
+            head,
+            entries,
+            reply,
+        })
+        .await
     }
     async fn request<T>(
         &self,
@@ -381,16 +401,20 @@ impl SessionHandle {
 
     /// 返回当前活跃分支从根节点到 `HEAD` 的正序持久化条目列表（用于 TUI 会话重放）。
     pub async fn active_branch(&self) -> Result<Vec<SessionEntry>, CoreError> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(ActorMessage::ActiveBranch { reply: tx })
-            .await
-            .map_err(|_| CoreError::Config {
-                message: "session runtime channel is closed".to_owned(),
-            })?;
-        rx.await.map_err(|_| CoreError::Config {
-            message: "session runtime terminated before returning active branch".to_owned(),
-        })?
+        self.request(|reply| ActorMessage::ActiveBranch {
+            require_idle: false,
+            reply,
+        })
+        .await
+    }
+    /// Check idleness and read the active branch in one actor message. The owning client
+    /// must serialize subsequent turns with workspace changes.
+    pub async fn idle_branch(&self) -> Result<Vec<SessionEntry>, CoreError> {
+        self.request(|reply| ActorMessage::ActiveBranch {
+            require_idle: true,
+            reply,
+        })
+        .await
     }
 
     /// 在空闲时主动触发上下文压缩。

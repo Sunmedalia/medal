@@ -1,70 +1,11 @@
 use super::{
-    ContextBreakdown, Deserialize, MAX_INLINE_DIFF_LINES, MAX_INLINE_TOOL_OUTPUT_LINES,
-    MAX_INSPECTOR_JSON_BYTES, MetaLine, PolicyMode, Serialize, SessionId, StopReason, ThinkingMode,
+    ContextBreakdown, MAX_INLINE_DIFF_LINES, MAX_INLINE_TOOL_OUTPUT_LINES,
+    MAX_INSPECTOR_JSON_BYTES, MetaLine, PolicyMode, SessionId, StopReason, ThinkingMode,
     TokenUsage, Value, WireProtocol, display_width, format_bounded_pretty_json_with_limit,
     looks_like_unified_diff,
 };
 
-const fn default_peek_command_lines() -> usize {
-    10
-}
-
-const fn default_peek_output_lines() -> usize {
-    24
-}
-
-const fn default_peek_output_step() -> usize {
-    30
-}
-
-const fn default_peek_output_max_lines() -> usize {
-    120
-}
-
-/// 渐进式工具命令与输出展开行数配置（可序列化并在运行期动态更新）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ExpandConfig {
-    /// Stage 1 Peek 模式下命令区最大显示行数（默认 10）。
-    #[serde(default = "default_peek_command_lines")]
-    pub peek_command_lines: usize,
-    /// Stage 1 Peek 模式下初始输出显示行数（默认 24）。
-    #[serde(default = "default_peek_output_lines")]
-    pub peek_output_lines: usize,
-    /// 点击 `[+N more]` 每次追加的输出行数步长（默认 30）。
-    #[serde(default = "default_peek_output_step")]
-    pub peek_output_step: usize,
-    /// Stage 1 Peek 模式下输出最大展开行数上限（超过后引导打开 Stage 2 抽屉，默认 120）。
-    #[serde(default = "default_peek_output_max_lines")]
-    pub peek_output_max_lines: usize,
-}
-
-impl Default for ExpandConfig {
-    fn default() -> Self {
-        Self {
-            peek_command_lines: default_peek_command_lines(),
-            peek_output_lines: default_peek_output_lines(),
-            peek_output_step: default_peek_output_step(),
-            peek_output_max_lines: default_peek_output_max_lines(),
-        }
-    }
-}
-
-impl ExpandConfig {
-    /// 返回边界安全归一化后的展开配置，防止零值配置导致下溢或停滞。
-    pub(crate) fn sanitized(&self) -> Self {
-        let peek_command_lines = self.peek_command_lines.max(3);
-        let peek_output_lines = self.peek_output_lines.max(1);
-        let peek_output_step = self.peek_output_step.max(1);
-        let peek_output_max_lines = self.peek_output_max_lines.max(peek_output_lines);
-        Self {
-            peek_command_lines,
-            peek_output_lines,
-            peek_output_step,
-            peek_output_max_lines,
-        }
-    }
-}
+pub use medal_protocol::preferences::ExpandConfig;
 
 /// 工具卡片的渐进式展开层级（Stage 0 折叠 / Stage 1 原地受控 Peek）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

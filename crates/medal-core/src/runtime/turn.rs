@@ -158,13 +158,7 @@ impl TurnRunner {
 
         let max_steps = self.config.effective_max_turn_steps();
         let turn_started_at = tokio::time::Instant::now();
-        let mut step: usize = 0;
-        let mut pause_turn_count: usize = 0;
-        let mut token_continuations: usize = 0;
-        let mut consecutive_empty_recoveries: usize = 0;
-        let mut total_empty_recoveries: usize = 0;
-        let mut todo_nudges: usize = 0;
-        let mut pending_nudge: Option<String> = None;
+        let mut progress = TurnProgress::default();
         let mut doom_detector = DoomLoopDetector::new(
             self.config.doom_loop_warn_threshold,
             self.config.doom_loop_break_threshold,
@@ -179,7 +173,7 @@ impl TurnRunner {
             }
 
             if let Some(limit) = max_steps
-                && step >= limit
+                && progress.step >= limit
             {
                 return self
                     .finish_with_budget_exhausted(
@@ -207,17 +201,18 @@ impl TurnRunner {
             }
 
             let countdown_reminder = max_steps.and_then(|limit| {
-                let remaining = limit.saturating_sub(step);
+                let remaining = limit.saturating_sub(progress.step);
                 (remaining > 0 && remaining <= COUNTDOWN_WARN_REMAINING_STEPS).then(|| {
                     format!(
                         "Step budget notice: {remaining} step(s) remaining in this turn. Complete verification and present your final response."
                     )
                 })
             });
-            let step_nudge = pending_nudge.take();
-            let can_continue_max_tokens = token_continuations < self.config.max_token_continuations;
-            let can_recover_empty = consecutive_empty_recoveries < MAX_EMPTY_RECOVERIES
-                && total_empty_recoveries < MAX_TOTAL_EMPTY_RECOVERIES;
+            let step_nudge = progress.pending_nudge.take();
+            let can_continue_max_tokens =
+                progress.token_continuations < self.config.max_token_continuations;
+            let can_recover_empty = progress.consecutive_empty_recoveries < MAX_EMPTY_RECOVERIES
+                && progress.total_empty_recoveries < MAX_TOTAL_EMPTY_RECOVERIES;
 
             let step_cancel = self.cancel.child_token();
             let step_result = self
@@ -274,71 +269,32 @@ impl TurnRunner {
                     if !self.append_steered_messages(turn_id, steered).await {
                         return (total_usage, StopReason::Failed);
                     }
-                    consecutive_empty_recoveries = 0;
-                    step = step.saturating_add(1);
+                    progress.consecutive_empty_recoveries = 0;
+                    progress.step = progress.step.saturating_add(1);
                     continue;
                 }
 
-                // 服务端多步暂停（如 Anthropic pause_turn）独立计数且不占用常规推理步数
-                if outcome.stop_reason == StopReason::PauseTurn {
-                    pause_turn_count = pause_turn_count.saturating_add(1);
-                    if pause_turn_count <= MAX_PAUSE_TURNS {
-                        continue;
-                    }
-                    return (total_usage, StopReason::PauseTurn);
+                match progress.after_response(&outcome, can_continue_max_tokens, can_recover_empty)
+                {
+                    Continuation::Retry => continue,
+                    Continuation::Stop => return (total_usage, outcome.stop_reason),
+                    Continuation::CheckTodos => {}
                 }
-
-                // MaxTokens 自动续写或引导拆分过大的工具调用参数
-                if outcome.stop_reason == StopReason::MaxTokens {
-                    if can_continue_max_tokens {
-                        token_continuations = token_continuations.saturating_add(1);
-                        step = step.saturating_add(1);
-                        let nudge = if outcome.dropped_truncated_tools.is_empty() {
-                            "Your previous response was cut off at max_tokens. Continue seamlessly from exactly where you stopped without repeating already-written content.".to_owned()
-                        } else {
-                            format!(
-                                "Your previous response hit max_tokens and truncated the following incomplete tool call(s), which were dropped and NOT executed: {}. Retry with smaller edit_file/multi_edit chunks or break the change into smaller steps.",
-                                outcome.dropped_truncated_tools.join(", ")
-                            )
-                        };
-                        push_nudge(&mut pending_nudge, &nudge);
-                        continue;
-                    }
-                    return (total_usage, StopReason::MaxTokens);
-                }
-
-                // 空回复或纯思考无正文回复：在未达恢复上限时跳过落盘并引导恢复；耗尽后已落盘兜底文本且继续检查 todo 收口
-                if outcome.stop_reason == StopReason::EndTurn && !outcome.has_non_empty_text() {
-                    if can_recover_empty {
-                        consecutive_empty_recoveries =
-                            consecutive_empty_recoveries.saturating_add(1);
-                        total_empty_recoveries = total_empty_recoveries.saturating_add(1);
-                        step = step.saturating_add(1);
-                        push_nudge(
-                            &mut pending_nudge,
-                            "Your previous response contained no visible text or tool calls. Provide a clear answer to the user or invoke the next tool needed to complete the task.",
-                        );
-                        continue;
-                    }
-                } else {
-                    consecutive_empty_recoveries = 0;
-                }
-
                 // 有界 Todo 收口提醒：若活跃任务清单仍有 Pending / InProgress 项，提醒模型完成验证或显式更新状态
                 if outcome.stop_reason == StopReason::EndTurn
-                    && todo_nudges < self.config.max_todo_closure_nudges
+                    && progress.todo_nudges < self.config.max_todo_closure_nudges
                     && let Some(todo_reminder) = self.build_unfinished_todo_nudge().await
                 {
-                    todo_nudges = todo_nudges.saturating_add(1);
-                    step = step.saturating_add(1);
-                    push_nudge(&mut pending_nudge, &todo_reminder);
+                    progress.todo_nudges = progress.todo_nudges.saturating_add(1);
+                    progress.step = progress.step.saturating_add(1);
+                    push_nudge(&mut progress.pending_nudge, &todo_reminder);
                     continue;
                 }
 
                 return (total_usage, outcome.stop_reason);
             }
 
-            consecutive_empty_recoveries = 0;
+            progress.consecutive_empty_recoveries = 0;
             let outcome_stop_reason = outcome.stop_reason;
             let executed_calls = outcome.tool_calls;
             let dropped_tools = outcome.dropped_truncated_tools;
@@ -405,12 +361,12 @@ impl TurnRunner {
                 return (total_usage, StopReason::Failed);
             }
 
-            step = step.saturating_add(1);
+            progress.step = progress.step.saturating_add(1);
 
             if !dropped_tools.is_empty() {
                 if outcome_stop_reason == StopReason::MaxTokens {
-                    token_continuations = token_continuations.saturating_add(1);
-                    if token_continuations > self.config.max_token_continuations {
+                    progress.token_continuations = progress.token_continuations.saturating_add(1);
+                    if progress.token_continuations > self.config.max_token_continuations {
                         return self
                             .finish_with_synthesis(
                                 turn_id,
@@ -426,13 +382,13 @@ impl TurnRunner {
                     "Your previous response hit max_tokens and truncated the following incomplete tool call(s), which were dropped and NOT executed: {}. Review the completed tool results and retry those calls with smaller chunks if still needed.",
                     dropped_tools.join(", ")
                 );
-                push_nudge(&mut pending_nudge, &drop_note);
+                push_nudge(&mut progress.pending_nudge, &drop_note);
             }
 
             match guardrail_verdict {
                 GuardrailVerdict::Continue => {}
                 GuardrailVerdict::Warn(warn_msg) => {
-                    push_nudge(&mut pending_nudge, &warn_msg);
+                    push_nudge(&mut progress.pending_nudge, &warn_msg);
                 }
                 GuardrailVerdict::Break(diagnostic) => {
                     let _ = self
@@ -475,54 +431,6 @@ impl TurnRunner {
                 StepExecution::TimedOut
             }
         }
-    }
-
-    async fn execute_batches_bounded(
-        &self,
-        turn_id: TurnId,
-        calls: Vec<medal_protocol::ToolCall>,
-        malformed_inputs: &crate::pipeline::MalformedInputMap,
-        tool_cancel: &CancellationToken,
-        remaining_duration: Option<Duration>,
-    ) -> (
-        Vec<crate::pipeline::ToolCallOutcome>,
-        Option<CoreError>,
-        bool,
-    ) {
-        let Some(timeout) = remaining_duration else {
-            let (outcomes, failure) = self
-                .pipeline
-                .execute_batches(turn_id, calls, malformed_inputs, tool_cancel.clone())
-                .await;
-            return (outcomes, failure, false);
-        };
-
-        // 剩余预算已归零时在同步路径立即取消令牌，杜绝定时器任务调度竞态放行越期写入工具
-        if timeout.is_zero() {
-            tool_cancel.cancel();
-            let (outcomes, failure) = self
-                .pipeline
-                .execute_batches(turn_id, calls, malformed_inputs, tool_cancel.clone())
-                .await;
-            return (outcomes, failure, true);
-        }
-
-        let timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let timer_flag = Arc::clone(&timed_out);
-        let timer_cancel = tool_cancel.clone();
-        let timer_task = tokio::spawn(async move {
-            tokio::time::sleep(timeout).await;
-            timer_flag.store(true, std::sync::atomic::Ordering::SeqCst);
-            timer_cancel.cancel();
-        });
-
-        let (outcomes, failure) = self
-            .pipeline
-            .execute_batches(turn_id, calls, malformed_inputs, tool_cancel.clone())
-            .await;
-        timer_task.abort();
-        let did_timeout = timed_out.load(std::sync::atomic::Ordering::SeqCst);
-        (outcomes, failure, did_timeout)
     }
 
     async fn append_steered_messages(
@@ -616,61 +524,6 @@ impl TurnRunner {
         Ok((outcome, compaction_usage))
     }
 
-    async fn persist_tool_outcomes(
-        &self,
-        turn_id: TurnId,
-        outcomes: Vec<crate::pipeline::ToolCallOutcome>,
-    ) -> Result<TokenUsage, CoreError> {
-        let mut results = Vec::with_capacity(outcomes.len());
-        let mut delegated_usage = TokenUsage::default();
-        let mut todo_updates = Vec::new();
-
-        for outcome in outcomes {
-            for rec in outcome
-                .approval_record
-                .into_iter()
-                .chain(outcome.extra_approval_records)
-            {
-                self.journal
-                    .append_payload(EntryPayload::ApprovalRecorded {
-                        turn_id: rec.turn_id,
-                        call_id: rec.call_id,
-                        tool_name: rec.tool_name,
-                        decision: rec.decision,
-                        review: rec.review,
-                    })
-                    .await?;
-            }
-            delegated_usage.accumulate(&outcome.delegated_usage);
-            if let Some(items) = outcome.todo_update {
-                todo_updates.push(items);
-            }
-            results.push(outcome.result_block);
-        }
-
-        self.journal
-            .append_payload(EntryPayload::ToolResults {
-                turn_id,
-                results,
-                delegated_usage,
-            })
-            .await?;
-
-        for items in todo_updates {
-            self.journal
-                .append_payload(EntryPayload::TodoListUpdated {
-                    items: items.clone(),
-                })
-                .await?;
-            let _ = self
-                .event_tx
-                .send(AgentEvent::TodoListUpdated { items })
-                .await;
-        }
-
-        Ok(delegated_usage)
-    }
-
     async fn drain_steer_messages(&self) -> Vec<Vec<ContentBlock>> {
         let mut queue = self.steer_queue.lock().await;
         queue.drain(..).collect()
@@ -693,3 +546,8 @@ enum StepExecution {
     Completed(Result<(ModelStepOutcome, TokenUsage), CoreError>),
     TimedOut,
 }
+
+mod tools;
+
+mod progress;
+use progress::{Continuation, TurnProgress};

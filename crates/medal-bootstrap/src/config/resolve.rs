@@ -9,11 +9,11 @@ use medal_provider::{CatalogModelEntry, ModelCatalog};
 
 use crate::auth::AuthStore;
 use crate::catalog_cache::{default_catalog_cache_path, default_medal_home};
-use crate::cli::{Cli, SandboxModeArg};
 use crate::error::CliError;
 use crate::memory::{MemoryFile, compose_system_prompt_with_skills, discover_memory_files};
 use crate::prompt::compose_default_base_prompt_with_prefs;
 use crate::skills::{Skill, discover_skills};
+use crate::{LaunchOptions, SandboxMode};
 
 use super::model::{EndpointScope, resolve_endpoint_and_key, resolve_model_entry};
 use super::{
@@ -26,7 +26,7 @@ use super::{
 /// 设计意图：通过注入 `env_lookup` 闭包读取环境变量，彻底规避单元测试中修改全局环境变量的
 /// `unsafe`（Edition 2024 中 `set_var` 为 unsafe）与并发竞态问题。
 pub fn resolve_config(
-    cli: &Cli,
+    cli: &LaunchOptions,
     global_cfg: Option<FileConfig>,
     project_cfg: Option<FileConfig>,
     catalog: &ModelCatalog,
@@ -47,7 +47,7 @@ pub fn resolve_config(
 /// 在 [`resolve_config`] 基础上注入 `~/.medal/auth.json` 凭据存储进行联合配置解析。
 #[allow(clippy::too_many_lines)]
 pub fn resolve_config_with_auth(
-    cli: &Cli,
+    cli: &LaunchOptions,
     global_cfg: Option<FileConfig>,
     project_cfg: Option<FileConfig>,
     catalog: &ModelCatalog,
@@ -55,15 +55,25 @@ pub fn resolve_config_with_auth(
     auth: &AuthStore,
     env_lookup: impl Fn(&str) -> Option<String>,
 ) -> Result<ResolvedConfig, CliError> {
+    if cli.no_sandbox && cli.sandbox.is_some() {
+        return Err(CliError::Config(
+            "--no-sandbox cannot be combined with --sandbox".to_owned(),
+        ));
+    }
+    if cli.config.is_some() && cli.trust_project_config {
+        return Err(CliError::Config(
+            "--config cannot be combined with --trust-project-config".to_owned(),
+        ));
+    }
     if cli.full_auto
-        && (cli.no_sandbox || matches!(cli.sandbox, Some(SandboxModeArg::DangerFullAccess)))
+        && (cli.no_sandbox || matches!(cli.sandbox, Some(SandboxMode::DangerFullAccess)))
     {
         return Err(CliError::Config(
             "--full-auto requires OS sandbox; use --yolo explicitly if running without sandbox"
                 .to_owned(),
         ));
     }
-    if cli.yolo && matches!(cli.sandbox, Some(SandboxModeArg::ReadOnly)) {
+    if cli.yolo && matches!(cli.sandbox, Some(SandboxMode::ReadOnly)) {
         return Err(CliError::Config(
             "--yolo cannot be combined with --sandbox read-only".to_owned(),
         ));
@@ -104,7 +114,7 @@ pub fn resolve_config_with_auth(
     let security = SecurityOverrides::from_cli(cli);
     let (policy_mode, policy_rules) = security.policy(&proj, &glob)?;
 
-    let read_only = matches!(cli.sandbox, Some(SandboxModeArg::ReadOnly));
+    let read_only = matches!(cli.sandbox, Some(SandboxMode::ReadOnly));
     if policy_mode == PolicyMode::Yolo && security.sandbox == Some(true) {
         return Err(CliError::Config(
             "yolo mode disables the OS sandbox and conflicts with --sandbox / --full-auto; use --mode auto to bypass Ask prompts inside the OS sandbox"
@@ -387,7 +397,7 @@ struct ResolvedPromptMemory {
 
 #[allow(clippy::too_many_arguments)]
 fn resolve_system_prompt_and_memory(
-    cli: &Cli,
+    cli: &LaunchOptions,
     proj: &FileConfig,
     glob: &FileConfig,
     medal_home: &Path,
@@ -450,13 +460,13 @@ fn resolve_system_prompt_and_memory(
 }
 
 fn resolve_thinking_config(
-    cli: &Cli,
+    cli: &LaunchOptions,
     proj: &FileConfig,
     glob: &FileConfig,
     entry: &CatalogModelEntry,
 ) -> Result<ThinkingConfig, CliError> {
-    if let Some(cli_effort) = cli.effort {
-        return Ok(cli_effort.into());
+    if let Some(cli_effort) = cli.effort.clone() {
+        return Ok(cli_effort);
     }
     if let Some(raw) = proj.effort.as_deref() {
         return parse_thinking_spec(raw).map_err(Into::into);
