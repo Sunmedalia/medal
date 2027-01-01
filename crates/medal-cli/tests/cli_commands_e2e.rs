@@ -1820,3 +1820,106 @@ async fn ephemeral_snapshots_respect_read_only_and_require_confirmation() -> Tes
     ctrl.wired.shutdown().await;
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn file_only_rewind_followed_by_chat_rewind_and_owner_readonly_preflight() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempdir()?;
+    let ws = root.path().join("work");
+    let sessions = root.path().join("sessions");
+    std::fs::create_dir(&ws)?;
+    let target = ws.join("a.txt");
+    let sibling = ws.join("b.txt");
+    std::fs::write(&target, "v0\n")?;
+    std::fs::write(&sibling, "s0\n")?;
+
+    let cli = Cli::try_parse_from([
+        "medal",
+        "-C",
+        ws.to_str().unwrap(),
+        "--session-dir",
+        sessions.to_str().unwrap(),
+        "--no-sandbox",
+        "--no-memory",
+        "--no-skills",
+    ])?;
+    let catalog = ModelCatalog::builtin();
+    let cfg = resolve_config(&cli, None, None, &catalog, false, |_| None)?;
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        tool_step("r_a", "read_file", &json!({"path": "a.txt"}))?,
+        tool_step("r_b", "read_file", &json!({"path": "b.txt"}))?,
+        tool_step(
+            "t1_a",
+            "write_file",
+            &json!({"path": "a.txt", "content": "v1\n"}),
+        )?,
+        tool_step(
+            "t1_b",
+            "write_file",
+            &json!({"path": "b.txt", "content": "s1\n"}),
+        )?,
+        text_step("t1"),
+        tool_step(
+            "t2_a",
+            "write_file",
+            &json!({"path": "a.txt", "content": "v2\n"}),
+        )?,
+        text_step("t2"),
+        tool_step(
+            "t3_a",
+            "write_file",
+            &json!({"path": "a.txt", "content": "v3\n"}),
+        )?,
+        text_step("t3"),
+    ]));
+    let mut wired = spawn_wired_session(&cfg, provider, None, None).await?;
+    let mut renderer = TerminalRenderer::new(Vec::new(), Theme::new(false), None);
+    for prompt in ["t1", "t2", "t3"] {
+        wired.handle.prompt(prompt).await?;
+        let stop = drive_turn_rendered(
+            &wired.handle,
+            &mut wired.events,
+            &mut renderer,
+            ApprovalHandler::AutoApprove,
+            None,
+        )
+        .await?;
+        assert_eq!(stop, StopReason::EndTurn);
+    }
+    assert_eq!(std::fs::read_to_string(&target)?, "v3\n");
+    let mut ctrl = SessionController::new(wired, cfg, None, None, catalog);
+
+    // 1. File-only rewind to before Turn 2 restores a.txt -> v1.
+    ctrl.execute_slash("rewind", "2 files --confirm", &mut renderer)
+        .await?;
+    assert_eq!(std::fs::read_to_string(&target)?, "v1\n");
+
+    // 2. Chat-only rewind to before Turn 3 drops Turn 3's call from the active branch.
+    // Turn 2's snapshot record must still carry restored_to so a.txt stays Ready, not Conflict.
+    ctrl.execute_slash("rewind", "3", &mut renderer).await?;
+    assert_eq!(ctrl.wired.handle.rewind_points().await?.len(), 2);
+
+    // 3. Owner-readonly file (0o464: group-writable, owner read-only) must be caught as Conflict
+    // during preflight so b.txt is NOT modified partially before failing.
+    std::fs::set_permissions(&sibling, std::fs::Permissions::from_mode(0o464))?;
+    let err = ctrl
+        .execute_slash("rewind", "1 files --confirm", &mut renderer)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("conflict"),
+        "expected preflight conflict for 0o464 file, got: {err}"
+    );
+    assert_eq!(std::fs::read_to_string(&target)?, "v1\n");
+
+    // Restore owner write permission on b.txt, then full rewind to Turn 1 succeeds cleanly!
+    std::fs::set_permissions(&sibling, std::fs::Permissions::from_mode(0o644))?;
+    ctrl.execute_slash("rewind", "1 files --confirm", &mut renderer)
+        .await?;
+    assert_eq!(std::fs::read_to_string(&target)?, "v0\n");
+    assert_eq!(std::fs::read_to_string(&sibling)?, "s0\n");
+    ctrl.wired.shutdown().await;
+    Ok(())
+}

@@ -836,3 +836,119 @@ async fn approver_blocks_yolo_confirmation_reloads_from_disk_and_clamps_bypass_r
     ));
     ctrl.wired.shutdown().await;
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn reload_and_sandbox_hardening_protect_active_reviewer_and_session_dir() {
+    use crate::commands::SandboxPolicyUpdate;
+    use crate::config::load_toml_file;
+    use medal_protocol::PolicyMode;
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempdir().unwrap();
+    let ws = root.path().join("ws");
+    let cfg_path = root.path().join("config.toml");
+    let sessions_dir = root.path().join("sessions");
+    let bin_dir = root.path().join("safe-bin");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let hook_bin = bin_dir.join("rev-hook");
+    std::fs::write(&hook_bin, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&hook_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Start in read-only mode so tempdir is not writable, allowing hook_bin to be trusted,
+    // or use /usr/bin/false which is always outside /tmp.
+    std::fs::write(
+        &cfg_path,
+        "[approval]\nprovider = 'ext'\n[approval.providers.ext]\ntype = 'command'\ncommand = '/usr/bin/false'\n",
+    )
+    .unwrap();
+    let args = [
+        "medal",
+        "--no-skills",
+        "--no-memory",
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--session-dir",
+        sessions_dir.to_str().unwrap(),
+    ];
+    let (mut ctrl, _state) =
+        build_fullscreen_test_session(&cfg_path, &args, load_toml_file(&cfg_path).unwrap()).await;
+    assert_eq!(ctrl.cfg.approval.provider, "ext");
+
+    // 1. Widening extra_writable_paths via reload over the active reviewer's directory is rejected.
+    std::fs::write(
+        &cfg_path,
+        "[sandbox_policy]\nextra_writable_paths = ['/usr/bin']\n[approval]\nprovider = 'ext'\n[approval.providers.ext]\ntype = 'command'\ncommand = '/usr/bin/false'\n",
+    )
+    .unwrap();
+    let widen_err = ctrl.reload_from_disk(None).await.unwrap_err();
+    assert!(
+        widen_err.to_string().contains("outside writable"),
+        "expected writable-root rejection, got: {widen_err}"
+    );
+    assert_eq!(ctrl.cfg.approval.provider, "ext");
+
+    // 2. Malformed config.toml on reload must NOT silently uninstall the active approver.
+    std::fs::write(&cfg_path, "this is = [broken toml\n").unwrap();
+    ctrl.reload_from_disk(None).await.unwrap();
+    assert_eq!(ctrl.cfg.approval.provider, "ext");
+    assert!(
+        ctrl.cfg
+            .config_warnings
+            .iter()
+            .any(|w| w.contains("kept active approval configuration"))
+    );
+
+    // 3. /sandbox allow-write targeting session_dir must be rejected.
+    let sess_err = ctrl
+        .apply_sandbox_policy_update(SandboxPolicyUpdate::AllowWrite(sessions_dir.clone()))
+        .await
+        .unwrap_err();
+    assert!(
+        sess_err.to_string().contains("session storage"),
+        "expected session storage rejection, got: {sess_err}"
+    );
+
+    // 4. Simultaneously setting approval.provider = "human" and sandbox = false succeeds atomically.
+    std::fs::write(
+        &cfg_path,
+        "sandbox = false\n[approval]\nprovider = 'human'\n[approval.providers.ext]\ntype = 'command'\ncommand = '/usr/bin/false'\n",
+    )
+    .unwrap();
+    ctrl.reload_from_disk(None).await.unwrap();
+    assert_eq!(ctrl.cfg.approval.provider, "human");
+    assert_eq!(ctrl.policy_mode, PolicyMode::Standard);
+    assert!(!ctrl.cfg.sandbox_enabled);
+
+    ctrl.wired.shutdown().await;
+
+    // 5. Explicit CLI --approver override is preserved across /config reload.
+    std::fs::write(
+        &cfg_path,
+        "[approval]\nprovider = 'ext'\n[approval.providers.ext]\ntype = 'command'\ncommand = '/usr/bin/false'\n",
+    )
+    .unwrap();
+    let cli_override_args = [
+        "medal",
+        "--no-skills",
+        "--no-memory",
+        "--approver",
+        "human",
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--session-dir",
+        sessions_dir.to_str().unwrap(),
+    ];
+    let (mut ctrl2, _) = build_fullscreen_test_session(
+        &cfg_path,
+        &cli_override_args,
+        load_toml_file(&cfg_path).unwrap(),
+    )
+    .await;
+    assert_eq!(ctrl2.cfg.approval.provider, "human");
+    ctrl2.reload_from_disk(None).await.unwrap();
+    assert_eq!(ctrl2.cfg.approval.provider, "human");
+    ctrl2.wired.shutdown().await;
+}

@@ -193,6 +193,25 @@ impl SessionController {
                         self.cfg.approval.provider
                     )));
                 }
+                if !self.cfg.ephemeral {
+                    let sess_canon = self
+                        .cfg
+                        .session_dir
+                        .canonicalize()
+                        .unwrap_or_else(|_| self.cfg.session_dir.clone());
+                    let norm_canon = normalized
+                        .canonicalize()
+                        .unwrap_or_else(|_| normalized.clone());
+                    if sess_canon.starts_with(&norm_canon)
+                        || self.cfg.session_dir.starts_with(&normalized)
+                    {
+                        return Err(CliError::Config(format!(
+                            "refusing to allow sandbox writes to '{}' because it contains session storage '{}'",
+                            normalized.display(),
+                            self.cfg.session_dir.display()
+                        )));
+                    }
+                }
                 if !next
                     .sandbox_prefs
                     .extra_writable_paths
@@ -541,6 +560,7 @@ impl SessionController {
         }
         self.wired.handle.set_reviewer(router).await?;
         self.cfg.approval = next.approval;
+        self.cfg.explicit_cli_approver = None;
         if next.ephemeral {
             return Ok(());
         }

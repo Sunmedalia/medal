@@ -1166,3 +1166,41 @@ fn live_seatbelt_locks_single_proxy_port_and_protects_medal_config() {
     );
     assert!(!ws.path().join(".medal/skills/pwn.md").exists());
 }
+
+#[test]
+fn explicit_denied_read_paths_protect_custom_session_dir_even_under_tmp_or_workspace() {
+    let root = tempfile::tempdir().unwrap();
+    let ws = root.path().join("ws");
+    let ws_sessions = ws.join("sessions");
+    let tmp_sessions = root.path().join("custom-sessions");
+    std::fs::create_dir_all(&ws_sessions).unwrap();
+    std::fs::create_dir_all(&tmp_sessions).unwrap();
+
+    let sb = SeatbeltSandbox::new(
+        &ws,
+        SeatbeltConfig {
+            denied_read_paths: vec![ws_sessions.clone(), tmp_sessions.clone()],
+            deny_default_secret_reads: false,
+            ..SeatbeltConfig::default()
+        },
+    )
+    .unwrap();
+    let canon_ws_sessions = std::fs::canonicalize(&ws_sessions).unwrap();
+    let canon_tmp_sessions = std::fs::canonicalize(&tmp_sessions).unwrap();
+    assert!(sb.config().denied_read_paths.contains(&canon_ws_sessions));
+    assert!(sb.config().denied_read_paths.contains(&canon_tmp_sessions));
+
+    let profile = try_build_seatbelt_profile(
+        sb.guard.canonical_root(),
+        &sb.config().extra_writable_paths,
+        &sb.config().protected_read_only_subpaths,
+        &sb.config().protected_no_unlink_paths,
+        &sb.config().denied_read_paths,
+        false,
+        false,
+        false,
+    )
+    .unwrap();
+    assert!(profile.contains(&canon_ws_sessions.display().to_string()));
+    assert!(profile.contains(&canon_tmp_sessions.display().to_string()));
+}

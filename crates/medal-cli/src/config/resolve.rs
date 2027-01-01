@@ -273,6 +273,7 @@ pub fn resolve_config_with_auth(
         explicit_cli_provider,
         explicit_cli_effort,
         explicit_cli_mode,
+        explicit_cli_approver: cli.approver.clone(),
         sandbox_enabled,
         sandbox_prefs,
         use_color,

@@ -213,17 +213,37 @@ impl LandlockSandbox {
         }
         config.allow_unix_sockets = allow_sockets;
 
-        if config.denied_read_paths.is_empty() {
-            config.denied_read_paths = default_denied_read_paths(&canon_ws);
-        }
-        config.denied_read_paths.retain(|denied| {
-            let resolved = crate::env::canonicalize_or_parent(denied);
-            !config
+        let extra_denied = std::mem::take(&mut config.denied_read_paths);
+        let mut denied_reads = Vec::new();
+        for (is_explicit, raw) in default_denied_read_paths(&canon_ws)
+            .into_iter()
+            .map(|p| (false, p))
+            .chain(extra_denied.into_iter().map(|p| (true, p)))
+        {
+            let resolved = crate::env::canonicalize_or_parent(&raw);
+            if canon_ws.starts_with(&resolved) || (!is_explicit && resolved.starts_with(&canon_ws))
+            {
+                continue;
+            }
+            if config
                 .allow_read_paths
                 .iter()
                 .any(|allowed| resolved == *allowed || resolved.starts_with(allowed))
-                && !config.allow_unix_sockets.contains(&resolved)
-        });
+                || config.allow_unix_sockets.contains(&resolved)
+            {
+                continue;
+            }
+            if is_explicit
+                && resolved.starts_with(&canon_ws)
+                && !config.protected_read_only_subpaths.contains(&resolved)
+            {
+                config.protected_read_only_subpaths.push(resolved.clone());
+            }
+            if !denied_reads.contains(&resolved) {
+                denied_reads.push(resolved);
+            }
+        }
+        config.denied_read_paths = denied_reads;
         let resolved_denied: Vec<PathBuf> = config
             .denied_read_paths
             .iter()
@@ -1011,5 +1031,42 @@ mod tests {
             SeccompNetworkMode::ProxyPortOnly { port: 45_678 }
         );
         assert!(proxy_plan.apply_landlock);
+    }
+
+    #[test]
+    fn explicit_denied_read_paths_merge_with_defaults_and_protect_workspace_subpath() {
+        let root = tempfile::tempdir().unwrap();
+        let ws = root.path().join("ws");
+        let ws_sessions = ws.join("sessions");
+        let ext_sessions = root.path().join("ext-sessions");
+        std::fs::create_dir_all(&ws_sessions).unwrap();
+        std::fs::create_dir_all(&ext_sessions).unwrap();
+
+        let sb = LandlockSandbox::new(
+            &ws,
+            LandlockConfig {
+                denied_read_paths: vec![ws_sessions.clone(), ext_sessions.clone()],
+                ..LandlockConfig::default()
+            },
+        )
+        .unwrap();
+        let canon_ws_sessions = std::fs::canonicalize(&ws_sessions).unwrap();
+        let canon_ext_sessions = std::fs::canonicalize(&ext_sessions).unwrap();
+        let desc = sb.build_policy_descriptor(false);
+        assert!(
+            desc["denied_read_paths"]
+                .iter()
+                .any(|p| p == &canon_ws_sessions.display().to_string())
+        );
+        assert!(
+            desc["denied_read_paths"]
+                .iter()
+                .any(|p| p == &canon_ext_sessions.display().to_string())
+        );
+        assert!(
+            desc["ro_paths"]
+                .iter()
+                .any(|p| p == &canon_ws_sessions.display().to_string())
+        );
     }
 }

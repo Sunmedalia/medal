@@ -63,6 +63,18 @@ pub(crate) enum Operation {
     Restore(Option<usize>),
 }
 
+fn is_read_only_for_restore(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o200 == 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.permissions().readonly()
+    }
+}
+
 fn current(guard: &WorkspacePathGuard, path: &Path) -> Result<Option<String>, CliError> {
     let full = guard.canonical_root().join(path);
     if guard.validate(path, PathAccess::Write)? != full {
@@ -71,7 +83,7 @@ fn current(guard: &WorkspacePathGuard, path: &Path) -> Result<Option<String>, Cl
     match full.symlink_metadata() {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
-        Ok(meta) if !meta.is_file() || meta.permissions().readonly() => {
+        Ok(meta) if !meta.is_file() || is_read_only_for_restore(&meta) => {
             return Err(CliError::Config("not a writable file".into()));
         }
         Ok(_) => {}
@@ -186,17 +198,18 @@ fn restore(
                     path.display()
                 ))
             })?;
-        let (turn, call) = &change.latest_call;
         let target = change.edit.before.clone().map(|hash| (change.first, hash));
-        store
-            .record_restore(sid, *turn, call, target)
-            .map_err(|err| {
-                CliError::Config(format!(
-                    "restored {} file(s) but could not record progress for {}: {err}",
-                    n + 1,
-                    path.display()
-                ))
-            })?;
+        for (turn, call) in change.calls.iter().rev() {
+            store
+                .record_restore(sid, *turn, call, target.clone())
+                .map_err(|err| {
+                    CliError::Config(format!(
+                        "restored {} file(s) but could not record progress for {}: {err}",
+                        n + 1,
+                        path.display()
+                    ))
+                })?;
+        }
     }
     Ok(batch.len())
 }

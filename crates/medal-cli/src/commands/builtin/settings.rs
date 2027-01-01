@@ -750,6 +750,7 @@ pub(super) async fn handle_approver<S: CommandSink>(
         let reviewer = crate::reviewer::build(ctx.cfg, Some(ctx.catalog), raw)?;
         ctx.handle.set_reviewer(reviewer).await?;
         raw.clone_into(&mut ctx.cfg.approval.provider);
+        ctx.cfg.explicit_cli_approver = None;
     }
     let settings = &ctx.cfg.approval;
     let names = std::iter::once("human")
