@@ -27,6 +27,7 @@ toml_edit.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+futures.workspace = true
 tokio-util.workspace = true
 
 [lints]
