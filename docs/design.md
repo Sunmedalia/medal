@@ -69,9 +69,18 @@ If a provider cannot be configured, the terminal can install a placeholder and p
 for login or model selection. The native client closes the session on failure.
 Both clients stop the session if they cannot apply the required runtime changes.
 
-The CLI and native client use `PreparedSwitch` to prepare a session switch. A same-ID
-reload requires a persisted session in the same directory and workspace. A failed
-preparation leaves the current actor and generation intact.
+The CLI and native client use `SessionChange` to distinguish a new session, a switch
+and a same-ID reload. `PreparedSwitch` holds the state used to resolve the model,
+policy and sandbox. Bootstrap prepares the provider and runtime before publishing
+the new event receiver and advancing its generation. If preparation fails, the
+existing actor and generation remain usable.
+
+A same-ID reload requires a persistent session in the same directory and workspace.
+The idle Core actor checks the session ID, head and log length together using
+`SessionRevision` before transferring its writer lease. An intervening rewind can
+return to the same head with a longer log, so checking only the head would be unsafe.
+A successful handoff retires the original actor. If startup then fails, reopen
+the persisted session. See the [cross-client test](../crates/medal-cli/tests/live_config_guardrails.rs).
 
 Workspace previews project turn boundaries and successful tool calls. The idle actor
 serializes a confirmed restore with turns and session handoffs. Disk sessions record

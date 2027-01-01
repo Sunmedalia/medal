@@ -879,3 +879,63 @@ async fn branch_sync_handles_unavailable_provider_without_retaining_stale_adapte
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn same_session_reload_during_approval_preserves_the_in_flight_turn() -> TestResult {
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let ws = tempdir()?;
+    let dir = tempdir()?;
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        single_tool_step(
+            "write",
+            "write_file",
+            &json!({"path":"approved.txt","content":"ok"}),
+        )?,
+        text_step("completed"),
+    ]));
+    let start = || launch(ws.path(), dir.path(), provider.clone());
+    let mut client = Client::new_session(start()?).await?;
+    let old = client.handle().clone();
+    let id = old.session_id();
+    timeout(Duration::from_secs(10), async {
+        client.prompt("write").await?;
+        let mut approved = false;
+        while let Some(event) = client.events().recv().await {
+            match event {
+                AgentEvent::ApprovalRequested { call_id, .. } => {
+                    let error = client.switch_session(start()?, Some(id)).await.unwrap_err();
+                    assert!(
+                        error.to_string().contains("cannot reload a busy session"),
+                        "{error}"
+                    );
+                    assert_eq!(client.generation(), 0);
+                    assert_eq!(old.branch_state().await?.session_id, id);
+                    client
+                        .approve(call_id, ApprovalDecision::ApproveOnce)
+                        .await?;
+                    approved = true;
+                }
+                AgentEvent::TurnCompleted { stop_reason, .. } => {
+                    assert!(approved);
+                    assert_eq!(stop_reason, StopReason::EndTurn);
+                    return TestResult::Ok(());
+                }
+                AgentEvent::Error { message, .. } => return Err(message.into()),
+                _ => {}
+            }
+        }
+        Err("event stream ended before turn completion".into())
+    })
+    .await??;
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("approved.txt"))?,
+        "ok"
+    );
+    client.switch_session(start()?, Some(id)).await?;
+    assert_eq!(client.generation(), 1);
+    assert!(old.status().await.is_err());
+    client.shutdown().await;
+    Ok(())
+}

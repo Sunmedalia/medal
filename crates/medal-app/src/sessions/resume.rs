@@ -8,6 +8,7 @@ use medal_protocol::{EntryId, PolicyMode, SessionEntry, SessionId, TodoItem};
 use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
+use crate::session::SessionChange;
 use crate::settings::format_policy_mode;
 
 use super::history::resolve_entry_id_prefix;
@@ -152,6 +153,34 @@ pub struct PreparedResume {
     pub settings: ResumedSessionSettings,
 }
 
+/// Mode and sandbox state to install after resolving the target model.
+/// The sandbox baseline is the setting that applies outside YOLO.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResumePolicy {
+    pub mode: PolicyMode,
+    pub sandbox_enabled: bool,
+    pub sandbox_before_yolo: Option<bool>,
+}
+
+impl ResumePolicy {
+    pub fn plan(
+        saved: Option<PolicyMode>,
+        baseline: PolicyMode,
+        sandbox: bool,
+        constraints: crate::settings::PolicyConstraints<'_>,
+        warnings: &mut Vec<String>,
+    ) -> Self {
+        let mode =
+            constraints.restored_mode(saved.unwrap_or(baseline), "resumed session", warnings);
+        let sandbox = constraints.sandbox_lock.unwrap_or(sandbox);
+        Self {
+            mode,
+            sandbox_enabled: mode != PolicyMode::Yolo && sandbox,
+            sandbox_before_yolo: (mode == PolicyMode::Yolo).then_some(sandbox),
+        }
+    }
+}
+
 /// A different session needs a new lease. For a reload, keep the existing actor's
 /// lease until its HEAD and entry count are rechecked at handoff.
 #[derive(Debug)]
@@ -173,7 +202,8 @@ impl PreparedSwitch {
         config: &ResumeConfig,
         overrides: ResumeCliOverrides,
     ) -> Result<Self, AppError> {
-        if current != Some(requested) {
+        let change = SessionChange::plan(current, Some(requested));
+        if !matches!(change, SessionChange::Reload(_)) {
             let prepared =
                 prepare_resume_session_with_entry(store, requested, fork, config, overrides)
                     .await?;
@@ -409,6 +439,38 @@ mod tests {
 
     use super::*;
     use crate::sessions::{export, history};
+
+    #[test]
+    fn resumed_yolo_remembers_the_sandbox_and_respects_launch_constraints() {
+        let mut constraints = crate::settings::PolicyConstraints {
+            read_only: false,
+            sandbox_lock: None,
+            approver: "human",
+        };
+        let mut warnings = Vec::new();
+        for sandbox in [false, true] {
+            let policy = ResumePolicy::plan(
+                Some(PolicyMode::Yolo),
+                PolicyMode::Standard,
+                sandbox,
+                constraints,
+                &mut warnings,
+            );
+            assert_eq!(policy.mode, PolicyMode::Yolo);
+            assert!(!policy.sandbox_enabled);
+            assert_eq!(policy.sandbox_before_yolo, Some(sandbox));
+        }
+        constraints.sandbox_lock = Some(true);
+        let locked = ResumePolicy::plan(None, PolicyMode::Yolo, false, constraints, &mut warnings);
+        assert_eq!(locked.mode, PolicyMode::Standard);
+        assert!(locked.sandbox_enabled);
+        assert_eq!(locked.sandbox_before_yolo, None);
+        assert_eq!(warnings.len(), 1);
+        constraints.read_only = true;
+        let read_only =
+            ResumePolicy::plan(None, PolicyMode::AutoEdit, true, constraints, &mut warnings);
+        assert_eq!(read_only.mode, PolicyMode::Plan);
+    }
 
     #[derive(Debug)]
     struct TestGuard {

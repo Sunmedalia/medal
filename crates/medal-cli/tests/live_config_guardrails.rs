@@ -915,3 +915,85 @@ async fn rejected_setting_and_trust_reload_do_not_persist_to_disk() -> TestResul
     assert!(!trust_path.exists());
     Ok(())
 }
+
+#[tokio::test]
+async fn terminal_and_native_switch_the_same_log_without_leaking_events_or_writers() -> TestResult {
+    use medal_bootstrap::client::{Client, Launch};
+    use medal_core::{SessionStore, StoreError, ThinkingConfig};
+    use medal_protocol::{EntryId, EntryPayload, SessionEntry, SessionId};
+    use medal_store::JsonlSessionStore;
+
+    let root = tempdir()?;
+    let mut ctrl = controller(root.path(), &["--no-sandbox"]).await?;
+    let mut sink = TerminalRenderer::new(Vec::new(), Theme::new(false), None);
+    let store = JsonlSessionStore::new(&ctrl.cfg.session_dir);
+    let id = SessionId::new();
+    let entry = SessionEntry::new(
+        None,
+        10,
+        EntryPayload::SessionCreated {
+            model: ctrl.cfg.model_id.clone(),
+            provider: Some(ctrl.cfg.catalog_entry.provider_id.clone()),
+            system_prompt: "shared session".to_owned(),
+            workspace_root: Some(root.path().display().to_string()),
+            thinking: Some(ThinkingConfig::disabled()),
+            policy_mode: Some(PolicyMode::Plan),
+        },
+    );
+    store.append(&id, &entry).await?;
+    let start = || {
+        let mut launch = Launch::new(ctrl.cfg.clone());
+        launch.provider = Some(ctrl.wired.provider());
+        launch
+    };
+    let first = start();
+    let reload = start();
+    let mut native = Client::resume(first, id).await?;
+    let expected = native.branch_state().await?;
+    assert_eq!(expected.policy_mode, PolicyMode::Plan);
+    let previous = ctrl.wired.handle.clone();
+    assert!(ctrl.switch_session(id, None, &mut sink).await.is_err());
+    assert_eq!(ctrl.session_generation, 0);
+    assert_eq!(ctrl.wired.session_id, previous.session_id());
+    previous.branch_state().await?;
+    native.switch_session(reload, Some(id)).await?;
+    assert_eq!(native.generation(), 1);
+    assert_eq!(native.branch_state().await?, expected);
+    native.shutdown().await;
+
+    ctrl.switch_session(id, None, &mut sink).await?;
+    assert_eq!(ctrl.session_generation, 1);
+    assert!(previous.branch_state().await.is_err());
+    assert_eq!(ctrl.wired.handle.branch_state().await?, expected);
+    let old = ctrl.wired.handle.clone();
+    assert!(
+        ctrl.switch_session(id, Some(EntryId::new()), &mut sink)
+            .await
+            .is_err()
+    );
+    assert_eq!(ctrl.session_generation, 1);
+    assert_eq!(old.branch_state().await?, expected);
+    old.rename_session("before reload").await?;
+    assert_eq!(old.status().await?.title.as_deref(), Some("before reload"));
+    ctrl.switch_session(id, None, &mut sink).await?;
+    assert_eq!(ctrl.session_generation, 2);
+    assert!(old.status().await.is_err());
+    assert_eq!(
+        ctrl.wired.handle.status().await?.title.as_deref(),
+        Some("before reload")
+    );
+    assert!(matches!(
+        ctrl.wired.events.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+    assert!(matches!(
+        store.acquire_write_lock(&id).await,
+        Err(StoreError::SessionBusy { .. })
+    ));
+    ctrl.new_session(None, &mut sink).await?;
+    assert_eq!(ctrl.session_generation, 3);
+    assert_ne!(ctrl.wired.session_id, id);
+    drop(store.acquire_write_lock(&id).await?);
+    ctrl.wired.shutdown().await;
+    Ok(())
+}
