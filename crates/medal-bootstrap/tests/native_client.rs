@@ -1082,3 +1082,203 @@ async fn yolo_transition_updates_sandbox_and_default_prompt_in_one_commit() -> T
     client.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn reload_config_trusts_project_clamps_yolo_and_detects_tampering() -> TestResult {
+    let ws = tempdir()?;
+    let home = tempdir()?;
+    let dir = tempdir()?;
+    std::fs::write(
+        ws.path().join(".medal.toml"),
+        "policy_mode = \"yolo\"\nmax_turn_steps = 7\nstrict_read_before_edit = false\n",
+    )?;
+    std::fs::write(ws.path().join("MEDAL.md"), "native memory v1")?;
+    let skill_dir = ws.path().join(".medal/skills/alpha");
+    std::fs::create_dir_all(&skill_dir)?;
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\ndescription: alpha skill\n---\nAlpha body.",
+    )?;
+
+    let opts = LaunchOptions {
+        no_sandbox: true,
+        mode: None,
+        model: Some("claude-sonnet-5-6".into()),
+        session_dir: Some(dir.path().into()),
+        ..LaunchOptions::new(ws.path())
+    };
+    let mut cfg = resolve_config(&opts, None, None, &ModelCatalog::builtin(), false, |_| None)?;
+    cfg.medal_home = home.path().to_path_buf();
+    cfg.cache_path = home.path().join("cache/models.dev.json");
+    medal_bootstrap::prompt::refresh_context(&mut cfg);
+    let provider = Arc::new(ScriptedProvider::new(vec![text_step("ok")]));
+    let mut cfg_launch = Launch::new(cfg);
+    cfg_launch.provider = Some(Arc::clone(&provider) as Arc<dyn ModelProvider>);
+    cfg_launch.options.interactive = true;
+
+    let mut client = Client::new_session(cfg_launch).await?;
+    assert!(!client.host().config().trust_project_config);
+    let baseline_skills = client.host().config().skills.len();
+
+    // Trusting `.medal.toml` clamps unconfirmed YOLO to Standard, keeps the warning,
+    // persists trust only after commit, and loads memory + skills into the live prompt.
+    let report = client.reload_config(Some(true)).await?;
+    assert!(report.trust_project);
+    assert_eq!(report.memory_files, 1);
+    assert_eq!(report.skills, baseline_skills);
+    assert!(
+        client
+            .host()
+            .config()
+            .skills
+            .iter()
+            .any(|s| s.name == "alpha")
+    );
+    assert!(
+        report.warnings.iter().any(|w| w.contains("yolo")),
+        "expected yolo clamp warning, got: {:?}",
+        report.warnings
+    );
+    assert_eq!(
+        client.branch_state().await?.policy_mode,
+        PolicyMode::Standard
+    );
+    assert_eq!(client.host().config().max_turn_steps, Some(7));
+    assert!(!client.host().config().strict_read_before_edit);
+    assert!(home.path().join("trusted_projects.json").is_file());
+
+    assert_eq!(turn(&mut client, None).await?.0, "ok");
+    let prompts = provider.prompts().await;
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].contains("native memory v1"));
+    assert!(prompts[0].contains("alpha"));
+
+    // Tampering with `.medal.toml` after trust fails closed on reload_config(None).
+    std::fs::write(ws.path().join(".medal.toml"), "max_turn_steps = 2\n")?;
+    let tampered = client.reload_config(None).await?;
+    assert!(!tampered.trust_project);
+    assert!(!client.host().config().trust_project_config);
+    assert_eq!(client.host().config().max_turn_steps, None);
+    assert!(client.host().config().strict_read_before_edit);
+
+    // Explicitly trusting malformed TOML fails without mutating live settings.
+    std::fs::write(
+        ws.path().join(".medal.toml"),
+        "max_turn_steps = [unclosed\n",
+    )?;
+    assert!(client.reload_config(Some(true)).await.is_err());
+    assert!(!client.host().config().trust_project_config);
+
+    // Re-trusting valid config and explicitly revoking trust drops project overrides.
+    std::fs::write(ws.path().join(".medal.toml"), "max_turn_steps = 9\n")?;
+    assert!(client.reload_config(Some(true)).await?.trust_project);
+    assert_eq!(client.host().config().max_turn_steps, Some(9));
+    let revoked = client.reload_config(Some(false)).await?;
+    assert!(!revoked.trust_project);
+    assert!(!client.host().config().trust_project_config);
+    assert_eq!(client.host().config().max_turn_steps, None);
+
+    client.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn refresh_context_updates_memory_and_skills_live_and_rejects_while_busy() -> TestResult {
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let ws = tempdir()?;
+    let home = tempdir()?;
+    let dir = tempdir()?;
+    let opts = LaunchOptions {
+        no_sandbox: true,
+        mode: Some(PolicyMode::Standard),
+        model: Some("claude-sonnet-5-6".into()),
+        session_dir: Some(dir.path().into()),
+        ..LaunchOptions::new(ws.path())
+    };
+    let mut cfg = resolve_config(&opts, None, None, &ModelCatalog::builtin(), false, |_| None)?;
+    cfg.medal_home = home.path().to_path_buf();
+    cfg.cache_path = home.path().join("cache/models.dev.json");
+    medal_bootstrap::prompt::refresh_context(&mut cfg);
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        text_step("turn-1"),
+        text_step("turn-2"),
+        single_tool_step(
+            "ctx-busy",
+            "write_file",
+            &json!({"path":"ctx.txt","content":"ok"}),
+        )?,
+        text_step("turn-3"),
+    ]));
+    let mut cfg_launch = Launch::new(cfg);
+    cfg_launch.provider = Some(Arc::clone(&provider) as Arc<dyn ModelProvider>);
+    cfg_launch.options.interactive = true;
+
+    let mut client = Client::new_session(cfg_launch).await?;
+    let baseline_skills = client.host().config().skills.len();
+
+    // 1. Memory-only refresh uses the prompt-only path.
+    std::fs::write(ws.path().join("MEDAL.md"), "fresh memory note")?;
+    let mem = client.refresh_context().await?;
+    assert!(mem.applied_live);
+    assert_eq!(mem.memory_files, 1);
+    assert_eq!(mem.skills, baseline_skills);
+    assert_eq!(turn(&mut client, None).await?.0, "turn-1");
+
+    // 2. Adding a skill stages and commits tools + prompt together.
+    let beta = ws.path().join(".medal/skills/beta");
+    std::fs::create_dir_all(&beta)?;
+    std::fs::write(
+        beta.join("SKILL.md"),
+        "---\ndescription: beta skill\n---\nBeta body.",
+    )?;
+    let with_skill = client.refresh_context().await?;
+    assert!(with_skill.applied_live);
+    assert_eq!(with_skill.skills, baseline_skills + 1);
+    assert_eq!(turn(&mut client, None).await?.0, "turn-2");
+
+    // 3. Context refresh during an in-flight approval is rejected without mutating live config.
+    let gamma = ws.path().join(".medal/skills/gamma");
+    std::fs::create_dir_all(&gamma)?;
+    std::fs::write(
+        gamma.join("SKILL.md"),
+        "---\ndescription: gamma skill\n---\nGamma body.",
+    )?;
+    timeout(Duration::from_secs(10), async {
+        client.prompt("write").await?;
+        let mut approved = false;
+        while let Some(event) = client.events().recv().await {
+            match event {
+                AgentEvent::ApprovalRequested { call_id, .. } => {
+                    assert!(Box::pin(client.refresh_context()).await.is_err());
+                    assert_eq!(client.host().config().skills.len(), baseline_skills + 1);
+                    client
+                        .approve(call_id, ApprovalDecision::ApproveOnce)
+                        .await?;
+                    approved = true;
+                }
+                AgentEvent::TurnCompleted { stop_reason, .. } => {
+                    assert!(approved);
+                    assert_eq!(stop_reason, StopReason::EndTurn);
+                    return TestResult::Ok(());
+                }
+                AgentEvent::Error { message, .. } => return Err(message.into()),
+                _ => {}
+            }
+        }
+        Err("event stream ended before turn completion".into())
+    })
+    .await??;
+
+    // 4. Once idle, context refresh succeeds and picks up gamma.
+    let after = client.refresh_context().await?;
+    assert_eq!(after.skills, baseline_skills + 2);
+
+    let prompts = provider.prompts().await;
+    assert!(prompts[0].contains("fresh memory note"));
+    assert!(!prompts[0].contains("beta"));
+    assert!(prompts[1].contains("beta"));
+    client.shutdown().await;
+    Ok(())
+}

@@ -20,33 +20,8 @@ use checks::{
 };
 
 pub use checks::classify_macos_seatbelt_health;
+pub use medal_app::StartupIssue;
 pub use repair::execute_local_repair;
-
-/// 启动期宽松加载阶段捕获的可修复配置文件或缓存问题。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StartupIssue {
-    /// 全局 `~/.medal/config.toml` 解析或读取失败。
-    InvalidGlobalConfig {
-        /// 出错文件路径。
-        path: PathBuf,
-        /// 解析或读取错误详情。
-        error: String,
-    },
-    /// 全局 `~/.medal/auth.json` 解析或读取失败。
-    InvalidAuthFile {
-        /// 出错文件路径。
-        path: PathBuf,
-        /// 解析或读取错误详情。
-        error: String,
-    },
-    /// 本地 `~/.medal/cache/models.dev.json` 损坏。
-    CorruptedCatalogCache {
-        /// 缓存文件路径。
-        path: PathBuf,
-        /// 解析错误详情。
-        error: String,
-    },
-}
 
 /// 诊断条目的严重等级。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

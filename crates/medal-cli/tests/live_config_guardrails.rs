@@ -1086,3 +1086,34 @@ async fn rejected_memory_refresh_keeps_live_configuration_and_retries_on_new() -
     ctrl.wired.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn trusting_yolo_project_config_clamps_mode_and_preserves_warning() -> TestResult {
+    let root = tempdir()?;
+    fs::write(
+        root.path().join(".medal.toml"),
+        "policy_mode = \"yolo\"\nbogus_unknown_key = 1\n",
+    )?;
+    let mut ctrl = controller(root.path(), &["--no-sandbox", "--ephemeral"]).await?;
+    assert!(!ctrl.yolo_confirmed);
+    ctrl.reload_from_disk(Some(true)).await?;
+    assert_eq!(ctrl.policy_mode, PolicyMode::Standard);
+    assert!(
+        ctrl.cfg
+            .config_warnings
+            .iter()
+            .any(|w| w.contains("bogus_unknown_key")),
+        "expected unknown-key warning, got: {:?}",
+        ctrl.cfg.config_warnings
+    );
+    assert!(
+        ctrl.cfg
+            .config_warnings
+            .iter()
+            .any(|w| w.contains("yolo") && w.contains("clamped")),
+        "expected yolo clamp warning to be preserved, got: {:?}",
+        ctrl.cfg.config_warnings
+    );
+    ctrl.wired.shutdown().await;
+    Ok(())
+}

@@ -60,6 +60,9 @@ synchronous control updates whose caller has cancelled are skipped.
 Resolve `LaunchOptions` with the catalog, trusted configuration and credential sources,
 then pass a `Launch` to `Client::new_session` or `Client::resume`. Supply the same catalog,
 configuration layers and auth store in the wiring options for subsequent switches.
+Clients can reload disk configuration and project trust via `reload_config` and refresh
+memory files and skills via `refresh_context`; both share `medal_bootstrap::reload` with
+the CLI and persist `trusted_projects.json` only after Core commits the runtime update.
 Each client owns a single event receiver. Drain it during turns, respond to approvals and
 questions, confirm file restores with the user and call `shutdown` before dropping
 the session. Switching to another session increments the generation only after readiness.

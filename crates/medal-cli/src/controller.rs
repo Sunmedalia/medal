@@ -27,18 +27,15 @@ use crate::commands::{
     discover_custom_commands,
 };
 use crate::config::{
-    ApiKeySource, CustomModelConfig, FileConfig, ResolvedConfig, ResumeConfig, SandboxPreferences,
-    TuiPreferences, default_trusted_projects_path, edit_config_field, edit_config_fields,
-    load_project_config_with_trust, load_toml_file, load_toml_file_lenient, parse_policy_mode,
-    parse_thinking_spec, persist_tui_setting_show_live_thinking, record_project_config_trust_at,
-    resolve_live_target, revoke_project_config_trust_at,
+    ApiKeySource, CustomModelConfig, FileConfig, ResolvedConfig, SandboxPreferences,
+    edit_config_field, edit_config_fields, load_toml_file, parse_policy_mode, parse_thinking_spec,
+    persist_tui_setting_show_live_thinking, resolve_live_target,
 };
 use crate::doctor::{StartupIssue, collect_diagnostics_async, execute_local_repair};
 use crate::editor::{CompletionSnapshot, SharedCompletionState};
 use crate::error::CliError;
 use crate::render::{CommandSink, format_policy_mode};
 use crate::wiring::WiredSession;
-use medal_bootstrap::prompt::refresh_context;
 use medal_bootstrap::wiring::{ProviderUpdate, RuntimeChange};
 
 /// 交互会话的统一前端无关控制器。
@@ -664,37 +661,29 @@ impl SessionController {
     }
 
     async fn reload_memory_with(&mut self, enabled: bool) -> (usize, bool) {
-        let mut next = self.cfg.clone();
-        next.load_project_memory = enabled;
-        next.policy_mode = self.policy_mode;
-        refresh_context(&mut next);
+        let next =
+            medal_bootstrap::reload::prepare_context_refresh(&self.cfg, self.policy_mode, enabled);
         let count = next.memory_files.len();
-        let result = if next.skills == self.cfg.skills {
-            // A memory-only change needs no new provider or tool registry.
-            self.wired
-                .handle
-                .update_system_prompt(next.system_prompt.clone())
-                .await
-                .map(|()| self.cfg = next)
-                .map_err(CliError::from)
-        } else {
-            let change = RuntimeChange::new(
-                next,
-                medal_app::ChangeKind::RestoreBranch,
-                ProviderUpdate::Keep,
-            )
-            .with_prompt_refresh();
-            Box::pin(self.apply_runtime(change, self.wiring_options()))
-                .await
-                .map(drop)
-        };
-        if let Err(err) = result {
-            tracing::warn!(%err, "live memory refresh refused; retry on /new");
-            self.pending_memory_reload = Some(enabled);
-            return (count, false);
+        let opts = self.wiring_options();
+        match Box::pin(medal_bootstrap::reload::apply_context_refresh(
+            &mut self.wired,
+            &mut self.cfg,
+            next,
+            &opts,
+        ))
+        .await
+        {
+            Ok(_) => {
+                self.policy_mode = self.cfg.policy_mode;
+                self.publish_commands();
+                (count, true)
+            }
+            Err(err) => {
+                tracing::warn!(%err, "live memory refresh refused; retry on /new");
+                self.pending_memory_reload = Some(enabled);
+                (count, false)
+            }
         }
-        self.publish_commands();
-        (count, true)
     }
 
     fn publish_commands(&mut self) {
