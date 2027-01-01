@@ -155,12 +155,19 @@ pub fn edit_config_fields(
     edits: &[(&str, Option<&str>)],
     cfg: &FileConfig,
 ) -> Result<FileConfig, CliError> {
+    let before = read_config(path)?;
+    let (body, parsed) = render_fields(path, before.as_deref().unwrap_or_default(), edits, cfg)?;
+    replace_config(path, before.as_deref(), Some(&body))?;
+    Ok(parsed)
+}
+
+fn render_fields(
+    path: &Path,
+    raw: &str,
+    edits: &[(&str, Option<&str>)],
+    cfg: &FileConfig,
+) -> Result<(String, FileConfig), CliError> {
     use toml_edit::DocumentMut;
-    let raw = match std::fs::read_to_string(path) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e.into()),
-    };
     let mut doc = raw
         .parse::<DocumentMut>()
         .map_err(|e| CliError::Parse(e.to_string()))?;
@@ -199,8 +206,102 @@ pub fn edit_config_fields(
     }
     let body = doc.to_string();
     let parsed = toml::from_str(&body).map_err(|e| CliError::Parse(e.to_string()))?;
-    write_toml(path, &body)?;
-    Ok(parsed)
+    Ok((body, parsed))
+}
+
+/// Stage an edit without publishing a file or changing the host's cached layer.
+pub fn stage_config_field(
+    path: &Path,
+    key: &str,
+    subkey: Option<&str>,
+    cfg: &FileConfig,
+) -> Result<(FileConfig, medal_core::RuntimeWrite), CliError> {
+    ConfigEdit::read(path)?.field(key, subkey, cfg)
+}
+
+/// Keep the original bytes through read-modify-write so concurrent edits to
+/// lists or custom model entries cannot be lost between parsing and staging.
+pub(crate) struct ConfigEdit<'a> {
+    path: &'a Path,
+    before: Option<String>,
+}
+
+impl<'a> ConfigEdit<'a> {
+    pub(crate) fn read(path: &'a Path) -> Result<Self, CliError> {
+        Ok(Self {
+            path,
+            before: read_config(path)?,
+        })
+    }
+
+    pub(crate) fn parsed(&self) -> Result<Option<FileConfig>, CliError> {
+        self.before
+            .as_deref()
+            .map(|raw| parse_toml_str(self.path, raw))
+            .transpose()
+    }
+
+    pub(crate) fn field(
+        self,
+        key: &str,
+        subkey: Option<&str>,
+        cfg: &FileConfig,
+    ) -> Result<(FileConfig, medal_core::RuntimeWrite), CliError> {
+        let path = self.path;
+        self.stage(|raw| render_fields(path, raw, &[(key, subkey)], cfg))
+    }
+
+    pub(crate) fn stage(
+        self,
+        render: impl FnOnce(&str) -> Result<(String, FileConfig), CliError>,
+    ) -> Result<(FileConfig, medal_core::RuntimeWrite), CliError> {
+        let before = self.before;
+        let (after, parsed) = render(before.as_deref().unwrap_or_default())?;
+        let path = self.path.to_owned();
+        let replace = |path: &Path, expected: Option<&str>, new: Option<&str>| {
+            replace_config(path, expected, new).map_err(|e| medal_core::CoreError::Config {
+                message: e.to_string(),
+            })
+        };
+        Ok((
+            parsed,
+            medal_core::RuntimeWrite::new(move || {
+                replace(&path, before.as_deref(), Some(&after))?;
+                Ok(move || replace(&path, Some(&after), before.as_deref()))
+            }),
+        ))
+    }
+}
+
+fn read_config(path: &Path) -> Result<Option<String>, CliError> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => Ok(Some(raw)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn replace_config(path: &Path, expected: Option<&str>, new: Option<&str>) -> Result<(), CliError> {
+    let parent = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(parent.join(".medal-config.lock"))?;
+    let mut lock = fd_lock::RwLock::new(lock);
+    let _guard = lock.try_write()?;
+    if read_config(path)?.as_deref() != expected {
+        return Err(CliError::Config(format!(
+            "{} changed during update. Reload and retry",
+            path.display()
+        )));
+    }
+    match new {
+        Some(body) => write_toml(path, body),
+        None => Ok(std::fs::remove_file(path)?),
+    }
 }
 
 fn write_toml(path: &Path, body: &str) -> Result<(), CliError> {

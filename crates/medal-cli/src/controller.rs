@@ -589,6 +589,17 @@ impl SessionController {
         target: PolicyMode,
         renderer: &mut S,
     ) -> Result<(), CliError> {
+        for event in Box::pin(self.commit_policy_mode(target, None)).await? {
+            renderer.render_event(&event)?;
+        }
+        Ok(())
+    }
+
+    async fn commit_policy_mode(
+        &mut self,
+        target: PolicyMode,
+        write: Option<medal_core::RuntimeWrite>,
+    ) -> Result<Vec<medal_protocol::AgentEvent>, CliError> {
         let previous = self.policy_mode;
         if let medal_app::settings::PolicyChange::Reconfigure {
             sandbox_enabled,
@@ -602,8 +613,11 @@ impl SessionController {
             let mut next = self.cfg.clone();
             next.policy_mode = target;
             next.sandbox_enabled = sandbox_enabled;
-            let change =
+            let mut change =
                 RuntimeChange::new(next, medal_app::ChangeKind::Reload, ProviderUpdate::Keep);
+            if let Some(write) = write {
+                change = change.with_write(write);
+            }
             let events = Box::pin(self.apply_runtime(change, self.wiring_options())).await?;
             self.sandbox_before_yolo = sandbox_before_yolo;
             if target != PolicyMode::Yolo {
@@ -616,20 +630,18 @@ impl SessionController {
             } else {
                 target
             });
-            for event in events {
-                renderer.render_event(&event)?;
-            }
-            return Ok(());
+            return Ok(events);
         }
-        let event = medal_app::apply_policy_mode(
+        let event = medal_app::settings::apply_policy_mode_with_write(
             &self.wired.handle,
             target,
             &mut self.cfg.policy_mode,
             &mut self.policy_mode,
             &mut self.previous_non_plan_mode,
+            write,
         )
         .await?;
-        renderer.render_event(&event)
+        Ok(vec![event])
     }
 
     /// 运行期动态切换推理思考深度（供自定义命令 `effort` 临时切换与恢复使用）。

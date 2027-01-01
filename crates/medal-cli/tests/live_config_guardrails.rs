@@ -1117,3 +1117,46 @@ async fn trusting_yolo_project_config_clamps_mode_and_preserves_warning() -> Tes
     ctrl.wired.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn failed_settings_write_preserves_controller_runtime_and_disk() -> TestResult {
+    let root = tempdir()?;
+    let path = root.path().join("config.toml");
+    let original = "# retain this\nmax_tokens = 1024\n";
+    fs::write(&path, original)?;
+    let mut ctrl = controller(root.path(), &["--no-sandbox"]).await?;
+    let mut sink = TerminalRenderer::new(Vec::new(), Theme::new(false), None);
+    let before = ctrl.wired.handle.snapshot().await?;
+    // An unopenable lock deterministically fails after preparation, even as root.
+    let lock = root.path().join(".medal-config.lock");
+    fs::create_dir(&lock)?;
+    for (key, value) in [
+        ("max_tokens", "512"),
+        ("policy_mode", "plan"),
+        ("effort", "high"),
+    ] {
+        assert!(
+            ctrl.apply_and_save_setting(key, value, &mut sink)
+                .await
+                .is_err()
+        );
+        let after = ctrl.wired.handle.snapshot().await?;
+        assert_eq!(after.head_entry_id, before.head_entry_id);
+        assert_eq!(after.policy_mode, before.policy_mode);
+        assert_eq!(after.thinking, before.thinking);
+        assert_eq!(ctrl.cfg.thinking, before.thinking);
+        assert_eq!(ctrl.policy_mode, before.policy_mode);
+        assert_eq!(ctrl.cfg.max_tokens, 1024);
+        assert_eq!(fs::read_to_string(&path)?, original);
+    }
+    fs::remove_dir(&lock)?;
+    ctrl.apply_and_save_setting("max_tokens", "512", &mut sink)
+        .await?;
+    assert_eq!(ctrl.cfg.max_tokens, 512);
+    assert_eq!(
+        load_toml_file(&path)?.and_then(|cfg| cfg.max_tokens),
+        Some(512)
+    );
+    ctrl.wired.shutdown().await;
+    Ok(())
+}

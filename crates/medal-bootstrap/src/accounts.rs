@@ -5,10 +5,7 @@ use std::path::Path;
 pub use medal_app::auth::ProviderAuthUpdate;
 use medal_app::{
     ChangeKind,
-    auth::{
-        AuthStore, StoredCredential, load_auth_store_lenient, normalize_provider_id,
-        save_auth_store, validate_http_url,
-    },
+    auth::{AuthEdit, AuthStore, StoredCredential, normalize_provider_id, validate_http_url},
 };
 use medal_core::{ThinkingConfig, ThinkingMode};
 use medal_protocol::PolicyMode;
@@ -17,7 +14,10 @@ use medal_provider::ModelCatalog;
 use crate::{
     config::{ResolvedConfig, resolve_live_target},
     error::CliError,
-    settings::{ConfigStore, persist_active_default_model_best_effort, register_custom_model},
+    settings::{
+        ConfigStore, add_catalog_model, custom_model_config,
+        persist_active_default_model_best_effort,
+    },
     wiring::{ProviderUpdate, RuntimeChange, SessionWiringOptions, WiredSession},
 };
 
@@ -55,18 +55,7 @@ pub struct AuthChange {
 
 /// Load `auth.json` for editing, refusing relative HOME or malformed files.
 pub fn load_auth_for_edit(auth_path: &Path) -> Result<AuthStore, CliError> {
-    if !auth_path.is_absolute() {
-        return Err(CliError::Config(
-            "editing credentials requires an absolute HOME".into(),
-        ));
-    }
-    let (store, error) = load_auth_store_lenient(auth_path);
-    if let Some(error) = error {
-        return Err(CliError::Config(format!(
-            "cannot edit auth.json: {error}; run /doctor fix first"
-        )));
-    }
-    Ok(store)
+    Ok(AuthEdit::load(auth_path)?.0)
 }
 
 /// Pick the preferred default model when switching to a newly authenticated provider.
@@ -90,7 +79,7 @@ pub fn pick_default_model_for_provider(
 pub async fn save_provider_auth(
     ctx: &mut AuthContext<'_>,
     update: ProviderAuthUpdate,
-    on_auth_saved: impl FnOnce(&str, bool, &mut ModelCatalog),
+    prepare_catalog: impl FnOnce(&str, bool, &mut ModelCatalog),
 ) -> Result<AuthChange, CliError> {
     let pid = normalize_provider_id(&update.provider_id);
     if pid.is_empty() {
@@ -98,7 +87,7 @@ pub async fn save_provider_auth(
     }
     let cleaned_url = validate_http_url(update.base_url.as_deref())?;
 
-    let mut auth = load_auth_for_edit(ctx.auth_path)?;
+    let (mut auth, edit) = AuthEdit::load(ctx.auth_path)?;
     let updated_cred = auth.credential_for_update(
         &pid,
         update.api_key.as_deref(),
@@ -111,9 +100,10 @@ pub async fn save_provider_auth(
         != updated_cred.base_url()
         || existing.and_then(StoredCredential::protocol) != updated_cred.protocol();
     auth.insert(&pid, updated_cred);
-    save_auth_store(ctx.auth_path, &auth)?;
-    *ctx.auth_store = auth;
-    on_auth_saved(&pid, endpoint_or_protocol_changed, ctx.catalog);
+    let mut opts = wiring_options(ctx);
+    let mut catalog = ctx.catalog.clone();
+    prepare_catalog(&pid, endpoint_or_protocol_changed, &mut catalog);
+    let mut write = edit.prepare(&auth)?;
 
     let custom_model_id = update
         .default_model
@@ -124,20 +114,19 @@ pub async fn save_provider_auth(
     if update.is_custom
         && let Some(ref mid) = custom_model_id
     {
-        register_custom_model(
-            ctx.cfg,
-            &mut ctx.store,
-            ctx.catalog,
+        write = stage_custom_model(ctx, &mut opts, &pid, mid, write)?;
+        add_catalog_model(
+            &mut catalog,
             &pid,
             mid,
             cleaned_url.as_deref(),
             update.protocol,
-        )?;
+        );
     }
 
     let target_model = custom_model_id.or_else(|| {
         if !ctx.provider_ready && ctx.cfg.catalog_entry.provider_id != pid {
-            pick_default_model_for_provider(ctx.catalog, &pid)
+            pick_default_model_for_provider(&catalog, &pid)
         } else {
             None
         }
@@ -151,13 +140,13 @@ pub async fn save_provider_auth(
     );
     let mut next_cfg = resolve_live_target(
         ctx.cfg,
-        ctx.store.global_cfg.as_ref(),
-        ctx.store.project_cfg.as_ref(),
-        ctx.catalog,
+        opts.global_cfg.as_ref(),
+        opts.project_cfg.as_ref(),
+        &catalog,
         Some(provider),
         spec,
         ctx.cfg.thinking.effort,
-        ctx.auth_store,
+        &auth,
         |k| std::env::var(k).ok(),
     )?;
     next_cfg.policy_mode = ctx.policy_mode;
@@ -166,9 +155,9 @@ pub async fn save_provider_auth(
     }
 
     let provider_update = select_save_provider_update(ctx.provider_policy, &pid, &next_cfg);
-    let opts = wiring_options(ctx);
-    let change = RuntimeChange::new(next_cfg, ChangeKind::Reload, provider_update);
-    let applied = Box::pin(change.apply(ctx.wired, ctx.cfg, &opts)).await?;
+    let change =
+        RuntimeChange::new(next_cfg, ChangeKind::Reload, provider_update).with_write(write);
+    let applied = Box::pin(commit_auth(ctx, opts, auth, catalog, change)).await?;
     let now_ready = applied.provider_ready.unwrap_or(ctx.provider_ready);
     if now_ready
         && (!ctx.provider_ready
@@ -193,26 +182,27 @@ pub async fn save_provider_auth(
 pub async fn remove_provider_auth(
     ctx: &mut AuthContext<'_>,
     provider_id: &str,
-    on_auth_saved: impl FnOnce(&str, &mut ModelCatalog),
+    prepare_catalog: impl FnOnce(&str, &mut ModelCatalog),
 ) -> Result<Option<AuthChange>, CliError> {
     let pid = normalize_provider_id(provider_id);
-    let mut auth = load_auth_for_edit(ctx.auth_path)?;
+    let (mut auth, edit) = AuthEdit::load(ctx.auth_path)?;
     if !auth.remove(&pid) {
         return Ok(None);
     }
-    save_auth_store(ctx.auth_path, &auth)?;
-    *ctx.auth_store = auth;
-    on_auth_saved(&pid, ctx.catalog);
+    let opts = wiring_options(ctx);
+    let mut catalog = ctx.catalog.clone();
+    prepare_catalog(&pid, &mut catalog);
+    let write = edit.prepare(&auth)?;
 
     let mut next_cfg = resolve_live_target(
         ctx.cfg,
-        ctx.store.global_cfg.as_ref(),
-        ctx.store.project_cfg.as_ref(),
-        ctx.catalog,
+        opts.global_cfg.as_ref(),
+        opts.project_cfg.as_ref(),
+        &catalog,
         Some(&ctx.cfg.catalog_entry.provider_id),
         &ctx.cfg.catalog_entry.model_id,
         ctx.cfg.thinking.effort,
-        ctx.auth_store,
+        &auth,
         |k| std::env::var(k).ok(),
     )?;
     next_cfg.policy_mode = ctx.policy_mode;
@@ -221,9 +211,9 @@ pub async fn remove_provider_auth(
     }
 
     let provider_update = select_remove_provider_update(ctx.provider_policy, &pid, &next_cfg);
-    let opts = wiring_options(ctx);
-    let change = RuntimeChange::new(next_cfg, ChangeKind::Reload, provider_update);
-    let applied = Box::pin(change.apply(ctx.wired, ctx.cfg, &opts)).await?;
+    let change =
+        RuntimeChange::new(next_cfg, ChangeKind::Reload, provider_update).with_write(write);
+    let applied = Box::pin(commit_auth(ctx, opts, auth, catalog, change)).await?;
     let now_ready = applied.provider_ready.unwrap_or(ctx.provider_ready);
     if !ctx.cfg.ephemeral
         && ctx.cfg.explicit_config_path.is_none()
@@ -255,12 +245,49 @@ pub async fn remove_provider_auth(
     }))
 }
 
+fn stage_custom_model(
+    ctx: &AuthContext<'_>,
+    opts: &mut SessionWiringOptions,
+    pid: &str,
+    mid: &str,
+    mut write: medal_core::RuntimeWrite,
+) -> Result<medal_core::RuntimeWrite, CliError> {
+    let (current, edit) = ctx.store.edit(ctx.cfg)?;
+    if let Some(glob) = custom_model_config(current, pid, mid) {
+        let (saved, config_write) = edit.field("models", Some(mid), &glob)?;
+        if ctx.cfg.explicit_config_path.is_some() {
+            opts.project_cfg = Some(saved);
+        } else {
+            opts.global_cfg = Some(saved);
+        }
+        write = config_write.then(write);
+    }
+    Ok(write)
+}
+
+async fn commit_auth(
+    ctx: &mut AuthContext<'_>,
+    mut opts: SessionWiringOptions,
+    auth: AuthStore,
+    catalog: ModelCatalog,
+    change: RuntimeChange,
+) -> Result<crate::wiring::AppliedChange, CliError> {
+    opts.catalog = Some(catalog.clone());
+    opts.auth_store = Some(auth.clone());
+    let applied = Box::pin(change.apply(ctx.wired, ctx.cfg, &opts)).await?;
+    *ctx.auth_store = auth;
+    *ctx.catalog = catalog;
+    *ctx.store.global_cfg = opts.global_cfg;
+    *ctx.store.project_cfg = opts.project_cfg;
+    Ok(applied)
+}
+
 fn wiring_options(ctx: &AuthContext<'_>) -> SessionWiringOptions {
     SessionWiringOptions {
         interactive: ctx.wired.is_interactive(),
         auto_title: ctx.wired.is_auto_title_enabled(),
-        catalog: Some(ctx.catalog.clone()),
-        auth_store: Some(ctx.auth_store.clone()),
+        catalog: None,
+        auth_store: None,
         global_cfg: ctx.store.global_cfg.clone(),
         project_cfg: ctx.store.project_cfg.clone(),
     }

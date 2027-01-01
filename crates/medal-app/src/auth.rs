@@ -17,7 +17,7 @@ const AUTH_STORE_VERSION: u32 = 1;
 const DEFAULT_KEYCHAIN_SERVICE: &str = "medal-cli";
 
 /// 保存或更新提供商凭据与端点参数的请求（供 CLI 与原生客户端共用）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ProviderAuthUpdate {
     pub provider_id: String,
     pub api_key: Option<String>,
@@ -25,6 +25,15 @@ pub struct ProviderAuthUpdate {
     pub protocol: Option<WireProtocol>,
     pub default_model: Option<String>,
     pub is_custom: bool,
+}
+
+impl fmt::Debug for ProviderAuthUpdate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProviderAuthUpdate")
+            .field("provider_id", &self.provider_id)
+            .field("is_custom", &self.is_custom)
+            .finish_non_exhaustive()
+    }
 }
 
 /// 校验并清理可选的 HTTP(S) `base_url`：去除首尾空白，非空时必须以 `http://` 或 `https://` 开头。
@@ -372,10 +381,14 @@ pub fn load_auth_store_lenient(path: &Path) -> (AuthStore, Option<String>) {
             );
         }
     };
+    parse_auth(path, &raw)
+}
+
+fn parse_auth(path: &Path, raw: &str) -> (AuthStore, Option<String>) {
     if raw.trim().is_empty() {
         return (AuthStore::default(), None);
     }
-    match serde_json::from_str::<AuthStore>(&raw) {
+    match serde_json::from_str::<AuthStore>(raw) {
         Ok(mut parsed) => {
             let normalized = parsed
                 .providers
@@ -398,6 +411,78 @@ pub fn load_auth_store_lenient(path: &Path) -> (AuthStore, Option<String>) {
 
 /// 以排他 `flock` 写锁、原子临时文件与 Unix `0600` 权限将凭据存储写入磁盘。
 pub fn save_auth_store(path: &Path, store: &AuthStore) -> Result<(), AppError> {
+    write_auth(path, Expected::Any, Some(&serialize_auth(store)?))
+}
+
+fn serialize_auth(store: &AuthStore) -> Result<String, AppError> {
+    let mut payload = serde_json::to_string_pretty(store)
+        .map_err(|err| AppError::Parse(format!("failed to serialize auth store: {err}")))?;
+    payload.push('\n');
+
+    Ok(payload)
+}
+
+fn read_snapshot(path: &Path) -> Result<Option<String>, AppError> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => Ok(Some(raw)),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Prepare a credential edit against a single snapshot. Compare both the write
+/// and any rollback under the same exclusive lock used by `save_auth_store`.
+pub struct AuthEdit {
+    path: PathBuf,
+    before: Option<String>,
+}
+
+impl std::fmt::Debug for AuthEdit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AuthEdit(..)")
+    }
+}
+impl AuthEdit {
+    pub fn load(path: &Path) -> Result<(AuthStore, Self), AppError> {
+        if !path.is_absolute() {
+            return Err(AppError::Config(
+                "editing credentials requires an absolute HOME".into(),
+            ));
+        }
+        let path = path.to_owned();
+        let before = read_snapshot(&path)?;
+        let (auth, error) = parse_auth(&path, before.as_deref().unwrap_or_default());
+        if let Some(error) = error {
+            return Err(AppError::Config(format!(
+                "cannot edit auth.json: {error}; run /doctor fix first"
+            )));
+        }
+        Ok((auth, Self { path, before }))
+    }
+    pub fn prepare(self, store: &AuthStore) -> Result<medal_core::RuntimeWrite, AppError> {
+        let Self { path, before } = self;
+        let after = serialize_auth(store)?;
+        let config_error = |e: AppError| medal_core::CoreError::Config {
+            message: e.to_string(),
+        };
+        Ok(medal_core::RuntimeWrite::new(move || {
+            write_auth(&path, Expected::Snapshot(before.as_deref()), Some(&after))
+                .map_err(config_error)?;
+            Ok(move || {
+                write_auth(&path, Expected::Snapshot(Some(&after)), before.as_deref())
+                    .map_err(config_error)
+            })
+        }))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Expected<'a> {
+    Any,
+    Snapshot(Option<&'a str>),
+}
+
+fn write_auth(path: &Path, expected: Expected<'_>, payload: Option<&str>) -> Result<(), AppError> {
     if !path.is_absolute() {
         return Err(AppError::Config(
             "saving credentials requires an absolute HOME".into(),
@@ -417,12 +502,23 @@ pub fn save_auth_store(path: &Path, store: &AuthStore) -> Result<(), AppError> {
     }
 
     let mut lock_file = open_auth_lock_file(path)?;
-    let _write_guard = lock_file.write()?;
+    let _write_guard = match expected {
+        Expected::Any => lock_file.write()?,
+        Expected::Snapshot(_) => lock_file.try_write()?,
+    };
 
-    let mut payload = serde_json::to_string_pretty(store)
-        .map_err(|err| AppError::Parse(format!("failed to serialize auth store: {err}")))?;
-    payload.push('\n');
-
+    if let Expected::Snapshot(expected) = expected {
+        let current = read_snapshot(path)?;
+        if current.as_deref() != expected {
+            return Err(AppError::Config(
+                "auth.json changed during update. Retry with fresh credentials".into(),
+            ));
+        }
+    }
+    let Some(payload) = payload else {
+        std::fs::remove_file(path)?;
+        return Ok(());
+    };
     let mut tmp = NamedTempFile::new_in(parent)?;
     #[cfg(unix)]
     {
@@ -687,6 +783,20 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[test]
+    fn credential_update_debug_omits_secrets_and_endpoints() {
+        let update = ProviderAuthUpdate {
+            provider_id: "openai".into(),
+            api_key: Some("secret-key".into()),
+            base_url: Some("https://private.example".into()),
+            protocol: None,
+            default_model: None,
+            is_custom: false,
+        };
+        let debug = format!("{update:?}");
+        assert!(!debug.contains("secret-key") && !debug.contains("private.example"));
+    }
 
     #[test]
     fn roundtrip_save_masks_debug_and_handles_corrupted_json() {

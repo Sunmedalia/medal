@@ -14,8 +14,8 @@ use medal_provider::{CatalogModelEntry, ModelCatalog};
 
 use crate::{
     config::{
-        CustomModelConfig, FileConfig, ResolvedConfig, edit_config_field, edit_config_fields,
-        load_toml_file, save_approver,
+        ConfigEdit, CustomModelConfig, FileConfig, ResolvedConfig, edit_config_field,
+        edit_config_fields, render_approver_config,
     },
     error::CliError,
     reviewer::Reviewer,
@@ -41,24 +41,39 @@ impl ConfigStore<'_> {
 
     /// Load the active settings file for editing (checks absolute HOME and explicit config existence).
     pub fn load_for_edit(&self, cfg: &ResolvedConfig) -> Result<FileConfig, CliError> {
+        Ok(self.edit(cfg)?.0)
+    }
+
+    pub(crate) fn edit<'a>(
+        &'a self,
+        cfg: &'a ResolvedConfig,
+    ) -> Result<(FileConfig, ConfigEdit<'a>), CliError> {
         if cfg.explicit_config_path.is_none() && !self.global_config_path.is_absolute() {
             return Err(CliError::Config(
                 "editing global settings requires an absolute HOME".into(),
             ));
         }
         let path = self.settings_path(cfg);
-        match load_toml_file(path)? {
-            Some(config) => Ok(config),
+        let edit = ConfigEdit::read(path)?;
+        match edit.parsed()? {
+            Some(config) => Ok((config, edit)),
             None if cfg.explicit_config_path.is_some() => Err(CliError::Config(format!(
                 "explicit config '{}' is missing",
                 path.display()
             ))),
-            None => Ok(FileConfig::default()),
+            None => Ok((FileConfig::default(), edit)),
         }
     }
 
     /// Load the active settings file, refusing to overwrite a global config with syntax errors.
     pub fn load_writable(&self, cfg: &ResolvedConfig) -> Result<FileConfig, CliError> {
+        Ok(self.writable_edit(cfg)?.0)
+    }
+
+    fn writable_edit<'a>(
+        &'a self,
+        cfg: &'a ResolvedConfig,
+    ) -> Result<(FileConfig, ConfigEdit<'a>), CliError> {
         if let Some(StartupIssue::InvalidGlobalConfig { path, .. }) = self
             .startup_issues
             .iter()
@@ -69,7 +84,7 @@ impl ConfigStore<'_> {
                 path.display()
             )));
         }
-        self.load_for_edit(cfg)
+        self.edit(cfg)
     }
 
     /// Persist a single TOML field via `toml_edit` and update the matching in-memory config layer.
@@ -126,7 +141,7 @@ impl ConfigStore<'_> {
     }
 }
 
-/// Add a user permission rule, committing to Core before persisting to disk.
+/// Add a user permission rule, coordinating Core admission and persistence.
 pub async fn add_permission_rule(
     wired: &mut WiredSession,
     cfg: &mut ResolvedConfig,
@@ -148,7 +163,7 @@ pub async fn add_permission_rule(
         ));
     }
 
-    let mut target_cfg = store.load_writable(cfg)?;
+    let (mut target_cfg, edit) = store.writable_edit(cfg)?;
     let mut existing_ids: Vec<PolicyRule> = target_cfg.policy_rules.clone();
     existing_ids.extend(cfg.policy_rules.iter().cloned());
     rule.id = unique_rule_id(&rule.id, &existing_ids);
@@ -159,15 +174,16 @@ pub async fn add_permission_rule(
     next_cfg.policy_mode = policy_mode;
     next_cfg.policy_rules = store.merged_policy_rules(cfg, &target_cfg);
     let change = RuntimeChange::new(next_cfg, ChangeKind::Reload, ProviderUpdate::Keep);
-    Box::pin(change.apply(wired, cfg, opts)).await?;
-    store.save_field(cfg, "policy_rules", None, &target_cfg)?;
+    let (saved, write) = edit.field("policy_rules", None, &target_cfg)?;
+    Box::pin(change.with_write(write).apply(wired, cfg, opts)).await?;
+    store.store_saved(cfg, saved);
     Ok(format!(
         "added permission rule '{rule_id}' and saved to {}",
         store.settings_path(cfg).display()
     ))
 }
 
-/// Remove a user permission rule by 1-based index or ID, committing to Core before persisting.
+/// Remove a user permission rule by 1-based index or ID, coordinating Core admission and persistence.
 pub async fn remove_permission_rule(
     wired: &mut WiredSession,
     cfg: &mut ResolvedConfig,
@@ -195,7 +211,7 @@ pub async fn remove_permission_rule(
         ));
     }
 
-    let mut target_cfg = store.load_writable(cfg)?;
+    let (mut target_cfg, edit) = store.writable_edit(cfg)?;
     let Some(pos) = target_cfg
         .policy_rules
         .iter()
@@ -213,8 +229,9 @@ pub async fn remove_permission_rule(
     next_cfg.policy_mode = policy_mode;
     next_cfg.policy_rules = store.merged_policy_rules(cfg, &target_cfg);
     let change = RuntimeChange::new(next_cfg, ChangeKind::Reload, ProviderUpdate::Keep);
-    Box::pin(change.apply(wired, cfg, opts)).await?;
-    store.save_field(cfg, "policy_rules", None, &target_cfg)?;
+    let (saved, write) = edit.field("policy_rules", None, &target_cfg)?;
+    Box::pin(change.with_write(write).apply(wired, cfg, opts)).await?;
+    store.store_saved(cfg, saved);
     Ok(format!(
         "removed permission rule '{}' and updated {}",
         target_rule.id,
@@ -378,8 +395,18 @@ pub fn register_custom_model(
     base_url: Option<&str>,
     protocol: Option<WireProtocol>,
 ) -> Result<(), CliError> {
-    let mut glob = store.load_for_edit(cfg)?;
-    let proto = protocol.unwrap_or(WireProtocol::OpenAiChat);
+    if let Some(glob) = custom_model_config(store.load_for_edit(cfg)?, provider_id, model_id) {
+        store.save_field(cfg, "models", Some(model_id), &glob)?;
+    }
+    add_catalog_model(catalog, provider_id, model_id, base_url, protocol);
+    Ok(())
+}
+
+pub(crate) fn custom_model_config(
+    mut glob: FileConfig,
+    provider_id: &str,
+    model_id: &str,
+) -> Option<FileConfig> {
     // URL 和协议跟随 auth.json。仅当模型条目不存在或只有自动写入的 provider 字段时才更新，
     // 保留用户显式声明的能力参数与注释。
     let should_write = match glob.models.get(model_id) {
@@ -402,8 +429,18 @@ pub fn register_custom_model(
                 ..CustomModelConfig::default()
             },
         );
-        store.save_field(cfg, "models", Some(model_id), &glob)?;
     }
+    should_write.then_some(glob)
+}
+
+pub(crate) fn add_catalog_model(
+    catalog: &mut ModelCatalog,
+    provider_id: &str,
+    model_id: &str,
+    base_url: Option<&str>,
+    protocol: Option<WireProtocol>,
+) {
+    let proto = protocol.unwrap_or(WireProtocol::OpenAiChat);
     if catalog.lookup(Some(provider_id), model_id).is_none() {
         let template = catalog.lookup(None, model_id);
         catalog.insert(CatalogModelEntry {
@@ -423,7 +460,6 @@ pub fn register_custom_model(
             max_compaction_trigger_tokens: template.and_then(|e| e.max_compaction_trigger_tokens),
         });
     }
-    Ok(())
 }
 
 /// Best-effort persistence of active `provider` and `model` defaults to global `config.toml`.
@@ -456,20 +492,22 @@ pub async fn set_default_approver(
         next.approval.providers.insert(name.into(), choice.clone());
     }
     let router = crate::reviewer::build(&next, Some(catalog), name)?;
-    if !next.ephemeral {
-        store.load_writable(cfg)?;
-    }
-    wired.handle.set_reviewer(router).await?;
+    let (saved, write) = if next.ephemeral {
+        (None, None)
+    } else {
+        let (_, edit) = store.writable_edit(cfg)?;
+        let (saved, write) = edit.stage(|raw| {
+            let body = render_approver_config(raw, name, profile.as_ref(), true)?;
+            let parsed = toml::from_str(&body).map_err(|e| CliError::Parse(e.to_string()))?;
+            Ok((body, parsed))
+        })?;
+        (Some(saved), Some(write))
+    };
+    wired.handle.set_reviewer_with_write(router, write).await?;
     cfg.approval = next.approval;
     cfg.explicit_cli_approver = None;
-    if next.ephemeral {
-        return Ok(());
+    if let Some(saved) = saved {
+        store.store_saved(cfg, saved);
     }
-    let saved = save_approver(store.settings_path(cfg), name, profile.as_ref()).map_err(|e| {
-        CliError::Config(format!(
-            "Approver {name} active for this session, but saving failed: {e}"
-        ))
-    })?;
-    store.store_saved(cfg, saved);
     Ok(())
 }

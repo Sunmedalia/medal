@@ -50,8 +50,7 @@ impl SessionController {
             is_custom,
         };
         let cache_path = self.cfg.cache_path.clone();
-        let discovery_versions = &mut self.discovery_versions;
-        let discoveries = &mut self.discoveries;
+        let mut discoveries = self.discoveries.clone();
         let mut ctx = AuthContext {
             wired: &mut self.wired,
             cfg: &mut self.cfg,
@@ -72,9 +71,8 @@ impl SessionController {
             &mut ctx,
             update,
             |pid, changed, catalog| {
-                discovery_versions.invalidate(pid);
                 if changed && discoveries.remove(pid).is_some() {
-                    rebuild_catalog_with_discoveries(&cache_path, discoveries, catalog);
+                    rebuild_catalog_with_discoveries(&cache_path, &discoveries, catalog);
                 }
             },
         ))
@@ -82,6 +80,8 @@ impl SessionController {
 
         self.startup_issues
             .retain(|i| !matches!(i, StartupIssue::InvalidAuthFile { .. }));
+        self.discovery_versions.invalidate(&change.provider_id);
+        self.discoveries = discoveries;
         self.policy_mode = self.cfg.policy_mode;
         if let Some(ready) = change.provider_ready {
             self.provider_ready = ready;
@@ -151,8 +151,7 @@ impl SessionController {
     /// 移除指定提供商在 `~/.medal/auth.json` 中的凭据并热更新运行时。
     pub async fn remove_provider_auth(&mut self, provider_id: &str) -> Result<bool, CliError> {
         let cache_path = self.cfg.cache_path.clone();
-        let discovery_versions = &mut self.discovery_versions;
-        let discoveries = &mut self.discoveries;
+        let mut discoveries = self.discoveries.clone();
         let mut ctx = AuthContext {
             wired: &mut self.wired,
             cfg: &mut self.cfg,
@@ -173,9 +172,8 @@ impl SessionController {
             &mut ctx,
             provider_id,
             |pid, catalog| {
-                discovery_versions.invalidate(pid);
                 if discoveries.remove(pid).is_some() {
-                    rebuild_catalog_with_discoveries(&cache_path, discoveries, catalog);
+                    rebuild_catalog_with_discoveries(&cache_path, &discoveries, catalog);
                 }
             },
         ))
@@ -183,6 +181,8 @@ impl SessionController {
         else {
             return Ok(false);
         };
+        self.discovery_versions.invalidate(&change.provider_id);
+        self.discoveries = discoveries;
         self.policy_mode = self.cfg.policy_mode;
         if let Some(ready) = change.provider_ready {
             self.provider_ready = ready;

@@ -54,6 +54,19 @@ impl RuntimeServices {
         kind: ChangeKind,
         system_prompt: Option<String>,
     ) -> Result<Vec<AgentEvent>, CoreError> {
+        self.apply_with_write(handle, cfg, kind, system_prompt, None)
+            .await
+    }
+
+    /// Commit host persistence after Core admission and before publishing adapters.
+    pub async fn apply_with_write(
+        self,
+        handle: &SessionHandle,
+        cfg: &RuntimeConfig,
+        kind: ChangeKind,
+        system_prompt: Option<String>,
+        write: Option<medal_core::RuntimeWrite>,
+    ) -> Result<Vec<AgentEvent>, CoreError> {
         let Self {
             provider,
             compactor,
@@ -74,7 +87,7 @@ impl RuntimeServices {
             ChangeKind::Reload | ChangeKind::RestoreBranch => medal_core::ReconfigureEvents::Stream,
         };
         handle
-            .apply_runtime_update(spec, delivery, system_prompt)
+            .apply_runtime_update_with_write(spec, delivery, system_prompt, write)
             .await
     }
 }
