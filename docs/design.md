@@ -59,6 +59,16 @@ questions, confirm file restores with the user and call `shutdown` before droppi
 the session. Switching to another session increments the generation only after readiness.
 The [native client test](../crates/medal-bootstrap/tests/native_client.rs) exercises this contract.
 
+Use `handle().policy_mode()` for the effective mode and `branch_state()` for the head,
+model, provider, thinking, mode and todos. Neither query projects the conversation.
+Use `status()` for context usage and `snapshot()` when the client also needs rewind points.
+
+After a fork or rewind, `medal-app` plans policy and sandbox restoration from the live
+branch. `medal-bootstrap` installs the adapters without recording extra setting changes.
+If a provider cannot be configured, the terminal can install a placeholder and prompt
+for login or model selection. The native client closes the session on failure.
+Both clients stop the session if they cannot apply the required runtime changes.
+
 The CLI and native client use `PreparedSwitch` to prepare a session switch. A same-ID
 reload requires a persisted session in the same directory and workspace. A failed
 preparation leaves the current actor and generation intact.

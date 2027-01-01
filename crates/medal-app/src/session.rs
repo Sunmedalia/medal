@@ -111,6 +111,10 @@ impl<H: SessionHost> AppSession<H> {
     ) -> Result<(), AppError> {
         Ok(self.handle().answer_user_question(id, response).await?)
     }
+    /// Effective settings and task list without a full context estimate.
+    pub async fn branch_state(&self) -> Result<medal_core::BranchState, AppError> {
+        Ok(self.handle().branch_state().await?)
+    }
     pub async fn status(&self) -> Result<SessionStatus, AppError> {
         Ok(self.handle().status().await?)
     }

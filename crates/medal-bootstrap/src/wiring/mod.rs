@@ -30,7 +30,8 @@ use crate::error::CliError;
 pub use medal_app::history::{resolve_entry_id_prefix, resolve_session_id_prefix};
 pub use providers::{
     build_policy_engine, build_provider, build_provider_for_interactive,
-    build_provider_with_shared_client, build_sandbox, build_sandbox_with_spill,
+    build_provider_for_interactive_with_shared, build_provider_with_shared_client, build_sandbox,
+    build_sandbox_with_spill,
 };
 pub use tools::skill_records_from_skills;
 pub use tools::{
@@ -162,6 +163,17 @@ impl WiredSession {
     /// 返回当前会话缓存的共享 [`reqwest::Client`] 连接池（如有）。
     pub fn shared_http_client(&self) -> Option<reqwest::Client> {
         self.shared_http_client.clone()
+    }
+
+    /// Reuse the pool only for compatible network and trust settings.
+    pub fn reusable_http_client_for(
+        &self,
+        base: &ResolvedConfig,
+        target: &ResolvedConfig,
+    ) -> Option<reqwest::Client> {
+        providers::can_reuse_http_pool(base, target)
+            .then(|| self.shared_http_client())
+            .flatten()
     }
 
     /// 在模型切换、沙箱切换或配置热重载时重建工具注册表与压缩器，同时完整保留本会话共享的

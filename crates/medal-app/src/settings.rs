@@ -23,6 +23,32 @@ pub struct PolicyConstraints<'a> {
 }
 
 impl PolicyConstraints<'_> {
+    /// Historical modes are constrained by the same launch restrictions on resume and fork.
+    pub(crate) fn restored_mode(
+        self,
+        saved: PolicyMode,
+        source: &str,
+        warnings: &mut Vec<String>,
+    ) -> PolicyMode {
+        if self.read_only {
+            return PolicyMode::Plan;
+        }
+        let conflict = if saved == PolicyMode::Yolo && self.sandbox_lock == Some(true) {
+            "CLI --sandbox/--full-auto".to_owned()
+        } else if self.approver != "human"
+            && matches!(saved, PolicyMode::Yolo | PolicyMode::BypassApprovals)
+        {
+            format!("delegated approver '{}'", self.approver)
+        } else {
+            return saved;
+        };
+        warnings.push(format!(
+            "{source} saved mode '{}' conflicts with {conflict} and was clamped to 'standard'",
+            format_policy_mode(saved)
+        ));
+        PolicyMode::Standard
+    }
+
     pub fn plan(
         self,
         current: PolicyMode,

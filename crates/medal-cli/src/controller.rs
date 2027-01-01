@@ -11,9 +11,9 @@ mod settings;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
-use medal_core::{CoreError, PolicyRule};
+use medal_core::PolicyRule;
 use medal_protocol::{PolicyMode, SessionId, ThinkingConfig};
-use medal_provider::{CatalogModelEntry, ModelCatalog, UnconfiguredProvider, WireProtocol};
+use medal_provider::{CatalogModelEntry, ModelCatalog, WireProtocol};
 use medal_store::JsonlSessionStore;
 
 use crate::auth::{
@@ -40,7 +40,9 @@ use crate::memory::{compose_system_prompt_with_skills, discover_memory_files};
 use crate::prompt::compose_default_base_prompt_with_prefs;
 use crate::render::{CommandSink, format_policy_mode};
 use crate::skills::discover_skills;
-use crate::wiring::{WiredSession, build_provider_with_shared_client, skill_records_from_skills};
+use crate::wiring::{
+    WiredSession, build_provider_for_interactive_with_shared, skill_records_from_skills,
+};
 
 /// 交互会话的统一前端无关控制器。
 pub struct SessionController {
@@ -232,8 +234,8 @@ impl SessionController {
                 CommandAction::Continue | CommandAction::Rewound { .. }
             )
         {
-            match self.sync_after_fork_with_warnings().await {
-                Ok((_, warnings)) => {
+            match self.sync_branch().await {
+                Ok(warnings) => {
                     renderer.set_pricing(self.cfg.catalog_entry.pricing);
                     for warn in warnings {
                         renderer.write_notice(&warn)?;
@@ -753,21 +755,9 @@ impl SessionController {
 
     /// 沙箱开关等环境元信息变更后，若仍在使用内置默认提示词则实时同步 `<workspace_context>`。
     async fn refresh_default_prompt_live(&mut self) {
-        if !self.cfg.using_default_system_prompt {
+        if !medal_bootstrap::prompt::rebuild_default_system_prompt(&mut self.cfg) {
             return;
         }
-        self.cfg.base_system_prompt = compose_default_base_prompt_with_prefs(
-            &self.cfg.workspace_root,
-            self.cfg.sandbox_enabled,
-            &self.cfg.sandbox_prefs,
-            self.cfg.read_only,
-        );
-        self.cfg.system_prompt = compose_system_prompt_with_skills(
-            &self.cfg.base_system_prompt,
-            self.cfg.append_system_prompt.as_deref(),
-            &self.cfg.memory_files,
-            &self.cfg.skills,
-        );
         let _ = self
             .wired
             .handle
@@ -832,32 +822,6 @@ fn pick_default_model_for_provider(catalog: &ModelCatalog, provider_id: &str) ->
             .into_iter()
             .next()
             .map(|e| e.model_id.clone()),
-    }
-}
-
-fn build_provider_for_interactive_with_shared(
-    cfg: &ResolvedConfig,
-    shared_client: Option<reqwest::Client>,
-) -> Result<(Arc<dyn medal_core::ModelProvider>, bool), CliError> {
-    match build_provider_with_shared_client(cfg, shared_client) {
-        Ok(provider) => Ok((provider, true)),
-        Err(CliError::Core(CoreError::Config { message }))
-            if cfg.api_key.is_none()
-                || message.contains("requires an API key")
-                || message.contains("requires an OpenAI API key")
-                || message.contains("requires an explicit base_url") =>
-        {
-            Ok((
-                Arc::new(UnconfiguredProvider::new(
-                    &cfg.catalog_entry.provider_id,
-                    &cfg.model_id,
-                    cfg.catalog_entry.capabilities.clone(),
-                    message,
-                )),
-                false,
-            ))
-        }
-        Err(other) => Err(other),
     }
 }
 

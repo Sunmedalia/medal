@@ -1,18 +1,15 @@
 //! 新建、切换、恢复和回退会话。
 use super::{SessionController, build_provider_for_interactive_with_shared};
 use crate::auth::normalize_provider_id;
-use crate::config::{ApiKeySource, ResumeCliOverrides};
+use crate::config::ResumeCliOverrides;
 use crate::error::CliError;
 use crate::render::{CommandSink, format_policy_mode};
 use crate::wiring::{
     build_provider, build_provider_for_interactive, spawn_wired_session_with_options,
 };
-use medal_app::ChangeKind;
 use medal_app::resume::PreparedSwitch;
 use medal_protocol::{EntryId, PolicyMode, SessionId};
-use medal_provider::UnconfiguredProvider;
 use medal_store::JsonlSessionStore;
-use std::sync::Arc;
 
 impl SessionController {
     /// 开启一条全新空会话（`/new` / `/clear`）。
@@ -236,170 +233,43 @@ impl SessionController {
     pub async fn sync_after_fork_with_warnings(
         &mut self,
     ) -> Result<(medal_core::SessionSnapshot, Vec<String>), CliError> {
-        Box::pin(self.sync_after_fork_inner()).await
+        // Preserve the public full-snapshot API. Interactive paths only consume warnings.
+        let warnings = self.sync_branch().await?;
+        Ok((self.wired.handle.snapshot().await?, warnings))
     }
 
-    #[allow(clippy::too_many_lines)]
-    async fn sync_after_fork_inner(
-        &mut self,
-    ) -> Result<(medal_core::SessionSnapshot, Vec<String>), CliError> {
-        let prev_mode = self.policy_mode;
-        let prev_sandbox = self.cfg.sandbox_enabled;
-        let mut snap = self.wired.handle.snapshot().await?;
-        let mut warnings = Vec::new();
-        self.wired.head_entry_id = snap.head_entry_id;
-        self.wired.todo_store().set(snap.todos.clone());
-        self.cfg.thinking = snap.thinking.clone();
-
-        // 若回退分支保存了 YOLO 但当前进程锁定只读或 CLI 锁定了 OS 沙箱，强制钳制回安全模式
-        if snap.policy_mode == PolicyMode::Yolo
-            && (self.cfg.read_only || self.cfg.security.sandbox == Some(true))
-        {
-            let clamped = if self.cfg.read_only {
-                PolicyMode::Plan
-            } else {
-                PolicyMode::Standard
-            };
-            warnings.push(format!(
-                "rewound branch mode 'yolo' conflicts with CLI sandbox lock and was clamped to '{}'",
-                format_policy_mode(clamped)
-            ));
-            let _ = self.wired.handle.set_policy_mode(clamped).await;
-            snap.policy_mode = clamped;
-        }
-
-        let desired_sandbox = if snap.policy_mode == PolicyMode::Yolo && !self.cfg.read_only {
-            false
-        } else if prev_mode == PolicyMode::Yolo && snap.policy_mode != PolicyMode::Yolo {
-            self.sandbox_before_yolo
-                .unwrap_or_else(|| self.cfg.security.sandbox != Some(false))
-        } else {
-            prev_sandbox
+    pub(crate) async fn sync_branch(&mut self) -> Result<Vec<String>, CliError> {
+        let previous = self.policy_mode;
+        let host = medal_bootstrap::branch::Host::Terminal {
+            catalog: &mut self.catalog,
+            auth: &self.auth_store,
+            global: self.global_cfg.as_ref(),
+            project: self.project_cfg.as_ref(),
         };
-        let sandbox_changed = desired_sandbox != prev_sandbox;
-
-        self.cfg.policy_mode = snap.policy_mode;
-        self.policy_mode = snap.policy_mode;
-        self.previous_non_plan_mode =
-            (snap.policy_mode != PolicyMode::Plan).then_some(snap.policy_mode);
-
-        // Actor 已按启动参数处理模型锁，历史分支中的 provider 不能覆盖运行时选择。
-        let effective_provider = snap.provider.clone();
-        let provider_changed = effective_provider.as_deref().is_some_and(|p| {
-            normalize_provider_id(p) != normalize_provider_id(&self.cfg.catalog_entry.provider_id)
-        });
-        let model_changed = snap.model != self.cfg.model_id;
-        if model_changed || provider_changed {
-            match self
-                .resolve_live_model_with_provider(effective_provider.as_deref(), &snap.model)
-                .await
-            {
-                Ok(mut target_cfg) => {
-                    target_cfg.thinking = snap.thinking.clone();
-                    target_cfg.policy_mode = snap.policy_mode;
-                    target_cfg.sandbox_enabled = desired_sandbox;
-                    match self.reconfigure_live_with_options(target_cfg, false).await {
-                        Ok(()) => {
-                            if !self.provider_ready {
-                                warnings.push(format!(
-                                    "rewound to model '{}/{}' without configured credentials (run /login or /model to switch)",
-                                    self.cfg.catalog_entry.provider_id, self.cfg.model_id
-                                ));
-                            }
-                        }
-                        Err(err) => {
-                            let warn = self
-                                .install_unconfigured_after_fork_failure(
-                                    &snap,
-                                    effective_provider.as_deref(),
-                                    &err.to_string(),
-                                )
-                                .await;
-                            warnings.push(warn);
-                        }
-                    }
-                }
-                Err(err) => {
-                    let warn = self
-                        .install_unconfigured_after_fork_failure(
-                            &snap,
-                            effective_provider.as_deref(),
-                            &err.to_string(),
-                        )
-                        .await;
-                    warnings.push(warn);
-                }
-            }
-        } else if sandbox_changed {
-            // 跨越 YOLO 边界时即使模型未变，也必须热切换 live ExecutionSandbox（恢复或关闭 OS 沙箱）
-            let mut target_cfg = self.cfg.clone();
-            target_cfg.policy_mode = snap.policy_mode;
-            target_cfg.sandbox_enabled = desired_sandbox;
-            let live_provider = self.wired.provider();
-            Box::pin(self.commit_runtime(
-                target_cfg,
-                medal_app::ChangeKind::RestoreBranch,
-                live_provider,
-                self.provider_ready,
-            ))
-            .await?;
-            self.refresh_default_prompt_live().await;
+        let result = Box::pin(medal_bootstrap::branch::sync(
+            &mut self.wired,
+            &mut self.cfg,
+            self.sandbox_before_yolo,
+            host,
+        ))
+        .await
+        .inspect_err(|_| self.provider_ready = false)?;
+        if let Some(ready) = result.provider_ready {
+            self.provider_ready = ready;
+            self.refresh_completion_snapshot();
         }
-
+        self.policy_mode = self.cfg.policy_mode;
+        self.previous_non_plan_mode =
+            (self.policy_mode != PolicyMode::Plan).then_some(self.policy_mode);
+        self.sandbox_before_yolo = result.sandbox_before_yolo;
         if self.policy_mode == PolicyMode::Yolo {
             self.yolo_confirmed = true;
-            if prev_mode != PolicyMode::Yolo {
-                self.sandbox_before_yolo = Some(prev_sandbox);
-                self.mode_before_yolo = Some(prev_mode);
+            if previous != PolicyMode::Yolo {
+                self.mode_before_yolo = Some(previous);
             }
-        } else if prev_mode == PolicyMode::Yolo {
-            self.sandbox_before_yolo = None;
+        } else if previous == PolicyMode::Yolo {
             self.mode_before_yolo = None;
         }
-        self.refresh_completion_snapshot();
-        Ok((snap, warnings))
-    }
-
-    async fn install_unconfigured_after_fork_failure(
-        &mut self,
-        snap: &medal_core::SessionSnapshot,
-        provider_hint: Option<&str>,
-        detail: &str,
-    ) -> String {
-        let mut fallback_cfg = self.cfg.clone();
-        let entry = crate::config::build_effective_catalog_entry(
-            &self.catalog,
-            provider_hint,
-            &snap.model,
-            None,
-        );
-        let provider_id = entry.provider_id.clone();
-        fallback_cfg.model_id.clone_from(&snap.model);
-        fallback_cfg.catalog_entry = entry;
-        fallback_cfg.api_key = None;
-        fallback_cfg.api_key_source = ApiKeySource::Missing;
-        fallback_cfg.thinking = snap.thinking.clone();
-        fallback_cfg.policy_mode = snap.policy_mode;
-
-        let provider: Arc<dyn medal_core::ModelProvider> = Arc::new(UnconfiguredProvider::new(
-            &provider_id,
-            &snap.model,
-            fallback_cfg.catalog_entry.capabilities.clone(),
-            detail.to_owned(),
-        ));
-        if let Err(err) = self
-            .commit_runtime(fallback_cfg, ChangeKind::RestoreBranch, provider, false)
-            .await
-        {
-            self.provider_ready = false;
-            return format!(
-                "rewound to {provider_id}/{} but failed to initialize provider ({detail}) and install fallback ({err}); run /login or /model to reconfigure",
-                snap.model
-            );
-        }
-        format!(
-            "rewound to model '{provider_id}/{}' but failed to initialize provider ({detail}); run /login or /model to reconfigure",
-            snap.model
-        )
+        Ok(result.warnings)
     }
 }

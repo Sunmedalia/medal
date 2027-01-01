@@ -8,6 +8,7 @@ pub mod prompt;
 pub mod reviewer;
 pub mod wiring;
 pub use options::{LaunchOptions, SandboxMode};
+pub mod branch;
 pub mod client;
 pub mod resume;
 pub mod workspace;

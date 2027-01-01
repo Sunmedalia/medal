@@ -330,7 +330,7 @@ impl SessionHost for NativeHost {
         &mut self.wired.events
     }
     async fn inspect(&self, from: usize, op: Operation) -> Result<Report, CliError> {
-        let mode = self.handle().tool_policy().await?.policy_mode;
+        let mode = self.handle().policy_mode().await?;
         crate::workspace::inspect(
             &self.launch.config,
             mode,
@@ -345,7 +345,7 @@ impl SessionHost for NativeHost {
         &mut self,
         mode: medal_protocol::PolicyMode,
     ) -> Result<AgentEvent, CliError> {
-        let prev_mode = self.handle().tool_policy().await?.policy_mode;
+        let prev_mode = self.handle().policy_mode().await?;
         if let PolicyChange::Reconfigure {
             sandbox_enabled,
             sandbox_before_yolo,
@@ -398,7 +398,7 @@ impl SessionHost for NativeHost {
         .await?)
     }
     async fn select_model(&mut self, model: &str) -> Result<Vec<AgentEvent>, CliError> {
-        let status = self.handle().status().await?;
+        let status = self.handle().branch_state().await?;
         let opts = &mut self.launch.options;
         let cfg = &mut self.launch.config;
         cfg.policy_mode = status.policy_mode;
@@ -429,90 +429,18 @@ impl SessionHost for NativeHost {
         Ok(events)
     }
     async fn after_rewind(&mut self) -> Result<(), CliError> {
-        self.wired.clear_file_tracker();
-        if let Err(err) = self.sync_branch().await {
-            // HEAD has already moved. Never send a subsequent turn to a stale provider.
-            self.close().await;
-            return Err(CliError::Config(format!(
-                "chat rewound but adapter refresh failed; resume this session: {err}"
-            )));
-        }
+        let result = crate::branch::sync(
+            &mut self.wired,
+            &mut self.launch.config,
+            self.sandbox_before_yolo,
+            crate::branch::Host::Native(&mut self.launch.options),
+        )
+        .await?;
+        self.sandbox_before_yolo = result.sandbox_before_yolo;
+        self.warnings.extend(result.warnings);
         Ok(())
     }
     async fn close(&self) {
         self.wired.shutdown().await;
-    }
-}
-
-impl NativeHost {
-    async fn sync_branch(&mut self) -> Result<(), CliError> {
-        let status = self.handle().status().await?;
-        self.wired.head_entry_id = status.head_entry_id;
-        self.wired.todo_store().set(status.todos);
-        let opts = &mut self.launch.options;
-        let cfg = &mut self.launch.config;
-        let model_changed = status.model != cfg.model_id
-            || status.provider.as_deref().is_some_and(|p| {
-                normalize_provider_id(p) != normalize_provider_id(&cfg.catalog_entry.provider_id)
-            });
-        let mut next = if model_changed {
-            resolve_model(
-                cfg,
-                opts.global_cfg.as_ref(),
-                opts.project_cfg.as_ref(),
-                opts.catalog.get_or_insert_with(ModelCatalog::builtin),
-                opts.auth_store.get_or_insert_with(AuthStore::default),
-                status.provider.as_deref(),
-                &status.model,
-            )
-            .await?
-        } else {
-            cfg.clone()
-        };
-        next.policy_mode = status.policy_mode;
-        next.thinking = status.thinking;
-        if next.policy_mode == medal_protocol::PolicyMode::Yolo
-            && (next.read_only || next.security.sandbox == Some(true))
-        {
-            next.policy_mode = if next.read_only {
-                medal_protocol::PolicyMode::Plan
-            } else {
-                medal_protocol::PolicyMode::Standard
-            };
-        }
-        let prev_mode = cfg.policy_mode;
-        let prev_sandbox = cfg.sandbox_enabled;
-        if next.policy_mode == medal_protocol::PolicyMode::Yolo && !next.read_only {
-            next.sandbox_enabled = false;
-        } else if prev_mode == medal_protocol::PolicyMode::Yolo {
-            next.sandbox_enabled = self
-                .sandbox_before_yolo
-                .unwrap_or_else(|| cfg.security.sandbox != Some(false));
-        }
-        if model_changed || next.sandbox_enabled != cfg.sandbox_enabled {
-            let provider = if model_changed {
-                build_provider(&next)?
-            } else {
-                self.wired.provider()
-            };
-            commit_runtime(
-                &mut self.wired,
-                cfg,
-                &next,
-                ChangeKind::RestoreBranch,
-                provider,
-                opts,
-            )
-            .await?;
-        }
-        if next.policy_mode == medal_protocol::PolicyMode::Yolo {
-            if prev_mode != medal_protocol::PolicyMode::Yolo {
-                self.sandbox_before_yolo = Some(prev_sandbox);
-            }
-        } else if prev_mode == medal_protocol::PolicyMode::Yolo {
-            self.sandbox_before_yolo = None;
-        }
-        *cfg = next;
-        Ok(())
     }
 }

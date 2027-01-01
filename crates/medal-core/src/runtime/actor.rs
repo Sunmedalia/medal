@@ -264,6 +264,12 @@ impl SessionActor {
                         Some(ActorMessage::RewindPoints { reply }) => {
                             let _ = reply.send(self.journal.with_state(SessionState::rewind_points).await.map_err(CoreError::State));
                         }
+                        Some(ActorMessage::BranchState { reply }) => {
+                            let _ = reply.send(Ok(self.branch_state().await));
+                        }
+                        Some(ActorMessage::PolicyMode { reply }) => {
+                            let _ = reply.send(Ok(self.policy.read().await.mode()));
+                        }
                         Some(ActorMessage::ToolPolicy { reply }) => {
                             let _ = reply.send(Ok(self.tool_policy().await));
                         }

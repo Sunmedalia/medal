@@ -11,7 +11,8 @@ use tokio::sync::{mpsc, oneshot};
 use crate::error::CoreError;
 
 use super::config::{
-    ModelSwitchSpec, RuntimeReconfigSpec, SessionSnapshot, SessionStatus, SessionToolPolicy,
+    BranchState, ModelSwitchSpec, RuntimeReconfigSpec, SessionSnapshot, SessionStatus,
+    SessionToolPolicy,
 };
 
 /// 供外层（CLI / TUI / SDK）驱动会话运行时的并发安全控制句柄。
@@ -96,6 +97,12 @@ pub(super) enum ActorMessage {
     },
     RewindPoints {
         reply: Reply<Vec<crate::RewindPoint>>,
+    },
+    BranchState {
+        reply: Reply<BranchState>,
+    },
+    PolicyMode {
+        reply: Reply<PolicyMode>,
     },
     ToolPolicy {
         reply: Reply<SessionToolPolicy>,
@@ -430,6 +437,18 @@ impl SessionHandle {
             message: "session runtime terminated before acknowledging system prompt update"
                 .to_owned(),
         })?
+    }
+
+    /// Read the current branch settings and todos without estimating context or building rewind points.
+    pub async fn branch_state(&self) -> Result<BranchState, CoreError> {
+        self.request(|reply| ActorMessage::BranchState { reply })
+            .await
+    }
+
+    /// Read the effective mode without cloning tools or session grants.
+    pub async fn policy_mode(&self) -> Result<PolicyMode, CoreError> {
+        self.request(|reply| ActorMessage::PolicyMode { reply })
+            .await
     }
 
     /// 按需生成活跃分支的回退点，不投影模型请求。

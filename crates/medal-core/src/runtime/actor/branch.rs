@@ -3,6 +3,22 @@ use super::{
     effective_projection_for_mode,
 };
 impl SessionActor {
+    pub(super) async fn branch_state(&self) -> crate::BranchState {
+        let policy_mode = self.policy.read().await.mode();
+        let thinking = self.thinking.read().await.clone();
+        self.journal
+            .with_state(|state| crate::BranchState {
+                session_id: state.session_id(),
+                head_entry_id: state.head(),
+                model: self.config.model.clone(),
+                provider: self.config.provider.clone(),
+                policy_mode,
+                thinking,
+                todos: state.todos().to_vec(),
+            })
+            .await
+    }
+
     pub(super) async fn tool_policy(&self) -> crate::SessionToolPolicy {
         let tools = self.deps.registry.specs();
         let policy = self.policy.read().await;
@@ -96,7 +112,9 @@ impl SessionActor {
             })
             .await;
 
-        if !self.config.lock_thinking_on_fork && self.config.use_saved_thinking {
+        // A host may resolve saved thinking itself at startup. Only the live fork lock
+        // determines whether later rewinds can restore branch settings.
+        if !self.config.lock_thinking_on_fork {
             let next_thinking = after_thinking.unwrap_or_else(|| self.initial_thinking.clone());
             *self.thinking.write().await = next_thinking.clone();
             self.config.projection.thinking = next_thinking;
@@ -156,7 +174,10 @@ impl SessionActor {
         }
         let has_user_msg_after_fork = self
             .journal
-            .with_state(|s| s.rewind_points().is_ok_and(|pts| !pts.is_empty()))
+            .with_state(|s| {
+                s.active_entries()
+                    .any(|e| matches!(e.payload, medal_protocol::EntryPayload::UserMessage { .. }))
+            })
             .await;
         if !has_user_msg_after_fork {
             self.auto_title_triggered = false;

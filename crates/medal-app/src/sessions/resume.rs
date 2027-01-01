@@ -380,18 +380,12 @@ pub fn constrain_mode(
     reviewer: &str,
     warnings: &mut Vec<String>,
 ) -> PolicyMode {
-    if read_only {
-        return PolicyMode::Plan;
+    crate::settings::PolicyConstraints {
+        read_only,
+        sandbox_lock: sandbox_locked.then_some(true),
+        approver: reviewer,
     }
-    if saved == PolicyMode::Yolo && sandbox_locked {
-        warnings.push("resumed session saved mode 'yolo' conflicts with CLI --sandbox/--full-auto and was clamped to 'standard'".into());
-        return PolicyMode::Standard;
-    }
-    if reviewer != "human" && matches!(saved, PolicyMode::Yolo | PolicyMode::BypassApprovals) {
-        warnings.push(format!("resumed session saved mode '{}' conflicts with delegated approver '{reviewer}' and was clamped to 'standard'",crate::settings::format_policy_mode(saved)));
-        return PolicyMode::Standard;
-    }
-    saved
+    .restored_mode(saved, "resumed session", warnings)
 }
 pub fn compatible_thinking(desired: ThinkingConfig, supported: bool) -> ThinkingConfig {
     if supported || !desired.is_enabled() {

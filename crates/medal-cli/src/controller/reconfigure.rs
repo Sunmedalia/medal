@@ -6,7 +6,7 @@ use crate::render::CommandSink;
 use crate::wiring::{SessionWiringOptions, build_provider_with_shared_client};
 use medal_app::ChangeKind;
 use medal_protocol::AgentEvent;
-use medal_provider::{ModelCatalog, is_loopback_base_url};
+use medal_provider::ModelCatalog;
 use std::sync::Arc;
 
 impl SessionController {
@@ -59,24 +59,7 @@ impl SessionController {
         &self,
         next_cfg: &ResolvedConfig,
     ) -> Option<reqwest::Client> {
-        let cur_loopback = self
-            .cfg
-            .base_url
-            .as_deref()
-            .is_some_and(is_loopback_base_url);
-        let next_loopback = next_cfg
-            .base_url
-            .as_deref()
-            .is_some_and(is_loopback_base_url);
-        let compatible = cur_loopback == next_loopback
-            && self.cfg.ca_cert_path == next_cfg.ca_cert_path
-            && self.cfg.proxy_url == next_cfg.proxy_url
-            && self.cfg.connect_timeout_secs == next_cfg.connect_timeout_secs
-            && self.cfg.idle_timeout_secs == next_cfg.idle_timeout_secs
-            && self.cfg.request_timeout_secs == next_cfg.request_timeout_secs;
-        compatible
-            .then(|| self.wired.shared_http_client())
-            .flatten()
+        self.wired.reusable_http_client_for(&self.cfg, next_cfg)
     }
 
     pub(crate) async fn install_model<S: CommandSink>(
