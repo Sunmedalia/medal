@@ -295,8 +295,12 @@ pub fn format_skill_detail(
 
     let mut out = format!("Skill: {}\n", skill.name);
     let _ = writeln!(out, "  Scope:          {}", skill.scope.label());
-    let _ = writeln!(out, "  Directory:      {}", skill.dir.display());
-    let _ = writeln!(out, "  SKILL.md:       {}", skill.path.display());
+    if skill.builtin_content.is_some() {
+        let _ = writeln!(out, "  Source:         built-in (embedded)");
+    } else {
+        let _ = writeln!(out, "  Directory:      {}", skill.dir.display());
+        let _ = writeln!(out, "  SKILL.md:       {}", skill.path.display());
+    }
     let _ = writeln!(
         out,
         "  Visibility:     model={}, user={}",

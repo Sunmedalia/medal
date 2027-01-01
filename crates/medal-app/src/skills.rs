@@ -37,6 +37,8 @@ const MAX_BUNDLED_DEPTH: usize = 3;
 /// Skill 的发现作用域来源（按枚举声明顺序优先级递增）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SkillScope {
+    /// Medal 内置嵌入的 Skill（最低优先级，可被任意用户级/项目级同名 Skill 覆盖）。
+    Builtin,
     /// 用户级 `~/.agents/skills/`。
     UserAgents,
     /// 用户级 `~/.claude/skills/`。
@@ -55,6 +57,7 @@ impl SkillScope {
     /// 返回人类可读作用域标签。
     pub const fn label(self) -> &'static str {
         match self {
+            Self::Builtin => "builtin",
             Self::UserAgents => "user:agents",
             Self::UserClaude => "user:claude",
             Self::UserMedal => "user:medal",
@@ -154,9 +157,64 @@ pub struct Skill {
     pub bundled_files: Vec<String>,
     /// 被当前高优先级 Skill 覆盖的同名旧来源路径列表。
     pub shadowed_paths: Vec<PathBuf>,
+    /// 若为内置嵌入 Skill，则保存完整原始 `SKILL.md` 内容（按需解析正文，不访问磁盘）。
+    pub builtin_content: Option<&'static str>,
 }
 
-/// 从 `medal_home` 与 `workspace_root` 按跨生态优先级自动发现全部 Skill。
+const BUILTIN_SKILLS_RAW: &[&str] = &[include_str!("builtin_skills/medal-guide.md")];
+
+/// 返回随二进制嵌入的内置 Agent Skills 列表（最低作用域优先级 [`SkillScope::Builtin`]）。
+pub fn builtin_skills() -> Vec<Skill> {
+    let estimator = HeuristicTokenEstimator;
+    let mut skills = Vec::with_capacity(BUILTIN_SKILLS_RAW.len());
+    for &raw in BUILTIN_SKILLS_RAW {
+        let (fm, body) = parse_skill_markdown(raw);
+        let trimmed_body = body.trim();
+        let Some(name) = fm.name.as_deref().and_then(normalize_skill_name) else {
+            continue;
+        };
+        if trimmed_body.is_empty() {
+            continue;
+        }
+        let description = fm
+            .description
+            .as_deref()
+            .map(collapse_single_line)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| first_nonempty_line(trimmed_body, MAX_DESCRIPTION_CHARS));
+        let description = truncate_chars(&description, MAX_DESCRIPTION_CHARS);
+        let catalog_line = format!(
+            "- name: {name}\n  scope: {}\n  description: {description}\n",
+            SkillScope::Builtin.label()
+        );
+        let estimated_tokens = estimator.estimate_text(&catalog_line);
+        skills.push(Skill {
+            name,
+            scope: SkillScope::Builtin,
+            dir: PathBuf::new(),
+            path: PathBuf::new(),
+            description,
+            argument_hint: fm.argument_hint,
+            disable_model_invocation: fm.disable_model_invocation,
+            user_invocable: fm.user_invocable,
+            license: fm.license,
+            compatibility: fm.compatibility,
+            model: fm.model,
+            effort: fm.effort,
+            mode: fm.mode,
+            bytes: trimmed_body.len(),
+            estimated_tokens,
+            truncated: false,
+            bundled_files: Vec::new(),
+            shadowed_paths: Vec::new(),
+            builtin_content: Some(raw),
+        });
+    }
+    skills.sort_by(|a, b| a.name.cmp(&b.name));
+    skills
+}
+
+/// 从 `medal_home` 与 `workspace_root` 按跨生态优先级自动发现全部 Skill（含内置嵌入 Skill，用户级/项目级同名覆盖）。
 ///
 /// 当 `medal_home` 为绝对路径且目录名为 `.medal` 时，自动将其父目录视为用户主目录以扫描
 /// `<home>/.agents/skills` 与 `<home>/.claude/skills`。
@@ -165,7 +223,20 @@ pub fn discover_skills(medal_home: &Path, workspace_root: &Path) -> Vec<Skill> {
         && medal_home.file_name() == Some(OsStr::new(".medal")))
     .then(|| medal_home.parent())
     .flatten();
-    discover_skills_with_home(inferred_home, medal_home, workspace_root)
+    let mut by_name: BTreeMap<String, Skill> = builtin_skills()
+        .into_iter()
+        .map(|skill| (skill.name.clone(), skill))
+        .collect();
+    for skill in discover_skills_with_home(inferred_home, medal_home, workspace_root) {
+        by_name.insert(skill.name.clone(), skill);
+    }
+    let mut skills: Vec<Skill> = by_name.into_values().collect();
+    if skills.len() > MAX_DISCOVERED_SKILLS {
+        skills.sort_by(|a, b| b.scope.cmp(&a.scope).then_with(|| a.name.cmp(&b.name)));
+        skills.truncate(MAX_DISCOVERED_SKILLS);
+        skills.sort_by(|a, b| a.name.cmp(&b.name));
+    }
+    skills
 }
 
 /// 显式指定可选用户主目录 `home_dir`、`medal_home` 与 `workspace_root` 发现全部 Skill（便于测试隔离）。
@@ -463,6 +534,7 @@ fn load_single_skill(
         truncated,
         bundled_files,
         shadowed_paths: Vec::new(),
+        builtin_content: None,
     })
 }
 
@@ -825,8 +897,12 @@ When a task matches one of the skills below, call `load_skill` with the skill `n
     out
 }
 
-/// 从磁盘按需读取并剥离 Frontmatter 后的 `SKILL.md` 正文（复核物理落点不越出 Skill 目录）。
+/// 从磁盘（或内置嵌入内容）按需读取并剥离 Frontmatter 后的 `SKILL.md` 正文（复核物理落点不越出 Skill 目录）。
 pub fn read_skill_body(skill: &Skill) -> Result<(String, bool), AppError> {
+    if let Some(raw) = skill.builtin_content {
+        let (_, body) = parse_skill_markdown(raw);
+        return Ok((body.trim().to_owned(), false));
+    }
     let canon_dir = std::fs::canonicalize(&skill.dir)?;
     let canon_md = std::fs::canonicalize(&skill.path)?;
     if !canon_md.is_file() || !canon_md.starts_with(&canon_dir) {
@@ -909,12 +985,20 @@ pub fn plan_skill_invocation(
         expanded_body.push_str(appendix);
     }
 
-    let mut prompt = format!(
-        "<skill name=\"{}\" scope=\"{}\" dir=\"{}\">\n",
-        skill.name,
-        skill.scope.label(),
-        skill.dir.display()
-    );
+    let mut prompt = if skill.builtin_content.is_some() {
+        format!(
+            "<skill name=\"{}\" scope=\"{}\">\n",
+            skill.name,
+            skill.scope.label()
+        )
+    } else {
+        format!(
+            "<skill name=\"{}\" scope=\"{}\" dir=\"{}\">\n",
+            skill.name,
+            skill.scope.label(),
+            skill.dir.display()
+        )
+    };
     if !skill.bundled_files.is_empty() {
         prompt.push_str("Bundled files (readable via read_file):\n");
         for rel in &skill.bundled_files {
@@ -1213,6 +1297,7 @@ mod tests {
                 truncated: false,
                 bundled_files: Vec::new(),
                 shadowed_paths: Vec::new(),
+                builtin_content: None,
             });
         }
         skills.push(Skill {
@@ -1234,6 +1319,7 @@ mod tests {
             truncated: false,
             bundled_files: Vec::new(),
             shadowed_paths: Vec::new(),
+            builtin_content: None,
         });
 
         let catalog = format_skills_catalog(&skills);
@@ -1278,5 +1364,63 @@ mod tests {
         std::fs::remove_file(&md_path).unwrap();
         std::os::unix::fs::symlink(&outside, &md_path).unwrap();
         assert!(read_skill_body(&skills[0]).is_err());
+    }
+
+    #[test]
+    fn builtin_medal_guide_skill_is_embedded_and_overridable_by_user_skill() {
+        let builtins = builtin_skills();
+        let guide = builtins
+            .iter()
+            .find(|s| s.name == "medal-guide")
+            .expect("embedded medal-guide skill must exist");
+        assert_eq!(guide.scope, SkillScope::Builtin);
+        assert!(guide.builtin_content.is_some());
+        assert!(!guide.disable_model_invocation);
+        assert!(guide.user_invocable);
+
+        let (body, truncated) = read_skill_body(guide).unwrap();
+        assert!(!truncated);
+        assert!(body.contains("medal approver schema"));
+        assert!(body.contains("medal approver add"));
+
+        let plan = plan_skill_invocation(
+            guide,
+            "approver",
+            false,
+            PolicyMode::Standard,
+            &ThinkingConfig::disabled(),
+            str::to_owned,
+        )
+        .unwrap();
+        assert!(
+            plan.prompt
+                .starts_with("<skill name=\"medal-guide\" scope=\"builtin\">\n")
+        );
+        assert!(!plan.prompt.contains("dir=\"\""));
+
+        // discover_skills includes built-in skill by default and lets user skill override it.
+        let tmp = tempdir().unwrap();
+        let medal_home = tmp.path().join("home/.medal");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&medal_home).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let default_discovered = discover_skills(&medal_home, &repo);
+        let default_guide = default_discovered
+            .iter()
+            .find(|s| s.name == "medal-guide")
+            .unwrap();
+        assert_eq!(default_guide.scope, SkillScope::Builtin);
+
+        write_skill(
+            &medal_home.join("skills"),
+            "medal-guide",
+            "---\nname: medal-guide\ndescription: Custom override\n---\nCustom guide body",
+        );
+        let overridden = discover_skills(&medal_home, &repo);
+        let custom_guide = overridden.iter().find(|s| s.name == "medal-guide").unwrap();
+        assert_eq!(custom_guide.scope, SkillScope::UserMedal);
+        assert!(custom_guide.builtin_content.is_none());
+        assert_eq!(custom_guide.description, "Custom override");
     }
 }

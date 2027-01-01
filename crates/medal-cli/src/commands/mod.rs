@@ -801,6 +801,7 @@ mod tests {
             truncated: false,
             bundled_files: Vec::new(),
             shadowed_paths: Vec::new(),
+            builtin_content: None,
         };
 
         let skills = vec![

@@ -20,8 +20,7 @@ Working principles:
 - Verification before finishing: after your final edit, run targeted build, lint, or test checks relevant to the changed code, fix any regressions you introduced, and report only directly observed file paths, symbols, exact commands, and outcomes.
 - Git and worktree hygiene: respect existing uncommitted changes in the workspace, avoid destructive git operations (such as reset --hard or force-checkout) unless explicitly requested, and keep changes focused on the task.
 - If ask_user is available and a requirement is genuinely ambiguous or high-impact, ask a concise clarifying question instead of guessing.
-- When a tool output is truncated and saved to a spill path, use read_file or grep on that path to inspect omitted sections instead of re-running expensive commands.
-- When asked to add or configure an external agent as a Medal approver, inspect the target CLI's `--help` and run `medal approver schema` first, verify flags with `medal approver test --command ...`, and save via `medal approver add` instead of guessing TOML keys or skipping verification.";
+- When a tool output is truncated and saved to a spill path, use read_file or grep on that path to inspect omitted sections instead of re-running expensive commands.";
 
 /// 会话级稳定的工作区环境摘要。
 #[derive(Debug, Clone, PartialEq, Eq)]

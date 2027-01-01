@@ -1,12 +1,16 @@
-//! Resolve local reviewer CLIs outside writable paths, with a minimal environment.
+//! Resolve local reviewer CLIs outside writable paths, with a minimal non-secret environment.
 use super::{CliError, ResolvedConfig, is_inside_any, trusted_executable, writable_roots};
 use medal_app::approval::CommandReviewer;
-use std::{
-    path::{Component, Path, PathBuf},
-    process::Stdio,
-    time::Duration,
-};
-use tokio::io::AsyncReadExt;
+use std::path::{Component, Path, PathBuf};
+
+const SAFE_BASE_ENV: &[&str] = &[
+    "HOME",
+    "USER",
+    "TMPDIR",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+];
 
 fn trusted_path_dirs(cfg: &ResolvedConfig) -> Vec<PathBuf> {
     let roots = writable_roots(cfg);
@@ -16,34 +20,6 @@ fn trusted_path_dirs(cfg: &ResolvedConfig) -> Vec<PathBuf> {
         .filter_map(|path| path.canonicalize().ok())
         .filter(|path| !is_inside_any(path, &roots))
         .collect()
-}
-
-pub(super) fn command(
-    cfg: &ResolvedConfig,
-    command: Option<&Path>,
-    binary: &str,
-    config_env: &str,
-) -> Result<CommandReviewer, CliError> {
-    let dirs = trusted_path_dirs(cfg);
-    let executable = if let Some(path) = command {
-        trusted_executable(cfg, path)?
-    } else {
-        dirs.iter()
-            .map(|dir| dir.join(binary))
-            .find_map(|p| trusted_executable(cfg, &p).ok())
-            .ok_or_else(|| CliError::Config(format!(
-                "{binary} not found outside the workspace. Install {binary} or set the absolute command in your approval profile."
-            )))?
-    };
-    let search_path = std::env::join_paths(dirs).map_err(|e| CliError::Config(e.to_string()))?;
-    Ok(CommandReviewer {
-        name: binary.into(),
-        executable,
-        args: Vec::new(),
-        pass_env: vec!["HOME".into(), config_env.into()],
-        search_path: Some(search_path),
-        stdin_prefix: None,
-    })
 }
 
 pub(super) fn resolve_command(
@@ -71,7 +47,7 @@ pub(super) fn resolve_command(
         trusted_executable(cfg, command)?
     };
     let search_path = std::env::join_paths(dirs).map_err(|e| CliError::Config(e.to_string()))?;
-    let mut pass_env = vec!["HOME".to_owned()];
+    let mut pass_env: Vec<String> = SAFE_BASE_ENV.iter().map(|s| (*s).to_owned()).collect();
     for name in extra_pass_env {
         if !pass_env.contains(name) {
             pass_env.push(name.clone());
@@ -96,32 +72,4 @@ pub(super) fn valid_id(id: &str) -> bool {
                 || c.is_whitespace()
                 || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
         })
-}
-
-pub(super) async fn catalog(hook: &CommandReviewer, args: &[&str]) -> Result<Vec<u8>, CliError> {
-    const MAX_BYTES: u64 = 8 * 1024 * 1024;
-    let mut process = hook
-        .process()
-        .map_err(|e| CliError::Config(e.to_string()))?;
-    let mut child = process.args(args).stdin(Stdio::null()).spawn()?;
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| CliError::Config("missing catalog output".into()))?
-        .take(MAX_BYTES + 1);
-    let mut bytes = Vec::new();
-    let lookup = async {
-        stdout.read_to_end(&mut bytes).await?;
-        if bytes.len() as u64 > MAX_BYTES || !child.wait().await?.success() {
-            return Err(CliError::Config(format!(
-                "Model lookup failed. Check `{} {}`.",
-                hook.name,
-                args.join(" ")
-            )));
-        }
-        Ok(bytes)
-    };
-    tokio::time::timeout(Duration::from_secs(6), lookup)
-        .await
-        .map_err(|_| CliError::Config(format!("{} model lookup timed out", hook.name)))?
 }

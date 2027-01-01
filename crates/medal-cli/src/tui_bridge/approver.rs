@@ -1,49 +1,10 @@
 //! Reviewer selection is separate from the worker model and its credentials.
 use super::{BridgeCtx, current_terminal_width, slash::emit_slash_notice};
-use crate::{
-    controller::SessionController,
-    error::CliError,
-    reviewer::{Reviewer, codex, pi},
-    tui_ops,
-};
+use crate::{controller::SessionController, error::CliError, reviewer::Reviewer, tui_ops};
 use medal_protocol::PolicyMode;
 use medal_tui::{QuickSelectItem, QuickSelectOverlayState, TuiEvent};
 
-const CODEX: &str = "tui-codex";
-const PI: &str = "tui-pi";
 const MEDAL: &str = "tui-medal";
-
-struct ManagedSource {
-    key: &'static str,
-    label: &'static str,
-    hint: &'static str,
-    title: &'static str,
-}
-
-const MANAGED_SOURCES: &[ManagedSource] = &[
-    ManagedSource {
-        key: MEDAL,
-        label: "Medal model",
-        hint: "Choose a separate reviewer",
-        title: "Medal",
-    },
-    ManagedSource {
-        key: PI,
-        label: "Pi model",
-        hint: "Choose from pi --list-models",
-        title: "Pi",
-    },
-    ManagedSource {
-        key: CODEX,
-        label: "Codex model",
-        hint: "Choose from codex debug models",
-        title: "Codex",
-    },
-];
-
-fn managed_source(key: &str) -> Option<&'static ManagedSource> {
-    MANAGED_SOURCES.iter().find(|s| s.key == key)
-}
 
 fn choices(ctrl: &SessionController) -> QuickSelectOverlayState {
     let cfg = &ctrl.cfg.approval;
@@ -52,32 +13,32 @@ fn choices(ctrl: &SessionController) -> QuickSelectOverlayState {
             ctrl.policy_mode,
             PolicyMode::Yolo | PolicyMode::BypassApprovals
         );
-    let mut items = vec![QuickSelectItem {
-        label: "Human".into(),
-        description: "Ask the operator".into(),
-        value: ":use human".into(),
-        is_active: cfg.provider == "human",
-        locked: false,
-    }];
-    for src in MANAGED_SOURCES {
-        let description = cfg
-            .providers
-            .get(src.key)
-            .map_or_else(|| src.hint.to_owned(), Reviewer::description);
-        items.push(QuickSelectItem {
-            label: format!("{} ▸", src.label),
+    let medal_desc = cfg.providers.get(MEDAL).map_or_else(
+        || "Choose a separate reviewer".to_owned(),
+        Reviewer::description,
+    );
+    let mut items = vec![
+        QuickSelectItem {
+            label: "Human".into(),
+            description: "Ask the operator".into(),
+            value: ":use human".into(),
+            is_active: cfg.provider == "human",
+            locked: false,
+        },
+        QuickSelectItem {
+            label: "Medal model ▸".into(),
             description: if locked {
                 "Requires sandbox + standard or auto-edit".into()
             } else {
-                description
+                medal_desc
             },
-            value: format!(":pick {}", src.key),
-            is_active: cfg.provider == src.key,
+            value: format!(":pick {MEDAL}"),
+            is_active: cfg.provider == MEDAL,
             locked,
-        });
-    }
+        },
+    ];
     for (name, profile) in &cfg.providers {
-        if name == "human" || (managed_source(name).is_some() && *name == cfg.provider) {
+        if name == "human" || (name == MEDAL && *name == cfg.provider) {
             continue;
         }
         items.push(QuickSelectItem {
@@ -99,22 +60,12 @@ fn choices(ctrl: &SessionController) -> QuickSelectOverlayState {
     )
 }
 
-fn cli_path<'a>(ctrl: &'a SessionController, source: &str) -> Option<&'a std::path::Path> {
-    match (source, ctrl.cfg.approval.providers.get(source)) {
-        (PI, Some(Reviewer::Pi { command, .. }))
-        | (CODEX, Some(Reviewer::Codex { command, .. })) => command.as_deref(),
-        _ => None,
-    }
-}
-
-fn build_model_choices_event(
-    ctrl: &SessionController,
-    source: &str,
-    models: Vec<(String, String)>,
-) -> Result<TuiEvent, CliError> {
-    let title = managed_source(source)
-        .ok_or_else(|| CliError::Config("unknown approval source".into()))?
-        .title;
+fn medal_model_choices(ctrl: &SessionController) -> Result<TuiEvent, CliError> {
+    let models: Vec<(String, String)> = tui_ops::collect_model_options_with_auth(ctrl)
+        .into_iter()
+        .filter(|m| m.auth_ready)
+        .map(|m| (m.provider_id, m.model_id))
+        .collect();
     if models.is_empty() {
         return Err(CliError::Config(
             "No configured models. Use /login first.".into(),
@@ -124,28 +75,16 @@ fn build_model_choices_event(
     let items = models
         .into_iter()
         .map(|(provider, model)| {
-            let is_active = match (source, current) {
-                (CODEX, Some(Reviewer::Codex { model: m, .. })) => m == &model,
-                (
-                    PI,
-                    Some(Reviewer::Pi {
-                        provider: p,
-                        model: m,
-                        ..
-                    }),
-                )
-                | (
-                    MEDAL,
-                    Some(Reviewer::Agent {
-                        provider: p,
-                        model: m,
-                        ..
-                    }),
-                ) => p == &provider && m == &model,
-                _ => false,
-            };
+            let is_active = matches!(
+                current,
+                Some(Reviewer::Agent {
+                    provider: p,
+                    model: m,
+                    ..
+                }) if p == &provider && m == &model
+            );
             QuickSelectItem {
-                value: format!(":set {source} {provider} {model}"),
+                value: format!(":set {MEDAL} {provider} {model}"),
                 label: model,
                 description: provider,
                 is_active,
@@ -154,90 +93,19 @@ fn build_model_choices_event(
         })
         .collect();
     Ok(TuiEvent::OpenApproverModels {
-        title: format!("{title} · Approval model"),
+        title: "Medal · Approval model".into(),
         items,
     })
 }
 
-fn spawn_external_models_lookup(ctx: &mut BridgeCtx, source: &str) -> Result<(), CliError> {
-    let label = managed_source(source)
-        .ok_or_else(|| CliError::Config("unknown approval source".into()))?
-        .title;
-    let width = current_terminal_width(&ctx.terminal);
-    ctx.approver_lookup_id = ctx.approver_lookup_id.wrapping_add(1);
-    let request_id = ctx.approver_lookup_id;
-    let cfg = ctx.ctrl.cfg.clone();
-    let command = cli_path(&ctx.ctrl, source).map(std::path::Path::to_path_buf);
-    let source_owned = source.to_owned();
-    let tx = ctx.bg_tx.clone();
-    ctx.state.apply_tui_event(
-        TuiEvent::BackgroundActivity(Some(format!("Loading {label} models..."))),
-        width,
-    );
-    tokio::spawn(async move {
-        let res = match source_owned.as_str() {
-            CODEX => codex::models(&cfg, command.as_deref()).await,
-            PI => pi::models(&cfg, command.as_deref()).await,
-            _ => Err(CliError::Config("unknown approval source".into())),
-        }
-        .map_err(|e| e.to_string());
-        let _ = tx
-            .send(tui_ops::BackgroundResult::ApproverModelsLoaded {
-                request_id,
-                source: source_owned,
-                result: res,
-            })
-            .await;
-    });
-    Ok(())
-}
-
-pub(crate) fn finish_models_lookup(
-    ctx: &mut BridgeCtx,
-    request_id: u64,
-    source: &str,
-    result: Result<Vec<(String, String)>, String>,
-) {
-    if request_id != ctx.approver_lookup_id {
-        return;
-    }
-    let width = current_terminal_width(&ctx.terminal);
-    ctx.state
-        .apply_tui_event(TuiEvent::BackgroundActivity(None), width);
-    match result {
-        Ok(models) => {
-            if ctx.state.is_busy() || ctx.state.compacting || ctx.state.overlay.is_some() {
-                return;
-            }
-            match build_model_choices_event(&ctx.ctrl, source, models) {
-                Ok(event) => ctx.state.apply_tui_event(event, width),
-                Err(err) => emit_slash_notice(ctx, err.to_string(), true),
-            }
-        }
-        Err(err) => emit_slash_notice(ctx, err, true),
-    }
-}
-
-fn profile(
+fn medal_profile(
     ctrl: &SessionController,
-    source: &str,
     provider: &str,
     model: &str,
 ) -> Result<Reviewer, CliError> {
-    let previous = ctrl.cfg.approval.providers.get(source);
-    match (source, previous) {
-        (CODEX, None | Some(Reviewer::Codex { .. })) if provider == "codex" => {
-            Ok(Reviewer::Codex {
-                command: Some(codex::executable(&ctrl.cfg, cli_path(ctrl, CODEX))?),
-                model: model.to_owned(),
-            })
-        }
-        (PI, None | Some(Reviewer::Pi { .. })) => Ok(Reviewer::Pi {
-            command: Some(pi::executable(&ctrl.cfg, cli_path(ctrl, PI))?),
-            provider: provider.to_owned(),
-            model: model.to_owned(),
-        }),
-        (MEDAL, None | Some(Reviewer::Agent { .. })) => Ok(Reviewer::Agent {
+    let previous = ctrl.cfg.approval.providers.get(MEDAL);
+    match previous {
+        None | Some(Reviewer::Agent { .. }) => Ok(Reviewer::Agent {
             provider: provider.to_owned(),
             model: model.to_owned(),
             instructions_file: match previous {
@@ -248,7 +116,7 @@ fn profile(
             },
         }),
         _ => Err(CliError::Config(format!(
-            "Cannot overwrite a different reviewer at '{source}'"
+            "Cannot overwrite a different reviewer at '{MEDAL}'"
         ))),
     }
 }
@@ -266,22 +134,12 @@ async fn select(ctx: &mut BridgeCtx, args: &str) -> Result<(), CliError> {
             return Ok(());
         }
         [":pick", MEDAL] => {
-            let models = tui_ops::collect_model_options_with_auth(&ctx.ctrl)
-                .into_iter()
-                .filter(|m| m.auth_ready)
-                .map(|m| (m.provider_id, m.model_id))
-                .collect();
-            let event = build_model_choices_event(&ctx.ctrl, MEDAL, models)?;
+            let event = medal_model_choices(&ctx.ctrl)?;
             ctx.state.apply_tui_event(event, width);
             return Ok(());
         }
-        [":pick", source @ (CODEX | PI)] => {
-            spawn_external_models_lookup(ctx, source)?;
-            return Ok(());
-        }
-        [":pick", _] => return Err(CliError::Config("unknown approval source".into())),
-        [":set", source, provider, model] => {
-            (*source, Some(profile(&ctx.ctrl, source, provider, model)?))
+        [":set", MEDAL, provider, model] => {
+            (MEDAL, Some(medal_profile(&ctx.ctrl, provider, model)?))
         }
         [":use", name] => (*name, None),
         _ => return Err(CliError::Config("Invalid approver selection".into())),

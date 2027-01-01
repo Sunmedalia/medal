@@ -587,6 +587,9 @@ impl ResolvedConfig {
             .unwrap_or_else(|_| self.workspace_root.clone());
         let mut roots = Vec::new();
         for skill in &self.skills {
+            if skill.builtin_content.is_some() {
+                continue;
+            }
             if !skill.dir.starts_with(&canon_ws)
                 && !canon_ws.starts_with(&skill.dir)
                 && skill.dir.is_dir()

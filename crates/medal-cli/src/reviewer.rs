@@ -1,7 +1,5 @@
 //! Trusted, user-selected reviewer configuration. Project files cannot install hooks.
-pub(crate) mod codex;
 mod external;
-pub(crate) mod pi;
 use crate::{
     cli::{Cli, CliCommand},
     config::{self, FileConfig, ResolvedConfig},
@@ -36,15 +34,6 @@ pub enum Fallback {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Reviewer {
-    Codex {
-        command: Option<PathBuf>,
-        model: String,
-    },
-    Pi {
-        command: Option<PathBuf>,
-        provider: String,
-        model: String,
-    },
     Cli {
         command: PathBuf,
         #[serde(default)]
@@ -135,10 +124,6 @@ pub(crate) fn resolve(
 impl Reviewer {
     pub(crate) fn description(&self) -> String {
         match self {
-            Self::Codex { model, .. } => format!("Codex · {model}"),
-            Self::Pi {
-                provider, model, ..
-            } => format!("Pi · {provider}/{model}"),
             Self::Cli { command, .. } => format!("CLI · {}", command.display()),
             Self::Agent {
                 provider, model, ..
@@ -318,8 +303,6 @@ pub(crate) fn exposes_active_reviewer(cfg: &ResolvedConfig, writable_dir: &Path)
             }
             return false;
         }
-        Reviewer::Codex { command, .. } => codex::executable(cfg, command.as_deref()).ok(),
-        Reviewer::Pi { command, .. } => pi::executable(cfg, command.as_deref()).ok(),
         Reviewer::Agent {
             instructions_file: Some(path),
             ..
@@ -409,16 +392,21 @@ fn cli_reviewer(
     };
     let mut hook = external::resolve_command(cfg, command, pass_env)?;
     hook.name = format!("{name} (CLI · {})", command.display());
+    let prompt_toml = toml::Value::String(full_prompt.clone()).to_string();
     let mut injected_prompt_in_args = false;
     hook.args = args
         .iter()
         .map(|arg| {
-            if arg.contains("{system_prompt}") {
+            let mut out = arg.clone();
+            if out.contains("{system_prompt_toml}") {
                 injected_prompt_in_args = true;
-                arg.replace("{system_prompt}", &full_prompt)
-            } else {
-                arg.clone()
+                out = out.replace("{system_prompt_toml}", &prompt_toml);
             }
+            if out.contains("{system_prompt}") {
+                injected_prompt_in_args = true;
+                out = out.replace("{system_prompt}", &full_prompt);
+            }
+            out
         })
         .collect();
     if !injected_prompt_in_args {
@@ -439,20 +427,6 @@ pub(crate) fn build(
     }
     let settings = &cfg.approval;
     let provider: Arc<dyn ApprovalProvider> = match settings.selected(name)? {
-        Reviewer::Codex { command, model } => {
-            Arc::new(codex::reviewer(cfg, name, command.as_deref(), model)?)
-        }
-        Reviewer::Pi {
-            command,
-            provider,
-            model,
-        } => Arc::new(pi::reviewer(
-            cfg,
-            name,
-            command.as_deref(),
-            provider,
-            model,
-        )?),
         Reviewer::Cli {
             command,
             args,
@@ -628,20 +602,6 @@ pub(crate) async fn dry_run_saved_verbose(
     }
     let reviewer = cfg.approval.selected(name)?;
     let hook = match reviewer {
-        Reviewer::Codex { command, model } => {
-            Some(codex::reviewer(cfg, name, command.as_deref(), model)?)
-        }
-        Reviewer::Pi {
-            command,
-            provider,
-            model,
-        } => Some(pi::reviewer(
-            cfg,
-            name,
-            command.as_deref(),
-            provider,
-            model,
-        )?),
         Reviewer::Cli {
             command,
             args,
@@ -749,14 +709,13 @@ Config file: {config_path} (project .medal.toml cannot define [approval])
    # instructions_file = "~/.medal/agents/rules.md"
 
    Prompt delivery rules:
-   - If any arg contains `{{system_prompt}}`, Medal substitutes its built-in review prompt (+ optional instructions_file) into that arg and sends ONLY the untrusted request JSON on stdin.
-   - If no arg contains `{{system_prompt}}`, Medal automatically prepends the built-in review prompt before the JSON on stdin.
+   - If any arg contains `{{system_prompt}}` (raw string) or `{{system_prompt_toml}}` (TOML-quoted string, e.g. for `-c developer_instructions={{system_prompt_toml}}`), Medal substitutes its built-in review prompt (+ optional instructions_file) into that arg and sends ONLY the untrusted request JSON on stdin.
+   - If no arg contains either placeholder, Medal automatically prepends the built-in review prompt before the JSON on stdin.
+   - Safe non-secret env vars (HOME, USER, TMPDIR, XDG_CONFIG_HOME, XDG_DATA_HOME, XDG_CACHE_HOME) and filtered PATH are passed automatically; add API keys or custom config dirs via `pass_env`.
    - Both bare JSON and a single ```json ... ``` fenced block are accepted on stdout (max 8192 bytes).
 
 3. Other supported provider types:
    - type = "agent"   : Medal model (fields: provider, model, optional instructions_file)
-   - type = "pi"      : Built-in Pi adapter (fields: provider, model, optional command)
-   - type = "codex"   : Built-in Codex adapter (fields: model, optional command)
    - type = "command" : Raw stdin/stdout JSON hook (fields: absolute command, args, pass_env)
 
 4. Top-level [approval] options:
@@ -909,13 +868,23 @@ args = ["-c", "req=$(cat); id=$(printf '%s' \"$req\" | sed -n 's/.*\"approval_id
             &cfg,
             "with_flag",
             Path::new("sh"),
-            &["--sys".into(), "{system_prompt}".into()],
+            &[
+                "--sys".into(),
+                "{system_prompt}".into(),
+                "-c".into(),
+                "developer_instructions={system_prompt_toml}".into(),
+            ],
             &[],
             None,
         )
         .unwrap();
         assert!(hook_flag.stdin_prefix.is_none());
         assert_eq!(hook_flag.args[1], REVIEW_SYSTEM_PROMPT);
+        let parsed_toml: toml::Table = toml::from_str(&hook_flag.args[3]).unwrap();
+        assert_eq!(
+            parsed_toml["developer_instructions"].as_str(),
+            Some(REVIEW_SYSTEM_PROMPT)
+        );
 
         let hook_stdin = cli_reviewer(&cfg, "stdin_only", Path::new("sh"), &[], &[], None).unwrap();
         assert!(

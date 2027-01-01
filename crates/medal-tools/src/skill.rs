@@ -33,6 +33,8 @@ pub struct SkillRecord {
     pub bundled_files: Vec<String>,
     /// 是否禁止模型通过 `load_skill` 加载。
     pub disable_model_invocation: bool,
+    /// 可选内置嵌入 `SKILL.md` 原始内容（存在时直接按需解析，无需访问磁盘）。
+    pub inline_content: Option<String>,
 }
 
 /// 线程安全的会话级 Skill 目录共享存储（支持 `/skills reload` 与配置热重载无感刷新）。
@@ -178,28 +180,33 @@ impl TypedTool for LoadSkillTool {
             });
         }
 
-        let sandbox = Arc::clone(&ctx.sandbox);
-        let skill_dir = record.dir.clone();
-        let skill_path = record.skill_md_path.clone();
-        let skill_name = record.name.clone();
-        let (raw_text, truncated) = tokio::task::spawn_blocking(move || {
-            let (opened_path, mut file) = sandbox
-                .open_file_read(&skill_path)
-                .map_err(|err| map_sandbox_err(&err))?;
-            let canon_dir = std::fs::canonicalize(&skill_dir).unwrap_or(skill_dir);
-            if !opened_path.starts_with(&canon_dir) {
-                return Err(ToolError::ExecutionFailed {
-                    message: format!(
-                        "skill '{skill_name}' SKILL.md resolved outside its skill directory"
-                    ),
-                });
-            }
-            read_utf8_prefix(&mut file, MAX_SKILL_READ_BYTES, &opened_path)
-        })
-        .await
-        .map_err(|err| ToolError::Internal {
-            message: format!("load_skill read task panicked: {err}"),
-        })??;
+        let is_inline = record.inline_content.is_some();
+        let (raw_text, truncated) = if let Some(inline) = record.inline_content {
+            (inline, false)
+        } else {
+            let sandbox = Arc::clone(&ctx.sandbox);
+            let skill_dir = record.dir.clone();
+            let skill_path = record.skill_md_path.clone();
+            let skill_name = record.name.clone();
+            tokio::task::spawn_blocking(move || {
+                let (opened_path, mut file) = sandbox
+                    .open_file_read(&skill_path)
+                    .map_err(|err| map_sandbox_err(&err))?;
+                let canon_dir = std::fs::canonicalize(&skill_dir).unwrap_or(skill_dir);
+                if !opened_path.starts_with(&canon_dir) {
+                    return Err(ToolError::ExecutionFailed {
+                        message: format!(
+                            "skill '{skill_name}' SKILL.md resolved outside its skill directory"
+                        ),
+                    });
+                }
+                read_utf8_prefix(&mut file, MAX_SKILL_READ_BYTES, &opened_path)
+            })
+            .await
+            .map_err(|err| ToolError::Internal {
+                message: format!("load_skill read task panicked: {err}"),
+            })??
+        };
 
         let stripped = strip_yaml_frontmatter(&raw_text);
         let body = stripped.trim();
@@ -209,12 +216,16 @@ impl TypedTool for LoadSkillTool {
             });
         }
 
-        let mut out = format!(
-            "# Skill: {} ({})\nDirectory: {}\n",
-            record.name,
-            record.scope_label,
-            record.dir.display()
-        );
+        let mut out = if is_inline {
+            format!("# Skill: {} ({})\n", record.name, record.scope_label)
+        } else {
+            format!(
+                "# Skill: {} ({})\nDirectory: {}\n",
+                record.name,
+                record.scope_label,
+                record.dir.display()
+            )
+        };
         if !record.bundled_files.is_empty() {
             out.push_str("Bundled files (readable via read_file):\n");
             for rel in &record.bundled_files {
@@ -392,6 +403,7 @@ mod tests {
                 skill_md_path: std::fs::canonicalize(&md_path).unwrap(),
                 bundled_files: vec!["references/checklist.md".to_owned()],
                 disable_model_invocation: false,
+                inline_content: None,
             },
             SkillRecord {
                 name: "manual".to_owned(),
@@ -401,6 +413,7 @@ mod tests {
                 skill_md_path: std::fs::canonicalize(&md_path).unwrap(),
                 bundled_files: Vec::new(),
                 disable_model_invocation: true,
+                inline_content: None,
             },
         ]));
 
@@ -490,6 +503,7 @@ mod tests {
             skill_md_path: std::fs::canonicalize(&md_path).unwrap(),
             bundled_files: Vec::new(),
             disable_model_invocation: false,
+            inline_content: None,
         }]));
         let tool = LoadSkillTool::new(store);
 
@@ -525,5 +539,45 @@ mod tests {
                     .contains("resolved outside its skill directory")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn load_skill_loads_inline_builtin_skill() {
+        let ws = tempdir().unwrap();
+        let store = Arc::new(SkillStore::with_records(vec![SkillRecord {
+            name: "medal-guide".to_owned(),
+            scope_label: "builtin".to_owned(),
+            description: "Medal built-in guide".to_owned(),
+            dir: PathBuf::new(),
+            skill_md_path: PathBuf::new(),
+            bundled_files: Vec::new(),
+            disable_model_invocation: false,
+            inline_content: Some(
+                "---\nname: medal-guide\ndescription: Medal built-in guide\n---\n# Guide\nRun `medal approver schema`."
+                    .to_owned(),
+            ),
+        }]));
+        let tool = LoadSkillTool::new(store);
+        let output = tool
+            .execute_typed(
+                make_ctx(ws.path(), None),
+                LoadSkillArgs {
+                    name: "medal-guide".to_owned(),
+                },
+            )
+            .await
+            .unwrap();
+        let text: String = output
+            .content
+            .iter()
+            .filter_map(|b| match b {
+                medal_protocol::ToolOutputBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.starts_with("# Skill: medal-guide (builtin)\n\n# Guide"));
+        assert!(!text.contains("Directory:"));
+        assert!(text.contains("medal approver schema"));
     }
 }

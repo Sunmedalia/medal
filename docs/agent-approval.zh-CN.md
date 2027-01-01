@@ -8,81 +8,47 @@ Medal 默认使用原有人工审批流程。要让另一个模型逐次判断�
 
 - **Human** 恢复人工审批。
 - **Medal model** 从 Medal 中已配置的模型选择一个独立审批模型，使用用户级凭据与网关。
-- **Pi model** 调用本机 `pi --list-models` 获取目录，使用 Pi 自己的登录状态。输入提供商或模型名进行模糊搜索。列表中的模型可能受额度和服务状态限制。
-- **Codex model** 调用本机 `codex debug models` 列出可见模型，使用 Codex 自己的登录状态。输入模型名搜索。
-- 已配置的命名审批器（含 `type = "cli"` 和 `type = "command"`）也会出现在菜单里，可以直接选择。
+- 已配置的命名审批器（含 `type = "cli"` 和 `type = "command"`）也会自动出现在菜单里，可以直接选择。
 
-选择后立即生效，执行模型保持不变。默认保存至 `~/.medal/config.toml`，显式指定 `--config` 时保存到该文件，`--ephemeral` 仅更改当前会话。图形菜单管理 `tui-medal`、`tui-pi` 和 `tui-codex`。直接输入带名字的 `/approver <name>` 只切换当前会话，输入 `/approver test [name]` 可以立即对任意审批器做一次无副作用的连通性干跑测试。
+选择后立即生效，执行模型保持不变。默认保存至 `~/.medal/config.toml`，显式指定 `--config` 时保存到该文件，`--ephemeral` 仅更改当前会话。图形菜单管理 `tui-medal`。直接输入带名字的 `/approver <name>` 只切换当前会话，输入 `/approver test [name]` 可以立即对任意审批器做一次无副作用的连通性干跑测试。
 
-## 接入任意其他 Agent（让 Medal 帮你配，或 3 行配置）
+## 接入任意外部 Agent（让 Medal 帮你配，或 `type = "cli"` 通用配置）
 
-Medal 内置了自描述的 `medal approver` 命令（`schema` / `test` / `add` / `list` / `remove`）和通用零脚本 `type = "cli"` 类型。你可以直接告诉 Medal（例如“帮我把本机的 claude / opencode / gemini 接入审批器”），Medal 会按以下步骤准确完成，无需内置固定预设：
+Medal 不再硬编码绑定特定第三方 Agent CLI，而是提供自描述的 `medal approver` 子命令（`schema` / `test` / `add` / `list` / `remove`）和通用零脚本 `type = "cli"` 类型。你可以直接告诉 Medal（例如“帮我把本机的 codex / pi / claude / opencode / gemini 接入审批器”），Medal 会按以下步骤准确完成：
 
 1. 运行 `medal approver schema` 获取准确配置规范，并检查目标 CLI 的 `--help` 确认本机版本的非交互与禁用工具参数；
 2. 运行 `medal approver test --command <cli> --arg ...` 无副作用干跑测试，若参数或输出有误会直接返回退出码、stderr 与 stdout 预览用于修正；
 3. 验证通过后通过 `medal approver add <name> --command <cli> --arg ...` 原子写入 `~/.medal/config.toml`（不覆盖其他配置和注释，可加 `--dry-run` 仅预览 TOML，或加 `--use` 设为默认）；
 4. 在当前会话运行 `/config reload` 和 `/approver <name>` 立即生效（自定义审批器也会自动出现在 `/approver` 菜单里）。
 
-手动配置 `type = "cli"` 时同样只需 3 行：
+`type = "cli"` 核心特性：
 
 - `command` 可以直接写命令名（自动在工作区外的 `PATH` 中查找），也可以写绝对路径。
 - Medal 会自动注入内置的审批系统提示词和 JSON 输出约束，并且兼容返回被 ` ```json ... ``` ` 包裹的响应：
-  - 若 `args` 中包含 `{system_prompt}`，Medal 会将其替换为内置提示词（以及可选的 `instructions_file`），stdin 只发送纯 JSON 请求（提示词与非可信输入严格分离）。
-  - 若 `args` 中不含 `{system_prompt}`，Medal 会自动在 stdin 的 JSON 前附带内置审批提示词，适合没有 `--system-prompt` 参数的 CLI。
-- 默认安全传递 `HOME` 与过滤后的 `PATH`（排除了工作区及可写目录）；如需额外环境变量，可通过 `pass_env` 显式放行。
+  - 若 `args` 中包含 `{system_prompt}`（原样字符串）或 `{system_prompt_toml}`（TOML 转义字符串，适合 `-c developer_instructions={system_prompt_toml}`），Medal 会将其替换为内置提示词（以及可选的 `instructions_file`），stdin 只发送纯 JSON 请求（提示词与非可信输入严格分离）。
+  - 若 `args` 中不含上述占位符，Medal 会自动在 stdin 的 JSON 前附带内置审批提示词，适合没有 `--system-prompt` 参数的 CLI。
+- 默认安全传递 `HOME`、`USER`、`TMPDIR`、`XDG_*` 与过滤后的 `PATH`（排除了工作区、临时目录及可写目录）；如需 API Key 或自定义配置目录变量（如 `CODEX_HOME`、`PI_CODING_AGENT_DIR`），可通过 `pass_env` 显式放行。
 
 ```toml
-# 示例：支持 --system-prompt 的 CLI（如 Claude Code）
+# 示例 1：支持 --system-prompt 的 CLI（如 Claude Code / Pi）
 [approval.providers.claude]
 type = "cli"
 command = "claude"
 args = ["--print", "--no-session-persistence", "--tools", "", "--disable-slash-commands", "--strict-mcp-config", "--setting-sources", "", "--permission-mode", "dontAsk", "--system-prompt", "{system_prompt}", "--model", "haiku"]
 
-# 示例：仅从 stdin 读取提示词的 CLI（如 OpenCode / Ollama）
+# 示例 2：通过 TOML -c 传指令的 CLI（如 Codex CLI）
+[approval.providers.codex]
+type = "cli"
+command = "codex"
+args = ["exec", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check", "--ephemeral", "--sandbox", "read-only", "--web-search", "disabled", "--no-read-memories", "--no-subagents", "--disable", "shell_tool", "--disable", "hooks", "-c", "approval_policy=\"never\"", "-c", "project_doc_max_bytes=0", "-c", "developer_instructions={system_prompt_toml}", "--model", "gpt-5.4-mini", "-"]
+pass_env = ["CODEX_HOME"]
+
+# 示例 3：仅从 stdin 读取提示词的 CLI（如 OpenCode / Ollama）
 [approval.providers.opencode]
 type = "cli"
 command = "opencode"
 args = ["run", "--standalone", "--model", "openai/gpt-5.4-mini"]
 ```
-
-## 用 Codex 进行审批
-
-运行 `codex login status` 确认已登录，再从 `/approver → Codex model` 选择模型。也可手动设置，示例中的模型名请替换为本机 `codex debug models` 返回的可用 slug。
-
-```toml
-[approval]
-provider = "tui-codex"
-timeout_secs = 30
-
-[approval.providers.tui-codex]
-type = "codex"
-model = "example-model"
-# command = "/absolute/path/to/codex"
-```
-
-每次审批启动独立的 `codex exec`，通过 stdin 发送请求。审批进程使用只读沙箱和临时会话，忽略用户配置与规则，禁用 Shell 工具、联网搜索、插件、Hooks 和子代理。它继承 HOME、CODEX_HOME 和过滤后的 PATH，审批上下文会发送给所选模型服务。Medal 不统计此进程的模型用量。
-
-已验证 Codex CLI 0.180.0。若模型不可用、CLI 不支持所需参数或回复格式异常，默认拒绝。用 `/approvals` 查看结果，必要时以 `--approver human` 恢复人工审批。
-
-## 用 Pi 进行审批
-
-先在终端用 `pi --list-models` 查看可用模型。若没有凭据，运行 `pi auth login <provider>`。选择 Pi 模型后，Medal 会保存 Pi 的绝对路径、提供商和模型名。也可以手动配置，以下为示例，请替换为本机可用的组合。
-
-```toml
-[approval]
-provider = "tui-pi"
-timeout_secs = 30
-
-[approval.providers.tui-pi]
-type = "pi"
-provider = "openai"
-model = "gpt-5.4-mini"
-# command = "/absolute/path/to/pi"
-```
-
-未指定 command 时，Medal 从工作区外的 PATH 目录查找 pi。每次审批用 `pi --print` 启动新进程，通过 stdin 传入请求。Medal 禁用 Pi 的工具、扩展、MCP、项目上下文、技能和会话保存。Pi 使用 HOME、PI_CODING_AGENT_DIR 以及过滤后的 PATH，不继承执行模型的 API 密钥环境变量。Pi 仍会向所选模型服务发送审批上下文。使用纯文本 JSON 返回决议，无法从中统计 Pi 的模型用量。
-
-可通过 `/approvals` 查看近期结果。Pi 启动失败、配额不足或回复格式不正确时，按 `on_error` 处理。超时按 `on_timeout` 处理，默认都拒绝。用 `--approver human` 可临时跳过无法启动的默认审批器。
 
 ## 使用独立模型
 

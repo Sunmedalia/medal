@@ -622,7 +622,7 @@ async fn fullscreen_slash_respects_ephemeral_and_invalid_config_errors() {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
-async fn selecting_pi_then_codex_preserves_worker_and_other_approval_profiles() {
+async fn selecting_cli_approvers_preserves_worker_and_other_approval_profiles() {
     use crate::config::load_toml_file;
     use crate::reviewer::Reviewer;
     let root = tempdir().unwrap();
@@ -638,44 +638,47 @@ async fn selecting_pi_then_codex_preserves_worker_and_other_approval_profiles() 
     let (mut ctrl, _state) =
         build_fullscreen_test_session(&path, &args, load_toml_file(&path).unwrap()).await;
     let original = ctrl.cfg.model_id.clone();
-    let profile = Reviewer::Pi {
-        provider: "example".into(),
-        model: "team/fast".into(),
-        command: Some("/usr/bin/false".into()),
+    let cli_one = Reviewer::Cli {
+        command: "/usr/bin/false".into(),
+        args: vec![
+            "--print".into(),
+            "--system-prompt".into(),
+            "{system_prompt}".into(),
+        ],
+        pass_env: vec![],
+        instructions_file: None,
     };
-    ctrl.set_default_approver("tui-pi", Some(profile))
+    ctrl.set_default_approver("my-cli", Some(cli_one))
         .await
         .unwrap();
     assert_eq!(ctrl.wired.handle.status().await.unwrap().model, original);
     let saved = load_toml_file(&path).unwrap().unwrap().approval.unwrap();
-    assert_eq!(saved.provider, "tui-pi");
+    assert_eq!(saved.provider, "my-cli");
     assert_eq!(saved.timeout_secs, 25);
-    assert!(
-        matches!(&saved.providers["tui-pi"],Reviewer::Pi{provider,model,..} if provider=="example"&&model=="team/fast")
-    );
+    assert!(matches!(
+        &saved.providers["my-cli"],
+        Reviewer::Cli { command, .. } if command == std::path::Path::new("/usr/bin/false")
+    ));
     assert!(saved.providers.contains_key("external"));
     assert!(
         std::fs::read_to_string(&path)
             .unwrap()
             .contains("# keep my command")
     );
-    let codex = Reviewer::Codex {
-        model: "fixture".into(),
-        command: Some("/usr/bin/false".into()),
+    let cli_two = Reviewer::Cli {
+        command: "/usr/bin/false".into(),
+        args: vec!["exec".into(), "-".into()],
+        pass_env: vec!["CUSTOM_HOME".into()],
+        instructions_file: None,
     };
-    ctrl.set_default_approver("tui-codex", Some(codex))
+    ctrl.set_default_approver("other-cli", Some(cli_two))
         .await
         .unwrap();
     assert_eq!(ctrl.wired.handle.status().await.unwrap().model, original);
     let saved = load_toml_file(&path).unwrap().unwrap().approval.unwrap();
-    assert_eq!(saved.provider, "tui-codex");
+    assert_eq!(saved.provider, "other-cli");
     assert_eq!(saved.timeout_secs, 25);
-    assert!(matches!(
-        &saved.providers["tui-codex"],
-        Reviewer::Codex { model, command: Some(path) }
-            if model == "fixture" && path == std::path::Path::new("/usr/bin/false")
-    ));
-    assert!(saved.providers.contains_key("tui-pi"));
+    assert!(saved.providers.contains_key("my-cli"));
     assert!(saved.providers.contains_key("external"));
     ctrl.cfg.ephemeral = true;
     ctrl.set_default_approver("human", None).await.unwrap();
@@ -687,7 +690,7 @@ async fn selecting_pi_then_codex_preserves_worker_and_other_approval_profiles() 
             .approval
             .unwrap()
             .provider,
-        "tui-codex"
+        "other-cli"
     );
     ctrl.wired.handle.shutdown().await.unwrap();
 }

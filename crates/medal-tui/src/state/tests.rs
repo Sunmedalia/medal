@@ -3053,7 +3053,7 @@ fn approver_picker_filters_without_switching_worker() {
     let items = ["first", "team/second"]
         .into_iter()
         .map(|name| crate::popup::QuickSelectItem {
-            value: format!(":set tui-pi fixture {name}"),
+            value: format!(":set tui-medal fixture {name}"),
             label: name.to_owned(),
             description: "fixture".into(),
             is_active: false,
@@ -3062,7 +3062,7 @@ fn approver_picker_filters_without_switching_worker() {
         .collect();
     state.apply_tui_event(
         TuiEvent::OpenApproverModels {
-            title: "Pi · Approval model".into(),
+            title: "Medal · Approval model".into(),
             items,
         },
         100,
@@ -3072,7 +3072,7 @@ fn approver_picker_filters_without_switching_worker() {
         state.handle_key(key(KeyCode::Enter), 100, 24),
         vec![TuiAction::ExecuteSlash {
             name: "approver".into(),
-            args: ":set tui-pi fixture team/second".into()
+            args: ":set tui-medal fixture team/second".into()
         }]
     );
     assert_eq!(state.session.model_id, original);
