@@ -182,7 +182,7 @@ impl SessionActor {
             tokio::select! {
                 maybe_msg = self.cmd_rx.recv() => {
                     match maybe_msg {
-                        Some(ActorMessage::Handoff { head, entries, reply }) => {
+                        Some(ActorMessage::Handoff { revision, reply }) => {
                             if reply.is_closed() {
                                 continue;
                             }
@@ -192,7 +192,7 @@ impl SessionActor {
                                 }));
                                 continue;
                             }
-                            match self.journal.handoff(head, entries).await {
+                            match self.journal.handoff(revision).await {
                                 Ok(prepared) => {
                                     self.shutdown_active_task().await;
                                     handoff_reply = Some((reply, prepared));

@@ -2358,3 +2358,33 @@ async fn auto_title_generates_session_title_and_respects_manual_rename() {
     );
     h2.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn handoff_rejects_another_session_and_a_second_visit_to_the_same_head() {
+    let (handle, _events) = control_session(Arc::new(DeterministicCompactor)).await;
+    let id = handle.session_id();
+    let entries = handle.active_branch().await.unwrap();
+    let root = entries[0].id;
+    let initial = SessionState::from_entries(id, entries).unwrap().revision();
+    let other = crate::SessionRevision {
+        session_id: SessionId::new(),
+        ..initial
+    };
+    assert!(handle.handoff_if_current(other).await.is_err());
+
+    handle.rename_confirmed("changed").await.unwrap();
+    handle.fork_confirmed(root).await.unwrap();
+    assert_eq!(
+        handle.branch_state().await.unwrap().head_entry_id,
+        Some(root)
+    );
+    assert!(handle.handoff_if_current(initial).await.is_err());
+    let status = handle.status().await.unwrap();
+    let current = crate::SessionRevision {
+        entries: status.context.total_dag_entries,
+        ..initial
+    };
+    let prepared = handle.handoff_if_current(current).await.unwrap();
+    assert_eq!(prepared.state().revision(), current);
+    assert!(handle.status().await.is_err());
+}

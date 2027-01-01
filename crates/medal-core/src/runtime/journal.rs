@@ -42,12 +42,11 @@ impl SessionJournal {
     /// Called only by the idle actor, which must exit immediately on success.
     pub(super) async fn handoff(
         &self,
-        head: Option<EntryId>,
-        entries: usize,
+        revision: crate::SessionRevision,
     ) -> Result<super::PreparedSession, CoreError> {
         let mut persistence = self.persistence.lock().await;
         let mut state = self.state.write().await;
-        if state.head() != head || state.len() != entries || state.is_empty() {
+        if state.revision() != revision || state.is_empty() {
             return Err(CoreError::Config {
                 message: "session changed during reload; retry".into(),
             });

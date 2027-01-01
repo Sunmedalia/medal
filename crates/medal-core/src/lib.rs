@@ -63,7 +63,7 @@ pub use runtime::{
     SessionToolPolicy,
 };
 pub use scheduler::{ExecutionBatch, partition_tool_calls};
-pub use state::{RewindPoint, SessionState};
+pub use state::{RewindPoint, SessionRevision, SessionState};
 pub use subagent::{
     SubagentModelResolver, SubagentResolvedModel, SubagentResult, SubagentSpawner, SubagentSpec,
 };
