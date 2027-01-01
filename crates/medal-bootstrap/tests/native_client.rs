@@ -233,7 +233,10 @@ async fn independent_client_preserves_history_and_checks_restore_before_rewind()
     std::fs::write(&path, "ok")?;
     client.rewind(&point, true).await?;
     assert!(!path.exists());
-    assert!(client.handle().rewind_points().await?.is_empty());
+    assert_eq!(
+        client.handle().rewind_points().await?,
+        Vec::<medal_core::RewindPoint>::new()
+    );
     client.switch_session(start()?, None).await?;
     assert_eq!(client.generation(), 1);
     assert_ne!(client.handle().session_id(), id);
