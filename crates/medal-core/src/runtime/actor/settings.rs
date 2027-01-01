@@ -220,12 +220,16 @@ impl SessionActor {
                 message: "cannot update system prompt while a task is active".to_owned(),
             });
         }
+        self.install_system_prompt(system_prompt);
+        self.invalidate_usage_anchor().await;
+        Ok(())
+    }
+
+    pub(super) fn install_system_prompt(&mut self, system_prompt: String) {
         self.config.system_prompt.clone_from(&system_prompt);
         self.config.projection.system_prompt_override = Some(system_prompt);
         // 调用方已传入完整组合后的系统提示词（含 append_system_prompt 与 memory），
         // 清空残留 suffix 避免恢复会话（ResumePrompt::Append）重载记忆时重复拼接。
         self.config.projection.system_prompt_suffix = None;
-        self.invalidate_usage_anchor().await;
-        Ok(())
     }
 }

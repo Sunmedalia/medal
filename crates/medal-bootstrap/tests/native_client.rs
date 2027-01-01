@@ -21,13 +21,19 @@ type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 struct ScriptedProvider {
     queue: Mutex<VecDeque<Vec<Result<ModelStreamEvent, ProviderError>>>>,
+    prompts: Mutex<Vec<String>>,
 }
 
 impl ScriptedProvider {
     fn new(steps: Vec<Vec<Result<ModelStreamEvent, ProviderError>>>) -> Self {
         Self {
             queue: Mutex::new(steps.into()),
+            prompts: Mutex::new(Vec::new()),
         }
+    }
+
+    async fn prompts(&self) -> Vec<String> {
+        self.prompts.lock().await.clone()
     }
 }
 
@@ -39,8 +45,9 @@ impl ModelProvider for ScriptedProvider {
 
     async fn stream(
         &self,
-        _request: ModelRequest,
+        request: ModelRequest,
     ) -> Result<BoxStream<'static, Result<ModelStreamEvent, ProviderError>>, ProviderError> {
+        self.prompts.lock().await.push(request.system_prompt);
         let events = self.queue.lock().await.pop_front().unwrap_or_else(|| {
             vec![
                 Ok(ModelStreamEvent::TextDelta("done".to_owned())),
@@ -938,6 +945,140 @@ async fn same_session_reload_during_approval_preserves_the_in_flight_turn() -> T
     client.switch_session(start()?, Some(id)).await?;
     assert_eq!(client.generation(), 1);
     assert!(old.status().await.is_err());
+    client.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn runtime_updates_reject_while_busy_without_mutating_active_session() -> TestResult {
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let ws = tempdir()?;
+    let dir = tempdir()?;
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        single_tool_step(
+            "busy-write",
+            "write_file",
+            &json!({"path":"busy.txt","content":"kept"}),
+        )?,
+        text_step("finished"),
+    ]));
+    let mut cfg_launch = launch(ws.path(), dir.path(), provider)?;
+    let mut auth = medal_bootstrap::auth::AuthStore::new();
+    auth.insert(
+        "openai",
+        medal_bootstrap::auth::StoredCredential::ApiKey {
+            key: "offline-test-key".into(),
+            base_url: None,
+            protocol: None,
+        },
+    );
+    cfg_launch.options.auth_store = Some(auth);
+    let mut client = Client::new_session(cfg_launch).await?;
+    let initial_model = client.branch_state().await?.model;
+
+    timeout(Duration::from_secs(10), async {
+        client.prompt("write").await?;
+        let mut approved = false;
+        while let Some(event) = client.events().recv().await {
+            match event {
+                AgentEvent::ApprovalRequested { call_id, .. } => {
+                    assert!(
+                        Box::pin(client.set_policy_mode(PolicyMode::Yolo))
+                            .await
+                            .is_err()
+                    );
+                    assert!(
+                        Box::pin(client.switch_model("gpt-6.3-astra"))
+                            .await
+                            .is_err()
+                    );
+                    let state = client.branch_state().await?;
+                    assert_eq!(state.policy_mode, PolicyMode::Standard);
+                    assert_eq!(state.model, initial_model);
+                    client
+                        .approve(call_id, ApprovalDecision::ApproveOnce)
+                        .await?;
+                    approved = true;
+                }
+                AgentEvent::TurnCompleted { stop_reason, .. } => {
+                    assert!(approved);
+                    assert_eq!(stop_reason, StopReason::EndTurn);
+                    return TestResult::Ok(());
+                }
+                AgentEvent::Error { message, .. } => return Err(message.into()),
+                _ => {}
+            }
+        }
+        Err("event stream ended before turn completion".into())
+    })
+    .await??;
+    assert_eq!(std::fs::read_to_string(ws.path().join("busy.txt"))?, "kept");
+    assert!(matches!(
+        client.set_policy_mode(PolicyMode::Yolo).await?,
+        AgentEvent::PolicyModeChanged {
+            previous: PolicyMode::Standard,
+            current: PolicyMode::Yolo,
+        }
+    ));
+    client.switch_model("gpt-6.3-astra").await?;
+    let after = client.branch_state().await?;
+    assert_eq!(after.policy_mode, PolicyMode::Yolo);
+    assert_eq!(after.model, "gpt-6.3-astra");
+    client.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn yolo_transition_updates_sandbox_and_default_prompt_in_one_commit() -> TestResult {
+    let ws = tempdir()?;
+    let dir = tempdir()?;
+    let opts = LaunchOptions {
+        mode: Some(PolicyMode::Standard),
+        model: Some("claude-sonnet-5-6".into()),
+        session_dir: Some(dir.path().into()),
+        no_skills: true,
+        no_memory: true,
+        ..LaunchOptions::new(ws.path())
+    };
+    let cfg = resolve_config(&opts, None, None, &ModelCatalog::builtin(), false, |_| None)?;
+    if medal_bootstrap::wiring::build_sandbox_with_spill(&cfg, None).is_err() {
+        return Ok(());
+    }
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        text_step("one"),
+        text_step("two"),
+        text_step("three"),
+    ]));
+    let mut cfg_launch = Launch::new(cfg);
+    cfg_launch.provider = Some(Arc::clone(&provider) as Arc<dyn ModelProvider>);
+    cfg_launch.options.interactive = true;
+    let mut client = Client::new_session(cfg_launch).await?;
+
+    assert_eq!(turn(&mut client, None).await?.0, "one");
+    client.set_policy_mode(PolicyMode::Yolo).await?;
+    assert_eq!(turn(&mut client, None).await?.0, "two");
+    client.set_policy_mode(PolicyMode::Standard).await?;
+    assert_eq!(turn(&mut client, None).await?.0, "three");
+
+    let prompts = provider.prompts().await;
+    assert_eq!(prompts.len(), 3);
+    assert!(
+        prompts[0].contains("sandbox: enabled"),
+        "turn 1 prompt: {}",
+        prompts[0]
+    );
+    assert!(
+        prompts[1].contains("sandbox: disabled"),
+        "turn 2 prompt: {}",
+        prompts[1]
+    );
+    assert!(
+        prompts[2].contains("sandbox: enabled"),
+        "turn 3 prompt: {}",
+        prompts[2]
+    );
     client.shutdown().await;
     Ok(())
 }

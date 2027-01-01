@@ -39,7 +39,7 @@ pub use config::{
     BranchState, ModelSwitchSpec, RuntimeConfig, RuntimeDeps, RuntimeReconfigSpec, SessionSnapshot,
     SessionStatus, SessionToolPolicy,
 };
-pub use handle::{LiveSetting, PendingCompaction, SessionHandle};
+pub use handle::{LiveSetting, PendingCompaction, ReconfigureEvents, SessionHandle};
 
 /// 预加载并持有独占写入租约的待恢复会话状态。
 ///

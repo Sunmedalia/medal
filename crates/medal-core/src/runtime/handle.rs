@@ -42,6 +42,15 @@ pub enum LiveSetting {
     Thinking(ThinkingConfig),
 }
 
+/// Choose one notification path for a runtime update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReconfigureEvents {
+    /// Reserve event capacity before committing. Return no duplicate notifications.
+    Stream,
+    /// Return this update's events directly without consuming the session queue.
+    Inline,
+}
+
 pub(super) type Reply<T> = oneshot::Sender<Result<T, CoreError>>;
 
 pub(super) enum ActorMessage {
@@ -87,7 +96,8 @@ pub(super) enum ActorMessage {
     },
     Reconfigure {
         spec: Box<RuntimeReconfigSpec>,
-        inline_events: bool,
+        delivery: ReconfigureEvents,
+        system_prompt: Option<String>,
         reply: oneshot::Sender<Result<Vec<AgentEvent>, CoreError>>,
     },
     UpdateSystemPrompt {
@@ -398,7 +408,9 @@ impl SessionHandle {
 
     /// 在空闲时热重载运行时 Provider、沙箱、策略与预算配置。事件通道满时在提交前返回错误。
     pub async fn reconfigure(&self, spec: RuntimeReconfigSpec) -> Result<(), CoreError> {
-        self.submit_reconfiguration(spec, false).await.map(drop)
+        self.apply_runtime_update(spec, ReconfigureEvents::Stream, None)
+            .await
+            .map(drop)
     }
 
     /// 将本次变更通知与确认一同返回，不写入事件队列，也不消费其他命令的事件。
@@ -406,28 +418,25 @@ impl SessionHandle {
         &self,
         spec: RuntimeReconfigSpec,
     ) -> Result<Vec<AgentEvent>, CoreError> {
-        self.submit_reconfiguration(spec, true).await
+        self.apply_runtime_update(spec, ReconfigureEvents::Inline, None)
+            .await
     }
 
-    async fn submit_reconfiguration(
+    /// Commit adapters and an optional fully composed prompt in one idle-actor command.
+    /// Passing `None` preserves the current prompt and any resume suffix.
+    pub async fn apply_runtime_update(
         &self,
         spec: RuntimeReconfigSpec,
-        inline_events: bool,
+        delivery: ReconfigureEvents,
+        system_prompt: Option<String>,
     ) -> Result<Vec<AgentEvent>, CoreError> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(ActorMessage::Reconfigure {
-                inline_events,
-                spec: Box::new(spec),
-                reply: tx,
-            })
-            .await
-            .map_err(|_| CoreError::Config {
-                message: "session runtime channel is closed".to_owned(),
-            })?;
-        rx.await.map_err(|_| CoreError::Config {
-            message: "session runtime terminated before acknowledging reconfiguration".to_owned(),
-        })?
+        self.request(|reply| ActorMessage::Reconfigure {
+            spec: Box::new(spec),
+            delivery,
+            system_prompt,
+            reply,
+        })
+        .await
     }
 
     /// 在空闲时热更新当前会话的系统提示词（用于 `/memory reload` 或 `/settings load_project_memory` 立即生效）。

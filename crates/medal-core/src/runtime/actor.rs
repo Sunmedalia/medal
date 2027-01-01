@@ -250,14 +250,21 @@ impl SessionActor {
                             let res = self.handle_switch_model(*spec).await;
                             let _ = reply.send(res);
                         }
-                        Some(ActorMessage::Reconfigure { spec, inline_events, reply }) => {
-                            let res = self.handle_reconfigure(*spec, inline_events).await;
+                        Some(ActorMessage::Reconfigure { spec, delivery, system_prompt, reply }) => {
+                            // A queued candidate can be abandoned up to the start of the commit.
+                            if reply.is_closed() {
+                                continue;
+                            }
+                            let res = self.handle_reconfigure(*spec, delivery, system_prompt).await;
                             let _ = reply.send(res);
                         }
                         Some(ActorMessage::UpdateSystemPrompt {
                             system_prompt,
                             reply,
                         }) => {
+                            if reply.is_closed() {
+                                continue;
+                            }
                             let res = self.handle_update_system_prompt(system_prompt).await;
                             let _ = reply.send(res);
                         }

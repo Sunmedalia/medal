@@ -997,3 +997,92 @@ async fn terminal_and_native_switch_the_same_log_without_leaking_events_or_write
     ctrl.wired.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn cancelling_a_queued_reload_does_not_publish_skills_or_runtime_changes() -> TestResult {
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let root = tempdir()?;
+    let mut ctrl = controller(root.path(), &["--no-sandbox", "--ephemeral"]).await?;
+    let path = root.path().join(".medal/skills/queued-candidate");
+    fs::create_dir_all(&path)?;
+    fs::write(
+        path.join("SKILL.md"),
+        "---\ndescription: queued test\n---\nNew skill.",
+    )?;
+    let old_skills = ctrl.wired.skill_store();
+    let old = ctrl.wired.handle.branch_state().await?;
+    let mut next = ctrl.cfg.clone();
+    next.policy_mode = PolicyMode::Plan;
+    next.load_skills = true;
+    medal_bootstrap::prompt::refresh_context(&mut next);
+    assert!(next.system_prompt.contains("queued-candidate"));
+
+    // Hold the actor in an exclusive workspace operation until the caller abandons the update.
+    let handle = ctrl.wired.handle.clone();
+    let (entered, started) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let task = tokio::spawn(async move {
+        handle
+            .update_workspace::<(), medal_core::CoreError>(
+                None,
+                move |_, _| {
+                    let _ = entered.send(());
+                    let _ = wait.recv_timeout(Duration::from_secs(10));
+                    Ok(())
+                },
+                || {},
+            )
+            .await
+    });
+    timeout(Duration::from_secs(5), started).await??;
+    assert!(
+        timeout(
+            Duration::from_millis(50),
+            ctrl.reconfigure_live(next.clone())
+        )
+        .await
+        .is_err()
+    );
+    assert!(old_skills.find("queued-candidate").is_none());
+    assert!(!ctrl.cfg.system_prompt.contains("queued-candidate"));
+    release.send(())?;
+    task.await??;
+    assert_eq!(ctrl.wired.handle.branch_state().await?, old);
+    assert!(ctrl.wired.skill_store().find("queued-candidate").is_none());
+
+    ctrl.reconfigure_live(next).await?;
+    assert_eq!(ctrl.wired.handle.policy_mode().await?, PolicyMode::Plan);
+    assert!(ctrl.cfg.system_prompt.contains("queued-candidate"));
+    assert!(ctrl.wired.skill_store().find("queued-candidate").is_some());
+    assert!(ctrl.wired.has_load_skill_tool());
+    assert!(old_skills.find("queued-candidate").is_none());
+    ctrl.wired.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejected_memory_refresh_keeps_live_configuration_and_retries_on_new() -> TestResult {
+    let root = tempdir()?;
+    let mut ctrl = controller(root.path(), &["--no-sandbox", "--ephemeral"]).await?;
+    let path = root.path().join(".medal/skills/retry-later");
+    fs::create_dir_all(&path)?;
+    fs::write(
+        path.join("SKILL.md"),
+        "---\ndescription: retry later\n---\nLater.",
+    )?;
+    let prompt = ctrl.cfg.system_prompt.clone();
+    ctrl.wired.handle.shutdown().await?;
+    let (_, applied) = ctrl.reload_memory().await;
+    assert!(!applied);
+    assert_eq!(ctrl.cfg.system_prompt, prompt);
+    assert!(ctrl.wired.skill_store().find("retry-later").is_none());
+
+    let mut sink = TerminalRenderer::new(Vec::new(), Theme::new(false), None);
+    ctrl.new_session(None, &mut sink).await?;
+    assert!(ctrl.cfg.system_prompt.contains("retry-later"));
+    assert!(ctrl.wired.skill_store().find("retry-later").is_some());
+    ctrl.wired.shutdown().await;
+    Ok(())
+}

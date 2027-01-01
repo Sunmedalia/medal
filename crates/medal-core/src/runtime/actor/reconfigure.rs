@@ -1,6 +1,6 @@
 //! 运行时模型和策略变更。在写入审计记录前完成所有可失败的准备工作。
 use super::SessionActor;
-use crate::{CoreError, ModelSwitchSpec, PolicyEngine, RuntimeReconfigSpec};
+use crate::{CoreError, ModelSwitchSpec, PolicyEngine, ReconfigureEvents, RuntimeReconfigSpec};
 use medal_protocol::{AgentEvent, EntryPayload, PolicyMode};
 use tokio::sync::mpsc::error::TrySendError;
 
@@ -179,11 +179,36 @@ impl SessionActor {
         self.approvals.router = router;
     }
 
+    fn validate_launch_locks(&self, spec: &RuntimeReconfigSpec) -> Result<(), CoreError> {
+        let mode = spec.policy.as_ref().map(PolicyEngine::mode);
+        if self.config.read_only_locked
+            && (spec.read_only_locked == Some(false) || mode.is_some_and(|m| m != PolicyMode::Plan))
+        {
+            return Err(CoreError::Config {
+                message: "cannot change mode under --sandbox read-only".into(),
+            });
+        }
+        if self.config.sandbox_locked_on
+            && (mode == Some(PolicyMode::Yolo)
+                || spec
+                    .sandbox
+                    .as_ref()
+                    .is_some_and(|(sandbox, enabled)| !enabled || !sandbox.is_os_sandboxed()))
+        {
+            return Err(CoreError::Config {
+                message: "cannot disable a locked OS sandbox".into(),
+            });
+        }
+        Ok(())
+    }
+
     pub(super) async fn handle_reconfigure(
         &mut self,
         mut spec: RuntimeReconfigSpec,
-        inline_events: bool,
+        delivery: ReconfigureEvents,
+        system_prompt: Option<String>,
     ) -> Result<Vec<AgentEvent>, CoreError> {
+        self.validate_launch_locks(&spec)?;
         self.validate_reviewer_config(&spec).await?;
         if self.active_task.is_some() {
             return Err(CoreError::Config {
@@ -193,15 +218,11 @@ impl SessionActor {
 
         let previous_model = self.config.model.clone();
         let current_model = spec.model_id.clone();
-        let next_provider_id = if spec.model_id == self.config.model {
-            spec.provider_id
-                .clone()
-                .or_else(|| self.config.provider.clone())
-        } else {
-            spec.provider_id.clone()
-        };
         let model_changed = previous_model != current_model;
-        let provider_changed = next_provider_id != self.config.provider;
+        if !model_changed && spec.provider_id.is_none() {
+            spec.provider_id.clone_from(&self.config.provider);
+        }
+        let provider_changed = spec.provider_id != self.config.provider;
         let policy_mode_change = self.prepare_policy(spec.policy.as_mut()).await;
 
         let mut events = Vec::new();
@@ -219,7 +240,7 @@ impl SessionActor {
         // 先保留全部通知容量，避免已提交却因前端等待确认而相互阻塞。
         // 若事件接收端已关闭，则跳过广播（无订阅者不会产生背压死锁）。
         let tx = self.event_tx.clone();
-        let permits = if inline_events || events.is_empty() {
+        let permits = if delivery == ReconfigureEvents::Inline || events.is_empty() {
             None
         } else {
             match tx.try_reserve_many(events.len()) {
@@ -234,7 +255,7 @@ impl SessionActor {
                     Some(EntryPayload::ModelAndPolicyChanged {
                         previous: previous_model,
                         current: current_model,
-                        provider: next_provider_id.clone(),
+                        provider: spec.provider_id.clone(),
                         previous_mode,
                         current_mode,
                     })
@@ -242,7 +263,7 @@ impl SessionActor {
                 (true, None) => Some(EntryPayload::ModelChanged {
                     previous: previous_model,
                     current: current_model,
-                    provider: next_provider_id.clone(),
+                    provider: spec.provider_id.clone(),
                 }),
                 (false, Some((previous, current))) => {
                     Some(EntryPayload::PolicyModeChanged { previous, current })
@@ -253,13 +274,28 @@ impl SessionActor {
                 self.journal.append_payload(payload).await?;
             }
         }
+        self.install_runtime(spec, system_prompt).await;
+
+        if let Some(permits) = permits {
+            for (permit, event) in permits.zip(events.drain(..)) {
+                permit.send(event);
+            }
+        }
+        match delivery {
+            ReconfigureEvents::Inline => Ok(events),
+            ReconfigureEvents::Stream => Ok(Vec::new()),
+        }
+    }
+
+    // All fallible checks and audit writes must finish before replacing live state.
+    async fn install_runtime(&mut self, spec: RuntimeReconfigSpec, system_prompt: Option<String>) {
         self.apply_limits(&spec);
         if let Some(next_policy) = spec.policy {
             *self.policy.write().await = next_policy;
         }
 
         self.config.model.clone_from(&spec.model_id);
-        self.config.provider = next_provider_id;
+        self.config.provider = spec.provider_id;
         self.config.budget = spec.budget;
         self.config.projection.model_override = Some(spec.model_id);
         self.config.projection.max_tokens = spec.max_tokens;
@@ -279,13 +315,9 @@ impl SessionActor {
         if let Some(router) = spec.reviewer {
             self.apply_reviewer(router).await;
         }
-        self.invalidate_usage_anchor().await;
-
-        if let Some(permits) = permits {
-            for (permit, event) in permits.zip(events.drain(..)) {
-                permit.send(event);
-            }
+        if let Some(prompt) = system_prompt {
+            self.install_system_prompt(prompt);
         }
-        Ok(events)
+        self.invalidate_usage_anchor().await;
     }
 }
