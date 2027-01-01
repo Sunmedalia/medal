@@ -1160,3 +1160,86 @@ async fn failed_settings_write_preserves_controller_runtime_and_disk() -> TestRe
     ctrl.wired.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn logout_evicts_a_live_key_already_removed_by_another_client() -> TestResult {
+    let root = tempdir()?;
+    let mut ctrl = controller(root.path(), &["--no-sandbox"]).await?;
+    ctrl.save_provider_auth(
+        "openai".into(),
+        Some("offline-key".into()),
+        Some("https://offline.invalid/v1".into()),
+        None,
+        Some("gpt-6.3-astra".into()),
+        false,
+    )
+    .await?;
+    assert!(ctrl.provider_ready);
+    assert_eq!(ctrl.cfg.api_key.as_deref(), Some("offline-key"));
+    fs::remove_file(&ctrl.auth_path)?;
+    assert!(ctrl.remove_provider_auth("openai").await?);
+    assert!(ctrl.auth_store.get("openai").is_none());
+    assert_ne!(ctrl.cfg.api_key.as_deref(), Some("offline-key"));
+    assert!(!ctrl.auth_path.exists());
+    assert!(!ctrl.remove_provider_auth("openai").await?);
+    ctrl.wired.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn logout_preserves_a_different_default_selected_by_another_client() -> TestResult {
+    let root = tempdir()?;
+    let mut ctrl = controller(root.path(), &["--no-sandbox"]).await?;
+    ctrl.save_provider_auth(
+        "openai".into(),
+        Some("offline-key".into()),
+        Some("https://offline.invalid/v1".into()),
+        None,
+        Some("gpt-6.3-astra".into()),
+        false,
+    )
+    .await?;
+    let path = root.path().join("config.toml");
+    let other = "provider = \"anthropic\"\nmodel = \"claude-sonnet-5-6\"\n";
+    fs::write(&path, other)?;
+    assert!(ctrl.remove_provider_auth("openai").await?);
+    assert_eq!(fs::read_to_string(&path)?, other);
+    ctrl.wired.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn staged_setting_detects_a_config_edit_after_validation() -> TestResult {
+    use medal_bootstrap::settings::ConfigStore;
+    use medal_core::LiveSetting;
+
+    let root = tempdir()?;
+    let path = root.path().join("config.toml");
+    fs::write(&path, "policy_mode = \"standard\"\n")?;
+    let mut ctrl = controller(root.path(), &["--no-sandbox"]).await?;
+    let before = ctrl.wired.handle.snapshot().await?;
+    let store = ConfigStore {
+        global_config_path: &path,
+        global_cfg: &mut ctrl.global_cfg,
+        project_cfg: &mut ctrl.project_cfg,
+        startup_issues: &[],
+    };
+    let (mut cfg, edit) = store.writable_edit(&ctrl.cfg)?;
+    let newer = "policy_mode = \"auto-edit\"\n";
+    fs::write(&path, newer)?;
+    cfg.policy_mode = Some("plan".into());
+    let (_, write) = edit.field("policy_mode", None, &cfg)?;
+    let err = ctrl
+        .wired
+        .handle
+        .apply_setting_with_write(LiveSetting::PolicyMode(PolicyMode::Plan), Some(write))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("changed during update"));
+    let after = ctrl.wired.handle.snapshot().await?;
+    assert_eq!(before.policy_mode, after.policy_mode);
+    assert_eq!(before.head_entry_id, after.head_entry_id);
+    assert_eq!(fs::read_to_string(path)?, newer);
+    ctrl.wired.shutdown().await;
+    Ok(())
+}

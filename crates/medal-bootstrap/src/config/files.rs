@@ -155,10 +155,7 @@ pub fn edit_config_fields(
     edits: &[(&str, Option<&str>)],
     cfg: &FileConfig,
 ) -> Result<FileConfig, CliError> {
-    let before = read_config(path)?;
-    let (body, parsed) = render_fields(path, before.as_deref().unwrap_or_default(), edits, cfg)?;
-    replace_config(path, before.as_deref(), Some(&body))?;
-    Ok(parsed)
+    ConfigEdit::read(path)?.save_fields(edits, cfg)
 }
 
 fn render_fields(
@@ -221,15 +218,23 @@ pub fn stage_config_field(
 
 /// Keep the original bytes through read-modify-write so concurrent edits to
 /// lists or custom model entries cannot be lost between parsing and staging.
-pub(crate) struct ConfigEdit<'a> {
-    path: &'a Path,
+pub struct ConfigEdit {
+    path: std::path::PathBuf,
     before: Option<String>,
 }
 
-impl<'a> ConfigEdit<'a> {
-    pub(crate) fn read(path: &'a Path) -> Result<Self, CliError> {
+impl std::fmt::Debug for ConfigEdit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConfigEdit")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ConfigEdit {
+    pub(crate) fn read(path: &Path) -> Result<Self, CliError> {
         Ok(Self {
-            path,
+            path: path.to_owned(),
             before: read_config(path)?,
         })
     }
@@ -237,27 +242,38 @@ impl<'a> ConfigEdit<'a> {
     pub(crate) fn parsed(&self) -> Result<Option<FileConfig>, CliError> {
         self.before
             .as_deref()
-            .map(|raw| parse_toml_str(self.path, raw))
+            .map(|raw| parse_toml_str(&self.path, raw))
             .transpose()
     }
 
-    pub(crate) fn field(
+    pub(crate) fn save_fields(
+        self,
+        edits: &[(&str, Option<&str>)],
+        cfg: &FileConfig,
+    ) -> Result<FileConfig, CliError> {
+        let before = self.before.as_deref();
+        let (body, parsed) = render_fields(&self.path, before.unwrap_or_default(), edits, cfg)?;
+        replace_config(&self.path, before, Some(&body))?;
+        Ok(parsed)
+    }
+
+    /// Stage a field against the same bytes used to prepare the live configuration.
+    pub fn field(
         self,
         key: &str,
         subkey: Option<&str>,
         cfg: &FileConfig,
     ) -> Result<(FileConfig, medal_core::RuntimeWrite), CliError> {
-        let path = self.path;
-        self.stage(|raw| render_fields(path, raw, &[(key, subkey)], cfg))
+        self.stage(|path, raw| render_fields(path, raw, &[(key, subkey)], cfg))
     }
 
     pub(crate) fn stage(
         self,
-        render: impl FnOnce(&str) -> Result<(String, FileConfig), CliError>,
+        render: impl FnOnce(&Path, &str) -> Result<(String, FileConfig), CliError>,
     ) -> Result<(FileConfig, medal_core::RuntimeWrite), CliError> {
         let before = self.before;
-        let (after, parsed) = render(before.as_deref().unwrap_or_default())?;
-        let path = self.path.to_owned();
+        let (after, parsed) = render(&self.path, before.as_deref().unwrap_or_default())?;
+        let path = self.path;
         let replace = |path: &Path, expected: Option<&str>, new: Option<&str>| {
             replace_config(path, expected, new).map_err(|e| medal_core::CoreError::Config {
                 message: e.to_string(),
@@ -334,14 +350,15 @@ pub fn upsert_approver_profile(
     profile: Option<&crate::reviewer::Reviewer>,
     set_active: bool,
 ) -> Result<FileConfig, CliError> {
-    let raw = match std::fs::read_to_string(path) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e.into()),
-    };
-    let body = render_approver_config(&raw, name, profile, set_active)?;
+    let before = read_config(path)?;
+    let body = render_approver_config(
+        before.as_deref().unwrap_or_default(),
+        name,
+        profile,
+        set_active,
+    )?;
     let parsed = parse_toml_str(path, &body)?;
-    write_toml(path, &body)?;
+    replace_config(path, before.as_deref(), Some(&body))?;
     Ok(parsed)
 }
 
@@ -409,6 +426,6 @@ pub fn remove_approver_profile(path: &Path, name: &str) -> Result<bool, CliError
     }
     let body = doc.to_string();
     let _ = parse_toml_str(path, &body)?;
-    write_toml(path, &body)?;
+    replace_config(path, Some(&raw), Some(&body))?;
     Ok(true)
 }

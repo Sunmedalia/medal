@@ -12,7 +12,7 @@ use medal_protocol::PolicyMode;
 use medal_provider::ModelCatalog;
 
 use crate::{
-    config::{ResolvedConfig, resolve_live_target},
+    config::{ApiKeySource, ResolvedConfig, resolve_live_target},
     error::CliError,
     settings::{
         ConfigStore, add_catalog_model, custom_model_config,
@@ -186,14 +186,19 @@ pub async fn remove_provider_auth(
 ) -> Result<Option<AuthChange>, CliError> {
     let pid = normalize_provider_id(provider_id);
     let (mut auth, edit) = AuthEdit::load(ctx.auth_path)?;
-    if !auth.remove(&pid) {
+    // Another client may already have deleted the file. Still revoke the
+    // local adapter and cache, without creating or rewriting auth.json.
+    let removed = auth.remove(&pid);
+    let active = matches!(
+        &ctx.cfg.api_key_source,
+        ApiKeySource::AuthFile { provider_id, .. } if normalize_provider_id(provider_id) == pid
+    );
+    if !removed && !active && ctx.auth_store.get(&pid).is_none() {
         return Ok(None);
     }
     let opts = wiring_options(ctx);
     let mut catalog = ctx.catalog.clone();
     prepare_catalog(&pid, &mut catalog);
-    let write = edit.prepare(&auth)?;
-
     let mut next_cfg = resolve_live_target(
         ctx.cfg,
         opts.global_cfg.as_ref(),
@@ -211,30 +216,30 @@ pub async fn remove_provider_auth(
     }
 
     let provider_update = select_remove_provider_update(ctx.provider_policy, &pid, &next_cfg);
-    let change =
-        RuntimeChange::new(next_cfg, ChangeKind::Reload, provider_update).with_write(write);
+    let mut change = RuntimeChange::new(next_cfg, ChangeKind::Reload, provider_update);
+    if removed {
+        change = change.with_write(edit.prepare(&auth)?);
+    }
     let applied = Box::pin(commit_auth(ctx, opts, auth, catalog, change)).await?;
     let now_ready = applied.provider_ready.unwrap_or(ctx.provider_ready);
     if !ctx.cfg.ephemeral
         && ctx.cfg.explicit_config_path.is_none()
         && !now_ready
-        && ctx
-            .store
-            .global_cfg
-            .as_ref()
-            .and_then(|g| g.provider.as_deref())
+        && let Ok((mut file_cfg, edit)) = ctx.store.writable_edit(ctx.cfg)
+        && file_cfg
+            .provider
+            .as_deref()
             .map(normalize_provider_id)
             .as_deref()
             == Some(pid.as_str())
-        && let Ok(mut file_cfg) = ctx.store.load_writable(ctx.cfg)
     {
         file_cfg.provider = None;
         file_cfg.model = None;
-        if let Err(err) =
-            ctx.store
-                .save_fields(ctx.cfg, &[("provider", None), ("model", None)], &file_cfg)
-        {
-            tracing::warn!(%err, provider = %pid, "failed to clear logged-out default provider");
+        match edit.save_fields(&[("provider", None), ("model", None)], &file_cfg) {
+            Ok(saved) => ctx.store.store_saved(ctx.cfg, saved),
+            Err(err) => {
+                tracing::warn!(%err, provider = %pid, "failed to clear logged-out default provider");
+            }
         }
     }
 

@@ -44,10 +44,7 @@ impl ConfigStore<'_> {
         Ok(self.edit(cfg)?.0)
     }
 
-    pub(crate) fn edit<'a>(
-        &'a self,
-        cfg: &'a ResolvedConfig,
-    ) -> Result<(FileConfig, ConfigEdit<'a>), CliError> {
+    pub(crate) fn edit(&self, cfg: &ResolvedConfig) -> Result<(FileConfig, ConfigEdit), CliError> {
         if cfg.explicit_config_path.is_none() && !self.global_config_path.is_absolute() {
             return Err(CliError::Config(
                 "editing global settings requires an absolute HOME".into(),
@@ -70,10 +67,11 @@ impl ConfigStore<'_> {
         Ok(self.writable_edit(cfg)?.0)
     }
 
-    fn writable_edit<'a>(
-        &'a self,
-        cfg: &'a ResolvedConfig,
-    ) -> Result<(FileConfig, ConfigEdit<'a>), CliError> {
+    /// Read one validated layer and retain its original snapshot for conflict detection.
+    pub fn writable_edit(
+        &self,
+        cfg: &ResolvedConfig,
+    ) -> Result<(FileConfig, ConfigEdit), CliError> {
         if let Some(StartupIssue::InvalidGlobalConfig { path, .. }) = self
             .startup_issues
             .iter()
@@ -467,13 +465,14 @@ pub fn persist_active_default_model_best_effort(cfg: &ResolvedConfig, store: &mu
     if cfg.ephemeral || cfg.explicit_config_path.is_some() {
         return;
     }
-    let Ok(mut file_cfg) = store.load_writable(cfg) else {
+    let Ok((mut file_cfg, edit)) = store.writable_edit(cfg) else {
         return;
     };
     file_cfg.provider = Some(cfg.catalog_entry.provider_id.clone());
     file_cfg.model = Some(cfg.model_id.clone());
-    if let Err(err) = store.save_fields(cfg, &[("provider", None), ("model", None)], &file_cfg) {
-        tracing::warn!(%err, "failed to persist active provider/model defaults");
+    match edit.save_fields(&[("provider", None), ("model", None)], &file_cfg) {
+        Ok(saved) => store.store_saved(cfg, saved),
+        Err(err) => tracing::warn!(%err, "failed to persist active provider/model defaults"),
     }
 }
 
@@ -496,7 +495,7 @@ pub async fn set_default_approver(
         (None, None)
     } else {
         let (_, edit) = store.writable_edit(cfg)?;
-        let (saved, write) = edit.stage(|raw| {
+        let (saved, write) = edit.stage(|_, raw| {
             let body = render_approver_config(raw, name, profile.as_ref(), true)?;
             let parsed = toml::from_str(&body).map_err(|e| CliError::Parse(e.to_string()))?;
             Ok((body, parsed))
