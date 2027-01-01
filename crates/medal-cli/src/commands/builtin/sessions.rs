@@ -238,6 +238,11 @@ pub(super) async fn handle_changes_cmd<S: CommandSink>(
     let (op, from) = match parts.as_slice() {
         [] | ["list"] => (Operation::List, 1),
         ["forget", "--confirm"] => (Operation::Forget, 1),
+        ["forget"] => {
+            return Err(CliError::Parse(
+                "Review your files, then use /changes forget --confirm to remove only the restore checkpoint".into(),
+            ));
+        }
         [turn] => (Operation::List, number(turn)?),
         ["diff", i] => (Operation::Diff(number(i)?), 1),
         ["diff", i, turn] => (Operation::Diff(number(i)?), number(turn)?),

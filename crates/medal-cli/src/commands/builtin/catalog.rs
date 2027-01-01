@@ -48,7 +48,7 @@ pub fn builtin_command_metas() -> Vec<CommandMeta> {
             CommandCategory::Session,
             Some("[turn | diff <n> | restore <n> --confirm]"),
             "Inspect and restore files changed by this session",
-            "Usage: /changes [turn] | /changes diff <n> [turn] | /changes restore <n> [turn] --confirm\nTracks built-in file writes only. Shell edits are not captured.",
+            "Usage: /changes [turn] | /changes diff <n> [turn] | /changes restore <n> [turn] --confirm | /changes forget --confirm\nTracks built-in file writes only. Shell edits are not captured.",
             ArgCompleterKind::None,
         ),
         meta(
