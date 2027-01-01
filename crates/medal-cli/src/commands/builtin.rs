@@ -44,6 +44,7 @@ pub async fn execute_builtin<S: CommandSink>(
             sessions::handle_fork_cmd(trimmed_opt.as_deref(), ctx).await?;
             Ok(CommandAction::Continue)
         }
+        "changes" => sessions::handle_changes_cmd(args.trim(), ctx).await,
         "rewind" => sessions::handle_rewind_cmd(trimmed_opt.as_deref(), ctx).await,
         "rename" => {
             sessions::handle_rename_cmd(trimmed_opt.as_deref(), ctx).await?;

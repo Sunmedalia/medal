@@ -29,6 +29,7 @@ pub mod ports;
 pub(crate) mod retry;
 pub mod runtime;
 pub mod scheduler;
+pub mod snapshots;
 pub mod state;
 pub mod subagent;
 pub mod tool;

@@ -2,6 +2,7 @@
 
 pub use medal_app::auth;
 pub mod catalog_cache;
+mod changes;
 pub mod cli;
 pub mod clipboard;
 pub mod commands;

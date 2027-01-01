@@ -2955,6 +2955,14 @@ fn rewind_picker_emits_fork_with_restored_multiline_raw_input() {
         timestamp_ms: 1000,
     }];
 
+    st.apply_tui_event(TuiEvent::OpenRewindPicker(points.clone()), 80);
+    assert_eq!(
+        st.handle_key(key(KeyCode::Tab), 80, 24),
+        vec![TuiAction::ExecuteSlash {
+            name: "changes".into(),
+            args: ":list 1".into()
+        }]
+    );
     st.apply_tui_event(TuiEvent::OpenRewindPicker(points), 80);
     assert!(matches!(st.overlay, Some(ActiveOverlay::RewindPicker(_))));
 

@@ -1,3 +1,4 @@
+use crate::changes::{Operation, Report, inspect};
 use crate::commands::CommandAction;
 use crate::commands::CommandExecContext;
 use crate::error::CliError;
@@ -194,6 +195,71 @@ async fn fork_and_refresh<S: CommandSink>(
     Ok(new_head_id)
 }
 
+fn print_changes<S: CommandSink>(report: &Report, sink: &mut S) -> Result<(), CliError> {
+    sink.write_notice(&format!(
+        "Session changes · {} files · built-in edits only (excludes shell and subagents)",
+        report.rows.len()
+    ))?;
+    if report.missing > 0 {
+        sink.write_notice(&format!("{} writes without snapshots", report.missing))?;
+    }
+    for (idx, row) in report.rows.iter().enumerate() {
+        sink.write_plain(&format!(
+            "  [{}] {} · {}",
+            idx + 1,
+            row.label(),
+            row.description()
+        ))?;
+    }
+    Ok(())
+}
+
+pub(super) async fn handle_changes_cmd<S: CommandSink>(
+    args: &str,
+    ctx: &mut CommandExecContext<'_, S>,
+) -> Result<CommandAction, CliError> {
+    let parts: Vec<_> = args.split_whitespace().collect();
+    let number = |n: &str| {
+        n.parse::<usize>()
+            .ok()
+            .filter(|&i| i > 0)
+            .ok_or_else(|| CliError::Parse("expected a positive number".into()))
+    };
+    let (op, from) = match parts.as_slice() {
+        [] | ["list"] => (Operation::List, 1),
+        [turn] => (Operation::List, number(turn)?),
+        ["diff", i] => (Operation::Diff(number(i)?), 1),
+        ["diff", i, turn] => (Operation::Diff(number(i)?), number(turn)?),
+        ["restore", i, "--confirm"] => (Operation::Restore(Some(number(i)?)), 1),
+        ["restore", i, turn, "--confirm"] => (Operation::Restore(Some(number(i)?)), number(turn)?),
+        _ => {
+            return Err(CliError::Parse(
+                "Usage: /changes [turn] | diff <n> [turn] | restore <n> [turn] --confirm".into(),
+            ));
+        }
+    };
+    let report = inspect(
+        ctx.cfg,
+        *ctx.policy_mode,
+        ctx.handle,
+        &ctx.file_tracker,
+        from,
+        op,
+    )
+    .await?;
+    match op {
+        Operation::List => print_changes(&report, ctx.renderer)?,
+        Operation::Diff(_) => ctx
+            .renderer
+            .write_plain(report.diff.as_deref().unwrap_or_default())?,
+        Operation::Restore(_) => ctx.renderer.write_notice(&format!(
+            "Restored {} file(s) · conversation unchanged",
+            report.restored
+        ))?,
+    }
+    Ok(CommandAction::Continue)
+}
+
 pub(super) async fn handle_rewind_cmd<S: CommandSink>(
     arg: Option<&str>,
     ctx: &mut CommandExecContext<'_, S>,
@@ -205,19 +271,12 @@ pub(super) async fn handle_rewind_cmd<S: CommandSink>(
         return Ok(CommandAction::Continue);
     }
 
-    let Some(sub) = arg else {
-        ctx.renderer
-            .write_notice("Rewind points (use /rewind <turn> or /rewind last):")?;
-        for rp in &points {
-            ctx.renderer.write_plain(&format!(
-                "  [{:>2}] {}  {}",
-                rp.turn_index, rp.user_entry_id, rp.preview
-            ))?;
-        }
-        return Ok(CommandAction::Continue);
-    };
-
+    let sub = arg.unwrap_or("list");
     if sub.eq_ignore_ascii_case("list") {
+        if arg.is_none() {
+            ctx.renderer
+                .write_notice("Rewind points (use /rewind <turn> or /rewind last):")?;
+        }
         for rp in &points {
             ctx.renderer.write_plain(&format!(
                 "  [{:>2}] {}  {}",
@@ -227,6 +286,17 @@ pub(super) async fn handle_rewind_cmd<S: CommandSink>(
         return Ok(CommandAction::Continue);
     }
 
+    let parts: Vec<_> = sub.split_whitespace().collect();
+    let (sub, scope, confirm) = match parts.as_slice() {
+        [target] => (*target, "chat", false),
+        [target, scope @ ("files" | "both")] => (*target, *scope, false),
+        [target, scope @ ("files" | "both"), "--confirm"] => (*target, *scope, true),
+        _ => {
+            return Err(CliError::Parse(
+                "Usage: /rewind <turn|last> [files|both] [--confirm]".into(),
+            ));
+        }
+    };
     let chosen = if sub.eq_ignore_ascii_case("last") {
         points.last()
     } else {
@@ -242,6 +312,40 @@ pub(super) async fn handle_rewind_cmd<S: CommandSink>(
         return Ok(CommandAction::Continue);
     };
 
+    if scope != "chat" {
+        if scope == "both" && point.parent_entry_id.is_none() {
+            return Err(CliError::Config("cannot rewind past session root".into()));
+        }
+        let op = if confirm {
+            Operation::Restore(None)
+        } else {
+            Operation::List
+        };
+        let report = inspect(
+            ctx.cfg,
+            *ctx.policy_mode,
+            ctx.handle,
+            &ctx.file_tracker,
+            point.turn_index,
+            op,
+        )
+        .await?;
+        if !confirm {
+            print_changes(&report, ctx.renderer)?;
+            ctx.renderer.write_notice(&format!(
+                "Preview only · run /rewind {} {scope} --confirm to apply",
+                point.turn_index
+            ))?;
+            return Ok(CommandAction::Continue);
+        }
+        ctx.renderer.write_notice(&format!(
+            "Restored {} file(s) · shell and subagent edits excluded",
+            report.restored
+        ))?;
+        if scope == "files" {
+            return Ok(CommandAction::Continue);
+        }
+    }
     let Some(parent_id) = point.parent_entry_id else {
         ctx.renderer
             .write_notice("cannot rewind past session root; use /new to start fresh")?;
@@ -249,10 +353,15 @@ pub(super) async fn handle_rewind_cmd<S: CommandSink>(
     };
 
     let new_head = fork_and_refresh(ctx, parent_id).await?;
+    let note = if scope == "chat" {
+        " (note: workspace files on disk are unchanged)"
+    } else {
+        ""
+    };
     ctx.renderer.write_notice(&format!(
-            "rewound before turn {} ('{}') -> head {new_head} (note: workspace files on disk are unchanged)",
-            point.turn_index, point.preview
-        ))?;
+        "rewound before turn {} ('{}') -> head {new_head}{note}",
+        point.turn_index, point.preview
+    ))?;
     let restored_input = (!point.raw_input.trim().is_empty()).then(|| point.raw_input.clone());
     Ok(CommandAction::Rewound { restored_input })
 }

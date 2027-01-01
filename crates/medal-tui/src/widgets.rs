@@ -652,7 +652,7 @@ fn render_overlay_area(
                 let label = format!("Turn {:>2}: {}", rp.turn_index, rp.preview);
                 (label, short.to_owned(), false)
             },
-            " ↑/↓ select · Enter rewind before turn · Esc close ",
+            " Enter chat only · Tab files & diff · Esc close ",
         ),
         ActiveOverlay::Auth(auth) => auth.render(area, buf, theme, state.tick_count),
         ActiveOverlay::Settings(settings) => settings.render(area, buf, theme),

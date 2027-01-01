@@ -52,6 +52,10 @@ async fn try_handle_tui_overlay_slash(
 
     match canon.as_str() {
         "exit" => return Ok(SlashIntercept::Exit),
+        "changes" if trimmed.is_empty() || trimmed.starts_with(':') => {
+            super::changes::show(ctx, trimmed).await;
+            return Ok(SlashIntercept::Handled);
+        }
         "approver" if trimmed.is_empty() || trimmed.starts_with(':') => {
             super::approver::open(ctx, trimmed).await;
             return Ok(SlashIntercept::Handled);
@@ -755,7 +759,7 @@ pub(super) async fn handle_slash_command(
 
     let prev_gen = ctx.ctrl.session_generation;
     let prev_head = ctx.ctrl.wired.head_entry_id;
-    let is_diff = name == "diff";
+    let is_diff = name == "diff" || (canon == "changes" && trimmed.starts_with("diff "));
     let mut sink = TuiCommandSink::new(
         ctx.ctrl.cfg.catalog_entry.pricing,
         format!("/{name}"),

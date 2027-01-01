@@ -439,11 +439,17 @@ async fn build_runtime_bundle(
     let policy = build_policy_engine(cfg);
     let estimator: Arc<dyn TokenEstimator> = Arc::new(HeuristicTokenEstimator);
     let bg_shells = Arc::new(BackgroundShellManager::new());
-    let file_tracker = Arc::new(if cfg.strict_read_before_edit {
-        FileReadTracker::strict()
-    } else {
-        FileReadTracker::new()
-    });
+    let history = medal_store::snapshots::WorkspaceSnapshots::new(
+        (!cfg.ephemeral).then(|| cfg.session_dir.clone()),
+    );
+    let file_tracker = Arc::new(
+        (if cfg.strict_read_before_edit {
+            FileReadTracker::strict()
+        } else {
+            FileReadTracker::new()
+        })
+        .with_history(Arc::new(history)),
+    );
     let todo_store = Arc::new(TodoStore::new());
     let skill_store = Arc::new(SkillStore::with_records(skill_records_from_skills(
         &cfg.skills,

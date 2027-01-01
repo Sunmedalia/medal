@@ -222,6 +222,9 @@ impl TuiState {
                 let Some(item) = q.items.get(q.selected).cloned() else {
                     return Vec::new();
                 };
+                if q.command_name == "rewind" && item.value.is_empty() {
+                    return Vec::new();
+                }
                 if item.locked {
                     self.push_notice(
                         format!("{} is locked: {}", item.label, item.description),
@@ -587,6 +590,14 @@ impl TuiState {
             KeyCode::Esc => return Vec::new(),
             KeyCode::Up => picker.select_prev(),
             KeyCode::Down => picker.select_next(),
+            KeyCode::Tab => {
+                if let Some(rp) = picker.selected_item() {
+                    return vec![TuiAction::ExecuteSlash {
+                        name: "changes".into(),
+                        args: format!(":list {}", rp.turn_index),
+                    }];
+                }
+            }
             KeyCode::Enter => {
                 if let Some(rp) = picker.selected_item() {
                     if let Some(parent_id) = rp.parent_entry_id {

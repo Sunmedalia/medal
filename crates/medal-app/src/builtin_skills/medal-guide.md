@@ -69,6 +69,7 @@ Medal delegates `Ask` decisions for normal `shell_exec`, `shell_bg_start`, `writ
 ## 4. Sessions, DAG Branching & Context
 
 - Session management: `/new [model]`, `/resume [id|prefix|last]` (`medal -c` / `medal resume --last`), `/sessions [all | show <id> | delete <id>]`, `/rename <title>`, `/export [path] [--json]`, `--ephemeral`.
+- Use `/changes` to inspect successful built-in file edits on the active branch. Select a file for its recorded diff or a confirmed restore. Shell and subagent writes are excluded. Press Tab in the rewind picker to preview file changes since a turn. `/rewind <turn|last> files` previews file restore, `both` also rewinds chat. Applying either requires `--confirm`. Conflicts block a batch restore.
 - Non-destructive DAG branching: `/fork <entry_id>`, `/rewind [turn|last]` (`Esc Esc`—restores prompt text without touching workspace files).
 - Context & cost: `/compact [focus]`, `/context`, `/cost`, `/status`.
 

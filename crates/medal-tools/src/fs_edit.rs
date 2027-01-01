@@ -133,10 +133,19 @@ impl TypedTool for EditFileTool {
 
         let sandbox = Arc::clone(&ctx.sandbox);
         let write_path = args.path.clone();
-        let (written_path, applied) = tokio::task::spawn_blocking(move || {
+        let tracker = self.tracker.clone();
+        let (written_path, applied, original) = tokio::task::spawn_blocking(move || {
+            if let Some(tracker) = tracker {
+                tracker.capture(
+                    &ctx,
+                    &safe_path,
+                    Some(original.as_bytes()),
+                    applied.updated.as_bytes(),
+                )?;
+            }
             sandbox
                 .write_file_atomic(Path::new(&write_path), applied.updated.as_bytes())
-                .map(|path| (path, applied))
+                .map(|path| (path, applied, original))
                 .map_err(|err| map_sandbox_err(&err))
         })
         .await

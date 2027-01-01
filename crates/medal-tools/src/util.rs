@@ -12,7 +12,7 @@ use medal_core::{SandboxError, ToolError};
 pub(crate) const MAX_EDIT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// 直接追加到工具摘要，避免先构造独立的完整 diff 再复制一遍。
-pub(crate) fn with_unified_diff(mut summary: String, path: &str, old: &str, new: &str) -> String {
+pub fn with_unified_diff(mut summary: String, path: &str, old: &str, new: &str) -> String {
     let diff = similar::TextDiff::from_lines(old, new);
     // 写入 String 不会产生 I/O 错误。
     let _ = write!(

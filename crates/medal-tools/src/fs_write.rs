@@ -81,7 +81,7 @@ impl TypedTool for WriteFileTool {
             inspect_existing_target(Arc::clone(&ctx.sandbox), args.path.clone(), create_dirs)
                 .await?;
 
-        let mut previous_text: Option<String> = None;
+        let mut previous = None;
         if let ExistingTarget::Regular { meta, bytes } = existing {
             if let Some(tracker) = &self.tracker {
                 if let Some(ref raw) = bytes {
@@ -90,12 +90,13 @@ impl TypedTool for WriteFileTool {
                     tracker.check_editable(&safe_path, &args.path, &meta)?;
                 }
             }
-            if let Some(raw) = bytes
-                && (raw.len() as u64) <= MAX_DIFF_PREVIEW_BYTES
-                && !is_likely_binary(&raw)
-            {
-                previous_text = String::from_utf8(raw).ok();
+            if self.tracker.as_ref().is_some_and(|t| t.history().is_some()) && bytes.is_none() {
+                return Err(ToolError::ExecutionFailed {
+                    message: "cannot snapshot original file (unreadable or larger than 16 MiB)"
+                        .into(),
+                });
             }
+            previous = bytes;
         }
 
         let byte_len = args.content.len();
@@ -104,10 +105,14 @@ impl TypedTool for WriteFileTool {
         let sandbox = Arc::clone(&ctx.sandbox);
         let write_path = args.path.clone();
 
-        let (written_path, content) = tokio::task::spawn_blocking(move || {
+        let tracker = self.tracker.clone();
+        let (written_path, content, previous) = tokio::task::spawn_blocking(move || {
+            if let Some(tracker) = tracker {
+                tracker.capture(&ctx, &safe_path, previous.as_deref(), content.as_bytes())?;
+            }
             sandbox
                 .write_file_atomic(Path::new(&write_path), content.as_bytes())
-                .map(|path| (path, content))
+                .map(|path| (path, content, previous))
                 .map_err(|err| map_sandbox_err(&err))
         })
         .await
@@ -121,6 +126,9 @@ impl TypedTool for WriteFileTool {
             tracker.record_with_content(&written_path, &new_meta, content.as_bytes());
         }
 
+        let previous_text = previous
+            .filter(|raw| (raw.len() as u64) <= MAX_DIFF_PREVIEW_BYTES && !is_likely_binary(raw))
+            .and_then(|raw| String::from_utf8(raw).ok());
         Ok(ToolOutput::text(format_write_result(
             &args.path,
             &content,

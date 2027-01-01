@@ -56,6 +56,7 @@ pub use subagent_tool::{SpawnSubagentArgs, SpawnSubagentTool};
 pub use todo::{
     TodoItemArg, TodoReadArgs, TodoReadTool, TodoStatusArg, TodoStore, TodoWriteArgs, TodoWriteTool,
 };
+pub use util::with_unified_diff;
 
 /// 实现 [`ToolProvider`] 的标准 Coding 工具包组合器。
 #[derive(Debug, Clone)]

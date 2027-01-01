@@ -43,12 +43,21 @@ pub fn builtin_command_metas() -> Vec<CommandMeta> {
             ArgCompleterKind::None,
         ),
         meta(
+            "changes",
+            &[],
+            CommandCategory::Session,
+            Some("[turn | diff <n> | restore <n> --confirm]"),
+            "Inspect and restore files changed by this session",
+            "Usage: /changes [turn] | /changes diff <n> [turn] | /changes restore <n> [turn] --confirm\nTracks built-in file writes only. Shell edits are not captured.",
+            ArgCompleterKind::None,
+        ),
+        meta(
             "rewind",
             &["undo"],
             CommandCategory::Session,
-            Some("[turn_number | last]"),
+            Some("[turn | last] [files | both] [--confirm]"),
             "Rewind conversation back to before a user turn",
-            "Usage: /rewind [list | last | <turn_number>]\nLists user turns or non-destructively rewinds HEAD before a turn.",
+            "Usage: /rewind [list | last | <turn>] [files | both] [--confirm]\nDefaults to conversation only. Preview files or both before adding --confirm.",
             ArgCompleterKind::None,
         ),
         meta(

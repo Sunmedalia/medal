@@ -2,6 +2,7 @@
 
 mod actions;
 mod approver;
+mod changes;
 mod session_ops;
 mod slash;
 

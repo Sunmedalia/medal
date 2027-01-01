@@ -273,6 +273,12 @@ impl SessionStore for JsonlSessionStore {
                             "failed to remove deleted session from index"
                         );
                     }
+                    let snapshots = crate::snapshots::directory(&root_dir, sid);
+                    if let Err(err) = std::fs::remove_dir_all(&snapshots)
+                        && err.kind() != ErrorKind::NotFound
+                    {
+                        tracing::warn!(%err, session_id = %sid, "failed to remove session snapshots");
+                    }
                     sync_dir_best_effort(&root_dir);
                     Ok(())
                 }

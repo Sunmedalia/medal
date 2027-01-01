@@ -38,11 +38,11 @@
 
 ---
 
-## 39 个内建斜杠命令
+## 40 个内建斜杠命令
 
 | 分类 | 命令 |
 | :--- | :--- |
-| **会话与分支** | `/new`（`/clear`）、`/resume`（`/r`）、`/sessions`（`/history`）、`/fork`、`/rewind`（`/undo`）、`/rename`、`/export` |
+| **会话与分支** | `/new`（`/clear`）、`/resume`（`/r`）、`/sessions`（`/history`）、`/fork`、`/rewind`（`/undo`）、`/changes`、`/rename`、`/export` |
 | **模型与权限** | `/model`（`/m`）、`/models`、`/login`、`/logout`、`/effort`（`/thinking`）、`/mode`、`/plan [off \| <task>]`、`/yolo [on \| off \| status]`、`/permissions`（`/perms`）、`/sandbox`（`/sbx`） |
 | **[委托审批](agent-approval.zh-CN.md)** | `/approver [human \| <name> \| test [name]]`、`/approvals` |
 | **上下文与账单** | `/compact [focus]`、`/context`（`/ctx`）、`/cost`（`/usage`）、`/status`、`/todos` |
@@ -52,6 +52,26 @@
 > 提示：已发现的可交互 Agent Skills 也会自动注册为 `/<skill-name> [args]`（与内建或自定义命令重名时保留显式命名空间 `/skill:<name> [args]`）。
 
 ---
+
+## 查看会话变更和回退文件
+
+输入 `/changes` 打开当前分支的文件列表。按 ↑/↓ 选择文件，按 Enter 查看差异或单独恢复该文件。恢复新增文件会删除该文件，空文件会恢复为零字节，父目录会保留。面板中的差异来自记录的写入前后内容。要看当前 Git 工作区的差异，请用 `/diff`。
+
+![会话变更面板](assets/session-changes.png)
+
+双击 `Esc` 选中一轮对话，按 `Enter` 只回退对话并把原始输入放回编辑框，按 `Tab` 则查看从该轮开始的文件变更。可选择只恢复文件或同时回退对话。确认页默认选中取消。
+
+| 命令 | 作用 |
+| :--- | :--- |
+| `/changes list` 或 `/changes 3` | 打印带编号的文件列表，后者从第 3 轮开始统计 |
+| `/changes diff 2 3` | 查看从第 3 轮开始的列表中第 2 个文件的累计差异 |
+| `/changes restore 2 3 --confirm` | 恢复同一文件，保留对话。省略轮次时使用整个分支的编号 |
+| `/rewind last files` | 预览上一轮涉及的文件，追加 `--confirm` 后只恢复文件 |
+| `/rewind 3 both` | 预览第 3 轮至今的变更，追加 `--confirm` 后先恢复文件，再把对话回退到第 3 轮之前 |
+
+- **范围**　只跟踪主会话的 `write_file`、`edit_file`、`multi_edit` 成功写入的文件。同一文件可连续回退到更早的轮次。Shell、子代理和外部编辑器的改动不在快照内。旧会话缺少快照时会提示，不能整批回退。
+- **冲突**　`ready` 表示当前内容与记录相符，`restored` 表示已回到目标版本，`conflict` 表示有其他修改或无法安全访问。批量恢复会先检查所有文件及快照，再逐个文件原子替换或删除。中途写入失败时已恢复的文件会保留，对话不会回退。Plan 和只读模式只能查看。文件恢复依赖 Unix 目录句柄。
+- **存储**　持久会话在会话目录下的 `<会话 ID>.snapshots/` 保存按内容去重的完整文件，删除会话时一并清理。请像保护源文件一样保护此目录。`--ephemeral` 仅在内存中保存。每个版本最多 16 MiB，超限或无法保存快照时会拒绝写入。单次恢复的前后版本合计最多 64 MiB，超出时可逐个恢复。
 
 ## 会话管理与 CLI 常用工作流
 

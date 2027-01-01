@@ -238,7 +238,10 @@ pub(crate) fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn read_verified_blob_file(path: &Path, expected_blob_id: &str) -> Result<Vec<u8>, StoreError> {
+pub(crate) fn read_verified_blob_file(
+    path: &Path,
+    expected_blob_id: &str,
+) -> Result<Vec<u8>, StoreError> {
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
