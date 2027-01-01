@@ -1,9 +1,13 @@
 //! In-process client with the same production adapters as the terminal.
 pub use crate::wiring::commit_runtime;
 use crate::{
-    auth::{AuthStore, normalize_provider_id},
+    auth::{AuthStore, default_auth_path, normalize_provider_id},
     config::{FileConfig, ResolvedConfig, resolve_live_target, resolve_model_override_with_auth},
     error::CliError,
+    reload::{
+        ContextRefreshReport, ReloadProviderPolicy, ReloadReport, ReloadRequest, StartupIssue,
+        apply_context_refresh, default_reload_catalog, prepare_context_refresh, reload_from_disk,
+    },
     wiring::{ProviderUpdate, RuntimeChange, SessionWiringOptions, WiredSession},
 };
 use medal_app::{
@@ -146,14 +150,23 @@ pub struct NativeHost {
     wired: WiredSession,
     launch: Launch,
     sandbox_before_yolo: Option<bool>,
+    yolo_confirmed: bool,
+    custom_provider: bool,
+    baseline_thinking: medal_core::ThinkingConfig,
     pub warnings: Vec<String>,
+    pub issues: Vec<StartupIssue>,
 }
 impl NativeHost {
+    pub const fn config(&self) -> &ResolvedConfig {
+        &self.launch.config
+    }
+
     async fn open(
         launch: Launch,
         resume: Option<SessionId>,
         current: Option<&Self>,
     ) -> Result<Self, CliError> {
+        let custom_provider = launch.provider.is_some();
         let sandbox = crate::resume::sandbox_baseline(
             &launch.config,
             launch.options.global_cfg.as_ref(),
@@ -167,11 +180,17 @@ impl NativeHost {
             crate::resume::Fallback::Strict,
         ))
         .await?;
+        let yolo_confirmed = ready.launch.config.policy_mode == medal_protocol::PolicyMode::Yolo;
+        let baseline_thinking = ready.launch.config.thinking.clone();
         Ok(Self {
             wired: ready.wired,
             launch: ready.launch,
             sandbox_before_yolo: ready.sandbox_before_yolo,
+            yolo_confirmed,
+            custom_provider,
+            baseline_thinking,
             warnings: ready.warnings,
+            issues: Vec::new(),
         })
     }
 }
@@ -230,6 +249,9 @@ impl SessionHost for NativeHost {
             .await?
             .events;
             self.sandbox_before_yolo = sandbox_before_yolo;
+            if mode == medal_protocol::PolicyMode::Yolo {
+                self.yolo_confirmed = true;
+            }
             let event = events
                 .into_iter()
                 .find(|e| matches!(e, AgentEvent::PolicyModeChanged { .. }))
@@ -244,6 +266,9 @@ impl SessionHost for NativeHost {
             .apply_setting(medal_core::LiveSetting::PolicyMode(mode))
             .await?;
         self.launch.config.policy_mode = mode;
+        if mode == medal_protocol::PolicyMode::Yolo {
+            self.yolo_confirmed = true;
+        }
         Ok(event)
     }
     async fn set_thinking(
@@ -279,9 +304,75 @@ impl SessionHost for NativeHost {
             ChangeKind::SelectModel,
             ProviderUpdate::RequireConfigured,
         );
-        Ok(Box::pin(update.apply(&mut self.wired, cfg, opts))
+        let events = Box::pin(update.apply(&mut self.wired, cfg, opts))
             .await?
-            .events)
+            .events;
+        self.custom_provider = false;
+        Ok(events)
+    }
+    async fn reload_config(
+        &mut self,
+        trust_project: Option<bool>,
+    ) -> Result<ReloadReport, CliError> {
+        let branch = self.handle().branch_state().await?;
+        let global_config_path = self.launch.config.medal_home.join("config.toml");
+        let auth_path = default_auth_path(&self.launch.config.medal_home);
+        let catalog_base = self
+            .launch
+            .options
+            .catalog
+            .clone()
+            .unwrap_or_else(ModelCatalog::builtin);
+        let provider_policy = if self.custom_provider {
+            ReloadProviderPolicy::KeepInjected
+        } else {
+            ReloadProviderPolicy::RequireConfigured
+        };
+        let request = ReloadRequest {
+            global_config_path: &global_config_path,
+            auth_path: &auth_path,
+            trust_project,
+            live_policy_mode: branch.policy_mode,
+            live_thinking: &branch.thinking,
+            yolo_confirmed: self.yolo_confirmed,
+            baseline_thinking: &self.baseline_thinking,
+            pending_memory_reload: None,
+            provider_policy,
+        };
+        let reloaded = Box::pin(reload_from_disk(
+            &mut self.wired,
+            &mut self.launch.config,
+            &catalog_base,
+            request,
+            |next, _| default_reload_catalog(next),
+        ))
+        .await?;
+        if reloaded.provider_ready.is_some() {
+            self.custom_provider = false;
+        }
+        self.launch.options.global_cfg = reloaded.global_cfg;
+        self.launch.options.project_cfg = reloaded.project_cfg;
+        self.launch.options.auth_store = Some(reloaded.auth_store);
+        self.launch.options.catalog = Some(reloaded.catalog);
+        self.baseline_thinking = reloaded.baseline_thinking;
+        self.warnings.clone_from(&reloaded.report.warnings);
+        self.issues.clone_from(&reloaded.report.issues);
+        Ok(reloaded.report)
+    }
+    async fn refresh_context(&mut self) -> Result<ContextRefreshReport, CliError> {
+        let mode = self.handle().policy_mode().await?;
+        let next = prepare_context_refresh(
+            &self.launch.config,
+            mode,
+            self.launch.config.load_project_memory,
+        );
+        Box::pin(apply_context_refresh(
+            &mut self.wired,
+            &mut self.launch.config,
+            next,
+            &self.launch.options,
+        ))
+        .await
     }
     async fn after_rewind(&mut self) -> Result<(), CliError> {
         let result = crate::branch::sync(
@@ -292,6 +383,9 @@ impl SessionHost for NativeHost {
         )
         .await?;
         self.sandbox_before_yolo = result.sandbox_before_yolo;
+        if self.launch.config.policy_mode == medal_protocol::PolicyMode::Yolo {
+            self.yolo_confirmed = true;
+        }
         self.warnings.extend(result.warnings);
         Ok(())
     }
