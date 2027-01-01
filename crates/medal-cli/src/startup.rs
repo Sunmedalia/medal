@@ -4,11 +4,13 @@ use std::ffi::OsStr;
 use std::io::{self, IsTerminal, Read};
 
 use medal_app::sessions::resume::PreparedResume;
-use medal_protocol::{ContentBlock, PolicyMode, StopReason};
+use medal_protocol::{ContentBlock, PolicyMode};
 use medal_provider::{ModelCatalog, WireProtocol, gateway::discover_gateway_model};
 
 use crate::auth::{AuthStore, default_auth_path, load_auth_store_lenient};
-use crate::catalog_cache::{default_catalog_cache_path, default_medal_home, load_merged_catalog};
+use crate::catalog_cache::{
+    default_catalog_cache_path, default_medal_home, load_catalog_with_diagnostic,
+};
 use crate::cli::{
     ApproverAction, Cli, CliCommand, ConfigAction, ModelsAction, OutputFormatArg, SandboxAction,
     SessionsAction, SkillsAction,
@@ -91,19 +93,33 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
         project_cfg,
         project_trusted,
         auth_store,
-        startup_issues,
+        mut startup_issues,
     } = load_config_layers_with_issues(&cli, lenient)?;
     if project_trusted && cli.config.is_none() {
         cli.trust_project_config = true;
     }
     let session_dir = config::resolve_session_dir(&cli, global_cfg.as_ref(), project_cfg.as_ref());
 
+    if matches!(
+        cli.command,
+        Some(
+            CliCommand::Sessions { .. }
+                | CliCommand::Approver { .. }
+                | CliCommand::Models { .. }
+                | CliCommand::Sandbox { .. }
+                | CliCommand::Update { .. }
+        )
+    ) {
+        cli.no_memory = true;
+        cli.no_skills = true;
+    }
     let (mut resolved, mut catalog) = resolve_with_gateway(
         &cli,
         global_cfg.clone(),
         project_cfg.clone(),
         &auth_store,
         use_color,
+        &mut startup_issues,
     )
     .await?;
     resolved.explicit_cli_trust_project_config = explicit_cli_trust_project_config;
@@ -124,7 +140,7 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
     };
     if cli.fork.is_some()
         && resume_id.is_none()
-        && is_session_execution_command(&cli)
+        && cli.is_session_execution()
         && !matches!(cli.command, Some(CliCommand::Resume { .. }))
     {
         return Err(CliError::Config(
@@ -134,7 +150,7 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
     let mut prepared_resume: Option<PreparedResume> = None;
     let mut startup_resume_warnings: Vec<String> = Vec::new();
     if let Some(sid) = resume_id
-        && is_session_execution_command(&cli)
+        && cli.is_session_execution()
     {
         let allow_auth_fallback = !cli.print && cli.command.is_none();
         let (resumed_cfg, prepared, warnings) = apply_startup_resume_settings(
@@ -257,10 +273,7 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
             } else {
                 ApprovalHandler::Interactive
             };
-            let stop = run_oneshot_blocks(blocks, wired, &mut renderer, approval).await?;
-            if stop == StopReason::Cancelled {
-                return Err(CliError::Interrupted);
-            }
+            run_oneshot_blocks(blocks, wired, &mut renderer, approval).await?;
             Ok(())
         }
         Some(CliCommand::Exec {
@@ -490,20 +503,6 @@ fn load_config_layers_with_issues(
         });
     }
 
-    let cache_path = default_catalog_cache_path();
-    if cache_path.is_absolute()
-        && cache_path.is_file()
-        && std::fs::read_to_string(&cache_path)
-            .ok()
-            .and_then(|raw| ModelCatalog::from_models_dev_json(&raw).ok())
-            .is_none()
-    {
-        issues.push(StartupIssue::CorruptedCatalogCache {
-            path: cache_path,
-            error: "invalid models.dev cache JSON".to_owned(),
-        });
-    }
-
     if let Some(explicit_path) = &cli.config {
         let loaded = load_toml_file(explicit_path)?.ok_or_else(|| {
             CliError::Config(format!(
@@ -553,18 +552,6 @@ fn load_config_layers_with_issues(
     })
 }
 
-const fn is_session_execution_command(cli: &Cli) -> bool {
-    matches!(
-        cli.command,
-        None | Some(
-            CliCommand::Run { .. }
-                | CliCommand::Exec { .. }
-                | CliCommand::Review { .. }
-                | CliCommand::Resume { .. }
-        )
-    )
-}
-
 pub(crate) async fn execute_headless_turn(
     cli: &Cli,
     resolved: &config::ResolvedConfig,
@@ -608,12 +595,7 @@ pub(crate) async fn execute_headless_turn(
     };
     let stop = run_oneshot_blocks_with_sink(prompt_blocks, wired, &mut sink, approval).await?;
     let last_text = sink.finish(session_id, &resolved.model_id, stop)?;
-    match stop {
-        StopReason::Failed => return Err(CliError::TurnFailed),
-        StopReason::MaxSteps => return Err(CliError::MaxSteps),
-        StopReason::Cancelled => return Err(CliError::Interrupted),
-        _ => {}
-    }
+    crate::repl::ensure_completed(stop)?;
     if let Some(out_path) = &cli.output_last_message {
         write_last_message_file(out_path, &last_text)?;
     }
@@ -679,16 +661,45 @@ pub(crate) fn resolve_headless_prompt(
     Ok(blocks)
 }
 
+fn needs_cached_catalog(cli: &Cli) -> bool {
+    match &cli.command {
+        Some(CliCommand::Approver { action }) => {
+            matches!(action, Some(ApproverAction::Test { command: None, .. }))
+        }
+        Some(
+            CliCommand::Sessions { .. }
+            | CliCommand::Skills { .. }
+            | CliCommand::Sandbox { .. }
+            | CliCommand::Update { .. }
+            | CliCommand::Config {
+                action: Some(ConfigAction::Path),
+            }
+            | CliCommand::Models {
+                action: Some(ModelsAction::Sync),
+            },
+        ) => false,
+        _ => true,
+    }
+}
+
 async fn resolve_with_gateway(
     cli: &Cli,
     global: Option<config::FileConfig>,
     project: Option<config::FileConfig>,
     auth_store: &AuthStore,
     use_color: bool,
+    issues: &mut Vec<StartupIssue>,
 ) -> Result<(config::ResolvedConfig, ModelCatalog), CliError> {
     let cache_path = default_catalog_cache_path();
-    let mut catalog = if cache_path.is_absolute() {
-        load_merged_catalog(&cache_path)
+    let mut catalog = if needs_cached_catalog(cli) && cache_path.is_absolute() {
+        let (catalog, error) = load_catalog_with_diagnostic(&cache_path);
+        if let Some(error) = error {
+            issues.push(StartupIssue::CorruptedCatalogCache {
+                path: cache_path,
+                error,
+            });
+        }
+        catalog
     } else {
         ModelCatalog::builtin()
     };
@@ -705,22 +716,7 @@ async fn resolve_with_gateway(
     };
     let mut cfg = resolve(&catalog)?;
     let entry = &cfg.catalog_entry;
-    let needs_model = match cli.command {
-        Some(
-            CliCommand::Sessions { .. }
-            | CliCommand::Config { .. }
-            | CliCommand::Skills { .. }
-            | CliCommand::Doctor
-            | CliCommand::Sandbox { .. }
-            | CliCommand::Update { .. }
-            | CliCommand::Models {
-                action: Some(ModelsAction::Sync | ModelsAction::Show { .. }),
-            },
-        ) => false,
-        Some(CliCommand::Models { .. }) => cli.model.is_some(),
-        _ => true,
-    };
-    if needs_model
+    if cli.is_session_execution()
         && cfg.base_url.is_some()
         && entry.protocol != WireProtocol::AnthropicMessages
         && catalog
@@ -742,4 +738,30 @@ async fn resolve_with_gateway(
         }
     }
     Ok((cfg, catalog))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn local_commands_skip_the_catalog_but_model_tests_and_sessions_keep_it() {
+        for args in [
+            vec!["medal", "sessions", "list"],
+            vec!["medal", "approver", "schema"],
+            vec!["medal", "approver", "list"],
+            vec!["medal", "approver", "test", "--command", "candidate"],
+        ] {
+            assert!(!needs_cached_catalog(&Cli::parse_from(args)));
+        }
+        for args in [
+            vec!["medal", "models", "list"],
+            vec!["medal", "approver", "test", "guardian"],
+            vec!["medal", "doctor"],
+            vec!["medal", "-p", "hello"],
+        ] {
+            assert!(needs_cached_catalog(&Cli::parse_from(args)));
+        }
+    }
 }

@@ -38,12 +38,13 @@
 
 ---
 
-## 37 个内建斜杠命令
+## 39 个内建斜杠命令
 
 | 分类 | 命令 |
 | :--- | :--- |
 | **会话与分支** | `/new`（`/clear`）、`/resume`（`/r`）、`/sessions`（`/history`）、`/fork`、`/rewind`（`/undo`）、`/rename`、`/export` |
 | **模型与权限** | `/model`（`/m`）、`/models`、`/login`、`/logout`、`/effort`（`/thinking`）、`/mode`、`/plan [off \| <task>]`、`/yolo [on \| off \| status]`、`/permissions`（`/perms`）、`/sandbox`（`/sbx`） |
+| **[委托审批](agent-approval.zh-CN.md)** | `/approver [human \| <name> \| test [name]]`、`/approvals` |
 | **上下文与账单** | `/compact [focus]`、`/context`（`/ctx`）、`/cost`（`/usage`）、`/status`、`/todos` |
 | **研发工作流** | `/diff`、`/review`、`/init`、`/memory [list \| reload]`、`/skills [list \| show <name> \| reload]`（`/skill`）、`/bg`（`/jobs`）、`/paste-image` |
 | **界面与诊断** | `/tools`、`/settings`、`/fullscreen`（`/fs`）、`/statusbar`、`/config`、`/doctor`、`/help [cmd]`（`/?`）、`/exit`（`/quit`、`/q`） |

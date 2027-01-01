@@ -41,8 +41,8 @@ pub use medal_app::sandbox::{SandboxPolicyConfig, SandboxPreferences};
 pub use medal_app::settings::{parse_effort, parse_policy_mode, parse_thinking_spec};
 
 pub(crate) use files::{
-    edit_config_field, edit_config_fields, remove_approver_profile, save_approver,
-    upsert_approver_profile,
+    edit_config_field, edit_config_fields, remove_approver_profile, render_approver_config,
+    save_approver, upsert_approver_profile,
 };
 pub use files::{
     load_project_config_with_trust, load_toml_file, load_toml_file_lenient,

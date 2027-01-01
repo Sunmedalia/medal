@@ -249,7 +249,10 @@ fn cli_binary_help_models_and_sessions_commands() -> TestResult {
     assert!(help_stdout.contains("sessions"));
     assert!(help_stdout.contains("models"));
 
-    let models = Command::new(bin).args(["models", "list"]).output()?;
+    let models = Command::new(bin)
+        .env("HOME", sess_dir.path())
+        .args(["models", "list"])
+        .output()?;
     assert!(models.status.success());
     let models_stdout = String::from_utf8(models.stdout)?;
     assert!(models_stdout.contains("claude-opus-5-6"));
@@ -257,6 +260,7 @@ fn cli_binary_help_models_and_sessions_commands() -> TestResult {
     assert!(models_stdout.contains("deepseek-flash"));
 
     let sessions = Command::new(bin)
+        .env("HOME", sess_dir.path())
         .args(["--session-dir", sess_str, "sessions", "list"])
         .output()?;
     assert!(sessions.status.success());

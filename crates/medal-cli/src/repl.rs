@@ -237,11 +237,19 @@ pub async fn run_oneshot_blocks<W: Write>(
     }
     let res = drive_turn_rendered(&wired.handle, &mut wired.events, renderer, approval, None).await;
     wired.shutdown().await;
-    let stop_reason = res?;
-    match stop_reason {
+    let stop = res?;
+    ensure_completed(stop)?;
+    Ok(stop)
+}
+
+/// 仅完整回复可作为脚本的成功结果，流式输出仍保留实际停止原因。
+pub(crate) fn ensure_completed(stop: StopReason) -> Result<(), CliError> {
+    match stop {
+        StopReason::EndTurn | StopReason::StopSequence => Ok(()),
         StopReason::Failed => Err(CliError::TurnFailed),
         StopReason::MaxSteps => Err(CliError::MaxSteps),
-        _ => Ok(stop_reason),
+        StopReason::Cancelled => Err(CliError::Interrupted),
+        _ => Err(CliError::IncompleteTurn(stop)),
     }
 }
 

@@ -144,6 +144,34 @@ fn sanitize_review_text(text: &str) -> String {
     out.trim().to_owned()
 }
 
+impl ReviewResponse {
+    /// Validate the wire response and normalize display text for both live and test reviews.
+    pub fn validated(mut self, expected: ApprovalId) -> Result<Self, &'static str> {
+        if self.version != 1 {
+            return Err("unsupported version (expected 1)");
+        }
+        if self.approval_id != expected {
+            return Err("mismatched approval_id");
+        }
+        if self.reason.len() > 2048 {
+            return Err("reason exceeds 2048 bytes");
+        }
+        if self.suggestion.as_ref().is_some_and(|s| s.len() > 1024) {
+            return Err("suggestion exceeds 1024 bytes");
+        }
+        self.reason = sanitize_review_text(&self.reason);
+        if self.reason.is_empty() {
+            return Err("empty reason");
+        }
+        self.suggestion = self
+            .suggestion
+            .as_deref()
+            .map(sanitize_review_text)
+            .filter(|s| !s.is_empty());
+        Ok(self)
+    }
+}
+
 impl ApprovalRouter {
     pub async fn route(&self, req: &ApprovalRequest<'_>) -> ReviewAudit {
         let start = std::time::Instant::now();
@@ -174,42 +202,29 @@ impl ApprovalRouter {
         }
         let result = tokio::time::timeout(self.timeout, self.provider.review(req)).await;
         audit.latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let (outcome, reason) = match result {
+        let validated = result.map(|reply| {
+            let (response, usage) = reply.ok()?;
+            Some((response.validated(req.approval_id).ok()?, usage))
+        });
+        let (outcome, reason) = match validated {
             Err(_) => (ReviewOutcome::Timeout, "review timed out".into()),
-            Ok(Ok((response, usage)))
-                if response.version == 1
-                    && response.approval_id == req.approval_id
-                    && response.reason.len() <= 2048
-                    && response.suggestion.as_ref().is_none_or(|s| s.len() <= 1024) =>
-            {
-                let mut reason = sanitize_review_text(&response.reason);
-                if reason.is_empty() {
-                    (
-                        ReviewOutcome::Error,
-                        "invalid or unavailable reviewer".into(),
-                    )
-                } else {
-                    audit.usage = usage;
-                    let outcome = match response.decision {
-                        ReviewDecision::ApproveOnce => ReviewOutcome::ApproveOnce,
-                        ReviewDecision::Deny => {
-                            if let Some(s) = response
-                                .suggestion
-                                .as_deref()
-                                .map(sanitize_review_text)
-                                .filter(|s| !s.is_empty())
-                            {
-                                reason.push_str(" · ");
-                                reason.push_str(&s);
-                            }
-                            ReviewOutcome::Deny
+            Ok(Some((response, usage))) => {
+                audit.usage = usage;
+                let mut reason = response.reason;
+                let outcome = match response.decision {
+                    ReviewDecision::ApproveOnce => ReviewOutcome::ApproveOnce,
+                    ReviewDecision::Deny => {
+                        if let Some(s) = response.suggestion {
+                            reason.push_str(" · ");
+                            reason.push_str(&s);
                         }
-                        ReviewDecision::Escalate => ReviewOutcome::Escalate,
-                    };
-                    (outcome, reason)
-                }
+                        ReviewOutcome::Deny
+                    }
+                    ReviewDecision::Escalate => ReviewOutcome::Escalate,
+                };
+                (outcome, reason)
             }
-            _ => (
+            Ok(None) => (
                 ReviewOutcome::Error,
                 "invalid or unavailable reviewer".into(),
             ),
@@ -279,6 +294,29 @@ mod tests {
             },
             sandbox: SandboxSnapshot::default(),
         }
+    }
+
+    #[test]
+    fn review_validation_checks_wire_byte_limits_before_normalizing() {
+        let id = ApprovalId::new();
+        let response = || ReviewResponse {
+            version: 1,
+            approval_id: id,
+            decision: ReviewDecision::Deny,
+            reason: "é".repeat(1024),
+            suggestion: Some("x".repeat(1024)),
+        };
+        assert!(response().validated(id).is_ok());
+        assert!(response().validated(ApprovalId::new()).is_err());
+        let mut oversized = response();
+        oversized.reason.push(' ');
+        assert!(oversized.validated(id).is_err());
+        let mut oversized = response();
+        oversized.suggestion = Some("x".repeat(1025));
+        assert!(oversized.validated(id).is_err());
+        let mut unsupported = response();
+        unsupported.version = 2;
+        assert!(unsupported.validated(id).is_err());
     }
 
     #[tokio::test]

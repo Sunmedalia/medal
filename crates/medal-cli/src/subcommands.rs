@@ -540,13 +540,11 @@ pub(crate) async fn handle_approver_command(
                 pass_env,
                 instructions_file,
             )?;
-            let toml_body = toml::to_string(&profile)
-                .map_err(|e| CliError::Parse(format!("failed to serialize profile: {e}")))?;
             if dry_run {
-                println!("[approval.providers.{name}]\n{toml_body}");
-                if set_default {
-                    println!("[approval]\nprovider = {name:?}");
-                }
+                print!(
+                    "{}",
+                    config::render_approver_config("", &name, Some(&profile), set_default)?
+                );
                 return Ok(());
             }
             config::upsert_approver_profile(&config_path, &name, Some(&profile), set_default)?;

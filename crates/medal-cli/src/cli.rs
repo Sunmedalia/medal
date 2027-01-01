@@ -248,6 +248,18 @@ pub struct Cli {
 }
 
 impl Cli {
+    pub(crate) const fn is_session_execution(&self) -> bool {
+        matches!(
+            self.command,
+            None | Some(
+                CliCommand::Run { .. }
+                    | CliCommand::Exec { .. }
+                    | CliCommand::Review { .. }
+                    | CliCommand::Resume { .. }
+            )
+        )
+    }
+
     /// 判断本次调用是否会启动交互式富终端 TUI（供入口路由与日志防污染重定向共用）。
     pub fn will_use_tui(&self) -> bool {
         use std::io::IsTerminal;
@@ -492,7 +504,7 @@ pub enum ApproverAction {
         #[arg(long)]
         dry_run: bool,
     },
-    /// 无副作用干跑测试指定已配置审批器，或直接测试未落盘的 `--command`/`--arg` 候选参数。
+    /// 向已配置的审批器或 `--command` 指定的程序发送模拟审批请求。实际调用审批器，失败时返回非零退出码。
     Test {
         /// 已配置的审批器名称（省略且未传 `--command` 时测试当前生效审批器）。
         name: Option<String>,
@@ -500,13 +512,13 @@ pub enum ApproverAction {
         #[arg(long)]
         command: Option<PathBuf>,
         /// 配合 `--command` 传入的参数列表（可重复多次，支持 `{system_prompt}`）。
-        #[arg(long = "arg", allow_hyphen_values = true)]
+        #[arg(long = "arg", allow_hyphen_values = true, requires = "command")]
         args: Vec<String>,
         /// 配合 `--command` 透传的环境变量名（可重复多次）。
-        #[arg(long = "pass-env")]
+        #[arg(long = "pass-env", requires = "command")]
         pass_env: Vec<String>,
         /// 配合 `--command` 附加的额外指令文件。
-        #[arg(long)]
+        #[arg(long, requires = "command")]
         instructions_file: Option<PathBuf>,
     },
     /// 从用户配置中移除指定命名审批器（若其为当前默认审批器则恢复为 `human`）。

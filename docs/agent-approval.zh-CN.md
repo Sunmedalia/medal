@@ -10,14 +10,14 @@ Medal 默认使用原有人工审批流程。要让另一个模型逐次判断�
 - **Medal model** 从 Medal 中已配置的模型选择一个独立审批模型，使用用户级凭据与网关。
 - 已配置的命名审批器（含 `type = "cli"` 和 `type = "command"`）也会自动出现在菜单里，可以直接选择。
 
-选择后立即生效，执行模型保持不变。默认保存至 `~/.medal/config.toml`，显式指定 `--config` 时保存到该文件，`--ephemeral` 仅更改当前会话。图形菜单管理 `tui-medal`。直接输入带名字的 `/approver <name>` 只切换当前会话，输入 `/approver test [name]` 可以立即对任意审批器做一次无副作用的连通性干跑测试。
+选择后立即生效，执行模型保持不变。默认保存至 `~/.medal/config.toml`，显式指定 `--config` 时保存到该文件，`--ephemeral` 仅更改当前会话。图形菜单管理 `tui-medal`。直接输入带名字的 `/approver <name>` 只切换当前会话，输入 `/approver test [name]` 可以立即对任意审批器做一次模拟审批请求的连通性测试。
 
 ## 接入任意外部 Agent（让 Medal 帮你配，或 `type = "cli"` 通用配置）
 
 Medal 不再硬编码绑定特定第三方 Agent CLI，而是提供自描述的 `medal approver` 子命令（`schema` / `test` / `add` / `list` / `remove`）和通用零脚本 `type = "cli"` 类型。你可以直接告诉 Medal（例如“帮我把本机的 codex / pi / claude / opencode / gemini 接入审批器”），Medal 会按以下步骤准确完成：
 
 1. 运行 `medal approver schema` 获取准确配置规范，并检查目标 CLI 的 `--help` 确认本机版本的非交互与禁用工具参数；
-2. 运行 `medal approver test --command <cli> --arg ...` 无副作用干跑测试，若参数或输出有误会直接返回退出码、stderr 与 stdout 预览用于修正；
+2. 运行 `medal approver test --command <cli> --arg ...` 模拟请求测试，若参数或输出有误会直接返回退出码、stderr 与 stdout 预览用于修正；
 3. 验证通过后通过 `medal approver add <name> --command <cli> --arg ...` 原子写入 `~/.medal/config.toml`（不覆盖其他配置和注释，可加 `--dry-run` 仅预览 TOML，或加 `--use` 设为默认）；
 4. 在当前会话运行 `/config reload` 和 `/approver <name>` 立即生效（自定义审批器也会自动出现在 `/approver` 菜单里）。
 
@@ -49,6 +49,13 @@ type = "cli"
 command = "opencode"
 args = ["run", "--standalone", "--model", "openai/gpt-5.4-mini"]
 ```
+
+## 检查配置与迁移旧审批器
+
+- `medal approver list`、`schema`、`add`、`remove` 不探测执行模型网关。默认审批器指向不存在的配置时，可用 `medal approver add <name> ...` 补齐，或用 `medal approver remove <name>` 将默认值恢复为 `human`。
+- `medal doctor` 检查默认审批器是否存在、超时设置和运行模式是否兼容，不启动审批程序。要检查连通性，请运行 `medal approver test <name>`。测试会实际调用审批模型或外部程序，可能产生费用。Medal 不执行模拟请求中的工具。
+- 自测和正式审批使用相同的响应校验。合法的 `approve_once`、`deny` 和 `escalate` 均表示通信正常，自测退出码为 0。调用失败、超时、请求 ID 不符、理由清理后为空或字段超长时，自测返回非零退出码。测试未保存的命令参数时，`--arg`、`--pass-env` 和 `--instructions-file` 需与 `--command` 一起使用。
+- 旧版 `type = "pi"`、`type = "codex"` 可以查看和删除，不能直接启用。请先按上文验证 CLI 参数，再使用原配置名运行 `medal approver add` 替换旧条目。默认选择旧审批器时，可用 `medal --approver human` 临时启动人工审批。迁移不会自动执行，原配置保留到你显式替换或移除为止。
 
 ## 使用独立模型
 

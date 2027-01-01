@@ -233,12 +233,25 @@ pub(crate) fn upsert_approver_profile(
     profile: Option<&crate::reviewer::Reviewer>,
     set_active: bool,
 ) -> Result<FileConfig, CliError> {
-    use toml_edit::{DocumentMut, Item, Table};
     let raw = match std::fs::read_to_string(path) {
         Ok(raw) => raw,
         Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e.into()),
     };
+    let body = render_approver_config(&raw, name, profile, set_active)?;
+    let parsed = parse_toml_str(path, &body)?;
+    write_toml(path, &body)?;
+    Ok(parsed)
+}
+
+/// Render only the requested changes when raw is empty, without exposing other user settings.
+pub(crate) fn render_approver_config(
+    raw: &str,
+    name: &str,
+    profile: Option<&crate::reviewer::Reviewer>,
+    set_active: bool,
+) -> Result<String, CliError> {
+    use toml_edit::{DocumentMut, Item, Table};
     let mut doc = raw
         .parse::<DocumentMut>()
         .map_err(|e| CliError::Parse(e.to_string()))?;
@@ -266,10 +279,7 @@ pub(crate) fn upsert_approver_profile(
             .map_err(|e| CliError::Parse(e.to_string()))?;
         profiles.insert(name, Item::Table(entry.into_table()));
     }
-    let body = doc.to_string();
-    let parsed = parse_toml_str(path, &body)?;
-    write_toml(path, &body)?;
-    Ok(parsed)
+    Ok(doc.to_string())
 }
 
 /// Remove `[approval.providers.<name>]` from config, resetting `approval.provider` to `"human"` if active.
@@ -291,11 +301,10 @@ pub(crate) fn remove_approver_profile(path: &Path, name: &str) -> Result<bool, C
         .and_then(Item::as_table_like_mut)
         .and_then(|providers| providers.remove(name))
         .is_some();
-    if !removed {
-        return Ok(false);
-    }
     if section.get("provider").and_then(Item::as_str) == Some(name) {
         section.insert("provider", toml_edit::value("human"));
+    } else if !removed {
+        return Ok(false);
     }
     let body = doc.to_string();
     let _ = parse_toml_str(path, &body)?;

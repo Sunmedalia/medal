@@ -239,6 +239,35 @@ pub fn collect_diagnostics(
     // 5. Active model credentials
     checks.push(check_credentials_diagnostic(cfg));
 
+    // Validate configuration only. Never execute a reviewer as part of diagnostics.
+    if cfg.approval.provider != "human" {
+        let (severity, summary, detail) =
+            match cfg
+                .approval
+                .validate_active(cfg.policy_mode, cfg.sandbox_enabled, false)
+            {
+                Ok(()) => (
+                    DiagnosticSeverity::Info,
+                    cfg.approval.label(),
+                    "Profile selected. Run medal approver test to verify connectivity.",
+                ),
+                Err(err) => (
+                    DiagnosticSeverity::Error,
+                    err.to_string(),
+                    "Inspect profiles with medal approver list.",
+                ),
+            };
+        checks.push(DiagnosticCheck {
+            id: "approver".to_owned(),
+            title: "delegated approval".to_owned(),
+            severity,
+            summary,
+            detail: detail.into(),
+            repair: None,
+            safe_auto_fix: false,
+        });
+    }
+
     // 6. Catalog cache (~/.medal/cache/models.dev.json)
     checks.push(check_catalog_cache_diagnostic(
         &cfg.cache_path,

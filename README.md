@@ -88,7 +88,7 @@ medal doctor
 ## 核心亮点
 
 - **跨生态 Agent Skills（`SKILL.md`）**：按确定性优先级自动发现用户级 `~/.{agents,claude,medal}/skills` 与项目级 `.{agents,claude,medal}/skills`；系统提示词仅注入精炼 `<available_skills>` 目录（16 KiB 预算，项目级优先、保持 Prompt Cache 稳定），模型通过只读并发 `load_skill` 按需加载完整指令与附带资源，支持 `/<skill-name>`、`/skill:<name>`、`/skills [list | show | reload]` 热重载及 `--trust-project-config` 安全边界。
-- **交互式终端 TUI**：默认 Inline 原生滚动视口（自由选中复制，支持 `/fullscreen` 全屏工作区与原地展开）、紧凑圆角欢迎卡片、重构对话流与清晰审批/Diff 预览、Truecolor 亮暗自适应主题（`/settings` 实时切换）、多行输入区、左对齐自适应状态栏、`@path` 附件、`!shell` 本地逃逸与 37 个内建斜杠命令。
+- **交互式终端 TUI**：默认 Inline 原生滚动视口（自由选中复制，支持 `/fullscreen` 全屏工作区与原地展开）、紧凑圆角欢迎卡片、重构对话流与清晰审批/Diff 预览、Truecolor 亮暗自适应主题（`/settings` 实时切换）、多行输入区、左对齐自适应状态栏、`@path` 附件、`!shell` 本地逃逸与 39 个内建斜杠命令。
 - **事件溯源 DAG 会话**：只追加 JSONL 存储，原生支持崩溃恢复、任意节点 `/fork` 与 `/rewind`、上下文压缩投影与溢出自动重试。
 - **三大 LLM 线协议与开放目录**：支持 Anthropic（Adaptive Thinking + `1h` Cache TTL）、OpenAI Responses（加密推理态）与 OpenAI Chat（DeepSeek / OpenRouter / Ollama / vLLM 等自定义网关），自动同步 `models.dev` 元数据。
 - **OS 级沙箱与不可绕过安全红线**：macOS `Seatbelt` + Linux `bwrap` / `Landlock`（`.git` 只读隔离、凭据目录拒读、细粒度 `[sandbox_policy]` 与会话内 `/sandbox` 实时调整）+ 单次命令受控提权（`bypass_sandbox` 强制 `[OUTSIDE SANDBOX]` 逐次审批并保留核心 LLM 密钥脱敏）+ 沙箱拦截诊断提示 + 全工作空间 `forbid(unsafe_code)`。
@@ -122,7 +122,8 @@ flowchart TB
 | 文档 | 内容 |
 | :--- | :--- |
 | **[安装与构建指南](docs/installation.zh-CN.md)** | 一键脚本参数、平台与产物矩阵、SHA-256 校验、Cargo 安装与源码构建 |
-| **[富终端 TUI 与斜杠命令指南](docs/tui-and-commands.zh-CN.md)** | Inline/Fullscreen 交互、全部快捷键、`@path`/`!shell` 语法、37 个斜杠命令与 Agent Skills / 会话管理 |
+| **[富终端 TUI 与斜杠命令指南](docs/tui-and-commands.zh-CN.md)** | Inline/Fullscreen 交互、全部快捷键、`@path`/`!shell` 语法、39 个斜杠命令与 Agent Skills / 会话管理 |
+| **[委托审批指南](docs/agent-approval.zh-CN.md)** | 配置独立审批模型或外部 CLI、测试连通性、查看审批记录与迁移旧配置 |
 | **[安全模型、网关接入与配置参考](docs/configuration-and-security.zh-CN.md)** | OS 沙箱与探测顺序、凭据隔离、`config.toml`/`.medal.toml`、自定义网关、`models.dev` 与运行时细则 |
 | **[中文架构研读指南](docs/design.zh-CN.md)** · **[English Spec](docs/design.md)** | 分层架构、6 大 Port Trait、DAG 会话模型与线协议设计 |
 | **[架构路线与演进](docs/architecture-roadmap.zh-CN.md)** · **[架构图](docs/architecture.excalidraw)** | 应用层职责、控制面确认机制与可视化交互架构图 |

@@ -94,6 +94,8 @@ fn main() -> ExitCode {
     }
     medal_sandbox::register_current_exe_as_linux_helper();
 
+    // Help and version can exit before creating worker threads.
+    let cli = Cli::parse();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -104,12 +106,10 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    runtime.block_on(async_main())
+    runtime.block_on(async_main(cli))
 }
 
-async fn async_main() -> ExitCode {
-    let cli = Cli::parse();
-
+async fn async_main(cli: Cli) -> ExitCode {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new(cli.log_level.as_str()));
     let target = select_log_target(&cli);

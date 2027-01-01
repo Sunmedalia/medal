@@ -34,6 +34,18 @@ pub enum Fallback {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Reviewer {
+    // Read old profiles so users can inspect or replace them. Never run a retired adapter.
+    #[serde(rename = "pi")]
+    LegacyPi {
+        command: Option<PathBuf>,
+        provider: String,
+        model: String,
+    },
+    #[serde(rename = "codex")]
+    LegacyCodex {
+        command: Option<PathBuf>,
+        model: String,
+    },
     Cli {
         command: PathBuf,
         #[serde(default)]
@@ -98,25 +110,21 @@ pub(crate) fn resolve(
     if let Some(name) = &cli.approver {
         settings.provider.clone_from(name);
     }
-    if settings.provider != "human" {
-        if !sandbox
-            || matches!(mode, PolicyMode::Yolo | PolicyMode::BypassApprovals)
-            || matches!(
-                cli.command,
-                Some(
-                    CliCommand::Exec {
-                        auto_approve: true,
-                        ..
-                    } | CliCommand::Run {
-                        auto_approve: true,
-                        ..
-                    }
-                )
+    // Configuration and diagnostics must remain available to repair a dangling default.
+    if cli.is_session_execution() {
+        let auto_approve = matches!(
+            cli.command,
+            Some(
+                CliCommand::Exec {
+                    auto_approve: true,
+                    ..
+                } | CliCommand::Run {
+                    auto_approve: true,
+                    ..
+                }
             )
-        {
-            return Err(CliError::Config("delegated approval conflicts with bypass modes, --auto-approve or disabled sandbox".into()));
-        }
-        settings.selected(&settings.provider)?;
+        );
+        settings.validate_active(mode, sandbox, auto_approve)?;
     }
     Ok(settings)
 }
@@ -129,11 +137,32 @@ impl Reviewer {
                 provider, model, ..
             } => format!("Medal · {provider}/{model}"),
             Self::Command { .. } => "External command".into(),
+            Self::LegacyPi { .. } => "Pi (retired, replace with type = cli)".into(),
+            Self::LegacyCodex { .. } => "Codex (retired, replace with type = cli)".into(),
         }
     }
 }
 
 impl ApprovalConfig {
+    pub(crate) fn validate_active(
+        &self,
+        mode: PolicyMode,
+        sandbox: bool,
+        auto_approve: bool,
+    ) -> Result<(), CliError> {
+        if self.provider == "human" {
+            return Ok(());
+        }
+        self.selected(&self.provider)?;
+        if !sandbox
+            || auto_approve
+            || matches!(mode, PolicyMode::Yolo | PolicyMode::BypassApprovals)
+        {
+            return Err(CliError::Config("delegated approval conflicts with bypass modes, --auto-approve or disabled sandbox".into()));
+        }
+        Ok(())
+    }
+
     pub(crate) fn label(&self) -> String {
         match self.providers.get(&self.provider) {
             Some(r) if self.provider != "human" => {
@@ -143,22 +172,27 @@ impl ApprovalConfig {
         }
     }
 
-    fn selected(&self, name: &str) -> Result<&Reviewer, CliError> {
+    fn timeout(&self) -> Result<Duration, CliError> {
         if !(1..=300).contains(&self.timeout_secs) {
             return Err(CliError::Config(
                 "approval.timeout_secs must be between 1 and 300".into(),
             ));
         }
-        if name.is_empty()
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
-        {
-            return Err(CliError::Config("invalid reviewer name".into()));
+        Ok(Duration::from_secs(self.timeout_secs))
+    }
+
+    fn selected(&self, name: &str) -> Result<&Reviewer, CliError> {
+        self.timeout()?;
+        validate_profile_name(name)?;
+        match self.providers.get(name) {
+            Some(Reviewer::LegacyPi { .. } | Reviewer::LegacyCodex { .. }) => {
+                Err(retired_profile(name))
+            }
+            Some(profile) => Ok(profile),
+            None => Err(CliError::Config(format!(
+                "unknown approver '{name}' in user config"
+            ))),
         }
-        self.providers
-            .get(name)
-            .ok_or_else(|| CliError::Config(format!("unknown approver '{name}' in user config")))
     }
 }
 
@@ -277,6 +311,7 @@ pub(crate) fn exposes_active_reviewer(cfg: &ResolvedConfig, writable_dir: &Path)
     let mut dir_roots = Vec::new();
     push_root_variants(&mut dir_roots, writable_dir.to_path_buf());
     let candidate = match reviewer {
+        Reviewer::LegacyPi { .. } | Reviewer::LegacyCodex { .. } => return false,
         Reviewer::Command { command, .. } => trusted_executable(cfg, command).ok(),
         Reviewer::Cli {
             command,
@@ -417,6 +452,12 @@ fn cli_reviewer(
     Ok(hook)
 }
 
+fn retired_profile(name: &str) -> CliError {
+    CliError::Config(format!(
+        "approver '{name}' uses a retired adapter. Use --approver human for this run or replace it with type = \"cli\" (see medal approver schema)"
+    ))
+}
+
 pub(crate) fn build(
     cfg: &ResolvedConfig,
     catalog: Option<&ModelCatalog>,
@@ -427,6 +468,9 @@ pub(crate) fn build(
     }
     let settings = &cfg.approval;
     let provider: Arc<dyn ApprovalProvider> = match settings.selected(name)? {
+        Reviewer::LegacyPi { .. } | Reviewer::LegacyCodex { .. } => {
+            return Err(retired_profile(name));
+        }
         Reviewer::Cli {
             command,
             args,
@@ -508,6 +552,7 @@ pub(crate) fn build_validated_cli_profile(
     instructions_file: Option<PathBuf>,
 ) -> Result<Reviewer, CliError> {
     validate_profile_name(name)?;
+    cfg.approval.timeout()?;
     let _ = cli_reviewer(
         cfg,
         name,
@@ -573,7 +618,14 @@ pub(crate) async fn dry_run_test(
         ToolCallId::new("approver-self-test").map_err(|e| CliError::Config(e.to_string()))?;
     let input = serde_json::json!({ "command": "echo ok" });
     let request = synthetic_test_request(cfg, &call_id, &input);
-    Ok(router.route(&request).await)
+    let audit = router.route(&request).await;
+    match audit.outcome {
+        ReviewOutcome::ApproveOnce | ReviewOutcome::Deny | ReviewOutcome::Escalate => Ok(audit),
+        ReviewOutcome::Error
+        | ReviewOutcome::Timeout
+        | ReviewOutcome::Restricted
+        | ReviewOutcome::Stale => Err(CliError::Config(format!("approver test failed: {audit}"))),
+    }
 }
 
 /// Dry-run an ad-hoc CLI candidate without modifying config, returning verbose diagnostics on error.
@@ -602,6 +654,9 @@ pub(crate) async fn dry_run_saved_verbose(
     }
     let reviewer = cfg.approval.selected(name)?;
     let hook = match reviewer {
+        Reviewer::LegacyPi { .. } | Reviewer::LegacyCodex { .. } => {
+            return Err(retired_profile(name));
+        }
         Reviewer::Cli {
             command,
             args,
@@ -649,7 +704,7 @@ async fn dry_run_command_hook_verbose(
         ToolCallId::new("approver-self-test").map_err(|e| CliError::Config(e.to_string()))?;
     let input = serde_json::json!({ "command": "echo ok" });
     let request = synthetic_test_request(cfg, &call_id, &input);
-    let timeout = Duration::from_secs(cfg.approval.timeout_secs.clamp(1, 300));
+    let timeout = cfg.approval.timeout()?;
     let start = std::time::Instant::now();
     let res = tokio::time::timeout(timeout, hook.review_verbose(&request))
         .await
@@ -664,24 +719,9 @@ async fn dry_run_command_hook_verbose(
     let (resp, _) = res.map_err(|detail| {
         CliError::Config(format!("reviewer '{}' test failed: {detail}", hook.name))
     })?;
-    if resp.version != 1 {
-        return Err(CliError::Config(format!(
-            "reviewer '{}' returned unsupported version {} (expected 1)",
-            hook.name, resp.version
-        )));
-    }
-    if resp.approval_id != request.approval_id {
-        return Err(CliError::Config(format!(
-            "reviewer '{}' returned mismatched approval_id '{}' (expected '{}')",
-            hook.name, resp.approval_id, request.approval_id
-        )));
-    }
-    if resp.reason.trim().is_empty() {
-        return Err(CliError::Config(format!(
-            "reviewer '{}' returned an empty reason",
-            hook.name
-        )));
-    }
+    let resp = resp.validated(request.approval_id).map_err(|detail| {
+        CliError::Config(format!("reviewer '{}' test failed: {detail}", hook.name))
+    })?;
     Ok((resp, latency_ms))
 }
 
@@ -727,6 +767,8 @@ Config file: {config_path} (project .medal.toml cannot define [approval])
    on_restricted = "deny" | "human"
 
 5. Required JSON response from the reviewer:
+   reason: 1..=2048 bytes, non-empty after normalization. suggestion: up to 1024 bytes.
+   A valid deny or escalate passes the connectivity test. Errors and timeouts exit nonzero.
    {{"version":1,"approval_id":"<exact echo>","decision":"approve_once"|"deny"|"escalate","reason":"<non-empty>","suggestion":"<optional on deny>"}}
 "#,
         config_path = config_path.display()
@@ -736,6 +778,72 @@ Config file: {config_path} (project .medal.toml cannot define [approval])
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retired_adapters_are_readable_but_cannot_be_activated() {
+        let settings: FileConfig = toml::from_str(
+            r#"
+            [approval.providers.old_pi]
+            type = "pi"
+            provider = "example"
+            model = "mock"
+            [approval.providers.old_codex]
+            type = "codex"
+            model = "mock"
+        "#,
+        )
+        .unwrap();
+        let cli = Cli::parse_from(["medal", "--no-memory", "--no-skills"]);
+        let cfg = config::resolve_config(
+            &cli,
+            Some(settings),
+            None,
+            &ModelCatalog::builtin(),
+            false,
+            |_| None,
+        )
+        .unwrap();
+        for name in ["old_pi", "old_codex"] {
+            assert!(
+                build(&cfg, None, name)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("retired")
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cli_self_test_rejects_invalid_responses_and_accepts_denials() {
+        let cli = Cli::parse_from(["medal", "--no-memory", "--no-skills"]);
+        let cfg =
+            config::resolve_config(&cli, None, None, &ModelCatalog::builtin(), false, |_| None)
+                .unwrap();
+        let script = r#"read -r req
+id=$(printf '%s' "$req" | sed 's/.*"approval_id":"\([^"]*\)".*/\1/')
+printf '{"version":1,"approval_id":"%s","decision":"deny","reason":"%s"}' "$id" "$1""#;
+        for (reason, expected) in [
+            ("declined".to_owned(), None),
+            ("x".repeat(2049), Some("2048")),
+            (r"\u202e".to_owned(), Some("empty reason")),
+        ] {
+            let args = [
+                "-c".into(),
+                script.into(),
+                "--".into(),
+                reason,
+                "{system_prompt}".into(),
+            ];
+            let result =
+                dry_run_test_cli_verbose(&cfg, "test", Path::new("sh"), &args, &[], None).await;
+            if let Some(message) = expected {
+                assert!(result.unwrap_err().to_string().contains(message));
+            } else {
+                assert_eq!(result.unwrap().0.reason, "declined");
+            }
+        }
+    }
+
     #[test]
     fn reviewer_requires_user_configuration_and_enforced_policy() {
         let cfg: FileConfig = toml::from_str(
