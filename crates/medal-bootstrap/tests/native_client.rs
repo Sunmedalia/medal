@@ -572,3 +572,165 @@ async fn busy_switch_keeps_current_writer_until_the_destination_is_ready() -> Te
     current.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn committed_checkpoint_does_not_resurface_after_new_turns() -> TestResult {
+    use medal_core::snapshots::{RestoreProgress, SnapshotStore};
+    use medal_store::snapshots::WorkspaceSnapshots;
+    let ws = tempdir()?;
+    let dir = tempdir()?;
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        single_tool_step("t1", "write_file", &json!({"path":"a","content":"one"}))?,
+        text_step("done1"),
+        single_tool_step("t2", "write_file", &json!({"path":"b","content":"two"}))?,
+        text_step("done2"),
+    ]));
+    let start = || launch(ws.path(), dir.path(), provider.clone());
+    let mut client = Client::new_session(start()?).await?;
+    turn(&mut client, Some(ApprovalDecision::ApproveOnce)).await?;
+    let sid = client.handle().session_id();
+    let old_head = client
+        .status()
+        .await?
+        .head_entry_id
+        .ok_or("missing old head")?;
+    let point = client.handle().rewind_points().await?.remove(0);
+    let target = client.rewind(&point, true).await?;
+    // Simulate a crash right after the fork committed, before restore-v1.json was deleted.
+    let snapshots = WorkspaceSnapshots::new(Some(dir.path().to_owned()));
+    snapshots.save_restore(
+        sid,
+        Some(&RestoreProgress {
+            head: old_head,
+            from: 1,
+            index: None,
+            target: Some(target),
+            plan: [7; 32],
+            next: 1,
+            total: 1,
+        }),
+    )?;
+    client.shutdown().await;
+
+    let mut client = Client::resume(start()?, sid).await?;
+    assert!(
+        client.host().warnings.is_empty(),
+        "{:?}",
+        client.host().warnings
+    );
+    assert!(client.changes(1).await?.pending.is_none());
+    // Advance the session past the fork target with a new turn.
+    turn(&mut client, Some(ApprovalDecision::ApproveOnce)).await?;
+    client.shutdown().await;
+
+    let mut client = Client::resume(start()?, sid).await?;
+    assert!(
+        client.host().warnings.is_empty(),
+        "{:?}",
+        client.host().warnings
+    );
+    assert!(client.changes(1).await?.pending.is_none());
+    let next_point = client.handle().rewind_points().await?.remove(0);
+    client.rewind(&next_point, true).await?;
+    assert!(!ws.path().join("b").exists());
+    assert!(snapshots.pending_restore(sid)?.is_none());
+    client.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelling_client_during_rewind_commit_still_runs_after_fork_cleanup() -> TestResult {
+    use tokio::time::{Duration, timeout};
+    let ws = tempdir()?;
+    let dir = tempdir()?;
+    let provider = Arc::new(ScriptedProvider::new(vec![text_step("hello")]));
+    let mut client = Client::new_session(launch(ws.path(), dir.path(), provider)?).await?;
+    turn(&mut client, None).await?;
+    let parent = client
+        .handle()
+        .rewind_points()
+        .await?
+        .remove(0)
+        .parent_entry_id
+        .ok_or("missing parent")?;
+    let handle = client.handle().clone();
+    let (cleanup_started, wait_cleanup) = tokio::sync::oneshot::channel();
+    let (release_cleanup, finish_cleanup) = std::sync::mpsc::channel();
+    let cleaned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cleaned_flag = cleaned.clone();
+    let task = tokio::spawn(async move {
+        handle
+            .update_workspace::<(), medal_core::CoreError>(
+                Some(parent),
+                move |_, _| Ok(()),
+                move || {
+                    let _ = cleanup_started.send(());
+                    let _ = finish_cleanup.recv_timeout(Duration::from_secs(5));
+                    cleaned_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                },
+            )
+            .await
+    });
+    timeout(Duration::from_secs(5), wait_cleanup).await??;
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    let mut status = Box::pin(client.status());
+    assert!(
+        timeout(Duration::from_millis(30), &mut status)
+            .await
+            .is_err()
+    );
+    release_cleanup.send(())?;
+    let snap = timeout(Duration::from_secs(5), status).await??;
+    assert_eq!(snap.head_entry_id, Some(parent));
+    assert!(cleaned.load(std::sync::atomic::Ordering::SeqCst));
+    client.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn forget_restore_works_in_plan_mode_and_is_blocked_in_read_only_mode() -> TestResult {
+    use medal_core::snapshots::{RestoreProgress, SnapshotStore};
+    use medal_store::snapshots::WorkspaceSnapshots;
+    let ws = tempdir()?;
+    let dir = tempdir()?;
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        single_tool_step("t1", "write_file", &json!({"path":"a","content":"one"}))?,
+        text_step("done"),
+    ]));
+    let start = || launch(ws.path(), dir.path(), provider.clone());
+    let mut client = Client::new_session(start()?).await?;
+    turn(&mut client, Some(ApprovalDecision::ApproveOnce)).await?;
+    let sid = client.handle().session_id();
+    let head = client.status().await?.head_entry_id.ok_or("missing head")?;
+    let snapshots = WorkspaceSnapshots::new(Some(dir.path().to_owned()));
+    let checkpoint = RestoreProgress {
+        head,
+        from: 1,
+        index: None,
+        target: None,
+        plan: [1; 32],
+        next: 0,
+        total: 1,
+    };
+    snapshots.save_restore(sid, Some(&checkpoint))?;
+
+    // Plan mode blocks file restore, but allows forgetting only the checkpoint.
+    client.set_policy_mode(PolicyMode::Plan).await?;
+    assert!(client.restore(1, None).await.is_err());
+    client.forget_restore().await?;
+    assert!(snapshots.pending_restore(sid)?.is_none());
+    client.shutdown().await;
+
+    // Read-only mode blocks forgetting the checkpoint as well.
+    snapshots.save_restore(sid, Some(&checkpoint))?;
+    let mut ro = start()?;
+    ro.config.read_only = true;
+    ro.config.policy_mode = PolicyMode::Plan;
+    let mut client = Client::resume(ro, sid).await?;
+    let err = client.forget_restore().await.unwrap_err();
+    assert!(err.to_string().contains("read-only"), "{err}");
+    assert_eq!(snapshots.pending_restore(sid)?, Some(checkpoint));
+    client.shutdown().await;
+    Ok(())
+}

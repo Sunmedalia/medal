@@ -415,6 +415,13 @@ impl SessionState {
         Ok(self.active_entries().collect())
     }
 
+    /// 若 `id` 位于当前活跃分支上则返回 `true`。
+    pub fn is_active_entry(&self, id: EntryId) -> bool {
+        self.positions
+            .get(&id)
+            .is_some_and(|idx| self.active.binary_search(idx).is_ok())
+    }
+
     /// 查找当前活跃分支上最新的一条 [`EntryPayload::CompactionCheckpoint`]（如有）。
     pub fn latest_compaction(&self) -> Result<Option<&SessionEntry>, StateError> {
         Ok(self

@@ -313,10 +313,15 @@ mod tests {
         assert_eq!(open().pending_restore(sid).unwrap(), Some(cursor.clone()));
         assert!(open().pending_restore(SessionId::new()).unwrap().is_none());
         assert!(!cursor.committed_at(cursor.target));
+        let target = cursor.target.unwrap();
+        let later = medal_protocol::EntryId::new();
+        assert!(!cursor.committed_in(|id| id == target || id == later));
         let mut done = cursor;
         done.next = done.total;
         assert!(done.committed_at(done.target));
         assert!(!done.committed_at(Some(done.head)));
+        assert!(done.committed_in(|id| id == target || id == later));
+        assert!(!done.committed_in(|id| id == target || id == done.head));
         let path = dir.join(PROGRESS_FILE);
         for bad in [b"{".to_vec(), vec![b' '; 4097]] {
             fs::write(&path, bad).unwrap();

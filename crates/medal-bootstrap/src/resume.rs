@@ -101,10 +101,7 @@ pub(crate) async fn resolve_settings(
 ) -> Result<(config::ResolvedConfig, Vec<String>), CliError> {
     let mut next_cfg = base_cfg.clone();
     let mut warnings = settings.warnings.clone();
-    if let Some(note) =
-        crate::workspace::recovery_notice(&base_cfg.session_dir, state.session_id(), state.head())
-            .await
-    {
+    if let Some(note) = crate::workspace::recovery_notice(&base_cfg.session_dir, state).await {
         warnings.push(note);
     }
     let base_ready = build_provider(base_cfg).is_ok();

@@ -118,7 +118,7 @@ pub(super) enum ActorMessage {
 pub(super) struct WorkspaceCommit {
     pub target: EntryId,
     pub reply: Reply<EntryId>,
-    pub released: oneshot::Receiver<()>,
+    pub after_fork: Box<dyn FnOnce() + Send>,
 }
 
 impl fmt::Debug for SessionHandle {
@@ -168,7 +168,6 @@ impl SessionHandle {
         let output = output?;
         if let Some(target) = target {
             let (reply, ack) = oneshot::channel();
-            let (release, released) = oneshot::channel();
             let closed = || CoreError::Config {
                 message: "session closed during workspace rewind".into(),
             };
@@ -176,18 +175,10 @@ impl SessionHandle {
                 .send(WorkspaceCommit {
                     target,
                     reply,
-                    released,
+                    after_fork: Box::new(after_fork),
                 })
                 .map_err(|_| closed())?;
             ack.await.map_err(|_| closed())??;
-            if let Err(err) = tokio::task::spawn_blocking(move || {
-                after_fork();
-                drop(release);
-            })
-            .await
-            {
-                tracing::warn!(%err,"workspace rewind committed but cleanup failed");
-            }
         }
         Ok(output)
     }

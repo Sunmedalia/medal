@@ -95,16 +95,13 @@ pub async fn inspect(
 }
 
 /// On resume, only report an interrupted operation. No workspace write is implicit.
-pub async fn recovery_notice(
-    dir: &Path,
-    sid: medal_protocol::SessionId,
-    head: Option<medal_protocol::EntryId>,
-) -> Option<String> {
+pub async fn recovery_notice(dir: &Path, state: &medal_core::SessionState) -> Option<String> {
     use medal_core::snapshots::SnapshotStore;
+    let sid = state.session_id();
     let store = medal_store::snapshots::WorkspaceSnapshots::new(Some(dir.to_owned()));
     match tokio::task::spawn_blocking(move || store.pending_restore(sid)).await {
         Ok(Ok(None)) => None,
-        Ok(Ok(Some(progress))) if progress.committed_at(head) => None,
+        Ok(Ok(Some(progress))) if progress.committed_in(|id| state.is_active_entry(id)) => None,
         Ok(Ok(Some(progress))) => Some(restore_notice(&progress)),
         _ => Some(
             "Cannot read restore checkpoint. Inspect your files before using /changes forget --confirm."

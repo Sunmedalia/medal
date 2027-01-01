@@ -37,6 +37,10 @@ fn menu(report: &Report, from: usize, action: &str, read_only: bool) -> Result<M
         .filter(|r| r.status == Status::Conflict)
         .count();
     let blocked = read_only || conflicts > 0 || report.missing > 0 || report.rows.is_empty();
+    let retry_files = report
+        .pending
+        .as_ref()
+        .is_some_and(|p| p.from == from && p.index.is_none() && p.target.is_none());
     let mut title = format!("Session changes · T{from}+ · {ready} ready");
     if conflicts > 0 {
         let _ = write!(title, " · {conflicts} conflict(s)");
@@ -57,6 +61,8 @@ fn menu(report: &Report, from: usize, action: &str, read_only: bool) -> Result<M
         format!("{} missing snapshots", report.missing)
     } else if conflicts > 0 {
         "resolve conflicts first".into()
+    } else if ready == 0 && retry_files {
+        "finish interrupted restore".into()
     } else {
         format!("{ready} ready · built-in edits only")
     };
@@ -74,7 +80,7 @@ fn menu(report: &Report, from: usize, action: &str, read_only: bool) -> Result<M
             "Restore files…",
             &warning,
             format!(":files {from}"),
-            blocked || ready == 0,
+            blocked || (ready == 0 && !retry_files),
         ));
         items.push(item(
             "Restore files + chat…",
@@ -94,7 +100,7 @@ fn menu(report: &Report, from: usize, action: &str, read_only: bool) -> Result<M
             label,
             warning,
             format!("{from} {action} --confirm"),
-            blocked || (action == "files" && ready == 0),
+            blocked || (action == "files" && ready == 0 && !retry_files),
         ));
         for mut row in rows {
             row.locked = true;
@@ -122,7 +128,12 @@ fn file_menu(
         .rows
         .get(i.checked_sub(1).ok_or_else(invalid)?)
         .ok_or_else(invalid)?;
-    let locked = read_only || row.status != Status::Ready;
+    let retry_file = report
+        .pending
+        .as_ref()
+        .is_some_and(|p| p.from == from && p.index == Some(i) && p.target.is_none());
+    let repairing = retry_file && row.status == Status::Restored;
+    let locked = read_only || !(row.status == Status::Ready || repairing);
     let back = item(
         "Back to changes",
         format!("From turn {from}"),
@@ -141,6 +152,8 @@ fn file_menu(
                 "Restore this file…",
                 if read_only {
                     "read-only mode".into()
+                } else if repairing {
+                    "finish interrupted restore".into()
                 } else {
                     row.description()
                 },
@@ -151,7 +164,9 @@ fn file_menu(
         }
         "confirm" => {
             items.push(back);
-            let label = if row.change.edit.before.is_none() {
+            let label = if repairing {
+                "Finish interrupted restore"
+            } else if row.change.edit.before.is_none() {
                 "Delete created file"
             } else {
                 "Restore original contents"
@@ -272,5 +287,34 @@ mod tests {
         report.rows[0].status = Status::Conflict;
         assert!(menu(&report, 2, "confirm 1", false).unwrap().items[1].locked);
         assert!(menu(&report, 2, "confirm 0", false).is_err());
+
+        report.missing = 0;
+        report.rows[0].status = Status::Restored;
+        // Without a matching pending checkpoint, already-restored entries stay locked.
+        assert!(menu(&report, 2, "list", false).unwrap().items[1].locked);
+        assert!(menu(&report, 2, "file 1", false).unwrap().items[1].locked);
+        // Matching batch file-only checkpoint unlocks retry even when ready == 0.
+        report.pending = Some(medal_core::snapshots::RestoreProgress {
+            head: medal_protocol::EntryId::new(),
+            from: 2,
+            index: None,
+            target: None,
+            plan: [0; 32],
+            next: 0,
+            total: 1,
+        });
+        assert!(!menu(&report, 2, "list", false).unwrap().items[1].locked);
+        assert!(!menu(&report, 2, "files", false).unwrap().items[1].locked);
+        assert!(menu(&report, 2, "file 1", false).unwrap().items[1].locked);
+        assert!(menu(&report, 2, "files", true).unwrap().items[1].locked);
+        // Matching single-file checkpoint unlocks file repair menu and keeps conflict locked.
+        report.pending.as_mut().unwrap().index = Some(1);
+        assert!(menu(&report, 2, "list", false).unwrap().items[1].locked);
+        assert!(!menu(&report, 2, "file 1", false).unwrap().items[1].locked);
+        let repair = menu(&report, 2, "confirm 1", false).unwrap();
+        assert!(!repair.items[1].locked);
+        assert_eq!(repair.items[1].label, "Finish interrupted restore");
+        report.rows[0].status = Status::Conflict;
+        assert!(menu(&report, 2, "file 1", false).unwrap().items[1].locked);
     }
 }

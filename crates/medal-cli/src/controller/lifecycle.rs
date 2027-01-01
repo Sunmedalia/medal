@@ -89,9 +89,8 @@ impl SessionController {
         };
         if let Some(switch) = &prepared {
             let resumed = switch.settings();
-            let head = switch.state().head();
             if let Some(note) =
-                medal_bootstrap::workspace::recovery_notice(&self.cfg.session_dir, session_id, head)
+                medal_bootstrap::workspace::recovery_notice(&self.cfg.session_dir, switch.state())
                     .await
             {
                 warnings.push(note);

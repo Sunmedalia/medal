@@ -150,7 +150,13 @@ pub async fn inspect(
         .update_workspace(
             target,
             move |history, mode| {
-                if read_only
+                if matches!(context.op, Operation::Forget) {
+                    if read_only {
+                        return Err(AppError::Config(
+                            "cannot clear restore checkpoint in read-only mode".into(),
+                        ));
+                    }
+                } else if read_only
                     || context.policy.mode() == PolicyMode::Plan
                     || mode == PolicyMode::Plan
                 {
@@ -202,12 +208,15 @@ impl<G: WorkspaceFiles> Inspection<G> {
         } else {
             None
         };
-        let pending = store.pending_restore(sid).map_err(|e| {
+        let raw_pending = store.pending_restore(sid).map_err(|e| {
             AppError::Config(format!(
                 "{e}; inspect the session or forget the recovery record"
             ))
         })?;
-        let pending = pending.filter(|progress| !progress.committed_at(history.head));
+        let committed = raw_pending
+            .as_ref()
+            .is_some_and(|progress| progress.committed_in(|id| history.contains(id)));
+        let pending = raw_pending.filter(|_| !committed);
         let set = collect_history(store.as_ref(), sid, guard.canonical_root(), history, from)?;
         let index = match op {
             Operation::Diff(i) | Operation::Restore(Some(i)) => Some(i),
@@ -225,6 +234,9 @@ impl<G: WorkspaceFiles> Inspection<G> {
         let write = matches!(op, Operation::Restore(_) | Operation::Rewind { .. });
         let mut progress = None;
         if write {
+            if committed {
+                store.save_restore(sid, None)?;
+            }
             if set.missing > 0 && index.is_none() {
                 return Err(AppError::Config(
                     "missing snapshots · restore individual files instead".into(),

@@ -158,8 +158,18 @@ impl SessionActor {
             && let Some(finish) = reservation
             && let Ok(commit) = finish.await
         {
-            let _ = commit.reply.send(self.handle_fork(commit.target).await);
-            let _ = commit.released.await;
+            let super::handle::WorkspaceCommit {
+                target,
+                reply,
+                after_fork,
+            } = commit;
+            let res = self.handle_fork(target).await;
+            if res.is_ok()
+                && let Err(err) = tokio::task::spawn_blocking(after_fork).await
+            {
+                tracing::warn!(%err, "workspace rewind committed but cleanup failed");
+            }
+            let _ = reply.send(res);
         }
     }
 

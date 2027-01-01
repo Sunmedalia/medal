@@ -32,6 +32,7 @@ pub struct FileEdit {
 #[derive(Debug, Default)]
 pub struct ToolHistory {
     pub head: Option<medal_protocol::EntryId>,
+    pub entries: Vec<medal_protocol::EntryId>,
     pub turns: Vec<(medal_protocol::EntryId, Option<medal_protocol::EntryId>)>,
     pub calls: Vec<SuccessfulCall>,
 }
@@ -51,6 +52,7 @@ impl ToolHistory {
         let mut history = Self::default();
         for entry in branch {
             history.head = Some(entry.id);
+            history.entries.push(entry.id);
             match &entry.payload {
                 EntryPayload::UserMessage { .. } => history.turns.push((entry.id, entry.parent_id)),
                 EntryPayload::AssistantMessage {
@@ -87,6 +89,10 @@ impl ToolHistory {
         }
         history
     }
+
+    pub fn contains(&self, id: medal_protocol::EntryId) -> bool {
+        self.entries.contains(&id)
+    }
 }
 
 /// Durable cursor for a confirmed restore. Paths and bytes always come from verified
@@ -105,8 +111,18 @@ pub struct RestoreProgress {
 
 impl RestoreProgress {
     /// A crash after publishing the fork may have left its checkpoint behind.
+    /// Once `target` is on the active branch and the pre-rewind `head` is not,
+    /// the branch switch has already taken effect even after subsequent turns.
+    pub fn committed_in(&self, on_active_branch: impl Fn(medal_protocol::EntryId) -> bool) -> bool {
+        self.next == self.total
+            && self
+                .target
+                .is_some_and(|target| on_active_branch(target) && !on_active_branch(self.head))
+    }
+
+    /// Convenience check when only the current branch head is known.
     pub fn committed_at(&self, head: Option<medal_protocol::EntryId>) -> bool {
-        self.target.is_some() && self.target == head && self.next == self.total
+        self.committed_in(|id| Some(id) == head)
     }
 }
 
