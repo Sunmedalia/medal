@@ -1,5 +1,5 @@
 //! Offline projection benchmark. Keep the live tail constant as covered history grows.
-//! Run with cargo run --release --locked -p medal-core --example project_tail.
+//! Run with `cargo run --release --locked -p medal-core --example project_tail`.
 use medal_core::{
     ContextBudget, ContextProjector, HeuristicTokenEstimator, ProjectionConfig, SessionState,
     ToolRegistry,
