@@ -1,23 +1,26 @@
+//! 会话权限、沙箱策略与设置项持久化 CLI 适配入口；共享逻辑委托给 `medal-bootstrap::settings`。
 use super::{
-    CliError, FileConfig, PolicyRule, SandboxPolicyUpdate, SandboxPreferences, SessionController,
-    StartupIssue, ThinkingConfig, parse_bool_setting, parse_policy_mode, parse_thinking_spec,
-    persist_tui_setting_show_live_thinking, resolve_live_target, select_rule, unique_rule_id,
+    CliError, FileConfig, PolicyRule, SandboxPolicyUpdate, SessionController, ThinkingConfig,
+    parse_bool_setting, parse_policy_mode, parse_thinking_spec,
+    persist_tui_setting_show_live_thinking, resolve_live_target,
 };
 use crate::render::CommandSink;
+use medal_bootstrap::settings::{
+    ConfigStore, add_permission_rule, apply_sandbox_policy_update, remove_permission_rule,
+    set_default_approver,
+};
 
 impl SessionController {
     pub(super) fn writable_global_config(&self) -> Result<FileConfig, CliError> {
-        if let Some(StartupIssue::InvalidGlobalConfig { path, .. }) = self
-            .startup_issues
-            .iter()
-            .find(|i| matches!(i, StartupIssue::InvalidGlobalConfig { .. }))
-        {
-            return Err(CliError::Config(format!(
-                "cannot save settings while {} has syntax errors; run /doctor fix first",
-                path.display()
-            )));
-        }
-        self.config_for_edit()
+        let mut glob = None;
+        let mut proj = None;
+        let store = ConfigStore {
+            global_config_path: &self.global_config_path,
+            global_cfg: &mut glob,
+            project_cfg: &mut proj,
+            startup_issues: &self.startup_issues,
+        };
+        store.load_writable(&self.cfg)
     }
 
     /// 持久化底部状态栏配置到 `[tui.status_bar]` 并同步更新运行期配置。
@@ -71,233 +74,70 @@ impl SessionController {
     }
 
     /// 添加一条用户权限规则、使用 `toml_edit` 持久化到 `config.toml` 并立即热更新运行时策略引擎。
-    pub async fn add_permission_rule(&mut self, mut rule: PolicyRule) -> Result<String, CliError> {
-        if self.cfg.ephemeral {
-            rule.id = unique_rule_id(&rule.id, &self.cfg.policy_rules);
-            let rule_id = rule.id.clone();
-            let mut next_cfg = self.cfg.clone();
-            next_cfg.policy_mode = self.policy_mode;
-            next_cfg.policy_rules.push(rule);
-            self.reconfigure_live(next_cfg).await?;
-            return Ok(format!(
-                "added permission rule '{rule_id}' live (--ephemeral: not written to config.toml)"
-            ));
-        }
-
-        let mut target_cfg = self.writable_global_config()?;
-        let mut existing_ids: Vec<PolicyRule> = target_cfg.policy_rules.clone();
-        existing_ids.extend(self.cfg.policy_rules.iter().cloned());
-        rule.id = unique_rule_id(&rule.id, &existing_ids);
-        let rule_id = rule.id.clone();
-        target_cfg.policy_rules.push(rule);
-
-        let mut next_cfg = self.cfg.clone();
-        next_cfg.policy_mode = self.policy_mode;
-        next_cfg.policy_rules = self.merged_policy_rules_with(&target_cfg);
-        self.reconfigure_live(next_cfg).await?;
-        self.save_setting("policy_rules", None, &target_cfg)?;
-        Ok(format!(
-            "added permission rule '{rule_id}' and saved to {}",
-            self.settings_path().display()
+    pub async fn add_permission_rule(&mut self, rule: PolicyRule) -> Result<String, CliError> {
+        let opts = self.wiring_options();
+        let mut store = ConfigStore {
+            global_config_path: &self.global_config_path,
+            global_cfg: &mut self.global_cfg,
+            project_cfg: &mut self.project_cfg,
+            startup_issues: &self.startup_issues,
+        };
+        let msg = Box::pin(add_permission_rule(
+            &mut self.wired,
+            &mut self.cfg,
+            self.policy_mode,
+            rule,
+            &mut store,
+            &opts,
         ))
+        .await?;
+        self.policy_mode = self.cfg.policy_mode;
+        self.refresh_completion_snapshot();
+        Ok(msg)
     }
 
     /// 按 1-based 序号或规则 ID 移除一条用户权限规则、持久化到 `config.toml` 并立即热更新策略引擎。
     pub async fn remove_permission_rule(&mut self, selector: &str) -> Result<String, CliError> {
-        let target_rule = select_rule(&self.cfg.policy_rules, selector)?;
-        if self.cfg.ephemeral {
-            let mut next_cfg = self.cfg.clone();
-            next_cfg.policy_mode = self.policy_mode;
-            if let Some(pos) = next_cfg
-                .policy_rules
-                .iter()
-                .position(|r| r.id == target_rule.id)
-            {
-                next_cfg.policy_rules.remove(pos);
-            }
-            self.reconfigure_live(next_cfg).await?;
-            return Ok(format!(
-                "removed permission rule '{}' live (--ephemeral: config.toml unchanged)",
-                target_rule.id
-            ));
-        }
-
-        let mut target_cfg = self.writable_global_config()?;
-        let Some(pos) = target_cfg
-            .policy_rules
-            .iter()
-            .position(|r| r.id == target_rule.id)
-        else {
-            return Err(CliError::Config(format!(
-                "permission rule '{}' is defined in project .medal.toml, not in {}",
-                target_rule.id,
-                self.settings_path().display()
-            )));
+        let opts = self.wiring_options();
+        let mut store = ConfigStore {
+            global_config_path: &self.global_config_path,
+            global_cfg: &mut self.global_cfg,
+            project_cfg: &mut self.project_cfg,
+            startup_issues: &self.startup_issues,
         };
-        target_cfg.policy_rules.remove(pos);
-
-        let mut next_cfg = self.cfg.clone();
-        next_cfg.policy_mode = self.policy_mode;
-        next_cfg.policy_rules = self.merged_policy_rules_with(&target_cfg);
-        self.reconfigure_live(next_cfg).await?;
-        self.save_setting("policy_rules", None, &target_cfg)?;
-        Ok(format!(
-            "removed permission rule '{}' and updated {}",
-            target_rule.id,
-            self.settings_path().display()
+        let msg = Box::pin(remove_permission_rule(
+            &mut self.wired,
+            &mut self.cfg,
+            self.policy_mode,
+            selector,
+            &mut store,
+            &opts,
         ))
+        .await?;
+        self.policy_mode = self.cfg.policy_mode;
+        self.refresh_completion_snapshot();
+        Ok(msg)
     }
 
     /// 在当前会话内实时更新 OS 沙箱细粒度策略（`/sandbox ...`），不静默削弱全局 `config.toml`。
-    #[allow(clippy::too_many_lines)]
     pub async fn apply_sandbox_policy_update(
         &mut self,
         update: SandboxPolicyUpdate,
     ) -> Result<String, CliError> {
-        let mut next = self.cfg.clone();
-        next.policy_mode = self.policy_mode;
-        let msg = match update {
-            SandboxPolicyUpdate::SetGitWrite(enabled) => {
-                if self.cfg.read_only && enabled {
-                    return Err(CliError::Config(
-                        "cannot enable .git writes under --sandbox read-only".to_owned(),
-                    ));
-                }
-                next.sandbox_prefs.allow_git_write = enabled;
-                if enabled {
-                    "enabled .git writes for this session (hooks/config remain locked; configure [sandbox_policy].allow_git_write to persist)".to_owned()
-                } else {
-                    "locked .git read-only for this session".to_owned()
-                }
-            }
-            SandboxPolicyUpdate::AllowWrite(raw_path) => {
-                if self.cfg.read_only {
-                    return Err(CliError::Config(
-                        "cannot add writable paths under --sandbox read-only".to_owned(),
-                    ));
-                }
-                let normalized = medal_sandbox::normalize_extra_writable_path(
-                    &raw_path,
-                    &self.cfg.workspace_root,
-                )
-                .ok_or_else(|| {
-                    CliError::Config(format!(
-                        "refusing unsafe writable path '{}' (must not be '/', $HOME, or an ancestor of $HOME)",
-                        raw_path.display()
-                    ))
-                })?;
-                if crate::reviewer::exposes_active_reviewer(&self.cfg, &normalized) {
-                    return Err(CliError::Config(format!(
-                        "refusing to allow sandbox writes to '{}' while active approver '{}' resides under it (switch to /approver human first)",
-                        normalized.display(),
-                        self.cfg.approval.provider
-                    )));
-                }
-                if !self.cfg.ephemeral {
-                    let sess_canon = self
-                        .cfg
-                        .session_dir
-                        .canonicalize()
-                        .unwrap_or_else(|_| self.cfg.session_dir.clone());
-                    let norm_canon = normalized
-                        .canonicalize()
-                        .unwrap_or_else(|_| normalized.clone());
-                    if sess_canon.starts_with(&norm_canon)
-                        || self.cfg.session_dir.starts_with(&normalized)
-                    {
-                        return Err(CliError::Config(format!(
-                            "refusing to allow sandbox writes to '{}' because it contains session storage '{}'",
-                            normalized.display(),
-                            self.cfg.session_dir.display()
-                        )));
-                    }
-                }
-                if !next
-                    .sandbox_prefs
-                    .extra_writable_paths
-                    .contains(&normalized)
-                {
-                    next.sandbox_prefs
-                        .extra_writable_paths
-                        .push(normalized.clone());
-                }
-                format!(
-                    "allowed sandbox writes to '{}' for this session (add to [sandbox_policy].extra_writable_paths to persist)",
-                    normalized.display()
-                )
-            }
-            SandboxPolicyUpdate::AllowRead(raw_path) => {
-                let expanded =
-                    medal_sandbox::expand_allow_read_paths(&raw_path, &self.cfg.workspace_root);
-                let Some(primary) = expanded.into_iter().next() else {
-                    return Err(CliError::Config(format!(
-                        "refusing unsafe allow-read path '{}' (must not be '/', $HOME, or an ancestor of $HOME)",
-                        raw_path.display()
-                    )));
-                };
-                if !next.sandbox_prefs.allow_read_paths.contains(&primary) {
-                    next.sandbox_prefs.allow_read_paths.push(primary.clone());
-                }
-                format!(
-                    "exempted '{}' from sandbox secret read-deny for this session (add to [sandbox_policy].allow_read_paths to persist)",
-                    primary.display()
-                )
-            }
-            SandboxPolicyUpdate::AllowSocket(raw_path) => {
-                if self.cfg.read_only {
-                    return Err(CliError::Config(
-                        "cannot allow host Unix sockets under --sandbox read-only".to_owned(),
-                    ));
-                }
-                let expanded =
-                    medal_sandbox::expand_host_socket_paths(&raw_path, &self.cfg.workspace_root);
-                if expanded.is_empty() {
-                    return Err(CliError::Config(format!(
-                        "refusing unsafe Unix socket path '{}' (must not be '/', $HOME, or an ancestor of $HOME)",
-                        raw_path.display()
-                    )));
-                }
-                let display_path = expanded[0].display().to_string();
-                if !next.sandbox_prefs.allow_unix_sockets.contains(&raw_path) {
-                    next.sandbox_prefs.allow_unix_sockets.push(raw_path);
-                }
-                format!(
-                    "warning: allowed host Unix socket '{display_path}' for this session (host daemons like docker.sock can bypass sandbox boundaries; add to [sandbox_policy].allow_unix_sockets to persist)"
-                )
-            }
-            SandboxPolicyUpdate::Reset => {
-                let trusted_proj = (self.cfg.trust_project_config
-                    || self.cfg.explicit_config_path.is_some())
-                .then_some(self.project_cfg.as_ref())
-                .flatten()
-                .and_then(|p| p.sandbox_policy.as_ref());
-                let glob = self
-                    .global_cfg
-                    .as_ref()
-                    .and_then(|g| g.sandbox_policy.as_ref());
-                next.sandbox_prefs =
-                    SandboxPreferences::merge(self.cfg.read_only, trusted_proj, glob);
-                "reset session sandbox policy overrides back to config defaults".to_owned()
-            }
-        };
-
-        self.reconfigure_live(next).await?;
+        let opts = self.wiring_options();
+        let msg = Box::pin(apply_sandbox_policy_update(
+            &mut self.wired,
+            &mut self.cfg,
+            self.policy_mode,
+            update,
+            self.global_cfg.as_ref(),
+            self.project_cfg.as_ref(),
+            &opts,
+        ))
+        .await?;
+        self.policy_mode = self.cfg.policy_mode;
+        self.refresh_completion_snapshot();
         Ok(msg)
-    }
-
-    fn merged_policy_rules_with(&self, edited: &FileConfig) -> Vec<PolicyRule> {
-        let (glob, proj) = if self.cfg.explicit_config_path.is_some() {
-            (self.global_cfg.as_ref(), Some(edited))
-        } else {
-            (Some(edited), self.project_cfg.as_ref())
-        };
-        let mut rules = glob.map(|g| g.policy_rules.clone()).unwrap_or_default();
-        if (self.cfg.trust_project_config || self.cfg.explicit_config_path.is_some())
-            && let Some(proj) = proj
-        {
-            rules.extend(proj.policy_rules.iter().cloned());
-        }
-        rules
     }
 
     /// 修改单条设置项并持久化到 `--config` 指定文件或全局配置，同时实时同步到运行时。
@@ -497,15 +337,7 @@ impl SessionController {
                 }
             }
             "base_url" => {
-                let new_url = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-                if let Some(ref u) = new_url
-                    && !u.starts_with("http://")
-                    && !u.starts_with("https://")
-                {
-                    return Err(CliError::Parse(
-                        "base_url must start with http:// or https://".to_owned(),
-                    ));
-                }
+                let new_url = medal_app::auth::validate_http_url(Some(trimmed))?;
                 glob.base_url.clone_from(&new_url);
                 let (next_glob, next_proj) = if self.cfg.explicit_config_path.is_some() {
                     (self.global_cfg.as_ref(), Some(&*glob))
@@ -538,40 +370,26 @@ impl SessionController {
         };
         Ok(msg)
     }
-}
 
-impl SessionController {
     pub(crate) async fn set_default_approver(
         &mut self,
         name: &str,
         profile: Option<crate::reviewer::Reviewer>,
     ) -> Result<(), CliError> {
-        let mut next = self.cfg.clone();
-        name.clone_into(&mut next.approval.provider);
-        if let Some(choice) = &profile {
-            next.approval.providers.insert(name.into(), choice.clone());
-        }
-        let router = crate::reviewer::build(&next, Some(&self.catalog), name)?;
-        if !next.ephemeral {
-            self.writable_global_config()?;
-        }
-        self.wired.handle.set_reviewer(router).await?;
-        self.cfg.approval = next.approval;
-        self.cfg.explicit_cli_approver = None;
-        if next.ephemeral {
-            return Ok(());
-        }
-        let saved = crate::config::save_approver(self.settings_path(), name, profile.as_ref())
-            .map_err(|e| {
-                CliError::Config(format!(
-                    "Approver {name} active for this session, but saving failed: {e}"
-                ))
-            })?;
-        if self.cfg.explicit_config_path.is_some() {
-            self.project_cfg = Some(saved);
-        } else {
-            self.global_cfg = Some(saved);
-        }
-        Ok(())
+        let mut store = ConfigStore {
+            global_config_path: &self.global_config_path,
+            global_cfg: &mut self.global_cfg,
+            project_cfg: &mut self.project_cfg,
+            startup_issues: &self.startup_issues,
+        };
+        set_default_approver(
+            &mut self.wired,
+            &mut self.cfg,
+            &self.catalog,
+            &mut store,
+            name,
+            profile,
+        )
+        .await
     }
 }

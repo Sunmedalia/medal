@@ -16,6 +16,34 @@ use crate::error::AppError;
 const AUTH_STORE_VERSION: u32 = 1;
 const DEFAULT_KEYCHAIN_SERVICE: &str = "medal-cli";
 
+/// 保存或更新提供商凭据与端点参数的请求（供 CLI 与原生客户端共用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderAuthUpdate {
+    pub provider_id: String,
+    pub api_key: Option<String>,
+    pub base_url: Option<String>,
+    pub protocol: Option<WireProtocol>,
+    pub default_model: Option<String>,
+    pub is_custom: bool,
+}
+
+/// 校验并清理可选的 HTTP(S) `base_url`：去除首尾空白，非空时必须以 `http://` 或 `https://` 开头。
+pub fn validate_http_url(raw: Option<&str>) -> Result<Option<String>, AppError> {
+    let cleaned = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if let Some(ref url) = cleaned
+        && !url.starts_with("http://")
+        && !url.starts_with("https://")
+    {
+        return Err(AppError::Parse(
+            "base_url must start with http:// or https://".to_owned(),
+        ));
+    }
+    Ok(cleaned)
+}
+
 /// 存储在 `~/.medal/auth.json` 中的提供商凭据结构。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -779,5 +807,21 @@ mod tests {
                 .credential_for_update("localgw", None, None, None, true)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn validate_http_url_trims_and_rejects_non_http_schemes() {
+        assert_eq!(validate_http_url(None).unwrap(), None);
+        assert_eq!(validate_http_url(Some("   ")).unwrap(), None);
+        assert_eq!(
+            validate_http_url(Some("  https://api.example.com/v1  ")).unwrap(),
+            Some("https://api.example.com/v1".to_owned())
+        );
+        assert_eq!(
+            validate_http_url(Some("http://127.0.0.1:8080/v1")).unwrap(),
+            Some("http://127.0.0.1:8080/v1".to_owned())
+        );
+        assert!(validate_http_url(Some("ftp://example.com")).is_err());
+        assert!(validate_http_url(Some("api.example.com")).is_err());
     }
 }

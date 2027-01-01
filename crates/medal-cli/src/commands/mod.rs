@@ -121,20 +121,7 @@ pub struct CommandMeta {
     pub completer: ArgCompleterKind,
 }
 
-/// `/sandbox` 命令发起的会话级 OS 沙箱策略热更新请求。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SandboxPolicyUpdate {
-    /// 开关当前会话的 `.git` 写权限（仍硬保护 `.git/hooks` 与 `.git/config`）。
-    SetGitWrite(bool),
-    /// 为当前会话追加一条额外可写宿主机目录。
-    AllowWrite(std::path::PathBuf),
-    /// 为当前会话从敏感凭据拒读清单中豁免一条只读路径。
-    AllowRead(std::path::PathBuf),
-    /// 为当前会话显式放行一条宿主机 Unix Domain Socket（如 `/var/run/docker.sock`）。
-    AllowSocket(std::path::PathBuf),
-    /// 将当前会话的沙箱策略覆盖重置回磁盘配置基线。
-    Reset,
-}
+pub use medal_app::sandbox::SandboxPolicyUpdate;
 
 /// `/yolo` 命令解析出的动作意图。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

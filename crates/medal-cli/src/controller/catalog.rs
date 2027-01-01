@@ -9,10 +9,6 @@ impl SessionController {
         self.discovery_versions.current(provider_id)
     }
 
-    pub(super) fn bump_discovery_generation(&mut self, provider_id: &str) {
-        self.discovery_versions.invalidate(provider_id);
-    }
-
     pub(super) fn prune_stale_discoveries(&mut self) {
         let active = (self.cfg.api_key.is_some()
             || matches!(self.cfg.api_key_source, ApiKeySource::KeylessLocalGateway))

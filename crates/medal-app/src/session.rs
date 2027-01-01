@@ -1,11 +1,15 @@
 //! A single in-process client owns the event receiver. Commands use independent acknowledgements.
 use crate::{
+    auth::ProviderAuthUpdate,
     error::AppError,
     reload::{ContextRefreshReport, ReloadReport},
+    sandbox::SandboxPolicyUpdate,
     workspace::{Operation, Report},
 };
 use async_trait::async_trait;
-use medal_core::{LiveSetting, RewindPoint, SessionHandle, SessionSnapshot, SessionStatus};
+use medal_core::{
+    LiveSetting, PolicyRule, RewindPoint, SessionHandle, SessionSnapshot, SessionStatus,
+};
 use medal_protocol::{
     AgentEvent, ApprovalDecision, EntryId, PolicyMode, SessionId, ThinkingConfig, ToolCallId,
     UserQuestionResponse,
@@ -47,6 +51,32 @@ pub trait SessionHost: Sized + Send + Sync {
     /// Refresh memory files and skills into the live runtime without reloading config files.
     async fn refresh_context(&mut self) -> Result<ContextRefreshReport, Self::Error> {
         Err(AppError::Config("context refresh is not supported by this host".into()).into())
+    }
+    /// Add a user permission rule, committing to Core before persisting to disk.
+    async fn add_permission_rule(&mut self, _rule: PolicyRule) -> Result<String, Self::Error> {
+        Err(AppError::Config("permission rules are not supported by this host".into()).into())
+    }
+    /// Remove a user permission rule by 1-based index or rule ID.
+    async fn remove_permission_rule(&mut self, _selector: &str) -> Result<String, Self::Error> {
+        Err(AppError::Config("permission rules are not supported by this host".into()).into())
+    }
+    /// Adjust session-scoped OS sandbox boundaries live without modifying disk config.
+    async fn update_sandbox_policy(
+        &mut self,
+        _update: SandboxPolicyUpdate,
+    ) -> Result<String, Self::Error> {
+        Err(AppError::Config("sandbox policy updates are not supported by this host".into()).into())
+    }
+    /// Save provider credentials to `auth.json` and hot-reload the live runtime.
+    async fn save_provider_auth(
+        &mut self,
+        _update: ProviderAuthUpdate,
+    ) -> Result<String, Self::Error> {
+        Err(AppError::Config("provider auth updates are not supported by this host".into()).into())
+    }
+    /// Remove saved provider credentials from `auth.json` and evict revoked live credentials.
+    async fn remove_provider_auth(&mut self, _provider_id: &str) -> Result<bool, Self::Error> {
+        Err(AppError::Config("provider auth updates are not supported by this host".into()).into())
     }
     async fn after_rewind(&mut self) -> Result<(), Self::Error>;
     async fn close(&self);
@@ -181,6 +211,27 @@ impl<H: SessionHost> AppSession<H> {
     }
     pub async fn refresh_context(&mut self) -> Result<ContextRefreshReport, H::Error> {
         self.host.refresh_context().await
+    }
+    pub async fn add_permission_rule(&mut self, rule: PolicyRule) -> Result<String, H::Error> {
+        self.host.add_permission_rule(rule).await
+    }
+    pub async fn remove_permission_rule(&mut self, selector: &str) -> Result<String, H::Error> {
+        self.host.remove_permission_rule(selector).await
+    }
+    pub async fn update_sandbox_policy(
+        &mut self,
+        update: SandboxPolicyUpdate,
+    ) -> Result<String, H::Error> {
+        self.host.update_sandbox_policy(update).await
+    }
+    pub async fn save_provider_auth(
+        &mut self,
+        update: ProviderAuthUpdate,
+    ) -> Result<String, H::Error> {
+        self.host.save_provider_auth(update).await
+    }
+    pub async fn remove_provider_auth(&mut self, provider_id: &str) -> Result<bool, H::Error> {
+        self.host.remove_provider_auth(provider_id).await
     }
     pub async fn changes(&self, from: usize) -> Result<Report, H::Error> {
         self.host.inspect(from, Operation::List).await

@@ -1,6 +1,10 @@
 //! In-process client with the same production adapters as the terminal.
 pub use crate::wiring::commit_runtime;
 use crate::{
+    accounts::{
+        AuthContext, AuthProviderPolicy, ProviderAuthUpdate, remove_provider_auth,
+        save_provider_auth,
+    },
     auth::{AuthStore, default_auth_path, normalize_provider_id},
     config::{FileConfig, ResolvedConfig, resolve_live_target, resolve_model_override_with_auth},
     error::CliError,
@@ -8,14 +12,18 @@ use crate::{
         ContextRefreshReport, ReloadProviderPolicy, ReloadReport, ReloadRequest, StartupIssue,
         apply_context_refresh, default_reload_catalog, prepare_context_refresh, reload_from_disk,
     },
+    settings::{
+        ConfigStore, add_permission_rule, apply_sandbox_policy_update, remove_permission_rule,
+    },
     wiring::{ProviderUpdate, RuntimeChange, SessionWiringOptions, WiredSession},
 };
 use medal_app::{
     AppSession, ChangeKind, SessionHost,
+    sandbox::SandboxPolicyUpdate,
     settings::{PolicyChange, PolicyConstraints},
     workspace::{Operation, Report},
 };
-use medal_core::{ModelProvider, SessionHandle};
+use medal_core::{ModelProvider, PolicyRule, SessionHandle};
 use medal_protocol::{AgentEvent, SessionId};
 use medal_provider::{ModelCatalog, WireProtocol, gateway::discover_gateway_model};
 use std::sync::Arc;
@@ -152,6 +160,7 @@ pub struct NativeHost {
     sandbox_before_yolo: Option<bool>,
     yolo_confirmed: bool,
     custom_provider: bool,
+    provider_ready: bool,
     baseline_thinking: medal_core::ThinkingConfig,
     pub warnings: Vec<String>,
     pub issues: Vec<StartupIssue>,
@@ -159,6 +168,10 @@ pub struct NativeHost {
 impl NativeHost {
     pub const fn config(&self) -> &ResolvedConfig {
         &self.launch.config
+    }
+
+    pub const fn provider_ready(&self) -> bool {
+        self.provider_ready
     }
 
     async fn open(
@@ -188,6 +201,7 @@ impl NativeHost {
             sandbox_before_yolo: ready.sandbox_before_yolo,
             yolo_confirmed,
             custom_provider,
+            provider_ready: ready.provider_ready,
             baseline_thinking,
             warnings: ready.warnings,
             issues: Vec::new(),
@@ -308,6 +322,7 @@ impl SessionHost for NativeHost {
             .await?
             .events;
         self.custom_provider = false;
+        self.provider_ready = true;
         Ok(events)
     }
     async fn reload_config(
@@ -347,8 +362,9 @@ impl SessionHost for NativeHost {
             |next, _| default_reload_catalog(next),
         ))
         .await?;
-        if reloaded.provider_ready.is_some() {
+        if let Some(ready) = reloaded.provider_ready {
             self.custom_provider = false;
+            self.provider_ready = ready;
         }
         self.launch.options.global_cfg = reloaded.global_cfg;
         self.launch.options.project_cfg = reloaded.project_cfg;
@@ -373,6 +389,145 @@ impl SessionHost for NativeHost {
             &self.launch.options,
         ))
         .await
+    }
+    async fn add_permission_rule(&mut self, rule: PolicyRule) -> Result<String, CliError> {
+        let mode = self.handle().policy_mode().await?;
+        let global_config_path = self.launch.config.medal_home.join("config.toml");
+        let opts = self.launch.options.clone();
+        let mut store = ConfigStore {
+            global_config_path: &global_config_path,
+            global_cfg: &mut self.launch.options.global_cfg,
+            project_cfg: &mut self.launch.options.project_cfg,
+            startup_issues: &self.issues,
+        };
+        Box::pin(add_permission_rule(
+            &mut self.wired,
+            &mut self.launch.config,
+            mode,
+            rule,
+            &mut store,
+            &opts,
+        ))
+        .await
+    }
+    async fn remove_permission_rule(&mut self, selector: &str) -> Result<String, CliError> {
+        let mode = self.handle().policy_mode().await?;
+        let global_config_path = self.launch.config.medal_home.join("config.toml");
+        let opts = self.launch.options.clone();
+        let mut store = ConfigStore {
+            global_config_path: &global_config_path,
+            global_cfg: &mut self.launch.options.global_cfg,
+            project_cfg: &mut self.launch.options.project_cfg,
+            startup_issues: &self.issues,
+        };
+        Box::pin(remove_permission_rule(
+            &mut self.wired,
+            &mut self.launch.config,
+            mode,
+            selector,
+            &mut store,
+            &opts,
+        ))
+        .await
+    }
+    async fn update_sandbox_policy(
+        &mut self,
+        update: SandboxPolicyUpdate,
+    ) -> Result<String, CliError> {
+        let mode = self.handle().policy_mode().await?;
+        Box::pin(apply_sandbox_policy_update(
+            &mut self.wired,
+            &mut self.launch.config,
+            mode,
+            update,
+            self.launch.options.global_cfg.as_ref(),
+            self.launch.options.project_cfg.as_ref(),
+            &self.launch.options,
+        ))
+        .await
+    }
+    async fn save_provider_auth(&mut self, update: ProviderAuthUpdate) -> Result<String, CliError> {
+        let mode = self.handle().policy_mode().await?;
+        let global_config_path = self.launch.config.medal_home.join("config.toml");
+        let auth_path = default_auth_path(&self.launch.config.medal_home);
+        let auth_store = self
+            .launch
+            .options
+            .auth_store
+            .get_or_insert_with(AuthStore::default);
+        let catalog = self
+            .launch
+            .options
+            .catalog
+            .get_or_insert_with(ModelCatalog::builtin);
+        let mut ctx = AuthContext {
+            wired: &mut self.wired,
+            cfg: &mut self.launch.config,
+            policy_mode: mode,
+            provider_ready: self.provider_ready,
+            auth_path: &auth_path,
+            auth_store,
+            catalog,
+            store: ConfigStore {
+                global_config_path: &global_config_path,
+                global_cfg: &mut self.launch.options.global_cfg,
+                project_cfg: &mut self.launch.options.project_cfg,
+                startup_issues: &self.issues,
+            },
+            provider_policy: AuthProviderPolicy::Native {
+                custom_provider: self.custom_provider,
+            },
+        };
+        let change = Box::pin(save_provider_auth(&mut ctx, update, |_, _, _| {})).await?;
+        self.issues
+            .retain(|i| !matches!(i, StartupIssue::InvalidAuthFile { .. }));
+        if let Some(ready) = change.provider_ready {
+            self.custom_provider = false;
+            self.provider_ready = ready;
+        }
+        Ok(change.message)
+    }
+    async fn remove_provider_auth(&mut self, provider_id: &str) -> Result<bool, CliError> {
+        let mode = self.handle().policy_mode().await?;
+        let global_config_path = self.launch.config.medal_home.join("config.toml");
+        let auth_path = default_auth_path(&self.launch.config.medal_home);
+        let auth_store = self
+            .launch
+            .options
+            .auth_store
+            .get_or_insert_with(AuthStore::default);
+        let catalog = self
+            .launch
+            .options
+            .catalog
+            .get_or_insert_with(ModelCatalog::builtin);
+        let mut ctx = AuthContext {
+            wired: &mut self.wired,
+            cfg: &mut self.launch.config,
+            policy_mode: mode,
+            provider_ready: self.provider_ready,
+            auth_path: &auth_path,
+            auth_store,
+            catalog,
+            store: ConfigStore {
+                global_config_path: &global_config_path,
+                global_cfg: &mut self.launch.options.global_cfg,
+                project_cfg: &mut self.launch.options.project_cfg,
+                startup_issues: &self.issues,
+            },
+            provider_policy: AuthProviderPolicy::Native {
+                custom_provider: self.custom_provider,
+            },
+        };
+        let Some(change) = Box::pin(remove_provider_auth(&mut ctx, provider_id, |_, _| {})).await?
+        else {
+            return Ok(false);
+        };
+        if let Some(ready) = change.provider_ready {
+            self.custom_provider = false;
+            self.provider_ready = ready;
+        }
+        Ok(true)
     }
     async fn after_rewind(&mut self) -> Result<(), CliError> {
         let result = crate::branch::sync(

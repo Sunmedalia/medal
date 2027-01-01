@@ -1,5 +1,21 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+
+/// 会话级 OS 沙箱策略热更新意图（供 CLI `/sandbox` 与原生客户端共用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SandboxPolicyUpdate {
+    /// 开关当前会话的 `.git` 写权限（仍硬保护 `.git/hooks` 与 `.git/config`）。
+    SetGitWrite(bool),
+    /// 为当前会话追加一条额外可写宿主机目录。
+    AllowWrite(PathBuf),
+    /// 为当前会话从敏感凭据拒读清单中豁免一条只读路径。
+    AllowRead(PathBuf),
+    /// 为当前会话显式放行一条宿主机 Unix Domain Socket（如 `/var/run/docker.sock`）。
+    AllowSocket(PathBuf),
+    /// 将当前会话的沙箱策略覆盖重置回磁盘配置基线。
+    Reset,
+}
+
 /// TOML `[sandbox_policy]` 配置节（控制 Git 写入、Loopback、开发缓存与环境变量脱敏）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]

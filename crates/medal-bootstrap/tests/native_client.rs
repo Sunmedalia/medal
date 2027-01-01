@@ -1282,3 +1282,230 @@ async fn refresh_context_updates_memory_and_skills_live_and_rejects_while_busy()
     client.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn permission_rules_commit_live_before_persisting_and_reject_while_busy() -> TestResult {
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let ws = tempdir()?;
+    let home = tempdir()?;
+    let dir = tempdir()?;
+    let opts = LaunchOptions {
+        no_sandbox: true,
+        mode: Some(PolicyMode::Standard),
+        model: Some("claude-sonnet-5-6".into()),
+        session_dir: Some(dir.path().into()),
+        no_skills: true,
+        no_memory: true,
+        ..LaunchOptions::new(ws.path())
+    };
+    let mut cfg = resolve_config(&opts, None, None, &ModelCatalog::builtin(), false, |_| None)?;
+    cfg.medal_home = home.path().to_path_buf();
+    cfg.cache_path = home.path().join("cache/models.dev.json");
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        single_tool_step(
+            "perm-busy",
+            "write_file",
+            &json!({"path":"perm.txt","content":"ok"}),
+        )?,
+        text_step("done"),
+    ]));
+    let mut cfg_launch = Launch::new(cfg);
+    cfg_launch.provider = Some(provider);
+    cfg_launch.options.interactive = true;
+
+    let mut client = Client::new_session(cfg_launch).await?;
+    let rule = medal_core::PolicyRule {
+        id: "allow-read".into(),
+        tool_pattern: Some("read_file".into()),
+        capability: None,
+        action: medal_core::PolicyAction::Allow,
+        hard_deny: false,
+        reason: Some("allow workspace reads".into()),
+    };
+    client.add_permission_rule(rule.clone()).await?;
+    assert_eq!(client.host().config().policy_rules.len(), 1);
+    let saved = medal_bootstrap::config::load_toml_file(&home.path().join("config.toml"))?
+        .ok_or("config.toml missing")?;
+    assert_eq!(saved.policy_rules.len(), 1);
+
+    // Rejecting a rule edit while busy must not persist to config.toml.
+    timeout(Duration::from_secs(10), async {
+        client.prompt("write").await?;
+        let mut approved = false;
+        while let Some(event) = client.events().recv().await {
+            match event {
+                AgentEvent::ApprovalRequested { call_id, .. } => {
+                    assert!(
+                        Box::pin(client.add_permission_rule(rule.clone()))
+                            .await
+                            .is_err()
+                    );
+                    client
+                        .approve(call_id, ApprovalDecision::ApproveOnce)
+                        .await?;
+                    approved = true;
+                }
+                AgentEvent::TurnCompleted { stop_reason, .. } => {
+                    assert!(approved);
+                    assert_eq!(stop_reason, StopReason::EndTurn);
+                    return TestResult::Ok(());
+                }
+                AgentEvent::Error { message, .. } => return Err(message.into()),
+                _ => {}
+            }
+        }
+        Err("event stream ended before turn completion".into())
+    })
+    .await??;
+    let still_one = medal_bootstrap::config::load_toml_file(&home.path().join("config.toml"))?
+        .ok_or("config.toml missing")?;
+    assert_eq!(still_one.policy_rules.len(), 1);
+
+    client.remove_permission_rule("1").await?;
+    assert_eq!(client.host().config().policy_rules.len(), 0);
+    let cleared = medal_bootstrap::config::load_toml_file(&home.path().join("config.toml"))?
+        .ok_or("config.toml missing")?;
+    assert_eq!(cleared.policy_rules.len(), 0);
+    client.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sandbox_policy_updates_enforce_storage_confinement_and_reset() -> TestResult {
+    use medal_app::sandbox::SandboxPolicyUpdate;
+
+    let ws = tempdir()?;
+    let home = tempdir()?;
+    let dir = tempdir()?;
+    let extra = tempdir()?;
+    let opts = LaunchOptions {
+        no_sandbox: true,
+        mode: Some(PolicyMode::Standard),
+        model: Some("claude-sonnet-5-6".into()),
+        session_dir: Some(dir.path().into()),
+        no_skills: true,
+        no_memory: true,
+        ..LaunchOptions::new(ws.path())
+    };
+    let mut cfg = resolve_config(&opts, None, None, &ModelCatalog::builtin(), false, |_| None)?;
+    cfg.medal_home = home.path().to_path_buf();
+    cfg.cache_path = home.path().join("cache/models.dev.json");
+    let mut cfg_launch = Launch::new(cfg);
+    cfg_launch.provider = Some(Arc::new(ScriptedProvider::new(vec![])));
+    cfg_launch.options.interactive = true;
+
+    let mut client = Client::new_session(cfg_launch).await?;
+    client
+        .update_sandbox_policy(SandboxPolicyUpdate::SetGitWrite(true))
+        .await?;
+    assert!(client.host().config().sandbox_prefs.allow_git_write);
+
+    // Allowing writes to the session storage directory must be refused.
+    assert!(
+        client
+            .update_sandbox_policy(SandboxPolicyUpdate::AllowWrite(dir.path().to_path_buf()))
+            .await
+            .is_err()
+    );
+    client
+        .update_sandbox_policy(SandboxPolicyUpdate::AllowRead(extra.path().to_path_buf()))
+        .await?;
+    assert_eq!(
+        client.host().config().sandbox_prefs.allow_read_paths.len(),
+        1
+    );
+
+    client
+        .update_sandbox_policy(SandboxPolicyUpdate::Reset)
+        .await?;
+    assert!(!client.host().config().sandbox_prefs.allow_git_write);
+    assert_eq!(
+        client.host().config().sandbox_prefs.allow_read_paths.len(),
+        0
+    );
+    client.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn provider_auth_save_and_remove_persist_and_evict_revoked_key() -> TestResult {
+    use medal_bootstrap::accounts::ProviderAuthUpdate;
+
+    let ws = tempdir()?;
+    let home = tempdir()?;
+    let dir = tempdir()?;
+    let opts = LaunchOptions {
+        no_sandbox: true,
+        mode: Some(PolicyMode::Standard),
+        model: Some("claude-sonnet-5-6".into()),
+        session_dir: Some(dir.path().into()),
+        no_skills: true,
+        no_memory: true,
+        ..LaunchOptions::new(ws.path())
+    };
+    let mut cfg = resolve_config(&opts, None, None, &ModelCatalog::builtin(), false, |_| None)?;
+    cfg.medal_home = home.path().to_path_buf();
+    cfg.cache_path = home.path().join("cache/models.dev.json");
+    let mut cfg_launch = Launch::new(cfg);
+    cfg_launch.provider = Some(Arc::new(ScriptedProvider::new(vec![])));
+    cfg_launch.options.interactive = true;
+
+    let mut client = Client::new_session(cfg_launch).await?;
+
+    // Save OpenAI credentials with a default model -> writes auth.json, switches live model,
+    // and persists provider/model defaults.
+    client
+        .save_provider_auth(ProviderAuthUpdate {
+            provider_id: "openai".into(),
+            api_key: Some("offline-test-key".into()),
+            base_url: Some("https://example.invalid/v1".into()),
+            protocol: None,
+            default_model: Some("gpt-6.3-astra".into()),
+            is_custom: false,
+        })
+        .await?;
+    assert_eq!(client.branch_state().await?.model, "gpt-6.3-astra");
+    assert!(client.host().provider_ready());
+    let auth_path = medal_bootstrap::auth::default_auth_path(home.path());
+    let (loaded_auth, err) = medal_bootstrap::auth::load_auth_store_lenient(&auth_path);
+    assert!(err.is_none());
+    assert!(loaded_auth.get("openai").is_some());
+
+    // Malformed auth.json blocks further edits without overwriting it.
+    std::fs::write(&auth_path, "{broken json")?;
+    assert!(
+        client
+            .save_provider_auth(ProviderAuthUpdate {
+                provider_id: "deepseek".into(),
+                api_key: Some("k".into()),
+                base_url: None,
+                protocol: None,
+                default_model: None,
+                is_custom: false,
+            })
+            .await
+            .is_err()
+    );
+    assert_eq!(std::fs::read_to_string(&auth_path)?, "{broken json");
+
+    // Restore valid auth.json and remove the active provider -> immediately evicts revoked key.
+    medal_bootstrap::auth::save_auth_store(&auth_path, &loaded_auth)?;
+    assert!(client.remove_provider_auth("openai").await?);
+    assert!(!client.host().provider_ready());
+    let (after_auth, err) = medal_bootstrap::auth::load_auth_store_lenient(&auth_path);
+    assert!(err.is_none());
+    assert!(after_auth.get("openai").is_none());
+
+    // Subsequent prompt must fail with missing credentials rather than using the deleted key.
+    let err = turn(&mut client, None).await.unwrap_err();
+    assert!(
+        err.to_string().to_ascii_lowercase().contains("key")
+            || err.to_string().to_ascii_lowercase().contains("login")
+            || err.to_string().to_ascii_lowercase().contains("configured"),
+        "unexpected error after auth removal: {err}"
+    );
+    client.shutdown().await;
+    Ok(())
+}
