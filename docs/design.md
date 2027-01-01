@@ -48,9 +48,11 @@ The CLI and native client consult `medal_app::settings::PolicyConstraints` befor
 changing modes. Transitions into or out of YOLO replace the sandbox, policy and default
 system prompt together. `medal_bootstrap::wiring::RuntimeChange` stages candidate
 skills, adapters and prompts in isolation and publishes them only after Core accepts
-the update via `SessionHandle::apply_runtime_update`. Core checks launch locks,
-reviewer compatibility, idle state and event capacity before appending audit entries
-or replacing live state, and skips queued updates whose caller has cancelled.
+the update via `SessionHandle::apply_runtime_update`. Inside Core, runtime updates and
+live setting changes execute in three explicit phases (`Prepare → Persist → Apply`):
+read-only validation and audit planning run first, event reservation and journal writes
+run before any in-memory mutation, and state installation is infallible. Queued
+synchronous control updates whose caller has cancelled are skipped.
 
 ### Embedding a client
 
