@@ -34,7 +34,26 @@
 | 3 | `medal-tools` | Coding toolpack (`read_file`, `write_file`, `edit_file`, `glob`, `grep`, `shell_exec`, `spawn_subagent`) via `TypedTool` |
 | 3 | `medal-app` | Session recovery and history, model and credential selection, command workflows, runtime reconfiguration and request-specific confirmation of live settings |
 | 3 | `medal-tui` | Terminal input, rendering and transcript views |
-| 4 | `medal-cli` | Composition root: config loading, DI wiring, streaming REPL & one-shot CLI |
+| 4 | `medal-bootstrap` | Launch options, default adapters, reviewer construction and in-process client |
+| 5 | `medal-cli` | Terminal arguments, presentation, streaming REPL and one-shot commands |
+
+### Embedding a client
+
+`medal_bootstrap::client::Client` specializes `medal_app::AppSession<NativeHost>`.
+Resolve `LaunchOptions` with the catalog, trusted configuration and credential sources,
+then pass a `Launch` to `Client::new_session` or `Client::resume`. Supply the same catalog,
+configuration layers and auth store in the wiring options for subsequent switches.
+Each client owns a single event receiver. Drain it during turns, respond to approvals and
+questions, serialize restore operations with new turns, and call `shutdown` before dropping
+the session. Switching to another session increments the generation only after readiness.
+The [native client test](../crates/medal-bootstrap/tests/native_client.rs) exercises this contract.
+
+The actor dispatches messages and task completion. Dedicated modules manage settings,
+titles, branch snapshots and task lifecycle. The turn loop owns ordering and delegates
+continuation decisions to `TurnProgress`. An idle persisted actor can hand its journal state
+and writer lease directly to its replacement after checking the expected HEAD and log length.
+A successful handoff consumes the old actor. If startup subsequently fails, resume from disk.
+The event schema and persisted log format are unchanged.
 
 ## 4. Rust Engineering Standards
 

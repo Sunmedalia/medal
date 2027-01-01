@@ -99,11 +99,11 @@ medal doctor
 
 ## 架构概览
 
-`medal` 采用严格无环的六边形分层架构（`Layer 0 → Layer 4`），适配器之间零横向耦合，由 `scripts/check-workspace-deps.py` 门禁持续守卫：
+`medal` 采用严格无环的六边形分层架构（`Layer 0 → Layer 5`），适配器之间零横向耦合，由 `scripts/check-workspace-deps.py` 门禁持续守卫：
 
 ```mermaid
 flowchart TB
-  CLI["Layer 4 · medal-cli (Composition Root & CLI)"]
+  CLI["Layer 5 · medal-cli (Terminal Client)"]
   APP["Layer 3 · medal-app (Session, Model & Memory Services)"]
   TUI["Layer 3.5 · medal-tui (Inline/Fullscreen Ratatui Engine)"]
   TOOLS["Layer 3 · medal-tools (TypedTool Toolpack)"]
@@ -111,10 +111,15 @@ flowchart TB
   CORE["Layer 1 · medal-core (Functional Core & 6 Port Traits)"]
   PROTO["Layer 0 · medal-protocol (Zero-Runtime IR & Control Protocol)"]
 
+  BOOT["Layer 4 · medal-bootstrap (Default Adapters)"]
+  CLI --> BOOT
+  BOOT --> APP & TOOLS & ADAPT & CORE & PROTO
   CLI --> APP & TUI & TOOLS & ADAPT & CORE & PROTO
   APP & TUI & TOOLS & ADAPT --> CORE & PROTO
   CORE --> PROTO
 ```
+
+嵌入 Rust 客户端时，使用 [medal-bootstrap 的 Client](crates/medal-bootstrap/src/client.rs) 获取默认装配。需要接入自有运行环境时，实现 [medal-app 的 SessionHost](crates/medal-app/src/session.rs)。[独立客户端集成测试](crates/medal-bootstrap/tests/native_client.rs) 演示了不加载终端组件的完整会话。
 
 ---
 

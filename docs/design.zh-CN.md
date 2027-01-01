@@ -11,7 +11,7 @@
 
 `medal` 是一个采用 **Rust Edition 2024** 构建的生产级、可扩展 **AI Agent Harness（智能体运行时内核）**：
 
-- **形态**：`Core Library + CLI`。内核（`medal-core`）保持领域无关、可嵌入任意 Rust 应用；外层通过可插拔工具包（`medal-tools`）与组合根（`medal-cli`）开箱即用地提供 Coding Agent 能力。
+- **形态**：`Core Library + CLI`。内核（`medal-core`）保持领域无关、可嵌入任意 Rust 应用；外层通过可插拔工具包（`medal-tools`）与共享装配层（`medal-bootstrap`）开箱即用地提供 Coding Agent 能力。
 - **核心特质**：高内聚低耦合、严格无环分层、编译期类型安全、确定性可回放测试、天然承载五大高阶能力（权限审批与 OS 沙箱、上下文自动压缩与 Prompt Cache 优化、Hooks 与可观测性、MCP 工具生态、Subagent 子代理委派）。
 
 ---
@@ -41,7 +41,8 @@
 [应用层与控制面](architecture-roadmap.zh-CN.md) 记录了热重载、同步确认与分叉恢复规则。应用层和终端层均直接依赖 Core 与 Protocol，具体适配器由 CLI 注入。
 
 ```text
-Layer 4（组合根）     : medal-cli  ──► 装配所有具体实现，驱动 SessionHandle
+Layer 5（终端客户端） : medal-cli ──► 参数、交互、渲染与命令分发
+Layer 4（默认装配）   : medal-bootstrap ──► 配置解析、审批器、模型、工具、存储与沙箱
                            │
 Layer 3（应用与展示） : medal-app（会话恢复与历史、模型与凭据选择、命令工作流、运行时控制） | medal-tui（终端交互与渲染）
                            │  （消费 Core 控制面与 Protocol，彼此无横向依赖）
@@ -54,7 +55,7 @@ Layer 0（纯协议层）   : medal-protocol（仅 serde/uuid/thiserror，零 to
 ```
 
 - **为什么 `medal-tools` 不直接依赖 `medal-sandbox`？**  
-  因为 `medal-core` 定义了 `ExecutionSandbox` Port Trait，`medal-tools`（如 `shell_exec`、`read_file`）只通过 `ToolContext.sandbox` 面向接口编程，具体的 macOS Seatbelt / Linux Bubblewrap（`bwrap`）/ 测试用 `NoopSandbox` 在最外层 `medal-cli` 装配注入。这样任意工具在单测中都可以零成本替换沙箱。
+  因为 `medal-core` 定义了 `ExecutionSandbox` Port Trait，`medal-tools`（如 `shell_exec`、`read_file`）只通过 `ToolContext.sandbox` 面向接口编程，具体的 macOS Seatbelt / Linux Bubblewrap（`bwrap`）/ 测试用 `NoopSandbox` 在`medal-bootstrap` 装配注入。这样任意工具在单测中都可以零成本替换沙箱。
 - **为什么 `medal-protocol` 独立成最底层 Crate？**  
   它不引入 `tokio`、`reqwest` 等重型运行时依赖，未来无论是写轻量 SDK、WASM 前端，还是跨进程 RPC 网关，都可以直接复用协议数据结构。
 
@@ -184,3 +185,12 @@ cargo doc --workspace --no-deps --open
 - **M4（已完成：CLI/REPL 组合根与端到端闭环）**：
   - `medal-provider::catalog`：纯解析 `models.dev/api.json`、USD 成本估算器（`ModelPricing`）、协议方言推断与显式目录拉取；
   - `medal-cli`：四级优先级配置（CLI > 通过 `--trust-project-config` 启用的 `.medal.toml` > `~/.medal/config.toml` > `models.dev` 本地缓存/内置预设）、`models list/sync`、`sessions list/show`、流式终端渲染（含思考分节、审批提示与单轮费用统计）、Ctrl-C 取消当前 Turn 而不退出 REPL、斜杠命令以及全链路 E2E 集成测试。
+
+## 在 Rust 客户端中使用 Medal
+
+默认入口为 `medal_bootstrap::client::Client`，由 `medal_app::AppSession<NativeHost>` 提供。调用方将工作区和显式选项交给 `LaunchOptions`，通过 `resolve_config_with_auth` 合并受信的配置、模型目录与凭据。构造 `Launch` 时将同一组配置、目录和凭据传入装配选项，供恢复及选模复用。参见[独立客户端测试](../crates/medal-bootstrap/tests/native_client.rs)。
+
+- 一个实例持有一个事件接收端。运行回合时持续消费事件并处理审批和提问，退出时调用 `shutdown`。切换到另一会话成功后代际号递增，界面应丢弃旧代际的异步结果。
+- 文件恢复前向用户展示预览并取得确认。客户端应串行调度恢复和新回合。联合回退先恢复文件再切换分支，整批预检通过后逐文件执行。中途出错时已经完成的写入保留。
+- 终端重载同一持久会话时，先装配依赖，再由空闲 Actor 核对分支头和日志长度，直接移交状态及写锁。交接成功会终止旧 Actor，后续启动失败时需重新恢复磁盘会话。
+- Core 的 Actor 主循环负责消息与任务完成顺序，生命周期、实时设置、分支、标题分别处理。回合主循环保留工具执行、审计落盘和用户纠偏顺序，续写和恢复计数由 `TurnProgress` 管理。
