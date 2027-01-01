@@ -1284,25 +1284,13 @@ async fn refresh_context_updates_memory_and_skills_live_and_rejects_while_busy()
 }
 
 #[tokio::test]
-async fn permission_rules_commit_live_before_persisting_and_reject_while_busy() -> TestResult {
+async fn busy_session_rejects_rule_and_credential_edits_without_publishing() -> TestResult {
     use std::time::Duration;
     use tokio::time::timeout;
 
     let ws = tempdir()?;
     let home = tempdir()?;
     let dir = tempdir()?;
-    let opts = LaunchOptions {
-        no_sandbox: true,
-        mode: Some(PolicyMode::Standard),
-        model: Some("claude-sonnet-5-6".into()),
-        session_dir: Some(dir.path().into()),
-        no_skills: true,
-        no_memory: true,
-        ..LaunchOptions::new(ws.path())
-    };
-    let mut cfg = resolve_config(&opts, None, None, &ModelCatalog::builtin(), false, |_| None)?;
-    cfg.medal_home = home.path().to_path_buf();
-    cfg.cache_path = home.path().join("cache/models.dev.json");
     let provider = Arc::new(ScriptedProvider::new(vec![
         single_tool_step(
             "perm-busy",
@@ -1311,10 +1299,9 @@ async fn permission_rules_commit_live_before_persisting_and_reject_while_busy() 
         )?,
         text_step("done"),
     ]));
-    let mut cfg_launch = Launch::new(cfg);
-    cfg_launch.provider = Some(provider);
-    cfg_launch.options.interactive = true;
-
+    let mut cfg_launch = launch(ws.path(), dir.path(), provider)?;
+    cfg_launch.config.medal_home = home.path().to_owned();
+    cfg_launch.config.cache_path = home.path().join("cache/models.dev.json");
     let mut client = Client::new_session(cfg_launch).await?;
     let rule = medal_core::PolicyRule {
         id: "allow-read".into(),
@@ -1330,6 +1317,10 @@ async fn permission_rules_commit_live_before_persisting_and_reject_while_busy() 
         .ok_or("config.toml missing")?;
     assert_eq!(saved.policy_rules.len(), 1);
 
+    let auth_path = home.path().join("auth.json");
+    let auth_before = br#"{"version":1,"providers":{"openai":{"type":"api_key","key":"offline"}}}"#;
+    std::fs::write(&auth_path, auth_before)?;
+    let config_before = std::fs::read(home.path().join("config.toml"))?;
     // Rejecting a rule edit while busy must not persist to config.toml.
     timeout(Duration::from_secs(10), async {
         client.prompt("write").await?;
@@ -1342,6 +1333,27 @@ async fn permission_rules_commit_live_before_persisting_and_reject_while_busy() 
                             .await
                             .is_err()
                     );
+                    let update = medal_bootstrap::accounts::ProviderAuthUpdate {
+                        provider_id: "offline-gateway".into(),
+                        api_key: Some("candidate-key".into()),
+                        base_url: Some("https://example.invalid/v1".into()),
+                        protocol: None,
+                        default_model: Some("offline-model".into()),
+                        is_custom: true,
+                    };
+                    assert!(Box::pin(client.save_provider_auth(update)).await.is_err());
+                    assert!(
+                        Box::pin(client.remove_provider_auth("openai"))
+                            .await
+                            .is_err()
+                    );
+                    assert_eq!(std::fs::read(&auth_path)?, auth_before);
+                    assert_eq!(
+                        std::fs::read(home.path().join("config.toml"))?,
+                        config_before
+                    );
+                    assert_eq!(client.host().config().policy_rules.len(), 1);
+                    assert_eq!(client.branch_state().await?.model, "claude-sonnet-5-6");
                     client
                         .approve(call_id, ApprovalDecision::ApproveOnce)
                         .await?;
@@ -1506,6 +1518,64 @@ async fn provider_auth_save_and_remove_persist_and_evict_revoked_key() -> TestRe
             || err.to_string().to_ascii_lowercase().contains("configured"),
         "unexpected error after auth removal: {err}"
     );
+    client.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_credential_edit_restores_config_and_preserves_other_writer() -> TestResult {
+    use medal_bootstrap::{
+        auth::{AuthEdit, AuthStore, StoredCredential, save_auth_store},
+        config::{FileConfig, stage_config_field},
+    };
+    use medal_core::LiveSetting;
+    let ws = tempdir()?;
+    let dir = tempdir()?;
+    let launch = launch(
+        ws.path(),
+        dir.path(),
+        Arc::new(ScriptedProvider::new(vec![])),
+    )?;
+    let mut client = Client::new_session(launch).await?;
+    assert!(client.configuration().is_some());
+    assert!(client.credentials().is_some());
+    let path = ws.path().join("config.toml");
+    let original = "# keep this comment\nmax_tokens = 2048\n";
+    std::fs::write(&path, original)?;
+    let target = FileConfig {
+        max_tokens: Some(4096),
+        ..FileConfig::default()
+    };
+    let (_, config) = stage_config_field(&path, "max_tokens", None, &target)?;
+    let auth_path = ws.path().join("auth.json");
+    let (auth, snapshot) = AuthEdit::load(&auth_path)?;
+    let write = config.then(snapshot.prepare(&auth)?);
+    let mut winner = AuthStore::new();
+    winner.insert(
+        "openai",
+        StoredCredential::ApiKey {
+            key: "concurrent-key".into(),
+            base_url: None,
+            protocol: None,
+        },
+    );
+    save_auth_store(&auth_path, &winner)?;
+    let before = client.snapshot().await?;
+    let err = client
+        .handle()
+        .apply_setting_with_write(LiveSetting::PolicyMode(PolicyMode::Plan), Some(write))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("auth.json changed"));
+    assert!(!err.to_string().contains("concurrent-key"));
+    assert_eq!(std::fs::read_to_string(&path)?, original);
+    assert_eq!(
+        medal_bootstrap::auth::load_auth_store_lenient(&auth_path).0,
+        winner
+    );
+    let after = client.snapshot().await?;
+    assert_eq!(after.head_entry_id, before.head_entry_id);
+    assert_eq!(after.policy_mode, before.policy_mode);
     client.shutdown().await;
     Ok(())
 }

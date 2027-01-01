@@ -65,9 +65,25 @@ memory files and skills via `refresh_context`, manage permission rules and sessi
 sandbox boundaries via `add_permission_rule` / `remove_permission_rule` /
 `update_sandbox_policy`, and save or revoke provider credentials via
 `save_provider_auth` / `remove_provider_auth`. These operations share
-`medal_bootstrap::{reload, settings, accounts}` with the CLI: `trusted_projects.json`
-and `config.toml` edits persist only after Core commits the runtime update, and removing
-active credentials immediately replaces the live provider with an unconfigured placeholder.
+`medal_bootstrap::{reload, settings, accounts}` with the CLI.
+Hosts may opt into `ConfigurationHost` and `CredentialHost` independently.
+Check `client.configuration()` or `client.credentials()` before offering those controls.
+Existing direct methods still work. Run the [offline client](../crates/medal-bootstrap/examples/headless.rs)
+with `cargo run --locked -p medal-bootstrap --example headless`.
+
+For a durable runtime change the actor validates the request and reserves any event slots
+before running a host-supplied `RuntimeWrite` on a blocking worker. The host checks the
+file snapshot under a lock. A conflict or a failed write leaves the running session
+unchanged. If journal append fails, compensating writes run in reverse order and
+report conflicts. The actor then publishes successful changes and events. Host caches
+update on acknowledgement. This does not guarantee atomic recovery across a process
+crash. Project trust and active model defaults remain best-effort follow-up writes.
+
+Dropping a queued request skips its write. Once admitted, the actor finishes the commit.
+Await changes to completion, or reload the host before relying on its cached state after
+losing an acknowledgement. Save settings between turns. Live-only mode and thinking
+changes can still defer their audit until the turn ends.
+
 Each client owns a single event receiver. Drain it during turns, respond to approvals and
 questions, confirm file restores with the user and call `shutdown` before dropping
 the session. Switching to another session increments the generation only after readiness.

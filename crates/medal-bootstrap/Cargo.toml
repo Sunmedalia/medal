@@ -9,6 +9,7 @@ description = "Default Medal session and adapter composition for native clients.
 
 [dependencies]
 async-trait.workspace = true
+fd-lock.workspace = true
 medal-app.workspace = true
 medal-core.workspace = true
 medal-protocol.workspace = true

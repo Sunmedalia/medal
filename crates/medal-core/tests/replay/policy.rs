@@ -579,3 +579,65 @@ async fn resume_restores_saved_thinking_including_disabled_and_fork_reverts_init
     resumed.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn failed_audit_compensates_host_writes_and_retry_replays_once() -> TestResult {
+    let store = Arc::new(InMemoryStore::default());
+    let provider = Arc::new(ScriptedProvider::new(vec![]));
+    let (handle, mut rx) = AgentRuntime::spawn_new(
+        RuntimeConfig::new("mock", "sys", "/tmp"),
+        base_deps(
+            provider,
+            store.clone(),
+            ToolRegistry::new(),
+            PolicyEngine::safe_defaults(),
+        ),
+    )
+    .await?;
+    assert!(matches!(
+        next_event(&mut rx).await?,
+        AgentEvent::SessionReady { .. }
+    ));
+    let before = handle.snapshot().await?;
+    let (tx, mut log) = tokio::sync::mpsc::unbounded_channel();
+    let record = |start, end| {
+        let tx = tx.clone();
+        medal_core::RuntimeWrite::new(move || {
+            tx.send(start).unwrap();
+            Ok(move || {
+                tx.send(end).unwrap();
+                Ok(())
+            })
+        })
+    };
+    store.fail_next_append.store(true, Ordering::SeqCst);
+    let change = medal_core::LiveSetting::PolicyMode(PolicyMode::Plan);
+    let write = record("config", "undo config").then(record("auth", "undo auth"));
+    assert!(
+        handle
+            .apply_setting_with_write(change, Some(write))
+            .await
+            .is_err()
+    );
+    for expected in ["config", "auth", "undo auth", "undo config"] {
+        assert_eq!(log.try_recv()?, expected);
+    }
+    let after = handle.snapshot().await?;
+    assert_eq!(before.head_entry_id, after.head_entry_id);
+    assert_eq!(before.policy_mode, after.policy_mode);
+    assert_eq!(store.entries(&handle.session_id()).await.len(), 1);
+    handle
+        .apply_setting_with_write(
+            medal_core::LiveSetting::PolicyMode(PolicyMode::Plan),
+            Some(record("retry", "undo retry")),
+        )
+        .await?;
+    assert_eq!(log.try_recv()?, "retry");
+    assert!(log.is_empty() && rx.is_empty());
+    let entries = store.entries(&handle.session_id()).await;
+    assert_eq!(entries.len(), 2);
+    let replay = medal_core::SessionState::from_entries(handle.session_id(), entries)?;
+    assert_eq!(replay.policy_mode(), Some(PolicyMode::Plan));
+    handle.shutdown().await?;
+    Ok(())
+}

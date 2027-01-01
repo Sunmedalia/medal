@@ -87,6 +87,8 @@
 | --- | --- |
 | 队列只剩一个空位，变更需要两条通知 | [Core 运行时测试](../crates/medal-core/src/runtime/tests.rs) 中的 `reconfiguration_is_atomic_and_does_not_wait_for_event_capacity` 验证普通提交失败时保留原状态，专属应答仍可成功 |
 | 启动锁拒绝、日志追加失败、提示词与模型同批提交 | [Core 运行时测试](../crates/medal-core/src/runtime/tests.rs) 中的 `runtime_update_preserves_launch_locks_and_commits_prompt_with_model` 与 `runtime_update_preserves_state_and_prompt_when_journal_append_fails` 验证失败不污染状态与日志 |
+| 提交前后取消、审计失败后重试 | [Core 运行时测试](../crates/medal-core/src/runtime/tests.rs) 验证取消和事件顺序，[回放测试](../crates/medal-core/tests/replay/policy.rs) 验证逆序回滚和重试后只追加一次 |
+| 配置写入失败、并发替换凭据 | [CLI 回归测试](../crates/medal-cli/tests/live_config_guardrails.rs) 与[原生客户端测试](../crates/medal-bootstrap/tests/native_client.rs) 核对文件内容、控制器和运行时 |
 | 同名模型换提供商并切换权限 | [JSONL 测试](../crates/medal-store/src/jsonl.rs) 中的 `combined_change_matches_incremental_index_and_replay` 比较增量索引和完整回放 |
 | 热重载被拒绝、排队取消、记忆刷新重试、历史会话缺少提供商 | [CLI 集成测试](../crates/medal-cli/tests/live_config_guardrails.rs) 与 [原生客户端测试](../crates/medal-bootstrap/tests/native_client.rs) 验证运行时、配置、技能快照、系统提示词、文件编辑规则和价格同步 |
 

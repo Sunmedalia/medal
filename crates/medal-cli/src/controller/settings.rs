@@ -9,9 +9,44 @@ use medal_bootstrap::settings::{
     ConfigStore, add_permission_rule, apply_sandbox_policy_update, remove_permission_rule,
     set_default_approver,
 };
+use medal_bootstrap::{
+    config::ConfigEdit,
+    wiring::{ProviderUpdate, RuntimeChange},
+};
 
 impl SessionController {
+    fn publish_saved_config(&mut self, saved: FileConfig) {
+        if self.cfg.explicit_config_path.is_some() {
+            self.project_cfg = Some(saved);
+        } else {
+            self.global_cfg = Some(saved);
+        }
+    }
+
+    async fn save_runtime_setting(
+        &mut self,
+        next: super::ResolvedConfig,
+        edit: ConfigEdit,
+        key: &str,
+        glob: &FileConfig,
+    ) -> Result<(), CliError> {
+        let (saved, write) = edit.field(key, None, glob)?;
+        let change = RuntimeChange::new(
+            next,
+            medal_app::ChangeKind::Reload,
+            ProviderUpdate::AllowPlaceholder,
+        )
+        .with_write(write);
+        Box::pin(self.apply_runtime(change, self.wiring_options())).await?;
+        self.publish_saved_config(saved);
+        Ok(())
+    }
+
     pub(super) fn writable_global_config(&self) -> Result<FileConfig, CliError> {
+        Ok(self.settings_edit()?.0)
+    }
+
+    fn settings_edit(&self) -> Result<(FileConfig, ConfigEdit), CliError> {
         let mut glob = None;
         let mut proj = None;
         let store = ConfigStore {
@@ -20,7 +55,7 @@ impl SessionController {
             project_cfg: &mut proj,
             startup_issues: &self.startup_issues,
         };
-        store.load_writable(&self.cfg)
+        store.writable_edit(&self.cfg)
     }
 
     /// 持久化底部状态栏配置到 `[tui.status_bar]` 并同步更新运行期配置。
@@ -158,16 +193,24 @@ impl SessionController {
             return self.apply_tui_setting(key, value.trim());
         }
 
-        let mut glob = self.writable_global_config()?;
+        let (mut glob, edit) = self.settings_edit()?;
         let trimmed = value.trim();
         let msg = match key {
             "effort" => {
                 let thinking = parse_thinking_spec(trimmed)?;
-                self.set_thinking_live(thinking.clone(), sink).await?;
                 let normalized = trimmed.to_ascii_lowercase();
                 glob.effort = Some(normalized.clone());
-                self.save_setting(key, None, &glob)?;
+                let (saved, write) = edit.field(key, None, &glob)?;
+                let event = medal_app::settings::apply_thinking_with_write(
+                    &self.wired.handle,
+                    thinking.clone(),
+                    &mut self.cfg.thinking,
+                    Some(write),
+                )
+                .await?;
+                self.publish_saved_config(saved);
                 self.baseline_thinking = thinking;
+                sink.render_event(&event)?;
                 format!("Saved effort = {normalized}")
             }
             "policy_mode" => {
@@ -177,11 +220,15 @@ impl SessionController {
                     ));
                 }
                 let mode = parse_policy_mode(trimmed)?;
-                self.set_policy_mode_live(mode, sink).await?;
                 let normalized = trimmed.to_ascii_lowercase().replace('_', "-");
                 glob.policy_mode = Some(normalized.clone());
-                self.save_setting(key, None, &glob)?;
+                let (saved, write) = edit.field(key, None, &glob)?;
+                let events = Box::pin(self.commit_policy_mode(mode, Some(write))).await?;
+                self.publish_saved_config(saved);
                 self.baseline_policy_mode = mode;
+                for event in events {
+                    sink.render_event(&event)?;
+                }
                 format!("Saved policy_mode = {normalized}")
             }
             "cache_ttl" => {
@@ -196,9 +243,8 @@ impl SessionController {
                 };
                 let mut next = self.cfg.clone();
                 next.cache_ttl = ttl;
-                self.reconfigure_live(next).await?;
                 glob.cache_ttl = Some(ttl);
-                self.save_setting(key, None, &glob)?;
+                Box::pin(self.save_runtime_setting(next, edit, key, &glob)).await?;
                 format!("Saved cache_ttl = {ttl:?}")
             }
             "sandbox" => {
@@ -216,25 +262,48 @@ impl SessionController {
                 }
                 let mut next = self.cfg.clone();
                 next.sandbox_enabled = enabled;
-                self.reconfigure_live(next).await?;
                 glob.sandbox = Some(enabled);
-                self.save_setting(key, None, &glob)?;
+                Box::pin(self.save_runtime_setting(next, edit, key, &glob)).await?;
                 format!("Saved sandbox = {enabled}")
             }
             "load_project_memory" => {
-                let enabled = parse_bool_setting(trimmed)?;
-                glob.load_project_memory = Some(enabled);
-                self.save_setting(key, None, &glob)?;
-                let (count, _) = self.reload_memory_with(enabled).await;
-                format!("Saved load_project_memory = {enabled} ({count} file(s))")
+                return Box::pin(self.save_memory_setting(trimmed, glob, edit)).await;
             }
             other => {
                 return self
-                    .apply_numeric_or_endpoint_setting(other, trimmed, &mut glob)
+                    .apply_numeric_or_endpoint_setting(other, trimmed, &mut glob, edit)
                     .await;
             }
         };
         Ok(msg)
+    }
+
+    async fn save_memory_setting(
+        &mut self,
+        trimmed: &str,
+        mut glob: FileConfig,
+        edit: ConfigEdit,
+    ) -> Result<String, CliError> {
+        let key = "load_project_memory";
+        let enabled = parse_bool_setting(trimmed)?;
+        glob.load_project_memory = Some(enabled);
+        let (saved, write) = edit.field(key, None, &glob)?;
+        let next =
+            medal_bootstrap::reload::prepare_context_refresh(&self.cfg, self.policy_mode, enabled);
+        let count = next.memory_files.len();
+        let change = RuntimeChange::new(
+            next,
+            medal_app::ChangeKind::RestoreBranch,
+            ProviderUpdate::Keep,
+        )
+        .with_prompt_refresh()
+        .with_write(write);
+        Box::pin(self.apply_runtime(change, self.wiring_options())).await?;
+        self.publish_saved_config(saved);
+        self.publish_commands();
+        Ok(format!(
+            "Saved load_project_memory = {enabled} ({count} file(s))"
+        ))
     }
 
     fn apply_theme_setting(&mut self, trimmed: &str) -> Result<String, CliError> {
@@ -297,6 +366,7 @@ impl SessionController {
         key: &str,
         trimmed: &str,
         glob: &mut FileConfig,
+        edit: ConfigEdit,
     ) -> Result<String, CliError> {
         let msg = match key {
             "max_tokens" => {
@@ -314,9 +384,8 @@ impl SessionController {
                 let clamped = raw_val.clamp(128, cap_max_out.max(128));
                 let mut next = self.cfg.clone();
                 next.max_tokens = clamped;
-                self.reconfigure_live(next).await?;
                 glob.max_tokens = Some(clamped);
-                self.save_setting(key, None, glob)?;
+                Box::pin(self.save_runtime_setting(next, edit, key, glob)).await?;
                 format!("Saved max_tokens = {clamped}")
             }
             "max_turn_steps" => {
@@ -328,9 +397,8 @@ impl SessionController {
                 let effective = (raw_val > 0).then(|| raw_val.clamp(1, 256));
                 let mut next = self.cfg.clone();
                 next.max_turn_steps = effective;
-                self.reconfigure_live(next).await?;
                 glob.max_turn_steps = Some(effective.unwrap_or(0));
-                self.save_setting(key, None, glob)?;
+                Box::pin(self.save_runtime_setting(next, edit, key, glob)).await?;
                 match effective {
                     Some(limit) => format!("Saved max_turn_steps = {limit}"),
                     None => "Saved max_turn_steps = unlimited (0)".to_owned(),
@@ -359,8 +427,7 @@ impl SessionController {
                 if self.cfg.thinking.mode == medal_core::ThinkingMode::Disabled {
                     next.thinking = ThinkingConfig::disabled();
                 }
-                self.reconfigure_live(next).await?;
-                self.save_setting(key, None, glob)?;
+                Box::pin(self.save_runtime_setting(next, edit, key, glob)).await?;
                 format!(
                     "Saved base_url = {}",
                     new_url.as_deref().unwrap_or("(default)")

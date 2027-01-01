@@ -53,6 +53,7 @@ pub struct SessionState {
     active: Vec<usize>,
     /// 活跃分支上的任务更新，按物理下标排序。压缩摘要只读取覆盖范围内的最后一次更新。
     active_todo_updates: Vec<usize>,
+    active_user_turns: usize,
     /// 当前活跃分支的尖端指针（`HEAD`）。
     head: Option<EntryId>,
     /// 从 `SessionCreated` 根节点或最新 `ModelChanged` 节点提取的当前模型名。
@@ -101,6 +102,7 @@ impl SessionState {
             positions: HashMap::new(),
             active: Vec::new(),
             active_todo_updates: Vec::new(),
+            active_user_turns: 0,
             head: None,
             model: None,
             initial_model: None,
@@ -296,11 +298,10 @@ impl SessionState {
 
     fn push_active(&mut self, index: usize) {
         self.active.push(index);
-        if matches!(
-            self.entries[index].payload,
-            EntryPayload::TodoListUpdated { .. }
-        ) {
-            self.active_todo_updates.push(index);
+        match &self.entries[index].payload {
+            EntryPayload::TodoListUpdated { .. } => self.active_todo_updates.push(index),
+            EntryPayload::UserMessage { .. } => self.active_user_turns += 1,
+            _ => {}
         }
     }
 
@@ -416,6 +417,7 @@ impl SessionState {
         // apply 只接受已存在的父节点并拒绝重复 ID，父下标严格递减，无需逐次构建防环集合。
         self.active.clear();
         self.active_todo_updates.clear();
+        self.active_user_turns = 0;
         let mut cursor = self.head;
         while let Some(id) = cursor {
             let index = self.positions[&id];
@@ -495,9 +497,14 @@ impl SessionState {
             .collect()
     }
 
+    /// User turns on the active branch, including turns covered by compaction.
+    pub const fn user_turn_count(&self) -> usize {
+        self.active_user_turns
+    }
+
     /// 列出当前活跃分支上的全部用户消息轮次，供 `/rewind` 按轮次无损回退。
     pub fn rewind_points(&self) -> Result<Vec<RewindPoint>, StateError> {
-        let mut points = Vec::new();
+        let mut points = Vec::with_capacity(self.active_user_turns);
         let mut turn_index = 0usize;
 
         for entry in self.active_entries() {
@@ -524,6 +531,9 @@ fn summarize_user_blocks(blocks: &[ContentBlock], max_chars: usize) -> String {
 }
 
 fn extract_user_raw_input(blocks: &[ContentBlock]) -> String {
+    if let [ContentBlock::Text { text }] = blocks {
+        return strip_attached_workspace_context(text).to_owned();
+    }
     let mut parts = Vec::new();
     for block in blocks {
         if let ContentBlock::Text { text } = block {
@@ -588,6 +598,9 @@ mod tests {
             online.apply(entry.clone()).unwrap();
             entries.push(entry);
             let restored = SessionState::from_entries(sid, entries.clone()).unwrap();
+            let expected = online.rewind_points().unwrap().len();
+            assert_eq!(online.user_turn_count(), expected);
+            assert_eq!(restored.user_turn_count(), expected);
             assert_eq!(restored.head(), online.head());
             assert_eq!(restored.title(), online.title());
             assert_eq!(

@@ -277,9 +277,13 @@ impl SessionActor {
                 let _ = reply.send(self.handle_rename_session(title).await);
             }
             ActorMessage::AutoRename { title } => self.handle_auto_rename(title).await,
-            ActorMessage::SetReviewer { router, reply } => {
+            ActorMessage::SetReviewer {
+                router,
+                write,
+                reply,
+            } => {
                 if !reply.is_closed() {
-                    let _ = reply.send(self.set_reviewer(router).await);
+                    let _ = reply.send(self.set_reviewer(router, write).await);
                 }
             }
             ActorMessage::ClearApprovals { reply } => {
@@ -297,9 +301,13 @@ impl SessionActor {
                     self.start_manual_compact(instructions, Some(reply));
                 }
             }
-            ActorMessage::ApplySetting { setting, reply } => {
+            ActorMessage::ApplySetting {
+                setting,
+                write,
+                reply,
+            } => {
                 if !reply.is_closed() {
-                    let _ = reply.send(self.apply_setting(setting).await);
+                    let _ = reply.send(self.apply_setting(setting, write).await);
                 }
             }
             ActorMessage::SwitchModel { spec, reply } => {
@@ -311,12 +319,13 @@ impl SessionActor {
                 spec,
                 delivery,
                 system_prompt,
+                write,
                 reply,
             } => {
                 // A queued candidate can be abandoned up to the start of the commit.
                 if !reply.is_closed() {
                     let _ = reply.send(
-                        self.handle_reconfigure(*spec, delivery, system_prompt)
+                        self.handle_reconfigure(*spec, delivery, system_prompt, write)
                             .await,
                     );
                 }

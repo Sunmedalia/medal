@@ -244,7 +244,7 @@ impl SessionActor {
         spec: ModelSwitchSpec,
     ) -> Result<(), CoreError> {
         let prepared = self.prepare_switch_model(spec)?;
-        self.commit_prepared_update(prepared).await.map(drop)
+        self.commit_prepared_update(prepared, None).await.map(drop)
     }
 
     pub(super) async fn handle_reconfigure(
@@ -252,11 +252,12 @@ impl SessionActor {
         spec: RuntimeReconfigSpec,
         delivery: ReconfigureEvents,
         system_prompt: Option<String>,
+        write: Option<crate::RuntimeWrite>,
     ) -> Result<Vec<AgentEvent>, CoreError> {
         let prepared = self
             .prepare_reconfigure(spec, delivery, system_prompt)
             .await?;
-        self.commit_prepared_update(prepared).await
+        self.commit_prepared_update(prepared, write).await
     }
 
     // -------------------------------------------------------------------------
@@ -393,16 +394,21 @@ impl SessionActor {
     async fn commit_prepared_update(
         &mut self,
         prepared: PreparedUpdate,
+        write: Option<crate::RuntimeWrite>,
     ) -> Result<Vec<AgentEvent>, CoreError> {
         // 先预留全部通知容量，避免已写入审计却因前端等待确认而背压死锁。
         let tx = self.event_tx.clone();
         let permits = reserve_event_permits(&tx, prepared.delivery, prepared.events.len())?;
 
         // Phase 2: Persist。落盘失败时自动释放 permits，不修改任何内存状态。
-        if let Some(payload) = prepared.audit_entry {
-            self.journal.append_payload(payload).await?;
-        }
+        super::super::persistence::persist(write, async {
+            if let Some(payload) = prepared.audit_entry {
+                self.journal.append_payload(payload).await?;
+            }
 
+            Ok(())
+        })
+        .await?;
         // Phase 3: Apply。不可失败的内存提交与通知发送。
         self.apply_prepared_payload(prepared.provider_id, prepared.payload)
             .await;

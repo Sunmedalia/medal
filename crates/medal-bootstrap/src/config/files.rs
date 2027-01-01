@@ -155,12 +155,16 @@ pub fn edit_config_fields(
     edits: &[(&str, Option<&str>)],
     cfg: &FileConfig,
 ) -> Result<FileConfig, CliError> {
+    ConfigEdit::read(path)?.save_fields(edits, cfg)
+}
+
+fn render_fields(
+    path: &Path,
+    raw: &str,
+    edits: &[(&str, Option<&str>)],
+    cfg: &FileConfig,
+) -> Result<(String, FileConfig), CliError> {
     use toml_edit::DocumentMut;
-    let raw = match std::fs::read_to_string(path) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e.into()),
-    };
     let mut doc = raw
         .parse::<DocumentMut>()
         .map_err(|e| CliError::Parse(e.to_string()))?;
@@ -199,8 +203,121 @@ pub fn edit_config_fields(
     }
     let body = doc.to_string();
     let parsed = toml::from_str(&body).map_err(|e| CliError::Parse(e.to_string()))?;
-    write_toml(path, &body)?;
-    Ok(parsed)
+    Ok((body, parsed))
+}
+
+/// Stage an edit without publishing a file or changing the host's cached layer.
+pub fn stage_config_field(
+    path: &Path,
+    key: &str,
+    subkey: Option<&str>,
+    cfg: &FileConfig,
+) -> Result<(FileConfig, medal_core::RuntimeWrite), CliError> {
+    ConfigEdit::read(path)?.field(key, subkey, cfg)
+}
+
+/// Keep the original bytes through read-modify-write so concurrent edits to
+/// lists or custom model entries cannot be lost between parsing and staging.
+pub struct ConfigEdit {
+    path: std::path::PathBuf,
+    before: Option<String>,
+}
+
+impl std::fmt::Debug for ConfigEdit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConfigEdit")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ConfigEdit {
+    pub(crate) fn read(path: &Path) -> Result<Self, CliError> {
+        Ok(Self {
+            path: path.to_owned(),
+            before: read_config(path)?,
+        })
+    }
+
+    pub(crate) fn parsed(&self) -> Result<Option<FileConfig>, CliError> {
+        self.before
+            .as_deref()
+            .map(|raw| parse_toml_str(&self.path, raw))
+            .transpose()
+    }
+
+    pub(crate) fn save_fields(
+        self,
+        edits: &[(&str, Option<&str>)],
+        cfg: &FileConfig,
+    ) -> Result<FileConfig, CliError> {
+        let before = self.before.as_deref();
+        let (body, parsed) = render_fields(&self.path, before.unwrap_or_default(), edits, cfg)?;
+        replace_config(&self.path, before, Some(&body))?;
+        Ok(parsed)
+    }
+
+    /// Stage a field against the same bytes used to prepare the live configuration.
+    pub fn field(
+        self,
+        key: &str,
+        subkey: Option<&str>,
+        cfg: &FileConfig,
+    ) -> Result<(FileConfig, medal_core::RuntimeWrite), CliError> {
+        self.stage(|path, raw| render_fields(path, raw, &[(key, subkey)], cfg))
+    }
+
+    pub(crate) fn stage(
+        self,
+        render: impl FnOnce(&Path, &str) -> Result<(String, FileConfig), CliError>,
+    ) -> Result<(FileConfig, medal_core::RuntimeWrite), CliError> {
+        let before = self.before;
+        let (after, parsed) = render(&self.path, before.as_deref().unwrap_or_default())?;
+        let path = self.path;
+        let replace = |path: &Path, expected: Option<&str>, new: Option<&str>| {
+            replace_config(path, expected, new).map_err(|e| medal_core::CoreError::Config {
+                message: e.to_string(),
+            })
+        };
+        Ok((
+            parsed,
+            medal_core::RuntimeWrite::new(move || {
+                replace(&path, before.as_deref(), Some(&after))?;
+                Ok(move || replace(&path, Some(&after), before.as_deref()))
+            }),
+        ))
+    }
+}
+
+fn read_config(path: &Path) -> Result<Option<String>, CliError> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => Ok(Some(raw)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn replace_config(path: &Path, expected: Option<&str>, new: Option<&str>) -> Result<(), CliError> {
+    let parent = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(parent.join(".medal-config.lock"))?;
+    let mut lock = fd_lock::RwLock::new(lock);
+    let _guard = lock.try_write()?;
+    if read_config(path)?.as_deref() != expected {
+        return Err(CliError::Config(format!(
+            "{} changed during update. Reload and retry",
+            path.display()
+        )));
+    }
+    match new {
+        Some(body) => write_toml(path, body),
+        None => Ok(std::fs::remove_file(path)?),
+    }
 }
 
 fn write_toml(path: &Path, body: &str) -> Result<(), CliError> {
@@ -233,14 +350,15 @@ pub fn upsert_approver_profile(
     profile: Option<&crate::reviewer::Reviewer>,
     set_active: bool,
 ) -> Result<FileConfig, CliError> {
-    let raw = match std::fs::read_to_string(path) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e.into()),
-    };
-    let body = render_approver_config(&raw, name, profile, set_active)?;
+    let before = read_config(path)?;
+    let body = render_approver_config(
+        before.as_deref().unwrap_or_default(),
+        name,
+        profile,
+        set_active,
+    )?;
     let parsed = parse_toml_str(path, &body)?;
-    write_toml(path, &body)?;
+    replace_config(path, before.as_deref(), Some(&body))?;
     Ok(parsed)
 }
 
@@ -308,6 +426,6 @@ pub fn remove_approver_profile(path: &Path, name: &str) -> Result<bool, CliError
     }
     let body = doc.to_string();
     let _ = parse_toml_str(path, &body)?;
-    write_toml(path, &body)?;
+    replace_config(path, Some(&raw), Some(&body))?;
     Ok(true)
 }

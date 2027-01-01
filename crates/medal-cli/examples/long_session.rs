@@ -147,6 +147,16 @@ fn parse_args() -> Result<(usize, String, usize)> {
     Ok((n, shape, samples))
 }
 
+fn write_log(root: &std::path::Path, id: SessionId, entries: &[SessionEntry]) -> Result {
+    let mut log = BufWriter::new(File::create(root.join(format!("{id}.jsonl")))?);
+    for entry in entries {
+        serde_json::to_writer(&mut log, entry)?;
+        writeln!(log)?;
+    }
+    drop(log.into_inner()?);
+    Ok(())
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result {
     let (n, shape, samples) = parse_args()?;
@@ -155,12 +165,7 @@ async fn main() -> Result {
     let id = SessionId::new();
     let store = JsonlSessionStore::new(root);
     let entries = fixture(n, &shape)?;
-    let mut log = BufWriter::new(File::create(root.join(format!("{id}.jsonl")))?);
-    for entry in &entries {
-        serde_json::to_writer(&mut log, entry)?;
-        writeln!(log)?;
-    }
-    drop(log.into_inner()?);
+    write_log(root, id, &entries)?;
     let state = SessionState::from_entries(id, entries)?;
     let tools = ToolRegistry::new();
     let mut cli = Cli::try_parse_from(["medal", "--no-sandbox", "--model", "deepseek-flash"])?;
@@ -202,6 +207,10 @@ async fn main() -> Result {
             );
         }};
     }
+    measure!("count_via_rewind_points", state.rewind_points()?.len());
+    measure!("active_turn_count", black_box(&state).user_turn_count());
+    measure!("branch_state", handle.branch_state().await?);
+    measure!("policy_mode", handle.policy_mode().await?);
     measure!("snapshot", handle.snapshot().await?);
     measure!("status", handle.status().await?);
     measure!(

@@ -166,7 +166,7 @@ impl TypedTool for ShellExecTool {
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     interval.tick().await;
-                    forwarder.flush_if_due();
+                    forwarder.flush(forwarder.interval);
                 }
             })
         });
@@ -198,6 +198,9 @@ impl TypedTool for ShellExecTool {
             .await
             .map_err(|err| map_sandbox_err(&err))?;
 
+        // A fast command can finish before the throttle timer sees the final chunks.
+        // Only publish a pending preview, never repeat one already sent by the timer.
+        forwarder.flush(Duration::ZERO);
         if output.timed_out {
             // 超时后保留已捕获的部分 stdout/stderr 反馈给模型，帮助定位卡死点
             return Ok(ToolOutput::error(format_timeout_output(
@@ -711,38 +714,30 @@ impl ShellProgressForwarder {
         if chunk.is_empty() {
             return;
         }
-        let now = Instant::now();
-        let to_emit = {
-            let Ok(mut st) = self.state.lock() else {
-                return;
-            };
-            let updates = {
-                let buf = if is_stderr {
-                    &mut st.stderr_buf
-                } else {
-                    &mut st.stdout_buf
-                };
-                extract_progress_updates(buf, chunk)
-            };
-            for (line, is_cr) in updates {
-                st.record_line(line, is_cr);
-            }
-            st.take_preview_if_due(now, self.interval)
+        let Ok(mut st) = self.state.lock() else {
+            return;
         };
-        if let Some(preview) = to_emit {
-            self.progress.emit(preview);
+        let buf = if is_stderr {
+            &mut st.stderr_buf
+        } else {
+            &mut st.stdout_buf
+        };
+        for (line, is_cr) in extract_progress_updates(buf, chunk) {
+            st.record_line(line, is_cr);
+        }
+        self.emit_pending(&mut st, self.interval);
+    }
+
+    fn flush(&self, interval: Duration) {
+        if let Ok(mut st) = self.state.lock() {
+            self.emit_pending(&mut st, interval);
         }
     }
 
-    fn flush_if_due(&self) {
-        let now = Instant::now();
-        let to_emit = {
-            let Ok(mut st) = self.state.lock() else {
-                return;
-            };
-            st.take_preview_if_due(now, self.interval)
-        };
-        if let Some(preview) = to_emit {
+    // ProgressSender uses try_send. Serialize selection and delivery so a timer
+    // cannot publish an older preview after the command's final flush.
+    fn emit_pending(&self, st: &mut ShellProgressState, interval: Duration) {
+        if let Some(preview) = st.take_preview_if_due(Instant::now(), interval) {
             self.progress.emit(preview);
         }
     }
@@ -879,6 +874,22 @@ mod tests {
     }
 
     #[test]
+    fn final_flush_emits_throttled_lines_once() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let forwarder =
+            ShellProgressForwarder::new(ProgressSender::new(tx), Duration::from_secs(60));
+        forwarder.push_chunk(false, "first\n");
+        forwarder.push_chunk(true, "second\n");
+        forwarder.push_chunk(false, "third\n");
+        assert_eq!(rx.try_recv().unwrap(), "first");
+        assert!(rx.is_empty());
+        forwarder.flush(Duration::ZERO);
+        forwarder.flush(Duration::ZERO);
+        assert_eq!(rx.try_recv().unwrap(), "first\nsecond\nthird");
+        assert!(rx.is_empty());
+    }
+
+    #[test]
     fn progress_forwarder_emits_multiline_rolling_preview_handles_cr_ansi_and_throttles() {
         let (tx, mut rx) = mpsc::channel(16);
         let forwarder =
@@ -896,7 +907,7 @@ mod tests {
 
         // 尾沿刷新在窗口到期后补发最近 4 行滚动预览
         std::thread::sleep(Duration::from_millis(25));
-        forwarder.flush_if_due();
+        forwarder.flush(forwarder.interval);
         assert_eq!(
             rx.try_recv().ok().as_deref(),
             Some("flood 46\nflood 47\nflood 48\nflood 49")

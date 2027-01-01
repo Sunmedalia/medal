@@ -100,8 +100,20 @@ pub async fn apply_policy_mode(
     active: &mut PolicyMode,
     previous_non_plan: &mut Option<PolicyMode>,
 ) -> Result<AgentEvent, CoreError> {
+    apply_policy_mode_with_write(handle, target, configured, active, previous_non_plan, None).await
+}
+
+/// Apply the setting and coordinate an optional host write.
+pub async fn apply_policy_mode_with_write(
+    handle: &SessionHandle,
+    target: PolicyMode,
+    configured: &mut PolicyMode,
+    active: &mut PolicyMode,
+    previous_non_plan: &mut Option<PolicyMode>,
+    write: Option<medal_core::RuntimeWrite>,
+) -> Result<AgentEvent, CoreError> {
     let event = handle
-        .apply_setting(LiveSetting::PolicyMode(target))
+        .apply_setting_with_write(LiveSetting::PolicyMode(target), write)
         .await?;
     if target == PolicyMode::Plan && *active != PolicyMode::Plan {
         *previous_non_plan = Some(*active);
@@ -119,8 +131,18 @@ pub async fn apply_thinking(
     target: ThinkingConfig,
     configured: &mut ThinkingConfig,
 ) -> Result<AgentEvent, CoreError> {
+    apply_thinking_with_write(handle, target, configured, None).await
+}
+
+/// Apply the setting and coordinate an optional host write.
+pub async fn apply_thinking_with_write(
+    handle: &SessionHandle,
+    target: ThinkingConfig,
+    configured: &mut ThinkingConfig,
+    write: Option<medal_core::RuntimeWrite>,
+) -> Result<AgentEvent, CoreError> {
     let event = handle
-        .apply_setting(LiveSetting::Thinking(target.clone()))
+        .apply_setting_with_write(LiveSetting::Thinking(target.clone()), write)
         .await?;
     *configured = target;
     Ok(event)

@@ -16,6 +16,34 @@ use medal_protocol::{
 };
 use tokio::sync::mpsc;
 
+/// Optional host operations for configuration.
+#[async_trait]
+pub trait ConfigurationHost: Send {
+    type Error: From<AppError> + Send;
+    async fn reload_config(
+        &mut self,
+        trust_project: Option<bool>,
+    ) -> Result<ReloadReport, Self::Error>;
+    async fn refresh_context(&mut self) -> Result<ContextRefreshReport, Self::Error>;
+    async fn add_permission_rule(&mut self, rule: PolicyRule) -> Result<String, Self::Error>;
+    async fn remove_permission_rule(&mut self, selector: &str) -> Result<String, Self::Error>;
+    async fn update_sandbox_policy(
+        &mut self,
+        update: SandboxPolicyUpdate,
+    ) -> Result<String, Self::Error>;
+}
+
+/// Optional host operations for credentials.
+#[async_trait]
+pub trait CredentialHost: Send {
+    type Error: From<AppError> + Send;
+    async fn save_provider_auth(
+        &mut self,
+        update: ProviderAuthUpdate,
+    ) -> Result<String, Self::Error>;
+    async fn remove_provider_auth(&mut self, provider_id: &str) -> Result<bool, Self::Error>;
+}
+
 /// Host-specific resource ownership. The default implementation lives in medal-bootstrap.
 #[async_trait]
 pub trait SessionHost: Sized + Send + Sync {
@@ -41,42 +69,76 @@ pub trait SessionHost: Sized + Send + Sync {
             .await?)
     }
     async fn select_model(&mut self, model: &str) -> Result<Vec<AgentEvent>, Self::Error>;
-    /// Reload configuration, credentials, memory and skills from disk.
+    /// Hosts can opt into this capability without implementing unrelated operations.
+    fn configuration(&mut self) -> Option<&mut dyn ConfigurationHost<Error = Self::Error>> {
+        None
+    }
     async fn reload_config(
         &mut self,
-        _trust_project: Option<bool>,
+        trust_project: Option<bool>,
     ) -> Result<ReloadReport, Self::Error> {
-        Err(AppError::Config("config reload is not supported by this host".into()).into())
+        self.configuration()
+            .ok_or_else(|| AppError::Config("config reload is not supported by this host".into()))?
+            .reload_config(trust_project)
+            .await
     }
-    /// Refresh memory files and skills into the live runtime without reloading config files.
     async fn refresh_context(&mut self) -> Result<ContextRefreshReport, Self::Error> {
-        Err(AppError::Config("context refresh is not supported by this host".into()).into())
+        self.configuration()
+            .ok_or_else(|| {
+                AppError::Config("context refresh is not supported by this host".into())
+            })?
+            .refresh_context()
+            .await
     }
-    /// Add a user permission rule, committing to Core before persisting to disk.
-    async fn add_permission_rule(&mut self, _rule: PolicyRule) -> Result<String, Self::Error> {
-        Err(AppError::Config("permission rules are not supported by this host".into()).into())
+    async fn add_permission_rule(&mut self, rule: PolicyRule) -> Result<String, Self::Error> {
+        self.configuration()
+            .ok_or_else(|| {
+                AppError::Config("permission rules are not supported by this host".into())
+            })?
+            .add_permission_rule(rule)
+            .await
     }
-    /// Remove a user permission rule by 1-based index or rule ID.
-    async fn remove_permission_rule(&mut self, _selector: &str) -> Result<String, Self::Error> {
-        Err(AppError::Config("permission rules are not supported by this host".into()).into())
+    async fn remove_permission_rule(&mut self, selector: &str) -> Result<String, Self::Error> {
+        self.configuration()
+            .ok_or_else(|| {
+                AppError::Config("permission rules are not supported by this host".into())
+            })?
+            .remove_permission_rule(selector)
+            .await
     }
-    /// Adjust session-scoped OS sandbox boundaries live without modifying disk config.
     async fn update_sandbox_policy(
         &mut self,
-        _update: SandboxPolicyUpdate,
+        update: SandboxPolicyUpdate,
     ) -> Result<String, Self::Error> {
-        Err(AppError::Config("sandbox policy updates are not supported by this host".into()).into())
+        self.configuration()
+            .ok_or_else(|| {
+                AppError::Config("sandbox policy updates are not supported by this host".into())
+            })?
+            .update_sandbox_policy(update)
+            .await
     }
-    /// Save provider credentials to `auth.json` and hot-reload the live runtime.
+    /// Hosts can opt into this capability without implementing unrelated operations.
+    fn credentials(&mut self) -> Option<&mut dyn CredentialHost<Error = Self::Error>> {
+        None
+    }
     async fn save_provider_auth(
         &mut self,
-        _update: ProviderAuthUpdate,
+        update: ProviderAuthUpdate,
     ) -> Result<String, Self::Error> {
-        Err(AppError::Config("provider auth updates are not supported by this host".into()).into())
+        self.credentials()
+            .ok_or_else(|| {
+                AppError::Config("provider auth updates are not supported by this host".into())
+            })?
+            .save_provider_auth(update)
+            .await
     }
-    /// Remove saved provider credentials from `auth.json` and evict revoked live credentials.
-    async fn remove_provider_auth(&mut self, _provider_id: &str) -> Result<bool, Self::Error> {
-        Err(AppError::Config("provider auth updates are not supported by this host".into()).into())
+    async fn remove_provider_auth(&mut self, provider_id: &str) -> Result<bool, Self::Error> {
+        self.credentials()
+            .ok_or_else(|| {
+                AppError::Config("provider auth updates are not supported by this host".into())
+            })?
+            .remove_provider_auth(provider_id)
+            .await
     }
     async fn after_rewind(&mut self) -> Result<(), Self::Error>;
     async fn close(&self);
@@ -202,6 +264,14 @@ impl<H: SessionHost> AppSession<H> {
     }
     pub async fn switch_model(&mut self, model: &str) -> Result<Vec<AgentEvent>, H::Error> {
         self.host.select_model(model).await
+    }
+    /// Borrow the host's optional configuration capability.
+    pub fn configuration(&mut self) -> Option<&mut dyn ConfigurationHost<Error = H::Error>> {
+        self.host.configuration()
+    }
+    /// Borrow the host's optional credentials capability.
+    pub fn credentials(&mut self) -> Option<&mut dyn CredentialHost<Error = H::Error>> {
+        self.host.credentials()
     }
     pub async fn reload_config(
         &mut self,

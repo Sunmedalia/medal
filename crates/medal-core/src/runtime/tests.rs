@@ -926,6 +926,21 @@ async fn mid_turn_config_commands_do_not_interleave_tool_use_and_results() {
         .await
         .unwrap();
 
+    let (tx, mut written) = tokio::sync::oneshot::channel();
+    let write = RuntimeWrite::new(move || {
+        tx.send(()).unwrap();
+        Ok(|| Ok(()))
+    });
+    assert!(
+        handle
+            .apply_setting_with_write(LiveSetting::PolicyMode(PolicyMode::Plan), Some(write))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        written.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+    );
     handle.set_policy_mode(PolicyMode::AutoEdit).await.unwrap();
     handle
         .set_thinking(ThinkingConfig::adaptive(
@@ -1515,10 +1530,27 @@ async fn reconfiguration_is_atomic_and_does_not_wait_for_event_capacity() {
         policy: Some(PolicyEngine::safe_defaults().with_mode(PolicyMode::Plan)),
         ..model_b_spec()
     };
-    let result = tokio::time::timeout(Duration::from_secs(2), handle.reconfigure(change()))
-        .await
-        .unwrap();
+    let (tx, mut written) = tokio::sync::oneshot::channel();
+    let write = RuntimeWrite::new(move || {
+        tx.send(()).unwrap();
+        Ok(|| Ok(()))
+    });
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        handle.apply_runtime_update_with_write(
+            change(),
+            ReconfigureEvents::Stream,
+            None,
+            Some(write),
+        ),
+    )
+    .await
+    .unwrap();
     assert!(result.is_err());
+    assert_eq!(
+        written.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+    );
     let after = handle.snapshot().await.unwrap();
     assert_eq!(before.head_entry_id, after.head_entry_id);
     assert_eq!(before.model, after.model);
@@ -3038,5 +3070,70 @@ async fn reconfigure_provider_only_change_and_branch_restore_follow_audit_contra
         }
     }
     assert_eq!(captured.lock().await[0].0, "restored prompt");
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancellation_skips_queued_writes_but_finishes_admitted_commit_in_order() {
+    let (handle, mut events) = control_session(Arc::new(DeterministicCompactor)).await;
+    assert!(matches!(
+        events.recv().await,
+        Some(AgentEvent::SessionReady { .. })
+    ));
+    let (entered, started) = tokio::sync::oneshot::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    let write = RuntimeWrite::new(move || {
+        entered.send(()).unwrap();
+        resume.recv_timeout(Duration::from_secs(5)).unwrap();
+        Ok(|| Ok(()))
+    });
+    let spec = RuntimeReconfigSpec {
+        policy: Some(PolicyEngine::safe_defaults().with_mode(PolicyMode::Plan)),
+        ..model_b_spec()
+    };
+    let mut admitted = Box::pin(handle.apply_runtime_update_with_write(
+        spec,
+        ReconfigureEvents::Stream,
+        None,
+        Some(write),
+    ));
+    assert!(futures::poll!(&mut admitted).is_pending());
+    tokio::time::timeout(Duration::from_secs(5), started)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(admitted);
+    let (sent, mut called) = tokio::sync::oneshot::channel();
+    let queued = RuntimeWrite::new(move || {
+        sent.send(()).unwrap();
+        Ok(|| Ok(()))
+    });
+    let mut abandoned = Box::pin(
+        handle
+            .apply_setting_with_write(LiveSetting::PolicyMode(PolicyMode::Standard), Some(queued)),
+    );
+    assert!(futures::poll!(&mut abandoned).is_pending());
+    drop(abandoned);
+    assert!(events.is_empty());
+    release.send(()).unwrap();
+    let snapshot = handle.snapshot().await.unwrap();
+    assert_eq!(snapshot.model, "model-b");
+    assert_eq!(snapshot.policy_mode, PolicyMode::Plan);
+    assert_eq!(
+        called.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+    );
+    assert!(matches!(
+        events.try_recv(),
+        Ok(AgentEvent::ModelChanged { .. })
+    ));
+    assert!(matches!(
+        events.try_recv(),
+        Ok(AgentEvent::PolicyModeChanged {
+            current: PolicyMode::Plan,
+            ..
+        })
+    ));
+    assert!(events.is_empty());
     handle.shutdown().await.unwrap();
 }
