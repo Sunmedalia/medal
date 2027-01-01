@@ -23,6 +23,7 @@ impl SessionActor {
     pub(super) async fn set_reviewer(
         &mut self,
         router: Option<crate::approval::ApprovalRouter>,
+        write: Option<crate::RuntimeWrite>,
     ) -> Result<(), CoreError> {
         if self.active_task.is_some() || self.config.is_subagent {
             return Err(CoreError::Config {
@@ -38,6 +39,7 @@ impl SessionActor {
                         .into(),
             });
         }
+        super::super::persistence::persist(write, async { Ok(()) }).await?;
         policy.clear_session_approvals();
         self.approvals.router = router;
         Ok(())
@@ -135,7 +137,7 @@ impl SessionActor {
     }
 
     pub(super) async fn publish_setting(&mut self, setting: LiveSetting) {
-        match self.apply_setting(setting).await {
+        match self.apply_setting(setting, None).await {
             Ok(event) => {
                 let _ = self.event_tx.send(event).await;
             }
@@ -149,9 +151,17 @@ impl SessionActor {
     pub(super) async fn apply_setting(
         &mut self,
         setting: LiveSetting,
+        write: Option<crate::RuntimeWrite>,
     ) -> Result<AgentEvent, CoreError> {
         let prepared = self.prepare_live_setting(setting).await?;
-        self.commit_live_setting(prepared).await
+        // Durable edits require immediate audit acknowledgement. A turn may
+        // still accept live-only changes, whose audit is deferred to turn end.
+        if prepared.defer && write.is_some() {
+            return Err(CoreError::Config {
+                message: "cannot save settings while a turn is active".into(),
+            });
+        }
+        self.commit_live_setting(prepared, write).await
     }
 
     async fn prepare_live_setting(
@@ -207,10 +217,15 @@ impl SessionActor {
     async fn commit_live_setting(
         &mut self,
         prepared: PreparedSetting,
+        write: Option<crate::RuntimeWrite>,
     ) -> Result<AgentEvent, CoreError> {
-        if !prepared.defer {
-            self.journal.append_payload(prepared.audit_entry).await?;
-        }
+        super::super::persistence::persist(write, async {
+            if !prepared.defer {
+                self.journal.append_payload(prepared.audit_entry).await?;
+            }
+            Ok(())
+        })
+        .await?;
         self.apply_prepared_setting(prepared.defer, prepared.target)
             .await;
         Ok(prepared.event)

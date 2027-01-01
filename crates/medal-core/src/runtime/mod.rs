@@ -15,6 +15,8 @@ mod config;
 mod guardrails;
 mod handle;
 mod journal;
+mod persistence;
+pub use persistence::RuntimeWrite;
 mod stream;
 mod title;
 mod turn;

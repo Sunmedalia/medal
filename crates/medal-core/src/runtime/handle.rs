@@ -64,6 +64,7 @@ pub(super) enum ActorMessage {
     },
     SetReviewer {
         router: Option<crate::approval::ApprovalRouter>,
+        write: Option<crate::RuntimeWrite>,
         reply: Reply<()>,
     },
     Fork {
@@ -86,6 +87,7 @@ pub(super) enum ActorMessage {
     },
     ApplySetting {
         setting: LiveSetting,
+        write: Option<crate::RuntimeWrite>,
         reply: oneshot::Sender<Result<AgentEvent, CoreError>>,
     },
     Command(Command),
@@ -98,6 +100,7 @@ pub(super) enum ActorMessage {
         spec: Box<RuntimeReconfigSpec>,
         delivery: ReconfigureEvents,
         system_prompt: Option<String>,
+        write: Option<crate::RuntimeWrite>,
         reply: oneshot::Sender<Result<Vec<AgentEvent>, CoreError>>,
     },
     UpdateSystemPrompt {
@@ -204,8 +207,21 @@ impl SessionHandle {
         &self,
         router: Option<crate::approval::ApprovalRouter>,
     ) -> Result<(), CoreError> {
-        self.request(|reply| ActorMessage::SetReviewer { router, reply })
-            .await
+        self.set_reviewer_with_write(router, None).await
+    }
+
+    /// Coordinate an optional durable change with this update. See [`crate::RuntimeWrite`].
+    pub async fn set_reviewer_with_write(
+        &self,
+        router: Option<crate::approval::ApprovalRouter>,
+        write: Option<crate::RuntimeWrite>,
+    ) -> Result<(), CoreError> {
+        self.request(|reply| ActorMessage::SetReviewer {
+            router,
+            write,
+            reply,
+        })
+        .await
     }
     /// Stop an idle persisted actor and transfer its exclusive lease without unlocking.
     /// A stale projection or a busy actor leaves the current session running.
@@ -249,8 +265,21 @@ impl SessionHandle {
 
     /// 返回本次设置的确认事件，不向公共事件流重复投递。
     pub async fn apply_setting(&self, setting: LiveSetting) -> Result<AgentEvent, CoreError> {
-        self.request(|reply| ActorMessage::ApplySetting { setting, reply })
-            .await
+        self.apply_setting_with_write(setting, None).await
+    }
+
+    /// Coordinate an optional durable change with this update. See [`crate::RuntimeWrite`].
+    pub async fn apply_setting_with_write(
+        &self,
+        setting: LiveSetting,
+        write: Option<crate::RuntimeWrite>,
+    ) -> Result<AgentEvent, CoreError> {
+        self.request(|reply| ActorMessage::ApplySetting {
+            setting,
+            write,
+            reply,
+        })
+        .await
     }
 
     /// 等待分叉持久化并返回新的分支头。
@@ -430,10 +459,23 @@ impl SessionHandle {
         delivery: ReconfigureEvents,
         system_prompt: Option<String>,
     ) -> Result<Vec<AgentEvent>, CoreError> {
+        self.apply_runtime_update_with_write(spec, delivery, system_prompt, None)
+            .await
+    }
+
+    /// Coordinate an optional durable change with this update. See [`crate::RuntimeWrite`].
+    pub async fn apply_runtime_update_with_write(
+        &self,
+        spec: RuntimeReconfigSpec,
+        delivery: ReconfigureEvents,
+        system_prompt: Option<String>,
+        write: Option<crate::RuntimeWrite>,
+    ) -> Result<Vec<AgentEvent>, CoreError> {
         self.request(|reply| ActorMessage::Reconfigure {
             spec: Box::new(spec),
             delivery,
             system_prompt,
+            write,
             reply,
         })
         .await
