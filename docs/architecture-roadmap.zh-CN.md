@@ -27,10 +27,10 @@
 
 ### 控制流程
 
-1. CLI 从配置构造候选 Provider、沙箱、工具注册表、压缩器和策略。应用层将它们与运行时配置组合，选择提交方式。
-2. 显式选模通过 `reconfigure_with_events` 返回专属确认和需要显示的事件。同步修改模式和思考深度通过 `apply_setting` 取得本次确认。这些调用不再从公共事件流取走其他消息。
-3. 普通热重载通过 `reconfigure` 向公共事件流发布通知。Actor 在写入前一次性预留所需容量，容量不足时返回错误，消费积压后可重试。异步设置命令仍由公共事件流通知 TUI。
-4. 模型或提供商与策略模式同时变化时，单条 `ModelAndPolicyChanged` 记录承载两项变更。单项变更继续使用原有格式。CLI 在收到成功确认后发布配置和读后编辑规则。
+1. 客户端通过 `RuntimeChange` 在隔离状态中构造候选 Provider、沙箱、技能快照、工具注册表、压缩器、策略和系统提示词。应用层 `RuntimeServices::apply_with_prompt` 将它们与运行时配置组合，并经 `SessionHandle::apply_runtime_update` 单次提交给空闲 Actor。
+2. 显式选模通过 `ReconfigureEvents::Inline`（兼容入口 `reconfigure_with_events`）返回专属确认和需要显示的事件。同步修改模式和思考深度通过 `apply_setting` 取得本次确认。这些调用不再从公共事件流取走其他消息。
+3. 普通热重载通过 `ReconfigureEvents::Stream`（兼容入口 `reconfigure`）向公共事件流发布通知。Actor 在写入审计记录前统一校验启动锁、审批器兼容性和忙碌状态，并一次性预留所需事件容量；容量不足或日志写入失败时返回错误且不改变活跃状态。调用方已取消的排队变更会被直接跳过。异步设置命令仍由公共事件流通知 TUI。
+4. 模型或提供商与策略模式同时变化时，单条 `ModelAndPolicyChanged` 记录承载两项变更。单项变更继续使用原有格式。沙箱或记忆/技能变化引起的系统提示词更新随同一次提交生效；客户端仅在收到 Core 成功确认后发布新配置、技能快照和读后编辑规则。
 5. 分叉回退采用 Actor 基于启动锁和恢复选项计算的快照。重装适配器时禁止追加审计节点。回合中修改模式和思考深度的确认表示运行时已接受，日志仍延迟到工具结果之后写入。
 
 **兼容性**：新版本能读原有日志。旧版本无法识别含 `model_and_policy_changed` 的 JSONL，降级前保留备份。跨版本导出和恢复需要覆盖这类会话。
@@ -86,8 +86,9 @@
 | 场景 | 自动化检查 |
 | --- | --- |
 | 队列只剩一个空位，变更需要两条通知 | [Core 运行时测试](../crates/medal-core/src/runtime/tests.rs) 中的 `reconfiguration_is_atomic_and_does_not_wait_for_event_capacity` 验证普通提交失败时保留原状态，专属应答仍可成功 |
+| 启动锁拒绝、日志追加失败、提示词与模型同批提交 | [Core 运行时测试](../crates/medal-core/src/runtime/tests.rs) 中的 `runtime_update_preserves_launch_locks_and_commits_prompt_with_model` 与 `runtime_update_preserves_state_and_prompt_when_journal_append_fails` 验证失败不污染状态与日志 |
 | 同名模型换提供商并切换权限 | [JSONL 测试](../crates/medal-store/src/jsonl.rs) 中的 `combined_change_matches_incremental_index_and_replay` 比较增量索引和完整回放 |
-| 热重载被拒绝、旧确认滞留、历史会话缺少提供商 | [CLI 集成测试](../crates/medal-cli/tests/live_config_guardrails.rs) 验证运行时、配置、文件编辑规则和价格同步 |
+| 热重载被拒绝、排队取消、记忆刷新重试、历史会话缺少提供商 | [CLI 集成测试](../crates/medal-cli/tests/live_config_guardrails.rs) 与 [原生客户端测试](../crates/medal-bootstrap/tests/native_client.rs) 验证运行时、配置、技能快照、系统提示词、文件编辑规则和价格同步 |
 
 ```sh
 python3 scripts/check-workspace-deps.py

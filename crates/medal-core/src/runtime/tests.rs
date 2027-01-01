@@ -2429,7 +2429,15 @@ async fn runtime_update_preserves_launch_locks_and_commits_prompt_with_model() {
             ..model_b_spec()
         },
         RuntimeReconfigSpec {
+            policy: Some(PolicyEngine::safe_defaults().with_mode(PolicyMode::Yolo)),
+            ..model_b_spec()
+        },
+        RuntimeReconfigSpec {
             sandbox: Some((Arc::new(StubSandbox), false)),
+            ..model_b_spec()
+        },
+        RuntimeReconfigSpec {
+            sandbox: Some((Arc::new(StubSandbox), true)),
             ..model_b_spec()
         },
     ] {
@@ -2470,5 +2478,144 @@ async fn runtime_update_preserves_launch_locks_and_commits_prompt_with_model() {
     assert!(prompts[0].0.contains("saved suffix"));
     assert_eq!(prompts[1].0, "replacement");
     assert_eq!(handle.branch_state().await.unwrap().model, "model-b");
+    handle.shutdown().await.unwrap();
+}
+
+struct FailAppendStore {
+    inner: MemStore,
+    fail_next: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl SessionStore for FailAppendStore {
+    async fn append(&self, session_id: &SessionId, entry: &SessionEntry) -> Result<(), StoreError> {
+        if self
+            .fail_next
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(StoreError::Io {
+                message: "simulated journal write failure".to_owned(),
+            });
+        }
+        self.inner.append(session_id, entry).await
+    }
+
+    async fn load_entries(&self, session_id: &SessionId) -> Result<Vec<SessionEntry>, StoreError> {
+        self.inner.load_entries(session_id).await
+    }
+
+    async fn list_sessions(&self) -> Result<Vec<SessionMeta>, StoreError> {
+        self.inner.list_sessions().await
+    }
+}
+
+#[tokio::test]
+async fn runtime_update_preserves_state_and_prompt_when_journal_append_fails() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let store = Arc::new(FailAppendStore {
+        inner: MemStore(Mutex::new(BTreeMap::new())),
+        fail_next: AtomicBool::new(false),
+    });
+    let original_prompts = Arc::new(Mutex::new(Vec::new()));
+    let replacement_prompts = Arc::new(Mutex::new(Vec::new()));
+    let original_provider = Arc::new(CapturePromptProvider {
+        captured: Arc::clone(&original_prompts),
+        reply: "from-original",
+    });
+    let replacement_provider = Arc::new(CapturePromptProvider {
+        captured: Arc::clone(&replacement_prompts),
+        reply: "from-replacement",
+    });
+    let (handle, mut rx) = AgentRuntime::spawn_new(
+        RuntimeConfig::new("model-a", "original prompt", "."),
+        RuntimeDeps {
+            provider: original_provider,
+            store: Arc::clone(&store) as Arc<dyn SessionStore>,
+            sandbox: Arc::new(StubSandbox),
+            registry: Arc::new(ToolRegistry::new()),
+            policy: PolicyEngine::safe_defaults().with_mode(PolicyMode::Standard),
+            hooks: Vec::new(),
+            compactor: Arc::new(DeterministicCompactor),
+            estimator: Arc::new(HeuristicTokenEstimator),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        rx.recv().await,
+        Some(AgentEvent::SessionReady { .. })
+    ));
+
+    let id = handle.session_id();
+    let before = handle.branch_state().await.unwrap();
+    let entry_count = store.load_entries(&id).await.unwrap().len();
+
+    let candidate = || RuntimeReconfigSpec {
+        provider: Arc::clone(&replacement_provider) as Arc<dyn ModelProvider>,
+        policy: Some(PolicyEngine::safe_defaults().with_mode(PolicyMode::Plan)),
+        ..model_b_spec()
+    };
+
+    for delivery in [ReconfigureEvents::Stream, ReconfigureEvents::Inline] {
+        store.fail_next.store(true, Ordering::SeqCst);
+        let err = handle
+            .apply_runtime_update(candidate(), delivery, Some("rejected prompt".into()))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CoreError::Store(_)),
+            "unexpected error: {err}"
+        );
+        assert_eq!(handle.branch_state().await.unwrap(), before);
+        assert_eq!(store.load_entries(&id).await.unwrap().len(), entry_count);
+        assert!(rx.try_recv().is_err());
+    }
+
+    handle.prompt("after failed update").await.unwrap();
+    while let Some(event) = rx.recv().await {
+        if matches!(event, AgentEvent::TurnCompleted { .. }) {
+            break;
+        }
+    }
+    assert_eq!(original_prompts.lock().await.len(), 1);
+    assert_eq!(original_prompts.lock().await[0].0, "original prompt");
+    assert!(replacement_prompts.lock().await.is_empty());
+
+    let inline = handle
+        .apply_runtime_update(
+            candidate(),
+            ReconfigureEvents::Stream,
+            Some("committed prompt".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(inline.len(), 0);
+    assert!(matches!(
+        rx.recv().await,
+        Some(AgentEvent::ModelChanged {
+            previous,
+            current,
+        }) if previous == "model-a" && current == "model-b"
+    ));
+    assert!(matches!(
+        rx.recv().await,
+        Some(AgentEvent::PolicyModeChanged {
+            previous: PolicyMode::Standard,
+            current: PolicyMode::Plan,
+        })
+    ));
+
+    handle.prompt("after committed update").await.unwrap();
+    while let Some(event) = rx.recv().await {
+        if matches!(event, AgentEvent::TurnCompleted { .. }) {
+            break;
+        }
+    }
+    assert_eq!(replacement_prompts.lock().await.len(), 1);
+    assert_eq!(replacement_prompts.lock().await[0].0, "committed prompt");
+    let after = handle.branch_state().await.unwrap();
+    assert_eq!(after.model, "model-b");
+    assert_eq!(after.policy_mode, PolicyMode::Plan);
     handle.shutdown().await.unwrap();
 }
