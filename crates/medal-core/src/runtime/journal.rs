@@ -39,6 +39,38 @@ pub(super) struct SessionJournal {
 }
 
 impl SessionJournal {
+    /// Called only by the idle actor, which must exit immediately on success.
+    pub(super) async fn handoff(
+        &self,
+        head: Option<EntryId>,
+        entries: usize,
+    ) -> Result<super::PreparedSession, CoreError> {
+        let mut persistence = self.persistence.lock().await;
+        let mut state = self.state.write().await;
+        if state.head() != head || state.len() != entries || state.is_empty() {
+            return Err(CoreError::Config {
+                message: "session changed during reload; retry".into(),
+            });
+        }
+        if !matches!(*persistence, JournalPersistence::Persisted { .. }) {
+            return Err(CoreError::Config {
+                message: "session is not fully persisted".into(),
+            });
+        }
+        let JournalPersistence::Persisted { lease } = std::mem::replace(
+            &mut *persistence,
+            JournalPersistence::Deferred {
+                pending: VecDeque::new(),
+            },
+        ) else {
+            return Err(CoreError::Config {
+                message: "missing session lease".into(),
+            });
+        };
+        let state = std::mem::replace(&mut *state, SessionState::new(self.session_id));
+        super::PreparedSession::new(state, lease)
+    }
+
     pub(super) fn new(
         state: SessionState,
         store: Arc<dyn SessionStore>,

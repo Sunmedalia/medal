@@ -145,6 +145,21 @@ impl SessionActor {
             tokio::select! {
                 maybe_msg = self.cmd_rx.recv() => {
                     match maybe_msg {
+                        Some(ActorMessage::Handoff {head,entries,reply}) => {
+                            if reply.is_closed(){continue;}
+                            if self.active_task.is_some(){
+                                let _=reply.send(Err(CoreError::Config{message:"cannot reload a busy session".into()}));
+                                continue;
+                            }
+                            match self.journal.handoff(head,entries).await {
+                                Ok(prepared)=>{
+                                    self.shutdown_active_task().await;
+                                    let _=reply.send(Ok(prepared));
+                                    break;
+                                }
+                                Err(err)=>{let _=reply.send(Err(err));}
+                            }
+                        }
                         Some(ActorMessage::Shutdown { reply }) => {
                             self.shutdown_active_task().await;
                             shutdown_reply = Some(reply);
@@ -216,7 +231,11 @@ impl SessionActor {
                             let res = self.build_snapshot().await;
                             let _ = reply.send(res);
                         }
-                        Some(ActorMessage::ActiveBranch { reply }) => {
+                        Some(ActorMessage::ActiveBranch { require_idle,reply }) => {
+                            if require_idle && self.active_task.is_some(){
+                                let _=reply.send(Err(CoreError::Config{message:"cannot restore files during an active task".into()}));
+                                continue;
+                            }
                             let res = self
                                 .journal
                                 .with_state(|state| {
