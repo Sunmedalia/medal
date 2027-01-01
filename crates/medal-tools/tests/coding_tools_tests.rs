@@ -21,12 +21,14 @@ type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 struct TestSandbox {
     root: PathBuf,
+    split_stdout_lines: bool,
 }
 
 impl TestSandbox {
     fn new(root: &Path) -> TestResult<Self> {
         Ok(Self {
             root: std::fs::canonicalize(root)?,
+            split_stdout_lines: false,
         })
     }
 }
@@ -93,6 +95,7 @@ impl ExecutionSandbox for TestSandbox {
         let mut stdout_pipe = child.stdout.take();
         let mut stderr_pipe = child.stderr.take();
         let cb_out = Arc::clone(&on_chunk);
+        let split_lines = self.split_stdout_lines;
         let out_task = tokio::spawn(async move {
             let mut full = String::new();
             let mut buf = [0_u8; 1024];
@@ -102,7 +105,13 @@ impl ExecutionSandbox for TestSandbox {
                         break;
                     }
                     let s = String::from_utf8_lossy(&buf[..n]);
-                    cb_out(false, &s);
+                    if split_lines {
+                        for chunk in s.split_inclusive('\n') {
+                            cb_out(false, chunk);
+                        }
+                    } else {
+                        cb_out(false, &s);
+                    }
                     full.push_str(&s);
                 }
             }
@@ -1371,7 +1380,11 @@ async fn parallel_grep_glob_and_list_dir_support_multiline_no_ignore_and_aligned
 async fn shell_exec_injects_non_interactive_env_and_emits_multiline_progress() -> TestResult {
     let dir = tempdir()?;
     let root = std::fs::canonicalize(dir.path())?;
-    let sb: Arc<dyn ExecutionSandbox> = Arc::new(TestSandbox::new(&root)?);
+    // Exercise separate callbacks even if the OS coalesces the entire printf.
+    let sb: Arc<dyn ExecutionSandbox> = Arc::new(TestSandbox {
+        split_stdout_lines: true,
+        ..TestSandbox::new(&root)?
+    });
 
     let mut reg = ToolRegistry::new();
     register_coding_tools(&mut reg, None).await?;
