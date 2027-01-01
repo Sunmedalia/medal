@@ -165,8 +165,7 @@ impl AgentRuntime {
         }
 
         // 先捕获调用方基础思考配置作为旧日志回退基线，避免被恢复后的活跃分支 thinking 覆盖；
-        // 当 use_saved_thinking 为 false（调用方显式锁定 --effort）时，initial_thinking 保持 caller_thinking，
-        // 防止后续 /fork 回退到根节点保存的旧思考配置。
+        // 启动时的配置恢复由 use_saved_thinking 控制，回退时另由 lock_thinking_on_fork 控制。
         let caller_thinking = config.projection.thinking.clone();
         let initial_thinking = if config.use_saved_thinking {
             state.initial_thinking().cloned().unwrap_or(caller_thinking)

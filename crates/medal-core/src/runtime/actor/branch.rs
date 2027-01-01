@@ -112,7 +112,9 @@ impl SessionActor {
             })
             .await;
 
-        if !self.config.lock_thinking_on_fork && self.config.use_saved_thinking {
+        // A host may resolve saved thinking itself at startup. Only the live fork lock
+        // determines whether later rewinds can restore branch settings.
+        if !self.config.lock_thinking_on_fork {
             let next_thinking = after_thinking.unwrap_or_else(|| self.initial_thinking.clone());
             *self.thinking.write().await = next_thinking.clone();
             self.config.projection.thinking = next_thinking;

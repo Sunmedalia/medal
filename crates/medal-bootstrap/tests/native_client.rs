@@ -740,3 +740,137 @@ async fn forget_restore_works_in_plan_mode_and_is_blocked_in_read_only_mode() ->
     client.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn branch_sync_restores_live_settings_without_extra_history() -> TestResult {
+    for restore_effort in [true, false] {
+        let ws = tempdir()?;
+        let dir = tempdir()?;
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            text_step("before"),
+            text_step("after"),
+        ]));
+        let mut options = launch(ws.path(), dir.path(), provider)?;
+        options.config.resume.restore_effort = restore_effort;
+        options.config.resume.restore_mode = true;
+        options.config.thinking =
+            medal_core::ThinkingConfig::adaptive(medal_protocol::ReasoningEffort::Medium);
+        let mut client = Client::new_session(options).await?;
+        let initial = client.branch_state().await?;
+        assert_eq!(turn(&mut client, None).await?.0, "before");
+        let point = client.handle().rewind_points().await?.remove(0);
+        client.set_policy_mode(PolicyMode::Plan).await?;
+        client
+            .set_thinking(medal_core::ThinkingConfig::disabled())
+            .await?;
+        let store = JsonlSessionStore::new(dir.path());
+        let before = store.load_entries(&initial.session_id).await?.len();
+        client.rewind(&point, false).await?;
+        let state = client.branch_state().await?;
+        assert_eq!(state.head_entry_id, point.parent_entry_id);
+        assert_eq!(state.policy_mode, initial.policy_mode);
+        if restore_effort {
+            assert_eq!(state.thinking, initial.thinking);
+        } else {
+            assert!(!state.thinking.is_enabled());
+        }
+        assert_eq!(state.model, initial.model);
+        assert_eq!(
+            store.load_entries(&initial.session_id).await?.len(),
+            before + 1
+        );
+        assert_eq!(turn(&mut client, None).await?.0, "after");
+        client.shutdown().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn branch_sync_respects_model_capabilities_on_resume_and_rewind() -> TestResult {
+    let ws = tempdir()?;
+    let dir = tempdir()?;
+    let start = || {
+        launch(
+            ws.path(),
+            dir.path(),
+            Arc::new(ScriptedProvider::new(vec![])),
+        )
+    };
+    let mut options = start()?;
+    options.config.thinking =
+        medal_core::ThinkingConfig::adaptive(medal_protocol::ReasoningEffort::Medium);
+    let mut client = Client::new_session(options).await?;
+    turn(&mut client, None).await?;
+    let point = client.handle().rewind_points().await?.remove(0);
+    let id = client.handle().session_id();
+    client.shutdown().await;
+
+    let mut options = start()?;
+    options.config.catalog_entry.capabilities.supports_thinking = false;
+    options.config.resume.restore_model = false;
+    let mut resumed = Client::resume(options, id).await?;
+    assert!(!resumed.branch_state().await?.thinking.is_enabled());
+    resumed.rewind(&point, false).await?;
+    assert!(!resumed.branch_state().await?.thinking.is_enabled());
+    resumed.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn branch_sync_handles_unavailable_provider_without_retaining_stale_adapters() -> TestResult {
+    use medal_bootstrap::{
+        auth::AuthStore,
+        branch::{self, Host},
+        wiring::spawn_wired_session,
+    };
+
+    for terminal in [true, false] {
+        let ws = tempdir()?;
+        let dir = tempdir()?;
+        let provider = Arc::new(ScriptedProvider::new(vec![]));
+        let mut options = launch(ws.path(), dir.path(), provider.clone())?;
+        let cfg = &mut options.config;
+        cfg.model_id = "offline-branch-model".into();
+        cfg.catalog_entry.model_id.clone_from(&cfg.model_id);
+        cfg.catalog_entry.provider_id = "test-unknown".into();
+        cfg.policy_mode = PolicyMode::Yolo;
+        cfg.security.sandbox = None;
+        let mut wired = spawn_wired_session(cfg, provider, None, None).await?;
+        let state = wired.handle.branch_state().await?;
+        // Model the client adapters immediately after the actor moves to a different branch.
+        cfg.model_id = "previous-model".into();
+        cfg.policy_mode = PolicyMode::Standard;
+        cfg.sandbox_enabled = true;
+        if terminal {
+            let result = branch::sync(
+                &mut wired,
+                cfg,
+                None,
+                Host::Terminal {
+                    catalog: &mut ModelCatalog::builtin(),
+                    auth: &AuthStore::new(),
+                    global: None,
+                    project: None,
+                },
+            )
+            .await?;
+            assert_eq!(result.provider_ready, Some(false));
+            assert!(!result.warnings.is_empty());
+            assert_eq!(result.sandbox_before_yolo, Some(true));
+            assert!(!cfg.sandbox_enabled);
+            assert_eq!(cfg.model_id, state.model);
+            assert_eq!(cfg.policy_mode, state.policy_mode);
+            assert_eq!(
+                wired.handle.branch_state().await?.head_entry_id,
+                state.head_entry_id
+            );
+            wired.shutdown().await;
+        } else {
+            let result =
+                branch::sync(&mut wired, cfg, None, Host::Native(&mut options.options)).await;
+            assert!(result.is_err());
+            assert!(wired.handle.branch_state().await.is_err());
+        }
+    }
+    Ok(())
+}

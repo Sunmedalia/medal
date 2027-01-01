@@ -580,8 +580,8 @@ async fn handle_crossterm_burst(
 }
 
 async fn sync_fork_state_to_tui(ctx: &mut BridgeCtx, width: u16) -> Result<(), CliError> {
-    match ctx.ctrl.sync_after_fork_with_warnings().await {
-        Ok((_, warnings)) => {
+    match ctx.ctrl.sync_branch().await {
+        Ok(warnings) => {
             ctx.state.config.sandbox_enabled = ctx.ctrl.cfg.sandbox_enabled;
             ctx.state.apply_tui_event(
                 TuiEvent::PricingUpdated(ctx.ctrl.cfg.catalog_entry.pricing),
@@ -611,13 +611,17 @@ async fn sync_fork_state_to_tui(ctx: &mut BridgeCtx, width: u16) -> Result<(), C
 }
 
 /// 以 Actor 快照为权威值同步控制器模式与思考配置，防止较早入队的控制事件覆盖后续内联确认的新设置。
-fn sync_ctrl_from_snapshot(ctrl: &mut SessionController, snap: &medal_core::SessionStatus) {
-    ctrl.policy_mode = snap.policy_mode;
-    ctrl.cfg.policy_mode = snap.policy_mode;
-    if snap.policy_mode != PolicyMode::Plan {
-        ctrl.previous_non_plan_mode = Some(snap.policy_mode);
+fn sync_ctrl_settings(
+    ctrl: &mut SessionController,
+    mode: PolicyMode,
+    thinking: &medal_protocol::ThinkingConfig,
+) {
+    ctrl.policy_mode = mode;
+    ctrl.cfg.policy_mode = mode;
+    if mode != PolicyMode::Plan {
+        ctrl.previous_non_plan_mode = Some(mode);
     }
-    ctrl.cfg.thinking = snap.thinking.clone();
+    ctrl.cfg.thinking.clone_from(thinking);
 }
 
 async fn refresh_snapshot_after_batch(
@@ -628,7 +632,7 @@ async fn refresh_snapshot_after_batch(
     if !(ctx.state.is_busy() || ctx.state.compacting)
         && let Ok(snap) = ctx.ctrl.wired.handle.status().await
     {
-        sync_ctrl_from_snapshot(&mut ctx.ctrl, &snap);
+        sync_ctrl_settings(&mut ctx.ctrl, snap.policy_mode, &snap.thinking);
         ctx.state
             .apply_tui_event(TuiEvent::TodosUpdated(snap.todos.clone()), width);
         let info = build_session_info(&ctx.ctrl, &snap).await;
@@ -636,8 +640,8 @@ async fn refresh_snapshot_after_batch(
             .apply_tui_event(TuiEvent::SessionUpdated(info), width);
         return;
     }
-    if has_live_setting_event && let Ok(snap) = ctx.ctrl.wired.handle.status().await {
-        sync_ctrl_from_snapshot(&mut ctx.ctrl, &snap);
+    if has_live_setting_event && let Ok(snap) = ctx.ctrl.wired.handle.branch_state().await {
+        sync_ctrl_settings(&mut ctx.ctrl, snap.policy_mode, &snap.thinking);
     }
     let branch = current_git_branch_async(ctx.ctrl.cfg.workspace_root.clone()).await;
     ctx.state

@@ -25,3 +25,23 @@ pub fn compose_default_base_prompt_with_prefs(
         preferred_shell(),
     )
 }
+
+/// Rebuild sandbox instructions after a mode change, preserving user-supplied prompts.
+pub fn rebuild_default_system_prompt(cfg: &mut crate::config::ResolvedConfig) -> bool {
+    if !cfg.using_default_system_prompt {
+        return false;
+    }
+    cfg.base_system_prompt = compose_default_base_prompt_with_prefs(
+        &cfg.workspace_root,
+        cfg.sandbox_enabled,
+        &cfg.sandbox_prefs,
+        cfg.read_only,
+    );
+    cfg.system_prompt = crate::memory::compose_system_prompt_with_skills(
+        &cfg.base_system_prompt,
+        cfg.append_system_prompt.as_deref(),
+        &cfg.memory_files,
+        &cfg.skills,
+    );
+    true
+}

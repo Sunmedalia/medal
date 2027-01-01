@@ -50,7 +50,14 @@ pub fn build_provider_with_shared_client(
 pub fn build_provider_for_interactive(
     cfg: &ResolvedConfig,
 ) -> Result<(Arc<dyn ModelProvider>, bool), CliError> {
-    match build_provider(cfg) {
+    build_provider_for_interactive_with_shared(cfg, None)
+}
+
+pub fn build_provider_for_interactive_with_shared(
+    cfg: &ResolvedConfig,
+    shared_client: Option<reqwest::Client>,
+) -> Result<(Arc<dyn ModelProvider>, bool), CliError> {
+    match build_provider_with_shared_client(cfg, shared_client) {
         Ok(provider) => Ok((provider, true)),
         Err(CliError::Core(CoreError::Config { message }))
             if cfg.api_key.is_none()
