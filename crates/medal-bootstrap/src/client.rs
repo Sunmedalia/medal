@@ -330,7 +330,7 @@ impl SessionHost for NativeHost {
         &mut self.wired.events
     }
     async fn inspect(&self, from: usize, op: Operation) -> Result<Report, CliError> {
-        let mode = self.handle().tool_policy().await?.policy_mode;
+        let mode = self.handle().policy_mode().await?;
         crate::workspace::inspect(
             &self.launch.config,
             mode,
@@ -345,7 +345,7 @@ impl SessionHost for NativeHost {
         &mut self,
         mode: medal_protocol::PolicyMode,
     ) -> Result<AgentEvent, CliError> {
-        let prev_mode = self.handle().tool_policy().await?.policy_mode;
+        let prev_mode = self.handle().policy_mode().await?;
         if let PolicyChange::Reconfigure {
             sandbox_enabled,
             sandbox_before_yolo,
@@ -398,7 +398,7 @@ impl SessionHost for NativeHost {
         .await?)
     }
     async fn select_model(&mut self, model: &str) -> Result<Vec<AgentEvent>, CliError> {
-        let status = self.handle().status().await?;
+        let status = self.handle().branch_state().await?;
         let opts = &mut self.launch.options;
         let cfg = &mut self.launch.config;
         cfg.policy_mode = status.policy_mode;
@@ -446,7 +446,7 @@ impl SessionHost for NativeHost {
 
 impl NativeHost {
     async fn sync_branch(&mut self) -> Result<(), CliError> {
-        let status = self.handle().status().await?;
+        let status = self.handle().branch_state().await?;
         self.wired.head_entry_id = status.head_entry_id;
         self.wired.todo_store().set(status.todos);
         let opts = &mut self.launch.options;

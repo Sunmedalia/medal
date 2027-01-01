@@ -1923,6 +1923,15 @@ async fn assert_status_matches_snapshot(handle: &SessionHandle) -> SessionStatus
     let status = handle.status().await.unwrap();
     assert_eq!(handle.status().await.unwrap(), status);
     let full = handle.snapshot().await.unwrap();
+    let branch = handle.branch_state().await.unwrap();
+    assert_eq!(branch.session_id, full.session_id);
+    assert_eq!(branch.head_entry_id, full.head_entry_id);
+    assert_eq!(branch.model, full.model);
+    assert_eq!(branch.provider, full.provider);
+    assert_eq!(branch.policy_mode, full.policy_mode);
+    assert_eq!(branch.thinking, full.thinking);
+    assert_eq!(branch.todos, full.todos);
+    assert_eq!(handle.policy_mode().await.unwrap(), full.policy_mode);
     assert_eq!(status.context, full.context);
     assert_eq!(status.title, full.title);
     assert_eq!(status.head_entry_id, full.head_entry_id);
@@ -2162,6 +2171,10 @@ async fn repeated_status_skips_projection_only_for_stable_estimators() {
         let (handle, _rx) =
             control_session_with_estimator(Arc::new(DeterministicCompactor), estimator.clone())
                 .await;
+        let initial = estimator.calls.load(Ordering::Relaxed);
+        let branch = handle.branch_state().await.unwrap();
+        assert_eq!(handle.policy_mode().await.unwrap(), branch.policy_mode);
+        assert_eq!(estimator.calls.load(Ordering::Relaxed), initial);
         handle.status().await.unwrap();
         let before = estimator.calls.load(Ordering::Relaxed);
         assert!(before > 0);

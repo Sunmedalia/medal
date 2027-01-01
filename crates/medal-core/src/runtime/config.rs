@@ -401,6 +401,19 @@ impl fmt::Debug for RuntimeReconfigSpec {
     }
 }
 
+/// Effective branch settings used to resynchronize clients after a fork.
+/// Respects launch locks and live settings. Does not project messages or copy tool schemas.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchState {
+    pub session_id: SessionId,
+    pub head_entry_id: Option<EntryId>,
+    pub model: String,
+    pub provider: Option<String>,
+    pub policy_mode: PolicyMode,
+    pub thinking: ThinkingConfig,
+    pub todos: Vec<TodoItem>,
+}
+
 /// 会话运行时的只读全量状态快照（包括工具定义、回退点与审批详情）。
 #[derive(Debug, Clone)]
 pub struct SessionSnapshot {

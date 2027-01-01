@@ -58,8 +58,8 @@ pub use ports::{
     ToolProvider, TurnHookAction, UserQuestionBroker, UserQuestionHandle,
 };
 pub use runtime::{
-    AgentRuntime, LiveSetting, ModelSwitchSpec, PendingCompaction, PreparedSession, RuntimeConfig,
-    RuntimeDeps, RuntimeReconfigSpec, SessionHandle, SessionSnapshot, SessionStatus,
+    AgentRuntime, BranchState, LiveSetting, ModelSwitchSpec, PendingCompaction, PreparedSession,
+    RuntimeConfig, RuntimeDeps, RuntimeReconfigSpec, SessionHandle, SessionSnapshot, SessionStatus,
     SessionToolPolicy,
 };
 pub use scheduler::{ExecutionBatch, partition_tool_calls};
