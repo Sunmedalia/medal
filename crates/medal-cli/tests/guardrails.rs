@@ -627,15 +627,23 @@ fn resume_applies_system_prompt_flags_for_this_invocation_only() -> TestResult {
     let ws = tempdir()?;
     let server = TcpListener::bind("127.0.0.1:0")?;
     let url = format!("http://{}/v1", server.local_addr()?);
+    let skills = medal_cli::skills::format_skills_catalog(&medal_cli::skills::builtin_skills());
+    let with_skills = |base: &str| {
+        if skills.is_empty() {
+            base.to_owned()
+        } else {
+            format!("{base}\n\n{skills}")
+        }
+    };
     for (args, expected) in [
-        (vec!["--system-prompt", "original"], "original"),
+        (vec!["--system-prompt", "original"], with_skills("original")),
         (
             vec!["--continue", "--system-prompt", "replacement"],
-            "replacement",
+            with_skills("replacement"),
         ),
         (
             vec!["--continue", "--append-system-prompt", "extra"],
-            "original\n\nextra",
+            format!("{}\n\nextra", with_skills("original")),
         ),
         (
             vec![
@@ -645,12 +653,12 @@ fn resume_applies_system_prompt_flags_for_this_invocation_only() -> TestResult {
                 "--append-system-prompt",
                 "extra",
             ],
-            "replacement\n\nextra",
+            with_skills("replacement\n\nextra"),
         ),
-        (vec!["--continue"], "original"),
+        (vec!["--continue"], with_skills("original")),
     ] {
         let mut child = isolated_cli(ws.path())
-            .args(["--base-url", &url, "-m", "deepseek-flash", "--no-skills"])
+            .args(["--base-url", &url, "-m", "deepseek-flash"])
             .args(args)
             .args(["run", "test"])
             .spawn()?;
