@@ -231,6 +231,9 @@ impl SessionActor {
                             self.handle_auto_rename(title).await;
                         }
                         Some(ActorMessage::SetReviewer {router, reply}) => {
+                            if reply.is_closed() {
+                                continue;
+                            }
                             let _ = reply.send(self.set_reviewer(router).await);
                         }
                         Some(ActorMessage::ClearApprovals {reply}) => {
@@ -244,9 +247,15 @@ impl SessionActor {
                             }
                         }
                         Some(ActorMessage::ApplySetting { setting, reply }) => {
+                            if reply.is_closed() {
+                                continue;
+                            }
                             let _ = reply.send(self.apply_setting(setting).await);
                         }
                         Some(ActorMessage::SwitchModel { spec, reply }) => {
+                            if reply.is_closed() {
+                                continue;
+                            }
                             let res = self.handle_switch_model(*spec).await;
                             let _ = reply.send(res);
                         }

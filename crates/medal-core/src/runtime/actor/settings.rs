@@ -1,7 +1,24 @@
+use super::reconfigure::reviewer_conflicts_with;
 use super::{
     ActiveTask, AgentEvent, CoreError, EntryPayload, ErrorCode, LiveSetting, PolicyMode,
-    SessionActor, map_error_code,
+    SessionActor, ThinkingConfig, map_error_code,
 };
+
+enum PreparedSettingTarget {
+    PolicyMode {
+        previous: PolicyMode,
+        current: PolicyMode,
+    },
+    Thinking(ThinkingConfig),
+}
+
+struct PreparedSetting {
+    defer: bool,
+    audit_entry: EntryPayload,
+    event: AgentEvent,
+    target: PreparedSettingTarget,
+}
+
 impl SessionActor {
     pub(super) async fn set_reviewer(
         &mut self,
@@ -13,14 +30,8 @@ impl SessionActor {
             });
         }
         let mut policy = self.policy.write().await;
-        if router.is_some()
-            && (!self.config.sandbox_enabled
-                || !self.deps.sandbox.is_os_sandboxed()
-                || matches!(
-                    policy.mode(),
-                    PolicyMode::Yolo | PolicyMode::BypassApprovals
-                ))
-        {
+        let os_sandboxed = self.config.sandbox_enabled && self.deps.sandbox.is_os_sandboxed();
+        if router.is_some() && reviewer_conflicts_with(policy.mode(), os_sandboxed) {
             return Err(CoreError::Config {
                 message:
                     "delegated approval requires OS isolation and standard, auto-edit or plan mode"
@@ -144,13 +155,21 @@ impl SessionActor {
         &mut self,
         setting: LiveSetting,
     ) -> Result<AgentEvent, CoreError> {
+        let prepared = self.prepare_live_setting(setting).await?;
+        self.commit_live_setting(prepared).await
+    }
+
+    async fn prepare_live_setting(
+        &self,
+        setting: LiveSetting,
+    ) -> Result<PreparedSetting, CoreError> {
         if matches!(self.active_task, Some(ActiveTask::Compaction(_))) {
             return Err(CoreError::Config {
                 message: "cannot change settings while compaction is active".to_owned(),
             });
         }
         let defer = matches!(self.active_task, Some(ActiveTask::Turn(_)));
-        let event = match setting {
+        match setting {
             LiveSetting::PolicyMode(mode) => {
                 if self.approvals.router.is_some()
                     && matches!(mode, PolicyMode::Yolo | PolicyMode::BypassApprovals)
@@ -159,56 +178,71 @@ impl SessionActor {
                         message: "switch to /approver human before bypassing approvals".into(),
                     });
                 }
-                if self.config.read_only_locked && mode != PolicyMode::Plan {
-                    return Err(CoreError::Config {
-                        message: "cannot change mode under --sandbox read-only".to_owned(),
-                    });
-                }
-                if self.config.sandbox_locked_on && mode == PolicyMode::Yolo {
-                    return Err(CoreError::Config {
-                        message: "cannot enable YOLO mode because OS sandbox is locked on"
-                            .to_owned(),
-                    });
-                }
+                self.launch_locks().validate_live_mode(mode)?;
                 let previous = self.policy.read().await.mode();
+                Ok(PreparedSetting {
+                    defer,
+                    audit_entry: EntryPayload::PolicyModeChanged {
+                        previous,
+                        current: mode,
+                    },
+                    event: AgentEvent::PolicyModeChanged {
+                        previous,
+                        current: mode,
+                    },
+                    target: PreparedSettingTarget::PolicyMode {
+                        previous,
+                        current: mode,
+                    },
+                })
+            }
+            LiveSetting::Thinking(thinking) => Ok(PreparedSetting {
+                defer,
+                audit_entry: EntryPayload::ThinkingChanged {
+                    thinking: thinking.clone(),
+                },
+                event: AgentEvent::ThinkingChanged {
+                    thinking: thinking.clone(),
+                },
+                target: PreparedSettingTarget::Thinking(thinking),
+            }),
+        }
+    }
+
+    async fn commit_live_setting(
+        &mut self,
+        prepared: PreparedSetting,
+    ) -> Result<AgentEvent, CoreError> {
+        if !prepared.defer {
+            self.journal.append_payload(prepared.audit_entry).await?;
+        }
+        self.apply_prepared_setting(prepared.defer, prepared.target)
+            .await;
+        Ok(prepared.event)
+    }
+
+    async fn apply_prepared_setting(&mut self, defer: bool, target: PreparedSettingTarget) {
+        match target {
+            PreparedSettingTarget::PolicyMode { previous, current } => {
                 if defer {
                     match &mut self.pending_policy_mode {
-                        Some((_, cur)) => *cur = mode,
-                        None => self.pending_policy_mode = Some((previous, mode)),
+                        Some((_, cur)) => *cur = current,
+                        None => self.pending_policy_mode = Some((previous, current)),
                     }
-                } else {
-                    self.journal
-                        .append_payload(EntryPayload::PolicyModeChanged {
-                            previous,
-                            current: mode,
-                        })
-                        .await?;
                 }
-                self.policy.write().await.set_mode(mode);
+                self.policy.write().await.set_mode(current);
                 self.policy_revision
                     .send_modify(|rev| *rev = rev.wrapping_add(1));
-                AgentEvent::PolicyModeChanged {
-                    previous,
-                    current: mode,
-                }
             }
-            LiveSetting::Thinking(thinking) => {
+            PreparedSettingTarget::Thinking(thinking) => {
                 if defer {
                     self.pending_thinking = Some(thinking.clone());
-                } else {
-                    self.journal
-                        .append_payload(EntryPayload::ThinkingChanged {
-                            thinking: thinking.clone(),
-                        })
-                        .await?;
                 }
                 self.config.projection.thinking = thinking.clone();
-                *self.thinking.write().await = thinking.clone();
-                AgentEvent::ThinkingChanged { thinking }
+                *self.thinking.write().await = thinking;
             }
-        };
+        }
         self.invalidate_usage_anchor().await;
-        Ok(event)
     }
 
     pub(super) async fn handle_update_system_prompt(

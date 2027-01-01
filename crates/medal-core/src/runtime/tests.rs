@@ -2619,3 +2619,424 @@ async fn runtime_update_preserves_state_and_prompt_when_journal_append_fails() {
     assert_eq!(after.policy_mode, PolicyMode::Plan);
     handle.shutdown().await.unwrap();
 }
+
+struct OsStubSandbox;
+
+#[async_trait]
+impl ExecutionSandbox for OsStubSandbox {
+    fn is_os_sandboxed(&self) -> bool {
+        true
+    }
+
+    fn validate_path(&self, path: &Path, _access: PathAccess) -> Result<PathBuf, SandboxError> {
+        Ok(path.to_path_buf())
+    }
+
+    async fn exec(
+        &self,
+        _spec: CommandSpec,
+        _cancel: CancellationToken,
+    ) -> Result<CommandOutput, SandboxError> {
+        Ok(CommandOutput {
+            exit_code: Some(0),
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: false,
+        })
+    }
+}
+
+struct StaticReviewer(&'static str);
+
+#[async_trait]
+impl crate::approval::ApprovalProvider for StaticReviewer {
+    fn name(&self) -> &str {
+        self.0
+    }
+
+    async fn review(
+        &self,
+        request: &crate::approval::ApprovalRequest<'_>,
+    ) -> Result<(crate::approval::ReviewResponse, TokenUsage), crate::approval::ReviewError> {
+        Ok((
+            crate::approval::ReviewResponse {
+                version: 1,
+                approval_id: request.approval_id,
+                decision: crate::approval::ReviewDecision::ApproveOnce,
+                reason: "ok".into(),
+                suggestion: None,
+            },
+            TokenUsage::default(),
+        ))
+    }
+}
+
+struct AlwaysToolCallProvider;
+
+#[async_trait]
+impl ModelProvider for AlwaysToolCallProvider {
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities::default()
+    }
+
+    async fn stream(
+        &self,
+        _request: ModelRequest,
+    ) -> Result<
+        crate::ports::BoxStream<'static, Result<ModelStreamEvent, ProviderError>>,
+        ProviderError,
+    > {
+        let call_id = ToolCallId::new("call-loop").unwrap();
+        Ok(Box::pin(stream::iter(vec![
+            Ok(ModelStreamEvent::ToolCallStart {
+                id: call_id.clone(),
+                name: "unknown_tool".to_owned(),
+            }),
+            Ok(ModelStreamEvent::ToolCallArgsDelta {
+                id: call_id.clone(),
+                delta: "{}".to_owned(),
+            }),
+            Ok(ModelStreamEvent::ToolCallEnd { id: call_id }),
+            Ok(ModelStreamEvent::Done {
+                stop_reason: StopReason::ToolUse,
+            }),
+        ])))
+    }
+}
+
+#[tokio::test]
+async fn switch_model_preserves_limits_and_state_on_journal_failure() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let store = Arc::new(FailAppendStore {
+        inner: MemStore(Mutex::new(BTreeMap::new())),
+        fail_next: AtomicBool::new(false),
+    });
+    let mut cfg = RuntimeConfig::new("model-a", "sys", ".").with_provider("anthropic");
+    cfg.max_turn_steps = Some(1);
+    cfg.synthesize_on_max_steps = false;
+    let (handle, mut rx) = AgentRuntime::spawn_new(
+        cfg,
+        RuntimeDeps {
+            provider: Arc::new(FixedProvider("orig")),
+            store: Arc::clone(&store) as Arc<dyn SessionStore>,
+            sandbox: Arc::new(StubSandbox),
+            registry: Arc::new(ToolRegistry::new()),
+            policy: PolicyEngine::safe_defaults(),
+            hooks: Vec::new(),
+            compactor: Arc::new(DeterministicCompactor),
+            estimator: Arc::new(HeuristicTokenEstimator),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        rx.recv().await,
+        Some(AgentEvent::SessionReady { .. })
+    ));
+
+    let before = handle.branch_state().await.unwrap();
+    store.fail_next.store(true, Ordering::SeqCst);
+    let err = handle
+        .switch_model(ModelSwitchSpec {
+            model_id: "model-b".to_owned(),
+            provider_id: Some("openai".to_owned()),
+            provider: Arc::new(AlwaysToolCallProvider),
+            compactor: Arc::new(DeterministicCompactor),
+            budget: ContextBudget::default(),
+            max_tokens: 4096,
+            thinking: ThinkingConfig::disabled(),
+            cache_ttl: CacheTtl::Standard,
+            registry: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Store(_)));
+    assert_eq!(handle.branch_state().await.unwrap(), before);
+    assert!(rx.try_recv().is_err());
+
+    handle
+        .switch_model(ModelSwitchSpec {
+            model_id: "model-b".to_owned(),
+            provider_id: Some("openai".to_owned()),
+            provider: Arc::new(AlwaysToolCallProvider),
+            compactor: Arc::new(DeterministicCompactor),
+            budget: ContextBudget::default(),
+            max_tokens: 4096,
+            thinking: ThinkingConfig::disabled(),
+            cache_ttl: CacheTtl::Standard,
+            registry: None,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        rx.recv().await,
+        Some(AgentEvent::ModelChanged {
+            previous,
+            current,
+        }) if previous == "model-a" && current == "model-b"
+    ));
+
+    // max_turn_steps = Some(1) must survive ModelSwitchSpec (LimitsPatch is None).
+    handle.prompt("loop").await.unwrap();
+    let mut stop = None;
+    while let Some(event) = rx.recv().await {
+        if let AgentEvent::TurnCompleted { stop_reason, .. } = event {
+            stop = Some(stop_reason);
+            break;
+        }
+    }
+    assert_eq!(stop, Some(StopReason::MaxSteps));
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn apply_setting_preserves_live_state_when_journal_append_fails() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let store = Arc::new(FailAppendStore {
+        inner: MemStore(Mutex::new(BTreeMap::new())),
+        fail_next: AtomicBool::new(false),
+    });
+    let mut cfg = RuntimeConfig::new("model-a", "sys", ".");
+    cfg.projection.thinking = ThinkingConfig::adaptive(medal_protocol::ReasoningEffort::Medium);
+    let (handle, mut rx) = AgentRuntime::spawn_new(
+        cfg,
+        RuntimeDeps {
+            provider: Arc::new(FixedProvider("ok")),
+            store: Arc::clone(&store) as Arc<dyn SessionStore>,
+            sandbox: Arc::new(StubSandbox),
+            registry: Arc::new(ToolRegistry::new()),
+            policy: PolicyEngine::safe_defaults().with_mode(PolicyMode::Standard),
+            hooks: Vec::new(),
+            compactor: Arc::new(DeterministicCompactor),
+            estimator: Arc::new(HeuristicTokenEstimator),
+        },
+    )
+    .await
+    .unwrap();
+    let _ = rx.recv().await;
+    let id = handle.session_id();
+    let before = handle.branch_state().await.unwrap();
+    let entry_count = store.load_entries(&id).await.unwrap().len();
+
+    store.fail_next.store(true, Ordering::SeqCst);
+    let err = handle
+        .apply_setting(LiveSetting::PolicyMode(PolicyMode::Plan))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Store(_)));
+    assert_eq!(handle.branch_state().await.unwrap(), before);
+    assert_eq!(store.load_entries(&id).await.unwrap().len(), entry_count);
+
+    store.fail_next.store(true, Ordering::SeqCst);
+    let err = handle
+        .apply_setting(LiveSetting::Thinking(ThinkingConfig::disabled()))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Store(_)));
+    assert_eq!(handle.branch_state().await.unwrap(), before);
+    assert_eq!(store.load_entries(&id).await.unwrap().len(), entry_count);
+
+    handle
+        .apply_setting(LiveSetting::PolicyMode(PolicyMode::Plan))
+        .await
+        .unwrap();
+    handle
+        .apply_setting(LiveSetting::Thinking(ThinkingConfig::disabled()))
+        .await
+        .unwrap();
+    let after = handle.branch_state().await.unwrap();
+    assert_eq!(after.policy_mode, PolicyMode::Plan);
+    assert!(!after.thinking.is_enabled());
+    assert_eq!(
+        store.load_entries(&id).await.unwrap().len(),
+        entry_count + 2
+    );
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn reconfigure_preserves_session_approvals_on_failure_and_clears_on_reviewer_change() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let store = Arc::new(FailAppendStore {
+        inner: MemStore(Mutex::new(BTreeMap::new())),
+        fail_next: AtomicBool::new(false),
+    });
+    let mut policy = PolicyEngine::safe_defaults().with_mode(PolicyMode::Standard);
+    policy.approve_for_session("write_file");
+    let (handle, mut rx) = AgentRuntime::spawn_new(
+        RuntimeConfig::new("model-a", "sys", "."),
+        RuntimeDeps {
+            provider: Arc::new(FixedProvider("ok")),
+            store: Arc::clone(&store) as Arc<dyn SessionStore>,
+            sandbox: Arc::new(OsStubSandbox),
+            registry: Arc::new(ToolRegistry::new()),
+            policy,
+            hooks: Vec::new(),
+            compactor: Arc::new(DeterministicCompactor),
+            estimator: Arc::new(HeuristicTokenEstimator),
+        },
+    )
+    .await
+    .unwrap();
+    let _ = rx.recv().await;
+    let router = crate::approval::ApprovalRouter {
+        provider: Arc::new(StaticReviewer("test-reviewer")),
+        timeout: Duration::from_secs(5),
+        human_fallback: Vec::new(),
+    };
+
+    // Journal failure must NOT clear session approvals even when a reviewer change was staged.
+    store.fail_next.store(true, Ordering::SeqCst);
+    let err = handle
+        .apply_runtime_update(
+            RuntimeReconfigSpec {
+                policy: Some(PolicyEngine::safe_defaults().with_mode(PolicyMode::AutoEdit)),
+                reviewer: Some(Some(router.clone())),
+                ..model_b_spec()
+            },
+            ReconfigureEvents::Inline,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Store(_)));
+    let tp = handle.tool_policy().await.unwrap();
+    assert_eq!(tp.policy_mode, PolicyMode::Standard);
+    assert!(tp.session_approved_tools.contains("write_file"));
+
+    // Policy change without a reviewer change carries session approvals forward.
+    handle
+        .apply_runtime_update(
+            RuntimeReconfigSpec {
+                policy: Some(PolicyEngine::safe_defaults().with_mode(PolicyMode::AutoEdit)),
+                ..model_b_spec()
+            },
+            ReconfigureEvents::Inline,
+            None,
+        )
+        .await
+        .unwrap();
+    let tp = handle.tool_policy().await.unwrap();
+    assert_eq!(tp.policy_mode, PolicyMode::AutoEdit);
+    assert!(tp.session_approved_tools.contains("write_file"));
+
+    // Installing a new reviewer clears session approvals after commit.
+    handle
+        .apply_runtime_update(
+            RuntimeReconfigSpec {
+                policy: Some(PolicyEngine::safe_defaults().with_mode(PolicyMode::AutoEdit)),
+                reviewer: Some(Some(router)),
+                ..model_b_spec()
+            },
+            ReconfigureEvents::Inline,
+            None,
+        )
+        .await
+        .unwrap();
+    let tp = handle.tool_policy().await.unwrap();
+    assert_eq!(tp.session_approved_tools.len(), 0);
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn reconfigure_provider_only_change_and_branch_restore_follow_audit_contract() {
+    let store = Arc::new(MemStore(Mutex::new(BTreeMap::new())));
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let provider = Arc::new(CapturePromptProvider {
+        captured: Arc::clone(&captured),
+        reply: "ok",
+    });
+    let (handle, mut rx) = AgentRuntime::spawn_new(
+        RuntimeConfig::new("shared-model", "initial", ".").with_provider("openai"),
+        RuntimeDeps {
+            provider: provider.clone(),
+            store: Arc::clone(&store) as Arc<dyn SessionStore>,
+            sandbox: Arc::new(StubSandbox),
+            registry: Arc::new(ToolRegistry::new()),
+            policy: PolicyEngine::safe_defaults().with_mode(PolicyMode::Standard),
+            hooks: Vec::new(),
+            compactor: Arc::new(DeterministicCompactor),
+            estimator: Arc::new(HeuristicTokenEstimator),
+        },
+    )
+    .await
+    .unwrap();
+    let _ = rx.recv().await;
+    let id = handle.session_id();
+
+    // 1. Hot reload: same model ID, different provider + policy mode -> combined journal entry,
+    //    only PolicyModeChanged emitted (no duplicate ModelChanged event).
+    handle
+        .apply_runtime_update(
+            RuntimeReconfigSpec {
+                model_id: "shared-model".to_owned(),
+                provider_id: Some("openrouter".to_owned()),
+                provider: provider.clone(),
+                policy: Some(PolicyEngine::safe_defaults().with_mode(PolicyMode::AutoEdit)),
+                ..model_b_spec()
+            },
+            ReconfigureEvents::Stream,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        rx.recv().await,
+        Some(AgentEvent::PolicyModeChanged {
+            previous: PolicyMode::Standard,
+            current: PolicyMode::AutoEdit,
+        })
+    ));
+    assert!(rx.try_recv().is_err());
+    let entries = store.load_entries(&id).await.unwrap();
+    assert!(matches!(
+        entries.last().map(|e| &e.payload),
+        Some(EntryPayload::ModelAndPolicyChanged {
+            previous,
+            current,
+            provider: Some(p),
+            previous_mode: PolicyMode::Standard,
+            current_mode: PolicyMode::AutoEdit,
+        }) if previous == "shared-model" && current == "shared-model" && p == "openrouter"
+    ));
+
+    // 2. Branch restore: record_audit_entries=false updates model, clears stale provider,
+    //    switches policy and prompt with zero audit entries and zero events.
+    let count_before_restore = entries.len();
+    handle
+        .apply_runtime_update(
+            RuntimeReconfigSpec {
+                model_id: "restored-model".to_owned(),
+                provider_id: None,
+                provider,
+                policy: Some(PolicyEngine::safe_defaults().with_mode(PolicyMode::Plan)),
+                record_audit_entries: false,
+                ..model_b_spec()
+            },
+            ReconfigureEvents::Stream,
+            Some("restored prompt".into()),
+        )
+        .await
+        .unwrap();
+    assert!(rx.try_recv().is_err());
+    assert_eq!(
+        store.load_entries(&id).await.unwrap().len(),
+        count_before_restore
+    );
+    let state = handle.branch_state().await.unwrap();
+    assert_eq!(state.model, "restored-model");
+    assert_eq!(state.provider, None);
+    assert_eq!(state.policy_mode, PolicyMode::Plan);
+
+    handle.prompt("check prompt").await.unwrap();
+    while let Some(event) = rx.recv().await {
+        if matches!(event, AgentEvent::TurnCompleted { .. }) {
+            break;
+        }
+    }
+    assert_eq!(captured.lock().await[0].0, "restored prompt");
+    handle.shutdown().await.unwrap();
+}
