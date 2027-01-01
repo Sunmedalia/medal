@@ -42,6 +42,8 @@ pub struct SessionState {
     positions: HashMap<EntryId, usize>,
     /// 从根到 HEAD 的物理下标，普通追加仅压入一个下标。
     active: Vec<usize>,
+    /// 活跃分支上的任务更新，按物理下标排序。压缩摘要只读取覆盖范围内的最后一次更新。
+    active_todo_updates: Vec<usize>,
     /// 当前活跃分支的尖端指针（`HEAD`）。
     head: Option<EntryId>,
     /// 从 `SessionCreated` 根节点或最新 `ModelChanged` 节点提取的当前模型名。
@@ -80,6 +82,7 @@ impl SessionState {
             entries: Vec::new(),
             positions: HashMap::new(),
             active: Vec::new(),
+            active_todo_updates: Vec::new(),
             head: None,
             model: None,
             initial_model: None,
@@ -268,9 +271,19 @@ impl SessionState {
         self.head = Some(branch_switch_target.unwrap_or(id));
         let rebuild = branch_switch_target.is_some() || jumped_branch;
         if !rebuild {
-            self.active.push(index);
+            self.push_active(index);
         }
         Ok(rebuild)
+    }
+
+    fn push_active(&mut self, index: usize) {
+        self.active.push(index);
+        if matches!(
+            self.entries[index].payload,
+            EntryPayload::TodoListUpdated { .. }
+        ) {
+            self.active_todo_updates.push(index);
+        }
     }
 
     fn apply_metadata(&mut self, payload: &EntryPayload) {
@@ -384,13 +397,15 @@ impl SessionState {
     fn recompute_active_branch_metadata(&mut self) {
         // apply 只接受已存在的父节点并拒绝重复 ID，父下标严格递减，无需逐次构建防环集合。
         self.active.clear();
+        self.active_todo_updates.clear();
         let mut cursor = self.head;
         while let Some(id) = cursor {
             let index = self.positions[&id];
-            self.active.push(index);
+            self.push_active(index);
             cursor = self.entries[index].parent_id;
         }
         self.active.reverse();
+        self.active_todo_updates.reverse();
         let meta = medal_protocol::derive_active_branch_meta(self.active_entries());
         self.model = meta.model;
         self.provider = meta.provider;
@@ -411,6 +426,32 @@ impl SessionState {
     /// 返回从根至 HEAD 的活跃路径，保留原接口以兼容已有调用方。
     pub fn active_branch(&self) -> Result<Vec<&SessionEntry>, StateError> {
         Ok(self.active_entries().collect())
+    }
+
+    /// 父节点必须先于子节点落盘，故只需在当前分支上二分，不能直接使用全局日志下标。
+    pub(crate) fn active_position(&self, id: EntryId) -> Option<usize> {
+        self.active.binary_search(self.positions.get(&id)?).ok()
+    }
+
+    pub(crate) fn active_suffix(&self, start: usize) -> Vec<&SessionEntry> {
+        self.active[start..]
+            .iter()
+            .map(|&i| &self.entries[i])
+            .collect()
+    }
+
+    pub(crate) fn todos_before(&self, start: usize) -> Option<&[TodoItem]> {
+        let limit = self
+            .active
+            .get(start)
+            .copied()
+            .unwrap_or(self.entries.len());
+        let count = self.active_todo_updates.partition_point(|&i| i < limit);
+        let last = self.active_todo_updates.get(count.checked_sub(1)?)?;
+        match &self.entries[*last].payload {
+            EntryPayload::TodoListUpdated { items } => Some(items),
+            _ => None,
+        }
     }
 
     /// 查找当前活跃分支上最新的一条 [`EntryPayload::CompactionCheckpoint`]（如有）。

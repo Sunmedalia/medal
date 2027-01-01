@@ -39,26 +39,88 @@ pub(crate) fn project_messages_slice(
         prune_end_idx = Some(prune_end_idx.map_or(ext_pos, |cur| cur.max(ext_pos)));
     }
 
-    let mut messages = Vec::new();
-    if let Some(summary) = summary_text {
-        let compacted_todos = find_latest_todos_in_slice(&refs[..start_idx])
+    let summary = summary_text.map(|text| {
+        let todos = find_latest_todos_in_slice(&refs[..start_idx])
             .or_else(|| (!pre_checkpoint_todos.is_empty()).then_some(pre_checkpoint_todos));
-        messages.push(build_compaction_summary_message(summary, compacted_todos));
-    }
+        (text, todos)
+    });
+    project_messages(
+        &refs[start_idx..],
+        summary,
+        prune_end_idx.map(|end| end - start_idx),
+        None,
+    )
+    .0
+}
 
+/// Only materialize the retained tail. The checkpoint itself can follow retained
+/// messages, so its position is not the boundary for a sliding compaction.
+pub(super) struct ActiveWindow<'a> {
+    pub(super) entries: Vec<&'a SessionEntry>,
+    pub(super) start: usize,
+    pub(super) checkpoint: Option<(EntryId, &'a str)>,
+}
+
+impl<'a> ActiveWindow<'a> {
+    pub(super) fn new(state: &'a SessionState) -> Result<Self, crate::StateError> {
+        let (start, checkpoint) = match state.latest_compaction()? {
+            Some(SessionEntry {
+                id,
+                payload:
+                    EntryPayload::CompactionCheckpoint {
+                        summary,
+                        covers_up_to,
+                        ..
+                    },
+                ..
+            }) => {
+                // Legacy checkpoints can reference an entry absent from this branch.
+                let covered = state
+                    .active_position(*covers_up_to)
+                    .or_else(|| state.active_position(*id))
+                    .ok_or(crate::StateError::UnknownEntry(*id))?;
+                (covered + 1, Some((*id, summary.as_str())))
+            }
+            _ => (0, None),
+        };
+        Ok(Self {
+            entries: state.active_suffix(start),
+            start,
+            checkpoint,
+        })
+    }
+}
+
+/// Live requests and cache-warm compaction prefixes must agree byte for byte.
+pub(super) fn project_messages(
+    branch: &[&SessionEntry],
+    summary: Option<(&str, Option<&[TodoItem]>)>,
+    prune_end_idx: Option<usize>,
+    anchor_min_idx: Option<usize>,
+) -> (Vec<Message>, Option<(usize, u64)>) {
+    let mut messages = Vec::new();
+    if let Some((text, todos)) = summary {
+        messages.push(build_compaction_summary_message(text, todos));
+    }
     let mut tool_call_hints: HashMap<ToolCallId, String> = HashMap::new();
-    for (idx, entry) in refs.iter().enumerate().skip(start_idx) {
+    let mut usage_anchor: Option<(usize, u64)> = None;
+
+    for (idx, entry) in branch.iter().enumerate() {
         match &entry.payload {
             EntryPayload::UserMessage { content } => {
                 append_tool_results(&mut messages, Vec::new());
                 messages.push(Message::new(Role::User, content.clone()));
             }
-            EntryPayload::AssistantMessage { content, .. } => {
+            EntryPayload::AssistantMessage { content, usage, .. } => {
                 append_tool_results(&mut messages, Vec::new());
                 if prune_end_idx.is_some_and(|end| idx <= end) {
                     record_tool_call_hints(content, &mut tool_call_hints);
                 }
-                let _ = push_assistant_message(&mut messages, content.clone());
+                let msg_idx = push_assistant_message(&mut messages, content.clone());
+                let actual_input = usage.total_input_tokens();
+                if actual_input > 0 && anchor_min_idx.is_none_or(|min_idx| idx > min_idx) {
+                    usage_anchor = Some((msg_idx, actual_input));
+                }
             }
             EntryPayload::ToolResults { results, .. } => {
                 let effective_results = if prune_end_idx.is_some_and(|end| idx <= end) {
@@ -68,12 +130,21 @@ pub(crate) fn project_messages_slice(
                 };
                 append_tool_results(&mut messages, effective_results);
             }
+            EntryPayload::ModelChanged { .. }
+            | EntryPayload::ModelAndPolicyChanged { .. }
+            | EntryPayload::ToolResultsPruned { .. }
+            | EntryPayload::CompactionCheckpoint { .. }
+            | EntryPayload::ThinkingChanged { .. }
+            | EntryPayload::PolicyModeChanged { .. } => {
+                // 模型/思考/策略模式切换、微压缩水位推进或检查点落盘均会改变上下文开销，丢弃旧锚点
+                usage_anchor = None;
+            }
             _ => {}
         }
     }
 
     append_tool_results(&mut messages, Vec::new());
-    messages
+    (messages, usage_anchor)
 }
 
 fn has_thinking_block(blocks: &[ContentBlock]) -> bool {
@@ -100,19 +171,18 @@ pub(super) fn push_assistant_message(
 }
 
 pub(super) fn resolve_usage_anchor_min_idx(
-    branch: &[&SessionEntry],
+    state: &SessionState,
     config: &ProjectionConfig,
 ) -> Option<usize> {
     let has_prompt_override =
         config.system_prompt_override.is_some() || config.system_prompt_suffix.is_some();
     match config.usage_anchor_after {
         Some(after_id) => Some(
-            branch
-                .iter()
-                .position(|e| e.id == after_id)
-                .unwrap_or(branch.len()),
+            state
+                .active_position(after_id)
+                .unwrap_or(state.active_len()),
         ),
-        None if has_prompt_override => Some(branch.len()),
+        None if has_prompt_override => Some(state.active_len()),
         None => None,
     }
 }

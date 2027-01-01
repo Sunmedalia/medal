@@ -2,7 +2,7 @@
 //!
 //! # 设计要点
 //! 将“不可变事件事实层（[`SessionState`]）”与“发送给模型的请求视图（[`ModelRequest`]）”彻底解耦：
-//! - 投影总是定位当前活跃分支上最新的一条 [`EntryPayload::CompactionCheckpoint`]；
+//! - 投影总是定位当前活跃分支上最新的一条 [`medal_protocol::EntryPayload::CompactionCheckpoint`]；
 //! - 把检查点摘要作为确定性的首条合成消息，然后仅拼接 `covers_up_to` 之后的增量消息；
 //! - 搭配固定的 `system_prompt` 与字典序稳定的 `tools`，保证多轮请求的前缀字节完全一致，
 //!   从而最大化命中 Anthropic / OpenAI 的 Prompt Cache。
@@ -14,9 +14,7 @@ mod tokens;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
-
-use medal_protocol::{EntryId, EntryPayload, Message, Role, ToolCallId};
+use medal_protocol::EntryId;
 
 use crate::error::{CoreError, StateError};
 use crate::ports::{CacheTtl, ModelRequest, ThinkingConfig};
@@ -28,11 +26,8 @@ use micro_compact::MICRO_COMPACT_MIN_SAVED_BYTES;
 pub(crate) use micro_compact::{
     find_active_prune_watermark, plan_emergency_tail_prune, plan_micro_compaction,
 };
-use micro_compact::{prune_tool_result_blocks, record_tool_call_hints};
 use projection::{
-    append_tool_results, build_compaction_summary_message, find_active_checkpoint_start,
-    find_latest_todos_in_slice, inject_trailing_user_reminder, push_assistant_message,
-    resolve_usage_anchor_min_idx,
+    ActiveWindow, inject_trailing_user_reminder, project_messages, resolve_usage_anchor_min_idx,
 };
 pub(crate) use projection::{
     format_todos_summary, project_messages_slice, resolve_effective_system_prompt,
@@ -155,9 +150,9 @@ impl ContextProjector {
     /// 将 `state` 的当前活跃分支确定性地投影为 [`ProjectedContext`]。
     ///
     /// # 投影规则（兼顾全量压缩、滑动尾部压缩与粘性微压缩）
-    /// 1. 在活跃分支上倒序查找最新的一条 [`EntryPayload::CompactionCheckpoint`]；
+    /// 1. 在活跃分支上倒序查找最新的一条 [`medal_protocol::EntryPayload::CompactionCheckpoint`]；
     /// 2. 若找到，则将摘要作为首条确定性合成消息，并跳过 `covers_up_to` 及之前的全部旧条目；
-    /// 3. 若活跃后缀中存在粘性 [`EntryPayload::ToolResultsPruned`] 水位，将截至其 `covers_up_to`
+    /// 3. 若活跃后缀中存在粘性 [`medal_protocol::EntryPayload::ToolResultsPruned`] 水位，将截至其 `covers_up_to`
     ///    的大型旧工具输出（`> 2 KiB`）稳定折叠为保留工具名/目标参数/落盘路径的精炼占位符；
     /// 4. 若活跃后缀中存在有效厂商 `TokenUsage` 锚点，按真实输入用量叠加增量校准总估算 Token。
     pub fn project(
@@ -167,8 +162,7 @@ impl ContextProjector {
         estimator: &dyn TokenEstimator,
         config: &ProjectionConfig,
     ) -> Result<ProjectedContext, CoreError> {
-        let branch = state.active_branch()?;
-        if branch.is_empty() {
+        if state.is_empty() {
             return Err(CoreError::State(StateError::EmptySession));
         }
 
@@ -182,56 +176,16 @@ impl ContextProjector {
 
         let system_prompt = resolve_effective_system_prompt(state, config);
 
-        let (start_idx, checkpoint_id, summary_text) = find_active_checkpoint_start(&branch);
-        let (prune_end_idx, pruned_up_to) = find_active_prune_watermark(&branch, start_idx);
-        let anchor_min_idx = resolve_usage_anchor_min_idx(&branch, config);
-
-        let mut messages = Vec::new();
-        if let Some(summary) = summary_text {
-            let compacted_todos = find_latest_todos_in_slice(&branch[..start_idx]);
-            messages.push(build_compaction_summary_message(summary, compacted_todos));
-        }
-
-        let mut tool_call_hints: HashMap<ToolCallId, String> = HashMap::new();
-        let mut usage_anchor: Option<(usize, u64)> = None;
-
-        for (idx, entry) in branch.iter().enumerate().skip(start_idx) {
-            match &entry.payload {
-                EntryPayload::UserMessage { content } => {
-                    append_tool_results(&mut messages, Vec::new());
-                    messages.push(Message::new(Role::User, content.clone()));
-                }
-                EntryPayload::AssistantMessage { content, usage, .. } => {
-                    append_tool_results(&mut messages, Vec::new());
-                    if prune_end_idx.is_some_and(|end| idx <= end) {
-                        record_tool_call_hints(content, &mut tool_call_hints);
-                    }
-                    let msg_idx = push_assistant_message(&mut messages, content.clone());
-                    let actual_input = usage.total_input_tokens();
-                    if actual_input > 0 && anchor_min_idx.is_none_or(|min_idx| idx > min_idx) {
-                        usage_anchor = Some((msg_idx, actual_input));
-                    }
-                }
-                EntryPayload::ToolResults { results, .. } => {
-                    let effective_results = if prune_end_idx.is_some_and(|end| idx <= end) {
-                        prune_tool_result_blocks(results, &tool_call_hints)
-                    } else {
-                        results.clone()
-                    };
-                    append_tool_results(&mut messages, effective_results);
-                }
-                EntryPayload::ModelChanged { .. }
-                | EntryPayload::ModelAndPolicyChanged { .. }
-                | EntryPayload::ToolResultsPruned { .. }
-                | EntryPayload::CompactionCheckpoint { .. }
-                | EntryPayload::ThinkingChanged { .. }
-                | EntryPayload::PolicyModeChanged { .. } => {
-                    // 模型/思考/策略模式切换、微压缩水位推进或检查点落盘均会改变上下文开销，丢弃旧锚点
-                    usage_anchor = None;
-                }
-                _ => {}
-            }
-        }
+        let window = ActiveWindow::new(state)?;
+        let checkpoint_id = window.checkpoint.map(|(id, _)| id);
+        let summary = window
+            .checkpoint
+            .map(|(_, summary)| (summary, state.todos_before(window.start)));
+        let (prune_end, pruned_up_to) = find_active_prune_watermark(&window.entries, 0);
+        let min_anchor = resolve_usage_anchor_min_idx(state, config)
+            .and_then(|idx| idx.checked_sub(window.start));
+        let (mut messages, mut usage_anchor) =
+            project_messages(&window.entries, summary, prune_end, min_anchor);
 
         if state
             .thinking()
@@ -240,7 +194,6 @@ impl ContextProjector {
             usage_anchor = None;
         }
 
-        append_tool_results(&mut messages, Vec::new());
         inject_trailing_user_reminder(&mut messages, config.trailing_user_reminder.as_deref());
         let message_count = messages.len();
         let cache_key = if config.enable_prompt_cache {

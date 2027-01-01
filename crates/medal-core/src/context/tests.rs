@@ -1479,3 +1479,103 @@ fn project_messages_slice_matches_context_projector_with_pre_checkpoint_todos() 
     assert!(format!("{:?}", slice_msgs[0]).contains("[Active Todo List]"));
     assert!(format!("{:?}", slice_msgs[0]).contains("Audit prompt cache prefix"));
 }
+
+#[test]
+fn sliding_checkpoint_preserves_only_covered_todos_on_the_selected_branch() {
+    let sid = SessionId::new();
+    let todo = |text: &str| EntryPayload::TodoListUpdated {
+        items: vec![TodoItem {
+            id: "task".into(),
+            content: text.into(),
+            status: TodoStatus::Pending,
+        }],
+    };
+    let root = SessionEntry::new(
+        None,
+        0,
+        EntryPayload::SessionCreated {
+            model: "test".into(),
+            provider: None,
+            system_prompt: String::new(),
+            workspace_root: None,
+            thinking: None,
+            policy_mode: None,
+        },
+    );
+    let covered = SessionEntry::new(Some(root.id), 1, todo("covered"));
+    let sibling = SessionEntry::new(Some(covered.id), 2, todo("abandoned"));
+    let switched = SessionEntry::new(
+        Some(sibling.id),
+        3,
+        EntryPayload::BranchSwitched {
+            target_entry_id: covered.id,
+        },
+    );
+    let retained = SessionEntry::new(
+        Some(covered.id),
+        4,
+        EntryPayload::UserMessage {
+            content: vec![ContentBlock::text("retained user input")],
+        },
+    );
+    let latest = SessionEntry::new(Some(retained.id), 5, todo("newer"));
+    let checkpoint = SessionEntry::new(
+        Some(latest.id),
+        6,
+        EntryPayload::CompactionCheckpoint {
+            summary: "summary".into(),
+            covers_up_to: covered.id,
+            original_entry_count: 2,
+            estimated_tokens: 20,
+            usage: TokenUsage::default(),
+        },
+    );
+    let entries = vec![
+        root,
+        covered,
+        sibling.clone(),
+        switched,
+        retained,
+        latest,
+        checkpoint.clone(),
+    ];
+    let mut live = SessionState::new(sid);
+    for entry in &entries {
+        live.apply(entry.clone()).unwrap();
+    }
+    let replay = SessionState::from_entries(sid, entries).unwrap();
+    for mut state in [live, replay] {
+        state.fork_to(sibling.id).unwrap();
+        assert_eq!(
+            state.todos_before(state.active_len()).unwrap()[0].content,
+            "abandoned"
+        );
+        state.fork_to(checkpoint.id).unwrap();
+        assert_eq!(state.active_position(sibling.id), None);
+        let projected = ContextProjector::project(
+            &state,
+            &ToolRegistry::new(),
+            &ContextBudget::default(),
+            &HeuristicTokenEstimator,
+            &ProjectionConfig::default(),
+        )
+        .unwrap();
+        let branch: Vec<_> = state
+            .active_branch()
+            .unwrap()
+            .into_iter()
+            .cloned()
+            .collect();
+        assert_eq!(
+            projected.request.messages,
+            project_messages_slice(&branch, None, &[])
+        );
+        assert_eq!(
+            projected.request.messages[1],
+            Message::user_text("retained user input")
+        );
+        let summary = format!("{:?}", projected.request.messages[0]);
+        assert!(summary.contains("covered"));
+        assert!(!summary.contains("abandoned") && !summary.contains("newer"));
+    }
+}
