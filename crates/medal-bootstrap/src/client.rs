@@ -325,6 +325,39 @@ impl SessionHost for NativeHost {
         self.provider_ready = true;
         Ok(events)
     }
+    fn configuration(
+        &mut self,
+    ) -> Option<&mut dyn medal_app::session::ConfigurationHost<Error = CliError>> {
+        Some(self)
+    }
+    fn credentials(
+        &mut self,
+    ) -> Option<&mut dyn medal_app::session::CredentialHost<Error = CliError>> {
+        Some(self)
+    }
+    async fn after_rewind(&mut self) -> Result<(), CliError> {
+        let result = crate::branch::sync(
+            &mut self.wired,
+            &mut self.launch.config,
+            self.sandbox_before_yolo,
+            crate::branch::Host::Native(&mut self.launch.options),
+        )
+        .await?;
+        self.sandbox_before_yolo = result.sandbox_before_yolo;
+        if self.launch.config.policy_mode == medal_protocol::PolicyMode::Yolo {
+            self.yolo_confirmed = true;
+        }
+        self.warnings.extend(result.warnings);
+        Ok(())
+    }
+    async fn close(&self) {
+        self.wired.shutdown().await;
+    }
+}
+
+#[async_trait::async_trait]
+impl medal_app::session::ConfigurationHost for NativeHost {
+    type Error = CliError;
     async fn reload_config(
         &mut self,
         trust_project: Option<bool>,
@@ -446,6 +479,11 @@ impl SessionHost for NativeHost {
         ))
         .await
     }
+}
+
+#[async_trait::async_trait]
+impl medal_app::session::CredentialHost for NativeHost {
+    type Error = CliError;
     async fn save_provider_auth(&mut self, update: ProviderAuthUpdate) -> Result<String, CliError> {
         let mode = self.handle().policy_mode().await?;
         let global_config_path = self.launch.config.medal_home.join("config.toml");
@@ -528,23 +566,5 @@ impl SessionHost for NativeHost {
             self.provider_ready = ready;
         }
         Ok(true)
-    }
-    async fn after_rewind(&mut self) -> Result<(), CliError> {
-        let result = crate::branch::sync(
-            &mut self.wired,
-            &mut self.launch.config,
-            self.sandbox_before_yolo,
-            crate::branch::Host::Native(&mut self.launch.options),
-        )
-        .await?;
-        self.sandbox_before_yolo = result.sandbox_before_yolo;
-        if self.launch.config.policy_mode == medal_protocol::PolicyMode::Yolo {
-            self.yolo_confirmed = true;
-        }
-        self.warnings.extend(result.warnings);
-        Ok(())
-    }
-    async fn close(&self) {
-        self.wired.shutdown().await;
     }
 }
