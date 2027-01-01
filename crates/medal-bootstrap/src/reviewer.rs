@@ -2,6 +2,7 @@
 mod external;
 use crate::{
     LaunchOptions,
+    auth::AuthStore,
     config::{self, FileConfig, ResolvedConfig},
     error::CliError,
 };
@@ -357,6 +358,7 @@ fn agent(
     provider: &str,
     model: &str,
     instructions_file: Option<&Path>,
+    staged_auth: Option<&AuthStore>,
 ) -> Result<AgentReviewer, CliError> {
     if !external::valid_id(provider) || !external::valid_id(model) {
         return Err(CliError::Config(
@@ -367,6 +369,31 @@ fn agent(
         .map(|p| trusted_file(cfg, p).and_then(|path| Ok(std::fs::read_to_string(path)?)))
         .transpose()?
         .unwrap_or_default();
+    let target = resolve_agent_config(cfg, catalog, provider, model, staged_auth)?;
+    // A revoked reviewer must not retain the old provider. Keep the approval
+    // route and its configured error policy if no replacement key is available.
+    let adapter = if staged_auth.is_some_and(|auth| auth.get(provider).is_none())
+        && target.api_key.is_none()
+    {
+        crate::wiring::build_provider_for_interactive(&target)?.0
+    } else {
+        crate::wiring::build_provider(&target)?
+    };
+    Ok(AgentReviewer {
+        name: format!("{name} ({provider}/{model})"),
+        provider: adapter,
+        model: target.model_id,
+        instructions,
+    })
+}
+
+fn resolve_agent_config(
+    cfg: &ResolvedConfig,
+    catalog: &ModelCatalog,
+    provider: &str,
+    model: &str,
+    staged_auth: Option<&AuthStore>,
+) -> Result<ResolvedConfig, CliError> {
     // Resolve the reviewer independently, without the worker's project endpoint or headers.
     let path = cfg
         .explicit_config_path
@@ -376,8 +403,14 @@ fn agent(
     trusted.approval = None;
     trusted.policy_mode = None;
     trusted.sandbox = None;
-    let (auth, _) =
-        crate::auth::load_auth_store_lenient(&crate::auth::default_auth_path(&cfg.medal_home));
+    let disk_auth;
+    let auth = if let Some(auth) = staged_auth {
+        auth
+    } else {
+        let path = crate::auth::default_auth_path(&cfg.medal_home);
+        disk_auth = crate::auth::load_auth_store_lenient(&path).0;
+        &disk_auth
+    };
     // Construct LaunchOptions directly (never parsing process env MEDAL_BASE_URL) so the worker's
     // gateway override cannot redirect the independent reviewer or leak its API key.
     let cli = LaunchOptions {
@@ -387,15 +420,8 @@ fn agent(
         no_skills: true,
         ..LaunchOptions::new(cfg.workspace_root.clone())
     };
-    let target =
-        config::resolve_config_with_auth(&cli, Some(trusted), None, catalog, false, &auth, |k| {
-            std::env::var(k).ok()
-        })?;
-    Ok(AgentReviewer {
-        name: format!("{name} ({provider}/{model})"),
-        provider: crate::wiring::build_provider(&target)?,
-        model: target.model_id,
-        instructions,
+    config::resolve_config_with_auth(&cli, Some(trusted), None, catalog, false, auth, |k| {
+        std::env::var(k).ok()
     })
 }
 
@@ -454,6 +480,15 @@ pub fn build(
     catalog: Option<&ModelCatalog>,
     name: &str,
 ) -> Result<Option<ApprovalRouter>, CliError> {
+    build_with_auth(cfg, catalog, name, None)
+}
+
+pub(crate) fn build_with_auth(
+    cfg: &ResolvedConfig,
+    catalog: Option<&ModelCatalog>,
+    name: &str,
+    staged_auth: Option<&AuthStore>,
+) -> Result<Option<ApprovalRouter>, CliError> {
     if name == "human" {
         return Ok(None);
     }
@@ -498,6 +533,7 @@ pub fn build(
             provider,
             model,
             instructions_file.as_deref(),
+            staged_auth,
         )?),
     };
     let human_fallback = [
@@ -769,6 +805,50 @@ Config file: {config_path} (project .medal.toml cannot define [approval])
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reviewer_uses_pending_rotation_and_revocation_without_worker_endpoint() {
+        use crate::auth::{StoredCredential, save_auth_store};
+        let home = tempfile::tempdir().unwrap();
+        let catalog = ModelCatalog::builtin();
+        let options = LaunchOptions {
+            no_skills: true,
+            no_memory: true,
+            ..LaunchOptions::new(home.path())
+        };
+        let mut cfg =
+            config::resolve_config(&options, None, None, &catalog, false, |_| None).unwrap();
+        cfg.medal_home = home.path().to_owned();
+        cfg.explicit_config_path = Some(home.path().join("config.toml"));
+        cfg.base_url = Some("https://worker.invalid/v1".into());
+        let with_key = |key: &str| {
+            let mut store = AuthStore::new();
+            store.insert(
+                "review-test",
+                StoredCredential::ApiKey {
+                    key: key.into(),
+                    base_url: Some("https://review.invalid/v1".into()),
+                    protocol: Some(medal_protocol::WireProtocol::OpenAiChat),
+                },
+            );
+            store
+        };
+        save_auth_store(&home.path().join("auth.json"), &with_key("old")).unwrap();
+        let resolve = |auth: Option<&AuthStore>| {
+            resolve_agent_config(&cfg, &catalog, "review-test", "fixture", auth).unwrap()
+        };
+        assert_eq!(resolve(None).api_key.as_deref(), Some("old"));
+        let rotated = resolve(Some(&with_key("replacement")));
+        assert_eq!(rotated.api_key.as_deref(), Some("replacement"));
+        assert_eq!(
+            rotated.base_url.as_deref(),
+            Some("https://review.invalid/v1")
+        );
+        let revoked = resolve(Some(&AuthStore::new()));
+        assert!(revoked.api_key.is_none());
+        assert_ne!(revoked.base_url, cfg.base_url);
+        assert_eq!(resolve(None).api_key.as_deref(), Some("old"));
+    }
+
     #[test]
     fn retired_adapters_are_readable_but_cannot_be_activated() {
         let settings: FileConfig = toml::from_str(

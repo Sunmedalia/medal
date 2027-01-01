@@ -6,7 +6,7 @@ use super::{
     skill_records_from_skills,
 };
 use crate::{config::ResolvedConfig, error::CliError, prompt::rebuild_default_system_prompt};
-use medal_app::{ChangeKind, RuntimeServices};
+use medal_app::{ChangeKind, RuntimeServices, auth::AuthStore};
 use medal_core::ModelProvider;
 use medal_protocol::AgentEvent;
 use medal_provider::build_shared_http_client;
@@ -62,10 +62,22 @@ impl RuntimeChange {
     }
 
     pub async fn apply(
+        self,
+        wired: &mut WiredSession,
+        current: &mut ResolvedConfig,
+        opts: &SessionWiringOptions,
+    ) -> Result<AppliedChange, CliError> {
+        self.apply_with_reviewer_auth(wired, current, opts, None)
+            .await
+    }
+
+    // Only explicit credential edits override the reviewer's independent disk lookup.
+    pub(crate) async fn apply_with_reviewer_auth(
         mut self,
         wired: &mut WiredSession,
         current: &mut ResolvedConfig,
         opts: &SessionWiringOptions,
+        reviewer_auth: Option<&AuthStore>,
     ) -> Result<AppliedChange, CliError> {
         if current
             .security
@@ -93,7 +105,16 @@ impl RuntimeChange {
         };
         let refresh = self.refresh_prompt || refresh_sandbox_prompt(current, &mut self.next);
         let events = commit(
-            wired, current, &self.next, self.kind, provider, opts, pool, refresh, self.write,
+            wired,
+            current,
+            &self.next,
+            self.kind,
+            provider,
+            opts,
+            pool,
+            refresh,
+            self.write,
+            reviewer_auth,
         )
         .await?;
         *current = self.next;
@@ -132,7 +153,7 @@ pub async fn commit_runtime(
 ) -> Result<Vec<AgentEvent>, CliError> {
     let pool = pool_for(wired, prev_cfg, next_cfg);
     commit(
-        wired, prev_cfg, next_cfg, kind, provider, opts, pool, false, None,
+        wired, prev_cfg, next_cfg, kind, provider, opts, pool, false, None, None,
     )
     .await
 }
@@ -148,6 +169,7 @@ async fn commit(
     pool: Option<reqwest::Client>,
     refresh: bool,
     write: Option<medal_core::RuntimeWrite>,
+    reviewer_auth: Option<&AuthStore>,
 ) -> Result<Vec<AgentEvent>, CliError> {
     let spill = wired.spill_dir_path();
     let update_reviewer = next.approval != prev.approval
@@ -157,10 +179,11 @@ async fn commit(
                 || next.read_only != prev.read_only
                 || next.sandbox_enabled != prev.sandbox_enabled));
     let reviewer = if update_reviewer {
-        Some(crate::reviewer::build(
+        Some(crate::reviewer::build_with_auth(
             next,
             opts.catalog.as_ref(),
             &next.approval.provider,
+            reviewer_auth,
         )?)
     } else {
         None

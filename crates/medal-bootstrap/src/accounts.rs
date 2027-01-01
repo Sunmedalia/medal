@@ -279,7 +279,8 @@ async fn commit_auth(
 ) -> Result<crate::wiring::AppliedChange, CliError> {
     opts.catalog = Some(catalog.clone());
     opts.auth_store = Some(auth.clone());
-    let applied = Box::pin(change.apply(ctx.wired, ctx.cfg, &opts)).await?;
+    let applied =
+        Box::pin(change.apply_with_reviewer_auth(ctx.wired, ctx.cfg, &opts, Some(&auth))).await?;
     *ctx.auth_store = auth;
     *ctx.catalog = catalog;
     *ctx.store.global_cfg = opts.global_cfg;
