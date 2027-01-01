@@ -195,8 +195,19 @@ async fn independent_client_preserves_history_and_checks_restore_before_rewind()
     assert_eq!(std::fs::read_to_string(&path)?, "ok");
     assert_eq!(client.changes(1).await?.rows.len(), 1);
     assert!(client.preview_restore(1, 1).await?.diff.is_some());
-    assert!(client.switch_session(start()?, Some(id)).await.is_err());
+    let mut invalid = start()?;
+    invalid.config.session_dir = ws.path().join("other");
+    let previous = client.handle().clone();
+    let before = client.status().await?.head_entry_id;
+    assert!(client.switch_session(invalid, Some(id)).await.is_err());
     assert_eq!(client.generation(), 0);
+    assert_eq!(previous.status().await?.head_entry_id, before);
+    client.switch_session(start()?, Some(id)).await?;
+    assert_eq!(client.generation(), 1);
+    assert_eq!(client.handle().session_id(), id);
+    assert_eq!(client.status().await?.head_entry_id, before);
+    assert!(previous.status().await.is_err());
+    assert_eq!(client.changes(1).await?.rows.len(), 1);
     assert!(client.handle().handoff(None, 0).await.is_err());
     let status = client.status().await?;
     let prepared = client
@@ -514,5 +525,50 @@ async fn cancelling_client_still_serializes_blocking_workspace_writes() -> TestR
     release.send(())?;
     timeout(Duration::from_secs(5), status).await??;
     client.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn busy_switch_keeps_current_writer_until_the_destination_is_ready() -> TestResult {
+    let ws = tempdir()?;
+    let dir = tempdir()?;
+    let start = || {
+        launch(
+            ws.path(),
+            dir.path(),
+            Arc::new(ScriptedProvider::new(vec![])),
+        )
+    };
+    let mut current = Client::new_session(start()?).await?;
+    let mut other = Client::new_session(start()?).await?;
+    turn(&mut current, None).await?;
+    turn(&mut other, None).await?;
+    let old = current.handle().clone();
+    let target = other.handle().session_id();
+    let store = JsonlSessionStore::new(dir.path());
+    assert!(
+        current
+            .switch_session(start()?, Some(target))
+            .await
+            .is_err()
+    );
+    assert_eq!(current.generation(), 0);
+    assert_eq!(current.handle().session_id(), old.session_id());
+    old.status().await?;
+    assert!(matches!(
+        store.acquire_write_lock(&old.session_id()).await,
+        Err(medal_core::StoreError::SessionBusy { .. })
+    ));
+    other.shutdown().await;
+    current.switch_session(start()?, Some(target)).await?;
+    assert_eq!(current.generation(), 1);
+    assert_eq!(current.handle().session_id(), target);
+    assert!(old.status().await.is_err());
+    drop(store.acquire_write_lock(&old.session_id()).await?);
+    assert!(matches!(
+        store.acquire_write_lock(&target).await,
+        Err(medal_core::StoreError::SessionBusy { .. })
+    ));
+    current.shutdown().await;
     Ok(())
 }

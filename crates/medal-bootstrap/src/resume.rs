@@ -36,7 +36,7 @@ pub async fn apply_startup_resume_settings(
     .await
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub async fn apply_startup_resume_settings_with_env(
     base_cfg: &config::ResolvedConfig,
     cli_base_url: Option<&str>,
@@ -55,33 +55,62 @@ pub async fn apply_startup_resume_settings_with_env(
         session_id,
         fork_query,
         &base_cfg.resume,
-        ResumeCliOverrides {
-            read_only: base_cfg.read_only,
-            sandbox_enabled: base_cfg.sandbox_enabled,
-            explicit_model: base_cfg.explicit_cli_model,
-            explicit_provider: base_cfg.explicit_cli_provider,
-            explicit_effort: base_cfg.explicit_cli_effort,
-            explicit_mode: base_cfg.explicit_cli_mode,
-        },
+        launch_overrides(base_cfg),
     )
     .await?;
 
-    let mut next_cfg = base_cfg.clone();
-    let mut warnings = prepared.settings.warnings.clone();
-    if let Some(note) = crate::workspace::recovery_notice(
-        &base_cfg.session_dir,
-        session_id,
-        prepared.session.state().head(),
+    let (cfg, warnings) = resolve_settings(
+        base_cfg,
+        cli_base_url,
+        global_cfg,
+        project_cfg,
+        catalog,
+        auth_store,
+        prepared.session.state(),
+        &prepared.settings,
+        allow_auth_fallback,
+        env_lookup,
     )
-    .await
+    .await?;
+    Ok((cfg, prepared, warnings))
+}
+
+pub(crate) fn launch_overrides(base_cfg: &config::ResolvedConfig) -> ResumeCliOverrides {
+    ResumeCliOverrides {
+        read_only: base_cfg.read_only,
+        sandbox_enabled: base_cfg.sandbox_enabled,
+        explicit_model: base_cfg.explicit_cli_model,
+        explicit_provider: base_cfg.explicit_cli_provider,
+        explicit_effort: base_cfg.explicit_cli_effort,
+        explicit_mode: base_cfg.explicit_cli_mode,
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(crate) async fn resolve_settings(
+    base_cfg: &config::ResolvedConfig,
+    cli_base_url: Option<&str>,
+    global_cfg: Option<&config::FileConfig>,
+    project_cfg: Option<&config::FileConfig>,
+    catalog: &mut ModelCatalog,
+    auth_store: &AuthStore,
+    state: &medal_core::SessionState,
+    settings: &medal_app::resume::ResumedSessionSettings,
+    allow_auth_fallback: bool,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Result<(config::ResolvedConfig, Vec<String>), CliError> {
+    let mut next_cfg = base_cfg.clone();
+    let mut warnings = settings.warnings.clone();
+    if let Some(note) =
+        crate::workspace::recovery_notice(&base_cfg.session_dir, state.session_id(), state.head())
+            .await
     {
         warnings.push(note);
     }
     let base_ready = build_provider(base_cfg).is_ok();
 
-    if let Some(ref saved_model) = prepared.settings.model {
-        let target_label = prepared
-            .settings
+    if let Some(ref saved_model) = settings.model {
+        let target_label = settings
             .provider
             .as_deref()
             .map_or_else(|| saved_model.clone(), |p| format!("{p}/{saved_model}"));
@@ -90,7 +119,7 @@ pub async fn apply_startup_resume_settings_with_env(
             global_cfg,
             project_cfg,
             catalog,
-            prepared.settings.provider.as_deref(),
+            settings.provider.as_deref(),
             saved_model,
             None,
             cli_base_url,
@@ -115,7 +144,7 @@ pub async fn apply_startup_resume_settings_with_env(
                 global_cfg,
                 project_cfg,
                 catalog,
-                prepared.settings.provider.as_deref(),
+                settings.provider.as_deref(),
                 saved_model,
                 None,
                 cli_base_url,
@@ -149,14 +178,13 @@ pub async fn apply_startup_resume_settings_with_env(
     }
 
     next_cfg.thinking = medal_app::resume::compatible_thinking(
-        prepared
-            .settings
+        settings
             .thinking
             .clone()
             .unwrap_or_else(|| base_cfg.thinking.clone()),
         next_cfg.catalog_entry.capabilities.supports_thinking,
     );
-    if let Some(saved_mode) = prepared.settings.policy_mode {
+    if let Some(saved_mode) = settings.policy_mode {
         next_cfg.policy_mode = medal_app::resume::constrain_mode(
             saved_mode,
             next_cfg.read_only,
@@ -178,5 +206,5 @@ pub async fn apply_startup_resume_settings_with_env(
         next_cfg.sandbox_enabled = next_cfg.security.sandbox_enabled(proj_ref, glob_ref);
     }
 
-    Ok((next_cfg, prepared, warnings))
+    Ok((next_cfg, warnings))
 }
