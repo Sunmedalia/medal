@@ -49,8 +49,8 @@ impl SessionController {
         }
     }
 
-    pub(super) fn candidate_catalog_for_reload(
-        &self,
+    pub(super) fn build_candidate_catalog(
+        discoveries: &std::collections::BTreeMap<String, medal_provider::ProbeResult>,
         next_cfg: &crate::config::ResolvedConfig,
         next_auth: &crate::auth::AuthStore,
     ) -> ModelCatalog {
@@ -66,7 +66,7 @@ impl SessionController {
         } else {
             ModelCatalog::builtin()
         };
-        for (pid, probe) in &self.discoveries {
+        for (pid, probe) in discoveries {
             let first = probe
                 .discovered_models
                 .first()

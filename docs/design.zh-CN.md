@@ -198,4 +198,5 @@ cargo doc --workspace --no-deps --open
 - 终端和原生客户端通过 `SessionChange` 区分新建、切换和同 ID 重载。恢复会话时，应用层根据 `PreparedSwitch` 中的状态解析模型、策略与沙箱配置。装配层等待 Core 就绪后，客户端一起更新事件接收端和代际号。准备失败时，原会话和代际号保持不变。
 - 同 ID 重载要求持久会话目录和工作区保持不变。空闲 Actor 用 `SessionRevision` 同时核对会话 ID、分支头和日志长度。即使回退到原分支头，日志长度也能识别这期间的变化。写锁交接成功会终止旧 Actor，此后若启动失败，需重新恢复磁盘会话。参见[跨客户端测试](../crates/medal-cli/tests/live_config_guardrails.rs)。
 - 终端和原生客户端通过 `RuntimeChange` 隔离构建候选技能、适配器和系统提示词，由 `SessionHandle::apply_runtime_update` 在单次空闲命令中整体提交。Core 内部按 `Prepare → Persist → Apply` 三阶段处理运行时配置更新与实时设置变更：先只读校验启动锁、委托审批兼容性、忙碌状态并规划审计记录与事件，再预留事件容量并写入日志，确认落盘后再不可失败地替换内存态；调用方已取消的排队控制请求会被直接跳过，任何前置失败均保持原有配置、技能、会话审批和提示词不变。
+- 磁盘配置重载、项目信任校验与记忆/技能实时刷新统一由 `medal-bootstrap::reload` 提供，原生客户端通过 `Client::reload_config` 与 `Client::refresh_context` 复用同一套流程。`trusted_projects.json` 仅在 Core 接受本次运行时提交后落盘，未确认的 YOLO 项目策略会被安全收紧并保留告警。
 - Core 的 Actor 主循环负责消息与任务完成顺序，生命周期、实时设置、分支、标题分别处理。回合主循环保留工具执行、审计落盘和用户纠偏顺序，续写和恢复计数由 `TurnProgress` 管理。

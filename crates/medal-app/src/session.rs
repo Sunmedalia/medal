@@ -1,6 +1,7 @@
 //! A single in-process client owns the event receiver. Commands use independent acknowledgements.
 use crate::{
     error::AppError,
+    reload::{ContextRefreshReport, ReloadReport},
     workspace::{Operation, Report},
 };
 use async_trait::async_trait;
@@ -36,6 +37,17 @@ pub trait SessionHost: Sized + Send + Sync {
             .await?)
     }
     async fn select_model(&mut self, model: &str) -> Result<Vec<AgentEvent>, Self::Error>;
+    /// Reload configuration, credentials, memory and skills from disk.
+    async fn reload_config(
+        &mut self,
+        _trust_project: Option<bool>,
+    ) -> Result<ReloadReport, Self::Error> {
+        Err(AppError::Config("config reload is not supported by this host".into()).into())
+    }
+    /// Refresh memory files and skills into the live runtime without reloading config files.
+    async fn refresh_context(&mut self) -> Result<ContextRefreshReport, Self::Error> {
+        Err(AppError::Config("context refresh is not supported by this host".into()).into())
+    }
     async fn after_rewind(&mut self) -> Result<(), Self::Error>;
     async fn close(&self);
 }
@@ -160,6 +172,15 @@ impl<H: SessionHost> AppSession<H> {
     }
     pub async fn switch_model(&mut self, model: &str) -> Result<Vec<AgentEvent>, H::Error> {
         self.host.select_model(model).await
+    }
+    pub async fn reload_config(
+        &mut self,
+        trust_project: Option<bool>,
+    ) -> Result<ReloadReport, H::Error> {
+        self.host.reload_config(trust_project).await
+    }
+    pub async fn refresh_context(&mut self) -> Result<ContextRefreshReport, H::Error> {
+        self.host.refresh_context().await
     }
     pub async fn changes(&self, from: usize) -> Result<Report, H::Error> {
         self.host.inspect(from, Operation::List).await
