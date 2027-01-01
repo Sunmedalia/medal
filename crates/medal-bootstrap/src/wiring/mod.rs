@@ -334,8 +334,7 @@ pub async fn reload_wired_session(
         SessionStartMode::Reload {
             handle: current.handle.clone(),
             shells: current.bg_shells(),
-            head: state.head(),
-            entries: state.len(),
+            revision: state.revision(),
             settings: Box::new(settings),
             fork,
         },
@@ -347,8 +346,7 @@ enum SessionStartMode {
     Reload {
         handle: SessionHandle,
         shells: Arc<BackgroundShellManager>,
-        head: Option<EntryId>,
-        entries: usize,
+        revision: medal_core::SessionRevision,
         settings: Box<medal_app::resume::ResumedSessionSettings>,
         fork: Option<EntryId>,
     },
@@ -445,12 +443,11 @@ async fn spawn_wired_session_inner(
         SessionStartMode::Reload {
             handle,
             shells,
-            head,
-            entries,
+            revision,
             settings,
             fork,
         } => {
-            let prepared = handle.handoff(head, entries).await?;
+            let prepared = handle.handoff_if_current(revision).await?;
             shells.stop_all().await;
             (
                 fork,

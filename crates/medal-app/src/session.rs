@@ -40,6 +40,37 @@ pub trait SessionHost: Sized + Send + Sync {
     async fn close(&self);
 }
 
+/// A same-ID reload transfers the existing writer. Every other replacement
+/// owns an independent session and must retire the previous owner after readiness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionChange {
+    New,
+    Resume(SessionId),
+    Reload(SessionId),
+}
+
+impl SessionChange {
+    pub fn plan(current: Option<SessionId>, target: Option<SessionId>) -> Self {
+        match target {
+            None => Self::New,
+            Some(id) if current == Some(id) => Self::Reload(id),
+            Some(id) => Self::Resume(id),
+        }
+    }
+
+    /// Publish the owner and its event generation together, without an await
+    /// between them. The returned owner still needs to be shut down.
+    #[must_use]
+    pub fn publish<T>(self, owner: &mut T, generation: &mut u64, ready: T) -> Option<T> {
+        let old = std::mem::replace(owner, ready);
+        *generation = generation.saturating_add(1);
+        match self {
+            Self::Reload(_) => None,
+            Self::New | Self::Resume(_) => Some(old),
+        }
+    }
+}
+
 /// Session owner for native clients. Keep draining events while a turn is in flight.
 #[derive(Debug)]
 pub struct AppSession<H> {
@@ -66,14 +97,14 @@ impl<H: SessionHost> AppSession<H> {
         launch: H::Launch,
         id: Option<SessionId>,
     ) -> Result<(), H::Error> {
-        self.host = if id == Some(self.handle().session_id()) {
-            self.host.reload(launch).await?
-        } else {
-            let next = H::start(launch, id).await?;
-            self.host.close().await;
-            next
+        let change = SessionChange::plan(Some(self.handle().session_id()), id);
+        let next = match change {
+            SessionChange::Reload(_) => self.host.reload(launch).await?,
+            SessionChange::New | SessionChange::Resume(_) => H::start(launch, id).await?,
         };
-        self.generation = self.generation.saturating_add(1);
+        if let Some(old) = change.publish(&mut self.host, &mut self.generation, next) {
+            old.close().await;
+        }
         Ok(())
     }
     pub const fn generation(&self) -> u64 {

@@ -10,5 +10,6 @@ pub mod wiring;
 pub use options::{LaunchOptions, SandboxMode};
 pub mod branch;
 pub mod client;
+pub mod lifecycle;
 pub mod resume;
 pub mod workspace;

@@ -16,6 +16,15 @@ use medal_protocol::{
 
 use crate::error::StateError;
 
+/// Identity of an append-only session at the point a replacement was prepared.
+/// The length distinguishes two visits to the same head after a rewind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionRevision {
+    pub(crate) session_id: SessionId,
+    pub(crate) head: Option<EntryId>,
+    pub(crate) entries: usize,
+}
+
 /// 活跃分支上的单个可回退用户轮次锚点（供 `/rewind` 展示与无损分叉）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RewindPoint {
@@ -75,6 +84,15 @@ pub struct SessionState {
 }
 
 impl SessionState {
+    /// Capture the identity checked by the actor at writer handoff.
+    pub fn revision(&self) -> SessionRevision {
+        SessionRevision {
+            session_id: self.session_id(),
+            head: self.head(),
+            entries: self.len(),
+        }
+    }
+
     /// 创建一个空会话状态，等待写入首个根节点。
     pub fn new(session_id: SessionId) -> Self {
         Self {

@@ -50,8 +50,7 @@ pub(super) enum ActorMessage {
         reservation: Option<oneshot::Receiver<WorkspaceCommit>>,
     },
     Handoff {
-        head: Option<EntryId>,
-        entries: usize,
+        revision: crate::SessionRevision,
         reply: Reply<super::PreparedSession>,
     },
     SetReviewer {
@@ -205,12 +204,22 @@ impl SessionHandle {
         head: Option<EntryId>,
         entries: usize,
     ) -> Result<super::PreparedSession, CoreError> {
-        self.request(|reply| ActorMessage::Handoff {
+        self.handoff_if_current(crate::SessionRevision {
+            session_id: self.session_id,
             head,
             entries,
-            reply,
         })
         .await
+    }
+
+    /// Transfer the writer only if this idle actor still owns the exact session
+    /// revision used to prepare the replacement. Success retires the actor.
+    pub async fn handoff_if_current(
+        &self,
+        revision: crate::SessionRevision,
+    ) -> Result<super::PreparedSession, CoreError> {
+        self.request(|reply| ActorMessage::Handoff { revision, reply })
+            .await
     }
     async fn request<T>(
         &self,

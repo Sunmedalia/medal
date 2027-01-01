@@ -6,7 +6,6 @@ use crate::{
     wiring::{
         SessionWiringOptions, WiredSession, build_policy_engine, build_provider,
         build_runtime_config, build_sandbox_with_spill, skill_records_from_skills,
-        spawn_session_switch, spawn_wired_session_with_options,
     },
 };
 use medal_app::{
@@ -230,68 +229,28 @@ pub struct NativeHost {
 }
 impl NativeHost {
     async fn open(
-        mut launch: Launch,
+        launch: Launch,
         resume: Option<SessionId>,
         current: Option<&Self>,
     ) -> Result<Self, CliError> {
-        let mut warnings = Vec::new();
-        let opts = &mut launch.options;
-        let cfg = &mut launch.config;
-        if cfg.ephemeral && resume.is_some() {
-            return Err(CliError::Config(
-                "ephemeral clients cannot resume a disk session".into(),
-            ));
-        }
-        let prepared = if let Some(id) = resume {
-            let prepared = medal_app::resume::PreparedSwitch::prepare(
-                &medal_store::JsonlSessionStore::new(&cfg.session_dir),
-                current.map(|host| host.wired.session_id),
-                id,
-                None,
-                &cfg.resume,
-                crate::resume::launch_overrides(cfg),
-            )
-            .await?;
-            let (resolved, notices) = crate::resume::resolve_settings(
-                cfg,
-                cfg.cli_base_url.as_deref(),
-                opts.global_cfg.as_ref(),
-                opts.project_cfg.as_ref(),
-                opts.catalog.get_or_insert_with(ModelCatalog::builtin),
-                opts.auth_store.get_or_insert_with(AuthStore::default),
-                prepared.state(),
-                prepared.settings(),
-                false,
-                |key| std::env::var(key).ok(),
-            )
-            .await?;
-            warnings = notices;
-            *cfg = resolved;
-            Some(prepared)
-        } else {
-            None
-        };
-        let provider = match launch.provider.take() {
-            Some(provider) => provider,
-            None => build_provider(cfg)?,
-        };
-        let wired = if let Some(prepared) = prepared {
-            spawn_session_switch(
-                cfg,
-                provider,
-                current.map(|host| &host.wired),
-                prepared,
-                opts,
-            )
-            .await?
-        } else {
-            spawn_wired_session_with_options(cfg, provider, None, None, opts).await?
-        };
-        Ok(Self {
-            wired,
+        let sandbox = crate::resume::sandbox_baseline(
+            &launch.config,
+            launch.options.global_cfg.as_ref(),
+            launch.options.project_cfg.as_ref(),
+        );
+        let ready = Box::pin(crate::lifecycle::open(
             launch,
-            sandbox_before_yolo: None,
-            warnings,
+            current.map(|host| (&host.wired, &host.launch.config)),
+            resume.map(|id| (id, None)),
+            sandbox,
+            crate::resume::Fallback::Strict,
+        ))
+        .await?;
+        Ok(Self {
+            wired: ready.wired,
+            launch: ready.launch,
+            sandbox_before_yolo: ready.sandbox_before_yolo,
+            warnings: ready.warnings,
         })
     }
 }
@@ -304,23 +263,6 @@ impl SessionHost for NativeHost {
         Self::open(launch, resume, None).await
     }
     async fn reload(&self, launch: Launch) -> Result<Self, CliError> {
-        let old = &self.launch.config;
-        let new = &launch.config;
-        if old.ephemeral
-            || old.session_dir != new.session_dir
-            || old.workspace_root != new.workspace_root
-        {
-            return Err(CliError::Config(
-                "reload requires the same persistent session directory and workspace".into(),
-            ));
-        }
-        if (old.read_only && !new.read_only)
-            || (old.security.sandbox == Some(true) && new.security.sandbox != Some(true))
-        {
-            return Err(CliError::Config(
-                "reload cannot relax launch restrictions".into(),
-            ));
-        }
         Self::open(launch, Some(self.wired.session_id), Some(self)).await
     }
     fn handle(&self) -> &SessionHandle {
