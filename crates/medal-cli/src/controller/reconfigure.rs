@@ -1,18 +1,12 @@
 //! 解析模型选择、装配适配器并在运行时确认后发布配置。
 use super::{SessionController, build_provider_for_interactive_with_shared};
-use crate::auth::normalize_provider_id;
-use crate::config::{ResolvedConfig, resolve_live_target, resolve_model_override_with_auth};
+use crate::config::ResolvedConfig;
 use crate::error::CliError;
 use crate::render::CommandSink;
-use crate::wiring::{
-    SessionWiringOptions, build_policy_engine, build_provider_with_shared_client,
-    build_runtime_config, build_sandbox_with_spill, skill_records_from_skills,
-};
-use medal_app::{ChangeKind, RuntimeServices};
+use crate::wiring::{SessionWiringOptions, build_provider_with_shared_client};
+use medal_app::ChangeKind;
 use medal_protocol::AgentEvent;
-use medal_provider::{
-    ModelCatalog, WireProtocol, gateway::discover_gateway_model, is_loopback_base_url,
-};
+use medal_provider::{ModelCatalog, is_loopback_base_url};
 use std::sync::Arc;
 
 impl SessionController {
@@ -39,92 +33,17 @@ impl SessionController {
         explicit_provider: Option<&str>,
         model_spec: &str,
     ) -> Result<ResolvedConfig, CliError> {
-        let trimmed = model_spec.trim();
-        let explicit_split = if let Some(provider) = explicit_provider {
-            let norm = normalize_provider_id(provider.trim());
-            (!norm.is_empty()).then_some((norm, trimmed.to_owned()))
-        } else if self.catalog.lookup(None, trimmed).is_none()
-            && let Some((provider, id)) = trimmed.split_once('/')
-        {
-            let norm = normalize_provider_id(provider.trim());
-            let clean_id = id.trim();
-            (!norm.is_empty()
-                && !clean_id.is_empty()
-                && (self.catalog.lookup(Some(&norm), clean_id).is_some()
-                    || self.auth_store.get(&norm).is_some()))
-            .then_some((norm, clean_id.to_owned()))
-        } else {
-            None
-        };
-
-        let mut next_cfg = if let Some((ref pid, ref id)) = explicit_split {
-            resolve_live_target(
-                &self.cfg,
-                self.global_cfg.as_ref(),
-                self.project_cfg.as_ref(),
-                &self.catalog,
-                Some(pid),
-                id,
-                None,
-                &self.auth_store,
-                |k| std::env::var(k).ok(),
-            )?
-        } else {
-            resolve_model_override_with_auth(
-                &self.cfg,
-                self.global_cfg.as_ref(),
-                self.project_cfg.as_ref(),
-                &self.catalog,
-                trimmed,
-                None,
-                &self.auth_store,
-                |k| std::env::var(k).ok(),
-            )?
-        };
-
-        if next_cfg.base_url.is_some()
-            && next_cfg.catalog_entry.protocol != WireProtocol::AnthropicMessages
-            && self
-                .catalog
-                .lookup(
-                    Some(&next_cfg.catalog_entry.provider_id),
-                    &next_cfg.catalog_entry.model_id,
-                )
-                .is_none()
-            && let Ok(Some(found)) =
-                discover_gateway_model(&next_cfg.catalog_entry, next_cfg.api_key.as_deref()).await
-        {
-            self.catalog.insert(found);
-            next_cfg = if let Some((ref pid, ref id)) = explicit_split {
-                resolve_live_target(
-                    &self.cfg,
-                    self.global_cfg.as_ref(),
-                    self.project_cfg.as_ref(),
-                    &self.catalog,
-                    Some(pid),
-                    id,
-                    None,
-                    &self.auth_store,
-                    |k| std::env::var(k).ok(),
-                )?
-            } else {
-                resolve_model_override_with_auth(
-                    &self.cfg,
-                    self.global_cfg.as_ref(),
-                    self.project_cfg.as_ref(),
-                    &self.catalog,
-                    trimmed,
-                    None,
-                    &self.auth_store,
-                    |k| std::env::var(k).ok(),
-                )?
-            };
-            self.catalog.insert(next_cfg.catalog_entry.clone());
-        }
-
-        Ok(next_cfg)
+        medal_bootstrap::client::resolve_model(
+            &self.cfg,
+            self.global_cfg.as_ref(),
+            self.project_cfg.as_ref(),
+            &mut self.catalog,
+            &self.auth_store,
+            explicit_provider,
+            model_spec,
+        )
+        .await
     }
-
     pub(super) fn wiring_options(&self) -> SessionWiringOptions {
         SessionWiringOptions {
             interactive: self.wired.is_interactive(),
@@ -328,57 +247,14 @@ impl SessionController {
         ready: bool,
         opts: SessionWiringOptions,
     ) -> Result<Vec<AgentEvent>, CliError> {
-        let spill_path = self.wired.spill_dir_path();
-        let next_external_skill_roots = next_cfg.external_skill_roots();
-        let next_skill_records = if next_cfg.load_skills {
-            skill_records_from_skills(&next_cfg.skills)
-        } else {
-            Vec::new()
-        };
-        let next_load_skill_registered = next_cfg.load_skills
-            && next_skill_records
-                .iter()
-                .any(|r| !r.disable_model_invocation);
-
-        let prev_skill_records = self.wired.skill_store().list();
-        self.wired.skill_store().set(next_skill_records);
-
-        let commit_res: Result<Vec<AgentEvent>, CliError> = async {
-            let sandbox = build_sandbox_with_spill(&next_cfg, spill_path)?;
-            let policy = build_policy_engine(&next_cfg);
-            let (registry, compactor) = self
-                .wired
-                .rebuild_registry_and_compactor(&next_cfg, &provider, &sandbox, &policy, &opts)
-                .await?;
-
-            let runtime = build_runtime_config(&next_cfg, spill_path, self.wired.is_interactive());
-            let services = RuntimeServices {
-                provider: Arc::clone(&provider),
-                compactor,
-                registry,
-                sandbox,
-                policy,
-            };
-            Ok(services.apply(&self.wired.handle, &runtime, kind).await?)
-        }
-        .await;
-
-        let events = match commit_res {
-            Ok(events) => events,
-            Err(err) => {
-                // 运行时拒绝或重建失败时回滚共享 SkillStore，确保其始终与 live 沙箱/工具注册表一致。
-                self.wired.skill_store().set(prev_skill_records);
-                return Err(err);
-            }
-        };
-
-        // Actor 拒绝变更时，当前工具和前端继续使用原配置。
-        self.wired.set_provider(provider);
-        self.wired
-            .record_skill_runtime_state(next_external_skill_roots, next_load_skill_registered);
-        self.wired
-            .file_tracker()
-            .set_require_read_before_edit(next_cfg.strict_read_before_edit);
+        let events = medal_bootstrap::client::commit_runtime(
+            &mut self.wired,
+            &next_cfg,
+            kind,
+            provider,
+            &opts,
+        )
+        .await?;
         self.policy_mode = next_cfg.policy_mode;
         self.cfg = next_cfg;
         self.provider_ready = ready;

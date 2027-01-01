@@ -12,8 +12,8 @@ use medal_app::ChangeKind;
 use medal_app::sessions::resume::{
     PreparedResume, prepare_resume_session_with_entry, resolve_resumed_session_settings_from_state,
 };
-use medal_core::{PreparedSession, SessionState, SessionStore};
-use medal_protocol::{EntryId, PolicyMode, SessionId, ThinkingConfig};
+use medal_core::{SessionState, SessionStore};
+use medal_protocol::{EntryId, PolicyMode, SessionId};
 use medal_provider::UnconfiguredProvider;
 use medal_store::JsonlSessionStore;
 use std::sync::Arc;
@@ -151,41 +151,22 @@ impl SessionController {
             let desired_thinking = resumed
                 .thinking
                 .unwrap_or_else(|| self.baseline_thinking.clone());
-            if next_cfg.catalog_entry.capabilities.supports_thinking
-                || !desired_thinking.is_enabled()
-            {
-                next_cfg.thinking = desired_thinking;
-            } else {
-                next_cfg.thinking = ThinkingConfig::disabled();
-            }
-
+            next_cfg.thinking = medal_app::resume::compatible_thinking(
+                desired_thinking,
+                next_cfg.catalog_entry.capabilities.supports_thinking,
+            );
             if let Some(saved_mode) = resumed.policy_mode {
                 target_policy_mode = saved_mode;
             }
         }
 
-        if self.cfg.read_only {
-            target_policy_mode = PolicyMode::Plan;
-        } else if target_policy_mode == PolicyMode::Yolo && self.cfg.security.sandbox == Some(true)
-        {
-            warnings.push(
-                "resumed session saved mode 'yolo' conflicts with CLI --sandbox/--full-auto and was clamped to 'standard'"
-                    .to_owned(),
-            );
-            target_policy_mode = PolicyMode::Standard;
-        } else if next_cfg.approval.provider != "human"
-            && matches!(
-                target_policy_mode,
-                PolicyMode::Yolo | PolicyMode::BypassApprovals
-            )
-        {
-            warnings.push(format!(
-                "resumed session saved mode '{}' conflicts with delegated approver '{}' and was clamped to 'standard'",
-                format_policy_mode(target_policy_mode),
-                next_cfg.approval.provider
-            ));
-            target_policy_mode = PolicyMode::Standard;
-        }
+        target_policy_mode = medal_app::resume::constrain_mode(
+            target_policy_mode,
+            self.cfg.read_only,
+            self.cfg.security.sandbox == Some(true),
+            &next_cfg.approval.provider,
+            &mut warnings,
+        );
         next_cfg.policy_mode = target_policy_mode;
         if target_policy_mode == PolicyMode::Yolo && !self.cfg.read_only {
             next_cfg.sandbox_enabled = false;
@@ -210,15 +191,16 @@ impl SessionController {
             self.wired.shutdown().await;
             spawned
         } else if let Some((state, settings)) = prepared_same {
-            // 重载当前会话本身时先释放当前 Actor 持有的会话写锁，再基于已回放状态重新获取锁并启动。
-            self.wired.shutdown().await;
-            let write_lock = store.acquire_write_lock(&session_id).await?;
-            let prepared = PreparedResume {
-                session: PreparedSession::new(state, write_lock)?,
-                fork_entry,
+            medal_bootstrap::wiring::reload_wired_session(
+                &next_cfg,
+                provider,
+                &self.wired,
+                &state,
                 settings,
-            };
-            spawn_wired_session_prepared(&next_cfg, provider, prepared, &opts).await?
+                fork_entry,
+                &opts,
+            )
+            .await?
         } else {
             let spawned = spawn_wired_session_with_options(
                 &next_cfg,

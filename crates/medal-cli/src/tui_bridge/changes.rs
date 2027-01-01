@@ -1,7 +1,7 @@
 //! All menu actions use the same checked slash commands as the REPL.
 use super::{BridgeCtx, current_terminal_width, slash::emit_slash_notice};
 use crate::{
-    changes::{Operation, Report, Status, inspect},
+    changes::{Operation, Report, RowDisplay, Status, inspect},
     error::CliError,
 };
 use medal_tui::{QuickSelectItem, QuickSelectOverlayState as Menu, TuiEvent};

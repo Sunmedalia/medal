@@ -269,7 +269,43 @@ pub async fn spawn_wired_session_prepared(
     .await
 }
 
+/// Resolve adapters before taking over the existing actor's lease.
+pub async fn reload_wired_session(
+    cfg: &ResolvedConfig,
+    provider: Arc<dyn ModelProvider>,
+    current: &WiredSession,
+    state: &medal_core::SessionState,
+    settings: medal_app::resume::ResumedSessionSettings,
+    fork: Option<EntryId>,
+    opts: &SessionWiringOptions,
+) -> Result<WiredSession, CliError> {
+    if current.session_id != state.session_id() {
+        return Err(CliError::Config("reload session mismatch".into()));
+    }
+    spawn_wired_session_inner(
+        cfg,
+        provider,
+        SessionStartMode::Reload {
+            handle: current.handle.clone(),
+            shells: current.bg_shells(),
+            head: state.head(),
+            entries: state.len(),
+            settings: Box::new(settings),
+            fork,
+        },
+        opts,
+    )
+    .await
+}
 enum SessionStartMode {
+    Reload {
+        handle: SessionHandle,
+        shells: Arc<BackgroundShellManager>,
+        head: Option<EntryId>,
+        entries: usize,
+        settings: Box<medal_app::resume::ResumedSessionSettings>,
+        fork: Option<EntryId>,
+    },
     New,
     ResumeId {
         session_id: SessionId,
@@ -335,6 +371,22 @@ async fn spawn_wired_session_inner(
             None,
             AgentRuntime::resume(session_id, runtime_cfg, deps).await?,
         ),
+        SessionStartMode::Reload {
+            handle,
+            shells,
+            head,
+            entries,
+            settings,
+            fork,
+        } => {
+            let prepared = handle.handoff(head, entries).await?;
+            shells.stop_all().await;
+            (
+                fork,
+                Some(settings.todos),
+                AgentRuntime::resume_prepared(prepared, runtime_cfg, deps).await?,
+            )
+        }
         SessionStartMode::Prepared(prepared) => {
             let PreparedResume {
                 session,

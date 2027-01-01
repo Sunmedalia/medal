@@ -1,4 +1,4 @@
-use crate::changes::{Operation, Report, inspect};
+use crate::changes::{Operation, Report, RowDisplay, inspect};
 use crate::commands::CommandAction;
 use crate::commands::CommandExecContext;
 use crate::error::CliError;
@@ -186,6 +186,13 @@ async fn fork_and_refresh<S: CommandSink>(
     from_entry_id: EntryId,
 ) -> Result<EntryId, CliError> {
     let new_head_id = ctx.handle.fork_confirmed(from_entry_id).await?;
+    publish_fork(ctx, from_entry_id, new_head_id)
+}
+fn publish_fork<S: CommandSink>(
+    ctx: &mut CommandExecContext<'_, S>,
+    from_entry_id: EntryId,
+    new_head_id: EntryId,
+) -> Result<EntryId, CliError> {
     *ctx.head_entry_id = Some(new_head_id);
     ctx.file_tracker.clear();
     ctx.renderer.render_event(&AgentEvent::SessionForked {
@@ -260,6 +267,20 @@ pub(super) async fn handle_changes_cmd<S: CommandSink>(
     Ok(CommandAction::Continue)
 }
 
+fn parse_rewind(sub: &str) -> Result<(&str, &str, bool), CliError> {
+    let parts: Vec<_> = sub.split_whitespace().collect();
+    Ok(match parts.as_slice() {
+        [target] => (*target, "chat", false),
+        [target, scope @ ("files" | "both")] => (*target, *scope, false),
+        [target, scope @ ("files" | "both"), "--confirm"] => (*target, *scope, true),
+        _ => {
+            return Err(CliError::Parse(
+                "Usage: /rewind <turn|last> [files|both] [--confirm]".into(),
+            ));
+        }
+    })
+}
+
 pub(super) async fn handle_rewind_cmd<S: CommandSink>(
     arg: Option<&str>,
     ctx: &mut CommandExecContext<'_, S>,
@@ -286,17 +307,7 @@ pub(super) async fn handle_rewind_cmd<S: CommandSink>(
         return Ok(CommandAction::Continue);
     }
 
-    let parts: Vec<_> = sub.split_whitespace().collect();
-    let (sub, scope, confirm) = match parts.as_slice() {
-        [target] => (*target, "chat", false),
-        [target, scope @ ("files" | "both")] => (*target, *scope, false),
-        [target, scope @ ("files" | "both"), "--confirm"] => (*target, *scope, true),
-        _ => {
-            return Err(CliError::Parse(
-                "Usage: /rewind <turn|last> [files|both] [--confirm]".into(),
-            ));
-        }
-    };
+    let (sub, scope, confirm) = parse_rewind(sub)?;
     let chosen = if sub.eq_ignore_ascii_case("last") {
         points.last()
     } else {
@@ -312,47 +323,56 @@ pub(super) async fn handle_rewind_cmd<S: CommandSink>(
         return Ok(CommandAction::Continue);
     };
 
-    if scope != "chat" {
-        if scope == "both" && point.parent_entry_id.is_none() {
-            return Err(CliError::Config("cannot rewind past session root".into()));
-        }
-        let op = if confirm {
-            Operation::Restore(None)
-        } else {
-            Operation::List
-        };
+    if scope != "chat" && !confirm {
         let report = inspect(
             ctx.cfg,
             *ctx.policy_mode,
             ctx.handle,
             &ctx.file_tracker,
             point.turn_index,
-            op,
+            Operation::List,
         )
         .await?;
-        if !confirm {
-            print_changes(&report, ctx.renderer)?;
-            ctx.renderer.write_notice(&format!(
-                "Preview only · run /rewind {} {scope} --confirm to apply",
-                point.turn_index
-            ))?;
-            return Ok(CommandAction::Continue);
+        print_changes(&report, ctx.renderer)?;
+        ctx.renderer.write_notice(&format!(
+            "Preview only · run /rewind {} {scope} --confirm to apply",
+            point.turn_index
+        ))?;
+        return Ok(CommandAction::Continue);
+    }
+    let restore = async {
+        if scope == "chat" {
+            return Ok::<_, CliError>(None);
         }
+        inspect(
+            ctx.cfg,
+            *ctx.policy_mode,
+            ctx.handle,
+            &ctx.file_tracker,
+            point.turn_index,
+            Operation::Restore(None),
+        )
+        .await
+        .map(Some)
+    };
+    let (new_head, report) = if scope == "files" {
+        (None, restore.await?)
+    } else {
+        let Some(parent) = point.parent_entry_id else {
+            return Err(CliError::Config("cannot rewind past session root".into()));
+        };
+        let (head, report) = medal_app::session::rewind(ctx.handle, point, restore).await?;
+        (Some(publish_fork(ctx, parent, head)?), report)
+    };
+    if let Some(report) = report {
         ctx.renderer.write_notice(&format!(
             "Restored {} file(s) · shell and subagent edits excluded",
             report.restored
         ))?;
-        if scope == "files" {
-            return Ok(CommandAction::Continue);
-        }
     }
-    let Some(parent_id) = point.parent_entry_id else {
-        ctx.renderer
-            .write_notice("cannot rewind past session root; use /new to start fresh")?;
+    let Some(new_head) = new_head else {
         return Ok(CommandAction::Continue);
     };
-
-    let new_head = fork_and_refresh(ctx, parent_id).await?;
     let note = if scope == "chat" {
         " (note: workspace files on disk are unchanged)"
     } else {
