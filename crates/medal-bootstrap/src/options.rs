@@ -11,6 +11,7 @@ pub enum SandboxMode {
 
 /// Explicit overrides above file configuration. Use an absolute workspace when embedding.
 #[derive(Clone, Default)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct LaunchOptions {
     pub workspace: PathBuf,
     pub config: Option<PathBuf>,

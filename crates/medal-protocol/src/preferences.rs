@@ -462,6 +462,7 @@ impl Default for ExpandConfig {
 
 impl ExpandConfig {
     /// 返回边界安全归一化后的展开配置，防止零值配置导致下溢或停滞。
+    #[must_use]
     pub fn sanitized(&self) -> Self {
         let peek_command_lines = self.peek_command_lines.max(3);
         let peek_output_lines = self.peek_output_lines.max(1);
