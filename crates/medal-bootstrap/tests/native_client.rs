@@ -905,7 +905,9 @@ async fn same_session_reload_during_approval_preserves_the_in_flight_turn() -> T
         while let Some(event) = client.events().recv().await {
             match event {
                 AgentEvent::ApprovalRequested { call_id, .. } => {
-                    let error = client.switch_session(start()?, Some(id)).await.unwrap_err();
+                    let error = Box::pin(client.switch_session(start()?, Some(id)))
+                        .await
+                        .unwrap_err();
                     assert!(
                         error.to_string().contains("cannot reload a busy session"),
                         "{error}"
