@@ -10,7 +10,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use medal_app::sessions::resume::PreparedResume;
+use medal_app::resume::{PreparedResume, PreparedSwitch};
 use medal_core::{
     AgentRuntime, CompactionStrategy, ExecutionSandbox, HeuristicTokenEstimator, ModelProvider,
     PolicyEngine, RuntimeConfig, RuntimeDeps, SessionHandle, SessionStore, TokenEstimator,
@@ -269,6 +269,32 @@ pub async fn spawn_wired_session_prepared(
     .await
 }
 
+/// Start a prepared switch. A reload consumes its previous actor via handoff.
+/// The caller shuts down a different previous session after this succeeds.
+pub async fn spawn_session_switch(
+    cfg: &ResolvedConfig,
+    provider: Arc<dyn ModelProvider>,
+    current: Option<&WiredSession>,
+    switch: PreparedSwitch,
+    opts: &SessionWiringOptions,
+) -> Result<WiredSession, CliError> {
+    match switch {
+        PreparedSwitch::Resume(prepared) => {
+            spawn_wired_session_inner(cfg, provider, SessionStartMode::Prepared(prepared), opts)
+                .await
+        }
+        PreparedSwitch::Reload {
+            state,
+            settings,
+            fork,
+        } => {
+            let current = current
+                .ok_or_else(|| CliError::Config("reload requires an active session".into()))?;
+            reload_wired_session(cfg, provider, current, &state, *settings, fork, opts).await
+        }
+    }
+}
+
 /// Resolve adapters before taking over the existing actor's lease.
 pub async fn reload_wired_session(
     cfg: &ResolvedConfig,
@@ -417,7 +443,9 @@ async fn spawn_wired_session_inner(
             (
                 fork,
                 Some(settings.todos),
-                AgentRuntime::resume_prepared(prepared, runtime_cfg, deps).await?,
+                AgentRuntime::resume_prepared(prepared, runtime_cfg, deps)
+                    .await
+                    .map_err(|e| wrap_reload_err(e.into()))?,
             )
         }
         SessionStartMode::Prepared(prepared) => {

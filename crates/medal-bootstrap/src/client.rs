@@ -6,7 +6,7 @@ use crate::{
     wiring::{
         SessionWiringOptions, WiredSession, build_policy_engine, build_provider,
         build_runtime_config, build_sandbox_with_spill, skill_records_from_skills,
-        spawn_wired_session_prepared, spawn_wired_session_with_options,
+        spawn_session_switch, spawn_wired_session_with_options,
     },
 };
 use medal_app::{
@@ -212,11 +212,12 @@ pub struct NativeHost {
     sandbox_before_yolo: Option<bool>,
     pub warnings: Vec<String>,
 }
-#[async_trait::async_trait]
-impl SessionHost for NativeHost {
-    type Launch = Launch;
-    type Error = CliError;
-    async fn start(mut launch: Launch, resume: Option<SessionId>) -> Result<Self, CliError> {
+impl NativeHost {
+    async fn open(
+        mut launch: Launch,
+        resume: Option<SessionId>,
+        current: Option<&Self>,
+    ) -> Result<Self, CliError> {
         let mut warnings = Vec::new();
         let opts = &mut launch.options;
         let cfg = &mut launch.config;
@@ -226,16 +227,26 @@ impl SessionHost for NativeHost {
             ));
         }
         let prepared = if let Some(id) = resume {
-            let (resolved, prepared, notices) = crate::resume::apply_startup_resume_settings(
+            let prepared = medal_app::resume::PreparedSwitch::prepare(
+                &medal_store::JsonlSessionStore::new(&cfg.session_dir),
+                current.map(|host| host.wired.session_id),
+                id,
+                None,
+                &cfg.resume,
+                crate::resume::launch_overrides(cfg),
+            )
+            .await?;
+            let (resolved, notices) = crate::resume::resolve_settings(
                 cfg,
                 cfg.cli_base_url.as_deref(),
                 opts.global_cfg.as_ref(),
                 opts.project_cfg.as_ref(),
                 opts.catalog.get_or_insert_with(ModelCatalog::builtin),
                 opts.auth_store.get_or_insert_with(AuthStore::default),
-                id,
-                None,
+                prepared.state(),
+                prepared.settings(),
                 false,
+                |key| std::env::var(key).ok(),
             )
             .await?;
             warnings = notices;
@@ -249,7 +260,14 @@ impl SessionHost for NativeHost {
             None => build_provider(cfg)?,
         };
         let wired = if let Some(prepared) = prepared {
-            spawn_wired_session_prepared(cfg, provider, prepared, opts).await?
+            spawn_session_switch(
+                cfg,
+                provider,
+                current.map(|host| &host.wired),
+                prepared,
+                opts,
+            )
+            .await?
         } else {
             spawn_wired_session_with_options(cfg, provider, None, None, opts).await?
         };
@@ -259,6 +277,35 @@ impl SessionHost for NativeHost {
             sandbox_before_yolo: None,
             warnings,
         })
+    }
+}
+
+#[async_trait::async_trait]
+impl SessionHost for NativeHost {
+    type Launch = Launch;
+    type Error = CliError;
+    async fn start(launch: Launch, resume: Option<SessionId>) -> Result<Self, CliError> {
+        Self::open(launch, resume, None).await
+    }
+    async fn reload(&self, launch: Launch) -> Result<Self, CliError> {
+        let old = &self.launch.config;
+        let new = &launch.config;
+        if old.ephemeral
+            || old.session_dir != new.session_dir
+            || old.workspace_root != new.workspace_root
+        {
+            return Err(CliError::Config(
+                "reload requires the same persistent session directory and workspace".into(),
+            ));
+        }
+        if (old.read_only && !new.read_only)
+            || (old.security.sandbox == Some(true) && new.security.sandbox != Some(true))
+        {
+            return Err(CliError::Config(
+                "reload cannot relax launch restrictions".into(),
+            ));
+        }
+        Self::open(launch, Some(self.wired.session_id), Some(self)).await
     }
     fn handle(&self) -> &SessionHandle {
         &self.wired.handle

@@ -17,6 +17,13 @@ pub trait SessionHost: Sized + Send + Sync {
     type Launch: Send;
     type Error: From<AppError> + Send;
     async fn start(launch: Self::Launch, resume: Option<SessionId>) -> Result<Self, Self::Error>;
+    /// Replace the current session, retiring the old actor only after preparation.
+    /// Hosts with exclusive writers can transfer the lease directly here.
+    async fn reload(&self, launch: Self::Launch) -> Result<Self, Self::Error> {
+        let next = Self::start(launch, Some(self.handle().session_id())).await?;
+        self.close().await;
+        Ok(next)
+    }
     fn handle(&self) -> &SessionHandle;
     fn events(&mut self) -> &mut mpsc::Receiver<AgentEvent>;
     async fn inspect(&self, from: usize, op: Operation) -> Result<Report, Self::Error>;
@@ -46,15 +53,19 @@ impl<H: SessionHost> AppSession<H> {
             generation: 0,
         })
     }
-    /// Switch to another session only after it has reached readiness.
+    /// Reload the same ID or switch to another session. Publish only a ready replacement.
     pub async fn switch_session(
         &mut self,
         launch: H::Launch,
         id: Option<SessionId>,
     ) -> Result<(), H::Error> {
-        let next = H::start(launch, id).await?;
-        self.host.close().await;
-        self.host = next;
+        self.host = if id == Some(self.handle().session_id()) {
+            self.host.reload(launch).await?
+        } else {
+            let next = H::start(launch, id).await?;
+            self.host.close().await;
+            next
+        };
         self.generation = self.generation.saturating_add(1);
         Ok(())
     }
@@ -127,16 +138,28 @@ impl<H: SessionHost> AppSession<H> {
         point: &RewindPoint,
         restore_files: bool,
     ) -> Result<EntryId, H::Error> {
-        let handle = self.handle().clone();
-        let result = rewind(&handle, point, async {
-            if restore_files {
-                self.restore(point.turn_index, None).await?;
-            }
-            Ok::<_, H::Error>(())
-        })
-        .await?;
+        let parent = point
+            .parent_entry_id
+            .ok_or_else(|| AppError::Config("cannot rewind past session root".into()))?;
+        if restore_files {
+            self.host
+                .inspect(
+                    point.turn_index,
+                    Operation::Rewind {
+                        user: point.user_entry_id,
+                        parent,
+                    },
+                )
+                .await?;
+        } else {
+            rewind(self.handle(), point, async { Ok::<_, H::Error>(()) }).await?;
+        }
         self.host.after_rewind().await?;
-        Ok(result.0)
+        Ok(parent)
+    }
+    /// Abandon an interrupted restore after confirmation. Does not undo completed writes.
+    pub async fn forget_restore(&mut self) -> Result<(), H::Error> {
+        self.host.inspect(1, Operation::Forget).await.map(drop)
     }
     pub async fn shutdown(self) {
         self.host.close().await;
