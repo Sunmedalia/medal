@@ -1,0 +1,176 @@
+//! A single in-process client owns the event receiver. Commands use independent acknowledgements.
+use crate::{
+    error::AppError,
+    workspace::{Operation, Report},
+};
+use async_trait::async_trait;
+use medal_core::{LiveSetting, RewindPoint, SessionHandle, SessionSnapshot, SessionStatus};
+use medal_protocol::{
+    AgentEvent, ApprovalDecision, EntryId, PolicyMode, SessionId, ThinkingConfig, ToolCallId,
+    UserQuestionResponse,
+};
+use tokio::sync::mpsc;
+
+/// Host-specific resource ownership. The default implementation lives in medal-bootstrap.
+#[async_trait]
+pub trait SessionHost: Sized + Send + Sync {
+    type Launch: Send;
+    type Error: From<AppError> + Send;
+    async fn start(launch: Self::Launch, resume: Option<SessionId>) -> Result<Self, Self::Error>;
+    fn handle(&self) -> &SessionHandle;
+    fn events(&mut self) -> &mut mpsc::Receiver<AgentEvent>;
+    async fn inspect(&self, from: usize, op: Operation) -> Result<Report, Self::Error>;
+    async fn select_model(&mut self, model: &str) -> Result<Vec<AgentEvent>, Self::Error>;
+    async fn after_rewind(&mut self) -> Result<(), Self::Error>;
+    async fn close(&self);
+}
+
+/// Session owner for native clients. Keep draining events while a turn is in flight.
+#[derive(Debug)]
+pub struct AppSession<H> {
+    host: H,
+    generation: u64,
+}
+
+impl<H: SessionHost> AppSession<H> {
+    pub async fn new_session(launch: H::Launch) -> Result<Self, H::Error> {
+        Self::open(launch, None).await
+    }
+    pub async fn resume(launch: H::Launch, id: SessionId) -> Result<Self, H::Error> {
+        Self::open(launch, Some(id)).await
+    }
+    async fn open(launch: H::Launch, id: Option<SessionId>) -> Result<Self, H::Error> {
+        Ok(Self {
+            host: H::start(launch, id).await?,
+            generation: 0,
+        })
+    }
+    /// Switch to another session only after it has reached readiness.
+    pub async fn switch_session(
+        &mut self,
+        launch: H::Launch,
+        id: Option<SessionId>,
+    ) -> Result<(), H::Error> {
+        let next = H::start(launch, id).await?;
+        self.host.close().await;
+        self.host = next;
+        self.generation = self.generation.saturating_add(1);
+        Ok(())
+    }
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+    pub const fn host(&self) -> &H {
+        &self.host
+    }
+    pub fn handle(&self) -> &SessionHandle {
+        self.host.handle()
+    }
+    pub fn events(&mut self) -> &mut mpsc::Receiver<AgentEvent> {
+        self.host.events()
+    }
+    pub async fn prompt(&self, text: impl Into<String>) -> Result<(), AppError> {
+        Ok(self.handle().prompt(text).await?)
+    }
+    pub async fn steer(&self, text: impl Into<String>) -> Result<(), AppError> {
+        Ok(self.handle().steer(text).await?)
+    }
+    pub async fn cancel(&self) -> Result<(), AppError> {
+        Ok(self.handle().cancel().await?)
+    }
+    pub async fn approve(
+        &self,
+        id: ToolCallId,
+        decision: ApprovalDecision,
+    ) -> Result<(), AppError> {
+        Ok(self.handle().approve_tool(id, decision).await?)
+    }
+    pub async fn answer_question(
+        &self,
+        id: ToolCallId,
+        response: UserQuestionResponse,
+    ) -> Result<(), AppError> {
+        Ok(self.handle().answer_user_question(id, response).await?)
+    }
+    pub async fn status(&self) -> Result<SessionStatus, AppError> {
+        Ok(self.handle().status().await?)
+    }
+    pub async fn snapshot(&self) -> Result<SessionSnapshot, AppError> {
+        Ok(self.handle().snapshot().await?)
+    }
+    pub async fn set_policy_mode(&mut self, mode: PolicyMode) -> Result<AgentEvent, AppError> {
+        Ok(self
+            .handle()
+            .apply_setting(LiveSetting::PolicyMode(mode))
+            .await?)
+    }
+    pub async fn set_thinking(&mut self, thinking: ThinkingConfig) -> Result<AgentEvent, AppError> {
+        Ok(self
+            .handle()
+            .apply_setting(LiveSetting::Thinking(thinking))
+            .await?)
+    }
+    pub async fn switch_model(&mut self, model: &str) -> Result<Vec<AgentEvent>, H::Error> {
+        self.host.select_model(model).await
+    }
+    pub async fn changes(&self, from: usize) -> Result<Report, H::Error> {
+        self.host.inspect(from, Operation::List).await
+    }
+    pub async fn preview_restore(&self, from: usize, index: usize) -> Result<Report, H::Error> {
+        self.host.inspect(from, Operation::Diff(index)).await
+    }
+    /// Call only after the client obtains explicit confirmation.
+    pub async fn restore(&mut self, from: usize, index: Option<usize>) -> Result<Report, H::Error> {
+        self.host.inspect(from, Operation::Restore(index)).await
+    }
+    /// Rewind chat, optionally restoring tracked files first. A failed restore never moves HEAD.
+    pub async fn rewind(
+        &mut self,
+        point: &RewindPoint,
+        restore_files: bool,
+    ) -> Result<EntryId, H::Error> {
+        let handle = self.handle().clone();
+        let result = rewind(&handle, point, async {
+            if restore_files {
+                self.restore(point.turn_index, None).await?;
+            }
+            Ok::<_, H::Error>(())
+        })
+        .await?;
+        self.host.after_rewind().await?;
+        Ok(result.0)
+    }
+    pub async fn shutdown(self) {
+        self.host.close().await;
+    }
+}
+
+/// Check the point before any file I/O. The preparation future is deliberately lazy.
+pub async fn rewind<T, E: From<AppError>>(
+    handle: &SessionHandle,
+    point: &RewindPoint,
+    prepare: impl Future<Output = Result<T, E>>,
+) -> Result<(EntryId, T), E> {
+    let parent = point
+        .parent_entry_id
+        .ok_or_else(|| AppError::Config("cannot rewind past session root".into()))?;
+    if !handle
+        .rewind_points()
+        .await
+        .map_err(AppError::from)?
+        .iter()
+        .any(|p| {
+            p.turn_index == point.turn_index
+                && p.user_entry_id == point.user_entry_id
+                && p.parent_entry_id == Some(parent)
+        })
+    {
+        return Err(AppError::Config("rewind point changed; refresh and retry".into()).into());
+    }
+    let report = prepare.await?;
+    let head = handle
+        .fork_confirmed(parent)
+        .await
+        .map_err(AppError::from)?;
+    Ok((head, report))
+}

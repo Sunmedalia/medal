@@ -319,6 +319,35 @@ pub fn resolve_resumed_session_settings(
     resolve_resumed_session_settings_from_state(&state, fork_entry, resume_cfg, overrides)
 }
 
+/// Apply host restrictions after resolving saved preferences and explicit overrides.
+pub fn constrain_mode(
+    saved: PolicyMode,
+    read_only: bool,
+    sandbox_locked: bool,
+    reviewer: &str,
+    warnings: &mut Vec<String>,
+) -> PolicyMode {
+    if read_only {
+        return PolicyMode::Plan;
+    }
+    if saved == PolicyMode::Yolo && sandbox_locked {
+        warnings.push("resumed session saved mode 'yolo' conflicts with CLI --sandbox/--full-auto and was clamped to 'standard'".into());
+        return PolicyMode::Standard;
+    }
+    if reviewer != "human" && matches!(saved, PolicyMode::Yolo | PolicyMode::BypassApprovals) {
+        warnings.push(format!("resumed session saved mode '{}' conflicts with delegated approver '{reviewer}' and was clamped to 'standard'",crate::settings::format_policy_mode(saved)));
+        return PolicyMode::Standard;
+    }
+    saved
+}
+pub fn compatible_thinking(desired: ThinkingConfig, supported: bool) -> ThinkingConfig {
+    if supported || !desired.is_enabled() {
+        desired
+    } else {
+        ThinkingConfig::disabled()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::any::Any;
