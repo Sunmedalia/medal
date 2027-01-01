@@ -32,7 +32,7 @@ pub use providers::{
     build_policy_engine, build_provider, build_provider_for_interactive,
     build_provider_with_shared_client, build_sandbox, build_sandbox_with_spill,
 };
-pub(crate) use tools::skill_records_from_skills;
+pub use tools::skill_records_from_skills;
 pub use tools::{
     build_coding_registry_and_compactor, build_coding_registry_and_compactor_with_options,
     build_coding_registry_and_compactor_with_shared,
@@ -132,16 +132,16 @@ impl WiredSession {
     }
 
     /// 返回当前运行时沙箱实际应用的外部 Skill 只读根目录列表。
-    pub(crate) fn applied_external_skill_roots(&self) -> &[PathBuf] {
+    pub fn applied_external_skill_roots(&self) -> &[PathBuf] {
         &self.applied_external_skill_roots
     }
 
     /// 返回当前运行时工具注册表是否已实际注册 `load_skill` 工具。
-    pub(crate) const fn has_load_skill_tool(&self) -> bool {
+    pub const fn has_load_skill_tool(&self) -> bool {
         self.load_skill_registered
     }
 
-    pub(crate) fn record_skill_runtime_state(
+    pub fn record_skill_runtime_state(
         &mut self,
         external_roots: Vec<PathBuf>,
         load_skill_registered: bool,
@@ -155,7 +155,7 @@ impl WiredSession {
         Arc::clone(&self.provider)
     }
 
-    pub(crate) fn set_provider(&mut self, provider: Arc<dyn ModelProvider>) {
+    pub fn set_provider(&mut self, provider: Arc<dyn ModelProvider>) {
         self.provider = provider;
     }
 

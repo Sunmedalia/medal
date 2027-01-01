@@ -41,3 +41,4 @@ pub use text::{
 };
 pub use thinking::{CacheTtl, ReasoningEffort, ThinkingConfig, ThinkingDisplay, ThinkingMode};
 pub use tool::{CapabilityKind, ConcurrencySafety, ToolCall, ToolSpec};
+pub mod preferences;

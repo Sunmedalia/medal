@@ -98,7 +98,8 @@ pub async fn run_cli(mut cli: Cli) -> Result<(), CliError> {
     if project_trusted && cli.config.is_none() {
         cli.trust_project_config = true;
     }
-    let session_dir = config::resolve_session_dir(&cli, global_cfg.as_ref(), project_cfg.as_ref());
+    let session_dir =
+        config::resolve_session_dir(&(&cli).into(), global_cfg.as_ref(), project_cfg.as_ref());
 
     if matches!(
         cli.command,

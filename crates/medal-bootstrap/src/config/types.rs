@@ -11,10 +11,10 @@ use medal_provider::{CatalogModelEntry, HttpClientConfig, WireProtocol};
 use serde::{Deserialize, Serialize};
 
 use crate::catalog_cache::{default_medal_home, default_session_dir};
-use crate::cli::{Cli, SandboxModeArg};
 use crate::error::CliError;
 use crate::memory::MemoryFile;
 use crate::skills::Skill;
+use crate::{LaunchOptions, SandboxMode};
 
 use super::{
     ApiKeySource, ResumeConfig, ResumeFileConfig, SandboxPolicyConfig, SandboxPreferences,
@@ -248,13 +248,13 @@ pub struct TuiFileConfig {
     pub show_live_thinking: Option<bool>,
     /// 自定义底部状态栏布局与图形图表配置（`[tui.status_bar]`）。
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub status_bar: Option<medal_tui::StatusBarConfig>,
+    pub status_bar: Option<medal_protocol::preferences::StatusBarConfig>,
     /// 自定义终端语义配色主题配置（`[tui.theme]`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub theme: Option<medal_tui::ThemeConfig>,
+    pub theme: Option<medal_protocol::preferences::ThemeConfig>,
     /// 渐进式工具命令/输出展开行数配置（`[tui.expand]`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expand: Option<medal_tui::ExpandConfig>,
+    pub expand: Option<medal_protocol::preferences::ExpandConfig>,
 }
 
 /// 合并四级来源后的生效 TUI 界面、主题、工具展开与状态栏偏好设置。
@@ -270,11 +270,11 @@ pub struct TuiPreferences {
     /// 是否默认展开实时思考预览。
     pub show_live_thinking: bool,
     /// 当前生效的底部状态栏配置。
-    pub status_bar: medal_tui::StatusBarConfig,
+    pub status_bar: medal_protocol::preferences::StatusBarConfig,
     /// 当前生效的终端配色主题配置。
-    pub theme: medal_tui::ThemeConfig,
+    pub theme: medal_protocol::preferences::ThemeConfig,
     /// 当前生效的工具命令/输出渐进式展开配置。
-    pub expand: medal_tui::ExpandConfig,
+    pub expand: medal_protocol::preferences::ExpandConfig,
 }
 
 impl Default for TuiPreferences {
@@ -284,16 +284,16 @@ impl Default for TuiPreferences {
             mouse_scroll: true,
             markdown_line_numbers: true,
             show_live_thinking: false,
-            status_bar: medal_tui::StatusBarConfig::default(),
-            theme: medal_tui::ThemeConfig::default(),
-            expand: medal_tui::ExpandConfig::default(),
+            status_bar: medal_protocol::preferences::StatusBarConfig::default(),
+            theme: medal_protocol::preferences::ThemeConfig::default(),
+            expand: medal_protocol::preferences::ExpandConfig::default(),
         }
     }
 }
 
 impl TuiPreferences {
     /// 按 `CLI > 项目 .medal.toml > 全局 config.toml > 默认值` 合并 `[tui]` 偏好。
-    pub(crate) fn merge(
+    pub fn merge(
         cli_fullscreen: bool,
         proj: Option<&TuiFileConfig>,
         glob: Option<&TuiFileConfig>,
@@ -423,7 +423,7 @@ impl fmt::Debug for CustomModelConfig {
 }
 
 impl CustomModelConfig {
-    pub(crate) fn matches_provider(&self, selected: Option<&str>) -> bool {
+    pub fn matches_provider(&self, selected: Option<&str>) -> bool {
         match (selected, self.provider.as_deref()) {
             (Some(selected), Some(configured)) => selected.eq_ignore_ascii_case(configured.trim()),
             _ => true,
@@ -490,7 +490,7 @@ pub struct ResolvedConfig {
     /// 是否强制整个进程的代理只读。
     pub read_only: bool,
     /// 热重载必须继续遵守本次启动的 CLI 安全选项。
-    pub(crate) security: SecurityOverrides,
+    pub security: SecurityOverrides,
     /// 最终覆盖或继承的 API Base URL。
     pub base_url: Option<String>,
     /// 从 `auth.json` 或环境变量加载的 API Key（推理执行前校验；只读子命令可为空）。
@@ -568,9 +568,9 @@ pub struct ResolvedConfig {
     /// 合并后的 TUI 全屏、滚动、行号、主题、展开与状态栏偏好设置。
     pub tui: TuiPreferences,
     /// 生效的 `[tui.theme]` 配色主题配置（与 `tui.theme` 同步）。
-    pub tui_theme: medal_tui::ThemeConfig,
+    pub tui_theme: medal_protocol::preferences::ThemeConfig,
     /// 生效的 `[tui.expand]` 工具渐进展开配置（与 `tui.expand` 同步）。
-    pub tui_expand: medal_tui::ExpandConfig,
+    pub tui_expand: medal_protocol::preferences::ExpandConfig,
     /// 是否默认展开实时思考预览（与 `tui.show_live_thinking` 同步）。
     pub show_live_thinking: bool,
     /// 解析全局/项目 `config.toml` 时捕获的未知字段或拼写告警列表。
@@ -725,8 +725,8 @@ pub fn default_global_config_path() -> PathBuf {
     default_medal_home().join("config.toml")
 }
 
-pub(crate) fn resolve_session_dir(
-    cli: &Cli,
+pub fn resolve_session_dir(
+    cli: &LaunchOptions,
     global: Option<&FileConfig>,
     project: Option<&FileConfig>,
 ) -> PathBuf {
@@ -739,31 +739,30 @@ pub(crate) fn resolve_session_dir(
 
 #[derive(Debug, Clone, Copy)]
 #[allow(clippy::struct_excessive_bools)]
-pub(crate) struct SecurityOverrides {
-    pub(crate) sandbox: Option<bool>,
+pub struct SecurityOverrides {
+    pub sandbox: Option<bool>,
     mode: Option<PolicyMode>,
-    pub(crate) fullscreen: bool,
-    pub(crate) no_skills: bool,
+    pub fullscreen: bool,
+    pub no_skills: bool,
     cli_max_turn_steps: Option<usize>,
 }
 
 impl SecurityOverrides {
-    pub(super) fn from_cli(cli: &Cli) -> Self {
+    pub(super) fn from_cli(cli: &LaunchOptions) -> Self {
         let sandbox =
-            if cli.no_sandbox || matches!(cli.sandbox, Some(SandboxModeArg::DangerFullAccess)) {
+            if cli.no_sandbox || matches!(cli.sandbox, Some(SandboxMode::DangerFullAccess)) {
                 Some(false)
             } else if cli.full_auto || cli.sandbox.is_some() {
                 Some(true)
             } else {
                 None
             };
-        let mode = if matches!(cli.sandbox, Some(SandboxModeArg::ReadOnly)) {
+        let mode = if matches!(cli.sandbox, Some(SandboxMode::ReadOnly)) {
             Some(PolicyMode::Plan)
         } else if cli.yolo {
             Some(PolicyMode::Yolo)
         } else {
             cli.mode
-                .map(Into::into)
                 .or_else(|| cli.full_auto.then_some(PolicyMode::BypassApprovals))
         };
         Self {
@@ -775,21 +774,21 @@ impl SecurityOverrides {
         }
     }
 
-    pub(crate) fn sandbox_enabled(self, proj: &FileConfig, glob: &FileConfig) -> bool {
+    pub fn sandbox_enabled(self, proj: &FileConfig, glob: &FileConfig) -> bool {
         self.sandbox
             .or(proj.sandbox)
             .or(glob.sandbox)
             .unwrap_or(true)
     }
 
-    pub(crate) fn max_turn_steps(self, proj: &FileConfig, glob: &FileConfig) -> Option<usize> {
+    pub fn max_turn_steps(self, proj: &FileConfig, glob: &FileConfig) -> Option<usize> {
         self.cli_max_turn_steps
             .or(proj.max_turn_steps)
             .or(glob.max_turn_steps)
             .filter(|&n| n > 0)
     }
 
-    pub(crate) fn policy(
+    pub fn policy(
         self,
         proj: &FileConfig,
         glob: &FileConfig,

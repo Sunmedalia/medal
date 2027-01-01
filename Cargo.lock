@@ -1259,6 +1259,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "medal-bootstrap"
+version = "0.0.8"
+dependencies = [
+ "async-trait",
+ "medal-app",
+ "medal-core",
+ "medal-protocol",
+ "medal-provider",
+ "medal-sandbox",
+ "medal-store",
+ "medal-tools",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "toml_edit",
+ "tracing",
+]
+
+[[package]]
 name = "medal-cli"
 version = "0.0.8"
 dependencies = [
@@ -1269,6 +1293,7 @@ dependencies = [
  "futures",
  "ignore",
  "medal-app",
+ "medal-bootstrap",
  "medal-core",
  "medal-protocol",
  "medal-provider",

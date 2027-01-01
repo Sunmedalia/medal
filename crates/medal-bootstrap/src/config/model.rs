@@ -3,15 +3,15 @@
 use medal_core::ReasoningEffort;
 use medal_provider::{CatalogModelEntry, ModelCatalog, WireProtocol};
 
+use crate::LaunchOptions;
 use crate::auth::{AuthStore, normalize_provider_id};
-use crate::cli::Cli;
 use crate::error::CliError;
 
 use super::resolve::{resolve_max_tokens, resolve_network_config};
 use super::{ApiKeySource, CustomModelConfig, FileConfig, ResolvedConfig};
 
 pub(super) fn resolve_model_entry(
-    cli: &Cli,
+    cli: &LaunchOptions,
     proj: &FileConfig,
     glob: &FileConfig,
     catalog: &ModelCatalog,
@@ -124,7 +124,7 @@ pub(super) fn resolve_model_entry(
 }
 
 /// 按提供商作用域匹配单个 `[models."<id>"]` 自定义配置（未指定 `provider` 时仅绑定到其规范提供商）。
-pub(crate) fn custom_matches_provider_scope(
+pub fn custom_matches_provider_scope(
     catalog: &ModelCatalog,
     file_cfg_provider: Option<&str>,
     model_id: &str,
@@ -203,7 +203,7 @@ pub(crate) fn file_config_applies_to_provider(
 }
 
 /// 按提供商作用域解析 `custom > proj > glob` `api_key_env` 优先级链。
-pub(crate) fn scoped_api_key_env(
+pub fn scoped_api_key_env(
     proj: Option<&FileConfig>,
     glob: Option<&FileConfig>,
     custom: Option<&CustomModelConfig>,
@@ -229,7 +229,7 @@ pub(crate) fn scoped_api_key_env(
 }
 
 /// 按提供商作用域解析 `proj > glob` 顶层 `base_url` 覆盖。
-pub(crate) fn scoped_file_base_url(
+pub fn scoped_file_base_url(
     proj: Option<&FileConfig>,
     glob: Option<&FileConfig>,
     target_provider: &str,
@@ -293,7 +293,7 @@ fn default_model_for_provider(
         })
 }
 
-pub(super) fn pick_configured_auth_default(
+pub fn pick_configured_auth_default(
     auth: &AuthStore,
     catalog: &ModelCatalog,
     proj: &FileConfig,
@@ -349,7 +349,7 @@ impl<'a> EndpointScope<'a> {
 }
 
 /// 判断命令行 `--base-url` 是否应作用于指定提供商（已显式 `--provider` 时严格按其限定）。
-pub(crate) fn cli_base_url_applies_to_provider(
+pub fn cli_base_url_applies_to_provider(
     cli_base_url: Option<&str>,
     cli_provider: Option<&str>,
     active_provider: &str,
@@ -492,7 +492,7 @@ pub fn resolve_model_override_with_auth(
 
 /// 切换模型时可由目录推断提供商。只更新凭据或设置时必须精确匹配当前提供商。
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn resolve_live_target(
+pub fn resolve_live_target(
     current: &ResolvedConfig,
     global_cfg: Option<&FileConfig>,
     project_cfg: Option<&FileConfig>,
@@ -520,7 +520,7 @@ pub(crate) fn resolve_live_target(
 /// 同 [`resolve_live_target`]，支持显式传入启动期 `--base-url` / `MEDAL_BASE_URL` 覆盖，
 /// 确保 `base_url`、`api_key` 与 `api_key_source` 通过端点隔离逻辑原子解析，绝不跨厂商泄露密钥。
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-pub(crate) fn resolve_live_target_with_base_url_override(
+pub fn resolve_live_target_with_base_url_override(
     current: &ResolvedConfig,
     global_cfg: Option<&FileConfig>,
     project_cfg: Option<&FileConfig>,
@@ -634,7 +634,7 @@ pub(crate) fn resolve_live_target_with_base_url_override(
     Ok(next)
 }
 
-pub(crate) fn build_effective_catalog_entry(
+pub fn build_effective_catalog_entry(
     catalog: &ModelCatalog,
     provider_hint: Option<&str>,
     model_id: &str,
@@ -732,7 +732,7 @@ fn infer_provider_from_model(model_id: &str) -> String {
     }
 }
 
-pub(crate) fn credential_target(
+pub fn credential_target(
     entry: &CatalogModelEntry,
 ) -> medal_app::credentials::CredentialTarget<'_> {
     let endpoint = entry.base_url.as_deref();
@@ -746,7 +746,7 @@ pub(crate) fn credential_target(
     }
 }
 
-pub(crate) fn resolve_api_key_with_source(
+pub fn resolve_api_key_with_source(
     configured_env: Option<&str>,
     entry: &CatalogModelEntry,
     catalog_default_base: Option<&str>,

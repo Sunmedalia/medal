@@ -10,6 +10,7 @@ members = [
     "crates/medal-tui",
     "crates/medal-app",
     "crates/medal-cli",
+    "crates/medal-bootstrap",
 ]
 
 [workspace.package]
@@ -20,6 +21,7 @@ license = "MIT"
 repository = "https://github.com/Sunmedalia/medal"
 
 [workspace.dependencies]
+medal-bootstrap = { path = "crates/medal-bootstrap" }
 medal-app = { path = "crates/medal-app" }
 medal-protocol = { path = "crates/medal-protocol" }
 medal-core = { path = "crates/medal-core" }

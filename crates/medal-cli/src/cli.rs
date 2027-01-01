@@ -741,3 +741,32 @@ mod tests {
         ));
     }
 }
+
+#[test]
+fn approver_accepts_literal_arguments() {
+    let parsed = Cli::try_parse_from([
+        "medal",
+        "approver",
+        "add",
+        "my-cli",
+        "--command",
+        "sh",
+        "--arg",
+        "--print",
+        "--arg",
+        "",
+        "--use",
+    ])
+    .unwrap();
+    assert!(matches!(
+        parsed.command,
+        Some(CliCommand::Approver {
+            action: Some(crate::cli::ApproverAction::Add {
+                ref name,
+                ref args,
+                set_default: true,
+                ..
+            })
+        }) if name == "my-cli" && args == &["--print", ""]
+    ));
+}

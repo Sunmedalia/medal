@@ -22,7 +22,7 @@ pub fn load_merged_catalog(cache_path: &Path) -> ModelCatalog {
 }
 
 /// 复用同一次读取与解析的结果供启动诊断和模型解析使用。
-pub(crate) fn load_catalog_with_diagnostic(cache_path: &Path) -> (ModelCatalog, Option<String>) {
+pub fn load_catalog_with_diagnostic(cache_path: &Path) -> (ModelCatalog, Option<String>) {
     let mut catalog = ModelCatalog::builtin();
     let raw = match std::fs::read_to_string(cache_path) {
         Ok(raw) => raw,
@@ -51,7 +51,7 @@ pub async fn sync_models_dev_cache(cache_path: &Path) -> Result<usize, CliError>
 }
 
 /// 后台同步完成后直接使用已校验的目录，避免在 TUI 主线程重新解析大文件。
-pub(crate) async fn fetch_and_cache_catalog(cache_path: &Path) -> Result<ModelCatalog, CliError> {
+pub async fn fetch_and_cache_catalog(cache_path: &Path) -> Result<ModelCatalog, CliError> {
     let raw = fetch_models_dev_json(Duration::from_secs(20)).await?;
     let parsed = ModelCatalog::from_models_dev_json(&raw)?;
     if parsed.is_empty() {

@@ -1,7 +1,6 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use clap::Parser;
 use medal_core::{Hook, PathAccess, SubagentModelResolver, ToolContext};
 use medal_protocol::{SessionId, StopReason, TodoItem, TodoStatus, TokenUsage, ToolCallId, TurnId};
 use medal_provider::ModelCatalog;
@@ -15,8 +14,8 @@ use super::tools::{
     build_subagent_base_registry,
 };
 use super::*;
+use crate::LaunchOptions;
 use crate::auth::AuthStore;
-use crate::cli::Cli;
 use crate::config::resolve_config_with_auth;
 
 #[tokio::test]
@@ -25,13 +24,11 @@ async fn file_read_tracker_and_todo_store_persist_across_session_rebuild() {
     let file_path = ws.path().join("hello.txt");
     std::fs::write(&file_path, "hello world\n").unwrap();
 
-    let cli = Cli::parse_from([
-        "medal",
-        "-C",
-        ws.path().to_str().unwrap(),
-        "--ephemeral",
-        "--no-sandbox",
-    ]);
+    let cli = LaunchOptions {
+        no_sandbox: true,
+        ephemeral: true,
+        ..LaunchOptions::new(ws.path())
+    };
     let cfg = resolve_config_with_auth(
         &cli,
         None,
@@ -134,7 +131,10 @@ async fn file_read_tracker_and_todo_store_persist_across_session_rebuild() {
 #[test]
 fn subagent_model_resolver_returns_actionable_error_instead_of_swallowing() {
     let ws = tempdir().unwrap();
-    let cli = Cli::parse_from(["medal", "-C", ws.path().to_str().unwrap(), "--no-sandbox"]);
+    let cli = LaunchOptions {
+        no_sandbox: true,
+        ..LaunchOptions::new(ws.path())
+    };
     let base_cfg = resolve_config_with_auth(
         &cli,
         None,
@@ -186,13 +186,10 @@ fn subagent_model_resolver_returns_actionable_error_instead_of_swallowing() {
 #[test]
 fn read_only_sandbox_mode_blocks_writes_at_sandbox_layer() {
     let ws = tempdir().unwrap();
-    let cli = Cli::parse_from([
-        "medal",
-        "-C",
-        ws.path().to_str().unwrap(),
-        "--sandbox",
-        "read-only",
-    ]);
+    let cli = LaunchOptions {
+        sandbox: Some(crate::SandboxMode::ReadOnly),
+        ..LaunchOptions::new(ws.path())
+    };
     let mut cfg = resolve_config_with_auth(
         &cli,
         None,
@@ -220,7 +217,10 @@ async fn subagent_file_tracker_pool_isolates_sessions_and_enforces_strict_mode()
     let file_path = ws.path().join("target.txt");
     std::fs::write(&file_path, "hello world\n").unwrap();
 
-    let cli = Cli::parse_from(["medal", "-C", ws.path().to_str().unwrap(), "--no-sandbox"]);
+    let cli = LaunchOptions {
+        no_sandbox: true,
+        ..LaunchOptions::new(ws.path())
+    };
     let cfg = resolve_config_with_auth(
         &cli,
         None,

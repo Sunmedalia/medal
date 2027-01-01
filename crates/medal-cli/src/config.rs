@@ -1,13 +1,87 @@
-//! 四级配置加载、合并与优先级解析（`CLI > 项目 .medal.toml > 全局 ~/.medal/config.toml > 模型目录/内置默认`）。
+//! Translate terminal arguments into the shared launch configuration.
+use crate::auth::AuthStore;
+use crate::cli::Cli;
+use crate::cli::{CliCommand, SandboxModeArg};
+use crate::error::CliError;
+pub use medal_bootstrap::config::*;
+use medal_bootstrap::{LaunchOptions, SandboxMode};
+use medal_provider::ModelCatalog;
+impl From<&Cli> for LaunchOptions {
+    fn from(cli: &Cli) -> Self {
+        Self {
+            workspace: cli.workspace.clone(),
+            config: cli.config.clone(),
+            trust_project_config: cli.trust_project_config,
+            provider: cli.provider.clone(),
+            model: cli.model.clone(),
+            base_url: cli.base_url.clone(),
+            mode: cli.mode.map(Into::into),
+            approver: cli.approver.clone(),
+            effort: cli.effort.map(Into::into),
+            sandbox: cli.sandbox.map(|m| match m {
+                SandboxModeArg::WorkspaceWrite => SandboxMode::WorkspaceWrite,
+                SandboxModeArg::ReadOnly => SandboxMode::ReadOnly,
+                SandboxModeArg::DangerFullAccess => SandboxMode::DangerFullAccess,
+            }),
+            no_sandbox: cli.no_sandbox,
+            full_auto: cli.full_auto,
+            yolo: cli.yolo,
+            session_dir: cli.session_dir.clone(),
+            max_turns: cli.max_turns,
+            system_prompt: cli.system_prompt.clone(),
+            append_system_prompt: cli.append_system_prompt.clone(),
+            no_memory: cli.no_memory,
+            no_skills: cli.no_skills,
+            ephemeral: cli.ephemeral,
+            fullscreen: cli.fullscreen,
 
-mod files;
-mod keys;
-mod model;
-mod resolve;
+            diagnostics_only: !cli.is_session_execution(),
+            auto_approve: matches!(
+                cli.command,
+                Some(
+                    CliCommand::Exec {
+                        auto_approve: true,
+                        ..
+                    } | CliCommand::Run {
+                        auto_approve: true,
+                        ..
+                    }
+                )
+            ),
+        }
+    }
+}
+pub fn resolve_config(
+    cli: &Cli,
+    global: Option<FileConfig>,
+    project: Option<FileConfig>,
+    catalog: &ModelCatalog,
+    color: bool,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<ResolvedConfig, CliError> {
+    medal_bootstrap::config::resolve_config(&cli.into(), global, project, catalog, color, env)
+}
+pub fn resolve_config_with_auth(
+    cli: &Cli,
+    global: Option<FileConfig>,
+    project: Option<FileConfig>,
+    catalog: &ModelCatalog,
+    color: bool,
+    auth: &AuthStore,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<ResolvedConfig, CliError> {
+    medal_bootstrap::config::resolve_config_with_auth(
+        &cli.into(),
+        global,
+        project,
+        catalog,
+        color,
+        auth,
+        env,
+    )
+}
 #[cfg(test)]
 mod tests;
-mod types;
-
 #[cfg(test)]
 use std::path::Path;
 #[cfg(test)]
@@ -18,48 +92,4 @@ use medal_core::{PolicyRule, ReasoningEffort, ThinkingConfig};
 #[cfg(test)]
 use medal_protocol::{PolicyMode, SessionEntry, SessionId, TodoItem};
 #[cfg(test)]
-use medal_provider::{ModelCatalog, WireProtocol};
-
-#[cfg(test)]
-use crate::auth::AuthStore;
-#[cfg(test)]
-use crate::cli::Cli;
-use crate::error::CliError;
-
-pub use crate::prompt::DEFAULT_SYSTEM_PROMPT;
-pub use crate::trust::{
-    default_trusted_projects_path, is_project_config_trusted, is_project_config_trusted_at,
-    project_config_sha256, record_project_config_trust, record_project_config_trust_at,
-    revoke_project_config_trust, revoke_project_config_trust_at,
-};
-pub use medal_app::credentials::ApiKeySource;
-pub use medal_app::resume::{
-    ResumeCliOverrides, ResumeConfig, ResumeFileConfig, ResumedSessionSettings,
-    resolve_resumed_session_settings,
-};
-pub use medal_app::sandbox::{SandboxPolicyConfig, SandboxPreferences};
-pub use medal_app::settings::{parse_effort, parse_policy_mode, parse_thinking_spec};
-
-pub(crate) use files::{
-    edit_config_field, edit_config_fields, remove_approver_profile, render_approver_config,
-    save_approver, upsert_approver_profile,
-};
-pub use files::{
-    load_project_config_with_trust, load_toml_file, load_toml_file_lenient,
-    persist_tui_setting_show_live_thinking, persist_tui_theme, save_toml_file,
-};
-pub use keys::detect_unknown_config_keys;
-#[cfg(test)]
-use model::pick_configured_auth_default;
-pub(crate) use model::{
-    build_effective_catalog_entry, cli_base_url_applies_to_provider, credential_target,
-    custom_matches_provider_scope, resolve_api_key_with_source, resolve_live_target,
-    resolve_live_target_with_base_url_override, scoped_api_key_env, scoped_file_base_url,
-};
-pub use model::{resolve_model_override, resolve_model_override_with_auth};
-pub use resolve::{resolve_config, resolve_config_with_auth};
-pub use types::{
-    CustomModelConfig, FileConfig, ResolvedConfig, ResumePrompt, TuiFileConfig, TuiPreferences,
-    default_global_config_path, default_starter_config,
-};
-pub(crate) use types::{SecurityOverrides, resolve_session_dir};
+use medal_provider::WireProtocol;
