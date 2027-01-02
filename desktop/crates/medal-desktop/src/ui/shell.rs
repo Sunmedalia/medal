@@ -645,9 +645,14 @@ impl MainShell {
         let question_card = cx.new(|cx| QuestionCardView::new(initial_session.clone(), cx));
         let composer = cx
             .new(|cx| ComposerView::new(initial_session.clone(), initial_index_handle.clone(), cx));
+        let initial_inspector_visible = {
+            let state = app_state.read(cx);
+            state.inspector_open && state.active_tab.is_some()
+        };
         let inspector = cx.new(|cx| {
             let mut view = InspectorView::new(initial_session.clone(), initial_inspector_tab, cx);
             view.set_width(initial_inspector_width, cx);
+            view.set_drawer_visible(initial_inspector_visible, cx);
             view
         });
         let modal_host =
@@ -713,9 +718,16 @@ impl MainShell {
         ));
 
         subscriptions.push(cx.observe(&app_state, |this, state, cx| {
-            if this.active_resize.is_none()
-                && state.read(cx).prefs_rev != this.last_persisted_prefs_rev
-            {
+            let (prefs_changed, inspector_visible) = {
+                let s = state.read(cx);
+                (
+                    s.prefs_rev != this.last_persisted_prefs_rev,
+                    s.inspector_open && s.active_tab.is_some(),
+                )
+            };
+            this.inspector
+                .update(cx, |v, cx| v.set_drawer_visible(inspector_visible, cx));
+            if this.active_resize.is_none() && prefs_changed {
                 this.persist_preferences(cx);
             }
             cx.notify();
@@ -1824,6 +1836,8 @@ impl MainShell {
             state.toggle_inspector(cx);
             (state.inspector_open, state.inspector_tab)
         });
+        self.inspector
+            .update(cx, |v, cx| v.set_drawer_visible(now_open, cx));
         if now_open {
             self.sync_inspector_live_width(window, cx);
             if active_tab == InspectorTab::Terminal {
@@ -1853,7 +1867,10 @@ impl MainShell {
             state.set_inspector_open(true, cx);
             state.set_inspector_tab(tab, cx);
         });
-        self.inspector.update(cx, |insp, cx| insp.set_tab(tab, cx));
+        self.inspector.update(cx, |insp, cx| {
+            insp.set_drawer_visible(true, cx);
+            insp.set_tab(tab, cx);
+        });
         self.sync_inspector_live_width(window, cx);
         self.refresh_active_inspector_tab(tab, cx);
         self.persist_preferences(cx);
@@ -2374,7 +2391,10 @@ impl MainShell {
                 self.inspector_expanded = false;
                 self.titlebar
                     .update(cx, |tb, cx| tb.set_inspector_expanded(false, cx));
-                self.inspector.update(cx, InspectorView::collapse);
+                self.inspector.update(cx, |insp, cx| {
+                    insp.collapse(cx);
+                    insp.set_drawer_visible(false, cx);
+                });
                 self.app_state.update(cx, |state, cx| {
                     state.set_inspector_open(false, cx);
                 });
@@ -3955,6 +3975,56 @@ mod tests {
                 })
             },
         );
+
+        drain_shell_bridges(&rt, &shell, vcx);
+    }
+
+    #[gpui::test]
+    fn inspector_drawer_visibility_tracks_initial_state_toggles_and_close(cx: &mut TestAppContext) {
+        let Some(fixture) = setup_test_shell(cx) else {
+            return;
+        };
+        let TestShellFixture {
+            _ws,
+            _session_dir,
+            rt,
+            shell,
+            vcx,
+            ..
+        } = fixture;
+
+        let initial_open = shell.read_with(vcx, |s, cx| {
+            let state = s.app_state.read(cx);
+            let expected = state.inspector_open && state.active_tab.is_some();
+            assert_eq!(s.inspector.read(cx).is_drawer_visible(), expected);
+            expected
+        });
+
+        shell.update_in(vcx, |s, window, cx| {
+            s.toggle_inspector(window, cx);
+        });
+        vcx.run_until_parked();
+        shell.read_with(vcx, |s, cx| {
+            assert_eq!(s.inspector.read(cx).is_drawer_visible(), !initial_open);
+        });
+
+        shell.update_in(vcx, |s, window, cx| {
+            s.open_inspector_tab(InspectorTab::Terminal, window, cx);
+        });
+        vcx.run_until_parked();
+        shell.read_with(vcx, |s, cx| {
+            assert!(s.inspector.read(cx).is_drawer_visible());
+        });
+
+        shell.update(vcx, |s, cx| {
+            s.inspector.update(cx, |_insp, cx| {
+                cx.emit(InspectorEvent::Close);
+            });
+        });
+        vcx.run_until_parked();
+        shell.read_with(vcx, |s, cx| {
+            assert!(!s.inspector.read(cx).is_drawer_visible());
+        });
 
         drain_shell_bridges(&rt, &shell, vcx);
     }
