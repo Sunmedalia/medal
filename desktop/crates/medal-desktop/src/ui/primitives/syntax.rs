@@ -4,9 +4,10 @@
 //! prewarmed off the UI thread at startup via [`prewarm_syntax_highlighter`] so the first code
 //! block renders with zero frame hitch.
 
+use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui::{Font, FontWeight, HighlightStyle, Hsla, Rgba, TextRun, UnderlineStyle, px};
 use syntect::highlighting::{
@@ -20,10 +21,15 @@ use crate::theme::MedalTheme;
 pub const MAX_SYNTECT_HIGHLIGHT_LINES: usize = 600;
 /// Maximum byte length of a single line processed by `syntect` (longer lines stay plain text).
 pub const MAX_SYNTECT_LINE_BYTES: usize = 2048;
+/// Default maximum number of highlighted code blocks kept in the global cache.
+pub const CODE_BLOCK_CACHE_MAX_ENTRIES: usize = 128;
+/// Default maximum estimated memory footprint (`4 MiB`) of the global highlighted code cache.
+pub const CODE_BLOCK_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
 static THEME_SET: OnceLock<ThemeSet> = OnceLock::new();
 static PREWARM_STARTED: AtomicBool = AtomicBool::new(false);
+static CODE_CACHE: OnceLock<Mutex<CodeBlockCache>> = OnceLock::new();
 
 /// A single syntax-highlighted source line with UTF-8 byte ranges for GPUI [`gpui::StyledText`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -337,121 +343,282 @@ fn highlight_diff_lines(code: &str, theme: &MedalTheme) -> Vec<HighlightedCodeLi
         .collect()
 }
 
-/// Highlight `code` line-by-line into GPUI [`HighlightStyle`] runs bounded to
+fn plain_code_lines(code: &str) -> Vec<HighlightedCodeLine> {
+    code.lines()
+        .map(|raw| HighlightedCodeLine {
+            text: expand_tabs(raw),
+            highlights: Vec::new(),
+        })
+        .collect()
+}
+
+/// Deterministic 128-bit digest (paired FNV-1a + independent split-prime hash) for zero-copy cache
+/// keys without retaining duplicate raw source strings in memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct CodeKey {
+    hash_primary: u64,
+    hash_secondary: u64,
+    len: usize,
+    is_dark: bool,
+}
+
+fn canonical_cache_lang(norm: &str) -> &str {
+    if matches!(norm, "diff" | "patch") {
+        return "diff";
+    }
+    map_language_alias(norm).unwrap_or(norm)
+}
+
+impl CodeKey {
+    fn new(lang_norm: &str, code: &str, is_dark: bool) -> Self {
+        let canonical = canonical_cache_lang(lang_norm);
+        let (h1, h2) = dual_hash_parts(&[canonical.as_bytes(), &[0xFF], code.as_bytes()]);
+        Self {
+            hash_primary: h1,
+            hash_secondary: h2,
+            len: code.len(),
+            is_dark,
+        }
+    }
+}
+
+fn dual_hash_parts(parts: &[&[u8]]) -> (u64, u64) {
+    // Primary: 64-bit FNV-1a.
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    // Secondary: independent 64-bit multiplicative mixing hash (xxHash64-style primes).
+    let mut h2: u64 = 0x9e37_79b9_7f4a_7c15;
+    for part in parts {
+        for &byte in *part {
+            h1 ^= u64::from(byte);
+            h1 = h1.wrapping_mul(0x0100_0000_01b3);
+
+            h2 = h2.rotate_left(7) ^ u64::from(byte);
+            h2 = h2.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        }
+        // Domain separator between chunks so ("a", "bc") != ("ab", "c").
+        h2 ^= 0x94d0_49bb_1331_11eb;
+        h2 = h2.wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    h2 ^= h2 >> 30;
+    h2 = h2.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h2 ^= h2 >> 27;
+    (h1, h2)
+}
+
+/// Estimate the heap + struct byte footprint of a highlighted line slice for cache accounting.
+pub fn estimate_highlighted_lines_bytes(lines: &[HighlightedCodeLine]) -> usize {
+    let base = std::mem::size_of_val(lines);
+    let inner: usize = lines
+        .iter()
+        .map(|line| {
+            line.text.capacity().saturating_add(
+                line.highlights
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(Range<usize>, HighlightStyle)>()),
+            )
+        })
+        .sum();
+    base.saturating_add(inner)
+}
+
+struct CachedBlock {
+    lines: Arc<[HighlightedCodeLine]>,
+    approx_bytes: usize,
+    last_used: u64,
+}
+
+/// Bounded entry- and byte-budgeted LRU cache storing shared [`HighlightedCodeLine`] slices.
+pub struct CodeBlockCache {
+    max_entries: usize,
+    max_bytes: usize,
+    total_bytes: usize,
+    tick: u64,
+    entries: HashMap<CodeKey, CachedBlock>,
+}
+
+impl std::fmt::Debug for CodeBlockCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CodeBlockCache")
+            .field("entries", &self.entries.len())
+            .field("max_entries", &self.max_entries)
+            .field("total_bytes", &self.total_bytes)
+            .field("max_bytes", &self.max_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CodeBlockCache {
+    /// Create a bounded code-block cache enforcing both `max_entries` and `max_bytes` caps.
+    pub fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
+        let cap = max_entries.max(1);
+        Self {
+            max_entries: cap,
+            max_bytes: max_bytes.max(1),
+            total_bytes: 0,
+            tick: 0,
+            entries: HashMap::with_capacity(cap.min(256)),
+        }
+    }
+
+    /// Return the current number of cached code blocks.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Return `true` when no code blocks are cached.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Return the current estimated byte footprint retained in the cache.
+    pub const fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    /// Remove all cached entries and reset byte accounting.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+
+    fn get(&mut self, key: CodeKey) -> Option<Arc<[HighlightedCodeLine]>> {
+        self.tick = self.tick.wrapping_add(1);
+        let now = self.tick;
+        let hit = self.entries.get_mut(&key)?;
+        hit.last_used = now;
+        Some(Arc::clone(&hit.lines))
+    }
+
+    fn insert(&mut self, key: CodeKey, lines: Arc<[HighlightedCodeLine]>) {
+        let approx_bytes = estimate_highlighted_lines_bytes(&lines);
+        if approx_bytes > self.max_bytes {
+            return;
+        }
+        if let Some(prev) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.approx_bytes);
+        }
+
+        while !self.entries.is_empty()
+            && (self.entries.len() >= self.max_entries
+                || self.total_bytes.saturating_add(approx_bytes) > self.max_bytes)
+        {
+            let Some(evict_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| *k)
+            else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&evict_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.approx_bytes);
+            }
+        }
+
+        self.tick = self.tick.wrapping_add(1);
+        let now = self.tick;
+        self.total_bytes = self.total_bytes.saturating_add(approx_bytes);
+        self.entries.insert(
+            key,
+            CachedBlock {
+                lines,
+                approx_bytes,
+                last_used: now,
+            },
+        );
+    }
+
+    /// Look up or highlight and insert a code block under this cache's entry and byte caps.
+    pub fn get_or_highlight(
+        &mut self,
+        code: &str,
+        lang: &str,
+        is_dark: bool,
+        theme: &MedalTheme,
+    ) -> Arc<[HighlightedCodeLine]> {
+        if code.is_empty() {
+            return Arc::from([]);
+        }
+        let norm = normalize_lang_token(lang);
+        let is_diff = matches!(norm.as_str(), "diff" | "patch");
+        if !is_diff && !cfg!(test) && !is_syntax_engine_ready() {
+            prewarm_syntax_highlighter();
+            return Arc::from(plain_code_lines(code));
+        }
+
+        let key = CodeKey::new(&norm, code, is_dark);
+        if let Some(hit) = self.get(key) {
+            return hit;
+        }
+
+        let lines: Arc<[HighlightedCodeLine]> = if is_diff {
+            Arc::from(highlight_diff_lines(code, theme))
+        } else {
+            Arc::from(highlight_code_to_runs(code, lang, is_dark, theme))
+        };
+        self.insert(key, Arc::clone(&lines));
+        lines
+    }
+}
+
+fn global_code_cache() -> &'static Mutex<CodeBlockCache> {
+    CODE_CACHE.get_or_init(|| {
+        Mutex::new(CodeBlockCache::with_limits(
+            CODE_BLOCK_CACHE_MAX_ENTRIES,
+            CODE_BLOCK_CACHE_MAX_BYTES,
+        ))
+    })
+}
+
+/// Highlight `code` line-by-line into shared GPUI [`HighlightStyle`] runs bounded to
 /// [`MAX_SYNTECT_HIGHLIGHT_LINES`] lines and [`MAX_SYNTECT_LINE_BYTES`] bytes per line, using a
-/// bounded process-wide cache so streaming re-parses reuse completed code blocks in O(1).
+/// bounded process-wide byte- and entry-capped LRU cache (`Arc<[HighlightedCodeLine]>`, zero-clone
+/// on cache hits).
 ///
 /// Outside tests, if [`prewarm_syntax_highlighter`] has not finished loading yet, returns plain
-/// unhighlighted lines immediately instead of blocking the UI thread.
+/// unhighlighted lines immediately without caching them or blocking the UI thread.
 pub fn highlight_code_to_runs_cached(
     code: &str,
     lang: &str,
     is_dark: bool,
     theme: &MedalTheme,
-) -> Vec<HighlightedCodeLine> {
-    use std::collections::HashMap;
-    use std::hash::{Hash as _, Hasher as _};
-    use std::sync::Mutex;
-
-    const MAX_CODE_BLOCK_CACHE: usize = 128;
-
-    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-    struct CodeKey {
-        hash: u64,
-        len: usize,
-        is_dark: bool,
-    }
-
-    struct CachedBlock {
-        lang: String,
-        code: String,
-        lines: Vec<HighlightedCodeLine>,
-        last_used: u64,
-    }
-
-    struct BlockCache {
-        tick: u64,
-        entries: HashMap<CodeKey, CachedBlock>,
-    }
-
-    static CODE_CACHE: OnceLock<Mutex<BlockCache>> = OnceLock::new();
-
+) -> Arc<[HighlightedCodeLine]> {
     if code.is_empty() {
-        return Vec::new();
+        return Arc::from([]);
     }
 
     let norm = normalize_lang_token(lang);
-    if matches!(norm.as_str(), "diff" | "patch") {
-        return highlight_diff_lines(code, theme);
-    }
-
-    if !cfg!(test) && !is_syntax_engine_ready() {
+    let is_diff = matches!(norm.as_str(), "diff" | "patch");
+    if !is_diff && !cfg!(test) && !is_syntax_engine_ready() {
         prewarm_syntax_highlighter();
-        return code
-            .lines()
-            .map(|raw| HighlightedCodeLine {
-                text: expand_tabs(raw),
-                highlights: Vec::new(),
-            })
-            .collect();
+        return Arc::from(plain_code_lines(code));
     }
 
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    norm.hash(&mut hasher);
-    code.hash(&mut hasher);
-    let key = CodeKey {
-        hash: hasher.finish(),
-        len: code.len(),
-        is_dark,
+    let key = CodeKey::new(&norm, code, is_dark);
+    let cache = global_code_cache();
+    if let Ok(mut guard) = cache.lock()
+        && let Some(hit) = guard.get(key)
+    {
+        return hit;
+    }
+
+    let lines: Arc<[HighlightedCodeLine]> = if is_diff {
+        Arc::from(highlight_diff_lines(code, theme))
+    } else {
+        Arc::from(highlight_code_to_runs(code, lang, is_dark, theme))
     };
 
-    let cache = CODE_CACHE.get_or_init(|| {
-        Mutex::new(BlockCache {
-            tick: 0,
-            entries: HashMap::with_capacity(MAX_CODE_BLOCK_CACHE),
-        })
-    });
     if let Ok(mut guard) = cache.lock() {
-        guard.tick = guard.tick.wrapping_add(1);
-        let now = guard.tick;
-        if let Some(hit) = guard.entries.get_mut(&key)
-            && hit.lang == norm
-            && hit.code == code
-        {
-            hit.last_used = now;
-            return hit.lines.clone();
-        }
-    }
-
-    let lines = highlight_code_to_runs(code, lang, is_dark, theme);
-    if let Ok(mut guard) = cache.lock() {
-        guard.tick = guard.tick.wrapping_add(1);
-        let now = guard.tick;
-        if guard.entries.len() >= MAX_CODE_BLOCK_CACHE
-            && !guard.entries.contains_key(&key)
-            && let Some(evict) = guard
-                .entries
-                .iter()
-                .min_by_key(|(_, v)| v.last_used)
-                .map(|(k, _)| *k)
-        {
-            guard.entries.remove(&evict);
-        }
-        guard.entries.insert(
-            key,
-            CachedBlock {
-                lang: norm,
-                code: code.to_owned(),
-                lines: lines.clone(),
-                last_used: now,
-            },
-        );
+        guard.insert(key, Arc::clone(&lines));
     }
     lines
 }
 
 /// Highlight `code` line-by-line into GPUI [`HighlightStyle`] runs bounded to
 /// [`MAX_SYNTECT_HIGHLIGHT_LINES`] lines and [`MAX_SYNTECT_LINE_BYTES`] bytes per line.
+///
+/// Outside tests, if [`prewarm_syntax_highlighter`] has not finished loading yet, returns plain
+/// unhighlighted lines immediately instead of blocking the UI thread.
 ///
 /// Lines beyond the highlighting cap are still returned verbatim without styling so large outputs
 /// never truncate content or stall the UI thread.
@@ -470,17 +637,16 @@ pub fn highlight_code_to_runs(
         return highlight_diff_lines(code, theme);
     }
 
+    if !cfg!(test) && !is_syntax_engine_ready() {
+        prewarm_syntax_highlighter();
+        return plain_code_lines(code);
+    }
+
     let ss = syntax_set();
     let ts = theme_set();
     let preferred = (theme.is_dark == is_dark).then_some(theme.syntect_theme_name());
     let Some(st_theme) = select_syntect_theme(ts, is_dark, preferred) else {
-        return code
-            .lines()
-            .map(|raw| HighlightedCodeLine {
-                text: expand_tabs(raw),
-                highlights: Vec::new(),
-            })
-            .collect();
+        return plain_code_lines(code);
     };
 
     let syntax = resolve_syntax(ss, &norm);
@@ -549,6 +715,10 @@ pub fn highlight_code(
     is_dark: bool,
 ) -> Vec<(Range<usize>, HighlightStyle)> {
     if code.is_empty() {
+        return Vec::new();
+    }
+    if !cfg!(test) && !is_syntax_engine_ready() {
+        prewarm_syntax_highlighter();
         return Vec::new();
     }
     let ss = syntax_set();
@@ -758,5 +928,64 @@ mod tests {
         assert_eq!(lines[3].highlights[0].1.color, Some(theme.diff_del_fg));
         assert_eq!(lines[4].highlights[0].1.color, Some(theme.diff_add_fg));
         assert_eq!(lines[5].highlights, Vec::new());
+    }
+
+    #[test]
+    fn code_block_cache_reuses_arc_and_enforces_entry_and_byte_caps() {
+        let dark = MedalTheme::dark();
+        let light = MedalTheme::light();
+        let mut cache = CodeBlockCache::with_limits(2, 64 * 1024);
+
+        let a1 = cache.get_or_highlight("fn alpha() {}", "rs", true, &dark);
+        let a2 = cache.get_or_highlight("fn alpha() {}", "rust", true, &dark);
+        assert!(Arc::ptr_eq(&a1, &a2), "normalized alias hits same Arc");
+        assert_eq!(cache.len(), 1);
+        assert!(cache.total_bytes() > 0);
+
+        // Theme polarity separates cache keys.
+        let a_light = cache.get_or_highlight("fn alpha() {}", "rs", false, &light);
+        assert!(!Arc::ptr_eq(&a1, &a_light));
+        assert_eq!(cache.len(), 2);
+
+        // Touch dark entry so light becomes LRU, then insert a third block.
+        let _ = cache.get_or_highlight("fn alpha() {}", "rs", true, &dark);
+        let b1 = cache.get_or_highlight("fn beta() {}", "rs", true, &dark);
+        assert_eq!(cache.len(), 2);
+        assert!(Arc::ptr_eq(
+            &a1,
+            &cache.get_or_highlight("fn alpha() {}", "rs", true, &dark)
+        ));
+        assert!(Arc::ptr_eq(
+            &b1,
+            &cache.get_or_highlight("fn beta() {}", "rs", true, &dark)
+        ));
+
+        // Strict byte budget evicts older blocks without exceeding max_bytes.
+        let small_budget = estimate_highlighted_lines_bytes(&a1).saturating_add(64);
+        let mut byte_cache = CodeBlockCache::with_limits(16, small_budget);
+        let _ = byte_cache.get_or_highlight("fn alpha() {}", "rs", true, &dark);
+        assert_eq!(byte_cache.len(), 1);
+        let _ = byte_cache.get_or_highlight(
+            "fn gamma_longer_identifier() { let x = 1; }",
+            "rs",
+            true,
+            &dark,
+        );
+        assert!(byte_cache.total_bytes() <= small_budget);
+
+        // Oversized single block bypasses caching cleanly without evicting existing entries.
+        let before_len = byte_cache.len();
+        let huge = "let line = 12345;\n".repeat(120);
+        let huge_res = byte_cache.get_or_highlight(&huge, "rs", true, &dark);
+        assert_eq!(huge_res.len(), 120);
+        assert_eq!(byte_cache.len(), before_len);
+
+        // Global cached helper returns identical Arc on hit (including diff fences).
+        let g1 = highlight_code_to_runs_cached("let z = 9;", "rs", true, &dark);
+        let g2 = highlight_code_to_runs_cached("let z = 9;", "rs", true, &dark);
+        assert!(Arc::ptr_eq(&g1, &g2));
+        let d1 = highlight_code_to_runs_cached("+added\n-removed", "diff", true, &dark);
+        let d2 = highlight_code_to_runs_cached("+added\n-removed", "patch", true, &dark);
+        assert!(Arc::ptr_eq(&d1, &d2));
     }
 }

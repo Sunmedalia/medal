@@ -41,12 +41,17 @@ use crate::ui::chat::{ChatView, ChatViewEvent};
 use crate::ui::composer::{ComposerEvent, ComposerView};
 use crate::ui::inspector::{InspectorEvent, InspectorView};
 use crate::ui::modals::{ModalEvent, ModalHostView};
+use crate::ui::primitives::icons::{self, IconName};
 use crate::ui::question_card::{QuestionCardEvent, QuestionCardView};
 use crate::ui::sidebar::{SIDEBAR_RESIZE_MAX_WIDTH, SidebarEvent, SidebarView};
 use crate::ui::titlebar::{TitlebarEvent, TitlebarView, next_policy_mode};
 
 /// Maximum number of persisted sidebar sessions fetched per workspace refresh.
 const SIDEBAR_SESSION_LIMIT: usize = 200;
+/// Maximum number of ready [`BridgeEvent`]s drained per UI pump turn.
+const MAX_BRIDGE_EVENT_BATCH: usize = 128;
+/// Width in logical pixels of each vertical panel drag-resize handle.
+const RESIZE_HANDLE_WIDTH: f32 = 4.0;
 /// Timeout applied when draining active session bridges during application quit.
 const QUIT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 /// Maximum number of in-flight closing session bridges retained for graceful app quit.
@@ -183,12 +188,16 @@ pub mod actions {
     );
 }
 
-/// Register the native macOS menu bar (`Medal`, `File`, `Edit`, `View`) and standard shortcuts.
-///
-/// Native text editing shortcuts (`Cmd+X/C/V/A/Z`) are scoped to `"NativeOsPanel"` so macOS
-/// file/save sheets work natively while [`crate::ui::primitives::TextEditor`] handles editing
-/// keystrokes directly inside GPUI windows without interference.
-pub fn register_app_menus_and_keybindings(cx: &mut App) {
+#[derive(Default)]
+struct ShellKeybindingsBound;
+
+impl gpui::Global for ShellKeybindingsBound {}
+
+fn ensure_shell_keybindings_registered(cx: &mut App) {
+    if cx.try_global::<ShellKeybindingsBound>().is_some() {
+        return;
+    }
+    cx.set_global(ShellKeybindingsBound);
     cx.bind_keys([
         KeyBinding::new("cmd-q", actions::Quit, None),
         KeyBinding::new("cmd-n", actions::NewChat, None),
@@ -200,6 +209,7 @@ pub fn register_app_menus_and_keybindings(cx: &mut App) {
         KeyBinding::new("cmd-i", actions::ToggleInspector, None),
         KeyBinding::new("cmd-,", actions::OpenSettings, None),
         KeyBinding::new("cmd-shift-f", actions::FocusSidebarSearch, None),
+        KeyBinding::new("shift-tab", actions::CyclePolicyMode, None),
         KeyBinding::new("cmd-z", actions::EditUndo, Some("NativeOsPanel")),
         KeyBinding::new("cmd-shift-z", actions::EditRedo, Some("NativeOsPanel")),
         KeyBinding::new("cmd-x", actions::EditCut, Some("NativeOsPanel")),
@@ -207,6 +217,15 @@ pub fn register_app_menus_and_keybindings(cx: &mut App) {
         KeyBinding::new("cmd-v", actions::EditPaste, Some("NativeOsPanel")),
         KeyBinding::new("cmd-a", actions::EditSelectAll, Some("NativeOsPanel")),
     ]);
+}
+
+/// Register the native macOS menu bar (`Medal`, `File`, `Edit`, `View`) and standard shortcuts.
+///
+/// Native text editing shortcuts (`Cmd+X/C/V/A/Z`) are scoped to `"NativeOsPanel"` so macOS
+/// file/save sheets work natively while [`crate::ui::primitives::TextEditor`] handles editing
+/// keystrokes directly inside GPUI windows without interference.
+pub fn register_app_menus_and_keybindings(cx: &mut App) {
+    ensure_shell_keybindings_registered(cx);
 
     cx.set_menus(vec![
         Menu {
@@ -334,6 +353,13 @@ enum ResizeDrag {
     Inspector { start_x: f32, start_width: f32 },
 }
 
+/// Net sidebar busy-banner state change accumulated across a drained [`BridgeEvent`] batch.
+enum BusyBannerUpdate {
+    Unchanged,
+    Set(SessionId, String),
+    Clear,
+}
+
 /// Runtime handles bound to the single active workspace session in this window.
 struct WindowRuntime {
     session_tab_id: TabId,
@@ -375,6 +401,7 @@ pub struct MainShell {
     session_store: Option<DesktopSessionStore>,
     preferences_path: Option<PathBuf>,
     last_persisted_preferences: DesktopPreferences,
+    last_persisted_prefs_rev: u64,
     preferences_persist_gen: Arc<AtomicU64>,
     preferences_persist_lock: Arc<Mutex<()>>,
     workspace_root: PathBuf,
@@ -532,6 +559,7 @@ impl MainShell {
         cx: &mut Context<Self>,
     ) -> Self {
         let tokio_runtime = resolve_tokio_runtime(cx);
+        ensure_shell_keybindings_registered(cx);
         WindowRegistry::init_global(cx);
         SharedPreferencesRegistry::init_global(cx);
         let window_id = window.window_handle().window_id();
@@ -617,9 +645,14 @@ impl MainShell {
         let question_card = cx.new(|cx| QuestionCardView::new(initial_session.clone(), cx));
         let composer = cx
             .new(|cx| ComposerView::new(initial_session.clone(), initial_index_handle.clone(), cx));
+        let initial_inspector_visible = {
+            let state = app_state.read(cx);
+            state.inspector_open && state.active_tab.is_some()
+        };
         let inspector = cx.new(|cx| {
             let mut view = InspectorView::new(initial_session.clone(), initial_inspector_tab, cx);
             view.set_width(initial_inspector_width, cx);
+            view.set_drawer_visible(initial_inspector_visible, cx);
             view
         });
         let modal_host =
@@ -685,9 +718,16 @@ impl MainShell {
         ));
 
         subscriptions.push(cx.observe(&app_state, |this, state, cx| {
-            if this.active_resize.is_none()
-                && state.read(cx).preferences != this.last_persisted_preferences
-            {
+            let (prefs_changed, inspector_visible) = {
+                let s = state.read(cx);
+                (
+                    s.prefs_rev != this.last_persisted_prefs_rev,
+                    s.inspector_open && s.active_tab.is_some(),
+                )
+            };
+            this.inspector
+                .update(cx, |v, cx| v.set_drawer_visible(inspector_visible, cx));
+            if this.active_resize.is_none() && prefs_changed {
                 this.persist_preferences(cx);
             }
             cx.notify();
@@ -705,6 +745,7 @@ impl MainShell {
 
         subscriptions.push(cx.observe_window_bounds(window, |this, window, cx| {
             this.capture_window_geometry(window, cx);
+            this.sync_inspector_live_width(window, cx);
         }));
 
         if !cfg!(test) && !crate::ui::primitives::syntax::is_syntax_engine_ready() {
@@ -782,7 +823,10 @@ impl MainShell {
             }
         }));
 
-        let last_persisted_preferences = app_state.read(cx).preferences.clone();
+        let (last_persisted_preferences, last_persisted_prefs_rev) = {
+            let state = app_state.read(cx);
+            (state.preferences.clone(), state.prefs_rev)
+        };
         let mut shell = Self {
             window_id,
             tokio_runtime,
@@ -790,6 +834,7 @@ impl MainShell {
             session_store,
             preferences_path,
             last_persisted_preferences,
+            last_persisted_prefs_rev,
             preferences_persist_gen,
             preferences_persist_lock,
             workspace_root: canonical_ws,
@@ -1114,10 +1159,19 @@ impl MainShell {
 
         let event_rx = bridge.clone_events();
         let pump_task = cx.spawn(async move |weak_shell, cx| {
-            while let Ok(event) = event_rx.recv().await {
+            let mut batch = Vec::with_capacity(16);
+            while let Ok(first) = event_rx.recv().await {
+                batch.clear();
+                batch.push(first);
+                while batch.len() < MAX_BRIDGE_EVENT_BATCH {
+                    match event_rx.try_recv() {
+                        Ok(next) => batch.push(next),
+                        Err(_) => break,
+                    }
+                }
                 let keep_running = weak_shell
                     .update(cx, |shell, cx| {
-                        shell.handle_bridge_event(session_tab_id, event, cx)
+                        shell.handle_bridge_events_batch(session_tab_id, &mut batch, cx)
                     })
                     .unwrap_or(false);
                 if !keep_running {
@@ -1138,47 +1192,72 @@ impl MainShell {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn handle_bridge_event(
+    fn handle_bridge_events_batch(
         &mut self,
         session_tab_id: TabId,
-        event: BridgeEvent,
+        events: &mut Vec<BridgeEvent>,
         cx: &mut Context<Self>,
     ) -> bool {
+        if events.is_empty() {
+            return true;
+        }
         if self
             .runtime
             .as_ref()
             .is_none_or(|rt| rt.session_tab_id != session_tab_id)
         {
+            events.clear();
             return false;
         }
         let Some(session) = self.active_session(cx) else {
+            events.clear();
             return false;
         };
 
-        let is_session_opened = matches!(event, BridgeEvent::SessionOpened { .. });
-        let is_auth_saved = matches!(event, BridgeEvent::AuthSaved { .. });
-        let is_session_renamed =
-            matches!(event, BridgeEvent::Agent(AgentEvent::SessionRenamed { .. }));
-        let is_turn_completed =
-            matches!(event, BridgeEvent::Agent(AgentEvent::TurnCompleted { .. }));
-        let is_git_branch_switched = matches!(event, BridgeEvent::GitBranchFinished(Ok(_)));
-        let busy_banner = match &event {
-            BridgeEvent::SessionBusy {
-                session_id,
-                message,
-            } => Some((*session_id, message.clone())),
-            _ => None,
-        };
+        let mut is_session_opened = false;
+        let mut is_auth_saved = false;
+        let mut is_session_renamed = false;
+        let mut is_turn_completed = false;
+        let mut is_git_branch_switched = false;
+        let mut busy_banner_update = BusyBannerUpdate::Unchanged;
 
-        let effects = session.update(cx, |vm, cx| vm.apply_event(event, cx));
+        for event in events.iter() {
+            match event {
+                BridgeEvent::SessionOpened { .. } => {
+                    is_session_opened = true;
+                    busy_banner_update = BusyBannerUpdate::Clear;
+                }
+                BridgeEvent::AuthSaved { .. } => {
+                    is_auth_saved = true;
+                }
+                BridgeEvent::Agent(AgentEvent::SessionRenamed { .. }) => {
+                    is_session_renamed = true;
+                }
+                BridgeEvent::Agent(AgentEvent::TurnCompleted { .. }) => {
+                    is_turn_completed = true;
+                }
+                BridgeEvent::GitBranchFinished(Ok(_)) => {
+                    is_git_branch_switched = true;
+                }
+                BridgeEvent::SessionBusy {
+                    session_id,
+                    message,
+                } => {
+                    busy_banner_update = BusyBannerUpdate::Set(*session_id, message.clone());
+                }
+                _ => {}
+            }
+        }
+
+        let effects = session.update(cx, |vm, cx| vm.apply_events_batch(events.drain(..), cx));
         let bump_unread = effects.notify_user.is_some();
 
         if effects.tab_meta_changed || bump_unread || is_session_opened || is_turn_completed {
-            let model_snapshot = session.read(cx).model.clone();
-            let active_sid = model_snapshot.session_id;
-            let active_ws = model_snapshot.workspace_root.clone();
+            let snapshot = session.read(cx).tab_meta_snapshot();
+            let active_sid = snapshot.session_id;
+            let active_ws = snapshot.workspace_root.clone();
             self.app_state.update(cx, |state, cx| {
-                state.sync_tab_from_model(session_tab_id, &model_snapshot, bump_unread, cx);
+                state.sync_tab_from_snapshot(session_tab_id, &snapshot, bump_unread, cx);
             });
             if cx.try_global::<WindowRegistry>().is_some() {
                 let wid = self.window_id;
@@ -1192,7 +1271,7 @@ impl MainShell {
             let (models, providers, rules) = {
                 let model = &session.read(cx).model;
                 (
-                    model.catalog_models.clone(),
+                    Arc::clone(&model.catalog_models),
                     model.configured_providers.clone(),
                     model.permission_rules.clone(),
                 )
@@ -1235,7 +1314,7 @@ impl MainShell {
                 self.send_to_active_bridge(UiCommand::RefreshBgJobs, cx);
             }
         }
-        if is_git_branch_switched
+        if (effects.refresh_workspace_index || is_git_branch_switched)
             && let Some(tokio_rt) = self.tokio_runtime.clone()
             && let Some(rt) = &mut self.runtime
             && let Some(idx) = &rt.workspace_index
@@ -1254,19 +1333,23 @@ impl MainShell {
         // blocking modal on cold start. The minimal welcome canvas, sidebar, and
         // composer surface non-intrusive setup links directly to Settings -> Models.
 
-        if let Some((busy_sid, busy_msg)) = busy_banner {
-            if let Some(runtime) = &mut self.runtime {
-                runtime.busy_banner = Some((busy_sid, busy_msg.clone()));
+        match busy_banner_update {
+            BusyBannerUpdate::Set(busy_sid, busy_msg) => {
+                if let Some(runtime) = &mut self.runtime {
+                    runtime.busy_banner = Some((busy_sid, busy_msg.clone()));
+                }
+                self.sidebar.update(cx, |sidebar, cx| {
+                    sidebar.set_session_busy_banner(Some((busy_sid, busy_msg)), cx);
+                });
             }
-            self.sidebar.update(cx, |sidebar, cx| {
-                sidebar.set_session_busy_banner(Some((busy_sid, busy_msg)), cx);
-            });
-        } else if is_session_opened {
-            if let Some(runtime) = &mut self.runtime {
-                runtime.busy_banner = None;
+            BusyBannerUpdate::Clear => {
+                if let Some(runtime) = &mut self.runtime {
+                    runtime.busy_banner = None;
+                }
+                self.sidebar
+                    .update(cx, |sidebar, cx| sidebar.set_session_busy_banner(None, cx));
             }
-            self.sidebar
-                .update(cx, |sidebar, cx| sidebar.set_session_busy_banner(None, cx));
+            BusyBannerUpdate::Unchanged => {}
         }
 
         if is_session_opened || is_auth_saved || is_session_renamed || is_turn_completed {
@@ -1325,7 +1408,7 @@ impl MainShell {
                     .map(|(msg, sid)| (sid, msg.clone()))
             });
             (
-                model.catalog_models.clone(),
+                Arc::clone(&model.catalog_models),
                 model.configured_providers.clone(),
                 model.permission_rules.clone(),
                 model.config_snapshot.clone(),
@@ -1557,10 +1640,14 @@ impl MainShell {
     }
 
     fn merge_into_shared_preferences(&mut self, cx: &mut Context<Self>) -> DesktopPreferences {
-        let local = self.app_state.read(cx).preferences.clone();
+        let (local, local_prefs_rev) = {
+            let state = self.app_state.read(cx);
+            (state.preferences.clone(), state.prefs_rev)
+        };
         let prev = &self.last_persisted_preferences;
         let Some(path) = self.preferences_path.clone() else {
             self.last_persisted_preferences = local.clone();
+            self.last_persisted_prefs_rev = local_prefs_rev;
             return local;
         };
         let mut notify_peers = false;
@@ -1645,6 +1732,7 @@ impl MainShell {
             shared.clone()
         });
         self.last_persisted_preferences = merged.clone();
+        self.last_persisted_prefs_rev = local_prefs_rev;
         self.app_state.update(cx, |state, _cx| {
             state.preferences = merged.clone();
         });
@@ -1735,6 +1823,39 @@ impl MainShell {
         !self.is_any_editor_composing(cx) && self.app_state.read(cx).active_modal.is_none()
     }
 
+    fn can_close_window_shortcut(&self, cx: &App) -> bool {
+        !self.is_any_editor_composing(cx)
+    }
+
+    fn focus_default_target(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_session(cx).is_some() {
+            self.composer.update(cx, |c, cx| c.focus_editor(window, cx));
+        } else {
+            window.focus(&self.focus_handle);
+        }
+    }
+
+    fn live_panel_widths(&self, window: &Window, cx: &App) -> (f32, f32) {
+        let state = self.app_state.read(cx);
+        let viewport_width = f32::from(window.viewport_size().width);
+        let sidebar_width = crate::ui::sidebar::visible_sidebar_width(state, window);
+        let inspector_width = clamp_inspector_resize_width(
+            state.preferences.inspector_width,
+            viewport_width,
+            state.sidebar_open,
+            sidebar_width,
+        );
+        (sidebar_width, inspector_width)
+    }
+
+    fn sync_inspector_live_width(&self, window: &Window, cx: &mut Context<Self>) {
+        let (_sidebar_width, inspector_width) = self.live_panel_widths(window, cx);
+        if (self.inspector.read(cx).width() - inspector_width).abs() > f32::EPSILON {
+            self.inspector
+                .update(cx, |insp, cx| insp.set_width(inspector_width, cx));
+        }
+    }
+
     fn clear_busy_banner(&mut self, cx: &mut Context<Self>) {
         if let Some(runtime) = &mut self.runtime {
             runtime.busy_banner = None;
@@ -1746,8 +1867,18 @@ impl MainShell {
             .update(cx, |s, cx| s.set_session_busy_banner(None, cx));
     }
 
-    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
-        self.app_state.update(cx, AppState::toggle_sidebar);
+    fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.inspector_expanded {
+            self.inspector_expanded = false;
+            self.titlebar
+                .update(cx, |tb, cx| tb.set_inspector_expanded(false, cx));
+            self.inspector.update(cx, InspectorView::collapse);
+            self.app_state
+                .update(cx, |state, cx| state.set_sidebar_open(true, cx));
+        } else {
+            self.app_state.update(cx, AppState::toggle_sidebar);
+        }
+        self.sync_inspector_live_width(window, cx);
         self.persist_preferences(cx);
     }
 
@@ -1759,21 +1890,30 @@ impl MainShell {
             state.toggle_inspector(cx);
             (state.inspector_open, state.inspector_tab)
         });
+        self.inspector
+            .update(cx, |v, cx| v.set_drawer_visible(now_open, cx));
         if now_open {
+            self.sync_inspector_live_width(window, cx);
             if active_tab == InspectorTab::Terminal {
                 self.inspector.read(cx).focus_terminal(window, cx);
             }
             self.refresh_active_inspector_tab(active_tab, cx);
         } else {
             self.inspector_expanded = false;
+            self.titlebar
+                .update(cx, |tb, cx| tb.set_inspector_expanded(false, cx));
             self.inspector.update(cx, InspectorView::collapse);
-            self.composer
-                .update(cx, |composer, cx| composer.focus_editor(window, cx));
+            self.focus_default_target(window, cx);
         }
         self.persist_preferences(cx);
     }
 
-    fn open_inspector_tab(&mut self, tab: InspectorTab, cx: &mut Context<Self>) {
+    fn open_inspector_tab(
+        &mut self,
+        tab: InspectorTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.active_session(cx).is_none() {
             return;
         }
@@ -1781,7 +1921,11 @@ impl MainShell {
             state.set_inspector_open(true, cx);
             state.set_inspector_tab(tab, cx);
         });
-        self.inspector.update(cx, |insp, cx| insp.set_tab(tab, cx));
+        self.inspector.update(cx, |insp, cx| {
+            insp.set_drawer_visible(true, cx);
+            insp.set_tab(tab, cx);
+        });
+        self.sync_inspector_live_width(window, cx);
         self.refresh_active_inspector_tab(tab, cx);
         self.persist_preferences(cx);
     }
@@ -1825,13 +1969,13 @@ impl MainShell {
         cx: &mut Context<Self>,
     ) {
         match event {
-            TitlebarEvent::ToggleSidebar => self.toggle_sidebar(cx),
+            TitlebarEvent::ToggleSidebar => self.toggle_sidebar(window, cx),
             TitlebarEvent::NewSession if self.active_session(cx).is_none() => {
                 Self::open_workspace_folder_picker(window, cx);
             }
-            TitlebarEvent::NewSession => self.start_new_chat(cx),
+            TitlebarEvent::NewSession => self.start_new_chat_in_window(window, cx),
             TitlebarEvent::ToggleInspector => self.toggle_inspector(window, cx),
-            TitlebarEvent::OpenInspectorTab(tab) => self.open_inspector_tab(tab, cx),
+            TitlebarEvent::OpenInspectorTab(tab) => self.open_inspector_tab(tab, window, cx),
             TitlebarEvent::OpenWorkspacePicker => Self::open_workspace_folder_picker(window, cx),
         }
     }
@@ -2079,7 +2223,7 @@ impl MainShell {
                 self.open_settings_section(SettingsSection::Models, cx);
             }
             ChatViewEvent::OpenChangesInspector => {
-                self.open_inspector_tab(InspectorTab::Changes, cx);
+                self.open_inspector_tab(InspectorTab::Changes, window, cx);
             }
             ChatViewEvent::Edit(_) | ChatViewEvent::Rewind(..)
                 if !self.composer.read(cx).editor().read(cx).text().is_empty() =>
@@ -2197,7 +2341,7 @@ impl MainShell {
             }
             ComposerEvent::OpenModelPicker => self.open_model_picker(cx),
             ComposerEvent::OpenProject => Self::open_workspace_folder_picker(window, cx),
-            ComposerEvent::OpenGit => self.open_inspector_tab(InspectorTab::Git, cx),
+            ComposerEvent::OpenGit => self.open_inspector_tab(InspectorTab::Git, window, cx),
             ComposerEvent::OpenModelsSettings => {
                 self.open_settings_section(SettingsSection::Models, cx);
             }
@@ -2248,9 +2392,9 @@ impl MainShell {
         session.update(cx, |vm, cx| {
             let _ = vm.clear_pending_approval(Some(call_id), cx);
         });
-        let model_snapshot = session.read(cx).model.clone();
+        let snapshot = session.read(cx).tab_meta_snapshot();
         self.app_state.update(cx, |state, cx| {
-            state.sync_tab_from_model(active_tab, &model_snapshot, false, cx);
+            state.sync_tab_from_snapshot(active_tab, &snapshot, false, cx);
         });
     }
 
@@ -2263,9 +2407,9 @@ impl MainShell {
                     session.update(cx, |vm, cx| {
                         let _ = vm.clear_pending_question(Some(&call_id), cx);
                     });
-                    let model_snapshot = session.read(cx).model.clone();
+                    let snapshot = session.read(cx).tab_meta_snapshot();
                     self.app_state.update(cx, |state, cx| {
-                        state.sync_tab_from_model(active_tab, &model_snapshot, false, cx);
+                        state.sync_tab_from_snapshot(active_tab, &snapshot, false, cx);
                     });
                 }
                 self.send_to_active_bridge(UiCommand::AnswerQuestion { call_id, response }, cx);
@@ -2293,11 +2437,18 @@ impl MainShell {
             }
             InspectorEvent::Expand(expanded) => {
                 self.inspector_expanded = expanded;
+                self.titlebar
+                    .update(cx, |tb, cx| tb.set_inspector_expanded(expanded, cx));
                 cx.notify();
             }
             InspectorEvent::Close => {
                 self.inspector_expanded = false;
-                self.inspector.update(cx, InspectorView::collapse);
+                self.titlebar
+                    .update(cx, |tb, cx| tb.set_inspector_expanded(false, cx));
+                self.inspector.update(cx, |insp, cx| {
+                    insp.collapse(cx);
+                    insp.set_drawer_visible(false, cx);
+                });
                 self.app_state.update(cx, |state, cx| {
                     state.set_inspector_open(false, cx);
                 });
@@ -2378,11 +2529,11 @@ impl MainShell {
                 .detach();
             }
             ModalEvent::Close => {
-                if self.app_state.read(cx).preferences != self.last_persisted_preferences {
+                if self.app_state.read(cx).prefs_rev != self.last_persisted_prefs_rev {
                     self.persist_preferences(cx);
                 }
                 if self.app_state.read(cx).active_modal.is_none() {
-                    self.composer.update(cx, |c, cx| c.focus_editor(window, cx));
+                    self.focus_default_target(window, cx);
                 }
             }
         }
@@ -2393,20 +2544,39 @@ impl MainShell {
     fn on_shell_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(drag) = self.active_resize else {
             return;
         };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.active_resize = None;
+            self.persist_preferences(cx);
+            cx.notify();
+            return;
+        }
         let current_x = f32::from(event.position.x);
+        let viewport_width = f32::from(window.viewport_size().width);
+        let (live_sidebar, live_inspector) = self.live_panel_widths(window, cx);
+        let (sidebar_open, inspector_visible) = {
+            let state = self.app_state.read(cx);
+            (
+                state.sidebar_open,
+                state.inspector_open && state.active_tab.is_some(),
+            )
+        };
         match drag {
             ResizeDrag::Sidebar {
                 start_x,
                 start_width,
             } => {
-                let next_width = (start_width + (current_x - start_x))
-                    .clamp(metrics::SIDEBAR_MIN_WIDTH, SIDEBAR_RESIZE_MAX_WIDTH);
+                let next_width = clamp_sidebar_resize_width(
+                    start_width + (current_x - start_x),
+                    viewport_width,
+                    inspector_visible,
+                    live_inspector,
+                );
                 self.app_state
                     .update(cx, |state, cx| state.set_sidebar_width(next_width, cx));
             }
@@ -2414,8 +2584,12 @@ impl MainShell {
                 start_x,
                 start_width,
             } => {
-                let next_width = (start_width + (start_x - current_x))
-                    .clamp(metrics::INSPECTOR_MIN_WIDTH, metrics::INSPECTOR_MAX_WIDTH);
+                let next_width = clamp_inspector_resize_width(
+                    start_width + (start_x - current_x),
+                    viewport_width,
+                    sidebar_open,
+                    live_sidebar,
+                );
                 self.app_state
                     .update(cx, |state, cx| state.set_inspector_width(next_width, cx));
                 self.inspector
@@ -2456,7 +2630,8 @@ impl MainShell {
 
         div()
             .id(id)
-            .w(px(4.0))
+            .debug_selector(move || id.into())
+            .w(px(RESIZE_HANDLE_WIDTH))
             .h_full()
             .flex_shrink_0()
             .bg(idle_bg)
@@ -2464,20 +2639,41 @@ impl MainShell {
             .hover(move |s| s.bg(hover_bg))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
+                    let viewport_width = f32::from(window.viewport_size().width);
+                    let (live_sidebar, live_inspector) = this.live_panel_widths(window, cx);
+                    let (sidebar_open, inspector_visible) = {
+                        let state = this.app_state.read(cx);
+                        (
+                            state.sidebar_open,
+                            state.inspector_open && state.active_tab.is_some(),
+                        )
+                    };
                     if ev.click_count == 2 {
                         this.active_resize = None;
                         if is_sidebar {
+                            let reset = clamp_sidebar_resize_width(
+                                metrics::SIDEBAR_DEFAULT_WIDTH,
+                                viewport_width,
+                                inspector_visible,
+                                live_inspector,
+                            );
                             this.app_state.update(cx, |state, cx| {
-                                state.set_sidebar_width(metrics::SIDEBAR_DEFAULT_WIDTH, cx);
+                                state.set_sidebar_width(reset, cx);
                             });
                         } else {
+                            let reset = clamp_inspector_resize_width(
+                                metrics::INSPECTOR_DEFAULT_WIDTH,
+                                viewport_width,
+                                sidebar_open,
+                                live_sidebar,
+                            );
                             this.app_state.update(cx, |state, cx| {
-                                state.set_inspector_width(metrics::INSPECTOR_DEFAULT_WIDTH, cx);
+                                state.set_inspector_width(reset, cx);
                             });
                             this.inspector.update(cx, |insp, cx| {
-                                insp.set_width(metrics::INSPECTOR_DEFAULT_WIDTH, cx);
+                                insp.set_width(reset, cx);
                             });
                         }
                         this.persist_preferences(cx);
@@ -2486,16 +2682,14 @@ impl MainShell {
                     }
                     let start_x = f32::from(ev.position.x);
                     this.active_resize = Some(if is_sidebar {
-                        let start_width = this.app_state.read(cx).preferences.sidebar_width;
                         ResizeDrag::Sidebar {
                             start_x,
-                            start_width,
+                            start_width: live_sidebar,
                         }
                     } else {
-                        let start_width = this.app_state.read(cx).preferences.inspector_width;
                         ResizeDrag::Inspector {
                             start_x,
-                            start_width,
+                            start_width: live_inspector,
                         }
                     });
                     cx.notify();
@@ -2505,65 +2699,6 @@ impl MainShell {
 
     // --- Keyboard Shortcut & Action Handlers ---
 
-    fn handle_cmd_shortcut(
-        &mut self,
-        key: &str,
-        shift: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if shift {
-            match key {
-                "f" | "F" => {
-                    cx.stop_propagation();
-                    self.focus_sidebar_search(window, cx);
-                }
-                "n" | "N" => {
-                    cx.stop_propagation();
-                    self.open_new_window(cx);
-                }
-                _ => {}
-            }
-            return;
-        }
-
-        match key {
-            "n" => {
-                cx.stop_propagation();
-                if self.active_session(cx).is_none() {
-                    Self::open_workspace_folder_picker(window, cx);
-                } else {
-                    self.start_new_chat_in_window(window, cx);
-                }
-            }
-            "w" => {
-                cx.stop_propagation();
-                self.close_current_window(window, cx);
-            }
-            "o" => {
-                cx.stop_propagation();
-                Self::open_workspace_folder_picker(window, cx);
-            }
-            "p" => {
-                cx.stop_propagation();
-                self.open_model_picker(cx);
-            }
-            "b" => {
-                cx.stop_propagation();
-                self.toggle_sidebar(cx);
-            }
-            "i" => {
-                cx.stop_propagation();
-                self.toggle_inspector(window, cx);
-            }
-            "," => {
-                cx.stop_propagation();
-                self.open_settings_section(SettingsSection::Appearance, cx);
-            }
-            _ => {}
-        }
-    }
-
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_any_editor_composing(cx) {
             return;
@@ -2571,23 +2706,6 @@ impl MainShell {
 
         let mods = event.keystroke.modifiers;
         let key = event.keystroke.key.as_str();
-
-        if mods.platform && !mods.control && !mods.alt {
-            if self.app_state.read(cx).active_modal.is_none() {
-                self.handle_cmd_shortcut(key, mods.shift, window, cx);
-            }
-            return;
-        }
-
-        if key == "tab" && mods.shift && !mods.platform && !mods.control && !mods.alt {
-            if self.app_state.read(cx).active_modal.is_none()
-                && !self.is_secondary_editor_focused(window, cx)
-            {
-                cx.stop_propagation();
-                self.cycle_policy_mode(cx);
-            }
-            return;
-        }
 
         if key == "escape" && !mods.platform && !mods.control && !mods.alt && !mods.shift {
             self.handle_escape_key(window, cx);
@@ -2599,11 +2717,14 @@ impl MainShell {
             if self.modal_host.read(cx).can_dismiss(cx) {
                 cx.stop_propagation();
                 self.app_state.update(cx, AppState::close_modal);
-                if self.app_state.read(cx).preferences != self.last_persisted_preferences {
+                if self.app_state.read(cx).prefs_rev != self.last_persisted_prefs_rev {
                     self.persist_preferences(cx);
                 }
-                self.composer.update(cx, |c, cx| c.focus_editor(window, cx));
+                self.focus_default_target(window, cx);
             }
+            return;
+        }
+        if self.active_session(cx).is_none() {
             return;
         }
         if self.composer.update(cx, ComposerView::close_context) {
@@ -2657,7 +2778,8 @@ impl MainShell {
     }
 
     fn project_picker(&self, theme: &MedalTheme, cx: &Context<Self>) -> gpui::Div {
-        use crate::ui::primitives::{ButtonSize, ButtonVariant, chrome};
+        let primary_hover = theme.accent_hover;
+        let primary_active = theme.accent.opacity(0.86);
         let mut choices = div()
             .w_full()
             .max_w(px(440.))
@@ -2676,16 +2798,27 @@ impl MainShell {
                     .child("Choose a folder to start a chat or open a terminal."),
             )
             .child(
-                chrome::button(
-                    "pick-workspace",
-                    "Open folder…",
-                    ButtonVariant::Primary,
-                    ButtonSize::Lg,
-                    theme,
-                )
-                .on_click(
-                    cx.listener(|_, _, window, cx| Self::open_workspace_folder_picker(window, cx)),
-                ),
+                div()
+                    .id("pick-workspace")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.0))
+                    .h(px(36.0))
+                    .px(MedalTheme::space_4())
+                    .rounded(MedalTheme::radius_md())
+                    .bg(theme.accent)
+                    .text_color(theme.text_inverse)
+                    .text_size(MedalTheme::text_md())
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(primary_hover))
+                    .active(move |s| s.bg(primary_active))
+                    .on_click(cx.listener(|_, _, window, cx| {
+                        Self::open_workspace_folder_picker(window, cx);
+                    }))
+                    .child(icons::icon_sm(IconName::FolderOpen, theme.text_inverse))
+                    .child("Open folder…"),
             );
         for (i, path) in self
             .app_state
@@ -2703,8 +2836,12 @@ impl MainShell {
             choices = choices.child(
                 div()
                     .id(("recent-project", i))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
                     .rounded_md()
-                    .p(px(8.))
+                    .px(px(10.0))
+                    .py(px(8.0))
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover))
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -2714,7 +2851,8 @@ impl MainShell {
                             Self::open_workspace_folder_picker(window, cx);
                         }
                     }))
-                    .child(div().truncate().child(label)),
+                    .child(icons::icon_sm(IconName::Folder, theme.text_secondary))
+                    .child(div().flex_1().min_w_0().truncate().child(label)),
             );
         }
         div()
@@ -2827,7 +2965,7 @@ impl Render for MainShell {
                 }
             }))
             .on_action(cx.listener(|this, _: &actions::CloseWindow, window, cx| {
-                if this.can_run_global_shortcut(cx) {
+                if this.can_close_window_shortcut(cx) {
                     this.close_current_window(window, cx);
                 }
             }))
@@ -2843,13 +2981,11 @@ impl Render for MainShell {
                     }
                 }),
             )
-            .on_action(
-                cx.listener(|this, _: &actions::ToggleSidebar, _window, cx| {
-                    if this.can_run_global_shortcut(cx) {
-                        this.toggle_sidebar(cx);
-                    }
-                }),
-            )
+            .on_action(cx.listener(|this, _: &actions::ToggleSidebar, window, cx| {
+                if this.can_run_global_shortcut(cx) {
+                    this.toggle_sidebar(window, cx);
+                }
+            }))
             .on_action(
                 cx.listener(|this, _: &actions::ToggleInspector, window, cx| {
                     if this.can_run_global_shortcut(cx) {
@@ -2870,8 +3006,10 @@ impl Render for MainShell {
                 }),
             )
             .on_action(
-                cx.listener(|this, _: &actions::CyclePolicyMode, _window, cx| {
-                    if this.can_run_global_shortcut(cx) {
+                cx.listener(|this, _: &actions::CyclePolicyMode, window, cx| {
+                    if this.can_run_global_shortcut(cx)
+                        && !this.is_secondary_editor_focused(window, cx)
+                    {
                         this.cycle_policy_mode(cx);
                     }
                 }),
@@ -2881,6 +3019,64 @@ impl Render for MainShell {
             .child(body_row)
             .child(self.modal_host.clone())
     }
+}
+
+/// Clamp a sidebar resize width against the live viewport width, [`metrics::CHAT_MIN_WIDTH`], and
+/// any currently visible right inspector drawer width so the chat pane never shrinks below minimum.
+pub(crate) fn clamp_sidebar_resize_width(
+    requested: f32,
+    viewport_width: f32,
+    inspector_visible: bool,
+    live_inspector_width: f32,
+) -> f32 {
+    let requested = if requested.is_finite() {
+        requested
+    } else {
+        metrics::SIDEBAR_DEFAULT_WIDTH
+    };
+    let max_width = if viewport_width.is_finite() && viewport_width > 0.0 {
+        let reserved_inspector = if inspector_visible {
+            live_inspector_width.clamp(metrics::INSPECTOR_MIN_WIDTH, metrics::INSPECTOR_MAX_WIDTH)
+                + RESIZE_HANDLE_WIDTH
+        } else {
+            0.0
+        };
+        let available =
+            viewport_width - reserved_inspector - metrics::CHAT_MIN_WIDTH - RESIZE_HANDLE_WIDTH;
+        available.clamp(metrics::SIDEBAR_MIN_WIDTH, SIDEBAR_RESIZE_MAX_WIDTH)
+    } else {
+        SIDEBAR_RESIZE_MAX_WIDTH
+    };
+    requested.clamp(metrics::SIDEBAR_MIN_WIDTH, max_width)
+}
+
+/// Clamp an inspector resize width against the live viewport width, [`metrics::CHAT_MIN_WIDTH`],
+/// and any currently visible left sidebar width so the chat pane never shrinks below minimum.
+pub(crate) fn clamp_inspector_resize_width(
+    requested: f32,
+    viewport_width: f32,
+    sidebar_open: bool,
+    live_sidebar_width: f32,
+) -> f32 {
+    let requested = if requested.is_finite() {
+        requested
+    } else {
+        metrics::INSPECTOR_DEFAULT_WIDTH
+    };
+    let max_width = if viewport_width.is_finite() && viewport_width > 0.0 {
+        let reserved_sidebar = if sidebar_open {
+            live_sidebar_width.clamp(metrics::SIDEBAR_MIN_WIDTH, SIDEBAR_RESIZE_MAX_WIDTH)
+                + RESIZE_HANDLE_WIDTH
+        } else {
+            0.0
+        };
+        let available =
+            viewport_width - reserved_sidebar - metrics::CHAT_MIN_WIDTH - RESIZE_HANDLE_WIDTH;
+        available.clamp(metrics::INSPECTOR_MIN_WIDTH, metrics::INSPECTOR_MAX_WIDTH)
+    } else {
+        metrics::INSPECTOR_MAX_WIDTH
+    };
+    requested.clamp(metrics::INSPECTOR_MIN_WIDTH, max_width)
 }
 
 fn resolve_tokio_runtime(cx: &mut App) -> Option<TokioRuntime> {
@@ -3631,6 +3827,284 @@ mod tests {
                     .is_ok_and(|prefs| prefs.collapsed_workspaces.is_empty())
             },
         );
+
+        drain_shell_bridges(&rt, &shell, vcx);
+    }
+
+    #[test]
+    fn clamp_sidebar_and_inspector_resize_widths_respect_chat_min_width() {
+        let assert_close = |actual: f32, expected: f32| {
+            assert!(
+                (actual - expected).abs() < f32::EPSILON,
+                "expected {expected}, got {actual}"
+            );
+        };
+
+        // At minimum 900px viewport with both panels open, neither panel may exceed min bounds.
+        assert_close(
+            clamp_sidebar_resize_width(350.0, metrics::WINDOW_MIN_WIDTH, true, 320.0),
+            metrics::SIDEBAR_MIN_WIDTH,
+        );
+        assert_close(
+            clamp_inspector_resize_width(600.0, metrics::WINDOW_MIN_WIDTH, true, 200.0),
+            metrics::INSPECTOR_MIN_WIDTH,
+        );
+
+        // At 1100px with sidebar 248px open, inspector max = 1100 - 252 - 372 - 4 = 472px.
+        assert_close(
+            clamp_inspector_resize_width(680.0, 1100.0, true, 248.0),
+            472.0,
+        );
+        // At 1100px with inspector 420px open, sidebar max = 1100 - 424 - 372 - 4 = 300px.
+        assert_close(
+            clamp_sidebar_resize_width(380.0, 1100.0, true, 420.0),
+            300.0,
+        );
+
+        // When sidebar is closed on 900px viewport, inspector can grow up to 900 - 372 - 4 = 524px.
+        assert_close(
+            clamp_inspector_resize_width(600.0, metrics::WINDOW_MIN_WIDTH, false, 248.0),
+            524.0,
+        );
+
+        // Non-finite inputs fall back cleanly to defaults within bounds.
+        assert_close(
+            clamp_sidebar_resize_width(f32::NAN, 1320.0, false, 420.0),
+            metrics::SIDEBAR_DEFAULT_WIDTH,
+        );
+        assert_close(
+            clamp_inspector_resize_width(f32::INFINITY, 1320.0, true, 248.0),
+            metrics::INSPECTOR_DEFAULT_WIDTH,
+        );
+    }
+
+    #[gpui::test]
+    fn unbound_escape_keeps_shell_focus_and_expanded_inspector_syncs_titlebar(
+        cx: &mut TestAppContext,
+    ) {
+        // Part 1: Unbound project-picker window must never focus unmounted composer on Escape.
+        let (unbound_shell, vcx) = cx.add_window_view(|window, cx| {
+            window.activate_window();
+            MainShell::new_internal(
+                DesktopPreferences::default(),
+                None,
+                None,
+                Rc::new(|_, _, _| panic!("unexpected session")),
+                None,
+                None,
+                window,
+                cx,
+            )
+        });
+        vcx.run_until_parked();
+
+        unbound_shell.update(vcx, |s, cx| {
+            s.open_settings_section(SettingsSection::Appearance, cx);
+        });
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+
+        let composer_editor = unbound_shell.read_with(vcx, |s, cx| {
+            assert!(s.app_state.read(cx).active_modal.is_none());
+            s.composer.read(cx).editor().clone()
+        });
+        assert!(
+            !vcx.update(|window, cx| composer_editor.read(cx).is_focused(window)),
+            "Escape on unbound window must not focus the unmounted composer editor"
+        );
+
+        // Part 2: Inspector expand / collapse / close keeps MainShell and Titlebar in sync.
+        let Some(fixture) = setup_test_shell(cx) else {
+            return;
+        };
+        let TestShellFixture {
+            _ws,
+            _session_dir,
+            rt,
+            shell,
+            vcx,
+            ..
+        } = fixture;
+
+        shell.update(vcx, |s, cx| {
+            s.app_state.update(cx, |state, cx| {
+                state.set_inspector_open(true, cx);
+            });
+            s.inspector.update(cx, |_insp, cx| {
+                cx.emit(InspectorEvent::Expand(true));
+            });
+        });
+        vcx.run_until_parked();
+        shell.read_with(vcx, |s, _cx| {
+            assert!(s.inspector_expanded);
+        });
+
+        shell.update(vcx, |s, cx| {
+            s.inspector.update(cx, |_insp, cx| {
+                cx.emit(InspectorEvent::Close);
+            });
+        });
+        vcx.run_until_parked();
+        shell.read_with(vcx, |s, cx| {
+            assert!(!s.inspector_expanded);
+            assert!(!s.app_state.read(cx).inspector_open);
+        });
+
+        drain_shell_bridges(&rt, &shell, vcx);
+    }
+
+    #[gpui::test]
+    fn handle_bridge_events_batch_coalesces_stream_and_refreshes_workspace_index(
+        cx: &mut TestAppContext,
+    ) {
+        use medal_protocol::{TokenUsage, ToolCallId, TurnId};
+
+        let Some(fixture) = setup_test_shell(cx) else {
+            return;
+        };
+        let TestShellFixture {
+            _ws: ws,
+            _session_dir,
+            rt,
+            shell,
+            vcx,
+            ..
+        } = fixture;
+
+        wait_until(vcx, "initial session and workspace index ready", |vcx| {
+            shell.read_with(vcx, |s, cx| {
+                s.active_session(cx)
+                    .is_some_and(|vm| vm.read(cx).model.session_id.is_some())
+                    && s.runtime
+                        .as_ref()
+                        .and_then(|r| r.workspace_index.as_ref())
+                        .is_some_and(WorkspaceIndexHandle::is_ready)
+            })
+        });
+
+        // Create a brand-new file on disk after the initial scan finished.
+        let new_file = ws.path().join("agent_created_module.rs");
+        std::fs::write(&new_file, "pub fn created() {}\n").expect("write new file");
+
+        let tab_id = shell.read_with(vcx, |s, _| {
+            s.runtime.as_ref().expect("runtime").session_tab_id
+        });
+        let turn_id = TurnId::new();
+        let call_id = ToolCallId::new("call_write_1").expect("valid tool call id");
+
+        shell.update(vcx, |s, cx| {
+            let mut batch = vec![
+                BridgeEvent::Agent(AgentEvent::TurnStarted { turn_id }),
+                BridgeEvent::StreamBatch {
+                    turn_id,
+                    text_delta: "Writing ".to_owned(),
+                    thinking_delta: String::new(),
+                },
+                BridgeEvent::StreamBatch {
+                    turn_id,
+                    text_delta: "agent_created_module.rs".to_owned(),
+                    thinking_delta: String::new(),
+                },
+                BridgeEvent::Agent(AgentEvent::ToolFinished {
+                    turn_id,
+                    call_id,
+                    tool_name: "write_file".to_owned(),
+                    is_error: false,
+                    output_preview: "ok".to_owned(),
+                    output: Some("ok".to_owned()),
+                    spill_path: None,
+                    original_output_bytes: Some(2),
+                }),
+                BridgeEvent::Agent(AgentEvent::TurnCompleted {
+                    turn_id,
+                    usage: TokenUsage::default(),
+                    stop_reason: StopReason::EndTurn,
+                }),
+            ];
+            let keep_running = s.handle_bridge_events_batch(tab_id, &mut batch, cx);
+            assert!(keep_running);
+            assert!(batch.is_empty());
+        });
+
+        shell.read_with(vcx, |s, cx| {
+            let session = s.active_session(cx).expect("active session");
+            assert!(session.read(cx).model.items.iter().any(|item| {
+                matches!(
+                    item,
+                    DesktopTranscriptItem::AssistantText { markdown, .. }
+                        if markdown == "Writing agent_created_module.rs"
+                )
+            }));
+        });
+
+        // Verify `effects.refresh_workspace_index` triggered a re-scan that finds the new file.
+        wait_until(
+            vcx,
+            "workspace index refreshed with agent_created_module.rs",
+            |vcx| {
+                shell.read_with(vcx, |s, _| {
+                    s.runtime
+                        .as_ref()
+                        .and_then(|r| r.workspace_index.as_ref())
+                        .is_some_and(|idx| {
+                            idx.search("agent_created_module", 10)
+                                .iter()
+                                .any(|m| m.relative_path == "agent_created_module.rs")
+                        })
+                })
+            },
+        );
+
+        drain_shell_bridges(&rt, &shell, vcx);
+    }
+
+    #[gpui::test]
+    fn inspector_drawer_visibility_tracks_initial_state_toggles_and_close(cx: &mut TestAppContext) {
+        let Some(fixture) = setup_test_shell(cx) else {
+            return;
+        };
+        let TestShellFixture {
+            _ws,
+            _session_dir,
+            rt,
+            shell,
+            vcx,
+            ..
+        } = fixture;
+
+        let initial_open = shell.read_with(vcx, |s, cx| {
+            let state = s.app_state.read(cx);
+            let expected = state.inspector_open && state.active_tab.is_some();
+            assert_eq!(s.inspector.read(cx).is_drawer_visible(), expected);
+            expected
+        });
+
+        shell.update_in(vcx, |s, window, cx| {
+            s.toggle_inspector(window, cx);
+        });
+        vcx.run_until_parked();
+        shell.read_with(vcx, |s, cx| {
+            assert_eq!(s.inspector.read(cx).is_drawer_visible(), !initial_open);
+        });
+
+        shell.update_in(vcx, |s, window, cx| {
+            s.open_inspector_tab(InspectorTab::Terminal, window, cx);
+        });
+        vcx.run_until_parked();
+        shell.read_with(vcx, |s, cx| {
+            assert!(s.inspector.read(cx).is_drawer_visible());
+        });
+
+        shell.update(vcx, |s, cx| {
+            s.inspector.update(cx, |_insp, cx| {
+                cx.emit(InspectorEvent::Close);
+            });
+        });
+        vcx.run_until_parked();
+        shell.read_with(vcx, |s, cx| {
+            assert!(!s.inspector.read(cx).is_drawer_visible());
+        });
 
         drain_shell_bridges(&rt, &shell, vcx);
     }

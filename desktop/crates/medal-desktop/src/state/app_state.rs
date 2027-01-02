@@ -4,18 +4,21 @@
 //! session filtering, and multi-tab badge aggregation can be verified deterministically in unit tests.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use gpui::{App, AppContext as _, Context, Entity, Global, WindowId};
 use medal_core::PolicyRule;
 use medal_protocol::SessionId;
 
+use crate::runtime::persistence::normalize_path_lexical;
 use crate::runtime::protocol::{
     CatalogModelChoice, ConfigSnapshot, ProviderAuthSummary, SessionListItem, TabStatus,
 };
 use crate::state::SessionViewModel;
 use crate::state::reducer::SessionModel;
 use crate::state::types::{
-    ActiveModal, DesktopPreferences, InspectorTab, SettingsSection, TabId, ThemePreference,
+    ActiveModal, DesktopPreferences, InspectorTab, SettingsSection, TabId, TabMetaSnapshot,
+    ThemePreference,
 };
 use crate::theme::metrics;
 
@@ -214,12 +217,15 @@ pub struct AppState {
     pub settings_section: SettingsSection,
     /// Persisted desktop preferences (`~/.medal/desktop.json`).
     pub preferences: DesktopPreferences,
+    /// Monotonic counter incremented whenever [`Self::preferences`] changes, allowing shells to
+    /// skip full `DesktopPreferences` equality diffs on unrelated `AppState` notifications.
+    pub prefs_rev: u64,
     /// Cached sidebar session summaries loaded from the session store.
     pub sessions: Vec<SessionListItem>,
     /// Live search query filtering [`Self::sessions`] in the sidebar.
     pub session_search: String,
-    /// Cached model catalog choices for the `Cmd+P` model picker and Settings modal.
-    pub catalog_models: Vec<CatalogModelChoice>,
+    /// Shared model catalog choices for the `Cmd+P` model picker and Settings modal.
+    pub catalog_models: Arc<Vec<CatalogModelChoice>>,
     /// Cached sanitized provider credential summaries for Auth and Settings modals.
     pub auth_summaries: Vec<ProviderAuthSummary>,
     /// Cached static permission rules for the Settings modal.
@@ -245,9 +251,10 @@ impl AppState {
             active_modal: None,
             settings_section: SettingsSection::default(),
             preferences,
+            prefs_rev: 0,
             sessions: Vec::new(),
             session_search: String::new(),
-            catalog_models: Vec::new(),
+            catalog_models: Arc::new(Vec::new()),
             auth_summaries: Vec::new(),
             permission_rules: Vec::new(),
             config_snapshot: None,
@@ -505,10 +512,12 @@ impl AppState {
             .collapsed_workspaces
             .retain(|existing| existing.as_path() != workspace);
         if self.preferences.collapsed_workspaces.len() < before {
+            self.prefs_rev = self.prefs_rev.wrapping_add(1);
             false
         } else {
-            let normalized: PathBuf = workspace.components().collect();
+            let normalized = normalize_path_lexical(workspace.to_path_buf());
             self.preferences.collapsed_workspaces.push(normalized);
+            self.prefs_rev = self.prefs_rev.wrapping_add(1);
             true
         }
     }
@@ -516,9 +525,13 @@ impl AppState {
     /// Ensure `workspace` is expanded by removing it from
     /// [`DesktopPreferences::collapsed_workspaces`].
     pub fn expand_workspace_pure(&mut self, workspace: &Path) {
+        let before = self.preferences.collapsed_workspaces.len();
         self.preferences
             .collapsed_workspaces
             .retain(|existing| existing.as_path() != workspace);
+        if self.preferences.collapsed_workspaces.len() != before {
+            self.prefs_rev = self.prefs_rev.wrapping_add(1);
+        }
     }
 
     /// Return the workspace root bound to this window's active session, if any.
@@ -553,6 +566,56 @@ impl AppState {
             .map(|t| t.id)
     }
 
+    /// Synchronize a tab's strip metadata, status dot, attention count, and unread badge from a
+    /// lightweight [`TabMetaSnapshot`] (avoids cloning `SessionModel`), and notify observers.
+    pub fn sync_tab_from_snapshot(
+        &mut self,
+        tab_id: TabId,
+        snapshot: &TabMetaSnapshot,
+        bump_unread: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sync_tab_from_snapshot_pure(tab_id, snapshot, bump_unread) {
+            cx.notify();
+        }
+    }
+
+    /// Pure version of [`Self::sync_tab_from_snapshot`]. Returns `true` if `tab_id` was found.
+    pub fn sync_tab_from_snapshot_pure(
+        &mut self,
+        tab_id: TabId,
+        snapshot: &TabMetaSnapshot,
+        bump_unread: bool,
+    ) -> bool {
+        let is_active_and_focused = self.active_tab == Some(tab_id) && self.window_focused;
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return false;
+        };
+
+        tab.session_id = snapshot.session_id;
+        tab.workspace_root.clone_from(&snapshot.workspace_root);
+        tab.title.clone_from(&snapshot.display_title);
+        tab.git_branch.clone_from(&snapshot.git_branch);
+        tab.status = snapshot.tab_status;
+        tab.attention_count = snapshot.pending_attention_count;
+
+        if bump_unread && !is_active_and_focused {
+            tab.unread_count = tab.unread_count.saturating_add(1);
+        }
+
+        if let Some(session_id) = snapshot.session_id {
+            let normalized = normalize_path_lexical(snapshot.workspace_root.clone());
+            let prev = self
+                .preferences
+                .last_session_by_workspace
+                .insert(normalized, session_id);
+            if prev != Some(session_id) {
+                self.prefs_rev = self.prefs_rev.wrapping_add(1);
+            }
+        }
+        true
+    }
+
     /// Synchronize a tab's strip metadata, status dot, attention count, and unread badge from its
     /// [`SessionModel`], and notify observers.
     pub fn sync_tab_from_model(
@@ -574,28 +637,8 @@ impl AppState {
         model: &SessionModel,
         bump_unread: bool,
     ) -> bool {
-        let is_active_and_focused = self.active_tab == Some(tab_id) && self.window_focused;
-        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
-            return false;
-        };
-
-        tab.session_id = model.session_id;
-        tab.workspace_root.clone_from(&model.workspace_root);
-        tab.title = model.display_title();
-        tab.git_branch.clone_from(&model.git_branch);
-        tab.status = model.tab_status;
-        tab.attention_count = model.pending_attention_count();
-
-        if bump_unread && !is_active_and_focused {
-            tab.unread_count = tab.unread_count.saturating_add(1);
-        }
-
-        if let Some(session_id) = model.session_id {
-            self.preferences
-                .last_session_by_workspace
-                .insert(model.workspace_root.clone(), session_id);
-        }
-        true
+        let snapshot = model.tab_meta_snapshot();
+        self.sync_tab_from_snapshot_pure(tab_id, &snapshot, bump_unread)
     }
 
     /// Directly update a tab's execution status, attention count, and optional unread increment.
@@ -673,7 +716,10 @@ impl AppState {
     /// Pure version of [`Self::set_sidebar_open`].
     pub fn set_sidebar_open_pure(&mut self, open: bool) {
         self.sidebar_open = open;
-        self.preferences.sidebar_visible = open;
+        if self.preferences.sidebar_visible != open {
+            self.preferences.sidebar_visible = open;
+            self.prefs_rev = self.prefs_rev.wrapping_add(1);
+        }
     }
 
     /// Toggle the right inspector drawer visibility, syncing [`DesktopPreferences::inspector_visible`].
@@ -698,7 +744,10 @@ impl AppState {
     /// Pure version of [`Self::set_inspector_open`].
     pub fn set_inspector_open_pure(&mut self, open: bool) {
         self.inspector_open = open;
-        self.preferences.inspector_visible = open;
+        if self.preferences.inspector_visible != open {
+            self.preferences.inspector_visible = open;
+            self.prefs_rev = self.prefs_rev.wrapping_add(1);
+        }
     }
 
     /// Switch the active right inspector tab, syncing [`DesktopPreferences::active_inspector_tab`].
@@ -712,7 +761,10 @@ impl AppState {
     /// Pure version of [`Self::set_inspector_tab`].
     pub fn set_inspector_tab_pure(&mut self, tab: InspectorTab) {
         self.inspector_tab = tab;
-        self.preferences.active_inspector_tab = tab;
+        if self.preferences.active_inspector_tab != tab {
+            self.preferences.active_inspector_tab = tab;
+            self.prefs_rev = self.prefs_rev.wrapping_add(1);
+        }
     }
 
     /// Open a top-level modal overlay and notify observers.
@@ -783,8 +835,11 @@ impl AppState {
     }
 
     /// Pure version of [`Self::set_notifications_enabled`].
-    pub const fn set_notifications_enabled_pure(&mut self, enabled: bool) {
-        self.preferences.notifications_enabled = enabled;
+    pub fn set_notifications_enabled_pure(&mut self, enabled: bool) {
+        if self.preferences.notifications_enabled != enabled {
+            self.preferences.notifications_enabled = enabled;
+            self.prefs_rev = self.prefs_rev.wrapping_add(1);
+        }
     }
 
     /// Update the left sidebar width (clamped to valid metrics bounds) and notify observers.
@@ -796,6 +851,7 @@ impl AppState {
         };
         if (self.preferences.sidebar_width - clamped).abs() > f32::EPSILON {
             self.preferences.sidebar_width = clamped;
+            self.prefs_rev = self.prefs_rev.wrapping_add(1);
             cx.notify();
         }
     }
@@ -809,6 +865,7 @@ impl AppState {
         };
         if (self.preferences.inspector_width - clamped).abs() > f32::EPSILON {
             self.preferences.inspector_width = clamped;
+            self.prefs_rev = self.prefs_rev.wrapping_add(1);
             cx.notify();
         }
     }
@@ -817,6 +874,7 @@ impl AppState {
     pub fn set_theme_preference(&mut self, theme: ThemePreference, cx: &mut Context<Self>) {
         if self.preferences.theme != theme {
             self.preferences.theme = theme;
+            self.prefs_rev = self.prefs_rev.wrapping_add(1);
             cx.notify();
         }
     }
@@ -845,18 +903,24 @@ impl AppState {
     }
 
     /// Record a workspace directory at the front of [`DesktopPreferences::recent_workspaces`],
-    /// deduplicating existing entries and capping the list length.
+    /// normalizing lexically (consistent with persistence without blocking on filesystem I/O),
+    /// deduplicating existing entries, and capping the list length.
     pub fn record_recent_workspace(&mut self, path: PathBuf) {
         if path.as_os_str().is_empty() {
             return;
         }
+        let normalized = normalize_path_lexical(path);
+        let unchanged = self.preferences.recent_workspaces.first() == Some(&normalized);
         self.preferences
             .recent_workspaces
-            .retain(|existing| *existing != path);
-        self.preferences.recent_workspaces.insert(0, path);
+            .retain(|existing| *existing != normalized);
+        self.preferences.recent_workspaces.insert(0, normalized);
         self.preferences
             .recent_workspaces
             .truncate(MAX_RECENT_WORKSPACES);
+        if !unchanged {
+            self.prefs_rev = self.prefs_rev.wrapping_add(1);
+        }
     }
 
     /// Replace the cached sidebar session list and notify observers.
@@ -897,7 +961,7 @@ impl AppState {
     /// Update cached catalog models, saved provider auth summaries, and permission rules.
     pub fn set_catalog(
         &mut self,
-        models: Vec<CatalogModelChoice>,
+        models: impl Into<Arc<Vec<CatalogModelChoice>>>,
         auth_summaries: Vec<ProviderAuthSummary>,
         permission_rules: Vec<PolicyRule>,
         cx: &mut Context<Self>,
@@ -909,11 +973,11 @@ impl AppState {
     /// Pure version of [`Self::set_catalog`].
     pub fn set_catalog_pure(
         &mut self,
-        models: Vec<CatalogModelChoice>,
+        models: impl Into<Arc<Vec<CatalogModelChoice>>>,
         auth_summaries: Vec<ProviderAuthSummary>,
         permission_rules: Vec<PolicyRule>,
     ) {
-        self.catalog_models = models;
+        self.catalog_models = models.into();
         self.auth_summaries = auth_summaries;
         self.permission_rules = permission_rules;
     }

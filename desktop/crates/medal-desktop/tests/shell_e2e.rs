@@ -970,3 +970,350 @@ fn cross_project_sidebar_lists_all_workspaces_and_switches_projects_smoothly(
 
     shutdown_and_drain_bridges(&shell, vcx);
 }
+
+#[gpui::test]
+#[allow(clippy::too_many_lines)]
+fn shortcuts_dedup_new_chat_shift_tab_and_cmd_w_with_open_modal(cx: &mut TestAppContext) {
+    let ws = tempdir().expect("workspace tempdir");
+    let session_dir = tempdir().expect("session tempdir");
+    let session_dir_path = session_dir.path().to_path_buf();
+
+    let rt = cx.update(|cx| TokioRuntime::init_global(cx).expect("init TokioRuntime"));
+    let captured_bridges: Arc<StdMutex<Vec<SessionBridgeHandle>>> =
+        Arc::new(StdMutex::new(Vec::new()));
+    let bridges_for_factory = Arc::clone(&captured_bridges);
+
+    let (shell, vcx) = cx.add_window_view(|window, cx| {
+        window.activate_window();
+        MainShell::new_with_bridge_factory(
+            DesktopPreferences::default(),
+            ws.path().to_path_buf(),
+            move |rt, ws_root, resume| {
+                let provider: Arc<dyn ModelProvider> =
+                    Arc::new(OfflineProvider::with_batches(Vec::new()));
+                let launch = build_offline_launch(&ws_root, &session_dir_path, Some(provider));
+                let handle = spawn_session_bridge_with_launch(rt, launch, resume);
+                bridges_for_factory
+                    .lock()
+                    .expect("lock bridges")
+                    .push(handle.clone());
+                handle
+            },
+            window,
+            cx,
+        )
+    });
+
+    wait_until(vcx, WAIT_TIMEOUT, "initial SessionOpened", |vcx| {
+        shell.read_with(vcx, |s, cx| {
+            s.active_session(cx)
+                .is_some_and(|session| session.read(cx).model.session_id.is_some())
+        })
+    });
+
+    let first_sid = shell.read_with(vcx, |s, cx| {
+        s.active_session(cx)
+            .and_then(|session| session.read(cx).model.session_id)
+            .expect("first session id")
+    });
+
+    // `Shift+Tab` is ignored while a secondary editor (sidebar search) holds focus.
+    shell.update_in(vcx, |s, window, cx| {
+        s.sidebar().update(cx, |sb, cx| sb.focus_search(window, cx));
+    });
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("shift-tab");
+    vcx.run_until_parked();
+    shell.read_with(vcx, |s, cx| {
+        assert_eq!(
+            s.active_session(cx)
+                .expect("session")
+                .read(cx)
+                .model
+                .policy_mode,
+            PolicyMode::Standard,
+            "Shift+Tab must not cycle policy mode while sidebar search is focused"
+        );
+    });
+
+    // Returning focus to composer lets the unified `Shift+Tab` keybinding cycle policy mode.
+    shell.update_in(vcx, |s, window, cx| {
+        s.composer().update(cx, |c, cx| c.focus_editor(window, cx));
+    });
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("shift-tab");
+    wait_until(vcx, WAIT_TIMEOUT, "Shift+Tab cycled to AutoEdit", |vcx| {
+        shell.read_with(vcx, |s, cx| {
+            s.active_session(cx)
+                .is_some_and(|session| session.read(cx).model.policy_mode == PolicyMode::AutoEdit)
+        })
+    });
+
+    // `Cmd+N` routes through the deduplicated `actions::NewChat` path and opens a fresh session.
+    vcx.simulate_keystrokes("cmd-n");
+    wait_until(
+        vcx,
+        WAIT_TIMEOUT,
+        "Cmd+N switched to a fresh session",
+        |vcx| {
+            shell.read_with(vcx, |s, cx| {
+                s.active_session(cx).is_some_and(|session| {
+                    let sid = session.read(cx).model.session_id;
+                    sid.is_some() && sid != Some(first_sid)
+                })
+            })
+        },
+    );
+    let second_sid = shell.read_with(vcx, |s, cx| {
+        s.active_session(cx)
+            .and_then(|session| session.read(cx).model.session_id)
+            .expect("second session id")
+    });
+
+    // Open Settings modal, then press `Cmd+W`: must still close the window and release lock.
+    shell.update(vcx, |s, cx| {
+        s.open_settings_section(SettingsSection::Appearance, cx);
+    });
+    vcx.run_until_parked();
+    shell.read_with(vcx, |s, cx| {
+        assert_eq!(
+            s.app_state().read(cx).active_modal,
+            Some(ActiveModal::Settings)
+        );
+    });
+
+    vcx.simulate_keystrokes("cmd-w");
+
+    let bridge = captured_bridges
+        .lock()
+        .expect("lock bridges")
+        .first()
+        .expect("bridge")
+        .clone();
+    let deadline = Instant::now() + WAIT_TIMEOUT;
+    loop {
+        cx.run_until_parked();
+        if bridge.is_closed() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for Cmd+W with open modal to close window and shut down bridge"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    cx.update(|cx| {
+        let reg = cx.global::<WindowRegistry>();
+        assert_eq!(reg.find_window_by_session(second_sid), None);
+    });
+
+    let verify_dir = session_dir.path().to_path_buf();
+    rt.handle().block_on(async move {
+        let store = JsonlSessionStore::new(&verify_dir);
+        let lock = store
+            .acquire_write_lock(&second_sid)
+            .await
+            .expect("Cmd+W with open modal must release session write lock");
+        drop(lock);
+    });
+}
+
+#[gpui::test]
+fn resize_drag_clamps_bounds_and_clears_stuck_drag_without_button(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, point, px, size};
+    use medal_desktop::theme::metrics;
+
+    let ws = tempdir().expect("workspace tempdir");
+    let session_dir = tempdir().expect("session tempdir");
+    let session_dir_path = session_dir.path().to_path_buf();
+
+    cx.update(|cx| {
+        let _ = TokioRuntime::init_global(cx).expect("init TokioRuntime");
+    });
+
+    let (shell, vcx) = cx.add_window_view(|window, cx| {
+        MainShell::new_with_bridge_factory(
+            DesktopPreferences::default(),
+            ws.path().to_path_buf(),
+            move |rt, ws_root, resume| {
+                let provider: Arc<dyn ModelProvider> =
+                    Arc::new(OfflineProvider::with_batches(Vec::new()));
+                let launch = build_offline_launch(&ws_root, &session_dir_path, Some(provider));
+                spawn_session_bridge_with_launch(rt, launch, resume)
+            },
+            window,
+            cx,
+        )
+    });
+
+    wait_until(vcx, WAIT_TIMEOUT, "SessionOpened for resize test", |vcx| {
+        shell.read_with(vcx, |s, cx| {
+            s.active_session(cx)
+                .is_some_and(|session| session.read(cx).model.session_id.is_some())
+        })
+    });
+
+    // Resize to 1100px with both sidebar (248px) and inspector (420px) open.
+    vcx.simulate_resize(size(px(1100.0), px(720.0)));
+    shell.update(vcx, |s, cx| {
+        s.app_state().update(cx, |state, cx| {
+            state.set_sidebar_open(true, cx);
+            state.set_inspector_open(true, cx);
+        });
+    });
+    vcx.run_until_parked();
+
+    // Drag inspector handle aggressively left -> clamped to 1100 - 252 - 372 - 4 = 472px.
+    let insp_handle = vcx
+        .debug_bounds("shell-resize-inspector")
+        .expect("inspector resize handle");
+    vcx.simulate_event(MouseDownEvent {
+        position: insp_handle.center(),
+        modifiers: Modifiers::none(),
+        button: MouseButton::Left,
+        click_count: 1,
+        first_mouse: false,
+    });
+    vcx.simulate_event(MouseMoveEvent {
+        position: point(insp_handle.center().x - px(400.0), insp_handle.center().y),
+        pressed_button: Some(MouseButton::Left),
+        modifiers: Modifiers::none(),
+    });
+    vcx.run_until_parked();
+
+    shell.read_with(vcx, |s, cx| {
+        let insp_w = s.inspector().read(cx).width();
+        assert!(
+            (insp_w - 472.0).abs() < 1.0,
+            "inspector width must clamp to leave CHAT_MIN_WIDTH, got {insp_w}"
+        );
+    });
+
+    // Simulate pointer moving back WITHOUT pressed_button (e.g. released outside window):
+    // drag must auto-clear instead of getting stuck.
+    vcx.simulate_event(MouseMoveEvent {
+        position: point(insp_handle.center().x + px(150.0), insp_handle.center().y),
+        pressed_button: None,
+        modifiers: Modifiers::none(),
+    });
+    vcx.run_until_parked();
+
+    let width_after_release = shell.read_with(vcx, |s, cx| s.inspector().read(cx).width());
+    assert!(
+        (width_after_release - 472.0).abs() < 1.0,
+        "mouse move with no pressed button must cancel stuck drag without resizing"
+    );
+
+    // Subsequent mouse move with Left pressed elsewhere must not drag because state was cleared.
+    vcx.simulate_event(MouseMoveEvent {
+        position: point(insp_handle.center().x + px(250.0), insp_handle.center().y),
+        pressed_button: Some(MouseButton::Left),
+        modifiers: Modifiers::none(),
+    });
+    vcx.run_until_parked();
+    assert!(
+        (shell.read_with(vcx, |s, cx| s.inspector().read(cx).width()) - width_after_release).abs()
+            < 1.0
+    );
+
+    // Shrink window down to WINDOW_MIN_WIDTH (900px) -> composer stays cleanly left of inspector.
+    vcx.simulate_resize(size(
+        px(metrics::WINDOW_MIN_WIDTH),
+        px(metrics::WINDOW_MIN_HEIGHT),
+    ));
+    vcx.run_until_parked();
+
+    let drawer = vcx.debug_bounds("inspector-drawer").expect("drawer bounds");
+    let context = vcx
+        .debug_bounds("composer-context")
+        .expect("composer context bounds");
+    assert!(drawer.right() <= px(metrics::WINDOW_MIN_WIDTH));
+    assert!(context.right() < drawer.left());
+
+    shutdown_and_drain_bridges(&shell, vcx);
+}
+
+#[gpui::test]
+fn event_batching_applies_high_frequency_stream_burst_cleanly(cx: &mut TestAppContext) {
+    let ws = tempdir().expect("workspace tempdir");
+    let session_dir = tempdir().expect("session tempdir");
+    let session_dir_path = session_dir.path().to_path_buf();
+
+    // Emit 200 rapid token chunks in a single turn to exercise bridge + shell batch draining.
+    let mut burst = Vec::with_capacity(202);
+    let mut expected = String::new();
+    for i in 0..200 {
+        let piece = format!("tok{i} ");
+        expected.push_str(&piece);
+        burst.push(Ok(ModelStreamEvent::TextDelta(piece)));
+    }
+    burst.push(Ok(ModelStreamEvent::Done {
+        stop_reason: StopReason::EndTurn,
+    }));
+
+    let provider: Arc<dyn ModelProvider> = Arc::new(OfflineProvider::with_batches(vec![burst]));
+    cx.update(|cx| {
+        let _ = TokioRuntime::init_global(cx).expect("init TokioRuntime");
+    });
+
+    let provider_for_factory = Arc::clone(&provider);
+    let (shell, vcx) = cx.add_window_view(|window, cx| {
+        MainShell::new_with_bridge_factory(
+            DesktopPreferences::default(),
+            ws.path().to_path_buf(),
+            move |rt, ws_root, resume| {
+                let launch = build_offline_launch(
+                    &ws_root,
+                    &session_dir_path,
+                    Some(Arc::clone(&provider_for_factory)),
+                );
+                spawn_session_bridge_with_launch(rt, launch, resume)
+            },
+            window,
+            cx,
+        )
+    });
+
+    wait_until(vcx, WAIT_TIMEOUT, "SessionOpened for burst test", |vcx| {
+        shell.read_with(vcx, |s, cx| {
+            s.active_session(cx)
+                .is_some_and(|session| session.read(cx).model.session_id.is_some())
+        })
+    });
+
+    shell.update(vcx, |s, cx| {
+        s.send_prompt("Stream 200 chunks".to_owned(), Vec::new(), cx);
+    });
+
+    wait_until(vcx, WAIT_TIMEOUT, "200-chunk burst TurnCompleted", |vcx| {
+        shell.read_with(vcx, |s, cx| {
+            s.active_session(cx).is_some_and(|session| {
+                let model = &session.read(cx).model;
+                !model.is_busy
+                    && model.items.iter().any(|item| {
+                        matches!(
+                            item,
+                            DesktopTranscriptItem::TurnFooter {
+                                stop_reason: StopReason::EndTurn,
+                                ..
+                            }
+                        )
+                    })
+            })
+        })
+    });
+
+    shell.read_with(vcx, |s, cx| {
+        let session = s.active_session(cx).expect("active session");
+        let items = &session.read(cx).model.items;
+        assert!(items.iter().any(|item| {
+            matches!(
+                item,
+                DesktopTranscriptItem::AssistantText { markdown, .. } if markdown == &expected
+            )
+        }));
+    });
+
+    shutdown_and_drain_bridges(&shell, vcx);
+}

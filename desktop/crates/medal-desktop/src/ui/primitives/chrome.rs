@@ -4,13 +4,58 @@
 //! macOS typography, hover/active/focus states, hairline borders, and Medal neutral CTA emphasis
 //! without pulling in any external component library.
 
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    BoxShadow, Div, ElementId, FontWeight, Hsla, InteractiveElement as _, ParentElement as _,
-    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, div, hsla, point, px,
+    App, BorrowAppContext as _, BoxShadow, ClipboardItem, Div, ElementId, FontWeight, Global, Hsla,
+    InteractiveElement as _, IntoElement, ParentElement as _, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Window, div, hsla, point, px,
 };
 
 use crate::theme::MedalTheme;
+use crate::ui::primitives::icons::{self, IconName};
 use crate::ui::primitives::{BadgeTone, ButtonSize, ButtonVariant};
+
+/// Duration that [`copy_button_with_feedback`] displays its emerald `Copied` confirmation state.
+pub const COPY_FEEDBACK_DURATION: Duration = Duration::from_millis(1_500);
+
+/// Optional callback invoked alongside clipboard writes by [`copy_button_with_handler`].
+pub type CopyFeedbackHandler = Arc<dyn Fn(&str, &mut Window, &mut App) + Send + Sync>;
+
+/// Lightweight GPUI [`Global`] tracking the most recently clicked copy button for transient
+/// `"Copied"` feedback without allocating per-button entities.
+#[derive(Debug, Default, Clone)]
+pub struct CopyFeedbackState {
+    active: Option<(ElementId, Instant)>,
+}
+
+impl Global for CopyFeedbackState {}
+
+impl CopyFeedbackState {
+    /// Return `true` when `id` was copied within [`COPY_FEEDBACK_DURATION`].
+    pub fn is_copied(&self, id: &ElementId, now: Instant) -> bool {
+        self.active.as_ref().is_some_and(|(active_id, copied_at)| {
+            active_id == id && now.saturating_duration_since(*copied_at) < COPY_FEEDBACK_DURATION
+        })
+    }
+
+    fn mark_copied(&mut self, id: ElementId, now: Instant) {
+        self.active = Some((id, now));
+    }
+
+    fn clear_if_matching(&mut self, id: &ElementId, stamped_at: Instant) -> bool {
+        let matches = self
+            .active
+            .as_ref()
+            .is_some_and(|(active_id, copied_at)| active_id == id && *copied_at == stamped_at);
+        if matches {
+            self.active = None;
+        }
+        matches
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum ToolbarIcon {
@@ -22,80 +67,33 @@ pub(crate) enum ToolbarIcon {
     Check,
 }
 
-/// Draw small controls at a fixed size, independent of the platform's symbol fallback font.
-pub(crate) fn toolbar_icon(icon: ToolbarIcon, color: Hsla) -> impl gpui::IntoElement {
-    let width = if matches!(icon, ToolbarIcon::Chevron(_)) {
-        10.
-    } else {
-        14.
-    };
-    gpui::canvas(
-        |_, _, _| (),
-        move |bounds, (), window, _| {
-            let at = |x, y| bounds.origin + point(px(x), px(y));
-            let mut path = gpui::PathBuilder::stroke(px(1.35));
-            let circle = |path: &mut gpui::PathBuilder, x: f32, y: f32| {
-                let r = 1.75;
-                path.move_to(at(x + r, y));
-                for i in 1..=16_u8 {
-                    let a = f32::from(i) * std::f32::consts::TAU / 16.;
-                    path.line_to(at(x + r * a.cos(), y + r * a.sin()));
-                }
-                path.close();
+/// Render legacy `ToolbarIcon` variants via crisp GPU-cached SVG assets.
+pub(crate) fn toolbar_icon(icon: ToolbarIcon, color: Hsla) -> impl IntoElement {
+    match icon {
+        ToolbarIcon::Plus => icons::icon_sm(IconName::Plus, color).into_any_element(),
+        ToolbarIcon::Branch => icons::icon_sm(IconName::GitBranch, color).into_any_element(),
+        ToolbarIcon::Folder => icons::icon_sm(IconName::Folder, color).into_any_element(),
+        ToolbarIcon::Permissions => {
+            icons::icon_sm(IconName::SlidersHorizontal, color).into_any_element()
+        }
+        ToolbarIcon::Chevron(open) => {
+            let name = if open {
+                IconName::ChevronUp
+            } else {
+                IconName::ChevronDown
             };
-            match icon {
-                ToolbarIcon::Plus => {
-                    path.move_to(at(1.5, 7.));
-                    path.line_to(at(12.5, 7.));
-                    path.move_to(at(7., 1.5));
-                    path.line_to(at(7., 12.5));
-                }
-                ToolbarIcon::Branch => {
-                    path.move_to(at(3., 1.));
-                    path.line_to(at(3., 9.));
-                    path.move_to(at(3., 9.));
-                    path.cubic_bezier_to(at(11., 5.), at(3., 6.), at(11., 9.));
-                    circle(&mut path, 3., 11.);
-                    circle(&mut path, 11., 3.);
-                }
-                ToolbarIcon::Folder => {
-                    path.move_to(at(1., 3.));
-                    path.curve_to(at(2., 2.), at(1., 2.));
-                    path.line_to(at(5., 2.));
-                    path.line_to(at(7., 4.));
-                    path.line_to(at(12., 4.));
-                    path.curve_to(at(13., 5.), at(13., 4.));
-                    path.line_to(at(13., 11.));
-                    path.curve_to(at(12., 12.), at(13., 12.));
-                    path.line_to(at(2., 12.));
-                    path.curve_to(at(1., 11.), at(1., 12.));
-                    path.close();
-                }
-                ToolbarIcon::Permissions => {
-                    for (x, y) in [(5., 4.), (9., 10.)] {
-                        path.move_to(at(1., y));
-                        path.line_to(at(x - 1.75, y));
-                        circle(&mut path, x, y);
-                        path.move_to(at(x + 1.75, y));
-                        path.line_to(at(13., y));
-                    }
-                }
-                ToolbarIcon::Chevron(open) => {
-                    let (edge, tip) = if open { (8.5, 5.5) } else { (5.5, 8.5) };
-                    path.add_polygon(&[at(1.5, edge), at(5., tip), at(8.5, edge)], false);
-                }
-                ToolbarIcon::Check => {
-                    path.add_polygon(&[at(1.5, 7.), at(5.5, 11.), at(12.5, 3.)], false);
-                }
-            }
-            if let Ok(path) = path.build() {
-                window.paint_path(path, color);
-            }
-        },
-    )
-    .w(px(width))
-    .h(px(14.))
-    .flex_shrink_0()
+            div()
+                .w(px(10.0))
+                .h(px(14.0))
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .child(icons::icon_xs(name, color))
+                .into_any_element()
+        }
+        ToolbarIcon::Check => icons::icon_sm(IconName::Check, color).into_any_element(),
+    }
 }
 
 /// Styled interactive button builder with hover, active, and focus states.
@@ -207,6 +205,233 @@ pub fn icon_button(
         .active(move |s| s.bg(palette.active_bg))
         .focus(move |s| s.border_color(focus_border))
         .child(icon.into())
+}
+
+/// Compact square interactive SVG icon button (`26×26`) rendering a `14px` [`IconName`] with
+/// variant-matched hover, active, and focus states.
+pub fn svg_icon_button(
+    id: impl Into<ElementId>,
+    name: IconName,
+    variant: ButtonVariant,
+    theme: &MedalTheme,
+) -> Stateful<Div> {
+    svg_icon_button_sized(id, name, px(icons::ICON_SIZE_SM), variant, theme)
+}
+
+/// Compact square interactive SVG icon button with an explicit `icon_size` in logical pixels.
+pub fn svg_icon_button_sized(
+    id: impl Into<ElementId>,
+    name: IconName,
+    icon_size: gpui::Pixels,
+    variant: ButtonVariant,
+    theme: &MedalTheme,
+) -> Stateful<Div> {
+    let palette = button_palette(variant, theme);
+    let focus_border = theme.border_focus;
+
+    div()
+        .id(id)
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .size(px(26.0))
+        .rounded(MedalTheme::radius_md())
+        .bg(palette.bg)
+        .border_1()
+        .border_color(palette.border)
+        .text_color(palette.text)
+        .cursor_pointer()
+        .hover(move |s| {
+            s.bg(palette.hover_bg)
+                .text_color(palette.hover_text)
+                .border_color(palette.hover_border)
+        })
+        .active(move |s| s.bg(palette.active_bg))
+        .focus(move |s| s.border_color(focus_border))
+        .child(icons::icon(name, icon_size, palette.text))
+}
+
+/// Dark- and light-mode high-contrast toggle switch track (`34×20px` pill with `14px` thumb).
+///
+/// Uses `theme.accent` + `theme.text_inverse` thumb when checked (`>15:1` contrast in both Dark
+/// and Light themes) and a subtly bordered recessed surface track when unchecked.
+pub fn toggle_switch_track(checked: bool, theme: &MedalTheme) -> Div {
+    let (track_bg, track_border, knob_bg) = if checked {
+        (theme.accent, theme.accent, theme.text_inverse)
+    } else {
+        let knob = if theme.is_dark {
+            theme.text_secondary
+        } else {
+            gpui::white()
+        };
+        (theme.bg_surface_active, theme.border_strong, knob)
+    };
+
+    let knob_shadow = BoxShadow {
+        color: if theme.is_dark {
+            hsla(0.0, 0.0, 0.0, 0.35)
+        } else {
+            hsla(0.0, 0.0, 0.0, 0.16)
+        },
+        offset: point(px(0.0), px(1.0)),
+        blur_radius: px(2.0),
+        spread_radius: px(0.0),
+    };
+
+    div()
+        .w(px(34.0))
+        .h(px(20.0))
+        .flex_shrink_0()
+        .rounded_full()
+        .bg(track_bg)
+        .border_1()
+        .border_color(track_border)
+        .px(px(2.0))
+        .flex()
+        .items_center()
+        .when(checked, gpui::Styled::justify_end)
+        .child(
+            div()
+                .size(px(14.0))
+                .rounded_full()
+                .bg(knob_bg)
+                .shadow(vec![knob_shadow]),
+        )
+}
+
+/// Interactive dark- and light-safe toggle switch control ready for `.on_click(...)`.
+pub fn toggle_switch(id: impl Into<ElementId>, checked: bool, theme: &MedalTheme) -> Stateful<Div> {
+    let focus_border = theme.border_focus;
+    let hover_bg = theme.hover_overlay();
+
+    div()
+        .id(id)
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .p(px(2.0))
+        .rounded_full()
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .focus(move |s| s.border_1().border_color(focus_border))
+        .child(toggle_switch_track(checked, theme))
+}
+
+/// Compact 1-click clipboard copy button showing a transient emerald `Check` + `"Copied"` state
+/// for [`COPY_FEEDBACK_DURATION`] after click.
+///
+/// Pass an empty `label` (`""`) for an icon-only copy button that expands cleanly to show the
+/// checkmark confirmation when clicked.
+pub fn copy_button_with_feedback(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    text_to_copy: impl Into<String>,
+    theme: &MedalTheme,
+    cx: &App,
+) -> Stateful<Div> {
+    copy_button_with_handler(id, label, text_to_copy, None, theme, cx)
+}
+
+/// Clipboard copy button with transient `"Copied"` feedback and an optional post-copy callback.
+pub fn copy_button_with_handler(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    text_to_copy: impl Into<String>,
+    on_copy: Option<CopyFeedbackHandler>,
+    theme: &MedalTheme,
+    cx: &App,
+) -> Stateful<Div> {
+    let element_id: ElementId = id.into();
+    let base_label: SharedString = label.into();
+    let payload = text_to_copy.into();
+    let now = Instant::now();
+    let is_copied = cx
+        .try_global::<CopyFeedbackState>()
+        .is_some_and(|state| state.is_copied(&element_id, now));
+
+    let (bg, border, text_color, hover_bg, hover_text, icon_name) = if is_copied {
+        (
+            theme.success_subtle,
+            theme.success.opacity(0.40),
+            theme.success,
+            theme.success_subtle,
+            theme.success,
+            IconName::Check,
+        )
+    } else {
+        (
+            theme.bg_elevated,
+            theme.border_subtle,
+            theme.text_secondary,
+            theme.bg_surface_hover,
+            theme.text_primary,
+            IconName::Copy,
+        )
+    };
+    let active_bg = theme.bg_surface_active;
+    let id_for_click = element_id.clone();
+
+    let mut btn = div()
+        .id(element_id)
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .gap(px(4.0))
+        .px(px(7.0))
+        .py(px(2.0))
+        .rounded(MedalTheme::radius_sm())
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .text_size(MedalTheme::text_xs())
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(text_color)
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg).text_color(hover_text))
+        .active(move |s| s.bg(active_bg))
+        .on_click(move |_event, window, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(payload.clone()));
+            if let Some(callback) = &on_copy {
+                callback(&payload, window, cx);
+            }
+            let stamped_at = Instant::now();
+            cx.update_default_global::<CopyFeedbackState, _>(|state, _cx| {
+                state.mark_copied(id_for_click.clone(), stamped_at);
+            });
+            window.refresh();
+
+            let clear_id = id_for_click.clone();
+            window
+                .spawn(cx, async move |cx| {
+                    cx.background_executor().timer(COPY_FEEDBACK_DURATION).await;
+                    let _ = cx.update(|window, cx| {
+                        let cleared = if cx.try_global::<CopyFeedbackState>().is_some() {
+                            cx.update_global::<CopyFeedbackState, _>(|state, _cx| {
+                                state.clear_if_matching(&clear_id, stamped_at)
+                            })
+                        } else {
+                            false
+                        };
+                        if cleared {
+                            window.refresh();
+                        }
+                    });
+                })
+                .detach();
+        })
+        .child(icons::icon_xs(icon_name, text_color));
+
+    if is_copied {
+        btn = btn.child("Copied");
+    } else if !base_label.is_empty() {
+        btn = btn.child(base_label);
+    }
+
+    btn
 }
 
 /// Compact status badge with semantic tone styling.
@@ -534,6 +759,24 @@ mod tests {
                     let _ = button("btn", "Action", variant, size, &theme);
                 }
                 let _ = icon_button("icon-btn", "×", variant, &theme);
+                let _ = svg_icon_button("svg-icon-btn", IconName::X, variant, &theme);
+            }
+
+            let _ = toggle_switch("toggle-on", true, &theme);
+            let _ = toggle_switch("toggle-off", false, &theme);
+            let _ = toggle_switch_track(true, &theme);
+            let _ = toggle_switch_track(false, &theme);
+
+            for icon_kind in [
+                ToolbarIcon::Plus,
+                ToolbarIcon::Branch,
+                ToolbarIcon::Folder,
+                ToolbarIcon::Permissions,
+                ToolbarIcon::Chevron(false),
+                ToolbarIcon::Chevron(true),
+                ToolbarIcon::Check,
+            ] {
+                let _ = toolbar_icon(icon_kind, theme.text_primary);
             }
 
             for tone in [
@@ -558,5 +801,69 @@ mod tests {
             let _ = section_header("WORKSPACES", &theme);
             let _ = empty_state("No changes", "Your working tree is clean.", &theme);
         }
+    }
+
+    #[test]
+    fn copy_feedback_state_tracks_active_id_and_expires() {
+        let mut state = CopyFeedbackState::default();
+        let id_a = ElementId::Name(SharedString::new_static("copy-a"));
+        let id_b = ElementId::Name(SharedString::new_static("copy-b"));
+        let t0 = Instant::now();
+
+        assert!(!state.is_copied(&id_a, t0));
+        state.mark_copied(id_a.clone(), t0);
+        assert!(state.is_copied(&id_a, t0));
+        assert!(!state.is_copied(&id_b, t0));
+        assert!(!state.is_copied(&id_a, t0 + COPY_FEEDBACK_DURATION));
+
+        // Mismatched ID does not clear active feedback.
+        assert!(!state.clear_if_matching(&id_b, t0));
+        assert!(state.is_copied(&id_a, t0));
+
+        // Matching ID and timestamp clears cleanly.
+        assert!(state.clear_if_matching(&id_a, t0));
+        assert!(!state.is_copied(&id_a, t0));
+    }
+
+    #[gpui::test]
+    fn copy_button_with_feedback_writes_clipboard_and_updates_global_state(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{Context, Render};
+
+        struct CopyHost {
+            theme: MedalTheme,
+        }
+
+        impl Render for CopyHost {
+            fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                copy_button_with_feedback("test-copy-btn", "Copy", "hello world", &self.theme, cx)
+                    .debug_selector(|| "test-copy-btn".into())
+            }
+        }
+
+        let (_host, vcx) = cx.add_window_view(|_window, _cx| CopyHost {
+            theme: MedalTheme::dark(),
+        });
+        vcx.run_until_parked();
+
+        let bounds = vcx.debug_bounds("test-copy-btn");
+        assert!(bounds.is_some());
+        if let Some(rect) = bounds {
+            vcx.simulate_click(rect.center(), gpui::Modifiers::none());
+        }
+        vcx.run_until_parked();
+
+        assert_eq!(
+            vcx.read_from_clipboard().and_then(|item| item.text()),
+            Some("hello world".to_owned())
+        );
+
+        let id = ElementId::Name(SharedString::new_static("test-copy-btn"));
+        let is_active = vcx.update(|_window, cx| {
+            cx.try_global::<CopyFeedbackState>()
+                .is_some_and(|s| s.is_copied(&id, Instant::now()))
+        });
+        assert!(is_active);
     }
 }

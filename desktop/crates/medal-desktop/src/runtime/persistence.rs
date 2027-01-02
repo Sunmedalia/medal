@@ -162,6 +162,10 @@ pub fn sanitize_preferences(prefs: &mut DesktopPreferences) {
     prefs
         .last_session_by_workspace
         .retain(|ws, _| !ws.as_os_str().is_empty());
+    evict_stale_last_sessions(prefs);
+}
+
+fn evict_stale_last_sessions(prefs: &mut DesktopPreferences) {
     while prefs.last_session_by_workspace.len() > MAX_LAST_SESSION_ENTRIES {
         // Evict entries outside `recent_workspaces` first, preferring the oldest UUIDv7 session.
         let evict_key = prefs
@@ -183,13 +187,22 @@ pub fn sanitize_preferences(prefs: &mut DesktopPreferences) {
     }
 }
 
+/// Normalize a workspace path lexically (collapsing `.` and trailing slashes) without hitting
+/// the filesystem so window-close persistence never stalls on disconnected network mounts.
+pub(crate) fn normalize_path_lexical(path: PathBuf) -> PathBuf {
+    if path.as_os_str().is_empty() {
+        return path;
+    }
+    path.components().collect()
+}
+
 fn dedup_non_empty_paths(paths: &mut Vec<PathBuf>) {
     let mut deduped = Vec::with_capacity(paths.len());
     for ws in paths.drain(..) {
         if ws.as_os_str().is_empty() {
             continue;
         }
-        let normalized = std::fs::canonicalize(&ws).unwrap_or(ws);
+        let normalized = normalize_path_lexical(ws);
         if !deduped.contains(&normalized) {
             deduped.push(normalized);
         }
@@ -206,11 +219,11 @@ pub fn record_recent_workspace(
     if workspace.as_os_str().is_empty() {
         return;
     }
-    let canonical = std::fs::canonicalize(&workspace).unwrap_or(workspace);
+    let normalized = normalize_path_lexical(workspace);
     prefs
         .recent_workspaces
-        .retain(|existing| existing != &canonical);
-    prefs.recent_workspaces.insert(0, canonical);
+        .retain(|existing| existing != &normalized);
+    prefs.recent_workspaces.insert(0, normalized);
     if max_recent > 0 {
         prefs.recent_workspaces.truncate(max_recent);
     } else {
@@ -227,10 +240,10 @@ pub fn record_last_session(
     if workspace.as_os_str().is_empty() {
         return;
     }
-    let canonical = std::fs::canonicalize(&workspace).unwrap_or(workspace);
+    let normalized = normalize_path_lexical(workspace);
     prefs
         .last_session_by_workspace
-        .insert(canonical, session_id);
+        .insert(normalized, session_id);
 }
 
 fn clamp_finite(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
@@ -443,5 +456,34 @@ mod tests {
             .expect("save async");
         let loaded = load_preferences_async(path).await;
         assert_eq!(loaded, prefs);
+    }
+
+    #[test]
+    fn last_session_eviction_preserves_recent_workspaces_even_with_early_alpha_paths() {
+        let mut prefs = DesktopPreferences::default();
+        let active_alpha = PathBuf::from("/aaa/active-project");
+        let active_sid = SessionId::new();
+        record_recent_workspace(
+            &mut prefs,
+            active_alpha.clone(),
+            DEFAULT_MAX_RECENT_WORKSPACES,
+        );
+        record_last_session(&mut prefs, active_alpha.clone(), active_sid);
+
+        for idx in 0..80 {
+            let ws = PathBuf::from(format!("/zzz/old-project-{idx:03}"));
+            record_last_session(&mut prefs, ws, SessionId::new());
+        }
+
+        sanitize_preferences(&mut prefs);
+        assert_eq!(
+            prefs.last_session_by_workspace.len(),
+            MAX_LAST_SESSION_ENTRIES
+        );
+        assert_eq!(
+            prefs.last_session_by_workspace.get(&active_alpha),
+            Some(&active_sid),
+            "recent workspace must not be evicted in favor of stale entries"
+        );
     }
 }

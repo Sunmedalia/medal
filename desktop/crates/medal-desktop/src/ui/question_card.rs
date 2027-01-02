@@ -4,18 +4,17 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use gpui::{
-    App, AppContext as _, Context, Entity, EventEmitter, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window, div, px,
+    App, AppContext as _, BoxShadow, Context, ElementId, Entity, EventEmitter, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, hsla, point, px,
 };
 use medal_protocol::{ToolCallId, UserQuestionOption, UserQuestionRequest, UserQuestionResponse};
 
 use crate::state::SessionViewModel;
 use crate::theme::MedalTheme;
 use crate::ui::approval_card::escape_untrusted_text;
-use crate::ui::primitives::{
-    BadgeTone, ButtonSize, ButtonVariant, TextEditor, TextEditorEvent, chrome,
-};
+use crate::ui::primitives::icons::{self, IconName};
+use crate::ui::primitives::{BadgeTone, ButtonVariant, TextEditor, TextEditorEvent, chrome};
 
 /// Events emitted by [`QuestionCardView`] when the operator submits or skips a question.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,6 +128,7 @@ pub struct QuestionCardView {
     _freeform_subscription: Subscription,
     selection: QuestionSelectionState,
     active_call_id: Option<ToolCallId>,
+    last_question_rev: u64,
 }
 
 impl fmt::Debug for QuestionCardView {
@@ -156,12 +156,16 @@ impl QuestionCardView {
             },
         );
 
-        let active_call_id = session
-            .read(cx)
-            .model
-            .pending_question
-            .as_ref()
-            .map(|q| q.call_id.clone());
+        let (active_call_id, last_question_rev) = {
+            let vm = session.read(cx);
+            (
+                vm.model
+                    .pending_question
+                    .as_ref()
+                    .map(|q| q.call_id.clone()),
+                vm.revisions().question,
+            )
+        };
         let session_subscription = Self::observe_session(&session, cx);
 
         let view = Self {
@@ -171,14 +175,18 @@ impl QuestionCardView {
             _freeform_subscription: freeform_subscription,
             selection: QuestionSelectionState::default(),
             active_call_id,
+            last_question_rev,
         };
-        view.sync_freeform_placeholder(cx);
+        if view.active_call_id.is_some() {
+            view.sync_freeform_placeholder(cx);
+        }
         view
     }
 
     /// Rebind this question card to a different active tab's [`SessionViewModel`].
     pub fn set_session(&mut self, session: Entity<SessionViewModel>, cx: &mut Context<Self>) {
         self.session = session;
+        self.last_question_rev = self.session.read(cx).revisions().question;
         self.session_subscription = Self::observe_session(&self.session, cx);
         self.sync_active_question(cx);
         cx.notify();
@@ -190,7 +198,19 @@ impl QuestionCardView {
     }
 
     fn observe_session(session: &Entity<SessionViewModel>, cx: &mut Context<Self>) -> Subscription {
-        cx.observe(session, |this, _session, cx| {
+        cx.observe(session, |this, session, cx| {
+            let (rev, has_call_change) = {
+                let vm = session.read(cx);
+                let next_id = vm.model.pending_question.as_ref().map(|q| &q.call_id);
+                (
+                    vm.revisions().question,
+                    this.active_call_id.as_ref() != next_id,
+                )
+            };
+            if rev == this.last_question_rev && !has_call_change {
+                return;
+            }
+            this.last_question_rev = rev;
             this.sync_active_question(cx);
             cx.notify();
         })
@@ -209,8 +229,10 @@ impl QuestionCardView {
             self.active_call_id = next_call_id;
             self.selection.clear();
             self.freeform_editor.update(cx, TextEditor::clear);
+            if self.active_call_id.is_some() {
+                self.sync_freeform_placeholder(cx);
+            }
         }
-        self.sync_freeform_placeholder(cx);
     }
 
     fn sync_freeform_placeholder(&self, cx: &mut Context<Self>) {
@@ -401,19 +423,29 @@ impl QuestionCardView {
             "Choose an option".to_owned()
         };
 
-        let mut submit_btn = chrome::button(
+        let submit_btn = render_icon_button(
             "question-submit",
+            IconName::Check,
             "Submit Answer",
             ButtonVariant::Primary,
-            ButtonSize::Md,
+            !can_submit,
             theme,
         )
         .on_click(cx.listener(|this, _ev, _window, cx| {
             this.submit_answer(cx);
         }));
-        if !can_submit {
-            submit_btn = submit_btn.opacity(0.45);
-        }
+
+        let skip_btn = render_icon_button(
+            "question-skip",
+            IconName::X,
+            "Skip / Cancel",
+            ButtonVariant::Ghost,
+            false,
+            theme,
+        )
+        .on_click(cx.listener(|this, _ev, _window, cx| {
+            this.cancel_question(cx);
+        }));
 
         div()
             .w_full()
@@ -434,18 +466,7 @@ impl QuestionCardView {
                     .flex()
                     .items_center()
                     .gap(MedalTheme::space_2())
-                    .child(
-                        chrome::button(
-                            "question-skip",
-                            "Skip / Cancel",
-                            ButtonVariant::Ghost,
-                            ButtonSize::Md,
-                            theme,
-                        )
-                        .on_click(cx.listener(|this, _ev, _window, cx| {
-                            this.cancel_question(cx);
-                        })),
-                    )
+                    .child(skip_btn)
                     .child(submit_btn),
             )
     }
@@ -570,7 +591,7 @@ fn render_question_header(
         .flex_wrap()
         .items_center()
         .gap(MedalTheme::space_2())
-        .child(chrome::status_dot(BadgeTone::Info, theme))
+        .child(icons::icon_sm(IconName::HelpCircle, theme.info))
         .child(
             div()
                 .text_size(MedalTheme::text_sm())
@@ -640,9 +661,107 @@ fn render_checkbox_indicator(selected: bool, theme: &MedalTheme) -> gpui::Div {
         .text_color(theme.text_inverse);
 
     if selected {
-        box_el = box_el.child("✓");
+        box_el = box_el.child(icons::icon(IconName::Check, px(11.0), theme.text_inverse));
     }
     box_el
+}
+
+fn render_icon_button(
+    id: impl Into<ElementId>,
+    icon_name: IconName,
+    label: impl Into<SharedString>,
+    variant: ButtonVariant,
+    dimmed: bool,
+    theme: &MedalTheme,
+) -> Stateful<gpui::Div> {
+    let (bg, border, text, hover_bg, hover_text, hover_border, active_bg, weight) = match variant {
+        ButtonVariant::Primary => (
+            theme.accent,
+            theme.accent,
+            theme.text_inverse,
+            theme.accent_hover,
+            theme.text_inverse,
+            theme.accent_hover,
+            theme.accent.opacity(0.86),
+            FontWeight::SEMIBOLD,
+        ),
+        ButtonVariant::Ghost => (
+            theme.bg_canvas.opacity(0.0),
+            theme.bg_canvas.opacity(0.0),
+            theme.text_secondary,
+            theme.bg_surface_hover,
+            theme.text_primary,
+            theme.bg_canvas.opacity(0.0),
+            theme.bg_surface_active,
+            FontWeight::MEDIUM,
+        ),
+        ButtonVariant::Secondary => (
+            theme.bg_elevated,
+            theme.border,
+            theme.text_primary,
+            theme.bg_surface_hover,
+            theme.text_primary,
+            theme.border_strong,
+            theme.bg_surface_active,
+            FontWeight::MEDIUM,
+        ),
+        ButtonVariant::Danger => (
+            theme.danger,
+            theme.danger,
+            theme.text_inverse,
+            theme.danger.opacity(0.90),
+            theme.text_inverse,
+            theme.danger.opacity(0.90),
+            theme.danger.opacity(0.80),
+            FontWeight::SEMIBOLD,
+        ),
+    };
+    let focus_border = theme.border_focus;
+
+    let mut el = div()
+        .id(id)
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .gap(px(5.0))
+        .h(px(30.0))
+        .px(MedalTheme::space_3())
+        .rounded(MedalTheme::radius_md())
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .text_color(text)
+        .text_size(MedalTheme::text_sm())
+        .font_weight(weight)
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .hover(move |s| {
+            s.bg(hover_bg)
+                .text_color(hover_text)
+                .border_color(hover_border)
+        })
+        .active(move |s| s.bg(active_bg))
+        .focus(move |s| s.border_color(focus_border))
+        .child(icons::icon_xs(icon_name, text))
+        .child(label.into());
+
+    if matches!(variant, ButtonVariant::Primary) {
+        el = el.shadow(vec![BoxShadow {
+            color: if theme.is_dark {
+                hsla(0.0, 0.0, 0.0, 0.28)
+            } else {
+                hsla(0.0, 0.0, 0.0, 0.10)
+            },
+            offset: point(px(0.0), px(1.0)),
+            blur_radius: px(2.0),
+            spread_radius: px(0.0),
+        }]);
+    }
+    if dimmed {
+        el = el.opacity(0.45);
+    }
+    el
 }
 
 #[cfg(test)]
@@ -812,6 +931,60 @@ mod tests {
             Some(QuestionCardEvent::Respond { call_id, response })
                 if call_id.as_str() == "q_2" && response.cancelled
         ));
+        card.read_with(vcx, |view, cx| assert!(!view.has_pending(cx)));
+    }
+
+    #[gpui::test]
+    fn question_card_ignores_unrelated_stream_batch_notifications(cx: &mut gpui::TestAppContext) {
+        use std::cell::Cell;
+        use std::path::PathBuf;
+        use std::rc::Rc;
+
+        use medal_protocol::{AgentEvent, TurnId};
+
+        use crate::runtime::protocol::BridgeEvent;
+        use crate::state::types::TabId;
+
+        let notify_count = Rc::new(Cell::new(0usize));
+        let notify_count_clone = notify_count.clone();
+        let session_slot = Rc::new(std::cell::RefCell::new(None::<Entity<SessionViewModel>>));
+        let session_slot_clone = session_slot.clone();
+
+        let (card, vcx) = cx.add_window_view(|_window, cx| {
+            let session =
+                cx.new(|_cx| SessionViewModel::new(TabId::new(), PathBuf::from("/tmp/ws")));
+            *session_slot_clone.borrow_mut() = Some(session.clone());
+            let view = QuestionCardView::new(session, cx);
+            let entity = cx.entity();
+            cx.observe(&entity, move |_this, _card, _cx| {
+                notify_count_clone.set(notify_count_clone.get() + 1);
+            })
+            .detach();
+            view
+        });
+        vcx.run_until_parked();
+        notify_count.set(0);
+
+        let session = session_slot.borrow().clone().expect("session");
+        let turn_id = TurnId::new();
+        session.update(vcx, |vm, cx| {
+            vm.apply_event(BridgeEvent::Agent(AgentEvent::TurnStarted { turn_id }), cx);
+            vm.apply_event(
+                BridgeEvent::StreamBatch {
+                    turn_id,
+                    text_delta: "streaming token".to_owned(),
+                    thinking_delta: String::new(),
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+
+        assert_eq!(
+            notify_count.get(),
+            0,
+            "QuestionCardView must not notify on unrelated streaming ticks"
+        );
         card.read_with(vcx, |view, cx| assert!(!view.has_pending(cx)));
     }
 }

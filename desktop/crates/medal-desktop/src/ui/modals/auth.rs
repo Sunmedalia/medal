@@ -18,6 +18,7 @@ use crate::runtime::protocol::{ProviderAuthSummary, UiCommand};
 use crate::state::types::ConfirmAction;
 use crate::state::{AppState, SessionViewModel};
 use crate::theme::MedalTheme;
+use crate::ui::primitives::icons::{self, IconName};
 use crate::ui::primitives::{
     BadgeTone, ButtonSize, ButtonVariant, TextEditor, TextEditorEvent, chrome,
 };
@@ -341,6 +342,12 @@ pub struct AuthModal {
     validation_error: Option<String>,
     save_feedback: Option<String>,
     waiting_for_save: bool,
+    save_baseline_error: Option<String>,
+    save_baseline_auth_msg: Option<String>,
+    last_session_revs: (u64, u64),
+    last_transcript_rev: u64,
+    last_unrelated_revs: (u64, u64, u64, u64, u64),
+    last_app_auth_summaries: Vec<ProviderAuthSummary>,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
     session_subscription: Subscription,
@@ -367,6 +374,7 @@ impl Focusable for AuthModal {
 
 impl AuthModal {
     /// Construct a provider credentials sub-panel bound to `app_state` and `session`.
+    #[allow(clippy::too_many_lines)]
     pub fn new(
         app_state: Entity<AppState>,
         session: Entity<SessionViewModel>,
@@ -422,8 +430,31 @@ impl AuthModal {
         let default_model_editor =
             cx.new(|cx| TextEditor::single_line("Optional model ID, e.g. qwen3-coder", cx));
 
+        let last_app_auth_summaries = app_state.read(cx).auth_summaries.clone();
+        let (last_session_revs, last_transcript_rev, last_unrelated_revs) = {
+            let revs = session.read(cx).model.revisions;
+            (
+                (revs.config, revs.modals),
+                revs.transcript,
+                (
+                    revs.streaming,
+                    revs.git,
+                    revs.changes,
+                    revs.context,
+                    revs.sidebar_meta,
+                ),
+            )
+        };
+
         let mut subscriptions = Vec::new();
-        subscriptions.push(cx.observe(&app_state, |_this, _state, cx| cx.notify()));
+        subscriptions.push(cx.observe(&app_state, |this, state, cx| {
+            let next_summaries = &state.read(cx).auth_summaries;
+            if *next_summaries == this.last_app_auth_summaries {
+                return;
+            }
+            this.last_app_auth_summaries.clone_from(next_summaries);
+            cx.notify();
+        }));
 
         for editor in [
             &custom_id_editor,
@@ -467,6 +498,12 @@ impl AuthModal {
             validation_error: None,
             save_feedback: None,
             waiting_for_save: false,
+            save_baseline_error: None,
+            save_baseline_auth_msg: None,
+            last_session_revs,
+            last_transcript_rev,
+            last_unrelated_revs,
+            last_app_auth_summaries,
             focus_handle: cx.focus_handle(),
             _subscriptions: subscriptions,
             session_subscription,
@@ -476,6 +513,21 @@ impl AuthModal {
     /// Rebind the panel to a newly active session's [`SessionViewModel`].
     pub fn set_session(&mut self, session: Entity<SessionViewModel>, cx: &mut Context<Self>) {
         self.session_subscription = Self::observe_session(&session, cx);
+        {
+            let revs = session.read(cx).model.revisions;
+            self.last_session_revs = (revs.config, revs.modals);
+            self.last_transcript_rev = revs.transcript;
+            self.last_unrelated_revs = (
+                revs.streaming,
+                revs.git,
+                revs.changes,
+                revs.context,
+                revs.sidebar_meta,
+            );
+        }
+        self.waiting_for_save = false;
+        self.save_baseline_error = None;
+        self.save_baseline_auth_msg = None;
         self.session = session;
         cx.notify();
     }
@@ -525,29 +577,98 @@ impl AuthModal {
 
     fn observe_session(session: &Entity<SessionViewModel>, cx: &mut Context<Self>) -> Subscription {
         cx.observe(session, |this, session, cx| {
-            let model = &session.read(cx).model;
-            if matches!(this.probe_state, ProbeUiState::Testing)
-                && let Some(result) = &model.last_probe_result
-            {
+            let (
+                next_revs,
+                next_transcript_rev,
+                next_unrelated_revs,
+                probe_result,
+                auth_msg,
+                last_error,
+            ) = {
+                let model = &session.read(cx).model;
+                let revs = model.revisions;
+                let next_revs = (revs.config, revs.modals);
+                let next_unrelated = (
+                    revs.streaming,
+                    revs.git,
+                    revs.changes,
+                    revs.context,
+                    revs.sidebar_meta,
+                );
+                // Fast exit on streaming deltas & unrelated session updates when idle.
+                if next_revs == this.last_session_revs
+                    && (!this.waiting_for_save || revs.transcript == this.last_transcript_rev)
+                {
+                    this.last_unrelated_revs = next_unrelated;
+                    return;
+                }
+                (
+                    next_revs,
+                    revs.transcript,
+                    next_unrelated,
+                    matches!(this.probe_state, ProbeUiState::Testing)
+                        .then(|| model.last_probe_result.clone())
+                        .flatten(),
+                    this.waiting_for_save
+                        .then(|| model.auth_status_message.clone())
+                        .flatten(),
+                    this.waiting_for_save
+                        .then(|| model.last_error.clone())
+                        .flatten(),
+                )
+            };
+
+            let modals_changed = next_revs.1 != this.last_session_revs.1;
+            let config_changed = next_revs.0 != this.last_session_revs.0;
+            let unrelated_domain_changed = next_unrelated_revs != this.last_unrelated_revs;
+            this.last_session_revs = next_revs;
+            this.last_transcript_rev = next_transcript_rev;
+            this.last_unrelated_revs = next_unrelated_revs;
+
+            let mut changed = config_changed || modals_changed;
+
+            if let Some(result) = probe_result {
                 this.probe_state = match result {
-                    Ok(msg) => ProbeUiState::Ok(msg.clone()),
-                    Err(err) => ProbeUiState::Error(err.clone()),
+                    Ok(msg) => ProbeUiState::Ok(msg),
+                    Err(err) => ProbeUiState::Error(err),
                 };
+                changed = true;
             }
+
             if this.waiting_for_save {
-                if let Some(msg) = &model.auth_status_message {
-                    this.save_feedback = Some(msg.clone());
+                if modals_changed
+                    && let Some(msg) = auth_msg
+                    && this.save_baseline_auth_msg.as_deref() != Some(msg.as_str())
+                {
+                    this.save_feedback = Some(msg);
                     this.waiting_for_save = false;
+                    this.save_baseline_error = None;
+                    this.save_baseline_auth_msg = None;
                     this.api_key_editor.update(cx, |ed, cx| {
                         ed.clear(cx);
                         ed.set_masked(true, cx);
                     });
-                } else if let Some(err) = &model.last_error {
-                    this.validation_error = Some(err.clone());
-                    this.waiting_for_save = false;
+                    changed = true;
+                } else if let Some(err) = last_error
+                    && this.save_baseline_error.as_deref() != Some(err.as_str())
+                {
+                    if is_attributed_auth_error(&err, unrelated_domain_changed) {
+                        this.validation_error = Some(err);
+                        this.waiting_for_save = false;
+                        this.save_baseline_error = None;
+                        this.save_baseline_auth_msg = None;
+                        changed = true;
+                    } else {
+                        // Ignore unrelated background errors (e.g. Git, Compaction, turn errors)
+                        // and advance the baseline so the same error is not re-evaluated.
+                        this.save_baseline_error = Some(err);
+                    }
                 }
             }
-            cx.notify();
+
+            if changed {
+                cx.notify();
+            }
         })
     }
 
@@ -696,10 +817,21 @@ impl AuthModal {
                 self.validation_error = None;
                 self.save_feedback = None;
                 self.waiting_for_save = true;
-                self.session.update(cx, |session, _cx| {
-                    session.model.auth_status_message = None;
-                    session.model.last_error = None;
-                });
+                {
+                    let model = &self.session.read(cx).model;
+                    let revs = model.revisions;
+                    self.save_baseline_error = model.last_error.clone();
+                    self.save_baseline_auth_msg = model.auth_status_message.clone();
+                    self.last_session_revs = (revs.config, revs.modals);
+                    self.last_transcript_rev = revs.transcript;
+                    self.last_unrelated_revs = (
+                        revs.streaming,
+                        revs.git,
+                        revs.changes,
+                        revs.context,
+                        revs.sidebar_meta,
+                    );
+                }
                 cx.emit(AuthModalEvent::SendCommand(UiCommand::SaveProviderAuth {
                     update,
                 }));
@@ -933,17 +1065,33 @@ impl AuthModal {
             }))
             .child(left)
             .child(
-                chrome::button(
-                    SharedString::from(format!("auth-remove-{}", summary.provider_id)),
-                    "Remove",
-                    ButtonVariant::Ghost,
-                    ButtonSize::Sm,
-                    theme,
-                )
-                .on_click(cx.listener(move |this, _ev, _window, cx| {
-                    cx.stop_propagation();
-                    this.request_remove_provider(pid_for_remove.clone(), cx);
-                })),
+                div()
+                    .id(SharedString::from(format!(
+                        "auth-remove-{}",
+                        summary.provider_id
+                    )))
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(4.0))
+                    .h(px(24.0))
+                    .px(px(7.0))
+                    .rounded(MedalTheme::radius_sm())
+                    .text_size(MedalTheme::text_xs())
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.text_secondary)
+                    .cursor_pointer()
+                    .hover({
+                        let hover_bg = theme.danger_subtle;
+                        let hover_text = theme.danger;
+                        move |s| s.bg(hover_bg).text_color(hover_text)
+                    })
+                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                        cx.stop_propagation();
+                        this.request_remove_provider(pid_for_remove.clone(), cx);
+                    }))
+                    .child(icons::icon_xs(IconName::Trash2, theme.text_muted))
+                    .child("Remove"),
             )
     }
 }
@@ -982,6 +1130,7 @@ impl Render for AuthModal {
                             .flex()
                             .items_center()
                             .gap(MedalTheme::space_2())
+                            .child(icons::icon_sm(IconName::Key, theme.accent))
                             .child(
                                 div()
                                     .text_size(MedalTheme::text_sm())
@@ -1052,21 +1201,43 @@ impl Render for AuthModal {
                         .gap(MedalTheme::space_2())
                         .child(div().flex_1().min_w_0().child(self.api_key_editor.clone()))
                         .child(
-                            chrome::button(
-                                "auth-toggle-mask-btn",
-                                if is_masked { "Show" } else { "Hide" },
-                                ButtonVariant::Secondary,
-                                ButtonSize::Md,
-                                &theme,
-                            )
-                            .on_click(cx.listener(
-                                |this, _ev, _window, cx| {
+                            div()
+                                .id("auth-toggle-mask-btn")
+                                .flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(5.0))
+                                .h(px(30.0))
+                                .px(px(10.0))
+                                .rounded(MedalTheme::radius_md())
+                                .bg(theme.bg_elevated)
+                                .border_1()
+                                .border_color(theme.border)
+                                .text_size(MedalTheme::text_sm())
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.text_primary)
+                                .cursor_pointer()
+                                .hover(move |s| {
+                                    s.bg(theme.bg_surface_hover)
+                                        .border_color(theme.border_strong)
+                                })
+                                .active(move |s| s.bg(theme.bg_surface_active))
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
                                     this.api_key_editor.update(cx, |ed, cx| {
                                         ed.set_masked(!ed.is_masked(), cx);
                                     });
                                     cx.notify();
-                                },
-                            )),
+                                }))
+                                .child(icons::icon_sm(
+                                    if is_masked {
+                                        IconName::Eye
+                                    } else {
+                                        IconName::EyeOff
+                                    },
+                                    theme.text_secondary,
+                                ))
+                                .child(if is_masked { "Show" } else { "Hide" }),
                         ),
                 ),
         );
@@ -1146,6 +1317,31 @@ impl Render for AuthModal {
     }
 }
 
+fn is_attributed_auth_error(error: &str, unrelated_domain_changed: bool) -> bool {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("provider credentials")
+        || lower.contains("auth.json")
+        || lower.contains("api key")
+        || lower.contains("api_key")
+        || lower.contains("credential")
+    {
+        return true;
+    }
+    if unrelated_domain_changed {
+        return false;
+    }
+    // Reject obvious non-auth session notices even if they arrive via `BridgeEvent::Notice`.
+    !(lower.starts_with("compaction failed")
+        || lower.starts_with("code review failed")
+        || lower.starts_with("git ")
+        || lower.starts_with("failed to save runtime")
+        || lower.starts_with("failed to update sandbox")
+        || lower.starts_with("failed to save approval")
+        || lower.starts_with("failed to add permission")
+        || lower.starts_with("failed to remove permission")
+        || lower.starts_with("session "))
+}
+
 fn field_label(label: &'static str, theme: &MedalTheme) -> gpui::Div {
     div()
         .text_size(MedalTheme::text_xs())
@@ -1160,21 +1356,43 @@ fn status_banner(
     tone: BadgeTone,
     theme: &MedalTheme,
 ) -> gpui::Div {
-    let (bg, border, text_color) = match tone {
+    let (bg, border, text_color, icon_name) = match tone {
         BadgeTone::Success => (
             theme.success_subtle,
             theme.success.opacity(0.4),
             theme.success,
+            IconName::CheckCircle,
         ),
-        BadgeTone::Danger => (theme.danger_subtle, theme.danger.opacity(0.4), theme.danger),
+        BadgeTone::Danger => (
+            theme.danger_subtle,
+            theme.danger.opacity(0.4),
+            theme.danger,
+            IconName::XCircle,
+        ),
         BadgeTone::Warning => (
             theme.warning_subtle,
             theme.warning.opacity(0.4),
             theme.warning,
+            IconName::AlertTriangle,
         ),
-        BadgeTone::Info => (theme.info_subtle, theme.info.opacity(0.4), theme.info),
-        BadgeTone::Accent => (theme.accent_subtle, theme.accent_border, theme.accent),
-        BadgeTone::Neutral => (theme.bg_surface_active, theme.border, theme.text_secondary),
+        BadgeTone::Info => (
+            theme.info_subtle,
+            theme.info.opacity(0.4),
+            theme.info,
+            IconName::Info,
+        ),
+        BadgeTone::Accent => (
+            theme.accent_subtle,
+            theme.accent_border,
+            theme.accent,
+            IconName::Sparkles,
+        ),
+        BadgeTone::Neutral => (
+            theme.bg_surface_active,
+            theme.border,
+            theme.text_secondary,
+            IconName::Info,
+        ),
     };
 
     div()
@@ -1188,6 +1406,7 @@ fn status_banner(
         .bg(bg)
         .border_1()
         .border_color(border)
+        .child(icons::icon_sm(icon_name, text_color))
         .child(chrome::badge(tag, tone, theme))
         .child(
             div()
@@ -1396,5 +1615,85 @@ mod tests {
             AuthModalEvent::RequestConfirm(ConfirmAction::RemoveProviderAuth { provider_id })
                 if provider_id == "anthropic"
         )));
+    }
+
+    #[gpui::test]
+    fn auth_modal_ignores_unrelated_errors_while_waiting_for_save_and_attributes_auth_errors(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::path::PathBuf;
+
+        use crate::runtime::protocol::BridgeEvent;
+        use crate::state::types::{DesktopPreferences, TabId};
+
+        let app_state = cx.update(|cx| {
+            cx.set_global(MedalTheme::dark());
+            AppState::create(DesktopPreferences::default(), cx)
+        });
+        let session = cx.update(|cx| {
+            SessionViewModel::create(TabId::new(), PathBuf::from("/tmp/medal-auth-err"), cx)
+        });
+
+        let app_clone = app_state.clone();
+        let session_clone = session.clone();
+        let (modal, vcx) = cx.add_window_view(|window, cx| {
+            let auth = AuthModal::new(app_clone, session_clone, Some("anthropic"), false, cx);
+            window.activate_window();
+            auth
+        });
+        vcx.run_until_parked();
+
+        // Trigger a credential save so `waiting_for_save == true`.
+        modal.update(vcx, |m, cx| {
+            m.api_key_editor
+                .update(cx, |ed, cx| ed.set_text("sk-ant-valid-999", cx));
+            m.save_and_connect(cx);
+            assert!(m.waiting_for_save);
+        });
+
+        // Unrelated background errors (compaction, code review, git branch) MUST NOT be
+        // misattributed as auth validation errors.
+        session.update(vcx, |vm, cx| {
+            let _ = vm.apply_event(
+                BridgeEvent::CompactionFinished(Err("context too small".to_owned())),
+                cx,
+            );
+            let _ = vm.apply_event(
+                BridgeEvent::CodeReviewFailed {
+                    request_seq: 1,
+                    error: "diff empty".to_owned(),
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+
+        modal.read_with(vcx, |m, _| {
+            assert!(
+                m.waiting_for_save,
+                "unrelated errors must keep waiting_for_save active"
+            );
+            assert_eq!(m.validation_error, None);
+        });
+
+        // An actual provider credential save error notice IS attributed cleanly.
+        session.update(vcx, |vm, cx| {
+            let _ = vm.apply_event(
+                BridgeEvent::Notice {
+                    text: "Failed to save provider credentials: permission denied".to_owned(),
+                    is_error: true,
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+
+        modal.read_with(vcx, |m, _| {
+            assert!(!m.waiting_for_save);
+            assert_eq!(
+                m.validation_error.as_deref(),
+                Some("Failed to save provider credentials: permission denied")
+            );
+        });
     }
 }
