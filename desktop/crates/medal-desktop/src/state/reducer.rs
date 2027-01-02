@@ -123,6 +123,9 @@ pub struct SessionModel {
     /// Monotonic counter bumped on every `SessionOpened` (including same-session `Fork`/`Rewind`)
     /// so UI caches keyed by item ID invalidate even when `session_id` is unchanged.
     pub hydration_generation: u64,
+    /// Monotonic counter bumped whenever an error notice or agent error is recorded so observers
+    /// detect consecutive identical errors instead of comparing only `last_error` text.
+    pub error_seq: u64,
 
     /// Currently executing turn ID, if a turn is active.
     pub active_turn_id: Option<TurnId>,
@@ -230,6 +233,7 @@ impl SessionModel {
             items: Vec::new(),
             next_item_id: 1,
             hydration_generation: 0,
+            error_seq: 0,
             active_turn_id: None,
             is_busy: false,
             tab_status: TabStatus::Idle,
@@ -574,15 +578,25 @@ impl SessionModel {
     }
 
     fn refresh_pricing_from_catalog(&mut self) {
-        if let Some(choice) = self.catalog_models.iter().find(|m| {
-            m.model_id == self.model_id
-                && (self.provider_id.is_empty() || m.provider_id == self.provider_id)
-        }) {
-            self.pricing = choice.pricing;
-            self.estimated_cost_usd = self
-                .pricing
-                .map(|p| p.estimate_cost_usd(self.cumulative_usage));
+        if self.catalog_models.is_empty() {
+            return;
         }
+        let choice = self
+            .catalog_models
+            .iter()
+            .find(|m| {
+                m.model_id == self.model_id
+                    && (self.provider_id.is_empty() || m.provider_id == self.provider_id)
+            })
+            .or_else(|| {
+                self.catalog_models
+                    .iter()
+                    .find(|m| m.model_id == self.model_id)
+            });
+        self.pricing = choice.and_then(|c| c.pricing);
+        self.estimated_cost_usd = self
+            .pricing
+            .map(|p| p.estimate_cost_usd(self.cumulative_usage));
     }
 }
 
@@ -788,6 +802,7 @@ pub fn apply_bridge_event_at(
                 model.session_id.is_some() && model.session_id != Some(session_id);
             model.session_busy_error = Some(message.clone());
             model.last_error = Some(message.clone());
+            model.error_seq = model.error_seq.wrapping_add(1);
             if !switching_away_from_live {
                 model.is_busy = false;
                 model.tab_status = TabStatus::Error;
@@ -802,6 +817,7 @@ pub fn apply_bridge_event_at(
         BridgeEvent::Notice { text, is_error } => {
             if is_error {
                 model.last_error = Some(text.clone());
+                model.error_seq = model.error_seq.wrapping_add(1);
                 // If the UI set optimistic `is_busy = true` before `TurnStarted` arrived and
                 // prompt/review submission failed with an error notice, restore idle state.
                 if model.is_busy && model.active_turn_id.is_none() {
@@ -1260,6 +1276,7 @@ fn apply_agent_event(
             ..
         } => {
             model.last_error = Some(message.clone());
+            model.error_seq = model.error_seq.wrapping_add(1);
             if !recoverable {
                 model.flush_streaming_buffers(effects);
                 model.finalize_inflight_tools("Turn aborted due to error", effects);
@@ -3147,7 +3164,21 @@ mod tests {
         );
         assert_eq!(model.pricing, None);
 
-        // 5. Optimistic `is_busy` set before `TurnStarted` resets cleanly on error Notice.
+        // 4b. Switching to a custom/unlisted model not present in catalog also clears pricing.
+        model.pricing = Some(priced);
+        let _ = apply_bridge_event_at(
+            &mut model,
+            BridgeEvent::Agent(AgentEvent::ModelChanged {
+                previous: "claude-sonnet-5-6".to_owned(),
+                current: "custom-unlisted-model".to_owned(),
+            }),
+            95,
+        );
+        assert_eq!(model.pricing, None);
+
+        // 5. Optimistic `is_busy` set before `TurnStarted` resets cleanly on error Notice,
+        //    and consecutive identical errors still bump `error_seq`.
+        let seq_before = model.error_seq;
         model.is_busy = true;
         model.active_turn_id = None;
         let _ = apply_bridge_event_at(
@@ -3159,5 +3190,15 @@ mod tests {
             100,
         );
         assert!(!model.is_busy);
+        assert_eq!(model.error_seq, seq_before + 1);
+        let _ = apply_bridge_event_at(
+            &mut model,
+            BridgeEvent::Notice {
+                text: "Submission failed: offline".to_owned(),
+                is_error: true,
+            },
+            105,
+        );
+        assert_eq!(model.error_seq, seq_before + 2);
     }
 }

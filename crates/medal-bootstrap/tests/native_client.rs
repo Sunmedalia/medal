@@ -2257,6 +2257,59 @@ printf '{"version":1,"approval_id":"%s","decision":"approve_once","reason":"nati
             .is_none()
     );
 
+    // Atomic custom model rename: failed rename preserves original entry; valid rename replaces it.
+    client
+        .host_mut()
+        .upsert_custom_model(
+            "rename-src".to_owned(),
+            CustomModelConfig {
+                provider: Some("mygateway".to_owned()),
+                context_window: Some(64_000),
+                ..CustomModelConfig::default()
+            },
+        )
+        .await?;
+    assert!(
+        client
+            .host_mut()
+            .upsert_custom_model_with_rename(
+                "rename-dst".to_owned(),
+                Some("rename-src"),
+                CustomModelConfig {
+                    base_url: Some("ftp://invalid-scheme".to_owned()),
+                    ..CustomModelConfig::default()
+                },
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        client
+            .host()
+            .global_config()
+            .is_some_and(|g| g.models.contains_key("rename-src")),
+        "failed atomic rename must preserve original custom model"
+    );
+    client
+        .host_mut()
+        .upsert_custom_model_with_rename(
+            "rename-dst".to_owned(),
+            Some("rename-src"),
+            CustomModelConfig {
+                provider: Some("mygateway".to_owned()),
+                context_window: Some(128_000),
+                ..CustomModelConfig::default()
+            },
+        )
+        .await?;
+    assert!(
+        client.host().global_config().is_some_and(|g| {
+            !g.models.contains_key("rename-src") && g.models.contains_key("rename-dst")
+        }),
+        "atomic rename must remove old model and persist new model"
+    );
+    assert!(client.host_mut().remove_custom_model("rename-dst").await?);
+
     // Reject persisting unsafe sandbox paths (e.g. '/') into config.toml.
     assert!(
         client

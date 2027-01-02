@@ -468,16 +468,31 @@ impl NativeHost {
         }
     }
 
-    /// Create or update `[models.<id>]` in global config and merge it into the active catalog.
+    /// Create or update `[models.<id>]` in global config and merge into the active catalog.
     pub async fn upsert_custom_model(
         &mut self,
         id: String,
+        cfg: CustomModelConfig,
+    ) -> Result<String, CliError> {
+        self.upsert_custom_model_with_rename(id, None, cfg).await
+    }
+
+    /// Atomically create or update `[models.<id>]`, optionally removing `previous_id` in the
+    /// same locked config write so a failed rename never deletes the original model entry.
+    pub async fn upsert_custom_model_with_rename(
+        &mut self,
+        id: String,
+        previous_id: Option<&str>,
         mut cfg: CustomModelConfig,
     ) -> Result<String, CliError> {
         let model_id = id.trim().to_owned();
         if model_id.is_empty() {
             return Err(CliError::Parse("model id must not be empty".into()));
         }
+        let rename_old = previous_id
+            .map(str::trim)
+            .filter(|old| !old.is_empty() && *old != model_id)
+            .map(str::to_owned);
         cfg.base_url = validate_http_url(cfg.base_url.as_deref())?;
         cfg.provider = cfg
             .provider
@@ -486,12 +501,19 @@ impl NativeHost {
             .filter(|s| !s.is_empty());
 
         if self.launch.config.ephemeral {
-            self.launch
+            let models = &mut self
+                .launch
                 .options
                 .global_cfg
                 .get_or_insert_with(FileConfig::default)
-                .models
-                .insert(model_id.clone(), cfg);
+                .models;
+            if let Some(ref old_id) = rename_old {
+                models.remove(old_id);
+            }
+            models.insert(model_id.clone(), cfg);
+            if rename_old.is_some() {
+                self.launch.options.catalog = Some(default_reload_catalog(&self.launch.config));
+            }
             self.sync_custom_models_into_catalog();
             return Ok(format!(
                 "Registered custom model '{model_id}' live (--ephemeral: not written to config.toml)"
@@ -507,13 +529,26 @@ impl NativeHost {
                 startup_issues: &self.issues,
             };
             let (mut file_cfg, edit) = store.writable_edit(&self.launch.config)?;
+            let mut edits: Vec<(&str, Option<&str>)> = Vec::with_capacity(2);
+            if let Some(ref old_id) = rename_old {
+                file_cfg.models.remove(old_id);
+                edits.push(("models", Some(old_id.as_str())));
+            }
             file_cfg.models.insert(model_id.clone(), cfg);
-            let saved = edit.save_fields(&[("models", Some(&model_id))], &file_cfg)?;
+            edits.push(("models", Some(model_id.as_str())));
+            let saved = edit.save_fields(&edits, &file_cfg)?;
             store.store_saved(&self.launch.config, saved);
             store.settings_path(&self.launch.config).to_path_buf()
         };
+        if rename_old.is_some() {
+            self.launch.options.catalog = Some(default_reload_catalog(&self.launch.config));
+        }
         self.sync_custom_models_into_catalog();
-        if self.launch.config.model_id == model_id {
+        if self.launch.config.model_id == model_id
+            || rename_old
+                .as_deref()
+                .is_some_and(|old| self.launch.config.model_id == old)
+        {
             let _ = medal_app::session::ConfigurationHost::reload_config(self, None).await?;
         }
         Ok(format!(
@@ -687,15 +722,13 @@ impl NativeHost {
         let prev_global = self.launch.options.global_cfg.clone();
         let prev_project = self.launch.options.project_cfg.clone();
         let mut edits: Vec<(&str, Option<&str>)> = Vec::new();
-        let (settings_path, prev_bytes) = {
+        let rollback = {
             let mut store = ConfigStore {
                 global_config_path: &global_config_path,
                 global_cfg: &mut self.launch.options.global_cfg,
                 project_cfg: &mut self.launch.options.project_cfg,
                 startup_issues: &self.issues,
             };
-            let settings_path = store.settings_path(&self.launch.config).to_path_buf();
-            let prev_bytes = std::fs::read(&settings_path).ok();
             let (mut file_cfg, edit) = store.writable_edit(&self.launch.config)?;
 
             if let Some(v) = patch.load_skills {
@@ -746,9 +779,9 @@ impl NativeHost {
             if edits.is_empty() {
                 return Ok("No runtime preferences changed.".to_owned());
             }
-            let saved = edit.save_fields(&edits, &file_cfg)?;
+            let (saved, rollback) = edit.save_fields_with_rollback(&edits, &file_cfg)?;
             store.store_saved(&self.launch.config, saved);
-            (settings_path, prev_bytes)
+            rollback
         };
 
         let prev_load_memory = self.launch.config.load_project_memory;
@@ -759,14 +792,7 @@ impl NativeHost {
             self.launch.config.load_project_memory = prev_load_memory;
             self.launch.options.global_cfg = prev_global;
             self.launch.options.project_cfg = prev_project;
-            match prev_bytes {
-                Some(bytes) => {
-                    let _ = std::fs::write(&settings_path, bytes);
-                }
-                None => {
-                    let _ = std::fs::remove_file(&settings_path);
-                }
-            }
+            let _ = rollback();
             return Err(err);
         }
         Ok(format!(

@@ -102,7 +102,8 @@ pub(super) struct GitTabState {
     pub(super) sub_section: GitSubSection,
     pub(super) review_scope: GitReviewScopeChoice,
     pub(super) review_submitting: bool,
-    pub(super) review_error_baseline: Option<String>,
+    pub(super) review_error_seq: u64,
+    pub(super) pr_submit_error_seq: u64,
     pub(super) pr_form_mode: PrFormMode,
     pub(super) pr_draft: bool,
     pub(super) copied_pr_url: Option<String>,
@@ -127,7 +128,8 @@ impl GitTabState {
             sub_section: GitSubSection::Files,
             review_scope: GitReviewScopeChoice::Uncommitted,
             review_submitting: false,
-            review_error_baseline: None,
+            review_error_seq: 0,
+            pr_submit_error_seq: 0,
             pr_form_mode: PrFormMode::Closed,
             pr_draft: false,
             copied_pr_url: None,
@@ -163,7 +165,8 @@ impl GitTabState {
         self.sub_section = GitSubSection::Files;
         self.review_scope = GitReviewScopeChoice::Uncommitted;
         self.review_submitting = false;
-        self.review_error_baseline = None;
+        self.review_error_seq = 0;
+        self.pr_submit_error_seq = 0;
         self.pr_form_mode = PrFormMode::Closed;
         self.pr_draft = false;
         self.copied_pr_url = None;

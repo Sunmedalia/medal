@@ -80,12 +80,20 @@ struct LaidOutLine {
 struct EditorLayout {
     lines: Vec<LaidOutLine>,
     line_height: Pixels,
+    font_size: Pixels,
     total_height: Pixels,
     max_line_width: Pixels,
     wrap_width: Option<Pixels>,
     is_placeholder: bool,
     masked: bool,
-    content_len: usize,
+    content_hash: u64,
+}
+
+fn hash_editor_content(text: &str) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
 }
 
 impl EditorLayout {
@@ -667,11 +675,15 @@ impl TextEditor {
                         layout.display_offset_for_content_point(point(desired_x, target_y));
                     let mut resolved = self.display_to_content_offset(display_idx);
                     // Avoid stalling when a soft-wrap boundary maps back to the same byte offset.
-                    if resolved >= cursor && target_y >= layout.line_height {
-                        target_y -= layout.line_height;
-                        display_idx =
-                            layout.display_offset_for_content_point(point(desired_x, target_y));
-                        resolved = self.display_to_content_offset(display_idx);
+                    if resolved >= cursor {
+                        if target_y >= layout.line_height {
+                            target_y -= layout.line_height;
+                            display_idx =
+                                layout.display_offset_for_content_point(point(desired_x, target_y));
+                            resolved = self.display_to_content_offset(display_idx);
+                        } else {
+                            resolved = 0;
+                        }
                     }
                     resolved
                 }
@@ -1365,12 +1377,13 @@ impl TextEditor {
         EditorLayout {
             lines,
             line_height,
+            font_size,
             total_height,
             max_line_width,
             wrap_width: effective_wrap,
             is_placeholder,
             masked: self.options.masked,
-            content_len: self.content.len(),
+            content_hash: hash_editor_content(&self.content),
         }
     }
 
@@ -1429,20 +1442,15 @@ impl EntityInputHandler for TextEditor {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
-        if self.options.masked {
-            // Never expose raw secrets (API keys) to macOS NSTextInputClient / IMEs.
-            let display = if self.content.is_empty() {
-                String::new()
-            } else {
-                self.display_text().to_string()
-            };
-            let range = utf16::range_from_utf16(&display, &range_utf16);
-            *adjusted_range = Some(utf16::range_to_utf16(&display, &range));
-            return display.get(range).map(str::to_owned);
-        }
         let range = utf16::range_from_utf16(&self.content, &range_utf16);
         *adjusted_range = Some(utf16::range_to_utf16(&self.content, &range));
-        self.content.get(range).map(str::to_owned)
+        let slice = self.content.get(range)?;
+        if self.options.masked {
+            // Never expose raw secrets (API keys) to macOS NSTextInputClient / IMEs, while
+            // preserving exact UTF-16 code-unit length alignment with `selected_text_range`.
+            return Some("•".repeat(slice.encode_utf16().count()));
+        }
+        Some(slice.to_owned())
     }
 
     fn selected_text_range(
@@ -1582,9 +1590,11 @@ impl EntityInputHandler for TextEditor {
         cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let range = utf16::range_from_utf16(&self.content, &range_utf16);
+        let content_hash = hash_editor_content(&self.content);
         let stale = self.last_layout.as_ref().is_none_or(|layout| {
             layout.is_placeholder != self.content.is_empty()
-                || layout.content_len != self.content.len()
+                || layout.masked != self.options.masked
+                || layout.content_hash != content_hash
         });
         if stale {
             let theme = cx
@@ -1592,7 +1602,11 @@ impl EntityInputHandler for TextEditor {
                 .copied()
                 .unwrap_or_else(MedalTheme::dark);
             let mut text_style = window.text_style();
-            text_style.font_size = MedalTheme::text_md().into();
+            let font_size = self
+                .last_layout
+                .as_ref()
+                .map_or_else(MedalTheme::text_md, |layout| layout.font_size);
+            text_style.font_size = font_size.into();
             let wrap = match self.mode {
                 TextEditorMode::SingleLine => None,
                 TextEditorMode::Multiline { .. } => {

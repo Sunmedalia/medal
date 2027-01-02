@@ -3,10 +3,38 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system}
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
+
+#[derive(Clone)]
+pub(crate) struct ShellInput(Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>);
+
+impl ShellInput {
+    fn new(tx: mpsc::Sender<Vec<u8>>) -> Self {
+        Self(Arc::new(Mutex::new(Some(tx))))
+    }
+
+    pub(crate) fn send(&self, data: Vec<u8>) -> Result<(), mpsc::SendError<Vec<u8>>> {
+        let guard = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.as_ref() {
+            Some(tx) => tx.send(data),
+            None => Err(mpsc::SendError(data)),
+        }
+    }
+
+    fn close(&self) {
+        let mut guard = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = guard.take();
+    }
+}
 
 fn preferred_user_shell() -> String {
     std::env::var("SHELL")
@@ -30,7 +58,7 @@ pub(crate) struct Shell {
     master: Option<Box<dyn MasterPty + Send>>,
     child: Option<Box<dyn Child + Send + Sync>>,
     stop_flag: Arc<AtomicBool>,
-    pub(crate) input: mpsc::Sender<Vec<u8>>,
+    pub(crate) input: ShellInput,
 }
 
 impl Drop for Shell {
@@ -42,9 +70,23 @@ impl Drop for Shell {
 impl Shell {
     pub(crate) fn reap(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
-        // Drop master PTY fd first so the OS sends SIGHUP to the foreground process group.
+        // Close the input sender first so the writer thread exits and drops its cloned master fd.
+        self.input.close();
         let _ = self.master.take();
         if let Some(mut child) = self.child.take() {
+            #[cfg(unix)]
+            let pgid = child.process_id();
+            #[cfg(unix)]
+            if let Some(pid) = pgid {
+                // The PTY child is the session & process-group leader (`pgid == pid`). Signal its
+                // foreground process group with SIGHUP so grandchild commands release the slave PTY.
+                let _ = std::process::Command::new("/bin/kill")
+                    .args(["-HUP", "--", &format!("-{pid}")])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
             let _ = child.kill();
             std::thread::spawn(move || {
                 if matches!(child.try_wait(), Ok(None)) {
@@ -132,7 +174,7 @@ impl Shell {
                 master: Some(pair.master),
                 child: Some(child),
                 stop_flag,
-                input,
+                input: ShellInput::new(input),
             },
             output,
         ))

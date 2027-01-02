@@ -743,7 +743,7 @@ pub struct SettingsModal {
     hydrated_approval_key: Option<ApprovalConfig>,
     hydrated_sandbox_key: Option<SandboxPreferences>,
     hydrated_runtime_key: Option<RuntimeSyncKey>,
-    last_seen_error: Option<String>,
+    last_seen_error_seq: u64,
     awaiting_command_result: bool,
 
     // Embedded Providers & Credentials panel (Models section)
@@ -1026,7 +1026,7 @@ impl SettingsModal {
 
         let session_subscription = Self::observe_session(&session, cx);
         let last_app_section = app_state.read(cx).settings_section;
-        let last_seen_error = session.read(cx).model.last_error.clone();
+        let last_seen_error_seq = session.read(cx).model.error_seq;
 
         let mut modal = Self {
             app_state,
@@ -1037,7 +1037,7 @@ impl SettingsModal {
             hydrated_approval_key: None,
             hydrated_sandbox_key: None,
             hydrated_runtime_key: None,
-            last_seen_error,
+            last_seen_error_seq,
             awaiting_command_result: false,
             auth_panel,
             default_provider_editor,
@@ -1106,7 +1106,7 @@ impl SettingsModal {
     /// Rebind the modal and embedded panels to a newly active session's [`SessionViewModel`].
     pub fn set_session(&mut self, session: Entity<SessionViewModel>, cx: &mut Context<Self>) {
         self.session_subscription = Self::observe_session(&session, cx);
-        self.last_seen_error = session.read(cx).model.last_error.clone();
+        self.last_seen_error_seq = session.read(cx).model.error_seq;
         self.session = session.clone();
         self.auth_panel
             .update(cx, |panel, cx| panel.set_session(session, cx));
@@ -1206,31 +1206,40 @@ impl SettingsModal {
 
     fn observe_session(session: &Entity<SessionViewModel>, cx: &mut Context<Self>) -> Subscription {
         cx.observe(session, |this, session, cx| {
-            let (sync_done, test_done, current_error) = {
+            let (sync_done, test_done, bridge_closed, error_seq, current_error) = {
                 let model = &session.read(cx).model;
                 (
                     model.last_models_sync.is_some(),
                     model.last_approver_test.is_some(),
+                    model.bridge_closed,
+                    model.error_seq,
                     model.last_error.clone(),
                 )
             };
-            if this.models_syncing && sync_done {
+            let new_error = error_seq != this.last_seen_error_seq;
+            if new_error {
+                this.last_seen_error_seq = error_seq;
+            }
+            if this.models_syncing && (sync_done || bridge_closed || new_error) {
                 this.models_syncing = false;
             }
-            if this.approver_testing && test_done {
+            if this.approver_testing && (test_done || bridge_closed || new_error) {
                 this.approver_testing = false;
             }
-            if current_error != this.last_seen_error {
-                this.last_seen_error.clone_from(&current_error);
-                if let Some(err) = current_error
-                    && this.awaiting_command_result
-                {
-                    this.feedback = Some((err, true));
-                    this.awaiting_command_result = false;
-                    // Re-hydrate Sandbox controls from the authoritative snapshot so a rejected
-                    // path or toggle never remains displayed as a ghost entry.
-                    this.hydrated_sandbox_key = None;
-                }
+            if new_error
+                && let Some(err) = current_error
+                && this.awaiting_command_result
+            {
+                this.feedback = Some((err, true));
+                this.awaiting_command_result = false;
+                // Re-hydrate optimistic Sandbox & Approver controls from the authoritative
+                // snapshot so rejected paths or failed removals never stick in local form state.
+                this.hydrated_sandbox_key = None;
+                this.hydrated_approval_key = None;
+            } else if bridge_closed && this.awaiting_command_result {
+                this.awaiting_command_result = false;
+                this.hydrated_sandbox_key = None;
+                this.hydrated_approval_key = None;
             }
             if this.sync_from_snapshot(cx) {
                 this.awaiting_command_result = false;
@@ -1249,7 +1258,7 @@ impl SettingsModal {
     }
 
     fn send_settings_command(&mut self, cmd: UiCommand, cx: &mut Context<Self>) {
-        self.last_seen_error = self.session.read(cx).model.last_error.clone();
+        self.last_seen_error_seq = self.session.read(cx).model.error_seq;
         self.awaiting_command_result = true;
         cx.emit(SettingsModalEvent::SendCommand(cmd));
     }
@@ -1525,13 +1534,11 @@ impl SettingsModal {
                 self.send_settings_command(
                     UiCommand::UpsertCustomModel {
                         id,
+                        previous_id: renamed_from,
                         config: Box::new(config),
                     },
                     cx,
                 );
-                if let Some(old_id) = renamed_from {
-                    self.send_settings_command(UiCommand::RemoveCustomModel { id: old_id }, cx);
-                }
                 cx.notify();
             }
             Err(err) => {

@@ -87,11 +87,9 @@ pub fn hydrate_entries_with_id_start(
     for entry in entries {
         match &entry.payload {
             EntryPayload::UserMessage { content } => {
-                // Only flush an active turn if the next message is not an intra-turn steer
-                // (or whenever a turn already reached a terminal stop reason before a new turn).
-                if open_turn.is_some_and(|(_, sr)| sr != StopReason::ToolUse) {
-                    flush_open_turn(&mut open_turn, &mut turn_usage, &mut out, next_id);
-                }
+                // Flush any open turn before a new user bubble so a cancelled `ToolUse` turn
+                // never leaks its footer below the subsequent turn's user message.
+                flush_open_turn(&mut open_turn, &mut turn_usage, &mut out, next_id);
                 hydrate_user_message(&mut out, entry, content, next_id);
             }
             EntryPayload::AssistantMessage {
@@ -158,6 +156,9 @@ pub fn hydrate_entries_with_id_start(
                 current,
                 provider,
             } => {
+                if open_turn.is_some_and(|(_, sr)| sr != StopReason::ToolUse) {
+                    flush_open_turn(&mut open_turn, &mut turn_usage, &mut out, next_id);
+                }
                 hydrate_model_change(&mut out, previous, current, provider.as_deref(), next_id);
             }
             EntryPayload::ModelAndPolicyChanged {
@@ -167,6 +168,9 @@ pub fn hydrate_entries_with_id_start(
                 previous_mode,
                 current_mode,
             } => {
+                if open_turn.is_some_and(|(_, sr)| sr != StopReason::ToolUse) {
+                    flush_open_turn(&mut open_turn, &mut turn_usage, &mut out, next_id);
+                }
                 hydrate_model_change(&mut out, previous, current, provider.as_deref(), next_id);
                 push_notice(
                     &mut out,
@@ -176,10 +180,16 @@ pub fn hydrate_entries_with_id_start(
                 );
             }
             EntryPayload::ThinkingChanged { thinking } => {
+                if open_turn.is_some_and(|(_, sr)| sr != StopReason::ToolUse) {
+                    flush_open_turn(&mut open_turn, &mut turn_usage, &mut out, next_id);
+                }
                 let desc = format_thinking_label(thinking);
                 push_notice(&mut out, format!("thinking effort: {desc}"), false, next_id);
             }
             EntryPayload::PolicyModeChanged { previous, current } => {
+                if open_turn.is_some_and(|(_, sr)| sr != StopReason::ToolUse) {
+                    flush_open_turn(&mut open_turn, &mut turn_usage, &mut out, next_id);
+                }
                 push_notice(
                     &mut out,
                     format!("policy mode: {previous:?} -> {current:?}"),
@@ -188,6 +198,9 @@ pub fn hydrate_entries_with_id_start(
                 );
             }
             EntryPayload::SessionRenamed { title } => {
+                if open_turn.is_some_and(|(_, sr)| sr != StopReason::ToolUse) {
+                    flush_open_turn(&mut open_turn, &mut turn_usage, &mut out, next_id);
+                }
                 push_notice(&mut out, format!("session title: {title}"), false, next_id);
             }
             _ => {}

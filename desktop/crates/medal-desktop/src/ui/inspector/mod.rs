@@ -153,21 +153,38 @@ impl InspectorView {
 
     fn observe_session(session: &Entity<SessionViewModel>, cx: &mut Context<Self>) -> Subscription {
         cx.observe(session, |this, session, cx| {
-            let (has_pending_restore, pr_result_outcome) = {
-                let vm = session.read(cx);
-                let outcome = vm.model.last_pr_result.as_ref().map(Result::is_ok);
-                (vm.model.changes.has_pending_restore, outcome)
+            let (
+                has_pending_restore,
+                pr_result_outcome,
+                is_busy,
+                bridge_closed,
+                branch_pending,
+                branch_error_is_none,
+                error_seq,
+            ) = {
+                let model = &session.read(cx).model;
+                (
+                    model.changes.has_pending_restore,
+                    model.last_pr_result.as_ref().map(Result::is_ok),
+                    model.is_busy,
+                    model.bridge_closed,
+                    model.branch_pending,
+                    model.branch_error.is_none(),
+                    model.error_seq,
+                )
             };
 
-            let model = &session.read(cx).model;
             if this.git_state.review_submitting
-                && (model.is_busy || model.last_error != this.git_state.review_error_baseline)
+                && (is_busy
+                    || bridge_closed
+                    || branch_pending
+                    || error_seq != this.git_state.review_error_seq)
             {
                 this.git_state.review_submitting = false;
             }
-            if this.git_state.switch_requested && !model.branch_pending {
+            if this.git_state.switch_requested && !branch_pending {
                 this.git_state.switch_requested = false;
-                if model.branch_error.is_none() {
+                if branch_error_is_none {
                     this.git_state.selected_diff = None;
                     this.git_state.branch_input.update(cx, TextEditor::clear);
                 }
@@ -177,12 +194,17 @@ impl InspectorView {
                 this.confirming_forget_restore = false;
             }
 
-            if this.git_state.pr_form_mode == PrFormMode::Submitting
-                && let Some(succeeded) = pr_result_outcome
-            {
-                if succeeded {
-                    this.git_state.close_and_clear_pr_form(cx);
-                } else {
+            if this.git_state.pr_form_mode == PrFormMode::Submitting {
+                if let Some(succeeded) = pr_result_outcome {
+                    if succeeded {
+                        this.git_state.close_and_clear_pr_form(cx);
+                    } else {
+                        this.git_state.pr_form_mode = PrFormMode::Open;
+                    }
+                } else if bridge_closed
+                    || branch_pending
+                    || error_seq != this.git_state.pr_submit_error_seq
+                {
                     this.git_state.pr_form_mode = PrFormMode::Open;
                 }
             }
@@ -196,8 +218,7 @@ impl InspectorView {
         self.confirming_forget_restore = false;
         self.git_state.reset_for_session(cx);
         if self.session.read(cx).model.workspace_root != session.read(cx).model.workspace_root {
-            self.terminal_state.shell = None;
-            self.terminal_state.shell_error = None;
+            self.close_terminal(cx);
         }
 
         self.session_subscription = Self::observe_session(&session, cx);
@@ -385,6 +406,7 @@ impl InspectorView {
         let draft = self.git_state.pr_draft;
 
         self.git_state.pr_form_mode = PrFormMode::Submitting;
+        self.git_state.pr_submit_error_seq = self.session.read(cx).model.error_seq;
         self.session.update(cx, |vm, cx| {
             vm.model.last_pr_result = None;
             cx.notify();
@@ -409,7 +431,7 @@ impl InspectorView {
         if self.git_state.review_submitting {
             return;
         }
-        let (is_busy, last_error, pr_base_ref) = {
+        let (is_busy, error_seq, pr_base_ref) = {
             let vm = self.session.read(cx);
             let pr_base = vm
                 .model
@@ -419,7 +441,7 @@ impl InspectorView {
                     GhAvailability::Ready(pr) => Some(pr.base_ref.clone()),
                     _ => None,
                 });
-            (vm.model.is_busy, vm.model.last_error.clone(), pr_base)
+            (vm.model.is_busy, vm.model.error_seq, pr_base)
         };
         if is_busy {
             return;
@@ -432,7 +454,7 @@ impl InspectorView {
             .to_review_scope(&base_override, pr_base_ref.as_deref());
 
         self.git_state.review_submitting = true;
-        self.git_state.review_error_baseline = last_error;
+        self.git_state.review_error_seq = error_seq;
 
         cx.emit(InspectorEvent::SendCommand(UiCommand::RunCodeReview {
             scope,

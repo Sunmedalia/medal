@@ -243,6 +243,14 @@ impl MarkdownCache {
         }
 
         let parsed = Arc::new(parse_markdown(markdown, theme));
+        // Do not poison the global LRU cache with plain unhighlighted code blocks parsed while
+        // `syntect` is still warming up on a background thread.
+        if !cfg!(test)
+            && !crate::ui::primitives::syntax::is_syntax_engine_ready()
+            && parsed_blocks_contain_code(&parsed.blocks)
+        {
+            return parsed;
+        }
         if self.entries.len() >= self.capacity
             && !self.entries.contains_key(&key)
             && let Some(evict_key) = self
@@ -269,6 +277,17 @@ impl MarkdownCache {
     pub fn clear(&mut self) {
         self.entries.clear();
     }
+}
+
+fn parsed_blocks_contain_code(blocks: &[MarkdownBlock]) -> bool {
+    blocks.iter().any(|block| match block {
+        MarkdownBlock::CodeBlock { .. } => true,
+        MarkdownBlock::BlockQuote(children) => parsed_blocks_contain_code(children),
+        MarkdownBlock::List { items, .. } => items
+            .iter()
+            .any(|item| parsed_blocks_contain_code(&item.blocks)),
+        _ => false,
+    })
 }
 
 fn global_cache() -> &'static Mutex<MarkdownCache> {

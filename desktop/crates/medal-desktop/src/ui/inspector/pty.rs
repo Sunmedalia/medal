@@ -1,5 +1,9 @@
 //! GPUI terminal surface. Alacritty owns the grid, selection and scrollback.
-use crate::{runtime::pty::Shell, theme::MedalTheme, ui::primitives::utf16};
+use crate::{
+    runtime::pty::{Shell, ShellInput},
+    theme::MedalTheme,
+    ui::primitives::utf16,
+};
 use alacritty_terminal::{
     event::{Event, EventListener},
     grid::{Dimensions, Scroll},
@@ -15,12 +19,12 @@ use gpui::{
     canvas, div, fill, font, point, px, size,
 };
 use gpui_terminal::{ColorPalette, input::keystroke_to_bytes, mouse};
-use std::{ops::Range, sync::mpsc::Sender};
+use std::ops::Range;
 
 const HEIGHT: Pixels = px(19.);
 const FONT: Pixels = px(13.);
 
-struct Replies(Sender<Vec<u8>>);
+struct Replies(ShellInput);
 impl EventListener for Replies {
     fn send_event(&self, event: Event) {
         // Never give terminal escape sequences access to the system clipboard.
@@ -342,8 +346,11 @@ impl Terminal {
             let bold = cell.flags.contains(Flags::BOLD);
             let italic = cell.flags.contains(Flags::ITALIC);
             let is_wide = cell.flags.contains(Flags::WIDE_CHAR);
+            // Restrict horizontal run batching to pure printable ASCII cells without zero-width
+            // combining marks so fallback/symbol glyphs always anchor at exact column coordinates.
+            let is_batchable = cell.c.is_ascii_graphic() && !is_wide && cell.zerowidth().is_none();
             let can_append = pending_run.as_ref().is_some_and(|r| {
-                !is_wide
+                is_batchable
                     && (r.row_y - row_y).abs() < f32::EPSILON
                     && r.next_col == p.column.0
                     && r.fg == fg
@@ -368,7 +375,7 @@ impl Terminal {
                     r.text.extend(extra);
                 }
                 r.next_col = p.column.0 + if is_wide { 2 } else { 1 };
-                if is_wide {
+                if !is_batchable {
                     flush_run(&mut pending_run, self.origin, self.width, &base, window, cx);
                 }
             }
@@ -376,14 +383,13 @@ impl Terminal {
         flush_run(&mut pending_run, self.origin, self.width, &base, window, cx);
 
         // Paint active IME preedit on top of the cursor with an opaque background so CJK
-        // composition never collides with underlying terminal cells.
+        // composition never collides with underlying terminal cells, clamped to visible rows.
         if focused && !self.preedit.is_empty() {
             let p = content.cursor.point;
-            let preedit_origin = self.origin
-                + point(
-                    self.width * p.column.0 as f32,
-                    HEIGHT * (p.line.0 as f32 + content.display_offset as f32),
-                );
+            let max_row = self.grid.screen_lines().saturating_sub(1) as f32;
+            let preedit_row = (p.line.0 as f32 + content.display_offset as f32).clamp(0.0, max_row);
+            let preedit_origin =
+                self.origin + point(self.width * p.column.0 as f32, HEIGHT * preedit_row);
             let run = TextRun {
                 len: self.preedit.len(),
                 font: base,
@@ -581,6 +587,9 @@ impl EntityInputHandler for Terminal {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !text.is_empty() && self.grid.grid().display_offset() > 0 {
+            self.grid.scroll_display(Scroll::Bottom);
+        }
         text.clone_into(&mut self.preedit);
         cx.notify();
     }
@@ -594,12 +603,10 @@ impl EntityInputHandler for Terminal {
     ) -> Option<Bounds<Pixels>> {
         let p = self.grid.grid().cursor.point;
         let offset = self.grid.grid().display_offset() as f32;
+        let max_row = self.grid.screen_lines().saturating_sub(1) as f32;
+        let row_y = (p.line.0 as f32 + offset).clamp(0.0, max_row);
         Some(Bounds::new(
-            self.origin
-                + point(
-                    self.width * p.column.0 as f32,
-                    HEIGHT * (p.line.0 as f32 + offset),
-                ),
+            self.origin + point(self.width * p.column.0 as f32, HEIGHT * row_y),
             size(self.width, HEIGHT),
         ))
     }

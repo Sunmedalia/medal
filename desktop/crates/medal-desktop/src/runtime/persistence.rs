@@ -163,10 +163,23 @@ pub fn sanitize_preferences(prefs: &mut DesktopPreferences) {
         .last_session_by_workspace
         .retain(|ws, _| !ws.as_os_str().is_empty());
     while prefs.last_session_by_workspace.len() > MAX_LAST_SESSION_ENTRIES {
-        let Some(first_key) = prefs.last_session_by_workspace.keys().next().cloned() else {
+        // Evict entries outside `recent_workspaces` first, preferring the oldest UUIDv7 session.
+        let evict_key = prefs
+            .last_session_by_workspace
+            .iter()
+            .filter(|(ws, _)| !prefs.recent_workspaces.contains(ws))
+            .min_by_key(|(_, sid)| sid.as_uuid().as_bytes().to_owned())
+            .or_else(|| {
+                prefs
+                    .last_session_by_workspace
+                    .iter()
+                    .min_by_key(|(_, sid)| sid.as_uuid().as_bytes().to_owned())
+            })
+            .map(|(ws, _)| ws.clone());
+        let Some(key) = evict_key else {
             break;
         };
-        prefs.last_session_by_workspace.remove(&first_key);
+        prefs.last_session_by_workspace.remove(&key);
     }
 }
 

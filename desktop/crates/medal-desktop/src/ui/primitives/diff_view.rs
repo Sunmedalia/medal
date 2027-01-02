@@ -609,15 +609,10 @@ pub fn render_unified_diff(
     let mono_font = font(MedalTheme::mono_font());
     let scroll_id = ElementId::NamedChild(Box::new(root_id.clone()), SharedString::new_static("x"));
 
-    let mut rows = div()
-        .id(scroll_id)
-        .w_full()
-        .overflow_x_scroll()
-        .flex()
-        .flex_col();
+    let mut inner_rows = div().min_w_full().flex().flex_col();
 
     for line in &parsed.lines {
-        rows = rows.child(render_diff_row(
+        inner_rows = inner_rows.child(render_diff_row(
             line,
             parsed.has_hunks,
             parsed.gutter_width,
@@ -625,6 +620,14 @@ pub fn render_unified_diff(
             theme,
         ));
     }
+
+    let rows = div()
+        .id(scroll_id)
+        .w_full()
+        .overflow_x_scroll()
+        .flex()
+        .flex_row()
+        .child(inner_rows);
 
     let mut container = div()
         .id(root_id)
