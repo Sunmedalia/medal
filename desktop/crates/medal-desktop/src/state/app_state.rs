@@ -1,5 +1,842 @@
-//! Placeholder for Wave 1 `state-engine`: multi-tab `AppState` and `SessionViewModel` entities.
+//! Multi-workspace / multi-tab [`AppState`] GPUI entity and [`TabEntry`] metadata management.
+//!
+//! All state transitions are available as zero-GPU `*_pure` methods so tab switching, closing,
+//! session filtering, and multi-tab badge aggregation can be verified deterministically in unit tests.
 
-/// Placeholder marker for the Wave 1 root application state entity.
-#[derive(Debug, Default)]
-pub struct AppStatePlaceholder;
+use std::path::{Path, PathBuf};
+
+use gpui::{App, AppContext as _, Context, Entity};
+use medal_core::PolicyRule;
+use medal_protocol::SessionId;
+
+use crate::runtime::protocol::{
+    CatalogModelChoice, ProviderAuthSummary, SessionListItem, TabStatus,
+};
+use crate::state::SessionViewModel;
+use crate::state::reducer::SessionModel;
+use crate::state::types::{ActiveModal, DesktopPreferences, InspectorTab, TabId, ThemePreference};
+
+/// Maximum number of recent workspace paths retained in [`DesktopPreferences::recent_workspaces`].
+const MAX_RECENT_WORKSPACES: usize = 20;
+
+/// Metadata and optional live GPUI entity handle for a single open workspace tab.
+#[derive(Debug, Clone)]
+pub struct TabEntry {
+    /// Unique identifier for this workspace tab.
+    pub id: TabId,
+    /// Canonical workspace root directory bound to this tab.
+    pub workspace_root: PathBuf,
+    /// Active persisted session ID inside this tab, if opened.
+    pub session_id: Option<SessionId>,
+    /// Display title rendered on the tab strip (session title or workspace folder name).
+    pub title: String,
+    /// Active Git branch label, if detected.
+    pub git_branch: Option<String>,
+    /// Current high-level execution / attention indicator.
+    pub status: TabStatus,
+    /// Unread event badge count accumulated while this tab is inactive or unfocused.
+    pub unread_count: usize,
+    /// Number of pending human-in-the-loop approvals or questions waiting on this tab.
+    pub attention_count: usize,
+    /// Optional GPUI entity handle for this tab's [`SessionViewModel`] (present in live UI).
+    pub session: Option<Entity<SessionViewModel>>,
+}
+
+impl TabEntry {
+    /// Create a new [`TabEntry`] initialized with a derived workspace display name.
+    pub fn new(
+        id: TabId,
+        workspace_root: PathBuf,
+        session: Option<Entity<SessionViewModel>>,
+    ) -> Self {
+        let title = workspace_display_name(&workspace_root);
+        Self {
+            id,
+            workspace_root,
+            session_id: None,
+            title,
+            git_branch: None,
+            status: TabStatus::Idle,
+            unread_count: 0,
+            attention_count: 0,
+            session,
+        }
+    }
+
+    /// Whether this tab is currently awaiting operator approval or input.
+    pub const fn needs_attention(&self) -> bool {
+        matches!(
+            self.status,
+            TabStatus::AwaitingApproval | TabStatus::AwaitingQuestion
+        ) || self.attention_count > 0
+    }
+}
+
+/// Root desktop application state GPUI entity managing tabs, panels, modals, catalog, and sessions.
+#[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct AppState {
+    /// Open workspace tabs in tab-bar order.
+    pub tabs: Vec<TabEntry>,
+    /// Currently selected workspace tab, if any.
+    pub active_tab: Option<TabId>,
+    /// Whether the left workspace/session sidebar is open.
+    pub sidebar_open: bool,
+    /// Whether the right inspector drawer is open.
+    pub inspector_open: bool,
+    /// Active tab selected inside the right inspector drawer.
+    pub inspector_tab: InspectorTab,
+    /// Active top-level modal overlay, if any.
+    pub active_modal: Option<ActiveModal>,
+    /// Persisted desktop preferences (`~/.medal/desktop.json`).
+    pub preferences: DesktopPreferences,
+    /// Cached sidebar session summaries loaded from the session store.
+    pub sessions: Vec<SessionListItem>,
+    /// Live search query filtering [`Self::sessions`] in the sidebar.
+    pub session_search: String,
+    /// Cached model catalog choices for the `Cmd+P` model picker and Settings modal.
+    pub catalog_models: Vec<CatalogModelChoice>,
+    /// Cached sanitized provider credential summaries for Auth and Settings modals.
+    pub auth_summaries: Vec<ProviderAuthSummary>,
+    /// Cached static permission rules for the Settings modal.
+    pub permission_rules: Vec<PolicyRule>,
+    /// Whether the main desktop window currently has OS focus.
+    pub window_focused: bool,
+}
+
+impl AppState {
+    /// Create a new [`AppState`] initialized from persisted [`DesktopPreferences`].
+    pub fn new(preferences: DesktopPreferences) -> Self {
+        let sidebar_open = preferences.sidebar_visible;
+        let inspector_open = preferences.inspector_visible;
+        let inspector_tab = preferences.active_inspector_tab;
+        Self {
+            tabs: Vec::new(),
+            active_tab: None,
+            sidebar_open,
+            inspector_open,
+            inspector_tab,
+            active_modal: None,
+            preferences,
+            sessions: Vec::new(),
+            session_search: String::new(),
+            catalog_models: Vec::new(),
+            auth_summaries: Vec::new(),
+            permission_rules: Vec::new(),
+            window_focused: true,
+        }
+    }
+
+    /// Allocate [`AppState`] as a GPUI [`Entity`].
+    pub fn create(preferences: DesktopPreferences, cx: &mut App) -> Entity<Self> {
+        cx.new(|_cx| Self::new(preferences))
+    }
+
+    /// Open a new workspace tab with an attached [`SessionViewModel`] entity, activate it, and
+    /// notify observers.
+    pub fn open_tab(
+        &mut self,
+        workspace_root: PathBuf,
+        session: Entity<SessionViewModel>,
+        cx: &mut Context<Self>,
+    ) -> TabId {
+        let id = self.open_tab_pure(workspace_root, Some(session));
+        cx.notify();
+        id
+    }
+
+    /// Open a new workspace tab with an explicit pre-allocated [`TabId`] and [`SessionViewModel`].
+    pub fn open_tab_with_id(
+        &mut self,
+        tab_id: TabId,
+        workspace_root: PathBuf,
+        session: Entity<SessionViewModel>,
+        cx: &mut Context<Self>,
+    ) -> TabId {
+        let id = self.open_tab_with_id_pure(tab_id, workspace_root, Some(session));
+        cx.notify();
+        id
+    }
+
+    /// Pure version of [`Self::open_tab`], generating a fresh [`TabId`].
+    pub fn open_tab_pure(
+        &mut self,
+        workspace_root: PathBuf,
+        session: Option<Entity<SessionViewModel>>,
+    ) -> TabId {
+        let tab_id = TabId::new();
+        self.open_tab_with_id_pure(tab_id, workspace_root, session)
+    }
+
+    /// Pure version of [`Self::open_tab_with_id`].
+    pub fn open_tab_with_id_pure(
+        &mut self,
+        tab_id: TabId,
+        workspace_root: PathBuf,
+        session: Option<Entity<SessionViewModel>>,
+    ) -> TabId {
+        self.record_recent_workspace(workspace_root.clone());
+        let entry = TabEntry::new(tab_id, workspace_root, session);
+        self.tabs.push(entry);
+        self.active_tab = Some(tab_id);
+        tab_id
+    }
+
+    /// Close the tab identified by `tab_id`, falling back to an adjacent tab if it was active, and
+    /// notify observers.
+    pub fn close_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) -> Option<TabEntry> {
+        let removed = self.close_tab_pure(tab_id);
+        if removed.is_some() {
+            cx.notify();
+        }
+        removed
+    }
+
+    /// Pure version of [`Self::close_tab`].
+    pub fn close_tab_pure(&mut self, tab_id: TabId) -> Option<TabEntry> {
+        let pos = self.tabs.iter().position(|t| t.id == tab_id)?;
+        let removed = self.tabs.remove(pos);
+
+        if self.active_tab == Some(tab_id) {
+            if self.tabs.is_empty() {
+                self.active_tab = None;
+            } else {
+                let next_idx = pos.min(self.tabs.len() - 1);
+                let next_id = self.tabs[next_idx].id;
+                self.tabs[next_idx].unread_count = 0;
+                self.active_tab = Some(next_id);
+            }
+        }
+        Some(removed)
+    }
+
+    /// Switch the active tab to `tab_id`, clearing its unread badge, and notify observers.
+    pub fn switch_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) -> bool {
+        let switched = self.switch_tab_pure(tab_id);
+        if switched {
+            cx.notify();
+        }
+        switched
+    }
+
+    /// Pure version of [`Self::switch_tab`].
+    pub fn switch_tab_pure(&mut self, tab_id: TabId) -> bool {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return false;
+        };
+        tab.unread_count = 0;
+        self.active_tab = Some(tab_id);
+        true
+    }
+
+    /// Switch to the tab at 0-based `index` (e.g. `Cmd+1..9` maps to `0..8`) and notify observers.
+    pub fn switch_tab_by_index(&mut self, index: usize, cx: &mut Context<Self>) -> Option<TabId> {
+        let id = self.switch_tab_by_index_pure(index);
+        if id.is_some() {
+            cx.notify();
+        }
+        id
+    }
+
+    /// Pure version of [`Self::switch_tab_by_index`].
+    pub fn switch_tab_by_index_pure(&mut self, index: usize) -> Option<TabId> {
+        let id = self.tabs.get(index)?.id;
+        self.switch_tab_pure(id).then_some(id)
+    }
+
+    /// Cycle to the next tab (wrapping around) and notify observers.
+    pub fn switch_next_tab(&mut self, cx: &mut Context<Self>) -> Option<TabId> {
+        let id = self.switch_next_tab_pure();
+        if id.is_some() {
+            cx.notify();
+        }
+        id
+    }
+
+    /// Pure version of [`Self::switch_next_tab`].
+    pub fn switch_next_tab_pure(&mut self) -> Option<TabId> {
+        if self.tabs.is_empty() {
+            return None;
+        }
+        let next_idx = match self
+            .active_tab
+            .and_then(|id| self.tabs.iter().position(|t| t.id == id))
+        {
+            Some(pos) => (pos + 1) % self.tabs.len(),
+            None => 0,
+        };
+        self.switch_tab_by_index_pure(next_idx)
+    }
+
+    /// Cycle to the previous tab (wrapping around) and notify observers.
+    pub fn switch_prev_tab(&mut self, cx: &mut Context<Self>) -> Option<TabId> {
+        let id = self.switch_prev_tab_pure();
+        if id.is_some() {
+            cx.notify();
+        }
+        id
+    }
+
+    /// Pure version of [`Self::switch_prev_tab`].
+    pub fn switch_prev_tab_pure(&mut self) -> Option<TabId> {
+        if self.tabs.is_empty() {
+            return None;
+        }
+        let prev_idx = match self
+            .active_tab
+            .and_then(|id| self.tabs.iter().position(|t| t.id == id))
+        {
+            Some(0) | None => self.tabs.len() - 1,
+            Some(pos) => pos - 1,
+        };
+        self.switch_tab_by_index_pure(prev_idx)
+    }
+
+    /// Borrow the currently active [`TabEntry`], if any.
+    pub fn active_tab_entry(&self) -> Option<&TabEntry> {
+        let active = self.active_tab?;
+        self.tabs.iter().find(|t| t.id == active)
+    }
+
+    /// Mutably borrow the currently active [`TabEntry`], if any.
+    pub fn active_tab_entry_mut(&mut self) -> Option<&mut TabEntry> {
+        let active = self.active_tab?;
+        self.tabs.iter_mut().find(|t| t.id == active)
+    }
+
+    /// Clone the [`Entity<SessionViewModel>`] of the currently active tab, if available.
+    pub fn active_session(&self) -> Option<Entity<SessionViewModel>> {
+        self.active_tab_entry()?.session.clone()
+    }
+
+    /// Borrow a [`TabEntry`] by [`TabId`].
+    pub fn tab(&self, tab_id: TabId) -> Option<&TabEntry> {
+        self.tabs.iter().find(|t| t.id == tab_id)
+    }
+
+    /// Mutably borrow a [`TabEntry`] by [`TabId`].
+    pub fn tab_mut(&mut self, tab_id: TabId) -> Option<&mut TabEntry> {
+        self.tabs.iter_mut().find(|t| t.id == tab_id)
+    }
+
+    /// Find an open tab currently displaying `session_id`.
+    pub fn find_tab_by_session(&self, session_id: SessionId) -> Option<TabId> {
+        self.tabs
+            .iter()
+            .find(|t| t.session_id == Some(session_id))
+            .map(|t| t.id)
+    }
+
+    /// Find the first open tab bound to `workspace_root`.
+    pub fn find_tab_by_workspace(&self, workspace_root: &Path) -> Option<TabId> {
+        self.tabs
+            .iter()
+            .find(|t| t.workspace_root == workspace_root)
+            .map(|t| t.id)
+    }
+
+    /// Synchronize a tab's strip metadata, status dot, attention count, and unread badge from its
+    /// [`SessionModel`], and notify observers.
+    pub fn sync_tab_from_model(
+        &mut self,
+        tab_id: TabId,
+        model: &SessionModel,
+        bump_unread: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sync_tab_from_model_pure(tab_id, model, bump_unread) {
+            cx.notify();
+        }
+    }
+
+    /// Pure version of [`Self::sync_tab_from_model`]. Returns `true` if `tab_id` was found.
+    pub fn sync_tab_from_model_pure(
+        &mut self,
+        tab_id: TabId,
+        model: &SessionModel,
+        bump_unread: bool,
+    ) -> bool {
+        let is_active_and_focused = self.active_tab == Some(tab_id) && self.window_focused;
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return false;
+        };
+
+        tab.session_id = model.session_id;
+        tab.workspace_root.clone_from(&model.workspace_root);
+        tab.title = model.display_title();
+        tab.git_branch.clone_from(&model.git_branch);
+        tab.status = model.tab_status;
+        tab.attention_count = model.pending_attention_count();
+
+        if bump_unread && !is_active_and_focused {
+            tab.unread_count = tab.unread_count.saturating_add(1);
+        }
+
+        if let Some(session_id) = model.session_id {
+            self.preferences
+                .last_session_by_workspace
+                .insert(model.workspace_root.clone(), session_id);
+        }
+        true
+    }
+
+    /// Directly update a tab's execution status, attention count, and optional unread increment.
+    pub fn update_tab_status_pure(
+        &mut self,
+        tab_id: TabId,
+        status: TabStatus,
+        attention_count: usize,
+        bump_unread: bool,
+    ) -> bool {
+        let is_active_and_focused = self.active_tab == Some(tab_id) && self.window_focused;
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return false;
+        };
+        tab.status = status;
+        tab.attention_count = attention_count;
+        if bump_unread && !is_active_and_focused {
+            tab.unread_count = tab.unread_count.saturating_add(1);
+        }
+        true
+    }
+
+    /// Sum of unread event badges across all open tabs.
+    pub fn total_unread_count(&self) -> usize {
+        self.tabs
+            .iter()
+            .fold(0usize, |acc, tab| acc.saturating_add(tab.unread_count))
+    }
+
+    /// Sum of pending approval and question requests across all open tabs.
+    pub fn total_attention_count(&self) -> usize {
+        self.tabs
+            .iter()
+            .fold(0usize, |acc, tab| acc.saturating_add(tab.attention_count))
+    }
+
+    /// Combined badge count across all open tabs (pending attention requests + unread updates).
+    pub fn total_badge_count(&self) -> usize {
+        self.total_attention_count()
+            .saturating_add(self.total_unread_count())
+    }
+
+    /// Count of open tabs currently awaiting human approval or input.
+    pub fn tabs_needing_attention(&self) -> usize {
+        self.tabs.iter().filter(|t| t.needs_attention()).count()
+    }
+
+    /// Count of open tabs with an actively running turn.
+    pub fn running_tab_count(&self) -> usize {
+        self.tabs
+            .iter()
+            .filter(|t| t.status == TabStatus::Running)
+            .count()
+    }
+
+    /// Toggle the left sidebar visibility, syncing [`DesktopPreferences::sidebar_visible`].
+    pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.toggle_sidebar_pure();
+        cx.notify();
+    }
+
+    /// Pure version of [`Self::toggle_sidebar`].
+    pub fn toggle_sidebar_pure(&mut self) {
+        self.set_sidebar_open_pure(!self.sidebar_open);
+    }
+
+    /// Set the left sidebar visibility, syncing [`DesktopPreferences::sidebar_visible`].
+    pub fn set_sidebar_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.sidebar_open != open {
+            self.set_sidebar_open_pure(open);
+            cx.notify();
+        }
+    }
+
+    /// Pure version of [`Self::set_sidebar_open`].
+    pub fn set_sidebar_open_pure(&mut self, open: bool) {
+        self.sidebar_open = open;
+        self.preferences.sidebar_visible = open;
+    }
+
+    /// Toggle the right inspector drawer visibility, syncing [`DesktopPreferences::inspector_visible`].
+    pub fn toggle_inspector(&mut self, cx: &mut Context<Self>) {
+        self.toggle_inspector_pure();
+        cx.notify();
+    }
+
+    /// Pure version of [`Self::toggle_inspector`].
+    pub fn toggle_inspector_pure(&mut self) {
+        self.set_inspector_open_pure(!self.inspector_open);
+    }
+
+    /// Set the right inspector drawer visibility, syncing [`DesktopPreferences::inspector_visible`].
+    pub fn set_inspector_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.inspector_open != open {
+            self.set_inspector_open_pure(open);
+            cx.notify();
+        }
+    }
+
+    /// Pure version of [`Self::set_inspector_open`].
+    pub fn set_inspector_open_pure(&mut self, open: bool) {
+        self.inspector_open = open;
+        self.preferences.inspector_visible = open;
+    }
+
+    /// Switch the active right inspector tab, syncing [`DesktopPreferences::active_inspector_tab`].
+    pub fn set_inspector_tab(&mut self, tab: InspectorTab, cx: &mut Context<Self>) {
+        if self.inspector_tab != tab {
+            self.set_inspector_tab_pure(tab);
+            cx.notify();
+        }
+    }
+
+    /// Pure version of [`Self::set_inspector_tab`].
+    pub fn set_inspector_tab_pure(&mut self, tab: InspectorTab) {
+        self.inspector_tab = tab;
+        self.preferences.active_inspector_tab = tab;
+    }
+
+    /// Open a top-level modal overlay and notify observers.
+    pub fn open_modal(&mut self, modal: ActiveModal, cx: &mut Context<Self>) {
+        self.open_modal_pure(modal);
+        cx.notify();
+    }
+
+    /// Pure version of [`Self::open_modal`].
+    pub fn open_modal_pure(&mut self, modal: ActiveModal) {
+        self.active_modal = Some(modal);
+    }
+
+    /// Dismiss the active top-level modal overlay, if any, and notify observers.
+    pub fn close_modal(&mut self, cx: &mut Context<Self>) {
+        if self.close_modal_pure() {
+            cx.notify();
+        }
+    }
+
+    /// Pure version of [`Self::close_modal`]. Returns `true` if a modal was open.
+    pub fn close_modal_pure(&mut self) -> bool {
+        self.active_modal.take().is_some()
+    }
+
+    /// Update the user's [`ThemePreference`] and notify observers.
+    pub fn set_theme_preference(&mut self, theme: ThemePreference, cx: &mut Context<Self>) {
+        if self.preferences.theme != theme {
+            self.preferences.theme = theme;
+            cx.notify();
+        }
+    }
+
+    /// Update whether the main window currently has OS focus.
+    ///
+    /// Regaining focus clears the unread badge on the currently active tab.
+    pub fn set_window_focused(&mut self, focused: bool, cx: &mut Context<Self>) {
+        if self.window_focused != focused {
+            self.set_window_focused_pure(focused);
+            cx.notify();
+        }
+    }
+
+    /// Pure version of [`Self::set_window_focused`].
+    pub fn set_window_focused_pure(&mut self, focused: bool) {
+        self.window_focused = focused;
+        if focused && let Some(tab) = self.active_tab_entry_mut() {
+            tab.unread_count = 0;
+        }
+    }
+
+    /// Whether desktop notifications should be emitted right now (window unfocused + user enabled).
+    pub const fn should_notify_user(&self) -> bool {
+        !self.window_focused && self.preferences.notifications_enabled
+    }
+
+    /// Record a workspace directory at the front of [`DesktopPreferences::recent_workspaces`],
+    /// deduplicating existing entries and capping the list length.
+    pub fn record_recent_workspace(&mut self, path: PathBuf) {
+        self.preferences
+            .recent_workspaces
+            .retain(|existing| *existing != path);
+        self.preferences.recent_workspaces.insert(0, path);
+        self.preferences
+            .recent_workspaces
+            .truncate(MAX_RECENT_WORKSPACES);
+    }
+
+    /// Replace the cached sidebar session list and notify observers.
+    pub fn set_sessions(&mut self, sessions: Vec<SessionListItem>, cx: &mut Context<Self>) {
+        self.sessions = sessions;
+        cx.notify();
+    }
+
+    /// Update the sidebar session search filter and notify observers.
+    pub fn set_session_search(&mut self, query: String, cx: &mut Context<Self>) {
+        if self.session_search != query {
+            self.session_search = query;
+            cx.notify();
+        }
+    }
+
+    /// Return sidebar sessions matching [`Self::session_search`] (case-insensitive substring match
+    /// across title, session ID, model ID, and workspace path).
+    pub fn filtered_sessions(&self) -> Vec<&SessionListItem> {
+        let needle = self.session_search.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return self.sessions.iter().collect();
+        }
+        self.sessions
+            .iter()
+            .filter(|item| {
+                item.title.to_ascii_lowercase().contains(&needle)
+                    || item.model.to_ascii_lowercase().contains(&needle)
+                    || item.id.to_string().to_ascii_lowercase().contains(&needle)
+                    || item
+                        .workspace_root
+                        .as_ref()
+                        .and_then(|p| p.to_str())
+                        .is_some_and(|p| p.to_ascii_lowercase().contains(&needle))
+            })
+            .collect()
+    }
+
+    /// Update cached catalog models, saved provider auth summaries, and permission rules.
+    pub fn set_catalog(
+        &mut self,
+        models: Vec<CatalogModelChoice>,
+        auth_summaries: Vec<ProviderAuthSummary>,
+        permission_rules: Vec<PolicyRule>,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_catalog_pure(models, auth_summaries, permission_rules);
+        cx.notify();
+    }
+
+    /// Pure version of [`Self::set_catalog`].
+    pub fn set_catalog_pure(
+        &mut self,
+        models: Vec<CatalogModelChoice>,
+        auth_summaries: Vec<ProviderAuthSummary>,
+        permission_rules: Vec<PolicyRule>,
+    ) {
+        self.catalog_models = models;
+        self.auth_summaries = auth_summaries;
+        self.permission_rules = permission_rules;
+    }
+}
+
+fn workspace_display_name(path: &Path) -> String {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .map_or_else(|| "Workspace".to_owned(), str::to_owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use medal_protocol::{AgentEvent, ApprovalOptions, CapabilityKind, ToolCallId, TurnId};
+    use serde_json::json;
+
+    use super::*;
+    use crate::runtime::protocol::BridgeEvent;
+    use crate::state::reducer::apply_bridge_event_at;
+
+    #[test]
+    fn multi_tab_open_switch_cycle_and_close_fallback() {
+        let mut app = AppState::new(DesktopPreferences::default());
+        assert!(app.active_tab.is_none());
+
+        let t1 = app.open_tab_pure(PathBuf::from("/work/alpha"), None);
+        let t2 = app.open_tab_pure(PathBuf::from("/work/beta"), None);
+        let t3 = app.open_tab_pure(PathBuf::from("/work/gamma"), None);
+
+        assert_eq!(app.tabs.len(), 3);
+        assert_eq!(app.active_tab, Some(t3));
+        assert_eq!(app.tabs[0].title, "alpha");
+        assert_eq!(app.tabs[1].title, "beta");
+        assert_eq!(app.tabs[2].title, "gamma");
+        assert_eq!(
+            app.preferences.recent_workspaces,
+            vec![
+                PathBuf::from("/work/gamma"),
+                PathBuf::from("/work/beta"),
+                PathBuf::from("/work/alpha"),
+            ]
+        );
+
+        // Next/prev cycling wraps cleanly
+        assert_eq!(app.switch_next_tab_pure(), Some(t1));
+        assert_eq!(app.active_tab, Some(t1));
+        assert_eq!(app.switch_prev_tab_pure(), Some(t3));
+        assert_eq!(app.active_tab, Some(t3));
+        assert_eq!(app.switch_tab_by_index_pure(1), Some(t2));
+        assert_eq!(app.active_tab, Some(t2));
+
+        // Closing active middle tab selects right neighbor (t3)
+        let closed = app.close_tab_pure(t2).expect("closed t2");
+        assert_eq!(closed.id, t2);
+        assert_eq!(app.active_tab, Some(t3));
+
+        // Closing last tab falls back to left neighbor (t1)
+        let _ = app.close_tab_pure(t3);
+        assert_eq!(app.active_tab, Some(t1));
+
+        // Closing final tab leaves active_tab = None
+        let _ = app.close_tab_pure(t1);
+        assert!(app.active_tab.is_none());
+        assert!(app.tabs.is_empty());
+    }
+
+    #[test]
+    fn multi_tab_badges_unread_attention_and_focus_clearing() {
+        let mut app = AppState::new(DesktopPreferences::default());
+        let t1 = app.open_tab_pure(PathBuf::from("/work/one"), None);
+        let t2 = app.open_tab_pure(PathBuf::from("/work/two"), None);
+        // t2 is active and window is focused
+        assert_eq!(app.active_tab, Some(t2));
+
+        // Simulate inactive tab t1 requesting approval
+        let mut m1 = SessionModel::new(PathBuf::from("/work/one"));
+        let turn_id = TurnId::new();
+        let _ = apply_bridge_event_at(
+            &mut m1,
+            BridgeEvent::Agent(AgentEvent::ApprovalRequested {
+                turn_id,
+                call_id: ToolCallId::new("c1").unwrap(),
+                tool_name: "shell_exec".to_owned(),
+                input: json!({"command": "cargo test"}),
+                capability: CapabilityKind::ProcessExec,
+                reason: "confirm".to_owned(),
+                options: ApprovalOptions::default(),
+            }),
+            1_000,
+        );
+        assert!(app.sync_tab_from_model_pure(t1, &m1, true));
+
+        // Active focused tab t2 gets an update -> does NOT increment unread
+        assert!(app.update_tab_status_pure(t2, TabStatus::Running, 0, true));
+        assert_eq!(app.tab(t1).map(|t| t.unread_count), Some(1));
+        assert_eq!(app.tab(t1).map(|t| t.attention_count), Some(1));
+        assert_eq!(app.tab(t2).map(|t| t.unread_count), Some(0));
+        assert_eq!(app.tabs_needing_attention(), 1);
+        assert_eq!(app.running_tab_count(), 1);
+        assert_eq!(app.total_unread_count(), 1);
+        assert_eq!(app.total_attention_count(), 1);
+        assert_eq!(app.total_badge_count(), 2);
+
+        // When window loses focus, even active tab accumulates unread and notifications arm
+        app.set_window_focused_pure(false);
+        assert!(app.should_notify_user());
+        assert!(app.update_tab_status_pure(t2, TabStatus::Idle, 0, true));
+        assert_eq!(app.tab(t2).map(|t| t.unread_count), Some(1));
+        assert_eq!(app.total_unread_count(), 2);
+
+        // Regaining focus clears active tab (t2) unread count, leaving inactive t1 unread intact
+        app.set_window_focused_pure(true);
+        assert!(!app.should_notify_user());
+        assert_eq!(app.tab(t2).map(|t| t.unread_count), Some(0));
+        assert_eq!(app.tab(t1).map(|t| t.unread_count), Some(1));
+
+        // Switching to t1 clears t1 unread count
+        assert!(app.switch_tab_pure(t1));
+        assert_eq!(app.tab(t1).map(|t| t.unread_count), Some(0));
+        assert_eq!(app.total_unread_count(), 0);
+    }
+
+    #[test]
+    fn sidebar_inspector_modals_and_session_search_filtering() {
+        let mut app = AppState::new(DesktopPreferences::default());
+        assert!(app.sidebar_open);
+        assert!(app.inspector_open);
+
+        app.toggle_sidebar_pure();
+        assert!(!app.sidebar_open);
+        assert!(!app.preferences.sidebar_visible);
+
+        app.toggle_inspector_pure();
+        assert!(!app.inspector_open);
+        assert!(!app.preferences.inspector_visible);
+
+        app.set_inspector_tab_pure(InspectorTab::Timeline);
+        assert_eq!(app.inspector_tab, InspectorTab::Timeline);
+        assert_eq!(app.preferences.active_inspector_tab, InspectorTab::Timeline);
+
+        app.open_modal_pure(ActiveModal::ModelPicker);
+        assert_eq!(app.active_modal, Some(ActiveModal::ModelPicker));
+        assert!(app.close_modal_pure());
+        assert!(app.active_modal.is_none());
+
+        app.sessions = vec![
+            SessionListItem {
+                id: SessionId::new(),
+                title: "Refactor GPUI renderer".to_owned(),
+                model: "claude-sonnet-4".to_owned(),
+                provider: Some("anthropic".to_owned()),
+                workspace_root: Some(PathBuf::from("/work/medal")),
+                policy_mode: None,
+                thinking_effort: None,
+                created_at_ms: 100,
+                updated_at_ms: 200,
+                entry_count: 10,
+            },
+            SessionListItem {
+                id: SessionId::new(),
+                title: "Fix SQLite WAL".to_owned(),
+                model: "gpt-6.3".to_owned(),
+                provider: Some("openai".to_owned()),
+                workspace_root: Some(PathBuf::from("/work/db")),
+                policy_mode: None,
+                thinking_effort: None,
+                created_at_ms: 300,
+                updated_at_ms: 400,
+                entry_count: 5,
+            },
+        ];
+
+        assert_eq!(app.filtered_sessions().len(), 2);
+        app.session_search = "gpui".to_owned();
+        assert_eq!(app.filtered_sessions().len(), 1);
+        assert_eq!(app.filtered_sessions()[0].title, "Refactor GPUI renderer");
+
+        app.session_search = "gpt-6.3".to_owned();
+        assert_eq!(app.filtered_sessions().len(), 1);
+        assert_eq!(app.filtered_sessions()[0].title, "Fix SQLite WAL");
+
+        app.session_search = "/work/medal".to_owned();
+        assert_eq!(app.filtered_sessions().len(), 1);
+    }
+
+    #[test]
+    fn recent_workspaces_deduplicates_and_caps_at_limit() {
+        let mut app = AppState::new(DesktopPreferences::default());
+        for i in 0..25 {
+            app.record_recent_workspace(PathBuf::from(format!("/work/repo-{i}")));
+        }
+        assert_eq!(
+            app.preferences.recent_workspaces.len(),
+            MAX_RECENT_WORKSPACES
+        );
+        assert_eq!(
+            app.preferences.recent_workspaces[0],
+            PathBuf::from("/work/repo-24")
+        );
+
+        // Re-recording an existing workspace moves it to the front without duplicating
+        app.record_recent_workspace(PathBuf::from("/work/repo-10"));
+        assert_eq!(
+            app.preferences.recent_workspaces.len(),
+            MAX_RECENT_WORKSPACES
+        );
+        assert_eq!(
+            app.preferences.recent_workspaces[0],
+            PathBuf::from("/work/repo-10")
+        );
+        assert_eq!(
+            app.preferences
+                .recent_workspaces
+                .iter()
+                .filter(|p| p.as_path() == Path::new("/work/repo-10"))
+                .count(),
+            1
+        );
+    }
+}
